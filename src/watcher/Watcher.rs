@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use bun_collections::{BoundedArray, HashMap, IdentityContext, MultiArrayList};
-use bun_core::{feature_flags, output as Output, strings, zstr};
+use bun_core::{ZBox, feature_flags, output as Output, strings, zstr};
 use bun_errno::SystemErrno;
 use bun_sys::{self as sys, CloseOnDrop, File};
 use bun_threading::Guarded;
@@ -103,6 +103,7 @@ pub(crate) struct State {
     /// Where `watchlist` has the item with a hash.
     indices: HashMap<HashType, WatchItemIndex, IdentityContext<HashType>>,
     evictions: Evictions,
+    missing_files: Vec<MissingFile>,
     /// `Some` until `thread_main` takes it.
     thread: Option<Box<WatcherThread>>,
 }
@@ -115,6 +116,14 @@ pub(crate) struct WatcherThread {
     ctx: Box<dyn WatcherContext>,
 }
 
+/// A file that was not found, by the paths that it can have.
+struct MissingFile(Vec<MissingPath>);
+
+struct MissingPath {
+    path: ZBox,
+    is_file: bool,
+}
+
 /// Called on the watcher thread, which owns it.
 pub trait WatcherContext: Send {
     fn on_file_update(
@@ -124,6 +133,8 @@ pub trait WatcherContext: Send {
         watchlist: &WatchList,
         evictions: &mut Evictions,
     );
+    /// `paths` were in a folder that was moved away, or were missing until now.
+    fn on_files_moved_or_created(&mut self, paths: &[Vec<u8>]);
     fn on_error(&mut self, err: sys::Error);
 }
 
@@ -160,25 +171,141 @@ impl Watcher {
     }
 
     /// Hands `watch_events[..event_count]` to the trace writer and to `on_file_update`.
+    /// The system has stopped watching the items in `ended`.
     pub(crate) fn dispatch_file_updates(
         &self,
         thread: &mut WatcherThread,
         event_count: usize,
         changed_files: &[&[u8]],
+        ended: &[WatchItemIndex],
     ) {
         let state = &mut *self.state.lock();
         if !self.running.load() {
             return;
         }
         let events = &thread.watch_events[..event_count];
-        WatcherTrace::write_events(&state.watchlist, events, changed_files);
-        thread.ctx.on_file_update(
-            events,
-            changed_files,
-            &state.watchlist,
-            &mut state.evictions,
-        );
+        if !events.is_empty() {
+            WatcherTrace::write_events(&state.watchlist, events, changed_files);
+            thread.ctx.on_file_update(
+                events,
+                changed_files,
+                &state.watchlist,
+                &mut state.evictions,
+            );
+        }
+        for &index in ended {
+            let _ = state.evictions.append(index);
+        }
+        let deleted_files = state.deleted_files();
+        state.evict_deleted_folders(events, changed_files);
+        let moved_folders = match WATCHES_BY_PATH {
+            true => Vec::new(),
+            false => state.moved_folders(events),
+        };
         self.flush_evictions(state);
+
+        let mut paths = Vec::new();
+        for folder in &moved_folders {
+            self.remove_folder(state, folder, &mut paths);
+        }
+        for path in deleted_files {
+            self.add_missing_file(state, MissingFile::new(&[path]));
+        }
+        self.find_missing_files(state, &mut paths);
+        if !paths.is_empty() {
+            thread.ctx.on_files_moved_or_created(&paths);
+        }
+    }
+
+    /// Removes the items in `folder` and adds the paths of the files to `removed`.
+    fn remove_folder(&self, state: &mut State, folder: &[u8], removed: &mut Vec<Vec<u8>>) {
+        let folder = bun_paths::without_trailing_sep(folder);
+        for index in (0..state.watchlist.len()).rev() {
+            let path = &state.watchlist.items_file_path()[index];
+            if bun_paths::strip_prefix(path, folder).is_none() {
+                continue;
+            }
+            if state.watchlist.items_kind()[index] == WatchItemKind::File {
+                removed.push(path.to_vec());
+            }
+            self.swap_remove(state, index as WatchItemIndex);
+        }
+    }
+
+    /// Moves those that are there now to `found`.
+    fn find_missing_files(&self, state: &mut State, found: &mut Vec<Vec<u8>>) {
+        let mut missing_files = core::mem::take(&mut state.missing_files);
+        missing_files.retain_mut(|file| {
+            // First, as what is created in a folder before that is not reported.
+            self.watch_folders_of(state, file);
+            let path = file.find();
+            found.extend(path.map(<[u8]>::to_vec));
+            path.is_none()
+        });
+        state.missing_files = missing_files;
+    }
+
+    /// Calls `on_files_moved_or_created` once there is a file at one of `paths` where there was none during this call.
+    /// So look for the file after it.
+    pub fn watch_missing_file(&self, paths: &[Box<[u8]>]) {
+        let mut file = MissingFile::new(paths);
+        let _ = file.find();
+        self.add_missing_file(&mut self.state.lock(), file);
+    }
+
+    fn add_missing_file(&self, state: &mut State, file: MissingFile) {
+        self.watch_folders_of(state, &file);
+        let known = (state.missing_files.iter_mut()).find(|it| it.first() == file.first());
+        match known {
+            Some(known) => *known = file,
+            None => state.missing_files.push(file),
+        }
+    }
+
+    fn watch_folders_of(&self, state: &mut State, file: &MissingFile) {
+        let mut last_folder = None;
+        for MissingPath { path, .. } in &file.0 {
+            let folder = bun_paths::dirname_or_root(path.as_bytes());
+            if last_folder.replace(folder) != Some(folder) {
+                self.watch_nearest_folder(state, folder);
+            }
+        }
+    }
+
+    /// Watches `folder`, or the nearest one around it that exists.
+    fn watch_nearest_folder(&self, state: &mut State, folder: &[u8]) {
+        let mut nearest = None;
+        loop {
+            let watched = bun_paths::ancestors(folder).find(|it| self.watch_folder(state, it));
+            // One more time if it is another: the folder in it can have been created before the watch began.
+            if watched.is_none()
+                || watched == Some(folder)
+                || nearest.replace(watched) == Some(watched)
+            {
+                return;
+            }
+        }
+    }
+
+    /// Returns whether it is watched now.
+    fn watch_folder(&self, state: &mut State, folder: &[u8]) -> bool {
+        let mut path = bun_paths::Path::from(folder);
+        path.push_trailing_sep();
+        let hash = Self::get_hash(path.as_bytes());
+        if state.index_of(hash).is_some() {
+            return true;
+        }
+        if WATCHES_BY_PATH
+            && bun_paths::is_parent_or_equal(self.top_level_dir(), path.as_bytes())
+                == bun_paths::ParentEqual::Unrelated
+        {
+            return false;
+        }
+        (state.watchlist)
+            .ensure_unused_capacity(1)
+            .unwrap_or_else(|_| bun_core::out_of_memory());
+        self.append_directory_assume_capacity(state, path.as_bytes(), copy_path, hash)
+            .is_ok()
     }
 
     pub fn start(self: &Arc<Self>) -> Result<(), crate::Error> {
@@ -226,47 +353,47 @@ impl Watcher {
     }
 
     fn flush_evictions(&self, state: &mut State) {
-        let State {
-            watchlist,
-            indices,
-            evictions,
-            ..
-        } = state;
-        if evictions.is_empty() {
+        if state.evictions.is_empty() {
             return;
         }
+        let mut evictions = core::mem::replace(&mut state.evictions, Evictions::new());
 
         // swapRemove messes up the order
         // But, it only messes up the order if any elements in the list appear after the item being removed
         // So if we just sort the list by the biggest index first, that should be fine
-        index_sort::sort_slice_by(evictions, |a, b| b.cmp(a));
+        index_sort::sort_slice_by(&mut evictions, |a, b| b.cmp(a));
 
         let mut last_item = NO_WATCH_ITEM;
         for &item in evictions.iter() {
             // Stale udata from a kevent can point past the compacted watchlist.
-            if item == last_item || watchlist.len() <= item as usize {
+            if item == last_item || state.watchlist.len() <= item as usize {
                 continue;
             }
-            let removed = watchlist.swap_remove(item as usize);
-            indices.remove(&removed.hash);
-            drop(removed);
-            if let Some(&moved) = watchlist.items_hash().get(item as usize) {
-                indices.insert(moved, item);
-            }
-
-            // swapRemove put a different entry at `item`, but its kqueue registration still
-            // carries its old `udata` (= pre-swap index). Rewrite it so subsequent kevents
-            // route to the right module; EV_ADD on an existing (ident, filter) replaces in
-            // place. See #29524.
-            #[cfg(any(target_os = "macos", target_os = "freebsd"))]
-            if let Some(Some(moved)) = watchlist.items_file().get(item as usize) {
-                self.add_file_descriptor_to_kqueue_without_checks(moved, item as usize);
-            }
-
+            self.swap_remove(state, item);
             last_item = item;
         }
+    }
 
-        evictions.clear();
+    /// Puts the last item at `index`.
+    fn swap_remove(&self, state: &mut State, index: WatchItemIndex) {
+        let State {
+            watchlist, indices, ..
+        } = state;
+        let removed = watchlist.swap_remove(index as usize);
+        indices.remove(&removed.hash);
+        drop(removed);
+        if let Some(&moved) = watchlist.items_hash().get(index as usize) {
+            indices.insert(moved, index);
+        }
+
+        // swapRemove put a different entry at `index`, but its kqueue registration still
+        // carries its old `udata` (= pre-swap index). Rewrite it so subsequent kevents
+        // route to the right module; EV_ADD on an existing (ident, filter) replaces in
+        // place. See #29524.
+        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+        if let Some(Some(moved)) = watchlist.items_file().get(index as usize) {
+            self.add_file_descriptor_to_kqueue_without_checks(moved, index as usize);
+        }
     }
 
     /// Register a file descriptor with kqueue on macOS without validation.
@@ -370,17 +497,26 @@ impl Watcher {
             }
         }
 
-        #[cfg(not(windows))]
-        let dir = CloseOnDrop::new(sys::open_dir_absolute(file_path)?);
-        // On Windows `O::DIRECTORY` also asks for `FILE_TRAVERSE`.
+        // inotify does not report that a folder was deleted while it is open.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let dir = None;
+        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+        let dir = Some(CloseOnDrop::new(sys::open_dir_absolute(file_path)?));
+        // An open folder can be in the way of removing or renaming it. `O::DIRECTORY` would also ask for `FILE_TRAVERSE`.
         #[cfg(windows)]
-        let dir = CloseOnDrop::new(sys::open_a(file_path, sys::O::RDONLY | sys::O::CLOEXEC, 0)?);
+        let dir = {
+            let flags = sys::O::RDONLY | sys::O::CLOEXEC;
+            drop(CloseOnDrop::new(sys::open_a(file_path, flags, 0)?));
+            None
+        };
 
         let parent_hash =
             Self::get_hash(bun_paths::fs::PathName::init(file_path).dir_with_trailing_slash());
 
         #[cfg(any(target_os = "macos", target_os = "freebsd"))]
-        self.add_file_descriptor_to_kqueue_without_checks(&dir, state.watchlist.len());
+        if let Some(dir) = &dir {
+            self.add_file_descriptor_to_kqueue_without_checks(dir, state.watchlist.len());
+        }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let eventlist_index = {
             let trimmed = if file_path.len() > 1 {
@@ -395,7 +531,7 @@ impl Watcher {
 
         state.append_assume_capacity(WatchItem {
             file_path: to_static(file_path),
-            file: Some(dir),
+            file: dir,
             hash,
             parent_hash,
             kind: WatchItemKind::Directory,
@@ -439,6 +575,9 @@ impl Watcher {
 
         self.append_file_assume_capacity(state, file, file_path, to_static, hash, parent_dir_hash)
             .map_err(|err| err.with_path(file_path))?;
+        if append_parent_dir {
+            self.watch_folders_around(state, parent_dir);
+        }
 
         let cwd_len_with_slash = if self.cwd[self.cwd.len() - 1] == b'/' {
             self.cwd.len()
@@ -457,6 +596,21 @@ impl Watcher {
         );
 
         Ok(())
+    }
+
+    /// When one of them is moved, the folders and files in it get no event.
+    fn watch_folders_around(&self, state: &mut State, folder: &[u8]) {
+        let folder = bun_paths::without_trailing_sep(folder);
+        for parent in bun_paths::ancestors(folder).skip(1) {
+            let mut path = bun_paths::Path::from(parent);
+            path.push_trailing_sep();
+            if !self.is_eligible_directory(path.as_bytes())
+                || (state.index_of(Self::get_hash(path.as_bytes()))).is_some()
+                || !self.watch_folder(state, parent)
+            {
+                break;
+            }
+        }
     }
 
     #[inline]
@@ -550,22 +704,11 @@ impl Watcher {
         to_static: fn(&'a [u8]) -> Cow<'static, [u8]>,
         hash: HashType,
     ) -> sys::Result<()> {
-        // Windows may refuse to put another file in the place of one that is open.
-        let file = file.filter(|_| !WATCHES_BY_PATH);
+        // Windows may refuse to put another file in the place of one that is open, and inotify does not report that it was deleted.
+        let file = file.filter(|_| REQUIRES_FILE_DESCRIPTORS);
         let file = file.map(CloseOnDrop::from);
         let state = &mut *self.state.lock();
-
-        if let Some(index) = state.index_of(hash) {
-            if feature_flags::ATOMIC_FILE_WATCHER {
-                // Upgrade a path-only entry (`add_file_by_path_slow` inserts
-                // fd-less, e.g. the `--hot` entrypoint) so `hot_reloader`'s
-                // directory-event recovery sees a valid fd. A valid stored fd
-                // is never replaced.
-                let stored = &mut state.watchlist.items_file_mut()[index as usize];
-                if stored.is_none() {
-                    *stored = file;
-                }
-            }
+        if state.index_of(hash).is_some() {
             return Ok(());
         }
 
@@ -597,12 +740,58 @@ impl State {
             watchlist: WatchList::default(),
             indices: HashMap::new(),
             evictions: Evictions::new(),
+            missing_files: Vec::new(),
             thread: Some(thread),
         }
     }
 
     fn index_of(&self, hash: HashType) -> Option<WatchItemIndex> {
         self.indices.get(&hash).copied()
+    }
+
+    /// The files that are about to be evicted and are gone, not replaced.
+    fn deleted_files(&self) -> Vec<Box<[u8]>> {
+        let kinds = self.watchlist.items_kind();
+        let paths = self.watchlist.items_file_path();
+        (self.evictions.iter())
+            .map(|&index| index as usize)
+            .filter(|&index| kinds.get(index) == Some(&WatchItemKind::File))
+            .map(|index| &paths[index][..])
+            .filter(|path| !sys::exists(path))
+            .map(Box::from)
+            .collect()
+    }
+
+    /// A folder gets no event of its own when it is deleted while somebody has it open, but the one around it does.
+    fn evict_deleted_folders(&mut self, events: &[WatchEvent], changed_files: &[&[u8]]) {
+        for event in events.iter().filter(|it| it.op.contains(Op::DELETE)) {
+            for name in event.names(changed_files) {
+                let Some(folder) = self.watchlist.items_file_path().get(event.index as usize)
+                else {
+                    continue;
+                };
+                let mut path = bun_paths::Path::from_parts(&[&folder[..], name]);
+                let hash = Watcher::get_hash(path.as_bytes());
+                path.push_trailing_sep();
+                let hash_with_sep = Watcher::get_hash(path.as_bytes());
+                let indices = [hash, hash_with_sep].map(|it| self.index_of(it));
+                for index in indices.into_iter().flatten() {
+                    if self.watchlist.items_kind()[index as usize] == WatchItemKind::Directory {
+                        let _ = self.evictions.append(index);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The folders of which `events` say that they have another path now.
+    fn moved_folders(&self, events: &[WatchEvent]) -> Vec<Vec<u8>> {
+        let kinds = self.watchlist.items_kind();
+        (events.iter())
+            .filter(|it| it.op.contains(Op::RENAME))
+            .filter(|it| kinds.get(it.index as usize) == Some(&WatchItemKind::Directory))
+            .map(|it| self.watchlist.items_file_path()[it.index as usize].to_vec())
+            .collect()
     }
 
     fn append_assume_capacity(&mut self, item: WatchItem) {
@@ -615,6 +804,34 @@ impl State {
     fn clear(&mut self) {
         self.watchlist.drop_elements();
         self.indices.clear();
+    }
+}
+
+impl MissingFile {
+    fn new(paths: &[Box<[u8]>]) -> Self {
+        let paths = paths.iter().map(|path| MissingPath {
+            path: ZBox::from_bytes(path),
+            is_file: false,
+        });
+        Self(paths.collect())
+    }
+
+    fn first(&self) -> Option<&[u8]> {
+        self.0.first().map(|it| it.path.as_bytes())
+    }
+
+    /// A path with a file that was not there at the last call.
+    fn find(&mut self) -> Option<&[u8]> {
+        let mut found = None;
+        for MissingPath { path, is_file } in &mut self.0 {
+            let exists = sys::exists_at_type(sys::Fd::cwd(), path);
+            let was_file =
+                core::mem::replace(is_file, matches!(exists, Ok(sys::ExistsAtType::File)));
+            if *is_file && !was_file && found.is_none() {
+                found = Some(path.as_bytes());
+            }
+        }
+        found
     }
 }
 
@@ -738,7 +955,6 @@ pub trait WatchItemColumns {
     fn items_file_path(&self) -> &[Cow<'static, [u8]>];
     fn items_hash(&self) -> &[u32];
     fn items_file(&self) -> &[Option<CloseOnDrop>];
-    fn items_file_mut(&mut self) -> &mut [Option<CloseOnDrop>];
     fn items_parent_hash(&self) -> &[u32];
     fn items_kind(&self) -> &[WatchItemKind];
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -754,9 +970,6 @@ impl WatchItemColumns for WatchList {
     }
     fn items_file(&self) -> &[Option<CloseOnDrop>] {
         self.items::<"file", Option<CloseOnDrop>>()
-    }
-    fn items_file_mut(&mut self) -> &mut [Option<CloseOnDrop>] {
-        self.items_mut::<"file", Option<CloseOnDrop>>()
     }
     fn items_parent_hash(&self) -> &[u32] {
         self.items::<"parent_hash", u32>()

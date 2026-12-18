@@ -361,7 +361,13 @@ pub(crate) fn watch_loop_cycle(this: &Watcher, thread: &mut WatcherThread) -> bu
                     while item_idx > 0 && event_id < thread.watch_events.len() {
                         item_idx -= 1;
                         let path = &watchlist.items_file_path()[item_idx];
-                        let rel = is_parent_or_equal(path.as_ref(), &eventpath);
+                        let mut rel = is_parent_or_equal(path.as_ref(), &eventpath);
+                        // The only event when a folder gets another name.
+                        if matches!(action, Action::RenamedOld | Action::RenamedNew)
+                            && is_parent_or_equal(&eventpath, path.as_ref()) == ParentEqual::Parent
+                        {
+                            rel = ParentEqual::Equal;
+                        }
                         bun_core::scoped_log!(
                             watcher,
                             "checking path: {} = .{}",
@@ -430,7 +436,7 @@ fn process_watch_event_batch(this: &Watcher, thread: &mut WatcherThread, event_c
         last_event_index + 1
     );
 
-    this.dispatch_file_updates(thread, last_event_index + 1, &[]);
+    this.dispatch_file_updates(thread, last_event_index + 1, &[], &[]);
 }
 
 fn create_watch_event(action: Action, index: WatchItemIndex) -> WatchEvent {
@@ -443,6 +449,12 @@ fn create_watch_event(action: Action, index: WatchItemIndex) -> WatchEvent {
     }
     if action == Action::Modified {
         op |= Op::WRITE;
+    }
+    if action == Action::Added {
+        op |= Op::CREATE;
+    }
+    if action == Action::RenamedNew {
+        op |= Op::MOVE_TO;
     }
     WatchEvent {
         op,

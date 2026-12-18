@@ -311,7 +311,13 @@ impl<'a> Transpiler<'a> {
                 // Bust directory cache and try again
                 let top_level_dir = Fs::FileSystem::get().top_level_dir();
                 let buster_name = bun_paths::Path::resolve(&[top_level_dir, entry_point, b".."]);
-                let mut busted = self.resolver.bust_dir_cache(&buster_name);
+                let path = bun_paths::Path::resolve(&[top_level_dir, entry_point]);
+                let mut busted = (self.resolver).watch_missing_file(
+                    top_level_dir,
+                    &path,
+                    bun_ast::ImportKind::EntryPointBuild,
+                );
+                busted |= self.resolver.bust_dir_cache(&buster_name);
                 // `load_as_file` caches the listing under the entry point's own spelling.
                 if bun_paths::is_absolute(entry_point) {
                     let as_spelled = bun_paths::dirname_or_root(entry_point);

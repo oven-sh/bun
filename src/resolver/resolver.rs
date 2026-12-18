@@ -2744,6 +2744,70 @@ impl<'a> Resolver<'a> {
         self.bust_dir_cache_and_parent(&joined)
     }
 
+    /// Has the watcher report the file that `specifier` does not lead to, once it is there. Returns whether to look for it again:
+    /// it can have been created in the meantime. Nothing is watched for a package, or for a file of one.
+    pub fn watch_missing_file(
+        &mut self,
+        source_dir: &[u8],
+        specifier: &[u8],
+        kind: ast::ImportKind,
+    ) -> bool {
+        let Some(watcher) = self.watcher.clone() else {
+            return false;
+        };
+        if strings::contains_char(specifier, 0)
+            || strings::path_contains_node_modules_folder(source_dir)
+        {
+            return false;
+        }
+        let path = path_of_specifier(specifier, kind);
+        let mut targets = self.tsconfig_targets(source_dir, specifier, kind);
+        if !is_package_path(&path) || kind.is_from_css() {
+            let path = bun_paths::Path::resolve(&[source_dir, &path]);
+            targets.push(bun_paths::without_trailing_sep(path.as_bytes()).into());
+        }
+        for target in &targets {
+            watch_missing_file(&watcher, &self.paths_of_module(target));
+            let top_level_dir = self.fs().top_level_dir().len();
+            for (distance, folder) in bun_paths::ancestors(target).enumerate() {
+                if distance > 1 && folder.len() < top_level_dir {
+                    break;
+                }
+                self.bust_dir_cache(folder);
+            }
+        }
+        !targets.is_empty()
+    }
+
+    /// The files that `path` can stand for.
+    fn paths_of_module(&self, path: &[u8]) -> Vec<Box<[u8]>> {
+        let extensions = [
+            options::ExtOrder::DefaultEsm,
+            options::ExtOrder::DefaultDefault,
+        ]
+        .map(|order| self.opts.ext_order_slice(order))
+        .concat();
+        let extension = bun_paths::extension(path);
+        let without_extension = &path[..path.len() - extension.len()];
+        let index = bun_paths::Path::from_parts(&[path, b"index"]);
+        let package_json = bun_paths::Path::from_parts(&[path, b"package.json"]);
+
+        let mut paths: Vec<Box<[u8]>> = vec![path.into()];
+        let mut add = |start: &[u8], extension: &[u8]| {
+            let path = [start, extension].concat().into_boxed_slice();
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        };
+        extensions.iter().for_each(|it| add(path, it));
+        for it in rewritten_file_extensions(extension, || false) {
+            add(without_extension, it);
+        }
+        add(package_json.as_bytes(), b"");
+        extensions.iter().for_each(|it| add(index.as_bytes(), it));
+        paths
+    }
+
     /// The first dependency of the package of `file` makes a "node_modules" that its `DirInfo` lacks.
     fn bust_dir_cache_for_new_node_modules(&mut self, file: &[u8]) -> bool {
         // A plugin can write `/` in the path of a file.
@@ -6186,4 +6250,11 @@ fn watch_directory(watcher: &bun_watcher::Watcher, directory: &'static [u8]) {
     bun_removable_features::removable_definition!(HotReload, watch_directory);
     bun_removable_features::removable_definition!(Bundler, watch_directory);
     watcher.on_maybe_watch_directory(directory);
+}
+
+#[inline(never)]
+fn watch_missing_file(watcher: &bun_watcher::Watcher, paths: &[Box<[u8]>]) {
+    bun_removable_features::removable_definition!(HotReload, watch_missing_file);
+    bun_removable_features::removable_definition!(Bundler, watch_missing_file);
+    watcher.watch_missing_file(paths);
 }

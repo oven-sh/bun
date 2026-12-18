@@ -7,7 +7,26 @@ pub(super) struct WatchContext {
     pub(super) vm_handle: bun_jsc::VmHandle,
 }
 
+impl WatchContext {
+    fn add_changes(&self, add: impl FnOnce(&mut HotReloadEvent)) {
+        let mut pending = self.pending_reload_event.state.lock();
+        if pending.event.is_empty() {
+            pending.timer = Instant::now();
+        }
+        add(&mut pending.event);
+        if !pending.event.is_empty() && !core::mem::replace(&mut pending.scheduled, true) {
+            drop(pending);
+            let event = Arc::clone(&self.pending_reload_event);
+            let _ = self.vm_handle.post::<PendingReloadEvent>(event);
+        }
+    }
+}
+
 impl bun_watcher::WatcherContext for WatchContext {
+    fn on_files_moved_or_created(&mut self, paths: &[Vec<u8>]) {
+        self.add_changes(|changes| paths.iter().for_each(|path| changes.append_file(path)));
+    }
+
     fn on_file_update(
         &mut self,
         events: &[bun_watcher::Event],
@@ -21,58 +40,49 @@ impl bun_watcher::WatcherContext for WatchContext {
         let file_paths = watchlist.items_file_path();
         let kinds = watchlist.items_kind();
 
-        let mut pending = self.pending_reload_event.state.lock();
-        if pending.event.is_empty() {
-            pending.timer = Instant::now();
-        }
+        self.add_changes(|changes| {
+            for event in events {
+                // TODO: why does this out of bounds when you delete every file in the directory?
+                if event.index as usize >= file_paths.len() {
+                    continue;
+                }
 
-        for event in events {
-            // TODO: why does this out of bounds when you delete every file in the directory?
-            if event.index as usize >= file_paths.len() {
-                continue;
-            }
+                let file_path = &file_paths[event.index as usize];
+                let kind = kinds[event.index as usize];
 
-            let file_path = &file_paths[event.index as usize];
-            let kind = kinds[event.index as usize];
+                debug_log!(
+                    "{} change: {} {}",
+                    match kind {
+                        bun_watcher::Kind::File => "file",
+                        bun_watcher::Kind::Directory => "directory",
+                    },
+                    bstr::BStr::new(file_path),
+                    event.op
+                );
 
-            debug_log!(
-                "{} change: {} {}",
                 match kind {
-                    bun_watcher::Kind::File => "file",
-                    bun_watcher::Kind::Directory => "directory",
-                },
-                bstr::BStr::new(file_path),
-                event.op
-            );
+                    bun_watcher::Kind::File => {
+                        if event.op.contains(bun_watcher::Op::DELETE)
+                            || event.op.contains(bun_watcher::Op::RENAME)
+                        {
+                            // TODO: audit this line heavily
+                            evictions.append_assume_capacity(event.index);
+                        }
 
-            match kind {
-                bun_watcher::Kind::File => {
-                    if event.op.contains(bun_watcher::Op::DELETE)
-                        || event.op.contains(bun_watcher::Op::RENAME)
-                    {
-                        // TODO: audit this line heavily
-                        evictions.append_assume_capacity(event.index);
+                        changes.append_file(file_path);
                     }
-
-                    pending.event.append_file(file_path);
-                }
-                bun_watcher::Kind::Directory => {
-                    let names = event.names(changed_files);
-                    if names.is_empty() {
-                        pending.event.append_dir(file_path, None);
-                    }
-                    for &sub_path in names {
-                        pending.event.append_dir(file_path, Some(sub_path));
+                    bun_watcher::Kind::Directory => {
+                        let names = event.names(changed_files);
+                        if names.is_empty() {
+                            changes.append_dir(file_path, None);
+                        }
+                        for &sub_path in names {
+                            changes.append_dir(file_path, Some(sub_path));
+                        }
                     }
                 }
             }
-        }
-
-        if !pending.event.is_empty() && !core::mem::replace(&mut pending.scheduled, true) {
-            drop(pending);
-            let event = Arc::clone(&self.pending_reload_event);
-            let _ = self.vm_handle.post::<PendingReloadEvent>(event);
-        }
+        });
     }
 
     fn on_error(&mut self, err: sys::Error) {

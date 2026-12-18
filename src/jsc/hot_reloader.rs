@@ -44,7 +44,12 @@ pub fn enable_hot_module_reloading(
         },
         ..HotReloader::new(vm.transpiler.get())
     };
+    let main =
+        (reloader.reload_immediately && reloader.main.is_on_disk).then_some(reloader.main.file);
     let watcher = reloader.start();
+    if let Some(main) = main {
+        watcher.watch_missing_file(&[main.into()]);
+    }
     vm.transpiler
         .with_mut(|t| t.resolver.watcher = Some(Arc::clone(&watcher)));
     vm.bun_watcher.set(Some(watcher));
@@ -122,8 +127,10 @@ struct MainFile {
     /// Hash of the directory path, with its trailing `/`.
     dir_hash: bun_watcher::HashType,
 
-    #[cfg(not(windows))]
     file: &'static [u8],
+    is_on_disk: bool,
+    /// `--watch` restarts the process once it is there again.
+    is_missing: bool,
     hash: bun_watcher::HashType,
 
     /// On macOS, vim's atomic save triggers a race condition:
@@ -142,8 +149,8 @@ struct MainFile {
 impl MainFile {
     fn init(file: &'static [u8]) -> MainFile {
         let mut main = MainFile {
-            #[cfg(not(windows))]
             file,
+            is_on_disk: bun_paths::is_absolute(file) && bun_sys::exists(file),
             hash: if !file.is_empty() {
                 Watcher::get_hash(file)
             } else {
@@ -162,8 +169,14 @@ impl MainFile {
     }
 }
 
-/// Reloads that the watcher thread asked for and the JS thread has not started.
+/// Reloads that were asked for and that the JS thread has not started.
 static PENDING_RELOADS: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn request_reload(handle: &crate::VmHandle) {
+    PENDING_RELOADS.fetch_add(1, Ordering::Relaxed);
+    BunDebugger__willHotReload();
+    let _ = handle.post::<HotReloadTask>(Box::new(HotReloadTask));
+}
 
 /// Posted by the watcher thread. `--watch` posts it only if `--watch-kill-signal` has listeners.
 pub struct HotReloadTask;
@@ -195,8 +208,16 @@ impl HotReloadTask {
 }
 
 impl HotReloader {
-    fn reload(&self) {
+    fn reload(&mut self) {
         crate::mark_binding!();
+
+        // Without it, the new process would only end.
+        if self.reload_immediately && self.main.is_on_disk {
+            self.main.is_missing = !bun_sys::exists(self.main.file);
+            if self.main.is_missing {
+                return;
+            }
+        }
 
         // With --watch-kill-signal listeners registered, reload via the event
         // loop so the JS thread emits them before execve (node runs the child's
@@ -213,10 +234,7 @@ impl HotReloader {
         }
 
         let handle = (self.reload_handle.as_ref()).expect("set for a reloader that posts");
-        PENDING_RELOADS.fetch_add(1, Ordering::Relaxed);
-
-        BunDebugger__willHotReload();
-        let _ = handle.post::<HotReloadTask>(Box::new(HotReloadTask));
+        request_reload(handle);
 
         // The JS thread emits kill-signal listeners then execve; if it's stuck in sync code it
         // never drains the posted task. Arm a one-shot timer that forces the reload after a
@@ -336,6 +354,12 @@ impl HotReloader {
         watcher
     }
 
+    /// The next lookup reads the folder again.
+    fn forget_folder_of(file: &[u8]) {
+        let folder = bun_paths::dirname_or_root(file);
+        let _ = Resolver::bust_dir_cache_in(&FileSystem::get().fs, folder);
+    }
+
     #[cfg(not(windows))]
     fn put_tombstone(&mut self, key: &[u8], value: BackRef<Fs::EntriesOption>) {
         self.tombstones.put(key, value);
@@ -361,6 +385,14 @@ impl HotReloader {
 }
 
 impl bun_watcher::WatcherContext for HotReloader {
+    fn on_files_moved_or_created(&mut self, paths: &[Vec<u8>]) {
+        for path in paths {
+            self.changed_paths.record(path);
+            Self::forget_folder_of(path);
+        }
+        self.reload();
+    }
+
     fn on_error(&mut self, err: bun_sys::Error) {
         // `bun_sys::Error::name()` does the errno→tag-name lookup.
         Output::err(err.name(), "Watcher crashed", ());
@@ -406,8 +438,7 @@ impl bun_watcher::WatcherContext for HotReloader {
             match kind {
                 bun_watcher::Kind::File => {
                     if !bun_watcher::WATCHES_BY_PATH
-                        && (event.op.contains(WatchOp::DELETE)
-                            || (event.op.contains(WatchOp::RENAME) && IS_KQUEUE))
+                        && event.op.intersects(WatchOp::DELETE | WatchOp::RENAME)
                     {
                         evictions.append_assume_capacity(event.index);
                     }
@@ -419,11 +450,17 @@ impl bun_watcher::WatcherContext for HotReloader {
                         ));
                     }
 
-                    if event
-                        .op
-                        .intersects(WatchOp::WRITE | WatchOp::DELETE | WatchOp::RENAME)
-                    {
+                    if event.op.intersects(
+                        WatchOp::WRITE
+                            | WatchOp::DELETE
+                            | WatchOp::RENAME
+                            | WatchOp::CREATE
+                            | WatchOp::MOVE_TO,
+                    ) {
                         self.changed_paths.record(file_path);
+                        if event.op.intersects(WatchOp::DELETE | WatchOp::RENAME) {
+                            Self::forget_folder_of(file_path);
+                        }
                         if IS_KQUEUE {
                             if event.op.contains(WatchOp::RENAME) {
                                 // Special case for entrypoint: defer reload until we get
@@ -667,7 +704,7 @@ impl bun_watcher::WatcherContext for HotReloader {
         }
 
         Output::flush();
-        if changed {
+        if changed || self.main.is_missing {
             self.reload();
         }
     }

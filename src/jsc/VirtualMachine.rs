@@ -1805,7 +1805,7 @@ impl VirtualMachine {
                 }
             }
             self.count_unhandled_error();
-            (self.on_unhandled_rejection.get())(self, global_object, err);
+            self.report_unhandled_error(global_object, err);
             return true;
         }
 
@@ -1818,7 +1818,7 @@ impl VirtualMachine {
                 // normal path; process_exit() RETURNS on a worker, so the
                 // main-thread process_exit(7)+panic below would crash.
                 self.exit_handler.exit_code.set(1);
-                (self.on_unhandled_rejection.get())(self, global_object, err);
+                self.report_unhandled_error(global_object, err);
                 return false;
             }
             self.run_error_handler(err, None);
@@ -1854,7 +1854,7 @@ impl VirtualMachine {
             // TODO maybe we want a separate code path for uncaught exceptions
             self.count_unhandled_error();
             self.exit_handler.exit_code.set(1);
-            (self.on_unhandled_rejection.get())(self, global_object, err);
+            self.report_unhandled_error(global_object, err);
         }
         handled
     }
@@ -3894,6 +3894,44 @@ impl VirtualMachine {
         }
     }
 
+    fn report_unhandled_error(&self, global_object: &JSGlobalObject, error: JSValue) {
+        (self.on_unhandled_rejection.get())(self, global_object, error);
+        if self.is_watcher_enabled() {
+            self.watch_missing_module(error);
+        }
+    }
+
+    /// If `error` says that a module is missing, the program is loaded again once the module is there. This is not done for an error
+    /// that the program catches: it can go on without the module, and can be what creates it.
+    #[cold]
+    fn watch_missing_module(&self, error: JSValue) {
+        let error = error.to_error().unwrap_or(error);
+        let Some(error) = error.as_class_ref::<crate::ResolveMessage>() else {
+            return;
+        };
+        let Some((kind, specifier, referrer)) = error.missing_module() else {
+            return;
+        };
+        let folder = match referrer {
+            Some(path) if bun_paths::is_absolute(path) => bun_paths::dirname_or_root(path),
+            _ => self.top_level_dir(),
+        };
+        let mut query_string: &[u8] = b"";
+        let specifier = normalize_specifier_for_resolution(specifier, &mut query_string);
+        let is_there_by_now = self.transpiler.with_mut(|t| {
+            let global_cache = bun_resolver::GlobalCache::disable;
+            let resolver = &mut t.resolver;
+            resolver.watch_missing_file(folder, specifier, kind)
+                && matches!(
+                    resolver.resolve_and_auto_install(folder, specifier, kind, global_cache),
+                    bun_resolver::ResultUnion::Success(_)
+                )
+        });
+        if is_there_by_now {
+            crate::hot_reloader::request_reload(&self.handle());
+        }
+    }
+
     /// Routes an unhandled promise rejection to the configured handler, bumping the unhandled-error counter.
     pub fn unhandled_rejection(
         &self,
@@ -3937,7 +3975,7 @@ impl VirtualMachine {
                 return;
             }
             self.count_unhandled_error();
-            (self.on_unhandled_rejection.get())(self, global_object, reason);
+            self.report_unhandled_error(global_object, reason);
             return;
         }
 
@@ -4025,7 +4063,7 @@ impl VirtualMachine {
             }
         }
         self.count_unhandled_error();
-        (self.on_unhandled_rejection.get())(self, global_object, reason);
+        self.report_unhandled_error(global_object, reason);
     }
 
     /// The promise of the latest load of the entry point. `--hot` looks at it on every tick,

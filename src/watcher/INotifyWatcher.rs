@@ -76,8 +76,12 @@ impl<'a> Iterator for EventIterator<'a> {
 impl INotifyWatcher {
     pub(crate) fn watch_path(&self, pathname: &ZStr) -> bun_sys::Result<EventListIndex> {
         use bun_sys::linux::IN;
-        let watch_file_mask =
-            IN::EXCL_UNLINK | IN::MOVE_SELF | IN::DELETE_SELF | IN::MOVED_TO | IN::MODIFY;
+        let watch_file_mask = IN::EXCL_UNLINK
+            | IN::MOVE_SELF
+            | IN::DELETE_SELF
+            | IN::MOVED_TO
+            | IN::MODIFY
+            | IN::ATTRIB;
         let rc =
             bun_sys::linux::inotify_add_watch(self.fd.fd().native(), pathname, watch_file_mask);
         bun_core::scoped_log!(watcher, "inotify_add_watch({}) = {}", self.fd.fd(), rc);
@@ -244,6 +248,15 @@ impl Watcher {
     pub(crate) fn wake(&self) {
         let _ = self.platform.eventfd.write_all(&1u64.to_ne_bytes());
     }
+
+    /// Whether the path of the item is still that of the watched file.
+    fn leads_to(&self, index: usize, watch_descriptor: EventListIndex) -> bool {
+        let path = match self.state.lock().watchlist.items_file_path().get(index) {
+            Some(path) => bun_paths::Path::from(&path[..]),
+            None => return false,
+        };
+        matches!(self.platform.watch_path(&path), Ok(it) if it == watch_descriptor)
+    }
 }
 
 pub(crate) fn watch_loop(this: &Watcher, thread: &mut WatcherThread) -> bun_sys::Result<()> {
@@ -276,14 +289,26 @@ fn process_inotify_event_batch(
     let mut event_count: usize = 0;
     let mut temp_name_list: [&[u8]; max_count] = [b""; max_count];
     let mut temp_name_off: u8 = 0;
+    let mut ended: Vec<WatchItemIndex> = Vec::new();
 
     for event in events.take(max_count) {
+        if (event.mask & bun_sys::linux::IN::IGNORED) > 0 {
+            let items = (eventlist_index_scratch.iter().enumerate())
+                .filter(|&(_, &x)| x == event.watch_descriptor);
+            ended.extend(items.map(|(index, _)| index as WatchItemIndex));
+            continue;
+        }
         let Some(idx) = eventlist_index_scratch
             .iter()
             .position(|&x| x == event.watch_descriptor)
         else {
             continue;
         };
+        if (event.mask & bun_sys::linux::IN::ATTRIB) > 0
+            && this.leads_to(idx, event.watch_descriptor)
+        {
+            continue;
+        }
         let watch_event = &mut thread.watch_events[event_count];
         *watch_event =
             watch_event_from_inotify_event(&event, WatchItemIndex::try_from(idx).unwrap());
@@ -296,6 +321,9 @@ fn process_inotify_event_batch(
         event_count += 1;
     }
     if event_count == 0 {
+        if !ended.is_empty() {
+            this.dispatch_file_updates(thread, 0, &[], &ended);
+        }
         return;
     }
 
@@ -329,13 +357,15 @@ fn process_inotify_event_batch(
         thread,
         last_event_index + 1,
         &changed_filepaths[..name_off as usize],
+        &ended,
     );
 }
 
 fn watch_event_from_inotify_event(event: &Event<'_>, index: WatchItemIndex) -> WatchEvent {
     use bun_sys::linux::IN;
     let mut op = Op::empty();
-    if (event.mask & IN::DELETE_SELF) > 0 || (event.mask & IN::DELETE) > 0 {
+    // `ATTRIB`: the file lost a name, and `leads_to` says that it was this one.
+    if (event.mask & (IN::DELETE_SELF | IN::DELETE | IN::ATTRIB)) > 0 {
         op |= Op::DELETE;
     }
     if (event.mask & IN::MOVE_SELF) > 0 {

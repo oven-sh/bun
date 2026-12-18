@@ -286,7 +286,7 @@ impl ResolveMessage {
     /// Module-not-found for a runtime import kind whose `.message` /
     /// `.requireStack` should match Node.js. Returns `(import_kind, specifier,
     /// usable_referrer)`; `None` keeps the original Bun-formatted text.
-    fn node_error_shape(&self) -> Option<(ImportKind, &[u8], Option<&[u8]>)> {
+    pub(crate) fn missing_module(&self) -> Option<(ImportKind, &[u8], Option<&[u8]>)> {
         let bun_ast::Metadata::Resolve(resolve) = &self.msg.metadata else {
             return None;
         };
@@ -320,7 +320,7 @@ impl ResolveMessage {
     /// original text should be kept.
     fn node_message(&self) -> Option<Vec<u8>> {
         use bstr::BStr;
-        let (kind, specifier, referrer) = self.node_error_shape()?;
+        let (kind, specifier, referrer) = self.missing_module()?;
         let mut out = Vec::new();
         match kind {
             ImportKind::Require | ImportKind::RequireResolve => {
@@ -362,7 +362,7 @@ impl ResolveMessage {
     // Node: MODULE_NOT_FOUND errors carry `requireStack` (the chain of
     // requiring files; Bun tracks only the direct referrer). CJS kinds only.
     pub fn get_require_stack(&self) -> Option<impl Iterator<Item = &[u8]>> {
-        let (kind, _, referrer) = self.node_error_shape()?;
+        let (kind, _, referrer) = self.missing_module()?;
         matches!(kind, ImportKind::Require | ImportKind::RequireResolve)
             .then(|| referrer.into_iter())
     }

@@ -6442,8 +6442,15 @@ pub mod bv2_impl {
                                             bstr::BStr::new(&source.path.text),
                                             bstr::BStr::new(&import_record.path.text)
                                         );
+                                        let has_dev_server = self.dev_server.is_some();
                                         let resolver =
                                             &mut self.transpiler_for_target(target).resolver;
+                                        let is_watched = !has_dev_server
+                                            && resolver.watch_missing_file(
+                                                source_dir,
+                                                path_on_disk,
+                                                import_record.kind,
+                                            );
                                         let busted = resolver.bust_dir_cache_from_specifier(
                                             source.path.text,
                                             path_on_disk,
@@ -6456,7 +6463,7 @@ pub mod bv2_impl {
                                                 import_record.kind,
                                             );
                                         // Only re-query if we previously had something cached.
-                                        if busted || has_new_package {
+                                        if busted || has_new_package || is_watched {
                                             had_busted_dir_cache = true;
                                             continue 'inner;
                                         }

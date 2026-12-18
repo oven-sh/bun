@@ -94,6 +94,11 @@ pub(crate) fn watch_loop_cycle(this: &Watcher, thread: &mut WatcherThread) -> bu
         }
     }
 
-    this.dispatch_file_updates(thread, out_len, &[]);
+    // The watch of a deleted file or folder has ended.
+    let ended: Vec<_> = (thread.watch_events[..out_len].iter())
+        .filter(|it| it.op.contains(Op::DELETE))
+        .map(|it| it.index)
+        .collect();
+    this.dispatch_file_updates(thread, out_len, &[], &ended);
     Ok(())
 }

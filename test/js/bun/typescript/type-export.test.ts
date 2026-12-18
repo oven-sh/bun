@@ -418,7 +418,7 @@ describe("an import that only decorator metadata reads", () => {
       export class Class { static id = "class" }
       export const value = String("value");
     `,
-    "other/types.ts": `export const Values = { Inner: class { static id = "inner" } };`,
+    "other/types.ts": `export const Values = { Inner: { id: "inner" } };`,
     "node_modules/pkg/index.js": `module.exports = { Router: { id: "router" }, version: 1 };`,
     "index.ts": `
       import { dec } from "./log.js";

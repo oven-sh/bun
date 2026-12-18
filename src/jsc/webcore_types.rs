@@ -584,7 +584,7 @@ pub mod store {
         ref_count: bun_ptr::ThreadSafeRefCount<Store>,
         pub is_all_ascii: IsAllAscii,
         gc_key: crate::bindgen::SharedPayloadKey,
-        /// The heap that a JS object last reported the bytes to as allocated. 0 for none.
+        /// The heaps that a JS object has reported the bytes to as allocated: bit `HeapId % 64` for each.
         heard_by: AtomicU64,
     }
 
@@ -959,14 +959,15 @@ pub mod store {
             Some(core::mem::size_of::<Self>() + bytes.stored_name.len() + bytes.len() as usize)
         }
 
-        /// True for the first JS object of `heap` to hold the store: that heap has not heard of the bytes. Also
-        /// true again after an object of another heap got the same answer, so two threads that make holders of
-        /// one store in turn both report it at each turn.
+        /// True for the first JS object of `heap` to hold the store: that heap has not heard of the bytes. A heap
+        /// whose id is 64 more than that of a heap which has heard of them gets false. It still counts the bytes
+        /// when it marks the object.
         pub(super) fn claim(&self, heap: crate::bindgen::HeapId) -> bool {
-            let heap = heap.get();
-            self.heard_by
-                .swap(heap, core::sync::atomic::Ordering::SeqCst)
-                != heap
+            let bit = 1 << (heap.get() % 64);
+            let heard = self
+                .heard_by
+                .fetch_or(bit, core::sync::atomic::Ordering::SeqCst);
+            heard & bit == 0
         }
 
         pub(super) fn gc_key(&self) -> &crate::bindgen::SharedPayloadKey {

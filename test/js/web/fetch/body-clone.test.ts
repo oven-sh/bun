@@ -1962,10 +1962,14 @@ describe("the GC counts the bytes that a Blob, a Request and a Response hold onc
       once(reported);
     });
 
-    // A report of allocated bytes asks for a collection. Nothing holds the small Blobs, so one frees them.
+    // A report of allocated bytes asks for a collection. Nothing holds the small Blobs and the slices, so one frees
+    // some of them.
     test("a thread reports the allocation of bytes that came from another thread, once", async () => {
-      const { collected, made } = await measure({
-        script: `const urls = times(3, () => URL.createObjectURL(new Blob([bytes()])));
+      const result = await measure({
+        script: `const blobs = times(3, () => new Blob([bytes()]));
+        const urls = blobs.map(blob => URL.createObjectURL(blob));
+        // 0 while it is this thread's turn to make a slice, 1 while it is the other's.
+        const turn = new Int32Array(new SharedArrayBuffer(4));
         const worker = new Worker(URL.createObjectURL(new Blob([\`
           const { heapStats } = require("bun:jsc");
           const { resolveObjectURL } = require("node:buffer");
@@ -1983,16 +1987,36 @@ describe("the GC counts the bytes that a Blob, a Request and a Response hold onc
           Bun.gc(true);
           const count = live();
           for (let i = 0; i < 256; i++) blobs[i % 3].slice();
-          postMessage({ collected, made: live() - count, blobs: blobs.length });
+          const made = live() - count;
+          onmessage = ({ data: turn }) => {
+            for (let i = 0; i < 256; i++) {
+              Atomics.wait(turn, 0, 0);
+              blobs[i % 3].slice();
+              Atomics.store(turn, 0, 0);
+              Atomics.notify(turn, 0);
+            }
+          };
+          postMessage({ collected, made });
         \`], { type: "text/javascript" })));
         const inWorker = await new Promise((resolve, reject) => {
           worker.onmessage = event => resolve(event.data);
           worker.onerror = event => reject(new Error(event.message));
         });
-        console.log(JSON.stringify(inWorker));
+        worker.postMessage(turn);
+        Bun.gc(true);
+        const count = live("Blob");
+        for (let i = 0; i < 256; i++) {
+          blobs[i % 3].slice();
+          Atomics.store(turn, 0, 1);
+          Atomics.notify(turn, 0);
+          Atomics.wait(turn, 0, 1);
+        }
+        console.log(JSON.stringify({ ...inWorker, madeInTurns: live("Blob") - count }));
         worker.terminate();`,
       });
-      expect({ collected, made }).toEqual({ collected: true, made: 256 });
+      // The other thread reported the bytes when it got them, and not for the 256 slices that it made then. Neither
+      // thread reported them again for a slice that it made after the other thread made one.
+      expect(result).toEqual({ collected: true, made: 256, madeInTurns: 256 });
     });
   });
 

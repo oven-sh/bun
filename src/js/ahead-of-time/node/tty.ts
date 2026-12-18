@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/tty.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 339e01857508388db1480bc1a8971d37749dfb33055b001e967b660853e6880b.
+// Written against that file with the SHA-256 a7359ac396f9409593cf1ee7a6da87edea9b4876fa394d36a6bf3932d5a73fa5.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 // Hardcoded module "node:tty"
 
@@ -10,6 +10,7 @@ const {
   setRawMode: ttySetMode,
   isatty,
   getWindowSize: _getWindowSize,
+  pathOfTerminal,
   rawModeStateSize,
 }: {
   /** The errno, or 0. */
@@ -17,6 +18,8 @@ const {
   isatty(fd: unknown): boolean;
   /** Fills `size` with [columns, rows]. */
   getWindowSize(fd: number | null, size: number[]): boolean;
+  /** Where to open the terminal again for reads that can be cancelled. */
+  pathOfTerminal(fd: number | null): string | undefined;
   rawModeStateSize: number;
 } = $cpp("ProcessBindingTTYWrap.cpp", "createBunTTYFunctions");
 
@@ -26,6 +29,14 @@ const { validateInteger } = require("internal/validators");
 // going back to cooked never disturbs another one on the same terminal. Keep
 // that state per ReadStream rather than per process.
 const kRawModeState = Symbol("rawModeState");
+const kTerminal = Symbol("terminal");
+const kIsUnref = Symbol("isUnref");
+
+/** What a ReadStream of a terminal reads from. `null` if it reads from its descriptor like a file. */
+type Terminal = {
+  source: $Bindgen.FileInternalReadableStreamSource | undefined;
+  reader: import("node:stream/web").ReadableStreamDefaultReader<Uint8Array<ArrayBuffer>>;
+} | null;
 
 type Environment = Record<string, string | undefined>;
 type DoneCallback = (error?: Error | null) => void;
@@ -38,6 +49,8 @@ declare global {
       /** On `process.stdin`, which is a native readable. */
       $bunNativePtr?: $Bindgen.FileInternalReadableStreamSource;
       [kRawModeState]?: Uint8Array;
+      [kTerminal]?: Terminal;
+      [kIsUnref]?: boolean;
       ref(): this;
       unref(): this;
       setRawMode(flag: boolean): this;
@@ -69,6 +82,37 @@ function ReadStream(this: $Node.TTYReadStream, fd: number | null): void {
   this.isTTY = isatty(fd);
 }
 
+function openTerminal(stream: $Node.TTYReadStream): Terminal {
+  const path = stream.isTTY ? pathOfTerminal(stream.fd) : undefined;
+  if (path === undefined) return null;
+  const native = Bun.file(path).stream();
+  const source = native.$bunNativePtr;
+  const reader = native.getReader();
+  if (stream[kIsUnref]) source?.updateRef?.(false);
+  return { source, reader };
+}
+
+function rethrow(error: unknown) {
+  throw error;
+}
+
+async function readTerminal(stream: $Node.TTYReadStream, { reader }: NonNullable<Terminal>) {
+  let value: Uint8Array<ArrayBuffer> | undefined;
+  try {
+    ({ value } = await reader.read());
+  } catch (error) {
+    if (!stream.destroyed) require("internal/streams/destroy").errorOrDestroy(stream, error);
+    return;
+  }
+  if (stream.destroyed) return;
+  if (value !== undefined) stream.bytesRead += value.byteLength;
+  try {
+    stream.push(value === undefined ? null : Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+  } catch (error) {
+    process.nextTick(rethrow, error);
+  }
+}
+
 // The class stands below fs.ReadStream, and internal/fs/streams loads node:stream. So it is put there when it is first read.
 function setUpReadStream() {
   $toClass(ReadStream, "ReadStream", require("internal/fs/streams").ReadStream);
@@ -84,7 +128,8 @@ const prototypeOfReadStream = {
     // where TTY streams have socket-like behavior
     Prototype.ref = function (this: $Node.TTYReadStream) {
       // Get the underlying native stream source if available
-      const source = this.$bunNativePtr;
+      const source = this.$bunNativePtr ?? this[kTerminal]?.source;
+      this[kIsUnref] = false;
       if (source?.updateRef) {
         source.updateRef(true);
       }
@@ -93,7 +138,8 @@ const prototypeOfReadStream = {
 
     Prototype.unref = function (this: $Node.TTYReadStream) {
       // Get the underlying native stream source if available
-      const source = this.$bunNativePtr;
+      const source = this.$bunNativePtr ?? this[kTerminal]?.source;
+      this[kIsUnref] = true;
       if (source?.updateRef) {
         source.updateRef(false);
       }
@@ -120,7 +166,15 @@ const prototypeOfReadStream = {
       return this;
     };
 
+    Prototype._read = function (this: $Node.TTYReadStream, size: number) {
+      let terminal = this[kTerminal];
+      if (terminal === undefined) terminal = this[kTerminal] = openTerminal(this);
+      if (terminal === null) return require("internal/fs/streams").ReadStream.prototype._read.$call(this, size);
+      readTerminal(this, terminal);
+    };
+
     Prototype._destroy = function (this: $Node.TTYReadStream, err: Error | null, cb: DoneCallback) {
+      this[kTerminal]?.reader.cancel().catch(() => {});
       if (isStdio(this.fd)) return cb(err);
       require("internal/fs/streams").ReadStream.prototype._destroy.$call(this, err, cb);
     };

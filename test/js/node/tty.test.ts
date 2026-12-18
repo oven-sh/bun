@@ -303,6 +303,75 @@ describe.concurrent("ReadStream destroy()", () => {
   });
 });
 
+describe.concurrent.skipIf(isWindows)("ReadStream of a terminal that is not stdin", () => {
+  // `typed` is what is typed after each line of the script's output.
+  async function run(script: string, typed: Record<string, string>) {
+    let output = "";
+    const decoder = new TextDecoder();
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const input = new (require("tty").ReadStream)(require("fs").openSync("/dev/tty", "r"));
+         input.setRawMode(true);
+         ${script}`,
+      ],
+      env: bunEnv,
+      terminal: {
+        data(terminal, chunk: Uint8Array) {
+          output += decoder.decode(chunk, { stream: true });
+          for (const [line, keys] of Object.entries(typed)) {
+            if (!output.includes(line + "\r\n")) continue;
+            delete typed[line];
+            terminal.write(keys);
+          }
+        },
+      },
+    });
+    const exitCode = await proc.exited;
+    return { lines: output.split("\r\n").filter(Boolean), exitCode };
+  }
+
+  test("destroy() from a timer ends the read, and the process exits", async () => {
+    const script = `
+      input.once("data", key => setTimeout(() => {
+        console.log(String(key), input.bytesRead);
+        input.on("close", () => console.log("closed"));
+        input.destroy();
+      }, 10));
+      console.log("ready");
+    `;
+    expect(await run(script, { ready: "a" })).toEqual({ lines: ["ready", "a 1", "closed"], exitCode: 0 });
+  });
+
+  test("a child gets the key that is typed after destroy()", async () => {
+    const child = `
+      process.stdin.setRawMode(true);
+      process.stdin.once("data", key => { console.log("child " + key); process.exit(); });
+      console.log("child is ready");
+    `;
+    const script = `
+      input.once("data", key => setTimeout(() => {
+        input.destroy();
+        require("child_process").spawn(process.execPath, ["-e", ${JSON.stringify(child)}], { stdio: "inherit" });
+      }, 10));
+      console.log("ready");
+    `;
+    const { lines, exitCode } = await run(script, { ready: "a", "child is ready": "b" });
+    expect(lines).toEqual(["ready", "child is ready", "child b"]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("unref() lets the process exit while it waits for a key", async () => {
+    const script = `
+      input.on("data", () => {});
+      input.unref();
+      setTimeout(() => console.log("end"), 10);
+    `;
+    expect(await run(script, {})).toEqual({ lines: ["end"], exitCode: 0 });
+  });
+});
+
 describe.concurrent("WriteStream destroy()", () => {
   async function destroyStdioStreams(exhaustDescriptors: boolean) {
     const script = `

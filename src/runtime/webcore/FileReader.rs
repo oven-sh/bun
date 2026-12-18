@@ -150,7 +150,7 @@ impl Lazy {
             PathOrFileDescriptor::Path(path) => {
                 match sys::File::open(
                     path.slice_z(&mut bun_paths::Path::new()),
-                    sys::O::RDONLY | sys::O::NONBLOCK | sys::O::CLOEXEC,
+                    sys::O::RDONLY | sys::O::NONBLOCK | sys::O::NOCTTY | sys::O::CLOEXEC,
                     0,
                 ) {
                     Ok(opened) => {

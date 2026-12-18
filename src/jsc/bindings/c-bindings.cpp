@@ -22,6 +22,7 @@
 #include <termios.h>
 #include <sys/ioctl.h>
 #if OS(DARWIN)
+#include <libproc.h>
 #include <mach-o/loader.h>
 #endif
 #if defined(BUN_SAFE_STACK)
@@ -1017,16 +1018,31 @@ static bool can_open_as_nonblocking_tty(int32_t fd)
     return result;
 }
 
+// The terminal as a file that can be opened again and polled. Not for the master of a pseudo terminal, which has no such file.
+extern "C" bool Bun__pathOfTerminal(int32_t fd, char* path, size_t size)
+{
+    if (!can_open_as_nonblocking_tty(fd) || ttyname_r(fd, path, size))
+        return false;
+#if OS(DARWIN)
+    // kqueue takes the device of the controlling terminal, but not this name for it.
+    if (!strcmp(path, "/dev/tty")) {
+        struct proc_bsdinfo process;
+        char device[64];
+        if (proc_pidinfo(getpid(), PROC_PIDTBSDINFO, 0, &process, sizeof(process)) != static_cast<int>(sizeof(process)))
+            return false;
+        if (!devname_r(static_cast<dev_t>(process.e_tdev), S_IFCHR, device, sizeof(device)))
+            return false;
+        return snprintf(path, size, "/dev/%s", device) < static_cast<int>(size);
+    }
+#endif
+    return true;
+}
+
 extern "C" int32_t open_as_nonblocking_tty(int32_t fd, int32_t mode)
 {
-    if (!can_open_as_nonblocking_tty(fd)) {
-        return -1;
-    }
-
     char pathbuf[PATH_MAX + 1];
-    if (ttyname_r(fd, pathbuf, sizeof(pathbuf)) != 0) {
+    if (!Bun__pathOfTerminal(fd, pathbuf, sizeof(pathbuf)))
         return -1;
-    }
 
     return open(pathbuf, mode | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
 }

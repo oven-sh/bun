@@ -2506,7 +2506,10 @@ function checkThatBunUses(folder: string, execPath: string) {
   });
   // A Bun that doesn't start fails the tests with a better message.
   if (status !== 0) return console.warn(`Could not ask bun for its folder for temporary files: ${stderr || stdout}`);
-  if (stdout.trim().toLowerCase().startsWith(folder.toLowerCase())) return;
+  // Both without links and short names: Bun answers with the folder that a link leads to.
+  const used = stdout.slice(0, stdout.toLowerCase().lastIndexOf("node-compile-cache"));
+  const real = (path: string) => realpathSync.native(path).toLowerCase();
+  if (existsSync(used) && real(used) === real(folder)) return;
   throw new Error(
     `The tests need a folder for temporary files that belongs to the current user. Bun doesn't use ${folder}, but ${stdout.trim()}. ` +
       `Set TEMP to a folder that other users can't rename, and that isn't in one that they can rename.`,

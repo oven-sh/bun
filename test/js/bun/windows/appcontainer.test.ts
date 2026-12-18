@@ -21,6 +21,7 @@ let preconditionHolds = false;
 let skipReason = "not windows";
 let workDir = "";
 let containerSidString = "";
+let containerTemp = "";
 let launchInContainer: ((cmdline: string, cwd: string, timeoutMs: number) => number) | undefined;
 let setVariable: ((name: string, value: string | undefined) => void) | undefined;
 // UpdateProcThreadAttribute stores raw pointers into these; keep them
@@ -72,6 +73,7 @@ if (isWindows) {
         args: [FFIType.ptr, FFIType.ptr],
         returns: FFIType.i32,
       },
+      GetAppContainerFolderPath: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
     }).symbols;
 
     const advapi32 = dlopen("advapi32.dll", {
@@ -115,17 +117,19 @@ if (isWindows) {
 
     const strOut = Buffer.alloc(8);
     if (advapi32.ConvertSidToStringSidW(containerSid, ptr(strOut)) === 0) throw new Error("ConvertSidToStringSid");
-    const strPtr = strOut.readBigUInt64LE(0);
-    {
+    const { read } = require("bun:ffi");
+    const readWide = (pointer: bigint) => {
       const chars: number[] = [];
-      const { read } = require("bun:ffi");
       for (let i = 0; ; i += 2) {
-        const c = read.u16(Number(strPtr), i);
-        if (c === 0) break;
+        const c = read.u16(Number(pointer), i);
+        if (c === 0) return String.fromCharCode(...chars);
         chars.push(c);
       }
-      containerSidString = String.fromCharCode(...chars);
-    }
+    };
+    containerSidString = readWide(strOut.readBigUInt64LE(0));
+    const folderOut = Buffer.alloc(8);
+    if (userenv.GetAppContainerFolderPath(ptr(wstr(containerSidString)), ptr(folderOut)) === 0)
+      containerTemp = join(readWide(folderOut.readBigUInt64LE(0)), "Temp");
 
     // SECURITY_CAPABILITIES { PSID; PSID_AND_ATTRIBUTES; DWORD count; DWORD }
     const secCaps = Buffer.alloc(24);
@@ -478,31 +482,36 @@ writeFileSync(
         const report = join(workDir, "embeds.json");
         return { exitCode, ...(existsSync(report) && JSON.parse(readFileSync(report, "utf8"))) };
       };
-      // The test runner sets it to a folder that is closed to the container.
+      // The container is the same one at each run of this file.
+      expect(containerTemp).not.toBe("");
+      const namesInTemp = () => readdirSync(containerTemp).filter(name => name.startsWith(".bun-"));
+      const removeAll = () => {
+        for (const name of namesInTemp()) rmSync(join(containerTemp, name), { recursive: true, force: true });
+      };
       const { BUN_TMPDIR } = process.env;
       try {
+        removeAll();
         setVariable!("BUN_TMPDIR", undefined);
         const first = start();
         expect(first).toMatchObject({ exitCode: 0, loaded: [true, true], started: [7, 7], others: 0 });
         // One folder, which holds one file each.
         expect(first.folders).toHaveLength(1);
         expect(first.folders[0]).toHaveLength(2);
-        // The next process uses the same ones.
-        expect(start()).toEqual(first);
 
-        // The container has a folder of its own where the variable names one that it can't open.
+        // The next process uses the same ones, also where the variable names a folder that the container can't open. That of
+        // the test runner is one.
         setVariable!("BUN_TMPDIR", BUN_TMPDIR ?? dirname(workDir));
         expect(start()).toEqual(first);
 
         // A process outside the container uses another folder.
-        const { temporary, names, folders } = first;
-        execSync(`"${outfile}"`, { cwd: workDir, stdio: "pipe", env: { ...process.env, BUN_TMPDIR: temporary } });
-        expect(readdirSync(temporary).filter(name => name.startsWith(".bun-"))).toEqual(names);
-        expect(readdirSync(join(temporary, names[0])).sort()).toEqual(folders[0]);
+        const env = { ...process.env, BUN_TMPDIR: containerTemp };
+        execSync(`"${outfile}"`, { cwd: workDir, stdio: "pipe", env });
+        expect(namesInTemp()).toEqual(first.names);
+        expect(readdirSync(join(containerTemp, first.names[0])).sort()).toEqual(first.folders[0]);
       } finally {
         setVariable!("BUN_TMPDIR", BUN_TMPDIR);
+        removeAll();
       }
     },
-    180_000,
   );
 });

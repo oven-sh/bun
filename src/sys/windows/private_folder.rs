@@ -316,7 +316,7 @@ impl User {
     /// Opens the folder at `path`, which nobody else can access. `disposition` is `FILE_CREATE` or `FILE_OPEN_IF`. The latter is
     /// for a parent that only trusted accounts can write to.
     fn make_private(&self, path: &[u8], disposition: u32) -> Option<Folder> {
-        let path = crate::nt_path(path, Tag::mkdir).ok()?;
+        let nt_path = crate::nt_path(path, Tag::mkdir).ok()?;
         let user = self.sid.to_text()?;
         let mut text = format!("O:{user}D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
         if let Some(container) = &self.container {
@@ -351,10 +351,22 @@ impl User {
             sharing_mode: SHARE_ALL_BUT_DELETION,
         };
         // SAFETY: `descriptor` is a valid security descriptor, which outlives the call.
-        let handle = unsafe { super::NtCreateFileAs(None, &path, options, descriptor.0) }.ok()?;
-        let folder = Folder::new(handle)?;
-        self.alone_has(ANY_RIGHT, folder.handle.as_raw_handle())
-            .then_some(folder)
+        let handle =
+            unsafe { super::NtCreateFileAs(None, &nt_path, options, descriptor.0) }.ok()?;
+        let is_private =
+            is_plain_folder(&handle) && self.alone_has(ANY_RIGHT, handle.as_raw_handle());
+        let is_always_new = disposition == win32::FILE_CREATE;
+        // In a parent that others can write to, only the path that the system has for the folder is sure to lead to it.
+        let path = query_path(&handle).or_else(|| (!is_always_new).then(|| path.to_vec()));
+        match path.filter(|_| is_private) {
+            Some(path) => Some(Folder { handle, path }),
+            None => {
+                if is_always_new {
+                    let _ = super::fs::reopen_and_delete(handle);
+                }
+                None
+            }
+        }
     }
 
     fn alone_can_change(&self, folder: &Folder) -> bool {
@@ -387,25 +399,34 @@ const SHARE_ALL_BUT_DELETION: DWORD = win32::FILE_SHARE_READ | win32::FILE_SHARE
 
 struct Folder {
     handle: OwnedHandle,
-    /// Without links.
     path: Vec<u8>,
+}
+
+fn join(parent: &[u8], name: &str) -> Vec<u8> {
+    bun_paths::Path::from_parts(&[parent, name.as_bytes()]).to_vec()
+}
+
+/// Whether it's a folder and not a link to one.
+fn is_plain_folder(handle: &OwnedHandle) -> bool {
+    let kind = win32::FILE_ATTRIBUTE_DIRECTORY | win32::FILE_ATTRIBUTE_REPARSE_POINT;
+    super::GetFileInformationByHandle(handle.as_raw_handle())
+        .is_ok_and(|found| found.dwFileAttributes & kind == win32::FILE_ATTRIBUTE_DIRECTORY)
+}
+
+/// Without links. An AppContainer isn't told it for other drives than that of Windows.
+fn query_path(handle: &OwnedHandle) -> Option<Vec<u8>> {
+    let mut buf = bun_paths::w_path_buffer_pool::get();
+    let handle = handle.as_raw_handle();
+    let path = super::GetFinalPathNameByHandle(handle, Default::default(), &mut buf[..]).ok()?;
+    Some(bun_core::strings::to_utf8_alloc(path))
 }
 
 impl Folder {
     fn new(handle: OwnedHandle) -> Option<Folder> {
-        let found = super::GetFileInformationByHandle(handle.as_raw_handle()).ok()?;
-        let kind = win32::FILE_ATTRIBUTE_DIRECTORY | win32::FILE_ATTRIBUTE_REPARSE_POINT;
-        if found.dwFileAttributes & kind != win32::FILE_ATTRIBUTE_DIRECTORY {
+        if !is_plain_folder(&handle) {
             return None;
         }
-        let mut buf = bun_paths::w_path_buffer_pool::get();
-        let path = super::GetFinalPathNameByHandle(
-            handle.as_raw_handle(),
-            Default::default(),
-            &mut buf[..],
-        )
-        .ok()?;
-        let path = bun_core::strings::to_utf8_alloc(path);
+        let path = query_path(&handle)?;
         Some(Folder { handle, path })
     }
 
@@ -426,15 +447,22 @@ impl Folder {
         Folder::new(Folder::open_for(access, SHARE_ALL_BUT_DELETION, path)?)
     }
 
+    /// The path, without links, of the folder that `path` leads to.
+    fn find(path: &[u8]) -> Option<Vec<u8>> {
+        let sharing = SHARE_ALL_BUT_DELETION | win32::FILE_SHARE_DELETE;
+        Folder::new(Folder::open_for(
+            win32::FILE_READ_ATTRIBUTES,
+            sharing,
+            path,
+        )?)
+        .map(|it| it.path)
+    }
+
     fn make_and_open(path: &[u8]) -> Option<Folder> {
         Folder::open(path).or_else(|| {
             crate::mkdir_recursive(path).ok()?;
             Folder::open(path)
         })
-    }
-
-    fn join(&self, name: &str) -> Vec<u8> {
-        [&self.path[..], b"\\", name.as_bytes()].concat()
     }
 
     /// Leaves it open until the process ends. Nobody can rename or remove it until then, nor rename a folder that it is in.
@@ -479,15 +507,59 @@ pub fn is_folder_as_closed_as(file: &[u8]) -> bool {
     bun_paths::dirname(file).is_some_and(alone_can_change) || !alone_can_change(file)
 }
 
+/// What became of a folder for temporary files that the environment names.
 pub struct TemporaryFolder {
-    pub path: Vec<u8>,
-    /// Whether no other user can put anything in it.
-    pub belongs_to_user: bool,
+    preferred: Vec<u8>,
+    /// `preferred` without links, if it belongs to this user.
+    found: Option<Vec<u8>>,
+    own: std::sync::OnceLock<Option<Vec<u8>>>,
+}
+
+impl TemporaryFolder {
+    /// Looks at the folder at the first call for it.
+    pub fn of(preferred: &[u8]) -> &'static TemporaryFolder {
+        /// For `BUN_TMPDIR`, and for the orders in which Bun and Node.js read the other variables.
+        static FOLDERS: [std::sync::OnceLock<TemporaryFolder>; 3] =
+            [const { std::sync::OnceLock::new() }; 3];
+        let mut folders = FOLDERS.iter().map(|folder| {
+            folder.get_or_init(|| TemporaryFolder {
+                preferred: preferred.to_vec(),
+                found: find_preferred_folder(preferred),
+                own: std::sync::OnceLock::new(),
+            })
+        });
+        folders
+            .find(|folder| folder.preferred == preferred)
+            .expect("the variables stay the same")
+    }
+
+    /// The folder that the environment names, if no other user can put anything in it.
+    pub fn preferred(&self) -> Option<&[u8]> {
+        self.found.as_deref()
+    }
+
+    /// `preferred()`, or else the one that Windows has for this user, whatever the environment says.
+    fn of_user(&self) -> Option<&[u8]> {
+        let own = || {
+            self.own
+                .get_or_init(|| find_or_make_own_folder(&self.preferred))
+        };
+        self.preferred().or_else(|| own().as_deref())
+    }
+
+    /// Whether no other user can put anything in `path()`.
+    pub fn belongs_to_user(&self) -> bool {
+        self.of_user().is_some()
+    }
+
+    pub fn path(&self) -> &[u8] {
+        self.of_user().unwrap_or(&self.preferred)
+    }
 }
 
 /// The folder that `preferred` names in the environment, if no other user can write to it or replace it. One that is missing is
 /// made, if that holds for the folder that it is to be in. A name that isn't fully qualified depends on where Bun was started.
-pub fn find_preferred_folder(preferred: &[u8]) -> Option<Vec<u8>> {
+fn find_preferred_folder(preferred: &[u8]) -> Option<Vec<u8>> {
     let user = User::current()?;
     if !bun_paths::is_fully_qualified(preferred) {
         return None;
@@ -513,15 +585,6 @@ pub fn find_preferred_folder(preferred: &[u8]) -> Option<Vec<u8>> {
     })
 }
 
-/// `find_preferred_folder`, or else the one that Windows has for this user, whatever the environment says.
-pub fn choose_temporary_folder(preferred: &[u8]) -> TemporaryFolder {
-    let folder = find_preferred_folder(preferred).or_else(|| find_or_make_own_folder(preferred));
-    TemporaryFolder {
-        belongs_to_user: folder.is_some(),
-        path: folder.unwrap_or_else(|| preferred.to_vec()),
-    }
-}
-
 fn find_or_make_own_folder(preferred: &[u8]) -> Option<Vec<u8>> {
     let user = User::current()?;
     let own = match &user.container {
@@ -530,8 +593,8 @@ fn find_or_make_own_folder(preferred: &[u8]) -> Option<Vec<u8>> {
         None if is_token_restricted() => return None,
         None => find_own_folder(&user),
     };
-    if let Some(folder) = own {
-        return Some(folder.path);
+    if own.is_some() {
+        return own;
     }
     // An account without a profile.
     let shared = Folder::open(preferred).filter(|_| bun_paths::is_fully_qualified(preferred))?;
@@ -540,19 +603,23 @@ fn find_or_make_own_folder(preferred: &[u8]) -> Option<Vec<u8>> {
         super::user_unique_id(),
         bun_core::fast_random()
     );
-    let folder = user.make_private(&shared.join(&name), win32::FILE_CREATE)?;
+    let folder = user.make_private(&join(&shared.path, &name), win32::FILE_CREATE)?;
     Some(folder.hold())
 }
 
-/// Windows makes it along with the container.
-fn find_folder_of_container(user: &User, container: &TokenSid) -> Option<Folder> {
+/// Windows makes it along with the container, and names it.
+fn find_folder_of_container(user: &User, container: &TokenSid) -> Option<Vec<u8>> {
     let name: Vec<u16> = container.to_text()?.encode_utf16().chain([0]).collect();
     let folder = app_container_directory(bun_core::WStr::from_slice_with_nul(&name))?;
-    let folder = bun_core::strings::to_utf8_alloc(&folder);
-    Folder::open(&[&folder[..], b"\\Temp"].concat()).filter(|folder| user.alone_can_change(folder))
+    let path = join(&bun_core::strings::to_utf8_alloc(&folder), "Temp");
+    let access = win32::READ_CONTROL | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY;
+    let handle = Folder::open_for(access, SHARE_ALL_BUT_DELETION, &path)?;
+    let belongs_to_user =
+        is_plain_folder(&handle) && user.alone_has(RIGHTS_TO_CHANGE, handle.as_raw_handle());
+    belongs_to_user.then_some(path)
 }
 
-fn find_own_folder(user: &User) -> Option<Folder> {
+fn find_own_folder(user: &User) -> Option<Vec<u8>> {
     // SAFETY: the SID of a token is valid.
     let is_system = unsafe { IsWellKnownSid(user.sid.as_ptr(), LOCAL_SYSTEM) } != 0;
     if is_system
@@ -561,14 +628,16 @@ fn find_own_folder(user: &User) -> Option<Folder> {
         && user.alone_can_change(&folder)
         && user.alone_can_replace_parents_of(&folder)
     {
-        return Some(folder);
+        return Some(folder.path);
     }
     // Who else can write to the profile isn't asked: an administrator can have let others in, and it is the account's all the same.
     let profile = bun_core::strings::to_utf8_alloc(&profile_directory().ok()?);
-    let local = Folder::make_and_open(&Folder::open(&profile)?.join("AppData\\Local"))?;
-    Folder::make_and_open(&local.join("Temp"))
+    let local = join(&Folder::find(&profile)?, r"AppData\Local");
+    let local = Folder::find(&local).or_else(|| Folder::make_and_open(&local).map(|it| it.path))?;
+    Folder::make_and_open(&join(&local, "Temp"))
         .filter(|folder| user.alone_can_change(folder))
-        .or_else(|| user.make_private(&local.join("bun-temp"), win32::FILE_OPEN_IF))
+        .or_else(|| user.make_private(&join(&local, "bun-temp"), win32::FILE_OPEN_IF))
+        .map(|folder| folder.path)
 }
 
 /// `GetTempPath2W` has a folder of its own for the system account. For others it would follow the environment. Older versions of

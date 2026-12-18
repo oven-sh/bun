@@ -1260,14 +1260,7 @@ pub mod fs {
     }
 
     #[cfg(windows)]
-    use bun_sys::windows::private_folder::{
-        TemporaryFolder, choose_temporary_folder, find_preferred_folder,
-    };
-
-    #[cfg(windows)]
-    static TEMP_DIR_OF_PLATFORM: std::sync::OnceLock<TemporaryFolder> = std::sync::OnceLock::new();
-    #[cfg(windows)]
-    static TEMP_DIR_OF_BUN: std::sync::OnceLock<TemporaryFolder> = std::sync::OnceLock::new();
+    use bun_sys::windows::private_folder::TemporaryFolder;
 
     impl RealFS {
         fn platform_temp_dir_compute() -> &'static [u8] {
@@ -1335,33 +1328,26 @@ pub mod fs {
         /// The one of the environment if no other user can write to it.
         #[cfg(windows)]
         pub fn platform_temp_dir() -> &'static [u8] {
-            &Self::choose_platform_temp_dir().path
+            TemporaryFolder::of(Self::platform_temp_dir_compute()).path()
         }
 
+        /// That of a non-empty `BUN_TMPDIR`, or else the one behind `platform_temp_dir`.
         #[cfg(windows)]
-        fn choose_platform_temp_dir() -> &'static TemporaryFolder {
-            TEMP_DIR_OF_PLATFORM
-                .get_or_init(|| choose_temporary_folder(Self::platform_temp_dir_compute()))
-        }
-
-        #[cfg(windows)]
-        fn choose_tmpdir() -> &'static TemporaryFolder {
-            match bun_core::env_var::BUN_TMPDIR.get_not_empty() {
-                Some(dir) => TEMP_DIR_OF_BUN.get_or_init(|| choose_temporary_folder(dir)),
-                None => Self::choose_platform_temp_dir(),
-            }
+        fn temporary_folder() -> &'static TemporaryFolder {
+            let bun_tmpdir = bun_core::env_var::BUN_TMPDIR.get_not_empty();
+            TemporaryFolder::of(bun_tmpdir.unwrap_or_else(Self::platform_temp_dir_compute))
         }
 
         /// Whether no other user can put anything in `tmpdir_path`.
         #[cfg(windows)]
         pub fn is_tmpdir_closed() -> bool {
-            Self::choose_tmpdir().belongs_to_user
+            Self::temporary_folder().belongs_to_user()
         }
 
-        /// The same for a non-empty `BUN_TMPDIR`, falling back to `platform_temp_dir`.
+        /// The same as `platform_temp_dir` for a non-empty `BUN_TMPDIR`, falling back to that.
         #[cfg(windows)]
         pub fn tmpdir_path() -> &'static [u8] {
-            &Self::choose_tmpdir().path
+            Self::temporary_folder().path()
         }
 
         /// Non-empty `BUN_TMPDIR`, falling back to `platform_temp_dir`.
@@ -1389,13 +1375,10 @@ pub mod fs {
         /// No other folder than that of the environment is looked for.
         #[cfg(windows)]
         pub fn staging_dir() -> Option<&'static [u8]> {
-            static FOUND: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
-            let dir = match bun_core::env_var::BUN_TMPDIR.get() {
-                Some(b"") => return None,
-                Some(dir) => dir,
-                None => Self::platform_temp_dir_compute(),
-            };
-            FOUND.get_or_init(|| find_preferred_folder(dir)).as_deref()
+            match bun_core::env_var::BUN_TMPDIR.get() {
+                Some(b"") => None,
+                _ => Self::temporary_folder().preferred(),
+            }
         }
     }
 

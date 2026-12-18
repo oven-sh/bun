@@ -116,7 +116,8 @@ pub(super) fn compute_references(input: &mut RuntimeInput<'_, '_>, scopes: &Runt
     let mut redeclared = references.redeclared_commonjs_variables.iter();
     bound.runtime.may_name_own_require = import_meta.is_some()
         || named.any(names_require_or_own_path)
-        || redeclared.any(|it| it.1 == CommonJsVariable::Require);
+        || redeclared
+            .any(|it| matches!(it.1, CommonJsVariable::Require | CommonJsVariable::Module));
     let names_own_path = |&(_, binding): &(ExprId, Binding)| {
         matches!(
             binding,

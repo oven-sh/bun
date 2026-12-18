@@ -50,6 +50,7 @@ const {
   kArmHandshakeTimeout,
   kDestroyOnRead,
   kSharesWrites,
+  kCarriesHttp2,
   kForeignListener,
   kHandleClosed,
   kPreHandshakeWrite,
@@ -196,6 +197,7 @@ const ArrayPrototypeJoin = Array.prototype.join;
 const ArrayPrototypePush = Array.prototype.push;
 const MathMax = Math.max;
 const MathMin = Math.min;
+const ObjectHasOwn = Object.hasOwn;
 const reportError = globalThis.reportError;
 
 let uvBinding;
@@ -396,8 +398,10 @@ function onWriteComplete(self, handle, status) {
   self[kWriteReq] = undefined;
   let err: Error | null = null;
   if (status < 0) {
-    // https://github.com/nodejs/node/blob/v26.5.0/src/crypto/crypto_tls.cc#L1318
-    const reason = self.encrypted && status === uv().UV_ECANCELED ? "Canceled because of SSL destruction" : undefined;
+    // Only a write that still waits for the handshake: https://github.com/nodejs/node/blob/v26.5.0/src/crypto/crypto_tls.cc#L1318
+    const waitsForHandshake = self.encrypted && !self._secureEstablished;
+    const reason =
+      waitsForHandshake && status === uv().UV_ECANCELED ? "Canceled because of SSL destruction" : undefined;
     err = new ErrnoException(status, "write", reason);
   } else if (!self.destroyed) {
     self._unrefTimer();
@@ -916,6 +920,22 @@ function onReadEnd(self, err?) {
   }
 }
 
+// Node stops reading at the peer's end, so it hears of a reset behind that only from a write: the one in flight, or the next.
+// Without a listener that error would be an uncaught exception, so the socket closes quietly. No write of the stream's would tell a
+// socket whose handle node:http2 writes to, or node:http, which puts a _final of its own on the socket for as long.
+function isResetBehindEnd(self) {
+  return (
+    self[kended] &&
+    !self.destroyed &&
+    !self.writableFinished &&
+    self[kHandleClosed] === undefined &&
+    !self[kCarriesHttp2] &&
+    !ObjectHasOwn(self, "_final") &&
+    self.listenerCount("error") > 0 &&
+    self.listenerCount(kReadError) === 0
+  );
+}
+
 function onHandleClose(self, handle, err) {
   if (self[kclosed] || isOfEarlierConnection(self, handle)) return;
   self[kclosed] = true;
@@ -923,6 +943,7 @@ function onHandleClose(self, handle, err) {
   if (closeWithTLSSocket(self, handle)) return;
   // A connection attempt that lost the race and a handle that a TLS upgrade replaced end quietly.
   if (handle !== self._handle) err = undefined;
+  if (err && isResetBehindEnd(self)) return void onWriteComplete(self, handle, err.errno);
   onReadEnd(self, err);
   self[kHandleClosed]?.();
   // Node destroys the socket with this error. Where it isn't reported, a half-open socket ends its writable side at 'end' like any other.

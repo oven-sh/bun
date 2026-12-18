@@ -7,7 +7,13 @@ import { chmodSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { resolveConfig, type Config, type PartialConfig, type Toolchain } from "../../../scripts/build/config.ts";
-import { webkit, WEBKIT_VERSION, webkitSha256Sums } from "../../../scripts/build/deps/webkit.ts";
+import {
+  previewCommit,
+  webkit,
+  WEBKIT_VERSION,
+  webkitSha256Sums,
+  webkitVersionName,
+} from "../../../scripts/build/deps/webkit.ts";
 import { pinnedSha256 } from "../../../scripts/build/download.ts";
 
 /** A fully-populated fake toolchain — resolveConfig never spawns any of these. */
@@ -69,6 +75,27 @@ function prebuiltUrlOf(cfg: Config): string {
   if (src.kind !== "prebuilt") throw new Error(`expected prebuilt source, got ${src.kind}`);
   return src.url;
 }
+
+describe("process.versions.webkit", () => {
+  const commit = "0123456789abcdef0123456789abcdef01234567";
+  const preview = "autobuild-preview-pr-999-01234567";
+
+  test("is the sha of a commit, also if a preview is pinned", () => {
+    expect(webkitVersionName(WEBKIT_VERSION)).toMatch(/^[0-9a-f]{40}$/);
+    expect(webkitVersionName(commit)).toBe(commit);
+    expect(webkitVersionName(`autobuild-${commit}`)).toBe(commit);
+    expect(webkitVersionName(preview)).toBe("preview-pr-999-01234567");
+  });
+
+  test("a pinned preview needs its own commit, and nothing else has one", () => {
+    expect(previewCommit(preview, commit)).toBe(commit);
+    expect(previewCommit(commit, undefined)).toBeUndefined();
+    expect(() => previewCommit(preview, undefined)).toThrow("doesn't belong to autobuild-preview-pr-999-01234567");
+    expect(() => previewCommit(preview, "01234567")).toThrow("doesn't belong to");
+    expect(() => previewCommit(preview, commit.replace("0", "f"))).toThrow("doesn't belong to");
+    expect(() => previewCommit(commit, commit)).toThrow("doesn't belong to");
+  });
+});
 
 describe("WebKit prebuilt URL", () => {
   // Mirrors prebuiltUrl(): 40-hex shas get the autobuild- prefix, tags pass

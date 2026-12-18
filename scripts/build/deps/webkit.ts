@@ -7,7 +7,13 @@
  * After changing it, run `bun run pin-webkit`: webkit.sha256 pins the sha256
  * of this version's tarballs, and a build refuses one that is not in there.
  */
-export const WEBKIT_VERSION = "0401d8e1011efaa1962dfb2f6a2ccc4b8e523737";
+export const WEBKIT_VERSION = "autobuild-98ba5155977261a0fdb17431816ab17b7fff031b";
+
+/**
+ * The commit that the tarballs of a preview are built from. Its tag, `autobuild-preview-pr-<N>-<sha8>`, only has the
+ * first 8 characters. Undefined for every other version.
+ */
+export const WEBKIT_PREVIEW_COMMIT: string | undefined = undefined;
 
 /**
  * WebKit (JavaScriptCore) — the JS engine, with WTF and bmalloc.
@@ -91,6 +97,32 @@ function prebuiltSuffix(cfg: Config): string {
 
 export function webkitReleaseTag(version: string): string {
   return version.startsWith("autobuild-") ? version : `autobuild-${version}`;
+}
+
+/** Returns `commit` if it is the one of the preview `version`. Every other version has none. */
+export function previewCommit(version: string, commit: string | undefined): string | undefined {
+  const isPreview = version.startsWith("autobuild-preview-");
+  const isRight = isPreview
+    ? commit !== undefined && /^[0-9a-f]{40}$/.test(commit) && version.endsWith(`-${commit.slice(0, 8)}`)
+    : commit === undefined;
+  if (isRight) return commit;
+  throw new BuildError(`WEBKIT_PREVIEW_COMMIT doesn't belong to ${version}: ${commit}`, {
+    file: "scripts/build/deps/webkit.ts",
+    hint: isPreview ? "Set it to the whole sha of the commit that the tag ends with." : "Set it to undefined.",
+  });
+}
+
+/**
+ * Returns the `process.versions.webkit` string for `webkitVersion`. A tag
+ * becomes the bare sha, and so does the pinned version if it is a preview. Any
+ * other preview becomes `preview-pr-<N>-<sha8>`.
+ */
+export function webkitVersionName(webkitVersion: string): string {
+  if (webkitVersion === WEBKIT_VERSION) {
+    const commit = previewCommit(WEBKIT_VERSION, WEBKIT_PREVIEW_COMMIT);
+    if (commit !== undefined) return commit;
+  }
+  return webkitVersion.startsWith("autobuild-") ? webkitVersion.slice("autobuild-".length) : webkitVersion;
 }
 
 /** The sha256 of every tarball of `WEBKIT_VERSION`'s release. Written by scripts/pin-webkit.ts. */
@@ -211,8 +243,7 @@ export function webkitEngineSources(cfg: Config): EngineSources {
   if (cfg.webkit === "prebuilt") {
     return {
       ...common,
-      // A tag becomes the bare sha, and a preview `preview-pr-<N>-<sha8>`.
-      version: cfg.webkitVersion.replace(/^autobuild-/, ""),
+      version: webkitVersionName(cfg.webkitVersion),
       javaScriptCore: undefined,
       schemaInputs: [schema, schemaGenerator],
       schemaGeneratedDirectory: undefined,

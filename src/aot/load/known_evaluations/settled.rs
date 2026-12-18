@@ -1427,7 +1427,7 @@ impl Settler<'_, '_> {
         let written = hir.written_args(call);
         if self.evals.calls.contains(&call) {
             let args = self.arguments(written)??;
-            let (Value::String(text), others) = (args.first()?, &args[1..]) else {
+            let (Value::String(text), others) = args.split_first()? else {
                 return None;
             };
             self.found.push((call, Rc::clone(text)));
@@ -1595,16 +1595,16 @@ impl Settler<'_, '_> {
         replaces_all: bool,
         args: &[Value],
     ) -> Option<Option<Value>> {
-        let (literal, is_global) = match args {
-            [Value::String(literal), _] if !literal.is_empty() => {
-                (Rc::clone(literal), replaces_all)
+        let (literal, is_global, replacement) = match args {
+            [Value::String(literal), replacement] if !literal.is_empty() => {
+                (Rc::clone(literal), replaces_all, replacement)
             }
-            [Value::Pattern(pattern), _] if pattern.is_global || !replaces_all => {
-                (Rc::clone(&pattern.literal), pattern.is_global)
+            [Value::Pattern(pattern), replacement] if pattern.is_global || !replaces_all => {
+                (Rc::clone(&pattern.literal), pattern.is_global, replacement)
             }
             _ => return Some(None),
         };
-        let Some(replacement) = args[1].to_text() else {
+        let Some(replacement) = replacement.to_text() else {
             return Some(None);
         };
         let Some(replacement) = strings::expand_replacement(&replacement, &literal) else {

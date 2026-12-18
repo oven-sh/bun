@@ -5,7 +5,7 @@ use std::io::Write as _;
 use bun_collections::ArrayHashMap;
 use bun_core::string_joiner::StringJoiner;
 use bun_core::{FeatureFlags, MutableString, strings};
-use bun_js_printer::{Encoding, write_pre_quoted_string_inner};
+use bun_js_printer::{Encoding, NotUtf8, write_pre_quoted_string_inner};
 use bun_paths::Path;
 use bun_sourcemap::input_source_map::{InputSourceMap, SourceLocation};
 use bun_sourcemap::{
@@ -238,8 +238,13 @@ pub(crate) fn escape_contents(
             _ => {
                 let end = strings::index_of_char_usize(text, b'\n').unwrap_or(text.len());
                 let (line, rest) = text.split_at(end);
-                write_pre_quoted_string_inner::<_, { Encoding::Utf8 }>(
-                    line, out, b'"', /* ascii_only */ false, /* json */ true,
+                write_pre_quoted_string_inner::<_, { Encoding::Utf8 }, false>(
+                    line,
+                    out,
+                    b'"',
+                    /* ascii_only */ false,
+                    /* json */ true,
+                    NotUtf8::Replace,
                 )?;
                 text = rest;
                 continue;

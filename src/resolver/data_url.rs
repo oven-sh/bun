@@ -77,7 +77,7 @@ impl PercentEncoding {
             | b'='
             | b':'
             | b'@' => true,
-            b'%' => str.len() >= 3 && str[1].is_ascii_hexdigit() && str[2].is_ascii_hexdigit(),
+            b'%' => matches!(str, [_, a, b, ..] if a.is_ascii_hexdigit() && b.is_ascii_hexdigit()),
             _ => false,
         }
     }

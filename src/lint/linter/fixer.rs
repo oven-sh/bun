@@ -134,12 +134,6 @@ pub fn breaks_syntax(result: &LintResult, tolerated_before: usize) -> bool {
         || result.tolerated_errors > tolerated_before
 }
 
-/// oxlint's error for a name that's declared twice. It doesn't come from oxc's parser, which accepts such code.
-pub fn is_redeclaration(message: &LintMessage) -> bool {
-    message.message.starts_with(b"Parsing error: Identifier `")
-        && message.message.ends_with(b"` has already been declared")
-}
-
 /// The report to return when a pass's fixes are rolled back. `before` is the text before that pass. `was_fixed` tells
 /// whether earlier passes had already changed it, and `fixes` is how many fixes they applied.
 fn rolled_back_report(

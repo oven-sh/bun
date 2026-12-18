@@ -17,6 +17,35 @@ describe("Bun.Terminal subprocess integration", () => {
     expect(terminal.closed).toBe(false);
   });
 
+  // kqueue has another answer for /dev/tty than for the terminal itself.
+  test.skipIf(isWindows)("Bun.file('/dev/tty') is the terminal of the child", async () => {
+    const script = `
+      const reader = Bun.file("/dev/tty").stream().getReader();
+      const line = reader.read();
+      console.log("READY");
+      const { value } = await line;
+      console.log("GOT " + JSON.stringify(Buffer.from(value).toString()));
+      process.exit();
+    `;
+    let output = "";
+    const ready = Promise.withResolvers<void>();
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", script],
+      env: bunEnv,
+      terminal: {
+        data(_, chunk) {
+          output += Buffer.from(chunk).toString();
+          if (output.includes("READY")) ready.resolve();
+        },
+        exit: () => ready.resolve(),
+      },
+    });
+    await ready.promise;
+    proc.terminal!.write("typed\n");
+    expect(await proc.exited).toBe(0);
+    expect(output).toContain('GOT "typed\\n"');
+  });
+
   test("write returns byte count", async () => {
     await using terminal = new Bun.Terminal({});
     expect(terminal.write("hello")).toBe(5);

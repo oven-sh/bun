@@ -703,11 +703,12 @@ it("paths that are missing from an installed package that stays as it is", async
         for (let i = 0; i < 20; i++) ask(name + "/missing-" + names++, load);
         return performance.now() - start;
       };
-      const times = { small: Infinity, large: Infinity, largeFromApp: Infinity };
+      const times = { small: Infinity, large: Infinity, largeFromApp: Infinity, largeByPath: Infinity };
       for (let i = 0; i < 10; i++) {
         times.small = Math.min(times.small, timeOfFailures("small"));
         times.large = Math.min(times.large, timeOfFailures("large"));
         times.largeFromApp = Math.min(times.largeFromApp, timeOfFailures("large", requireFromApp));
+        times.largeByPath = Math.min(times.largeByPath, timeOfFailures("./node_modules/large"));
       }
 
       write(modules + "soon/file.js");
@@ -733,6 +734,101 @@ it("paths that are missing from an installed package that stays as it is", async
   // The folder with 5,000 files took more than 25 times as long when each failure listed it.
   expect(times.large).toBeLessThan(times.small * 10);
   expect(times.largeFromApp).toBeLessThan(times.small * 10);
+  expect(times.largeByPath).toBeLessThan(times.small * 10);
+  expect(exitCode).toBe(0);
+});
+
+it("a failed require() is asked again after the folder has changed", async () => {
+  using dir = tempDir("resolve-error-changed-folders", {
+    "fixture.cjs": `
+      const fs = require("node:fs");
+      const path = require("node:path");
+      const changes = {
+        "a file": ["./late.js", {}, dir => fs.writeFileSync(dir + "/late.js", "")],
+        "a file in a folder": ["./sub/late", { "sub/a.js": "" }, dir => fs.writeFileSync(dir + "/sub/late.js", "")],
+        "a folder with an index": ["./late", {}, dir => {
+          fs.mkdirSync(dir + "/late");
+          fs.writeFileSync(dir + "/late/index.js", "");
+        }],
+        "an index in a folder": ["./sub", { "sub/a.txt": "" }, dir => fs.writeFileSync(dir + "/sub/index.js", "")],
+        "a file instead of a folder": ["./sub", { "sub/a.txt": "" }, dir => {
+          fs.rmSync(dir + "/sub", { recursive: true });
+          fs.writeFileSync(dir + "/sub.js", "");
+        }],
+        "a folder in the place of another": ["./one/b.js", { "one/a.js": "", "two/b.js": "" }, dir => {
+          fs.renameSync(dir + "/one", dir + "/three");
+          fs.renameSync(dir + "/two", dir + "/one");
+        }],
+        "a link to another folder": ["./link/b.js", { "one/a.js": "", "two/b.js": "", link: "one" }, dir => {
+          fs.rmSync(dir + "/link");
+          fs.symlinkSync(dir + "/two", dir + "/link", "junction");
+        }],
+        "a file behind a link": ["./link/b.js", { "one/a.js": "", link: "one" }, dir => fs.writeFileSync(dir + "/one/b.js", "")],
+        "imports": ["#b", { "package.json": '{ "imports": { "#a": "./a.js" } }', "a.js": "" }, dir =>
+          fs.writeFileSync(dir + "/package.json", '{ "imports": { "#b": "./a.js" } }')],
+      };
+      const root = fs.realpathSync.native(__dirname);
+      const folderOf = (name, age) => path.join(root, name.replaceAll(" ", "-") + "-" + age);
+      for (const age of ["new", "old"]) {
+        for (const name in changes) {
+          const dir = folderOf(name, age);
+          fs.mkdirSync(dir);
+          const { link, ...files } = changes[name][1];
+          for (const file in files) {
+            fs.mkdirSync(path.dirname(dir + "/" + file), { recursive: true });
+            fs.writeFileSync(dir + "/" + file, files[file]);
+          }
+          if (link) fs.symlinkSync(dir + "/" + link, dir + "/link", "junction");
+        }
+      }
+      const found = {};
+      for (const age of ["new", "old"]) {
+        // The time of a folder tells nothing until it's older than what a file system tells apart.
+        if (age === "old") Bun.sleepSync(4000);
+        for (const name in changes) {
+          const dir = folderOf(name, age);
+          const { resolve } = require("node:module").createRequire(dir + "/entry.js");
+          const ask = () => {
+            try {
+              return path.relative(dir, resolve(changes[name][0])).replaceAll("\\\\", "/");
+            } catch (error) {
+              return error.code;
+            }
+          };
+          const before = [ask(), ask()];
+          changes[name][2](dir);
+          (found[name] ??= []).push(...before, ask());
+        }
+      }
+      console.log(JSON.stringify(found));
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "fixture.cjs"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  const then = (path: string) => [
+    ...Array(2).fill("MODULE_NOT_FOUND"),
+    path,
+    ...Array(2).fill("MODULE_NOT_FOUND"),
+    path,
+  ];
+  expect(JSON.parse(stdout)).toEqual({
+    "a file": then("late.js"),
+    "a file in a folder": then("sub/late.js"),
+    "a folder with an index": then("late/index.js"),
+    "an index in a folder": then("sub/index.js"),
+    "a file instead of a folder": then("sub.js"),
+    "a folder in the place of another": then("one/b.js"),
+    "a link to another folder": then("two/b.js"),
+    "a file behind a link": then("one/b.js"),
+    // Node.js reads a package.json only once.
+    "imports": then("a.js"),
+  });
   expect(exitCode).toBe(0);
 });
 
@@ -771,3 +867,45 @@ it("a file of an installed package is found after it was moved away and back", a
   expect(stdout).toBe("MODULE_NOT_FOUND,MODULE_NOT_FOUND,found\n");
   expect(exitCode).toBe(0);
 });
+
+it.concurrent.each([
+  ["a package.json that names the folder", "", `{ "name": "late", "exports": "./found.js" }`, "package.json"],
+  ["the name in its package.json", `{ "name": "app" }`, `{ "name": "late", "exports": "./found.js" }`, "package.json"],
+  ["a tsconfig.json with paths", "", `{ "compilerOptions": { "paths": { "late": ["./found.js"] } } }`, "tsconfig.json"],
+  ["a node_modules with the package", "", `module.exports = "found";`, "node_modules/late/index.js"],
+])(
+  "a failed lookup of a package by its name is followed by %s in the importer's folder",
+  async (_, before, after, name) => {
+    using dir = tempDir("resolve-error-importer", {
+      "package.json": "{}",
+      ...(before && { "lib/package.json": before }),
+      "lib/found.js": `module.exports = "found";`,
+      "lib/index.js": `
+      const { mkdirSync, writeFileSync } = require("node:fs");
+      const { dirname, join } = require("node:path");
+      const ask = () => {
+        try {
+          return require("late");
+        } catch (error) {
+          return error.code;
+        }
+      };
+      const answers = [ask(), ask()];
+      const [name, text] = process.argv.slice(2);
+      mkdirSync(dirname(join(__dirname, name)), { recursive: true });
+      writeFileSync(join(__dirname, name), text);
+      console.log([...answers, ask()].join());
+    `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "--no-install", "lib/index.js", name, after],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout).toBe("MODULE_NOT_FOUND,MODULE_NOT_FOUND,found\n");
+    expect(exitCode).toBe(0);
+  },
+);

@@ -656,14 +656,14 @@ pub fn stat(path: &ZStr) -> Maybe<Stat> {
     map_path_error(stat_path(path, FollowSymlinks::Yes), Tag::stat, path)
 }
 
-/// The `stat` of a folder that has new times as soon as an entry is added or removed. `None` where that isn't known: on FAT it has
-/// not, and what a server answers can be old. What the parent lists for the folder can be old too, so it is asked itself.
-pub fn stat_folder_with_exact_times(path: &ZStr) -> Option<Stat> {
+/// The `stat` of a file, or of a folder that has new times as soon as an entry is added or removed. `None` where that isn't known: on
+/// FAT it has not, and what a server answers can be old. What the parent lists for it can be old too, so it is asked itself.
+pub fn stat_with_exact_times(path: &ZStr) -> Option<Stat> {
     let nt_path = resolve_nt_path(path).ok()?;
-    let folder = open_synchronous(nt_path.root_and_name(), 0, w::FILE_DIRECTORY_FILE).ok()?;
-    let folder = folder.as_raw_handle();
-    let device: w::FILE_FS_DEVICE_INFORMATION = nt::query_volume_info(folder).ok()?;
-    let volume: w::FILE_FS_ATTRIBUTE_INFORMATION = nt::query_volume_info(folder).ok()?;
+    let file = open_synchronous(nt_path.root_and_name(), 0, 0).ok()?;
+    let file = file.as_raw_handle();
+    let device: w::FILE_FS_DEVICE_INFORMATION = nt::query_volume_info(file).ok()?;
+    let volume: w::FILE_FS_ATTRIBUTE_INFORMATION = nt::query_volume_info(file).ok()?;
     let name = &volume.FileSystemName[..];
     let is_exact = device.Characteristics & w::FILE_REMOTE_DEVICE == 0
         && volume.FileSystemNameLength as usize == size_of_val(name)
@@ -671,7 +671,7 @@ pub fn stat_folder_with_exact_times(path: &ZStr) -> Option<Stat> {
     if !is_exact {
         return None;
     }
-    stat_handle(folder, FollowSymlinks::Yes).ok()
+    stat_handle(file, FollowSymlinks::Yes).ok()
 }
 
 pub fn lstat(path: &ZStr) -> Maybe<Stat> {

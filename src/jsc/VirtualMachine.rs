@@ -4572,13 +4572,22 @@ impl VirtualMachine {
 
                     let path = bun_resolver::path_of_specifier(normalized_specifier, import_kind);
                     let bust_parent_from = |base: &[u8]| {
-                        let parts = [top_level_dir, base, &path, b".."];
-                        bust_dir_cache(&bun_paths::Path::resolve(&parts))
+                        if bun_resolver::is_package_path(&path) {
+                            let parts = [top_level_dir, base, &path, b".."];
+                            return bust_dir_cache(&bun_paths::Path::resolve(&parts));
+                        }
+                        let base = bun_paths::Path::resolve(&[top_level_dir, base]);
+                        let requested = bun_paths::Path::resolve(&[top_level_dir, &base, &path]);
+                        (self.transpiler)
+                            .with_mut(|t| t.resolver.bust_dir_cache_of_new_file(&base, &requested))
                     };
                     let busted = if bun_paths::is_absolute(normalized_specifier) {
                         // `load_as_file` caches the listing under the specifier's own slashes, so bust that key too.
                         let as_spelled = bun_paths::dirname_or_root(normalized_specifier);
-                        bust_dir_cache(as_spelled) | bust_parent_from(source_to_use)
+                        let busted = bust_parent_from(source_to_use);
+                        (self.transpiler)
+                            .with_mut(|t| t.resolver.bust_dir_cache_if_changed(as_spelled))
+                            || busted
                     } else {
                         let mut busted_working_directory = false;
                         // The folder of a module of an executable stands for a folder on disk, and that is where the resolver has looked.

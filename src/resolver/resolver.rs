@@ -494,13 +494,17 @@ struct FolderVersion {
 impl FolderVersion {
     /// `None` also if the folder has just changed: its next change could have the same time.
     fn read(path: &[u8]) -> Option<Self> {
-        /// More than the resolution of the times of any file system.
+        /// More than the resolution of the times that are trusted.
         const SETTLING_TIME: std::time::Duration = std::time::Duration::from_secs(3);
         let path = bun_core::ZBox::from_bytes(path);
         #[cfg(windows)]
-        let stat = bun_sys::windows::stat_folder_with_exact_times(&path)?;
+        let stat = bun_sys::windows::stat_with_exact_times(&path)?;
         #[cfg(not(windows))]
         let stat = bun_sys::stat(&path).ok()?;
+        #[cfg(not(windows))]
+        if !bun_sys::has_exact_times(&path) {
+            return None;
+        }
         let stat = bun_sys::PosixStat::init(&stat);
         let changed = stat.ctime();
         let settled_at = std::time::Duration::from_secs(u64::try_from(changed.sec).ok()?)
@@ -2474,6 +2478,41 @@ impl<'a> Resolver<'a> {
             None => _ = self.folder_versions.remove(path),
         }
         true
+    }
+
+    /// The same for the configuration files in it.
+    fn note_versions_of_folder_and_config(&mut self, path: &[u8]) -> bool {
+        let known = self.dir_cache.get(path);
+        let has =
+            |name: &[u8]| known.is_some_and(|it| it.get_entry(self.generation, name).is_some());
+        let has_package_json = has(b"package.json");
+        // A tsconfig.json can extend others.
+        let is_outdated = has(b"tsconfig.json") || has(b"jsconfig.json");
+        let package_json = bun_paths::Path::from_parts(&[path, b"package.json"]);
+        self.note_folder_version(path)
+            | (has_package_json && self.note_folder_version(&package_json))
+            | is_outdated
+    }
+
+    /// For a file that was not found at `path`: whether the folders that lead there from `source_dir` can have changed since they were
+    /// read. Then they are busted. Both paths are absolute and normalized.
+    pub fn bust_dir_cache_of_new_file(&mut self, source_dir: &[u8], path: &[u8]) -> bool {
+        // `./hello` can be `./hello/index.js`.
+        let is_folder = bun_sys::directory_exists_at(FD::cwd(), &bun_core::ZBox::from_bytes(path));
+        let mut busted = is_folder.unwrap_or(false)
+            && self.note_versions_of_folder_and_config(path)
+            && self.bust_dir_cache(path);
+        for folder in bun_paths::ancestors(path).skip(1) {
+            if !self.note_versions_of_folder_and_config(folder) || !self.bust_dir_cache(folder) {
+                break;
+            }
+            busted = true;
+            // The folder around a link knows where the link leads.
+            if bun_paths::strip_prefix(folder, source_dir).is_none_or(<[u8]>::is_empty) {
+                break;
+            }
+        }
+        busted
     }
 
     /// For a package that was not found from `source_dir`: whether it was installed after the folders around it were read.

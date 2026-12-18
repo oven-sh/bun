@@ -31,6 +31,8 @@ pub enum OfflineMode {
 pub struct Options {
     pub log_level: LogLevel,
     pub global: bool,
+    /// `--ignore-engines`
+    pub(crate) ignore_engines: bool,
 
     pub(crate) global_bin_dir: bun_sys::Fd,
     pub(crate) explicit_global_directory: &'static [u8],
@@ -131,6 +133,7 @@ impl Default for Options {
         Self {
             log_level: LogLevel::Default,
             global: false,
+            ignore_engines: false,
             global_bin_dir: bun_sys::Fd::INVALID,
             explicit_global_directory: b"",
             bin_path: bun_paths::path_literal!("node_modules/.bin"),
@@ -269,6 +272,11 @@ impl AuthType {
 }
 
 impl Options {
+    /// `-g` has no project, and `--silent` prints no warning.
+    pub(crate) fn skips_declared_bun_check(&self) -> bool {
+        self.global || self.ignore_engines || self.log_level.is_silent()
+    }
+
     pub fn should_print_command_name(&self) -> bool {
         self.log_level != LogLevel::Silent && self.do_.contains(Do::SUMMARY)
     }
@@ -1088,6 +1096,7 @@ impl Options {
         if cli.ignore_scripts {
             self.do_.set(Do::RUN_SCRIPTS, false);
         }
+        self.ignore_engines = cli.ignore_engines;
 
         if cli.trusted {
             self.do_.set(Do::TRUST_DEPENDENCIES_FROM_ARGS, true);

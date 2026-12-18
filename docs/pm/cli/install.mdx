@@ -418,6 +418,42 @@ When a `bun.lock` doesn’t exist or `package.json` has changed dependencies, Bu
 
 When a `bun.lock` exists and `package.json` hasn’t changed, Bun downloads missing dependencies lazily. If the package with a matching `name` and `version` already exists in the expected location within `node_modules`, Bun doesn’t attempt to download the tarball.
 
+## Bun version check
+
+`package.json` can say which version of Bun a project needs. `bun install`, `bun ci`, `bun add`, `bun remove` and `bun update` read the root `package.json` and print a warning when the running Bun does not match:
+
+```json package.json icon="file-json"
+{
+  "packageManager": "bun@1.6.0"
+}
+```
+
+```bash terminal icon="terminal"
+bun install
+```
+
+```
+bun install v1.5.0 (abc12345)
+warn: packageManager in /home/me/app/package.json is "bun@1.6.0", which is newer than this bun (1.5.0)
+```
+
+| Field            | What Bun checks                                                                                                    |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `packageManager` | `bun@1.6.0` is the oldest version the project accepts. A newer Bun prints nothing                                  |
+| `engines.bun`    | A semver range, such as `>=1.6.0` or `^1.6.0`. Bun reads it when `packageManager` is missing or names another tool |
+
+A Bun outside the `engines.bun` range prints its own warning. A Bun that is too new for the range prints it too, such as Bun 2.0.0 for `^1.6.0`:
+
+```
+warn: engines.bun in /home/me/app/package.json is "^1.6.0", which this bun (1.5.0) does not satisfy
+```
+
+The warning never changes the exit code, even with `--frozen-lockfile`. `--ignore-engines` and `--silent` turn it off. Bun compares its version without the `-canary` suffix, so a canary build of 1.6.0 satisfies `bun@1.6.0`. Bun does not check the `engines` of dependencies.
+
+Bun checks before it installs, and when it cannot read the lockfile. A command that reads the lockfile and then has nothing to install prints no warning, such as `bun update` with a pattern that matches no package.
+
+The check needs Bun v1.5.0 or newer. An older Bun does not read these fields and prints nothing.
+
 ## CI/CD
 
 Use the official [`oven-sh/setup-bun`](https://github.com/oven-sh/setup-bun) action to install `bun` in a GitHub Actions pipeline:
@@ -622,7 +658,7 @@ Command lines written for npm, Yarn or pnpm keep working. `bun install`, `bun ci
 | `--loglevel=notice`, `--loglevel=http`, `--loglevel=info`      | Nothing: the default output                     |
 | `--no-audit`, `--no-fund`, `--no-update-notifier`              | Nothing: an install does none of these          |
 | `--legacy-peer-deps`                                           | Nothing: peers that conflict are not an error   |
-| `--ignore-engines`                                             | Nothing: `engines` is not checked               |
+| `--ignore-engines`                                             | Skips the [version check](#bun-version-check)   |
 | `--unsafe-perm`                                                | Nothing: scripts run as the current user        |
 | `--non-interactive`                                            | Nothing: an install asks no questions           |
 | `--prefer-frozen-lockfile`                                     | Nothing: the default                            |

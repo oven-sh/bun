@@ -100,6 +100,10 @@ bun add <package> <@version>
   Skip lifecycle scripts for all packages, including the project's <code>package.json</code> and trusted dependencies
 </ParamField>
 
+<ParamField path="--ignore-engines" type="boolean">
+  Don't check the version of Bun that package.json asks for
+</ParamField>
+
 <ParamField path="--analyze" type="boolean">
   Recursively analyze &amp; install dependencies of files passed as arguments (using Bun's bundler). Alias:{" "}
   <code>-a</code>

@@ -1317,8 +1317,6 @@ impl<'bump> Parser<'bump> {
         let _ = self.advance();
         let redirect_file = if let Token::JSObjRef(obj_ref) = self.peek() {
             let _ = self.advance();
-            // As behind a word: `$(cat < ${response})`.
-            let _ = self.r#match(TokenTag::Delimit);
             Some(ast::Redirect::JsBuf(ast::JSBuf::new(obj_ref)))
         } else {
             match self.parse_atom()? {
@@ -2295,12 +2293,8 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                     if let Some(tok) = self.eat_js_obj_ref(LEX_JS_INPUT_PREFIX) {
                         if self.is_behind_input_redirect() {
                             let _ = self.eat();
-                            let path = self.eat_js_string_ref();
-                            if self.is_at_end_of_word() {
-                                self.tokens.push(tok);
-                            } else if let Some(path) = path {
-                                self.handle_js_string_ref(path);
-                            }
+                            let _ = self.eat_js_string_ref();
+                            self.tokens.push(tok);
                         }
                         continue;
                     }
@@ -3122,13 +3116,6 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
 
     fn looks_like_js_input_ref(&mut self) -> bool {
         (self.chars.src_bytes_at_cursor()).starts_with(&LEX_JS_INPUT_PREFIX[1..])
-    }
-
-    fn is_at_end_of_word(&mut self) -> bool {
-        const END: &[u8] = b" \t\r\n;|&<>()`";
-        self.peek().is_none_or(|next| {
-            !next.escaped && u8::try_from(next.char).is_ok_and(|char| END.contains(&char))
-        })
     }
 
     /// Nothing but blanks has come since an unquoted `<`.

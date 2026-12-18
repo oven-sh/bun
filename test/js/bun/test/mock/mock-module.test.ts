@@ -4964,6 +4964,168 @@ describe.concurrent("a test file's module mocks are undone when it ends", () => 
         2,
       );
     });
+
+    describe("also if two CommonJS modules require it", () => {
+      const files = {
+        "leaf.cjs": `exports.leaf = () => "real leaf";`,
+        "shared.cjs": `const leaf = require("./leaf.cjs"); exports.shared = () => "shared, " + leaf.leaf();`,
+        "first.cjs": `const shared = require("./shared.cjs"); exports.first = () => "first, " + shared.shared();`,
+        "second.cjs": `const shared = require("./shared.cjs"); exports.second = () => "second, " + shared.shared();`,
+      };
+      const real = `
+        ${api}
+        import { first } from "./first.cjs";
+        import { second } from "./second.cjs";
+        test("real", () => expect([first(), second()]).toEqual(["first, shared, real leaf", "second, shared, real leaf"]));
+      `;
+
+      test("and both get the mock of it in a later file", async () => {
+        await expectFixturesToPass(
+          {
+            ...files,
+            "1.test.ts": real,
+            "2.test.ts": `
+              ${api}
+              import { first } from "./first.cjs";
+              import { second } from "./second.cjs";
+              mock.module("./leaf.cjs", () => ({ leaf: () => "mock leaf" }));
+              test("what it requires is mocked", () => expect([typeof first, typeof second]).toEqual(["function", "function"]));
+            `,
+            "3.test.ts": `
+              ${api}
+              test("it is mocked", async () => {
+                mock.module("./shared.cjs", () => ({ shared: () => "mock" }));
+                const { first } = await import("./first.cjs");
+                const { second } = await import("./second.cjs");
+                expect([first(), second()]).toEqual(["first, mock", "second, mock"]);
+              });
+            `,
+            "4.test.ts": real,
+          },
+          4,
+        );
+      });
+
+      test("and both get the mock of a later file over the mock of a preload", async () => {
+        const preloaded = `
+          ${api}
+          import { first } from "./first.cjs";
+          import { second } from "./second.cjs";
+          test("the mock of the preload", () => expect([first(), second()]).toEqual(["preload other", "preload other"]));
+        `;
+        const user = (name: string) =>
+          `const { leaf } = require("./leaf.cjs"); const { other } = require("./other.cjs"); exports.${name} = () => leaf() + " " + other();`;
+        await expectFixturesToPass(
+          {
+            "leaf.cjs": files["leaf.cjs"],
+            "other.cjs": `exports.other = () => "other";`,
+            "first.cjs": user("first"),
+            "second.cjs": user("second"),
+            "preload.ts": `${api} mock.module("./leaf.cjs", () => ({ leaf: () => "preload" }));`,
+            "1.test.ts": preloaded,
+            "2.test.ts": `
+              ${api}
+              test("another module is mocked", async () => {
+                mock.module("./other.cjs", () => ({ other: () => "mock" }));
+                const { first } = await import("./first.cjs");
+                const { second } = await import("./second.cjs");
+                expect([first(), second()]).toEqual(["preload mock", "preload mock"]);
+              });
+            `,
+            "3.test.ts": `
+              ${api}
+              test("the same module is mocked", async () => {
+                vi.doMock("./leaf.cjs", () => ({ leaf: () => "file" }));
+                const { first } = await import("./first.cjs");
+                const { second } = await import("./second.cjs");
+                expect([first(), second()]).toEqual(["file other", "file other"]);
+              });
+            `,
+            "4.test.ts": preloaded,
+          },
+          4,
+          ["--preload", "./preload.ts"],
+        );
+      });
+    });
+
+    test.each([
+      [
+        "is deleted from require.cache and loaded again",
+        `
+          mock.module("./leaf.cjs", () => ({ leaf: () => "mock" }));
+          await import("./file.cjs");
+          delete require.cache[require.resolve("./file.cjs")];
+          await import("./file.cjs");
+        `,
+      ],
+      [
+        "is loaded with vi.importActual() and then mocked",
+        `
+          mock.module("./leaf.cjs", () => ({ leaf: () => "mock" }));
+          await vi.importActual("./file.cjs");
+          vi.doMock("./file.cjs", () => ({ file: () => "mock", set: 0 }));
+          await import("./file.cjs");
+        `,
+      ],
+      [
+        "is mocked and deleted from require.cache",
+        `
+          mock.module("./file.cjs", () => ({ file: () => "mock", set: 0 }));
+          require("./file.cjs");
+          delete require.cache[require.resolve("./file.cjs")];
+        `,
+      ],
+    ])("with one copy of a CommonJS module that %s under a mock", async (_, mocks) => {
+      const one = `
+        ${api}
+        test("one copy", async () => {
+          const requirer = require("./requirer.cjs");
+          const file = require("./file.cjs");
+          expect([requirer.name(), file.file()]).toEqual(["real", "real"]);
+          expect(requirer.set).toBe(file.set);
+        });
+      `;
+      await expectFixturesToPass(
+        {
+          "leaf.cjs": `exports.leaf = () => "real";`,
+          "file.cjs": `const { leaf } = require("./leaf.cjs"); exports.file = () => leaf(); exports.set = new Set();`,
+          "requirer.cjs": `const file = require("./file.cjs"); exports.set = file.set; exports.name = () => file.file();`,
+          "1.test.ts": `import "./requirer.cjs"; import "./file.cjs"; ${one}`,
+          "2.test.ts": `${api} test("mocks", async () => { ${mocks} });`,
+          "3.test.ts": one,
+          "4.test.ts": one,
+        },
+        4,
+      );
+    });
+
+    test("mocked again after a file that deleted it from require.cache under a mock", async () => {
+      const mocks = `
+        ${api}
+        test("the mock", async () => {
+          vi.doMock("./dep.cjs", () => ({ other: "mock" }));
+          const value = () => import("./top.mjs").then(top => top.value());
+          await expect(value()).rejects.toThrow('No "dep" export is defined on the mock');
+          delete require.cache[require.resolve("./dep.cjs")];
+          await expect(value()).rejects.toThrow('No "dep" export is defined on the mock');
+        });
+      `;
+      const real = `${api} import { value } from "./top.mjs"; test("real", () => expect(value()).toBe("top middle real"));`;
+      await expectFixturesToPass(
+        {
+          "dep.cjs": `exports.dep = "real";`,
+          "user.mjs": `import { dep } from "./dep.cjs"; export const value = () => dep;`,
+          "middle.mjs": `import { value as inner } from "./user.mjs"; export const value = () => "middle " + inner();`,
+          "top.mjs": `import { value as inner } from "./middle.mjs"; export const value = () => "top " + inner();`,
+          "1.test.ts": real,
+          "2.test.ts": mocks,
+          "3.test.ts": mocks,
+          "4.test.ts": real,
+        },
+        4,
+      );
+    });
   });
 
   describe("a module that called import() under a mock", () => {
@@ -9518,6 +9680,34 @@ describe.concurrent(
         2,
       );
     });
+  },
+);
+
+test.concurrent(
+  "of three mocks that patch one variable, the second shows once the first and then the third have ended",
+  async () => {
+    const names = ["first", "second", "third"];
+    await expectFixturesToPass(
+      {
+        "name.js": `export const name = "real";`,
+        "variable.js": `import { name } from "./name.js"; export const who = () => name;`,
+        ...Object.fromEntries(names.map(name => [`${name}.js`, `export { who } from "./variable.js";`])),
+        "a.test.js": `
+        import { expect, jest, mock, test } from "bun:test";
+        import { who } from "./variable.js";
+        ${names.map(name => `import "./${name}.js";`).join("\n")}
+        test("ends two mocks", () => {
+          ${names.map(name => `mock.module("./${name}.js", () => ({ who: () => "${name}" }));`).join("\n")}
+          expect(who()).toBe("third");
+          jest.unmock("./first.js");
+          jest.unmock("./third.js");
+          expect(who()).toBe("second");
+          if (globalThis.never) mock.module("./name.js", () => ({ name: "mock" }));
+        });
+      `,
+      },
+      1,
+    );
   },
 );
 

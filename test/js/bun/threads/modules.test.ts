@@ -48,6 +48,22 @@ function prints(name: string, files: Record<string, string>, expected: unknown, 
 
 const four = <T>(value: T) => [value, value, value, value];
 
+prints(
+  "a module whose require() was refused runs when its caller has ended",
+  {
+    "main.mjs": `
+      globalThis.log = [];
+      await import("./caller.mjs");
+      log.push("imports");
+      await new Thread(() => import("./refused.mjs")).asyncJoin();
+      print(log);`,
+    "awaits.mjs": `await 0;`,
+    "caller.mjs": `import "./awaits.mjs"; log.push(caught(() => require("./refused.mjs")).code);`,
+    "refused.mjs": `import "./caller.mjs"; log.push("runs");`,
+  },
+  ["ERR_REQUIRE_ASYNC_MODULE", "runs", "imports"],
+);
+
 describe("a module is evaluated once", () => {
   const bodies = {
     "lib.cjs": `ran("lib"); until("all", 4); exports.value = require("./dep.ts").make();`,

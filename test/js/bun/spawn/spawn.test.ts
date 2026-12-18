@@ -20,6 +20,7 @@ import {
 } from "harness";
 import { mkfifo } from "mkfifo";
 import {
+  chmodSync,
   closeSync,
   existsSync,
   fstatSync,
@@ -3097,4 +3098,25 @@ it.concurrent.skipIf(!isWindows)("large output is read in 128 KiB chunks", async
   expect(Buffer.concat(chunks).equals(new Uint8Array(createSequence().buffer))).toBe(true);
   expect(chunks.map(chunk => chunk.length)).toContain(128 * 1024);
   expect(await proc.exited).toBe(0);
+});
+
+// The child would start with an empty stdin and end without an error.
+it("throws for a slice of something that can't be read as stdin", () => {
+  using dir = tempDir("spawn-stdin-unreadable-slice", { "folder/file.txt": "text", "secret.txt": "text" });
+  const codeOf = (path: string) => {
+    try {
+      spawn({ cmd: [bunExe(), "--version"], env: bunEnv, stdin: Bun.file(path).slice(0, 2), stdout: "ignore" }).kill();
+      return "none";
+    } catch (error: any) {
+      return error.code;
+    }
+  };
+  expect(codeOf(join(String(dir), "folder"))).toBe("EISDIR");
+  const secret = join(String(dir), "secret.txt");
+  expect(codeOf(secret)).toBe("none");
+  // Windows has no such mode, and root reads every file.
+  if (!isWindows && !isRoot) {
+    chmodSync(secret, 0);
+    expect(codeOf(secret)).toBe("EACCES");
+  }
 });

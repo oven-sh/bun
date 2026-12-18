@@ -4637,7 +4637,7 @@ pub(crate) fn part_for_child(
         return Some(Ok(PartForChild::Bytes(Vec::new())));
     }
     if flavor == Flavor::Async {
-        return Some(Ok(PartForChild::Stream));
+        return Some(check_readable(&file.pathlike, &stat).map(|()| PartForChild::Stream));
     }
     if let Some(size_of_file) = size_of_regular_file(&stat) {
         let read = match &file.pathlike {
@@ -4658,6 +4658,25 @@ pub(crate) fn part_for_child(
             PartForChild::Bytes(bytes)
         })
     })
+}
+
+/// The child runs while its stdin is read, and would take an error for the end. Opening a FIFO here would let its writer go on.
+fn check_readable(file: &PathOrFileDescriptor, stat: &bun_sys::Stat) -> bun_sys::Result<()> {
+    let is_folder = bun_sys::S::ISDIR(stat.st_mode as _);
+    let folder_error = || bun_sys::Error::from_code(bun_sys::E::EISDIR, bun_sys::Tag::read);
+    match file {
+        PathOrFileDescriptor::Fd(fd) if is_folder => Err(folder_error().with_fd(*fd)),
+        PathOrFileDescriptor::Path(path) if is_folder => {
+            Err(folder_error().with_path(path.slice()))
+        }
+        PathOrFileDescriptor::Path(path) if bun_sys::S::ISREG(stat.st_mode as _) => {
+            let flags = bun_sys::O::RDONLY | bun_sys::O::CLOEXEC;
+            bun_sys::File::open(path.slice_z(&mut bun_paths::Path::new()), flags, 0)
+                .map(drop)
+                .map_err(|err| err.with_path(path.slice()))
+        }
+        _ => Ok(()),
+    }
 }
 
 fn read_part(

@@ -641,6 +641,14 @@ describe.each(["close", "end"] as const)("%s() behind a write over an unread req
         await once(client, version === "no TLS" ? "connect" : "secureConnect");
         const socket = await opened.promise;
         await new Promise(resolve => client.write("late", resolve));
+        // Input that arrives after the close resets the connection on every system. macOS may deliver "late" only after the
+        // client's write is done, but before what the server sends behind it.
+        const echoed = once(client, "data");
+        socket.write("1");
+        client.resume();
+        await echoed;
+        client.pause();
+        received = 0;
         const written = socket.write(message);
         socket[how]();
         client.resume();

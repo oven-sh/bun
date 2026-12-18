@@ -77,8 +77,7 @@ pub(crate) fn run_as_coordinator(
 
     // Workers' stderr is a pipe; have them format with ANSI when we will be
     // rendering to a color terminal so streamed lines match serial output.
-    // In GitHub Actions they do by themselves, and what the tests start doesn't get the variable.
-    if Output::enable_ansi_colors_stderr() && !Output::is_github_action() {
+    if Output::enable_ansi_colors_stderr() {
         env.map.put(b"FORCE_COLOR", b"1");
     }
     // Each worker gets a unique JEST_WORKER_ID / BUN_TEST_WORKER_ID (1-indexed,

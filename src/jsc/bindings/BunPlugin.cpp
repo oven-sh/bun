@@ -7945,9 +7945,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionRequireActualModule, (JSC::JSGlobalObject * l
     auto specifier = moduleMockSpecifierArgument(globalObject, callframe, "requireActual(module)"_s);
     RETURN_IF_EXCEPTION(scope, {});
 
-    if (JSModuleMock* mock = moduleMockForTest(globalObject, specifier.key))
-        RELEASE_AND_RETURN(scope, JSValue::encode(requireOriginalModule(globalObject, mock)));
-    RELEASE_AND_RETURN(scope, JSValue::encode(requireModuleKey(globalObject, callerPath(vm, callframe), specifier.key)));
+    RELEASE_AND_RETURN(scope, JSValue::encode(Bun::requireActualModule(globalObject, callerPath(vm, callframe), specifier.key)));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionImportMockDidLoad, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callframe))
@@ -9993,6 +9991,13 @@ bool canRequireMockOriginalAt(Zig::GlobalObject* globalObject, const String& pat
     return mock && (Zig::hasPendingFactory(mock) || canRequireOriginalOfModuleMock(globalObject, mock));
 }
 #endif
+
+JSC::JSValue requireActualModule(Zig::GlobalObject* globalObject, const WTF::String& from, const WTF::String& key)
+{
+    if (auto* mock = Zig::moduleMockForTest(globalObject, key))
+        return Zig::requireOriginalModule(globalObject, mock);
+    return Zig::requireModuleKey(globalObject, from, key);
+}
 
 JSC::JSValue requireOriginalOfModuleMock(Zig::GlobalObject* globalObject, JSC::JSObject* moduleMock)
 {

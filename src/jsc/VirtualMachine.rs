@@ -4633,6 +4633,22 @@ impl VirtualMachine {
         Ok(())
     }
 
+    fn resolve_installed(
+        &self,
+        source_dir: &[u8],
+        specifier: &'static [u8],
+        kind: bun_ast::ImportKind,
+    ) -> Option<bun_resolver::Result<'static>> {
+        use bun_resolver::{GlobalCache, ResultUnion};
+        match (self.transpiler).with_mut(|t| {
+            t.resolver
+                .resolve_and_auto_install(source_dir, specifier, kind, GlobalCache::disable)
+        }) {
+            ResultUnion::Success(found) => Some(found),
+            _ => None,
+        }
+    }
+
     /// `import { assert } from "vitest"` imports "chai". pnpm links it next to vitest, not into the project's node_modules.
     fn resolve_chai_next_to_vitest(
         &self,
@@ -4640,24 +4656,28 @@ impl VirtualMachine {
         source_dir: &[u8],
         kind: bun_ast::ImportKind,
     ) -> Option<bun_resolver::Result<'static>> {
-        use bun_resolver::{GlobalCache, ResultUnion};
         if specifier != b"chai" || !self.transpiler.get().options.rewrite_jest_for_tests {
             return None;
         }
-        let resolve = |dir, name| {
-            let global_cache = GlobalCache::disable;
-            match (self.transpiler).with_mut(|t| {
-                t.resolver
-                    .resolve_and_auto_install(dir, name, kind, global_cache)
-            }) {
-                ResultUnion::Success(found) => Some(found),
-                _ => None,
-            }
-        };
-        let vitest = resolve(source_dir, b"vitest/package.json")?;
+        let vitest = self.resolve_installed(source_dir, b"vitest/package.json", kind)?;
         let vitest_dir =
             bun_resolver::fs::PathName::init(vitest.path_const()?.text).dir_with_trailing_slash();
-        resolve(vitest_dir, b"chai")
+        self.resolve_installed(vitest_dir, b"chai", kind)
+    }
+
+    /// The file that `import "chai"` finds from the running test file, or an empty string.
+    /// Unlike `_resolve`, a miss leaves the directory cache alone.
+    #[unsafe(export_name = "Bun__VM__pathOfChai")]
+    pub extern "C" fn path_of_chai(&self) -> bun_core::String {
+        let _log = self.log.set_for_scope(bun_ast::Log::default());
+        let find = || {
+            let dir = bun_resolver::fs::PathName::init(self.main()?).dir_with_trailing_slash();
+            let kind = bun_ast::ImportKind::Stmt;
+            let chai = (self.resolve_installed(dir, b"chai", kind))
+                .or_else(|| self.resolve_chai_next_to_vitest(b"chai", dir, kind))?;
+            Some(bun_core::String::clone_utf8(chai.path_const()?.text))
+        };
+        find().unwrap_or(bun_core::String::EMPTY)
     }
 
     /// Whether the importing module at `source` is a file that the executable loaded from disk.

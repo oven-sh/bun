@@ -419,6 +419,8 @@ void willDeleteEntryOfModuleMock(Zig::GlobalObject*, const String& key);
 #endif
 // What jest.requireActual() returns for the mocked module.
 JSC::JSValue requireOriginalOfModuleMock(Zig::GlobalObject*, JSC::JSObject* moduleMock);
+// jest.requireActual() of a resolved module, called by the file `from`.
+JSC::JSValue requireActualModule(Zig::GlobalObject*, const WTF::String& from, const WTF::String& key);
 // "node:fs" for "node:fs?actual", the key of the original of a mocked builtin.
 std::optional<ASCIILiteral> builtinModuleOfOriginalKey(const String& key);
 JSC::JSSourceCode* sourceCodeOfModuleMock(Zig::GlobalObject*, JSC::JSObject* moduleMock, const String& key, const String& typeAttribute);

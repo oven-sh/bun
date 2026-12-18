@@ -62,6 +62,8 @@ const openNamespaces: ReadonlySet<string> = new Set(["bun"]);
 const partiallyListedModules: ReadonlySet<string> = new Set(["node:constants"]);
 const observedPlatforms: readonly TargetPlatform[] = ["Darwin", "Linux", "Windows"];
 const runtimeDecidedModules: ReadonlySet<string> = new Set(["node:process"]);
+// The exports that only their namespace holds get an entry, which the marks name.
+const modulesWithMarkedNamespaceExports: ReadonlySet<string> = new Set(["bun:test/vitest"]);
 // Listed among the importable modules, and answered only under --expose-internals.
 const modulesOfBunsOwnTests: ReadonlySet<string> = new Set(["internal/test/binding"]);
 const defaultExport = "default";
@@ -376,6 +378,9 @@ function declareModule(
         ? [member, { declares: "SameObject", path: exportPath, original: namespace }]
         : [member];
     }),
+    ...exports
+      .filter(({ holder }) => holder === "Namespace" && modulesWithMarkedNamespaceExports.has(specifier))
+      .map(({ name, platforms }) => declareExport(memberPathOf(namespace, name), platforms, true, undefined)),
   ];
 }
 

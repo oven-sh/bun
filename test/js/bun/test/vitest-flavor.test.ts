@@ -3169,6 +3169,175 @@ describe.concurrent("exports", () => {
     });
   });
 
+  test.each([
+    ["export *", `export * from "vitest";`],
+    ["export { } from", `export { assert, should, test } from "vitest";`],
+    ["export * of export *", `export * from "./star.js";`],
+    ["import * as", `import * as all from "vitest"; export const { assert, should, test } = all;`],
+    ["export * as", `import { all } from "./as.js"; export const { assert, should, test } = all;`],
+    ["import()", `export const { assert, should, test } = await import("vitest");`],
+  ])(`"assert" and "should" are chai's through %s`, async (_, wrapper) => {
+    const { log, exitCode } = await runTests({
+      ...chai,
+      "star.js": `export * from "vitest";`,
+      "as.js": `export * as all from "vitest";`,
+      "wrapper.js": wrapper,
+      "a.test.js": `
+        import { assert, should, test } from "./wrapper.js";
+        import * as fromChai from "chai";
+        test("test", () => console.log(assert(), assert === fromChai.assert, should === fromChai.should));
+      `,
+      "b.test.js": `
+        import { assert, test } from "./wrapper.js";
+        test("test", () => console.log(assert()));
+      `,
+    });
+    expect({ log, exitCode }).toEqual({
+      log: ["the project's assert true true", "the project's assert"],
+      exitCode: 0,
+    });
+  });
+
+  test.each([[[]], [["--isolate"]]])(`chai loads only for a file that imports "assert" %j`, async args => {
+    const { log, exitCode } = await runTests(
+      {
+        ...chai,
+        "node_modules/chai/index.js": `console.log("chai loads");` + chai["node_modules/chai/index.js"],
+        "wrapper.js": `export * from "vitest";`,
+        "a.test.js": `
+          import { test } from "./wrapper.js";
+          import * as all from "vitest";
+          test("test", () => console.log("a", "assert" in all, typeof all.test, "assert" in require("vitest")));
+        `,
+        "b.test.js": `
+          import { assert, test } from "./wrapper.js";
+          test("test", () => console.log("b", assert()));
+        `,
+      },
+      args,
+    );
+    expect({ log, exitCode }).toEqual({
+      log: ["a true function false", "chai loads", "b the project's assert"],
+      exitCode: 0,
+    });
+  });
+
+  test(`a mock of chai doesn't replace a re-exported "assert"`, async () => {
+    const { log, exitCode } = await runTests({
+      ...chai,
+      "wrapper.js": `export * from "vitest";`,
+      "a.test.js": `
+        import { assert, test } from "./wrapper.js";
+        import { vi } from "vitest";
+        vi.mock("chai", () => { throw new Error("the factory ran"); });
+        test("test", () => console.log(assert()));
+      `,
+    });
+    expect({ log, exitCode }).toEqual({ log: ["the project's assert"], exitCode: 0 });
+  });
+
+  test(`"vitest" doesn't export "assert" and "should" without chai`, async () => {
+    const { log, exitCode } = await runTests({
+      "mine.js": `export const assert = () => "mine";`,
+      "wrapper.js": `export * from "vitest"; export * from "./mine.js";`,
+      "a.test.js": `
+        import { assert, test } from "./wrapper.js";
+        import * as all from "vitest";
+        test("test", () => console.log(assert(), { assert, ...all }.assert(), "should" in all));
+      `,
+    });
+    expect({ log, exitCode }).toEqual({ log: ["mine mine false"], exitCode: 0 });
+  });
+
+  test(`a preload can import a re-exported "assert"`, async () => {
+    const { log, exitCode } = await runTests(
+      {
+        ...chai,
+        "wrapper.js": `export * from "vitest";`,
+        "preload.js": `import { assert } from "./wrapper.js"; console.log("preload", assert());`,
+        "a.test.js": `import { assert, test } from "./wrapper.js"; test("test", () => console.log(assert()));`,
+      },
+      ["--preload", "./preload.js"],
+    );
+    expect({ log, exitCode }).toEqual({ log: ["preload the project's assert", "the project's assert"], exitCode: 0 });
+  });
+
+  test(`"assert" is ambiguous if two export * bring it`, async () => {
+    const { errors, results, exitCode } = await runTests({
+      ...chai,
+      "wrapper.js": `export * from "vitest"; export * from "chai";`,
+      "a.test.js": `import { assert, test } from "./wrapper.js"; test("imports it", () => assert());`,
+      "b.test.js": `import { test } from "./wrapper.js"; test("does not", () => {});`,
+    });
+    expect({ errors, results, exitCode }).toEqual({
+      errors: [
+        `SyntaxError: Export named 'assert' cannot be resolved due to ambiguous multiple bindings in module '${join("<dir>", "wrapper.js")}'.`,
+      ],
+      results: ["(pass) does not"],
+      exitCode: 1,
+    });
+  });
+
+  test(`a re-exported "assert" reports what chai throws`, async () => {
+    const { errors, results, exitCode } = await runTests({
+      ...chai,
+      "node_modules/chai/index.js": `throw new Error("chai is broken");`,
+      "wrapper.js": `export * from "vitest";`,
+      "a.test.js": `import { assert, test } from "./wrapper.js"; test("needs it", () => assert());`,
+      "b.test.js": `import { test } from "./wrapper.js"; test("does not", () => {});`,
+    });
+    expect({ errors, results, exitCode }).toEqual({
+      errors: ["error: chai is broken"],
+      results: ["(pass) does not"],
+      exitCode: 1,
+    });
+  });
+
+  test(`a broken chai is not reported to a file that doesn't use it`, async () => {
+    const { errors, results, exitCode } = await runTests({
+      ...chai,
+      "node_modules/chai/package.json": `{ "name": `,
+      "a.test.js": `import { test } from "vitest"; test("a", () => {});`,
+      "b.test.js": `import { test } from "vitest"; test("b", () => {});`,
+    });
+    expect({ errors, results, exitCode }).toEqual({ errors: [], results: ["(pass) a", "(pass) b"], exitCode: 0 });
+  });
+
+  test(`export { assert } from "vitest" finds a chai that nothing else imports`, async () => {
+    const { log, exitCode } = await runTests({
+      ...chai,
+      "wrapper.js": `export { assert } from "vitest";`,
+      "a.test.js": `
+        import { test } from "vitest";
+        import { assert } from "./wrapper.js";
+        test("test", () => console.log(assert()));
+      `,
+    });
+    expect({ log, exitCode }).toEqual({ log: ["the project's assert"], exitCode: 0 });
+  });
+
+  test(`a file's own "assert" wins over the one of export *`, async () => {
+    const { log, exitCode } = await runTests({
+      ...chai,
+      "wrapper.js": `export * from "vitest"; export const assert = () => "mine";`,
+      "a.test.js": `import { assert, test } from "./wrapper.js"; test("test", () => console.log(assert()));`,
+    });
+    expect({ log, exitCode }).toEqual({ log: ["mine"], exitCode: 0 });
+  });
+
+  test(`an "assert" that a preload puts on the module object is exported`, async () => {
+    const { log, exitCode } = await runTests(
+      {
+        ...chai,
+        "preload.cjs": `require("vitest").assert = () => "from the preload";`,
+        "wrapper.js": `export * from "vitest";`,
+        "a.test.js": `import { assert, test } from "./wrapper.js"; test("test", () => console.log(assert()));`,
+      },
+      ["--preload", "./preload.cjs"],
+    );
+    expect({ log, exitCode }).toEqual({ log: ["from the preload"], exitCode: 0 });
+  });
+
   test(`"assert" is imported from the chai that pnpm links next to vitest`, async () => {
     const store = "node_modules/.pnpm/vitest@1.0.0/node_modules";
     using dir = tempDir("vitest-flavor-pnpm", {
@@ -3176,6 +3345,8 @@ describe.concurrent("exports", () => {
       [`${store}/chai/package.json`]: chai["node_modules/chai/package.json"],
       [`${store}/chai/index.js`]: chai["node_modules/chai/index.js"],
       "a.test.js": `import { assert, test } from "vitest"; test("test", () => console.log(assert()));`,
+      "wrapper.js": `export * from "vitest";`,
+      "b.test.js": `import { should, test } from "./wrapper.js"; test("test", () => console.log(should()));`,
     });
     symlinkSync(join(String(dir), store, "vitest"), join(String(dir), "node_modules", "vitest"), "junction");
     await using proc = Bun.spawn({
@@ -3188,6 +3359,7 @@ describe.concurrent("exports", () => {
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect(stderr).toContain("(pass) test");
     expect(stdout).toContain("the project's assert\n");
+    expect(stdout).toContain("the project's should\n");
     expect(exitCode).toBe(0);
   });
 

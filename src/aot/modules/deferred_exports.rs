@@ -23,6 +23,11 @@ pub(super) fn mirrors_an_object(module: RuntimeModule) -> bool {
     MODULES_THAT_MIRROR_AN_OBJECT.contains(&module)
 }
 
+/// See generateNativeModule_BunTestVitest().
+pub(crate) fn loads_chai(module: RuntimeModule, name: &[u8]) -> bool {
+    module == RuntimeModule::BunTestVitest && matches!(name, b"assert" | b"should")
+}
+
 struct LibraryModule<'a, 's> {
     hir: &'a hir::File<'s>,
     bound: &'a Bound<'s>,
@@ -48,7 +53,7 @@ impl DeferredExports {
     }
 
     pub fn contains(&self, module: RuntimeModule, name: &[u8]) -> bool {
-        if mirrors_an_object(module) {
+        if mirrors_an_object(module) || loads_chai(module, name) {
             return true;
         }
         let key = (module.registry_id(), name);

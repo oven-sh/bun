@@ -52,6 +52,7 @@ pub(crate) use commonjs_exports::{
     find_arguments_of_assign, find_literal_exported_under_name, find_parts_of_object,
 };
 pub use deferred_exports::DeferredExports;
+pub(crate) use deferred_exports::loads_chai;
 pub use failures::{FailureEffect, ModuleFailure, ModuleFailureId, ModuleFailureKind};
 pub use graph::{ModuleGraph, NamesByStar};
 pub use instances::InstanceLayout;

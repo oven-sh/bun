@@ -222,6 +222,35 @@ const compiledRuns: Record<string, Record<string, string>> = {
         expect(Date.now()).toBe(5);
       });`,
   },
+  "Threads each require() a module from disk while their import() of it is pending": {
+    "mocked.js": "export {};",
+    "one.test.js": `
+      import "./mocked.js";
+      import { mock, test } from "bun:test";
+      import { writeFileSync } from "node:fs";
+      import { resolve } from "node:path";
+      // With a mock the threads share the loader.
+      mock.module("./mocked.js", () => ({}));
+      test("loads", async () => {
+        const state = { isDone: false };
+        // It stops them between the steps of a load.
+        const collector = new Thread(() => { while (!Atomics.load(state, "isDone")) Bun.gc(true); });
+        const load = async id => {
+          for (let i = 0; i < 20; i++) {
+            const name = id + "-" + i + ".mjs", path = resolve(name);
+            writeFileSync("imported-" + name, "export {};");
+            writeFileSync(path, 'import "./imported-' + name + '"; export default ' + i);
+            const imported = import(path);
+            for (let ticks = i % 10; ticks--; ) await 0;
+            if (require(path).default !== i || (await imported).default !== i) throw new Error(name);
+          }
+        };
+        await Promise.all(Array.from({ length: 24 }, (_, id) => new Thread(load, id).asyncJoin())).finally(() => {
+          Atomics.store(state, "isDone", true);
+          return collector.asyncJoin();
+        });
+      }, 100_000);`,
+  },
 };
 
 const flagsForMocks = (files: Record<string, string>) =>

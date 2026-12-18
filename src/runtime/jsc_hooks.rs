@@ -2343,6 +2343,11 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 // RuntimeTranspilerCache hit: skip print.
                 if let Some(mut entry) = cache.entry.take() {
                     use bun_jsc::runtime_transpiler_cache::ModuleType as CacheModuleType;
+                    let system = if entry.metadata.module_type == CacheModuleType::Cjs {
+                        ModuleSystem::CommonJs
+                    } else {
+                        ModuleSystem::Esm
+                    };
                     // Register the cached sourcemap so error
                     // stacks remap to original positions even on a cache hit.
                     jsc_vm.source_mappings.put_mappings(
@@ -2350,6 +2355,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         bun_core::MutableString {
                             list: core::mem::take(&mut entry.sourcemap).into_vec(),
                         },
+                        system,
                     );
                     // Rebuild the cached ESM record for the
                     // isolation source-provider cache (same shape as
@@ -2363,11 +2369,6 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         )
                     } else {
                         None
-                    };
-                    let system = if entry.metadata.module_type == CacheModuleType::Cjs {
-                        ModuleSystem::CommonJs
-                    } else {
-                        ModuleSystem::Esm
                     };
                     // Node compile cache hook (transpiler-cache-hit path); must
                     // read `output_code` before it is consumed below. UTF-16
@@ -2467,7 +2468,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     });
                 printer.ctx.reset();
                 {
-                    let mapper = jsc_vm.source_map_handler(&cache);
+                    let mapper = jsc_vm.source_map_handler(&cache, system);
                     let print_result = jsc_vm.transpiler.get().print_with_source_map(
                         // The arena of the AST, not that of the VM's transpiler.
                         &arena_guard.1,

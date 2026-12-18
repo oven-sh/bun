@@ -147,6 +147,94 @@ test.concurrent("a file that was deleted from require.cache runs again for the i
   expect(await run(files, "main.cjs")).toEqual({ stdout: ["2"], stderr: "", exitCode: 0 });
 });
 
+describe("an error names the line of the text that ran", () => {
+  const fails = `// The text of the ES module starts on another line than that of the CommonJS file.
+
+
+globalThis.fail = isWrong => {
+  if (isWrong) throw new Error("here");
+  return isWrong;
+};
+`;
+  const line = `const line = () => { try { fail(true); } catch (error) { return /:(\\d+):\\d+\\)?$/.exec(error.stack.split("\\n")[1])[1]; } };`;
+  const programs: [title: string, body: string, file?: string][] = [
+    ["require()", `require(file); console.log(line());`],
+    ["require(), then import()", `require(file); await import(file); console.log(line());`],
+    ["the same with a query", `require(file); await import(file); console.log(line());`, "./file.cjs?v=1"],
+    ["the same with a .cts file", `require(file); await import(file); console.log(line());`, "./file.cts"],
+    [
+      "while the import() is loading",
+      `require(file);
+      const lines = new Set();
+      let isLoading = true;
+      const promise = import(file).finally(() => (isLoading = false));
+      for (; isLoading; await new Promise(resolve => setImmediate(resolve))) {
+        lines.add(line());
+        await null;
+        lines.add(line());
+      }
+      await promise;
+      lines.add(line());
+      console.log(...lines);`,
+    ],
+    ["import(), then require()", `await import(file); require(file); console.log(line());`],
+    ["only import()", `await import(file); console.log(line());`],
+    [
+      "both run",
+      `require(file);
+      const first = line();
+      delete require.cache[require.resolve(file)];
+      await import(file);
+      console.log(...new Set([first, line()]));`,
+    ],
+  ];
+  const files = { "file.cjs": fails, "file.cts": fails };
+
+  test.concurrent.each(programs)("%s", async (_, body, file = "./file.cjs") => {
+    const main = `${requires} const file = ${JSON.stringify(file)}; ${line} ${body}`;
+    expect(await run({ ...files, "main.mjs": main }, "main.mjs")).toEqual({ stdout: ["5"], stderr: "", exitCode: 0 });
+  });
+
+  test.concurrent("in a Worker", async () => {
+    const worker = `${requires} const file = "./file.cjs"; ${line} require(file); await import(file); postMessage(line());`;
+    const main = `const worker = new Worker("./worker.mjs"); worker.onmessage = ({ data }) => { console.log(data); worker.terminate(); };`;
+    expect(await run({ ...files, "worker.mjs": worker, "main.mjs": main }, "main.mjs")).toEqual({
+      stdout: ["5"],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test.concurrent.each([[[]], [["--isolate"]]])("in test files: bun test %j", async flags => {
+    const loads = (body: string) => `${requires} import { expect, test } from "bun:test"; const file = "./file.cjs"; ${line}
+      test("loads", async () => { ${body} expect(line()).toBe("5"); });`;
+    const { stderr, exitCode } = await run(
+      {
+        ...files,
+        "a.test.mjs": loads(`require(file); await import(file);`),
+        "b.test.mjs": loads(`await import(file);`),
+        "c.test.mjs": loads(`require(file); await import(file);`),
+      },
+      "test",
+      ...flags,
+      "./a.test.mjs",
+      "./b.test.mjs",
+      "./c.test.mjs",
+    );
+    expect(stderr).toContain(" 3 pass");
+    expect(exitCode).toBe(0);
+  });
+
+  test.concurrent("the code in front of an error that nothing catches", async () => {
+    const main = `${requires} require("./file.cjs"); await import("./file.cjs"); fail(true);`;
+    const { stderr, exitCode } = await run({ ...files, "main.mjs": main }, "main.mjs");
+    expect(stderr).toContain(`5 |   if (isWrong) throw new Error("here");`);
+    expect(stderr).not.toContain("6 | ");
+    expect(stderr).toContain("file.cjs:5:");
+    expect(exitCode).toBe(1);
+  });
+});
+
 // The delete takes the ES module along. Node.js keeps that, so the file runs only twice there.
 test.concurrent("behind a delete and a require() that throws, the import runs the file again", async () => {
   const files = {

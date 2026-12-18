@@ -892,11 +892,16 @@ impl TranspilerJob {
                 .unwrap_or(false);
 
         if let Some(mut entry) = cache.entry.take() {
+            let system = match entry.metadata.module_type {
+                CacheModuleType::Cjs => ModuleSystem::CommonJs,
+                _ => ModuleSystem::Esm,
+            };
             source_mappings.put_mappings(
                 &parse_result.source,
                 MutableString {
                     list: core::mem::take(&mut entry.sourcemap).into_vec(),
                 },
+                system,
             );
 
             if bun_core::env::DUMP_SOURCE {
@@ -1015,6 +1020,7 @@ impl TranspilerJob {
                 source_mappings,
                 debugger: debugger(),
                 cache: &cache,
+                system,
             };
             transpiler.print_with_source_map(
                 // Same per-call `arena` that `transpiler.set_arena(&arena)`

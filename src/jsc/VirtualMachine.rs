@@ -1414,11 +1414,13 @@ impl VirtualMachine {
     pub fn source_map_handler<'a>(
         &'a self,
         cache: &'a RuntimeTranspilerCache,
+        system: ModuleSystem,
     ) -> RuntimeSourceMapHandler<'a> {
         RuntimeSourceMapHandler {
             source_mappings: &self.source_mappings,
             debugger: self.debugger.get(),
             cache,
+            system,
         }
     }
 
@@ -3368,6 +3370,7 @@ pub struct RuntimeSourceMapHandler<'a> {
     pub(crate) source_mappings: &'a SavedSourceMap,
     pub(crate) debugger: Option<&'a crate::debugger::Debugger>,
     pub(crate) cache: &'a RuntimeTranspilerCache,
+    pub(crate) system: ModuleSystem,
 }
 
 impl bun_js_printer::OnSourceMapChunk for RuntimeSourceMapHandler<'_> {
@@ -3390,7 +3393,8 @@ impl bun_js_printer::OnSourceMapChunk for RuntimeSourceMapHandler<'_> {
             Some(d) if d.mode != crate::debugger::Mode::Connect
         );
         if !wants_inline_source_map {
-            self.source_mappings.put_mappings(source, chunk.buffer);
+            self.source_mappings
+                .put_mappings(source, chunk.buffer, self.system);
             return Ok(());
         }
         self.append_inline_source_map(chunk, source, output)
@@ -3420,7 +3424,8 @@ impl RuntimeSourceMapHandler<'_> {
         let prefix_len =
             SOURCE_MAP_URL_PREFIX_START.len() + SOURCE_MAPPING_URL.len() + source_url_len;
 
-        self.source_mappings.put_mappings(source, chunk.buffer);
+        self.source_mappings
+            .put_mappings(source, chunk.buffer, self.system);
 
         let encode_len = bun_base64::encode_len(temp_json_buffer.list.as_slice());
         output.grow_if_needed(encode_len + prefix_len + 2)?;

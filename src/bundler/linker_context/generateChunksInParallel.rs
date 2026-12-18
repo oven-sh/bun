@@ -1529,6 +1529,8 @@ fn check_overwritten_inputs(
         // As in esbuild, `require.resolve("../dist/worker.js")` does not make the last output an input.
         if c.parse_graph().input_files.items_flags()[index.get() as usize]
             .contains(crate::Graph::InputFileFlags::IS_BEHIND_REQUIRE_RESOLVE)
+            // Bun bundles a stylesheet that `require.resolve()` names, so it really is an input.
+            && !c.parse_graph().input_files.items_loader()[index.get() as usize].is_css()
         {
             return None;
         }

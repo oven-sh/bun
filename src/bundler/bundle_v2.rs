@@ -2344,6 +2344,7 @@ pub mod bv2_impl {
 
             let reachable = core::mem::take(&mut visitor.reachable);
 
+            // Marks the files that only `require.resolve()` reaches.
             // This cannot wait: the record of a copy, or of a split `import()`, loses its source index.
             if has_require_resolve {
                 visitor.follows_require_resolve = false;

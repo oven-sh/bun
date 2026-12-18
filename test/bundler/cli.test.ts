@@ -866,6 +866,16 @@ describe.concurrent("output files", () => {
     );
   });
 
+  test.each(["./index.css", "./styled.js"])("require.resolve(%p) leaves a stylesheet intact", async specifier => {
+    using dir = tempDir("output-files", {
+      "index.ts": `f(require.resolve("${specifier}"));`,
+      "styled.js": `import "./index.css";`,
+      "index.css": `a{top:0}`,
+    });
+    await build(String(dir), "index.ts --outdir=.");
+    expect(fs.readFileSync(join(String(dir), "index.css"), "utf8")).toBe(`a{top:0}`);
+  });
+
   test("a second build can replace the stylesheet that a plugin made up", async () => {
     using dir = tempDir("output-files", { "a.ts": `import "virtual";` });
     const setup = (build: Bun.PluginBuilder) => {

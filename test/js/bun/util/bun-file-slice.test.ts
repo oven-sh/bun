@@ -144,6 +144,80 @@ describe("a whole Bun.file() is read as it is now, whatever its size was before"
   });
 });
 
+describe("a Bun.file() forgets its size when the program writes to it", () => {
+  const writes: Record<string, (file: Bun.BunFile, text: string) => Promise<unknown>> = {
+    "Bun.write(file, text)": (file, text) => Bun.write(file, text),
+    "Bun.write(file, response)": (file, text) => Bun.write(file, new Response(text)),
+    "file.write(text)": (file, text) => file.write(text),
+    "file.writer()": async (file, text) => {
+      const writer = file.writer();
+      writer.write(text);
+      await writer.end();
+    },
+  };
+  it.each(Object.entries(writes))("%s", async (_, write) => {
+    using dir = tempDir("bun-file-written", {});
+    for (const length of [500, 300_000]) {
+      const path = join(String(dir), `${length}.txt`);
+      writeFileSync(path, "0123456789");
+      const file = Bun.file(path);
+      expect(file.size).toBe(10);
+      const { type } = file;
+      const before = file.stream();
+      const text = Buffer.alloc(length, "a").toString();
+      await write(file, text);
+      const read = [await new Response(file.stream()).text(), await new Response(new Response(file).body).text()];
+      expect(read.map(part => part === text || part.length)).toEqual([true, true]);
+      expect([file.size, file.type]).toEqual([length, type]);
+      // It is still the Content-Length that somebody has made of it.
+      appendFileSync(path, "more");
+      expect((await new Response(file.stream()).text()).length).toBe(length);
+      expect((await new Response(before).text()).length).toBe(10);
+    }
+  });
+
+  const sources: Record<string, (file: Bun.BunFile) => Response> = {
+    "new Response(file)": file => new Response(file),
+    "file.stream()": file => new Response(file.stream()),
+    "new Response(file).body": file => new Response(new Response(file).body),
+  };
+  describe.each(["in one program", "in the requests of a server"])("a growing page is rewritten in place %s", where => {
+    it.each(Object.entries(sources))("%s", async (_, source) => {
+      using dir = tempDir("bun-file-rewritten", {});
+      const path = join(String(dir), "page.html");
+      const line = "<p>text of a page</p>\n";
+      for (const kilobytes of [1, 100, 300, 2048]) {
+        const lines = Math.ceil((kilobytes * 1024) / line.length);
+        let page = Buffer.alloc(lines * line.length, line).toString();
+        writeFileSync(path, page);
+        const file = Bun.file(path);
+        expect(file.size).toBe(page.length);
+        const rewrite = (name: string) => {
+          let count = 0;
+          const rewriter = new HTMLRewriter().on("p", {
+            element(p) {
+              if (++count > lines) throw new Error("It reads what it has written.");
+              p.setAttribute(name, "1");
+            },
+          });
+          return Bun.write(file, rewriter.transform(source(file)));
+        };
+        await using server = Bun.serve({
+          port: 0,
+          fetch: async request => Response.json(await rewrite(new URL(request.url).pathname.slice(1))),
+        });
+        for (const name of ["a", "b", "c"]) {
+          page = page.replaceAll(">text", ` ${name}="1">text`);
+          const isServer = where === "in the requests of a server";
+          const written = isServer ? await (await fetch(`${server.url}${name}`)).json() : await rewrite(name);
+          expect(written).toBe(page.length);
+          expect(readFileSync(path, "utf8") === page).toBe(true);
+        }
+      }
+    });
+  });
+});
+
 describe("a Bun.file() that a server keeps is sent as it is now", () => {
   const responses: Record<string, (file: Bun.BunFile) => Response | Promise<Response>> = {
     "new Response(file)": file => new Response(file),

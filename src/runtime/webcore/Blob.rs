@@ -981,7 +981,7 @@ impl BlobExt for Blob {
         // A borrowed view with NO ref bumps; `write_file_internal` then `dupe()`s
         // its own owned `destination_blob` from it.
         let mut blob_internal = PathOrBlob::Blob(Box::new(self.dupe()));
-        write_file_internal(
+        let written = write_file_internal(
             &cx,
             &mut blob_internal,
             data,
@@ -990,7 +990,9 @@ impl BlobExt for Blob {
                 extra_options: options,
                 mode: None,
             },
-        )
+        );
+        forget_size_of_file(self);
+        written
     }
 
     fn unlink(&self, cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSValue> {
@@ -1138,6 +1140,7 @@ impl BlobExt for Blob {
         }
 
         let store = validate_writable_blob(global_this, self)?.clone();
+        forget_size_of_file(self);
         if self.is_s3() {
             // Borrow `s3` through the
             // cloned `store: RefPtr<Store>` (independent of `self`) so the
@@ -3815,7 +3818,7 @@ pub(crate) fn write(
         }
         None => None,
     };
-    write_file_internal(
+    let written = write_file_internal(
         &cx,
         &mut path_or_blob,
         data.to_js(),
@@ -3824,7 +3827,28 @@ pub(crate) fn write(
             extra_options: options,
             mode,
         },
-    )
+    );
+    if let Some(blob) = destination.as_class_ref::<Blob>() {
+        forget_size_of_file(&blob);
+    }
+    written
+}
+
+/// The program writes to the file of `blob`, so the size that somebody has asked for is out of date. A page that is rewritten in place once
+/// more would lose its end. A stream or body that was made of `blob` before keeps the old store, as it ends at that size.
+fn forget_size_of_file(blob: &Blob) {
+    let Some(store::Data::File(file)) = blob.store().map(|store| &store.data) else {
+        return;
+    };
+    if blob.is_file_slice.get()
+        || file.pathlike.is_fd()
+        || (blob.size.get() == MAX_SIZE && file.seekable().is_none())
+    {
+        return;
+    }
+    let store = Store::init_file(file.pathlike.clone(), Some(file.mime_type.clone()));
+    blob.store.set(Some(bun_core::handle_oom(store)));
+    blob.size.set(MAX_SIZE);
 }
 
 const WRITE_PERMISSIONS: bun_sys::Mode = 0o664;

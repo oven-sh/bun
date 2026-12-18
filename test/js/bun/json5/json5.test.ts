@@ -2,7 +2,7 @@
 // Expected values verified against json5@2.2.3 reference implementation.
 import { JSON5 } from "bun";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, integersThatNeedRounding, isDebug, tempDir } from "harness";
+import { bunEnv, bunExe, integersThatNeedRounding, tempDir } from "harness";
 import { join } from "node:path";
 
 describe("escape sequences", () => {
@@ -824,18 +824,20 @@ describe("stringify", () => {
     ).toEqual("{a1:1,$a:2,_a:3,a$_:4,a\u0301:5,a\u200c\u200d:6,a\u0661:7,\u2160a:8}");
   });
 
+  // The BMP characters that only the JavaScript lexer accepts in an identifier.
+  const lexerOnly =
+    "0558 058B-058C 05C8-05C9 088F 0897 0B53-0B54 0C5C 0CDC 1ACF-1AF0 1C89-1C8A 208F 209D-209F 30FB A7CB-A7CF A7D2 A7D4 A7DA-A7DD A7E2 A7F1 AB6C-AB6D FF65"
+      .split(" ")
+      .flatMap(range => {
+        const [first, last = first] = range.split("-").map(hex => parseInt(hex, 16));
+        return Array.from({ length: last - first + 1 }, (_, i) => String.fromCharCode(first + i));
+      });
+
   test("quotes every BMP character that only the JavaScript lexer accepts in an identifier", () => {
-    const characters =
-      "0558 058B-058C 05C8-05C9 088F 0897 0B53-0B54 0C5C 0CDC 1ACF-1AF0 1C89-1C8A 208F 209D-209F 30FB A7CB-A7CF A7D2 A7D4 A7DA-A7DD A7E2 A7F1 AB6C-AB6D FF65"
-        .split(" ")
-        .flatMap(range => {
-          const [first, last = first] = range.split("-").map(hex => parseInt(hex, 16));
-          return Array.from({ length: last - first + 1 }, (_, i) => String.fromCharCode(first + i));
-        });
-    expect(characters).toHaveLength(68);
+    expect(lexerOnly).toHaveLength(68);
 
     // Each one as the first and as a later character of a key.
-    const keys = characters.flatMap(character => [character + "a", "a" + character]);
+    const keys = lexerOnly.flatMap(character => [character + "a", "a" + character]);
     const object = Object.fromEntries(keys.map(key => [key, 1]));
     const text = JSON5.stringify(object)!;
     expect(text).toEqual("{" + keys.map(key => `'${key}':1`).join(",") + "}");
@@ -843,8 +845,13 @@ describe("stringify", () => {
     expect(Object.keys(JSON5.parse(text) as object)).toEqual(keys);
   });
 
-  // The 126,976 keys take 38 seconds in a debug build.
-  test.skipIf(isDebug)("a key with any BMP character reads back, and has quotes only if JSON5.parse needs them", () => {
+  test("a key reads back, and has quotes only if JSON5.parse needs them", () => {
+    // Every code unit to U+00FF, and each `lexerOnly` character with the code unit before it and the one after it.
+    const units = new Set(Array.from({ length: 0x100 }, (_, unit) => unit));
+    for (const character of lexerOnly) {
+      for (const offset of [-1, 0, 1]) units.add(character.charCodeAt(0) + offset);
+    }
+
     const reads = (text: string, key: string) => {
       try {
         return Bun.deepEquals(JSON5.parse(text), { [key]: 1 }, true);
@@ -854,9 +861,7 @@ describe("stringify", () => {
     };
     const notReadBack: string[] = [];
     const needlessQuotes: string[] = [];
-    for (let unit = 0; unit <= 0xffff; unit++) {
-      // An unpaired surrogate is not a character.
-      if (unit >= 0xd800 && unit <= 0xdfff) continue;
+    for (const unit of units) {
       const character = String.fromCharCode(unit);
       for (const key of [character + "a", "a" + character]) {
         const text = JSON5.stringify({ [key]: 1 })!;

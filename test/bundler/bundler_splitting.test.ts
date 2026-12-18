@@ -2152,6 +2152,16 @@ describe("bundler", () => {
     run: { file: "/out/both.js", stdout: "patched\nsetTimeout" },
   });
 
+  // "both.js" uses nothing from the chunk of "natives.js". Without a bare import of it, it would first run for "lazy.js".
+  itBundled(
+    "splitting/EvaluationOrderOfFileWithRemovedNeighborAndLazyReader",
+    runsBeforePatch(`import "./removed.js"; export const value = 1`, {
+      "/removed.js": `export const unused = -1n`,
+      "/both.js": `import "./natives.js"; import "./patch.js"; await import("./lazy.js")`,
+      "/lazy.js": `import { native } from "./natives.js"; console.log(native.name)`,
+    }),
+  );
+
   itBundled("splitting/LastCallIsKeptRestructured", {
     files: { "/entry.js": `function identity(x) { return x } identity("result")` },
     splitting: true,

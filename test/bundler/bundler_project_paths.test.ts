@@ -15,7 +15,11 @@ async function run(cwd: string, ...args: string[]) {
 const outputs = (dir: string) =>
   readdirSync(dir, { recursive: true, withFileTypes: true })
     .filter(entry => entry.isFile())
-    .map(entry => join(entry.parentPath, entry.name).slice(dir.length + 1).replaceAll("\\", "/"))
+    .map(entry =>
+      join(entry.parentPath, entry.name)
+        .slice(dir.length + 1)
+        .replaceAll("\\", "/"),
+    )
     .sort();
 
 test("entry points in nested directories share a chunk", async () => {

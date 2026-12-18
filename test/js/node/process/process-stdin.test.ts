@@ -1787,14 +1787,16 @@ test.skipIf(!isWindows).each([
 });
 
 describe("a stdin that stands in the middle of a file is read from there", () => {
-  const file = "first line\nsecond line\nthird line\n";
+  const file = "first line\nsecond line\nthird line";
+  const printLines = (lines: string) =>
+    `const lines = []; for await (const line of ${lines}) lines.push(line); process.stdout.write(lines.join("\\n"))`;
   const scripts = {
     "process.stdin": `process.stdin.pipe(process.stdout)`,
-    "readline": `for await (const line of require("readline").createInterface({ input: process.stdin })) console.log(line)`,
+    "readline": printLines(`require("readline").createInterface({ input: process.stdin })`),
     "readFileSync(0)": `process.stdout.write(require("fs").readFileSync(0))`,
     "Bun.stdin.stream()": `for await (const chunk of Bun.stdin.stream()) process.stdout.write(chunk)`,
     "Bun.stdin.text()": `process.stdout.write(await Bun.stdin.text())`,
-    "console": `for await (const line of console) console.log(line)`,
+    "console": printLines("console"),
   };
   test.concurrent.each(Object.entries(scripts))("%s", async (_, script) => {
     using dir = tempDir("stdin-position", { "input.txt": file });

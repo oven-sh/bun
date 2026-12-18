@@ -470,7 +470,7 @@ for (let [gcTick, label] of [
                 stderr: "inherit",
                 timeout: 20_000,
               });
-              expect([stdout.toString(), exitedDueToTimeout]).toEqual(["cdef", undefined]);
+              expect([stdout.toString(), exitedDueToTimeout]).toEqual(["cdef", false]);
             }
           } finally {
             closeSync(fd);

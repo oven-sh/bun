@@ -411,11 +411,14 @@ fn find_resolves_that_miss(view: ProgramView<'_, '_>, host: &LoadHost<'_>) -> Ve
                     given.remove(0);
                     object
                 }
-                Some((object, b"apply")) if is_resolver(object) && given.len() > 1 => {
-                    if let ExprKind::Array(listed) = hir[hir.skip_type_assertions(given[1])].kind {
+                Some((object, b"apply"))
+                    if is_resolver(object)
+                        && let Some(&second) = given.get(1) =>
+                {
+                    if let ExprKind::Array(listed) = hir[hir.skip_type_assertions(second)].kind {
                         given = hir.ids(listed).collect();
                     } else {
-                        given = vec![given[1]];
+                        given = vec![second];
                     }
                     object
                 }

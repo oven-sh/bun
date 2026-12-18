@@ -54,8 +54,8 @@ pub(crate) struct ReadText<'a> {
     pub comments: &'a [Comment],
 }
 
-/// The first literal, comment, `<` before type arguments or end of a type behind `as` that only one of the build and
-/// `bun run` reads where it stands, or that ends elsewhere for the other.
+/// The first literal, comment, `<` before type arguments, end of a type behind `as`, or `await` or `yield` that is an
+/// operator, that only one of the build and `bun run` reads where it stands, or that ends elsewhere for the other.
 /// `None` too if `bun run` doesn't parse the file.
 pub(crate) fn find_text_read_differently(
     path: &[u8],

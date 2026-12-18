@@ -258,6 +258,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let p = self;
         let mut is_star = false;
         let mut value: Option<ExprNodeIndex> = None;
+        p.lexer.record_operator(loc);
         // Nothing after a line break belongs to the "yield".
         if !p.lexer.has_newline_before {
             // Parse a yield-from expression, which yields from an iterator
@@ -1100,6 +1101,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             token_range.loc,
                         )));
                     }
+                    p.lexer.record_operator(token_range.loc);
                     let r = p.store_name_in_ref(raw2);
                     break 'value p.new_expr(
                         E::Identifier {
@@ -1111,6 +1113,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     );
                 }
             } else {
+                p.lexer.record_operator(token_range.loc);
                 p.parse_expr(Level::Prefix)?
             };
 

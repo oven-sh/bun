@@ -84,6 +84,14 @@ fn both_readings_have_the_same_literals() {
             "async<A>('b'); async<C<'d'>, E>(f, 'g')('h'); async <I,>(j: 'k') => 'l'; async<M>(n) / 2; async < o > 'p';",
         ),
         (
+            "operators.js",
+            "await a; b(await 'c', await (d)); async function e(f) { await f; return await `g${await h}`; } function* i() { yield; yield* j; const k = yield 'l'; (yield) + (yield /m/); } for await (const n of o) await n; await using; export {};",
+        ),
+        (
+            "names.cjs",
+            "var await = 1, yield = 2; a(await, yield + 'b', await / 2, (await) => await, yield); async function c() { await 'd'; } function* e() { yield yield 'f'; }",
+        ),
+        (
             "assertions.tsx",
             "a(<b c={d as e}>{f as G<'h'>} i</b>, j as any);",
         ),
@@ -127,6 +135,8 @@ fn first_difference_is_found() {
     assert_eq!(longer, Some((7, 10)));
     let another = find_after("a.ts", text, |literals| literals.insert(0, (0, 1)));
     assert_eq!(another, Some((0, 1)));
+    let operator = find_after("b.js", "a; await b;", |literals| literals.clear());
+    assert_eq!(operator, Some((3, 8)));
 }
 
 #[test]

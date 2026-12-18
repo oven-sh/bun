@@ -3266,7 +3266,8 @@ pub struct FileIn<S: Storage> {
     pub ignore_comments: S::Few<(u32, u32)>,
     /// While a file that is compiled is parsed: the start and end of each string, template piece, regular expression and JSX
     /// text, of each comment that begins with `<!--` or `-->`, and of each `<` that begins the type arguments of an
-    /// expression. And where the first token behind the type of an `as` or `satisfies` starts, as an empty range. Sorted.
+    /// expression and each `await` and `yield` that is an operator. And where the first token behind the type of an `as` or
+    /// `satisfies` starts, as an empty range. Sorted.
     /// See `bun_sema_parser::parse_for_compile_with_literals`.
     pub literals: S::Few<(u32, u32)>,
     /// Every `//` and `/* */` comment, in order. Not a `#!` line. The HTML-like comments of a script (`<!--`, `-->`)

@@ -522,9 +522,16 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// Records that the `await` or `yield` at `start` is an operator and not a name.
+    pub(crate) fn note_operator(&mut self, start: u32) {
+        if self.records_literals {
+            self.insert_literal(start, start + b"await".len() as u32);
+        }
+    }
+
     #[inline(never)]
     fn insert_literal(&mut self, start: u32, end: u32) {
-        let before = self.literals.partition_point(|it| it.0 < start);
+        let before = self.literals.partition_point(|it| *it < (start, end));
         self.literals.insert(before, (start, end));
     }
 

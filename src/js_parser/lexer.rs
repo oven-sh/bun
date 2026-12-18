@@ -844,18 +844,26 @@ impl<'a, 'log> Lexer<'a, 'log> {
         }
     }
 
+    /// With `restart_with_literals`: records that the `await` or `yield` at `loc` is an operator and not a name.
+    #[inline]
+    pub(crate) fn record_operator(&mut self, loc: Loc) {
+        if self.track_literals {
+            self.insert_record(loc, b"await".len() as i32);
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn insert_record(&mut self, loc: Loc, len: i32) {
         let before = self
             .all_comments
-            .partition_point(|it| it.loc.start < loc.start);
+            .partition_point(|it| (it.loc.start, it.len) < (loc.start, len));
         self.all_comments.insert(before, Range { loc, len });
     }
 
     /// Reads the first token again. From now on `all_comments` also gets each string, template piece, regular
     /// expression and JSX text, and the comments that begin with `<!--` or `-->` or stand in a JSX tag. See also
-    /// `record_type_arguments` and `record_end_of_type`.
+    /// `record_type_arguments`, `record_end_of_type` and `record_operator`.
     #[cold]
     pub(crate) fn restart_with_literals(&mut self) -> Result<(), Error> {
         self.track_comments = true;

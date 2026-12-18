@@ -496,10 +496,13 @@ impl FolderVersion {
     fn read(path: &[u8]) -> Option<Self> {
         /// More than the resolution of the times of any file system.
         const SETTLING_TIME: std::time::Duration = std::time::Duration::from_secs(3);
-        let stat = bun_sys::stat(&bun_core::ZBox::from_bytes(path)).ok()?;
+        let path = bun_core::ZBox::from_bytes(path);
+        #[cfg(windows)]
+        let stat = bun_sys::windows::stat_folder_with_exact_times(&path)?;
+        #[cfg(not(windows))]
+        let stat = bun_sys::stat(&path).ok()?;
         let stat = bun_sys::PosixStat::init(&stat);
         let changed = stat.ctime();
-        // On Windows, FAT and exFAT keep no such time. They answer the year 1601, which is negative.
         let settled_at = std::time::Duration::from_secs(u64::try_from(changed.sec).ok()?)
             .saturating_add(SETTLING_TIME);
         let now = std::time::UNIX_EPOCH.elapsed().ok()?;
@@ -2625,6 +2628,9 @@ impl<'a> Resolver<'a> {
 
     /// The first dependency of the package of `file` makes a "node_modules" that its `DirInfo` lacks.
     fn bust_dir_cache_for_new_node_modules(&mut self, file: &[u8]) -> bool {
+        // A plugin can write `/` in the path of a file.
+        #[cfg(windows)]
+        let file = &bun_paths::Path::resolve(&[file]);
         let cached = self.dir_cache.get_or_put(bun_paths::dirname_or_root(file));
         let dirs = core::iter::successors(cached.value(), |dir| dir.parent);
         let Some(package) = (dirs.clone())

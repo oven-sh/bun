@@ -668,7 +668,7 @@ console.log("load", (user + system) / 1000 / (performance.now() - began.time));\
         renameSync(join(String(dir), "next.mjs"), main);
         break;
       } catch (error: any) {
-        // Windows refuses it while --hot has the file open.
+        // Windows may refuse it while --hot reads the file, which it can do twice for one change. It doesn't keep the file open.
         if (!isWindows || error.code !== "EPERM" || attempt === 100) throw error;
         await Bun.sleep(10);
       }

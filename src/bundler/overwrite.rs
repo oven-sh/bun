@@ -9,7 +9,7 @@ use bun_resolver::dir_info::cached_real_path;
 use crate::aot::FileIdentity;
 use crate::options::BundleOptions;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Input<'a> {
     pub(crate) path: &'a [u8],
     pub(crate) is_loaded_by_plugin: bool,
@@ -88,7 +88,7 @@ pub(crate) fn check<'a>(
             .is_some_and(|rest| !is_in_package(rest))
     };
 
-    let mut overwritten = Vec::new();
+    let mut overwritten = bun_hash::FxHashSet::default();
     let mut result = Ok(());
     for input in inputs {
         if let Some(outputs) = by_name.get_mut(&hash_of_name(input.path))
@@ -97,9 +97,8 @@ pub(crate) fn check<'a>(
             && (!is_in_package(dir) || outputs.is_any_in_package || is_in_output_dir(dir))
             && outputs.overwrite(&output_dir, input.path)
             // One file can be several modules.
-            && !overwritten.contains(&input)
+            && overwritten.insert(input)
         {
-            overwritten.push(input);
             let path = Path::relative(cwd, input.path).into_portable();
             let path = quote(&path);
             let hint = "(use \"--allow-overwrite\" or \"allowOverwrite: true\" to allow this)";

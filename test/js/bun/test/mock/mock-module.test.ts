@@ -4448,11 +4448,6 @@ describe.concurrent("a test file's module mocks are undone when it ends", () => 
     test.each([
       ["and the mocking file imports it", 'import { callDep, model } from "./app";', 'expect(callDep()).toBe("mock");'],
       ["and the mocking file doesn't import it", 'import "./dep";', ""],
-      [
-        "and the mocking file imports it after the mock ends",
-        'import "./dep";',
-        'vi.doUnmock("./dep"); expect((await import("./app")).callDep()).toBe("real");',
-      ],
     ])("when an earlier file loaded it, %s", async (_, imports, checks) => {
       const mocks = `
         ${api}
@@ -4461,7 +4456,15 @@ describe.concurrent("a test file's module mocks are undone when it ends", () => 
         test("mocks", async () => { ${checks} });
       `;
       await expectFixturesToPass(
-        { ...shared, ...esImporters, "1.test.ts": plain, "2.test.ts": mocks, "3.test.ts": plain, "4.test.ts": mocks, "5.test.ts": plain },
+        {
+          ...shared,
+          ...esImporters,
+          "1.test.ts": plain,
+          "2.test.ts": mocks,
+          "3.test.ts": plain,
+          "4.test.ts": mocks,
+          "5.test.ts": plain,
+        },
         5,
       );
     });

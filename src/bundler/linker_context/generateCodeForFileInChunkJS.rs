@@ -800,8 +800,10 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                     let (loads, body) = inner_stmts.slice_mut().split_at_mut(loads_len);
                     let has_await = !ast.top_level_await_keyword.is_empty();
                     let esm_args = if !is_async {
-                        // "__esm(() => { ... })"
-                        vec![arrow(false, body)]
+                        // "__esm(() => { ... })" or "__esmInCycle(() => { ... }, 1)"
+                        let mut args = vec![arrow(false, body)];
+                        args.extend(flags.import_cycle.map(|it| number(f64::from(it.get()))));
+                        args
                     } else {
                         // "__esmAsync(() => [init_bar], async () => { ... }, 1)"
                         let has_loads = !loads.is_empty() || !async_imports.is_empty();
@@ -819,7 +821,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                     let value = Expr::init(
                         E::Call {
                             target: Expr::init_identifier(
-                                c.esm_runtime_ref_for(is_async),
+                                c.esm_runtime_ref_for(source_index),
                                 bun_ast::Loc::EMPTY,
                             ),
                             args: esm_args,

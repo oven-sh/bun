@@ -2945,10 +2945,14 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         }
     }
 
-    pub(crate) fn esm_runtime_ref_for(&self, is_async: bool) -> Ref {
-        match is_async {
-            true => self.async_esm_runtime_ref,
-            false => self.esm_runtime_ref,
+    pub(crate) fn esm_runtime_ref_for(&self, source_index: usize) -> Ref {
+        let flags = self.graph.meta.items_flags()[source_index];
+        if flags.is_async_or_has_async_dependency {
+            self.async_esm_runtime_ref
+        } else if flags.import_cycle.is_some() {
+            self.runtime_function(b"__esmInCycle")
+        } else {
+            self.esm_runtime_ref
         }
     }
 
@@ -3044,9 +3048,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 // This depends on the "__esm" symbol and declares the "init_foo" symbol
                 // for similar reasons to the CommonJS closure above.
 
-                let flags = self.graph.meta.items_flags()[source_index as usize];
-                let esm_runtime_ref =
-                    self.esm_runtime_ref_for(flags.is_async_or_has_async_dependency);
+                let esm_runtime_ref = self.esm_runtime_ref_for(source_index as usize);
                 let esm_parts: &[u32] = if wrapper_ref.is_valid()
                     && self.options.output_format != Format::InternalBakeDev
                 {

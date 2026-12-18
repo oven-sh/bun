@@ -367,6 +367,20 @@ export var __esm = (fn, res, err) => () => {
   return res;
 };
 
+// The modules of an import cycle fail together: one that has run already throws the error of the cycle too.
+export var __esmInCycle = (fn, cycle, res) => () => {
+  if (fn)
+    try {
+      res = fn((fn = 0));
+    } catch (e) {
+      (__errorsOfCycles ??= {})[cycle] ??= [e];
+    }
+  if (__errorsOfCycles?.[cycle]) throw __errorsOfCycles[cycle][0];
+  return res;
+};
+/*__PURE__*/
+var __errorsOfCycles;
+
 // Modules that wait for a top-level await, loaded in the order of https://tc39.es/ecma262/#sec-moduleevaluation.
 // `state` is 1 while the imports of the module are loaded, 2 while it waits or runs, and 3 at the end.
 var __asyncModules = 0;

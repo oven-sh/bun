@@ -7,14 +7,13 @@ import { join } from "path";
 // `isBundleOnly`: without a bundle, and with chunks, it depends on which of two modules is loaded first, or the program
 // waits for itself as in Node.js. A chunk also fails as a whole.
 // `waitsForItself`: the program stops with exit code 13, as in Node.js. With chunks it goes on.
-// `todo`: where the output is not the one of Node.js yet. A bundle in one file has no record of the error of a module that
-// no top-level await concerns.
+// `todo`: the output is not the one of Node.js yet.
 type Case = {
   files: Record<string, string>;
   stdout: string[];
   isBundleOnly?: true;
   waitsForItself?: true;
-  todo?: "in one file" | "everywhere";
+  todo?: true;
 };
 const cases: Record<string, Case> = {
   "another module of the cycle throws": {
@@ -26,7 +25,6 @@ const cases: Record<string, Case> = {
       "b.mjs": `import "./a.mjs"; console.log("run b");`,
     },
     stdout: ["run b", "run a", "a failed from a", "b failed from a"],
-    todo: "in one file",
   },
   "a module of the cycle throws in front of an import": {
     files: {
@@ -88,7 +86,7 @@ const cases: Record<string, Case> = {
       "m3.mjs": `export * from "./m1.mjs"; import * as m0 from "./m0.mjs";`,
     },
     stdout: ["m1 failed from m1", "m3 failed from m1", "rejected,rejected"],
-    todo: "everywhere",
+    todo: true,
   },
   // Node.js stops there.
   "a module waits for an import() that leads back to it through a module with other imports": {
@@ -112,7 +110,6 @@ const cases: Record<string, Case> = {
       "c.mjs": `import { b } from "./b.mjs"; console.log("run c", b);`,
     },
     stdout: ["run b", "run a", "a failed from a", "c failed from a", "b failed from a"],
-    todo: "in one file",
   },
   "modules that load the cycle while it is evaluated": {
     files: {
@@ -248,6 +245,17 @@ const cases: Record<string, Case> = {
     stdout: ["run b", "run a"],
     waitsForItself: true,
   },
+  "a CommonJS file catches the error of a cycle": {
+    files: {
+      "main.mjs": `
+        import "./c.cjs";
+        await import("./b.mjs").then(() => console.log("got b"), e => console.log("b failed", e.message));`,
+      "c.cjs": `try { require("./a.mjs"); } catch (e) { console.log("run c", e.message); }`,
+      "a.mjs": `import "./b.mjs"; console.log("run a"); throw new Error("from a");`,
+      "b.mjs": `import "./a.mjs"; console.log("run b");`,
+    },
+    stdout: ["run b", "run a", "run c from a", "b failed from a"],
+  },
   "a CommonJS file requires a module that imports it, and throws": {
     files: {
       "main.mjs": `import "./c.cjs"; import "./t.cjs"; console.log("run main");`,
@@ -320,26 +328,23 @@ describe.concurrent("import cycles", () => {
       stderr: waitsForItself ? expect.stringContaining("Detected unsettled top-level await") : "",
       exitCode: waitsForItself ? 13 : 0,
     };
-    const testWithModules = todo === "everywhere" ? test.todo : test;
-    const testInOneFile = todo ? test.todo : test;
+    const testCase = todo ? test.todo : test;
 
-    (isBundleOnly ? test.skip : testWithModules)(name, async () => {
+    (isBundleOnly ? test.skip : testCase)(name, async () => {
       using dir = tempDir("import-cycles", files);
       expect(await run([bunExe(), "main.mjs"], String(dir))).toEqual(expected);
     });
 
     for (const flags of [[], ["--minify"], ["--splitting"]]) {
-      const hasChunks = flags.includes("--splitting");
-      const testBundle =
-        hasChunks && (isBundleOnly || waitsForItself) ? test.skip : hasChunks ? testWithModules : testInOneFile;
-      testBundle([name, ...flags, "bundled"].join(", "), async () => {
+      const isSkipped = flags.includes("--splitting") && (isBundleOnly || waitsForItself);
+      (isSkipped ? test.skip : testCase)([name, ...flags, "bundled"].join(", "), async () => {
         using dir = tempDir("import-cycles", files);
         await build(["--target=bun", "--outdir=out", ...flags], String(dir));
         expect(await run([bunExe(), "out/main.js"], String(dir))).toEqual(expected);
       });
     }
 
-    testInOneFile(
+    testCase(
       `${name}, --compile`,
       async () => {
         using dir = tempDir("import-cycles", files);
@@ -363,7 +368,23 @@ describe.concurrent("import cycles", () => {
     expect(exitCode).toBe(1);
   });
 
-  test("a cycle without a top-level await has only __esm()", async () => {
+  test("an import statement of a module whose cycle has failed ends the program", async () => {
+    using dir = tempDir("import-cycles", {
+      "main.mjs": `import "./c.cjs"; import "./b.mjs"; console.log("not reached");`,
+      "c.cjs": `try { require("./a.mjs"); } catch (e) { console.log("caught", e.message); }`,
+      "a.mjs": `import "./b.mjs"; console.log("a"); throw new Error("from a");`,
+      "b.mjs": `import "./a.mjs"; console.log("b");`,
+    });
+    await build(["--target=bun", "--outdir=out"], String(dir));
+    for (const file of ["main.mjs", "out/main.js"]) {
+      const { stdout, stderr, exitCode } = await run([bunExe(), file], String(dir));
+      expect(stdout).toEqual(inAnyOrder(["b", "a", "caught from a"]));
+      expect(stderr).toContain("from a");
+      expect(exitCode).toBe(1);
+    }
+  });
+
+  test("a cycle without a top-level await has no __esmAsync()", async () => {
     using dir = tempDir("import-cycles", {
       "main.mjs": `import("./a.mjs"); import("./c.mjs");`,
       "a.mjs": `import "./b.mjs"; console.log("run a");`,
@@ -372,7 +393,8 @@ describe.concurrent("import cycles", () => {
     });
     await build(["--target=bun", "--outfile=out.js"], String(dir));
     const source = await Bun.file(join(String(dir), "out.js")).text();
-    expect(source).toContain("__esm");
+    expect(source.match(/__esmInCycle\(.*/g)).toHaveLength(2);
+    expect(source).toContain("__esm(");
     expect(source).not.toContain("__esmAsync");
   });
 });

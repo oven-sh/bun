@@ -509,6 +509,11 @@ pub(crate) fn scan_imports_and_exports(
             this.graph.meta.items_flags_mut(),
             this.graph.ast.items_import_records(),
         );
+        number_import_cycles(
+            this.graph.meta.items_flags_mut(),
+            this.graph.ast.items_import_records(),
+            &reachable,
+        );
 
         // Step 3: Resolve "export * from" statements. This must be done after we
         // discover all modules that can have dynamic exports because export stars
@@ -1552,6 +1557,44 @@ fn mark_wrapped_cycles(flags: &mut [js_meta::Flags], import_records: &[ImportRec
         for import in imports {
             flags[import].is_imported_in_cycle |=
                 component_of[import] == component_of[id] && flags[import].wrap == WrapKind::Cjs;
+        }
+    }
+}
+
+/// The modules of a cycle fail together, so their wrappers share an error.
+fn number_import_cycles(
+    flags: &mut [js_meta::Flags],
+    import_records: &[ImportRecordList<'_>],
+    reachable: &[Index],
+) {
+    if !flags.iter().any(|it| it.is_on_cycle) {
+        return;
+    }
+    let imports: Vec<Vec<IndexInt>> = (flags.iter().zip(import_records))
+        .map(|(it, records)| match it.wrap {
+            WrapKind::Esm if it.is_on_cycle => (records.iter())
+                .filter(|it| it.source_index.is_valid() && it.kind == ImportKind::Stmt)
+                .map(|it| it.source_index.get())
+                .filter(|&it| flags[it as usize].wrap == WrapKind::Esm)
+                .collect(),
+            _ => Vec::new(),
+        })
+        .collect();
+    let (_, cycles) = bun_sema::components::strongly_connected_components(&imports);
+    let mut cycle_of: Vec<Option<usize>> = vec![None; flags.len()];
+    for (number, cycle) in cycles.iter().enumerate().filter(|it| it.1.len() > 1) {
+        cycle.iter().for_each(|&it| cycle_of[it] = Some(number));
+    }
+    // The number of a file depends on when it was parsed, and the one of a cycle is written into the bundle.
+    let mut count = 0;
+    for file in reachable {
+        let Some(cycle) = cycle_of.get(file.get() as usize).copied().flatten() else {
+            continue;
+        };
+        if flags[file.get() as usize].import_cycle.is_none() {
+            count += 1;
+            let number = core::num::NonZeroU32::new(count);
+            (cycles[cycle].iter()).for_each(|&it| flags[it].import_cycle = number);
         }
     }
 }

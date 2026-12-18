@@ -1463,21 +1463,33 @@ describe("bundler", () => {
     });
   });
 
-  itBundled("tsconfig/PathsWithExternalPackagesDefaultImport", {
+  itBundled("tsconfig/PathsWithExternalPackagesSameInteropAsRelative", {
     files: {
-      "/entry.ts": `import "@/a"`,
-      "/src/a.ts": `import dual from "dual"; console.log(dual())`,
+      "/entry.ts": `import "@/a"; import "./src/b"`,
+      "/src/a.ts": `import cjs from "cjs"; console.log(typeof cjs)`,
+      "/src/b.ts": `import cjs from "cjs"; console.log(typeof cjs)`,
       "/package.json": `{ "type": "module" }`,
       "/tsconfig.json": `{ "compilerOptions": { "paths": { "@/*": ["./src/*"] } } }`,
-      "/node_modules/dual/package.json": `{ "exports": { "import": "./index.mjs", "require": "./index.cjs" } }`,
-      "/node_modules/dual/index.cjs": `exports.__esModule = true; exports.default = () => "ok"`,
-      "/node_modules/dual/index.mjs": `export default () => "ok"`,
+      "/node_modules/cjs/package.json": `{ "main": "./index.cjs" }`,
+      "/node_modules/cjs/index.cjs": `exports.__esModule = true; exports.default = () => {}`,
     },
     packages: "external",
     target: "node",
     format: "cjs",
     outfile: "/out.cjs",
-    run: { stdout: "ok" },
+    run: { stdout: "object\nobject" },
+  });
+
+  itBundled("tsconfig/PathsWithExternalPackagesKeepsTypeModule", {
+    files: {
+      "/entry.js": `import "@/a.js"`,
+      "/src/a.js": `var __dirname = __dirname || "fallback"; console.log(__dirname)`,
+      "/package.json": `{ "type": "module" }`,
+      "/tsconfig.json": `{ "compilerOptions": { "paths": { "@/*": ["./src/*"] } } }`,
+    },
+    packages: "external",
+    target: "node",
+    run: { stdout: "fallback" },
   });
 
   describe.concurrent("tsconfig/InsideNodeModules", () => {

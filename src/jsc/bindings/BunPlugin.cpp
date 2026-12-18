@@ -4019,7 +4019,9 @@ static JSC::JSCell* instanceWithKeptModules(Zig::GlobalObject* globalObject, con
     return cached && cached.isCell() ? cached.asCell() : nullptr;
 }
 
-static void noteKeptModule(Zig::GlobalObject* globalObject, const String& key, unsigned testFile)
+using EvictedInstances = HashMap<String, JSC::Strong<JSC::JSCell>>;
+
+static void noteKeptModule(Zig::GlobalObject* globalObject, const String& key, unsigned testFile, const EvictedInstances& evictedInstances)
 {
     auto& plugins = globalObject->onLoadPlugins;
     if (!plugins.testFileOfKeptModules.add(key, testFile).isNewEntry)
@@ -4030,6 +4032,8 @@ static void noteKeptModule(Zig::GlobalObject* globalObject, const String& key, u
             auto* instance = instanceWithKeptModules(globalObject, originalModuleKey(required));
             if (!instance)
                 instance = instanceWithKeptModules(globalObject, required);
+            if (!instance)
+                instance = evictedInstances.get(required).get();
             requires_.append({ required, isByBody, JSC::Strong<JSC::JSCell> { JSC::getVM(globalObject), instance } });
         }
     }
@@ -4711,6 +4715,15 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
         }
     }
 
+    // This pass can evict these before what has required them, which then must not come back.
+    EvictedInstances evictedInstances;
+    if (keepsModulesFromBeforeMocks) {
+        for (auto& key : keys) {
+            if (auto* instance = isKept(key) ? nullptr : instanceWithKeptModules(globalObject, key))
+                evictedInstances.add(key, JSC::Strong<JSC::JSCell> { vm, instance });
+        }
+    }
+
     bool isTestFileRunning = Bun::isBunTest && !JSMock__isInPreload(globalObject);
     auto keepPreloadModule = [&](const String& key, JSC::ModuleRegistryEntry* entry) {
         if (!isTestFileRunning || !entry || !entry->record() || entry->status() >= JSC::ModuleRegistryEntry::Status::FetchFailed || !isKept(key))
@@ -4718,7 +4731,7 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
         if (unsigned testFile = plugins.testFileOfModule.get(key)) {
             if (!hasRun(entry) || entry->record()->hasLiveExports())
                 return;
-            noteKeptModule(globalObject, key, testFile);
+            noteKeptModule(globalObject, key, testFile, evictedInstances);
         }
 #if ENABLE(AOT)
         // The loader gets the record of a compiled module without a fetch.
@@ -4813,7 +4826,7 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
                 JSValue commonJSModule = requireMap->get(globalObject, keyString);
                 RETURN_IF_EXCEPTION(scope, );
                 if (unsigned testFile = commonJSModule.isCell() ? plugins.testFileOfModule.get(key) : 0)
-                    noteKeptModule(globalObject, key, testFile);
+                    noteKeptModule(globalObject, key, testFile, evictedInstances);
                 if (commonJSModule.isCell())
                     plugins.evictedPreloadCommonJSModules.add(key, JSC::Strong<JSC::JSCell> { vm, commonJSModule.asCell() });
                 // Undo the patch now, because unmockModule() can't find the module once it's evicted.

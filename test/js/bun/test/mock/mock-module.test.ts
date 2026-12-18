@@ -4421,6 +4421,42 @@ describe.concurrent("a test file's module mocks are undone when it ends", () => 
       },
     );
 
+    test("but not if it has required a module that has to run again", async () => {
+      const next = `
+        ${api}
+        import { service } from "./app.cjs";
+        test("next", () => {
+          expect(service()).toBe("real");
+          expect(require("./service.cjs").users).toBe(require("./users.cjs"));
+        });
+      `;
+      await expectFixturesToPass(
+        {
+          "db.cjs": `exports.db = () => "real";`,
+          "users.cjs": `exports.late = () => require("./db.cjs").db();`,
+          "service.cjs": `
+            exports.users = require("./users.cjs");
+            const { db } = require("./db.cjs");
+            exports.service = () => db();
+          `,
+          "app.cjs": `const service = require("./service.cjs"); exports.service = () => service.service();`,
+          "1.test.ts": next,
+          "2.test.ts": `
+            ${api}
+            import "./app.cjs";
+            test("mocks", () => {
+              const users = require("./users.cjs");
+              mock.module("./db.cjs", () => ({ db: () => "mock" }));
+              expect(users.late()).toBe("mock");
+            });
+          `,
+          "3.test.ts": next,
+          "4.test.ts": next,
+        },
+        4,
+      );
+    });
+
     test("unless the file resets the modules after the mock", async () => {
       const mocks = (value: string) => `
         ${api}

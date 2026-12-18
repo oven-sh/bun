@@ -14,7 +14,6 @@ use bun_sourcemap::{self as SourceMap, InputSourceMap, LineOffsetTable, SourceMa
 // `ThreadPoolLib::Task` / `ThreadPoolLib::Batch` resolve as nested items.
 use crate::bake_types as bake;
 use bun_ast::{ImportKind, ImportRecord};
-use bun_sema::components::strongly_connected_components;
 use bun_threading::{WaitGroup, thread_pool as ThreadPoolLib};
 
 use crate::BundledAst as JSAst;
@@ -59,7 +58,9 @@ bun_core::define_scoped_log!(debug_tree_shake, crate::linker_context_mod::TreeSh
 pub(crate) use crate::linker_context::scan_imports_and_exports::scan_imports_and_exports;
 
 pub(crate) use crate::linker_context::compute_chunks::compute_chunks;
+use crate::linker_context::find_async_imports::AsyncImports;
 pub use crate::linker_context::metafile_builder as MetafileBuilder;
+use crate::linker_context::start_async_modules_in_place::Placements;
 // do_step5 / create_exports_for_file are inherent methods on LinkerContext (see
 // `linker_context/doStep5.rs`), not free functions — no item re-export.
 pub(crate) use crate::linker_context::compute_cross_chunk_dependencies::compute_cross_chunk_dependencies;
@@ -74,12 +75,12 @@ pub(crate) struct LinkerContext<'l, 'a> {
     /// We may need to refer to the "__esm" and/or "__commonJS" runtime symbols
     pub(crate) cjs_runtime_ref: Ref,
     pub(crate) esm_runtime_ref: Ref,
+    /// "__esmAsync"
+    pub(crate) async_esm_runtime_ref: Ref,
 
     /// We may need to refer to the CommonJS "module" symbol for exports
     pub(crate) unbound_module_ref: Ref,
 
-    /// We may need to refer to the "__promiseAll" runtime symbol
-    pub(crate) promise_all_runtime_ref: Ref,
     /// `__preload` / `__chunks`: modulepreload for split browser `import()`s.
     pub(crate) preload_runtime_ref: Ref,
     pub(crate) chunks_runtime_ref: Ref,
@@ -117,8 +118,8 @@ pub(crate) struct LinkerContext<'l, 'a> {
     pub(crate) inits_already_done: Option<AutoBitSet>,
     /// The part `scan_imports_and_exports` adds to each entry point file (`u32::MAX` elsewhere).
     pub(crate) entry_point_part_indices: Vec<u32>,
-    /// Async modules that import each other, directly or through others, have the same number.
-    import_cycle_of_async_file: std::sync::OnceLock<Vec<u32>>,
+    pub(crate) async_imports: AsyncImports,
+    pub(crate) placements: Placements,
 }
 
 // SAFETY: workers share `&LinkerContext`. Of `bundle` they read the graph, the transpilers and the
@@ -379,9 +380,9 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             resolver: &bundle.transpiler.resolver,
             cjs_runtime_ref: runtime_export(b"__commonJS").expect("infallible: runtime export"),
             esm_runtime_ref: runtime_export(b"__esm").expect("infallible: runtime export"),
-            unbound_module_ref: Ref::NONE,
-            promise_all_runtime_ref: runtime_export(b"__promiseAll")
+            async_esm_runtime_ref: runtime_export(b"__esmAsync")
                 .expect("infallible: runtime export"),
+            unbound_module_ref: Ref::NONE,
             // Browser runtime only (`RUNTIME_PRELOAD_BROWSER`).
             preload_runtime_ref: runtime_export(b"__preload").unwrap_or(Ref::NONE),
             chunks_runtime_ref: runtime_export(b"__chunks").unwrap_or(Ref::NONE),
@@ -404,8 +405,9 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             preload_entries: AutoBitSet::init_empty(0).expect("static AutoBitSet"),
             copied_css_stubs: Default::default(),
             inits_already_done: None,
+            async_imports: AsyncImports::default(),
+            placements: Placements::default(),
             entry_point_part_indices: Vec::new(),
-            import_cycle_of_async_file: Default::default(),
         };
 
         if this.options.output_format == Format::Cjs {
@@ -859,6 +861,8 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             if self.module_preload() {
                 self.mark_preload_entries(&mut worklist, &mut live_symbols)?;
             }
+            self.find_placements();
+            self.find_async_imports(&mut worklist);
         }
 
         {
@@ -1699,6 +1703,8 @@ impl<'a> LinkerContext<'_, 'a> {
     #[must_use]
     pub(crate) fn should_remove_import_export_stmt(
         &self,
+        entry: u32,
+        source_index: u32,
         stmts: &mut StmtList,
         loc: Loc,
         namespace_ref: Ref,
@@ -1762,6 +1768,9 @@ impl<'a> LinkerContext<'_, 'a> {
         match other_flags.wrap {
             WrapKind::None => {}
             WrapKind::Cjs => {
+                let file = record.source_index.get();
+                self.load_beside_async_module(file, source_index, stmts, loc, alloc);
+
                 // Replace the statement with a call to "require()" since the other module is CJS-wrapped
                 stmts
                     .inside_wrapper_prefix
@@ -1802,51 +1811,72 @@ impl<'a> LinkerContext<'_, 'a> {
 
                 let wrapper_ref =
                     self.graph.ast.items_wrapper_ref()[record.source_index.get() as usize];
-                if wrapper_ref.is_empty() {
+                if wrapper_ref.is_empty()
+                    || self.is_awaited_before(entry, source_index, record.source_index.get())
+                {
                     return true;
                 }
 
                 // Replace the statement with a call to "init()"
-                let init_call = Expr::init(
-                    E::Call {
-                        target: Expr::init_identifier(wrapper_ref, loc),
-                        ..Default::default()
-                    },
-                    loc,
-                );
-
-                if other_flags.is_async_or_has_async_dependency {
-                    stmts
-                        .inside_wrapper_prefix
-                        .append_async_dependency(init_call, self.promise_all_runtime_ref);
-                } else {
-                    stmts
-                        .inside_wrapper_prefix
-                        .append_sync_dependency(init_call);
-                }
+                let file = record.source_index.get();
+                self.append_call_of_esm_wrapper(file, stmts, loc);
             }
         }
 
         true
     }
 
-    /// Whether `file`, an async module that `importer` imports, waits for `importer`.
-    pub(crate) fn waits_for_importer(&self, file: u32, importer: u32) -> bool {
-        let cycle_of_file = self.import_cycle_of_async_file.get_or_init(|| {
-            let flags = self.graph.meta.items_flags();
-            let is_async = |file: u32| {
-                (flags.get(file as usize)).is_some_and(|it| it.is_async_or_has_async_dependency)
-            };
-            let files = self.graph.ast.items_import_records().iter();
-            let async_imports = files.map(|records| {
-                let imports = records.iter().filter(|it| it.kind == ImportKind::Stmt);
-                let files = imports.map(|it| it.source_index.get());
-                files.filter(|&file| is_async(file)).collect()
-            });
-            let edges: Vec<Vec<u32>> = async_imports.collect();
-            strongly_connected_components(&edges).0
-        });
-        cycle_of_file[file as usize] == cycle_of_file[importer as usize]
+    /// "init_foo()" or "require_foo()"
+    pub(crate) fn call_of_wrapper(&self, file: u32, loc: Loc) -> Expr {
+        let wrapper_ref = self.graph.ast.items_wrapper_ref()[file as usize];
+        let call = E::Call {
+            target: Expr::init_identifier(wrapper_ref, loc),
+            ..Default::default()
+        };
+        Expr::init(call, loc)
+    }
+
+    /// For an `import` or `export` statement that loads `file`.
+    pub(crate) fn append_call_of_esm_wrapper(&self, file: u32, stmts: &mut StmtList, loc: Loc) {
+        let flags = self.graph.meta.items_flags()[file as usize];
+        let prefix = &mut stmts.inside_wrapper_prefix;
+        if flags.is_async_or_has_async_dependency || !prefix.async_imports.is_empty() {
+            let wrapper_ref = self.graph.ast.items_wrapper_ref()[file as usize];
+            (prefix.async_imports).push(Expr::init_identifier(wrapper_ref, loc));
+        } else {
+            prefix.append_sync_dependency(self.call_of_wrapper(file, loc));
+        }
+    }
+
+    /// The CommonJS module `file` runs in its place among the imports, not after those in front of it are done. A file without a
+    /// wrapper has it in its chunk.
+    pub(crate) fn load_beside_async_module(
+        &self,
+        file: u32,
+        source_index: u32,
+        stmts: &mut StmtList,
+        loc: Loc,
+        alloc: &Bump,
+    ) {
+        if self.graph.meta.items_flags()[source_index as usize].wrap == WrapKind::None
+            || stmts.inside_wrapper_prefix.async_imports.is_empty()
+        {
+            return;
+        }
+        // "() => { require_foo(); }"
+        let call = S::SExpr {
+            value: self.call_of_wrapper(file, loc),
+            ..Default::default()
+        };
+        let stmts_of_arrow = alloc.alloc_slice_copy(&[Stmt::alloc(call, loc)]);
+        let arrow = E::Arrow {
+            body: G::FnBody {
+                stmts: bun_ast::StoreSlice::new_mut(stmts_of_arrow),
+                loc,
+            },
+            ..Default::default()
+        };
+        (stmts.inside_wrapper_prefix.async_imports).push(Expr::init(arrow, loc));
     }
 
     pub(crate) fn line_limit(&self) -> js_printer::LineLimit<'_> {
@@ -1888,6 +1918,10 @@ impl<'a> LinkerContext<'_, 'a> {
             })
         };
 
+        let importer = ImporterInBundle {
+            linker: self,
+            source_index: source_index.get(),
+        };
         let print_options = js_printer::Options {
             bundling: true,
             // TODO: IIFE
@@ -1950,7 +1984,7 @@ impl<'a> LinkerContext<'_, 'a> {
                 Format::Cjs => None, // use unbounded global
                 _ => runtime_require_ref,
             },
-            require_or_import_meta_source: Some(self),
+            require_or_import_meta_source: Some(&importer),
             full_source_map: self.options.full_source_maps,
             input_source_map: self.input_source_map(source_index.get()),
             trivia: ast.trivia,
@@ -2292,29 +2326,52 @@ impl<'a> LinkerContext<'_, 'a> {
     }
 } // end — split: tree-shaking trio below
 
-impl js_printer::RequireOrImportMetaSource for LinkerContext<'_, '_> {
+/// The file whose `import()` and `require()` are printed.
+pub(crate) struct ImporterInBundle<'c, 'l, 'a> {
+    pub(crate) linker: &'c LinkerContext<'l, 'a>,
+    pub(crate) source_index: crate::IndexInt,
+}
+
+impl js_printer::RequireOrImportMetaSource for ImporterInBundle<'_, '_, '_> {
     fn require_or_import_meta_for_source(
         &self,
         source_index: crate::IndexInt,
         was_unwrapped_require: bool,
     ) -> js_printer::RequireOrImportMeta {
-        let flags = self.graph.meta.items_flags()[source_index as usize];
-        let wrapper_ref = self.graph.ast.items_wrapper_ref()[source_index as usize];
+        let linker = self.linker;
+        let flags_of_files = linker.graph.meta.items_flags();
+        let flags = flags_of_files[source_index as usize];
+        let wrapper_ref = linker.graph.ast.items_wrapper_ref()[source_index as usize];
         js_printer::RequireOrImportMeta {
             exports_ref: if flags.wrap == WrapKind::Esm
                 || (was_unwrapped_require
-                    && self.graph.ast.items_flags()[source_index as usize]
+                    && linker.graph.ast.items_flags()[source_index as usize]
                         .contains(AstFlags::FORCE_CJS_TO_ESM))
             {
-                self.graph.ast.items_exports_ref()[source_index as usize]
+                linker.graph.ast.items_exports_ref()[source_index as usize]
             } else {
                 Ref::NONE
             },
-            is_wrapper_async: flags.is_async_or_has_async_dependency && wrapper_ref.is_valid(),
             wrapper_ref,
+            import_async: linker.async_imports.function.filter(|_| {
+                flags.is_async_or_has_async_dependency
+                    || (linker.async_imports)
+                        .has_call_of_other_file(source_index, self.source_index)
+            }),
+            is_delayed: linker.async_imports.function.is_some()
+                && (flags_of_files[self.source_index as usize].is_async_or_has_async_dependency
+                    || linker.async_imports.has_call_in(self.source_index)),
+            awaiting_importer_ref: if linker
+                .async_imports
+                .waits_for(source_index, self.source_index)
+            {
+                linker.graph.ast.items_wrapper_ref()[self.source_index as usize]
+            } else {
+                Ref::NONE
+            },
 
             was_unwrapped_require: was_unwrapped_require
-                && self.graph.ast.items_flags()[source_index as usize]
+                && linker.graph.ast.items_flags()[source_index as usize]
                     .contains(AstFlags::FORCE_CJS_TO_ESM),
         }
     }
@@ -2481,7 +2538,7 @@ impl LinkerContext<'_, '_> {
         self.drain_tree_shake_worklist(worklist, live_symbols);
     }
 
-    fn drain_tree_shake_worklist(
+    pub(crate) fn drain_tree_shake_worklist(
         &mut self,
         worklist: &mut Vec<TreeShakeWork>,
         live_symbols: &mut FxHashSet<Ref>,
@@ -2888,6 +2945,13 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         }
     }
 
+    pub(crate) fn esm_runtime_ref_for(&self, is_async: bool) -> Ref {
+        match is_async {
+            true => self.async_esm_runtime_ref,
+            false => self.esm_runtime_ref,
+        }
+    }
+
     /// Creates the synthetic wrapper part (CommonJS or ESM) for a wrapped
     /// file and records its part index.
     pub(crate) fn create_wrapper_for_file(
@@ -2980,72 +3044,23 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 // This depends on the "__esm" symbol and declares the "init_foo" symbol
                 // for similar reasons to the CommonJS closure above.
 
-                // Count async dependencies to determine if we need __promiseAll
-                let mut async_import_count: usize = 0;
-                {
-                    let import_records =
-                        self.graph.ast.items_import_records()[source_index as usize].as_slice();
-                    let meta_flags = self.graph.meta.items_flags();
-
-                    for record in import_records {
-                        if !record.source_index.is_valid() {
-                            continue;
-                        }
-                        let other_flags = meta_flags[record.source_index.get() as usize];
-                        if other_flags.is_async_or_has_async_dependency {
-                            async_import_count += 1;
-                            if async_import_count >= 2 {
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                let calls_wrapper_beside = || {
-                    let records =
-                        self.graph.ast.items_import_records()[source_index as usize].as_slice();
-                    let stars =
-                        &self.graph.ast.items_export_star_import_records()[source_index as usize];
-                    stars.iter().any(|&star| {
-                        let other = records[star as usize].source_index;
-                        other.is_valid() && {
-                            let other_flags = self.graph.meta.items_flags()[other.get() as usize];
-                            other_flags.wrap == WrapKind::Esm
-                                && !other_flags.is_async_or_has_async_dependency
-                        }
-                    })
-                };
-                let needs_promise_all =
-                    async_import_count >= 2 || (async_import_count == 1 && calls_wrapper_beside());
-
+                let flags = self.graph.meta.items_flags()[source_index as usize];
+                let esm_runtime_ref =
+                    self.esm_runtime_ref_for(flags.is_async_or_has_async_dependency);
                 let esm_parts: &[u32] = if wrapper_ref.is_valid()
                     && self.options.output_format != Format::InternalBakeDev
                 {
-                    self.top_level_symbols_to_parts_for_runtime(self.esm_runtime_ref)
+                    self.top_level_symbols_to_parts_for_runtime(esm_runtime_ref)
                 } else {
                     &[]
                 };
 
-                let promise_all_parts: &[u32] = if needs_promise_all
-                    && wrapper_ref.is_valid()
-                    && self.options.output_format != Format::InternalBakeDev
-                {
-                    self.top_level_symbols_to_parts_for_runtime(self.promise_all_runtime_ref)
-                } else {
-                    &[]
-                };
-
-                // generate a dummy part that depends on the "__esm" and optionally "__promiseAll" symbols
+                // generate a dummy part that depends on the "__esm" symbol
                 let mut dependencies = DependencyList::new_in(bun_alloc::AstAlloc);
                 dependencies.extend(Dependency::on_symbol(
                     Index::RUNTIME.get(),
-                    self.esm_runtime_ref,
+                    esm_runtime_ref,
                     esm_parts,
-                ));
-                dependencies.extend(Dependency::on_symbol(
-                    Index::RUNTIME.get(),
-                    self.promise_all_runtime_ref,
-                    promise_all_parts,
                 ));
 
                 // A file whose code can all move out of the closure has no such symbol (`needs_wrapper_ref`).
@@ -3074,21 +3089,10 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                     self.graph.generate_symbol_import_and_use(
                         source_index,
                         part_index,
-                        self.esm_runtime_ref,
+                        esm_runtime_ref,
                         1,
                         crate::Index::RUNTIME,
                     );
-
-                    // Only mark __promiseAll as used if we have multiple async dependencies
-                    if needs_promise_all {
-                        self.graph.generate_symbol_import_and_use(
-                            source_index,
-                            part_index,
-                            self.promise_all_runtime_ref,
-                            1,
-                            crate::Index::RUNTIME,
-                        );
-                    }
                 }
             }
             WrapKind::None => {}
@@ -4848,8 +4852,9 @@ pub struct StmtList {
 pub struct InsideWrapperPrefix {
     pub(crate) stmts: Vec<Stmt>,
     pub(crate) sync_dependencies_end: usize,
-    // if true it will exist at `sync_dependencies_end`
-    pub(crate) has_async_dependency: bool,
+    /// What the import statements load, from the first async module on, for `__esmAsync()`. The statements behind
+    /// `sync_dependencies_end` run when all of that is done.
+    pub(crate) async_imports: Vec<Expr>,
 }
 
 impl InsideWrapperPrefix {
@@ -4857,7 +4862,7 @@ impl InsideWrapperPrefix {
         Self {
             stmts: Vec::new(),
             sync_dependencies_end: 0,
-            has_async_dependency: false,
+            async_imports: Vec::new(),
         }
     }
 
@@ -4866,14 +4871,16 @@ impl InsideWrapperPrefix {
     pub(crate) fn reset(&mut self) {
         self.stmts.clear();
         self.sync_dependencies_end = 0;
-        self.has_async_dependency = false;
+        self.async_imports.clear();
     }
 }
 
 impl InsideWrapperPrefix {
     /// A directive stays ahead of the dependency calls inserted at `sync_dependencies_end`.
     pub(crate) fn append_directive(&mut self, stmt: Stmt) {
-        debug_assert!(self.stmts.len() == self.sync_dependencies_end && !self.has_async_dependency);
+        debug_assert!(
+            self.stmts.len() == self.sync_dependencies_end && self.async_imports.is_empty()
+        );
         self.stmts.push(stmt);
         self.sync_dependencies_end += 1;
     }
@@ -4885,7 +4892,7 @@ impl InsideWrapperPrefix {
     pub(crate) fn append_non_dependency_slice(&mut self, stmts: &[Stmt]) {
         self.stmts.extend_from_slice(stmts);
         // Up to the first async dependency, everything runs in the order of the imports
-        if !self.has_async_dependency {
+        if self.async_imports.is_empty() {
             self.sync_dependencies_end = self.stmts.len();
         }
     }
@@ -4904,146 +4911,38 @@ impl InsideWrapperPrefix {
         self.sync_dependencies_end += 1;
     }
 
-    /// Behind the statements that are there already. What only starts beside an async dependency stands in its list.
-    ///
-    /// `starts_beside`: the dependency waits for this module. Behind an `await`, they would wait for each other.
-    pub(crate) fn append_dependency_in_order(
-        &mut self,
-        call_expr: Expr,
-        is_async: bool,
-        starts_beside: impl FnOnce() -> bool,
-        promise_all_ref: Ref,
-    ) {
-        let dependencies = self.sync_dependencies_end + usize::from(self.has_async_dependency);
-        if self.stmts.len() == dependencies || is_async && starts_beside() {
-            return if is_async || self.has_async_dependency {
-                self.append_to_awaited(call_expr, is_async, promise_all_ref)
-            } else {
-                self.append_sync_dependency(call_expr)
+    /// For a file that no `__esmAsync()` holds: "await init_foo();", or "await __esmAsync(() => [init_foo, init_bar], () => {})();"
+    /// for several. A CommonJS file can't wait, and only starts them.
+    pub(crate) fn await_imports(&mut self, esm_async_ref: Ref, is_in_commonjs: bool, arena: &Bump) {
+        let imports = core::mem::take(&mut self.async_imports);
+        let loc = Loc::EMPTY;
+        let call = |target: Expr, args: &[Expr]| {
+            let call = E::Call {
+                target,
+                args: bun_ast::ExprNodeList::from_slice(args),
+                ..Default::default()
             };
-        }
-        let loc = call_expr.loc;
-        let value = if is_async {
-            Expr::init(E::Await { value: call_expr }, loc)
-        } else {
-            call_expr
+            Expr::init(call, loc)
         };
-        self.append_non_dependency(Stmt::alloc(
-            S::SExpr {
+        let wait = |value: Expr| Expr::init(E::Await { value }, loc);
+        let values: Vec<Expr> = match imports[..] {
+            [] => return,
+            _ if is_in_commonjs => imports.iter().map(|&import| call(import, &[])).collect(),
+            [import] => vec![wait(call(import, &[]))],
+            _ => {
+                let load = function_that_loads(&[], &imports, arena);
+                let run = Expr::init(E::Arrow::default(), loc);
+                let module = call(Expr::init_identifier(esm_async_ref, loc), &[load, run]);
+                vec![wait(call(module, &[]))]
+            }
+        };
+        for value in values {
+            let stmt = S::SExpr {
                 value,
                 ..Default::default()
-            },
-            loc,
-        ))
-    }
-
-    /// `init_foo()` can throw if it isn't async. `__promiseAll([init_bar(), init_foo])` then still handles the promise of
-    /// `init_bar()`. What stands behind `init_foo` has to be called after it.
-    fn called_by_promise_all(call_expr: Expr) -> Expr {
-        let call = call_expr.data.e_call();
-        call.expect("infallible: variant checked").target
-    }
-
-    fn append_async_dependency(&mut self, call_expr: Expr, promise_all_ref: Ref) {
-        self.append_to_awaited(call_expr, true, promise_all_ref)
-    }
-
-    fn append_to_awaited(&mut self, mut call_expr: Expr, is_async: bool, promise_all_ref: Ref) {
-        if !self.has_async_dependency {
-            self.has_async_dependency = true;
-            self.stmts.insert(
-                self.sync_dependencies_end,
-                Stmt::alloc(
-                    S::SExpr {
-                        value: Expr::init(E::Await { value: call_expr }, Loc::EMPTY),
-                        ..Default::default()
-                    },
-                    Loc::EMPTY,
-                ),
-            );
-            return;
-        }
-
-        // Note: deep AST mutation chain — `s_expr_mut`/`e_await_mut`/
-        // `e_call_mut`/`e_array_mut` return `Option`; `.unwrap()` panics on
-        // shape mismatch.
-        let mut first_dep_call_expr = self.stmts[self.sync_dependencies_end]
-            .data
-            .s_expr_mut()
-            .unwrap()
-            .value
-            .data
-            .e_await_mut()
-            .expect("infallible: variant checked")
-            .value;
-        let call = first_dep_call_expr
-            .data
-            .e_call_mut()
-            .expect("infallible: variant checked");
-
-        if call
-            .target
-            .data
-            .e_identifier()
-            .expect("infallible: variant checked")
-            .ref_
-            .eql(promise_all_ref)
-        {
-            // `await __promiseAll` already in place, append to the array argument
-            let array = call.args.mut_(0).data.e_array_mut();
-            let items = &mut array.expect("infallible: variant checked").items;
-            if !is_async || items.last().is_some_and(|it| it.data.e_call().is_none()) {
-                call_expr = Self::called_by_promise_all(call_expr);
-            }
-            items.push(call_expr);
-        } else {
-            // convert single `await init_` to `await __promiseAll([init_1(), init_2()])`
-            if !is_async {
-                call_expr = Self::called_by_promise_all(call_expr);
-            }
-
-            let promise_all = Expr::init(
-                E::Identifier {
-                    ref_: promise_all_ref,
-                    ..Default::default()
-                },
-                Loc::EMPTY,
-            );
-
-            let mut items = bun_ast::ExprNodeList::init_capacity(2);
-            items.append_slice_assume_capacity(&[first_dep_call_expr, call_expr]);
-
-            let mut args = bun_ast::ExprNodeList::init_capacity(1);
-            args.append_assume_capacity(Expr::init(
-                E::Array {
-                    items,
-                    ..Default::default()
-                },
-                Loc::EMPTY,
-            ));
-
-            let promise_all_call = Expr::init(
-                E::Call {
-                    target: promise_all,
-                    args,
-                    ..Default::default()
-                },
-                Loc::EMPTY,
-            );
-
-            // replace the `await init_` expr with `await __promiseAll`
-            self.stmts[self.sync_dependencies_end] = Stmt::alloc(
-                S::SExpr {
-                    value: Expr::init(
-                        E::Await {
-                            value: promise_all_call,
-                        },
-                        Loc::EMPTY,
-                    ),
-                    ..Default::default()
-                },
-                Loc::EMPTY,
-            );
+            };
+            (self.stmts).insert(self.sync_dependencies_end, Stmt::alloc(stmt, loc));
+            self.sync_dependencies_end += 1;
         }
     }
 }
@@ -5093,4 +4992,29 @@ pub enum StmtListWhich {
     OutsideWrapperPrefix,
     InsideWrapperSuffix,
     AllStmts,
+}
+
+/// The first argument of `__esmAsync()`: "() => { init_foo(); return [init_bar, init_baz]; }"
+pub(crate) fn function_that_loads(before: &[Stmt], async_imports: &[Expr], arena: &Bump) -> Expr {
+    let loc = Loc::EMPTY;
+    let mut stmts = before.to_vec();
+    if !async_imports.is_empty() {
+        let list = E::Array {
+            items: bun_ast::ExprNodeList::from_slice(async_imports),
+            ..Default::default()
+        };
+        let list = S::Return {
+            value: Some(Expr::init(list, loc)),
+        };
+        stmts.push(Stmt::alloc(list, loc));
+    }
+    let function = E::Arrow {
+        prefer_expr: before.is_empty(),
+        body: G::FnBody {
+            stmts: bun_ast::StoreSlice::new_mut(arena.alloc_slice_copy(&stmts)),
+            loc,
+        },
+        ..Default::default()
+    };
+    Expr::init(function, loc)
 }

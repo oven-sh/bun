@@ -8,6 +8,7 @@ use bun_hash::{FxHashMap, FxHashSet};
 use bun_sema::components::strongly_connected_components;
 use bun_threading::Guarded;
 
+use super::start_async_modules_in_place::Placement;
 use crate::linker_context::merge_small_chunks::part_has_no_side_effects;
 use crate::options::Loader;
 use crate::{Chunk, EntryPoint, Index, IndexInt, LinkerContext, PartRange, chunk, js_meta::Wrap};
@@ -132,9 +133,11 @@ pub(crate) fn find_imported_parts_in_js_order(
         c: this,
         files: Vec::with_capacity(chunk.files_with_parts_in_chunk.count()),
         part_ranges: Vec::new(),
+        late_ranges: Vec::new(),
         parts_prefix: Vec::new(),
         namespace_objects: Vec::new(),
         chunk_index,
+        entry: chunk.entry_point.source_index(),
     };
 
     // The runtime goes first: every helper a file calls is declared above it.
@@ -162,15 +165,18 @@ pub(crate) fn find_imported_parts_in_js_order(
     let ChunkLayout {
         files,
         part_ranges,
+        late_ranges,
         parts_prefix,
         namespace_objects,
         ..
     } = layout;
-    let mut parts_in_chunk_order: Vec<PartRange> =
-        Vec::with_capacity(parts_prefix.len() + namespace_objects.len() + part_ranges.len());
+    let mut parts_in_chunk_order: Vec<PartRange> = Vec::with_capacity(
+        parts_prefix.len() + namespace_objects.len() + part_ranges.len() + late_ranges.len(),
+    );
     parts_in_chunk_order.extend_from_slice(&parts_prefix);
     parts_in_chunk_order.extend_from_slice(&namespace_objects);
     parts_in_chunk_order.extend_from_slice(&part_ranges);
+    parts_in_chunk_order.extend_from_slice(&late_ranges);
 
     let reached_chunks = if let Some(edges) = edges {
         reached_chunks_in_order(
@@ -1266,12 +1272,16 @@ impl EntryWalk {
                 .then(|| plan.slot_of_chunk[chunk_index as usize])
         };
 
+        // An `import()` or `require()` gives a module no place among those that `import` statements load.
+        let has_placements = c.has_placements(root);
+        let mut loaded_by_calls = Vec::new();
+
         debug_assert!(stack.is_empty());
         stack.push(WalkFrame::Enter {
             source_index: root,
             loader: entry_id,
         });
-        while let Some(frame) = stack.pop() {
+        while let Some(frame) = stack.pop().or_else(|| loaded_by_calls.pop()) {
             let (source_index, loader) = match frame {
                 WalkFrame::Place { run, slot } => {
                     if let Some(trial) = &mut trial {
@@ -1312,7 +1322,9 @@ impl EntryWalk {
             // The parts of a file run when the walk places it, or when its loader loads it into another chunk.
             let runs = slot.is_some() || loads(source_index, loader);
             // Wrapped files can't be split because they are all inside the wrapper
-            let splits = slot.is_some() && flags[source_index as usize].wrap == Wrap::None;
+            let splits = slot.is_some()
+                && flags[source_index as usize].wrap == Wrap::None
+                && c.placement_of(root, source_index).is_none();
             let mut begin = 0;
             let mark = stack.len();
 
@@ -1359,8 +1371,19 @@ impl EntryWalk {
             };
             match &plan.edges {
                 Some(edges) => edges.for_each(source_index, runs, lead),
-                None => for_each_edge(c, source_index, runs, |part_index, _, edge| {
-                    lead(part_index, edge)
+                None => for_each_edge(c, source_index, runs, |part_index, is_call, edge| {
+                    if let Edge::Import(source_index) = edge
+                        && is_call
+                        && has_placements
+                        && source_index != Index::RUNTIME.value()
+                    {
+                        loaded_by_calls.push(WalkFrame::Enter {
+                            source_index,
+                            loader,
+                        });
+                    } else {
+                        lead(part_index, edge)
+                    }
                 }),
             }
             if let Some(slot) = slot {
@@ -1382,16 +1405,21 @@ struct ChunkLayout<'a, 'ctx> {
     c: &'a LinkerContext<'a, 'ctx>,
     files: Vec<IndexInt>,
     part_ranges: Vec<PartRange>,
+    /// These print behind `part_ranges`. See `Placement::Late`.
+    late_ranges: Vec<PartRange>,
     parts_prefix: Vec<PartRange>,
     /// A namespace object exists before any file runs: these print ahead of `part_ranges`.
     namespace_objects: Vec<PartRange>,
     chunk_index: u32,
+    /// The source index of the chunk's entry point.
+    entry: u32,
 }
 
 impl ChunkLayout<'_, '_> {
     fn append_or_extend_range(
         &mut self,
         in_prefix: bool,
+        placement: Option<Placement>,
         source_index: IndexInt,
         part_index: IndexInt,
     ) {
@@ -1405,6 +1433,8 @@ impl ChunkLayout<'_, '_> {
         let max = RANGE_SOURCE_BYTES_MAX;
         let ranges = if in_prefix {
             &mut self.parts_prefix
+        } else if placement == Some(Placement::Late) {
+            &mut self.late_ranges
         } else {
             &mut self.part_ranges
         };
@@ -1425,13 +1455,31 @@ impl ChunkLayout<'_, '_> {
         });
     }
 
+    /// A range without parts: "init_foo();", and one place further "await init_foo();".
+    fn call_of_wrapper(&self, source_index: IndexInt, is_awaited: bool) -> PartRange {
+        let parts = self.c.graph.ast.items_parts()[source_index as usize].len();
+        let place = parts as u32 + u32::from(is_awaited);
+        PartRange {
+            source_index: Index::init(source_index),
+            part_index_begin: place,
+            part_index_end: place,
+        }
+    }
+
     fn place(&mut self, run: PartRun) {
         let source_index = run.source_index;
         let parts = self.c.graph.ast.items_parts()[source_index as usize].as_slice();
         let leaves = run.end == u32::MAX;
+        let placement = self.c.placement_of(self.entry, source_index);
         // Wrapped files can't be split because they are all inside the wrapper
         let can_be_split =
             self.c.graph.meta.items_flags()[source_index as usize].wrap == Wrap::None;
+        if can_be_split && placement == Some(Placement::Late) {
+            for file in self.c.awaited_in_front_of(self.entry, source_index) {
+                let call = self.call_of_wrapper(file, true);
+                self.late_ranges.push(call);
+            }
+        }
         if can_be_split {
             let parts_live = &self.c.graph.parts_live[source_index as usize];
             let end = if leaves { parts.len() as u32 } else { run.end };
@@ -1457,6 +1505,7 @@ impl ChunkLayout<'_, '_> {
                     } else {
                         self.append_or_extend_range(
                             is_runtime && !is_namespace_export,
+                            placement,
                             source_index,
                             part_index,
                         );
@@ -1485,6 +1534,17 @@ impl ChunkLayout<'_, '_> {
                 part_index_begin: 0,
                 part_index_end: parts.len() as u32,
             });
+            match placement {
+                Some(Placement::Called) => {
+                    let call = self.call_of_wrapper(source_index, false);
+                    self.part_ranges.push(call);
+                }
+                Some(Placement::Late) => {
+                    let call = self.call_of_wrapper(source_index, true);
+                    self.late_ranges.push(call);
+                }
+                None => {}
+            }
         }
     }
 }

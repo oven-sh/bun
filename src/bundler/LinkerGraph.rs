@@ -162,6 +162,8 @@ pub mod js_meta {
         /// It has a call, a constant or an enum for the printer's `late_fold` to inline.
         pub(crate) needs_late_fold: bool,
         pub(crate) wrap: WrapKind,
+        /// A function since `start_async_modules_in_place`.
+        pub(crate) starts_in_place: bool,
     }
     pub use crate::WrapKind as Wrap;
 

@@ -9,7 +9,7 @@ use bun_js_printer::{self as js_printer, PrintResult, PrintResultSuccess};
 
 use crate::analyze_transpiled_module::ModuleInfo;
 use crate::generic_path_with_pretty_initialized;
-use crate::linker_context_mod::{StmtList, StmtListWhich};
+use crate::linker_context_mod::{StmtList, StmtListWhich, function_that_loads};
 use crate::options::{Format as OutputFormat, Loader};
 use crate::{Chunk, Index, LinkerContext, Part, PartRange, WrapKind};
 
@@ -24,14 +24,10 @@ use super::find_all_imported_parts_in_js_order::LoadEffect;
 
 /// `require_foo();`, `init_foo();` or `await init_foo();` for a `wrapped_script`. Nothing else on its page calls it.
 fn call_of_wrapped_script(c: &LinkerContext, script: &ImportRecord) -> Option<Stmt> {
-    let script = c.wrapped_script(script)? as usize;
+    let script = c.wrapped_script(script)?;
     let loc = Loc::EMPTY;
-    let call = E::Call {
-        target: Expr::init_identifier(c.graph.ast.items_wrapper_ref()[script], loc),
-        ..Default::default()
-    };
-    let mut value = Expr::init(call, loc);
-    if c.graph.meta.items_flags()[script].is_async_or_has_async_dependency {
+    let mut value = c.call_of_wrapper(script, loc);
+    if c.graph.meta.items_flags()[script as usize].is_async_or_has_async_dependency {
         value = Expr::init(E::Await { value }, loc);
     }
     Some(Stmt::alloc(
@@ -60,8 +56,9 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
 ) -> js_printer::PrintResult {
     let source_index = part_range.source_index.get() as usize;
     let source_ref = &c.parse_graph().input_files.items_source()[source_index];
-    let parts: &[Part] = &c.graph.ast.items_parts()[source_index].as_slice()
-        [part_range.part_index_begin as usize..part_range.part_index_end as usize];
+    let all_parts: &[Part] = c.graph.ast.items_parts()[source_index].as_slice();
+    let parts = part_range.part_index_begin as usize..part_range.part_index_end as usize;
+    let parts = all_parts.get(parts).unwrap_or_default();
     let flags: crate::js_meta::Flags = c.graph.meta.items_flags()[source_index];
     let wrapper_part_index = if flags.wrap != WrapKind::None {
         c.graph.meta.items_wrapper_part_index()[source_index]
@@ -76,6 +73,44 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
     // `named_imports`, …). The local `flags` mutation below is intentional and
     // stays scoped to this read view.
     let mut ast = c.graph.ast.get(source_index);
+
+    // See `ChunkLayout::call_of_wrapper`.
+    if part_range.part_index_begin == part_range.part_index_end {
+        let file = part_range.source_index.get();
+        let mut value = c.call_of_wrapper(file, Loc::EMPTY);
+        if part_range.part_index_begin as usize > all_parts.len() {
+            value = Expr::init(E::Await { value }, Loc::EMPTY);
+        } else if flags.is_async_or_has_async_dependency {
+            // "__startAsync(init_foo);"
+            let start = E::Call {
+                target: Expr::init_identifier(c.runtime_function(b"__startAsync"), Loc::EMPTY),
+                args: bun_ast::ExprNodeList::from_slice(&[Expr::init_identifier(
+                    ast.wrapper_ref,
+                    Loc::EMPTY,
+                )]),
+                ..Default::default()
+            };
+            value = Expr::init(start, Loc::EMPTY);
+        }
+        let call = S::SExpr {
+            value,
+            ..Default::default()
+        };
+        return c.print_code_for_file_in_chunk_js(
+            r,
+            arena,
+            writer,
+            &mut [Stmt::alloc(call, Loc::EMPTY)],
+            &ast,
+            flags,
+            to_esm_ref,
+            to_common_js_ref,
+            runtime_require_ref,
+            part_range.source_index,
+            source_ref,
+            module_info,
+        );
+    }
 
     // For HMR, part generation is entirely special cased.
     // - export wrapping is already done.
@@ -529,6 +564,19 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
         );
     }
 
+    // The function that loads the imports of an async module isn't async: an error goes through all that wait for it.
+    let is_async_module = flags.wrap == WrapKind::Esm && flags.is_async_or_has_async_dependency;
+    let mut async_imports = Vec::new();
+    let mut loads_end = 0;
+    if is_async_module {
+        async_imports = core::mem::take(&mut stmts.inside_wrapper_prefix.async_imports);
+        loads_end = stmts.inside_wrapper_prefix.sync_dependencies_end;
+    } else {
+        let is_in_commonjs = flags.wrap == WrapKind::Cjs;
+        let prefix = &mut stmts.inside_wrapper_prefix;
+        prefix.await_imports(c.async_esm_runtime_ref, is_in_commonjs, temp_arena);
+    }
+
     // Hoist all import statements before any normal statements. ES6 imports
     // are different than CommonJS imports. All modules imported via ES6 import
     // statements are evaluated before the module doing the importing is
@@ -548,7 +596,11 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
     stmts.inside_wrapper_suffix.clear();
 
     if c.options.minify_syntax {
+        let mut body = stmts.all_stmts.split_off(loads_end);
         merge_adjacent_local_stmts(&mut stmts.all_stmts, temp_arena);
+        merge_adjacent_local_stmts(&mut body, temp_arena);
+        loads_end = stmts.all_stmts.len();
+        stmts.all_stmts.append(&mut body);
     }
 
     let mut out_stmts = bun_ast::StoreSlice::new_mut(stmts.all_stmts.as_mut_slice());
@@ -689,6 +741,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                 let mut inner_stmts = bun_ast::StoreSlice::new_mut(stmts.all_stmts.as_mut_slice());
 
                 // Hoist all top-level "var" and "function" declarations out of the closure
+                let mut loads_len = 0;
                 {
                     let mut end: usize = 0;
                     // Iterate by index since we mutate
@@ -699,6 +752,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                                 // `inner_stmts` aliases `stmts.all_stmts`, not resized here; `end <= i < len`.
                                 inner_stmts.slice_mut()[end] = stmt;
                                 end += 1;
+                                loads_len += usize::from(i < loads_end);
                             }
                             Hoisted::Outside(stmt) => {
                                 stmts.append(StmtListWhich::OutsideWrapperPrefix, stmt);
@@ -726,28 +780,48 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                 }
 
                 let inner_len = inner_stmts.len();
-                if inner_len > 0 {
+                if inner_len > 0 || !async_imports.is_empty() {
                     // See the comment in needsWrapperRef for why the symbol
                     // is sometimes not generated.
                     debug_assert!(!ast.wrapper_ref.is_empty()); // js_parser's needsWrapperRef thought wrapper was not needed
 
-                    // "__esm(() => { ... })"
-                    let esm_args = bun_ast::ExprNodeList::from_slice(&[Expr::init(
-                        E::Arrow {
+                    let arrow = |is_async: bool, stmts: &mut [Stmt]| {
+                        let arrow = E::Arrow {
                             is_async,
                             body: G::FnBody {
-                                stmts: inner_stmts,
+                                stmts: bun_ast::StoreSlice::new_mut(stmts),
                                 loc: bun_ast::Loc::EMPTY,
                             },
                             ..Default::default()
-                        },
-                        bun_ast::Loc::EMPTY,
-                    )]);
+                        };
+                        Expr::init(arrow, bun_ast::Loc::EMPTY)
+                    };
+                    let number = |value| Expr::init(E::Number::new(value), bun_ast::Loc::EMPTY);
+                    let (loads, body) = inner_stmts.slice_mut().split_at_mut(loads_len);
+                    let has_await = !ast.top_level_await_keyword.is_empty();
+                    let esm_args = if !is_async {
+                        // "__esm(() => { ... })"
+                        vec![arrow(false, body)]
+                    } else {
+                        // "__esmAsync(() => [init_bar], async () => { ... }, 1)"
+                        let has_loads = !loads.is_empty() || !async_imports.is_empty();
+                        let mut args = vec![match has_loads {
+                            true => function_that_loads(loads, &async_imports, temp_arena),
+                            false => number(0.0),
+                        }];
+                        args.push(arrow(has_await, body));
+                        args.extend(has_await.then(|| number(1.0)));
+                        args
+                    };
+                    let esm_args = bun_ast::ExprNodeList::from_slice(&esm_args);
 
                     // "var init_foo = __esm(...);"
                     let value = Expr::init(
                         E::Call {
-                            target: Expr::init_identifier(c.esm_runtime_ref, bun_ast::Loc::EMPTY),
+                            target: Expr::init_identifier(
+                                c.esm_runtime_ref_for(is_async),
+                                bun_ast::Loc::EMPTY,
+                            ),
                             args: esm_args,
                             ..Default::default()
                         },
@@ -832,12 +906,10 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
         }
 
         // On one line, an unmapped wrapper would take the name of the last mapping before it.
-        if c.options.minify_whitespace
-            && c.options.full_source_maps
-            && ast.wrapper_ref.is_valid()
-            && let Some(wrapper) = stmts.outside_wrapper_prefix.last_mut()
-        {
-            wrapper.loc = Loc { start: 0 };
+        if c.options.minify_whitespace && c.options.full_source_maps && ast.wrapper_ref.is_valid() {
+            if let Some(wrapper) = stmts.outside_wrapper_prefix.last_mut() {
+                wrapper.loc = Loc { start: 0 };
+            }
         }
 
         out_stmts = bun_ast::StoreSlice::new_mut(stmts.outside_wrapper_prefix.as_mut_slice());

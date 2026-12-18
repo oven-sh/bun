@@ -150,7 +150,6 @@ pub struct Imports {
     pub(crate) __using: Ref,
     pub(crate) __callDispose: Ref,
     pub(crate) __jsonParse: Ref,
-    pub(crate) __promiseAll: Ref,
     pub(crate) __MEMO_CACHE_SENTINEL: Ref,
     pub(crate) __EARLY_RETURN_SENTINEL: Ref,
     pub(crate) __rawTemplate: Ref,
@@ -158,7 +157,7 @@ pub struct Imports {
 }
 
 impl Imports {
-    pub const ALL: [&'static [u8]; 29] = [
+    pub const ALL: [&'static [u8]; 28] = [
         b"__name",
         b"__require",
         b"__export",
@@ -183,7 +182,6 @@ impl Imports {
         b"__using",
         b"__callDispose",
         b"__jsonParse",
-        b"__promiseAll",
         b"__MEMO_CACHE_SENTINEL",
         b"__EARLY_RETURN_SENTINEL",
         b"__rawTemplate",
@@ -193,7 +191,7 @@ impl Imports {
     /// Rust stable cannot sort in `const`; precomputed here and verified by
     /// the test in `tests` below.
     #[cfg(test)]
-    const ALL_SORTED: [&'static [u8]; 29] = [
+    const ALL_SORTED: [&'static [u8]; 28] = [
         b"$$typeof",
         b"__EARLY_RETURN_SENTINEL",
         b"__MEMO_CACHE_SENTINEL",
@@ -216,7 +214,6 @@ impl Imports {
         b"__privateIn",
         b"__privateMethod",
         b"__privateSet",
-        b"__promiseAll",
         b"__publicField",
         b"__rawTemplate",
         b"__reExport",
@@ -227,18 +224,18 @@ impl Imports {
 
     /// When generating the list of runtime imports, we sort it for determinism.
     /// This is a lookup table so we don't need to resort the strings each time
-    pub const ALL_SORTED_INDEX: [usize; 29] = [
+    pub const ALL_SORTED_INDEX: [usize; 28] = [
         16, // __name
-        26, // __require
+        25, // __require
         7,  // __export
-        25, // __reExport
+        24, // __reExport
         9,  // __exportValue
         8,  // __exportDefault
         15, // __merge
         12, // __legacyDecorateClassTS
         13, // __legacyDecorateParamTS
         14, // __legacyMetadataTS
-        23, // __publicField
+        22, // __publicField
         19, // __privateIn
         18, // __privateGet
         17, // __privateAdd
@@ -246,16 +243,15 @@ impl Imports {
         20, // __privateMethod
         6,  // __decoratorStart
         5,  // __decoratorMetadata
-        27, // __runInitializers
+        26, // __runInitializers
         4,  // __decorateElement
         0,  // $$typeof
-        28, // __using
+        27, // __using
         3,  // __callDispose
         11, // __jsonParse
-        22, // __promiseAll
         2,  // __MEMO_CACHE_SENTINEL
         1,  // __EARLY_RETURN_SENTINEL
-        24, // __rawTemplate
+        23, // __rawTemplate
         10, // __importSource
     ];
 
@@ -289,11 +285,10 @@ impl Imports {
             21 => self.__using,
             22 => self.__callDispose,
             23 => self.__jsonParse,
-            24 => self.__promiseAll,
-            25 => self.__MEMO_CACHE_SENTINEL,
-            26 => self.__EARLY_RETURN_SENTINEL,
-            27 => self.__rawTemplate,
-            28 => self.__importSource,
+            24 => self.__MEMO_CACHE_SENTINEL,
+            25 => self.__EARLY_RETURN_SENTINEL,
+            26 => self.__rawTemplate,
+            27 => self.__importSource,
             _ => return None,
         };
         r.to_nullable()
@@ -326,11 +321,10 @@ impl Imports {
             21 => Some(&mut self.__using),
             22 => Some(&mut self.__callDispose),
             23 => Some(&mut self.__jsonParse),
-            24 => Some(&mut self.__promiseAll),
-            25 => Some(&mut self.__MEMO_CACHE_SENTINEL),
-            26 => Some(&mut self.__EARLY_RETURN_SENTINEL),
-            27 => Some(&mut self.__rawTemplate),
-            28 => Some(&mut self.__importSource),
+            24 => Some(&mut self.__MEMO_CACHE_SENTINEL),
+            25 => Some(&mut self.__EARLY_RETURN_SENTINEL),
+            26 => Some(&mut self.__rawTemplate),
+            27 => Some(&mut self.__importSource),
             _ => None,
         }
     }

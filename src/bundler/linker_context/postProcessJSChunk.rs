@@ -4,7 +4,7 @@ use crate::bundle_v2::bake_types::{HmrRuntimeSide, get_hmr_runtime};
 use crate::bundled_ast::Flags as AstFlags;
 use crate::chunk::ChunkOutput;
 use crate::legal_comments::LegalCommentList;
-use crate::linker_context_mod::LinkerOptionsMode;
+use crate::linker_context_mod::{ImporterInBundle, LinkerOptionsMode};
 use crate::mal_prelude::*;
 use crate::options;
 use crate::options_impl::TargetExt as _;
@@ -955,15 +955,7 @@ pub(crate) fn generate_entry_point_tail_js(
     let loc = bun_ast::Loc::EMPTY;
     let mut external_stars = Vec::new();
 
-    let call_wrapper = || {
-        Expr::init(
-            E::Call {
-                target: Expr::init_identifier(ast.wrapper_ref, loc),
-                ..Default::default()
-            },
-            loc,
-        )
-    };
+    let call_wrapper = || c.call_of_wrapper(source_index, loc);
     // A file without a wrapper symbol prints unwrapped (`needs_wrapper_ref` in the parser).
     let has_wrapper = flags.wrap != crate::WrapKind::None && ast.wrapper_ref.is_valid();
 
@@ -1360,13 +1352,17 @@ pub(crate) fn generate_entry_point_tail_js(
         };
     }
 
+    let importer = ImporterInBundle {
+        linker: c,
+        source_index,
+    };
     let print_options = js_printer::Options {
         module_type: c.options.output_format,
         has_run_symbol_renamer: true,
 
         to_esm_ref,
         to_commonjs_ref: to_common_js_ref,
-        require_or_import_meta_source: Some(c),
+        require_or_import_meta_source: Some(&importer),
 
         line_limit: c.line_limit(),
         minify_whitespace: c.options.minify_whitespace,

@@ -97,6 +97,8 @@ pub(crate) fn convert_stmts_for_chunk(
                     // "import * as ns from 'path'"
                     // "import {foo} from 'path'"
                     if c.should_remove_import_export_stmt(
+                        chunk.entry_point.source_index(),
+                        source_index,
                         stmts,
                         stmt.loc,
                         s.namespace_ref,
@@ -117,6 +119,8 @@ pub(crate) fn convert_stmts_for_chunk(
                     // "export * as ns from 'path'"
                     if let Some(alias) = &s.alias {
                         if c.should_remove_import_export_stmt(
+                            chunk.entry_point.source_index(),
+                            source_index,
                             stmts,
                             stmt.loc,
                             s.namespace_ref,
@@ -287,23 +291,16 @@ pub(crate) fn convert_stmts_for_chunk(
                             let other_source_index = record.source_index.get() as usize;
                             let flag = c.graph.meta.items_flags()[other_source_index];
                             let wrapper_ref = c.graph.ast.items_wrapper_ref()[other_source_index];
-                            if flag.wrap == WrapKind::Esm && wrapper_ref.is_valid() {
-                                let init_call = Expr::init(
-                                    E::Call {
-                                        target: Expr::init_identifier(wrapper_ref, stmt.loc),
-                                        ..Default::default()
-                                    },
-                                    stmt.loc,
-                                );
-                                let starts_beside = || {
-                                    c.waits_for_importer(other_source_index as u32, source_index)
-                                };
-                                stmts.inside_wrapper_prefix.append_dependency_in_order(
-                                    init_call,
-                                    flag.is_async_or_has_async_dependency,
-                                    starts_beside,
-                                    c.promise_all_runtime_ref,
-                                );
+                            if flag.wrap == WrapKind::Esm
+                                && wrapper_ref.is_valid()
+                                && !c.is_awaited_before(
+                                    chunk.entry_point.source_index(),
+                                    source_index,
+                                    record.source_index.get(),
+                                )
+                            {
+                                let file = record.source_index.get();
+                                c.append_call_of_esm_wrapper(file, stmts, stmt.loc);
                             }
                         }
 
@@ -336,6 +333,20 @@ pub(crate) fn convert_stmts_for_chunk(
                             .contains(ImportRecordFlags::CALLS_RUNTIME_RE_EXPORT_FN)
                             && has_namespace_object
                         {
+                            if record.source_index.is_valid()
+                                && c.graph.meta.items_flags()[record.source_index.get() as usize]
+                                    .wrap
+                                    == WrapKind::Cjs
+                            {
+                                let file = record.source_index.get();
+                                c.load_beside_async_module(
+                                    file,
+                                    source_index,
+                                    stmts,
+                                    stmt.loc,
+                                    bump,
+                                );
+                            }
                             let target: Expr = 'brk: {
                                 if record.source_index.is_valid()
                                     && c.graph.ast.items_exports_kind()
@@ -408,6 +419,8 @@ pub(crate) fn convert_stmts_for_chunk(
                 bun_ast::StmtData::SExportFrom(s) => {
                     // "export {foo} from 'path'"
                     if c.should_remove_import_export_stmt(
+                        chunk.entry_point.source_index(),
+                        source_index,
                         stmts,
                         stmt.loc,
                         s.namespace_ref,

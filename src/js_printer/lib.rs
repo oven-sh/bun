@@ -1626,7 +1626,13 @@ pub struct RequireOrImportMeta {
     // "init_*" wrapper function and the exports object for that file.
     pub wrapper_ref: Ref,
     pub exports_ref: Ref,
-    pub is_wrapper_async: bool,
+    /// `__importAsync`, if an `import()` of the module goes through it. That starts the module a microtask later.
+    pub import_async: Option<Ref>,
+    /// The wrapper of the importer, if the module waits for that. Otherwise invalid.
+    pub awaiting_importer_ref: Ref,
+    /// The importer waits for a top-level `await` or has an `import()` of a module that does: an `import()` without
+    /// `import_async` starts and is answered a microtask later too, so that they come in order.
+    pub is_delayed: bool,
     pub was_unwrapped_require: bool,
 }
 
@@ -3083,35 +3089,37 @@ pub(crate) mod __gated_printer {
                 // namespace object may not exist: the result is `{}`.
                 let namespace_unused = record.flags.contains(ImportRecordFlags::NAMESPACE_UNUSED);
 
-                // Internal "import()" of async ESM
-                if record.kind == ImportKind::Dynamic && meta.is_wrapper_async {
-                    if meta.exports_ref.is_valid() {
-                        self.print(b"(");
-                    }
+                // Internal "import()" of async ESM, or of other ESM beside it
+                if record.kind == ImportKind::Dynamic
+                    && meta.wrapper_ref.is_valid()
+                    && let Some(import_async) = meta.import_async
+                {
+                    let is_used = meta.exports_ref.is_valid();
+                    let importer = meta.awaiting_importer_ref;
                     self.print_space_before_identifier();
+                    self.print_symbol(import_async);
+                    self.print(b"(");
                     self.print_symbol(meta.wrapper_ref);
-                    self.print(b"()");
-                    if meta.exports_ref.is_valid() {
-                        // A wrapper that is still on the stack has no promise yet
-                        self.print_whitespacer(ws!(b" || Promise.resolve().then("));
-                        self.print_symbol(meta.wrapper_ref);
-                        self.print(b"))");
-                        let _ = self.print_dot_then_prefix();
-                        self.print_space_before_identifier();
-                        if namespace_unused {
-                            self.print(b"({})");
-                        } else {
-                            if wrap_with_to_esm {
-                                self.print_symbol(self.options.to_esm_ref);
-                                self.print(b"(");
-                            }
-                            self.print_symbol(meta.exports_ref);
-                            if wrap_with_to_esm {
-                                self.print_to_esm_suffix();
-                            }
-                        }
-                        self.print_dot_then_suffix();
+                    if is_used {
+                        self.print(b",");
+                        self.print_space();
+                        self.print_whitespacer(ws!(b"() => "));
+                        self.print_namespace_of_async_import(
+                            &meta,
+                            namespace_unused,
+                            wrap_with_to_esm,
+                        );
+                    } else if importer.is_valid() {
+                        self.print(b",");
+                        self.print_space();
+                        self.print(b"0");
                     }
+                    if importer.is_valid() {
+                        self.print(b",");
+                        self.print_space();
+                        self.print_symbol(importer);
+                    }
+                    self.print(b")");
                     if wrap {
                         self.print(b")");
                     }
@@ -3126,6 +3134,9 @@ pub(crate) mod __gated_printer {
                 if record.kind == ImportKind::Dynamic {
                     self.print_space_before_identifier();
                     self.print(b"Promise.resolve()");
+                    if meta.is_delayed && has_side_effects {
+                        self.print(b".then()");
+                    }
                     if has_side_effects {
                         level = self.print_dot_then_prefix();
                     }
@@ -3223,6 +3234,9 @@ pub(crate) mod __gated_printer {
                 }
                 if record.kind == ImportKind::Dynamic && has_side_effects {
                     self.print_dot_then_suffix();
+                    if meta.is_delayed && !flags.contains(ExprFlag::ExprResultIsUnused) {
+                        self.print(b".then()");
+                    }
                 }
                 if wrap {
                     self.print(b")");
@@ -5161,7 +5175,26 @@ pub(crate) mod __gated_printer {
             }
         }
 
-        #[inline]
+        fn print_namespace_of_async_import(
+            &mut self,
+            meta: &RequireOrImportMeta,
+            is_unused: bool,
+            wrap_with_to_esm: bool,
+        ) {
+            if is_unused {
+                self.print(b"({})");
+                return;
+            }
+            if wrap_with_to_esm {
+                self.print_symbol(self.options.to_esm_ref);
+                self.print(b"(");
+            }
+            self.print_symbol(meta.exports_ref);
+            if wrap_with_to_esm {
+                self.print_to_esm_suffix();
+            }
+        }
+
         pub(crate) fn print_dot_then_suffix(&mut self) {
             self.print(b")");
         }

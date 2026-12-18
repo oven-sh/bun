@@ -13,6 +13,20 @@ const env = {
 };
 
 describe("bundler", () => {
+  itBundled("splitting/EntryPointInImportCycleThatIsEnteredElsewhere", {
+    files: {
+      "/entry.js": `import "./b.mjs"; import "./d.cjs"; console.log("entry");`,
+      "/a.mjs": `import "./b.mjs"; console.log("a");`,
+      "/b.mjs": `import "./c.mjs"; console.log("b");`,
+      "/c.mjs": `import "./a.mjs"; console.log("c");`,
+      "/d.cjs": `require("./c.mjs"); console.log("d");`,
+    },
+    splitting: true,
+    outdir: "/out",
+    target: "bun",
+    format: "esm",
+    run: { file: "/out/entry.js", stdout: "a\nc\nb\nd\nentry" },
+  });
   itBundled("splitting/DynamicImportCSSFile", {
     files: {
       "/client.tsx": `import('./test')`,

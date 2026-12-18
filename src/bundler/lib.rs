@@ -223,6 +223,12 @@ pub mod linker_context {
     #[path = "findAllImportedPartsInJSOrder.rs"]
     pub mod find_all_imported_parts_in_js_order;
 
+    #[path = "findAsyncImports.rs"]
+    pub(crate) mod find_async_imports;
+
+    #[path = "startAsyncModulesInPlace.rs"]
+    pub(crate) mod start_async_modules_in_place;
+
     #[path = "findImportedCSSFilesInJSOrder.rs"]
     pub(crate) mod find_imported_css_files_in_js_order;
 

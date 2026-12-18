@@ -358,21 +358,187 @@ export var __esm = (fn, res, err) => () => {
   return res;
 };
 
+// Modules that wait for a top-level await, loaded in the order of https://tc39.es/ecma262/#sec-moduleevaluation.
+// `state` is 1 while the imports of the module are loaded, 2 while it waits or runs, and 3 at the end.
+var __asyncModules = 0;
+// How often code outside of a wrapper has awaited a module that was done already.
+var __unwrappedAwaits = 0;
+// The last place in the queue that this code or a module that it imports has got.
+var __unwrappedOrder;
+// The modules that may run now, in the order in which they began to wait.
+var __due = [];
+// Whether a call of `__finishModule` is running them.
+var __isRunningDue;
+
+// In Node.js, a program loads all that its import statements lead to before anything runs. So these places lie in front of
+// the ones that an import() gives later.
+var __nextUnwrappedOrder = () => (__unwrappedOrder = (__unwrappedOrder ?? ++__asyncModules) + 1e-6);
+
+var __addDue = module => {
+  var low = 0,
+    high = __due.length;
+  while (low < high) {
+    var middle = (low + high) >> 1;
+    if (__due[middle].order < module.order) low = middle + 1;
+    else high = middle;
+  }
+  __due.splice(low, 0, module);
+};
+
+// Runs the modules that waited only for `module`.
+var __finishModule = async module => {
+  var finish = module => {
+    module.state = 3;
+    for (var it of module.importers) if (it.state < 3 && !it.root?.error && !--it.waiting) __addDue(it);
+    module.importers = [];
+    // Unwrapped code goes on before whoever awaits an import() of the module.
+    if (__due[0]?.isUnwrapped) __due[0].settle[0]();
+    module.settle?.[0]();
+  };
+  finish(module);
+  if (__isRunningDue) return;
+  __isRunningDue = 1;
+  for (var it; (it = __due.shift());) {
+    if (it.state > 2) continue;
+    if (it.isUnwrapped) {
+      it.state = 3;
+      it.settle[0]();
+      // Its code runs in the next microtask, and in the one after that if it awaits a module that is done. The modules
+      // behind it come after that.
+      do {
+        var awaits = __unwrappedAwaits;
+        await 0;
+      } while (awaits != __unwrappedAwaits);
+    } else if (it.isAsync) __runAsyncModule(it);
+    else
+      try {
+        it.run();
+        finish(it);
+      } catch (e) {
+        __failModule(it, e);
+      }
+  }
+  __isRunningDue = 0;
+};
+
+var __failModule = (module, error) => {
+  if (module.state > 2) return;
+  module.error = [error];
+  module.state = 3;
+  for (var it of module.importers) if (it.isUnwrapped) __failModule(it, error);
+  module.settle?.[1]();
+  module.importers.forEach(it => __failModule(it, error));
+};
+
+var __runAsyncModule = module =>
+  module.run().then(
+    () => {
+      if (module.state < 3) __finishModule(module);
+    },
+    e => __failModule(module, e),
+  );
+
+var __loadModule = (module, stack) => {
+  var index = (module.index = module.lowest = stack.count++);
+  module.state = 1;
+  stack.push(module);
+  for (var it of (module.imports && module.imports()) || []) {
+    if (!it.run) {
+      it();
+      continue;
+    }
+    if (!it.state) __loadModule(it, stack);
+    // An import() has loaded it earlier, so its place is too far behind.
+    else if (stack.isUnwrapped && it.state == 2 && it.order > __unwrappedOrder) {
+      it.order = __nextUnwrappedOrder();
+      var place = __due.indexOf(it);
+      if (place >= 0) __addDue(__due.splice(place, 1)[0]);
+    }
+    if (it.state < 2) it.lowest < module.lowest && (module.lowest = it.lowest);
+    else if ((it = it.root).error) throw it.error[0];
+    if (it.order && it.state < 3 && !it.isAsking) {
+      module.waiting++;
+      it.importers.push(module);
+    }
+  }
+  // It would have begun to wait with the others if the chunk had got here earlier.
+  var isBehindOthers = stack.isUnwrapped && __due.length;
+  if (module.waiting || module.isAsync || isBehindOthers) {
+    module.order = stack.isUnwrapped ? __nextUnwrappedOrder() : ++__asyncModules;
+    if (!module.waiting) isBehindOthers ? __addDue(module) : __runAsyncModule(module);
+  } else module.run();
+  if (module.lowest == index)
+    do {
+      it = stack.pop();
+      it.root = module;
+      it.state = it.order ? 2 : 3;
+    } while (it != module);
+};
+
+// `imports` returns what the import statements load: functions like this one, and functions that run a module that waits for nothing.
+export var __esmAsync = (imports, run, isAsync) => {
+  // `isCall`: it is an import() or only starts the module. Otherwise code outside of a wrapper awaits it.
+  var module = isCall => {
+    var root = module.root || module;
+    if (!root.promise) {
+      root.promise = new Promise((resolve, reject) => (root.settle = [resolve, () => reject(root.error[0])]));
+      // Whoever asks again gets the error.
+      root.promise.catch(() => {});
+      if (root.state) root.state > 2 && root.settle[+!!root.error]();
+      else {
+        var stack = [];
+        stack.count = 0;
+        stack.isUnwrapped = !isCall;
+        try {
+          __loadModule(root, stack);
+          if (root.state > 2) root.settle[0]();
+        } catch (e) {
+          for (var it of stack) {
+            it.root = it;
+            it.error = [e];
+            it.state = 3;
+            it.settle?.[1]();
+          }
+        }
+      }
+    }
+    if (isCall) return root.promise;
+    if (root.state > 2) {
+      __unwrappedAwaits++;
+      return root.promise;
+    }
+    var importer = { isUnwrapped: 1, order: __nextUnwrappedOrder(), state: 2, waiting: 1, importers: [] };
+    root.importers.push(importer);
+    return new Promise((resolve, reject) => (importer.settle = [resolve, () => reject(importer.error[0])]));
+  };
+  return Object.assign(module, { imports, run, isAsync, waiting: 0, importers: [] });
+};
+
+// What an import() loads runs after the modules that are due already. If it is the last thing that a module does, those are
+// the ones that waited for that module, which is done in the next microtask.
+// `importer`: it awaits this, and the module imports it. Node.js stops there. Here what is loaded now doesn't wait for it.
+export var __importAsync = async (module, get, importer) => {
+  await 0;
+  do await 0;
+  while (__isRunningDue);
+  importer = importer?.root || importer || {};
+  importer.isAsking = 1;
+  var promise = module(1);
+  importer.isAsking = 0;
+  await promise;
+  return get?.();
+};
+
+// Runs where the module stands in its chunk. What stands behind it doesn't run if it failed at once.
+export var __startAsync = module => {
+  module(1);
+  if (module.error) throw module.error[0];
+};
+
 // This is used for JSX inlining with React.
 export var $$typeof = /* @__PURE__ */ Symbol.for("react.element");
 
 export var __jsonParse = /* @__PURE__ */ a => JSON.parse(a);
-
-// Calls the functions in `args`. The first one that throws ends that, as in a module whose import throws.
-export var __promiseAll = args => {
-  var started = [];
-  try {
-    for (var it of args) started.push(typeof it === "function" ? it() : it);
-  } catch (e) {
-    started.push(Promise.reject(e));
-  }
-  return Promise.all(started);
-};
 
 export var __toBinary = base64 => {
   if (Uint8Array.fromBase64) return Uint8Array.fromBase64(base64);

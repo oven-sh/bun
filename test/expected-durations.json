@@ -7872,6 +7872,10 @@
     "windows": 4400,
     "windows-aarch64": 5800
   },
+  "bundler/bundler_order_of_parsing.test.ts": {
+    "default": 300,
+    "asan": 1500
+  },
   "bundler/bundler_plugin.test.ts": {
     "default": 600,
     "asan": 3000,

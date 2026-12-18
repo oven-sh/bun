@@ -561,6 +561,9 @@ pub mod parse_worker {
             options::Target::Node if format != options::Format::Iife => Variant::Node,
             _ => Variant::Other,
         };
+        // Every build reads it.
+        #[cfg_attr(mordant, allow(compressible_embed))]
+        const RUNTIME: &str = include_str!("../runtime.js");
         static SOURCES: [bun_core::Once<Box<[u8]>>; 4] = [
             bun_core::Once::new(),
             bun_core::Once::new(),
@@ -580,16 +583,10 @@ pub mod parse_worker {
             };
             // A server bundle shares its runtime with its pages.
             let import_source = crate::source_phase_imports::runtime_helper();
-            [
-                include_str!("../runtime.js"),
-                require,
-                using,
-                preload,
-                &import_source,
-            ]
-            .concat()
-            .into_bytes()
-            .into_boxed_slice()
+            [RUNTIME, require, using, preload, &import_source]
+                .concat()
+                .into_bytes()
+                .into_boxed_slice()
         });
 
         let parse_task = ParseTask {

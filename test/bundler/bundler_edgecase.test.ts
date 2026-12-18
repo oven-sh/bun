@@ -3332,8 +3332,8 @@ describe("bundler", () => {
     },
     onAfterBundle(api) {
       const out = api.readFile("/out.js");
-      expect(out).toContain("await init_async()");
-      expect(out).toContain("init_sync()");
+      expect(out).toContain("await __importAsync(init_async)");
+      expect(out).toContain("await __importAsync(init_sync, () => ({}))");
     },
   });
 
@@ -5457,6 +5457,35 @@ describe("bundler", () => {
       `,
     },
     run: { stdout: "dep evaluated\nbefore\n1" },
+  });
+
+  itBundled("edgecase/DynamicImportOfModuleWithTopLevelAwaitIsDeferred", {
+    files: {
+      "/entry.js": /* js */ `
+        globalThis.config = "unset";
+        const result = import("./with-await.js").then(ns => console.log("with-await exports", ns.seen));
+        import("./unused.js");
+        globalThis.config = "set";
+        console.log("after the calls");
+        await result;
+      `,
+      "/with-await.js": /* js */ `
+        import "./dependency.js";
+        console.log("with-await runs");
+        export const seen = globalThis.config;
+        await 0;
+      `,
+      "/dependency.js": /* js */ `
+        console.log("dependency runs");
+      `,
+      "/unused.js": /* js */ `
+        console.log("unused runs");
+        await 0;
+      `,
+    },
+    run: {
+      stdout: "after the calls\ndependency runs\nwith-await runs\nunused runs\nwith-await exports set",
+    },
   });
 });
 

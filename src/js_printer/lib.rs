@@ -2756,7 +2756,8 @@ pub(crate) mod __gated_printer {
                 self.print_semicolon_if_needed();
                 self.print_indent();
 
-                // V8 starts the function that runs the initializers at the first of these.
+                // V8 runs the initializers in a function that starts at the first one, and "static" and "[" have no mapping.
+                // "a = db; static b = f()" => "a=d;static b=f()", where Node.js would name that function's frame "db".
                 if keep_names::is_static_initializer(item)
                     || (item.value.is_none()
                         && item.flags.contains(js_ast::flags::Property::IsComputed))
@@ -4320,7 +4321,8 @@ pub(crate) mod __gated_printer {
                             self.print(b"[");
                             self.add_source_mapping(e.index.loc);
                             self.print_expr(e.index, Level::Lowest, ExprFlag::none());
-                            // Node.js would name the frame of "a[b]()" after "b". esbuild maps the "]".
+                            // "handlers[action]()" => "h[a]()", where the mapping of "a" would reach the call,
+                            // and Node.js would name the frame of the handler "action". esbuild maps the "]".
                             if self.generate_source_map && self.options.full_source_map {
                                 self.source_map_builder
                                     .end_name_on_this_line(self.writer.slice());
@@ -5531,6 +5533,8 @@ pub(crate) mod __gated_printer {
             }
         }
 
+        /// A mapping lasts until the next one: after "{ other, async f() {} }" => "{other:o,async f(){}}",
+        /// "async" would have the name "other". This includes `--target=bun`, whose output can run in Node.js.
         #[inline]
         pub(crate) fn end_mapped_name(&mut self) {
             if self.generate_source_map && self.options.full_source_map {

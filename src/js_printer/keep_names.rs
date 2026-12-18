@@ -401,6 +401,7 @@ impl<'a, W: WriterTrait> Printer<'a, W> {
     pub(crate) fn print_class_name_block(&mut self, class: &G::Class, name: &[u8]) {
         self.print_semicolon_if_needed();
         self.print_indent();
+        // "a = db; static b = f()" => "a=d;static{...}static b=f()", so the static initializers start here.
         self.end_mapped_name();
         self.print_whitespacer(ws!(b"static { "));
         let may_define_name = |property: &G::Property| {

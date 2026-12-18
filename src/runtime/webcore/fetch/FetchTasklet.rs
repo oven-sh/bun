@@ -2082,7 +2082,7 @@ impl FetchTasklet {
         // enable streaming the write side
         http.client.flags.is_streaming_request_body = is_stream;
         http.client.flags.forced_protocol = fetch_options.forced_protocol;
-        http.client.flags.unfinished_stream = http::UnfinishedStream::AcceptUnlessZstd;
+        http.client.flags.unfinished_stream = http::UnfinishedStream::Accept;
         if fetch_options.upgraded_connection {
             http.client.expect_upgrade();
         }

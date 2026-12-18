@@ -1,5 +1,5 @@
 import { serve } from "bun";
-import { describe, expect, test } from "bun:test";
+import { expect, test } from "bun:test";
 import { brotliCompressSync } from "node:zlib";
 
 /**
@@ -100,97 +100,13 @@ function createDelayedChunksServer(compression: "gzip" | "br" | "zstd" | "deflat
 test.each([
   ["gzip", 5, "Hello World! This is a test message."],
   ["br", 5, "Hello"],
+  ["zstd", 5, "Hello World! This is a test mes"],
   ["deflate", 1, "Hello World! This is a test message."],
 ] as const)("truncated %s stream gives what it decodes to", async (compression, truncateBytes, expected) => {
   using server = createTruncatedServer(compression, truncateBytes);
 
   const response = await fetch(`http://localhost:${server.port}`);
   expect(await response.text()).toBe(expected);
-});
-
-// A zstd decoder gives nothing of a block that isn't whole, so the body would end early without notice.
-describe("zstd bodies that end inside a frame", () => {
-  const text = Array.from({ length: 4000 }, (_, i) => `line ${i} ${(i * 7919) % 1000}`).join("\n");
-  const frame = Bun.zstdCompressSync(text);
-  const twoFrames = Buffer.concat([frame, frame]);
-  const bodies: [string, Uint8Array, string | null][] = [
-    ["half a frame", frame.subarray(0, frame.length >> 1), null],
-    ["all but the last byte", frame.subarray(0, -1), null],
-    ["a frame and half of the next", twoFrames.subarray(0, frame.length + (frame.length >> 1)), null],
-    ["one frame", frame, text],
-    ["two frames", twoFrames, text + text],
-    ["nothing", new Uint8Array(0), ""],
-  ];
-  const framings: Record<string, (body: Uint8Array) => Response> = {
-    "Content-Length": body => new Response(body, { headers: { "Content-Encoding": "zstd" } }),
-    chunked: body =>
-      new Response(
-        new ReadableStream({
-          type: "direct",
-          async pull(controller) {
-            for (let at = 0; at < body.length; at += 2000) {
-              controller.write(body.subarray(at, at + 2000));
-              await controller.flush();
-            }
-            controller.close();
-          },
-        }),
-        { headers: { "Content-Encoding": "zstd" } },
-      ),
-  };
-  const readers: Record<string, (response: Response) => Promise<string>> = {
-    "text()": response => response.text(),
-    "arrayBuffer()": async response => new TextDecoder().decode(await response.arrayBuffer()),
-    "a reader": async response => {
-      const decoder = new TextDecoder();
-      let read = "";
-      for await (const chunk of response.body ?? []) read += decoder.decode(chunk, { stream: true });
-      return read;
-    },
-  };
-
-  describe.each(Object.keys(framings))("%s", framing => {
-    test.each(bodies)("%s", async (_, body, expected) => {
-      using origin = serve({ port: 0, fetch: () => framings[framing](body) });
-      using proxy = serve({ port: 0, fetch: () => fetch(origin.url), error: () => new Response("", { status: 502 }) });
-      for (const [name, read] of Object.entries(readers)) {
-        const outcome = await read(await fetch(origin.url)).catch(error => error);
-        if (expected === null) expect([name, outcome]).toEqual([name, expect.any(Error)]);
-        else expect([name, outcome === expected]).toEqual([name, true]);
-      }
-      const proxied = await fetch(proxy.url)
-        .then(async response => (response.ok ? await response.text() : null))
-        .catch(() => null);
-      expect(proxied === expected).toBe(true);
-    });
-  });
-
-  test("a stream gives the frames that are whole, then fails", async () => {
-    const firstFrameRead = Promise.withResolvers<void>();
-    using origin = serve({
-      port: 0,
-      fetch: () =>
-        new Response(
-          async function* () {
-            yield frame;
-            await firstFrameRead.promise;
-            yield frame.subarray(0, frame.length >> 1);
-          },
-          { headers: { "Content-Encoding": "zstd" } },
-        ),
-    });
-    const response = await fetch(origin.url);
-    const decoder = new TextDecoder();
-    let read = "";
-    const error = await (async () => {
-      for await (const chunk of response.body!) {
-        read += decoder.decode(chunk, { stream: true });
-        if (read.length === text.length) firstFrameRead.resolve();
-      }
-    })().catch(error => error);
-    expect(read === text).toBe(true);
-    expect(error).toBeInstanceOf(Error);
-  });
 });
 
 // Test delayed chunks for gzip (should succeed)

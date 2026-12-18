@@ -485,7 +485,8 @@ static JSValue handleVirtualModuleResult(
             RETURN_IF_EXCEPTION(scope, {});
             return commonJSModule;
         }
-        JSC::JSPromise* pending = Bun::runModuleMock(globalObject, moduleMock, specifier->toWTFString(BunString::ZeroCopy), !allowPromise || commonJSModule);
+        bool mayWait = allowPromise || (globalObject->onLoadPlugins.isImportingWithoutWaiting && Bun::hasModuleMockUnsettledAsyncFactory(moduleMock));
+        JSC::JSPromise* pending = Bun::runModuleMock(globalObject, moduleMock, specifier->toWTFString(BunString::ZeroCopy), !mayWait || commonJSModule);
         RETURN_IF_EXCEPTION(scope, {});
         if (pending)
             virtualModuleResult = pending;

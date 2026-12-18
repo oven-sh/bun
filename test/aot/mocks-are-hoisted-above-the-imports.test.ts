@@ -18,6 +18,15 @@ const differs = {
   "the transpiler's cache holds no compiled code": isolations.map(
     flags => `modes > a file restored from the transpiler cache: ${flags}`,
   ),
+  "what such a file imports after its mocks is always awaited": [
+    "what it imports can require() it back",
+    "what the test imports next runs after that file",
+    "also where a factory takes the original",
+    "it imports the index that re-exports it",
+    "two that import each other",
+    "require() loads it",
+    "an export named `then` is not called",
+  ].map(name => `in a file that a test imports > ${name}`),
   "the text of a function is what the file says": [
     "imports that stay static > export from, and an import that an export clause names",
   ],
@@ -29,6 +38,7 @@ const differs = {
 // How many cases of each section of the specification pass.
 const sections = {
   "hoisting": 36,
+  "in a file that a test imports": 6,
   "imports that stay static": 4,
   "not hoisted": 21,
   "vi.mock(import(path))": 12,
@@ -67,6 +77,6 @@ test.each(Object.entries(sections))(
     expect(named("fail")).toEqual(differing.sort());
     expect(named("pass")).toHaveLength(passing);
     // A section that is not listed here would run in no case.
-    expect(Number(/^ *(\d+) filtered out$/m.exec(stderr)?.[1])).toBe(122 + 12 - passing - differing.length);
+    expect(Number(/^ *(\d+) filtered out$/m.exec(stderr)?.[1])).toBe(135 + 12 - passing - differing.length);
   },
 );

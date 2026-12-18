@@ -444,6 +444,346 @@ describe.concurrent("hoisting", () => {
   });
 });
 
+describe.concurrent("in a file that a test imports", () => {
+  const dep = { "dep.ts": `export const dep = () => "real";` };
+  const mocksDep = `jest.mock("./dep", () => ({ dep: () => "mocked" }));`;
+
+  test("what the test imports next runs after that file", async () => {
+    const files = {
+      ...dep,
+      "env.ts": `export const env = "test";`,
+      "setup.ts": `
+        import { jest } from "bun:test";
+        import { env } from "./env";
+        ${mocksDep}
+        globalThis.mode = env;
+      `,
+      "app.ts": `
+        import { dep } from "./dep";
+        export const seen = [globalThis.mode, dep()];
+      `,
+      "hoist.test.ts": `
+        import { test } from "bun:test";
+        import "./setup";
+        import { seen } from "./app";
+        test("print", () => console.log(JSON.stringify(seen)));
+      `,
+    };
+    const both = { ...files, "second.test.ts": files["hoist.test.ts"] };
+    expect(await events(files)).toEqual([["test", "mocked"]]);
+    expect(await events(both, ["hoist.test.ts", "second.test.ts"])).toEqual([
+      ["test", "mocked"],
+      ["test", "mocked"],
+    ]);
+  });
+
+  test("also where a factory takes the original", async () => {
+    expect(
+      await events({
+        "dep.ts": `export const dep = "real"; export const kept = "kept";`,
+        "reader.ts": `import { dep, kept } from "./dep"; export const read = [dep, kept];`,
+        "setup.ts": `
+          import { jest } from "bun:test";
+          import { read } from "./reader";
+          jest.mock("./dep", () => ({ ...jest.requireActual("./dep"), dep: "mocked" }));
+          globalThis.read = read;
+        `,
+        "app.ts": `export const seen = globalThis.read;`,
+        "hoist.test.ts": `
+          import { test } from "bun:test";
+          import "./setup";
+          import { seen } from "./app";
+          test("print", () => console.log(JSON.stringify(seen)));
+        `,
+      }),
+    ).toEqual([["mocked", "kept"]]);
+  });
+
+  test("it imports the index that re-exports it", async () => {
+    expect(
+      await events({
+        ...dep,
+        "utils/index.ts": `export * from "./make"; export * from "./mocks";`,
+        "utils/make.ts": `import { dep } from "../dep"; export const make = () => dep();`,
+        "utils/mocks.ts": `
+          import { jest } from "bun:test";
+          import { make } from "./index";
+          jest.mock("../dep", () => ({ dep: () => "mocked" }));
+          export const setup = () => make();
+        `,
+        "hoist.test.ts": `
+          import { test } from "bun:test";
+          import { setup } from "./utils";
+          test("print", () => console.log(JSON.stringify([setup()])));
+        `,
+      }),
+    ).toEqual([["mocked"]]);
+  });
+
+  test("two that import each other", async () => {
+    expect(
+      await events({
+        ...dep,
+        "first.ts": `
+          import { jest } from "bun:test";
+          import { second } from "./second";
+          ${mocksDep}
+          export const first = () => "first";
+          export const both = () => [first(), second()];
+        `,
+        "second.ts": `
+          import { jest } from "bun:test";
+          import { first } from "./first";
+          ${mocksDep}
+          export const second = () => first() + " second";
+        `,
+        "hoist.test.ts": `
+          import { test } from "bun:test";
+          import { both } from "./first";
+          test("print", () => console.log(JSON.stringify(both())));
+        `,
+      }),
+    ).toEqual([["first", "first second"]]);
+  });
+
+  test("require() loads it", async () => {
+    expect(
+      await events({
+        ...dep,
+        "other.ts": `export const other = "other";`,
+        "setup.ts": `
+          import { jest } from "bun:test";
+          import { other } from "./other";
+          ${mocksDep}
+          export const copy = other;
+        `,
+        "hoist.test.ts": `
+          import { test } from "bun:test";
+          test("print", () => console.log(JSON.stringify([require("./setup").copy, require("./dep").dep()])));
+        `,
+      }),
+    ).toEqual([["other", "mocked"]]);
+  });
+
+  test("what it imports can require() it back", async () => {
+    expect(
+      await events({
+        ...dep,
+        "app.ts": `
+          const setup = require("./setup");
+          export const read = () => setup.copy + " " + require("./dep").dep();
+        `,
+        "setup.ts": `
+          import { jest } from "bun:test";
+          import { read } from "./app";
+          ${mocksDep}
+          export const copy = "copy";
+          export const result = () => read();
+        `,
+        "hoist.test.ts": `
+          import { test } from "bun:test";
+          import { result } from "./setup";
+          test("print", () => console.log(JSON.stringify([result()])));
+        `,
+      }),
+    ).toEqual([["copy mocked"]]);
+  });
+
+  test("a bare import runs before what the file re-exports", async () => {
+    expect(
+      await events(
+        {
+          ...dep,
+          "register.ts": `globalThis.registered = true;`,
+          "named.ts": `export const named = globalThis.registered;`,
+          "from.ts": `export const from = globalThis.registered;`,
+          "by-name.ts": `
+          import "./register";
+          import { named } from "./named";
+          import { jest } from "bun:test";
+          ${mocksDep}
+          export { named };
+        `,
+          "by-from.ts": `
+          import "./register";
+          import { jest } from "bun:test";
+          ${mocksDep}
+          export { from } from "./from";
+        `,
+          "hoist.test.ts": `
+          import { test } from "bun:test";
+          import { named } from "./by-name";
+          test("print", () => console.log(JSON.stringify([named])));
+        `,
+          "from.test.ts": `
+          import { test } from "bun:test";
+          import { from } from "./by-from";
+          test("print", () => console.log(JSON.stringify([from])));
+        `,
+        },
+        ["--isolate", "hoist.test.ts", "from.test.ts"],
+      ),
+    ).toEqual([[true], [true]]);
+  });
+
+  test("a bare import runs after a named import that stands before it", async () => {
+    expect(
+      await events({
+        ...dep,
+        "db.ts": `globalThis.db = "db"; export const db = "db";`,
+        "register.ts": `globalThis.registered = globalThis.db ?? "too early";`,
+        "from.ts": `export const from = "from";`,
+        "setup.ts": `
+          import { db } from "./db";
+          import "./register";
+          import { jest } from "bun:test";
+          ${mocksDep}
+          export { from } from "./from";
+          export const name = db;
+        `,
+        "hoist.test.ts": `
+          import { test } from "bun:test";
+          import { from, name } from "./setup";
+          test("print", () => console.log(JSON.stringify([from, name, globalThis.registered])));
+        `,
+      }),
+    ).toEqual([["from", "db", "db"]]);
+  });
+
+  test("it waits for a top-level await and for an async factory", async () => {
+    expect(
+      await events({
+        ...dep,
+        "slow.ts": `(globalThis.events ??= []).push("load slow"); await Bun.sleep(1); export const slow = "slow";`,
+        "reader.ts": `import { dep } from "./dep"; export const read = dep();`,
+        "setup.ts": `
+          import { vi } from "vitest";
+          import { slow } from "./slow";
+          import { read } from "./reader";
+          vi.mock("./dep", async () => { await Bun.sleep(1); return { dep: () => "mocked" }; });
+          events.push(slow, read);
+        `,
+        "hoist.test.ts": `
+          import { test } from "bun:test";
+          import "./setup";
+          ${print}
+        `,
+      }),
+    ).toEqual([["load slow", "slow", "mocked"]]);
+  });
+
+  test("it waits for the original of a mock without a factory", async () => {
+    expect(
+      await events({
+        ...dep,
+        "service.ts": `
+          import { dep } from "./dep";
+          (globalThis.events ??= []).push("load service " + dep());
+          export const service = () => "real";
+        `,
+        "slow.ts": `await Bun.sleep(1); export const slow = () => "real"; export const kept = "kept";`,
+        "setup.ts": `
+          import { vi } from "vitest";
+          import { service } from "./service";
+          import { slow, kept } from "./slow";
+          vi.mock("./service");
+          vi.mock("./slow", { spy: true });
+          vi.mock("./dep", async () => { await Bun.sleep(1); return { dep: () => "mocked" }; });
+          events.push(service() ?? "automocked", slow(), vi.isMockFunction(slow), kept);
+        `,
+        "hoist.test.ts": `
+          import { test } from "bun:test";
+          import "./setup";
+          ${print}
+        `,
+      }),
+    ).toEqual([["load service mocked", "automocked", "real", true, "kept"]]);
+  });
+
+  test.each(["setup", "outer"])("a plugin whose callback is async is called once: %s", async file => {
+    expect(
+      await events(
+        {
+          ...dep,
+          "preload.ts": `
+            import { plugin } from "bun";
+            const calls = (globalThis.calls = []);
+            const later = async value => (await Bun.sleep(1), value);
+            plugin({
+              name: "async",
+              setup(build) {
+                build.onResolve({ filter: /^generated$/ }, ({ path, kind }) => {
+                  calls.push("onResolve " + path);
+                  return { path: "file " + kind, namespace: "virtual" };
+                });
+                build.onLoad({ filter: /.*/, namespace: "virtual" }, ({ path }) => {
+                  calls.push("onLoad " + path);
+                  return later({ contents: 'export default "generated"', loader: "js" });
+                });
+                build.onLoad({ filter: /\\.svg$/ }, () => {
+                  calls.push("onLoad svg");
+                  return later({ contents: 'export default "icon"', loader: "js" });
+                });
+                build.module("made", () => {
+                  calls.push("module");
+                  return later({ exports: { default: "made" }, loader: "object" });
+                });
+              },
+            });
+          `,
+          "icon.svg": "<svg />",
+          "setup.ts": `
+            import { jest } from "bun:test";
+            import icon from "./icon.svg";
+            import generated from "generated";
+            import made from "made";
+            import { dep } from "./dep";
+            jest.mock("./dep", () => ({ dep: () => "mocked" }));
+            export const loaded = [icon, generated, made, dep()];
+          `,
+          "outer.ts": `
+            import { jest } from "bun:test";
+            import { loaded as inner } from "./setup";
+            jest.mock("./unused", () => ({}));
+            export const loaded = inner;
+          `,
+          "hoist.test.ts": `
+            import { test } from "bun:test";
+            import { loaded } from "./${file}";
+            test("print", () => console.log(JSON.stringify([loaded, globalThis.calls])));
+          `,
+        },
+        ["--preload", "./preload.ts", "hoist.test.ts"],
+      ),
+    ).toEqual([
+      [
+        ["icon", "generated", "made", "mocked"],
+        ["onLoad svg", "onResolve generated", "onLoad file dynamic-import", "module"],
+      ],
+    ]);
+  });
+
+  test("an export named `then` is not called", async () => {
+    expect(
+      await events({
+        ...dep,
+        "thenable.ts": `export const then = done => done("wrong"); export const value = "right";`,
+        "setup.ts": `
+          import { jest } from "bun:test";
+          import { value } from "./thenable";
+          ${mocksDep}
+          export const copy = value;
+        `,
+        "hoist.test.ts": `
+          import { test } from "bun:test";
+          import { copy } from "./setup";
+          test("print", () => console.log(JSON.stringify([copy])));
+        `,
+      }),
+    ).toEqual([["right"]]);
+  });
+});
+
 describe.concurrent("imports that stay static", () => {
   test("a type-only import is still removed", async () => {
     expect(

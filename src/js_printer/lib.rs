@@ -1431,6 +1431,28 @@ impl OnSourceMapChunk for core::cell::Cell<Option<SourceMap::Chunk>> {
 // ───────────────────────────────────────────────────────────────────────────
 use js_ast::{CommonJSNamedExports, TsEnumsMap};
 
+/// What the bundler knows about the CommonJS exports of the file that it prints.
+#[derive(Clone, Copy)]
+pub struct CommonJSExports<'a> {
+    /// Borrowed from `BundledAst.commonjs_named_exports`; the printer only
+    /// reads from it.
+    pub named: &'a CommonJSNamedExports,
+    /// The `module` of the file, or of its `__commonJS` wrapper. `Ref::NONE` if the file does
+    /// not name it.
+    pub module_ref: Ref,
+}
+
+/// Whether the file that reads `import.meta.main` is the main module. A bundler output can hold
+/// the code of several entry points, so the linker decides this for each file it prints.
+#[derive(Clone, Copy)]
+pub enum MainRead {
+    /// The printed code asks its own module at run time, as `import.meta.main` or as
+    /// `require.main == module`.
+    Own,
+    /// The build knows the answer.
+    Literal(bool),
+}
+
 /// Where hmr-module.ts gets the bytes of a WebAssembly file.
 pub enum DevServerWasmFile {
     Fetched,
@@ -1467,13 +1489,10 @@ pub struct Options<'a> {
     pub wasm_file_for_dev_server: Option<DevServerWasmFile>,
     pub input_loader: Option<bun_ast::Loader>,
 
-    /// Borrowed from `BundledAst.commonjs_named_exports`; the printer only
-    /// reads from it.
-    pub commonjs_named_exports: Option<&'a CommonJSNamedExports>,
+    pub commonjs_exports: Option<CommonJSExports<'a>>,
     pub commonjs_named_exports_deoptimized: bool,
     pub commonjs_module_exports_assigned_deoptimized: bool,
     pub commonjs_named_exports_ref: Ref,
-    pub commonjs_module_ref: Ref,
 
     pub minify_whitespace: bool,
     pub minify_identifiers: bool,
@@ -1492,6 +1511,9 @@ pub struct Options<'a> {
     /// `Infinity` and `undefined`, so the printer may emit those globals as
     /// bare identifiers without a user binding shadowing them.
     pub has_run_symbol_renamer: bool,
+
+    /// What an `EImportMetaMain` prints as.
+    pub main_read: MainRead,
 
     pub require_or_import_meta_source: Option<&'a dyn RequireOrImportMetaSource>,
 
@@ -1563,11 +1585,10 @@ impl<'a> Default for Options<'a> {
             input_files_for_dev_server: None,
             wasm_file_for_dev_server: None,
             input_loader: None,
-            commonjs_named_exports: None,
+            commonjs_exports: None,
             commonjs_named_exports_deoptimized: false,
             commonjs_module_exports_assigned_deoptimized: false,
             commonjs_named_exports_ref: Ref::NONE,
-            commonjs_module_ref: Ref::NONE,
             minify_whitespace: false,
             minify_identifiers: false,
             minify_syntax: false,
@@ -1578,6 +1599,7 @@ impl<'a> Default for Options<'a> {
             code_coverage: false,
             inline_require_and_import_errors: true,
             has_run_symbol_renamer: false,
+            main_read: MainRead::Own,
             require_or_import_meta_source: None,
             input_module_type: bundle_opts::ModuleType::Unknown,
             module_type: bundle_opts::Format::Esm,
@@ -3821,6 +3843,12 @@ pub(crate) mod __gated_printer {
                     }
                 }
                 ExprData::EImportMetaMain(data) => {
+                    if let MainRead::Literal(is_main) = self.options.main_read {
+                        let value = is_main != data.inverted;
+                        let data = ExprData::EBoolean(E::Boolean { value });
+                        let loc = expr.loc;
+                        return self.print_expr(Expr { data, loc }, level, in_flags);
+                    }
                     let has_import_meta_main = match self.options.module_type {
                         bundle_opts::Format::Esm => self.options.target != bun_ast::Target::Node,
                         // Bun loads an IIFE that was built for it as an ES module
@@ -3884,9 +3912,9 @@ pub(crate) mod __gated_printer {
                             } else {
                                 self.print(b"module");
                             }
-                        } else if self.options.commonjs_module_ref.is_valid() {
-                            self.print_symbol(self.options.commonjs_module_ref);
                         } else {
+                            // Not `CommonJSExports::module_ref`: in a `__commonJS` wrapper that
+                            // is the `module` of the wrapper, which is never `require.main`.
                             self.print(b"module");
                         }
                         if wrap {
@@ -3900,10 +3928,11 @@ pub(crate) mod __gated_printer {
                         self.add_source_mapping(expr.loc);
 
                         if self.options.commonjs_module_exports_assigned_deoptimized {
-                            if self.options.commonjs_module_ref.is_valid() {
-                                self.print_symbol(self.options.commonjs_module_ref);
-                            } else {
-                                self.print(b"module");
+                            match self.options.commonjs_exports {
+                                Some(exports) if exports.module_ref.is_valid() => {
+                                    self.print_symbol(exports.module_ref)
+                                }
+                                _ => self.print(b"module"),
                             }
                             self.print(b".exports");
                         } else {
@@ -5324,7 +5353,11 @@ pub(crate) mod __gated_printer {
             self.print_space_before_identifier();
             self.add_source_mapping(loc);
 
-            let Some(exports) = self.options.commonjs_named_exports else {
+            let Some(CommonJSExports {
+                named: exports,
+                module_ref,
+            }) = self.options.commonjs_exports
+            else {
                 return;
             };
             let Some(idx) = exports
@@ -5349,9 +5382,9 @@ pub(crate) mod __gated_printer {
             }
             if self.options.commonjs_module_exports_assigned_deoptimized
                 && id.base() == E::CommonJSExportIdentifierBase::ModuleDotExports
-                && self.options.commonjs_module_ref.is_valid()
+                && module_ref.is_valid()
             {
-                self.print_symbol(self.options.commonjs_module_ref);
+                self.print_symbol(module_ref);
                 self.print(b".exports");
             } else {
                 self.print_symbol(self.options.commonjs_named_exports_ref);

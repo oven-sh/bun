@@ -336,7 +336,7 @@ export default p;
 "<!DOCTYPE html>
 <html>
 <head>
-<link rel="stylesheet" crossorigin href="/chunk-HASH.css"><script type="module" crossorigin src="/chunk-HASH.js"></script></head>
+<link rel="stylesheet" crossorigin href="/chunk-HASH.css"></head>
 <body>
 <div class="text-file-content"></div>
 </body>

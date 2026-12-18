@@ -150,6 +150,8 @@ impl<'a> HTMLScanner<'a> {
             kind,
             range: Range::NONE,
             tag: ImportRecordTag::default(),
+            phase: Default::default(),
+            attributes: Default::default(),
             loader: None,
             source_index: AstIndex::default(),
             original_path: b"",
@@ -176,11 +178,11 @@ impl<'a> HTMLScanner<'a> {
         &self,
         _element: &mut Element<'_, '_>,
         path: &[u8],
-        url_attribute: &[u8],
+        url_attribute: UrlAttribute,
         kind: ImportKind,
     ) {
         // `<script>` has `src`.
-        let flags = match kind == ImportKind::Stmt && url_attribute == b"href" {
+        let flags = match kind == ImportKind::Stmt && url_attribute == UrlAttribute::Href {
             true => ImportRecordFlags::IS_PRELOADED_WORKER,
             false => ImportRecordFlags::default(),
         };
@@ -214,7 +216,7 @@ pub(crate) trait HTMLProcessorHandler {
         &self,
         element: &mut Element<'_, '_>,
         path: &[u8],
-        url_attribute: &[u8],
+        url_attribute: UrlAttribute,
         kind: ImportKind,
     );
     fn on_write_html(&self, bytes: &[u8]);
@@ -239,7 +241,7 @@ impl<'a> HTMLProcessorHandler for HTMLScanner<'a> {
         &self,
         element: &mut Element<'_, '_>,
         path: &[u8],
-        url_attribute: &[u8],
+        url_attribute: UrlAttribute,
         kind: ImportKind,
     ) {
         HTMLScanner::on_tag(self, element, path, url_attribute, kind)
@@ -254,18 +256,27 @@ impl<'a> HTMLProcessorHandler for HTMLScanner<'a> {
 
 pub(crate) struct HTMLProcessor<T, const VISIT_DOCUMENT_TAGS: bool>(PhantomData<T>);
 
+#[derive(Clone, Copy, PartialEq, Eq, strum::IntoStaticStr)]
+#[strum(serialize_all = "lowercase")]
+pub(crate) enum UrlAttribute {
+    Href,
+    Poster,
+    Src,
+    Srcset,
+}
+
 #[derive(Clone, Copy)]
 struct TagHandler {
     /// CSS selector to match elements
     pub(crate) selector: &'static str,
     /// The attribute to extract the URL from
-    pub(crate) url_attribute: &'static str,
+    pub(crate) url_attribute: UrlAttribute,
     /// The kind of import to create
     pub(crate) kind: ImportKind,
 }
 
 impl TagHandler {
-    const fn new(selector: &'static str, url_attribute: &'static str, kind: ImportKind) -> Self {
+    const fn new(selector: &'static str, url_attribute: UrlAttribute, kind: ImportKind) -> Self {
         Self {
             selector,
             url_attribute,
@@ -274,53 +285,54 @@ impl TagHandler {
     }
 }
 
+use UrlAttribute::{Href, Poster, Src, Srcset};
 const TAG_HANDLERS: [TagHandler; 16] = [
     // Module scripts with src
-    TagHandler::new("script[src]", "src", ImportKind::Stmt),
+    TagHandler::new("script[src]", Src, ImportKind::Stmt),
     // CSS Stylesheets
-    TagHandler::new("link[rel='stylesheet'][href]", "href", ImportKind::At),
+    TagHandler::new("link[rel='stylesheet'][href]", Href, ImportKind::At),
     // CSS Assets
-    TagHandler::new("link[as='style'][href]", "href", ImportKind::At),
+    TagHandler::new("link[as='style'][href]", Href, ImportKind::At),
     // Font files
     TagHandler::new(
         "link[as='font'][href], link[type^='font/'][href]",
-        "href",
+        Href,
         ImportKind::Url,
     ),
     // Image assets
-    TagHandler::new("link[as='image'][href]", "href", ImportKind::Url),
+    TagHandler::new("link[as='image'][href]", Href, ImportKind::Url),
     // Audio/Video assets
     TagHandler::new(
         "link[as='video'][href], link[as='audio'][href]",
-        "href",
+        Href,
         ImportKind::Url,
     ),
     // Web Workers
-    TagHandler::new("link[as='worker'][href]", "href", ImportKind::Stmt),
+    TagHandler::new("link[as='worker'][href]", Href, ImportKind::Stmt),
     // Manifest files
-    TagHandler::new("link[rel='manifest'][href]", "href", ImportKind::Url),
+    TagHandler::new("link[rel='manifest'][href]", Href, ImportKind::Url),
     // Icons
     TagHandler::new(
         "link[rel='icon'][href], link[rel='apple-touch-icon'][href]",
-        "href",
+        Href,
         ImportKind::Url,
     ),
     // Images with src
-    TagHandler::new("img[src]", "src", ImportKind::Url),
+    TagHandler::new("img[src]", Src, ImportKind::Url),
     // Images with srcset
-    TagHandler::new("img[srcset]", "srcset", ImportKind::Url),
+    TagHandler::new("img[srcset]", Srcset, ImportKind::Url),
     // Videos with src
-    TagHandler::new("video[src]", "src", ImportKind::Url),
+    TagHandler::new("video[src]", Src, ImportKind::Url),
     // Videos with poster
-    TagHandler::new("video[poster]", "poster", ImportKind::Url),
+    TagHandler::new("video[poster]", Poster, ImportKind::Url),
     // Audio with src
-    TagHandler::new("audio[src]", "src", ImportKind::Url),
+    TagHandler::new("audio[src]", Src, ImportKind::Url),
     // Source elements with src
-    TagHandler::new("source[src]", "src", ImportKind::Url),
+    TagHandler::new("source[src]", Src, ImportKind::Url),
     // Source elements with srcset
-    TagHandler::new("source[srcset]", "srcset", ImportKind::Url),
+    TagHandler::new("source[srcset]", Srcset, ImportKind::Url),
     //     // Iframes
-    //     TagHandler::new("iframe[src]", "src", ImportKind::Url),
+    //     TagHandler::new("iframe[src]", Src, ImportKind::Url),
 ];
 
 const SELECTOR_CAP: usize = TAG_HANDLERS.len() + 3;
@@ -362,18 +374,16 @@ impl<T: HTMLProcessorHandler, const VISIT_DOCUMENT_TAGS: bool>
         for tag_info in TAG_HANDLERS {
             let on_element: lol_html::ElementHandler<'_> = Box::new(
                 move |element: &mut Element<'_, '_>| -> lol_html::HandlerResult {
-                    if !tag_info.url_attribute.is_empty()
-                        && element.has_attribute(tag_info.url_attribute)
-                    {
+                    if element.has_attribute(tag_info.url_attribute.into()) {
                         let value = element
-                            .get_attribute(tag_info.url_attribute)
+                            .get_attribute(tag_info.url_attribute.into())
                             .unwrap_or_default();
                         if !value.is_empty() {
                             bun_core::scoped_log!(HTMLScanner, "{} {}", tag_info.selector, value);
                             this.on_tag(
                                 element,
                                 value.as_bytes(),
-                                tag_info.url_attribute.as_bytes(),
+                                tag_info.url_attribute,
                                 tag_info.kind,
                             );
                         }

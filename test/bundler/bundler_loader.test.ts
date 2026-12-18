@@ -714,9 +714,9 @@ describe("bundler", async () => {
       },
       entryNaming: "[dir]/[name]-[hash].[ext]",
       plugins(builder) {
-        builder.onLoad({ filter: new RegExp(`.${loader}$`) }, async ({ path }) => {
+        builder.onLoad({ filter: new RegExp(`\\.${ext}$`) }, async ({ path }) => {
           const result = await Bun.file(path).text();
-          return { contents: result, loader };
+          return { contents: result.replace("friends", "plugin"), loader };
         });
       },
       onAfterBundle(api) {
@@ -724,11 +724,11 @@ describe("bundler", async () => {
         const module = require(join(api.outdir, jsFile));
 
         if (loader === "json") {
-          expect(module.default).toStrictEqual({ hello: "friends" });
+          expect(module.default).toStrictEqual({ hello: "plugin" });
         } else if (loader === "text") {
-          expect(module.default).toStrictEqual('{ "hello": "friends" }');
+          expect(module.default).toStrictEqual('{ "hello": "plugin" }');
         } else {
-          api.assertFileExists(join("out", module.default));
+          api.expectFile(join("out", module.default)).toBe('{ "hello": "plugin" }');
         }
       },
     });
@@ -797,6 +797,61 @@ describe("bundler", async () => {
     },
   });
 
+  for (const target of ["node", "browser", "bun"] as const) {
+    for (const bundling of [true, false]) {
+      itBundled(`${target}/external-import-attributes-${bundling ? "bundle" : "no-bundle"}`, {
+        target,
+        bundling,
+        minifyWhitespace: !bundling,
+        external: bundling ? ["pkg"] : undefined,
+        outfile: "/out.mjs",
+        files: {
+          "/entry.js": /* js */ `
+            import a from "pkg/a.json" with { type: "json" };
+            export { default as b } from "pkg/a.json" assert { type: "json" };
+            export * as c from "pkg/a.json" with { type: "json" };
+            export * from "pkg/a.json" with { type: "json" };
+            export { a };
+          `,
+        },
+        runtimeFiles: {
+          "/node_modules/pkg/a.json": `1`,
+          "/test.mjs": `import { a, b, c } from "./out.mjs"; console.log([a, b, c.default].join());`,
+        },
+        run: { file: "/test.mjs", runtime: target === "bun" && bundling ? "bun" : "node", stdout: "1,1,1" },
+      });
+    }
+  }
+
+  itBundled("bun/external-re-export-of-json-with-comments", {
+    target: "bun",
+    external: ["pkg"],
+    files: { "/entry.js": `export { default } from "pkg/tsconfig.json" with { type: "json" };` },
+    runtimeFiles: {
+      "/node_modules/pkg/tsconfig.json": `{ "a": /* comment */ 1 }`,
+      "/test.js": `import config from "./out.js"; console.log(config.a);`,
+    },
+    run: { file: "/test.js", stdout: "1" },
+  });
+
+  itBundled("node/external-import-with-a-type-of-bun", {
+    target: "node",
+    external: ["pkg"],
+    outfile: "/out.mjs",
+    files: {
+      "/entry.js": /* js */ `
+        import a from "pkg/a.mjs" with { type: "js" };
+        import "pkg/a.mjs" with { type: "text" };
+        import "pkg/a.mjs" with { type: "javascript" };
+        import "pkg/a.mjs" with { runtime: "shared" };
+        export { default } from "pkg/a.mjs" with { type: "file" };
+        console.log(a);
+      `,
+    },
+    runtimeFiles: { "/node_modules/pkg/a.mjs": `export default "a"` },
+    run: { runtime: "node", stdout: "a" },
+  });
+
   describe("handles empty files", () => {
     for (const target of ["bun", "node", "browser"] as const) {
       itBundled(`${target}/loader-empty-text-file`, {
@@ -833,6 +888,66 @@ describe("bundler", async () => {
   // Lazy-export modules (JSON, TOML, CSS modules, ...) used to crash the
   // printer when bundled with the dev server's module format.
   // https://github.com/oven-sh/bun/issues/31943
+  describe("import phases", () => {
+    const files = {
+      "/entry.js": /* js */ `
+        import defer * as a from "pkg";
+        import source b from "pkg";
+        console.log(a.x, b, import.defer("pkg"), import.source("pkg"));
+      `,
+      "/node_modules/pkg/index.js": `export let x = 1; export default 2;`,
+    };
+    itBundled("phases/external", {
+      files,
+      external: ["pkg"],
+      minifyWhitespace: true,
+      onAfterBundle: api =>
+        api
+          .expectFile("/out.js")
+          .toBe(
+            `import defer*as a from"pkg";import source b from"pkg";console.log(a.x,b,import.defer("pkg"),import.source("pkg"));\n`,
+          ),
+    });
+    for (const [format, why] of [
+      ["esm", "unless they are external"],
+      ["cjs", `with the "cjs" output format`],
+      ["iife", `with the "iife" output format`],
+    ] as const) {
+      itBundled(`phases/unsupported-${format}`, {
+        files: { ...files, "/entry.js": files["/entry.js"].replace("import defer", "import") },
+        format,
+        external: format === "esm" ? [] : ["pkg"],
+        bundleErrors: {
+          "/entry.js": ["source phase", "deferred", "source phase"].map(phase =>
+            format === "esm" && phase === "source phase"
+              ? `Cannot import the source of "pkg" because it does not load as a WebAssembly file`
+              : `Bundling ${phase} imports is not supported ${why}`,
+          ),
+        },
+      });
+    }
+    itBundled("phases/deferred-and-disabled-does-not-warn", {
+      backend: "cli",
+      target: "browser",
+      files: { "/entry.js": `import defer * as fs from "node:fs"; console.log(fs.readFile);` },
+      run: { stdout: "undefined" },
+    });
+    itBundled("phases/deferred-is-eager", {
+      backend: "cli",
+      files: {
+        "/entry.js": `import defer * as a from "pkg"; console.log(a.x);`,
+        "/node_modules/pkg/index.js": `import defer * as b from "./b.js"; export let x = b.x;`,
+        "/node_modules/pkg/b.js": `export let x = 1;`,
+      },
+      bundleWarnings: {
+        "/entry.js": [
+          "Bundling deferred imports is not supported unless they are external, so this module is evaluated eagerly",
+        ],
+      },
+      run: { stdout: "1" },
+    });
+  });
+
   describe("internal_bake_dev lazy exports", () => {
     itBundled("bake-dev/loader-json-default-import", {
       format: "internal_bake_dev",
@@ -935,6 +1050,18 @@ describe("bundler", async () => {
       },
     });
 
+    itBundled("bake-dev/loader-css-module-require", {
+      format: "internal_bake_dev",
+      files: {
+        "/entry.ts": `console.log(require("./a.module.css"));`,
+        "/a.module.css": `.button { color: red }`,
+      },
+      outdir: "/out",
+      onAfterBundle(api) {
+        api.expectFile("/out/entry.js").toContain('button: "button_');
+      },
+    });
+
     itBundled("bake-dev/loader-empty-cjs-import", {
       format: "internal_bake_dev",
       files: {
@@ -987,5 +1114,431 @@ describe("bundler", async () => {
         expect(api.readFile(join("/out", cssFile))).toContain("color: red");
       },
     });
+  });
+
+  // Command-line tools in node_modules/.bin have no extension.
+  for (const [program, hashbang] of [
+    ["node", "#!/usr/bin/env node"],
+    ["bun", "#!/usr/local/bin/bun run"],
+  ]) {
+    for (const compile of [false, true]) {
+      itBundled(`loader/entry-without-extension-run-by-${program}${compile ? "-compiled" : ""}`, {
+        target: "bun",
+        compile,
+        files: {
+          "/tool": `${hashbang}\nimport { name } from "./name";\nconsole.log("run by", name);\n`,
+          "/name.js": `export const name = "${program}";`,
+        },
+        entryPoints: ["/tool"],
+        run: { stdout: `run by ${program}` },
+      });
+    }
+  }
+
+  itBundled("loader/entry-without-extension-that-is-no-script-is-copied", {
+    target: "bun",
+    outdir: "/out",
+    files: { "/LICENSE": "#!/bin/sh\nno script of ours\n" },
+    entryPoints: ["/LICENSE"],
+    outputPaths: ["/out/LICENSE.js"],
+    onAfterBundle(api) {
+      const copied = readdirSync(api.outdir).find(it => it.startsWith("LICENSE-"))!;
+      expect(api.readFile(join("/out", copied))).toContain("no script of ours");
+    },
+  });
+});
+
+describe("source phase imports", () => {
+  // (module (func (export "run") (param i32 i32) (result i32) local.get 0 local.get 1 <operator>))
+  const wasmOf = (operator: string) =>
+    Buffer.from(
+      `\0asm\x01\0\0\0\x01\x07\x01\x60\x02\x7f\x7f\x01\x7f\x03\x02\x01\0\x07\x07\x01\x03run\0\0\x0a\x09\x01\x07\0\x20\0\x20\x01${operator}\x0b`,
+    );
+  const [add, sub, mul] = [wasmOf("\x6a"), wasmOf("\x6b"), wasmOf("\x6c")];
+  // (module (global (export "s") (import "wasm:js/string-constants" "hi") externref))
+  const strings = Buffer.from(
+    "\0asm\x01\0\0\0\x02\x20\x01\x18wasm:js/string-constants\x02hi\x03\x6f\0\x07\x05\x01\x01s\x03\0",
+  );
+  const everyForm = {
+    "/entry.js": /* js */ `
+      import source add from "./wasm/add.wasm";
+      import source sub from "./wasm/sub.bin" with { type: "wasm" };
+      import source strings from "./wasm/strings.wasm";
+      import path from "./wasm/add.wasm";
+      import { shared } from "./lib.js";
+      import load from "./load.cjs";
+      const run = module => new WebAssembly.Instance(module).exports.run(3, 4);
+      console.log(run(add), run(sub), run(await import.source("./wasm/mul.wasm")), typeof path);
+      console.log(add === shared, add === await load(), add === (await import("./lazy.js")).lazy);
+      console.log(sub === await import.source("./wasm/sub.bin", { with: { type: "wasm" } }));
+      const { default: none } = await import.source("./wasm/mul.wasm");
+      console.log(none, new WebAssembly.Instance(strings, {}).exports.s.value);
+      await import.source("./wasm/mul.wasm");
+      console.log(await import.source("./wasm/invalid.wasm").catch(error => error.name));
+    `,
+    "/lib.js": `import source shared from "./wasm/add.wasm"; export { shared };`,
+    "/lazy.js": `import source lazy from "./wasm/add.wasm"; export { lazy };`,
+    "/load.cjs": `module.exports = () => import.source("./wasm/add.wasm");`,
+    "/wasm/add.wasm": add,
+    "/wasm/sub.bin": sub,
+    "/wasm/mul.wasm": mul,
+    "/wasm/strings.wasm": strings,
+    "/wasm/invalid.wasm": add.subarray(0, 12),
+  };
+  const stdout = "7 -1 12 string\ntrue true true\ntrue\nundefined hi\nCompileError";
+  const oneImport = {
+    "/entry.js": `import source add from "./add.wasm"; console.log(new WebAssembly.Instance(add).exports.run(3, 4));`,
+    "/add.wasm": add,
+  };
+
+  for (const target of ["bun", "node", "browser"] as const) {
+    for (const [name, options] of Object.entries({
+      plain: {},
+      splitting: { splitting: true, sourceMap: "linked" as const },
+      minify: { minifySyntax: true, minifyWhitespace: true, minifyIdentifiers: true },
+    })) {
+      itBundled(`source-phase/${target}+${name}`, {
+        ...options,
+        target,
+        files: everyForm,
+        outdir: "/out",
+        onAfterBundle(api) {
+          fs.rmSync(api.join("wasm"), { recursive: true });
+          const outputs = fs.readdirSync(api.outdir);
+          const copies = outputs.filter(file => file.endsWith(".wasm")).map(file => file.split("-")[0]);
+          expect(copies.sort()).toEqual(["add", "invalid", "mul", "strings", "sub"]);
+          const code = outputs.filter(file => file.endsWith(".js")).map(file => api.readFile("/out/" + file));
+          expect(/import[ .]source/.test(code.join())).toBe(target !== "browser");
+        },
+        run: { stdout },
+      });
+    }
+  }
+  for (const bytecode of [false, true]) {
+    itBundled(`source-phase/compile${bytecode ? "+bytecode" : ""}`, {
+      compile: true,
+      format: "esm",
+      bytecode,
+      files: everyForm,
+      onAfterBundle: api => fs.rmSync(api.join("wasm"), { recursive: true }),
+      run: { stdout },
+    });
+  }
+  for (const [name, options] of Object.entries({
+    bun: { target: "bun", outdir: "/out" },
+    browser: { target: "browser", outdir: "/out", splitting: true },
+    bytecode: { compile: true, format: "esm", bytecode: true },
+  } as const)) {
+    itBundled(`source-phase/${name}+each query is a module of its own`, {
+      ...options,
+      files: {
+        "/entry.js": /* js */ `
+          import source plain from "./add.wasm";
+          import source first from "./add.wasm?v=1.0";
+          const [again, second] = [await import.source("./add.wasm?v=1.0"), await import.source("./add.wasm?v=2.0")];
+          console.log(first === again, first === plain, first === second, String(second));
+        `,
+        "/add.wasm": add,
+      },
+      run: { stdout: "true false false [object WebAssembly.Module]" },
+    });
+  }
+  for (const target of ["bun", "browser"] as const) {
+    itBundled(`source-phase/${target}+plugin that reads the suffix`, {
+      target,
+      files: {
+        "/entry.js": /* js */ `
+          import source a from "./op.wasm?sub";
+          import source b from "./op.wasm?mul";
+          import source c from "./op.wasm#mul";
+          console.log([a, b, c].map(module => new WebAssembly.Instance(module).exports.run(3, 4)).join());
+        `,
+        "/op.wasm": add,
+      },
+      outdir: "/out",
+      plugins(build) {
+        build.onLoad({ filter: /\.wasm$/ }, ({ suffix }) => ({
+          contents: suffix === "?sub" ? sub : mul,
+          loader: "wasm",
+        }));
+      },
+      run: { stdout: "-1,12,12" },
+    });
+    itBundled(`source-phase/${target}+file loader`, {
+      target,
+      files: oneImport,
+      outdir: "/out",
+      loader: { ".wasm": "file" },
+      run: { stdout: "7" },
+    });
+    itBundled(`source-phase/${target}+plugin`, {
+      target,
+      files: { "/entry.js": oneImport["/entry.js"] },
+      outdir: "/out",
+      plugins(build) {
+        build.onResolve({ filter: /\.wasm$/ }, () => ({ path: "generated", namespace: "virtual" }));
+        build.onLoad({ filter: /./, namespace: "virtual" }, () => ({ contents: mul, loader: "wasm" }));
+      },
+      run: { stdout: "12" },
+    });
+    itBundled(`source-phase/${target}+names`, {
+      target,
+      files: {
+        "/entry.js": /* js */ `
+          import source a from "./a.wasm";
+          import source b from "./a.simd" with { type: "wasm" };
+          import source c from "./é日 #%20.wasm";
+          console.log([a, b, c].map(module => new WebAssembly.Instance(module).exports.run(3, 4)).join());
+        `,
+        "/a.wasm": add,
+        "/a.simd": sub,
+        "/é日 #%20.wasm": mul,
+      },
+      outdir: "/out",
+      assetNaming: "[name].[ext].bin",
+      run: { stdout: "7,-1,12" },
+    });
+    itBundled(`source-phase/${target}+chunks in two directories`, {
+      target,
+      files: {
+        "/pages/a.js": oneImport["/entry.js"].replace("./", "../"),
+        "/b.js": `import url from "./add.wasm"; console.log(typeof url);`,
+        "/add.wasm": add,
+      },
+      entryPoints: ["/pages/a.js", "/b.js"],
+      outputPaths: ["/out/pages/a.js", "/out/b.js"],
+      splitting: true,
+      outdir: "/out",
+      run: [
+        { file: "/out/pages/a.js", stdout: "7" },
+        { file: "/out/b.js", stdout: "string" },
+      ],
+    });
+    itBundled(`source-phase/${target}+relative public path`, {
+      target,
+      files: oneImport,
+      outdir: "/out",
+      publicPath: "static/",
+      metafile: "/meta.json",
+      onAfterBundle: api => void expect(JSON.parse(api.readFile("/meta.json")).inputs).toContainKey("add.wasm"),
+      run: { stdout: "7" },
+    });
+    itBundled(`source-phase/${target}+package that is required too`, {
+      target,
+      files: {
+        "/entry.js": oneImport["/entry.js"].replace("./add.wasm", "pkg") + `require("pkg");`,
+        "/node_modules/pkg/package.json": `{ "main": "index.js", "module": "add.wasm" }`,
+        "/node_modules/pkg/index.js": `module.exports = 1;`,
+        "/node_modules/pkg/add.wasm": add,
+      },
+      outdir: "/out",
+      run: { stdout: "7" },
+    });
+    itBundled(`source-phase/${target}+hashbang`, {
+      target,
+      files: {
+        "/entry.js": `#!/usr/bin/env bun\nimport source add from "./add.wasm"; import { shared } from "./lib.js"; console.log(add === shared);`,
+        "/lib.js": `import source shared from "./add.wasm"; export { shared };`,
+        "/add.wasm": add,
+      },
+      outdir: "/out",
+      run: { stdout: "true" },
+    });
+    itBundled(`source-phase/${target}+one source behind two export stars`, {
+      target,
+      files: {
+        "/entry.js": /* js */ `
+          import { same } from "./all.js";
+          import * as all from "./all.js";
+          console.log(new WebAssembly.Instance(same).exports.run(3, 4), Object.keys(all).join());
+        `,
+        "/all.js": `export * from "./a.js"; export * from "./b.js"; export * from "./c.js";`,
+        "/a.js": `import source same from "./add.wasm"; import source other from "./sub.wasm"; export { same, other };`,
+        "/b.js": `import source same from "./add.wasm"; import source other from "./mul.wasm"; export { same, other };`,
+        "/c.js": `export { same } from "./b.js";`,
+        "/add.wasm": add,
+        "/sub.wasm": sub,
+        "/mul.wasm": mul,
+      },
+      outdir: "/out",
+      run: { stdout: "7 same" },
+    });
+    itBundled(`source-phase/${target}+unused`, {
+      target,
+      files: {
+        "/entry.js": `import { used } from "./lib.js"; console.log(used);`,
+        "/lib.js": `import source add from "./add.wasm"; export const used = 1; export const unused = () => add;`,
+        "/add.wasm": add,
+      },
+      outdir: "/out",
+      onAfterBundle: api => api.expectFile("/out/entry.js").not.toContain(".wasm"),
+      run: { stdout: "1" },
+    });
+    itBundled(`source-phase/${target}+no source`, {
+      target,
+      files: {
+        "/entry.js": `import source a from "./dep.js";\nimport source b from "./add.wasm" with { type: "file" };\nconsole.log(a, b);`,
+        "/dep.js": `export {};`,
+        "/add.wasm": add,
+      },
+      outdir: "/out",
+      bundleErrors: {
+        "/entry.js": ["./dep.js", "./add.wasm"].map(
+          path => `Cannot import the source of "${path}" because it does not load as a WebAssembly file`,
+        ),
+      },
+    });
+  }
+  itBundled("source-phase/bun imports the copy on disk whatever the public path is", {
+    target: "bun",
+    files: { ...oneImport, "/entry.js": oneImport["/entry.js"] + `import url from "./add.wasm"; console.log(url);` },
+    outdir: "/out",
+    outputPaths: ["/out/js/entry.js"],
+    entryNaming: "js/[name].[ext]",
+    assetNaming: "assets/[name].[ext]",
+    publicPath: "https://example.com/",
+    metafile: "/meta.json",
+    onAfterBundle(api) {
+      expect(JSON.parse(api.readFile("/meta.json")).inputs["entry.js"].imports[0]).toEqual({
+        path: "add.wasm",
+        kind: "import-statement",
+        original: "./add.wasm",
+      });
+    },
+    run: { file: "/out/js/entry.js", stdout: "7\nhttps://example.com/assets/add.wasm" },
+  });
+  itBundled("source-phase/browser checks the response", {
+    files: {
+      "/entry.js": /* js */ `
+        globalThis.fetch = async url => {
+          console.log(String(url));
+          return String(url).endsWith("add.wasm")
+            ? new Response(new Uint8Array([${[...add]}]), { headers: { "Content-Type": "application/octet-stream" } })
+            : new Response("", { status: 404 });
+        };
+        console.log((await import.source("./add.wasm")) instanceof WebAssembly.Module);
+        console.log(await import.source("./mul.wasm").catch(String));
+      `,
+      "/add.wasm": add,
+      "/mul.wasm": mul,
+    },
+    outdir: "/out",
+    assetNaming: "[name].[ext]",
+    publicPath: "https://example.com/",
+    run: {
+      stdout: `https://example.com/add.wasm\ntrue\nhttps://example.com/mul.wasm\nTypeError: Failed to fetch WebAssembly module "": 404`,
+    },
+  });
+  itBundled("source-phase/a page serves the file that the server imports too, and no other", {
+    target: "bun",
+    files: {
+      "/server.js": /* js */ `
+        import source add from "./add.wasm";
+        import source mul from "./mul.wasm";
+        import page from "./index.html";
+        console.log([add, mul].map(module => new WebAssembly.Instance(module).exports.run(3, 4)).join());
+        console.log(page.files.filter(file => file.loader === "wasm").map(file => file.input).join());
+      `,
+      "/index.html": `<script type="module" src="./entry.js"></script>`,
+      ...oneImport,
+      "/mul.wasm": mul,
+    },
+    outdir: "/out",
+    run: { stdout: "7,12\nadd.wasm" },
+  });
+  for (const [name, code] of Object.entries({
+    "module.exports": `import source add from "./add.wasm"; module.exports = { add };`,
+    "exports": `import source add from "./add.wasm"; exports.add = add;`,
+    "indirect": `import { add } from "./lib.js"; module.exports = { add };`,
+  })) {
+    itBundled(`source-phase/browser+CommonJS importer+${name}`, {
+      files: {
+        "/entry.js": `import cjs from "./cjs.js"; console.log(cjs);`,
+        "/cjs.js": code,
+        "/lib.js": `import source add from "./add.wasm"; export { add };`,
+        "/add.wasm": add,
+      },
+      outdir: "/out",
+      bundleErrors: {
+        "/cjs.js": ['This file is bundled as CommonJS, so it cannot depend on "import source" in a browser build'],
+      },
+    });
+  }
+  itBundled("source-phase/browser+call that nothing awaits", {
+    files: {
+      "/entry.js": `import.source("./add.wasm").then(module => console.log(String(module)));`,
+      "/add.wasm": add,
+    },
+    outdir: "/out",
+    splitting: true,
+    define: { URL: "1" },
+    metafile: "/meta.json",
+    onAfterBundle(api) {
+      const { inputs, outputs } = JSON.parse(api.readFile("/meta.json"));
+      expect(outputs).toContainKey(inputs["entry.js"].imports[0].path);
+      expect(inputs["wasm-source:add.wasm"].imports).toMatchObject([{ path: "add.wasm" }, { path: "bun:wrap" }]);
+    },
+    run: { stdout: "[object WebAssembly.Module]" },
+  });
+  for (const [name, options] of Object.entries({
+    plain: {},
+    minified: { splitting: true, minifySyntax: true, minifyIdentifiers: true, minifyWhitespace: true },
+  })) {
+    itBundled(`source-phase/browser+not a file of the bundle+${name}`, {
+      ...options,
+      files: {
+        "/entry.js": /* js */ `
+          import source add from "./add.wasm";
+          import url from "./add.wasm";
+          import source sub from "data:application/wasm;base64,${sub.toString("base64")}";
+          import source mul from "https://example.com/mul.wasm";
+          import { load } from "./load.cjs";
+          console.log([add, sub, mul].map(module => new WebAssembly.Instance(module).exports.run(3, 4)).join());
+          console.log(add === (await import.source(url)), mul === (await import.source("https://example.com/mul.wasm")));
+          console.log(await load("https://example.com/late.wasm").catch(error => error.name));
+          console.log(String(await load("https://example.com/late.wasm")));
+          await import.source(url, console.log("options"));
+          try {
+            await import.source("./missing.wasm");
+          } catch (error) {
+            console.log(error.code);
+          }
+        `,
+        "/load.cjs": `module.exports = { load: url => import.source(url) };`,
+        "/add.wasm": add,
+      },
+      runtimeFiles: {
+        "/run.js": /* js */ `
+          const { fetch } = globalThis;
+          let failures = 1;
+          globalThis.fetch = async url => {
+            if (!String(url).startsWith("https:")) return fetch(url);
+            const status = String(url).endsWith("late.wasm") && failures-- > 0 ? 404 : 200;
+            return new Response(Buffer.from("${mul.toString("base64")}", "base64"), { status });
+          };
+          await import("./out/entry.js");
+        `,
+      },
+      outdir: "/out",
+      onAfterBundle: api => api.expectFile("/out/entry.js").not.toMatch(/import[ .]source/),
+      run: { file: "/run.js", stdout: "7,-1,12\ntrue true\nTypeError\n[object WebAssembly.Module]\noptions\nENOENT" },
+    });
+  }
+  itBundled("source-phase/browser+options with side effects", {
+    files: { "/entry.js": `import.source("./add.wasm", options());`, "/add.wasm": add },
+    bundleWarnings: {
+      "/entry.js": ["This import.source() is not bundled because its options may have side effects"],
+    },
+  });
+  const required = { "/entry.js": `require("./lib.js");`, "/lib.js": oneImport["/entry.js"], "/add.wasm": add };
+  itBundled("source-phase/bun+require", { target: "bun", files: required, outdir: "/out", run: { stdout: "7" } });
+  itBundled("source-phase/browser+require", {
+    files: required,
+    outdir: "/out",
+    bundleErrors: {
+      "/entry.js": [
+        'This require call is not allowed because the transitive dependency "wasm-source:add.wasm" contains a top-level await',
+      ],
+    },
   });
 });

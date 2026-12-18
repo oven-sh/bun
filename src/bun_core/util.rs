@@ -703,31 +703,6 @@ impl Fd {
             DecodeWindows::Crt(file_number) => fd::_get_osfhandle(file_number),
         }
     }
-    /// Borrow this `Fd` as a [`std::os::fd::BorrowedFd`] for handing to APIs
-    /// (e.g. `rustix`) that speak the std I/O-safety types.
-    ///
-    /// The returned borrow is tied to `&self`'s lifetime. `Fd` is a plain
-    /// `Copy` integer wrapper, so this does *not* by itself prevent the
-    /// underlying descriptor from being closed elsewhere — it encodes the
-    /// same "caller keeps the fd open for the duration of the call" contract
-    /// every `bun_sys` syscall wrapper already relies on when accepting `Fd`
-    /// by value.
-    #[cfg(unix)]
-    #[inline]
-    pub fn as_borrowed_fd(&self) -> std::os::fd::BorrowedFd<'_> {
-        let raw = self.native();
-        // `BorrowedFd`'s niche is `-1`; constructing one with that value is
-        // immediate UB regardless of later use. `Fd::INVALID` (i32::MIN) and
-        // `Fd::cwd()` (AT_FDCWD, -100) are both ≠ -1, so the only way to hit
-        // this is a caller explicitly wrapping a raw `-1`.
-        assert!(raw != -1, "Fd::as_borrowed_fd on raw fd -1");
-        // SAFETY: `raw != -1` (asserted above, satisfying `BorrowedFd`'s
-        // niche). The "remains open for the borrow's lifetime" invariant is
-        // the `Fd` type's contract — every API taking `Fd` requires the
-        // caller to keep the descriptor open for the call, and the returned
-        // borrow cannot outlive `&self`.
-        unsafe { std::os::fd::BorrowedFd::borrow_raw(raw) }
-    }
     /// The inverse of `from_crt`. Panics on a Windows `HANDLE`; convert it with `make_crt_owned()` first.
     #[cfg(not(windows))]
     #[inline]
@@ -1923,6 +1898,11 @@ impl Ordinal {
         debug_assert!(int >= 0);
         Self(int)
     }
+    /// `None` if `int` is negative.
+    #[inline]
+    pub const fn try_from_zero_based(int: core::ffi::c_int) -> Option<Self> {
+        if int >= 0 { Some(Self(int)) } else { None }
+    }
     /// `None` if `int` is zero or negative.
     #[inline]
     pub const fn try_from_one_based(int: core::ffi::c_int) -> Option<Self> {
@@ -2171,13 +2151,14 @@ pub fn poll_once(fds: &mut [libc::pollfd], timeout_ms: core::ffi::c_int) -> core
     unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout_ms) }
 }
 
-/// Non-blocking poll for readability. POSIX-only.
+/// `label` names `event` in the debug log.
 #[cfg(not(windows))]
-pub fn is_readable(fd: Fd) -> Pollable {
+#[inline(always)]
+fn poll_without_blocking(fd: Fd, event: core::ffi::c_short, label: &str) -> Pollable {
     debug_assert!(fd.is_valid());
     let mut polls = [libc::pollfd {
         fd: fd.native(),
-        events: libc::POLLIN | libc::POLLERR | libc::POLLHUP,
+        events: event | libc::POLLERR | libc::POLLHUP,
         revents: 0,
     }];
     let n = poll_once(&mut polls, 0);
@@ -2191,8 +2172,9 @@ pub fn is_readable(fd: Fd) -> Pollable {
     };
     crate::scoped_log!(
         SYS,
-        "poll({}, .readable): {} ({}{})",
+        "poll({}, .{}): {} ({}{})",
         fd,
+        label,
         result,
         rc.tag_name(),
         if polls[0].revents & libc::POLLERR != 0 {
@@ -2202,6 +2184,12 @@ pub fn is_readable(fd: Fd) -> Pollable {
         },
     );
     rc
+}
+
+/// Non-blocking poll for readability. POSIX-only.
+#[cfg(not(windows))]
+pub fn is_readable(fd: Fd) -> Pollable {
+    poll_without_blocking(fd, libc::POLLIN, "readable")
 }
 #[cfg(windows)]
 pub fn is_readable(_fd: Fd) -> Pollable {
@@ -2212,34 +2200,7 @@ pub fn is_readable(_fd: Fd) -> Pollable {
 /// Non-blocking `poll(fd, POLLOUT)`; reports writability.
 #[cfg(not(windows))]
 pub fn is_writable(fd: Fd) -> Pollable {
-    debug_assert!(fd.is_valid());
-    let mut polls = [libc::pollfd {
-        fd: fd.native(),
-        events: libc::POLLOUT | libc::POLLERR | libc::POLLHUP,
-        revents: 0,
-    }];
-    let n = poll_once(&mut polls, 0);
-    let result = n > 0;
-    let rc = if result && (polls[0].revents & (libc::POLLHUP | libc::POLLERR)) != 0 {
-        Pollable::Hup
-    } else if result {
-        Pollable::Ready
-    } else {
-        Pollable::NotReady
-    };
-    crate::scoped_log!(
-        SYS,
-        "poll({}, .writable): {} ({}{})",
-        fd,
-        result,
-        rc.tag_name(),
-        if polls[0].revents & libc::POLLERR != 0 {
-            " ERR "
-        } else {
-            ""
-        },
-    );
-    rc
+    poll_without_blocking(fd, libc::POLLOUT, "writable")
 }
 
 // ── os_entropy ────────────────────────────────────────────────────────────
@@ -4702,9 +4663,10 @@ impl core::fmt::Display for f16 {
 // callsites (audited r5) are bundler/parser hot paths where Linux ftrace is
 // the profiling target. Windows/other platforms are no-ops.
 pub mod perf {
+    use crate::{AtomicTriState, TriState};
     #[cfg(any(target_os = "linux", target_os = "android"))]
     use core::sync::atomic::AtomicBool;
-    use core::sync::atomic::{AtomicU8, Ordering};
+    use core::sync::atomic::Ordering;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     use std::sync::Once;
 
@@ -4739,10 +4701,7 @@ pub mod perf {
     // on every `trace()` call across the bundler/parser hot paths). The flag
     // is write-once-at-init so Relaxed is sufficient; a benign init race just
     // re-runs the env probe.
-    const UNSET: u8 = 0;
-    const DISABLED: u8 = 1;
-    const ENABLED: u8 = 2;
-    static IS_ENABLED: AtomicU8 = AtomicU8::new(UNSET);
+    static IS_ENABLED: AtomicTriState = AtomicTriState::unknown();
 
     #[cold]
     fn is_enabled_init() -> bool {
@@ -4758,16 +4717,19 @@ pub mod perf {
         // only need Linux ftrace. T0 therefore reports disabled on macOS.
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let on = false;
-        IS_ENABLED.store(if on { ENABLED } else { DISABLED }, Ordering::Relaxed);
+        IS_ENABLED.store(
+            if on { TriState::Yes } else { TriState::No },
+            Ordering::Relaxed,
+        );
         on
     }
 
     #[inline]
     pub(crate) fn is_enabled() -> bool {
         match IS_ENABLED.load(Ordering::Relaxed) {
-            DISABLED => false,
-            ENABLED => true,
-            _ => is_enabled_init(),
+            TriState::No => false,
+            TriState::Yes => true,
+            TriState::Unknown => is_enabled_init(),
         }
     }
 

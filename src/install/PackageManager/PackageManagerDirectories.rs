@@ -181,7 +181,7 @@ fn get_temporary_directory_run(
     let cache_directory = &cache.handle;
     // The chosen tempdir must be on the same filesystem as the cache directory
     // This makes renameat() work
-    let temp_dir_name = FileSystem::get_default_temp_dir();
+    let temp_dir_name = FileSystem::staging_dir().unwrap_or(b"");
 
     let mut path = Path::resolve_as_os(FileSystem::get().top_level_dir(), temp_dir_name);
 
@@ -394,11 +394,11 @@ impl CacheEntryKind {
         if kind != sys::EntryKind::Directory || matches!(name.first(), None | Some(b'.')) {
             return CacheEntryKind::Other;
         }
-        if name[0] == b'@' {
+        if let [b'@', rest @ ..] = name {
             if in_scope || name.starts_with(b"@t@") {
                 return CacheEntryKind::Other;
             }
-            return if bun_core::strings::contains_char(&name[1..], b'@') {
+            return if bun_core::strings::contains_char(rest, b'@') {
                 CacheEntryKind::Package
             } else {
                 CacheEntryKind::Scope
@@ -824,9 +824,7 @@ impl PackageManager {
         self.lockfile
             .packages
             .items_resolution()
-            .iter()
-            .position(|locked| locked.eql(resolution, buf, buf))
-            .map(|id| id as PackageID)
+            .find_id(|locked| locked.eql(resolution, buf, buf))
     }
 }
 
@@ -958,7 +956,7 @@ pub(crate) fn path_for_resolution(
     // const folder_name = this.cachedNPMPackageFolderName(name, version);
     match resolution.kind() {
         ResolutionKind::Npm(&npm) => {
-            let package_name_ = this.lockfile.packages.items_name()[package_id as usize];
+            let package_name_ = this.lockfile.packages.items_name()[package_id];
             // borrowck — `path_for_cached_npm_path` reborrows `this`
             // mutably (for `get_cache_directory`), so the `&this.lockfile`
             // borrow can't be held across it. Copy the name out first.
@@ -972,7 +970,7 @@ pub(crate) fn path_for_resolution(
             path_for_cached_folder(this, folder_name, resolution.tag)
         }
         ResolutionKind::LocalTarball(_) | ResolutionKind::RemoteTarball(_) => {
-            let integrity = this.lockfile.packages.items_meta()[package_id as usize].integrity;
+            let integrity = this.lockfile.packages.items_meta()[package_id].integrity;
             let mut name_buf = bun_paths::path_buffer_pool::get();
             let folder_name =
                 cached_tarball_folder_name(this, &mut name_buf, &integrity, resolution, None);
@@ -1281,7 +1279,7 @@ pub fn update_lockfile_if_needed(
 ) {
     if let LoadResult::Ok(ok) = load_result {
         if ok.serializer_result.packages_need_update {
-            for meta in manager.lockfile.packages.items_meta_mut() {
+            for meta in manager.lockfile.packages.items_meta_mut().iter_mut() {
                 // these are possibly updated later, but need to make sure non are zero
                 meta.set_has_install_script(false);
             }

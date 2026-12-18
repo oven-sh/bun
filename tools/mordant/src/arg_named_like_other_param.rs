@@ -53,9 +53,9 @@ fn arg_name(mut e: &Expr<'_>) -> Option<Symbol> {
             | ExprKind::DropTemps(inner) => e = inner,
             ExprKind::Field(_, ident) => return Some(ident.name),
             ExprKind::Path(QPath::Resolved(None, p))
-                if p.segments.len() == 1 && matches!(p.res, Res::Local(_)) =>
+                if let ([segment], Res::Local(_)) = (p.segments, p.res) =>
             {
-                return Some(p.segments[0].ident.name);
+                return Some(segment.ident.name);
             }
             _ => return None,
         }

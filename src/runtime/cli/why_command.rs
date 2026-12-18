@@ -2,7 +2,7 @@ use core::cmp::Ordering;
 
 use bstr::BStr;
 
-use bun_collections::HashMap;
+use bun_collections::{HashMap, IdVec};
 use bun_core::fmt::{PathSep, escape_control_chars, for_terminal};
 use bun_core::strings;
 use bun_core::{Global, Output};
@@ -10,8 +10,8 @@ use bun_install::dependency::Behavior;
 use bun_install::lockfile::Lockfile;
 use bun_install::lockfile::package::PackageColumns as _;
 use bun_install::{
-    CommandLineArguments, Dependency, DependencyExt as _, DependencyID, PackageID, PackageManager,
-    ResolutionKind, ResolutionTag, Subcommand, package_manager,
+    CommandLineArguments, Dependency, DependencyExt as _, DependencyID, OptionalPackageID,
+    PackageID, PackageManager, ResolutionKind, ResolutionTag, Subcommand, package_manager,
 };
 use bun_install_types::NodeLinker::NodeLinker;
 use bun_semver as semver;
@@ -147,8 +147,7 @@ impl<'a> GlobPattern<'a> {
             return NamePattern::Exact(pattern);
         };
 
-        if pattern.len() >= 3 && pattern[0] == b'*' && pattern[pattern.len() - 1] == b'*' {
-            let substring = &pattern[1..pattern.len() - 1];
+        if let [b'*', substring @ .., b'*'] = pattern {
             if !substring.is_empty() && !strings::contains_char(substring, b'*') {
                 return NamePattern::Contains(substring);
             }
@@ -251,12 +250,12 @@ Explain why a package is installed
         pm: &mut PackageManager,
         positionals: &[&[u8]],
     ) -> Result<(), crate::Error> {
-        if positionals.len() < 2 {
+        let Some(package_pattern) = positionals.get(1) else {
             Self::print_usage();
             Global::exit(1);
-        }
+        };
 
-        Self::exec_with_manager(pm, positionals[1], pm.options.top_only)
+        Self::exec_with_manager(pm, package_pattern, pm.options.top_only)
     }
 
     fn exec_with_manager(
@@ -292,14 +291,14 @@ Explain why a package is installed
 
         // A peer dependency leads to the copy that each placement of its owner resolves, regardless
         // of which one the resolver bound it to.
-        let mut peer_targets: HashMap<DependencyID, Vec<PackageID>> = HashMap::default();
+        let mut peer_targets: HashMap<DependencyID, Vec<OptionalPackageID>> = HashMap::default();
         let served_peers = if linker == NodeLinker::Isolated {
             bun_install::isolated_install::served_peers(&*pm, lockfile)?
         } else {
             bun_install::lockfile::tree::served_peers(lockfile)
         };
         for (dep_id, pkg_id) in served_peers {
-            peer_targets.entry(dep_id).or_default().push(pkg_id);
+            peer_targets.entry(dep_id).or_default().push(pkg_id.into());
         }
 
         let glob = GlobPattern::init(package_pattern);
@@ -309,9 +308,9 @@ Explain why a package is installed
         let pkg_resolution = packages.items_resolution();
 
         // The pattern also selects a package through the name of a dependency that leads to it, so an alias finds the package behind it.
-        let mut pkg_matched_by_dep_name = vec![false; packages.len()];
+        let mut pkg_matched_by_dep_name = IdVec::from_elem(false, packages.len());
 
-        for pkg_idx in 0..packages.len() {
+        for pkg_idx in pkg_names.ids() {
             let pkg_name = pkg_names[pkg_idx].slice(string_bytes);
 
             let dependent_name =
@@ -325,8 +324,8 @@ Explain why a package is installed
             let resolutions = pkg_res_slices[pkg_idx].get(resolutions_items);
 
             for (dep_idx, dependency) in dependencies.iter().enumerate() {
-                let dep_id = pkg_dep_slices[pkg_idx].begin() + dep_idx as DependencyID;
-                let targets: &[PackageID] = match peer_targets.get(&dep_id) {
+                let dep_id = pkg_dep_slices[pkg_idx].at(dep_idx);
+                let targets: &[OptionalPackageID] = match peer_targets.get(&dep_id) {
                     Some(served) => served,
                     None => core::slice::from_ref(&resolutions[dep_idx]),
                 };
@@ -358,13 +357,13 @@ Explain why a package is installed
                     || dep_pkg_version.is_empty();
 
                 for &target_id in targets {
-                    if target_id as usize >= packages.len() {
+                    let Some(target_id) = target_id.within(pkg_names) else {
                         continue;
-                    }
+                    };
 
-                    pkg_matched_by_dep_name[target_id as usize] |= glob.matches_name(dep_name);
+                    pkg_matched_by_dep_name[target_id] |= glob.matches_name(dep_name);
 
-                    let target_name = pkg_names[target_id as usize].slice(string_bytes);
+                    let target_name = pkg_names[target_id].slice(string_bytes);
                     all_dependents
                         .entry(target_id)
                         .or_default()
@@ -374,14 +373,14 @@ Explain why a package is installed
                             alias: (dep_name != target_name).then(|| Box::<[u8]>::from(dep_name)),
                             spec: Box::<[u8]>::from(spec),
                             dep_type,
-                            pkg_id: PackageID::try_from(pkg_idx).expect("int cast"),
+                            pkg_id: pkg_idx,
                             workspace,
                         });
                 }
             }
         }
 
-        for pkg_idx in 0..packages.len() {
+        for pkg_idx in pkg_names.ids() {
             let pkg_name = pkg_names[pkg_idx].slice(string_bytes);
 
             if pkg_name.is_empty()
@@ -413,7 +412,7 @@ Explain why a package is installed
 
             target_versions.push(VersionInfo {
                 version,
-                pkg_id: PackageID::try_from(pkg_idx).expect("int cast"),
+                pkg_id: pkg_idx,
             });
         }
 
@@ -426,7 +425,7 @@ Explain why a package is installed
         }
 
         for target_version in &target_versions {
-            let target_name = pkg_names[target_version.pkg_id as usize].slice(string_bytes);
+            let target_name = pkg_names[target_version.pkg_id].slice(string_bytes);
             bun_core::prettyln!(
                 "<b>{}@{}<r>",
                 escape_control_chars(target_name),

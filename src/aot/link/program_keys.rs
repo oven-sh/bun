@@ -320,6 +320,7 @@ impl OrderedKey for ProgramFunctionKey {
                 getter,
             } => return join_rank(self.project, 15, [file.0, helper.0, getter.0]),
             FunctionKey::PrototypeMaker(it) => (16, it.file, it.id.0),
+            FunctionKey::ExportSetter { file, call } => (17, file, call.0),
         };
         join_rank(self.project, variant, [file.0, second, 0])
     }
@@ -357,6 +358,9 @@ impl OrderedKey for ProgramLayoutKey {
             LayoutKey::Container(it) => (0x600, [it.file.0, it.id.0, 0]),
             LayoutKey::Environment { file, environment } => (0x700, [file.0, environment, 0]),
             LayoutKey::ModuleInstance(file) => (0x800, [file.0, 0, 0]),
+            LayoutKey::MorePrivateNames { class, first } => {
+                (0x900, [class.file.0, class.class.0, first.0])
+            }
         };
         join_rank(self.project, variant, words)
     }

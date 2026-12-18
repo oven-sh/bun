@@ -13,6 +13,7 @@ mod state;
 use crate::{Diagnostic, Report, Request, global, host, sort_and_deduplicate_with};
 use affected::{Need, affected_files, needs};
 use ahead::declarations_to_infer;
+use bun_core::strings::contains_char;
 use bun_paths::Path;
 use bun_sema::check::Encounter;
 use bun_sema::config::Project;
@@ -24,7 +25,7 @@ use bun_sema::resolve::{
     parent_directory, typescript_path,
 };
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
-use bun_sys::{Fd, O};
+use bun_sys::{E, Fd, O, Tag};
 pub(crate) use inputs::Stamps;
 use inputs::{IncrementalHost, NO_STAMP, Queries, QueryKind, View};
 use moved::moved_files;
@@ -194,9 +195,11 @@ fn path_of_state(project: &Project, context: &Context<'_>) -> Option<Vec<u8>> {
 
 pub(crate) fn check(context: &Context<'_>, project: Project) -> Report {
     let Context { host, request, .. } = *context;
-    // What a content mapper returns can depend on anything.
-    let path =
-        path_of_state(&project, context).filter(|_| host.content_mapper_processes().is_none());
+    // What a content mapper returns can depend on anything. Its `package.json`, which decides what imports resolve to
+    // even if it doesn't run, isn't in a `Fingerprint`.
+    let has_mappers = host.content_mapper_processes().is_some()
+        || (project.options.all_content_mapper_extensions().next()).is_some();
+    let path = path_of_state(&project, context).filter(|_| !has_mappers);
     let report = path.and_then(|path| {
         let (own, options) = (Fingerprint::of(&project), &project.options);
         let all = || std::iter::once(&own).chain(context.references);
@@ -704,11 +707,19 @@ impl Check<'_> {
         Some(report)
     }
 
+    /// `path`, for a system call. A file's name ends at a NUL, and on Windows at the `:` that names one of its streams.
+    fn native_path(&self) -> bun_sys::Maybe<&[u8]> {
+        let path = host::to_native(&self.path);
+        if contains_char(path, 0) || cfg!(windows) && contains_char(basename(path), b':') {
+            return Err(bun_sys::Error::from_code(E::EINVAL, Tag::open));
+        }
+        Ok(path)
+    }
+
     /// Most of the time goes into page faults, which threads take in parallel.
     fn read(&self) -> Option<Vec<u8>> {
         const PIECE: usize = 1 << 20;
-        let file =
-            bun_sys::File::openat(Fd::cwd(), host::to_native(&self.path), O::RDONLY, 0).ok()?;
+        let file = bun_sys::File::openat(Fd::cwd(), self.native_path().ok()?, O::RDONLY, 0).ok()?;
         let mut bytes = vec![0; u32::try_from(file.get_end_pos().ok()?).ok()? as usize];
         let pieces: Vec<_> = bytes
             .chunks_mut(PIECE)
@@ -725,18 +736,15 @@ impl Check<'_> {
 
     /// `None`: it takes `save`.
     fn append(&self, state: &State, is_replaced: &[bool]) -> Option<()> {
-        let (block, path) = (
-            state.encode_update(is_replaced)?,
-            host::to_native(&self.path),
-        );
+        let (block, path) = (state.encode_update(is_replaced)?, self.native_path().ok()?);
         let file = bun_sys::File::openat(Fd::cwd(), path, O::WRONLY | O::APPEND | O::NOFOLLOW, 0);
         file.ok()?.write_all(&block).ok()
     }
 
     /// A run that reads it at the same time gets the old file or the new one.
     fn save(&self, state: &State) -> bun_sys::Maybe<()> {
-        let path = Path::from(host::to_native(&self.path));
-        let mut temporary = Path::from(host::to_native(&self.path));
+        let path = Path::from(self.native_path()?);
+        let mut temporary = Path::from(path.as_bytes());
         write!(temporary, ".{:x}.tmp", bun_core::fast_random());
         let create = || bun_sys::Tmpfile::create(Fd::cwd(), &*temporary);
         let file = create().or_else(|_| {

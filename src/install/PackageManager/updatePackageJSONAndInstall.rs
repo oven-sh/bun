@@ -187,9 +187,9 @@ fn update_package_json_and_install_with_manager_with_updates(
                 .iter()
                 .map(|&id| {
                     super::UpdateTargetWorkspace::from(super::Importer::new(
-                        resolutions[id as usize].tag,
-                        name_hashes[id as usize],
-                        names[id as usize].slice(sbuf),
+                        resolutions[id].tag,
+                        name_hashes[id],
+                        names[id].slice(sbuf),
                     ))
                 })
                 .collect(),
@@ -197,8 +197,7 @@ fn update_package_json_and_install_with_manager_with_updates(
         if !filter_patterns.is_empty() {
             manager.filtered_link_targets = Some(workspace_selection::LinkTargets::from_importers(
                 selected.iter().map(|&id| {
-                    (resolutions[id as usize].tag != crate::resolution::Tag::Root)
-                        .then(|| name_hashes[id as usize])
+                    (resolutions[id].tag != crate::resolution::Tag::Root).then(|| name_hashes[id])
                 }),
             ));
         }
@@ -444,7 +443,7 @@ pub(super) fn remove_leftover_node_modules(manager: &mut PackageManager) {
             None => {
                 let hash = bun_semver::semver_string::Builder::string_hash(request.name);
                 !(buffers.dependencies.iter().zip(buffers.resolutions.iter()))
-                    .any(|(dep, &id)| dep.name_hash == hash && id != crate::invalid_package_id)
+                    .any(|(dep, id)| dep.name_hash == hash && id.is_some())
             }
         };
         if !left {

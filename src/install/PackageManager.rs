@@ -11,7 +11,7 @@ use crate::bun_progress::{NodeId as ProgressNodeId, Progress};
 use crate::bun_schema::api as Api;
 use bun_collections::linear_fifo::{DynamicBuffer, StaticBuffer};
 use bun_collections::{
-    ArrayHashMap, HashMap, HiveArrayFallback, LinearFifo, StringArrayHashMap, index_sort,
+    ArrayHashMap, HashMap, HiveArrayFallback, IdSet, LinearFifo, StringArrayHashMap, index_sort,
 };
 use bun_core::{Global, Output};
 use bun_core::{SensitiveCString, ZBox};
@@ -206,8 +206,8 @@ use crate::resolvers::folder_resolver::{
 };
 use bun_install::lockfile::{self, Lockfile};
 use bun_install::{
-    DependencyID, NetworkTask, PackageID, PackageManifestMap, PackageNameAndVersionHash,
-    PackageNameHash, PatchTask, TaskCallbackContext, initialize_store,
+    DependencyID, NetworkTask, OptionalPackageID, PackageID, PackageManifestMap,
+    PackageNameAndVersionHash, PackageNameHash, PatchTask, TaskCallbackContext, initialize_store,
 };
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -647,7 +647,7 @@ pub struct PackageManager {
     pub update_target_workspaces: Option<Box<[UpdateTargetWorkspace]>>,
 
     // `bun update <name>`: packages reachable from the workspaces in scope, see update_scope::plan_named.
-    pub(crate) named_update_reachable: Option<bun_collections::DynamicBitSet>,
+    pub(crate) named_update_reachable: Option<IdSet<PackageID>>,
 
     // bun update: patched packages a move was held back for; drained by update_transitive::print_kept_patched.
     pub(crate) kept_patched: Vec<PackageID>,
@@ -697,7 +697,7 @@ pub struct PackageManager {
 
 #[derive(Default)]
 pub struct RootPackageId {
-    pub(crate) id: Option<PackageID>,
+    pub(crate) id: OptionalPackageID,
 }
 
 impl RootPackageId {
@@ -706,11 +706,11 @@ impl RootPackageId {
         lockfile: &Lockfile,
         workspace_name_hash: Option<PackageNameHash>,
     ) -> PackageID {
-        if let Some(id) = self.id {
+        if let Some(id) = self.id.get() {
             return id;
         }
         let id = lockfile.get_workspace_package_id(workspace_name_hash);
-        self.id = Some(id);
+        self.id = id.into();
         id
     }
 }
@@ -795,7 +795,7 @@ pub struct WorkspaceFilter {
 
 impl WorkspaceFilter {
     pub(crate) fn from_ids(mut ids: Vec<PackageID>) -> WorkspaceFilter {
-        index_sort::sort_indices_unstable(&mut ids, &mut |a, b| a.cmp(&b));
+        index_sort::sort_ids_unstable(&mut ids, |a, b| a.cmp(&b));
         ids.dedup();
         WorkspaceFilter {
             workspace_ids: ids.into_boxed_slice(),
@@ -1003,7 +1003,7 @@ mod holder {
 
 impl PackageManager {
     pub(crate) fn clear_cached_items_depending_on_lockfile_buffer(&mut self) {
-        self.root_package_id.id = None;
+        self.root_package_id = RootPackageId::default();
     }
 
     pub fn load_lockfile_from_cwd<const ATTEMPT_OTHER: bool>(&mut self) -> lockfile::LoadResult {
@@ -2450,7 +2450,7 @@ pub fn init(
             FolderResolutionKey::new(FolderResolutionKind::Folder, &normalized),
             FolderResolutionEntry {
                 abs_path: normalized.as_bytes().into(),
-                resolution: FolderResolution::PackageId(0),
+                resolution: FolderResolution::PackageId(PackageID::ROOT),
             },
         );
     }
@@ -2776,10 +2776,10 @@ fn init_with_runtime_once(
                 use crate::resolution::Tag;
                 if matches!(row.version.tag(), Declared::Npm | Declared::DistTag)
                     && resolved_as
-                        .get(*package_id as usize)
+                        .get(*package_id)
                         .is_some_and(|it| !matches!(it.tag, Tag::Npm | Tag::Workspace | Tag::Root))
                 {
-                    *package_id = bun_install::INVALID_PACKAGE_ID;
+                    *package_id = bun_install::OptionalPackageID::NONE;
                 }
             }
             return Ok(());

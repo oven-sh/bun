@@ -1,0 +1,63 @@
+warning: `PaintOptions.primer` is set, and only copies and derived impls depend on it
+  --> $DIR/never_read.rs:7:5
+   |
+LL |     primer: bool,
+   |     ^^^^^^
+   |
+note: set here
+  --> $DIR/never_read.rs:33:5
+   |
+LL |     it.primer = n > 1;
+   |     ^^^^^^^^^^^^^^^^^
+   = help: act on the value where it was meant to count, or delete what computes it
+   = note: `#[warn(never_read)]` on by default
+
+warning: `PaintOptions.drying` is set, and only copies and derived impls depend on it
+  --> $DIR/never_read.rs:9:5
+   |
+LL |     drying: u32,
+   |     ^^^^^^
+   |
+note: set here
+  --> $DIR/never_read.rs:34:5
+   |
+LL |     it.drying = n;
+   |     ^^^^^^^^^^^^^
+   = help: act on the value where it was meant to count, or delete what computes it
+
+warning: `Outcome::Failed.1` is set, and only copies and derived impls depend on it
+  --> $DIR/never_read.rs:70:17
+   |
+LL |     Failed(u32, ReadError),
+   |                 ^^^^^^^^^
+   |
+note: set here
+  --> $DIR/never_read.rs:162:13
+   |
+LL |     outcome(Outcome::Failed(1, ReadError(paint(1) as i32)));
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: act on the value where it was meant to count, or delete what computes it
+
+warning: `Record.height` is decoded, and only encoders and derived impls read it
+  --> $DIR/never_read.rs:128:5
+   |
+LL |     height: u32,
+   |     ^^^^^^
+   |
+note: set here
+  --> $DIR/never_read.rs:132:14
+   |
+LL |     let it = Record { width: wire.take()?, height: wire.take()? };
+   |              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: act on the value where it was meant to count, or delete what computes it
+
+warning: `lost` is new memory that nothing reads or hands on
+  --> $DIR/never_read.rs:147:9
+   |
+LL |     let lost = arena.alloc(text.len());
+   |         ^^^^
+   |
+   = help: act on the value where it was meant to count, or delete what computes it
+
+warning: 5 warnings emitted
+

@@ -64,9 +64,19 @@ pub(super) fn member_field_position(
     if hir[member].flags.contains(Flags::STATIC) {
         return static_field_position(file, class, member);
     }
-    let layout = file.own_class_layout(class);
+    let layout = match hir.runtime_member_key(member) {
+        PropKey::Private(_) => file.layout_of_private_storage(class, member),
+        PropKey::Name(_) | PropKey::Computed(_) | PropKey::None => file.own_class_layout(class),
+    };
     let field = match is_auto_accessor(hir, member) {
-        true => layouts::own_fields(file, layout).find_accessor_storage(member),
+        true => {
+            let layout = file.layout_of_private_storage(class, member);
+            let field = layouts::own_fields(file, layout).find_accessor_storage(member);
+            return match field {
+                Some(field) => file.field_position(layout, field),
+                None => file.member_annotation_position(member),
+            };
+        }
         false => file.find_named_field(layout, member),
     };
     match field {
@@ -235,10 +245,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 );
             }
             ClassElement::AccessorStorage { member, value } => {
-                let function_name = match self.file.bound.private_name_of_member(member) {
-                    Some(name) => Some(self.name_under_private_name(class, name)),
-                    None => self.find_name_of_decorated_value(member),
-                };
+                let function_name = self.find_name_under_field(class, member);
                 let value = self.lower_field_value(class, member, value, function_name, this);
                 self.set_position(self.file.hir[member].name_pos);
                 let stored = self.file.resolve_accessor_storage(member);
@@ -289,10 +296,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         class: ClassId,
         member: MemberId,
     ) -> ValueId {
-        let function_name = match self.find_field_target(class, member) {
-            FieldTarget::Property(name) => self.name_under_member(member, name),
-            FieldTarget::Private(name) => self.name_under_private_name(class, name),
-        };
+        let function_name = self.name_under_field(class, member);
         let initial = self.lower_field_initializer_expression(member, Some(function_name));
         self.convert_initial_value(class, member, initial)
     }
@@ -331,6 +335,18 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 let source = self.file.hir[member].init.some();
                 self.emit_name_set(this, name, value, source);
             }
+        }
+    }
+
+    fn find_name_under_field(&mut self, class: ClassId, member: MemberId) -> Option<GivenName> {
+        self.file.hir[member].init.some()?;
+        Some(self.name_under_field(class, member))
+    }
+
+    fn name_under_field(&mut self, class: ClassId, member: MemberId) -> GivenName {
+        match self.find_field_target(class, member) {
+            FieldTarget::Property(name) => self.name_under_member(member, name),
+            FieldTarget::Private(name) => self.name_under_private_name(class, name),
         }
     }
 
@@ -400,10 +416,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             }
             FieldValue::Decorated { initializers } => {
                 let undecorated = match source {
-                    Some(_) => {
-                        let name = self.find_name_of_decorated_value(member);
-                        self.lower_field_initializer_expression(member, name)
-                    }
+                    Some(_) => self.lower_field_initializer_expression(member, function_name),
                     None => self.builder.undefined(),
                 };
                 self.emit_listed_value_initializer_run(class, initializers, this, undecorated)

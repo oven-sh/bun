@@ -1,0 +1,107 @@
+warning: this file takes 2176 bytes of the executable, and about 157 compressed
+  --> $DIR/compressible_embed.rs:4:29
+   |
+LL |     pub static TEXT: &str = include_str!("auxiliary/prose.txt");
+   |                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: compress at b$DIRld time, and inflate on first use
+   = note: `#[warn(compressible_embed)]` on by default
+
+warning: this file takes 2176 bytes of the executable, and about 157 compressed
+  --> $DIR/compressible_embed.rs:9:9
+   |
+LL |         include_bytes!("auxiliary/prose.txt")
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: compress at b$DIRld time, and inflate on first use
+
+warning: the 2 files that this module embeds take 1544 bytes of the executable, and about 221 compressed
+  --> $DIR/compressible_embed.rs:15:9
+   |
+LL |         include_bytes!("auxiliary/prose2.txt"),
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: compress at b$DIRld time, and inflate on first use
+
+warning: the 2 files that this module embeds take 1544 bytes of the executable, and about 221 compressed
+  --> $DIR/compressible_embed.rs:16:9
+   |
+LL |         include_bytes!("auxiliary/prose3.txt"),
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: compress at b$DIRld time, and inflate on first use
+
+warning: this file takes 2176 bytes of the executable, and about 157 compressed
+  --> $DIR/compressible_embed.rs:26:29
+   |
+LL |     pub static TEXT: &str = asset!("prose.txt");
+   |                             ^^^^^^^^^^^^^^^^^^^
+   |
+   = help: compress at b$DIRld time, and inflate on first use
+
+warning: the 2 files that this module embeds take 1544 bytes of the executable, and about 221 compressed
+  --> $DIR/compressible_embed.rs:92:26
+   |
+LL |     pub static B: &str = include_str!("auxiliary/prose2.txt");
+   |                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: compress at b$DIRld time, and inflate on first use
+
+warning: the 2 files that this module embeds take 1544 bytes of the executable, and about 221 compressed
+  --> $DIR/compressible_embed.rs:93:26
+   |
+LL |     pub static C: &str = include_str!("auxiliary/prose3.txt");
+   |                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: compress at b$DIRld time, and inflate on first use
+
+warning: this file takes 2176 bytes of the executable, and about 157 compressed
+  --> $DIR/compressible_embed.rs:97:24
+   |
+LL |     const TEXT: &str = include_str!("auxiliary/prose.txt");
+   |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: compress at b$DIRld time, and inflate on first use
+
+warning: this file takes 2176 bytes of the executable, and about 157 compressed
+  --> $DIR/compressible_embed.rs:105:24
+   |
+LL |     const TEXT: &str = include_str!("auxiliary/prose.txt");
+   |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: compress at b$DIRld time, and inflate on first use
+
+warning: this file takes 2176 bytes of the executable, and about 157 compressed
+  --> $DIR/compressible_embed.rs:114:36
+   |
+LL |         const TEXT: &'static str = include_str!("auxiliary/prose.txt");
+   |                                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: compress at b$DIRld time, and inflate on first use
+
+warning: this file takes 2176 bytes of the executable, and about 157 compressed
+  --> $DIR/compressible_embed.rs:126:36
+   |
+LL |         const TEXT: &'static str = include_str!("auxiliary/prose.txt");
+   |                                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: compress at b$DIRld time, and inflate on first use
+
+warning: the 2 files that this module embeds take 2940 bytes of the executable, and about 274 compressed
+  --> $DIR/compressible_embed.rs:144:26
+   |
+LL |     pub static A: &str = include_str!("auxiliary/prose.txt");
+   |                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: compress at b$DIRld time, and inflate on first use
+
+warning: the 2 files that this module embeds take 2940 bytes of the executable, and about 274 compressed
+  --> $DIR/compressible_embed.rs:145:26
+   |
+LL |     pub static B: &str = include_str!("auxiliary/prose2.txt");
+   |                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: compress at b$DIRld time, and inflate on first use
+
+warning: 13 warnings emitted
+

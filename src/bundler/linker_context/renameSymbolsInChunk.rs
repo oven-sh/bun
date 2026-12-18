@@ -12,6 +12,7 @@ use crate::bun_renamer::{
     ChunkRenamer, MinifyRenamer, NestedRenamer, NumberRenamer, ScopeUses, StableSymbolCount,
 };
 use crate::chunk::{ChunkOutput, Content};
+use crate::options::Format;
 use crate::{Chunk, LinkerContext, StableRef, ThreadPool, WrapKind};
 
 /// TODO: investigate if we need to parallelize this function
@@ -22,7 +23,7 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
     c: &LinkerContext<'_, 'a>,
     chunk: &Chunk,
     output: &mut ChunkOutput,
-) -> Result<ChunkRenamer<'a>, crate::Error> {
+) -> ChunkRenamer<'a> {
     let _trace = bun_core::perf::trace("Bundler.renameSymbolsInChunk");
 
     let Content::Javascript(js) = &chunk.content else {
@@ -58,7 +59,8 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
         &[]
     };
 
-    let mut reserved_names = renamer::compute_initial_reserved_names(c.options.output_format);
+    let mut reserved_names =
+        renamer::compute_initial_reserved_names(c.options.output_format, c.options.keep_names);
     // Under the dev server each module reserves its own names (`run_nested_rename_task`).
     if c.dev_server.is_none() {
         for &source_index in files_in_order {
@@ -202,7 +204,13 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
             );
         }
         top_level_symbols_all.extend_from_slice(&top_level_symbols);
-        minify_renamer.allocate_top_level_symbol_slots(symbols, &top_level_symbols_all)?;
+        minify_renamer.allocate_top_level_symbol_slots(symbols, &top_level_symbols_all);
+        if c.options.keep_names && c.options.output_format != Format::InternalBakeDev {
+            let mut files = (files_in_order.iter())
+                .filter(|&&index| index != bun_ast::Index::RUNTIME.get())
+                .map(|&index| &all_module_scopes[index as usize]);
+            minify_renamer.keep_names(symbols, &mut files);
+        }
 
         minify_renamer.name_minifier = Some(freq.compile());
         // With code splitting, names are assigned (`MinifyRenamer::finish`)
@@ -211,7 +219,7 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
         if !c.graph.code_splitting {
             minify_renamer.finish();
         }
-        return Ok(ChunkRenamer::Minify(minify_renamer));
+        return ChunkRenamer::Minify(minify_renamer);
     }
 
     let mut r = NumberRenamer::init(symbols, &reserved_names, files_in_order, c.renamer_rows);
@@ -364,7 +372,7 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
     }
 
     output.nested_scopes_to_rename = nested_scopes;
-    Ok(ChunkRenamer::Number(r))
+    ChunkRenamer::Number(r)
 }
 
 bun_core::declare_scope!(ChunkRenamer, hidden);

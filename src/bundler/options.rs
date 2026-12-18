@@ -13,13 +13,9 @@ use enum_map::EnumMap;
 use std::borrow::Cow;
 
 pub use crate::defines;
-pub use defines::Define;
-// B-3: `Define::init` / `DefineData::{from_input,parse}` are extension-trait
-// methods (the canonical types live in `bun_js_parser::defines`); bring the
-// traits into scope so the associated-fn call syntax below resolves.
-use crate::defines::{DefineDataExt as _, DefineExt as _};
 pub use bun_options_types::global_cache::GlobalCache;
 pub use bun_options_types::offline_mode::OfflineMode;
+pub use defines::Define;
 
 // Canonical alias lives in the resolver.
 /// Unified with the canonical
@@ -37,11 +33,27 @@ pub use bun_collections::StringSet;
 
 /// The root of a build that names none. Outputs are named from it, so another answer moves them.
 pub fn default_root_dir(entry_points: &[Box<[u8]>]) -> &[u8] {
+    find_root_dir(entry_points, NineOrMore::Differ)
+}
+
+/// A ninth entry point must not rename what a package exports.
+pub fn default_root_dir_of_library(entry_points: &[Box<[u8]>]) -> &[u8] {
+    find_root_dir(entry_points, NineOrMore::AreLikeFewer)
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum NineOrMore {
+    /// They nearly always get the working directory, and builds depend on that.
+    Differ,
+    AreLikeFewer,
+}
+
+fn find_root_dir(entry_points: &[Box<[u8]>], nine_or_more: NineOrMore) -> &[u8] {
     let root = match entry_points {
         [] if cfg!(windows) => None,
         [] => return b"",
         [only] => bun_paths::dirname(only),
-        [first, rest @ ..] => shared_root_dir(first, rest),
+        [first, rest @ ..] => shared_root_dir(first, rest, nine_or_more),
     };
     match root {
         None => b".",
@@ -52,7 +64,11 @@ pub fn default_root_dir(entry_points: &[Box<[u8]>]) -> &[u8] {
 }
 
 /// Compares the entry points as they are written, so it is not always a directory that holds them all.
-fn shared_root_dir<'a>(first: &'a [u8], rest: &'a [Box<[u8]>]) -> Option<&'a [u8]> {
+fn shared_root_dir<'a>(
+    first: &'a [u8],
+    rest: &'a [Box<[u8]>],
+    nine_or_more: NineOrMore,
+) -> Option<&'a [u8]> {
     let all = || core::iter::once(first).chain(rest.iter().map(|it| &it[..]));
     let shortest = all().map(<[u8]>::len).min()?;
     let shared_len = |other: &[u8]| {
@@ -61,12 +77,11 @@ fn shared_root_dir<'a>(first: &'a [u8], rest: &'a [Box<[u8]>]) -> Option<&'a [u8
             .count()
     };
     let shared = all().map(shared_len).min()?;
-    let is_many = rest.len() >= 8;
-    if shortest == 0 || (is_many && shortest == 1 && shared == 1) {
+    let differs = rest.len() >= 8 && nine_or_more == NineOrMore::Differ;
+    if shortest == 0 || (differs && shortest == 1 && shared == 1) {
         return Some(bun_paths::SEP_STR.as_bytes());
     }
-    // Nine or more nearly always get the working directory, and builds depend on that.
-    if is_many {
+    if differs {
         let start = &first[..shortest];
         let is_dir = shared_len(&rest[0]) == shortest && bun_paths::has_trailing_sep(start);
         return is_dir.then_some(start);
@@ -102,10 +117,9 @@ pub(crate) fn is_node_builtin(str: &[u8]) -> bool {
     bun_resolve_builtins::Alias::has(str, bun_ast::Target::Node, Default::default())
 }
 
-/// Whether `--external` names `specifier`, which `init_external_modules` adds the modules of Node.js to.
+/// Whether `--external` names `specifier`.
 pub fn is_marked_external(external: &ExternalModules, specifier: &[u8]) -> bool {
-    let package = external.package_of(specifier);
-    external.matches_pattern(specifier) || package.is_some_and(|it| !is_node_builtin(it))
+    external.matches_pattern(specifier) || external.package_of(specifier).is_some()
 }
 
 pub(crate) const DEFAULT_WILDCARD_PATTERNS: &[(&[u8], &[u8])] = &[
@@ -126,7 +140,7 @@ fn default_wildcard_patterns() -> Vec<WildcardPattern> {
 
 /// Free fn for the same orphan-rule
 /// reason as [`is_node_builtin`]; stays at bundler tier because it needs
-/// `logger`/`NODE_BUILTIN_PATTERNS`.
+/// `logger`.
 pub(crate) fn init_external_modules(
     cwd: &[u8],
     externals: &[&[u8]],
@@ -134,25 +148,10 @@ pub(crate) fn init_external_modules(
     target: Target,
 ) -> ExternalModules {
     let mut result = ExternalModules {
-        node_modules: StringSet::default(),
-        abs_paths: StringSet::default(),
         patterns: default_wildcard_patterns(),
+        node_builtins: target == Target::Node,
+        ..Default::default()
     };
-
-    match target {
-        Target::Node => {
-            // TODO: fix this stupid copy
-            result
-                .node_modules
-                .map
-                .ensure_total_capacity(NODE_BUILTIN_PATTERNS.len());
-            for pattern in NODE_BUILTIN_PATTERNS {
-                result.node_modules.insert(pattern);
-            }
-        }
-        Target::Bun => {}
-        _ => {}
-    }
 
     if externals.is_empty() {
         return result;
@@ -201,9 +200,6 @@ pub(crate) fn init_external_modules(
     result
 }
 
-pub use bun_resolve_builtins::node_builtins::{
-    BUN_NODE_BUILTIN_PATTERNS_COMPAT, NODE_BUILTIN_PATTERNS, NODE_BUILTIN_PATTERNS_RAW,
-};
 // NODE_BUILTINS_MAP removed: dead — `is_node_builtin` (line 142) already delegates to
 // `bun_resolve_builtins::Alias::has`; no other reader. See node_builtins.rs header.
 
@@ -372,7 +368,7 @@ impl LoaderExt for Loader {
         use bun_http_types::MimeType;
         match self {
             Loader::Jsx | Loader::Js | Loader::Ts | Loader::Tsx => MimeType::JAVASCRIPT,
-            Loader::Css => MimeType::CSS,
+            Loader::Css | Loader::LocalCss | Loader::GlobalCss => MimeType::CSS,
             Loader::Toml
             | Loader::Yaml
             | Loader::Json
@@ -468,7 +464,7 @@ impl ImportSuffix {
             None if raw => Some(Self::Raw),
             None if inline && is_asset && !init => Some(Self::Inline),
             None if url => Some(Self::Url),
-            None if inline && by_extension == Some(Loader::Css) => Some(Self::Raw),
+            None if inline && by_extension.is_some_and(Loader::is_css) => Some(Self::Raw),
             None if init => Some(Self::Init),
             None => None,
         }
@@ -748,76 +744,44 @@ impl ESMConditions {
 pub use bun_options_types::jsx;
 pub use jsx as JSX;
 
-pub(crate) mod default_user_defines {
-    // This must be globally scoped so it doesn't disappear
-    pub(crate) mod node_env {
-        pub(crate) const KEY: &[u8] = b"process.env.NODE_ENV";
-    }
-    pub(crate) mod process_browser_define {
-        pub(crate) const KEY: &[u8] = b"process.browser";
-    }
-}
-
 pub(crate) fn defines_from_transform_options(
     log: &bun_ast::Log,
-    // PERF: borrowed, not owned — the caller (`load_defines`) holds
-    // `transform_options` behind an `Arc`, so taking the `StringMap` by value
-    // forced a full deep clone of the `--define` map *every* VM init even though
-    // each value gets cloned again below on insert. Reading it through `&` keeps
-    // the per-value clone (the owned `RawDefines` map needs `Box<[u8]>`s) but
-    // drops the redundant outer `keys.clone() + values.clone()`.
     maybe_input_define: Option<&api::StringMap>,
     target: Target,
-    env_loader: Option<&mut DotEnv::Loader>,
+    env_loader: Option<&DotEnv::Loader>,
     framework_env: Option<&Env>,
     node_env: Option<&[u8]>,
     drop: &[&[u8]],
     omit_unused_global_calls: bool,
     bump: &bun_alloc::Arena,
 ) -> Result<Box<defines::Define>, crate::Error> {
-    let (input_keys, input_values): (&[Box<[u8]>], &[Box<[u8]>]) = match maybe_input_define {
-        Some(m) => (&m.keys, &m.values),
-        None => (&[], &[]),
+    use defines::{DefineData, DefineFlags, insert_define, parse_define_expr};
+
+    let mut define = Define::with_pure_globals(omit_unused_global_calls);
+    define.drop_debugger = drop.contains(&&b"debugger"[..]);
+    if target.is_bun() {
+        // Not a known global here: reading it throws
+        define.insert(&[b"window"], DefineData::default());
+    }
+
+    let (behavior, mut env_defines) = match (env_loader, framework_env) {
+        (
+            Some(env),
+            Some(Env {
+                behavior, prefix, ..
+            }),
+        ) => {
+            debug_assert!(*behavior != api::DotEnvBehavior::None);
+            (*behavior, defines::env_to_inline(env, *behavior, prefix))
+        }
+        _ => (api::DotEnvBehavior::disable, Vec::new()),
     };
 
-    let mut user_defines: defines::RawDefines = defines::RawDefines::default();
-    user_defines.reserve(input_keys.len() + 4);
-    for (i, key) in input_keys.iter().enumerate() {
-        user_defines.insert(key.as_ref(), input_values[i].clone());
-    }
-
-    let mut environment_defines = defines::UserDefinesArray::default();
-
-    let mut behavior = api::DotEnvBehavior::disable;
-
-    'load_env: {
-        let Some(env) = env_loader else {
-            break 'load_env;
-        };
-        let Some(framework) = framework_env else {
-            break 'load_env;
-        };
-
-        debug_assert!(framework.behavior != api::DotEnvBehavior::None);
-
-        behavior = framework.behavior;
-        if behavior == api::DotEnvBehavior::LoadAllWithoutInlining
-            || behavior == api::DotEnvBehavior::disable
-        {
-            break 'load_env;
-        }
-
-        defines::copy_env_for_define(
-            env,
-            &mut environment_defines,
-            behavior,
-            &framework.prefix,
-            bump,
-        );
-    }
-
+    // Sorted, so that of two spellings of one key the same one always wins
+    let mut raw_defines = std::collections::BTreeMap::<&[u8], (&[u8], DefineFlags)>::new();
+    let quoted_node_env: Box<[u8]>;
     if behavior != api::DotEnvBehavior::LoadAllWithoutInlining {
-        let quoted_node_env: Box<[u8]> = 'brk: {
+        quoted_node_env = 'brk: {
             if let Some(node_env) = node_env {
                 if !node_env.is_empty() {
                     if (strings::starts_with_char(node_env, b'"')
@@ -847,61 +811,64 @@ pub(crate) fn defines_from_transform_options(
             Box::from(b"\"development\"".as_slice())
         };
 
-        user_defines.get_or_put_value(b"process.env.NODE_ENV", quoted_node_env.clone());
-        user_defines.get_or_put_value(b"process.env.BUN_ENV", quoted_node_env);
+        let flags = DefineFlags::ONLY_MATCHES_PLAIN_DOT;
+        raw_defines.insert(b"process.env.NODE_ENV", (&quoted_node_env, flags));
+        raw_defines.insert(b"process.env.BUN_ENV", (&quoted_node_env, flags));
 
         // Automatically set `process.browser` to `true` for browsers and false for node+js
         // This enables some extra dead code elimination
         if let Some(value) = target.process_browser_define_value() {
-            user_defines.get_or_put_value(
-                default_user_defines::process_browser_define::KEY,
-                Box::from(value.as_bytes()),
-            );
+            raw_defines.insert(b"process.browser", (value.as_bytes(), flags));
+        }
+    }
+    if let Some(input) = maybe_input_define {
+        for (key, value) in input.keys.iter().zip(&input.values) {
+            raw_defines.insert(key, (value, DefineFlags::empty()));
         }
     }
 
-    if target.is_bun() {
-        if !user_defines.contains(b"window") {
-            environment_defines.get_or_put_value(
-                b"window",
-                defines::DefineData::init(defines::DefineDataInit {
-                    valueless: true,
-                    original_name: Some(b"window".as_slice()),
-                    value: defines::DefineValue::EUndefined(Default::default()),
-                    ..Default::default()
-                }),
-            );
-        }
+    for (&key, &(value, flags)) in &raw_defines {
+        let data = DefineData {
+            flags,
+            ..parse_define_expr(value, log, bump)?
+        };
+        insert_define(&mut define, key, data, log);
+    }
+    fn env_key(name: &[u8]) -> Vec<&[u8]> {
+        let mut parts: Vec<&[u8]> = vec![b"process", b"env"];
+        parts.extend(strings::split(name, b"."));
+        parts
+    }
+    if framework_env.is_some_and(|env| env.node_env != ForceNodeEnv::Unspecified) {
+        // The mode stays, and so does a define, which can be there to keep a variable out of the bundle
+        env_defines.retain(|&(name, _)| {
+            define.get(&env_key(name)).is_none()
+                && define.get(&[b"process", b"env", name]).is_none()
+        });
+    }
+    for &(name, value) in &env_defines {
+        let data = DefineData {
+            flags: DefineFlags::ONLY_MATCHES_PLAIN_DOT,
+            ..defines::string_constant(value, bump)
+        };
+        define.insert(&env_key(name), data);
+        define.inlined_variables.push(name.into());
+    }
+    for key in drop.iter().filter(|key| !key.is_empty()) {
+        let flags = DefineFlags::METHOD_CALLS_MUST_BE_REPLACED_WITH_UNDEFINED;
+        insert_define(&mut define, key, DefineData::init_flags(flags), log);
     }
 
-    let resolved_defines = defines::DefineData::from_input(&user_defines, drop, log, bump)?;
-
-    let drop_debugger = drop.iter().any(|item| *item == b"debugger");
-
-    let user_hash = defines::Define::hash_user_inputs(
-        user_defines
-            .keys()
-            .iter()
-            .zip(user_defines.values().iter())
-            .map(|(k, v)| (k.as_ref(), v.as_ref())),
-        environment_defines
-            .keys()
-            .iter()
-            .zip(environment_defines.values().iter())
-            .filter_map(|(k, v)| match &v.value {
-                defines::DefineValue::EString(s) if s.is_utf8() => Some((k.as_ref(), s.slice8())),
-                _ => None,
-            }),
+    let pairs = |has_flags: bool| {
+        (raw_defines.iter())
+            .filter(move |(_, (_, flags))| flags.is_empty() != has_flags)
+            .map(|(&key, &(value, _))| (key, value))
+    };
+    define.user_hash = Define::hash_user_inputs(
+        pairs(false),
+        pairs(true).chain(env_defines),
         drop.iter().copied(),
     );
-
-    let mut define = defines::Define::init(
-        Some(resolved_defines),
-        Some(environment_defines),
-        drop_debugger,
-        omit_unused_global_calls,
-    )?;
-    define.user_hash = user_hash;
     Ok(define)
 }
 
@@ -993,32 +960,42 @@ pub fn loaders_from_transform_options(
         loaders.insert(ext, loader_values[i]);
     }
 
-    // contains+insert (only when absent); `Loader` is not `Default`
-    // so the `V: Default`-gated `StringArrayHashMap::get_or_put_value` does not
-    // apply.
     for ext in DEFAULT_LOADER_EXT {
-        if !loaders.contains(*ext) {
-            loaders.insert(*ext, *DEFAULT_LOADERS.get(*ext).unwrap());
-        }
+        loaders
+            .entry_ref(*ext)
+            .or_insert_with(|| *DEFAULT_LOADERS.get(*ext).unwrap());
     }
 
     if target.is_bun() {
         for ext in DEFAULT_LOADER_EXT_BUN {
-            if !loaders.contains(*ext) {
-                loaders.insert(*ext, *DEFAULT_LOADERS.get(*ext).unwrap());
-            }
+            loaders
+                .entry_ref(*ext)
+                .or_insert_with(|| *DEFAULT_LOADERS.get(*ext).unwrap());
         }
     }
 
     if target == Target::Browser {
         for ext in DEFAULT_LOADER_EXT_BROWSER {
-            if !loaders.contains(*ext) {
-                loaders.insert(*ext, *DEFAULT_LOADERS.get(*ext).unwrap());
-            }
+            loaders
+                .entry_ref(*ext)
+                .or_insert_with(|| *DEFAULT_LOADERS.get(*ext).unwrap());
         }
     }
 
     loaders
+}
+
+pub use bun_options_types::output_options::{AbsPaths, LegalComments, OutputOptions};
+
+/// Where the output files go. The CLI writes them itself, unless it is `OutputDir`.
+#[derive(Clone)]
+pub enum Destination {
+    /// `BundleOptions::output_dir`, or memory if that is empty.
+    OutputDir,
+    /// `--outfile`
+    File(Box<[u8]>),
+    /// A bundle with a `.map` file does not fit there, so both go next to the entry point.
+    Stdout,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1075,6 +1052,11 @@ pub enum CompileTargetBuiltins {
     Target(std::sync::Arc<[u8]>),
     None,
 }
+
+/// Why `--compile` refuses entry points that are all pages and stylesheets.
+pub const NO_SCRIPT_TO_START: &str = "An executable needs a script that it starts with. \
+     To serve an HTML file, build a script that imports it and gives it to Bun.serve(). \
+     To bundle it into one HTML file instead, use --target=browser";
 
 /// What `--compile` resolved to for this bundle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1141,7 +1123,7 @@ pub struct TypeChecked<'a, 'i> {
     /// The path, the text and the loader of each JavaScript, TypeScript and JSON file of the
     /// bundle, which the type checker takes instead of reading the file again.
     pub sources: &'i mut dyn Iterator<Item = (&'a [u8], &'a [u8], Loader)>,
-    /// With `is_library`: the path of each entry point that is data, and JSON that has the type of its value.
+    /// With `is_library`: the path of each JSON, TOML, YAML or XML entry point, and JSON of the same type.
     pub values: &'i [(&'a [u8], Vec<u8>)],
     /// The `Bun.build` that this is for, which its VM may cancel during the check.
     pub completion: Option<crate::bundle_v2::dispatch::CompletionHandle<'a>>,
@@ -1173,10 +1155,15 @@ pub type TypeCheck = fn(checked: TypeChecked<'_, '_>, log: &bun_ast::Log) -> boo
 
 /// BundleOptions is effectively webpack + babel
 pub struct BundleOptions<'a> {
+    pub output: OutputOptions,
+    pub destination: Destination,
+    /// Only set by `--no-bundle`. The runtime and `Bun.Transpiler` parse with the same code.
+    pub no_bundle_trivia: bun_ast::trivia::TriviaOptions,
     pub footer: Cow<'static, [u8]>,
     pub banner: Cow<'static, [u8]>,
     pub define: Box<defines::Define>,
     pub drop: Box<[Box<[u8]>]>,
+    pub drop_labels: Box<[Box<[u8]>]>,
     /// Set of enabled feature flags for dead-code elimination via `import { feature } from "bun:bundle"`.
     /// Initialized once from the CLI --feature flags.
     ///
@@ -1185,10 +1172,9 @@ pub struct BundleOptions<'a> {
     pub bundler_feature_flags: Option<Box<StringSet>>,
     pub loaders: LoaderHashTable,
     pub jsx: jsx::Pragma,
-    pub emit_decorator_metadata: bool,
-    pub experimental_decorators: bool,
-    pub use_define_for_class_fields: bool,
+    pub ts_config: bun_options_types::tsconfig::TSConfig,
     pub auto_import_jsx: bool,
+    pub jsx_preserve: bool,
     pub allow_runtime: bool,
 
     pub trim_unused_imports: Option<bool>,
@@ -1208,7 +1194,7 @@ pub struct BundleOptions<'a> {
     pub output_dir: Box<[u8]>,
     pub root_dir: Box<[u8]>,
 
-    pub(crate) preserve_symlinks: bool,
+    pub preserve_symlinks: bool,
     pub(crate) preserve_extensions: bool,
     pub production: bool,
 
@@ -1245,6 +1231,8 @@ pub struct BundleOptions<'a> {
     pub cli_args: Option<std::sync::Arc<api::TransformOptions>>,
     pub(crate) polyfill_node_globals: bool,
     pub transform_only: bool,
+    /// Set for `bun build --no-bundle`. `Bun.Transpiler` throws a warning.
+    pub warn_about_weird_code: bool,
     pub load_tsconfig_json: bool,
     pub(crate) load_package_json: bool,
 
@@ -1261,7 +1249,7 @@ pub struct BundleOptions<'a> {
 
     pub conditions: ESMConditions,
     pub tree_shaking: bool,
-    pub tree_shaking_override: Option<bool>,
+    pub tree_shaking_override: TreeShaking,
     pub code_splitting: bool,
     /// With `code_splitting`, target bun: `require()` of a bundled ESM file
     /// becomes a chunk of its own, loaded synchronously at the call. On by
@@ -1279,6 +1267,8 @@ pub struct BundleOptions<'a> {
     pub inline_entrypoint_import_meta_main: bool,
     pub minify_whitespace: bool,
     pub minify_syntax: bool,
+    /// See `Features::minify_restructure` of the parser.
+    pub minify_restructure: bool,
     /// See `Features::is_library` of the parser.
     pub is_library: bool,
     pub minify_identifiers: bool,
@@ -1289,6 +1279,7 @@ pub struct BundleOptions<'a> {
     /// captures the last expression in { value: expr } for result extraction.
     pub repl_mode: bool,
     pub css_chunking: bool,
+    pub css_target: Option<bun_css::Browsers>,
     /// Code splitting: also fold side-effect-free chunks whose source is
     /// smaller than this many bytes into a chunk more entry points load.
     /// 0 disables that; chunks with identical load conditions always fold.
@@ -1375,15 +1366,16 @@ pub struct BundleOptions<'a> {
 // bun_options_types; re-exported here so `options::ForceNodeEnv` call sites in
 // bundle_v2.rs / transpiler.rs are unchanged.
 pub use bun_options_types::ForceNodeEnv;
+pub use bun_options_types::bundle_enums::{RequestedNodeEnv, TreeShaking};
 
 /// Manual deep clone for `MacroRemap` (= `StringArrayHashMap<StringArrayHashMap<Box<[u8]>>>`).
-/// The inner map's `clone()` is an inherent fallible method (not `impl Clone`),
+/// The inner map's `clone()` is an inherent method (not `impl Clone`),
 /// so the outer `StringArrayHashMap::<V: Clone>::clone()` bound is unmet —
 /// rebuild entrywise instead.
 fn clone_macro_remap(src: &MacroRemap) -> MacroRemap {
     let mut out = MacroRemap::default();
     for (k, v) in src.iter() {
-        out.put(k, bun_core::handle_oom(v.clone()));
+        out.put(k, v.clone());
     }
     out
 }
@@ -1391,6 +1383,16 @@ fn clone_macro_remap(src: &MacroRemap) -> MacroRemap {
 impl<'a> BundleOptions<'a> {
     pub(crate) fn is_test(&self) -> bool {
         self.rewrite_jest_for_tests
+    }
+
+    pub(crate) fn css_targets(&self, target: Target) -> bun_css::Targets {
+        // Bake serves every style sheet to the browser, also one that the server imports.
+        let target = if self.framework.is_some() {
+            Target::Browser
+        } else {
+            target
+        };
+        bun_css::Targets::for_bundler(target, self.css_target.as_ref())
     }
 
     pub(crate) fn set_production(&mut self, value: bool) {
@@ -1423,26 +1425,23 @@ impl<'a> BundleOptions<'a> {
             "BundleOptions::for_worker requires configure_defines() to have run on the parent",
         );
         BundleOptions {
+            output: self.output,
+            destination: self.destination.clone(),
+            no_bundle_trivia: self.no_bundle_trivia,
             footer: self.footer.clone(),
             banner: self.banner.clone(),
-            define: Box::new(defines::Define {
-                identifiers: self.define.identifiers.clone(),
-                dots: self.define.dots.clone(),
-                dots_filter: self.define.dots_filter.clone(),
-                drop_debugger: self.define.drop_debugger,
-                user_hash: self.define.user_hash,
-            }),
+            define: self.define.clone(),
             drop: self.drop.clone(),
+            drop_labels: self.drop_labels.clone(),
             bundler_feature_flags: self
                 .bundler_feature_flags
                 .as_deref()
-                .map(|s| Box::new(bun_core::handle_oom(s.clone()))),
-            loaders: bun_core::handle_oom(self.loaders.clone()),
+                .map(|s| Box::new(s.clone())),
+            loaders: self.loaders.clone(),
             jsx: self.jsx.clone(),
-            emit_decorator_metadata: self.emit_decorator_metadata,
-            experimental_decorators: self.experimental_decorators,
-            use_define_for_class_fields: self.use_define_for_class_fields,
+            ts_config: self.ts_config,
             auto_import_jsx: self.auto_import_jsx,
+            jsx_preserve: self.jsx_preserve,
             allow_runtime: self.allow_runtime,
             trim_unused_imports: self.trim_unused_imports,
             mark_builtins_as_external: self.mark_builtins_as_external,
@@ -1483,6 +1482,7 @@ impl<'a> BundleOptions<'a> {
             cli_args: self.cli_args.clone(),
             polyfill_node_globals: self.polyfill_node_globals,
             transform_only: self.transform_only,
+            warn_about_weird_code: self.warn_about_weird_code,
             load_tsconfig_json: self.load_tsconfig_json,
             load_package_json: self.load_package_json,
             rewrite_jest_for_tests: self.rewrite_jest_for_tests,
@@ -1492,10 +1492,10 @@ impl<'a> BundleOptions<'a> {
             macro_remap: clone_macro_remap(&self.macro_remap),
             no_macros: self.no_macros,
             conditions: ESMConditions {
-                default: bun_core::handle_oom(self.conditions.default.clone()),
-                import: bun_core::handle_oom(self.conditions.import.clone()),
-                require: bun_core::handle_oom(self.conditions.require.clone()),
-                style: bun_core::handle_oom(self.conditions.style.clone()),
+                default: self.conditions.default.clone(),
+                import: self.conditions.import.clone(),
+                require: self.conditions.require.clone(),
+                style: self.conditions.style.clone(),
             },
             tree_shaking: self.tree_shaking,
             tree_shaking_override: self.tree_shaking_override,
@@ -1510,12 +1510,14 @@ impl<'a> BundleOptions<'a> {
             inline_entrypoint_import_meta_main: self.inline_entrypoint_import_meta_main,
             minify_whitespace: self.minify_whitespace,
             minify_syntax: self.minify_syntax,
+            minify_restructure: self.minify_restructure,
             is_library: self.is_library,
             minify_identifiers: self.minify_identifiers,
             keep_names: self.keep_names,
             dead_code_elimination: self.dead_code_elimination,
             repl_mode: self.repl_mode,
             css_chunking: self.css_chunking,
+            css_target: self.css_target,
             min_chunk_size: self.min_chunk_size,
             fold_chunks: self.fold_chunks,
             module_preload: self.module_preload,
@@ -1549,6 +1551,89 @@ impl<'a> BundleOptions<'a> {
         }
     }
 
+    /// The directory that the output paths are relative to, if the outputs become files.
+    pub fn destination_dir(&self, has_source_map_file: bool) -> Option<&[u8]> {
+        let file: &[u8] = match &self.destination {
+            _ if self.compile_mode.is_executable() => return None,
+            Destination::OutputDir => return Some(&*self.output_dir).filter(|dir| !dir.is_empty()),
+            Destination::File(outfile) => outfile,
+            Destination::Stdout => self.entry_points.first().filter(|_| has_source_map_file)?,
+        };
+        Some(bun_paths::dirname(file).unwrap_or(b"."))
+    }
+
+    /// The output path that `--outfile` names, even if it reads like a template: "[name].js".
+    pub(crate) fn outfile_path(&self) -> Option<Box<[u8]>> {
+        match &self.destination {
+            Destination::File(outfile) => {
+                Some(strings::concat(&[b"./", bun_paths::basename(outfile)]))
+            }
+            Destination::OutputDir | Destination::Stdout => None,
+        }
+    }
+
+    /// The directory to put before the output paths in the metafile, if they are to be absolute.
+    pub(crate) fn metafile_output_dir(&self) -> Option<bun_paths::Path> {
+        let cwd = bun_paths::fs::FileSystem::instance().top_level_dir();
+        let dir = self.destination_dir(false).unwrap_or(b".");
+        (self.output.abs_paths.metafile).then(|| bun_paths::Path::resolve(&[cwd, dir]))
+    }
+
+    /// Whether there are source maps, and they are for other tools. The dev server, an executable and
+    /// the typed files of `--dts` read the maps themselves: they expect one source per bundled
+    /// JavaScript file, named by its path.
+    pub(crate) fn full_source_maps(&self) -> bool {
+        self.source_map != SourceMapOption::None
+            && !self.is_only_run()
+            && (!self.is_library || self.minify_identifiers)
+    }
+
+    /// For CSS and `--no-bundle`: no `.map` file if the output goes to stdout or into one HTML file.
+    /// The build of a framework writes none either.
+    pub(crate) fn source_map_that_fits_destination(&self) -> SourceMapOption {
+        let is_stdout = matches!(self.destination, Destination::Stdout);
+        if !self.full_source_maps()
+            || self.compile_mode.is_standalone_html()
+            || ((is_stdout || self.framework.is_some()) && self.source_map.has_external_files())
+        {
+            return SourceMapOption::None;
+        }
+        self.source_map
+    }
+
+    /// Whether the code goes to the dev server or into an executable.
+    fn is_only_run(&self) -> bool {
+        self.has_dev_server || self.compile_mode.is_executable()
+    }
+
+    pub(crate) fn legal_comments(&self) -> LegalComments {
+        self.output.legal_comments.unwrap_or_default()
+    }
+
+    /// Logs an error if a `.LEGAL.txt` file has nowhere to go.
+    pub(crate) fn validate_legal_comments(&self, log: &bun_ast::Log) -> crate::Result<()> {
+        let reason = match self.destination {
+            _ if !self.legal_comments().has_external_file() => return Ok(()),
+            _ if self.compile_mode != CompileMode::None => "with --compile",
+            Destination::Stdout => "without an output path",
+            Destination::OutputDir | Destination::File(_) => return Ok(()),
+        };
+        log.add_error_fmt(
+            None,
+            bun_ast::Loc::EMPTY,
+            format_args!("Cannot use \"linked\" or \"external\" legal comments {reason}"),
+        );
+        Err(crate::Error::BuildFailed)
+    }
+
+    pub(crate) fn trivia_options(&self) -> bun_ast::trivia::TriviaOptions {
+        bun_ast::trivia::TriviaOptions {
+            source_map: self.full_source_maps(),
+            legal_comments: self.legal_comments(),
+            magic_comments: !self.minify_whitespace && !self.is_only_run(),
+        }
+    }
+
     pub(crate) const DEFAULT_UNWRAP_COMMONJS_PACKAGES: &'static [&'static [u8]] = &[
         b"react",
         b"react-is",
@@ -1563,7 +1648,7 @@ impl<'a> BundleOptions<'a> {
         &mut self,
         log: &bun_ast::Log,
         arena: &bun_alloc::Arena,
-        loader_: Option<&mut DotEnv::Loader>,
+        loader_: Option<&DotEnv::Loader>,
     ) -> Result<(), crate::Error> {
         // Forwarding the env as an `Option<&Env>` parameter forced the
         // caller into an aliased-`&mut` UB
@@ -1572,33 +1657,17 @@ impl<'a> BundleOptions<'a> {
         // `self.defines_loaded` writes below, so borrowck splits it cleanly.
         //
         // The `arena` param is kept (spec passes `this.arena`, i.e.
-        // `bun.default_allocator`) because `DefineData::from_input` JSON-parses
+        // `bun.default_allocator`) because `parse_define_expr` JSON-parses
         // each define value into `EString` nodes whose `.data` slices borrow
         // the arena — they must outlive `self.define`, not just this call.
         if self.defines_loaded {
             return Ok(());
         }
-        // PERF: borrowed static literals for the three
-        // constant cases; only the env-loader case needs an owned copy (it has
-        // to outlive the `&mut loader_` we pass below, so it can't stay a borrow
-        // into the loader). `Cow` keeps the literals zero-alloc — matters because
-        // every VM with no `NODE_ENV` in its env hits the `"development"` arm.
-        let node_env: Option<Cow<[u8]>> = 'node_env: {
-            if let Some(e) = loader_.as_deref() {
-                if let Some(env_) = e.get_node_env() {
-                    break 'node_env Some(Cow::Owned(env_.to_vec()));
-                }
-            }
-
-            if self.is_test() {
-                break 'node_env Some(Cow::Borrowed(b"\"test\"".as_slice()));
-            }
-
-            if self.production {
-                break 'node_env Some(Cow::Borrowed(b"\"production\"".as_slice()));
-            }
-
-            Some(Cow::Borrowed(b"\"development\"".as_slice()))
+        let node_env = (self.env.node_env.value()).or_else(|| loader_?.get_node_env());
+        let node_env: Option<&[u8]> = match node_env {
+            None if self.is_test() => Some(b"test"),
+            None if self.production => Some(b"production"),
+            node_env => node_env,
         };
         self.define = defines_from_transform_options(
             log,
@@ -1606,13 +1675,25 @@ impl<'a> BundleOptions<'a> {
             self.target,
             loader_,
             Some(&self.env),
-            node_env.as_deref(),
+            node_env,
             // `&self.drop` is `Box<[Box<[u8]>]>`; the callee wants `&[&[u8]]`,
             // so re-borrow per call (cold path: once per options build).
             &self.drop.iter().map(|s| s.as_ref()).collect::<Vec<_>>(),
             self.dead_code_elimination && self.minify_syntax,
             arena,
         )?;
+        self.define.drop_labels.clone_from(&self.drop_labels);
+        for ext in (self.transform_options.loaders.iter()).flat_map(|it| &it.extensions) {
+            if (self.loaders.get(&**ext)).is_some_and(|it| it.is_data() || it.is_javascript_like())
+            {
+                let seed = self.define.user_hash.unwrap_or(0);
+                self.define.user_hash = Some(bun_wyhash::hash_with_seed(seed, ext));
+                self.define.parsed_extensions.push(ext.clone());
+            }
+        }
+        if self.compile_mode.is_standalone_html() {
+            defines::narrow_compile_defines(&mut self.define);
+        }
         self.defines_loaded = true;
         Ok(())
     }
@@ -1649,6 +1730,9 @@ impl<'a> BundleOptions<'a> {
         );
 
         let mut opts = BundleOptions {
+            output: OutputOptions::default(),
+            destination: Destination::OutputDir,
+            no_bundle_trivia: Default::default(),
             footer: Cow::Borrowed(b""),
             banner: Cow::Borrowed(b""),
             // `define` is filled by `load_defines` later;
@@ -1664,19 +1748,20 @@ impl<'a> BundleOptions<'a> {
             transform_options: std::sync::Arc::clone(&transform),
             cli_args: None,
             css_chunking: false,
+            css_target: None,
             min_chunk_size: None,
             fold_chunks: true,
             module_preload: true,
             type_check: None,
             custom_conditions: transform.conditions.clone(),
             drop: transform.drop.clone().into_boxed_slice(),
+            drop_labels: Box::default(),
             bundler_feature_flags,
 
             jsx: jsx::Pragma::default(),
-            emit_decorator_metadata: false,
-            experimental_decorators: false,
-            use_define_for_class_fields: true,
+            ts_config: Default::default(),
             auto_import_jsx: true,
+            jsx_preserve: false,
             allow_runtime: true,
             trim_unused_imports: None,
             mark_builtins_as_external: false,
@@ -1707,6 +1792,7 @@ impl<'a> BundleOptions<'a> {
             defines_loaded: false,
             polyfill_node_globals: false,
             transform_only: false,
+            warn_about_weird_code: false,
             load_tsconfig_json: true,
             load_package_json: true,
             rewrite_jest_for_tests: false,
@@ -1722,7 +1808,7 @@ impl<'a> BundleOptions<'a> {
                 style: Default::default(),
             }, // filled below
             tree_shaking: false,
-            tree_shaking_override: None,
+            tree_shaking_override: TreeShaking::WhenBundling,
             code_splitting: false,
             split_require: true,
             source_map: SourceMapOption::None,
@@ -1734,6 +1820,7 @@ impl<'a> BundleOptions<'a> {
             inline_entrypoint_import_meta_main: false,
             minify_whitespace: false,
             minify_syntax: false,
+            minify_restructure: false,
             is_library: false,
             minify_identifiers: false,
             keep_names: false,
@@ -1741,7 +1828,7 @@ impl<'a> BundleOptions<'a> {
             repl_mode: false,
             ignore_dce_annotations: false,
             emit_dce_annotations: false,
-            deprecated_namespace_object_setters: true,
+            deprecated_namespace_object_setters: false,
             bytecode: false,
             bytecode_depth: u32::MAX,
             optimize_bytecode: true,
@@ -1794,6 +1881,7 @@ impl<'a> BundleOptions<'a> {
         if let Some(jsx_opts) = &transform.jsx {
             opts.jsx = jsx::Pragma::from_api(jsx_opts.clone());
         }
+        opts.jsx.side_effects |= transform.jsx_side_effects;
 
         if !transform.extension_order.is_empty() {
             opts.extension_order.default.default = transform
@@ -1948,6 +2036,7 @@ pub use crate::output_file::{BundleExports, OutputFile};
 pub struct TransformResult {
     pub errors: Box<[bun_ast::Msg]>,
     pub output_files: Box<[OutputFile]>,
+    pub metafile: Option<Box<[u8]>>,
     pub(crate) outbase: Box<[u8]>,
 }
 
@@ -1964,6 +2053,7 @@ impl TransformResult {
         });
 
         TransformResult {
+            metafile: None,
             outbase,
             output_files,
             errors: errors.into_boxed_slice(),
@@ -1980,6 +2070,9 @@ pub struct Env {
 
     /// If true, disable loading of default .env files (from --no-env-file flag or bunfig)
     pub disable_default_env_files: bool,
+
+    /// The mode of a build, which goes before `NODE_ENV` of the process and of `.env` files.
+    pub node_env: ForceNodeEnv,
 }
 
 impl Default for Env {
@@ -1989,6 +2082,7 @@ impl Default for Env {
             prefix: Box::default(),
             files: Box::default(),
             disable_default_env_files: false,
+            node_env: ForceNodeEnv::Unspecified,
         }
     }
 }
@@ -2286,14 +2380,25 @@ impl PathTemplate {
         path_template_needs(&self.data, field)
     }
 
+    /// For a file without an extension, whose name would end in a dot.
+    pub(crate) fn remove_extension(&mut self) {
+        self.data = strings::replace_owned(&self.data, b".[ext]", b"").into();
+    }
+
     /// Makes `[dir]` lead to a real path, as `root_dir` is. On Windows the working directory keeps junctions and `subst` drives.
     pub(crate) fn resolve_dir(&mut self, root_dir: &[u8]) {
+        if cfg!(windows) {
+            self.follow_links_in_dir(root_dir);
+        }
+    }
+
+    pub(crate) fn follow_links_in_dir(&mut self, root_dir: &[u8]) {
         use bun_paths::Path;
-        if !cfg!(windows) || !self.needs(PlaceholderField::Dir) {
+        if !self.needs(PlaceholderField::Dir) {
             return;
         }
         let dir = Path::resolve(&[root_dir, &self.placeholder.dir]);
-        if !matches!(bun_paths::volume(&dir), [_, b':']) {
+        if cfg!(windows) && !matches!(bun_paths::volume(&dir), [_, b':']) {
             return;
         }
         let mut buf = bun_paths::path_buffer_pool::get();

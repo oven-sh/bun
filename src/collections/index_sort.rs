@@ -1,6 +1,26 @@
+use crate::Id;
 use bun_alloc::AllocError;
+use bun_core::Pod;
 pub use bun_sort::index_sort::*;
 use core::cmp::Ordering;
+
+/// [`sort_indices`] for a list of ids.
+#[inline(always)]
+pub fn sort_ids<I: Id + Pod>(ids: &mut [I], mut cmp: impl FnMut(I, I) -> Ordering) {
+    const { assert!(size_of::<I>() == size_of::<u32>()) };
+    sort_indices(bun_core::cast_slice_mut(ids), &mut move |a, b| {
+        cmp(I::from_index(a as usize), I::from_index(b as usize))
+    });
+}
+
+/// [`sort_indices_unstable`] for a list of ids.
+#[inline(always)]
+pub fn sort_ids_unstable<I: Id + Pod>(ids: &mut [I], mut cmp: impl FnMut(I, I) -> Ordering) {
+    const { assert!(size_of::<I>() == size_of::<u32>()) };
+    sort_indices_unstable(bun_core::cast_slice_mut(ids), &mut move |a, b| {
+        cmp(I::from_index(a as usize), I::from_index(b as usize))
+    });
+}
 
 /// [`sort_slice_unstable_by`] where untrusted input decides how many items there are.
 pub fn try_sort_slice_unstable_by<T>(

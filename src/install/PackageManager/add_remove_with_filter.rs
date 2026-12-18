@@ -15,12 +15,13 @@ use bun_sys::{Fd, File};
 use super::add_catalog;
 use super::install_with_manager::install_with_manager;
 use super::options::LogLevel;
-use super::package_json_editor::EditOptions;
+use super::package_json_editor::{EditOptions, edit_update_aliases_of_requests};
 use super::package_json_write_back;
 use super::update_package_json_and_install::{
     package_json_entry_or_crash, remove_dependencies_from_package_json,
     remove_leftover_node_modules, save_entry,
 };
+use super::update_request::VersionSource;
 use super::workspace_package_json_cache::{
     GetJSONOptions, GetResult, MapEntry, WorkspacePackageJSONCache,
 };
@@ -51,14 +52,14 @@ impl WorkspaceTarget {
         lockfile: &Lockfile,
         pkg_id: PackageID,
     ) -> Option<WorkspaceTarget> {
-        let res = lockfile.packages.items_resolution()[pkg_id as usize];
+        let res = lockfile.packages.items_resolution()[pkg_id];
         match res.kind() {
             ResolutionKind::Root => Some(WorkspaceTarget::root()),
             ResolutionKind::Workspace(workspace) => {
                 let buf = lockfile.buffers.string_bytes.as_slice();
                 Some(WorkspaceTarget {
-                    name: Box::from(lockfile.packages.items_name()[pkg_id as usize].slice(buf)),
-                    name_hash: Some(lockfile.packages.items_name_hash()[pkg_id as usize]),
+                    name: Box::from(lockfile.packages.items_name()[pkg_id].slice(buf)),
+                    name_hash: Some(lockfile.packages.items_name_hash()[pkg_id]),
                     package_json_path: crate::lockfile::join_top_level_dir(&[
                         workspace.slice(buf),
                         b"package.json",
@@ -479,7 +480,7 @@ fn assign_requests(
                     Slot::Shared(name_hash) => *name_hash,
                     Slot::PerTarget(spellings) => requests
                         .iter()
-                        .find(|request| request.input == Some(spellings[i].as_slice()))
+                        .find(|request| request.source == VersionSource::Cli(&spellings[i]))
                         .unwrap_or_else(|| {
                             Output::err_generic(
                                 "\"{}\" is spelled differently relative to each selected workspace; add it to one workspace at a time",
@@ -553,7 +554,7 @@ impl PendingWrite {
             .filter(|pending| pending.received.contains(&request))
             .filter_map(|pending| {
                 let id = lockfile.get_workspace_package_id(pending.target.name_hash);
-                (pending.target.name_hash.is_none() || id != 0).then_some(id)
+                (pending.target.name_hash.is_none() || id != PackageID::ROOT).then_some(id)
             })
             .collect()
     }
@@ -565,7 +566,10 @@ impl PendingWrite {
         updates: &mut [UpdateRequest],
     ) {
         let dependency_list = manager.options.update;
-        let exact_versions = manager.options.enable.exact_versions();
+        let options = EditOptions {
+            exact_versions: manager.options.enable.exact_versions(),
+            ..Default::default()
+        };
         let summary_order: Vec<PackageNameHash> = updates.iter().map(|r| r.name_hash).collect();
 
         for pending in &mut self.targets {
@@ -582,17 +586,12 @@ impl PendingWrite {
             let summary_workspace =
                 core::mem::replace(&mut manager.workspace_name_hash, pending.target.name_hash);
             let mut root = fetch_entry_root(manager, &pending.target);
+            if manager.subcommand == Subcommand::Update {
+                // A target that has a package only under an alias did not receive its request.
+                let _ = edit_update_aliases_of_requests(manager, updates, &mut root, options);
+            }
             let mut slice: &mut [UpdateRequest] = &mut updates[..kept];
-            add_catalog::edit_target(
-                manager,
-                &mut slice,
-                &mut root,
-                dependency_list,
-                EditOptions {
-                    exact_versions,
-                    ..Default::default()
-                },
-            );
+            add_catalog::edit_target(manager, &mut slice, &mut root, dependency_list, options);
             manager.workspace_name_hash = summary_workspace;
             pending.updating = core::mem::replace(&mut manager.updating_packages, outer);
             store_entry(manager, &pending.target, root);
@@ -705,7 +704,7 @@ pub(super) fn update_filtered_workspaces_and_install(
                 .filter(|r| r.e_string.is_some())
                 .map(|r| r.name_hash)
                 .collect();
-            if received.is_empty() {
+            if received.is_empty() && mine.is_empty() {
                 continue;
             }
             (received, mine)
@@ -721,7 +720,7 @@ pub(super) fn update_filtered_workspaces_and_install(
         package_json_write_back::record(
             manager,
             pending.target.clone(),
-            subcommand != Subcommand::Remove,
+            !pending.received.is_empty(),
         );
     }
     if subcommand == Subcommand::Remove && changed.is_empty() {
@@ -749,7 +748,11 @@ pub(super) fn update_filtered_workspaces_and_install(
     let summary_target = changed
         .iter()
         .find(|pending| pending.received.len() == updates.len())
-        .or_else(|| changed.first());
+        .or_else(|| {
+            changed
+                .iter()
+                .find(|pending| !is_update || !pending.received.is_empty())
+        });
     manager.workspace_name_hash = summary_target.and_then(|pending| pending.target.name_hash);
     manager.to_update = is_update;
     manager.set_update_requests(updates);

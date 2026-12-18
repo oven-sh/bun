@@ -222,12 +222,14 @@ const ITERATION_HELPERS: &[BuiltinId] = &[
     BuiltinId::CompilerHelpersOpenIterator,
     BuiltinId::CompilerHelpersOpenWrappedIterator,
     BuiltinId::CompilerHelpersStepIterator,
+    BuiltinId::CompilerHelpersStepIteratorForPattern,
     BuiltinId::CompilerHelpersWayToStepIterator,
     BuiltinId::CompilerHelpersStepIteratorInWay,
     BuiltinId::CompilerHelpersCloseIterator,
     BuiltinId::CompilerHelpersCloseIteratorAfterThrow,
     BuiltinId::CompilerHelpersAppendGenerator,
     BuiltinId::CompilerHelpersAppendIterable,
+    BuiltinId::CompilerHelpersSplitIterable,
     BuiltinId::CompilerHelpersTakeFromIterable,
     BuiltinId::CompilerHelpersNextOfStepsOverText,
 ];
@@ -255,11 +257,19 @@ const HELPERS_OF_SYNTAX: &[(SyntaxWithHelpers, &[BuiltinId])] = &[
         SyntaxWithHelpers::IMPORT_CALL,
         &[BuiltinId::CompilerHelpersImportRejectedByLoader],
     ),
+    (
+        SyntaxWithHelpers::SOURCE_IMPORT_CALL,
+        &[BuiltinId::CompilerHelpersImportSourceByName],
+    ),
+    (
+        SyntaxWithHelpers::DEFERRED_IMPORT_CALL,
+        &[BuiltinId::CompilerHelpersImportDeferredByName],
+    ),
 ];
 
 bitflags::bitflags! {
     #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
-    pub struct SyntaxWithHelpers: u8 {
+    pub struct SyntaxWithHelpers: u16 {
         const DECORATOR = 1 << 0;
         const DISPOSAL = 1 << 1;
         const ITERATION = 1 << 2;
@@ -267,6 +277,8 @@ bitflags::bitflags! {
         const PROMISE = 1 << 4;
         const IMPORT_CALL = 1 << 5;
         const ASYNC_DISPOSAL = 1 << 6;
+        const SOURCE_IMPORT_CALL = 1 << 7;
+        const DEFERRED_IMPORT_CALL = 1 << 8;
     }
 
     #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
@@ -296,9 +308,19 @@ fn is_called_without_a_name(role: RuntimeFunctionRole) -> bool {
     )
 }
 
+/// These bring the module loader along, so they do not come with the rest of the language.
+const HELPERS_THAT_CALL_LOADER: &[BuiltinId] = &[
+    BuiltinId::CompilerHelpersImportDeferredByName,
+    BuiltinId::CompilerHelpersImportSourceByName,
+    BuiltinId::CompilerHelpersLoadModuleSource,
+    BuiltinId::CompilerHelpersThrowWithoutModuleSource,
+];
+
 fn is_of_language(id: BuiltinId) -> bool {
     let entry = table::entry(id);
-    entry.origin == Origin::Engine || entry.flags.contains(BuiltinFlags::IS_COMPILER_HELPER)
+    entry.origin == Origin::Engine
+        || (entry.flags.contains(BuiltinFlags::IS_COMPILER_HELPER)
+            && !HELPERS_THAT_CALL_LOADER.contains(&id))
 }
 
 fn objects_of_class_of(id: BuiltinId) -> impl Iterator<Item = BuiltinId> {

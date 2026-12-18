@@ -1,6 +1,8 @@
 use core::ffi::c_void;
 use core::ptr;
 
+use bun_core::ExternalShared;
+
 use crate::{
     ComptimeStringMapExt as _, JSGlobalObject, JSType, JSValue, JsResult, ProtectedJSValue,
 };
@@ -27,7 +29,7 @@ pub struct ArrayBuffer {
     /// True for resizable ArrayBuffer or growable SharedArrayBuffer — borrowing
     /// a slice from one is unsafe (it can shrink/reallocate underneath you).
     pub resizable: bool,
-    /// Set by [`JSValue::as_pinned_arraybuffer`] when an ArrayBuffer was actually pinned (as opposed to a bufferless view merely held); [`ArrayBuffer::unpin`] is a no-op otherwise.
+    /// Set by [`JSValue::as_pinned_arraybuffer`]; [`ArrayBuffer::unpin`] is a no-op otherwise.
     pub pinned: bool,
 }
 
@@ -107,6 +109,11 @@ unsafe extern "C" {
         ptr: *const c_void,
         len: usize,
     ) -> JSValue;
+    safe fn JSC__ArrayBuffer__createUndetachable(
+        global: &JSGlobalObject,
+        len: usize,
+    ) -> Option<ExternalShared<JSCArrayBuffer>>;
+    safe fn JSC__ArrayBuffer__toJS(self_: &JSCArrayBuffer, global: &JSGlobalObject) -> JSValue;
     fn JSC__ArrayBuffer__asBunArrayBuffer(self_: &JSCArrayBuffer, out: *mut ArrayBuffer);
     // safe: `JSCArrayBuffer` is an `opaque_handle!` ZST handle (`!Freeze` via
     // `UnsafeCell`); `&` is ABI-identical to a non-null `*mut` and the C++
@@ -125,7 +132,7 @@ unsafe extern "C" {
 }
 
 impl JSValue {
-    /// Releases a pin on this value's backing `JSC::ArrayBuffer`. Only for a value whose pin actually pinned a buffer; prefer [`ArrayBuffer::unpin`], which knows.
+    /// Releases a pin on this value's bytes. Only for a value that was pinned; prefer [`ArrayBuffer::unpin`], which knows.
     pub fn unpin_array_buffer(self) {
         JSC__JSValue__unpinArrayBuffer(self);
     }
@@ -890,6 +897,18 @@ unsafe impl bun_ptr::ExternalSharedDescriptor for JSCArrayBuffer {
 }
 
 impl JSCArrayBuffer {
+    /// Creates a zeroed buffer that cannot be detached, resized or shared: its bytes are valid while a ref exists.
+    pub fn create_undetachable(
+        global: &JSGlobalObject,
+        len: usize,
+    ) -> JsResult<ExternalShared<Self>> {
+        crate::call_null_is_throw(global, || JSC__ArrayBuffer__createUndetachable(global, len))
+    }
+
+    pub fn to_js(&self, global: &JSGlobalObject) -> JSValue {
+        JSC__ArrayBuffer__toJS(self, global)
+    }
+
     pub fn as_array_buffer(&self) -> ArrayBuffer {
         let mut out = core::mem::MaybeUninit::<ArrayBuffer>::uninit();
         // SAFETY: C++ fully initializes `out`.

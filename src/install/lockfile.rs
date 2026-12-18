@@ -7,10 +7,11 @@ use std::io::Write as _;
 
 use crate::Error as BunError;
 use bun_alloc::AllocError;
+use bun_collections::string_hash_map::EntryRef;
 use bun_collections::zig_hash_map::MapEntry;
 use bun_collections::{
-    ArrayHashMap, ArrayIdentityContext, ArrayIdentityContextU64, DynamicBitSet,
-    HashMap as BunHashMap, IdentityContext, LinearFifo, StringHashMap, index_sort,
+    ArrayHashMap, ArrayIdentityContext, ArrayIdentityContextU64, HashMap as BunHashMap, IdSet,
+    IdSlice, IdVec, IdentityContext, LinearFifo, StringHashMap, index_sort,
     linear_fifo::DynamicBuffer,
 };
 use bun_core::fmt::PathSep;
@@ -35,12 +36,12 @@ use crate::package_manager_real::{
 };
 use crate::resolution_real::{self as resolution, Kind as ResolutionKind, Resolution, TaggedValue};
 use crate::string_builder;
-use crate::update_request::UpdateRequest;
+use crate::update_request::{UpdateRequest, VersionSource};
 use crate::{
-    self as Install, DependencyID, ExternalSlice, Features, PackageID, PackageManager,
-    PackageNameAndVersionHash, PackageNameHash, TruncatedPackageNameHash, dependency,
-    dependency::Dependency, dependency::DependencyExt as _, initialize_store,
-    invalid_dependency_id, invalid_package_id, npm as Npm,
+    self as Install, DependencyID, ExternalSlice, Features, OptionalPackageID, PackageID,
+    PackageManager, PackageNameAndVersionHash, PackageNameHash, TruncatedPackageNameHash,
+    dependency, dependency::Dependency, dependency::DependencyExt as _, initialize_store,
+    npm as Npm,
 };
 use bun_install_types::NodeLinker::NodeLinker;
 
@@ -101,12 +102,12 @@ type SemverStringBuilder = bun_semver::semver_string::Builder;
 // Type aliases / collection types
 // ────────────────────────────────────────────────────────────────────────────
 
-pub(crate) type PackageIDSlice = ExternalSlice<PackageID>;
+pub(crate) type ResolutionSlice = ExternalSlice<OptionalPackageID>;
 pub type DependencySlice = ExternalSlice<Dependency>;
 pub(crate) type DependencyIDSlice = ExternalSlice<DependencyID>;
 
-pub(crate) type PackageIDList = Vec<PackageID>;
-pub(crate) type DependencyList = Vec<Dependency>;
+pub(crate) type ResolutionList = IdVec<DependencyID, OptionalPackageID>;
+pub(crate) type DependencyList = IdVec<DependencyID, Dependency>;
 pub(crate) type DependencyIDList = Vec<DependencyID>;
 
 pub(crate) type StringBuffer = Vec<u8>;
@@ -186,15 +187,15 @@ pub struct Lockfile {
     pub(crate) loaded_package_count: PackageID,
 
     /// Packages that a row other than a weak peer (`is_weak_peer`) resolved to at load.
-    pub(crate) held_at_load: DynamicBitSet,
+    pub(crate) held_at_load: IdSet<PackageID>,
 
     /// Packages that were appended for a dependency on one exact version. A wider range may share
     /// such a package even when the range would pick a higher major version on its own.
     /// Runtime-only, sized lazily.
-    pub(crate) exact_pinned: DynamicBitSet,
+    pub(crate) exact_pinned: IdSet<PackageID>,
 
     /// Packages that so far only rows inside a bundle resolve to. Runtime-only, sized lazily.
-    pub(crate) only_bundled: DynamicBitSet,
+    pub(crate) only_bundled: IdSet<PackageID>,
 }
 
 pub(crate) type PackageList = self::package::List<u64>;
@@ -257,9 +258,9 @@ impl LinkedMembers {
         while end < path.len() {
             end = strings::index_of_char_pos(path, b'/', end + 1).unwrap_or(path.len());
             let folder = &path[..end];
-            if self.real_folders.contains_key(folder) {
+            let EntryRef::Vacant(real_folder) = self.real_folders.entry_ref(folder) else {
                 continue;
-            }
+            };
             let abs = Path::resolve(&[FileSystem::get().top_level_dir(), folder]);
             let is_link = !sys::lstat(&abs).is_ok_and(|st| {
                 sys::kind_from_mode(st.st_mode as sys::Mode) != sys::EntryKind::SymLink
@@ -267,7 +268,7 @@ impl LinkedMembers {
             if is_link {
                 return self.add(path);
             }
-            self.real_folders.put(folder, ());
+            real_folder.insert(());
         }
     }
 
@@ -309,21 +310,10 @@ pub(crate) struct DepSorter<'a> {
 }
 
 impl<'a> DepSorter<'a> {
-    pub(crate) fn is_less_than(&self, l: DependencyID, r: DependencyID) -> bool {
+    pub(crate) fn order(&self, l: DependencyID, r: DependencyID) -> Ordering {
         let deps_buf = self.lockfile.buffers.dependencies.as_slice();
         let string_buf = self.lockfile.buffers.string_bytes.as_slice();
-
-        let l_dep = &deps_buf[l as usize];
-        let r_dep = &deps_buf[r as usize];
-
-        match l_dep.behavior.cmp(r_dep.behavior) {
-            Ordering::Less => true,
-            Ordering::Greater => false,
-            Ordering::Equal => {
-                strings::order(l_dep.name.slice(string_buf), r_dep.name.slice(string_buf))
-                    == Ordering::Less
-            }
-        }
+        Dependency::cmp(string_buf, &deps_buf[l], &deps_buf[r])
     }
 }
 
@@ -698,7 +688,7 @@ impl Lockfile {
         let mut as_stored = None;
         // An install resolves the members again, so the hash has `/` for them.
         for is_member in [true, false] {
-            for id in 0..packages_len {
+            for id in PackageID::range(0..packages_len) {
                 let resolution = self.packages.items_resolution()[id];
                 let (stored, tagged): (_, fn(_) -> _) = match (resolution.kind(), is_member) {
                     (ResolutionKind::Workspace(&path), true) => (path, TaggedValue::Workspace),
@@ -712,7 +702,7 @@ impl Lockfile {
                 let mut path = self.convert_windows_path(Some(dir), stored);
                 if path.is_none()
                     && resolution.tag == ResolutionTag::Folder
-                    && !self.is_trusted_folder_package(id as PackageID)
+                    && !self.is_trusted_folder_package(id)
                 {
                     path = self.convert_windows_path(None, stored);
                 }
@@ -732,7 +722,7 @@ impl Lockfile {
                 self.workspace_paths.values_mut()[i] = path;
             }
         }
-        for id in 0..self.buffers.dependencies.len() {
+        for id in self.buffers.dependencies.ids() {
             if let dependency::Value::Workspace(stored) =
                 self.buffers.dependencies[id].version.value
                 && let Some(path) = self.convert_windows_path(Some(dir), stored)
@@ -828,7 +818,7 @@ impl Lockfile {
         os: Npm::OperatingSystem,
         libc: Npm::Libc,
     ) -> bool {
-        let dep = &self.buffers.dependencies[dep_id as usize];
+        let dep = &self.buffers.dependencies[dep_id];
 
         meta.is_disabled(cpu, os, libc.for_dependency(dep.behavior))
             || !dep.behavior.is_placed(features)
@@ -845,18 +835,18 @@ impl Lockfile {
 
     /// Is this a direct dependency of the workspace root package.json?
     pub(crate) fn is_workspace_root_dependency(&self, id: DependencyID) -> bool {
-        self.packages.items_dependencies()[0].contains(id)
+        self.packages.items_dependencies()[PackageID::ROOT].contains(id)
     }
 
     /// Returns `None` for git, tarball and unversioned workspace packages, which have no version to
     /// compare.
     pub(crate) fn package_version(&self, id: PackageID) -> Option<Semver::Version> {
-        let resolution = &self.packages.items_resolution()[id as usize];
+        let resolution = &self.packages.items_resolution()[id];
         match resolution.kind() {
             ResolutionKind::Npm(npm) => Some(npm.version),
             ResolutionKind::Workspace(_) => self
                 .workspace_versions
-                .get(&self.packages.items_name_hash()[id as usize])
+                .get(&self.packages.items_name_hash()[id])
                 .copied(),
             _ => None,
         }
@@ -865,7 +855,7 @@ impl Lockfile {
     /// Returns true for an optional peer, and for a peer without an override that's bound to a
     /// version outside its range.
     pub(crate) fn is_weak_peer(&self, id: DependencyID, target: PackageID) -> bool {
-        let dependency = &self.buffers.dependencies[id as usize];
+        let dependency = &self.buffers.dependencies[id];
         if !dependency.behavior.is_peer() || dependency.behavior.is_optional_peer() {
             return dependency.behavior.is_peer();
         }
@@ -883,14 +873,13 @@ impl Lockfile {
         targets: &[crate::package_manager::UpdateTargetWorkspace],
         id: DependencyID,
     ) -> bool {
-        let pkg_id = self.get_workspace_pkg_if_workspace_dep(id);
-        if pkg_id == invalid_package_id {
+        let Some(pkg_id) = self.get_workspace_pkg_if_workspace_dep(id) else {
             return false;
-        }
+        };
         let importer = crate::package_manager::Importer::new(
-            self.packages.items_resolution()[pkg_id as usize].tag,
-            self.packages.items_name_hash()[pkg_id as usize],
-            self.packages.items_name()[pkg_id as usize].slice(self.buffers.string_bytes.as_slice()),
+            self.packages.items_resolution()[pkg_id].tag,
+            self.packages.items_name_hash()[pkg_id],
+            self.packages.items_name()[pkg_id].slice(self.buffers.string_bytes.as_slice()),
         );
         targets.iter().any(|t| t.matches(importer))
     }
@@ -898,7 +887,7 @@ impl Lockfile {
     /// Is this a direct dependency of any workspace (including workspace root)?
     /// TODO make this faster by caching the workspace package ids
     pub(crate) fn is_workspace_dependency(&self, id: DependencyID) -> bool {
-        self.get_workspace_pkg_if_workspace_dep(id) != invalid_package_id
+        self.get_workspace_pkg_if_workspace_dep(id).is_some()
     }
 
     /// Returns the packages with this name, highest version first (see `get_or_put_id`). Empty if
@@ -944,20 +933,18 @@ impl Lockfile {
 
     /// `None` for the edges `enqueue_dependency_to_root` appends outside of any package.
     pub(crate) fn get_parent_pkg_of_dependency(&self, id: DependencyID) -> Option<PackageID> {
-        (self.packages.items_dependencies().iter())
-            .position(|dependencies| dependencies.contains(id))
-            .map(|pkg_id| pkg_id as PackageID)
+        (self.packages.items_dependencies()).find_id(|dependencies| dependencies.contains(id))
     }
 
     pub(crate) fn has_equal_root_dependency(&self, dependency: &Dependency) -> bool {
         let buf = self.buffers.string_bytes.as_slice();
-        self.packages.items_dependencies()[0]
+        self.packages.items_dependencies()[PackageID::ROOT]
             .get(self.buffers.dependencies.as_slice())
             .iter()
             .any(|root_dependency| root_dependency.eql(dependency, buf, buf))
     }
 
-    pub(crate) fn get_workspace_pkg_if_workspace_dep(&self, id: DependencyID) -> PackageID {
+    pub(crate) fn get_workspace_pkg_if_workspace_dep(&self, id: DependencyID) -> Option<PackageID> {
         let packages = &self.packages;
         (packages.items_resolution().iter())
             .zip(packages.items_dependencies())
@@ -967,7 +954,7 @@ impl Lockfile {
                     ResolutionTag::Workspace | ResolutionTag::Root
                 ) && dependencies.contains(id)
             })
-            .map_or(invalid_package_id, |pkg_id| pkg_id as PackageID)
+            .map(PackageID::from_index)
     }
 
     /// Workspace packages whose node_modules must be self-contained: listed in the
@@ -981,13 +968,13 @@ impl Lockfile {
         }
         let mut out = Vec::new();
         let pkgs = &self.packages;
-        for (i, res) in pkgs.items_resolution().iter().enumerate() {
+        for (i, res) in pkgs.items_resolution().iter_enumerated() {
             if res.tag == crate::resolution::Tag::Workspace
                 && self
                     .self_contained_workspaces
                     .contains(&pkgs.items_name_hash()[i])
             {
-                out.push(i as PackageID);
+                out.push(i);
             }
         }
         out
@@ -996,7 +983,7 @@ impl Lockfile {
     /// Returns true if `pkg_id` is a workspace whose folder is outside the project. Another project
     /// may own that folder, so nothing is ever deleted from its `node_modules`.
     pub(crate) fn is_member_outside(&self, pkg_id: PackageID) -> bool {
-        let res = &self.packages.items_resolution()[pkg_id as usize];
+        let res = &self.packages.items_resolution()[pkg_id];
         let ResolutionKind::Workspace(path) = res.kind() else {
             return false;
         };
@@ -1010,20 +997,13 @@ impl Lockfile {
 
     /// The workspace (or root, 0) package that owns tree `id`: walk up until a
     /// workspace/root tree is reached and return the package it stands for.
-    pub(crate) fn owning_workspace_of_tree(&self, mut id: tree::Id) -> PackageID {
-        while id != 0 && (id as usize) < self.buffers.trees.len() {
-            let t = &self.buffers.trees[id as usize];
-            let dep_id = t.dependency_id;
-            if (dep_id as usize) < self.buffers.dependencies.len()
-                && self.buffers.dependencies[dep_id as usize]
-                    .behavior
-                    .is_workspace()
-            {
-                return self.buffers.resolutions[dep_id as usize];
-            }
-            id = t.parent;
-        }
-        0
+    pub(crate) fn owning_workspace_of_tree(&self, id: tree::Id) -> Option<PackageID> {
+        tree::ancestors(&self.buffers.trees, Some(id))
+            .filter_map(|(_, tree)| Some(tree.owner?.dependency_id))
+            .find(|&dep_id| self.buffers.dependencies[dep_id].behavior.is_workspace())
+            .map_or(Some(PackageID::ROOT), |dep_id| {
+                self.buffers.resolutions[dep_id].get()
+            })
     }
 
     /// Does the root or a workspace depend on package `id` directly?
@@ -1036,7 +1016,46 @@ impl Lockfile {
                 matches!(
                     resolution.tag,
                     ResolutionTag::Workspace | ResolutionTag::Root
-                ) && res_list.get(resolutions).contains(&id)
+                ) && id.is_in(res_list.get(resolutions))
+            })
+    }
+
+    /// Does the root or a workspace depend on the folder package `id` by its path?
+    fn is_workspace_declared_path(&self, id: PackageID) -> bool {
+        let packages = &self.packages;
+        let buf = self.buffers.string_bytes.as_slice();
+        let folder = packages.items_resolution()[id].folder();
+        let Some(folder) = join_top_level_dir(&[folder.slice(buf)]) else {
+            return false;
+        };
+        let names_folder = |parts: &[&[u8]]| {
+            join_top_level_dir(parts)
+                .is_some_and(|named| Path::relative(&named, &folder).is_empty())
+        };
+        (packages.items_resolution().iter())
+            .zip(packages.items_dependencies())
+            .any(|(resolution, declared)| {
+                let declarer_dir: &[u8] = match resolution.kind() {
+                    ResolutionKind::Root => b"",
+                    ResolutionKind::Workspace(dir) => dir.slice(buf),
+                    _ => return false,
+                };
+                declared.ids().any(|row| {
+                    self.buffers.resolutions[row] == id
+                        && crate::dedupe::effective_version(
+                            self,
+                            row,
+                            &self.buffers.dependencies[row],
+                        )
+                        .is_some_and(|version| match &version.value {
+                            // Relative to the project, or to the declarer if it is not rebased yet.
+                            dependency::Value::Folder(path) => {
+                                let path = bun_paths::from_portable(path.slice(buf));
+                                names_folder(&[&path]) || names_folder(&[declarer_dir, &path])
+                            }
+                            _ => false,
+                        })
+                })
             })
     }
 
@@ -1047,14 +1066,14 @@ impl Lockfile {
             return false;
         }
         let buf = self.buffers.string_bytes.as_slice();
-        let folder = self.packages.items_resolution()[id as usize].folder();
+        let folder = self.packages.items_resolution()[id].folder();
         let Some(selected) = join_top_level_dir(&[folder.slice(buf)]) else {
             return false;
         };
-        (self.buffers.resolutions.iter().enumerate()).any(|(row, &target)| {
+        (self.buffers.resolutions.iter_enumerated()).any(|(row, &target)| {
             let dependency = &self.buffers.dependencies[row];
             target == id
-                && crate::dedupe::applied_override(self, row as DependencyID, dependency)
+                && crate::dedupe::applied_override(self, row, dependency)
                     .and_then(|rule| match &rule.version().value {
                         dependency::Value::Folder(folder) => {
                             join_top_level_dir(&[&bun_paths::from_portable(folder.slice(buf))])
@@ -1089,17 +1108,14 @@ impl Lockfile {
         };
         (self.overrides.values().chain(self.catalogs.values())).any(names_url)
             || self.package_extensions.has_specifier(url)
-            || (packages.items_resolution().iter())
+            || (packages.items_resolution().iter_enumerated())
                 .zip(packages.items_dependencies())
-                .enumerate()
-                .any(|(id, (resolution, declared))| {
+                .any(|((id, resolution), declared)| {
                     declared.get(dependencies).iter().any(names_url)
                         && match resolution.tag {
                             ResolutionTag::Root | ResolutionTag::Workspace => true,
                             // One that only an override selects may be resolved too late.
-                            ResolutionTag::Folder => {
-                                self.is_workspace_declared_package(id as PackageID)
-                            }
+                            ResolutionTag::Folder => self.is_workspace_declared_path(id),
                             _ => false,
                         }
                 })
@@ -1107,7 +1123,7 @@ impl Lockfile {
 
     /// See `is_dependency_of_local_package`.
     pub(crate) fn is_local_declarer(&self, id: PackageID) -> bool {
-        match self.packages.items_resolution()[id as usize].tag {
+        match self.packages.items_resolution()[id].tag {
             ResolutionTag::Root | ResolutionTag::Workspace => true,
             ResolutionTag::Folder => {
                 self.is_workspace_declared_package(id) || self.is_override_selected_package(id)
@@ -1125,7 +1141,7 @@ impl Lockfile {
             return true;
         }
         let buf = self.buffers.string_bytes.as_slice();
-        let dep = &self.buffers.dependencies[id as usize];
+        let dep = &self.buffers.dependencies[id];
         self.overrides
             .contains_name(dep.name_hash, dep.name.slice(buf), buf)
     }
@@ -1133,28 +1149,25 @@ impl Lockfile {
     /// Returns true if dependency `id` is a `file:` folder inside the package that declares it. The
     /// lifecycle scripts of such a folder aren't run.
     pub fn is_folder_inside_declarer(&self, id: DependencyID) -> bool {
-        let target = self.buffers.resolutions[id as usize] as usize;
-        target < self.packages.len()
-            && self.packages.items_resolution()[target].tag == ResolutionTag::Folder
+        let target = self.buffers.resolutions[id];
+        (self.packages.items_resolution().get(target))
+            .is_some_and(|resolution| resolution.tag == ResolutionTag::Folder)
             && !self.is_trusted_folder_dependency(id)
     }
 
     /// Returns true if `is_trusted_folder_dependency` holds for any dependency that resolves to
     /// `id`, whether or not this install links it.
     pub(crate) fn is_trusted_folder_package(&self, id: PackageID) -> bool {
-        (0..self.buffers.resolutions.len()).any(|dep_id| {
-            self.buffers.resolutions[dep_id] == id
-                && self.is_trusted_folder_dependency(dep_id as DependencyID)
-        })
+        (self.buffers.resolutions.iter_enumerated())
+            .any(|(dep_id, &target)| target == id && self.is_trusted_folder_dependency(dep_id))
     }
 
     /// Does this tree id belong to a workspace (including workspace root)?
     /// TODO(dylan-conway) fix!
     pub(crate) fn is_workspace_tree_id(&self, id: tree::Id) -> bool {
-        id == 0
-            || self.buffers.dependencies[self.buffers.trees[id as usize].dependency_id as usize]
-                .behavior
-                .is_workspace()
+        self.tree_owner(id).is_none_or(|owner| {
+            (self.buffers.dependencies[owner.dependency_id].behavior).is_workspace()
+        })
     }
 
     /// The folder dependencies of a `file:` folder are relative to the project root, not to the
@@ -1166,17 +1179,17 @@ impl Lockfile {
     /// Returns true if tree `id` is the `node_modules` of the project or of a workspace. Users
     /// sometimes make that folder a symlink to another volume or to a store.
     pub(crate) fn is_importer_tree_id(&self, id: tree::Id) -> bool {
-        id == 0 || self.tree_owner_tag(id) == Some(ResolutionTag::Workspace)
+        id == tree::Id::ROOT || self.tree_owner_tag(id) == Some(ResolutionTag::Workspace)
+    }
+
+    fn tree_owner(&self, id: tree::Id) -> Option<tree::Owner> {
+        self.buffers.trees.get(id)?.owner
     }
 
     fn tree_owner_tag(&self, id: tree::Id) -> Option<ResolutionTag> {
-        if id == 0 {
-            return None;
-        }
-        let dependency_id = self.buffers.trees[id as usize].dependency_id;
-        let package_id = self.buffers.resolutions[dependency_id as usize];
-        (package_id != invalid_package_id)
-            .then(|| self.packages.items_resolution()[package_id as usize].tag)
+        let dependency_id = self.tree_owner(id)?.dependency_id;
+        let package_id = self.buffers.resolutions[dependency_id].get()?;
+        Some(self.packages.items_resolution()[package_id].tag)
     }
 
     /// A folder's `node_modules` isn't copied, so the linkers link these to
@@ -1205,7 +1218,7 @@ impl Lockfile {
     }
 
     pub(crate) fn is_overridden_dependency(&self, id: DependencyID) -> bool {
-        let dependency = &self.buffers.dependencies[id as usize];
+        let dependency = &self.buffers.dependencies[id];
         self.overrides.get(self, id, dependency.name_hash).is_some()
     }
 
@@ -1215,7 +1228,7 @@ impl Lockfile {
         workspace_name_hash: Option<PackageNameHash>,
     ) -> PackageID {
         let Some(workspace_name_hash) = workspace_name_hash else {
-            return 0;
+            return PackageID::ROOT;
         };
         let packages = &self.packages;
         (packages.items_resolution().iter())
@@ -1224,7 +1237,7 @@ impl Lockfile {
                 res.tag == ResolutionTag::Workspace && *name_hash == workspace_name_hash
             })
             // should not hit this, default to root just in case
-            .map_or(0, |i| i as PackageID)
+            .map_or(PackageID::ROOT, PackageID::from_index)
     }
 
     /// The workspaces whose dependency lists `request` names: the ones that received it under `--filter` / `-r`, else the cwd's.
@@ -1256,11 +1269,12 @@ impl Lockfile {
             let workspace_ids =
                 self.workspaces_of_update_request(pending, workspace_name_hash, update);
             for &workspace_package_id in &workspace_ids {
-                let dep_list = self.packages.items_dependencies()[workspace_package_id as usize];
-                let res_list = self.packages.items_resolutions()[workspace_package_id as usize];
+                let dep_list = self.packages.items_dependencies()[workspace_package_id];
+                let res_list = self.packages.items_resolutions()[workspace_package_id];
                 let workspace_deps: &[Dependency] =
                     dep_list.get(self.buffers.dependencies.as_slice());
-                let resolved_ids: &[PackageID] = res_list.get(self.buffers.resolutions.as_slice());
+                let resolved_ids: &[OptionalPackageID] =
+                    res_list.get(self.buffers.resolutions.as_slice());
                 debug_assert_eq!(resolved_ids.len(), workspace_deps.len());
                 for (&package_id, dep) in resolved_ids.iter().zip(workspace_deps.iter()) {
                     // The root's implicit `workspaces` rows are not package.json entries.
@@ -1268,15 +1282,18 @@ impl Lockfile {
                         continue;
                     }
                     if update.matches(dep, string_buf) {
-                        if package_id as usize > self.packages.len() {
+                        let Some(package_id) =
+                            (package_id.get()).filter(|id| id.index() <= self.packages.len())
+                        else {
                             // `-r` binds the request once per workspace, so clear what another
                             // workspace's entry bound.
-                            update.package_id = invalid_package_id;
+                            if let VersionSource::Lockfile(bound) = &mut update.source {
+                                *bound = None;
+                            }
                             continue;
-                        }
-                        update.input = None;
+                        };
                         update.version = dep.version.clone();
-                        update.package_id = package_id;
+                        update.source = VersionSource::Lockfile(Some(package_id));
 
                         continue 'request_updated;
                     }
@@ -1294,7 +1311,7 @@ impl Lockfile {
     pub(crate) fn clean_with_logger(
         &mut self,
         options: &PackageManagerOptions,
-        preinstall_state: &mut [Install::PreinstallState],
+        preinstall_state: &mut IdSlice<PackageID, Install::PreinstallState>,
         aliases: &mut NpmAliasMap,
         log: &bun_ast::Log,
         log_level: LogLevel,
@@ -1313,7 +1330,7 @@ impl Lockfile {
 
         // preinstall_state is used during installPackages. the indexes(package ids) need
         // to be remapped.
-        let old_preinstall_state = Box::from(&*preinstall_state);
+        let old_preinstall_state = IdVec::from(preinstall_state.to_vec());
         preinstall_state.fill(Install::PreinstallState::Unknown);
 
         let mut new: Box<Lockfile> = Box::default();
@@ -1321,7 +1338,7 @@ impl Lockfile {
             .ensure_total_capacity(old.string_pool.capacity());
         new.package_index
             .ensure_total_capacity(old.package_index.capacity());
-        new.packages.ensure_total_capacity(old.packages.len())?;
+        new.packages.set_capacity(old.packages.len())?;
         new.buffers.preallocate(&old.buffers);
         new.patched_dependencies
             .ensure_total_capacity(old.patched_dependencies.count());
@@ -1339,7 +1356,7 @@ impl Lockfile {
         // Step 1. Recreate the lockfile with only the packages that are still alive
         let root = old.root_package().ok_or(crate::Error::NoPackage)?;
 
-        let mut package_id_mapping = vec![invalid_package_id; old.packages.len()];
+        let mut package_id_mapping = IdVec::from_elem(OptionalPackageID::NONE, old.packages.len());
         let mut cloner = Cloner {
             old: &mut *old,
             lockfile: &mut *new,
@@ -1419,12 +1436,15 @@ impl Lockfile {
         // no longer be used by any dependency. With a frozen lockfile it is kept, because older
         // versions of Bun saved it and the hash in their bun.lockb covers it.
         if moved_a_row {
-            let held =
-                reachable::packages(&new, &new.buffers.resolutions, reachable::Options::all(0));
+            let held = reachable::packages(
+                &new,
+                &new.buffers.resolutions,
+                reachable::Options::all(PackageID::ROOT),
+            );
             if held.count() < new.packages.len() {
                 // The second pass removes nothing else: a weak peer keeps the package it is bound
                 // to.
-                new.held_at_load = DynamicBitSet::init_empty(new.packages.len())?;
+                new.held_at_load = IdSet::init_empty(new.packages.len())?;
                 return new.clean_with_logger(options, preinstall_state, aliases, log, log_level);
             }
         }
@@ -1522,9 +1542,9 @@ pub struct Cloner<'a> {
     pub(crate) weak_peers: PendingResolutions,
     pub lockfile: &'a mut Lockfile,
     pub(crate) old: &'a mut Lockfile,
-    pub(crate) mapping: &'a mut [PackageID],
-    pub(crate) old_preinstall_state: Box<[Install::PreinstallState]>,
-    pub(crate) preinstall_state: &'a mut [Install::PreinstallState],
+    pub(crate) mapping: &'a mut IdSlice<PackageID, OptionalPackageID>,
+    pub(crate) old_preinstall_state: IdVec<PackageID, Install::PreinstallState>,
+    pub(crate) preinstall_state: &'a mut IdSlice<PackageID, Install::PreinstallState>,
 }
 
 impl<'a> Cloner<'a> {
@@ -1534,12 +1554,10 @@ impl<'a> Cloner<'a> {
         let name_hashes = self.old.packages.items_name_hash();
         let dependencies = self.lockfile.buffers.dependencies.as_slice();
         let index = self.weak_peers.iter().position(|peer| {
-            self.mapping[peer.old_resolution as usize] == invalid_package_id
-                && !dependencies[peer.resolve_id as usize]
-                    .behavior
-                    .is_optional_peer()
+            self.mapping[peer.old_resolution].is_none()
+                && !dependencies[peer.resolve_id].behavior.is_optional_peer()
                 && (self.lockfile)
-                    .packages_named(name_hashes[peer.old_resolution as usize])
+                    .packages_named(name_hashes[peer.old_resolution])
                     .is_empty()
         })?;
         Some(self.weak_peers.swap_remove(index))
@@ -1548,25 +1566,24 @@ impl<'a> Cloner<'a> {
     /// Returns whether hoisting rebound a dependency to a different package than the one that was
     /// copied for it. Always false with a frozen lockfile, where the caller does not need to know.
     pub(crate) fn flush(&mut self, log: &bun_ast::Log, frozen: bool) -> Result<bool, BunError> {
-        let max_package_id = self.old.packages.len();
         while let Some(to_clone) = (self.clone_queue.pop()).or_else(|| self.peer_on_last_copy()) {
-            let mapping = self.mapping[to_clone.old_resolution as usize];
-            if (mapping as usize) < max_package_id {
-                self.lockfile.buffers.resolutions[to_clone.resolve_id as usize] = mapping;
+            let mapping = self.mapping[to_clone.old_resolution];
+            if mapping.within(self.mapping).is_some() {
+                self.lockfile.buffers.resolutions[to_clone.resolve_id] = mapping;
                 continue;
             }
 
-            let old_package = *self.old.packages.get(to_clone.old_resolution as usize);
+            let old_package = *self.old.packages.get(to_clone.old_resolution.index());
 
             let new_id = old_package.clone(self)?;
-            self.lockfile.buffers.resolutions[to_clone.resolve_id as usize] = new_id;
+            self.lockfile.buffers.resolutions[to_clone.resolve_id] = new_id.into();
         }
 
         // bun.lock.rs binds these before hoisting; the hoist below has to see the same bindings.
         for pending in self.weak_peers.drain(..) {
-            let mapping = self.mapping[pending.old_resolution as usize];
-            if (mapping as usize) < max_package_id {
-                self.lockfile.buffers.resolutions[pending.resolve_id as usize] = mapping;
+            let mapping = self.mapping[pending.old_resolution];
+            if mapping.within(self.mapping).is_some() {
+                self.lockfile.buffers.resolutions[pending.resolve_id] = mapping;
             }
         }
 
@@ -1576,7 +1593,7 @@ impl<'a> Cloner<'a> {
             self.lockfile.resolve(log)?;
             moved_a_row = copied.is_some_and(|copied| {
                 (copied.iter().zip(&self.lockfile.buffers.resolutions))
-                    .any(|(&before, &after)| before != after && before != invalid_package_id)
+                    .any(|(&before, &after)| before != after && before.is_some())
             });
         }
 
@@ -1616,7 +1633,7 @@ impl Lockfile {
     /// Moves `resolutions` back into `buffers` and stores the result of `hoist`.
     fn finish_hoist(
         &mut self,
-        resolutions: Vec<PackageID>,
+        resolutions: ResolutionList,
         result: Result<(tree::CleanResult, tree::Hoisted), tree::SubtreeError>,
     ) -> Result<tree::Hoisted, tree::SubtreeError> {
         self.buffers.resolutions = resolutions;
@@ -1631,7 +1648,7 @@ impl Lockfile {
     /// platform.
     pub(crate) fn hoist<const METHOD: tree::BuilderMethod>(
         &self,
-        resolutions: &mut [PackageID],
+        resolutions: &mut IdSlice<DependencyID, OptionalPackageID>,
         log: &bun_ast::Log,
         filter: Option<tree::InstallFilter<'_>>,
         layout: tree::Layout,
@@ -1655,7 +1672,7 @@ impl Lockfile {
             pending_peers: Default::default(),
             late_bound_peer: false,
             bundle_placed: false,
-            walked: DynamicBitSet::init_empty(self.packages.len())?,
+            walked: IdSet::init_empty(self.packages.len())?,
             served: Default::default(),
             list: Default::default(),
             sort_buf: Default::default(),
@@ -1673,13 +1690,11 @@ impl Lockfile {
             linked: Default::default(),
         };
 
-        Tree::default().process_subtree(tree::ROOT_DEP_ID, tree::INVALID_ID, &mut builder)?;
+        Tree::process_subtree(None, tree::Id::ROOT, &mut builder)?;
 
         // This goes breadth-first
         while let Some(item) = builder.queue.read_item() {
-            use tree::BuilderEntryColumns as _;
-            let tree = builder.list.items_tree()[item.tree_id as usize];
-            tree.process_subtree(item.dependency_id, item.hoist_root_id, &mut builder)?;
+            Tree::process_subtree(Some(item.owner), item.hoist_root_id, &mut builder)?;
         }
 
         tree::bind_served_peers(
@@ -1725,7 +1740,7 @@ impl PackageManager {
 #[derive(Clone, Copy)]
 pub struct PendingResolution {
     pub(crate) old_resolution: PackageID,
-    pub(crate) resolve_id: PackageID,
+    pub(crate) resolve_id: DependencyID,
 }
 
 pub(crate) type PendingResolutions = Vec<PendingResolution>;
@@ -1789,7 +1804,7 @@ impl PackageManager {
             ..
         } = lockfile.packages.split_mut();
 
-        for i in 0..len {
+        for i in PackageID::range(0..len) {
             let pkg_name = pkg_names[i];
             let pkg_name_hash = pkg_name_hashes[i];
             let pkg_res = pkg_resolutions[i];
@@ -1798,7 +1813,7 @@ impl PackageManager {
             let ResolutionKind::Npm(npm) = pkg_res.kind() else {
                 continue;
             };
-            if only.is_some_and(|only| !only.contains(&(i as PackageID))) {
+            if only.is_some_and(|only| !i.is_in(only)) {
                 continue;
             }
             let pkg_name_str = pkg_name.slice(lockfile.buffers.string_bytes.as_slice());
@@ -1857,7 +1872,7 @@ impl PackageManager {
                         .any(|name| name.hash == name_hash)
                 });
                 if !declares {
-                    added_by_extensions.push((i as PackageID, name_hash, kind));
+                    added_by_extensions.push((i, name_hash, kind));
                 }
             }
 
@@ -1904,7 +1919,7 @@ impl PackageManager {
 pub struct Printer<'a> {
     pub lockfile: &'a Lockfile,
     pub(crate) options: &'a PackageManagerOptions,
-    pub(crate) successfully_installed: Option<&'a DynamicBitSet>,
+    pub(crate) successfully_installed: Option<&'a IdSet<PackageID>>,
     pub(crate) updates: &'a [UpdateRequest],
 }
 
@@ -2058,7 +2073,7 @@ impl Lockfile {
     /// The integrity hash that the lockfile records for the registry package `name@version`.
     pub fn npm_integrity(&self, name: &[u8], version: Semver::Version) -> Option<crate::Integrity> {
         let resolutions = self.packages.items_resolution();
-        let id = (0..resolutions.len()).find(|&id| {
+        let id = resolutions.ids().find(|&id| {
             matches!(resolutions[id].kind(), ResolutionKind::Npm(npm) if npm.version.eql(version))
                 && self.str(&self.packages.items_name()[id]) == name
         })?;
@@ -2201,24 +2216,24 @@ impl Lockfile {
             converted_rows: None,
             patched_dependencies: PatchedDependenciesMap::default(),
             saved_config_version: None,
-            loaded_package_count: 0,
-            held_at_load: DynamicBitSet::default(),
-            exact_pinned: DynamicBitSet::default(),
-            only_bundled: DynamicBitSet::default(),
+            loaded_package_count: PackageID::new(0),
+            held_at_load: IdSet::default(),
+            exact_pinned: IdSet::default(),
+            only_bundled: IdSet::default(),
         }
     }
 
     /// Call once after `load_lockfile_from_cwd`, before a resolution is re-pointed or a package appended.
     pub(crate) fn mark_loaded_packages(&mut self) -> Result<(), AllocError> {
         let packages_len = self.packages.len();
-        self.loaded_package_count = packages_len as PackageID;
-        let mut held = DynamicBitSet::init_empty(packages_len)?;
+        self.loaded_package_count = PackageID::from_index(packages_len);
+        let mut held = IdSet::init_empty(packages_len)?;
         let rows = self.buffers.dependencies.len();
-        for (id, &package_id) in self.buffers.resolutions.iter().enumerate().take(rows) {
-            if (package_id as usize) < packages_len
-                && !self.is_weak_peer(id as DependencyID, package_id)
+        for (id, &package_id) in self.buffers.resolutions.iter_enumerated().take(rows) {
+            if let Some(package_id) = package_id.within_set(&held)
+                && !self.is_weak_peer(id, package_id)
             {
-                held.set(package_id as usize);
+                held.set(package_id);
             }
         }
         self.held_at_load = held;
@@ -2232,36 +2247,33 @@ impl Lockfile {
     /// workspaces this lockfile records, links it. Ranges bound to a workspace any other way (a peer
     /// that took a sibling's version, an override) stay ranges, as they do in a reparse.
     pub(crate) fn tag_workspace_links(&mut self, link_workspace_packages: bool) {
-        const ROOT: PackageID = 0;
         let pkg_resolutions = self.packages.items_resolution();
         // Most projects have no workspace and no dependency on the project itself.
         if !(pkg_resolutions.iter().skip(1))
             .any(|res| matches!(res.tag, ResolutionTag::Root | ResolutionTag::Workspace))
-            && !self.buffers.resolutions.contains(&ROOT)
+            && !PackageID::ROOT.is_in(&self.buffers.resolutions)
         {
             return;
         }
         let root_rows = self.packages.items_dependencies().first();
-        let is_local_row = |dep_id: usize| {
+        let is_local_row = |dep_id: DependencyID| {
             (self.packages.items_dependencies().iter())
                 .zip(pkg_resolutions)
                 .any(|(rows, owner)| {
-                    rows.contains(dep_id as DependencyID)
+                    rows.contains(dep_id)
                         && matches!(owner.tag, ResolutionTag::Root | ResolutionTag::Workspace)
                 })
         };
         let buf = self.buffers.string_bytes.as_slice();
-        for (dep_id, (dep, &pkg_id)) in self
+        for ((dep_id, dep), &pkg_id) in self
             .buffers
             .dependencies
-            .iter_mut()
+            .iter_enumerated_mut()
             .zip(self.buffers.resolutions.iter())
-            .enumerate()
         {
-            if pkg_id as usize >= pkg_resolutions.len() {
+            let Some(res) = pkg_resolutions.get(pkg_id) else {
                 continue;
-            }
-            let res = &pkg_resolutions[pkg_id as usize];
+            };
             // The root package's path.
             if res.tag == ResolutionTag::Root && dep.version.tag() == dependency::Tag::Workspace {
                 dep.version.value = dependency::Value::Workspace(SemverString::from(b"."));
@@ -2315,13 +2327,11 @@ impl Lockfile {
                                 .is_none()))
                 }
                 // For the root, the workspace of that name wins over a `file:` folder.
-                dependency::Value::Folder(_) => {
-                    root_rows.is_some_and(|root| root.contains(dep_id as DependencyID))
-                }
+                dependency::Value::Folder(_) => root_rows.is_some_and(|root| root.contains(dep_id)),
                 // It also wins over a dist-tag of a package with the workspace's name. An `npm:`
                 // alias stays a dist-tag, as it does when package.json is parsed.
                 dependency::Value::DistTag(dist_tag) => {
-                    root_rows.is_some_and(|root| root.contains(dep_id as DependencyID))
+                    root_rows.is_some_and(|root| root.contains(dep_id))
                         && self.workspace_paths.contains(&dep.name_hash)
                         && (dist_tag.name).eql(dep.name, buf, buf)
                 }
@@ -2337,7 +2347,7 @@ impl Lockfile {
     /// Undoes `tag_workspace_links` for one dependency. Returns false for a `workspace:` specifier,
     /// which that pass didn't tag.
     pub(crate) fn untag_workspace_link(&mut self, dep_id: DependencyID) -> bool {
-        let dep = &self.buffers.dependencies[dep_id as usize];
+        let dep = &self.buffers.dependencies[dep_id];
         if dep.version.tag() != dependency::Tag::Workspace {
             return true;
         }
@@ -2347,7 +2357,7 @@ impl Lockfile {
             .sliced(self.buffers.string_bytes.as_slice());
         match dependency::parse(dep.name, dep.name_hash, sliced.slice, &sliced, None, None) {
             Some(version) if version.tag() == dependency::Tag::Npm => {
-                self.buffers.dependencies[dep_id as usize].version = version;
+                self.buffers.dependencies[dep_id].version = version;
                 true
             }
             _ => false,
@@ -2361,7 +2371,7 @@ impl Lockfile {
         dep_id: DependencyID,
         link_workspace_packages: bool,
     ) -> bool {
-        let dependency = &self.buffers.dependencies[dep_id as usize];
+        let dependency = &self.buffers.dependencies[dep_id];
         let version = &dependency.version;
         let dependency::Value::Workspace(path) = &version.value else {
             return false;
@@ -2387,30 +2397,28 @@ impl Lockfile {
                 return false;
             }
         }
-        let Some(id) = (self.packages.items_resolution().iter()).position(
+        let Some(id) = (self.packages.items_resolution()).find_id(
             |res| matches!(res.kind(), ResolutionKind::Workspace(dir) if dir.slice(buf) == path),
         ) else {
             return false;
         };
-        let bound = &mut self.buffers.resolutions[dep_id as usize];
-        core::mem::replace(bound, id as PackageID) != id as PackageID
+        let bound = &mut self.buffers.resolutions[dep_id];
+        core::mem::replace(bound, id.into()) != id
     }
 
     #[inline]
     pub(crate) fn mark_exact_pin(&mut self, id: PackageID) {
-        let i = id as usize;
-        if self.exact_pinned.bit_length() <= i {
-            bun_core::handle_oom(self.exact_pinned.resize(i + 1, false));
+        if self.exact_pinned.bit_length() <= id.index() {
+            bun_core::handle_oom(self.exact_pinned.resize(id.index() + 1, false));
         }
-        self.exact_pinned.set(i);
+        self.exact_pinned.set(id);
     }
 
     pub(crate) fn mark_only_bundled(&mut self, id: PackageID) {
-        let i = id as usize;
-        if self.only_bundled.bit_length() <= i {
-            bun_core::handle_oom(self.only_bundled.resize(i + 1, false));
+        if self.only_bundled.bit_length() <= id.index() {
+            bun_core::handle_oom(self.only_bundled.resize(id.index() + 1, false));
         }
-        self.only_bundled.set(i);
+        self.only_bundled.set(id);
     }
 
     /// Returns true if the dependency is bundled, or if its owner is only used inside bundles.
@@ -2421,21 +2429,17 @@ impl Lockfile {
     ) -> bool {
         behavior.is_bundled()
             || (self.is_in_unplaced_subtree(id)
-                && self.get_parent_pkg_of_dependency(id).is_some_and(|owner| {
-                    self.only_bundled
-                        .is_set_allow_out_of_bound(owner as usize, false)
-                }))
+                && self
+                    .get_parent_pkg_of_dependency(id)
+                    .is_some_and(|owner| self.only_bundled.is_set_allow_out_of_bound(owner, false)))
     }
 
     /// See `Scratch::unplaced_subtree`.
     pub(crate) fn mark_unplaced_subtree(&mut self, dependencies: DependencySlice) {
-        let range = bun_collections::bit_set::Range {
-            start: dependencies.begin() as usize,
-            end: dependencies.end() as usize,
-        };
+        let range = DependencyID::new(dependencies.begin())..DependencyID::new(dependencies.end());
         let unplaced_subtree = &mut self.scratch.unplaced_subtree;
-        if unplaced_subtree.bit_length() < range.end {
-            bun_core::handle_oom(unplaced_subtree.resize(range.end, false));
+        if unplaced_subtree.bit_length() < range.end.index() {
+            bun_core::handle_oom(unplaced_subtree.resize(range.end.index(), false));
         }
         unplaced_subtree.set_range_value(range, true);
     }
@@ -2444,7 +2448,7 @@ impl Lockfile {
     pub(crate) fn is_in_unplaced_subtree(&self, id: DependencyID) -> bool {
         self.scratch
             .unplaced_subtree
-            .is_set_allow_out_of_bound(id as usize, false)
+            .is_set_allow_out_of_bound(id, false)
     }
 
     /// See `Scratch::refreshing`.
@@ -2454,14 +2458,12 @@ impl Lockfile {
         if refreshing.bit_length() < rows {
             bun_core::handle_oom(refreshing.resize(rows, false));
         }
-        refreshing.set(id as usize);
+        refreshing.set(id);
     }
 
     #[inline]
     pub(crate) fn is_refreshing(&self, id: DependencyID) -> bool {
-        self.scratch
-            .refreshing
-            .is_set_allow_out_of_bound(id as usize, false)
+        self.scratch.refreshing.is_set_allow_out_of_bound(id, false)
     }
 
     /// The resolve has an answer for `id`. Returns false if `id` was not being refreshed.
@@ -2469,7 +2471,7 @@ impl Lockfile {
     pub(crate) fn take_refreshing(&mut self, id: DependencyID) -> bool {
         let was_refreshing = self.is_refreshing(id);
         if was_refreshing {
-            self.scratch.refreshing.unset(id as usize);
+            self.scratch.refreshing.unset(id);
         }
         was_refreshing
     }
@@ -2477,13 +2479,13 @@ impl Lockfile {
     /// Returns true if `id` has no package, or keeps the one of bun.lock only until it is resolved.
     #[inline]
     pub(crate) fn awaits_resolve(&self, id: DependencyID) -> bool {
-        self.buffers.resolutions[id as usize] == invalid_package_id || self.is_refreshing(id)
+        self.buffers.resolutions[id].is_none() || self.is_refreshing(id)
     }
 
     /// The source of `id` was read, and it has no package for it: the one of bun.lock goes.
     pub(crate) fn unbind_refreshing(&mut self, id: DependencyID) {
         if self.take_refreshing(id) {
-            self.buffers.resolutions[id as usize] = invalid_package_id;
+            self.buffers.resolutions[id] = OptionalPackageID::NONE;
         }
     }
 
@@ -2494,16 +2496,17 @@ impl Lockfile {
             return kept;
         }
         let resolutions = self.buffers.resolutions.as_slice();
-        let stays = reachable::packages(self, resolutions, reachable::Options::all(0));
-        for (declarer, rows) in self.packages.items_dependencies().iter().enumerate() {
+        let stays =
+            reachable::packages(self, resolutions, reachable::Options::all(PackageID::ROOT));
+        for (declarer, rows) in self.packages.items_dependencies().iter_enumerated() {
             if !stays.is_set(declarer) {
                 continue;
             }
-            for row in rows.begin()..rows.end() {
-                let package_id = resolutions[row as usize];
+            for row in rows.ids() {
+                let package_id = resolutions[row];
                 if self.is_refreshing(row)
-                    && (package_id as usize) < self.packages.len()
-                    && !kept.contains(&package_id)
+                    && let Some(package_id) = package_id.within(self.packages.items_name())
+                    && !package_id.is_in(&kept)
                 {
                     kept.push(package_id);
                 }
@@ -2536,7 +2539,7 @@ impl Lockfile {
             return found;
         }
         let id = self.find_package_id(name_hash, None, resolution, false)?;
-        self.only_bundled.unset(id as usize);
+        self.only_bundled.unset(id);
         Some(id)
     }
 
@@ -2548,7 +2551,7 @@ impl Lockfile {
         skip_only_bundled: bool,
     ) -> Option<PackageID> {
         let entry = self.package_index.get(&name_hash)?;
-        let resolutions: &[Resolution] = self.packages.items_resolution();
+        let resolutions: &IdSlice<PackageID, Resolution> = self.packages.items_resolution();
         let npm_version = version.and_then(|v| v.try_npm()).map(|npm| &npm.version);
         let buf = self.buffers.string_bytes.as_slice();
 
@@ -2556,7 +2559,7 @@ impl Lockfile {
         // queue order, so which versions one finds here does not depend on which manifest arrived
         // first.
         let try_satisfies_dedupe = |id: PackageID| -> bool {
-            let ResolutionKind::Npm(existing) = resolutions[id as usize].kind() else {
+            let ResolutionKind::Npm(existing) = resolutions[id].kind() else {
                 return false;
             };
             if !npm_version.is_some_and(|range| range.satisfies(existing.version, buf, buf)) {
@@ -2565,25 +2568,19 @@ impl Lockfile {
             // A range only moves down from the major version it would pick itself onto a version
             // that bun.lock already had, or that some dependency asks for exactly.
             id < self.loaded_package_count
-                || self
-                    .exact_pinned
-                    .is_set_allow_out_of_bound(id as usize, false)
+                || self.exact_pinned.is_set_allow_out_of_bound(id, false)
                 || match resolution.kind() {
                     ResolutionKind::Npm(npm) => existing.version.major >= npm.version.major,
                     _ => true,
                 }
         };
         let skipped = |id: PackageID| -> bool {
-            skip_only_bundled
-                && self
-                    .only_bundled
-                    .is_set_allow_out_of_bound(id as usize, false)
+            skip_only_bundled && self.only_bundled.is_set_allow_out_of_bound(id, false)
         };
 
         entry.as_slice().iter().copied().find(|&id| {
-            debug_assert!((id as usize) < resolutions.len());
-            !skipped(id)
-                && (resolutions[id as usize].eql(resolution, buf, buf) || try_satisfies_dedupe(id))
+            debug_assert!(resolutions.has(id));
+            !skipped(id) && (resolutions[id].eql(resolution, buf, buf) || try_satisfies_dedupe(id))
         })
     }
 
@@ -2598,14 +2595,14 @@ impl Lockfile {
         if let MapEntry::Occupied(same_name) = &entry {
             let resolutions = self.packages.items_resolution();
             if let Some(&existing_id) = (same_name.get().as_slice().iter())
-                .find(|&&id| pkg.resolution.eql(&resolutions[id as usize], buf, buf))
+                .find(|&&id| pkg.resolution.eql(&resolutions[id], buf, buf))
             {
                 pkg.meta.id = existing_id;
                 return Ok(existing_id);
             }
         }
 
-        let new_id: PackageID = PackageID::try_from(self.packages.len()).expect("int cast");
+        let new_id = PackageID::new(u32::try_from(self.packages.len()).expect("int cast"));
         pkg.meta.id = new_id;
         self.packages.append(*pkg)?;
         match entry {
@@ -2633,7 +2630,7 @@ impl Lockfile {
     }
 
     pub(crate) fn append_package(&mut self, package_: &Package) -> Result<Package, AllocError> {
-        let id: PackageID = self.packages.len() as PackageID;
+        let id = PackageID::from_index(self.packages.len());
         self.append_package_with_id(package_, id)
     }
 
@@ -2705,9 +2702,9 @@ pub struct Scratch {
     pub(crate) duplicate_checker_map: DuplicateCheckerMap,
     pub(crate) dependency_list_queue: DependencyQueue,
     /// `bit[dependency_id]`: this resolve reached it below a dependency that the installers filter.
-    pub(crate) unplaced_subtree: DynamicBitSet,
+    pub(crate) unplaced_subtree: IdSet<DependencyID>,
     /// `bit[dependency_id]`: it keeps its bun.lock package until its source is read again.
-    pub(crate) refreshing: DynamicBitSet,
+    pub(crate) refreshing: IdSet<DependencyID>,
 }
 
 pub(crate) type DuplicateCheckerMap =
@@ -2751,7 +2748,7 @@ impl Lane {
     #[inline]
     fn finish_rows_before(&mut self, next: DependencyID) {
         let head = self.items.peek_item_mut(0);
-        head.rows = DependencySlice::new(next, head.rows.end() - next);
+        head.rows = DependencySlice::new(next.get(), head.rows.end() - next.get());
         if head.rows.len == 0 {
             self.items.discard(1);
             self.finished += 1;
@@ -2813,7 +2810,7 @@ impl DependencyQueue {
     ) -> Result<(), AllocError> {
         self.asked_as.put(id, dependency);
         self.push(QueuedRows {
-            rows: DependencySlice::new(id, 1),
+            rows: DependencySlice::new(id.get(), 1),
             install_peer,
             from_command: true,
         })
@@ -2869,7 +2866,7 @@ impl DependencyQueue {
     pub(crate) fn finish_rows_before(&mut self, head: QueuedRows, next: DependencyID) {
         if head.from_command {
             if !self.asked_as.is_empty() {
-                for id in head.rows.begin()..next {
+                for id in DependencyID::range(head.rows.begin() as usize..next.index()) {
                     drop(self.asked_as.remove(&id));
                 }
             }
@@ -2899,8 +2896,8 @@ impl Scratch {
         Scratch {
             dependency_list_queue: DependencyQueue::init(),
             duplicate_checker_map: DuplicateCheckerMap::default(),
-            unplaced_subtree: DynamicBitSet::default(),
-            refreshing: DynamicBitSet::default(),
+            unplaced_subtree: IdSet::default(),
+            refreshing: IdSet::default(),
         }
     }
 }
@@ -2917,7 +2914,7 @@ impl Scratch {
 pub(crate) struct LockfileFields<'a> {
     pub(crate) packages: &'a mut PackageList,
     pub(crate) dependencies: &'a mut DependencyList,
-    pub(crate) resolutions: &'a mut PackageIDList,
+    pub(crate) resolutions: &'a mut ResolutionList,
     pub(crate) overrides: &'a mut OverrideMap,
     pub(crate) catalogs: &'a mut CatalogMap,
     pub(crate) workspace_paths: &'a mut NameHashMap,
@@ -3012,7 +3009,7 @@ pub mod package_index {
 
     pub enum Entry {
         Id(PackageID),
-        Ids(PackageIDList),
+        Ids(Vec<PackageID>),
     }
 
     impl Entry {
@@ -3025,16 +3022,20 @@ pub mod package_index {
 
         /// Keeps the ids sorted by descending resolution. `id` goes after the ids that it's equal
         /// to.
-        pub(super) fn insert(&mut self, id: PackageID, resolutions: &[Resolution], buf: &[u8]) {
+        pub(super) fn insert(
+            &mut self,
+            id: PackageID,
+            resolutions: &IdSlice<PackageID, Resolution>,
+            buf: &[u8],
+        ) {
             let at = (self.as_slice().iter())
                 .position(|&existing_id| {
-                    resolutions[id as usize].order(&resolutions[existing_id as usize], buf, buf)
-                        == Ordering::Greater
+                    resolutions[id].order(&resolutions[existing_id], buf, buf) == Ordering::Greater
                 })
                 .unwrap_or(self.as_slice().len());
             match self {
                 Entry::Id(existing_id) => {
-                    let mut ids = PackageIDList::with_capacity(8);
+                    let mut ids = Vec::with_capacity(8);
                     ids.push(*existing_id);
                     ids.insert(at, id);
                     *self = Entry::Ids(ids);
@@ -3084,8 +3085,8 @@ impl FormatVersion {
 
 struct EqlSorter<'a> {
     pub string_buf: &'a [u8],
-    pub pkg_names: &'a [SemverString],
-    pub pkg_resolutions: &'a [Resolution],
+    pub pkg_names: &'a IdSlice<PackageID, SemverString>,
+    pub pkg_resolutions: &'a IdSlice<PackageID, Resolution>,
 }
 
 /// Basically placement id
@@ -3099,15 +3100,15 @@ impl<'a> EqlSorter<'a> {
     fn order(&self, l: PathToId, r: PathToId) -> Ordering {
         strings::order(l.tree_path, r.tree_path)
             .then_with(|| {
-                let l_name = self.pkg_names[l.pkg_id as usize];
-                let r_name = self.pkg_names[r.pkg_id as usize];
+                let l_name = self.pkg_names[l.pkg_id];
+                let r_name = self.pkg_names[r.pkg_id];
                 l_name.order(r_name, self.string_buf, self.string_buf)
             })
             // npm: aliases allow same-named packages in one tree node, so the
             // resolution is needed for a total order.
             .then_with(|| {
-                let l_res = &self.pkg_resolutions[l.pkg_id as usize];
-                let r_res = &self.pkg_resolutions[r.pkg_id as usize];
+                let l_res = &self.pkg_resolutions[l.pkg_id];
+                let r_res = &self.pkg_resolutions[r.pkg_id];
                 l_res.order(r_res, self.string_buf, self.string_buf)
             })
     }
@@ -3144,28 +3145,24 @@ impl Lockfile {
         ];
         for (i, (side, loaded_package_count, slots)) in sides.into_iter().enumerate() {
             side_starts[i] = sort_buf.len();
-            for (node, slot) in side.buffers.trees.iter().zip(slots) {
+            for ((id, node), slot) in side.buffers.trees.iter_enumerated().zip(slots) {
                 const STYLE: tree::IteratorPathStyle = tree::IteratorPathStyle::PkgPath;
                 let (rel_path, _) = tree::relative_path_and_depth::<STYLE>(
                     side.buffers.trees.as_slice(),
                     side.buffers.hoisted_dependencies.as_slice(),
                     side.buffers.dependencies.as_slice(),
                     side.buffers.string_bytes.as_slice(),
-                    node.id,
+                    id,
                     &mut path_buf,
                     &mut depth_buf,
                 );
                 let tree_path: &[u8] = slot.insert(rel_path.as_bytes().into());
                 for &dep_id in (node.dependencies).get(side.buffers.hoisted_dependencies.as_slice())
                 {
-                    if dep_id == invalid_dependency_id {
+                    let Some(pkg_id) = side.buffers.resolutions[dep_id].get() else {
                         continue;
-                    }
-                    let pkg_id = side.buffers.resolutions[dep_id as usize];
-                    if pkg_id == invalid_package_id {
-                        continue;
-                    }
-                    if pkg_id as usize >= loaded_package_count {
+                    };
+                    if pkg_id.index() >= loaded_package_count {
                         return false;
                     }
                     sort_buf.push(PathToId { pkg_id, tree_path });
@@ -3191,16 +3188,24 @@ impl Lockfile {
         let r_pkg_bins = r_pkgs.items_bin();
         let r_pkg_scripts = r_pkgs.items_scripts();
 
-        {
+        // Sides that have equal keys at each index are permuted alike, so sorting keeps the pairs.
+        let is_paired = l_buf.iter().zip(r_buf.iter()).all(|(l_ids, r_ids)| {
+            let (l_pkg_id, r_pkg_id) = (l_ids.pkg_id, r_ids.pkg_id);
+            l_ids.tree_path == r_ids.tree_path
+                && l_pkg_names[l_pkg_id].eql(r_pkg_names[r_pkg_id], l_string_buf, r_string_buf)
+                && l_pkg_resolutions[l_pkg_id]
+                    .order(&r_pkg_resolutions[r_pkg_id], l_string_buf, r_string_buf)
+                    .is_eq()
+        });
+
+        if !is_paired {
             let sorter = EqlSorter {
                 pkg_names: l_pkg_names,
                 string_buf: l_string_buf,
                 pkg_resolutions: l_pkg_resolutions,
             };
             index_sort::sort_slice_unstable_by(l_buf, |a, b| sorter.order(*a, *b));
-        }
 
-        {
             let sorter = EqlSorter {
                 pkg_names: r_pkg_names,
                 string_buf: r_string_buf,
@@ -3214,8 +3219,8 @@ impl Lockfile {
 
         debug_assert_eq!(l_buf.len(), r_buf.len());
         for (l_ids, r_ids) in l_buf.iter().zip(r_buf.iter()) {
-            let l_pkg_id = l_ids.pkg_id as usize;
-            let r_pkg_id = r_ids.pkg_id as usize;
+            let l_pkg_id = l_ids.pkg_id;
+            let r_pkg_id = r_ids.pkg_id;
             if l_pkg_name_hashes[l_pkg_id] != r_pkg_name_hashes[r_pkg_id] {
                 return false;
             }
@@ -3268,15 +3273,13 @@ impl Lockfile {
     }
 
     fn hash_order(&self, packages_len: usize) -> Vec<PackageID> {
-        let mut alphabetized_names: Vec<PackageID> = (1..packages_len as PackageID).collect();
+        let mut alphabetized_names: Vec<PackageID> = PackageID::range(1..packages_len).collect();
         let alphabetizer = package::Alphabetizer {
             names: self.packages.items_name(),
             buf: self.buffers.string_bytes.as_slice(),
             resolutions: self.packages.items_resolution(),
         };
-        index_sort::sort_indices_unstable(&mut alphabetized_names, &mut |a, b| {
-            alphabetizer.order(a, b)
-        });
+        index_sort::sort_ids_unstable(&mut alphabetized_names, |a, b| alphabetizer.order(a, b));
         alphabetized_names
     }
 
@@ -3289,8 +3292,8 @@ impl Lockfile {
             let _ = writeln!(
                 rows,
                 "{}@{}",
-                bstr::BStr::new(names[i as usize].slice(bytes)),
-                resolutions[i as usize].fmt(bytes, PathSep::Any)
+                bstr::BStr::new(names[i].slice(bytes)),
+                resolutions[i].fmt(bytes, PathSep::Any)
             );
         }
         rows
@@ -3412,7 +3415,7 @@ impl Lockfile {
         let resolutions = self.packages.items_resolution();
         // Root, workspace and folder packages are in the same name index.
         candidates.iter().copied().find(|&id| {
-            let ResolutionKind::Npm(npm) = resolutions[id as usize].kind() else {
+            let ResolutionKind::Npm(npm) = resolutions[id].kind() else {
                 return false;
             };
             npm_group.satisfies(npm.version, dependency_buf, buf)
@@ -3646,16 +3649,15 @@ impl Lockfile {
             {
                 continue;
             }
-            for dep_id in dependencies.begin()..dependencies.end() {
-                let dep = &self.buffers.dependencies[dep_id as usize];
+            for dep_id in dependencies.ids() {
+                let dep = &self.buffers.dependencies[dep_id];
                 if dep.name.slice(buf) != alias {
                     continue;
                 }
-                let package_id = self.buffers.resolutions[dep_id as usize];
-                if package_id == invalid_package_id || package_id as usize >= resolutions.len() {
+                let Some(resolved) = resolutions.get(self.buffers.resolutions[dep_id]) else {
                     continue;
-                }
-                if resolutions[package_id as usize].eql(resolution, buf, buf) {
+                };
+                if resolved.eql(resolution, buf, buf) {
                     return true;
                 }
             }

@@ -1,6 +1,6 @@
 use core::cmp::Ordering;
 
-use bun_collections::DynamicBitSet;
+use bun_collections::IdSet;
 use bun_core::fmt::PathSep;
 use bun_core::strings;
 use bun_core::{Global, Output, env_var, fmt as bun_fmt};
@@ -66,11 +66,11 @@ impl InstalledFilter {
         dep_id: DependencyID,
         or_in_store: bool,
     ) -> bool {
-        let package_id = lockfile.buffers.resolutions.as_slice()[dep_id as usize] as usize;
-        if package_id >= lockfile.packages.len() {
+        let names = lockfile.packages.items_name();
+        let Some(package_id) = lockfile.buffers.resolutions[dep_id].within(names) else {
             return false;
-        }
-        let name = lockfile.packages.items_name()[package_id];
+        };
+        let name = names[package_id];
         let resolution = &lockfile.packages.items_resolution()[package_id];
         let buf = lockfile.buffers.string_bytes.as_slice();
         // Local sources live outside of node_modules.
@@ -86,7 +86,7 @@ impl InstalledFilter {
             _ => {}
         }
 
-        let alias = lockfile.buffers.dependencies.as_slice()[dep_id as usize]
+        let alias = lockfile.buffers.dependencies.as_slice()[dep_id]
             .name
             .slice(buf);
         bun_sys::exists_z(&Path::from_parts(&[self.top_level_dir, dir, alias]))
@@ -101,10 +101,10 @@ impl InstalledFilter {
 fn cmp_dependency_names(lockfile: &Lockfile, lhs: DependencyID, rhs: DependencyID) -> Ordering {
     let buf = lockfile.buffers.string_bytes.as_slice();
     let dependencies = lockfile.buffers.dependencies.as_slice();
-    dependencies[lhs as usize]
+    dependencies[lhs]
         .name
         .slice(buf)
-        .cmp(dependencies[rhs as usize].name.slice(buf))
+        .cmp(dependencies[rhs].name.slice(buf))
 }
 
 fn cwd_or_exit(buf: &mut bun_paths::PathBuffer) -> &[u8] {
@@ -223,9 +223,9 @@ impl PackageManagerCommand {
 
         if strings::eql_comptime(subcommand, b"pm") {
             subcommand = b"";
-            if args_ptr.len() > 1 {
-                *args_ptr = &args_ptr[1..];
-                return args_ptr[0];
+            if let Some(rest @ &[first, ..]) = args_ptr.get(1..) {
+                *args_ptr = rest;
+                return first;
             }
         }
 
@@ -656,10 +656,9 @@ impl PackageManagerCommand {
             let mut is_installed =
                 |dir: &[u8], dep_id: DependencyID, or_in_store: bool| match on_disk.as_mut() {
                     Some(on_disk) => on_disk.is_installed(lockfile, dir, dep_id, or_in_store),
-                    None => {
-                        (lockfile.buffers.resolutions[dep_id as usize] as usize)
-                            < lockfile.packages.len()
-                    }
+                    None => lockfile.buffers.resolutions[dep_id]
+                        .within(lockfile.packages.items_name())
+                        .is_some(),
                 };
 
             let resolutions = lockfile.buffers.resolutions.as_slice();
@@ -673,11 +672,11 @@ impl PackageManagerCommand {
                     optional: features.optional_dependencies,
                     peer: features.peer_dependencies,
                     optional_peer: features.peer_dependencies,
-                    ..reachable::Options::all(0)
+                    ..reachable::Options::all(PackageID::ROOT)
                 },
             );
             let selected = |dep_id: DependencyID| {
-                let name = lockfile.buffers.dependencies[dep_id as usize]
+                let name = lockfile.buffers.dependencies[dep_id]
                     .name
                     .slice(lockfile.buffers.string_bytes.as_slice());
                 (!trusted_only || is_trusted(pm, dep_id))
@@ -695,7 +694,7 @@ impl PackageManagerCommand {
                 let dir = node_modules.relative_path.as_bytes();
                 let mut dependencies = node_modules.dependencies.to_vec();
                 dependencies.retain(|&dep_id| {
-                    wanted.is_set_allow_out_of_bound(resolutions[dep_id as usize] as usize, false)
+                    wanted.is_set_allow_out_of_bound(resolutions[dep_id], false)
                         && is_installed(dir, dep_id, true)
                 });
                 installed_count += dependencies.len();
@@ -746,29 +745,28 @@ impl PackageManagerCommand {
                     bstr::BStr::new(cwd_or_exit(&mut cwd_buf)),
                     installed_count,
                 ));
-                let root_deps = lockfile.packages.items_dependencies()[0];
-                let mut sorted_dependencies: Vec<DependencyID> =
-                    (root_deps.begin()..root_deps.end()).collect();
+                let root_deps = lockfile.packages.items_dependencies()[PackageID::ROOT];
+                let mut sorted_dependencies: Vec<DependencyID> = root_deps.ids().collect();
                 sorted_dependencies.retain(|&dep_id| {
-                    lockfile.buffers.dependencies[dep_id as usize]
+                    lockfile.buffers.dependencies[dep_id]
                         .behavior
                         .is_enabled(features)
                 });
                 // The root lists a workspace it also declares once per declaration.
-                index_sort::sort_indices(&mut sorted_dependencies, &mut |a, b| {
+                index_sort::sort_ids(&mut sorted_dependencies, |a, b| {
                     cmp_dependency_names(lockfile, a, b)
                 });
                 // If the root uses a workspace member's name for a different package, both the
                 // member and that package are listed.
                 let resolutions = lockfile.buffers.resolutions.as_slice();
                 let is_member_row = |dep_id: DependencyID| {
-                    lockfile.buffers.dependencies[dep_id as usize]
+                    lockfile.buffers.dependencies[dep_id]
                         .behavior
                         .is_workspace()
                 };
                 sorted_dependencies.dedup_by(|a, b| {
                     cmp_dependency_names(lockfile, *a, *b) == Ordering::Equal
-                        && (resolutions[*a as usize] == resolutions[*b as usize]
+                        && (resolutions[*a] == resolutions[*b]
                             || !(is_member_row(*a) || is_member_row(*b)))
                 });
 
@@ -902,7 +900,7 @@ fn print_node_modules_folder_structure(
             }
         }
         let directory_version =
-            bun_fmt::for_terminal(resolutions[id as usize].fmt(string_bytes, PathSep::Auto));
+            bun_fmt::for_terminal(resolutions[id].fmt(string_bytes, PathSep::Auto));
         if let Some(j) = strings::index_of(path, b"node_modules") {
             path = &path[0..j - 1];
         }
@@ -915,13 +913,13 @@ fn print_node_modules_folder_structure(
     }
 
     let mut sorted_dependencies: Vec<DependencyID> = directory.dependencies.to_vec();
-    index_sort::sort_indices_unstable(&mut sorted_dependencies, &mut |a, b| {
+    index_sort::sort_ids_unstable(&mut sorted_dependencies, |a, b| {
         cmp_dependency_names(lockfile, a, b)
     });
 
     let sorted_len = sorted_dependencies.len();
     for (index, &dependency_id) in sorted_dependencies.iter().enumerate() {
-        let package_name = lockfile.buffers.dependencies[dependency_id as usize]
+        let package_name = lockfile.buffers.dependencies[dependency_id]
             .name
             .slice(string_bytes);
         // `@scope/name` keeps its `/` in the path of a tree.
@@ -934,7 +932,9 @@ fn print_node_modules_folder_structure(
             more_packages[depth] = false;
         }
 
-        let package_id = lockfile.buffers.resolutions[dependency_id as usize];
+        let Some(package_id) = lockfile.buffers.resolutions[dependency_id].get() else {
+            continue;
+        };
 
         let mut dir_index: usize = 0;
         let mut found_node_modules = false;
@@ -987,9 +987,7 @@ fn print_node_modules_folder_structure(
         bun_core::prettyln!(
             "{}<d>@{}<r>",
             bun_fmt::escape_control_chars(package_name),
-            bun_fmt::for_terminal(
-                resolutions[package_id as usize].fmt(string_bytes, PathSep::Auto)
-            ),
+            bun_fmt::for_terminal(resolutions[package_id].fmt(string_bytes, PathSep::Auto)),
         );
     }
 }
@@ -1005,11 +1003,13 @@ fn print_selected_dependencies_flat(
     let path = cwd_or_exit(&mut cwd_buf);
     Output::println(format_args!("{} node_modules", bstr::BStr::new(path)));
 
-    let mut seen = bun_core::handle_oom(DynamicBitSet::init_empty(lockfile.packages.len()));
+    let mut seen = bun_core::handle_oom(IdSet::init_empty(lockfile.packages.len()));
     let mut listed: Vec<DependencyID> = Vec::new();
     for folder in core::iter::once(first_directory).chain(directories) {
         for &dep_id in folder.dependencies.iter() {
-            let package_id = lockfile.buffers.resolutions[dep_id as usize] as usize;
+            let Some(package_id) = lockfile.buffers.resolutions[dep_id].get() else {
+                continue;
+            };
             if !seen.is_set(package_id) && selected(dep_id) {
                 seen.set(package_id);
                 listed.push(dep_id);
@@ -1017,9 +1017,7 @@ fn print_selected_dependencies_flat(
         }
     }
 
-    index_sort::sort_indices_unstable(&mut listed, &mut |a, b| {
-        cmp_dependency_names(lockfile, a, b)
-    });
+    index_sort::sort_ids_unstable(&mut listed, |a, b| cmp_dependency_names(lockfile, a, b));
     print_flat_list(lockfile, &listed);
     !listed.is_empty()
 }
@@ -1028,12 +1026,12 @@ fn print_selected_dependencies_flat(
 fn is_trusted(pm: &PackageManager, dep_id: DependencyID) -> bool {
     let lockfile: &Lockfile = &pm.lockfile;
     let buf = lockfile.buffers.string_bytes.as_slice();
-    let package_id = lockfile.buffers.resolutions[dep_id as usize] as usize;
+    let Some(package_id) = lockfile.buffers.resolutions[dep_id].get() else {
+        return false;
+    };
     lockfile.has_trusted_dependency(
         &pm.options,
-        lockfile.buffers.dependencies[dep_id as usize]
-            .name
-            .slice(buf),
+        lockfile.buffers.dependencies[dep_id].name.slice(buf),
         lockfile.packages.items_name()[package_id].slice(buf),
         &lockfile.packages.items_resolution()[package_id],
     )
@@ -1042,8 +1040,10 @@ fn is_trusted(pm: &PackageManager, dep_id: DependencyID) -> bool {
 fn print_flat_list(lockfile: &Lockfile, dependency_ids: &[DependencyID]) {
     let string_bytes = lockfile.buffers.string_bytes.as_slice();
     for (index, &dep_id) in dependency_ids.iter().enumerate() {
-        let package_id = lockfile.buffers.resolutions[dep_id as usize] as usize;
-        let name = lockfile.buffers.dependencies[dep_id as usize]
+        let Some(package_id) = lockfile.buffers.resolutions[dep_id].get() else {
+            continue;
+        };
+        let name = lockfile.buffers.dependencies[dep_id]
             .name
             .slice(string_bytes);
         let name = bun_fmt::escape_control_chars(name);

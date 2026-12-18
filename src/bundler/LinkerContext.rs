@@ -2956,6 +2956,30 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         }
     }
 
+    /// In a bundle that is an ES module, a direct `eval` finds no `require`. The symbol of the one that the wrapper of this CommonJS
+    /// file has to declare for it.
+    pub(crate) fn require_for_direct_eval(&self, source_index: crate::IndexInt) -> Option<Ref> {
+        let targets = self.graph.ast.items_target();
+        let scope = &self.graph.ast.items_module_scope()[source_index as usize];
+        if self.options.output_format != Format::Esm
+            || !scope.contains_direct_eval
+            || targets[source_index as usize] == Target::Browser
+        {
+            return None;
+        }
+        // The file can have a `require` of its own.
+        let require = scope.members.get(b"require")?.ref_;
+        if self.graph.symbols.get_const(require)?.kind != bun_ast::symbol::Kind::Unbound {
+            return None;
+        }
+        // The runtime's `__require` for Node.js imports "node:module", also in the chunk of a page, which couldn't load then.
+        let has_page = || {
+            (self.graph.entry_points.items_source_index().iter())
+                .any(|&it| targets[it as usize] == Target::Browser)
+        };
+        (self.options.target != Target::Node || !has_page()).then_some(require)
+    }
+
     /// Creates the synthetic wrapper part (CommonJS or ESM) for a wrapped
     /// file and records its part index.
     pub(crate) fn create_wrapper_for_file(
@@ -3033,6 +3057,16 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                         1,
                         crate::Index::RUNTIME,
                     );
+                    if self.require_for_direct_eval(source_index).is_some() {
+                        let runtime_require = self.runtime_function(b"__require");
+                        self.graph.generate_symbol_import_and_use(
+                            source_index,
+                            part_index,
+                            runtime_require,
+                            1,
+                            crate::Index::RUNTIME,
+                        );
+                    }
                 }
             }
 

@@ -1,4 +1,5 @@
 import { describe, expect } from "bun:test";
+import { readdirSync } from "node:fs";
 import { itBundled } from "./expectBundled";
 
 // Tests for CommonJS <> ESM interop, specifically the __toESM helper behavior.
@@ -1979,6 +1980,109 @@ describe("bundler", () => {
 
   // The names that `export *` of a bundled CommonJS file adds are only known at
   // run time. The statement names the rest.
+  // https://github.com/oven-sh/bun/issues/14891
+  // The function is the one of @protobufjs/inquire 1.1.0.
+  const inquire = {
+    "/entry.js": /* js */ `
+      const inquire = require("./inquire.cjs");
+      console.log(inquire("buffer")?.Buffer === Buffer, inquire("./missing.js"));
+    `,
+    "/inquire.cjs": /* js */ `
+      module.exports = function inquire(moduleName) {
+        try {
+          var mod = eval("quire".replace(/^/,"re"))(moduleName);
+          if (mod && (mod.length || Object.keys(mod).length)) return mod;
+        } catch (e) {}
+        return null;
+      };
+    `,
+  };
+  for (const target of ["bun", "node"] as const) {
+    for (const minified of [false, true]) {
+      itBundled(`cjs/DirectEvalSeesRequire-${target}${minified ? "-minified" : ""}`, {
+        files: inquire,
+        target,
+        format: "esm",
+        outfile: "/out.mjs",
+        minifySyntax: minified,
+        minifyIdentifiers: minified,
+        minifyWhitespace: minified,
+        run: { runtime: target, stdout: "true null" },
+      });
+    }
+  }
+  itBundled("cjs/DirectEvalSeesRequireCompile", {
+    files: inquire,
+    target: "bun",
+    compile: true,
+    run: { stdout: "true null" },
+  });
+  itBundled("cjs/DirectEvalSeesRequireSplitting", {
+    files: {
+      "/entry.js": /* js */ `
+        const { default: inquire } = await import("./inquire.cjs");
+        console.log(inquire("buffer").Buffer === Buffer);
+      `,
+      "/inquire.cjs": inquire["/inquire.cjs"],
+    },
+    target: "bun",
+    splitting: true,
+    outdir: "/out",
+    run: { file: "/out/entry.js", stdout: "true" },
+  });
+  itBundled("cjs/DirectEvalSeesRequireOfItsFile", {
+    files: {
+      "/entry.js": /* js */ `
+        console.log(require("./own.cjs"), require("./both.cjs"));
+      `,
+      "/own.cjs": /* js */ `
+        var require = () => "own";
+        module.exports = eval("require")("anything");
+      `,
+      "/both.cjs": /* js */ `
+        var name = "buffer";
+        module.exports = eval("require")(name) === require(name);
+      `,
+    },
+    target: "bun",
+    run: { stdout: "own true" },
+  });
+  itBundled("cjs/DirectEvalInBrowserBundleHasNoRequire", {
+    files: {
+      "/entry.js": `console.log(require("./probe.cjs"));`,
+      "/probe.cjs": `module.exports = eval("typeof require");`,
+    },
+    target: "browser",
+    format: "esm",
+    outfile: "/out.mjs",
+    run: { runtime: "node", stdout: "undefined" },
+  });
+  // Only the server's copy of the file gets one, and a page can't load the "node:module" that Node.js needs for it.
+  for (const target of ["bun", "node"] as const) {
+    itBundled(`cjs/DirectEvalInServerAndPage-${target}`, {
+      files: {
+        "/server.js": /* js */ `
+          import page from "./index.html";
+          import probe from "./probe.cjs";
+          console.log(probe, typeof page.index);
+        `,
+        "/index.html": `<!DOCTYPE html><html><head><script type="module" src="./client.js"></script></head></html>`,
+        "/client.js": `import probe from "./probe.cjs"; console.log(probe);`,
+        "/probe.cjs": `module.exports = eval("typeof require");`,
+      },
+      entryPoints: ["/server.js"],
+      outdir: "/out",
+      target,
+      format: "esm",
+      onAfterBundle(api) {
+        const scripts = readdirSync(api.outdir).filter(name => name.endsWith(".js"));
+        const declaring = scripts.filter(name => api.readFile("/out/" + name).includes("var require = __require;"));
+        expect(scripts).toHaveLength(2);
+        expect(declaring).toEqual(target === "bun" ? ["server.js"] : []);
+        for (const name of scripts) api.expectFile("/out/" + name).not.toContain("node:module");
+      },
+    });
+  }
   itBundled("cjs/NodeReadsOwnExportNamesNextToBundledCommonJSExportStar", {
     files: {
       "/entry.mjs": `export * from "./dep.cjs"; export const own = 1;`,

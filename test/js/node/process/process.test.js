@@ -3104,6 +3104,73 @@ describe.concurrent("process.exit()", () => {
     expect({ stdout, stderr, exitCode }).toEqual({ stdout: "_exiting=true code=0\nexit 0\n", stderr: "", exitCode: 0 });
   });
 
+  describe("after an unhandled error while a top-level await waited", () => {
+    const sleep = `const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));`;
+    const rejection = `${sleep} Promise.reject(new Error("unhandled")); await sleep(1);`;
+    const lateHandler = `
+      ${sleep}
+      const promise = Promise.reject(new Error("unhandled"));
+      await sleep(1);
+      await promise.catch(() => {});
+    `;
+    const throwInTimer = `${sleep} setTimeout(() => { throw new Error("unhandled"); }); await sleep(5);`;
+    const server = `
+      const server = Bun.serve({ port: 0, development: false, fetch() { throw new Error("unhandled"); } });
+    `;
+    const errorOfServer = "await fetch(server.url);";
+    const exit = "process.exit();";
+    it.each([
+      ["a rejection", ["index.mjs"], { "index.mjs": rejection + exit }, 1],
+      ["a rejection with -e", ["-e", rejection + exit], {}, 1],
+      [
+        "a rejection in a --preload",
+        ["--preload", "./preload.mjs", "index.mjs"],
+        { "preload.mjs": rejection, "index.mjs": exit },
+        1,
+      ],
+      ["a rejection that is handled too late", ["index.mjs"], { "index.mjs": lateHandler + exit }, 1],
+      ["a throw in a timer", ["index.mjs"], { "index.mjs": throwInTimer + exit }, 1],
+      ["a rejection, with an argument", ["index.mjs"], { "index.mjs": rejection + "process.exit(5);" }, 5],
+      [
+        "a rejection with --unhandled-rejections=warn",
+        ["--unhandled-rejections=warn", "index.mjs"],
+        { "index.mjs": rejection + exit },
+        0,
+      ],
+      [
+        "a rejection that came after process.exitCode = 3",
+        ["index.mjs"],
+        { "index.mjs": "process.exitCode = 3;" + rejection + exit },
+        1,
+      ],
+      [
+        "a rejection that came before process.exitCode = 0",
+        ["index.mjs"],
+        { "index.mjs": rejection + "process.exitCode = 0;" + exit },
+        0,
+      ],
+      ["an error in the fetch handler of Bun.serve", ["index.mjs"], { "index.mjs": server + errorOfServer + exit }, 0],
+      [
+        "an error in the fetch handler of Bun.serve after a rejection and process.exitCode = 0",
+        ["index.mjs"],
+        { "index.mjs": server + rejection + "process.exitCode = 0;" + errorOfServer + exit },
+        0,
+      ],
+    ])("%s", async (_, args, files, expectedCode) => {
+      using dir = tempDir("process-exit-after-error", files);
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), ...args],
+        cwd: String(dir),
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect(stderr).toContain("unhandled");
+      expect({ stdout, exitCode }).toEqual({ stdout: "", exitCode: expectedCode });
+    });
+  });
+
   it("exits with the exitCode an 'exit' listener assigns", async () => {
     await using proc = Bun.spawn({
       cmd: [

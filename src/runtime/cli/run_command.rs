@@ -1308,6 +1308,8 @@ impl Run<'_> {
             .on_unhandled_rejection_exception_list
             .get()
             .map(|p| unsafe { &mut *p.as_ptr() });
+        // `process.exit()` can come before the run ends by itself.
+        this.exit_handler.exit_code.set(1);
         this.run_error_handler(value, list);
         ANY_UNHANDLED.store(true, Ordering::Relaxed);
     }

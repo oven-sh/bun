@@ -294,7 +294,10 @@ fn report_unhandled_error(vm: &jsc::VirtualMachine, global: &JSGlobalObject, val
     if vm.worker_ref().is_some() {
         jsc::VirtualMachine::default_on_unhandled_rejection(vm, global, value);
     } else {
+        // `process.exit()` ends with what it would have without this error.
+        let exit_code = vm.exit_handler.exit_code.get();
         (vm.on_unhandled_rejection.get())(vm, global, value);
+        vm.exit_handler.exit_code.set(exit_code);
     }
 }
 

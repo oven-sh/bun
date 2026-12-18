@@ -182,8 +182,8 @@ const dir = String(
     `,
     "descriptors.mjs": `
       import fs from "node:fs";
-      // Not what another thread has open for a moment: libc asks /sys how many processors there are.
-      const lasts = fd => { try { return !fs.readlinkSync("/proc/self/fd/" + fd).startsWith("/sys/"); } catch { return false; } };
+      // Not what another thread has open for a moment: libc asks /sys or /proc/stat how many processors there are.
+      const lasts = fd => { try { return !/^\\/(sys|proc)\\//.test(fs.readlinkSync("/proc/self/fd/" + fd)); } catch { return false; } };
       export const descriptors = () =>
         process.platform === "linux" ? fs.readdirSync("/proc/self/fd").filter(lasts).length : process.platform === "win32" ? 0 : fs.readdirSync("/dev/fd").length;
     `,

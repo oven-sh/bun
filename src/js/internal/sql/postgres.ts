@@ -148,8 +148,7 @@ function arrayLiteral(values: ArrayLike<unknown>, kind: ArrayKind): string {
       if (typeof value === "string" || typeof value === "symbol" || typeof value === "function")
         literal += quoteElement(String(value));
       else {
-        // The text of a number, a bigint or a boolean has no character to escape.
-        // Not `literal += '"' + String(value) + '"'`: one strcat of four strings puts `literal` two ropes deeper.
+        // A number, bigint or boolean has nothing to escape. `text` first: one strcat of four nests `literal` twice.
         const text = '"' + String(value) + '"';
         literal += text;
       }

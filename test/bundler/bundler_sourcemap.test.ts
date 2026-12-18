@@ -205,6 +205,24 @@ describe.concurrent("names", () => {
     expect(await (await load(dir, "out/a.js")).origins("static")).toEqual([expect.stringMatching(/:\d+:\d+$/)]);
   });
 
+  test.each([
+    ["an initializer", `#first = use(1);\n#second;`],
+    ["an initializer after it", `#first;\n#second = use(1);`],
+  ])("the first instance field has no name if it is private and has %s", async (_, fields) => {
+    using dir = tempDir("sourcemap", {
+      "a.js": `export class Long { static #shared; #method() {\nthis.#first++ }\n${fields} }`,
+    });
+    await build(dir, "a.js", "--sourcemap", "--minify", "--outdir=out");
+    const { origins } = await load(dir, "out/a.js");
+    expect(await origins(/(?<=static)#/, /#\w+\(/, /(?<=this\.)#/, /(?<=\})#/, /#\w+(=use\(1\))?\}/)).toEqual([
+      "../a.js:1:27 #shared",
+      "../a.js:1:36 #method",
+      "../a.js:2:5 #first",
+      "../a.js:3:0",
+      "../a.js:4:0 #second",
+    ]);
+  });
+
   test("without minification, only a name that collides is there", async () => {
     using dir = tempDir("sourcemap", {
       "a.js": `import "./b.js";\nvar same = use(), other = use(same);`,

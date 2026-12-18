@@ -2734,6 +2734,7 @@ pub(crate) mod __gated_printer {
             self.indent();
 
             let properties = slice_of(class.properties);
+            let unnamed_field = self.private_field_to_map_without_name(properties);
             let mut moved_method = None;
             for (i, item) in properties.iter().enumerate() {
                 if let Some(name) =
@@ -2774,7 +2775,19 @@ pub(crate) mod __gated_printer {
                     continue;
                 }
 
-                self.print_property(item);
+                if unnamed_field == Some(i)
+                    && let Some(mut key) = item.key
+                {
+                    // Map the key here. Without a location, `print_property` adds no name to it.
+                    self.add_source_mapping(key.loc);
+                    key.loc = bun_ast::Loc::EMPTY;
+                    self.print_property(&G::Property {
+                        key: Some(key),
+                        ..*item
+                    });
+                } else {
+                    self.print_property(item);
+                }
 
                 if item.value.is_none() {
                     self.print_semicolon_after_statement();
@@ -2795,6 +2808,22 @@ pub(crate) mod __gated_printer {
             }
             self.print(b"}");
             self.is_in_class = was_in_class;
+        }
+
+        /// V8 runs the instance initializers in a function that starts at the first field, so for
+        /// "#secret; b = f()" => "#e;b=f()" Node.js would name that frame "#secret", as it does with esbuild.
+        fn private_field_to_map_without_name(&self, properties: &[G::Property]) -> Option<usize> {
+            if !self.generate_source_map || !self.options.full_source_map {
+                return None;
+            }
+            let mut fields = (properties.iter().enumerate())
+                .filter(|(_, it)| it.value.is_none() && !keep_names::is_static_initializer(it));
+            let (index, first) = fields.clone().next()?;
+            // "accessor #a" starts at its keyword, and "#a; #b;" runs no code, so they keep their names.
+            (first.kind == G::PropertyKind::Normal
+                && matches!(first.key?.data, ExprData::EPrivateIdentifier(_))
+                && fields.any(|(_, it)| it.initializer.is_some()))
+            .then_some(index)
         }
 
         fn print_class_declaration(&mut self, class: &G::Class) {

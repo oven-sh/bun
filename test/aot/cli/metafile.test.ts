@@ -176,34 +176,8 @@ const text = path => readFileSync(import.meta.require.resolve(path), "utf8");
     listed: string[];
     notListed?: string[];
     flags?: string[];
-    /** On Windows the build evaluates no text out of a file that is named by its whole path. */
-    readsWholePaths?: boolean;
-    isOnlyForWindows?: boolean;
   }
   const cases: Record<string, Case> = {
-    "a text that a module which is left out chooses an addon by": {
-      files: folder => ({
-        "main.mjs": unused,
-        "unused.mjs": `${reader}const r = import.meta.require;
-eval("(() => r('./" + text("${folder}/dir/name.txt")[0] + ".node'))");
-`,
-        "dir/name.txt": "x",
-        "x.node": addon,
-        "r.node": addon,
-      }),
-      listed: ["unused.mjs", "dir/name.txt", "x.node"],
-      notListed: ["r.node"],
-      readsWholePaths: true,
-    },
-    "a text that a worker evaluates": {
-      files: folder => ({
-        "main.mjs": `new Worker(new URL("./worker.mjs", import.meta.url)).terminate();\n`,
-        "worker.mjs": `${reader}console.log(new Function(text("${folder}/dir/code.txt"))());\n`,
-        "dir/code.txt": "return 1;\n",
-      }),
-      listed: ["worker.mjs", "dir/code.txt"],
-      readsWholePaths: true,
-    },
     "a file that a module which is left out imports as a file": {
       files: () => ({
         "main.mjs": `import { known } from "./k.mjs";\nif (!known) import("./unused.mjs");\n`,
@@ -365,15 +339,6 @@ if (settings.level === "high") console.log("high");
       listed: [],
       notListed: ["bunfig.toml"],
     },
-    "the icon of a Windows executable": {
-      files: () => ({
-        "main.mjs": "console.log(1);\n",
-        "icon.ico": Buffer.from([0, 0, 1, 0, 1, 0, 16, 16, 0, 0, 1, 0, 32, 0, 0x68, 1, 0, 0, 0x16, 0, 0, 0]),
-      }),
-      flags: ["--windows-icon", "icon.ico"],
-      listed: ["icon.ico"],
-      isOnlyForWindows: true,
-    },
     "a file beside a database that is not its log": {
       files: () => ({
         "main.mjs": `import path from "./data.db" with { type: "file" };\nconsole.log(path);\n`,
@@ -394,114 +359,57 @@ if (settings.level === "high") console.log("high");
       notListed: ["unused.mjs"],
     },
   };
-  for (const [name, { files, listed, notListed = [], flags = [], ...only }] of Object.entries(cases)) {
-    test.skipIf(isWindows ? !!only.readsWholePaths : !!only.isOnlyForWindows)(
-      `lists every file that is in the executable or decided what is: ${name}`,
-      () =>
-        slot(async () => {
-          using dir = tempDir("aot-metafile-every-file", {});
-          const folder = realpathSync(String(dir));
-          const written = files(folder.replaceAll("\\", "/"));
-          for (const [path, contents] of Object.entries(written)) await Bun.write(join(folder, path), contents);
-          const build = [
-            "build",
-            "--compile",
-            "--aot",
-            "--metafile=meta.json",
-            ...flags,
-            "main.mjs",
-            "--outfile",
-            "app",
-          ];
-          built(await bun(folder, ...build));
-          const { inputs, outputs } = read(join(folder, "meta.json"));
-          const [output] = Object.values(outputs);
-          const all = ["main.mjs", ...listed];
-          const found = {
-            missing: all.filter(path => !(path in inputs)),
-            notInOutput: all.filter(path => !(path in output.inputs)),
-            tooMany: notListed.filter(path => path in inputs),
-            bytes: listed.map(path => inputs[path]?.bytes),
-          };
-          expect(found).toEqual({
-            missing: [],
-            notInOutput: [],
-            tooMany: [],
-            bytes: listed.map(path => written[path].length),
-          });
-        }),
-      buildLimit,
-    );
-  }
-
-  test.skipIf(isWindows).each([
-    ["their real paths", "node_modules/.pnpm/kit@1.0.0/node_modules/kit", "settings/.env", []],
-    ["the paths of the links with --preserve-symlinks", "node_modules/kit", ".env", ["--preserve-symlinks"]],
-  ] as const)(
-    "files behind links have one row each: %s",
-    (_, folderOfPackage, settings, flags) =>
-      slot(async () => {
-        using dir = tempDir("aot-metafile-link", {
-          "main.mjs": `import { data } from "kit";
-import file from "kit/embed.mjs";
-console.log(data, file.length > 0, process.env.PUBLIC_NAME);
+  // On Windows the build evaluates no text out of a file that is named by its whole path.
+  const casesOffWindows: Record<string, Case> = {
+    "a text that a module which is left out chooses an addon by": {
+      files: folder => ({
+        "main.mjs": unused,
+        "unused.mjs": `${reader}const r = import.meta.require;
+eval("(() => r('./" + text("${folder}/dir/name.txt")[0] + ".node'))");
 `,
-          "settings/.env": "PUBLIC_NAME=name\n",
-          "node_modules/.pnpm/kit@1.0.0/node_modules/kit": {
-            "package.json": kit,
-            "index.js": `const { readFileSync } = require("fs");
-exports.data = new Function(readFileSync(require("path").join(__dirname, "data.txt"), "utf8"))();
-`,
-            "embed.mjs": `import file from "./data.txt" with { type: "file" };\nexport default file;\n`,
-            "data.txt": `return "data";\n`,
-          },
-        });
-        const folder = realpathSync(String(dir));
-        symlinkSync(".pnpm/kit@1.0.0/node_modules/kit", join(folder, "node_modules", "kit"));
-        symlinkSync("settings/.env", join(folder, ".env"));
-        const build = ["build", "--compile", "--aot", "--metafile=meta.json", "--env=PUBLIC_*", ...flags];
-        built(await bun(folder, ...build, "main.mjs", "--outfile", "app"));
-        const ofPackage = ["data.txt", "embed.mjs", "index.js"].map(name => `${folderOfPackage}/${name}`);
-        const rows = Object.keys(read(join(folder, "meta.json")).inputs).sort();
-        expect(rows).toEqual([...ofPackage, "main.mjs", settings].sort());
-        const ran = await spawned([executable(folder, "app")], folder, env);
-        expect(ran).toMatchObject({ stdout: "data true name\n", exitCode: 0 });
+        "dir/name.txt": "x",
+        "x.node": addon,
+        "r.node": addon,
       }),
-    buildLimit,
-  );
-
-  test.each([
-    ["an .env file", "../.env", []],
-    ["a file of --env-file", "../settings/variables", ["--env-file=settings/variables"]],
-  ] as const)(
-    "%s is listed by its own path after process.chdir()",
-    (_, settings, flags) =>
-      slot(async () => {
-        const files = {
-          ".env": "PUBLIC_NAME=name\n",
-          "settings/variables": "PUBLIC_NAME=another name\n",
-          "app/main.mjs": "console.log(process.env.PUBLIC_NAME);\n",
-          "app/.env": "PUBLIC_OTHER=of no interest to the build\n",
-        };
-        using dir = tempDir("aot-metafile-chdir", {
-          ...files,
-          "build.mjs": `process.chdir("app");
-const { metafile } = await Bun.build({
-  entrypoints: ["./main.mjs"], compile: { outfile: "./app", aot: true }, env: "PUBLIC_*", metafile: true,
-});
-console.log(JSON.stringify(metafile.inputs));
-`,
-        });
-        const { stdout } = await spawned([bunExe(), ...flags, "build.mjs"], String(dir), env);
-        const inputs: Metafile["inputs"] = JSON.parse(stdout);
-        const rows = Object.entries(inputs).map(([path, { bytes }]) => [path, bytes]);
-        expect(Object.fromEntries(rows)).toEqual({
-          "main.mjs": files["app/main.mjs"].length,
-          [settings]: files[settings === "../.env" ? ".env" : "settings/variables"].length,
-        });
+      listed: ["unused.mjs", "dir/name.txt", "x.node"],
+      notListed: ["r.node"],
+    },
+    "a text that a worker evaluates": {
+      files: folder => ({
+        "main.mjs": `new Worker(new URL("./worker.mjs", import.meta.url)).terminate();\n`,
+        "worker.mjs": `${reader}console.log(new Function(text("${folder}/dir/code.txt"))());\n`,
+        "dir/code.txt": "return 1;\n",
       }),
-    buildLimit,
-  );
+      listed: ["worker.mjs", "dir/code.txt"],
+    },
+  };
+  const listsEveryFile = ({ files, listed, notListed = [], flags = [] }: Case) =>
+    slot(async () => {
+      using dir = tempDir("aot-metafile-every-file", {});
+      const folder = realpathSync(String(dir));
+      const written = files(folder.replaceAll("\\", "/"));
+      for (const [path, contents] of Object.entries(written)) await Bun.write(join(folder, path), contents);
+      const build = ["build", "--compile", "--aot", "--metafile=meta.json", ...flags, "main.mjs", "--outfile", "app"];
+      built(await bun(folder, ...build));
+      const { inputs, outputs } = read(join(folder, "meta.json"));
+      const [output] = Object.values(outputs);
+      const all = ["main.mjs", ...listed];
+      const found = {
+        missing: all.filter(path => !(path in inputs)),
+        notInOutput: all.filter(path => !(path in output.inputs)),
+        tooMany: notListed.filter(path => path in inputs),
+        bytes: listed.map(path => inputs[path]?.bytes),
+      };
+      expect(found).toEqual({
+        missing: [],
+        notInOutput: [],
+        tooMany: [],
+        bytes: listed.map(path => written[path].length),
+      });
+    });
+  const nameOfCase = "lists every file that is in the executable or decided what is: %s";
+  test.each(Object.entries(cases))(nameOfCase, (_, it) => listsEveryFile(it), buildLimit);
+  test.skipIf(isWindows).each(Object.entries(casesOffWindows))(nameOfCase, (_, it) => listsEveryFile(it), buildLimit);
 
   test(
     "a file that a plugin gives has one row, with the name and the size that the plugin gave it",

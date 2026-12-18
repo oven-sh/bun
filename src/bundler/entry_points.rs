@@ -184,14 +184,16 @@ impl MacroEntryPoint {
 
     pub fn generate(
         entry: &mut MacroEntryPoint,
-        import_path: &Fs::PathName,
+        entry_path: &[u8],
         function_name: &[u8],
         macro_id: i32,
     ) -> crate::Result<()> {
-        let dir_to_use: &[u8] = if import_path.dir.is_empty() {
-            b""
+        let import_path = Fs::PathName::init(entry_path);
+        // Without a `dir` there is no separator to put back: a bare name, or a file in the root.
+        let (dir_to_use, filename): (&[u8], &[u8]) = if import_path.dir.is_empty() {
+            (b"", entry_path)
         } else {
-            import_path.dir_with_trailing_slash()
+            (import_path.dir_with_trailing_slash(), import_path.filename)
         };
 
         let code_len: usize = 'brk: {
@@ -245,7 +247,7 @@ impl MacroEntryPoint {
                     }
                 ),
                 bun_fmt::fmt_path_u8(
-                    import_path.filename,
+                    filename,
                     bun_fmt::PathFormatOptions {
                         escape_backslashes: true,
                         ..Default::default()
@@ -261,7 +263,7 @@ impl MacroEntryPoint {
                     }
                 ),
                 bun_fmt::fmt_path_u8(
-                    import_path.filename,
+                    filename,
                     bun_fmt::PathFormatOptions {
                         escape_backslashes: true,
                         ..Default::default()
@@ -276,5 +278,20 @@ impl MacroEntryPoint {
 
         entry.code_len = code_len;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn macro_entry_point_imports_the_whole_path() {
+    for path in ["/project/macro.ts", "/macro.ts", "macro.ts"] {
+        let mut entry = Box::new(MacroEntryPoint::default());
+        MacroEntryPoint::generate(&mut entry, path.as_bytes(), b"hello", 7).unwrap();
+        let import = format!("Macros = await import('{path}');");
+        assert!(
+            strings::contains(entry.code(), import.as_bytes()),
+            "{path}: {}",
+            BStr::new(entry.code())
+        );
     }
 }

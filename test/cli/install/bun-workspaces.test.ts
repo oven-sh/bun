@@ -18,10 +18,11 @@ import {
   assertManifestsPopulated,
   bunEnv as baseEnv,
   bunExe,
+  bunInRoot,
+  canChangeRoot,
   githubTarball,
   isASAN,
   isDebug,
-  isLinux,
   isWindows,
   readdirSorted,
   runBunInstall,
@@ -497,13 +498,6 @@ test.concurrent.each([
   ]);
 });
 
-// A `/package.json` is only possible with a private root directory: a chroot in a private user and mount namespace.
-// Skipped where those are disabled, like in most containers.
-const canChangeRoot =
-  isLinux &&
-  Bun.which("unshare") !== null &&
-  Bun.spawnSync({ cmd: ["unshare", "-Urm", "true"], stdout: "ignore", stderr: "ignore" }).exitCode === 0;
-
 // A build with assertions stops at the NUL.
 test.skipIf(isWindows || isDebug || isASAN).each(["hoisted", "isolated"])(
   "a bun.lock row with a NUL keeps its backslashes (%s)",
@@ -531,29 +525,12 @@ test.skipIf(isWindows || isDebug || isASAN).each(["hoisted", "isolated"])(
   },
 );
 
-describe.skipIf(!canChangeRoot)("package.json in the filesystem root", () => {
-  const changeRoot = `set -e
-for dir in /usr /bin /lib /lib64 "$BUN_DIR"; do
-  [ -d "$dir" ] || continue
-  mkdir -p "$NEW_ROOT$dir"
-  mount -o rbind "$dir" "$NEW_ROOT$dir"
-  mount -o remount,bind,ro "$NEW_ROOT$dir"
-done
-mount -o rbind /proc "$NEW_ROOT/proc"
-exec chroot "$NEW_ROOT" /bin/sh -c 'cd "$0" && exec "$@"' "$@"`;
-
+// A `/package.json` is only possible with a private root directory. Skipped where that is not allowed.
+describe.skipIf(!canChangeRoot())("package.json in the filesystem root", () => {
   async function runIn(newRoot: string, cwd: string, args = ["install"]) {
-    const bun = realpathSync(bunExe());
     await using proc = spawn({
-      cmd: ["unshare", "-Urm", "/bin/sh", "-c", changeRoot, "sh", cwd, bun, ...args],
-      env: {
-        ...baseEnv,
-        NEW_ROOT: newRoot,
-        BUN_DIR: dirname(bun),
-        HOME: "/home",
-        TMPDIR: "/tmp",
-        BUN_INSTALL_CACHE_DIR: "/tmp/cache",
-      },
+      cmd: bunInRoot(newRoot, cwd, args),
+      env: { ...baseEnv, HOME: "/home", TMPDIR: "/tmp", BUN_INSTALL_CACHE_DIR: "/tmp/cache" },
       stdin: "ignore",
       stdout: "ignore",
       stderr: "pipe",

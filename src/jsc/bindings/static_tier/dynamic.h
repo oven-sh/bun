@@ -532,7 +532,6 @@ static void remove_property(Body* b, u32 n) {
   check_guard(b, PROPERTIES(SHAPE(b))[n].key);
   forget_builtins(b);
   own_slots(b);
-  V old = SLOT(b, n);
   SLOT(b, n) = 0;
   if (SHAPE(b)->parent && n + 1 == SHAPE(b)->count) {
     Shape* parent = (Shape*)R_P(SHAPE(b)->parent);
@@ -1055,7 +1054,6 @@ static V dyn_internal_at(V v, Site* site) {
   return LIKELY(found != HOLE) ? found : get_at_slowly(v, site);
 }
 OUTLINE V dyn_get_for(V v, V name, V receiver) {
-  V subject = v, spelling = name;
   Key key = to_key(name);
   if (UNLIKELY(!key)) return 0;
   if (is_string(v) && key_index(key) < LEN(V_P(v))) return P_V(str_slice(V_P(v), key >> 1, (key >> 1) + 1));
@@ -1419,7 +1417,6 @@ PURE B dyn_same_text(P a, P b) {
 }
 // `f` is the prelude's version, for objects, symbols and BigInts.
 static V dyn_operate(P f, V a, V b) {
-  V left = a, right = b;
   V args[] = { a, b };
   return enter(f, 0, 2, args, 0);
 }

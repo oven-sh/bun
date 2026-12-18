@@ -235,7 +235,7 @@ template<typename Action> static void each_shown(P trace, P list, Action action)
   P storage = EMPTY;
   each_shown((const u8*)CHARS(trace) + 4, keys_in(trace), UNTYPED(u32, CHARS(trace)), list, [&](u32 count) {
     u32 size = LEN(storage) ?: sizeof few;
-    if (P old = storage; count * sizeof(Frame) > size) storage = str_new(2 * size, 0), copy_bytes(DATA(storage), (P)frames, size), frames = (Frame*)DATA(storage);
+    if (count * sizeof(Frame) > size) storage = str_new(2 * size, 0), copy_bytes(DATA(storage), (P)frames, size), frames = (Frame*)DATA(storage);
     return frames;
   }, action);
 }

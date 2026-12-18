@@ -102,6 +102,9 @@ impl Framework {
         }
         out.options.env.disable_default_env_files = mode == Mode::Development;
         out.options.env.is_for_served_page = renderer == Graph::Client;
+        // These defines are added after the variables of the environment.
+        out.options.env.has_own_import_meta_env = (bundler_options.define.keys.iter())
+            .any(|key| matches!(&key[..], b"import.meta" | b"import.meta.env"));
         out.options.env.node_env = match mode {
             Mode::Development => bun_bundler::options::ForceNodeEnv::Development,
             Mode::ProductionStatic => bun_bundler::options::ForceNodeEnv::Production,

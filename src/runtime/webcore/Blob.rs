@@ -907,16 +907,11 @@ impl BlobExt for Blob {
     }
 
     fn get_exists_sync(&self) -> JSValue {
-        match self.store.get() {
-            _ if self.size.get() == MAX_SIZE => self.resolve_size(),
-            // A failed stat is not an answer to keep: the file may exist by now.
-            Some(store)
-                if let store::Data::File(file) = &store.data
-                    && file.seekable().is_none() =>
-            {
-                resolve_file_stat(file)
-            }
-            _ => {}
+        // A failed stat is not an answer to keep: the file may exist by now.
+        if let Some(store::Data::File(file)) = self.store().map(|store| &store.data)
+            && file.seekable().is_none()
+        {
+            resolve_file_stat(file);
         }
 
         // If there's no store that means it's empty and we just return true

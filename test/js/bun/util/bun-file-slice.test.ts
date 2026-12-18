@@ -145,7 +145,7 @@ describe("a whole Bun.file() is read as it is now, whatever its size was before"
 });
 
 describe("a Bun.file() that a server keeps is sent as it is now", () => {
-  const responses: Record<string, (file: Bun.BunFile) => Response> = {
+  const responses: Record<string, (file: Bun.BunFile) => Response | Promise<Response>> = {
     "new Response(file)": file => new Response(file),
     "new Response(file).body": file => new Response(new Response(file).body),
     "new Response(response.body, response)": file => {
@@ -158,6 +158,7 @@ describe("a Bun.file() that a server keeps is sent as it is now", () => {
       structuredClone(file);
       return new Response(new Response(file).body);
     },
+    "after exists()": async file => new Response((await file.exists()) ? new Response(file).body : null),
     "after lastModified": file => {
       expect(file.lastModified).toBeGreaterThan(0);
       return new Response(new Response(file).body);

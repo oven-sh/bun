@@ -7,7 +7,7 @@ use std::os::windows::io::{AsRawHandle as _, IntoRawHandle as _, OwnedHandle};
 use bun_windows_sys::externs as win32;
 use win32::{BOOL, DWORD, HANDLE};
 
-use super::user::{app_container_directory, profile_directory};
+use super::user::profile_directory;
 use crate::Tag;
 
 type PSID = *mut c_void;
@@ -620,7 +620,7 @@ fn find_preferred_folder(preferred: &[u8]) -> Option<Vec<u8>> {
 fn find_or_make_own_folder(preferred: &[u8]) -> Option<Vec<u8>> {
     let user = User::current()?;
     let own = match &user.container {
-        Some(container) => find_folder_of_container(&user, container),
+        Some(_) => find_folder_of_container(&user),
         // Such a process can open few folders.
         None if is_token_restricted() => return None,
         None => find_own_folder(&user),
@@ -639,11 +639,21 @@ fn find_or_make_own_folder(preferred: &[u8]) -> Option<Vec<u8>> {
     Some(folder.hold())
 }
 
-/// Windows makes it along with the container, and names it.
-fn find_folder_of_container(user: &User, container: &TokenSid) -> Option<Vec<u8>> {
-    let name: Vec<u16> = container.to_text()?.encode_utf16().chain([0]).collect();
-    let folder = app_container_directory(bun_core::WStr::from_slice_with_nul(&name))?;
-    let path = join(&bun_core::strings::to_utf8_alloc(&folder), "Temp");
+/// Windows makes it along with the container, and sets `TEMP` to it: `AppData\Local\Packages\<container>\AC\Temp` in the profile.
+fn find_folder_of_container(user: &User) -> Option<Vec<u8>> {
+    let path = bun_core::strings::to_utf8_alloc(&super::getenv_w(bun_core::wstr!("TEMP"))?);
+    let profile = bun_core::strings::to_utf8_alloc(&profile_directory().ok()?);
+    let packages = join(&profile, r"AppData\Local\Packages");
+    if bun_paths::is_parent_or_equal(&packages, &path) != bun_paths::ParentEqual::Parent {
+        return None;
+    }
+    let is_of_container = matches!(
+        bun_paths::components(&path[packages.len()..]).collect::<Vec<_>>()[..],
+        [name, b"AC", b"Temp"] if name != b".."
+    );
+    if !is_of_container {
+        return None;
+    }
     let access = win32::READ_CONTROL | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY;
     let handle = Folder::open_for(access, SHARE_ALL_BUT_DELETION, &path)?;
     let belongs_to_user =

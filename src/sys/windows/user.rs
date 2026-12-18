@@ -2,10 +2,6 @@
 
 use core::ptr;
 
-use bun_core::WStr;
-use bun_windows_sys::HRESULT;
-
-use super::crash_dump::CoTaskMemFree;
 use super::{BOOL, DWORD, HANDLE, Win32Error, Win32ErrorExt as _, check, getenv_w_allow_empty};
 use crate::E;
 use crate::windows_format::wtf16;
@@ -17,7 +13,6 @@ unsafe extern "system" {
         lpProfileDir: *mut u16,
         lpcchSize: *mut DWORD,
     ) -> BOOL;
-    fn GetAppContainerFolderPath(sid: *const u16, path: *mut *mut u16) -> HRESULT;
 }
 
 /// The pseudo-handle that `GetCurrentProcessToken()` returns.
@@ -34,18 +29,6 @@ pub(super) fn profile_directory() -> Result<Vec<u16>, Win32Error> {
         GetUserProfileDirectoryW(CURRENT_PROCESS_TOKEN, buf.as_mut_ptr(), &raw mut len)
     })?;
     Ok(buf.iter().copied().take_while(|&unit| unit != 0).collect())
-}
-
-/// `sid` is the text of that of the container.
-pub(super) fn app_container_directory(sid: &WStr) -> Option<Vec<u16>> {
-    let mut path = ptr::null_mut();
-    // SAFETY: `sid` is NUL-terminated. `path` is so too on success, and is to be freed in either case.
-    unsafe {
-        let result = GetAppContainerFolderPath(sid.as_ptr(), &raw mut path);
-        let folder = (result == 0).then(|| bun_core::ffi::wstr_units(path).to_vec());
-        CoTaskMemFree(path.cast());
-        folder
-    }
 }
 
 /// The current value of `USERPROFILE`, or the profile directory if it is not set.

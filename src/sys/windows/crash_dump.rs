@@ -23,7 +23,7 @@ unsafe extern "system" {
 
 #[link(name = "ole32")]
 unsafe extern "system" {
-    pub(super) fn CoTaskMemFree(pv: *mut c_void);
+    fn CoTaskMemFree(pv: *mut c_void);
 }
 
 fn query_image_name(process: HANDLE) -> Option<Vec<u16>> {

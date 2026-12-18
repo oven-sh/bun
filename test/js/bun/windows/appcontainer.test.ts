@@ -455,9 +455,14 @@ const load = () =>
     system,
     null,
   ) > 0;
-const start = () => Bun.spawnSync([tool, "/d", "/c", "exit 7"], { stdio: ["inherit", "pipe", "pipe"] }).exitCode;
+const start = (program: string) => {
+  const { exitCode, stdout, stderr } = Bun.spawnSync([program, "/d", "/c", "echo started"], { stdio: ["inherit", "pipe", "pipe"] });
+  return { exitCode, stdout: stdout.toString(), stderr: stderr.toString() };
+};
 const loaded = [answer(load), answer(load)];
-const started = [answer(start), answer(start)];
+const started = [answer(() => start(tool)), answer(() => start(tool))];
+// The same file without being embedded: what cmd.exe itself does in a container isn't the subject here.
+const startedDirectly = answer(() => start(join(process.cwd(), "tool.exe")));
 const written = readdirSync(folder, { withFileTypes: true }).filter(entry => entry.name.startsWith(".bun-"));
 const own = written.filter(entry => entry.isDirectory()).map(entry => entry.name);
 writeFileSync(
@@ -465,6 +470,7 @@ writeFileSync(
   JSON.stringify({
     loaded,
     started,
+    startedDirectly,
     others: written.length - own.length,
     temporary: folder,
     names: own,
@@ -480,7 +486,8 @@ writeFileSync(
         rmSync(join(workDir, "embeds.json"), { force: true });
         const exitCode = launchInContainer!(`"${outfile}"`, workDir, 60_000);
         const report = join(workDir, "embeds.json");
-        return { exitCode, ...(existsSync(report) && JSON.parse(readFileSync(report, "utf8"))) };
+        const accessList = execSync(`icacls "${containerTemp}"`, { encoding: "utf8" });
+        return { exitCode, accessList, ...(existsSync(report) && JSON.parse(readFileSync(report, "utf8"))) };
       };
       // The container is the same one at each run of this file.
       expect(containerTemp).not.toBe("");
@@ -493,10 +500,16 @@ writeFileSync(
         removeAll();
         setVariable!("BUN_TMPDIR", undefined);
         const first = start();
-        expect(first).toMatchObject({ exitCode: 0, loaded: [true, true], started: [7, 7], others: 0 });
-        // One folder, which holds one file each.
-        expect(first.folders).toHaveLength(1);
-        expect(first.folders[0]).toHaveLength(2);
+        // One folder, whose name stays the same, and which holds one file each.
+        expect(first).toMatchObject({
+          exitCode: 0,
+          loaded: [true, true],
+          started: [first.startedDirectly, first.startedDirectly],
+          startedDirectly: { exitCode: expect.any(Number) },
+          others: 0,
+          names: [expect.stringMatching(/^\.bun-\d+$/)],
+          folders: [[expect.any(String), expect.any(String)]],
+        });
 
         // The next process uses the same ones, also where the variable names a folder that the container can't open. That of
         // the test runner is one.

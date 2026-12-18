@@ -2570,6 +2570,11 @@ async function spawnBun(
       delete bunEnv[tmpdir];
     }
     bunEnv.TEMP = tmpdirPath;
+    if (args.some(arg => arg.endsWith("test-compile-cache-api-tmpdir.js"))) {
+      // It sets TEMP to a folder that Node's test/common/tmpdir.js makes, by default in the checkout. Bun only uses one that
+      // belongs to the current user.
+      bunEnv.NODE_TEST_DIR = tmpdirPath;
+    }
   }
   if (timeout === undefined) {
     timeout = spawnBunTimeout;

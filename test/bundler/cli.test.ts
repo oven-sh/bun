@@ -829,6 +829,43 @@ describe.concurrent("output files", () => {
     });
   });
 
+  const resolveWorker = `try { f(require.resolve("../dist/worker.js")); } catch {}`;
+
+  test.each(["--format=cjs", "--splitting"])("a second build replaces what require.resolve() names: %s", async flag => {
+    using dir = tempDir("output-files", {
+      "src/a.ts": resolveWorker,
+      "src/worker.ts": `import "./shared"; import("./lazy");`,
+      "src/lazy.ts": `import "./shared";`,
+      "src/shared.ts": `f();`,
+    });
+    const args = `src/a.ts src/worker.ts src/lazy.ts --outdir=dist ${flag}`;
+    expect(await build(String(dir), args)).toMatchObject({ stderr: "", exitCode: 0 });
+    fs.appendFileSync(join(String(dir), "src/worker.ts"), "edited();");
+    expect(await build(String(dir), args)).toMatchObject({ stderr: "", exitCode: 0 });
+    expect(fs.readFileSync(join(String(dir), "dist/worker.js"), "utf8")).toContain("edited()");
+  });
+
+  test.each([
+    [`f(require.resolve("./imports.js"))`, "src/worker.ts", false],
+    [`f(require.resolve("./lazy.js"))`, "src/worker.ts --splitting", false],
+    [`import "../dist/worker.js"`, "src/worker.ts", true],
+    [`import("./imports.js")`, "src/worker.ts --splitting", true],
+    [``, "dist/worker.js", true],
+  ])("require.resolve() of an output beside %p, built with %s", async (code, args, isInput) => {
+    using dir = tempDir("output-files", {
+      "src/a.ts": `${resolveWorker} ${code}`,
+      "src/worker.ts": `f();`,
+      "src/imports.js": `import "../dist/worker.js";`,
+      "src/lazy.js": `import("../dist/worker.js");`,
+      "dist/worker.js": `old();`,
+    });
+    expect(await build(String(dir), `src/a.ts ${args} --entry-naming=[name].[ext] --outdir=dist`)).toMatchObject(
+      isInput
+        ? { stderr: `error: Refusing to overwrite input file "dist/worker.js" ${hint}`, exitCode: 1 }
+        : { stderr: "", exitCode: 0 },
+    );
+  });
+
   test("a second build can replace the stylesheet that a plugin made up", async () => {
     using dir = tempDir("output-files", { "a.ts": `import "virtual";` });
     const setup = (build: Bun.PluginBuilder) => {

@@ -1526,6 +1526,12 @@ fn check_overwritten_inputs(
     let outputs = &mut chunks.chain(copies);
     let sources = c.parse_graph().input_files.items_source();
     let inputs = &mut c.graph.reachable_files.iter().filter_map(|index| {
+        // As in esbuild, `require.resolve("../dist/worker.js")` does not make the last output an input.
+        if c.parse_graph().input_files.items_flags()[index.get() as usize]
+            .contains(crate::Graph::InputFileFlags::IS_BEHIND_REQUIRE_RESOLVE)
+        {
+            return None;
+        }
         let path = &sources[index.get() as usize].path;
         let is_in_memory = (c.bundle.file_map).is_some_and(|files| files.contains(path.text));
         let is_stub = c.css_source_index(index.get()).is_some();

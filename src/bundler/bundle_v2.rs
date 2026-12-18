@@ -1923,6 +1923,7 @@ pub mod bv2_impl {
         pub(crate) redirects: &'a [u32],
         pub(crate) dynamic_import_entry_points: &'a mut ArrayHashMap<IndexInt, ()>,
         pub(crate) split_require: bool,
+        pub(crate) follows_require_resolve: bool,
         pub(crate) all_exports_kinds: &'a [ExportsKind],
         pub(crate) all_targets: &'a [Target],
         /// Files which are Server Component Boundaries
@@ -2047,7 +2048,10 @@ pub mod bv2_impl {
                             [import_record_list_id.get() as usize]
                             .as_mut_slice()[ir_idx];
                         let mut other_source = import_record.source_index;
-                        if other_source.is_valid() {
+                        if other_source.is_valid()
+                            && (self.follows_require_resolve
+                                || import_record.kind != ImportKind::RequireResolve)
+                        {
                             let mut redirect_count: usize = 0;
                             while let Some(redirect_id) =
                                 get_redirect_id(self.redirects[other_source.get() as usize])
@@ -2159,14 +2163,14 @@ pub mod bv2_impl {
 
     impl<'a> BundleV2<'a> {
         /// Chooses what each `require.resolve()` of a bundled file prints: the path that it resolved
-        /// to, or its specifier.
+        /// to, or its specifier. Returns whether there is one.
         ///
         /// An entry point keeps its specifier where that finds its output. So does a package that the
         /// bundle also imports: its path is only good on this machine.
         ///
         /// This must not depend on which file was parsed first. Once a file that only redirects
         /// (`module.exports = require("./lib")`) is parsed, imports of it get the index of its target.
-        fn choose_require_resolve_specifiers(&mut self) -> Result<(), Error> {
+        fn choose_require_resolve_specifiers(&mut self) -> Result<bool, Error> {
             let sources = self.graph.input_files.items_source();
             let redirects = self.graph.ast.items_redirect_import_record_index();
             let import_records = self.graph.ast.items_import_records();
@@ -2204,7 +2208,7 @@ pub mod bv2_impl {
                 }
             }
             if !has_require_resolve {
-                return Ok(());
+                return Ok(false);
             }
 
             let entry_points: std::collections::BTreeSet<&[u8]> = (self.graph.entry_points.iter())
@@ -2247,14 +2251,14 @@ pub mod bv2_impl {
                 let record = &mut import_records[index].as_mut_slice()[i];
                 record.path.text = record.original_path;
             }
-            Ok(())
+            Ok(true)
         }
 
         pub(crate) fn find_reachable_files(&mut self) -> Result<Box<[Index]>, Error> {
             // RAII guard — `Ctx` ends the span on Drop.
             let _trace = crate::perf::trace("Bundler.findReachableFiles");
 
-            self.choose_require_resolve_specifiers()?;
+            let has_require_resolve = self.choose_require_resolve_specifiers()?;
 
             // Create a quick index for server-component boundaries.
             // We need to mark the generated files as reachable, or else many files will appear missing.
@@ -2291,6 +2295,7 @@ pub mod bv2_impl {
                 all_urls_for_css,
                 dynamic_import_entry_points: &mut self.dynamic_import_entry_points,
                 split_require: self.transpiler.options.split_require,
+                follows_require_resolve: true,
                 all_exports_kinds: ast.exports_kind,
                 all_targets: ast.target,
                 scb_bitset,
@@ -2337,10 +2342,25 @@ pub mod bv2_impl {
                 }
             }
 
-            // reshaped for borrowck — release the visitor's `&mut`
-            // borrows on the two bitsets and `input_files` columns before the
-            // cleanup loop reads them.
-            let ReachableFileVisitor { reachable, .. } = visitor;
+            let reachable = core::mem::take(&mut visitor.reachable);
+
+            // This cannot wait: the record of a copy, or of a split `import()`, loses its source index.
+            if has_require_resolve {
+                visitor.follows_require_resolve = false;
+                visitor.visited = DynamicBitSet::init_empty(self.graph.input_files.len())?;
+                visitor.visit::<false>(Index::RUNTIME, false);
+                for entry_point in self.graph.entry_points.iter().copied() {
+                    visitor.visit::<false>(entry_point, false);
+                }
+                let imported = visitor.visited;
+                let flags = self.graph.input_files.items_flags_mut();
+                for index in reachable.iter().map(|it| it.get() as usize) {
+                    flags[index].set(
+                        crate::Graph::InputFileFlags::IS_BEHIND_REQUIRE_RESOLVE,
+                        !imported.is_set(index),
+                    );
+                }
+            }
 
             let input_files_cols = self.graph.input_files.split_mut();
             let additional_files: &mut [bun_alloc::AstVec<crate::AdditionalFile>] =

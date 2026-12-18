@@ -11,6 +11,7 @@ use bun_sema::hir::{
     BinOp, CallId, ExprId, ExprKind, Flags, FnBody, FnId, FnKind, IdList, MemberKey, PatId,
     PatKind, PropKey, PropKind, StmtId, StmtKind, UnOp, VarKind,
 };
+use bun_sema::program::Sym;
 use bun_sema::util::FxHashSet;
 use smallvec::{SmallVec, smallvec};
 
@@ -61,6 +62,7 @@ enum Reader {
 enum ReadOf {
     Member,
     Variable,
+    CalledVariable(Sym),
     /// An object whose members the build knows.
     KnownObject(Option<Interest>),
 }
@@ -159,8 +161,10 @@ impl FileScan<'_, '_> {
                 let interest = match (read.is_called, read.of) {
                     (false, ReadOf::Member) => Interest::Export(module, read.name),
                     (true, ReadOf::Member) => Interest::CalledExport(module, read.name),
-                    (false, ReadOf::Variable) => Interest::BoundExport(module, read.name),
-                    (true, ReadOf::Variable) => Interest::CalledBoundExport(module, read.name),
+                    (_, ReadOf::Variable) => Interest::BoundExport(module, read.name),
+                    (_, ReadOf::CalledVariable(variable)) => {
+                        Interest::CalledBoundExport(module, read.name, variable)
+                    }
                     (_, ReadOf::KnownObject(known)) => {
                         if let Some(interest) = known {
                             self.add_interest(at, interest);
@@ -626,13 +630,19 @@ impl<'f, 'a, 's> Search<'f, 'a, 's> {
         match holds {
             Holds::Object if is_only_read(scan.hir, scan.bound, member) => {
                 let binding = scan.input.graph.member_binding(scan.file, member);
+                let is_called = scan.is_called(member);
                 self.names.push(NameRead {
                     name,
                     reader: Some(Reader::Expression(member)),
-                    is_called: scan.is_called(member),
+                    is_called,
                     of: match binding {
-                        Some(ImportBinding::Variable(_)) => (scan.interest_in_known_object(member))
-                            .map_or(ReadOf::Variable, ReadOf::KnownObject),
+                        Some(ImportBinding::Variable(variable)) => {
+                            match scan.interest_in_known_object(member) {
+                                Some(known) => ReadOf::KnownObject(known),
+                                None if is_called => ReadOf::CalledVariable(variable),
+                                None => ReadOf::Variable,
+                            }
+                        }
                         _ => ReadOf::Member,
                     },
                 });

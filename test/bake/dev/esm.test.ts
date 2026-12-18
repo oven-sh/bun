@@ -2500,6 +2500,24 @@ devTest("dynamic import of a throwing module rejects again on retry", {
     await c.expectMessage("first: boom", "second: boom");
   },
 });
+devTest("an unused call of a @__NO_SIDE_EFFECTS__ function runs", {
+  framework: minimalFramework,
+  files: {
+    "module.ts": `
+      export const names = [];
+      /* @__NO_SIDE_EFFECTS__ */ function define(name) { names.push(name); }
+      define("a");
+      define("b");
+    `,
+    "routes/index.ts": `
+      import { names } from '../module';
+      export default () => new Response('Names: ' + names);
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("Names: a,b");
+  },
+});
 devTest("an export named __proto__", {
   framework: minimalFramework,
   files: {

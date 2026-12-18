@@ -1,5 +1,5 @@
 use super::bits::{has_bit, insert_bit};
-use super::queries::find_entry;
+use super::queries::{find_entry, find_symbol};
 use super::references::ReferencePass;
 use super::{Binding, StoreKind, SymbolStore};
 use crate::atom::{Atom, known};
@@ -160,6 +160,35 @@ impl ReferencePass<'_, '_> {
         own
     }
 
+    /// `class A { [A.key]() {} }` reads the name before the class is made. Elsewhere in a decorated class the name is undefined until then.
+    pub(super) fn bind_names_in_keys_of_decorated_classes(&mut self) {
+        let (hir, bound) = (self.lookup.hir, self.lookup.bound);
+        let declarations = &bound.runtime.declarations;
+        if declarations.own_bindings_of_decorated_classes.is_empty() {
+            return;
+        }
+        for (index, class) in hir.classes.iter().enumerate() {
+            let inner = find_symbol(&declarations.inner_class_symbols, ClassId(index as u32));
+            let Some(inner) = inner else {
+                continue;
+            };
+            for member in class.members.iter() {
+                let PropKey::Computed(key) = hir.runtime_member_key(member) else {
+                    continue;
+                };
+                let mut root = hir.skip_type_assertions(key);
+                while let ExprKind::Dot { obj, .. } = hir[root].kind {
+                    root = hir.skip_type_assertions(obj);
+                }
+                if has_bit(&self.references.evaluated_idents, root.idx())
+                    && self.evaluated_ident_binding(root) == Binding::Symbol(inner)
+                {
+                    self.find_binding_that_takes_store(root, inner);
+                }
+            }
+        }
+    }
+
     fn evaluated_ident_binding(&self, ident: ExprId) -> Binding {
         let binding = find_entry(&self.references.ident_bindings, ident).copied();
         binding.unwrap_or_else(|| self.lookup.bound.default_binding(ident))
@@ -234,7 +263,8 @@ pub(super) fn is_object_of_read(hir: &File<'_>, bound: &BoundBuilder, object: Ex
     }
 }
 
-fn is_condition_or_unused(hir: &File<'_>, node: ExprId, statement: StmtId) -> bool {
+#[inline]
+pub fn is_condition_or_unused(hir: &File<'_>, node: ExprId, statement: StmtId) -> bool {
     match hir[statement].kind {
         StmtKind::Expr(_) => true,
         StmtKind::If { test, .. }

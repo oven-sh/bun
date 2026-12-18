@@ -188,7 +188,7 @@ export const PerformanceObserver = b.class({
     capability: "heap",
     passStructure: true,
   },
-  internalFields: { callback: b.callable, performance: b.instance(() => Performance) },
+  internalFields: { callback: b.callable, performance: b.instance(() => Performance), asyncContext: b.any },
   proto: {
     observe: { args: { options: PerformanceObserverInit.nullable.default({}).withValue }, passThis: true, ...js },
     disconnect: { capability: "heap", passThis: true },

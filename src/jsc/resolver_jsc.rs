@@ -4,8 +4,9 @@
 use crate::HostReturn as _;
 
 use crate::{JSGlobalObject, JSValue};
-use bun_core::String as BunString;
+use bun_core::{String as BunString, strings};
 use bun_paths::Path;
+use bun_resolver::StandaloneModuleGraph as _;
 
 pub(crate) fn node_module_paths(path: &BunString) -> Vec<BunString> {
     crate::mark_binding!();
@@ -34,7 +35,7 @@ fn node_module_paths_list(in_str: &BunString, use_dirname: bool) -> Vec<BunStrin
     let top_level_dir = bun_paths::fs::FileSystem::instance().top_level_dir();
     let utf8 = in_str.to_utf8();
     let base_path = match use_dirname {
-        true => bun_paths::dirname_or_root(utf8.slice()),
+        true => bun_paths::dirname_or_root(path_without_query(utf8.slice())),
         false => utf8.slice(),
     };
     let full_path = Path::resolve(&[top_level_dir, base_path]);
@@ -42,4 +43,46 @@ fn node_module_paths_list(in_str: &BunString, use_dirname: bool) -> Vec<BunStrin
         .filter(|dir| bun_paths::components(dir).next_back() != Some(b"node_modules"))
         .map(|dir| BunString::clone_utf8(&Path::from_parts(&[dir, b"node_modules"])))
         .collect()
+}
+
+/// The path of a module, to take its folder from. The name of a module can have a query behind the path, and the query a separator:
+/// `import("./file.ts?a/b")`.
+pub(crate) fn path_without_query(name: &[u8]) -> &[u8] {
+    let Some(first) = strings::index_of_char_usize(name, b'?') else {
+        return name;
+    };
+    let query = &name[first..];
+    let has_separator = strings::contains_char(query, b'/')
+        || cfg!(windows) && strings::contains_char(query, b'\\');
+    if !has_separator {
+        return &name[..first];
+    }
+    // A folder can have a `?` in its name too.
+    if is_folder(bun_paths::dirname_or_root(name)) {
+        return name;
+    }
+    let mut path = name;
+    while let Some(index) = strings::last_index_of_char(path, b'?') {
+        path = &path[..index];
+        if is_file(path) {
+            return path;
+        }
+    }
+    name
+}
+
+fn is_file(path: &[u8]) -> bool {
+    if bun_options_types::standalone_path::is_bun_standalone_file_path(path) {
+        return crate::virtual_machine::standalone_module_graph()
+            .is_some_and(|graph| graph.find_assume_standalone_path(path).is_some());
+    }
+    stat(path).is_some_and(|stat| bun_sys::S::ISREG(stat.st_mode as _))
+}
+
+fn is_folder(path: &[u8]) -> bool {
+    stat(path).is_some_and(|stat| bun_sys::S::ISDIR(stat.st_mode as _))
+}
+
+fn stat(path: &[u8]) -> Option<bun_sys::Stat> {
+    bun_sys::stat(&bun_core::ZBox::from_bytes(path)).ok()
 }

@@ -642,9 +642,21 @@ pub fn NtCreateFile(
     object_name: &[u16],
     options: NtCreateFileOptions,
 ) -> Result<OwnedHandle, NTSTATUS> {
+    // SAFETY: a new file inherits what is null here.
+    unsafe { NtCreateFileAs(root_directory, object_name, options, ptr::null_mut()) }
+}
+
+/// SAFETY: `security_descriptor`, which is for a file that this makes, is null or valid for the call.
+unsafe fn NtCreateFileAs(
+    root_directory: Option<HANDLE>,
+    object_name: &[u16],
+    options: NtCreateFileOptions,
+    security_descriptor: *mut c_void,
+) -> Result<OwnedHandle, NTSTATUS> {
     let mut io: IO_STATUS_BLOCK = bun_core::ffi::zeroed();
     let mut handle: HANDLE = ptr::null_mut();
     let rc = nt::with_file_object_attributes(root_directory, object_name, |attributes| {
+        attributes.SecurityDescriptor = security_descriptor;
         // SAFETY: every pointer is null or valid for the call.
         unsafe {
             ntdll::NtCreateFile(

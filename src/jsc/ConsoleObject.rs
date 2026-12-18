@@ -539,18 +539,18 @@ fn print_message(
         ..FormatOptions::default()
     };
 
-    if message_type == MessageType::Table && !vals.is_empty() {
+    if message_type == MessageType::Table
+        && let Some(&tabular_data) = vals.first()
+    {
         // if value is not an object/array/iterable, don't print a table and just print it
-        let tabular_data = vals[0];
         if tabular_data.is_object() {
             // The function that the program calls is the engine's, which every executable has.
             if bun_removable_features::is_removed(bun_removable_features::Feature::ConsoleTable) {
                 return Err(throw_for_removed_table_printer(global));
             }
-            let properties: JSValue = if vals.len() >= 2 && vals[1].js_type().is_array() {
-                vals[1]
-            } else {
-                JSValue::UNDEFINED
+            let properties: JSValue = match *vals {
+                [_, second, ..] if second.js_type().is_array() => second,
+                _ => JSValue::UNDEFINED,
             };
             let mut table_printer = TablePrinter::init(global, level, tabular_data, properties)?;
             table_printer.value_formatter.indent += u32::from(default_indent);
@@ -578,9 +578,10 @@ fn print_message(
         }
     }
 
-    if message_type == MessageType::Dir && vals.len() >= 2 {
+    if message_type == MessageType::Dir
+        && let Some(&opts) = vals.get(1)
+    {
         print_length = 1;
-        let opts = vals[1];
         if opts.is_object() {
             if let Some(depth_prop) = opts.get(global, b"depth")? {
                 if depth_prop.is_number() {
@@ -1268,12 +1269,11 @@ pub fn format2(
     writer: &mut dyn bun_io::Write,
     options: FormatOptions,
 ) -> JsResult<()> {
-    let len = vals.len();
-    if len == 0 {
+    let Some((&first, rest)) = vals.split_first() else {
         return Ok(());
-    }
+    };
 
-    if len == 1 {
+    if rest.is_empty() {
         // initialized later in this function.
         // `Formatter` has a `Drop` impl, so struct-update from a
         // temporary is rejected (E0509). Construct via `new()` then mutate.
@@ -1285,7 +1285,7 @@ pub fn format2(
         fmt.indent = u32::from(options.default_indent);
         fmt.can_throw_stack_overflow = true;
         fmt.error_display_level = options.error_display_level;
-        let tag = formatter::Tag::get(vals[0], global)?;
+        let tag = formatter::Tag::get(first, global)?;
         if fmt.write_indent(writer).is_err() {
             return Ok(());
         }
@@ -1295,12 +1295,12 @@ pub fn format2(
                 if level == MessageLevel::Error {
                     let _ = writer.write_all(pfmt!("<r><red>", true).as_bytes());
                 }
-                fmt.format::<true>(tag, writer, vals[0], global)?;
+                fmt.format::<true>(tag, writer, first, global)?;
                 if level == MessageLevel::Error {
                     let _ = writer.write_all(pfmt!("<r>", true).as_bytes());
                 }
             } else {
-                fmt.format::<false>(tag, writer, vals[0], global)?;
+                fmt.format::<false>(tag, writer, first, global)?;
             }
             if options.add_newline {
                 let _ = writer.write_all(b"\n");
@@ -1316,9 +1316,9 @@ pub fn format2(
             };
             let writer: &mut dyn bun_io::Write = &mut *_flush.writer;
             if options.enable_colors {
-                fmt.format::<true>(tag, writer, vals[0], global)?;
+                fmt.format::<true>(tag, writer, first, global)?;
             } else {
-                fmt.format::<false>(tag, writer, vals[0], global)?;
+                fmt.format::<false>(tag, writer, first, global)?;
             }
             if options.add_newline {
                 let _ = writer.write_all(b"\n");
@@ -1336,10 +1336,10 @@ pub fn format2(
     };
     let writer: &mut dyn bun_io::Write = &mut *_flush.writer;
 
-    let mut this_value: JSValue = vals[0];
+    let mut this_value: JSValue = first;
     // see E0509 note above.
     let mut fmt = Formatter::new(global);
-    fmt.remaining_values = &vals[1..];
+    fmt.remaining_values = rest;
     fmt.ordered_properties = options.ordered_properties;
     fmt.quote_strings = options.quote_strings;
     fmt.max_depth = options.max_depth;
@@ -4036,9 +4036,11 @@ pub mod formatter {
 
                 if out_buf == b"null" {
                     out_buf = b"Invalid Date";
-                } else if out_buf.len() > 2 {
+                } else if let [_, inner @ .., _] = out_buf
+                    && !inner.is_empty()
+                {
                     // trim the quotes
-                    out_buf = &out_buf[1..out_buf.len() - 1];
+                    out_buf = inner;
                 }
 
                 writer.print(format_args!(

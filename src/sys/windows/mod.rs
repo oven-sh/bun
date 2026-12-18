@@ -1188,18 +1188,17 @@ fn lowbox_dos_name_fallback(
         );
         return Err(GetFinalPathNameByHandleError::FileNotFound);
     };
-    if !(nt.len() > device.len()
-        && nt[..device.len()] == device[..]
-        && nt[device.len()] == u16::from(b'\\'))
-    {
+    let Some(rest) = nt
+        .strip_prefix(&device[..])
+        .filter(|rest| rest.first() == Some(&u16::from(b'\\')))
+    else {
         bun_sys::syslog!(
             "GetFinalPathNameByHandleW({:p}) = denied (not on system volume: {})",
             hFile,
             bun_core::fmt::utf16(nt)
         );
         return Err(GetFinalPathNameByHandleError::FileNotFound);
-    }
-    let rest = &nt[device.len()..];
+    };
     let total = 2 + rest.len();
     if total >= out_buffer.len() {
         return Err(GetFinalPathNameByHandleError::NameTooLong);
@@ -2093,7 +2092,7 @@ pub(crate) mod fs;
 pub use fs::{
     HandleKind, InterruptibleIo, copy_expected_file, create_junction, current_umask, device_path,
     guess_handle, is_delete_pending, is_device_path, is_disk_file, is_same_object, mkdtemp,
-    open_osfhandle, reopen_buffered, symlink_dir, verbatim_path,
+    open_osfhandle, reopen_buffered, stat_with_exact_times, symlink_dir, verbatim_path,
 };
 mod interrupt;
 pub use interrupt::Interrupt;

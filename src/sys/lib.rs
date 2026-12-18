@@ -4024,6 +4024,39 @@ pub fn statfs(path: &ZStr) -> Maybe<StatFS> {
     }
 }
 
+/// Whether the file system at `path` takes its times from the clock of this machine and tells each second apart.
+/// FAT and network drives don't. Nothing is assumed of others, such as FUSE.
+#[cfg(unix)]
+pub fn has_exact_times(path: &ZStr) -> bool {
+    let Ok(stat) = statfs(path) else {
+        return false;
+    };
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        const EXT: u32 = 0xEF53;
+        const XFS: u32 = 0x5846_5342;
+        const BTRFS: u32 = 0x9123_683E;
+        const ZFS: u32 = 0x2FC1_2FC1;
+        const F2FS: u32 = 0xF2F5_2010;
+        const BCACHEFS: u32 = 0xCA45_1A4E;
+        const TMPFS: u32 = 0x0102_1994;
+        const OVERLAYFS: u32 = 0x794C_7630;
+        matches!(
+            stat.f_type as u32,
+            EXT | XFS | BTRFS | ZFS | F2FS | BCACHEFS | TMPFS | OVERLAYFS
+        )
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        // SAFETY: the kernel ends the name with a NUL.
+        let name = unsafe { core::ffi::CStr::from_ptr(stat.f_fstypename.as_ptr()) };
+        matches!(
+            name.to_bytes(),
+            b"apfs" | b"hfs" | b"ufs" | b"zfs" | b"tmpfs"
+        )
+    }
+}
+
 /// `bun.timespec` — re-exported from `bun_core` so `PosixStat.rs` can spell
 /// `crate::Timespec` (matching the `bun.timespec` namespacing).
 pub use bun_core::Timespec;
@@ -5649,12 +5682,7 @@ pub(crate) fn open_dir_at_windows_nt_path(
     // NtCreateFile seems to not function on device paths. Since it is
     // absolute, it can just use CreateFileW.
     let p = path.as_slice();
-    if p.len() >= 4
-        && p[0] == b'\\' as u16
-        && p[1] == b'\\' as u16
-        && p[2] == b'.' as u16
-        && p[3] == b'\\' as u16
-    {
+    if p.starts_with(bun_core::w!("\\\\.\\")) {
         // `FILE_FLAG_OPEN_REPARSE_POINT` has the value of `FILE_OPEN_REPARSE_POINT`.
         if let Ok(fd) = open_windows_device_path(path, flags, w::OPEN_EXISTING, open_reparse) {
             let device = File::from_fd(fd);
@@ -6009,8 +6037,8 @@ fn nt_query_attributes_at(dir: Fd, mut path: &[u16]) -> Maybe<u32> {
     use bun_windows_sys::externs as w;
     // Trim leading `.\` — NtQueryAttributesFile expects relative paths
     // without it.
-    if path.len() > 2 && path[0] == b'.' as u16 && path[1] == b'\\' as u16 {
-        path = &path[2..];
+    if let Some(rest @ [_, ..]) = path.strip_prefix(bun_core::w!(".\\")) {
+        path = rest;
     }
     let path_len_bytes = (path.len() * 2) as u16;
     let mut nt_name = w::UNICODE_STRING {

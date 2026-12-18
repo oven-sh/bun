@@ -347,7 +347,7 @@ impl Declarations<'_, '_> {
         declarations.declared_symbols.push((key, target));
     }
 
-    fn has_body_variables(&self, scope: ScopeId) -> bool {
+    pub(super) fn has_body_variables(&self, scope: ScopeId) -> bool {
         matches!(self.bound.scopes[scope.idx()].kind, ScopeKind::Fn(f)
             if self.bound.runtime.function_flags[f.idx()]
                 .contains(FunctionFlags::HAS_PARAMETER_EXPRESSIONS)

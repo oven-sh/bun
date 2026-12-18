@@ -502,6 +502,24 @@ impl<'s> Exports<'_, 's, '_> {
         };
         Some(ImportedConstant { name, value })
     }
+
+    /// The files that `constants` of `file` come out of or through.
+    fn find_sources(mut self, file: u32, constants: &[ImportedConstant]) -> Vec<u32> {
+        for constant in constants {
+            self.find_constant(file, constant.name);
+        }
+        let mut sources: Vec<u32> = self.resolved.keys().map(|asked| asked.0).collect();
+        sources.sort_by_u32(|&source| source);
+        sources.dedup();
+        sources
+    }
+}
+
+struct ImporterToFold {
+    index: u32,
+    constants: Vec<ImportedConstant>,
+    /// Empty without `WalkState::value_sources`.
+    sources: Vec<u32>,
 }
 
 fn is_type_declaration(declaration: Decl) -> bool {
@@ -749,7 +767,7 @@ pub(super) fn fold_files_that_import_constants_again<'s, 'r>(
     let look_up = |share: &[u32]| {
         let spare = spare_tables.lock().pop().unwrap_or_default();
         let mut exports = Exports::new(&state.files, &looked_up, &stars).reusing(spare);
-        let mut importers: Vec<(u32, Vec<ImportedConstant>)> = Vec::new();
+        let mut importers: Vec<ImporterToFold> = Vec::new();
         let mut reads: Vec<(u32, u32)> = Vec::new();
         let mut holders: Vec<(u32, Vec<u32>)> = Vec::new();
         for &index in share {
@@ -789,7 +807,17 @@ pub(super) fn fold_files_that_import_constants_again<'s, 'r>(
                 holders.push((index, holders_of_names));
             }
             if !are_same(&found, &file.imported_constants) {
-                importers.push((index, found));
+                let sources = match state.value_sources {
+                    Some(_) => {
+                        Exports::new(&state.files, &looked_up, &stars).find_sources(index, &found)
+                    }
+                    None => Vec::new(),
+                };
+                importers.push(ImporterToFold {
+                    index,
+                    constants: found,
+                    sources,
+                });
             }
         }
         spare_tables.lock().push(exports.into_spare_tables());
@@ -801,7 +829,7 @@ pub(super) fn fold_files_that_import_constants_again<'s, 'r>(
         *answers[share].lock() = Some(look_up(shares[share]));
     });
     drop(spare_tables);
-    let mut importers: Vec<(u32, Vec<ImportedConstant>)> = Vec::new();
+    let mut importers: Vec<ImporterToFold> = Vec::new();
     for mut answer in answers {
         let answer = answer.get_mut().take();
         let (importers_of_share, reads_of_share, holders_of_share) =
@@ -814,11 +842,14 @@ pub(super) fn fold_files_that_import_constants_again<'s, 'r>(
     looked_up.stars = stars;
     state.names_looked_up = looked_up;
     let mut folded_again: Vec<u32> = Vec::new();
-    for (index, found) in importers {
-        let file = &mut state.files[index as usize];
-        file.imported_constants = found;
+    for importer in importers {
+        let file = &mut state.files[importer.index as usize];
+        file.imported_constants = importer.constants;
         file.foldings_with_constants += 1;
-        folded_again.push(index);
+        folded_again.push(importer.index);
+        if let Some(value_sources) = &mut state.value_sources {
+            value_sources.extend(importer.sources.into_iter().map(|it| (importer.index, it)));
+        }
     }
     for (index, stored) in stored_by_mocks {
         let file = &mut state.files[index as usize];

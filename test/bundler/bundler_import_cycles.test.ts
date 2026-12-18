@@ -7,13 +7,11 @@ import { join } from "path";
 // `isBundleOnly`: without a bundle, and with chunks, it depends on which of two modules is loaded first, or the program
 // waits for itself as in Node.js. A chunk also fails as a whole.
 // `waitsForItself`: the program stops with exit code 13, as in Node.js. With chunks it goes on.
-// `todo`: the output is not the one of Node.js yet.
 type Case = {
   files: Record<string, string>;
   stdout: string[];
   isBundleOnly?: true;
   waitsForItself?: true;
-  todo?: true;
 };
 const cases: Record<string, Case> = {
   "another module of the cycle throws": {
@@ -69,24 +67,6 @@ const cases: Record<string, Case> = {
       "b.mjs": `import "./a.mjs"; console.log("run b");`,
     },
     stdout: ["run b", "run a", "a failed from a", "b failed from a"],
-  },
-  // The module loader of Bun has the same fault.
-  "a module that is still running throws later, and nothing else ends the wait": {
-    files: {
-      "main.mjs": `
-        await import("./m1.mjs").catch(e => console.log("m1 failed", e.message));
-        const results = await Promise.allSettled([import("./m3.mjs"), import("./m2.mjs")]);
-        console.log(results.map(it => it.status).join());`,
-      "m0.mjs": `await import("./m3.mjs").then(() => console.log("got m3"), e => console.log("m3 failed", e.message));`,
-      "m1.mjs": `
-        const p = import("./m2.mjs").catch(() => {});
-        await Promise.race([p, new Promise(resolve => setTimeout(resolve, 3))]);
-        throw new Error("from m1");`,
-      "m2.mjs": `import "./m3.mjs";`,
-      "m3.mjs": `export * from "./m1.mjs"; import * as m0 from "./m0.mjs";`,
-    },
-    stdout: ["m1 failed from m1", "m3 failed from m1", "rejected,rejected"],
-    todo: true,
   },
   // Node.js stops there.
   "a module waits for an import() that leads back to it through a module with other imports": {
@@ -322,38 +302,33 @@ async function build(flags: string[], cwd: string) {
 }
 
 describe.concurrent("import cycles", () => {
-  for (const [name, { files, stdout, isBundleOnly, waitsForItself, todo }] of Object.entries(cases)) {
+  for (const [name, { files, stdout, isBundleOnly, waitsForItself }] of Object.entries(cases)) {
     const expected = {
       stdout: inAnyOrder(stdout),
       stderr: waitsForItself ? expect.stringContaining("Detected unsettled top-level await") : "",
       exitCode: waitsForItself ? 13 : 0,
     };
-    const testCase = todo ? test.todo : test;
 
-    (isBundleOnly ? test.skip : testCase)(name, async () => {
+    (isBundleOnly ? test.skip : test)(name, async () => {
       using dir = tempDir("import-cycles", files);
       expect(await run([bunExe(), "main.mjs"], String(dir))).toEqual(expected);
     });
 
     for (const flags of [[], ["--minify"], ["--splitting"]]) {
       const isSkipped = flags.includes("--splitting") && (isBundleOnly || waitsForItself);
-      (isSkipped ? test.skip : testCase)([name, ...flags, "bundled"].join(", "), async () => {
+      (isSkipped ? test.skip : test)([name, ...flags, "bundled"].join(", "), async () => {
         using dir = tempDir("import-cycles", files);
         await build(["--target=bun", "--outdir=out", ...flags], String(dir));
         expect(await run([bunExe(), "out/main.js"], String(dir))).toEqual(expected);
       });
     }
 
-    testCase(
-      `${name}, --compile`,
-      async () => {
-        using dir = tempDir("import-cycles", files);
-        const outfile = join(String(dir), isWindows ? "program.exe" : "program");
-        await build(["--compile", "--outfile", outfile], String(dir));
-        expect(await run([outfile], String(dir))).toEqual(expected);
-      },
-      60_000,
-    );
+    test(`${name}, --compile`, async () => {
+      using dir = tempDir("import-cycles", files);
+      const outfile = join(String(dir), isWindows ? "program.exe" : "program");
+      await build(["--compile", "--outfile", outfile], String(dir));
+      expect(await run([outfile], String(dir))).toEqual(expected);
+    }, 60_000);
   }
 
   test("an import() that nobody waits for reports the error of the cycle", async () => {

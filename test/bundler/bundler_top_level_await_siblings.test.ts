@@ -555,9 +555,8 @@ test.todo("an import cycle that an import() enters from the other side before th
   });
 });
 
-// A known difference, with code splitting and without (seed 66604688 of the generated programs). Node.js runs "server.mjs"
-// too before it exits. In the bundle, it stands behind the module that fails. To run it, each module behind an await would
-// have to be a function of its own.
+// A known difference, with code splitting and without. Node.js runs "server.mjs" too before it exits. In the bundle, it
+// stands behind the module that fails. To run it, each module behind an await would have to be a function of its own.
 test.todo("a module that waited for the same one as a module that fails runs before the exit", async () => {
   using dir = tempDir("top-level-await-siblings-error", {
     "main.mjs": `import "./app.mjs"; console.log("not reached");`,

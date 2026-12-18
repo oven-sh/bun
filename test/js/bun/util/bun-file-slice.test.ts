@@ -93,7 +93,13 @@ it.each([0, 3, -3, 20])("a slice from %d whose end is larger than any file", asy
   for (const end of [Number.MAX_SAFE_INTEGER, Infinity, 2 ** 52 - 1, 2 ** 52 - 2, 2 ** 40]) {
     const slice = () => Bun.file(path).slice(start, end);
     const { byteLength } = await slice().arrayBuffer();
-    const actual = [slice().size, byteLength, await slice().text(), await slice().exists(), structuredClone(slice()).size];
+    const actual = [
+      slice().size,
+      byteLength,
+      await slice().text(),
+      await slice().exists(),
+      structuredClone(slice()).size,
+    ];
     expect([end, ...actual]).toEqual([end, expected.length, expected.length, expected, true, expected.length]);
   }
 });

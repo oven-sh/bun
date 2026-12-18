@@ -23255,6 +23255,35 @@ export { Nested, Direct, Instance, x };
       expect(exitCode).toBe(1);
     });
 
+    // `typeHasProtectedAccessibleBase` compares the symbol that the binder gave the class with the symbols of the base types.
+    // `mergeSymbol` clones the symbol of a class that another file declares again, so no type has the binder's symbol.
+    test("a subclass cannot call the protected constructor of a class that another file merges with", async () => {
+      using dir = project({
+        "a.ts": `class A { protected constructor() {} }
+class P { protected constructor() {} }
+`,
+        "b.ts": `interface A { x: number }
+`,
+        "c.ts": `class B extends A { f() { return new A(); } }
+class Q extends P { f() { return new P(); } }
+`,
+        "m.ts": `export class M { protected constructor() {} }
+export class N extends M { f() { return new M(); } }
+`,
+        "n.ts": `import { M } from "./m";
+declare module "./m" { interface M { x: number } }
+export class O extends M { f() { return new M(); } }
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "c.ts(1,34): error TS2674: Constructor of class 'A' is protected and only accessible within the class declaration.
+        m.ts(2,41): error TS2674: Constructor of class 'M' is protected and only accessible within the class declaration.
+        n.ts(3,41): error TS2674: Constructor of class 'M' is protected and only accessible within the class declaration."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     test("`export default I` uses an imported type, unless the statement is misplaced", async () => {
       using dir = project({
         "types.ts": `export interface I { a: 1 }

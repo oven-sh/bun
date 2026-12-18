@@ -4408,6 +4408,15 @@ pub(crate) fn is_slice_of_its_own(blob: &Blob) -> bool {
     blob.is_file_slice.get() && !blob.ends_like_stream.get()
 }
 
+/// Takes the end of a stream off `blob`, for what passes a file on: see `is_slice_of_its_own`.
+pub(crate) fn read_to_its_end(blob: &Blob) {
+    if !is_slice_of_its_own(blob) {
+        blob.is_file_slice.set(false);
+        blob.size.set(MAX_SIZE);
+    }
+    blob.ends_like_stream.set(false);
+}
+
 /// Where a stream of `blob` ends: not behind the size that somebody has asked for. It may be the `Content-Length`, and what is appended later
 /// can be made of what the stream has given, as when HTMLRewriter rewrites a file in place. A whole file that was empty or missing then may have
 /// some bytes by now, and the stream ends there. Those in /proc always say 0, which is no end.

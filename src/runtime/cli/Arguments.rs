@@ -2858,6 +2858,7 @@ fn parse_build_command_options(
     }
 
     if let Some(target) = args.option(b"--target") {
+        ctx.bundler_options.has_target_option = true;
         'brk: {
             if matches!(cmd, CommandTag::BuildCommand | CommandTag::CompileCommand) {
                 if compiles {

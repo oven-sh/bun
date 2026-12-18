@@ -931,6 +931,7 @@ impl JSBundleCompletionTask {
             .clone_from(&config.names.asset.data);
 
         transpiler.options.output_format = config.format;
+        transpiler.options.target_is_default = config.target_is_default;
         transpiler.options.bytecode = config.bytecode;
         transpiler.options.bytecode_depth = config.bytecode_depth;
         transpiler.options.optimize_bytecode = config.optimize_bytecode;

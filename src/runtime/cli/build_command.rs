@@ -405,6 +405,7 @@ impl BuildCommand {
             .output_dir
             .clone_from(&ctx.bundler_options.outdir);
         this_transpiler.options.output_format = ctx.bundler_options.output_format;
+        this_transpiler.options.target_is_default = !ctx.bundler_options.has_target_option;
 
         if ctx.bundler_options.output_format == options::OutputFormat::InternalBakeDev {
             this_transpiler.options.tree_shaking = false;

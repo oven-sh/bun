@@ -2171,7 +2171,7 @@ pub mod parse_worker {
             )),
         });
 
-        let target = (if task.source_index.get() == 1 {
+        let target = (if task.source_index.get() == 1 && topts.target_is_default {
             target_from_hashbang(contents)
         } else {
             None

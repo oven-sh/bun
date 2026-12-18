@@ -102,6 +102,7 @@ pub(crate) mod js_bundler {
 
     pub(crate) struct Config {
         pub(crate) target: Target,
+        pub(crate) target_is_default: bool,
         pub(crate) entry_points: StringSet,
         pub(crate) react_fast_refresh: bool,
         pub(crate) react_compiler: bun_ast::runtime::ReactCompilerMode,
@@ -179,6 +180,7 @@ pub(crate) mod js_bundler {
         fn default() -> Self {
             Self {
                 target: Target::Browser,
+                target_is_default: false,
                 entry_points: StringSet::default(),
                 react_fast_refresh: false,
                 react_compiler: bun_ast::runtime::ReactCompilerMode::Disabled,
@@ -1070,6 +1072,7 @@ pub(crate) mod js_bundler {
         ) -> JsResult<Config> {
             let mut this = Config::for_target(global_this, target)?;
             let did_set_target = !target.is_undefined_or_null();
+            this.target_is_default = !did_set_target;
 
             if let Some(macros_flag) = config.get_boolean_loose(global_this, "macros")? {
                 this.no_macros = !macros_flag;

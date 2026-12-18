@@ -1564,8 +1564,12 @@ impl BlobExt for Blob {
             && self.is_file_slice.get()
             && let Some(size @ 1..) = size_on_disk(self)
         {
-            // The slice keeps its own end, for what copies the stream: see `is_slice_of_its_own`.
-            self.asked_size.set(size.min(self.asked_size.get()));
+            if is_slice_of_its_own(self) {
+                // It keeps its own end, for what copies the stream.
+                self.asked_size.set(size.min(self.asked_size.get()));
+            } else {
+                self.size.set(size);
+            }
         }
     }
 

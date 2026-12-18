@@ -98,6 +98,8 @@ public:
     JSC::WriteBarrier<JSModuleGraph> m_moduleGraph;
 
     bool ignoreESModuleAnnotation { false };
+    // require(file, { type }) has put data here in place of what the file exports. A later require() of the file gets it too, but an import() runs the file.
+    bool holdsDataOfTypedRequire { false };
     // False means no parent's m_children holds this module, so addChild need not search. Unlike isListedAsChild, it stays true once set.
     bool hasBeenAddedAsChild { false };
     // Of the module object of a file of an ahead-of-time executable: the number of the file in the executable. Its `exports`, `parent` and `children` are the engine's to answer.

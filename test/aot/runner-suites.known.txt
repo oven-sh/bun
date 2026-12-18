@@ -55,6 +55,7 @@ test/cli/test/isolation.test.ts: the SourceProvider cache skips files that use i
 test/cli/test/isolation.test.ts: the SourceProvider cache skips files that use import.meta.glob() or macros > --isolate --watch
 # A compiled run admits no debugger, so inspector.url() is undefined.
 test/cli/test/isolation.test.ts: --isolate collects a global that had an inspector frontend
+test/cli/test/isolation.test.ts: --isolate collects a global whose last call under a debugger was a tail call
 # A compiled program has no ShadowRealm, as docs/compiler/compatibility.mdx says.
 test/cli/test/isolation.test.ts: bun test --isolate > no root reaches the global object of a finished file > that makes a BroadcastChannel in a ShadowRealm > 12 files
 test/cli/test/isolation.test.ts: bun test --isolate > no root reaches the global object of a finished file > that makes a BroadcastChannel in a ShadowRealm > 3 files
@@ -101,6 +102,8 @@ test/js/bun/test/mock/mock-hoist.test.ts: modes > a file restored from the trans
 test/js/bun/test/mock/mock-hoist.test.ts: modes > a file restored from the transpiler cache: ["--isolate=modules"]
 test/js/bun/test/mock/mock-hoist.test.ts: modes > a file restored from the transpiler cache: []
 test/js/bun/test/mock/mock-module.test.ts: a factory that require()s a module that is waiting for the mock
+# The next one: in plain, require() in a factory returns the current mock's own object. Compiled returns what the new mock will change, so the new mock calls itself.
+test/js/bun/test/mock/mock-module.test.ts: a later mock reaches the CommonJS modules that have required the module > a factory whose mock calls the current one
 test/js/bun/test/mock/mock-module.test.ts: a module mocked without a factory > a mocked package that another package imports > later files mock a package that a library loaded while the first file mocked it
 test/js/bun/test/mock/mock-module.test.ts: a module mocked without a factory > what vi.importMock() gives inherits from Object.prototype, the exports of a mocked module from nothing
 # The next one's fixture writes and deletes a name of a mocked namespace 30,000 times in one test, which has the 5 s that a test has by default. With a sanitizer, beside the other jobs of a lane, it took 6.6 s.

@@ -29,7 +29,7 @@ use bun_sema::hir::{ExprId, FnId, PatId};
 use bun_sema::import_sites::{ImportSiteKind, JsxImport};
 use bun_sema::program::{FileId, Sym};
 use bun_sema::resolve::ExternalKind;
-use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
+use bun_sema::util::{FxHashMap, FxHashSet, SharedSort, find_by_key};
 use bun_sort::SortByNumber;
 use core::ops::Range;
 use std::sync::OnceLock;
@@ -144,11 +144,6 @@ fn find_all(entries: &[(Atom, FileId)], name: Atom) -> &[(Atom, FileId)] {
     let start = entries.partition_point(|it| it.0.0 < name.0);
     let end = entries.partition_point(|it| it.0.0 <= name.0);
     &entries[start..end]
-}
-
-pub(super) fn find<K: Copy + Ord, V: Copy>(entries: &[(K, V)], key: K) -> Option<V> {
-    let at = entries.binary_search_by_key(&key, |entry| entry.0).ok()?;
-    Some(entries[at].1)
 }
 
 pub(super) type FindExportUse<'a> = &'a (dyn Fn(FileId, &ModuleExport) -> ExportUse + Sync);
@@ -339,7 +334,7 @@ impl ModuleGraph {
         }
         match imports.get((symbol.0 - first.0.0) as usize) {
             Some(&(import, binding)) if import == symbol => binding,
-            Some(_) | None => find(imports, symbol).unwrap_or(ImportBinding::Local),
+            Some(_) | None => find_by_key(imports, symbol).unwrap_or(ImportBinding::Local),
         }
     }
 
@@ -370,7 +365,7 @@ impl ModuleGraph {
     }
 
     pub(super) fn find_stored_site(&self, file: FileId, key: SiteKey) -> Option<StoredSite> {
-        find(&self.find_row(file)?.evaluating_sites, key)
+        find_by_key(&self.find_row(file)?.evaluating_sites, key)
     }
 
     pub fn holders(&self, file: FileId) -> &[Holder] {
@@ -948,7 +943,7 @@ impl ModuleGraph {
     }
 
     pub fn load_failure(&self, file: FileId) -> Option<ModuleFailureId> {
-        find(&self.load_failures, file)
+        find_by_key(&self.load_failures, file)
     }
 
     pub fn unloadable_files(&self) -> impl Iterator<Item = FileId> + '_ {

@@ -3135,12 +3135,46 @@ describe.concurrent("a later mock reaches the CommonJS modules that have require
           });
 
           test("a factory that throws leaves the current mock", () => {
-            expect(() => mock.module("${specifier}", () => { throw new Error("factory failed"); })).toThrow("factory failed");
+            const factory = () => { throw new Error(require("${specifier}").find() + " failed"); };
+            expect(() => mock.module("${specifier}", factory)).toThrow("async failed");
             expect(run()).toBe("async");
           });
         `,
       },
       10,
+    );
+  });
+
+  test("a factory whose mock calls the current one", async () => {
+    await expectFixturesToPass(
+      {
+        ...modules,
+        "a.test.ts": `
+          import { expect, mock, test } from "bun:test";
+          ${["./db.ts", "./db.cjs", "db"]
+            .map(
+              specifier => `
+          test("${specifier}", async () => {
+            mock.module("${specifier}", () => ({ find: () => 1 }));
+            const db = require("${specifier}");
+            mock.module("${specifier}", () => {
+              const current = require("${specifier}");
+              return { find: () => current.find() + 1 };
+            });
+            expect(db.find()).toBe(2);
+            await mock.module("${specifier}", async () => {
+              const current = require("${specifier}");
+              await Promise.resolve();
+              return { find: () => current.find() + 1 };
+            });
+            expect(db.find()).toBe(3);
+            expect(require("${specifier}")).toBe(db);
+          });`,
+            )
+            .join("\n")}
+        `,
+      },
+      3,
     );
   });
 
@@ -3216,6 +3250,44 @@ describe.concurrent("a later mock reaches the CommonJS modules that have require
           import { mock } from "bun:test";
           mock.module("./db.cjs", () => ({ find: () => "preload" }));
           globalThis.run = require("./app.cjs").run;
+        `,
+        "bunfig.toml": `[test]\npreload = ["./preload.ts"]`,
+        "a.test.ts": test("a"),
+        "b.test.ts": test("b"),
+      },
+      2,
+    );
+  });
+
+  test.each([
+    ["returns what require() returned", `require("./db.cjs")`, "preload"],
+    ["changes what require() returned", `Object.assign(require("./db.cjs"), { find: () => "changed" })`, "changed"],
+    ["inherits from what require() returned", `Object.create(require("./db.cjs"))`, "preload"],
+    ["returns a Proxy of what require() returned", `new Proxy(require("./db.cjs"), {})`, "preload"],
+    ["returns a function", `Object.assign(() => {}, { find: () => "function" })`, "function"],
+    ["returns an instance of a class", `new (class { find() { return "instance"; } })()`, "instance"],
+  ])("a mock of a test file over a preload's second mock, which %s", async (_, second, found) => {
+    const held = found === "changed" ? "changed" : "preload";
+    const test = (name: string) => `
+      import { expect, mock, test } from "bun:test";
+      import * as db from "./db.cjs";
+
+      test("${name}", () => {
+        const read = () => [globalThis.run(), require("./db.cjs").find(), db.find()];
+        expect(read()).toEqual(["${held}", "${found}", "${found}"]);
+        mock.module("./db.cjs", () => ({ find: () => "${name}" }));
+        expect(read()).toEqual(["${name}", "${name}", "${name}"]);
+      });
+    `;
+    await expectFixturesToPass(
+      {
+        ...modules,
+        "app.cjs": app("./db.cjs"),
+        "preload.ts": `
+          import { mock } from "bun:test";
+          mock.module("./db.cjs", () => ({ find: () => "preload" }));
+          globalThis.run = require("./app.cjs").run;
+          mock.module("./db.cjs", () => ${second});
         `,
         "bunfig.toml": `[test]\npreload = ["./preload.ts"]`,
         "a.test.ts": test("a"),

@@ -33,6 +33,7 @@ describe("minified syntax", () => {
         ["x = (null?.a).b", "x=(void 0).b;"],
       ],
       JSXSpread: [["x = <a b {...null} {...{ c }} {...d} />", `x=h("a",{b:!0,c,...d});`]],
+      IndexedArray: [["x([0, class extends a {}][1])", "x(class extends a{});"]],
       FoldAfterInlining: [
         ["x = () => { let dev = false; return dev ? a() : b() }", "x=()=>b();"],
         ["x = () => { let dev = true; if (!dev) a() }", "x=()=>{};"],
@@ -88,6 +89,13 @@ describe("minified syntax", () => {
     "for (a of [1, 2]) switch (a) { case 1: if (a) break; log(0); break; default: log(a) }",
     "try { throw 1 } catch (c) { var c = 2 } return c",
     "try { throw 1 } catch (c) { return eval('c') }",
+    "a = { toString() { log(1) } }; !class { static [a] = -1n }; return 1",
+    "a = { toString() { log(1) } }; void class { [a]() {} }; return 1",
+    "a = { toString() { log(1) } }; return [class { static [a] = 1 }, 2][1]",
+    "!class extends a {}; return 1",
+    "((c = c) => {})(); return 1",
+    "(function (c = [typeof d], d) {})(); return 1",
+    "((c, d = c, e = () => e) => {})(); return 1",
     "(function () { try { class C extends a {} } catch { log(1) } })(); return 2",
     "try { return Boolean(class extends a {}) } catch { return false }",
     "try { const C = class extends a {}; return C ? 'yes' : 'no' } catch { return 'no' }",
@@ -2894,7 +2902,7 @@ describe("bundler", () => {
           function (a) { const b = { ["c"]: 1 }; return !b ? a : a.b(); },
           function (a) { return (0, () => a)().b(); },
         ].map(String).filter(text => !/return \\S+\\(/.test(text)));
-        console.log(String(function ({ a = (0, String.raw)\`\`, b }) {}).split(")")[0].endsWith("b }"));
+        console.log(String(function ({ a = cjs\`\`, b }) {}).split(")")[0].endsWith("b }"));
       `,
       "/lib.cjs": `Object.assign(module.exports, { cjs() {} })`,
     },
@@ -3191,6 +3199,17 @@ describe("bundler", () => {
     run: { stdout: "TypeError" },
   });
 
+  itMinified("minify/UndefinedDefineEndsOptionalChain", {
+    files: {
+      "/entry.js": /* js */ `
+        for (const f of [() => a?.b.c(), () => a?.b[0], () => a?.b(), () => a?.b?.c.d])
+          try { console.log(f()); } catch (e) { console.log(e.name); }
+      `,
+    },
+    define: { "a.b": "undefined" },
+    run: { stdout: "TypeError\nTypeError\nTypeError\nundefined" },
+  });
+
   itMinified("minify/FoldingUncoversNothing", {
     files: {
       "/entry.js": /* js */ `
@@ -3280,6 +3299,82 @@ describe("bundler", () => {
     },
     run: { stdout: "81,false,c,2,3,4" },
   });
+
+  itMinified("minify/ConstOfEarlierCaseIsMacroArgumentAndPath", {
+    files: {
+      "/entry.js": /* js */ `
+        import { echo } from "./macro.js" with { type: "macro" };
+        switch (Date) { case Date: const path = "./dep.cjs"; default: console.log(echo(path), require(path)); }
+      `,
+      "/macro.js": `export const echo = a => a;`,
+      "/dep.cjs": `module.exports = 1`,
+    },
+    outfile: "/out/entry.js",
+    run: { stdout: "./dep.cjs 1" },
+  });
+
+  itBundled("minify/ConstOfEarlierCaseIsNoPathNoBundle", {
+    files: {
+      "/entry.js": /* js */ `
+        try { switch (Date) { case 0: const path = "node:os"; default: require(path); } } catch (e) { console.log(e.name); }
+      `,
+    },
+    bundling: false,
+    target: "bun",
+    minifySyntax: true,
+    run: ["/entry.js", "/out.js"].map(file => ({ file, stdout: "ReferenceError" })),
+  });
+
+  itMinified("minify/AssignedMacroResultIsNoPath", {
+    files: {
+      "/entry.js": /* js */ `
+        import { echo } from "./macro.js" with { type: "macro" };
+        function set(value) { path = value; }
+        let path = echo("./missing");
+        set("node:path");
+        console.log(require(path).posix.sep);
+      `,
+      "/macro.js": `export const echo = a => a;`,
+    },
+    target: "bun",
+    run: { stdout: "/" },
+  });
+
+  itMinified("minify/DefaultValueOfDestructuredMacroResult", {
+    files: {
+      "/entry.js": `import { a, b } from "./lib.js"; console.log(a, b);`,
+      "/lib.js": /* js */ `
+        import { echo } from "./macro.js" with { type: "macro" };
+        export const { a = 1 } = echo({ a: undefined }), [b = 2] = echo([undefined]);
+        const { c = Date.unset, off = false } = echo({ c: undefined, off: undefined });
+        if (c || off) require("missing");
+        console.log(echo(a), echo(b), echo(c));
+      `,
+      "/macro.js": `export const echo = a => a;`,
+    },
+    run: { stdout: "1 2 undefined\n1 2" },
+  });
+
+  for (const [name, code] of Object.entries({
+    DeadAssignment: `if (!x) x = "b";`,
+    AssignmentToLaterVar: `function f() { x = "b"; var x; }`,
+  })) {
+    itBundled(`minify/MacroResultIsAnArgumentBeside${name}NoBundle`, {
+      files: {
+        "/entry.js": /* js */ `
+          import { echo } from "./macro.js" with { type: "macro" };
+          let x = echo("a");
+          ${code}
+          console.log(echo(x));
+        `,
+        "/macro.js": `export const echo = a => a;`,
+      },
+      bundling: false,
+      target: "bun",
+      minifySyntax: true,
+      run: ["/entry.js", "/out.js"].map(file => ({ file, stdout: /^a$/m })),
+    });
+  }
 
   itMinified("minify/UnusedAssignmentToMacroResult", {
     files: {

@@ -306,6 +306,17 @@ export const allowed: { paths: RegExp; lines?: RegExp; reason: string }[] = [
       "`import.meta.require` and `module.exports`: `import.meta` is syntax, and the binder has said that the object is the parameter of the module",
   },
   {
+    paths: /^src\/aot\/modules\/commonjs_exports\.rs$/,
+    lines: /\bknown::exports\b/,
+    reason:
+      "whether a file that gets hold of the objects of other modules may delete or redefine their `exports`: any object counts but the parameter of the module itself, as the binder says, and a key of that name elsewhere only makes the build expect more",
+  },
+  {
+    paths: /^src\/sema\/import_sites\/named_paths\.rs$/,
+    lines: /FUNCTIONS\.contains\(&atoms\.bytes\(\*it\)\)/,
+    reason: "what node:child_process exports, found by the record of the import",
+  },
+  {
     paths: /^src\/aot\/modules\/wrapped\.rs$/,
     lines: /\bknown::call\b/,
     reason:

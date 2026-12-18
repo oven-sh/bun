@@ -93,7 +93,7 @@ impl ExportsSummary {
         }
     }
 
-    fn of_unknown_text() -> ExportsSummary {
+    pub(super) fn of_unknown_text() -> ExportsSummary {
         ExportsSummary {
             marker: None,
             object_escapes: true,

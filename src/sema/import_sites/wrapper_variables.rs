@@ -9,14 +9,36 @@ pub(super) fn names_redeclared_require(hir: &File<'_>, bound: &Bound<'_>, e: Exp
     if redeclared.is_empty() || !matches!(expr_kind(hir, e), Some(ExprKind::Ident(_))) {
         return false;
     }
-    let own_require = bound.redeclared_own_require(|| {
-        let mut redeclared = redeclared.iter();
-        let &(symbol, _) = redeclared.find(|it| it.1 == CommonJsVariable::Require)?;
-        let is_filled_by_wrapper = file_esm_syntax(hir) == EsmSyntax::None
-            && reads_what_wrapper_hands_in(hir, bound, symbol);
-        is_filled_by_wrapper.then_some(symbol)
-    });
+    let own_require = bound
+        .redeclared_own_require(|| find_filled_by_wrapper(hir, bound, CommonJsVariable::Require));
     own_require.is_some_and(|symbol| bound.binding(e) == Binding::Symbol(symbol))
+}
+
+pub(super) fn names_redeclared_module(hir: &File<'_>, bound: &Bound<'_>, e: ExprId) -> bool {
+    let redeclared = bound.runtime.redeclared_commonjs_variables();
+    if redeclared.is_empty() || !matches!(expr_kind(hir, e), Some(ExprKind::Ident(_))) {
+        return false;
+    }
+    let own_module = bound
+        .redeclared_own_module(|| find_filled_by_wrapper(hir, bound, CommonJsVariable::Module));
+    own_module.is_some_and(|symbol| bound.binding(e) == Binding::Symbol(symbol))
+}
+
+pub(super) fn redeclares_module(bound: &Bound<'_>) -> bool {
+    let mut redeclared = bound.runtime.redeclared_commonjs_variables().iter();
+    redeclared.any(|it| it.1 == CommonJsVariable::Module)
+}
+
+fn find_filled_by_wrapper(
+    hir: &File<'_>,
+    bound: &Bound<'_>,
+    variable: CommonJsVariable,
+) -> Option<SymbolId> {
+    let mut redeclared = bound.runtime.redeclared_commonjs_variables().iter();
+    let &(symbol, _) = redeclared.find(|it| it.1 == variable)?;
+    let is_filled_by_wrapper =
+        file_esm_syntax(hir) == EsmSyntax::None && reads_what_wrapper_hands_in(hir, bound, symbol);
+    is_filled_by_wrapper.then_some(symbol)
 }
 
 pub fn reads_what_wrapper_hands_in(hir: &File<'_>, bound: &Bound<'_>, variable: SymbolId) -> bool {

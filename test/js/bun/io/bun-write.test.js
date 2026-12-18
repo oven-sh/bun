@@ -611,15 +611,17 @@ const IS_UV_FS_COPYFILE_DISABLED =
       const size = 3 * 1024 * 1024;
       using dir = tempDir("bun-write-from-descriptor", { "src.bin": Buffer.alloc(size, "x") });
       const target = join(String(dir), "target");
-      const fd = fs.openSync(join(String(dir), "src.bin"), "r");
-      try {
-        fs.readSync(fd, Buffer.alloc(size - 10));
-        const written = await Bun.write(target, Bun.file(fd));
-        expect(written).toBe(fs.statSync(target).size);
-        // Windows reads a descriptor from its start.
-        if (isLinux) expect(written).toBe(10);
-      } finally {
-        fs.closeSync(fd);
+      for (const to of isWindows ? [target] : [target, "/dev/null"]) {
+        const fd = fs.openSync(join(String(dir), "src.bin"), "r");
+        try {
+          fs.readSync(fd, Buffer.alloc(size - 10));
+          const written = await Bun.write(to, Bun.file(fd));
+          if (to === target) expect(written).toBe(fs.statSync(target).size);
+          // Windows reads a descriptor from its start.
+          if (isLinux) expect(written).toBe(10);
+        } finally {
+          fs.closeSync(fd);
+        }
       }
     });
 

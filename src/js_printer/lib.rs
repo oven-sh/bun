@@ -1100,7 +1100,23 @@ pub fn write_pre_quoted_string<
 where
     W: Write + ?Sized,
 {
-    write_pre_quoted_string_inner::<W, ENCODING>(text_in, writer, QUOTE_CHAR, ASCII_ONLY, JSON)
+    write_pre_quoted_string_inner::<W, ENCODING>(
+        text_in,
+        writer,
+        QUOTE_CHAR,
+        ASCII_ONLY,
+        JSON,
+        NotUtf8::Replace,
+    )
+}
+
+/// What becomes of bytes that are not UTF-8.
+#[derive(Clone, Copy)]
+pub enum NotUtf8 {
+    /// One U+FFFD for as many bytes as `TextDecoder` takes.
+    Replace,
+    /// For a file of the user's that is written back.
+    Keep,
 }
 
 /// `quote_char` / `ascii_only` / `json` are runtime args (were `const`): the
@@ -1115,6 +1131,7 @@ pub fn write_pre_quoted_string_inner<W, const ENCODING: Encoding>(
     quote_char: u8,
     ascii_only: bool,
     json: bool,
+    not_utf8: NotUtf8,
 ) -> crate::Result<()>
 where
     W: Write + ?Sized,
@@ -1162,7 +1179,18 @@ where
                     4 => [text[i], text[i + 1], text[i + 2], text[i + 3]],
                     _ => unreachable!(),
                 };
-                strings::decode_wtf8_rune_t::<i32>(bytes, width, 0)
+                let c = strings::decode_wtf8_rune_t::<i32>(bytes, width, -1);
+                if c < 0 || (c > 0x7F && width == 1) {
+                    let len = usize::from(strings::utf8_codepoint_with_fffd(&text[i..]).len);
+                    writer.write_all(match not_utf8 {
+                        NotUtf8::Keep => &text[i..i + len],
+                        NotUtf8::Replace if ascii_only => b"\\uFFFD",
+                        NotUtf8::Replace => "\u{FFFD}".as_bytes(),
+                    })?;
+                    i += len;
+                    continue;
+                }
+                c
             }
             Encoding::Ascii => {
                 debug_assert!(text[i] <= 0x7F);
@@ -1323,7 +1351,14 @@ pub fn quote_for_json(
     // source. The writer still grows on demand if this under-shoots.
     bytes.grow_if_needed(text.len() + (text.len() >> 3) + 8)?;
     bytes.append_char(b'"');
-    write_pre_quoted_string_inner::<_, { Encoding::Utf8 }>(text, bytes, b'"', ascii_only, true)?;
+    write_pre_quoted_string_inner::<_, { Encoding::Utf8 }>(
+        text,
+        bytes,
+        b'"',
+        ascii_only,
+        true,
+        NotUtf8::Replace,
+    )?;
     bytes.append_char(b'"');
     Ok(())
 }
@@ -1334,7 +1369,12 @@ pub fn write_json_string<W: Write + ?Sized, const ENCODING: Encoding>(
 ) -> crate::Result<()> {
     writer.write_all(b"\"")?;
     write_pre_quoted_string_inner::<_, ENCODING>(
-        input, writer, b'"', /* ascii_only */ false, /* json */ true,
+        input,
+        writer,
+        b'"',
+        /* ascii_only */ false,
+        /* json */ true,
+        NotUtf8::Replace,
     )?;
     writer.write_all(b"\"")?;
     Ok(())
@@ -2943,6 +2983,10 @@ pub(crate) mod __gated_printer {
                 quote,
                 self.dialect == Dialect::BunJs,
                 self.dialect == Dialect::Json,
+                match self.dialect {
+                    Dialect::Json => NotUtf8::Keep,
+                    _ => NotUtf8::Replace,
+                },
             );
         }
 

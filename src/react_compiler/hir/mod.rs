@@ -921,7 +921,7 @@ impl InstructionValue {
 // Supporting types
 // =============================================================================
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrimitiveValue {
     Null,
     Undefined,

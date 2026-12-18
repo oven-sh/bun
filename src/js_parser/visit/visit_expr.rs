@@ -978,10 +978,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         // "foo"[2] -> "o"
         if let Some(string) = target.data.as_e_string().filter(|it| !it.is_utf16()) {
-            // A define can hold UTF-8
-            let start =
-                (string.data.slice().get(..=index)).filter(|it| strings::is_all_ascii(it))?;
-            return Some(self.new_expr(E::String::init(&start[index..]), loc));
+            let unit = string.code_unit_at(index).filter(|&unit| unit < 0x80)?;
+            let text = self.arena.alloc_slice_copy(&[unit as u8]);
+            return Some(self.new_expr(E::String::init(text), loc));
         }
 
         // [x][0] -> x
@@ -2124,16 +2123,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if let Some(dot) = e_.target.data.e_dot() {
                 if let Some(target_str) = dot.target.data.e_string() {
                     if !target_str.is_utf16() && dot.name == b"charCodeAt" {
-                        let str_ = target_str.data;
                         let arg1 = e_.args.at(0).unwrap_inlined();
                         if let Data::ENumber(n) = &arg1.data {
                             let float = n.value();
-                            if float % 1.0 == 0.0 && float < (str_.len() as f64) && float >= 0.0 {
-                                let char_ = str_[float as usize];
-                                if char_ < 0x80 {
-                                    *e = p.new_expr(E::Number::new(f64::from(char_)), expr.loc);
-                                    return;
-                                }
+                            if float % 1.0 == 0.0
+                                && float >= 0.0
+                                && let Some(char_ @ ..0x80) =
+                                    target_str.code_unit_at(float as usize)
+                            {
+                                *e = p.new_expr(E::Number::new(f64::from(char_)), expr.loc);
                             }
                         }
                     }

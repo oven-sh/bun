@@ -3661,6 +3661,9 @@ fn check_project_of(
     }
     build.outputs.shared_sort_by(|a, b| a.path.cmp(&b.path));
     let named = target.named.map(|it| it.1).unwrap_or_default();
+    if !build.own_inputs.is_empty() {
+        build.to_check = named.to_vec();
+    }
     build.only_outputs.clone_from(&build.output_directories);
     (build.only_outputs)
         .retain(|dir| !(named.iter()).any(|it| contains_path(dir, it, case_sensitivity)));
@@ -5884,17 +5887,11 @@ fn check_named_files(
             is_reached[i] = true;
         }
         while let Some(i) = to_follow.pop() {
-            // A page represents its scripts.
-            let specifiers = program.files.bound(FileId(i as u32)).specifiers.iter();
-            let specifiers = specifiers.map(|&it| program.files.atoms.bytes(it));
-            let pages = specifiers.filter(|it| {
-                !request.plan_options.reports_only_requested_paths
-                    && it.ends_with(b".html")
-                    && is_relative(it)
-            });
-            let directory = parent_directory(modules[i].file_name());
-            let scripts = pages.flat_map(|page| host.scripts_of_page(&join(directory, page)));
-            let scripts = scripts.filter_map(|script| {
+            let scripts = match request.plan_options.reports_only_requested_paths {
+                true => Vec::new(),
+                false => program.files.scripts_of_pages(host, FileId(i as u32)),
+            };
+            let scripts = scripts.into_iter().filter_map(|script| {
                 let here = program.files.by_path.get(&script);
                 if here.is_none() {
                     scripts_elsewhere.push(script);

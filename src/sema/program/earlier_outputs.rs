@@ -1,5 +1,5 @@
-use super::{FileId, Files};
-use crate::atom::{Atom, Interner};
+use super::{FileId, Files, Module, ModuleSummary};
+use crate::atom::{Atom, Interner, known};
 use crate::bind::{SymFlags, bind};
 use crate::hir::FileKind;
 use crate::json::Json;
@@ -32,6 +32,8 @@ pub struct BuildFiles {
     pub own_inputs: FxHashSet<Vec<u8>>,
     /// The `output_directories` that have none of the files to check
     pub only_outputs: Vec<Vec<u8>>,
+    /// The files to check, if there are `own_inputs`
+    pub to_check: Vec<Vec<u8>>,
 }
 
 impl BuildFiles {
@@ -181,6 +183,40 @@ impl Files<'_> {
             self.earlier_outputs.insert(file);
         }
         declaring.retain(|&file| !self.is_earlier_output(file));
+    }
+
+    /// Files that neither `to_check` nor `declaring` leads to lose `build_output_imports`, which let them name types.
+    pub(super) fn unlink_files_outside_of_build(
+        &mut self,
+        host: &dyn Host,
+        declaring: &[FileId],
+        summaries: &[ModuleSummary],
+    ) {
+        let build = &self.options.build_files;
+        if build.own_inputs.is_empty() {
+            return;
+        }
+        let find = |path: &Vec<u8>| self.by_path.get(path);
+        let mut pending = declaring.to_vec();
+        pending.extend(build.to_check.iter().filter_map(find));
+        let mut is_seen = vec![false; summaries.len()];
+        while let Some(file) = pending.pop() {
+            if !std::mem::replace(&mut is_seen[file.idx()], true) {
+                pending.extend(&summaries[file.idx()].targets);
+                pending.extend(self.scripts_of_pages(host, file).iter().filter_map(find));
+            }
+        }
+        for file in (0..summaries.len()).filter(|&it| !is_seen[it]) {
+            let module: &mut Module = &mut self.modules[file];
+            for &(spec, mode) in module.build_output_imports.iter() {
+                let target = module.imports.remove(&(spec, mode));
+                let key = (FileId(file as u32), spec, mode);
+                self.unlinked_imports.extend(target.map(|it| (key, it)));
+            }
+        }
+        if !self.unlinked_imports.is_empty() {
+            self.unlinked_export = self.new_symbol(SymFlags::ALIAS, known::unknown);
+        }
     }
 
     /// `source`, or the JavaScript that it declares.

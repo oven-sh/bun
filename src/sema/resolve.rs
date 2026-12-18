@@ -2213,6 +2213,7 @@ struct Outcome<'a> {
     /// `PackageDirectory` and `resolved.path`, both before symlinks are resolved. `None`: it's
     /// empty, as in every `resolved` whose file `tryFile` found.
     package_id: RefCell<Option<(Vec<u8>, Vec<u8>)>>,
+    is_source_of_build_output: Cell<bool>,
     /// `resolved.originalPath != ""`
     has_original_path: Cell<bool>,
     /// Targets of `imports` refer to each other deeper than the stack allows. typescript-go crashes
@@ -2457,6 +2458,8 @@ pub struct ResolvedModule<'h> {
     pub alternate_result: Option<&'h [u8]>,
     /// `file_name` replaces a declaration file, and `Extension` is that of the declaration file.
     pub is_project_reference_redirect: bool,
+    /// `file_name` replaces one of `BuildFiles::outputs`.
+    pub is_source_of_build_output: bool,
     pub package_id: Option<PackageId<'h>>,
 }
 
@@ -3375,6 +3378,7 @@ impl<'h> Resolver<'h> {
             let is_project_reference_redirect = source.is_some();
             ResolvedModule {
                 is_project_reference_redirect,
+                is_source_of_build_output: outcome.is_source_of_build_output.get(),
                 file_name: self.keep(&source.unwrap_or(path)),
                 using_ts_extension: outcome.using_ts_extension.get(),
                 using_extra_extension: outcome.using_extra_extension.get(),
@@ -5120,6 +5124,7 @@ impl<'h> Resolver<'h> {
             };
             if aot_targets == AotTargets::Only && matches!(found, Found::File(_)) && !is_below_aot()
             {
+                look.outcome.is_source_of_build_output.set(false);
                 return Found::No;
             }
             // Back out to the innermost entry that has another target to try. A result ends the search.
@@ -5221,10 +5226,11 @@ impl<'h> Resolver<'h> {
                 }
                 let input = self.input_file_for(&named, subpath, package_dir, is_imports, look);
                 let found = match input {
-                    Found::No => Found::of(
-                        (self.source_of_build_output(&named, look))
-                            .or_else(|| self.named_file(&named, target_string, look)),
-                    ),
+                    Found::No => {
+                        let source = self.source_of_build_output(&named, look);
+                        (look.outcome.is_source_of_build_output).set(source.is_some());
+                        Found::of(source.or_else(|| self.named_file(&named, target_string, look)))
+                    }
                     found => found,
                 };
                 let path: Option<&[u8]> = match &found {

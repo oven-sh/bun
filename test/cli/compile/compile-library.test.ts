@@ -1990,6 +1990,211 @@ export class B extends A {}\n`,
     expect(built.exitCode).toBe(0);
   });
 
+  const later = `export * from "shapes/later";\n`;
+  const passesOn = `export * from "shapes/core";\n`;
+  const assignsA = `import type { A } from "shapes/core";\nexport = A;\n`;
+  const imports = { "#a": "./src/core/deep/a.ts", "#*": "./dist/*/index.js" };
+  const core = {
+    "tsconfig.json": withOptions({}),
+    "package.json": shapes({ exports: { "./*": "./dist/*/index.js" }, imports }),
+    "src/core/index.ts": `import type {} from "#core";\nexport * from "./deep/a.js";\nexport * from "../utils/b.js";\n`,
+    "src/core/deep/a.ts": `${declaresA}export const a = (): A => ({ b: "" });\n`,
+    "src/utils/b.ts": `import { a } from "./c.js";\nexport const b = () => a();\n`,
+    "src/utils/c.ts": `export { a } from "../core/deep/a.js";\n`,
+  };
+  async function typesOfTwoBuilds(cwd: string, args: string[]) {
+    const types = [];
+    for (const _ of [1, 2]) {
+      const built = await bun(cwd, "build", "--outdir=dist", "--root=src", ...args, "src/core/index.ts");
+      expect(built.stderr.match(/^(warn: "|error: ).*/gm)).toBeNull();
+      expect(built.exitCode).toBe(0);
+      const names = filesIn(join(cwd, "dist")).filter(it => /\.d\.[cm]?ts$/.test(it));
+      types.push(Object.fromEntries(names.map(it => [it, text(join(cwd, "dist", it))])));
+    }
+    expect(types[1]).toEqual(types[0]);
+    return types[0];
+  }
+
+  const root = { "src/index.ts": passesOn + later };
+  const fallsBack = { "./*": { types: "./dist/*/index.d.ts", default: "./src/*/index.ts" } };
+  const passesOnA = `export * from "./core/deep/a.js";\n`;
+  const hasA = `export type { A } from "#a";\n`;
+  const flattens = {
+    "src/core/deep/a.ts": `${core["src/core/deep/a.ts"]}export namespace N {\n  export type A = 1;\n}\n`,
+    "src/index.d.ts": `import { N } from "./a/b/c.js";\nexport import A = N.A;\n`,
+  };
+  test.each<[string, Record<string, string>, string[]?]>([
+    ["export *", root],
+    ["--library", root, ["--library"]],
+    ["--no-bundle", root, ["--dts", "--no-bundle", "src/utils/b.ts"]],
+    ["node16", { ...root, "tsconfig.json": node16 }],
+    ["exports that fall back to it", { ...root, "package.json": shapes({ exports: fallsBack, imports }) }],
+    ["export { as }", { "src/index.ts": `export type { A as B } from "shapes/core";\n${later}` }],
+    ["export import", { "src/index.ts": `import * as a from "shapes/core";\nexport import A = a.A;\n${later}` }],
+    ["export =", { "src/index.d.cts": assignsA }],
+    ["imports", { "src/index.ts": `export * from "#core";\n${later}` }],
+    ["another file", { "src/index.ts": `export * from "./a/b.js";\n${later}`, "src/a/b.ts": passesOn }],
+    ["a declaration file", { "src/index.d.ts": passesOn + later }],
+    [
+      "a pattern that matches",
+      { "src/index.ts": passesOn, "src/env.d.ts": `declare module "shapes/c*" {\n  export type { A } from "#a";\n}\n` },
+    ],
+    [
+      "another type of that name",
+      {
+        "src/index.d.ts": `export * from "shapes/core/other";\n${passesOnA}`,
+        "src/core/other/index.ts": `export type A = 1;\n`,
+      },
+      ["--dts", "src/core/other/index.ts"],
+    ],
+    ["another type of that name in a namespace", { ...flattens, "src/a/b/c.ts": passesOn + hasA }],
+    [
+      "a namespace that hides a global",
+      { ...flattens, "src/a/b/c.ts": passesOn, "src/z/y/x.d.ts": `${hasA}export as namespace N;\n` },
+    ],
+  ])(
+    "a file that is left out of the build stays out if it has an entry point by name: %s",
+    async (_, files, args = ["--dts"]) => {
+      using dir = tempDir("library-left-out", { ...core, ...files });
+      const types = await typesOfTwoBuilds(String(dir), args);
+      expect(types["utils/b.d.ts"]).toBe(`export declare const b: () => import("../core/index.js").A;\n`);
+      expect(Object.keys(types).filter(it => !/^(core|utils)\//.test(it))).toEqual([]);
+    },
+  );
+
+  test("a file that is left out of Bun.build() stays out if it has an entry point by name", async () => {
+    using dir = tempDir("library-left-out-api", { ...core, ...root });
+    const options = { entrypoints: ["src/core/index.ts"], outdir: "dist", root: "src", dts: true };
+    const built = await bun(String(dir), "-e", `await Bun.build(${JSON.stringify(options)})`);
+    expect(built.stderr).toBe("");
+    expect(text(join(String(dir), "dist/utils/b.d.ts"))).toEndWith(` () => import("../core/index.js").A;\n`);
+    expect(built.exitCode).toBe(0);
+  });
+
+  test("a file that is left out of the build does not lead to the link of a workspace", async () => {
+    using dir = tempDir("library-left-out-link", {
+      "node_modules": {},
+      "shapes": { ...core, ...root, "src/utils/b.ts": `export * from "../../../shared/b.js";\n` },
+      "shared/b.ts": `import { a } from "../shapes/src/utils/c.js";\nexport const b = () => a();\n`,
+    });
+    const cwd = join(String(dir), "shapes");
+    symlinkSync(cwd, join(String(dir), "node_modules/shapes"), "junction");
+    const types = await typesOfTwoBuilds(cwd, ["--dts"]);
+    expect(types["_.._/_.._/shared/b.d.ts"]).toEndWith(` () => import("../../../core/index.js").A;\n`);
+  });
+
+  test.each<[string, string, string, Record<string, string>]>([
+    [
+      "has the type by a path",
+      "utils/b.d.ts",
+      `import("../index.js").A`,
+      { "src/index.ts": `${passesOnA}import type {} from "shapes/core";\n` },
+    ],
+    [
+      "has the type from an ambient module of that name",
+      "utils/b.d.ts",
+      `import("../index.js").A`,
+      {
+        "src/index.ts": passesOn,
+        "src/env.d.ts": `declare module "shapes/core" {\n  export type { A } from "#a";\n}\n`,
+      },
+    ],
+    [
+      "has the type by a condition that wins over the output",
+      "utils/b.d.ts",
+      `import("../index.js").A`,
+      {
+        "tsconfig.json": withOptions({ customConditions: ["aot"], outDir: "out", rootDir: "src" }),
+        "package.json": shapes({
+          exports: { "./core": { types: "./out/core/deep/a.d.ts", aot: "./a.ts", default: "./dist/core/index.js" } },
+          imports,
+        }),
+        "src/index.d.ts": passesOn,
+      },
+    ],
+    [
+      "has the type of a global",
+      "utils/b.d.ts",
+      "string",
+      {
+        "src/env.d.ts": `declare const c: import("./d.js").A;\n`,
+        "src/d.ts": `export * from "./e.js";\n`,
+        "src/e.ts": passesOn,
+        "src/utils/b.ts": `export const b = () => c.b;\n`,
+      },
+    ],
+    [
+      "is augmented",
+      "utils/b.d.ts",
+      "1 | undefined",
+      {
+        "src/plugin.ts": `export {};\ndeclare module "./d.js" {\n  interface A { c?: 1 }\n}\n`,
+        "src/d.ts": passesOn,
+        "src/utils/b.ts": `import { a } from "./c.js";\nexport const b = () => a().c;\n`,
+      },
+    ],
+    [
+      "is the script of a page",
+      "client.d.ts",
+      "string",
+      {
+        "src/env.d.ts": `declare module "*.html" {}\n`,
+        "src/utils/b.ts": `export type * from "../server.js";\n`,
+        "src/server.ts": `import "./page.html";\n`,
+        "src/page.html": `<script type="module" src="./client.ts"></script>`,
+        "src/client.ts": `import { a } from "shapes/core";\nexport const b = () => a().b;\n`,
+      },
+    ],
+  ])("a file that is not bundled takes part if it %s", async (_, name, type, files) => {
+    using dir = tempDir("library-not-bundled", { ...core, ...files });
+    const types = await typesOfTwoBuilds(String(dir), ["--dts"]);
+    expect(types[name]).toEndWith(`export declare const b: () => ${type};\n`);
+  });
+
+  const asRequire = `{ with: { "resolution-mode": "require" } }`;
+  test.each([
+    [`import("shapes/core").A`, `import("./a.js").A`],
+    [`import("shapes/core").B`, `import("./core/index.js").B`],
+    [`import("shapes/core").G`, `import("./core/index.js").G`],
+    [`import("shapes/core").v`, `import("./core/index.js").v`],
+    [`typeof import("shapes/core").v`, `typeof import("./a.js").v`],
+    [`typeof import("shapes/core").w`, `typeof import("./core/index.js").w`],
+    [`typeof import("shapes/core").I`, `typeof import("./core/index.js").I`],
+    [`typeof import("shapes/core").all`, `typeof import("./core/index.js").all`],
+    [`import("shapes/core").all.A`, `import("./core/index.js").all.A`],
+    [`import("shapes/core").K.T`, `import("./core/index.js").K.T`],
+    [`typeof import("shapes/core").K.T`, `typeof import("./a.js").K.T`],
+    [`import("./c/d").C`, `import("./c/d.js").C`],
+    [`import("./c/e.cjs")`, `import("./c/e.cjs")`],
+    [`import("dep/x", ${asRequire}).B`, `import("dep/x", ${asRequire}).B`],
+    // As in tsc, which is no reason to fail.
+    [`import("../node_modules/dep/hidden.cjs").B`, `import("dep").B`],
+  ])("%s in another file is published as %s", async (written, published) => {
+    using dir = tempDir("library-renamed-export", {
+      "node_modules/dep/package.json": JSON.stringify({ name: "dep", exports: { ".": "./a.cjs", "./x": "./x.cjs" } }),
+      "node_modules/dep/a.d.cts": declaresA,
+      "node_modules/dep/x.d.cts": `export type { A as B } from "./a.cjs";\n`,
+      "node_modules/dep/hidden.d.cts": `export type { A as B } from "./a.cjs";\n`,
+      "tsconfig.json": withOptions({}),
+      "package.json": shapes({ exports: { "./*": "./dist/*/index.js" }, dependencies: { dep: "1" } }),
+      "src/core/index.ts": `import type {} from "shapes/core";
+export type { A, A as B, A as G, I } from "../a";\nexport { K, v, v as w } from "../a";\nexport type v = 1 | 2;
+export namespace I {\n  export const c = 1;\n}\nexport namespace K {\n  export type T = 1;\n}
+export * as all from "../a";\nexport * from "../b";\n`,
+      "src/a.ts": `${declaresA}export interface G {}\nexport interface I {}\nexport const v = { a: 1 };
+export class K {\n  static T = 1;\n}\n`,
+      "src/b.ts": `export const b = c.d;\n`,
+      "src/c/d.ts": `export type { A as C } from "shapes/core";\n`,
+      "src/c/e.d.cts": assignsA,
+      "src/env.d.ts": `declare const c: { d(): ${written} };\n`,
+    });
+    const built = await bun(String(dir), "build", "--dts", "--outdir=dist", "--root=src", "src/core/index.ts");
+    expect(built.stderr.match(/^(warn: "|error: ).*/gm)).toBeNull();
+    const name = filesIn(join(String(dir), "dist")).find(it => it.startsWith("b.d."))!;
+    expect(text(join(String(dir), "dist", name))).toBe(`export declare const b: () => ${published};\n`);
+    expect(built.exitCode).toBe(0);
+  });
+
   test.each<[string, Record<string, string>]>([
     ["src/index.ts", { "page/tsconfig.json": withOptions({ rootDir: "." }, ["."]), "src/index.ts": declaresA }],
     ["src/index.js", { "src/index.js": `${typedef}export {};`, "src/index.d.ts": globals }],

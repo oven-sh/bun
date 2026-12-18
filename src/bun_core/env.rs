@@ -51,6 +51,7 @@ pub const CI_ASSERT: bool =
 pub const SHOW_CRASH_TRACE: bool = IS_DEBUG || IS_TEST || ENABLE_ASAN;
 
 pub const REPORTED_NODEJS_VERSION: &str = build_options::REPORTED_NODEJS_VERSION;
+pub const REPORTED_NODEJS_ABI_VERSION: &str = build_options::REPORTED_NODEJS_ABI_VERSION;
 pub const GIT_SHA: &str = build_options::SHA;
 pub const GIT_SHA_SHORT: &str = if !build_options::SHA.is_empty() {
     build_options::SHA.split_at(9).0

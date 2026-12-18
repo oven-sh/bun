@@ -1,0 +1,38 @@
+# comment
+{
+    'includes': ['inc/x.gypi', 'inc/skip.gypi'],
+    'variables': {
+      'variables': {'inner%': 'one', 'number%': 7},
+      'inner%': '<(inner)', 'number%': '<(number)', 'derived': 'x<(inner)y', 'name': 'inner', 'ver': '1.10.0',
+      'conditions': [['inner=="one"', {'chosen%': 'yes'}, {'chosen%': 'no'}]],
+      'filtered': ['p', 'q'], 'filtered!': ['q'],
+      'big': '12345678901234567890',
+    },
+    "targets": [{
+      'target_name': 'lang' 'uage',
+      'sources': ['a.c', 'b.c', 'c_win.c', 'd_win.c', 'a.c', 'notes.txt'],
+      'sources/': [['exclude', '_win\\.c$'], ['include', r'^d_']],
+      'defines': ['A=<(derived)', 'B=<(<(name))', 'C="quoted"', "D='single'", 'E=$HOME', 'F=#hash', '<@(list)', 'G=<(list)', 'H=<!(echo hi)', '<!@(echo I "J K")',
+                  'L=<!(["echo", "a b", "$HOME"])', 'M=>(_target_name)', 'N=^(_target_name)', 'O=<(number)', 'P=<(chosen)', 'Q=<(from_include)', 'R=\x41\101\u0041\q',
+                  """S=triple""", 'T=' + 'sum', ('U=paren'), 'V=<!(echo <(inner) <(number))', 'W=<(_type_hint)', 'X=<(big)', '<@(filtered!)', '<@(undefined!)', 'AA=<@(list)', 'AB=<(some_dir)', 'AC=>(_my_file)', 'AD=^(_sources_excluded)', 'AE=<(_DEPTH_seen)',
+                  'AF=<!(echo x >> build/ran; cat build/ran)', 'AG=<!(echo x >> build/ran; cat build/ran)', '<@(late)', 'TWICE', 'TWICE', 'GONE', 'Y=<(DEPTH)', 'Z=>(DEPTH)'],
+      'include_dirs': [7], 'include_dirs+': ['/abs'], 'type_hint': 'hint', 'DEPTH_seen': '<(__DEPTH)',
+      'variables': {'variables': {'shadowed%': 'default'}, 'conditions': [['1==1', {'shadowed': 'set'}]], 'late': ['AH=<(shadowed)']},
+      'defines!': ['GONE'], 'cflags!': ['-fno-omit-frame-pointer', '-Wall'], 'cflags+': ['-DFIRST'], 'cflags_c=': ['-DONLY_C', '-DONLY_C', '-DHASH=\\#'], 'ldflags?': ['-Wl,-z,now'], 'libraries?': ['-lm'],
+      'conditions': [
+        ['OS=="win"', {'defines': ['C1']}, 'OS=="linux" and not (number < 7)', {'defines': ['C2']}, {'defines': ['C3']}],
+        ['OS in "linux mac" or undefined_name', {'defines': ['C4']}],
+        ['OS not in ["a", "b"] and "lin" in OS', {'defines': ['C5']}],
+        ['OS in ("linux",)', {'defines': ['C6']}],
+        ['v(ver) > v("1.9") and v("2") == v("2.0.0")', {'defines': ['C7']}],
+        ['ver.startswith("1.") and ver.endswith("0") and ver.find("10") == 2 and ver.split(".")[-1] == "0" and "AB".lower() == "ab"', {'defines': ['C8']}],
+        ['number == "7"', {'defines': ['C9']}, {'defines': ['C10']}],
+        ['"<!(echo 5)" >= "10"', {'defines': ['C11']}],
+        ['<!(echo 5) >= 10', {'defines': ['C12']}, {'defines': ['C13']}],
+        ['1==1', {'conditions': [['list', {'defines': ['C14']}], ['[]', {'defines': ['C15']}], ['""', {'defines': ['C16']}], ['True and not None', {'defines': ['C17']}], ['-1 < 0', {'defines': ['C18']}]]}],
+        ['_toolset=="target"', {'defines+': ['C19', 'S=triple']}],
+      ],
+      'target_conditions': [['_type=="loadable_module"', {'defines': ['T1']}], ['"a.c" in _sources', {'defines': ['T2']}]],
+      'configurations': {'Base': {'abstract': 1, 'defines': ['BASE']}, 'Unused': {'abstract': 1, 'inherit_from': ['Nope']}, 'Release': {'inherit_from': ['Base'], 'defines': ['REL'], 'cflags!': ['-O3']}, 'Debug': {'defines': ['DBG']}},
+    }],
+  }

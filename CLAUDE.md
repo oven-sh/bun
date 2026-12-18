@@ -142,6 +142,7 @@ The Rust side is a Cargo workspace of ~200 crates rooted at `Cargo.toml`. The ke
 - `src/iocp/` - The completion port that a Windows event loop waits on (sockets, pipes, processes, timers)
 - `src/bundler/` - JavaScript bundler (tree-shaking, CSS processing, HTML handling)
 - `src/install/` - Package manager (`lockfile/`, `npm.rs` registry client, `lifecycle_script_runner.rs`)
+- `src/gyp/` - `node-gyp` without Node.js, Python, make and MSBuild, for `bun install` and `bun x` (opt-in)
 - `src/shell/` - Cross-platform shell implementation
 - `src/css/` - CSS parser and processor
 - `src/dns/` - `getaddrinfo` types, and the resolver behind `dns.resolve*()`: `client/` is a crate of its own without I/O, `os.rs` is what it runs on

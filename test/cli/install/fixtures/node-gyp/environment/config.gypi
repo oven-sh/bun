@@ -1,0 +1,1 @@
+{'variables': {'own_config': 'yes'}}

@@ -100,6 +100,40 @@ Bun reads the value like `ignore-scripts=<value>` in `.npmrc`, and ignores an em
 
 ---
 
+## Native addons
+
+A package with a native addon can compile it with `node-gyp` in its install script. If the project and `PATH` have no `node-gyp`, Bun runs `bun x node-gyp`. The `node-gyp` package needs Python, `make` or MSBuild, and a C++ compiler.
+
+### Build without Python and `make`
+
+<Warning>This is experimental.</Warning>
+
+With this variable, Bun reads `binding.gyp` and runs the compiler itself. It only needs the compiler. On Windows, that is the one of Visual Studio 2019 (16.10), 2022 or 2026, or of their Build Tools.
+
+```bash terminal icon="terminal"
+BUN_FEATURE_FLAG_EXPERIMENTAL_NODE_GYP=1 bun install
+```
+
+- A script that is just a `node-gyp` command runs inside `bun install`, and all packages share the CPU cores. Other scripts get the same implementation from `bun x node-gyp`.
+- It has the `configure`, `build`, `clean` and `rebuild` commands, and runs the compiler commands that `node-gyp` 13 runs.
+- It builds for the first `node` on `PATH`, or for Bun if there is none.
+- It shares the cache of Node.js headers with `node-gyp`.
+- It does not write `npm_config_*` variables, URLs and options that have the name of a secret into `build/config.gypi`. The `.gyp` files can still use them.
+- A `node-gyp` that comes first on the `PATH` of the script still runs, and so does `npm_config_node_gyp`.
+
+Bun runs the `node-gyp` package instead, and prints the reason, when a build uses one of these:
+
+- `rules`, `make_global_settings`, `<|(...)`, `<!pymod_do_main(...)` or `<(node_gyp_dir)` in a `.gyp` file
+- A `make` function, such as `$(shell ...)`
+- A wildcard in the name of an input or an output
+- A cross compiler, a WebAssembly compiler, another generator or `--make`
+- On macOS, a bundle, `postbuilds`, a prefix header, or `$(SDKROOT)` if that variable is not set
+- On Windows, ClangCL, an `.idl` file, a `Directory.Build.props`, the integration of vcpkg, or a setting in `msvs_settings` that Bun does not know
+
+The package needs the project files from its own `configure` command. If a separate `build` command is the first to use one of these, it fails instead.
+
+---
+
 ## Environment variables
 
 Like npm, Bun sets these variables for each lifecycle script:

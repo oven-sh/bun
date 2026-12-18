@@ -1,0 +1,1 @@
+{'target_defaults': {'defines': ['OWN_COMMON']}}

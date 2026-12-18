@@ -1586,6 +1586,26 @@ impl Map {
         }
     }
 
+    /// Removes the variables that control this `bun` process and aren't meant for one that does a part of its work.
+    pub fn remove_not_inherited(&mut self) {
+        const NOT_INHERITED: [&[u8]; 7] = [
+            // This process already applied these flags. `--cwd=sub` would be applied a second time, inside `sub`.
+            b"BUN_OPTIONS",
+            // These start a debugger in every such process, which can wait for its client forever. Editors set them for
+            // everything their terminals start.
+            b"BUN_INSPECT",
+            b"BUN_INSPECT_CONNECT_TO",
+            b"BUN_INSPECT_NOTIFY",
+            b"BUN_INSPECT_PRELOAD",
+            // The IPC channel to this process's parent. The descriptor isn't passed on.
+            b"NODE_CHANNEL_FD",
+            b"NODE_CHANNEL_SERIALIZATION_MODE",
+        ];
+        for name in NOT_INHERITED {
+            self.remove(name);
+        }
+    }
+
     /// The process's own (no `.env`), minus `git rev-parse --local-env-vars` except `GIT_CONFIG*`.
     pub fn for_git_child() -> Map {
         const REPOSITORY_VARS: &[&[u8]] = &[

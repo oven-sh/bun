@@ -328,6 +328,8 @@ pub mod feature_flag {
     new_feature_flag!(pub BUN_DUMP_STATE_ON_CRASH, "BUN_DUMP_STATE_ON_CRASH", {});
     new_feature_flag!(pub BUN_ENABLE_EXPERIMENTAL_SHELL_BUILTINS, "BUN_ENABLE_EXPERIMENTAL_SHELL_BUILTINS", {});
     new_feature_flag!(pub BUN_FEATURE_FLAG_EXPERIMENTAL_BAKE, "BUN_FEATURE_FLAG_EXPERIMENTAL_BAKE", {});
+    // `bun install` and `bun x node-gyp` build without the node-gyp package, Python and make.
+    new_feature_flag!(pub BUN_FEATURE_FLAG_EXPERIMENTAL_NODE_GYP, "BUN_FEATURE_FLAG_EXPERIMENTAL_NODE_GYP", {});
     // Offer "h2" in the fetch() TLS ALPN list and speak HTTP/2 when the
     // server selects it. Off by default while the client implementation
     // matures. `--experimental-http2-fetch` is the CLI equivalent.

@@ -227,8 +227,9 @@ pub(crate) struct Parser<'a, const GENERAL: bool> {
     pub(crate) declared_private_names: Vec<Atom>,
     pub(crate) declared: Declared,
     ahead: ahead::Ahead,
-    /// `notParenthesizedArrow`: the sorted positions where a speculative parse found that no arrow function starts.
-    pub(crate) not_arrows: Vec<u32>,
+    /// `notParenthesizedArrow`: the sorted positions where a speculative parse found that no arrow function starts. The
+    /// second number of an entry is `Parser::what_decides_an_arrow`.
+    pub(crate) not_arrows: Vec<(u32, u32)>,
     /// See `is_at_parameters_of_function_type`. Each entry is a position, the context and the answer, sorted by
     /// position.
     pub(crate) function_type_starts: Vec<(u32, u32, bool)>,
@@ -369,7 +370,7 @@ pub(crate) struct FirstParse {
     pub(crate) errors: Vec<Diagnostic>,
     /// For each of `errors`, the largest start of the ones up to it.
     pub(crate) largest_starts: Vec<u32>,
-    pub(crate) not_arrows: Vec<u32>,
+    pub(crate) not_arrows: Vec<(u32, u32)>,
     /// The index of the next span, or of the one that's parsed.
     pub(crate) next: usize,
     /// The index of the next statement. While a span is parsed: of the one after the span.

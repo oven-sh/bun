@@ -68,6 +68,7 @@ const kFlowing = 1 << 24;
 const kHasPaused = 1 << 25;
 const kPaused = 1 << 26;
 const kDataListening = 1 << 27;
+const kFlowsNextTurn = 1 << 28;
 
 // TODO(benjamingr) it is likely slower to do it this way than with free functions
 function makeBitMapDescriptor(bit) {
@@ -1218,7 +1219,26 @@ Readable.prototype.pause = function () {
 function flow(stream) {
   const state = stream._readableState;
   $debug("flow");
-  while ((state[kState] & kFlowing) !== 0 && stream.read() !== null);
+  while ((state[kState] & (kFlowing | kFlowsNextTurn)) === kFlowing) {
+    const hadListener = (state[kState] & kDataListening) !== 0;
+    if (stream.read() === null) return;
+    // Nobody is left to take the next chunk, which a native source has at once. In Node.js it comes in a later turn of the event loop, when
+    // `await once(stream, "data")` has gone on and listens again.
+    if (
+      hadListener &&
+      (state[kState] & (kFlowing | kDataListening)) === kFlowing &&
+      stream.$bunNativePtr !== undefined
+    ) {
+      state[kState] |= kFlowsNextTurn;
+      setImmediate(flowAgain, stream);
+      return;
+    }
+  }
+}
+
+function flowAgain(stream) {
+  stream._readableState[kState] &= ~kFlowsNextTurn;
+  flow(stream);
 }
 
 // Wrap an old-style stream as the async data source.

@@ -26,6 +26,35 @@ describe("process.stdout", () => {
 });
 
 describe("child.stdout", () => {
+  const length = 3_000_000;
+  const writer = stdio =>
+    spawn(bunExe(), ["-e", `process.stdout.write(Buffer.alloc(${length}))`], { env: bunEnv, stdio });
+
+  it("a loop of once('data') gets every chunk", async () => {
+    const { stdout } = writer(["ignore", "pipe", "inherit"]);
+    const end = once(stdout, "end").then(() => []);
+    let received = 0;
+    for (let chunk; ([chunk] = await Promise.race([once(stdout, "data"), end])) && chunk;) received += chunk.length;
+    expect(received).toBe(length);
+  });
+
+  it.each([
+    ["resume() without a listener", stdout => stdout.resume()],
+    ["one once('data') and no listener after it", stdout => stdout.once("data", () => {})],
+    [
+      "a listener that is taken away",
+      stdout =>
+        stdout.on("data", function f() {
+          stdout.off("data", f);
+        }),
+    ],
+  ])("%s lets the child end", async (_, read) => {
+    const child = writer(["ignore", "pipe", "inherit"]);
+    read(child.stdout);
+    expect(await once(child, "close")).toEqual([0, null]);
+    expect(child.stdout.readableEnded).toBe(true);
+  });
+
   it("emits 'readable' again after a read(n) of all that was buffered", async () => {
     const script = `process.stdout.write(Buffer.alloc(5_000_000))`;
     const child = spawn(bunExe(), ["-e", script], { env: bunEnv, stdio: ["ignore", "pipe", "inherit"] });

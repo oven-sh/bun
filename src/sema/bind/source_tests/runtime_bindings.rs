@@ -344,6 +344,8 @@ fn annex_b_blocked() {
     for text in [
         "import f = require('x'); { function f() {} } f;",
         "namespace N { export const b = 1; } import f = N.b; { function f() {} } f;",
+        "import g = require('x'); { function f() {} } g;",
+        "{ function f() {} } export = 1;",
     ] {
         analyzed("a.cts", text, |s| {
             assert_eq!(s.bound.runtime.annex_b_functions(), [], "{text}");
@@ -421,6 +423,7 @@ fn annex_b_replaces_the_arguments_object() {
         "function g(...x) { { function arguments() {} } return arguments; }",
         "function g() { var arguments; { function arguments() {} } return arguments; }",
         "function g() { if (g) function arguments() {} return arguments; }",
+        "function g() { if (g) function arguments() {} var arguments; return arguments; }",
         "const o = { g() { { function arguments() {} } return arguments; } };",
     ] {
         analyzed_hoist(text, |s, hoist| {
@@ -437,6 +440,8 @@ fn annex_b_replaces_the_arguments_object() {
     for text in [
         "const g = () => { { function arguments() {} } return arguments; };",
         "function g() { function arguments() {} { function arguments() {} } return arguments; }",
+        "function g(x = 1) { { function arguments() {} } var arguments; return arguments; }",
+        "function g(x = 1) { if (x) function arguments() {} var arguments; return arguments; }",
     ] {
         analyzed_hoist(text, |s, hoist| {
             let hoisted = Symbol(hoist.var_symbol);
@@ -887,6 +892,16 @@ fn direct_and_indirect_eval() {
         analyzed(path, text, |s| {
             assert_eq!(s.bound.runtime.eval_scopes().len(), 1, "{path}: {text}");
             assert!(s.bound.eval_scope(calls(s)[0]).is_some(), "{path}: {text}");
+        });
+    }
+    for &text in UNREACHABLE_EVALS {
+        analyzed("a.cjs", text, |s| {
+            assert_eq!(s.bound.runtime.eval_scopes(), [], "{text}");
+        });
+    }
+    for &text in REACHABLE_EVALS {
+        analyzed("a.cjs", text, |s| {
+            assert_eq!(s.bound.runtime.eval_scopes().len(), 1, "{text}");
         });
     }
     for &text in INDIRECT_EVALS {

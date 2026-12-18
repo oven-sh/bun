@@ -370,3 +370,33 @@ fn exits(value: &Value) {
         exit(value, 1)
     }
 }
+
+// Not flagged: the test has more than two answers.
+impl Value {
+    fn len(&self) -> usize {
+        match self {
+            Value::Text(it) => it.len(),
+            _ => unreachable!(),
+        }
+    }
+    fn text_len(&self) -> Option<usize> {
+        match self.kind() {
+            Kind::Text => Some(self.len()),
+            _ => None,
+        }
+    }
+}
+fn all_but_one(value: &Value) -> usize {
+    match value.kind() {
+        Kind::Number => 0,
+        _ => value.len(),
+    }
+}
+
+// Flagged.
+fn just_one(value: &Value) -> usize {
+    match value.kind() {
+        Kind::Text => value.len(),
+        _ => 0,
+    }
+}

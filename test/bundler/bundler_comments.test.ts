@@ -527,6 +527,13 @@ describe("legal comments", () => {
     });
   }
 
+  itBundled("a source map does not change the text of a comment", {
+    files: { "/entry.js": "f(function () {\n  /*!\n    a\n  */\n});" },
+    minifyWhitespace: true,
+    sourceMap: "linked",
+    onAfterBundle: api => api.expectFile("/out.js").toContain("/*!\n    a\n  */"),
+  });
+
   test("the runtime does not keep more of them", () => {
     function f() {
       /* @license */
@@ -556,6 +563,11 @@ describe("magic comments", () => {
     external: ["ext"],
     format: "cjs" as const,
   };
+
+  itBundled("are not prose that starts like an option", {
+    files: { "/entry.js": `// webpackConfig is merged here\nclass A { @dec a = 1 }` },
+    onAfterBundle: api => api.expectFile("/out.js").not.toContain("webpackConfig"),
+  });
 
   itBundled("are kept", {
     ...options,

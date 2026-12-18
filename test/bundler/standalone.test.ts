@@ -4,6 +4,17 @@ import { existsSync } from "node:fs";
 import { SourceMapConsumer, type RawSourceMap } from "source-map";
 
 describe("compile --target=browser", () => {
+  test("inlines the file of a source phase import", async () => {
+    using dir = tempDir("compile-browser-source-phase", {
+      "index.html": `<script type="module" src="./app.js"></script>`,
+      "app.js": `import source empty from "./empty.wasm"; console.log(empty);`,
+      "empty.wasm": "\0asm\x01\0\0\0",
+    });
+    const { outputs } = await Bun.build({ entrypoints: [`${dir}/index.html`], compile: true, target: "browser" });
+    expect(outputs).toHaveLength(1);
+    expect(await outputs[0].text()).toContain(`"data:application/wasm;base64,AGFzbQEAAAA="`);
+  });
+
   test("inlines JS and CSS into HTML", async () => {
     using dir = tempDir("compile-browser-basic", {
       "index.html": `<!DOCTYPE html>
@@ -626,6 +637,44 @@ console.log(greet("world"));`,
       expect(exitCode).toBe(0);
       return stdout;
     }
+
+    test("the sources of an inline map do not depend on the directory for chunks", async () => {
+      using dir = tempDir("compile-browser-sourcemap-sources", fixture);
+      const { outputs } = await Bun.build({
+        entrypoints: [`${dir}/index.html`],
+        outdir: `${dir}/dist`,
+        compile: true,
+        target: "browser",
+        sourcemap: "inline",
+        naming: { chunk: "assets/js/[name]-[hash].[ext]" },
+      });
+      const [, map] = (await outputs[0].text()).match(/sourceMappingURL=data:application\/json;base64,(\S+)/)!;
+      expect(JSON.parse(atob(map)).sources).toEqual(["../index.ts"]);
+    });
+
+    test.each(["[name]-[hash].[ext]", "[dir]/[name]-[hash].[ext]", "assets/js/[name]-[hash].[ext]"])(
+      "the sources of an inline map are relative to its page, with chunks named %s",
+      async chunk => {
+        using dir = tempDir("compile-browser-sourcemap-pages", {
+          ...fixture,
+          "pages/about.html": `<script src="./about.ts"></script>`,
+          "pages/about.ts": `console.log("about");`,
+        });
+        await Bun.build({
+          entrypoints: [`${dir}/index.html`, `${dir}/pages/about.html`],
+          outdir: `${dir}/dist`,
+          compile: true,
+          target: "browser",
+          sourcemap: "inline",
+          naming: { chunk },
+        });
+        const sources = ["index.html", "pages/about.html"].map(async page => {
+          const html = await Bun.file(`${dir}/dist/${page}`).text();
+          return JSON.parse(atob(html.match(/sourceMappingURL=data:application\/json;base64,(\S+)/)![1])).sources;
+        });
+        expect(await Promise.all(sources)).toEqual([["../index.ts"], ["../../pages/about.ts"]]);
+      },
+    );
 
     test("CLI --sourcemap=linked writes a .map file and links it from the inline script", async () => {
       using dir = tempDir("compile-browser-sourcemap-linked", fixture);

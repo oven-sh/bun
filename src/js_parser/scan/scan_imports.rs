@@ -89,6 +89,14 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
     fn read_possible_types_from_namespace(&mut self, import: &mut S::Import) {
         let (namespace_ref, import_record_index) =
             (import.namespace_ref, import.import_record_index);
+        // Its names are read from `globalThis.Bun`, which has no `default`.
+        if self.import_records.items()[import_record_index as usize]
+            .path
+            .text
+            == b"bun"
+        {
+            return;
+        }
         let mut star_name_loc = None;
         let mut move_to_namespace = |name: LocRef, alias| {
             let index = name.ref_.inner_index() as usize;
@@ -154,6 +162,8 @@ impl<'a> ImportScanner<'a> {
                     let minifies_names = !is_typescript_enabled
                         && p.options.bundle
                         && p.should_mangle()
+                        // The uses of "$RefreshReg$" and "$RefreshSig$" are not counted
+                        && !p.options.features.react_fast_refresh
                         && !p.module_scope().contains_direct_eval;
 
                     let import_record_index = st.import_record_index;
@@ -166,7 +176,7 @@ impl<'a> ImportScanner<'a> {
                     }
 
                     let mut did_remove_star_loc = false;
-                    // Without its binding, `import defer` or `import source` would evaluate the module.
+                    // Without its binding, `import defer` or `import source` would evaluate the module. So the binding goes only with the statement, when only deleted exports used it.
                     let has_phase = record.phase != js_ast::ImportPhase::Evaluation;
                     let keep_unused_imports =
                         !(p.options.features.trim_unused_imports || minifies_names);
@@ -180,7 +190,7 @@ impl<'a> ImportScanner<'a> {
                         ($ref_:expr) => {{
                             let index = $ref_.inner_index();
                             p.symbols[index as usize].use_count_estimate == 0
-                                && (!only_deleted_exports_uses
+                                && (!(only_deleted_exports_uses || has_phase)
                                     || p.used_by_deleted_exports.contains(&index))
                         }};
                     }
@@ -202,7 +212,7 @@ impl<'a> ImportScanner<'a> {
                             }
 
                             // Remove the symbol if it's never used outside a dead code region
-                            if removable!(default_name.ref_) && !has_phase {
+                            if removable!(default_name.ref_) {
                                 st.default_name = None;
                             }
                         }
@@ -219,7 +229,7 @@ impl<'a> ImportScanner<'a> {
                             }
 
                             // Remove the symbol if it's never used outside a dead code region
-                            if removable!(st.namespace_ref) && !has_phase {
+                            if removable!(st.namespace_ref) {
                                 // Make sure we don't remove this if it was used for a property
                                 // access while bundling
                                 let mut has_any = false;

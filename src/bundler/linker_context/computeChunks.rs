@@ -277,6 +277,7 @@ pub(crate) fn compute_chunks<'a>(
             }
         }
     }
+    this.copied_css_stubs = this.find_copied_css_stubs()?;
     if code_splitting && this.options.fold_chunks {
         let min_chunk_size = this.options.min_chunk_size;
         merge_small_chunks(this, temp, min_chunk_size)?;
@@ -296,6 +297,9 @@ pub(crate) fn compute_chunks<'a>(
             &[]
         };
         for source_index in reachable {
+            if this.is_copied_css_stub(source_index.get()) {
+                continue;
+            }
             let i = source_index.get() as usize;
             let parts_live = &this.graph.parts_live[i];
             if parts[i].as_slice().iter().enumerate().any(|(p, part)| {

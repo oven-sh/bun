@@ -2756,6 +2756,14 @@ pub(crate) mod __gated_printer {
                 self.print_semicolon_if_needed();
                 self.print_indent();
 
+                // V8 starts the function that runs the initializers at the first of these.
+                if keep_names::is_static_initializer(item)
+                    || (item.value.is_none()
+                        && item.flags.contains(js_ast::flags::Property::IsComputed))
+                {
+                    self.end_mapped_name();
+                }
+
                 if item.kind == G::PropertyKind::ClassStaticBlock {
                     self.print(b"static");
                     self.print_space();
@@ -5518,10 +5526,14 @@ pub(crate) mod __gated_printer {
         /// esbuild maps a modifier to `property.Loc`, which `G::Property` does not have.
         #[inline]
         fn end_name_before_modifier(&mut self, item: &G::Property) {
-            if self.generate_source_map
-                && self.options.full_source_map
-                && item.flags.contains(js_ast::flags::Property::IsMethod)
-            {
+            if item.flags.contains(js_ast::flags::Property::IsMethod) {
+                self.end_mapped_name();
+            }
+        }
+
+        #[inline]
+        pub(crate) fn end_mapped_name(&mut self) {
+            if self.generate_source_map && self.options.full_source_map {
                 self.source_map_builder.end_name(self.writer.slice());
             }
         }

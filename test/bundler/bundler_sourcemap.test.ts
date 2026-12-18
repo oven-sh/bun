@@ -193,6 +193,18 @@ describe.concurrent("names", () => {
     expect(await origins(/\w+\]/, "(123")).toEqual(["../a.js:2:9 action", expect.stringMatching(/:2:\d+$/)]);
   });
 
+  test.each([
+    ["a static field", `a = other; static b = use();`, "static", []],
+    ["a static block", `#secret; static { use(); }`, "static", []],
+    ["a computed field", `static a = other; [key] = use();`, "[key", []],
+    ["the block of --keep-names", `a = other; static b = use();`, "static", ["--keep-names"]],
+    ["a computed field after a moved method", `static a = other; m() {} [key] = use();`, "[key", ["--keep-names"]],
+  ])("%s does not start in the name before it", async (_, members, start, flags) => {
+    using dir = tempDir("sourcemap", { "a.js": `const other = use();\nexport class Long { ${members} }` });
+    await build(dir, "a.js", "--sourcemap", "--minify", "--outdir=out", ...flags);
+    expect(await (await load(dir, "out/a.js")).origins(start)).toEqual([expect.stringMatching(/:2:\d+$/)]);
+  });
+
   test("without minification, only a name that collides is there", async () => {
     using dir = tempDir("sourcemap", {
       "a.js": `import "./b.js";\nvar same = use(), other = use(same);`,

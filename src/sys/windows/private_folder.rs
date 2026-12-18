@@ -481,47 +481,49 @@ pub fn is_folder_as_closed_as(file: &[u8]) -> bool {
 
 pub struct TemporaryFolder {
     pub path: Vec<u8>,
-    pub kind: TemporaryFolderKind,
+    /// Whether no other user can put anything in it.
+    pub belongs_to_user: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum TemporaryFolderKind {
-    /// The one that the environment names. It belongs to this user.
-    Preferred,
-    /// Another one, which belongs to this user.
-    Own,
-    /// The one that the environment names, for want of one that is known to belong to this user.
-    Shared,
-}
-
-/// `preferred` if no other user can write to it or replace it. Otherwise the one that Windows has for this user, whatever the
-/// environment says.
-pub fn choose_temporary_folder(preferred: &[u8]) -> TemporaryFolder {
-    choose(preferred).unwrap_or_else(|| TemporaryFolder {
-        path: preferred.to_vec(),
-        kind: TemporaryFolderKind::Shared,
+/// The folder that `preferred` names in the environment, if no other user can write to it or replace it. One that is missing is
+/// made, if that holds for the folder that it is to be in. A name that isn't fully qualified depends on where Bun was started.
+pub fn find_preferred_folder(preferred: &[u8]) -> Option<Vec<u8>> {
+    let user = User::current()?;
+    if !bun_paths::is_fully_qualified(preferred) {
+        return None;
+    }
+    let belongs_to_user = |folder: &Folder| {
+        user.alone_can_change(folder) && user.alone_can_replace_parents_of(folder)
+    };
+    let found = Folder::open(preferred).or_else(|| {
+        let preferred = bun_paths::without_trailing_sep(preferred);
+        Folder::open(bun_paths::dirname(preferred)?).filter(belongs_to_user)?;
+        // Another process may be making it too.
+        let _ = crate::mkdir(&bun_core::ZBox::from_bytes(preferred), 0o700);
+        Folder::open(preferred)
+    });
+    let folder = found.filter(belongs_to_user)?;
+    // Only a link makes a difference. The spelling stays.
+    let is_same = folder.path.eq_ignore_ascii_case(preferred)
+        || expand_short_names(preferred)
+            .is_some_and(|long| folder.path.eq_ignore_ascii_case(&long));
+    Some(match is_same {
+        true => preferred.to_vec(),
+        false => folder.path,
     })
 }
 
-fn choose(preferred: &[u8]) -> Option<TemporaryFolder> {
-    let user = User::current()?;
-    let found = Folder::make_and_open(preferred);
-    if let Some(folder) = &found
-        && user.alone_can_change(folder)
-        && user.alone_can_replace_parents_of(folder)
-    {
-        // Only a link makes a difference. The spelling stays.
-        let is_same = folder.path.eq_ignore_ascii_case(preferred)
-            || expand_short_names(preferred)
-                .is_some_and(|long| folder.path.eq_ignore_ascii_case(&long));
-        return Some(TemporaryFolder {
-            path: match is_same {
-                true => preferred.to_vec(),
-                false => folder.path.clone(),
-            },
-            kind: TemporaryFolderKind::Preferred,
-        });
+/// `find_preferred_folder`, or else the one that Windows has for this user, whatever the environment says.
+pub fn choose_temporary_folder(preferred: &[u8]) -> TemporaryFolder {
+    let folder = find_preferred_folder(preferred).or_else(|| find_or_make_own_folder(preferred));
+    TemporaryFolder {
+        belongs_to_user: folder.is_some(),
+        path: folder.unwrap_or_else(|| preferred.to_vec()),
     }
+}
+
+fn find_or_make_own_folder(preferred: &[u8]) -> Option<Vec<u8>> {
+    let user = User::current()?;
     let own = match &user.container {
         Some(container) => find_folder_of_container(&user, container),
         // Such a process can open few folders.
@@ -529,21 +531,17 @@ fn choose(preferred: &[u8]) -> Option<TemporaryFolder> {
         None => find_own_folder(&user),
     };
     if let Some(folder) = own {
-        return Some(TemporaryFolder {
-            path: folder.path,
-            kind: TemporaryFolderKind::Own,
-        });
+        return Some(folder.path);
     }
+    // An account without a profile.
+    let shared = Folder::open(preferred).filter(|_| bun_paths::is_fully_qualified(preferred))?;
     let name = format!(
         ".bun-{}-{:x}",
         super::user_unique_id(),
         bun_core::fast_random()
     );
-    let folder = user.make_private(&found?.join(&name), win32::FILE_CREATE)?;
-    Some(TemporaryFolder {
-        path: folder.hold(),
-        kind: TemporaryFolderKind::Own,
-    })
+    let folder = user.make_private(&shared.join(&name), win32::FILE_CREATE)?;
+    Some(folder.hold())
 }
 
 /// Windows makes it along with the container.
@@ -555,24 +553,27 @@ fn find_folder_of_container(user: &User, container: &TokenSid) -> Option<Folder>
 }
 
 fn find_own_folder(user: &User) -> Option<Folder> {
-    if let Some(folder) = query_temporary_folder()
+    // SAFETY: the SID of a token is valid.
+    let is_system = unsafe { IsWellKnownSid(user.sid.as_ptr(), LOCAL_SYSTEM) } != 0;
+    if is_system
+        && let Some(folder) = query_folder_of_system()
         && let Some(folder) = Folder::open(&folder)
         && user.alone_can_change(&folder)
         && user.alone_can_replace_parents_of(&folder)
     {
         return Some(folder);
     }
-    // Windows makes the folders that the profile is in, so they aren't looked at.
+    // Who else can write to the profile isn't asked: an administrator can have let others in, and it is the account's all the same.
     let profile = bun_core::strings::to_utf8_alloc(&profile_directory().ok()?);
-    let local = Folder::make_and_open(&[&profile[..], b"\\AppData\\Local"].concat())
-        .filter(|folder| user.alone_can_change(folder))?;
+    let local = Folder::make_and_open(&Folder::open(&profile)?.join("AppData\\Local"))?;
     Folder::make_and_open(&local.join("Temp"))
         .filter(|folder| user.alone_can_change(folder))
         .or_else(|| user.make_private(&local.join("bun-temp"), win32::FILE_OPEN_IF))
 }
 
-/// `GetTempPath2W`: the system account has a folder of its own there. Older versions of Windows lack it.
-fn query_temporary_folder() -> Option<Vec<u8>> {
+/// `GetTempPath2W` has a folder of its own for the system account. For others it would follow the environment. Older versions of
+/// Windows lack it.
+fn query_folder_of_system() -> Option<Vec<u8>> {
     type GetTempPath2W = extern "system" fn(DWORD, *mut u16) -> DWORD;
     // SAFETY: the signature matches `fileapi.h`.
     let get_folder: GetTempPath2W =

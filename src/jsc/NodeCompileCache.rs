@@ -346,9 +346,17 @@ fn platform_tmp_dir() -> &'static [u8] {
         .unwrap_or(b"/tmp")
 }
 
+/// Node's order on Windows: TEMP -> TMP -> the folder of Windows. It is used if it belongs to the current user.
 #[cfg(windows)]
 fn platform_tmp_dir() -> &'static [u8] {
-    bun_resolver::fs::RealFS::platform_temp_dir()
+    use bun_sys::windows::private_folder::{TemporaryFolder, choose_temporary_folder};
+    static CHOSEN: std::sync::OnceLock<TemporaryFolder> = std::sync::OnceLock::new();
+    let preferred = env_var::TEMP::get_not_empty()
+        .or_else(env_var::TMP::get_not_empty)
+        .unwrap_or(b"C:\\Windows\\Temp");
+    &CHOSEN
+        .get_or_init(|| choose_temporary_folder(preferred))
+        .path
 }
 
 fn enable_with_dir(dir: &[u8], portable: bool) -> EnableResult {

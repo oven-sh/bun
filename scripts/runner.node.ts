@@ -2470,8 +2470,8 @@ interface RemappedTrace {
   remap?: string;
 }
 
-/** Bun makes no temporary files in a folder that other users can write to, and tests look into the one that they set. */
-function closeToOtherUsers(folder: string) {
+/** Bun makes its temporary files in a folder of the current user alone, and tests look into the one that they set. */
+function makeFolderOfThisUser(folder: string, execPath: string) {
   // The owner, SYSTEM and Administrators.
   const rights = ["S-1-3-4", "S-1-5-18", "S-1-5-32-544"].map(sid => `*${sid}:(OI)(CI)F`);
   const icacls = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "icacls.exe");
@@ -2479,7 +2479,38 @@ function closeToOtherUsers(folder: string) {
     encoding: "utf8",
     windowsHide: true,
   });
-  if (status !== 0) console.warn(`${folder} stays open to other users: ${stderr || stdout}`);
+  if (status !== 0) throw new Error(`icacls failed for ${folder}: ${stderr || stdout}`);
+  checkThatBunUses(folder, execPath);
+}
+
+const usedParentFolders = new Set<string>();
+
+/** Once for each folder that temporary folders are made in. */
+function checkThatBunUses(folder: string, execPath: string) {
+  const parent = dirname(folder);
+  if (usedParentFolders.has(parent)) return;
+  usedParentFolders.add(parent);
+  // The compile cache lies in the folder for temporary files, and says where.
+  const script = `console.log(require("node:module").enableCompileCache().directory)`;
+  const { status, stdout, stderr } = spawnSync(execPath, ["-e", script], {
+    encoding: "utf8",
+    windowsHide: true,
+    env: {
+      ...process.env,
+      TEMP: folder,
+      TMP: folder,
+      NODE_COMPILE_CACHE: undefined,
+      NODE_DISABLE_COMPILE_CACHE: undefined,
+      BUN_DEBUG_QUIET_LOGS: "1",
+    },
+  });
+  // A Bun that doesn't start fails the tests with a better message.
+  if (status !== 0) return console.warn(`Could not ask bun for its folder for temporary files: ${stderr || stdout}`);
+  if (stdout.trim().toLowerCase().startsWith(folder.toLowerCase())) return;
+  throw new Error(
+    `The tests need a folder for temporary files that belongs to the current user. Bun doesn't use ${folder}, but ${stdout.trim()}. ` +
+      `Set TEMP to a folder that other users can't rename, and that isn't in one that they can rename.`,
+  );
 }
 
 async function spawnBun(
@@ -2488,7 +2519,7 @@ async function spawnBun(
 ): Promise<SpawnBunResult> {
   const path = getCombinedPath(execPath);
   const tmpdirPath = ownTemporaryFolder(mkdtempSync(join(tmpdir(), "buntmp-")));
-  if (isWindows) closeToOtherUsers(tmpdirPath);
+  if (isWindows) makeFolderOfThisUser(tmpdirPath, execPath);
   // See test/aot/harness/without-installing-packages.ts.
   mkdirSync(join(tmpdirPath, "node_modules"));
   const { username, homedir } = userInfo();

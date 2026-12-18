@@ -1261,7 +1261,7 @@ pub mod fs {
 
     #[cfg(windows)]
     use bun_sys::windows::private_folder::{
-        TemporaryFolder, TemporaryFolderKind, choose_temporary_folder,
+        TemporaryFolder, choose_temporary_folder, find_preferred_folder,
     };
 
     #[cfg(windows)]
@@ -1355,7 +1355,7 @@ pub mod fs {
         /// Whether no other user can put anything in `tmpdir_path`.
         #[cfg(windows)]
         pub fn is_tmpdir_closed() -> bool {
-            Self::choose_tmpdir().kind != TemporaryFolderKind::Shared
+            Self::choose_tmpdir().belongs_to_user
         }
 
         /// The same for a non-empty `BUN_TMPDIR`, falling back to `platform_temp_dir`.
@@ -1381,13 +1381,21 @@ pub mod fs {
 
         /// The folder in which files are made that are then renamed into another one. `None`: they are to be made in that one,
         /// because Windows leaves a renamed file the access list that it has.
+        #[cfg(not(windows))]
         pub fn staging_dir() -> Option<&'static [u8]> {
-            #[cfg(windows)]
-            if Self::choose_tmpdir().kind == TemporaryFolderKind::Own {
-                return None;
-            }
-            let dir = Self::get_default_temp_dir();
-            (!dir.is_empty()).then_some(dir)
+            Some(Self::get_default_temp_dir()).filter(|dir| !dir.is_empty())
+        }
+
+        /// No other folder than that of the environment is looked for.
+        #[cfg(windows)]
+        pub fn staging_dir() -> Option<&'static [u8]> {
+            static FOUND: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
+            let dir = match bun_core::env_var::BUN_TMPDIR.get() {
+                Some(b"") => return None,
+                Some(dir) => dir,
+                None => Self::platform_temp_dir_compute(),
+            };
+            FOUND.get_or_init(|| find_preferred_folder(dir)).as_deref()
         }
     }
 

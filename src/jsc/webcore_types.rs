@@ -285,12 +285,14 @@ impl Blob {
     /// Heap-promote. This fixes the size that the GC reads: set the name and the type first.
     #[inline]
     pub fn new(blob: Blob) -> RefPtr<RefCountedBlob> {
-        let estimated_size = blob.memory_cost();
-        RefPtr::new(RefCountedBlob {
+        let mut this = Box::new(RefCountedBlob {
             blob,
-            estimated_size,
+            estimated_size: 0,
             ref_count: RefCount::init(),
-        })
+        });
+        // Measured on the heap: a call between two moves of the `Blob` would make each move a copy.
+        this.estimated_size = this.blob.memory_cost();
+        this.into()
     }
 
     /// A new view of the bytes of `this`, with the size that `this` has. Only this skips `memory_cost`.

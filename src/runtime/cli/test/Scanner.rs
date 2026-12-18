@@ -504,7 +504,7 @@ impl<'a> Scanner<'a> {
             }
             fs::EntryKind::File => {
                 // already seen it!
-                if !entry.abs_path().is_empty() {
+                if entry.has_abs_path() {
                     return;
                 }
 
@@ -528,11 +528,7 @@ impl<'a> Scanner<'a> {
                     return;
                 }
 
-                let stored = match self.filename_store().append_slice(path) {
-                    Ok(s) => s,
-                    Err(_) => bun_core::out_of_memory(),
-                };
-                let abs_path = entry.abs_path_or_fill(|| Interned::from_static(stored));
+                let abs_path = entry.abs_path_or_fill(|| path);
                 self.add_test_file(abs_path, FoundBy::Listing);
             }
             fs::EntryKind::Dangling => {}

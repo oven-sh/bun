@@ -8,7 +8,7 @@ use core::ffi::{c_int, c_uint};
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use crate::webcore;
+use crate::webcore::{self, BlobSizeType};
 use bun_core::vec::{BorrowedBuf, BorrowedCursor, append_with};
 use bun_core::{String as BunString, Utf8WithString, ZBox, ZStr};
 use bun_event_loop::AnyTaskWithExtraContext::MiniTask;
@@ -67,13 +67,7 @@ impl<R> MaybeSysResultExt<R> for Maybe<R> {
 
 use bun_event_loop::ConcurrentTask;
 
-/// `webcore.Blob.SizeType` — logically a 52-bit unsigned integer.
-/// Rust has no native `u52`, so the *storage* width is `u64`, but **never** use
-/// `BlobSizeType::MAX` to mean the spec maximum — that yields `u64::MAX`, which
-/// wraps to `-1` under `as i64` and silently breaks bounds checks. Use
-/// [`BLOB_SIZE_MAX`] instead.
-type BlobSizeType = u64;
-/// `maxInt(u52)` == 2^52 - 1.
+/// The largest size. `BlobSizeType::MAX` is `u64::MAX`, which wraps to `-1` under `as i64` and breaks bounds checks.
 const BLOB_SIZE_MAX: u64 = (1u64 << 52) - 1;
 
 use bun_jsc::PendingAbortSignal;
@@ -582,7 +576,7 @@ fn is_below_replaced_folder(path: &[u8]) -> bool {
     let program = graph.compiled_program.as_ref();
     let root = program.and_then(|program| program.root_on_build_machine());
     let below = root.and_then(|root| root.strip_prefix(on_disk));
-    below.is_some_and(|below| below.is_empty() || below[0] == b'/') || graph.find_dir(on_disk)
+    matches!(below, Some([] | [b'/', ..])) || graph.find_dir(on_disk)
 }
 
 /// Below a file that the disk has at the path of a folder of the executable, what neither has is not there: ENOENT.
@@ -622,7 +616,7 @@ pub(crate) fn error_for_caller(
             // Some calls on Windows hand the system the path behind `\\?\`.
             let joined = paths::without_nt_prefix(shown);
             if let Some(below) = joined.strip_prefix(path.joined.as_slice())
-                && (below.is_empty() || bun_paths::is_sep(below[0]))
+                && below.first().is_none_or(|&first| bun_paths::is_sep(first))
             {
                 *shown = [path.written.as_slice(), below].concat().into_boxed_slice();
             }

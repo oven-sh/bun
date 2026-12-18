@@ -14,6 +14,7 @@ use bun_sourcemap::{self as SourceMap, InputSourceMap, LineOffsetTable, SourceMa
 // `ThreadPoolLib::Task` / `ThreadPoolLib::Batch` resolve as nested items.
 use crate::bake_types as bake;
 use bun_ast::{ImportKind, ImportRecord};
+use bun_sema::components::strongly_connected_components;
 use bun_threading::{WaitGroup, thread_pool as ThreadPoolLib};
 
 use crate::BundledAst as JSAst;
@@ -116,6 +117,8 @@ pub(crate) struct LinkerContext<'l, 'a> {
     pub(crate) inits_already_done: Option<AutoBitSet>,
     /// The part `scan_imports_and_exports` adds to each entry point file (`u32::MAX` elsewhere).
     pub(crate) entry_point_part_indices: Vec<u32>,
+    /// Async modules that import each other, directly or through others, have the same number.
+    import_cycle_of_async_file: std::sync::OnceLock<Vec<u32>>,
 }
 
 // SAFETY: workers share `&LinkerContext`. Of `bundle` they read the graph, the transpilers and the
@@ -402,6 +405,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             copied_css_stubs: Default::default(),
             inits_already_done: None,
             entry_point_part_indices: Vec::new(),
+            import_cycle_of_async_file: Default::default(),
         };
 
         if this.options.output_format == Format::Cjs {
@@ -1113,7 +1117,10 @@ impl<'l> LinkerOptions<'l> {
             ),
             module_preload: options.module_preload,
             source_maps: options.source_map,
-            css_source_maps: options.source_map_that_fits_destination(),
+            css_source_maps: match options.output.omit_css_sourcemaps {
+                true => SourceMapOption::None,
+                false => options.source_map_that_fits_destination(),
+            },
             full_source_maps: options.full_source_maps(),
             input_source_maps: options.full_source_maps() && options.output.input_sourcemaps,
             legal_comments: options.legal_comments(),
@@ -1821,6 +1828,25 @@ impl<'a> LinkerContext<'_, 'a> {
         }
 
         true
+    }
+
+    /// Whether `file`, an async module that `importer` imports, waits for `importer`.
+    pub(crate) fn waits_for_importer(&self, file: u32, importer: u32) -> bool {
+        let cycle_of_file = self.import_cycle_of_async_file.get_or_init(|| {
+            let flags = self.graph.meta.items_flags();
+            let is_async = |file: u32| {
+                (flags.get(file as usize)).is_some_and(|it| it.is_async_or_has_async_dependency)
+            };
+            let files = self.graph.ast.items_import_records().iter();
+            let async_imports = files.map(|records| {
+                let imports = records.iter().filter(|it| it.kind == ImportKind::Stmt);
+                let files = imports.map(|it| it.source_index.get());
+                files.filter(|&file| is_async(file)).collect()
+            });
+            let edges: Vec<Vec<u32>> = async_imports.collect();
+            strongly_connected_components(&edges).0
+        });
+        cycle_of_file[file as usize] == cycle_of_file[importer as usize]
     }
 
     pub(crate) fn line_limit(&self) -> js_printer::LineLimit<'_> {
@@ -3342,7 +3368,7 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
         let mut visited = bun_hash::FxHashSet::default();
         let mut pending = vec![start];
         while let Some(file) = pending.pop() {
-            if self.get_source(file).path.namespace == crate::resolve_import::DISABLED_NAMESPACE {
+            if crate::resolve_import::stands_for_disabled_file(&self.get_source(file).path) {
                 return Some(file);
             }
             let records = &self.ast.items_import_records()[file as usize];
@@ -3519,7 +3545,7 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
                             .expect("infallible: alias present")
                             .slice();
                         let imported = self.get_source(next_tracker.source_index.get()).path;
-                        if imported.namespace != crate::resolve_import::DISABLED_NAMESPACE {
+                        if !crate::resolve_import::stands_for_disabled_file(&imported) {
                             self.log.add_range_warning_fmt(
                                 Some(source),
                                 source.range_of_identifier(named_import.alias_loc),
@@ -4871,14 +4897,17 @@ impl InsideWrapperPrefix {
     }
 
     /// Behind the statements that are there already. What only starts beside an async dependency stands in its list.
+    ///
+    /// `starts_beside`: the dependency waits for this module. Behind an `await`, they would wait for each other.
     pub(crate) fn append_dependency_in_order(
         &mut self,
         call_expr: Expr,
         is_async: bool,
+        starts_beside: impl FnOnce() -> bool,
         promise_all_ref: Ref,
     ) {
         let dependencies = self.sync_dependencies_end + usize::from(self.has_async_dependency);
-        if self.stmts.len() == dependencies {
+        if self.stmts.len() == dependencies || is_async && starts_beside() {
             return if is_async || self.has_async_dependency {
                 self.append_to_awaited(call_expr, is_async, promise_all_ref)
             } else {

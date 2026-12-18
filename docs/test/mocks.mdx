@@ -416,6 +416,17 @@ This also works when the mocked module is part of an import cycle. The modules t
 
 If the factory loads another module with `import()`, `require()` or `vi.importActual()`, and that module imports the one being mocked, it gets the original instead of waiting for the mock. That copy is private to the factory. The rest of the program loads the module again and gets the mock.
 
+With [`bun test --aot`](/compiler/debugging#run-your-tests-compiled), don't load a file in the factory that itself imports the mocked module or package. Without a message, that file can read the mock instead of the original, or a test that uses it can get the original instead of the mock. The test can also fail or never finish. Get the original in the factory itself instead, with `jest.requireActual()`:
+
+```ts title="test.ts" icon="/icons/typescript.svg"
+jest.mock("./prices.cjs", () => {
+  const real = jest.requireActual("./prices.cjs");
+  return { ...real, price: () => real.price() + real.tax };
+});
+```
+
+`bun test` without `--aot` isn't affected.
+
 When one import leads to several mocked modules, Bun calls their factories one at a time, in the order the modules are imported, as Vitest does. A factory that imports another mocked module gets that mock, whose factory is called first if it hasn't been.
 
 ### Getters and Missing Exports

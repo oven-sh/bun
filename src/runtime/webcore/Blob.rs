@@ -1301,7 +1301,8 @@ impl BlobExt for Blob {
             && let Some(slice) = blob.as_class_ref::<Blob>()
             && slice.needs_to_read_file()
         {
-            slice.is_file_slice.set(true);
+            // Without a start and an end that matters it is the whole file.
+            (slice.is_file_slice).set(slice.offset.get() > 0 || slice.size.get() != MAX_SIZE);
         }
         Ok(blob)
     }
@@ -1506,7 +1507,7 @@ impl BlobExt for Blob {
                 }
             }
             // What was asked for. The file may have changed since somebody looked at it.
-            store::Data::File(_) if self.is_file_slice.get() => {}
+            store::Data::File(_) if self.is_file_slice.get() && self.size.get() != MAX_SIZE => {}
             store::Data::File(file) => {
                 if file.seekable().is_none() {
                     resolve_file_stat(file);

@@ -85,3 +85,15 @@ describe("a slice of a Bun.file() that grows after it was made", () => {
     expect([await proc.stdout.text(), stdout.toString()]).toEqual([before, before]);
   });
 });
+
+it.each([0, 3, -3, 20])("a slice from %d whose end is larger than any file", async start => {
+  using dir = tempDir("bun-file-slice", { source: "0123456789" });
+  const path = join(String(dir), "source");
+  const expected = "0123456789".slice(start);
+  for (const end of [Number.MAX_SAFE_INTEGER, Infinity, 2 ** 52 - 1, 2 ** 52 - 2, 2 ** 40]) {
+    const slice = () => Bun.file(path).slice(start, end);
+    const { byteLength } = await slice().arrayBuffer();
+    const actual = [slice().size, byteLength, await slice().text(), await slice().exists(), structuredClone(slice()).size];
+    expect([end, ...actual]).toEqual([end, expected.length, expected.length, expected, true, expected.length]);
+  }
+});

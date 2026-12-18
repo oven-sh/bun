@@ -307,8 +307,8 @@ impl Checker<'_, '_> {
             let PatParent::Param(param) = root_declaration(bound, hir[p].value) else {
                 continue;
             };
-            // A type parameter of the signature with that name is the same symbol.
-            if symbol.is_none() || u.is_referenced(symbol) {
+            // A type parameter of the signature with that name is the same symbol, so only a use as a variable counts.
+            if symbol.is_none() || u.referenced[symbol.idx()] & AS_VARIABLE != 0 {
                 continue;
             }
             let start = hir[hir[p].value].pos;

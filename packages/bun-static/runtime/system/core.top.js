@@ -1,0 +1,120 @@
+// The system library is ordinary code that is compiled with a program in parts. src/system.ts puts it together.
+//
+// A *.top.js has functions and variables that the whole library sees, among them the intrinsics of src/js.
+// Any other *.js runs when something that it provides is first used, or when another file requires it.
+//
+// "$sys.name(...)" calls a function of static_tier/natives, and "$sys.name" is its number.
+// "$prelude.name" is a member of SYSTEM in open/system.js. "$data.name" is from a *.build.ts.
+
+var $descriptors;
+/**
+ * At the start of a line, with a literal key. That is one of:
+ * - a global or a member of a built-in: "fetch", "Bun.spawn", "node:os.devNull"
+ * - a module: "node:dns", "internal/fs/binding"
+ * - what src/js gets from native code: "NodeTLS.cpp:getExtraCACertificates"
+ */
+function $provide(key, value) {
+  ($descriptors ??= new Map()).set(key, { value });
+}
+function $provideLazily(key, make) {
+  ($descriptors ??= new Map()).set(key, { make });
+}
+function $provideAccessor(key, get, set) {
+  ($descriptors ??= new Map()).set(key, { get, set });
+}
+function $descriptorOf(key) {
+  const found = $descriptors?.get(key);
+  if (!found) throw new Error(`${key} is used while its file is loading`);
+  return found.make ? ($provide(key, found.make()), $descriptors.get(key)) : found;
+}
+function $provided(key) {
+  return $descriptorOf(key).value;
+}
+var $firstEnv;
+$prelude.hooks.fallbacks = $loadFallbacks;
+$prelude.hooks.supply = $supplierOf;
+function $start() {
+  $startProcess();
+  $firstEnv = process.env;
+  if ($hasEngineOptions()) $startWithEngine();
+}
+
+/** These two start the engine, the second when its result is called. */
+function $engineNative(key) {
+  return $prelude.engine("native", key);
+}
+function $engineFunction(key) {
+  let f;
+  return function (...args) {
+    f ??= $engineNative(key);
+    return new.target ? new f(...args) : Reflect.apply(f, this, args);
+  };
+}
+/** Makes "instanceof" true for the objects of the engine's version of a class too. */
+function $standsFor(C, key) {
+  return Object.defineProperty(C, Symbol.hasInstance, {
+    value(o) {
+      if (Function.prototype[Symbol.hasInstance].call(this, o)) return true;
+      return this === C && $prelude.isHost(o) && $prelude.engine("instanceof", o, $inEngine(key));
+    },
+    configurable: true,
+  });
+}
+/** The engine's own "Bun.spawn" or "node:fs.cp". */
+function $inEngine(key) {
+  return $prelude.engine("original", key);
+}
+
+// Intrinsics
+
+function $makeError(...args) {
+  return require("support").$makeError(...args);
+}
+function $makeAbortError(message, options) {
+  return require("support").$makeAbortError(message, options);
+}
+function $makeTypeError(message) {
+  return new TypeError(message);
+}
+function $toClass(C, name, Base) {
+  const constructor = { value: C, writable: true, configurable: true };
+  C.prototype = Object.create((Base ?? Object).prototype, { constructor });
+  Object.defineProperty(C, "name", { value: name });
+  if (Base) Object.setPrototypeOf(C, Base);
+}
+function $isCallable(x) {
+  return typeof x === "function";
+}
+function $isObject(x) {
+  return typeof x === "object" ? x !== null : typeof x === "function";
+}
+function $isArray(x) {
+  return Array.isArray(x);
+}
+function $isJSArray(x) {
+  return Array.isArray(x);
+}
+function $isPromise(x) {
+  return x instanceof Promise;
+}
+function $isTypedArrayView(x) {
+  return ArrayBuffer.isView(x) && !(x instanceof DataView);
+}
+function $isUndefinedOrNull(x) {
+  return x == null;
+}
+function $isFinite(x) {
+  return isFinite(x);
+}
+function $min(a, b) {
+  return Math.min(a, b);
+}
+function $toLength(x) {
+  return Math.max(Math.trunc(x) || 0, 0);
+}
+function $arrayPush(list, x) {
+  list[list.length] = x;
+}
+function $getByIdDirect(o, key) {
+  return Object.hasOwn(o, key) ? o[key] : undefined;
+}

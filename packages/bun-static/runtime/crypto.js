@@ -1,0 +1,166 @@
+// Hashes and random numbers.
+
+// prettier-ignore
+const sizeOfDigest = name => name === "md5" ? 16 : name === "sha1" ? 20 : name === "sha224" ? 28 : name === "sha256" ? 32 : name === "sha384" ? 48 : name === "sha512" ? 64 : undefined;
+function sizeOfAnyDigest(given) {
+  const name = textOnly(given).toLowerCase();
+  return sizeOfDigest(name.startsWith("sha-") ? `sha${name.slice(4)}` : name);
+}
+const digestSize = name => sizeOfDigest(name) ?? $fold(sizeOfAnyDigest, name) ?? sizeOfAnyDigest(name);
+const hashPrototype = name => __module("node:crypto")[name].prototype;
+function newContext(size, key, mask) {
+  const context = new Uint8Array(256);
+  $c_bytes_hash(context, size, 0, context);
+  if (!key) return context;
+  const block = new Uint8Array(size > 32 ? 128 : 64);
+  const bytes = key.length > block.length ? digestOf(newContext(size), size, key) : key;
+  for (let i = 0; i < block.length; i++) block[i] = mask ^ (i < bytes.length ? bytes[i] : 0);
+  return ($c_bytes_hash(context, size, 1, block), context);
+}
+function digestOf(context, size, bytes) {
+  const out = $typed("Buffer", size & 127);
+  if (bytes) $c_bytes_hash(context, out.length, 1, bytes);
+  return ($c_bytes_hash(context, out.length, 2, out), out);
+}
+/** A static hash is no stream. These let an open program turn one into the engine's, and the second says whether it has. */
+const prepareForEngine = hash => hash;
+const hasMovedToEngine = () => false;
+const keepsInputOfHashes = () => false;
+function newHash(hash, size, key) {
+  hash.$$algorithm = size;
+  hash.$$context = newContext(size, key, 0x36);
+  hash.$$outer = key && newContext(size, key, 0x5c);
+  hash.$$finished = false;
+  return hash;
+}
+/** In a closed program, a hash that may be the engine's would expose every other hash that gets to the same call. */
+function inFront(hash, real) {
+  if (__open || __sharesHashes) return hostOnly(real);
+  return ((hash.$$algorithm = 0), (hash.$$realHash = hostOnly(real)), hash);
+}
+function contextOf(hash) {
+  if (hash.$$finished) throw withCode(new Error("Digest already called"), "ERR_CRYPTO_HASH_FINALIZED");
+  return hash.$$context ?? badReceiver();
+}
+const inEncoding = (bytes, encoding) =>
+  typeof encoding === "string" && Buffer.isEncoding(encoding) ? textOfBytes(bytes, 0, bytes.length, encoding) : bytes;
+for (const name of ["Hash", "Hmac"])
+  HOST[`node:crypto.${name}.prototype`] = {
+    update: function update(data, encoding) {
+      if ($is(this, "host")) return hostOnly(forward(update, this, data, encoding));
+      if (!__open && this.$$realHash) return (showTo(update, this.$$realHash, data, encoding), this);
+      const context = contextOf(this);
+      if (typeof data === "string" && (encoding === undefined || isUTF8(encoding)) && !keepsInputOfHashes())
+        return ($c_bytes_hash_text(context, this.$$algorithm | 0, data), this);
+      if (
+        typeof data === "string"
+          ? data.length & 1 && textOnly(encoding).toLowerCase() === "hex"
+          : !ArrayBuffer.isView(data) && !($is(data, "host") && $c_host_view_size(idOf(data) | 0, 2) >= 0)
+      )
+        refuse("hash", "update", data, encoding);
+      // A view of the engine may be too large to copy at once.
+      const size =
+        $is(data, "host") && $c_host_view_size(idOf(data) | 0, 0) >>> 0 > 2 ** 29 ? numberOnly(data.byteLength) : 0;
+      let at = 0;
+      do {
+        const part = size > PIECE && $is(data, "host") ? pieceOf(data, at, Math.min(PIECE, size - at)) : data;
+        const bytes = bytesOf(part, typeof encoding === "string" && Buffer.isEncoding(encoding) ? encoding : "utf8");
+        hasMovedToEngine(this, bytes)
+          ? forward(update, this, bytes)
+          : $c_bytes_hash(context, this.$$algorithm | 0, 1, bytes);
+      } while ((at += PIECE) < size);
+      return this;
+    },
+    digest: function digest(given) {
+      const encoding = $is(given, "object") ? `${given}` : given;
+      if ($is(this, "host") || hasMovedToEngine(this)) return forward(digest, this, encoding);
+      if (!__open && this.$$realHash) return inEncoding(bytesOf(hostOnly(showTo(digest, this.$$realHash))), encoding);
+      const [size, outer] = [this.$$algorithm | 0, this.$$outer];
+      if (outer && this.$$finished) return inEncoding($typed("Buffer", 0), encoding);
+      const inner = digestOf(contextOf(this), size);
+      this.$$finished = true;
+      return inEncoding(outer ? digestOf(outer, size, inner) : inner, encoding);
+    },
+  };
+const PIECE = 2 ** 24;
+const pieceOf = (view, at, size) =>
+  hostOnly(engine("new", Uint8Array, hostOnly(view.buffer), numberOnly(view.byteOffset) + at, size));
+const randomized = bytes => ($c_bytes_random(bytes), bytes);
+const newUUID = () => $c_sys_uuid();
+function getRandomValues(view) {
+  if ($is(view, "typed") && !(view instanceof Float32Array || view instanceof Float64Array) && view.byteLength <= 65536)
+    randomized(bytesOf(view));
+  else fallBack(crypto.getRandomValues, crypto, view);
+  return view;
+}
+addMembers("Crypto.prototype", { getRandomValues, randomUUID: () => newUUID() });
+/** spelled/keys.js sets it. */
+let secretOfKey = key => key;
+const HASH_NAMES = __data.hashes;
+provide("node:crypto", {
+  timingSafeEqual: function timingSafeEqual(a, b) {
+    if (($runtimeOnly(), !isBytes(a) || !isBytes(b) || a.length !== b.length))
+      return !!onBytes(timingSafeEqual, undefined, a, b);
+    let difference = 0;
+    for (let i = 0; i < a.length; i++) difference |= a[i] ^ b[i];
+    return !difference;
+  },
+  createHash: function createHash(name, options) {
+    const size = digestSize(name);
+    if (size === undefined || options !== undefined || (__sharesHashes && !__open))
+      return __mixed
+        ? inFront($create($fold(hashPrototype, "Hash")), forward(createHash, undefined, name, options))
+        : $unsupported("this hash");
+    return prepareForEngine(newHash($create($fold(hashPrototype, "Hash")), size), createHash, name);
+  },
+  createHmac: function createHmac(name, given, options) {
+    const [size, key] = [digestSize(name), secretOfKey(given)];
+    if (
+      size === undefined ||
+      options !== undefined ||
+      (__sharesHashes && !__open) ||
+      !(typeof key === "string" || $is(key, "typed"))
+    )
+      return inFront($create($fold(hashPrototype, "Hmac")), fallBack(createHmac, undefined, name, key, options));
+    return prepareForEngine(
+      newHash($create($fold(hashPrototype, "Hmac")), size, bytesOf(key)),
+      createHmac,
+      name,
+      bytesOf(key),
+    );
+  },
+  getHashes: () => HASH_NAMES.split(","),
+  getRandomValues: view => getRandomValues(view),
+  randomUUID: () => newUUID(),
+  randomBytes: function randomBytes(size, callback) {
+    if (typeof callback === "function" && isUpTo(size, 65536) && !engineLeads)
+      return void newTimer(() => void callback(null, randomized($typed("Buffer", size >>> 0))), -1, false);
+    if (callback !== undefined) return fallBack(randomBytes, undefined, size, callback);
+    return randomized(
+      $typed(
+        "Buffer",
+        typeof size === "number" && size >= 0 && size < 2 ** 31
+          ? size >>> 0
+          : refuse("node:crypto", "randomBytes", size),
+      ),
+    );
+  },
+  randomFillSync: function randomFillSync(view, ...range) {
+    const [from = 0, count] = range;
+    if ($is(view, "typed") && !range.length) randomized(bytesOf(view));
+    else if (
+      $is(view, "typed") &&
+      isBytes(view) &&
+      isUpTo(from, view.length) &&
+      isUpTo(count === undefined ? 0 : count, view.length - from)
+    )
+      $c_bytes_move(view, from | 0, randomized($typed("Buffer", (count ?? view.length - from) >>> 0)), 0, view.length);
+    else fallBack(randomFillSync, undefined, view, ...range);
+    return view;
+  },
+});
+HOST["node:crypto"] = {
+  get webcrypto() {
+    return crypto;
+  },
+};

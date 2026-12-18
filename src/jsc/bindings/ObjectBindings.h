@@ -6,6 +6,8 @@
 
 namespace Bun {
 
+JSC_DECLARE_HOST_FUNCTION(jsFunctionLikenessOf);
+
 /**
  * This is `JSObject::getIfPropertyExists`, except it stops when it reaches globalObject->objectPrototype().
  *

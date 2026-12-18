@@ -1,0 +1,709 @@
+// The static half of the bridge in an open program. Whatever crosses is dynamic, so a request costs inference nothing.
+
+/** The compiler fills in every built-in of the image. The engine names one by its position. */
+const BUILTINS = [];
+/** The function of a built-in that only the engine has. */
+const forwarded = function callee(...args) {
+  "use factory";
+  "use rare";
+  return new.target ? engine("construct", new.target, callee, ...args) : callInEngine(callee, this, args);
+};
+const forwardedMethod = function callee(...args) {
+  "use rare";
+  return callInEngine(callee, this, args);
+};
+// The two most frequent requests.
+function callInEngine(f, self, args) {
+  "use reserve";
+  if (!engineLeads) (handOver(), replayChanges());
+  const receiver = sendable(self);
+  for (let i = 0; i < args.length; i++) $put(args, i, sendable($at(args, i)));
+  ($c_host_text("call"), send(f), send(receiver));
+  for (const value of args) send(value);
+  return awaitEngine();
+}
+function getInEngine(handle, key) {
+  "use reserve";
+  if (readsAtOnce(handle, key)) return takeRead();
+  const word = readWord(handle, key);
+  if (word !== undefined) return word;
+  ($c_host_text("get"), $c_host_number(Tag.HOST), $c_host_number(handle.$$id));
+  typeof key === "string" ? ($c_host_number(Tag.STRING), $c_host_text(key)) : send(key);
+  return awaitEngine();
+}
+function newHandle(id, isFunction) {
+  "use reserve";
+  const handle = !isFunction
+    ? $c_dyn_exotic($create(null), 1)
+    : $c_dyn_exotic(function (...args) {
+        "use factory";
+        "use rare";
+        const callee = handles[id];
+        if (new.target) return engine("construct", new.target, callee, ...args);
+        const given = n => (n < args.length ? $at(args, n) : undefined);
+        const result = accessAtOnce(callee, this, given(0), given(1), given(2));
+        if (result === result) return result < Infinity ? result : undefined;
+        const [kind, f] = [walkerOf(callee, this), given(0)];
+        if (kind && $is(this, "host") && typeof f === "function" && !$is(f, "host"))
+          return walkHost(kind, this, f, args.length > 1, given(1));
+        return callInEngine(callee, this, args);
+      }, 1);
+  return ((handle.$$id = id), handle);
+}
+const idOf = handle => handle.$$id;
+const builtinAt = position => BUILTINS[position];
+/** A handle that has the private fields of its object, or what waits for that, has to live as long as that does. */
+const isPinned = handle => !!(handle.$$isPinned || handle.$$followers?.length);
+function preparePrivate(o, isPresent, isBrand) {
+  if ($is(o, "host")) o.$$isPinned = true;
+  if (isPresent)
+    throwAbout(
+      (isBrand
+        ? "Cannot install same private methods on object more than once"
+        : "Cannot redefine existing private field") + QUOTES_CALLER,
+    );
+}
+/** A static promise in place of one of the engine, so that waiting for that exposes nothing. */
+const ownPromise = x => ($is(x, "host") && $c_host_is_promise(x.$$id | 0) ? followerOf(x) : x);
+function followerOf(handle) {
+  "use shared";
+  const follower = newPromise();
+  if ($c_host_read_result(handle.$$id | 0)) return (fulfill(follower, takeRead()), follower);
+  $push(listOnly((handle.$$followers ??= $any([]))), follower);
+  return (engine("watch", handle), follower);
+}
+const noteTables = () => $c_weak_note_tables(exposed.$$values, exposedIds.$$keys, handles);
+const usedPages = () => $c_dyn_used_pages();
+function collectsMuch() {
+  const before = $c_dyn_used_pages();
+  return ($c_collect_all(), 8 * $c_dyn_used_pages() < 7 * before);
+}
+function holdOwned() {
+  "use shared";
+  "use rare";
+  const pairs = [];
+  for (const [id, o] of exposed) ($push(pairs, id), $push(pairs, o));
+  (noteTables(), $c_dyn_hold_owned(pairs));
+}
+/** For `mirror` in engine.js. */
+function traceTables() {
+  "use shared";
+  const [held, ids] = [[], []];
+  for (const [id, o] of exposed) ($push(ids, id), $push(held, o));
+  for (let id = 0; id < handles.length; id++) if (handles[id] !== undefined) ($push(ids, id), $push(held, handles[id]));
+  for (const o of exposedIds.keys()) $push(held, o);
+  const words = (noteTables(), $c_dyn_trace(held));
+  const out = new Int32Array(2 + ids.length + words.length);
+  [out[0], out[1]] = [exposed.size, handleCount];
+  for (let n = 0; n < ids.length; n++) out[2 + n] = numberOnly(ids[n]);
+  for (let n = 0; n < words.length; n++) out[2 + ids.length + n] = numberOnly(words[n]);
+  return out;
+}
+
+const kindOfBuffer = o => "buffer";
+function sendObject(o) {
+  "use reserve";
+  exposesObjects = true;
+  let id = exposedIds.get(o);
+  if (id === undefined) (exposedIds.set(o, (id = newId())), exposed.set(id, o));
+  const isDecorated = mayBeDecorated(o) && isCopiedKind(o) && (hasDecorated = o.$$wasDecorated = true);
+  if (isDecorated) ($c_host_number(Tag.STATIC), $c_host_number(id), $c_host_text("decorated"));
+  $c_host_number(Tag.STATIC);
+  $c_host_number(id);
+  const prototype = $prototypeOf(o);
+  if ($is(o, "typed")) sendView(o, prototype === Buffer.prototype && o.$$size === 1 ? "Buffer" : o.$$kindOfArray);
+  else if (isProxy(o) && !$hasOwn(o, "$$primitive")) sendProxy(o);
+  else if ($is(o, "array"))
+    ($c_host_text(prototype === Array.prototype ? "usual array" : "array"), $c_host_number(o.length));
+  else if ($hasOwn(o, "$$twinAt")) sendCopy("twin", o.$$twinIn, o.$$twinAt);
+  else if (typeof o === "function") $c_host_text($c_dyn_is_constructor(o) ? "function" : "method");
+  else if (prototype === Object.prototype) $c_host_text("usual object");
+  else if ($hasOwn(o, "$$view")) sendView(o.$$view, "DataView");
+  else if ($hasOwn(o, "$$detached")) sendCopy("detached");
+  else if ($hasOwn(o, "$$bytes")) ($c_host_text(kindOfBuffer(o)), $c_host_bytes(o.$$bytes));
+  else if ($hasOwn(o, "$$pattern")) sendPattern(o.$$pattern, o.$$lastIndex);
+  else if ($hasOwn(o, "$$primitive")) ($c_host_text("primitive"), send(o.$$primitive), $c_host_number(Tag.END));
+  else if ($hasOwn(o, "$$time")) sendCopy("date", o.$$time);
+  else if ($hasOwn(o, "$$isCopied") && o.$$send) o.$$send();
+  else if ($hasOwn(o, "$$handled")) sendCopy("promise");
+  else $c_host_text(isRealError(o) ? "error" : "object");
+  // A copy must not have its prototype of the main realm again, not even until it has asked.
+  if (!isDecorated) return;
+  send($is(prototype, "host") ? prototype : prototype && undefined);
+  (sendPrimitive(!!($state(o) & CLOSED)), $c_host_number(Tag.END));
+}
+/** Once it has had some, the engine may have to remove them. */
+const mayBeDecorated = o =>
+  $is(o, "list") ||
+  typeof o === "function" ||
+  !$c_dyn_is_bare(o) ||
+  !isBuiltin($prototypeOf(o) ?? o) ||
+  (hasDecorated && $hasOwn(o, "$$wasDecorated"));
+let hasDecorated = false;
+function sendPattern({ source, flags }, lastIndex) {
+  "use reserve";
+  ($c_host_text("pattern"), sendPrimitive(source), sendPrimitive(flags));
+  // That could lead back here.
+  const isNested = $is(lastIndex, "object") && (isProxy(lastIndex) || $hasOwn(lastIndex, "$$pattern"));
+  (send(isNested ? 0 : lastIndex), $c_host_number(Tag.END));
+}
+/** Not the elements, which its class makes. */
+const decorationsOf = o => ($is(o, "typed") || $hasOwn(o, "$$primitive") ? $c_dyn_added_keys(o) : $c_dyn_keys(o, 7));
+function listDecorations(o) {
+  "use reserve";
+  "use shared";
+  const items = [sendable($prototypeOf(o))];
+  for (const name of listOnly(decorationsOf(o))) {
+    const key = keyOnly(name);
+    const flags = $c_dyn_flags(o, key);
+    ($push(items, key), $push(items, flags));
+    if (flags < ACCESSOR) $push(items, sendable(o[key]));
+    else ($push(items, $c_dyn_own(o, key)[0]), $push(items, $c_dyn_own(o, key)[1]));
+  }
+  $c_host_text("list");
+  for (const item of items) send(item);
+  return awaitEngine();
+}
+/** How many are inside the outermost one. */
+let sentProxies = 0;
+function sendProxy(o) {
+  "use reserve";
+  "use shared";
+  "use rare";
+  const before = sentProxies;
+  if (before > 4096) return sendCopy("too deep");
+  sentProxies = (before + 1) | 0;
+  const handler = o.$$handler;
+  ($c_host_text(handler ? "proxy" : "revoked"), send(o.$$target), send(handler), $c_host_number(Tag.END));
+  if (!before) sentProxies = 0;
+}
+function revokeProxy(proxy) {
+  "use shared";
+  proxy.$$handler = null;
+  if (exposesObjects && exposedIds.has(proxy)) engine("list", proxy);
+}
+/** The engine makes its own object from the slots of such a one, and has to ask for the rest. */
+const isCopiedKind = o =>
+  $is(o, "typed") ||
+  (typeof o === "object" &&
+    !$is(o, "list") &&
+    $prototypeOf(o) !== Object.prototype &&
+    $c_dyn_has_slots(o) &&
+    ($hasOwn(o, "$$handled") ||
+      $hasOwn(o, "$$bytes") ||
+      $hasOwn(o, "$$time") ||
+      $hasOwn(o, "$$pattern") ||
+      $hasOwn(o, "$$view") ||
+      $hasOwn(o, "$$primitive") ||
+      ($hasOwn(o, "$$isCopied") && !$hasOwn(o, "$$number") && !$hasOwn(o, "$$file") && !!o.$$send)));
+/** After a timeout or an overflow in the middle of one, the engine may have another prototype than static code. */
+let unfinishedReparentings = 0;
+/** A context of node:vm may have the engine's object already, so that is cut off from the main realm first, and joined to it last. */
+function reparentWithEngine(o, proto) {
+  "use shared";
+  "use rare";
+  const isExposed = exposedIds.has(o);
+  const crossesAsCopy = isExposed && isCopiedKind(o);
+  const isCopied = crossesAsCopy || (isExposed && mayHaveOldCopy(o));
+  if (!isCopied && !$hasOwn(o, "$$real")) {
+    if (isExposed) engine("reparented");
+    return void (isRemote(o) || $c_dyn_set_prototype(o, proto));
+  }
+  const mayCutOff = $prototypeOf(o) !== null && !leadsToBuiltin(proto);
+  unfinishedReparentings = (unfinishedReparentings + 1) | 0;
+  let hasCopy = false;
+  try {
+    if (mayCutOff) hasCopy = tellPrototype(o, proto, isCopied, crossesAsCopy);
+  } catch (error) {
+    // Only the copy may have changed, so it has to ask when it next crosses.
+    if (isCopied) hasDecorated = o.$$wasDecorated = true;
+    throw error;
+  }
+  // Either request makes the wrappers forget their prototypes.
+  if (isExposed && !(mayCutOff && isCopied)) engine("reparented");
+  if (!isRemote(o)) $c_dyn_set_prototype(o, proto);
+  if (!mayCutOff) {
+    const staysCopied = crossesAsCopy && proto !== Object.prototype && !$hasOwn(o, "$$isCopied");
+    tellPrototype(o, proto, isCopied, staysCopied || (isCopied && isCopiedKind(o)));
+  } else if (hasCopy && !crossesAsCopy && isCopiedKind(o)) tellPrototype(o, proto, true, true);
+  unfinishedReparentings = (unfinishedReparentings - 1) | 0;
+}
+/** One that would cross as a wrapper now may have crossed with another prototype. */
+const mayHaveOldCopy = o =>
+  $hasOwn(o, "$$isCopied") ||
+  (typeof o === "object" && !$is(o, "list") && $c_dyn_has_slots(o) && $prototypeOf(o) === Object.prototype);
+/** Crossing renews the properties of a copy, but must not make a wrapper in its place. Returns whether there is a copy. */
+function tellPrototype(o, proto, isCopied, crosses) {
+  "use shared";
+  "use rare";
+  if ($hasOwn(o, "$$real") && o.$$real && !leadsToBuiltin(proto)) engine("reparented", o.$$real, proto);
+  return isCopied && !!engine("reparented", crosses ? o : exposedIds.get(o), proto);
+}
+function renew(o, kind, state) {
+  "use shared";
+  if (kind === "date") o.$$time = numberOnly(state);
+  else if (kind === "pattern" && $prototypeOf(o) !== RegExp.prototype)
+    defineOwn(o, "lastIndex", { __proto__: null, value: state });
+  else if (kind !== "query") o[kind === "url" ? "href" : "lastIndex"] = state;
+  else {
+    for (const name of [...o.keys()]) o.delete(name);
+    for (const [name, value] of new o.constructor(state)) o.append(name, value);
+  }
+}
+const keysToSend = o =>
+  isOrdinaryData(o) && !isBuiltin(o) && (!$is(o, "list") ? ownKeys(o) : $isRegular(o) && $c_dyn_added_keys(o));
+const flagsToSend = (o, key) => $c_dyn_flags(o, key);
+const onlyWrapped = () => o => ($is(o, "object") && !$is(o, "typed") && !isExotic(o) ? o : undefined);
+const isRealError = o => $hasOwn(o, "$$error");
+const flavorOf = f => $max(FUNCTION_PROTOTYPES.indexOf($prototypeOf(f)), 0);
+function contentsOf(o) {
+  "use shared";
+  if (!isMap(o) && !isSet(o)) return weakTargetOf(o) || (isCursor(o) && restOf(o));
+  const items = [];
+  if (isMap(o)) $call(Map.prototype.forEach, o, (value, key) => void $push(items, [key, value]));
+  else $call(Set.prototype.forEach, o, value => void $push(items, value));
+  return items;
+}
+function sendView(view, name) {
+  "use reserve";
+  // It cannot have a buffer, and nothing may throw in the middle of a message.
+  if (!view.$$buffer && view.length * view.$$size > MAX_BYTES) return sendCopy("too large");
+  const buffer = bufferOf(view);
+  $c_host_text("view");
+  sendPrimitive(name);
+  send(buffer);
+  (sendPrimitive($c_bytes_offset(view, buffer.$$bytes)), sendPrimitive(view.length), $c_host_number(Tag.END));
+}
+/** The engine's object, for whatever the static one in front of it does not do. The engine sees only that one. */
+function realOf(o) {
+  "use shared";
+  if ($is(o, "host")) return o;
+  if (!$is(o, "object") || !$hasOwn(o, "$$makeReal")) return badReceiver();
+  return o.$$real ?? linkReal(o, o.$$makeReal());
+}
+function linkReal(o, real) {
+  "use shared";
+  if (!$is(real, "host")) return o.$$real;
+  real.$$owner = o;
+  return (o.$$real = real);
+}
+const ownerOf = handle => ($hasOwn(handle, "$$owner") ? handle.$$owner : handle);
+const sendable = x => ($is(x, "object") && !$is(x, "host") && $hasOwn(x, "$$makeReal") ? realUnlessBare(x) : x);
+/** For an exception, whose request still needs a reply. */
+function sendableOrAsItIs(x) {
+  "use reserve";
+  "use shared";
+  try {
+    return sendable(x);
+  } catch {
+    return x;
+  }
+}
+/** The real one would bring its prototype of the main realm, where the program has taken that away. */
+function realUnlessBare(o) {
+  "use shared";
+  return isProxy(o) || leadsToBuiltin($prototypeOf(o)) ? realOf(o) : o;
+}
+/** A script may have put another bare object in between. */
+function leadsToBuiltin(prototype) {
+  "use shared";
+  for (let o = prototype; o && !$is(o, "host") && !isProxy(o); o = $prototypeOf(o)) if (isBuiltin(o)) return true;
+  return false;
+}
+function send(x) {
+  "use reserve";
+  if ($is(x, "host")) ($c_host_number(Tag.HOST), $c_host_number(x.$$id));
+  else if (!$is(x, "object")) typeof x === "symbol" ? sendSymbol(x) : sendPrimitive(x);
+  else if (isBuiltin(x)) ($c_host_number(Tag.BUILTIN), $c_host_number(x.$$position), $c_host_text(x.$$path));
+  else sendObject(x);
+}
+function askAbout(what, ...values) {
+  "use shared";
+  try {
+    return textOnly(engine("answer", what, ...values));
+  } catch (reply) {
+    if (typeof reply !== "string") throw reply;
+    throwAnswer(reply);
+  }
+}
+const show = send;
+const inspect = () => {};
+const showTo = (f, self, ...args) => engine("read", f, self, ...args);
+function engine(operation, ...values) {
+  "use reserve";
+  if (!engineLeads) (handOver(), replayChanges());
+  for (const value of values) sendable(value);
+  $c_host_text(operation);
+  for (const value of values) send(sendable(value));
+  return awaitEngine();
+}
+/** The first object from `start` upward that has the key or that the engine answers for. */
+function holderOf(start, key) {
+  "use shared";
+  let o = start;
+  while (o && isOurs(o) && $c_dyn_flags(o, key) < 0) o = $prototypeOf(o);
+  return o;
+}
+const isOurs = o => !!o && !isExotic(o) && (!isBuiltin(o) || o === Generator.prototype);
+const inherit = prototype => (sendable(prototype), (replyName = "inherit"), prototype);
+/** Not `tail`, where the lists of all requests could meet a dynamic one. */
+function argumentsAmong(values) {
+  "use shared";
+  const out = [];
+  for (let n = 2; n < values.length; n++) $push(out, $at(values, n));
+  return out;
+}
+const callForEngine = (f, self, values) =>
+  values.length === 3 ? $call(f, self, values[2]) : $call(f, self, ...argumentsAmong(values));
+function serveObject(request, o, values) {
+  "use shared";
+  const [, name, value] = values;
+  if (request === Op.TRACE) return o ? holdOwned() : traceTables();
+
+  if (!$is(o, "object")) return cannot("this request of the engine");
+  if (o.$$handler === LONG_WRAPPER) return serveObject(request, withCharacters(o.$$target, "0"), values);
+  switch (request) {
+    case Op.CALL:
+      return callForEngine(o, name, values);
+    case Op.NEW:
+      return construct(o, argumentsAmong(values), name);
+    case Op.SETTLED:
+      if (!$is(o, "host")) return void o.$$onSettled?.(!!name, value);
+      return settleNow($shift(listOnly(o.$$followers)), !!name, value);
+    case Op.RENEW:
+      return (values.length < 4 || sameValueZero(o.$$time, values[3])) && (renew(o, name, value), true);
+    case Op.ANCHOR:
+      return void (o.$$anchor = name);
+    case Op.LEND:
+      return lendGlobal(o, textOnly(name));
+    case Op.JSON:
+      return __mentions.sendsJSON && JSON.stringify(o);
+    case Op.FRAMES:
+      return lacksStack(o) ? framesOf(o, 0) : "";
+    case Op.COPY:
+      return copyExposed(o);
+    case Op.KIND:
+      return kindOf(o);
+    case Op.CONTENTS:
+      return contentsOf(o);
+    case Op.DETACH:
+      return detach(o);
+    case Op.SOURCE:
+      return Function.prototype.toString.call(o);
+    case Op.FREEZE:
+      return $c_dyn_close(o, numberOnly(name) & 7);
+    case Op.METHOD: {
+      const { prototype } =
+        o instanceof Map
+          ? Map
+          : o instanceof Set
+            ? Set
+            : o instanceof WeakMap
+              ? WeakMap
+              : o instanceof WeakSet
+                ? WeakSet
+                : Object;
+      if (prototype === Object.prototype) return name === "size" ? badReceiver() : o[name](value, values[3], values[4]);
+      return name === "size" ? $c_dyn_get_for(prototype, name, o) : $call(prototype[name], o, value, values[3]);
+    }
+    case Op.PROTOTYPE:
+      return values.length > 1 ? !changePrototype(o, name) : $prototypeOf(o);
+    case Op.IS_CLOSED:
+      return !isExtensible(o);
+    case Op.KEYS:
+      return listInEngine(listOnly(name ? $c_dyn_added_keys(o) : ownKeys(o)));
+    case Op.DECORATIONS:
+      return listDecorations(o);
+  }
+  const d = $create(null);
+  for (let n = 2; n < values.length; n += 2) d[values[n]] = values[n + 1];
+  return !defineOwn(o, propertyKey(keyOnly(name)), d);
+}
+/** These are frequent and have at most four values, so they take no list. */
+// prettier-ignore
+const isAboutKey = request => request >= Op.FLAGS &&
+  (request <= Op.SET || request === Op.LOOKUP || request === Op.STORE || request === Op.OWN || request === Op.DELETE || request === Op.ACCESSOR);
+function replyAboutKey(request, count) {
+  "use reserve";
+  "use shared";
+  const o = receive();
+  const name = receive();
+  const value = count > 2 ? receive() : undefined;
+  const last = count > 3 ? receive() : undefined;
+  (sweepTables(), $c_host_end_message());
+  let result;
+  try {
+    result = sendable(serveKey(request, count, o, name, value, last));
+    $c_host_text(replyName);
+    replyName = "return";
+  } catch (error) {
+    result = sendableOrAsItIs(error);
+    $c_host_text("throw");
+  }
+  send(result);
+}
+function serveKey(request, count, given, name, value, last) {
+  "use shared";
+  const o = $is(given, "object") && given.$$handler === LONG_WRAPPER ? withCharacters(given.$$target, "0") : given;
+  if (!$is(o, "object")) return cannot("this request of the engine");
+  const key = keyOnly(name);
+  switch (request) {
+    case Op.FLAGS: {
+      const flags = $c_dyn_flags(o, key);
+      if (flags < 0 && hasLastIndex(o, key)) return UNLISTED | PERMANENT | (hasFixedIndex(o) ? READ_ONLY : 0);
+      return flags >= ACCESSOR && !$c_dyn_own(o, key)[1] ? flags | READ_ONLY : flags;
+    }
+    case Op.LOOKUP: {
+      if (key === "stack") ownStack(o);
+      // The engine's Object.prototype.toString has no other way to tell.
+      if (key === Symbol.toStringTag && $is(o, "list") && !$is(o, "array") && !(key in o)) return "Arguments";
+      const holder = holderOf(o, key);
+      return isOurs(holder) ? $c_dyn_get_for(holder, key, value) : inherit(holder);
+    }
+    case Op.STORE: {
+      const holder = holderOf(o, key);
+      const isPlain = o === value && (!holder || (isBuiltin(holder) && !isRemote(holder) && !(key in holder)));
+      if (!isPlain && !isOurs(holder)) return inherit(holder);
+      if ($state(o) || o !== value || (!isPlain && $c_dyn_flags(holder, key) & (READ_ONLY | ACCESSOR | PERMANENT)))
+        return !setProperty(o, key, last, value);
+      return ((o[key] = last), true);
+    }
+    case Op.OWN: {
+      if (!isOurs(o) || key === "lastIndex") return inherit(false);
+      const flags = $c_dyn_flags(o, key);
+      const stores = count > 2;
+      if (flags >= ACCESSOR) return inherit($c_dyn_own(o, key)[+stores] ?? false);
+      if (flags < 0 && (!stores || $prototypeOf(o))) return inherit(null);
+      return stores ? !setProperty(o, key, value, o) : o[key];
+    }
+    case Op.GET:
+      return o[key];
+    case Op.SET:
+      return void (o[key] = value);
+    case Op.ACCESSOR:
+      return $c_dyn_own(o, key)[+!!value];
+    case Op.DELETE:
+      return $c_dyn_remove(o, key);
+  }
+}
+
+// Changes to built-ins
+
+/** Those that the engine has not been told of. It need not start for them. */
+const changes = [];
+function replayChanges() {
+  "use shared";
+  if (!changes.length) return;
+  const pending = tail(changes, 0);
+  ($truncate(changes, 0), (changesByName = undefined), (voidChanges = 0));
+  for (const change of pending) if (change.length) engine(...change);
+}
+let changesByName;
+let voidChanges = 0;
+function tellEngine(...change) {
+  engineLeads ? engine(...change) : keepChange($any(change));
+}
+function keepChange(change) {
+  "use single";
+  "use rare";
+  $c_dyn_changes_builtin();
+  // The engine may never start, so a member or a variable that is set again and again has only its first change and its last.
+  const [kind, o, key, d] = [change[0], change[1], change[2], change[3]];
+  const isSame = other => other[0] === kind && other[1] === o && (kind === "environment" || other[2] === key);
+  const name = kind === "environment" ? o : key;
+  const named = ((changesByName ??= Object.create(null))[typeof name === "symbol" ? name : textOnly(name)] ??= []);
+  let last = named.length - 1;
+  while (last > 0 && !isSame(named[last])) last--;
+  let first = 0;
+  while (first < last && !isSame(named[first])) first++;
+  if (first < last && (kind !== "change" || !d || $hasOwn(d, "value"))) {
+    const before = kind === "change" && named[last][3];
+    for (const part of before && d ? ["enumerable", "configurable", "writable"] : [])
+      if ($hasOwn(before, part) && !$hasOwn(d, part)) d[part] = before[part];
+    ((named[last].length = 0), (named[last] = change), voidChanges++);
+  } else $push(listOnly(named), change);
+  $push(changes, change);
+  if (2 * voidChanges < changes.length + 16) return;
+  let count = (voidChanges = 0);
+  for (let i = 0; i < changes.length; i++) if (changes[i].length) changes[count++] = changes[i];
+  $truncate(changes, count);
+}
+/** Called by the compiler, for what the program did to a host API during the build. */
+const changedEarly = (...change) => changes.push(change);
+const hasOwnExit = () => changes.some(change => change[1] === process && change[2] === "reallyExit");
+const keepImport = (o, key) => {};
+/** Whether compiled code takes that member of a built-in for a constant. */
+const isLocked = (o, key) => $is(o, "object") && isBuiltin(o) && textOnly(o.$$folded).includes(`\n${String(key)}\n`);
+/** Those above the stand-ins for the engine's kinds of streams. */
+const TWIN_STAND_INS = __twinStandIns;
+const changeMirrored = (o, key, d) => false;
+const refuseIfSealed = (o, key, d) => {};
+const isSealedHolder = o => false;
+const sealRejected = promise => {};
+const isOnlySealed = o => false;
+const textOfAllFunctions = () => "";
+function changeBuiltin(o, key, d, old) {
+  "use shared";
+  $c_dyn_changes_builtin();
+  if (isSealedHolder(o)) refuseIfSealed(o, key, d);
+  if (isOnlySealed(o) || changeMirrored(o, key, d)) return;
+  const standIn = !isBuiltin(o) && TWIN_STAND_INS[textOnly(o.$$twinAt)];
+  if (standIn && d && $hasOwn(d, "value")) $c_dyn_put(standIn, key, d.value, 0);
+  if (!isBuiltin(o)) return tellEngine("change", o, key, d && fromDescriptor(d), old);
+  if (isLocked(o, key)) throwLocked();
+  refuseIfSealed(o, key, d);
+  if (o.$$path === '["globalThis"]' && typeof key === "string" && noteGlobal(o, key, d)) return;
+  keepImport(o, key);
+  noteChange(o, key);
+  tellEngine("change", o, key, d && fromDescriptor(d), old);
+}
+/** How often the program has set each of its global variables. The engine comes to ask for a busy one, and is told no more. */
+const globalStores = Object.create(null);
+const BUSY_STORES = 16;
+const isBusyGlobal = (o, key) => isWatched(o) && globalStores[key] === BUSY_STORES && o.$$path === '["globalThis"]';
+function noteGlobal(o, key, d) {
+  const isStore = !!d && $c_dyn_flags(o, key) === 0 && $hasOwn(d, "value") && $c_dyn_keys(d, WITH_NAMES).length === 1;
+  const count = numberOnly(globalStores[key] ?? 0);
+  if (isStore && count === BUSY_STORES) return true;
+  if (count === BUSY_STORES) tellEngine("change", o, key, plainly($c_dyn_own(o, key)), undefined);
+  globalStores[key] = isStore && !GLOBAL_NAMES.includes(` ${key} `) ? count + 1 : 0;
+  return globalStores[key] === BUSY_STORES && (tellEngine("followGlobal", o, key), true);
+}
+/** The global variables that evaluated code may set. Only the engine has them. */
+const lentGlobals = Object.create(null);
+const isLent = (o, key) => isBuiltin(o) && key in lentGlobals && o.$$path === '["globalThis"]';
+function lendGlobal(global, name) {
+  const isConstant = textOnly(global.$$folded).includes(`\n${name}\n`) || GLOBAL_NAMES.includes(` ${name} `);
+  if (!isConstant && !isBusyGlobal(global, name) && $c_dyn_remove(global, name)) lentGlobals[name] = true;
+}
+const GLOBAL_NAMES = ` ${__globalNames} `;
+let globalNames;
+const isNamedGlobal = key => (globalNames ??= new Set(GLOBAL_NAMES.split(" "))).has(key);
+const mayBeRemote = (o, key) =>
+  o.$$path !== '["globalThis"]' ||
+  (typeof key === "string" ? isNamedGlobal(key) || (engineLeads && !$c_host_lacks_global(key)) : engineLeads);
+function readGlobal(name) {
+  "use shared";
+  return name in globalThis ? globalThis[name] : throwReferenceError(`${name} is not defined`);
+}
+function sharedArguments(list) {
+  if (__mentions.parseArgs) tellEngine("set", process, "argv", list);
+  return list;
+}
+const ENVIRONMENT_HANDLER = {
+  __proto__: null,
+  set(variables, name, value, receiver = environment) {
+    if (receiver !== environment && !isProxy(receiver)) return Reflect.set(variables, name, value, receiver);
+    return (tellEngine("environment", `${name}`, (variables[name] = `${value}`)), true);
+  },
+  defineProperty: (variables, name, d) =>
+    d.writable && d.enumerable && d.configurable
+      ? ENVIRONMENT_HANDLER.set(variables, name, d.value)
+      : inEngine("defineProperty", engine("get", process, "env"), name, d),
+  deleteProperty: (variables, name) =>
+    typeof name === "symbol" || (tellEngine("environment", name, undefined), delete variables[name]),
+};
+const watchedEnvironment = variables => (
+  $c_dyn_set_prototype(variables, Object.prototype),
+  newProxy(variables, ENVIRONMENT_HANDLER)
+);
+
+/** Where the engine may change the variables at any time, static code has none of its own. */
+function shareEnvironment() {
+  const [ours, theirs] = [readEnvironment(), engine("sharedEnvironment")];
+  // Code in parts remembers where the variables were.
+  $c_forget_everything();
+  ours.$$target = theirs;
+  ours.$$handler = { set: (variables, name, value) => ((variables[name] = value), true) };
+}
+addMembers("node:worker_threads", {
+  get SHARE_ENV() {
+    return ($runtimeOnly(), shareEnvironment(), Symbol.for("nodejs.worker_threads.SHARE_ENV"));
+  },
+});
+HOST["process.loadEnvFile"] = function loadEnvFile(path) {
+  ($runtimeOnly(), forward(loadEnvFile, process, path));
+  Object.assign(readEnvironment().$$target, engine("get", process, "env"));
+};
+
+// Modules, code from strings and asynchronous context
+
+let meta;
+const importMeta = () => (meta ??= engine("meta"));
+function importModule(name, options) {
+  // The engine's classes come back as these once it has seen them.
+  if (twins.length && textOnly(name).endsWith("stream")) engine("list", ...twins);
+  return engine("import", name, options);
+}
+let namedModules;
+/** For a `require` that has been passed on. */
+const modulesByName = () =>
+  (namedModules ??= Object.setPrototypeOf(
+    Object.fromEntries(__namedModules().map(name => [name, __module(name)])),
+    null,
+  ));
+const spelledModule = name => $fold(modulesByName)[textOnly(name)];
+__native(__module, name => {
+  "use generic";
+  return $fold(builtinModule, name) ?? spelledModule(name) ?? engine("load", name);
+});
+for (const key of ["resolve", "cache", "main", "extensions"])
+  __native(Object.getOwnPropertyDescriptor(__module, key).get, () => engine("require")[key]);
+/** runtime/evaluator replaces these three. */
+const namesInText = (text, scan) => scan(text);
+const evaluateText = (text, scope, self, isStrict, inEngine) => inEngine();
+const functionOfText = parts => engine("new", Function, ...parts);
+globalThis.__evalIn = (scope, self, context) => (
+  $runtimeOnly(),
+  hideOuter(scope, textOnly(context?.outer)),
+  code =>
+    evaluateText(code, scope, self, !context?.isSloppy, () =>
+      engine(
+        "evaluate",
+        scope,
+        self,
+        code,
+        !!context?.isSloppy,
+        !!context?.declares,
+        textOnly(context?.outer),
+        textOnly(context?.lexical),
+      ),
+    )
+);
+globalThis.__evalIn.namesIn = (text, scan) => ($runtimeOnly(), namesInText(textOnly(text), scan));
+/** What earlier text has declared comes before the variables of the functions around. */
+function hideOuter(scope, outer) {
+  if (!outer || !scope.__hides) return;
+  const declared = Object.getPrototypeOf(scope);
+  for (const name of outer.split(",")) if (name in declared) delete scope[name];
+}
+/** Where node:vm may set a time limit, each function, turn of a loop and handler starts with this. */
+function stopIfAsked() {
+  "use shared";
+  if ($c_host_is_stopping()) throw "Script execution was terminated";
+}
+/** Old code finds the global object this way. */
+const returnsGlobal = () => globalThis;
+__native(Function, function (...parts) {
+  "use factory";
+  return __mentions.returnThis && parts.length === 1 && parts[0] === "return this"
+    ? returnsGlobal
+    : functionOfText(parts);
+});
+/** In Bun, a `for await` over a generator or a synchronous iterable goes on in the context that ended the step. */
+function noteContext(promise) {
+  if (__mentions.entersContext) promise.$$settledIn = currentContext();
+}
+const stepsDirectly = source =>
+  source instanceof AsyncGenerator
+    ? !$hasOwn(source, Symbol.asyncIterator)
+    : !isExotic(toObject(source)) && !(Symbol.asyncIterator in toObject(source));
+function adoptContext(isDirect, promise) {
+  if (isDirect && $is(promise, "object") && $hasOwn(promise, "$$settledIn")) enterContext(promise.$$settledIn);
+}
+function inCurrentContext(job) {
+  const id = __mentions.context && engineLeads ? $c_host_context() : 0;
+  if (!id) return job;
+  const context = handleFor(id, false);
+  return () => void ($c_host_enter(context.$$id | 0), job());
+}

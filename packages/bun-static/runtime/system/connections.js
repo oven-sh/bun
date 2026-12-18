@@ -1,0 +1,524 @@
+// A connection of a server of node:http. It follows HttpContext.h of bun-uws and JSNodeHTTPServerSocket.cpp, over their parser.
+// Until an upgrade, it stands between the channel and the handle of node:net.
+
+const { copyLast } = require("./channels");
+const { NodeHTTPResponse, guarded } = require("./responses");
+
+const [EBADF, EPIPE, ECONNRESET] = [-9, -32, -104];
+/** Why it does not read. */
+const [FOR_BODY, FOR_FLOOD, FOR_SOCKET] = [1, 2, 4];
+/** The events of static_http_parser.rs. */
+const [HEAD, BODY, END, DONE] = [0, 1, 2, 3];
+const ASKS_FOR_UPGRADE = 6;
+const [MAX_CORKED, MAX_JOINED, PARSE_ERROR_TIMEOUT] = [128 * 1024, 2 ** 20, 10e3];
+const latin1 = text => Buffer.from(text, "latin1");
+
+const connections = new Set();
+$prelude.hooks.uncork = () => connections.forEach(connection => connection.uncork());
+
+const [LINGER_TIME, LINGER_BYTES] = [10e3, 8 * 2 ** 20];
+/** As us_socket_close_lingering. A close with unread input is a reset, which drops what the peer has yet to read. */
+function linger(channel) {
+  let size = 0;
+  const close = () => (clearTimeout(timer), channel.close());
+  const timer = setTimeout(close, LINGER_TIME).unref();
+  const onData = bytes => channel.pause((size += bytes.length) > LINGER_BYTES);
+  channel.owner = { onData, onEnd: close, onClose: close };
+  (channel.end(), channel.pause(false));
+}
+
+class NodeHTTPServerSocket {
+  #server;
+  #handle;
+  #channel;
+  #parser;
+  #duplex = null;
+  #onclose;
+  #closeError = 0;
+  /** Its responses, until the module has heard of the close. */
+  #closing;
+  #isHeld = false;
+
+  #pauses = 0;
+  /** The response whose request is getting its body. */
+  #reader;
+  #isParsing = false;
+  #isStopped = false;
+  #isDetached = false;
+  #isTunnel = false;
+  #passesReads = false;
+  #hasPartialHead = false;
+  #hasPartialBody = false;
+  #bodyEndsWithInput = false;
+  #parseError = 0;
+  #timer;
+  /** When the request began, or 0 between two. */
+  #since = $prelude.clock(1);
+  #hasHead = false;
+  #hasTimedOut = false;
+  #notifiesAfterRead = false;
+  #detachesAfterRead = false;
+  #leavesAfterBody = false;
+
+  #current = null;
+  #waiting = [];
+  #isResponding = false;
+  #isIdle = true;
+  /** Output in Latin-1 that waits for the end of the read, or for a tick. */
+  #corked = "";
+  #willUncork = false;
+  /** What a broken connection did not take. It counts as unsent, so that writers stop. */
+  #lost = 0;
+
+  #hasEnded = false;
+  #isShutDown = false;
+  #peerEnded = false;
+  #closesAfterResponse = false;
+  #closesAfterAll = false;
+  #closesAfterMessage = false;
+  #closesAfterDrain = false;
+  #closesWhenIdle = false;
+  #shutsDownAfterDrain = false;
+
+  constructor(server, handle) {
+    const { channel } = handle;
+    [this.#server, this.#handle, this.#channel] = [server, handle, channel];
+    handle.channel = channel.owner = this;
+    [channel.watch.context, channel.watchesInPause] = [undefined, true];
+    this.#parser = $sys.requestParser(require("./http").defaultHeaderSize());
+    (channel.hold(false), this.updateHold(), connections.add(this));
+  }
+
+  // Input
+
+  get #readsBehindShutdown() {
+    return !!this.#reader && !this.#leavesAfterBody;
+  }
+  get #isDrainingBeforeClose() {
+    return this.#closesAfterResponse && !this.#isResponding;
+  }
+  get #owesNothing() {
+    return !this.#isResponding && !this.#waiting.length;
+  }
+  #call(f) {
+    (guarded(undefined, f), $prelude.runJobs());
+  }
+  #noteUnheardRead() {
+    this.#call(() => this.#duplex?._unrefTimer());
+  }
+  onData(bytes) {
+    this.#read(bytes);
+    // Before any other input, which may be that of a client in this process.
+    if (this.#closing) ($prelude.runJobs(), this.#reportClose());
+  }
+  #read(bytes) {
+    const handle = this.#handle;
+    handle.bytesRead += bytes.length;
+    if (this.#shutsDownAfterDrain && this.#isShutDown) this.#noteUnheardRead();
+    if (this.closed || (this.#isShutDown && !this.#isDetached && !this.#readsBehindShutdown)) return;
+    if (this.#passesReads) this.#call(() => handle.handlers.data(handle, Buffer.from(bytes)));
+    if (this.closed) return;
+    if (this.#isStopped) return void (this.#parseError && !this.#isDetached && this.#reportParseError(bytes));
+    if (this.#isDrainingBeforeClose) return;
+
+    const wasIdle = this.#isIdle;
+    let outcome;
+    [this.#isParsing, this.#isIdle] = [true, false];
+    try {
+      outcome = this.#parse(bytes);
+    } catch (error) {
+      // The rest of the read is lost, so the next one would start in the middle of a message.
+      throw (this.#finish(0), error);
+    } finally {
+      this.#isParsing = false;
+    }
+    if (this.closed) return;
+    if (typeof outcome === "object") return this.#leaveBehindBody(outcome);
+    if (this.#parseError) {
+      this.#isStopped = true;
+      (this.#reportParseError(bytes), this.#detachIfDue());
+      if (!this.closed && this.#owesNothing)
+        this.#timer = setTimeout(() => this.#finish(0), PARSE_ERROR_TIMEOUT).unref();
+    }
+    if (this.#closesAfterMessage) return this.#finish(0);
+    if (outcome && this.#notifiesAfterRead) {
+      this.#notifiesAfterRead = false;
+      (this.#detachIfDue(), this.#current?.onReadParsed());
+    }
+    if (outcome && this.#hasPartialHead) {
+      if (!this.#since) [this.#since, this.#hasHead] = [$prelude.clock(1), false];
+      this.#noteUnheardRead();
+    } else if (outcome && wasIdle && this.#owesNothing && !this.#hasPartialBody) this.#isIdle = true;
+    this.uncork();
+    if (outcome || (this.#parseError && !this.#isShutDown)) this.#closeIfDone();
+  }
+  #reportParseError(bytes) {
+    guarded(this.#server.context, () => this.#server.onClientError(this, this.#parseError, bytes));
+    $prelude.runJobs();
+  }
+  /** Returns whether it has taken everything, or else what follows the body of an upgrade. */
+  #parse(input) {
+    const server = this.#server;
+    for (let from = 0; from < input.length;) {
+      const list = $sys.requestParserRead(
+        this.#parser,
+        input,
+        from,
+        server.maxHeaderSize,
+        server.maxHeadersCount,
+        server.leniency,
+      );
+      let [at, leaves] = [0, false];
+      while (list[at] !== DONE) {
+        const [event, facts] = [list[at], list.slice(at + 2, (at += 2 + list[at + 1]))];
+        if (event === END) leaves = this.#leavesAfterBody;
+        const goesOn =
+          event === HEAD
+            ? this.#onHead(facts, input)
+            : event === BODY
+              ? this.#onBody(facts, input)
+              : this.#onMessageEnd(facts);
+        if (!goesOn) return false;
+      }
+      [from, this.#parseError, this.#hasPartialHead, this.#hasPartialBody, this.#bodyEndsWithInput] = list.slice(
+        at + 2,
+      );
+      if (leaves) return Buffer.from(input.subarray(from));
+      if (this.#parseError) return false;
+      if (this.#isTunnel) break;
+    }
+    return true;
+  }
+  #onHead(facts, input) {
+    if (this.#isDrainingBeforeClose) return (this.uncork(), this.#closeIfDone(), false);
+    if (this.#isStopped || this.#isShutDown) return false;
+    const [bits, isAncient, isLast, hasLength, hasEncoding, after, method, target] = facts;
+    const isConnect = method === "CONNECT";
+    const hasBody = !isConnect && !!(hasLength || hasEncoding);
+    this.#since ||= $prelude.clock(1);
+    this.#isTunnel ||= isConnect;
+    [this.#hasHead, this.#hasPartialHead, this.#hasPartialBody, this.#isIdle] = [true, false, hasLength, false];
+
+    const awaitsDrain = !!this.#current?.awaitsDrain;
+    if (this.unsent || awaitsDrain) this.#pause(FOR_FLOOD, true);
+    const waits = !this.#owesNothing || awaitsDrain;
+    const response = new NodeHTTPResponse(this, facts.slice(8), hasBody, isAncient, isLast, waits);
+    waits ? this.#waiting.push(response) : this.#begin(response, isLast);
+    const handsOff = isConnect || (!hasBody && (bits & ASKS_FOR_UPGRADE) === ASKS_FOR_UPGRADE);
+    const rest = handsOff && after ? Buffer.from(input.subarray(input.length - after)) : undefined;
+    const url = /[^\0-\x7f]/.test(target) ? latin1(target).toString() : target;
+    const { onRequest, context } = this.#server;
+    response.dispatch(context, () =>
+      onRequest(url, method, bits, response, hasBody, this, false, this.#duplex, !!isAncient, rest, waits),
+    );
+    if (!this.closed) this.#hasPartialBody = hasBody;
+    return (this.updateHold(), !this.closed && (!this.#isShutDown || this.#readsBehindShutdown));
+  }
+  #onBody([from, to, isLast], input) {
+    if (isLast) this.#noteMessageEnd();
+    this.#reader?.onBody(to - from === input.length ? input : Buffer.from(input.subarray(from, to)), isLast);
+    return isLast || (!this.closed && (!this.#isShutDown || this.#readsBehindShutdown));
+  }
+  #noteMessageEnd() {
+    this.#since = 0;
+    this.#hasHead = this.#hasTimedOut = this.#hasPartialBody = false;
+    if (!this.#leavesAfterBody && this.#owesNothing) this.#isIdle = true;
+  }
+  #onMessageEnd(trailers) {
+    const leaves = this.#leavesAfterBody;
+    (this.#noteMessageEnd(), (this.#leavesAfterBody = false));
+    if (this.#endBody(trailers)) $prelude.runJobs();
+    if (this.#closesAfterMessage) this.#finish(0);
+    return !this.closed && (!this.#isShutDown || leaves);
+  }
+  #endBody(trailers) {
+    const reader = this.#reader;
+    if (reader) (reader.onBodyEnd(trailers), (this.#reader = undefined), this.updateHold());
+    return !!reader;
+  }
+  #leaveBehindBody(rest) {
+    const socket = this.#duplex;
+    if (this.closed) return;
+    if (!this.leaveHttp()) this.detachParser(true);
+    this.#call(() => this.#onclose(socket, rest));
+  }
+  onEnd() {
+    const [leaves, isDetached] = [this.#leavesAfterBody, this.#isDetached];
+    this.#peerEnded = true;
+    this.#call(() => this.#handle.onEnd());
+    if (this.closed) return;
+    if (leaves) {
+      this.#leavesAfterBody = false;
+      return (this.#endBody(), $prelude.runJobs(), this.#leaveBehindBody(Buffer.alloc(0)));
+    }
+    if (isDetached) return;
+    if (this.unsent || this.#current?.awaitsDrain || (this.#server.allowsHalfOpen && !this.#owesNothing))
+      this.#closesAfterAll = true;
+    else this.#finish(0);
+  }
+  #pause(reason, isOn) {
+    if (isOn && reason !== FOR_SOCKET && this.#isDetached) return;
+    const before = this.#pauses;
+    this.#pauses = isOn ? before | reason : before & ~reason;
+    if (!before !== !this.#pauses) (this.#channel?.pause(!!this.#pauses && !this.#lost), this.updateHold());
+  }
+
+  // Output
+
+  #transmit(bytes, mayChange) {
+    const channel = this.#channel;
+    if (!channel || this.#isShutDown) return;
+    const status = this.#lost ? EPIPE : channel.write(bytes);
+    if (status === false && mayChange) copyLast(channel, bytes);
+    if (status < 0) this.#lose(status, bytes.length);
+    if (status !== true) this.updateHold();
+  }
+  #lose(errno, count) {
+    if (!this.#lost && this.#pauses) $prelude.soon(() => this.#finish(errno === ECONNRESET ? errno : 0));
+    this.#lost += count;
+  }
+  uncork() {
+    const text = this.#corked;
+    if (text) ((this.#corked = ""), this.#transmit(latin1(text)));
+  }
+  dropCorked() {
+    this.#corked = "";
+  }
+  uncorkSoon(hasHead) {
+    if (hasHead && !this.#isParsing) this.uncork();
+    if (this.#isParsing || this.#willUncork || !this.#corked) return;
+    this.#willUncork = true;
+    process.nextTick(() => ((this.#willUncork = false), this.uncork()));
+  }
+  /** Strings are in Latin-1. */
+  send(before, data, after) {
+    if (typeof data === "string") this.#corked += before + data + after;
+    else if ((this.#corked += before) && data.length <= MAX_JOINED) {
+      this.#transmit(Buffer.concat([latin1(this.#corked), data, latin1(after)]));
+      this.#corked = "";
+    } else (this.uncork(), this.#transmit(data, true), (this.#corked = after), this.uncork());
+    if (this.#corked.length >= MAX_CORKED || this.unsent) this.uncork();
+  }
+  onDrain(errno) {
+    if (errno) return this.#lose(errno, 1);
+    if (this.#handle.isWriting) this.#call(() => this.#handle.onDrain(0));
+    if (!this.unsent) this.#current?.onDrain();
+    if (this.closed || this.unsent) return;
+    (this.#pause(FOR_FLOOD, false), this.updateHold());
+    if (!this.#shouldClose) return;
+    if (this.#shutsDownAfterDrain && !this.#isShutDown) return (this.#shutDown(), this.#peerEnded && this.#finish(0));
+    if (!this.#isResponding || this.#closesAfterDrain || (this.#closesAfterAll && !this.#server.allowsHalfOpen))
+      (this.#shutDown(), this.#finish(0));
+  }
+
+  // Closing
+
+  get #shouldClose() {
+    return (
+      this.#closesAfterResponse ||
+      this.#closesAfterDrain ||
+      (this.#closesAfterAll && !this.#waiting.length) ||
+      (this.#closesWhenIdle && this.#isIdle)
+    );
+  }
+  #closeIfDone() {
+    if (this.#shouldClose && !this.#isResponding && !this.unsent) (this.#shutDown(), this.#finish(0));
+  }
+  #shutDown() {
+    this.#isShutDown = true;
+    (this.#channel?.end(), this.#pause(FOR_FLOOD, false));
+  }
+  /** Returns the responses that it had. */
+  #release() {
+    const responses = [...(this.#current ? [this.#current] : []), ...this.#waiting];
+    [this.#channel, this.#waiting, this.#corked, this.#lost] = [undefined, [], "", 0];
+    ($sys.requestParserFree(this.#parser), clearTimeout(this.#timer), connections.delete(this));
+    for (const response of responses) response.onClosed();
+    return (this.updateHold(), this.#server.forget(this), responses);
+  }
+  #finish(errno, resets) {
+    if (this.#leavesAfterBody && !this.closed) ((this.#leavesAfterBody = false), this.#endBody());
+    if (this.closed) return;
+    const hasMoreInput = !errno && !this.#peerEnded && (this.#hasPartialBody || this.#parseError);
+    const hasAnswered = !resets && !this.unsent && (!this.#isResponding || this.#parseError);
+    this.#server.isOfBun && hasMoreInput && hasAnswered ? linger(this.#channel) : this.#channel.close(resets);
+    this.#closeError = errno;
+    this.#closing = this.#release();
+    $prelude.soon(() => this.#reportClose());
+  }
+  #reportClose() {
+    const responses = this.#closing;
+    if (!responses) return;
+    this.#closing = undefined;
+    for (const response of responses) response.release();
+    guarded(undefined, () => this.#onclose?.());
+    guarded(undefined, () => this.#handle.onClose(this.#closeError));
+    this.#duplex = this.#current = this.#onclose = this.#reader = null;
+  }
+  onClose(errno) {
+    this.#finish(errno);
+  }
+  /** An unanswered request keeps the process alive. A body that nothing reads behind its answer does not. */
+  updateHold() {
+    const isBusy = !!this.#waiting.length || this.#current?.finished === false;
+    const isParked = this.#reader && this.#pauses && !this.unsent;
+    const isHeld = !this.closed && (isBusy || (!isParked && (!!this.#reader || this.#server.isHeld)));
+    if (isHeld !== this.#isHeld) ((this.#isHeld = isHeld), $prelude.hold(isHeld ? 1 : -1));
+  }
+
+  // For the handle
+
+  get isHttp() {
+    return true;
+  }
+  get fd() {
+    return this.#channel?.fd ?? -1;
+  }
+  get unsent() {
+    return (this.#channel?.unsent ?? 0) + this.#lost;
+  }
+  write(bytes) {
+    if (this.closed || (this.#isShutDown && bytes.length)) return this.closed ? EBADF : EPIPE;
+    if (!this.#hasEnded) (this.uncork(), this.#transmit(bytes, true));
+    return !this.unsent;
+  }
+  end() {
+    if (this.closed || this.#hasEnded) return;
+    this.#hasEnded = true;
+    (this.#detachIfDue(), this.uncork());
+    if (this.unsent) this.#closesAfterResponse = this.#shutsDownAfterDrain = true;
+    else this.#shutDown();
+  }
+  pause(isPaused) {
+    this.#pause(FOR_SOCKET, isPaused);
+  }
+  hold() {}
+  closeForHandle(resets) {
+    if (resets) this.#finish(0, true);
+    else if (!this.#shutsDownAfterDrain || this.unsent || this.#isShutDown) this.close();
+    else [this.#shutsDownAfterDrain, this.#closesAfterDrain] = [false, true];
+  }
+
+  // For the responses
+
+  get isClosing() {
+    return this.#closesAfterMessage;
+  }
+  #begin(response, isLast) {
+    this.#current?.release();
+    [this.#current, this.#isResponding, this.#isIdle, this.#closesAfterResponse] = [response, true, false, !!isLast];
+  }
+  startResponse(response, isLast) {
+    return this.#waiting[0] === response && (this.#begin(this.#waiting.shift(), isLast), true);
+  }
+  finishResponse(isLast) {
+    [this.#isResponding, this.#isIdle] = [false, !this.#waiting.length];
+    this.#closesAfterResponse ||= isLast;
+    this.uncork();
+    if (!this.#isParsing) this.#closeIfDone();
+  }
+  countWritten(count) {
+    this.#handle.bytesWritten += count;
+  }
+  setReader(response, reads) {
+    if (reads || this.#reader === response) this.#reader = reads ? response : undefined;
+  }
+  pauseBody(isPaused) {
+    this.#pause(FOR_BODY, isPaused);
+  }
+  notifyWhenReadParsed() {
+    return this.#isParsing && (this.#notifiesAfterRead = true);
+  }
+  closeAfterMessage(dropsOutput) {
+    if (!this.#isParsing || this.#isTunnel) return false;
+    if (dropsOutput) this.dropCorked();
+    return (this.#closesAfterMessage = true);
+  }
+
+  // For the module
+
+  get duplex() {
+    return this.#duplex;
+  }
+  set duplex(socket) {
+    this.#duplex = socket;
+  }
+  get onclose() {
+    return this.#onclose;
+  }
+  set onclose(callback) {
+    this.#onclose = callback;
+  }
+  get closed() {
+    return !this.#channel;
+  }
+  get closeError() {
+    return this.#closeError || undefined;
+  }
+  get peerEnded() {
+    return this.#peerEnded;
+  }
+  get finSent() {
+    return this.#hasEnded && this.#isShutDown && !this.closed;
+  }
+  get response() {
+    return this.#current;
+  }
+  close() {
+    this.uncork();
+    if (!this.closeAfterMessage(false)) this.#finish(0);
+  }
+  closeIfIdle() {
+    if (this.closed || !this.#isIdle) return false;
+    const hasRefused = !this.#since && this.#isStopped && !this.#parseError;
+    if (!hasRefused && ((this.#since && this.#reader) || this.#hasPartialBody || this.#hasPartialHead)) return false;
+    if ((this.#since || this.#server.isOfBun) && this.unsent) return ((this.#closesWhenIdle = true), false);
+    return (this.uncork(), this.#finish(0), true);
+  }
+  copyAccessors(to, from) {
+    Object.defineProperties(to, Object.getOwnPropertyDescriptors(from));
+  }
+  isRequestTimedOut(forHead, forAll) {
+    if (this.closed || this.#isDetached || this.#hasTimedOut || !this.#since) return false;
+    const age = $prelude.clock(1) - this.#since;
+    return (this.#hasTimedOut = (forHead >= 1 && !this.#hasHead && age > forHead) || (forAll >= 1 && age > forAll));
+  }
+  setRawReads(isOn) {
+    this.#passesReads = isOn;
+  }
+  stopParsing() {
+    this.#isStopped = true;
+  }
+  /** Returns whether the end of the input has cut a request short. */
+  finishParsing() {
+    if (this.closed || this.#isStopped) return false;
+    if (this.#bodyEndsWithInput) ((this.#bodyEndsWithInput = false), this.#noteMessageEnd(), this.#endBody());
+    return (this.#isStopped = !this.closed && !!(this.#hasPartialHead || this.#hasPartialBody));
+  }
+  detachParser(hasTakenRest) {
+    this.#isStopped = this.#passesReads = this.#isDetached = true;
+    this.#isTunnel ||= hasTakenRest;
+    this.#pause(FOR_BODY | FOR_FLOOD, false);
+  }
+  #detachIfDue() {
+    if (this.#detachesAfterRead) this.detachParser(false);
+  }
+  detachParserAfterRead() {
+    if (!this.#hasEnded && this.notifyWhenReadParsed()) this.#detachesAfterRead = true;
+    else this.detachParser(false);
+  }
+  leaveHttpAfterBody() {
+    [this.#passesReads, this.#leavesAfterBody] = [false, true];
+  }
+  leaveHttp() {
+    const [handle, channel] = [this.#handle, this.#channel];
+    if ((this.uncork(), this.closed || this.#hasEnded)) return false;
+    for (const response of this.#release()) response.release();
+    [handle.channel, channel.owner, channel.watchesInPause] = [channel, handle, false];
+    (channel.pause(false), channel.pause(!!(this.#pauses & FOR_SOCKET)), channel.hold(handle.isHeld));
+    this.#duplex = this.#current = this.#reader = null;
+    return true;
+  }
+}
+
+module.exports = { NodeHTTPServerSocket };

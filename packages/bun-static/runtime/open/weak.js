@@ -1,0 +1,132 @@
+// Weak references. A list has the targets, and now and then drops those that nothing else leads to.
+
+const weakTargets = [];
+const watches = [];
+let [watchLimit, watchedPages] = [4096, 256];
+/** Where an object is in those lists, what waits for its end, and what it is the token of. */
+function watchOf(o) {
+  "use shared";
+  const watch = isTraced(o) ? $hasOwn(o, "$$watch") && o.$$watch : otherTokens.get(o);
+  if (watch) return watch;
+  const made = $any({ at: -1, ticket: $any({}), waiting: undefined, registered: undefined });
+  isTraced(o) ? (o.$$watch = made) : otherTokens.set(o, made);
+  return made;
+}
+/** Nothing tells of the end of a symbol or of an object of the engine. */
+const isTraced = o => $is(o, "object") && !$is(o, "host");
+const otherTokens = new Map();
+function watchTarget(target) {
+  "use shared";
+  if (watches.length > idleLimit) dropIdleWatches();
+  const watch = watchOf(target);
+  if (watch.at < 0) ((watch.at = weakTargets.length), $push(watches, watch), $push(weakTargets, target));
+  if (watches.length > watchLimit || $c_dyn_used_pages() > watchedPages) {
+    watchLimit = watchedPages = Infinity;
+    setImmediate(dropTargets);
+  }
+  return watch;
+}
+let idleLimit = 256;
+/** Nothing waits for such a one, and no WeakRef has its ticket, so this need not wait for the end of the job. */
+function dropIdleWatches() {
+  "use shared";
+  let count = 0;
+  $c_settle();
+  for (let n = 0; n < watches.length; n++) {
+    const watch = $at(watches, n);
+    const isIdle = !watch.waiting && $c_has_one_owner(watch.ticket);
+    watch.at = isIdle ? -1 : count;
+    if (!isIdle) ($put(weakTargets, count, $at(weakTargets, n)), $put(watches, count++, watch));
+  }
+  ($truncate(watches, count), $truncate(weakTargets, count));
+  // This is cheaper than a full collection, so it comes first while it helps.
+  idleLimit = $min(2 * count + 256, 4 * count < 3 * watchLimit ? watchLimit - 1 : Infinity);
+}
+function dropTargets() {
+  "use shared";
+  if (watches.length) $c_dyn_drop_unheld(weakTargets);
+  let [count, isFinalizing] = [0, false];
+  for (const watch of watches) {
+    const target = weakTargets[watch.at];
+    watch.at = target === undefined ? -1 : count;
+    if (target !== undefined) ($put(weakTargets, count, target), $put(watches, count++, watch));
+    else if (watch.waiting)
+      for (const entry of entriesIn(watch.waiting)) (setImmediate(finalize, entry), (isFinalizing = true));
+  }
+  ($truncate(watches, count), $truncate(weakTargets, count));
+  setWatchLimits();
+  // What the callbacks get is still there.
+  if (isFinalizing) setImmediate(() => ($c_collect_all(), setWatchLimits()));
+}
+function setWatchLimits() {
+  [watchLimit, watchedPages] = [2 * watches.length + 64 * $c_dyn_used_pages(), 2 * $c_dyn_used_pages() + 256];
+  idleLimit = $min(idleLimit, watchLimit - 1);
+}
+// A group of entries is undefined, the only one, or a set.
+const entriesIn = group => (group instanceof Set ? [...group] : group ? [group] : []);
+const withEntry = (group, entry) => (!group ? entry : (group instanceof Set ? group : new Set().add(group)).add(entry));
+const withoutEntry = (group, entry) => (group instanceof Set && (group.delete(entry), group.size) ? group : undefined);
+function forgetEntry(entry) {
+  if (!entry.registry) return false;
+  if (entry.token) entry.token.registered = withoutEntry(entry.token.registered, entry);
+  if (entry.other && !entry.token.registered) otherTokens.delete(entry.other);
+  if (entry.watch) entry.watch.waiting = withoutEntry(entry.watch.waiting, entry);
+  return ((entry.registry = undefined), true);
+}
+const finalize = entry => void (forgetEntry(entry) && $call(entry.cleanup, undefined, entry.held));
+const canBeWeak = x => $is(x, "object") || (typeof x === "symbol" && Symbol.keyFor(x) === undefined);
+const WEAKLY = "an object or a non-registered symbol";
+
+class WeakRef {
+  #watch;
+  #kept;
+  constructor(target) {
+    $runtimeOnly();
+    if (!canBeWeak(target)) throwTypeError(`First argument to WeakRef should be ${WEAKLY}`);
+    this.#kept = isTraced(target) ? (this.#watch = watchTarget($any(target))).ticket : $any(target);
+  }
+  deref() {
+    return !this.#watch ? this.#kept : this.#watch.at < 0 ? undefined : weakTargets[this.#watch.at];
+  }
+}
+class FinalizationRegistry {
+  #cleanup;
+  constructor(cleanup) {
+    if (typeof cleanup !== "function") throwTypeError("First argument to FinalizationRegistry should be a function");
+    this.#cleanup = cleanup;
+  }
+  register(target, held, given = undefined) {
+    const cleanup = this.#cleanup;
+    if (!canBeWeak(target)) throwTypeError(`register requires ${WEAKLY} as the target`);
+    if (target === held)
+      throwTypeError("register expects the target object and the holdings parameter are not the same");
+    if (given !== undefined && !canBeWeak(given))
+      throwTypeError(`register requires ${WEAKLY} as the unregistration token`);
+    const entry = $any({
+      registry: this,
+      cleanup,
+      held: isTraced(target) && held,
+      watch: isTraced(target) && watchTarget($any(target)),
+      token: given && watchOf($any(given)),
+      other: !isTraced(given) && given,
+    });
+    if (entry.watch) entry.watch.waiting = withEntry(entry.watch.waiting, entry);
+    if (entry.token) entry.token.registered = withEntry(entry.token.registered, entry);
+  }
+  unregister(token) {
+    if ((this.#cleanup, !canBeWeak(token))) throwTypeError(`unregister requires ${WEAKLY} as the unregistration token`);
+    if (!isTraced(token) && !otherTokens.has($any(token))) return false;
+    let isFound = false;
+    for (const entry of entriesIn(watchOf($any(token)).registered))
+      if (entry.registry === this) isFound = forgetEntry(entry);
+    return isFound;
+  }
+}
+for (const C of [WeakRef, FinalizationRegistry])
+  Object.defineProperty((globalThis[C.name] = C).prototype, Symbol.toStringTag, { value: C.name, configurable: true });
+if (__mentions.weak)
+  HOST.Bun.gc = function gc(isFull) {
+    $runtimeOnly();
+    const size = engineLeads ? forward(gc, undefined, isFull) : 0;
+    return (dropTargets(), size + 32768 * $c_dyn_used_pages());
+  };

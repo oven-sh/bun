@@ -11,6 +11,8 @@ const ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const ObjectSetPrototypeOf = Object.setPrototypeOf;
 const ObjectPrototypeHasOwnProperty = Object.prototype.hasOwnProperty;
 const SafeSet = Set;
+// What the serializer sees of an object of the static tier.
+const likenessOf: (value: unknown) => unknown = $newCppFunction("ObjectBindings.cpp", "jsFunctionLikenessOf", 1);
 
 /** Returns null when `value` holds no Buffers, else the [value, buffers] envelope. */
 function tagBuffers(value: unknown): [unknown, unknown[]] | null {
@@ -18,7 +20,8 @@ function tagBuffers(value: unknown): [unknown, unknown[]] | null {
   let visited: Set<object> | null = null;
   const stack = [value];
   while (stack.length !== 0) {
-    const current = stack[stack.length - 1];
+    const last = stack[stack.length - 1];
+    const current = typeof last === "object" ? likenessOf(last) : last;
     stack.length--;
     if (current === null || typeof current !== "object") continue;
     visited ??= new SafeSet();

@@ -17,6 +17,10 @@ use crate::resolve_path_jsc::resolve_in_working_directory;
 use crate::virtual_machine::VirtualMachine;
 use crate::{ErrorCode, JSGlobalObject, JSObject, JSString, JSValue, JsError, JsResult};
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[path = "dom_url_static_tier.rs"]
+pub mod static_tier;
+
 /// To release a string can run the finalizer of an addon, so `url` is replaced and never changed in place.
 pub struct DOMURL {
     url: RefCell<Parsed>,
@@ -268,6 +272,70 @@ fn set_host_and_port(url: &mut Parsed, value: EncodedSlice<'_>) -> bool {
     has_acceptable_host(url)
 }
 
+fn set_protocol(url: &mut Parsed, value: EncodedSlice<'_>) -> bool {
+    url.set_protocol(value);
+    true
+}
+
+fn set_username(url: &mut Parsed, value: EncodedSlice<'_>) -> bool {
+    if cannot_have_credentials_or_port(url) {
+        return false;
+    }
+    url.set_username(value);
+    true
+}
+
+fn set_password(url: &mut Parsed, value: EncodedSlice<'_>) -> bool {
+    if cannot_have_credentials_or_port(url) {
+        return false;
+    }
+    url.set_password(value);
+    true
+}
+
+fn set_hostname(url: &mut Parsed, value: EncodedSlice<'_>) -> bool {
+    if (value.len == 0 && needs_host(url)) || url.has_opaque_path() {
+        return false;
+    }
+    url.set_host(value);
+    has_acceptable_host(url)
+}
+
+fn set_port(url: &mut Parsed, value: EncodedSlice<'_>) -> bool {
+    if cannot_have_credentials_or_port(url) {
+        return false;
+    }
+    (parse_port(value, url).map(|port| url.set_port(port))).is_some()
+}
+
+fn set_pathname(url: &mut Parsed, value: EncodedSlice<'_>) -> bool {
+    if url.has_opaque_path() {
+        return false;
+    }
+    url.set_pathname(value);
+    true
+}
+
+fn set_hash(url: &mut Parsed, value: EncodedSlice<'_>) -> bool {
+    if value.len == 0 {
+        url.remove_fragment_identifier();
+    } else {
+        url.set_fragment_identifier(value.substring(value.starts_with_ascii(b"#").into()));
+    }
+    true
+}
+
+fn set_search(url: &mut Parsed, value: EncodedSlice<'_>) -> core::result::Result<(), AllocError> {
+    if value.len == 0 {
+        url.remove_query();
+    } else if !value.contains_ascii(b'#') {
+        url.set_query(value);
+    } else {
+        url.set_query(WTFString::try_copy_expanding(value, b'#', b"%23")?.to_encoded_slice());
+    }
+    Ok(())
+}
+
 type Params<'a> = JsWrapper<'a, URLSearchParams>;
 
 #[inline]
@@ -489,10 +557,7 @@ impl DOMURL {
         heap: &JsHeap<'a>,
         value: Text<'a>,
     ) -> Result<'a, ()> {
-        self.change(this, heap, value, |url, value| {
-            url.set_protocol(value);
-            true
-        })
+        self.change(this, heap, value, set_protocol)
     }
 
     pub(crate) fn get_username<'a>(
@@ -509,13 +574,7 @@ impl DOMURL {
         heap: &JsHeap<'a>,
         value: Text<'a>,
     ) -> Result<'a, ()> {
-        self.change(this, heap, value, |url, value| {
-            if cannot_have_credentials_or_port(url) {
-                return false;
-            }
-            url.set_username(value);
-            true
-        })
+        self.change(this, heap, value, set_username)
     }
 
     pub(crate) fn get_password<'a>(
@@ -532,13 +591,7 @@ impl DOMURL {
         heap: &JsHeap<'a>,
         value: Text<'a>,
     ) -> Result<'a, ()> {
-        self.change(this, heap, value, |url, value| {
-            if cannot_have_credentials_or_port(url) {
-                return false;
-            }
-            url.set_password(value);
-            true
-        })
+        self.change(this, heap, value, set_password)
     }
 
     pub(crate) fn get_host<'a>(&self, this: This<'a>, heap: &JsHeap<'a>) -> Result<'a, Text<'a>> {
@@ -568,13 +621,7 @@ impl DOMURL {
         heap: &JsHeap<'a>,
         value: Text<'a>,
     ) -> Result<'a, ()> {
-        self.change(this, heap, value, |url, value| {
-            if (value.len == 0 && needs_host(url)) || url.has_opaque_path() {
-                return false;
-            }
-            url.set_host(value);
-            has_acceptable_host(url)
-        })
+        self.change(this, heap, value, set_hostname)
     }
 
     pub(crate) fn get_port<'a>(&self, this: This<'a>, heap: &JsHeap<'a>) -> Result<'a, Text<'a>> {
@@ -587,12 +634,7 @@ impl DOMURL {
         heap: &JsHeap<'a>,
         value: Text<'a>,
     ) -> Result<'a, ()> {
-        self.change(this, heap, value, |url, value| {
-            if cannot_have_credentials_or_port(url) {
-                return false;
-            }
-            (parse_port(value, url).map(|port| url.set_port(port))).is_some()
-        })
+        self.change(this, heap, value, set_port)
     }
 
     pub(crate) fn get_pathname<'a>(
@@ -609,13 +651,7 @@ impl DOMURL {
         heap: &JsHeap<'a>,
         value: Text<'a>,
     ) -> Result<'a, ()> {
-        self.change(this, heap, value, |url, value| {
-            if url.has_opaque_path() {
-                return false;
-            }
-            url.set_pathname(value);
-            true
-        })
+        self.change(this, heap, value, set_pathname)
     }
 
     pub(crate) fn get_hash<'a>(&self, this: This<'a>, heap: &JsHeap<'a>) -> Result<'a, Text<'a>> {
@@ -628,14 +664,7 @@ impl DOMURL {
         heap: &JsHeap<'a>,
         value: Text<'a>,
     ) -> Result<'a, ()> {
-        self.change(this, heap, value, |url, value| {
-            if value.len == 0 {
-                url.remove_fragment_identifier();
-            } else {
-                url.set_fragment_identifier(value.substring(value.starts_with_ascii(b"#").into()));
-            }
-            true
-        })
+        self.change(this, heap, value, set_hash)
     }
 
     pub(crate) fn get_search<'a>(&self, this: This<'a>, heap: &JsHeap<'a>) -> Result<'a, Text<'a>> {
@@ -650,14 +679,7 @@ impl DOMURL {
     ) -> Result<'a, ()> {
         let mut result = Ok(());
         self.change(this, heap, value, |url, value| {
-            if value.len == 0 {
-                url.remove_query();
-            } else if !value.contains_ascii(b'#') {
-                url.set_query(value);
-            } else {
-                result = WTFString::try_copy_expanding(value, b'#', b"%23")
-                    .map(|escaped| url.set_query(escaped.to_encoded_slice()));
-            }
+            result = set_search(url, value);
             result.is_ok()
         })?;
         Ok(result?)

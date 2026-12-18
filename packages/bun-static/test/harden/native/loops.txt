@@ -1,0 +1,12 @@
+# Statements for the loops of costs.js. s and t are strings, p is a short one, o.s another, l a list, m a Map, d a table, u a buffer. n counts, and c sums up.
+
+s += p ¦ s += p ¦ s += p ¦ s += n ¦ s = p + s ¦ s = `(${s})` ¦ s = s.concat(p, n) ¦ t = s + p ¦ t = p + s ¦ t = `${s}€` ¦ t = s ¦ s = t ¦ s = t + p ¦ t += p ¦ [s, t] = [t, s] ¦ o.s += p ¦ o.s = s + p ¦ s = o.s ¦ o = { s: o.s + p }
+s = s.slice(1) ¦ s = s.slice(0, -1) ¦ s = s.slice(-20000) ¦ s = s.slice(s.indexOf("\n") + 1) ¦ s = s.trimEnd() ¦ s = s.trimStart() ¦ s = s.replace(/^\s/, "") ¦ t = s.slice(-99) ¦ t = s.slice(n, n + 500) ¦ t = s.slice(n) ¦ t = s + s
+t = t.slice(0, -1) + p ¦ t = [s, p].join("") ¦ t = s.padEnd(s.length + 1) ¦ t = s.replace(s.slice(0, 2), p) ¦ t = String(s) + "" ¦ t = s.toWellFormed() ¦ t = JSON.stringify({ p, n }) ¦ s += JSON.stringify([p.repeat(99)])
+c += s.length ¦ c += s.charCodeAt(n) | 0 ¦ c += s.at(-1) === "\n" ¦ c += t[0] === "a" ¦ c += s.endsWith(p) ¦ c += t.startsWith(p) ¦ c += s === t ¦ c += s === o.s ¦ c += s < p ¦ c += s.lastIndexOf(p) ¦ c += s.indexOf(p, s.length - 400)
+c += t.includes(t[0]) ¦ c += /^\w/.test(s) ¦ c += /\n$/.test(s) ¦ c += /./.exec(t)?.index ?? 0 ¦ c += !t ¦ c += s.split("", 1).length ¦ c += s.split("\n", 2).length ¦ c += m.has(s) ¦ c += t in d ¦ c += parseInt(s) | 0 ¦ c += isNaN(t)
+c += u.write(s) ¦ c += s[Symbol.iterator]().next().done ¦ c += new Error(t).message.length ¦ c += s.codePointAt(s.length >> 1) | 0 ¦ c += s.trim().length ¦ c += Object(t).length ¦ c += l.at(-1) === s ¦ c += l[0]?.[0] === "a"
+l.push(s) ¦ l.push(t) ¦ l.push(p + n) ¦ l.push(s.slice(-40)) ¦ l.push(t + p) ¦ l.push({ s, n }) ¦ l.unshift(n) ¦ l.shift() ¦ l.pop() ¦ l.splice(0, 1) ¦ l.splice(-1, 0, p) ¦ l.length > 5000 && l.shift() ¦ l[2 * n] = p ¦ l[1e6 - n % 1e6] = p ¦ l.length++
+m.set(p + n, s) ¦ m.set(n, t) ¦ m.set(t, n) ¦ m.delete(n - 5000) ¦ m.delete(m.keys().next().value) ¦ m.delete(n % 3000), m.set(n % 3000, p) ¦ z.add(p + n) ¦ z.size > 20000 && z.delete(z.values().next().value) ¦ z.add(n / 8)
+d[p + n] = s ¦ d[n] = t ¦ d[n * 999] = p ¦ delete d[p + (n - 3000)] ¦ delete d[n - 3000] ¦ delete d.a, (d.a = n) ¦ c += d["k" + n] === p ¦ o = { ...o, n } ¦ c += JSON.parse(`{"k${n}":1,"a":2}`).a ¦ c += ({ ["k" + n]: 1, a: 2 }).a
+c += new RegExp("a" + n).test(p) ¦ u = Buffer.concat([u.subarray(-999), Buffer.from(p)]) ¦ l.push(Buffer.from(p)) ¦ l.push(Buffer.from(p.repeat(99)).toString().slice(0, 30)) ¦ await 0 ¦ await 0 ¦ await new Promise(resolve => setImmediate(resolve))

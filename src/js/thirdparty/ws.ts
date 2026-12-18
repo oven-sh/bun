@@ -54,6 +54,9 @@ const kIdentityError = Symbol("kIdentityError");
 const kHeaders = Symbol("kHeaders");
 const kInternalSocketData = Symbol.for("::bunternal::");
 const kListener = Symbol("kListener");
+// The static tier (packages/bun-static) has its own copy of node:http. Only that copy's agents and servers have these.
+const kStaticAgents = Symbol.for("::bunStaticAgents::");
+const kStaticLeaveHttp = Symbol.for("::bunStaticLeaveHttp::");
 const kNative = Symbol("kNative");
 const kNativeOptions = Symbol("kNativeOptions");
 const kOptions = Symbol("kOptions");
@@ -2424,13 +2427,14 @@ function extractAgentOptions(agent: Agent): {
 
 // Whether `agent` overrides how connections are made.
 function hasCustomConnect(agent: Agent): boolean {
-  const { prototype } = lazyHttp().Agent as unknown as { prototype: Agent };
+  const classes = agent[kStaticAgents]?.();
+  const { prototype } = (classes?.[0] ?? lazyHttp().Agent) as unknown as { prototype: Agent };
 
   return (
     agent.addRequest !== prototype.addRequest ||
     agent.createSocket !== prototype.createSocket ||
     (agent.createConnection !== prototype.createConnection &&
-      agent.createConnection !== require("node:https").Agent.prototype.createConnection)
+      agent.createConnection !== (classes?.[1] ?? require("node:https").Agent).prototype.createConnection)
   );
 }
 
@@ -3456,7 +3460,7 @@ function wrapsNativeConnection(connection: ServerSocket | undefined, socket: Ser
 function nativeResponse(req: ServerRequest, socket: ServerSocket): unknown {
   const server = socket.server;
   const leaveHttp = server?.[(kLeaveHttp ??= require("internal/http").kLeaveHttp)];
-  if (leaveHttp === undefined) return undefined;
+  if (leaveHttp === undefined) return void server?.[kStaticLeaveHttp]?.(socket, req);
   if (req[(kHeaderSource ??= require("internal/http").kHeaderSource)] !== undefined && req.socket !== socket)
     return undefined;
   // handleUpgrade() can be called from a 'request' listener, or before the body of the request has ended.

@@ -334,6 +334,8 @@ extern "C" bool Bun__isOptionThatCompiledCodeDoesNotTake(const char* entry)
 }
 #endif
 
+extern "C" bool Bun__StaticTier__isRunning();
+
 static_assert(!JSC::HelperThreadPool::countsEnteredVMs, "Bun's JavaScriptCore keeps no count of entered VMs: see HelperThreadPool.h");
 
 extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(FfiSlice<char>), bool evalMode, bool oneShotStartup, bool shortLivedGlobals, bool runsCompiledCode, bool locksBuiltins, bool isCompiler)
@@ -397,6 +399,9 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(F
             JSC::Options::heapGrowthMaxIncrease() = 2.0;
             // JSC's allocation-budgeted pacing is now the primary eden driver; engage it sooner (GarbageCollectionController.rs).
             JSC::Options::largeHeapSize() = 8 * 1024 * 1024;
+            // A static program keeps little in the engine, so that would be nearly all garbage.
+            if (Bun__StaticTier__isRunning())
+                JSC::Options::largeHeapSize() = 2 * 1024 * 1024;
             JSC::Options::useAsyncStackTrace() = true;
             JSC::Options::useAwaitDictionary() = true;
             JSC::Options::useExplicitResourceManagement() = true;
@@ -590,6 +595,9 @@ void updateOnEachMicrotaskTick(JSC::VM&);
 }
 
 static thread_local bool newNextTickQueueWaitsForMicrotaskToEnd;
+
+// For the static tier, whose program may have had ticks before the engine started.
+extern "C" void Bun__ageNextTickQueue() { newNextTickQueueWaitsForMicrotaskToEnd = false; }
 
 // Runs after every microtask while it is installed. JSC calls it once per request, and a request ends as its call begins: one is made before it is installed, and here when it stays.
 static void checkIfNextTickWasCalledDuringMicrotask(JSC::VM& vm)

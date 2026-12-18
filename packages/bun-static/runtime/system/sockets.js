@@ -1,0 +1,186 @@
+// Connections by name, for fetch.
+//
+// connect({ host, port } or { path }, and "tls"; handlers) returns a Connection. It calls no handler before it has returned:
+// - open() once it is connected and the server is verified, and again after startTLS.
+// - data(bytes), and drain() after a write that returned false.
+// - close(error) unless the caller has closed it. There is no error at the end of the input. One has a "code", and a "stage": lookup, connect, tls or transfer.
+//
+// "tls" has Bun's options, or for most of them a "context" from contextFor. Only "rejectUnauthorized: false" turns verification off.
+
+const { Channel, SecureChannel, codedError } = require("./channels");
+const { inThread } = require("./loop");
+
+const [AI_ADDRCONFIG, EAI_AGAIN] = [32, -3];
+const [NAME_LIFETIME, MAX_NAMES, ATTEMPT_DELAY] = [30e3, 256, 250];
+const contextFor = options => require("./contexts").contextFor(options);
+const failure = (errno, syscall) => require("./errors").systemError(errno, syscall);
+const withoutBrackets = host => (host[0] === "[" && host.endsWith("]") ? host.slice(1, -1) : host);
+
+const names = new Map();
+/** Calls back with a list of addresses that alternates between the families, or an error of getaddrinfo. */
+function lookUp(host, callback) {
+  if ($sys.addressBytes(host)) return $prelude.soon(callback, [host]);
+  if (/(^|\.)localhost\.?$/i.test(host)) return $prelude.soon(callback, ["::1", "127.0.0.1"]);
+  const known = names.get(host);
+  if (known?.waiting) return void known.waiting.push(callback);
+  if (known?.until > performance.now()) return $prelude.soon(callback, known.found);
+  const entry = { waiting: [callback], until: 0, found: undefined };
+  if (names.size >= MAX_NAMES) names.clear();
+  names.set(host, entry);
+  function finish(found) {
+    if (found.length) {
+      const [same, others] = [true, false].map(x =>
+        found.filter(a => (a.includes(":") === found[0].includes(":")) === x),
+      );
+      entry.found = found = [...new Set([...same.flatMap((a, n) => [a, others[n] ?? a]), ...others])];
+      entry.until = performance.now() + NAME_LIFETIME;
+    }
+    for (const f of entry.waiting) $prelude.soon(f, found);
+    entry.waiting = undefined;
+  }
+  // The flag hides a name of the loopback on a machine that has no other address of that family.
+  const again = found =>
+    found.length || found === EAI_AGAIN ? finish(found) : inThread(finish, $sys.lookUpHost, host, 0, 0);
+  inThread(again, $sys.lookUpHost, host, 0, AI_ADDRCONFIG);
+}
+
+function inOrder(addresses) {
+  const order = addresses.length > 1 ? require("./addresses").order() : "verbatim";
+  const rank = address => order !== "verbatim" && address.includes(":") === (order === "ipv4first");
+  return addresses.toSorted((a, b) => rank(a) - rank(b));
+}
+
+class Connection {
+  channel = undefined;
+  #attempts = new Set();
+  #timer;
+  #isHeld = true;
+  #isClosed = false;
+  #stage = "lookup";
+  #tls;
+  #name;
+  constructor({ host = "localhost", port, path, tls }, handlers) {
+    this.handlers = handlers;
+    this.host = withoutBrackets(host);
+    const start = found =>
+      found.length
+        ? this.#attempt(inOrder(found), path === undefined ? +port : -1, tls)
+        : this.onFailure(
+            Object.assign(codedError(found === EAI_AGAIN ? "EAI_AGAIN" : "ENOTFOUND", `cannot resolve ${host}`), {
+              errno: found,
+            }),
+          );
+    path === undefined ? lookUp(this.host, start) : $prelude.soon(start, [path]);
+  }
+  #attempt(addresses, port, tls) {
+    if (this.#isClosed) return;
+    this.#stage = "connect";
+    clearTimeout(this.#timer);
+    const next = () => this.#attempt(addresses, port, tls);
+    const onClose = errno => {
+      this.#attempts.delete(channel);
+      if (addresses.length) next();
+      else if (!this.#attempts.size) (names.delete(this.host), this.onFailure(failure(errno, "connect")));
+    };
+    const onOpen = () => {
+      (this.#attempts.delete(channel), this.#giveUp());
+      (this.channel = channel).owner = this;
+      this.fd = fd;
+      // A connection may outlive the request that made it.
+      channel.watch.context = undefined;
+      if (port >= 0) $sys.socketKeepAlive(fd, true, 60);
+      tls ? this.startTLS(tls) : this.onOpen();
+    };
+    const fd = $sys.socketConnect(addresses.shift(), port);
+    const channel = fd >= 0 && new Channel(fd, { onOpen, onClose }, true);
+    if (!channel) return onClose(fd);
+    (this.#attempts.add(channel), channel.hold(this.#isHeld));
+    if (addresses.length) this.#timer = setTimeout(next, ATTEMPT_DELAY).unref();
+  }
+  #giveUp() {
+    clearTimeout(this.#timer);
+    for (const channel of this.#attempts) channel.close();
+    this.#attempts.clear();
+    this.#timer = undefined;
+  }
+  /** Behind a proxy, "servername" has to name the server. It may be an address. */
+  startTLS(tls) {
+    const name = withoutBrackets(tls.serverName || tls.servername || this.host);
+    const context = !name.includes("\0") && (tls.context ?? contextFor(tls));
+    [this.#stage, this.#tls, this.#name] = ["tls", tls, name];
+    if (!context) return this.onFailure(codedError("EINVAL", "invalid TLS options"));
+    (this.channel = new SecureChannel(this.channel, this)).start(
+      context.id,
+      $sys.addressBytes(name.replace(/(?<=:.*)%[\da-z.:-]+$/i, "")) ? "" : name,
+      "\bhttp/1.1",
+      undefined,
+      tls.rejectUnauthorized !== false,
+      tls.checkServerIdentity ? "" : name,
+    );
+  }
+  #refusal() {
+    const [{ checkServerIdentity: check }, { id }] = [this.#tls, this.channel];
+    if (!check)
+      return !$sys.tlsHasName(id, this.#name) && codedError("ERR_TLS_CERT_ALTNAME_INVALID", "the name does not match");
+    let cause;
+    try {
+      if (!(cause = check(this.#name, require("./certificates").peerCertificate(id, true)))) return;
+    } catch (error) {
+      cause = error;
+    }
+    return Object.assign(codedError("ERR_TLS_CERT_ALTNAME_INVALID", "checkServerIdentity has refused"), { cause });
+  }
+
+  onHandshake(isComplete, error) {
+    const refusal = isComplete ? this.#tls.rejectUnauthorized !== false && (error ?? this.#refusal()) : error;
+    if (refusal) this.onFailure(refusal);
+    else if (isComplete && !this.#isClosed) this.onOpen();
+  }
+  onEvent() {}
+  onOpen() {
+    this.#stage = "transfer";
+    this.handlers.open();
+  }
+  onData(bytes) {
+    this.handlers.data(bytes);
+  }
+  onDrain(errno) {
+    if (!errno) this.handlers.drain?.();
+  }
+  onEnd() {
+    this.onClose(0);
+  }
+  onClose(errno) {
+    this.onFailure(errno || this.#stage === "tls" ? failure(errno || -104, "read") : undefined);
+  }
+  onFailure(error) {
+    if (this.#isClosed) return;
+    this.close();
+    this.handlers.close(error && Object.assign(error, { stage: this.#stage }));
+  }
+
+  /** Takes a static Uint8Array, after open. A failure shows when the input has been read. */
+  write(bytes) {
+    return this.channel.write(bytes) === true;
+  }
+  end() {
+    this.channel.end();
+  }
+  pause() {
+    this.channel?.pause(true);
+  }
+  resume() {
+    this.channel?.pause(false);
+  }
+  hold(isHeld) {
+    this.channel?.hold(isHeld);
+    if (!this.channel) for (const channel of this.#attempts) channel.hold(isHeld);
+    this.#isHeld = isHeld;
+  }
+  close(resets) {
+    this.#isClosed = true;
+    (this.#giveUp(), this.channel?.close(resets));
+  }
+}
+
+module.exports = { connect: (options, handlers) => new Connection(options, handlers), contextFor };

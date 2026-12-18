@@ -1294,7 +1294,11 @@ function formatValue(ctx: Context, value, recurseTimes: number, typedArray?: boo
   const context = value;
   // Always check for proxies to prevent side effects and to prevent triggering
   // any proxy handlers.
-  const proxy = getProxyDetails(value, !!ctx.showProxy);
+  let proxy = getProxyDetails(value, !!ctx.showProxy);
+  if (proxy !== undefined) {
+    value = likenessOf(value);
+    if (value !== context) proxy = undefined;
+  }
   if (proxy !== undefined) {
     if (proxy === null || proxy[0] === null) {
       return ctx.stylize("<Revoked Proxy>", "special");
@@ -1302,7 +1306,7 @@ function formatValue(ctx: Context, value, recurseTimes: number, typedArray?: boo
     if (ctx.showProxy) {
       return formatProxy(ctx, proxy, recurseTimes);
     }
-    value = proxy;
+    value = likenessOf(proxy);
   }
 
   // Provide a hook for user-specified inspect functions.
@@ -1392,7 +1396,7 @@ function formatRaw(ctx: Context, value, recurseTimes: number, typedArray?: boole
   // Otherwise it would not possible to identify all types properly.
   if (SymbolIterator in value || constructor === null) {
     noIterator = false;
-    if ($isJSArray(value)) {
+    if ($isArray(value)) {
       // Only set the constructor for non ordinary ("Array [...]") arrays.
       const prefix =
         constructor !== "Array" || tag !== "" ? getPrefix(constructor, tag, "Array", `(${value.length})`) : "";
@@ -1963,7 +1967,7 @@ function formatError(err, constructor: string | null, tag: string, ctx: Context,
   }
 
   // Print errors aggregated into AggregateError
-  if ($isJSArray(err.errors) && (keys.length === 0 || !ArrayPrototypeIncludes.$call(keys, "errors"))) {
+  if ($isArray(err.errors) && (keys.length === 0 || !ArrayPrototypeIncludes.$call(keys, "errors"))) {
     ArrayPrototypePush.$call(keys, "errors");
   }
 
@@ -2667,7 +2671,8 @@ function hasBuiltInToString(value) {
     if (proxyTarget === null) {
       return true;
     }
-    return hasBuiltInToString(proxyTarget);
+    const likeness = likenessOf(value);
+    return hasBuiltInToString(likeness === value ? proxyTarget : likeness);
   }
 
   let hasOwnToString = ObjectPrototypeHasOwnProperty;
@@ -2924,6 +2929,8 @@ function getPromiseDetails(promise: Promise<unknown>): [state: symbol, result: u
   }
   return [kPending, undefined];
 }
+// An object of the static tier is a proxy with an empty target. This makes a shallow copy of one.
+const likenessOf: (value: unknown) => any = $newCppFunction("ObjectBindings.cpp", "jsFunctionLikenessOf", 1);
 function getProxyDetails(proxy: unknown, withHandler = true) {
   const isProxy = $isProxyObject(proxy);
   if (!isProxy) return undefined;

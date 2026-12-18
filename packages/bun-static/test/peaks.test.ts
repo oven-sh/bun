@@ -1,0 +1,497 @@
+import { describe, expect, test } from "bun:test";
+import { once } from "node:events";
+import { readdirSync } from "node:fs";
+import { createServer } from "node:http";
+import { release } from "node:os";
+import { join } from "node:path";
+import { unzipSync } from "node:zlib";
+import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+
+const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
+const hugePages = Bun.file("/sys/kernel/mm/transparent_hugepage/enabled");
+const canJoinPages =
+  process.arch === "x64" &&
+  parseFloat(release()) > 6 &&
+  (await hugePages.exists()) &&
+  !(await hugePages.text()).includes("[never]");
+
+async function run(cwd: string, ...cmd: string[]) {
+  await using proc = Bun.spawn({ cmd, cwd: `${cwd}`, stderr: "pipe", env: bunEnv });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stderr, exitCode }).toMatchObject({ exitCode: 0 });
+  return stdout;
+}
+const build = (cwd: string, ...flags: string[]) =>
+  run(cwd, bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", "--sealed", ...flags);
+const PEAK = `import { readFileSync } from "node:fs";
+const peak = () => /VmHWM:\\s+(\\d+)/.exec(readFileSync("/proc/self/status", "utf8"))[1] >> 10;`;
+
+describe.concurrent.skipIf(!hasTier || isASAN)("peak memory", () => {
+  test("a program rests again after work that has not made its heap grow", async () => {
+    using cwd = tempDir("bun-static-peaks", {
+      "main.mjs": `import { readFileSync } from "node:fs";
+const size = () => /RssAnon:\\s+(\\d+)/.exec(readFileSync("/proc/self/status", "utf8"))[1] >> 10;
+async function shrinks() {
+  const before = size();
+  for (let n = 0; n < 100 && size() > before - 6; n++) await Bun.sleep(500);
+  return size() <= before - 6;
+}
+const blocks = [], ring = [];
+for (let n = 0; n < 400; n++) blocks.push(new Uint8Array(1e5 + process.argv.length).fill(1));
+blocks.length = 280;
+console.log(await shrinks());
+blocks.length = 160;
+Bun.gc(true);
+for (let n = 0; n < 60; n++) ring[n % 2] = new Uint8Array(1e5).fill(2);
+console.log(await shrinks(), blocks.length, ring.length);`,
+    });
+    await build(cwd, "--without", "inference");
+    expect(await run(cwd, "./main")).toBe("true\ntrue 160 2\n");
+  }, 300_000);
+
+  test.each([
+    ["inference", "true"],
+    ["inference,trimming", "false"],
+  ])(
+    "a program that never rests gives back the pages that stay free, --without %s: %s",
+    async (without, shrinks) => {
+      using cwd = tempDir("bun-static-peaks", {
+        "main.mjs": `import { readFileSync } from "node:fs";
+const size = () => /RssAnon:\\s+(\\d+)/.exec(readFileSync("/proc/self/status", "utf8"))[1] >> 10;
+const filled = n => new Uint8Array(1e5 + process.argv.length).fill(n);
+const ring = [];
+function work() {
+  for (let n = 0; n < 2e5; n++) ring[n % 5e3] = { n };
+  Bun.gc(false);
+}
+for (let n = 0; n < 20; n++) work();
+let blocks = Array.from({ length: 140 }, (_, n) => filled(n + 1));
+const before = size();
+blocks = blocks.filter((_, n) => n % 20 === 19);
+for (let n = 0, start = Date.now(); size() > before - 6 && (n < 100 || Date.now() < start + 4e3); n++) work();
+console.log(size() <= before - 6);
+const fresh = Array.from({ length: 140 }, () => new Uint8Array(1e5));
+console.log(blocks.every((b, n) => b.every(x => x === 20 * n + 20)), fresh.every(b => !b.some(Boolean)));`,
+      });
+      await build(cwd, "--without", without);
+      expect(await run(cwd, "./main")).toBe(`${shrinks}\ntrue true\n`);
+    },
+    300_000,
+  );
+
+  test("a profile orders the code of workers", async () => {
+    const names = ["never", "sometimes", "always"];
+    using cwd = tempDir("bun-static-peaks", {
+      "main.mjs": `const listener = () => {};
+if (process.argv[2]) {
+  process.on("SIGTRAP", listener);
+  const worker = new Worker(new URL("./worker.mjs", import.meta.url));
+  process.off("SIGTRAP", listener).on("SIGTRAP", listener).off("SIGTRAP", listener);
+  worker.onmessage = ({ data }) => (console.log(data.join()), worker.terminate());
+  worker.postMessage(process.argv.slice(2));
+}`,
+      "worker.mjs": `${names.map(name => `function ${name}(n) { return n ? ${name}(n - 1) + n : "${name}"; }`).join("\n")}
+const all = new Map(Object.entries({ ${names} }));
+self.onmessage = ({ data }) => postMessage(data.map(name => all.get(name)(2)));`,
+    });
+    await build(cwd, "--record", "profile");
+    for (const args of [[], ["sometimes", "always"], ["always"]]) await run(cwd, "./main", ...args);
+    expect(readdirSync(`${cwd}/profile.engine`)).toHaveLength(2);
+    await build(cwd, "--profile", "profile", "--save-profile", "saved");
+    await build(cwd, "--profile", "saved", "--keep", "kept");
+    const order = await Bun.file(`${cwd}/kept/main-static-engine/static-engine.order`).text();
+    expect([...new Set(order.match(/(?<= )(never|sometimes|always)$/gm))]).toEqual(["always", "sometimes"]);
+    expect(await run(cwd, "./main", ...names)).toBe("never12,sometimes12,always12\n");
+    expect(readdirSync(`${cwd}/profile.engine`)).toHaveLength(2);
+    await build(cwd, "--record", "profile");
+    expect(readdirSync(`${cwd}/profile.engine`)).toEqual([]);
+  });
+
+  test("the heap of a large program only gets the huge pages that it fills", async () => {
+    using cwd = tempDir("bun-static-peaks", {
+      "main.mjs": `import { readFileSync } from "node:fs";
+const prebuilt = Array.from({ length: 4000 }, (_, n) => (n + ",").padEnd(1000, "x"));
+const anonymous = () => +/Anonymous: +([0-9]+)/.exec(readFileSync("/proc/self/smaps_rollup", "utf8"))[1];
+const kept = [], step = () => { for (let n = 0; n < 100; n++) kept.push(prebuilt[n + process.argv.length].toUpperCase()); };
+for (let n = 0; n < 30; n++) step();
+let last = anonymous(), most = 0;
+for (let n = 0; n < 100; n++) {
+  if (n === 70) kept.push(new Uint8Array(5e6));
+  step(), Bun.gc(true);
+  most = Math.max(most, -last + (last = anonymous()));
+}
+console.log(most < 900, kept.length);`,
+    });
+    await build(cwd, "--without", "inference", "--record", "profile");
+    await run(cwd, "./main");
+    await build(cwd, "--without", "inference", "--profile", "profile");
+    expect(await run(cwd, "./main")).toBe("true 13001\n");
+  });
+
+  test.skipIf(!canJoinPages)(
+    "huge pages that a rest has split are joined once they are full again",
+    async () => {
+      using cwd = tempDir("bun-static-peaks", {
+        "main.mjs": `import { readFileSync } from "node:fs";
+const prebuilt = Array.from({ length: 4000 }, (_, n) => (n + ",").padEnd(1000, "x"));
+const size = name => parseInt(readFileSync("/proc/self/smaps_rollup", "utf8").split(name + ":")[1]) >> 10;
+const filled = n => new Uint8Array(6e4 + process.argv.length).fill(n);
+function collect(isDone, most) {
+  for (const end = Date.now() + most; !isDone() && Date.now() < end; ) Bun.gc(true);
+  return isDone();
+}
+async function main() {
+  const blocks = Array.from({ length: 640 }, (_, n) => filled(n));
+  for (let n = 0; n < 64; n++) Bun.gc(true);
+  console.log(collect(() => size("AnonHugePages") >= 24, 3e4));
+  for (let n = 0; n < 640; n += 4) blocks[n] = undefined;
+  blocks.length = 400;
+  for (let n = 0; n < 100 && size("AnonHugePages") > 4; n++) await Bun.sleep(500);
+  const wasSplit = size("AnonHugePages") <= 4, untouched = new Uint8Array(7e6);
+  for (let n = 0; n < 7e6; n += 1e6) untouched[n] = 1;
+  const before = size("Anonymous");
+  console.log(wasSplit, collect(() => size("Anonymous") > before + 3, 1e3));
+  for (let n = 0; n < 400; n += 4) blocks[n] = filled(n);
+  console.log(collect(() => size("AnonHugePages") >= 16, 3e4), blocks.every((b, n) => b.every(x => x === n % 256)), untouched[0]);
+}
+if (prebuilt[process.argv.length].startsWith("3")) main();`,
+      });
+      await build(cwd, "--without", "inference", "--record", "profile");
+      await run(cwd, "./main");
+      await build(cwd, "--without", "inference", "--profile", "profile");
+      expect(await run(cwd, "./main", "all")).toBe("true\ntrue false\ntrue true 1\n");
+    },
+    300_000,
+  );
+
+  test("the long source of a pattern that the profile has is not copied, even if that was not used", async () => {
+    using cwd = tempDir("bun-static-peaks", {
+      "main.mjs": `${PEAK}
+const [word, ...subjects] = process.argv.slice(2);
+const anonymous = () => /RssAnon:\\s+(\\d+)/.exec(readFileSync("/proc/self/status", "utf8"))[1] >> 10;
+const letters = "[" + "€ab".repeat(1000 * word.length) + "]", middle = Array.from({ length: 100 }, (_, n) => (n || "") + letters).join("|");
+const before = anonymous(), make = (first, last, flags) => new RegExp("^(?:" + first + middle + ")" + last, flags);
+const patterns = [make(word, "one"), make("one", word, "i"), make("one", "two"), make("two", "two"), make("six", "two")];
+console.log(anonymous() - before < 5, subjects.map(s => patterns.map(p => +p.test(s)).join("")).join());`,
+    });
+    await build(cwd, "--without", "inference", "--record", "profile");
+    await run(cwd, "./main", "one");
+    await build(cwd, "--without", "inference", "--profile", "profile");
+    const subjects = ["one€one", "oneAone", "7btwo", "tenaone", "7aten"];
+    expect(await run(cwd, "./main", "one", ...subjects)).toBe("true 11000,01000,00111,00000,00000\n");
+    // These have the same length, and differ at one end.
+    expect(await run(cwd, "./main", "ten", ...subjects)).toEndWith(" 00000,00000,00111,10000,01000\n");
+  });
+
+  test("a loop does not keep the objects that it has replaced", async () => {
+    using cwd = tempDir("bun-static-peaks", {
+      "main.mjs": `${PEAK}
+function rows(count, size) {
+  let last = [0];
+  for (let n = 0; n < count; n++) {
+    const row = [n];
+    for (let k = 0; k < size; k++) row.push(last[0] + k);
+    last = row;
+  }
+  return last.length;
+}
+function states(count, size) {
+  let state = { data: "", turn: 0 };
+  for (let n = 0; n < count; n++) state = { data: Buffer.alloc(8 * size, n), turn: state.turn + 1 };
+  return state.turn;
+}
+function queue(count, size) {
+  let last = [0, null];
+  for (let n = 0; n < count; n++) last = last[1] = [new Array(size).fill(n), null];
+  return last[0].length;
+}
+function descent(count, size) {
+  let last = { children: [] };
+  for (let n = 0; n < count; n++) {
+    const next = { children: [], data: new Array(size).fill(n) };
+    last.children.push(next);
+    last = next;
+  }
+  return last.children.length;
+}
+const [size, count] = process.argv.slice(2).map(Number);
+for (let left = size ? 1 : 3000; left--; ) for (const f of [rows, states, queue, descent].slice(0, count)) f(size ? 1000 : 5, size);
+console.log(peak());`,
+    });
+    await build(cwd, "--record", "profile");
+    await run(cwd, "./main", "0");
+    expect(await build(cwd, "--profile", "profile", "--explain")).toContain("owned by the region");
+    expect(+(await run(cwd, "./main", "100000", "3"))).toBeLessThan(40);
+    // An old node keeps the later ones until a full collection. All of them have 800 MB.
+    expect(+(await run(cwd, "./main", "100000"))).toBeLessThan(120);
+  });
+
+  test("a loop whose objects are all owned still collects what they grow into", async () => {
+    using cwd = tempDir("bun-static-peaks", {
+      "main.mjs": `${PEAK}
+function list(n) { const all = []; while (n--) all.push(n); return all.length; }
+function lists(n) { const all = []; for (const k of [0, 1]) { const one = []; while (one.length < n) one.push(k); all.push(one); } return all.length; }
+function table(n) { const all = new Map(); while (n--) all.set(n, n); return all.size; }
+function record(n) { const o = {}; ${Array.from("abcdefghijklmnopqrstuvwxyz", key => `o.${key} = n;`).join(" ")} return o[process.title]; }
+function* boxed(n) { for (;;) { const all = []; while (all.length < n) all.push(n); yield; all.pop(); } }
+const count = +process.argv[2];
+for (const f of [list, lists, table, record]) for (let left = count; left--; ) f(40);
+let left = count;
+for (const _ of boxed(40)) if (!left--) break;
+console.log(peak());`,
+    });
+    for (const flags of [
+      ["--without", "inference"],
+      ["--record", "profile"],
+      ["--profile", "profile"],
+    ]) {
+      await build(cwd, ...flags);
+      expect(+(await run(cwd, "./main", "500000"))).toBeLessThan(flags[0] === "--record" ? Infinity : 40);
+    }
+  });
+
+  test("a loop that fills a pile does not keep its earlier turns", async () => {
+    using cwd = tempDir("bun-static-peaks", {
+      "main.mjs": `${PEAK}
+const text = process.argv[2].repeat(2000);
+const field = n => text.split(",")[n & 7].length;
+for (let left = +process.argv[3]; left--; ) globalThis.last = field(left);
+console.log(peak());`,
+    });
+    await build(cwd, "--record", "profile");
+    await run(cwd, "./main", "abcdefghi,", "300");
+    await build(cwd, "--profile", "profile");
+    expect(+(await run(cwd, "./main", "abcdefghi,", "30000"))).toBeLessThan(40);
+  });
+
+  test("symbols that are each the key of one object do not pile up, and later ones still share shapes", async () => {
+    using cwd = tempDir("bun-static-peaks", {
+      "main.mjs": `${PEAK}
+const kept = [];
+for (let n = 0; n < +process.argv[2]; n++) {
+  const key = Symbol("a description that takes some room, " + n);
+  globalThis.last = { [key]: n };
+  if (n % 5000 === 0) kept.push(last);
+}
+const late = Symbol(process.argv[2]);
+globalThis.last = Array.from({ length: process.argv[2] / 4 }, (_, n) => ({ n, [late]: n }));
+const isWhole = (o, n) => Reflect.ownKeys(o).map(key => key.description.slice(36) + o[key]).join() === \`\${5000 * n}\`.repeat(2);
+console.log(kept.every(isWhole) ? peak() : NaN);`,
+    });
+    await build(cwd);
+    expect(+(await run(cwd, "./main", "2000000"))).toBeLessThan(70);
+  });
+
+  test("a sum with a line of a long text does not keep the text", async () => {
+    using cwd = tempDir("bun-static-peaks", {
+      "main.mjs": `${PEAK}
+globalThis.kept = [];
+for (let n = 0; n < 200; n++) {
+  let text = "";
+  while (text.length < 3e6) text += process.argv[2].repeat(2000) + "\\n";
+  kept.push((globalThis.line = text.slice(0, 2000)) + "\\n");
+}
+console.log(peak());`,
+    });
+    await build(cwd);
+    expect(+(await run(cwd, "./main", "a"))).toBeLessThan(150);
+  });
+
+  test("a long JSON text takes a short ending without a copy", async () => {
+    using cwd = tempDir("bun-static-peaks", {
+      "main.mjs": `${PEAK}
+const text = JSON.stringify(Array(40_000).fill(process.argv[2].repeat(1000)));
+const before = peak();
+globalThis.kept = [text, text + "\\n"];
+console.log(peak() - before);`,
+    });
+    await build(cwd);
+    for (const letter of "a\u3042") expect(+(await run(cwd, "./main", letter))).toBeLessThan(10);
+  });
+
+  test.each([[[]], [["--check"]]])("sums with a long JSON text stay apart %j", async flags => {
+    using cwd = tempDir("bun-static-peaks", {
+      "main.mjs": `let seed = process.argv.length;
+const below = n => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) >>> 8) % n;
+const pick = list => list[below(list.length)];
+const piece = () => pick("abc\\xe9\\u3042").repeat(below(pick([3, 40, 1100, 10_000])));
+for (let round = 0; round < 1500; round++) {
+  const size = pick([65_400, 131_000, 180_000]) + below(pick([200, 9000]));
+  const value = below(3) ? [pick('a"\\u3042').repeat(size)] : Array(size >> 1).fill(7);
+  const all = [JSON.stringify(value)];
+  for (let n = 0; n < 6; n++) {
+    let text = pick(all);
+    switch (below(6)) {
+      case 0: text = piece() + text; break;
+      case 1: text = \`\${text}\\n\${piece()}\`; break;
+      case 2: text = text.slice(below(2), text.length - below(2)) + piece(); break;
+      case 3: for (let left = below(3000); left--; ) text += left; break;
+      case 4: text = Object.keys({ [text]: 1 })[0];
+      default: text += piece();
+    }
+    all.push(text);
+  }
+  console.log(all.map(text => Bun.hash.crc32(text)).join(), JSON.parse(all[0]).length);
+}`,
+    });
+    await build(cwd, ...flags);
+    expect(await run(cwd, "./main")).toBe(await run(cwd, bunExe(), "main.mjs"));
+  });
+
+  test("a long text is compressed in pieces, with the same result", async () => {
+    using server = Bun.serve({
+      port: 0,
+      async fetch(request) {
+        const bytes = await request.bytes();
+        if (request.url.endsWith("moved")) return Response.redirect("/", 307);
+        return Response.json([bytes.length, Bun.hash.crc32(bytes), Bun.hash.crc32(unzipSync(bytes))]);
+      },
+    });
+    using cwd = tempDir("bun-static-peaks", {
+      "main.mjs": `${PEAK}
+const [url, measures] = process.argv.slice(2);
+let seed = 1;
+const below = n => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) >>> 8) % n;
+const noise = (size, range) => Buffer.alloc(size).map(() => below(range));
+const post = async (body, compress, path = "") => (await fetch(url + path, { method: "POST", body, compress })).json();
+const makers = [
+  size => noise(size, 256).toString("base64"),
+  size => noise(size, 256).toString("latin1"),
+  size => noise(size, 256).toString("utf16le"),
+  size => Array.from(noise(size, 5), n => ["😀", "😁", "€", "é", '"'][n]).join(""),
+  size => noise(size, 3).join(""),
+  size => noise(1 + below(40_000), 128).toString().repeat(1 + (size >> 14)),
+];
+if (measures === "time") {
+  const list = ['€€"😀'.repeat(3e6)], now = () => process.cpuUsage().user;
+  const time = async (make, start = now()) => (await post(make(JSON.stringify(list)), "gzip"), now() - start);
+  console.log((await time(text => text)) / (await time(text => Buffer.from(text))));
+} else if (measures) {
+  const body = (await post("first", "gzip"), makers[0](3e5).repeat(100));
+  const before = (body.indexOf("?"), peak());
+  console.log((await post(body, "gzip"), peak() - before));
+} else
+  for (let round = 0; round < 99; round++) {
+    const parts = Array.from({ length: 1 + below(4) }, () => makers[below(6)](100_000 + below(400_000)));
+    const make = [() => parts.join(""), () => parts.reduce((a, b) => a + b), () => JSON.stringify(parts), () => parts[0] + JSON.stringify(parts) + "é"][below(4)];
+    const [text, bytes] = [make(), Buffer.from(make())];
+    const compress = round % 11 < 10 ? { encoding: below(2) ? "gzip" : "deflate", level: round % 11 } : "gzip";
+    // The second text goes to a thread.
+    const [first, ...others] = await Promise.all([post(text, compress, below(5) ? "" : "moved"), post(make(), compress), post(bytes, compress)]);
+    console.log(others.every(other => other.join() === first.join()), first[2] === Bun.hash.crc32(bytes));
+  }`,
+    });
+    await build(cwd);
+    expect(await run(cwd, "./main", server.url.href)).toBe("true true\n".repeat(99));
+    expect(+(await run(cwd, "./main", server.url.href, "measure"))).toBeLessThan(55);
+    // One long string is not escaped again for each piece.
+    expect(+(await run(cwd, "./main", server.url.href, "time"))).toBeLessThan(3);
+  });
+
+  test("a long body takes the room of the last, once that has been sent", async () => {
+    const server = createServer(async (request, response) => {
+      if (request.url === "/early") (response.writeHead(200).write(" "), await Bun.sleep(200));
+      const bytes = Buffer.concat(await request.toArray().catch(() => []));
+      if (request.url === "/moved") return void response.writeHead(307, { location: "/early" }).end();
+      if (request.url === "/slow") await Bun.sleep(100);
+      response.end(`${Bun.hash.crc32(bytes.length && request.headers["content-encoding"] ? unzipSync(bytes) : bytes)}`);
+    });
+    await once(server.listen(0), "listening");
+    using _ = { [Symbol.dispose]: () => void server.close() };
+    using cwd = tempDir("bun-static-peaks", {
+      "main.mjs": `${PEAK}
+const [url, measures] = process.argv.slice(2);
+let seed = 1;
+const below = n => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) >>> 8) % n;
+const pieces = [2, 256, 256].map(range => Buffer.alloc(75e3).map(() => below(range)).toString("base64"));
+const text = (count, kind) => JSON.stringify([seed, "€", Array(count).fill(pieces[kind])]);
+const post = (path, body, compress, signal) => fetch(url + path, { method: "POST", body, compress, signal });
+if (measures === "changed") {
+  const body = "é".repeat(4e5), [first, second] = process.argv.slice(4);
+  delete globalThis[first], (Buffer[second] = s => s.length);
+  console.log((await (await post("", body)).json()) === Bun.hash.crc32(Buffer.from(body)));
+} else if (measures) {
+  const before = (await post("", text(9, 1), "gzip"), peak());
+  for (let n = 0, isDone; n < 12; n++, isDone = false) {
+    post("slow", text(200 + n, 1), measures === "gzip").then(() => (isDone = true));
+    // The body gets old.
+    for (; !isDone; await new Promise(setImmediate)) globalThis.last = Array.from({ length: 999 }, (_, k) => [k]);
+  }
+  console.log(peak() - before);
+} else
+  await Promise.all([1, 2].map(async () => {
+    for (let round = 0; round < 40; round++) {
+      const body = text(below(2) ? 3 + below(20) : 80 + below(20), below(3)) + ["", "", "\\ud800"][below(3)];
+      if (!below(6)) await post("", body, true, AbortSignal.timeout(below(9))).catch(() => {});
+      (await post(["", "early", "moved"][below(3)], body, !below(2))).json().then(sum => console.log(sum === Bun.hash.crc32(Buffer.from(body))));
+    }
+  }));`,
+    });
+    await build(cwd);
+    const url = `http://localhost:${(server.address() as { port: number }).port}/`;
+    expect(await run(cwd, "./main", url)).toBe("true\n".repeat(80));
+    expect(await run(cwd, "./main", url, "changed", "WeakRef", "byteLength")).toBe("true\n");
+    for (const coding of ["none", "gzip"]) expect(+(await run(cwd, "./main", url, coding))).toBeLessThan(32);
+  });
+
+  test("a body that zstd only compresses in steps", async () => {
+    using server = Bun.serve({
+      port: 0,
+      fetch: async request => Response.json(Bun.zstdDecompressSync(await request.bytes()).length),
+    });
+    using cwd = tempDir("bun-static-peaks", {
+      "main.mjs": `const init = { method: "POST", body: "a".repeat(1e6), compress: { encoding: "zstd", level: 9 } };
+console.log(await (await fetch(process.argv[2], init)).text());`,
+    });
+    await build(cwd);
+    expect(await run(cwd, "./main", server.url.href)).toBe("1000000\n");
+  });
+
+  test("dropped contexts are freed, and others stay contexts", async () => {
+    using cwd = tempDir("bun-static-peaks", {
+      "main.mjs": `${PEAK}
+import vm from "node:vm";
+const kept = [];
+for (let n = 0; n < 1000; n++) {
+  const sandbox = vm.createContext(Object.assign(Object.create(null), { n }));
+  vm.runInContext("let list = new Array(1e5).fill(n)", sandbox);
+  if (n % 100 === 0) kept.push(sandbox);
+  await new Promise(setImmediate);
+}
+const code = "list[5] + this.constructor.constructor('return typeof process')()";
+console.log(JSON.stringify([peak(), kept.map(sandbox => vm.runInContext(code, sandbox))]));`,
+    });
+    await build(cwd);
+    const [peak, results] = JSON.parse(await run(cwd, "./main"));
+    expect(results).toEqual(Array.from({ length: 10 }, (_, n) => `${100 * n}undefined`));
+    expect(peak).toBeLessThan(400);
+  });
+
+  test.each([[[]], [["--check"]]])("a weak entry that only the engine leads to keeps its context %j", async flags => {
+    using cwd = tempDir("bun-static-peaks", {
+      "main.mjs": `import vm from "node:vm";
+function make() {
+  const sandbox = vm.createContext({});
+  return (vm.runInContext("let state = 42", sandbox), sandbox);
+}
+const [put, take, ignore] = vm.runInNewContext("const all = []; [x => all.push(x) - 1, n => all[n], () => {}]");
+const [map, key] = [new WeakMap(), {}];
+const keyFor = (value, own = {}) => (map.set(own, value), own);
+const ways = [
+  [() => keyFor(make()), own => map.get(own)],
+  [() => ({ own: keyFor(make()) }), holder => map.get(holder.own)],
+  [() => keyFor(keyFor([make()])), own => map.get(map.get(own))[0]],
+  [() => ({ other: new WeakMap().set(key, make()) }), holder => holder.other.get(key)],
+  [() => keyFor(new WeakMap().set(key, make())), own => map.get(own).get(key)],
+];
+const ids = ways.map(([hide]) => [put(hide()), put(hide()), put(hide())]);
+for (let n = 0; n < 600; n++) {
+  ignore(...Array.from({ length: 100 }, () => ({})));
+  await new Promise(setImmediate);
+}
+console.log(ways.flatMap(([, find], n) => ids[n].map(id => vm.isContext(find(take(id))))).join());`,
+    });
+    await build(cwd, ...flags);
+    expect(await run(cwd, "./main")).toBe(`${Array(15).fill(true)}\n`);
+  });
+});

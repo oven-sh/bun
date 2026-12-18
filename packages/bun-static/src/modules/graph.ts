@@ -1,0 +1,278 @@
+// The files of a program, and which of them can simply stand in a row.
+
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { createRequire, isBuiltin } from "node:module";
+import { dirname, join } from "node:path";
+import type { Contents } from "../computed";
+import { nearest, virtualPath } from "../loader";
+import type { Undeclared } from "../sloppy";
+import { awaitsIn, type Node } from "../scope";
+import { compilerOptionsFor, File, loaderFor, NeedsBundler, typeIn, PARSERS, type Request } from "./file";
+
+export interface Host {
+  entry: string;
+  /** What `Bun.main` is at run time. */
+  script: string;
+  readsDisk: boolean;
+  /** Edits the paths of workers and data, and what a package computes. */
+  reveal(path: string, text: string): string;
+  /** Embeds a file, and gives its path at run time. */
+  embed(path: string): Promise<string>;
+  /** What computed names may mean. */
+  contents(): Promise<Contents>;
+  /** Where the bundler has found a name that is no relative path. */
+  resolved(path: string, name: string, isRequired: boolean): string | undefined;
+  /** Whether the bundler had no need of the file, or of that declaration in it. */
+  isDropped(path: string, name?: string): boolean;
+}
+
+/** The engine asks these for what the build has not found. */
+export const PLUGIN =
+  /\b(Bun|["']bun["']\))\.plugin\b|^(?=[^]*((from |\b(require|import)\()["']bun["']|= Bun;))[^]*\bplugin(\(| as |: \w+ \} =)|\bplugin\b[^{};]*\} from ["']bun["']|\bplugin\(\{|\bmock\.module\(/;
+/** Of all files together, in bytes. */
+const MAX_LINKED_SOURCE = 32_000_000;
+
+export function reach<T>(from: Iterable<T>, next: (x: T) => Iterable<T>) {
+  const found = new Set(from);
+  for (const x of found) for (const other of next(x)) found.add(other);
+  return found;
+}
+export const withDependencies = (files: Iterable<File>) => reach(files, file => file.dependencies);
+export function inOrder(files: Iterable<File>, seen = new Set<File>(), order: File[] = []) {
+  for (const file of files)
+    if (!seen.has(file)) (seen.add(file), inOrder(file.dependencies, seen, order), order.push(file));
+  return order;
+}
+
+const formOf = (type?: string) => (!type ? "" : type === "json" ? type : "typed");
+const hasPackages = (path: string): boolean =>
+  existsSync(join(path, "node_modules")) || (path !== "/" && hasPackages(dirname(path)));
+export function resolveName(name: string, from: string, isRequired = false) {
+  const isLocal = () => {
+    const { paths = {}, baseUrl } = compilerOptionsFor(from);
+    const own = /"name":\s*"(.+?)"/.exec(nearest("package.json", from))?.[1];
+    return baseUrl || [own ?? [], Object.keys(paths!)].flat().some(key => name.startsWith(key.split("*")[0]));
+  };
+  try {
+    // Without a directory of packages, Bun would download one.
+    if (!/^[./#]|^file:/.test(name) && !hasPackages(from) && !isLocal()) return;
+    return isRequired ? createRequire(from).resolve(name) : Bun.resolveSync(name, dirname(from));
+  } catch {}
+}
+
+export class Graph {
+  #files = new Map<string, File>();
+  #size = 0;
+  #depthOfRequire = 0;
+  #hasUnknownName = false;
+  entry!: File;
+  undeclared: Undeclared = new Map();
+  /** The requests that computed names may make. */
+  guesses = new Map<File, Request[]>();
+  /** Whether a computed name comes with options, such as `{ type: "json" }`. */
+  asksForTypes = false;
+
+  constructor(
+    public host: Host,
+    public hasPlugins = false,
+  ) {}
+  get files() {
+    return [...this.#files.values().filter(file => file.format !== "host")];
+  }
+  /** Whether one of the program's own files has a match. */
+  spells(pattern: RegExp) {
+    return this.#files.values().some(file => file.isOwn && file.origins && pattern.test(file.text));
+  }
+
+  async #read(path: string, query = "", type?: string, form = "") {
+    if (/\b(worker|sharedworker|url|inline)\b/.test(query)) throw new NeedsBundler();
+    const loader = query === "?raw" ? "text" : loaderFor(path, type);
+    const key = `${loader} ${form} ${path}${query}`;
+    if (this.#files.has(key)) return this.#files.get(key)!;
+    const file = new File(path, query, loader, form);
+    this.#files.set(key, file);
+    if (loader === "file") return Object.assign(file, { value: await this.host.embed(path) });
+    if ((this.#size += statSync(path).size) > MAX_LINKED_SOURCE) throw new NeedsBundler();
+    if (loader !== "code") {
+      if (!Object.hasOwn(PARSERS, loader)) throw new NeedsBundler();
+      try {
+        return Object.assign(file, { value: PARSERS[loader](await Bun.file(path).text()) });
+      } catch (error: any) {
+        return file.breakWith(`new SyntaxError(${JSON.stringify(error.message)})`);
+      }
+    }
+    await file.readCode(text => this.host.reveal(path, text), this.undeclared);
+    for (const request of file.requests) request.target = await this.#follow(file, request);
+    return file;
+  }
+  async #follow(from: File, { name, kind, type }: Omit<Request, "target">) {
+    const ofHost = () => this.#files.getOrInsertComputed(name, () => Object.assign(new File(name), { format: "host" }));
+    if (isBuiltin(name)) return ofHost();
+    if (name.startsWith("data:")) throw new NeedsBundler();
+    const [, bare, query] = /^([^?]*)(.*)/s.exec(name)!;
+    const isRequired = kind === "require" || kind === "resolve";
+    const path = this.host.resolved(from.path, name, isRequired) ?? resolveName(bare, from.path, isRequired);
+    if (path?.[0] === "/") {
+      if (kind === "resolve") return new File(path);
+      this.#depthOfRequire += +isRequired;
+      // CommonJS runs once, whatever its type.
+      const code = loaderFor(path, type) === "code" ? await this.#read(path, query, type) : undefined;
+      const file = code?.format === "cjs" ? code : await this.#read(path, query, type, isRequired ? "" : formOf(type));
+      const isSync = this.#depthOfRequire > 0 && kind !== "import";
+      this.#depthOfRequire -= +isRequired;
+      // An asynchronous load goes by the package, and not by the extension.
+      const differs = file.isUnmarked && !isSync && path !== this.host.entry && nearest("package.json", path);
+      return differs ? this.#read(path, query, type, "import") : file;
+    }
+    if (
+      path ||
+      (kind !== "statement" &&
+        (this.host.readsDisk || (from.isOwn ? this.hasPlugins : PLUGIN.test(from.text)) || /^\/|^[\w-]+:/.test(name)))
+    )
+      return ofHost();
+    const error = `__notFound(${[name, virtualPath(from.path, this.host.entry), !isRequired].map(x => JSON.stringify(x))})`;
+    return this.#files.getOrInsertComputed(error, () => new File(name).breakWith(error));
+  }
+
+  async read() {
+    this.entry = await this.#read(this.host.entry, "", "js");
+    if (this.entry.isBroken) throw new NeedsBundler();
+  }
+  /** What AOT has found for `require.resolve`. */
+  resolved: { from: File; name: string; path: string }[] = [];
+  /** Adds what only computed names lead to. */
+  async readGuesses() {
+    const contents = await this.host.contents();
+    this.#hasUnknownName = !!contents.hasUnknownName;
+    for (const file of this.#files.values())
+      for (const { name, kind, type, file: path } of (file.isOwn && file.origins && contents.get(file.path)) || []) {
+        if (kind === "require-resolve" && contents.has(path)) this.resolved.push({ from: file, name, path });
+        // AOT gives no type for a file that the parser of that type refuses.
+        const types = new Set(file.computedImports.map(n => typeIn(n.options, "with", "type")));
+        const isComputed = kind === "dynamic-import" && !file.requests.some(other => other.name === name);
+        const only = (isComputed && types.size === 1 && [...types][0]) || undefined;
+        const request = { name, kind: kind === "require-call" ? "require" : "import", type: type ?? only } as const;
+        if (kind === "require-call" || kind === "dynamic-import")
+          this.guesses.getOrInsert(file, []).push({ ...request, target: await this.#follow(file, request) });
+      }
+    const named = new Set(contents.values().flatMap(list => list.map(({ file }) => file)));
+    for (const path of contents.keys())
+      if (!named.has(path) && existsSync(path) && !this.files.some(file => file.path === path))
+        this.guesses.getOrInsert(this.entry, []).push({ name: path, kind: "require", target: await this.#read(path) });
+    const isRead = new Set(this.files.map(file => file.path));
+    for (const path of contents.keys())
+      if (!isRead.has(path) && existsSync(path) && !path.includes("/node_modules/")) await this.#read(path);
+    this.asksForTypes = this.files.some(
+      file => file.computedImports.some(n => n.options) || file.loaders.some(n => n.parent.arguments?.[1]),
+    );
+    const known = this.asksForTypes ? [...Object.keys(PARSERS), "file"] : [];
+    const types = known.filter(type => this.spells(RegExp(`"${type}"`)));
+    const asked = [
+      ...this.guesses.values(),
+      ...this.files.map(file => file.requests.filter(r => r.kind !== "statement" && !r.node)),
+    ];
+    for (const { path, query, loader, isOwn, isUnmarked, isBroken } of new Set(
+      asked.flat().map(request => request.target),
+    )) {
+      if (isUnmarked && nearest("package.json", path)) await this.#read(path, query, undefined, "import");
+      // A file that is not of the type that was asked for may only happen to fit the pattern.
+      for (const type of isOwn && loader && loaderFor(path) !== "code"
+        ? isBroken
+          ? types
+          : [undefined, ...types]
+        : [])
+        for (const form of ["", formOf(type)]) await this.#read(path, query, type, form);
+    }
+  }
+  /** The program's own files get the loader's version of node:module. */
+  replaceHostModule() {
+    const file = Object.assign(new File("node:module"), { text: "__Module", value: require("node:module") });
+    this.#files.set(file.text, file);
+    for (const request of this.files.flatMap(file => (file.isOwn ? file.requests : [])))
+      if (/^(node:)?module$/.test(request.name) && request.kind !== "resolve") request.target = file;
+  }
+  /** Whether CommonJS files queue jobs that run before the first ES module does. */
+  get startsWithJobs() {
+    const first = inOrder([this.entry]).filter(file => file.format === "cjs" && file !== this.entry);
+    return reach(first, file => this.targetsOf(file, "require"))
+      .values()
+      .some(file => file.isOwn && file.startsJobs);
+  }
+
+  targetsOf(file: File, ...kinds: Request["kind"][]) {
+    const requests = [...file.requests, ...(this.guesses.get(file) ?? [])];
+    return requests.flatMap(({ kind, target }) => (kinds.includes(kind) && target.format !== "host" ? target : []));
+  }
+  /** The data of which statements only take members. The rest is not for the executable, so no computed name finds it. */
+  findPartial() {
+    const files = this.#hasUnknownName ? [] : this.files;
+    const stated = files.flatMap(file => this.targetsOf(file, "statement"));
+    const whole = files.flatMap(file => [
+      ...this.targetsOf(file, "require", "import"),
+      ...file.imports.values().flatMap(({ name, request }) => (name === "default" ? [request.target] : [])),
+    ]);
+    const paths = new Set(whole.map(file => file.path));
+    return new Set(stated.filter(file => file.format === "data" && !paths.has(file.path)));
+  }
+  #cyclic = new Map<File, boolean>();
+  /** Whether it may be asked for while it is being loaded. */
+  isCyclic(file: File) {
+    const next = (file: File) => this.targetsOf(file, "statement", "require");
+    return this.#cyclic.getOrInsertComputed(file, () => reach(next(file), next).has(file));
+  }
+
+  #nesting?: File[];
+  /** The program's own CommonJS files that may load a module while they are being imported. */
+  get nesting() {
+    const required = (file: File) => this.targetsOf(file, "require");
+    return (this.#nesting ??= [...new Set(this.files.flatMap(file => this.targetsOf(file, "statement")))].filter(
+      file =>
+        file.isOwn &&
+        file.format === "cjs" &&
+        reach([file], required)
+          .values()
+          .some(f => f.format === "esm" && f.dependencies.length),
+    ));
+  }
+  /** Whether such a load may finish that of the entry, which then runs inside it. */
+  get mayRunEntryInside() {
+    const imported = withDependencies([this.entry]);
+    return this.entry.format === "esm" && this.nesting.some(file => imported.has(file) && this.isCyclic(file));
+  }
+
+  /** The modules that a `require` may have to finish, and their awaits. Only expressions can become yields. */
+  findStepped() {
+    const required = this.files.flatMap(file => file.requests.filter(r => r.kind === "require" && r.node));
+    const files = withDependencies(required.map(({ target }) => target)).difference(withDependencies([this.entry]));
+    const stepped = new Map<File, Node[]>();
+    for (const file of files) {
+      const found = file.awaits ? file.body.flatMap(awaitsIn) : [];
+      if (found.length && found.every(n => n.type === "AwaitExpression")) stepped.set(file, found);
+    }
+    return stepped;
+  }
+
+  /** The ES modules that always run in the same order at the start. Their statements can be the program's own. */
+  findFlat() {
+    const { entry, files } = this;
+    const order = inOrder([entry]).filter(file => file.format === "esm");
+    const required = withDependencies(files.flatMap(file => this.targetsOf(file, "require")));
+    const imported = withDependencies(files.flatMap(file => this.targetsOf(file, "import")));
+    // A module that waits holds up only those that import it, and not around a cycle.
+    const awaitedBy = (file: File) => file.dependencies.filter(other => order.indexOf(other) < order.indexOf(file));
+    const isOvertaken = (file: File, n: number) =>
+      file.awaits &&
+      (required.has(file) ||
+        (file === entry
+          ? files.some(other => this.targetsOf(other, "import").includes(entry))
+          : this.isCyclic(file) ||
+            order.slice(n).some(later => imported.has(later) || !reach([later], awaitedBy).has(file))));
+    let end =
+      this.startsWithJobs || this.mayRunEntryInside
+        ? 0
+        : order.findIndex((file, n) => isOvertaken(file, n) || (file.disposes && file !== entry)) >>> 0;
+    for (let n = Math.min(end, order.length); n--;)
+      if (order[n].dependencies.some(other => order.indexOf(other) >= end)) end = n;
+    return new Set(order.slice(0, end).filter(file => !required.has(file)));
+  }
+}

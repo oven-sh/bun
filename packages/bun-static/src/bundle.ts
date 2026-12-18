@@ -1,0 +1,863 @@
+// Makes one script of a program, and finds the files that `bun compile` would put next to it.
+
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { createRequire, isBuiltin } from "node:module";
+import { dirname, join, relative, resolve } from "node:path";
+import { COMPUTES, contentsByAOT, contentsOf, READS, revealComputed, startsThread, type Contents } from "./computed";
+import { isProvided, replaceInCode } from "./library";
+import {
+  COMMON_JS_ENTRY,
+  emulateLoader,
+  exportsOf,
+  isInModulePackage,
+  LINK,
+  nearest,
+  packageOf,
+  returns,
+} from "./loader";
+import {
+  assignsFields,
+  define,
+  isUnfinished,
+  loaderOf,
+  NeedsBundler,
+  transpile,
+  withoutInjected,
+  withoutWrapper,
+  WRAPPED,
+} from "./modules/file";
+import { reach, resolveName } from "./modules/graph";
+import { linkModules } from "./modules/link";
+import { declaresReserved, showsLoader } from "./modules/signs";
+import { lastUpTo, Origins, OwnOrigins, shownPath } from "./origins";
+import { statementsOf } from "./parse";
+import { boundNames, children, useNames, type Node } from "./scope";
+import { cutsOf, findInCode, hasInCode, matchesInCode } from "./skim";
+import { applyEdits, ODD_NAMES, resolveAlone, respell, saysUseStrict, WITH, type Edit } from "./sloppy";
+
+/** Where the engine's program and its files are at run time. */
+export const EMBEDDED = "/$bunfs/root/";
+/** Loading one of these makes the queue of ticks, which changes when the first one runs. */
+export const LOADS_STREAMS =
+  /(module|require)\("(node:)?(crypto|fs|http[2s]?|net|stream(\/promises)?|tls|zlib)"\)|__compiled_node_stream/;
+export const IMPORTS_STREAMS = "/* It imports streams. */";
+export const workerName = (n: number) => `static-worker-${n}.mjs`;
+
+export interface Bundle {
+  /** Without types, imports or exports. */
+  source: string;
+  /** The entry points of worker threads. */
+  workers: string[];
+  assets: Bun.BuildArtifact[];
+  /** Files that the program reads, and whether it needs more than their names. */
+  data?: Map<string, boolean>;
+  origins: Origins;
+  metafile?: Bun.BuildMetafile;
+  /** As `cutsOf` gives them, if they are known. */
+  cuts?: number[];
+}
+
+const HIDES_IMPORTS = new RegExp(
+  `\\bcreateRequire(\\)?\\(| as )|\\b__require\\(|\\bmeta\\.require\\(|${COMPUTES.source}`,
+);
+/** AOT may find a worker here that `revealImports` has not. */
+const HIDES_WORKERS =
+  /\bnew [\w.]*Worker\d*\((?!"\/\$bunfs)|\bextends [\w.]*Worker\d*\b|\bWorker( as |: )(?!Worker\d)|= [\w.]*Worker;|\bWorker\d*\([^;]*\bpreload\b/;
+/** Many names end in that word, and only this one can be the host's. */
+const NAMES_WORKER = /\bWorker\d*\b(?<=(\.|[={,(:?|&]\s*|new |extends )Worker\d*)/;
+const CODE_ASSET = /^\/\/ (.+\.[cm]?[jt]sx?)\nvar (\w+_default\d*) = "\/\$bunfs\//gm;
+const OWN_REQUIRE = /\b(var|let|const|function) require\b|(?<![.\w$])require (\?\?|\|\|)?= /;
+const THIS_FILE = /^(new URL\(|[\w.]*fileURLToPath\()?(import\.meta\.(url|path|filename)|__filename)\)?$/;
+const THIS_DIRECTORY =
+  /^(new URL\(.\.(\/[\w.-]*)?., *import\.meta\.url\)|(__dirname|import\.meta\.dir\w*) \+ .\/[\w.-]*.|[\w.]*pathToFileURL\(__filename\))(\.href)?$/;
+const BESIDE =
+  /^(?:new URL\((["'])(.+?)\1, *import\.meta\.url\)(?:\.href)?|(["'])(\..+?)\3|[\w.]*(?:join|resolve)\((?:__dirname|import\.meta\.dir\w*), *(["'])(.+?)\5\))$/;
+
+/** Spells out the imports that the bundler would not see. */
+function revealImports(path: string, source: string, workers: string[], entry: string, isLinked: boolean) {
+  // A package may be the output of a bundler, which has renamed `createRequire` or calls it in another chunk.
+  const maker = packageOf(path) && /\bcreateRequire as ([\w$]+)/.exec(source)?.[1];
+  const importsRequire = packageOf(path) && /^import \{[^}]*\b__require\s*(,[^}]*)?\} from ["']\./m.test(source);
+  if (!maker && !importsRequire && !/createRequire\)?\(|meta\.require\(|\bWorker\(/.test(source)) return source;
+  const all: Node[] = [];
+  const starts: number[] = [];
+  const collect = (n: Node) => {
+    const first = n.source ?? n.arguments?.[0];
+    if (
+      n.init?.callee?.end - n.init?.start >= "createRequire".length ||
+      (maker && (n.init ?? n).callee?.name === maker) ||
+      (first &&
+        (n.type !== "CallExpression" ||
+          /Literal|Binary/.test(first.type) ||
+          n.callee.expressions ||
+          /req/i.test((n.callee.callee ?? n.callee.property ?? n.callee).name)))
+    )
+      all.push(n);
+    children(n).forEach(collect);
+  };
+  const exports: Node[] = [];
+  for (const s of statementsOf(source)) {
+    if (s.type === "ExportNamedDeclaration" && !s.source && !s.declaration?.id) exports.push(s);
+    starts.push(s.start);
+    collect(s);
+  }
+  const text = (n: Node) => source.slice(n.start, n.end);
+  const makesRequire = (n?: Node) =>
+    n?.type === "CallExpression" &&
+    n.arguments.length === 1 &&
+    (text(n.callee) === maker ||
+      /^(\(0, ?)?((require|[\w.]*getBuiltinModule)\(.(node:)?module.\))?[\w.]*createRequire\)?$/.test(
+        text(n.callee),
+      )) &&
+    (THIS_FILE.test(text(n.arguments[0])) || THIS_DIRECTORY.test(text(n.arguments[0])));
+  const edits: Edit[] = [];
+  const requires = new Set(["import.meta.require"]);
+  const shadowed = new Map<number, Set<number>>();
+  /** Minified code has many variables of each name. */
+  const isShadowed = (callee: Node) =>
+    !!callee.name &&
+    shadowed
+      .getOrInsertComputed(starts[lastUpTo(starts, callee.start)], start => {
+        const [ours, uses] = [new Set(), [] as Node[]];
+        const visit = (n: Node) => {
+          if (n.type === "VariableDeclarator" && makesRequire(n.init)) ours.add(n.id.v);
+          if (n.v && requires.has(n.name)) uses.push(n);
+          children(n).forEach(visit);
+        };
+        visit(resolveAlone(statementsOf(source, start).next().value));
+        return new Set(uses.filter(n => !ours.has(n.v)).map(n => n.start));
+      })
+      .has(callee.start);
+  /** The bundler only follows a `require` that is not declared. */
+  function undeclare(n: Node) {
+    const specifiers = exports.flatMap(s => s.specifiers).filter(e => e.local.name === "require");
+    const statement = exports.find(s => s.declaration?.declarations.includes(n));
+    edits.push([n.start, n.end, `__createdRequire = ${statement || specifiers.length ? "require" : 0}`]);
+    for (const e of specifiers) edits.push([e.start, e.end, `__createdRequire as ${text(e.exported)}`]);
+    if (statement) edits.push([statement.end, statement.end, ";export { __createdRequire as require };"]);
+  }
+  for (const n of all.filter(n => n.type === "VariableDeclarator" && n.id.name && makesRequire(n.init)))
+    n.id.name === "require" ? undeclare(n) : requires.add(n.id.name);
+  for (const n of all) {
+    const first: Node | undefined = n.type === "ImportExpression" ? n.source : n.arguments?.[0];
+    // Only the bundler would take `bun:os` for `os`.
+    if (!first || (/^bun:/.test(first.value) && !isBuiltin(first.value))) continue;
+    if (startsThread(n, path, source)) {
+      const named = BESIDE.exec(text(first));
+      const file = /^(Bun\.main|process\.argv\[1\])$/.test(text(first))
+        ? entry
+        : THIS_FILE.test(text(first))
+          ? path
+          : named && resolve(dirname(path), named[2] ?? named[4] ?? named[6]);
+      if (!file || !existsSync(file)) continue;
+      if (!workers.includes(file)) workers.push(file);
+      edits.push([first.start, first.end, JSON.stringify(EMBEDDED + workerName(workers.indexOf(file)))]);
+    } else if (text(n.callee ?? n) === "import.meta.require" && /^bun:/.test(first.value) && !isBuiltin(first.value))
+      continue;
+    else if (n.type === "CallExpression" && requires.has(text(n.callee)) && !isShadowed(n.callee))
+      edits.push([n.callee.start, n.callee.end, "require"]);
+    else if (importsRequire && n.callee?.name === "__require" && /^[\w@]/.test(first.value ?? ""))
+      edits.push([n.callee.start, n.callee.end, "require"]);
+    else if (makesRequire(n)) edits.push([n.start, n.end, "require"]);
+  }
+  // These would all mean the file's own variable of that name.
+  const edited = applyEdits(source, edits);
+  return isLinked || OWN_REQUIRE.test(edited)
+    ? applyEdits(
+        source,
+        edits.filter(edit => !/^require$|__created/.test(edit[2])),
+      )
+    : edited;
+}
+
+const LARGE_FILE = 100_000;
+/** AOT would take too long to say what a larger bundle has. */
+export const MAX_ASKED_SOURCE = 16_000_000;
+/** Below this, its answer takes a second or two. */
+const MAX_CHEAP_SOURCE = 1_000_000;
+const lacksExports = (source: string) =>
+  !new Set(source.match(/(?<![\w$.])exports_\w+/g)).isSubsetOf(
+    new Set(source.match(/exports_\w+(?= = (?!require_))/g)),
+  );
+
+/** What earlier attempts at a bundle have shown. */
+export class Lessons {
+  missing = new Set<string>();
+  /** Sloppy files that the bundler would turn into modules. */
+  wrapped = new Set<string>();
+  /** Files with a `return` at the top level, which the bundler refuses behind a store to `exports`. */
+  returning = new Set<string>();
+  /** Files that a computed name may mean, but that cannot be bundled. */
+  broken = new Set<string>();
+  /** Scripts with names that the bundler refuses. */
+  respelled = new Set<string>();
+  /** The helpers of the bundler that had to give way to a variable near an `eval`. Later stages know them by name. */
+  helpers = new Set<string>();
+  /** Modules that cannot be linked, and the statement that says so when one is loaded. */
+  failing = new Map<string, string>();
+  firstFailure?: Error;
+  hasAsked = false;
+  contents?: Contents;
+  bundled = new Set<string>();
+  /** 2 for all guesses, 1 for those that fit a pattern, and 0 for none. */
+  guesses = 2;
+  /** Only the bundler goes by that export condition. */
+  hasDevelopment = false;
+  /** Those that only AOT has found. */
+  workers: string[] = [];
+  /** Likewise, the files that packages read. */
+  data: string[] = [];
+  /** The packages that another one may be told to load, such as the driver of a database. */
+  drivers?: string[];
+  /** The files that the program has without those. */
+  present = new Set<string>();
+  /** Of the program's own files. */
+  words?: Set<string>;
+  constructor(
+    public entries: string[],
+    public assets: string[],
+  ) {}
+}
+const hasDevelopment = (path: string) =>
+  /"development":\s*["{]/.test(/"(ex|im)ports":.*/s.exec(nearest("package.json", path))?.[0] ?? "");
+function resolveAsBun({ path: name, importer, kind }: Bun.OnResolveArgs) {
+  try {
+    const path = kind.startsWith("require")
+      ? createRequire(importer).resolve(name)
+      : Bun.resolveSync(name, dirname(importer));
+    if (path[0] === "/" && hasDevelopment(path)) return { path };
+  } catch {}
+}
+
+/** The workers and the data, which are there although nothing loads them. */
+function unloadedIn(contents: Contents, entries: string[]) {
+  const loaded = new Set([...entries, ...contents.values().flatMap(list => list.map(({ file }) => file))]);
+  return [...contents.keys().filter(path => !loaded.has(path) && existsSync(path))];
+}
+
+/** Whether a file of a package spells another package that it does not simply load. A bundle spells everything. */
+function namesPackage(path: string, source: string) {
+  const names = source.match(/(?<=(?<!\b(?:require\(|import\(?|from) ?)["'`])(@[\w.-]+\/)?\w[\w.-]*(?=["'`/])/g);
+  const needed =
+    nearest("package.json", path)
+      .match(/"(d|peerD|optionalD)ependencies":[^}]*/g)
+      ?.join() ?? "";
+  return new Set(names)
+    .values()
+    .some(
+      name =>
+        name !== packageOf(path) &&
+        !isBuiltin(name) &&
+        (needed.includes(`"${name}"`) || source.length < LARGE_FILE) &&
+        resolveName(name, path, true),
+    );
+}
+
+/** Edits the files that hide what they load or read, and collects that. */
+class Revealer {
+  workers: string[] = [];
+  data = new Map<string, boolean>();
+  guessed = new Set<string>();
+  /** What only AOT can say may be in the executable, and whether that was assumed. */
+  doubts = new Map<string, boolean>();
+  needsNames = false;
+  /** The packages that load whatever they are told to. */
+  askers = new Set<string | undefined>();
+  /** Whether AOT could find a name for one of them. */
+  hasHints = false;
+  /** Whether a package reads a file, perhaps in code that never runs. */
+  hasData = false;
+  /** The words that would bring in more files. */
+  wishes = new Set<string>();
+  constructor(
+    private entry: string,
+    private lessons: Lessons,
+  ) {
+    this.workers.push(...lessons.workers);
+    for (const file of lessons.data) this.data.set(file, true);
+  }
+
+  #admits = (file: string, fits: boolean) => {
+    const { guesses, broken, contents, bundled } = this.lessons;
+    if (guesses <= +!fits || file === this.entry || broken.has(file)) return false;
+    const isCertain = fits && file.includes("/node_modules/");
+    if (!isCertain) this.doubts.set(file, fits);
+    return (isCertain || (contents?.has(file) ?? (fits || bundled.has(file)))) && !!this.guessed.add(file);
+  };
+  #named(path: string) {
+    const { contents, bundled } = this.lessons;
+    const names = contents?.get(path)?.flatMap(({ name, kind }) => (kind === "import-statement" ? [] : name)) ?? [];
+    if (path.includes("/node_modules/")) return names;
+    this.needsNames = true;
+    for (const file of contents?.keys() ?? []) if (!bundled.has(file)) names.push(`./${relative(dirname(path), file)}`);
+    return names;
+  }
+  addWorker = (file: string) => {
+    const { workers } = this;
+    return EMBEDDED + workerName(workers.includes(file) ? workers.indexOf(file) : workers.push(file) - 1);
+  };
+  reveal(path: string, source: string, isLinked = false) {
+    const { entry, workers, data } = this;
+    let hasNames: boolean | undefined;
+    this.hasHints ||= !packageOf(path) && source.includes("require.resolve(");
+    this.needsNames ||=
+      !!packageOf(path) && /\bmeta\.(dir|url(?<!Require\)?\(import\.meta\.url))/.test(source) && READS.test(source);
+    return revealComputed(path, revealImports(path, source, workers, entry, isLinked), {
+      entry,
+      isLinked,
+      assets: [...this.lessons.assets, ...this.lessons.data.filter(file => packageOf(file) === packageOf(path))],
+      admits: this.#admits,
+      addWorker: this.addWorker,
+      embed: (file, hasContents) => data.set(file, data.get(file) || hasContents),
+      named: () => this.#named(path),
+      admitsData: (file, isLikely) => {
+        this.hasData = true;
+        this.needsNames ||= !isLikely;
+        return this.lessons.contents?.has(file) ?? isLikely;
+      },
+      drivers: (wanted, isRequired) => {
+        const { drivers = [], present } = this.lessons;
+        this.askers.add(packageOf(path));
+        this.hasHints ||= /^[\w@]/.test(wanted) || (hasNames ??= namesPackage(path, source));
+        // A package may have a second copy of itself for the other kind of load.
+        return drivers.filter(name => name !== packageOf(path) && present.has(resolveName(name, path, isRequired)!));
+      },
+      isSpelled: word => (this.wishes.add(word), !!this.lessons.words?.has(word)),
+      found: this.lessons.contents?.get(path)?.flatMap(i => (i.kind === "import-statement" ? [] : i.file)) ?? [],
+    });
+  }
+}
+
+const helpersOf = (source: string) => source.slice(0, Math.max(source.search(/\n\/\/ (?!@bun)/), 0));
+/** The bundler has other helpers for a file that is required in a `try`, and `emulateLoader` has one for all. The source map stays true. */
+function withOneWrapper(source: string) {
+  const helpers = helpersOf(source);
+  let files = source.slice(helpers.length);
+  const hasWrapper = helpers.includes("var __commonJS = ");
+  if (!helpers.includes("var __commonJSRetry = ") || (!hasWrapper && /\b__commonJS\b/.test(files))) return source;
+  files = replaceInCode(files, /__commonJSRetry(?<=^var \S+ = \w+)(?=\()/gm, all => "__commonJS".padStart(all.length));
+  if (helpers.includes("var __importOnce = "))
+    files = replaceInCode(files, /\b__importOnce\((require_[\w$]+)\)/g, (all, name) => `${name}()`.padEnd(all.length));
+  const wrapper = "var __commonJS = (cb, mod) => () => (mod || cb((mod = { exports: {} }).exports, mod), mod.exports);";
+  const replace = (all: string) => (hasWrapper ? "" : wrapper) + all.replace(/.+/g, "");
+  return helpers.replace(/^var __commonJSRetry = [^]*?^\};/m, replace) + files;
+}
+
+async function bundle(entry: string, assetNaming: string | undefined, lessons: Lessons): Promise<Bundle> {
+  const keepMissing = ({ path, importer, kind }: Bun.OnResolveArgs) => {
+    if (lessons.missing.has(`${importer} ${path} ${kind}`)) return { path, external: true };
+    if (kind === "require-call" && lessons.missing.has(`${importer} ${path} async`))
+      return { path, namespace: "async" };
+  };
+  const refuseAsync = ({ path }: Bun.OnLoadArgs) => {
+    const message = `require() async module "${path}" is unsupported. use "await import()" instead.`;
+    const contents = `const error = new TypeError(${JSON.stringify(message)}); error.code = "ERR_REQUIRE_ASYNC_MODULE"; throw error; export {};`;
+    return { contents, loader: "js" } as const;
+  };
+  const revealer = new Revealer(entry, lessons);
+  const { guessed, doubts, workers, data } = revealer;
+  const [earlier, edited] = [new Map<string, Origins>(), new Map<string, string>()];
+  // The bundler would take a script without a known extension for an asset.
+  const isBare = !/\.([cm]?[jt]sx?|html)$/.test(entry);
+  const filter = RegExp((isBare ? "^" + RegExp.escape(entry) + "$|" : "") + "\\.[cm]?[jt]s$");
+  const setup = (build: Bun.PluginBuilder) =>
+    void build.onLoad({ filter }, async ({ path }) => {
+      if (lessons.failing.has(path)) return { contents: lessons.failing.get(path)!, loader: "js" };
+      const text = await Bun.file(path).text();
+      const hidesHelper = lessons.helpers.values().some(name => text.includes(name)) && /\beval\s*\(/.test(text);
+      const original =
+        (lessons.respelled.has(path) || hidesHelper ? respell : String)(
+          lessons.returning.has(path)
+            ? `${text.replace(/^(#!.*\n)?/, "$&(() => {")}\n})(Object(exports));`
+            : withoutWrapper(text),
+          lessons.helpers,
+        ) + (lessons.wrapped.has(path) ? "\n;Object(exports);" : "");
+      const unchanged =
+        original !== text || (isBare && path === entry)
+          ? ({ contents: original, loader: loaderOf(path) } as const)
+          : undefined;
+      if (!HIDES_IMPORTS.test(original)) return unchanged;
+      try {
+        // With Bun as its target, the transpiler would escape the raw strings of a tag.
+        const options = { loader: "ts", define: { ...define, "process.browser": "false" } } as const;
+        const typed = loaderOf(path) === "js" ? undefined : transpile(path, original, options);
+        const source = typed ? withoutInjected(typed.text) : original;
+        const contents = revealer.reveal(path, source);
+        if (typed && contents !== source) earlier.set(typed.map.sources[0], typed);
+        if (contents !== source) return (edited.set(path, contents), { contents, loader: "js" });
+      } catch (error) {
+        // The bundler has the last word on syntax.
+        if (!/^(SyntaxError|BuildMessage|AggregateError)$/.test((error as Error).name)) throw error;
+      }
+      return unchanged;
+    });
+  const { success, outputs, logs, metafile } = await Bun.build({
+    entrypoints: [entry],
+    target: "bun",
+    format: "esm",
+    env: "disable",
+    define,
+    publicPath: EMBEDDED,
+    naming: { asset: assetNaming },
+    sourcemap: "external",
+    metafile: true,
+    plugins: [
+      { name: "reveal imports", setup },
+      {
+        name: "workers by their suffix",
+        setup: build =>
+          void build
+            .onResolve({ filter: /^\..*\?(.*&)?worker(&|$)/ }, ({ path, importer }) => {
+              const file = resolveName(path.split("?")[0], importer);
+              if (file) return { path: revealer.addWorker(file), namespace: "worker" };
+            })
+            .onLoad({ filter: /./, namespace: "worker" }, ({ path }) => ({
+              contents: `export default function WorkerWrapper(options) { return new Worker("${path}", options); }`,
+              loader: "js",
+            })),
+      },
+      {
+        name: "missing files",
+        setup: build =>
+          void (
+            lessons.missing.size &&
+            build.onResolve({ filter: /./ }, keepMissing).onLoad({ filter: /./, namespace: "async" }, refuseAsync)
+          ),
+      },
+      {
+        name: "conditions",
+        setup: build => void (lessons.hasDevelopment && build.onResolve({ filter: /^[^./]/ }, resolveAsBun)),
+      },
+    ],
+    throw: false,
+  });
+  if (success) {
+    const source = withOneWrapper((await outputs[0].text()).replace(/\n\/\/# debugId=\w+\n$/, ""));
+    const learned = () => lessons.wrapped.size + lessons.helpers.size + +lessons.hasDevelopment;
+    const [inputs, before] = [Object.entries(metafile!.inputs), learned()];
+    const helpers = helpersOf(source);
+    for (const [, name] of helpers.matchAll(/^(?:var|function) (__[A-Za-z_]+)\d+\b/gm)) lessons.helpers.add(name);
+    let isLacking: boolean | undefined;
+    const unwrapped = new Set(source.match(/(?<=^\/\/ ).+(?=\n(?!var require_))/gm));
+    for (const [name, { format }] of inputs) {
+      const path = resolve(name);
+      lessons.hasDevelopment ||= hasDevelopment(path);
+      if (format !== "cjs" || !unwrapped.has(name)) continue;
+      const text = await Bun.file(path).text();
+      // The bundler does not declare the object of a file whose exports it has made variables, unless another file needs it.
+      if (
+        !saysUseStrict(text) ||
+        (/\bmodule\.exports(?![.\w]| ?=(?!=))/.test(text) && (isLacking ??= lacksExports(source)))
+      )
+        lessons.wrapped.add(path);
+    }
+    let findsMore = false;
+    const hidesWorkers = source.length < MAX_ASKED_SOURCE && NAMES_WORKER.test(source) && HIDES_WORKERS.test(source);
+    const isCheap = source.length < MAX_CHEAP_SOURCE;
+    revealer.needsNames ||= isCheap && revealer.hasData;
+    revealer.needsNames ||=
+      revealer.askers.size > 0 &&
+      (revealer.hasHints || isCheap) &&
+      /(\b__require|\bimport|__(require|import)Own\d*)\((?!"[^"]*"\))/.test(source);
+    if (!lessons.hasAsked && (revealer.needsNames || doubts.size || hidesWorkers)) {
+      lessons.hasAsked = true;
+      lessons.bundled = new Set(inputs.map(([name]) => resolve(name)));
+      const adds = revealer.needsNames || doubts.entries().some(([file, fits]) => fits || !lessons.bundled.has(file));
+      if (hidesWorkers || (adds && source.length < MAX_ASKED_SOURCE))
+        lessons.contents = await contentsByAOT(lessons.entries);
+      for (const path of lessons.contents ? unloadedIn(lessons.contents, lessons.entries) : [])
+        if (lessons.contents!.data!.has(path)) packageOf(path) && !path.endsWith(".node") && lessons.data.push(path);
+        else if (hidesWorkers && /\.[cm]?[jt]sx?$/.test(path)) lessons.workers.push(path);
+      // The copy of an asset would not find its imports.
+      for (const [, name, variable] of hidesWorkers ? source.matchAll(CODE_ASSET) : [])
+        if (RegExp(`Worker\\d*\\(${variable}\\b`).test(source) && existsSync(name)) lessons.workers.push(resolve(name));
+      findsMore =
+        !!lessons.contents ||
+        lessons.workers.length > 0 ||
+        doubts.entries().some(([file, fits]) => !fits && lessons.bundled.has(file));
+    }
+    const graph = contentsOf(metafile!);
+    const own = [...graph.keys().filter(path => !path.includes("/node_modules/") && existsSync(path))];
+    if (revealer.askers.size && !lessons.drivers) {
+      const scripts = new Set(inputs.flatMap(([name, { format }]) => (format === "cjs" ? resolve(name) : [])));
+      const asked = own.flatMap(path => (lessons.contents ?? graph).get(path) ?? []);
+      // Any other ES module would lose its tree shaking.
+      const names = asked.flatMap(({ name, file, kind }) =>
+        /^[\w@]/.test(name) && file.includes("/node_modules/") && (kind !== "import-statement" || scripts.has(file))
+          ? name
+          : [],
+      );
+      // The program has these paths anyway.
+      for (const { file, kind } of asked) if (kind === "require-resolve" && graph.has(file)) names.push(file);
+      lessons.present = new Set([...graph.keys(), ...(lessons.contents?.keys() ?? []), ...lessons.entries]);
+      lessons.drivers = [...new Set([...names, ...lessons.entries.slice(1).flatMap(path => packageOf(path) ?? [])])];
+      findsMore ||= lessons.drivers.some(name => revealer.askers.values().some(other => other !== name));
+    }
+    if (revealer.wishes.size && !lessons.words) {
+      const texts = await Promise.all(
+        own.filter(path => /\.([cm]?[jt]sx?|json)$/.test(path) || path === entry).map(path => Bun.file(path).text()),
+      );
+      lessons.words = new Set(
+        texts
+          .map(text => text.replace(/\b(toLocale\w+|localeCompare)\b/g, ""))
+          .flatMap(text => text.match(/(?<=["'`])[\w-]+(?=["'`])|[A-Z]?[a-z]{4,}/g) ?? [])
+          .map(word => word.toLowerCase()),
+      );
+      findsMore ||= !lessons.words.isDisjointFrom(revealer.wishes);
+    }
+    if (findsMore || learned() > before) return bundle(entry, assetNaming, lessons);
+    const importsOf = (path: string) =>
+      graph.get(path)?.flatMap(i => (i.kind === "import-statement" ? i.file : [])) ?? [];
+    if (!reach([entry], importsOf).isDisjointFrom(lessons.failing)) throw lessons.firstFailure;
+    // With an imported page, `outputs[0].sourcemap` is another output.
+    const map = outputs.find(o => o.path === `${outputs[0].path}.map`)!;
+    const origins = Object.assign(new Origins(source, await map.json()), { earlier });
+    for (const [name, { format }] of inputs) if (format === "cjs") origins.commonJS.add(shownPath(name));
+    return { source, workers, assets: outputs.filter(o => o.kind === "asset"), data, origins, metafile };
+  }
+  const failure = new AggregateError(logs, logs.map(log => log.message).join("\n"));
+  const count = () =>
+    lessons.missing.size + lessons.broken.size + lessons.respelled.size + lessons.failing.size + lessons.returning.size;
+  const before = count();
+  const respelled = new Set(lessons.respelled);
+  for (const { level, message, position, specifier, importKind } of logs as ResolveMessage[]) {
+    if (level !== "error" || !position) continue;
+    const { file, offset, length } = position;
+    // These fail when they run, as they do in Bun.
+    if (/^(require|dynamic)/.test(importKind)) lessons.missing.add(`${file} ${specifier} ${importKind}`);
+    else if (message.startsWith("Top-level return") && position.lineText.includes("exports"))
+      lessons.returning.add(file);
+    else if (message.startsWith("This require call is not allowed")) {
+      const bytes = Buffer.from(edited.get(file) ?? (await Bun.file(file).text()));
+      lessons.missing.add(`${file} ${bytes.subarray(offset + 1, offset + length - 1)} async`);
+    } else if (file !== entry && (specifier || /^(No matching export|Ambiguous import)/.test(message))) {
+      const error = specifier
+        ? `Object.assign(new Error(${JSON.stringify(`Cannot find ${specifier[0] === "." ? "module" : "package"} '${specifier}'`)}), { code: "ERR_MODULE_NOT_FOUND" })`
+        : `new SyntaxError(${JSON.stringify(message)})`;
+      const cause = lessons.failing.get(resolve(/ in "(.*?)"/.exec(message)?.[1] ?? ""));
+      lessons.failing.set(file, cause ?? `throw ${error}; export {};`);
+      lessons.firstFailure ??= failure;
+    } else if (/\.c?js$/.test(file) && !respelled.has(file)) lessons.respelled.add(file);
+    else if (guessed.has(file)) lessons.broken.add(file);
+  }
+  if (count() === before && guessed.size) lessons.guesses--;
+  else if (count() === before) throw lessons.firstFailure ?? failure;
+  return bundle(entry, assetNaming, lessons);
+}
+
+/** Whether it mentions those of the function around it. */
+const hasArguments = (n: Node): boolean =>
+  n.name === "arguments" ||
+  (!/^Function/.test(n.type) && children(n).some(c => (n.computed || c !== (n.property ?? n.key)) && hasArguments(c)));
+/** The entry, if it can do without the bundler. */
+async function transpileAlone(entry: string, open: boolean) {
+  const loader = /\.[cm]?js$/.test(entry) ? "jsx" : loaderOf(entry);
+  const options = { loader, target: "bun", inline: true, trimUnusedImports: false, define } as const;
+  const transpiler = new Bun.Transpiler(options);
+  const text = await Bun.file(entry).text();
+  if (text.length > 10 * LARGE_FILE && HIDES_IMPORTS.test(text)) return;
+  const isOdd = /\.c?js$/.test(entry) && text.length < LARGE_FILE && ODD_NAMES.test(text);
+  const origins = transpile(entry, isOdd ? respell(text) : text, options);
+  const alone = origins.text;
+  const mayBeScript =
+    !/\.m[jt]s$/.test(entry) &&
+    !hasInCode(alone, /^(import|export)(?![\w$(])|\bimport\.meta\b/gm) &&
+    (/\.c[jt]s$/.test(entry) || !isInModulePackage(entry));
+  const needsBundler =
+    loader === "tsx" ||
+    WRAPPED.test(text) ||
+    (mayBeScript && alone.length < LARGE_FILE && statementsOf(alone).some(s => returns(s) || hasArguments(s))) ||
+    isUnfinished(alone) ||
+    assignsFields(entry, alone) ||
+    (/^export\b/m.test(alone) &&
+      /(?<!\.)\bthen\b/.test(alone) &&
+      statementsOf(alone)
+        .flatMap(exportsOf)
+        .some(([name]) => name === "then")) ||
+    HIDES_IMPORTS.test(alone) ||
+    HIDES_WORKERS.test(alone) ||
+    declaresReserved(alone) ||
+    /\b(require\.main|mainModule)\.require\b/.test(alone) ||
+    /\bvar __(dir|file)name = "/.test(alone) ||
+    ((open || mayBeScript || /^module\.exports\b/m.test(alone)) &&
+      /(?<![.\w$])(module|exports|__dirname|__filename)\b(?! (?!in)[a-z])/.test(alone)) ||
+    transpiler.scanImports(alone).some(i => !isBuiltin(i.path) || i.kind !== "import-statement");
+  const isScript = mayBeScript && (/\.c[jt]s$/.test(entry) || hasInCode(alone, WITH));
+  if (isScript || (mayBeScript && saysUseStrict(origins.map.sourcesContent?.[0] ?? "")))
+    origins.commonJS.add(shownPath(origins.map.sources[0]));
+  return needsBundler ? undefined : load({ source: alone, workers: [], assets: [], origins }, entry, isScript);
+}
+
+const REFUSED_REQUIRE = /\(\(\)=>\{throw new Error\("Cannot require module "\+("[^"]*")\);\}\)\(\)/g;
+function load(bundle: Bundle, entry: string, isScript = false) {
+  useNames(bundle.origins.names());
+  let source = emulateLoader(bundle, entry, isScript);
+  // The later stages know the bundler's spelling.
+  source = source.replace(/^var \{require\}=import\.meta;/, "var require = import.meta.require;");
+  source = applyEdits(
+    source,
+    Array.from(findInCode(source, REFUSED_REQUIRE), ({ 0: found, 1: name, index }) => [
+      index,
+      index + found.length,
+      `(()=>{const error=new Error("Cannot find module '"+${name}+"'");error.code="MODULE_NOT_FOUND";throw error})()`,
+    ]),
+  );
+  const pieces = source.split(LINK);
+  source = pieces.join("");
+  let at = 0;
+  const marked = pieces.slice(0, -1).flatMap(({ length }) => [...statementsOf(source, (at += length), at + 1)]);
+  return {
+    ...bundle,
+    source,
+    links: marked.filter((s, n) => /^(Import|Export)/.test(s.type) && s.start !== marked[n - 1]?.start),
+  };
+}
+const withLinks = (bundle: Bundle) => ({
+  ...bundle,
+  links: [...statementsOf(bundle.source).filter(s => /^(Import|Export)/.test(s.type))],
+});
+
+export interface FlattenOptions {
+  /** The path of the entry at run time. */
+  script: string;
+  assetNaming?: string;
+  allowCodeFromDisk?: boolean;
+  otherEntries?: string[];
+  assets?: string[];
+  without?: string[];
+}
+async function link(
+  entry: string,
+  options: FlattenOptions,
+  lessons: Lessons,
+  { source = "", metafile }: Partial<Bundle>,
+) {
+  const [revealer, assets] = [new Revealer(entry, lessons), [] as Bun.BuildArtifact[]];
+  const bundled: Contents = metafile ? contentsOf(metafile) : new Map();
+  const kept = new Set(
+    Object.values(metafile?.outputs ?? {}).flatMap(({ inputs }) => Object.keys(inputs).map(name => resolve(name))),
+  );
+  const stemOf = (name: string) => name.replace(/\d+$/, "");
+  const declared = new Set(
+    statementsOf(source)
+      .flatMap(s => s.declarations ?? [s])
+      .flatMap((d: Node) => boundNames(d.id).map(id => stemOf(id.name))),
+  );
+  const { origins, names } = await linkModules({
+    entry,
+    script: options.script,
+    readsDisk: !!options.allowCodeFromDisk || !!options.otherEntries?.length,
+    reveal: (path, text) => revealer.reveal(path, text, !path.includes("/node_modules/")),
+    async embed(path) {
+      const { outputs } = await Bun.build({
+        entrypoints: [entry],
+        files: { [entry]: `import path from ${JSON.stringify(path)} with { type: "file" }; export { path };` },
+        naming: { asset: options.assetNaming },
+      });
+      return (assets.push(outputs[1]), join(EMBEDDED, outputs[1].path));
+    },
+    contents: async () => lessons.contents ?? (await contentsByAOT(lessons.entries)) ?? bundled,
+    resolved: (path, wanted, isRequired) =>
+      bundled
+        .get(path)
+        ?.find(
+          ({ name, file, kind }) =>
+            name === wanted &&
+            kind.startsWith("require") === isRequired &&
+            name[0] !== "." &&
+            bundled.has(file) &&
+            existsSync(file),
+        )?.file,
+    isDropped(path, name) {
+      if (!metafile || lessons.failing.size) return false;
+      if (kept.has(path)) return !!name && !declared.has(stemOf(name));
+      return (
+        path.includes("/node_modules/") &&
+        (bundled.has(path) || /"sideEffects":\s*false/.test(nearest("package.json", path)))
+      );
+    },
+  });
+  useNames(names);
+  return withLinks({ source: origins.text, workers: revealer.workers, data: revealer.data, assets, origins });
+}
+/** The bundler puts the first value of a member of an enum where that is read, even if it is assigned. So a use that remains counts as a store. */
+function assignsToEnum(source: string) {
+  const inlined = new Set(Array.from(source.matchAll(/ \/\* (.*?) \*\//g), match => match[1]));
+  if (!inlined.size) return false;
+  const decode = (key: string) =>
+    key.replace(/\\(?:x[\da-f]{2}|u[\da-f]{4}|u\{[\da-f]{1,5}\})/gi, code =>
+      String.fromCodePoint(parseInt(code.replace(/^..\{?/, ""), 16)),
+    );
+  const members = new Set<string>();
+  const initializers = /^( *)\(\((\S+)\) => \{\n(?= +\2\[)(?:\1 .*\n)+\1\}\)\((\S+) \|\|= \{\}\);/gm;
+  const rest = source.replace(initializers, (all, _indent, _parameter, name) => {
+    for (const [, key] of all.matchAll(/\["(.*?)"\] = /g))
+      if (inlined.has(decode(key))) members.add(`${name}.${decode(key)}`);
+    return "";
+  });
+  if (!members.size) return false;
+  return rest
+    .matchAll(/(?<![\w$])((?:\\u\{\w+\}|[\w$])+)(?:\.((?:\\u\{\w+\}|[\w$])+)|\[["`](.*?)["`]\])/g)
+    .some(([, name, key, quoted]) => members.has(`${name}.${decode(key ?? quoted)}`));
+}
+/** The linker takes a program that could tell a bundle from Bun's loader, or that the bundler refuses. */
+async function combine(entry: string, options: FlattenOptions) {
+  const { without = [], otherEntries = [] } = options;
+  const lessons = new Lessons(
+    [entry, ...otherEntries.filter(path => !path.endsWith(".node")).map(path => realpathSync(path))],
+    options.assets?.map(path => realpathSync(path)) ?? [],
+  );
+  const bundling = bundle(entry, options.assetNaming, lessons);
+  const made = await bundling.catch(() => undefined);
+  async function choose(made?: Bundle) {
+    if (!without.includes("linker") && (!made || without.includes("bundler") || showsLoader(made, lessons)))
+      try {
+        return await link(entry, options, lessons, made ?? {});
+      } catch (error) {
+        if (!(error instanceof NeedsBundler)) throw error;
+      }
+    return load(await bundling, entry);
+  }
+  if (made && (assignsToEnum(made.source) || helpersOf(made.source).includes("var __commonJSRetry"))) return choose();
+  // The bundler lets a bad pattern through.
+  return choose(made).catch(error => (made && error instanceof SyntaxError ? choose() : Promise.reject(error)));
+}
+
+/** `made` has what the closed attempt got from the bundler. */
+export async function flatten(
+  entry: string,
+  open: boolean,
+  options: FlattenOptions,
+  made: { bundle?: ReturnType<typeof load> },
+): Promise<Bundle> {
+  entry = realpathSync(entry);
+  const { source, links, ...files } =
+    made.bundle ?? (await transpileAlone(entry, open)) ?? (made.bundle = await combine(entry, options));
+  const [imports, parts]: string[][] = [[], []];
+  const isCopy = (name: string, module: string) =>
+    source.includes(`${name}.default`) || readsReplaced(source, name, module);
+  let at = /^(#!.*)?/.exec(source)![0].length;
+  for (const s of links) {
+    if (s.source && !open && !isBuiltin(s.source.value)) throw new Error(`unsupported: the module ${s.source.value}`);
+    if (s.type === "ImportDeclaration") imports.push(...variablesFor(s, open, isCopy));
+    const kept = s.declaration ? source.slice(s.declaration.start, s.declaration.end) : "";
+    parts.push(
+      source.slice(at, s.start),
+      s.type === "ExportDefaultDeclaration" && !s.declaration.id ? `(${kept});` : kept,
+    );
+    at = s.end;
+  }
+  const isCommonJS = source.includes(COMMON_JS_ENTRY);
+  // The bundler drops an import that nothing uses. Bun only does that in TypeScript.
+  const written = Object.entries(files.metafile?.inputs ?? {})
+    .flatMap(([name, input]) => (/\.m?jsx?$/.test(name) ? input.imports : []))
+    .flatMap(({ path, kind }) => (kind === "import-statement" ? `module("${path}")` : []));
+  const mark = !isCommonJS && LOADS_STREAMS.test(imports.concat(written).join("")) ? `\n${IMPORTS_STREAMS}\n` : "";
+  return { source: imports.join("") + parts.join("") + source.slice(at) + mark, ...files };
+}
+
+/** The declarations that stand for an import. */
+function variablesFor(s: Node, open: boolean, isCopy: (namespace: string, module: string) => boolean): string[] {
+  const module = `__module(${JSON.stringify(s.source.value)})`;
+  return s.specifiers.map(({ type, local: { name }, imported }: Node) => {
+    // Only this one has a default that is not itself.
+    const byDefault = s.source.value === "bun:sqlite" ? "Database" : undefined;
+    const member = (imported?.name ?? "default") === "default" ? byDefault : imported.name;
+    if (type === "ImportNamespaceSpecifier") {
+      const mark = isBuiltin(s.source.value) ? "/*namespace*/" : "";
+      return `const ${name}=${isCopy(name, s.source.value) ? `(m=>({...m,default:m${byDefault ? `.${byDefault}` : ""}}))(${module})` : module}${mark};`;
+    }
+    return open && member && isHostData(s.source.value, member)
+      ? `let ${name};__later(()=>{${name}=${module}.${member}});`
+      : `const ${name}=${module}${member ? `.${member}` : ""};`;
+  });
+}
+
+/** The imports and exports of a finished bundle, and the path of each file that it imports. */
+function linksOf(path: string, source: string, cuts: number[]) {
+  const links = cuts
+    .filter(at => !at || source.startsWith("import", at) || source.startsWith("export", at))
+    .flatMap(at => statementsOf(source, at).next().value ?? [])
+    .filter(s => /^(Import|Export)/.test(s.type));
+  const files = new Map<Node, string>();
+  for (const s of links)
+    if (s.attributes?.[0]?.value.value === "file") files.set(s, resolve(dirname(path), s.source.value));
+    else if (s.source && !isProvided(s.source.value))
+      throw new Error(`"${path}" imports ${s.source.raw}, so it is no finished bundle`);
+  return { links, files };
+}
+/** The later stages know only the bundler's usual spelling of a module, and rely on its checks. */
+function isAsBundled(source: string, cuts: number[]) {
+  // A banner may be anything.
+  const operator = Object.assign(/=[=>]*(\s?)/g, { lastIndex: cuts[cuts.length >> 1] });
+  const spaces = Array.from(matchesInCode(source, cuts, operator).take(8), match => match[1]);
+  return /^(#!.*\n)?\/\/ @bun\b(?!.*@bun-cjs)/.test(source) && (!spaces.length || spaces.some(Boolean));
+}
+/** For --no-bundle. Only the imports are parsed, and nothing moves but by what is put in front. */
+export async function adopt(entry: string, { assetNaming }: FlattenOptions, known?: number[]): Promise<Bundle> {
+  entry = realpathSync(entry);
+  const source = readFileSync(entry, "utf8");
+  const cuts = known ?? cutsOf(source);
+  if (!isAsBundled(source, cuts))
+    throw new Error("--no-bundle needs the output of bun build --target=bun --format=esm, without --minify-whitespace");
+  const { links, files } = linksOf(entry, source, cuts);
+  for (const [text] of matchesInCode(source, cuts, /(?:import|require)\(["']\..*?\.[cm]?js["']\)/g))
+    throw new Error(`"${entry}" has ${text}, so it is no finished bundle`);
+  const paths = [...new Set(files.values())];
+  const stub = paths.map((path, n) => `import f${n} from ${JSON.stringify(path)} with { type: "file" };`).join("");
+  const { outputs } = await Bun.build({
+    entrypoints: [entry],
+    files: { [entry]: `${stub}export default [${paths.map((_, n) => `f${n}`)}];` },
+    publicPath: EMBEDDED,
+    naming: { asset: assetNaming },
+  });
+  const embedded = (await import(URL.createObjectURL(new Blob([outputs[0]])))).default;
+
+  const [imports, pieces, blanked] = [[] as string[], [] as string[], new Set<number>()];
+  let at = 0;
+  function blank(from: number, to: number) {
+    pieces.push(source.slice(at, from), source.slice(from, (at = to)).replace(/./g, " "));
+    blanked.add(from);
+  }
+  blank(0, /^(#!.*)?/.exec(source)![0].length);
+  for (const s of links) {
+    if (s.type === "ExportDefaultDeclaration" || exportsOf(s).some(([name]) => /^(default|then)$/.test(name)))
+      throw new Error("--no-bundle does not take an entry that exports default or then");
+    if (files.has(s))
+      for (const { local } of s.specifiers)
+        imports.push(`const ${local.name}=${JSON.stringify(embedded[paths.indexOf(files.get(s)!)])};`);
+    else if (s.type === "ImportDeclaration") imports.push(...variablesFor(s, true, () => false));
+    blank(s.start, s.declaration?.start ?? s.end);
+  }
+  const head = withNamespaces(imports.join("")) + (LOADS_STREAMS.test(imports.join("")) ? IMPORTS_STREAMS : "");
+  useNames(new Map());
+  return {
+    source: [head, ...pieces, source.slice(at)].join(""),
+    cuts: cutsOf(head).concat(cuts.filter(at => !blanked.has(at)).map(at => at + head.length)),
+    workers: [],
+    assets: outputs.slice(1),
+    origins: new OwnOrigins(source, entry),
+  };
+}
+
+/** Whether a member that is read from a namespace is replaced in its module, which the namespace does not follow. */
+function readsReplaced(source: string, namespace: string, module: string) {
+  if (source.length > 4e6) return false;
+  const id = `"(?:node:)?${RegExp.escape(module.replace("node:", ""))}"`;
+  return source
+    .matchAll(RegExp(`import ([\\w$]+)[^;"]* from ${id}| ([\\w$]+) = \\w*require\\(${id}`, "g"))
+    .flatMap(([, a, b]) => source.matchAll(RegExp(`${RegExp.escape(a ?? b)}(\\.\\w+) = `, "g")))
+    .some(([, member]) => source.includes(namespace + member));
+}
+/** With the system library, `import * as` of a built-in module gives a real namespace. */
+export const withNamespaces = (source: string) =>
+  source.replace(/^(const|let) .*\/\*namespace\*\/;/, imports =>
+    imports.replace(/=[^;_]*(__module\("[^"]+"\))\)?\/\*namespace\*\//g, "=$1.__namespace"),
+  );
+
+/** Imports come first, so reading one of these during the build would leave the whole program to run time. */
+function isHostData(module: string, member: string) {
+  if (!isBuiltin(module) || /^(bun|(node:)?process)$/.test(module)) return true;
+  if (/^(node:)?(path\.(sep|delimiter|posix)|os\.EOL|util\.\w+)$/.test(`${module}.${member}`)) return false;
+  return typeof Object.getOwnPropertyDescriptor(require(module), member)?.value !== "function";
+}

@@ -1,0 +1,9 @@
+{
+  "name": "bun-static",
+  "private": true,
+  "type": "module",
+  "description": "Experiment: compiles JavaScript and TypeScript to native code with inferred ownership in place of a garbage collector",
+  "dependencies": {
+    "acorn": "8.15.0"
+  }
+}

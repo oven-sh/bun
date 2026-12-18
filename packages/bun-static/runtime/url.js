@@ -1,0 +1,292 @@
+// URL and URLSearchParams. Bun's parser needs no engine, which gets a copy of these.
+
+const wellFormed = x =>
+  typeof x === "symbol" ? throwTypeError("Cannot convert a Symbol value to a string") : `${x}`.toWellFormed();
+/** A copy would lack its methods. */
+const subclassInEngine = (o, C, ...args) =>
+  __open ? engine("construct", o.constructor, C, ...args) : $unsupported("extending a host API");
+/** A program tends to ask about the same URL over and over. */
+const latestURL = { text: "", href: "", part: -1, found: "" };
+function parseURL(text, base) {
+  "use shared";
+  if (base === undefined && text && text === latestURL.text) return latestURL.href;
+  const href = $c_url_parse(text, base ?? "", +(base !== undefined));
+  if (base === undefined && href !== undefined && text.length < 200)
+    [latestURL.text, latestURL.href, latestURL.part] = [text, href, -1];
+  return href;
+}
+function partOfURL(href, part) {
+  "use shared";
+  if (href !== latestURL.href) return $c_url_part(href, part, 0, "");
+  if (part !== latestURL.part) [latestURL.part, latestURL.found] = [part, $c_url_part(href, part, 0, "")];
+  return latestURL.found;
+}
+const optionalText = x => (x === undefined ? x : wellFormed(x));
+function validURL(text, base) {
+  "use shared";
+  const href = parseURL(text, base);
+  if (href) return href;
+  if (href !== undefined) throwTooLong();
+  const error = withCode(new TypeError("Invalid URL"), "ERR_INVALID_URL");
+  error.input = text;
+  if (base !== undefined) error.base = base;
+  throw error;
+}
+function hrefOf(url) {
+  "use shared";
+  const [href, query] = [url.$$href ?? badReceiver(), url.$$query];
+  if (!query?.$$isChanged) return href;
+  query.$$isChanged = false;
+  return (url.$$href = $c_url_part(href, SEARCH, 1, textOfQuery(query)));
+}
+function changeURL(url, href) {
+  url.$$href = href;
+  if (url.$$query) parseQuery(url.$$query, $c_url_part(href, SEARCH, 0, ""));
+}
+provideClass(
+  "URL",
+  function (text, base) {
+    $runtimeOnly();
+    if (!(this instanceof URL)) return refuse("globalThis", "URL");
+    if (this.constructor !== URL) return subclassInEngine(this, URL, text, base);
+    this.$$isCopied = true;
+    this.$$href = validURL(wellFormed(text), optionalText(base));
+    this.$$query = undefined;
+  },
+  {
+    get href() {
+      return hrefOf(this);
+    },
+    set href(text) {
+      changeURL(this, validURL(wellFormed(text)));
+    },
+    get origin() {
+      return $c_url_part(hrefOf(this), SEARCH + 1, 0, "");
+    },
+  },
+);
+/** As in `url_part`. */
+const URL_PARTS = ["protocol", "username", "password", "host", "hostname", "port", "pathname", "hash", "search"];
+const SEARCH = URL_PARTS.length - 1;
+URL_PARTS.forEach((name, part) =>
+  addMembers("URL.prototype", {
+    get [name]() {
+      return partOfURL(hrefOf(this), part);
+    },
+    set [name](given) {
+      const text = wellFormed(given);
+      changeURL(this, $c_url_part(hrefOf(this), part, 1, text));
+    },
+  }),
+);
+addMembers("URL.prototype", {
+  get searchParams() {
+    return (this.$$query ??= new URLSearchParams($c_url_part(hrefOf(this), SEARCH, 0, "")));
+  },
+  toJSON() {
+    return hrefOf(this);
+  },
+  toString() {
+    return hrefOf(this);
+  },
+});
+addUnlisted("URL.prototype", "$$send", function () {
+  "use reserve";
+  if (__open) return $hasOwn(this, "$$href") ? sendCopy("url", hrefOf(this)) : $c_host_text("object");
+  ($c_host_text("url"), sendPrimitive(hrefOf(this)));
+  // node:http takes its options from these. The engine reads a value when it needs it.
+  const values = [];
+  for (const name of namesOf(this, false)) {
+    const found = plainOwnValue(this, name);
+    if (found) (sendPrimitive(name), $push(values, found[0]));
+  }
+  if (values.length) send(values);
+  $c_host_number(Tag.END);
+});
+provide("URL", {
+  canParse(text, base) {
+    if (!arguments.length) refuse("URL", "canParse");
+    return parseURL(wellFormed(text), optionalText(base)) !== undefined;
+  },
+  parse(text, base) {
+    if (!arguments.length) refuse("URL", "parse");
+    const [given, against] = [wellFormed(text), optionalText(base)];
+    return parseURL(given, against) === undefined ? null : new URL(given, against);
+  },
+});
+
+function decodeForm(text) {
+  "use shared";
+  if (!text.includes("%")) return text.includes("+") ? text.split("+").join(" ") : text;
+  const binary = $c_str_utf8(text);
+  const bytes = new Uint8Array(binary.length);
+  let count = 0;
+  for (let i = 0; i < binary.length; i++) {
+    const c = $c_str_code(binary, i);
+    const [high, low] = [digitValue(binary.charCodeAt(i + 1)), digitValue(binary.charCodeAt(i + 2))];
+    bytes[count++] = c === 37 && high < 16 && low < 16 ? ((i += 2), 16 * high + low) : c === 43 ? 32 : c;
+  }
+  return $c_bytes_text(bytes, 0, count, 1);
+}
+function encodeForm(text) {
+  "use shared";
+  const binary = $c_str_utf8(text);
+  let [out, from] = ["", 0];
+  for (let i = 0; i < binary.length; i++) {
+    const c = $c_str_code(binary, i);
+    if (digitValue(c) < 36 || c === 42 || c === 45 || c === 46 || c === 95) continue;
+    out += binary.slice(from, i) + (c === 32 ? "+" : `%${"0123456789ABCDEF"[c >> 4]}${"0123456789ABCDEF"[c & 15]}`);
+    from = i + 1;
+  }
+  return out + binary.slice(from);
+}
+function newPairs() {
+  "use shared";
+  return [];
+}
+const pairsOf = query => query.$$pairs ?? badReceiver();
+function addPair(query, name, text) {
+  "use shared";
+  $push(pairsOf(query), { name, text });
+  query.$$isChanged = true;
+}
+function sequenceOnly(x) {
+  "use rare";
+  if (!$is(x, "object")) throw new CodedTypeError("Value is not a sequence", "ERR_INVALID_ARG_TYPE");
+  return x[Symbol.iterator] == null ? throwTypeError("Type error") : x;
+}
+function keepPairs(query, test) {
+  const pairs = pairsOf(query);
+  let count = 0;
+  for (let i = 0; i < pairs.length; i++) if (test($at(pairs, i), i)) $swap(pairs, count++, i);
+  $truncate(pairs, count);
+  query.$$isChanged = true;
+}
+function parseQuery(query, text) {
+  "use shared";
+  $truncate(pairsOf(query), 0);
+  for (const part of text.slice(+text.startsWith("?")).split("&")) {
+    const at = part.includes("=") ? part.indexOf("=") : part.length;
+    if (part) addPair(query, decodeForm(part.slice(0, at)), decodeForm(part.slice(at + 1)));
+  }
+  query.$$isChanged = false;
+}
+function textOfQuery(query) {
+  "use shared";
+  let out = "";
+  for (const { name, text } of pairsOf(query)) out += `${out && "&"}${encodeForm(name)}=${encodeForm(text)}`;
+  return out;
+}
+function pairTest(key, value) {
+  const [name, text] = [wellFormed(key), optionalText(value)];
+  return pair => pair.name === name && (text === undefined || pair.text === text);
+}
+class PairSteps extends Steps {
+  constructor(query, kind) {
+    super();
+    this.$$pairs = pairsOf(query);
+    this.$$kind = kind;
+    this.$$index = -1;
+  }
+  $$step() {
+    return this.$$index + 1 < this.$$pairs.length && ((this.$$index = (this.$$index + 1) & 536870911), true);
+  }
+  next() {
+    if (!(this instanceof PairSteps))
+      throw withCode(new TypeError("Cannot call next() on a non-Iterator object"), "ERR_INVALID_THIS");
+    return this.$$step() ? { value: this.$$current(), done: false } : { value: undefined, done: true };
+  }
+  $$current() {
+    const { name, text } = this.$$pairs[this.$$index];
+    return this.$$kind === "keys" ? name : this.$$kind === "values" ? text : [name, text];
+  }
+}
+Object.defineProperty(PairSteps.prototype, Symbol.toStringTag, { value: "URLSearchParams Iterator" });
+provideClass(
+  "URLSearchParams",
+  function (source = "") {
+    if (($runtimeOnly(), !(this instanceof URLSearchParams))) return refuse("globalThis", "URLSearchParams");
+    if (this.constructor !== URLSearchParams) return subclassInEngine(this, URLSearchParams, source);
+    this.$$isCopied = true;
+    this.$$isChanged = false;
+    this.$$pairs = newPairs();
+    if (!$is(source, "object")) parseQuery(this, wellFormed(source));
+    else if (source[Symbol.iterator] == null)
+      for (const key of namesOf(source, false)) addPair(this, wellFormed(key), wellFormed(ownValue(source, key)));
+    else
+      for (const entry of source) {
+        const pair = arrayFrom($is(entry, "array") ? entry : sequenceOnly(entry), wellFormed);
+        pair.length === 2 ? addPair(this, textOnly(pair[0]), textOnly(pair[1])) : throwTypeError("Type error");
+      }
+  },
+  {
+    append(key, value) {
+      addPair(this, wellFormed(key), wellFormed(value));
+    },
+    delete(key, value = undefined) {
+      const test = pairTest(key, value);
+      keepPairs(this, pair => !test(pair));
+    },
+    get(key) {
+      const test = pairTest(key);
+      for (const pair of pairsOf(this)) if (test(pair)) return pair.text;
+      return null;
+    },
+    getAll(key) {
+      const [test, out] = [pairTest(key), []];
+      for (const pair of pairsOf(this)) if (test(pair)) $push(out, pair.text);
+      return out;
+    },
+    has(key, value = undefined) {
+      return pairsOf(this).some(pairTest(key, value));
+    },
+    set(key, value) {
+      const [name, text] = [wellFormed(key), wellFormed(value)];
+      const at = pairsOf(this).findIndex(pair => pair.name === name);
+      if (at < 0) return addPair(this, name, text);
+      pairsOf(this)[at].text = text;
+      keepPairs(this, (pair, i) => i === at || pair.name !== name);
+    },
+    sort() {
+      pairsOf(this).sort((a, b) => (a.name < b.name ? -1 : 0));
+      this.$$isChanged = true;
+    },
+    entries() {
+      return new PairSteps(this, "entries");
+    },
+    keys() {
+      return new PairSteps(this, "keys");
+    },
+    values() {
+      return new PairSteps(this, "values");
+    },
+    forEach(f, self = undefined) {
+      if (typeof f !== "function") refuse("query", "forEach", f);
+      for (const { name, text } of pairsOf(this)) $call(f, self, text, name, this);
+    },
+    toString() {
+      return textOfQuery(this);
+    },
+    get size() {
+      return pairsOf(this).length;
+    },
+  },
+);
+for (const [name, { value: run }] of Object.entries(
+  Object.getOwnPropertyDescriptors(HOST["URLSearchParams.prototype"]),
+)) {
+  const length = run?.length;
+  const { [name]: method } = {
+    [name](...args) {
+      if ($is(this, "host")) return forward(method, this, ...args);
+      if (!(this instanceof URLSearchParams)) return refuse("query prototype", name);
+      return args.length < length ? refuse("query", name, ...args) : $call(run, this, ...args);
+    },
+  };
+  if (run) HOST["URLSearchParams.prototype"][name] = Object.defineProperty(method, "length", { value: length });
+}
+addUnlisted("URLSearchParams.prototype", Symbol.iterator, HOST["URLSearchParams.prototype"].entries);
+addUnlisted("URLSearchParams.prototype", "$$send", function () {
+  "use reserve";
+  __open && !$hasOwn(this, "$$pairs") ? $c_host_text("object") : sendCopy("query", textOfQuery(this));
+});

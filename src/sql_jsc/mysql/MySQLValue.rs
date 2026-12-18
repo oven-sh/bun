@@ -137,7 +137,7 @@ impl<'a> Value<'a> {
             }
 
             // It's something internal
-            if !tag.is_indexable() {
+            if !tag.is_indexable() && tag != JSType::ProxyObject {
                 return Err(global_object.throw_invalid_arguments(format_args!(
                     "Cannot bind this type to query parameter"
                 )));

@@ -1,0 +1,385 @@
+// clang-format off
+// Stack traces. An error keeps return addresses, and the table of src/frames.ts is only read when it is asked for its stack.
+
+enum { DOES_OTHER, DOES_CALL, DOES_TAIL_CALL, DOES_NEW, DOES_SUPER, DOES_ACCESS, DOES_START, DOES_CALLBACK };
+enum { OF_MODULE = 1, OF_CONSTRUCTOR = 2, OF_BUILTIN = 4, WRITTEN_IN_JS = 8, MAKES_TRACE = 16, UNSEEN = 32, OF_ACCESSOR = 64, RESUMES = 256, TRACKED = 512,
+  IS_CONSTRUCTING = 1024, IS_AWAITING = 2048, OF_SYSTEM = 4096, STANDS_FOR_NEW = 8192, SERVES_ENGINE = 16384, REFUSES = 32768, SHOWS_HEIRS = 65536 };
+struct [[gnu::packed, gnu::may_alias]] Frame {
+  const u8 *name, *file;
+  u32 flags, end, line, column, action;
+  V callee;
+};
+// A trace is a string of words: the limit, then keys. Those are return addresses, from the innermost, and the position of each `await` that waits for them.
+// In parts, an `await` has the return address of its call with this bit. The key 0 is the engine running its jobs, and the next few are shortcuts.
+constexpr u32 AWAITS_THERE = 1u << 31;
+#define KEY_AT(trace, n) UNTYPED(u32, CHARS(trace) + 4 + 4 * (n))
+INLINE u32 keys_in(P trace) { return LEN(trace) / 4 - 1; }
+
+INLINE const u32* frame_table(void) { return (const u32*)(notes + program.frames); }
+INLINE const u8* frame_bits(void) { return (const u8*)(frame_table() + 2 * *frame_table() + 2); }
+// A place in the table, in bits, and the sums up to there.
+struct FrameCursor {
+  u32 at, end, key, owner, line;
+  // Returns the column and the action.
+  u32 advance(const u8* all) {
+    auto peek = [&] { return UNTYPED(u64, all + at / 8) >> at % 8; };
+    auto bits = [&](u32 count) -> u32 { u64 word = peek(); return at += count, word & ((1ul << count) - 1); };
+    auto number = [&](u32 order) -> u32 { u32 more = __builtin_ctzl(peek()); return at += more + 1, bits(order + more) + (((1u << more) - 1) << order); };
+    auto step = [&](u32 order) -> i32 { u32 n = number(order); return n & 1 ? n / 2 + 1 : -(n / 2); };
+    key += number(4);
+    u32 kind = bits(4);
+    if (kind & 1) owner += step(owner ? 6 : 22);
+    line += step(kind & 1 ? 5 : 0);
+    return number(5) << 3 | kind >> 1;
+  }
+};
+// It ends behind the last frame of that key.
+OUTLINE FrameCursor find_frames(u32 key) {
+  // The build is still making the table.
+  if (is_prebuilding) leave_step("dyn_frames", 0);
+  const u32 *table = frame_table(), count = *table++, *blocks = table + count;
+  u32 block = std::upper_bound(table, blocks, key) - table;
+  if (!block--) return {};
+  FrameCursor next { blocks[block], blocks[block + 1], table[block], 0, 0 }, first = next;
+  u32 end = 0;
+  while (next.at < next.end && (next.advance(frame_bits()), next.key <= key)) next.key < key ? void(first = next) : void(end = next.at);
+  return first.end = end, first;
+}
+static struct { u32 key_plus_one; FrameCursor first; } recent_frames[64][4];
+// From the outermost of those that were inlined.
+template<typename Action> static void each_frame(u32 key, Action action) {
+  auto& row = recent_frames[key * 0x9e3779b1 >> 26];
+  auto* known = std::ranges::find_if(row, [&](auto& entry) { return entry.key_plus_one == key + 1; });
+  if (known == std::end(row)) std::shift_right(row, known, 1), *(known = row) = { key + 1, find_frames(key) };
+  for (FrameCursor next = known->first; next.at < next.end;) {
+    u32 word = next.advance(frame_bits());
+    const u8 *owner = frame_bits() + UNTYPED(u32, frame_bits() - 4) / 8 + 8 + next.owner, *facts = owner;
+    u32 flags = next_number(facts), source_end = next_number(facts), callee = next_number(facts), file = next_number(facts);
+    Frame f { facts, owner - file, flags, source_end, next.line, word >> 3, word & 7, callee ? IMAGE + callee : 0 };
+    action(f);
+  }
+}
+// Most frames of the prelude are not shown, and neither is one that makes a tail call.
+INLINE u64 depth_for(u64 limit) { return 24 + 4 * limit; }
+// On ARM64 it is a move to the zero register.
+constexpr u32 FRAME_MARK = 0xd29bd41f;
+// The key of a shortcut that shows as a frame, from the mark behind its call. Otherwise 0.
+static u32 marked_frame(u64 pc) {
+  // Two frames of one stack often have the same hash.
+  static u64 unmarked[32][2];
+  auto& [known, earlier] = unmarked[(u32)pc * 0x9e3779b1 >> 27];
+  if (known == pc || earlier == pc) return 0;
+  for (u64 at = pc; at < pc + 24; at += isX86_64() ? 1 : 4)
+    if (u32 word = UNTYPED(u32, at); (word & ~(31 << 5)) == FRAME_MARK) return word >> 5 & 31;
+  return earlier = std::exchange(known, pc), 0;
+}
+template<typename Action> INLINE void each_return(u64 count, Action action, void* from = nullptr) {
+  B is_below_part = false;
+  for (u64 *fp = (u64*)(from ?: __builtin_frame_address(0)), *last = 0; count && fp > last && (u64)fp <= HEAP - 16; last = std::exchange(fp, (u64*)*fp))
+    if (u64 pc = return_address(fp); pc - CODE <= program.code_size) action(pc, *fp), count--, is_below_part = program.parts;
+    else if (u32 key = is_below_part && *fp > (u64)fp && *fp < HEAP ? marked_frame(pc) : 0) action(key, *fp), count--;
+}
+INLINE P new_trace(u64 limit, u64 depth, u32 room) {
+  u32 few[128], count = 0;
+  each_return(depth, [&](u32 pc, u64) { few[count++ % std::size(few)] = pc; });
+  P trace = str_new(4 + 4 * (count + room), 0);
+  UNTYPED(u32, DATA(trace)) = limit;
+  if (count <= std::size(few)) return copy_bytes(DATA(trace) + 4, (P)few, 4 * count), trace;
+  return count = 0, each_return(depth, [&](u32 pc, u64) { KEY_AT(trace, count++) = pc; }), trace;
+}
+static P frames_capture(u64 limit) { return new_trace(limit, depth_for(limit) / 2, 0); }
+// See src/compile.ts.
+INLINE B is_of_bridge(StringView place) { return place.contains("-static-engine/"_s); }
+INLINE u64 requests_in_progress(void);
+INLINE JSC::JSGlobalObject* engine_realm(void);
+// The frames of the engine that lead to its latest request, from the outermost: flags, line and column, then the name and the file as the table has them.
+static V engine_frames(void) {
+  WTF::Vector<u8> bytes;
+  Natives::onThreadStack([&] {
+    auto& vm = engine_realm()->vm();
+    JSC::DeferGCForAWhile defer(vm);
+    WTF::Vector<JSC::StackFrame> frames;
+    vm.interpreter.getStackTrace(engine_realm(), frames, 0, 16);
+    auto number = [&](u32 n) { for (; n > 127; n >>= 7) bytes.append(n | 128); bytes.append(n); };
+    auto text = [&](const String& s) { auto utf8 = Bun::UTF8View::tryCreate(s); utf8 ? (number(utf8->bytes().size()), bytes.append(utf8->bytes())) : number(0); };
+    auto files = frames.map([&](auto& frame) { return Zig::hasSourcePosition(frame) ? Zig::displayPath(vm, frame) : emptyString(); });
+    size_t first = 0, end;
+    while (first < files.size() && (files[first].isEmpty() || is_of_bridge(files[first]))) first++;
+    for (end = first; end < files.size() && !is_of_bridge(files[end]);) end++;
+    while (end > first && files[end - 1].isEmpty()) end--;
+    while (end-- > first) {
+      unsigned flags = 0;
+      String name = Zig::functionName(vm, frames[end], &flags);
+      B is_placed = Zig::hasSourcePosition(frames[end]);
+      auto place = is_placed ? Zig::lineAndColumn(frames[end]) : JSC::LineColumn {};
+      number(files[end].isEmpty() ? OF_BUILTIN | (is_placed ? WRITTEN_IN_JS : 0) : flags & Zig::FunctionNameFlags::Constructor ? IS_CONSTRUCTING : 0);
+      number(place.line), number(place.column), text(name), text(files[end]);
+    }
+  });
+  return bytes.isEmpty() ? 0 : P_V(str_latin1((P)&bytes[0], bytes.size()));
+}
+// A list of a trace, `above`, the engine's frames, and for each key the function object if its frame has that. `awaits` is a list of keys or undefined.
+// `walk` is 0 to leave the stack out, 1 for its return addresses (and in parts the engine's frames), 2 for its functions and the engine's frames too, and 3 to go far.
+static P dyn_frames(u64 limit, V above, u64 walk, V awaits) {
+  B has_callees = walk >= 2;
+  // Below the first request there is only the event loop.
+  V of_engine = (has_callees || (walk && program.parts)) && requests_in_progress() > (walk < 3) ? engine_frames() : 0;
+  u32 waiting = awaits ? LEN(V_P(awaits)) : 0;
+  P trace = new_trace(limit, walk ? depth_for(limit) << (walk == 3 ? 5 : 0) : 0, waiting);
+  u32 count = keys_in(trace) - waiting;
+  for (u32 n = 0; n < waiting; n++) KEY_AT(trace, count + n) = V_f64(ELEMENT(V_P(awaits), n));
+  P out = dyn_array(has_callees ? 3 + count : 3);
+  ELEMENT(out, 0) = P_V(trace), ELEMENT(out, 1) = above, ELEMENT(out, 2) = of_engine, LEN(out) = 3;
+  each_return(has_callees ? count : 0, [&](u32 pc, u64 fp) {
+    // Reading the table takes far longer than walking the stack.
+    static struct { u32 pc, offset_at; } recent[128];
+    auto& known = recent[key_hash(pc) % std::size(recent)];
+    if (known.pc != pc) known = { pc, 0 }, each_frame(pc, [&](const Frame& f) { if (f.flags & TRACKED) known.offset_at = f.callee; });
+    ELEMENT(out, LEN(out)++) = known.offset_at ? UNTYPED(R, fp + UNTYPED(i32, R_P(known.offset_at))) : 0;
+  });
+  return out;
+}
+
+static P frame_text(const u8* at) {
+  u32 length = next_number(at);
+  return length ? str_decode((u8*)at, length) : EMPTY;
+}
+// An own property that is a string with something in it.
+static P own_text(V f, const char* name) {
+  static Key atoms[2];
+  Key& atom = atoms[*name == 'n'];
+  Key key = atom ?: key_of(P_V(str_latin1((P)name, strlen(name))));
+  if (is_atom(key)) atom = key;
+  i64 n = shape_find(shape_of(V_P(f)), key);
+  V found = n < 0 || PROPERTIES(shape_of(V_P(f)))[n].flags & LAZY ? 0 : +SLOT(body_of(V_P(f)), n);
+  return V_is_ref(found) && TAG(V_P(found)) == STRING_TAG && LEN(V_P(found)) ? V_P(found) : 0;
+}
+// Whether a name came from a function that the table has, and not the trace.
+static B has_named_constant;
+static P name_of(const Frame& f) {
+  has_named_constant |= f.callee && f.callee < HEAP;
+  P declared = frame_text(f.name), given = f.callee ? own_text(f.callee, "name") : 0;
+  // The engine only stores the name that a function is made with once that has been looked at.
+  bool is_original = given && LEN(declared) && LEN(given) == LEN(declared) + (f.flags & OF_ACCESSOR ? 4 : 0) && str_matches(given, declared, LEN(given) - LEN(declared));
+  if (f.callee && (!given || is_original)) given = own_text(f.callee, "displayName");
+  return given ?: declared;
+}
+static B is_frame_of(const Frame& f, V function) {
+  if (f.callee == function || (f.end && f.end == INFO(function)->to)) return true;
+  P wanted = own_text(function, "name"), name = name_of(f);
+  B is_same = wanted && str_equals(wanted, name);
+  return is_same;
+}
+// The frames that the engine would show, from the innermost. `list` is what dyn_frames gives, or null. `room` gives storage for so many frames.
+template<typename Room, typename Action> static void each_shown(const u8* keys, u32 length, u32 limit, P list, Room room, Action action, u32 window = 0) {
+  // Reading the table is slow, so the innermost keys are tried first.
+  u32 all = std::exchange(length, std::min(length, window ?: limit + 8));
+  Frame* frames = nullptr;
+  u32 count = 0, outer_action = DOES_OTHER, below_awaits = 0;
+  V started = 0, above = list ? +ELEMENT(list, 1) : 0;
+  B is_in_builtin = false, is_outermost = true;
+  std::optional<Frame> left;
+  auto add = [&](const Frame& f) { frames = room(count + 1), frames[count++] = f, left.reset(); };
+  P of_engine = list ? V_P(ELEMENT(list, 2)) : nullptr;
+  u32 served = -1;
+  for (u32 n = 0; of_engine && n < std::min(length, served); n++) each_frame(UNTYPED(u32, keys + 4 * n), [&](const Frame& f) { if (f.flags & SERVES_ENGINE) served = n; });
+  for (u32 n = length; n--;) {
+    u32 key = UNTYPED(u32, keys + 4 * n);
+    each_frame(key & ~AWAITS_THERE, [&](Frame f) {
+      if (f.flags & TRACKED) f.callee = list && n + 3 < LEN(list) ? +ELEMENT(list, n + 3) : 0;
+      if (n == served && f.flags & SERVES_ENGINE) {
+        // A built-in in front of them stands for the first.
+        if (std::exchange(is_outermost, false)) count = 0;
+        else if (is_in_builtin && count) count--;
+        for (const u8 *at = (const u8*)CHARS(of_engine), *end = at + LEN(of_engine); at < end;) {
+          auto text = [&] { const u8* start = at; u32 length = next_number(at); return at += length, start; };
+          u32 flags = next_number(at), line = next_number(at), column = next_number(at);
+          add({ text(), text(), flags, 0, line, column, DOES_CALL, 0 });
+        }
+      }
+      // A tail call that is refused has not left its frame.
+      if (f.flags & REFUSES && left) add(*left), outer_action = DOES_OTHER;
+      if (!key) return void((add(f), below_awaits = count));
+      if ((key < CODE && !(f.flags & OF_BUILTIN)) || key & AWAITS_THERE) return void(f.flags & (OF_MODULE | OF_SYSTEM) || (f.flags |= IS_AWAITING, f.callee = 0, add(f), true));
+      // Those that await only count if a job has resumed what they wait for.
+      if (!(f.flags & (UNSEEN | OF_BUILTIN)) && std::exchange(is_outermost, false) && (!(f.flags & RESUMES) || f.action == DOES_START)) count = below_awaits;
+      // The first call of an async function has two frames, and only the outer one knows the function.
+      if (f.action == DOES_START) return void(started = f.callee);
+      if (started) f.callee = std::exchange(started, 0);
+      B constructs = outer_action == DOES_NEW || outer_action == DOES_SUPER;
+      B is_called = outer_action != DOES_OTHER && (outer_action != DOES_ACCESS || f.flags & OF_ACCESSOR);
+      if (f.flags & UNSEEN || (f.flags & OF_BUILTIN && (is_in_builtin || !is_called))) return void(f.action == DOES_NEW && is_called && (outer_action = DOES_NEW));
+      // The system library stands for native code. `above` is true to see inside of it.
+      if (f.flags & OF_SYSTEM && above != 3) {
+        f.flags = is_in_builtin || !is_called || !*f.name || f.name[1] == '_' ? UNSEEN : OF_BUILTIN;
+        return f.file = (const u8*)"", f.line = 0, is_in_builtin = true, outer_action = f.action, add(f);
+      }
+      // A call of Reflect.construct that is written out is an instruction, unless it fails.
+      if (f.flags & STANDS_FOR_NEW && constructs && f.action == DOES_NEW) return;
+      is_in_builtin = f.flags & OF_BUILTIN && f.action != DOES_CALLBACK, outer_action = f.action;
+      if (constructs && f.flags & OF_CONSTRUCTOR) f.flags |= IS_CONSTRUCTING;
+      else if (f.action == DOES_TAIL_CALL) return void(left = f);
+      add(f);
+    });
+  }
+  // Only Error itself leaves out the constructors of its subclasses.
+  B hides_heirs = true;
+  if (count && frames[count - 1].flags & MAKES_TRACE) hides_heirs = !(frames[--count].flags & SHOWS_HEIRS);
+  if (is_function(above)) while (count && !is_frame_of(frames[--count], above)) {}
+  else while (hides_heirs && count && frames[count - 1].action == DOES_SUPER) count--;
+  if (length < all && (u32)std::count_if(frames, frames + count, [](const Frame& f) { return !(f.flags & (UNSEEN | OF_BUILTIN)); }) <= limit) return each_shown(keys, all, limit, list, room, action, 3 * length);
+  while (limit && count--) if (!(frames[count].flags & UNSEEN)) action(frames[count]), limit--;
+}
+template<typename Action> static void each_shown(P trace, P list, Action action) {
+  Frame few[32], *frames = few;
+  P storage = EMPTY;
+  each_shown((const u8*)CHARS(trace) + 4, keys_in(trace), UNTYPED(u32, CHARS(trace)), list, [&](u32 count) {
+    u32 size = LEN(storage) ?: sizeof few;
+    if (P old = storage; count * sizeof(Frame) > size) storage = str_new(2 * size, 0), copy_bytes(DATA(storage), (P)frames, size), frames = (Frame*)DATA(storage);
+    return frames;
+  }, action);
+}
+static P text_of_frames(P trace, P list, B is_report) {
+  P out = EMPTY;
+  // In UTF-8, as the table has it.
+  char pending[1024];
+  u32 used = 0;
+  auto append = [&](P part) { out = str_append(out, part); };
+  auto flush = [&] { if (used) append(str_decode((u8*)pending, std::exchange(used, 0))); };
+  auto say = [&](std::string_view part) {
+    if (used + part.size() > sizeof pending - 16) flush();
+    if (part.size() > sizeof pending - 16) append(str_decode((u8*)part.data(), part.size()));
+    else copy_bytes(pending + used, part.data(), part.size()), used += part.size();
+  };
+  auto quote = [&](const u8* at) { u32 length = next_number(at); say({ (const char*)at, length }); };
+  auto count = [&](u32 n) { char digits[10], *at = std::end(digits); do *--at = '0' + n % 10; while (n /= 10); say({ at, std::end(digits) }); };
+  auto add = [&](P part) {
+    if (std::string_view text(CHARS(part), LEN(part)); !IS_WIDE(part) && std::ranges::all_of(text, [](u8 c) { return c < 128; })) say(text);
+    else flush(), append(part);
+  };
+  each_shown(trace, list, [&](const Frame& f) {
+    if (is_report && !f.line) return;
+    say(is_report ? "\n      at " : "\n    at ");
+    if (!(f.flags & OF_MODULE)) {
+      P name = name_of(f);
+      if (f.flags & IS_AWAITING) say("async ");
+      if (f.flags & IS_CONSTRUCTING && LEN(name)) say("new ");
+      LEN(name) ? add(name) : say("<anonymous>"), say(" (");
+    }
+    *f.file ? quote(f.file) : say(is_report ? "" : f.flags & WRITTEN_IN_JS ? "native" : "unknown");
+    if (f.line) say(*f.file || !is_report ? ":" : ""), count(f.line), say(":"), count(f.column);
+    if (!(f.flags & OF_MODULE)) say(")");
+  });
+  return flush(), out;
+}
+static P frames_text(P trace, u64 is_report) { return text_of_frames(trace, 0, is_report); }
+// Errors are mostly made at the same few places, by functions of the same names.
+static P dyn_frames_text(P list, u64 is_report) {
+  static struct { R trace, text; u32 facts[32]; } recent[4];
+  static u32 turn;
+  P trace = V_P(ELEMENT(list, 0));
+  u32 facts[32] {}, count = 0;
+  B is_fixed = !is_report && !ELEMENT(list, 2) && LEN(trace) < 512;
+  for (u32 n = 1; is_fixed && n < LEN(list); n++) {
+    V f = ELEMENT(list, n);
+    if (!f || !(is_fixed = is_function(f) && count < 30)) continue;
+    P name = own_text(f, "name");
+    is_fixed = P_V(name) < HEAP && !own_text(f, "displayName");
+    facts[count++] = 2 * n + (f == ELEMENT(list, 1)), facts[count++] = P_R(name), facts[count++] = INFO(f)->to;
+  }
+  for (auto& known : recent)
+    if (is_fixed && known.trace && str_equals(R_P(known.trace), trace) && !memcmp(known.facts, facts, sizeof facts)) return V_P(known.text);
+  has_named_constant = false;
+  P text = text_of_frames(trace, list, is_report);
+  if (!is_fixed || has_named_constant) return text;
+  auto& known = recent[turn++ % std::size(recent)];
+  known.trace = P_V(trace), known.text = P_V(text);
+  return memcpy(known.facts, facts, sizeof facts), text;
+}
+// For each frame, a list of its name, file, line, column and flags.
+static P dyn_sites(P list) {
+  P out = dyn_array(0);
+  each_shown(V_P(ELEMENT(list, 0)), list, [&](const Frame& f) {
+    V facts[] = { P_V(name_of(f)), P_V(frame_text(f.file)), i64_V(f.line), i64_V(f.column), i64_V(f.flags) };
+    P site = dyn_list(std::size(facts), facts);
+    array_reserve(out, LEN(out) + 1, 8);
+    ELEMENT(out, LEN(out)++) = P_V(site);
+  });
+  return out;
+}
+
+// An error of the engine has frames of the bridge where those of static code belong. This runs on the engine's stack, and so stays out of the static heap.
+
+INLINE const JSC::Identifier& trace_name(JSC::VM& vm) { return WebCore::builtinNames(vm).bunNativePtrPrivateName(); }
+static String waiting_returns(void) {
+  WTF::Vector<u32, 64> keys;
+  each_return(depth_for(10), [&](u32 pc, u64) { keys.append(pc); }, (u64*)programStack + SAVED_FRAME);
+  return std::span { (const Latin1Character*)keys.span().data(), 4 * keys.size() };
+}
+// When it first crosses. `is_new`: the request that is being answered may have made it.
+OUTLINE void note_crossing(JSC::JSObject* error, B is_new) {
+  auto& vm = error->vm();
+  if (!uncheckedDowncast<JSC::ErrorInstance>(error)->hasMaterializedErrorInfo() && !error->getDirect(vm, trace_name(vm)))
+    error->putDirect(vm, trace_name(vm), JSC::jsString(vm, is_new ? waiting_returns() : emptyString()), (unsigned)JSC::PropertyAttribute::DontEnum);
+}
+static String with_static_frames(JSC::JSObject* error, const String& stack, u32 count) {
+  constexpr auto start = "\n    at "_s;
+  size_t end = stack.length(), kept = count;
+  for (size_t at, to = end; count-- && to && (at = stack.reverseFind(start, to - 1)) != notFound; to = at)
+    if (is_of_bridge(StringView(stack).substring(at, to - at))) end = at, kept = count;
+  JSC::JSValue noted = error && error->isErrorInstance() ? error->getDirect(error->vm(), trace_name(error->vm())) : JSC::JSValue();
+  String keys = noted && noted.isString() ? JSC::asString(noted)->tryGetValue().data : waiting_returns();
+  StringBuilder out { OverflowPolicy::RecordOverflow };
+  out.append(StringView(stack).left(end));
+  auto text = [](const u8* at) { u32 length = next_number(at); return String::fromUTF8ReplacingInvalidSequences(std::span { (const char8_t*)at, length }); };
+  WTF::Vector<Frame, 32> frames;
+  B is_first = true;
+  each_shown((const u8*)keys.span8().data(), keys.length() / 4, 11, 0, [&](u32 count) { return frames.resize(count), &frames[0]; }, [&](const Frame& f) {
+    // That is the engine's function once more.
+    if ((std::exchange(is_first, false) && f.flags & OF_BUILTIN) || kept++ >= 10) return;
+    out.append(start);
+    if (!(f.flags & OF_MODULE)) *f.name ? out.append(f.flags & IS_CONSTRUCTING ? "new "_s : ""_s, text(f.name), " ("_s) : out.append("<anonymous> ("_s);
+    *f.file ? out.append(text(f.file)) : out.append(f.flags & WRITTEN_IN_JS ? "native"_s : "unknown"_s);
+    if (f.line) out.append(':', +f.line, ':', +f.column);
+    if (!(f.flags & OF_MODULE)) out.append(')');
+  });
+  return out.hasOverflowed() ? stack : out.toString();
+}
+
+// Tail calls on a deep stack. See src/tails.ts.
+
+constexpr u64 DEEP = STACK_BOTTOM + (56 << 20);
+// The first frame above that of the caller which `is_loop` accepts, provided that only tail calls lead from there to here.
+template<typename Test> INLINE u64 find_loop(Test is_loop) {
+  for (u64* fp = *(u64**)__builtin_frame_address(0); *fp > (u64)fp && *fp < DEEP; fp = (u64*)*fp) {
+    static struct { u32 pc, loop; B is_tail; } recent[64];
+    u64 pc = return_address(fp);
+    if (pc - CODE > program.code_size) {
+      if (is_loop(*fp, 0)) return *fp;
+      continue;
+    }
+    auto& known = recent[key_hash(pc) % std::size(recent)];
+    if (known.pc != pc) known = { pc, 0, false }, each_frame(pc, [&](const Frame& f) { if (f.flags & UNSEEN) known.loop |= f.end, known.is_tail = f.action == DOES_TAIL_CALL; });
+    if (!known.is_tail) break;
+    if (is_loop(*fp, known.loop)) return *fp;
+  }
+  return 0;
+}
+static u64 tail_loop(u64 id) { return find_loop([=](u64, u32 loop) { return loop == id; }); }
+static V dyn_tail_loop(P f, V self, u64 count, const V* args, V target, P is_looped) {
+  static u64 innermost;
+  // The arguments, the function and `this`.
+  static P waiting;
+  if (!target && find_loop([](u64 fp, u32) { return fp == innermost; })) {
+    P list = dyn_array(count + 2);
+    for (u64 n = 0; n < count + 2; n++) ELEMENT(list, n) = n < count ? UNTYPED(V, args + n) : n == count ? P_V(f) : self;
+    return LEN(list) = count + 2, waiting = list, 0;
+  }
+  u64 outer = std::exchange(innermost, target ? 0 : (u64)__builtin_frame_address(0));
+  V result = (*is_looped = true, enter(f, self, count, args, target));
+  while (P list = std::exchange(waiting, nullptr)) {
+    count = LEN(list) - 2, *is_looped = true;
+    result = enter(V_P(ELEMENT(list, count)), ELEMENT(list, count + 1), count, (V*)DATA(list), 0);
+  }
+  return innermost = outer, result;
+}

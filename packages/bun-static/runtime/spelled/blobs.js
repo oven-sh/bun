@@ -1,0 +1,151 @@
+// Reading the whole of Bun.file or Bun.stdin, and Bun.write. For any other member, the engine makes its own file.
+// Spelled, without the system library: ^(?![^]*(\bstructuredClone\b|[dD]eep(Strict)?Equal|\bBlob\.prototype\b|s3:|S3))[^]*\bBun\.(file|write|stdin|argv)\b
+
+const EAGAIN = -11;
+const isPlainPath = path =>
+  isOnDisk(path) &&
+  path.length > 0 &&
+  path.length < 1024 &&
+  !path.includes("://") &&
+  !path.includes("\0") &&
+  isWellFormed(textOnly(path));
+const blobPrototype = () => Blob.prototype;
+function newFile(path) {
+  "use shared";
+  const file = $create($fold(blobPrototype));
+  return ((file.$$isCopied = true), (file.$$file = path), file);
+}
+const fileIn = blob => ($is(blob, "object") && !$is(blob, "host") ? blob.$$file : undefined);
+/** 0 if there is none. */
+const kindOfPath = path => ($c_sys_status(-1, path, 1) ? 0 : kindOfLastFile());
+/** As in Bun, a file keeps the size that it first had, and goes on existing. */
+function examine(file) {
+  "use shared";
+  if (file.$$wasFile && file.$$fileSize !== undefined) return FILE_KINDS.isFile;
+  const kind = kindOfPath(textOnly(file.$$file));
+  if (kind === FILE_KINDS.isFile) file.$$wasFile = true;
+  if (kind === FILE_KINDS.isFile || !kind) file.$$fileSize ??= kind && $c_sys_status_field(SIZE_FIELD);
+  return kind;
+}
+function readInput() {
+  "use shared";
+  let bytes = $typed("Buffer", 65536);
+  for (let length = 0; ;) {
+    const count = $c_sys_transfer(0, 0, bytes, length, bytes.length - length, -1);
+    if (count === EAGAIN) $c_sys_sleep(1);
+    else if (!succeeded(count, "read")) return resized(bytes, length);
+    else if ((length = (length + count) | 0) === bytes.length) bytes = resized(bytes, 2 * length);
+  }
+}
+/** Undefined if that fails or takes long. */
+function readSmall(path) {
+  "use shared";
+  try {
+    if (
+      kindOfPath(path) === FILE_KINDS.isFile &&
+      $c_sys_status_field(SIZE_FIELD) < (engineLeads ? 2 ** 20 : __leavesBytes ? 2 ** 29 : MAX_BYTES)
+    )
+      return withFile(path, 0, "open", readAll);
+  } catch {}
+}
+const reader = (isForText, convertAll) =>
+  function read() {
+    if (($runtimeOnly(), $is(this, "host") || !$is(this, "object"))) return forward(read, this);
+    const file = this.$$file ?? badReceiver();
+    const [promise, bytes] = [newPromise(), typeof file === "string" ? readSmall(file) : undefined];
+    const most = numberOnly(this.$$fileSize);
+    const convert = all => convertAll($is(all, "typed") && all.length > most ? resized(all, most) : all);
+    const inEngine = () =>
+      followInEngine(promise, hostOnly(onBytes(readBytes, this)), x => convert(ownBytes(x, isForText)), false);
+    if (typeof file === "string" && !bytes && (!isPlainPath(file) || $c_sys_status(-1, file, 1) !== ENOENT))
+      return inEngine();
+    const finish = () => {
+      if (file === 0 && (engineLeads || timeouts.length + immediates.length > 0)) return void inEngine();
+      try {
+        fulfill(
+          promise,
+          convert(bytes ?? (typeof file === "string" ? throwFileError(ENOENT, "open", file) : readInput())),
+        );
+      } catch (error) {
+        if (__open) noteNativeRejection(promise, error);
+        rejectPromise(promise, error);
+      }
+    };
+    return (newTimer(finish, -1, false), promise);
+  };
+const textOf = bytes =>
+  textOnly(
+    bytes.length > 2 && bytes[0] === 0xff && bytes[1] === 0xfe
+      ? bytes.toString("utf16le", 2)
+      : bytes.toString("utf8", bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 3 : 0),
+  );
+const readBytes = reader(false, bytes => new Uint8Array(bytes.buffer));
+
+if (__mixed) {
+  classOfFiles = () => Blob;
+  provide("Blob.prototype", {
+    bytes: readBytes,
+    arrayBuffer: reader(false, bytes => bytes.buffer),
+    text: reader(true, textOf),
+    json: reader(true, bytes => {
+      const text = textOf(bytes);
+      if (!text && bytes[0] !== 0xff) throw new SyntaxError("Unexpected end of JSON input");
+      return JSON.parse(text);
+    }),
+    exists: function exists() {
+      const file = ($runtimeOnly(), fileIn(this));
+      if (typeof file !== "string" || !isPlainPath(file))
+        return followInEngine(newPromise(), hostOnly(onBytes(exists, this)), x => !!x, false);
+      const kind = examine(this);
+      return Promise.resolve(kind === FILE_KINDS.isFile || kind === FILE_KINDS.isFIFO);
+    },
+  });
+  addMembers("Blob.prototype", {
+    get size() {
+      const file = ($runtimeOnly(), fileIn(this));
+      const size = isPlainPath(file) && !$is(this, "host") ? (examine(this), this.$$fileSize) : undefined;
+      return numberOnly(size ?? onBytes(Reflect.get, undefined, Blob.prototype, "size", this));
+    },
+  });
+  addUnlisted("Blob.prototype", "$$send", function () {
+    "use reserve";
+    sendCopy("file", this.$$file, this.$$fileSize > 0);
+  });
+  let input;
+  addMembers("Bun", {
+    get stdin() {
+      return ($runtimeOnly(), (input ??= newFile(0)));
+    },
+    get argv() {
+      return process.argv;
+    },
+  });
+  provide("Bun", {
+    file: function file(path, options) {
+      $runtimeOnly();
+      if (typeof path !== "string" || options !== undefined) return hostOnly(forward(file, undefined, path, options));
+      // The engine may refuse it.
+      if (!isPlainPath(path)) onBytes(file, undefined, path);
+      return newFile(path);
+    },
+    write: function write(path, data, options) {
+      const isUsual = ($runtimeOnly(), isPlainPath(path) && options === undefined && !mayBlock(path));
+      if (
+        isUsual &&
+        (typeof data === "string" || ($is(data, "typed") && isBytes(data))) &&
+        data.length &&
+        !engineLeads
+      ) {
+        const [bytes, fd] = [bytesOf(data), $c_sys_file(FileCall.OPEN, textOnly(path), "", OVERWRITING, 0o664)];
+        try {
+          if (fd >= 0) return (overwrite(fd, bytes), Promise.resolve(bytes.length));
+        } catch {
+          // The engine words it.
+        } finally {
+          if (fd >= 0) closeFile(fd);
+        }
+      }
+      return forward(write, undefined, path, data, options);
+    },
+  });
+}

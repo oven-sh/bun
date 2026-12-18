@@ -1,0 +1,42 @@
+// clang-format off
+// What differs from run to run: the top of the stack, the start of the heap, the desk, and where keys go that collide. See "Mitigations" in DESIGN.md.
+
+// Input that spans the gap would need no address. It is made of huge pages, so the heap fills those in the same way in each run.
+constexpr u64 STACK_SLIDE = 4 << 20, HEAP_SLIDE = (ASAN_ENABLED ? 16 : 512) << 20;
+
+// It stays readable, like the rest of the heap that is not in use.
+static void forbid_stores(u64 from, u64 to) {
+  if (mprotect((P)from, to - from, PROT_READ)) die("out of memory");
+}
+// A build, a check, an inspection and a run under stress have to be the same each time. With a seed of 0, nothing moves.
+static void choose_layout(void) {
+  u64 dice[5] {}, slide = HEAP_SLIDE;
+  // The environment has no say in an ordinary executable.
+  const char* given = CAN_STRESS || program.checking ? getenv("BUN_STATIC_LAYOUT") ?: getenv("BUN_STATIC_STRESS") : program.inspects ? getenv("BUN_STATIC_LAYOUT") : nullptr;
+  if (given || program.checking || program.inspects) {
+    u64 seed = given ? strtoul(given, nullptr, 10) : 1;
+    // The numbers that fuzzers make up only look like addresses near the start.
+    if (seed % 2) slide = 4 * HUGE_PAGE;
+    for (u64& word : dice) word = seed = std::rotl(seed * 0x9e3779b97f4a7c15, 32);
+  } else if (int error = errno; syscall(SYS_getrandom, dice, sizeof dice, GRND_NONBLOCK) < 0) {
+    // These are the second choice, since libc makes its own secrets of them.
+    auto [first, second] = *(std::array<Untyped<u64>, 2>*)getauxval(AT_RANDOM);
+    for (u64& word : dice) word = first.v = std::rotl((first.v ^ second.v) * 0x9e3779b97f4a7c15, 32);
+    errno = error;
+  }
+  state.stack_top = HEAP, state.desk = &state.fixed_desk;
+  if (!dice[0] || program.prebuilt == PREBUILDS) return;
+  u64 page = getpagesize();
+  state.stack_top -= SEGMENT + (dice[0] % STACK_SLIDE & -16);
+  // Text spells many of these addresses, and would pass for stale words.
+  B has_gap = program.heap_size < (HEAP_END - HEAP) / 4 && !(given && getenv("BUN_STATIC_STALE"));
+  if (has_gap) state.gap = HUGE_PAGE + (dice[1] % slide & -HUGE_PAGE);
+  // Strings point into the desk, so it takes a 32-bit address that the code has left.
+  if (u64 first = CODE + program.code_size + SEGMENT, last = CARDS - sizeof(Desk) - SEGMENT; first < last) {
+    state.desk = (Desk*)((first + dice[4] % (last - first)) & -page);
+    if (mprotect(state.desk, sizeof(Desk), PROT_READ | PROT_WRITE)) die("out of memory");
+  }
+  state.secrets[0] = dice[2], state.secrets[1] = dice[3];
+  // The heap of the build lies between the two gaps.
+  forbid_stores((state.stack_top + page - 1) & -page, HEAP + (program.heap_size ? 0 : state.gap));
+}

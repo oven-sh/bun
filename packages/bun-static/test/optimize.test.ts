@@ -1,0 +1,163 @@
+// Random functions have to do the same before and after src/parts/optimize.ts. SEEDS=<from>-<to> runs others.
+
+import { expect, test } from "bun:test";
+
+// Only a Bun with the tier can load these.
+const hasTier = await import("../src/runtime").then(Boolean, () => false);
+const { CONTENTS, LAYOUTS, optimize }: any = hasTier && (await import("../src/parts/optimize"));
+const { IMAGE = 0, HEAP = 0 }: any = hasTier && (await import("../src/runtime")).RUNTIME;
+
+const view = new DataView(new ArrayBuffer(8));
+const bitsOf = (x: number) => (x !== x ? 0x7ff8n << 48n : (view.setFloat64(0, x), view.getBigUint64(0)));
+const doubleOf = (bits: bigint) => (view.setBigUint64(0, bits), view.getFloat64(0));
+const INTEGERS = [0, 1, 2, 3, 4, 5, 16, IMAGE, HEAP, 2 ** 32 - 1, 2 ** 32, 2 ** 32 + 4, 2 ** 52, -1];
+const DOUBLES = [0, -0, 1, -1, 3, 0.5, 2 ** 31, NaN];
+const VALUES = [...INTEGERS.map(n => BigInt.asUintN(64, BigInt(n))), ...DOUBLES.map(x => bitsOf(x) + 2n ** 32n)];
+const [KEEPS, CHANGES] = [1, 2];
+
+/** Its first calls and stores, and its result. */
+function run(texts: string[], seed: number) {
+  const lines = texts.map(text => text.split(" "));
+  const labels = new Map(lines.flatMap(([op, label], n) => (op === "Block" ? [[+label, n]] : [])));
+  const any = (...key: unknown[]) => VALUES[Bun.hash.xxHash32(`${key}`, seed) % VALUES.length];
+  const [values, kinds, variables, log]: [bigint[], string[], bigint[], string[]] = [[], [], [], []];
+  const writes = [0, 0, 0];
+  for (let next = 0; log.length < 40;) {
+    const at = next++;
+    const [op, ...words] = lines[at];
+    const operand = (n: number) => values[+words[n]] ?? expect.unreachable(`line ${at} has no operand`);
+    const give = (kind: string, bits: bigint | boolean) => (
+      (kinds[at] = kind),
+      (values[at] = BigInt.asUintN(kind === "w" ? 32 : 64, BigInt(bits)))
+    );
+    const go = (n: number) => (next = labels.get(Math.abs(+words[n]))!);
+    const write = (keeps: boolean) => (writes[0]++, (writes[LAYOUTS] += +!keeps));
+    if (op === "Block" || op === "Mark") continue;
+    if (op === "Return") return [...log, `${operand(0)}`];
+    if (op === "Parameters") words.forEach((_, n) => (variables[n] = any(n)));
+    else if (op === "Const") give(words[0], BigInt(words[1][0] === "@" ? IMAGE : words[1]));
+    else if (op === "Get") give(words[0], variables[+words[1]] ?? 0n);
+    else if (op === "Set") variables[+words[1]] = operand(0);
+    else if (op === "Jump") go(0);
+    else if (op === "Branch") go(operand(0) ? 1 : 2);
+    else if (op === "Load") give(words[0], any(operand(1), words[2], writes[+words[3]]));
+    else if (op === "Store") (log.push(`${operand(0)} at ${operand(1)}`), write(+words[3] === CONTENTS));
+    else if (op === "Invoke") {
+      give("i", any(log.push(`call ${words[2]} of ${operand(5)}`), write(+words[1] === KEEPS)));
+      if (+words[3]) go(values[at] < 3 ? 4 : 3);
+    } else {
+      const [kind, a, b] = [kinds[+words[0]], operand(0), operand(words.length - 1)];
+      const [x, y]: any[] = [a, b].map(n => (kind === "d" ? doubleOf(n) : BigInt.asIntN(kind === "w" ? 32 : 64, n)));
+      const tests = {
+        Equal: x === y,
+        NotEqual: x !== y,
+        Below: a < b,
+        LessThan: x < y,
+        LessEqual: x <= y,
+        GreaterThan: x > y,
+        GreaterEqual: x >= y,
+      };
+      const sum = { Add: x + y, Sub: x - y, Mul: x * y }[op];
+      if (op in tests) give("w", tests[op as "Equal"]);
+      else if (sum !== undefined) give(kind, kind === "d" ? bitsOf(sum) : sum);
+      else if (op === "IToD") give("d", bitsOf(Number(x)));
+      else if (op === "DToI") give("i", Math.abs(x) < 2 ** 63 ? BigInt(Math.trunc(x)) : 1n << 63n);
+      else if (op === "BitwiseCast") give(kind === "d" ? "i" : "d", a);
+      else if (op === "BitAnd" || op === "ZShr") give(kind, op === "ZShr" ? a >> b : a & b);
+      else give(op === "Trunc" ? "w" : "i", op === "SExt32" ? x : a);
+    }
+  }
+  return log;
+}
+
+function generate(seed: number) {
+  let rolls = 0;
+  const below = (n: number) => Bun.hash.xxHash32(`${rolls++}`, seed) % n;
+  const pick = <T>(...list: T[]) => list[below(list.length)];
+  const lines = ["Block 0", "Parameters i i i i i i"];
+  const line = (...words: unknown[]) => lines.push(words.join(" ")) - 1;
+  const [int, word] = ["i", "w"].map(kind => (n: unknown) => line("Const", kind, n));
+  const [count, variables] = [2 + below(10), 1 + below(3)];
+  let [nextBlock, nextVariable, earlier] = [count + 1, 6, [line("Get i 5")]];
+  const simple = () => (below(3) ? line("Get i", below(variables)) : pick(...earlier));
+  const integer = () => line(pick("ZExt32", "SExt32"), line("Trunc", simple()));
+  const double = (): number =>
+    pick(
+      () => line("IToD", integer()),
+      () => line("Const d", bitsOf(pick(...DOUBLES))),
+      () => line("BitwiseCast", line("Sub", simple(), int(2 ** 32))),
+      () => line(pick("Add", "Sub"), double(), double()),
+    )();
+  const signed = () => pick("Equal", "LessThan", "LessEqual", "GreaterThan", "GreaterEqual");
+  const condition = (): number =>
+    pick(
+      () => line(pick("Equal", "NotEqual", "Below"), simple(), int(pick<unknown>(...INTEGERS, "@1", "@2"))),
+      () => line(pick("Equal", "Below"), simple(), int(below(5))),
+      () => line("Equal", line("ZShr", line("Sub", simple(), int(5)), word(32)), int(0)),
+      () => line("Below", line("Sub", line("ZShr", simple(), word(28)), int(1)), int(15)),
+      () => line("Below", line("Sub", line("Load w", simple(), 4, LAYOUTS), word(below(4))), word(below(6))),
+      () => line(pick(signed(), "Below"), simple(), value()),
+      () => line(signed(), double(), double()),
+      () => line("Equal", value(), int(BigInt.asIntN(64, pick(...VALUES)))),
+      () => line("BitAnd", line("Trunc", simple()), word(1)),
+      () => line("Equal", condition(), word(0)),
+    )();
+  function call() {
+    const [operand, next] = [simple(), below(4) ? 0 : nextBlock++];
+    const result = line("Invoke i", pick(KEEPS, CHANGES), lines.length, next, next && -1 - below(count), operand);
+    return (next && line("Block", next), result);
+  }
+  function either() {
+    const [other, done, result, isRare] = [nextBlock++, nextBlock++, nextVariable++, below(4)];
+    do (line("Branch", condition(), nextBlock, isRare ? -other : other), line("Block", nextBlock++));
+    while (!below(3));
+    (line("Set", value(), result), line("Jump", done), line("Block", other), line("Mark", isRare ? 0 : 9));
+    (line("Set", pick(call, value)(), result), line("Jump", done), line("Block", done));
+    return line("Get i", result);
+  }
+  const value = (): number =>
+    pick(
+      simple,
+      either,
+      () => int(pick(...INTEGERS)),
+      () => line("Load i", simple(), 8, 0),
+      () => line(pick("Add", "Sub", "Mul", "BitAnd"), simple(), below(2) ? simple() : int(pick(...INTEGERS))),
+      () => line("ZExt32", line("Add", condition(), word(2))),
+      () =>
+        line(
+          "Add",
+          line("BitwiseCast", below(2) ? line("IToD", integer()) : line("Sub", double(), double())),
+          int(2 ** 32),
+        ),
+      () => line("DToI", double()),
+    )();
+  line("Jump 1");
+  for (let b = 1; b <= count; b++) {
+    (line("Block", b), (earlier.length = 1));
+    for (let n = below(4); n--;)
+      if (below(6)) line("Set", earlier[earlier.push(pick(either, value)()) - 1], below(variables));
+      else line("Store", simple(), simple(), 0, pick(0, CONTENTS));
+    const later = () => b + 1 + below(Math.min(count - b, 3));
+    if (b === count) line("Return", simple());
+    else if (!below(4)) line("Jump", later());
+    else if (!below(5)) (call(), line("Branch", condition(), 1 + below(b), later()));
+    else line("Branch", condition(), ...pick([later(), later()], [-later(), later()], [later(), -later()]));
+  }
+  return lines;
+}
+
+test.skipIf(!hasTier)("random functions", () => {
+  const [from, to] = (process.env.SEEDS ?? "0-300").split("-").map(Number);
+  for (let seed = from; seed < to; seed++) {
+    const lines = generate(seed);
+    const optimized = optimize(lines, new Set([KEEPS]), seed % 100);
+    for (let n = 0; n < 12; n++) expect(run(optimized, n), `function ${seed}, input ${n}`).toEqual(run(lines, n));
+  }
+});
+
+test.skipIf(!hasTier)("the likely way checks a value once", () => {
+  const read = (n: number) =>
+    `Branch 4 ${n} -${n + 1}, Block ${n}, Jump ${n + 2}, Block ${n + 1}, Invoke i 2 0 0 0 2, Jump ${n + 2}, Block ${n + 2}, Store 2 2 0 0`;
+  const text = `Block 0, Parameters i i i i i i, Get i 0, Const i 9, Below 2 3, ${read(1)}, ${read(4)}, Return 2`;
+  expect(optimize(text.split(", "), new Set(), 20).filter(line => line.startsWith("Branch"))).toHaveLength(1);
+});

@@ -1391,7 +1391,7 @@ impl PathOrFdExt for PathOrFileDescriptor<'_> {
 /// Non-exhaustive set of flag values; newtype over c_int.
 #[repr(transparent)]
 #[derive(Copy, Clone, PartialEq, Eq)]
-pub(crate) struct FileSystemFlags(c_int);
+pub(crate) struct FileSystemFlags(pub(super) c_int);
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub(crate) enum FileSystemFlagsKind {

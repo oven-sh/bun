@@ -1,0 +1,72 @@
+// What all ways to build an image share.
+
+import { getPriority, setPriority } from "node:os";
+import { join } from "node:path";
+import { HOME } from "./home";
+import { PROGRAM_FIELDS, RUNTIME } from "./runtime";
+
+export function progress(what: string) {
+  if (process.env.BUN_STATIC_STATS)
+    console.error(
+      `${((Date.now() - HOME.started) / 1000).toFixed(1)} s, ${(process.memoryUsage.rss() / 2 ** 20) | 0} MB: ${what}`,
+    );
+}
+
+/** No fault of the program, and so no reason to compile it another way. */
+export class ToolFailure extends Error {}
+/** An object with a fixed layout does not fit a cell. */
+export class TooWide extends Error {}
+/** For another thread or process. It is never empty. The bundler's errors have no stack. */
+export const textOfError = (error: any): string => (error?.name === "Error" && error.message) || Bun.inspect(error);
+/** For work that can use every core, so that it does not slow what has only one. */
+export function giveWay(pid: number) {
+  try {
+    setPriority(pid, Math.min(getPriority() + 10, 19));
+  } catch {}
+}
+export async function runBun(args: string[], input = new Blob(), cwd?: string, bun = HOME.bun, variables?: {}) {
+  const env = variables && { ...process.env, ...variables };
+  await using proc = Bun.spawn({ cmd: [bun, ...args], cwd, env, stdin: input, stderr: "pipe" });
+  if (HOME.executables) giveWay(proc.pid);
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(proc.stdout).arrayBuffer(),
+    proc.stderr.text(),
+    proc.exited,
+  ]);
+  if (exitCode) throw new ToolFailure(`bun ${args[0]} failed:\n${stderr}`);
+  return Buffer.from(stdout);
+}
+
+export const assembleUnlinked = (text: Blob) => runBun(["--static-tier", "--assemble", "--unlinked"], text);
+
+export const HUGE_PAGE = 2 << 20;
+export type Sections = Record<"data" | "code" | "notes" | "quotes" | "frames", Uint8Array>;
+/** "fields" are those of `Program` in layout.h. The first of the result is the header. */
+export function imageOf(fields: Record<string, number>, { data, code, notes, quotes, frames }: Sections) {
+  progress(`assembled ${code.length} bytes`);
+  if (code.length > RUNTIME.CARDS - RUNTIME.CODE) throw new Error("unsupported: this much machine code");
+  const gap = Buffer.alloc(-notes.length & 3);
+  const header: Record<string, number> = {
+    ...fields,
+    interface: RUNTIME.INTERFACE,
+    inspects: parseInt(process.env.BUN_STATIC_INSPECT ?? "") >>> 0,
+    data_size: data.length,
+    code_size: code.length,
+    notes_size: notes.length + gap.length + quotes.length + frames.length,
+    quotes: notes.length + gap.length,
+    frames: notes.length + gap.length + quotes.length,
+  };
+  const head = Buffer.alloc(RUNTIME.SEGMENT);
+  PROGRAM_FIELDS.forEach((name, n) => head.writeUInt32LE(header[name] ?? 0, RUNTIME.HEADER_OFFSET + 4 * n));
+  return [head, data, code, notes, gap, quotes, frames] as const;
+}
+export type ImageBytes = ReturnType<typeof imageOf>;
+export const fieldOf = ([head]: ImageBytes, name: string) =>
+  head.readUInt32LE(RUNTIME.HEADER_OFFSET + 4 * PROGRAM_FIELDS.indexOf(name));
+export function writeSymbols(directory: string, symbols: (readonly [number, string])[], size: number) {
+  const lines = symbols.map(
+    ([at, name], n) =>
+      `${at.toString(16)} ${((symbols[n + 1]?.[0] ?? RUNTIME.CODE + size) - at).toString(16)} ${name}\n`,
+  );
+  return Bun.write(join(directory, "perf.map"), lines.join(""));
+}

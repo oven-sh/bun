@@ -1,0 +1,136 @@
+# The forms of probes.ts. V is any value, and O, L, F, C, I and P are an object, a list, a function, a class, an iterable and a promise.
+# D is a descriptor, G a pattern and T a text.
+# A and K are a value and a key that stay the same in a form. R gets its result. M stands for the members of a literal and N for those of a class.
+# H is the start of a hook, which notes what it has got. «n:text» repeats a text about n times, with its number for each "@".
+
+[primitive]
+0 ¦ 1 ¦ 1 ¦ 2 ¦ -1 ¦ -0 ¦ 1.5 ¦ NaN ¦ 9 ¦ "s" ¦ "p" ¦ "" ¦ "1" ¦ undefined ¦ undefined ¦ null ¦ true ¦ false ¦ 1n ¦ Symbol() ¦ Symbol.for("p") ¦ (fuel < 24) ¦ zero ¦ ("p" + none)
+[string]
+"sas" ¦ ("s,t" + none) ¦ "" ¦ '{"p":[1,null,{"q":true}]}' ¦ "/s/t.u"
+[number]
+1 ¦ 1.5 ¦ zero ¦ -2147483648 ¦ 4294967295
+[boolean]
+true ¦ !zero
+[symbol]
+Symbol() ¦ Symbol.iterator
+[bigint]
+1n ¦ BigInt(zero)
+[object]
+{ M } ¦ { M } ¦ { p: V, M } ¦ { p: V, q: V, M } ¦ { M q: V, p: V } ¦ { ...V, p: V, M } ¦ { p: V, ...O, M } ¦ { ...O } ¦ { [K]: V, p: V, M } ¦ { p: V, q: 1, p: V, M } ¦ { 1: V, p: V, M }
+{ __proto__: V, M } ¦ { p: V, __proto__: O, M } ¦ { __proto__: null, p: V, M } ¦ { 0: V, length: 1, M } ¦ { 0: V, 1: V, M } ¦ { p: zero ? V : V, q: V ?? V, M }
+Object.freeze({ p: V, M }) ¦ Object.freeze({ p: V, ...O, M }) ¦ Object.freeze({ __proto__: O, q: V, M }) ¦ Object.seal({ p: V, M }) ¦ Object.create(null) ¦ Object.create(O) ¦ JSON.parse('{"p":[1],"q":{}}')
+{ get p() { H return V; }, q: V, M } ¦ { set p(x) { H }, M } ¦ { p(x, y, z) { H return V; }, M } ¦ { __proto__: O, get p() { return super.p; }, set p(x) { super.q = x; }, M }
+new (class { N })() ¦ new (class { p = V; q; N })() ¦ new (class { #h = V; q = 1; get p() { return this.#h; } set p(x) { this.#h = x; } N })() ¦ new (class { q = this.p; p = V; N })()
+new (class { constructor(x) { this.p = x; this.q = V; } N })(V) ¦ new (class { constructor(x) { if (x) this.p = x; this.q = V; } N })(V) ¦ new (class extends C { q = V; N })(V)
+new (class { constructor(x) { this.q = 1; if (x) return; this.p = V; } N })(V) ¦ new (class { constructor() { try { this.p = V.p; } catch {} this.q = V; } N })() ¦ new C(V) ¦ (class { N }).prototype
+new (function (x) { this.p = x; })(V) ¦ (function () { return arguments; })(V, V) ¦ (function (x) { x = V; return arguments; })(V) ¦ (function (...x) { return arguments; })(V, 1, 2, 3, V, V)
+(function () { arguments.length = O; return arguments; })(V, V) ¦ new (class { #h = O; N })() ¦ new (Object.assign(function () {}, { prototype: V }))()
+[deep object]
+{ M } ¦ { M } ¦ { p: V, M } ¦ { p: V, q: V, M } ¦ { get p() { H return V; }, M } ¦ { p: 1, q: "s", r: O, M }
+[deep array]
+[V] ¦ [V] ¦ [V, V] ¦ [1, O]
+[deep function]
+function (x, y, z) { H return V; } ¦ function (x, y, z) { H return O; } ¦ (x, y, z) => { H return O; }
+[array]
+[] ¦ [V] ¦ [V] ¦ [V, V] ¦ [V, V, V] ¦ [O, O] ¦ [V, , V] ¦ [[V, V]] ¦ [L, V] ¦ [...I, V] ¦ [V, ...I] ¦ Object.freeze([V, V]) ¦ [«8:@, »V, V] ¦ Array(2) ¦ ((...x) => x)(V, V) ¦ /(?<p>s)(t)?/d.exec("s")
+new (class extends Array { N })(V, V) ¦ (x => x)`s` ¦ "s,t".split(",")
+[function]
+function (x, y, z) { H return V; } ¦ function (x, y, z) { H return V; } ¦ function (x, y, z) { H return O; } ¦ function (x, y, z) { H } ¦ function (x, y, z) { H return x; } ¦ function (x, y, z) { H return y; }
+function (x, y, z) { H return this; } ¦ (x, y, z) => { H return V; } ¦ (x, y, z) => { H return x(V); } ¦ (x, y, z) => { H return y(V); } ¦ (x, y, z) => { H throw V; } ¦ (...x) => { H return x; }
+(x, ...y) => { H return V; } ¦ function () { const x = arguments[0], y = arguments[3], z = arguments[4]; H return arguments.length; } ¦ (x = V, y = x, u, v, z) => { H return z; }
+async function (x, y, z) { H return V; } ¦ async (x, y, z) => { H return await x; } ¦ function* (x, y, z) { H yield V; return V; } ¦ async function* (x, y, z) { H yield V; } ¦ F.bind(V) ¦ F.bind(V, V) ¦ BUILTIN
+[class]
+class { constructor(x, y) { const z = new.target; H } N } ¦ class { constructor(x) { this.p = x; this.q = 1; } N } ¦ class { p = V; static q = V; N } ¦ class extends C { N } ¦ class extends C { p = V; N }
+class extends C { constructor(x, y, z) { super(V); H this.p = x; } N } ¦ class extends null { N } ¦ class { constructor(x) { return x; } N } ¦ class extends C { constructor(x) { if (x) return V; super(); } N }
+function (x, y) { const z = new.target; H this.p = V; } ¦ function (x, y, z) { H return V; } ¦ Object.assign(function () {}, { prototype: V }) ¦ C.bind(V, V) ¦ class { set p(x) { H } get q() { let x; H return V; } N }
+class extends CONSTRUCTOR { N } ¦ class extends CONSTRUCTOR { constructor(x, y, z) { super(x); H } N }
+[descriptor]
+{ value: V, M } ¦ { value: V, enumerable: true, writable: true, M } ¦ { get: F, enumerable: true, M } ¦ { set: F, M } ¦ { get: F, set: F, M } ¦ { M } ¦ { __proto__: D, M } ¦ Object.getOwnPropertyDescriptor(O, "p")
+[map]
+new Map() ¦ new Map([[V, V]]) ¦ new Map().set(1, O) ¦ new (class extends Map { N })().set(V, V)
+[set]
+new Set() ¦ new Set([V, V]) ¦ new (class extends Set { N })().add(V)
+[weakMap]
+new WeakMap() ¦ new WeakMap().set(O, V)
+[weakSet]
+new WeakSet().add(O)
+[regexp]
+/s/ ¦ /(?<p>s)(t)?/d ¦ /(s)|(u)/g ¦ new RegExp("(?<p>s)(?<q>u)?" + none, "y") ¦ new (class extends RegExp { N })("s")
+[date]
+new Date(1) ¦ new Date(NaN)
+[typed]
+new Uint8Array(2) ¦ new Float64Array(2).fill(0.5) ¦ new Uint32Array(2).fill(-1) ¦ new (class extends Uint8Array { N })(2)
+new (class extends Uint8Array { constructor(x, y, z) { super(x, y, z); H } N })(2)
+[iterator]
+L.values() ¦ [V].entries() ¦ new Map([[V, V]]).entries() ¦ new Set([V]).values() ¦ new Map([[V, V]]).keys()
+[generator]
+(function* () { const x = yield V; H return V; })() ¦ (function* () { const x = yield* I; H })() ¦ (function* () { try { yield V; } catch (x) { H } finally { yield V; } })()
+(g => (g.next(), g))((function* () { const x = yield 1, y = yield x; H return x; })()) ¦ (g => (g.next(), g))((function* () { return yield* I; })())
+[asyncGenerator]
+(async function* () { const x = yield V; H return V; })() ¦ (async function* () { const x = yield* I; H })() ¦ (async function* () { try { yield P; } finally { yield V; } })() ¦ (async function* () { return P; })()
+(g => (g.next(), g))((async function* () { const x = yield 1; H return x; })()) ¦ (g => (g.next(), g))((async function* () { return yield* I; })())
+[promise]
+Promise.resolve(V) ¦ (async () => V)() ¦ (async () => (await 0, V))() ¦ new Promise(f => f(V)) ¦ new Promise((f, g) => g(V)) ¦ (async () => { throw V; })() ¦ (class extends Promise { N }).resolve(V)
+[other]
+new Error("s") ¦ Object("s") ¦ Object(1) ¦ far.spy(O) ¦ far.spy(L) ¦ far.spy(F) ¦ new Proxy(O, O) ¦ __toESM(V) ¦ __toESM(O, 1) ¦ __toCommonJS(EXPORTS) ¦ EXPORTS
+# These use up the solver's budgets.
+[crowd]
+[«256:{}, »V].at(-1) ¦ [V, «256:[], »][zero] ¦ { «256:k@: 0, »p: V, M } ¦ { «400:k@: 0, »p: V, M } ¦ { p: V, «400:k@: 0, »M } ¦ { «64:k@: 0, »p: V, M } ¦ { «20:k@: 0, »p: V, M } ¦ [F, «16:() => @, »][zero]
+(o => { «12:o = { __proto__: o }; »return o; })(O) ¦ F«4:.bind(V)» ¦ (o => { for (let k = 0; k < 14; k++) o = Object.create(o); return o; })(O) ¦ (x => «5:() => »x)(V)()()()() ¦ new (class { «96:k@; »p = V; N })()
+
+# How an operand gets to its place.
+[ways]
+far.hide(A) ¦ far.hide(A) ¦ (far.hide(A), A) ¦ (far.hide(A), A) ¦ (zero ? V : A) ¦ (zero ? far.hide() : A) ¦ (late ? A : V) ¦ (late ? A : V) ¦ (late ? far.hide(A) : V) ¦ (x => x)(A) ¦ [A][zero] ¦ (A ?? V) ¦ (A || V)
+(x => (x => (x => x)(x))(x))(A) ¦ (f => (f(V), f(A)))(x => x) ¦ (f => (f(V), f(A)))(x => () => x)() ¦ (f => (f(V), f(A)))(x => ({ x })).x
+[keys]
+"p" ¦ "p" ¦ "p" ¦ "p" ¦ "q" ¦ "q" ¦ "r" ¦ 0 ¦ 0 ¦ 1 ¦ "0" ¦ 7 ¦ 8 ¦ "9" ¦ -1 ¦ "-1" ¦ 1.5 ¦ "NaN" ¦ NaN ¦ -0 ¦ "-0" ¦ 1n ¦ (10n ** 30n) ¦ zero ¦ ("p" + none) ¦ ("" + zero) ¦ null ¦ "null" ¦ undefined ¦ true ¦ "false" ¦ Symbol.for("p")
+"length" ¦ "length" ¦ "name" ¦ "prototype" ¦ "constructor" ¦ "__proto__" ¦ ("__proto__" + none) ¦ "lastIndex" ¦ "stack" ¦ "default" ¦ "__esModule" ¦ "callee" ¦ "size" ¦ "then" ¦ "toString" ¦ "#h" ¦ "" ¦ "«64:p»" ¦ Symbol.iterator
+
+[changes]
+A[K] = V ¦ A[K] = V ¦ A[K] = V ¦ A[V] = V ¦ A[K] ??= V ¦ A[K] &&= V ¦ A[K]++ ¦ A[K] += V ¦ delete A[K] ¦ delete A[K] ¦ delete A[V] ¦ (delete A[K], A[K] = V) ¦ (A.s = A.t = A.u = A.v = A.w = V) ¦ L.length = V ¦ L[3] = V
+[A[K], A.q] = I ¦ ({ p: A[K], ...A.q } = V) ¦ { for (A[K] of I); } ¦ { for (A[K] in V); } ¦ A.__proto__ = V ¦ Object.setPrototypeOf(A, V) ¦ Object.setPrototypeOf(A, C.prototype) ¦ Object.setPrototypeOf(A, (class extends A.constructor { constructor(...x) { super(...x); H } }).prototype) ¦ F.prototype = V ¦ C.prototype[K] = V
+Object.defineProperty(A, K, D) ¦ Object.defineProperty(A, K, D) ¦ Object.defineProperty(A, K, { value: V, enumerable: true }) ¦ Object.defineProperty(A, K, { get: F }) ¦ Object.defineProperty(A, K, { set: F }) ¦ Object.defineProperty(A, K, { writable: false })
+Object.defineProperty(A, K, { get: undefined }) ¦ Object.defineProperty(A, K, { enumerable: true }) ¦ Object.defineProperties(A, { [K]: D }) ¦ Object.defineProperties(A, far.hide({ [K]: D })) ¦ Object.defineProperty(F, "name", D) ¦ Object.defineProperty(F, "length", { enumerable: true }) ¦ Object.defineProperties(A, Object.getOwnPropertyDescriptors(V))
+L.shift() ¦ L.unshift(V) ¦ L.reverse() ¦ L.splice(0, 1) ¦ L.pop() ¦ L.sort(F) ¦ Object.assign(A, { [K]: V }) ¦ Object.assign(A, V) ¦ Object.freeze(A) ¦ Error.captureStackTrace(A) ¦ far.walk(A) ¦ far.walk(A) ¦ far.spoil(A) ¦ far.spoil(A) ¦ Reflect.set(O, K, V, A) ¦ ({ m(x) { super[K] = x; } }).m.call(A, V)
+new (class extends (function (o) { return o; }) { [K] = V; })(A) ¦ new (class extends (function (o) { return o; }) { p = V; r = V; })(A)
+[syntax]
+A[K] ¦ A[K] ¦ A?.[K] ¦ A[V] ¦ A[K](V) ¦ A[K]?.(V, V) ¦ A[K](...I) ¦ K in A ¦ V in A ¦ A instanceof C ¦ A instanceof V ¦ typeof A ¦ !A ¦ +A ¦ -A ¦ ~A ¦ A + V ¦ V + A ¦ A + 1 ¦ A * V ¦ A ** V ¦ A % V ¦ A | V ¦ A >>> V ¦ A << V
+A < V ¦ V >= A ¦ A == V ¦ A == null ¦ A === V ¦ A === A ¦ `${A}` ¦ "s" + A ¦ { R = A; R++; } ¦ F`s${V}` ¦ F(V) ¦ F(V, V, V, V, V) ¦ F(...I) ¦ F(V, ...I, V) ¦ F.call(...I) ¦ F.apply(V, A) ¦ F.call.call(F, V, V) ¦ F(«8:@, »V, V)
+new C(V) ¦ new C(...I) ¦ new F(V) ¦ new (class extends A {})(V) ¦ Reflect.construct(C, L, C) ¦ [...A] ¦ [...I] ¦ [V, ...I] ¦ ({ ...A }) ¦ ({ p: V, ...A, q: V }) ¦ ({ [A]: V }) ¦ ({ __proto__: A })[K] ¦ (class { static [A] = V; })
+{ [R] = I; } ¦ { [, R = V] = I; } ¦ { [, ...R] = I; } ¦ { [] = I; } ¦ { [[R]] = I; } ¦ { [«8:, »R] = I; } ¦ { ({ [K]: R = V } = A); } ¦ { let x; ({ [K]: x, ...R } = A); } ¦ { let x; ({ [V]: x, ...R } = A); }
+{ for (const x of I) tick(), (R = x); } ¦ { for (const x of I) { R = x; break; } } ¦ { for (const [x, y] of I) tick(), (R = [x, y]); } ¦ { try { for (const x of I) throw x; } catch (x) { R = x; } }
+{ for (const k in A) R = A[k]; } ¦ { for (const [k, x] of Object.entries(A)) R = x; } ¦ { for (const k of Object.keys(A)) R = A[k]; } ¦ Object.keys(A).length ¦ { for (let k = 0; k < A.length; k++) tick(), (R = A[k]); }
+await A ¦ await P ¦ await F(V) ¦ await (async () => A)() ¦ { for await (const x of I) tick(), (R = x); } ¦ { for await (const x of I) { R = x; break; } } ¦ { using x = A; } ¦ { await using x = A; }
+[...(function* () { yield yield* I; })()] ¦ { const g = (function* () { yield yield* I; })(); R = [g.next(), g.next(V), g.return(V)]; } ¦ { const g = (function* () { yield yield* I; })(); g.next(); R = g.throw(V); }
+{ const g = (async function* () { yield yield* I; })(); R = [await g.next(), await g.next(V), await g.return(V)]; } ¦ { const g = (async function* () { yield yield* I; })(); await g.next(); R = await g.throw(V); }
+({ __proto__: A, m() { return super[K]; } }).m() ¦ ({ __proto__: A, m() { return super[K](V); } }).m.call(V) ¦ new (class extends C { r = super[K]; })().r ¦ (class extends C { static r = super[K]; }).r
+{ class S extends (function (o) { return o; }) { #h = V; static get(o) { return o.#h; } } new S(A); R = S.get(A); } ¦ { class S { #h = V; static swap(o, x) { return [o.#h, (o.#h = x)]; } } const o = new S(); S.swap(far.hide(o), A); R = S.swap(o, V); }
+{ class S { #h = V; get() { return this.#h; } static set(o) { o.#h = A; } } const o = new S(), get = o.get; S.set(far.hide(o)); R = [get.call(o), o.get()]; } ¦ { class S { #h = V; constructor() { (o => (o.#h = A))(far.hide(this)); R = this.#h; } } new S(); }
+{ class S { #m(x) { return [this, x]; } get #g() { return this; } static call(o) { return #m in o && o.#g.#m(A); } } R = S.call(zero ? V : new S()); } ¦ { class S { #h = F; static call(o) { return o.#h(A); } } R = S.call(far.hide(new S())); }
+(function () { return arguments[K]; })(V, A) ¦ (function () { return F.apply(this, arguments); }).call(V, A, V) ¦ (function () { return [].slice.call(arguments, 1); })(V, A) ¦ (function () { return [...arguments]; })(1, 2, 3, 4, A)
+(function (x) { arguments[0] = A; return x; })(V) ¦ (function () { return (x => (Array.isArray(x) ? 1 : x))(arguments); })(A) ¦ ((...x) => F(...x))(A, V) ¦ ((...x) => F(V, ...x))(1, 2, 3, 4, A) ¦ ((x, ...y) => y[zero])(V, A) ¦ (function () { return this; }).call(A)
+typeof A === "object" ? [A] : { p: A } ¦ typeof A === "function" ? [A] : { p: A } ¦ Array.isArray(A) ? [A] : { p: A } ¦ A ? [A] : { p: A } ¦ A === K ? [A] : { p: A } ¦ { try { throw A; } catch (x) { R = x; } }
+{ const x = __toESM(A), y = __toESM(A); x[K] = V; R = y[K]; } ¦ { const x = __toESM(A), y = __toESM(A); Object.setPrototypeOf(x, O); R = y[K]; } ¦ __toESM(A, 1)[K] ¦ __toESM(A)[K](V) ¦ ({ ...__toESM(A) }) ¦ { const x = EXPORTS; __toCommonJS(x)[K] = A; R = [x[K], __toCommonJS(x)[K]]; }
+# The host gets at more than a program can.
+{ class S { #h = A; static get(o) { return o.#h; } } const o = new S(); R = [HOST(o, new S()), S.get(o)]; } ¦ { const make = () => ({ get p() { let x; H return V; } }); class S { #h = make(); } R = HOST(new S(), new S()); }
+{ const o = Object.freeze({ p: A }); HOST(o, { p: V }); R = o.p; } ¦ HOST(A, V) ¦ new HOST(zero)
+
+# Built-ins whose operands chance alone would seldom get right.
+[calls]
+JSON.stringify(A) ¦ JSON.stringify([O, { p: A }]) ¦ JSON.stringify(O, F) ¦ JSON.stringify(O, L, V) ¦ JSON.stringify(A, null, 1) ¦ JSON.parse('{"p":[1,null,{"q":true}]}', F) ¦ String(A) ¦ [O, [A]].join(V) ¦ "" + [A] ¦ new Error(A, { cause: V })
+Promise.all([P, V]) ¦ Promise.all(I) ¦ Promise.all(new Set([P])) ¦ Promise.allSettled([P, V]) ¦ Promise.race([P, V]) ¦ Promise.any([P]) ¦ Promise.resolve(A) ¦ Promise.reject(A).catch(F) ¦ Promise.reject(A).then(V, F) ¦ new Promise(F)
+Promise.resolve(A).then(F) ¦ Promise.resolve(A).then(V) ¦ Promise.resolve(A).catch(F) ¦ Promise.resolve(A).finally(F) ¦ { const x = Promise.withResolvers(); x.resolve(A); R = x.promise; } ¦ queueMicrotask(() => { try { F(A); } catch {} })
+Object.create(O, { [K]: D }) ¦ Object.getOwnPropertyDescriptor(A, K) ¦ Object.getOwnPropertyDescriptors(A) ¦ Object.getPrototypeOf(A) ¦ Object.entries(A) ¦ Object.values(A) ¦ Object.fromEntries([[K, V], L]) ¦ Object.assign(O, V, A) ¦ Object(A)
+Reflect.get(A, K, V) ¦ Reflect.apply(F, V, L) ¦ Reflect.ownKeys(A) ¦ F.bind(V, A)(V) ¦ new (C.bind(V, A))(V) ¦ F.apply(V, L) ¦ A instanceof C.bind() ¦ [].push.call(A, V) ¦ [].slice.call(A) ¦ [].map.call(A, F)
+L.map(F, A) ¦ L.filter(F) ¦ L.find(F, A) ¦ L.forEach(F, A) ¦ L.flatMap(F) ¦ [L, [L]].flat(V) ¦ L.reduce(F) ¦ L.reduce(F, V) ¦ L.concat(L, A) ¦ L.splice(1, 1, A, V) ¦ L.push(...I) ¦ L.slice(1) ¦ L.at(V) ¦ Array.from(I, F, A) ¦ Array.from(O) ¦ Array(A)
+new Map([L, O]) ¦ new Map(I) ¦ new Set(I) ¦ new Map([[A, V]]).get(A) ¦ new Map([[A, V]]).get(V) ¦ new WeakMap([[A, V]]).get(A) ¦ new Map([[A, V]]).forEach(F, V) ¦ new Set([A]).forEach(F, V) ¦ new Uint8Array(I)
+{ const x = new Uint8Array(1), k = 10n ** 30n; x[K] = x[k] = V; R = [x[K], x[k]]; } ¦ new Float64Array(1)[K + none] ¦ JSON.parse("[[null],{},true]") ¦ { const f = F; Object.defineProperty(f, "length", { get: F }); R = f.bind(); }
+T.replace(G, F) ¦ T.replace("s", F) ¦ T.replaceAll(/(?<p>s)(u)?/g, F) ¦ T.replace(O, A) ¦ T.match(G) ¦ T.split(G) ¦ T.split(O, A) ¦ G.exec(T) ¦ G.test(A) ¦ new RegExp(A, V) ¦ T[K] ¦ T.at(V) ¦ T.codePointAt(V) ¦ T.charCodeAt(V)
+
+# Other ways to read A[K] in the end.
+[readers]
+A[K + none] ¦ A[K + none] ¦ A[far.hide(K)] ¦ ({ ...A })[K] ¦ ({ ...A })[K] ¦ ({ [K]: 1n, ...A })[K] ¦ Object.assign({}, A)[K] ¦ (({ z, ...x }) => x[K])(A) ¦ Object.create(A)[K] ¦ Object.getOwnPropertyDescriptor(A, K)?.value
+Object.values(A).at(-1) ¦ Object.entries(A)[0]?.[1] ¦ ((A[K] = 1n), A[K]) ¦ ((A[K] = {}), A[K]) ¦ (zero ? { [K]: 1n } : A)[K] ¦ Reflect.get(A, K) ¦ far.hide(A)[K] ¦ far.hide(A)[K]
+[readers of lists]
+A[zero + K] ¦ A[zero + K] ¦ [...A][K] ¦ [1n, ...A][K + 1] ¦ A.at(K) ¦ A.slice()[K] ¦ A.concat()[K] ¦ A.map(x => x)[K] ¦ A.find((x, k) => k === K) ¦ ((...x) => x[K])(...A) ¦ ((x, y) => [x, y][K]).apply(0, A)
+(([x, y]) => [x, y][K])(A) ¦ (([, ...x]) => x[0])(A) ¦ Array.from(A)[K] ¦ [...A.entries()][K]?.[1] ¦ A.pop() ¦ [...new Set(A)][K]

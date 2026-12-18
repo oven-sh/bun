@@ -21,6 +21,13 @@ interface IpcSendOptions {
  */
 // `handle` and `options` are the caller's second and third argument as they came. `options` can be the callback.
 export function serialize(message: unknown, handle: unknown, options: unknown) {
+  // packages/bun-static has a node:net of its own, whose handles are no native objects.
+  const serializeStatic = (handle as object)[Symbol.for("::bunStaticSend::")];
+  if (serializeStatic) {
+    const sent = serializeStatic.$call(handle, (options as IpcSendOptions | undefined)?.keepOpen);
+    if (sent === undefined) throw $ERR_INVALID_HANDLE_TYPE();
+    return sent && [sent.native, { cmd: "NODE_HANDLE", msg: message, type: sent.type }, sent.fd, sent.closes];
+  }
   const net = require("node:net");
   if (handle instanceof net.Server) {
     // The handle of an https.Server is none that a net.Server can adopt.

@@ -1,0 +1,403 @@
+// The native half of node:fs. The arguments are checked here, as node_fs.rs does, and the engine gets a call that has a wrong one.
+
+const { Stats, BigIntStats, Dirent, statsOf, exactStatsOf, entriesOf, volumeOf, exactVolumeOf } = require("./stats");
+let real;
+const realBinding = () => (real ??= $engineNative("node_fs_binding.bind.ts:binding"));
+
+// Arguments
+
+const UNUSUAL = {};
+function unusual() {
+  throw UNUSUAL;
+}
+function pathOf(x) {
+  if (typeof x === "string") return x.includes("\0") ? unusual() : x;
+  if (x instanceof String) return pathOf(`${x}`);
+  if (x instanceof URL)
+    return pathOf(x.href.startsWith("file:///") && !/%2f/i.test(x.pathname) ? Bun.fileURLToPath(x) : unusual());
+  const bytes = x instanceof Uint8Array && $readableBytes(x);
+  return !bytes || bytes.includes(0) ? unusual() : bytes.length ? Buffer.from(bytes) : "";
+}
+const integer = (x, least, most = Infinity) => (Number.isSafeInteger(x) && x >= least && x <= most ? x : unusual());
+const fdOf = x => (typeof x === "number" && (x & 0x7fffffff) === x ? x : unusual());
+const fileOf = x => (typeof x === "number" ? fdOf(x) : pathOf(x));
+const idOf = x => integer(x, -1, 2 ** 32 - 1);
+const modeOf = x => integer(typeof x === "string" && /^[0-7]+$/.test(x) ? parseInt(x, 8) : x, 0, 2 ** 32 - 1);
+const lengthOf = (x = 0) => Math.max(integer(x, -(2 ** 50), 2 ** 50), 0);
+const positionOf = x => (x == null || typeof x === "function" ? -1 : integer(x, -1, 2 ** 50));
+const booleanOf = (x, otherwise = false) => (x === undefined ? otherwise : typeof x === "boolean" ? x : unusual());
+// prettier-ignore
+const FLAGS = { __proto__: null, "r": 0, "r+": 2, "rs": 0o4010000, "rs+": 0o4010002, "w": 0o1101, "w+": 0o1102, "wx": 0o1301, "wx+": 0o1302,
+  "a": 0o2101, "a+": 0o2102, "ax": 0o2301, "ax+": 0o2302, "as": 0o4012101, "as+": 0o4012102 };
+const flagsOf = x => (typeof x === "string" ? (FLAGS[x] ?? unusual()) : fdOf(x));
+const NO_OPTIONS = { __proto__: null };
+const optionsOf = x =>
+  x == null || typeof x === "string" || typeof x === "function"
+    ? NO_OPTIONS
+    : typeof x === "object" && !(x instanceof String)
+      ? x
+      : unusual();
+const ENCODINGS = /^(utf-?(8|16le)|ucs-?2|latin1|binary|ascii|base64(url)?|hex|buffer)$/i;
+function encodingOf(options, otherwise) {
+  const name = typeof options === "string" ? options : optionsOf(options).encoding;
+  if (name == null || name === "") return otherwise;
+  if (name === "utf8" || name === "utf-8") return "utf8";
+  return typeof name === "string" && ENCODINGS.test(name) ? name.toLowerCase() : unusual();
+}
+const signalOf = x => (x == null ? undefined : x instanceof AbortSignal ? x : unusual());
+const dataOf = (x, encoding) =>
+  typeof x === "string" ? Buffer.from(x, encoding === "buffer" ? "utf8" : encoding) : ($readableBytes(x) ?? unusual());
+/** The bytes themselves, and never a copy. */
+const targetOf = x => (!$prelude.isHost(x) && ArrayBuffer.isView(x) ? $readableBytes(x) : unusual());
+const viewsOf = (list, convert) =>
+  Array.isArray(list) ? Array.from(list, x => (ArrayBuffer.isView(x) ? convert(x) : unusual())) : unusual();
+const UTIME_NOW = 2 ** 30 - 1;
+/** Seconds and nanoseconds. */
+function timeOf(given) {
+  const [x, unit] = given instanceof Date ? [given.getTime(), 1e3] : [typeof given === "string" ? +given : given, 1];
+  if (!Number.isFinite(x)) unusual();
+  if (typeof given === "number" && x < 0) return [0, UTIME_NOW];
+  const seconds = Math.floor(x / unit);
+  return [seconds, Math.min((x - seconds * unit) * (1e9 / unit), 1e9 - 1)];
+}
+
+// Operations. Each returns a Call, with the operands that "run" in node_fs_static_tier.rs expects.
+
+/** What a call does with its file, which decides whether it may wait. As in StaticFiles.cpp. */
+const [NAME, TWO_NAMES, OPENING, PART, WHOLE, WAITING] = [0, 1, 2, 3, 4, 5];
+const moving = count => (count > 2 ** 20 ? WAITING : PART);
+const newCall = (use, convert, file, other, a, b, c, d) => ({
+  use,
+  convert,
+  file,
+  other,
+  a,
+  b,
+  c,
+  d,
+  signal: undefined,
+});
+const withSignal = (call, signal) => ((call.signal = signalOf(signal)), call);
+const first = r => r[0];
+const all = r => r;
+const toNull = () => null;
+const isOne = r => r[0] === 1;
+const foundStats = r => (r.length ? statsOf(r) : undefined);
+const foundExactStats = r => (r.length ? exactStatsOf(r) : undefined);
+function stat(file, options) {
+  const { throwIfNoEntry, bigint } = optionsOf(options);
+  return newCall(
+    NAME,
+    booleanOf(bigint) ? foundExactStats : foundStats,
+    file,
+    undefined,
+    booleanOf(throwIfNoEntry, true),
+  );
+}
+function write(file, data, options, usualFlag) {
+  const [bytes, { flag, mode, signal, flush }] = [dataOf(data, encodingOf(options, "utf8")), optionsOf(options)];
+  const use = booleanOf(flush ?? false) ? WAITING : moving(bytes.length);
+  return withSignal(
+    newCall(use, first, fileOf(file), bytes, flagsOf(flag ?? usualFlag), modeOf(mode ?? 0o666), flush),
+    signal,
+  );
+}
+function remove(path, options = NO_OPTIONS) {
+  if (typeof options !== "object" || !options || Object.values(options).includes(undefined)) unusual();
+  const { recursive, force, maxRetries = 0, retryDelay = 100 } = options;
+  const use = booleanOf(recursive) || maxRetries ? WAITING : NAME;
+  return newCall(use, first, pathOf(path), undefined, recursive, booleanOf(force), fdOf(maxRetries), fdOf(retryDelay));
+}
+const chown = (file, uid, gid) => newCall(NAME, first, file, undefined, idOf(uid), idOf(gid));
+const utimes = (file, a, m) => newCall(NAME, first, file, undefined, ...timeOf(a), ...timeOf(m));
+const findName = (path, options) => newCall(NAME, first, pathOf(path), encodingOf(options, "utf8"));
+const addName = (from, to) => newCall(TWO_NAMES, first, pathOf(from), pathOf(to));
+const flush = fd => newCall(WAITING, first, fdOf(fd));
+const transfer = (fd, bytes, from, count, position, convert = first) =>
+  newCall(moving(count), convert, fdOf(fd), bytes, integer(from, 0), integer(count, 0, bytes.length - from), position);
+
+const OPERATIONS = {
+  access: (path, mode) => newCall(NAME, toNull, pathOf(path), undefined, integer(mode ?? 0, 0, 7)),
+  appendFile: (file, data, options) => write(file, data, options, "a"),
+  chmod: (path, mode) => newCall(NAME, first, pathOf(path), undefined, 0, modeOf(mode)),
+  chown: (path, uid, gid) => chown(pathOf(path), uid, gid),
+  close: fd => newCall(NAME, first, fdOf(fd)),
+  copyFile: (from, to, mode) => newCall(WAITING, first, pathOf(from), pathOf(to), integer(mode ?? 0, 0, 7)),
+  cp: (from, to, recursive, errorOnExist, force) =>
+    newCall(WAITING, first, pathOf(from), pathOf(to), !!recursive, !!errorOnExist, !!force),
+  exists: path => newCall(NAME, isOne, typeof path === "string" ? path : $isObject(path) ? pathOf(path) : ""),
+  fchmod: (fd, mode) => newCall(NAME, first, fdOf(fd), undefined, 0, modeOf(mode)),
+  fchown: (fd, uid, gid) => chown(fdOf(fd), uid, gid),
+  fdatasync: flush,
+  fstat: (fd, options = undefined) => stat(fdOf(fd), options),
+  fsync: flush,
+  ftruncate: (fd, length = 0) => newCall(NAME, first, fdOf(fd), undefined, lengthOf(length)),
+  futimes: (fd, a, m) => utimes(fdOf(fd), a, m),
+  lchown: (path, uid, gid) => chown(pathOf(path), uid, gid),
+  link: addName,
+  lstat: (path, options = undefined) => stat(pathOf(path), options),
+  lutimes: (path, a, m) => utimes(pathOf(path), a, m),
+  mkdir(path, options) {
+    const { recursive, mode } =
+      typeof options === "number" || typeof options === "string" ? { mode: options } : optionsOf(options);
+    return newCall(NAME, first, pathOf(path), undefined, booleanOf(recursive), modeOf(mode ?? 0o777));
+  },
+  mkdtemp: findName,
+  open(path, given, mode) {
+    const flags = flagsOf(given ?? 0);
+    return newCall(
+      flags & $data.promptFlags ? NAME : OPENING,
+      first,
+      pathOf(path),
+      undefined,
+      flags,
+      modeOf(mode ?? 0o666),
+    );
+  },
+  read(fd, view, from, count, position) {
+    const at = integer(typeof position === "bigint" ? Number(position) : (position ?? -1), -1);
+    return transfer(fd, targetOf(view), from ?? 0, count, at);
+  },
+  readdir(path, options) {
+    const [encoding, { recursive, withFileTypes }] = [encodingOf(options, "utf8"), optionsOf(options)];
+    const convert = booleanOf(withFileTypes) && encoding !== "buffer" ? entriesOf : all;
+    return newCall(booleanOf(recursive) ? WAITING : WHOLE, convert, pathOf(path), encoding, recursive, withFileTypes);
+  },
+  readFile(file, options) {
+    const { flag, signal } = optionsOf(options);
+    // Only the engine has room for the largest.
+    const convert = r =>
+      r[0] ??
+      (typeof file === "number" || encodingOf(options, "buffer") !== "buffer"
+        ? fail(-12, ["read"])
+        : realBinding().readFileSync(file, options));
+    return withSignal(newCall(WHOLE, convert, fileOf(file), encodingOf(options, "buffer"), flagsOf(flag ?? 0)), signal);
+  },
+  readlink: findName,
+  readv(fd, list, position) {
+    const views = viewsOf(list, targetOf);
+    const bytes = Buffer.allocUnsafe(
+      integer(
+        views.reduce((sum, view) => sum + view.length, 0),
+        1,
+        2 ** 28,
+      ),
+    );
+    return transfer(fd, bytes, 0, bytes.length, positionOf(position), ([count]) => {
+      let at = 0;
+      for (const view of views) view.set(bytes.subarray(at, Math.min((at += view.length), count)));
+      return count;
+    });
+  },
+  realpath(path, options) {
+    const call = findName(path, options);
+    if (call.file[0] === "/" || call.file[0] === 47) return call;
+    // Until the engine starts, Bun's own resolver does not know the directory.
+    call.shown = `${call.file}`.toWellFormed();
+    return ((call.file = Buffer.concat([Buffer.from(`${process.cwd()}/`), Buffer.from(call.file)])), call);
+  },
+  realpathNative: findName,
+  rename: addName,
+  rm: remove,
+  rmdir: remove,
+  stat: (path, options = undefined) => stat(pathOf(path), options),
+  statfs: (path, options) =>
+    newCall(NAME, booleanOf(optionsOf(options).bigint) ? exactVolumeOf : volumeOf, pathOf(path)),
+  symlink: (target, path, type) =>
+    type == null || type === "dir" || type === "file" || type === "junction"
+      ? newCall(NAME, first, pathOf(path), pathOf(target))
+      : unusual(),
+  truncate: (file, length) => newCall(OPENING, first, fileOf(file), undefined, lengthOf(length)),
+  unlink: path => newCall(NAME, first, pathOf(path)),
+  utimes: (path, a, m) => utimes(pathOf(path), a, m),
+  write(fd, data, from, count, position) {
+    const isText = typeof data === "string";
+    const bytes = dataOf(data, isText && typeof count === "string" ? encodingOf(count, "utf8") : "utf8");
+    // Bun ignores what comes behind an argument that is left out.
+    if (isText || from == null || typeof from === "function")
+      return transfer(fd, bytes, 0, bytes.length, positionOf(from));
+    if (count == null || typeof count === "function")
+      return transfer(fd, bytes, integer(from, 0), bytes.length - from, -1);
+    return transfer(fd, bytes, from, integer(count, 0), positionOf(position));
+  },
+  writeFile: (file, data, options) => write(file, data, options, "w"),
+  writev(fd, list, position) {
+    const bytes = Buffer.concat(viewsOf(list, $readableBytes));
+    return transfer(fd, bytes, 0, bytes.length || (list.length ? 0 : unusual()), positionOf(position));
+  },
+};
+
+// Calls
+
+const ENAMETOOLONG = -36;
+function errorOf(errno, [syscall, path, dest], call, key) {
+  if (key === "readv" || key === "writev") syscall = call.c < 0 ? key : `p${key}`;
+  const error = require("./errors").systemError(errno, syscall, call?.shown ?? path, dest);
+  // No call was made.
+  if (errno === ENAMETOOLONG && Buffer.byteLength(path) >= 4096)
+    (delete error.syscall, (error.message = error.message.slice(0, 4096)));
+  return error;
+}
+function fail(errno, reply) {
+  throw errorOf(errno, reply);
+}
+const abortError = signal => $makeAbortError(undefined, { cause: signal.reason });
+/** By file: how many changes threads are making. Later ones follow them there, or they would nearly always overtake. */
+const changing = new Map();
+const CHANGES = /^(write|append|f(data)?sync|f?truncate|close|rename|unlink)/;
+/** Calls back with the reply, in a later turn. */
+function request(name, { use, file, other, a, b, c, d }, callback) {
+  const follows = changing.size && changing.has(file) && CHANGES.test(name);
+  const reply = !follows && $sys.fileTry(use, name, file, other, a, b, c, d);
+  if (reply) return $prelude.soon(callback, reply);
+  const changes = CHANGES.test(name) && changing.getOrInsert(file, { count: 0 });
+  if (changes) changes.count++;
+  function finish(reply) {
+    if (changes && !--changes.count) changing.delete(file);
+    callback(typeof reply === "number" ? [name, "", "", reply] : reply);
+  }
+  require("./loop").inThread(finish, $sys.fileJob, name, file, other, a, b, c, d);
+}
+function start(name, call, resolve, reject, key) {
+  request(name, call, reply => {
+    const errno = reply.pop();
+    if (call.signal?.aborted) return reject(abortError(call.signal));
+    if (errno) return reject(errorOf(errno, reply, call, key));
+    let value;
+    try {
+      value = call.convert(reply);
+    } catch (error) {
+      return reject(error);
+    }
+    resolve(value);
+  });
+}
+/** Undefined if the arguments are for the engine. */
+function parsed(parse, args) {
+  try {
+    return parse(...args);
+  } catch (error) {
+    if (error !== UNUSUAL) throw error;
+  }
+}
+
+const binding = { Stats, Dirent };
+for (const key in OPERATIONS) {
+  const [parse, name] = [OPERATIONS[key], key.endsWith("v") ? key.slice(0, -1) : key];
+  binding[key] = (...args) => {
+    const call = parsed(parse, args);
+    if (!call) return realBinding()[key](...args);
+    return call.signal?.aborted
+      ? Promise.reject(abortError(call.signal))
+      : new Promise((resolve, reject) => start(name, call, resolve, reject, key));
+  };
+  binding[`${key}Cb`] = (callback, ...args) => {
+    const call = parsed(parse, args);
+    if (!call) return realBinding()[`${key}Cb`](callback, ...args);
+    if (call.signal?.aborted) return process.nextTick(callback, abortError(call.signal));
+    start(name, call, value => callback(null, value), callback, key);
+  };
+  const run = (...args) => {
+    const call = parsed(parse, args);
+    if (!call || call.signal?.aborted) return realBinding()[`${key}Sync`](...args);
+    const reply = $sys.fileCall(name, call.file, call.other, call.a, call.b, call.c, call.d);
+    const errno = reply.pop();
+    if (errno) throw errorOf(errno, reply, call, key);
+    return call.convert(reply);
+  };
+  binding[`${key}Sync`] = Object.defineProperty(run, "length", { value: parse.length });
+}
+
+// files.h answers the commonest calls.
+
+const ENOENT = -2;
+const plainError = (errno, syscall, path) => require("./errors").systemError(errno, syscall, path);
+const { statSync, lstatSync, readlinkSync, realpathSync, realpathNativeSync } = binding;
+const isFlag = x => x === undefined || typeof x === "boolean";
+const statusOf = (path, follows, isExact) =>
+  $sys.fileStatus(path, follows, isExact, (isExact ? BigIntStats : Stats).prototype);
+function status(path, options, follows) {
+  const slowly = follows ? statSync : lstatSync;
+  let throwIfNoEntry, bigint;
+  if (typeof path === "string" && typeof options === "object" && options && !(options instanceof String))
+    ({ throwIfNoEntry, bigint } = options);
+  else if (options != null) return slowly(path, options);
+  const found = isFlag(bigint) && isFlag(throwIfNoEntry) ? statusOf(path, follows, bigint) : undefined;
+  if (typeof found !== "number") return found ?? slowly(path, options && { throwIfNoEntry, bigint });
+  if (found !== ENOENT || throwIfNoEntry !== false) throw plainError(found, follows ? "stat" : "lstat", path);
+}
+const wantsText = options => options === undefined || options === "utf8";
+function foundName(found, syscall, path) {
+  if (typeof found === "number") throw plainError(found, syscall, path);
+  return found;
+}
+binding.statSync = (path, options = undefined) => status(path, options, true);
+binding.lstatSync = (path, options = undefined) => status(path, options, false);
+binding.readlinkSync = (path, options) =>
+  (wantsText(options) && foundName($sys.fileLink(path), "readlink", path)) || readlinkSync(path, options);
+binding.realpathSync = (path, options) =>
+  (wantsText(options) && foundName($sys.fileRealPath(path), "lstat", path)) || realpathSync(path, options);
+binding.realpathNativeSync = (path, options) =>
+  (wantsText(options) && foundName($sys.fileRealPath(path), "realpath", path)) || realpathNativeSync(path, options);
+
+for (const [key, syscall, ask] of [
+  ["stat", "stat", path => statusOf(path, true, false)],
+  ["lstat", "lstat", path => statusOf(path, false, false)],
+  ["readlink", "readlink", path => $sys.fileLink(path)],
+  ["realpathNative", "realpath", path => $sys.fileRealPath(path)],
+]) {
+  const slowly = binding[key];
+  binding[key] = (...args) => {
+    const path = args[0];
+    const found = args[1] === undefined && typeof path === "string" && $sys.fileIsAtHand(path) && ask(path);
+    if (!found) return slowly(...args);
+    return new Promise((resolve, reject) =>
+      $prelude.soon(typeof found === "number" ? () => reject(plainError(found, syscall, path)) : resolve, found),
+    );
+  };
+}
+
+for (const key of ["watch", "watchFile"])
+  binding[key] = (...args) => parsed(require("./watchers")[key], args) ?? realBinding()[key](...args);
+$provide("internal/fs/binding", binding);
+
+// What the patches of files.build.ts use
+
+/** For a FileHandle that was never closed. The engine's collector takes a while to notice one, and programs get by because of that. */
+class HandleRegistry {
+  #tokens = new WeakMap();
+  constructor(onLost) {
+    this.releaser = held => () => setTimeout(onLost, 30e3, held).unref();
+  }
+  register(handle, held) {
+    this.#tokens.set(handle, $prelude.whenUnused(this.releaser(held)));
+  }
+  unregister(handle) {
+    const token = this.#tokens.get(handle);
+    if (token) ((token.release = undefined), this.#tokens.delete(handle));
+  }
+}
+/** Bun has not opened a URL or the bytes of a path. */
+const appenderTo = fd =>
+  typeof fd !== "number"
+    ? Bun.file(fd).writer()
+    : {
+        write: data => binding.appendFile(fd, data).then(() => Buffer.byteLength(data)),
+        end() {},
+      };
+
+module.exports = {
+  OPERATIONS,
+  binding,
+  request,
+  start,
+  parsed,
+  pathOf,
+  fileOf,
+  booleanOf,
+  encodingOf,
+  signalOf,
+  unusual,
+  HandleRegistry,
+  appenderTo,
+};

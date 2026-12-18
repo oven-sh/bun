@@ -1,0 +1,1178 @@
+// The static half of the bridge to the engine. engine.js is the other half. prelude.js explains the notation.
+//
+// A message to the engine is an operation's name and values. One from the engine is an operation's number, then a value if it
+// is a reply, or else a count and values. A value is one of the tags of protocol.js and what that tag needs.
+//
+// "use reserve" gives a function more stack than its callers have, so that an overflow leaves no message half written.
+//
+// Whatever `send` is given is inferred to be readable, writable and callable with anything that `receive` can return.
+
+/** Once the engine has objects of the program, it runs the event loop and ends the process. */
+let engineLeads = false;
+const beforeSwitch = () => {};
+let exposesObjects = false;
+let nextId = 0;
+let sweepAt = 64;
+let handleCount = 0;
+const handles = [];
+const exposed = new Map();
+const exposedIds = new Map();
+const shown = new Map();
+const shownIds = new Map();
+const environments = new Map();
+const symbols = new Map();
+const symbolIds = new Map();
+const takeInteger = () => $c_host_take_number() | 0;
+const newId = () => (nextId = (nextId + 1) & 0x7fffffff || 1);
+
+// Questions about primitives, which expose nothing and keep their results typed.
+
+/** A getter may use the engine, so these are read before the message starts. */
+function namesOfFunctions(values) {
+  const names = [];
+  for (const f of values) {
+    const name = typeof f === "function" && !$is(f, "host") && f.name;
+    if (typeof f === "function") $push(names, typeof name === "string" ? name : "");
+  }
+  return names;
+}
+function sendAsked(x, names) {
+  if (typeof x !== "function") return sendPrimitive(x);
+  ($c_host_number(Tag.SOME_OBJECT), $c_host_number(2), $c_host_text($shift(names)));
+}
+function sendPrimitive(x) {
+  "use shared";
+  if (typeof x === "number") ($c_host_number(Tag.NUMBER), $c_host_number(x));
+  else if (typeof x === "string") ($c_host_number(Tag.STRING), $c_host_text(x));
+  else if (typeof x === "bigint") ($c_host_number(Tag.BIGINT), $c_host_text($c_big_text(x.$$value, 16) ?? ""));
+  else if ($is(x, "object")) ($c_host_number(Tag.SOME_OBJECT), $c_host_number(+$is(x, "array")));
+  else $c_host_number(x === undefined ? Tag.UNDEFINED : x === null ? Tag.NULL : x ? Tag.TRUE : Tag.FALSE);
+}
+/** The answer as text. */
+function ask(what, ...values) {
+  "use single";
+  "use rare";
+  if (!__mixed) return $c_sys_trap(what);
+  // An error message describes such a value.
+  for (const value of values)
+    if (__open && ($is(value, "object") || typeof value === "symbol")) return askAbout(what, ...values);
+  const names = namesOfFunctions(values);
+  replayChanges();
+  beforeQuestion();
+  // The engine may get to a built-in that an open program has replaced.
+  __open && engineLeads ? ($c_host_text("answer"), sendPrimitive(what)) : $c_host_text(what);
+  for (const value of values) sendAsked(value, names);
+  return answer();
+}
+const withCode = (error, code) => ((error.code = code), error);
+/** Most errors of Bun's inherit their code, and have it in their text. */
+const [CodedTypeError, CodedRangeError] = [TypeError, RangeError].map(Base => {
+  class Coded extends Base {
+    constructor(message, code) {
+      super(message);
+      this.$$errorCode = code;
+    }
+    get code() {
+      return this.$$errorCode;
+    }
+    set code(code) {
+      if (this instanceof Error) this.$$errorCode = code;
+    }
+    toString() {
+      return `${textOnly(this.name)} [${textOnly(this.$$errorCode)}]: ${textOnly(this.message)}`;
+    }
+  }
+  return (delete Coded.prototype.constructor, Coded);
+});
+function answer() {
+  "use reserve";
+  "use shared";
+  if (__open && engineLeads)
+    try {
+      return textOnly(awaitEngine());
+    } catch (reply) {
+      if (typeof reply !== "string") throw reply;
+      throwAnswer(reply);
+    }
+  $c_host_switch(0, 0, 2);
+  const hasFailed = takeInteger() === Op.THROW;
+  const reply = (takeInteger(), $c_host_take_text());
+  $c_host_end_message();
+  return hasFailed ? throwAnswer(reply) : reply;
+}
+function throwAnswer(reply) {
+  "use shared";
+  const error = $c_str_slice(reply, 0, $c_str_find(reply, " ", 0));
+  const end = $c_str_find(reply, " ", error.length + 1);
+  const code = $c_str_slice(reply, error.length + 1, end);
+  const text = $c_str_slice(reply, end + 1, reply.length);
+  if (code && error === "RangeError") throw new CodedRangeError(text, code);
+  if (code && error === "TypeError") throw new CodedTypeError(text, code);
+  if (code) throw withCode(error === "RangeError!" ? new RangeError(text) : new TypeError(text), code);
+  throw error === "RangeError"
+    ? new RangeError(text)
+    : error === "SyntaxError"
+      ? new SyntaxError(text)
+      : new TypeError(text);
+}
+
+function hashOf(key) {
+  // A built-in function and the handle to the engine's version of it are one key.
+  if (typeof key === "function") return $hash($is(key, "host") || $is(key, "shared") ? 0 : key);
+  return $hash(typeof key === "bigint" ? key.$$value : key);
+}
+
+// Symbols. The key of one is "#" and a well-known name, "@" and a name in the registry, or "%" and one of Bun's modules with its description.
+
+const privateKeys = new Map();
+function symbolOfModule(module, description) {
+  const symbol = Symbol(description);
+  return (privateKeys.set(symbol, `%${module} ${description}`), symbol);
+}
+__native(symbolOfModule, (module, description) => symbolFor(`%${module} ${description}`, `${description}`));
+const registry = new Map();
+function newSymbol(description, key) {
+  "use shared";
+  const symbol = $c_symbol_new(Symbol.iterator, description ?? "");
+  $store(symbol, "description", description);
+  $store(symbol, "key", key);
+  return symbol;
+}
+function symbolFor(key, description) {
+  "use shared";
+  if (!registry.size)
+    for (let n = 0, s; (s = $c_symbol_at(Symbol.iterator, n)) !== undefined; n++)
+      if (s?.$$key) registry.set(s.$$key, s);
+  if (!registry.has(key)) registry.set(key, newSymbol(description, key));
+  return registry.get(key) ?? Symbol.iterator;
+}
+__native(Symbol, function (description) {
+  "use call";
+  return newSymbol(description === undefined ? undefined : `${description}`, "");
+});
+
+// Values
+
+/** `writes` is false for the engine's built-ins that only look at a value. Their objects have negative ids. */
+function sender(objects, ids, writes) {
+  function sendObject(o) {
+    "use sparse";
+    "use reserve";
+    if (writes && !$is(o, "typed") && !(o instanceof ArrayBuffer)) exposesObjects = true;
+    let id = ids.get(o);
+    if (id === undefined) (ids.set(o, (id = writes ? newId() : ~newId())), objects.set(id, o));
+    $c_host_number(Tag.STATIC);
+    $c_host_number(id);
+    // Built-ins of the engine do not accept a proxy for most of these, so it makes one of its own.
+    if ($is(o, "typed")) sendView(o, o.constructor.name);
+    else if (o instanceof DataView && o.$$view) sendView(o.$$view, "DataView");
+    else if (o instanceof ArrayBuffer && o.$$bytes) ($c_host_text("buffer"), $c_host_bytes(o.$$bytes));
+    else if (o instanceof RegExp && o.$$pattern)
+      sendCopy("pattern", o.$$pattern.source, o.$$pattern.flags, o.$$lastIndex);
+    else if (primitiveIn(o) !== undefined) ($c_host_text("primitive"), send(o.$$primitive), $c_host_number(Tag.END));
+    else if (o instanceof Date) sendCopy("date", o.$$time);
+    else if (o instanceof Promise) sendCopy("promise");
+    else if (o.$$isCopied) o.$$send();
+    else if ($is(o, "closure")) sendCopy("closure", o.$$boundTarget?.$$boundName ?? o.$$name, o.$$length);
+    else if ($is(o, "array")) ($c_host_text("array"), $c_host_number(o.length));
+    else $c_host_text(typeof o === "function" ? "function" : isRealError(o) ? "error" : "object");
+  }
+  return x => {
+    "use reserve";
+    "use shared";
+    if ($is(x, "host")) ($c_host_number(Tag.HOST), $c_host_number(x.$$value));
+    else if ($is(x, "shared")) ($c_host_number(Tag.SHARED), $c_host_text(x.$$path));
+    else if ($is(x, "object")) sendObject(x);
+    else typeof x === "symbol" ? sendSymbol(x) : sendPrimitive(x);
+  };
+}
+const isRealError = o => o instanceof Error && $hasOwn(o, "$$error") && !$hasOwn(o, "constructor");
+function sendCopy(kind, a, b, c) {
+  "use reserve";
+  "use shared";
+  ($c_host_text(kind), sendPrimitive(a), sendPrimitive(b), sendPrimitive(c), $c_host_number(Tag.END));
+}
+function sendSymbol(x) {
+  "use reserve";
+  if (!symbolIds.has(x)) (symbolIds.set(x, newId()), symbols.set(nextId, x));
+  $c_host_number(Tag.SYMBOL);
+  $c_host_number(symbolIds.get(x));
+  $c_host_text(x.$$key);
+  sendPrimitive(x.$$description);
+}
+const newHandle = (id, isFunction) => (isFunction ? $box("function", id) : $box("object", id));
+const idOf = handle => handle.$$value;
+const builtinAt = () => {};
+const isPinned = () => false;
+const collectsMuch = () => false;
+const usedPages = () => 0;
+const leastSweep = () => 64;
+const replayChanges = () => {};
+const beforeQuestion = () => {};
+const askAbout = () => "";
+const hasOwnExit = () => false;
+const send = sender(exposed, exposedIds, true);
+const show = sender(shown, shownIds, false);
+function sendView(view, name) {
+  "use reserve";
+  // It cannot have a buffer, and nothing may throw in the middle of a message.
+  if (!view.$$buffer && view.length * view.$$size > MAX_BYTES) return sendCopy("too large");
+  $c_host_text("view");
+  sendPrimitive(name);
+  send(view.buffer);
+  (sendPrimitive(view.byteOffset), sendPrimitive(view.length), $c_host_number(Tag.END));
+}
+function receive() {
+  "use reserve";
+  "use shared";
+  const tag = takeInteger();
+  if (tag === Tag.NUMBER) return $c_host_take_number();
+  if (tag === Tag.STRING) return $c_host_take_text();
+  if (tag === Tag.BIGINT) return bigintOfHex($c_host_take_text());
+  if (tag < Tag.NUMBER) return tag === Tag.UNDEFINED ? undefined : tag === Tag.NULL ? null : tag === Tag.TRUE;
+  const id = takeInteger();
+  if (tag === Tag.STATIC) return exposed.get(id) ?? $c_sys_trap("the engine keeping an object that it was only shown");
+  if (tag === Tag.SYMBOL) {
+    const known = symbols.get(id);
+    if (known !== undefined) return known;
+    const key = $c_host_take_text();
+    const description = takeInteger() === Tag.STRING ? $c_host_take_text() : undefined;
+    const symbol = key ? symbolFor(key, description) : newSymbol(description, key);
+    symbolIds.set(symbol, id);
+    symbols.set(id, symbol);
+    return symbol;
+  }
+  if (__mentions.gifts && tag === Tag.GIFT) return receiveGift(id);
+  if (tag === Tag.BUILTIN) return builtinAt(id);
+  if (tag === Tag.HOST_LARGE) sweepAt = 0;
+  return ownerOf(handleFor(id, tag === Tag.HOST_FUNCTION));
+}
+function receiveGift(kind) {
+  "use reserve";
+  "use shared";
+  "use rare";
+  if (kind === Gift.FULFILLED || kind === Gift.PROMISE) {
+    const promise = newPromise();
+    kind === Gift.PROMISE ? followInEngine(promise, hostOnly(receive()), x => x, true) : fulfill(promise, receive());
+    return promise;
+  }
+  let count = takeInteger() & 0x1fffffff;
+  if (kind === Gift.LIST) {
+    const list = [];
+    for ($reserve(list, count); count > 0; count--) $push(list, receive());
+    return list;
+  }
+  if (kind === Gift.RECORD) {
+    const record = {};
+    for (; count > 0; count--) $define(record, $c_host_take_text(), receive());
+    return record;
+  }
+  const bytes = kind === Gift.BUFFER ? $typed("Buffer", count) : $typed("Uint8Array", count);
+  return ($c_host_take_bytes(bytes), kind === Gift.ARRAY_BUFFER ? bufferOf(bytes) : bytes);
+}
+/** Settles a static promise with one of the engine. That holds the follower, which has nothing for it to see. */
+function followInEngine(promise, handle, narrow, isGift) {
+  const settled = (isFulfilled, x) => {
+    let value;
+    try {
+      if (!isFulfilled) throw x;
+      value = narrow(x);
+    } catch (error) {
+      return settleNow(promise, false, error);
+    }
+    settleNow(promise, true, value);
+  };
+  return (sendFollower(handle, settled, isGift), promise);
+}
+function sendFollower(handle, settled, isGift) {
+  "use shared";
+  const follower = $create(null);
+  follower.$$onSettled = settled;
+  engine("watch", handle, follower, isGift);
+}
+function handleFor(id, isFunction) {
+  "use reserve";
+  "use shared";
+  const known = handles[id];
+  if (known !== undefined) return known;
+  const handle = newHandle(id, isFunction);
+  while (handles.length <= id) $push(handles, undefined);
+  $put(handles, id, handle);
+  return (handleCount++, handle);
+}
+/** Lets go of the objects whose wrappers are gone, and of the handles that only the table still has, each time it has doubled. */
+function sweepTables() {
+  "use reserve";
+  "use shared";
+  for (let id; (id = $c_host_collected());) (exposedIds.delete(exposed.get(id)), exposed.delete(id));
+  if (handleCount < sweepAt) return;
+  $c_host_tidy();
+  $c_settle();
+  for (let id = 0; id < handles.length; id++) {
+    const handle = $at(handles, id);
+    if (handle === undefined) continue;
+    const isKept = isPinned(handle);
+    if ($c_host_release(id, +(!isKept && $c_has_one_owner($at(handles, id)))))
+      ($put(handles, id, undefined), handleCount--);
+  }
+  sweepAt = 2 * handleCount + leastSweep() + (handles.length >> 3);
+}
+
+// Requests to the engine
+
+function engine(operation, ...values) {
+  "use reserve";
+  "use shared";
+  if (!engineLeads) handOver();
+  $c_host_text(operation);
+  for (const value of values) send(value);
+  return awaitEngine();
+}
+/** The name of the next reply. */
+let replyName = "return";
+const ownerOf = handle => handle;
+const sendable = x => x;
+const sendableOrAsItIs = x => x;
+const isAboutKey = request => false;
+const replyAboutKey = (request, count) => {};
+function awaitEngine() {
+  "use reserve";
+  "use shared";
+  for (;;) {
+    beforeSwitch();
+    $c_host_switch(jobs.length - announcedJobs, ticks.length - announcedTicks, +(rejections.length > 0));
+    announcedJobs = jobs.length;
+    announcedTicks = ticks.length;
+    const request = takeInteger();
+    if (request <= Op.THROW) {
+      const value = receive();
+      (sweepTables(), $c_host_end_message());
+      if (request === Op.THROW) throw value;
+      return value;
+    }
+    const count = takeInteger();
+    if (__open && isAboutKey(request)) {
+      replyAboutKey(request, count);
+      continue;
+    }
+    const values = [];
+    $reserve(values, count & 0xffff);
+    for (let n = 0; n < count; n++) $push(values, receive());
+    if (request === Op.SWEEP) sweepAt = 0;
+    (sweepTables(), $c_host_end_message());
+    let result;
+    try {
+      if (request === Op.INSPECT) {
+        const found = inspect(shown.get(values[0]), values[1], values[2], values[3], values[4]);
+        ($c_host_text("return"), show(found));
+        continue;
+      }
+      result = sendable(serve(request, values));
+      $c_host_text(replyName);
+      replyName = "return";
+    } catch (error) {
+      // Any code may throw these two, so exposing one would make every message in the program unknown.
+      if (exposesObjects) result = error;
+      else result = error instanceof TypeError || error instanceof RangeError ? copyOfError(error) : error;
+      if (__open) result = sendableOrAsItIs(result);
+      $c_host_text("throw");
+    }
+    send(result);
+  }
+}
+/** If so, `takeRead` has the value. */
+const readsAtOnce = (handle, key) =>
+  typeof key === "string"
+    ? $c_host_read_member(idOf(handle) | 0, key)
+    : isUpTo(key, 2 ** 31) && $c_host_read_element(idOf(handle) | 0, numberOnly(key) | 0);
+function takeRead() {
+  "use reserve";
+  "use shared";
+  const value = receive();
+  return (handleCount < sweepAt || sweepTables(), $c_host_end_message(), value);
+}
+const HOST_WORD = new Uint8Array(8);
+/** An element of an array of BigInts, or undefined. */
+function readWord(handle, key) {
+  const isSigned =
+    __mentions.bigViews && isUpTo(key, 2 ** 31)
+      ? $c_host_move_word(idOf(handle) | 0, numberOnly(key) | 0, HOST_WORD, 0)
+      : -1;
+  if (isSigned >= 0) return readBigInt(HOST_WORD, 0, false, isSigned > 0);
+}
+function writesAtOnce(handle, key, x) {
+  if (!isUpTo(key, 2 ** 31)) return false;
+  if (typeof x === "number") return $c_host_write_element(idOf(handle) | 0, numberOnly(key) | 0, x);
+  if (!__mentions.bigViews || typeof x !== "bigint") return false;
+  return (
+    writeBigInt(HOST_WORD, 0, false, x),
+    $c_host_move_word(idOf(handle) | 0, numberOnly(key) | 0, HOST_WORD, 1) >= 0
+  );
+}
+/** A list is an array that iterates as usual. */
+const HostKind = { OTHER: 0, RECORD: 1, LIST: 2 };
+const kindOfHost = x => ($is(x, "host") ? $c_host_kind(idOf(x) | 0) : HostKind.OTHER);
+const iteratesAsBytes = handle => $c_host_byte_count(idOf(handle) | 0) > 64 && engine("iteratorOf", handle) === handle;
+class HostSteps extends Steps {
+  constructor(list) {
+    super();
+    this.$$hostList = list;
+    this.$$index = -1;
+  }
+  $$step() {
+    return (this.$$index = $min(this.$$index + 1, 2147483647)) < numberOnly(this.$$hostList.length);
+  }
+  $$current() {
+    return this.$$hostList[this.$$index];
+  }
+}
+const Access = { SIGNED: 4, FLOAT: 8, BIG: 16, WRITING: 32, BUFFER: 64 };
+const orNaN = x => (typeof x === "number" ? x : NaN);
+/** See `host_access`. */
+const accessAtOnce = (f, self, a, b, c) =>
+  $is(self, "host") && $is(f, "host") && typeof a === "number"
+    ? $c_host_access(idOf(f) | 0, idOf(self) | 0, a, orNaN(b), +!!b + 2 * +!!c)
+    : NaN;
+const isLongList = x => $is(x, "host") && $c_host_is_walkable(idOf(x) | 0);
+const walkerOf = (f, self) => ($is(f, "host") && isLongList(self) ? $c_host_walker(idOf(f) | 0) : 0);
+/** If the engine walked its array, each call of a static function would be a request. */
+function walkOrCall(kind, method, list, ...args) {
+  const f = args[0];
+  if (typeof f !== "function" || $is(f, "host") || !$is(list, "host") || !isLongList(list))
+    return engine("call", method, list, ...args);
+  return walkHost(kind, list, f, args.length > 1, args[1]);
+}
+function walkHost(kind, list, f, hasSecond, second) {
+  "use single";
+  const [out, length] = [[], $c_host_length(idOf(list) | 0)];
+  for (let n = 0; n < length; n++) {
+    const isRead = readsAtOnce(list, n);
+    if (!isRead && kind !== Walk.find && kind !== Walk.findIndex && !(n in list)) {
+      if (kind === Walk.map) appendHole(out);
+      continue;
+    }
+    const item = isRead ? takeRead() : list[n];
+    if (kind === Walk.reduce) {
+      ((second = hasSecond ? f(second, item, n, list) : item), (hasSecond = true));
+      continue;
+    }
+    const result = $call(f, second, item, n, list);
+    if (kind === Walk.map || (kind === Walk.filter && result)) $push(out, kind === Walk.map ? result : item);
+    else if (kind === Walk.every ? !result : kind >= Walk.some && result)
+      return kind === Walk.find ? item : kind === Walk.findIndex ? n : kind === Walk.some;
+  }
+  if (kind === Walk.reduce) return hasSecond ? second : throwTypeError("reduce of empty array with no initial value");
+  if (kind === Walk.some || kind === Walk.every) return kind === Walk.every;
+  return kind === Walk.findIndex ? -1 : kind === Walk.map || kind === Walk.filter ? out : undefined;
+}
+/** Until the engine runs code, its version of a stand-in has only the names that the build has seen. */
+function lacks(standIn, key) {
+  const names = $is(standIn, "host") ? undefined : standIn.$$allNames;
+  return !engineLeads && typeof key === "string" && names !== undefined && $c_str_find(names, `\n${key}\n`, 0) < 0;
+}
+/** infer.ts calls these for an operation on an object of the engine. The first four have the callee in their own place. */
+const ON_HOST = {
+  call: function callee(...args) {
+    return engine("call", callee, this, ...args);
+  },
+  access: function callee(...args) {
+    const result = accessAtOnce(callee, this, args[0], args[1], args[2]);
+    return result < Infinity ? result : result === Infinity ? undefined : engine("call", callee, this, ...args);
+  },
+
+  read: function callee(...args) {
+    return showTo(callee, this, ...args);
+  },
+  new: function callee(...args) {
+    return engine("new", callee, ...args);
+  },
+  length() {
+    "use shared";
+    const count = $c_host_length(idOf(this) | 0);
+    return count >= 0 ? count : $call(ON_HOST.get, this, undefined, "length");
+  },
+  element(_, key) {
+    "use shared";
+    const byte = typeof key === "number" && key === (key | 0) ? $c_host_byte(idOf(this) | 0, key | 0) : -1;
+    return byte >= 0 ? byte : $call(ON_HOST.get, this, undefined, key);
+  },
+  get(_, key) {
+    "use shared";
+    "use rare";
+    if ($is(this, "host")) {
+      const method = typeof key === "string" ? $c_host_method(idOf(this) | 0, key) : 0;
+      if (method) return handleFor(method, true);
+      if (readsAtOnce(this, key)) return takeRead();
+      const word = readWord(this, key);
+      if (word !== undefined) return word;
+    }
+    return lacks(this, key) ? undefined : engine("get", this, key);
+  },
+  set(value, key) {
+    "use shared";
+    if (!$is(this, "host") || !writesAtOnce(this, key, value)) engine("set", this, key, value);
+  },
+  setQuietly(value, key) {
+    "use shared";
+    forward(Reflect.set, undefined, this, key, value);
+  },
+  deleteQuietly(_, key) {
+    "use shared";
+    forward(Reflect.deleteProperty, undefined, this, key);
+  },
+  has(_, key) {
+    "use shared";
+    return !lacks(this, key) && !!engine("has", this, key);
+  },
+  own(_, key) {
+    "use shared";
+    return !lacks(this, key) && !!forward(Object.hasOwn, undefined, this, key);
+  },
+  delete(_, key) {
+    "use shared";
+    engine("delete", this, key);
+  },
+};
+for (const [name, kind] of Object.entries(Walk)) {
+  ON_HOST[name] = function callee(...args) {
+    return walkerOf(callee, this) === kind
+      ? walkOrCall(kind, callee, this, ...args)
+      : engine("call", callee, this, ...args);
+  };
+}
+/** Calls the engine's own version of a built-in. */
+const forward = (f, self, ...args) => engine("call", f, self, ...args);
+let showing = 0;
+function showTo(f, self, ...args) {
+  "use reserve";
+  if (!engineLeads) handOver();
+  $c_host_text("read");
+  for (const value of [f, self, ...args]) show(value);
+  showing++;
+  try {
+    return awaitEngine();
+  } finally {
+    if (!--showing) (shown.clear(), shownIds.clear());
+  }
+}
+const isArray = x =>
+  $is(x, "host")
+    ? kindOfHost(x)
+      ? kindOfHost(x) === HostKind.LIST
+      : !!forward(Array.isArray, undefined, x)
+    : $is(x, "array");
+const prototypeOf = o => ($is(o, "host") ? forward(Object.getPrototypeOf, undefined, o) : $prototypeOf(o));
+/** The body of a function that engine.ts has moved. `variables` reads and writes those around it. */
+function runInEngine(unit, variables, isUnique, callee, self, ...args) {
+  const id = isUnique ? -isUnique : newId();
+  environments.set(id, variables);
+  return engine("run", unit, id, callee, self, ...args);
+}
+/** A built-in comes back from the engine as an object of the engine. */
+function strictEquals(a, b) {
+  if (typeof a === "bigint") return typeof b === "bigint" && a.$$value === b.$$value;
+  if ($is(a, "shared") && $is(b, "shared")) return a.$$path === b.$$path;
+  if ($is(a, "host") && $is(b, "shared")) return ask("same", a.$$value, b.$$path) === "true";
+  if ($is(a, "shared") && $is(b, "host")) return ask("same", b.$$value, a.$$path) === "true";
+  return $operator(a, b, "identical");
+}
+function instanceOf(o, C) {
+  if ($is(C, "host")) return !!engine("instanceof", o, C);
+  if (!$is(C, "object")) return throwTypeError("Right hand side of instanceof is not an object");
+  const custom = C[Symbol.hasInstance];
+  checkClass(C, custom);
+  if (custom != null && custom !== Function.prototype[Symbol.hasInstance]) return !!$call(custom, C, o);
+  if (typeof C !== "function") return false;
+  const target = C.$$boundTarget;
+  if (target !== undefined) return instanceOf(o, target);
+  if ($is(C, "ordinary") && !$is(o, "host")) return o instanceof C;
+  while ($is(o, "object")) if ((o = prototypeOf(o)) === prototypeToFind(C)) return true;
+  return false;
+}
+if (!__open)
+  implement(Function.prototype, {
+    [Symbol.hasInstance](o) {
+      if (typeof this !== "function") return false;
+      const target = this.$$boundTarget;
+      if (target !== undefined) return instanceOf(o, target);
+      while ($is(o, "object")) if ((o = prototypeOf(o)) === prototypeToFind(this)) return true;
+      return false;
+    },
+  });
+function checkClass(C, custom) {
+  if (custom == null) $callable(C, "\0  is not a function" + QUOTES_CLASS);
+  else if (typeof custom === "function") return;
+  else if (typeof C === "function")
+    $refuse(undefined, "\0 [Symbol.hasInstance] is not a function, undefined, or null" + QUOTES_CLASS);
+  else $refuse(C, "\0 [Symbol.hasInstance] is not a function, undefined, or null" + QUOTES_CLASS);
+}
+const prototypeToFind = ({ prototype }) =>
+  $is(prototype, "object")
+    ? prototype
+    : throwTypeError("instanceof called on an object with an invalid prototype property.");
+
+// Requests from the engine. It walks prototype chains itself.
+
+// prettier-ignore
+function callMethod(collection, name, a, b) {
+  switch (name) {
+    case "get": return collection.get(a);
+    case "set": return collection.set(a, b);
+    case "add": return collection.add(a);
+    case "has": return collection.has(a);
+    case "delete": return collection.delete(a);
+    case "clear": return collection.clear();
+    case "forEach": return collection.forEach(a, b);
+    case "keys": return collection.keys();
+    case "values": return collection.values();
+    case "entries": return collection.entries();
+  }
+  return collection.size;
+}
+const beforeRejection = () => {};
+const serveJob = isNested => runAnnouncedJob();
+const beforeServing = request => {};
+function serve(request, values) {
+  "use shared";
+  beforeServing(request);
+  const [o, name, value] = values;
+  switch (request) {
+    case Op.JOB:
+      return serveJob(o);
+    case Op.TICK:
+      return runAnnouncedTick();
+    case Op.TIMER:
+      return void (name
+        ? timersInEngine.get(numberOnly(o) | 0)?.$$cancel()
+        : timersInEngine.get(numberOnly(o) | 0)?.$$fire());
+    case Op.SWEEP:
+      // What was let go of would be traced again.
+      return __open && (o ? collectsMuch() : usedPages());
+    case Op.REJECTIONS:
+      // The first tick of all does not wait for the jobs. The engine asks again.
+      if ($c_host_microtasks() > 0) return;
+      for (const promise of rejections.splice(0)) {
+        if (promise.$$handled) continue;
+        beforeRejection();
+        if (__open) sealRejected(promise);
+        // A listener gets the promise too. The engine's copy of it is rejected in turn, and comes back as this one.
+        if (__mentions.unhandled && $prototypeOf(promise) === Promise.prototype) engine("list", promise);
+        else engine("reject", promise.$$reason);
+      }
+      return;
+    case Op.RELEASE:
+      return void environments.delete(o);
+    case Op.VARIABLE:
+      return environments.get(o)(name, values.length > 2, value);
+    case Op.NOW:
+      return $c_sys_clock(1);
+    case Op.FAIL:
+      return typeof o === "string" && $c_sys_trap(o);
+  }
+  if (request === Op.THEN && o instanceof Promise) {
+    // Unless the program subscribes too, a rejection is for the engine's promise to report.
+    const handled = o.$$handled || 1;
+    const tell = () =>
+      engine(
+        "settle",
+        name,
+        o.$$handled === true,
+        o.$$state === FULFILLED,
+        o.$$state === FULFILLED ? $load(o, "value") : o.$$reason,
+      );
+    if (o.$$state === PENDING) subscribe(o, tell);
+    o.$$handled = handled;
+    return void (o.$$state === PENDING || tell());
+  }
+  return serveObject(request, o, values);
+}
+function serveObject(request, o, values) {
+  "use shared";
+  const [, name, value] = values;
+  const object = wrapped(o);
+  switch (request) {
+    case Op.CALL:
+      return $call(object, name, ...tail(values, 2));
+    case Op.NEW:
+      return $is(object, "constructor") ? new object(...tail(values, 1)) : throwNoConstructor();
+    case Op.SETTLED:
+      return void object.$$onSettled?.(!!name, value);
+    case Op.SOURCE:
+      return typeof object === "function" ? object.$$source : badReceiver();
+    case Op.FREEZE:
+      return $freeze(object, typeof name === "number" ? name & 7 : 0);
+    case Op.METHOD:
+      return callMethod(
+        object instanceof Map
+          ? object
+          : object instanceof Set
+            ? object
+            : object instanceof WeakMap
+              ? object
+              : object instanceof WeakSet
+                ? object
+                : undefined,
+        name,
+        value,
+        values[3],
+      );
+  }
+  if (request === Op.CONTENTS) return object instanceof EntrySteps && restOf(object);
+  if (request === Op.COPY) return copyExposed(object);
+  const key = keyOnly(name);
+  if (request === Op.RESTRICT) return void $attributes(object, key, typeof value === "number" ? value & 7 : 0);
+  if (request === Op.ACCESSOR) {
+    const found = $raw("describe", object, key);
+    return found instanceof Accessor ? (value ? found.$$set : found.$$get) : undefined;
+  }
+  if (request !== Op.SET && request !== Op.DEFINE && request !== Op.DELETE) return readExposed(request, object, key);
+  if (request === Op.DELETE) delete object[key];
+  else if (request === Op.SET) object[key] = value;
+  else {
+    if ($hasOwn(object, key) && $attributes(object, key)) $attributes(object, key, 0);
+    const flags = values[3];
+    if (values.length > 4 && !__mentions.defining) cannot("the engine defining an accessor on a static object");
+    $define(object, key, __mentions.defining && values.length > 4 ? new Accessor(value, values[4]) : value);
+    if (typeof flags === "number") $attributes(object, key, flags & 7);
+  }
+}
+const cannot = what => $c_sys_trap(what);
+const keyOnly = x => (typeof x === "string" ? x : typeof x === "symbol" ? x : typeof x === "number" ? x : "");
+/** spelled/blobs.js sets it. */
+let classOfFiles = () => Timer;
+// Each of these exists twice, so that what is only shown does not mix with what is exposed.
+const onlyWrapped = isOptional => o => {
+  if (
+    !$is(o, "object") ||
+    $is(o, "host") ||
+    $is(o, "typed") ||
+    o instanceof DataView ||
+    o instanceof ArrayBuffer ||
+    o instanceof RegExp ||
+    o instanceof Date ||
+    o instanceof URL ||
+    o instanceof URLSearchParams ||
+    o instanceof Timer ||
+    o instanceof $fold(classOfFiles) ||
+    o instanceof Promise
+  )
+    return isOptional ? undefined : $c_sys_trap("this request of the engine");
+  return o;
+};
+const reader = () => (request, o, key) => {
+  "use sparse";
+  if (request === Op.PROTOTYPE) return $prototypeOf(o);
+  if (request === Op.IS_CLOSED) return !!($attributes(o, undefined) & 16);
+  if (request === Op.GET) return key === "length" ? o.length : o[key];
+  if (request === Op.FLAGS) return $hasOwn(o, key) ? wrapperFlags(flagsOf(o, key), $raw("peek", o, key)) : -1;
+  if (request === Op.KIND) return kindOf(o);
+  if (request === Op.FRAMES) return o instanceof Error ? framesOf(o, 0) : "";
+  if (key === "dense") return denseLengthOf(o);
+  const keys = [];
+  $keys(keys, o, 10);
+  return hostOnly(listInEngine(keys));
+};
+/** There may be too many for the arguments of a call. */
+function listInEngine(keys) {
+  "use reserve";
+  "use shared";
+  $c_host_text("list");
+  for (const key of keys) typeof key === "symbol" ? sendSymbol(key) : sendPrimitive(key);
+  return awaitEngine();
+}
+/** The elements from there on are among the keys. */
+function denseLengthOf(o) {
+  "use dense";
+  return $is(o, "indexed") ? o.length : 0;
+}
+/** In a list, if it is a WeakRef. */
+const weakTargetOf = o => __open && o instanceof WeakRef && [$call(WeakRef.prototype.deref, o)];
+/** A key of BLANKS in engine.js, or for a function its position in FLAVORS. */
+function kindOf(o) {
+  if (typeof o === "function") return flavorOf(o);
+  if ($is(o, "list")) return $is(o, "array") ? "Array" : "Arguments";
+  if (isMap(o) || isSet(o)) return isMap(o) ? "Map" : "Set";
+  if (isRealError(o)) return "Error";
+  if ($hasOwn(o, "constructor") || (__open && !$c_dyn_has_slots(o))) return "Object";
+  if (o instanceof WeakMap || o instanceof WeakSet) return o instanceof WeakMap ? "WeakMap" : "WeakSet";
+  if (__open && weakTargetOf(o)) return "WeakRef";
+  if (o instanceof Generator) return "Generator";
+  if (o instanceof AsyncGenerator) return "AsyncGenerator";
+  if (isCursor(o)) return `${isMap(o.$$map) ? "Map" : "Set"} ${listedBy(o)}`;
+  if (o instanceof IndexSteps) return "Array Iterator";
+  if (o instanceof TextSteps) return "String Iterator";
+  if (o instanceof MatchSteps) return "RegExp String Iterator";
+  return o instanceof HelperSteps ? "Iterator Helper" : "Object";
+}
+const isCursor = o => $hasOwn(o, "$$map");
+const flavorOf = f => f.$$flavor;
+const listedBy = steps => textOnly(steps.$$kind);
+/** What an iterator over a collection has left, without moving it. */
+function restOf(steps) {
+  const [index, serial, removed, rest] = [steps.$$index, steps.$$serial, steps.$$removed, []];
+  while (steps.$$step()) $push(rest, steps.$$current());
+  return ((steps.$$index = index), (steps.$$serial = serial), (steps.$$removed = removed), rest);
+}
+const wrapperFlags = (flags, found) =>
+  found instanceof Accessor ? (found.$$set ? flags & ~READ_ONLY : flags) | ACCESSOR : flags;
+const hostOnly = x => ($is(x, "host") ? x : undefined);
+const [wrapped, wrappedShown, readExposed, readShown] = [onlyWrapped(), onlyWrapped(), reader(), reader()];
+/**
+ * Sends the properties of a plain object or array at once, breadth first. A literal that only its holder points at goes along,
+ * since nothing could tell it from a copy.
+ */
+const literalSender = (narrow, isShown) => root => {
+  "use shared";
+  "use reserve";
+  const [items, sizes] = [[root], []];
+  for (let n = 0, limit = 2 ** 28; n < items.length; n++) {
+    const from = items.length;
+    const isAlone = !n;
+    const o = isAlone ? narrow($at(items, n)) : undefined;
+    const isCopied = !!o && (n ? isBareLiteral(o) : isPlainKind(kindOf(o))) && pushMembers(o, items, !n, limit - from);
+    if (!n && !isCopied) return false;
+    if (!n) limit = $min(2048 + 64 * items.length, limit);
+    if (!isCopied) $truncate(items, from);
+    $push(sizes, isCopied ? items.length - from : -1);
+  }
+  ($push(items, $prototypeOf(root)), $push(sizes, -1));
+  if (__open) for (let n = 0; n < items.length; n++) if (sizes[n] < 0) $put(items, n, sendable($at(items, n)));
+  $c_host_text("take");
+  for (let n = 0; n < items.length; n++) {
+    const [x, size] = [$at(items, n), $at(sizes, n)];
+    if (size >= 0) ($c_host_number($is(x, "array") ? Tag.LIST : Tag.RECORD), $c_host_number(size));
+    else isShown ? show(x) : send(x);
+  }
+  return (awaitEngine(), true);
+};
+const isPlainKind = kind => kind === "Object" || kind === "Array";
+const isBareLiteral = o =>
+  typeof o === "object" &&
+  $prototypeOf(o) === ($is(o, "list") ? Array.prototype : Object.prototype) &&
+  (!__open || !$c_dyn_has_slots(o));
+/** Appends the elements, or the keys and values, with `false` in front of an unlisted key. */
+function pushMembers(o, items, isRoot, room) {
+  const keys = keysToSend(o);
+  if (!keys || keys.length > room) return false;
+  if ($is(o, "list")) {
+    if (!$is(o, "array") || $isSparse(o) || keys.length || o.length > room) return false;
+    for (let n = 0; n < o.length; n++)
+      if ($hasOwn(o, n)) $push(items, o[n]);
+      else return false;
+    return true;
+  }
+  for (const key of keys) {
+    const flags = flagsToSend(o, key);
+    if (typeof key !== "string" || flags & ACCESSOR) return false;
+    const value = o[key];
+    if (typeof value === "function" && !isRoot) return false;
+    if (flags & UNLISTED) $push(items, false);
+    ($push(items, key), $push(items, value));
+  }
+  return true;
+}
+function keysToSend(o) {
+  const keys = [];
+  return ($keys(keys, o, 10), keys);
+}
+const flagsToSend = (o, key) => wrapperFlags(flagsOf(o, key), $raw("peek", o, key));
+const [copyExposed, copyShown] = [literalSender(onlyWrapped(true), false), literalSender(onlyWrapped(true), true)];
+const CUSTOM_INSPECT = Symbol.for("nodejs.util.inspect.custom");
+function inspect(subject, request, name, a, b) {
+  "use shared";
+  if (subject instanceof Promise)
+    return subject.$$state === FULFILLED
+      ? [true, $load(subject, "value")]
+      : subject.$$state === REJECTED && [false, subject.$$reason];
+  const o = wrappedShown(subject);
+  if (request === Op.CONTENTS)
+    return o instanceof Map ? [...o] : o instanceof Set ? [...o] : o instanceof EntrySteps && restOf(o);
+  if (request === Op.COPY) return copyShown(o);
+  if (request === Op.CALL) return o[CUSTOM_INSPECT](keyOnly(name), hostOnly(a), hostOnly(b));
+  if (request === Op.CONVERT)
+    return name === "toJSON"
+      ? o.toJSON("")
+      : toPrimitiveOrSymbol(o, name === "toString" || a === "string" ? "string" : "number");
+  return readShown(request, o, keyOnly(name));
+}
+
+// A date is a number. The engine does local time if it may be in another zone, for which these functions answer NaN.
+
+const DAY = 86400000;
+const DATE_FIELDS = ["FullYear", "Month", "Date", "Hours", "Minutes", "Seconds", "Milliseconds", "Day"];
+const hasOtherZone = () =>
+  (__mentions.timeZone && engineLeads) ||
+  ((__mentions.timeZone || __mentions.loadsEnvironment) && !!environment && environment.TZ !== firstZone());
+let zoneVariable;
+function firstZone() {
+  "use shared";
+  for (let i = 0; zoneVariable === undefined; i++) {
+    const entry = $c_sys_environment(i) ?? "";
+    if (!entry || entry.startsWith("TZ=")) zoneVariable = entry ? entry.slice(3) : null;
+  }
+  return zoneVariable ?? undefined;
+}
+function zoneOffset(time) {
+  if (hasOtherZone()) return NaN;
+  const offset = $c_sys_zone_offset(time);
+  return offset === offset || time !== time ? offset : $c_sys_zone_offset_anywhen(time, 0);
+}
+const quotient = (a, b) => (a / b) | 0;
+const dateField = (time, field) => (time > -8.7e15 && time < 8.7e15 ? $c_date_field(time, field | 0) : NaN);
+function timeFrom(fields, isLocal) {
+  const field = (n, otherwise = 0) => (n < fields.length ? +$at(fields, n) : otherwise);
+  return timeAt(field(0, NaN), field(1), field(2, 1), field(3), field(4), field(5), field(6), isLocal);
+}
+function timeAt(given, month, day, hours, minutes, seconds, ms, isLocal) {
+  "use single";
+  // From a March so many eras ago that no count is negative.
+  const since = (Math.trunc(given) + 4e6) * 12 + Math.trunc(month) - 2;
+  if (!(since > 0 && since < 1e8)) return NaN;
+  const [months, year] = [since | 0, quotient(since, 12)];
+  const first =
+    365 * year + (year >> 2) - quotient(year, 100) + quotient(year, 400) + quotient(153 * (months % 12) + 2, 5);
+  const clock = Math.trunc(hours) * 36e5 + Math.trunc(minutes) * 6e4 + Math.trunc(seconds) * 1e3 + Math.trunc(ms);
+  const time = (first - 1461689469 + Math.trunc(day)) * DAY + clock;
+  return isLocal ? fromLocal(time) : clipTime(time);
+}
+function fromLocal(time) {
+  const offset = zoneOffset(time - DAY);
+  const isSteady = offset !== offset || (offset === zoneOffset(time + DAY) && Math.abs(time) <= 8.64e15);
+  return clipTime(time - (isSteady ? offset : $c_sys_zone_offset_anywhen(time, 1)));
+}
+const orAsk = (found, what, ...args) => (found === found || zoneOffset(1e12) < DAY ? found : +ask(what, ...args));
+function parseDate(text) {
+  "use shared";
+  const ascii = $c_str_utf8(text);
+  // No date is without a digit.
+  if (ascii.length !== text.length && ![..."0123456789"].some(digit => text.includes(digit))) return NaN;
+  const time = ascii.length === text.length ? $c_date_parse(ascii, 0) : +ask("making a date", "parse", text);
+  return time === Infinity ? orAsk(fromLocal($c_date_parse(ascii, 1)), "making a date", "parse", text) : clipTime(time);
+}
+function textOfYear(year, isISO) {
+  "use shared";
+  "use rare";
+  const isLong = isISO && (year < 0 || year > 9999);
+  return (year < 0 ? "-" : isLong ? "+" : "") + `${Math.abs(year)}`.padStart(isLong ? 6 : 4, "0");
+}
+function textOfDate(time, isISO) {
+  "use shared";
+  if (isISO && time >= 0 && time < 25e13) return $c_date_text(time);
+  if (time !== time && isISO) throw new RangeError("Invalid Date");
+  if (time !== time) return "Invalid Date";
+  const two = n => (n < 10 ? `0${n}` : `${n}`);
+  const [count, month, day] = [dateField(time, 0), dateField(time, 1), two(dateField(time, 2))];
+  const year = count > 999 && count < 1e4 ? `${count}` : textOfYear(count, isISO);
+  const clock = `${two(dateField(time, 3))}:${two(dateField(time, 4))}:${two(dateField(time, 5))}`;
+  if (isISO) return `${year}-${two(month + 1)}-${day}T${clock}.${`${dateField(time, 6)}`.padStart(3, "0")}Z`;
+  return `${"SunMonTueWedThuFriSat".substr(3 * dateField(time, 7), 3)}, ${day} ${"JanFebMarAprMayJunJulAugSepOctNovDec".substr(3 * month, 3)} ${year} ${clock} GMT`;
+}
+/** Undefined where the engine has to be asked. */
+function localTextOfDate(time, name) {
+  "use shared";
+  const offset = zoneOffset(time);
+  const zone = dateField(time + offset, 7) >= 0 ? $c_sys_zone_name(time) : undefined;
+  if (zone === undefined) return;
+  const [s, minutes] = [textOfDate(time + offset, false), quotient(Math.abs(offset), 60000)];
+  const day = `${s.slice(0, 3)} ${s.slice(8, 11)} ${s.slice(5, 7)} ${s.slice(12, -13)}`;
+  const clock = `${s.slice(-12)}${offset < 0 && minutes ? "-" : "+"}${`${100 * quotient(minutes, 60) + (minutes % 60)}`.padStart(4, "0")} (${zone})`;
+  return name === "toString" ? `${day} ${clock}` : name === "toDateString" ? day : clock;
+}
+const clipTime = time => (Math.abs(time) <= 8.64e15 ? Math.trunc(time) + 0 : NaN);
+const fullYear = year => (year > -1 && year < 100 ? 1900 + Math.trunc(year) : year);
+function timeOfFields(how, fields) {
+  if (fields.length) $put(fields, 0, fullYear($at(fields, 0)));
+  return orAsk(timeFrom(fields, how === "new"), "making a date", how, ...fields);
+}
+
+function Date(...args) {
+  "use no receiver";
+  $runtimeOnly();
+  if (!__mixed) $unsupported("the host API Date");
+  if (!(__open ? $is(this, "object") : this instanceof Date))
+    return localTextOfDate(now(), "toString") ?? ask("this method of a date", now(), "toString");
+  const [first] = args;
+  const x = !args.length
+    ? now()
+    : !$is(first, "host") && first instanceof Date && args.length === 1
+      ? first.$$time
+      : toPrimitive(first, $is(first, "host") || args.length > 1 ? "number" : "default");
+  this.$$time =
+    args.length > 1
+      ? timeOfFields("new", [+x, ...tail(args, 1).map(n => +n)])
+      : typeof x === "string"
+        ? parseDate(x)
+        : clipTime(+x);
+}
+const timeOf = date => date?.$$time ?? throwTypeError("Type error");
+function dateAsJSON(o) {
+  "use visible";
+  const time = toPrimitiveOrSymbol(o, "number");
+  return typeof time === "number" && time - time !== 0 ? null : o.toISOString();
+}
+const hidden = value => ({ value, writable: true, configurable: true });
+for (const name of Object.getOwnPropertyNames(globalThis.Date.prototype).filter(name => name !== "constructor")) {
+  const kind = /^(getTime|valueOf)$/.test(name) ? "time" : /^(toJSON|toLocale|get|set|to)/.exec(name)[0];
+  const field = DATE_FIELDS.indexOf(name.replace(/^[gs]et(UTC)?/, ""));
+  const [isField, isLocal, isPlainText] = [field >= 0, !name.includes("UTC"), /^to(ISO|UTC|GMT)/.test(name)];
+  const isLocalText = /^to(Date|Time|)String$/.test(name);
+  const { [name]: method } = {
+    [name](...args) {
+      if ($is(this, "host")) return forward(method, this, ...args);
+      if (kind === "toJSON") return dateAsJSON(toObject(this));
+      const time = timeOf(this);
+      if (kind === "time") return time;
+      if (name === "toTemporalInstant" || (kind === "toLocale" && args.length)) return showTo(method, this, ...args);
+      if (isPlainText) return textOfDate(time, name === "toISOString");
+      if (isLocalText)
+        return time === time
+          ? (localTextOfDate(time, name) ?? ask("this method of a date", time, name))
+          : "Invalid Date";
+      if (name === "setTime") return (this.$$time = clipTime(+args[0]));
+      if (name === "getTimezoneOffset")
+        return orAsk(0 - Math.trunc(zoneOffset(time) / 60000), "this method of a date", time, name);
+      if (name === "getYear")
+        return orAsk(dateField(time + zoneOffset(time), 0) - 1900, "this method of a date", time, name);
+      if (isField) {
+        const shifted = isLocal ? time + zoneOffset(time) : time;
+        if (kind === "get")
+          return time === time ? orAsk(dateField(shifted, field), "this method of a date", time, name) : NaN;
+        const given = args.slice(0, (field < 3 ? 3 : 7) - field).map(n => +n);
+        if (time !== time && field) return NaN;
+        const fields = [0, 1, 2, 3, 4, 5, 6].map(n =>
+          n >= field && n - field < given.length
+            ? +given[n - field]
+            : n === field
+              ? NaN
+              : dateField(time === time ? shifted : 0, n),
+        );
+        return (this.$$time = orAsk(timeFrom(fields, isLocal), "this method of a date", time, name, ...given));
+      }
+      if (kind === "set") return (this.$$time = +ask("this method of a date", time, name, ...args.map(n => +n)));
+      return kind === "get" ? +ask("this method of a date", time, name) : ask("this method of a date", time, name);
+    },
+  };
+  Object.defineProperty(Date.prototype, name, hidden(method));
+}
+Date.prototype.toGMTString = Date.prototype.toUTCString;
+function ordinaryPrimitive(o, first, second) {
+  const value = callForPrimitive(o, first);
+  if (!$is(value, "object")) return value;
+  const other = callForPrimitive(o, second);
+  return $is(other, "object") ? throwTypeError("No default value") : other;
+}
+Object.defineProperty(
+  Date.prototype,
+  Symbol.toPrimitive,
+  hidden(
+    {
+      convert(hint) {
+        if (!$is(this, "object"))
+          return throwTypeError("Date.prototype[Symbol.toPrimitive] expected |this| to be an object.");
+        if (hint === "number") return ordinaryPrimitive(this, "valueOf", "toString");
+        if (hint === "string" || hint === "default") return ordinaryPrimitive(this, "toString", "valueOf");
+        return throwTypeError(
+          typeof hint === "string"
+            ? "Expected primitive hint to match one of 'default', 'number', 'string'."
+            : "Primitive hint is not a string.",
+        );
+      },
+    }.convert,
+  ),
+);
+globalThis.Date = Object.defineProperties(Date, {
+  length: { value: 7 },
+  now: hidden(now),
+  parse: hidden(text => parseDate(`${text}`)),
+  UTC: hidden((...args) =>
+    timeOfFields(
+      "UTC",
+      args.map(n => +n),
+    ),
+  ),
+});
+
+async function collectAsync(C, items, f, self) {
+  if (f !== undefined) $callable(f, "Array.fromAsync requires that the second argument, when provided, be a function");
+  const iterates = (items[Symbol.asyncIterator] ?? items[Symbol.iterator]) != null;
+  const length = iterates ? 0 : arrayLength(lengthOfAny(items));
+  const other = __open && C !== Array && $c_dyn_is_constructor(C) && (iterates ? new C() : new C(length));
+  const out = [];
+  if (iterates) for await (const item of items) $push(out, f ? await $call(f, self, item, out.length) : item);
+  else
+    for (let i = 0; i < length; i++) {
+      const item = await items[i];
+      $push(out, f ? await $call(f, self, item, i) : item);
+    }
+  if (!other) return out;
+  for (let i = 0; i < out.length; i++) $define(other, i, $at(out, i));
+  return ((other.length = out.length), other);
+}
+// During the build, the real one would make a promise that is not the prelude's.
+Array.fromAsync = {
+  fromAsync(items, f = undefined, self) {
+    $runtimeOnly();
+    if (!__open && typeof this === "function" && this !== Array) $unsupported("extending Array");
+    return collectAsync(this, items, f, self);
+  },
+}.fromAsync;
+
+// The arguments that a built-in of the prelude looks into.
+for (const [holder, names] of [
+  [
+    Object,
+    "keys values entries assign freeze seal preventExtensions create defineProperty defineProperties setPrototypeOf isFrozen isSealed isExtensible",
+  ],
+  [Object, "getOwnPropertyDescriptor getOwnPropertyDescriptors getOwnPropertyNames getOwnPropertySymbols"],
+  [Reflect, "defineProperty getOwnPropertyDescriptor ownKeys setPrototypeOf preventExtensions"],
+  [String.prototype, "match matchAll replace replaceAll search split includes startsWith endsWith"],
+  [
+    globalThis,
+    "RegExp DataView Int8Array Uint8Array Uint8ClampedArray Int16Array Uint16Array Int32Array Uint32Array Float32Array Float64Array",
+  ],
+  [ArrayBuffer, "isView"],
+  [Error, "captureStackTrace"],
+  [{ isMap, isSet, isTypedArray }, "isMap isSet isTypedArray"],
+])
+  for (const name of names.split(" ")) __inspects(holder[name], 0);
+
+const opaques = new Map();
+/**
+ * Called by the compiler: what a computed key finds in place of a member of a built-in prototype.
+ * A few classes stand for all of them, so that a table which may be asked for "constructor" gains two types rather than twelve.
+ */
+function opaque(original, key, holder) {
+  if (opaques.has(original)) return opaques.get(original);
+  const member =
+    key === "__proto__" || key === "prototype"
+      ? original === Object.prototype
+        ? Object.defineProperty({ $$inherited: "Object.prototype" }, "__proto__", { value: null })
+        : { $$inherited: "a built-in prototype" }
+      : Object.assign(
+          Object.create(Function.prototype, { name: { value: original.name }, length: { value: original.length } }),
+          {
+            $$inherited: holder === Object.prototype ? "a method of Object.prototype" : "a built-in method",
+            $$source: `function ${original.name}() { [native code] }`,
+          },
+        );
+  __alias(member, original);
+  opaques.set(original, member);
+  return member;
+}
+const callInherited = function callee(x) {
+  "use rare";
+  // prettier-ignore
+  switch (callee.name) {
+    case "Object": return Object(x);
+    case "valueOf": return toObject(this);
+    case "toString": return taggedText(this);
+    case "toLocaleString": return `${toObject(this)}`;
+    case "hasOwnProperty": return hasOwn(this, x);
+    case "propertyIsEnumerable": return Object.prototype.propertyIsEnumerable.call(this, x);
+    case "isPrototypeOf": return Object.prototype.isPrototypeOf.call(this, x);
+  }
+  if (this == null || callee.name.startsWith("__define")) throwTypeError("invalid getter usage");
+};
+const constructInherited = function callee(x) {
+  return callee.name === "Object" ? Object(x) : throwNoConstructor();
+};

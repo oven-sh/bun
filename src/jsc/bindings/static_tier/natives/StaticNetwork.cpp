@@ -1,0 +1,536 @@
+// For runtime/system/sockets.js and its users. The contexts and the verification of TLS are those of uSockets.
+#include "Natives.h"
+
+#ifdef HAS_STATIC_TIER
+
+#include "libusockets.h"
+#include "bun-usockets/src/crypto/root_certs_header.h"
+#include "bun-usockets/src/internal/networking/bsd.h"
+#include "ncrypto.h"
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <openssl/pool.h>
+#include <wtf/SIMDUTF.h>
+
+extern "C" bool Bun__X509__checkServerIdentity(const X509*, const char*, size_t);
+extern "C" const char* us_get_default_ciphers();
+
+namespace Bun::StaticTier::Natives::Network {
+
+struct CASources {
+    bool bundled, system;
+};
+extern "C" CASources Bun__defaultCASources();
+
+static Buffer copyOf(const void* data, size_t size) { return Buffer(std::span(static_cast<const uint8_t*>(data), size)); }
+static Value textOrNothing(const char* text) { return text ? Value(decode(text)) : Value(); }
+
+// Addresses
+
+using Addresses = us_unique_ptr<addrinfo, freeaddrinfo>;
+static int resolve(const std::string& host, int family, int flags, Addresses& out)
+{
+    addrinfo hints {}, *found = nullptr;
+    hints.ai_flags = flags, hints.ai_family = family, hints.ai_socktype = SOCK_STREAM;
+    int error = host.contains('\0') ? EAI_NONAME : getaddrinfo(host.c_str(), nullptr, &hints, &found);
+    out.reset(found);
+    return error;
+}
+static String textOfAddress(const void* address)
+{
+    char text[INET6_ADDRSTRLEN] = "";
+    auto* v4 = static_cast<const sockaddr_in*>(address);
+    const void* bytes = v4->sin_family == AF_INET ? static_cast<const void*>(&v4->sin_addr) : &static_cast<const sockaddr_in6*>(address)->sin6_addr;
+    inet_ntop(v4->sin_family, bytes, text, sizeof text);
+    return decode(text);
+}
+// For a thread. A list, or an error of getaddrinfo.
+static Value lookUpHost(std::string host, int family, int flags)
+{
+    Addresses found;
+    if (int error = resolve(host, family ? (family == 4 ? AF_INET : AF_INET6) : AF_UNSPEC, flags, found))
+        return error;
+    List out;
+    for (auto* each = found.get(); each; each = each->ai_next)
+        out.push_back(textOfAddress(each->ai_addr));
+    return out;
+}
+static Value addressBytes(std::string text)
+{
+    uint8_t bytes[16];
+    bool isLong = text.contains(':');
+    return !text.contains('\0') && inet_pton(isLong ? AF_INET6 : AF_INET, text.c_str(), bytes) == 1 ? Value(copyOf(bytes, isLong ? 16 : 4)) : Value();
+}
+static Value addressText(Bytes bytes)
+{
+    char text[INET6_ADDRSTRLEN];
+    return bytes.size() == 4 || bytes.size() == 16 ? textOrNothing(inet_ntop(bytes.size() == 4 ? AF_INET : AF_INET6, bytes.data(), text, sizeof text)) : Value();
+}
+
+// Sockets. A negative port means that the address is a path.
+
+static bool parseAddress(const std::string& text, int port, sockaddr_storage& out)
+{
+    Addresses found;
+    if (resolve(text, AF_UNSPEC, AI_NUMERICHOST, found))
+        return false;
+    memcpy(&out, found->ai_addr, found->ai_addrlen);
+    reinterpret_cast<sockaddr_in&>(out).sin_port = htons(port);
+    return true;
+}
+static int socketConnect(std::string address, int port, std::string localAddress, int localPort)
+{
+    sockaddr_storage remote {}, local {};
+    if (port >= 0 && (!parseAddress(address, port, remote) || (!localAddress.empty() && !parseAddress(localAddress, localPort, local))))
+        return -EINVAL;
+    int isConnected;
+    auto fd = port < 0 ? bsd_create_connect_socket_unix(address.c_str(), address.size(), &isConnected) : bsd_create_connect_socket(&remote, local.ss_family ? &local : nullptr);
+    if (!fd)
+        return -(errno ?: ECONNREFUSED);
+    if (port >= 0)
+        bsd_socket_nodelay(fd.get(), 1);
+    return fd.release();
+}
+// An error of getaddrinfo is in a list.
+static Value socketListen(std::string address, int port, int options)
+{
+    int error = 0, nameError = 0;
+    auto fd = port < 0 ? bsd_create_listen_socket_unix(address.c_str(), address.size(), &error) : bsd_create_listen_socket(address.c_str(), port, options, &error, &nameError);
+    if (fd)
+        return fd.release();
+    return nameError ? Value(List { nameError }) : Value(-(error ?: errno ?
+                                                                          : EINVAL));
+}
+static int socketAdopt(int fd, bool listens)
+{
+    int flags = fcntl(fd, F_GETFL);
+    return flags < 0 || (listens && listen(fd, 512)) || fcntl(fd, F_SETFL, flags | O_NONBLOCK) ? -errno : fd;
+}
+static int socketAccept(int listener)
+{
+    int fd = checked([&] { return accept4(listener, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK); });
+    if (fd >= 0)
+        bsd_socket_nodelay(fd, 1);
+    return fd;
+}
+static bool socketHasInput(int fd)
+{
+    char byte;
+    return fd >= 0 && checked([&] { return recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT); }) != -EAGAIN;
+}
+static void socketUnlink(std::string path) { unlink(path.c_str()); }
+static int socketShutDown(int fd) { return shutdown(fd, SHUT_WR) ? -errno : 0; }
+// Sets it, unless the value is negative.
+static int socketOption(int fd, int level, int name, int value)
+{
+    socklen_t size = sizeof value;
+    return (value < 0 ? getsockopt(fd, level, name, &value, &size) : setsockopt(fd, level, name, &value, size)) ? -errno : value;
+}
+static bool socketKeepAlive(int fd, bool isOn, unsigned seconds) { return !bsd_socket_keepalive(fd, isOn, seconds); }
+static void socketResetOnClose(int fd)
+{
+    linger none { 1, 0 };
+    setsockopt(fd, SOL_SOCKET, SO_LINGER, &none, sizeof none);
+}
+static Value socketName(int fd, bool ofPeer)
+{
+    sockaddr_storage name {};
+    socklen_t size = sizeof name;
+    if ((ofPeer ? getpeername : getsockname)(fd, reinterpret_cast<sockaddr*>(&name), &size) || (name.ss_family != AF_INET && name.ss_family != AF_INET6))
+        return {};
+    return List { textOfAddress(&name), decode(name.ss_family == AF_INET ? "IPv4" : "IPv6"), ntohs(reinterpret_cast<sockaddr_in&>(name).sin_port) };
+}
+
+#include "StaticCertificates.h"
+
+// TLS clients, which read from and write to memory
+
+struct Context {
+    us_ssl_ctx_ptr context;
+};
+struct Client {
+    std::string name;
+    // Each is whether it is a session and not a line of the key log, then its bytes.
+    List events;
+    bool hasEvents;
+    bssl::UniquePtr<SSL> ssl;
+    Buffer input {};
+};
+static int clientIndex()
+{
+    static int index = SSL_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr);
+    return index;
+}
+static Client& clientOf(const SSL* ssl) { return *static_cast<Client*>(SSL_get_ex_data(ssl, clientIndex())); }
+static SSL* sslOf(uint64_t id)
+{
+    auto* client = Handles<Client>::get(id);
+    ERR_clear_error();
+    return client ? client->ssl.get() : nullptr;
+}
+
+// Takes what "TEXTS" and "NUMBERS" of contexts.js list. Each item of a list ends in a NUL. Returns 0 on a failure.
+static uint64_t tlsContext(Arguments given)
+{
+    constexpr size_t count = 12;
+    int32_t numbers[9];
+    if (given.size() != count + 1 || given[count].bytes.size() != sizeof numbers)
+        return 0;
+    memcpy(numbers, given[count].bytes.data(), sizeof numbers);
+    std::string texts[count];
+    std::vector<const char*> lists[4];
+    auto text = [&](int n) { return given[n].text.isNull() ? nullptr : (texts[n] = given[n].utf8()).c_str(); };
+    auto list = [&](int n, size_t& length) -> const char* const* {
+        if (!text(n))
+            return nullptr;
+        for (size_t at = 0; at < texts[n].size(); at += strlen(lists[n].back()) + 1)
+            lists[n].push_back(&texts[n][at]);
+        length = lists[n].size();
+        // An empty list of authorities is not the default one.
+        lists[n].push_back(nullptr);
+        return lists[n].data();
+    };
+    us_bun_socket_context_options_t options {};
+    options.ca = list(0, options.ca_count), options.key = list(1, options.key_count), options.cert = list(2, options.cert_count), options.crl = list(3, options.crl_count);
+    options.passphrase = text(4), options.ssl_ciphers = text(5), options.sigalgs = text(6), options.ecdh_curve = text(7);
+    options.key_file_name = text(8), options.cert_file_name = text(9), options.ca_file_name = text(10), options.dh_params_file_name = text(11);
+    options.secure_options = numbers[0], options.ssl_min_version = numbers[1], options.ssl_max_version = numbers[2], options.session_timeout = numbers[3];
+    options.client_renegotiation_limit = numbers[4], options.client_renegotiation_window = numbers[5];
+    options.allow_partial_trust_chain = numbers[6], options.ssl_prefer_low_memory_usage = numbers[7], options.ca_is_default = numbers[8];
+    options.request_cert = 1;
+    create_bun_socket_error_t error {};
+    us_ssl_ctx_ptr context { us_ssl_ctx_from_options(options, &error) };
+    ERR_clear_error();
+    for (int secret : { 1, 4 })
+        OPENSSL_cleanse(texts[secret].data(), texts[secret].size());
+    if (!context)
+        return 0;
+    SSL_CTX_sess_set_new_cb(context.get(), [](SSL* ssl, SSL_SESSION* session) {
+        clientOf(ssl).events.push_back(List { true, encoded(i2d_SSL_SESSION, session) });
+        return 0;
+    });
+    SSL_CTX_set_keylog_callback(context.get(), [](const SSL* ssl, const char* line) {
+        if (clientOf(ssl).hasEvents)
+            clientOf(ssl).events.push_back(List { false, decode(line) });
+    });
+    return Handles<Context>::add(std::unique_ptr<Context>(new Context { std::move(context) }));
+}
+static bool tlsAddAuthority(uint64_t id, std::string pem)
+{
+    ncrypto::ClearErrorOnReturn clears;
+    auto* found = Handles<Context>::get(id);
+    return found && us_ssl_ctx_add_ca_cert(found->context.get(), pem.c_str());
+}
+static void tlsShareAuthorities(uint64_t from, uint64_t to)
+{
+    auto *source = Handles<Context>::get(from), *target = Handles<Context>::get(to);
+    RELEASE_ASSERT(source && target);
+    SSL_CTX_set_cert_store(target->context.get(), bssl::UpRef(SSL_CTX_get_cert_store(source->context.get())).release());
+}
+static void tlsFreeContext(uint64_t id) { Handles<Context>::remove(id); }
+static String tlsDefaultCiphers() { return decode(us_get_default_ciphers()); }
+
+static bool hasName(SSL* ssl, const std::string& name)
+{
+    auto* chain = SSL_get_peer_cert_chain(ssl);
+    return sk_X509_num(chain) && Bun__X509__checkServerIdentity(sk_X509_value(chain, 0), name.c_str(), name.size());
+}
+// With "rejects", a bad chain ends the handshake before the client says who it is, and so does a server that is not "name".
+static uint64_t tlsOpen(uint64_t context, std::string serverName, std::string protocols, Bytes session, bool rejects, std::string name, bool isForNode)
+{
+    ncrypto::ClearErrorOnReturn clears;
+    auto* found = Handles<Context>::get(context);
+    if (!found)
+        return 0;
+    SSL* ssl = us_ssl_new(found->context.get(), true);
+    std::unique_ptr<Client> client(new Client { name, {}, isForNode, bssl::UniquePtr<SSL>(ssl) });
+    RELEASE_ASSERT(SSL_set_ex_data(ssl, clientIndex(), client.get()));
+    SSL_set_bio(ssl, BIO_new(BIO_s_mem()), BIO_new(BIO_s_mem()));
+    if (!serverName.empty())
+        SSL_set_tlsext_host_name(ssl, serverName.c_str());
+    if (!protocols.empty())
+        SSL_set_alpn_protos(ssl, reinterpret_cast<const uint8_t*>(protocols.data()), protocols.size());
+    if (!isForNode)
+        SSL_enable_signed_cert_timestamps(ssl), SSL_enable_ocsp_stapling(ssl);
+    if (const uint8_t* at = session.data(); bssl::UniquePtr<SSL_SESSION> parsed { session.empty() ? nullptr : d2i_SSL_SESSION(nullptr, &at, session.size()) })
+        SSL_set_session(ssl, parsed.get());
+    if (rejects)
+        us_ssl_set_inline_reject(ssl);
+    if (rejects && !name.empty())
+        us_ssl_set_identity_check(ssl, [](void*, SSL* ssl) -> int { return hasName(ssl, clientOf(ssl).name); }, client.get());
+    return Handles<Client>::add(std::move(client));
+}
+static void tlsFree(uint64_t id) { Handles<Client>::remove(id); }
+static void tlsFeed(uint64_t id, Bytes bytes)
+{
+    SSL* ssl = sslOf(id);
+    if (!ssl || bytes.empty())
+        return;
+    // A BIO that can be written to moves all of the rest after each read.
+    auto& input = Handles<Client>::get(id)->input;
+    input.removeAt(0, input.size() - BIO_pending(SSL_get_rbio(ssl)));
+    input.append(bytes);
+    BIO* reader = BIO_new_mem_buf(input.span().data(), input.size());
+    RELEASE_ASSERT(reader);
+    BIO_set_mem_eof_return(reader, -1);
+    SSL_set0_rbio(ssl, reader);
+}
+// Writes it to the descriptor, unless that is negative. Returns the bytes that are left, or else as "write" does.
+static Value tlsOutput(uint64_t id, int fd)
+{
+    const uint8_t* data;
+    size_t size;
+    SSL* ssl = sslOf(id);
+    if (!ssl || !BIO_mem_contents(SSL_get_wbio(ssl), &data, &size) || !size)
+        return {};
+    int64_t sent = fd < 0 ? 0 : checked([&] { return write(fd, data, size); });
+    if (sent == -EAGAIN)
+        sent = 0;
+    Value out = sent < 0 || static_cast<size_t>(sent) == size ? Value(sent) : Value(copyOf(data + sent, size - sent));
+    SSL_set0_wbio(ssl, BIO_new(BIO_s_mem()));
+    return out;
+}
+static String failureReason()
+{
+    char reason[256] = "";
+    us_ssl_take_error_reason(reason, sizeof reason);
+    return decode(reason);
+}
+// Undefined while it goes on. Then whether it was completed, and the code and the reason of what is wrong.
+static Value tlsHandshake(uint64_t id)
+{
+    auto outcome = [](bool isComplete, us_bun_verify_error_t error) { return List { isComplete, textOrNothing(error.code), textOrNothing(error.reason) }; };
+    SSL* ssl = sslOf(id);
+    int error = ssl ? SSL_get_error(ssl, SSL_do_handshake(ssl)) : SSL_ERROR_ZERO_RETURN;
+    if (ssl && us_ssl_inline_reject_tripped(ssl))
+        return BIO_reset(SSL_get_wbio(ssl)), ERR_clear_error(), outcome(false, us_ssl_socket_verify_error_from_ssl(ssl));
+    if (error == SSL_ERROR_WANT_READ)
+        return {};
+    if (error == SSL_ERROR_ZERO_RETURN)
+        return outcome(false, us_ssl_peer_disconnected_error());
+    return error ? List { false, decode("EPROTO"), failureReason() } : outcome(true, us_ssl_socket_verify_error_from_ssl(ssl));
+}
+static bool tlsHasName(uint64_t id, std::string name) { return sslOf(id) && hasName(sslOf(id), name); }
+// The bytes, then true at their end or the reason of a failure.
+static Value tlsRead(uint64_t id)
+{
+    Buffer out;
+    Value end;
+    for (SSL* ssl = sslOf(id); ssl;) {
+        auto chunk = roomForInput().first(16384);
+        int count = SSL_read(ssl, chunk.data(), chunk.size()), error = SSL_get_error(ssl, count);
+        if (count > 0 && out.isEmpty())
+            out.reserveCapacity(count + BIO_pending(SSL_get_rbio(ssl)));
+        if (count > 0)
+            out.append(std::span<const uint8_t>(chunk.first(count)));
+        else if (error != SSL_ERROR_WANT_RENEGOTIATE || !us_ssl_renegotiate(ssl)) {
+            if (error != SSL_ERROR_WANT_READ)
+                end = error == SSL_ERROR_ZERO_RETURN ? Value(true) : Value(failureReason());
+            break;
+        }
+    }
+    List result(2);
+    result[0] = std::move(out), result[1] = std::move(end);
+    return result;
+}
+static Value tlsEvents(uint64_t id)
+{
+    auto* client = Handles<Client>::get(id);
+    return client && !client->events.empty() ? Value(std::exchange(client->events, {})) : Value();
+}
+// Takes up to 80 KB. Returns 0 if a handshake has to go on first, or an errno.
+static int tlsWrite(uint64_t id, Bytes bytes, size_t from)
+{
+    ncrypto::ClearErrorOnReturn clears;
+    SSL* ssl = sslOf(id);
+    if (!ssl || from >= bytes.size())
+        return -EINVAL;
+    size_t size = std::min<size_t>(bytes.size() - from, 81920);
+    // It would otherwise be copied to a larger block for most records.
+    if (BUF_MEM* output; BIO_get_mem_ptr(SSL_get_wbio(ssl), &output))
+        BUF_MEM_reserve(output, output->length + size + size / 256);
+    int count = SSL_write(ssl, &bytes[from], size);
+    return count > 0 || SSL_get_error(ssl, count) == SSL_ERROR_WANT_READ ? std::max(count, 0) : -EPIPE;
+}
+static void tlsShutDown(uint64_t id)
+{
+    ncrypto::ClearErrorOnReturn clears;
+    if (SSL* ssl = sslOf(id); ssl && !(SSL_get_shutdown(ssl) & SSL_SENT_SHUTDOWN))
+        SSL_shutdown(ssl);
+}
+// The server's certificate, and with "isWhole" each issuer that it has sent or the store has.
+static List tlsChain(uint64_t id, bool isWhole)
+{
+    ncrypto::ClearErrorOnReturn clears;
+    SSL* ssl = sslOf(id);
+    auto* sent = ssl ? SSL_get_peer_cert_chain(ssl) : nullptr;
+    if (!sk_X509_num(sent))
+        return {};
+    std::vector<X509*> rest;
+    for (size_t n = 1; n < sk_X509_num(sent); n++)
+        rest.push_back(sk_X509_value(sent, n));
+    X509* last = sk_X509_value(sent, 0);
+    List out { encoded(i2d_X509, last) };
+    if (!isWhole)
+        return out;
+    for (decltype(rest)::iterator at; (at = std::ranges::find_if(rest, [&](X509* x) { return !X509_check_issued(x, last); })) != rest.end(); rest.erase(at))
+        out.push_back(encoded(i2d_X509, last = *at));
+    bssl::UniquePtr<X509_STORE_CTX> lookup(X509_STORE_CTX_new());
+    bssl::UniquePtr<X509> found;
+    if (!lookup || !X509_STORE_CTX_init(lookup.get(), SSL_CTX_get_cert_store(SSL_get_SSL_CTX(ssl)), nullptr, nullptr))
+        return out;
+    X509* issuer;
+    for (int n = 0; n < 16 && X509_check_issued(last, last) && X509_STORE_CTX_get1_issuer(&issuer, lookup.get(), last) > 0; n++)
+        found.reset(last = issuer), out.push_back(encoded(i2d_X509, last));
+    return out;
+}
+static Value tlsAsk(uint64_t id, std::string what, int number, std::string label, Argument extra)
+{
+    ncrypto::ClearErrorOnReturn clears;
+    SSL* ssl = sslOf(id);
+    const uint8_t* data;
+    if (!ssl)
+        return {};
+    if (what == "protocol") {
+        unsigned size;
+        SSL_get0_alpn_selected(ssl, &data, &size);
+        return decode({ reinterpret_cast<const char*>(data), size });
+    }
+    if (what == "version")
+        return decode(SSL_get_version(ssl));
+    if (what == "reused")
+        return !!SSL_session_reused(ssl);
+    if (what == "group")
+        return textOrNothing(SSL_get_group_name(SSL_get_group_id(ssl)));
+    if (auto* cipher = SSL_get_current_cipher(ssl); cipher && what == "cipher")
+        return List { decode(SSL_CIPHER_get_name(cipher)), decode(SSL_CIPHER_standard_name(cipher)), SSL_CIPHER_get_min_version(cipher) };
+    if (auto* session = SSL_get_session(ssl); session && what == "session")
+        return encoded(i2d_SSL_SESSION, session);
+    if (what == "ticket") {
+        size_t size = 0;
+        bssl::UniquePtr<SSL_SESSION> session(d2i_SSL_SESSION(nullptr, &(data = extra.bytes.data()), extra.bytes.size()));
+        if (session)
+            SSL_SESSION_get0_ticket(session.get(), &data, &size);
+        return size ? Value(copyOf(data, size)) : Value();
+    }
+    if (what == "certificate" && SSL_get_certificate(ssl))
+        return encoded(i2d_X509, SSL_get_certificate(ssl));
+    if (uint8_t message[EVP_MAX_MD_SIZE]; what == "finished") {
+        size_t size = (number ? SSL_get_peer_finished : SSL_get_finished)(ssl, message, sizeof message);
+        return size ? Value(copyOf(message, std::min(size, sizeof message))) : Value();
+    }
+    if (what == "material" && number > 0 && number <= 1 << 24) {
+        Buffer out(static_cast<size_t>(number));
+        if (SSL_export_keying_material(ssl, out.mutableSpan().data(), out.size(), label.data(), label.size(), extra.bytes.data(), extra.bytes.size(), !!extra.bytes.data()))
+            return out;
+    }
+    if (what == "fragment")
+        return !!SSL_set_max_send_fragment(ssl, number);
+    if (what == "no renegotiation")
+        SSL_set_renegotiate_mode(ssl, ssl_renegotiate_never);
+    return {};
+}
+
+// The parser of responses in static_http_parser.rs
+
+extern "C" void* Bun__StaticHTTP__new(uint32_t lenientFlags, uint32_t maxHeaderSize, bool isOfServer);
+extern "C" void Bun__StaticHTTP__free(void*);
+extern "C" void Bun__StaticHTTP__step(void*, uint32_t operation, const uint8_t*, size_t, uint32_t maxFields, List*, void (*add)(List*, const Latin1Character*, size_t));
+struct Parser {
+    us_unique_ptr<void, Bun__StaticHTTP__free> state;
+};
+static uint64_t responseParser(uint32_t lenientFlags, uint32_t maxHeaderSize, bool isOfServer)
+{
+    return Handles<Parser>::add(std::unique_ptr<Parser>(new Parser { decltype(Parser::state)(Bun__StaticHTTP__new(lenientFlags, maxHeaderSize, isOfServer)) }));
+}
+static void responseParserFree(uint64_t id) { Handles<Parser>::remove(id); }
+static void addFact(List* out, const Latin1Character* text, size_t n) { out->push_back(text ? Value(n ? String(std::span(text, n)) : String()) : Value(n)); }
+static List responseParserStep(uint64_t id, uint32_t operation, Bytes input, uint32_t maxFields)
+{
+    List out;
+    static constexpr uint8_t nothing = 0;
+    if (auto* parser = Handles<Parser>::get(id))
+        Bun__StaticHTTP__step(parser->state.get(), operation, input.empty() ? &nothing : input.data(), input.size(), maxFields, &out, addFact);
+    return out;
+}
+
+extern "C" void* Bun__StaticHTTP__newForServer(uint32_t defaultHeaderSize);
+extern "C" void Bun__StaticHTTP__freeForServer(void*);
+extern "C" void Bun__StaticHTTP__readForServer(void*, const uint8_t*, size_t, size_t start, uint32_t maxHeaderSize, uint32_t maxFields, uint32_t leniency, List*, decltype(addFact));
+struct RequestParser {
+    us_unique_ptr<void, Bun__StaticHTTP__freeForServer> state;
+};
+static uint64_t requestParser(uint32_t defaultHeaderSize)
+{
+    return Handles<RequestParser>::add(std::unique_ptr<RequestParser>(new RequestParser { decltype(RequestParser::state)(Bun__StaticHTTP__newForServer(defaultHeaderSize)) }));
+}
+static void requestParserFree(uint64_t id) { Handles<RequestParser>::remove(id); }
+static Value requestParserRead(uint64_t id, Bytes input, uint32_t start, uint32_t maxHeaderSize, uint32_t maxFields, uint32_t leniency)
+{
+    auto* parser = Handles<RequestParser>::get(id);
+    if (!parser || start >= input.size())
+        return {};
+    List out;
+    Bun__StaticHTTP__readForServer(parser->state.get(), input.data(), input.size(), start, maxHeaderSize, maxFields, leniency, &out, addFact);
+    return out;
+}
+
+std::span<const Native> all()
+{
+    static constexpr Native natives[] = {
+        STATIC_NATIVE(lookUpHost),
+        STATIC_NATIVE(addressBytes),
+        STATIC_NATIVE(addressText),
+        STATIC_NATIVE(socketConnect),
+        STATIC_NATIVE(socketListen),
+        STATIC_NATIVE(socketAdopt),
+        STATIC_NATIVE(socketAccept),
+        STATIC_NATIVE(socketUnlink),
+        STATIC_NATIVE(socketShutDown),
+        STATIC_NATIVE(socketOption),
+        STATIC_NATIVE(socketKeepAlive),
+        STATIC_NATIVE(socketResetOnClose),
+        STATIC_NATIVE(socketName),
+        STATIC_NATIVE(socketHasInput),
+        STATIC_NATIVE(responseParser),
+        STATIC_NATIVE(responseParserFree),
+        STATIC_NATIVE(responseParserStep),
+        STATIC_NATIVE(requestParser),
+        STATIC_NATIVE(requestParserFree),
+        STATIC_NATIVE(requestParserRead),
+        STATIC_NATIVE(tlsContext),
+        STATIC_NATIVE(tlsAddAuthority),
+        STATIC_NATIVE(tlsFreeContext),
+        STATIC_NATIVE(tlsDefaultCiphers),
+        STATIC_NATIVE(tlsOpen),
+        STATIC_NATIVE(tlsFree),
+        STATIC_NATIVE(tlsFeed),
+        STATIC_NATIVE(tlsOutput),
+        STATIC_NATIVE(tlsHandshake),
+        STATIC_NATIVE(tlsHasName),
+        STATIC_NATIVE(tlsRead),
+        STATIC_NATIVE(tlsEvents),
+        STATIC_NATIVE(tlsWrite),
+        STATIC_NATIVE(tlsShutDown),
+        STATIC_NATIVE(tlsChain),
+        STATIC_NATIVE(tlsAsk),
+        STATIC_NATIVE(knownAuthorities),
+        STATIC_NATIVE(tlsShareAuthorities),
+        STATIC_NATIVE(authoritySources),
+        STATIC_NATIVE(parseAuthorities),
+        STATIC_NATIVE(certificateAsk),
+        STATIC_NATIVE(publicKeyParts),
+        STATIC_NATIVE(keyParse),
+        STATIC_NATIVE(keyGenerate),
+        STATIC_NATIVE(keySign),
+        STATIC_NATIVE(keyVerify),
+        STATIC_NATIVE(keyScrypt),
+        STATIC_NATIVE(publicKeyOfParts),
+    };
+    return natives;
+}
+
+} // namespace Bun::StaticTier::Natives::Network
+
+#endif

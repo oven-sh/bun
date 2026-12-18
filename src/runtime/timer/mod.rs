@@ -462,6 +462,7 @@ impl All {
             return true;
         }
 
+        Bun__StaticTier__expectTimeouts(vm.unhandled_error_counter.get() != 0);
         let maybe_now: &mut Option<Timespec> = now_out;
 
         let wtf_next = self.drain_due_wtf_timers(maybe_now, vm);
@@ -509,8 +510,27 @@ impl All {
         })
     }
 
+    /// A static program has a heap of its own. Fires those in it that come before the first of this one.
+    fn fire_static_timeouts(&self, drain: &mut Drain) {
+        while let Some(due) = Bun__StaticTier__firstTimeout() {
+            let started = *drain.started.get_or_insert_with(|| {
+                drain.now = Timespec::now(TimespecMockMode::ForceRealTime);
+                drain.now
+            });
+            let early = i64::from(drain.is_idle && self.is_due_when_idle());
+            // SAFETY: peek returns a live heap node
+            let first = self.timers.peek().map(|it| unsafe { (*it).next.get() });
+            if due.get() > started.add_ms(early).ns() || first.is_some_and(|it| due.get() > it.ns())
+            {
+                return;
+            }
+            Bun__StaticTier__fireTimeout();
+        }
+    }
+
     /// Pop the next due timer.
     fn next(&self, drain: &mut Drain) -> Option<*mut EventLoopTimer> {
+        self.fire_static_timeouts(drain);
         // SAFETY: peek returns a live heap node
         let first = unsafe { &*self.timers.peek()? };
         let started = *drain.started.get_or_insert_with(|| {
@@ -684,4 +704,18 @@ fn fold_timer(
         Ok(()) => Ok(()),
         Err(err) => report(vm, err),
     }
+}
+
+unsafe extern "C" {
+    safe fn Bun__StaticTier__expectTimeouts(has_failed: bool);
+    safe fn Bun__StaticTier__firstTimeout() -> Option<core::num::NonZeroU64>;
+    safe fn Bun__StaticTier__fireTimeout();
+    pub(crate) safe fn Bun__StaticTier__hasWorkLeft() -> bool;
+    pub(crate) safe fn Bun__StaticTier__hasPoll() -> bool;
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticTier__holdLoop(is_held: bool) {
+    let vm = VirtualMachine::get();
+    crate::jsc_hooks::timer_all().increment_timer_ref(if is_held { 1 } else { -1 }, vm.uws_loop());
 }

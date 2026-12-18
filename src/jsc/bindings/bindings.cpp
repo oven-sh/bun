@@ -83,6 +83,7 @@
 #include "JavaScriptCore/MarkedSpaceInlines.h"
 #include "JavaScriptCore/SubspaceInlines.h"
 #include "JavaScriptCore/ProxyObject.h"
+#include "BunStaticTierLikeness.h"
 #include "JavaScriptCore/Microtask.h"
 #include "JavaScriptCore/MicrotaskQueue.h"
 #include "JavaScriptCore/ArrayConstructor.h"
@@ -1244,6 +1245,11 @@ bool Bun__deepEquals(JSC::JSGlobalObject* globalObject, JSValue v1, JSValue v2, 
     if (v1.isPrimitive() || v2.isPrimitive())
         return false;
 
+    v1 = Bun::likenessOf(globalObject, v1);
+    RETURN_IF_EXCEPTION(scope, false);
+    v2 = Bun::likenessOf(globalObject, v2);
+    RETURN_IF_EXCEPTION(scope, false);
+
     RELEASE_ASSERT(v1.isCell());
     RELEASE_ASSERT(v2.isCell());
 
@@ -1314,6 +1320,10 @@ bool Bun__deepEquals(JSC::JSGlobalObject* globalObject, JSValue v1, JSValue v2, 
                         && protoCheck1->structureID() == protoCheck2->structureID() && !protoCheck1->structure()->hasPolyProto();
                     if (!inheritedFromSharedChain) {
                         JSValue constructor2 = protoCheck2->get(globalObject, constructorName);
+                        RETURN_IF_EXCEPTION(scope, false);
+                        constructor1 = Bun::likenessOf(globalObject, constructor1);
+                        RETURN_IF_EXCEPTION(scope, false);
+                        constructor2 = Bun::likenessOf(globalObject, constructor2);
                         RETURN_IF_EXCEPTION(scope, false);
                         bool sameConstructor = JSC::JSValue::strictEqual(globalObject, constructor1, constructor2);
                         RETURN_IF_EXCEPTION(scope, false);
@@ -3101,7 +3111,8 @@ void JSC__JSValue__jsonStringify(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObje
     ASSERT_NO_PENDING_EXCEPTION(arg1);
     auto& vm = JSC::getVM(arg1);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    JSC::JSValue value = JSC::JSValue::decode(JSValue0);
+    JSC::JSValue value = Bun::likenessOf(arg1, JSC::JSValue::decode(JSValue0));
+    RETURN_IF_EXCEPTION(scope, );
     WTF::String str = JSC::JSONStringify(arg1, value, (unsigned)arg2);
     RETURN_IF_EXCEPTION(scope, );
     *arg3 = Bun::toStringRef(str).leak();
@@ -3116,7 +3127,8 @@ void JSC__JSValue__jsonStringifyFast(JSC::EncodedJSValue JSValue0, JSC::JSGlobal
     ASSERT_NO_PENDING_EXCEPTION(arg1);
     auto& vm = JSC::getVM(arg1);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    JSC::JSValue value = JSC::JSValue::decode(JSValue0);
+    JSC::JSValue value = Bun::likenessOf(arg1, JSC::JSValue::decode(JSValue0));
+    RETURN_IF_EXCEPTION(scope, );
     // Passing jsUndefined() for space triggers JSC's FastStringifier optimization
     WTF::String str = JSC::JSONStringify(arg1, value, JSC::jsUndefined());
     RETURN_IF_EXCEPTION(scope, );
@@ -6927,9 +6939,9 @@ extern "C" int32_t Bun__JSArray__collectBufferSpans(
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     JSC::JSValue value = JSC::JSValue::decode(encodedValue);
-    if (!value.isCell() || !JSC::isJSArray(value.asCell()))
+    auto* array = dynamicDowncast<JSC::JSArray>(value);
+    if (!array)
         return 1;
-    JSC::JSArray* array = uncheckedDowncast<JSC::JSArray>(value.asCell());
 
     JSC::MarkedArgumentBuffer values;
     values.ensureCapacity(array->length());

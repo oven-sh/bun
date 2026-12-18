@@ -1,0 +1,90 @@
+// The arguments are a seed, the number of rounds, and how often each round starts the cases.
+let [state, sum, gate] = [0, 0, undefined];
+const below = n => ((state = (Math.imul(state, 1664525) + 1013904223) | 0) >>> 10) % n;
+const pause = () => new Promise(go => setTimeout(go, 2));
+const [lasting, watched, lost] = [{}, [], new Set()];
+function target(name) {
+  const made = { name };
+  return watched.push({ name, ref: new WeakRef(made) }), made;
+}
+
+// A graph, and a model of it that only has numbers. A node has two edges, which each kind keeps in its own way.
+class Pair { constructor() { this.a = this.b = null; } }
+const side = new WeakMap();
+const KINDS = [
+  [() => ({ a: null, b: null }), (o, n) => (n ? o.b : o.a), (o, n, v) => (n ? (o.b = v) : (o.a = v))],
+  [() => new Pair(), (o, n) => (n ? o.b : o.a), (o, n, v) => (n ? (o.b = v) : (o.a = v))],
+  [() => [], (o, n) => o[n], (o, n, v) => (o[n] = v)],
+  [() => new Array(40 + below(200)).fill(0), (o, n) => o[n ? o.length - 1 : o.length % 37], (o, n, v) => (o[n ? o.length - 1 : o.length % 37] = v)],
+  [() => new Map(), (o, n) => o.get(n), (o, n, v) => o.set(n, v)],
+  [() => new WeakMap(), (o, n) => o.get(n ? o : lasting), (o, n, v) => o.set(n ? o : lasting, v)],
+  [(key = {}) => (side.set(key, []), key), (o, n) => side.get(o)[n], (o, n, v) => (side.get(o)[n] = v)],
+  [(a, b) => (n, v) => (n ? (b = v ?? b) : (a = v ?? a)), (o, n) => o(n), (o, n, v) => o(n, v)],
+  [() => Object.create({}), (o, n) => o["k" + n], (o, n, v) => (Object.getPrototypeOf(o)["k" + n] = v)],
+  [() => new Uint8Array(below(900)), (o, n) => o["k" + n], (o, n, v) => (o["k" + n] = v)],
+];
+const [edges, roots, refs, frames] = [[], [], new Map(), []];
+const anyRoot = () => roots[below(roots.length)];
+function node(kinds) {
+  const kind = below(kinds);
+  return { id: edges.push([-1, -1]) - 1, kind, body: KINDS[kind][0](), text: "node " + edges.length };
+}
+const link = (from, n, to) => (KINDS[from.kind][2](from.body, n, to), (edges[from.id][n] = to.id));
+async function hold(a, b, until) { await until; }
+async function holdAndRun(a, b, until) {
+  for (let n = 0; n < 9; n++) sum += (await [n, {}]).length;
+  await until;
+}
+function wait(nodes) {
+  const frame = { ids: nodes.map(o => o.id), end: undefined };
+  (below(2) ? hold : holdAndRun)(nodes.pop(), nodes, new Promise(go => (frame.end = go)));
+  frames.push(frame);
+}
+function change(kinds, weakness) {
+  const [at, what] = [below(roots.length), below(64)];
+  if (what < 40) {
+    const made = node(kinds);
+    if (what < 32) what < 22 ? link(roots[at], below(2), made) : link(made, below(2), roots[at]);
+    roots[at] = made;
+  } else if (what < 44) link(roots[at], below(2), anyRoot());
+  else if (what < 54) below(weakness) || refs.set(roots[at].id, new WeakRef(roots[at]));
+  else if (what < 58) wait(below(30) ? [roots[at], anyRoot()] : roots.slice(below(4)));
+  else if (frames.length > 12) frames.splice(below(frames.length), 1)[0].end();
+}
+function check() {
+  const revived = [];
+  const reached = new Set([...roots.map(o => o.id), ...frames.flatMap(frame => frame.ids)]);
+  for (const id of reached) for (const to of edges[id]) if (to >= 0) reached.add(to);
+  for (const [id, ref] of refs) {
+    let o = reached.has(id) ? ref.deref() : refs.delete(id) && null;
+    if (o === undefined) lost.add("node");
+    if (!o || below(4)) continue;
+    for (let steps = 9, n; steps-- && edges[o.id][(n = below(2))] >= 0; ) {
+      const expected = edges[o.id][n];
+      o = KINDS[o.kind][1](o.body, n);
+      if (o.id !== expected || o.text !== "node " + (expected + 1)) lost.add("edge");
+    }
+    if (((sum += o.id), !below(8))) revived.push(o);
+    if (!below(3)) refs.delete(id);
+  }
+  for (const o of revived) roots[below(roots.length)] = o;
+}
+async function main(seed, rounds, repeats) {
+  state = seed;
+  const [kinds, weakness] = [below(2) ? KINDS.length : 1 + below(5), 1 << below(5)];
+  for (let n = [4, 20, 254 + below(6), 600][below(4)] + 1; n--; ) roots.push(node(kinds));
+  for (let round = 0; round < rounds; round++) {
+    let open;
+    gate = new Promise(go => (open = go));
+    for (let i = 0; i < repeats; i++) startCases(round + i);
+    for (let turn = 0; turn < 3; turn++) {
+      for (let n = below(200); n--; below(8) || (await 0)) change(kinds, weakness);
+      await pause();
+      if (below(2)) Bun.gc(true);
+    }
+    for (const { name, ref } of watched.splice(0)) if (ref.deref()?.name !== name) lost.add("c" + name);
+    check(), open(), await pause();
+  }
+  console.log(sum, ...lost);
+}
+setTimeout(() => main(...process.argv.slice(2).map(Number)));

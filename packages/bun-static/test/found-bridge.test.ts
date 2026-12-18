@@ -1,0 +1,44 @@
+import { describe, expect, test } from "bun:test";
+import { join } from "node:path";
+import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+
+const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
+
+async function run(...cmd: string[]) {
+  if (isASAN) cmd.unshift("setarch", "-R");
+  await using proc = Bun.spawn({ cmd, stderr: "pipe", env: bunEnv });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return { stdout, stderr, exitCode };
+}
+
+describe.concurrent.skipIf(!hasTier)("found by fuzzing the bridge", () => {
+  test.each([
+    ["crossing", "--without closed"],
+    ["crossing", "--without inference"],
+    ["guests", "--without closed --check"],
+    ["guests", "--without inference"],
+    ["taming", "--check"],
+    ["taming", "--without inference"],
+    ["taming", "--without inference --sealed"],
+    ["timeout", "--without inference"],
+    ["keys", "--without closed --check"],
+    ["keys", "--without inference --check"],
+    ["edges", "--without closed --check"],
+    ["edges", "--without inference"],
+    ["reparenting", "--without closed --check"],
+    ["reparenting", "--without inference"],
+    ["depths", "--without closed --check"],
+    ["depths", "--without inference"],
+    ...(isASAN ? [] : [["garbage", "--without closed"]]),
+    ["plain", "--check"],
+    ["plain", "--without inference --check"],
+  ])("%s %s", async (name, flags) => {
+    using directory = tempDir("bun-static-found", {});
+    const [entry, exe] = [join(import.meta.dir, `found/bridge/${name}.js`), `${directory}/main`];
+    const expected = await run(bunExe(), entry);
+    expect(expected).toMatchObject({ stderr: "", exitCode: 0 });
+    const build = await run(bunExe(), join(import.meta.dir, "../cli.ts"), entry, "-o", exe, ...flags.split(" "));
+    expect(build).toMatchObject({ exitCode: 0 });
+    expect(await run(exe)).toEqual(expected);
+  });
+});

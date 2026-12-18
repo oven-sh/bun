@@ -1545,6 +1545,7 @@ impl VirtualMachine {
             return true;
         }
         let timers = (runtime_hooks().timers_left)();
+        let refs = refs + u32::from(timers.has_static_poll);
         timers.armed
             || self.has_handles(timers.holds_loop_ref, refs)
             || self.has_handles_off_the_loop()
@@ -2449,6 +2450,8 @@ pub struct TimersLeft {
     pub armed: bool,
     /// All ref'd JS timers share one loop ref, including fake ones that nothing fires.
     pub holds_loop_ref: bool,
+    /// The loop polls that of a static program, even when it is empty. `armed` covers what is in it.
+    pub has_static_poll: bool,
 }
 
 /// Which of its timers a `--hot` run takes with it.
@@ -5432,6 +5435,10 @@ impl VirtualMachine {
         // once the AggregateError branch is taken).
         let global_ref = self.global();
 
+        let value = value.likeness(global_ref).unwrap_or_else(|_| {
+            global_ref.clear_exception();
+            value
+        });
         let errors = if value.is_aggregate_error(global_ref) {
             match value.fast_get(global_ref, jsc::BuiltinName::errors) {
                 Ok(errors) => errors,
@@ -6984,6 +6991,30 @@ impl Drop for OnResolveScope<'_> {
             t.resolver.resolves_for_code_from_disk = self.resolves_for_code_from_disk;
         });
     }
+}
+
+/// For packages/bun-static/runtime/loader.js, whose files the resolver does not know.
+#[unsafe(no_mangle)]
+pub extern "C" fn Bun__StaticTier__askPlugins(
+    global: &JSGlobalObject,
+    name: &bun_core::String,
+    importer: &bun_core::String,
+    kind: i32,
+) -> JSValue {
+    use crate::StringJsc as _;
+    crate::host_fn::to_js_host_call(global, || {
+        let mode = match kind {
+            0 => ResolveMode::Esm,
+            1 => ResolveMode::Require,
+            2 => ResolveMode::RequireResolve,
+            _ => return Ok(JSValue::from(global.has_on_load(&name.to_utf8())?)),
+        };
+        match run_on_resolve(global, name, importer, true, mode)? {
+            None => Ok(JSValue::UNDEFINED),
+            Some(Ok(key)) => key.to_js(global),
+            Some(Err(error)) => Err(global.throw_value(error)),
+        }
+    })
 }
 
 /// `None` when no `Bun.plugin()` `onResolve` callback claimed the specifier.

@@ -682,6 +682,28 @@ void us_internal_loop_post(struct us_loop_t *loop) {
 extern bool Bun__JSC_onBeforeWait(void * _Nonnull jsc_vm, int * _Nonnull released_heap_access);
 extern void Bun__JSC_acquireHeapAccessAfterWait(void * _Nonnull jsc_vm);
 
+#ifdef LIBUS_USE_EPOLL
+static struct {
+    struct us_loop_t *_Atomic host;
+    struct us_poll_t poll;
+    void (*on_readable)(void);
+    long long (*before_wait)(long long limit);
+} guest;
+
+void us_loop_set_guest(struct us_loop_t *loop, void (*on_readable)(void), long long (*before_wait)(long long)) {
+    guest.on_readable = on_readable;
+    guest.before_wait = before_wait;
+    guest.host = loop;
+}
+
+int us_loop_watch_guest(int fd) {
+    struct us_loop_t *loop = guest.host;
+    loop->num_polls++;
+    us_poll_init(&guest.poll, fd, POLL_TYPE_CALLBACK);
+    return us_poll_start_rc(&guest.poll, loop, LIBUS_SOCKET_READABLE);
+}
+#endif
+
 void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout, uint64_t now_ns) {
     if (!us_internal_loop_has_polls(loop))
         return;
@@ -705,6 +727,11 @@ void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout
         wait_ns = us_internal_next_wakeup_ns(loop, queued_task ? &no_wait : timeout, &wait_start_ns);
     }
     const uint32_t idle_sweeps = us_internal_idle_sweeps(loop);
+
+#ifdef LIBUS_USE_EPOLL
+    if (loop == guest.host)
+        wait_ns = guest.before_wait(wait_ns);
+#endif
 
     /* Must come after everything that can change a poll. */
     if (us_internal_loop_prepare_wait(loop) || wait_ns == 0)
@@ -761,6 +788,10 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
     switch (us_internal_poll_type(p)) {
     case POLL_TYPE_CALLBACK:
         /* The wakeup async only has to end the wait. */
+#ifdef LIBUS_USE_EPOLL
+        if (p == &guest.poll)
+            guest.on_readable();
+#endif
         break;
     case POLL_TYPE_SEMI_SOCKET: {
             /* Both connect and listen sockets are semi-sockets

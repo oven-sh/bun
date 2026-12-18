@@ -1,0 +1,70 @@
+// What test/fuzzers/inferred has found. Each program has to print what it does in plain Bun.
+
+import { $ } from "bun";
+import { afterAll, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { parse } from "../src/parse";
+import { resolve } from "../src/scope";
+import { hasTier } from "./tier";
+
+const { Lowering } = hasTier ? await import("../src/lower") : ({} as never);
+
+const directory = mkdtempSync(join(tmpdir(), "bun-static-found-"));
+afterAll(() => rmSync(directory, { recursive: true }));
+const pathOf = (name: string) => join(import.meta.dir, "found/inferred", name);
+let count = 0;
+async function agrees(file: string, ...flags: string[]) {
+  const exe = join(directory, `program${count++}`);
+  const report =
+    await $`BUN_STATIC_VERIFY=1 ${process.execPath} ${import.meta.dir}/../cli.ts ${file} -o ${exe} --check ${flags}`.text();
+  expect(await $`${exe}`.text()).toBe(await $`${process.execPath} ${file}`.text());
+  return (rmSync(exe), report);
+}
+const slow = (name: string, body: () => Promise<unknown>) => test.concurrent.skipIf(!hasTier)(name, body, 600_000);
+
+slow("a closed program", async () => expect(await agrees(pathOf("closed.js"))).not.toContain("dynamic"));
+slow("an open program", () => agrees(pathOf("open.js")));
+slow("an open program without layouts", () => agrees(pathOf("open.js"), "--without", "layouts"));
+// What runs during the build, and what runs later. Each needs a program of its own, since it may be what makes that open.
+for (const list of ["changes", "stays-closed"])
+  for (const [n, line] of readFileSync(pathOf(list + ".txt"), "utf8")
+    .trim()
+    .split("\n")
+    .entries())
+    slow(line, async () => {
+      const [file, [early, late]] = [join(directory, `${list}${n}.mjs`), line.split(" | ")];
+      await Bun.write(file, `${early} console.log(String((zero => { ${late} })(process.argv.length - 2)));`);
+      const report = await agrees(file);
+      if (list === "stays-closed") expect(report).not.toContain("dynamic");
+    });
+
+slow("objects stay values past a finalizer, a callback for super and an unread field", async () => {
+  const file = join(directory, "values.mjs");
+  const cases = Array.from({ length: 200 }, (_, n) => `case ${n}: if (n) return new Point(${n}, "p" + n); break;`);
+  await Bun.write(
+    file,
+    `class Point { constructor(x, unread) { this.x = x; this.unread = unread; } }
+    class Base { constructor(f) { this.f = f; } }
+    class Heir extends Base { n = 1; constructor() { super(() => this.n); } }
+    const [origin, counts] = [new Point(0, "origin"), [0]];
+    function run(n) { try { switch (n) { ${cases.join("")} } if (n < 0) throw new Error(); return origin; } finally { ${"counts[0]++;".repeat(20)} } }
+    console.log(run(process.argv.length).x, run(0).x, new Heir().f());`,
+  );
+  const report = await agrees(file, "--explain");
+  expect(report).toContain("value Point");
+  expect(report).not.toMatch(/let this|unborn/);
+});
+
+test.skipIf(!hasTier).each([
+  ["[other[key()], other[key()]]", false],
+  ["[list[1], list[0]]", false],
+  ["[other[0], other[list.push(1)]]", true],
+  ["[list[4], ...other]", true],
+  ["[list[1] = 5, other]", true],
+])("%s = list pays for a check of its end: %p", (pattern, pays) => {
+  const program: any = parse(`let list, other, key; ${pattern} = list;`);
+  resolve(program, false);
+  expect(Lowering.prototype["mayLengthen"](program.body[1].expression.left, 0)).toBe(pays);
+});

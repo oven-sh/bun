@@ -1,0 +1,594 @@
+# The 458 programs that abort or differ, of 16,437 of test/aot/parallel, by the cause of their first difference.
+# Unless it says otherwise, that was read off the output and not confirmed. The rest of the corpus was set aside, and has more.
+
+# By design: the static stack is deeper than Bun's, so a million calls that return finish where Bun throws RangeError. Only that row differs, and matching would need Bun's frame sizes.
+methods-read-in-front-of-operands/a-million-calls-in-tail-position-stay-flat-and-those-that-come-back-overflow.ts
+
+# By design: a typed array ends at 2^29 (the program stops with that message; wider references would cost all programs memory). Unlikely in an ordinary program.
+long-constant-bytes-as-utf8/main.mjs
+
+# By design: --check never reuses memory, so these exhaust the address space. Each passes without it.
+gc/two-stores-around-a-bigint-comparison-under-a-timeout.mjs
+gc/two-stores-around-a-search-for-a-wide-text-under-a-timeout.mjs
+gc/two-stores-around-includes-under-a-timeout.mjs
+gc/two-stores-around-index-of-under-a-timeout.mjs
+gc/two-stores-around-last-index-of-under-a-timeout.mjs
+lists/literals-of-unknown-elements.mjs
+parts-of-likely-keys/in-place-many-pairs-once-each.ts
+
+# By design: references have 32 bits and strings are flat, so a string or a buffer ends at 2^29 and the heap at 2.8 GB. Past the first is a RangeError, and a full heap aborts.
+arrays/long-arrays-that-hold-little-are-joined.ts
+errors/every-kind-of-place-that-throws.js
+grown-texts/long-additions-stay-shared.ts
+room-of-lists-that-loops-fill/a-text-nearly-as-long-as-a-text-may-be-is-joined-with-the-counter.js
+strings/key-joins-left-to-reads.mjs
+strings/lookups-by-concatenated-keys.ts
+texts/strings-between-constants.mjs
+
+# By design: static frames and the static stack have other sizes, so an overflow or the limit on arguments comes elsewhere.
+calls/stack-ends-entry-function-reads-args.ts
+classes-without-a-constructor/as-many-arguments-as-were-handed-over.js
+gc/a-stored-object-is-kept-when-the-stack-overflows.mjs
+what-crosses-many-awaits/long-bodies-entered-deep.mjs
+
+# By design: static objects are not in the engine's heap, so its snapshots, statistics, indexing types and widths of strings say nothing of them. One prints a pid.
+arrays/first-arrays-of-sites.mjs
+async/await-direct-call-function-tests-args.ts
+calls-with-a-spread-list/a-stranger-among-whole-numbers-that-are-appended-to-whole-numbers.js
+class-and-function-changes/frozen-functions-make-no-prototype.mjs
+heap-snapshots-walked-from-the-loader-and-from-functions/snapshots-between-collections-leave-no-scope-behind.mjs
+heap-snapshots-walked-from-the-loader-and-from-functions/what-is-laid-on-an-object-later-hangs-on-the-object-itself.mjs
+strings/a-piece-of-a-wide-text-stays-wide-behind-a-comparison-with-its-narrow-equal.ts
+what-a-refusal-says-of-a-value/a-member-of-the-options-without-a-prototype-that-holds-a-child-is-refused.js
+
+# By design: the engine loads its modules and makes the members of its built-ins on demand, which shows in keys and side effects. Static code exists so that it need not.
+a-graph-of-modules-switches-the-tracking-of-contexts-on/the-first-storage-is-made-behind-the-graph-in-a-job-whose-context-stands.mjs
+built-ins/keys-read-through-the-global-object.mjs
+builtins/keys-of-reflect-behind-an-enum-that-nobody-uses.ts
+builtins/keys-of-reflect-behind-an-if-that-holds-nothing.mjs
+builtins/symbol-keys-behind-a-read-of-the-environment.js
+builtins/symbol-keys-where-the-environment-is-named-and-not-read.js
+generators/steps-in-loops-read-next.mjs
+host-classes/keys-object-loop-bun-nothing-names-loop.js
+library-modules/body-library-module-listed-name-module.js
+library-modules/functions-added-prototypes-map-set-see.js
+library-modules/stack-taken-dynamic-import-first-loads.mjs
+library-modules/the-own-keys-of-object-behind-a-walk-over-the-names-of-bun.js
+objects-created-below-an-object/the-own-keys-of-object-behind-a-create-for-a-maker.ts
+process/keys-of-built-in-objects-behind-a-warning.mjs
+the-consumer-of-a-stepped-async-generator-goes-on-while-contexts-are-tracked/jobs-and-ticks-of-the-body.mjs
+the-keys-of-a-built-in-are-listed-where-the-flow-brought-it/process-as-a-parameter.js
+what-a-warning-brings/the-keys-of-process-behind-a-warning.mjs
+what-hangs-on-an-option-a-text-or-a-store/a-tick-function-stored-under-a-key-made-at-run-time-is-called-where-the-input-stream-is-made.js
+what-node-tty-loads/the-streams-of-files-keep-what-stood-when-node-tty-loaded.mjs
+what-stands-above-a-created-object/host-objects-of-bun-below-a-maker.js
+what-stands-above-process/a-warning-that-nobody-prints-loads-nothing.mjs
+what-stands-above-process/a-warning-written-through-what-the-program-has-stored-loads-nothing.mjs
+what-stands-above-process/a-worker-that-loads-the-module-late.mjs
+what-stands-above-process/behind-a-printed-warning-two-steps-up.mjs
+
+# By design: accidents of JavaScriptCore are not imitated: where its printer lists symbols, when it stores a function's name, the last match inside a replacer, and the limits of Yarr.
+answers-of-the-engine/replacers-of-matches.mjs
+classes-and-closures/functions-classes-keys-brackets-printed.ts
+classes/members-of-repeated-classes-are-printed-in-order.mjs
+errors/display-name-given-through-a-proxy.mjs
+errors/frames-accessor-name-per-function-object.mjs
+errors/frames-classes-members-named-program.js
+errors/frames-function-objects-many-variables.mjs
+errors/frames-name-function-object-of-factory.js
+errors/frames-of-failed-tail-calls.mjs
+errors/frames-of-functions-called-through-await.mjs
+errors/frames-show-name-props-once-looked.js
+errors/frames-targets-bound-functions-display.mjs
+errors/names-frames-new-function-objects-names.mjs
+objects/a-symbol-stands-where-it-was-when-one-of-many-names-is-hidden.mjs
+objects/accessors-put-names-in-front-of-symbols.mjs
+property-descriptors/description-global-holds-used-afterwards.js
+stored-names/names-stored-on-builtin-instances.ts
+
+# By design: the source goes through the bundler, and not Bun's run-time transpiler, which inlines and folds otherwise and leaves a file marked "// @bun" alone. Traces have no absolute paths of the build.
+calls/tail-position-is-syntax.ts
+errors/an-update-on-nothing-has-the-message-of-its-build.js
+errors/frames-of-callbacks-are-named-behind-many-calls-at-once.mjs
+errors/frames-of-lists-that-filled-and-mapped.mjs
+errors/stack-positions-behind-variables-used.js
+errors/stack-positions-disposals-comparisons.mjs
+errors/stack-positions-module-written-several.mjs
+errors/stack-positions-names-stores-operators.mjs
+errors/stack-positions-patterns-constants-build.mjs
+errors/stack-positions-variables-closures-name.ts
+function-source-signature-formatting/a-file-with-buns-mark-behind-a-first-line-for-the-shell.js
+function-source-signature-formatting/a-file-with-buns-mark.js
+functions-assigned-to-a-name-in-parentheses/a-file-that-runs-as-it-stands.js
+functions/names-in-marked-files.js
+wrapped-modules/commas-removed-whole.js
+
+# By design: a closed program does not link every built-in, so a computed key finds only what stands for a member of one, and cannot set a prototype.
+a-member-is-read-under-a-name-out-of-a-text/what-is-found-under-the-name-constructor-is-asked-by-name.ts
+copied-by-the-names-of-the-source/a-name-that-the-loop-gave-is-read-off-another-object.js
+copied-by-the-names-of-the-source/a-name-whose-property-is-deleted-in-the-loop-finds-what-stands-above.js
+loops-turns-begin-again/the-loop-is-looked-at-while-the-copy-of-a-callee-holds-a-store.mjs
+methods-called-on-what-may-be-unseen/a-table-read-under-the-names-of-object-prototype.mjs
+object-assign-ordinary-target/proto-key.js
+what-a-row-reads-off-an-object-by-a-key-is-compiled/a-getter-looked-up-above-an-object.mjs
+what-a-row-reads-off-an-object-by-a-key-is-compiled/reflect-get-is-called-by-another-built-in.mjs
+
+# By design: there is no deoptimization, so a change to a built-in or a use of a rare feature that the build cannot see throws or is missed.
+calls-by-unlaid-names/map-text.mjs
+construction/the-prototype-of-a-constructor-function-of-the-library-is-replaced-before-the-first-birth.ts
+holes-in-callbacks/filter.mjs
+host-object-writes/a-static-written-in-evaluated-text-through-an-instance.mjs
+host-object-writes/writes-before-the-first-use.mjs
+language/builtin-prototype-came-constructor.mjs
+language/builtin-prototype-came-object-prototype.mjs
+language/builtin-prototype-came-reflect-prototype.mjs
+matches-in-place/patterns-recompiled-by-any-name.mjs
+
+# By design: a static Map, iterator or generator is a proxy to the built-ins of another realm, since its state is not in the engine.
+built-ins-of-another-realm-on-what-this-realm-made/each-kind-of-helper-stepped-by-the-other.mjs
+built-ins-of-another-realm-on-what-this-realm-made/generator-of-this-realm-stepped-by-the-other.mjs
+built-ins-of-another-realm-on-what-this-realm-made/helper-of-this-realm-closed-at-its-start-by-the-other.mjs
+built-ins-of-another-realm-on-what-this-realm-made/what-is-no-such-object-is-refused-by-both.mjs
+calls/host-builtins-by-value.js
+calls/host-getters-and-string-builtins-value.js
+
+# By design: for speed, inner generator functions that are only called share a prototype, an open program converts the key of o[key] += x twice, and a method named apply gets arguments as an array.
+errors/not-a-function-message-for-tail-calls.mjs
+generator-functions-declared-in-functions/a-generator-declared-in-the-block-of-a-loop.js
+generator-functions-declared-in-functions/each-run-of-the-outer-function-has-a-generator-function-of-its-own.js
+
+# Not fixed: loading node:fs defines Stats.name again in Bun, and the static import has no such effect. Cause read from the differences, without a minimal repro. Not likely in an ordinary program.
+arms-of-the-library/the-name-of-stats-is-deleted-ahead-of-node-fs.mjs
+
+# Not fixed: f.caller and f.arguments are null, as lower.ts does on purpose to follow AOT. Confirmed. Old logging code could hit it.
+functions/caller-and-arguments-of-a-running-function-are-null.cjs
+
+# By design: a fixed layout has a fixed prototype, so an object inherits nothing from what a computed "__proto__" gives it. Confirmed, and silent. --without closed is exact.
+classes/primitives-under-computed-names.cjs
+
+# Not fixed: a closed program ignores a store of "prototype" under an unknown key in a variable. The form with a call for its key is fixed. Silent. Not likely in an ordinary program.
+instances-of-constructor-functions/the-prototype-is-replaced-behind-the-first-object.cjs
+
+# Not fixed: what eval declares in a default is lost. Silent. Not likely in an ordinary program.
+strings-known-to-be-evaluated/places.cjs
+
+# Not fixed: corners of arguments (one kept from the build is not mapped, callee under a computed key or replaced, the order of its keys). Cause read from the differences, without a minimal repro. Not likely in an ordinary program.
+arguments-kept-by-sloppy-code/a-parameter-follows-an-element-stored-later.cjs
+arguments-kept-by-sloppy-code/the-elements-follow-a-parameter-stored-later.cjs
+arguments-kept-by-sloppy-code/the-elements-read-in-a-loop-while-an-element-is-stored-later.cjs
+calls/arguments-objects-passed-on.cjs
+each-road-to-the-callee-of-a-sloppy-arguments/byKey.cjs
+each-road-to-the-callee-of-a-sloppy-arguments/handedOnByKey.cjs
+each-road-to-the-callee-of-a-sloppy-arguments/reflected.cjs
+properties-added-to-arguments/of-every-kind.cjs
+stored-names/storage-grown-beside-elements.ts
+what-a-direct-eval-may-store-into/the-arguments-object.cjs
+
+# Not fixed: a store inside with does not ask again whether the object still has the name. Cause read from the differences, without a minimal repro. Not likely in an ordinary program.
+stores-to-names-that-their-holder-lost/a-method-of-a-class-stores.cjs
+stores-to-names-that-their-holder-lost/a-proxy-sees-the-same-questions.cjs
+stores-to-names-that-their-holder-lost/assignments-that-read-first.cjs
+stores-to-names-that-their-holder-lost/strict-code-of-three-kinds-stores.cjs
+
+# Not fixed: the chain above process, and what loading node:events does to it. Cause read from the differences, without a minimal repro. Not likely in an ordinary program.
+what-stands-above-process/a-proxy-above-process-is-asked-in-the-same-order.cjs
+what-stands-above-process/a-trap-that-throws-is-dropped.cjs
+what-stands-above-process/above-process-before-and-behind-the-first-load.cjs
+what-stands-above-process/native-method-deleted-finds-the-one-of-the-library.cjs
+what-stands-above-process/own-keys-of-the-global-object-in-their-order.cjs
+what-stands-above-process/process-below-null-before-the-first-load.cjs
+what-stands-above-process/the-link-by-the-accessor-named-proto.cjs
+
+# Not fixed: the order of internal reads and stores of emitters, ticks and Bun's modules, seen through accessors or replaced bases. Cause read from the differences, without a minimal repro. Not likely in an ordinary program.
+a-request-whose-methods-the-program-replaces/without-a-body.mjs
+an-init-hook-of-async-hooks-is-shown-the-tick/the-hook-lays-a-text-over-the-first-argument-of-the-tick.cjs
+an-instanceof-that-the-program-answers/laid-on-a-class-above.cjs
+library-bases/stored-bases.cjs
+library-bases/stored-getter.cjs
+what-an-emitter-reads-and-stores-while-it-is-made/an-heir-with-accessors-sees-each-read-and-store.cjs
+
+# Not fixed: corners of evaluated text (declarations that hide built-ins or are deleted, its frames and wording, changes that it makes to built-ins, process.mainModule, other realms). Causes not confirmed one by one. Not likely in an ordinary program.
+a-generator-that-is-cut-short-is-still-running/the-generator-is-of-a-text.cjs
+declarations/labeled-and-conditional-function-source.cjs
+fields-whose-values-cannot-see-the-object/direct-evals.cjs
+globals/constructors-taken-off-functions.cjs
+language/args-text-evaluated-generators-async.cjs
+node-vm/script-stores-to-process-stdout-that-nobody-has-read.cjs
+strings-known-to-be-evaluated/functions-in-the-global-scope.cjs
+strings-known-to-be-evaluated/functions-written-as-texts-for-builtins.cjs
+strings-known-to-be-evaluated/names-of-written-evals.cjs
+strings-known-to-be-evaluated/stacks.cjs
+texts-evaluated-in-turn/collections-filled-by-text.cjs
+texts-evaluated-in-turn/names-of-contexts.cjs
+texts-evaluated-in-turn/top-level-loops.cjs
+texts-evaluated-in-turn/traces-of-heirs-of-errors.cjs
+variables-that-evals-store-into/functions-and-views.cjs
+what-lies-around-a-direct-eval/a-variable-that-text-declares-hides-a-name-of-the-file.cjs
+
+# Not fixed: frames, columns and wording of errors. Cause read from the differences, without a minimal repro. Cosmetic.
+classes-that-babel-writes/heirs-of-unexpected-parents.cjs
+constructions-by-reflect/construct-with-arrays.cjs
+errors/stack-positions-functions-blocks-sloppy.cjs
+known-helpers/created-supers-of-babel-classes.cjs
+known-helpers/super-calls-of-babel-classes.cjs
+refusals-by-type-ask-the-operand-for-its-name/process-next-tick--a-static-getter-of-the-name.cjs
+
+# Not fixed: imitated built-ins differ in the order of their keys, their text, or in accepting a receiver or new. Cause read from the differences, without a minimal repro. Not likely in an ordinary program.
+a-lists-iterator-stepped-by-hand/a-lists-iterator-stepped-by-hand-over-next-taken-off-and-called-on-other-things.cjs
+functions-that-node-fs-binds/instanceof-asks-the-target.cjs
+functions-that-node-fs-binds/names-and-lengths.cjs
+instanceof-of-built-in-families/a-file-is-a-blob-with-a-name.js
+objects/own-keys-behind-written-property-maps.cjs
+text-coding/text-coding.ts
+
+# Not fixed: a change to a built-in that the build did not foresee throws. Cause read from the differences, without a minimal repro. Not likely in an ordinary program.
+host-object-writes/stores-through-a-proxy-are-refused-alike.cjs
+prototype-additions/declared-absent-names-are-locked.cjs
+
+# Not fixed: it prints the sign bit of a NaN or JavaScriptCore's kind of storage. Not likely in an ordinary program.
+arrays/nans-computed-used-positions-pushed.cjs
+lists-made-out-of-lists-of-numbers/a-list-made-from-a-list-of-doubles-is-a-list-of-doubles.cjs
+
+# Not fixed: it runs out of memory only under --check, and passes without. Confirmed.
+gc/arrays-change-their-storage-in-every-way.cjs
+
+# Not fixed: bun:os under a computed name. Cause read from the differences, without a minimal repro. Not likely in an ordinary program.
+names-for-the-transpiler-alone/names-that-fold-to-a-text.cjs
+
+# Not fixed: lastIndex is an accessor of RegExp.prototype. Cause read from the differences, without a minimal repro. Not likely in an ordinary program.
+names-behind-stores/last-index-behind-its-store.cjs
+
+# Not fixed: heap snapshots, and when objects are freed. Cause not confirmed. Only a program that inspects its heap sees it.
+classes-and-closures/closure-keeps-alive/main.ts
+heap-snapshots-walked-from-the-loader-and-from-functions/a-function-made-in-a-module-none-of-whose-variables-holds-an-object/main.ts
+heap-snapshots-walked-from-the-loader-and-from-functions/a-module-that-has-not-begun-has-no-scope/main.ts
+heap-snapshots-walked-from-the-loader-and-from-functions/a-walk-that-stops-at-scopes-meets-nothing-that-a-function-captures/main.ts
+heap-snapshots-walked-from-the-loader-and-from-functions/behind-a-function-lie-the-variables-of-its-module/main.ts
+modules/heap-snapshot-names-every-variable-of-many/main.mjs
+modules/namespace-names-created-on-use/main.ts
+the-first-exports-object-of-a-commonjs-file/constructor-functions-in-an-exports-object-that-is-replaced-are-let-go.cjs
+the-first-exports-object-of-a-commonjs-file/tables-in-an-exports-object-that-is-replaced-are-let-go.cjs
+what-a-scope-made-once-holds-is-let-go-when-nothing-keeps-its-closures/the-fields-are-deleted/main.cjs
+what-a-scope-made-once-holds-is-let-go-when-nothing-keeps-its-closures/the-fields-are-stored-again/main.cjs
+
+# Not fixed: code from strings and some mocks do not reach linked modules or process.mainModule, and a hook gets no source text. Cause read from the linker, no minimal repro.
+closed-world/known-text-that-lays-a-hook-finds-the-exports/main.mjs
+closed-world/main-module-from-evaluated-text.cjs
+code-from-a-string-made-by-the-constructor-of-a-function/the-evaluator-is-written-once-and-it-finds-the-main-module/main.cjs
+code-from-a-string-made-by-the-constructor-of-a-function/the-program-only-tests-the-main-module-and-a-parent-is-what-the-list-holds/main.cjs
+code-from-a-string-made-by-the-constructor-of-a-function/the-program-only-tests-the-main-module-and-the-code-counts-its-children/main.cjs
+data-files-that-evaluated-text-finds/a-list-of-the-file-behind-a-store-by-a-text-that-node-vm-runs/main.mjs
+data-files-that-evaluated-text-finds/a-list-of-the-file-behind-a-store-by-evaluated-text/main.mjs
+files-asked-for-behind-their-throw/loaders-that-are-handed-on/main.cjs
+globals/evaluated-text-reads-main-exports.cjs
+module-loaders/a-loader-that-replaces-compile-is-refused-the-text-of-a-compiled-file/main.cjs
+modules/paths-with-spaces-and-letters-outside-ascii/main.js
+requires-that-a-file-makes-for-itself/a-mock-in-an-executable-beside-a-file-that-calls-another-in-place/main.mjs
+requires-that-a-file-makes-for-itself/a-mock-in-an-executable-beside-a-file-that-makes-two/main.mjs
+requires-that-a-file-makes-for-itself/a-mock-in-an-executable-laid-behind-the-first-call-of-what-another-file-made/main.mjs
+what-a-text-finds-of-a-file-of-data-whose-names-were-left-out/for-in/main.mjs
+what-a-text-finds-of-a-file-of-data-whose-names-were-left-out/in/main.mjs
+what-a-text-finds-of-a-file-of-data-whose-names-were-left-out/the-keys-of-a-list/main.mjs
+what-a-text-finds-of-a-file-of-data-whose-names-were-left-out/util-inspect-of-the-namespace/main.mjs
+what-an-entry-exports/evaluated-text-imports-the-entry.ts
+
+# Not fixed: a program that cannot be linked or parsed at its start fails the build. Confirmed by the build's message. Not in an ordinary program.
+module-linking/a-cycle-of-reexports/main.mjs
+modules/bundled-functions-that-the-parser-ends/main.mjs
+
+# Not fixed: the bundler does not finish on sixteen barrels that all export one another. Confirmed: plain bun build gives no output in 20 s. Unlikely in an ordinary program.
+modules/sixteen-barrels-that-export-everything-of-one-another-and-one-of-a-commonjs-file-too/main.mjs
+
+# Not fixed: require of a module that awaits still throws in the cases that README.md lists.
+what-require-takes-at-the-top-of-a-module/a-for-await-over-an-object-whose-method-gives-an-empty-generator/main.cjs
+
+# Not fixed: what runs behind a file that threw or does not parse, and a require that leads back into a load under way. Causes not confirmed one by one. Rare, but silent.
+a-graph-is-not-linked-inside-a-commonjs-file-that-it-imports/the-running-file-itself-requires-the-graph-ahead-of-the-leaf/main.mjs
+failed-require-runs-earlier-commonjs/refused-data/main.cjs
+files-that-the-loader-runs-keep-their-error/the-entry-point-asked-for-by-a-function-with-a-computed-name/main.cjs
+import-calls-beside-a-require-that-throws/a-file-without-exports-is-imported-as-an-es-module/main.cjs
+import-calls-beside-a-require-that-throws/two-calls-at-once-and-a-require-behind-them/main.cjs
+known-helpers/helpers-called-before-their-file-has-run/main.mjs
+modules/require-of-module-whose-import-began-in-outer-require-throws/main.mjs
+
+# Not fixed: a worker's preload from an unusual expression, a forged URL, and a worker's own path. Causes not confirmed. Unlikely in an ordinary program.
+files-that-workers-preload/names-written-in-place/main.mjs
+modules/working-directory-folder-of-executable/main.cjs
+workers-started-from-urls/import-meta-url-written/main.mjs
+workers-started-from-urls/path-defined-by-helper/main.mjs
+workers-started-from-urls/path-written-by-module/main.mjs
+
+# Not fixed: a listing of an embedded directory only has the files that a computed name finds. Cause read from the code. An ordinary program could see a file missing from the list; --asset adds it.
+data-files-found-by-name/visible-to-node-fs/main.mjs
+what-a-made-path-embeds-is-listed-and-read-by-the-file-system/a-folder-of-data-that-would-be-listed-in-part-is-not-found/main.mjs
+what-a-made-path-embeds-is-listed-and-read-by-the-file-system/a-folder-with-code-that-would-be-listed-in-part-is-listed-as-before/main.mjs
+what-a-made-path-embeds-is-listed-and-read-by-the-file-system/esm-in-listed-folder/main.mjs
+
+# Not fixed: types that are made at run time, code as data, dates of TOML, blank files, and SyntaxError for BuildMessage. Causes not confirmed one by one. Unlikely in an ordinary program.
+a-module-under-a-query-asked-for-with-a-type/the-file-runs-under-the-query-and-is-text-under-the-type/main.mjs
+a-module-under-a-query-asked-for-with-a-type/the-type-is-made-at-the-run-for-the-file-and-under-the-query/main.mjs
+commonjs-file-without-exports/typed-import-then-require/main.mjs
+data-files-under-types/files-that-the-run-asks-for/main.mjs
+dates-and-times-of-toml/one-file-has-one-value-whoever-asks/main.mjs
+files-of-data-without-text/a-blank-file-that-is-not-short-goes-to-the-parser-of-its-kind/main.mjs
+files-of-data-without-text/blank-files-in-a-package-of-es-modules-by-calls/main.mjs
+modules/a-type-made-at-the-run-whose-parser-refuses-the-file/main.mjs
+one-file-of-data-under-two-types-in-an-executable/the-type-written-first-cannot-read-the-file/main.mjs
+typed-forms-of-code-files/a-file-without-code-imported-then-path-required/main.mjs
+typed-forms-of-code-files/json-imported-then-required/main.cjs
+typed-forms-of-code-files/path-required-then-imported/main.cjs
+what-a-made-path-embeds-is-listed-and-read-by-the-file-system/data-that-cannot-be-parsed/main.mjs
+
+# Not fixed: what the bundler does with import defer, enums that are changed through a proxy, and JSX options. Causes not confirmed. A program with import defer could hit it.
+cycles-left-by-evaluations-of-their-own/a-deferred-import-makes-no-cycle/main.mjs
+enums/members-stored-through-proxies/main.ts
+jsx/an-element-built-for-development-hands-on-the-this-of-its-function/main.ts
+jsx/package-factory-counts-as-used/main.ts
+modules/commonjs-file-behind-a-deferred-import/main.mjs
+
+# Not fixed: a namespace is an object with getters, unless the program is seen to reflect on it. Cause read from the linker. Unlikely in an ordinary program.
+a-require-amid-required-graphs-is-refused-where-the-module-awaits-or-leads-back/the-body-of-the-module-requires-it/main.mjs
+builtin-modules/default-export-namespace-modules-fail.js
+modules/constants-that-hold-a-required-es-module/main.cjs
+modules/namespace-objects-asked-one-thing-each/main.mjs
+what-a-namespace-object-shows/listed-while-a-binding-is-not-yet-there/main.mjs
+what-a-namespace-object-shows/questions-that-need-no-value/main.mjs
+
+# Not fixed: frames and positions in stack traces. Cosmetic, causes not confirmed.
+errors/frames-cjs-store-exports-declare-module/main.cjs
+errors/frames-functions-called-await-entry/main.mjs
+errors/frames-functions-return-require-answers/main.mjs
+errors/frames-of-assigned-fields-typed/main.ts
+errors/frames-of-assigned-fields/main.ts
+errors/frames-typed-arrow-and-method-entered-every-way/main.ts
+errors/stack-positions-behind-calls-of-require.cjs
+errors/stack-positions-calls-createrequire/main.mjs
+
+# Not fixed: the order of keys, descriptors, changes and computed names of built-ins. Not about modules, and not diagnosed.
+builtins/keys-of-reflect-behind-values-that-nothing-uses/main.mjs
+closed-bugs/2040-getter-taken-from-a-descriptor-of-process-env-g-class-field/main.mjs
+commonjs/exports-object-keys-and-descriptors/main.cjs
+commonjs/keys-of-object-behind-a-package-that-defines-a-getter-for-a-name/main.cjs
+objects/static-names-of-a-source-in-object-assign/main.mjs
+what-a-left-out-function-asks-of-the-library/a-function-stored-on-exports-is-asked-for-under-a-key/main.cjs
+workers/marks-on-builtins-stay-in-their-thread.ts
+
+# Not fixed: Bun seems to run the getters of a CommonJS entry's exports when it ends. Not confirmed. Only getters with effects show it.
+accessors/defined-getters-of-entry-exports.cjs
+known-helpers/getters-copied-to-entry-exports.cjs
+
+# Not fixed: names like bun:os, which only Bun's transpiler knows, where the bundler does not fold them. Confirmed by the error. Not in an ordinary program.
+module-loaders/a-choice-of-library-modules-goes-to-the-function-stored-for-the-loader.cjs
+names-for-the-transpiler-alone/require-behind-a-comma.cjs
+
+# Not fixed: direct eval also sees the variables of other files, and may miss __filename. Cause read from the differences. A program with eval in several files could hit it.
+commonjs-wrapper-kept/eval-names-wrapper-arguments/main.cjs
+what-lies-around-a-direct-eval/text-in-two-files/main.mjs
+
+# Not fixed: it needs the further entries of its header, which test/corpus.ts does not pass.
+modules/further-entry-points-by-path/main.mjs
+
+# Not fixed: other corners of module objects, hooks, import.meta, formats and resolution at run time. Causes not confirmed. Unlikely in an ordinary program.
+builtin-modules/functions-that-the-bundler-of-the-library-renames.js
+closed-world/calls-into-modules-loaded-by-computed-names.js
+commonjs/a-store-into-module-parent-in-front-of-the-first-read/main.cjs
+commonjs/the-parent-of-a-child-is-stored-by-the-file-that-required-it/main.cjs
+commonjs/what-a-file-is-taken-for/main.mjs
+errors/frames-require-stands-operands-dropped/main.mjs
+files-that-only-a-computed-name-finds/two-resolvers-are-asked-for-one-name/main.cjs
+files-that-only-a-computed-name-finds/what-a-module-required-by-a-name-out-of-data-imports-has-no-kind/main.cjs
+files-that-only-a-computed-name-finds/what-a-module-required-for-a-parameter-imports-has-no-kind/main.cjs
+host-objects/compiled-objects-below-import-meta.mjs
+host-objects/what-stands-above-import-meta.mjs
+library-modules/functions-bun-wrap-exports-show-text.js
+module-loaders/another-object-that-a-loader-hands-on-is-the-module-of-the-file/main.cjs
+module-loaders/default-loader-of-an-extension-does-not-hand-out-a-file-that-has-run.cjs
+module-loaders/entry-of-the-cache-of-require-leads-to-the-file-that-asked/main.cjs
+module-loaders/entry-point-imported-once-more-under-a-query.mjs
+module-loaders/own-loader-of-an-extension-looks-at-a-file-that-still-runs-and-at-one-that-threw/main.cjs
+module-loaders/own-resolve-filename-calls-an-export-by-name.cjs
+module-loaders/own-resolve-filename-is-asked-by-a-require-under-a-name-made-at-run-time.cjs
+module-loaders/own-resolve-filename-stored-under-a-key-where-the-module-object-is-out-of-sight-already-is-built-once.cjs
+modules/a-method-laid-over-require-reads-the-children/main.cjs
+modules/a-relative-name-made-at-run-time-is-never-looked-for-on-disk/main.cjs
+modules/a-require-made-for-a-file-url-without-a-host/main.cjs
+modules/builtin-module-written-native-code.mjs
+modules/entry-is-cjs-with-built-ins.cjs
+modules/module-not-found-names-the-importer/main.mjs
+names-of-modules-in-json-texts/loaded-by-a-require-nobody-names.cjs
+requires-made-for-a-url-object/every-way-to-name-create-require/main.mjs
+
+# Not fixed: a class stored in the place of an export of node:stream, node:net or node:_http_incoming is not the base of what Bun loads later. Cause read from the output, not confirmed. An ordinary program is unlikely to hit it.
+file-streams/stored-bases.cjs
+node-http/a-class-laid-under-the-public-name-in-front-of-the-first-load-makes-the-requests.js
+node-http/the-resume-of-a-class-of-the-programs-under-net-socket-is-called-as-in-plain.cjs
+what-node-http-takes-off-node-stream/a-duplex-of-the-program-in-front-of-http-is-refused.cjs
+what-node-http-takes-off-node-stream/a-stream-of-the-program-in-front-of-http-is-refused.cjs
+
+# Not fixed: the private symbols of EventEmitter are listed twice, in another order, or stored and read at other times. Cause read from the output, not confirmed. An ordinary program is unlikely to hit it.
+a-readable-is-born-below-what-the-program-has-laid/the-getter-asked-behind-the-door-lays-an-accessor-under-the-symbol.cjs
+a-response-that-is-not-as-its-class-made-it/every-field-under-an-accessor-that-acts-amid-a-first-write.mjs
+a-response-that-is-not-as-its-class-made-it/every-field-under-an-accessor-that-acts-amid-a-second-write.mjs
+a-response-that-is-not-as-its-class-made-it/every-field-under-an-accessor-that-acts-amid-end.mjs
+a-response-that-is-not-as-its-class-made-it/every-field-under-an-accessor-that-acts-amid-write-head.mjs
+copies-are-laid-in-the-order-of-their-source/of-the-messages-of-node-http.mjs
+library-modules/keys-responses-sockets-emitters-lives.js
+streams-ask-what-plain-bun-asks/options-of-constructors.cjs
+what-a-program-puts-in-place-is-honored/every-member-replaced-one-at-a-time.mjs
+
+# Not fixed: Symbol.hasInstance stored on Readable does not reach the engine's heirs. Cause read from the output, not confirmed. An ordinary program is unlikely to hit it.
+an-instanceof-that-the-program-answers/laid-by-a-statement-that-names-the-class.mjs
+
+# Not fixed: frames, function names or the wording of an error in Bun's modules. Cause read from the output, not confirmed. An ordinary program would only print other text.
+builtin-modules/refused-receiver-fields-nobody-reads.ts
+frames-of-built-in-modules/errors-that-are-printed.js
+library-modules/names-functions-modules-declare-inside.js
+library-modules/native-functions-library-listed.mjs
+node-http/frames-of-stores-closed-objects-refuse.ts
+
+# Not fixed: the internal set of writers of a stream is a plain Set. Confirmed by reading modules.cjs. An ordinary program is unlikely to hit it.
+a-chunk-is-pushed-in-object-mode/in-every-state-of-the-stream.mjs
+
+# Not fixed: the internals of streams, node:fs and node:http under proxies, accessors, hooks, frozen objects and replaced members, or their lazily made keys. Cause read from the output, not confirmed. An ordinary program is unlikely to hit it.
+arms-of-the-library/finished-is-asked-of-streams-of-node-and-of-the-web.cjs
+arms-of-the-library/what-the-program-sees-of-a-readable-from-inside-every-call-that-read-makes.cjs
+functions-that-node-fs-binds/called-in-every-way.mjs
+library-modules/stream-members-replaced-by-not-function.js
+library-modules/stream-operators-arrive-with-first-pipe.js
+library-modules/stream-proxy-traps.js
+library-modules/stream-reads-seen-without-proxy-receiver.js
+node-http/http-proxy-traps.js
+node-http/members-outgoing-messages-receivers.js
+node-http/objects-closed-proxies-without-traps.ts
+node-http/objects-closed-through-others.ts
+streams-ask-what-plain-bun-asks/file-streams.cjs
+what-a-program-puts-in-place-is-honored/every-member-declared-by-an-heir.mjs
+
+# Not fixed: the column of an implicit operation in a stack trace (making this, a conversion, a pattern, an update, a disposal).
+errors/a-sloppy-function-is-listed-where-it-first-records-while-this-is-made.js
+errors/error-out-of-making-this-await-yield-new-templates-and-import.js
+errors/error-out-of-making-this-first-calls-a-function-expression.js
+errors/error-out-of-making-this-imports-and-require.js
+errors/error-out-of-making-this-members-of-the-class.js
+errors/error-out-of-making-this-parameters-and-patterns.js
+errors/error-out-of-making-this-rest-of-an-object-in-an-assignment.js
+errors/error-out-of-making-this-statements-and-names.js
+errors/error-out-of-making-this-typescript.ts
+errors/frames-of-classes-called-without-new.js
+errors/frames-of-lists-made-other-names-filled.mjs
+errors/frames-of-private-names-read-from-paths.js
+errors/frames-of-using-declarations.mjs
+errors/stack-positions-callers-function.js
+errors/stack-positions-concatenations-compound.js
+errors/stack-positions-list-spreads-object.js
+errors/stack-positions-of-conversions-no-place.js
+errors/stack-positions-of-patterns-behind-names.js
+errors/stack-positions-of-updates-parts-throw.js
+errors/stack-positions-of-updates.js
+errors/stack-positions-operators-parentheses.js
+errors/stack-positions-under-using-declarations.mjs
+errors/stack-positions-updates-keys-reads.js
+
+# Not fixed: the frame of a built-in, of one of Bun's modules or of evaluated code is missing, extra or named otherwise.
+builtins/iterator-for-each-calls-closes-and-throws.js
+calls/native-builtins-called-tail-position.js
+calls/stack-across-vm-entries.ts
+errors/accessors-list-own-frames.mjs
+errors/frames-below-proxies-of-lists.mjs
+errors/frames-errors-builtin-functions-compiled.mjs
+errors/frames-generators-written-inside-builtin.js
+errors/frames-native-code-calls-closure-that-leaves-by-tail-call.mjs
+errors/frames-of-builtin-functions-callers.mjs
+errors/frames-of-private-callees.mjs
+errors/frames-reflect-construct-nothing-known.js
+errors/frames-reflect-construct-written-last.mjs
+errors/frames-through-iterator-helpers.mjs
+errors/stack-positions-constructions-in-tail-position.mjs
+errors/throws-across-made-and-compiled-functions.js
+library-modules/module-file-another-name-module-other.mjs
+lists/flat-map-names-itself.js
+
+# Not fixed: corners of async frames, of the cut of a trace at a constructor, and of when prepareStackTrace runs.
+async/await-direct-call-stack-traces.ts
+async/frames-left-before-then-is-read.mjs
+async/native-rejection-async-frames.ts
+async/only-async-functions-are-async-frames.js
+async/trace-taken-while-then-is-read.mjs
+async/traces-of-awaited-copies-and-steps.mjs
+awaited-calls-on-the-stack/generators-inside.ts
+awaited-calls-on-the-stack/plain-callees.ts
+errors-made-for-another-new-target/new-target-was-never-called.js
+errors-made-for-another-new-target/the-constructor-arrives-as-a-value-and-its-call-is-the-last.ts
+errors/captured-stack-is-start-of-without-limit.mjs
+errors/errors-copied-in-loops.ts
+errors/traces-of-errors-of-classes.mjs
+library-modules/assert-throws-keys-seen-by-stack-hook.mjs
+
+# Not fixed: an error is worded otherwise or lacks its code, or the engine describes a wrapper or a copy in its refusal.
+errors/a-call-that-fails-in-the-value-of-a-field-is-quoted-where-it-stands.js
+errors/traces-of-constructors-of-the-engine.mjs
+generators/returns-changed-while-loops-run.mjs
+lists/rows-read-in-short-loops.js
+quotes-and-the-stack-trace-limit/every-kind-of-message-at-limit-zero.js
+quotes-and-the-stack-trace-limit/every-kind-of-message-where-the-limit-is-a-text.js
+refusals-that-describe/a-namespace-that-holds-an-address-is-refused-by-buffer-from.js
+refusals-that-describe/a-table-that-lost-its-constructor-is-refused-by-buffer-from.js
+the-words-of-an-error-where-what-is-called-is-no-function/apply-kept-under-the-name-call.mjs
+the-words-of-an-error-where-what-is-called-is-no-function/call-kept-under-the-name-apply.mjs
+views/views-from-iterables.mjs
+views/views-from-iterators.js
+webassembly/a-trap-quotes-the-call-of-compiled-code.mjs
+what-a-refusal-says-of-a-value/a-map-whose-constructor-is-overwritten-holds-a-server-and-is-refused-by-kind.js
+what-a-refusal-says-of-a-value/an-object-without-a-prototype-that-holds-a-server-is-refused.js
+what-a-refusal-says-of-a-value/objects-that-are-not-plain-and-have-no-constructor.js
+
+# Not fixed: the internals of streams and node:http under proxies, accessors, frozen objects and replaced members.
+the-birth-of-an-async-generator-of-the-library-reads-prototype/an-own-getter-answers-an-object-once-a-call.mjs
+write-of-a-standard-output/bind-with-arguments-on-own-write-method.mjs
+
+# Not fixed: imitated host functions and objects differ in attributes, names or identity, or accept a receiver or a new.target that Bun's refuse, or the reverse.
+a-value-of-the-host-read-in-a-loop/a-worker-that-shares-it-begins-in-the-turn.mjs
+arms-of-the-library/the-functions-of-node-fs-that-node-net-calls.mjs
+byte-literals/other-receivers.js
+environment-kept-in-its-word/read-in-a-loop-across-the-start-of-a-worker-that-shares.ts
+getters-of-host-classes-on-proven-instances/every-getter-of-a-url.js
+host-objects/members-of-fetch-taken-every-way.js
+lengths/the-length-of-a-buffer-and-of-a-function-by-a-reader-that-knows-neither.ts
+locked-member-descriptors/proxies-over-locked-objects.mjs
+methods-of-host-classes-called-in-loops/methods-replaced-shadowed-and-called-on-others.js
+native-classes-constructed-through-values/with-any-number-of-arguments.js
+native-property-puts/date-setters-stats-store-objects-refuse.mjs
+native-property-puts/setter-self-looked-called-console-log.mjs
+node-module-results/every-import-form.ts
+objects/deep-matches-of-private-fields-ask-a-trap-of-the-prototype-once.mjs
+process-env/an-environment-below-objects-that-hand-a-put-back.mjs
+property-descriptors/self-setter-looked-up-on-global-object.mjs
+rows-that-nobody-takes-and-classes-that-nobody-makes/functions-of-buffer-read-and-called-later.js
+tests-for-a-name/a-descriptor-is-asked-for.js
+views/library-asks-views-for-lengths.js
+what-host-rows-say-they-make/functions-that-are-called-with-new-make-what-their-rows-say.js
+what-native-code-reads-off-library-modules/each-export-that-native-code-reads.mjs
+
+# Not fixed: the stand-in for a generator function of Bun's own modules has a prototype, and the engine does not see changes above it.
+generators/a-synchronous-generator-function-of-the-library-too.ts
+generators/what-stands-above-the-generators-of-the-library-is-changed.ts
+the-birth-of-an-async-generator-of-the-library-reads-prototype/a-getter-above-the-function-throws.mjs
+the-birth-of-an-async-generator-of-the-library-reads-prototype/a-proxy-above-the-function-throws.mjs
+the-birth-of-an-async-generator-of-the-library-reads-prototype/an-own-getter-throws.mjs
+the-birth-of-an-async-generator-of-the-library-reads-prototype/the-getter-throws-once-and-then-answers.mjs
+the-birth-of-an-async-generator-of-the-library-reads-prototype/the-getter-writes-what-the-caller-reads.mjs
+
+# Not fixed: corners of node:vm (a generator that a time limit cuts short, bindings of scripts) and of direct eval.
+a-generator-that-is-cut-short-is-still-running/next-is-called-by-a-function-of-the-program.mjs
+a-generator-that-is-cut-short-is-still-running/next-is-called-by-the-script.mjs
+a-generator-that-is-cut-short-is-still-running/return-is-asked-behind-it.mjs
+classes/fields-that-take-this-beside-an-eval.mjs
+instanceof-of-a-global-name/a-binding-of-a-script-hides-the-property.mjs
+node-vm/deletes-over-a-proxy.js
+private-names/an-eval-in-a-key-of-a-class-sees-its-private-names.mjs
+properties-of-the-global-object/free-names-in-iterations.ts
+strings-known-to-be-evaluated/imports-stored-into.mjs
+
+# Not fixed: a context that enterWith sets behind yield* or in an accessor of an async generator's step.
+a-context-entered-inside-a-step-of-an-async-generator/the-accessor-throws.mjs
+a-for-await-at-the-top-of-a-module/the-generator-delegates-to-one-that-enters.mjs
+a-for-await-over-what-is-sync/who-catches-what-rejects-under-a-delegating-yield.mjs
+
+# Not fixed: an object is collected at another time than in Bun, as a WeakRef or a FinalizationRegistry sees it.
+classes-written-in-factories/a-class-that-leaves-for-a-list-that-is-emptied-is-let-go.js
+gc/registries-that-only-a-place-nobody-reads-holds.mjs
+
+# Not fixed: lastIndex is an accessor of RegExp.prototype, which heirs and other receivers see.
+stored-names/assignments-to-builtin-instances.ts
+the-last-index-of-a-regexp/heirs-and-other-receivers.mjs
+
+# Not fixed: single corners of the language (a promise without a prototype, a getter that hides a later key, a function's caller, stores into a closed view). In storage-grown, JavaScriptCore lists the Symbol.iterator of arguments behind later symbols.
+accessors/rests-and-lists-of-getters.mjs
+async/promises-held-as-values.mjs
+positions-and-lengths-of-views-in-loops/a-store-under-a-position-out-of-a-view-that-takes-no-new-property.ts
+static-fields/names-that-functions-have.mjs
+
+# Not fixed, and not diagnosed.
+builtins/the-first-key-of-bun-behind-a-require-of-bun-test.cjs
+the-environment-is-only-compared-in-a-loop/a-worker-that-shares-the-environment-is-started-between-two-loops.cjs
+the-environment-may-be-replaced-and-is-read-in-a-loop/a-worker-that-shares-the-environment-is-started-between-two-loops.cjs

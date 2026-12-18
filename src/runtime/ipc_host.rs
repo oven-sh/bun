@@ -122,6 +122,9 @@ pub(crate) fn do_send(
     }
 
     let original_message = message;
+    // For a handle of the static tier: its descriptor, and whether it closes once it is sent.
+    #[cfg(not(windows))]
+    let mut static_handle = None;
     if !handle.is_undefined_or_null() {
         let serialized_array: JSValue =
             IPC::ipc_serialize(global_object, message, handle, options_)?;
@@ -132,12 +135,30 @@ pub(crate) fn do_send(
             let serialized_message = serialized_array.get_index(global_object, 1)?;
             handle = serialized_handle;
             message = serialized_message;
+            #[cfg(not(windows))]
+            if serialized_array.get_length(global_object)? > 2 {
+                let fd = serialized_array.get_index(global_object, 2)?;
+                let closes = serialized_array.get_index(global_object, 3)?.to_boolean();
+                if fd.is_number() && fd.to_int32() >= 0 {
+                    static_handle = Some((bun_sys::Fd::from_native(fd.to_int32()), closes));
+                }
+            }
         }
     }
 
     let mut zig_handle: Option<Handle> = None;
     let mut pause_target = JSValue::UNDEFINED;
     let mut dup_err: Option<bun_sys::Error> = None;
+    #[cfg(not(windows))]
+    if let Some((fd, closes)) = static_handle {
+        if closes {
+            pause_target = handle;
+        }
+        match Handle::init_dup(fd, handle, closes) {
+            Ok(h) => zig_handle = Some(h),
+            Err(e) => dup_err = Some(e),
+        }
+    }
     if !handle.is_undefined_or_null() {
         if let Some(listener) = Listener::from_js(&handle) {
             log!("got listener");

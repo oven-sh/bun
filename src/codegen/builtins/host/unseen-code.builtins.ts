@@ -73,6 +73,7 @@ const seenCodeEntries = [
   "native:NewCppFunction:ModuleGraph.cpp:jsFunctionModuleGraphOfFrame",
   "native:NewCppFunction:NodeModuleModule.cpp:jsFunctionIsModuleResolveFilenameSlowPathEnabled",
   "native:NewCppFunction:NodeVM.cpp:jsFunctionSetNewContextsHaveGC",
+  "native:NewCppFunction:ObjectBindings.cpp:jsFunctionLikenessOf",
   "native:Bindgen:Worker.bind.ts:postMessageToParent",
   "native:NewCppFunction:node/NodeTimers.cpp:functionSetImmediate",
   "native:Bindgen:napi_body.bind.ts:threadsafeFunctionLiveCount",

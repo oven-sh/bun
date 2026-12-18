@@ -1,0 +1,89 @@
+import { describe, expect, test } from "bun:test";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+
+const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
+const PROGRAMS = join(import.meta.dir, "system");
+
+/** A program starts in an empty directory. It can run its peers, which are in system/peers, with plain Bun. */
+async function run(cmd: string[], variables = {}) {
+  using cwd = tempDir("bun-static-system", {});
+  const env = { ...bunEnv, PLAIN_BUN: bunExe(), PEERS: join(PROGRAMS, "peers"), ...variables };
+  await using proc = Bun.spawn({ cmd: isASAN ? ["setarch", "-R", ...cmd] : cmd, stderr: "pipe", env, cwd: `${cwd}` });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return { stdout, stderr: stderr.replace(/^collections.*\n/gm, ""), exitCode };
+}
+
+describe.concurrent.skipIf(!hasTier)("the system library", () => {
+  test.each(readdirSync(PROGRAMS).filter(name => /(?<!^common)\.js$/.test(name)))("%s", async name => {
+    using directory = tempDir("bun-static-system", {});
+    const [source, output] = [join(PROGRAMS, name), `${directory}/main`];
+    const checkpoints = readFileSync(source, "utf8").match(/\bcheckpoint\b/g)?.length ?? 1;
+    // Only the second reuses memory.
+    for (const flags of [["--check"], []]) {
+      const cli = join(import.meta.dir, "../cli.ts");
+      const built = await run([bunExe(), cli, source, "-o", output, "--without", "inference", ...flags]);
+      expect(built).toMatchObject({ exitCode: 0 });
+      for (let at = 0; at <= checkpoints; at++) {
+        const variables = at ? { ENGINE_AT: `${at}` } : { BUN_STATIC_STATS: "requests" };
+        const expected = await run([bunExe(), source], variables);
+        expect(expected).toMatchObject({ stderr: "", exitCode: 0 });
+        expect({ at, ...(await run([output], variables)) }).toEqual({ at, ...expected });
+      }
+    }
+  });
+});
+
+test.concurrent.skipIf(!hasTier)("the options of Bun hold without the engine", async () => {
+  using directory = tempDir("bun-static-system", {});
+  const [source, ours, theirs] = [join(PROGRAMS, "peers/options.js"), `${directory}/ours`, `${directory}/theirs`];
+  const options = ["--zero-fill-buffers", "--tls-min-v1.3", "--max-http-header-size=999"];
+  const build = [bunExe(), join(import.meta.dir, "../cli.ts"), source, "-o", ours, "--without", "inference"];
+  expect((await run([...build, "--exec-argv=--expose-gc"])).stderr).toBe(
+    "error: static code would ignore --expose-gc\n",
+  );
+  for (const command of [
+    [...build, ...options.map(word => `--exec-argv=${word}`)],
+    [bunExe(), "build", "--compile", source, "--outfile", theirs, `--compile-exec-argv=${options.join(" ")}`],
+  ])
+    expect(await run(command)).toMatchObject({ exitCode: 0 });
+  for (const variables of [
+    { BUN_STATIC_STATS: "1" },
+    { BUN_STATIC_STATS: "1", BUN_OPTIONS: "--use-openssl-ca", SSL_CERT_FILE: "/dev/null" },
+    { ENGINE_AT: "1", BUN_OPTIONS: "--smol" },
+    { BUN_OPTIONS: "--tls-max-v1.2" },
+    { BUN_OPTIONS: "--max-http-header-size=99" },
+    { BUN_OPTIONS: "--no-deprecation" },
+  ])
+    expect(await run([ours, "--version"], variables)).toEqual(await run([theirs, "--version"], variables));
+  expect((await run([ours], { ENGINE_AT: "1", BUN_STATIC_STATS: "1" })).stderr).toContain("starting the engine");
+  // Plain Bun heeds this one, but its executables do not.
+  expect((await run([ours], { BUN_OPTIONS: "--dns-result-order=ipv4first" })).stdout).toContain(`999,"ipv4first"`);
+});
+
+test.concurrent.skipIf(!hasTier)("Bun.serve with the engine's streams", async () => {
+  using directory = tempDir("bun-static-system", {});
+  const [source, output] = [join(PROGRAMS, "peers/served.js"), `${directory}/main`];
+  const build = [bunExe(), join(import.meta.dir, "../cli.ts"), source, "-o", output, "--without", "inference"];
+  expect(await run([...build, "--check"])).toMatchObject({ exitCode: 0 });
+  expect(await run([output])).toEqual({ ...(await run([bunExe(), source])), exitCode: 0 });
+});
+
+test.concurrent.skipIf(!hasTier)("the static loop is a guest of the engine", async () => {
+  using directory = tempDir("bun-static-system", {});
+  const [source, output] = [join(import.meta.dir, "guest-loop.js"), `${directory}/main`];
+  const cli = join(import.meta.dir, "../cli.ts");
+  expect(await run([bunExe(), cli, source, "-o", output, "--without", "inference"])).toMatchObject({ exitCode: 0 });
+  const places = ["input", "first", "early"].flatMap(name =>
+    ["", " tick", " job", " late tick"].map(end => name + end),
+  );
+  for (const place of [...places, "throw"]) {
+    const [ours, { stdout, exitCode }] = await Promise.all([run([output, place]), run([bunExe(), source, place])]);
+    expect({ place, ...ours }).toMatchObject({ place, stdout, exitCode });
+  }
+  // There are 200 timeouts.
+  const { stderr } = await run([output, "nowhere"], { BUN_STATIC_STATS: "requests" });
+  expect(stderr).toContain("starting the engine");
+  expect(stderr.split("request: startTimer").length).toBeLessThan(80);
+});

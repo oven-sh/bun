@@ -570,7 +570,7 @@ impl Expect {
         let global_this = m.global;
         let vm = global_this.bun_vm();
 
-        if !value.js_type().is_function() {
+        if !value.is_function() {
             if m.promise() != Promise::None {
                 return Ok(Received::Thrown(value));
             }
@@ -1132,7 +1132,7 @@ impl Expect {
 
             while let Some((matcher_name, matcher_fn)) = iter.next()? {
 
-                if !matcher_fn.js_type().is_function() {
+                if !matcher_fn.is_function() {
                     // `import * as matchers` from a CommonJS package adds these two keys.
                     if matcher_name.eq_ascii(b"default") || matcher_name.eq_ascii(b"__esModule") {
                         continue;
@@ -1347,7 +1347,7 @@ impl Expect {
 
     fn custom_matcher_fn(global_this: &JSGlobalObject, func: JSValue) -> JsResult<JSValue> {
         let matcher_fn: JSValue = get_custom_matcher_fn(func, global_this).unwrap_or(JSValue::UNDEFINED);
-        if !matcher_fn.js_type().is_function() {
+        if !matcher_fn.is_function() {
             return Err(global_this.throw(format_args!(
                 "Internal consistency error: failed to retrieve the matcher function for a custom matcher!"
             )));
@@ -1825,7 +1825,7 @@ impl ExpectCustomAsymmetricMatcher {
             )));
         };
         matcher_fn.ensure_still_alive();
-        if !matcher_fn.js_type().is_function() {
+        if !matcher_fn.is_function() {
             return Err(global_this.throw(format_args!(
                 "Internal consistency error: the ExpectCustomMatcher(matcherFn) is not a function!"
             )));
@@ -1915,7 +1915,7 @@ impl ExpectCustomAsymmetricMatcher {
             Err(e) => return Self::maybe_clear(global_this, e, dont_throw),
         };
         if let Some(fn_value) = fn_value {
-            if fn_value.js_type().is_function() {
+            if fn_value.is_function() {
                 let Some(captured_args) = js_ExpectCustomAsymmetricMatcher::captured_args_get_cached(this_value) else { return Ok(false) };
                 let args_len = match captured_args.get_length(global_this) {
                     Ok(n) => n,

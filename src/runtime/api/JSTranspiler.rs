@@ -81,6 +81,7 @@ pub(crate) struct Config {
     pub(crate) minify_restructure: bool,
     pub(crate) no_macros: bool,
     pub(crate) repl_mode: bool,
+    pub(crate) static_tier_source_map: bool,
 }
 
 impl Default for Config {
@@ -107,6 +108,7 @@ impl Default for Config {
             minify_restructure: false,
             no_macros: false,
             repl_mode: false,
+            static_tier_source_map: false,
         }
     }
 }
@@ -364,6 +366,10 @@ impl Config {
 
         if let Some(flag) = object.repl_mode {
             self.repl_mode = flag;
+        }
+
+        if let Some(flag) = object.static_tier_source_map {
+            self.static_tier_source_map = flag;
         }
 
         if let Some(minify) = &object.minify {
@@ -1191,12 +1197,21 @@ impl JSTranspiler {
         buffer_writer.reset();
         let mut printer = JSPrinter::BufferPrinter::init(buffer_writer);
         // Same per-call `arena` that `parse()` used.
-        if let Err(err) = self.transpiler.get().print(
-            &arena,
-            parse_result,
-            &mut printer,
-            Transpiler::transpiler::PrintFormat::EsmAscii,
-        ) {
+        let transpiler = self.transpiler.get();
+        let format = Transpiler::transpiler::PrintFormat::EsmAscii;
+        let printed = if self.config.static_tier_source_map {
+            transpiler.print_with_source_map(
+                &arena,
+                parse_result,
+                &mut printer,
+                format,
+                &InlineSourceMap,
+                None,
+            )
+        } else {
+            transpiler.print(&arena, parse_result, &mut printer, format)
+        };
+        if let Err(err) = printed {
             self.buffer_writer.set(Some(printer.ctx));
             return Err(global.throw_error(err, "Failed to print code"));
         }
@@ -1206,6 +1221,26 @@ impl JSTranspiler {
         let result = bun_string_jsc::create_utf8_for_js(global, buffer_writer.written());
         self.buffer_writer.set(Some(buffer_writer));
         result
+    }
+}
+
+struct InlineSourceMap;
+
+impl JSPrinter::OnSourceMapChunk for InlineSourceMap {
+    fn on_source_map_chunk(
+        &self,
+        chunk: bun_sourcemap::Chunk,
+        source: &bun_ast::Source,
+        output: &mut bun_core::MutableString,
+        _: Option<&JSPrinter::analyze_transpiled_module::ModuleInfo>,
+    ) -> JSPrinter::Result<()> {
+        let mut json = bun_core::MutableString::init_empty();
+        chunk
+            .print_source_map_contents_from_internal::<true>(source, &mut json, true)
+            .map_err(|_| JSPrinter::Error::WriteFailed)?;
+        output.append(b"\n//# sourceMappingURL=data:application/json;base64,");
+        bun_base64::encode_append(&mut output.list, &json.list);
+        Ok(())
     }
 }
 

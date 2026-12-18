@@ -628,6 +628,17 @@ pub enum CreatePtyError {
     NotSupported,
 }
 
+/// For `packages/bun-static/runtime/system/terminal.js`, which then owns the master and the slave.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticTier__openTerminal(cols: u16, rows: u16, ends: &mut [c_int; 2]) -> bool {
+    let Ok(pty) = create_pty(cols, rows) else {
+        return false;
+    };
+    *ends = [pty.master, pty.slave].map(|it| it.into_raw().native());
+    true
+}
+
 fn create_pty(cols: u16, rows: u16) -> Result<PtyResult, CreatePtyError> {
     #[cfg(unix)]
     {

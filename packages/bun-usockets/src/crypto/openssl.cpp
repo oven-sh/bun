@@ -924,6 +924,16 @@ static X509_STORE *us_ssl_ctx_get_own_cert_store(SSL_CTX *ctx) {
   return store;
 }
 
+/* A long `ca` list mostly repeats the bundled roots, which are known to parse. */
+static bool us_certificate_parses(CRYPTO_BUFFER *der) {
+  const uint8_t *const *roots;
+  const size_t *lens;
+  for (size_t i = 0, count = us_bundled_root_certs_der(&roots, &lens); i < count; i++) {
+    if (lens[i] == CRYPTO_BUFFER_len(der) && memcmp(roots[i], CRYPTO_BUFFER_data(der), lens[i]) == 0) return true;
+  }
+  return us_x509_ptr{X509_parse_from_buffer(der)} != nullptr;
+}
+
 /* The `ca` option: every CERTIFICATE block of `content` as DER into `certs`. User-supplied certificates are validated
  * with a full parse here so a bad one fails the context rather than a later handshake; the parsed object is dropped and
  * the store keeps the DER lazily. Returns the number appended, or -1 for content that is not PEM or whose first
@@ -944,7 +954,7 @@ static int us_collect_ca_pem(SSL_CTX *ctx, const char *content, STACK_OF(CRYPTO_
     }
     us_unique_ptr<uint8_t, OPENSSL_free> der{out};
     us_crypto_buffer_ptr buf{CRYPTO_BUFFER_new(der.get(), der_len, NULL)};
-    if (buf == NULL || !us_x509_ptr{X509_parse_from_buffer(buf.get())} || !sk_CRYPTO_BUFFER_push(certs, buf.get())) {
+    if (buf == NULL || !us_certificate_parses(buf.get()) || !sk_CRYPTO_BUFFER_push(certs, buf.get())) {
       if (count == 0) count = -1;
       break;
     }

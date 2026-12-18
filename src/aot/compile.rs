@@ -55,7 +55,7 @@ use crate::load::contents::entry_points::{
     NameOfLoad, is_relative_path, join_below_root, name_from_working_directory,
 };
 use crate::load::contents::worker_entries::{find_file_named_as_in_executable, source_path_of};
-use crate::load::host::FilesReadByModules;
+use crate::load::host::{FilesReadByModules, UnreachedFile};
 use crate::load::source_provider::{PathsOfProgram, SourceProvider};
 use crate::load::{PerProject, ProgramFile, ProjectId, Sources, host_platform};
 use crate::module_keys::is_name_of_text;
@@ -219,6 +219,8 @@ pub(crate) struct LoadedBuild<'b, 's> {
     pub finish_asset_reads: &'b dyn Fn(),
     /// `LoadHost::files_read_by_modules` of the application.
     pub files_read_by_modules: &'b dyn Fn() -> FilesReadByModules,
+    /// `LoadHost::unreached_files` of the application.
+    pub unreached_files: &'b dyn Fn() -> Vec<UnreachedFile>,
     pub known_library_regions: &'b dyn Fn() -> Option<KnownRegions>,
 }
 

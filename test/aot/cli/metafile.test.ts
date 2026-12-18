@@ -216,6 +216,18 @@ eval("(() => r('./" + text("${folder}/dir/name.txt")[0] + ".node'))");
             }),
             listed: ["k.mjs", "unused.mjs", "dir/data.txt"],
           },
+          "a module that only a module which is left out imports": {
+            files: () => ({
+              "main.mjs": `import { known } from "./k.mjs";\nif (!known) import("./unused.mjs");\n`,
+              "k.mjs": "export const known = true;\n",
+              "unused.mjs": `import "./inner.mjs";\nimport "./nothing.mjs";\nconsole.log(2);\n`,
+              "inner.mjs": `import file from "./data.txt" with { type: "file" };\nconsole.log(file);\n`,
+              "nothing.mjs": "console.log(3);\n",
+              "data.txt": "data\n",
+            }),
+            listed: ["k.mjs", "unused.mjs", "inner.mjs", "data.txt"],
+            notListed: ["nothing.mjs"],
+          },
           "a module that is left out behind another one": {
             files: () => ({
               "main.mjs": unused,
@@ -344,8 +356,9 @@ if (settings.level === "high") console.log("high");
     () =>
       slot(async () => {
         using dir = tempDir("aot-metafile-database-log", {
-          "main.mjs": `import db from "./data.db" with { type: "sqlite", embed: "true" };
-console.log(db.query("select value from kept").get().value);
+          "main.mjs": `import { Database } from "bun:sqlite";
+import path from "./data.db" with { type: "file" };
+console.log(new Database(path, { readonly: true }).query("select value from kept").get().value);
 `,
         });
         const folder = String(dir);

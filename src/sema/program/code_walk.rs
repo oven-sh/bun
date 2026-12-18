@@ -320,6 +320,14 @@ impl<'a, 's: 'r, 'r> CodeLoadContext<'a, 's, 'r> {
             parsed,
             steps,
         } = ordered.expect("the files were put in order");
+        // `order_files()` has taken the others.
+        for file in &state.files {
+            if let Some(parsed) = &file.parsed {
+                let mut loads = parsed.code.targets.iter().map(|target| target.key.path);
+                let payload = parsed.payload.as_ref();
+                (self.host).note_unreached_file(file.target.key.path, payload, &mut loads);
+            }
+        }
         logged.end("files of code: their order, beside the look for stale files");
 
         let updates = entries.iter().map(|entry| {

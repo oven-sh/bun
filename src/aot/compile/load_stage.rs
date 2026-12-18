@@ -1147,6 +1147,7 @@ impl<'a> Build<'a> {
             is_held_only_for_loads_by_unknown_names: roots.is_held_only_for_loads_by_unknown_names,
             finish_asset_reads: project.finish_asset_reads,
             files_read_by_modules: &|| host.files_read_by_modules(),
+            unreached_files: &|| host.unreached_files(),
             known_library_regions: &|| {
                 let reach = runtime_host.reach.as_ref()?;
                 let files = runtime.files();

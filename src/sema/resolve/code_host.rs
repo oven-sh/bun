@@ -74,6 +74,15 @@ pub trait CodeHost: Host {
 
     fn note_guesses_left_out(&self, _file_whose_loader_decides_its_kind: Option<&[u8]>) {}
 
+    /// The load has read the file, but nothing in the program loads it in the end: a constant of another file rules its import out.
+    fn note_unreached_file(
+        &self,
+        _path: &[u8],
+        _payload: Option<&HostPayload>,
+        _loads: &mut dyn Iterator<Item = &[u8]>,
+    ) {
+    }
+
     /// True if the file, which has no known extension, parses as code.
     fn is_code(&self, _path: &[u8]) -> bool {
         true

@@ -4,7 +4,7 @@ use crate::ir::generated::ModuleRequestKind;
 use crate::ir::{Id, LayoutId, Program};
 use crate::link::ProgramModule;
 use crate::load::file_size;
-use crate::load::host::FilesReadByModules;
+use crate::load::host::{FilesReadByModules, UnreachedFile};
 use crate::load::module_paths::compute_display_path;
 use crate::load::sources::parsed_source;
 use crate::load::{EntryPointKind, ProgramFile, ProjectId, SourceKind, Sources, is_host_path};
@@ -72,10 +72,22 @@ pub(super) fn collect_module_list(
         .collect();
 
     let files_read = (loaded.files_read_by_modules)();
-    for file in find_files_that_chose_others(files, sources, &files_read, &listed_files) {
+    let (found, chosen) = find_files_that_chose_others(files, sources, &files_read, &listed_files);
+    for file in found {
         input_of_file[file.idx()] = Some(listed_files.len() as u32);
         listed_files.push(file);
     }
+
+    let name_of = |file: FileId| files.module(file).file_name();
+    let compiled = files.compiled_files().iter().copied();
+    let compiled: FxHashSet<&[u8]> = compiled.map(name_of).collect();
+    let mut unreached = (loaded.unreached_files)();
+    unreached.retain(|file| !compiled.contains(&file.path[..]));
+    let chosen = chosen.into_iter().map(name_of).collect();
+    let unreached = find_unreached_files_that_chose_others(&unreached, &files_read, chosen);
+    let unreached = unreached.into_iter();
+    let unreached = unreached.map(|it| (it.display_path.clone(), it.byte_count as u64));
+    let unreached: Vec<(Vec<u8>, u64)> = unreached.collect();
 
     let collector = Collector {
         files,
@@ -112,6 +124,7 @@ pub(super) fn collect_module_list(
         let size = file_size(&path).unwrap_or(0);
         (compute_display_path(project_root, &path).into_vec(), size)
     });
+    list.add_files(unreached);
     list.add_files(files_read.collect());
     ListedModules {
         list,
@@ -120,13 +133,13 @@ pub(super) fn collect_module_list(
 }
 
 /// The modules that are left out, but had a say in what the executable holds: the build has read a file to evaluate their code, or they
-/// alone load a file that is embedded or listed. So has a module that loads one of them.
+/// alone load a file that is embedded or listed. So has a module that loads one of them. The second list has the files that they load, too.
 fn find_files_that_chose_others(
     files: &Files<'_>,
     sources: &Sources,
     files_read: &FilesReadByModules,
     listed: &[FileId],
-) -> Vec<FileId> {
+) -> (Vec<FileId>, FxHashSet<FileId>) {
     let loaded_by = |file: FileId| {
         let answers = files.compiled(file).map_or(&[][..], |it| it.code_answers);
         answers.iter().flat_map(|answer| match answer {
@@ -145,11 +158,8 @@ fn find_files_that_chose_others(
         .flat_map(|&file| loaded_by(file))
         .copied()
         .collect();
-    let is_embedded = |file: FileId| {
-        matches!(
-            sources.loader(file),
-            Loader::File | Loader::Html | Loader::Napi | Loader::SqliteEmbedded | Loader::Wasm
-        )
+    let is_embedded_for_others = |file: &FileId| {
+        is_embedded_under(sources.loader(*file)) && !loaded_by_program.contains(file)
     };
     chosen.retain(|&file| {
         sources.kind(file) == SourceKind::Data && !loaded_by_program.contains(&file)
@@ -158,19 +168,57 @@ fn find_files_that_chose_others(
     loop {
         let chooses = |file: FileId| {
             files_read.contains_key(files.module(file).file_name())
-                || loaded_by(file).any(|loaded| {
-                    chosen.contains(loaded)
-                        || is_embedded(*loaded) && !loaded_by_program.contains(loaded)
-                })
+                || loaded_by(file)
+                    .any(|loaded| chosen.contains(loaded) || is_embedded_for_others(loaded))
         };
         let (added, rest): (Vec<FileId>, Vec<FileId>) =
             left_out.into_iter().partition(|&file| chooses(file));
         if added.is_empty() {
-            return found;
+            let embedded = found.iter().flat_map(|&file| loaded_by(file));
+            chosen.extend(embedded.filter(|file| is_embedded_for_others(file)));
+            return (found, chosen);
         }
         chosen.extend(&added);
         found.extend(added);
         left_out = rest;
+    }
+}
+
+fn is_embedded_under(loader: Loader) -> bool {
+    matches!(
+        loader,
+        Loader::File | Loader::Html | Loader::Napi | Loader::SqliteEmbedded | Loader::Wasm
+    )
+}
+
+/// `find_files_that_chose_others` among the files that the program doesn't have any more. `chosen` are the paths of those that it found.
+fn find_unreached_files_that_chose_others<'f>(
+    unreached: &'f [UnreachedFile],
+    files_read: &FilesReadByModules,
+    mut chosen: FxHashSet<&'f [u8]>,
+) -> Vec<&'f UnreachedFile> {
+    let embedded = unreached.iter();
+    let embedded =
+        embedded.filter(|it| it.kind == SourceKind::Data && is_embedded_under(it.loader));
+    chosen.extend(embedded.map(|it| &it.path[..]));
+    let modules = unreached.iter();
+    let mut modules: Vec<&UnreachedFile> = modules
+        .filter(|it| it.kind == SourceKind::Program)
+        .collect();
+    let mut found = Vec::new();
+    loop {
+        let chooses = |file: &&UnreachedFile| {
+            files_read.contains_key(&file.path)
+                || file.loads.iter().any(|path| chosen.contains(&path[..]))
+        };
+        let (added, rest): (Vec<&UnreachedFile>, Vec<&UnreachedFile>) =
+            modules.into_iter().partition(chooses);
+        if added.is_empty() {
+            return found;
+        }
+        chosen.extend(added.iter().map(|it| &it.path[..]));
+        found.extend(added);
+        modules = rest;
     }
 }
 

@@ -207,6 +207,17 @@ impl FileTakenByType {
 
 pub(crate) type FilesReadByModules = FxHashMap<Vec<u8>, BTreeSet<Vec<u8>>>;
 
+/// See `CodeHost::note_unreached_file`.
+#[derive(Clone)]
+pub(crate) struct UnreachedFile {
+    pub path: Vec<u8>,
+    pub display_path: Vec<u8>,
+    pub kind: SourceKind,
+    pub loader: Loader,
+    pub byte_count: usize,
+    pub loads: Vec<Vec<u8>>,
+}
+
 pub(crate) struct LoadHost<'a> {
     disk: &'a Disk,
     input: LoadHostInput<'a>,
@@ -221,6 +232,8 @@ pub(crate) struct LoadHost<'a> {
     sizes_of_embedded_texts: Guarded<FxHashMap<Vec<u8>, usize>>,
     /// For a metafile: the files that the build has read to evaluate code of a module, by the path of the module.
     files_read_by_modules: Guarded<FilesReadByModules>,
+    /// For a metafile.
+    unreached_files: Guarded<Vec<UnreachedFile>>,
     guesses_left_out: Guarded<Option<Option<Vec<u8>>>>,
     resolves_whose_folders_bring_nothing: Guarded<FxHashSet<ResolveWhoseFoldersBringNothing>>,
     found_entry_point_paths: Guarded<Vec<Vec<u8>>>,
@@ -502,6 +515,7 @@ impl<'a> LoadHost<'a> {
             files_taken_by_types: Guarded::new(FxHashSet::default()),
             sizes_of_embedded_texts: Guarded::new(FxHashMap::default()),
             files_read_by_modules: Guarded::new(FilesReadByModules::default()),
+            unreached_files: Guarded::new(Vec::new()),
             guesses_left_out: Guarded::new(None),
             resolves_whose_folders_bring_nothing: Guarded::new(FxHashSet::default()),
             found_entry_point_paths: Guarded::new(Vec::new()),
@@ -563,6 +577,10 @@ impl<'a> LoadHost<'a> {
 
     pub(crate) fn files_read_by_modules(&self) -> FilesReadByModules {
         self.files_read_by_modules.lock().clone()
+    }
+
+    pub(crate) fn unreached_files(&self) -> Vec<UnreachedFile> {
+        self.unreached_files.lock().clone()
     }
 
     pub(crate) fn files_taken_by_types(&self) -> Vec<FileTakenByType> {
@@ -1561,6 +1579,33 @@ impl CodeHost for LoadHost<'_> {
     fn note_guesses_left_out(&self, file_whose_loader_decides_its_kind: Option<&[u8]>) {
         let file = file_whose_loader_decides_its_kind.map(<[u8]>::to_vec);
         self.guesses_left_out.lock().get_or_insert(file);
+    }
+
+    fn note_unreached_file(
+        &self,
+        path: &[u8],
+        payload: Option<&HostPayload>,
+        loads: &mut dyn Iterator<Item = &[u8]>,
+    ) {
+        if !self.input.options.lists_modules {
+            return;
+        }
+        let source = payload.and_then(|it| it.downcast_ref::<ParsedSource>());
+        let Some(source) = source else {
+            return;
+        };
+        let display_path = match &source.plugin_module {
+            Some(name) => [&name.namespace[..], b":", &name.path[..]].concat(),
+            None => self.display_path_of(path).into_vec(),
+        };
+        self.unreached_files.lock().push(UnreachedFile {
+            path: path.to_vec(),
+            display_path,
+            kind: source.kind,
+            loader: source.loader,
+            byte_count: source.byte_count,
+            loads: loads.map(<[u8]>::to_vec).collect(),
+        });
     }
 
     fn note_file_left_out(

@@ -90,7 +90,8 @@ export function parseLog(raw) {
       emit(ts);
       // Retry/error headers (`... - code 1`, `... [attempt #2]`) are not file
       // paths; treat them as a delimiter so the preceding span closes cleanly.
-      const title = hdr[2].trim();
+      // A further try that has passed says its seconds behind its mark: `<path> [attempt #2] (X.XXs)`.
+      const title = hdr[2].trim().replace(/ \[attempt #\d+\](?= \(\d)/, "");
       const timed = /^(.+\.(?:[cm]?[jt]sx?|json)) \((\d+(?:\.\d+)?)s\)$/.exec(title);
       if (timed) {
         out.push([timed[1], Math.round(parseFloat(timed[2]) * 1000)]);

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { isPhaseGroupHeader } from "../../scripts/ci-log-phase.mjs";
+import { isPhaseGroupHeader, outputOfFailedTry, startedLine } from "../../scripts/ci-log-phase.mjs";
 import { parseLog } from "../../scripts/ci-slowest-tests";
 import { entryOfProgram, parseLog as parseDurations } from "../../scripts/update-test-durations.mjs";
 
@@ -168,6 +168,90 @@ describe("phase-header boundary", () => {
     [false, `--- [52/829] test/a.test.ts`],
   ])("%p %s", (expected, body) => {
     expect(isPhaseGroupHeader(body)).toBe(expected);
+  });
+});
+
+describe("the phase of the files that build many executables", () => {
+  // runner.node.ts prints the title of such a file when the file has ended. A job that stops in the middle never
+  // gets there, so a file's first try begins with a line that is no title.
+  const started = (path: string) => gray(startedLine(path));
+  const phase = (withStarts: boolean) =>
+    [
+      bk(0, `--- ${gray("[1/6]")} test/before.test.ts`),
+      bk(1000, `--- Running 4 files that build many executables (2-wide)`),
+      ...(withStarts ? [bk(1001, started("test/aot/a.test.ts")), bk(1002, started("test/aot/b.test.ts"))] : []),
+      bk(31000, `${gray("[2/6]")} test/aot/a.test.ts ${gray("(30.00s)")}`),
+      ...(withStarts ? [bk(31001, started("test/aot/c.test.ts"))] : []),
+      bk(41000, `\x1b[33m[3/6] test/aot/b.test.ts - code 1\x1b[0m`),
+      // What the try that failed printed, as the runner writes it: indented. A line of it that reads like a
+      // title of the phase is none.
+      bk(41001, `  bun test v1.5.0`),
+      bk(41002, `  [9/9] test/aot/printed-by-a-test.test.ts (99.00s)`),
+      bk(41003, `  ......`),
+      bk(50000, `${gray("[3/6]")} test/aot/b.test.ts ${gray("[attempt #2]")}`),
+      bk(56000, `${gray("[4/6]")} test/aot/c.test.ts ${gray("(25.00s)")}`),
+      ...(withStarts ? [bk(56001, started("test/aot/d.test.ts"))] : []),
+      bk(70000, `${gray("[3/6]")} test/aot/b.test.ts ${gray("[attempt #2]")} ${gray("(20.00s)")}`),
+      bk(80000, `${gray("[5/6]")} test/aot/d.test.ts ${gray("(24.00s)")}`),
+      bk(80001, `--- ${gray("[6/6]")} test/after.test.ts`),
+      bk(80101, `--- End`),
+    ].join("\r\r\n");
+
+  test("a line that says that a file has started changes no time that either parser reads", () => {
+    const times = Object.fromEntries(parseLog(phase(true)));
+    expect(times).toEqual(Object.fromEntries(parseLog(phase(false))));
+    expect(times).toEqual({
+      "test/before.test.ts": 1000,
+      "test/aot/a.test.ts": 30000,
+      // The 20.00s that the title of its further try says at the end, and the 500 ms at most that the title of
+      // the same try counts for at its start.
+      "test/aot/b.test.ts": 20500,
+      "test/aot/c.test.ts": 25000,
+      "test/aot/d.test.ts": 24000,
+      "test/after.test.ts": 100,
+    });
+    expect(parseDurations(phase(true))).toEqual(parseDurations(phase(false)));
+    expect(parseDurations(phase(true))).toEqual([
+      ["test/before.test.ts", 1000],
+      ["test/aot/a.test.ts", 30000],
+      ["test/aot/c.test.ts", 25000],
+      ["test/aot/b.test.ts", 20000],
+      ["test/aot/d.test.ts", 24000],
+      ["test/after.test.ts", 100],
+    ]);
+  });
+
+  test("what a failed try printed is indented and ends with a line feed", () => {
+    // A title, a line of a further file and the header of a group, as a test could print them. The last line is
+    // one that was written over, and the try was ended in the middle of it.
+    const printed = "bun test v1.5.0\n\n[1/2] a.test.ts (1.00s)\r\nstarted b.test.ts\n--- End\n45%\r90%";
+    expect(outputOfFailedTry(printed).split("\n")).toEqual([
+      "  bun test v1.5.0",
+      "",
+      "  [1/2] a.test.ts (1.00s)\r",
+      "  started b.test.ts",
+      "  --- End",
+      "  45%\r  90%",
+      "",
+    ]);
+    expect([outputOfFailedTry(""), outputOfFailedTry("ended with a line feed\n")]).toEqual([
+      "",
+      "  ended with a line feed\n",
+    ]);
+  });
+
+  test("the runner prints both where a try of such a file begins and where it has failed", () => {
+    const runner = readFileSync(join(import.meta.dir, "..", "..", "scripts", "runner.node.ts"), "utf8");
+    const lines = runner.split(/\r?\n/).map(line => line.trim());
+    const start = 'else console.log(`${getAnsi("gray")}${startedLine(title)}${getAnsi("reset")}`);';
+    expect(lines.slice(lines.indexOf(start) - 1, lines.indexOf(start) + 2)).toEqual([
+      "if (attempt > 1) console.log(grouptitle);",
+      start,
+      "result = await fn(index);",
+    ]);
+    expect(lines.filter(line => line.includes("outputOfFailedTry("))).toEqual([
+      "if (saysDuration && isCI) process.stderr.write(outputOfFailedTry(stdoutPreview));",
+    ]);
   });
 });
 

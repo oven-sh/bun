@@ -16,6 +16,10 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/vi-do-mock-leaves-importers-their-mock.test.ts": {
+    "default": 3900,
+    "asan": 15600
+  },
   "aot/a-mock-reaches-commonjs-files-that-required-a-file-from-disk.test.ts": {
     "default": 4100,
     "asan": 16400

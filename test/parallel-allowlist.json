@@ -2021,6 +2021,7 @@
     "aot/import-phases-in-a-trimmed-executable.test.ts",
     "aot/native-files-of-packages.test.ts",
     "aot/the-export-helper-that-the-bundler-writes-is-known.test.ts",
-    "aot/a-mock-reaches-commonjs-files-that-required-a-file-from-disk.test.ts"
+    "aot/a-mock-reaches-commonjs-files-that-required-a-file-from-disk.test.ts",
+    "aot/vi-do-mock-leaves-importers-their-mock.test.ts"
   ]
 }

@@ -929,5 +929,8 @@ it.each(isWindows ? ["written"] : ["written", "replaced"])(
     const stdout = stdoutWaiter(watchee as Subprocess<"ignore", "pipe", any>);
     await stdout.waitFor("version 2");
     expect(stdout.output()).toContain("version 2");
+    // Windows keeps a folder that a process runs in.
+    watchee.kill("SIGKILL");
+    await watchee.exited;
   },
 );

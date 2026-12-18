@@ -490,32 +490,6 @@ describe("a Dir reads the directory that opendir opened", () => {
     expect(exitCode).toBe(0);
   });
 
-  // A folder that is open holds a descriptor, and the thread pool opens folders faster than a program reads them.
-  it.concurrent("has the thread pool open no more than 64 directories at a time", async () => {
-    const folders: Record<string, Record<string, string>> = {};
-    for (let i = 0; i < 300; i++) folders[`folder-${i}`] = {};
-    using root = tempDir("dir-opens-at-once", folders);
-    const { result, exitCode } = await runCase("opens-at-once", String(root), "--expose-internals");
-    expect(result).toEqual({ opened: 300, mostAtOnce: 64, refused: "ERR_INVALID_ARG_VALUE", withABuffer: 1 });
-    expect(exitCode).toBe(0);
-  });
-
-  // `copy` of fs-extra opens a folder for each entry that it reads and waits for none of them: a level of this tree
-  // is 1,728 folders, and the process may have 256 descriptors.
-  it.skipIf(isWindows).concurrent("opens every folder of a wide tree with few descriptors", async () => {
-    const level = (below: () => object) => Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`d${i}`, below()]));
-    using root = tempDir("dir-fan-out", level(() => level(() => level(() => ({})))));
-    await using proc = Bun.spawn({
-      cmd: ["sh", "-c", 'ulimit -n 256 && exec "$0" "$@"', bunExe(), fixture, "fan-out", String(root)],
-      env: bunEnv,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    expect({ stdout: stdout.trim(), stderr }).toEqual({ stdout: "1884", stderr: "" });
-    expect(exitCode).toBe(0);
-  });
-
   it.skipIf(!isLinux).concurrent("holds one descriptor from the open until the end of the directory", async () => {
     using root = tempDir("dir-descriptors", { "1.txt": "", "2.txt": "", "3.txt": "", nested: { "4.txt": "" } });
     const { result, exitCode } = await runCase("descriptors", String(root));

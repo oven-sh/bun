@@ -631,7 +631,9 @@ var access = function access(path, mode, callback?) {
     }
     validateFunction(callback, "callback");
     // Unlike node, an invalid `bufferSize` throws here and not when the directory has been opened.
-    openDir(path, copyDirOptions(options), wrapFsCallback(callback));
+    options = copyDirOptions(options);
+    callback = wrapFsCallback(callback);
+    fs.opendirCb((err, handle) => (err ? callback(err) : callback(null, new Dir(handle, path, options))), path);
   };
 
 var kCustomPromisifiedSymbol = Symbol.for("nodejs.util.promisify.custom");
@@ -1042,39 +1044,6 @@ function copyDirOptions(options): DirOptions {
   const { bufferSize } = copy;
   if (bufferSize !== undefined) validateInteger(bufferSize, "options.bufferSize", 1);
   return copy;
-}
-
-// A program that opens a folder for each entry it is handed (`copy` of fs-extra) asks for every folder of a level of
-// its tree at once. The thread pool would open them all before it reads the first one, and each one that is open holds
-// a descriptor. So the pool has no more than this many opens at a time, and the reads that end a folder run between them.
-const maxDirsOpening = 64;
-let dirsOpening = 0;
-type WaitingDir = [path: string, options: DirOptions, callback: Callback<[Dir]>];
-let dirsWaiting: { push(open: WaitingDir): void; shift(): WaitingDir | undefined } | undefined;
-
-/** `fs.opendir`, once the options are copied and the callback is guarded: the thread pool opens `path`, and `callback` gets the Dir of what it opened. */
-function openDir(path: PathLike, options: DirOptions, callback: Callback<[Dir]>) {
-  // Only a string without a NUL waits for its turn: nothing changes it meanwhile, and the binding throws for no other string.
-  if (dirsOpening >= maxDirsOpening && typeof path === "string" && path.indexOf("\u0000") === -1) {
-    (dirsWaiting ??= new (require("internal/fifo"))()).push([path, options, callback]);
-    return;
-  }
-  fs.opendirCb(onDirOpened.bind(undefined, path, options, callback), path);
-  dirsOpening++;
-}
-
-function onDirOpened(path: PathLike, options: DirOptions, callback: Callback<[Dir]>, err: Error | null, handle) {
-  dirsOpening--;
-  const next = dirsWaiting?.shift();
-  if (next !== undefined) {
-    try {
-      openDir(next[0], next[1], next[2]);
-    } catch (error) {
-      nextTick(next[2], error);
-    }
-  }
-  if (err) callback(err);
-  else callback(null, new Dir(handle, path, options));
 }
 
 class Dir {

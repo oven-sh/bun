@@ -87,4 +87,7 @@ Structure* createJSSQLDatabaseStructure(JSGlobalObject* globalObject);
 
 JSValue createJSSQLStatementConstructor(Zig::GlobalObject* globalObject);
 
+// bun:internal-for-testing
+JSC_DECLARE_HOST_FUNCTION(jsSQLStatementReprepareCountForTesting);
+
 } // namespace WebCore

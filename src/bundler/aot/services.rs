@@ -1024,7 +1024,6 @@ impl SourceProvider for BundlerServices {
     }
 
     fn holds_undecided_files(&self, folder: &[u8]) -> bool {
-        let folder = &*bun_paths::to_native(folder);
         let files = self.files_for_file_system.lock();
         let mut found = files.data_found_by_patterns.iter();
         found.any(|path| path.len() > folder.len() && is_at_or_below(path, folder))

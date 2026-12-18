@@ -753,7 +753,7 @@ For Yarn Berry lockfiles the migration handles:
 - `portal:` dependencies, which are installed like `file:` dependencies. Bun does not have this protocol, so the ranges are rewritten to `file:` and a warning reports that the folder is now copied instead of linked
 - optional dependencies and peer dependencies (`dependenciesMeta` / `peerDependenciesMeta`), and `conditions` (`os` / `cpu` / `libc`)
 - `resolutions` in the root `package.json`, applied the way Yarn applies them: the first matching entry wins, and `parent@version/name` names the version the parent is locked to
-- `catalog:` ranges, read from `catalog` / `catalogs` in `.yarnrc.yml` and copied into the `workspaces` object of `package.json`. A `file:`, `link:` or `portal:` path in a catalog is relative to the project root, as in Yarn, whichever workspace uses it, and is rewritten in the copy like a range in `package.json`
+- `catalog:` ranges, read from `catalog` / `catalogs` in `.yarnrc.yml` and copied into the `workspaces` object of `package.json`. A `file:`, `link:` or `portal:` path in a catalog is relative to the project root, as in Yarn, whichever workspace uses it
 - `packageExtensions` in `.yarnrc.yml`: the `dependencies` and `peerDependencies` they add become part of the extended packages in `bun.lock`, and the extensions are copied to `packageExtensions` in `package.json`
 - Yarn 2 and 3 lockfiles, which write ranges without quotes (`wrappy: 1`)
 
@@ -761,6 +761,7 @@ Limitations:
 
 - a package extension built into Yarn is applied when `yarn.lock` has the entry it adds; the list is the one of Yarn 4, and the `peerDependencies` it adds are left out
 - Yarn settings such as `nodeLinker` and `supportedArchitectures` are not migrated
+- a `portal:` or `link:name` range in a catalog is copied as written, and Bun cannot resolve it again: write it as `file:` or `link:./name` before the next `bun update`
 - integrity hashes come from the registry manifest; Yarn's `checksum` is not checked
 
 If Yarn uses a registry of its own (`npmRegistryServer` or `npmScopes` in `.yarnrc.yml`, or `YARN_NPM_REGISTRY_SERVER`), configure the same registry in `bunfig.toml` or `.npmrc` and run the migration again. Bun reads every package's integrity hash from the registry it's configured with. Yarn fetches the `@jsr` scope from `npm.jsr.io` by default, so that scope needs the same setting.

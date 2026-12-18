@@ -359,14 +359,7 @@ fn read_yarnrc_file(
             obj.try_for_each_property(|name, _, value| -> Result<(), AllocError> {
                 if let Some(range) = scalar_text(&data, &value) {
                     // Yarn allows `npm:^1.0.0` here. In a Bun catalog that would be an alias.
-                    let range = strip_npm_protocol(range);
-                    map.put(
-                        name,
-                        match yarn_only_path_for_bun(range) {
-                            Some(path) => path.into_boxed_slice(),
-                            None => Box::from(range),
-                        },
-                    );
+                    map.put(name, Box::from(strip_npm_protocol(range)));
                 }
                 Ok(())
             })
@@ -1165,6 +1158,11 @@ pub(crate) fn migrate_yarn_berry_lockfile(
             locator
         });
         let is_patched = patched_packages.contains_key(&pkg_id);
+        // bun reads `catalog:` in the package.json of the root and of a workspace only
+        let reads_catalogs = matches!(
+            this.packages.items_resolution()[pkg_id].kind(),
+            ResolutionKind::Root | ResolutionKind::Workspace(_)
+        );
 
         let deps = this.packages.items_dependencies()[pkg_id];
         for dep_id in deps.ids() {
@@ -1240,18 +1238,18 @@ pub(crate) fn migrate_yarn_berry_lockfile(
                 }
                 // 3. relative protocols (file:, portal:, link:) are keyed per declaring package
                 if let (None, Some(owner)) = (found, &owner_locator) {
-                    // Yarn binds a catalog's range to the root workspace. A plugin that only
-                    // replaces `catalog:` with the range leaves it with the declaring package.
-                    let root = (catalog_range.is_some() && root_locator != *owner)
-                        .then_some(&root_locator);
+                    // yarn binds a catalog's range to the root workspace
+                    let owner = if catalog_range.is_some() && reads_catalogs {
+                        &root_locator
+                    } else {
+                        owner
+                    };
                     let rewritten_from = range_before_rewrite(literal);
-                    found = root.into_iter().chain([owner]).find_map(|binder| {
-                        core::iter::once(literal)
-                            .chain(rewritten_from.as_deref())
-                            .find_map(|range| {
-                                lookup(&[name, b"@", range, b"::locator=", binder].concat())
-                            })
-                    });
+                    found = core::iter::once(literal)
+                        .chain(rewritten_from.as_deref())
+                        .find_map(|range| {
+                            lookup(&[name, b"@", range, b"::locator=", owner].concat())
+                        });
                 }
                 // 4. workspaces by name (root -> workspace edges, any `workspace:` range)
                 if found.is_none()
@@ -2003,15 +2001,6 @@ fn yarn_only_range_for_bun(name: &[u8], spec: &[u8]) -> Option<Vec<u8>> {
         });
     }
     let range = patched.as_deref().unwrap_or(spec);
-    yarn_only_path_for_bun(range).or(patched).or_else(|| {
-        let plain = strip_npm_protocol(spec);
-        (plain.len() != spec.len()).then(|| plain.to_vec())
-    })
-}
-
-/// `portal:p` as `file:p`, and `link:name` as `link:./name`. [`range_before_rewrite`] is the
-/// reverse.
-fn yarn_only_path_for_bun(range: &[u8]) -> Option<Vec<u8>> {
     if let Some(path) = range.strip_prefix(b"portal:").filter(|p| !p.is_empty()) {
         return Some([b"file:".as_slice(), path].concat());
     }
@@ -2019,6 +2008,11 @@ fn yarn_only_path_for_bun(range: &[u8]) -> Option<Vec<u8>> {
         .strip_prefix(b"link:")
         .filter(|path| strings::is_npm_package_name(path))
         .map(|path| [b"link:./".as_slice(), path].concat())
+        .or(patched)
+        .or_else(|| {
+            let plain = strip_npm_protocol(spec);
+            (plain.len() != spec.len()).then(|| plain.to_vec())
+        })
 }
 
 /// package.json is written before bun.lock is saved, so a migration that's run again can find

@@ -3,6 +3,6 @@
 
 var let = 1,
   public = 2,
-  yield = 4;
-module.exports = let + public + yield;
+  static = 4;
+module.exports = let + public + static;
 console.log(module.exports);

@@ -7,7 +7,6 @@ use std::rc::{Rc, Weak};
 use bun_core::Timespec;
 use bun_event_loop::{BoxedTask, ContextId, Task, TaskTag, task_tag};
 
-use super::dom_context::heap_of_thread;
 use super::dom_exception::DOMException;
 use super::event::Event;
 use super::event_target::{Change, EventTarget, Overrides, Progress, Slot, Target};
@@ -138,11 +137,6 @@ impl Drop for PendingAbortSignal {
         self.0.pending.update(|it| it - 1);
         self.0.did_lose_observer();
     }
-}
-
-pub enum AbortReason {
-    Common(CommonAbortReason),
-    Js(JSValue),
 }
 
 type Object<'a> = JsWrapper<'a, AbortSignalRef>;
@@ -318,16 +312,11 @@ impl AbortSignal {
         }
     }
 
-    /// Unlike [`Self::reason`], it creates nothing.
-    fn stored_reason<'a>(&self, heap: &JsHeap<'a>) -> JsLocal<'a> {
-        let reason = self.reason.borrow().get(heap);
-        reason.unwrap_or(JsLocal::UNDEFINED)
-    }
-
     fn reason<'a>(&self, heap: &JsHeap<'a>) -> JsLocal<'a> {
-        let reason = self.stored_reason(heap);
+        let reason = self.reason.borrow().get(heap);
+        let reason = reason.unwrap_or(JsLocal::UNDEFINED);
         if reason.is_undefined()
-            && let Some(common) = self.common_reason.take()
+            && let Some(common) = self.common_reason.get()
         {
             let reason = create_common_reason(heap, common);
             self.set_reason(heap, reason);
@@ -341,20 +330,13 @@ impl AbortSignal {
         self.reason(JsHeap::from_global(global)).to_js()
     }
 
-    pub fn reason_if_aborted(&self) -> Option<AbortReason> {
-        self.aborted().then(|| match self.common_reason.get() {
-            Some(common) => AbortReason::Common(common),
-            None => AbortReason::Js(self.stored_reason(heap_of_thread()).to_js()),
-        })
-    }
-
     /// The `AbortError` of Node.js, whose `cause` is `signal.reason`.
     pub fn node_abort_error_if_aborted(&self, global: &JSGlobalObject) -> Option<JSValue> {
         (self.aborted()).then(|| global.create_node_abort_error(self.js_reason(global)))
     }
 
-    /// `Some` if it is aborted.
-    pub(crate) fn reason_for_late_follower(&self) -> Option<JSValue> {
+    /// `signal.reason`, which is made in the signal's realm if it is gone. Null if the realm is gone too.
+    pub fn reason_if_aborted(&self) -> Option<JSValue> {
         if !self.aborted() {
             return None;
         }
@@ -485,7 +467,10 @@ impl AbortSignal {
             let dependents = this.links.get().map(|it| it.dependents.take());
             let dependents: Vec<_> = (dependents.into_iter().flat_map(Ordered::into_values))
                 .filter_map(|it| it.upgrade())
-                .map(|it| Aborting::start(AbortSignalRef(it), &cx.heap, reason, objects))
+                .map(|it| {
+                    it.common_reason.set(this.common_reason.get());
+                    Aborting::start(AbortSignalRef(it), &cx.heap, reason, objects)
+                })
                 .collect();
             let mut result = this.run_steps(cx, reason, so_far);
             for dependent in dependents {
@@ -774,6 +759,7 @@ impl AbortSignalRef {
             let object = signal.object_in(&cx.heap);
             if let Some(aborted) = sources().find(|it| it.aborted()) {
                 let reason = aborted.reason(&cx.heap);
+                signal.common_reason.set(aborted.common_reason.get());
                 signal.abort_with(cx, reason).map_err(Stopped::from)?;
                 return Ok(object);
             }

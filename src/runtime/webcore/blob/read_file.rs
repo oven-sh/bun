@@ -219,8 +219,9 @@ impl FdOp for ReadFile {
             let _ = bun_sys::set_file_offset(fd.get(), self.offset);
         }
 
-        // procfs reports 0 for files that have content, so fstat() alone does not make it empty.
-        if expected == 0 && bun_sys::is_regular_file(self.cached_mode) {
+        // Not if `expected` is 0: procfs reports 0 for files that have content. A pipe in the place of an empty file isn't waited for.
+        if self.max_length == 0 && (!self.could_block || bun_sys::is_regular_file(self.cached_mode))
+        {
             return Ok((fd, Step::Done));
         }
         // Opening a FIFO lets its writer go on, and closing it at once would break that pipe.

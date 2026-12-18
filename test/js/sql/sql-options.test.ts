@@ -44,7 +44,7 @@ describe("the query of a postgres:// URL", () => {
       "sslmode=verify-ca&sslrootcert=/x/ca.pem&sslcert=/x/c.pem&sslkey=/x/k.pem&sslpassword=s",
       { sslMode: 3, tls: { caFile: "/x/ca.pem", certFile: "/x/c.pem", keyFile: "/x/k.pem", passphrase: "s" } },
     ],
-    ["sslcert=/x/c.pem&sslkey=/x/k.pem", { sslMode: 2, tls: { certFile: "/x/c.pem", keyFile: "/x/k.pem" } }],
+    ["sslcert=/x/c.pem&sslkey=/x/k.pem", { sslMode: 4, tls: { certFile: "/x/c.pem", keyFile: "/x/k.pem" } }],
     ["sslrootcert=system", { sslMode: 4, tls: { rejectUnauthorized: true } }],
     ["sslmode=require&sslrootcert=system", { sslMode: 4 }],
     [
@@ -247,7 +247,7 @@ describe("what the options object inherits", () => {
 
     // An options object that stands alone behind a URL, or behind nothing, and `adapter` in it.
     test.each<[string, object, number]>([
-      ["tls: true", { tls: true }, 2],
+      ["tls: true", { tls: true }, 4],
       ['ssl: "verify-full"', { ssl: "verify-full" }, 4],
       ["tls: { ca }", { tls: { ca: "x" } }, 4],
       ["tls: false", { tls: false }, 0],
@@ -269,7 +269,7 @@ describe("what the options object inherits", () => {
           return "secret";
         }
       }
-      expect(optionsOf(url, new Config())).toMatchObject({ sslMode: 2, password: "secret" });
+      expect(optionsOf(url, new Config())).toMatchObject({ sslMode: 4, password: "secret" });
     });
 
     test("hostname, port, username, password, database and max count", () => {
@@ -310,7 +310,7 @@ describe("what the options object inherits", () => {
     expect(optionsOf(undefined, inheriting({ tls: true, password: "ip" }))).toMatchObject({
       hostname: "eh",
       password: "ip",
-      sslMode: 2,
+      sslMode: 4,
     });
     delete process.env.POSTGRES_URL;
     process.env.DATABASE_URL = "postgres://eu@eh/ed";

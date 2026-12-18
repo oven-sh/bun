@@ -72,7 +72,7 @@ fn write_script(w: &mut impl Write, s: &Script<'_>) -> fmt::Result {
 
 fn write_stmt(w: &mut impl Write, s: &Stmt<'_>) -> fmt::Result {
     w.write_str("{\"exprs\":")?;
-    write_array(w, s.exprs, write_expr)?;
+    write_array(w, s.expr.as_slice(), write_expr)?;
     w.write_char('}')
 }
 

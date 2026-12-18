@@ -38,7 +38,7 @@ use crate::shared::connection_ctor_args::ConnectionCtorArgs;
 use crate::shared::connection_timers::{self, ConnectionTimers, TimedConnection};
 use crate::shared::server_identity;
 use crate::shared::sql_data_cell::RowShape;
-use crate::shared::start_tls::{start_tls, verifies_certificate};
+use crate::shared::start_tls::{start_tls, verifies_certificate, verifies_hostname};
 use bun_sql::postgres::AnyPostgresError;
 use bun_sql::postgres::PostgresErrorOptions;
 use bun_sql::postgres::frontend;
@@ -302,7 +302,6 @@ impl PostgresSQLConnection {
             SocketGroups::postgres_group::<true>,
             self.secure.as_ref(),
             &self.tls_config,
-            self.handshake.get().ssl_mode,
         );
         if started.is_err() {
             self.fail(
@@ -519,8 +518,7 @@ impl PostgresSQLConnection {
     /// The name verify-full matches, in and after the handshake. Empty (none configured) matches no certificate.
     /// `tls.checkServerIdentity` replaces the match, as in Node.
     fn native_identity_hostname(&self) -> Option<&[u8]> {
-        (self.tls_config.reject_unauthorized() != 0
-            && self.handshake.get().ssl_mode == SSLMode::VerifyFull
+        (verifies_hostname(&self.tls_config, self.handshake.get().ssl_mode)
             && self.check_server_identity_callback().is_none())
         .then(|| self.tls_config.server_name_bytes())
     }
@@ -534,10 +532,7 @@ impl PostgresSQLConnection {
     fn on_handshake(&self, success: i32, ssl_error: uws::us_bun_verify_error_t) {
         debug!("onHandshake: {} {}", success, ssl_error.error_no);
         // The server rejected us, whatever `rejectUnauthorized` says, or its chain does not verify.
-        let ssl_mode = self.handshake.get().ssl_mode;
-        if success != 1
-            || (ssl_error.error_no != 0 && verifies_certificate(&self.tls_config, ssl_mode))
-        {
+        if success != 1 || (ssl_error.error_no != 0 && verifies_certificate(&self.tls_config)) {
             let v = verify_error_to_js(&ssl_error, self.global());
             self.fail_with_js_value(v);
             return;
@@ -703,7 +698,7 @@ pub(crate) fn create_connection<'a>(
     let (secure, tls_config) = (args.secure, args.tls_config);
     // Next to `rejectUnauthorized: false` it is not asked, as in Node.
     let check_server_identity = server_identity::callback_of(global_object, tls.to_js())?
-        .filter(|_| verifies_certificate(&tls_config, args.ssl_mode));
+        .filter(|_| verifies_certificate(&tls_config));
 
     // Reject null bytes in connection parameters to prevent Postgres startup
     // message parameter injection (null bytes act as field terminators in the

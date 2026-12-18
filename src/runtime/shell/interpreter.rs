@@ -421,7 +421,7 @@ impl Interpreter<'_> {
             *out_lex_result = Some(lex_result);
             return Err(ParseError::Lex.into());
         }
-        Ok(out_parser.insert(Parser::new(arena, lex_result)).parse()?)
+        Ok(out_parser.insert(Parser::new(arena, &lex_result)).parse()?)
     }
 }
 

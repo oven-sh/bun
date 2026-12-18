@@ -1,5 +1,6 @@
 use super::call_like_expression::is_printed_as_member_chain;
 use super::semicolon::OptionalSemicolon;
+use crate::js::jsdoc::is_printed_on_several_lines;
 use crate::js::parentheses::expression::expression_needs_parentheses;
 use crate::js::utils::member_chain::head_of_member_chain;
 use crate::js::utils::typecast::{
@@ -208,7 +209,7 @@ fn has_comment_on_left_edge<'a>(
     let any_counts = |comments: CommentList<'a>, is_right_after_keyword: bool| {
         comments.iter().any(|comment| {
             (comment.has_newline_after() && (matches_prettier || is_right_after_keyword))
-                || (comment.is_multiline_block() && is_right_after_keyword)
+                || (is_right_after_keyword && is_printed_on_several_lines(comment, f))
         })
     };
     let is_cast = is_cast_target(argument, f);

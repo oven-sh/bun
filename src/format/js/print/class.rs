@@ -10,6 +10,7 @@ use crate::js::format::{
     FormatTypeAnnotation, format_name, format_node, identifier,
     ignored_node_terminator_follows_semi, name_without_comments,
 };
+use crate::js::jsdoc::is_printed_on_several_lines;
 use crate::js::parentheses::expression::needs_parentheses;
 use crate::js::utils::assignment_like::AssignmentLike;
 use crate::js::utils::format_node_without_trailing_comments::FormatNodeWithoutTrailingComments;
@@ -146,7 +147,8 @@ pub(crate) fn write_comments_between_modifiers<'a>(member: Member<'a>, f: &mut F
         return;
     };
     let comments = f.comments().of_name(key.inner_span(f.file()).start).leading;
-    if (comments.iter()).any(|comment| comment.has_newline_after() || comment.is_multiline_block())
+    if (comments.iter())
+        .any(|comment| comment.has_newline_after() || is_printed_on_several_lines(comment, f))
         && last_modifier_must_stay_on_name_line(member)
     {
         write!(f, FormatLeadingComments::Comments(comments));

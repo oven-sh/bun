@@ -35,7 +35,7 @@ const kIsUnref = Symbol("isUnref");
 /** What a ReadStream of a terminal reads from. `null` if it reads from its descriptor like a file. */
 type Terminal = {
   source: $Bindgen.FileInternalReadableStreamSource | undefined;
-  reader: import("node:stream/web").ReadableStreamDefaultReader<Uint8Array<ArrayBuffer>>;
+  reader: ReadableStreamDefaultReader<Uint8Array<ArrayBuffer>>;
 } | null;
 
 type Environment = Record<string, string | undefined>;

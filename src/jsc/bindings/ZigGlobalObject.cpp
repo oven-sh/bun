@@ -4201,6 +4201,7 @@ template void GlobalObject::visitOutputConstraints(JSCell*, SlotVisitor&);
 void GlobalObject::clearModuleRegistry()
 {
     this->moduleLoader()->clearAll(); // takes the loader's cellLock itself (visitChildren iterates the maps under it)
+    onLoadPlugins.fetchesOfImports.clear();
     this->requireMap()->clear(this);
 }
 
@@ -4574,6 +4575,123 @@ static JSC::JSPromise* resolvedInternalPromise(JSC::JSGlobalObject* globalObject
     return promise;
 }
 
+// Each import() of a mocked module asks for its mock. A synchronous load can't wait.
+static bool canShareFetchOfImport(JSC::VM& vm, const BunPlugin::OnLoad& plugins, const String& key)
+{
+    return !vm.synchronousModuleQueue() && !(plugins.virtualModules && plugins.virtualModules->contains(key)) && !plugins.moduleMocksBeingLoaded.contains(key);
+}
+
+// `waiting` holds the first and the last call. A call holds its answer, and its referrer with the next call.
+static void appendWaitingImport(Zig::GlobalObject* globalObject, JSC::InternalFieldTuple* waiting, JSC::JSPromise* answer, const String& referrer)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto* structure = globalObject->internalFieldTupleStructure();
+    auto* call = JSC::InternalFieldTuple::create(vm, structure, answer, JSC::InternalFieldTuple::create(vm, structure, jsString(vm, referrer), jsUndefined()));
+    if (auto* last = dynamicDowncast<JSC::InternalFieldTuple>(waiting->getInternalField(1)))
+        uncheckedDowncast<JSC::InternalFieldTuple>(last->getInternalField(1))->putInternalField(vm, 1, call);
+    else
+        waiting->putInternalField(vm, 0, call);
+    waiting->putInternalField(vm, 1, call);
+}
+
+static JSC::InternalFieldTuple* takeFirstWaitingImport(JSC::VM& vm, JSC::InternalFieldTuple* waiting)
+{
+    auto* call = dynamicDowncast<JSC::InternalFieldTuple>(waiting->getInternalField(0));
+    if (!call)
+        return nullptr;
+    JSValue next = uncheckedDowncast<JSC::InternalFieldTuple>(call->getInternalField(1))->getInternalField(1);
+    waiting->putInternalField(vm, 0, next);
+    if (next.isUndefined())
+        waiting->putInternalField(vm, 1, jsUndefined());
+    return call;
+}
+
+static void answerWaitingImports(JSC::VM& vm, JSC::InternalFieldTuple* waiting, JSValue fetched)
+{
+    while (auto* call = takeFirstWaitingImport(vm, waiting))
+        uncheckedDowncast<JSC::JSPromise>(call->getInternalField(0))->fulfill(vm, fetched);
+}
+
+static void fetchForFirstWaitingImport(JSGlobalObject*, JSModuleLoader*, JSC::InternalFieldTuple* waiting, const String& key, const RefPtr<JSC::ScriptFetchParameters>&);
+
+// Answers the waiting import() calls in the order in which they were made once `fetch` succeeds. As in Node.js, a failure is not shared: the first call fetches the module itself then, and
+// the others wait for that fetch.
+static void performThenForWaitingImports(JSGlobalObject* globalObject, JSModuleLoader* loader, JSC::JSPromise* fetch, JSC::InternalFieldTuple* waiting, const String& key, const RefPtr<JSC::ScriptFetchParameters>& parameters)
+{
+    auto& vm = JSC::getVM(globalObject);
+    // `context` holds the loader and the waiting calls.
+    const auto fetchAgain = [key, parameters](JSGlobalObject* globalObject, JSC::InternalFieldTuple* context) {
+        fetchForFirstWaitingImport(globalObject, uncheckedDowncast<JSModuleLoader>(context->getInternalField(0)), uncheckedDowncast<JSC::InternalFieldTuple>(context->getInternalField(1)), key, parameters);
+    };
+    auto* didFail = JSC::JSNativeStdFunction::create(vm, globalObject, 2, String(), [fetchAgain](JSGlobalObject* globalObject, CallFrame* callFrame) -> JSC::EncodedJSValue {
+        fetchAgain(globalObject, uncheckedDowncast<JSC::InternalFieldTuple>(callFrame->argument(1)));
+        return JSValue::encode(jsUndefined());
+    });
+    auto* didFetch = JSC::JSNativeStdFunction::create(vm, globalObject, 2, String(), [key, parameters, fetchAgain](JSGlobalObject* globalObject, CallFrame* callFrame) -> JSC::EncodedJSValue {
+        auto& vm = JSC::getVM(globalObject);
+        JSValue fetched = callFrame->argument(0);
+        auto* context = uncheckedDowncast<JSC::InternalFieldTuple>(callFrame->argument(1));
+        auto* loader = uncheckedDowncast<JSModuleLoader>(context->getInternalField(0));
+        auto* code = dynamicDowncast<JSC::JSSourceCode>(fetched);
+        auto* entry = loader->getRegisteredMayBeNull(JSC::Identifier::fromString(vm, key), parameters ? parameters->type() : ScriptFetchParameters::Type::JavaScript);
+        if (!entry || !code || code->sourceCode().provider()->sourceType() != JSC::SourceProviderSourceType::Synthetic) {
+            answerWaitingImports(vm, uncheckedDowncast<JSC::InternalFieldTuple>(context->getInternalField(1)), fetched);
+            return JSValue::encode(jsUndefined());
+        }
+        // The first call runs a CommonJS file. If the file throws, fetching it again lets a later require() run it again.
+        auto* didRun = JSC::JSNativeStdFunction::create(vm, globalObject, 2, String(), [](JSGlobalObject* globalObject, CallFrame* callFrame) -> JSC::EncodedJSValue {
+            auto* contextOfRun = uncheckedDowncast<JSC::InternalFieldTuple>(callFrame->argument(1));
+            auto* context = uncheckedDowncast<JSC::InternalFieldTuple>(contextOfRun->getInternalField(0));
+            answerWaitingImports(JSC::getVM(globalObject), uncheckedDowncast<JSC::InternalFieldTuple>(context->getInternalField(1)), contextOfRun->getInternalField(1));
+            return JSValue::encode(jsUndefined());
+        });
+        auto* didThrow = JSC::JSNativeStdFunction::create(vm, globalObject, 2, String(), [fetchAgain](JSGlobalObject* globalObject, CallFrame* callFrame) -> JSC::EncodedJSValue {
+            fetchAgain(globalObject, uncheckedDowncast<JSC::InternalFieldTuple>(uncheckedDowncast<JSC::InternalFieldTuple>(callFrame->argument(1))->getInternalField(0)));
+            return JSValue::encode(jsUndefined());
+        });
+        auto* contextOfRun = JSC::InternalFieldTuple::create(vm, globalObject->internalFieldTupleStructure(), context, fetched);
+        entry->ensureModulePromise(globalObject)->performPromiseThenWithContext(vm, globalObject, didRun, didThrow, jsUndefined(), contextOfRun);
+        return JSValue::encode(jsUndefined());
+    });
+    fetch->performPromiseThenWithContext(vm, globalObject, didFetch, didFail, jsUndefined(), JSC::InternalFieldTuple::create(vm, globalObject->internalFieldTupleStructure(), loader, waiting));
+}
+
+// Null if the fetch throws. The call is rejected then.
+static JSC::JSPromise* fetchForWaitingImport(JSGlobalObject* globalObject, JSModuleLoader* loader, JSC::InternalFieldTuple* call, const String& key, RefPtr<JSC::ScriptFetchParameters> parameters)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto* answer = uncheckedDowncast<JSC::JSPromise>(call->getInternalField(0));
+    String referrer = asString(uncheckedDowncast<JSC::InternalFieldTuple>(call->getInternalField(1))->getInternalField(0))->value(globalObject);
+    SetForScope isFetching(static_cast<Zig::GlobalObject*>(globalObject)->onLoadPlugins.isFetchingForWaitingImport, true);
+    JSC::JSPromise* fetch = globalObject->globalObjectMethodTable()->moduleLoaderFetch(globalObject, loader, jsString(vm, key), referrer, WTF::move(parameters), nullptr);
+    if (scope.exception()) [[unlikely]] {
+        answer->rejectWithCaughtException(vm, scope);
+        return nullptr;
+    }
+    answer->pipeFrom(vm, fetch);
+    return fetch;
+}
+
+static void fetchForFirstWaitingImport(JSGlobalObject* globalObject, JSModuleLoader* loader, JSC::InternalFieldTuple* waiting, const String& key, const RefPtr<JSC::ScriptFetchParameters>& parameters)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto& plugins = static_cast<Zig::GlobalObject*>(globalObject)->onLoadPlugins;
+    while (auto* call = takeFirstWaitingImport(vm, waiting)) {
+        JSC::JSPromise* fetch = fetchForWaitingImport(globalObject, loader, call, key, parameters);
+        if (vm.hasPendingTerminationException()) [[unlikely]]
+            return;
+        if (!fetch || !canShareFetchOfImport(vm, plugins, key))
+            continue;
+        auto found = plugins.fetchesOfImports.find(key);
+        if (found != plugins.fetchesOfImports.end() && found->value.waiting.get() == waiting)
+            found->value.promise = JSC::Weak<JSC::JSPromise> { fetch };
+        if (!waiting->getInternalField(0).isUndefined())
+            performThenForWaitingImports(globalObject, loader, fetch, waiting, key, parameters);
+        return;
+    }
+}
+
 JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
     JSModuleLoader* loader, JSValue key, const WTF::String& referrer,
     RefPtr<JSC::ScriptFetchParameters> parameters, RefPtr<JSC::ScriptFetcher>)
@@ -4625,11 +4743,31 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
         return !entry->record() && entry->ensureFetchPromise(globalObject)->status() == JSC::JSPromise::Status::Pending;
     };
 
+    auto& plugins = static_cast<Zig::GlobalObject*>(globalObject)->onLoadPlugins;
+    const auto type = parameters ? parameters->type() : ScriptFetchParameters::Type::JavaScript;
+    JSC::ModuleRegistryEntry* entry = loader->getRegisteredMayBeNull(JSC::Identifier::fromString(vm, moduleKey), type);
+    const bool sharesFetch = !std::exchange(plugins.isFetchingForWaitingImport, false) && !entry && canShareFetchOfImport(vm, plugins, moduleKey);
+    if (sharesFetch) {
+        auto found = plugins.fetchesOfImports.find(moduleKey);
+        if (found != plugins.fetchesOfImports.end() && found->value.loader == loader && found->value.type == type && found->value.typeAttribute == typeAttributeString && found->value.isPending()) {
+            auto* zigGlobalObject = static_cast<Zig::GlobalObject*>(globalObject);
+            auto* waiting = found->value.waiting.get();
+            if (!waiting) {
+                waiting = JSC::InternalFieldTuple::create(vm, zigGlobalObject->internalFieldTupleStructure());
+                found->value.waiting = JSC::Weak<JSC::InternalFieldTuple> { waiting };
+            }
+            const bool isFirst = waiting->getInternalField(0).isUndefined();
+            auto* answer = JSC::JSPromise::create(vm, zigGlobalObject->promiseStructure());
+            appendWaitingImport(zigGlobalObject, waiting, answer, referrer);
+            if (isFirst)
+                performThenForWaitingImports(zigGlobalObject, loader, found->value.promise.get(), waiting, moduleKey, parameters);
+            return answer;
+        }
+    }
+
     // An onLoad() callback or mock factory run by this fetch can require() a module that imports this one and re-enter the fetch.
     // JSC treats a New entry as never requested, so mark it Fetching first.
-    auto& plugins = static_cast<Zig::GlobalObject*>(globalObject)->onLoadPlugins;
     bool runsScript = plugins.hasVirtualModules() || !plugins.isEmpty();
-    JSC::ModuleRegistryEntry* entry = loader->getRegisteredMayBeNull(JSC::Identifier::fromString(vm, moduleKey), parameters ? parameters->type() : ScriptFetchParameters::Type::JavaScript);
     bool isFirstFetch = entry && entry->status() == EntryStatus::New;
     if (isFirstFetch && runsScript) {
         entry->setStatus(EntryStatus::Fetching);
@@ -4715,6 +4853,14 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
         // JSC doesn't add a registry entry for the module passed to import() until this settles.
         if (!entry && plugins.loadRoots.contains(moduleKey) && !plugins.moduleMocksBeingLoaded.contains(moduleKey))
             plugins.loadRootFetches.set(moduleKey, JSC::Strong<JSC::JSObject> { vm, promise });
+        if (sharesFetch && promise->status() == JSC::JSPromise::Status::Pending) {
+            auto& fetches = plugins.fetchesOfImports;
+            if (fetches.size() >= plugins.fetchesOfImportsBeforeSweep) {
+                fetches.removeIf([](auto& fetch) { return !fetch.value.isPending(); });
+                plugins.fetchesOfImportsBeforeSweep = std::max(16u, 2 * fetches.size());
+            }
+            fetches.set(moduleKey, BunPlugin::OnLoad::FetchOfImport { loader, type, typeAttributeString, JSC::Weak<JSC::JSPromise> { promise } });
+        }
         return unlessFetchedMeanwhile(promise);
     }
     return unlessFetchedMeanwhile(rejectedInternalPromise(globalObject, result));

@@ -46,7 +46,8 @@ pub(super) mod text;
 use commonjs::{can_transform_cjs_require_to_import, is_cjs_require_importable_binding};
 
 pub use publish::{DeclaredImport, ExportKind, Linkage, NamedGlobal, Untyped, names_declared_by};
-use text::{Piece, Text, text};
+pub use text::Copied;
+use text::{Mark, Named, Piece, Text, text};
 
 /// `endOfChain` of `getSymbolChain`
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -792,7 +793,20 @@ enum Writes {
     Yes {
         /// `detachedCommentsInfo`: `nodePos`, `detachedCommentEndPos`.
         detached_comments: Option<(usize, usize)>,
+        /// The text keeps where it's a copy of the source, for a map. Only `emit_declaration_file_mapped` asks.
+        marks: bool,
     },
+}
+
+impl Writes {
+    const TEXT: Writes = Writes::Yes {
+        detached_comments: None,
+        marks: false,
+    };
+    const TEXT_AND_MARKS: Writes = Writes::Yes {
+        detached_comments: None,
+        marks: true,
+    };
 }
 
 /// `DeclarationTransformer`
@@ -876,28 +890,83 @@ impl Checker<'_, '_> {
 impl<'p, 's> Checker<'p, 's> {
     /// `getDeclarationDiagnosticsForFile`
     pub(super) fn check_declaration_emit(&mut self, file: FileId) {
-        self.transform_declarations(file, false);
+        self.transform_declarations(file, Writes::No);
     }
 
     /// `emitDeclarationFile`: the text of `file`'s declaration file. Returns `None` if there isn't one, either because
     /// none is emitted for such a file (`sourceFileMayBeEmitted`) or because the transformer found a blocking error
     /// (`declBlocked`), which is reported.
     pub fn emit_declaration_file(&mut self, file: FileId) -> Option<Vec<u8>> {
-        let mut text = self.transform_declarations(file, true)?.into_bytes();
+        let mut text = self.emit_declaration_text(file)?;
+        text.extend(self.source_mapping_url(file));
+        Some(text)
+    }
+
+    /// `emit_declaration_file` without the comment that names a map, for a caller that writes none.
+    pub fn emit_declaration_text(&mut self, file: FileId) -> Option<Vec<u8>> {
+        let text = self.transform_declarations(file, Writes::TEXT)?;
+        Some(text.into_bytes())
+    }
+
+    /// `getSourceMappingURL`, without `mapRoot`: the comment after the declaration file of `file`, if the options ask
+    /// for a map. Nothing follows it, not even a line break.
+    pub fn source_mapping_url(&self, file: FileId) -> Vec<u8> {
         let files = self.files();
         let module = files.module(file);
-        // `getSourceMappingURL`, without `mapRoot`. Nothing follows it, not even a line break.
-        if files.options.writes_declaration_maps
-            && let Some(output) = match module.content_mapped {
-                Some(_) => Some(files.declaration_file_path(file)),
-                None => crate::resolve::output_declaration_file_name(module.file_name(), None),
-            }
-        {
-            let name =
-                &output[strings::last_index_of_char(&output, b'/').map_or(0, |slash| slash + 1)..];
-            text.extend_from_slice(&[b"//# sourceMappingURL=", name, b".map"].concat());
+        if !files.options.writes_declaration_maps {
+            return Vec::new();
         }
-        Some(text)
+        let output = match module.content_mapped {
+            Some(_) => Some(files.declaration_file_path(file)),
+            None => crate::resolve::output_declaration_file_name(module.file_name(), None),
+        };
+        let Some(output) = output else {
+            return Vec::new();
+        };
+        let name =
+            &output[strings::last_index_of_char(&output, b'/').map_or(0, |slash| slash + 1)..];
+        [b"//# sourceMappingURL=", name, b".map"].concat()
+    }
+
+    /// `emit_declaration_text`, and what a map of it has: where the declaration file has the names and the types of
+    /// `file`, and where `file` has them. `None` for those: a content mapper wrote the text that the checker read.
+    pub fn emit_declaration_file_mapped(
+        &mut self,
+        file: FileId,
+    ) -> Option<(Vec<u8>, Option<Vec<Copied>>)> {
+        let (text, marks) = self
+            .transform_declarations(file, Writes::TEXT_AND_MARKS)?
+            .into_parts();
+        if self.files().module(file).content_mapped.is_some() {
+            return Some((text, None));
+        }
+        let source = &self.hir(file).text[..];
+        let starts = compute_ecma_line_starts(source);
+        let mut copied: Vec<Copied> = Vec::with_capacity(marks.len());
+        for Mark {
+            at,
+            source: from,
+            len,
+        } in marks
+        {
+            let range = |start: u32| start as usize..(start + len) as usize;
+            // A name can be written in another way than the file has it, and a type is printed again.
+            if text.get(range(at)) != source.get(range(from))
+                || (copied.last()).is_some_and(|last| last.at + last.len > at)
+            {
+                continue;
+            }
+            let line = starts.partition_point(|&start| start <= from) - 1;
+            let before = &source[starts[line] as usize..from as usize];
+            let (line, column) = position_after((line as u32, 0), before);
+            copied.push(Copied {
+                at,
+                len,
+                line,
+                column,
+            });
+        }
+        Some((text, Some(copied)))
     }
 
     /// The `path` of the reference to `target` in the declaration file of `file`.
@@ -916,7 +985,7 @@ impl<'p, 's> Checker<'p, 's> {
         )
     }
 
-    fn transform_declarations(&mut self, file: FileId, writes: bool) -> Option<Text> {
+    fn transform_declarations(&mut self, file: FileId, writes: Writes) -> Option<Text> {
         let files = self.files();
         let module = files.module(file);
         // `getDeclarationDiagnostics`: `getSourceFilesToEmit`, `isSourceFileNotJson`.
@@ -941,11 +1010,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let (text, found, isolated_declarations) = {
             let mut emit = DeclarationEmit::new(self, file);
-            if writes {
-                emit.writes = Writes::Yes {
-                    detached_comments: None,
-                };
-            }
+            emit.writes = writes;
             let text = Some(emit.transform_source_file());
             (
                 text,
@@ -967,7 +1032,7 @@ impl<'p, 's> Checker<'p, 's> {
             self.finish_isolated_declarations(isolated_declarations);
         }
         self.declaration_indent = None;
-        let text = text.filter(|_| writes && !is_skipped);
+        let text = text.filter(|_| matches!(writes, Writes::Yes { .. }) && !is_skipped);
         for error in found {
             let TrackerDiagnostic {
                 start,
@@ -3344,9 +3409,52 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         self.c.text_of_reused_node(file, what, enclosing)
     }
 
+    /// `pos`, if the places of the text in the source are asked for.
+    fn marked(&self, pos: u32) -> Option<u32> {
+        matches!(self.writes, Writes::Yes { marks: true, .. }).then_some(pos)
+    }
+
+    /// `text_of`, for a node that starts at `pos`.
+    fn text_at(&mut self, what: ReusedNode, pos: u32) -> Text {
+        Text::copied(self.text_of(what), self.marked(pos))
+    }
+
+    /// `text_of`, for a type.
+    fn type_text(&mut self, node: TypeNodeId) -> Text {
+        let hir = self.c.hir(self.file());
+        let range = node.some().map(|node| (hir[node].pos, hir[node].end));
+        self.printed(ReusedNode::Type(node), range.unwrap_or_default())
+    }
+
+    /// `text_of`, for a node that the file has from `start` to `end`.
+    fn printed(&mut self, what: ReusedNode, (start, end): (u32, u32)) -> Text {
+        let printed = self.text_of(what);
+        match self.marked(start).filter(|_| start < end) {
+            Some(start) => Text::printed(printed, &self.c.hir(self.file()).text, (start, end)),
+            None => printed.into(),
+        }
+    }
+
     /// Empty for a declaration without a name: `export default class {}`.
     fn name(&self, name: Atom) -> &'p [u8] {
         self.c.atoms().bytes(name)
+    }
+
+    /// `name`, which the file has at `pos`.
+    fn named(&self, name: Atom, pos: u32) -> Named<'p> {
+        self.named_bytes(self.name(name), pos)
+    }
+
+    fn named_bytes<'a>(&self, name: &'a [u8], pos: u32) -> Named<'a> {
+        Named {
+            name,
+            pos: self.marked(pos),
+        }
+    }
+
+    /// `text`, which the file has at `pos`.
+    fn copied(&self, text: &[u8], pos: u32) -> Text {
+        Text::copied(text.to_vec(), self.marked(pos))
     }
 
     fn indentation(&self) -> Vec<u8> {
@@ -3364,7 +3472,10 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
     /// `emitLeadingComments`, under `OnlyPrintJSDocStyle`, for a node that's emitted at the start of a line. `pos` is
     /// `node.Pos()`.
     fn leading_comments(&mut self, pos: u32) -> Vec<u8> {
-        let Writes::Yes { detached_comments } = self.writes else {
+        let Writes::Yes {
+            detached_comments, ..
+        } = self.writes
+        else {
             return Vec::new();
         };
         if self.c.files().options.remove_comments {
@@ -3433,9 +3544,12 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         if lines_between(end, node.max(end)) < 2 {
             return Vec::new();
         }
-        self.writes = Writes::Yes {
-            detached_comments: Some((pos, end)),
-        };
+        if let Writes::Yes {
+            detached_comments, ..
+        } = &mut self.writes
+        {
+            *detached_comments = Some((pos, end));
+        }
         comments_text(text, detached, self.indent)
     }
 
@@ -3643,15 +3757,15 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
     }
 
     /// Same as `visit_type_parameters`, for type arguments, which have already been visited.
-    fn type_arguments_text(&mut self, arguments: IdList<TypeNodeId>) -> Vec<u8> {
+    fn type_arguments_text(&mut self, arguments: IdList<TypeNodeId>) -> Text {
         let mut texts = Vec::with_capacity(arguments.len());
         for argument in self.c.hir(self.file()).ids(arguments) {
-            texts.push(self.text_of(ReusedNode::Type(argument)));
+            texts.push(self.type_text(argument));
         }
         if texts.is_empty() {
-            return Vec::new();
+            return Text::default();
         }
-        [b"<", &texts.join(&b", "[..])[..], b">"].concat()
+        text![b"<", Text::join(&texts, b", "), b">"]
     }
 
     /// `visitNestedExpression`, `transformExpandoAssignment` for each `f.name = value` that declares a property. They
@@ -3811,6 +3925,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             self.set_indent(outer);
             self.tracker.get_symbol_accessibility_diagnostic = saved;
             if let Some((d, _)) = variable {
+                let name = self.named(name, hir[hir[d].pat].pos);
                 let host = self.expando_host(statement, name, &signature);
                 self.expando_hosts.insert(statement, host);
                 if let Some(isolated_declarations) = &mut self.tracker.isolated_declarations {
@@ -3826,11 +3941,13 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             self.tracker.get_symbol_accessibility_diagnostic,
         );
         self.tracker.get_symbol_accessibility_diagnostic = Context::ForNode(hir.node(e));
-        let export_of = |names: Vec<u8>| {
-            let text = [b"export { ", &names[..], b" };"].concat();
+        let export_of = |names: Text| {
+            let text = text![b"export { ", names, b" };"];
             Statement::new(StatementKind::ExportDeclaration, text)
         };
         let export_name = self.name(property);
+        // Where the assignment has the name, if it's written as the declaration file has it.
+        let exported = self.named(property, hir.name_pos(target));
         let mut added = Vec::new();
         if let ExprKind::Ident(right) = hir[value].kind
             && !is_parenthesized(hir, value)
@@ -3838,9 +3955,9 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             // `transformBinaryExpressionToExportDeclaration`: it's emitted as `export { right as name }`.
             self.check_entity_name_visibility(right, hir[value].pos, Meaning::ValueOfName);
             added.push(export_of(if right == property {
-                export_name.to_vec()
+                text![exported]
             } else {
-                [self.name(right), b" as ", export_name].concat()
+                text![self.named(right, hir[value].pos), b" as ", exported]
             }));
         } else {
             let holder = self.c.type_of_symbol(host);
@@ -3874,12 +3991,13 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                 } else {
                     export_name.to_vec()
                 };
-                added.push(Statement::new(
-                    StatementKind::Other,
-                    [b"var ", &local_name[..], b": ", &ty[..], b";"].concat(),
-                ));
-                if local_name != export_name {
-                    added.push(export_of([&local_name[..], b" as ", export_name].concat()));
+                if local_name == export_name {
+                    let text = text![b"var ", exported, b": ", ty, b";"];
+                    added.push(Statement::new(StatementKind::Other, text));
+                } else {
+                    let text = text![b"var ", local_name, b": ", ty, b";"];
+                    added.push(Statement::new(StatementKind::Other, text));
+                    added.push(export_of(text![local_name, b" as ", exported]));
                 }
             }
         }
@@ -4131,7 +4249,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                     let (start, end) = (hir[item].start as usize, hir[item].end as usize);
                     items.push(Element {
                         range: pos.map(|pos| (pos, end)),
-                        text: hir.text[start..end].to_vec().into(),
+                        text: self.copied(&hir.text[start..end], hir[item].start),
                     });
                     pos = after_comma(hir[item].end);
                 }
@@ -4166,7 +4284,8 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                         }
                         _ => self.name(alias).to_vec(),
                     };
-                    text.extend_from_slice(&[b" as ", &name[..]].concat());
+                    text.extend_from_slice(b" as ");
+                    text.add(self.named_bytes(&name, alias_pos));
                 }
                 spec
             }
@@ -4237,7 +4356,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
 
     /// `UpdateImportDeclaration`, `UpdateImportEqualsDeclaration`: `text` after `decl.Modifiers()` of the statement
     /// `s`.
-    fn update_import(&self, kind: StatementKind, s: StmtId, text: Vec<u8>) -> Statement {
+    fn update_import(&self, kind: StatementKind, s: StmtId, text: impl Into<Text>) -> Statement {
         let hir = self.c.hir(self.file());
         let modifiers = (hir.stmt_modifiers(s).iter()).filter_map(|m| match hir[m].kind {
             ModifierKind::Keyword(modifier) => Some(modifier),
@@ -4267,26 +4386,30 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             let text = [b"import ", &tail(self)[..]].concat();
             return Some(self.update_import(StatementKind::Import, s, text));
         }
-        let mut bindings: Vec<Vec<u8>> = Vec::new();
+        let mut bindings: Vec<Text> = Vec::new();
         if import.default.is_some() && self.c.is_declaration_visible(file, Decl::ImportDefault(i)) {
-            bindings.push(self.name(import.default).to_vec());
+            bindings.push(text![self.named(import.default, import.default_pos)]);
         }
         if import.namespace.is_some() {
             if self
                 .c
                 .is_declaration_visible(file, Decl::ImportNamespace(i))
             {
-                bindings.push([b"* as ", self.name(import.namespace)].concat());
+                let name = self.named(import.namespace, import.namespace_pos);
+                bindings.push(text![b"* as ", name]);
             }
         } else {
-            let mut named: Vec<&[u8]> = Vec::new();
+            let mut named = Text::default();
             for spec in import.named.iter() {
                 if self.c.is_declaration_visible(file, Decl::ImportSpec(spec)) {
-                    named.push(&hir.text[hir[spec].start as usize..hir[spec].end as usize]);
+                    let (start, end) = (hir[spec].start, hir[spec].end);
+                    named.extend_from_slice(if named.is_empty() { b"{ " } else { b", " });
+                    named.add(self.named_bytes(&hir.text[start as usize..end as usize], start));
                 }
             }
             if !named.is_empty() {
-                bindings.push([b"{ ", &named.join(&b", "[..])[..], b" }"].concat());
+                named.extend_from_slice(b" }");
+                bindings.push(named);
             }
         }
         if bindings.is_empty() {
@@ -4309,15 +4432,8 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             ImportPhase::Source => b"source ",
             _ => b"",
         };
-        let bindings = bindings.join(&b", "[..]);
-        let text = [
-            b"import ",
-            phase_modifier,
-            &bindings[..],
-            b" from ",
-            &tail(self)[..],
-        ]
-        .concat();
+        let bindings = Text::join(&bindings, b", ");
+        let text = text![b"import ", phase_modifier, bindings, b" from ", tail(self)];
         Some(self.update_import(StatementKind::Import, s, text))
     }
 
@@ -4412,13 +4528,13 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                 let type_parameters = self.visit_type_parameters(hir[a].type_params);
                 // "stripInternal can elide an @internal type RHS"
                 let pos = (self.c).end_of_token_before(self.file(), hir[hir[a].ty].pos);
-                let ty = if self.c.should_strip_internal(self.file(), pos) {
-                    b"any".to_vec()
+                let ty: Text = if self.c.should_strip_internal(self.file(), pos) {
+                    b"any".to_vec().into()
                 } else {
                     self.visit_type(hir[a].ty, true);
-                    self.text_of(ReusedNode::Type(hir[a].ty))
+                    self.type_text(hir[a].ty)
                 };
-                let name = self.name(hir[a].name);
+                let name = self.named(hir[a].name, hir[a].name_pos);
                 Some(vec![Statement {
                     kind: match hir[a].flags.contains(Flags::REPARSED) {
                         true => StatementKind::JsTypeAlias,
@@ -4444,7 +4560,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                     self.visit_heritage_type(node, hir.node(s));
                     // `transformHeritageClause`
                     if matches!(hir[node].kind, TypeNodeKind::Ref { .. }) {
-                        extends.push(self.text_of(ReusedNode::Type(node)));
+                        extends.push(self.type_text(node));
                     }
                 }
                 self.set_indent(self.indent + 1);
@@ -4453,10 +4569,11 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                     members.extend(self.visit_member(m));
                 }
                 self.set_indent(self.indent - 1);
-                let mut text = text![b"interface ", self.name(hir[i].name), type_parameters];
+                let name = self.named(hir[i].name, hir[i].name_pos);
+                let mut text = text![b"interface ", name, type_parameters];
                 if !extends.is_empty() {
                     text.extend_from_slice(b" extends ");
-                    text.extend_from_slice(&extends.join(&b", "[..]));
+                    text.add(&Text::join(&extends, b", "));
                 }
                 text.push(b' ');
                 text.add(&self.block(&members));
@@ -4474,7 +4591,8 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                     None => self.transform_signature(f),
                 };
                 if self.expando_members.contains_key(&s) {
-                    Some(self.expando_host(s, hir[f].name, &signature))
+                    let name = self.named(hir[f].name, hir[f].name_pos);
+                    Some(self.expando_host(s, name, &signature))
                 } else {
                     // A function isn't `IsImplicitlyExportedJSDocDeclaration`.
                     let (modifier_nodes, declared) = (hir.stmt_modifiers(s), hir[f].flags);
@@ -4484,7 +4602,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                         Parent::None,
                         modified,
                     );
-                    let name = self.name(hir[f].name);
+                    let name = self.named(hir[f].name, hir[f].name_pos);
                     other(modifiers, text![b"function ", name, signature, b";"])
                 }
             }
@@ -4548,7 +4666,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
     }
 
     /// `transformExpandoHost` for a function: the function `name` with `signature`, replacing the statement `s`.
-    fn expando_host(&mut self, s: StmtId, name: Atom, signature: &Text) -> Vec<Statement> {
+    fn expando_host(&mut self, s: StmtId, name: Named<'p>, signature: &Text) -> Vec<Statement> {
         let (hir, bound) = (self.c.hir(self.file()), self.c.bound(self.file()));
         let parent_is_file = bound.parent_of_stmt(s) == Parent::File;
         let modified = ModifiedNode::new(parent_is_file);
@@ -4559,7 +4677,6 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         if is_default_export {
             modifiers = vec![Flags::AMBIENT];
         }
-        let name = self.name(name);
         let mut host = vec![Statement {
             kind: StatementKind::Other,
             comments: Vec::new(),
@@ -4569,7 +4686,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         if is_default_export {
             self.result_has_external_module_indicator |= parent_is_file;
             self.result_has_scope_marker = true;
-            let text = [b"export default ", name, b";"].concat();
+            let text = [b"export default ", name.name, b";"].concat();
             host.push(Statement::new(StatementKind::ExportAssignment, text));
         }
         host
@@ -4582,25 +4699,30 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             return host;
         };
         let hir = self.c.hir(self.file());
-        let name = match hir[s].kind {
-            StmtKind::Fn(f) => hir[f].name,
-            StmtKind::Class(c) => hir[c].name,
-            StmtKind::Enum(e) => hir[e].name,
+        let (name, name_pos) = match hir[s].kind {
+            StmtKind::Fn(f) => (hir[f].name, hir[f].name_pos),
+            StmtKind::Class(c) => (hir[c].name, hir[c].name_pos),
+            StmtKind::Enum(e) => (hir[e].name, hir[e].name_pos),
             StmtKind::Module(m) => match hir[m].name {
-                ModuleName::Ident(name) => name,
-                _ => Atom::NONE,
+                ModuleName::Ident(name) => (name, hir[m].name_pos),
+                _ => (Atom::NONE, 0),
             },
-            StmtKind::Var(decls) => match decls.iter().next().map(|d| hir[hir[d].pat].kind) {
-                Some(PatKind::Ident(name)) => name,
-                _ => Atom::NONE,
+            StmtKind::Var(decls) => match decls.iter().next().map(|d| hir[hir[d].pat]) {
+                Some(Pat {
+                    kind: PatKind::Ident(name),
+                    pos,
+                    ..
+                }) => (name, pos),
+                _ => (Atom::NONE, 0),
             },
-            _ => Atom::NONE,
+            _ => (Atom::NONE, 0),
         };
         let Some(first) = host.first().filter(|_| name.is_some()) else {
             return host;
         };
         let modifiers = first.modifiers.clone();
-        host.push(self.namespace_declaration(modifiers, self.name(name), &members));
+        let name = self.named(name, name_pos);
+        host.push(self.namespace_declaration(modifiers, name, &members));
         host
     }
 
@@ -4608,7 +4730,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
     fn namespace_declaration(
         &mut self,
         modifiers: Vec<Flags>,
-        name: &[u8],
+        name: Named<'_>,
         members: &[Statement],
     ) -> Statement {
         self.set_indent(self.indent + 1);
@@ -4631,9 +4753,8 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             if !self.writes() || self.c.should_strip_internal(file, hir[m].loc.pos) {
                 continue;
             }
-            let mut member: Text = self
-                .text_of(ReusedNode::PropertyName(hir.name(hir.node(m))))
-                .into();
+            let mut member =
+                self.text_at(ReusedNode::PropertyName(hir.name(hir.node(m))), hir[m].pos);
             // "Rewrite enum values to their constants, if available"
             match self.c.enum_member_value(file, m) {
                 Some(EnumValue::Number(bits)) => {
@@ -4657,7 +4778,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                 text: member,
             });
         }
-        let name = self.name(hir[e].name);
+        let name = self.named(hir[e].name, hir[e].name_pos);
         let members = self.list_text(members, ListFormat::MultiLine);
         text![b"enum ", name, b" {", members, self.indentation(), b"}"]
     }
@@ -4677,24 +4798,31 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             if nested_module_declaration(hir, outer) == Some(s));
         let (kind, head) = match module.name {
             // `IsAmbientModule`, which includes `IsGlobalScopeAugmentation`.
-            ModuleName::Global => (StatementKind::AmbientModule, b"global".to_vec().into()),
+            ModuleName::Global => (
+                StatementKind::AmbientModule,
+                self.copied(b"global", module.name_pos),
+            ),
             ModuleName::String(name) => {
                 let source_quote = hir.text.get(module.name_pos as usize).copied();
                 let quote = source_quote.filter(|&it| it == b'\'').unwrap_or(b'"');
                 let name = super::print::quoted(self.name(name), quote, false);
-                let mut head: Text = text![b"module ", name];
+                let mut head = text![b"module ", Text::copied(name, self.marked(module.name_pos))];
                 if module.attributes.is_some() {
                     self.visit_type(module.attributes, false);
                     head.extend_from_slice(b" with ");
-                    head.extend_from_slice(&self.text_of(ReusedNode::Type(module.attributes)));
+                    head.add(&self.type_text(module.attributes));
                 }
                 (StatementKind::AmbientModule, head)
             }
             // `emitNestedModuleName`: it follows its parent's name.
-            ModuleName::Ident(name) if is_nested => (StatementKind::Other, text![self.name(name)]),
-            ModuleName::Ident(name) => {
-                (StatementKind::Other, text![b"namespace ", self.name(name)])
-            }
+            ModuleName::Ident(name) if is_nested => (
+                StatementKind::Other,
+                text![self.named(name, module.name_pos)],
+            ),
+            ModuleName::Ident(name) => (
+                StatementKind::Other,
+                text![b"namespace ", self.named(name, module.name_pos)],
+            ),
         };
         // "eagerly transform nested namespaces (the nesting doesn't need any elision or painting done)"
         if let Some(inner) = nested_module_declaration(hir, m) {
@@ -4789,15 +4917,21 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             self.check_entity_name_visibility(hir[names.at(0)].text, start, Meaning::Namespace);
             self.tracker.get_symbol_accessibility_diagnostic = saved;
         }
-        let target = match hir[i].target {
+        let target: Text = match hir[i].target {
             ImportEqualsTarget::Require(spec) => {
                 // `rewriteModuleSpecifier`
                 self.result_has_external_module_indicator = true;
-                [b"require(", &self.module_specifier_text(s, spec)[..], b")"].concat()
+                text![b"require(", self.module_specifier_text(s, spec), b")"]
             }
             ImportEqualsTarget::Entity(names) => {
-                let names: Vec<&[u8]> = names.iter().map(|it| self.name(hir[it].text)).collect();
-                names.join(&b"."[..])
+                let mut target = Text::default();
+                for name in names.iter().map(|it| hir[it]) {
+                    if !target.is_empty() {
+                        target.push(b'.');
+                    }
+                    target.add(self.named(name.text, name.pos()));
+                }
+                target
             }
         };
         let type_only: &[u8] = if hir[i].flags.contains(Flags::TYPE_ONLY) {
@@ -4805,8 +4939,8 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         } else {
             b""
         };
-        let name = self.name(hir[i].name);
-        let text = [b"import ", type_only, name, b" = ", &target[..], b";"].concat();
+        let name = self.named(hir[i].name, hir[i].name_pos);
+        let text = text![b"import ", type_only, name, b" = ", target, b";"];
         Some(self.update_import(StatementKind::ImportEquals, s, text))
     }
 
@@ -4897,7 +5031,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             } else {
                 self.suppresses_new_contexts = true;
                 self.visit_binding_name(pat);
-                let name = self.text_of(ReusedNode::BindingName(pat));
+                let name = self.printed(ReusedNode::BindingName(pat), (hir[pat].pos, hir[pat].end));
                 let ensured = self.ensure_type(hir.node(d), false);
                 let loc = hir[d].loc;
                 declarations.push(Element {
@@ -4966,7 +5100,8 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                     let ensured = self.ensure_type(hir.parent(hir.node(element)), false);
                     // The declaration is synthesized, but its name is the node from the file.
                     let pos = self.c.end_of_token_before(self.file(), hir[element].pos);
-                    let name = self.with_comments((Some(pos), hir[element].end), self.name(name));
+                    let name = self.named(name, hir[element].pos);
+                    let name = self.with_comments((Some(pos), hir[element].end), name);
                     names.push(text![name, ensured.text()]);
                 }
                 _ => names.append(&mut self.recreate_binding_pattern(element, only_visible)),
@@ -4988,9 +5123,9 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         let members = self.build_class_members(c);
         let (base, heritage) = self.visit_class_heritage(c);
         self.tracker.fallback_stack.pop();
-        let name = match self.name(class.name) {
-            b"" => Vec::new(),
-            name => [b" ", name].concat(),
+        let name: Text = match self.name(class.name) {
+            b"" => Text::default(),
+            _ => text![b" ", self.named(class.name, class.name_pos)],
         };
         let class = Statement {
             kind: StatementKind::Other,
@@ -5012,7 +5147,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
     fn transform_class_expression(
         &mut self,
         c: ClassId,
-        name: &[u8],
+        name: Named<'_>,
         modifiers: Vec<Flags>,
     ) -> Statement {
         let (hir, bound) = (self.c.hir(self.file()), self.c.bound(self.file()));
@@ -5077,7 +5212,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                         } else {
                             b""
                         };
-                        let name = self.name(name);
+                        let name = self.named(name, hir[hir[p].pat].pos);
                         let property: Text = text![modifiers, name, question, ensured.text(), b";"];
                         parameter_properties
                             .push(self.with_comments((None, hir[p].loc.end), &property));
@@ -5224,10 +5359,10 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
     /// The heritage clauses of a class, each preceded by a space. If a class declaration extends an expression that
     /// isn't a name, the expression is emitted as a variable of its type, and the statement that declares the variable
     /// is returned too.
-    fn visit_class_heritage(&mut self, c: ClassId) -> (Option<Statement>, Vec<u8>) {
+    fn visit_class_heritage(&mut self, c: ClassId) -> (Option<Statement>, Text) {
         let hir = self.c.hir(self.file());
         let (class, base) = (hir[c], hir.node(c).with(Part::Base));
-        let (mut variable, mut heritage) = (None, Vec::new());
+        let (mut variable, mut heritage) = (None, Text::default());
         if class.extends.is_some() {
             if is_entity_name_expression(hir, class.extends) {
                 let saved = self.tracker.get_symbol_accessibility_diagnostic;
@@ -5241,13 +5376,14 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                     self.visit_type(argument, false);
                 }
                 self.tracker.get_symbol_accessibility_diagnostic = saved;
-                let name = self.text_of(ReusedNode::EntityName(class.extends));
+                let start = self.c.start_of(self.file(), class.extends);
+                let name = self.text_at(ReusedNode::EntityName(class.extends), start);
                 let arguments = self.type_arguments_text(class.extends_args);
-                heritage = [b" extends ", &name[..], &arguments[..]].concat();
+                heritage = text![b" extends ", name, arguments];
             } else if matches!(hir[class.extends].kind, ExprKind::Null)
                 && !is_parenthesized(hir, class.extends)
             {
-                heritage = b" extends null".to_vec();
+                heritage = b" extends null".to_vec().into();
             } else if hir.kind(hir.node(c)) == Kind::ClassDeclaration {
                 self.tracker.get_symbol_accessibility_diagnostic = Context::ExtendsClause(base);
                 let file = self.file();
@@ -5275,7 +5411,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                     text: [b"const ", &name[..], b": ", &ty[..], b";"].concat().into(),
                 });
                 let arguments = self.type_arguments_text(class.extends_args);
-                heritage = [b" extends ", &name[..], &arguments[..]].concat();
+                heritage = text![b" extends ", name, arguments];
             }
         }
         let mut implements = Vec::new();
@@ -5283,12 +5419,12 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             self.visit_heritage_type(node, hir.node(c));
             // `transformHeritageClause`
             if matches!(hir[node].kind, TypeNodeKind::Ref { .. }) {
-                implements.push(self.text_of(ReusedNode::Type(node)));
+                implements.push(self.type_text(node));
             }
         }
         if !implements.is_empty() {
             heritage.extend_from_slice(b" implements ");
-            heritage.extend_from_slice(&implements.join(&b", "[..]));
+            heritage.add(&Text::join(&implements, b", "));
         }
         (variable, heritage)
     }
@@ -5332,11 +5468,8 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         } else {
             b"export default "
         };
-        let export_of = |name: &[u8]| {
-            Statement::new(
-                StatementKind::ExportAssignment,
-                [keyword, name, b";"].concat(),
-            )
+        let export_of = |name: Named<'_>| {
+            Statement::new(StatementKind::ExportAssignment, text![keyword, name, b";"])
         };
         // `IsIdentifier(input.Expression)`: a missing expression is an identifier.
         let name = match hir[e].kind {
@@ -5348,7 +5481,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             && !is_parenthesized(self.c.hir(self.file()), e)
             && matches!(parent, Parent::File | Parent::Module(_))
         {
-            let mut emitted = export_of(self.name(name));
+            let mut emitted = export_of(self.named(name, hir[e].pos));
             emitted.comments = comments(self);
             return vec![emitted];
         }
@@ -5362,10 +5495,11 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             is_hoisted,
         } = emitted;
         declaration.comments = comments(self);
+        let name = Named::new(&name);
         if is_hoisted {
-            vec![export_of(&name), declaration]
+            vec![export_of(name), declaration]
         } else {
-            vec![declaration, export_of(&name)]
+            vec![declaration, export_of(name)]
         }
     }
 
@@ -5428,8 +5562,16 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             modifiers: declare,
             text: text![b"const ", name, ensured.text(), b";"],
         };
+        // The expression has the name, unless another one is made for it.
+        let named = |emit: &Self, pos: u32| match name == emit.name(own_name) {
+            true => emit.named_bytes(&name, pos),
+            false => Named::new(&name),
+        };
         let (declaration, is_hoisted) = match hir[unwrapped].kind {
-            ExprKind::Class(c) => (self.transform_class_expression(c, &name, declare), true),
+            ExprKind::Class(c) => {
+                let name = named(self, hir[c].name_pos);
+                (self.transform_class_expression(c, name, declare), true)
+            }
             // `transformFunctionLikeToDeclaration`
             ExprKind::Fn(f) => {
                 let mut full_signature = hir.jsdoc_type(JsDocTypeOwner::Fn(f));
@@ -5442,15 +5584,15 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                 }
                 if full_signature.is_some() {
                     self.visit_type(full_signature, false);
-                    let ty = self.text_of(ReusedNode::Type(full_signature));
-                    (constant(&Ensured::Type(ty.into()), declare), true)
+                    let ty = self.type_text(full_signature);
+                    (constant(&Ensured::Type(ty), declare), true)
                 } else {
                     let signature = self.transform_signature(f);
                     let function = Statement {
                         kind: StatementKind::Other,
                         comments: Vec::new(),
                         modifiers: declare,
-                        text: text![b"function ", name, signature, b";"],
+                        text: text![b"function ", named(self, hir[f].name_pos), signature, b";"],
                     };
                     (function, true)
                 }
@@ -5672,10 +5814,11 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             b""
         };
         // The name that the reparser gives the parameter of a `@this` tag isn't in the source.
-        let name = if self.c.is_this_parameter(file, p) {
-            b"this".to_vec()
+        let name: Text = if self.c.is_this_parameter(file, p) {
+            b"this".to_vec().into()
         } else {
-            self.text_of(ReusedNode::BindingName(hir[p].pat))
+            let pat = hir[p].pat;
+            self.printed(ReusedNode::BindingName(pat), (hir[pat].pos, hir[pat].end))
         };
         text![rest, name, question, ensured.text()]
     }
@@ -5714,7 +5857,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         self.visit_type(hir[tp].constraint, false);
         self.visit_type(hir[tp].default, false);
         self.tracker.get_symbol_accessibility_diagnostic = saved;
-        self.text_of(ReusedNode::TypeParameter(tp)).into()
+        self.printed(ReusedNode::TypeParameter(tp), (hir[tp].start, hir[tp].end))
     }
 
     /// `visitDeclarationSubtree` for a member of a class, an interface or a type literal. Returns `None` if nothing is
@@ -5778,9 +5921,10 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         if is_written {
             let modified = ModifiedNode::Nested;
             let modifiers = modifiers_text(&self.ensure_modifiers(member.modifiers, modified));
-            let name: Text = self
-                .text_of(ReusedNode::PropertyName(hir.name(hir.node(m))))
-                .into();
+            let name = self.text_at(
+                ReusedNode::PropertyName(hir.name(hir.node(m))),
+                member.name_pos,
+            );
             let head = match member.kind {
                 MemberKind::Method if member.flags.contains(Flags::REPARSED) => {
                     self.head_of_reparsed_method(m, &modifiers, &name)
@@ -5816,7 +5960,11 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                 }
                 MemberKind::Constructor => {
                     let parameters = self.update_param_list(f);
-                    Some(text![modifiers, b"constructor(", parameters, b");"])
+                    let keyword = Named {
+                        name: b"constructor",
+                        pos: self.marked(member.name_pos),
+                    };
+                    Some(text![modifiers, keyword, b"(", parameters, b");"])
                 }
                 MemberKind::Getter => {
                     let parameters = self.update_accessor_param_list(f, is_private);
@@ -5832,7 +5980,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                 }
                 MemberKind::IndexSignature => {
                     self.visit_type(hir[f].ret, false);
-                    let value = self.text_of(ReusedNode::Type(hir[f].ret));
+                    let value = self.type_text(hir[f].ret);
                     let parameters = self.update_param_list(f);
                     Some(text![modifiers, b"[", parameters, b"]: ", value, b";"])
                 }
@@ -6111,7 +6259,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         {
             if !hir.is_js() {
                 self.visit_type(annotation, false);
-                return Ensured::Type(self.text_of(ReusedNode::Type(annotation)).into());
+                return Ensured::Type(self.type_text(annotation));
             }
             let (at, tracker) = (self.enclosing, &mut self.tracker);
             if let Some(text) = self

@@ -5,6 +5,7 @@
 
 mod compile;
 pub mod declaration_imports;
+pub mod declaration_text;
 pub mod format;
 pub mod host;
 mod incremental;

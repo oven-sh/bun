@@ -50,6 +50,8 @@ pub(crate) struct DeclarationFile {
     /// The build spells its module specifiers for the place where it writes the file.
     pub(crate) declarations: Declarations,
     pub(crate) is_in_bundle: bool,
+    /// The build writes a map of it: `declarations` has the places that the map names.
+    pub(crate) writes_map: bool,
     pub(crate) origin: Origin,
     /// Those that it has the types of.
     pub(crate) entry_points: Vec<Vec<u8>>,
@@ -75,6 +77,7 @@ impl DeclarationFile {
             beside_source: Vec::new(),
             declarations,
             is_in_bundle: false,
+            writes_map: false,
             origin,
             entry_points: Vec::new(),
             exports: Vec::new(),
@@ -211,7 +214,9 @@ fn emit_declarations(
         .collect();
     let has_configuration = tsconfig.is_some()
         || (entry_points.iter()).any(|it| tsconfig_of_package(&from_native(&it.source)).is_some());
-    let flags = [&b"--declaration"[..], b"--declarationMap", b"false"];
+    let flags = [&b"--declaration"[..]];
+    // A map names its source by the path from where it is, and a package is published without its sources.
+    let writes_maps = !outdir.is_empty() && !writes_package_json;
     let libs = if has_configuration {
         &[][..]
     } else {
@@ -263,7 +268,7 @@ fn emit_declarations(
                 module_types.note(checker, file);
             }
             let context = (&entry_points[..], &outdir, &described);
-            let found = emit_file(checker, file, context, linkage_of);
+            let found = emit_file(checker, file, context, writes_maps, linkage_of);
             if let Some(found) = &found {
                 describe_imports(checker, file, &found.file, &described, linkage_of);
             }
@@ -490,7 +495,8 @@ fn describe_values(cwd: &[u8], values: &[&(&[u8], Vec<u8>)]) -> Vec<DeclarationF
     let found = Guarded::new(BTreeMap::new());
     let describe_value = |checker: &mut Checker<'_, '_>, file: FileId| {
         let index = (roots.iter()).position(|it| from_native(it) == checker.file_path(file))?;
-        let imports = resolve_imports(checker, file, checker.file_text(file)?, &|_| None).imports;
+        let text = (checker.file_text(file)?, Vec::new());
+        let imports = resolve_imports(checker, file, text, &|_| None).imports;
         let Target::Described(json, what @ Described::Json(_)) = &imports.first()?.target else {
             return None;
         };
@@ -632,10 +638,17 @@ fn emit_file(
     checker: &mut Checker<'_, '_>,
     file: FileId,
     (entry_points, outdir, described): (&[EntryPoint], &Outdir, &DescribedFiles),
+    writes_maps: bool,
     linkage_of: LinkageOf<'_>,
 ) -> Option<Emitted> {
     let source = bundler_path(checker.file_path(file));
-    let emitted = checker.emit_declaration_file(file);
+    // `declarationMap` of the project that has the file. The checker names no map: the build does, for the name
+    // that it gives the file.
+    let (emitted, copied) = match writes_maps && checker.p.files.options.writes_declaration_maps {
+        true => checker.emit_declaration_file_mapped(file).unzip(),
+        false => (checker.emit_declaration_text(file), None),
+    };
+    let copied = copied.flatten();
     let (text, origin) = match &emitted {
         Some(text) => (&text[..], Origin::Imported),
         None => {
@@ -644,8 +657,11 @@ fn emit_file(
             (text, path.map_or(Origin::HandWritten, Origin::InOutdir))
         }
     };
+    let writes_map = copied.is_some();
+    let text = (text, copied.unwrap_or_default());
     let declarations = resolve_imports(checker, file, text, linkage_of);
     let mut found = DeclarationFile::new(source, declarations, origin);
+    found.writes_map = writes_map;
     if emitted.is_some() {
         let files = checker.p.files;
         let (options, case_sensitivity) = (files.options, files.case_sensitivity);
@@ -687,7 +703,7 @@ fn describe_by_name(
     let specifier = (entry_point.specifiers.iter()).find(|it| checker.is_ambient_module(it))?;
     let name = format_json_string_utf8(specifier, Default::default());
     let text = format!("export * from {name};");
-    let imports = resolve_imports(checker, file, text.as_bytes(), linkage_of);
+    let imports = resolve_imports(checker, file, (text.as_bytes(), Vec::new()), linkage_of);
     let importer = DeclarationFile::new(Vec::new(), imports, Origin::Imported);
     let Target::Described(source, Described::Ambient(module)) =
         &importer.declarations.imports.first()?.target

@@ -103,16 +103,47 @@ pub fn compute_ecma_line_starts(text: &[u8]) -> Vec<u32> {
     starts
 }
 
+/// The line and the column after `bytes`, which start at `line` and `column`. Both count from 0. The lines are those
+/// of [`compute_ecma_line_starts`], and a column counts UTF-16 code units, as a source map does.
+pub fn position_after((mut line, column): (u32, u32), bytes: &[u8]) -> (u32, u32) {
+    let (mut line_start, mut at) = (None, 0);
+    while let Some(found) = index_of_line_break_byte(bytes, at) {
+        let len = line_break_len(bytes, found);
+        if len > 0 {
+            (line, line_start) = (line + 1, Some(found + len));
+        }
+        at = found + len.max(1);
+    }
+    match line_start {
+        Some(start) => (
+            line,
+            bun_core::strings::utf8_lossy_len_utf16(&bytes[start..]),
+        ),
+        None => (
+            line,
+            column + bun_core::strings::utf8_lossy_len_utf16(bytes),
+        ),
+    }
+}
+
 #[inline]
 fn push_start_behind_line_break(text: &[u8], at: usize, starts: &mut Vec<u32>) {
-    let len = match text[at] {
+    match line_break_len(text, at) {
+        0 => {}
+        len => starts.push((at + len) as u32),
+    }
+}
+
+/// How far after `at` the next line starts, if the byte there ends a line. 0: it doesn't, or it's the `\r` of `\r\n`.
+#[inline]
+fn line_break_len(text: &[u8], at: usize) -> usize {
+    match text[at] {
         b'\n' => 1,
         b'\r' if text.get(at + 1) != Some(&b'\n') => 1,
         // 0xE2 starts U+2028 and U+2029, which end a line too.
         0xE2 if is_line_break_at(text, at) => 3,
-        _ => return,
-    };
-    starts.push((at + len) as u32);
+        _ => 0,
+    }
 }
 
 /// `strings.TrimLeftFunc(line, stringutil.IsWhiteSpaceLike)`

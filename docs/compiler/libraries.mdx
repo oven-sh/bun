@@ -104,6 +104,8 @@ bun build --library
 
 To keep your own `package.json`, run [`bun build --dts`](/bundler#dts) and add the `"aot"` condition yourself. Put it first, because the first condition that matches wins.
 
+The package has no `.d.ts.map` files, even if `tsconfig.json` has `"declarationMap": true`: a declaration map names a source file, and the package doesn't have yours. `bun build --dts` writes them.
+
 The build of a program doesn't report type errors in your package, so run `bun check` before you publish, and try the package in an app. There, `bun check --aot --all ./main.ts` lists them too.
 
 ```bash terminal icon="terminal"

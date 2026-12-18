@@ -110,7 +110,7 @@ use aot::DiagnosticClass;
 use bun_threading::Guarded;
 use errors_aliases::{SpecifierSite, SpecifierUsage};
 pub use errors_declaration_emit::{
-    DeclaredImport, ExportKind, Linkage, NamedGlobal, Untyped, names_declared_by,
+    Copied, DeclaredImport, ExportKind, Linkage, NamedGlobal, Untyped, names_declared_by,
 };
 use errors_names_and_exports::{root_declaration, root_pattern};
 use errors_small::SymbolAtLocation;
@@ -136,7 +136,7 @@ use task::{Open, OrderDependent, Stored, Task, WORK_TRAP_DISARMED};
 
 pub use call::ResolvedCall;
 pub use shape::Members;
-pub use spans::{compute_ecma_line_starts, normalize_jsdoc_type_source_text};
+pub use spans::{compute_ecma_line_starts, normalize_jsdoc_type_source_text, position_after};
 pub use task::Precedence;
 
 const RECENT_SIGS: usize = 256;

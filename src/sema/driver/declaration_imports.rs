@@ -8,7 +8,9 @@ use bun_core::fmt::hex_lower;
 use bun_core::strings;
 use bun_sema::atom::{Atom, Interner, known};
 use bun_sema::check::spans::skip_trivia;
-use bun_sema::check::{Checker, DeclaredImport, Linkage, NamedGlobal, Untyped, names_declared_by};
+use bun_sema::check::{
+    Checker, Copied, DeclaredImport, Linkage, NamedGlobal, Untyped, names_declared_by,
+};
 use bun_sema::hir::{
     ExprId, ExprKind, File, Flags, ImportEqualsTarget, ModuleName, ResolutionMode, SpecifierKind,
     Stmt, StmtId, StmtKind, TypeNodeKind, is_entity_name_expression,
@@ -22,6 +24,7 @@ use bun_sema::session::Session;
 use bun_sema::util::FxHashMap;
 use bun_sort::SortByNumber;
 
+use crate::declaration_text::DeclarationText;
 use crate::host::to_native;
 
 /// What a module specifier or a `/// <reference path>` of a declaration file names.
@@ -105,7 +108,8 @@ pub enum ImportedDefault {
 
 #[derive(Default)]
 pub struct Declarations {
-    pub text: Vec<u8>,
+    /// The ranges of `imports` are ranges of it, so only the methods here edit it.
+    text: DeclarationText,
     pub imports: Vec<Import>,
     /// `export =`, which is an error in an ECMAScript declaration file (TS1203). A script has it in a block.
     pub has_export_assignment: bool,
@@ -145,15 +149,16 @@ impl Written {
 /// `None`: the JavaScript doesn't import what the specifier names.
 pub type LinkageOf<'a> = &'a (dyn Fn(&[u8]) -> Option<Linkage> + Sync);
 
-/// `text` is the declaration file emitted for `file`, or that file's own text if it is one.
+/// `text` is the declaration file emitted for `file`, or that file's own text if it is one. `copied`: the places in it
+/// that are copies of `file`, if a map of it is written.
 pub fn resolve_imports(
     checker: &mut Checker<'_, '_>,
     file: FileId,
-    text: &[u8],
+    (text, copied): (&[u8], Vec<Copied>),
     linkage_of: LinkageOf<'_>,
 ) -> Declarations {
     let imports = resolve_imports_in(None, checker, (file, file), text, linkage_of);
-    with_globals(checker, (&[file], Some(file)), text, imports)
+    with_globals(checker, (&[file], Some(file)), (text, copied), imports)
 }
 
 /// The declaration file for a [`Target::Described`] that `owner` leads to. `None`: no file can say the same.
@@ -169,6 +174,7 @@ pub fn describe(
         Described::Copy(file) => {
             let text = checker.file_text(file)?;
             let imports = resolve_imports_in(None, checker, (file, owner), text, linkage_of);
+            let text = (text, Vec::new());
             return Some(with_globals(checker, (&[file], Some(file)), text, imports));
         }
     };
@@ -179,7 +185,12 @@ pub fn describe(
         imports.extend(of_part.into_iter().map(|it| it.moved_by(text.len() as u32)));
         text.extend(part);
     }
-    Some(with_globals(checker, (&from, None), &text, imports))
+    Some(with_globals(
+        checker,
+        (&from, None),
+        (&text, Vec::new()),
+        imports,
+    ))
 }
 
 impl Import {
@@ -225,28 +236,43 @@ impl Import {
 }
 
 impl Declarations {
+    pub fn text(&self) -> &[u8] {
+        self.text.bytes()
+    }
+
+    /// The imports can change, but not where they are.
+    pub fn text_and_imports(&mut self) -> (&[u8], &mut Vec<Import>) {
+        (self.text.bytes(), &mut self.imports)
+    }
+
     pub fn add(&mut self, line: &[u8]) {
-        if self.text.last().is_some_and(|&it| it != b'\n') {
-            self.text.push(b'\n');
-        }
-        self.text.extend_from_slice(line);
+        self.text.add(line);
     }
 
     /// `before`, a specifier that leads to `source`, and `after`.
     pub fn add_import(&mut self, before: &[u8], source: &[u8], after: &[u8]) -> &mut Import {
         self.add(before);
         let target = Target::Source(source.to_vec());
-        let added = Import::added(self.text.len(), ImportKind::Other, target);
-        self.text.extend([b"\"\"", after].concat());
+        let added = Import::added(self.text().len(), ImportKind::Other, target);
+        self.text.append(&[b"\"\"", after].concat());
         self.imports.push_mut(added)
+    }
+
+    /// The text with each import spelled as `write` says.
+    pub fn write_imports(
+        &self,
+        module_format: ModuleFormat,
+        write: &dyn Fn(&Import) -> Written,
+    ) -> DeclarationText {
+        write_imports(&self.text, &self.imports, module_format, write)
     }
 
     fn add_reference(&mut self, target: Target) {
         let (before, after) = (b"/// <reference path=", b"\"\" />\n");
-        let hashbang = Some(&self.text).filter(|it| it.starts_with(b"#!"));
+        let hashbang = Some(self.text()).filter(|it| it.starts_with(b"#!"));
         let at = hashbang.and_then(|it| strings::index_of_char_usize(it, b'\n'));
         let at = at.map_or(0, |it| it + 1);
-        self.text.splice(at..at, [&before[..], after].concat());
+        self.text.splice(at..at, &[&before[..], after].concat());
         let moved = std::mem::take(&mut self.imports).into_iter();
         let added = Import::added(at + before.len(), ImportKind::Reference, target);
         let moved = moved.map(|it| it.moved_by((before.len() + after.len()) as u32));
@@ -269,7 +295,7 @@ fn parse<'s>(session: &'s Session, atoms: &Interner<'s>, text: &[u8]) -> File<'s
 fn with_globals(
     checker: &Checker<'_, '_>,
     from: (&[FileId], Option<FileId>),
-    text: &[u8],
+    (text, copied): (&[u8], Vec<Copied>),
     imports: Vec<Import>,
 ) -> Declarations {
     let session = Session::new();
@@ -277,7 +303,7 @@ fn with_globals(
     let parsed = parse(&session, &atoms, text);
     let blocks = parsed.modules.iter();
     let mut declarations = Declarations {
-        text: text.to_vec(),
+        text: DeclarationText::new(text.to_vec(), copied),
         imports,
         has_export_assignment: (parsed.ids(parsed.body))
             .chain(
@@ -769,13 +795,14 @@ fn imports_default(parsed: &File<'_>, is_meant: impl Fn(StmtId) -> bool) -> bool
 }
 
 /// `text` with each import spelled as `write` says. The ranges of `imports` don't overlap and go from left to right.
-pub fn write_imports(
-    text: &[u8],
+fn write_imports(
+    from: &DeclarationText,
     imports: &[Import],
     module_format: ModuleFormat,
     write: &dyn Fn(&Import) -> Written,
-) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::with_capacity(text.len());
+) -> DeclarationText {
+    let text = from.bytes();
+    let mut out = from.rewrite();
     let mut copied = 0;
     let mut has_empty_export = false;
     for import in imports {
@@ -790,16 +817,17 @@ pub fn write_imports(
         };
         match (written, &import.holder) {
             (Written::Keep, _) | (Written::Drop, None) => {
-                out.extend_from_slice(&text[copied..end]);
+                out.copy(copied..end);
                 copied = rest;
             }
             (Written::Package(it) | Written::File(it) | Written::JsonFile(it), _) => {
                 if let Some(star) = import.invalid_star.map(|it| it as usize) {
-                    out.extend([&text[copied..star], b"{}"].concat());
+                    out.copy(copied..star);
+                    out.insert(b"{}");
                     copied = star + 1;
                 }
-                out.extend_from_slice(&text[copied..start]);
-                write_quoted(&it, text[start], import.kind, &mut out);
+                out.copy(copied..start);
+                write_quoted(&it, text[start], import.kind, out.written());
                 copied = rest;
             }
             (Written::Drop, Some((holder, replacement))) => {
@@ -807,15 +835,15 @@ pub fn write_imports(
                 if start < copied || end > text.len() {
                     continue;
                 }
-                out.extend_from_slice(&text[copied..start]);
+                out.copy(copied..start);
                 copied = end;
                 match replacement {
                     Replacement::EmptyExport if !std::mem::replace(&mut has_empty_export, true) => {
-                        out.extend_from_slice(b"export {};");
+                        out.insert(b"export {};");
                     }
                     Replacement::EmptyExport | Replacement::Nothing => {
                         // The statement had a line to itself.
-                        if out.last().is_none_or(|&byte| byte == b'\n') {
+                        if out.last().is_none_or(|byte| byte == b'\n') {
                             copied += line_ending(&text[copied..]).len();
                         }
                     }
@@ -823,15 +851,15 @@ pub fn write_imports(
             }
         }
     }
-    out.extend_from_slice(&text[copied.min(text.len())..]);
-    out
+    out.copy(copied.min(text.len())..text.len());
+    out.finish()
 }
 
 /// True if the `export =` of `file` names an import of its own that has no types.
 pub fn assigns_untyped_import(file: &Declarations) -> bool {
     let session = Session::new();
     let atoms = Interner::new_in(&session);
-    let parsed = parse(&session, &atoms, &file.text);
+    let parsed = parse(&session, &atoms, file.text());
     let imported = find_imported_names(&parsed);
     let mut name = find_export_assignment(&parsed).and_then(|it| it.1.last().copied());
     // `import a = b.c` can be circular.
@@ -854,15 +882,15 @@ pub fn assigns_untyped_import(file: &Declarations) -> bool {
 }
 
 /// `import * as` of such a file is an error (TS2497), and TypeScript 7 hangs.
-pub fn export_only_the_value(text: &mut Vec<u8>) {
+pub fn export_only_the_value(text: &mut DeclarationText) {
     let session = Session::new();
     let atoms = Interner::new_in(&session);
-    let parsed = parse(&session, &atoms, text);
+    let parsed = parse(&session, &atoms, text.bytes());
     let Some((statement, names)) = find_export_assignment(&parsed) else {
         return;
     };
     let mut name = b"_exports".to_vec();
-    while strings::contains(text, &name) {
+    while strings::contains(text.bytes(), &name) {
         name.push(b'_');
     }
     let value: Vec<&[u8]> = names.iter().rev().map(|&it| atoms.bytes(it)).collect();
@@ -874,10 +902,8 @@ pub fn export_only_the_value(text: &mut Vec<u8>) {
     ]
     .concat();
     let statement = parsed[statement].start as usize..parsed[statement].loc.end as usize;
-    text.splice(
-        statement,
-        [&declaration[..], b";\nexport = ", &name, b";"].concat(),
-    );
+    let replacement = [&declaration[..], b";\nexport = ", &name, b";"].concat();
+    text.splice(statement, &replacement);
 }
 
 fn find_export_assignment(parsed: &File<'_>) -> Option<(StmtId, Vec<Atom>)> {
@@ -982,8 +1008,9 @@ mod tests {
     }
 
     fn written(text: &str, imports: &[Import], write: impl Fn(&Import) -> Written) -> String {
-        let written = write_imports(text.as_bytes(), imports, ModuleFormat::Esm, &write);
-        BStr::new(&written).to_string()
+        let text = DeclarationText::from(text.as_bytes().to_vec());
+        let written = write_imports(&text, imports, ModuleFormat::Esm, &write);
+        BStr::new(written.bytes()).to_string()
     }
 
     #[test]

@@ -200,25 +200,23 @@ function textOf(error) {
     return "error: uncaught exception";
   }
 }
-/** Until the loop has once drained, the listeners of exit cannot change the code of an error in a callback. */
-function fail(error, code, goesOn, isOfCallback) {
+function fail(error, code, goesOn) {
   $prelude.printError(`${textOf(error)}\n`);
   if (isExitCalled && code === 1) return void (process.exitCode = code);
-  const end = () => (emitExit((process.exitCode = code)), reallyExit(isOfCallback ? code : process.exitCode));
+  const end = () => (emitExit((process.exitCode = code)), reallyExit(process.exitCode));
   goesOn && !isExiting ? $prelude.soon(end) : end();
 }
-function uncaught(error, origin = "uncaughtException", goesOn, isOfTopLevel) {
+function uncaught(error, origin = "uncaughtException", goesOn) {
   if (isHandling) return fail(error, 7);
   if (forwarders && $leaveToEngine("process.hasUncaughtExceptionCaptureCallback")) return $prelude.report(error);
   whileHandling("uncaughtExceptionMonitor", error, origin);
-  if (!whileHandling("uncaughtException", error, origin)) fail(error, 1, goesOn, !isOfTopLevel && !hasDrained);
+  if (!whileHandling("uncaughtException", error, origin)) fail(error, 1, goesOn);
 }
 hooks.hearsRejections = () => events.has("unhandledRejection");
 hooks.handled = promise => void emit("rejectionHandled", promise);
 hooks.rejected = (reason, promise) => {
   if (emit("unhandledRejection", reason, promise)) return;
-  // Bun only sets this code after the listeners have run.
-  ($prelude.printError(textOf(reason) + "\n"), emitExit(process.exitCode ?? 0), reallyExit(1));
+  ($prelude.printError(textOf(reason) + "\n"), emitExit((process.exitCode = 1)), reallyExit(process.exitCode));
 };
 
 // Warnings

@@ -4,7 +4,7 @@
  * The library sets these:
  * - supply(key) returns a descriptor, and poll(timeout, round) whether there was an event that one busy descriptor does not explain.
  * - pollBatch() is as poll, for the events that the last wait has found.
- * - uncaught(error, origin, goesOn, isOfTopLevel) and rejected(reason, promise) are for a loop that is static. The process goes on if they return.
+ * - uncaught(error, origin, goesOn) and rejected(reason, promise) are for a loop that is static. The process goes on if they return.
  * - handled(promise) comes when such a promise gets a handler after all.
  * - drained() may give that loop more to do, and finish() comes when it has not.
  * - isQuiet() says whether warnings are turned off.
@@ -207,16 +207,15 @@ function environmentHas(wanted) {
 
 // The event loop
 
-function report(error, origin, goesOn, isOfTopLevel) {
+function report(error, origin, goesOn) {
   "use shared";
   if (engineLeads) engine("call", engine("original", "reportError"), undefined, error);
-  else SYSTEM_HOOKS.uncaught ? SYSTEM_HOOKS.uncaught(error, origin, goesOn, isOfTopLevel) : uncaught(error);
+  else SYSTEM_HOOKS.uncaught ? SYSTEM_HOOKS.uncaught(error, origin, goesOn) : uncaught(error);
 }
 /** The engine would only tell the listeners when it next wakes up. */
 const beforeRejection = () => void (SYSTEM_HOOKS.hearsRejections?.() && newTimer(() => {}, -1, false));
 const noteLateHandler = promise => void (promise.$$isReported && SYSTEM.soon(SYSTEM_HOOKS.handled, promise));
-const rejectModule = (_, error) =>
-  report(error, __mentions.commonJSEntry ? undefined : "unhandledRejection", false, true);
+const rejectModule = (_, error) => report(error, __mentions.commonJSEntry ? undefined : "unhandledRejection");
 function runTopLevel() {
   try {
     runParts();

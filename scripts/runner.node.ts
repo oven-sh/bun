@@ -58,6 +58,8 @@ import {
   which,
 } from "./agent.ts";
 import {
+  appendCrashes,
+  endThatFits,
   escapeCodeBlock,
   escapeHtml,
   getBranch,
@@ -72,7 +74,10 @@ import {
   isCI,
   isGithubAction,
   markBuildkiteStepReported,
+  maxPreviewBytes,
   parseJunitFileSuites,
+  previewOfBunTest,
+  previewOfNodeTest,
   printEnvironment,
   reportAnnotationToBuildkite,
   startGroup,
@@ -1507,9 +1512,6 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
               stdout: concurrent ? () => {} : pipeTestStdout(process.stdout),
               stderr: concurrent ? () => {} : pipeTestStdout(process.stderr),
             });
-            const mb = 1024 ** 3;
-            let stdoutPreview = stdout.slice(0, mb).split("\n").slice(0, 50).join("\n");
-            if (crashes) stdoutPreview += crashes;
             return {
               testPath: title,
               ok: ok,
@@ -1518,7 +1520,7 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
               errors: [],
               tests: [],
               stdout: stdout,
-              stdoutPreview: stdoutPreview,
+              stdoutPreview: appendCrashes(previewOfNodeTest(stdout, ok), crashes),
               exitCode,
               signalCode,
               duration,
@@ -2691,6 +2693,7 @@ interface TestResult {
   errors: TestError[];
   tests: TestEntry[];
   stdout: string;
+  /** What a failure shows of `stdout`. Its readers take its end for the end of `stdout`. */
   stdoutPreview: string;
   // For --results-json and the JUnit report.
   exitCode?: SpawnResult["exitCode"];
@@ -2807,7 +2810,7 @@ async function spawnBunTest(
     stderr: opts.stderr ?? pipeTestStdout(process.stderr),
   });
   let { tests, errors, stdout: stdoutPreview } = parseTestStdout(stdout, testPath);
-  if (crashes) stdoutPreview += crashes;
+  stdoutPreview = appendCrashes(stdoutPreview, crashes);
 
   // If we generated a JUnit file and we're on BuildKite, upload it immediately
   if (junitFilePath && isReallyTest && isBuildkite && cliOptions["junit-upload"]) {
@@ -2958,19 +2961,10 @@ function parseTestStdout(stdout: string, testPath?: string): TestOutput {
     }
   }
 
-  let preview;
-  const removeCount = lines.length - 100;
-  if (removeCount > 10) {
-    const omitLine = `${getAnsi("gray")}... omitted ${removeCount} lines ...${getAnsi("reset")}\n`;
-    preview = [omitLine, ...lines.slice(-100)].join("\n");
-  } else {
-    preview = lines.join("\n");
-  }
-
   return {
     tests,
     errors,
-    stdout: preview,
+    stdout: previewOfBunTest(lines),
   };
 }
 
@@ -2998,7 +2992,7 @@ async function spawnBunInstall(
       ...(cacheDir && { BUN_INSTALL_CACHE_DIR: cacheDir }),
     },
   });
-  if (crashes) stdout += crashes;
+  stdout = appendCrashes(stdout, crashes);
   const relativePath = relative(cwd, options.cwd);
   const testPath = join(relativePath, "package.json");
   const status = ok ? "pass" : "fail";
@@ -3883,7 +3877,7 @@ function formatTestToMarkdown(
     } else {
       markdown += "</summary>\n\n";
       if (isBuildkite) {
-        const preview = escapeCodeBlock(stdout);
+        const preview = endThatFits(escapeCodeBlock(stdout), maxPreviewBytes);
         markdown += `\`\`\`terminal\n${preview}\n\`\`\`\n`;
       } else {
         const preview = escapeHtml(stripAnsi(stdout));

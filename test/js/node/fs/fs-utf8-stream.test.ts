@@ -71,3 +71,11 @@ test("Utf8Stream.flushSync() writes what a failed write left and all that came a
   stream.destroy();
   expect(fs.readFileSync(dest, "utf8")).toBe(texts.join(""));
 });
+
+test.each([true, false])("Utf8Stream writes all characters of more than one byte, sync: %p", async sync => {
+  const chunks = Array.from({ length: 50 }, (_, i) => `${i}: ` + "\u20ac\u{1f600}".repeat(1000));
+  for (const minLength of [0, 5000]) {
+    const result = await written({ sync, minLength }, chunks, ways["end()"]);
+    expect(result === chunks.join("")).toBe(true);
+  }
+});

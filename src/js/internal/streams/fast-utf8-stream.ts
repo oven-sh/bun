@@ -851,7 +851,10 @@ class Utf8Stream extends EventEmitter {
 function releaseWritingBuf<T extends string | Buffer>(writingBuf: T, len: number, n: number) {
   if (typeof writingBuf === "string") {
     const byteLength = Buffer.byteLength(writingBuf);
-    if (byteLength !== n) {
+    // `fs.write` counts bytes, `len` counts characters.
+    if (byteLength === n) {
+      n = writingBuf.length;
+    } else {
       // Since fs.write returns the number of bytes written, we need to find
       // how many complete characters fit within those n bytes. If a partial
       // write splits a multi-byte UTF-8 character, we must back up to the

@@ -2258,7 +2258,7 @@ export { default as json } from "./a.json" with { type: "json" };`,
     expect(javascript).toContain(`"from dev"`);
   });
 
-  test("process.env.NODE_ENV and JSX are left for whoever uses the package", async () => {
+  test.each([[[]], [["--env=disable"]]])("%j leaves NODE_ENV and JSX for whoever uses the package", async flags => {
     using dir = tempDir("library-neutral", {
       "tsconfig.json": JSON.stringify({
         compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, jsx: "react-jsx" },
@@ -2276,7 +2276,7 @@ export { default as json } from "./a.json" with { type: "json" };`,
       "node_modules/react/jsx-runtime.js": `export const jsx = () => null, jsxs = jsx, jsxDEV = jsx, Fragment = null;\n`,
       "node_modules/react/jsx-runtime.d.ts": `export declare function jsx(type: unknown, props: unknown): null;\nexport declare const jsxs: typeof jsx, jsxDEV: typeof jsx, Fragment: null;\nexport declare namespace JSX { type Element = null; interface IntrinsicElements { div: {} } }\n`,
     });
-    const built = await bun(String(dir), "build", "--library");
+    const built = await bun(String(dir), "build", "--library", ...flags);
     expect(built.stderr).toBe("");
     expect(built.exitCode).toBe(0);
     const javascript = readFileSync(join(String(dir), "dist/index.js"), "utf8");
@@ -2758,6 +2758,8 @@ export { default as json } from "./a.json" with { type: "json" };`,
     [["--app"], () => "error: --library cannot be used with --app\n"],
     [["--no-bundle"], () => "error: --library cannot be used with --no-bundle\n"],
     [["--development"], () => "error: --library cannot be used with --development\n"],
+    [["--react-fast-refresh"], () => "error: --library cannot be used with --react-fast-refresh\n"],
+    [["--env=PUBLIC_*"], () => "error: --library cannot be used with --env\n"],
     [["--entry-naming=[name].cjs"], () => cannotBeImported("--entry-naming", "[name].cjs")],
     [
       ["--entry-naming=[name].mjs", "--format=cjs"],

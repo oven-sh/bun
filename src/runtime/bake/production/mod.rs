@@ -129,6 +129,7 @@ pub(crate) fn build_command(ctx: Context) -> crate::Result<()> {
         // `minify_identifiers`/`minify_whitespace` fields; resolver.opts does
         // not carry them (the resolver never reads them).
         b.options.env.behavior = bundler_options::EnvBehavior::LoadAllWithoutInlining;
+        b.env_mut().set_node_env(b"production");
     });
     match &ctx.debug.macros {
         MacroOptions::Disable => {
@@ -347,7 +348,7 @@ fn build_with_vm(
 
     // this is probably wrong
     let mut loader = Box::new(dotenv::Loader::init());
-    loader.map.put(b"NODE_ENV", b"production");
+    loader.set_node_env(b"production");
     dotenv::set_instance(bun_core::heap::into_raw(loader));
 
     let unresolved_view = framework.as_bundler_view();

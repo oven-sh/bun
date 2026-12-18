@@ -1551,7 +1551,7 @@ pub struct CommandLine {
     pub project: Option<Vec<u8>>,
     /// `--build`, which need not be the first argument.
     pub build: bool,
-    /// `--runExternalCode`, if it's among the arguments themselves. In a response file it has no effect, because only
+    /// `--runExternalCode`, if it's among the arguments themselves. In a response file it's an error, because only
     /// the person who runs the command may allow a project to run programs.
     pub runs_external_code: bool,
     /// The other `options`.
@@ -1691,6 +1691,8 @@ impl CommandLineParser<'_> {
             if self.response_files.is_empty() {
                 self.parsed.runs_external_code =
                     matches!(inline_value.or(next), None | Some(b"true"));
+            } else {
+                self.parsed.errors.push(global(6266, &["runExternalCode"]));
             }
             return i + usize::from(next.is_some());
         }
@@ -2536,7 +2538,11 @@ fn check_provided(request: &Request, provided: host::Provided, then: &mut dyn Fn
     disk.scripts_of_page = provided.scripts_of_page;
     disk.keeps_byte_order_marks = provided.keeps_byte_order_marks;
     disk.ends_the_process = provided.ends_the_process;
-    disk.content_mapper_processes = provided.content_mapper_transport.map(Processes::new);
+    disk.registers_content_mappers =
+        !matches!(provided.content_mappers, host::ContentMappers::Unsupported);
+    if let host::ContentMappers::Allowed(transport) = provided.content_mappers {
+        disk.content_mapper_processes = Some(Processes::new(transport));
+    }
     disk.build_files = provided.build_files;
     let mut _fitted = None;
     let _allowed = match (provided.ends_the_process, request.threads) {
@@ -4188,6 +4194,9 @@ impl Host for WithOutputs<'_> {
     fn content_mapper_processes(&self) -> Option<&Processes> {
         self.disk.content_mapper_processes()
     }
+    fn registers_content_mappers(&self) -> bool {
+        self.disk.registers_content_mappers()
+    }
     fn parallel(&self, count: usize, work: &(dyn Fn(usize) + Sync)) {
         match self.built_now {
             Some(built_now) => (self.disk).with_helpers(self.helpers(built_now), count, work),
@@ -4347,21 +4356,11 @@ fn check_with_references(
         .map(|roots| roots.iter().map(|it| to_path(it, case_sensitivity)))
         .map(|paths| paths.map(Cow::into_owned).collect())
         .collect();
-    // The output directory of each project's declaration files, and the source directory it mirrors. `None`: next to
-    // the sources.
     let outputs: Vec<Option<(Vec<u8>, Vec<u8>)>> = projects
         .iter()
         .map(|p| {
-            let options = &p.project.options;
-            let output_dir = [&options.declaration_dir, &options.out_dir]
-                .into_iter()
-                .find(|dir| !dir.is_empty())?;
-            let root_dir = if options.root_dir.is_empty() {
-                parent_directory(&p.project.config_path)
-            } else {
-                options.root_dir.as_slice()
-            };
-            Some((output_dir.clone(), root_dir.to_vec()))
+            let (output_dir, root_dir) = p.project.declaration_output_dir_and_root_dir()?;
+            Some((output_dir.to_vec(), root_dir.to_vec()))
         })
         .collect();
     // In that case there's one program, `root`'s, and it reads what's on disk. Otherwise one program reads what another
@@ -4438,10 +4437,6 @@ fn check_with_references(
     let writes_declaration_files = |index: usize| {
         is_read_later[index] && !options_of_projects[index].no_emit && !reads_sources
     };
-    let output_of = |index: usize| {
-        let output = outputs[index].as_ref();
-        output.map(|it| (it.0.as_slice(), it.1.as_slice(), case_sensitivity))
-    };
     // Not `OutputDts`, for a source outside the common source directory.
     let declaration_file_path = |index: usize, source: &[u8]| {
         let options = &options_of_projects[index];
@@ -4452,7 +4447,11 @@ fn check_with_references(
     // file itself.
     let js_file_path = |index: usize, source: &[u8]| {
         let options = &options_of_projects[index];
-        if options.no_emit || options.emit_declaration_only || is_declaration_file_name(source) {
+        if options.no_emit
+            || options.emit_declaration_only
+            || is_declaration_file_name(source)
+            || options.is_content_mapped(source)
+        {
             return None;
         }
         let common = outputs[index].as_ref().map(|it| it.1.as_slice());
@@ -4467,7 +4466,8 @@ fn check_with_references(
     for (index, sources) in roots.iter().enumerate().filter(|_| !reads_sources) {
         for source in sources {
             if writes_declaration_files(index)
-                && output_declaration_file_name(source, None).is_some()
+                && (output_declaration_file_name(source, None).is_some()
+                    || options_of_projects[index].is_content_mapped(source))
             {
                 expected.add(path_of(declaration_file_path(index, source)), index);
             }
@@ -4490,22 +4490,17 @@ fn check_with_references(
     }
     let mut project_files = ProjectFiles::default();
     for index in (0..count).filter(|&index| is_reached[index]) {
-        for (source, path) in roots[index].iter().zip(&root_paths[index]) {
+        for source in &roots[index] {
             let output_dts = match reads_sources {
                 true => None,
-                false => output_declaration_file_name(source, output_of(index)),
+                false => projects[index].project.output_dts(host, source),
             };
-            if let Some(output_dts) = &output_dts {
-                let output_path = to_path(output_dts, case_sensitivity).into_owned();
-                let sources = project_files.outputs.entry(output_path).or_default();
-                sources.push(path.clone());
-            }
-            let per_project = project_files.sources.entry(path.clone()).or_default();
-            per_project.push(ProjectFile {
+            let file = ProjectFile {
                 project: index as u32,
                 source: source.clone(),
                 output_dts: output_dts.unwrap_or_default(),
-            });
+            };
+            project_files.add(file, case_sensitivity);
         }
     }
     let project_files = Arc::new(project_files);
@@ -4523,6 +4518,11 @@ fn check_with_references(
         .clamp(1, host.threads().max(1))
         .min(count.max(1));
     let built_now = (!reads_sources).then(|| AtomicUsize::new(0));
+    let is_mapper_failure = |it: &Diagnostic| {
+        bun_sema::content_mapper::is_failure(it.code)
+            && it.external_source.is_empty()
+            && host.registers_content_mappers
+    };
     // `built_before`: the number of projects built so far. `is_last`: every other project is already built. Returns
     // `Err` with the projects that have to be built first, besides the ones it references.
     let build = |index: usize,
@@ -4651,9 +4651,23 @@ fn check_with_references(
             awaited.dedup();
             return Err(awaited);
         }
+        // Its declarations would have `any` for what comes from a mapped file. So the other projects read what an earlier
+        // build wrote, as in `tsc`. If there was none, the failure is reported.
+        let lacks_mapped_files =
+            !context.is_reported && checked.diagnostics.iter().any(is_mapper_failure);
+        if lacks_mapped_files {
+            let output_dts = |source: &Vec<u8>| inputs[index].0.output_dts(host.disk, source);
+            let mut outputs = roots[index].iter().filter_map(output_dts).peekable();
+            if outputs.peek().is_some() && outputs.all(|it| host.disk.is_file(&it)) {
+                checked.diagnostics.clear();
+            }
+        }
         // `HandleNoEmitOptions`
         let is_before_emit = |it: &Diagnostic| it.code != incremental::COULD_NOT_WRITE_FILE;
-        if !(no_emit_on_error && checked.diagnostics.iter().any(is_before_emit)) && !reads_sources {
+        if !(no_emit_on_error && checked.diagnostics.iter().any(is_before_emit))
+            && !reads_sources
+            && !lacks_mapped_files
+        {
             let mut files = Vec::new();
             for (source, emitted_text) in std::mem::take(&mut checked.declaration_files) {
                 let path = declaration_file_path(index, &source);
@@ -4788,6 +4802,14 @@ fn check_with_references(
     // `BuildTask.report`: project by project, in build order. What two projects report about a file that both include
     // appears twice.
     let mut not_found = not_found.into_iter().peekable();
+    // A project that's only read, with no file in the directory that was passed, isn't reported.
+    let is_reported =
+        |index: usize| reports_references && has_named[index] || Some(index) == root_index;
+    // Projects that extend the same file have the same errors in it.
+    let mut known_mapper_errors: Vec<&ConfigError> = (0..count)
+        .filter(|&index| is_reported(index))
+        .flat_map(|index| &inputs[index].0.content_mapper_errors)
+        .collect();
     for (index, mut checked) in reports.into_iter().enumerate() {
         while let Some((_, d)) = not_found.next_if(|it| it.0 <= index) {
             // This is the build's error. A plain `tsc` only has what the project reports at its reference.
@@ -4798,15 +4820,34 @@ fn check_with_references(
                 });
             }
         }
-        if let Some(mut checked) = checked.get_mut().take()
-            // A project that's only read, with no file in the directory that was passed, isn't reported.
-            && (reports_references && has_named[index] || Some(index) == root_index)
-        {
-            for d in &mut checked.diagnostics {
-                d.project = index as u32;
-            }
+        let Some(mut checked) = checked.get_mut().take() else {
+            continue;
+        };
+        for d in &mut checked.diagnostics {
+            d.project = index as u32;
+        }
+        if is_reported(index) {
             report.report_task(checked);
             report.projects_checked += usize::from(reports_references);
+        } else if host.registers_content_mappers && !is_excluded[index] {
+            // Except for why it lacks its mapped files, which would silently be `any`.
+            let (project, mut last, mut diagnostics) = (&inputs[index].0, None, Vec::new());
+            for error in &project.content_mapper_errors {
+                if !known_mapper_errors.contains(&error) {
+                    known_mapper_errors.push(error);
+                    diagnostics.push(Diagnostic {
+                        project: index as u32,
+                        ..diagnostic_from_config_error(host, &project.config_path, error, &mut last)
+                    });
+                }
+            }
+            diagnostics.extend(checked.diagnostics.into_iter().filter(is_mapper_failure));
+            if !diagnostics.is_empty() {
+                report.report_task(Report {
+                    diagnostics,
+                    ..Default::default()
+                });
+            }
         }
     }
     report.follows_references = follows_references && named.is_none();

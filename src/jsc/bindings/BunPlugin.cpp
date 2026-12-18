@@ -3734,6 +3734,8 @@ struct ModulesToEvict {
     bool resetsEvictedImporters { false };
     // The next test file gets back what ran before the mocks.
     bool keepsModulesFromBeforeMocks { false };
+    // The new mock doesn't reach what the test file holds already, so only another copy of that can read it.
+    bool reloadsHeldModules { false };
     // Forces a pass even with nothing listed, to sweep the modules that failed to load or threw.
     bool isEndOfTestFile { false };
     bool hasLoadSettled { false };
@@ -4589,7 +4591,7 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
         JSValue cached = JSValue::decode(JSC__JSMap__get(requireMap, globalObject, JSValue::encode(jsString(vm, key))));
         RETURN_IF_EXCEPTION(scope, );
         auto* entry = loader->getRegisteredMayBeNull(JSC::Identifier::fromString(vm, key), JSC::ScriptFetchParameters::Type::JavaScript);
-        keepHeldModule(globalObject, key, hasRun, entry ? entry->record() : nullptr, cached ? dynamicDowncast<Bun::JSCommonJSModule>(cached) : nullptr);
+        keepHeldModule(globalObject, key, hasRun && !evict.reloadsHeldModules, entry ? entry->record() : nullptr, cached ? dynamicDowncast<Bun::JSCommonJSModule>(cached) : nullptr);
     }
     for (auto& key : gotWhatRanUnderMock) {
         if (plugins.testFileOfKeptModules.contains(key))
@@ -7615,6 +7617,7 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
             evict.patchedESModules.append(specifier);
             evict.patchedCommonJSModules.append(specifier);
             evict.packagesToStash.append(specifier);
+            evict.reloadsHeldModules = true;
             evictModulesAndTheirImporters(globalObject, WTF::move(evict));
             RETURN_IF_EXCEPTION(scope, {});
         }
@@ -8192,6 +8195,7 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
                 evict.modules.append(specifier);
             if (keepsLoadedModule && !isLoadInFlight && loadedByTestFile && loadedByTestFile != plugins.testFile)
                 evict.moduleThatLeavesForEarlierTestFile = specifier;
+            evict.reloadsHeldModules = keepsLoadedModule;
             evictModulesAndTheirImporters(globalObject, WTF::move(evict));
             RETURN_IF_EXCEPTION(scope, {});
             // That pass has found whether a held module imports it.

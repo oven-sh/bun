@@ -115,6 +115,28 @@ const cases = {
     same(shared.bodyUsed, false);
   },
 
+  async "a socket says that a Request or Response is of another thread"() {
+    const request = new Request("http://a/", { method: "POST", body: streamOf("a") });
+    const response = new Response(streamOf("a"));
+    await onThread(async () => {
+      const received = Promise.withResolvers();
+      let text = "";
+      using listener = Bun.listen({
+        hostname: "127.0.0.1",
+        port: 0,
+        socket: { data: (_, data) => void (text += data), close: () => received.resolve(text) },
+      });
+      const socket = await Bun.connect({ hostname: "127.0.0.1", port: listener.port, socket: { data() {} } });
+      for (const method of ["write", "end"]) {
+        assert.throws(() => socket[method](request), refusal("Request"));
+        assert.throws(() => socket[method](response), refusal("Response"));
+      }
+      socket.write(new Response("own "));
+      socket.end(new Request("http://a/", { method: "POST", body: "bodies" }));
+      same(await received.promise, "own bodies");
+    });
+  },
+
   async "a server and WebAssembly say that a Request or Response is of another thread"() {
     const request = new Request("http://a/", { method: "POST", body: streamOf("a") });
     const response = new Response(streamOf("a"));

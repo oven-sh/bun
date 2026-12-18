@@ -130,6 +130,7 @@ impl BlobOrStringOrBuffer {
                     return Ok(Some(Self::Blob(Box::new(blob.dupe()))));
                 }
                 if allow_request_response {
+                    crate::webcore::body::refuse_if_of_another_thread(global, value)?;
                     if let Some(request) = value.as_class_ref::<Request>() {
                         let body_value = request.get_body_value();
                         body_value.to_blob_if_possible();

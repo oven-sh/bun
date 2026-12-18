@@ -220,7 +220,7 @@ ssize_t bsd_recv(LIBUS_SOCKET_DESCRIPTOR fd, void *buf, int length, int flags);
 /* One of the LIBUS_QUEUED_INPUT_* codes. Peeks, so it consumes nothing and the
  * next readable event still reports whatever it found. */
 int bsd_queued_input(LIBUS_SOCKET_DESCRIPTOR fd);
-/* Whether the peer has not acknowledged all that was sent. Windows also says yes for a peer that has no room to receive more. */
+/* Whether the peer has not acknowledged all that was sent. Windows can't tell, and says no. */
 int bsd_has_undelivered_output(LIBUS_SOCKET_DESCRIPTOR fd);
 /* Drops what is queued at the time of the call and nothing that comes in meanwhile. At most LIBUS_LINGER_MAX_BYTES. */
 void bsd_discard_queued_input(LIBUS_SOCKET_DESCRIPTOR fd);

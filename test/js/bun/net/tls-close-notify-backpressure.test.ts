@@ -509,7 +509,7 @@ describe.skipIf(isWindows)("a TLS socket closed behind a write that the peer doe
 
 // The client's request is in the server's receive buffer before the server writes and closes. The server does not get back
 // to its loop before the client has read all that there is, so a close that has to wait finds the request unread too.
-test.each([
+test.skipIf(isWindows).each([
   ["close", "TLSv1.2"],
   ["close", "TLSv1.3"],
   ["close", "no TLS"],

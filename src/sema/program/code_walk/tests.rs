@@ -1130,3 +1130,375 @@ fn unreadable_file_is_empty_module() {
     assert_eq!(count(&events, &read("/ghost.ts")), 1);
     assert_eq!(count(&events, &HostEvent::FinishedDeferredReads), 0);
 }
+
+const INSIDE_REQUIRE: (ModuleFormat, bool) = (ModuleFormat::CommonJs, true);
+const ONLY_IMPORTED: (ModuleFormat, bool) = (ModuleFormat::Esm, false);
+const REQUIRED_FIRST: (ModuleFormat, bool) = (ModuleFormat::CommonJs, false);
+
+/// The format that the file is loaded in, and whether it runs inside a `require()`.
+fn form_of(entry: &CodeEntry<'_, '_>) -> (ModuleFormat, bool) {
+    let code = entry.code.lock();
+    let analyzed = &code.as_ref().expect("the file has code").analyzed;
+    (
+        analyzed.analysis.module_format,
+        analyzed.runs_inside_require,
+    )
+}
+
+fn forms_of(
+    files: &'static [(&'static str, &'static str)],
+    entry_point: &str,
+    paths: &[&str],
+) -> Vec<(ModuleFormat, bool)> {
+    with_code_files(&host_of(files), &[entry_point], |files| {
+        let forms = paths.iter().map(|path| form_of(find_entry(files, path)));
+        forms.collect()
+    })
+}
+
+// In these programs the text of an empty `.cjs` file does not say which format it has: it is a module where an import loads it first.
+
+#[test]
+fn file_below_modules_that_are_required_from_below_runs_inside_require() {
+    let below_the_first = forms_of(
+        &[
+            ("/main.cjs", "require(\"./e0.mjs\")"),
+            ("/e0.mjs", "import \"./e1.mjs\"\nimport \"./r0.cjs\""),
+            ("/e1.mjs", "import \"./e2.mjs\"\nimport \"./r1.cjs\""),
+            ("/e2.mjs", "import \"./r2.cjs\""),
+            ("/r0.cjs", ""),
+            ("/r1.cjs", "require(\"./e0.mjs\")"),
+            ("/r2.cjs", "require(\"./e1.mjs\")"),
+        ],
+        "/main.cjs",
+        &["/r0.cjs"],
+    );
+    assert_eq!(below_the_first, [INSIDE_REQUIRE]);
+    let below_the_last = forms_of(
+        &[
+            ("/main.cjs", "require(\"./e0.mjs\")"),
+            ("/e0.mjs", "import \"./e1.mjs\"\nimport \"./r0.cjs\""),
+            ("/e1.mjs", "import \"./e2.mjs\"\nimport \"./r1.cjs\""),
+            ("/e2.mjs", "import \"./empty.cjs\"\nimport \"./r2.cjs\""),
+            ("/r0.cjs", "exports.level"),
+            ("/r1.cjs", "require(\"./e0.mjs\")"),
+            ("/r2.cjs", "require(\"./e1.mjs\")"),
+            ("/empty.cjs", ""),
+        ],
+        "/main.cjs",
+        &["/empty.cjs"],
+    );
+    assert_eq!(below_the_last, [INSIDE_REQUIRE]);
+    let below_each = forms_of(
+        &[
+            ("/main.cjs", "require(\"./e0.mjs\")"),
+            (
+                "/e0.mjs",
+                "import \"./e1.mjs\"\nimport \"./r0.cjs\"\nimport \"./empty0.cjs\"",
+            ),
+            (
+                "/e1.mjs",
+                "import \"./e2.mjs\"\nimport \"./r1.cjs\"\nimport \"./empty1.cjs\"",
+            ),
+            ("/e2.mjs", "import \"./r2.cjs\"\nimport \"./empty2.cjs\""),
+            ("/r0.cjs", "exports.level"),
+            ("/r1.cjs", "require(\"./e0.mjs\")"),
+            ("/r2.cjs", "require(\"./e1.mjs\")"),
+            ("/empty0.cjs", ""),
+            ("/empty1.cjs", ""),
+            ("/empty2.cjs", ""),
+        ],
+        "/main.cjs",
+        &["/empty0.cjs", "/empty1.cjs", "/empty2.cjs"],
+    );
+    assert_eq!(below_each, [INSIDE_REQUIRE; 3]);
+}
+
+#[test]
+fn files_below_one_required_module_run_inside_require() {
+    let below_imports = forms_of(
+        &[
+            ("/main.cjs", "require(\"./e0.mjs\")"),
+            ("/e0.mjs", "import \"./e1.mjs\"\nimport \"./empty0.cjs\""),
+            ("/e1.mjs", "import \"./e2.mjs\"\nimport \"./empty1.cjs\""),
+            ("/e2.mjs", "import \"./empty2.cjs\""),
+            ("/empty0.cjs", ""),
+            ("/empty1.cjs", ""),
+            ("/empty2.cjs", ""),
+        ],
+        "/main.cjs",
+        &["/empty0.cjs", "/empty1.cjs", "/empty2.cjs"],
+    );
+    assert_eq!(below_imports, [INSIDE_REQUIRE; 3]);
+    let below_modules_that_import_one_another = forms_of(
+        &[
+            ("/main.cjs", "require(\"./e0.mjs\")"),
+            ("/e0.mjs", "import \"./e1.mjs\""),
+            ("/e1.mjs", "import \"./e0.mjs\"\nimport \"./empty.cjs\""),
+            ("/empty.cjs", ""),
+        ],
+        "/main.cjs",
+        &["/empty.cjs"],
+    );
+    assert_eq!(below_modules_that_import_one_another, [INSIDE_REQUIRE]);
+    let below_an_import_call = forms_of(
+        &[
+            ("/main.cjs", "require(\"./e0.mjs\")"),
+            ("/e0.mjs", "import(\"./e1.mjs\")"),
+            ("/e1.mjs", "import \"./empty.cjs\""),
+            ("/empty.cjs", ""),
+        ],
+        "/main.cjs",
+        &["/empty.cjs"],
+    );
+    assert_eq!(below_an_import_call, [INSIDE_REQUIRE]);
+}
+
+#[test]
+fn file_that_no_required_module_leads_to_is_a_module() {
+    let beside_a_required_module = forms_of(
+        &[
+            ("/main.mjs", "import \"./e0.mjs\"\nimport \"./side.cjs\""),
+            ("/e0.mjs", "import \"./e1.mjs\"\nimport \"./empty0.cjs\""),
+            ("/e1.mjs", "import \"./empty1.cjs\""),
+            ("/empty0.cjs", ""),
+            ("/empty1.cjs", ""),
+            ("/side.cjs", "require(\"./other.mjs\")"),
+            ("/other.mjs", "import \"./leaf.mjs\""),
+            ("/leaf.mjs", ""),
+        ],
+        "/main.mjs",
+        &["/empty0.cjs", "/empty1.cjs"],
+    );
+    assert_eq!(beside_a_required_module, [ONLY_IMPORTED; 2]);
+    // The `require()` of a CommonJS file starts no module.
+    let below_a_required_commonjs_file = forms_of(
+        &[
+            ("/main.cjs", "require(\"./e0.mjs\")"),
+            ("/e0.mjs", "import \"./r.cjs\""),
+            ("/r.cjs", "require(\"./empty.cjs\")"),
+            ("/empty.cjs", ""),
+        ],
+        "/main.cjs",
+        &["/empty.cjs"],
+    );
+    assert_eq!(below_a_required_commonjs_file, [REQUIRED_FIRST]);
+}
+
+#[test]
+fn file_runs_inside_require_unless_an_import_in_front_of_it_has_run_the_file() {
+    let imported_in_front = forms_of(
+        &[
+            ("/main.mjs", "import \"./empty.cjs\"\nimport \"./r.cjs\""),
+            ("/r.cjs", "require(\"./e.mjs\")"),
+            ("/e.mjs", "import \"./empty.cjs\""),
+            ("/empty.cjs", ""),
+        ],
+        "/main.mjs",
+        &["/empty.cjs"],
+    );
+    assert_eq!(imported_in_front, [ONLY_IMPORTED]);
+    let imported_behind = forms_of(
+        &[
+            ("/main.mjs", "import \"./r.cjs\"\nimport \"./empty.cjs\""),
+            ("/r.cjs", "require(\"./e.mjs\")"),
+            ("/e.mjs", "import \"./empty.cjs\""),
+            ("/empty.cjs", ""),
+        ],
+        "/main.mjs",
+        &["/empty.cjs"],
+    );
+    assert_eq!(imported_behind, [INSIDE_REQUIRE]);
+    let imported_between_two = forms_of(
+        &[
+            (
+                "/main.mjs",
+                "import \"./first.cjs\"\nimport \"./empty.cjs\"\nimport \"./second.cjs\"",
+            ),
+            ("/first.cjs", "require(\"./e.mjs\")"),
+            ("/second.cjs", "require(\"./f.mjs\")"),
+            ("/e.mjs", "import \"./empty.cjs\""),
+            ("/f.mjs", "import \"./empty.cjs\""),
+            ("/empty.cjs", ""),
+        ],
+        "/main.mjs",
+        &["/empty.cjs"],
+    );
+    assert_eq!(imported_between_two, [INSIDE_REQUIRE]);
+}
+
+#[test]
+fn file_that_a_require_names_is_asked_about_that_require_too() {
+    let imported_in_front = forms_of(
+        &[
+            ("/main.mjs", "import \"./empty.cjs\"\nimport \"./r.cjs\""),
+            ("/r.cjs", "require(\"./empty.cjs\")"),
+            ("/empty.cjs", ""),
+        ],
+        "/main.mjs",
+        &["/empty.cjs"],
+    );
+    assert_eq!(imported_in_front, [ONLY_IMPORTED]);
+    let imported_behind = forms_of(
+        &[
+            ("/main.mjs", "import \"./r.cjs\"\nimport \"./empty.cjs\""),
+            ("/r.cjs", "require(\"./empty.cjs\")"),
+            ("/empty.cjs", ""),
+        ],
+        "/main.mjs",
+        &["/empty.cjs"],
+    );
+    assert_eq!(imported_behind, [REQUIRED_FIRST]);
+    // A `.mjs` file that only requires leaves its format open too.
+    let module_required_by_what_it_requires = forms_of(
+        &[
+            ("/f0.mjs", "import \"./f1.cjs\""),
+            ("/f1.cjs", "require(\"./f2.mjs\")"),
+            ("/f2.mjs", "require(\"./f1.cjs\")"),
+        ],
+        "/f0.mjs",
+        &["/f2.mjs"],
+    );
+    assert_eq!(
+        module_required_by_what_it_requires,
+        [(ModuleFormat::Esm, true)]
+    );
+}
+
+#[test]
+fn file_below_several_required_modules_runs_inside_require() {
+    let two_files_require_both_modules = forms_of(
+        &[
+            (
+                "/main.mjs",
+                "import \"./first.cjs\"\nimport \"./empty.cjs\"\nimport \"./second.cjs\"",
+            ),
+            ("/first.cjs", "require(\"./e.mjs\")\nrequire(\"./f.mjs\")"),
+            ("/second.cjs", "require(\"./f.mjs\")\nrequire(\"./e.mjs\")"),
+            ("/e.mjs", "import \"./empty.cjs\""),
+            ("/f.mjs", "import \"./empty.cjs\""),
+            ("/empty.cjs", ""),
+        ],
+        "/main.mjs",
+        &["/empty.cjs"],
+    );
+    assert_eq!(two_files_require_both_modules, [INSIDE_REQUIRE]);
+    let module_that_nothing_requires_lies_between = forms_of(
+        &[
+            ("/main.cjs", "require(\"./top.mjs\")"),
+            ("/top.mjs", "import \"./mid.mjs\""),
+            ("/mid.mjs", "import \"./r.cjs\"\nimport \"./low.mjs\""),
+            ("/r.cjs", "require(\"./low.mjs\")"),
+            ("/low.mjs", "import \"./empty.cjs\""),
+            ("/empty.cjs", ""),
+        ],
+        "/main.cjs",
+        &["/empty.cjs"],
+    );
+    assert_eq!(module_that_nothing_requires_lies_between, [INSIDE_REQUIRE]);
+    let nearest_module_is_required_highest = forms_of(
+        &[
+            ("/main.cjs", "require(\"./e2.mjs\")\nrequire(\"./c1.cjs\")"),
+            ("/c1.cjs", "require(\"./e1.mjs\")\nrequire(\"./c2.cjs\")"),
+            ("/c2.cjs", "require(\"./e0.mjs\")"),
+            ("/e0.mjs", "import \"./e1.mjs\""),
+            ("/e1.mjs", "import \"./e2.mjs\""),
+            ("/e2.mjs", "import \"./empty.cjs\""),
+            ("/empty.cjs", ""),
+        ],
+        "/main.cjs",
+        &["/empty.cjs"],
+    );
+    assert_eq!(nearest_module_is_required_highest, [INSIDE_REQUIRE]);
+    // The requires that lead to one file stand in other branches than those that lead to the next.
+    let requires_in_three_branches = forms_of(
+        &[
+            (
+                "/main.cjs",
+                "require(\"./m1.mjs\")\nrequire(\"./b1.cjs\")\nrequire(\"./c1.cjs\")\nrequire(\"./d1.cjs\")",
+            ),
+            ("/b1.cjs", "require(\"./m4.mjs\")"),
+            ("/c1.cjs", "require(\"./c2.cjs\")"),
+            ("/c2.cjs", "require(\"./m2.mjs\")"),
+            ("/d1.cjs", "require(\"./m3.mjs\")"),
+            ("/m1.mjs", "import \"./x1.cjs\""),
+            (
+                "/m2.mjs",
+                "import \"./x1.cjs\"\nimport \"./x2.cjs\"\nimport \"./x3.cjs\"",
+            ),
+            ("/m3.mjs", "import \"./x2.cjs\""),
+            ("/m4.mjs", "import \"./x1.cjs\"\nimport \"./x3.cjs\""),
+            ("/x1.cjs", ""),
+            ("/x2.cjs", ""),
+            ("/x3.cjs", ""),
+        ],
+        "/main.cjs",
+        &["/x1.cjs", "/x2.cjs", "/x3.cjs"],
+    );
+    assert_eq!(requires_in_three_branches, [INSIDE_REQUIRE; 3]);
+}
+
+const CLUSTERS_DRAWN: usize = 200;
+
+struct Drawn(u64);
+
+impl Drawn {
+    fn below(&mut self, bound: usize) -> usize {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((self.0 >> 33) as usize) % bound
+    }
+}
+
+/// Modules and CommonJS files that load one another, the first of them first, and an empty `.cjs` file last.
+fn draw_cluster(drawn: &mut Drawn, cluster: usize, files: &mut Vec<(String, String)>) {
+    let count = 3 + drawn.below(5);
+    let kinds: Vec<&str> = (0..count).map(|_| ["mjs", "cjs"][drawn.below(2)]).collect();
+    let name_of = |place: usize| match place == count {
+        true => format!("/c{cluster}empty.cjs"),
+        false => format!("/c{cluster}f{place}.{}", kinds[place]),
+    };
+    for place in 0..count {
+        let mut text = String::new();
+        for _ in 0..1 + drawn.below(3) {
+            let target = name_of(drawn.below(count + 1));
+            let load = match (kinds[place], drawn.below(8)) {
+                ("mjs", 0) | ("cjs", 0..6) => format!("require(\".{target}\")\n"),
+                ("mjs", 2..) => format!("import \".{target}\"\n"),
+                _ => format!("import(\".{target}\")\n"),
+            };
+            text.push_str(&load);
+        }
+        files.push((name_of(place), text));
+    }
+    files.push((name_of(count), String::new()));
+}
+
+#[test]
+fn walk_from_a_file_finds_the_loads_that_handing_every_start_on_brings_to_it() {
+    let mut drawn = Drawn(1);
+    let mut files: Vec<(String, String)> = Vec::new();
+    let mut main = String::new();
+    for cluster in 0..CLUSTERS_DRAWN {
+        let first = files.len();
+        draw_cluster(&mut drawn, cluster, &mut files);
+        main.push_str(&format!("import \".{}\"\n", files[first].0));
+    }
+    files.push((String::from("/main.mjs"), main));
+    let files = files.into_iter();
+    let files: Vec<(&'static str, &'static str)> = files
+        .map(|(path, text)| (&*path.leak(), &*text.leak()))
+        .collect();
+    let forms = with_code_files(&host_of(files.leak()), &["/main.mjs"], |files| {
+        let empty = files.entries.iter();
+        let empty = empty.filter(|entry| entry.key.path.ends_with(b"empty.cjs"));
+        empty.map(form_of).collect::<Vec<_>>()
+    });
+    // `find_files_that_require_may_load` holds each walk to what handing every start on finds.
+    for form in [INSIDE_REQUIRE, ONLY_IMPORTED, REQUIRED_FIRST] {
+        let count = forms.iter().filter(|&&it| it == form).count();
+        assert!(count > CLUSTERS_DRAWN / 8, "{count} of {form:?}");
+    }
+}

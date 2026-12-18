@@ -2726,6 +2726,8 @@ struct Projects {
     /// An entry point is JavaScript (`Request::are_entry_points`). It belongs to the project that would include it
     /// under `allowJs`.
     includes_javascript: bool,
+    /// `owner_of` each of `BuildFiles::outputs`
+    owners_of_outputs: Vec<Result<Option<Vec<u8>>, Option<Vec<u8>>>>,
 }
 
 impl Projects {
@@ -3306,6 +3308,14 @@ fn check_paths(disk: &host::Disk, request: &Request) -> Report {
             false => run.sharing_only_declaration_files(),
         }
     });
+    let mut owner_of =
+        |it: &[u8]| projects.owner_of(disk, request, config_in(parent_directory(it)), it);
+    projects.owners_of_outputs = (disk.build_files.outputs.iter())
+        .map(|it| match (owner_of(&it.source), &it.hand_written) {
+            (Err(_), Some(types)) => owner_of(types),
+            (owner, _) => owner,
+        })
+        .collect();
     let projects = Guarded::new(projects);
     let shared_bytes = || run.as_ref().map_or(0, Run::bytes);
     let shares =
@@ -3632,14 +3642,23 @@ fn check_project_of(
     };
     let case_sensitivity = disk.case_sensitivity();
     project.options.build_files.clone_from(&disk.build_files);
-    let outputs = &mut project.options.build_files.outputs;
-    outputs.retain_mut(|output| {
+    let needs_all_files = project.options.reports_files_outside_its_roots();
+    let build = &mut project.options.build_files;
+    let mut owners = projects.lock().owners_of_outputs.clone().into_iter();
+    build.outputs.retain_mut(|output| {
         output.path = to_path(&output.path, case_sensitivity).into_owned();
         // The source of another project needs the options of that project.
-        let mut inputs = output.inputs().map(|it| to_path(it, case_sensitivity));
-        (target.checked_elsewhere).is_none_or(|others| !inputs.any(|it| others.contains(&*it)))
+        match owners.next() {
+            Some(Ok(owner)) => owner.as_deref() == target.config,
+            Some(Err(nearest)) => nearest.as_deref() == target.config && !needs_all_files,
+            None => false,
+        }
     });
-    outputs.shared_sort_by(|a, b| a.path.cmp(&b.path));
+    build.outputs.shared_sort_by(|a, b| a.path.cmp(&b.path));
+    let named = target.named.map(|it| it.1).unwrap_or_default();
+    build.only_outputs.clone_from(&build.output_directories);
+    (build.only_outputs)
+        .retain(|dir| !(named.iter()).any(|it| contains_path(dir, it, case_sensitivity)));
     let named = target.named.map(|(extent, named)| {
         let adds_files = !request.plan_options.only_globals
             // Without a configuration file they are the project.

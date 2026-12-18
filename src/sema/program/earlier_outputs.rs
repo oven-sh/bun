@@ -4,8 +4,9 @@ use crate::bind::{SymFlags, bind};
 use crate::hir::FileKind;
 use crate::json::Json;
 use crate::resolve::{
-    Host, ParseOptions, ancestors, contains_path, inside, is_declaration_file_name, join,
-    output_declaration_file_name, parent_directory, typed_path_beside,
+    CaseSensitivity, Host, ParseOptions, ancestors, contains_path, inside,
+    is_declaration_file_name, join, output_declaration_file_name, parent_directory,
+    typed_path_beside,
 };
 use crate::session::Session;
 use crate::util::{FxHashMap, FxHashSet};
@@ -27,6 +28,18 @@ pub struct BuildFiles {
     pub publishes_types: bool,
     /// In `Options` they are sorted by `path`.
     pub outputs: Vec<BuildOutput>,
+    /// The `output_directories` that have none of the files to check
+    pub only_outputs: Vec<Vec<u8>>,
+}
+
+impl BuildFiles {
+    /// What an earlier build has left goes on seeing what it has left, or it would change the next one.
+    pub(crate) fn outputs_for(&self, from_dir: &[u8], case: CaseSensitivity) -> &[BuildOutput] {
+        match (self.only_outputs.iter()).any(|it| contains_path(it, from_dir, case)) {
+            true => &[],
+            false => &self.outputs,
+        }
+    }
 }
 
 /// The declaration file that a build writes for an entry point.

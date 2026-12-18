@@ -4,6 +4,7 @@
 use crate::hir::ResolutionMode;
 use crate::json::Json;
 use crate::module_format::ModuleFormat;
+use crate::program::BuildOutput;
 use crate::session::{Arena, Session};
 use crate::util::SharedSort;
 use crate::util::{AppendVec, FxHashMap, FxHashSet, ShardedMap};
@@ -1102,10 +1103,6 @@ impl Options {
     #[inline]
     pub fn resolves_like_node(&self) -> bool {
         self.module_resolution != ModuleResolutionKind::Bundler
-    }
-
-    pub(crate) fn reads_sources_for_outputs(&self) -> bool {
-        !self.referenced_outputs.is_empty() || !self.build_files.outputs.is_empty()
     }
 
     /// `NodeResolutionFeaturesExports` in `newResolutionState`: the `exports` of a `package.json`
@@ -2241,6 +2238,8 @@ struct Look<'a> {
     /// isn't a path. A file that such a name resolves to in a `node_modules` is loaded under its real path.
     resolves_symlinks: bool,
     rules: Rules,
+    /// See `source_of_build_output`. The importer decides, also if a target of `imports` is another name.
+    build_outputs: Option<&'a [BuildOutput]>,
 }
 
 impl Look<'_> {
@@ -2967,9 +2966,9 @@ impl<'h> Resolver<'h> {
             host: self.host,
             options: &self.options.referenced_options[project],
             // See `is_dir`.
-            caches: match self.options.reads_sources_for_outputs() {
-                false => std::sync::Arc::clone(&self.caches),
-                true => std::sync::Arc::new(Caches::new(MemoKind::Sharded)),
+            caches: match self.options.referenced_outputs.is_empty() {
+                true => std::sync::Arc::clone(&self.caches),
+                false => std::sync::Arc::new(Caches::new(MemoKind::Sharded)),
             },
             ambiguous_roots: bun_threading::Guarded::new(Vec::new_in(self.session)),
             links: bun_threading::Guarded::new(Vec::new_in(self.session)),
@@ -3143,7 +3142,7 @@ impl<'h> Resolver<'h> {
         }
         // `projectReferenceDtsFakingVfs.DirectoryExists`
         let result = self.host.is_dir(path)
-            || (self.options.reads_sources_for_outputs()
+            || (!self.options.referenced_outputs.is_empty()
                 && (self.directory_exists_if_project_reference_decl_dir(path)
                     || self.path_through_linked_package(path).is_some_and(|real| {
                         self.directory_exists_if_project_reference_decl_dir(&real)
@@ -3469,6 +3468,7 @@ impl<'h> Resolver<'h> {
             resolve_package_directory_only: false,
             resolves_symlinks: false,
             rules: Rules::TypeScript,
+            build_outputs: None,
         }
     }
 
@@ -3612,14 +3612,19 @@ impl<'h> Resolver<'h> {
         }
         // Tries each location in turn until one produces a result.
         let mut found = Found::No;
+        let (build, case) = (&self.options.build_files, self.host.case_sensitivity());
+        let in_package = Look {
+            build_outputs: (look.build_outputs).or_else(|| Some(build.outputs_for(from_dir, case))),
+            ..look
+        };
         if (look.all_features || self.options.has_imports_feature()) && spec.starts_with(b"#") {
-            found = self.package_imports(spec, from_dir, look);
+            found = self.package_imports(spec, from_dir, in_package);
         }
         if let Found::No = found
             && (look.all_features
                 || self.options.removed_module_resolution != Some(RemovedModuleResolution::Node10))
         {
-            found = self.self_name(spec, from_dir, look);
+            found = self.self_name(spec, from_dir, in_package);
         }
         if let Found::No = found {
             // A specifier that looks like a URI isn't in a package.
@@ -3900,7 +3905,6 @@ impl<'h> Resolver<'h> {
                 None => look.trace(6119, &[name, found, primary]),
             }
         }
-        let package_id = package_id.filter(|_| source.is_none());
         Some((source.unwrap_or(found), is_external, package_id))
     }
 
@@ -4198,9 +4202,9 @@ impl<'h> Resolver<'h> {
 
     /// `projectReferenceDtsFakingVfs.FileExists`: the source file from which a referenced project
     /// would emit the declaration file `path`. Lets a package whose `exports` point at build output
-    /// be imported without building it. The same goes for what `bun build` is about to write.
+    /// be imported without building it.
     fn source_of_project_reference_redirect(&self, path: &[u8]) -> Option<Vec<u8>> {
-        if !self.options.reads_sources_for_outputs()
+        if self.options.referenced_outputs.is_empty()
             || !matches!(known_extension(path), b".d.ts" | b".d.mts" | b".d.cts")
         {
             return None;
@@ -4218,18 +4222,6 @@ impl<'h> Resolver<'h> {
         // drives and directories the way the system does, while `output_dir` spells them the way
         // the working directory and the configuration files do.
         let case_sensitivity = self.host.case_sensitivity();
-        let outputs = &self.options.build_files.outputs;
-        let output = to_path(path, case_sensitivity);
-        if let Ok(at) = outputs.binary_search_by(|it| it.path[..].cmp(&output)) {
-            let source = outputs[at].types(self.host, self.options.for_parsing());
-            // Not the `package.json` of `outdir`, which the first build has yet to write.
-            let is_esm = |it: &[u8]| match format_by_extension(it) {
-                ResolutionMode::None => self.package_type(source) == ResolutionMode::Import,
-                format => format == ResolutionMode::Import,
-            };
-            let has_formats = self.options.resolves_like_node();
-            return (!has_formats || is_esm(path) == is_esm(source)).then(|| source.to_vec());
-        }
         for (output_dir, root_dir) in &self.options.referenced_outputs {
             if !contains_path(output_dir, path, case_sensitivity) {
                 continue;
@@ -4258,11 +4250,10 @@ impl<'h> Resolver<'h> {
     /// ancestor of it or a directory inside it.
     fn directory_exists_if_project_reference_decl_dir(&self, path: &[u8]) -> bool {
         let case_sensitivity = self.host.case_sensitivity();
-        let outputs = &self.options.build_files.outputs;
-        let start = inside(&to_path(path, case_sensitivity), b"");
-        let first = outputs.partition_point(|it| it.path < start);
-        (outputs.get(first)).is_some_and(|it| it.path.starts_with(&start))
-            || (self.options.referenced_outputs.iter()).any(|(output_dir, _)| {
+        self.options
+            .referenced_outputs
+            .iter()
+            .any(|(output_dir, _)| {
                 contains_path(path, output_dir, case_sensitivity)
                     || contains_path(output_dir, path, case_sensitivity)
             })
@@ -5107,7 +5098,10 @@ impl<'h> Resolver<'h> {
                 }
                 let input = self.input_file_for(&named, subpath, package_dir, is_imports, look);
                 let found = match input {
-                    Found::No => Found::of(self.named_file(&named, target_string, look)),
+                    Found::No => Found::of(
+                        (self.source_of_build_output(&named, look))
+                            .or_else(|| self.named_file(&named, target_string, look)),
+                    ),
                     found => found,
                 };
                 let path: Option<&[u8]> = match &found {
@@ -5204,6 +5198,25 @@ impl<'h> Resolver<'h> {
             }
         }
         Found::No
+    }
+
+    /// `input_file_for`, for what `bun build` is about to write to `outdir`.
+    fn source_of_build_output(&self, path: &[u8], look: Look) -> Option<Vec<u8>> {
+        let outputs = look.build_outputs.filter(|it| !it.is_empty())?;
+        let types = is_javascript(path).then(|| output_declaration_file_name(path, None));
+        let types = types.flatten();
+        let path = types.as_deref().unwrap_or(path);
+        let key = to_path(path, self.host.case_sensitivity());
+        let at = outputs.binary_search_by(|it| it.path[..].cmp(&key));
+        let source = outputs[at.ok()?].types(self.host, self.options.for_parsing());
+        // Not the `package.json` of `outdir`, which the first build has yet to write.
+        let is_esm = |it: &[u8]| match format_by_extension(it) {
+            ResolutionMode::None => self.package_type(source) == ResolutionMode::Import,
+            format => format == ResolutionMode::Import,
+        };
+        ((!self.options.resolves_like_node() || is_esm(path) == is_esm(source))
+            && (self.options.allow_js || !is_javascript(source)))
+        .then(|| source.to_vec())
     }
 
     /// `ResolutionDiagnostics` of all lookups, deduplicated: 2209 2210.

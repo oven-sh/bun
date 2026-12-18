@@ -224,6 +224,19 @@ function expectNoRelocationIn(cutSections: PeSection[], pe: PeFile) {
   }
 }
 
+function relocatedAddressesOf(pe: PeFile) {
+  const blocks = pe.directoryBytes(baseRelocationDirectory);
+  const addresses: number[] = [];
+  for (let at = 0; at < blocks.length; at += blocks.readUInt32LE(at + 4)) {
+    expect(at % 4).toBe(0);
+    for (let entry = at + 8; entry < at + blocks.readUInt32LE(at + 4); entry += 2) {
+      const word = blocks.readUInt16LE(entry);
+      if (word >> 12) addresses.push(blocks.readUInt32LE(at) + (word & 0xfff));
+    }
+  }
+  return addresses;
+}
+
 function expectCodeViewEntries(pe: PeFile) {
   const entries = pe.directoryBytes(debugDirectory);
   let count = 0;
@@ -282,7 +295,9 @@ export function expectSoundPe({ folder, table, removed, retainedAddresses, trimm
   }
   for (const address of retainedAddresses) expectUnchanged(address, 16);
   const removedRanges = table.ranges.filter(isRemoved);
-  const functionEntries = expectFunctionTableWithout(trimmed, original, address => removedRanges.some(({ start, end }) => start <= address && address < end));
+  const isInRemovedRange = (address: number) => removedRanges.some(({ start, end }) => start <= address && address < end);
+  expect(relocatedAddressesOf(trimmed)).toEqual(relocatedAddressesOf(original).filter(address => !isInRemovedRange(address)));
+  const functionEntries = expectFunctionTableWithout(trimmed, original, isInRemovedRange);
   return { cutSectionCount: cutSections.length, codeViewEntries, filledBytes, functionEntries };
 }
 

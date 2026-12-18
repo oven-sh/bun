@@ -196,9 +196,11 @@ fn path_of_state(project: &Project, context: &Context<'_>) -> Option<Vec<u8>> {
 
 pub(crate) fn check(context: &Context<'_>, project: Project) -> Report {
     let Context { host, request, .. } = *context;
-    // What a content mapper returns can depend on anything.
-    let path =
-        path_of_state(&project, context).filter(|_| host.content_mapper_processes().is_none());
+    // What a content mapper returns can depend on anything. Its `package.json`, which decides what imports resolve to
+    // even if it doesn't run, isn't in a `Fingerprint`.
+    let has_mappers = host.content_mapper_processes().is_some()
+        || (project.options.all_content_mapper_extensions().next()).is_some();
+    let path = path_of_state(&project, context).filter(|_| !has_mappers);
     let report = path.and_then(|path| {
         let (own, options) = (Fingerprint::of(&project), &project.options);
         let all = || std::iter::once(&own).chain(context.references);

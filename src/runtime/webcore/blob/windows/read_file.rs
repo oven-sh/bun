@@ -134,6 +134,10 @@ impl ReadFile {
             }
             file.read_all_buf(spare)
         })?;
+        if is_stdin {
+            // The next reader goes on from here. An overlapped handle has no position.
+            let _ = file.seek_to(offset + bytes.len() as u64);
+        }
         Ok(bytes)
     }
 }

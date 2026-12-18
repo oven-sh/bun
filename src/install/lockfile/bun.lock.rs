@@ -2813,6 +2813,13 @@ pub(crate) fn parse_into_binary_lockfile(
         }
 
         let mut path_buf = bun_paths::path_buffer_pool::get();
+        let mut bound_by: IdVec<DependencyID, RowEvidence> =
+            IdVec::from_elem(RowEvidence::Unbound, dependencies.len());
+        let is_in_range = |dep: &Dependency, id: PackageID| {
+            let range = catalogs.resolve_range(string_buf, dep);
+            (range.try_npm()).is_some_and(|npm| npm.name.eql(pkg_names[id], string_buf, string_buf))
+                && pkg_resolutions[id].satisfies_dependency_version(range, string_buf, string_buf)
+        };
 
         if lockfile_version != Version::V0 {
             // then workspace dependencies are resolved
@@ -2873,14 +2880,21 @@ pub(crate) fn parse_into_binary_lockfile(
                         ));
                     };
 
+                    // The walk from a link back to this workspace, like `./<name>/dep/<name>`, finds
+                    // the dependencies of `dep` first. After a git merge they can be the right ones.
+                    if unlinked
+                        && !dep.behavior.is_peer()
+                        && !overrides.has_rule_for_name(dep.name_hash)
+                        && is_in_range(dep, res_id)
+                    {
+                        bound_by[dep_id] = RowEvidence::OwnEntry;
+                    }
                     resolutions[dep_id] = res_id.into();
                 }
             }
         }
 
         // then each package dependency
-        let mut bound_by: IdVec<DependencyID, RowEvidence> =
-            IdVec::from_elem(RowEvidence::Unbound, dependencies.len());
         let mut root_dep_names: HashMap<u64, ()> = HashMap::default();
         for root_dep in pkg_deps[PackageID::ROOT].get(dependencies) {
             root_dep_names.insert(root_dep.name_hash, ());

@@ -217,6 +217,10 @@ function pushEof(stream: NativeReadable) {
 // the consumer paused); stop the native reader so kernel backpressure reaches
 // the writer (readStop, like net.Socket). The next `_read()` re-enables it.
 function pushAndCheck(stream: NativeReadable, chunk: Buffer | ArrayBufferView) {
+  const state = stream._readableState;
+  // A read(n) is going on that returns only what was buffered before, so a 'readable' listener hears of this chunk by the event alone.
+  // In Node.js no chunk of a pipe comes during a read().
+  if (state.sync && !state.flowing && state.length > 0) state.needReadable = true;
   if (!stream.push(chunk)) {
     const ptr = stream.$bunNativePtr;
     if (ptr) ptr.setFlowing?.(false);

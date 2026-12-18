@@ -33,9 +33,12 @@ fn exit_code_of_failure(cmd: CommandTag) -> u32 {
 
 /// The XDG specification says to ignore `$XDG_CONFIG_HOME` when it is empty or a relative path.
 fn get_home_config_path() -> Option<Path> {
-    let config_home = (env_var::XDG_CONFIG_HOME.get())
-        .map(|dir| bun_sys::existing_spelling(bun_sys::Fd::cwd(), dir));
-    let dir = [config_home.as_deref(), env_var::HOME.get()]
+    home_config_path(env_var::XDG_CONFIG_HOME.get(), env_var::HOME.get())
+}
+
+fn home_config_path(config_home: Option<&[u8]>, home: Option<&[u8]>) -> Option<Path> {
+    let config_home = config_home.map(|dir| bun_sys::existing_spelling(bun_sys::Fd::cwd(), dir));
+    let dir = [config_home.as_deref(), home]
         .into_iter()
         .flatten()
         .find(|dir| bun_paths::is_fully_qualified(dir))?;
@@ -136,28 +139,52 @@ fn file_has_security_scanner(config_path: &ZStr) -> Result<bool, Box<[u8]>> {
     }
 }
 
+/// A bunfig whose `[install]` section doesn't parse.
+pub struct UnusableBunfig {
+    pub path: Box<[u8]>,
+    /// What is wrong, and where.
+    pub log: bun_ast::Log,
+}
+
 /// Reads the `[install]` section of the `bunfig.toml` in `dir`, the way `bun install` run in `dir`
-/// would. `Err` holds the path of the file if it doesn't parse.
-pub fn load_install_section(dir: &[u8]) -> Result<Option<Box<api::BunInstall>>, Box<[u8]>> {
+/// would.
+pub fn load_install_section(dir: &[u8]) -> Result<Option<Box<api::BunInstall>>, UnusableBunfig> {
     read_install_section(&Path::resolve(&[dir, b"bunfig.toml"]))
 }
 
 /// Like [`load_install_section`], but reads the user's global `.bunfig.toml`.
-pub fn load_user_install_section() -> Result<Option<Box<api::BunInstall>>, Box<[u8]>> {
-    match get_home_config_path() {
+pub fn load_user_install_section() -> Result<Option<Box<api::BunInstall>>, UnusableBunfig> {
+    load_user_install_section_of(env_var::XDG_CONFIG_HOME.get(), env_var::HOME.get())
+}
+
+/// [`load_user_install_section`] as a process reads it that is started with these values of
+/// `$XDG_CONFIG_HOME` and the home directory.
+pub fn load_user_install_section_of(
+    config_home: Option<&[u8]>,
+    home: Option<&[u8]>,
+) -> Result<Option<Box<api::BunInstall>>, UnusableBunfig> {
+    match home_config_path(config_home, home) {
         Some(config_path) => read_install_section(&config_path),
         None => Ok(None),
     }
 }
 
-fn read_install_section(config_path: &ZStr) -> Result<Option<Box<api::BunInstall>>, Box<[u8]>> {
-    let path = config_path.as_bytes();
+fn read_install_section(
+    config_path: &ZStr,
+) -> Result<Option<Box<api::BunInstall>>, UnusableBunfig> {
     let source =
         match bun_ast::to_source(config_path, bun_ast::ToSourceOptions { convert_bom: true }) {
             Ok(source) => source,
             Err(_) => return Ok(None),
         };
-    Bunfig::parse_install_section(&source).map_err(|_| path.into())
+    let log = bun_ast::Log::init();
+    match Bunfig::parse_install_section(&source, &log) {
+        Ok(install) => Ok(install),
+        Err(_) => Err(UnusableBunfig {
+            path: config_path.as_bytes().into(),
+            log,
+        }),
+    }
 }
 
 pub fn load_config_path(

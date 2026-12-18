@@ -229,6 +229,22 @@ let let = ;`,
     "e f",
   ],
   [
+    "below a chain of modules that a later import() leads to",
+    {
+      "main.mjs": `await Promise.all([import("./first.mjs"), import("./later.mjs")]);`,
+      "later.mjs": `while (!globalThis.begins) await new Promise(setImmediate); await import("./second.mjs");`,
+      "first.mjs": `import "./chain1.mjs";`,
+      "chain1.mjs": `import "./chain2.mjs";`,
+      "chain2.mjs": `import "./chain3.mjs";`,
+      "chain3.mjs": `import "./begins.cjs"; import "./e.cjs";`,
+      "begins.cjs": `globalThis.begins = true; exports.value = 1;`,
+      "second.mjs": `import "./chain1.mjs"; import "./f.cjs";`,
+      "e.cjs": says("e") + long + long,
+      "f.cjs": says("f"),
+    },
+    "e f",
+  ],
+  [
     "that require() others",
     {
       "main.mjs": `import "./a.cjs"; import "./b.cjs";`,

@@ -30,6 +30,7 @@ pub(crate) struct ImportOrder {
     ready_files: Ready,
     jobs: usize,
     unfinished: usize,
+    may_go_on: bool,
     held: usize,
     /// ES modules whose text the loader had at once. Their `import` statements are yet to be heard of.
     fetched: Vec<JobNumber>,
@@ -118,13 +119,14 @@ impl ImportOrder {
         let number = JobNumber(self.jobs);
         self.jobs += 1;
         self.unfinished += 1;
+        self.may_go_on = false;
         self.events.push(Event::Asked { key, importer });
         number
     }
 
     /// Another `import` statement asked for a module.
     pub(crate) fn add_importer(&mut self, key: &String, importer: &String) {
-        if self.unfinished > 0 {
+        if self.unfinished > 0 || self.may_go_on {
             let (key, importer) = (key.clone(), importer.clone());
             self.events.push(Event::AskedAgain { key, importer });
         }
@@ -143,8 +145,26 @@ impl ImportOrder {
                 return None;
             }
         }
-        self.finish(number);
+        if job.is_commonjs() || self.unfinished > 1 {
+            self.finish(number);
+        } else {
+            // It is the last one, but asks for what it imports only after this.
+            self.unfinished = 0;
+            self.may_go_on = true;
+            self.events.push(Event::Finished(number));
+        }
         Some(job)
+    }
+
+    /// The last module has been handed to the loader. `forget_finished` is to be called when it has asked for what it imports.
+    pub(crate) fn may_go_on(&self) -> bool {
+        self.may_go_on && self.unfinished == 0
+    }
+
+    pub(crate) fn forget_finished(&mut self) {
+        if self.may_go_on() {
+            self.clear();
+        }
     }
 
     /// Whether it is the first since `finish_fetched`.
@@ -261,6 +281,7 @@ impl ImportOrder {
         self.ready_jobs.clear();
         self.ready_files.clear();
         self.jobs = 0;
+        self.may_go_on = false;
     }
 
     fn update(&mut self) {

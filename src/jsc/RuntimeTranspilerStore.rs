@@ -289,6 +289,10 @@ impl RuntimeTranspilerStore {
         self.import_order.borrow().has_held()
     }
 
+    fn may_go_on(&self) -> bool {
+        self.import_order.borrow().may_go_on()
+    }
+
     /// Fulfil every completed job's module promise. This drain is a dispatcher:
     /// each fulfilment is a JS entry of its own, so what one leaves pending is
     /// folded here and the drain goes on; the VM's termination ends it, with
@@ -314,10 +318,11 @@ impl RuntimeTranspilerStore {
                     job.run_from_js_thread(vm)
                 }
             };
-            // if there are more, we need to drain the microtasks from the previous run
+            // if there are more, we need to drain the microtasks from the previous run. The last module asks for what it imports in them.
             let drain = || event_loop.drain_microtasks_with_global(global, jsc_vm);
+            let has_more = || jobs.len() > 0 || self.has_held() || self.may_go_on();
             if fulfilled.is_err_and(|err| report_error_or_terminate(global, err).is_err())
-                || ((jobs.len() > 0 || self.has_held()) && drain().is_err())
+                || (has_more() && drain().is_err())
             {
                 return jobs.for_each(|job| self.queue.push(job));
             }
@@ -325,6 +330,7 @@ impl RuntimeTranspilerStore {
                 self.finish_fetched();
             }
         }
+        self.import_order.borrow_mut().forget_finished();
         // immediately after this is called, the microtasks will be drained again.
     }
 

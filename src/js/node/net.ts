@@ -197,6 +197,7 @@ const ArrayPrototypeJoin = Array.prototype.join;
 const ArrayPrototypePush = Array.prototype.push;
 const MathMax = Math.max;
 const MathMin = Math.min;
+const ObjectHasOwn = Object.hasOwn;
 const reportError = globalThis.reportError;
 
 let uvBinding;
@@ -929,7 +930,7 @@ function isResetBehindEnd(self) {
     !self.writableFinished &&
     self[kHandleClosed] === undefined &&
     !self[kCarriesHttp2] &&
-    !Object.hasOwn(self, "_final") &&
+    !ObjectHasOwn(self, "_final") &&
     self.listenerCount("error") > 0 &&
     self.listenerCount(kReadError) === 0
   );

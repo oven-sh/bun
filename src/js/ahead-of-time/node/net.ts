@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 4552df88b49b1f29cec86ff40379b894cced235b067051e95ca35c4576745440.
+// Written against that file with the SHA-256 2f751da71afcd1462435d8fee033d34bdf942d5b727f17ed0bc4d4bb40b28872.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -519,6 +519,7 @@ const ArrayPrototypeJoin = Array.prototype.join;
 const ArrayPrototypePush = Array.prototype.push;
 const MathMax = Math.max;
 const MathMin = Math.min;
+const ObjectHasOwn = Object.hasOwn;
 const reportError = globalThis.reportError;
 
 interface UVErrnos {
@@ -1317,7 +1318,7 @@ function isResetBehindEnd(self) {
     !self.writableFinished &&
     self[kHandleClosed] === undefined &&
     !self[kCarriesHttp2] &&
-    !Object.hasOwn(self, "_final") &&
+    !ObjectHasOwn(self, "_final") &&
     self.listenerCount("error") > 0 &&
     self.listenerCount(kReadError) === 0
   );

@@ -35,16 +35,19 @@ With a clone of oven-sh/WebKit:
 /** The version that was last imported: what the next import merges from. */
 const basePath = "scripts/build/deps/webkit.base";
 const baseVersion = () => readFileSync(join(repo, basePath), "utf8").trim();
-const versionFile = join(repo, "scripts/build/deps/webkit.ts");
+const versionPath = "scripts/build/deps/webkit.ts";
+const versionFile = join(repo, versionPath);
 const versionPattern = /(?<=^export const WEBKIT_VERSION = ")[^"]+/m;
+const previewPattern = /(?<=^export const WEBKIT_PREVIEW_COMMIT\b.* = )[^;]+/m;
 
 const prefix = `${jscTreePath}/`;
 const isTaken = (path: string) => isVendored(path) || isTest(path);
 const ownFiles = ["upstream.json", "README.md", "CLAUDE.md"];
 
 function commitOf(clone: string, version: string): string {
-  const commit = git(clone, ["rev-parse", "-q", "--verify", "--end-of-options", `${version}^{commit}`], { upTo: 1 });
-  return commit || fail(`${clone} does not have ${version}. Fetch it first.`);
+  const name = /^autobuild-([0-9a-f]{40})$/.exec(version)?.[1] ?? version;
+  const commit = git(clone, ["rev-parse", "-q", "--verify", "--end-of-options", `${name}^{commit}`], { upTo: 1 });
+  return commit || fail(`${clone} does not have ${name}. Fetch it first.`);
 }
 
 /** The commit that `<commit>` or `<from>..<to>` starts from, and its last. */
@@ -78,8 +81,9 @@ function ourFiles(commit: string): Files {
   return withUpstreamTests(files, JSON.parse(git(repo, ["cat-file", "blob", `${commit}:${recordPath}`])));
 }
 
-function requireCommitted(): void {
-  const changes = git(repo, ["status", "--porcelain", "--untracked-files=normal", "--", jscTreePath, basePath]);
+function requireCommitted(...more: string[]): void {
+  const paths = [jscTreePath, basePath, ...more];
+  const changes = git(repo, ["status", "--porcelain", "--untracked-files=normal", "--", ...paths]);
   if (changes !== "") fail(`Commit these first:\n${changes}`);
 }
 
@@ -180,14 +184,21 @@ function printPatch(commits: string): void {
 }
 
 function importVersion(clone: string, name: string, onto: string | undefined): void {
-  requireCommitted();
+  requireCommitted(versionPath);
   const from = commitOf(clone, baseVersion());
   const to = commitOf(clone, name);
   const version = name.startsWith("autobuild-") ? name : to;
+  const isPreview = version.startsWith("autobuild-preview-");
+  if (isPreview && !version.endsWith(`-${to.slice(0, 8)}`)) {
+    fail(`${version} points at ${to}, not at the commit it was built from. Correct the tag in ${clone}: git tag -f`);
+  }
   mergeStep(clone, from, to, `Update WebKit to ${version}`, onto === undefined ? undefined : fetchUpstream(onto));
 
   writeFileSync(join(repo, basePath), `${version}\n`);
-  writeFileSync(versionFile, readFileSync(versionFile, "utf8").replace(versionPattern, version));
+  const preview = isPreview ? `"${to}"` : "undefined";
+  const source = readFileSync(versionFile, "utf8");
+  writeFileSync(versionFile, source.replace(versionPattern, version).replace(previewPattern, preview));
+  git(repo, ["add", "--", basePath, versionPath]);
   console.log(`Imported ${version}. Once its release is published: bun run pin-webkit`);
   const newest = git(clone, [
     "rev-list",

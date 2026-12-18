@@ -113,7 +113,7 @@ export function previewCommit(version: string, commit: string | undefined): stri
 }
 
 /**
- * Returns the `process.versions.webkit` string for `webkitVersion`. A tag
+ * Returns the `process.versions.webkit` string of `--webkit=prebuilt`. A tag
  * becomes the bare sha, and so does the pinned version if it is a preview. Any
  * other preview becomes `preview-pr-<N>-<sha8>`.
  */

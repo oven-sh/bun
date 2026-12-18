@@ -8,6 +8,9 @@ import { affectsJscTests, hashOfJscTree } from "../../scripts/build/jsc-tree.ts"
 const scripts = join(import.meta.dirname, "../../scripts");
 const vm = "Source/JavaScriptCore/VM.cpp";
 const text = (first = "first", last = "last") => `${first}\n2\n3\n4\n5\n${last}\n`;
+const pin = (version: string, previewCommit?: string) =>
+  `export const WEBKIT_VERSION = "${version}";\n` +
+  `export const WEBKIT_PREVIEW_COMMIT: string | undefined = ${JSON.stringify(previewCommit)};\n`;
 /** Unlike any other name's, so that git sees no rename between them. */
 const testText = (name: string, first?: string, last?: string) => text(first, last).replaceAll("\n", ` of ${name}\r\n`);
 
@@ -48,7 +51,7 @@ async function repositories(edits: Edits = {}, deletedTests: string[] = []) {
     `,
     "WebKit/.gitattributes": "* -text\n",
     "bun/.gitattributes": "vendor/jsc/** -text\n",
-    "bun/scripts/build/deps/webkit.ts": `export const WEBKIT_VERSION = "none";\n`,
+    "bun/scripts/build/deps/webkit.ts": pin("none"),
   });
   const [bun, webkit, config, cache] = ["bun", "WebKit", "gitconfig", "cache"].map(name => join(String(dir), name));
   const vendor = join(bun, "vendor/jsc");
@@ -271,12 +274,35 @@ test.concurrent(
     expect(r.record()).toEqual({ commit: merged, deletedTests: [] });
     expect(read(join(r.bun, "scripts/build/deps"), "*")).toEqual({
       "webkit.base": `${version}\n`,
-      "webkit.ts": `export const WEBKIT_VERSION = "${version}";\n`,
+      "webkit.ts": pin(version),
     });
     await r.commit(r.bun);
 
     await r.commit(r.webkit, { [vm]: text("theirs", "theirs") });
     expect(await r.jsc("import", r.webkit, "HEAD")).toMatchObject(failed(`conflicts in:\nvendor/jsc/${vm}`));
+    await r.git(r.bun, "reset", "--merge");
+    expect(await r.git(r.bun, "status", "--porcelain")).toBe("");
+  },
+  timeout,
+);
+
+test.concurrent(
+  "an import pins the commit of a preview, and of no other version",
+  async () => {
+    using r = await repositories();
+    const pinned = () => readFileSync(join(r.bun, "scripts/build/deps/webkit.ts"), "utf8");
+    const commit = await r.commit(r.webkit, { [vm]: text("preview") });
+    const preview = `autobuild-preview-pr-1-${commit.slice(0, 8)}`;
+    await r.git(r.webkit, "tag", preview, r.first);
+    expect(await r.jsc("import", r.webkit, preview)).toMatchObject(failed("not at the commit it was built from"));
+    await r.git(r.webkit, "tag", "-f", preview, commit);
+    expect(await r.jsc("import", r.webkit, preview)).toMatchObject(succeeded);
+    expect(pinned()).toBe(pin(preview, commit));
+    await r.commit(r.bun);
+
+    const release = `autobuild-${await r.commit(r.webkit, { [vm]: text("merged") })}`;
+    expect(await r.jsc("import", r.webkit, release)).toMatchObject(succeeded);
+    expect(pinned()).toBe(pin(release));
   },
   timeout,
 );

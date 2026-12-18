@@ -78,14 +78,15 @@ const {
   9: _setEntryEvaluatedHook,
   10: _isNodeWorker,
   11: _setParentPort,
-  12: _setStdioPorts,
+  12: _didReadParentPort,
+  13: _setStdioPorts,
   // The intrinsic web constructors, captured natively so user code replacing the
   // globals (e.g. happy-dom's registrator) before this module loads cannot break
   // worker_threads (#40268).
-  13: _MessagePort,
-  14: MessageChannel,
-  15: BroadcastChannel,
-  16: WebWorker,
+  14: _MessagePort,
+  15: MessageChannel,
+  16: BroadcastChannel,
+  17: WebWorker,
 } = $bindgen("Worker.bind.ts", "binding") as [
   unknown,
   number,
@@ -99,6 +100,7 @@ const {
   (hook: () => void) => void,
   boolean,
   (port: MessagePort) => void,
+  () => void,
   (ports: object) => void,
   typeof globalThis.MessagePort,
   typeof globalThis.MessageChannel,
@@ -631,11 +633,11 @@ if (
     parentPort = transferredParentPort;
     // node auto-starts parentPort, but delivery waits until the entry module has
     // evaluated (registering it natively is how start() knows to defer). What the
-    // parent posts goes to the listeners of parentPort. Only without one does it go
-    // to `self.onmessage` and the listeners of the global scope, which node lacks:
-    // libraries take that for a web worker's. The port arrives without a loop ref,
-    // so an unlistened parentPort does not by itself keep the thread alive (a
-    // 'message' listener refs it, as in node).
+    // parent posts goes to the listeners of parentPort, and waits for one once the
+    // program has read `parentPort`. Until then it goes to `self.onmessage` and the
+    // listeners of the global scope, which node lacks: libraries take that for a web
+    // worker's. The port arrives without a loop ref, so an unlistened parentPort does
+    // not by itself keep the thread alive (a 'message' listener refs it, as in node).
     _setParentPort(parentPort);
     parentPort.start();
   }
@@ -1293,7 +1295,7 @@ function makeHeapSnapshotStream(json: string) {
   return new _HeapSnapshotStream(json);
 }
 
-export default {
+const exports = {
   Worker,
   workerData,
   parentPort,
@@ -1316,3 +1318,23 @@ export default {
   threadId,
   threadName,
 };
+
+function materializeParentPort(value) {
+  // Not Object.defineProperty: the program may have frozen the module.
+  Reflect.defineProperty(exports, "parentPort", { value, writable: true, enumerable: true, configurable: true });
+  return value;
+}
+if (_isNodeWorker) {
+  Object.$defineProperty(exports, "parentPort", {
+    get() {
+      _didReadParentPort();
+      return materializeParentPort(parentPort);
+    },
+    set(value) {
+      materializeParentPort(value);
+    },
+    enumerable: true,
+    configurable: true,
+  });
+}
+export default exports;

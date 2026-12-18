@@ -2427,6 +2427,35 @@ describe("bundler", () => {
         expect(await answer!).toBe("other.js");
       });
 
+      test("a queued call stays with its side when another import of its file is answered", async () => {
+        const [siblingStarted, called, clientStarted] = [0, 1, 2].map(() => Promise.withResolvers<void>());
+        let answer: Promise<string>;
+        const setup = (build: Bun.PluginBuilder, resolveDir: string) => {
+          let importer: string;
+          answer = siblingStarted.promise.then(async () =>
+            path.basename((await build.resolve("pkg", { kind, importer, resolveDir })).path),
+          );
+          build.onResolve({ filter: /^alias$/ }, async args => {
+            if (importer) clientStarted.resolve();
+            importer = args.importer;
+            await answer;
+            return { external: true };
+          });
+          build.onResolve({ filter: /sibling/ }, () => (siblingStarted.resolve(), called.promise));
+          build.onResolve({ filter: /^pkg$/ }, () => (called.resolve(), clientStarted.promise));
+          build.onLoad({ filter: /routes\.js$/ }, () => called.promise);
+        };
+        const app = {
+          "entry.js": `import "./shared.js"; import "./routes.js"`,
+          "shared.js": `import "alias"; import "./sibling.js"`,
+          "sibling.js": ``,
+          "routes.js": `import page from "./index.html"; console.log(page)`,
+          "index.html": `<script src="./shared.js"></script>`,
+        };
+        await build({ ...files, ...app }, setup, { target: "bun" });
+        expect(await answer!).toBe("other.js");
+      });
+
       test("runs the callbacks of a namespace in the order they were added", async () => {
         const order: number[] = [];
         await build({ "entry.js": "" }, build => {

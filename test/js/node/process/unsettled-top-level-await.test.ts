@@ -663,7 +663,16 @@ console.log("load", (user + system) / 1000 / (performance.now() - began.time));\
     // Long enough for a loop that doesn't sleep to show.
     if (written !== 2) await Bun.sleep(1000);
     await Bun.write(join(String(dir), "next.mjs"), sources[written++]);
-    renameSync(join(String(dir), "next.mjs"), main);
+    for (let attempt = 1; ; attempt++) {
+      try {
+        renameSync(join(String(dir), "next.mjs"), main);
+        break;
+      } catch (error: any) {
+        // Windows refuses it while --hot has the file open.
+        if (!isWindows || error.code !== "EPERM" || attempt === 100) throw error;
+        await Bun.sleep(10);
+      }
+    }
   }
   expect(output).toMatch(/^waits\n(ends\n)+(waits again\n)+load [\d.e-]+\n/);
   // It was a whole core.

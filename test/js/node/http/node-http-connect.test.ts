@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, bunRun, isLinux, isMacOS, isWindows, nodeExe, tempDir, tls as tlsCert } from "harness";
+import { bunEnv, bunExe, bunRun, isLinux, isWindows, nodeExe, tempDir, tls as tlsCert } from "harness";
 import http from "http";
 
 import { once } from "node:events";
@@ -3221,14 +3221,9 @@ test.each(["connect", "upgrade"] as const)(
     client.resume();
     await destroyed.promise;
     // macOS 26 can lose a reset that is sent while data is on its way, from Node.js too. One that arrived shows within a
-    // few turns of the loop. Otherwise a byte to the connection, which the server has closed by now, draws another. Any
-    // closed connection answers it like that, so there this only shows that no FIN was sent.
-    if (isMacOS) {
-      for (let turns = 0; turns < 1000 && !client.destroyed; turns++) {
-        await new Promise(resolve => setImmediate(resolve));
-      }
-      if (!client.destroyed) client.write("?");
-    }
+    // few turns of the loop. Otherwise a byte to the connection, which the server has closed by now, draws another.
+    for (let turns = 0; turns < 1000 && !client.destroyed; turns++) await new Promise(resolve => setImmediate(resolve));
+    if (!client.destroyed) client.write("?");
     await closed;
     expect(events).toEqual(["ECONNRESET"]);
   },

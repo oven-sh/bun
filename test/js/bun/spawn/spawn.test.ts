@@ -424,7 +424,7 @@ for (let [gcTick, label] of [
           using dir = tempDir("spawn-stdin-slice", { "stdin.txt": "" });
           const path = join(String(dir), "stdin.txt");
           const start = 2 ** 20;
-          truncateSync(path, 2 ** 42);
+          truncateSync(path, 2 ** 40);
           const fd = openSync(path, "r+");
           writeSync(fd, "here", start);
           closeSync(fd);

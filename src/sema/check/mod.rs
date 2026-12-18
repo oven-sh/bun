@@ -1232,6 +1232,7 @@ impl<'s> Program<'s> {
             predicate_floors: Vec::new(),
             serialized_types: Default::default(),
             context_free_level: usize::MAX,
+            is_resolving_array_mutation: false,
             type_arguments_from_any: 0,
             calls_to_resolve_afresh: None,
             calls_resolved_afresh: Vec::new(),
@@ -2968,6 +2969,8 @@ pub struct Checker<'p, 's> {
     /// The height of `inference_contexts` while `getContextFreeTypeOfExpression` or
     /// `report_discarded_errors_of` rechecks an expression. Diagnostics reported then are kept.
     context_free_level: usize,
+    /// See `resolve_array_mutation`.
+    is_resolving_array_mutation: bool,
     /// How often a type argument was `any` because the contextual type of the call was.
     type_arguments_from_any: u64,
     /// How many cycles `mark_cycle_from` has left unmarked because of `eager`. If it grows during a

@@ -10310,19 +10310,43 @@ impl<'p, 's> Checker<'p, 's> {
         self.add_mutation(file, ty, expr, unmade, delays_union)
     }
 
+    /// Nothing that's resolved in a loop is stored, and resolving `a.push(x)` asks for `a`, which asks for every mutation of
+    /// it in the loop. A mutation that has been added before isn't resolved again for another one. It's still resolved for
+    /// its own sake: that decides what comes first when `x` has a function that calls the one around the loop.
     #[cold]
     #[inline(never)]
     fn resolve_array_mutation(&mut self, file: FileId, expr: ExprId) {
         let hir = self.hir(file);
+        let is_for_another = std::mem::replace(&mut self.is_resolving_array_mutation, true);
+        let is_settled =
+            |c: &Self, value: ExprId| is_for_another && c.has_added_before(file, value);
         match hir[expr].kind {
-            ExprKind::Call(_) if !self.is_in_flight(Query::Call(file, expr)) => {
+            ExprKind::Call(c)
+                if !(hir.ids(hir[c].args)).all(|arg| is_settled(self, arg))
+                    && !self.is_in_flight(Query::Call(file, expr)) =>
+            {
                 self.resolved_signature(file, expr);
             }
-            ExprKind::Assign { value, .. } if !self.is_in_flight(Query::Expr(file, value)) => {
+            ExprKind::Assign { value, .. }
+                if !is_settled(self, value) && !self.is_in_flight(Query::Expr(file, value)) =>
+            {
                 self.type_of_expr(file, value);
             }
             _ => {}
         }
+        self.is_resolving_array_mutation = is_for_another;
+    }
+
+    /// True if `add_evolving_element` has added `value` before, and finds its type in `contextFreeTypes`.
+    fn has_added_before(&self, file: FileId, value: ExprId) -> bool {
+        let value = match self.hir(file)[value].kind {
+            ExprKind::Spread(inner) => inner,
+            _ => value,
+        };
+        (self.flow_memo.context_free_types_in_loops).contains_key(&(file, value))
+            || (self.p.context_free_expr_types)
+                .get(&self.task, &(file, value))
+                .is_some()
     }
 
     fn add_mutation(

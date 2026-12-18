@@ -3,7 +3,7 @@ import { bunEnv, bunExe, tempDir } from "harness";
 import { run } from "./harness/run";
 import { test } from "./supported";
 
-test("require() gets the default of a preload mock back behind vi.doUnmock()", async () => {
+test("require() gets the exports of a preload mock back behind vi.doUnmock()", async () => {
   using dir = tempDir("aot-restored-preload-mock", {
     "package.json": `
       { "name": "restored-preload-mock" }
@@ -40,6 +40,6 @@ test("require() gets the default of a preload mock back behind vi.doUnmock()", a
     return { lines: stdout.split("\n").filter(line => /^(first|beside|mocked|after) /.test(line)), exitCode };
   };
   const [plain, compiled] = await Promise.all([seenWith(), seenWith("--aot")]);
-  expect(plain.lines).toContain("after default named");
+  expect(plain.lines).toContain("after named named");
   expect(compiled).toEqual(plain);
 }, 120_000);

@@ -3543,16 +3543,6 @@ __attribute__((minsize)) static void overrideLoadedModuleExports(Zig::GlobalObje
     if (loaded.compiledModule && (!loaded.esmNamespace || isMockInLoader) && JSC::AOT::hasMockSlot(globalObject, *loaded.compiledModule) && (mock->unevaluatedCompiledModule || mock->replacesRequiredDataFile || isBuiltin || JSC::AOT::hasActiveMock(globalObject, *loaded.compiledModule))) {
         JSValue answer = commonJSExportsOfModuleMock(globalObject, mock);
         RETURN_IF_EXCEPTION(scope, );
-        if (!commonJSExports) {
-            JSValue isESModule = exports->getIfPropertyExists(globalObject, vm.propertyNames->__esModule);
-            RETURN_IF_EXCEPTION(scope, );
-            if (isESModule && isESModule.toBoolean(globalObject) && mock->unevaluatedCompiledModule && !(isBuiltin && loaded.commonJSModule) && (!JSC::AOT::wasRequiredUnderActiveMock(globalObject, *loaded.compiledModule) || (mock->wasRestoredByTestMock && JSC::AOT::wasRequiredUnderPreloadMock(globalObject, *loaded.compiledModule)))) {
-                JSValue defaultValue = exports->getIfPropertyExists(globalObject, vm.propertyNames->defaultKeyword);
-                RETURN_IF_EXCEPTION(scope, );
-                if (defaultValue && !defaultValue.isUndefined())
-                    answer = defaultValue;
-            }
-        }
         if (mock->keepsRequiredOriginal && JSC::AOT::hasIntactOriginal(globalObject, *loaded.compiledModule)) {
             answer = JSC::AOT::moduleExports(globalObject, *loaded.compiledModule);
             RETURN_IF_EXCEPTION(scope, );
@@ -3676,7 +3666,7 @@ __attribute__((minsize)) static void overrideLoadedModuleExports(Zig::GlobalObje
             RETURN_IF_EXCEPTION(scope, );
             hasBegunToLay = true;
             JSValue ownFactory = mock->factory.get();
-            JSC::AOT::willMockModule(globalObject, *loaded.compiledModule, requireReturnValue, !!commonJSExports, ownFactory && ownFactory.isCallable(), mock);
+            JSC::AOT::willMockModule(globalObject, *loaded.compiledModule, requireReturnValue, /* hasCommonJSExports */ true, ownFactory && ownFactory.isCallable(), mock);
             RETURN_IF_EXCEPTION(scope, );
         }
 #endif

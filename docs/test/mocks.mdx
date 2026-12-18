@@ -457,6 +457,8 @@ If a module imports a name that the factory didn't return, the module still load
 | `vi.mock()`, `vi.doMock()`                      | Throws an error that names the missing export and the mock, as in Vitest |
 | `mock.module()`, `jest.mock()`, `jest.doMock()` | `undefined`                                                              |
 
+`require()` of a mocked module gets everything the factory returned, also when it has `__esModule: true`: the default export is `require("./module").default`.
+
 A name that reaches the module through another module's `export * from` or `export { name } from` is `undefined` even with `vi.mock()`, as in Vitest. As in Jest, the default import of a `jest.mock()` or `jest.doMock()` factory's object is the object itself, unless it has `__esModule: true`.
 
 ### Mocking a Package

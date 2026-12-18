@@ -23,6 +23,8 @@ foo.size; // number of bytes
 foo.type; // MIME type
 ```
 
+A `BunFile` looks up its `size` the first time you read it and keeps it, and `foo.stream()` then ends at that size. If the file can change, create a new `Bun.file(path)` each time, or call `await foo.stat()` for the current size.
+
 The reference conforms to the [`Blob`](https://developer.mozilla.org/en-US/docs/Web/API/Blob) interface, so you can read the contents in various formats.
 
 ```ts

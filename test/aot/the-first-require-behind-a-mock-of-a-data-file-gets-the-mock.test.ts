@@ -3,7 +3,7 @@ import { bunEnv, bunExe, tempDir } from "harness";
 import { run } from "./harness/run";
 import { test } from "./supported";
 
-// `mock.module("./data.json", () => made); require("./data.json")` answers `made` itself, or its `default` where it is marked `__esModule`.
+// `mock.module("./data.json", () => made); require("./data.json")` answers an object that reads from `made`, or its `default` where it is marked `__esModule`.
 const files: Record<string, string> = {
   "data.json": `{ "value": 1, "name": "file" }`,
   "members.json": `{ "value": 1, "name": "file" }`,
@@ -68,7 +68,7 @@ for (const [way, words] of [
     using dir = tempDir("aot-first-require-behind-a-mock-of-a-data-file", files);
     const plain = await runTests(String(dir), undefined);
     expect(plain.exitCode).toBe(0);
-    expect(plain.stdout[0]).toBe(`SEEN names alone: {"name":"mock"} [object Object] true true`);
+    expect(plain.stdout[0]).toBe(`SEEN names alone: {"name":"mock"} [object Object] false true`);
     expect(plain.stdout.length).toBe(12);
     expect(await runTests(String(dir), words, "--aot")).toEqual(plain);
   }, 180_000);

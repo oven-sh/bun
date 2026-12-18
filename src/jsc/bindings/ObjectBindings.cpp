@@ -1,5 +1,6 @@
 #include "ObjectBindings.h"
 #include "BunClientData.h"
+#include "BunPlugin.h"
 #include "JSEnvironmentVariableMap.h"
 #include "helpers.h"
 #include "napi.h"
@@ -142,6 +143,7 @@ extern "C" bool JSC__JSObject__isMarkedAsUntransferable(JSObject* object, JSGlob
 
 extern "C" bool JSC__JSObject__isOrdinaryData(JSObject* object, JSGlobalObject* globalObject)
 {
+    object = Bun::objectBehindLiveMockExports(object);
     const ClassInfo* info = object->classInfo();
     if (info == JSFinalObject::info() || info == Zig::NapiPrototype::info() || info == ObjectPrototype::info() || isProcessEnvClassInfo(info) || AOT::PropertyWalk::isCompiledObject(object))
         return true;

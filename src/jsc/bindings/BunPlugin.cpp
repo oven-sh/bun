@@ -526,6 +526,7 @@ void BunPlugin::OnLoad::addModuleMock(JSC::VM& vm, const String& path, JSC::JSOb
 }
 
 class JSModuleMock;
+static JSValue commonJSExportsOfModuleMock(Zig::GlobalObject*, JSModuleMock*);
 static JSModuleMock* displacedPreloadMock(Zig::GlobalObject*, const String&);
 
 enum class ModuleMockFunction : uint8_t {
@@ -535,6 +536,163 @@ enum class ModuleMockFunction : uint8_t {
     ViDoMock,
     JestDoMock,
 };
+
+// CommonJS code keeps what require() returned (`const db = require("./db")`), so require() of a mocked module returns this object.
+// It has the properties of the mock's `module.exports`, and a later mock of the module gives it another target.
+class JSLiveMockExports final : public JSC::JSNonFinalObject {
+public:
+    using Base = JSC::JSNonFinalObject;
+    static constexpr unsigned StructureFlags = Base::StructureFlags | JSC::OverridesGetOwnPropertySlot | JSC::OverridesGetOwnPropertyNames | JSC::OverridesPut | JSC::OverridesIsExtensible | JSC::InterceptsGetOwnPropertySlotByIndexEvenWhenLengthIsNotZero | JSC::ProhibitsPropertyCaching;
+
+    // Always a plain object, so never another JSLiveMockExports.
+    WriteBarrier<JSObject> target;
+
+    static JSLiveMockExports* create(JSC::VM& vm, JSC::JSGlobalObject* globalObject, JSObject* target)
+    {
+        auto* structure = Bun::createClassStructure(vm, globalObject, target->getPrototypeDirect(), JSC::TypeInfo(JSC::ObjectType, StructureFlags), info());
+        auto* exports = new (NotNull, JSC::allocateCell<JSLiveMockExports>(vm)) JSLiveMockExports(vm, structure, target);
+        exports->finishCreation(vm);
+        return exports;
+    }
+
+    void setTarget(JSC::VM& vm, JSObject* newTarget)
+    {
+        target.set(vm, this, newTarget);
+        if (JSValue prototype = newTarget->getPrototypeDirect(); prototype != getPrototypeDirect())
+            setPrototypeDirect(vm, prototype);
+    }
+
+    DECLARE_INFO;
+    DECLARE_VISIT_CHILDREN;
+
+    static bool getOwnPropertySlot(JSObject*, JSC::JSGlobalObject*, JSC::PropertyName, JSC::PropertySlot&);
+    static bool getOwnPropertySlotByIndex(JSObject*, JSC::JSGlobalObject*, unsigned, JSC::PropertySlot&);
+    static void getOwnPropertyNames(JSObject*, JSC::JSGlobalObject*, JSC::PropertyNameArrayBuilder&, JSC::DontEnumPropertiesMode);
+    static bool put(JSCell*, JSC::JSGlobalObject*, JSC::PropertyName, JSValue, JSC::PutPropertySlot&);
+    static bool putByIndex(JSCell*, JSC::JSGlobalObject*, unsigned, JSValue, bool shouldThrow);
+    static bool deleteProperty(JSCell*, JSC::JSGlobalObject*, JSC::PropertyName, JSC::DeletePropertySlot&);
+    static bool deletePropertyByIndex(JSCell*, JSC::JSGlobalObject*, unsigned);
+    static bool defineOwnProperty(JSObject*, JSC::JSGlobalObject*, JSC::PropertyName, const JSC::PropertyDescriptor&, bool shouldThrow);
+    static bool preventExtensions(JSObject*, JSC::JSGlobalObject*);
+    static bool isExtensible(JSObject*, JSC::JSGlobalObject*);
+
+    template<typename, JSC::SubspaceAccess mode> static JSC::GCClient::IsoSubspace* subspaceFor(JSC::VM& vm)
+    {
+        if constexpr (mode == JSC::SubspaceAccess::Concurrently)
+            return nullptr;
+        return WebCore::subspaceForImpl<JSLiveMockExports, WebCore::UseCustomHeapCellType::No>(vm, BUN_SUBSPACE_SLOTS(m_clientSubspaceForJSLiveMockExports, m_subspaceForJSLiveMockExports));
+    }
+
+private:
+    JSLiveMockExports(JSC::VM& vm, JSC::Structure* structure, JSObject* target)
+        : Base(vm, structure)
+        , target(target, JSC::WriteBarrierEarlyInit)
+    {
+    }
+};
+
+const JSC::ClassInfo JSLiveMockExports::s_info = { "Object"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSLiveMockExports) };
+
+template<typename Visitor>
+void JSLiveMockExports::visitChildrenImpl(JSCell* cell, Visitor& visitor)
+{
+    auto* exports = uncheckedDowncast<JSLiveMockExports>(cell);
+    ASSERT_GC_OBJECT_INHERITS(exports, info());
+    Base::visitChildren(exports, visitor);
+    visitor.append(exports->target);
+}
+
+DEFINE_VISIT_CHILDREN(JSLiveMockExports);
+
+bool JSLiveMockExports::getOwnPropertySlot(JSObject* object, JSC::JSGlobalObject* globalObject, JSC::PropertyName propertyName, JSC::PropertySlot& slot)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSObject* target = uncheckedDowncast<JSLiveMockExports>(object)->target.get();
+    if (slot.internalMethodType() == JSC::PropertySlot::InternalMethodType::VMInquiry) {
+        // Such as the probe for `__esModule` when an ES module imports `module.exports = require("./db")`. It must not run a getter.
+        JSC::PropertySlot inquiry(target, JSC::PropertySlot::InternalMethodType::VMInquiry, &vm);
+        bool hasProperty = target->methodTable()->getOwnPropertySlot(target, globalObject, propertyName, inquiry);
+        RETURN_IF_EXCEPTION(scope, false);
+        if (!hasProperty || !inquiry.isValue())
+            return false;
+        slot.setValue(object, inquiry.attributes(), inquiry.getValue(globalObject, propertyName));
+        return true;
+    }
+    JSC::PropertySlot targetSlot(slot.thisValue(), slot.internalMethodType());
+    bool hasProperty = target->methodTable()->getOwnPropertySlot(target, globalObject, propertyName, targetSlot);
+    RETURN_IF_EXCEPTION(scope, false);
+    if (!hasProperty)
+        return false;
+    if (targetSlot.isAccessor()) {
+        slot.setGetterSlot(object, targetSlot.attributes(), targetSlot.getterSetter());
+        return true;
+    }
+    JSValue value = targetSlot.getValue(globalObject, propertyName);
+    RETURN_IF_EXCEPTION(scope, false);
+    slot.setValue(object, targetSlot.attributes(), value);
+    return true;
+}
+
+bool JSLiveMockExports::getOwnPropertySlotByIndex(JSObject* object, JSC::JSGlobalObject* globalObject, unsigned index, JSC::PropertySlot& slot)
+{
+    return getOwnPropertySlot(object, globalObject, JSC::Identifier::from(globalObject->vm(), index), slot);
+}
+
+void JSLiveMockExports::getOwnPropertyNames(JSObject* object, JSC::JSGlobalObject* globalObject, JSC::PropertyNameArrayBuilder& names, JSC::DontEnumPropertiesMode mode)
+{
+    JSObject* target = uncheckedDowncast<JSLiveMockExports>(object)->target.get();
+    target->methodTable()->getOwnPropertyNames(target, globalObject, names, mode);
+}
+
+bool JSLiveMockExports::put(JSCell* cell, JSC::JSGlobalObject* globalObject, JSC::PropertyName propertyName, JSValue value, JSC::PutPropertySlot& slot)
+{
+    auto* exports = uncheckedDowncast<JSLiveMockExports>(cell);
+    // An object that inherits from this one gets the property itself.
+    if (slot.thisValue() != exports) [[unlikely]]
+        return JSC::ordinarySetSlow(globalObject, exports, propertyName, value, slot.thisValue(), slot.isStrictMode());
+    JSObject* target = exports->target.get();
+    JSC::PutPropertySlot targetSlot(target, slot.isStrictMode());
+    return target->methodTable()->put(target, globalObject, propertyName, value, targetSlot);
+}
+
+bool JSLiveMockExports::putByIndex(JSCell* cell, JSC::JSGlobalObject* globalObject, unsigned index, JSValue value, bool shouldThrow)
+{
+    JSObject* target = uncheckedDowncast<JSLiveMockExports>(cell)->target.get();
+    return target->methodTable()->putByIndex(target, globalObject, index, value, shouldThrow);
+}
+
+bool JSLiveMockExports::deleteProperty(JSCell* cell, JSC::JSGlobalObject* globalObject, JSC::PropertyName propertyName, JSC::DeletePropertySlot&)
+{
+    JSObject* target = uncheckedDowncast<JSLiveMockExports>(cell)->target.get();
+    // Not the caller's slot: `target` would mark it cacheable for this object's structure.
+    JSC::DeletePropertySlot targetSlot;
+    return target->methodTable()->deleteProperty(target, globalObject, propertyName, targetSlot);
+}
+
+bool JSLiveMockExports::deletePropertyByIndex(JSCell* cell, JSC::JSGlobalObject* globalObject, unsigned index)
+{
+    JSObject* target = uncheckedDowncast<JSLiveMockExports>(cell)->target.get();
+    return target->methodTable()->deletePropertyByIndex(target, globalObject, index);
+}
+
+bool JSLiveMockExports::defineOwnProperty(JSObject* object, JSC::JSGlobalObject* globalObject, JSC::PropertyName propertyName, const JSC::PropertyDescriptor& descriptor, bool shouldThrow)
+{
+    JSObject* target = uncheckedDowncast<JSLiveMockExports>(object)->target.get();
+    return target->methodTable()->defineOwnProperty(target, globalObject, propertyName, descriptor, shouldThrow);
+}
+
+bool JSLiveMockExports::preventExtensions(JSObject* object, JSC::JSGlobalObject* globalObject)
+{
+    JSObject* target = uncheckedDowncast<JSLiveMockExports>(object)->target.get();
+    return target->methodTable()->preventExtensions(target, globalObject);
+}
+
+bool JSLiveMockExports::isExtensible(JSObject* object, JSC::JSGlobalObject* globalObject)
+{
+    JSObject* target = uncheckedDowncast<JSLiveMockExports>(object)->target.get();
+    return target->methodTable()->isExtensible(target, globalObject);
+}
 
 // Also the liveExportsSource() of the ES module it's loaded as, which is why it overrides getOwnPropertySlot.
 class JSModuleMock final : public JSC::JSNonFinalObject {
@@ -559,6 +717,12 @@ public:
     // Set when a loaded ES module is patched in place. Maps export name to the overwritten value, or to this object if there was none yet.
     WriteBarrier<JSObject> originalExports;
     WriteBarrier<Unknown> originalCommonJSExports;
+    // What require() returns in place of a plain object. Shared with the mocks that replace this one.
+    WriteBarrier<JSLiveMockExports> liveCommonJSExports;
+    // What liveCommonJSExports reads from while this is the module's mock.
+    WriteBarrier<JSObject> liveCommonJSExportsTarget;
+    // While the factory of a later mock runs.
+    bool isLiveCommonJSExportsHidden = false;
     WriteBarrier<Unknown> commonJSExportsOfOriginal;
     WriteBarrier<JSC::JSObject> esmExportsOfOriginal;
     WriteBarrier<JSObject> originalNamespace;
@@ -3264,7 +3428,9 @@ bool JSModuleMock::getOwnPropertySlot(JSObject* object, JSC::JSGlobalObject* glo
         JSValue isESModule = exports->get(globalObject, vm.propertyNames->__esModule);
         RETURN_IF_EXCEPTION(scope, false);
         if (!isESModule.toBoolean(globalObject)) {
-            slot.setValue(mock, static_cast<unsigned>(JSC::PropertyAttribute::None), exports);
+            JSValue moduleExports = commonJSExportsOfModuleMock(defaultGlobalObject(globalObject), mock);
+            RETURN_IF_EXCEPTION(scope, false);
+            slot.setValue(mock, static_cast<unsigned>(JSC::PropertyAttribute::None), moduleExports);
             return true;
         }
     }
@@ -3343,6 +3509,51 @@ bool JSModuleMock::defineOwnProperty(JSObject* object, JSC::JSGlobalObject* glob
     return exports && exports->methodTable()->defineOwnProperty(exports, globalObject, propertyName, descriptor, shouldThrow);
 }
 
+static bool isPlainObject(Zig::GlobalObject* globalObject, JSObject* object)
+{
+    if (object->type() != JSC::FinalObjectType && object->type() != JSC::CompiledObjectType)
+        return false;
+    JSValue prototype = object->getPrototypeDirect();
+    return prototype.isNull() || prototype == globalObject->objectPrototype();
+}
+
+// What require() returns for a settled mock. Only a plain object is replaced: expect() has to recognize a mock function,
+// and a method of a class may read a private field of `this`.
+static JSValue commonJSExportsOfModuleMock(Zig::GlobalObject* globalObject, JSModuleMock* mock)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSValue exports = mock->result.get();
+    // An automock or a `__mocks__` file, whose default import is the same object.
+    bool isOfCommonJSModule = false;
+    if (auto* commonJSModule = dynamicDowncast<Bun::JSCommonJSModule>(mock->result.get())) {
+        isOfCommonJSModule = true;
+        exports = commonJSModule->exportsObject();
+        RETURN_IF_EXCEPTION(scope, {});
+    }
+    JSObject* object = exports.getObject();
+    if (!object || isBuiltinModuleKey(mock->specifier->tryGetValue().data))
+        return exports;
+
+    auto* live = mock->liveCommonJSExports.get();
+    if (!isPlainObject(globalObject, object)) {
+        // Who holds `live` keeps the last plain object. The factory may also return `live` itself: `() => require("./db")`.
+        if (live)
+            live->setTarget(vm, mock->liveCommonJSExportsTarget.get());
+        return exports;
+    }
+    if (!live && isOfCommonJSModule)
+        return exports;
+    mock->liveCommonJSExportsTarget.set(vm, mock, object);
+    if (live) {
+        live->setTarget(vm, object);
+        return isOfCommonJSModule || mock->isLiveCommonJSExportsHidden ? exports : live;
+    }
+    live = JSLiveMockExports::create(vm, globalObject, object);
+    mock->liveCommonJSExports.set(vm, mock, live);
+    return live;
+}
+
 __attribute__((minsize)) static void overrideLoadedModuleExports(Zig::GlobalObject* globalObject, JSModuleMock* mock, const LoadedModule& loaded)
 {
     auto& vm = JSC::getVM(globalObject);
@@ -3360,11 +3571,9 @@ __attribute__((minsize)) static void overrideLoadedModuleExports(Zig::GlobalObje
     if (loaded.compiledModule && mock->wasInstalledOverFailedLoad && !JSC::AOT::requireRunsMocks(vm) && originalEvaluationError(globalObject, specifier))
         return;
     if (loaded.compiledModule && (!loaded.esmNamespace || isMockInLoader) && JSC::AOT::hasMockSlot(globalObject, *loaded.compiledModule) && (mock->unevaluatedCompiledModule || mock->replacesRequiredDataFile || isBuiltin || JSC::AOT::hasActiveMock(globalObject, *loaded.compiledModule))) {
-        JSValue answer = exports;
-        if (commonJSExports) {
-            answer = commonJSExports->exportsObject();
-            RETURN_IF_EXCEPTION(scope, );
-        } else {
+        JSValue answer = commonJSExportsOfModuleMock(globalObject, mock);
+        RETURN_IF_EXCEPTION(scope, );
+        if (!commonJSExports) {
             JSValue isESModule = exports->getIfPropertyExists(globalObject, vm.propertyNames->__esModule);
             RETURN_IF_EXCEPTION(scope, );
             if (isESModule && isESModule.toBoolean(globalObject) && mock->unevaluatedCompiledModule && !(isBuiltin && loaded.commonJSModule) && (!JSC::AOT::wasRequiredUnderActiveMock(globalObject, *loaded.compiledModule) || (mock->wasRestoredByTestMock && JSC::AOT::wasRequiredUnderPreloadMock(globalObject, *loaded.compiledModule)))) {
@@ -3493,11 +3702,8 @@ __attribute__((minsize)) static void overrideLoadedModuleExports(Zig::GlobalObje
             // Two mocks may patch a variable that two modules export. The last patch is undone first, as above.
             if (!mock->patchOrder)
                 mock->patchOrder = ++patches;
-            JSValue requireReturnValue = exports;
-            if (commonJSExports) {
-                requireReturnValue = commonJSExports->exportsObject();
-                RETURN_IF_EXCEPTION(scope, );
-            }
+            JSValue requireReturnValue = commonJSExportsOfModuleMock(globalObject, mock);
+            RETURN_IF_EXCEPTION(scope, );
             hasBegunToLay = true;
             JSValue ownFactory = mock->factory.get();
             JSC::AOT::willMockModule(globalObject, *loaded.compiledModule, requireReturnValue, !!commonJSExports, ownFactory && ownFactory.isCallable(), mock);
@@ -3531,11 +3737,8 @@ __attribute__((minsize)) static void overrideLoadedModuleExports(Zig::GlobalObje
         RETURN_IF_EXCEPTION(scope, );
         if (cached != moduleObject)
             return;
-        JSValue moduleExports = exports;
-        if (commonJSExports) {
-            moduleExports = commonJSExports->exportsObject();
-            RETURN_IF_EXCEPTION(scope, );
-        }
+        JSValue moduleExports = commonJSExportsOfModuleMock(globalObject, mock);
+        RETURN_IF_EXCEPTION(scope, );
         moduleObject->putDirect(vm, Bun::builtinNames(vm).exportsPublicName(), moduleExports, 0);
         moduleObject->hasEvaluated = true;
     }
@@ -6631,6 +6834,42 @@ static std::optional<size_t> recordBodyMock(Zig::GlobalObject* globalObject, JSC
 }
 #endif
 
+// Calls the factory of `mock`. It gets the object of `previous` from require(), because it may call it from the mock that it makes:
+// `() => { const db = require("./db"); return { find: () => db.find() + 1 }; }`. What require() returns otherwise will read from `mock`.
+static JSC::JSPromise* runOverEarlierMock(Zig::GlobalObject* globalObject, JSModuleMock* mock, JSModuleMock* previous, bool isCompiled, bool synchronous)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    JSValue factory = mock->factory.get();
+    auto* live = mock->liveCommonJSExports.get();
+    // For a compiled module the program keeps what require() returns. Only installing `previous` again changes it, which would detach importers.
+    if (isCompiled || !live || !factory || !factory.isCallable() || !previous || previous->state != JSModuleMock::State::Settled || !previous->result || !isPlainObject(globalObject, previous->result.get()))
+        RELEASE_AND_RETURN(scope, mock->run(globalObject, synchronous));
+
+    JSObject* own = previous->liveCommonJSExportsTarget.get();
+    auto replaceRequiredExports = [&](JSObject* from, JSObject* to) {
+        LoadedModule loaded = findLoadedModule(globalObject, previous->specifier.get());
+        RETURN_IF_EXCEPTION(scope, );
+        auto& exportsName = Bun::builtinNames(vm).exportsPublicName();
+        if (auto* moduleObject = loaded.commonJSModule; moduleObject && moduleObject->getDirect(vm, exportsName) == from)
+            moduleObject->putDirect(vm, exportsName, to, 0);
+    };
+    replaceRequiredExports(live, own);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    previous->isLiveCommonJSExportsHidden = true;
+    JSC::JSPromise* pending = mock->run(globalObject, synchronous);
+    previous->isLiveCommonJSExportsHidden = false;
+    JSC::Exception* thrown = scope.exception();
+    if (thrown && !scope.tryClearException()) [[unlikely]]
+        return nullptr;
+    replaceRequiredExports(own, live);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    if (thrown)
+        scope.throwException(globalObject, thrown);
+    return pending;
+}
+
 __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callframe, ModuleMockFunction function)
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
@@ -7112,6 +7351,10 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
         mock->patchOrder = previous->patchOrder;
         if (JSValue exports = previous->originalCommonJSExports.get())
             mock->originalCommonJSExports.set(vm, mock, exports);
+        if (auto* live = previous->liveCommonJSExports.get()) {
+            mock->liveCommonJSExports.set(vm, mock, live);
+            mock->liveCommonJSExportsTarget.set(vm, mock, live->target.get());
+        }
 #if ENABLE(AOT)
         mock->unevaluatedCompiledModule = previous->unevaluatedCompiledModule;
         mock->lostCommonJSExportsToReset = previous->lostCommonJSExportsToReset;
@@ -7427,7 +7670,7 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
         // Nor has anything imported a CommonJS module that only require() has loaded.
         if (loaded.compiledModule && !endedMockModule && factoryOfProgram && factoryOfProgram.isCallable() && !JSC::AOT::isESModule(*loaded.compiledModule) && !JSC::AOT::isDataFile(*loaded.compiledModule) && !JSC::AOT::hasActiveMock(globalObject, *loaded.compiledModule) && !JSC::AOT::wasLoadedByImport(globalObject, *loaded.compiledModule))
             fileWithRequiredMock = loaded.compiledModule;
-        pendingFactory = mock->run(globalObject, endedMockModule && !mock->factory.get());
+        pendingFactory = runOverEarlierMock(globalObject, mock, previous, loaded.compiledModule.has_value(), endedMockModule && !mock->factory.get());
         // As in Vitest and Jest, a hoisted factory that reads a variable declared below the call waits for the first import.
 #if ENABLE(AOT)
         // An evaluated or mocked compiled module stays as it is, and the next load gets the mock.
@@ -8700,6 +8943,9 @@ extern "C" [[ZIG_EXPORT(nothrow)]] __attribute__((minsize)) void JSMock__undoMod
             }
         }
 #endif
+        // What a preload required stays loaded, so it goes back from the test file's mock to the preload's.
+        if (auto* live = mock->liveCommonJSExports.get())
+            live->setTarget(vm, mock->liveCommonJSExportsTarget.get());
         if (!mock->originalExports && !mock->originalCommonJSExports) {
 #if ENABLE(AOT)
             // From here on the key is empty: the next test file that requests it reloads the preload mock and owns it.
@@ -9173,6 +9419,8 @@ void JSModuleMock::visitChildrenImpl(JSCell* cell, Visitor& visitor)
     visitor.append(mock->writtenSpecifier);
     visitor.append(mock->originalExports);
     visitor.append(mock->originalCommonJSExports);
+    visitor.append(mock->liveCommonJSExports);
+    visitor.append(mock->liveCommonJSExportsTarget);
     visitor.append(mock->commonJSExportsOfOriginal);
     visitor.append(mock->esmExportsOfOriginal);
     visitor.append(mock->originalNamespace);
@@ -10041,6 +10289,17 @@ void evictModuleThatNothingFetches(Zig::GlobalObject* globalObject, const JSC::I
     auto* entry = Bun::testFileModuleLoader(globalObject)->registryEntry(key);
     if (entry && Zig::isNeverFetched(entry)) [[unlikely]]
         Zig::evictModulesAndTheirImporters(globalObject, Vector<String> { key.string() });
+}
+
+JSC::JSValue commonJSExportsOfModuleMock(Zig::GlobalObject* globalObject, JSC::JSObject* moduleMock)
+{
+    return Zig::commonJSExportsOfModuleMock(globalObject, uncheckedDowncast<Zig::JSModuleMock>(moduleMock));
+}
+
+JSC::JSObject* objectBehindLiveMockExports(JSC::JSObject* object)
+{
+    auto* exports = dynamicDowncast<Zig::JSLiveMockExports>(object);
+    return exports ? exports->target.get() : object;
 }
 
 JSC::JSObject* resultOfModuleMock(JSC::JSObject* moduleMock)

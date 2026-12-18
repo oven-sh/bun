@@ -1,0 +1,1 @@
+"patch/patch" | "patch/preload": vi.doUnmock() leaves plain Bun without the preload's mock, so the next mock doesn't find the object that require() returned for it, and whoever holds that object keeps the preload's exports. A compiled run brings the preload's mock back, and the next mock reaches them.

@@ -2832,12 +2832,12 @@ describe.concurrent("factories", () => {
           });
 
           // https://github.com/oven-sh/bun/issues/9874
-          test("require() gives the object the factory returned", () => {
+          test("require() reads the object the factory returned", () => {
             let state = "first";
             const exports = { get flag() { return state; }, update() { state = "second"; } };
             mock.module("./cjs", () => exports);
             const cjs = require("./cjs");
-            expect(cjs).toBe(exports);
+            expect(cjs).toEqual(exports);
             expect(cjs.flag).toBe("first");
             cjs.update();
             expect(cjs.flag).toBe("second");
@@ -2959,6 +2959,319 @@ describe.concurrent("factories", () => {
     order.push("require() returned");
     await imported;
     expect(order).toEqual(["import() returned", "require factory", "require() returned", "import factory"]);
+  });
+});
+
+describe.concurrent("a later mock reaches the CommonJS modules that have required the module", () => {
+  const modules = {
+    "db.cjs": `exports.find = () => "real"; exports.close = () => "real close";`,
+    "db.ts": `export const find = () => "real"; export const close = () => "real close";`,
+    "node_modules/db/package.json": `{ "name": "db", "main": "index.js" }`,
+    "node_modules/db/index.js": `exports.find = () => "real"; exports.close = () => "real close";`,
+  };
+  const app = (specifier: string) => `
+    const db = require("${specifier}");
+    exports.db = db;
+    exports.run = () => db.find();
+  `;
+
+  test.each(["./db.cjs", "./db.ts", "db"])("%s", async specifier => {
+    await expectFixturesToPass(
+      {
+        ...modules,
+        "app.cjs": app(specifier),
+        "late.cjs": app(specifier),
+        "required-in-each-test.test.ts": `
+          import { expect, jest, mock, test } from "bun:test";
+
+          for (const row of ["first", "second"])
+            test(row, () => {
+              mock.module("${specifier}", () => ({ find: () => row }));
+              expect(require("./app.cjs").run()).toBe(row);
+            });
+
+          test("jest.doMock()", () => {
+            jest.doMock("${specifier}", () => ({ find: () => "third" }));
+            expect(require("./app.cjs").run()).toBe("third");
+            // It required the module after the second mock.
+            expect(require("./late.cjs").db).toBe(require("./app.cjs").db);
+          });
+        `,
+        "required-once.test.ts": `
+          import { beforeEach, expect, mock, test } from "bun:test";
+
+          mock.module("${specifier}", () => ({ find: () => "default", close: () => "closed" }));
+          const { db, run } = require("./app.cjs");
+
+          test("another mock", () => {
+            expect(run()).toBe("default");
+            mock.module("${specifier}", () => ({ find: () => "other", added: 1 }));
+            expect(run()).toBe("other");
+            expect(Object.keys(db)).toEqual(["find", "added"]);
+            expect(require("${specifier}")).toBe(db);
+          });
+
+          test("an async factory", async () => {
+            await mock.module("${specifier}", async () => {
+              await Promise.resolve();
+              return { find: () => "async" };
+            });
+            expect(run()).toBe("async");
+          });
+
+          test("a factory that extends the current mock", () => {
+            mock.module("${specifier}", () => ({ ...require("${specifier}"), close: () => "extended" }));
+            expect([run(), db.close()]).toEqual(["async", "extended"]);
+          });
+
+          test("a factory that returns the current mock", () => {
+            mock.module("${specifier}", () => require("${specifier}"));
+            expect([run(), db.close()]).toEqual(["async", "extended"]);
+          });
+
+          test("a factory whose object inherits from the current mock", () => {
+            mock.module("${specifier}", () => Object.create(require("${specifier}"), { own: { value: 1 } }));
+            expect([require("${specifier}").own, require("${specifier}").find()]).toEqual([1, "async"]);
+            expect([db.own, run()]).toEqual([undefined, "async"]);
+          });
+
+          test("a factory that wraps the current mock in a Proxy", () => {
+            mock.module("${specifier}", () => new Proxy(require("${specifier}"), {}));
+            expect(require("${specifier}").find()).toBe("async");
+            expect(run()).toBe("async");
+          });
+
+          test("a factory that throws leaves the current mock", () => {
+            const factory = () => { throw new Error(require("${specifier}").find() + " failed"); };
+            expect(() => mock.module("${specifier}", factory)).toThrow("async failed");
+            expect(run()).toBe("async");
+          });
+        `,
+      },
+      10,
+    );
+  });
+
+  test("a factory whose mock calls the current one", async () => {
+    await expectFixturesToPass(
+      {
+        ...modules,
+        "a.test.ts": `
+          import { expect, mock, test } from "bun:test";
+          ${["./db.ts", "./db.cjs", "db"]
+            .map(
+              specifier => `
+          test("${specifier}", async () => {
+            mock.module("${specifier}", () => ({ find: () => 1 }));
+            const db = require("${specifier}");
+            mock.module("${specifier}", () => {
+              const current = require("${specifier}");
+              return { find: () => current.find() + 1 };
+            });
+            expect(db.find()).toBe(2);
+            await mock.module("${specifier}", async () => {
+              const current = require("${specifier}");
+              await Promise.resolve();
+              return { find: () => current.find() + 1 };
+            });
+            expect(db.find()).toBe(3);
+            expect(require("${specifier}")).toBe(db);
+          });`,
+            )
+            .join("\n")}
+        `,
+      },
+      3,
+    );
+  });
+
+  test("an ES module that was imported before it was mocked", async () => {
+    await expectFixturesToPass(
+      {
+        ...modules,
+        "app.cjs": app("./db.ts"),
+        "a.test.ts": `
+          import { expect, mock, test } from "bun:test";
+          import * as db from "./db.ts";
+
+          test.each(["first", "second"])("%s", row => {
+            mock.module("./db.ts", () => ({ find: () => row }));
+            expect(db.find()).toBe(row);
+            expect(require("./app.cjs").run()).toBe(row);
+          });
+        `,
+      },
+      2,
+    );
+  });
+
+  test("through a CommonJS module that re-exports it", async () => {
+    await expectFixturesToPass(
+      {
+        ...modules,
+        "index.cjs": `module.exports = require("./db.cjs");`,
+        "app.cjs": app("./index.cjs"),
+        "a.test.ts": `
+          import { expect, mock, test } from "bun:test";
+
+          test.each(["first", "second"])("%s", async row => {
+            mock.module("./db.cjs", () => ({ find: () => row }));
+            expect(require("./app.cjs").run()).toBe(row);
+            const index = await import("./index.cjs");
+            expect(Object.keys(index)).toEqual(["default", "find"]);
+            expect(index.default.find()).toBe(row);
+          });
+        `,
+        "marked.test.ts": `
+          import { expect, mock, test } from "bun:test";
+
+          test("marked __esModule", async () => {
+            require("./db.cjs");
+            mock.module("./db.cjs", () => ({ __esModule: true, default: "default", find: 1 }));
+            const index = await import("./index.cjs");
+            expect([index.default, index.find]).toEqual(["default", 1]);
+          });
+        `,
+      },
+      3,
+      ["--isolate"],
+    );
+  });
+
+  test("a mock of a test file over a preload's, which comes back for the next file", async () => {
+    const test = (name: string) => `
+      import { expect, mock, test } from "bun:test";
+
+      test("${name}", () => {
+        expect(globalThis.run()).toBe("preload");
+        mock.module("./db.cjs", () => ({ find: () => "${name}" }));
+        expect(globalThis.run()).toBe("${name}");
+        expect(require("./app.cjs").run()).toBe("${name}");
+      });
+    `;
+    await expectFixturesToPass(
+      {
+        ...modules,
+        "app.cjs": app("./db.cjs"),
+        "preload.ts": `
+          import { mock } from "bun:test";
+          mock.module("./db.cjs", () => ({ find: () => "preload" }));
+          globalThis.run = require("./app.cjs").run;
+        `,
+        "bunfig.toml": `[test]\npreload = ["./preload.ts"]`,
+        "a.test.ts": test("a"),
+        "b.test.ts": test("b"),
+      },
+      2,
+    );
+  });
+
+  test.each([
+    ["returns what require() returned", `require("./db.cjs")`, "preload"],
+    ["changes what require() returned", `Object.assign(require("./db.cjs"), { find: () => "changed" })`, "changed"],
+    ["inherits from what require() returned", `Object.create(require("./db.cjs"))`, "preload"],
+    ["returns a Proxy of what require() returned", `new Proxy(require("./db.cjs"), {})`, "preload"],
+    ["returns a function", `Object.assign(() => {}, { find: () => "function" })`, "function"],
+    ["returns an instance of a class", `new (class { find() { return "instance"; } })()`, "instance"],
+  ])("a mock of a test file over a preload's second mock, which %s", async (_, second, found) => {
+    const held = found === "changed" ? "changed" : "preload";
+    const test = (name: string) => `
+      import { expect, mock, test } from "bun:test";
+      import * as db from "./db.cjs";
+
+      test("${name}", () => {
+        const read = () => [globalThis.run(), require("./db.cjs").find(), db.find()];
+        expect(read()).toEqual(["${held}", "${found}", "${found}"]);
+        mock.module("./db.cjs", () => ({ find: () => "${name}" }));
+        expect(read()).toEqual(["${name}", "${name}", "${name}"]);
+      });
+    `;
+    await expectFixturesToPass(
+      {
+        ...modules,
+        "app.cjs": app("./db.cjs"),
+        "preload.ts": `
+          import { mock } from "bun:test";
+          mock.module("./db.cjs", () => ({ find: () => "preload" }));
+          globalThis.run = require("./app.cjs").run;
+          mock.module("./db.cjs", () => ${second});
+        `,
+        "bunfig.toml": `[test]\npreload = ["./preload.ts"]`,
+        "a.test.ts": test("a"),
+        "b.test.ts": test("b"),
+      },
+      2,
+    );
+  });
+
+  test("what require() returns behaves like the object that the factory returned", async () => {
+    await expectFixturesToPass(
+      {
+        ...modules,
+        "app.cjs": app("./db.cjs"),
+        "a.test.ts": `
+          import { expect, jest, mock, spyOn, test } from "bun:test";
+
+          test("a plain object", () => {
+            const exports = { find: jest.fn(() => "mock"), nested: {}, [Symbol.for("key")]: 1 };
+            mock.module("./db.cjs", () => exports);
+            const db = require("./db.cjs");
+            expect(db).toEqual(exports);
+            expect(db).toStrictEqual(exports);
+            expect(Reflect.ownKeys(db)).toEqual(Reflect.ownKeys(exports));
+            expect(Object.getPrototypeOf(db)).toBe(Object.prototype);
+            expect(Bun.inspect(db)).toBe(Bun.inspect(exports));
+            expect(db.nested).toBe(exports.nested);
+            mock.module("./db.cjs", () => ({ rows: [1, { two: 2 }] }));
+            expect(structuredClone(db)).toEqual({ rows: [1, { two: 2 }] });
+            mock.module("./db.cjs", () => exports);
+            expect(db.find()).toBe("mock");
+            expect(db.find).toHaveBeenCalledTimes(1);
+
+            db.added = 1;
+            expect(exports.added).toBe(1);
+            exports.find = () => "changed";
+            expect(require("./app.cjs").run()).toBe("changed");
+
+            const spy = spyOn(db, "find").mockReturnValue("spy");
+            expect(require("./app.cjs").run()).toBe("spy");
+            expect(spy).toHaveBeenCalledTimes(1);
+            spy.mockRestore();
+            expect(require("./app.cjs").run()).toBe("changed");
+
+            Object.freeze(db);
+            expect([Object.isFrozen(db), Object.isFrozen(exports)]).toEqual([true, true]);
+            expect(() => { "use strict"; db.late = 1; }).toThrow(TypeError);
+            expect("late" in db).toBe(false);
+          });
+
+          test("a function and an instance of a class are returned as they are", () => {
+            mock.module("./db.cjs", () => ({ find: () => "plain" }));
+            const { run } = require("./app.cjs");
+            const fn = jest.fn(() => "called");
+            mock.module("./db.cjs", () => fn);
+            expect(require("./db.cjs")).toBe(fn);
+            require("./db.cjs")();
+            expect(require("./db.cjs")).toHaveBeenCalledTimes(1);
+            expect(run()).toBe("plain");
+
+            class Database {
+              #row = "private";
+              find() { return this.#row; }
+            }
+            const instance = new Database();
+            mock.module("./db.cjs", () => instance);
+            expect(require("./db.cjs")).toBe(instance);
+            expect(require("./db.cjs").find()).toBe("private");
+            expect(run()).toBe("plain");
+
+            mock.module("./db.cjs", () => ({ find: () => "plain again" }));
+            expect(run()).toBe("plain again");
+          });
+        `,
+      },
+      2,
+    );
   });
 });
 

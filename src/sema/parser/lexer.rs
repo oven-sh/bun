@@ -2460,10 +2460,12 @@ impl Lexer<'_> {
         self.family == ParserFamily::Estree && !self.is_ecmascript
     }
 
-    /// acorn, Babel and oxc skip a comment between the `=` and the quote, like anywhere else. TypeScript scans a
+    /// acorn, Babel, oxc and `bun run` skip a comment between the `=` and the quote, like anywhere else. TypeScript scans a
     /// JavaScript string after one.
     fn skips_comments_before_jsx_strings(&self) -> bool {
-        self.is_ecmascript || matches!(self.family, ParserFamily::Oxc { .. })
+        self.is_ecmascript
+            || self.decodes_ill_formed_text
+            || matches!(self.family, ParserFamily::Oxc { .. })
     }
 
     /// `ScanJsxAttributeValue`: true if the string at `start` is left to `Scan`, which happens after a comment.

@@ -38,15 +38,15 @@ var written = {
     return static.length;
   },
   yield: function (value) {
-    var yield = value;
-    return yield * 2;
+    var package = value;
+    return package * 2;
   },
   several: function (value) {
     var implements = value, interface = value, package = value, private = value, protected = value, public = value;
     return [implements, interface, package, private, protected, public].length;
   },
-  asParameters: function (let, static, yield) {
-    return [let, static, yield];
+  asParameters: function (let, static, public) {
+    return [let, static, public];
   },
   asAFunctionName: function () {
     function static() {
@@ -55,7 +55,7 @@ var written = {
     return static();
   },
   asALabel: function () {
-    yield: for (;;) break yield;
+    package: for (;;) break package;
     return "left the loop";
   },
   letWithAnIndex: function (value) {

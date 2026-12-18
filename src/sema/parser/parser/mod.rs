@@ -1568,6 +1568,15 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
         }
     }
 
+    /// Call at an `await` or a `yield` that an expression has as a name. Code that is compiled can't, so no text is read as if
+    /// it stood behind a name that is an operator.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn refuse_name_of_operator(&mut self) {
+        let (name, at) = (self.token().text(), self.range_of_token());
+        self.error(1359, at, &[name]);
+    }
+
     /// `isIdentifier`. Where the grammar requires a name, oxc's parser accepts `await` and `yield` in every context and
     /// reports them (see `note_keyword_identifier`). It tries an `await` or `yield` expression before it gets there.
     #[inline(always)]

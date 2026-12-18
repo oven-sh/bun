@@ -2,6 +2,8 @@ use bun_core::{RacyCell, feature_flags};
 use bun_sys::{self, Fd};
 use bun_url::URL;
 
+use crate::Protocol;
+
 // Allocated at the first copy: the executable's zero-filled data is the one mapping that can't opt out of transparent huge pages.
 static COPY_BUFFER: RacyCell<Option<Box<[u8]>>> = RacyCell::new(None);
 
@@ -13,12 +15,15 @@ pub struct SendFile {
 }
 
 impl SendFile {
-    pub fn is_eligible(url: &URL) -> bool {
+    /// Over TLS it goes out in chunks, read as the connection takes them. An HTTP/2 or HTTP/3 session needs the body in memory.
+    pub fn is_eligible(url: &URL, forced_protocol: Option<Protocol>) -> bool {
         // `if cfg!()` is fine here: both branches type-check (no platform-only items referenced).
         if cfg!(windows) || !feature_flags::STREAMING_FILE_UPLOADS_FOR_HTTP_CLIENT {
             return false;
         }
-        url.is_http() && url.href.len() > 0
+        let is_https_1 =
+            url.is_https() && !matches!(forced_protocol, Some(Protocol::Http2 | Protocol::Http3));
+        (url.is_http() || is_https_1) && url.href.len() > 0
     }
 
     /// Moves the cursor back to the first byte so a redirect or a retry can send the body again.

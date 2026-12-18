@@ -1156,7 +1156,7 @@ fn fetch_impl(
             if proxy.is_none()
                 && !env_proxy_is_tls
                 && compress.is_none()
-                && http::SendFile::is_eligible(&url)
+                && http::SendFile::is_eligible(&url, forced_protocol)
             {
                 'use_sendfile: {
                     let stat: bun_sys::Stat = match bun_sys::fstat(opened_file.fd()) {

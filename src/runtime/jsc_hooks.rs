@@ -4897,9 +4897,7 @@ pub(crate) extern "C" fn Bun__resolveEmbeddedNodeFile(path: &bun_core::String) -
         return bun_core::String::DEAD;
     }
     let input_path = path.to_utf8();
-    let graph = bun_standalone_graph::Graph::get_ref();
-    let installed = graph.and_then(|graph| graph.find_installed_addon(input_path.slice()));
-    if let Some(path) = installed.or_else(|| write_next_to_libraries(input_path.slice())) {
+    if let Some(path) = write_next_to_libraries(input_path.slice()) {
         return bun_core::String::clone_utf8(&path);
     }
     match resolve_embedded_file(input_path.slice(), b"node") {

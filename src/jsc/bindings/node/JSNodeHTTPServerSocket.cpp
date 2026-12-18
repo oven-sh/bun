@@ -313,7 +313,7 @@ bool JSNodeHTTPServerSocket::isRequestTimedOut(uint64_t headersTimeoutMs, uint64
 
 JSNodeHTTPServerSocket::~JSNodeHTTPServerSocket()
 {
-    // The task that onClose() posted returns before detach() when an exception is pending.
+    // A VM that ends drops the task that onClose() posted without running it.
     closeSocketHandle(false);
     if (socket && is_ssl) {
         reinterpret_cast<uWS::HttpResponseData<true>*>(us_socket_ext(socket))->socketData = nullptr;
@@ -547,14 +547,9 @@ void JSNodeHTTPServerSocket::onClose(int readError, bool peerEnded)
         return;
     }
 
-    // VM teardown destroys a queued task without running it.
-    auto closeSilently = [](JSNodeHTTPServerSocket* socket) {
-        notifyResponsesOnClose(socket);
-        socket->detach();
-    };
-    scriptExecutionContext->postTask([ifUnrun = std::unique_ptr<JSNodeHTTPServerSocket, decltype(closeSilently)>(this)](ScriptExecutionContext& context) mutable {
+    scriptExecutionContext->postTask([self = this](ScriptExecutionContext& context) {
         auto* globalObject = defaultGlobalObject(context.globalObject());
-        auto* thisObject = ifUnrun.release();
+        auto* thisObject = self;
         auto* callbackObject = thisObject->functionToCallOnClose.get();
         if (!callbackObject) {
             notifyResponsesOnClose(thisObject);
@@ -562,7 +557,7 @@ void JSNodeHTTPServerSocket::onClose(int readError, bool peerEnded)
             return;
         }
         MarkedArgumentBuffer args;
-        EnsureStillAliveScope ensureStillAlive(thisObject);
+        EnsureStillAliveScope ensureStillAlive(self);
 
         if (globalObject->scriptExecutionStatus(globalObject, thisObject) == ScriptExecutionStatus::Running) {
             // Notifying the responses runs script; it may leave an exception (a
@@ -580,8 +575,6 @@ void JSNodeHTTPServerSocket::onClose(int readError, bool peerEnded)
                 globalObject->reportUncaughtExceptionAtEventLoop(globalObject, ptr);
                 RETURN_IF_EXCEPTION(scope, );
             }
-        } else {
-            notifyResponsesOnClose(thisObject);
         }
         thisObject->detach();
     });
@@ -719,12 +712,12 @@ bool JSNodeHTTPServerSocket::leaveHttp(bool restOfReadTaken)
     }
     uint64_t responseBytesWritten = 0;
     if (auto* res = currentResponse()) {
-        Bun__NodeHTTPResponse_takeBackConnection(res->wrapped(), JSValue::encode(res));
+        Bun__NodeHTTPResponse_takeBackConnection(res->wrapped());
         responseBytesWritten = Bun__NodeHTTPResponse_bytesWritten(res->wrapped());
     }
     // The responses queued behind the one that leaves never get the connection.
     for (auto& entry : m_pipelinedResponses) {
-        Bun__NodeHTTPResponse_takeBackConnection(entry.response->wrapped(), JSValue::encode(entry.response.get()));
+        Bun__NodeHTTPResponse_takeBackConnection(entry.response->wrapped());
     }
     us_socket_t* leaving = std::exchange(socket, nullptr);
     void* handle = std::exchange(m_socketHandle, nullptr);

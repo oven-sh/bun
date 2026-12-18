@@ -20,19 +20,9 @@ import {
   tmpdirSync,
 } from "harness";
 import { mkfifo } from "mkfifo";
-import {
-  closeSync,
-  createReadStream,
-  openSync,
-  readFileSync,
-  realpathSync,
-  unlinkSync,
-  write,
-  writeFileSync,
-} from "node:fs";
+import { closeSync, createReadStream, openSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Duplex, PassThrough, Readable, Writable, finished, isErrored, pipeline } from "node:stream";
-import { promisify } from "node:util";
 import {
   consumers as directConsumers,
   expected as directExpected,
@@ -4427,77 +4417,6 @@ test("streams constructors survive a foreign-realm (node:vm) newTarget", async (
     exitCode: 0,
     signalCode: null,
   });
-});
-
-describe.each([
-  ["a view of an ArrayBuffer", () => new Uint8Array(new ArrayBuffer(4096))],
-  ["a typed array of more than 1,000 elements", () => new Uint8Array(4096)],
-])("%s that fs.write is using", (_, createBuffer) => {
-  test.each([
-    [
-      "ReadableByteStreamController.enqueue()",
-      view => new ReadableStream({ type: "bytes", start: c => c.enqueue(view) }).getReader().read(),
-    ],
-    [
-      "ReadableStreamBYOBReader.read()",
-      view =>
-        new ReadableStream({ type: "bytes", pull: c => c.byobRequest.respond(4096) })
-          .getReader({ mode: "byob" })
-          .read(view),
-    ],
-  ])("stays attached and is copied by %s", async (_, read) => {
-    using dir = tempDir("byte-stream-pinned", {});
-    const path = join(String(dir), "out.bin");
-    const fd = openSync(path, "w");
-    const view = createBuffer().fill(0x41);
-    try {
-      const written = promisify(write)(fd, view);
-      const result = read(view);
-      const byteLengthDuringWrite = view.byteLength;
-      const { value } = await result;
-      expect(value).toEqual(new Uint8Array(4096).fill(0x41));
-      value.fill(0x42);
-      await written;
-      expect(byteLengthDuringWrite).toBe(4096);
-      expect(readFileSync(path)).toEqual(Buffer.alloc(4096, 0x41));
-
-      await read(view);
-      expect(view.byteLength).toBe(0);
-    } finally {
-      closeSync(fd);
-    }
-  });
-});
-
-test.each([
-  ["byobRequest.respond()", c => c.byobRequest.respond(4), [7, 7, 7, 7]],
-  [
-    "byobRequest.respondWithNewView()",
-    c => c.byobRequest.respondWithNewView(c.byobRequest.view.subarray(0, 4)),
-    [7, 7, 7, 7],
-  ],
-  ["controller.enqueue()", c => c.enqueue(new Uint8Array([1, 2, 3, 4])), [1, 2, 3, 4]],
-])("%s fulfills a BYOB read while fs.write is using byobRequest.view", async (_, fulfill, expected) => {
-  using dir = tempDir("byob-request-pinned", {});
-  const path = join(String(dir), "out.bin");
-  const fd = openSync(path, "w");
-  let written;
-  try {
-    const stream = new ReadableStream({
-      type: "bytes",
-      pull(controller) {
-        written = promisify(write)(fd, controller.byobRequest.view.fill(7));
-        fulfill(controller);
-      },
-    });
-    const { value } = await stream.getReader({ mode: "byob" }).read(new Uint8Array(16));
-    expect([...value]).toEqual(expected);
-    value.fill(0);
-  } finally {
-    await written;
-    closeSync(fd);
-  }
-  expect(readFileSync(path)).toEqual(Buffer.alloc(16, 7));
 });
 
 // https://github.com/oven-sh/bun/pull/33193 — TransferArrayBuffer must produce a

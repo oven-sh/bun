@@ -103,7 +103,7 @@ pub(crate) struct NodeHTTPResponse {
     /// Number of bytes at the end of `pending_pinned_write_owner` that the socket has not accepted yet.
     pending_pinned_write_len: Cell<c_uint>,
     /// Owns the bytes of a large `res.write()` whose tail is not copied into uWS: either a
-    /// string or a `PinnedBuffer`, which is GC-rooted by itself or by the cached `pendingWriteBuffer` slot.
+    /// string or a `PinnedBuffer`.
     pending_pinned_write_owner: Cell<crate::node::StringOrBuffer<'static>>,
 
     /// Held while the deferred flush is registered.
@@ -604,7 +604,7 @@ impl NodeHTTPResponse {
         let vm = VirtualMachine::get();
         self.clear_on_data_callback(self.get_this_value(), vm.global());
         debug_assert!(!self.flags.get().contains(Flags::PARKED));
-        self.clear_pending_pinned_write(vm.global(), JSValue::ZERO);
+        self.clear_pending_pinned_write();
         drop(self.held.replace(None));
 
         self.poll_ref.unref(vm);
@@ -1508,10 +1508,8 @@ impl NodeHTTPResponse {
         }
 
         if EVENT == AbortEvent::Abort {
-            // Release the pin + owner + GC root atomically before any user JS
-            // (on_data_or_aborted runs the ondata callback). Clearing the slot
-            // alone would un-root the pinned buffer while it is still read later.
-            self.clear_pending_pinned_write(VirtualMachine::get().global(), js_this);
+            // Released before `on_data_or_aborted` runs the ondata callback.
+            self.clear_pending_pinned_write();
             let callback = js::on_data_get_cached(js_this);
             self.on_data_or_aborted(b"", true, AbortEvent::Abort, callback);
         }
@@ -1612,11 +1610,11 @@ impl NodeHTTPResponse {
                     Held::FlushHeaders => raw_response.flush_headers(false),
                     Held::Trailers(bytes) => set_response_trailers(raw_response, &bytes),
                     Held::Write(bytes) => {
-                        self.spill_pending_pinned_write(global_object);
+                        self.spill_pending_pinned_write();
                         self.send_chunk(js_this, global_object, bytes, JSValue::UNDEFINED);
                     }
                     Held::End(bytes) => {
-                        self.spill_pending_pinned_write(global_object);
+                        self.spill_pending_pinned_write();
                         self.send_last_chunk(js_this, global_object, bytes.slice());
                     }
                 }
@@ -1652,13 +1650,12 @@ impl NodeHTTPResponse {
         Ok(true)
     }
 
-    /// `js_this` is this response's wrapper.
     #[uws::uws_callback(export = "Bun__NodeHTTPResponse_takeBackConnection", no_catch)]
     #[inline]
-    pub(crate) fn take_back_connection(&self, js_this: JSValue) {
+    pub(crate) fn take_back_connection(&self) {
         let flags = self.flags.get();
         if self.is_request_pending() {
-            return self.take_back_unfinished_connection(js_this);
+            return self.take_back_unfinished_connection();
         }
         // Finished, the case of each keep-alive request: `mark_request_as_done()` left nothing of it on the connection.
         self.connection.release();
@@ -1667,18 +1664,12 @@ impl NodeHTTPResponse {
 
     #[cold]
     #[inline(never)]
-    fn take_back_unfinished_connection(&self, js_this: JSValue) {
+    fn take_back_unfinished_connection(&self) {
         scoped_log!(NodeHTTPResponse, "takeBackConnection");
         let flags = self.flags.get();
         let _guard = self.ref_guard();
-        let global_object = self.server.global_this();
-        if self.pending_pinned_write_len.get() > 0 {
-            // The bytes that a write() already counted go out before the next response.
-            if let Some(raw_response) = self.writer() {
-                self.with_pinned_tail(|tail| raw_response.spill_body(tail));
-            }
-            self.clear_pending_pinned_write(global_object, js_this);
-        }
+        // The bytes that a write() already counted go out before the next response.
+        self.spill_pending_pinned_write();
         if let Some(raw_response) = self.reader() {
             raw_response.clear_handlers_of(self.as_ctx_ptr());
         }
@@ -1694,12 +1685,6 @@ impl NodeHTTPResponse {
         } else {
             self.mark_request_as_done_if_necessary();
         }
-    }
-
-    /// A raw write or a FIN on the socket has to go out behind the zero-copy tail of an earlier `write()`.
-    #[uws::uws_callback(export = "Bun__NodeHTTPResponse_spillPendingWrite", no_catch)]
-    pub(crate) fn spill_pending_write(&self) {
-        self.spill_pending_pinned_write(self.server.global_this());
     }
 
     fn on_timeout(&self, _resp: uws::AnyResponse) {
@@ -1763,7 +1748,7 @@ pub(crate) fn on_resolve(
         }
         // Put any held zero-copy tail on the wire before terminating so the
         // chunked stream stays well-formed.
-        this.spill_pending_pinned_write(global_object);
+        this.spill_pending_pinned_write();
         this.leave_pending(BodyReadState::Detached);
         if let Some(raw_response) = this.writer() {
             raw_response.clear_on_writable();
@@ -1793,7 +1778,7 @@ pub(crate) fn on_reject(
         }
         // Put any held zero-copy tail on the wire before the terminating chunk
         // so the client's chunked decoder stays in sync.
-        this.spill_pending_pinned_write(global_object);
+        this.spill_pending_pinned_write();
         this.leave_pending(BodyReadState::Detached);
         if let Some(raw_response) = this.writer() {
             raw_response.clear_on_writable();
@@ -1856,8 +1841,7 @@ fn chunk_from_js(
 }
 
 impl NodeHTTPResponse {
-    pub(crate) fn abort(&self, cx: &mut JsScope<'_>) {
-        let global_object = cx.global();
+    pub(crate) fn abort(&self, _: &mut JsScope<'_>) {
         // A queued response has nothing on the connection. The connection closes at its turn.
         if self.is_done() || !self.flags.get().contains(Flags::CURRENT) {
             return;
@@ -1881,10 +1865,7 @@ impl NodeHTTPResponse {
         // Re-arm the poll before marking SOCKET_CLOSED (resume_socket is a no-op
         // once that flag is set) so a paused socket's deferred EOF can fire.
         self.resume_socket();
-        // Release the zero-copy pin + owner + GC root while the wrapper is
-        // still reachable via the socket (get_this_value() returns ZERO once
-        // SOCKET_CLOSED is set).
-        self.clear_pending_pinned_write(global_object, JSValue::ZERO);
+        self.clear_pending_pinned_write();
         self.release_body_slot();
         self.mark_socket_closed();
         if let Some(raw_response) = self.writer() {
@@ -2000,20 +1981,9 @@ impl NodeHTTPResponse {
     }
 
     /// Release the pin + GC root + byte owner taken by a zero-copy write.
-    /// `js_this` is the wrapper to clear the cached slot on; pass the value
-    /// handed in by C++ on terminal paths where `get_this_value()` is already
-    /// ZERO, or ZERO to have it looked up.
-    fn clear_pending_pinned_write(&self, global_object: &JSGlobalObject, js_this: JSValue) {
+    fn clear_pending_pinned_write(&self) {
         if self.pending_pinned_write_len.take() > 0 {
-            (self.pending_pinned_write_owner).set(StringOrBuffer::EMPTY);
-            let this_value = if js_this.is_empty() {
-                self.get_this_value()
-            } else {
-                js_this
-            };
-            if !this_value.is_empty() {
-                js::pending_write_buffer_set_cached(this_value, global_object, JSValue::ZERO);
-            }
+            self.pending_pinned_write_owner.set(StringOrBuffer::EMPTY);
         }
     }
 
@@ -2027,15 +1997,16 @@ impl NodeHTTPResponse {
     }
 
     /// Copy a pending zero-copy write's tail into the uWS backpressure buffer
-    /// so a subsequent write()/end() stays ordered behind it, then release.
-    fn spill_pending_pinned_write(&self, global_object: &JSGlobalObject) {
+    /// so a subsequent write()/end(), raw write or FIN stays ordered behind it, then release.
+    #[uws::uws_callback(export = "Bun__NodeHTTPResponse_spillPendingWrite", no_catch)]
+    fn spill_pending_pinned_write(&self) {
         if self.pending_pinned_write_len.get() == 0 {
             return;
         }
         if let Some(raw) = self.writer() {
             self.with_pinned_tail(|tail| raw.spill_body(tail));
         }
-        self.clear_pending_pinned_write(global_object, JSValue::ZERO);
+        self.clear_pending_pinned_write();
     }
 
     /// True while the zero-copy tail or the uWS backpressure buffer still holds bytes.
@@ -2061,7 +2032,7 @@ impl NodeHTTPResponse {
             self.pending_pinned_write_len.set(remaining as c_uint);
             return true;
         }
-        self.clear_pending_pinned_write(self.server.global_this(), JSValue::ZERO);
+        self.clear_pending_pinned_write();
         false
     }
 
@@ -2130,7 +2101,7 @@ impl NodeHTTPResponse {
                 return false;
             }
             if response.state().is_node_received_fin() {
-                self.spill_pending_pinned_write(self.server.global_this());
+                self.spill_pending_pinned_write();
             }
             return true;
         }
@@ -2268,7 +2239,7 @@ impl NodeHTTPResponse {
         // A previous zero-copy write's tail must hit the wire before this one;
         // copy it into backpressure so ordering is preserved. No-op when the
         // caller correctly waited for 'drain' (the tail was already consumed).
-        self.spill_pending_pinned_write(global_object);
+        self.spill_pending_pinned_write();
 
         Ok(if IS_END {
             self.send_last_chunk(js_this, global_object, chunk.slice())
@@ -2382,18 +2353,14 @@ impl NodeHTTPResponse {
             let remaining = bytes_len - consumed;
             let owner = match chunk {
                 StringOrBuffer::Buffer(view) => {
-                    let value = view.value;
-                    let pinned = PinnedArrayBuffer::pin_without_copy(
+                    let pinned = PinnedArrayBuffer::pin_range_unless_freeable(
                         global_object,
-                        value,
+                        view.value,
                         consumed,
                         remaining,
                     );
-                    match pinned {
-                        Some(_) => {
-                            js::pending_write_buffer_set_cached(js_this, global_object, value)
-                        }
-                        None => raw_response.spill_body(&view.slice()[consumed..]),
+                    if pinned.is_none() {
+                        raw_response.spill_body(&view.slice()[consumed..]);
                     }
                     pinned.map(StringOrBuffer::PinnedBuffer)
                 }

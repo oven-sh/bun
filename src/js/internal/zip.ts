@@ -575,6 +575,8 @@ class ZipEntry {
   #adopt(member: Member, data: Buffer) {
     this.#member = member;
     this.#content = member.compressed ?? data;
+    // What another thread reads is pinned by its `ArrayBuffer`, if it has one by then.
+    TypedArrayPrototypeGetBuffer(this.#content);
     return this;
   }
 

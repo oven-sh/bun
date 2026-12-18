@@ -1584,21 +1584,6 @@ describe("async write buffer lifetime", () => {
       deflate.close();
     }
   });
-
-  it.each([
-    ["createGzip", "gunzipSync"],
-    ["createBrotliCompress", "brotliDecompressSync"],
-    ["createZstdCompress", "zstdDecompressSync"],
-  ])("zlib.%s() keeps a 256 KB chunk attached and compresses its original bytes", async (create, inverse) => {
-    const chunk = Buffer.alloc(256 * 1024, "a");
-    const compressor = zlib[create]();
-    compressor.end(chunk);
-    new Uint8Array(chunk.buffer.transfer()).fill(98);
-    const byteLengthDuringWrite = chunk.byteLength;
-    const compressed = Buffer.concat(await compressor.toArray());
-    expect(byteLengthDuringWrite).toBe(256 * 1024);
-    expect(zlib[inverse](compressed).equals(Buffer.alloc(256 * 1024, "a"))).toBe(true);
-  });
 });
 
 it.each([

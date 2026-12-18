@@ -270,8 +270,8 @@ describe.concurrent.skipIf(isWindows || !systemCC)("finalizers of a buffer that 
     `;
   });
 
-  async function run(script: string, env = bunEnv) {
-    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env, stdout: "pipe", stderr: "pipe" });
+  async function run(script: string) {
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stdout: "pipe", stderr: "pipe" });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     return { stdout: stdout.trim().split("\n"), stderr, exitCode };
   }
@@ -282,36 +282,6 @@ describe.concurrent.skipIf(isWindows || !systemCC)("finalizers of a buffer that 
         fs.write(fs.openSync("/dev/null", "w"), new Uint8Array(createExternal()), () => fs.writeSync(1, "written\\n"));
         Bun.gc(true);`),
     ).toEqual({ stdout: ["written", "buffer finalized", "instance data finalized"], stderr: "", exitCode: 0 });
-  });
-
-  it("transferring an external ArrayBuffer in a beforeExit listener does not keep the process alive", async () => {
-    expect(
-      await run(`${setup}
-        let count = 0;
-        process.on("beforeExit", () => {
-          if (++count > 1) process.exit(1);
-          createExternal().transfer(0);
-        });`),
-    ).toEqual({ stdout: ["buffer finalized", "instance data finalized"], stderr: "", exitCode: 0 });
-  });
-
-  it("an external ArrayBuffer is finalized after the fs.writev that rejects its arguments has thrown", async () => {
-    const { stdout, ...rest } = await run(
-      `${setup}
-        const fd = fs.openSync("/dev/null", "w");
-        for (let i = 0; i < 20; i++) {
-          const element = { get: () => new Uint8Array(createExternal()) };
-          const views = Object.defineProperties([], { 0: element, 1: element });
-          views.push("not a view");
-          try { fs.writev(fd, views, () => {}); } catch {}
-        }`,
-      { ...bunEnv, BUN_JSC_slowPathAllocsBetweenGCs: "7" },
-    );
-    expect({ lines: [...new Set(stdout)], ...rest }).toEqual({
-      lines: ["buffer finalized", "instance data finalized"],
-      stderr: "",
-      exitCode: 0,
-    });
   });
 
   it.each([

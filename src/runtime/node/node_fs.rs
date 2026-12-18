@@ -3673,7 +3673,7 @@ pub(crate) mod args {
             let buffer = match buffer {
                 StringOrBuffer::Buffer(_) if flavor == Flavor::Async => {
                     StringOrBuffer::PinnedBuffer(
-                        PinnedArrayBuffer::root_read_only_range(ctx, bv, offset as usize, byte_len)
+                        PinnedArrayBuffer::pin_or_copy_range(ctx, bv, offset as usize, byte_len)
                             .ok_or_else(|| ctx.throw_out_of_memory())?,
                     )
                 }
@@ -3885,7 +3885,12 @@ pub(crate) mod args {
             let buffer = if arguments.will_be_async() {
                 // SAFETY: `NodeFS::read` only passes the bytes to a system call.
                 let pinned = unsafe {
-                    PinnedArrayBufferMut::root_for_syscall(ctx, buffer_value, offset, length)
+                    PinnedArrayBufferMut::pin_range_for_syscalls_only(
+                        ctx,
+                        buffer_value,
+                        offset,
+                        length,
+                    )
                 };
                 ReadBuffer::PinnedBuffer(pinned.ok_or_else(|| ctx.throw_out_of_memory())?)
             } else {

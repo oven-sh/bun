@@ -417,7 +417,7 @@ function createField(
   if (receiver !== null) uses.this ??= receiver.uses;
   else if (isRead && signature.receiver !== "static") uses.this ??= b.retainedByNativeCode;
   const writes = columns.writes ?? (isOfClass && capability === "js" ? undefined : externalState);
-  // `held: "pinned"` is the one conversion into Rust that throws: a view gets a buffer, and a small view's bytes move.
+  // `held: "pinned"`, the one conversion that throws on its way into Rust: a small view gets a buffer, and its bytes move there.
   const pinsBytes = args.some(({ type }) => type.rustFromExternThrows);
   return {
     ...columns,

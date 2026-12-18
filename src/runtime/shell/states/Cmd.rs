@@ -19,7 +19,7 @@ use crate::shell::subproc::{ShellIO, ShellSubprocess, SpawnArgs, Spawned, StdioK
 use crate::shell::util::{OutKind, Stdio};
 use crate::shell::yield_::Yield;
 use bun_core::strings::trim_suffix;
-use bun_jsc::ArrayBufferStrong;
+use bun_jsc::StrongArrayBufferPin;
 use bun_ptr::AliasableBox;
 
 pub(crate) struct Cmd<'a> {
@@ -646,8 +646,8 @@ impl<'a> Cmd<'a> {
                     Stdio::Blob(crate::webcore::blob::Any::from_owned_slice(bytes.to_vec()))
                 };
             }
-            let mut redirect_out = |fd: usize, slot: &mut Option<ArrayBufferStrong>| {
-                let Some(buf) = ArrayBufferStrong::pin_and_root(global, jsval) else {
+            let mut redirect_out = |fd: usize, slot: &mut Option<StrongArrayBufferPin>| {
+                let Some(buf) = StrongArrayBufferPin::pin(global, jsval) else {
                     return Err(global.throw_out_of_memory());
                 };
                 stdio[fd] = Stdio::Pipe;

@@ -12,7 +12,7 @@ use bun_sys::{self, Fd, IoVec, IoVecMut, Mode, O};
 use crate::node::util::validators;
 use crate::webcore::{Blob, Request, Response};
 
-use jsc::{BufferSpansGuard, PinnedArrayBuffer, collect_buffer_spans};
+use jsc::{PinnedArrayBuffer, StrongArrayBufferPinList, collect_buffer_spans};
 
 // `jsc.ArgumentsSlice` — cursor over CallFrame args.
 pub(crate) use jsc::ArgumentsSlice;
@@ -182,7 +182,6 @@ pub(crate) enum StringOrBuffer<'a> {
     Utf8(Utf8Bytes<'a>),
     /// A JS buffer borrowed for a synchronous call.
     Buffer(jsc::ArrayBuffer),
-    /// A pinned JS buffer, GC-rooted by the pin or, in `send_chunk`, by a cached slot.
     PinnedBuffer(PinnedArrayBuffer),
 }
 
@@ -222,7 +221,7 @@ impl StringOrBuffer<'static> {
     }
 
     /// `value` is ArrayBuffer-like (the caller checked): borrowed for `Sync`,
-    /// [`PinnedArrayBuffer::root_read_only`] for `Async`.
+    /// [`PinnedArrayBuffer::pin_or_copy`] for `Async`.
     pub(crate) fn buffer_from_js(
         global: &JSGlobalObject,
         value: JSValue,
@@ -233,7 +232,7 @@ impl StringOrBuffer<'static> {
                 global, value,
             )));
         }
-        match PinnedArrayBuffer::root_read_only(global, value) {
+        match PinnedArrayBuffer::pin_or_copy(global, value) {
             Some(buffer) => Ok(Self::PinnedBuffer(buffer)),
             None => Err(global.throw_out_of_memory()),
         }
@@ -843,9 +842,9 @@ impl PathLikeExt for PathLike<'_> {
         let path = match arg.js_type() {
             JSType::Uint8Array | JSType::DataView | JSType::ArrayBuffer => {
                 let mut buffer = if arguments.will_be_async() {
-                    PinnedArrayBuffer::root_read_only(ctx, arg)
+                    PinnedArrayBuffer::pin_or_copy(ctx, arg)
                 } else {
-                    PinnedArrayBuffer::pin_read_only(ctx, arg)
+                    PinnedArrayBuffer::pin_or_copy_without_gc_accounting(ctx, arg)
                 }
                 .ok_or_else(|| ctx.throw_out_of_memory())?;
                 if cfg!(windows)
@@ -1102,7 +1101,7 @@ impl Valid {
 pub(crate) struct VectorArrayBuffer<const WRITABLE: bool = false> {
     /// Initialized bytes, which live as long as `self`.
     buffers: Vec<IoVecMut<'static>>,
-    _guard: Option<BufferSpansGuard>,
+    _pins: Option<StrongArrayBufferPinList>,
     /// The pinned elements over a non-shared `WebAssembly.Memory`. A pin doesn't stop `grow()`
     /// from freeing the memory's block.
     wasm: Vec<WasmElement<WRITABLE>>,
@@ -1137,7 +1136,12 @@ impl<const WRITABLE: bool> VectorArrayBuffer<WRITABLE> {
             if is_wasm_memory {
                 // SAFETY: an iovec is only passed to system calls.
                 let native = unsafe {
-                    PinnedArrayBuffer::root_for_syscall(global_object, element, 0, bytes.len())
+                    PinnedArrayBuffer::pin_range_for_syscalls_only(
+                        global_object,
+                        element,
+                        0,
+                        bytes.len(),
+                    )
                 };
                 let Some(mut native) = native else {
                     return false;
@@ -1148,15 +1152,15 @@ impl<const WRITABLE: bool> VectorArrayBuffer<WRITABLE> {
             } else if bytes.is_null() || bytes.is_empty() {
                 bytes = &mut [];
             }
-            // SAFETY: `wasm` owns the bytes until `write_back`, which clears `buffers`, or `_guard` pins them, or
+            // SAFETY: `wasm` owns the bytes until `write_back`, which clears `buffers`, or `_pins` pins them, or
             // no JS runs before the I/O. Only system calls access them.
             buffers.push(unsafe { IoVecMut::from_raw(bytes.cast(), bytes.len()) });
             true
         };
-        let guard = collect_buffer_spans(global_object, val, pin, append)?;
+        let pins = collect_buffer_spans(global_object, val, pin, append)?;
         Ok(VectorArrayBuffer {
             buffers,
-            _guard: guard,
+            _pins: pins,
             wasm,
         })
     }

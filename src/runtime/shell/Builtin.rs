@@ -1,7 +1,7 @@
 //! A builtin command runs inside a `Cmd` state node and is reached through that node's `NodeId`.
 
 use bstr::BStr;
-use bun_jsc::ArrayBufferStrong;
+use bun_jsc::StrongArrayBufferPin;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicUsize};
 use std::rc::Rc;
@@ -181,7 +181,7 @@ enum BuiltinIO {
     /// Which buffer of the shell env it appends to: `2>&1` aims stderr at stdout's.
     Buf(EnvId, IoKind),
     ArrayBuf {
-        buf: ArrayBufferStrong,
+        buf: StrongArrayBufferPin,
         i: u32,
     },
     Discard,
@@ -190,7 +190,7 @@ enum BuiltinIO {
 /// Input stream of a builtin.
 pub(crate) enum BuiltinInput {
     Fd(Rc<IOReader>),
-    ArrayBuf { buf: ArrayBufferStrong },
+    ArrayBuf { buf: StrongArrayBufferPin },
     Blob(Box<crate::webcore::Blob>),
     Ignore,
 }
@@ -233,7 +233,7 @@ pub(crate) struct MemorySink<'a>(Memory<'a>);
 enum Memory<'a> {
     Captured(&'a mut Vec<u8>),
     ArrayBuf {
-        buf: &'a mut ArrayBufferStrong,
+        buf: &'a mut StrongArrayBufferPin,
         i: &'a mut u32,
     },
     Discard,
@@ -448,18 +448,17 @@ impl Builtin {
 
         if jsval.js_type().is_array_buffer_like() {
             // Each slot gets its own pin + GC root.
-            let root = || {
-                ArrayBufferStrong::pin_and_root(global, jsval)
-                    .ok_or_else(|| global.throw_out_of_memory())
+            let pin = || {
+                StrongArrayBufferPin::pin(global, jsval).ok_or_else(|| global.throw_out_of_memory())
             };
             if redirect.stdin() {
-                set_stdin(BuiltinInput::ArrayBuf { buf: root()? });
+                set_stdin(BuiltinInput::ArrayBuf { buf: pin()? });
             }
             if redirect.stdout() {
-                set_stdout(BuiltinIO::ArrayBuf { buf: root()?, i: 0 });
+                set_stdout(BuiltinIO::ArrayBuf { buf: pin()?, i: 0 });
             }
             if redirect.stderr() {
-                set_stderr(BuiltinIO::ArrayBuf { buf: root()?, i: 0 });
+                set_stderr(BuiltinIO::ArrayBuf { buf: pin()?, i: 0 });
             }
         } else if let Some(body) = crate::webcore::body::Value::from_request_or_response(jsval) {
             // SAFETY: returned a live JSC-owned `*mut Value` borrowed

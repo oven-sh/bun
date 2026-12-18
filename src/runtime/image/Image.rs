@@ -67,8 +67,7 @@ pub(crate) struct Image {
     /// synchronously after the first await.
     last_width: Cell<i32>,
     last_height: Cell<i32>,
-    /// Strong while at least one `PendingTask` is alive, weak otherwise. The
-    /// Strong→wrapper→sourceJS-slot chain is what keeps the source view
+    /// Strong while at least one `PendingTask` is alive, weak otherwise. It keeps `self`
     /// alive across the WorkPool roundtrip; switching to weak when idle lets GC
     /// collect the wrapper.
     pub(crate) this_ref: JsRef,
@@ -676,13 +675,14 @@ impl Image {
         let is_fast_typed_array = view.len <= FAST_TYPED_ARRAY_MAX_ELEMENTS
             && (JsLocal::new(JsHeap::from_global(global), view.value).downcast())
                 .is_some_and(|view: JsLocal<'_, JSArrayBufferView>| !view.has_buffer());
-        if is_fast_typed_array {
-            let copied = view.byte_slice().to_vec();
-            return Ok(TaskInput::Unpinned(Input::Copied(copied)));
+        if !is_fast_typed_array
+            && let Some(pinned) =
+                PinnedArrayBuffer::pin_range_unless_freeable(global, view.value, 0, view.byte_len)
+        {
+            return Ok(TaskInput::Pinned(pinned));
         }
-        PinnedArrayBuffer::pin_read_only(global, view.value)
-            .map(TaskInput::Pinned)
-            .ok_or_else(|| reject_error(global, codecs::Error::OutOfMemory))
+        let copied = view.byte_slice().to_vec();
+        Ok(TaskInput::Unpinned(Input::Copied(copied)))
     }
 
     /// `None` if the source is a JS buffer.
@@ -1342,7 +1342,7 @@ pub(crate) enum TaskInput {
     Unpinned(Input),
 }
 
-// SAFETY: `pin_for_task` copies or pins a JS buffer, which `sourceJS` roots, and borrows only what the `Image` owns.
+// SAFETY: `pin_for_task` copies, or pins and roots, a JS buffer, and borrows only what the `Image` owns.
 unsafe impl ThreadIsolatedArg for TaskInput {}
 
 pub(crate) enum Deliver {

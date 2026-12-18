@@ -3,7 +3,8 @@ use core::ptr::{self, NonNull};
 
 use bun_core::ExternalShared;
 
-use crate::strong::StrongClearedDuringShutdown;
+use crate::bindgen::JsLocal;
+use crate::strong::StrongUntilJscVmTeardown;
 use crate::{ComptimeStringMapExt as _, JSGlobalObject, JSType, JSValue, JsError, JsResult};
 
 /// `void (*)(void* bytes, void* deallocatorContext)` called on any thread
@@ -116,15 +117,15 @@ unsafe extern "C" {
     // `RefCounted<ArrayBuffer>` count mutation is interior to the opaque cell.
     safe fn JSC__ArrayBuffer__ref(self_: &JSCArrayBuffer);
     fn JSC__ArrayBuffer__deref(self_: *mut JSCArrayBuffer);
-    // safe: by-value `JSValue`; `None` for non-buffer values.
-    safe fn JSC__JSValue__pinAndRefArrayBuffer(
+    // safe: by-value `JSValue`; false for non-buffer values.
+    safe fn JSC__JSValue__pinArrayBuffer(
         v: JSValue,
         global: &JSGlobalObject,
         out_ptr: &mut *mut u8,
         out_byte_len: &mut usize,
         out_can_be_freed_while_pinned: &mut bool,
-    ) -> Option<ArrayBufferPinGuard>;
-    fn JSC__ArrayBuffer__unpinAndDeref(self_: NonNull<JSCArrayBuffer>);
+    ) -> bool;
+    fn JSC__JSValue__unpinArrayBuffer(v: JSValue);
     fn Bun__JSArray__collectBufferSpans(
         global: &JSGlobalObject,
         value: JSValue,
@@ -138,9 +139,9 @@ unsafe extern "C" {
             byte_len: usize,
             is_wasm_memory: bool,
             remaining_count: usize,
-            guard: Option<ArrayBufferPinGuard>,
         ) -> bool,
     ) -> i32;
+    fn Bun__unpinBufferSpans(cell: JSValue);
     // safe: by-value `JSValue`; false for non-buffer values.
     safe fn JSC__JSValue__isNonSharedWasmMemory(v: JSValue) -> bool;
     safe fn JSC__JSValue__canBeFreedWhilePinned(v: JSValue) -> bool;
@@ -427,12 +428,10 @@ impl ArrayBuffer {
 // PinnedArrayBuffer
 // ──────────────────────────────────────────────────────────────────────────
 
-/// A byte range of a pinned JS buffer, or a native copy of it. `pin_*` takes no GC root, `root_*` pins and roots.
+/// A byte range of a pinned and GC-rooted JS buffer, or a native copy of it. Empty if the buffer is detached.
 pub struct PinnedArrayBuffer<const WRITABLE: bool = false> {
     /// Constructed and dropped on the JS thread.
-    _guard: ArrayBufferPinGuard,
-    /// Delays finalizers registered on the view (`FinalizationRegistry`, Node-API) until this drops.
-    _root: Option<StrongClearedDuringShutdown>,
+    _pin: StrongArrayBufferPin,
     storage: Storage,
 }
 
@@ -454,43 +453,45 @@ struct NativeCopy {
     bytes: Vec<u8>,
     /// The `WebAssembly.Memory` and the offset in it where [`write_back`](PinnedArrayBuffer::write_back) copies `bytes`.
     /// `grow()` detaches the view but keeps the offset valid. `None` for a read-only snapshot.
-    write_back_to: Option<(StrongClearedDuringShutdown, usize)>,
+    write_back_to: Option<(StrongUntilJscVmTeardown, usize)>,
 }
 
 impl NativeCopy {
     /// Copies the first `len` bytes to `write_back_to`.
     fn write_back(&self, len: usize) {
-        let Some((memory, offset)) = &self.write_back_to else {
-            return;
-        };
-        let n = len.min(self.bytes.len());
-        ArrayBuffer::write_to_live(memory.get(), *offset, &self.bytes[..n]);
+        if let Some((memory, offset)) = &self.write_back_to
+            && let Some(memory) = memory.get()
+        {
+            let n = len.min(self.bytes.len());
+            ArrayBuffer::write_to_live(memory, *offset, &self.bytes[..n]);
+        }
     }
 }
 
+/// The constructors return `None` if `value` is not a buffer or allocation fails.
 impl PinnedArrayBuffer {
-    /// For a `value` that the stack or a wrapper's slot keeps alive. Copies bytes that can be freed while pinned.
-    /// `None` if `value` is not an ArrayBuffer/view or its buffer could not be
-    /// materialized or copied. A detached view yields an empty range.
-    pub fn pin_read_only(global: &JSGlobalObject, value: JSValue) -> Option<Self> {
+    /// [`pin_or_copy`](Self::pin_or_copy) for a borrow that ends with the call, whose copy no collection would free.
+    pub fn pin_or_copy_without_gc_accounting(
+        global: &JSGlobalObject,
+        value: JSValue,
+    ) -> Option<Self> {
         let (mut this, can_be_freed_while_pinned) = Self::new(global, value, 0, usize::MAX)?;
         (!can_be_freed_while_pinned || this.copy_bytes(|_| {})).then_some(this)
     }
 
-    /// [`pin_read_only`](Self::pin_read_only) plus a GC root, for a job. Reports a copy to the GC.
-    pub fn root_read_only(global: &JSGlobalObject, value: JSValue) -> Option<Self> {
-        Self::root_read_only_range(global, value, 0, usize::MAX)
+    /// Copies bytes that can be freed while pinned, and reports the copy to the GC.
+    pub fn pin_or_copy(global: &JSGlobalObject, value: JSValue) -> Option<Self> {
+        Self::pin_or_copy_range(global, value, 0, usize::MAX)
     }
 
-    /// [`root_read_only`](Self::root_read_only) for at most `len` bytes at `offset` in `value`.
-    pub fn root_read_only_range(
+    /// [`pin_or_copy`](Self::pin_or_copy) for at most `len` bytes at `offset` in `value`.
+    pub fn pin_or_copy_range(
         global: &JSGlobalObject,
         value: JSValue,
         offset: usize,
         len: usize,
     ) -> Option<Self> {
         let (mut this, can_be_freed_while_pinned) = Self::new(global, value, offset, len)?;
-        this._root = Some(StrongClearedDuringShutdown::create(value, global));
         (!can_be_freed_while_pinned || this.snapshot(global)).then_some(this)
     }
 
@@ -508,19 +509,20 @@ impl<const WRITABLE: bool> PinnedArrayBuffer<WRITABLE> {
         offset: usize,
         len: usize,
     ) -> Option<(Self, bool)> {
-        let (guard, mut view, can_be_freed_while_pinned) = ArrayBufferPinGuard::pin(global, value)?;
-        view.narrow(offset, len);
-        let bytes = NonNull::new(ptr::slice_from_raw_parts_mut(view.ptr, view.byte_len));
+        let (pin, bytes, can_be_freed_while_pinned) =
+            StrongArrayBufferPin::pin_and_get_bytes(global, value)?;
+        let offset = offset.min(bytes.len());
+        let start = bytes.cast::<u8>().wrapping_add(offset);
+        let range = ptr::slice_from_raw_parts_mut(start, len.min(bytes.len() - offset));
         let this = Self {
-            _guard: guard,
-            _root: None,
-            storage: bytes.map_or(Storage::EMPTY, Storage::BackingStore),
+            _pin: pin,
+            storage: NonNull::new(range).map_or(Storage::EMPTY, Storage::BackingStore),
         };
         Some((this, can_be_freed_while_pinned))
     }
 
-    /// Pins a range. `None` also if the bytes can be freed while pinned.
-    pub fn pin_without_copy(
+    /// `None` if `value` is not a buffer, allocation fails or the bytes can be freed while pinned.
+    pub fn pin_range_unless_freeable(
         global: &JSGlobalObject,
         value: JSValue,
         offset: usize,
@@ -530,17 +532,16 @@ impl<const WRITABLE: bool> PinnedArrayBuffer<WRITABLE> {
         (!can_be_freed_while_pinned).then_some(this)
     }
 
-    /// Pins and roots a range. If `WRITABLE`, call [`write_back`](PinnedArrayBufferMut::write_back) after the job.
+    /// Uses a native buffer only for WebAssembly memory. See [`PinnedArrayBufferMut::write_back`].
     ///
     /// SAFETY: only system calls access the bytes, because those of a resizable buffer are not copied.
-    pub unsafe fn root_for_syscall(
+    pub unsafe fn pin_range_for_syscalls_only(
         global: &JSGlobalObject,
         value: JSValue,
         offset: usize,
         len: usize,
     ) -> Option<Self> {
         let (mut this, can_be_freed_while_pinned) = Self::new(global, value, offset, len)?;
-        this._root = Some(StrongClearedDuringShutdown::create(value, global));
         if !can_be_freed_while_pinned
             || this.slice().is_empty()
             || !JSC__JSValue__isNonSharedWasmMemory(value)
@@ -556,7 +557,7 @@ impl<const WRITABLE: bool> PinnedArrayBuffer<WRITABLE> {
         this.storage = Storage::NativeCopy(Box::new(NativeCopy {
             bytes: vec![0u8; this.slice().len()],
             write_back_to: Some((
-                StrongClearedDuringShutdown::create(target, global),
+                StrongUntilJscVmTeardown::create(target, global),
                 view_offset + offset,
             )),
         }));
@@ -588,8 +589,8 @@ impl<const WRITABLE: bool> PinnedArrayBuffer<WRITABLE> {
     #[inline]
     pub fn slice(&self) -> &[u8] {
         match &self.storage {
-            // SAFETY: the range is empty, or the guard pins and owns a reference to its buffer. Bytes that can be freed
-            // while pinned are accessed only by constructors and by the system calls of `root_for_syscall`'s callers.
+            // SAFETY: the range is empty, or `_pin` keeps it in place until the final collection. Bytes that can be
+            // freed while pinned are accessed only by constructors or as `pin_range_for_syscalls_only` allows.
             Storage::BackingStore(bytes) => unsafe { bytes.as_ref() },
             Storage::NativeCopy(copy) => &copy.bytes,
         }
@@ -624,51 +625,62 @@ impl PinnedArrayBufferMut {
     }
 }
 
-/// Owns one pin of a `JSC::ArrayBuffer` and one reference to it. Constructed and dropped on the JS thread.
-#[repr(transparent)]
-struct ArrayBufferPinGuard(NonNull<JSCArrayBuffer>);
+/// The caller unpins. Returns the bytes of `value`, null if it is detached, and whether they can be freed while pinned.
+fn pin_without_guard(global: &JSGlobalObject, value: JSValue) -> Option<(*mut [u8], bool)> {
+    let (mut data, mut byte_len, mut can_be_freed_while_pinned) = (ptr::null_mut(), 0, false);
+    let is_pinned = JSC__JSValue__pinArrayBuffer(
+        value,
+        global,
+        &mut data,
+        &mut byte_len,
+        &mut can_be_freed_while_pinned,
+    );
+    let bytes = ptr::slice_from_raw_parts_mut(data, byte_len);
+    is_pinned.then_some((bytes, can_be_freed_while_pinned))
+}
 
-impl ArrayBufferPinGuard {
-    /// Also returns the byte range of `value` and whether it can be freed while pinned.
-    fn pin(global: &JSGlobalObject, value: JSValue) -> Option<(Self, ArrayBuffer, bool)> {
-        let (mut view, mut can_be_freed_while_pinned) = (ArrayBuffer::default(), false);
-        let guard = JSC__JSValue__pinAndRefArrayBuffer(
-            value,
-            global,
-            &mut view.ptr,
-            &mut view.byte_len,
-            &mut can_be_freed_while_pinned,
-        )?;
-        Some((guard, view, can_be_freed_while_pinned))
+/// Owns one pin of a JS ArrayBuffer/view that a host call holds.
+pub struct LocalArrayBufferPin<'a>(JsLocal<'a>);
+
+impl<'a> LocalArrayBufferPin<'a> {
+    /// Also returns the bytes, null if detached. `None` if `value` is not a buffer or allocation fails.
+    pub fn pin_and_get_bytes(
+        global: &JSGlobalObject,
+        value: JsLocal<'a>,
+    ) -> Option<(Self, *mut [u8])> {
+        pin_without_guard(global, value.to_js()).map(|(bytes, _)| (Self(value), bytes))
     }
 }
 
-impl Drop for ArrayBufferPinGuard {
+impl Drop for LocalArrayBufferPin<'_> {
     fn drop(&mut self) {
-        // SAFETY: only C++ makes a guard, one for each `pinAndRef`.
-        unsafe { JSC__ArrayBuffer__unpinAndDeref(self.0) };
+        // SAFETY: `pin_and_get_bytes` pinned the value, which is alive until the host call returns.
+        unsafe { JSC__JSValue__unpinArrayBuffer(self.0.to_js()) };
     }
 }
 
-/// A pinned and GC-rooted JS ArrayBuffer/view whose range is read at each use. For the JS thread only.
-pub struct ArrayBufferStrong {
-    _guard: ArrayBufferPinGuard,
-    value: StrongClearedDuringShutdown,
-}
+/// Owns one pin of a JS ArrayBuffer/view and its GC root. The range is read at each use. For the JS thread only.
+pub struct StrongArrayBufferPin(StrongUntilJscVmTeardown);
 
-impl ArrayBufferStrong {
+impl StrongArrayBufferPin {
+    /// Also returns what [`pin_without_guard`] returns. Creating the root can run a collection.
+    fn pin_and_get_bytes(
+        global: &JSGlobalObject,
+        value: JSValue,
+    ) -> Option<(Self, *mut [u8], bool)> {
+        let (bytes, can_be_freed_while_pinned) = pin_without_guard(global, value)?;
+        let this = Self(StrongUntilJscVmTeardown::create(value, global));
+        Some((this, bytes, can_be_freed_while_pinned))
+    }
+
     /// `None` if `value` is not an ArrayBuffer/view or its buffer could not be materialized.
-    pub fn pin_and_root(global: &JSGlobalObject, value: JSValue) -> Option<Self> {
-        let (guard, ..) = ArrayBufferPinGuard::pin(global, value)?;
-        Some(Self {
-            _guard: guard,
-            value: StrongClearedDuringShutdown::create(value, global),
-        })
+    pub fn pin(global: &JSGlobalObject, value: JSValue) -> Option<Self> {
+        Self::pin_and_get_bytes(global, value).map(|(this, ..)| this)
     }
 
     /// See [`ArrayBuffer::write_to_live`]. For a writer that runs after user JS.
     pub fn write_at(&mut self, offset: usize, bytes: &[u8]) -> Option<usize> {
-        ArrayBuffer::write_to_live(self.value.get(), offset, bytes)
+        ArrayBuffer::write_to_live(self.0.get()?, offset, bytes)
     }
 
     /// Re-reads the range. For a reader that runs after user JS.
@@ -676,16 +688,33 @@ impl ArrayBufferStrong {
     /// SAFETY: no JS runs while the result is borrowed (see [`ArrayBuffer::can_be_freed_while_pinned`]).
     pub unsafe fn current_slice(&self) -> &[u8] {
         let (mut ptr, mut byte_len) = (ptr::null_mut(), 0);
-        JSC__JSValue__arrayBufferExtent(self.value.get(), &mut ptr, &mut byte_len);
+        if let Some(value) = self.0.get() {
+            JSC__JSValue__arrayBufferExtent(value, &mut ptr, &mut byte_len);
+        }
         // SAFETY: JSC reports the view's own range, or null and 0, and only JS changes it.
         unsafe { bun_core::ffi::slice(ptr, byte_len) }
     }
 }
 
+impl Drop for StrongArrayBufferPin {
+    fn drop(&mut self) {
+        if let Some(value) = self.0.get() {
+            // SAFETY: `pin_and_get_bytes` pinned `value`, which the handle keeps alive.
+            unsafe { JSC__JSValue__unpinArrayBuffer(value) };
+        }
+    }
+}
+
 /// Owns the pins and the GC root of the views that [`collect_buffer_spans`] visited.
-pub struct BufferSpansGuard {
-    _guards: Vec<ArrayBufferPinGuard>,
-    _root: StrongClearedDuringShutdown,
+pub struct StrongArrayBufferPinList(StrongUntilJscVmTeardown);
+
+impl Drop for StrongArrayBufferPinList {
+    fn drop(&mut self) {
+        if let Some(cell) = self.0.get() {
+            // SAFETY: the cell that `Bun__JSArray__collectBufferSpans` returned, which the handle keeps alive.
+            unsafe { Bun__unpinBufferSpans(cell) };
+        }
+    }
 }
 
 /// Calls `append(view, bytes, is_wasm_memory, remaining_count)` per view; `false` means out of memory.
@@ -693,8 +722,8 @@ pub fn collect_buffer_spans<F: FnMut(JSValue, *mut [u8], bool, usize) -> bool>(
     global: &JSGlobalObject,
     value: JSValue,
     pin: bool,
-    append: F,
-) -> JsResult<Option<BufferSpansGuard>> {
+    mut append: F,
+) -> JsResult<Option<StrongArrayBufferPinList>> {
     unsafe extern "C" fn trampoline<F: FnMut(JSValue, *mut [u8], bool, usize) -> bool>(
         ctx: *mut c_void,
         element: JSValue,
@@ -702,26 +731,18 @@ pub fn collect_buffer_spans<F: FnMut(JSValue, *mut [u8], bool, usize) -> bool>(
         byte_len: usize,
         is_wasm_memory: bool,
         remaining_count: usize,
-        guard: Option<ArrayBufferPinGuard>,
     ) -> bool {
-        // SAFETY: `ctx` is the tuple below, which nothing else accesses during the call.
-        let (guards, append) = unsafe { &mut *ctx.cast::<(Vec<ArrayBufferPinGuard>, F)>() };
-        if let Some(guard) = guard {
-            if guards.try_reserve(remaining_count).is_err() {
-                return false;
-            }
-            guards.push(guard);
-        }
+        // SAFETY: `ctx` is `append`, which nothing else accesses during the call.
+        let append = unsafe { &mut *ctx.cast::<F>() };
         let bytes = ptr::slice_from_raw_parts_mut(data, byte_len);
         append(element, bytes, is_wasm_memory, remaining_count)
     }
 
-    let mut ctx = (Vec::<ArrayBufferPinGuard>::new(), append);
     let mut cell_to_root = JSValue::ZERO;
     crate::validation_scope!(scope, global);
     // SAFETY: C++ calls `trampoline` with `ctx`, one call at a time, and keeps neither.
     let status = unsafe {
-        let ctx = (&raw mut ctx).cast();
+        let ctx = (&raw mut append).cast();
         Bun__JSArray__collectBufferSpans(
             global,
             value,
@@ -732,19 +753,14 @@ pub fn collect_buffer_spans<F: FnMut(JSValue, *mut [u8], bool, usize) -> bool>(
         )
     };
     scope.assert_exception_presence_matches(status == -1);
-    if status == 0 {
-        return Ok((!cell_to_root.is_empty()).then(|| BufferSpansGuard {
-            _guards: ctx.0,
-            _root: StrongClearedDuringShutdown::create(cell_to_root, global),
-        }));
+    match status {
+        0 => Ok((!cell_to_root.is_empty()).then(|| {
+            StrongArrayBufferPinList(StrongUntilJscVmTeardown::create(cell_to_root, global))
+        })),
+        -1 => Err(JsError::Thrown),
+        2 => Err(global.throw_out_of_memory()),
+        _ => Err(global.throw_invalid_arguments(format_args!("Expected ArrayBufferView[]"))),
     }
-    // Unpin while the views are alive: nothing roots them, and creating the error can collect them.
-    drop(ctx);
-    Err(match status {
-        -1 => JsError::Thrown,
-        2 => global.throw_out_of_memory(),
-        _ => global.throw_invalid_arguments(format_args!("Expected ArrayBufferView[]")),
-    })
 }
 
 // ──────────────────────────────────────────────────────────────────────────

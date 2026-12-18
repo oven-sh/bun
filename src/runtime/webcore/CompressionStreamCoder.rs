@@ -528,7 +528,7 @@ impl AsyncInput {
     fn new(global: &JSGlobalObject, chunk: JSValue, fallback: &[u8]) -> Self {
         // Continuation steps pass no chunk.
         if chunk.is_cell()
-            && let Some(buffer) = PinnedArrayBuffer::root_read_only(global, chunk)
+            && let Some(buffer) = PinnedArrayBuffer::pin_or_copy(global, chunk)
         {
             return Self::Pinned(buffer);
         }

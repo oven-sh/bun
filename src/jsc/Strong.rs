@@ -4,11 +4,11 @@
 
 use core::cell::Cell;
 use core::ffi::c_void;
+use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
 
 use bun_ptr::CellExt as _;
 
-use crate::virtual_machine::VirtualMachine;
 use crate::{JSGlobalObject, JSValue};
 
 // Note: field renamed from `impl` (Rust keyword) to `handle`.
@@ -49,26 +49,27 @@ impl Drop for Strong {
     }
 }
 
-/// A [`Strong`] that also clears its value when dropped during shutdown, so the final collection can free it.
-pub(crate) struct StrongClearedDuringShutdown(Strong);
+/// As [`Strong`], but `Drop` also releases the slot during shutdown, so the final collection can free the value.
+pub(crate) struct StrongUntilJscVmTeardown(ManuallyDrop<Strong>);
 
-impl StrongClearedDuringShutdown {
+impl StrongUntilJscVmTeardown {
     pub(crate) fn create(value: JSValue, global: &JSGlobalObject) -> Self {
-        Self(Strong::create(value, global))
+        Self(ManuallyDrop::new(Strong::create(value, global)))
     }
 
-    pub(crate) fn get(&self) -> JSValue {
-        self.0.get()
+    /// `None` once the final collection can have freed the slot.
+    pub(crate) fn get(&self) -> Option<JSValue> {
+        let vm = crate::virtual_machine::VirtualMachine::get_or_null();
+        debug_assert!(vm.is_some(), "used off the JS thread");
+        (!vm?.event_loop.global_is_going()).then(|| self.0.get())
     }
 }
 
-impl Drop for StrongClearedDuringShutdown {
+impl Drop for StrongUntilJscVmTeardown {
     fn drop(&mut self) {
-        // Once `global_is_going()`, the final collection can have freed the slot.
-        if VirtualMachine::get_or_null()
-            .is_some_and(|vm| vm.is_shutting_down() && !vm.event_loop.global_is_going())
-        {
-            self.0.handle.clear();
+        if self.get().is_some() {
+            // SAFETY: the last use of the handle, whose slot has not been freed.
+            unsafe { Bun__StrongRef__delete(self.0.handle.0) };
         }
     }
 }
@@ -261,7 +262,7 @@ impl Impl {
         // `is_shutting_down` is set before either path reaches the final
         // collection, and the handle carries no allocation, so skipping the
         // slot release is the whole of teardown. The Rust VM TLS outlives ~VM.
-        match VirtualMachine::get_or_null() {
+        match crate::virtual_machine::VirtualMachine::get_or_null() {
             Some(vm) => {
                 if vm.is_shutting_down() {
                     return;

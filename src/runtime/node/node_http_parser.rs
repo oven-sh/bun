@@ -8,7 +8,7 @@ use bun_http1::message::{
 use bun_jsc::bindgen::{JsHeap, JsLocal, JsScope, JsWrapper, to_js};
 use bun_jsc::{
     ArrayBuffer, BuiltinName, ErrorCode, JSGlobalObject, JSString, JSType, JSValue, JsCell,
-    JsError, JsResult, PinnedArrayBuffer,
+    JsError, JsResult, LocalArrayBufferPin,
 };
 
 use crate::generated_bindgen::node_http_parser::js_HTTPParser as js;
@@ -333,7 +333,7 @@ struct Driver<'a> {
     generation: u64,
 }
 
-impl Driver<'_> {
+impl<'a> Driver<'a> {
     /// `input` says where the bytes are until JavaScript runs.
     fn read(&self, mut input: ArrayBuffer) -> JsResult<JSValue> {
         let mut pinned = None;
@@ -373,7 +373,7 @@ impl Driver<'_> {
         &self,
         event: Event,
         input: &mut ArrayBuffer,
-        pinned: &mut Option<PinnedArrayBuffer>,
+        pinned: &mut Option<LocalArrayBufferPin<'a>>,
     ) -> Result<Option<JSValue>, Interrupt> {
         let is_over = matches!(
             event,
@@ -405,18 +405,23 @@ impl Driver<'_> {
 
     /// Keeps the bytes of `input`, or a copy that replaces it, where they are whatever JavaScript does.
     #[inline(never)]
-    fn pin(&self, input: &mut ArrayBuffer, pinned: &mut Option<PinnedArrayBuffer>) -> JsResult<()> {
+    fn pin(
+        &self,
+        input: &mut ArrayBuffer,
+        pinned: &mut Option<LocalArrayBufferPin<'a>>,
+    ) -> JsResult<()> {
         let global = self.global;
         let value = if !input.is_detached() && (input.shared || input.can_be_freed_while_pinned()) {
             ArrayBuffer::create_buffer(global, input.slice())?
         } else {
             input.value
         };
-        *pinned = PinnedArrayBuffer::pin_read_only(global, value);
-        // The pin moves the bytes of a small view.
-        *input = (pinned.as_ref())
-            .and(value.as_array_buffer(global))
+        let local = JsLocal::new(JsHeap::from_global(global), value);
+        let (pin, bytes) = LocalArrayBufferPin::pin_and_get_bytes(global, local)
             .ok_or_else(|| global.throw_out_of_memory())?;
+        *pinned = Some(pin);
+        // The pin moves the bytes of a small view.
+        (input.ptr, input.byte_len) = (bytes.cast(), bytes.len());
         if input.is_detached() {
             return Err(global.throw_type_error(format_args!("Buffer is detached")));
         }

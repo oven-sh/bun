@@ -150,7 +150,7 @@ fn pin(global: &JSGlobalObject, input: &StringOrBuffer) -> JsResult<Option<Pinne
     let StringOrBuffer::Buffer(buffer) = input else {
         return Ok(None);
     };
-    let pinned = PinnedArrayBuffer::pin_read_only(global, buffer.value);
+    let pinned = PinnedArrayBuffer::pin_or_copy_without_gc_accounting(global, buffer.value);
     pinned.map(Some).ok_or_else(|| global.throw_out_of_memory())
 }
 

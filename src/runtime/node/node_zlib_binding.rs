@@ -532,33 +532,25 @@ struct PendingBuffers {
     out: PinnedArrayBufferMut,
 }
 
-// SAFETY: `pin` pins both views, or copies the input. The handle's `pendingInput` and `pendingOutput` root them.
+// SAFETY: both views are pinned and GC-rooted, or the input is copied or empty.
 unsafe impl ThreadIsolatedArg for PendingBuffers {}
 
 impl PendingBuffers {
     /// Materializing a FastTypedArray's backing store can fail on OOM.
-    fn pin(
+    fn new(
         global: &JSGlobalObject,
         in_buf: &ArrayBuffer,
         in_range: Range<usize>,
-        out_js: JSValue,
-        out_range: Range<usize>,
+        out: PinnedArrayBufferMut,
         input_copy: &mut InputCopy,
     ) -> JsResult<Self> {
-        let out = PinnedArrayBufferMut::pin_without_copy(
-            global,
-            out_js,
-            out_range.start,
-            out_range.len(),
-        )
-        .ok_or_else(|| global.throw_out_of_memory())?;
         if in_range.is_empty() {
             return Ok(Self {
                 input: PendingInput::Empty,
                 out,
             });
         }
-        let pinned = PinnedArrayBuffer::pin_without_copy(
+        let pinned = PinnedArrayBuffer::pin_range_unless_freeable(
             global,
             in_buf.value,
             in_range.start,
@@ -649,8 +641,6 @@ impl<T: CompressionStreamImpl> JobContext for PendingWrite<T> {
         } = write;
 
         drop(buffers);
-        T::pending_input_set_cached(this_value, global, JSValue::ZERO);
-        T::pending_output_set_cached(this_value, global, JSValue::ZERO);
 
         // The copy is only read again if some input is unconsumed, because JS then resends it.
         if let Ok([_, 0]) = result {
@@ -800,8 +790,6 @@ pub(crate) trait CompressionStreamImpl: JsPayload {
     fn write_callback_set_cached(this_value: JSValue, global: &JSGlobalObject, cb: JSValue);
     fn error_callback_get_cached(this_value: JSValue) -> Option<JSValue>;
     fn error_callback_set_cached(this_value: JSValue, global: &JSGlobalObject, cb: JSValue);
-    fn pending_input_set_cached(this_value: JSValue, global: &JSGlobalObject, value: JSValue);
-    fn pending_output_set_cached(this_value: JSValue, global: &JSGlobalObject, value: JSValue);
 
     // Members shared by the classes in `node_zlib_binding.bind.ts`, with their helpers.
     #[inline]
@@ -950,7 +938,12 @@ pub(crate) trait CompressionStreamImpl: JsPayload {
                 .throw());
         }
         // The pool thread writes to `out` after this call returns.
-        if out_buf.can_be_freed_while_pinned() {
+        let Some(out) =
+            PinnedArrayBufferMut::pin_range_unless_freeable(global_this, out_js, out_off, out_len)
+        else {
+            if !out_buf.can_be_freed_while_pinned() {
+                return Err(global_this.throw_out_of_memory());
+            }
             return Err(global_this
                 .err(
                     ErrorCode::INVALID_ARG_VALUE,
@@ -959,23 +952,19 @@ pub(crate) trait CompressionStreamImpl: JsPayload {
                     ),
                 )
                 .throw());
-        }
+        };
 
         let mut stream = self.borrow_idle_stream(global_this)?;
-        let buffers = PendingBuffers::pin(
+        let buffers = PendingBuffers::new(
             global_this,
             &in_buf,
             in_off..in_off + in_len,
-            out_js,
-            out_off..out_off + out_len,
+            out,
             &mut stream.input_copy,
         )?;
         stream
             .context
             .set_flush(i32::try_from(flush).expect("int cast"));
-
-        Self::pending_input_set_cached(this_value.to_js(), global_this, in_js);
-        Self::pending_output_set_cached(this_value.to_js(), global_this, out_js);
 
         let is_first = stream.begin();
         let mut is_short = stream.is_short(in_len, out_len);
@@ -1002,9 +991,7 @@ pub(crate) trait CompressionStreamImpl: JsPayload {
             output: None,
             result: stream.context.write_result(),
             stream: ScopeGuard::into_inner(stream),
-            // SAFETY: the job roots the handle, whose fields root both buffers until `then`
-            // has dropped this: no other write sets them while the job has the stream. A job
-            // is dropped on the JS thread, and `run` makes no reference to the bytes.
+            // SAFETY: built by `PendingBuffers::new`, and a job is dropped on the JS thread.
             buffers: unsafe { ThreadIsolated::new(buffers) },
         };
         let handle = StrongWrapper::new(this_value, global_this);
@@ -1341,22 +1328,6 @@ macro_rules! __impl_compression_stream {
                 cb: ::bun_jsc::JSValue,
             ) {
                 js::error_callback_set_cached(this_value, global, cb)
-            }
-            #[inline]
-            fn pending_input_set_cached(
-                this_value: ::bun_jsc::JSValue,
-                global: &::bun_jsc::JSGlobalObject,
-                value: ::bun_jsc::JSValue,
-            ) {
-                js::pending_input_set_cached(this_value, global, value)
-            }
-            #[inline]
-            fn pending_output_set_cached(
-                this_value: ::bun_jsc::JSValue,
-                global: &::bun_jsc::JSGlobalObject,
-                value: ::bun_jsc::JSValue,
-            ) {
-                js::pending_output_set_cached(this_value, global, value)
             }
         }
     };

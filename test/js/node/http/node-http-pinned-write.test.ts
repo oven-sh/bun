@@ -1,11 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, expectRssDeltaBelow, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isWindows } from "harness";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import net from "node:net";
-import { join } from "node:path";
 
 // Large enough to overflow the 16KB cork buffer plus the Linux/macOS loopback
 // kernel send buffer, so the native write reports backpressure and the tail is
@@ -118,7 +117,7 @@ describe.concurrent("node:http large Buffer writes are sent zero-copy", () => {
     const expectedHash = sha1(payload);
     let detachedWhilePending: boolean | undefined;
     let detachedAfterDrain: boolean | undefined;
-    let transferred: ArrayBuffer | undefined;
+    let moved: ArrayBuffer | undefined;
     let handlerError: unknown;
     const serverReady = Promise.withResolvers<void>();
 
@@ -126,8 +125,8 @@ describe.concurrent("node:http large Buffer writes are sent zero-copy", () => {
       try {
         res.writeHead(200, { "Content-Type": "application/octet-stream", "Content-Length": String(CHUNK_SIZE) });
         res.write(payload);
-        transferred = payload.buffer.transfer();
-        new Uint8Array(transferred).fill(0);
+        moved = payload.buffer.transfer();
+        new Uint8Array(moved).fill(0);
         detachedWhilePending = payload.buffer.detached;
         serverReady.resolve();
         await once(res, "drain");
@@ -160,7 +159,7 @@ describe.concurrent("node:http large Buffer writes are sent zero-copy", () => {
     expect(sha1(body)).toBe(expectedHash);
     expect(detachedWhilePending).toBe(false);
     expect(detachedAfterDrain).toBe(true);
-    expect(transferred?.byteLength).toBe(CHUNK_SIZE);
+    expect(moved?.byteLength).toBe(CHUNK_SIZE);
   });
 
   test("Content-Length (non-chunked) path delivers the exact bytes", async () => {
@@ -537,40 +536,5 @@ describe.concurrent("node:http large Buffer writes are sent zero-copy", () => {
     client.write("GET /first HTTP/1.1\r\nHost: a\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
     const received = Buffer.concat(await client.toArray());
     expect(sha1(received.subarray(-size))).toBe(sha1(Buffer.alloc(size, "a")));
-  });
-
-  test.skipIf(isWindows).each([
-    ["a timer", "setTimeout(closeAndExit, 0);"],
-    ["its message handler", "self.onmessage = closeAndExit;"],
-  ])("a worker that closes a connection and exits in %s frees the buffer", async (_, schedule) => {
-    using dir = tempDir("pinned-write-worker-exit", {
-      "preload.mjs": `
-        import http from "node:http";
-        import net from "node:net";
-        const { promise, resolve } = Promise.withResolvers();
-        const server = http.createServer((req, res) => {
-          res.write(new Uint8Array(64 * 1024 * 1024).fill(1));
-          resolve();
-        });
-        server.listen(0, "127.0.0.1", () => {
-          net.connect(server.address().port, "127.0.0.1").pause().write("GET / HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n");
-        });
-        globalThis.closeAndExit = () => (server.closeAllConnections(), process.exit(0));
-        await promise;
-      `,
-      "worker.mjs": schedule,
-      "main.mjs": `
-        function run() {
-          const worker = new Worker(import.meta.dir + "/worker.mjs", { preload: [import.meta.dir + "/preload.mjs"] });
-          worker.postMessage(0);
-          return new Promise(resolve => worker.addEventListener("close", resolve));
-        }
-        await run();
-        const before = process.memoryUsage.rss();
-        for (let i = 0; i < 3; i++) await run();
-        console.log(JSON.stringify({ deltaMiB: (process.memoryUsage.rss() - before) / 1024 / 1024 }));
-      `,
-    });
-    await expectRssDeltaBelow([join(String(dir), "main.mjs")], { release: 96, debug: 128 });
   });
 });

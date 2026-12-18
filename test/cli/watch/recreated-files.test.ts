@@ -5,9 +5,9 @@ import { dirname, join } from "node:path";
 
 const modes = ["--hot", "--watch", "bun build --watch"] as const;
 
-/** A program that prints `value is <n>` for `lib/value.mjs`, or a build of it. */
+/** A program that prints `value is <n>` for `lib/value.mjs`, or a build or a test of it. */
 async function start(
-  mode: (typeof modes)[number],
+  mode: (typeof modes)[number] | "bun test --watch",
   path = "lib/value.mjs",
   specifier = path.startsWith(".") ? path : `./${path}`,
 ) {
@@ -23,8 +23,20 @@ async function start(
   save(path, 1);
 
   const isBuild = mode === "bun build --watch";
+  const isTest = mode === "bun test --watch";
+  if (isTest) {
+    const test = `import { test } from "bun:test";\nimport { value } from "${specifier}";\ntest("value", () => console.log("value is " + value));\n`;
+    writeFileSync(at("main.test.mjs"), test);
+  }
   const child = Bun.spawn({
-    cmd: [bunExe(), ...(isBuild ? ["build", "--watch", "main.mjs"] : [mode, "main.mjs"])],
+    cmd: [
+      bunExe(),
+      ...(isBuild
+        ? ["build", "--watch", "main.mjs"]
+        : isTest
+          ? ["test", "--watch", "./main.test.mjs"]
+          : [mode, "main.mjs"]),
+    ],
     cwd,
     env: bunEnv,
     stdout: "pipe",
@@ -207,5 +219,28 @@ setTimeout(() => console.log("idle"), 200);
     await program.seeValue(2);
     program.save("lib/value.mjs", 3);
     await program.seeValue(3);
+  });
+});
+
+describe("bun test --watch", () => {
+  test("a file that a test imports", async () => {
+    await using program = await start("bun test --watch");
+    unlinkSync(program.at("lib/value.mjs"));
+    await program.seeMissing();
+    program.save("lib/value.mjs", 2);
+    await program.seeValue(2);
+  });
+
+  test("the test file that the command names", async () => {
+    await using program = await start("bun test --watch");
+    const test = readFileSync(program.at("main.test.mjs"), "utf8");
+    for (const value of [2, 3]) {
+      unlinkSync(program.at("main.test.mjs"));
+      // A run without the file would end the process.
+      await Bun.sleep(300);
+      program.save("lib/value.mjs", value);
+      writeFileSync(program.at("main.test.mjs"), test);
+      await program.seeValue(value);
+    }
   });
 });

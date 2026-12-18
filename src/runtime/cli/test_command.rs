@@ -3093,7 +3093,17 @@ impl TestCommand {
                 jsc::virtual_machine::HotReload::Watch => {
                     let trigger_file = (ctx.test_options.changed.as_ref())
                         .and_then(|_| ChangedFilesFilter::init_watch_trigger());
-                    jsc::hot_reloader::enable_hot_module_reloading(vm, None, trigger_file);
+                    // `bun test --watch ./a.test.ts` waits for that file when it was deleted. Any other search can find another file instead.
+                    let named_file = match (ctx.positionals.get(1..), &*test_files) {
+                        (Some([argument]), [file])
+                            if super::Arguments::reads_as_path_of_tests(argument)
+                                && bun_path::basename(argument) == bun_path::basename(file) =>
+                        {
+                            Some(file.as_bytes())
+                        }
+                        _ => None,
+                    };
+                    jsc::hot_reloader::enable_hot_module_reloading(vm, named_file, trigger_file);
                     run_compiled::watch_files_of_check(vm);
                 }
                 _ => {}

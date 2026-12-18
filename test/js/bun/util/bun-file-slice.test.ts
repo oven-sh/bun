@@ -86,6 +86,50 @@ describe("a slice of a Bun.file() that grows after it was made", () => {
   });
 });
 
+describe("a whole Bun.file() is read as it is now, whatever its size was before", () => {
+  const whole: Record<string, (file: Blob) => Promise<string>> = {
+    "text()": file => file.text(),
+    "stream()": file => Bun.readableStreamToText(file.stream()),
+    "Response": file => new Response(file).text(),
+    "Response.body": file => Bun.readableStreamToText(new Response(file).body!),
+    "bytes()": async file => Buffer.from(await file.bytes()).toString(),
+    "arrayBuffer()": async file => Buffer.from(await file.arrayBuffer()).toString(),
+    "json()": async file => JSON.stringify(await file.json()),
+    "Request": file => new Request("http://localhost", { method: "POST", body: file }).text(),
+    "FormData": async file => {
+      const form = new FormData();
+      form.set("file", file);
+      const sent = await new Response(form).formData();
+      return (sent.get("file") as File).text();
+    },
+    "fetch()": async file => {
+      using server = Bun.serve({ port: 0, fetch: async request => new Response(await request.text()) });
+      return (await fetch(server.url, { method: "POST", body: file })).text();
+    },
+  };
+
+  // fetch() has another way to send a file that is larger than 32 KB.
+  const long = JSON.stringify(Buffer.alloc(41_000, "1").toString());
+  const old = long.slice(0, 40_000);
+  it.each([
+    ["grew", long],
+    ["shrank", JSON.stringify("short")],
+  ])("a file that %s", async (change, now) => {
+    using dir = tempDir("bun-file-changed", {});
+    const path = join(String(dir), "source");
+    const actual: Record<string, string> = {};
+    for (const [name, read] of Object.entries(whole)) {
+      writeFileSync(path, old);
+      const file = Bun.file(path);
+      expect(file.size).toBe(old.length);
+      writeFileSync(path, now);
+      const text = await read(file).catch(error => String(error));
+      actual[name] = text === now ? change : text.slice(0, 40);
+    }
+    expect(actual).toEqual(Object.fromEntries(Object.keys(whole).map(name => [name, change])));
+  });
+});
+
 it.each([0, 3, -3, 20])("a slice from %d whose end is larger than any file", async start => {
   using dir = tempDir("bun-file-slice", { source: "0123456789" });
   const path = join(String(dir), "source");

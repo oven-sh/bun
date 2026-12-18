@@ -2531,11 +2531,12 @@ impl<'a> FormDataContext<'a> {
                             // `NodeFS` (it is stateless aside from a path scratch
                             // buffer; a per-VM cache would be purely a perf reuse).
                             let mut node_fs = crate::node::fs::NodeFS::default();
+                            let (offset, size) = part_of_file(blob);
                             let rf_args = crate::node::fs::args::ReadFile {
                                 encoding: crate::node::types::Encoding::Buffer,
                                 path: file.pathlike.clone(),
-                                offset: blob.offset.get(),
-                                max_size: Some(blob.size.get()),
+                                offset,
+                                max_size: Some(size),
                                 ..Default::default()
                             };
                             let res = node_fs.read_file(&rf_args, crate::node::fs::Flavor::Sync);
@@ -4367,11 +4368,22 @@ fn window_size(current: SizeType, available: SizeType) -> SizeType {
     }
 }
 
-/// Where the file of `blob` is read from, and how much of it: `MAX_SIZE` for all that there is.
-fn part_of_file(blob: &Blob) -> (SizeType, SizeType) {
+/// Where the file of `blob` is read from, and how much of it: `MAX_SIZE` for all that there is. The `size` of a whole file is not that: it
+/// is what the file had when somebody asked.
+pub(crate) fn part_of_file(blob: &Blob) -> (SizeType, SizeType) {
     match blob.is_file_slice.get() {
         true => (blob.offset.get(), blob.size.get()),
         false => (0, MAX_SIZE),
+    }
+}
+
+/// How much of `blob` is read if its file is a pipe by now, whose end may never come: no more than the file had when somebody asked.
+pub(crate) fn part_of_pipe(blob: &Blob) -> SizeType {
+    let was_regular =
+        (blob.store()).is_some_and(|store| bun_sys::is_regular_file(store.data.as_file().mode()));
+    match was_regular {
+        true => blob.size.get(),
+        false => part_of_file(blob).1,
     }
 }
 

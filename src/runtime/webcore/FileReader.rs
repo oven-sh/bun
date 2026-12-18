@@ -38,6 +38,8 @@ pub struct FileReader {
     pub(crate) start_offset: Option<usize>,
     /// Length of the slice window at `start_offset`; the reader is limited to it when it is started and ends the stream there. Read-only after init.
     pub(crate) max_size: Option<usize>,
+    /// `blob::part_of_pipe`: takes the place of `max_size` when the file is found to be a pipe. Read-only after init.
+    pub(crate) max_size_of_pipe: Option<usize>,
     /// `Blob::is_file_slice` of the blob that this reads.
     pub(crate) is_file_slice: bool,
     /// Bytes in front of `start_offset` that a native sink still has to skip: a pipe cannot seek.
@@ -68,6 +70,7 @@ impl Default for FileReader {
             pending_value: Strong::empty(),
             start_offset: None,
             max_size: None,
+            max_size_of_pipe: None,
             is_file_slice: false,
             bytes_to_skip: Cell::new(0),
             flow: Cell::new(Flow::NotStarted),
@@ -349,7 +352,10 @@ impl FileReader {
             if reads_at_offset {
                 self.bytes_to_skip.set(0);
             }
-            let limit = self.max_size;
+            let limit = match pollable {
+                true => self.max_size_of_pipe,
+                false => self.max_size,
+            };
             self.reader
                 .set_limit(limit.map(|limit| limit.saturating_add(self.bytes_to_skip.get())));
             let (event_loop, fd) = (self.event_loop_ctx(), file.into());

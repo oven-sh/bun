@@ -2075,6 +2075,14 @@ describe("bundler", () => {
     run: { file: "/out/main.js", stdout: "first\nsecond" },
   });
 
+  itBundled("splitting/DiscardedClassWithSymbolKey", {
+    files: { "/entry.js": `console.log(!class { [Symbol.iterator]() {} })` },
+    splitting: true,
+    minifySyntax: true,
+    outdir: "/out",
+    onAfterBundle: api => api.expectFile("/out/entry.js").toContain("console.log(!1)"),
+  });
+
   itBundled("splitting/LastCallIsKeptRestructured", {
     files: { "/entry.js": `function identity(x) { return x } identity("result")` },
     splitting: true,

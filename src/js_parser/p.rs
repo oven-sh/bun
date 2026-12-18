@@ -5771,7 +5771,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         | js_ast::ExprData::EDot(_)
                 );
                 if !key.is_primitive_literal()
-                    && (!self.is_symbol_instance(&key) || self.affects_chunk_order())
+                    && (!self.is_symbol_instance(&key)
+                        || (!is_reference && self.affects_chunk_order()))
                     && !(is_reference
                         && !self.classes_may_throw
                         && self.expr_can_be_removed_if_unused_without_dce_check(&key))

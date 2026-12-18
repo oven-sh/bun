@@ -509,7 +509,7 @@ describe.skipIf(isWindows)("a TLS socket closed behind a write that the peer doe
 
 // The client's request is in the server's receive buffer before the server writes and closes. The server does not get back
 // to its loop before the client has read all that there is, so a close that has to wait finds the request unread too.
-test.skipIf(isWindows).each([
+test.each([
   ["close", "TLSv1.2", 4],
   ["close", "TLSv1.3", 4],
   ["close", "no TLS", 4],
@@ -591,6 +591,26 @@ test.skipIf(isWindows).each([
     expect({ ...(await result.promise), read }).toEqual({ received: written, error: null, read: 0 });
   },
 );
+
+// As in Node.js. The client doesn't read, so neither the alert nor a FIN tells it anything.
+test("a client whose garbage fails the handshake hears of the close from a reset", async () => {
+  const failed = Promise.withResolvers<Error>();
+  const server = tls.createServer({ key: certs.key, cert: certs.cert });
+  server.on("tlsClientError", failed.resolve);
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  const garbage = Buffer.alloc(1024 * 1024, "*");
+  const client = net.connect((server.address() as AddressInfo).port, "127.0.0.1", () => client.write(garbage));
+  setImmediate(() => client.write(garbage));
+  try {
+    const { promise: error, resolve } = Promise.withResolvers<NodeJS.ErrnoException>();
+    client.once("error", resolve);
+    expect(["ECONNRESET", "ECONNABORTED", "EPIPE"]).toContain((await error).code!);
+    expect((await failed.promise).message).toContain("WRONG_VERSION_NUMBER");
+  } finally {
+    client.destroy();
+    server.close();
+  }
+});
 
 test.each([
   [["close"], "peer closes too"],

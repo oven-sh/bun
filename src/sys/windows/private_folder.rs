@@ -375,22 +375,44 @@ impl User {
 
     /// Whether only trusted accounts can rename or remove the folders that `folder` is in.
     fn alone_can_replace_parents_of(&self, folder: &Folder) -> bool {
+        if !self.alone_can_unmount(&folder.path, &folder.handle) {
+            return false;
+        }
         let mut parent = bun_paths::dirname(&folder.path[..]);
         while let Some(path) = parent {
             parent = bun_paths::dirname(path);
-            // The root of a drive can't be renamed.
-            let rights = match parent {
-                Some(_) => RIGHTS_TO_REPLACE,
-                None => RIGHTS_TO_REPLACE_ENTRIES,
-            };
             let sharing = SHARE_ALL_BUT_DELETION | win32::FILE_SHARE_DELETE;
-            let is_closed = Folder::open_for(win32::READ_CONTROL, sharing, path)
-                .is_some_and(|handle| self.alone_has(rights, handle.as_raw_handle()));
+            let is_closed =
+                Folder::open_for(win32::READ_CONTROL, sharing, path).is_some_and(|handle| {
+                    // The root of a drive or a volume can't be renamed.
+                    let rights = match parent.is_none() || is_root_of_volume(&handle) {
+                        true => RIGHTS_TO_REPLACE_ENTRIES,
+                        false => RIGHTS_TO_REPLACE,
+                    };
+                    self.alone_has(rights, handle.as_raw_handle())
+                        && self.alone_can_unmount(path, &handle)
+                });
             if !is_closed {
                 return false;
             }
         }
         true
+    }
+
+    /// If `path` is a folder that a volume is mounted at, whether only trusted accounts can change that folder. `handle` is open for
+    /// what `path` leads to.
+    fn alone_can_unmount(&self, path: &[u8], handle: &OwnedHandle) -> bool {
+        if bun_paths::dirname(path).is_none() || !is_root_of_volume(handle) {
+            return true;
+        }
+        let Ok(path) = crate::long_path(path, Tag::open) else {
+            return false;
+        };
+        let sharing = SHARE_ALL_BUT_DELETION | win32::FILE_SHARE_DELETE;
+        let flags = win32::FILE_FLAG_BACKUP_SEMANTICS | win32::FILE_OPEN_REPARSE_POINT;
+        let existing = win32::OPEN_EXISTING;
+        super::CreateFileW(&path, win32::READ_CONTROL, sharing, existing, flags)
+            .is_ok_and(|mount| self.alone_has(RIGHTS_TO_CHANGE, mount.as_raw_handle()))
     }
 }
 
@@ -411,6 +433,16 @@ fn is_plain_folder(handle: &OwnedHandle) -> bool {
     let kind = win32::FILE_ATTRIBUTE_DIRECTORY | win32::FILE_ATTRIBUTE_REPARSE_POINT;
     super::GetFileInformationByHandle(handle.as_raw_handle())
         .is_ok_and(|found| found.dwFileAttributes & kind == win32::FILE_ATTRIBUTE_DIRECTORY)
+}
+
+/// A volume can be mounted at a folder, and then it needs no letter.
+fn is_root_of_volume(handle: &OwnedHandle) -> bool {
+    let mut buf = bun_paths::w_path_buffer_pool::get();
+    let in_volume = win32::GetFinalPathNameByHandleFormat {
+        volume_name: win32::VolumeName::None,
+    };
+    super::GetFinalPathNameByHandle(handle.as_raw_handle(), in_volume, &mut buf[..])
+        .is_ok_and(|path| *path == [u16::from(b'\\')])
 }
 
 /// Without links. An AppContainer isn't told it for other drives than that of Windows.

@@ -4794,7 +4794,8 @@ fn write_next_to_libraries(addon_path: &[u8]) -> Option<Vec<u8>> {
     let uid = extract_owner_uid();
     let name = format!(".bun-{uid}-{hash:x}");
     let tmpdir = Fs::RealFS::tmpdir_path();
-    let persistent_folder = bun_paths::Path::from_parts(&[tmpdir, name.as_bytes()]).to_vec();
+    let persistent_folder =
+        bun_paths::Path::resolve(&[bun_core::top_level_dir(), tmpdir, name.as_bytes()]).to_vec();
     let per_process_folder = [
         &persistent_folder[..],
         format!("-{:x}", number_of_process()).as_bytes(),

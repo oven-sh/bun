@@ -141,7 +141,10 @@ export function runOnEndCallbacks(
       const result = callback(buildResult);
 
       if (result && $isPromise(result)) {
-        $arrayPush(promises, (async () => addMessages(await result))());
+        $arrayPush(
+          promises,
+          Promise.all([result]).then(all => addMessages(all[0])),
+        );
       } else {
         addMessages(result);
       }
@@ -318,7 +321,7 @@ export function runSetupFunction(
     } else if ($peekPromiseStatus(ret) === 1) {
       addStartMessages($peekPromiseSettledValue(ret));
     } else {
-      const pending = (async () => addStartMessages(await ret))();
+      const pending = Promise.all([ret]).then(all => addStartMessages(all[0]));
       // Stash the deferred promise; the aggregate handler is attached later
       // (in loadAndResolvePluginsForServe via Promise.all). Mark it as
       // handled now so a rejection that lands while it's only sitting in

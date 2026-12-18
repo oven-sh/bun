@@ -853,12 +853,12 @@ pub fn from_vlq(vlq: &[u8]) -> Result<Box<[u8]>, FromVlqError> {
     let mut original_column: i32 = 0;
 
     let mut remain = vlq;
-    while !remain.is_empty() {
-        if remain[0] == b';' {
+    while let [first, ..] = *remain {
+        if first == b';' {
             generated_column = 0;
-            while !remain.is_empty() && remain[0] == b';' {
+            while let [b';', rest @ ..] = remain {
                 builder.append_line_separator();
-                remain = &remain[1..];
+                remain = rest;
             }
             if remain.is_empty() {
                 break;
@@ -902,7 +902,7 @@ pub fn from_vlq(vlq: &[u8]) -> Result<Box<[u8]>, FromVlqError> {
         original_column = accumulate(original_column, oc.value)?;
         remain = &remain[oc.start as usize..];
 
-        if !remain.is_empty() && remain[0] != b',' && remain[0] != b';' {
+        if !matches!(remain, [] | [b',' | b';', ..]) {
             let ni = vlq_decode(remain, 0);
             if ni.start == 0 {
                 return Err(FromVlqError::InvalidSourceMap);

@@ -99,6 +99,8 @@ pub struct AotBuild {
     pub starts_workers_from_unseen_code: bool,
     pub entry_points: Vec<AotEntryPoint>,
     pub root_directory: Vec<u8>,
+    /// The paths of `modules` start here.
+    pub working_directory: Vec<u8>,
     /// The names of packages that lead to entry points. The positions are those in `entry_points`.
     pub package_names: Vec<PackageName>,
     /// "paths" and "baseUrl" of the tsconfig.json files of the program.
@@ -312,6 +314,7 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
             build.loaders_given_to_build.extend(prefixed_forms);
             build.path_aliases = path_aliases;
             build.root_directory = options.paths.root_directory;
+            build.working_directory = options.load.project_root;
             Ok(build)
         }
         Err(BuildFailed {

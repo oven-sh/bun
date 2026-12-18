@@ -1,7 +1,8 @@
 // `--metafile` and `--metafile-md` with `--aot`: the file has the format that `bun build --metafile` writes, and its inputs are
 // those of the same build without `--aot`. What differs is written down here, each with its reason.
+import { Database } from "bun:sqlite";
 import { expect } from "bun:test";
-import { readFileSync, realpathSync, symlinkSync } from "fs";
+import { copyFileSync, readFileSync, realpathSync, symlinkSync } from "fs";
 import { bunEnv, bunExe, isWindows, tempDirWithBunTypes as tempDir } from "harness";
 import { join } from "path";
 import { built, slot, spawned } from "../harness/commands";
@@ -160,6 +161,171 @@ describe.concurrent("--metafile with --aot", () => {
         const markdown = readFileSync(join(folder, "notes", "aot.md"), "utf8");
         expect(markdown).toContain("# Bundle Analysis Report");
         expect(markdown).toContain(behindTheBarrel);
+      }),
+    buildLimit,
+  );
+
+  test(
+    "lists every file that is in the executable or decided what is",
+    () =>
+      slot(async () => {
+        const unused = "function unused() { return import('./unused.mjs'); }\nconsole.log(1);\n";
+        const reader = `import { readFileSync } from "node:fs";
+const text = path => readFileSync(import.meta.require.resolve(path), "utf8");
+`;
+        const kit = `{ "name": "kit", "version": "1.0.0", "main": "./index.js" }\n`;
+        const addon = Buffer.from("not an addon");
+        interface Case {
+          files: (folder: string) => Record<string, string | Buffer>;
+          listed: string[];
+          notListed?: string[];
+          flags?: string[];
+          /** On Windows the build evaluates no text out of a file that is named by its whole path. */
+          readsWholePaths?: boolean;
+        }
+        const cases: Record<string, Case> = {
+          "a text that a module which is left out chooses an addon by": {
+            files: folder => ({
+              "main.mjs": unused,
+              "unused.mjs": `${reader}const r = import.meta.require;
+eval("(() => r('./" + text("${folder}/dir/name.txt")[0] + ".node'))");
+`,
+              "dir/name.txt": "x",
+              "x.node": addon,
+              "r.node": addon,
+            }),
+            listed: ["unused.mjs", "dir/name.txt", "x.node"],
+            notListed: ["r.node"],
+            readsWholePaths: true,
+          },
+          "a text that a worker evaluates": {
+            files: folder => ({
+              "main.mjs": `new Worker(new URL("./worker.mjs", import.meta.url)).terminate();\n`,
+              "worker.mjs": `${reader}console.log(new Function(text("${folder}/dir/code.txt"))());\n`,
+              "dir/code.txt": "return 1;\n",
+            }),
+            listed: ["worker.mjs", "dir/code.txt"],
+            readsWholePaths: true,
+          },
+          "a file that a module which is left out imports as a file": {
+            files: () => ({
+              "main.mjs": `import { known } from "./k.mjs";\nif (!known) import("./unused.mjs");\n`,
+              "k.mjs": "export const known = true;\n",
+              "unused.mjs": `import file from "./dir/data.txt" with { type: "file" };\nconsole.log(file);\n`,
+              "dir/data.txt": "data\n",
+            }),
+            listed: ["k.mjs", "unused.mjs", "dir/data.txt"],
+          },
+          "a module that is left out behind another one": {
+            files: () => ({
+              "main.mjs": unused,
+              "unused.mjs": `import "./inner.mjs";\nimport "./nothing.mjs";\nconsole.log(2);\n`,
+              "inner.mjs": `import file from "./data.txt" with { type: "file" };\nconsole.log(file);\n`,
+              "nothing.mjs": "console.log(3);\n",
+              "data.txt": "data\n",
+            }),
+            listed: ["unused.mjs", "inner.mjs", "data.txt"],
+            notListed: ["nothing.mjs"],
+          },
+          "the addon of a module that is left out": {
+            files: () => ({ "main.mjs": unused, "unused.mjs": `import.meta.require("./x.node");\n`, "x.node": addon }),
+            listed: ["unused.mjs", "x.node"],
+          },
+          "the page of a module that is left out": {
+            files: () => ({
+              "main.mjs": unused,
+              "unused.mjs": `import page from "./page.html";\nconsole.log(page);\n`,
+              "page.html": `<script type="module" src="./app.js"></script>\n`,
+              "app.js": "console.log(1);\n",
+            }),
+            listed: ["unused.mjs", "page.html", "app.js"],
+          },
+          "--asset": {
+            files: () => ({ "main.mjs": "console.log(1);\n", "assets/a.txt": "a\n", "assets/in/b.txt": "b\n" }),
+            flags: ["--asset", "./assets"],
+            listed: ["assets/a.txt", "assets/in/b.txt"],
+          },
+          "a file that a package reads": {
+            files: () => ({
+              "main.mjs": `import { data } from "kit";\nconsole.log(data);\n`,
+              "node_modules/kit/package.json": kit,
+              "node_modules/kit/index.js": `const { readFileSync } = require("fs");
+exports.data = readFileSync(require("path").join(__dirname, "data.txt"), "utf8");
+`,
+              "node_modules/kit/data.txt": "data\n",
+            }),
+            listed: ["node_modules/kit/index.js", "node_modules/kit/data.txt"],
+          },
+          "values that only decide a branch": {
+            files: () => ({
+              "main.mjs": `import { isOn } from "./flag.mjs";
+import settings from "./settings.json";
+if (isOn) console.log("on");
+if (settings.level === "high") console.log("high");
+`,
+              "flag.mjs": `import { name } from "./name.mjs";\nexport const isOn = name === "a";\n`,
+              "name.mjs": `export const name = "b";\n`,
+              "settings.json": `{ "level": "low" }\n`,
+            }),
+            listed: ["flag.mjs", "name.mjs", "settings.json"],
+          },
+          "a module that is left out and loads nothing": {
+            files: () => ({ "main.mjs": unused, "unused.mjs": "console.log(2);\n" }),
+            listed: [],
+            notListed: ["unused.mjs"],
+          },
+        };
+        const found: Record<string, unknown> = {};
+        const expected: Record<string, unknown> = {};
+        for (const [name, { files, listed, notListed = [], flags = [], readsWholePaths }] of Object.entries(cases)) {
+          if (isWindows && readsWholePaths) continue;
+          using dir = tempDir("aot-metafile-every-file", {});
+          const folder = realpathSync(String(dir));
+          const written = files(folder.replaceAll("\\", "/"));
+          for (const [path, contents] of Object.entries(written)) await Bun.write(join(folder, path), contents);
+          const build = ["build", "--compile", "--aot", "--metafile=meta.json", ...flags, "main.mjs", "--outfile", "app"];
+          built(await bun(folder, ...build));
+          const { inputs, outputs } = read(join(folder, "meta.json"));
+          const [output] = Object.values(outputs);
+          const all = ["main.mjs", ...listed];
+          expected[name] = { missing: [], notInOutput: [], tooMany: [], bytes: listed.map(path => written[path].length) };
+          found[name] = {
+            missing: all.filter(path => !(path in inputs)),
+            notInOutput: all.filter(path => !(path in output.inputs)),
+            tooMany: notListed.filter(path => path in inputs),
+            bytes: listed.map(path => inputs[path]?.bytes),
+          };
+        }
+        expect(found).toEqual(expected);
+      }),
+    buildLimit,
+  );
+
+  test(
+    "lists the log of an embedded SQLite database, whose contents the build adds to it",
+    () =>
+      slot(async () => {
+        using dir = tempDir("aot-metafile-database-log", {
+          "main.mjs": `import db from "./data.db" with { type: "sqlite", embed: "true" };
+console.log(db.query("select value from kept").get().value);
+`,
+        });
+        const folder = String(dir);
+        {
+          using database = new Database(join(folder, "open.db"));
+          database.run("pragma journal_mode = wal");
+          database.run("create table kept (value)");
+          database.run("insert into kept values ('in the log')");
+          for (const end of ["", "-wal"]) copyFileSync(join(folder, "open.db" + end), join(folder, "data.db" + end));
+        }
+        built(await bun(folder, "build", "--compile", "--aot", "--metafile=meta.json", "main.mjs", "--outfile", "app"));
+        const inputs = Object.keys(read(join(folder, "meta.json")).inputs).sort();
+        const ran = await spawned([executable(folder, "app")], folder, env);
+        expect({ inputs, stdout: ran.stdout, exitCode: ran.exitCode }).toEqual({
+          inputs: ["data.db", "data.db-wal", "main.mjs"],
+          stdout: "in the log\n",
+          exitCode: 0,
+        });
       }),
     buildLimit,
   );

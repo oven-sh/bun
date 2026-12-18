@@ -125,6 +125,7 @@ pub(crate) fn finish_build(
         starts_workers_from_unseen_code,
         entry_points,
         root_directory: Vec::new(),
+        working_directory: Vec::new(),
         root_folders_spelled,
         levels_above_root,
         holds_source_paths,

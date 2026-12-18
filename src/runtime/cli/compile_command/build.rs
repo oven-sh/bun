@@ -229,6 +229,9 @@ fn write_product(
         &build.files_for_file_system,
         &mut build.output_files,
     )?;
+    if let Some(modules) = &mut build.modules {
+        modules.add_files(list_sources(&build.output_files, &build.working_directory));
+    }
     let mut entry_points = pair_entry_points(
         &build.entry_points,
         build.engine.entry_module_ids(),
@@ -621,6 +624,28 @@ fn build_program(
     })
 }
 
+/// The files whose bytes the executable holds, by their paths from the working directory, with their sizes.
+fn list_sources(output_files: &[OutputFile], working_directory: &[u8]) -> Vec<(Vec<u8>, u64)> {
+    let mut sources = Vec::new();
+    let mut add = |path: &[u8]| {
+        if let Ok(stat) = bun_sys::stat(&ZBox::from_bytes(path)) {
+            let name = Path::relative(working_directory, path).into_portable();
+            sources.push((name.to_vec(), stat.st_size as u64));
+        }
+    };
+    let assets = output_files.iter();
+    let assets = assets.filter(|it| it.output_kind == options::OutputKind::Asset);
+    for file in assets.filter(|it| !it.src_path.is_empty()) {
+        let path = Path::resolve(&[working_directory, &file.src_path]).to_vec();
+        add(&path);
+        if file.value.as_slice().starts_with(b"SQLite format 3\0") {
+            // `read_database_with_log`
+            add(&[&path[..], b"-wal"].concat());
+        }
+    }
+    sources
+}
+
 /// Returns `CompiledProgram::assets_named_at_root` and `CompiledProgram::files_for_file_system_alone`.
 fn add_assets(
     request: &CompileRequest<'_, '_>,
@@ -889,7 +914,8 @@ fn add_data_files_under_root(
         if collect_compile_assets(core::slice::from_ref(data_file), b"", &mut files).is_err() {
             continue;
         }
-        if let Some(file) = files.pop().filter(is_read_as_by_bun_run) {
+        if let Some(mut file) = files.pop().filter(is_read_as_by_bun_run) {
+            file.src_path = data_file.to_vec().into();
             data.insert(spelled, file);
         }
     }
@@ -1111,6 +1137,8 @@ fn add_assets_under_root(
             if let Some(contents) = read_database_with_log(&path_on_disk, contents) {
                 file = asset_output_file(file.dest_path.into_vec(), contents);
             }
+            let source = Path::resolve(&[working_directory.as_bytes(), &path_on_disk]);
+            file.src_path = source.to_vec().into();
             if let Some(from_root) = &from_root {
                 let path_in_asset = file
                     .dest_path

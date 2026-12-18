@@ -3,6 +3,8 @@ use crate::engine::EngineResult;
 use crate::ir::generated::ModuleRequestKind;
 use crate::ir::{Id, LayoutId, Program};
 use crate::link::ProgramModule;
+use crate::load::file_size;
+use crate::load::host::FilesReadByModules;
 use crate::load::module_paths::compute_display_path;
 use crate::load::sources::parsed_source;
 use crate::load::{EntryPointKind, ProgramFile, ProjectId, SourceKind, Sources, is_host_path};
@@ -13,14 +15,13 @@ use bun_core::strings;
 use bun_resolve_builtins::{Alias, Cfg, Provider};
 use bun_sema::atom::{Atom, Interner};
 use bun_sema::import_sites::{ImportSite, ImportSiteKind, ImportSpecifier};
-use bun_sema::program::{FileId, Files};
+use bun_sema::program::{CodeAnswer, ComputedTargets, FileId, Files};
 use bun_sema::util::{FxHashSet, SharedSort};
 use std::borrow::Cow;
 
 pub(super) struct ListedModules {
     list: ModuleList,
     input_of_module: Vec<Option<u32>>,
-    sources_of_texts: Vec<Vec<u8>>,
 }
 
 struct Collector<'a, 's> {
@@ -37,6 +38,7 @@ pub(super) fn collect_module_list(
     bound: &BoundBuild,
     program: &Program,
     modules: &[ProgramModule],
+    project_root: &[u8],
     runs_tests: bool,
 ) -> ListedModules {
     let application = loaded.project(ProjectId::Application);
@@ -69,6 +71,12 @@ pub(super) fn collect_module_list(
         .map(|module| input_of_file[listed_file(module)?.idx()])
         .collect();
 
+    let files_read = (loaded.files_read_by_modules)();
+    for file in find_files_that_chose_others(files, sources, &files_read, &listed_files) {
+        input_of_file[file.idx()] = Some(listed_files.len() as u32);
+        listed_files.push(file);
+    }
+
     let collector = Collector {
         files,
         sources,
@@ -93,20 +101,76 @@ pub(super) fn collect_module_list(
         imports: Vec::new(),
         code_byte_count: 0,
     }));
-    let list = ModuleList {
+    let mut list = ModuleList {
         inputs,
         entry_point: main.and_then(|file| collector.input_of_file[file.idx()]),
         exports: main.map_or_else(Vec::new, |file| collector.export_names(file)),
         inlined_strings: Vec::new(),
     };
-    let sources_of_texts = listed_files
-        .iter()
-        .filter_map(|&file| parsed_source(files, file))
-        .flat_map(|source| source.sources_of_texts.iter().cloned());
+    let files_read = files_read.into_values().flatten().map(|path| {
+        // It may be gone by now.
+        let size = file_size(&path).unwrap_or(0);
+        (compute_display_path(project_root, &path).into_vec(), size)
+    });
+    list.add_files(files_read.collect());
     ListedModules {
         list,
         input_of_module,
-        sources_of_texts: sources_of_texts.collect(),
+    }
+}
+
+/// The modules that are left out, but had a say in what the executable holds: the build has read a file to evaluate their code, or they
+/// alone load a file that is embedded or listed. So has a module that loads one of them.
+fn find_files_that_chose_others(
+    files: &Files<'_>,
+    sources: &Sources,
+    files_read: &FilesReadByModules,
+    listed: &[FileId],
+) -> Vec<FileId> {
+    let loaded_by = |file: FileId| {
+        let answers = files.compiled(file).map_or(&[][..], |it| it.code_answers);
+        answers.iter().flat_map(|answer| match answer {
+            CodeAnswer::File(loaded) => core::slice::from_ref(loaded),
+            CodeAnswer::Computed(ComputedTargets::Modules { files: loaded, .. }) => *loaded,
+            _ => &[],
+        })
+    };
+    let mut chosen: FxHashSet<FileId> = listed.iter().copied().collect();
+    let left_out = files.compiled_files().iter().copied();
+    let mut left_out: Vec<FileId> = left_out
+        .filter(|file| sources.kind(*file) == SourceKind::Program && !chosen.contains(file))
+        .collect();
+    let loaded_by_program: FxHashSet<FileId> = listed
+        .iter()
+        .flat_map(|&file| loaded_by(file))
+        .copied()
+        .collect();
+    let is_embedded = |file: FileId| {
+        matches!(
+            sources.loader(file),
+            Loader::File | Loader::Html | Loader::Napi | Loader::SqliteEmbedded | Loader::Wasm
+        )
+    };
+    chosen.retain(|&file| {
+        sources.kind(file) == SourceKind::Data && !loaded_by_program.contains(&file)
+    });
+    let mut found = Vec::new();
+    loop {
+        let chooses = |file: FileId| {
+            files_read.contains_key(files.module(file).file_name())
+                || loaded_by(file).any(|loaded| {
+                    chosen.contains(loaded)
+                        || is_embedded(*loaded) && !loaded_by_program.contains(loaded)
+                })
+        };
+        let (added, rest): (Vec<FileId>, Vec<FileId>) =
+            left_out.into_iter().partition(|&file| chooses(file));
+        if added.is_empty() {
+            return found;
+        }
+        chosen.extend(&added);
+        found.extend(added);
+        left_out = rest;
     }
 }
 
@@ -187,29 +251,6 @@ fn find_files_of_expected_names(
 }
 
 impl ListedModules {
-    pub(super) fn add_embedded_files(&mut self, mut paths: Vec<Vec<u8>>, project_root: &[u8]) {
-        paths.append(&mut self.sources_of_texts);
-        paths.shared_sort();
-        paths.dedup();
-        let inputs = &mut self.list.inputs;
-        let listed: FxHashSet<Vec<u8>> = inputs.iter().map(|it| it.path.clone()).collect();
-        for path in &paths {
-            let name = compute_display_path(project_root, path).into_vec();
-            if listed.contains(&name) {
-                continue;
-            }
-            let stat = bun_sys::stat(&bun_core::ZBox::from_bytes(path));
-            let byte_count = stat.map_or(0, |stat| stat.st_size as u64);
-            inputs.push(ModuleInput {
-                path: name,
-                byte_count,
-                format: None,
-                imports: Vec::new(),
-                code_byte_count: 0,
-            });
-        }
-    }
-
     pub(super) fn finish(mut self, engine: Option<&EngineResult>) -> ModuleList {
         let Some(engine) = engine else {
             return self.list;
@@ -446,7 +487,6 @@ mod tests {
                 inlined_strings: Vec::new(),
             },
             input_of_module: vec![Some(0), Some(1), Some(1), None],
-            sources_of_texts: Vec::new(),
         }
     }
 

@@ -1,6 +1,5 @@
 use rustc_hash::FxBuildHasher;
 use std::borrow::Cow;
-use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::hash::BuildHasher;
 use std::num::NonZeroUsize;
@@ -206,6 +205,8 @@ impl FileTakenByType {
     }
 }
 
+pub(crate) type FilesReadByModules = FxHashMap<Vec<u8>, BTreeSet<Vec<u8>>>;
+
 pub(crate) struct LoadHost<'a> {
     disk: &'a Disk,
     input: LoadHostInput<'a>,
@@ -218,8 +219,8 @@ pub(crate) struct LoadHost<'a> {
     files_left_out_by_patterns: Guarded<FxHashSet<FileLeftOutByPattern>>,
     files_taken_by_types: Guarded<FxHashSet<FileTakenByType>>,
     sizes_of_embedded_texts: Guarded<FxHashMap<Vec<u8>, usize>>,
-    /// For a metafile: `ParsedSource::sources_of_texts` of each module. One that is parsed again doesn't read all of them again.
-    sources_of_texts: Guarded<FxHashMap<Vec<u8>, Vec<Vec<u8>>>>,
+    /// For a metafile: the files that the build has read to evaluate code of a module, by the path of the module.
+    files_read_by_modules: Guarded<FilesReadByModules>,
     guesses_left_out: Guarded<Option<Option<Vec<u8>>>>,
     resolves_whose_folders_bring_nothing: Guarded<FxHashSet<ResolveWhoseFoldersBringNothing>>,
     found_entry_point_paths: Guarded<Vec<Vec<u8>>>,
@@ -500,7 +501,7 @@ impl<'a> LoadHost<'a> {
             files_left_out_by_patterns: Guarded::new(FxHashSet::default()),
             files_taken_by_types: Guarded::new(FxHashSet::default()),
             sizes_of_embedded_texts: Guarded::new(FxHashMap::default()),
-            sources_of_texts: Guarded::new(FxHashMap::default()),
+            files_read_by_modules: Guarded::new(FilesReadByModules::default()),
             guesses_left_out: Guarded::new(None),
             resolves_whose_folders_bring_nothing: Guarded::new(FxHashSet::default()),
             found_entry_point_paths: Guarded::new(Vec::new()),
@@ -558,6 +559,10 @@ impl<'a> LoadHost<'a> {
         let mut files: Vec<FileLeftOutByPattern> = files.iter().cloned().collect();
         files.shared_sort_unstable();
         files
+    }
+
+    pub(crate) fn files_read_by_modules(&self) -> FilesReadByModules {
+        self.files_read_by_modules.lock().clone()
     }
 
     pub(crate) fn files_taken_by_types(&self) -> Vec<FileTakenByType> {
@@ -1226,19 +1231,17 @@ impl LoadHost<'_> {
         arena: &'s Arena,
         atoms: &Interner<'s>,
         (path, hir): (&[u8], &mut File<'s>),
-        source: &mut ParsedSource,
+        source: &ParsedSource,
         is_module: bool,
     ) -> TreeChange {
         let options = &self.input.options.aot;
-        let sources_of_texts = RefCell::new(Vec::new());
         let note_file_read = |file: &[u8]| {
-            let file = self.disk.realpath(file);
-            sources_of_texts
-                .borrow_mut()
-                .push(to_native(&file).to_vec());
+            let file = to_native(&self.disk.realpath(file)).to_vec();
+            let mut of_modules = self.files_read_by_modules.lock();
+            of_modules.entry(path.to_vec()).or_default().insert(file);
         };
         // A coverage report has no lines for what a string holds.
-        let change = match source.kind == SourceKind::Program
+        match source.kind == SourceKind::Program
             && options.code_generation_from_strings == CodeGenerationFromStrings::Allowed
             && !options.counts_executions
         {
@@ -1258,18 +1261,7 @@ impl LoadHost<'_> {
                 known_evaluations::write_known_evaluations(arena, atoms, hir, is_module, &beside)
             }
             false => TreeChange::Unchanged,
-        };
-        if self.input.options.lists_modules {
-            let read = sources_of_texts.into_inner();
-            let mut of_modules = self.sources_of_texts.lock();
-            if !read.is_empty() {
-                of_modules.entry(path.to_vec()).or_default().extend(read);
-            }
-            if let Some(of_module) = of_modules.get(path) {
-                source.sources_of_texts.clone_from(of_module);
-            }
         }
-        change
     }
 
     /// A coverage report counts the lines of a factory.

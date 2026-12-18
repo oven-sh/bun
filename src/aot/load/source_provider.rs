@@ -274,10 +274,6 @@ pub trait SourceProvider: Sync {
         false
     }
 
-    fn list_files_embedded_implicitly(&self) -> Vec<Vec<u8>> {
-        Vec::new()
-    }
-
     /// The folder of the installed package that `module_path` is a file of.
     fn find_package_folder(&self, _module_path: &[u8]) -> Option<Vec<u8>> {
         None

@@ -1007,15 +1007,6 @@ impl SourceProvider for BundlerServices {
         files.embedded_index.contains(source_path)
     }
 
-    fn list_files_embedded_implicitly(&self) -> Vec<Vec<u8>> {
-        let files = self.files_for_file_system.lock();
-        let embedded = files.implicitly_embedded.iter();
-        let mut paths: Vec<Vec<u8>> = embedded.map(|it| it.to_vec()).collect();
-        paths.shared_sort();
-        paths.dedup();
-        paths
-    }
-
     fn embed_file_implicitly(
         &self,
         entry_path: &[u8],

@@ -6,7 +6,11 @@ use bun_core::String;
 use bun_event_loop::ContextId;
 use bun_ptr::Unique;
 
+use crate::compiled_program::{compiled_program, is_compiled_module};
 use crate::runtime_transpiler_store::{HeldCommonJSFile, TranspilerJob};
+
+/// Stands for the compiled program, as a module that imports all the modules of the program.
+const PROGRAM: &[u8] = b"";
 
 /// An [`ImportOrder`] for what no `Bun.ModuleGraph` loads, and one for each graph: what one graph loads never waits for another.
 #[derive(Default)]
@@ -168,7 +172,11 @@ impl OrdersInGraphs {
 
     fn with<T>(&mut self, graph: ContextId, change: impl FnOnce(&mut ImportOrder) -> T) -> T {
         let position = self.position(graph).unwrap_or_else(|position| {
-            self.orders.insert(position, (graph, Box::default()));
+            let order = Box::new(ImportOrder {
+                is_of_graph: true,
+                ..Default::default()
+            });
+            self.orders.insert(position, (graph, order));
             position
         });
         let order = &mut *self.orders[position].1;
@@ -243,6 +251,8 @@ struct ImportOrder {
     held: usize,
     /// It is in `OrdersInGraphs::to_ask`.
     is_to_be_asked: bool,
+    /// A graph has instances of its own of the files that it loads, so the compiled modules aren't among them.
+    is_of_graph: bool,
 }
 
 pub(crate) enum Held {
@@ -480,6 +490,9 @@ impl ImportOrder {
                     if let Some(&index) = self.by_key.get(key.slice()) {
                         let importer = self.module_named(importer.slice());
                         self.add_import(importer, index);
+                    } else if !self.is_of_graph && is_compiled_module(key.slice()) {
+                        let importer = self.module_named(importer.slice());
+                        self.push(key.slice(), Some(importer), ImportState::Finished);
                     }
                 }
                 Event::Finished(number) => {
@@ -499,10 +512,14 @@ impl ImportOrder {
     }
 
     fn module_named(&mut self, key: &[u8]) -> ModuleIndex {
-        match self.by_key.get(key) {
-            Some(&index) => index,
-            None => self.push(key, None, ImportState::Finished),
+        if let Some(&index) = self.by_key.get(key) {
+            return index;
         }
+        // Compiled modules don't tell what they import from each other. The files that they ask for run in the order in which they ask.
+        let belongs_to_program =
+            !self.is_of_graph && key != PROGRAM && compiled_program().is_some();
+        let program = belongs_to_program.then(|| self.module_named(PROGRAM));
+        self.push(key, program, ImportState::Finished)
     }
 
     fn push(

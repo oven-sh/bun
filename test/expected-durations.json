@@ -16,6 +16,10 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/commonjs-files-on-disk-run-in-the-same-order-each-time.test.ts": {
+    "default": 3000,
+    "asan": 12000
+  },
   "aot/an-import-call-below-a-refused-require-settles.test.ts": {
     "default": 3800,
     "asan": 49400

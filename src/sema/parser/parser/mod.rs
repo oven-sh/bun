@@ -187,6 +187,7 @@ pub(crate) struct Checkpoint {
     has_top_level_await: bool,
     names_await_at_top_level: bool,
     has_await_identifier: bool,
+    declaration_scan: stmt::DeclarationScan,
     declared: declared::Mark,
     jsdoc: jsdoc::Lens,
     comments: comments::CommentCheckpoint,
@@ -1392,6 +1393,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
             has_top_level_await: self.has_top_level_await,
             names_await_at_top_level: self.names_await_at_top_level,
             has_await_identifier: self.has_await_identifier,
+            declaration_scan: self.declaration_scan,
             declared: self.declared.mark(),
             jsdoc,
             comments: self.comment_checkpoint(),
@@ -1410,6 +1412,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
         if !self.options.dialect.is_oxc() {
             self.has_await_identifier = to.has_await_identifier;
         }
+        self.declaration_scan = to.declaration_scan;
         self.declared.rollback(to.declared);
         if self.reads_jsdoc() {
             self.rollback_jsdoc(to);

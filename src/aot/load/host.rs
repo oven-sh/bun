@@ -88,7 +88,7 @@ use crate::load::plugin_modules::{
 use crate::load::react_compiler::{self, ReactCompiler};
 use crate::load::runtime_modules::{RuntimeModules, RuntimeResolution};
 use crate::load::runtime_types;
-use crate::load::source_provider::{SourceFile, SourceProvider, is_short_blank_text};
+use crate::load::source_provider::{ModuleName, SourceFile, SourceProvider, is_short_blank_text};
 use crate::load::sources::{
     FileWithQuery, JSON_PARSE_ERROR_FOR_BLANK_TEXT, ParsedSource, PluginModuleName, SourceKind,
     parsed_source_mut,
@@ -963,8 +963,10 @@ impl<'a> LoadHost<'a> {
         if let Some(loader) = plugin_loader.filter(|&loader| loader != Loader::File) {
             return self.refuse_plugin_answer_for_asset(path, Some(loader));
         }
+        let ModuleName { namespace, path } = self.plugins.module_name(path);
         let source = SourceFile {
-            path: self.plugins.provider_path(path),
+            namespace,
+            path,
             contents: &contents,
             loader: Loader::File,
         };
@@ -2063,8 +2065,10 @@ impl CodeHost for LoadHost<'_> {
             let bytes = is_decoded
                 .then(|| self.plugins.read_file(file, loader))
                 .flatten();
+            let name = self.plugins.module_name(path);
             let source = SourceFile {
-                path: self.plugins.provider_path(path),
+                namespace: name.namespace,
+                path: name.path,
                 contents: bytes.as_deref().unwrap_or(text),
                 loader,
             };

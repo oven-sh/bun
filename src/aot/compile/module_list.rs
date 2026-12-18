@@ -70,8 +70,12 @@ pub(super) fn collect_module_list(
         .map(|module| input_of_file[listed_file(module)?.idx()])
         .collect();
 
+    let files_of_program = listed_files.clone();
     let files_read = (loaded.files_read_by_modules)();
-    let (found, chosen) = find_files_that_chose_others(files, sources, &files_read, &listed_files);
+    let pages = bound.projects.application.page_manifests.iter();
+    let pages: FxHashSet<FileId> = pages.map(|(page, _)| *page).collect();
+    let (found, chosen) =
+        find_files_that_chose_others(files, sources, &files_read, &files_of_program, &pages);
     for file in found {
         input_of_file[file.idx()] = Some(listed_files.len() as u32);
         listed_files.push(file);
@@ -104,8 +108,10 @@ pub(super) fn collect_module_list(
         .map(|it| it.file);
     let described = listed_files.iter().map(|&file| collector.describe(file));
     let mut inputs: Vec<ModuleInput> = described.collect();
-    let of_types = find_files_of_expected_names(loaded, program, &listed_files);
-    inputs.extend(of_types.into_iter().map(|(file, byte_count)| ModuleInput {
+    let of_types = find_files_of_expected_names(loaded, program, &files_of_program);
+    let of_types = of_types.into_iter();
+    let of_types = of_types.filter(|(file, _)| collector.input_of_file[file.idx()].is_none());
+    inputs.extend(of_types.map(|(file, byte_count)| ModuleInput {
         path: collector.path(file),
         byte_count,
         format: None,
@@ -136,6 +142,7 @@ fn find_files_that_chose_others(
     sources: &Sources,
     files_read: &FilesReadByModules,
     listed: &[FileId],
+    bundled_pages: &FxHashSet<FileId>,
 ) -> (Vec<FileId>, FxHashSet<FileId>) {
     let loaded_by = |file: FileId| {
         let answers = files.compiled(file).map_or(&[][..], |it| it.code_answers);
@@ -156,7 +163,8 @@ fn find_files_that_chose_others(
         .copied()
         .collect();
     let is_embedded_for_others = |file: &FileId| {
-        is_embedded_under(sources.loader(*file)) && !loaded_by_program.contains(file)
+        (is_embedded_when_loaded(sources.loader(*file)) || bundled_pages.contains(file))
+            && !loaded_by_program.contains(file)
     };
     chosen.retain(|&file| {
         sources.kind(file) == SourceKind::Data && !loaded_by_program.contains(&file)
@@ -181,10 +189,11 @@ fn find_files_that_chose_others(
     }
 }
 
-fn is_embedded_under(loader: Loader) -> bool {
+/// Whatever becomes of the module that loads the file. A page is bundled later, if the program still has it.
+fn is_embedded_when_loaded(loader: Loader) -> bool {
     matches!(
         loader,
-        Loader::File | Loader::Html | Loader::Napi | Loader::SqliteEmbedded | Loader::Wasm
+        Loader::File | Loader::Napi | Loader::SqliteEmbedded | Loader::Wasm
     )
 }
 
@@ -196,7 +205,7 @@ fn find_unreached_files_that_chose_others<'f>(
 ) -> Vec<&'f UnreachedFile> {
     let embedded = unreached.iter();
     let embedded =
-        embedded.filter(|it| it.kind == SourceKind::Data && is_embedded_under(it.loader));
+        embedded.filter(|it| it.kind == SourceKind::Data && is_embedded_when_loaded(it.loader));
     chosen.extend(embedded.map(|it| &it.path[..]));
     let modules = unreached.iter();
     let mut modules: Vec<&UnreachedFile> = modules
@@ -242,11 +251,11 @@ fn find_names<'n>(names: &FxHashSet<&'n [u8]>, text: &[u8]) -> Vec<&'n [u8]> {
     found
 }
 
-/// The files that are read for their types alone and have names that are in the executable and in no listed file, with their sizes.
+/// The files that have names which are in the executable and in no file of the program, with their sizes. Most are read for their types alone.
 fn find_files_of_expected_names(
     loaded: &LoadedBuild<'_, '_>,
     program: &Program,
-    listed: &[FileId],
+    files_of_program: &[FileId],
 ) -> Vec<(FileId, u64)> {
     let application = loaded.project(ProjectId::Application);
     let files = application.loaded.files();
@@ -261,7 +270,7 @@ fn find_files_of_expected_names(
     let of_bun = loaded.project(ProjectId::Runtime).loaded.files();
     let of_bun_texts = of_bun.compiled_files().iter();
     let of_bun_texts = of_bun_texts.map(|&file| Cow::Borrowed(&of_bun.hir(file).text[..]));
-    for text in of_bun_texts.chain(listed.iter().map(|&file| read(file))) {
+    for text in of_bun_texts.chain(files_of_program.iter().map(|&file| read(file))) {
         if names.is_empty() {
             return Vec::new();
         }
@@ -270,11 +279,11 @@ fn find_files_of_expected_names(
         }
     }
 
-    let listed: FxHashSet<FileId> = listed.iter().copied().collect();
+    let files_of_program: FxHashSet<FileId> = files_of_program.iter().copied().collect();
     let mut unexplained = names.clone();
     let mut found = Vec::new();
     for file in (0..files.modules.len() as u32).map(FileId) {
-        if listed.contains(&file) {
+        if files_of_program.contains(&file) {
             continue;
         }
         let module = files.module(file);

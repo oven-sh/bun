@@ -178,6 +178,7 @@ const text = path => readFileSync(import.meta.require.resolve(path), "utf8");
     flags?: string[];
     /** On Windows the build evaluates no text out of a file that is named by its whole path. */
     readsWholePaths?: boolean;
+    isOnlyForWindows?: boolean;
   }
   const cases: Record<string, Case> = {
     "a text that a module which is left out chooses an addon by": {
@@ -248,6 +249,17 @@ eval("(() => r('./" + text("${folder}/dir/name.txt")[0] + ".node'))");
       }),
       listed: ["unused.mjs", "page.html", "app.js"],
     },
+    "the page of a module that the program doesn't have any more": {
+      files: () => ({
+        "main.mjs": `import { known } from "./k.mjs";\nif (!known) import("./unused.mjs");\n`,
+        "k.mjs": "export const known = true;\n",
+        "unused.mjs": `import page from "./page.html";\nconsole.log(page);\n`,
+        "page.html": `<script type="module" src="./app.js"></script>\n`,
+        "app.js": "console.log(1);\n",
+      }),
+      listed: ["k.mjs"],
+      notListed: ["unused.mjs", "page.html", "app.js"],
+    },
     "--asset": {
       files: () => ({ "main.mjs": "console.log(1);\n", "assets/a.txt": "a\n", "assets/in/b.txt": "b\n" }),
       flags: ["--asset", "./assets"],
@@ -292,6 +304,28 @@ if (settings.level === "high") console.log("high");
       listed: [".env"],
       notListed: [".env.local"],
     },
+    "variables of .env files whose values are part of another one's value": {
+      files: () => ({
+        "main.mjs": "console.log(process.env.PUBLIC_URL);\n",
+        ".env": "PUBLIC_URL=${API_ROOT}/v1\n",
+        ".env.local": "API_HOST=host\nOTHER=other\n",
+        ".env.production": "API_ROOT=${API_NOT_SET:-$API_HOST}/api\n",
+        ".env.production.local": "UNUSED=unused\n",
+      }),
+      flags: ["--production", "--env=PUBLIC_*"],
+      listed: [".env", ".env.local", ".env.production"],
+      notListed: [".env.production.local"],
+    },
+    "a variable of an .env file whose value takes one from the environment": {
+      files: () => ({
+        "main.mjs": "console.log(process.env.PUBLIC_NAME);\n",
+        ".env": "PUBLIC_NAME=${NO_COLOR}\n",
+        ".env.local": "NO_COLOR=2\n",
+      }),
+      flags: ["--env=PUBLIC_*"],
+      listed: [".env"],
+      notListed: [".env.local"],
+    },
     "an .env file whose variables are read at run time": {
       files: () => ({ "main.mjs": "console.log(process.env.PUBLIC_NAME);\n", ".env": "PUBLIC_NAME=name\n" }),
       listed: [],
@@ -325,6 +359,15 @@ if (settings.level === "high") console.log("high");
       listed: [],
       notListed: ["bunfig.toml"],
     },
+    "the icon of a Windows executable": {
+      files: () => ({
+        "main.mjs": "console.log(1);\n",
+        "icon.ico": Buffer.from([0, 0, 1, 0, 1, 0, 16, 16, 0, 0, 1, 0, 32, 0, 0x68, 1, 0, 0, 0x16, 0, 0, 0]),
+      }),
+      flags: ["--windows-icon", "icon.ico"],
+      listed: ["icon.ico"],
+      isOnlyForWindows: true,
+    },
     "a file beside a database that is not its log": {
       files: () => ({
         "main.mjs": `import path from "./data.db" with { type: "file" };\nconsole.log(path);\n`,
@@ -345,8 +388,8 @@ if (settings.level === "high") console.log("high");
       notListed: ["unused.mjs"],
     },
   };
-  for (const [name, { files, listed, notListed = [], flags = [], readsWholePaths }] of Object.entries(cases)) {
-    test.skipIf(isWindows && !!readsWholePaths)(
+  for (const [name, { files, listed, notListed = [], flags = [], ...only }] of Object.entries(cases)) {
+    test.skipIf(isWindows ? !!only.readsWholePaths : !!only.isOnlyForWindows)(
       `lists every file that is in the executable or decided what is: ${name}`,
       () =>
         slot(async () => {
@@ -407,6 +450,56 @@ console.log(new Function(code)(), file.length > 0);
         built(await bun(folder, ...build));
         const rows = Object.keys(read(join(folder, "meta.json")).inputs).sort();
         expect(rows).toEqual([`${folderOfRows}/data.txt`, `${folderOfRows}/reads.mjs`, "main.mjs"].sort());
+      }),
+    buildLimit,
+  );
+
+  test(
+    "a file that a plugin gives has one row, with the name and the size that the plugin gave it",
+    () =>
+      slot(async () => {
+        const importer = `import file from "virtual:logo.png";\nconsole.log(file);\n`;
+        const rows = { "main.mjs": expect.any(Number), "virtual:logo.png": "from the plugin".length };
+        const programs = {
+          "in-program": { files: { "main.mjs": importer }, rows },
+          "left-out": {
+            files: { "main.mjs": unused, "unused.mjs": importer },
+            rows: { ...rows, "unused.mjs": importer.length },
+          },
+          "ruled-out": {
+            files: {
+              "main.mjs": `import { known } from "./k.mjs";\nif (!known) import("./unused.mjs");\n`,
+              "k.mjs": "export const known = true;\n",
+              "unused.mjs": importer,
+            },
+            rows: { ...rows, "k.mjs": expect.any(Number), "unused.mjs": importer.length },
+          },
+          "on-a-page": {
+            files: {
+              "main.mjs": `import page from "./page.html";\nconsole.log(typeof page);\n`,
+              "page.html": `<script type="module" src="./app.js"></script>\n`,
+              "app.js": importer,
+            },
+            rows: { ...rows, "page.html": expect.any(Number), "app.js": importer.length },
+          },
+        };
+        const build = `const { metafile } = await Bun.build({
+  entrypoints: ["./main.mjs"], compile: { outfile: "./app", aot: true }, metafile: true,
+  plugins: [{
+    name: "virtual",
+    setup(build) {
+      build.onResolve({ filter: /^virtual:/ }, ({ path }) => ({ path: path.slice(8), namespace: "virtual" }));
+      build.onLoad({ filter: /.*/, namespace: "virtual" }, () => ({ contents: "from the plugin", loader: "file" }));
+    },
+  }],
+});
+console.log(JSON.stringify(Object.fromEntries(Object.entries(metafile.inputs).map(([path, { bytes }]) => [path, bytes]))));
+`;
+        for (const [name, { files, rows }] of Object.entries(programs)) {
+          using dir = tempDir("aot-metafile-plugin-" + name, { ...files, "logo.png": "on disk", "build.mjs": build });
+          const { stdout } = await spawned([bunExe(), "build.mjs"], String(dir), env);
+          expect({ name, rows: JSON.parse(stdout) }).toEqual({ name, rows });
+        }
       }),
     buildLimit,
   );
@@ -564,8 +657,13 @@ function count(other: Other): number {
 }
 const answer = JSON.parse(process.argv[2] ?? '{"id":1}') as Answer;
 const replies = JSON.parse(process.argv[3] ?? '[{"ok":true}]') as Reply[];
+function unused() {
+  return import("./unused");
+}
 console.log(answer.id, replies[0].ok, count({ count: 2 }));
 `,
+          "unused.ts": `import file from "./data.txt" with { type: "file" };\nconsole.log(file, "binturong");\n`,
+          "data.txt": "data\n",
           "answer.ts": `import type { Column } from "./column";
 export interface Answer extends Record<Column, string> {
   id: number;
@@ -585,7 +683,7 @@ export interface Answer extends Record<Column, string> {
         expect(names.filter(name => file.includes(name))).toEqual(names.slice(0, -1));
 
         const { inputs, outputs } = read(join(folder, "meta.json"));
-        const listed = ["answer.ts", "column.ts", "main.ts", "node_modules/kit/reply.d.ts"];
+        const listed = ["answer.ts", "column.ts", "data.txt", "main.ts", "node_modules/kit/reply.d.ts", "unused.ts"];
         expect(Object.keys(inputs).sort()).toEqual(listed);
         expect(Object.values(outputs).map(output => Object.keys(output.inputs).sort())).toEqual([listed]);
         expect(inputs["column.ts"]).toEqual({ bytes: 43, imports: [] });

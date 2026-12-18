@@ -45,6 +45,8 @@ pub struct OutputFile {
     pub exports: BundleExports,
     /// Of a SQLite database: `value` has what `read_database_with_log` found in the log beside it.
     pub includes_database_log: bool,
+    /// `namespace:path` of a module that a plugin gave. `src_path` is its path alone, and names no file on disk.
+    pub plugin_module: Option<Box<[u8]>>,
 }
 
 #[derive(Default)]
@@ -84,6 +86,7 @@ impl OutputFile {
             bytecode_entry_offset: 0,
             exports: BundleExports::default(),
             includes_database_log: false,
+            plugin_module: None,
         }
     }
 }
@@ -228,6 +231,7 @@ impl OutputFile {
             bytecode_entry_offset: 0,
             exports: BundleExports::default(),
             includes_database_log: false,
+            plugin_module: None,
         }
     }
 
@@ -239,6 +243,7 @@ impl OutputFile {
             value: Value::Noop,
             referenced_css_chunks: Box::default(),
             exports: BundleExports::default(),
+            plugin_module: self.plugin_module.clone(),
             ..*self
         }
     }

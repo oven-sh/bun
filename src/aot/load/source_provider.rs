@@ -38,6 +38,9 @@ impl From<Failed> for DataFailure {
     }
 }
 
+/// Of the modules that are files on disk.
+pub const FILE_NAMESPACE: &[u8] = b"file";
+
 #[derive(Copy, Clone)]
 pub struct ModuleName<'a> {
     pub namespace: &'a [u8],
@@ -107,6 +110,7 @@ pub struct DeferredLoad {
 }
 
 pub struct SourceFile<'a> {
+    pub namespace: &'a [u8],
     pub path: &'a [u8],
     pub contents: &'a [u8],
     pub loader: Loader,

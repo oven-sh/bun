@@ -232,6 +232,7 @@ fn write_product(
     if let Some(modules) = &mut build.modules {
         modules.add_files(list_sources(
             &build.output_files,
+            request.executable.windows.icon.as_deref(),
             &build.working_directory,
             build.preserves_symlinks,
         ));
@@ -631,29 +632,34 @@ fn build_program(
 /// The files whose bytes the executable holds, by their paths from the working directory, with their sizes.
 fn list_sources(
     output_files: &[OutputFile],
+    icon: Option<&[u8]>,
     working_directory: &[u8],
     preserves_symlinks: bool,
 ) -> Vec<(Vec<u8>, u64)> {
-    let mut sources = Vec::new();
-    let mut add = |path: &[u8], size: Option<usize>| {
+    let describe = |path: &[u8], size: Option<usize>| {
         let real_path = (!preserves_symlinks).then(|| real_path(path)).flatten();
         let path = real_path.as_deref().unwrap_or(path);
         let stat = bun_sys::stat(&ZBox::from_bytes(path));
         let stated = stat.ok().map(|it| it.st_size as u64);
-        if let Some(size) = stated.or_else(|| size.map(|it| it as u64)) {
-            let name = Path::relative(working_directory, path).into_portable();
-            sources.push((name.to_vec(), size));
-        }
+        let size = stated.or_else(|| size.map(|it| it as u64))?;
+        let name = Path::relative(working_directory, path).into_portable();
+        Some((name.to_vec(), size))
     };
+    let icon = icon.map(|path| Path::resolve(&[working_directory, path]).to_vec());
+    let mut sources: Vec<(Vec<u8>, u64)> = Vec::new();
+    sources.extend(icon.and_then(|path| describe(&path, None)));
     let assets = output_files.iter();
     let assets = assets.filter(|it| it.output_kind == options::OutputKind::Asset);
     for file in assets.filter(|it| !it.src_path.is_empty()) {
+        if let Some(name) = &file.plugin_module {
+            sources.push((name.to_vec(), file.size as u64));
+            continue;
+        }
         let path = Path::resolve(&[working_directory, &file.src_path]).to_vec();
-        // It may be gone by now. A path that isn't whole may be a name that a plugin gave.
-        let size = bun_paths::is_absolute(&file.src_path).then_some(file.size);
-        add(&path, size);
+        // It may be gone by now.
+        sources.extend(describe(&path, Some(file.size)));
         if file.includes_database_log {
-            add(&[&path[..], b"-wal"].concat(), None);
+            sources.extend(describe(&[&path[..], b"-wal"].concat(), None));
         }
     }
     sources

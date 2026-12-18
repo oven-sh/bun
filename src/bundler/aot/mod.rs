@@ -121,7 +121,7 @@ pub struct AotBuildFailure {
     pub statistics: Statistics,
 }
 
-/// The bunfig.toml file whose `define` is in effect, and the `.env` files that gave a variable which the build replaces by its value. By
+/// The bunfig.toml file whose `define` is in effect, and the `.env` files that the value of a variable which the build replaces is made of. By
 /// their paths from the working directory, with their sizes.
 fn list_settings_files(
     transpiler: &Transpiler<'_>,
@@ -130,10 +130,8 @@ fn list_settings_files(
     let (env, options) = (transpiler.env(), &transpiler.options.env);
     let define = transpiler.options.transform_options.define.as_ref();
     let inlined = names_inlined_from_env(env, options.behavior, &options.prefix, define);
-    let files = inlined.iter();
-    let mut files: Vec<&[u8]> = files
-        .filter_map(|name| env.file_of_variable(name))
-        .collect();
+    let files = inlined.iter().flat_map(|name| env.files_of_variable(name));
+    let mut files: Vec<&[u8]> = files.map(|file| &**file).collect();
     files.shared_sort();
     files.dedup();
     files.extend(file_with_defines);

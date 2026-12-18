@@ -53,6 +53,8 @@ pub(crate) enum Stdio {
     SocketFd,
     Ipc,
     ReadableStream(webcore::ReadableStream),
+    /// A slice of a file that Bun streams to the child itself. `subprocess.stdin` is `undefined`, as for a whole file.
+    FileSlice(webcore::ReadableStream),
 }
 
 // These live at module scope and callers reference them as `stdio::Result` etc.
@@ -221,7 +223,9 @@ impl Stdio {
                 out: d.out,
                 to: d.to,
             }),
-            Self::Capture | Self::Pipe | Self::ReadableStream(_) => SpawnOptionsStdio::Buffer,
+            Self::Capture | Self::Pipe | Self::ReadableStream(_) | Self::FileSlice(_) => {
+                SpawnOptionsStdio::Buffer
+            }
             Self::SocketFd => SpawnOptionsStdio::SocketFd,
             Self::Ipc => SpawnOptionsStdio::Ipc,
             Self::Fd(fd) => SpawnOptionsStdio::Pipe(*fd),
@@ -239,7 +243,11 @@ impl Stdio {
 
     pub(crate) fn is_piped(&self) -> bool {
         match self {
-            Self::Capture | Self::Blob(_) | Self::Pipe | Self::ReadableStream(_) => true,
+            Self::Capture
+            | Self::Blob(_)
+            | Self::Pipe
+            | Self::ReadableStream(_)
+            | Self::FileSlice(_) => true,
             Self::Ipc => cfg!(windows),
             _ => false,
         }
@@ -486,7 +494,7 @@ impl Stdio {
             PartForChild::Stream => {
                 let stream = webcore::ReadableStream::from_blob_copy_ref(cx, slice, 0)?;
                 *self = match webcore::ReadableStream::from_js(stream, global)? {
-                    Some(stream) => Stdio::ReadableStream(stream),
+                    Some(stream) => Stdio::FileSlice(stream),
                     None => Stdio::Ignore,
                 };
             }

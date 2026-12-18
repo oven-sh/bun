@@ -388,6 +388,7 @@ impl ShellSubprocess {
             Stdio::Ipc | Stdio::Capture => {}
             Stdio::Pipe
             | Stdio::ReadableStream(_)
+            | Stdio::FileSlice(_)
             | Stdio::SocketFd
             | Stdio::Dup2(_)
             | Stdio::File(_) => {

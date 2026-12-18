@@ -76,7 +76,7 @@ impl Readable {
             Stdio::Fd(fd) => Readable::Fd(*fd),
             #[cfg(any(target_os = "linux", target_os = "android"))]
             Stdio::Memfd(_) => unreachable!("Memfd at stdout/stderr"),
-            Stdio::File(_) => unreachable!("File at stdout/stderr"),
+            Stdio::File(_) | Stdio::FileSlice(_) => unreachable!("File at stdout/stderr"),
             Stdio::Dup2(_) => panic!("TODO: implement dup2 support in Stdio readable"),
             Stdio::Pipe => {
                 Readable::Pipe(PipeReader::create(event_loop, process, result, max_size))

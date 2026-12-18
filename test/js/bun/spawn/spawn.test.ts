@@ -363,6 +363,48 @@ for (let [gcTick, label] of [
           }
         });
 
+        it("of a descriptor, in the shell", async () => {
+          using dir = tempDir("spawn-stdin-slice", { "stdin.txt": "0123456789" });
+          const fd = openSync(join(String(dir), "stdin.txt"), "r");
+          try {
+            const env = bunEnv as Record<string, string>;
+            expect(await Bun.$`${cmd} < ${Bun.file(fd).slice(2, 5)}`.env(env).text()).toBe("234");
+            expect(await Bun.$`${cmd} < ${Bun.file(fd).slice(6)}`.env(env).text()).toBe("6789");
+          } finally {
+            closeSync(fd);
+          }
+        });
+
+        it("which proc.stdin does not show", async () => {
+          using dir = tempDir("spawn-stdin-slice", { "stdin.txt": text });
+          const file = Bun.file(join(String(dir), "stdin.txt"));
+          const inputs = [file, file.slice(6), file.slice(6, 12), file.slice(5, 5), new Blob([text])];
+          const shown = inputs.map(async stdin => {
+            await using proc = spawn({ cmd, env: bunEnv, stdin, stdout: "ignore", stderr: "inherit" });
+            const before = proc.stdin;
+            return [before, await proc.exited, proc.stdin];
+          });
+          expect(await Promise.all(shown)).toEqual(inputs.map(() => [undefined, 0, undefined]));
+        });
+
+        it("which a child that ends early does not read", async () => {
+          using dir = tempDir("spawn-stdin-slice", { "stdin.txt": Buffer.alloc(8_000_000, "x").toString() });
+          const script = `
+            const stdin = Bun.file("stdin.txt").slice(1, 7_000_000);
+            const proc = Bun.spawn({ cmd: [process.execPath, "-e", "process.exit(3)"], stdin });
+            console.log(await proc.exited);
+          `;
+          await using proc = spawn({
+            cmd: [bunExe(), "-e", script],
+            env: bunEnv,
+            cwd: String(dir),
+            stdout: "pipe",
+            stderr: "pipe",
+          });
+          const result = [await proc.stdout.text(), await proc.stderr.text(), await proc.exited];
+          expect(result).toEqual(["3\n", "", 0]);
+        });
+
         it("of a descriptor, which stays where it is", async () => {
           using dir = tempDir("spawn-stdin-slice", { "stdin.txt": "0123456789" });
           const fd = openSync(join(String(dir), "stdin.txt"), "r");

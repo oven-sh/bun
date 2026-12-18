@@ -767,10 +767,12 @@ test.concurrent.skipIf(isWindows)(
 );
 
 // An alias may already be as long as a file name can be, so the staging
-// directory's name cannot be derived from it by adding to it.
-for (const linker of ["hoisted", "isolated"]) {
-  test.concurrent(`${linker} linker: a package whose alias is 255 characters long is installed`, async () => {
-    const alias = Buffer.alloc(255, "a").toString();
+// directory's name cannot be derived from it by adding to it. 229 is the longest for which it is.
+for (const [linker, length] of ["hoisted", "isolated"].flatMap(it =>
+  [229, 230, 255].map(length => [it, length] as const),
+)) {
+  test.concurrent(`${linker} linker: a package whose alias is ${length} characters long is installed`, async () => {
+    const alias = Buffer.alloc(length, "a").toString();
     using dir = tempDir(`staging-long-alias-${linker}`, {
       "package.json": JSON.stringify({ name: "app", dependencies: { [alias]: "file:./a-package" } }),
       "a-package/package.json": JSON.stringify({ name: "a-package", version: "1.0.0" }),
@@ -924,7 +926,7 @@ test.concurrent.skipIf(!isLinux)(
     ).bytes();
     using registry = serveRegistry({ pkg: { tgz } });
     using dir = tempDir("staging-deep-project", {});
-    const staging = "/node_modules/.bun/pkg@1.0.0/node_modules/.bun-tmp-0123456789abcdef";
+    const staging = "/node_modules/.bun/pkg@1.0.0/node_modules/.bun-tmp-of-pkg";
     const rootBytes = 4096 + 1 - staging.length;
     let root = String(dir);
     // The last name has to stay under NAME_MAX (255).

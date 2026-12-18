@@ -4817,7 +4817,13 @@ impl<'p, 's> Types<'p, 's> {
     /// only about half of them. The caller orders two types with the same height.
     #[inline]
     pub fn nesting_order(&self, a: TypeId, b: TypeId) -> std::cmp::Ordering {
-        self.rank(a).height.cmp(&self.rank(b).height)
+        self.height(a).cmp(&self.height(b))
+    }
+
+    /// The height that `nesting_order` compares: one more than that of the highest type that the key of `id` mentions.
+    #[inline]
+    pub fn height(&self, id: TypeId) -> u32 {
+        self.rank(id).height
     }
 
     /// True if the key of `whole` mentions `part`, directly or through the types in it. tsgo creates a type after every

@@ -5887,7 +5887,9 @@ impl<'p, 's> Checker<'p, 's> {
             std::cmp::Ordering::Less => {
                 // An inference, which stops at depth 2, causes false errors if it's wrongly cut off.
                 (self.is_created_on_demand(t) && self.is_created_on_demand(last)
-                    || max_depth > 2 && self.is_as_high_as_mapped_reference(t, last))
+                    || max_depth > 2
+                        && (self.is_as_high_as_mapped_reference(t, last)
+                            || self.is_as_high_without_clones(t, last)))
                     && pushed(t) > pushed(last)
                     && !self.is_type_built_from(last, t)
                     && !self.comes_with_no_newer_type(t, last, stacks)
@@ -5994,6 +5996,48 @@ impl<'p, 's> Checker<'p, 's> {
         matches!(self.data(t), TypeData::Ref { .. }) && {
             let (reference, _) = self.mapped_target_with_symbol(last, self.data(last));
             self.types().nesting_order(t, reference).is_ge()
+        }
+    }
+
+    /// True if `t` is no lower than `last` is without the clones of type parameters among its type arguments
+    /// (`cloneTypeParameter`). A clone is as high as what the type of its signature is instantiated with, and a walk into
+    /// `last` gets to none of that. `Seq<K, any>`, which `getErasedSignature` makes of what another method of
+    /// `Seq<K, M>` returns, is lower than `Seq<K, M>` with a clone `M`, and newer.
+    fn is_as_high_without_clones(&self, t: TypeId, last: TypeId) -> bool {
+        self.height_without_clones(t) >= self.height_without_clones(last)
+    }
+
+    /// `Types::height`, where a clone of a type parameter among the type arguments of a reference, or among theirs, is
+    /// as high as the type parameter as declared.
+    fn height_without_clones(&self, t: TypeId) -> u32 {
+        let (TypeData::Ref {
+            args: TypeArguments::Given(args),
+            ..
+        }
+        | TypeData::Tuple {
+            elems: TypeArguments::Given(args),
+            ..
+        }) = self.data(t)
+        else {
+            return self.types().height(t);
+        };
+        let mut has_clone = false;
+        let mut highest = 0;
+        for &arg in args.iter() {
+            let height = match *self.data(arg) {
+                TypeData::TypeParam(file, tp, outer_mapper)
+                    if outer_mapper != MapperId::IDENTITY =>
+                {
+                    self.types().height(self.type_param(file, tp))
+                }
+                _ => self.height_without_clones(arg),
+            };
+            has_clone |= height != self.types().height(arg);
+            highest = highest.max(height);
+        }
+        match has_clone {
+            true => highest + 1,
+            false => self.types().height(t),
         }
     }
 

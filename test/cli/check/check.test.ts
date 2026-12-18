@@ -23684,6 +23684,36 @@ export { f1, f2, f3, f4, generic };
       expect(exitCode).toBe(1);
     });
 
+    // With a second file, the order in which TypeScript created two types is an estimate. `Seq<K, any>`, which the erased
+    // signature of `filter` returns, is newer than `Seq<K, M>` with the clone of `M`, so the third `Seq` on the stack ends
+    // the comparison as deeply nested, and `size` is what fails.
+    test("a reference with a clone of a type parameter is not newer than the reference that an erased signature returns", async () => {
+      using dir = project({
+        "a.ts": `interface Collection<K, V> {
+    map<M extends object>(mapper: (value: V, key: K, iter: this) => M, context?: any): Collection<K, M>;
+    filter<F extends V>(predicate: (value: V, key: K, iter: this) => value is F, context?: any): Collection<K, F>;
+    readonly size: number;
+}
+interface Seq<K, V> extends Collection<K, V> {
+    readonly size: number | undefined;
+    map<M extends object>(mapper: (value: V, key: K, iter: this) => M, context?: any): Seq<K, M>;
+    filter<F extends V>(predicate: (value: V, key: K, iter: this) => value is F, context?: any): Seq<K, F>;
+    filter(predicate: (value: V, key: K, iter: this) => any, context?: any): this;
+}
+`,
+        "second.ts": `export {};
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(6,11): error TS2430: Interface 'Seq<K, V>' incorrectly extends interface 'Collection<K, V>'.
+          The types returned by 'map(...).size' are incompatible between these types.
+            Type 'number | undefined' is not assignable to type 'number'.
+              Type 'undefined' is not assignable to type 'number'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     test("`export default I` uses an imported type, unless the statement is misplaced", async () => {
       using dir = project({
         "types.ts": `export interface I { a: 1 }

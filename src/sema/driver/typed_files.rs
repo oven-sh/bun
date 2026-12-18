@@ -4063,7 +4063,16 @@ impl<'a> Transfer<'_, 'a, '_> {
                 };
                 for (place, member) in members.iter().enumerate() {
                     if syntax.is_type_only_member(member) {
-                        add(place, &module.text(member.start, member.loc.end));
+                        // `copy_directives` needs a mapping, which `abstract run(): Missing` does not have.
+                        let line =
+                            line_start(syntax.text, member.start as usize) as u32..=member.start;
+                        let is_ignored = (file.comment_directives.iter())
+                            .any(|it| line.contains(&syntax.after_trivia(it.end)));
+                        let directive: &[u8] = if is_ignored { b"// @ts-ignore\n" } else { b"" };
+                        add(
+                            place,
+                            &[directive, &module.text(member.start, member.loc.end)].concat(),
+                        );
                     } else if member.kind == MemberKind::Property
                         && !output_members.contains_key(&(index as u32, syntax.member_key(member)))
                         && member.ty.is_some()

@@ -3283,6 +3283,29 @@ test.concurrent("an abstract member follows the type of a minified last field in
   expect(text(join(String(dir), "dist/index.aot.ts"))).toMatch(/current\?: Task\s*;\s*abstract run/);
 });
 
+test.concurrent.each([[[]], [["--minify-whitespace"]]])(
+  "a type-only member keeps its @ts-ignore in an .aot.ts file with %j",
+  async flags => {
+    using dir = tempDir("library-ignored-member", {
+      "package.json": `{ "name": "x", "version": "1.0.0", "type": "module" }`,
+      "tsconfig.json": tsconfig,
+      "index.ts": `export abstract class Task {
+  // @ts-expect-error
+  declare owner: Missing;
+  static current?: Task;
+  // @ts-ignore
+  abstract run(): Missing; abstract stop(): Missing;
+}`,
+    });
+    const { stderr, exitCode } = await bun(String(dir), "build", "--library", "index.ts", ...flags);
+    expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    const typed = text(join(String(dir), "dist/index.aot.ts"));
+    expect(typed).toMatch(/@ts-ignore.*\n.*declare owner/);
+    expect(typed).toMatch(/@ts-ignore.*\n.*abstract run/);
+    expect(typed).toMatch(/@ts-ignore.*\n.*abstract stop/);
+  },
+);
+
 test.concurrent("a path that a comment moves to the next line keeps its @ts-ignore in an .aot.ts file", async () => {
   using dir = tempDir("library-moved-path", {
     "package.json": `{ "name": "x", "version": "1.0.0", "type": "module" }`,

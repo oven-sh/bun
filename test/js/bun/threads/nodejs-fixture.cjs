@@ -433,6 +433,33 @@ const cases = {
     console.write("e");
   },
 
+  async "threads race for the stdin, stdout and stderr of a terminal"() {
+    const gate = { waiting: 8 };
+    const readAll = () => {
+      if (Atomics.sub(gate, "waiting", 1) === 1) Atomics.notify(gate, "waiting");
+      for (let waiting; (waiting = Atomics.load(gate, "waiting")) !== 0;) Atomics.wait(gate, "waiting", waiting);
+      return [process.stdout, process.stderr, process.stdin];
+    };
+    const made = await Promise.all(Array.from({ length: 8 }, () => new Thread(readAll).asyncJoin()));
+    for (const streams of made) streams.forEach((stream, i) => assert.strictEqual(stream, made[0][i]));
+    const [stdout, stderr, stdin] = made[0];
+    // The streams that were not kept are gone, and have left the terminal open.
+    Bun.gc(true);
+    await new Promise(setImmediate);
+    Bun.gc(true);
+    assert.strictEqual(process.listenerCount("SIGWINCH"), 2);
+    const { once } = require("node:events");
+    const resized = Promise.all([once(stdout, "resize"), once(stderr, "resize")]);
+    const input = once(stdin, "data");
+    stdout.write("out,");
+    stderr.write("err,");
+    await resized;
+    assert.deepStrictEqual([stdout.columns, stdout.rows, stderr.columns, stderr.rows], [100, 50, 100, 50]);
+    assert.strictEqual(String((await input)[0]), "input\n");
+    stdin.pause();
+    stdout.write("done");
+  },
+
   async "an error of the standard output ends the pipelines of every thread"() {
     const error = new Error("of stdout");
     const started = { count: 0 };

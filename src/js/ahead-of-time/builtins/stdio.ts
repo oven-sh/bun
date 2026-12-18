@@ -158,7 +158,8 @@ export function getLightStdioWriteStreams(
     listenForSizeOfTerminal(fd: number) {
       const readSize = readsSizeOfTerminal[fd];
       readSize();
-      process.on("SIGWINCH", () => readSize());
+      if (USES_THREADS) require("internal/process/shared_stdio").keepFirstTerminal(process, fd, {}, () => readSize());
+      else process.on("SIGWINCH", () => readSize());
     },
   };
 }

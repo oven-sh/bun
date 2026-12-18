@@ -46,9 +46,11 @@ export function getStdioWriteStream(
     // but the TTY is technically duplex
     // see test-fs-syncwritestream.js
     stream.readable = true;
-    process.on("SIGWINCH", () => {
-      stream._refreshSize();
-    });
+    if (!USES_THREADS) {
+      process.on("SIGWINCH", () => {
+        stream._refreshSize();
+      });
+    }
     stream._type = "tty";
   } else {
     const fs = require("node:fs");
@@ -109,6 +111,10 @@ export function getStdioWriteStream(
 
   // This is undefined if a FileSink couldn't be opened for the fd. The stream then writes through node:fs.
   const underlyingSink = stream[require("internal/fs/streams").kWriteStreamFastPath];
+  if (USES_THREADS && isTTY) {
+    const made = stream;
+    stream = require("internal/process/shared_stdio").keepFirstTerminal(process, fd, made, () => made._refreshSize());
+  }
   return [stream, underlyingSink];
 }
 

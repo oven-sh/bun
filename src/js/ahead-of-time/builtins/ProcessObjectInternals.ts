@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/builtins/ProcessObjectInternals.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 6ddab740e56e4e40b81c0fd9c9743f225bc5ea093b948c3c6bb7c2cd3a6bc5ef.
+// Written against that file with the SHA-256 8bfdc3bd3b54c3315756efc8be85e247fe2e5e05fedca498e01fa690ed35d216.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 /*
@@ -70,9 +70,11 @@ export function getStdioWriteStream(
     // but the TTY is technically duplex
     // see test-fs-syncwritestream.js
     stream.readable = true;
-    process.on("SIGWINCH", () => {
-      stream._refreshSize();
-    });
+    if (!USES_THREADS) {
+      process.on("SIGWINCH", () => {
+        stream._refreshSize();
+      });
+    }
     stream._type = "tty";
   } else {
     const fs = require("node:fs");
@@ -133,6 +135,10 @@ export function getStdioWriteStream(
 
   // This is undefined if a FileSink couldn't be opened for the fd. The stream then writes through node:fs.
   const underlyingSink = stream[require("internal/fs/streams").kWriteStreamFastPath];
+  if (USES_THREADS && isTTY) {
+    const made = stream;
+    stream = require("internal/process/shared_stdio").keepFirstTerminal(process, fd, made, () => made._refreshSize());
+  }
   return [stream, underlyingSink];
 }
 

@@ -20,6 +20,31 @@ async function run(cmd: string[], files: Record<string, string> = {}) {
   return { stdout, stderr, exitCode };
 }
 
+/** Resizes the terminal, and writes a line to it, once the program has written `mark`. Not on Windows: ConPTY repaints the output. */
+async function runOnTerminal(cmd: string[], mark: string) {
+  let output = "";
+  const ended = Promise.withResolvers<void>();
+  await using proc = Bun.spawn({
+    cmd,
+    // For threads that run at the same time on any machine.
+    env: { ...bunEnv, BUN_JSC_jsThreadCarriers: "8" },
+    terminal: {
+      cols: 80,
+      rows: 24,
+      data(terminal, chunk) {
+        const isMarked = output.includes(mark);
+        output += Buffer.from(chunk).toString();
+        if (isMarked || !output.includes(mark)) return;
+        terminal.resize(100, 50);
+        terminal.write("input\n");
+      },
+      exit: () => ended.resolve(),
+    },
+  });
+  const [exitCode] = await Promise.all([proc.exited, ended.promise]);
+  return { output: output.replace("input\r\n", ""), exitCode };
+}
+
 // With threads, flagOfField() repeats by hand what matchKnownFields() decides. This program adds twice each header that either names.
 function repeatedHeaders(directory: string) {
   const text = readFileSync(join(import.meta.dir, "../../../../src/js", directory, "_http_incoming.ts"), "utf8");
@@ -60,6 +85,11 @@ function testCases(command: () => string[]) {
       ...silent,
       stdout: "abcde",
     });
+  });
+
+  test.concurrent.skipIf(isWindows)("threads that race for the streams of a terminal leave one of each", async () => {
+    const cmd = [...command(), "threads race for the stdin, stdout and stderr of a terminal"];
+    expect(await runOnTerminal(cmd, "out,err,")).toEqual({ output: "out,err,done", exitCode: 0 });
   });
 
   test.concurrent("a thread can pipe to a stream whose write() works on any thread", async () => {
@@ -140,6 +170,18 @@ function testCases(command: () => string[]) {
 
 describe("bun --useJSThreads", () => {
   testCases(() => [bunExe(), "--useJSThreads", fixture]);
+
+  // `bun compile` refuses the assignment.
+  test.concurrent.skipIf(isWindows)("stdout listens for the size of its terminal on the real process", async () => {
+    const script = `
+      const { process } = globalThis;
+      globalThis.process = {};
+      process.stdout.write("made,");
+      for (const end = Date.now() + 20_000; process.stdout.columns === 80 && Date.now() < end;) await Bun.sleep(1);
+      process.stdout.write(process.stdout.columns + "x" + process.stdout.rows);`;
+    const cmd = [bunExe(), "--useJSThreads", "-e", script];
+    expect(await runOnTerminal(cmd, "made,")).toEqual({ output: "made,100x50", exitCode: 0 });
+  });
 
   test.concurrent("a thread is the first to load node:worker_threads, and a thread of its Worker prints", async () => {
     const files = {
@@ -394,14 +436,35 @@ describe("bun compile", () => {
   testCases(() => [executable]);
 
   /** For the paths that a module only takes where the compiler knows the members of its classes. */
-  async function compileAndRun(source: string) {
+  async function compileAndRun(source: string, start: (cmd: string[]) => Promise<object> = cmd => run(cmd)) {
     using dir = tempDir("threads-nodejs", { "main.mjs": source });
     const outfile = join(String(dir), isWindows ? "main.exe" : "main");
     expect(await run([bunExe(), "compile", join(String(dir), "main.mjs"), "--outfile", outfile])).toMatchObject({
       exitCode: 0,
     });
-    return await run([outfile]);
+    return await start([outfile]);
   }
+
+  test.skipIf(isWindows)(
+    "threads that race for the size of a terminal leave one listener for each stream",
+    async () => {
+      // All that this asks of its stream can be answered without the whole stream.
+      const source = `
+      const gate = { waiting: 8 };
+      const columns = await Promise.all(Array.from({ length: 8 }, () => new Thread(() => {
+        if (Atomics.sub(gate, "waiting", 1) === 1) Atomics.notify(gate, "waiting");
+        for (let waiting; (waiting = Atomics.load(gate, "waiting")) !== 0;) Atomics.wait(gate, "waiting", waiting);
+        return process.stdout.columns + process.stderr.columns;
+      }).asyncJoin()));
+      process.stdout.write(columns + "," + process.listenerCount("SIGWINCH") + ",");
+      for (const end = Date.now() + 20_000; process.stdout.columns === 80 && Date.now() < end;) await Bun.sleep(1);
+      process.stdout.write([process.stdout, process.stderr].map(it => it.columns + "x" + it.rows) + ",done");`;
+      const sizes = Array(8).fill("160").join();
+      const output = `${sizes},2,100x50,100x50,done`;
+      expect(await compileAndRun(source, cmd => runOnTerminal(cmd, sizes))).toEqual({ output, exitCode: 0 });
+    },
+    240_000,
+  );
 
   test("a `for await` that another thread resumes goes on reading its Readable", async () => {
     const source = `

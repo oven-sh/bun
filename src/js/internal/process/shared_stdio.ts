@@ -244,6 +244,19 @@ function createStreamOfWorker(
   return stream;
 }
 
+const terminals: any[] = [undefined, undefined, undefined];
+
+/**
+ * Threads can race to make process.stdout or process.stderr. The answer is what the first of them made, and only its
+ * listener stays. It is there before another thread gets the stream. The program can have replaced the global `process`.
+ */
+function keepFirstTerminal<T extends object>(process: any, fd: number, made: T, refreshSize: () => void): T {
+  process.on("SIGWINCH", refreshSize);
+  const kept = require("internal/threads").exclusively(() => (terminals[fd] ??= made));
+  if (kept !== made) process.off("SIGWINCH", refreshSize);
+  return kept;
+}
+
 export default {
   writeForConsole,
   createSink,
@@ -251,4 +264,5 @@ export default {
   warnOnce,
   warnOfDroppedMessage,
   createStreamOfWorker,
+  keepFirstTerminal,
 };

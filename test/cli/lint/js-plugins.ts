@@ -23,15 +23,20 @@ export async function lint(
   variables: Record<string, string> = {},
 ) {
   using dir = (variables.BUN_CONFIG_REGISTRY ? autoInstallTempDir : tempDir)("bun-lint-js-plugins", files);
+  // Into a file: at a pipe a run that prints megabytes would wait, against its limit, for this process, which the other
+  // tests of the group keep busy.
+  using reports = tempDir("bun-lint-report", {});
+  const report = Bun.file(join(String(reports), "report"));
   await using proc = spawn({
     cmd: [bunExe(), "lint", ...(args.includes("--threads") ? [] : ["--threads", "2"]), ...args],
     env: { ...env, ...variables },
     cwd: String(dir),
     stdin: "ignore",
-    stdout: "pipe",
+    stdout: report,
     stderr: "pipe",
   });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  const stdout = await report.text();
   // If a run fails or crashes, the assertion that fails is often about something else, so print the real cause.
   if (exitCode !== 0 && exitCode !== 1) console.error(`bun lint ${args.join(" ")}: exit code ${exitCode}\n${stderr}`);
   return {

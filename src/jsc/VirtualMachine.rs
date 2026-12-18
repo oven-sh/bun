@@ -23,6 +23,7 @@ use crate::lazy_transpiler::LazyTranspiler;
 use crate::module_loader::{self as ModuleLoader, FetchFlags};
 use crate::rare_data::RareData;
 use crate::resolved_source::ModuleSystem;
+use crate::resolver_jsc::path_without_query;
 use crate::runtime_transpiler_cache::RuntimeTranspilerCache;
 use crate::saved_source_map::SavedSourceMap;
 use crate::webcore::DomContext;
@@ -4473,7 +4474,8 @@ impl VirtualMachine {
         let top_level_dir = self.top_level_dir();
         let source_to_use: &[u8] = if !is_special_source {
             if is_a_file_path {
-                bun_resolver::fs::PathName::init(source).dir_with_trailing_slash()
+                bun_resolver::fs::PathName::init(path_without_query(source))
+                    .dir_with_trailing_slash()
             } else {
                 source
             }
@@ -4939,7 +4941,8 @@ impl VirtualMachine {
             // The message is that of `bun run`, which finds the file beside the importer. What helps here is another thing.
             let importer = normalize_source(source);
             let folder = match is_a_file_path {
-                true => bun_resolver::fs::PathName::init(importer).dir_with_trailing_slash(),
+                true => bun_resolver::fs::PathName::init(path_without_query(importer))
+                    .dir_with_trailing_slash(),
                 false => importer,
             };
             let resolver = &jsc_vm.transpiler.get().resolver;

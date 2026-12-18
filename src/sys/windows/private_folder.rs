@@ -641,24 +641,27 @@ fn find_or_make_own_folder(preferred: &[u8]) -> Option<Vec<u8>> {
 
 /// Windows makes it along with the container, and sets `TEMP` to it: `AppData\Local\Packages\<container>\AC\Temp` in the profile.
 fn find_folder_of_container(user: &User) -> Option<Vec<u8>> {
-    let path = bun_core::strings::to_utf8_alloc(&super::getenv_w(bun_core::wstr!("TEMP"))?);
+    let temp = bun_core::strings::to_utf8_alloc(&super::getenv_w(bun_core::wstr!("TEMP"))?);
+    let access = win32::READ_CONTROL | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY;
+    let handle = Folder::open_for(access, SHARE_ALL_BUT_DELETION, &temp)?;
+    if !is_plain_folder(&handle) || !user.alone_has(RIGHTS_TO_CHANGE, handle.as_raw_handle()) {
+        return None;
+    }
     let profile = bun_core::strings::to_utf8_alloc(&profile_directory().ok()?);
     let packages = join(&profile, r"AppData\Local\Packages");
-    if bun_paths::is_parent_or_equal(&packages, &path) != bun_paths::ParentEqual::Parent {
-        return None;
-    }
-    let is_of_container = matches!(
-        bun_paths::components(&path[packages.len()..]).collect::<Vec<_>>()[..],
-        [name, b"AC", b"Temp"] if name != b".."
-    );
-    if !is_of_container {
-        return None;
-    }
-    let access = win32::READ_CONTROL | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY;
-    let handle = Folder::open_for(access, SHARE_ALL_BUT_DELETION, &path)?;
-    let belongs_to_user =
-        is_plain_folder(&handle) && user.alone_has(RIGHTS_TO_CHANGE, handle.as_raw_handle());
-    belongs_to_user.then_some(path)
+    let is_of_container = |path: &Vec<u8>| {
+        bun_paths::is_parent_or_equal(&packages, path) == bun_paths::ParentEqual::Parent
+            && matches!(
+                bun_paths::components(&path[packages.len()..]).collect::<Vec<_>>()[..],
+                [name, b"AC", b"Temp"] if name != b".."
+            )
+    };
+    // `TEMP` can have short names in it or lead through a link.
+    let without_links = query_path(&handle);
+    [Some(temp), without_links]
+        .into_iter()
+        .flatten()
+        .find(is_of_container)
 }
 
 fn find_own_folder(user: &User) -> Option<Vec<u8>> {

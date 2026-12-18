@@ -1,6 +1,15 @@
 import { describe, expect, test } from "bun:test";
-import { isWindows, tempDir } from "harness";
-import { copyFileSync, cpSync, promises, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { bunEnv, bunExe, isLinux, isWindows, tempDir } from "harness";
+import {
+  copyFileSync,
+  cpSync,
+  promises,
+  readFileSync,
+  statSync,
+  truncateSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 
 // A file that is written again is opened without O_TRUNC, and gets its size afterwards.
@@ -9,7 +18,9 @@ const ways: Record<string, (path: string, text: string, source: string) => unkno
   "fs.writeFileSync() with bytes": (path, text) => writeFileSync(path, Buffer.from(text)),
   "fs.promises.writeFile()": (path, text) => promises.writeFile(path, text),
   "fs.copyFileSync()": (path, _, source) => copyFileSync(source, path),
+  "fs.promises.copyFile()": (path, _, source) => promises.copyFile(source, path),
   "fs.cpSync()": (path, _, source) => cpSync(source, path),
+  "fs.promises.cp()": (path, _, source) => promises.cp(source, path),
   "Bun.write() with text": (path, text) => Bun.write(path, text),
   "Bun.write() with bytes": (path, text) => Bun.write(path, Buffer.from(text)),
   "Bun.write() with a file": (path, _, source) => Bun.write(path, Bun.file(source)),
@@ -50,4 +61,75 @@ test.skipIf(isWindows)("a file that has no size can be written", async () => {
   writeFileSync("/dev/null", "text");
   await promises.writeFile("/dev/null", "text");
   expect(await Bun.write("/dev/null", "text")).toBe(4);
+});
+
+// Runs a command with a file system of 2 MB at `small`, where a user may mount one.
+const inSmallDisk = (...command: string[]) => [
+  ...["unshare", "--user", "--map-root-user", "--mount", "sh", "-c"],
+  'mount -t tmpfs -o size=2m tmpfs small && exec "$0" "$@"',
+  ...command,
+];
+const canFillDisk = (() => {
+  if (!isLinux) return false;
+  using dir = tempDir("small-disk", { small: {} });
+  try {
+    return Bun.spawnSync({ cmd: inSmallDisk("true"), cwd: String(dir), stdio: ["ignore", "ignore", "ignore"] }).success;
+  } catch {
+    return false;
+  }
+})();
+
+const copies = Object.keys(ways).filter(way => /cp|copy|with a file/i.test(way));
+describe.skipIf(!canFillDisk).concurrent("a copy that fills the disk leaves only what it has copied", () => {
+  test.each(copies)("%s", async way => {
+    using dir = tempDir("copy-fills-disk", {
+      small: {},
+      source: Buffer.alloc(6_000_000, "new"),
+      "copy.mjs": `
+        import { copyFileSync, cpSync, promises, readFileSync, writeFileSync } from "node:fs";
+        const source = readFileSync("source");
+        for (const before of [0, 1_000_000]) {
+          writeFileSync("small/target", Buffer.alloc(before, "old"));
+          let code;
+          try {
+            await (${ways[way]})("small/target", "", "source");
+          } catch (error) {
+            code = error.code;
+          }
+          const target = readFileSync("small/target");
+          console.log(code, target.length > 0, target.length < source.length, target.equals(source.subarray(0, target.length)));
+        }
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: inSmallDisk(bunExe(), "copy.mjs"),
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: "ENOSPC true true true\n".repeat(2),
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+});
+
+test.skipIf(isWindows)("Bun.write() of a file that gets shorter meanwhile leaves only what it has copied", async () => {
+  using dir = tempDir("copy-of-shorter-file", {});
+  const [source, target] = ["source", "target"].map(name => join(String(dir), name));
+  const text = Buffer.alloc(8 * 1024 * 1024, "n");
+  for (let round = 0; round < 12; round++) {
+    writeFileSync(source, text);
+    const written = Bun.write(target, Bun.file(source));
+    // At another point of the copy each time.
+    const start = performance.now();
+    while (performance.now() - start < round / 10);
+    truncateSync(source, 64 * 1024);
+    await written;
+    const copy = readFileSync(target);
+    expect(copy.equals(text.subarray(0, copy.length))).toBe(true);
+  }
 });

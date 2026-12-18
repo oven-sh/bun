@@ -264,6 +264,8 @@ impl CopyFile {
         if max_length == 0 {
             return Ok(0);
         }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let mut is_preallocated = false;
         // BSD fstat on a pipe reports bytes currently buffered in st_size;
         // only a regular-file st_size is a length.
         if stat.st_size > 0 && bun_sys::S::ISREG(mode) {
@@ -276,6 +278,7 @@ impl CopyFile {
             if self.opens_destination() && max_length > PREALLOCATE_LENGTH && max_length != MAX_SIZE
             {
                 let _ = bun_sys::preallocate_file(dest.native(), 0, max_length as i64);
+                is_preallocated = true;
             }
         }
         #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -296,8 +299,15 @@ impl CopyFile {
             } else {
                 return Err(unsupported_non_regular_file_error());
             };
-            seek_or_skip(src, self.offset)?;
-            Ok(self.copy_in_kernel(syscall, src, dest, max_length)?)
+            let mut copied = 0;
+            let result = seek_or_skip(src, self.offset)
+                .and_then(|()| self.copy_in_kernel(syscall, src, dest, max_length, &mut copied));
+            if is_preallocated && copied < max_length {
+                // It failed, or the source has become shorter.
+                bun_sys::cut_to_written(dest, copied);
+            }
+            result?;
+            Ok(copied)
         }
 
         #[cfg(any(target_os = "macos", target_os = "freebsd"))]
@@ -346,7 +356,8 @@ impl CopyFile {
         src: Fd,
         dest: Fd,
         max_length: SizeType,
-    ) -> bun_sys::Result<SizeType> {
+        copied: &mut SizeType,
+    ) -> bun_sys::Result<()> {
         use bun_sys::{E, linux};
 
         // fstat() on a FIFO, a character device or a socket reports 0: copy chunks until EOF.
@@ -356,7 +367,6 @@ impl CopyFile {
         } else {
             max_length as usize
         };
-        let mut copied: SizeType = 0;
         let mut may_clear_append = self.destination_is_atty;
 
         // Without copy_file_range(), sendfile() and splice() are probably missing too.
@@ -371,38 +381,38 @@ impl CopyFile {
 
             match bun_sys::get_errno(written) {
                 E::SUCCESS => {
-                    copied += written as SizeType;
+                    *copied += written as SizeType;
                     if !unknown_size {
                         remain = remain.saturating_sub(written as usize);
                     }
                     if written == 0 || remain == 0 {
-                        return Ok(copied);
+                        return Ok(());
                     }
                 }
                 E::ENOSYS | E::EXDEV | E::ENOTSUP => supported = false,
                 // make sets O_APPEND on stdout, which sendfile() refuses: https://kylelaker.com/2018/08/31/stdout-oappend.html
                 E::EINVAL if core::mem::take(&mut may_clear_append) && clear_append(dest) => {}
                 // eCryptfs, for one, or a descriptor that the syscall does not work with: copy_file_range() refuses O_APPEND.
-                E::EINVAL | E::EBADF if copied == 0 => supported = false,
+                E::EINVAL | E::EBADF if *copied == 0 => supported = false,
                 errno => return Err(bun_sys::Error::from_code(errno, syscall.tag())),
             }
         }
 
         if self.opens_destination() && self.max_length == MAX_SIZE {
             let size = if unknown_size { 0 } else { remain };
-            read_write_loop(src, dest, size, &mut copied)?;
+            read_write_loop(src, dest, size, copied)?;
         } else {
             let cap = if unknown_size {
                 MAX_SIZE
             } else {
                 remain as SizeType
             };
-            read_write_loop_capped(src, dest, cap, &mut copied)?;
+            read_write_loop_capped(src, dest, cap, copied)?;
         }
         if self.opens_destination() {
-            bun_sys::cut_to_written(dest, copied as u64);
+            bun_sys::cut_to_written(dest, *copied);
         }
-        Ok(copied)
+        Ok(())
     }
 }
 

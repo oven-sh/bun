@@ -4638,7 +4638,6 @@ impl NodeFS {
                 broke = true;
                 break 'toplevel;
             }
-            *wrote += amt as u64;
             remain = remain.saturating_sub(amt as u64);
 
             let mut slice = read.filled();
@@ -4657,6 +4656,7 @@ impl NodeFS {
                     broke = true;
                     break 'toplevel;
                 }
+                *wrote += written as u64;
                 slice = &slice[written..];
             }
         }
@@ -4678,7 +4678,6 @@ impl NodeFS {
                 if amt == 0 {
                     break;
                 }
-                *wrote += amt as u64;
 
                 let mut slice = read.filled();
                 while !slice.is_empty() {
@@ -4692,6 +4691,7 @@ impl NodeFS {
                             });
                         }
                     };
+                    *wrote += written as u64;
                     slice = &slice[written..];
                     if written == 0 {
                         break 'outer;

@@ -483,7 +483,7 @@ const casesOfCookies: Case[] = [
 
 // node_fs.rs opendir() | dir_read(), node_fs_dir.rs. The store of differential.test.ts hands a handle only to a row that names its class, which the reads and the closes do not: there they refuse.
 // The rows of opendir do open folders there: those of mkdir are called before them, and from then on most strings of the store name one. Nobody closes their handles.
-// Only a Dir of internal/fs/dir holds a handle, and one that is collected while it is open warns. Closed, it is of its class all the same.
+// Only a Dir of node:fs holds a handle, and one that is collected while it is open warns. Closed, it is of its class all the same.
 function closedHandle(handle: unknown): Seen[] {
   fileSystem().dirCloseSync(handle);
   return [{ value: handle }];

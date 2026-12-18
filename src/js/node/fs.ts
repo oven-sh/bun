@@ -1,8 +1,14 @@
 // Hardcoded module "node:fs"
 import type { Stats as StatsType } from "fs";
+type PathLike = $Node.PathLike;
+/** With the encoding "buffer" an entry of a Dir is the name alone. */
+type DirEntry = $Node.Dirent | Buffer;
+/** A callback of the program's, or one that `guardCallback` made of it. */
+type Callback<Results extends unknown[] = []> = (error: Error | null, ...results: Partial<Results>) => unknown;
 const types = require("node:util/types");
 const {
   validateFunction,
+  validateInteger,
   validateEncoding,
   getValidatedPath,
   throwIfNullBytesInFileName,
@@ -22,8 +28,6 @@ function lazyGlob() {
 }
 
 const { guardCallback, kCustomPromisifyArgsSymbol } = require("internal/shared");
-// Loaded with node:fs, not at the first use: `fs.Dir` is a data property, as in node.
-const { Dir, checkOptions, copyOptions, openDir } = require("internal/fs/dir");
 
 // Captured at load: a process.nextTick that user code replaces later (fake timers) must not hold back fs callbacks.
 const nextTick = process.nextTick;
@@ -627,7 +631,7 @@ var access = function access(path, mode, callback?) {
     }
     validateFunction(callback, "callback");
     // Unlike node, an invalid `bufferSize` throws here and not when the directory has been opened.
-    openDir(path, copyOptions(options), wrapFsCallback(callback));
+    openDir(path, copyDirOptions(options), wrapFsCallback(callback));
   };
 
 var kCustomPromisifiedSymbol = Symbol.for("nodejs.util.promisify.custom");
@@ -1011,10 +1015,243 @@ function _toUnixTimestamp(time: any, name = "time") {
   throw $ERR_INVALID_ARG_TYPE(name, "number or Date", time);
 }
 
+interface DirOptions {
+  encoding: string | null | undefined;
+  bufferSize: number | undefined;
+  /** As the caller wrote it, neither checked nor converted here: each read gives it to the binding, which refuses what is neither `undefined` nor a boolean. */
+  recursive: unknown;
+}
+
+/** As node's getOptions, which runs before the directory is opened: `copyDirOptions` without the check of `bufferSize`. */
+function checkDirOptions(options) {
+  if (options != null && typeof options !== "object" && typeof options !== "string") {
+    throw $ERR_INVALID_ARG_TYPE("options", "object", options);
+  }
+  // node's getOptions: a string is encoding shorthand
+  if (typeof options === "string") options = { encoding: options };
+  const encoding = options?.encoding;
+  if (encoding != null && encoding !== "buffer" && !Buffer.isEncoding(encoding)) {
+    throw $ERR_INVALID_ARG_VALUE("encoding", encoding, "is invalid encoding");
+  }
+  return { encoding, bufferSize: options?.bufferSize, recursive: options?.recursive };
+}
+
+/** The options of a Dir, checked and copied: what the caller does to its object afterwards does not reach the Dir. */
+function copyDirOptions(options): DirOptions {
+  const copy = checkDirOptions(options);
+  const { bufferSize } = copy;
+  if (bufferSize !== undefined) validateInteger(bufferSize, "options.bufferSize", 1);
+  return copy;
+}
+
+// A program that opens a folder for each entry it is handed (`copy` of fs-extra) asks for every folder of a level of
+// its tree at once. The thread pool would open them all before it reads the first one, and each one that is open holds
+// a descriptor. So the pool has no more than this many opens at a time, and the reads that end a folder run between them.
+const maxDirsOpening = 64;
+let dirsOpening = 0;
+type WaitingDir = [path: string, options: DirOptions, callback: Callback<[Dir]>];
+let dirsWaiting: { push(open: WaitingDir): void; shift(): WaitingDir | undefined } | undefined;
+
+/** `fs.opendir`, once the options are copied and the callback is guarded: the thread pool opens `path`, and `callback` gets the Dir of what it opened. */
+function openDir(path: PathLike, options: DirOptions, callback: Callback<[Dir]>) {
+  // Only a string without a NUL waits for its turn: nothing changes it meanwhile, and the binding throws for no other string.
+  if (dirsOpening >= maxDirsOpening && typeof path === "string" && path.indexOf("\u0000") === -1) {
+    (dirsWaiting ??= new (require("internal/fifo"))()).push([path, options, callback]);
+    return;
+  }
+  fs.opendirCb(onDirOpened.bind(undefined, path, options, callback), path);
+  dirsOpening++;
+}
+
+function onDirOpened(path: PathLike, options: DirOptions, callback: Callback<[Dir]>, err: Error | null, handle) {
+  dirsOpening--;
+  const next = dirsWaiting?.shift();
+  if (next !== undefined) {
+    try {
+      openDir(next[0], next[1], next[2]);
+    } catch (error) {
+      nextTick(next[2], error);
+    }
+  }
+  if (err) callback(err);
+  else callback(null, new Dir(handle, path, options));
+}
+
+class Dir {
+  /** What the constructor got. The binding refuses what is not a handle of its own. */
+  #handle: $Bindgen.DirHandle;
+  #path: PathLike;
+  #encoding: string | null | undefined;
+  #bufferSize: number | undefined;
+  #recursive: unknown;
+  /** The entries that one native read answered, once there is one. #entriesIdx is the next. */
+  #entries: DirEntry[] | null = null;
+  #entriesIdx = 0;
+  /** The read that reached the end has closed the directory: the handle holds nothing more. */
+  #ended = false;
+  #closed = false;
+
+  constructor(handle, path: PathLike, options?) {
+    if ($isUndefinedOrNull(handle)) throw $ERR_MISSING_ARGS("handle");
+    const { encoding, bufferSize, recursive } = copyDirOptions(options);
+    this.#handle = handle;
+    this.#path = path;
+    this.#encoding = encoding;
+    this.#bufferSize = bufferSize;
+    this.#recursive = recursive;
+  }
+
+  // Number of in-flight async operations: sync ops throw while > 0, and async ops queue behind #pendingOp.
+  #pendingCount = 0;
+  #pendingOp: Promise<any> | null = null;
+
+  #dirConcurrentError() {
+    return $ERR_DIR_CONCURRENT_OPERATION(
+      "Cannot do synchronous work on directory handle with concurrent asynchronous operations",
+    );
+  }
+
+  #enqueue<T>(run: () => T | Promise<T>): Promise<T> {
+    const prev = this.#pendingOp;
+    let p: Promise<T>;
+    if (prev) {
+      p = prev.then(run, run);
+    } else {
+      try {
+        const r = run();
+        p = $isPromise(r) ? r : Promise.$resolve(r);
+      } catch (e) {
+        p = Promise.$reject(e);
+      }
+    }
+    this.#pendingCount++;
+    this.#pendingOp = p;
+    const done = this.#opDone.bind(this);
+    p.then(done, done);
+    return p;
+  }
+
+  readSync() {
+    if (this.#closed) throw $ERR_DIR_CLOSED();
+    if (this.#pendingCount > 0) throw this.#dirConcurrentError();
+
+    const entries = this.#entries;
+    if (entries !== null) {
+      const index = this.#entriesIdx;
+      if (index < entries.length) {
+        this.#entriesIdx = index + 1;
+        return entries[index];
+      }
+    }
+    if (this.#ended) return null;
+    this.#fill(fs.dirReadSync(this.#handle, this.#encoding, this.#bufferSize, this.#recursive));
+    return this.readSync();
+  }
+
+  read(cb?: Callback<[entry: DirEntry | null]>): any {
+    if (!$isUndefinedOrNull(cb)) {
+      validateFunction(cb, "callback");
+      cb = guardCallback(cb);
+      // node's callback overload returns undefined (like close(cb) below)
+      settleCallback(this.read(), cb);
+      return;
+    }
+
+    return this.#enqueue(this.#readOp.bind(this));
+  }
+
+  #opDone() {
+    if (--this.#pendingCount === 0) this.#pendingOp = null;
+  }
+
+  #readOp(): DirEntry | null | Promise<DirEntry | null> {
+    if (this.#closed) throw $ERR_DIR_CLOSED();
+    const entries = this.#entries;
+    if (entries !== null) {
+      const index = this.#entriesIdx;
+      if (index < entries.length) {
+        this.#entriesIdx = index + 1;
+        return entries[index];
+      }
+    }
+    if (this.#ended) return null;
+    return fs
+      .dirRead(this.#handle, this.#encoding, this.#bufferSize, this.#recursive)
+      .then(this.#onEntries.bind(this));
+  }
+
+  #onEntries(entries: (DirEntry | null)[]): DirEntry | null | Promise<DirEntry | null> {
+    this.#fill(entries);
+    return this.#readOp();
+  }
+
+  /** Takes what one native read answered: `null` follows the last entry of the directory. */
+  #fill(entries: (DirEntry | null)[]) {
+    const last = entries.length - 1;
+    if (entries[last] === null) {
+      this.#ended = true;
+      entries.length = last;
+    }
+    this.#entries = entries as DirEntry[];
+    this.#entriesIdx = 0;
+  }
+
+  #closeOp() {
+    if (this.#closed) throw $ERR_DIR_CLOSED();
+    this.#closed = true;
+    if (!this.#ended) return fs.dirClose(this.#handle);
+  }
+
+  close(cb?: Callback) {
+    if (!$isUndefinedOrNull(cb)) {
+      validateFunction(cb, "callback");
+      cb = guardCallback(cb);
+      settleCallbackWithNull(this.close()!, cb);
+      return;
+    }
+    return this.#enqueue(this.#closeOp.bind(this));
+  }
+
+  closeSync() {
+    if (this.#closed) throw $ERR_DIR_CLOSED();
+    if (this.#pendingCount > 0) throw this.#dirConcurrentError();
+    this.#closed = true;
+    if (!this.#ended) fs.dirCloseSync(this.#handle);
+  }
+
+  // As in node, a closed Dir is disposed of without ERR_DIR_CLOSED: `using` goes with a close() of the program's.
+  [Symbol.dispose]() {
+    if (this.#closed) return;
+    this.closeSync();
+  }
+
+  async [Symbol.asyncDispose]() {
+    if (this.#closed) return;
+    await this.close();
+  }
+
+  get path() {
+    if (!(#path in this)) throw $ERR_INVALID_THIS("Dir");
+    return this.#path;
+  }
+
+  async *[Symbol.asyncIterator]() {
+    try {
+      let entry;
+      while ((entry = await this.read()) !== null) {
+        yield entry;
+      }
+    } finally {
+      // As node does when the iteration ends or is left. close() queues, so it does not throw under a read in flight.
+      if (!this.#closed) await this.close();
+    }
+  }
+}
+
 function opendirSync(path, options) {
   // TODO: validatePath
   // validateString(path, "path");
-  options = checkOptions(options);
+  options = checkDirOptions(options);
   const handle = fs.opendirSync(path);
   try {
     return new Dir(handle, path, options);

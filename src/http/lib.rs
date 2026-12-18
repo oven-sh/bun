@@ -3231,7 +3231,8 @@ impl<'a> HTTPClient<'a> {
                             }
                             // A short `socket.write()` already polls for writable.
                             crate::send_file::Status::Again if copy => {}
-                            crate::send_file::Status::Again => {
+                            crate::send_file::Status::Again
+                            | crate::send_file::Status::NextTurn => {
                                 uws::SocketTCP::from_any(socket.socket)
                                     .mark_needs_more_for_sendfile();
                             }
@@ -3298,6 +3299,10 @@ impl<'a> HTTPClient<'a> {
                                     return self.close_and_fail::<IS_SSL>(err, socket);
                                 }
                                 crate::send_file::Status::Again => {}
+                                crate::send_file::Status::NextTurn => {
+                                    uws::SocketTCP::from_any(socket.socket)
+                                        .mark_needs_more_for_sendfile();
+                                }
                             }
                         }
                     }

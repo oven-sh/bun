@@ -511,6 +511,15 @@ export default b.declarations(
     uses: { limit: converted, below: b.inspected },
     implementation: b.generic,
   }),
+  // Answers what Error.prepareStackTrace returns.
+  b.static(cpp("FormatStackTraceForJS.cpp", "jsFunctionCaptureStack"), {
+    args: { extraFrames: b.any },
+    returns: b.any,
+    capability: "js",
+    throws: true,
+    uses: { extraFrames: converted },
+    implementation: b.generic,
+  }),
   // Answers the handle of the native source that the stream holds, if it has one that nothing has read from.
   b.static(cpp("streams/BunStreamConsumers.cpp", "jsFunctionTransferToNativeReadableStream"), {
     args: { stream: b.any.optional },

@@ -906,6 +906,22 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionCaptureCallSites, (JSC::JSGlobalObject * lexi
     RELEASE_AND_RETURN(scope, JSValue::encode(createRemappedCallSites(vm, defaultGlobalObject(lexicalGlobalObject), lexicalGlobalObject, stackTrace)));
 }
 
+// (extraFrames): what `new Error().stack` would be if Error.stackTraceLimit were that much higher.
+JSC_DEFINE_HOST_FUNCTION(jsFunctionCaptureStack, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    double extraFrames = callFrame->argument(0).toIntegerOrInfinity(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    unsigned limit = clampTo<unsigned>(globalObject->stackTraceLimit().value_or(0) + extraFrames);
+
+    auto* error = JSC::ErrorInstance::create(vm, globalObject->errorStructure(), String(), JSValue());
+    WTF::Vector<JSC::StackFrame> stackTrace;
+    vm.interpreter.getStackTrace(error, stackTrace, 1, limit);
+    error->setStackFrames(vm, WTF::move(stackTrace));
+    RELEASE_AND_RETURN(scope, JSValue::encode(error->get(globalObject, vm.propertyNames->stack)));
+}
+
 JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
 {
     Zig::GlobalObject* globalObject = static_cast<Zig::GlobalObject*>(lexicalGlobalObject);

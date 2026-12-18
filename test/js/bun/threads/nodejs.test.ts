@@ -198,6 +198,43 @@ describe("bun --useJSThreads", () => {
     expect(exitCode).toBe(0);
   });
 
+  test.concurrent("--trace-env-js-stack prints the same frames with threads", async () => {
+    const files = {
+      "main.js": `
+        function read(depth) { return [depth ? read(depth - 1) : process.env.KEY]; }
+        async function inner() { await 0; read(20); }
+        async function outer() { await inner(); }
+        async function withLimits() {
+          for (const value of [10, 0, 2, Infinity]) {
+            Error.stackTraceLimit = value;
+            await outer();
+          }
+        }
+        function check() {
+          const { Error } = globalThis;
+          globalThis.Error = function () { return new Error(); };
+          Error.stackTraceLimit = 10;
+          Error.prepareStackTrace = error => (console.log(Error.stackTraceLimit), error.stack);
+          read(20);
+        }
+        withLimits().then(() => globalThis.Thread && new Thread(check).join());`,
+    };
+    const [plain, threaded] = await Promise.all(
+      [[], ["--useJSThreads"]].map(async flags => {
+        const { stderr, ...rest } = await run(
+          [bunExe(), ...flags, "--trace-env", "--trace-env-js-stack", "main.js"],
+          files,
+        );
+        const traces = stderr.split("[--trace-env] ").filter(trace => trace.startsWith('get "KEY"'));
+        return { ...rest, traces: traces.map(trace => trace.replace(/\(.*main\.js/g, "(").match(/ at .*/g) ?? []) };
+      }),
+    );
+    const counts = threaded.traces.map(frames => frames.filter(frame => frame.startsWith(" at read ")).length);
+    expect(counts).toEqual([11, 1, 3, 21, 11]);
+    expect(plain).toEqual({ traces: threaded.traces.slice(0, 4), stdout: "", exitCode: 0 });
+    expect(threaded).toMatchObject({ stdout: "10\n", exitCode: 0 });
+  });
+
   test.concurrent.each(["main.cjs", "main.mjs"])("a late first tick of %s waits for the microtasks", async name => {
     const source = `
       new Thread(() => process.nextTick(() => {})).join();

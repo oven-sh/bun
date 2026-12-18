@@ -2038,7 +2038,10 @@ const cases = {
     const registry = new FinalizationRegistry(() => collected++);
     for (let i = 0; i < 40; i++) new Thread(() => registry.register(aborted(controller.signal, {}), i)).join();
     const [kept] = new Thread(() => [aborted(controller.signal, controller)]).join();
-    await pollUntil(() => (Bun.gc(true), collected === 40));
+    // Not in pollUntil(), which would collect in a microtask: the stack frame that it enters script from can hold what an
+    // earlier microtask has left there, such as the callback of the last cleanup. A timer has no such frame.
+    const timer = setInterval(() => Bun.gc(true), 1);
+    await pollUntil(() => collected === 40).finally(() => clearInterval(timer));
     registry.unregister(controller);
     controller.abort();
     await kept;

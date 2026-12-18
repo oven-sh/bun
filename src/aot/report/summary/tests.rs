@@ -20,7 +20,7 @@ type File<'f> = (&'f str, [u32; 3]);
 const MAIN: &str = "/p/main.ts";
 const DEPENDENCY: &str = "/p/node_modules/x/index.js";
 const RUNTIME: &str = "node:fs";
-const NOTHING_COUNTED: &str = "The compiler counted no property accesses in your code. A function that nothing calls isn't compiled, so this report doesn't cover it.\n";
+const NOTHING_COUNTED: &str = "The compiler counted no property accesses in your code. If nothing calls a function, it isn't compiled and this report doesn't cover it.\n";
 const MODULE_WITHOUT_TEXT: u32 = testing::RUNTIME + 1;
 const NO_LOCATION: SourceLocation = SourceLocation {
     module: ABSENT_WORD,

@@ -127,7 +127,7 @@ Aim for no warnings rather than 100%. Each access counts once, however often it 
 The report covers the code your program reaches from its entry point. A function that nothing calls isn't compiled, so its accesses aren't counted, even if it's exported. When no access in your code is counted, this line stands in place of the percentage:
 
 ```txt
-The compiler counted no property accesses in your code. A function that nothing calls isn't compiled, so this report doesn't cover it.
+The compiler counted no property accesses in your code. If nothing calls a function, it isn't compiled and this report doesn't cover it.
 ```
 
 The entry point of a library prints it if it only declares its exports. If it also runs code when it loads, such as a CommonJS `exports.name = value` assignment, it gets a percentage for that code alone. Either way, run the report on [an app that calls the exports](/compiler/libraries#publish-a-package-with-its-types) instead.

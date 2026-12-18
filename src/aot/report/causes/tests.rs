@@ -30,7 +30,7 @@ const HEADING: &str =
 const ONE_WARNING: &str = "1 warning: it slows down a loop. Fix it, then run this again.";
 const NO_WARNING: &str = "No warnings. Each note says when a fix is worth it.";
 /// Stands in place of the share of the program. A fixture without `access_counts` has it.
-const NOTHING_COUNTED: &str = "The compiler counted no property accesses in your code. A function that nothing calls isn't compiled, so this report doesn't cover it.";
+const NOTHING_COUNTED: &str = "The compiler counted no property accesses in your code. If nothing calls a function, it isn't compiled and this report doesn't cover it.";
 
 type Collector = fn(&ReportInput<'_>, &mut Vec<ReportEntry>);
 

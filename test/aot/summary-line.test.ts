@@ -198,7 +198,7 @@ export default greeting;
 
 const nothingToExplain = "Nothing to fix. The compiler found no slow code.";
 const nothingCounted =
-  "The compiler counted no property accesses in your code. A function that nothing calls isn't compiled, so this report doesn't cover it.";
+  "The compiler counted no property accesses in your code. If nothing calls a function, it isn't compiled and this report doesn't cover it.";
 const summaryLine = /^[\d.]+% of property accesses in (your code|packages) run at full speed /;
 const entryLine = /^(warn|note): /;
 const placeInProgram = /^ +at (.*[\\/])?(main\.ts|stock\.ts|helper\.js):\d+:\d+$/;

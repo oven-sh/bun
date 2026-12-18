@@ -1479,7 +1479,7 @@ const besidePackage = (text: string): Files => ({
 });
 
 const nothingCounted =
-  "The compiler counted no property accesses in your code. A function that nothing calls isn't compiled, so this report doesn't cover it.";
+  "The compiler counted no property accesses in your code. If nothing calls a function, it isn't compiled and this report doesn't cover it.";
 
 // What the report ends with for code that nothing calls, from the line about the program on.
 const uncalled: Record<string, { files: Files; entry?: string; closing: unknown[] }> = {

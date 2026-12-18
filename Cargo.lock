@@ -2106,6 +2106,7 @@ dependencies = [
  "bun_errno",
  "bun_opaque",
  "bun_paths",
+ "bun_simdutf_sys",
  "bun_sort",
  "bun_windows_sys",
  "bun_wyhash",

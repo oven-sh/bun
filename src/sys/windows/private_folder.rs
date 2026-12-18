@@ -1044,6 +1044,20 @@ mod tests {
         PathBuf::from(str::from_utf8(&folder.path).unwrap())
     }
 
+    /// Says once what it waits for. What `eprintln!` prints is held back until the test ends, which it doesn't if this waits forever.
+    fn wait_until(event: &str, is_over: impl Fn() -> bool) {
+        let start = std::time::Instant::now();
+        let mut has_said = false;
+        while !is_over() {
+            if !has_said && start.elapsed().as_secs() >= 10 {
+                has_said = true;
+                let text = format!("still waiting for {event}\n");
+                let _ = crate::File::borrow(&crate::Fd::stderr()).write_all(text.as_bytes());
+            }
+            std::thread::yield_now();
+        }
+    }
+
     #[test]
     fn a_folder_that_no_process_uses_is_used_again() {
         let (parent, shared) = create_parent("numbered-folders");
@@ -1091,9 +1105,9 @@ mod tests {
         assert_ne!(path_of(&make()), path);
         assert!(path.join("a").exists() && path.join("z").exists());
         program.wait().unwrap();
-        while path_of(&make()) != path {
-            std::thread::yield_now();
-        }
+        wait_until("tool.exe to end and let go of its folder", || {
+            path_of(&make()) == path
+        });
         assert!(is_empty(&path));
 
         // A folder that others can access stays.
@@ -1277,9 +1291,9 @@ mod tests {
         assert!(path.exists());
 
         drop(stdin.ours);
-        while path_of(&make()) != path {
-            std::thread::yield_now();
-        }
+        wait_until("the second cmd.exe to end and let go of the folder", || {
+            path_of(&make()) == path
+        });
         drop((shared, stdout));
         std::fs::remove_dir_all(&parent).unwrap();
     }

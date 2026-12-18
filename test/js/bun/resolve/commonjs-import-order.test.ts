@@ -353,7 +353,11 @@ test.concurrent("the test files of a run with --isolate", async () => {
 // require() of an ES module has the text of every file before the first one runs.
 const programsWithThrow: [title: string, a: string, printed: string][] = [
   ["isn't run again", ``, "a b1 undefined"],
-  ["isn't run again if its entry is deleted as well", `delete require.cache[require.resolve("./b.cjs")];`, "a b1 undefined"],
+  [
+    "isn't run again if its entry is deleted as well",
+    `delete require.cache[require.resolve("./b.cjs")];`,
+    "a b1 undefined",
+  ],
   ["isn't run again if another entry takes its place", replacesB, "a b1 undefined"],
   ["is the one that a later require() has run", `require("./b.cjs");`, "a b1 b2 b"],
 ];
@@ -364,14 +368,20 @@ const filesWithThrow = (a: string) => ({
   "b.cjs": `console.log("b" + ++globalThis.times); if (globalThis.times === 1) throw new Error(); exports.value = "b";`,
 });
 
-test.concurrent.each(programsWithThrow)("an imported file that threw in a require() before %s", async (_, a, printed) => {
-  expect(await run(["main.cjs"], filesWithThrow(a))).toEqual({ stdout: printed, stderr: "", exitCode: 0 });
-});
+test.concurrent.each(programsWithThrow)(
+  "an imported file that threw in a require() before %s",
+  async (_, a, printed) => {
+    expect(await run(["main.cjs"], filesWithThrow(a))).toEqual({ stdout: printed, stderr: "", exitCode: 0 });
+  },
+);
 
-test.concurrent.each(programsWithThrow)("in a Bun.ModuleGraph, an imported file that threw in a require() before %s", async (_, a, printed) => {
-  const files = { ...filesWithThrow(a), "graph.mjs": `await new Bun.ModuleGraph().import("./main.cjs");` };
-  expect(await run(["graph.mjs"], files)).toEqual({ stdout: printed, stderr: "", exitCode: 0 });
-});
+test.concurrent.each(programsWithThrow)(
+  "in a Bun.ModuleGraph, an imported file that threw in a require() before %s",
+  async (_, a, printed) => {
+    const files = { ...filesWithThrow(a), "graph.mjs": `await new Bun.ModuleGraph().import("./main.cjs");` };
+    expect(await run(["graph.mjs"], files)).toEqual({ stdout: printed, stderr: "", exitCode: 0 });
+  },
+);
 
 describe.concurrent.each(["--isolate", "--isolate=modules", "--parallel=1"])("%s", flag => {
   test.each(programsThatTakeBOut)("every test file gets a file %s", async (_, files, printed) => {
@@ -387,11 +397,14 @@ describe.concurrent.each(["--isolate", "--isolate=modules", "--parallel=1"])("%s
     });
   });
 
-  test.each(programsWithThrow)("in every test file, an imported file that threw in a require() before %s", async (_, a, printed) => {
-    const testFile = `import { test } from "bun:test"; test("runs", () => require("./main.cjs"));`;
-    const tests = { "1.test.js": testFile, "2.test.js": testFile };
-    const { stdout, stderr, exitCode } = await run(["test", flag], { ...filesWithThrow(a), ...tests });
-    const words = `${stdout}\n${stderr}`.split(/\s+/).filter(word => /^(a|b\d?|undefined)$/.test(word));
-    expect({ printed: words.join(" "), exitCode }).toEqual({ printed: `${printed} ${printed}`, exitCode: 0 });
-  });
+  test.each(programsWithThrow)(
+    "in every test file, an imported file that threw in a require() before %s",
+    async (_, a, printed) => {
+      const testFile = `import { test } from "bun:test"; test("runs", () => require("./main.cjs"));`;
+      const tests = { "1.test.js": testFile, "2.test.js": testFile };
+      const { stdout, stderr, exitCode } = await run(["test", flag], { ...filesWithThrow(a), ...tests });
+      const words = `${stdout}\n${stderr}`.split(/\s+/).filter(word => /^(a|b\d?|undefined)$/.test(word));
+      expect({ printed: words.join(" "), exitCode }).toEqual({ printed: `${printed} ${printed}`, exitCode: 0 });
+    },
+  );
 });

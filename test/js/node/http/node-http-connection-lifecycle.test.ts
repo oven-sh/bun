@@ -258,11 +258,20 @@ test("a CONNECT tunnel carries a request to the target and closes with it", asyn
 });
 
 test("200 sockets at once each get back what they sent", async () => {
-  const server = net.createServer(socket => void socket.pipe(socket));
+  // macOS holds at most 128 connections for a listener until accept() takes them (kern.ipc.somaxconn), and the
+  // server accepts none before the tick that dials has ended. XNU makes room for one more by dropping a handshake
+  // in progress, whose client then gets ECONNRESET. So the second half dials once the first is accepted.
+  let accepted = 0;
+  const firstHalfAccepted = Promise.withResolvers<void>();
+  const server = net.createServer(socket => {
+    if (++accepted === 100) firstHalfAccepted.resolve();
+    socket.pipe(socket);
+  });
   using _ = closing(server);
   const port = await listen(server);
   const results = await Promise.all(
     Array.from({ length: 200 }, async (_, i) => {
+      if (i >= 100) await firstHalfAccepted.promise;
       const sent = Buffer.alloc(1000 + i, String(i % 10)).toString();
       const client = net.connect(port, host);
       client.end(sent);

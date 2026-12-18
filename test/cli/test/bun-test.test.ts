@@ -3752,6 +3752,30 @@ describe.concurrent("a rejected promise that a test or hook leaves behind as it 
     expect(await run(file)).toEqual({ results: ["(pass) handles"], errors: [], betweenTests: 0, exitCode: 0 });
   });
 
+  test("fails the describe() whose callback left it, and not the tests that follow", async () => {
+    const file = `
+      ${next}
+      describe("first", async () => {
+        ${leave}
+        test("in first", () => {}, { retry: 1 });
+      });
+      describe("second", async () => {
+        await new Promise<void>(resolve => setTimeout(resolve, 5));
+        test("in second", () => {});
+      });
+      describe("last", async () => {
+        ${leave}
+        test("in last", () => {}, { retry: 1 });
+      });
+    `;
+    expect(await run(file)).toEqual({
+      results: ["(pass) next", "(pass) second > in second"],
+      errors: ["error: left", "error: left"],
+      betweenTests: 2,
+      exitCode: 1,
+    });
+  });
+
   // The timer of "a" ends it between the rejection and the handler of "b".
   test("doesn't cut short a concurrent test that is about to handle its promise", async () => {
     const file = `

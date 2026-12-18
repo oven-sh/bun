@@ -41,6 +41,10 @@ test/cli/test/coverage.test.ts: brackets are read as in a file that is not cover
 test/cli/test/coverage.test.ts: what is counted > "useDefineForClassFields": false
 # The build leaves these statements out, as docs/compiler/debugging.mdx says.
 test/cli/test/coverage.test.ts: what is counted > code that is left out without coverage, and says what kind of module the file is: mentions.js
+# A compiled file comes before what was loaded later, as docs/test/code-coverage.mdx says.
+test/cli/test/coverage.test.ts: the code that ran is not the text of the file > but for a worker, which has no plugins and loads it again
+test/cli/test/coverage.test.ts: the code that ran is not the text of the file > for some tests only, the last counts: ./a.test.ts ./b.test.ts
+test/cli/test/coverage.test.ts: the code that ran is not the text of the file > if it changes, and then: Bun.write(file, "Map;")
 # The build refuses these files.
 test/cli/test/coverage.test.ts: what is counted > // @bun @bun-cjs
 test/cli/test/coverage.test.ts: what is counted > a file that runs though TypeScript reports a syntax error

@@ -6,7 +6,7 @@ use bun_core::strings::{BOM, contains_char};
 use bun_paths::Path;
 use bun_sys::{Fd, File};
 
-use crate::Syntax;
+use crate::{Syntax, find_places};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
@@ -17,6 +17,7 @@ pub enum Origin {
 }
 
 /// What the counters are numbered by.
+#[derive(Clone)]
 pub(crate) struct Text {
     pub(crate) path: Box<[u8]>,
     pub(crate) origin: Origin,
@@ -45,6 +46,11 @@ impl Text {
 
     pub(crate) fn is_same(&self, other: &Text) -> bool {
         core::ptr::eq(self, other) || (self.syntax == other.syntax && self.bytes == other.bytes)
+    }
+
+    pub(crate) fn has_places_of(&self, other: &Text) -> bool {
+        self.is_same(other)
+            || find_places(self.syntax, &self.bytes) == find_places(other.syntax, &other.bytes)
     }
 }
 
@@ -79,6 +85,8 @@ pub(crate) struct Counts {
     pub(crate) counts: Vec<u64>,
     /// How many other texts the tests of a process have run since. The most if only a `Worker` has loaded it.
     pub(crate) age: u64,
+    /// The tests have run it as compiled code.
+    pub(crate) ran_compiled: bool,
 }
 
 fn add_up(sums: &mut [u64], counts: &[u64]) {
@@ -101,14 +109,19 @@ impl Files {
         };
         add_up(&mut same.counts, &new.counts);
         same.age = same.age.min(new.age);
+        same.ran_compiled |= new.ran_compiled;
     }
 
     pub(crate) fn all(&self) -> impl Iterator<Item = &Counts> {
         self.0.values().iter().flatten()
     }
 
-    pub(crate) fn by_path(&self) -> impl Iterator<Item = &[Counts]> {
-        self.0.values().iter().map(|it| &**it)
+    pub(crate) fn by_path(&mut self) -> impl Iterator<Item = &mut [Counts]> {
+        self.0.values_mut().iter_mut().map(|it| &mut **it)
+    }
+
+    pub(crate) fn take(&mut self, path: &[u8]) -> Option<Vec<Counts>> {
+        self.0.get_mut(path).map(core::mem::take)
     }
 }
 
@@ -154,6 +167,7 @@ impl Counts {
     pub(crate) fn encode(&self, out: &mut Vec<u8>) {
         out.extend(self.text.syntax.to_bytes());
         out.push(self.text.origin as u8);
+        write_number(out, self.ran_compiled.into());
         write_number(out, self.text.runs_as);
         write_number(out, self.age);
         for part in [&self.text.path, &self.text.bytes] {
@@ -168,6 +182,7 @@ impl Counts {
     pub(crate) fn decode(bytes: &[u8]) -> Option<Counts> {
         let (&[syntax @ .., origin], mut bytes) = bytes.split_first_chunk::<3>()?;
         let origin = *[Origin::Disk, Origin::Memory].get(origin as usize)?;
+        let ran_compiled = read_number(&mut bytes)? != 0;
         let (runs_as, age) = (read_number(&mut bytes)?, read_number(&mut bytes)?);
         let (path, text) = (read_bytes(&mut bytes)?, read_bytes(&mut bytes)?);
         let text = Arc::new(Text {
@@ -178,6 +193,11 @@ impl Counts {
         while !bytes.is_empty() {
             counts.push(read_number(&mut bytes)?);
         }
-        Some(Counts { text, counts, age })
+        Some(Counts {
+            text,
+            counts,
+            age,
+            ran_compiled,
+        })
     }
 }

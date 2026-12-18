@@ -150,6 +150,12 @@ describe.concurrent("bun test --changed", () => {
         0,
       ],
       [["a.test.ts"], ["--coverage-include=scr"], ["All files"], 1],
+      [
+        ["a.test.ts"],
+        ["--coverage", "--tsconfig-override=missing.json", "./a.test.ts"],
+        ["All files", "helper.ts", "util.ts"],
+        0,
+      ],
       [[], ["--coverage-include=src"], [], 0],
     ])(
       "is reported for changed files and what changed tests import: %j %j",

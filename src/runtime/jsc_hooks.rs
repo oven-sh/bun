@@ -4156,6 +4156,86 @@ fn transpile_error_value(
     }
 }
 
+/// What `bun test --coverage` runs of the file at `path` with the text `source`. Unlike a load, it saves nothing and calls no macro.
+pub(crate) fn transpile_as_loaded(
+    path: &[u8],
+    loader: Loader,
+    source: &[u8],
+) -> Option<Box<bun_code_coverage::CountedText>> {
+    use bun_bundler::transpiler::{ParseOptions, Transpiler};
+
+    let jsc_vm = VirtualMachine::get();
+    let (arena, log) = (bun_alloc::Arena::new(), bun_ast::Log::init());
+    let fs_path = Fs::Path::init(path);
+    let own_config = jsc_vm.log.redirect_to(&log, || {
+        (jsc_vm.transpiler).with_mut(|t| t.find_aot_package_config(path, loader))
+    });
+    let mut ast_memory = bun_ast::ASTMemoryAllocator::borrowing(&arena);
+    let _ast_scope = ast_memory.enter();
+    let virtual_source = bun_ast::Source::init_path_string(path, source);
+    let of_vm = jsc_vm.transpiler.get();
+    let mut transpiler = Box::new(Transpiler::for_worker(of_vm, of_vm.arena, of_vm.log()));
+    transpiler.options.no_macros = true;
+    let mut parse_options = ParseOptions {
+        arena: &arena,
+        log: &log,
+        path: fs_path,
+        loader,
+        dirname_fd: bun_sys::Fd::INVALID,
+        file_descriptor: None,
+        opened_file: None,
+        macro_remappings: Default::default(),
+        jsx: transpiler.options.jsx.clone(),
+        ts_config: transpiler.options.ts_config,
+        virtual_source: Some(&virtual_source),
+        data_url_body: None,
+        dont_bundle_twice: true,
+        allow_commonjs: true,
+        module_type: ModuleType::Unknown,
+        test_role: TestRunRole::Import,
+        coverage: None,
+        keep_json_and_toml_as_one_statement: true,
+        allow_bytecode_cache: false,
+        set_breakpoint_on_first_line: false,
+        runtime_transpiler_cache: None,
+        remove_cjs_module_wrapper: false,
+        macro_last_argument: None,
+        replace_exports: None,
+    };
+    if let Some(own) = own_config {
+        parse_options.apply_aot_package_config(&own);
+    }
+    let syntax = (loader, parse_options.ts_config);
+    let loading =
+        (jsc_vm.coverage.get()?).will_load(path, syntax, bun_code_coverage::Origin::Memory);
+    parse_options.coverage = Some(loading.add_counters());
+    let mut parsed = transpiler.parse(parse_options, None)?;
+    let counters = parsed.ast.coverage_counters?;
+    bun_bundler::Linker::link::<false, true>(
+        &log,
+        &transpiler.options,
+        &fs_path,
+        &mut parsed,
+        &jsc_vm.origin,
+        options::ImportPathFormat::AbsolutePath,
+    )
+    .ok()?;
+    let mut coverage = loading.will_print(loader, source, Some(counters));
+    let mut printer = bun_js_printer::BufferPrinter::init(bun_js_printer::BufferWriter::init());
+    transpiler
+        .print_with_source_map(
+            &arena,
+            parsed,
+            &mut printer,
+            bun_js_printer::Format::EsmAscii,
+            &Cell::new(None),
+            None,
+            Some(&mut coverage.placed),
+        )
+        .ok()?;
+    Some(coverage.finish(printer.ctx.get_written()))
+}
+
 /// BunCompiledModules.cpp. An error of the class that `bun run` throws at the import of a file of data that its parser refuses, with the place that the parser named at the build. Empty where the build kept nothing under the path.
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn Bun__compiledProgramErrorOfRefusedData(

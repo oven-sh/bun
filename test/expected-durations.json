@@ -10047,11 +10047,11 @@
     "windows-aarch64": 2500
   },
   "cli/test/test-aot-coverage.test.ts": {
-    "default": 1300,
-    "asan": 3200,
-    "musl": 400,
-    "windows": 2000,
-    "windows-aarch64": 2700
+    "default": 19000,
+    "asan": 55000,
+    "musl": 19000,
+    "windows": 42000,
+    "windows-aarch64": 42000
   },
   "cli/test/test-aot-deep-equality.test.ts": {
     "default": 900,

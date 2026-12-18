@@ -115,6 +115,7 @@ A file can change between two loads, and a [plugin](#plugins) can return differe
 
 - What only a `Worker` has loaded comes after what the tests have loaded. A `Worker` doesn't have the plugins of the tests.
 - If the processes of `--parallel` end with different code, Bun reports one version: the text of the file, if it is among them.
+- With `--aot`, Bun reports the text of the file if the tests ran it as compiled code.
 
 ## Coverage Thresholds
 

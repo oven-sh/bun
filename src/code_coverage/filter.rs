@@ -12,6 +12,7 @@ use bun_paths::Path;
 use bun_paths::portable::has_dot_dot;
 use bun_sys::Fd;
 
+use crate::CountedText;
 use crate::files::{can_be_on_disk, is_file};
 
 pub struct Project {
@@ -23,11 +24,13 @@ pub struct Project {
     pub is_compiled: bool,
     /// The module for this query does not have the code of the file.
     pub is_generated_for: fn(query: &[u8], by_extension: Loader) -> bool,
+    /// On a thread that runs JavaScript.
+    pub transpile: fn(path: &[u8], Loader, text: &[u8]) -> Option<Box<CountedText>>,
 }
 
 /// Which files the report is about.
 pub(crate) struct Filter {
-    project: Project,
+    pub(crate) project: Project,
     /// With their real paths. On Windows the working directory keeps junctions and `subst` drives.
     root_and_parents: Vec<[Path; 2]>,
     skips_test_files: bool,

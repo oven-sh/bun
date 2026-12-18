@@ -2261,6 +2261,7 @@ fn project_for_coverage(vm: &VirtualMachine, preloads: &[Box<[u8]>]) -> bun_code
         is_generated_for: |query, by_extension| {
             ImportSuffix::find(query, Some(by_extension)).is_some()
         },
+        transpile: crate::jsc_hooks::transpile_as_loaded,
     }
 }
 
@@ -2729,8 +2730,8 @@ impl TestCommand {
                 let result =
                     ChangedFilesFilter::filter(&ctx, vm, &mut all_test_files[..], changed_since);
                 changed_module_graph_files = result.module_graph_files;
-                if let Some(coverage) = vm.coverage.get() {
-                    coverage.report_only(result.files_to_cover);
+                if let Some((coverage, files)) = vm.coverage.get().zip(result.files_to_cover) {
+                    coverage.report_only(files);
                 }
                 if result.test_files.is_empty() && result.changed_count == 0 {
                     pretty_error!("<r><d>--changed:<r> no changed files, nothing to run\n");

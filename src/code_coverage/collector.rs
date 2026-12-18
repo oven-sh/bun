@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use bun_ast::Loader;
 use bun_ast::coverage::{AddCounters, Place, PlacedInText};
-use bun_collections::{StringArrayHashMap, StringSet};
+use bun_collections::{HashMap, StringArrayHashMap, StringSet};
 use bun_core::{StackCheck, strings};
 use bun_options_types::code_coverage_options::CodeCoverageOptions;
 use bun_options_types::tsconfig::TSConfig;
@@ -20,7 +20,7 @@ use crate::{PlacesInFile, Syntax, add_counters, find_places};
 pub struct Collector {
     pub(crate) options: CodeCoverageOptions,
     pub(crate) filter: Filter,
-    counts_printed_code: bool,
+    pub(crate) counts_printed_code: bool,
     thread_of_tests: u64,
     /// By the path of the module, in the order of the last loads by the tests.
     running: Guarded<StringArrayHashMap<Vec<Running>>>,
@@ -32,6 +32,7 @@ pub struct Collector {
 struct Running {
     text: Arc<Text>,
     is_loaded_by_tests: bool,
+    ran_compiled: bool,
     /// By the thread that adds to them. The last of each is for `Bun::countStartOfModule`.
     counts: Vec<(u64, Arc<[AtomicU64]>)>,
 }
@@ -66,8 +67,12 @@ impl Running {
                 continue;
             }
             counts.pop();
-            let text = Arc::clone(&self.text);
-            files.add(Counts { text, counts, age });
+            files.add(Counts {
+                text: Arc::clone(&self.text),
+                counts,
+                age,
+                ran_compiled: self.ran_compiled,
+            });
             has_run = true;
         }
         has_run
@@ -81,6 +86,7 @@ pub struct CountedText {
     text: Arc<Text>,
     placed: PlacedInText,
     counts: Option<Arc<[AtomicU64]>>,
+    is_compiled: bool,
 }
 
 impl CountedText {
@@ -94,6 +100,7 @@ impl CountedText {
             text: Arc::new(text),
             placed,
             counts: None,
+            is_compiled: false,
         })
     }
 
@@ -111,7 +118,9 @@ impl CountedText {
             counters: counts.len() as u32,
             places: Vec::new(),
         };
-        CountedText::new(collector, text, placed)
+        let mut counted = CountedText::new(collector, text, placed);
+        counted.is_compiled = true;
+        counted
     }
 }
 
@@ -210,6 +219,7 @@ impl<'a> Compiling<'a> {
             text: Arc::new(text.run_as(self.code, &self.places.as_written())),
             counts: vec![0; self.places.counters() as usize],
             age: 0,
+            ran_compiled: false,
         };
         let mut encoded = Vec::new();
         counts.encode(&mut encoded);
@@ -308,6 +318,7 @@ impl Collector {
             versions.push(Running {
                 text: Arc::clone(&this.text),
                 is_loaded_by_tests: false,
+                ran_compiled: false,
                 counts: Vec::new(),
             });
             versions.len() - 1
@@ -317,6 +328,7 @@ impl Collector {
             .get_or_insert_with(|| versions[index].counts_for_this_thread(this.placed.counters));
         if bun_threading::current_thread_id() == self.thread_of_tests {
             versions[index].is_loaded_by_tests = true;
+            versions[index].ran_compiled |= this.is_compiled;
             versions[index..].rotate_left(1);
         }
     }
@@ -337,6 +349,34 @@ impl Collector {
             }
         }
         files
+    }
+
+    /// Compiled code was not printed, and what was printed for the others depends on the test file that loaded them.
+    pub(crate) fn find_alike_if_compiled(&self, versions: &mut [Counts]) {
+        let project = &self.filter.project;
+        if !project.is_compiled
+            || (versions.iter()).all(|it| it.text.runs_as == versions[0].text.runs_as)
+        {
+            return;
+        }
+        let mut by_hash: HashMap<u64, usize> = HashMap::default();
+        for (index, it) in versions.iter().enumerate() {
+            by_hash.insert(it.text.runs_as, index);
+        }
+        for index in 0..versions.len() {
+            let Counts { text, counts, .. } = &versions[index];
+            if let Some(printed) = (project.transpile)(&text.path, text.syntax.loader, &text.bytes)
+                && printed.placed.counters as usize == counts.len()
+                && printed.text.has_places_of(text)
+            {
+                let alike = *by_hash.entry(printed.text.runs_as).or_insert(index);
+                let (old, new) = (text.runs_as, versions[alike].text.runs_as);
+                if old != new {
+                    (versions.iter_mut().filter(|it| it.text.runs_as == old))
+                        .for_each(|it| Arc::make_mut(&mut it.text).runs_as = new);
+                }
+            }
+        }
     }
 
     /// For `add_encoded` in another process.

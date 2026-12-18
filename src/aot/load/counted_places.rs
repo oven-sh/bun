@@ -132,7 +132,11 @@ impl Finder<'_, '_> {
         }
     }
 
-    fn find(&mut self, node: CountedNode, place: u32, event: Event) {
+    fn find(&mut self, node: CountedNode, place: u32) {
+        let event = match node {
+            CountedNode::Skipped(_) => Event::Skipped,
+            _ => Event::Reached,
+        };
         if let Some(counter) = self.places.counter_at(place, event)
             && !std::mem::replace(&mut self.is_found[counter as usize], true)
         {
@@ -140,13 +144,9 @@ impl Finder<'_, '_> {
         }
     }
 
-    fn reached(&mut self, node: CountedNode, place: u32) {
-        self.find(node, place, Event::Reached);
-    }
-
     fn values(&mut self, all: impl IntoIterator<Item = ExprId>) {
         for e in all.into_iter().filter(|it| it.is_some()) {
-            self.reached(CountedNode::Expression(e), start_of(self.hir, e));
+            self.find(CountedNode::Expression(e), start_of(self.hir, e));
         }
     }
 
@@ -159,7 +159,7 @@ impl Finder<'_, '_> {
 
     fn body(&mut self, function: FnId, end: u32) {
         match function.some().map(|it| self.hir[it].body) {
-            Some(FnBody::Block(_)) => self.reached(CountedNode::Body(function), end - 1),
+            Some(FnBody::Block(_)) => self.find(CountedNode::Body(function), end - 1),
             Some(FnBody::Expr(e)) => self.values([e]),
             Some(FnBody::None) | None => {}
         }
@@ -168,16 +168,16 @@ impl Finder<'_, '_> {
     fn statement(&mut self, s: StmtId) {
         let hir = self.hir;
         let (start, end) = (hir[s].start, hir[s].loc.end);
-        self.reached(CountedNode::Statement(s), start);
+        self.find(CountedNode::Statement(s), start);
         match hir[s].kind {
             StmtKind::Var(_) => self.initializers(s),
             StmtKind::Fn(function) => self.body(function, end),
-            StmtKind::Block(_) => self.reached(CountedNode::Statement(s), end - 1),
-            StmtKind::If { yes, .. } => self.find(CountedNode::Skipped(yes), start, Event::Skipped),
+            StmtKind::Block(_) => self.find(CountedNode::Statement(s), end - 1),
+            StmtKind::If { yes, .. } => self.find(CountedNode::Skipped(yes), start),
             StmtKind::Switch { cases, .. } => {
                 let ends = (cases.iter().skip(1).map(|it| hir[it].pos)).chain([end - 1]);
                 for (case, end) in cases.iter().zip(ends) {
-                    self.reached(CountedNode::Case(case), end);
+                    self.find(CountedNode::Case(case), end);
                 }
             }
             StmtKind::ForIn { left, .. } | StmtKind::ForOf { left, .. } => {
@@ -197,7 +197,7 @@ impl Finder<'_, '_> {
                 right,
                 ..
             } => {
-                self.reached(CountedNode::Expression(e), start_inside_parentheses(hir, e));
+                self.find(CountedNode::Expression(e), start_inside_parentheses(hir, e));
                 self.values([right]);
             }
             ExprKind::Cond { branches, .. } => {

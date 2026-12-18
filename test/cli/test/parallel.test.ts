@@ -928,19 +928,20 @@ test("--parallel --coverage drops the counts that a test makes up if they do not
       const send = (...bytes) => part(0, 0, ...bytes);
       const [js, css] = [[0, 0], [4, 0]], largest = [255, 255, 255, 255, 255, 255, 255, 255, 255, 1];
       test("a", () => {
-        part(0, 1, ...js, 0, 0, 0, ...string("/unfinished.js"), ...string("a;"), 1);
-        send(...js, 0, 0, 0, ...string("/fits.js"), ...string("a;"), 0);
-        send(...js, 0, 0, 0, ...string("/fits.js"), ...string("a;"), 254, ...largest.slice(1));
-        send(...js, 0, 0, 0, ...string("/fits.js"), ...string("a;"), 254, ...largest.slice(1));
-        send(...js, 0, 0, 0, ...string("/too-few.js"), ...string("a;"));
-        send(...js, 0, 0, 0, ...string("/too-many.js"), ...string("a;"), 1, 1);
-        send(...css, 0, 0, 0, ...string("/no-code.css"), ...string("a;"), 1);
-        send(0, 3, 0, 0, 0, ...string("/no-decorators.js"), ...string("a;"), 1);
-        send(...js, 2, 0, 0, ...string("/no-origin.js"), ...string("a;"), 1);
-        send(...js, 0, 0, 0, ...string("/cut.js"), ...string("a;"), 128);
-        send(...js, 0, 0, 0, ...string("/long-number.js"), ...string("a;"), 255, ...largest);
-        send(...js, 0, 0, 0, ...string("/long-text.js"), ...largest);
-        send(...js, 0, 0, 0, ...largest);
+        part(0, 1, ...js, 0, 0, 0, 0, ...string("/unfinished.js"), ...string("a;"), 1);
+        send(...js, 0, 0, 0, 0, ...string("/fits.js"), ...string("a;"), 0);
+        send(...js, 0, 0, 0, 0, ...string("/fits.js"), ...string("a;"), 254, ...largest.slice(1));
+        send(...js, 0, 0, 0, 0, ...string("/fits.js"), ...string("a;"), 254, ...largest.slice(1));
+        send(...js, 0, 0, 0, 0, ...string("/too-few.js"), ...string("a;"));
+        send(...js, 0, 0, 0, 0, ...string("/too-many.js"), ...string("a;"), 1, 1);
+        send(...css, 0, 0, 0, 0, ...string("/no-code.css"), ...string("a;"), 1);
+        send(0, 3, 0, 0, 0, 0, ...string("/no-decorators.js"), ...string("a;"), 1);
+        send(...js, 2, 0, 0, 0, ...string("/no-origin.js"), ...string("a;"), 1);
+        send(...js, 0, 0, 0, 0, ...string("/cut.js"), ...string("a;"), 128);
+        send(...js, 0, 0, 0, 0, ...string("/long-number.js"), ...string("a;"), 255, ...largest);
+        send(...js, 0, 0, 0, 0, ...string("/long-text.js"), ...largest);
+        send(...js, 0, 0, 0, 0, ...largest);
+        send(...js, 0, 0, 0, 128);
         send(...js, 0, 0, 128);
         send(...js, 0, 128);
         send(...js);
@@ -965,6 +966,36 @@ test("--parallel --coverage drops the counts that a test makes up if they do not
   expect(exitCode).toBe(0);
 });
 
+test.each([
+  [0, 0, "DA:1,5"],
+  [0, 1, "DA:1,2"],
+  [1, 0, "DA:1,2"],
+])("--parallel --coverage prefers a file that a worker has run compiled: %d %d", async (first, second, line) => {
+  using dir = tempDir("parallel-coverage-compiled", {
+    "a.test.js": `import {test} from "bun:test"; import {writeSync} from "fs";
+      const u32 = value => Buffer.from(new Uint32Array([value]).buffer);
+      const path = Buffer.from(require.resolve("./lib.js"));
+      const send = (ranCompiled, age, text, count) => {
+        const bytes = Buffer.from([0, 0, 1, ranCompiled, age, age, path.length % 128 + 128, path.length >> 7, ...path, 2, ...Buffer.from(text), count]);
+        writeSync(3, Buffer.concat([u32(12 + bytes.length), Buffer.from([7]), u32(bytes.length), bytes, u32(0), u32(0)]));
+      };
+      test("a", () => { send(${first}, 1, "a;", 1), send(${second}, 1, "a;", 1), send(0, 0, "b;", 5); });`,
+    "b.test.js": `import {test} from "bun:test"; test("b", () => {});`,
+    "lib.js": "a;",
+    "bunfig.toml": `[test]\ncoveragePathIgnorePatterns = "**"\n`,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "test", "--parallel=2", "--coverage-reporter=lcov"],
+    env: bunEnv,
+    cwd: String(dir),
+    stderr: "ignore",
+    stdout: "ignore",
+  });
+  const exitCode = await proc.exited;
+  expect((await Bun.file(String(dir) + "/coverage/lcov.info").text()).match(/^DA:.*$/gm)).toEqual([line]);
+  expect(exitCode).toBe(0);
+});
+
 test.each(
   // SIGTERM cannot be caught on Windows.
   [...(isWindows ? [] : ["interrupted"]), "crashed", "exited"].flatMap(end => [
@@ -976,7 +1007,7 @@ test.each(
   using dir = tempDir("parallel-coverage-cut-short", {
     "a.test.js": `import {test} from "bun:test"; import {writeSync} from "fs"; import {crash_handler} from "bun:internal-for-testing";
       // What a worker sends for the empty file "/a".
-      test("first", () => void (${hasCounts} && writeSync(3, Buffer.from([14, 0, 0, 0, 7, 10, 0, 0, 0, 0, 0, 0, 0, 0, 2, 47, 97, 0, 1]))));
+      test("first", () => void (${hasCounts} && writeSync(3, Buffer.from([15, 0, 0, 0, 7, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 47, 97, 0, 1]))));
       ${end === "crashed" ? `test("crash", () => crash_handler.fastfail());` : last}`,
     "b.test.js": `import {test} from "bun:test"; ${last}`,
     "lib.js": "",

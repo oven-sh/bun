@@ -1,7 +1,7 @@
 use bun_ast::coverage::{Event, Place, PlacedInText};
 
 /// A set whose members are numbered in their order.
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 pub(crate) struct Numbered {
     /// The bits, and how many are set in the words before.
     words: Vec<(u64, u32)>,
@@ -32,7 +32,7 @@ impl Numbered {
 }
 
 /// In a file as it is written. The counters are numbered in the order of their places.
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 pub struct PlacesInFile(Numbered);
 
 impl PlacesInFile {

@@ -56,6 +56,7 @@ impl<'a> Job<'a> {
         &'t self,
         file: Option<&'t [u8]>,
         syntax: Syntax,
+        ignores_source_maps: bool,
     ) -> Result<Report<'t>, NoReport> {
         let report = |syntax, text, counts, replaced| {
             with_tree(syntax, text, |it| walk::report(it, text, counts, replaced))
@@ -69,7 +70,8 @@ impl<'a> Job<'a> {
         let is_file = |it: &Counts| file == Some(strings::without_utf8_bom(&it.text.bytes));
         let is_overwritten = |it: &Counts| !is_file(it) && it.text.origin == Origin::Disk;
         let unless_ignored = |it: &'t Counts| {
-            let replaced = (file.filter(|_| !is_file(it) && !is_overwritten(it)))
+            let replaced = file
+                .filter(|_| !ignores_source_maps && !is_file(it) && !is_overwritten(it))
                 .map(|text| ReplacedFile { path, syntax, text });
             let counts = Some((it, self.loaded));
             match report(it.text.syntax, &it.text.bytes, counts, replaced) {
@@ -80,6 +82,7 @@ impl<'a> Job<'a> {
         let mut versions = Vec::from_iter(self.loaded);
         index_sort::sort_slice_by_cached_key(&mut versions, |&it| {
             (
+                !(it.ran_compiled && is_file(it)),
                 it.age,
                 !is_file(it),
                 &it.text.bytes,
@@ -99,11 +102,11 @@ impl<'a> Job<'a> {
 
     fn render(&self, settings: &Settings<'_>) -> Result<Rendered, NoReport> {
         let (collector, path) = (settings.collector, without_query(self.path));
-        let file = (self.loaded.is_empty() || !collector.ignores_source_maps())
+        let file = (self.loaded.is_empty() || !collector.counts_printed_code)
             .then(|| files::read_if_file(path))
             .flatten();
         let syntax = Syntax::new(collector.filter.loader_by_extension(path), None);
-        let report = self.report(file.as_deref(), syntax)?;
+        let report = self.report(file.as_deref(), syntax, collector.ignores_source_maps())?;
         let mut row = Row {
             name: collector.filter.name_of(self.path).as_bytes().into(),
             summary: report.summary(),
@@ -257,13 +260,11 @@ impl Collector {
     #[inline(never)]
     pub fn row_of(&self, path: &[u8]) -> Option<Vec<u8>> {
         removable_definition!(TestCommand, Collector::row_of);
-        let files = self.files();
-        let loaded = [Origin::Memory, Origin::Disk]
+        let mut files = self.files();
+        let mut loaded = [Origin::Memory, Origin::Disk]
             .into_iter()
-            .find_map(|origin| {
-                let path = self.path_of(path, origin);
-                (files.by_path()).find(|it| *it[0].text.path == *path.as_bytes())
-            })?;
+            .find_map(|origin| files.take(&self.path_of(path, origin)))?;
+        self.find_alike_if_compiled(&mut loaded);
         let settings = Settings {
             collector: self,
             reporters: Reporters {
@@ -272,7 +273,7 @@ impl Collector {
             },
             has_colors: false,
         };
-        let job = Job::new(&loaded[0].text.path, loaded);
+        let job = Job::new(&loaded[0].text.path, &loaded);
         let mut row = job.render(&settings).ok()?.row;
         row.name = path.into();
         let table = Table {
@@ -311,9 +312,12 @@ impl Collector {
 
     /// False if a report could not be written or a threshold is not met.
     pub fn write_reports(&self) -> bool {
-        let (files, reporters) = (self.files(), self.options.reporters);
+        let (mut files, reporters) = (self.files(), self.options.reporters);
         let mut jobs: Vec<Job<'_>> = (files.by_path())
-            .map(|it| Job::new(&it[0].text.path, it))
+            .map(|it| {
+                self.find_alike_if_compiled(it);
+                Job::new(&it[0].text.path, it)
+            })
             .collect();
         let directory = &self.options.reports_directory;
         let others = (self.filter).find_others(jobs.iter().map(|it| it.path), directory);

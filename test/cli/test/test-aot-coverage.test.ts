@@ -1118,6 +1118,228 @@ test.each([
   expect(compiled.exitCode).toBe(0);
 });
 
+const throughPlugin = (runner: string, contents: string, loader: string, body = "") => ({
+  "lib.ts": `type Unused = 1;\nexport function f() {}\nexport function g() {\n  expect(1);\n}\n`,
+  "macro.js": `import { appendFileSync } from "node:fs"; export default () => appendFileSync(2, "warn: coverage ran a macro\\n");`,
+  "a.test.js": `import "${runner}"; import { f } from "./lib.ts"; f();`,
+  "b.test.js": fourTests(
+    `import { codeCoverageForFile } from "bun:jsc";
+    const text = await Bun.file(import.meta.dir + "/lib.ts").text();
+    Bun.plugin({ name: "it", setup: it => void it.onLoad({ filter: /lib\\.ts$/ }, () => ({ contents: ${contents}, loader: "${loader}" })) });
+    const { g } = await import("./lib.ts");`,
+    `g(); ${body}`,
+  ).replace("bun:test", runner),
+});
+const inOrder = ["./a.test.js", "./b.test.js"];
+const isWarning = (line: string) => line.startsWith("warn: ");
+const oneVersion = (name: string) =>
+  `warn: The code was not the same each time it was loaded. Coverage is of one version of "${name}"`;
+
+test.each([
+  ["--isolate", "bun:test", "text", "tsx"],
+  ["--isolate", "bun:test", `new Bun.Transpiler({ loader: "ts" }).transformSync(text)`, "js"],
+  ["--parallel=2", "bun:test", `"// one more line\\n" + text`, "ts"],
+  ["--parallel=2", "vitest", `text + "// more"`, "ts"],
+])("a file runs compiled, and a plugin returns the same code: %s %s %s %s", async (flag, runner, contents, loader) => {
+  const project = throughPlugin(runner, contents, loader);
+  const { lcov, warnings, exitCode } = await report(["--aot", flag, ...inOrder], skipsTests, project);
+  expect(lcov.match(/^FN(DA)?:.*/gm)).toEqual(["FN:2,f", "FN:3,g", "FNDA:1,f", "FNDA:4,g"]);
+  expect(warnings.filter(isWarning)).toEqual([]);
+  expect(exitCode).toBe(0);
+});
+
+test.each([
+  ["--isolate", ""],
+  ["--parallel=2", ""],
+  ["--isolate", "coverageIgnoreSourcemaps = true\n"],
+])("a file runs compiled, and a plugin returns other code: %s %j", async (flag, bunfig) => {
+  const contents = `'import macro from "./macro.js" with { type: "macro" }; macro(); export function g() {}'`;
+  const project = throughPlugin("bun:test", contents, "ts");
+  const { lcov, warnings, exitCode } = await report(
+    ["--aot", flag, ...inOrder],
+    skipsTests + bunfig + "coverageThreshold = 1\n",
+    project,
+  );
+  expect(lcov.match(/^FNDA:.*/gm)).toEqual(["FNDA:1,f", "FNDA:0,g"]);
+  expect(warnings.filter(isWarning)).toEqual(["warn: coverage ran a macro", oneVersion("lib.ts")]);
+  expect(exitCode).toBe(1);
+});
+
+test("codeCoverageForFile() adds up what ran compiled and what a plugin returned", async () => {
+  const body = `expect(codeCoverageForFile(require.resolve("./lib.ts")).split("|")[1].trim()).toBe("100.00");`;
+  const project = throughPlugin("bun:test", `text + "// more"`, "ts", body);
+  const { exitCode } = await report(["--aot", "--isolate", ...inOrder], skipsTests, project);
+  expect(exitCode).toBe(0);
+});
+
+const stub = (contents: string) =>
+  `Bun.plugin({ name: "it", setup: it => void it.onLoad({ filter: /lib\\.\\w+$/ }, () => ({ contents: ${JSON.stringify(contents)}, loader: "ts" })) });`;
+const runWorker = `await new Promise((done, fail) => {
+  const worker = new Worker(new URL("./worker.js", import.meta.url));
+  worker.addEventListener("error", fail), worker.addEventListener("close", done);
+});`;
+const evict = `delete require.cache[require.resolve("./lib.cjs")];`;
+// The build and the transpiler read the conditional in two ways, so the compiled file has no counters.
+const twoWays = `export const f = (a, b, c, d) => (a ? (b) : c => (d) : e => 1);`;
+
+test.each<[string, Record<string, string>, string[] | null, string[], string?]>([
+  [
+    "under a query and with a type",
+    {
+      "lib.mjs": `// is not printed\nexport function f() {}`,
+      "b.test.js": `import * as a from "./lib.mjs?ts"; import * as b from "./lib.mjs" with { type: "ts" }; a.f(), b.f();`,
+    },
+    ["FN:2,f", "FNDA:2,f"],
+    [],
+  ],
+  [
+    "compiled for two loaders that print it in two ways, then replaced",
+    {
+      "lib.js": `import unused from "node:path";\nexport function f() {}`,
+      "a.test.js": `import * as a from "./lib.js"; import * as b from "./lib.js" with { type: "ts" }; a.f(), b.f();`,
+      "b.test.js": `${stub("export function other() {}")} await import("./lib.js");`,
+    },
+    ["FN:2,f", "FNDA:2,f"],
+    [oneVersion("lib.js")],
+  ],
+  [
+    "compiled for two loaders that print it in two ways, then as one of them prints it",
+    {
+      "lib.js": `import unused from "node:path";\nexport function f() {}`,
+      "a.test.js": `import * as a from "./lib.js"; import * as b from "./lib.js" with { type: "ts" }; a.f(), b.f();`,
+      "b.test.js": `${stub("export function f() {}")} (await import("./lib.js")).f();`,
+    },
+    ["FN:2,f", "FNDA:3,f"],
+    [],
+  ],
+  [
+    "compiled, then with another name for an import",
+    {
+      "lib.js": `import { sep } from "path";\nexport const f = () => sep;`,
+      "a.test.js": `import { f } from "./lib.js"; f();`,
+      "b.test.js": `${stub(`import { sep } from "node:path"; export const f = () => sep;`)} (await import("./lib.js")).f();`,
+    },
+    ["FN:2,f", "FNDA:2,f"],
+    [],
+  ],
+  [
+    "compiled, then with another value from a macro",
+    {
+      "lib.js": `export const f = () => undefined;`,
+      "one.js": `export default () => 1;`,
+      "a.test.js": `import { f } from "./lib.js"; f();`,
+      "b.test.js": `${stub(`import one from "./one.js" with { type: "macro" }; export const f = () => one();`)}
+        (await import("./lib.js")).f();`,
+    },
+    ["FN:1,f", "FNDA:1,f"],
+    [oneVersion("lib.js")],
+  ],
+  [
+    "compiled, then replaced, and is not transpiled",
+    {
+      "lib.js": `// @bun\nimport "node:path";`,
+      "a.test.js": `import "./lib.js";`,
+      "b.test.js": `${stub(`// @bun\nimport "node:os";`)} await import("./lib.js");`,
+    },
+    null,
+    [oneVersion("lib.js")],
+  ],
+  [
+    "compiled, from source, then replaced",
+    {
+      "lib.cjs": `exports.f = () => {};`,
+      "a.test.js": `require("./lib.cjs").f(); ${evict} require("./lib.cjs").f();`,
+      "b.test.js": `${stub("exports.other = () => {};")} require("./lib.cjs");`,
+    },
+    ["FN:1,f", "FNDA:2,f"],
+    [oneVersion("lib.cjs")],
+  ],
+  [
+    "compiled, then with the value from a macro",
+    {
+      "lib.js": `// is not printed\nexport const f = () => 1;`,
+      "one.js": `export default () => 1;`,
+      "a.test.js": `import { f } from "./lib.js"; f();`,
+      "b.test.js": `${stub(`import one from "./one.js" with { type: "macro" }; export const f = () => one();`)}
+        (await import("./lib.js")).f();`,
+    },
+    ["FN:2,f", "FNDA:2,f"],
+    [],
+  ],
+  [
+    "compiled, then overwritten",
+    {
+      "lib.cjs": `exports.f = () => {};`,
+      "b.test.js": `require("./lib.cjs"); ${evict}
+        await Bun.write(require.resolve("./lib.cjs"), "exports.other = () => {};"); require("./lib.cjs");`,
+    },
+    ["FN:1,other", "FNDA:0,other"],
+    [],
+  ],
+  [
+    "replaced, and compiled in a Worker",
+    {
+      "lib.cjs": `exports.f = () => {};`,
+      "worker.js": `require("./lib.cjs");`,
+      "b.test.js": `${stub("exports.other = () => {};")} require("./lib.cjs"); ${runWorker}`,
+    },
+    ["FN:1,other", "FNDA:0,other"],
+    [oneVersion("lib.cjs")],
+  ],
+  [
+    "replaced by code with a source map that is ignored",
+    {
+      "lib.js": `\n\nexport function f() {}`,
+      "b.test.js": `${stub(`export function f() {}\n//# sourceMappingURL=data:application/json,{"sources":[""],"mappings":"AAEA"}`)}
+        await import("./lib.js");`,
+    },
+    ["FN:1,f", "FNDA:0,f"],
+    [],
+    "coverageIgnoreSourcemaps = true\n",
+  ],
+  [
+    "compiled without counters, then from source",
+    { "lib.ts": twoWays, "b.test.js": `await import("./lib.ts"); await import("./lib.ts?again");` },
+    null,
+    [`warn: Failed to parse the code. Coverage is not measured for "lib.ts"`],
+  ],
+  [
+    "from source, and compiled without counters in a Worker",
+    { "lib.ts": twoWays, "worker.js": `import "./lib.ts";`, "b.test.js": `await import("./lib.ts?1"); ${runWorker}` },
+    ["FN:1,f", "FNDA:0,f"],
+    [oneVersion("lib.ts")],
+  ],
+])("a file that is loaded %s", async (_, files, functions, warnings, bunfig = "") => {
+  const project = { "a.test.js": "", ...files, "b.test.js": fourTests(files["b.test.js"], "") };
+  const flags = ["--aot", "--isolate", "--coverage-include=lib.*", ...inOrder];
+  const it = await report(flags, skipsTests + bunfig, project);
+  expect({
+    functions: it.lcov.match(/^FN(DA)?:\d+,\w+$/gm),
+    warnings: it.warnings.filter(isWarning),
+    exitCode: it.exitCode,
+  }).toEqual({ functions, warnings, exitCode: 0 });
+});
+
+// Without the condition only the build reads the options.
+test.each([
+  ["--coverage", `export class A { @mark m() {} }`],
+  ["--conditions=aot", `export class A { m(@mark a?) {} }`],
+])("a file of a package with its own options runs compiled and from a plugin: %s", async (flag, text) => {
+  const project = {
+    "own/package.json": `{ "exports": { "aot": "./lib.ts" }, "compilerOptions": { "experimentalDecorators": true } }`,
+    "own/lib.ts": `const mark = (...all) => {};\n${text}`,
+    "a.test.js": `import { A } from "./own/lib.ts"; new A().m();`,
+    "b.test.js": fourTests(
+      `${stub(`const mark = (...all) => {}; ${text}`)} const { A } = await import("./own/lib.ts");`,
+      "new A().m();",
+    ),
+  };
+  const { lcov, warnings, exitCode } = await report(["--aot", "--isolate", flag, ...inOrder], skipsTests, project);
+  expect(lcov.match(/^FNDA:.*/gm)).toEqual(["FNDA:2,mark", "FNDA:5,A.m"]);
+  expect(warnings.filter(isWarning)).toEqual([]);
+  expect(exitCode).toBe(0);
+});
+
 test("what runs in a macro is not counted", async () => {
   const project = {
     "lib.js": `export const pick = v => (v ? 1 : 2);`,

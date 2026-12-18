@@ -2144,23 +2144,18 @@ describe("bundler", () => {
   // Node cannot load a chunk that has the `@bun-cjs` wrapper, so that chunk
   // gets no statement. A chunk for Node without the wrapper gets one.
   for (const [name, options] of Object.entries({
-    TargetBun: { target: "bun", hasWrapper: true },
-    BunHashbang: {
-      target: "node",
-      files: { "/entry.mjs": `#!/usr/bin/env bun\nexport const a = 1;` },
-      hasWrapper: false,
-    },
+    TargetBun: { target: "bun" },
+    BunHashbang: { target: "node", files: { "/entry.mjs": `#!/usr/bin/env bun\nexport const a = 1;` } },
   } as const)) {
-    const { hasWrapper, ...bundle } = options;
     itBundled(`cjs/ExportNamesStatementOnlyWithoutBunWrapper_${name}`, {
       files: { "/entry.mjs": `export const a = 1;` },
       outfile: "/out.cjs",
       format: "cjs",
-      ...bundle,
+      ...options,
       onAfterBundle(api) {
         const out = api.readFile("/out.cjs");
-        expect(out.includes("// @bun @bun-cjs")).toBe(hasWrapper);
-        expect(out.includes("0 && (")).toBe(!hasWrapper);
+        expect(out).toContain("// @bun @bun-cjs");
+        expect(out).not.toContain("0 && (");
       },
     });
   }

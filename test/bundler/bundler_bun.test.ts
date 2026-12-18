@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
-import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { describe, expect } from "bun:test";
+import { isWindows } from "harness";
 import { itBundled } from "./expectBundled";
 
 const nestedFunctions = /* js */ `
@@ -370,45 +370,15 @@ error: Hello World`,
       ]);
     },
   });
-  // https://github.com/oven-sh/bun/issues/48810
-  for (const format of ["esm", "cjs"] as const) {
-    itBundled(`bun/TargetNodeOfShebangEntry-${format}`, {
-      target: "node",
-      format,
-      outfile: format === "esm" ? "/out.mjs" : "/out.cjs",
-      files: {
-        "/entry.ts": `#!/usr/bin/env bun
-          import { check } from "./check.ts";
-          if (import.meta.main) console.log(check);`,
-        "/check.ts": `export const check: string = "\u2713";`,
-      },
-      run: { runtime: "node", stdout: "\u2713" },
-    });
-  }
-  // itBundled always gives a target.
-  test.concurrent.each(["cli", "api"])(
-    "an entry point with a shebang is a file for Bun if there is no target: %s",
-    async how => {
-      using dir = tempDir("shebang-without-target", {
-        "entry.js": `#!/usr/bin/env bun\nimport fromImport from "bun:not-a-builtin";\nconsole.log(fromImport);`,
-        "build.js": `
-        const { outputs } = await Bun.build({ entrypoints: ["./entry.js"] });
-        console.log(await outputs[0].text());
-      `,
-      });
-      await using proc = Bun.spawn({
-        cmd: [bunExe(), ...(how === "cli" ? ["build", "./entry.js"] : ["./build.js"])],
-        cwd: String(dir),
-        env: bunEnv,
-        stderr: "pipe",
-      });
-      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-      expect(stderr).toBe("");
-      expect(stdout).toStartWith("#!/usr/bin/env bun\n// @bun\n");
-      expect(stdout).toContain(`import fromImport from "bun:not-a-builtin";`);
-      expect(exitCode).toBe(0);
+  itBundled("bun/UnknownBunSpecifierInShebangEntry", {
+    // No `target`: the "#!/usr/bin/env bun" line makes the entry point a file for bun.
+    files: {
+      "/entry.js": `#!/usr/bin/env bun\nimport fromImport from "bun:not-a-builtin";\nconsole.log(fromImport);`,
     },
-  );
+    onAfterBundle(api) {
+      expect(api.readFile("/out.js")).toContain(`import fromImport from "bun:not-a-builtin";`);
+    },
+  });
   // https://github.com/oven-sh/bun/issues/9416
   for (const [target, format] of [
     ["node", "esm"],

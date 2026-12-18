@@ -133,8 +133,6 @@ pub struct BundlerOptions {
     pub emit_dce_annotations: bool,
     pub deprecated_namespace_object_setters: bool,
     pub output_format: bundle_enums::Format,
-    /// Without it, some other options choose one.
-    pub has_target_option: bool,
     pub bytecode: bool,
     pub bytecode_depth: u32,
     pub optimize_bytecode: bool,
@@ -216,7 +214,6 @@ impl Default for BundlerOptions {
             emit_dce_annotations: true,
             deprecated_namespace_object_setters: false,
             output_format: bundle_enums::Format::Esm,
-            has_target_option: false,
             bytecode: false,
             bytecode_depth: u32::MAX,
             optimize_bytecode: true,

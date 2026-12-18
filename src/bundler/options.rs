@@ -1217,8 +1217,6 @@ pub struct BundleOptions<'a> {
 
     pub(crate) tsconfig_override: Option<Box<[u8]>>,
     pub target: Target,
-    /// Nobody asked for `target`, so `#!/usr/bin/env bun` at the top of the first entry point makes that a file for Bun.
-    pub target_is_default: bool,
     pub(crate) main_fields: Box<[Box<[u8]>]>,
     pub(crate) external: ExternalModules,
     pub allow_unresolved: AllowUnresolved,
@@ -1479,7 +1477,6 @@ impl<'a> BundleOptions<'a> {
             output_format: self.output_format,
             tsconfig_override: self.tsconfig_override.clone(),
             target: self.target,
-            target_is_default: self.target_is_default,
             main_fields: self.main_fields.clone(),
             external: self.external.clone(),
             allow_unresolved: self.allow_unresolved.clone(),
@@ -1759,7 +1756,6 @@ impl<'a> BundleOptions<'a> {
             loaders,
             output_dir: Box::from(transform.output_dir.as_deref().unwrap_or(b"out")),
             target,
-            target_is_default: transform.target.is_none(),
             external: ExternalModules::default(), // filled below
             entry_points: transform.entry_points.clone().into_boxed_slice(),
             out_extensions: StringHashMap::default(), // filled below

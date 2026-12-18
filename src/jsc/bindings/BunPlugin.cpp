@@ -478,7 +478,7 @@ JSC::JSObject* BunPlugin::Group::find(JSC::JSGlobalObject* globalObject, String&
 // The resolver's spelling of a path with a drive. Code can write "/" in it, as in `import.meta.dirname + "/a.ts"`.
 static String withBackslashes(const String& path)
 {
-    if (path.length() < 3 || !isASCIIAlpha(path[0]) || path[1] != ':')
+    if (path.length() < 3 || !isASCIIAlpha(path[0]) || path[1] != ':' || (path[2] != '/' && path[2] != '\\'))
         return path;
     size_t query = path.find('?');
     String file = query == notFound ? path : path.left(query);

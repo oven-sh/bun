@@ -842,6 +842,76 @@ describe("members of a decorated class", () => {
     expect([a.self(), ...others.map(Class => Class.name)]).toEqual([a, "B", "C", "D"]);
   });
 
+  test("the computed key of a decorated method or accessor is evaluated once", () => {
+    const log = [];
+    const key = name => {
+      log.push(`key ${name}`);
+      return name;
+    };
+    const note = name => {
+      log.push(`decorator ${name}`);
+      return (_target, property, _descriptor?) => void log.push(`decorates ${property}`);
+    };
+    class A {
+      @note("a") [key("a")]() {}
+      @note("b") static [key("b")]() {}
+      @note("c") get [key("c")]() {
+        return 1;
+      }
+      @note("d") set [key("d")](value) {}
+      [key("e")]() {}
+      [key("f")](@note("parameter") value) {}
+    }
+    const names = ["a", "b", "c", "d", "e", "f"];
+    expect(log).toEqual([
+      ...names.map(name => `key ${name}`),
+      ...["a", "c", "d"].flatMap(name => [`decorator ${name}`, `decorates ${name}`]),
+      ...["decorator parameter", "decorates f", "decorator b", "decorates b"],
+    ]);
+    expect(Object.getOwnPropertyNames(A.prototype)).toEqual(["constructor", "a", "c", "d", "e", "f"]);
+    expect(Object.hasOwn(A, "b")).toBe(true);
+  });
+
+  test("the computed key of a decorated field is evaluated once", () => {
+    let count = 0;
+    const key = name => name + count++;
+    const keys = [];
+    const note = (_target, property) => void keys.push(property);
+    const classes = [];
+    for (const name of ["a", "b"]) {
+      class A {
+        @note static [key("static")] = 1;
+        static early = new A();
+        @note [key(name)] = 1;
+        @note [key("declared")]: number;
+      }
+      classes.push(A);
+    }
+    expect(count).toBe(6);
+    for (const A of classes) {
+      const names = [A.early, new A(), new A()].map(instance => Object.keys(instance).join());
+      expect(names).toEqual([names[0], names[0], names[0]]);
+      expect(keys).toContain(names[0]);
+      expect(keys).toContain(Object.keys(A)[0] === "early" ? Object.keys(A)[1] : Object.keys(A)[0]);
+    }
+    expect(classes.map(A => Object.keys(new A())[0][0])).toEqual(["a", "b"]);
+  });
+
+  test("the computed key of a decorated method can be a symbol or a number", () => {
+    const symbol = Symbol("key");
+    const two = 2;
+    const keys = [];
+    const note = (_target, property) => void keys.push(property);
+    class A {
+      @note [symbol]() {}
+      @note [Symbol.iterator]() {}
+      @note [two]() {}
+      @note ["text"]() {}
+    }
+    expect(keys).toEqual([symbol, Symbol.iterator, 2, "text"]);
+    expect(Reflect.ownKeys(A.prototype)).toEqual(["2", "constructor", "text", symbol, Symbol.iterator]);
+  });
+
   test("in a decorated static field, the class name is the class that the decorators return", () => {
     const classes = [];
     for (let i = 0; i < 2; i++) {

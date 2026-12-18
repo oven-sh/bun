@@ -105,7 +105,8 @@ bun_core::declare_scope!(cache, visible);
 /// Version 66: A field or an accessor that moves into the constructor does not read the constructor's variables.
 /// Version 67: A string from a define, a macro, a path or a regular expression is folded by its UTF-16 code units,
 /// and bytes that are not UTF-8 are printed as U+FFFD.
-const EXPECTED_VERSION: u32 = 67;
+/// Version 68: The computed key of a member with an experimental decorator is evaluated once.
+const EXPECTED_VERSION: u32 = 68;
 
 /// Source files smaller than this are not written to / read from the on-disk
 /// transpiler cache. Originally 50 KiB, which excluded almost every file in a

@@ -5606,7 +5606,7 @@ declare module "bun" {
    * const file = Bun.file(fd);
    * ```
    *
-   * @param fileDescriptor An open file descriptor
+   * @param fileDescriptor An open file descriptor. Bun doesn't close it: close it yourself when nothing uses the file anymore
    */
   function file(fileDescriptor: number, options?: BlobPropertyBag): BunFile;
 

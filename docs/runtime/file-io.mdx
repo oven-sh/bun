@@ -44,6 +44,8 @@ Bun.file(1234);
 Bun.file(new URL(import.meta.url)); // reference to the current file
 ```
 
+Bun doesn't close a file descriptor that you pass to `Bun.file()`. Close it yourself when nothing uses the file anymore. A response from `Bun.serve` uses it until the whole body is sent.
+
 A `BunFile` can point to a location on disk where a file does not exist.
 
 ```ts

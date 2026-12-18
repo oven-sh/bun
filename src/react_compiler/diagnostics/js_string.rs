@@ -2,11 +2,10 @@
 //!
 //! Thin newtype over the parser's own `E::EString` arena node, so lowering is
 //! a pointer copy and codegen hands the same node back. The wrapper exists
-//! only to give `PrimitiveValue` value-semantic `PartialEq`/`Hash`/`Display`
+//! only to give `PrimitiveValue` value-semantic `PartialEq`/`Display`
 //! (`StoreRef` is pointer-identity).
 
 use core::fmt;
-use core::hash::{Hash, Hasher};
 
 use bun_alloc::{AstAlloc, AstVec};
 use bun_ast::{E, StoreRef, expr};
@@ -32,7 +31,7 @@ impl JsString {
 
     /// Arena-allocate an `EString` from WTF-8 input. ASCII stays 8-bit;
     /// non-ASCII is widened to UTF-16 to match the parser's `EString`
-    /// encoding convention (so `eql_string`/`hash` agree across sources).
+    /// encoding convention.
     pub fn from_wtf8_bytes(bytes: &[u8]) -> Self {
         let s = if strings::first_non_ascii(bytes).is_none() {
             E::EString::init(bun_ast::data_store_dupe_str(bytes))
@@ -82,12 +81,6 @@ impl PartialEq for JsString {
     }
 }
 impl Eq for JsString {}
-
-impl Hash for JsString {
-    fn hash<H: Hasher>(&self, h: &mut H) {
-        self.0.get().hash().hash(h);
-    }
-}
 
 impl fmt::Display for JsString {
     /// Debug-printer form: WTF-8 bytes via `BStr`; UTF-16 with lone surrogates

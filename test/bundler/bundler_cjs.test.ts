@@ -1899,6 +1899,46 @@ describe("a var named like a parameter of a CommonJS module", () => {
     ["itself", `var require = require; module.exports = typeof require;`, "function"],
     ["a-default", `var require = require || (() => "own"); module.exports = require("fs").constants.F_OK;`, "0"],
     ["no-exports", `var require = require || (() => "own"); console.log(require("fs").constants.F_OK);`, "0\n{}"],
+    ["or", `var require = require || (() => "own"); module.exports = require("./dep.cjs");`, "dep"],
+    [
+      "or-missing",
+      `var require = require || (it => require("./missing")); module.exports = require("./dep.cjs");`,
+      "dep",
+    ],
+    ["or-in-a-list", `var require = require || 1, dep = require("./dep.cjs"); module.exports = dep;`, "dep"],
+    ["nullish", `var x = 1, require = require ?? null, y = 2; module.exports = require("./dep.cjs") + x + y;`, "dep12"],
+    [
+      "a-conditional",
+      `var require = typeof require === "function" ? require : null; module.exports = require("./dep.cjs");`,
+      "dep",
+    ],
+    [
+      "and",
+      `var require = "function" == typeof require && require; module.exports = typeof require + require("./dep.cjs");`,
+      "functiondep",
+    ],
+    ["or-in-a-loop", `for (var require = require || 1; ; ) { module.exports = require("./dep.cjs"); break; }`, "dep"],
+    [
+      "or-then-a-function",
+      `var require = require || 1; var require = x => "own " + x; module.exports = require("a");`,
+      "own a",
+    ],
+    [
+      "or-then-assigned",
+      `var require = require || 1; require = x => "own " + x; module.exports = require("a");`,
+      "own a",
+    ],
+    [
+      "or-another-value",
+      `var require = globalThis.missing || (x => "own " + x); module.exports = require("a");`,
+      "own a",
+    ],
+    ["or-in-a-pattern", `var { require } = require || 1; module.exports = typeof require;`, "undefined"],
+    [
+      "or-in-a-function",
+      `module.exports = (function () { var require = require || (x => "own " + x); return require("a"); })();`,
+      "own a",
+    ],
     [
       "a-function",
       `var first = typeof require; var require = x => "own " + x; module.exports = first + require("a");`,
@@ -1944,14 +1984,34 @@ describe("a var named like a parameter of a CommonJS module", () => {
         target: "bun",
         minifyIdentifiers,
         files: {
-          "/entry.cjs": `console.log(require("./file.cjs"));`,
-          "/file.cjs": source,
-          "/dep.cjs": `module.exports = "dep";`,
+          // Not beside the bundle, which would find "./dep.cjs" when it runs
+          "/src/entry.cjs": `console.log(require("./file.cjs"));`,
+          "/src/file.cjs": source,
+          "/src/dep.cjs": `module.exports = "dep";`,
         },
         run: { stdout: expected },
       });
     }
   }
+});
+
+describe("a fallback for require in a .js file", () => {
+  const declaration = `var require = require || (x => "own " + x);`;
+  itBundled("cjs/RequireWithFallbackInScript", {
+    files: { "/src/entry.js": `${declaration} console.log(require("./missing"));` },
+    run: { stdout: "own ./missing" },
+  });
+  itBundled("cjs/RequireWithFallbackAndExports", {
+    files: {
+      "/src/entry.js": `${declaration} exports.dep = require("./dep.js"); console.log(exports.dep);`,
+      "/src/dep.js": `module.exports = "dep";`,
+    },
+    run: { stdout: "dep" },
+  });
+  itBundled("cjs/RequireWithFallbackInModule", {
+    files: { "/src/entry.js": `${declaration} console.log(require("./missing")); export {};` },
+    run: { stdout: "own ./missing" },
+  });
 });
 
 describe("a var named __dirname or __filename", () => {

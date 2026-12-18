@@ -243,7 +243,7 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) metadata_use_counts: HashMap<Ref, u32>,
     pub(crate) exports_ref: Ref,
     pub(crate) require_ref: Ref,
-    /// `require_ref` is a `var require` that nothing assigns, so its declaration is left out.
+    /// `require_ref` is a `var require` that nothing gives another value, so its declaration is left out.
     pub(crate) leaves_out_var_require: bool,
     /// A `var require` that the file assigns.
     pub(crate) assigned_var_require: Ref,
@@ -2820,7 +2820,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.hoist_symbols(&mut module_scope, &mut BumpVec::new_in(self.arena));
         *self.current_scope = module_scope;
         let var_require = self.find_var_of_module(b"require");
-        let assigns_require = var_require.is_some() && self.reassignments.assigns_require();
+        let assigns_require = var_require.is_some()
+            && (self.reassignments.assigns_require()
+                // Before the visit pass, only the text shows whether a file is a script that has its own `require`.
+                || (self.reassignments.has_var_require_with_fallback
+                    && self.options.module_type != options::ModuleType::Cjs
+                    && !strings::contains(self.source.contents(), b"exports")));
         let [var_dirname, var_filename] = [b"__dirname".as_slice(), b"__filename"].map(|name| {
             (self.find_var_of_module(name)).filter(|_| !self.overwrites_parameter(name, stmts))
         });

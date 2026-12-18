@@ -1107,9 +1107,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let decls = data.decls.slice_mut();
             let mut kept = 0;
             for at in 0..decls.len() {
-                let is_var_require = decls[at].value.is_none()
-                    && matches!(decls[at].binding.data, js_ast::binding::Data::BIdentifier(id)
-                        if p.is_var_require(id.r#ref));
+                let is_var_require = matches!(decls[at].binding.data, js_ast::binding::Data::BIdentifier(id)
+                    if p.is_var_require(id.r#ref));
                 if !is_var_require {
                     decls.swap(kept, at);
                     kept += 1;

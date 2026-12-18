@@ -369,6 +369,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 if restructure && !was_const && !self.macro_.refs.is_empty() {
                     self.options.features.minify_restructure = false;
                 }
+                // `s_local` leaves out "var require = require || fn", which reads nothing but "require"
+                let was_dead = self.is_control_flow_dead;
+                self.is_control_flow_dead |= self.leaves_out_var_require
+                    && matches!(decl.binding.data, BData::BIdentifier(id) if self.is_var_require(id.r#ref));
                 self.visit_expr_as(
                     &mut val,
                     if matches!(decl.binding.data, BData::BObject(_)) {
@@ -377,6 +381,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         UsedAs::Initializer
                     },
                 );
+                self.is_control_flow_dead = was_dead;
                 self.options.features.minify_restructure = restructure;
                 self.react_compiler_candidate_name = None;
                 self.react_compiler_in_react_hoc = false;

@@ -7,7 +7,7 @@ inner.ask().then(lines => { for (const line of lines) console.log(line); console
 module.parent: nothing of the program (object)
 module.parent.parent: nothing of the program (undefined)
 module.parent.children: nothing of the program (object)
-module.parent.require: throws TypeError
+module.parent.require: throws Error
 module.children: nothing of the program (object)
 require.main: nothing of the program (undefined)
 process.mainModule: nothing of the program (undefined)

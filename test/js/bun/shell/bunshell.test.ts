@@ -2302,6 +2302,11 @@ describe("deno_task", () => {
         .stdout("[]\n")
         .fileEquals("out.txt", "hi\n")
         .runAsTest("is the redirect of a command after it");
+      TestBuilder.command`A=1 2>&1 echo hi; ls`
+        .quiet()
+        .ensureTempDir()
+        .stdout("hi\n")
+        .runAsTest("2>&1 before a command takes no file");
       TestBuilder.command`A=1>out.txt; B=x12>>out.txt; C="q"$A${{ raw: "`echo 3`" }}2>>out.txt; echo $A $B $C`
         .quiet()
         .stdout("1 x12 q132\n")

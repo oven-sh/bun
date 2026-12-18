@@ -1260,7 +1260,17 @@ impl<'bump> Parser<'bump> {
                     && !assigns.is_empty()
                     && self.peek().tag() == TokenTag::Redirect
                 {
-                    early_redirect = Some(self.parse_redirect()?);
+                    early_redirect = Some(match self.peek() {
+                        // The next word is the command, not a file.
+                        Token::Redirect(flags) if flags.duplicate_out() => {
+                            let _ = self.advance();
+                            ParsedRedirect {
+                                flags,
+                                redirect: None,
+                            }
+                        }
+                        _ => self.parse_redirect()?,
+                    });
                     continue;
                 }
                 break;
@@ -3012,8 +3022,8 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                 | TokenTag::BraceBegin
                 | TokenTag::Comma
                 | TokenTag::BraceEnd
-                | TokenTag::Asterisk
-                | TokenTag::DoubleAsterisk => {}
+                | TokenTag::Asterisk => {}
+                // `**` gets no delimiter, so the word can have ended after it.
                 _ => break,
             }
             first = token;
@@ -3022,7 +3032,14 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
             return false;
         };
         let text = &self.strpool[range.start as usize..range.end as usize];
-        has_eq_sign(text).is_some_and(|eq| is_valid_var_name(&text[..eq as usize]))
+        has_eq_sign(text).is_some_and(|eq| {
+            let position = range.start + eq;
+            is_valid_var_name(&text[..eq as usize])
+                && !self
+                    .js_string_ranges
+                    .iter()
+                    .any(|r| position >= r.start && position < r.end)
+        })
     }
 
     /// A command substitution can be put in a word, so the last word of its body needs a delimiter.

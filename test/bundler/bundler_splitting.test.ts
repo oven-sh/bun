@@ -1954,6 +1954,11 @@ describe("bundler", () => {
     NegativeBigInt: `-1n`,
     SpreadArray: `[...[1]]`,
     RecentGlobal: `RegExp.escape`,
+    RecentGlobalFromAsync: `Array.fromAsync`,
+    RecentGlobalIsRawJSON: `JSON.isRawJSON`,
+    RecentGlobalRawJSON: `JSON.rawJSON`,
+    RecentGlobalGroupBy: `Map.groupBy`,
+    RecentGlobalSumPrecise: `Math.sumPrecise`,
     OptionalGlobal: `Math?.PI`,
   })) {
     itBundled(`splitting/EvaluationOrderOfFileWith${name}`, runsBeforePatch(`export const value = ${value}`));

@@ -249,15 +249,12 @@ impl RemovedFileRanges {
     }
 
     pub(crate) fn compact(&self, bytes: &mut dyn ImageBytes) {
-        let Some(&(first_start, _)) = self.ranges.first() else {
+        let Some((&(first_start, _), rest)) = self.ranges.split_first() else {
             return;
         };
         let len = bytes.len();
         let clamp = |offset: u64| offset.min(len as u64) as usize;
-        let retained_ends = self.ranges[1..]
-            .iter()
-            .map(|&(start, _)| clamp(start))
-            .chain([len]);
+        let retained_ends = rest.iter().map(|&(start, _)| clamp(start)).chain([len]);
         let mut write_offset = clamp(first_start);
         for (&(_, end), retained_end) in self.ranges.iter().zip(retained_ends) {
             let retained = clamp(end)..retained_end;
@@ -454,7 +451,7 @@ impl<'a> ImageEditor<'a> {
         }
     }
 
-    /// Takes `cuts` out of the file. From a PE file also go the entries by which what lay in `cuts` and `fills` was unwound.
+    /// Takes `cuts` out of the file. From a PE file also go the entries by which what lay in `cuts` and `fills` was unwound or relocated.
     /// Returns the number of bytes that the file has shrunk by.
     pub fn remove_ranges(&mut self, cuts: &[AddressRange], fills: &[Fill]) -> Result<u64, Error> {
         if cuts.is_empty() && (fills.is_empty() || !self.is_pe_that_can_be_laid_anew()) {

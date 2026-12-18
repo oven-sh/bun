@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { tls } from "harness";
 
 test("Date header is not updated every request", async () => {
   const twoSecondsAgo = new Date(Date.now() - 2 * 1000);
@@ -52,4 +53,25 @@ test("Date header is not updated every request", async () => {
     expect(stamp).toBeGreaterThan(twoSecondsAgo.getTime());
     expect(stamp).toBeLessThan(Date.now() + 100);
   }
+});
+
+test.each(["http1.1", "http2", "http3"] as const)("Date header is current after %s was idle", async protocol => {
+  using server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    tls,
+    http1: protocol !== "http3",
+    http2: protocol === "http2",
+    http3: protocol === "http3",
+    fetch: () => new Response(),
+  });
+  async function date() {
+    const response = await fetch(server.url, { protocol, tls: { rejectUnauthorized: false } });
+    return Date.parse(response.headers.get("Date")!);
+  }
+
+  const before = await date();
+  // The header is cached for a second, and polling for it would keep the connection busy.
+  await Bun.sleep(1100);
+  expect(await date()).toBeGreaterThan(before);
 });

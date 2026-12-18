@@ -55,6 +55,18 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         && (scope.loc != LOC_MODULE_SCOPE
                             || self.symbols[member.ref_.inner_index() as usize].kind
                                 != js_ast::symbol::Kind::Unbound);
+
+                    // Unlike in esbuild, "with (a) { var b; b }" can read "a.b": the variable is hoisted out of the "with"
+                    let symbol = &self.symbols[member.ref_.inner_index() as usize];
+                    if symbol.kind == js_ast::symbol::Kind::Hoisted
+                        && symbol.must_not_be_renamed()
+                        && !scope.kind_stops_hoisting()
+                    {
+                        is_inside_with_scope |= outer_scopes
+                            .by_ref()
+                            .take_while(|outer| !outer.kind_stops_hoisting())
+                            .any(|outer| outer.kind == js_ast::scope::Kind::With);
+                    }
                     break 'brk member.ref_;
                 }
 

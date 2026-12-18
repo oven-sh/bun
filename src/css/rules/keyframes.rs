@@ -246,7 +246,7 @@ impl KeyframesRule<'_> {
                 }
 
                 dest.write_char(b'@')?;
-                super::vendor_prefix_to_css(prefix, dest)?;
+                prefix.to_css(dest)?;
                 dest.write_str("keyframes ")?;
                 let css_module = dest.css_module.take_if(|_| !self.is_local);
                 self.name.to_css(dest)?;

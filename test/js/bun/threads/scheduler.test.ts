@@ -42,7 +42,6 @@ const cases = [
   "a child does not wait for its parent's timer",
   "an event loop lets a blocked Thread of its VM go on",
   "each Thread gets its own events",
-  "a Thread ends without the others, and closes only its own",
   "a Thread clears the timer of another",
   "timers keep their order while other Threads clear and collect them",
   "a Thread collects the WebSocket server of another",
@@ -77,6 +76,14 @@ const cases = [
 function testCases(command: () => string[], takesAnyOption = true) {
   const passesWith = (env: object) => async (name: string) =>
     expect(await run([...command(), name], env)).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
+
+  // It expects a port to stay closed, which the server of a concurrent case could take.
+  const testClosing = (env: object) => {
+    const names = ["a Thread ends without the others, and closes only its own"];
+    test.serial.each(names)("eight carriers: %s", passesWith({ ...eightCarriers, ...env }));
+    test.serial.each(names)("one carrier: %s", passesWith({ ...oneCarrier, ...env }));
+    test.serial.each(names)("kept apart: %s", passesWith({ ...keptApart, ...env }));
+  };
 
   test.concurrent.each(cases)("eight carriers: %s", passesWith(eightCarriers));
   test.concurrent.each(cases)("one carrier: %s", passesWith(oneCarrier));
@@ -173,10 +180,12 @@ function testCases(command: () => string[], takesAnyOption = true) {
     test.concurrent.each(cases)("one carrier: %s", passesWith({ ...oneCarrier, ...moving }));
     test.concurrent.each(fastBesideOthers)("kept apart: %s", passesWith({ ...keptApart, ...moving }));
     test.serial.each([slowBesideOthers])("kept apart: %s", passesWith({ ...keptApart, ...moving }));
+    testClosing(moving);
   });
 
   // With assertions, its 5000 Threads can take longer than the default timeout beside the other cases.
   test.serial.each([slowBesideOthers])("kept apart: %s", passesWith(keptApart));
+  testClosing({});
 }
 
 describe("bun --useJSThreads", () => testCases(() => [bunExe(), "--useJSThreads", fixture]));

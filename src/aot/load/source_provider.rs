@@ -18,7 +18,8 @@ use bun_sema::atom::Interner;
 use bun_sema::fold::FoldOptions;
 use bun_sema::hir_from_data::{DataModule, DataValue};
 use bun_sema::resolve::{
-    FileSearch, FoundCode, Host, JsxRuntime, JsxSettings, TranspileSettings, find_file_plainly,
+    CodeImportKind, FileSearch, FoundCode, Host, JsxRuntime, JsxSettings, TranspileSettings,
+    find_file_plainly,
 };
 use bun_sema::session::Arena;
 use std::borrow::Cow;
@@ -196,7 +197,7 @@ pub trait SourceProvider: Sync {
     fn finish_deferred_loads(&self, log: &mut Log) -> Vec<DeferredLoad>;
 
     /// The loader of a `data:` URL that is written where it is loaded, or `None` if a bundle leaves it to the run time.
-    fn data_url_loader(&self, _url: &[u8]) -> Option<Loader> {
+    fn data_url_loader(&self, _url: &[u8], _kind: CodeImportKind) -> Option<Loader> {
         None
     }
 

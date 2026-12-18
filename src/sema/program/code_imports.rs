@@ -681,7 +681,8 @@ fn resolve_data_url<'r>(
     if has_type || !is_path_written_in_load(hir, site, names) {
         return None;
     }
-    let path = context.host.create_module_from_data_url(specifier)?;
+    let kind = CodeImportKind::from_site(site.kind);
+    let path = context.host.create_module_from_data_url(specifier, kind)?;
     Some(CodeResolution::File(CodeFile {
         path: context.resolver.keep(&path),
         host_module: None,

@@ -793,7 +793,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             )
         );
         let names = analysis.alternatives_of(&site.specifier);
-        let is_type_settled = has_settled_type(hir, &site, names, given);
+        let is_type_settled = has_settled_type(hir, &site, names, given, answer);
         let operation = find_operation(&site, answer, given.len(), is_type_settled)?;
         let is_left_to_loader = matches!(answer, SiteAnswer::Module(ModuleRef::External { .. }));
         if matches!(
@@ -3251,15 +3251,18 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     }
 }
 
-/// Returns true if the options of a `require` say nothing that its candidates don't hold already: every name is known, so each candidate is the form under the type that the front end read, and nothing at run time can change that type.
+/// Returns true if the options of a `require` say nothing that its candidates don't hold already: every name is known, so each candidate is the form under the type that the front end read, and nothing at run time can change that type. Without a candidate, every name is of something outside of the program, which `require` itself reads with the options.
 pub(crate) fn has_settled_type(
     hir: &hir::File<'_>,
     site: &ImportSite,
     names: &[ImportSpecifier],
     given: IdList<ExprId>,
+    answer: SiteAnswer<'_>,
 ) -> bool {
     let is_known = |name: &ImportSpecifier| matches!(name, ImportSpecifier::Constant(_));
-    given.len() == 2
+    let has_no_candidate = matches!(answer, SiteAnswer::Computed(Candidates::Modules([])));
+    !has_no_candidate
+        && given.len() == 2
         && hir.ids(given).nth(1) == site.attributes.some()
         && names.iter().all(is_known)
         && hir.is_import_attribute_settled(site.attributes, known::r#type)
@@ -3273,6 +3276,8 @@ fn find_operation(
 ) -> Option<ModuleOperation> {
     match site.kind {
         ImportSiteKind::Require(_) | ImportSiteKind::ImportMetaRequire(_) => match answer {
+            // `require` itself reads the options for what isn't in the program, like a `data:` URL.
+            SiteAnswer::Module(ModuleRef::External { .. }) if argument_count > 1 => None,
             SiteAnswer::Computed(_) if argument_count > 1 && !is_type_settled => None,
             _ => Some(ModuleOperation::Require),
         },

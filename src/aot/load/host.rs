@@ -1677,7 +1677,7 @@ impl CodeHost for LoadHost<'_> {
         });
     }
 
-    fn create_module_from_data_url(&self, url: &[u8]) -> Option<Vec<u8>> {
+    fn create_module_from_data_url(&self, url: &[u8], kind: CodeImportKind) -> Option<Vec<u8>> {
         let options = &self.input.options;
         if options.load.runs_tests() || options.aot.runs_in_place {
             return None;
@@ -1685,7 +1685,7 @@ impl CodeHost for LoadHost<'_> {
         let text = EntryText {
             name: url.to_vec(),
             contents: self.input.provider.decode_data_url(url)?,
-            loader: self.input.provider.data_url_loader(url)?,
+            loader: self.input.provider.data_url_loader(url, kind)?,
         };
         if text.loader == Loader::Json {
             return Some(self.plugins.add_entry_text(&text, None));

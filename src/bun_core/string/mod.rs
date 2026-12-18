@@ -2095,7 +2095,7 @@ pub mod printer {
         Js { quote_char: u8 },
     }
 
-    /// Same algorithm as `bun_js_printer::write_pre_quoted_string`, except malformed UTF-8 becomes U+FFFD.
+    /// Same algorithm as `bun_js_printer::write_pre_quoted_string`.
     /// PERF: (syntax, ascii_only, encoding) are runtime params —
     /// profile if it shows up on a hot path.
     pub fn write_pre_quoted_string<W: PrinterWriter + ?Sized>(
@@ -2160,8 +2160,8 @@ pub mod printer {
                 } else {
                     writer.write_all("\u{FFFD}".as_bytes())?;
                 }
-                // One byte, not `width`, so the bytes after a truncated sequence survive.
-                i += 1;
+                // Not `width`, so the bytes after a truncated sequence survive.
+                i += usize::from(strings::utf8_codepoint_with_fffd(&text_in[i..]).len);
                 continue;
             }
 

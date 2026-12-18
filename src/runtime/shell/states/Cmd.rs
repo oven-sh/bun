@@ -666,7 +666,7 @@ impl<'a> Cmd<'a> {
             }
         } else if let Some(blob_ref) = jsval.as_class_ref::<crate::webcore::Blob>() {
             let blob = blob_ref.dupe();
-            if flags.stdin() && blob.is_file_slice.get() {
+            if flags.stdin() && crate::webcore::blob::is_slice_of_its_own(&blob) {
                 let mut body = crate::webcore::body::Value::Blob(blob);
                 return StdinPipe::open(interp, global, &mut body, true);
             }
@@ -693,7 +693,7 @@ impl<'a> Cmd<'a> {
             req.get_body_value().to_blob_if_possible();
             if flags.stdin() {
                 let body = req.get_body_value();
-                let is_file_slice = matches!(&*body, crate::webcore::body::Value::Blob(blob) if blob.is_file_slice.get());
+                let is_file_slice = matches!(&*body, crate::webcore::body::Value::Blob(blob) if crate::webcore::blob::is_slice_of_its_own(blob));
                 match StdinPipe::open(interp, global, body, is_file_slice)? {
                     Opened::AtHand => {}
                     opened => return Ok(opened),

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { appendFileSync, closeSync, openSync, writeFileSync } from "node:fs";
+import { createServer, request } from "node:http";
 import { join } from "node:path";
 
 const before = Array.from({ length: 700 }, (_, i) => String(i).padStart(4)).join("");
@@ -89,9 +90,7 @@ describe("a slice of a Bun.file() that grows after it was made", () => {
 describe("a whole Bun.file() is read as it is now, whatever its size was before", () => {
   const whole: Record<string, (file: Blob) => Promise<string>> = {
     "text()": file => file.text(),
-    "stream()": file => Bun.readableStreamToText(file.stream()),
     "Response": file => new Response(file).text(),
-    "Response.body": file => Bun.readableStreamToText(new Response(file).body!),
     "bytes()": async file => Buffer.from(await file.bytes()).toString(),
     "arrayBuffer()": async file => Buffer.from(await file.arrayBuffer()).toString(),
     "json()": async file => JSON.stringify(await file.json()),
@@ -127,6 +126,264 @@ describe("a whole Bun.file() is read as it is now, whatever its size was before"
       actual[name] = text === now ? change : text.slice(0, 40);
     }
     expect(actual).toEqual(Object.fromEntries(Object.keys(whole).map(name => [name, change])));
+  });
+});
+
+describe("a stream of a Bun.file() ends at the size that was asked for", () => {
+  const mebibyte = 1024 * 1024;
+  const streams: Record<string, (file: Blob) => ReadableStream<Uint8Array>> = {
+    "stream()": file => file.stream(),
+    "Response.body": file => new Response(file).body!,
+    "Response.body of a stream": file => new Response(file.stream()).body!,
+    "a TransformStream": file => file.stream().pipeThrough(new TransformStream()),
+  };
+  const readers: Record<string, (stream: ReadableStream<Uint8Array>) => Promise<number>> = {
+    "for await": async stream => Buffer.concat(await Array.fromAsync(stream)).length,
+    "Bun.readableStreamToText()": async stream => (await Bun.readableStreamToText(stream)).length,
+    "new Response()": async stream => (await new Response(stream).bytes()).length,
+  };
+  const parts: Record<string, (file: Bun.BunFile) => Blob> = {
+    "a whole file": file => file,
+    "slice(10)": file => file.slice(10),
+  };
+
+  describe.each(Object.keys(parts))("%s", name => {
+    it.each(Object.keys(streams))("%s", async kind => {
+      using dir = tempDir("bun-file-asked", {});
+      const path = join(String(dir), "source");
+      const actual: Record<string, number> = {};
+      for (const [reader, read] of Object.entries(readers)) {
+        writeFileSync(path, Buffer.alloc(3000, "a"));
+        const file = Bun.file(path);
+        expect(file.size).toBe(3000);
+        const part = parts[name](file);
+        appendFileSync(path, Buffer.alloc(3000, "b"));
+        const stream = streams[kind](part);
+        appendFileSync(path, Buffer.alloc(3000, "c"));
+        actual[reader] = await read(stream);
+      }
+      const expected = name === "a whole file" ? 3000 : 2990;
+      expect(actual).toEqual(Object.fromEntries(Object.keys(readers).map(reader => [reader, expected])));
+    });
+
+    it.each(["fetch()", "Bun.serve()", "node:http"])("as the Content-Length of %s", async sender => {
+      using dir = tempDir("bun-file-length", {});
+      const path = join(String(dir), "source");
+      writeFileSync(path, Buffer.alloc(mebibyte, "a"));
+      const file = Bun.file(path);
+      const headers = { "Content-Length": String(file.size - (name === "a whole file" ? 0 : 10)) };
+      const part = parts[name](file);
+      const grow = () => appendFileSync(path, Buffer.alloc(mebibyte, "b"));
+      const received = Promise.withResolvers<number>();
+      if (sender === "Bun.serve()") {
+        await using server = Bun.serve({
+          port: 0,
+          fetch() {
+            grow();
+            return new Response(part.stream(), { headers });
+          },
+        });
+        received.resolve((await (await fetch(server.url)).bytes()).length);
+        expect(await received.promise).toBe(Number(headers["Content-Length"]));
+        return;
+      }
+      const server = createServer((req, res) => {
+        let length = 0;
+        req.on("data", chunk => (length += chunk.length));
+        req.on("error", received.reject);
+        req.on("end", () => {
+          received.resolve(length);
+          res.end("ok");
+        });
+      });
+      try {
+        await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+        const { port } = server.address() as import("node:net").AddressInfo;
+        grow();
+        if (sender === "fetch()") {
+          const body = part.stream();
+          const response = await fetch(`http://127.0.0.1:${port}`, { method: "PUT", body, headers });
+          expect(await response.text()).toBe("ok");
+        } else {
+          const answer = Promise.withResolvers<string>();
+          const req = request({ host: "127.0.0.1", port, method: "PUT", headers }, async res => {
+            answer.resolve(Buffer.concat(await Array.fromAsync(res)).toString());
+          });
+          req.on("error", answer.reject);
+          let sent = 0;
+          for await (const chunk of part.stream()) {
+            sent += chunk.length;
+            req.write(chunk);
+          }
+          req.end();
+          expect(await answer.promise).toBe("ok");
+          // The server reads no more than the Content-Length.
+          expect(sent).toBe(Number(headers["Content-Length"]));
+        }
+        expect(await received.promise).toBe(Number(headers["Content-Length"]));
+      } finally {
+        server.close();
+      }
+    });
+  });
+
+  it.each(["is empty", "isn't there"])("but not if the file %s then", async state => {
+    using dir = tempDir("bun-file-empty", {});
+    const path = join(String(dir), "source");
+    if (state === "is empty") writeFileSync(path, "");
+    const file = Bun.file(path);
+    expect(file.size).toBe(0);
+    writeFileSync(path, "written later");
+    expect(Buffer.concat(await Array.fromAsync(file.stream())).toString()).toBe("written later");
+  });
+
+  it("and a response with it is the whole file", async () => {
+    using dir = tempDir("bun-file-whole", { source: "0123456789" });
+    const file = Bun.file(join(String(dir), "source"));
+    expect(file.size).toBe(10);
+    await using server = Bun.serve({ port: 0, fetch: () => new Response(file.stream()) });
+    const response = await fetch(server.url);
+    expect([response.status, response.headers.get("content-range"), await response.text()]).toEqual([
+      200,
+      null,
+      "0123456789",
+    ]);
+  });
+
+  describe("but a copy and a child get all of a file that has grown", () => {
+    const bodies: Record<string, (file: Bun.BunFile) => Response> = {
+      "file.stream()": file => new Response(file.stream()),
+      "Response.body": file => new Response(new Response(file).body),
+      "a Response whose body was looked at": file => {
+        const response = new Response(file);
+        expect(response.body).toBeInstanceOf(ReadableStream);
+        return response;
+      },
+      "a clone": file => new Response(file.stream()).clone(),
+      "a stream of a clone": file => new Response(new Response(file.stream()).clone().body),
+      "file.slice(10).stream()": file => new Response(file.slice(10).stream()),
+    };
+    const count = `let n = 0; for await (const chunk of process.stdin) n += chunk.length; console.log(n);`;
+    const options = { cmd: [bunExe(), "-e", count], env: bunEnv, stderr: "inherit" } as const;
+    const consumers: Record<string, (body: Response, target: string) => Promise<number>> = {
+      "Bun.write()": async (body, target) => {
+        const written = await Bun.write(target, body);
+        expect(await Bun.file(target).bytes()).toHaveLength(written);
+        return written;
+      },
+      "Bun.spawn()": async body => {
+        await using proc = Bun.spawn({ ...options, stdin: body, stdout: "pipe" });
+        return Number(await proc.stdout.text());
+      },
+      "Bun.spawnSync()": async body => Number(Bun.spawnSync({ ...options, stdin: body }).stdout.toString()),
+      "Bun.$": async body => Number(await Bun.$`${bunExe()} -e ${count} < ${body}`.env(bunEnv).text()),
+    };
+
+    it.concurrent.each(Object.keys(consumers))("%s", async consumer => {
+      using dir = tempDir("bun-file-copied", {});
+      const actual: Record<string, number[]> = {};
+      const expected: Record<string, number[]> = {};
+      for (const [name, make] of Object.entries(bodies)) {
+        // A slice has an end of its own.
+        const isSlice = name === "file.slice(10).stream()";
+        actual[name] = [];
+        expected[name] = isSlice ? [2990, 2990, 2990] : [3000, 6000, 6000];
+        for (const grows of ["never", "before the body is made", "after that"]) {
+          const path = join(String(dir), "source");
+          writeFileSync(path, Buffer.alloc(3000, "a"));
+          const file = Bun.file(path);
+          expect(file.size).toBe(3000);
+          if (grows === "before the body is made") appendFileSync(path, Buffer.alloc(3000, "b"));
+          const body = make(file);
+          if (grows === "after that") appendFileSync(path, Buffer.alloc(3000, "b"));
+          actual[name].push(await consumers[consumer](body, join(String(dir), "target")));
+        }
+      }
+      expect(actual).toEqual(expected);
+    });
+
+    it("also a file onto itself", async () => {
+      using dir = tempDir("bun-file-itself", {});
+      const path = join(String(dir), "source");
+      for (const grows of [false, true]) {
+        const content = Buffer.alloc(mebibyte, "a").toString();
+        writeFileSync(path, content);
+        const file = Bun.file(path);
+        expect(file.size).toBe(mebibyte);
+        if (grows) appendFileSync(path, "b");
+        await Bun.write(path, new Response(file.stream()));
+        expect((await Bun.file(path).text()) === content + (grows ? "b" : "")).toBe(true);
+      }
+    });
+  });
+
+  it("a stream is followed if nobody has asked", async () => {
+    using dir = tempDir("bun-file-grows", {});
+    const path = join(String(dir), "source");
+    writeFileSync(path, Buffer.alloc(mebibyte, "a"));
+    const reader = Bun.file(path).stream().getReader();
+    let { value } = await reader.read();
+    expect(value!.length).toBeLessThan(mebibyte);
+    appendFileSync(path, Buffer.alloc(mebibyte, "b"));
+    let length = 0;
+    while (value) {
+      length += value.length;
+      ({ value } = await reader.read());
+    }
+    expect(length).toBe(2 * mebibyte);
+  });
+});
+
+describe("HTMLRewriter rewrites a file in place", () => {
+  const image = `<img src="a.png">${Buffer.alloc(47, " ")}`;
+  const alt = Buffer.alloc(200, "x").toString();
+  const rewritten = image.replace(">", ` alt="${alt}">`);
+
+  // It stops by itself: without an end, it would fill the disk.
+  async function rewrite(kilobytes: number, response: string) {
+    const images = (kilobytes * 1024) / image.length;
+    using dir = tempDir("rewritten-in-place", {
+      "page.html": Buffer.alloc(kilobytes * 1024, image).toString(),
+      "rewrite.js": `
+        let count = 0;
+        const rewriter = new HTMLRewriter().on("img", {
+          element(img) {
+            if (++count > ${images}) process.exit(3);
+            img.setAttribute("alt", "${alt}");
+          },
+        });
+        const file = Bun.file("page.html");
+        await Bun.write("page.html", rewriter.transform(${response}));
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "rewrite.js"],
+      env: bunEnv,
+      cwd: String(dir),
+      stderr: "inherit",
+    });
+    expect(await proc.exited).toBe(0);
+    return await Bun.file(join(String(dir), "page.html")).text();
+  }
+
+  it.concurrent.each([
+    "new Response(file)",
+    "new Response(file.slice(1))",
+    "new Response(file.slice(0, 2 ** 40))",
+    "new Response(file).clone()",
+    "new Response(new Response(file).body)",
+    "new Response(file.size > 0 && file.stream())",
+    "new Response((await file.exists()) && file.stream())",
+    "new Response(file.size > 0 && file.slice(1).stream())",
+  ])("%s ends", async response => {
+    for (const kilobytes of [300, 1024]) await rewrite(kilobytes, response);
+  });
+
+  // One read takes it. On Windows a read takes less.
+  it.each([16, ...(isWindows ? [] : [200])])("%d KB are rewritten whole", async kilobytes => {
+    const text = await rewrite(kilobytes, "new Response(file)");
+    const expected = Buffer.alloc(((kilobytes * 1024) / image.length) * rewritten.length, rewritten).toString();
+    expect(text === expected).toBe(true);
   });
 });
 

@@ -2528,14 +2528,23 @@ impl<'a> Resolver<'a> {
         }
         // A package's own is for its sources, which Bun runs as they are.
         if matches!(tsconfig, TSConfigRef::OfDirectory(it) if it.is_inside_node_modules()) {
+            // JavaScript in the top folder of the key's file is one of the sources, and shares their copy.
+            let is_among_sources = || {
+                core::iter::successors(Some(dir_info), |dir| dir.parent)
+                    .take_while(|dir| dir.package_json.is_none())
+                    .last()
+                    .is_some_and(|top| {
+                        bun_paths::strip_prefix(found.path_pair.primary.text, top.abs_path)
+                            .is_some()
+                    })
+            };
             // A key for its own name, its "imports" or a file of another package would load a second copy.
             let is_alias_within = |dir: DirInfoRef| {
-                !import_path.starts_with(b"#")
-                    && tsconfig.has_paths_key_for(import_path)
-                    && bun_paths::strip_prefix(found.path_pair.primary.text, dir.abs_path)
-                        .is_some_and(|it| !crate::package_names::is_inside_node_modules(it))
+                tsconfig.has_paths_key_for(import_path)
+                    && bun_paths::strip_prefix(found.path_pair.primary.text, dir.abs_path).is_some()
                     && dir.enclosing_package_json.map(|pkg| &*pkg.name)
                         != Package::parse_name(import_path)
+                    && (!import_path.starts_with(b"#") || is_among_sources())
             };
             return !dir_info.flags.contains(DirInfo::Flag::HasPackageSources)
                 && !core::iter::successors(Some(dir_info), |dir| dir.parent)

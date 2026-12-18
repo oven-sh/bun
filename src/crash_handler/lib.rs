@@ -38,6 +38,7 @@ mod compiled_frames;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod fault_registers;
+mod packed_text;
 #[cfg(unix)]
 mod program_file;
 mod stopped_builds;
@@ -440,6 +441,7 @@ mod draft {
     use bun_core::strings;
     use bun_core::{Environment, Global, Output, env_var, fmt as bun_fmt, pretty_fmt};
 
+    use super::packed_text::{self, PackedText};
     use super::{FmtAdapter, Write, debug, stderr_writer};
 
     /// D101: maps the `bun_io::Write::write_fmt` error into this crate's Error so
@@ -2802,27 +2804,14 @@ mod draft {
         // The following switch must be kept in sync with `bun.report`'s decoder implementation.
         match opts.reason {
             CrashReason::Panic(message) => {
-                use bun_zlib::deflate;
                 writer.write_byte(b'0')?;
 
-                let mut compressed = Vec::new();
-                let options = deflate::Options {
-                    level: deflate::Level::BEST,
-                    ..Default::default()
-                };
-                deflate::compress(message, &mut compressed, deflate::Container::Zlib, options)
-                    .map_err(|error| match error {
-                        bun_zlib::Error::Alloc(error) => crate::Error::Alloc(error),
-                        _ => crate::Error::Unexpected,
-                    })?;
+                let packed = PackedText::new(message);
+                let mut b64_bytes = [0; packed_text::MAX_ENCODED_LEN];
+                let b64_len = bun_base64::encode(&mut b64_bytes, packed.as_bytes());
+                let encoded = b64_bytes.get(..b64_len).unwrap_or_default();
 
-                let mut b64_bytes: [u8; 2048] = [0; 2048];
-                if bun_base64::encode_len(&compressed) > b64_bytes.len() {
-                    return Err(crate::Error::Sys(bun_errno::SystemErrno::ENOSPC));
-                }
-                let b64_len = bun_base64::encode(&mut b64_bytes, &compressed);
-
-                writer.write_all(strings::trim_right(&b64_bytes[0..b64_len], b"="))?;
+                writer.write_all(strings::trim_right(encoded, b"="))?;
             }
 
             CrashReason::Unreachable => writer.write_byte(b'1')?,

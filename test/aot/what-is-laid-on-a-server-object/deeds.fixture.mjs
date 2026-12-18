@@ -10,6 +10,8 @@ const deeds = [
   ['a bound function', 'no', (server, laid, other, heard) => { Object.defineProperty(server, "maxHeadersCount", { get: laid.get.bind(server) }); }],
   ['a proxy round the getter', 'no', (server, laid, other, heard) => { Object.defineProperty(server, "maxHeadersCount", { get: new Proxy(laid.get, { apply(target, self) { heard.push("apply"); return Reflect.apply(target, self, []); } }) }); }],
   ['another function of the library replaces the getter', 'no', (server, laid, other, heard) => { Object.defineProperty(server, "maxHeadersCount", { get: other.get }); }],
+  ['a half taken away and the accessor read behind a collection', 'no', (server, laid, other, heard) => { Object.defineProperty(server, "maxHeadersCount", { set: undefined }); readBehindCollections(server); }],
+  ['another function of the library replaces the getter and is read behind a collection', 'no', (server, laid, other, heard) => { Object.defineProperty(server, "maxHeadersCount", { get: other.get }); readBehindCollections(server); }],
   ['deleted', 'no', (server, laid, other, heard) => { delete server.maxHeadersCount; }],
   ['deleted and the same two laid', 'no', (server, laid, other, heard) => { delete server.maxHeadersCount; Object.defineProperty(server, "maxHeadersCount", laid); }],
   ['deleted and another function of the library laid', 'no', (server, laid, other, heard) => { delete server.maxHeadersCount; Object.defineProperty(server, "maxHeadersCount", { ...laid, get: other.get }); }],
@@ -17,6 +19,13 @@ const deeds = [
   ['a plain value in its place', 'no', (server, laid, other, heard) => { Object.defineProperty(server, "maxHeadersCount", { value: 5, writable: true }); }],
   ['an accessor of the program under a field', 'no', (server, laid, other, heard) => { let held = server.timeout; Object.defineProperty(server, "timeout", { get() { heard.push("timeout"); return held; }, set(value) { held = value; }, enumerable: true, configurable: true }); }],
 ];
+// No cache answers the first reads behind a collection.
+function readBehindCollections(server) {
+  for (let turn = 0; turn < 4; turn++) {
+    Bun.gc(true);
+    for (let read = 0; read < 4; read++) server.maxHeadersCount;
+  }
+}
 async function take(deed) {
   const heard = [], callers = [];
   const server = http.createServer((request, response) => {

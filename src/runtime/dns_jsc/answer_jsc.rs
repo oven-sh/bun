@@ -3,6 +3,7 @@
 use ::bstr::BStr;
 use bun_core as bstr;
 use bun_core::ip_address::{self, IpText};
+use bun_dns::AddrInfoError;
 use bun_dns_client::{Address, Error, Name, Record, RecordType, Records, Reply};
 use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsScope};
 use bun_jsc::bun_string_jsc::create_utf8_for_js;
@@ -328,6 +329,25 @@ pub(crate) fn error_to_js_with_syscall_and_hostname(
 ) -> JsResult<JSValue> {
     let instance = system_error(this, syscall, Some(hostname)).to_error_instance(global_this);
     name_dns_exception(instance, global_this)
+}
+
+/// The error `lookup()` of `node:dns` has for what getaddrinfo(3) returned. `None` for 0.
+pub(crate) fn getaddrinfo_error(status: i32, hostname: &[u8]) -> Option<SystemError> {
+    use bun_errno::uv::{UV_EAI_NODATA, UV_EAI_NONAME};
+    let errno = AddrInfoError::new(status)?.uv;
+    let code = match errno {
+        UV_EAI_NODATA | UV_EAI_NONAME => "ENOTFOUND",
+        _ => bun_sys::UV_E::name(errno).unwrap_or("UNKNOWN"),
+    };
+    let message = format_args!("getaddrinfo {code} {}", BStr::new(hostname));
+    Some(SystemError {
+        errno,
+        code: bstr::String::static_(code),
+        message: bstr::String::create_format(message),
+        syscall: bstr::String::static_("getaddrinfo"),
+        hostname: bstr::String::clone_utf8(hostname),
+        ..Default::default()
+    })
 }
 
 /// Thrown before uSockets' synchronous `getaddrinfo` can block on a name that can never resolve.

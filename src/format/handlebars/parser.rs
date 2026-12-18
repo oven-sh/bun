@@ -3,7 +3,7 @@
 //! Statements go into a separate list, which `super::tokenizer` turns into the tree. Expressions go straight into the
 //! tree, in the form `@glimmer/syntax` gives them (`HandlebarsNodeVisitors`). An expression that `@glimmer/syntax`
 //! rejects is only an error once it visits the statement, which it doesn't do inside an HTML comment. Until then the
-//! statement just has `is_valid: false`.
+//! statement is just [`StatementKind::Rejected`].
 
 use super::Error;
 use super::ast::{self, Call, Head, Kind, NOTHING, NodeId, Range, Text, Tree};
@@ -22,7 +22,6 @@ pub(crate) enum StatementKind {
     },
     Mustache {
         node: NodeId,
-        is_valid: bool,
         /// See `Node::is_verbatim`.
         is_verbatim: bool,
     },
@@ -31,15 +30,23 @@ pub(crate) enum StatementKind {
     Block {
         node: NodeId,
         first_end: u32,
-        has_second: bool,
-        /// `{{^a}}`
-        is_inverted: bool,
-        is_valid: bool,
+        layout: BlockLayout,
         is_verbatim: bool,
         block_params: Range,
     },
+    /// A mustache or a block that `@glimmer/syntax` rejects when it visits it.
+    Rejected(Message),
     /// Partials and decorators.
     Unsupported,
+}
+
+/// What the parts of a block are.
+#[derive(Copy, Clone)]
+pub(crate) enum BlockLayout {
+    Program,
+    ProgramThenInverse,
+    /// `{{^a}}`
+    InverseThenProgram,
 }
 
 #[derive(Copy, Clone)]
@@ -76,8 +83,6 @@ struct Expression {
     class: Class,
     is_valid: bool,
     original: Original,
-    /// `original === "...attributes"`
-    is_splat: bool,
 }
 
 /// The `strip` of an opening or closing tag.
@@ -231,7 +236,7 @@ impl Parser<'_> {
         let close = self.slice(close);
         Strip {
             open: self.slice(open).get(2) == Some(&b'~'),
-            close: close.len() >= 3 && close[close.len() - 3] == b'~',
+            close: matches!(close, [.., b'~', _, _]),
         }
     }
 
@@ -323,16 +328,28 @@ impl Parser<'_> {
         self.peek().kind == TokenKind::Id && self.peek_at(1).kind == TokenKind::Equals
     }
 
-    fn literal(&mut self, kind: Kind, original: Original, is_splat: bool) -> Expression {
+    /// `original === "...attributes"`
+    fn is_splat(&self, original: Original) -> bool {
+        matches!(original, Original::Text(text) if self.text(text) == b"...attributes")
+    }
+
+    fn literal(&mut self, original: Original) -> Expression {
         let token = self.next();
+        let (start, end) = (token.start as usize, token.end as usize);
+        let kind = match original {
+            Original::Text(value) => Kind::String { value },
+            Original::Number(_) => Kind::Number {
+                token: Text::source(start, end),
+            },
+            Original::Boolean(value) => Kind::Boolean(value),
+            Original::Undefined => Kind::Undefined,
+            Original::Null => Kind::Null,
+        };
         Expression {
-            node: self
-                .tree
-                .add(kind, token.start as usize, token.end as usize),
+            node: self.tree.add(kind, start, end),
             class: Class::Literal,
             is_valid: true,
             original,
-            is_splat,
         }
     }
 
@@ -359,23 +376,21 @@ impl Parser<'_> {
                 let quote = self.slice(token).first().copied().unwrap_or(b'"');
                 let value =
                     self.unescape(token.start as usize + 1, token.end as usize - 1, &[quote]);
-                let is_splat = self.text(value) == b"...attributes";
-                Ok(self.literal(Kind::String { value }, Original::Text(value), is_splat))
+                Ok(self.literal(Original::Text(value)))
             }
             TokenKind::Number => {
                 let value = std::str::from_utf8(self.slice(token))
                     .ok()
                     .and_then(|it| it.parse().ok())
                     .unwrap_or(f64::NAN);
-                let token = Text::source(token.start as usize, token.end as usize);
-                Ok(self.literal(Kind::Number { token }, Original::Number(value), false))
+                Ok(self.literal(Original::Number(value)))
             }
             TokenKind::Boolean => {
                 let value = self.slice(token) == b"true";
-                Ok(self.literal(Kind::Boolean(value), Original::Boolean(value), false))
+                Ok(self.literal(Original::Boolean(value)))
             }
-            TokenKind::Undefined => Ok(self.literal(Kind::Undefined, Original::Undefined, false)),
-            TokenKind::Null => Ok(self.literal(Kind::Null, Original::Null, false)),
+            TokenKind::Undefined => Ok(self.literal(Original::Undefined)),
+            TokenKind::Null => Ok(self.literal(Original::Null)),
             _ => Err(self.error(Message::UnexpectedToken)),
         }
     }
@@ -464,7 +479,6 @@ impl Parser<'_> {
                 class: Class::HashLiteral,
                 is_valid: false,
                 original: Original::Undefined,
-                is_splat: false,
             }
         } else {
             let path = self.expression()?;
@@ -479,7 +493,6 @@ impl Parser<'_> {
                 class: Class::SubExpression,
                 is_valid,
                 original: Original::Undefined,
-                is_splat: false,
             }
         };
         Ok(expression)
@@ -583,7 +596,6 @@ impl Parser<'_> {
             false => text == b".",
         };
         let is_this = is_this_path(text);
-        let is_splat = text == b"...attributes";
         // Of the dropped segments, only a leading `this` is printed again. And `[a/b]`, a single name, would be printed
         // like `a/b`, which is two.
         let is_verbatim = has_private_name
@@ -597,7 +609,6 @@ impl Parser<'_> {
             class: Class::Path,
             is_valid: false,
             original: Original::Text(original),
-            is_splat,
         };
         if is_rejected || matches!(prefix, Prefix::SubExpression(_)) {
             return Ok(invalid);
@@ -698,18 +709,13 @@ impl Parser<'_> {
         Ok(self.tree.add_names(&names))
     }
 
-    /// Parses what follows `open`: `helperName expr* hash? blockParams?` and `close`.
-    fn header(
-        &mut self,
-        open: Token,
-        close: TokenKind,
-        allows_block_params: bool,
-    ) -> Result<Header, Error> {
+    /// Parses what follows `open`: `helperName expr* hash? blockParams?` and `close`. A raw block has no `blockParams`.
+    fn header(&mut self, open: Token, close: TokenKind) -> Result<Header, Error> {
         self.has_dropped = false;
         let path = self.helper_name()?;
         let (call, is_valid) = self.call(path)?;
         let block_params = match self.peek().kind {
-            TokenKind::OpenBlockParams if allows_block_params => self.block_params()?,
+            TokenKind::OpenBlockParams if close == TokenKind::Close => self.block_params()?,
             _ => Range::default(),
         };
         let close = self.expect(close)?;
@@ -782,15 +788,23 @@ impl Parser<'_> {
             strip,
         };
         let node = self.tree.add(kind, 0, 0);
-        let kind = StatementKind::Block {
-            node,
-            first_end,
-            has_second: inverse.is_some(),
-            is_inverted,
+        let layout = match (is_inverted, inverse) {
+            (false, None) => Some(BlockLayout::Program),
+            (false, Some(_)) => Some(BlockLayout::ProgramThenInverse),
+            (true, Some(_)) => Some(BlockLayout::InverseThenProgram),
             // Without an `{{else}}` part, `{{^a}}` has no `program`.
-            is_valid: header.is_valid && (!is_inverted || inverse.is_some()),
-            is_verbatim: header.is_verbatim || inverse.is_some_and(|inverse| inverse.is_verbatim),
-            block_params: header.block_params,
+            (true, None) => None,
+        };
+        let kind = match layout.filter(|_| header.is_valid) {
+            Some(layout) => StatementKind::Block {
+                node,
+                first_end,
+                layout,
+                is_verbatim: header.is_verbatim
+                    || inverse.is_some_and(|inverse| inverse.is_verbatim),
+                block_params: header.block_params,
+            },
+            None => StatementKind::Rejected(Message::MisplacedBlock),
         };
         self.end_statement(index, kind);
         node
@@ -804,7 +818,7 @@ impl Parser<'_> {
             TokenKind::OpenInverseChain => {
                 self.enter()?;
                 self.next();
-                let header = self.header(open, TokenKind::Close, true)?;
+                let header = self.header(open, TokenKind::Close)?;
                 let index = self.add_statement(StatementKind::Unsupported, open.start, open.end);
                 self.program()?;
                 let first_end = self.statements.len() as u32;
@@ -832,7 +846,7 @@ impl Parser<'_> {
         let open = self.next();
         let is_inverted = open.kind == TokenKind::OpenInverse;
         let is_decorator = strings::contains_char(self.slice(open), b'*');
-        let header = self.header(open, TokenKind::Close, true)?;
+        let header = self.header(open, TokenKind::Close)?;
         let index = self.add_statement(StatementKind::Unsupported, open.start, open.end);
         self.program()?;
         let first_end = self.statements.len() as u32;
@@ -872,7 +886,7 @@ impl Parser<'_> {
         let header = Header {
             strip: Strip::default(),
             is_verbatim: true,
-            ..self.header(open, TokenKind::CloseRawBlock, false)?
+            ..self.header(open, TokenKind::CloseRawBlock)?
         };
         let index = self.add_statement(StatementKind::Unsupported, open.start, open.end);
         while self.peek().kind == TokenKind::Content {
@@ -938,17 +952,14 @@ impl Parser<'_> {
                 .flags(ast::OPEN_OPEN, ast::OPEN_CLOSE),
         };
         let node = self.tree.add(kind, open.start as usize, close.end as usize);
-        let is_valid = is_valid && !path.is_some_and(|path| path.is_splat);
-        let is_verbatim = self.has_dropped;
-        self.add_statement(
-            StatementKind::Mustache {
+        let kind = match is_valid && !path.is_some_and(|path| self.is_splat(path.original)) {
+            true => StatementKind::Mustache {
                 node,
-                is_valid,
-                is_verbatim,
+                is_verbatim: self.has_dropped,
             },
-            open.start,
-            close.end,
-        );
+            false => StatementKind::Rejected(Message::UnsupportedMustache),
+        };
+        self.add_statement(kind, open.start, close.end);
         Ok(())
     }
 

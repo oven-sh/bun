@@ -2,7 +2,7 @@
 
 `src/` is a Cargo workspace (rooted at the repo's top-level `Cargo.toml`, ~200
 member crates). Each crate is one rustc invocation producing an rlib,
-planned by cargo and run by ninja (`scripts/build/rust.ts`, `scripts/build/rust/`). Key crates:
+planned by cargo and run by the build (`scripts/build/rust.ts`, `scripts/build/rust/`). Key crates:
 
 - `bun_core` (`src/bun_core/`) — strings, formatting, logging, env vars, allocator/heap helpers, the foundation everything else uses
 - `bun_sys` (`src/sys/`) — cross-platform syscall wrappers (`File`, `Fd`, `Dir`, `Error`)
@@ -196,7 +196,7 @@ source lint bans the `core::arch` intrinsics. A new kernel goes in
 or in a module of that crate if it brings types or code of its own (`webp.rs`, `checksums.rs`).
 The one exception is the assembly of the Brotli and zstd decoders in that crate: serial loops for
 which the compiler runs out of registers, each behind a CPU check, with a portable fallback. After a
-change to a compression kernel, run its proofs (`scripts/prove-kernels/README.md`).
+change to a compression kernel, run `scripts/prove-kernels/update.py`. A source lint fails until then.
 
 ```rust
 use bun_core::strings;
@@ -331,8 +331,9 @@ Common constants: `JAVASCRIPT`, `JSON`, `HTML`, `CSS`, `TEXT`, `WASM`, `ICO`, `O
 
 ## Memory & Allocators
 
-The `#[global_allocator]` is mimalloc (or `std::alloc::System` under
-`cfg(bun_asan)`), so plain `Box`/`Vec`/`String` already use it. When pairing
+The `#[global_allocator]` is `bun_malloc` (`src/malloc`, which has mimalloc's
+interface and is also reachable as `bun_alloc::mimalloc`), or `std::alloc::System` under
+`cfg(bun_asan)`, so plain `Box`/`Vec`/`String` already use it. When pairing
 with C/C++ that may free the bytes, route through `bun_alloc::default_alloc`
 rather than `mi_*` directly — under ASAN the global allocator is libc's, so a
 `mi_free`/`mi_usable_size` on `Box`-owned memory is an allocator mismatch.
@@ -498,14 +499,13 @@ one reference (`StringImpl::setMutableFlags()`). Rules:
   `String::thread_isolated_copy()`, `ThreadIsolated<T>`, or own bytes
   (`Box<[u8]>`, `clone_utf8` on arrival).
 - Letting several VMs reach one impl (process-global registry, one
-  `SerializedScriptValue` with many receivers): `String::make_thread_shareable()`
-  (C++ `Bun::makeThreadShareable` / `threadShareableCopy` /
-  `toCrossThreadShareable`) once — pre-hashed, never atomized in place, so each
+  `BroadcastChannel` message with many receivers): `String::make_thread_shareable()`
+  (C++ `Bun::makeThreadShareable`) once — pre-hashed, never atomized in place, so each
   receiver's atom table takes its own copy — then hand out plain `clone()`s.
   Static strings already qualify.
 
 Worked examples: `ObjectURLRegistry`, `StandaloneModuleGraph::File`, the
-structured-clone object fast paths.
+long strings of a structured-clone message.
 
 ## Common Patterns
 

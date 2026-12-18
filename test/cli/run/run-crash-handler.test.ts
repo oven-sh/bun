@@ -16,8 +16,9 @@ import {
 import { readFileSync, rmSync } from "node:fs";
 import { constants as osConstants } from "node:os";
 import path from "path";
+import { hasHardenedMalloc } from "../../aot/hardened-malloc";
 import { without } from "../../aot/harness/capabilities";
-import { withoutCoreDump } from "../../aot/harness/commands";
+import { withoutCoreDump, withoutCrashReport } from "../../aot/harness/commands";
 import { unsupported } from "../../aot/harness/compiler";
 import { run } from "../../aot/harness/run";
 const { getMachOImageZeroOffset } = crash_handler;
@@ -137,6 +138,58 @@ console.log(descend(process.argv.length + 9));
     expect(stderr).toMatch(/ x30=code\+0x\w+ sp=stack\+0x0 pc=code\+0x\w+$/m);
   });
 });
+
+const hasBranchTargetIdentification = isLinux && isArm64 && /\bbti\b/.test(readFileSync("/proc/cpuinfo", "utf8"));
+describe.if(hasBranchTargetIdentification && hasHardenedMalloc && !without("hardened build"))(
+  "an indirect call to an instruction that is not a BTI",
+  () => {
+    // Without BTI the call returns, and the program exits with 0.
+    const program = `import { CFunction, toArrayBuffer } from "bun:ffi";
+import { readFileSync } from "node:fs";
+
+const RET = 0xd65f03c0;
+const [code, inChild] = process.argv.slice(2);
+if (inChild) {
+  const { signalCode } = Bun.spawnSync([process.execPath, code]);
+  console.log(signalCode);
+  process.exit(0);
+}
+const mappings = readFileSync("/proc/self/maps", "utf8")
+  .split("\\n")
+  .filter(line => / r-xp /.test(line) && line.endsWith(process.execPath))
+  .map(line => {
+    const [range, , offset] = line.split(" ");
+    const [start, end] = range.split("-").map(digits => parseInt(digits, 16));
+    return { start, end, offset: parseInt(offset, 16) };
+  })
+  .sort((a, b) => a.offset - b.offset);
+const { start, end } = mappings.at(code === "runtime" ? 0 : -1)!;
+const words = new Uint32Array(toArrayBuffer(start as never, 0, end - start));
+CFunction({ ptr: (start + words.indexOf(RET) * words.BYTES_PER_ELEMENT) as never, returns: "void", args: [] })();
+`;
+    let dir: ReturnType<typeof tempDir>;
+
+    beforeAll(async () => {
+      dir = tempDir("branch-target-identification", { "app.ts": program });
+      const cmd = [bunExe(), "build", "--compile", "--aot", "app.ts", "--outfile", "app"];
+      const { stderr, exitCode } = await run(cmd, String(dir));
+      expect({ stderr, exitCode }).toEqual({ stderr: expect.not.stringMatching(/^error\b/m), exitCode: 0 });
+    }, 60_000);
+    afterAll(() => dir?.[Symbol.dispose]());
+
+    const env = { ...bunEnv, ...withoutCrashReport };
+    const runApp = (...args: string[]) =>
+      run(withoutCoreDump([path.join(String(dir), "app"), ...args]), String(dir), env, 20_000);
+
+    test.each(["runtime", "compiled"])("raises SIGILL in %s code", async code => {
+      expect((await runApp(code)).exitCode).toBe(128 + osConstants.signals.SIGILL);
+    });
+
+    test.each(["runtime", "compiled"])("raises SIGILL in %s code under an inherited seccomp filter", async code => {
+      expect(await runApp(code, "in-child")).toMatchObject({ stdout: "SIGILL\n", exitCode: 0 });
+    });
+  },
+);
 
 // `crash()` resets fatal-signal dispositions to SIG_DFL before re-raising so
 // that JS-registered listeners (`process.on("SIGABRT")` etc., installed by
@@ -840,20 +893,47 @@ describe("automatic crash reporter", () => {
       expect(sent).toBe(true);
     });
   }
+
+  // The allocator has one that waits for its locks, which another thread may never release.
+  test.if(isGlibc)("runs no fork handler", async () => {
+    const reported = Promise.withResolvers<string>();
+    using server = Bun.serve({
+      port: 0,
+      fetch(request) {
+        reported.resolve(request.url);
+        return new Response("printed by curl");
+      },
+    });
+    const script = `
+      import { dlopen, JSCallback } from "bun:ffi";
+      import { crash_handler } from "bun:internal-for-testing";
+      import { writeSync } from "node:fs";
+      const libc = dlopen("libc.so.6", { __register_atfork: { args: ["ptr", "ptr", "ptr", "ptr"], returns: "i32" } });
+      const handler = new JSCallback(() => writeSync(1, "fork handler"), {});
+      libc.symbols.__register_atfork(handler.ptr, null, null, null);
+      crash_handler.panic();
+    `;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", script],
+      env: { ...bunEnv, BUN_CRASH_REPORT_URL: server.url.toString() },
+      stderr: "pipe",
+    });
+    const [stdout, stderr] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toContain(server.url.toString());
+    expect(stdout).toBe("");
+    expect(await reported.promise).toEndWith("/ack");
+  });
 });
 
 test.if(isWindows)(
   "Windows: crash report upload runs the system PowerShell, not a powershell.exe in the working directory",
   async () => {
-    let sent = false;
-    const acked = Promise.withResolvers<void>();
+    const acked = Promise.withResolvers<string>();
 
     using server = Bun.serve({
       port: 0,
       fetch(request) {
-        expect(request.url).toEndWith("/ack");
-        sent = true;
-        acked.resolve();
+        acked.resolve(request.url);
         return new Response("OK");
       },
     });
@@ -880,11 +960,8 @@ test.if(isWindows)(
       });
       const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
 
-      /// Wait two seconds for a slow http request, or continue immediately once the request is heard.
-      await Promise.race([acked.promise, Bun.sleep(2000)]);
-
       expect(stderr).toContain(server.url.toString());
-      expect(sent).toBe(true);
+      expect(await acked.promise).toEndWith("/ack");
       expect(exitCode).not.toBe(0);
     } finally {
       try {

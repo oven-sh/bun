@@ -1,6 +1,7 @@
 use bun_collections::ArrayHashMap;
 use bun_core::strings;
 use bun_js_parser::lexer as js_lexer;
+use bun_options_types::tsconfig::TSConfig;
 use bun_parsers::json_parser;
 use bun_paths::portable::{self, from_portable_rooted};
 use bun_sys::converted_spelling;
@@ -42,44 +43,44 @@ impl JsonCache {
     #[inline]
     fn parse(
         &mut self,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         source: &bun_ast::Source,
         func: fn(
             &bun_ast::Source,
-            &mut bun_ast::Log,
+            &bun_ast::Log,
             &bun_alloc::Arena,
         ) -> Result<bun_ast::Expr, bun_parsers::Error>,
-    ) -> Result<Option<bun_ast::Expr>, crate::Error> {
-        let mut temp_log = bun_ast::Log::init();
+    ) -> Option<bun_ast::Expr> {
+        let temp_log = bun_ast::Log::init();
         let bump = self.bump.get_or_insert_with(bun_alloc::Arena::new);
-        let result = func(source, &mut temp_log, bump).ok();
+        let result = func(source, &temp_log, bump).ok();
         temp_log.append_to(log);
-        Ok(result)
+        result
     }
 
     #[inline]
     fn parse_rows(
         &mut self,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         source: &bun_ast::Source,
         func: fn(
             &bun_ast::Source,
-            &mut bun_ast::Log,
+            &bun_ast::Log,
         ) -> Result<json_parser::ParsedJson, bun_parsers::Error>,
-    ) -> Result<Option<json_parser::ParsedJson>, crate::Error> {
-        let mut temp_log = bun_ast::Log::init();
-        let result = func(source, &mut temp_log).ok();
+    ) -> Option<json_parser::ParsedJson> {
+        let temp_log = bun_ast::Log::init();
+        let result = func(source, &temp_log).ok();
         temp_log.append_to(log);
-        Ok(result)
+        result
     }
 
     /// Parses tsconfig.json/jsconfig.json source as JSONC into the immutable row AST.
     #[inline]
     pub(crate) fn parse_tsconfig(
         &mut self,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         source: &bun_ast::Source,
-    ) -> Result<Option<json_parser::ParsedJson>, crate::Error> {
+    ) -> Option<json_parser::ParsedJson> {
         self.parse_rows(log, source, json_parser::ParsedJson::parse_jsonc)
     }
 
@@ -87,9 +88,9 @@ impl JsonCache {
     #[inline]
     pub(crate) fn parse_package_json(
         &mut self,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         source: &bun_ast::Source,
-    ) -> Result<Option<json_parser::ParsedJson>, crate::Error> {
+    ) -> Option<json_parser::ParsedJson> {
         self.parse_rows(log, source, json_parser::ParsedJson::parse_package_json)
     }
 
@@ -98,10 +99,10 @@ impl JsonCache {
     #[inline]
     pub fn parse_json(
         &mut self,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         source: &bun_ast::Source,
         mode: JsonMode,
-    ) -> Result<Option<bun_ast::Expr>, crate::Error> {
+    ) -> Option<bun_ast::Expr> {
         // tsconfig.* and jsconfig.* files are JSON files, but they are not valid JSON files.
         // They are JSON files with comments and trailing commas.
         // Sometimes tooling expects this to work.
@@ -134,6 +135,34 @@ pub(crate) enum JsxField {
 
 pub(crate) type JsxFieldSet = EnumSet<JsxField>;
 
+/// The JSX options that bunfig.toml, a `--jsx-*` flag or `Bun.build({ jsx })` states. The files of the project's
+/// tsconfig.json do not decide them.
+#[derive(Clone, Copy, Default)]
+pub struct StatedJsx {
+    pub(crate) fields: JsxFieldSet,
+    /// The tsconfig.json nearest to the working directory. `None` under `--tsconfig-override`.
+    pub(crate) project: Option<&'static TSConfigJSON>,
+}
+
+impl StatedJsx {
+    pub(crate) fn fields_of(user: &bun_options_types::schema::api::Jsx) -> JsxFieldSet {
+        use bun_options_types::schema::api::{JsxOrigin, JsxRuntime};
+        [
+            (JsxField::Factory, !user.factory.is_empty()),
+            (JsxField::Fragment, !user.fragment.is_empty()),
+            (JsxField::ImportSource, !user.import_source.is_empty()),
+            (JsxField::Runtime, user.runtime != JsxRuntime::_none),
+            (
+                JsxField::Development,
+                user.development_origin == JsxOrigin::Stated,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(field, is_stated)| is_stated.then_some(field))
+        .collect()
+    }
+}
+
 pub struct TSConfigJSON {
     pub(crate) abs_path: Box<[u8]>,
 
@@ -158,11 +187,13 @@ pub struct TSConfigJSON {
 
     pub jsx: options::jsx::Pragma,
     pub(crate) jsx_flags: JsxFieldSet,
+    /// This file and those it extends, each with the fields of `jsx_flags` that come from it.
+    pub(crate) jsx_files: Vec<(Box<[u8]>, JsxFieldSet)>,
 
     pub(crate) preserve_imports_not_used_as_values: Option<bool>,
 
-    pub emit_decorator_metadata: bool,
-    pub experimental_decorators: bool,
+    pub emit_decorator_metadata: Option<bool>,
+    pub experimental_decorators: Option<bool>,
     /// `None` = unset (keeps native [[Define]] class-field semantics).
     pub use_define_for_class_fields: Option<bool>,
     pub(crate) has_compiler_options: bool,
@@ -184,12 +215,47 @@ impl Default for TSConfigJSON {
             paths: PathsMap::default(),
             jsx: options::jsx::Pragma::default(),
             jsx_flags: JsxFieldSet::empty(),
+            jsx_files: Vec::new(),
             preserve_imports_not_used_as_values: Some(false),
-            emit_decorator_metadata: false,
-            experimental_decorators: false,
+            emit_decorator_metadata: None,
+            experimental_decorators: None,
             use_define_for_class_fields: None,
             has_compiler_options: false,
         }
+    }
+}
+
+impl PartialEq for TSConfigJSON {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            abs_path,
+            base_url,
+            base_url_for_paths,
+            extends,
+            paths,
+            jsx,
+            jsx_flags,
+            jsx_files,
+            preserve_imports_not_used_as_values,
+            emit_decorator_metadata,
+            experimental_decorators,
+            use_define_for_class_fields,
+            has_compiler_options,
+        } = self;
+        *abs_path == other.abs_path
+            && *base_url == other.base_url
+            && *base_url_for_paths == other.base_url_for_paths
+            && *extends == other.extends
+            && paths.keys() == other.paths.keys()
+            && paths.values() == other.paths.values()
+            && *jsx == other.jsx
+            && *jsx_flags == other.jsx_flags
+            && *jsx_files == other.jsx_files
+            && *preserve_imports_not_used_as_values == other.preserve_imports_not_used_as_values
+            && *emit_decorator_metadata == other.emit_decorator_metadata
+            && *experimental_decorators == other.experimental_decorators
+            && *use_define_for_class_fields == other.use_define_for_class_fields
+            && *has_compiler_options == other.has_compiler_options
     }
 }
 
@@ -230,6 +296,16 @@ impl TSConfigJSON {
             bun_core::scoped_log!(alloc, "destroy(TSConfigJSON) = {:p}", boxed.as_ref());
         }
         drop(boxed);
+    }
+
+    /// One name for a file, through whichever link its directory was reached.
+    pub(crate) fn name_jsx_files_by_real_path(&mut self) {
+        let mut buffer = bun_paths::path_buffer_pool::get();
+        for (file, _) in &mut self.jsx_files {
+            if let Ok(real) = bun_sys::realpath(&bun_paths::Path::from(&**file), &mut buffer) {
+                *file = real.into();
+            }
+        }
     }
 
     pub(crate) fn has_base_url(&self) -> bool {
@@ -278,26 +354,73 @@ impl TSConfigJSON {
         longest_match
     }
 
+    /// A key other than "*", which is "baseUrl" by another name.
+    pub(crate) fn has_paths_key_for(&self, path: &[u8]) -> bool {
+        self.paths.keys().iter().any(|key| **key == *path)
+            || (self.match_paths_wildcard(path))
+                .is_some_and(|it| !it.prefix.is_empty() || !it.suffix.is_empty())
+    }
+
+    pub(crate) fn is_inside_node_modules(&self) -> bool {
+        crate::fs::Path::init(&self.abs_path).is_node_module()
+    }
+
+    pub fn settings(&self) -> TSConfig {
+        TSConfig {
+            emit_decorator_metadata: Some(self.emit_decorator_metadata == Some(true)),
+            experimental_decorators: self.experimental_decorators,
+            use_define_for_class_fields: self.use_define_for_class_fields,
+        }
+    }
+
     pub fn merge_jsx(&self, current: options::jsx::Pragma) -> options::jsx::Pragma {
+        self.merge_jsx_fields(current, self.jsx_flags)
+    }
+
+    /// `merge_jsx`, where what a file of the project states gives way to `user`.
+    pub fn merge_jsx_under(
+        &self,
+        user: &StatedJsx,
+        current: options::jsx::Pragma,
+    ) -> options::jsx::Pragma {
+        let mut fields = self.jsx_flags;
+        if let Some(project) = user.project
+            && !fields.is_disjoint(user.fields)
+        {
+            for (file, of_file) in &self.jsx_files {
+                if project.jsx_files.iter().any(|(path, _)| path == file) {
+                    fields -= *of_file & user.fields;
+                }
+            }
+        }
+        self.merge_jsx_fields(current, fields)
+    }
+
+    fn merge_jsx_fields(
+        &self,
+        current: options::jsx::Pragma,
+        fields: JsxFieldSet,
+    ) -> options::jsx::Pragma {
         let mut out = current;
 
-        if self.jsx_flags.contains(JsxField::Factory) {
+        if fields.contains(JsxField::Factory) {
             out.factory = self.jsx.factory.clone();
         }
 
-        if self.jsx_flags.contains(JsxField::Fragment) {
+        if fields.contains(JsxField::Fragment) {
             out.fragment = self.jsx.fragment.clone();
         }
 
-        if self.jsx_flags.contains(JsxField::ImportSource) {
+        if fields.contains(JsxField::ImportSource) {
             out.import_source = self.jsx.import_source.clone();
+            out.package_name.clone_from(&self.jsx.package_name);
         }
 
-        if self.jsx_flags.contains(JsxField::Runtime) {
+        if fields.contains(JsxField::Runtime) {
             out.runtime = self.jsx.runtime;
         }
 
-        if self.jsx_flags.contains(JsxField::Development) {
+        if fields.contains(JsxField::Development) {
             out.development = self.jsx.development;
         }
 
@@ -316,10 +439,7 @@ impl TSConfigJSON {
     // "${configDir}" with "./" and then convert it to an absolute path sometimes.
     // We convert it to an absolute path during module resolution, so we shouldn't need to do that here.
     // https://github.com/microsoft/TypeScript/blob/ef802b1e4ddaf8d6e61d6005614dd796520448f8/src/compiler/commandLineParser.ts#L3243-L3245
-    fn str_replacing_templates(
-        input: Box<[u8]>,
-        source: &bun_ast::Source,
-    ) -> Result<Box<[u8]>, bun_alloc::AllocError> {
+    fn str_replacing_templates(input: Box<[u8]>, source: &bun_ast::Source) -> Box<[u8]> {
         const TEMPLATE: &[u8] = b"${configDir}";
         let mut remaining: &[u8] = &input;
         let mut string_builder = bun_core::StringBuilder {
@@ -338,11 +458,11 @@ impl TSConfigJSON {
 
         // If we didn't find any template variables, return the original string without allocating.
         if remaining.len() == input.len() {
-            return Ok(input);
+            return input;
         }
 
         string_builder.count_z(remaining);
-        string_builder.allocate()?;
+        string_builder.allocate();
 
         remaining = &input;
         while let Some(index) = strings::index_of(remaining, TEMPLATE) {
@@ -356,15 +476,15 @@ impl TSConfigJSON {
 
         let len = string_builder.len - 1;
         let written = string_builder.allocated_slice();
-        Ok(Box::from(&written[..len]))
+        Box::from(&written[..len])
     }
 
     #[inline(never)]
     pub fn parse(
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         source: &bun_ast::Source,
         json_cache: &mut JsonCache,
-    ) -> Result<Option<Box<TSConfigJSON>>, crate::Error> {
+    ) -> Option<Box<TSConfigJSON>> {
         bun_removable_features::removable_definition!(PackageFiles, Self::parse);
         // Unfortunately "tsconfig.json" isn't actually JSON. It's some other
         // format that appears to be defined by the implementation details of the
@@ -375,10 +495,7 @@ impl TSConfigJSON {
         // emulation of what the TypeScript compiler does (e.g. string escape
         // behavior may also be different).
 
-        let parsed = match json_cache.parse_tsconfig(log, source).ok().flatten() {
-            Some(p) => p,
-            None => return Ok(None),
-        };
+        let parsed = json_cache.parse_tsconfig(log, source)?;
         let json: bun_ast::Expr = parsed.root;
 
         bun_analytics::features::tsconfig.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -479,23 +596,19 @@ impl TSConfigJSON {
             if let Some(base_url_prop) = base_url_v {
                 if let Some(base_url) = base_url_prop.as_str() {
                     let base_url = converted_spelling(base_url, from_portable_rooted);
-                    result.base_url =
-                        match Self::str_replacing_templates(Box::from(base_url), source) {
-                            Ok(v) => v,
-                            Err(_) => return Ok(None),
-                        };
+                    result.base_url = Self::str_replacing_templates(Box::from(base_url), source);
                     has_base_url = true;
                 }
             }
 
             // Parse "emitDecoratorMetadata"
             if let Some(&bun_ast::E::JsonValue::Boolean(val)) = emit_decorator_metadata_v {
-                result.emit_decorator_metadata = val;
+                result.emit_decorator_metadata = Some(val);
             }
 
             // Parse "experimentalDecorators"
             if let Some(&bun_ast::E::JsonValue::Boolean(val)) = experimental_decorators_v {
-                result.experimental_decorators = val;
+                result.experimental_decorators = Some(val);
             }
 
             // Parse "useDefineForClassFields"
@@ -673,13 +786,10 @@ impl TSConfigJSON {
                                             let item_loc = this_item_loc;
                                             let str_ =
                                                 converted_spelling(str_, from_portable_rooted);
-                                            let str = match Self::str_replacing_templates(
+                                            let str = Self::str_replacing_templates(
                                                 Box::from(str_),
                                                 source,
-                                            ) {
-                                                Ok(v) => v,
-                                                Err(_) => return Ok(None),
-                                            };
+                                            );
                                             // errdefer allocator.free(str) — handled by Drop.
                                             if Self::is_valid_tsconfig_path_pattern(
                                                 &str, log, source, item_loc,
@@ -699,7 +809,7 @@ impl TSConfigJSON {
                                         // (the extends-merge in the resolver) pass the stored slice
                                         // to the allocator, which requires the original length.
                                         values.shrink_to_fit();
-                                        let _ = result.paths.put(Box::from(key), values);
+                                        result.paths.put(Box::from(key), values);
                                     }
                                     // else: Every entry was invalid; nothing to store. `values` drops here.
                                 }
@@ -724,12 +834,12 @@ impl TSConfigJSON {
             debug_assert!(!result.base_url.is_empty());
         }
 
-        Ok(Some(TSConfigJSON::new(result)))
+        Some(TSConfigJSON::new(result))
     }
 
     pub(crate) fn is_valid_tsconfig_path_pattern(
         text: &[u8],
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         source: &bun_ast::Source,
         loc: bun_ast::Loc,
     ) -> bool {
@@ -759,7 +869,7 @@ impl TSConfigJSON {
     /// a warning, unless `text` is empty) when `text` is not a dotted chain
     /// of identifiers.
     pub(crate) fn parse_member_expression_for_jsx(
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         source: &bun_ast::Source,
         loc: bun_ast::Loc,
         text: &[u8],
@@ -794,33 +904,24 @@ impl TSConfigJSON {
 
     pub(crate) fn is_valid_tsconfig_path_no_base_url_pattern(
         text: &[u8],
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         source: &bun_ast::Source,
         loc: bun_ast::Loc,
     ) -> bool {
-        let c0: u8;
-        let c1: u8;
-        let c2: u8;
-        let n = text.len();
-
-        match n {
-            0 => {
+        let (c0, c1, c2) = match *text {
+            [] => {
                 return false;
             }
             // Relative "." or ".."
-            1 => {
-                return text[0] == b'.';
+            [c0] => {
+                return c0 == b'.';
             }
             // "..", ".\", "./"
-            2 => {
-                return text[0] == b'.' && (text[1] == b'.' || text[1] == b'\\' || text[1] == b'/');
+            [c0, c1] => {
+                return c0 == b'.' && (c1 == b'.' || c1 == b'\\' || c1 == b'/');
             }
-            _ => {
-                c0 = text[0];
-                c1 = text[1];
-                c2 = text[2];
-            }
-        }
+            [c0, c1, c2, ..] => (c0, c1, c2),
+        };
 
         // Relative "./" or "../" or ".\\" or "..\\"
         if c0 == b'.' && (portable::is_sep(c1) || (c1 == b'.' && portable::is_sep(c2))) {
@@ -856,4 +957,35 @@ impl TSConfigJSON {
 
     // `Box<TSConfigJSON>` drop handles cleanup: PathsMap has Drop, and Box
     // frees the allocation. No explicit Drop needed.
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_field_tells_two_configs_apart() {
+        let changes: [fn(&mut TSConfigJSON); 13] = [
+            |it| it.abs_path = Box::from(*b"a"),
+            |it| it.base_url = Box::from(*b"a"),
+            |it| it.base_url_for_paths = Box::from(*b"a"),
+            |it| it.extends = Box::from(*b"a"),
+            |it| it.paths.put(Box::from(*b"a"), Vec::new()),
+            |it| it.jsx.factory = vec![Box::from(*b"h")].into_boxed_slice().into(),
+            |it| it.jsx_flags = JsxField::Factory.into(),
+            |it| it.jsx_files.push(Default::default()),
+            |it| it.preserve_imports_not_used_as_values = None,
+            |it| it.emit_decorator_metadata = Some(true),
+            |it| it.experimental_decorators = Some(true),
+            |it| it.use_define_for_class_fields = Some(true),
+            |it| it.has_compiler_options = true,
+        ];
+        for change in changes {
+            let (mut a, mut b) = (TSConfigJSON::default(), TSConfigJSON::default());
+            change(&mut a);
+            assert!(a != b);
+            change(&mut b);
+            assert!(a == b);
+        }
+    }
 }

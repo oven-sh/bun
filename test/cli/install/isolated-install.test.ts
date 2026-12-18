@@ -5445,9 +5445,9 @@ test.concurrent("successfully removes and corrects symlinks", async () => {
 });
 
 describe.concurrent("empty directory where a dependency symlink belongs", () => {
-  // ninja creates the directory of every declared output before running the
-  // command, and bun's own build declares `node_modules/<pkg>/package.json` as
-  // outputs of its `bun install` step, so the install finds an empty
+  // Build tools create the directory of every declared output before running
+  // the command, so with `node_modules/<pkg>/package.json` declared as an
+  // output of a `bun install` step, the install finds an empty
   // `node_modules/<pkg>/`. Only a directory with a package.json is left in
   // place: that is what `bun patch <pkg>` produces while the user edits it.
 

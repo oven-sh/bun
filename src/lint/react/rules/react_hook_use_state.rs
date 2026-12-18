@@ -1,5 +1,5 @@
 use crate::react::is_react_function_call;
-use crate::util_prop_types::is_in_object_prototype;
+use bun_core::lexer_tables::is_in_object_prototype;
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
 use rustc_hash::FxHashMap;
@@ -60,10 +60,10 @@ impl Rule for HookUseState {
 
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
         // For upstream the hook can have any local name it's imported under.
-        match file.language().is_oxlint {
-            true if file.find_name("useState").is_none() => On::new(),
-            true => On::new().calls_named(&["useState"]),
-            false => Self::ON,
+        match file.language().tool() {
+            Tool::Oxlint if file.find_name("useState").is_none() => On::new(),
+            Tool::Oxlint => On::new().calls_named(&["useState"]),
+            Tool::Eslint => Self::ON,
         }
     }
 
@@ -72,7 +72,7 @@ impl Rule for HookUseState {
             return None;
         }
         // oxlint only checks the names, regardless of the imports.
-        if file.language().is_oxlint {
+        if file.language().is_oxlint() {
             return Some(ReactImports::default());
         }
         let imports = ReactImports::new(file);
@@ -80,17 +80,17 @@ impl Rule for HookUseState {
     }
 
     fn expr<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
-        let is_oxlint = cx.language().is_oxlint;
-        let is_use_state = match is_oxlint {
-            true => e.as_call().is_some_and(|call| is_react_function_call(call, "useState")),
-            false => cx.state.is_use_state_call(e),
+        let tool = cx.language().tool();
+        let is_use_state = match tool {
+            Tool::Oxlint => e.as_call().is_some_and(|call| is_react_function_call(call, "useState")),
+            Tool::Eslint => cx.state.is_use_state_call(e),
         };
         if !is_use_state {
             return;
         }
-        let not_destructured = if is_oxlint { REQUIRE_TO_DESTRUCT } else { USE_STATE_ERROR_MESSAGE };
+        let not_destructured = if tool == Tool::Oxlint { REQUIRE_TO_DESTRUCT } else { USE_STATE_ERROR_MESSAGE };
         // oxlint's AST has a node for parentheses.
-        let is_child = !e.is_chain_root() && !(is_oxlint && e.is_parenthesized());
+        let is_child = !e.is_chain_root() && !(tool == Tool::Oxlint && e.is_parenthesized());
         let var = match e.parent() {
             Node::VarDecl(var) if is_child => var,
             Node::Stmt(statement) if is_child && statement.tag() == StmtTag::Return => return,
@@ -102,12 +102,12 @@ impl Rule for HookUseState {
         let array_pattern = var.pat();
         let PatKind::Array(elements) = array_pattern.kind() else {
             // oxlint reports the declarator.
-            cx.report(if is_oxlint { var.span() } else { e.span() }, not_destructured);
+            cx.report(if tool == Tool::Oxlint { var.span() } else { e.span() }, not_destructured);
             return;
         };
         // `valueVariable` and `setterVariable`, if they're names or patterns. oxlint treats `a = 1` like `a`.
         let variable = |i: usize| {
-            let is_plain = |it: &PatElem<'a>| !it.is_rest() && (is_oxlint || it.default().is_none());
+            let is_plain = |it: &PatElem<'a>| !it.is_rest() && (tool == Tool::Oxlint || it.default().is_none());
             elements.get(i).filter(is_plain).and_then(PatElem::pat)
         };
         let (value_node, setter_node) = (variable(0), variable(1));
@@ -118,7 +118,7 @@ impl Rule for HookUseState {
         {
             return;
         }
-        if is_oxlint {
+        if tool == Tool::Oxlint {
             let message = match names {
                 _ if elements.len() != 2 || elements.iter().any(PatElem::is_rest) => REQUIRE_TO_DESTRUCT,
                 // A hole is fine.

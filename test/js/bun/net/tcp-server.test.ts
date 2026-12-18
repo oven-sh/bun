@@ -337,3 +337,46 @@ describe("TLS listener: stop(true) from inside a selection callback", () => {
     expect(exitCode).toBe(0);
   });
 });
+
+describe("a long accept queue", () => {
+  const count = 100;
+  /** How many of `count` queued connections the listener accepts before the event loop goes on. */
+  async function firstBatch(onFirstOpen: () => void) {
+    let accepted = 0;
+    const acceptedBeforeImmediate = Promise.withResolvers<number>();
+    const allAccepted = Promise.withResolvers<void>();
+    using server = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      socket: {
+        open() {
+          if (++accepted === 1) {
+            setImmediate(() => acceptedBeforeImmediate.resolve(accepted));
+            onFirstOpen();
+          }
+          if (accepted === count) allAccepted.resolve();
+        },
+        data() {},
+      },
+    });
+    // Each call runs connect(2) before it returns, so every connection is normally queued before the listener's first poll event.
+    const clients = await Promise.all(
+      Array.from({ length: count }, () =>
+        Bun.connect({ hostname: "127.0.0.1", port: server.port, socket: { data() {} } }),
+      ),
+    );
+    await allAccepted.promise;
+    for (const client of clients) client.terminate();
+    return await acceptedBeforeImmediate.promise;
+  }
+
+  // What a batch leaves behind waits a whole iteration, so on a busy loop the queue would grow until it overflows.
+  it("is taken at once even when its handlers are slow", async () => {
+    // Long enough to use up a 50 ms limit on the batch, if there were one.
+    const slowHandler = () => Bun.sleepSync(60);
+    // Loopback can finish a handshake late, and then the queue is not yet full.
+    let taken = 0;
+    for (let attempt = 0; attempt < 10 && taken < count; attempt++) taken = await firstBatch(slowHandler);
+    expect(taken).toBe(count);
+  });
+});

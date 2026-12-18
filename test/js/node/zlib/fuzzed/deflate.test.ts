@@ -1,4 +1,6 @@
+import { isDebug } from "harness";
 import zlib from "node:zlib";
+import { inflateSlowly } from "../zlib-golden/read";
 import { describe as describeInflated, inflate } from "./inflate";
 import { lastBytes, replay } from "./replay";
 
@@ -180,11 +182,13 @@ replay<Input>("deflate", 169, async (it, [program, bytes], check) => {
   const windowBits = { DeflateRaw: -15, Deflate: 15, Gzip: 31 }[it.format];
   const expected = [describeInflated(input, output.length)];
   await inflate({ windowBits, expected, ways: [0, ...(it.ways ?? [])] }, [dictionary, output], check);
-  if (it.options.windowBits! < 15) {
-    // No more than the window is kept from one chunk to the next.
-    const undo = { DeflateRaw: zlib.inflateRawSync, Deflate: zlib.inflateSync, Gzip: zlib.gunzipSync }[it.format];
-    const options = { windowBits: Math.max(it.options.windowBits!, 9), chunkSize: 64 };
-    check(undo(output, { ...options, ...(dictionary.length && { dictionary }) }).length, input.length, "window");
+  // Debug builds check it themselves.
+  if (it.options.windowBits! < 15 && !isDebug) {
+    const blocks = output.subarray(
+      ...{ DeflateRaw: [0], Deflate: [output[1] & 32 ? 6 : 2, -4], Gzip: [10, -8] }[it.format],
+    );
+    const window = 1 << Math.max(it.options.windowBits!, 9);
+    check(inflateSlowly(blocks, input.length, window, dictionary).equals(input), true, "window");
   }
   return [describe(output, it.format)];
 });

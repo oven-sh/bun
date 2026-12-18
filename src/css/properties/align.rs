@@ -730,7 +730,7 @@ impl PlaceSelf {
     pub(crate) fn to_css(&self, dest: &mut Printer) -> Result<(), PrintErr> {
         self.align.to_css(dest)?;
         let is_equal = match &self.justify {
-            JustifySelf::Auto => true,
+            JustifySelf::Auto => matches!(self.align, AlignSelf::Auto),
             JustifySelf::Normal => matches!(self.align, AlignSelf::Normal),
             JustifySelf::Stretch => matches!(self.align, AlignSelf::Stretch),
             JustifySelf::BaselinePosition(p) => match &self.align {

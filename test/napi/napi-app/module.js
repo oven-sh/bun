@@ -1181,8 +1181,8 @@ nativeTests.test_reference_unref_in_finalizer = async gc => {
     }
   }
 
-  // Wait for async operations
-  await new Promise(resolve => setTimeout(resolve, 50));
+  // Node calls the finalizers ahead of the immediates. A timer that is due comes before both.
+  await new Promise(resolve => setImmediate(resolve));
 
   // Force final GC
   if (gc) {
@@ -1747,6 +1747,30 @@ nativeTests.test_external_buffer_untransferable = () => {
     attempt(`empty ${kind}: structuredClone`, () => structuredClone(arrayBuffer, { transfer: [arrayBuffer] }));
   }
   console.log("stats:", JSON.stringify(nativeTests.external_for_transfer_stats()));
+};
+
+// A key that is not a string becomes one that nothing but the call refers to.
+nativeTests.test_property_key_outlives_user_code = (_gc, operation) => {
+  const print = (_, key) => (console.log(String(key)), true);
+  let lookups = 0;
+  const collect = () => {
+    // JSC holds on to the last string that it made a key of.
+    Reflect.has({}, Buffer.from(`other-${lookups++}`).toString());
+    collectGarbage();
+  };
+  const target = new Proxy(new Proxy({}, { has: print, deleteProperty: print }), {
+    get has() {
+      collect();
+    },
+    get deleteProperty() {
+      collect();
+    },
+  });
+  for (let i = 0; i < 2; i++) {
+    nativeTests[operation](target, 10n ** 20n + BigInt(i));
+    nativeTests[operation](target, { toString: () => Buffer.from(`string-${i}`).toString() });
+    nativeTests[operation](target, { toString: () => Symbol(i) });
+  }
 };
 
 // A worker creates the buffers and exits: the parent can only ever have copies,

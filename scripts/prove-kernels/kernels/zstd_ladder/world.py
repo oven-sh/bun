@@ -14,6 +14,7 @@ from prover.ir.memory import Cells, ForAll, Hostile, Mixed, Part, Partial, Point
 from prover.ir.memory import is_within
 from prover.ir.semantics import undefined
 from prover.ir.staged import resized
+from prover.proved import serial
 from prover.values import Value, formula
 
 BITS, SPAN, BEHIND, RUNG = 17, 2688, 320, "len spacing log room_log used is_open".split()
@@ -65,7 +66,7 @@ class Constant(Hostile):
     """ASSUMED: unlike the input, it does not change."""
 
     def load(self, state, pointer, size, lane_size):
-        return Value.of(BitVec(f"{self.name}[{size} at #{number(pointer.offset).get_id()}]", 8 * size))
+        return Value.of(BitVec(f"{self.name}[{size} at {serial(number(pointer.offset))}]", 8 * size))
 
 
 class Ladder(Struct):
@@ -541,6 +542,7 @@ class Step:
             s.memory[part] = Unknown(str(s.fresh(name, 1)), None)
             s.run.assume_all(s, lambda s: w.each(s, name, lambda it: self.is_better(it, w.cell(s, name, it))))
         result = [s.fresh("result", min(64, it.type.bits or 64)) for _ in range((it.type.size + 7) // 8)]
+        result = [resized(it, 8) if it.size() == 1 else it for it in result]
         renewed = {self.array(s, a, name)[0] for name in self.writes}
         ensures = partial(
             self.ensures, a=a, result=[*map(wide, result), None][0] if len(result) < 2 else result, post=self.post

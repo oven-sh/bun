@@ -75,24 +75,12 @@ unsafe extern "C" {
     fn Bun__NodeCryptoJob__destroy(job: *mut NodeCryptoJob);
 }
 
-/// The `std::unique_ptr<NodeCryptoJob>` C++ hands over: plain data, freed wherever the job ends.
-#[repr(transparent)]
-struct OwnedCtx(core::ptr::NonNull<NodeCryptoJob>);
+bun_opaque::owned_handle! {
+    /// The `std::unique_ptr<NodeCryptoJob>` C++ hands over: plain data, freed wherever the job ends.
+    OwnedCtx(NodeCryptoJob) => Bun__NodeCryptoJob__destroy;
+}
 // SAFETY: an owned C++ heap object with no thread affinity.
 unsafe impl Send for OwnedCtx {}
-impl core::ops::Deref for OwnedCtx {
-    type Target = NodeCryptoJob;
-    fn deref(&self) -> &NodeCryptoJob {
-        // SAFETY: owned until `drop`.
-        unsafe { self.0.as_ref() }
-    }
-}
-impl Drop for OwnedCtx {
-    fn drop(&mut self) {
-        // SAFETY: the pointer C++ released into `Bun__NodeCryptoJob__schedule`; freed once, here.
-        unsafe { Bun__NodeCryptoJob__destroy(self.0.as_ptr()) };
-    }
-}
 
 struct ExternJob {
     ctx: OwnedCtx,
@@ -179,7 +167,6 @@ enum RandomFillJob {
     },
 }
 
-#[derive(bun_jsc::JsAffine)]
 struct RandomFillJs {
     callback: Strong,
     value: ProtectedJSValue,
@@ -774,7 +761,6 @@ pub(crate) struct ScryptJob {
     err: Option<u32>,
 }
 
-#[derive(bun_jsc::JsAffine)]
 pub(crate) struct ScryptJs {
     callback: Strong,
     buf: Strong,
@@ -1104,7 +1090,6 @@ impl<Bytes: AsRef<[u8]>> Argon2<Bytes> {
 
 /// JS-thread state for the argon2 job: the user callback, invoked as
 /// `(err)` or `(undefined, buffer)`.
-#[derive(bun_jsc::JsAffine)]
 pub(crate) struct Argon2Js {
     callback: Strong,
 }

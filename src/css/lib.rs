@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![warn(unused_must_use)]
 // Allow `use bun_css as css;` from inside the crate — the ported submodules
 // were translated against the crate's public surface and refer to it by name.
@@ -31,6 +32,7 @@ macro_rules! match_ignore_ascii_case {
 }
 
 // ─── leaf modules ─────────────────────────────────────────────────────────
+pub mod comments;
 #[path = "compat.rs"]
 pub mod compat;
 #[path = "logical.rs"]
@@ -40,9 +42,6 @@ pub mod prefixes;
 #[path = "targets.rs"]
 pub mod targets;
 
-#[path = "crate_error.rs"]
-pub mod crate_error;
-pub use crate_error::{Error as CrateError, Result as CrateResult};
 #[path = "css_modules.rs"]
 pub mod css_modules;
 #[path = "error.rs"]
@@ -207,20 +206,6 @@ impl VendorPrefix {
         VendorPrefix::NONE,
     ];
 
-    // NOTE: bitflags 2.x already generates `from_name(&str) -> Option<Self>`;
-    // the panicking variant is exposed as `from_name_str`.
-    #[inline]
-    pub(crate) fn from_name_str(name: &str) -> VendorPrefix {
-        match name {
-            "none" => VendorPrefix::NONE,
-            "webkit" => VendorPrefix::WEBKIT,
-            "moz" => VendorPrefix::MOZ,
-            "ms" => VendorPrefix::MS,
-            "o" => VendorPrefix::O,
-            _ => unreachable!(),
-        }
-    }
-
     /// Returns VendorPrefix::None if empty.
     #[inline]
     pub(crate) fn or_none(self) -> VendorPrefix {
@@ -247,7 +232,9 @@ impl VendorPrefix {
     #[inline]
     pub(crate) fn strip_from(name: &[u8]) -> (VendorPrefix, &[u8]) {
         use bun_core::strings::starts_with_case_insensitive_ascii as has;
-        if has(name, b"-webkit-") {
+        if !matches!(name, [b'-', second, ..] if *second != b'-') {
+            (VendorPrefix::NONE, name)
+        } else if has(name, b"-webkit-") {
             (VendorPrefix::WEBKIT, &name[8..])
         } else if has(name, b"-moz-") {
             (VendorPrefix::MOZ, &name[5..])

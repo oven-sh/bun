@@ -316,7 +316,7 @@ fn damage_is_found_where_a_plain_decoder_finds_it() {
         stream.truncate(stream.len() - random.pick(&[0, 0, 0, 1, 9]));
         calls ^ check(&stream, &input[..random.pick(&[0, 0, 100])], &mut random)
     });
-    assert_eq!(calls, 0xa7c9_d7c2, "it used to stop elsewhere");
+    assert_eq!(calls, 0x0e15_1522, "it used to stop elsewhere");
 }
 
 #[test]

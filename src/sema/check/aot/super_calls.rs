@@ -124,7 +124,7 @@ pub fn may_be_constructor_function(hir: &hir::File<'_>, function: FnId) -> bool 
 }
 
 pub fn function_of_this(hir: &hir::File<'_>, this: ExprId) -> Option<FnId> {
-    let container = hir.get_this_container(hir.node(this), false, false);
+    let container = hir.get_this_container(hir.node(this));
     hir.function_of(container).some()
 }
 

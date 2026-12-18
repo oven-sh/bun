@@ -1,9 +1,12 @@
 import { spawn } from "bun";
 import { dlopen } from "bun:ffi";
-import { describe, expect, it } from "bun:test";
-import { bunEnv, bunExe, gcTick, isDebug, isLinux, isWindows, tempDir } from "harness";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { bunEnv, bunExe, gcTick, isDebug, isLinux, isMacOS, isWindows, libcPathForDlopen, tempDir } from "harness";
 import { spawn as nodeSpawn } from "node:child_process";
+import { once } from "node:events";
 import { existsSync } from "node:fs";
+import type { Readable } from "node:stream";
+import { buffer } from "node:stream/consumers";
 import path from "path";
 
 // The receiver rejects a JSON line that's longer than the UTF-8 encoding of a max-length string can be.
@@ -120,8 +123,8 @@ describe.each(["advanced", "json"])("ipc mode %s", mode => {
       stdio: ["inherit", "inherit", "inherit", "ignore"],
       serialization: mode,
       ipc: message => resolve(message),
+      onDisconnect: () => reject(new Error("disconnected before message")),
     });
-    child.exited.then(code => reject(new Error(`exited ${code} before message`)));
     expect(await promise).toBe("hello");
   });
 
@@ -333,6 +336,49 @@ describe("ipc mode advanced", () => {
     expect(exitCode).toBe(0);
   });
 
+  // As Bun 1.4.4 writes them: type, length, and what serialize() gives.
+  const frames = [
+    "02 0f000000 0e00000002010000806107ffffffff",
+    "04 41000000 0e0000000102000000000000001602000000000000000002000000000000001502000000000000000102010000000101000000000000001302ffffffffffffffff",
+    "02 0a000000 0e0000001001000080e9",
+  ]
+    .join("")
+    .replaceAll(" ", "");
+
+  it.concurrent.skipIf(isWindows)("writes the frames that other versions read", async () => {
+    const script = `[{ a: 1 }, Buffer.from([1, 2]), "é"].forEach(it => process.send(it)); process.disconnect();`;
+    const child = nodeSpawn(bunExe(), ["-e", script], {
+      stdio: ["ignore", "inherit", "inherit", "pipe"],
+      env: { ...bunEnv, NODE_CHANNEL_FD: "3", NODE_CHANNEL_SERIALIZATION_MODE: "advanced" },
+    });
+    const [written] = await Promise.all([buffer(child.stdio[3] as Readable), once(child, "exit")]);
+    expect(written.toString("hex")).toBe("0102000000" + frames);
+  });
+
+  it.concurrent.skipIf(isWindows)("reads the frames that other versions write", async () => {
+    const { stdout } = await runReceiver("advanced", `write(Buffer.from("${frames}", "hex"));`, 3);
+    expect(stdout.filter(line => line.startsWith("MESSAGE"))).toEqual([
+      'MESSAGE {"a":1}',
+      'MESSAGE {"type":"Buffer","data":[1,2]}',
+      "MESSAGE string of 1",
+    ]);
+  });
+
+  it.concurrent.skipIf(isWindows)("rejects what send() does not write", async () => {
+    const { stdout, stderr } = await runReceiver(
+      "advanced",
+      `
+      const body = require("bun:jsc").serialize(new Blob(["a"]), { binaryType: "nodebuffer" });
+      const head = Buffer.alloc(5, 2);
+      head.writeUInt32LE(body.length, 1);
+      write(Buffer.concat([head, body]));
+      `,
+      1,
+    );
+    expect(stdout.filter(line => line.startsWith("MESSAGE"))).toEqual([]);
+    expect(stderr).toContain("Unable to deserialize data.");
+  });
+
   it.skipIf(isWindows)("rejects a Buffer envelope whose buffer list holds a non-Uint8Array view", async () => {
     // Frame type 4 carries a [message, buffers] envelope and the receiver puts
     // Buffer.prototype on every entry of `buffers`. Only Uint8Arrays may be
@@ -429,24 +475,27 @@ describe("ipc mode advanced", () => {
   );
 });
 
-// The exit can be noticed before the loop has polled the channel: by the waiter thread, or, on macOS, because a process
-// that is already gone can't be watched.
+const until = `
+  function until(condition) {
+    const deadline = Date.now() + 30_000;
+    while (!condition()) {
+      if (Date.now() > deadline) {
+        console.error("30 seconds have passed without " + condition);
+        process.exit(1);
+      }
+      Bun.sleepSync(1);
+    }
+  }
+`;
+
+// The waiter thread can notice the exit before the loop has polled the channel.
 describe.skipIf(isWindows).each(["advanced", "json"] as const)("a child's last messages (%s)", serialization => {
   async function run(parent: string, env: Record<string, string> = {}) {
     using dir = tempDir("ipc-last-messages", {
       "parent.js": `
         const { existsSync, readFileSync } = require("fs");
         const { getPriority } = require("os");
-        function until(condition) {
-          const deadline = Date.now() + 30_000;
-          while (!condition()) {
-            if (Date.now() > deadline) {
-              console.error("30 seconds have passed without " + condition);
-              process.exit(1);
-            }
-            Bun.sleepSync(1);
-          }
-        }
+        ${until}
         const messages = [];
         const { promise: disconnected, resolve: onDisconnect } = Promise.withResolvers();
         const child = {
@@ -540,6 +589,239 @@ describe.skipIf(isWindows).each(["advanced", "json"] as const)("a child's last m
   });
 });
 
+// EVFILT_PROC refuses a process that is gone. A pidfd takes it, so Linux shows what to expect.
+describe.skipIf(!isMacOS && !isLinux).concurrent("a child that exits before it is watched", () => {
+  async function run(parent: string, flags: string[] = [], env: Record<string, string> = {}) {
+    using dir = tempDir("gone-before-watched", {
+      "parent.js": `
+        const { existsSync, readFileSync, writeFileSync, writeSync } = require("fs");
+        ${until}
+        const log = line => writeSync(1, line + "\\n");
+        const pidOfChild = () => readFileSync("pid", "latin1").trim();
+        function stateOf(pid) {
+          if (process.platform === "linux") return /\\) (\\w) /.exec(readFileSync("/proc/" + pid + "/stat", "latin1"))[1];
+          return Bun.spawnSync(["ps", "-o", "stat=", "-p", pid]).stdout.toString()[0] ?? "reaped";
+        }
+        function spawnZombie(script, options) {
+          const proc = Bun.spawn({
+            cmd: ["sh", "-c", script + "\\necho $$ > pid.tmp; mv pid.tmp pid; exit 3"],
+            // pull() runs inside of Bun.spawn(), after the process has started.
+            stdin: new ReadableStream({
+              type: "direct",
+              pull(controller) {
+                until(() => existsSync("pid"));
+                until(() => stateOf(pidOfChild()) === "Z");
+                controller.close();
+              },
+            }),
+            stdout: "ignore",
+            stderr: "inherit",
+            serialization: "json",
+            ...options,
+          });
+          log("returned " + proc.exitCode);
+          return proc;
+        }
+        ${parent}
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...flags, "parent.js"],
+      env: { ...bunEnv, ...env, BUN_FEATURE_FLAG_FORCE_WAITER_THREAD: undefined },
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout: stdout.trim().split("\n"), stderr, exitCode };
+  }
+  const printed = (...stdout: string[]) => ({ stdout: ["returned null", ...stdout], stderr: "", exitCode: 0 });
+
+  // Not where onDisconnect comes: a busy macOS can report the end of the socket milliseconds after wait4() has returned.
+  it("has every ipc call, then exited and onExit", async () => {
+    const result = await run(`
+      const proc = spawnZombie("echo 1 >&3; echo 2 >&3", {
+        ipc(message) {
+          log("ipc " + message + " " + proc.exitCode);
+          proc.send("an answer that nobody reads");
+        },
+        onExit: (_, code) => log("onExit " + code),
+      });
+      proc.exited.then(code => log("exited " + code));
+    `);
+    expect(result).toEqual(printed("ipc 1 null", "ipc 2 null", "exited 3", "onExit 3"));
+  });
+
+  it("is connected and running for what awaits its last message", async () => {
+    const result = await run(`
+      const message = Promise.withResolvers();
+      const proc = spawnZombie("echo 1 >&3", { ipc: message.resolve, onExit: (_, code) => log("onExit " + code) });
+      message.promise.then(message => log(message + " " + proc.connected + " " + proc.exitCode));
+    `);
+    expect(result).toEqual(printed("1 true null", "onExit 3"));
+  });
+
+  it("keeps the process alive until it is reported", async () => {
+    expect(await run(`spawnZombie("", { onExit: (_, code) => log("onExit " + code) });`)).toEqual(printed("onExit 3"));
+  });
+
+  it("is reported ahead of a timer that is due", async () => {
+    const result = await run(`
+      const proc = spawnZombie("", { onExit: () => log("onExit") });
+      setTimeout(() => log("timer " + proc.exitCode), 1);
+      Bun.sleepSync(5);
+    `);
+    expect(result).toEqual(printed("onExit", "timer 3"));
+  });
+
+  it("has the status it ended with after a kill()", async () => {
+    const result = await run(`
+      const proc = spawnZombie("echo out", { stdout: "pipe" });
+      proc.kill("SIGKILL");
+      proc.exited.then(async code => log(code + " " + proc.signalCode + " " + (await proc.stdout.text())));
+    `);
+    expect(result).toEqual(printed("3 null out"));
+  });
+
+  it("is reported under --hot after an uncaught error", async () => {
+    const result = await run(
+      `
+        setTimeout(() => {
+          spawnZombie("").exited.then(code => {
+            log("exited " + code);
+            process.exit(0);
+          });
+          throw new Error("uncaught");
+        });
+      `,
+      ["--hot"],
+    );
+    expect(result).toEqual({ ...printed("exited 3"), stderr: expect.stringContaining("error: uncaught") });
+  });
+
+  // On Linux this child is watched, and stays a zombie like any other that outlives its Worker.
+  it.skipIf(!isMacOS)("is reaped by a Worker that ends before its loop turns", async () => {
+    const result = await run(`
+      if (Bun.isMainThread) {
+        new Worker(__filename).addEventListener("close", () => log(stateOf(pidOfChild())));
+      } else {
+        spawnZombie("");
+        process.exit(0);
+      }
+    `);
+    expect(result).toEqual(printed("reaped"));
+  });
+
+  // EVFILT_PROC refuses it from the start of its exit, and wait4() has it at the end. The library holds it in between.
+  const cc = Bun.which("cc") || Bun.which("clang");
+  describe.skipIf(!isMacOS || !cc)("and is not done exiting", () => {
+    let library: ReturnType<typeof tempDir>;
+    beforeAll(async () => {
+      library = tempDir("hold-exit", {
+        "hold.c": `
+          #include <fcntl.h>
+          #include <signal.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <sys/wait.h>
+          #include <unistd.h>
+          static int is_held(pid_t pid) {
+            int held = 0;
+            FILE *file = fopen("pid", "r");
+            if (file) { fscanf(file, "%d", &held); fclose(file); }
+            return pid == held && access("release", F_OK);
+          }
+          static void touch(const char *name) { close(open(name, O_WRONLY | O_CREAT, 0600)); }
+          static pid_t held_wait4(pid_t pid, int *status, int options, struct rusage *usage) {
+            if (is_held(pid)) {
+              if (options & WNOHANG) return 0;
+              touch("waiting");
+              while (is_held(pid)) usleep(1000);
+            }
+            return wait4(pid, status, options, usage);
+          }
+          static int noted_kill(pid_t pid, int signal) {
+            if (is_held(pid)) touch("signalled");
+            return kill(pid, signal);
+          }
+          __attribute__((constructor)) static void not_in_children(void) { unsetenv("DYLD_INSERT_LIBRARIES"); }
+          __attribute__((used, section("__DATA,__interpose"))) static const struct {
+            const void *replacement, *original;
+          } interpose[] = {
+            {(const void *)held_wait4, (const void *)wait4},
+            {(const void *)noted_kill, (const void *)kill},
+          };
+        `,
+      });
+      await Bun.$`${cc} -dynamiclib -o hold.dylib hold.c`.cwd(String(library)).env(bunEnv).quiet();
+    });
+    afterAll(() => library?.[Symbol.dispose]());
+
+    const runHeld = (parent: string) =>
+      run(
+        `
+          function onceWaitedFor(then) {
+            const poll = setInterval(() => existsSync("waiting") && (clearInterval(poll), then()), 1);
+          }
+          ${parent}
+        `,
+        [],
+        { DYLD_INSERT_LIBRARIES: path.join(String(library), "hold.dylib") },
+      );
+
+    it("is reported once it is", async () => {
+      const result = await runHeld(`
+        const proc = spawnZombie("echo 1 >&3", {
+          ipc(message) {
+            log("ipc " + message);
+            onceWaitedFor(() => (log("held " + proc.exitCode), writeFileSync("release", "")));
+          },
+          onExit: (_, code) => log("onExit " + code),
+        });
+      `);
+      expect(result).toEqual(printed("ipc 1", "held null", "onExit 3"));
+    });
+
+    it("gets no signal before the loop has looked at it", async () => {
+      const result = await runHeld(`
+        const proc = spawnZombie("", { onExit: (_, code) => log("onExit " + code) });
+        proc.kill();
+        log("signalled " + existsSync("signalled"));
+        writeFileSync("release", "");
+      `);
+      expect(result).toEqual(printed("signalled false", "onExit 3"));
+    });
+
+    it("does not keep the process alive after unref()", async () => {
+      const result = await runHeld(`
+        spawnZombie("").unref();
+        onceWaitedFor(() => {
+          log("held");
+          setTimeout(() => (log("kept alive"), process.exit(1)), 2000).unref();
+        });
+      `);
+      expect(result).toEqual(printed("held"));
+    });
+
+    it("is reaped after its Worker has ended", async () => {
+      const result = await runHeld(`
+        if (Bun.isMainThread) {
+          new Worker(__filename).addEventListener("close", () => {
+            log("before " + stateOf(pidOfChild()));
+            writeFileSync("release", "");
+            until(() => stateOf(pidOfChild()) === "reaped");
+            log("reaped");
+          });
+        } else {
+          spawnZombie("");
+          process.exit(0);
+        }
+      `);
+      expect(result).toEqual(printed("before Z", "reaped"));
+    });
+  });
+});
+
 // The error path of get_ipc_instance.
 it("child with unusable NODE_CHANNEL_FD tears down IPC without crashing", async () => {
   await using proc = Bun.spawn({
@@ -564,6 +846,79 @@ it("child with unusable NODE_CHANNEL_FD tears down IPC without crashing", async 
   expect(stderr).toContain("Unable to start IPC");
   expect(stdout).toBe("err ERR_IPC_CHANNEL_CLOSED\nok\n");
   expect(exitCode).toBe(0);
+});
+
+describe("every ipc call, then onDisconnect, then exited and onExit", () => {
+  async function callsOf(env: { LEAVE: string; MESSAGES: number; BUSY: boolean; CHILDREN: number }) {
+    using dir = tempDir("spawn-callback-order", {
+      "parent.js": `
+        const { readFileSync } = require("node:fs");
+        const { LEAVE, MESSAGES, BUSY, CHILDREN } = JSON.parse(process.env.ORDER);
+        for (let i = 0; i < CHILDREN; i++) {
+          const calls = [];
+          let left = 3;
+          const done = () => --left || console.log(calls.join(", "));
+          const child = Bun.spawn({
+            cmd: [process.execPath, "child.js"],
+            stdio: ["ignore", "inherit", "inherit"],
+            ipc(message) {
+              if (message !== "ready") return calls.push("ipc");
+              child.send({ leave: LEAVE, messages: MESSAGES });
+              // A zombie with one thread left: the channel has ended and the exit has been reported.
+              while (BUSY && !/^\\d+ \\(.*\\) Z (?:-?\\d+ ){16}1 /s.test(readFileSync("/proc/" + child.pid + "/stat", "utf8")));
+            },
+            onDisconnect: () => (calls.push("onDisconnect"), done()),
+            onExit: (_, code, signal) => (calls.push("onExit " + (signal ?? code)), done()),
+          });
+          child.exited.then(() => (calls.push("exited"), done()));
+        }`,
+      "child.js": `
+        process.once("message", ({ leave, messages }) => {
+          const go = () => {
+            if (leave === "process.disconnect()") process.disconnect();
+            else if (leave === "process.exit()") process.exit(0);
+            else process.kill(process.pid, "SIGKILL");
+          };
+          if (!messages) return go();
+          for (let i = 1; i <= messages; i++) process.send(i, i === messages ? go : undefined);
+        });
+        process.send("ready");`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "parent.js"],
+      cwd: String(dir),
+      env: { ...bunEnv, ORDER: JSON.stringify(env) },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout: stdout.trim().split("\n"), stderr, exitCode };
+  }
+
+  const leaves = ["process.disconnect()", "process.exit()", "SIGKILL"];
+  it.skipIf(!isLinux).concurrent.each(leaves.flatMap(leave => [[leave, 2] as const, [leave, 0] as const]))(
+    "when a busy parent finds them all waiting: %s after %d unread messages",
+    async (LEAVE, MESSAGES) => {
+      expect(await callsOf({ LEAVE, MESSAGES, BUSY: true, CHILDREN: 1 })).toEqual({
+        stdout: [
+          `${Buffer.alloc(5 * MESSAGES, "ipc, ")}onDisconnect, exited, onExit ${LEAVE === "SIGKILL" ? LEAVE : 0}`,
+        ],
+        stderr: "",
+        exitCode: 0,
+      });
+    },
+  );
+
+  it.concurrent("when children of an idle parent exit right after their last message", async () => {
+    const result = await callsOf({ LEAVE: "process.exit()", MESSAGES: 1, BUSY: false, CHILDREN: 8 });
+    // An exit that another thread waited for is a task, which runs microtasks at its end.
+    result.stdout = result.stdout.map(line => line.replace("onExit 0, exited", "exited, onExit 0"));
+    expect(result).toEqual({
+      stdout: Array(8).fill("ipc, onDisconnect, exited, onExit 0"),
+      stderr: "",
+      exitCode: 0,
+    });
+  });
 });
 
 it.skipIf(isWindows)("advanced serialization advertises wire format version 2", async () => {
@@ -595,6 +950,134 @@ it.skipIf(isWindows)("advanced serialization advertises wire format version 2", 
   expect(JSON.parse(stdout.trim())).toEqual([1, 2, 0, 0, 0]);
   expect(exitCode).toBe(0);
 });
+
+// The peer hand-rolls the sendmsg(2) so it can attach three descriptors to one
+// NODE_HANDLE message, which neither Bun nor libuv ever do. The receiver (this
+// test process) has to use the first one and close the others. The peer keeps
+// the far ends of the two extras, so EOF on those proves we closed our copies.
+const scmRightsPeerSource = `
+const { dlopen, FFIType, ptr } = require("bun:ffi");
+const isDarwin = process.platform === "darwin";
+const libc = dlopen(process.env.LIBC_PATH, {
+  socket: { args: [FFIType.int, FFIType.int, FFIType.int], returns: FFIType.int },
+  socketpair: { args: [FFIType.int, FFIType.int, FFIType.int, FFIType.ptr], returns: FFIType.int },
+  sendmsg: { args: [FFIType.int, FFIType.ptr, FFIType.int], returns: FFIType.i64_fast },
+  recv: { args: [FFIType.int, FFIType.ptr, FFIType.u64, FFIType.int], returns: FFIType.i64_fast },
+  close: { args: [FFIType.int], returns: FFIType.int },
+});
+const AF_UNIX = 1, AF_INET = 2, SOCK_STREAM = 1, SOCK_DGRAM = 2;
+const SOL_SOCKET = isDarwin ? 0xffff : 1;
+const SCM_RIGHTS = 1;
+const MSG_DONTWAIT = isDarwin ? 0x80 : 0x40;
+
+function socketpair() {
+  const fds = new Int32Array(2);
+  if (libc.symbols.socketpair(AF_UNIX, SOCK_STREAM, 0, fds) !== 0) throw new Error("socketpair() failed");
+  return fds;
+}
+
+// fds[0] is the handle the message describes; the receiver must close the rest.
+const udp = libc.symbols.socket(AF_INET, SOCK_DGRAM, 0);
+if (udp < 0) throw new Error("socket() failed");
+const [extraA, keptA] = socketpair();
+const [extraB, keptB] = socketpair();
+const fds = [udp, extraA, extraB];
+
+const payload = Buffer.from(JSON.stringify({ cmd: "NODE_HANDLE", type: "dgram.Native", msg: { hello: "handle" } }) + "\\n");
+
+// struct cmsghdr: Linux { size_t len; int level; int type; } (data 8-aligned),
+// Darwin { socklen_t len; int level; int type; } (data 4-aligned). Both are
+// little-endian, so 32-bit writes into a zeroed buffer fill the wider fields too.
+const cmsgHeader = isDarwin ? 12 : 16;
+const cmsgAlign = isDarwin ? 4 : 8;
+const cmsgLen = cmsgHeader + 4 * fds.length;
+const cmsgSpace = cmsgHeader + Math.ceil((4 * fds.length) / cmsgAlign) * cmsgAlign;
+const control = new Uint8Array(cmsgSpace);
+const controlView = new DataView(control.buffer);
+controlView.setUint32(0, cmsgLen, true);
+controlView.setInt32(isDarwin ? 4 : 8, SOL_SOCKET, true);
+controlView.setInt32(isDarwin ? 8 : 12, SCM_RIGHTS, true);
+fds.forEach((fd, i) => controlView.setInt32(cmsgHeader + 4 * i, fd, true));
+
+// struct iovec { void *base; size_t len; } is the same on both.
+const iov = new Uint8Array(16);
+const iovView = new DataView(iov.buffer);
+iovView.setBigUint64(0, BigInt(ptr(payload)), true);
+iovView.setUint32(8, payload.byteLength, true);
+
+// struct msghdr: name @0, namelen @8, iov @16, iovlen @24 (size_t on Linux, int
+// on Darwin), control @32, controllen @40 (size_t on Linux, socklen_t on Darwin
+// followed by flags @44), flags @48 on Linux. Zeroed buffer, so the narrower
+// Darwin fields and the padding come out right from the same 32-bit writes.
+const msg = new Uint8Array(56);
+const msgView = new DataView(msg.buffer);
+msgView.setBigUint64(16, BigInt(ptr(iov)), true);
+msgView.setUint32(24, 1, true);
+msgView.setBigUint64(32, BigInt(ptr(control)), true);
+msgView.setUint32(40, control.byteLength, true);
+
+// Bun put the IPC channel on fd 3 (no other extra stdio).
+const sent = libc.symbols.sendmsg(3, msg, 0);
+if (sent !== payload.byteLength) throw new Error("sendmsg() returned " + sent);
+// Drop our copies: from here on only the receiver keeps extraA/extraB open, so
+// EOF on keptA/keptB means the receiver closed them.
+for (const fd of fds) libc.symbols.close(fd);
+
+// Nothing is ever written on these pairs, so recv() is 0 (EOF) once every copy
+// of the far end is closed and -1 (EAGAIN) while the receiver still holds one.
+process.on("message", () => {
+  const probe = new Uint8Array(1);
+  const state = fd => (libc.symbols.recv(fd, probe, 1, MSG_DONTWAIT) === 0 ? "closed" : "open");
+  process.send({ extras: [state(keptA), state(keptB)] });
+});
+`;
+
+it.skipIf(isWindows)(
+  "a NODE_HANDLE message carrying several descriptors delivers the first and closes the rest",
+  async () => {
+    using dir = tempDir("ipc-scm-rights", { "peer.js": scmRightsPeerSource });
+    const { promise, resolve, reject } = Promise.withResolvers<{ message: unknown; handle: any; peer: unknown }>();
+    let first: { message: unknown; handle: any } | undefined;
+    await using child = spawn({
+      cmd: [bunExe(), "peer.js"],
+      cwd: String(dir),
+      env: { ...bunEnv, LIBC_PATH: libcPathForDlopen() },
+      stdio: ["ignore", "inherit", "inherit"],
+      serialization: "json",
+      ipc(message, subprocess, handle) {
+        if (!first) {
+          first = { message, handle };
+          // By the time the handle reaches us the receive path has already dealt
+          // with the other descriptors, so the peer can check its ends now.
+          subprocess.send("probe");
+        } else {
+          resolve({ ...first, peer: message });
+        }
+      },
+      onExit(_subprocess, exitCode, signalCode) {
+        reject(new Error(`peer exited (${exitCode}, ${signalCode}) before reporting`));
+      },
+    });
+    const { message, handle, peer } = await promise;
+
+    // `handle` is the dgram wrap Bun built around the first descriptor, so
+    // handle.fd is that descriptor as received into this process.
+    const F_GETFD = 1;
+    const FD_CLOEXEC = 1;
+    const libc = dlopen(libcPathForDlopen(), { fcntl: { args: ["int", "int"], returns: "int" } });
+    const fdFlags = libc.symbols.fcntl(handle.fd, F_GETFD);
+    libc.close();
+    handle.close();
+
+    // A failed fcntl() returns -1, and -1 & FD_CLOEXEC would read as the flag being set.
+    expect(fdFlags).toBeGreaterThanOrEqual(0);
+    expect({ message, peer, cloexec: fdFlags & FD_CLOEXEC }).toEqual({
+      message: { hello: "handle" },
+      peer: { extras: ["closed", "closed"] },
+      cloexec: FD_CLOEXEC,
+    });
+  },
+);
 
 // On Windows the channel is framed as in Node.js: four u32 fields (flags, reserved1, data length, reserved2), then
 // the data. reserved2 must be zero.
@@ -990,7 +1473,7 @@ it.each(["json", "advanced"] as const)("delivers messages while the sender is bl
 });
 
 /** Runs parent.js next to child.js. Both have the helpers below. */
-async function runPair(parent: string, child: string, env: Record<string, string> = {}) {
+async function runPair(parent: string, child: string, env: Record<string, string> = {}, prelude = "") {
   const helpers = `
     const fs = require("node:fs");
     // So that a child does not outlive a test that timed out.
@@ -1034,7 +1517,7 @@ async function runPair(parent: string, child: string, env: Record<string, string
     const openFds = () => fs.readdirSync("/proc/self/fd").length;
   `;
   using dir = tempDir("ipc-pair", {
-    "parent.js": helpers + parent,
+    "parent.js": prelude + helpers + parent,
     "child.js": helpers + child,
   });
   await using proc = Bun.spawn({
@@ -1081,6 +1564,42 @@ describe.concurrent("the send queue", () => {
     );
     expect(result).toEqual({ stdout: ["a", "b", "c"], stderr: "", exitCode: 0 });
   });
+
+  // `sleep` inherits the channel, so the exit is seen before the channel ends.
+  it.skipIf(isWindows)(
+    "calls onDisconnect if the subprocess is dropped while unsent messages are answered",
+    async () => {
+      const result = await runPair(
+        `
+        child = spawnChild({
+          cmd: ["sh", "-c", "sleep 60 & echo $! > holder; until [ -e sent ]; do sleep 0.01; done"],
+          stdio: ["ignore", "ignore", "ignore"],
+          onExit: () => void (exited = true),
+          onDisconnect: () => console.log("disconnect"),
+        });
+        const big = Buffer.alloc(1 << 20, "a").toString();
+        for (let i = 0; i < 6; i++) child.send(big, () => {});
+        fs.writeFileSync("sent", "");
+        process.on("exit", () => process.kill(Number(fs.readFileSync("holder", "utf8"))));
+      `,
+        "",
+        {},
+        // Before anything has used it.
+        `
+        let child, exited = false;
+        process.nextTick = (callback, ...args) => {
+          if (exited) {
+            child?.unref();
+            child = null;
+            Bun.gc(true);
+          }
+          queueMicrotask(() => callback(...args));
+        };
+      `,
+      );
+      expect(result).toEqual({ stdout: ["disconnect"], stderr: "", exitCode: 0 });
+    },
+  );
 
   // The child uses descriptor 3 directly. Windows frames what goes through its pipe.
   it.skipIf(isWindows)("writes a long backlog of replies without overflowing the stack", async () => {
@@ -1189,6 +1708,136 @@ describe.concurrent("the send queue", () => {
       `,
     );
     expect(result).toEqual({ stdout: ["sent 20 acked 20"], stderr: "", exitCode: 0 });
+  });
+});
+
+// Linux only: elsewhere the sender does not see that the peer shut down its reading side.
+it.skipIf(!isLinux)("the channel closes if the peer refuses a handle and stays", async () => {
+  const result = await runPair(
+    `
+      const server = await listen();
+      const child = spawnChild({
+        onDisconnect: () => (console.log("disconnect"), server.close(), fs.writeFileSync("done", "")),
+      });
+      until("shut down");
+      child.send("handle", server, error => console.log("callback", error));
+    `,
+    `
+      const libc = require("bun:ffi").dlopen(process.env.LIBC_PATH, { shutdown: { args: ["int", "int"], returns: "int" } });
+      if (libc.symbols.shutdown(3, 0) !== 0) throw new Error("shutdown() failed");
+      fs.writeFileSync("shut down", "");
+      until("done");
+    `,
+    { LIBC_PATH: libcPathForDlopen() },
+  );
+  expect(result.stdout.sort()).toEqual(["callback null", "disconnect"]);
+  expect(result).toMatchObject({ stderr: "", exitCode: 0 });
+});
+
+// Linux only: reads /proc, so that the end of the channel and the exit are found by one poll.
+describe.concurrent.skipIf(!isLinux)("a child that is killed with messages it never took", () => {
+  const untilZombie = `
+    const untilZombie = pid => {
+      // With one thread left: the channel has ended and the exit has been reported.
+      while (!/^\\d+ \\(.*\\) Z (?:-?\\d+ ){16}1 /s.test(fs.readFileSync("/proc/" + pid + "/stat", "utf8"))) Bun.sleepSync(1);
+    };
+  `;
+  const neverReads = `until("never");`;
+
+  describe.each([
+    ["a backlog", `Buffer.alloc(8 << 20, "x").toString(), undefined`],
+    ["a handle", `"handle", server`],
+  ])("%s", (_, args) => {
+    it.each([
+      { spawner: "graph", sender: "graph", stdout: ["reaped"] },
+      { spawner: "host", sender: "graph", stdout: ["reaped"] },
+      { spawner: "graph", sender: "host", stdout: ["called", "reaped"] },
+    ])("after dispose() of a Bun.ModuleGraph: $spawner spawned, $sender sent", async ({ spawner, sender, stdout }) => {
+      const result = await runPair(
+        `
+          const server = await listen();
+          const graph = new Bun.ModuleGraph();
+          const host = { run: fn => fn() };
+          const child = ${spawner}.run(() => spawnChild({ onExit() {} }));
+          ${sender}.run(() => child.send(${args}, {}, () => console.log("called")));
+          process.kill(child.pid, "SIGKILL");
+          graph.dispose();
+          while (fs.existsSync("/proc/" + child.pid)) await turn();
+          await turn();
+          server.close();
+          console.log("reaped");
+        `,
+        neverReads,
+      );
+      expect(result).toEqual({ stdout, stderr: "", exitCode: 0 });
+    });
+
+    it("calls the callback in the context of the send()", async () => {
+      const result = await runPair(
+        `
+          const server = await listen();
+          const storage = new (require("node:async_hooks").AsyncLocalStorage)();
+          const graph = new Bun.ModuleGraph();
+          const child = spawnChild({ onExit() {} });
+          const sent = () => {
+            console.log(storage.getStore());
+            // The process ends only if this is the graph's.
+            setInterval(() => {}, 1000);
+            graph.dispose();
+            server.close();
+          };
+          graph.run(() => storage.run("store", () => child.send(${args}, {}, sent)));
+          child.kill("SIGKILL");
+        `,
+        neverReads,
+      );
+      expect(result).toEqual({ stdout: ["store"], stderr: "", exitCode: 0 });
+    });
+  });
+
+  it("closes the socket that a disposed Bun.ModuleGraph sent", async () => {
+    const result = await runPair(
+      `${untilZombie}
+        const { once } = require("node:events");
+        const server = await listen();
+        const peer = require("node:net").connect(server.address().port, "127.0.0.1");
+        const [socket] = await once(server, "connection");
+        const graph = new Bun.ModuleGraph();
+        const child = graph.run(() => spawnChild({ onDisconnect() {} }));
+        graph.run(() => child.send("socket", socket));
+        graph.dispose();
+        untilZombie(child.pid);
+        await once(peer.resume(), "close");
+        console.log("closed");
+        server.close();
+      `,
+      neverReads,
+    );
+    expect(result).toEqual({ stdout: ["closed"], stderr: "", exitCode: 0 });
+  });
+
+  it("reports the disconnect and the exit if process.nextTick throws", async () => {
+    const result = await runPair(
+      `${untilZombie}
+        process.on("uncaughtException", error => console.log(error.message));
+        const server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+        const handle = Object.assign(Object.create(require("node:net").Server.prototype), { _handle: server });
+        const child = spawnChild({
+          onDisconnect: () => console.log("disconnect"),
+          onExit: () => (console.log("exit"), server.stop()),
+        });
+        child.send("handle", handle, function sent() {});
+        child.kill("SIGKILL");
+        untilZombie(child.pid);
+      `,
+      neverReads,
+      {},
+      `process.nextTick = (callback, ...args) => {
+        if (callback.name === "sent") throw new Error("from nextTick");
+        queueMicrotask(() => callback(...args));
+      };`,
+    );
+    expect(result).toEqual({ stdout: ["from nextTick", "disconnect", "exit"], stderr: "", exitCode: 0 });
   });
 });
 

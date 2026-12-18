@@ -59,6 +59,7 @@ unsigned long getauxval(unsigned long type)
     if (!real) real = dlsym(RTLD_NEXT, "getauxval");
     return type == AT_PAGESZ && !isOutside() ? PAGE : real(type);
 }
+unsigned long __getauxval(unsigned long type) { return getauxval(type); }
 
 // The kernel's own counts, each in pages of 64 KB, in a file of their own.
 int open(const char* path, int flags, ...)

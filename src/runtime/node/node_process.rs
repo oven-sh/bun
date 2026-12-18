@@ -28,10 +28,11 @@ extern "C" fn create_argv0(global_object: &JSGlobalObject) -> JSValue {
 
 #[unsafe(export_name = "Bun__Process__getExecPath")]
 extern "C" fn get_exec_path(global_object: &JSGlobalObject) -> JSValue {
-    if let Some(file) = bun_resolver::compiled_program::FILE_IN_PLACE_OF_EXECUTABLE.get()
-        && file.can_be_started
+    use bun_resolver::compiled_program::{FILE_IN_PLACE_OF_EXECUTABLE, ProgramFileStart};
+    if let Some(file) = FILE_IN_PLACE_OF_EXECUTABLE.get()
+        && file.start == ProgramFileStart::ByLauncher
     {
-        return EncodedSlice::from_bytes(&file.path).to_js(global_object);
+        return EncodedSlice::from_bytes(file.path.as_bytes()).to_js(global_object);
     }
     let Ok(out) = bun_core::self_exe_path() else {
         // if for any reason we are unable to get the executable path, we just return argv[0]
@@ -40,12 +41,8 @@ extern "C" fn get_exec_path(global_object: &JSGlobalObject) -> JSValue {
     EncodedSlice::from_bytes(out.as_bytes()).to_js(global_object)
 }
 
-/// A worker's `argv`/`execArgv` strings live in its parent-thread
-/// `WorkerOptions`; the worker thread gets its own copy (the parent may
-/// atomize its impls), and an empty one is spelled as `BunString::EMPTY`.
-pub(crate) fn worker_option_string(wtf: bun_core::WTFStringImpl) -> bun_core::String {
-    // SAFETY: non-null impl borrowed from the live `WorkerOptions`.
-    let imp = unsafe { &*wtf };
+/// A copy of an entry of a worker's `argv` or `execArgv`, which can become an atom.
+pub(crate) fn worker_option_string(imp: &bun_core::SharedString) -> bun_core::String {
     if imp.length() == 0 {
         bun_core::String::EMPTY
     } else if imp.is_8bit() {
@@ -95,7 +92,7 @@ pub(crate) extern "C" fn exit(global_object: &JSGlobalObject, code: u8) {
                 );
                 bun_jsc::node_compile_cache::persist_now();
                 bun_core::Output::flush();
-                bun_core::reload_process(should_clear_terminal, false);
+                bun_core::reload_process(should_clear_terminal, bun_core::OnReloadFailure::Exit);
             });
         }
         vm.exit_handler.requested.set(true);
@@ -140,21 +137,9 @@ pub(crate) extern "C" fn Bun__Node__getRedirectWarnings() -> bun_core::String {
 
 /// Appends the bytes to the file at `path`, which it creates where there is none, as `fs.appendFileSync` does.
 /// False where a step fails.
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn Bun__Node__appendToFile(
-    path: *const u8,
-    path_len: usize,
-    bytes: *const u8,
-    len: usize,
-) -> bool {
+// HOST_EXPORT(Bun__Node__appendToFile, c)
+pub(crate) fn append_to_file(path: &[u8], bytes: &[u8]) -> bool {
     use bun_sys::{File, O};
-    // SAFETY: the caller passes two live spans, which nothing writes to during the call.
-    let (path, bytes) = unsafe {
-        (
-            core::slice::from_raw_parts(path, path_len),
-            core::slice::from_raw_parts(bytes, len),
-        )
-    };
     match File::openat(
         bun_sys::Fd::cwd(),
         path,
@@ -166,28 +151,14 @@ pub(crate) extern "C" fn Bun__Node__appendToFile(
     }
 }
 
-/// `--disable-warning` entries as `[ptr, len]` pairs into caller-provided buffers; returns
-/// the count. `bufs`/`lens` may be null when `cap == 0` to query the count. Entries
-/// borrow the CLI-owned Vec (never mutated after argument parsing).
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn Bun__Node__getDisabledWarnings(
-    bufs: *mut *const u8,
-    lens: *mut usize,
-    cap: usize,
-) -> usize {
+// HOST_EXPORT(Bun__Node__getDisabledWarnings, c)
+pub(crate) fn disabled_warnings(global: &JSGlobalObject) -> JsResult<JSValue> {
     let Some(disabled) = crate::cli::Bun__Node__DisabledWarnings.get() else {
-        return 0;
+        return Ok(JSValue::UNDEFINED);
     };
-    let n = disabled.len().min(cap);
-    for (i, entry) in disabled.iter().take(n).enumerate() {
-        // SAFETY: caller provides `cap`-sized arrays; entries live for the
-        // process (write-once at CLI parse, never freed).
-        unsafe {
-            *bufs.add(i) = entry.as_ptr();
-            *lens.add(i) = entry.len();
-        }
-    }
-    disabled.len()
+    JSValue::create_array_from_iter(global, disabled.iter(), |entry| {
+        bun_jsc::bun_string_jsc::create_utf8_for_js(global, entry)
+    })
 }
 
 const VERSION_Z: &str = const_format::concatcp!("v", Global::package_json_version, "\0");
@@ -211,6 +182,7 @@ mod _impl {
     use bun_jsc::{
         EncodedSliceJsc as _, JSGlobalObject, JSValue, JsResult, StringJsc, SysErrorJsc, WebWorker,
     };
+    use bun_ptr::OptionCellExt as _;
 
     // ───────────────────────────── title ─────────────────────────────
 
@@ -276,7 +248,7 @@ mod _impl {
             // was explicitly overridden for the worker?
             if let Some(exec_argv) = worker.exec_argv() {
                 let array =
-                    JSValue::create_array_from_iter(global_object, exec_argv.iter(), |&wtf| {
+                    JSValue::create_array_from_iter(global_object, exec_argv.iter(), |wtf| {
                         super::worker_option_string(wtf).into_js(global_object)
                     })?;
                 // `=strict` is the process's and no Worker runs without it, so a Worker reads it
@@ -305,10 +277,7 @@ mod _impl {
             .standalone_module_graph
             .filter(|_| !crate::cli::run_compiled::runs_compiled_code())
         {
-            // `standalone_module_graph` is the lower-crate trait object
-            // (`&'static dyn bun_resolver::StandaloneModuleGraph`); the field we
-            // need is exposed via the trait so no downcast is required.
-            let compile_exec_argv = graph.compile_exec_argv();
+            let compile_exec_argv = graph.compile_exec_argv;
             let bun_options_argc = bun_core::bun_options_argc();
             if !compile_exec_argv.is_empty() || bun_options_argc > 0 {
                 let mut args = Vec::<BunString>::new();
@@ -348,21 +317,21 @@ mod _impl {
             // emulate `defer prev = arg` by setting at end of each iteration body
             let arg: &[u8] = arg;
 
-            if arg.len() >= 1 && arg[0] == b'-' {
-                args.push(if arg.starts_with(b"--aot-graph-fd=") {
-                    BunString::static_("--debug-aot")
-                } else if arg.starts_with(b"--aot-checked=") {
-                    BunString::static_("--aot")
-                } else {
-                    BunString::clone_utf8(arg)
-                });
-                prev = Some(arg);
-                continue;
-            }
-
-            if !seen_run && arg == b"run" {
-                seen_run = true;
-                prev = Some(arg);
+            if arg.first() == Some(&b'-') {
+                // `child_process.fork` passes these on as arguments. There this flag counts, so it has to have counted here.
+                if arg != b"--runExternalCode"
+                    || crate::cli::check_command::command_runs_external_code()
+                {
+                    args.push(if arg.starts_with(b"--aot-graph-fd=") {
+                        BunString::static_("--debug-aot")
+                    } else if arg.starts_with(b"--aot-checked=") {
+                        BunString::static_("--aot")
+                    } else {
+                        BunString::clone_utf8(arg)
+                    });
+                }
+                let is_value = prev.is_some_and(|flag| MAP.contains(flag));
+                prev = (!is_value).then_some(arg);
                 continue;
             }
 
@@ -383,10 +352,10 @@ mod _impl {
                                 let mut k = Vec::with_capacity(2 + name.len());
                                 k.extend_from_slice(b"--");
                                 k.extend_from_slice(name);
-                                bun_core::handle_oom(set.insert(&k));
+                                set.insert(&k);
                             }
                             if let Some(name) = param.names.short {
-                                bun_core::handle_oom(set.insert(&[b'-', name]));
+                                set.insert(&[b'-', name]);
                             }
                         }
                     }
@@ -394,7 +363,7 @@ mod _impl {
                     // land above; an alias takes a value iff its target does.
                     for (from, to) in crate::cli::arguments::NODE_SHORT_ALIASES {
                         if set.contains(to) {
-                            bun_core::handle_oom(set.insert(from));
+                            set.insert(from);
                         }
                     }
                     set
@@ -406,6 +375,12 @@ mod _impl {
                     prev = Some(arg);
                     continue;
                 }
+            }
+
+            if !seen_run && arg == b"run" {
+                seen_run = true;
+                prev = Some(arg);
+                continue;
             }
 
             // we hit the script name
@@ -459,12 +434,7 @@ mod _impl {
         }
 
         if let Some(worker) = worker {
-            args_list.extend(
-                worker
-                    .argv()
-                    .iter()
-                    .map(|&arg| super::worker_option_string(arg)),
-            );
+            args_list.extend(worker.argv().iter().map(super::worker_option_string));
         } else {
             for arg in vm.argv {
                 // https://github.com/yargs/yargs/blob/adb0d11e02c613af3d9427b3028cc192703a3869/lib/utils/process-argv.ts#L1
@@ -628,10 +598,9 @@ mod _impl {
         match vm.set_process_cwd(on_disk) {
             bun_sys::Result::Ok(()) => {
                 bun_core::set_working_directory_in_executable(None);
-                if vm.test_isolation_enabled.get() {
-                    vm.test_isolation_state.saved_cwd.with_mut(|saved| {
-                        saved.get_or_insert(prev_cwd);
-                    });
+                let saved_cwd = &vm.test_isolation_state.saved_cwd;
+                if vm.test_isolation_enabled.get() && saved_cwd.is_none() {
+                    saved_cwd.set(Some(prev_cwd));
                 }
                 bun_string_jsc::create_utf8_for_js(
                     global_object,

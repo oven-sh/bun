@@ -299,10 +299,7 @@ fn read_with(
 ) -> Maybe<usize> {
     let result = loop {
         let result = position.run_request(fd, |handle, offset| {
-            let context = sync_io::Context {
-                is_synchronous: false,
-                interrupt,
-            };
+            let context = sync_io::Context::MayBeOverlapped(interrupt);
             sync_io::readv(handle, vecs, offset, context)
         });
         match result {
@@ -328,10 +325,7 @@ fn write_with(
     interrupt: Option<&Interrupt>,
 ) -> Maybe<usize> {
     let result = position.run_request(fd, |handle, offset| {
-        let context = sync_io::Context {
-            is_synchronous: false,
-            interrupt,
-        };
+        let context = sync_io::Context::MayBeOverlapped(interrupt);
         sync_io::writev(handle, vecs, offset, context)
     });
     let result = match result {
@@ -864,6 +858,15 @@ fn delete_by_handle(file: &OwnedHandle) -> Result<(), Win32Error> {
     map_nt_error(nt::set_file_info(reopened, new_info))?;
     map_nt_error(set_delete_pending(file))
         .inspect_err(|_| _ = nt::set_file_info(reopened, new_basic_info(old_attributes)))
+}
+
+/// For a handle that doesn't share deletion. The path isn't looked up again.
+pub(super) fn reopen_and_delete(file: OwnedHandle) -> Result<(), Win32Error> {
+    let options = w::FILE_OPEN_REPARSE_POINT;
+    let without_access = open_synchronous((Some(file.as_raw_handle()), &[]), 0, options)?;
+    drop(file);
+    let root = Some(without_access.as_raw_handle());
+    delete_by_handle(&open_synchronous((root, &[]), w::DELETE, options)?)
 }
 
 /// Returns the attributes too: `dir::$INDEX_ALLOCATION` can get past `FILE_NON_DIRECTORY_FILE`.

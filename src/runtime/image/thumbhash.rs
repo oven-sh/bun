@@ -157,6 +157,10 @@ fn dct(chan: &[f32], w: u32, h: u32, nx: u32, ny: u32) -> Channel {
                 }
             }
             f /= (w * h) as f32;
+            // A wave that turns more often than there are pixels looks like a slower one, or like the average.
+            if cx >= w || cy >= h {
+                f = 0.0;
+            }
             if cx == 0 && cy == 0 {
                 c.dc = f;
             } else {
@@ -199,11 +203,11 @@ impl From<DecodeError> for super::codecs::Error {
 /// Decode `hash` to a ≤32px RGBA image. Returns `error.DecodeFailed` if the
 /// hash is too short. Output is `bun.default_allocator`-owned.
 pub(crate) fn decode(hash: &[u8]) -> Result<Decoded, DecodeError> {
-    if hash.len() < 5 {
+    let &[b0, b1, b2, b3, b4, ..] = hash else {
         return Err(DecodeError::DecodeFailed);
-    }
-    let h24: u32 = hash[0] as u32 | (hash[1] as u32) << 8 | (hash[2] as u32) << 16;
-    let h16: u16 = hash[3] as u16 | (hash[4] as u16) << 8;
+    };
+    let h24: u32 = b0 as u32 | (b1 as u32) << 8 | (b2 as u32) << 16;
+    let h16: u16 = b3 as u16 | (b4 as u16) << 8;
     let l_dc: f32 = (h24 & 63) as f32 / 63.0;
     let p_dc: f32 = ((h24 >> 6) & 63) as f32 / 31.5 - 1.0;
     let q_dc: f32 = ((h24 >> 12) & 63) as f32 / 31.5 - 1.0;
@@ -219,11 +223,11 @@ pub(crate) fn decode(hash: &[u8]) -> Result<Decoded, DecodeError> {
     let mut a_scale: f32 = 1.0;
     let mut off: usize = 5;
     if has_alpha {
-        if hash.len() < 6 {
+        let Some(&b5) = hash.get(5) else {
             return Err(DecodeError::DecodeFailed);
-        }
-        a_dc = (hash[5] & 15) as f32 / 15.0;
-        a_scale = (hash[5] >> 4) as f32 / 15.0;
+        };
+        a_dc = (b5 & 15) as f32 / 15.0;
+        a_scale = (b5 >> 4) as f32 / 15.0;
         off = 6;
     }
 

@@ -141,11 +141,11 @@ console.log(favicon);
             "files": [
               {
                 "input": "client.html",
-                "path": "./client-qjznw47b.js",
+                "path": "./client-qj1egjtv.js",
                 "loader": "js",
                 "isEntry": true,
                 "headers": {
-                  "etag": "l5IfNVyE54s",
+                  "etag": "VxIhjpASevs",
                   "content-type": "text/javascript;charset=utf-8"
                 }
               },
@@ -155,7 +155,7 @@ console.log(favicon);
                 "loader": "html",
                 "isEntry": true,
                 "headers": {
-                  "etag": "xh1kdn7wbmI",
+                  "etag": "r-nruk_z3sg",
                   "content-type": "text/html;charset=utf-8"
                 }
               },
@@ -185,6 +185,23 @@ console.log(favicon);
         `);
       },
     },
+  });
+
+  itBundled("html-import/asset-of-several-modules", {
+    files: {
+      "/server.js": `
+        import url from "./logo.png";
+        import html from "./index.html";
+        console.log(typeof url, html.files.filter(it => it.loader === "file").map(it => it.input).sort().join());`,
+      "/index.html": `<script type="module" src="./client.js"></script>`,
+      "/client.js": `import { user } from "./icons.js"; import logo from "./logo.png"; console.log(user, logo);`,
+      "/icons.js": `export { default as home } from "./sprite.svg#home"; export { default as user } from "./sprite.svg#user";`,
+      "/logo.png": `png`,
+      "/sprite.svg": `<svg />`,
+    },
+    outdir: "out/",
+    target: "bun",
+    run: { stdout: "string logo.png,sprite.svg" },
   });
 
   // Test that non-JS/CSS assets referenced directly in HTML (favicon, images)
@@ -325,17 +342,17 @@ console.log("About manifest:", aboutHtml);
               {
                 "headers": {
                   "content-type": "text/javascript;charset=utf-8",
-                  "etag": "Dl7kT6q7eY4",
+                  "etag": "cOKUeXG5rm8",
                 },
                 "input": "home.html",
                 "isEntry": true,
                 "loader": "js",
-                "path": "./home-ey4favse.js",
+                "path": "./home-g2mshsef.js",
               },
               {
                 "headers": {
                   "content-type": "text/html;charset=utf-8",
-                  "etag": "IhvRaM9jGDU",
+                  "etag": "22zOmjU9j1s",
                 },
                 "input": "home.html",
                 "isEntry": true,
@@ -360,17 +377,17 @@ console.log("About manifest:", aboutHtml);
               {
                 "headers": {
                   "content-type": "text/javascript;charset=utf-8",
-                  "etag": "RCRrF1EbBvo",
+                  "etag": "KJWEAXndpY0",
                 },
                 "input": "about.html",
                 "isEntry": true,
                 "loader": "js",
-                "path": "./about-44bqhv6t.js",
+                "path": "./about-8n41sx5d.js",
               },
               {
                 "headers": {
                   "content-type": "text/html;charset=utf-8",
-                  "etag": "2OGqRD6vx54",
+                  "etag": "u5gy4VlmH-M",
                 },
                 "input": "about.html",
                 "isEntry": true,
@@ -980,4 +997,29 @@ console.log(page.index, page.files.length > 0);
       });
     }
   }
+
+  itBundled("html-import/copy-loader", {
+    outdir: "out/",
+    files: {
+      "/server.js": `
+        import page from "./index.html";
+        import "./server-only.json";
+        const copies = page.files.filter(file => file.loader === "copy");
+        console.log(copies.map(file => file.input + " " + file.headers["content-type"]).sort().join("\\n"));
+      `,
+      "/index.html": `<script type="module" src="./client.js"></script>`,
+      "/client.js": `
+        import source mod from "./empty.wasm";
+        import data from "./data.json" with { type: "json" };
+        console.log(mod, data);
+      `,
+      "/empty.wasm": Buffer.from("\0asm\x01\0\0\0"),
+      "/data.json": `1`,
+      "/server-only.json": `2`,
+    },
+    entryPoints: ["/server.js"],
+    target: "bun",
+    loader: { ".wasm": "copy", ".json": "copy" },
+    run: { stdout: "data.json application/json;charset=utf-8\nempty.wasm application/wasm" },
+  });
 });

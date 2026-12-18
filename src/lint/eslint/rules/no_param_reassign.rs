@@ -143,7 +143,7 @@ impl Rule for NoParamReassign {
 
     fn param<'a>(&self, param: Param<'a>, cx: &mut Cx<'a, Self>) {
         // oxlint skips rest parameters.
-        if param.func().is_some_and(Func::has_body) && !(param.is_rest() && cx.language().is_oxlint) {
+        if param.func().is_some_and(Func::has_body) && !(param.is_rest() && cx.language().is_oxlint()) {
             match param.pat() {
                 name if name.tag() == PatTag::Ident => self.check_variable(name, cx),
                 pattern => pattern.for_each_binding(&mut |pat| self.check_variable(pat, cx)),

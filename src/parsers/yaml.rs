@@ -1,7 +1,6 @@
 //! YAML parser.
 //!
-//! `Encoding` is modeled as a trait with an associated `Unit` type (`u8` or
-//! `u16`), and `Parser<Enc>` is generic over `Enc: Encoding`.
+//! `Parser<Enc>` is generic over `Enc: Encoding`, which only `Utf8` implements.
 //!
 //! Several scanners are state-machine loops written as
 //! `let mut __c = x; loop { match __c { ... } }` with `__c = y; continue;`.
@@ -40,7 +39,7 @@ pub enum CyclicAliases {
 impl YAML {
     pub fn parse(
         source: &bun_ast::Source,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         bump: &bun_alloc::Arena,
         cyclic_aliases: CyclicAliases,
     ) -> Result<Expr, YamlParseError> {
@@ -58,9 +57,9 @@ impl YAML {
             }
         };
 
-        match stream.docs.len() {
-            0 => Ok(Expr::init(E::Null {}, Loc::EMPTY)),
-            1 => Ok(stream.docs[0].root),
+        match &stream.docs[..] {
+            [] => Ok(Expr::init(E::Null {}, Loc::EMPTY)),
+            [doc] => Ok(doc.root),
             _ => {
                 // multi-document yaml streams are converted into arrays
                 let mut items: ast::ExprNodeList =
@@ -282,7 +281,7 @@ impl IndentIndicator {
         self as u8
     }
 
-    pub(crate) const fn from_raw(n: u8) -> Self {
+    pub(crate) const fn from_raw(n: u32) -> Self {
         match n {
             0 => IndentIndicator::Auto,
             1 => IndentIndicator::N1,
@@ -321,9 +320,7 @@ impl Pos {
     }
 
     pub(crate) fn loc(self) -> bun_ast::Loc {
-        bun_ast::Loc {
-            start: i32::try_from(self.0).expect("int cast"),
-        }
+        bun_ast::usize2loc(self.0)
     }
 
     pub(crate) fn add(self, n: usize) -> Pos {
@@ -361,13 +358,6 @@ impl Line {
 // Encoding trait
 // ───────────────────────────────────────────────────────────────────────────
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum EncodingKind {
-    Latin1,
-    Utf8,
-    Utf16,
-}
-
 /// Stack buffer for an ASCII literal widened to `Enc::Unit`. Rust cannot do
 /// const transcoding behind a trait method, so the literal is widened at the
 /// call site into this inline buffer instead.
@@ -401,11 +391,9 @@ impl<U: Copy + Default> AsRef<[U]> for EncLit<U> {
     }
 }
 
-/// Code-unit encoding of the parser input; `Unit` is `u8` or `u16`.
+/// Code-unit encoding of the parser input.
 pub trait Encoding: Copy + 'static {
     type Unit: Copy + Eq + Ord + Default + fmt::Debug + Into<u32> + 'static;
-
-    const KIND: EncodingKind;
 
     /// Zero unit (used as EOF sentinel).
     const NUL: Self::Unit;
@@ -426,27 +414,8 @@ pub trait Encoding: Copy + 'static {
     /// Number of leading units to skip if `input` starts with [3] c-byte-order-mark.
     fn bom_len(input: &[Self::Unit]) -> usize;
 
-    /// Reinterpret a `&[Unit]` slice as `&[u8]` for `StringHashMap` keying
-    /// (`anchors` / `tag_handles`). `StringHashMap` is keyed by `&[u8]`, so we
-    /// route through this
-    /// method — identity for `u8` encodings, byte-reinterpret (`len * 2`) for
-    /// `Utf16`. Byte-reinterpret preserves key uniqueness; do **not** use this
-    /// for text (see `NodeScalar::to_expr` for the encoding-aware string path).
+    /// The units as bytes.
     fn key_bytes(s: &[Self::Unit]) -> &[u8];
-
-    /// Construct a Unit from a `u16` code unit. Only meaningful for `Utf16`
-    /// (identity); the `u8` encodings mark this `unreachable!()` because every
-    /// call site is gated on `Enc::KIND == EncodingKind::Utf16`.
-    fn unit_from_u16(u: u16) -> Self::Unit;
-
-    /// Reinterpret `&[Unit]` as `&[u16]`. Identity for `Utf16`; the `u8`
-    /// encodings keep this default `unreachable!()` because every call site is
-    /// gated on `Enc::KIND == EncodingKind::Utf16` (same pattern as
-    /// `unit_from_u16`). Feeds [`bun_core::strings::narrow_ascii_u16`].
-    #[inline]
-    fn as_u16_slice(_s: &[Self::Unit]) -> &[u16] {
-        unreachable!("as_u16_slice on u8 encoding")
-    }
 }
 
 #[inline]
@@ -461,41 +430,10 @@ fn byte_literal(s: &'static [u8]) -> EncLit<u8> {
 }
 
 #[derive(Clone, Copy)]
-pub struct Latin1;
-#[derive(Clone, Copy)]
 pub struct Utf8;
-#[derive(Clone, Copy)]
-pub struct Utf16;
-
-impl Encoding for Latin1 {
-    type Unit = u8;
-    const KIND: EncodingKind = EncodingKind::Latin1;
-    const NUL: u8 = 0;
-    fn ch(c: u8) -> u8 {
-        c
-    }
-    #[inline]
-    fn literal(s: &'static [u8]) -> EncLit<u8> {
-        byte_literal(s)
-    }
-    #[inline]
-    fn key_bytes(s: &[u8]) -> &[u8] {
-        s
-    }
-    #[inline]
-    fn unit_from_u16(_u: u16) -> u8 {
-        // Only reachable from `EncodingKind::Utf16`-gated arms.
-        unreachable!("unit_from_u16 on Latin1")
-    }
-    #[inline]
-    fn bom_len(_input: &[u8]) -> usize {
-        0
-    }
-}
 
 impl Encoding for Utf8 {
     type Unit = u8;
-    const KIND: EncodingKind = EncodingKind::Utf8;
     const NUL: u8 = 0;
     fn ch(c: u8) -> u8 {
         c
@@ -509,61 +447,12 @@ impl Encoding for Utf8 {
         s
     }
     #[inline]
-    fn unit_from_u16(_u: u16) -> u8 {
-        // Only reachable from `EncodingKind::Utf16`-gated arms.
-        unreachable!("unit_from_u16 on Utf8")
-    }
-    #[inline]
     fn bom_len(input: &[u8]) -> usize {
-        if input.len() >= 3 && input[0] == 0xEF && input[1] == 0xBB && input[2] == 0xBF {
+        if matches!(input, [0xEF, 0xBB, 0xBF, ..]) {
             3
         } else {
             0
         }
-    }
-}
-
-impl Encoding for Utf16 {
-    type Unit = u16;
-    const KIND: EncodingKind = EncodingKind::Utf16;
-    const NUL: u16 = 0;
-    fn ch(c: u8) -> u16 {
-        c as u16
-    }
-    #[inline]
-    fn literal(s: &'static [u8]) -> EncLit<u16> {
-        // All call sites pass ASCII, so widen byte-by-byte into the inline buffer.
-        debug_assert!(s.len() <= 8, "Enc::literal: bump EncLit cap");
-        let mut buf = [0u16; 8];
-        let mut i = 0;
-        while i < s.len() {
-            debug_assert!(s[i] < 0x80, "Enc::literal expects ASCII");
-            buf[i] = s[i] as u16;
-            i += 1;
-        }
-        EncLit {
-            buf,
-            len: s.len() as u8,
-        }
-    }
-    #[inline]
-    fn key_bytes(s: &[u16]) -> &[u8] {
-        // Reinterpret `&[u16]` as `&[u8]` of `len * 2` for byte-keyed hashing.
-        // Uniqueness is preserved (equal u16 slices ⇔ equal byte slices). Same
-        // pattern as `bun_ast::E::EString::hash()` for the utf16 arm.
-        bun_core::slice_as_bytes(s)
-    }
-    #[inline]
-    fn unit_from_u16(u: u16) -> u16 {
-        u
-    }
-    #[inline]
-    fn bom_len(input: &[u16]) -> usize {
-        if input.first() == Some(&0xFEFF) { 1 } else { 0 }
-    }
-    #[inline]
-    fn as_u16_slice(s: &[u16]) -> &[u16] {
-        s
     }
 }
 
@@ -572,7 +461,7 @@ impl Encoding for Utf16 {
 // ───────────────────────────────────────────────────────────────────────────
 
 pub(crate) mod chars {
-    use super::{Encoding, EncodingKind};
+    use super::Encoding;
 
     pub(crate) fn is_ns_dec_digit<Enc: Encoding>(c: Enc::Unit) -> bool {
         matches!(Enc::wide(c), 0x30..=0x39)
@@ -591,43 +480,21 @@ pub(crate) mod chars {
     }
 
     pub(crate) fn is_ns_char<Enc: Encoding>(c: Enc::Unit) -> bool {
-        let cw = Enc::wide(c);
-        match Enc::KIND {
-            EncodingKind::Utf8 => match cw {
-                0x20 /* ' ' */ | 0x09 /* '\t' */ => false,
-                0x0A | 0x0D => false,
-                // TODO: exclude BOM
-                0x21..=0x7E => true,
-                0x80..=0xFF => true,
-                // TODO: include 0x85, [0xa0 - 0xd7ff], [0xe000 - 0xfffd], [0x010000 - 0x10ffff]
-                _ => false,
-            },
-            EncodingKind::Utf16 => match cw {
-                0x20 | 0x09 => false,
-                0x0A | 0x0D => false,
-                // TODO: exclude BOM
-                0x21..=0x7E => true,
-                0x85 => true,
-                0xA0..=0xD7FF => true,
-                0xE000..=0xFFFD => true,
-                // TODO: include [0x010000 - 0x10ffff]
-                _ => false,
-            },
-            EncodingKind::Latin1 => match cw {
-                0x20 | 0x09 => false,
-                0x0A | 0x0D => false,
-                // TODO: !!!!
-                _ => true,
-            },
+        match Enc::wide(c) {
+            0x20 /* ' ' */ | 0x09 /* '\t' */ => false,
+            0x0A | 0x0D => false,
+            // TODO: exclude BOM
+            0x21..=0x7E => true,
+            0x80..=0xFF => true,
+            // TODO: include 0x85, [0xa0 - 0xd7ff], [0xe000 - 0xfffd], [0x010000 - 0x10ffff]
+            _ => false,
         }
     }
 
     /// null if false, length if true
     pub(crate) fn is_ns_tag_char<Enc: Encoding>(cs: &[Enc::Unit]) -> Option<u8> {
-        if cs.is_empty() {
-            return None;
-        }
-        let c0 = Enc::wide(cs[0]);
+        let &first = cs.first()?;
+        let c0 = Enc::wide(first);
         match c0 {
             // '#' ';' '/' '?' ':' '@' '&' '=' '+' '$' '_' '.' '~' '*' '\'' '(' ')'
             0x23 | 0x3B | 0x2F | 0x3F | 0x3A | 0x40 | 0x26 | 0x3D | 0x2B | 0x24 | 0x5F | 0x2E
@@ -639,13 +506,13 @@ pub(crate) mod chars {
             _ => {
                 if c0 == 0x25
                     /* '%' */
-                    && cs.len() > 2
-                    && is_ns_hex_digit::<Enc>(cs[1])
-                    && is_ns_hex_digit::<Enc>(cs[2])
+                    && let [_, high, low, ..] = *cs
+                    && is_ns_hex_digit::<Enc>(high)
+                    && is_ns_hex_digit::<Enc>(low)
                 {
                     return Some(3);
                 }
-                if is_ns_word_char::<Enc>(cs[0]) {
+                if is_ns_word_char::<Enc>(first) {
                     Some(1)
                 } else {
                     None
@@ -669,23 +536,23 @@ pub(crate) mod chars {
     }
 
     pub(crate) fn is_ns_uri_char<Enc: Encoding>(cs: &[Enc::Unit]) -> bool {
-        if cs.is_empty() {
+        let Some(&first) = cs.first() else {
             return false;
-        }
-        let c0 = Enc::wide(cs[0]);
+        };
+        let c0 = Enc::wide(first);
         match c0 {
             // '#' ';' '/' '?' ':' '@' '&' '=' '+' '$' ',' '_' '.' '!' '~' '*' '\'' '(' ')' '[' ']'
             0x23 | 0x3B | 0x2F | 0x3F | 0x3A | 0x40 | 0x26 | 0x3D | 0x2B | 0x24 | 0x2C | 0x5F
             | 0x2E | 0x21 | 0x7E | 0x2A | 0x27 | 0x28 | 0x29 | 0x5B | 0x5D => true,
             _ => {
                 if c0 == 0x25
-                    && cs.len() > 2
-                    && is_ns_hex_digit::<Enc>(cs[1])
-                    && is_ns_hex_digit::<Enc>(cs[2])
+                    && let [_, high, low, ..] = *cs
+                    && is_ns_hex_digit::<Enc>(high)
+                    && is_ns_hex_digit::<Enc>(low)
                 {
                     return true;
                 }
-                is_ns_word_char::<Enc>(cs[0])
+                is_ns_word_char::<Enc>(first)
             }
         }
     }
@@ -805,8 +672,8 @@ pub(crate) struct StringBuilder<'i, Enc: Encoding> {
 }
 
 impl<'i, Enc: Encoding> StringBuilder<'i, Enc> {
-    pub(crate) fn append_source(&mut self, unit: Enc::Unit, pos: Pos) -> Result<(), AllocError> {
-        self.drain_whitespace()?;
+    pub(crate) fn append_source(&mut self, unit: Enc::Unit, pos: Pos) {
+        self.drain_whitespace();
 
         assert!(self.input[pos.cast()] == unit);
         match &mut self.str {
@@ -822,10 +689,26 @@ impl<'i, Enc: Encoding> StringBuilder<'i, Enc> {
                 list.push(unit);
             }
         }
-        Ok(())
     }
 
-    fn drain_whitespace(&mut self) -> Result<(), AllocError> {
+    /// Appends the source from the unit `append_source` just took, exclusive, up to `end`.
+    fn extend_source(&mut self, off: Pos, end: Pos) {
+        debug_assert!(self.whitespace_buf.is_empty());
+        match &mut self.str {
+            YamlString::Range(range) => {
+                debug_assert!(range.end == off);
+                range.end = end;
+            }
+            YamlString::List(list) => {
+                list.extend_from_slice(&self.input[off.cast()..end.cast()]);
+            }
+        }
+    }
+
+    fn drain_whitespace(&mut self) {
+        if self.whitespace_buf.is_empty() {
+            return;
+        }
         let buf = core::mem::take(&mut self.whitespace_buf);
         let input = self.input;
         for ws in &buf {
@@ -858,7 +741,6 @@ impl<'i, Enc: Encoding> StringBuilder<'i, Enc> {
         let mut buf = buf;
         buf.clear();
         self.whitespace_buf = buf;
-        Ok(())
     }
 
     /// Discards pending (not yet drained) whitespace.
@@ -866,29 +748,18 @@ impl<'i, Enc: Encoding> StringBuilder<'i, Enc> {
         self.whitespace_buf.clear();
     }
 
-    pub(crate) fn append_source_whitespace(
-        &mut self,
-        unit: Enc::Unit,
-        pos: Pos,
-    ) -> Result<(), AllocError> {
+    pub(crate) fn append_source_whitespace(&mut self, unit: Enc::Unit, pos: Pos) {
         self.whitespace_buf.push(Whitespace::Source { unit, pos });
-        Ok(())
     }
 
-    pub(crate) fn append_whitespace(&mut self, unit: Enc::Unit) -> Result<(), AllocError> {
+    pub(crate) fn append_whitespace(&mut self, unit: Enc::Unit) {
         self.whitespace_buf.push(Whitespace::New(unit));
-        Ok(())
     }
 
-    pub(crate) fn append_whitespace_n_times(
-        &mut self,
-        unit: Enc::Unit,
-        n: usize,
-    ) -> Result<(), AllocError> {
+    pub(crate) fn append_whitespace_n_times(&mut self, unit: Enc::Unit, n: usize) {
         for _ in 0..n {
             self.whitespace_buf.push(Whitespace::New(unit));
         }
-        Ok(())
     }
 
     pub(crate) fn append_expected_source_slice(
@@ -896,8 +767,8 @@ impl<'i, Enc: Encoding> StringBuilder<'i, Enc> {
         off: Pos,
         end: Pos,
         expected: &[Enc::Unit],
-    ) -> Result<(), AllocError> {
-        self.drain_whitespace()?;
+    ) {
+        self.drain_whitespace();
 
         let input = self.input;
         assert!(&input[off.cast()..end.cast()] == expected);
@@ -915,7 +786,6 @@ impl<'i, Enc: Encoding> StringBuilder<'i, Enc> {
                 list.extend_from_slice(&input[off.cast()..end.cast()]);
             }
         }
-        Ok(())
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -1004,21 +874,12 @@ impl<'i, Enc: Encoding> ScalarResolverCtx<'i, Enc> {
         }
     }
 
-    pub(crate) fn append_source(
-        &mut self,
-        parser: &Parser<'i, Enc>,
-        unit: Enc::Unit,
-        pos: Pos,
-    ) -> Result<(), AllocError> {
+    pub(crate) fn append_source(&mut self, parser: &Parser<'i, Enc>, unit: Enc::Unit, pos: Pos) {
         self.check_append(parser);
         self.str_builder.append_source(unit, pos)
     }
 
-    pub(crate) fn append_source_whitespace(
-        &mut self,
-        unit: Enc::Unit,
-        pos: Pos,
-    ) -> Result<(), AllocError> {
+    pub(crate) fn append_source_whitespace(&mut self, unit: Enc::Unit, pos: Pos) {
         self.str_builder.append_source_whitespace(unit, pos)
     }
 
@@ -1028,34 +889,29 @@ impl<'i, Enc: Encoding> ScalarResolverCtx<'i, Enc> {
         parser: &Parser<'i, Enc>,
         off: Pos,
         end: Pos,
-    ) -> Result<(), AllocError> {
+    ) {
         for _pos in off.cast()..end.cast() {
             let pos = Pos::from(_pos);
             let unit = parser.input[pos.cast()];
             match Enc::wide(unit) {
                 0x20 | 0x09 | 0x0D | 0x0A => {
-                    self.str_builder.append_source_whitespace(unit, pos)?;
+                    self.str_builder.append_source_whitespace(unit, pos);
                 }
                 _ => {
                     self.check_append(parser);
-                    self.str_builder.append_source(unit, pos)?;
+                    self.str_builder.append_source(unit, pos);
                 }
             }
         }
-        Ok(())
     }
 
-    pub(crate) fn append_whitespace(&mut self, unit: Enc::Unit) -> Result<(), AllocError> {
+    pub(crate) fn append_whitespace(&mut self, unit: Enc::Unit) {
         self.str_builder.append_whitespace(unit)
     }
 
-    pub(crate) fn append_whitespace_n_times(
-        &mut self,
-        unit: Enc::Unit,
-        n: usize,
-    ) -> Result<(), AllocError> {
+    pub(crate) fn append_whitespace_n_times(&mut self, unit: Enc::Unit, n: usize) {
         if n == 0 {
-            return Ok(());
+            return;
         }
         self.str_builder.append_whitespace_n_times(unit, n)
     }
@@ -1065,10 +921,10 @@ impl<'i, Enc: Encoding> ScalarResolverCtx<'i, Enc> {
         scalar: NodeScalar<Enc>,
         off: Pos,
         text: impl AsRef<[Enc::Unit]>,
-    ) -> Result<(), AllocError> {
+    ) {
         let text = text.as_ref();
         self.str_builder
-            .append_expected_source_slice(off, off.add(text.len()), text)?;
+            .append_expected_source_slice(off, off.add(text.len()), text);
 
         self.resolved = true;
 
@@ -1111,14 +967,13 @@ impl<'i, Enc: Encoding> ScalarResolverCtx<'i, Enc> {
                 // also always becomes a string
             }
         }
-        Ok(())
     }
 
     pub(crate) fn try_resolve_number(
         &mut self,
         parser: &mut Parser<'i, Enc>,
         first_char: FirstChar,
-    ) -> Result<(), AllocError> {
+    ) {
         let nan = f64::NAN;
         let inf = f64::INFINITY;
 
@@ -1128,55 +983,55 @@ impl<'i, Enc: Encoding> ScalarResolverCtx<'i, Enc> {
                     let n_start = parser.pos;
                     parser.inc(1);
                     if parser.remain_starts_with(Enc::literal(b"an")) {
-                        self.resolve(NodeScalar::Number(nan), n_start, Enc::literal(b"nan"))?;
+                        self.resolve(NodeScalar::Number(nan), n_start, Enc::literal(b"nan"));
                         parser.inc(2);
-                        return Ok(());
+                        return;
                     }
-                    self.append_source(parser, Enc::ch(b'n'), n_start)?;
-                    return Ok(());
+                    self.append_source(parser, Enc::ch(b'n'), n_start);
+                    return;
                 }
                 0x4E /* 'N' */ => {
                     let n_start = parser.pos;
                     parser.inc(1);
                     if parser.remain_starts_with(Enc::literal(b"aN")) {
-                        self.resolve(NodeScalar::Number(nan), n_start, Enc::literal(b"NaN"))?;
+                        self.resolve(NodeScalar::Number(nan), n_start, Enc::literal(b"NaN"));
                         parser.inc(2);
-                        return Ok(());
+                        return;
                     }
                     if parser.remain_starts_with(Enc::literal(b"AN")) {
-                        self.resolve(NodeScalar::Number(nan), n_start, Enc::literal(b"NAN"))?;
+                        self.resolve(NodeScalar::Number(nan), n_start, Enc::literal(b"NAN"));
                         parser.inc(2);
-                        return Ok(());
+                        return;
                     }
-                    self.append_source(parser, Enc::ch(b'N'), n_start)?;
-                    return Ok(());
+                    self.append_source(parser, Enc::ch(b'N'), n_start);
+                    return;
                 }
                 0x69 /* 'i' */ => {
                     let i_start = parser.pos;
                     parser.inc(1);
                     if parser.remain_starts_with(Enc::literal(b"nf")) {
-                        self.resolve(NodeScalar::Number(inf), i_start, Enc::literal(b"inf"))?;
+                        self.resolve(NodeScalar::Number(inf), i_start, Enc::literal(b"inf"));
                         parser.inc(2);
-                        return Ok(());
+                        return;
                     }
-                    self.append_source(parser, Enc::ch(b'i'), i_start)?;
-                    return Ok(());
+                    self.append_source(parser, Enc::ch(b'i'), i_start);
+                    return;
                 }
                 0x49 /* 'I' */ => {
                     let i_start = parser.pos;
                     parser.inc(1);
                     if parser.remain_starts_with(Enc::literal(b"nf")) {
-                        self.resolve(NodeScalar::Number(inf), i_start, Enc::literal(b"Inf"))?;
+                        self.resolve(NodeScalar::Number(inf), i_start, Enc::literal(b"Inf"));
                         parser.inc(2);
-                        return Ok(());
+                        return;
                     }
                     if parser.remain_starts_with(Enc::literal(b"NF")) {
-                        self.resolve(NodeScalar::Number(inf), i_start, Enc::literal(b"INF"))?;
+                        self.resolve(NodeScalar::Number(inf), i_start, Enc::literal(b"INF"));
                         parser.inc(2);
-                        return Ok(());
+                        return;
                     }
-                    self.append_source(parser, Enc::ch(b'I'), i_start)?;
-                    return Ok(());
+                    self.append_source(parser, Enc::ch(b'I'), i_start);
+                    return;
                 }
                 _ => {}
             },
@@ -1184,7 +1039,7 @@ impl<'i, Enc: Encoding> ScalarResolverCtx<'i, Enc> {
                 if Enc::wide(parser.next()) == 0x2E
                     && (Enc::wide(parser.peek(1)) == 0x69 || Enc::wide(parser.peek(1)) == 0x49)
                 {
-                    self.append_source(parser, Enc::ch(b'.'), parser.pos)?;
+                    self.append_source(parser, Enc::ch(b'.'), parser.pos);
                     parser.inc(1);
                     match Enc::wide(parser.next()) {
                         0x69 /* 'i' */ => {
@@ -1195,12 +1050,12 @@ impl<'i, Enc: Encoding> ScalarResolverCtx<'i, Enc> {
                                     NodeScalar::Number(if first_char == FirstChar::Negative { -inf } else { inf }),
                                     i_start,
                                     Enc::literal(b"inf"),
-                                )?;
+                                );
                                 parser.inc(2);
-                                return Ok(());
+                                return;
                             }
-                            self.append_source(parser, Enc::ch(b'i'), i_start)?;
-                            return Ok(());
+                            self.append_source(parser, Enc::ch(b'i'), i_start);
+                            return;
                         }
                         0x49 /* 'I' */ => {
                             let i_start = parser.pos;
@@ -1210,24 +1065,24 @@ impl<'i, Enc: Encoding> ScalarResolverCtx<'i, Enc> {
                                     NodeScalar::Number(if first_char == FirstChar::Negative { -inf } else { inf }),
                                     i_start,
                                     Enc::literal(b"Inf"),
-                                )?;
+                                );
                                 parser.inc(2);
-                                return Ok(());
+                                return;
                             }
                             if parser.remain_starts_with(Enc::literal(b"NF")) {
                                 self.resolve(
                                     NodeScalar::Number(if first_char == FirstChar::Negative { -inf } else { inf }),
                                     i_start,
                                     Enc::literal(b"INF"),
-                                )?;
+                                );
                                 parser.inc(2);
-                                return Ok(());
+                                return;
                             }
-                            self.append_source(parser, Enc::ch(b'I'), i_start)?;
-                            return Ok(());
+                            self.append_source(parser, Enc::ch(b'I'), i_start);
+                            return;
                         }
                         _ => {
-                            return Ok(());
+                            return;
                         }
                     }
                 }
@@ -1398,10 +1253,10 @@ impl<'i, Enc: Encoding> ScalarResolverCtx<'i, Enc> {
         };
         let _ = plus;
 
-        self.append_unknown_source_slice(parser, start, end)?;
+        self.append_unknown_source_slice(parser, start, end);
 
         if !valid {
-            return Ok(());
+            return;
         }
 
         let lexed = parser.slice(start, end);
@@ -1409,7 +1264,7 @@ impl<'i, Enc: Encoding> ScalarResolverCtx<'i, Enc> {
             if x || o || hex {
                 let unsigned = match parse_unsigned_radix0::<Enc>(lexed) {
                     Ok(v) => v,
-                    Err(_) => return Ok(()),
+                    Err(_) => return,
                 };
                 break 'scalar NodeScalar::Number(unsigned as f64);
             }
@@ -1418,11 +1273,11 @@ impl<'i, Enc: Encoding> ScalarResolverCtx<'i, Enc> {
             // `wtf::parse_double` prefix-parses, so `1+1` would resolve as 1.
             // Validate the consumed slice matches the schema before parsing.
             if !is_core_schema_number::<Enc>(lexed, first_char) {
-                return Ok(());
+                return;
             }
             let float = match parse_double_generic::<Enc>(lexed) {
                 Ok(v) => v,
-                Err(_) => return Ok(()),
+                Err(_) => return,
             };
 
             break 'scalar NodeScalar::Number(float);
@@ -1442,7 +1297,6 @@ impl<'i, Enc: Encoding> ScalarResolverCtx<'i, Enc> {
             }
             _ => {}
         }
-        Ok(())
     }
 }
 
@@ -1499,41 +1353,13 @@ fn is_core_schema_number<Enc: Encoding>(s: &[Enc::Unit], first_char: FirstChar) 
     i == len
 }
 
-/// Port of `bun.jsc.wtf.parseDouble(slice)` over an encoding-generic slice.
-/// `bun_core::wtf::parse_double` takes `&[u8]`; for `Utf8`/`Latin1` we narrow
-/// via `Enc::key_bytes` (identity). For `Utf16` the lexer guarantees the
-/// slice is ASCII-only, so it is narrowed via
-/// [`bun_core::strings::narrow_ascii_u16`].
 fn parse_double_generic<Enc: Encoding>(s: &[Enc::Unit]) -> Result<f64, ()> {
-    match Enc::KIND {
-        EncodingKind::Utf8 | EncodingKind::Latin1 => {
-            bun_core::wtf::parse_double(Enc::key_bytes(s)).map_err(|_| ())
-        }
-        EncodingKind::Utf16 => {
-            let mut buf = vec![0u8; s.len()];
-            bun_core::strings::narrow_ascii_u16(Enc::as_u16_slice(s), &mut buf)
-                .expect("lexer guarantees ASCII");
-            bun_core::wtf::parse_double(&buf).map_err(|_| ())
-        }
-    }
+    bun_core::wtf::parse_double(Enc::key_bytes(s)).map_err(|_| ())
 }
 
-/// Parses a `u64` from an encoding-generic slice with radix
-/// auto-detection: `0x`/`0X` (hex), `0o`/`0O` (oct), `0b`/`0B`
-/// (bin), else decimal; `_` is a digit separator. Utf8/Latin1 narrow via
-/// `Enc::key_bytes`; Utf16 narrows via [`bun_core::strings::narrow_ascii_u16`].
+/// Radix auto-detection: `0x`/`0X` (hex), `0o`/`0O` (oct), `0b`/`0B` (bin), else decimal; `_` is a digit separator.
 fn parse_unsigned_radix0<Enc: Encoding>(s: &[Enc::Unit]) -> Result<u64, ()> {
-    match Enc::KIND {
-        EncodingKind::Utf8 | EncodingKind::Latin1 => {
-            bun_core::fmt::parse_unsigned::<u64>(Enc::key_bytes(s), 0).map_err(|_| ())
-        }
-        EncodingKind::Utf16 => {
-            let mut buf = vec![0u8; s.len()];
-            bun_core::strings::narrow_ascii_u16(Enc::as_u16_slice(s), &mut buf)
-                .expect("lexer guarantees ASCII");
-            bun_core::fmt::parse_unsigned::<u64>(&buf, 0).map_err(|_| ())
-        }
-    }
+    bun_core::fmt::parse_unsigned::<u64>(Enc::key_bytes(s), 0).map_err(|_| ())
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -1594,8 +1420,6 @@ impl<Enc: Encoding> NodeScalar<Enc> {
             NodeScalar::Boolean(value) => Expr::init(E::Boolean { value: *value }, pos.loc()),
             NodeScalar::Number(value) => Expr::init(E::Number::new(*value), pos.loc()),
             NodeScalar::String(value) => {
-                // For `Utf16` we route through `E::String::init_utf16`.
-                //
                 // LIFETIME: `YamlString::List` is a global-alloc `Vec` that is
                 // dropped with the local `scalar` immediately after this
                 // returns — the resulting `EString.data` would dangle. Dupe
@@ -1606,11 +1430,7 @@ impl<Enc: Encoding> NodeScalar<Enc> {
                     YamlString::Range(range) => range.slice(input),
                     YamlString::List(list) => bump.alloc_slice_copy(list.as_slice()),
                 };
-                let estring = match Enc::KIND {
-                    EncodingKind::Utf16 => E::String::init_utf16(Enc::as_u16_slice(s)),
-                    _ => E::String::init(Enc::key_bytes(s)),
-                };
-                Expr::init(estring, pos.loc())
+                Expr::init(E::String::init(Enc::key_bytes(s)), pos.loc())
             }
         }
     }
@@ -1646,13 +1466,13 @@ fn yaml_merge_key_expr_eql(l: &Expr, r: &Expr) -> bool {
         (ast::ExprData::ENumber(ln), ast::ExprData::ENumber(rn)) => ln.value() == rn.value(),
         (ast::ExprData::EString(ls), ast::ExprData::EString(rs)) => {
             // UTF-8/UTF-16-aware string equality.
-            if ls.is_utf16 != rs.is_utf16 {
-                if ls.is_utf16 {
+            if ls.is_utf16() != rs.is_utf16() {
+                if ls.is_utf16() {
                     rs.eql_bytes(ls.data.slice())
                 } else {
                     ls.eql_bytes(rs.data.slice())
                 }
-            } else if ls.is_utf16 {
+            } else if ls.is_utf16() {
                 ls.slice16() == rs.slice16()
             } else {
                 ls.data == rs.data
@@ -1764,6 +1584,14 @@ pub enum ScalarStyle {
     Block,
     /// [120] single-quoted or [109] double-quoted.
     Quoted,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlockStyle {
+    /// [170] `|`
+    Literal,
+    /// [174] `>`
+    Folded,
 }
 
 #[derive(Clone, Copy)]
@@ -1959,7 +1787,7 @@ impl ParseResultError {
     pub(crate) fn add_to_log(
         &self,
         source: &bun_ast::Source,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
     ) -> Result<(), YamlParseError> {
         match self {
             ParseResultError::Oom => return Err(YamlParseError::OutOfMemory),
@@ -2337,7 +2165,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
             self.try_skip_s_white()?;
 
             self.tag_handles
-                .put(Enc::key_bytes(handle.slice(self.input)), ())?;
+                .put(Enc::key_bytes(handle.slice(self.input)), ());
 
             self.parse_directive_tag_prefix()?;
             self.try_skip_to_new_line()?;
@@ -2527,7 +2355,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     | TokenData::MappingEnd
                     | TokenData::SequenceEnd
             ) {
-                return self.props_to_e_node(&scanned_tag, scanned_anchor, start.loc());
+                return Ok(self.props_to_e_node(&scanned_tag, scanned_anchor, start.loc()));
             }
         }
 
@@ -2659,7 +2487,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                             key: Some(key),
                             value: Some(value),
                             ..Default::default()
-                        })?;
+                        });
 
                         this.scan(ScanOptions::default())?;
                         continue;
@@ -2670,7 +2498,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                             key: Some(key),
                             value: Some(value),
                             ..Default::default()
-                        })?;
+                        });
                         continue;
                     }
                     TokenData::MappingValue => {}
@@ -2690,7 +2518,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         key: Some(key),
                         value: Some(value),
                         ..Default::default()
-                    })?;
+                    });
                 } else {
                     // [147] the value is ns-flow-node; threading the value's
                     // own indent as current_mapping_indent makes the Scalar
@@ -2955,7 +2783,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                             key: Some(key),
                             value: Some(value),
                             ..Default::default()
-                        })?;
+                        });
                         continue;
                     }
                     return Err(Self::unexpected_token());
@@ -2970,7 +2798,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                                 key: Some(key),
                                 value: Some(value),
                                 ..Default::default()
-                            })?;
+                            });
                             continue;
                         }
                         return Err(if this.tab_after_indent {
@@ -2994,7 +2822,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                             key: Some(key),
                             value: Some(value),
                             ..Default::default()
-                        })?;
+                        });
                         continue;
                     }
                     return Err(Self::unexpected_token());
@@ -3069,12 +2897,11 @@ impl MappingProps {
         }
     }
 
-    pub(crate) fn append(&mut self, mut prop: G::Property) -> Result<(), AllocError> {
+    pub(crate) fn append(&mut self, mut prop: G::Property) {
         if let Some(key) = &prop.key {
             prop.flags |= E::own_key_property_flags(key);
         }
         self.list.push(prop);
-        Ok(())
     }
 
     pub(crate) fn merge(
@@ -3088,10 +2915,7 @@ impl MappingProps {
             let idx = self.merge_indexed;
             let key = self.list[idx].key.as_ref().unwrap();
             let hash = yaml_merge_key_expr_hash(key);
-            self.merge_index
-                .get_or_put(hash)?
-                .value_ptr
-                .push(idx as u32);
+            self.merge_index.entry(hash).or_default().push(idx as u32);
             self.merge_indexed += 1;
         }
 
@@ -3109,8 +2933,8 @@ impl MappingProps {
             *budget = budget.checked_sub(1).ok_or(AllocError)?;
             self.list.push(*merge_prop);
             self.merge_index
-                .get_or_put(merge_hash)?
-                .value_ptr
+                .entry(merge_hash)
+                .or_default()
                 .push((self.list.len() - 1) as u32);
             self.merge_indexed = self.list.len();
         }
@@ -3160,11 +2984,12 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
             }
         }
 
-        Ok(props.append(G::Property {
+        props.append(G::Property {
             key: Some(key),
             value: Some(value),
             ..Default::default()
-        })?)
+        });
+        Ok(())
     }
 
     fn reject_open_merge_source(&mut self, node: &Expr) -> Result<(), ParseError> {
@@ -3282,7 +3107,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
 
     // By value so binding consumes the `#[must_use]` anchor token.
     #[allow(clippy::needless_pass_by_value)]
-    fn bind_anchor(&mut self, anchor: PendingAnchor, node: Expr) -> Result<(), AllocError> {
+    fn bind_anchor(&mut self, anchor: PendingAnchor, node: Expr) {
         let stack = self.close_anchor(&anchor);
         self.anchors
             .put(Enc::key_bytes(anchor.name.slice(self.input)), (node, stack))
@@ -3318,7 +3143,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
         debug_assert!(closed.is_some_and(|c| collection_id(&c.node) == collection_id(&node)));
 
         *slot = result?;
-        self.bind_anchor(anchor, node)?;
+        self.bind_anchor(anchor, node);
         Ok(node)
     }
 
@@ -3664,7 +3489,11 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         // re-detect it since pos is already past the tab.
                         self.scan(ScanOptions::default())?;
                     }
-                    return self.props_to_e_node(&value_tag, value_anchor, indicator_start.loc());
+                    return Ok(self.props_to_e_node(
+                        &value_tag,
+                        value_anchor,
+                        indicator_start.loc(),
+                    ));
                 }
             }
 
@@ -3701,7 +3530,11 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         }
                     ) && matches!(self.context, Context::FlowIn | Context::FlowKey) =>
                 {
-                    return self.props_to_e_node(&value_tag, value_anchor, indicator_start.loc());
+                    return Ok(self.props_to_e_node(
+                        &value_tag,
+                        value_anchor,
+                        indicator_start.loc(),
+                    ));
                 }
                 _ => {
                     return self.parse_node(ParseNodeOptions {
@@ -3737,7 +3570,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
         tag: &Option<Token<Enc>>,
         anchor: Option<PendingAnchor>,
         loc: Loc,
-    ) -> Result<Expr, ParseError> {
+    ) -> Expr {
         let resolved_tag = match tag {
             Some(Token {
                 data: TokenData::Tag(t),
@@ -3747,9 +3580,9 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
         };
         let e_node = resolved_tag.resolve_null(loc);
         if let Some(anchor) = anchor {
-            self.bind_anchor(anchor, e_node)?;
+            self.bind_anchor(anchor, e_node);
         }
-        Ok(e_node)
+        e_node
     }
 
     /// Charges the budget for every node reachable from `root`, once per path
@@ -3785,7 +3618,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                 if on_path.contains(&id) {
                     continue;
                 }
-                on_path.put(id, ())?;
+                on_path.put(id, ());
                 stack.push(Visit::Exit(id));
             }
             match &node.data {
@@ -4163,7 +3996,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
 
                     let anchors = node_props.take_implicit_key_anchors(colon_line)?;
                     if let Some(key_anchor) = anchors.key_anchor {
-                        self.bind_anchor(key_anchor, first_key)?;
+                        self.bind_anchor(key_anchor, first_key);
                     }
 
                     let mapping = self.parse_block_mapping(
@@ -4266,7 +4099,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
 
                         let anchors = node_props.take_implicit_key_anchors(scalar_line)?;
                         if let Some(key_anchor) = anchors.key_anchor {
-                            self.bind_anchor(key_anchor, implicit_key)?;
+                            self.bind_anchor(key_anchor, implicit_key);
                         }
 
                         let mapping = self.parse_block_mapping(
@@ -4315,7 +4148,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
         };
 
         if let Some(anchor) = has_anchor {
-            self.bind_anchor(anchor, resolved)?;
+            self.bind_anchor(anchor, resolved);
         }
 
         Ok(resolved)
@@ -4327,6 +4160,23 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
             return self.input[pos.cast()];
         }
         Enc::NUL
+    }
+
+    /// Skips the units before the first NUL, line break or `is_special` unit, leaving out the
+    /// whitespace they end with: what follows it decides whether it is content.
+    #[inline]
+    fn skip_scalar_text(&mut self, is_special: impl Fn(u32) -> bool) {
+        let off = self.pos.cast();
+        let mut len = 0;
+        for (i, &unit) in self.input[off..].iter().enumerate() {
+            match Enc::wide(unit) {
+                0 | 0x0A | 0x0D => break,
+                0x20 | 0x09 => {}
+                c if is_special(c) => break,
+                _ => len = i + 1,
+            }
+        }
+        self.inc(len);
     }
 
     fn fold_lines(&mut self) -> usize {
@@ -4428,14 +4278,14 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     }
 
                     if !ctx.resolved && ctx.str_builder.len() == 0 {
-                        ctx.append_source(self, Enc::ch(b'-'), self.pos)?;
+                        ctx.append_source(self, Enc::ch(b'-'), self.pos);
                         self.inc(1);
-                        ctx.try_resolve_number(self, FirstChar::Negative)?;
+                        ctx.try_resolve_number(self, FirstChar::Negative);
                         __c = Enc::wide(self.next());
                         continue;
                     }
 
-                    ctx.append_source(self, Enc::ch(b'-'), self.pos)?;
+                    ctx.append_source(self, Enc::ch(b'-'), self.pos);
                     self.inc(1);
                     __c = Enc::wide(self.next());
                     continue;
@@ -4453,21 +4303,21 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     if !ctx.resolved && ctx.str_builder.len() == 0 {
                         match Enc::wide(self.peek(1)) {
                             0x6E | 0x4E | 0x69 | 0x49 /* 'n' 'N' 'i' 'I' */ => {
-                                ctx.append_source(self, Enc::ch(b'.'), self.pos)?;
+                                ctx.append_source(self, Enc::ch(b'.'), self.pos);
                                 self.inc(1);
-                                ctx.try_resolve_number(self, FirstChar::Dot)?;
+                                ctx.try_resolve_number(self, FirstChar::Dot);
                                 __c = Enc::wide(self.next());
                                 continue;
                             }
                             _ => {
-                                ctx.try_resolve_number(self, FirstChar::Other)?;
+                                ctx.try_resolve_number(self, FirstChar::Other);
                                 __c = Enc::wide(self.next());
                                 continue;
                             }
                         }
                     }
 
-                    ctx.append_source(self, Enc::ch(b'.'), self.pos)?;
+                    ctx.append_source(self, Enc::ch(b'.'), self.pos);
                     self.inc(1);
                     __c = Enc::wide(self.next());
                     continue;
@@ -4493,7 +4343,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         }
                     }
 
-                    ctx.append_source(self, Enc::ch(b':'), self.pos)?;
+                    ctx.append_source(self, Enc::ch(b':'), self.pos);
                     self.inc(1);
                     __c = Enc::wide(self.next());
                     continue;
@@ -4509,7 +4359,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         return Ok(ctx.done(self));
                     }
 
-                    ctx.append_source(self, Enc::ch(b'#'), self.pos)?;
+                    ctx.append_source(self, Enc::ch(b'#'), self.pos);
                     self.inc(1);
                     __c = Enc::wide(self.next());
                     continue;
@@ -4524,7 +4374,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     }
 
                     let c = self.next();
-                    ctx.append_source(self, c, self.pos)?;
+                    ctx.append_source(self, c, self.pos);
                     self.inc(1);
                     __c = Enc::wide(self.next());
                     continue;
@@ -4532,7 +4382,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
 
                 0x20 | 0x09 /* ' ' '\t' */ => {
                     let c = self.next();
-                    ctx.append_source_whitespace(c, self.pos)?;
+                    ctx.append_source_whitespace(c, self.pos);
                     self.inc(1);
                     __c = Enc::wide(self.next());
                     continue;
@@ -4568,10 +4418,10 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     ctx.str_builder.clear_whitespace();
 
                     if lines == 0 && !self.is_eof() {
-                        ctx.append_whitespace(Enc::ch(b' '))?;
+                        ctx.append_whitespace(Enc::ch(b' '));
                     }
 
-                    ctx.append_whitespace_n_times(Enc::ch(b'\n'), lines)?;
+                    ctx.append_whitespace_n_times(Enc::ch(b'\n'), lines);
 
                     __c = Enc::wide(self.next());
                     continue;
@@ -4582,7 +4432,19 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     if ctx.resolved || ctx.str_builder.len() != 0 {
                         let start = self.pos;
                         self.inc(1);
-                        ctx.append_source(self, c, start)?;
+                        ctx.append_source(self, c, start);
+                        let off = self.pos;
+                        match self.context {
+                            Context::BlockIn | Context::BlockOut => {
+                                self.skip_scalar_text(|c| matches!(c, 0x3A | 0x23 /* : # */));
+                            }
+                            Context::FlowIn | Context::FlowKey => {
+                                self.skip_scalar_text(|c| {
+                                    matches!(c, 0x3A | 0x23 | 0x2C | 0x5B | 0x5D | 0x7B | 0x7D /* : # , [ ] { } */)
+                                });
+                            }
+                        }
+                        ctx.str_builder.extend_source(off, self.pos);
                         __c = Enc::wide(self.next());
                         continue;
                     }
@@ -4595,12 +4457,12 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                             let n_start = self.pos;
                             self.inc(1);
                             if self.remain_starts_with(Enc::literal(b"ull")) {
-                                ctx.resolve(NodeScalar::Null, n_start, Enc::literal(b"null"))?;
+                                ctx.resolve(NodeScalar::Null, n_start, Enc::literal(b"null"));
                                 self.inc(3);
                                 __c = Enc::wide(self.next());
                                 continue;
                             }
-                            ctx.append_source(self, c, n_start)?;
+                            ctx.append_source(self, c, n_start);
                             __c = Enc::wide(self.next());
                             continue;
                         }
@@ -4608,25 +4470,25 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                             let n_start = self.pos;
                             self.inc(1);
                             if self.remain_starts_with(Enc::literal(b"ull")) {
-                                ctx.resolve(NodeScalar::Null, n_start, Enc::literal(b"Null"))?;
+                                ctx.resolve(NodeScalar::Null, n_start, Enc::literal(b"Null"));
                                 self.inc(3);
                                 __c = Enc::wide(self.next());
                                 continue;
                             }
                             if self.remain_starts_with(Enc::literal(b"ULL")) {
-                                ctx.resolve(NodeScalar::Null, n_start, Enc::literal(b"NULL"))?;
+                                ctx.resolve(NodeScalar::Null, n_start, Enc::literal(b"NULL"));
                                 self.inc(3);
                                 __c = Enc::wide(self.next());
                                 continue;
                             }
-                            ctx.append_source(self, c, n_start)?;
+                            ctx.append_source(self, c, n_start);
                             __c = Enc::wide(self.next());
                             continue;
                         }
                         0x7E /* '~' */ => {
                             let start = self.pos;
                             self.inc(1);
-                            ctx.resolve(NodeScalar::Null, start, Enc::literal(b"~"))?;
+                            ctx.resolve(NodeScalar::Null, start, Enc::literal(b"~"));
                             __c = Enc::wide(self.next());
                             continue;
                         }
@@ -4634,12 +4496,12 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                             let t_start = self.pos;
                             self.inc(1);
                             if self.remain_starts_with(Enc::literal(b"rue")) {
-                                ctx.resolve(NodeScalar::Boolean(true), t_start, Enc::literal(b"true"))?;
+                                ctx.resolve(NodeScalar::Boolean(true), t_start, Enc::literal(b"true"));
                                 self.inc(3);
                                 __c = Enc::wide(self.next());
                                 continue;
                             }
-                            ctx.append_source(self, c, t_start)?;
+                            ctx.append_source(self, c, t_start);
                             __c = Enc::wide(self.next());
                             continue;
                         }
@@ -4647,18 +4509,18 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                             let t_start = self.pos;
                             self.inc(1);
                             if self.remain_starts_with(Enc::literal(b"rue")) {
-                                ctx.resolve(NodeScalar::Boolean(true), t_start, Enc::literal(b"True"))?;
+                                ctx.resolve(NodeScalar::Boolean(true), t_start, Enc::literal(b"True"));
                                 self.inc(3);
                                 __c = Enc::wide(self.next());
                                 continue;
                             }
                             if self.remain_starts_with(Enc::literal(b"RUE")) {
-                                ctx.resolve(NodeScalar::Boolean(true), t_start, Enc::literal(b"TRUE"))?;
+                                ctx.resolve(NodeScalar::Boolean(true), t_start, Enc::literal(b"TRUE"));
                                 self.inc(3);
                                 __c = Enc::wide(self.next());
                                 continue;
                             }
-                            ctx.append_source(self, c, t_start)?;
+                            ctx.append_source(self, c, t_start);
                             __c = Enc::wide(self.next());
                             continue;
                         }
@@ -4666,12 +4528,12 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                             let f_start = self.pos;
                             self.inc(1);
                             if self.remain_starts_with(Enc::literal(b"alse")) {
-                                ctx.resolve(NodeScalar::Boolean(false), f_start, Enc::literal(b"false"))?;
+                                ctx.resolve(NodeScalar::Boolean(false), f_start, Enc::literal(b"false"));
                                 self.inc(4);
                                 __c = Enc::wide(self.next());
                                 continue;
                             }
-                            ctx.append_source(self, c, f_start)?;
+                            ctx.append_source(self, c, f_start);
                             __c = Enc::wide(self.next());
                             continue;
                         }
@@ -4679,40 +4541,40 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                             let f_start = self.pos;
                             self.inc(1);
                             if self.remain_starts_with(Enc::literal(b"alse")) {
-                                ctx.resolve(NodeScalar::Boolean(false), f_start, Enc::literal(b"False"))?;
+                                ctx.resolve(NodeScalar::Boolean(false), f_start, Enc::literal(b"False"));
                                 self.inc(4);
                                 __c = Enc::wide(self.next());
                                 continue;
                             }
                             if self.remain_starts_with(Enc::literal(b"ALSE")) {
-                                ctx.resolve(NodeScalar::Boolean(false), f_start, Enc::literal(b"FALSE"))?;
+                                ctx.resolve(NodeScalar::Boolean(false), f_start, Enc::literal(b"FALSE"));
                                 self.inc(4);
                                 __c = Enc::wide(self.next());
                                 continue;
                             }
-                            ctx.append_source(self, c, f_start)?;
+                            ctx.append_source(self, c, f_start);
                             __c = Enc::wide(self.next());
                             continue;
                         }
 
                         0x2D /* '-' */ => {
-                            ctx.append_source(self, Enc::ch(b'-'), self.pos)?;
+                            ctx.append_source(self, Enc::ch(b'-'), self.pos);
                             self.inc(1);
-                            ctx.try_resolve_number(self, FirstChar::Negative)?;
+                            ctx.try_resolve_number(self, FirstChar::Negative);
                             __c = Enc::wide(self.next());
                             continue;
                         }
 
                         0x2B /* '+' */ => {
-                            ctx.append_source(self, Enc::ch(b'+'), self.pos)?;
+                            ctx.append_source(self, Enc::ch(b'+'), self.pos);
                             self.inc(1);
-                            ctx.try_resolve_number(self, FirstChar::Positive)?;
+                            ctx.try_resolve_number(self, FirstChar::Positive);
                             __c = Enc::wide(self.next());
                             continue;
                         }
 
                         0x30..=0x39 /* '0'..'9' */ => {
-                            ctx.try_resolve_number(self, FirstChar::Other)?;
+                            ctx.try_resolve_number(self, FirstChar::Other);
                             __c = Enc::wide(self.next());
                             continue;
                         }
@@ -4720,14 +4582,14 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         0x2E /* '.' */ => {
                             match Enc::wide(self.peek(1)) {
                                 0x6E | 0x4E | 0x69 | 0x49 /* 'n' 'N' 'i' 'I' */ => {
-                                    ctx.append_source(self, Enc::ch(b'.'), self.pos)?;
+                                    ctx.append_source(self, Enc::ch(b'.'), self.pos);
                                     self.inc(1);
-                                    ctx.try_resolve_number(self, FirstChar::Dot)?;
+                                    ctx.try_resolve_number(self, FirstChar::Dot);
                                     __c = Enc::wide(self.next());
                                     continue;
                                 }
                                 _ => {
-                                    ctx.try_resolve_number(self, FirstChar::Other)?;
+                                    ctx.try_resolve_number(self, FirstChar::Other);
                                     __c = Enc::wide(self.next());
                                     continue;
                                 }
@@ -4737,7 +4599,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         _ => {
                             let start = self.pos;
                             self.inc(1);
-                            ctx.append_source(self, c, start)?;
+                            ctx.append_source(self, c, start);
                             __c = Enc::wide(self.next());
                             continue;
                         }
@@ -4770,7 +4632,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     if indent_indicator.is_some() {
                         return Err(ParseError::UnexpectedCharacter);
                     }
-                    indent_indicator = Some(IndentIndicator::from_raw(u8::try_from(__c - 0x30).expect("int cast")));
+                    indent_indicator = Some(IndentIndicator::from_raw(__c - 0x30));
                     self.inc(1);
                     __c = Enc::wide(self.next());
                     continue;
@@ -4855,7 +4717,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
         &mut self,
         indent_indicator: IndentIndicator,
         chomp: Chomp,
-        folded: bool,
+        style: BlockStyle,
         start: Pos,
         line: Line,
     ) -> Result<Token<Enc>, ParseError> {
@@ -4867,7 +4729,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
             content_indent: Indent,
             max_leading_indent: Indent,
             line: Line,
-            folded: bool,
+            style: BlockStyle,
             explicit_indent: bool,
             /// Folded: was the previous content line more-indented (started with
             /// space/tab beyond content_indent)? Breaks adjacent to such lines
@@ -4878,7 +4740,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
         }
 
         impl<Enc: Encoding> LiteralScalarCtx<Enc> {
-            fn done(mut self) -> Result<Token<Enc>, AllocError> {
+            fn done(mut self) -> Token<Enc> {
                 // [165] b-chomped-last(CLIP|KEEP) ::= b-as-line-feed | <end-of-input>
                 // When the last content line ends at EOF without a break, treat
                 // the EOF as an implicit final break so Clip and Keep agree.
@@ -4903,7 +4765,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     }
                 }
 
-                Ok(Token::scalar(ScalarInit {
+                Token::scalar(ScalarInit {
                     start: self.start,
                     indent: self.content_indent,
                     line: self.line,
@@ -4911,7 +4773,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         data: NodeScalar::String(YamlString::List(self.text)),
                         style: ScalarStyle::Block,
                     },
-                }))
+                })
             }
 
             fn append(&mut self, c: Enc::Unit) -> Result<(), ParseError> {
@@ -4937,7 +4799,10 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                 // First content of a new line after one or more line breaks:
                 // flush them, then remember whether *this* line is more-indented
                 // for the next fold decision.
-                if self.folded && !self.prev_more_indented && !self.cur_more_indented {
+                if self.style == BlockStyle::Folded
+                    && !self.prev_more_indented
+                    && !self.cur_more_indented
+                {
                     if self.leading_newlines == 1 {
                         self.text.push(Enc::ch(b' '));
                     } else {
@@ -4970,7 +4835,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
         let mut ctx = LiteralScalarCtx::<Enc> {
             chomp,
             text: Vec::new(),
-            folded,
+            style,
             start,
             line,
             leading_newlines: 0,
@@ -5000,7 +4865,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     if explicit_indent.is_none() {
                         ctx.content_indent = self.line_indent;
                     }
-                    return Ok(ctx.done()?);
+                    return Ok(ctx.done());
                 }
                 0x0D => {
                     if Enc::wide(self.peek(1)) == 0x0A {
@@ -5085,7 +4950,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     if !self.is_eof() {
                         return Err(ParseError::UnexpectedCharacter);
                     }
-                    return Ok(ctx.done()?);
+                    return Ok(ctx.done());
                 }
                 0x0D => {
                     if Enc::wide(self.peek(1)) == 0x0A {
@@ -5159,10 +5024,10 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         && self.remain_starts_with(Enc::literal(b"---"))
                         && self.is_any_or_eof_at(Enc::literal(b" \t\n\r"), 3)
                     {
-                        return Ok(ctx.done()?);
+                        return Ok(ctx.done());
                     }
                     if self.line_indent.is_less_than(min_indent) {
-                        return Ok(ctx.done()?);
+                        return Ok(ctx.done());
                     }
                     ctx.append(Enc::ch(b'-'))?;
                     self.inc(1);
@@ -5175,10 +5040,10 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         && self.remain_starts_with(Enc::literal(b"..."))
                         && self.is_any_or_eof_at(Enc::literal(b" \t\n\r"), 3)
                     {
-                        return Ok(ctx.done()?);
+                        return Ok(ctx.done());
                     }
                     if self.line_indent.is_less_than(min_indent) {
-                        return Ok(ctx.done()?);
+                        return Ok(ctx.done());
                     }
                     ctx.append(Enc::ch(b'.'))?;
                     self.inc(1);
@@ -5187,12 +5052,19 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                 }
                 c => {
                     if self.line_indent.is_less_than(min_indent) {
-                        return Ok(ctx.done()?);
+                        return Ok(ctx.done());
                     }
                     let unit = self.next();
                     let _ = c;
                     ctx.append(unit)?;
                     self.inc(1);
+                    let rest = &self.input[self.pos.cast()..];
+                    let len = rest
+                        .iter()
+                        .position(|&unit| matches!(Enc::wide(unit), 0 | 0x0A | 0x0D))
+                        .unwrap_or(rest.len());
+                    ctx.text.extend_from_slice(&rest[..len]);
+                    self.inc(len);
                     __c = Enc::wide(self.next());
                     continue;
                 }
@@ -5206,8 +5078,13 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
 
         let (indent_indicator, chomp) = self.scan_block_header()?;
 
-        let result =
-            self.scan_auto_indented_literal_scalar(indent_indicator, chomp, false, start, line);
+        let result = self.scan_auto_indented_literal_scalar(
+            indent_indicator,
+            chomp,
+            BlockStyle::Literal,
+            start,
+            line,
+        );
         self.whitespace_buf.clear();
         result
     }
@@ -5218,7 +5095,13 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
 
         let (indent_indicator, chomp) = self.scan_block_header()?;
 
-        self.scan_auto_indented_literal_scalar(indent_indicator, chomp, true, start, line)
+        self.scan_auto_indented_literal_scalar(
+            indent_indicator,
+            chomp,
+            BlockStyle::Folded,
+            start,
+            line,
+        )
     }
 
     fn scan_single_quoted_scalar(&mut self) -> Result<Token<Enc>, ParseError> {
@@ -5298,6 +5181,11 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                 _ => {
                     text.push(self.next());
                     self.inc(1);
+                    let off = self.pos;
+                    self.skip_scalar_text(|c| c == 0x27 /* ' */);
+                    if self.pos != off {
+                        text.extend_from_slice(self.slice(off, self.pos));
+                    }
                 }
             }
         }
@@ -5406,26 +5294,10 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         0x2F /* '/' */ => text.push(Enc::ch(b'/')),
                         0x5C /* '\\' */ => text.push(Enc::ch(b'\\')),
 
-                        0x4E /* 'N' */ => match Enc::KIND {
-                            EncodingKind::Utf8 => text.extend_from_slice(&Enc::literal(&[0xC2, 0x85])),
-                            EncodingKind::Utf16 => text.push(Enc::unit_from_u16(0x0085)),
-                            EncodingKind::Latin1 => return Err(ParseError::UnexpectedCharacter),
-                        },
-                        0x5F /* '_' */ => match Enc::KIND {
-                            EncodingKind::Utf8 => text.extend_from_slice(&Enc::literal(&[0xC2, 0xA0])),
-                            EncodingKind::Utf16 => text.push(Enc::unit_from_u16(0x00A0)),
-                            EncodingKind::Latin1 => return Err(ParseError::UnexpectedCharacter),
-                        },
-                        0x4C /* 'L' */ => match Enc::KIND {
-                            EncodingKind::Utf8 => text.extend_from_slice(&Enc::literal(&[0xE2, 0x80, 0xA8])),
-                            EncodingKind::Utf16 => text.push(Enc::unit_from_u16(0x2028)),
-                            EncodingKind::Latin1 => return Err(ParseError::UnexpectedCharacter),
-                        },
-                        0x50 /* 'P' */ => match Enc::KIND {
-                            EncodingKind::Utf8 => text.extend_from_slice(&Enc::literal(&[0xE2, 0x80, 0xA9])),
-                            EncodingKind::Utf16 => text.push(Enc::unit_from_u16(0x2029)),
-                            EncodingKind::Latin1 => return Err(ParseError::UnexpectedCharacter),
-                        },
+                        0x4E /* 'N' */ => text.extend_from_slice(&Enc::literal(&[0xC2, 0x85])),
+                        0x5F /* '_' */ => text.extend_from_slice(&Enc::literal(&[0xC2, 0xA0])),
+                        0x4C /* 'L' */ => text.extend_from_slice(&Enc::literal(&[0xE2, 0x80, 0xA8])),
+                        0x50 /* 'P' */ => text.extend_from_slice(&Enc::literal(&[0xE2, 0x80, 0xA9])),
 
                         0x78 /* 'x' */ => self.decode_hex_code_point(Escape::X, &mut text)?,
                         0x75 /* 'u' */ => self.decode_hex_code_point(Escape::LowerU, &mut text)?,
@@ -5438,6 +5310,11 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                 _ => {
                     text.push(self.next());
                     self.inc(1);
+                    let off = self.pos;
+                    self.skip_scalar_text(|c| matches!(c, 0x22 | 0x5C /* " \ */));
+                    if self.pos != off {
+                        text.extend_from_slice(self.slice(off, self.pos));
+                    }
                 }
             }
         }
@@ -5488,30 +5365,11 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
             cp = bun_core::strings::u16_get_supplementary(cp as u16, low as u16);
         }
 
-        match Enc::KIND {
-            EncodingKind::Utf8 => {
-                let ch = char::from_u32(cp).ok_or(ParseError::UnexpectedCharacter)?;
-                let mut buf = [0u8; 4];
-                let s = ch.encode_utf8(&mut buf);
-                for b in s.bytes() {
-                    text.push(Enc::ch(b));
-                }
-            }
-            EncodingKind::Utf16 => {
-                if cp < 0x10000 {
-                    text.push(Enc::unit_from_u16(cp as u16));
-                } else {
-                    let [hi, lo] = bun_core::strings::encode_surrogate_pair(cp);
-                    text.push(Enc::unit_from_u16(hi));
-                    text.push(Enc::unit_from_u16(lo));
-                }
-            }
-            EncodingKind::Latin1 => {
-                if cp > 0xFF {
-                    return Err(ParseError::UnexpectedCharacter);
-                }
-                text.push(Enc::ch(u8::try_from(cp).expect("int cast")));
-            }
+        let ch = char::from_u32(cp).ok_or(ParseError::UnexpectedCharacter)?;
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        for b in s.bytes() {
+            text.push(Enc::ch(b));
         }
         Ok(())
     }

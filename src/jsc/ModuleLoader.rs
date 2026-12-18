@@ -1,9 +1,9 @@
 //! The `ModuleLoader` struct, `FetchFlags`, and the builtin-module lookup
-//! helpers. `transpile_source_code` / `fetch_builtin_module` and the
+//! helpers. `fetch_without_on_load_plugins` / `fetch_builtin_module` and the
 //! `Bun__transpile*` / `Bun__resolve*` C++ entry points live in
 //! `bun_runtime::jsc_hooks` (they reach into `node::fs`, the transpiler, and
 //! the standalone graph); this crate calls the first two through link-time
-//! `extern "Rust"` decls.
+//! `declare_linked!` decls.
 
 use bun_alloc::Arena as ArenaAllocator;
 use bun_options_types::LoaderExt as _;
@@ -26,7 +26,6 @@ pub struct ModuleLoader {
     pub eval_source: core::cell::OnceCell<Box<bun_ast::Source<'static>>>,
     /// User's `-e` bytes under `--interactive` (see `Eval::interactive_script`).
     pub interactive_eval_script: core::cell::Cell<Option<&'static [u8]>>,
-    pub macro_load_states: bun_js_parser::Macro::MacroLoadStates,
 }
 
 static IS_ALLOWED_TO_USE_INTERNAL_TESTING_APIS: core::sync::atomic::AtomicBool =
@@ -97,33 +96,20 @@ impl FetchFlags {
     }
 }
 
-pub struct TranspileArgs<'a> {
-    pub specifier: &'a [u8],
-    pub referrer: &'a [u8],
-    pub input_specifier: &'a bun_core::String,
-    pub log: *mut bun_ast::Log,
-    pub virtual_source: Option<&'a bun_ast::Source<'a>>,
-    pub global_object: &'a JSGlobalObject,
-    pub flags: FetchFlags,
-    pub extra: &'a TranspileExtra<'a>,
-}
-
-pub struct TranspileExtra<'a> {
-    pub path: bun_resolver::fs::Path<'a>,
-    /// `Cell`s so the `.wasm` re-entry can change them and recurse.
-    pub loader: core::cell::Cell<bun_ast::Loader>,
-    pub module_type: core::cell::Cell<bun_bundler::options::ModuleType>,
-}
-
-unsafe extern "Rust" {
+bun_core::declare_linked! {
     /// Defined in `bun_runtime::jsc_hooks`.
-    pub(crate) fn __bun_transpile_source_code(
+    pub(crate) fn fetch_without_on_load_plugins(
         jsc_vm: &VirtualMachine,
-        args: &TranspileArgs<'_>,
-    ) -> Result<ResolvedSource, crate::CrateError>;
+        global_object: &JSGlobalObject,
+        specifier: &bun_core::String,
+        referrer: &bun_core::String,
+        loader: Option<bun_ast::Loader>,
+        log: &bun_ast::Log,
+        flags: FetchFlags,
+    ) -> crate::CrateResult<ResolvedSource>;
     /// Defined in `bun_runtime::jsc_hooks`. `None` when the specifier is not a
     /// builtin / standalone-graph module.
-    pub(crate) safe fn __bun_fetch_builtin_module(
+    fn __bun_fetch_builtin_module(
         jsc_vm: &VirtualMachine,
         global: &JSGlobalObject,
         specifier: &bun_core::String,
@@ -252,28 +238,22 @@ pub fn bun_aliases_get(name: &[u8]) -> Option<bun_resolve_builtins::Alias> {
 /// Node's `--expose-internals`.
 pub fn exposed_internal_tag(spec: &[u8]) -> Option<(Vec<u8>, crate::ResolvedSourceTag)> {
     let rest = spec.strip_prefix(b"internal/")?;
-    if !bun_resolve_builtins::expose_internals_enabled() {
+    if !bun_resolve_builtins::expose_internals_enabled()
+        || bun_removable_features::is_removed(bun_removable_features::Feature::InternalForTesting)
+    {
         return None;
     }
     let mut name = Vec::with_capacity(b"internal:".len() + rest.len());
     name.extend_from_slice(b"internal:");
     name.extend_from_slice(rest);
     let tag = crate::ResolvedSourceTag::try_from_name(&name)?;
-    let internal_for_testing = bun_removable_features::Feature::InternalForTesting;
-    if tag.feature() == Some(internal_for_testing)
-        && bun_removable_features::is_removed(internal_for_testing)
-    {
-        return None;
-    }
     Some((name, tag))
 }
 
-/// C++ entry point: whether `data[..len]` names a builtin module.
+/// C++ entry point: whether `str` names a builtin module.
 /// `bun test`'s stand-ins for packages ("vitest", "@jest/globals", "bun:test/vitest") don't count.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn ModuleLoader__isBuiltin(data: *const u8, len: usize) -> bool {
-    // SAFETY: C++ guarantees `data[..len]` is a valid UTF-8 specifier slice.
-    let str = unsafe { bun_core::ffi::slice(data, len) };
+// HOST_EXPORT(ModuleLoader__isBuiltin, c)
+pub fn is_builtin(str: &[u8]) -> bool {
     (str != b"bun:test/vitest"
         && HardcodedModule::Alias::has(str, bun_ast::Target::Bun, Default::default()))
         || exposed_internal_tag(str).is_some()
@@ -281,10 +261,8 @@ unsafe extern "C" fn ModuleLoader__isBuiltin(data: *const u8, len: usize) -> boo
 
 /// Module loader resolve hook: index into the codegen'd `Bun::builtinModuleKeys` of the canonical key a builtin alias
 /// (`"path"`, `"node:path"`, `"bun:sqlite"`) resolves to, or -1.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn ModuleLoader__builtinAliasIndex(data: *const u8, len: usize) -> i32 {
-    // SAFETY: C++ guarantees `data[..len]` is a live 8-bit specifier slice.
-    let str = unsafe { bun_core::ffi::slice(data, len) };
+// HOST_EXPORT(ModuleLoader__builtinAliasIndex, c)
+pub fn builtin_alias_index(str: &[u8]) -> i32 {
     bun_aliases_get(str)
         .and_then(|alias| crate::builtin_module_key_index::get(alias.path.as_bytes()))
         .map_or(-1, i32::from)
@@ -301,38 +279,100 @@ extern "C" fn Bun__getDefaultLoader(
     use bun_ast::Loader;
     use bun_options_types::schema::api;
     let filename = str.to_utf8();
-    let loader =
-        match type_attribute.and_then(|attribute| Loader::from_string(&attribute.to_utf8())) {
-            Some(
-                Loader::File
-                | Loader::Wasm
-                | Loader::Napi
-                | Loader::Base64
-                | Loader::Dataurl
-                | Loader::Bunsh
-                | Loader::Sqlite
-                | Loader::SqliteEmbedded
-                | Loader::Html,
-            ) => return api::Loader::_none,
-            Some(loader) => loader,
-            None => {
-                match global
-                    .bun_vm()
-                    .transpiler
-                    .get()
-                    .options
-                    .loader(bun_resolver::fs::PathName::init(filename.slice()).ext)
-                {
-                    Loader::File | Loader::Bunsh => Loader::Js,
-                    loader => loader,
-                }
+    let loader = match type_attribute
+        .and_then(|attribute| Loader::from_type_attribute(&attribute.to_utf8()))
+    {
+        Some(
+            Loader::File
+            | Loader::Wasm
+            | Loader::Napi
+            | Loader::Base64
+            | Loader::Dataurl
+            | Loader::Bunsh
+            | Loader::Sqlite
+            | Loader::SqliteEmbedded
+            | Loader::Html,
+        ) => return api::Loader::_none,
+        Some(loader) => loader,
+        None => {
+            let ext = bun_resolver::fs::PathName::init(filename.slice()).ext;
+            let loaded_as = (global.bun_vm().transpiler)
+                .with_loaders(|loaders| loaders.get(ext).copied())
+                .unwrap_or(Loader::File);
+            let loader = match loaded_as {
+                // As in `loader_for_path`, only the bundler copies a file.
+                Loader::Copy => Loader::from_string(ext).unwrap_or(Loader::File),
+                loader => loader,
+            };
+            match loader {
+                Loader::File | Loader::Bunsh => Loader::Js,
+                loader => loader,
             }
-        };
+        }
+    };
     match loader {
         // `to_api` would turn it into `json`.
         Loader::Jsonc => api::Loader::jsonc,
         loader => loader.to_api(),
     }
+}
+
+/// What `IsolatedModuleCache` compares to tell whether a file has changed. In BunClientData.h too.
+#[repr(C)]
+struct SourceFileState {
+    /// Nanoseconds since 1970.
+    modified_at: i64,
+    changed_at: i64,
+    size: i64,
+    /// False for the key of a module that has no file.
+    is_file: bool,
+    /// False if the file was written so shortly before that another write could leave it with the same times.
+    is_settled: bool,
+}
+
+/// C++ entry point. Returns false if the file can't be read.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__readSourceFileState(
+    key: &bun_core::String,
+    state: &mut SourceFileState,
+) -> bool {
+    const SECOND: i64 = 1_000_000_000;
+    let key = key.to_utf8();
+    let key: &[u8] = &key;
+    *state = SourceFileState {
+        modified_at: 0,
+        changed_at: 0,
+        size: 0,
+        is_file: bun_paths::is_absolute::<u8>(key),
+        is_settled: false,
+    };
+    if !state.is_file {
+        return false;
+    }
+    let stat = |path: &[u8]| bun_sys::stat(&bun_core::ZBox::from_bytes(path)).ok();
+    // `import("./file.ts?1")`
+    let without_query = || stat(&key[..bun_core::strings::index_of_char_usize(key, b'?')?]);
+    let Some(stat) = stat(key).or_else(without_query) else {
+        return false;
+    };
+    let stat = bun_sys::PosixStat::init(&stat);
+    let nanoseconds =
+        |time: bun_core::Timespec| time.sec.saturating_mul(SECOND).saturating_add(time.nsec);
+    state.modified_at = nanoseconds(stat.mtime());
+    state.changed_at = nanoseconds(stat.ctime());
+    state.size = i64::try_from(stat.size).unwrap_or(i64::MAX);
+    // The clock that the times of a file come from ticks every 10 ms on some Linux machines and every 16 ms on Windows. Some file
+    // systems store whole seconds only, and FAT every other one.
+    let has_fractions = state.modified_at % SECOND != 0 && state.changed_at % SECOND != 0;
+    let longest_tick = if has_fractions {
+        SECOND / 50
+    } else {
+        2 * SECOND
+    };
+    let last_change = state.modified_at.max(state.changed_at);
+    state.is_settled =
+        i128::from(last_change.saturating_add(longest_tick)) < bun_core::time::nano_timestamp();
+    true
 }
 
 /// C++ entry point: `IsolatedModuleCache`'s key for plugin-supplied contents and their loader. Never 0.
@@ -391,9 +431,7 @@ pub(crate) fn has_extension_or_namespace(specifier: &[u8]) -> bool {
         // '.' followed by either a letter or a non-ascii character
         // maybe there are non-ascii file extensions?
         // we mostly want to cheaply rule out "../" and ".." and "./"
-        if !ext.is_empty()
-            && (ext[0].is_ascii_lowercase() || ext[0].is_ascii_uppercase() || ext[0] > 127)
-        {
+        if matches!(ext.first(), Some(b'a'..=b'z' | b'A'..=b'Z' | 128..)) {
             return true;
         }
     }

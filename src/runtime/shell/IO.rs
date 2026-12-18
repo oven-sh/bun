@@ -2,14 +2,13 @@
 //!
 //! `IO` is a plain `Clone` value; `IOReader`/`IOWriter` are `Rc`-refcounted.
 
-use bun_collections::VecExt;
-
 use crate::api::bun_spawn::stdio::Stdio;
+use crate::shell::interpreter::EnvId;
 use crate::shell::io_reader::IOReader;
 use crate::shell::io_writer::IOWriter;
 use crate::shell::shell_body::subproc::ShellIO;
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct IO {
     pub(crate) stdin: InKind,
     pub(crate) stdout: OutKind,
@@ -37,80 +36,31 @@ impl IO {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) enum InKind {
     Fd(std::rc::Rc<IOReader>),
-    #[default]
-    Ignore,
 }
 
 /// Write to a file descriptor (via `IOWriter`), tee into a captured buffer,
-/// pipe to a subprocess, or drop.
-#[derive(Clone, Default)]
-pub(crate) enum OutKind {
-    Fd(OutFd),
-    Pipe,
-    #[default]
-    Ignore,
-}
-
-// Clone: bitwise OK for `captured` — it is a non-owning backref into
-// `ShellExecEnv::_buffered_{stdout,stderr}`; the env owns the Vec. `writer`
-// is `Rc` so it ref-counts on clone.
+/// or pipe to a subprocess.
 #[derive(Clone)]
-pub(crate) struct OutFd {
-    pub(crate) writer: std::rc::Rc<IOWriter>,
-    /// If set, also append every chunk to this buffer (the JS-side captured
-    /// stdout/stderr). Points into `ShellExecEnv::_buffered_{stdout,stderr}`.
-    pub(crate) captured: Option<*mut Vec<u8>>,
-}
-
-impl OutFd {
-    /// Mutably borrow the JS-side captured stdout/stderr buffer if configured.
-    ///
-    /// `captured` is a non-owning backref into `ShellExecEnv::_buffered_*`
-    /// (see field doc); the root `ShellExecEnv` outlives every `Cmd`/builtin
-    /// that holds an `OutFd`. Localises the per-callsite raw deref so callers
-    /// can `if let Some(buf) = fd.captured_mut() { buf.extend_from_slice(...) }`.
-    ///
-    /// # Safety
-    /// Caller must ensure no other `&`/`&mut` to the target `Vec<u8>` is live
-    /// (including via the parent `ShellExecEnv`) for the returned borrow's
-    /// lifetime. The `(&self) -> &mut T` shape cannot encode this, hence
-    /// `unsafe fn`.
-    #[inline]
-    #[allow(clippy::mut_from_ref)]
-    pub(crate) unsafe fn captured_mut(&self) -> Option<&mut Vec<u8>> {
-        // SAFETY: caller contract — single-threaded shell, env outlives `self`.
-        self.captured.map(|p| unsafe { &mut *p })
-    }
+pub(crate) enum OutKind {
+    Fd(std::rc::Rc<IOWriter>),
+    /// Appends to a buffer of this env.
+    Pipe(EnvId),
 }
 
 impl InKind {
     fn memory_cost(&self) -> usize {
         match self {
             InKind::Fd(r) => r.memory_cost(),
-            InKind::Ignore => 0,
         }
     }
 
     fn to_subproc_stdio(&self) -> Stdio {
         match self {
             InKind::Fd(r) => Stdio::Fd(r.fd()),
-            InKind::Ignore => Stdio::Ignore,
         }
-    }
-}
-
-impl OutFd {
-    fn memory_cost(&self) -> usize {
-        let mut cost = self.writer.memory_cost();
-        if let Some(captured) = self.captured {
-            // SAFETY: `captured` points into a live `ShellExecEnv` buffer;
-            // the env outlives the IO that borrows it.
-            cost += unsafe { (*captured).memory_cost() };
-        }
-        cost
     }
 }
 
@@ -128,15 +78,14 @@ impl OutKind {
     fn to_subproc_stdio(&self, shellio: &mut Option<std::rc::Rc<IOWriter>>) -> Stdio {
         match self {
             OutKind::Fd(val) => {
-                *shellio = Some(std::rc::Rc::clone(&val.writer));
+                *shellio = Some(std::rc::Rc::clone(val));
                 if val.captured.is_some() {
                     Stdio::Capture
                 } else {
-                    Stdio::Fd(val.writer.fd())
+                    Stdio::Fd(val.fd())
                 }
             }
-            OutKind::Pipe => Stdio::Pipe,
-            OutKind::Ignore => Stdio::Ignore,
+            OutKind::Pipe(_) => Stdio::Pipe,
         }
     }
 }

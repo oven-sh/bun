@@ -7,6 +7,7 @@
 //!
 //! - `AppendVec`: a vector that any thread can append to and read without a lock.
 //! - `LocalVec`: the same for one thread, without atomic read-modify-write operations.
+//! - `TypedArena`: an `AppendVec` without `get`, whose `alloc` returns `&mut T`.
 //! - `Segmented`: an `AppendVec` or a `LocalVec` with fixed-size chunks.
 //! - `Cells`: atomic integers for a growing range of indices, initially all zero.
 //! - `Newest`: the newest of a series of slices of cells, read without a lock.
@@ -16,6 +17,7 @@
 
 use std::alloc::{Allocator, Global, Layout};
 use std::cell::Cell;
+use std::hint::cold_path;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ops::Range;
@@ -34,11 +36,11 @@ const CHUNKS: usize = 33;
 /// Memory for elements 0, 1, 2 and so on. The first chunk has `1 << FIRST` elements, and each later
 /// chunk is twice as long as the previous one. So there are few chunks, and an index's chunk is
 /// found by counting leading zeros (see `locate`).
-struct Chunks<E, const FIRST: u32, A: Allocator + Clone> {
-    /// Null, or the address where the chunk would start if it also held the elements of all earlier
-    /// chunks plus `1 << FIRST` more. Indexed by `Located::chunk`.
+/// `BIASED` saves a subtraction in each lookup, but makes a base point into whatever precedes its chunk.
+struct Chunks<E, const FIRST: u32, A: Allocator + Clone, const BIASED: bool = true> {
+    /// Null, or the chunk's start minus `bias_of(chunk)` elements. Indexed by `Located::chunk`.
     bases: [AtomicPtr<E>; CHUNKS],
-    /// Null, or the chunk's actual start. Nothing reads it. No address in `bases` points into a chunk, so if the process
+    /// Null, or the chunk's actual start. Nothing reads it. No biased base points into its chunk, so if the process
     /// exits without dropping this, a leak checker would find no reference to the chunks and report them as leaked. It's
     /// compiled only for builds that have a leak checker, because it's as large as `bases`, a map has 64 of these, and
     /// each referenced project has a resolver with five maps.
@@ -56,7 +58,7 @@ struct Located {
     offset: usize,
 }
 
-impl<E, const FIRST: u32, A: Allocator + Clone> Chunks<E, FIRST, A> {
+impl<E, const FIRST: u32, A: Allocator + Clone, const BIASED: bool> Chunks<E, FIRST, A, BIASED> {
     fn new_in(alloc: A) -> Self {
         Chunks {
             bases: [const { AtomicPtr::new(null_mut()) }; CHUNKS],
@@ -72,16 +74,27 @@ impl<E, const FIRST: u32, A: Allocator + Clone> Chunks<E, FIRST, A> {
     #[inline]
     fn locate(index: u32) -> Located {
         let n = index.wrapping_add(1 << FIRST);
+        let offset = if BIASED {
+            n
+        } else {
+            n - n.isolate_highest_one()
+        };
         Located {
             chunk: n.leading_zeros() as usize,
-            offset: n as usize,
+            offset: offset as usize,
         }
     }
 
-    /// Returns a chunk's element count, which is also the offset of its first element from its base.
+    /// Returns a chunk's element count.
     #[inline]
     fn len_of(chunk: usize) -> usize {
         1 << (31 - chunk)
+    }
+
+    /// Returns the offset of a chunk's first element from its base.
+    #[inline]
+    fn bias_of(chunk: usize) -> usize {
+        if BIASED { Self::len_of(chunk) } else { 0 }
     }
 
     /// Returns the address of element `index`. The address is meaningless if the chunk isn't allocated.
@@ -109,6 +122,7 @@ impl<E, const FIRST: u32, A: Allocator + Clone> Chunks<E, FIRST, A> {
         let Located { chunk, offset } = Self::locate(index);
         let mut base = self.bases[chunk].load(Ordering::Acquire);
         if base.is_null() {
+            cold_path();
             assert!(is_in_range(), "the index is out of range");
             base = self.install(chunk, make);
         }
@@ -123,7 +137,7 @@ impl<E, const FIRST: u32, A: Allocator + Clone> Chunks<E, FIRST, A> {
         let fresh = Box::into_raw_with_allocator(make(len, self.alloc.clone()))
             .0
             .cast::<E>();
-        let base = fresh.wrapping_sub(len);
+        let base = fresh.wrapping_sub(Self::bias_of(chunk));
         // Null marks an unallocated chunk.
         assert!(!base.is_null());
         match self.bases[chunk].compare_exchange(
@@ -161,14 +175,14 @@ impl<E, const FIRST: u32, A: Allocator + Clone> Chunks<E, FIRST, A> {
             }
             let len = Self::len_of(chunk);
             if len > longest {
-                let first = std::mem::replace(base, null_mut()).wrapping_add(len);
+                let first = std::mem::replace(base, null_mut()).wrapping_add(Self::bias_of(chunk));
                 #[cfg(bun_asan)]
                 {
                     *self.starts[chunk].get_mut() = null_mut();
                 }
                 let chunk = slice_from_raw_parts_mut(first, len);
                 // SAFETY: `install` stored the address of a box with this length and this allocator,
-                // minus `len`. It's no longer in `bases`, and `&mut self` proves that no reference
+                // minus the bias. It's no longer in `bases`, and `&mut self` proves that no reference
                 // to an element is in use.
                 drop(unsafe { Box::from_raw_in(chunk, self.alloc.clone()) });
             }
@@ -176,7 +190,9 @@ impl<E, const FIRST: u32, A: Allocator + Clone> Chunks<E, FIRST, A> {
     }
 }
 
-impl<E, const FIRST: u32, A: Allocator + Clone> Drop for Chunks<E, FIRST, A> {
+impl<E, const FIRST: u32, A: Allocator + Clone, const BIASED: bool> Drop
+    for Chunks<E, FIRST, A, BIASED>
+{
     fn drop(&mut self) {
         self.release(0);
     }
@@ -234,11 +250,15 @@ unsafe impl Length for Cell<u32> {
 const FIRST_CHUNK_BITS: u32 = 10;
 
 /// A vector that's appended to through a shared reference. Its elements never move.
-pub struct Stable<T, L: Length, A: Allocator + Clone = Global, const FIRST: u32 = FIRST_CHUNK_BITS>
-{
-    chunks: Chunks<MaybeUninit<T>, FIRST, A>,
-    /// Elements below `len` are initialized, except those that an in-progress `push` or a caller of
-    /// `reserve` hasn't written yet.
+pub struct Stable<
+    T,
+    L: Length,
+    A: Allocator + Clone = Global,
+    const FIRST: u32 = FIRST_CHUNK_BITS,
+    const BIASED: bool = true,
+> {
+    chunks: Chunks<MaybeUninit<T>, FIRST, A, BIASED>,
+    /// Elements below `len` are initialized, except those that an in-progress `push` hasn't written yet.
     len: L,
 }
 
@@ -251,17 +271,20 @@ pub type AppendVec<T, A = Global> = Stable<T, AtomicU32, A>;
 pub type LocalVec<T, A = Global> = Stable<T, Cell<u32>, A>;
 
 /// A `LocalVec` whose first chunk has 16 elements.
-pub type SmallLocalVec<T> = Stable<T, Cell<u32>, Global, 4>;
+/// Not biased: on a JS thread's stack, a biased base keeps the JS cell in front of its chunk alive.
+pub type SmallLocalVec<T> = Stable<T, Cell<u32>, Global, 4, false>;
 
-impl<T, L: Length, A: Allocator + Clone + Default, const FIRST: u32> Default
-    for Stable<T, L, A, FIRST>
+impl<T, L: Length, A: Allocator + Clone + Default, const FIRST: u32, const BIASED: bool> Default
+    for Stable<T, L, A, FIRST, BIASED>
 {
     fn default() -> Self {
         Self::new_in(A::default())
     }
 }
 
-impl<T, L: Length, A: Allocator + Clone, const FIRST: u32> Stable<T, L, A, FIRST> {
+impl<T, L: Length, A: Allocator + Clone, const FIRST: u32, const BIASED: bool>
+    Stable<T, L, A, FIRST, BIASED>
+{
     pub fn new() -> Self
     where
         A: Default,
@@ -285,40 +308,22 @@ impl<T, L: Length, A: Allocator + Clone, const FIRST: u32> Stable<T, L, A, FIRST
     #[inline]
     pub fn push(&self, value: T) -> u32 {
         let index = self.len.add(1);
-        // SAFETY: `add` returns each index to only one call, and this call hasn't returned it yet.
-        unsafe { self.write(index, value) };
+        let slot = (self.chunks).slot_or_install(index, Box::new_uninit_slice_in);
+        // SAFETY: the slot is inside its chunk. `add` returns each index to only one call, and this
+        // call hasn't returned it yet, so nothing else accesses the slot.
+        unsafe { slot.write(MaybeUninit::new(value)) };
         index
     }
 
-    /// Reserves `count` more elements and returns the index of the first.
-    ///
-    /// # Safety
-    /// The caller must pass each of the indices to `write` before the vector is dropped or drained,
-    /// and may pass an index to `get` only after writing it.
-    pub unsafe fn reserve(&self, count: u32) -> u32 {
-        self.len.add(count)
-    }
-
-    /// Initializes element `index`.
-    ///
-    /// # Safety
-    /// The index must come from `reserve` and be written only once, and no other thread may access
-    /// the element at the same time.
-    #[inline]
-    pub unsafe fn write(&self, index: u32, value: T) {
-        let slot = (self.chunks).slot_or_install(index, Box::new_uninit_slice_in);
-        // SAFETY: the slot is inside its chunk, and only this call accesses it. Its old contents
-        // are uninitialized, so overwriting them leaks nothing.
-        unsafe { slot.write(MaybeUninit::new(value)) };
-    }
-
-    /// Returns element `index`, which must have been returned by `push` or passed to `write`. An
+    /// Returns element `index`, which must have been returned by `push`. An
     /// `AppendVec` checks that only in debug builds, because the comparison would add three
     /// instructions to the checker's most frequent operation.
     #[inline]
     pub fn get(&self, index: u32) -> &T {
         if L::IS_CHECKED {
-            assert!(index < self.len.get());
+            if index >= self.len.get() {
+                out_of_bounds();
+            }
         } else {
             debug_assert!(index < self.len.get());
         }
@@ -351,34 +356,32 @@ impl<T, L: Length, A: Allocator + Clone, const FIRST: u32> Stable<T, L, A, FIRST
     }
 }
 
-impl<T, L: Length, A: Allocator + Clone, const FIRST: u32> Drop for Stable<T, L, A, FIRST> {
+impl<T, L: Length, A: Allocator + Clone, const FIRST: u32, const BIASED: bool> Drop
+    for Stable<T, L, A, FIRST, BIASED>
+{
     fn drop(&mut self) {
         self.clear();
     }
 }
 
-/// A vector that several threads fill. One thread reserves a range of elements, then
-/// each reserved element is written exactly once, by any thread.
-pub(crate) trait Fill<T> {
-    /// # Safety
-    /// See `Stable::reserve`.
-    unsafe fn reserve(&self, count: u32) -> u32;
+/// An `AppendVec` without `get`, so `alloc` returns the only borrow of the new element.
+pub(crate) struct TypedArena<T>(AppendVec<T>);
 
-    /// # Safety
-    /// See `Stable::write`.
-    unsafe fn write(&self, index: u32, value: T);
-}
-
-impl<T, L: Length, A: Allocator + Clone> Fill<T> for Stable<T, L, A> {
-    unsafe fn reserve(&self, count: u32) -> u32 {
-        // SAFETY: the caller upholds the contract of `Stable::reserve`.
-        unsafe { Stable::reserve(self, count) }
+impl<T> TypedArena<T> {
+    pub(crate) fn new() -> Self {
+        TypedArena(AppendVec::new())
     }
 
-    #[inline]
-    unsafe fn write(&self, index: u32, value: T) {
-        // SAFETY: the caller upholds the contract of `Stable::write`.
-        unsafe { Stable::write(self, index, value) }
+    #[allow(clippy::mut_from_ref)]
+    pub(crate) fn alloc(&self, value: T) -> &mut T {
+        let index = self.0.push(value);
+        // SAFETY: `push` has initialized the element and returns its index only to this call. Only
+        // `drain` and `drop` access it again, and they need `&mut self`.
+        unsafe { (*self.0.chunks.slot(index)).assume_init_mut() }
+    }
+
+    pub(crate) fn drain(&mut self, take: impl FnMut(u32, T)) {
+        self.0.drain(take);
     }
 }
 
@@ -418,7 +421,7 @@ pub(crate) struct Segmented<'a, T, L: Length, A: Allocator + Clone = Global> {
     /// Used by `get_layered`, indexed like `directories`. A number refers to an element only if it's
     /// below its limit. An unused entry's limit is 0, which rejects every number.
     limits: [L; 4],
-    /// Same as the `len` field of `Stable`.
+    /// Elements below `len` are initialized, except those that `push` or `add_placeholders` hasn't written yet.
     len: L,
     alloc: A,
     /// Borrow of the shared vector passed to `layer_over`.
@@ -495,9 +498,10 @@ impl<T, L: Length, A: Allocator + Clone> Segmented<'_, T, L, A> {
     #[inline]
     fn slot(&self, index: u32) -> *mut MaybeUninit<T> {
         let segment = self.segment((index >> SEGMENT_BITS) as usize);
-        (segment.expect("the index is out of range"))
-            .load(Ordering::Relaxed)
-            .wrapping_add(index as usize % SEGMENT)
+        let Some(segment) = segment else {
+            out_of_bounds();
+        };
+        (segment.load(Ordering::Relaxed)).wrapping_add(index as usize % SEGMENT)
     }
 
     /// Allocates the segment for element `index`. If several threads race here, the first to
@@ -545,11 +549,23 @@ impl<T, L: Length, A: Allocator + Clone> Segmented<'_, T, L, A> {
         let index = self.len.add(1);
         // SAFETY: `add` returns each index to only one call, and this call hasn't returned it yet,
         // so nothing else accesses the element.
-        unsafe { Fill::write(self, index, value) };
+        unsafe { self.write(index, value) };
         if L::IS_CHECKED {
             self.limits[1].add(1);
         }
         index
+    }
+
+    /// SAFETY: nothing else accesses element `index` during the call, and no reference to it is live.
+    #[inline]
+    unsafe fn write(&self, index: u32, value: T) {
+        let segment = self.segment((index >> SEGMENT_BITS) as usize);
+        if segment.is_none_or(|segment| segment.load(Ordering::Acquire).is_null()) {
+            self.install(index);
+        }
+        // SAFETY: the segment is allocated, and only this call accesses the element. The old
+        // contents, which may be uninitialized, aren't dropped.
+        unsafe { self.slot(index).write(MaybeUninit::new(value)) };
     }
 
     /// Returns element `index`, which must have been returned by `push` or passed to `write`. A
@@ -557,7 +573,9 @@ impl<T, L: Length, A: Allocator + Clone> Segmented<'_, T, L, A> {
     #[inline]
     pub(crate) fn get(&self, index: u32) -> &T {
         if L::IS_CHECKED {
-            assert!(index < self.len.get());
+            if index >= self.len.get() {
+                out_of_bounds();
+            }
         } else {
             debug_assert!(index < self.len.get());
         }
@@ -610,23 +628,6 @@ impl<T, L: Length, A: Allocator + Clone> Drop for Segmented<'_, T, L, A> {
     }
 }
 
-impl<T, L: Length, A: Allocator + Clone> Fill<T> for Segmented<'_, T, L, A> {
-    unsafe fn reserve(&self, count: u32) -> u32 {
-        self.len.add(count)
-    }
-
-    #[inline]
-    unsafe fn write(&self, index: u32, value: T) {
-        let segment = self.segment((index >> SEGMENT_BITS) as usize);
-        if segment.is_none_or(|segment| segment.load(Ordering::Acquire).is_null()) {
-            self.install(index);
-        }
-        // SAFETY: the segment is allocated, and only this call accesses the element. The old
-        // contents, which may be uninitialized, aren't dropped.
-        unsafe { self.slot(index).write(MaybeUninit::new(value)) };
-    }
-}
-
 /// A run of consecutive placeholder elements in one `Segmented`. Only the owner of this value can
 /// replace them.
 pub(crate) struct Placeholders<'a> {
@@ -660,6 +661,12 @@ impl<'a> Placeholders<'a> {
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
         self.next == self.end
+    }
+
+    #[cfg(any(test, feature = "test_support"))]
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        (self.end - self.next) as usize
     }
 
     /// Returns the index of the first remaining placeholder.
@@ -712,8 +719,7 @@ impl<T, A: Allocator + Clone> Segmented<'_, T, AtomicU32, A> {
         when_reserved: impl FnOnce(),
         new: impl Fn() -> T,
     ) -> Placeholders<'_> {
-        // SAFETY: the loop below writes every reserved index before any of them escapes this call.
-        let next = unsafe { self.reserve(count) };
+        let next = self.len.add(count);
         when_reserved();
         for index in next..next + count {
             // SAFETY: the index was reserved above, so no other thread writes this slot, and it's
@@ -773,7 +779,9 @@ impl<'a, T, A: Allocator + Clone> Segmented<'a, T, Cell<u32>, A> {
     pub(crate) fn get_layered(&self, number: u32) -> &T {
         let which = (number >> 30) as usize;
         // Before `layer_over`, `limits[0]` is 0, so this rejects every number without `OWN`.
-        assert!(number < self.limits[which].get());
+        if number >= self.limits[which].get() {
+            out_of_bounds();
+        }
         let segment =
             (self.directories[which].get()).wrapping_add((number >> SEGMENT_BITS) as usize);
         // SAFETY: the directory that the number selects has an entry for every number below the
@@ -784,6 +792,13 @@ impl<'a, T, A: Allocator + Clone> Segmented<'a, T, Cell<u32>, A> {
             (*start.wrapping_add(number as usize % SEGMENT)).assume_init_ref()
         }
     }
+}
+
+/// Trees, types and lists are indexed in thousands of places, and the panic of a slice takes 20 bytes in each.
+#[cold]
+#[inline(never)]
+pub(crate) fn out_of_bounds() -> ! {
+    panic!("index out of bounds in the type checker")
 }
 
 // ───────────────────────────── cells ─────────────────────────────
@@ -879,6 +894,9 @@ impl<C: Zeroed, A: Allocator + Clone> Granules<C, A> {
         assert!(number < 1 << (32 - GRANULE_BITS), "too many granules");
         self.cells
             .slot_or_install((number - 1) << GRANULE_BITS, C::zeroed_slice_in);
+        // A cell is read before it's written. See `touch_pages`.
+        self.cell(number, 0).touch();
+        self.cell(number, GRANULE_MASK).touch();
         match entry.compare_exchange(0, number, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => number,
             Err(named) => named,
@@ -1166,8 +1184,9 @@ unsafe impl<C, A: Allocator + Clone> Series<C, A> for Growing<C, A> {
             let base = base.load(Ordering::Acquire);
             if !base.is_null() {
                 let len = Heads::<C, A>::len_of(chunk);
-                // SAFETY: the chunk starts `len` after its base and has `len` heads. See `head`.
-                let heads = unsafe { std::slice::from_raw_parts(base.wrapping_add(len), len) };
+                let first = base.wrapping_add(Heads::<C, A>::bias_of(chunk));
+                // SAFETY: the chunk starts at `first` and has `len` heads. See `head`.
+                let heads = unsafe { std::slice::from_raw_parts(first, len) };
                 heads.iter().for_each(|head| visit(&head.newest));
             }
         }
@@ -1184,12 +1203,28 @@ pub struct Newest<C, A: Allocator + Clone = Global, S: Series<C, A> = Fixed<C, 1
     owns: Owns<C>,
 }
 
+/// Owns the block of a slice that `Newest` replaced. Has no `Drop`: earlier readers may still borrow the slice.
+pub struct ReplacedBlock<'a, A> {
+    block: NonNull<u8>,
+    alloc: &'a A,
+}
+
+impl<'a, A> ReplacedBlock<'a, A> {
+    pub(crate) fn allocator(&self) -> &'a A {
+        self.alloc
+    }
+
+    pub(crate) fn into_non_null(self) -> NonNull<u8> {
+        self.block
+    }
+}
+
 /// `Alloc::free_when_unread`
-pub type FreeWhenUnread<A> = unsafe fn(&A, NonNull<u8>, Layout) -> bool;
+pub type FreeWhenUnread<A> = fn(ReplacedBlock<'_, A>) -> Result<(), ReplacedBlock<'_, A>>;
 
 /// The slices that a reader may still be using are freed with the whole `Newest`.
-pub(crate) unsafe fn free_with_all<A>(_: &A, _: NonNull<u8>, _: Layout) -> bool {
-    false
+pub(crate) fn free_with_all<A>(block: ReplacedBlock<'_, A>) -> Result<(), ReplacedBlock<'_, A>> {
+    Err(block)
 }
 
 impl<C: Zeroed, A: Allocator + Clone + Default, S: Series<C, A>> Default for Newest<C, A, S> {
@@ -1224,8 +1259,8 @@ impl<C: Zeroed, A: Allocator + Clone, S: Series<C, A>> Newest<C, A, S> {
         if newest.0.is_null() {
             return &[];
         }
-        // SAFETY: `replace` stored this address and length after it initialized that many cells. Only `free_retired`
-        // frees them, and only after they're retired.
+        // SAFETY: `replace` stored this address and length after it initialized that many cells. Once they're replaced,
+        // `free_retired` frees them, or the owner of the `ReplacedBlock` does after the last borrow has ended.
         unsafe { std::slice::from_raw_parts(newest.first(), newest.len()) }
     }
 
@@ -1258,9 +1293,8 @@ impl<C: Zeroed, A: Allocator + Clone, S: Series<C, A>> Newest<C, A, S> {
         let old = (self.newest.entry(series)).swap(Slice::new(first, len).0, Ordering::Release);
         let old = Slice(old);
         if let Some(block) = NonNull::new(old.first()) {
-            let layout = Slice::<C>::layout(old.len());
-            // SAFETY: `replace` allocated the slice with this layout, and it isn't the newest of its series anymore.
-            if !unsafe { free_when_unread(&self.alloc, block.cast(), layout) } {
+            let (block, alloc) = (block.cast(), &self.alloc);
+            if free_when_unread(ReplacedBlock { block, alloc }).is_err() {
                 self.retire(old);
             }
         }
@@ -1402,6 +1436,39 @@ mod tests {
     }
 
     #[test]
+    fn a_small_local_vector_points_only_at_its_own_memory() {
+        let vec = SmallLocalVec::<Box<u32>>::new();
+        for value in 0..64 {
+            assert_eq!(vec.push(Box::new(value)), value);
+        }
+        for value in 0..64 {
+            assert_eq!(**vec.get(value), value);
+        }
+        let bases: Vec<usize> = (vec.chunks.bases.iter().rev())
+            .map(|base| base.load(Ordering::Relaxed).addr())
+            .filter(|&base| base != 0)
+            .collect();
+        let starts = [0, 16, 48].map(|index| std::ptr::from_ref(vec.get(index)).addr());
+        assert_eq!(bases, starts);
+    }
+
+    #[test]
+    fn threads_mutate_what_they_allocated_in_a_typed_arena() {
+        let mut arena = TypedArena::<Box<u32>>::new();
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    let values: Vec<_> = (0..MANY / 3).map(|_| arena.alloc(Box::new(0))).collect();
+                    values.into_iter().for_each(|value| **value += 1);
+                });
+            }
+        });
+        let mut sum = 0;
+        arena.drain(|_, value| sum += *value);
+        assert_eq!(sum, MANY / 3 * 3);
+    }
+
+    #[test]
     #[should_panic]
     fn a_local_vector_checks_the_index() {
         let vec = LocalVec::<u32>::new();
@@ -1537,32 +1604,6 @@ mod tests {
     }
 
     #[test]
-    fn threads_write_indices_reserved_by_one_thread() {
-        const THREADS: u32 = 4;
-        const EACH: u32 = if cfg!(miri) { 300 } else { 5_000 };
-        let vec = AppendVec::<Box<u32>>::new();
-        vec.push(Box::new(u32::MAX));
-        // SAFETY: every reserved index is written exactly once below, before it's read.
-        let first = unsafe { vec.reserve(THREADS * EACH) };
-        assert_eq!(first, 1);
-        std::thread::scope(|scope| {
-            for thread in 0..THREADS {
-                let vec = &vec;
-                scope.spawn(move || {
-                    for index in (first + thread..first + THREADS * EACH).step_by(THREADS as usize)
-                    {
-                        // SAFETY: the threads write disjoint indices of the reserved range.
-                        unsafe { vec.write(index, Box::new(index)) };
-                    }
-                });
-            }
-        });
-        for index in first..vec.len() {
-            assert_eq!(**vec.get(index), index);
-        }
-    }
-
-    #[test]
     fn cells_start_at_zero_and_exist_once_written() {
         let cells = Cells::<AtomicU64>::default();
         assert!(cells.existing(0).is_none());
@@ -1599,8 +1640,9 @@ mod tests {
 
     #[test]
     fn cells_written_far_apart_stand_side_by_side() {
+        const FARTHEST: u32 = if cfg!(miri) { 1 << 22 } else { 1 << 27 };
         let cells = Cells::<AtomicU32>::default();
-        let places: Vec<usize> = [7u32, 1 << 20, 1 << 27]
+        let places: Vec<usize> = [7u32, 1 << 20, FARTHEST]
             .map(|index| std::ptr::from_ref(cells.cell(index & !GRANULE_MASK)) as usize)
             .to_vec();
         let granule = size_of::<AtomicU32>() << GRANULE_BITS;
@@ -1925,8 +1967,7 @@ mod tests {
         let blocks = AtomicUsize::new(0);
         let vec = Segmented::<Box<u32>, AtomicU32, _>::new_in(Counting(&blocks));
         vec.push(Box::new(u32::MAX));
-        // SAFETY: every reserved index is written exactly once below, before it's read.
-        let first = unsafe { vec.reserve(THREADS * EACH) };
+        let first = vec.len.add(THREADS * EACH);
         assert_eq!(first, 1);
         std::thread::scope(|scope| {
             for thread in 0..THREADS {

@@ -5,7 +5,7 @@ use core::num::NonZeroU32;
 use bun_alloc::Arena;
 use bun_ast::{ImportKind, ImportRecord, ImportRecordFlags, Range};
 use bun_collections::{ArrayHashMap, StringArrayHashMap, VecExt};
-use bun_core::{StackCheck, handle_oom};
+use bun_core::StackCheck;
 
 use crate::Graph::Graph;
 use crate::bun_css::css_parser::BundlerCssRule;
@@ -357,11 +357,8 @@ pub(crate) fn find_imported_files_in_css_order<'a>(
             match &entry.kind {
                 CssImportOrderKind::SourceIndex(idx) => {
                     let idx = *idx;
-                    let gop = handle_oom(source_index_duplicates.get_or_put(idx.get()));
-                    if !gop.found_existing {
-                        *gop.value_ptr = Vec::new();
-                    }
-                    for later in gop.value_ptr.slice() {
+                    let duplicates = source_index_duplicates.entry(idx.get()).or_default();
+                    for later in duplicates.slice() {
                         if is_conditional_import_redundant(entry.conditions, later) {
                             // This import is redundant, but it might have @layer rules.
                             // So we should keep the @layer rules so that the cascade ordering of layers
@@ -372,14 +369,11 @@ pub(crate) fn find_imported_files_in_css_order<'a>(
                             continue 'next_backward;
                         }
                     }
-                    gop.value_ptr.push(entry.conditions);
+                    duplicates.push(entry.conditions);
                 }
                 CssImportOrderKind::ExternalPath(p) => {
-                    let gop = handle_oom(external_path_duplicates.get_or_put(p.text));
-                    if !gop.found_existing {
-                        *gop.value_ptr = Vec::new();
-                    }
-                    for later in gop.value_ptr.slice() {
+                    let duplicates = external_path_duplicates.entry_ref(p.text).or_default();
+                    for later in duplicates.slice() {
                         if is_conditional_import_redundant(entry.conditions, later) {
                             // Don't remove duplicates entirely. The import conditions may
                             // still introduce layers to the layer order. Represent this as a
@@ -398,7 +392,7 @@ pub(crate) fn find_imported_files_in_css_order<'a>(
                             continue 'next_backward;
                         }
                     }
-                    gop.value_ptr.push(entry.conditions);
+                    duplicates.push(entry.conditions);
                 }
                 CssImportOrderKind::Layers(_) => {}
             }
@@ -614,7 +608,7 @@ pub(crate) struct CssImportChainTooDeep {
 }
 
 impl CssImportChainTooDeep {
-    pub(crate) fn add_to_log(&self, sources: &[bun_ast::Source], log: &mut bun_ast::Log) {
+    pub(crate) fn add_to_log(&self, sources: &[bun_ast::Source], log: &bun_ast::Log) {
         log.add_range_error_fmt(
             Some(&sources[self.importer.get() as usize]),
             self.range,
@@ -744,9 +738,9 @@ fn is_conditional_import_redundant<'a>(
     earlier: &[ImportConditionsRef<'a>],
     later: &[ImportConditionsRef<'a>],
 ) -> bool {
-    if later.len() > earlier.len() {
+    let Some(only_in_earlier) = earlier.get(later.len()..) else {
         return false;
-    }
+    };
 
     for (a, b) in earlier.iter().zip(later) {
         // Only compare "@supports" and "@media" if "@layers" is equal
@@ -793,7 +787,7 @@ fn is_conditional_import_redundant<'a>(
         return false;
     }
 
-    earlier[later.len()..]
+    only_in_earlier
         .iter()
         .all(|conditions| conditions.layer.is_none())
 }

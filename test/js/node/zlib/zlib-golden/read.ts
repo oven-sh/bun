@@ -8,9 +8,9 @@ function codeOf(lengths: number[]) {
   return { counts, symbols };
 }
 
-export function inflateSlowly(stream: Uint8Array, size: number) {
-  const out = Buffer.alloc(size);
-  let [bit, end] = [0, 0];
+export function inflateSlowly(stream: Uint8Array, size: number, window = 32768, dictionary = Buffer.alloc(0)) {
+  const out = Buffer.concat([dictionary], dictionary.length + size);
+  let [bit, end] = [0, dictionary.length];
   function take(count: number) {
     let value = 0;
     for (let i = 0; i < count; i++, bit++) value |= ((stream[bit >> 3] >> (bit & 7)) & 1) << i;
@@ -39,7 +39,7 @@ export function inflateSlowly(stream: Uint8Array, size: number) {
     return [all.slice(0, literals), all.slice(literals)];
   }
 
-  for (let isLast = 0; !isLast; ) {
+  for (let isLast = 0; !isLast;) {
     isLast = take(1);
     const type = take(2);
     if (type === STORED) {
@@ -52,7 +52,7 @@ export function inflateSlowly(stream: Uint8Array, size: number) {
     }
     const fixed = () => [Array(288).fill(8).fill(9, 144, 256).fill(7, 256, 280), Array(30).fill(5)];
     const [literals, distances] = (type === FIXED ? fixed() : dynamicLengths()).map(codeOf);
-    for (let it; (it = symbol(literals)) !== END; ) {
+    for (let it; (it = symbol(literals)) !== END;) {
       if (it < END) {
         out[end++] = it;
         continue;
@@ -60,10 +60,10 @@ export function inflateSlowly(stream: Uint8Array, size: number) {
       const length = lengthRanges[it - END - 1].base + take(lengthRanges[it - END - 1].extra);
       const range = distanceRanges[symbol(distances)];
       const distance = range.base + take(range.extra);
-      if (distance > end) throw new Error("invalid distance too far back");
+      if (distance > Math.min(end, window)) throw new Error("invalid distance too far back");
       for (const stop = end + length; end < stop; end++) out[end] = out[end - distance];
     }
   }
-  if (end !== size || (bit + 7) >> 3 !== stream.length) throw new Error("another length");
-  return out;
+  if (end !== out.length || (bit + 7) >> 3 !== stream.length) throw new Error("another length");
+  return out.subarray(dictionary.length);
 }

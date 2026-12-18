@@ -183,27 +183,21 @@ pub(crate) fn has_embed_label<'a>(e: Expr<'a>, f: &Formatter<'a>) -> bool {
             || (!is_blank_template(template) && parse(template).is_some()))
 }
 
-/// The line breaks between the parts that Prettier's `printEmbedGraphQL` joins.
+/// The line break between the parts that Prettier's `printEmbedGraphQL` joins. `None` before the first part.
 #[derive(Default)]
-struct Separator {
-    is_needed: bool,
-    has_blank_line: bool,
-}
+struct Separator(Option<LineMode>);
 
 impl Separator {
     fn write(&mut self, f: &mut Formatter<'_>) {
-        if self.is_needed {
-            let mode = if self.has_blank_line {
-                LineMode::Empty
-            } else {
-                LineMode::Hard
-            };
+        if let Some(mode) = self.0.replace(LineMode::Hard) {
             f.write_element(FormatElement::Line(mode));
         }
-        *self = Separator {
-            is_needed: true,
-            has_blank_line: false,
-        };
+    }
+
+    fn blank_line_if(&mut self, condition: bool) {
+        if condition {
+            self.0 = Some(LineMode::Empty);
+        }
     }
 }
 
@@ -236,9 +230,9 @@ pub(crate) fn write_template<'a>(
             _ => (&empty, [].as_slice()),
         };
         if matches!(part.content, Content::Nothing) {
-            separator.has_blank_line |= !is_first && !is_last && part.starts_with_blank_line;
+            separator.blank_line_if(!is_first && !is_last && part.starts_with_blank_line);
         } else {
-            separator.has_blank_line |= !is_first && part.starts_with_blank_line;
+            separator.blank_line_if(!is_first && part.starts_with_blank_line);
             separator.write(f);
             let mut builder = Builder {
                 text: part.text,
@@ -251,7 +245,7 @@ pub(crate) fn write_template<'a>(
                 Content::Document(..) => builder.print_definitions(),
                 _ => builder.print_comment_lines(),
             }
-            separator.has_blank_line |= !is_last && part.ends_with_blank_line;
+            separator.blank_line_if(!is_last && part.ends_with_blank_line);
         }
         if !is_last {
             separator.write(f);

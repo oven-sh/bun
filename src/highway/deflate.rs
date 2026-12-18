@@ -8,7 +8,7 @@ use std::io::BorrowedCursor;
 
 /// So many bytes are read in front of the oldest that a match may copy, and behind the last.
 pub const FRONT: usize = 128;
-pub const BACK: usize = 96;
+pub const BACK: usize = 224;
 /// So many positions are hashed at once, and matches go so much further.
 pub const MAX_BATCH: usize = 8192;
 pub const MAX_OVERRUN: usize = 288;
@@ -112,7 +112,7 @@ pub enum Finder<'a> {
     Runs,
     /// The first that knows of a match is believed.
     Tables(&'a mut [Table]),
-    /// Only at about a sixth of the positions. This and the next hash up to 8 bytes.
+    /// Only at a quarter of the positions. This and the next hash up to 8 bytes.
     Samples(&'a mut Table),
     /// Only between matches.
     Gaps(&'a mut Table),
@@ -143,6 +143,8 @@ pub struct Batch<'a> {
     pub were_tokens_few: bool,
     /// Then a run goes on even if pieces of it have a shorter period.
     pub is_hasty: bool,
+    /// Then twice as many samples are taken.
+    pub is_dense: bool,
     pub max_distance: u32,
     /// Added to a position, it gives a number that stays the same when the bytes are moved.
     pub stamp: u32,
@@ -215,6 +217,7 @@ struct RawBatch {
     did_links_pay: bool,
     were_tokens_few: bool,
     is_hasty: bool,
+    is_dense: bool,
     passes: u8,
     costs: Costs,
 }
@@ -265,6 +268,7 @@ pub fn end_of_run(bytes: &[u8], range: Range<u32>, distance: u32) -> Option<u32>
 }
 
 /// Appends to `tokens`. `None` if an argument is out of range.
+#[inline(always)]
 pub fn parse(
     batch: &Batch<'_>,
     finder: Finder<'_>,
@@ -307,45 +311,9 @@ pub fn parse(
             (5, tables)
         }
     };
-    let mut raw_tables = [RawTable {
-        entries: null_mut(),
-        mask: 0,
-        gram_len: 0,
-    }; _];
-    for (raw, table) in raw_tables.iter_mut().zip(&mut *tables) {
-        *raw = RawTable {
-            mask: table.len.min(table.entries.len() as u32).checked_sub(1)?,
-            entries: table.entries.as_mut_ptr(),
-            gram_len: table.gram_len.clamp(3, 24).into(),
-        };
-    }
-    let chains = match &mut links {
-        Some((links, depth)) => {
-            let ring = links.ring.spare_capacity_mut();
-            let mask = (1u32 << ring.len().checked_sub(8)?.checked_ilog2()?.min(15)) - 1;
-            // The kernel writes garbage behind the last.
-            let most = mask
-                .checked_sub(8)
-                .filter(|&it| it as usize >= hashed.len())?;
-            let again = links
-                .end
-                .wrapping_sub(batch.stamp.wrapping_add(hashed.start));
-            let before = links.len.saturating_sub(again).min(hashed.start);
-            links.end = batch.stamp.wrapping_add(hashed.end);
-            links.len = most.min(before + hashed.len() as u32);
-            (
-                ring.as_mut_ptr(),
-                mask,
-                hashed.start - before,
-                *depth,
-                links.did_pay,
-            )
-        }
-        _ => (null_mut(), 0, 0, 0, false),
-    };
     // Or it might choose matches that are too short.
     costs.distances = costs.distances.map(|cost| cost.max(2 * LITERAL_COST + 1));
-    let raw = RawBatch {
+    let mut raw = RawBatch {
         bytes: batch.bytes.as_ptr(),
         oldest: FRONT as u32,
         hashed: [hashed.start, hashed.end],
@@ -353,7 +321,11 @@ pub fn parse(
         end: batch.end,
         max_distance: batch.max_distance,
         stamp: batch.stamp,
-        tables: raw_tables,
+        tables: [RawTable {
+            entries: null_mut(),
+            mask: 0,
+            gram_len: 0,
+        }; _],
         known: thorough.0,
         price_per_byte: thorough.1,
         ladder: thorough.2,
@@ -362,15 +334,40 @@ pub fn parse(
         finder,
         ends_input: batch.ends_input,
         expects_few_matches: batch.expects_few_matches,
-        links: chains.0,
-        link_mask: chains.1,
-        linked_from: chains.2,
-        depth: chains.3,
-        did_links_pay: chains.4,
+        links: null_mut(),
+        link_mask: 0,
+        linked_from: 0,
+        depth: 0,
+        did_links_pay: false,
         were_tokens_few: batch.were_tokens_few,
         is_hasty: batch.is_hasty,
+        is_dense: batch.is_dense,
         costs,
     };
+    for (raw, table) in raw.tables.iter_mut().zip(tables) {
+        *raw = RawTable {
+            mask: table.len.min(table.entries.len() as u32).checked_sub(1)?,
+            entries: table.entries.as_mut_ptr(),
+            gram_len: table.gram_len.clamp(3, 24).into(),
+        };
+    }
+    if let Some((links, depth)) = &mut links {
+        let ring = links.ring.spare_capacity_mut();
+        let mask = (1u32 << ring.len().checked_sub(8)?.checked_ilog2()?.min(15)) - 1;
+        // The kernel writes garbage behind the last.
+        let most = mask
+            .checked_sub(8)
+            .filter(|&it| it as usize >= hashed.len())?;
+        let again = links
+            .end
+            .wrapping_sub(batch.stamp.wrapping_add(hashed.start));
+        let before = links.len.saturating_sub(again).min(hashed.start);
+        links.end = batch.stamp.wrapping_add(hashed.end);
+        links.len = most.min(before + hashed.len() as u32);
+        (raw.links, raw.link_mask) = (ring.as_mut_ptr(), mask);
+        (raw.linked_from, raw.depth) = (hashed.start - before, *depth);
+        raw.did_links_pay = links.did_pay;
+    }
     let scratch = aligned(scratch);
     let room = tokens.spare_capacity_mut().as_mut_ptr();
     let mut result = Parsed::default();

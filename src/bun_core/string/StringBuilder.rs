@@ -28,11 +28,10 @@ impl StringBuilder {
         self.cap += slice.len();
     }
 
-    pub fn allocate(&mut self) -> Result<(), bun_alloc::AllocError> {
+    pub fn allocate(&mut self) {
         let buf = Box::<[u8]>::new_uninit_slice(self.cap);
         self.ptr = NonNull::new(crate::heap::into_raw(buf).cast::<u8>());
         self.len = 0;
-        Ok(())
     }
 
     pub fn append_z(&mut self, slice: &[u8]) -> &ZStr {
@@ -246,7 +245,7 @@ mod tests {
     fn views_are_empty_after_allocate_with_nothing_counted() {
         let mut builder = StringBuilder::default();
         builder.count(b"");
-        builder.allocate().unwrap();
+        builder.allocate();
         assert_views_are_empty(&mut builder);
     }
 }

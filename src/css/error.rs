@@ -50,7 +50,7 @@ impl<'bump> Err<ParserError<'bump>> {
 impl<T: fmt::Display> Err<T> {
     pub fn add_to_logger(
         &self,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         source: &bun_ast::Source,
     ) -> Result<(), bun_core::Error> {
         use std::io::Write as _;
@@ -61,7 +61,7 @@ impl<T: fmt::Display> Err<T> {
             kind: bun_ast::Kind::Err,
             data: bun_ast::Data {
                 location: match &self.loc {
-                    Some(loc) => Some(loc.to_location(source)?),
+                    Some(loc) => Some(loc.to_location(source)),
                     // An error with no location still reports the file name.
                     None => bun_ast::Location::init_or_null(Some(source), bun_ast::Range::NONE),
                 },
@@ -70,7 +70,7 @@ impl<T: fmt::Display> Err<T> {
             ..Default::default()
         });
 
-        log.errors += 1;
+        log.errors.update(|n| n + 1);
         Ok(())
     }
 }
@@ -147,20 +147,17 @@ pub struct ErrorLocation {
 }
 
 impl ErrorLocation {
-    pub(crate) fn to_location(
-        &self,
-        source: &bun_ast::Source,
-    ) -> Result<bun_ast::Location, bun_core::Error> {
+    pub(crate) fn to_location(&self, source: &bun_ast::Source) -> bun_ast::Location {
         let line_text = bun_core::strings::get_lines_in_text::<1>(&source.contents, self.line)
             .map(|lines| Box::from(bun_core::strings::trim(lines.as_slice()[0], b"\r\n")));
-        Ok(bun_ast::Location {
+        bun_ast::Location {
             file: Box::from(source.path.text),
             namespace: Box::from(source.path.namespace),
             line: i32::try_from(self.line + 1).expect("int cast"),
             column: i32::try_from(self.column).expect("int cast"),
             line_text,
             ..Default::default()
-        })
+        }
     }
 }
 
@@ -315,7 +312,6 @@ pub enum SelectorError<'bump> {
     /// An unsupported pseudo class or pseudo element was encountered.
     unsupported_pseudo_class_or_element(&'bump [u8]),
     unexpected_selector_after_pseudo_element(Token<'bump>),
-    ambiguous_css_module_class(&'bump [u8]),
 }
 
 impl fmt::Display for SelectorError<'_> {
@@ -376,11 +372,6 @@ impl fmt::Display for SelectorError<'_> {
             Self::unexpected_selector_after_pseudo_element(tok) => {
                 write!(f, "Unexpected selector after pseudo-element: {}", tok)
             }
-            Self::ambiguous_css_module_class(name) => write!(
-                f,
-                "CSS module class: '{}' is currently not supported.",
-                BStr::new(name)
-            ),
         }
     }
 }

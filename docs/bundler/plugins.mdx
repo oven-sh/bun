@@ -16,6 +16,7 @@ Plugins register callbacks that run at various points in the lifecycle of a bund
 - `onLoad()`: Run before the bundler loads a module
 - `onBeforeParse()`: Run zero-copy native addons in the parser thread before the bundler parses a file
 - `onEnd()`: Run after the bundle is complete
+- `onDispose()`: Run when the plugin is no longer used
 
 ## Reference
 
@@ -37,6 +38,7 @@ type PluginBuilder = {
       loader?: Loader;
       contents?: string;
       exports?: Record<string, any>;
+      resolveDir?: string;
     },
   ) => void;
   onEnd(callback: (result: BuildOutput) => void | Promise<void>): void;
@@ -44,7 +46,27 @@ type PluginBuilder = {
 };
 
 type Loader =
-  "js" | "jsx" | "ts" | "tsx" | "json" | "jsonc" | "toml" | "yaml" | "file" | "napi" | "wasm" | "text" | "css" | "html";
+  | "js"
+  | "jsx"
+  | "ts"
+  | "tsx"
+  | "json"
+  | "jsonc"
+  | "toml"
+  | "yaml"
+  | "file"
+  | "napi"
+  | "wasm"
+  | "text"
+  | "base64"
+  | "dataurl"
+  | "binary"
+  | "empty"
+  | "copy"
+  | "local-css"
+  | "global-css"
+  | "css"
+  | "html";
 ```
 
 ## Usage
@@ -86,6 +108,10 @@ Other common namespaces are:
 
 - `"bun"`: for Bun-specific modules (`"bun:test"`, `"bun:sqlite"`)
 - `"node"`: for Node.js modules (`"node:fs"`, `"node:path"`)
+
+In `Bun.build`, the `namespace` of an `onResolve` is compared with the namespace of the module that has the import, which the callback receives as `args.namespace`. An `onResolve` with `namespace: "virtual"` runs for the imports of the modules that a plugin put in the `"virtual"` namespace, and an `onResolve` with `namespace: "file"` does not. An `onResolve` without a `namespace` runs for the imports of every module.
+
+A module counts as in its plugin namespace here when an `onLoad` callback returned its contents. Every other module counts as `"file"`, including the modules that Bun adds itself. A [runtime plugin](/runtime/plugins#onresolve) works differently: it compares the `namespace` with the prefix of the import string.
 
 ### onStart
 
@@ -149,6 +175,10 @@ In this example, Bun waits for both `onStart()` callbacks to complete: the 10-se
   `build.config`, do so directly in the `setup()` function.
 </Note>
 
+If `setup()` or `onStart()` returns a pending Promise, `Bun.build()` returns right away and continues once it settles. Waiting for it does not keep the process alive. An error from then on rejects the Promise that `Bun.build()` returned. The options are read after the last `setup()`, so pass a new object to each call instead of changing one that a pending build still uses.
+
+Builds run one after the other. To use the output of one build in another, start it in `setup()` or `onStart()`, or before the build that needs it. A build started from `onLoad()` or `onResolve()` only runs once the process has nothing else left to wait for, so it can't be awaited there while a server, a watcher or a timer is active.
+
 ### onResolve
 
 ```ts
@@ -199,6 +229,7 @@ onLoad(
     loader?: Loader;
     contents?: string;
     exports?: Record<string, any>;
+    resolveDir?: string;
   },
 ): void;
 ```
@@ -214,6 +245,8 @@ The second argument to `onLoad()` is a callback that runs for each matching modu
 The callback receives the path to the matching module, its namespace, its default loader, and a `defer` function.
 
 The callback can return a new `contents` string for the module as well as a new `loader`.
+
+A module in a plugin namespace is not a file, so it has no directory for its imports to resolve from. Return `resolveDir` to name one. Imports in `contents` then resolve from that directory, and `onResolve()` callbacks get it as `args.resolveDir`. The patterns of `import.meta.glob` start there too. It does not change `import.meta.url`, `import.meta.dir`, or a path that is computed at run time, such as `import("./" + name)`. With `aot`, it does not apply to `require.resolve()`, or to any part of a conditional that has a computed path.
 
 For example:
 
@@ -343,6 +376,78 @@ const result = await Bun.build({
     },
   ],
 });
+```
+
+### onDispose
+
+```ts
+onDispose(callback: () => void): void;
+```
+
+Registers a callback that runs once `Bun.build()` has finished and every `onEnd` callback has settled, whether or not the build succeeded. Use it to release what the plugin holds, such as a child process.
+
+### Errors and warnings
+
+An `onStart`, `onResolve`, `onLoad` or `onEnd` callback can return `errors` and `warnings`. Bun adds them to the build's `logs`, and any error fails the build. After an error from `onStart`, Bun bundles nothing. By the time of `onEnd`, Bun has already written the output files.
+
+```ts
+build.onLoad({ filter: /\.lang$/ }, args => ({
+  errors: [{ text: "Unexpected token", location: { file: args.path, line: 1, column: 0 } }],
+}));
+```
+
+### Import attributes
+
+`onResolve` and `onLoad` callbacks get the attributes of the import as `args.with`, so a plugin can give them its own meaning.
+
+```ts
+// import sheet from "./app.css" with { type: "css" };
+build.onResolve({ filter: /\.css$/ }, args => {
+  if (args.with?.type !== "css") return;
+  return { path: Bun.resolveSync(args.path, args.resolveDir), namespace: "sheet" };
+});
+
+build.onLoad({ filter: /./, namespace: "sheet" }, async args => {
+  const css = JSON.stringify(await Bun.file(args.path).text());
+  return {
+    contents: `const sheet = new CSSStyleSheet(); sheet.replaceSync(${css}); export default sheet;`,
+    loader: "js",
+  };
+});
+```
+
+Only a `type` that names another loader makes a second module of a file. Its other imports share one `onLoad` call, which never gets a `type` that names the file's own loader. If the callback reads `args.with` and those imports have different attributes, the build fails. To keep them apart, return a `namespace` or a `suffix` from `onResolve`, as above. In `onLoad`, `with` is not enumerable, so `{ ...args }` leaves it out.
+
+In the development server and with `--aot`, `onLoad` runs once for the file. If its imports have different attributes, `onLoad` can get those of any of them.
+
+### resolve
+
+`build.resolve(path, options)` resolves a path as the build would: with the `onResolve` callbacks first, then with Bun's resolver and the build's options. Call it while an `onResolve` or `onLoad` callback is running.
+
+```ts
+build.onResolve({ filter: /^react$/ }, async ({ kind, importer, resolveDir }) => {
+  const result = await build.resolve("preact/compat", { kind, importer, resolveDir });
+  if (result.errors.length > 0) return { errors: result.errors };
+  return { path: result.path, sideEffects: result.sideEffects };
+});
+```
+
+The options are the arguments of an `onResolve` callback, and `kind` is required. If an `onResolve` callback returns no `namespace`, its path is a file, whichever `namespace` you pass. If your own filter matches `path`, pass `pluginData` so that the callback can tell the nested call apart.
+
+In a build that has both server and browser files, Bun resolves for the target of the calling callback, which it finds through the async context. Outside of that context, as in an event listener, Bun looks at the running callbacks for `importer`, or at all of them if there are none. If their targets resolve the path differently, the result has an error.
+
+<Warning>
+  A queue can start one callback's job in the async context of another. `resolve()` then answers for the wrong target
+  without an error, which can put server code in the browser bundle. Wrap the job in `AsyncResource.bind()` inside its
+  own callback. For the same reason, do not cache results across the server and the browser.
+</Warning>
+
+```ts
+import { AsyncResource } from "node:async_hooks";
+
+build.onResolve({ filter: /^~/ }, ({ path, kind, importer, resolveDir }) =>
+  queue.add(AsyncResource.bind(() => build.resolve(path.slice(1), { kind, importer, resolveDir }))),
+);
 ```
 
 ## Native plugins

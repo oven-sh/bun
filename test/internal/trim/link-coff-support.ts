@@ -10,6 +10,7 @@ import type { FeatureName } from "../../../scripts/build/trim/features.ts";
 import { peImage } from "../../../scripts/build/trim/linked-image.ts";
 import type { TrimTable } from "../../../scripts/build/trim/table.ts";
 import type { BuiltinEntry } from "../../../scripts/build/trim/types.ts";
+import { arm64Trap, expectFunctionTableWithout, readPe, x64Trap, type PeFile, type PeSection } from "./pe-file.ts";
 import {
   baseSources,
   cleanExit,
@@ -164,66 +165,26 @@ const debugDirectory = 6;
 const debugEntryBytes = 28;
 const codeViewDebugType = 2;
 const accessRightsMask = 0xe000_0000;
-const maxSectionCount = 96;
+const canBeRead = 0x4000_0000;
+// Tools that start a program through Detours handle no more.
+const maxSectionCount = 32;
 const cutSectionName = ".trimmed";
-const x64Trap = 0xf4;
-const arm64Trap = [0x00, 0x00, 0x00, 0x00];
 export const stateBytes = 536;
 export const bigObjectMagic = [0x00, 0x00, 0xff, 0xff];
 const coffRelocationBytes = 10;
 export const pointerRelocationType = { x64: 1, arm64: 14 };
 
-interface PeSection {
-  name: string;
-  virtualSize: number;
-  address: number;
-  rawSize: number;
-  rawPointer: number;
-  characteristics: number;
-}
-
-export function readPe(path: string) {
-  const file = readFileSync(path);
-  const peHeader = file.readUInt32LE(0x3c);
-  const optionalHeader = peHeader + 24;
-  const sectionTable = optionalHeader + file.readUInt16LE(peHeader + 20);
-  const sections: PeSection[] = Array.from({ length: file.readUInt16LE(peHeader + 6) }, (_, index) => {
-    const at = sectionTable + 40 * index;
-    return {
-      name: file.toString("latin1", at, at + 8).replace(/\0+$/, ""),
-      virtualSize: file.readUInt32LE(at + 8),
-      address: file.readUInt32LE(at + 12),
-      rawSize: file.readUInt32LE(at + 16),
-      rawPointer: file.readUInt32LE(at + 20),
-      characteristics: file.readUInt32LE(at + 36),
-    };
-  });
-  return {
-    file,
-    sections,
-    entryPoint: file.readUInt32LE(optionalHeader + 16),
-    sectionAlignment: file.readUInt32LE(optionalHeader + 32),
-    fileAlignment: file.readUInt32LE(optionalHeader + 36),
-    sizeOfImage: file.readUInt32LE(optionalHeader + 56),
-    sizeOfHeaders: file.readUInt32LE(optionalHeader + 60),
-    directoryBytes(index: number) {
-      const address = file.readUInt32LE(optionalHeader + 112 + 8 * index);
-      const size = file.readUInt32LE(optionalHeader + 116 + 8 * index);
-      if (size === 0) return Buffer.alloc(0);
-      const section = sections.find(({ address: start, rawSize }) => start <= address && address + size <= start + rawSize);
-      if (section === undefined) throw new Error(`data directory ${index} of ${path} has no bytes in the file`);
-      const offset = section.rawPointer + address - section.address;
-      return file.subarray(offset, offset + size);
-    },
-  };
-}
-
-type PeFile = ReturnType<typeof readPe>;
-
 const alignUp = (value: number, alignment: number) => Math.ceil(value / alignment) * alignment;
 const virtualExtentOf = (section: PeSection) => Math.max(section.virtualSize || section.rawSize, 1);
 const contains = (section: PeSection, address: number) => section.address <= address && address < section.address + virtualExtentOf(section);
 const isCut = (section: PeSection) => section.name === cutSectionName;
+const canBeWritten = 0x8000_0000;
+// Read-only data goes on in memory over what is cut behind it.
+const cutEndOf = (section: PeSection): PeSection[] => {
+  const size = virtualExtentOf(section) - section.rawSize;
+  if (isCut(section) || size <= 0 || section.characteristics & canBeWritten) return [];
+  return [{ ...section, address: section.address + section.rawSize, virtualSize: size, rawSize: 0 }];
+};
 
 function expectContiguousSections(pe: PeFile) {
   let nextAddress = pe.sections[0]!.address;
@@ -244,7 +205,7 @@ function expectSectionCharacteristics(trimmed: PeFile, original: PeFile) {
   for (const section of trimmed.sections) {
     if (isCut(section)) {
       const { rawSize, rawPointer, characteristics } = section;
-      expect({ rawSize, rawPointer, accessRights: (characteristics & accessRightsMask) >>> 0 }).toEqual({ rawSize: 0, rawPointer: 0, accessRights: 0 });
+      expect({ rawSize, rawPointer, accessRights: (characteristics & accessRightsMask) >>> 0 }).toEqual({ rawSize: 0, rawPointer: 0, accessRights: canBeRead });
       continue;
     }
     const source = original.sections.find(candidate => contains(candidate, section.address))!;
@@ -261,6 +222,19 @@ function expectNoRelocationIn(cutSections: PeSection[], pe: PeFile) {
     expect(cutSections.filter(section => contains(section, page))).toEqual([]);
     at += blockBytes;
   }
+}
+
+function relocatedAddressesOf(pe: PeFile) {
+  const blocks = pe.directoryBytes(baseRelocationDirectory);
+  const addresses: number[] = [];
+  for (let at = 0; at < blocks.length; at += blocks.readUInt32LE(at + 4)) {
+    expect(at % 4).toBe(0);
+    for (let entry = at + 8; entry < at + blocks.readUInt32LE(at + 4); entry += 2) {
+      const word = blocks.readUInt16LE(entry);
+      if (word >> 12) addresses.push(blocks.readUInt32LE(at) + (word & 0xfff));
+    }
+  }
+  return addresses;
 }
 
 function expectCodeViewEntries(pe: PeFile) {
@@ -305,7 +279,7 @@ export function expectSoundPe({ folder, table, removed, retainedAddresses, trimm
   expect(trimmed.sections.length).toBeLessThanOrEqual(maxSectionCount);
   expectContiguousSections(trimmed);
   expectSectionCharacteristics(trimmed, original);
-  const cutSections = trimmed.sections.filter(isCut);
+  const cutSections = [...trimmed.sections.filter(isCut), ...trimmed.sections.flatMap(cutEndOf)];
   expectNoRelocationIn(cutSections, trimmed);
   const codeViewEntries = expectCodeViewEntries(trimmed);
 
@@ -313,13 +287,18 @@ export function expectSoundPe({ folder, table, removed, retainedAddresses, trimm
   const trimmedImage = peImage(join(folder, trimmedName));
   const expectUnchanged = (start: number, length: number) => expect(trimmedImage.bytes(start, length)).toEqual(originalImage.bytes(start, length));
   const removedIndexes = new Set(removed.map(indexOf));
+  const isRemoved = (range: TrimTable["ranges"][number]) => table.sets[range.set]!.every(feature => removedIndexes.has(feature));
   let filledBytes = 0;
   for (const range of table.ranges) {
-    if (table.sets[range.set]!.every(feature => removedIndexes.has(feature))) filledBytes += expectFilledBytes(trimmed, range, originalImage.isArm64);
+    if (isRemoved(range)) filledBytes += expectFilledBytes(trimmed, range, originalImage.isArm64);
     else expectUnchanged(range.start, range.end - range.start);
   }
   for (const address of retainedAddresses) expectUnchanged(address, 16);
-  return { cutSectionCount: cutSections.length, codeViewEntries, filledBytes };
+  const removedRanges = table.ranges.filter(isRemoved);
+  const isInRemovedRange = (address: number) => removedRanges.some(({ start, end }) => start <= address && address < end);
+  expect(relocatedAddressesOf(trimmed)).toEqual(relocatedAddressesOf(original).filter(address => !isInRemovedRange(address)));
+  const functionEntries = expectFunctionTableWithout(trimmed, original, isInRemovedRange);
+  return { cutSectionCount: cutSections.length, codeViewEntries, filledBytes, functionEntries };
 }
 
 const featureNames = new Map(model.features.map(feature => [feature.index, feature.name]));

@@ -8,6 +8,8 @@
 //! (`$crate`) injected by the `macro_rules!` wrappers in `bun_clap`. Use
 //! `bun_clap::parse_param!` / `bun_clap::param!` / `bun_clap::parse_params!` instead.
 
+#![forbid(unsafe_code)]
+
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::quote;
@@ -145,14 +147,13 @@ fn parse_param(line: &[u8]) -> Result<Param, ParseParamError> {
     let mut param_str = it.next().ok_or(ParseParamError::NoParamFound)?;
 
     let short_name: Option<u8> = if !param_str.starts_with(b"--") && param_str.starts_with(b"-") {
-        found_comma = param_str[param_str.len() - 1] == b',';
-        if found_comma {
-            param_str = &param_str[..param_str.len() - 1];
+        if let [rest @ .., b','] = param_str {
+            found_comma = true;
+            param_str = rest;
         }
-        if param_str.len() != 2 {
+        let &[_, short] = param_str else {
             return Err(ParseParamError::InvalidShortParam);
-        }
-        let short = param_str[1];
+        };
         if !found_comma {
             let mut res = parse_param_rest(it.rest());
             res.names.short = Some(short);
@@ -165,7 +166,7 @@ fn parse_param(line: &[u8]) -> Result<Param, ParseParamError> {
     };
 
     if param_str.starts_with(b"--") {
-        if param_str[param_str.len() - 1] == b',' {
+        if param_str.last() == Some(&b',') {
             return Err(ParseParamError::TrailingComma);
         }
     } else if found_comma {
@@ -188,9 +189,9 @@ fn parse_long_names(param_str: &[u8]) -> Names {
     let alias_count = param_str.iter().filter(|&&c| c == b'/').count();
 
     if alias_count == 0 {
-        if param_str.starts_with(b"--") {
+        if let Some(rest) = param_str.strip_prefix(b"--") {
             return Names {
-                long: Some(to_string(&param_str[2..])),
+                long: Some(to_string(rest)),
                 ..Default::default()
             };
         }
@@ -200,13 +201,13 @@ fn parse_long_names(param_str: &[u8]) -> Names {
     let mut primary: Option<String> = None;
     let mut aliases: Vec<String> = Vec::with_capacity(alias_count);
     for name_part in param_str.split(|&b| b == b'/') {
-        if !name_part.starts_with(b"--") {
+        let Some(name) = name_part.strip_prefix(b"--") else {
             continue;
-        }
+        };
         if primary.is_none() {
-            primary = Some(to_string(&name_part[2..]));
+            primary = Some(to_string(name));
         } else {
-            aliases.push(to_string(&name_part[2..]));
+            aliases.push(to_string(name));
         }
     }
 
@@ -275,13 +276,7 @@ fn byte_str_b(s: &[u8]) -> LitByteStr {
     LitByteStr::new(s, Span::call_site())
 }
 
-/// 1:1 port of `bun_core::output::pretty_fmt_runtime` — rewrites Bun's `<tag>`
-/// colour markup to ANSI escape sequences when `is_enabled`, or strips it when
-/// not. Run here at macro-expansion time with `is_enabled = false` so each param
-/// description's tag-stripped form (`Help::msg_plain`) is a `const` byte literal
-/// in rodata. The ANSI form is *not* baked in — it is rare (only `bun --help` on
-/// a colour TTY) and would otherwise roughly triple the help-string rodata, so
-/// `bun_clap::pretty_help_desc` derives it from `Help::msg` on demand instead.
+/// Rewrites Bun's `<tag>` colour markup to ANSI escape sequences when `is_enabled`, or strips it when not.
 fn pretty_rewrite(fmt: &[u8], is_enabled: bool) -> Vec<u8> {
     use bun_output_tags::{RESET, color_for_bytes};
     let mut out: Vec<u8> = Vec::with_capacity(fmt.len() * 2);
@@ -330,11 +325,7 @@ fn pretty_rewrite(fmt: &[u8], is_enabled: bool) -> Vec<u8> {
                     is_reset = true;
                     ""
                 } else {
-                    // Unknown tag: `pretty_fmt_runtime` (the path this replaces)
-                    // drops it silently. Match
-                    // the lenient runtime behaviour — a compile error would be
-                    // stricter than what shipped, and param specs don't carry
-                    // unknown tags anyway.
+                    // Unknown tags are dropped.
                     ""
                 };
                 if is_enabled {
@@ -355,10 +346,7 @@ fn pretty_rewrite(fmt: &[u8], is_enabled: bool) -> Vec<u8> {
 }
 
 fn emit_param(krate: &Path, p: &Param) -> TokenStream2 {
-    let msg = byte_str(&p.id.msg);
-    // Precompute only the tag-stripped form (the non-TTY help path needs it ready
-    // without a TTY check); the ANSI form is derived lazily from `msg` by
-    // `bun_clap::pretty_help_desc`, so it stays out of rodata.
+    let msg = byte_str_b(&pretty_rewrite(p.id.msg.as_bytes(), true));
     let msg_plain = byte_str_b(&pretty_rewrite(p.id.msg.as_bytes(), false));
     let value = byte_str(&p.id.value);
 

@@ -6,12 +6,14 @@ mod output;
 mod wrapping;
 
 use bun_core::round_trip::Written;
-use bun_deflate::encoder::{Block, Effort, Method, Parser, Scratch, Window};
+use bun_deflate::encoder::{
+    AllowedCodes, Block, Effort, InputEnd, Method, Parser, Scratch, Window,
+};
 pub use bun_deflate::{Error, Result};
 use bun_deflate::{copy_prefix, gzip};
 
 use crate::deflate::{Container, round_trip};
-use crate::format::MAX_WINDOW_BITS;
+use crate::format::{MAX_STORED_LEN, MAX_WINDOW_BITS};
 use bit_writer::SLACK;
 use block::Stream;
 pub use output::Output;
@@ -23,6 +25,7 @@ use wrapping::{ZLIB_HEADER_LEN, gzip_header, gzip_trailer, zlib_header, zlib_tra
 pub struct Level(u8);
 
 impl Level {
+    pub const STORE: Self = Self(0);
     pub const DEFAULT: Self = Self(6);
     pub const MAX: u8 = 12;
 
@@ -47,6 +50,11 @@ pub fn compress_bound(input_len: usize, container: Container) -> usize {
     input_len.saturating_add(header_len + 5 * blocks + SLACK)
 }
 
+/// The same for a raw stream at [`Level::STORE`], or a part of one, which ends with an empty block.
+pub fn stored_bound(input_len: usize) -> usize {
+    input_len.saturating_add(5 * (input_len / MAX_STORED_LEN + 2) + SLACK)
+}
+
 pub fn compress_to_vec(input: &[u8], container: Container, level: Level) -> Result<Vec<u8>> {
     let limit = compress_bound(input.len(), container);
     let mut vec = Vec::new();
@@ -69,20 +77,45 @@ pub struct Compressor {
 
 impl Compressor {
     /// Returns how many bytes it wrote. It may take up to 8 bytes more room than that.
-    #[inline(never)]
     pub fn compress(
+        &mut self,
+        input: &[u8],
+        container: Container,
+        level: Level,
+        output: Output<'_>,
+    ) -> Result<usize> {
+        self.write(input, container, level, output, Written::Whole)
+    }
+
+    /// The same for a raw stream that has not ended: more blocks can follow its last, empty one, whose 5 bytes [`compress_bound`] does not count.
+    pub fn compress_part(
+        &mut self,
+        input: &[u8],
+        level: Level,
+        output: Output<'_>,
+    ) -> Result<usize> {
+        self.write(input, Container::Raw, level, output, Written::Flushed)
+    }
+
+    #[inline(never)]
+    fn write(
         &mut self,
         input: &[u8],
         container: Container,
         Level(level): Level,
         output: Output<'_>,
+        extent: Written,
     ) -> Result<usize> {
-        bun_removable_features::removable_definition!(LibdeflateCompressor, Self::compress);
+        bun_removable_features::removable_definition!(LibdeflateCompressor, Self::write);
         let mut sink = Sink::new(output);
         let mut wrap = |header: &[u8], trailer: &[u8]| {
             sink.write(0, header)?;
-            let mut stream = Stream::new(&mut sink, header.len());
+            let is_whole = extent == Written::Whole;
+            let mut stream = Stream::new(&mut sink, header.len(), is_whole);
             self.deflate(level, input, &mut stream)?;
+            if !is_whole {
+                stream.write_stored(&[], false)?;
+            }
             let end = stream.end();
             sink.write(end, trailer)?;
             Ok(end + trailer.len())
@@ -93,7 +126,7 @@ impl Compressor {
             Container::Gzip => wrap(&gzip_header(level), &gzip_trailer(input)),
         };
         if let Some(stream) = written.ok().and_then(|len| sink.bytes().get(..len)) {
-            round_trip(container, MAX_WINDOW_BITS, &[]).check(input, stream, Written::Whole);
+            round_trip(container, MAX_WINDOW_BITS, &[]).check(input, stream, extent);
         }
         sink.finish(written.unwrap_or(0));
         written
@@ -106,7 +139,8 @@ impl Compressor {
         }
 
         let effort = match level {
-            1..=4 => Effort::Low,
+            1 => Effort::LowerInText,
+            2..=4 => Effort::Low,
             5..=6 => Effort::Medium,
             7 => Effort::High,
             8..=9 => Effort::Highest,
@@ -114,6 +148,7 @@ impl Compressor {
         };
         let min_len = if level == 1 { 4 } else { 3 };
         let method = Method::Matches { effort, min_len };
+        let codes = AllowedCodes::FixedOrDynamic;
         let (window, block) = (&mut self.window, &mut self.block);
         window.size = 1 << 15;
         window.clear();
@@ -125,10 +160,11 @@ impl Compressor {
             if Scratch::has_memory_for(method, input.len()) {
                 scratch.lend_memory(window, parser, block);
                 copy_prefix(window.extend(input.len()), input);
-                let result = match parser.parse(method, window, true, false, scratch, block) {
-                    Some(()) => stream.write_tokens(input, block, scratch, true),
-                    None => Err(Error::InsufficientSpace),
-                };
+                let result =
+                    match parser.parse(method, window, InputEnd::Reached, codes, scratch, block) {
+                        Some(()) => stream.write_tokens(input, block, scratch, true),
+                        None => Err(Error::InsufficientSpace),
+                    };
                 scratch.take_memory(window, parser, block);
                 return result;
             }
@@ -148,8 +184,12 @@ impl Compressor {
                     return stream.write_tokens(unwritten, block, scratch, true);
                 }
                 if block.has_room(window.lookahead()) {
+                    let input_end = match unread {
+                        [] => InputEnd::Reached,
+                        _ => InputEnd::Ahead,
+                    };
                     parser
-                        .parse(method, window, unread.is_empty(), false, scratch, block)
+                        .parse(method, window, input_end, codes, scratch, block)
                         .ok_or(Error::InsufficientSpace)?;
                     if !block.has_ended() {
                         continue;

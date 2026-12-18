@@ -138,6 +138,20 @@ devAndProductionTest("inline script and styles appear", {
   },
 });
 // TODO: revive production
+devTest("standard decorators runtime import", {
+  files: {
+    "index.html": emptyHtmlFile({ styles: [], scripts: ["index.js"] }),
+    "index.js": `
+      const double = () => ({ init: value => value * 2 });
+      class A { @double accessor a = 1; }
+      console.log("a = " + new A().a);
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("a = 2");
+  },
+});
 devTest("using runtime import", {
   files: {
     "index.html": emptyHtmlFile({

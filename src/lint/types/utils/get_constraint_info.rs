@@ -5,23 +5,33 @@ use crate::types::{SyntaxKind, Type};
 
 /// `ConstraintTypeInfo`
 #[derive(Copy, Clone, Debug)]
-pub struct ConstraintTypeInfo<'a> {
-    /// The type itself if it isn't a type parameter. `None` for a type parameter without a constraint.
-    pub constraint_type: Option<Type<'a>>,
-    pub is_type_parameter: bool,
+pub enum ConstraintTypeInfo<'a> {
+    /// A type parameter without a constraint.
+    Unconstrained,
+    /// The constraint of a type parameter.
+    Constrained(Type<'a>),
+    /// The type itself, which isn't a type parameter.
+    NonGeneric(Type<'a>),
+}
+
+impl<'a> ConstraintTypeInfo<'a> {
+    /// `constraintType`
+    pub fn constraint_type(self) -> Option<Type<'a>> {
+        match self {
+            ConstraintTypeInfo::Unconstrained => None,
+            ConstraintTypeInfo::Constrained(ty) | ConstraintTypeInfo::NonGeneric(ty) => Some(ty),
+        }
+    }
 }
 
 /// `getConstraintInfo(checker, type)`: whether the type is a type parameter, and its constraint.
 pub fn get_constraint_info(ty: Type<'_>) -> ConstraintTypeInfo<'_> {
-    match is_type_parameter(ty) {
-        true => ConstraintTypeInfo {
-            constraint_type: ty.get_base_constraint_of_type(),
-            is_type_parameter: true,
-        },
-        false => ConstraintTypeInfo {
-            constraint_type: Some(ty),
-            is_type_parameter: false,
-        },
+    if !is_type_parameter(ty) {
+        return ConstraintTypeInfo::NonGeneric(ty);
+    }
+    match ty.get_base_constraint_of_type() {
+        Some(constraint) => ConstraintTypeInfo::Constrained(constraint),
+        None => ConstraintTypeInfo::Unconstrained,
     }
 }
 

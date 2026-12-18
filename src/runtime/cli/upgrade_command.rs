@@ -1,8 +1,11 @@
 use bun_collections::VecExt;
-use std::io::Write as _;
+use std::sync::Arc;
 
 use bun_alloc::Arena as Bump;
+use bun_archive::input::Input;
 use bun_core::MutableString;
+use bun_core::UnwrapOrOom as _;
+use bun_core::fmt::PushFmt as _;
 use bun_core::{self, Environment, Global, Output, Progress, fmt as bun_fmt};
 use bun_core::{ZStr, strings};
 use bun_dotenv as DotEnv;
@@ -13,7 +16,6 @@ use bun_paths::{self, SEP_STR};
 use bun_resolver::fs;
 use bun_sys as sys;
 use bun_url::URL;
-use bun_which::which;
 use bun_wyhash::hash;
 
 use crate::api::bun::process::Status;
@@ -32,11 +34,11 @@ fn build_argv(parts: &[&[u8]]) -> Vec<Box<[u8]>> {
 // the un-exported `fs_full` module. Shim it locally — open
 // `RealFS::tmpdir_path()` as a `sys::Dir`, mirroring `RealFS::open_tmp_dir`.
 pub(crate) trait FileSystemTmpdirExt {
-    fn tmpdir(&self) -> crate::Result<sys::Dir>;
+    fn tmpdir(&self) -> sys::Result<sys::Dir>;
 }
 impl FileSystemTmpdirExt for fs::FileSystem {
-    fn tmpdir(&self) -> crate::Result<sys::Dir> {
-        sys::Dir::open(fs::RealFS::tmpdir_path()).map_err(Into::into)
+    fn tmpdir(&self) -> sys::Result<sys::Dir> {
+        sys::Dir::open(fs::RealFS::tmpdir_path())
     }
 }
 
@@ -58,25 +60,19 @@ pub(crate) struct Version {
 }
 
 impl Version {
-    pub(crate) fn name(&self) -> Option<Vec<u8>> {
+    pub(crate) fn name(&self) -> Vec<u8> {
         if self.tag.len() <= b"bun-v".len() || !self.tag.starts_with(b"bun-v") {
             if &*self.tag == b"canary" {
                 use crate::cli as Cli;
-                let mut out = Vec::new();
                 let start_time = Cli::start_time();
                 let bytes = &start_time.to_ne_bytes()[..];
-                write!(
-                    &mut out,
-                    "bun-canary-timestamp-{}",
-                    bun_fmt::hex_int_lower::<16>(hash(bytes)),
-                )
-                .expect("oom");
-                return Some(out);
+                let hash = bun_fmt::hex_int_lower::<16>(hash(bytes));
+                return format!("bun-canary-timestamp-{hash}").into_bytes();
             }
-            return Some(self.tag.to_vec());
+            return self.tag.to_vec();
         }
 
-        Some(self.tag[b"bun-v".len()..].to_vec())
+        self.tag[b"bun-v".len()..].to_vec()
     }
 
     // "windows" not "win32"; Android folds to "linux" (`SUFFIX_ABI` below adds
@@ -159,7 +155,7 @@ impl UpgradeCommand {
 
     pub(crate) fn get_latest_version<const SILENT: bool>(
         env_loader: &mut DotEnv::Loader,
-        mut refresher: Option<&mut Progress::Progress>,
+        refresher: &mut Progress::Progress,
         use_profile: bool,
     ) -> crate::Result<Option<Version>> {
         let mut headers_buf: Vec<u8> = Self::DEFAULT_GITHUB_HEADERS.to_vec();
@@ -175,7 +171,7 @@ impl UpgradeCommand {
                 length: u32::try_from(b"application/vnd.github.v3+json".len()).expect("int cast"),
             },
         };
-        header_entries.append(accept).expect("oom");
+        header_entries.append(accept).unwrap_or_oom();
 
         // Incase they're using a GitHub proxy in e.g. China
         let mut github_api_domain: &[u8] = b"api.github.com";
@@ -188,12 +184,10 @@ impl UpgradeCommand {
         // `AsyncHTTP::init_sync` wants `URL<'static>` / `&'static [u8]`, so back
         // the buffers in the process-lifetime CLI arena.
         let url_buf: &'static mut Vec<u8> = crate::cli::cli_arena().alloc(Vec::new());
-        write!(
-            url_buf,
+        url_buf.push_fmt(format_args!(
             "https://{}/repos/Jarred-Sumner/bun-releases-for-updater/releases/latest",
             bstr::BStr::new(github_api_domain),
-        )
-        .expect("oom");
+        ));
         let api_url = URL::parse(&url_buf[..]);
 
         if let Some(access_token) = env_loader
@@ -203,13 +197,11 @@ impl UpgradeCommand {
         {
             if !access_token.is_empty() {
                 headers_buf.clear();
-                write!(
-                    &mut headers_buf,
+                headers_buf.push_fmt(format_args!(
                     "{}AuthorizationBearer {}",
                     bstr::BStr::new(Self::DEFAULT_GITHUB_HEADERS),
                     bstr::BStr::new(access_token),
-                )
-                .expect("oom");
+                ));
                 header_entries
                     .append(headers::Entry {
                         name: HTTP::ETag::StringPointer {
@@ -226,14 +218,12 @@ impl UpgradeCommand {
                                 .expect("int cast"),
                         },
                     })
-                    .expect("oom");
+                    .unwrap_or_oom();
             }
         }
 
-        let http_proxy = env_loader.get_http_proxy_for(&api_url);
-
         let metadata_body: &'static mut MutableString =
-            crate::cli::cli_arena().alloc(MutableString::init(2048)?);
+            crate::cli::cli_arena().alloc(MutableString::init(2048));
         let headers_buf: &'static [u8] = crate::cli::cli_dupe(&headers_buf);
 
         let mut async_http = HTTP::AsyncHTTP::init_sync(
@@ -242,14 +232,13 @@ impl UpgradeCommand {
             header_entries,
             headers_buf,
             b"",
-            http_proxy,
             HTTP::ProxySettings::from_env(env_loader),
             HTTP::FetchRedirect::Follow,
         );
         async_http.client.flags.reject_unauthorized = env_loader.get_tls_reject_unauthorized();
 
         if !SILENT {
-            async_http.client.progress = refresher.as_deref_mut();
+            async_http.client.progress = Some(&mut *refresher);
         }
         let response = async_http.send_sync(metadata_body)?;
 
@@ -262,22 +251,21 @@ impl UpgradeCommand {
             _ => return Err(crate::Error::HTTPError),
         }
 
-        let mut log = bun_ast::Log::init();
+        let log = bun_ast::Log::init();
         let source =
             bun_ast::Source::init_path_string(b"releases.json", metadata_body.list.as_slice());
         bun_ast::initialize_store();
         // `JSON::parse_utf8` needs a bump arena; this is a one-shot
         // CLI path so use the process-lifetime CLI arena.
         let bump: &'static Bump = crate::cli::cli_arena();
-        let expr = match JSON::parse_utf8(&source, &mut log, bump) {
+        let expr = match JSON::parse_utf8(&source, &log, bump) {
             Ok(e) => e,
             Err(err) => {
                 if !SILENT {
-                    let refresher = refresher.expect("infallible: progress active");
                     refresher.end();
                     refresher.refresh();
 
-                    if log.errors > 0 {
+                    if log.has_errors() {
                         let _ = log.print(Output::error_writer());
                         Global::exit(1);
                     } else {
@@ -293,9 +281,8 @@ impl UpgradeCommand {
             }
         };
 
-        if log.errors > 0 {
+        if log.has_errors() {
             if !SILENT {
-                let refresher = refresher.expect("infallible: progress active");
                 refresher.end();
                 refresher.refresh();
 
@@ -315,7 +302,6 @@ impl UpgradeCommand {
 
         if !expr.is_object() {
             if !SILENT {
-                let refresher = refresher.expect("infallible: progress active");
                 refresher.end();
                 refresher.refresh();
 
@@ -337,7 +323,6 @@ impl UpgradeCommand {
 
         if version.tag.is_empty() {
             if !SILENT {
-                let refresher = refresher.expect("infallible: progress active");
                 refresher.end();
                 refresher.refresh();
 
@@ -421,8 +406,7 @@ impl UpgradeCommand {
 
                         if let Some(size_) = asset.as_property(b"size") {
                             if let bun_ast::ExprData::ENumber(n) = &size_.expr.data {
-                                version.size =
-                                    u32::try_from(((n.value().ceil()) as i32).max(0)).unwrap();
+                                version.size = (n.value().ceil() as i32).max(0).unsigned_abs();
                             }
                         }
                         return Ok(Some(version));
@@ -432,16 +416,13 @@ impl UpgradeCommand {
         }
 
         if !SILENT {
-            let refresher = refresher.expect("infallible: progress active");
             refresher.end();
             refresher.refresh();
-            if let Some(name) = version.name() {
-                bun_core::pretty_errorln!(
-                    "Bun v{} is out, but not for this platform ({}) yet.",
-                    bstr::BStr::new(&name),
-                    Version::TRIPLET
-                );
-            }
+            bun_core::pretty_errorln!(
+                "Bun v{} is out, but not for this platform ({}) yet.",
+                bstr::BStr::new(&version.name()),
+                Version::TRIPLET
+            );
 
             Global::exit(0);
         }
@@ -521,7 +502,7 @@ impl UpgradeCommand {
         fs::FileSystem::init(None)?;
         let filesystem = fs::FileSystem::get();
         let mut env_loader = DotEnv::Loader::init();
-        env_loader.load_process()?;
+        env_loader.load_process();
 
         let use_canary: bool = 'brk: {
             let default_use_canary = Environment::IS_CANARY;
@@ -541,11 +522,8 @@ impl UpgradeCommand {
             let refresher = &mut Progress::Progress::default();
             refresher.start(b"Fetching version tags", 0);
 
-            let Some(version) = Self::get_latest_version::<false>(
-                &mut env_loader,
-                Some(&mut *refresher),
-                use_profile,
-            )?
+            let Some(version) =
+                Self::get_latest_version::<false>(&mut env_loader, refresher, use_profile)?
             else {
                 return Ok(0);
             };
@@ -554,33 +532,26 @@ impl UpgradeCommand {
             refresher.refresh();
 
             if !Environment::IS_CANARY {
-                if version.name().is_some() && version.is_current() {
+                if version.is_current() {
                     bun_core::pretty_errorln!(
                         "<r><green>Congrats!<r> You're already on the latest version of Bun <d>(which is v{})<r>",
-                        bstr::BStr::new(&version.name().unwrap())
+                        bstr::BStr::new(&version.name())
                     );
                     Global::exit(0);
                 }
             }
 
-            if version.name().is_none() {
-                bun_core::pretty_errorln!(
-                    "<r><red>error:<r> Bun versions are currently unavailable (the latest version name didn't match the expected format)"
-                );
-                Global::exit(1);
-            }
-
             if !Environment::IS_CANARY {
                 bun_core::pretty_errorln!(
                     "<r><b>Bun <cyan>v{}<r> is out<r>! You're on <blue>v{}<r>\n",
-                    bstr::BStr::new(&version.name().unwrap()),
+                    bstr::BStr::new(&version.name()),
                     Global::package_json_version
                 );
             } else {
                 bun_core::pretty_errorln!(
                     "<r><b>Downgrading from Bun <blue>{}-canary<r> to Bun <cyan>v{}<r><r>\n",
                     Global::package_json_version,
-                    bstr::BStr::new(&version.name().unwrap())
+                    bstr::BStr::new(&version.name())
                 );
             }
             Output::flush();
@@ -602,16 +573,14 @@ impl UpgradeCommand {
 
         let zip_url_bytes = core::mem::take(&mut version.zip_url);
         let zip_url = URL::parse(&zip_url_bytes);
-        let http_proxy = env_loader.get_http_proxy_for(&zip_url);
-
         {
             let refresher = &mut Progress::Progress::default();
             refresher.start(b"Downloading", version.size as usize);
             refresher.root().unit.set(Progress::Unit::Bytes);
             refresher.refresh();
             // Store in the process-lifetime CLI arena.
-            let zip_file_buffer: &'static mut MutableString = crate::cli::cli_arena()
-                .alloc(MutableString::init(version.size.max(1024) as usize)?);
+            let zip_file_buffer: &'static mut MutableString =
+                crate::cli::cli_arena().alloc(MutableString::init(version.size.max(1024) as usize));
 
             let mut async_http = HTTP::AsyncHTTP::init_sync(
                 HTTP::Method::GET,
@@ -619,7 +588,6 @@ impl UpgradeCommand {
                 headers::EntryList::default(),
                 b"",
                 b"",
-                http_proxy,
                 HTTP::ProxySettings::from_env(&env_loader),
                 HTTP::FetchRedirect::Follow,
             );
@@ -667,7 +635,7 @@ impl UpgradeCommand {
                 Global::exit(1);
             }
 
-            let version_name = version.name().unwrap();
+            let version_name = version.name();
 
             if version_name.is_empty()
                 || version_name.as_slice() == b"."
@@ -723,176 +691,25 @@ impl UpgradeCommand {
             let tmpdir_z: &ZStr = &tmpdir_path;
             let _ = sys::chdir(tmpdir_z);
 
-            let tmpname: &ZStr = bun_core::zstr!("bun.zip");
             let exe: &[u8] = if use_profile {
                 Self::PROFILE_EXE_SUBPATH.as_bytes()
             } else {
                 Self::EXE_SUBPATH.as_bytes()
             };
 
-            let zip_file = match sys::Tmpfile::open(
-                &save_dir,
-                tmpname,
-                sys::O::WRONLY | sys::O::CREAT | sys::O::TRUNC,
-                0o644,
-            ) {
-                Ok(f) => f,
-                Err(err) => {
-                    bun_core::pretty_errorln!(
-                        "<r><red>error:<r> Failed to open temp file {}",
-                        bstr::BStr::new(err.name())
-                    );
-                    Global::exit(1);
-                }
-            };
-
-            if let Err(err) = zip_file.file.write_all(bytes) {
+            let zip = Input::Memory(Arc::new(core::mem::take(&mut zip_file_buffer.list)));
+            // The executable has to run for all who share the installation.
+            let umask = sys::umask(0o022);
+            let unzipped =
+                bun_archive::zip::extract(zip, tmpdir_z.as_bytes(), None, None, <_>::default());
+            sys::umask(umask);
+            if let Err(err) = unzipped {
+                let _ = save_dir.delete_children();
                 bun_core::pretty_errorln!(
-                    "<r><red>error:<r> Failed to write to temp file {}",
-                    bstr::BStr::new(err.name())
+                    "<r><red>error:<r> Failed to unzip the download: {}",
+                    bun_fmt::EscapeControlChars(err)
                 );
                 return Ok(1);
-            }
-
-            {
-                let tmpname = zip_file.close();
-
-                #[cfg(unix)]
-                {
-                    let Some(unzip_exe) = which(
-                        env_loader.map.get(b"PATH").unwrap_or(b""),
-                        filesystem.top_level_dir(),
-                        b"unzip",
-                    ) else {
-                        bun_core::pretty_errorln!(
-                            "<r><red>error:<r> Failed to locate \"unzip\" in PATH. bun upgrade needs \"unzip\" to work."
-                        );
-                        return Ok(1);
-                    };
-
-                    // We could just embed libz2
-                    // however, we want to be sure that xattrs are preserved
-                    // xattrs are used for codesigning
-                    // it'd be easy to mess that up
-                    let unzip_argv: [&[u8]; 4] =
-                        [unzip_exe.as_bytes(), b"-q", b"-o", tmpname.as_bytes()];
-
-                    let unzip_result = match spawn_sync::spawn(&spawn_sync::Options {
-                        argv: build_argv(&unzip_argv),
-                        envp: None,
-                        cwd: Box::<[u8]>::from(tmpdir_z.as_bytes()),
-                        stdin: spawn_sync::SyncStdio::Inherit,
-                        stdout: spawn_sync::SyncStdio::Inherit,
-                        stderr: spawn_sync::SyncStdio::Inherit,
-                        ..Default::default()
-                    }) {
-                        Ok(Ok(r)) => r,
-                        Ok(Err(err)) => {
-                            bun_core::pretty_errorln!(
-                                "<r><red>error:<r> Failed to spawn unzip: {}",
-                                bstr::BStr::new(err.name())
-                            );
-                            return Ok(1);
-                        }
-                        Err(err) => {
-                            bun_core::pretty_errorln!(
-                                "<r><red>error:<r> Failed to spawn unzip: {}",
-                                err.name()
-                            );
-                            return Ok(1);
-                        }
-                    };
-
-                    match unzip_result.status {
-                        Status::Exited(e) if e.code == 0 => {}
-                        Status::Exited(e) => {
-                            bun_core::pretty_errorln!(
-                                "<r><red>error:<r> unzip failed with exit code {}",
-                                e.code
-                            );
-                            return Ok(1);
-                        }
-                        other => {
-                            bun_core::pretty_errorln!("<r><red>error:<r> unzip failed: {}", other);
-                            return Ok(1);
-                        }
-                    }
-                }
-                #[cfg(windows)]
-                {
-                    // Run a powershell script to unzip the file
-                    let mut unzip_script = Vec::new();
-                    write!(
-                        &mut unzip_script,
-                        "$global:ProgressPreference='SilentlyContinue';Expand-Archive -Path \"{}\" \"{}\" -Force",
-                        bun_fmt::escape_powershell(bstr::BStr::new(tmpname.as_bytes())),
-                        bun_fmt::escape_powershell(bstr::BStr::new(tmpdir_z.as_bytes())),
-                    )
-                    .expect("oom");
-
-                    let powershell_path = match which(
-                        bun_core::env_var::PATH.get().unwrap_or(b""),
-                        b"",
-                        b"powershell",
-                    ) {
-                        Some(p) => p,
-                        None => {
-                            let system_root = bun_core::env_var::SYSTEMROOT
-                                .get()
-                                .unwrap_or(b"C:\\Windows");
-                            let hardcoded_system_powershell = bun_paths::Path::resolve(&[
-                                system_root,
-                                b"System32\\WindowsPowerShell\\v1.0\\powershell.exe",
-                            ]);
-                            if !sys::exists(hardcoded_system_powershell.as_bytes()) {
-                                bun_core::pretty_errorln!(
-                                    "<r><red>error:<r> Failed to unzip {}: PowerShell is not installed.",
-                                    bstr::BStr::new(tmpname.as_bytes())
-                                );
-                                return Ok(1);
-                            }
-                            hardcoded_system_powershell
-                        }
-                    };
-
-                    let unzip_argv: [&[u8]; 6] = [
-                        powershell_path.as_bytes(),
-                        b"-NoProfile",
-                        b"-ExecutionPolicy",
-                        b"Bypass",
-                        b"-Command",
-                        &unzip_script,
-                    ];
-
-                    let spawn_res = spawn_sync::spawn(&spawn_sync::Options {
-                        argv: build_argv(&unzip_argv),
-                        envp: None,
-                        cwd: Box::<[u8]>::from(tmpdir_z.as_bytes()),
-                        stderr: spawn_sync::SyncStdio::Inherit,
-                        stdout: spawn_sync::SyncStdio::Inherit,
-                        stdin: spawn_sync::SyncStdio::Inherit,
-                        ..Default::default()
-                    });
-                    let spawn_res = match spawn_res {
-                        Ok(r) => r,
-                        Err(err) => {
-                            bun_core::pretty_errorln!(
-                                "<r><red>error:<r> Failed to spawn Expand-Archive on {}: {}",
-                                bstr::BStr::new(tmpname.as_bytes()),
-                                err.name()
-                            );
-                            return Ok(1);
-                        }
-                    };
-                    if let Err(err) = spawn_res {
-                        bun_core::pretty_errorln!(
-                            "<r><red>error:<r> Failed to run Expand-Archive on {}: {}",
-                            bstr::BStr::new(tmpname.as_bytes()),
-                            bstr::BStr::new(err.name())
-                        );
-                        return Ok(1);
-                    }
-                }
             }
             let unpacked = sys::DeleteTreeOnDrop::new(&save_dir_, version_name_z);
             {
@@ -1094,38 +911,30 @@ impl UpgradeCommand {
                 }
             }
 
-            #[cfg(windows)]
-            let mut outdated_filename: Option<bun_core::ZBox> = None;
-            #[cfg(not(windows))]
-            let outdated_filename: Option<()> = None;
-
             if env_loader.map.get(b"BUN_DRY_RUN").is_none() {
+                // TODO: left on disk. A running exe cannot be removed, and a subprocess to do it opens a terminal window that steals focus.
                 #[cfg(windows)]
-                {
+                let outdated_filename = {
                     // On Windows, we cannot replace the running executable directly.
                     // we rename the old executable to a temporary name, and then move the new executable to the old name.
                     // This is because Windows locks the executable while it's running.
-                    let mut buf = Vec::new();
-                    write!(
-                        &mut buf,
+                    let buf = format!(
                         "{}\\{}.outdated",
                         bstr::BStr::new(target_dirname),
                         bstr::BStr::new(target_filename.as_bytes())
                     )
-                    .expect("oom");
+                    .into_bytes();
                     // Owned NUL-terminated string.
-                    outdated_filename = Some(bun_core::ZBox::from_vec(buf));
-                    if let Err(err) = sys::rename(
-                        destination_executable_z,
-                        outdated_filename.as_deref().unwrap(),
-                    ) {
+                    let outdated_filename = bun_core::ZBox::from_vec(buf);
+                    if let Err(err) = sys::rename(destination_executable_z, &outdated_filename) {
                         bun_core::pretty_errorln!(
                             "<r><red>error:<r> Failed to rename current executable {}",
                             bstr::BStr::new(err.name())
                         );
                         return Ok(1);
                     }
-                }
+                    outdated_filename
+                };
 
                 if let Err(err) =
                     sys::move_file_z(save_dir.fd(), exe_z, target_dir.fd(), target_filename)
@@ -1133,12 +942,7 @@ impl UpgradeCommand {
                     #[cfg(windows)]
                     {
                         // Attempt to restore the old executable. If this fails, the user will be left without a working copy of bun.
-                        if sys::rename(
-                            outdated_filename.as_deref().unwrap(),
-                            destination_executable_z,
-                        )
-                        .is_err()
-                        {
+                        if sys::rename(&outdated_filename, destination_executable_z).is_err() {
                             Output::err_generic(
                                 "Failed to move the new version of Bun to {}: {}",
                                 (
@@ -1180,7 +984,7 @@ impl UpgradeCommand {
             {
                 let completions_argv: [&[u8]; 2] = [target_filename.as_bytes(), b"completions"];
 
-                let _ = env_loader.map.put(b"IS_BUN_AUTO_UPDATE", b"true");
+                env_loader.map.put(b"IS_BUN_AUTO_UPDATE", b"true");
                 let envp = env_loader.map.to_envp();
                 // Output is buffered and silently dropped along with any spawn error.
                 let _ = spawn_sync::spawn(&spawn_sync::Options {
@@ -1216,22 +1020,6 @@ impl UpgradeCommand {
             }
 
             Output::flush();
-
-            #[cfg(windows)]
-            {
-                if let Some(to_remove) = outdated_filename {
-                    // TODO: this file gets left on disk
-                    //
-                    // We should remove it, however we cannot remove an exe that is still running.
-                    // A prior approach was to spawn a subprocess to remove the file, but that
-                    // would open a terminal window, which steals user focus (even if minimized).
-                    let _ = to_remove;
-                }
-            }
-            #[cfg(not(windows))]
-            {
-                let _ = outdated_filename;
-            }
         }
 
         Ok(0)

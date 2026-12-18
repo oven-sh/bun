@@ -145,7 +145,6 @@ fn array_literal(global: &JSGlobalObject, list: JSValue, tag: types::Tag) -> JsR
         .bun_vm()
         .sql_state()
         .postgresql_context
-        .get()
         .array_literal_fn
         .get()
         .unwrap();
@@ -190,11 +189,7 @@ pub(crate) fn bind_and_execute(
     let mut iter = JSArrayIterator::init(values, global).map_err(js_error_to_postgres)?;
     let mut i: usize = 0;
     while let Some(value) = iter.next().map_err(js_error_to_postgres)? {
-        // User code can have read another ParameterDescription since `len`.
-        let tag = match i < len {
-            true => parameter_tag(statement, i),
-            false => types::Tag::text,
-        };
+        let tag = parameter_tag(statement, i);
         let awaits_text = connection.encode_more(|out| {
             if value.is_empty_or_undefined_or_null() {
                 out.extend_from_slice(&(-1i32).to_be_bytes());
@@ -247,12 +242,12 @@ fn write_binary_parameter(
     value: JSValue,
 ) -> bool {
     match tag {
-        types::Tag::bool if value.is_boolean() => out.push(value.as_boolean() as u8),
-        types::Tag::int4 if value.is_int32() => {
-            out.extend_from_slice(&value.as_int32().to_be_bytes())
+        types::Tag::bool if let Some(boolean) = value.get_boolean() => out.push(boolean as u8),
+        types::Tag::int4 if let Some(int) = value.get_int32() => {
+            out.extend_from_slice(&int.to_be_bytes())
         }
-        types::Tag::float8 if value.is_number() => {
-            out.extend_from_slice(&value.as_number().to_be_bytes())
+        types::Tag::float8 if let Some(number) = value.get_number() => {
+            out.extend_from_slice(&number.to_be_bytes())
         }
         types::Tag::bytea => {
             let Some(buffer) = value.as_array_buffer(global) else {

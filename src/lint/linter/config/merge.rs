@@ -56,6 +56,16 @@ pub(crate) struct RuleSetting {
     /// The rule's default options with no config file: `$defaultOptions` in `bun lint`'s default config. Options from a later
     /// setting are merged over them, the way ESLint merges options over a rule's `meta.defaultOptions`. Empty with a config file.
     pub(crate) defaults: Vec<Json>,
+    /// [`Written`], if `options` has more than the config says.
+    pub(crate) written: Option<Written>,
+}
+
+/// What the config itself says about a rule whose setting has implied options too.
+#[derive(Clone, Debug)]
+pub(crate) enum Written {
+    /// Nothing. The setting is only there for what's implied.
+    Nothing,
+    Options(Vec<Json>),
 }
 
 impl RuleSetting {
@@ -65,15 +75,17 @@ impl RuleSetting {
             Json::Array(items) => items,
             value => std::slice::from_ref(value),
         };
+        let (severity, options) = value.split_first()?;
         Some(RuleSetting {
             id: id.into(),
             plugin: Box::default(),
             builtin_plugin: None,
-            severity: severity_of(value.first()?)?,
-            options: value[1..].to_vec(),
-            has_only_severity: value.len() == 1,
+            severity: severity_of(severity)?,
+            options: options.to_vec(),
+            has_only_severity: options.is_empty(),
             yields: false,
             defaults: Vec::new(),
+            written: None,
         })
     }
 }

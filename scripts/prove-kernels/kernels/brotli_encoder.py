@@ -9,7 +9,7 @@ from z3 import And, BitVec, BitVecs, Implies, LShR, Not, Or, UDiv, UGE, ULE, ULT
 
 from prover.build import ROOT
 from prover.ir.engine import Cut, Loop, Loops, Note, NthLoop
-from prover.ir.memory import Cells, Hostile, Region, Struct, word
+from prover.ir.memory import Cells, ForAll, Hostile, Partial, Region, Struct, word
 from prover.ir.staged import resized
 from prover.values import formula, select
 
@@ -108,35 +108,25 @@ def find_switches(kernel, best):
 
 
 def sort_leaves(kernel, best):
-    """ASSUMED: the rows are initialized, which they are if a pass moves a leaf to each place."""
     leaves, sorted_, count = slice_("leaves", 8, 8), slice_("sorted", 8, 8, True), BitVec("count", 64)
-    rows, lanes = Cells(0, 2 * 3008, 2), 16 if best == AVX2 else 8
+    row, lanes = Partial(0, 1568, 0), 16 if best == AVX2 else 8
 
     def enter(s):
-        s.call(*leaves, count, resized(BitVec("like_shell_sort", 1), 8), *sorted_)
+        s.call(*leaves, count, *sorted_)
         return {"lens": And(ULT(leaves[1], 1 << 50), ULT(sorted_[1], 1 << 50))}
 
-    at = lambda s, name="at": s.offset(name, rows)
+    at = lambda s, name="at": s.offset(name, row)
     between = lambda a, b: lambda s: {"at": And(at(s) & 1 == 0, at(s, a) <= at(s), at(s) <= at(s, b))}
     steps = lambda name, step: lambda s: {name: And(s[name] & step - 1 == 0, ULT(s[name], 1024))}
-    left = lambda s: s["__end2"] - s["__begin2"]
-    are_rows = lambda s: And([Or(at(s, it) == 0, at(s, it) == 3008) for it in ("from", "to")])
+    filling = lambda s: steps("i", lanes)(s) | {"row": ForAll(row, lambda it: ULT(it - 64, 2 * s["i"]))}
     cuts = [
-        Loops("; i += kLeafLanes)", steps("i", lanes), up("i"), within="BrotliSortLeaves"),
+        NthLoop("i < count; i += kLeafLanes)", filling, up("i"), number=0),
+        NthLoop("i < count; i += kLeafLanes)", steps("i", lanes), up("i"), defined=["signs"]),
         Loop("first < count; first += kLeafGroup)", steps("first", 16), up("first")),
-        Loop("; at -= gap)", between("lowest", "ours"), at),
-        Loop("; at += gap)", between("ours", "highest"), lambda s: ~at(s)),
-        Loop("gap : {", lambda s: {"gaps": And(left(s) & 3 == 0, ULE(left(s), 20), are_rows(s))}, left),
+        Loop("; --at)", between("lowest", "ours"), at, defined=["group"]),
+        Loop("; ++at)", between("ours", "end"), lambda s: ~at(s), defined=["group"]),
     ]
-    return kernel(
-        "sort_leaves",
-        [leaves[0], sorted_[0]],
-        enter,
-        cuts,
-        nothing,
-        variables={"rows": lambda: [rows]},
-        dead=["highest ="],
-    )
+    return kernel("sort_leaves", [leaves[0], sorted_[0]], enter, cuts, nothing, variables={"row": lambda: [row]})
 
 
 def find_matches(kernel, best):
@@ -244,7 +234,7 @@ def find_matches(kernel, best):
             places=lambda s, done, whole: [whole, lambda at, it: Implies(done(at), ULT(it, 512))],
             theres=lambda s, done, _: [done, lambda _, it: ULE(it, s["last"])],
         ),
-        filled(1, backs=so_far, forths=lambda s, done, _: [done, lambda _, it: ULE(it, 32)]),
+        filled(1 if best else 4, backs=so_far, forths=lambda s, done, _: [done, lambda _, it: ULE(it, 32)]),
         filled(8, keys=so_far, theres=targets, **measured),
         filled(8),
     ]
@@ -258,17 +248,20 @@ def find_matches(kernel, best):
         Loop("hashed *= 2,", lambda s: {"hashed": And(hashed(s, s["n"]), UGE(s["hashed"], 3))}, up("hashed")),
         Loop("i + 2 * hashed < reach; i += 8)", small("i"), up("i")),
         Loop(
-            "i < high; i += 8)",
+            "i < high; i += 8,",
             lambda s: {"i": And(ULE(s["low"], s["i"]), ULT(s["i"], 1024))} | slots(s, s["total"] + s["i"] - s["low"]),
             up("i"),
         ),
         Loop("while (marked &&", lambda s: {"marked": ULE(s["marked"], 512)}, lambda s: s["marked"]),
         Loop(
-            "i < marked; i += 16)",
-            lambda s: {"i": And(s["i"] & 15 == 0, ULE(s["i"], 512), ULE(s["listed"], s["i"]))} | lower(s, s["listed"]),
+            "i < marked; i += 16,",
+            lambda s: {"i": And(s["i"] & 15 == 0, ULE(s["i"], 512), ULE(s["listed"], s["i"]))}
+            | {"index": And([it == resized(s["i"], 16) for it in s.lanes("index", 2)])}
+            | lower(s, s["listed"]),
             up("i"),
         ),
-        Loop("i < listed; i++)", lambda s: small("i")(s) | slots(s, s["total"] + s["i"]), up("i")),
+        Loop("i < listed; i++)", small("i"), up("i")),
+        Loop("i < listed; i += 8)", lambda s: small("i", 8)(s) | slots(s, s["total"] + s["i"]), up("i")),
         Loop("i < to; i++)", lambda s: {"i": UGE(s["i"], 8)}, up("i")),
         NthLoop("n < rung_count; n++)", seeding, up("n")),
         Loops("i < counts[n]; i += 4)", picking, up("i")),

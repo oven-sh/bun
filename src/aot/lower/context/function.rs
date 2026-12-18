@@ -3,10 +3,10 @@ use rustc_hash::FxHashMap;
 use super::FileLowering;
 use crate::builtins::id::BuiltinId;
 use crate::diagnostic_codes::Code;
-use crate::ir::generated::{BlockFrequency, BlockRole, ECMAMode, FunctionFlags};
+use crate::ir::generated::{BlockFrequency, ECMAMode, FunctionFlags};
 use crate::ir::{
-    BlockId, DeclaredType, Edge, FunctionBuilder, FunctionId, FunctionKey, Handler, Type, TypeId,
-    ValueId,
+    BlockId, DeclaredType, Edge, FunctionBuilder, FunctionId, FunctionKey, Handler, HandlerRole,
+    Type, TypeId, ValueId,
 };
 use crate::lower::appended_pieces::AppendedPiece;
 use crate::lower::captures;
@@ -18,6 +18,14 @@ use crate::lower::object::ListsInside;
 use crate::lower::scope::ScopeState;
 use crate::lower::self_tail_calls::SelfTailLoop;
 use crate::lower::super_calls::CheckOfClass;
+
+#[derive(Clone, Copy)]
+pub(in crate::lower) struct TypeofVariable {
+    pub(in crate::lower) symbol: bun_sema::bind::SymbolId,
+    /// The local after `typeof` and its value there, if the local is assigned somewhere.
+    pub(in crate::lower) assigned_operand: Option<(bun_sema::bind::SymbolId, ValueId)>,
+    pub(in crate::lower) is_operand_unchanged: bool,
+}
 
 /// The `require` of a site that a call of createRequire made. It requires the module, not the module object of the file.
 #[derive(Clone, Copy)]
@@ -56,9 +64,10 @@ pub(crate) struct FunctionLowering<'f, 'a, 'c, 'p, 's> {
     pub(in crate::lower) loose_loops: Vec<crate::lower::statement::LooseLoop>,
     pub(in crate::lower) self_tail_loop: Option<SelfTailLoop>,
     pub(in crate::lower) suspending_arm: Option<super::super::statement::SuspendingArm>,
+    pub(in crate::lower) known_case: Option<super::super::switch::KnownCase>,
     pub(in crate::lower) check_of_class: Option<CheckOfClass>,
     /// Variables declared by `var type = typeof value` in the statement lists around the current statement, and before it.
-    pub(in crate::lower) typeof_variables: smallvec::SmallVec<[bun_sema::bind::SymbolId; 4]>,
+    pub(in crate::lower) typeof_variables: smallvec::SmallVec<[TypeofVariable; 4]>,
     pub(in crate::lower) appended_pieces: smallvec::SmallVec<[AppendedPiece; 1]>,
     handler: Option<Handler>,
     position: u32,
@@ -67,8 +76,17 @@ pub(crate) struct FunctionLowering<'f, 'a, 'c, 'p, 's> {
 }
 
 impl<'f, 'a, 'c, 'p, 's> FunctionLowering<'f, 'a, 'c, 'p, 's> {
-    #[inline(always)]
+    #[inline(never)]
     pub(crate) fn begin(
+        file: &'f mut FileLowering<'a, 'c, 'p, 's>,
+        function: FunctionId,
+    ) -> FunctionLowering<'f, 'a, 'c, 'p, 's> {
+        FunctionLowering::begin_in_place(file, function)
+    }
+
+    /// `begin`, for the functions of the source. Only one function calls this, because it's large.
+    #[inline(always)]
+    pub(crate) fn begin_in_place(
         file: &'f mut FileLowering<'a, 'c, 'p, 's>,
         function: FunctionId,
     ) -> FunctionLowering<'f, 'a, 'c, 'p, 's> {
@@ -103,6 +121,7 @@ impl<'f, 'a, 'c, 'p, 's> FunctionLowering<'f, 'a, 'c, 'p, 's> {
             loose_loops: Vec::new(),
             self_tail_loop: None,
             suspending_arm: None,
+            known_case: None,
             check_of_class: None,
             typeof_variables: smallvec::SmallVec::new(),
             appended_pieces: smallvec::SmallVec::new(),
@@ -116,8 +135,14 @@ impl<'f, 'a, 'c, 'p, 's> FunctionLowering<'f, 'a, 'c, 'p, 's> {
         lowering
     }
 
-    #[inline(always)]
+    #[inline(never)]
     pub(crate) fn finish(self) {
+        self.finish_in_place();
+    }
+
+    /// See `begin_in_place`.
+    #[inline(always)]
+    pub(crate) fn finish_in_place(self) {
         debug_assert!(self.handler.is_none(), "every handler was left");
         debug_assert_eq!(self.nesting_depth, 0, "every nesting level was left");
         let FunctionLowering {
@@ -222,8 +247,8 @@ impl<'f, 'a, 'c, 'p, 's> FunctionLowering<'f, 'a, 'c, 'p, 's> {
         self.handler
     }
 
-    pub(crate) fn create_handler(&mut self, role: BlockRole, subject: Option<ValueId>) -> Handler {
-        self.builder.create_handler(role, subject, self.handler)
+    pub(crate) fn create_handler(&mut self, role: HandlerRole) -> Handler {
+        self.builder.create_handler(role, self.handler)
     }
 
     pub(crate) fn enter_handler(&mut self, handler: Handler) -> Option<Handler> {

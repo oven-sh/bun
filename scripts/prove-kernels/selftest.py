@@ -3,12 +3,13 @@
 
 import sys
 
-from z3 import And, BitVecVal, UGE, ULE
+from z3 import And, BitVec, BitVecs, BitVecVal, Extract, UGE, ULE, ULT
 
 from prover import arm64, difftest, x64
 from prover.build import clang_image
 from prover.engine import Cut, Kernel, NoProof, Run
 from prover.memory import Hostile, Tape
+from prover.proved import digest
 from prover.solve import prove
 
 EXPECTED = {
@@ -83,6 +84,10 @@ def main():
     wrong += unnoticed_mutants(
         arm64, "8c0109ab 40214ffa 0b000054 c825c1ad 447d50b3 5446a16e da22014e 0c001037 c0035fd6"
     )
+    a, b = BitVecs("a b", 64)
+    unlike = [Extract(7, 0, a), Extract(15, 8, a), a - b, b - a, a + 1, a + 2, a, BitVec("a", 8), ULT(a, b), a < b]
+    if len(set(map(digest, unlike))) < len(unlike) or digest(a + b) != digest(b + a):
+        wrong.append("digests")
     print("\n".join(wrong) or "ok")
     sys.exit(bool(wrong))
 

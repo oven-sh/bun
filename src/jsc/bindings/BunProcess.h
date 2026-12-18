@@ -5,6 +5,8 @@
 #include "BunBuiltinNames.h"
 #include "BunClientData.h"
 #include "JSEventEmitter.h"
+#include <array>
+#include <wtf/Deque.h>
 
 #if OS(WINDOWS)
 #include <uv/version.h>
@@ -12,6 +14,18 @@
 
 namespace Zig {
 class GlobalObject;
+}
+
+namespace Bun {
+struct HeldChannelValue {
+    JSC::WriteBarrier<JSC::Unknown> value;
+};
+}
+
+namespace WTF {
+template<> struct AllocatorOfElements<Bun::HeldChannelValue> {
+    using Type = ValuesMalloc;
+};
 }
 
 namespace Bun {
@@ -59,6 +73,13 @@ class Process : public WebCore::JSEventEmitter {
     WriteBarrier<JSObject> m_onWarning;
     // A function of the library: it hands native code what it kept for a tick. No tick runs once the process exits.
     WriteBarrier<JSObject> m_runsWhenProcessExits;
+    // By number. The async context that a signal's first listener was added in, if any signal has one.
+    static constexpr size_t signalCount = 65;
+    std::unique_ptr<std::array<WriteBarrier<Unknown>, signalCount>> m_asyncContextsOfSignals;
+    // Pairs: a message, and the descriptor that came with it or undefined.
+    WTF::Deque<HeldChannelValue> m_heldChannelMessages;
+    bool m_holdsChannelEvents = false;
+    bool m_heldDisconnect = false;
 
     void installDefaultWarningListener(JSC::VM&);
 
@@ -106,8 +127,17 @@ public:
 
     JSObject* ensureOnWarning(Zig::GlobalObject*);
 
+    // Opens the IPC channel ahead of the program, unless a preload did. What arrives waits for the first listener (node:cluster's Worker adds one for 'message'), as if that had opened it.
+    void openChannelOfClusterWorker(Zig::GlobalObject*);
+    bool holdMessage(JSValue message, JSValue fd);
+    bool holdDisconnect() { return m_heldDisconnect = m_holdsChannelEvents; }
+    void releaseChannelEvents();
+
     static JSValue emitWarningErrorInstance(JSC::JSGlobalObject* lexicalGlobalObject, JSValue errorInstance);
     static JSValue emitWarning(JSC::JSGlobalObject* lexicalGlobalObject, JSValue warning, JSValue type, JSValue code, JSValue ctor);
+
+    JSValue asyncContextOfSignal(int signalNumber) const;
+    void setAsyncContextOfSignal(VM&, int signalNumber, JSValue);
 
     JSString* cachedCwd() { return m_cachedCwd.get(); }
     void setCachedCwd(JSC::VM& vm, JSString* cwd) { m_cachedCwd.set(vm, this, cwd); }

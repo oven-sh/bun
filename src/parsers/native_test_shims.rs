@@ -8,8 +8,8 @@ extern "C" fn Bun__StackCheck__getMaxStack() -> *mut core::ffi::c_void {
     (approx_sp.saturating_sub(512 * 1024)) as *mut core::ffi::c_void
 }
 
-#[unsafe(no_mangle)]
-extern "Rust" fn __bun_crash_handler_out_of_memory() -> ! {
+#[bun_core::define_linked(bun_alloc)]
+fn __bun_crash_handler_out_of_memory() -> ! {
     panic!("out of memory");
 }
 

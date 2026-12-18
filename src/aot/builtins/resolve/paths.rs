@@ -1,9 +1,9 @@
 use super::module_cache::name_of_module_cache;
 use super::module_objects::{find_listed_module, find_module_object_in};
 use super::resolver::{ExprState, HolderKind, ResolvedValue, Resolver};
-use super::{BUN_OF_TEST_FILE, BuiltinPath, SourceDialect};
+use super::{BUN_OF_TEST_FILE, BuiltinPath, HELPERS_OF_IMPORT_PHASES, SourceDialect};
 use crate::builtins::table::{
-    self, BuiltinFlags, BuiltinId, BuiltinName, MemberLookup, Mutability,
+    self, BuiltinFlags, BuiltinId, BuiltinName, IntrinsicPosition, MemberLookup, Mutability,
 };
 use bun_sema::atom::{Atom, known};
 use bun_sema::hir::{ExprId, ExprKind, Flags, MemberKey, NodeData, PropKey};
@@ -53,7 +53,12 @@ impl Resolver<'_, '_> {
     }
 
     pub(super) fn find_global(&self, name: Atom) -> Option<BuiltinPath> {
-        let name = self.input.names.get(name)?;
+        let Some(name) = self.input.names.get(name) else {
+            let text = self.input.atoms.bytes(name);
+            let &(_, id) = HELPERS_OF_IMPORT_PHASES.iter().find(|it| it.0 == text)?;
+            let mutability = Mutability::AlwaysLocked;
+            return Some(BuiltinPath { id, mutability });
+        };
         let found = table::global(name)?;
         self.path_of_member(BuiltinId::GlobalThis, Mutability::AlwaysLocked, found)
     }
@@ -250,7 +255,7 @@ impl Resolver<'_, '_> {
         if input.dialect == SourceDialect::Runtime
             && holder.path.id == BuiltinId::GlobalThis
             && let MemberKey::Name(name) = key
-            && let Some(intrinsic) = self.find_native(name, true)
+            && let Some(intrinsic) = self.find_native(name, IntrinsicPosition::Member)
         {
             return ExprState::Intrinsic(intrinsic);
         }

@@ -15,17 +15,17 @@ use bun_exe_format::identity::{
     read_stamp_of_builtin_modules,
 };
 use bun_options_types::Format;
-use bun_options_types::aot_options::AotOptions;
+use bun_options_types::aot_options::{AotOptions, CompiledOutput};
 use bun_paths::{Path, to_portable};
 use bun_resolver::compiled_program::{
-    PathForFileSystemAlone, encode_files_for_file_system_alone, folders_up_to,
+    PathForFileSystemAlone, PathKind, encode_files_for_file_system_alone, folders_up_to,
 };
 use bun_sema::util::FxHashSet;
 use bun_standalone_graph::StandaloneModuleGraph::{
     CompileResult, ExecutableRequest, Flags, GraphRequest, target_base_public_path, to_graph_bytes,
-    write_executable,
+    with_graph_slices, write_executable,
 };
-use bun_standalone_graph::executable_request::ExecutableDetails;
+use bun_standalone_graph::program_file::{self, ProgramFileRequest, is_program_file};
 use bun_standalone_graph::{
     CompiledEntryPointInput, CompiledPackageNameInput, CompiledPathAliasInput,
     CompiledProgramInput, with_executable_image,
@@ -38,6 +38,7 @@ use super::{
     configuration, reports, trimming,
 };
 use crate::cli::build_command::{collect_compile_assets, to_embedded_name};
+use crate::cli::run_compiled;
 
 unsafe extern "C" {
     fn Bun__AOT__describeWhereThisThreadStopped(buffer: *mut u8, capacity: usize) -> usize;
@@ -47,6 +48,7 @@ unsafe extern "C" {
 struct ProductInputs<'p> {
     module_prefix: &'p [u8],
     outfile: Option<&'p [u8]>,
+    identity: ExecutableIdentity,
     plan: Option<&'p TrimPlan>,
     /// `BUN_DEBUG_TEST_UNTRIMMED_OUTFILE`, and what that executable leaves out.
     untrimmed: Option<(&'p [u8], Option<&'p TrimPlan>)>,
@@ -81,7 +83,7 @@ pub(crate) fn compile_to_executable(
     let module_prefix: &[u8] = if options.runs_in_place {
         b""
     } else {
-        target_base_public_path(request.executable.target.os, b"root/")
+        target_base_public_path(request.executable.target.os)
     };
     let compiler_called_at = bun_core::time::nano_timestamp();
     let mut build = match build_program(request, bundler, target, module_prefix) {
@@ -133,6 +135,7 @@ pub(crate) fn compile_to_executable(
         let product = ProductInputs {
             module_prefix,
             outfile,
+            identity: target.identity,
             plan: trimming.plan(),
             untrimmed: (untrimmed.as_ref()).map(|(outfile, plan)| (*outfile, plan.as_ref())),
         };
@@ -226,6 +229,15 @@ fn write_product(
         &build.files_for_file_system,
         &mut build.output_files,
     )?;
+    if let Some(modules) = &mut build.modules {
+        modules.add_files(list_sources(
+            &build.output_files,
+            // `write_executable()` puts it in on Windows alone.
+            (request.executable.windows.icon.as_deref()).filter(|_| cfg!(windows)),
+            &build.working_directory,
+            build.preserves_symlinks,
+        ));
+    }
     let mut entry_points = pair_entry_points(
         &build.entry_points,
         build.engine.entry_module_ids(),
@@ -258,7 +270,7 @@ fn write_product(
             folder: &alias.folder,
             key: &alias.key,
             target: &alias.target,
-            is_base_url: alias.is_base_url,
+            kind: alias.kind,
         })
         .collect();
     let knows_places = options.loads_code_from_disk && !options.runs_in_place;
@@ -314,8 +326,7 @@ fn write_product(
     let Some(outfile) = product.outfile else {
         #[cfg(unix)]
         if writes_unnamed_file {
-            use bun_standalone_graph::StandaloneModuleGraph::with_graph_slices;
-            let write = crate::cli::run_compiled::write_program_or_exit;
+            let write = run_compiled::write_program_or_exit;
             let written = with_graph_slices(&graph, write).map_err(CompileFailure::Graph)?;
             outcome.unnamed_file = Some(written);
         }
@@ -344,56 +355,54 @@ fn write_product(
         && product.untrimmed.is_none()
         && !options.obfuscates
         && !options.emits_symbols;
-    if asks_for_this_bun_as_it_is && crate::cli::run_compiled::writes_program_alone() {
-        let bytes = to_graph_bytes(&graph).map_err(CompileFailure::Graph)?;
-        log_part_outside_stages("behind the engine: the payload");
-        let (directory, path) = executable_location(settings.root_dir, outfile);
-        let build_id = bun_exe_format::build_id::compute(&bytes);
-        crate::cli::run_compiled::write_program_alone(directory, path, &bytes, &build_id).map_err(
-            |error| CompileFailure::FileNotWritten {
-                path: path.to_vec(),
-                error,
-            },
-        )?;
-        outcome.executable = Some(ExecutableDetails {
-            size: bytes.len() as u64,
-            build_id: Some(build_id),
-            ..Default::default()
+    let has_launcher = options.output == CompiledOutput::WithRuntime
+        && asks_for_this_bun_as_it_is
+        && run_compiled::writes_program_alone();
+    let mut details = if has_launcher || options.output == CompiledOutput::ProgramFile {
+        let file = ProgramFileRequest {
+            root_dir: settings.root_dir,
+            outfile,
+            identity_of_bun: product.identity.0,
+            launcher: has_launcher.then(run_compiled::launcher_of_program_file),
+        };
+        let written = with_graph_slices(&graph, |slices| {
+            log_part_outside_stages("behind the engine: the payload");
+            program_file::write(file, slices)
         });
-        build.output_files.truncate(1);
-        outcome.output_files = core::mem::take(&mut build.output_files);
-        return Ok(());
-    }
-
-    // SAFETY: the loader outlives the request, and the build, which reads it, has ended.
-    let env = unsafe { &mut *settings.env };
-    let mut executable_request = ExecutableRequest {
-        graph,
-        root_dir: settings.root_dir,
-        outfile,
-        env,
-        windows: settings.windows,
-        executable_path: settings.executable_path,
-        trim: product.plan,
-    };
-    let written = write_executable(&mut executable_request).map_err(CompileFailure::Graph)?;
-    if let CompileResult::Err(error) = written.result {
-        return Err(CompileFailure::Executable(error));
-    }
-    if let Some((untrimmed_outfile, plan)) = product.untrimmed {
-        executable_request.outfile = untrimmed_outfile;
-        executable_request.trim = plan;
-        let untrimmed = write_executable(&mut executable_request).map_err(CompileFailure::Graph)?;
-        if let CompileResult::Err(error) = untrimmed.result {
+        let written = written.map_err(CompileFailure::Graph)?;
+        Some(written.map_err(CompileFailure::Executable)?)
+    } else {
+        // SAFETY: the loader outlives the request, and the build, which reads it, has ended.
+        let env = unsafe { &mut *settings.env };
+        let mut executable_request = ExecutableRequest {
+            graph,
+            root_dir: settings.root_dir,
+            outfile,
+            env,
+            windows: settings.windows,
+            executable_path: settings.executable_path,
+            trim: product.plan,
+        };
+        let written = write_executable(&mut executable_request).map_err(CompileFailure::Graph)?;
+        if let CompileResult::Err(error) = written.result {
             return Err(CompileFailure::Executable(error));
         }
-    }
+        if let Some((untrimmed_outfile, plan)) = product.untrimmed {
+            executable_request.outfile = untrimmed_outfile;
+            executable_request.trim = plan;
+            let untrimmed =
+                write_executable(&mut executable_request).map_err(CompileFailure::Graph)?;
+            if let CompileResult::Err(error) = untrimmed.result {
+                return Err(CompileFailure::Executable(error));
+            }
+        }
+        written.details
+    };
     if options.obfuscates {
         let (directory, path) = executable_location(settings.root_dir, outfile);
-        let build_id = written.details.as_ref().and_then(|it| it.build_id.as_ref());
+        let build_id = details.as_ref().and_then(|it| it.build_id.as_ref());
         reports::write_obfuscation_map(build, directory, path, build_id)?;
     }
-    let mut details = written.details;
     // Nobody asked for what every executable leaves out, so the build says nothing about it.
     if !options.trim.is_enabled()
         && let Some(details) = &mut details
@@ -584,13 +593,14 @@ fn build_program(
         other_products: maps.chain(metafiles.filter_map(to_absolute)).collect(),
         ..request.options.clone()
     };
-    // Anything but an executable at that path is a file of the user's, which the program may name.
-    let is_executable = |path: &[u8]| {
+    // Anything else at that path is a file of the user's, which the program may name.
+    let is_earlier_output = |path: &[u8]| {
         let path = ZBox::from_bytes(path);
         with_executable_image(&path, |file| find_file_identity(file).is_ok()).unwrap_or(false)
+            || is_program_file(&path)
     };
     let (outfile, other_file) = match outfile {
-        Some(path) if is_executable(&path) => (Some(path), None),
+        Some(path) if is_earlier_output(&path) => (Some(path), None),
         path => (None, path),
     };
     let replaced_file = other_file.and_then(|path| find_replaced_file(&path));
@@ -604,7 +614,6 @@ fn build_program(
         module_prefix,
         outfile: outfile.as_deref(),
         replaced_file: replaced_file.as_deref(),
-        log: request.log,
         arena: bundler.arena,
         event_loop: bundler.event_loop,
         worker_pool: bundler.worker_pool,
@@ -613,13 +622,52 @@ fn build_program(
         typescript_libs: bun_sema_driver::Libs::Bundled(crate::cli::typescript_libs::BUNDLED),
     });
     built.map_err(|failure| {
-        // SAFETY: the log outlives the request, and the build, which writes to it, has ended.
-        let log = unsafe { &mut *request.log };
+        let log = request.log;
         if !log.has_errors() {
             log.add_error_fmt(None, bun_ast::Loc::EMPTY, format_args!("the build failed"));
         }
         Box::new(failure)
     })
+}
+
+/// The files whose bytes the executable holds, by their paths from the working directory, with their sizes.
+fn list_sources(
+    output_files: &[OutputFile],
+    icon: Option<&[u8]>,
+    working_directory: &[u8],
+    preserves_symlinks: bool,
+) -> Vec<(Vec<u8>, u64)> {
+    let describe = |path: &[u8], size: Option<usize>| {
+        let real_path = (!preserves_symlinks).then(|| real_path(path)).flatten();
+        let path = real_path.as_deref().unwrap_or(path);
+        let stat = bun_sys::stat(&ZBox::from_bytes(path));
+        let stated = stat.ok().map(|it| it.st_size as u64);
+        let size = stated.or_else(|| size.map(|it| it as u64))?;
+        let name = Path::relative(working_directory, path).into_portable();
+        Some((name.to_vec(), size))
+    };
+    let icon = icon.map(|path| Path::resolve(&[working_directory, path]).to_vec());
+    let mut sources: Vec<(Vec<u8>, u64)> = Vec::new();
+    sources.extend(icon.and_then(|path| describe(&path, None)));
+    let assets = output_files.iter();
+    let assets = assets.filter(|it| it.output_kind == options::OutputKind::Asset);
+    for file in assets {
+        if let Some(name) = &file.plugin_module {
+            sources.push((name.to_vec(), file.size as u64));
+            continue;
+        }
+        let path = file.asset_path.as_deref().unwrap_or(&file.src_path);
+        if path.is_empty() {
+            continue;
+        }
+        let path = Path::resolve(&[working_directory, path]).to_vec();
+        // It may be gone by now.
+        sources.extend(describe(&path, Some(file.size)));
+        if file.includes_database_log {
+            sources.extend(describe(&[&path[..], b"-wal"].concat(), None));
+        }
+    }
+    sources
 }
 
 /// Returns `CompiledProgram::assets_named_at_root` and `CompiledProgram::files_for_file_system_alone`.
@@ -641,16 +689,13 @@ fn add_assets(
             .map_err(CompileFailure::Assets);
     }
     let entry_name = outfile.map_or(&b""[..], configuration::compile_outfile);
-    // SAFETY: the log outlives the request, and the build, which writes to it, has ended.
-    let log = unsafe { &mut *request.log };
+    let log = request.log;
     let implicit = &files_for_file_system.implicitly_embedded[..];
-    let asked_about = &files_for_file_system.asked_about[..];
-    let (named_at_root, asset_paths) = match (assets, implicit, asked_about) {
-        ([], [], []) => (Vec::new(), Vec::new()),
+    let (named_at_root, asset_paths) = match (assets, implicit) {
+        ([], []) => (Vec::new(), Vec::new()),
         _ => add_assets_under_root(
             assets,
             implicit,
-            asked_about,
             entry_name,
             root_directory,
             output_files,
@@ -684,7 +729,7 @@ fn add_assets(
 fn warn_about_shared_asset_names(
     named_at_root: &[u8],
     output_files: &[OutputFile],
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
 ) {
     // Each path has its layer: 0 for the root, then the folders in order.
     let mut paths_by_name: PathsByName = Default::default();
@@ -763,20 +808,21 @@ fn emit_not_embedded_warnings(
     root_directory: &[u8],
     fs_only_paths: &[PathForFileSystemAlone],
     output_files: &[OutputFile],
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
 ) {
     let root = to_portable(trim_trailing_separators(root_directory));
-    let fs_only_paths = fs_only_paths.iter().filter(|it| !it.is_folder);
+    let fs_only_paths = fs_only_paths.iter().filter(|it| it.kind == PathKind::File);
     let fs_only_paths = fs_only_paths.map(|it| &it.path_below_root[..]);
     let is_file = |file: &&OutputFile| file.output_kind.is_file_in_standalone_mode();
     let with_text = output_files.iter().filter(is_file);
     let with_text = with_text.filter(|file| !has_no_text(file));
     let with_text = with_text.map(|it| bun_paths::without_leading_dot_slash(&it.dest_path));
-    let found: std::collections::BTreeSet<&[u8]> = fs_only_paths.chain(with_text).collect();
+    let mut found: std::collections::BTreeSet<&[u8]> = Default::default();
+    found.extend(fs_only_paths.chain(with_text));
     for (path, warning) in &files_for_file_system.warnings_if_not_embedded {
         let spelled = to_portable(path);
         if !found.contains(spelled.get(root.len() + 1..).unwrap_or_default()) {
-            log.warnings += 1;
+            log.warnings.update(|n| n + 1);
             log.add_msg(warning.clone());
         }
     }
@@ -793,7 +839,7 @@ fn holds_path_below(paths: &std::collections::BTreeSet<Vec<u8>>, folder: &[u8]) 
 /// The files and the folders below `folder` on the disk of the build, by their paths from it. `None`: it cannot be listed, or holds what is neither.
 fn list_below(folder: &[u8]) -> Option<(Vec<Vec<u8>>, Vec<Vec<u8>>)> {
     let directory = File::from_fd(bun_sys::open_dir_for_iteration(Fd::cwd(), folder).ok()?);
-    let mut walker = bun_sys::walker_skippable::walk(directory.fd(), &[], &[]).ok()?;
+    let mut walker = bun_sys::walker_skippable::walk(directory.fd(), &[], &[]);
     walker.resolve_unknown_entry_types = true;
     let (mut files, mut folders) = (Vec::new(), Vec::new());
     while let Some(entry) = walker.next().ok()? {
@@ -819,7 +865,7 @@ fn list_in(folder: &[u8]) -> Option<(Vec<Vec<u8>>, Vec<Vec<u8>>)> {
     let (mut files, mut folders) = (Vec::new(), Vec::new());
     while let Some(entry) = entries.next().ok()? {
         let name = entry.name.slice_u8().to_vec();
-        match entry.kind {
+        match entry.kind() {
             bun_sys::EntryKind::File => files.push(name),
             bun_sys::EntryKind::Directory => folders.push(name),
             _ => return None,
@@ -892,7 +938,8 @@ fn add_data_files_under_root(
         if collect_compile_assets(core::slice::from_ref(data_file), b"", &mut files).is_err() {
             continue;
         }
-        if let Some(file) = files.pop().filter(is_read_as_by_bun_run) {
+        if let Some(mut file) = files.pop().filter(is_read_as_by_bun_run) {
+            file.asset_path = Some(data_file.clone());
             data.insert(spelled, file);
         }
     }
@@ -975,9 +1022,8 @@ fn add_data_files_under_root(
         fs_only_paths.push(PathForFileSystemAlone {
             path_below_root: under_root.clone(),
             modified_at: modified_at(&spelled).unwrap_or(0),
-            is_folder: false,
+            kind: PathKind::File,
             is_asset: false,
-            size_without_bytes: None,
         });
         file.dest_path = under_root.into_boxed_slice();
         add_asset(file, &mut modules_without_text, output_files);
@@ -997,9 +1043,8 @@ fn add_data_files_under_root(
     fs_only_paths.extend(folders.into_iter().map(|folder| PathForFileSystemAlone {
         path_below_root: folder,
         modified_at: 0,
-        is_folder: true,
+        kind: PathKind::Folder,
         is_asset: false,
-        size_without_bytes: None,
     }));
     fs_only_paths
 }
@@ -1012,15 +1057,13 @@ fn has_no_text(file: &OutputFile) -> bool {
 type ModulesWithoutText = std::collections::BTreeMap<Box<[u8]>, usize>;
 
 fn modules_without_text(output_files: &[OutputFile]) -> ModulesWithoutText {
-    output_files
-        .iter()
-        .enumerate()
-        .filter(|(_, file)| has_no_text(file))
-        .map(|(index, file)| {
-            let path = bun_paths::without_leading_dot_slash(&file.dest_path);
-            (path.into(), index)
-        })
-        .collect()
+    let mut modules = ModulesWithoutText::new();
+    let files = output_files.iter().enumerate();
+    for (index, file) in files.filter(|(_, file)| has_no_text(file)) {
+        let path = bun_paths::without_leading_dot_slash(&file.dest_path);
+        modules.insert(path.into(), index);
+    }
+    modules
 }
 
 /// An asset at the path of a compiled module gives the module's file its bytes, which `node:fs` and `Bun.file()` read, and its loader: the bytes are stored as they are, not as text that the executable runs.
@@ -1051,18 +1094,16 @@ fn add_asset(
 enum AssetOrigin {
     Explicit,
     Implicit,
-    AskedAbout,
 }
 
-/// `implicit` is `FilesForFileSystem::implicitly_embedded`, and `asked_about` is the list of that name. Such a file is embedded at its own path only and yields to whatever is already there. One that is only asked about is embedded without its bytes.
+/// `implicit` is `FilesForFileSystem::implicitly_embedded`. Such a file is embedded at its own path only and yields to whatever is already there.
 fn add_assets_under_root(
     assets: &[Box<[u8]>],
     implicit: &[Box<[u8]>],
-    asked_about: &[Box<[u8]>],
     entry_name: &[u8],
     root_directory: &[u8],
     output_files: &mut Vec<OutputFile>,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
 ) -> Result<(Vec<u8>, Vec<PathForFileSystemAlone>), AssetError> {
     let working_directory =
         bun_sys::getcwd_alloc().map_err(AssetError::WorkingDirectoryUnreadable)?;
@@ -1070,40 +1111,19 @@ fn add_assets_under_root(
     let mut paths_of_files_given: Vec<Box<[u8]>> = Vec::new();
     let mut outside_folders: Vec<Box<[u8]>> = Vec::new();
     let mut paths: Vec<PathForFileSystemAlone> = Vec::new();
-    let mut taken: std::collections::BTreeMap<Box<[u8]>, Option<usize>> = output_files
-        .iter()
-        .enumerate()
-        .filter(|(_, file)| !has_no_text(file) && file.output_kind.is_file_in_standalone_mode())
-        .map(|(index, file)| {
-            (
-                bun_paths::without_leading_dot_slash(&file.dest_path).into(),
-                Some(index),
-            )
-        })
-        .collect();
+    let mut taken: std::collections::BTreeMap<Box<[u8]>, Option<usize>> = Default::default();
+    for (index, file) in output_files.iter().enumerate() {
+        if !has_no_text(file) && file.output_kind.is_file_in_standalone_mode() {
+            let path = bun_paths::without_leading_dot_slash(&file.dest_path);
+            taken.insert(path.into(), Some(index));
+        }
+    }
     let explicit = assets.iter().map(|asset| (asset, AssetOrigin::Explicit));
     let implicit = implicit.iter().map(|path| (path, AssetOrigin::Implicit));
-    let asked_about = asked_about
-        .iter()
-        .map(|path| (path, AssetOrigin::AskedAbout));
-    for (asset, origin) in explicit.chain(implicit).chain(asked_about) {
-        let is_explicit = origin == AssetOrigin::Explicit;
+    for (asset, origin) in explicit.chain(implicit) {
         let mut files = Vec::new();
-        let mut size_without_bytes = None;
-        let collected = match origin {
-            AssetOrigin::AskedAbout => {
-                let Ok(stat) = bun_sys::stat(&ZBox::from_bytes(asset)) else {
-                    continue;
-                };
-                size_without_bytes = Some(stat.st_size as u64);
-                let name = to_embedded_name(bun_paths::basename(asset));
-                files.push(asset_output_file(name, Vec::new()));
-                Ok(())
-            }
-            _ => collect_compile_assets(core::slice::from_ref(asset), b"", &mut files),
-        };
-        match collected {
-            Err(_) if !is_explicit => continue,
+        match collect_compile_assets(core::slice::from_ref(asset), b"", &mut files) {
+            Err(_) if origin == AssetOrigin::Implicit => continue,
             collected => collected.map_err(AssetError::NotCollected)?,
         }
 
@@ -1115,7 +1135,7 @@ fn add_assets_under_root(
             .unwrap_or(embedded_path.len());
         let is_at_entry_point =
             &embedded_path[..first_name_length] == bun_paths::basename(entry_name);
-        if is_at_entry_point && !is_explicit {
+        if is_at_entry_point && origin == AssetOrigin::Implicit {
             continue;
         }
         if is_at_entry_point {
@@ -1140,7 +1160,10 @@ fn add_assets_under_root(
             let contents = file.value.as_slice();
             if let Some(contents) = read_database_with_log(&path_on_disk, contents) {
                 file = asset_output_file(file.dest_path.into_vec(), contents);
+                file.includes_database_log = true;
             }
+            let source = Path::resolve(&[working_directory.as_bytes(), &path_on_disk]);
+            file.asset_path = Some(source.to_vec().into());
             if let Some(from_root) = &from_root {
                 let path_in_asset = file
                     .dest_path
@@ -1148,10 +1171,10 @@ fn add_assets_under_root(
                     .expect("collect_compile_assets names files under the asset's name");
                 file.dest_path = graph_path(from_root, path_in_asset).into_boxed_slice();
             }
-            if !is_explicit && taken.contains_key(&file.dest_path) {
+            if origin == AssetOrigin::Implicit && taken.contains_key(&file.dest_path) {
                 continue;
             }
-            if !is_explicit && file.size > LARGE_FILE_SIZE {
+            if origin == AssetOrigin::Implicit && file.size > LARGE_FILE_SIZE {
                 log.add_warning_fmt(
                     None,
                     bun_ast::Loc::EMPTY,
@@ -1162,16 +1185,10 @@ fn add_assets_under_root(
                     ),
                 );
             }
-            if is_file_given && is_explicit {
+            if is_file_given && origin == AssetOrigin::Explicit {
                 paths_of_files_given.push(file.dest_path.clone());
             }
-            push_asset_paths(
-                &file.dest_path,
-                &path_on_disk,
-                is_explicit,
-                size_without_bytes,
-                &mut paths,
-            );
+            push_asset_paths(&file.dest_path, &path_on_disk, origin, &mut paths);
             let Some(earlier) = taken.insert(file.dest_path.clone(), None) else {
                 add_asset(file, &mut modules_without_text, output_files);
                 continue;
@@ -1196,24 +1213,20 @@ fn add_assets_under_root(
 fn push_asset_paths(
     path_below_root: &[u8],
     path_on_disk: &[u8],
-    is_explicit: bool,
-    size_without_bytes: Option<u64>,
+    origin: AssetOrigin,
     paths: &mut Vec<PathForFileSystemAlone>,
 ) {
     let path_below_root = bun_paths::without_leading_dot_slash(path_below_root);
     let is_above_root = path_below_root.starts_with(b"../");
-    // `stat()` has a time for a file above the root only where the program does nothing but ask about the file.
-    let has_time = !is_above_root || size_without_bytes.is_some();
     paths.push(PathForFileSystemAlone {
         path_below_root: path_below_root.to_vec(),
-        modified_at: has_time
+        modified_at: (!is_above_root)
             .then(|| modified_at(path_on_disk))
             .flatten()
             .unwrap_or(0),
-        is_folder: false,
+        kind: PathKind::File,
         // `Bun.embeddedFiles` lists only explicit assets.
-        is_asset: is_explicit,
-        size_without_bytes,
+        is_asset: origin == AssetOrigin::Explicit,
     });
     if is_above_root {
         return;
@@ -1222,9 +1235,8 @@ fn push_asset_paths(
         folders_up_to(path_below_root, 1).map(|folder| PathForFileSystemAlone {
             path_below_root: folder.to_vec(),
             modified_at: 0,
-            is_folder: true,
+            kind: PathKind::Folder,
             is_asset: true,
-            size_without_bytes: None,
         }),
     );
 }
@@ -1232,13 +1244,13 @@ fn push_asset_paths(
 /// The time that the disk has for a folder also moves with files that are no part of the program.
 fn set_times_of_folders(paths: &mut [PathForFileSystemAlone]) {
     let mut newest: std::collections::BTreeMap<Vec<u8>, i64> = Default::default();
-    for file in paths.iter().filter(|it| !it.is_folder) {
+    for file in paths.iter().filter(|it| it.kind == PathKind::File) {
         for folder in folders_up_to(&file.path_below_root, 1) {
             let time = newest.entry(folder.to_vec()).or_insert(file.modified_at);
             *time = file.modified_at.max(*time);
         }
     }
-    for folder in paths.iter_mut().filter(|it| it.is_folder) {
+    for folder in paths.iter_mut().filter(|it| it.kind == PathKind::Folder) {
         folder.modified_at = newest.get(&folder.path_below_root).copied().unwrap_or(0);
     }
 }
@@ -1322,11 +1334,9 @@ fn add_assets_in_place(
         bun_sys::getcwd_alloc().map_err(AssetError::WorkingDirectoryUnreadable)?;
     let mut real_path_buffer = bun_paths::path_buffer_pool::get();
     // What a module has embedded stands at the path of its source already.
-    let embedded: std::collections::BTreeSet<Box<[u8]>> = output_files
-        .iter()
-        .filter(|file| file.size > 0)
-        .map(|file| file.dest_path.clone())
-        .collect();
+    let mut embedded: std::collections::BTreeSet<Box<[u8]>> = Default::default();
+    let with_bytes = output_files.iter().filter(|file| file.size > 0);
+    embedded.extend(with_bytes.map(|file| file.dest_path.clone()));
     let mut modules_without_text = modules_without_text(output_files);
     let mut added: std::collections::BTreeMap<Box<[u8]>, usize> = Default::default();
     for asset in assets {
@@ -1354,9 +1364,12 @@ fn add_assets_in_place(
             if embedded.contains(&written_dest[..]) {
                 continue;
             }
+            file.asset_path = Some([written_path.as_bytes(), path_in_asset].concat().into());
             let at_real_path = (real_path != written_path.as_bytes()).then(|| {
                 let real_dest = graph_path(real_path, path_in_asset);
-                asset_output_file(real_dest, file.value.as_slice().to_vec())
+                let mut copy = asset_output_file(real_dest, file.value.as_slice().to_vec());
+                copy.asset_path.clone_from(&file.asset_path);
+                copy
             });
             file.dest_path = written_dest.into_boxed_slice();
             for file in at_real_path.into_iter().chain([file]) {
@@ -1479,7 +1492,8 @@ pub(super) fn pair_embedded_copies<'b>(
         if !is_first || !is_held || !is_copy {
             continue;
         }
-        let is_source = |entry_point: &AotEntryPoint| entry_point.is_source_of(copy, cfg!(windows));
+        let is_source =
+            |entry_point: &AotEntryPoint| entry_point.is_source_of(copy, bun_core::env::OS);
         let Some(position) = entry_points.iter().position(is_source) else {
             continue;
         };

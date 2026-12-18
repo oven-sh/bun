@@ -32,7 +32,8 @@ mod js_timer;
 pub(crate) use js_timer::call_catching;
 
 #[path = "DateHeaderTimer.rs"]
-mod date_header_timer_draft;
+mod date_header_timer;
+pub(crate) use date_header_timer::DateHeaderTimer;
 
 #[derive(Default)]
 pub(crate) struct TimerHeap(bun_io::heap::Intrusive<EventLoopTimer>);
@@ -134,37 +135,6 @@ impl TimerHeap {
 
 pub(crate) use crate::test_runner::timers::fake_timers::FakeTimers;
 
-pub(crate) struct DateHeaderTimer {
-    pub(crate) event_loop_timer: EventLoopTimer,
-}
-impl Default for DateHeaderTimer {
-    fn default() -> Self {
-        Self {
-            event_loop_timer: EventLoopTimer::init_paused(EventLoopTimerTag::DateHeaderTimer),
-        }
-    }
-}
-impl DateHeaderTimer {
-    /// Refresh the cached `Date:` header and
-    /// reschedule for 1s later iff there are active connections.
-    pub(crate) fn run(&self, vm: &VirtualMachine) {
-        let loop_ = vm.uws_loop();
-        let now = Timespec::now(TimespecMockMode::ForceRealTime);
-
-        // Record when we last ran it.
-        self.event_loop_timer.next.set(now);
-
-        // updateDate() is an expensive function.
-        loop_.update_date();
-
-        if loop_.should_enable_date_header_timer() {
-            // Reschedule it automatically for 1 second later.
-            self.event_loop_timer.next.set(now.add_ms(1000));
-            timer_all().insert(&raw const self.event_loop_timer);
-        }
-    }
-}
-
 /// Samples the event loop for every enabled `monitorEventLoopDelay()` histogram of this thread, with one timer.
 pub(crate) struct EventLoopDelayMonitor {
     enabled: UnsafeCell<Vec<EnabledInterval>>,
@@ -248,7 +218,7 @@ impl EventLoopDelayMonitor {
     }
 }
 
-pub(crate) use crate::jsc::abort_signal::Timeout as AbortSignalTimeout;
+pub(crate) use crate::jsc::AbortSignalTimeout;
 
 /// Ends a timer that script set, without running it. Runs no JS, and frees nothing but its owner.
 ///
@@ -366,7 +336,9 @@ impl All {
             // SAFETY: see fn contract
             unsafe { self.fake_timers.timers.insert(timer) };
             node.state.set(EventLoopTimerState::ACTIVE);
-            self.fake_timers.post_auto_step();
+            bun_removable_features::removable_body_behind_value!(Test, {
+                self.fake_timers.post_auto_step();
+            });
         } else {
             // SAFETY: see fn contract
             unsafe { self.timers.insert(timer) };
@@ -448,9 +420,7 @@ impl All {
         loop {
             let (min, now) = {
                 let wtf = self.wtf_timers.lock();
-                let min = wtf.peek()?;
-                // SAFETY: `peek` returned a live heap node.
-                let min_next = unsafe { (*min).next.get() };
+                let min_next = wtf.first_deadline()?;
                 let now = *maybe_now
                     .get_or_insert_with(|| Timespec::now(TimespecMockMode::ForceRealTime));
                 if min_next.greater(&now) {
@@ -470,7 +440,7 @@ impl All {
     }
 
     #[inline]
-    fn soonest(a: Option<Timespec>, b: Option<Timespec>) -> Option<Timespec> {
+    pub(crate) fn soonest(a: Option<Timespec>, b: Option<Timespec>) -> Option<Timespec> {
         match (a, b) {
             (Some(a), Some(b)) => Some(if a.greater(&b) { b } else { a }),
             (a, b) => a.or(b),
@@ -484,7 +454,6 @@ impl All {
         &self,
         spec: &mut Timespec,
         has_pending_immediate: bool,
-        quic_next_tick_us: Option<i64>,
         vm: &VirtualMachine,
         now_out: &mut Option<Timespec>,
     ) -> bool {
@@ -510,15 +479,6 @@ impl All {
         });
 
         let Some(next) = Self::soonest(wtf_next, reg_next) else {
-            if let Some(us) = quic_next_tick_us {
-                if us >= 0 {
-                    *spec = Timespec {
-                        sec: us / US_PER_S,
-                        nsec: (us % US_PER_S) * NS_PER_US,
-                    };
-                    return true;
-                }
-            }
             return false;
         };
 
@@ -527,25 +487,10 @@ impl All {
         let now = *maybe_now.get_or_insert_with(|| Timespec::now(TimespecMockMode::ForceRealTime));
         if next.greater(&now) && !(self.is_due_when_idle() && self.is_idle(vm)) {
             *spec = next.duration(&now);
-            if let Some(us) = quic_next_tick_us {
-                if us >= 0 {
-                    Self::clamp_to_quic(spec, us);
-                }
-            }
         } else {
             *spec = Timespec { sec: 0, nsec: 0 };
         }
         true
-    }
-
-    fn clamp_to_quic(spec: &mut Timespec, us: i64) {
-        let cur_us = spec.sec * US_PER_S + spec.nsec / NS_PER_US;
-        if us < cur_us {
-            *spec = Timespec {
-                sec: us / US_PER_S,
-                nsec: (us % US_PER_S) * NS_PER_US,
-            };
-        }
     }
 
     /// Whether the event loop would only sleep until the next timer: nothing is queued, and nothing but timers and immediates
@@ -651,10 +596,7 @@ impl All {
     /// in either heap, whatever its kind. Owners keep their nodes (now
     /// `CANCELLED`, which their own `state == ACTIVE` checks respect); nothing
     /// can fire afterwards even if the loop turns again.
-    ///
-    /// # Safety
-    /// JS thread; never on a VM that keeps running.
-    pub(crate) unsafe fn disarm_all_for_vm_teardown(&self) {
+    pub(crate) fn disarm_all_for_vm_teardown(&self) {
         for node in self.linked_nodes() {
             // SAFETY: linked when collected, and `remove` frees nothing.
             self.remove(unsafe { &*node });
@@ -725,9 +667,6 @@ pub(crate) enum CountdownOverflowBehavior {
     /// `Bun.sleep`.
     Clamp,
 }
-
-const US_PER_S: i64 = bun_core::time::US_PER_S as i64;
-const NS_PER_US: i64 = bun_core::time::NS_PER_US as i64;
 
 /// The timer drain's fold: report what a fired timer's handler left pending
 /// as uncaught, or — if it is the VM's termination — tell the drain to stop.

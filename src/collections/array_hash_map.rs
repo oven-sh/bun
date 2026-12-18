@@ -25,8 +25,6 @@ use core::ops::{Deref, DerefMut};
 use hashbrown::hash_map::RawVacantEntryMut;
 use std::alloc::Global;
 
-use bun_alloc::AllocError;
-
 // ──────────────────────────────────────────────────────────────────────────
 // Free functions
 // ──────────────────────────────────────────────────────────────────────────
@@ -373,9 +371,8 @@ impl<K, V, C: Default, A: MapAllocator> Default for ArrayHashMap<K, V, C, A> {
 }
 
 impl<K: Clone, V: Clone, C: Default, A: MapAllocator> ArrayHashMap<K, V, C, A> {
-    /// Fallible (OOM) clone; kept as `Result` for API stability.
-    pub fn clone(&self) -> Result<Self, AllocError> {
-        Ok(Self {
+    pub fn clone(&self) -> Self {
+        Self {
             keys: self.keys.clone(),
             values: self.values.clone(),
             hashes: self.hashes.clone(),
@@ -383,7 +380,7 @@ impl<K: Clone, V: Clone, C: Default, A: MapAllocator> ArrayHashMap<K, V, C, A> {
             ctx: C::default(),
             #[cfg(debug_assertions)]
             pointer_stability: core::sync::atomic::AtomicBool::new(false),
-        })
+        }
     }
 }
 
@@ -1203,12 +1200,11 @@ impl<V, C: Default, A: MapAllocator> Default for StringArrayHashMap<V, C, A> {
 }
 
 impl<V: Clone, C: Default, A: MapAllocator> StringArrayHashMap<V, C, A> {
-    /// Fallible (OOM) clone; kept as `Result` for API stability.
-    pub fn clone(&self) -> Result<Self, AllocError> {
-        Ok(Self {
-            inner: self.inner.clone()?,
+    pub fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
             ctx: C::default(),
-        })
+        }
     }
 }
 
@@ -1798,20 +1794,19 @@ impl<V, A: MapAllocator> StringHashMap<V, A> {
     /// [`put_static_key`] with a caller-supplied hash. `hash` MUST equal
     /// `self.hash_key(key)` (see [`hash_key`]); the insert trusts it without
     /// recomputing. Same zero-copy / `'static`-key contract as [`put_static_key`]:
-    /// overwrites the value if the key is already present.
+    /// overwrites the value if the key is already present, and returns it.
     #[inline]
-    pub fn put_static_key_hashed(&mut self, hash: u64, key: &'static [u8], value: V) {
+    pub fn put_static_key_hashed(&mut self, hash: u64, key: &'static [u8], value: V) -> Option<V> {
         use hashbrown::hash_map::RawEntryMut;
         match self
             .inner
             .raw_entry_mut()
             .from_key_hashed_nocheck(hash, key)
         {
-            RawEntryMut::Occupied(mut e) => {
-                e.insert(value);
-            }
+            RawEntryMut::Occupied(mut e) => Some(e.insert(value)),
             RawEntryMut::Vacant(e) => {
                 e.insert_hashed_nocheck(hash, StringHashMapKey::borrowed(key), value);
+                None
             }
         }
     }
@@ -1929,10 +1924,10 @@ impl StringSet {
         Self::default()
     }
 
-    pub fn clone(&self) -> Result<Self, AllocError> {
-        Ok(Self {
-            map: self.map.clone()?,
-        })
+    pub fn clone(&self) -> Self {
+        Self {
+            map: self.map.clone(),
+        }
     }
 
     #[inline]

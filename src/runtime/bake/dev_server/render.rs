@@ -522,12 +522,7 @@ impl DevServer {
                 let Some(rfr_index) = this.graphs.client.get_file_index(&rfr.import_source) else {
                     break 'brk;
                 };
-                if !this
-                    .graphs
-                    .client
-                    .stale_files
-                    .is_set(rfr_index.get() as usize)
-                {
+                if !this.graphs.client.get_file_by_index(rfr_index).is_stale() {
                     this.graphs.trace_imports(
                         rfr_index,
                         &mut gts,

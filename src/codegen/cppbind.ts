@@ -696,14 +696,6 @@ function generateRustFn(fn: CppFn, rustRaw: string[], rustWrap: string[]): void 
   );
 }
 
-function closest(node: SyntaxNode | null, type: string): SyntaxNode | null {
-  while (node) {
-    if (node.name === type) return node;
-    node = node.parent;
-  }
-  return null;
-}
-
 type CppParser = typeof cppParser;
 
 async function processFile(parser: CppParser, file: string, allFunctions: CppFn[]) {

@@ -5,8 +5,9 @@ use super::entry_points::{
     find_package_name, is_script_without_extension,
 };
 use super::{BundlerInputs, CompileProduct, CompileRequest, ExecutableSettings, RequestOrigin};
+use crate::cli::build_command::build_preserves_symlinks;
 pub(super) use crate::cli::build_command::compile_outfile;
-use crate::cli::build_command::name_of_program_file;
+use crate::cli::build_command::{name_of_program_file, refuse_fast_refresh_in_production};
 use crate::cli::command::Context;
 use crate::cli::run_compiled;
 use bun_aot::report::build_rows::write_note_row;
@@ -82,7 +83,7 @@ pub(super) fn use_default_entry_point(ctx: &mut ContextData) {
 
 /// `bun compile rollup` compiles the file that `bun run rollup` runs.
 pub(super) fn use_installed_executable(ctx: &mut ContextData) {
-    let Some(written) = ctx.args.entry_points.first() else {
+    let Some(written) = ctx.args.entry_points.first_mut() else {
         return;
     };
     let working_directory = ctx
@@ -95,10 +96,10 @@ pub(super) fn use_installed_executable(ctx: &mut ContextData) {
         Ok(NamedEntryPoint::Library { executable_names }) => {
             note_library_entry_point(written, &executable_names);
         }
-        Ok(NamedEntryPoint::SourceFile(path)) => ctx.args.entry_points[0] = path,
+        Ok(NamedEntryPoint::SourceFile(path)) => *written = path,
         Ok(NamedEntryPoint::Executable(found)) => {
             note_installed_executable(working_directory, written, &found.path);
-            ctx.args.entry_points[0] = found.path;
+            *written = found.path;
             if ctx.bundler_options.outfile.is_empty() {
                 ctx.bundler_options.outfile = found.executable_name;
             }
@@ -219,6 +220,7 @@ pub(super) fn configure<'a>(
     if let Some(aot) = ctx.bundler_options.aot.as_mut() {
         let user_defines = ctx.args.define.as_ref();
         aot.user_defined_names = user_defines.map_or(Vec::new(), |define| define.keys.clone());
+        aot.file_with_defines.clone_from(&ctx.file_with_defines);
     }
     // A test may redefine `process.platform` to take the path of another platform.
     let aot = ctx.bundler_options.aot.as_ref();
@@ -385,9 +387,11 @@ fn apply_bundler_options(ctx: &ContextData, this_transpiler: &mut Transpiler<'_>
     this_transpiler.options.code_splitting = ctx.bundler_options.code_splitting;
     this_transpiler.options.split_require = ctx.bundler_options.split_require;
     this_transpiler.options.minify_syntax = ctx.bundler_options.minify_syntax;
+    this_transpiler.options.minify_restructure = ctx.bundler_options.minify_restructure;
     this_transpiler.options.minify_whitespace = ctx.bundler_options.minify_whitespace;
     this_transpiler.options.minify_identifiers = ctx.bundler_options.minify_identifiers;
     this_transpiler.options.keep_names = ctx.bundler_options.keep_names;
+    this_transpiler.options.tree_shaking_override = ctx.bundler_options.tree_shaking;
     this_transpiler.options.emit_dce_annotations = ctx.bundler_options.emit_dce_annotations;
     this_transpiler.options.deprecated_namespace_object_setters =
         ctx.bundler_options.deprecated_namespace_object_setters;
@@ -397,7 +401,12 @@ fn apply_bundler_options(ctx: &ContextData, this_transpiler: &mut Transpiler<'_>
         std::borrow::Cow::Owned(ctx.bundler_options.banner.clone().into_vec());
     this_transpiler.options.footer =
         std::borrow::Cow::Owned(ctx.bundler_options.footer.clone().into_vec());
+    this_transpiler.options.output = ctx.bundler_options.output;
     this_transpiler.options.drop = ctx.args.drop.clone().into();
+    this_transpiler
+        .options
+        .drop_labels
+        .clone_from(&ctx.bundler_options.drop_labels);
     {
         let flags: Vec<&[u8]> = ctx.args.feature_flags.iter().map(|s| &**s).collect();
         this_transpiler.options.bundler_feature_flags =
@@ -413,6 +422,8 @@ fn apply_bundler_options(ctx: &ContextData, this_transpiler: &mut Transpiler<'_>
             options::AllowUnresolved::All
         };
     this_transpiler.options.css_chunking = ctx.bundler_options.css_chunking;
+    this_transpiler.options.css_target =
+        crate::cli::arguments::css_target(&ctx.bundler_options.css_target);
     this_transpiler.options.min_chunk_size = ctx.bundler_options.min_chunk_size;
     this_transpiler.options.module_preload = ctx.bundler_options.module_preload;
     this_transpiler.options.metafile =
@@ -456,7 +467,7 @@ fn name_executable(
         this_transpiler.options.source_map = options::SourceMapOption::External;
     }
 
-    let base_public_path = target_base_public_path(compile_target.os, b"root/");
+    let base_public_path = target_base_public_path(compile_target.os);
 
     this_transpiler.options.public_path = base_public_path.into();
 
@@ -551,6 +562,7 @@ fn finish(ctx: &ContextData, this_transpiler: &mut Transpiler<'_>) -> Result<(),
     this_transpiler.set_node_env_of_process(ctx.bundler_options.node_env);
     this_transpiler.configure_defines()?;
     this_transpiler.configure_from_tsconfig();
+    refuse_fast_refresh_in_production(&this_transpiler.options);
 
     this_transpiler.options.compile_target_builtins = options::CompileTargetBuiltins::Host;
 
@@ -561,10 +573,13 @@ fn finish(ctx: &ContextData, this_transpiler: &mut Transpiler<'_>) -> Result<(),
             .append_slice(&[b"development" as &[u8]]);
     }
 
+    let runs_in_place = (ctx.bundler_options.aot.as_ref()).is_some_and(|aot| aot.runs_in_place);
+    this_transpiler.options.preserve_symlinks = !runs_in_place && build_preserves_symlinks(ctx);
+
     this_transpiler.sync_resolver_opts();
     this_transpiler.resolver.env_loader = NonNull::new(this_transpiler.env);
 
-    if (ctx.bundler_options.aot.as_ref()).is_some_and(|aot| aot.runs_in_place) {
+    if runs_in_place {
         let preserves_symlinks = match this_transpiler.env().get(b"NODE_PRESERVE_SYMLINKS") {
             Some(value) => value == b"1",
             None => ctx.args.preserve_symlinks == Some(true),

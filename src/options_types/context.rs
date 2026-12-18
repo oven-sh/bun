@@ -41,6 +41,8 @@ pub struct ContextData {
 
     pub preloads: Vec<Box<[u8]>>,
     pub has_loaded_global_config: bool,
+    /// The bunfig.toml file that `args.define` comes from.
+    pub file_with_defines: Option<Box<[u8]>>,
     /// Where the process started, if a relative `--cwd` changed its directory. Parsing the same arguments again gives the same result only from here.
     pub original_cwd: Option<Box<[u8]>>,
 }
@@ -84,6 +86,7 @@ impl ContextData {
             no_exit_on_error: false,
             preloads: Vec::new(),
             has_loaded_global_config: false,
+            file_with_defines: None,
             original_cwd: None,
         }
     }
@@ -103,6 +106,8 @@ pub struct BundlerOptions {
     pub entry_naming: Box<[u8]>,
     pub chunk_naming: Box<[u8]>,
     pub asset_naming: Box<[u8]>,
+    pub drop_labels: Box<[Box<[u8]>]>,
+    pub jsx_preserve: bool,
     pub react_fast_refresh: bool,
     /// `--check`: type check the entry points and what they import, and do not bundle if there are errors.
     pub check: bool,
@@ -116,10 +121,12 @@ pub struct BundlerOptions {
     pub transform_only: bool,
     pub inline_entrypoint_import_meta_main: bool,
     pub minify_syntax: bool,
+    pub minify_restructure: bool,
     pub minify_whitespace: bool,
     pub minify_identifiers: bool,
     pub keep_names: bool,
     pub ignore_dce_annotations: bool,
+    pub tree_shaking: bundle_enums::TreeShaking,
     pub emit_dce_annotations: bool,
     pub deprecated_namespace_object_setters: bool,
     pub output_format: bundle_enums::Format,
@@ -130,7 +137,10 @@ pub struct BundlerOptions {
     pub bytecode_order: Vec<Box<[u8]>>,
     pub banner: Box<[u8]>,
     pub footer: Box<[u8]>,
+    pub output: crate::output_options::OutputOptions,
     pub css_chunking: bool,
+    /// The values of `--css-target`.
+    pub css_target: Vec<Box<[u8]>>,
     /// `None`: the target's default (`bun_bundler::options::default_min_chunk_size`).
     pub min_chunk_size: Option<u64>,
     pub module_preload: bool,
@@ -177,6 +187,8 @@ impl Default for BundlerOptions {
             entry_naming: Box::from(&b"[dir]/[name].[ext]"[..]),
             chunk_naming: Box::from(&b"./[name]-[hash].[ext]"[..]),
             asset_naming: Box::from(&b"./[name]-[hash].[ext]"[..]),
+            drop_labels: Box::default(),
+            jsx_preserve: false,
             react_fast_refresh: false,
             check: false,
             dts: false,
@@ -188,12 +200,14 @@ impl Default for BundlerOptions {
             transform_only: false,
             inline_entrypoint_import_meta_main: false,
             minify_syntax: false,
+            minify_restructure: false,
             minify_whitespace: false,
             minify_identifiers: false,
             keep_names: false,
             ignore_dce_annotations: false,
+            tree_shaking: bundle_enums::TreeShaking::WhenBundling,
             emit_dce_annotations: true,
-            deprecated_namespace_object_setters: true,
+            deprecated_namespace_object_setters: false,
             output_format: bundle_enums::Format::Esm,
             bytecode: false,
             bytecode_depth: u32::MAX,
@@ -201,7 +215,9 @@ impl Default for BundlerOptions {
             bytecode_order: Vec::new(),
             banner: Box::default(),
             footer: Box::default(),
+            output: Default::default(),
             css_chunking: false,
+            css_target: Vec::new(),
             min_chunk_size: None,
             module_preload: true,
             bake: false,

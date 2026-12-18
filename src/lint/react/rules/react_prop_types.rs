@@ -2,8 +2,9 @@ use crate::util_components::Components;
 use crate::util_components_list::{
     Component, Confidence, DeclaredPropType, DeclaredPropTypes, PropTypeKind, UsedPropType,
 };
-use crate::util_prop_types::{declared, is_in_object_prototype};
+use crate::util_prop_types::declared;
 use crate::util_used_prop_types::used;
+use bun_core::lexer_tables::is_in_object_prototype;
 use bun_core::strings;
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;

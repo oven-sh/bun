@@ -210,8 +210,8 @@ fn parse(raw: &[u8], original_cwd: &[u8]) -> Selector {
 
     let base = if remain == b"*" || remain == b"**" {
         Base::All
-    } else if remain.len() >= 2 && remain[0] == b'{' && remain[remain.len() - 1] == b'}' {
-        Base::Subtree(resolve(&remain[1..remain.len() - 1]))
+    } else if let [b'{', inner @ .., b'}'] = remain {
+        Base::Subtree(resolve(inner))
     } else if remain.first() == Some(&b'.') {
         Base::Path(resolve(remain))
     } else {
@@ -512,8 +512,8 @@ impl WorkspaceGraph {
         let n = names.len();
         let mut by_name: HashMap<&[u8], u32> = HashMap::with_capacity(n);
         for (i, &name) in names.iter().enumerate() {
-            if !name.is_empty() && !by_name.contains_key(name) {
-                by_name.insert(name, i as u32);
+            if !name.is_empty() {
+                by_name.entry(name).or_insert(i as u32);
             }
         }
 

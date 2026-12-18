@@ -16,9 +16,69 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/an-import-call-below-a-refused-require-settles.test.ts": {
+    "default": 3800,
+    "asan": 49400
+  },
+  "aot/a-mock-reaches-commonjs-files-that-required-a-file-from-disk.test.ts": {
+    "default": 4100,
+    "asan": 16400
+  },
+  "aot/a-require-of-a-module-that-is-being-loaded-is-refused.test.ts": {
+    "default": 3000,
+    "asan": 12000
+  },
+  "aot/a-mock-factory-that-is-called-while-a-built-in-module-starts.test.ts": {
+    "default": 4500,
+    "asan": 18000
+  },
+  "aot/a-link-with-code-on-disk-lists-each-importer-once.test.ts": {
+    "default": 14000,
+    "asan": 56000
+  },
+  "aot/an-import-call-after-a-load-that-failed-on-a-circle.test.ts": {
+    "default": 3000,
+    "asan": 12000
+  },
+  "aot/native-files-of-packages.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/import-phases-in-a-trimmed-executable.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/a-file-is-commonjs-by-module-require.test.ts": {
+    "default": 10000,
+    "asan": 40000
+  },
+  "aot/a-name-handed-to-a-wrapped-require-is-warned-of.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/a-package-that-is-installed-while-the-program-runs.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/javascript-of-a-package-may-store-into-a-constant.test.ts": {
+    "default": 10000,
+    "asan": 40000
+  },
+  "aot/module-type-by-extension.test.ts": {
+    "default": 10000,
+    "asan": 40000
+  },
+  "aot/the-export-helper-that-the-bundler-writes-is-known.test.ts": {
+    "default": 13000,
+    "asan": 52000
+  },
   "aot/a-folder-of-the-executable-leads-to-the-main-file-of-its-package-json.test.ts": {
     "default": 60000,
     "asan": 240000
+  },
+  "aot/a-mock-takes-effect-in-a-test-file-that-resets-modules.test.ts": {
+    "default": 10000,
+    "asan": 40000
   },
   "aot/addons-without-a-temporary-folder.test.ts": {
     "default": 60000,
@@ -48,9 +108,17 @@
     "default": 4000,
     "asan": 16000
   },
+  "aot/compile-working-directory.test.ts": {
+    "default": 10000,
+    "asan": 40000
+  },
   "aot/joined-and-cut-keys.test.ts": {
     "default": 4000,
     "asan": 16000
+  },
+  "aot/minified-executables-drop-the-same-names.test.ts": {
+    "default": 10000,
+    "asan": 40000
   },
   "aot/what-a-function-puts-in-place-of-matches.test.ts": {
     "default": 7000,
@@ -570,6 +638,10 @@
   "aot/one-file-under-several-types-and-queries.test.ts": {
     "default": 4000,
     "asan": 5600
+  },
+  "aot/imports-by-file-url.test.ts": {
+    "default": 520,
+    "asan": 1000
   },
   "aot/resolved-urls-keep-their-queries.test.ts": {
     "default": 520,
@@ -1375,6 +1447,10 @@
   "aot/a-package-patches-fetch-and-the-timers-through-a-helper.test.ts": {
     "default": 530,
     "asan": 1500
+  },
+  "aot/a-package-that-is-not-installed-is-asked-for-in-a-loop.test.ts": {
+    "default": 2000,
+    "asan": 8000
   },
   "aot/a-package-that-asks-whether-jest-is-there-opens-no-export.test.ts": {
     "default": 2000,
@@ -5383,9 +5459,13 @@
     "windows": 4200,
     "windows-aarch64": 4200
   },
+  "aot/cli/metafile-paths.test.ts": {
+    "default": 4600,
+    "asan": 18400
+  },
   "aot/cli/metafile.test.ts": {
-    "default": 1600,
-    "asan": 4000,
+    "default": 13300,
+    "asan": 53200,
     "musl": 2000,
     "windows": 3400,
     "windows-aarch64": 2600
@@ -11910,11 +11990,11 @@
     "windows-aarch64": 100
   },
   "js/bun/resolve/resolve-error.test.ts": {
-    "default": 200,
-    "asan": 1300,
-    "musl": 300,
-    "windows": 400,
-    "windows-aarch64": 600
+    "default": 4500,
+    "asan": 6000,
+    "musl": 4600,
+    "windows": 6100,
+    "windows-aarch64": 7800
   },
   "js/bun/resolve/resolve-ts.test.ts": {
     "default": 200,
@@ -14587,8 +14667,8 @@
     "default": 100,
     "asan": 100,
     "musl": 100,
-    "windows": 700,
-    "windows-aarch64": 900
+    "windows": 5000,
+    "windows-aarch64": 6000
   },
   "js/bun/xml/xml-test-suite.test.ts": {
     "default": 900,
@@ -55330,5 +55410,9 @@
   "aot/parallel/two-places-of-one-unit-each/patterns-made-by-the-generator-from-seed-12.cjs": {
     "default": 12000,
     "asan": 119000
+  },
+  "js/node/net/node-net-reset-behind-end.test.ts": {
+    "default": 1000,
+    "asan": 6000
   }
 }

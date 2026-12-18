@@ -120,6 +120,7 @@ impl SourceProvider for ScriptedProvider {
             contents: Cow::Borrowed(text),
             loader,
             origin: SourceOrigin::Plugin,
+            resolve_dir: None,
         })
     }
 
@@ -132,6 +133,7 @@ impl SourceProvider for ScriptedProvider {
             contents: Cow::Borrowed(text),
             loader,
             origin: SourceOrigin::Plugin,
+            resolve_dir: None,
         };
         let answers = [
             (NEVER_LOADED, Loaded::NotFound),
@@ -198,6 +200,7 @@ impl<'s> Fixture<'_, 's> {
                 true => CodeImportKind::EntryPoint,
                 false => CodeImportKind::Import,
             },
+            attributes: &[],
             form: CodeImportForm::Static,
         })
     }
@@ -471,6 +474,7 @@ fn bun_module_is_answered_by_id() {
                 directory: b"/project",
                 kind: CodeImportKind::Require,
                 form: CodeImportForm::Static,
+                attributes: &[],
             });
             assert_eq!(required, fs);
         }
@@ -648,56 +652,6 @@ fn macro_tag_stops_build() {
     let answer = "export function answer(texts: TemplateStringsArray) { return texts.length; }";
     let files = [("main.ts", main), ("answer.ts", answer)];
     with_loaded_build(&files, &default_settings(), |_, _| {});
-}
-
-#[test]
-#[should_panic(
-    expected = "/project/main.ts:1:1: TS100309: --aot does not support an \"import source\" statement yet"
-)]
-fn source_phase_import_stops_build() {
-    let main = "import source other from \"./other.ts\";\nconsole.log(other);";
-    let files = [("main.ts", main), ("other.ts", "export {};")];
-    with_loaded_build(&files, &default_settings(), |_, _| {});
-}
-
-#[test]
-#[should_panic(
-    expected = "/project/main.ts:1:21: TS100309: --aot does not support import.source() yet"
-)]
-fn source_phase_import_call_stops_build() {
-    let main = "const other = await import.source(\"./other.ts\");\nconsole.log(other);";
-    let files = [("main.ts", main), ("other.ts", "export {};")];
-    with_loaded_build(&files, &default_settings(), |_, _| {});
-}
-
-#[test]
-#[should_panic(
-    expected = "/project/lib.ts:2:3: TS100309: --aot does not support import.defer() yet"
-)]
-fn deferred_import_call_of_an_imported_file_stops_build() {
-    let main = "import { load } from \"./lib.ts\";\nconsole.log(load);";
-    let library = "export const load = () =>\n  import.defer(\"./other.ts\");";
-    let files = [
-        ("main.ts", main),
-        ("lib.ts", library),
-        ("other.ts", "export {};"),
-    ];
-    with_loaded_build(&files, &default_settings(), |_, _| {});
-}
-
-#[test]
-#[should_panic(
-    expected = "/project/lib.ts:2:3: TS100309: --aot does not support import.defer() yet"
-)]
-fn deferred_import_call_stops_test_run() {
-    let main = "import { load } from \"./lib.ts\";\nconsole.log(load);";
-    let library = "export const load = () =>\n  import.defer(\"./other.ts\");";
-    let files = [
-        ("main.ts", main),
-        ("lib.ts", library),
-        ("other.ts", "export {};"),
-    ];
-    with_loaded_test_run(&files, &default_settings(), |_, _| {});
 }
 
 #[test]
@@ -1353,6 +1307,7 @@ fn html_import_in_executable_waits_for_its_bundle() {
     with_host(&[("page.html", "<p></p>")], |fixture| {
         let host = fixture.host;
         assert!(!host.leaves_to_run_time(PAGE));
+        assert!(!host.leaves_type_to_run_time(b"html"));
         assert!(!host.is_read_by_plugin(PAGE));
         let page = fixture.parse(PAGE, loader_of(host, PAGE, None));
         let source = payload_of(&page);
@@ -1388,6 +1343,8 @@ fn html_import_in_test_run_is_left_to_run_time() {
     with_test_run_host(&[("page.html", "<p></p>")], |fixture| {
         let host = fixture.host;
         assert!(host.leaves_to_run_time(PAGE));
+        assert!(host.leaves_type_to_run_time(b"html"));
+        assert!(!host.leaves_type_to_run_time(b"text"));
         fixture.parse(PAGE, loader_of(host, PAGE, None));
         assert!(fixture.take_messages().is_empty());
     });
@@ -1402,8 +1359,11 @@ fn page_not_named_as_one_fails_where_a_test_run_loads_it() {
         let source = payload_of(&fragment);
         let expected = (SourceKind::Program, Loader::Js);
         assert_eq!((source.kind, source.loader), expected);
-        let said = source.parse_failure.as_deref();
-        assert_eq!(said, Some(PAGE_NOT_NAMED_AS_ONE));
+        assert_eq!(source.parse_failure, None);
+        assert_eq!(
+            fragment.hir.source_len as usize,
+            PAGE_NOT_NAMED_AS_ONE.len()
+        );
         assert_eq!(fixture.parse_failure_of(PAGE), None);
         assert!(fixture.take_messages().is_empty());
     });
@@ -1464,6 +1424,21 @@ fn test_file_that_is_no_program_fails_where_it_is_loaded() {
         let parsed = fixture.parse(MAIN, BY_NAME);
         assert!(!parsed.hir.diagnostics.is_empty());
         assert_eq!(payload_of(&parsed).parse_failure, None);
+    });
+}
+
+#[test]
+fn javascript_with_types_fails_where_it_is_loaded() {
+    let typed = "export function f(a: string) {}";
+    let files = [("main.ts", "export {};"), ("typed.js", typed)];
+    let path = b"/project/typed.js";
+    with_test_run_host(&files, |fixture| {
+        let said = fixture.parse_failure_of(path);
+        let expected = &b"Type annotations can only be used in TypeScript files. (1:22)"[..];
+        assert_eq!(said.as_deref(), Some(expected));
+    });
+    with_host(&files, |fixture| {
+        assert_eq!(fixture.parse_failure_of(path), None)
     });
 }
 

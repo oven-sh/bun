@@ -44,8 +44,8 @@ pub fn enable_hot_module_reloading(
         },
         ..HotReloader::new(vm.transpiler.get())
     };
-    let main =
-        (reloader.reload_immediately && reloader.main.is_on_disk).then_some(reloader.main.file);
+    let main = (reloader.reload_immediately && reloader.main.state == MainFileState::OnDisk)
+        .then_some(reloader.main.file);
     let watcher = reloader.start();
     if let Some(main) = main {
         watcher.watch_missing_file(&[main.into()]);
@@ -122,15 +122,23 @@ struct HotReloader {
     changed_paths: ChangedPaths,
 }
 
+#[derive(Default, Clone, Copy, PartialEq)]
+enum MainFileState {
+    /// It was not on disk when the process started.
+    #[default]
+    NotOnDisk,
+    OnDisk,
+    /// It was deleted. `--watch` restarts the process once it is there again.
+    Missing,
+}
+
 #[derive(Default)]
 struct MainFile {
     /// Hash of the directory path, with its trailing `/`.
     dir_hash: bun_watcher::HashType,
 
     file: &'static [u8],
-    is_on_disk: bool,
-    /// `--watch` restarts the process once it is there again.
-    is_missing: bool,
+    state: MainFileState,
     hash: bun_watcher::HashType,
 
     /// On macOS, vim's atomic save triggers a race condition:
@@ -150,7 +158,11 @@ impl MainFile {
     fn init(file: &'static [u8]) -> MainFile {
         let mut main = MainFile {
             file,
-            is_on_disk: bun_paths::is_absolute(file) && bun_sys::exists(file),
+            state: if bun_paths::is_absolute(file) && bun_sys::exists(file) {
+                MainFileState::OnDisk
+            } else {
+                MainFileState::NotOnDisk
+            },
             hash: if !file.is_empty() {
                 Watcher::get_hash(file)
             } else {
@@ -212,11 +224,12 @@ impl HotReloader {
         crate::mark_binding!();
 
         // Without it, the new process would only end.
-        if self.reload_immediately && self.main.is_on_disk {
-            self.main.is_missing = !bun_sys::exists(self.main.file);
-            if self.main.is_missing {
+        if self.reload_immediately && self.main.state != MainFileState::NotOnDisk {
+            if !bun_sys::exists(self.main.file) {
+                self.main.state = MainFileState::Missing;
                 return;
             }
+            self.main.state = MainFileState::OnDisk;
         }
 
         // With --watch-kill-signal listeners registered, reload via the event
@@ -704,7 +717,7 @@ impl bun_watcher::WatcherContext for HotReloader {
         }
 
         Output::flush();
-        if changed || self.main.is_missing {
+        if changed || self.main.state == MainFileState::Missing {
             self.reload();
         }
     }

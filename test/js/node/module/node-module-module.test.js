@@ -1195,6 +1195,27 @@ console.log("survived", require("./late.js"));`,
     },
   );
 
+  test("a module without a require of its own has the one of Module.prototype", async () => {
+    using dir = tempDir("module-without-own-require", {
+      "main.cjs": `
+        const Module = require("node:module");
+        const path = require("node:path");
+        const made = new Module(path.join(__dirname, "made.cjs"));
+        console.log(made.require === Module.prototype.require, made.require("node:path") === path);
+        made.require = () => "stored";
+        console.log(made.require(), Object.hasOwn(made, "require"), require("node:path") === path);
+        delete module.require;
+        console.log(module.require === Module.prototype.require, module.require("node:path") === path);
+      `,
+    });
+    expect(await bunRun(path.join(String(dir), "main.cjs"))).toEqual({
+      stdout: "true true\nstored true true\ntrue true",
+      stderr: "",
+      exitCode: 0,
+      signalCode: null,
+    });
+  });
+
   // Node's Module.prototype.require is `Module._load(id, this, false)`, so `this` is only used as the parent.
   test("Module.prototype.require accepts a `this` that isn't a module", async () => {
     using dir = tempDir("module-prototype-require-this", {

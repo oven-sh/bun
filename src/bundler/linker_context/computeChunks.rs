@@ -395,8 +395,7 @@ pub(crate) fn compute_chunks<'a>(
     // These get no chunk of their own, but they give their place to one that other files make.
     for source_index in files_without_code {
         let i = source_index as usize;
-        if !this.file_has_no_side_effects(source_index)
-            && (this.graph.ast.items_parts()[i].as_slice().iter()).any(|it| it.keeps_chunk_order)
+        if this.file_keeps_chunk_order(source_index)
             && let key = this.graph.files.items_entry_bits()[i].bytes(this.graph.entry_points.len())
             && let Some(chunk) = js_chunks.get_ptr_mut(&&*temp.alloc_slice_copy(key))
         {

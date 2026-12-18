@@ -1512,7 +1512,9 @@ fn reached_chunks_in_order(
     let mut roots: Vec<IndexInt> = chunk.files_with_parts_in_chunk.keys().to_vec();
     roots.sort_by_number(|&source_index| order.entered[source_index as usize]);
     let entry_point = chunk.entry_point.source_index();
-    if chunk.is_entry_point() && !chunk.files_with_parts_in_chunk.contains(&entry_point) {
+    let is_entry_point_shared =
+        chunk.is_entry_point() && !chunk.files_with_parts_in_chunk.contains(&entry_point);
+    if is_entry_point_shared {
         roots.insert(0, entry_point);
     }
 
@@ -1531,6 +1533,8 @@ fn reached_chunks_in_order(
                     if other != u32::MAX
                         && other != chunk_index
                         && !reached_set.is_set(other as usize)
+                        // `Part::keeps_chunk_order` keeps an old order, and these imports had none.
+                        && !(is_entry_point_shared && c.loading_file_side_effects(source_index, None))
                     {
                         reached_set.set(other as usize);
                         reached.push(other);

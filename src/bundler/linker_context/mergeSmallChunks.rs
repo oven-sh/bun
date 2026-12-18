@@ -17,7 +17,7 @@ bun_core::define_scoped_log!(debug_merge, MergeChunks, hidden);
 /// the linker's empty entry-point part, and a text loader's `export default "…"`.
 pub(crate) fn part_has_no_side_effects(part: &bun_ast::Part) -> bool {
     use bun_ast::StmtData;
-    (part.can_be_removed_if_unused && !part.keeps_chunk_order)
+    part.can_be_removed_if_unused
         || part.stmts.slice().iter().all(|stmt| match &stmt.data {
             StmtData::SImport(_)
             | StmtData::SExportStar(_)
@@ -43,7 +43,16 @@ impl LinkerContext<'_, '_> {
         self.inits_already_done
             .as_ref()
             .is_some_and(|files| files.is_set(source_index as usize))
-            || self.loading_file_side_effects(source_index, None)
+            || (self.loading_file_side_effects(source_index, None)
+                && !self.file_keeps_chunk_order(source_index))
+    }
+
+    /// See `Part::keeps_chunk_order`. `loading_file_side_effects` does not count this.
+    pub(crate) fn file_keeps_chunk_order(&self, source_index: u32) -> bool {
+        self.graph.meta.items_flags()[source_index as usize].wrap == WrapKind::None
+            && !self.file_has_no_side_effects(source_index)
+            && (self.graph.ast.items_parts()[source_index as usize].iter())
+                .any(|it| it.keeps_chunk_order)
     }
 
     /// `loading_file_has_no_side_effects`, except that a top-level
@@ -108,14 +117,12 @@ impl LinkerContext<'_, '_> {
             .iter()
             .enumerate()
             .all(|(part_index, part)| {
-                if !parts_live.is_set(part_index) {
-                    return wrapped || declared_pure || !part.keeps_chunk_order;
-                }
-                (wrapped || declared_pure || part_has_no_side_effects(part))
-                    && part
-                        .import_record_indices
-                        .iter()
-                        .all(|&i| import_has_no_side_effects(&records[i as usize]))
+                !parts_live.is_set(part_index)
+                    || ((wrapped || declared_pure || part_has_no_side_effects(part))
+                        && part
+                            .import_record_indices
+                            .iter()
+                            .all(|&i| import_has_no_side_effects(&records[i as usize])))
             })
     }
 
@@ -1038,7 +1045,9 @@ pub(crate) fn merge_small_chunks(
         // of its live parts run anything at the top level.
         let wrapped = flags[source_index as usize].wrap != WrapKind::None;
         inits.clear();
-        let pure = fold_pure && this.loading_file_side_effects(source_index, Some(&mut inits));
+        let pure = fold_pure
+            && !this.file_keeps_chunk_order(source_index)
+            && this.loading_file_side_effects(source_index, Some(&mut inits));
         if fold_pure && !pure {
             inits.clear();
             this.top_level_inits(source_index, &mut inits);

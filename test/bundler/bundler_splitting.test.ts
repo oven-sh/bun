@@ -2038,6 +2038,25 @@ describe("bundler", () => {
     run: { file: "/out/a.js", stdout: "lib 0" },
   });
 
+  for (const [name, value] of Object.entries({
+    SymbolKey: `{ [Symbol.toStringTag]: "x" }`,
+  })) {
+    itBundled(`splitting/EvaluationOrderOfSharedEntryPointWith${name}`, {
+      files: {
+        "/index.js": `export * from "./client.js"`,
+        "/client.js": `import "./config.js"; export { url } from "./api.js"`,
+        "/worker.js": `import "./util.js"; import "./api.js"`,
+        "/config.js": `import "./util.js"; globalThis.config = { url: "ok" }`,
+        "/api.js": `export const url = globalThis.config.url; console.log(url)`,
+        "/util.js": `export const unused = ${value}`,
+      },
+      entryPoints: ["/index.js", "/client.js", "/worker.js"],
+      splitting: true,
+      minifyRestructure: true,
+      run: { file: "/out/client.js", stdout: "ok" },
+    });
+  }
+
   itBundled("splitting/LastCallIsKeptRestructured", {
     files: { "/entry.js": `function identity(x) { return x } identity("result")` },
     splitting: true,

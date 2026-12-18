@@ -1113,7 +1113,10 @@ impl<'l> LinkerOptions<'l> {
             ),
             module_preload: options.module_preload,
             source_maps: options.source_map,
-            css_source_maps: options.source_map_that_fits_destination(),
+            css_source_maps: match options.output.omit_css_sourcemaps {
+                true => SourceMapOption::None,
+                false => options.source_map_that_fits_destination(),
+            },
             full_source_maps: options.full_source_maps(),
             input_source_maps: options.full_source_maps() && options.output.input_sourcemaps,
             legal_comments: options.legal_comments(),
@@ -3342,7 +3345,7 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
         let mut visited = bun_hash::FxHashSet::default();
         let mut pending = vec![start];
         while let Some(file) = pending.pop() {
-            if self.get_source(file).path.namespace == crate::resolve_import::DISABLED_NAMESPACE {
+            if crate::resolve_import::stands_for_disabled_file(&self.get_source(file).path) {
                 return Some(file);
             }
             let records = &self.ast.items_import_records()[file as usize];
@@ -3519,7 +3522,7 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
                             .expect("infallible: alias present")
                             .slice();
                         let imported = self.get_source(next_tracker.source_index.get()).path;
-                        if imported.namespace != crate::resolve_import::DISABLED_NAMESPACE {
+                        if !crate::resolve_import::stands_for_disabled_file(&imported) {
                             self.log.add_range_warning_fmt(
                                 Some(source),
                                 source.range_of_identifier(named_import.alias_loc),

@@ -1537,15 +1537,13 @@ impl Connection {
         if self.role.get() == Role::Server {
             return self.note_glitch(sink);
         }
-        if payload.len() < 2 {
+        let [hi, lo, rest @ ..] = payload else {
             return false; // malformed ALTSVC is ignored (§4)
-        }
-        let origin_len = u16::from_be_bytes([payload[0], payload[1]]) as usize;
-        if 2 + origin_len > payload.len() {
+        };
+        let origin_len = u16::from_be_bytes([*hi, *lo]) as usize;
+        let Some((origin, value)) = rest.split_at_checked(origin_len) else {
             return false;
-        }
-        let origin = &payload[2..2 + origin_len];
-        let value = &payload[2 + origin_len..];
+        };
         // RFC 7838 §4: the origin must be present on stream 0 and empty on a request stream.
         if (hdr.stream_id == 0 && origin.is_empty()) || (hdr.stream_id != 0 && !origin.is_empty()) {
             return false;

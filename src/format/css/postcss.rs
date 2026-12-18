@@ -1277,9 +1277,9 @@ impl<'a> Parser<'a> {
             return self.less_each(tokens);
         }
         // `isMixinToken`
-        let is_hash_color = symbol.starts_with(b"#")
-            && matches!(symbol.len(), 4 | 7)
-            && symbol[1..].iter().all(u8::is_ascii_hexdigit);
+        let is_hash_color = symbol.strip_prefix(b"#").is_some_and(|digits| {
+            matches!(digits.len(), 3 | 6) && digits.iter().all(u8::is_ascii_hexdigit)
+        });
         let has_fraction =
             (1..symbol.len()).any(|at| symbol[at - 1] == b'.' && symbol[at].is_ascii_digit());
         if matches!(symbol.first(), Some(b'.' | b'#')) && !is_hash_color && !has_fraction {
@@ -1543,10 +1543,10 @@ impl<'a> Parser<'a> {
         // `/(!\s*important)$/i`
         let important_index = tokens.iter().position(|&token| {
             let text = self.text_of(token);
-            text.len() >= 9
-                && text[text.len() - 9..].eq_ignore_ascii_case(b"important")
-                && bun_core::strings::trim_js_whitespace_end(&text[..text.len() - 9])
-                    .ends_with(b"!")
+            text.split_last_chunk::<9>().is_some_and(|(before, word)| {
+                word.eq_ignore_ascii_case(b"important")
+                    && bun_core::strings::trim_js_whitespace_end(before).ends_with(b"!")
+            })
         });
         let important = important_index
             .filter(|&index| index > 0)

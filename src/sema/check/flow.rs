@@ -9261,16 +9261,15 @@ impl<'p, 's> Checker<'p, 's> {
                     break FlowType::new(self.union_or_evolving(&types, walk), incomplete).ty;
                 }
                 Flow::Loop { start, len } => {
-                    let edges = bound.edges(start, len);
-                    match *edges {
+                    let (entry_edge, back_edges) = match *bound.edges(start, len) {
                         // A loop label without antecedents: it follows `while (true) {}`.
                         [] => break self.convert_auto_to_any(walk.declared),
                         [only] => {
                             flow = only;
                             continue;
                         }
-                        _ => {}
-                    }
+                        [ref first, ref others @ ..] => (first, others),
+                    };
                     walk.has_passed_join = true;
                     // `getTypeAtFlowLoopLabel`: a reference without a key has its declared type at
                     // a loop label.
@@ -9326,7 +9325,7 @@ impl<'p, 's> Checker<'p, 's> {
                             break FlowType::new(so_far, true).ty;
                         }
                     }
-                    let entry = self.flow_type(walk, edges[0]);
+                    let entry = self.flow_type(walk, *entry_edge);
                     // The result is incomplete only if the first antecedent is.
                     incomplete = entry.incomplete;
                     let entry = entry.ty;
@@ -9351,7 +9350,7 @@ impl<'p, 's> Checker<'p, 's> {
                             self.stack.len(),
                         ));
                         let mut restarted = None;
-                        for &edge in &edges[1..] {
+                        for &edge in back_edges {
                             let cache = FlowTypeCache::empty(self.stack.len());
                             let cache = std::mem::replace(&mut self.flow_type_cache, cache);
                             let t = self.flow_type(walk, edge).ty;

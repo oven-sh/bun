@@ -231,6 +231,9 @@ public:
         // An import whose kept answer is `previous` goes on with `answer`, having asked `numberAsked` more callbacks.
         static void replaceAnswerForImport(JSC::VM& vm, AnswersForImports& answers, JSC::JSCell* owner, const String& key, JSC::JSValue previous, JSC::JSValue answer, size_t numberAsked)
         {
+            // The answers are the main thread's, and a callback can give both the same promise.
+            if (vm.isThreadVM()) [[unlikely]]
+                return;
             auto found = answers.find(key);
             if (found == answers.end() || found->value.answer.get() != previous)
                 return;

@@ -2544,11 +2544,13 @@ impl<'a> Resolver<'a> {
 
     /// The same for the file that "main" in the package.json of `folder` names.
     fn bust_dir_cache_of_new_main_file(&mut self, folder: &[u8]) -> bool {
-        if bun_core::js_threads::enabled() {
+        let info = if bun_core::js_threads::enabled() {
             // Another thread can have busted it.
-            self.read_dir_info_ignore_error(folder);
-        }
-        let Some(main) = (self.dir_cache.get(folder))
+            self.read_dir_info_ignore_error(folder)
+        } else {
+            self.dir_cache.get(folder)
+        };
+        let Some(main) = info
             .and_then(|info| info.package_json)
             .and_then(|package_json| package_json.main_fields.get(&b"main"[..]))
         else {

@@ -1702,6 +1702,68 @@ prints(
 );
 
 prints(
+  "a thread that gets the same promise from onLoad() leaves the main thread's pending import alone",
+  {
+    "main.mjs": `
+      const [first, shared] = [Promise.withResolvers(), Promise.withResolvers()], calls = [0, 0, 0], imported = [0];
+      const callbacks = [
+        call => (call === 0 ? first.promise : undefined),
+        () => shared.promise,
+        call => {
+          // This wait times out if the main thread waits for this load.
+          if (call === 0) signal("last"), Atomics.wait(imported, 0, 0, 200);
+          return { contents: 'export default "plugin"', loader: "js" };
+        },
+      ];
+      Bun.plugin({ setup: build => callbacks.forEach((it, i) => build.onLoad({ filter: /loaded/ }, () => it(calls[i]++))) });
+      const poll = async isDone => { while (!isDone()) await new Promise(setImmediate); };
+
+      const ofMain = import("./top.mjs");
+      await poll(() => calls[0]);
+      first.resolve();
+      caught(() => require("./loaded.js"));
+      const thread = new Thread(async () => {
+        const ofThread = import("./loaded.js");
+        await poll(() => calls[1] === 2);
+        shared.resolve();
+        return ofThread;
+      });
+      until("last");
+      const found = await ofMain.then(it => it.default, String);
+      Atomics.store(imported, 0, 1), Atomics.notify(imported, 0);
+      print([found, (await thread.asyncJoin()).default]);`,
+    "top.mjs": `export { default } from "./loaded.js";`,
+    "loaded.js": `export default "disk";`,
+  },
+  ["plugin", "plugin"],
+);
+
+prints(
+  "a package's main file that is written late is found while threads miss other files of the package",
+  {
+    "main.cjs": `
+      const { mkdirSync, writeFileSync } = require("node:fs");
+      const count = ${isDebug || isWindows ? 30 : 300}, state = { i: 0 };
+      for (let i = 0; i < count; i++) {
+        mkdirSync("node_modules/p" + i + "/lib", { recursive: true });
+        writeFileSync("node_modules/p" + i + "/package.json", '{ "main": "lib/late.js" }');
+      }
+      const misses = name => !!caught(() => require.resolve(name));
+      const threads = start(() => { for (let i; (i = Atomics.load(state, "i")) < count; ) misses("p" + i + "/absent.js"); });
+      until("all", 4);
+      let missed = 0;
+      for (let i = 0; i < count; Atomics.store(state, "i", ++i)) {
+        misses("p" + i);
+        writeFileSync("node_modules/p" + i + "/lib/late.js", "");
+        missed += misses("p" + i);
+      }
+      threads.forEach(thread => thread.join());
+      print(missed);`,
+  },
+  0,
+);
+
+prints(
   "threads import file: URLs with queries at once",
   {
     "main.mjs": `

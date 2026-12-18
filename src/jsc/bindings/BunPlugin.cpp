@@ -9441,7 +9441,7 @@ JSValue BunPlugin::OnLoad::ask(JSC::JSGlobalObject* globalObject, Matches& match
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     while (answer.isUndefinedOrNull()) {
-        if (matches.next == matches.callbacks.size())
+        if (matches.next >= matches.callbacks.size())
             return {};
         JSObject* callback = matches.callbacks.at(matches.next++).getObject();
 

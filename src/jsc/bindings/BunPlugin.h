@@ -3,10 +3,7 @@
 #include "root.h"
 #include "headers-handwritten.h"
 #include <JavaScriptCore/ArgList.h>
-#include <JavaScriptCore/InternalFieldTuple.h>
 #include <JavaScriptCore/JSGlobalObject.h>
-#include <JavaScriptCore/JSPromise.h>
-#include <JavaScriptCore/ScriptFetchParameters.h>
 #include <JavaScriptCore/Strong.h>
 #include <JavaScriptCore/Weak.h>
 #include <JavaScriptCore/WeakInlines.h>
@@ -154,22 +151,6 @@ public:
         WTF::HashSet<String> loadRootsDuringFactories = {};
         // Fetch promises for those modules, kept until JSC registers them.
         WTF::HashMap<String, JSC::Strong<JSC::JSObject>> loadRootFetches = {};
-        // The fetches that import() has started, by module key. The registry doesn't have the module until its fetch settles, so moduleLoaderFetch() lets
-        // further import() calls wait for it. Cleared where a fetch may answer differently from then on.
-        struct FetchOfImport {
-            JSC::JSModuleLoader* loader;
-            JSC::ScriptFetchParameters::Type type;
-            String typeAttribute;
-            JSC::Weak<JSC::JSPromise> promise;
-            // The first and the last of the calls that wait.
-            JSC::Weak<JSC::InternalFieldTuple> waiting = {};
-            bool isPending() const { return promise && promise->status() == JSC::JSPromise::Status::Pending; }
-        };
-        WTF::HashMap<String, FetchOfImport> fetchesOfImports = {};
-        // Settled fetches stay until the map has this many.
-        unsigned fetchesOfImportsBeforeSweep = 16;
-        // Set for a waiting import() that fetches the module itself.
-        bool isFetchingForWaitingImport = false;
         // Preload mocks that the running test file replaced or removed. Restored when the file ends.
         Vector<JSC::Strong<JSC::JSObject>> displacedPreloadModuleMocks = {};
         // Modules a preload loaded that the running test file evicted. Restored when the file ends.
@@ -300,7 +281,6 @@ public:
             loadRoots.clear();
             loadRootsDuringFactories.clear();
             loadRootFetches.clear();
-            fetchesOfImports.clear();
             moduleMocksBeingLoaded.clear();
             loadedByImportActual.clear();
             filesWithEarlierOriginal.clear();

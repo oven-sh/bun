@@ -218,7 +218,6 @@ static EncodedJSValue jsFunctionAppendVirtualModulePluginBody(JSC::JSGlobalObjec
     auto* virtualModules = global->onLoadPlugins.virtualModules.get();
 
     virtualModules->set(moduleId, JSC::Strong<JSC::JSObject> { vm, uncheckedDowncast<JSC::JSObject>(functionValue) });
-    global->onLoadPlugins.fetchesOfImports.clear();
 #if ENABLE(AOT)
     if (global->vm().hasCompiledCode())
         JSC::AOT::didChangePlugins(global);
@@ -317,7 +316,6 @@ static JSC::EncodedJSValue jsFunctionAppendOnLoadPluginGlobal(JSC::JSGlobalObjec
     Zig::GlobalObject* global = defaultGlobalObject(globalObject);
 
     auto& plugins = global->onLoadPlugins;
-    plugins.fetchesOfImports.clear();
     return jsFunctionAppendOnLoadPluginBody(globalObject, callframe, target, plugins);
 }
 
@@ -4554,7 +4552,6 @@ __attribute__((minsize)) static void unmockModule(Zig::GlobalObject* globalObjec
 #endif
     if (auto* virtualModules = globalObject->onLoadPlugins.virtualModules.get())
         virtualModules->remove(specifier);
-    globalObject->onLoadPlugins.fetchesOfImports.clear();
 #if ENABLE(AOT)
     Vector<JSC::AOT::ModuleID, 1> pendingMockModules;
     globalObject->onLoadPlugins.pendingCompiledMocks.removeAllMatching([&](const auto& waiting) {
@@ -6759,7 +6756,6 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
             JSC::AOT::takeFromPreloadHook(globalObject, *file);
     }
 #endif
-    globalObject->onLoadPlugins.fetchesOfImports.clear();
     LoadedModule loaded = findLoadedModule(globalObject, specifierString);
     RETURN_IF_EXCEPTION(scope, {});
     JSModuleMock* previous = registeredModuleMock(globalObject, specifier);
@@ -8110,7 +8106,6 @@ __attribute__((minsize)) static JSC::EncodedJSValue resetModules(JSC::JSGlobalOb
     ModulesToEvict evict;
     evict.all = true;
     evict.exceptPackages = !callFactoriesAgain;
-    globalObject->onLoadPlugins.fetchesOfImports.clear();
 #if ENABLE(AOT)
     globalObject->onLoadPlugins.wereModulesReset = true;
     if (auto* virtualModules = globalObject->onLoadPlugins.virtualModules.get()) {

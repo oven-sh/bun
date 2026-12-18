@@ -44,6 +44,23 @@ for (const [name, [element, type, View = Array]] of Object.entries(inputs)) {
   });
 }
 
+// The groups above write the same array in every call, so the text of each number comes from the engine's cache of
+// number strings. A query for other ids in each request does not have that.
+for (const [name, element] of [
+  ["int", i => i * 7919],
+  ["float", i => (i + 1) / 7],
+]) {
+  group(`${name}, other values in each call`, () => {
+    for (const length of [10, 1000]) {
+      const arrays = Array.from({ length: 256 }, (_, k) => Array.from({ length }, (_, i) => element(k * length + i)));
+      let next = 0;
+      bench(`sql.array(${name} x ${length}), 256 arrays in turn`, () =>
+        read(sql.array(arrays[next++ & 255]).serializedValues),
+      );
+    }
+  });
+}
+
 group("one element", () => {
   const large = { list: Array.from({ length: 10000 }, (_, i) => object(i)) };
   bench("sql.array([])", () => read(sql.array([]).serializedValues));

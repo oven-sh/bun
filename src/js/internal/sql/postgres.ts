@@ -123,9 +123,9 @@ function quoteElement(text: string) {
   return '"' + text.replace(arrayEscape, "\\$&") + '"';
 }
 
+const BufferPrototypeHexSlice = Buffer.prototype.hexSlice;
 function hex(bytes: Buffer) {
-  // The prefix is written escaped, so the pattern finds nothing in the text of a Buffer.
-  return '"\\\\x' + ("" + bytes.toString("hex")).replace(arrayEscape, "\\$&") + '"';
+  return '"\\\\x' + BufferPrototypeHexSlice.$call(bytes) + '"';
 }
 
 function jsonElement(value: unknown) {
@@ -149,7 +149,7 @@ function arrayLiteral(values: ArrayLike<unknown>, kind: ArrayKind): string {
         literal += quoteElement(String(value));
       else {
         // The text of a number, a bigint or a boolean has no character to escape.
-        // In one expression the four strings are one strcat that nests `literal` twice.
+        // Not `literal += '"' + String(value) + '"'`: one strcat of four strings puts `literal` two ropes deeper.
         const text = '"' + String(value) + '"';
         literal += text;
       }

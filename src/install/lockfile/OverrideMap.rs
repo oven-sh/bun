@@ -305,11 +305,11 @@ impl OverrideMap {
     pub(crate) fn lookup_for_owner(
         &self,
         buf: &[u8],
-        owner: Owner,
+        owner: &Owner,
         dependency: &Dependency,
     ) -> Option<OverrideRule<'_>> {
         let (name_hash, declared) = (dependency.name_hash, &dependency.version);
-        let owner = &mut || Some(owner);
+        let owner = &mut || Some(*owner);
         self.lookup_with_owner(buf, owner, name_hash, declared, Selects::Overlapping)
     }
 

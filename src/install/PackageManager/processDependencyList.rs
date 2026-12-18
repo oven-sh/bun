@@ -279,10 +279,12 @@ impl PackageManager {
                 Ok(json) => json,
                 Err(err) => {
                     // A rule for this package replaces the dependency, so the folder can be missing.
-                    // `Lockfile::package_version` has no version for a git or tarball package.
+                    // A folder that is there is still read: nothing reads its dependencies again
+                    // once the rule is removed. `Lockfile::package_version` has no version for a
+                    // git or tarball package.
                     let owner = (package.name_hash, None);
                     let is_replaced = (self.lockfile.overrides)
-                        .lookup_for_owner(buf, owner, &row)
+                        .lookup_for_owner(buf, &owner, &row)
                         .is_some();
                     if row.behavior.is_required() && !is_replaced {
                         self.log.add_error_fmt(

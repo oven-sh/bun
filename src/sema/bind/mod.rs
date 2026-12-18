@@ -20,11 +20,13 @@ pub use runtime::{
     ImplicitReferenceKind, InitialState, ParameterVarCopy, PrivateMembers, PrivateName,
     PrivateNameId, RuntimeBindOptions, RuntimeBindings, RuntimeBindingsIn, RuntimeTablesIn,
     StoreKind, SymbolStore, has_mapped_arguments, has_simple_parameter_list, is_among_parameters,
+    is_condition_or_unused,
 };
 pub use static_referent::{
     LinkedBinding, LoadedValue, MemberStores, NamespaceReferent, ReferentCertainty,
-    ReferentContext, ResolvedReferent, StaticReferent, UnknownReferent, export_referent,
-    index_member_stores, static_referent, symbol_referent,
+    ReferentContext, ResolvedReferent, StaticReferent, UnknownReferent,
+    collect_exports_stored_by_calls, export_referent, index_member_stores, static_referent,
+    symbol_referent,
 };
 
 use crate::atom::{Atom, known};

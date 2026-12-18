@@ -51,6 +51,7 @@ bun_core::declare_linked! {
 }
 use crate::cache::Set as CacheSet;
 use crate::compiled_program::{LoadKind, PackageLookup};
+use ::bun_resolve_builtins::node_builtins::NODE_BUILTIN_PATTERNS;
 use ::bun_resolve_builtins::{Alias as HardcodedAlias, Cfg as HardcodedAliasCfg};
 
 /// `Dependency` namespace as the body spells it (`Dependency::Version` /
@@ -118,23 +119,23 @@ impl FdZero for ::bun_sys::Fd {
 }
 
 use ::bun_ast::import_record as ast;
-use ::bun_core::{FeatureFlags, Generation, StackCheck};
+use ::bun_core::{FeatureFlags, Generation, StackCheck, UnwrapOrOom as _};
 use bun_ast::Msg;
 use bun_collections::BoundedArray;
 use bun_dotenv::env_loader as DotEnv;
 use bun_paths::portable::from_portable_rooted;
 use bun_paths::{MAX_PATH_BYTES, PathBuffer, SEP, SEP_STR, StackPath};
 use bun_perf::system_timer::Timer;
-use bun_ptr::Interned;
 use bun_sys::Fd as FD;
 use bun_threading::Mutex;
 use std::borrow::Cow;
 
+use crate::browser_map::{BrowserPathKind, Remapped, path_as_spelled_in_scope};
+use crate::esm_failure::EsmFailure;
 use crate::fs as Fs;
-use crate::fs::FilenameStoreAppender;
 use crate::node_fallbacks as NodeFallbackModules;
-use crate::package_json::{BrowserMap, ESModule, PackageJSON};
-use crate::tsconfig_json::TSConfigJSON;
+use crate::package_json::{ESModule, Package, PackageJSON};
+use crate::tsconfig_json::{StatedJsx, TSConfigJSON};
 
 pub use crate::data_url::DataURL;
 pub use crate::dir_info as DirInfo;
@@ -198,7 +199,6 @@ pub struct Bufs {
     pub(crate) tsconfig_match_full_buf: AbsPath,
     pub(crate) tsconfig_match_full_buf3: PathBuffer,
 
-    pub(crate) esm_subpath: [u8; 512],
     pub(crate) esm_absolute_package_path: AbsPath,
     pub(crate) esm_absolute_package_path_joined: AbsPath,
 
@@ -219,8 +219,6 @@ pub struct Bufs {
     pub(crate) tsconfig_path_abs: AbsPath,
     pub(crate) remap_path: AbsPath,
     pub(crate) load_as_file: StackPath<MAX_PATH_BYTES>,
-    pub(crate) remap_path_trailing_slash: StackPath<MAX_PATH_BYTES>,
-    pub(crate) abs_to_rel: StackPath<MAX_PATH_BYTES>,
 
     #[cfg(windows)]
     pub(crate) win32_normalized_dir_info_cache: StackPath<MAX_PATH_BYTES>,
@@ -239,7 +237,7 @@ fn bufs_storage_get() -> *mut Bufs {
 
 fn bufs_storage_init() -> Box<UnsafeCell<Bufs>> {
     // SAFETY: every field of `Bufs` is a byte/integer array (`PathBuffer` =
-    // `[u8; N]`, `[u8; 512]`, `[FD; 256]` where `Fd` is a `#[repr(transparent)]`
+    // `[u8; N]`, `[FD; 256]` where `Fd` is a `#[repr(transparent)]`
     // integer newtype with no niche), `[MaybeUninit<_>; 256]` or a `Zeroable` path, so the
     // all-zero bit-pattern is a valid `Bufs`. `new_zeroed` (not `new_uninit`)
     // because integers must be initialized: a never-written `[u8; N]` is UB
@@ -303,10 +301,8 @@ pub fn path_of_specifier(specifier: &[u8], kind: ast::ImportKind) -> Cow<'_, [u8
     if kind.is_common_js() || kind.is_entry_point() {
         return Cow::Borrowed(specifier);
     }
-    let names_package = || {
-        crate::package_json::Package::parse_name(specifier)
-            .is_some_and(|name| !strings::contains_char(name, b'\\'))
-    };
+    let names_package =
+        || Package::parse_name(specifier).is_some_and(|name| !strings::contains_char(name, b'\\'));
     match from_portable_rooted(specifier) {
         Cow::Owned(path)
             if kind.is_from_css() || specifier.starts_with(b"..\\") || names_package() =>
@@ -322,6 +318,16 @@ pub(crate) enum WrittenIn {
     Code,
     BrowserField,
     ImportsField,
+}
+
+/// A package path, as it is looked for in one directory after the other.
+struct PackageQuery<'a> {
+    esm: Option<Package<'a>>,
+    /// See [`path_in_node_modules`].
+    as_path: &'a [u8],
+    kind: ast::ImportKind,
+    global_cache: GlobalCache,
+    written_in: WrittenIn,
 }
 
 /// What follows `node_modules/`. `a\b` is no package, so this is the only way to it.
@@ -362,6 +368,8 @@ pub struct Resolver<'a> {
 
     pub care_about_bin_folder: bool,
     pub care_about_scripts: bool,
+    /// Fill in what package.json and tsconfig.json say of the resolved file? The runtime only reads the path.
+    pub care_about_path_attributes: bool,
 
     /// Read the "browser" field in package.json files?
     /// For Bun's runtime, we don't.
@@ -462,14 +470,75 @@ pub struct Resolver<'a> {
     /// Folders of packages that such importers requested by name: second instances of compiled packages.
     packages_of_code_from_disk: Vec<Box<[u8]>>,
 
+    /// What the executable was searched for and doesn't contain, which stays the same while it runs.
+    packages_not_in_executable: bun_collections::StringHashMap<PackageLookup>,
+
+    /// What the folders were like when `note_folder_version` was last called for them.
+    folder_versions: bun_collections::StringHashMap<FolderVersion>,
+
+    /// See `note_stated_jsx`.
+    pub stated_jsx: StatedJsx,
+
     /// Why "exports" or "imports" led to no file: the first time since this was last `None`.
-    pub esm_failure: Option<crate::package_json::Status>,
+    pub esm_failure: Option<EsmFailure>,
+}
+
+/// Differs once an entry was added to a folder or removed from it.
+#[derive(Copy, Clone, PartialEq, Eq)]
+struct FolderVersion {
+    device: u64,
+    inode: u64,
+    changed: (i64, i64),
+}
+
+impl FolderVersion {
+    /// `None` also if the folder has just changed: its next change could have the same time.
+    fn read(path: &[u8]) -> Option<Self> {
+        /// More than the resolution of the times that are trusted.
+        const SETTLING_TIME: std::time::Duration = std::time::Duration::from_secs(3);
+        let path = bun_core::ZBox::from_bytes(path);
+        #[cfg(windows)]
+        let stat = bun_sys::windows::stat_with_exact_times(&path)?;
+        #[cfg(not(windows))]
+        let stat = bun_sys::stat(&path).ok()?;
+        #[cfg(not(windows))]
+        if !bun_sys::has_exact_times(&path) {
+            return None;
+        }
+        let stat = bun_sys::PosixStat::init(&stat);
+        let changed = stat.ctime();
+        let settled_at = std::time::Duration::from_secs(u64::try_from(changed.sec).ok()?)
+            .saturating_add(SETTLING_TIME);
+        let now = std::time::UNIX_EPOCH.elapsed().ok()?;
+        (settled_at < now).then_some(Self {
+            device: stat.dev,
+            inode: stat.ino,
+            changed: (changed.sec, changed.nsec),
+        })
+    }
+}
+
+/// The key in `packages_not_in_executable`. A program may require an optional package again and again.
+fn key_of_missed_package(source_dir: &[u8], import_path: &[u8], kind: ast::ImportKind) -> Vec<u8> {
+    let length = import_path.len().to_ne_bytes();
+    [&[kind as u8][..], &length, import_path, source_dir].concat()
 }
 
 impl HasDebugLogs for Resolver<'_> {
     fn debug_logs(&mut self) -> Option<&mut DebugLogs> {
         self.debug_logs.as_mut()
     }
+}
+
+/// The module of `CompiledProgram::entry_point_from_working_directory`.
+pub fn entry_point_from_working_directory(
+    graph: &'static dyn StandaloneModuleGraph,
+    specifier: &[u8],
+) -> Option<&'static [u8]> {
+    let public_root = graph.base_public_path_with_default_suffix();
+    let program = graph.compiled_program()?;
+    let entry_point = program.entry_point_from_working_directory(public_root, specifier)?;
+    Some(entry_point.module_path)
 }
 
 impl<'a> Resolver<'a> {
@@ -492,10 +561,12 @@ impl<'a> Resolver<'a> {
         Resolver {
             opts,
             log,
-            extension_order: from.extension_order,
+            // The thread of `from` writes this field while it resolves.
+            extension_order: options::ExtOrder::DefaultDefault,
             timer: Timer::start(),
             care_about_bin_folder: from.care_about_bin_folder,
             care_about_scripts: from.care_about_scripts,
+            care_about_path_attributes: from.care_about_path_attributes,
             care_about_browser_field: from.care_about_browser_field,
             // `DebugLogs` owns Vecs — per-worker fresh.
             debug_logs: None,
@@ -518,6 +589,9 @@ impl<'a> Resolver<'a> {
             custom_dir_paths: None,
             resolves_for_code_from_disk: false,
             packages_of_code_from_disk: Vec::new(),
+            packages_not_in_executable: bun_collections::StringHashMap::new(),
+            folder_versions: bun_collections::StringHashMap::new(),
+            stated_jsx: from.stated_jsx,
             esm_failure: None,
         }
     }
@@ -698,6 +772,7 @@ impl<'a> Resolver<'a> {
             care_about_browser_field,
             care_about_bin_folder: false,
             care_about_scripts: false,
+            care_about_path_attributes: true,
             debug_logs: None,
             elapsed: 0,
             watcher: None,
@@ -713,6 +788,9 @@ impl<'a> Resolver<'a> {
             custom_dir_paths: None,
             resolves_for_code_from_disk: false,
             packages_of_code_from_disk: Vec::new(),
+            packages_not_in_executable: bun_collections::StringHashMap::new(),
+            folder_versions: bun_collections::StringHashMap::new(),
+            stated_jsx: StatedJsx::default(),
             esm_failure: None,
         }
     }
@@ -721,13 +799,6 @@ impl<'a> Resolver<'a> {
         if self.opts.packages == options::Packages::External && is_package_path(import_path) {
             return true;
         }
-        self.matches_user_external_pattern(import_path)
-    }
-
-    /// True iff `import_path` matches a user-supplied `--external` wildcard
-    /// pattern. Does NOT consider `packages = external`; use
-    /// `isExternalPattern` for the combined check.
-    pub(crate) fn matches_user_external_pattern(&self, import_path: &[u8]) -> bool {
         self.opts.external.matches_pattern(import_path)
     }
 
@@ -752,13 +823,55 @@ impl<'a> Resolver<'a> {
         let Some(dir_info) = self.dir_info_cached(source_dir).ok().flatten() else {
             return MatchStatus::NotFound;
         };
-        let Some(tsconfig) = self.enclosing_tsconfig_json(dir_info) else {
-            return MatchStatus::NotFound;
-        };
-        if tsconfig.paths.count() == 0 {
-            return MatchStatus::NotFound;
+        match self.match_paths_of_dir(dir_info, import_path, kind, out) {
+            Some(_) => MatchStatus::Success,
+            None => MatchStatus::NotFound,
         }
-        self.match_tsconfig_paths(&tsconfig, import_path, kind, kind.is_entry_point(), out)
+    }
+
+    /// The tsconfig whose `paths` led to `out`.
+    fn match_paths_of_dir(
+        &mut self,
+        dir_info: DirInfoRef,
+        import_path: &[u8],
+        kind: ast::ImportKind,
+        out: &mut MatchResult,
+    ) -> Option<TSConfigRef> {
+        for dir in [self.real_dir_of_preserved_link(dir_info), Some(dir_info)] {
+            if let Some(tsconfig) = dir.and_then(|dir| self.enclosing_tsconfig_json(dir))
+                && tsconfig.paths.count() > 0
+                && self
+                    .match_tsconfig_paths(&tsconfig, import_path, kind, kind.is_entry_point(), out)
+                    .is_success()
+            {
+                self.keep_behind_preserved_link(dir_info, out);
+                return Some(tsconfig);
+            }
+        }
+        None
+    }
+
+    /// The tsconfig.json of a linked package, and the files that it extends, are where the package really is.
+    pub(crate) fn real_dir_of_preserved_link(&mut self, dir: DirInfoRef) -> Option<DirInfoRef> {
+        if !self.opts.preserve_symlinks_in_results || dir.abs_real_path.is_empty() {
+            return None;
+        }
+        self.read_dir_info_ignore_error(dir.abs_real_path)
+    }
+
+    /// A relative import from `dir` finds the same file through the link, and the two have to be one module.
+    #[optimize(size)]
+    fn keep_behind_preserved_link(&mut self, dir: DirInfoRef, found: &mut MatchResult) {
+        if !self.opts.preserve_symlinks_in_results {
+            return;
+        }
+        for path in found.path_pair.iter_mut() {
+            if let Some(linked) = path_through_link(dir, path.text)
+                && let Some(file) = self.load_as_file(&linked, self.extension_order)
+            {
+                *path = Fs::Path::init(file.path);
+            }
+        }
     }
 
     /// The enclosing tsconfig's `paths` lead from `import_path` to a file on disk.
@@ -872,6 +985,38 @@ impl<'a> Resolver<'a> {
 
     /// What the executable holds under `import_path` for whoever looks from `source_dir`.
     fn look_in_executable(
+        &mut self,
+        source_dir: &[u8],
+        import_path: &[u8],
+        kind: ast::ImportKind,
+    ) -> PackageLookup {
+        // Code from disk, `paths` and `require.extensions` may change the answer.
+        let is_remembered = !self.resolves_for_code_from_disk
+            && self.custom_dir_paths.is_none()
+            && self.opts.extra_cjs_extensions.is_empty()
+            && is_package_path(import_path)
+            && import_path.len() < bun_paths::MAX_PATH_BYTES
+            && ::bun_options_types::standalone_path::is_bun_standalone_file_path(source_dir);
+        if !is_remembered {
+            return self.search_executable(source_dir, import_path, kind);
+        }
+        let key = key_of_missed_package(source_dir, import_path, kind);
+        if let Some(&missed) = self.packages_not_in_executable.get(&key[..]) {
+            return missed;
+        }
+        let found = self.search_executable(source_dir, import_path, kind);
+        if !matches!(found, PackageLookup::Found(_)) {
+            // A program may make the names from what it is asked for, so that there is no end of them.
+            const MAX_REMEMBERED: usize = 1024;
+            if self.packages_not_in_executable.len() >= MAX_REMEMBERED {
+                self.packages_not_in_executable.clear();
+            }
+            let _ = self.packages_not_in_executable.put(&key, found);
+        }
+        found
+    }
+
+    fn search_executable(
         &self,
         source_dir: &[u8],
         import_path: &[u8],
@@ -977,7 +1122,7 @@ impl<'a> Resolver<'a> {
     /// The same from one of the folders that `require.resolve(name, { paths })` was given, in a compiled program.
     /// `None`: the executable says nothing, and the search goes on.
     fn look_in_executable_from_given_folder(
-        &self,
+        &mut self,
         folder: &[u8],
         import_path: &[u8],
         kind: ast::ImportKind,
@@ -1054,11 +1199,7 @@ impl<'a> Resolver<'a> {
         &self,
         specifier: &[u8],
     ) -> Option<&'static [u8]> {
-        let graph = self.standalone_module_graph?;
-        let public_root = graph.base_public_path_with_default_suffix();
-        let program = graph.compiled_program()?;
-        let entry_point = program.entry_point_from_working_directory(public_root, specifier)?;
-        Some(entry_point.module_path)
+        entry_point_from_working_directory(self.standalone_module_graph?, specifier)
     }
 
     /// What an executable compiled in place holds under the path that `specifier` names from `source_dir`: a compiled module, then a file that `--asset` gave it.
@@ -1206,7 +1347,7 @@ impl<'a> Resolver<'a> {
         if !kind.is_entry_point()
             && this.opts.packages == options::Packages::External
             && is_package_path(import_path)
-            && !this.matches_user_external_pattern(import_path)
+            && !this.opts.external.matches_pattern(import_path)
         {
             let mut res = MatchResult::default();
             if this
@@ -1220,7 +1361,7 @@ impl<'a> Resolver<'a> {
                     );
                 }
                 this.flush_debug_logs(FlushMode::Success);
-                return ResultUnion::Success(Result {
+                let mut result = Result {
                     import_kind: kind,
                     path_pair: res.path_pair,
                     package_json: res.package_json,
@@ -1228,7 +1369,13 @@ impl<'a> Resolver<'a> {
                     file_fd: res.file_fd,
                     jsx: this.opts.jsx.clone(),
                     ..Default::default()
-                });
+                };
+                if let Err(err) = this.finalize_result(&mut result, kind) {
+                    return ResultUnion::Failure(err);
+                }
+                // A library's "sideEffects" is about its output, and does not drop its `import "@/setup"`.
+                result.primary_side_effects_data = SideEffects::HasSideEffects;
+                return ResultUnion::Success(result);
             }
         }
 
@@ -1624,75 +1771,19 @@ impl<'a> Resolver<'a> {
         let mut module_type = result.module_type;
         let mut is_primary = true;
         for path in result.path_pair.iter_mut() {
-            let name = path.name();
+            let (found_at, name) = (path.text, path.name());
             let primary = core::mem::take(&mut is_primary);
-            let Ok(Some(dir)) = self.read_dir_info(name.dir) else {
+            let Ok(Some(mut dir)) = self.read_dir_info(name.dir) else {
                 continue;
             };
-
-            // Node reads "type" from the nearest package.json, named or not.
-            if primary && !kind.is_from_css() && module_type == options::ModuleType::Unknown {
-                if let Some(pkg) = dir.package_json_for_module_type {
-                    module_type = pkg.module_type;
-                }
-            }
-
-            let mut needs_side_effects = true;
-            if let Some(existing) = result.package_json {
-                // if we don't have it here, they might put it in a sideEfffects
-                // map of the parent package.json
-                // TODO: check if webpack also does this parent lookup
-                use crate::package_json::SideEffects as PJSideEffects;
-                needs_side_effects = matches!(
-                    existing.side_effects,
-                    PJSideEffects::Unspecified | PJSideEffects::Glob(_) | PJSideEffects::Mixed(_)
-                );
-
-                result.primary_side_effects_data =
-                    primary_side_effects(&existing.side_effects, path.text());
-
-                if existing.name.is_empty() || self.care_about_bin_folder {
-                    result.package_json = None;
-                }
-            }
-
-            result.package_json = result.package_json.or(dir.enclosing_package_json);
-
-            if needs_side_effects {
-                if let Some(package_json) = result.package_json {
-                    result.primary_side_effects_data =
-                        primary_side_effects(&package_json.side_effects, path.text());
-                }
-            }
-
-            if let Some(own) = self.aot_package_config(path.text()) {
-                result.jsx = own.merge_jsx(options::jsx::Pragma {
-                    development: result.jsx.development,
-                    ..Default::default()
-                });
-                (result.flags).set_emit_decorator_metadata(own.emit_decorator_metadata);
-                (result.flags).set_experimental_decorators(own.experimental_decorators);
-                (result.flags).set_use_define_for_class_fields(
-                    own.use_define_for_class_fields != Some(false),
-                );
-            } else if let Some(tsconfig) = self.enclosing_tsconfig_json(dir) {
-                result.jsx = tsconfig.merge_jsx(core::mem::take(&mut result.jsx));
-                result.flags.set_emit_decorator_metadata(
-                    result.flags.emit_decorator_metadata() || tsconfig.emit_decorator_metadata,
-                );
-                result.flags.set_experimental_decorators(
-                    result.flags.experimental_decorators() || tsconfig.experimental_decorators,
-                );
-                if let Some(v) = tsconfig.use_define_for_class_fields {
-                    result.flags.set_use_define_for_class_fields(v);
-                }
-            }
 
             // Probe the listing in one `entries` critical section: a
             // concurrent resolver at another generation rewrites this `DirEntry`'s
             // map in place under that lock. The entry stays valid after
             // unlock (EntryStore-owned).
-            if let Some(query) = dir.get_entry(self.generation, name.filename) {
+            if !self.opts.preserve_symlinks_in_results
+                && let Some(query) = dir.get_entry(self.generation, name.filename)
+            {
                 let symlink_path = query.entry().symlink(self.rfs(), self.store_fd);
                 if !symlink_path.is_empty() {
                     path.set_realpath(symlink_path);
@@ -1745,7 +1836,15 @@ impl<'a> Resolver<'a> {
                         }
                     }
 
-                    let symlink = Fs::FilenameStore::instance().append_slice(&real_path)?;
+                    let entries_map = self.rfs().entries.lock();
+                    // Another thread can have busted `dir`. Its successor has the same entries.
+                    let symlink = match self.dir_cache.get(dir.abs_path) {
+                        Some(cached) if core::ptr::eq(cached, dir) => {
+                            query.entry().set_symlink(&real_path)?
+                        }
+                        _ => Fs::FilenameStore::instance().append_slice(&real_path)?,
+                    };
+                    drop(entries_map);
                     if let Some(debug) = self.debug_logs.as_mut() {
                         debug.add_note_fmt(format_args!(
                             "Resolved symlink \"{}\" to \"{}\"",
@@ -1753,12 +1852,73 @@ impl<'a> Resolver<'a> {
                             bstr::BStr::new(path.text())
                         ));
                     }
-                    query.entry().set_symlink(Interned::from_static(symlink));
                     if !result.file_fd.is_valid() && store_fd {
                         result.file_fd = query.entry().fd();
                     }
 
                     path.set_realpath(symlink);
+                }
+            }
+
+            // Path attributes are only taken from the primary path
+            if !primary || !self.care_about_path_attributes {
+                continue;
+            }
+
+            // Look up the directory over again if it was changed
+            let found_in = dir;
+            let mut path_in_dir = found_at;
+            if path.is_symlink
+                // Unlike in esbuild, not for a package of an isolated install, which is the same in its store.
+                && !(result.package_json.is_some() && dir.is_inside_node_modules() && path.is_node_module())
+                && let Ok(Some(real_dir)) = self.read_dir_info(path.name().dir)
+            {
+                dir = real_dir;
+                path_in_dir = path.text;
+            }
+
+            // Node reads "type" from the nearest package.json, named or not.
+            if !kind.is_from_css() {
+                module_type = (dir.package_json_for_module_type)
+                    .map_or(options::ModuleType::Unknown, |pkg| pkg.module_type);
+            }
+
+            result.primary_side_effects_data =
+                primary_side_effects(dir, path_in_dir, result.package_json, found_at);
+            result.package_json = (result.package_json)
+                .filter(|pkg| !pkg.name.is_empty() && !self.care_about_bin_folder)
+                .or(dir.enclosing_package_json);
+
+            let dir = self.real_dir_of_preserved_link(dir).unwrap_or(dir);
+            if let Some(own) = self.aot_package_config(path.text()) {
+                result.jsx = own.merge_jsx(options::jsx::Pragma {
+                    development: result.jsx.development,
+                    ..Default::default()
+                });
+                result.ts_config = own.settings();
+            } else if let Some(tsconfig) = (self.enclosing_tsconfig_json(dir))
+                // Unlike in esbuild: with none of its own, it has that of the project that links to it, as in tsc and `bun run`.
+                .filter(|it| !found_at.starts_with(Fs::Path::init(&it.abs_path).source_dir()))
+                .or_else(|| self.enclosing_tsconfig_json(found_in))
+            {
+                result.jsx =
+                    tsconfig.merge_jsx_under(&self.stated_jsx, core::mem::take(&mut result.jsx));
+                result.ts_config = tsconfig.settings();
+                // Likewise the decorators of a linked source folder, if its own says nothing of them.
+                if tsconfig.experimental_decorators.is_none()
+                    && !core::ptr::eq(dir, found_in)
+                    && !found_in.is_inside_node_modules()
+                    && let Some(of_link) = self.enclosing_tsconfig_json(found_in)
+                    && of_link.experimental_decorators == Some(true)
+                {
+                    let mut settings = of_link.settings();
+                    settings.emit_decorator_metadata = tsconfig
+                        .emit_decorator_metadata
+                        .or(settings.emit_decorator_metadata);
+                    settings.use_define_for_class_fields = tsconfig
+                        .use_define_for_class_fields
+                        .or(settings.use_define_for_class_fields);
+                    result.ts_config = settings;
                 }
             }
         }
@@ -1828,31 +1988,22 @@ impl<'a> Resolver<'a> {
             }
 
             // First, check path overrides from the nearest enclosing TypeScript "tsconfig.json" file
-            if let Ok(Some(dir_info)) = self.dir_info_cached(source_dir) {
-                if let Some(tsconfig) = self.enclosing_tsconfig_json(dir_info) {
-                    if tsconfig.paths.count() > 0 {
-                        let mut res = MatchResult::default();
-                        if self
-                            .match_tsconfig_paths(
-                                &tsconfig,
-                                import_path,
-                                kind,
-                                kind.is_entry_point(),
-                                &mut res,
-                            )
-                            .is_success()
-                        {
-                            // We don't set the directory fd here because it might remap an entirely different directory
-                            return ResultUnion::Success(Result {
-                                path_pair: res.path_pair,
-                                package_json: res.package_json,
-                                dirname_fd: res.dirname_fd,
-                                file_fd: res.file_fd,
-                                jsx: tsconfig.merge_jsx(self.opts.jsx.clone()),
-                                ..Default::default()
-                            });
-                        }
-                    }
+            if self.opts.load_tsconfig_json
+                && let Ok(Some(dir_info)) = self.dir_info_cached(source_dir)
+            {
+                let mut res = MatchResult::default();
+                if let Some(tsconfig) =
+                    self.match_paths_of_dir(dir_info, import_path, kind, &mut res)
+                {
+                    // We don't set the directory fd here because it might remap an entirely different directory
+                    return ResultUnion::Success(Result {
+                        path_pair: res.path_pair,
+                        package_json: res.package_json,
+                        dirname_fd: res.dirname_fd,
+                        file_fd: res.file_fd,
+                        jsx: tsconfig.merge_jsx_under(&self.stated_jsx, self.opts.jsx.clone()),
+                        ..Default::default()
+                    });
                 }
             }
 
@@ -1871,14 +2022,7 @@ impl<'a> Resolver<'a> {
                     ));
                 }
 
-                return ResultUnion::Success(Result {
-                    path_pair: PathPair {
-                        primary: Fs::Path::init(import_path),
-                        secondary: None,
-                    },
-                    flags: ResultFlags::IS_EXTERNAL,
-                    ..Default::default()
-                });
+                return Result::external(import_path);
             }
 
             // Run node's resolution rules (e.g. adding ".js")
@@ -1915,7 +2059,18 @@ impl<'a> Resolver<'a> {
         // paths taking precedence over package paths to match Webpack behavior.
         let is_package_path_ =
             kind != ast::ImportKind::EntryPointRun && is_package_path_not_absolute(import_path);
-        let check_relative = !is_package_path_ || kind.is_from_css();
+        // An entry point needs no "./" if it is an exact match for an existing file.
+        // esbuild takes one without an extension too, but that may be the executable of the last `--compile`.
+        let names_file = || {
+            let path = bun_paths::Path::resolve(&[source_dir, import_path]);
+            !bun_paths::extension(import_path).is_empty()
+                && matches!(
+                    bun_sys::exists_at_type(FD::cwd(), &path),
+                    Ok(bun_sys::ExistsAtType::File)
+                )
+        };
+        let check_relative =
+            !is_package_path_ || kind.is_from_css() || (kind.is_entry_point() && names_file());
         let check_package = is_package_path_;
 
         if check_relative {
@@ -1965,22 +2120,22 @@ impl<'a> Resolver<'a> {
                 // The importer's package.json "browser" map wins over the builtin
                 // polyfill. The lookup uses the bare name so it matches the same
                 // spellings the polyfill table below does.
-                let browser_map_overrides_builtin = self.care_about_browser_field
-                    && matches!(self.dir_info_cached(source_dir), Ok(Some(info))
-                    if info
-                        .get_enclosing_browser_scope()
-                        .is_some_and(|scope| {
-                            self.check_browser_map::<{ BrowserMapPathKind::PackagePath }>(
-                                scope,
-                                &path_of_specifier(import_path_without_node_prefix, kind),
-                            )
-                            .is_some()
-                        }));
+                let bare_name = path_of_specifier(import_path_without_node_prefix, kind);
+                let browser_map_overrides_builtin =
+                    (self.dir_info_cached(source_dir).ok().flatten())
+                        .and_then(|dir| {
+                            self.check_browser_map(dir, &bare_name, BrowserPathKind::PackagePath)
+                        })
+                        .is_some();
 
                 if browser_map_overrides_builtin {
                     // check_package_path re-runs this lookup; give it the bare name.
                     import_path = import_path_without_node_prefix;
-                } else {
+                } else if self.opts.external.package_of(import_path).is_none()
+                    || kind.is_entry_point()
+                    // The polyfills are written against each other.
+                    || NodeFallbackModules::is_polyfill_dir(source_dir)
+                {
                     result.jsx = self.opts.jsx.clone();
 
                     if let Some(fallback_module) =
@@ -1989,7 +2144,6 @@ impl<'a> Resolver<'a> {
                         result.path_pair.primary = fallback_module.path;
                         result.module_type = options::ModuleType::Cjs;
                         result.package_json = Some(fallback_module.package_json);
-                        result.flags.set_is_from_node_modules(true);
                         return ResultUnion::Success(result);
                     }
 
@@ -2004,49 +2158,25 @@ impl<'a> Resolver<'a> {
                         }
 
                         // Valid node:* modules becomes {} in the output
-                        result.path_pair.primary.namespace = b"node";
-                        result.path_pair.primary.text = import_path_without_node_prefix;
-                        result.module_type = options::ModuleType::Cjs;
-                        result.path_pair.primary.is_disabled = true;
-                        result.flags.set_is_from_node_modules(true);
-                        result.primary_side_effects_data = SideEffects::NoSideEffectsPureData;
-                        return ResultUnion::Success(result);
+                        return stubbed_builtin(import_path_without_node_prefix);
                     }
 
                     // Always mark "fs" as disabled, matching Webpack v4 behavior
-                    if import_path_without_node_prefix.starts_with(b"fs")
-                        && (import_path_without_node_prefix.len() == 2
-                            || import_path_without_node_prefix[2] == b'/')
-                    {
-                        result.path_pair.primary.namespace = b"node";
-                        result.path_pair.primary.text = import_path_without_node_prefix;
-                        result.module_type = options::ModuleType::Cjs;
-                        result.path_pair.primary.is_disabled = true;
-                        result.flags.set_is_from_node_modules(true);
-                        result.primary_side_effects_data = SideEffects::NoSideEffectsPureData;
-                        return ResultUnion::Success(result);
+                    if matches!(import_path, b"fs" | b"fs/promises") {
+                        return stubbed_builtin(import_path);
                     }
                 }
             }
 
             // Check for external packages first
-            if !kind.is_entry_point()
-                && let Some(query) = self.opts.external.package_of(import_path)
-            {
+            if !kind.is_entry_point() && self.opts.external.matches_package(import_path) {
                 if let Some(debug) = self.debug_logs.as_mut() {
                     debug.add_note_fmt(format_args!(
                         "The path \"{}\" was marked as external by the user",
-                        bstr::BStr::new(query)
+                        bstr::BStr::new(import_path)
                     ));
                 }
-                return ResultUnion::Success(Result {
-                    path_pair: PathPair {
-                        primary: Fs::Path::init(query),
-                        secondary: None,
-                    },
-                    flags: ResultFlags::IS_EXTERNAL,
-                    ..Default::default()
-                });
+                return Result::external(import_path);
             }
 
             if let Some(custom_paths) = self.custom_dir_paths {
@@ -2083,6 +2213,19 @@ impl<'a> Resolver<'a> {
                     ResultUnion::Failure(p) => return ResultUnion::Failure(p),
                     ResultUnion::NotFound => {}
                 }
+            }
+
+            // With no such package, "fs/x" may be a builtin of a later Node.js.
+            let name = Package::parse_name(import_path).unwrap_or_default();
+            if self.opts.polyfill_node_globals && name == b"fs" {
+                return stubbed_builtin(import_path);
+            }
+            if self.opts.external.node_builtins
+                && !kind.is_entry_point()
+                && !import_path.ends_with(b"/")
+                && NODE_BUILTIN_PATTERNS.contains(&name)
+            {
+                return Result::external(import_path);
             }
         }
 
@@ -2136,76 +2279,13 @@ impl<'a> Resolver<'a> {
                 ));
             }
 
-            return ResultUnion::Success(Result {
-                path_pair: PathPair {
-                    primary: Path::init(
-                        self.fs().dirname_store.append_slice(abs_path).expect("oom"),
-                    ),
-                    secondary: None,
-                },
-                flags: ResultFlags::IS_EXTERNAL,
-                ..Default::default()
-            });
+            let abs_path = bun_core::handle_oom(self.fs().dirname_store.append_slice(abs_path));
+            return Result::external(abs_path);
         }
 
         // Check the "browser" map
-        if self.care_about_browser_field {
-            // ".." segments can reach the filesystem root, which has no parent.
-            let dirname = bun_paths::dirname(abs_path).unwrap_or(abs_path);
-            if let Ok(Some(import_dir_info_outer)) = self.dir_info_cached(dirname) {
-                if let Some(import_dir_info) = import_dir_info_outer.get_enclosing_browser_scope() {
-                    let pkg = import_dir_info.package_json.unwrap();
-                    if let Some(remap) = self
-                        .check_browser_map::<{ BrowserMapPathKind::AbsolutePath }>(
-                            import_dir_info,
-                            abs_path,
-                        )
-                    {
-                        // Is the path disabled?
-                        if remap.is_empty() {
-                            let mut _path = Path::init(
-                                self.fs()
-                                    .dirname_store
-                                    .append_slice(abs_path)
-                                    .expect("unreachable"),
-                            );
-                            _path.is_disabled = true;
-                            return ResultUnion::Success(Result {
-                                path_pair: PathPair {
-                                    primary: _path,
-                                    secondary: None,
-                                },
-                                ..Default::default()
-                            });
-                        }
-
-                        let mut match_result = MatchResult::default();
-                        if self
-                            .resolve_without_remapping(
-                                import_dir_info,
-                                remap,
-                                kind,
-                                global_cache,
-                                WrittenIn::BrowserField,
-                                &mut match_result,
-                            )
-                            .is_success()
-                        {
-                            let mut flags = ResultFlags::default();
-                            flags.set_external_kind(match_result.external_kind);
-                            return ResultUnion::Success(Result {
-                                path_pair: match_result.path_pair,
-                                dirname_fd: match_result.dirname_fd,
-                                package_json: Some(pkg),
-                                jsx: self.opts.jsx.clone(),
-                                module_type: match_result.module_type,
-                                flags,
-                                ..Default::default()
-                            });
-                        }
-                    }
-                }
-            }
+        if let Some(remapped) = self.remap_file(abs_path, kind, global_cache) {
+            return self.result_of_match(remapped);
         }
 
         let mut scope = self.extension_order_scope();
@@ -2288,157 +2368,59 @@ impl<'a> Resolver<'a> {
             }
         };
 
+        // Support remapping one package path to another via the "browser" field
         let mut written_in = WrittenIn::Code;
-        if self.care_about_browser_field {
-            // Support remapping one package path to another via the "browser" field
-            if let Some(browser_scope) = source_dir_info.get_enclosing_browser_scope() {
-                if let Some(package_json) = browser_scope.package_json {
-                    if let Some(remapped) = self
-                        .check_browser_map::<{ BrowserMapPathKind::PackagePath }>(
-                            browser_scope,
-                            &path_of_specifier(import_path, kind),
-                        )
-                    {
-                        if remapped.is_empty() {
-                            // "browser": {"module": false}
-                            // does the module exist in the filesystem?
-                            let mut node_module = MatchResult::default();
-                            if self
-                                .load_node_modules(
-                                    import_path,
-                                    kind,
-                                    source_dir_info,
-                                    global_cache,
-                                    WrittenIn::Code,
-                                    &mut node_module,
-                                )
-                                .is_success()
-                            {
-                                let mut pair = node_module.path_pair;
-                                pair.primary.is_disabled = true;
-                                if let Some(sec) = pair.secondary.as_mut() {
-                                    sec.is_disabled = true;
-                                }
-                                return ResultUnion::Success(Result {
-                                    path_pair: pair,
-                                    dirname_fd: node_module.dirname_fd,
-                                    package_json: Some(package_json),
-                                    jsx: self.opts.jsx.clone(),
-                                    ..Default::default()
-                                });
-                            } else {
-                                // "browser": {"module": false}
-                                // the module doesn't exist and it's disabled
-                                // so we should just not try to load it
-                                let mut primary = Fs::Path::init(import_path);
-                                primary.is_disabled = true;
-                                return ResultUnion::Success(Result {
-                                    path_pair: PathPair {
-                                        primary,
-                                        secondary: None,
-                                    },
-                                    jsx: self.opts.jsx.clone(),
-                                    ..Default::default()
-                                });
-                            }
-                        }
-
-                        import_path = remapped;
-                        source_dir_info = browser_scope;
-                        written_in = WrittenIn::BrowserField;
-                    }
-                }
-            }
+        let as_path = path_of_specifier(import_path, kind);
+        let remapped =
+            self.check_browser_map(source_dir_info, &as_path, BrowserPathKind::PackagePath);
+        if let Some(Remapped::To { scope, path }) = remapped {
+            // "browser": {"module": "./some-file"}
+            // "browser": {"module": "another-module"}
+            import_path = path;
+            source_dir_info = scope;
+            written_in = WrittenIn::BrowserField;
         }
 
         let mut res = MatchResult::default();
-        match self.resolve_without_remapping(
+        let status = self.resolve_without_remapping(
             source_dir_info,
             import_path,
             kind,
             global_cache,
             written_in,
             &mut res,
-        ) {
+        );
+
+        // "browser": {"module": false}
+        if let Some(Remapped::Disabled) = remapped {
+            let mut result = Result::default();
+            result.path_pair.primary = match status {
+                MatchStatus::Success => res.path_pair.primary,
+                _ => Fs::Path::init(import_path),
+            };
+            result.path_pair.primary.is_disabled = true;
+            return ResultUnion::Success(result);
+        }
+
+        match status {
             MatchStatus::Success => {
-                let mut result = Result {
-                    path_pair: PathPair {
-                        primary: Path::empty(),
-                        secondary: None,
-                    },
-                    jsx: self.opts.jsx.clone(),
-                    ..Default::default()
-                };
-                result.path_pair = res.path_pair;
-                result.dirname_fd = res.dirname_fd;
-                result.file_fd = res.file_fd;
-                result.package_json = res.package_json;
-                result.flags.set_is_from_node_modules(
-                    result.flags.is_from_node_modules() || res.is_node_module,
-                );
-                result.module_type = res.module_type;
-                // Potentially rewrite the import path if it's external that
-                // was remapped to a different path
-                result.flags.set_external_kind(res.external_kind);
-
-                if result.path_pair.primary.is_disabled && result.path_pair.secondary.is_none() {
-                    return ResultUnion::Success(result);
-                }
-
-                if res.package_json.is_some() && self.care_about_browser_field {
-                    let base_dir_info = match res.dir_info {
-                        Some(d) => d,
-                        None => match self.read_dir_info(result.path_pair.primary.name().dir) {
-                            Ok(Some(d)) => d,
-                            _ => return ResultUnion::Success(result),
-                        },
-                    };
-                    if let Some(browser_scope) = base_dir_info.get_enclosing_browser_scope() {
-                        if let Some(remap) = self
-                            .check_browser_map::<{ BrowserMapPathKind::AbsolutePath }>(
-                                browser_scope,
-                                result.path_pair.primary.text(),
-                            )
-                        {
-                            if remap.is_empty() {
-                                result.path_pair.primary.is_disabled = true;
-                                result.path_pair.primary =
-                                    Fs::Path::init_with_namespace(remap, b"file");
-                            } else {
-                                let mut remapped = MatchResult::default();
-                                if self
-                                    .resolve_without_remapping(
-                                        browser_scope,
-                                        remap,
-                                        kind,
-                                        global_cache,
-                                        WrittenIn::BrowserField,
-                                        &mut remapped,
-                                    )
-                                    .is_success()
-                                {
-                                    result.path_pair = remapped.path_pair;
-                                    result.dirname_fd = remapped.dirname_fd;
-                                    result.file_fd = remapped.file_fd;
-                                    result.package_json = remapped.package_json;
-                                    result.module_type = remapped.module_type;
-
-                                    // Potentially rewrite the import path if it's external that
-                                    // was remapped to a different path
-                                    result.flags.set_external_kind(remapped.external_kind);
-
-                                    result.flags.set_is_from_node_modules(
-                                        result.flags.is_from_node_modules()
-                                            || remapped.is_node_module,
-                                    );
-                                    return ResultUnion::Success(result);
-                                }
-                            }
+                // Like webpack and unlike esbuild, remap the file that "exports", "imports" or "baseUrl" led to too.
+                let found = res.path_pair.primary;
+                if self.care_about_browser_field
+                    && !found.is_disabled
+                    && !res.is_remapped
+                    && let Some(path) = match (res.package_json, remapped) {
+                        (Some(_), _) => Some(found.text),
+                        (None, None) => {
+                            path_as_spelled_in_scope(source_dir_info, &as_path, found.text)
                         }
+                        (None, Some(_)) => None,
                     }
+                    && let Some(remapped) = self.remap_file(path, kind, global_cache)
+                {
+                    res = remapped;
                 }
-
-                ResultUnion::Success(result)
+                self.result_of_match(res)
             }
             MatchStatus::Failure(p) => ResultUnion::Failure(p),
             MatchStatus::NotFound => ResultUnion::NotFound,
@@ -2479,12 +2461,221 @@ impl<'a> Resolver<'a> {
         Self::bust_dir_cache_in(self.rfs(), path)
     }
 
+    /// [`Self::bust_dir_cache`], unless the folder has the same entries as at the last call.
+    pub fn bust_dir_cache_if_changed(&mut self, path: &[u8]) -> bool {
+        let path = bun_paths::without_trailing_sep(path);
+        self.note_folder_version(path) && self.bust_dir_cache(path)
+    }
+
+    /// Whether the folder can have other entries than at the last call. Then the caller has to bust it.
+    fn note_folder_version(&mut self, path: &[u8]) -> bool {
+        let version = FolderVersion::read(path);
+        if version.is_some() && self.folder_versions.get(path) == version.as_ref() {
+            return false;
+        }
+        match version {
+            Some(version) => self.folder_versions.put(path, version),
+            None => _ = self.folder_versions.remove(path),
+        }
+        true
+    }
+
+    /// The same for the configuration files in it.
+    fn note_versions_of_folder_and_config(&mut self, path: &[u8]) -> bool {
+        let known = self.dir_cache.get(path);
+        let has =
+            |name: &[u8]| known.is_some_and(|it| it.get_entry(self.generation, name).is_some());
+        let has_package_json = has(b"package.json");
+        // A tsconfig.json can extend others.
+        let is_outdated = has(b"tsconfig.json") || has(b"jsconfig.json");
+        let package_json = bun_paths::Path::from_parts(&[path, b"package.json"]);
+        self.note_folder_version(path)
+            | (has_package_json && self.note_folder_version(&package_json))
+            | is_outdated
+    }
+
+    /// For a file that was not found at `path`: whether the folders that lead there from `source_dir` can have changed since they were
+    /// read. Then they are busted. Both paths are absolute and normalized.
+    pub fn bust_dir_cache_of_new_file(&mut self, source_dir: &[u8], path: &[u8]) -> bool {
+        // `./hello` can be `./hello/index.js`.
+        let is_folder = bun_sys::directory_exists_at(FD::cwd(), &bun_core::ZBox::from_bytes(path));
+        let mut busted = self.bust_dir_cache_of_new_main_file(path);
+        busted |= is_folder.unwrap_or(false)
+            && self.note_versions_of_folder_and_config(path)
+            && self.bust_dir_cache(path);
+        for folder in bun_paths::ancestors(path).skip(1) {
+            if !self.note_versions_of_folder_and_config(folder) || !self.bust_dir_cache(folder) {
+                break;
+            }
+            busted = true;
+            // The folder around a link knows where the link leads.
+            if bun_paths::strip_prefix(folder, source_dir).is_none_or(<[u8]>::is_empty) {
+                break;
+            }
+        }
+        busted
+    }
+
+    /// The same for a file of an installed package, whose configuration files are read only once while its folder stays the same.
+    fn bust_dir_cache_of_new_file_of_package(&mut self, package: &[u8], path: &[u8]) -> bool {
+        let is_folder = bun_sys::directory_exists_at(FD::cwd(), &bun_core::ZBox::from_bytes(path));
+        let mut busted = is_folder.unwrap_or(false) && self.bust_dir_cache_if_changed(path);
+        for folder in bun_paths::ancestors(path).skip(1) {
+            if folder.len() < package.len() || !self.bust_dir_cache_if_changed(folder) {
+                break;
+            }
+            busted = true;
+        }
+        busted
+    }
+
+    /// The same for the file that "main" in the package.json of `folder` names.
+    fn bust_dir_cache_of_new_main_file(&mut self, folder: &[u8]) -> bool {
+        let Some(main) = (self.dir_cache.get(folder))
+            .and_then(|info| info.package_json)
+            .and_then(|package_json| package_json.main_fields.get(&b"main"[..]))
+        else {
+            return false;
+        };
+        let main = bun_paths::Path::resolve(&[folder, &main[..]]);
+        self.bust_dir_cache_of_new_file_of_package(folder, &main)
+    }
+
+    /// The same for the file that "exports" or "imports" led to in the last lookup.
+    pub fn bust_dir_cache_of_new_target(&mut self) -> bool {
+        let Some(failure) = self.esm_failure.take() else {
+            return false;
+        };
+        let target = bun_paths::without_leading_sep(&failure.resolution.path);
+        let Some(package) = bun_paths::dirname(failure.package_json.source.path.text) else {
+            return false;
+        };
+        if target.is_empty() {
+            return false;
+        }
+        let target = bun_paths::Path::resolve(&[package, target]);
+        self.bust_dir_cache_of_new_file_of_package(package, &target)
+    }
+
+    /// For a package that was not found from `source_dir`: whether it was installed or changed after the folders around it were read.
+    /// Then their listings are thrown away, and so is each `DirInfo` from `source_dir` up to the folder with the `node_modules`: each holds its parent.
+    pub fn bust_dir_cache_of_new_package(
+        &mut self,
+        source_dir: &[u8],
+        specifier: &[u8],
+        kind: ast::ImportKind,
+    ) -> bool {
+        if specifier.starts_with(b"#")
+            || strings::contains_char(specifier, 0)
+            || !is_package_path(specifier)
+            || !bun_paths::is_absolute(source_dir)
+        {
+            return false;
+        }
+        let path = path_of_specifier(specifier, kind);
+        let name = match crate::package_json::Package::parse_name(&path) {
+            Some(name) if !name.is_empty() => name,
+            _ => return false,
+        };
+        // As `dir_info_cached_maybe_log` spells it.
+        #[cfg(windows)]
+        let source_dir = &bun_paths::Path::resolve(&[self.fs().top_level_dir(), source_dir]);
+        let source_dir = bun_paths::without_trailing_sep(source_dir);
+        let Some(folder) = self.find_folder_with_package(source_dir, name) else {
+            return false;
+        };
+        let package = bun_paths::Path::resolve(&[folder, b"node_modules", name]);
+        let requested = bun_paths::Path::resolve(&[folder, b"node_modules", &path]);
+        if self.finds_package_folder(source_dir, folder, package.as_bytes()) {
+            // It may have been read while it was being installed.
+            return self.bust_dir_cache_of_new_main_file(&requested)
+                | self.bust_dir_cache_of_new_file_of_package(&package, &requested)
+                | self.bust_dir_cache_if_changed(&package);
+        }
+        let modules = bun_paths::Path::resolve(&[folder, b"node_modules"]);
+        let around = || {
+            let sources =
+                bun_paths::ancestors(source_dir).take_while(|it| it.len() >= folder.len());
+            let wanted =
+                bun_paths::ancestors(&requested).take_while(|it| it.len() >= modules.len());
+            sources.chain(wanted)
+        };
+        // A `source_dir` that does not exist and a package that cannot be read come here at each call.
+        let mut is_outdated = false;
+        for it in around() {
+            is_outdated |= self.is_dir_cache_outdated(it);
+        }
+        if !is_outdated {
+            return false;
+        }
+        let mut busted = false;
+        for it in around() {
+            busted |= self.bust_dir_cache(it);
+        }
+        busted
+    }
+
+    /// The nearest folder around `source_dir` where the disk has the package in `node_modules`.
+    /// Package managers install beside a package.json or where a `node_modules` is already, so nothing is asked of the other folders.
+    /// An executable reads no package.json, and the program may run in the folder of its user.
+    fn find_folder_with_package<'d>(
+        &mut self,
+        source_dir: &'d [u8],
+        name: &[u8],
+    ) -> Option<&'d [u8]> {
+        let mut folders: Vec<&'d [u8]> = Vec::new();
+        if self.opts.load_package_json {
+            let known = self.read_dir_info_ignore_error(source_dir);
+            let known = core::iter::successors(known, |info| info.parent)
+                .filter(|info| info.package_json.is_some() || info.has_node_modules())
+                .map(|info| bun_paths::without_trailing_sep(info.abs_path));
+            folders.extend(known);
+        }
+        match folders.first().copied() {
+            None => folders.extend(bun_paths::ancestors(source_dir)),
+            Some(first) if first != source_dir => folders.insert(0, source_dir),
+            Some(_) => {}
+        }
+        let is_installed_in = |folder: &&[u8]| {
+            let package = bun_paths::Path::from_parts(&[*folder, b"node_modules", name]);
+            bun_paths::basename(folder) != b"node_modules"
+                && bun_sys::directory_exists_at(FD::cwd(), &package).unwrap_or(false)
+        };
+        folders.into_iter().find(is_installed_in)
+    }
+
+    /// Whether the caches know `package`, which lies in the `node_modules` of `folder`, and lead there from `source_dir`.
+    fn finds_package_folder(&mut self, source_dir: &[u8], folder: &[u8], package: &[u8]) -> bool {
+        let mut around = self.read_dir_info_ignore_error(source_dir);
+        while let Some(info) = around
+            && bun_paths::without_trailing_sep(info.abs_path) != folder
+        {
+            around = info.parent;
+        }
+        around.is_some_and(|info| info.has_node_modules())
+            && self.read_dir_info_ignore_error(package).is_some()
+    }
+
+    /// Whether reading `path` again can make a difference. Then the caller has to bust it.
+    fn is_dir_cache_outdated(&mut self, path: &[u8]) -> bool {
+        let Some(info) = self.read_dir_info_ignore_error(path) else {
+            return (self.rfs().open_dir(path).map(bun_sys::Dir::from_fd)).is_ok();
+        };
+        let has_lost_parent = bun_paths::dirname(path).is_some_and(|parent| {
+            !(info.parent.zip(self.dir_cache.get(parent))).is_some_and(|(a, b)| core::ptr::eq(a, b))
+        });
+        self.note_folder_version(path) || has_lost_parent
+    }
+
     /// [`Self::bust_dir_cache`] without a resolver: both caches are process-wide.
     pub fn bust_dir_cache_in(fs: &Fs::file_system::RealFS, path: &[u8]) -> bool {
         let path = bun_paths::without_trailing_sep(path);
         Self::assert_valid_cache_key(path);
-        let first_bust = fs.bust_entries_cache(path);
+        // One critical section: while a `DirInfo` is cached, its listing has not been busted.
+        let mut entries_map = fs.entries.lock();
+        let first_bust = entries_map.remove(path);
         let second_bust = DirInfo::hash_map_instance().remove(path);
+        drop(entries_map);
         bun_core::scoped_log!(
             ResolverDev,
             "Bust {} = {}, {}",
@@ -2507,14 +2698,43 @@ impl<'a> Resolver<'a> {
             return self.bust_dir_cache_and_parent(specifier);
         }
 
-        if !bun_paths::is_absolute(import_source_file)
-            || !(specifier.starts_with(b"./") || specifier.starts_with(b"../"))
-        {
+        if !bun_paths::is_absolute(import_source_file) {
             return false;
+        }
+        if !(specifier.starts_with(b"./") || specifier.starts_with(b"../")) {
+            return self.bust_dir_cache_for_new_node_modules(import_source_file);
         }
         let specifier = path_of_specifier(specifier, kind);
         let joined = bun_paths::Path::resolve(&[import_source_file, b"..", &specifier]);
         self.bust_dir_cache_and_parent(&joined)
+    }
+
+    /// The first dependency of the package of `file` makes a "node_modules" that its `DirInfo` lacks.
+    fn bust_dir_cache_for_new_node_modules(&mut self, file: &[u8]) -> bool {
+        // A plugin can write `/` in the path of a file.
+        #[cfg(windows)]
+        let file = &bun_paths::Path::resolve(&[file]);
+        let cached = self.dir_cache.get_or_put(bun_paths::dirname_or_root(file));
+        let dirs = core::iter::successors(cached.value(), |dir| dir.parent);
+        let Some(package) = (dirs.clone())
+            .find(|dir| dir.package_json.is_some_and(|pkg| !pkg.name.is_empty()))
+            .filter(|dir| !dir.has_node_modules())
+        else {
+            return false;
+        };
+        let node_modules = bun_paths::Path::resolve(&[package.abs_path, b"node_modules"]);
+        if !matches!(
+            bun_sys::exists_at_type(FD::cwd(), &node_modules),
+            Ok(bun_sys::ExistsAtType::Directory)
+        ) {
+            return false;
+        }
+        // Each of these leads to the stale one through `parent`.
+        for dir in dirs.take_while(|dir| !core::ptr::eq(*dir, package)) {
+            self.bust_dir_cache(dir.abs_path);
+        }
+        self.bust_dir_cache(package.abs_path);
+        true
     }
 
     fn bust_dir_cache_and_parent(&mut self, path: &[u8]) -> bool {
@@ -2524,6 +2744,107 @@ impl<'a> Resolver<'a> {
     }
 
     pub(crate) fn load_node_modules(
+        &mut self,
+        import_path: &[u8],
+        kind: ast::ImportKind,
+        dir_info: DirInfoRef,
+        global_cache: GlobalCache,
+        written_in: WrittenIn,
+        out: &mut MatchResult,
+    ) -> MatchStatus {
+        // First, check path overrides from the nearest enclosing TypeScript "tsconfig.json" file
+        let as_written = kind.is_entry_point() && written_in == WrittenIn::Code;
+        for dir in [self.real_dir_of_preserved_link(dir_info), Some(dir_info)] {
+            if let Some(dir) = dir
+                && let Some(tsconfig) = self.enclosing_tsconfig_json(dir)
+                && (self.load_via_tsconfig(&tsconfig, import_path, kind, as_written, out))
+                    .is_success()
+            {
+                if !Self::tsconfig_yields_to_packages(&tsconfig, dir, import_path, out)
+                    || !self.is_installed(import_path, kind, dir_info, written_in)
+                {
+                    self.keep_behind_preserved_link(dir_info, out);
+                    return MatchStatus::Success;
+                }
+                *out = MatchResult::default();
+            }
+        }
+        self.load_package(import_path, kind, dir_info, global_cache, written_in, out)
+    }
+
+    fn is_installed(
+        &mut self,
+        import_path: &[u8],
+        kind: ast::ImportKind,
+        dir_info: DirInfoRef,
+        written_in: WrittenIn,
+    ) -> bool {
+        let (no_install, out) = (GlobalCache::disable, &mut MatchResult::default());
+        (self.load_package(import_path, kind, dir_info, no_install, written_in, out)).is_success()
+    }
+
+    fn load_via_tsconfig(
+        &mut self,
+        tsconfig: &TSConfigJSON,
+        import_path: &[u8],
+        kind: ast::ImportKind,
+        as_written: bool,
+        out: &mut MatchResult,
+    ) -> MatchStatus {
+        // Try path substitutions first
+        if tsconfig.paths.count() > 0
+            && (self.match_tsconfig_paths(tsconfig, import_path, kind, as_written, out))
+                .is_success()
+        {
+            return MatchStatus::Success;
+        }
+
+        // Try looking up the path relative to the base URL
+        if tsconfig.has_base_url()
+            && let Some(abs) = abs_path_in(
+                bufs!(load_as_file_or_directory_via_tsconfig_base_path),
+                &[
+                    &tsconfig.base_url,
+                    &path_for_tsconfig(import_path, as_written),
+                ],
+            )
+            && self.load_as_file_or_directory(abs, kind, out).is_success()
+        {
+            return MatchStatus::Success;
+        }
+        MatchStatus::NotFound
+    }
+
+    /// Whether the package that Node.js would load goes before what `tsconfig` has `found`.
+    fn tsconfig_yields_to_packages(
+        tsconfig: &TSConfigRef,
+        dir_info: DirInfoRef,
+        import_path: &[u8],
+        found: &MatchResult,
+    ) -> bool {
+        // esbuild has no tsconfig.json inside node_modules at all, but Bun programs rely on it there.
+        if !dir_info.is_inside_node_modules() {
+            return false;
+        }
+        // A package's own is for its sources, which Bun runs as they are.
+        if matches!(tsconfig, TSConfigRef::OfDirectory(it) if it.is_inside_node_modules()) {
+            // A key for its own name, or for a file of another package, would load a second copy.
+            let is_alias_within = |dir: DirInfoRef| {
+                tsconfig.has_paths_key_for(import_path)
+                    && bun_paths::strip_prefix(found.path_pair.primary.text, dir.abs_path).is_some()
+                    && dir.enclosing_package_json.map(|pkg| &*pkg.name)
+                        != Package::parse_name(import_path)
+            };
+            return !dir_info.flags.contains(DirInfo::Flag::HasPackageSources)
+                && !core::iter::successors(Some(dir_info), |dir| dir.parent)
+                    .find(|dir| dir.tsconfig_json.is_some())
+                    .is_some_and(is_alias_within);
+        }
+        // With the program's, its dependencies get the same "react" as it does.
+        !tsconfig.has_paths_key_for(import_path) && !found.path_pair.primary.is_node_module()
+    }
+
+    fn load_package(
         &mut self,
         import_path: &[u8],
         kind: ast::ImportKind,
@@ -2543,280 +2864,55 @@ impl<'a> Resolver<'a> {
         let mut indented = Indented::new(self);
         let this = &mut *indented;
 
-        // First, check path overrides from the nearest enclosing TypeScript "tsconfig.json" file
-
-        if let Some(tsconfig) = this.enclosing_tsconfig_json(dir_info) {
-            let as_written = kind.is_entry_point() && written_in == WrittenIn::Code;
-
-            // Try path substitutions first
-            if tsconfig.paths.count() > 0 {
-                if this
-                    .match_tsconfig_paths(&tsconfig, import_path, kind, as_written, out)
-                    .is_success()
-                {
-                    return MatchStatus::Success;
-                }
-            }
-
-            // Try looking up the path relative to the base URL
-            if tsconfig.has_base_url() {
-                let base: &[u8] = &tsconfig.base_url;
-                if let Some(abs) = abs_path_in(
-                    bufs!(load_as_file_or_directory_via_tsconfig_base_path),
-                    &[base, &path_for_tsconfig(import_path, as_written)],
-                ) {
-                    if this.load_as_file_or_directory(abs, kind, out).is_success() {
-                        return MatchStatus::Success;
-                    }
-                }
-            }
-        }
-
-        let mut is_self_reference = false;
-
         // Find the parent directory with the "package.json" file
-        let mut dir_info_package_json: Option<DirInfoRef> = Some(dir_info);
-        while let Some(d) = dir_info_package_json {
-            if d.package_json.is_some() {
-                break;
-            }
-            dir_info_package_json = d.parent;
-        }
+        let enclosing_package = core::iter::successors(Some(dir_info), |dir| dir.parent)
+            .find_map(|dir| Some((dir, dir.package_json?)));
 
         // Check for subpath imports: https://nodejs.org/api/packages.html#subpath-imports
-        if let Some(_dir_info_package_json) = dir_info_package_json {
-            let package_json = _dir_info_package_json.package_json.unwrap();
-
-            if import_path.starts_with(b"#")
-                && written_in != WrittenIn::ImportsField
-                && package_json.imports.is_some()
-            {
-                return this.load_package_imports(
-                    import_path,
-                    _dir_info_package_json,
-                    kind,
-                    global_cache,
-                    out,
-                );
-            }
-
-            // https://nodejs.org/api/packages.html#packages_self_referencing_a_package_using_its_name
-            let package_name = crate::package_json::Package::parse_name(import_path);
-            if let Some(_package_name) = package_name {
-                if _package_name == package_json.name.as_ref() && package_json.exports.is_some() {
-                    if let Some(debug) = this.debug_logs.as_mut() {
-                        debug.add_note_fmt(format_args!(
-                            "\"{}\" is a self-reference",
-                            bstr::BStr::new(import_path)
-                        ));
-                    }
-                    dir_info = _dir_info_package_json;
-                    is_self_reference = true;
-                }
-            }
+        if let Some((package_dir, package_json)) = enclosing_package
+            && import_path.starts_with(b"#")
+            && written_in != WrittenIn::ImportsField
+            && package_json.imports.is_some()
+        {
+            return this.load_package_imports(import_path, package_dir, kind, global_cache, out);
         }
 
-        let esm_ = crate::package_json::Package::parse(import_path, bufs!(esm_subpath));
+        let mut subpath_buf = [0; 512];
+        let esm_ = Package::parse(import_path, &mut subpath_buf);
         let as_path: &[u8] = &path_in_node_modules(import_path, kind, written_in);
+        let query = PackageQuery {
+            esm: esm_,
+            as_path,
+            kind,
+            global_cache,
+            written_in,
+        };
 
         let source_dir_info = dir_info;
         let mut any_node_modules_folder = false;
         let use_node_module_resolver = global_cache != GlobalCache::force;
 
-        // Then check for the package in any enclosing "node_modules" directories
-        // or in the package root directory if it's a self-reference
         if use_node_module_resolver {
+            // https://nodejs.org/api/packages.html#packages_self_referencing_a_package_using_its_name
+            if let Some((package_dir, package_json)) = enclosing_package
+                && Package::parse_name(import_path) == Some(&package_json.name)
+                && let Some(esm) = esm_
+                // `DirInfo::parent` still leads to what `bust_dir_cache` removed.
+                && let Ok(Some(package_dir)) = this.dir_info_cached(package_dir.abs_path)
+                && let Some(status) = this.esm_resolve_algorithm(esm, package_dir, kind, out)
+            {
+                return status;
+            }
+
+            // Then check for the package in any enclosing "node_modules" directories
             loop {
                 // Skip directories that are themselves called "node_modules", since we
                 // don't ever want to search for "node_modules/node_modules"
-                'node_modules: {
-                    if !(dir_info.has_node_modules() || is_self_reference) {
-                        break 'node_modules;
-                    }
+                if dir_info.has_node_modules() {
                     any_node_modules_folder = true;
-                    let abs_path: &[u8] = if is_self_reference {
-                        dir_info.abs_path
-                    } else {
-                        match abs_path_in(
-                            bufs!(node_modules_check),
-                            &[dir_info.abs_path, b"node_modules", as_path],
-                        ) {
-                            Some(p) => p,
-                            None => break 'node_modules,
-                        }
-                    };
-                    if let Some(debug) = this.debug_logs.as_mut() {
-                        debug.add_note_fmt(format_args!(
-                            "Checking for a package in the directory \"{}\"",
-                            bstr::BStr::new(abs_path)
-                        ));
-                    }
-
-                    let mut scope = this.extension_order_scope();
-                    let this = &mut *scope;
-
-                    if let Some(ref esm) = esm_ {
-                        // This join can fail even though `abs_path` fit, because `<name>/..` normalizes to a shorter path.
-                        let abs_package_path: Option<&[u8]> = if is_self_reference {
-                            Some(dir_info.abs_path)
-                        } else {
-                            let parts = [dir_info.abs_path, b"node_modules".as_slice(), esm.name];
-                            abs_path_in(bufs!(esm_absolute_package_path), &parts)
-                                .map(|path| path.as_bytes())
-                        };
-
-                        if let Some(abs_package_path) = abs_package_path
-                            && let Ok(Some(pkg_dir_info)) = this.dir_info_cached(abs_package_path)
-                        {
-                            this.extension_order = match kind {
-                                ast::ImportKind::Url
-                                | ast::ImportKind::AtConditional
-                                | ast::ImportKind::At => options::ExtOrder::Css,
-                                _ => this.opts.extension_order.kind(kind, true),
-                            };
-
-                            if let Some(package_json) = pkg_dir_info.package_json {
-                                if let Some(exports_map) = package_json.exports.as_ref() {
-                                    // The condition set is determined by the kind of import
-                                    // NOTE: keeping a single
-                                    // `ESModule` (which holds `&mut self.debug_logs`) alive across a
-                                    // `&mut self` call is aliased-&mut UB. Build a fresh short-lived
-                                    // `ESModule` per `resolve` call so its borrow ends before
-                                    // `self.handle_esm_resolution` re-borrows `self`.
-                                    // Resolve against the path "/", then join it with the absolute
-                                    // directory path. This is done because ESM package resolution uses
-                                    // URLs while our path resolution uses file system paths. We don't
-                                    // want problems due to Windows paths, which are very unlike URL
-                                    // paths. We also want to avoid any "%" characters in the absolute
-                                    // directory path accidentally being interpreted as URL escapes.
-                                    {
-                                        let esm_resolution = ESModule {
-                                            conditions: match kind {
-                                                ast::ImportKind::Require
-                                                | ast::ImportKind::RequireResolve => {
-                                                    &this.opts.conditions.require
-                                                }
-                                                ast::ImportKind::At
-                                                | ast::ImportKind::AtConditional => {
-                                                    &this.opts.conditions.style
-                                                }
-                                                _ => &this.opts.conditions.import,
-                                            },
-                                            debug_logs: this.debug_logs.as_mut(),
-                                            stack_check: StackCheck::init(),
-                                        }
-                                        .resolve(b"/", esm.subpath, &exports_map.root);
-                                        // ESModule temporary dropped here; `self` is unborrowed.
-
-                                        if this
-                                            .handle_esm_resolution(
-                                                esm_resolution,
-                                                abs_package_path,
-                                                kind,
-                                                package_json,
-                                                esm.subpath,
-                                                out,
-                                            )
-                                            .is_success()
-                                        {
-                                            out.is_node_module = true;
-                                            return MatchStatus::Success;
-                                        }
-                                    }
-
-                                    // Some popular packages forget to include the extension in their
-                                    // exports map, so we try again without the extension.
-                                    //
-                                    // This is useful for browser-like environments
-                                    // where you want a file extension in the URL
-                                    // pathname by convention. Vite does this.
-                                    //
-                                    // React is an example of a package that doesn't include file extensions.
-                                    // {
-                                    //     "exports": {
-                                    //         ".": "./index.js",
-                                    //         "./jsx-runtime": "./jsx-runtime.js",
-                                    //     }
-                                    // }
-                                    //
-                                    // We limit this behavior just to ".js" files.
-                                    let extname = bun_paths::extension(esm.subpath);
-                                    if extname == b".js" && esm.subpath.len() > 3 {
-                                        let esm_resolution = ESModule {
-                                            conditions: match kind {
-                                                ast::ImportKind::Require
-                                                | ast::ImportKind::RequireResolve => {
-                                                    &this.opts.conditions.require
-                                                }
-                                                ast::ImportKind::At
-                                                | ast::ImportKind::AtConditional => {
-                                                    &this.opts.conditions.style
-                                                }
-                                                _ => &this.opts.conditions.import,
-                                            },
-                                            debug_logs: this.debug_logs.as_mut(),
-                                            stack_check: StackCheck::init(),
-                                        }
-                                        .resolve(
-                                            b"/",
-                                            &esm.subpath[0..esm.subpath.len() - 3],
-                                            &exports_map.root,
-                                        );
-                                        if this
-                                            .handle_esm_resolution(
-                                                esm_resolution,
-                                                abs_package_path,
-                                                kind,
-                                                package_json,
-                                                esm.subpath,
-                                                out,
-                                            )
-                                            .is_success()
-                                        {
-                                            out.is_node_module = true;
-                                            return MatchStatus::Success;
-                                        }
-                                    }
-
-                                    // if they hid "package.json" from "exports", still allow importing it.
-                                    if esm.subpath == b"./package.json" {
-                                        *out = MatchResult {
-                                            // NOTE: PackageJSON.source.path is bun_paths::fs::Path<'static>; convert
-                                            // to the resolver's interned crate::fs::Path<'static> via its text.
-                                            path_pair: PathPair {
-                                                primary: Path::init(package_json.source.path.text),
-                                                secondary: None,
-                                            },
-                                            dirname_fd: pkg_dir_info.get_file_descriptor(),
-                                            file_fd: FD::INVALID,
-                                            // `Path.isNodeModule()` checks
-                                            // `lastIndexOf(name.dir, SEP++"node_modules"++SEP)`, i.e. a
-                                            // separator-bounded directory component on `name.dir` (not a
-                                            // bare substring of the full text). `bun_paths::fs::Path<'static>`
-                                            // doesn't carry that method, so re-derive via the resolver's
-                                            // `Path` (already done one line up for `path_pair.primary`).
-                                            is_node_module: Path::init(
-                                                package_json.source.path.text,
-                                            )
-                                            .is_node_module(),
-                                            package_json: Some(package_json),
-                                            dir_info: Some(dir_info),
-                                            ..Default::default()
-                                        };
-                                        return MatchStatus::Success;
-                                    }
-
-                                    return MatchStatus::NotFound;
-                                }
-                            }
-                        }
-                    }
-
-                    if this
-                        .load_as_file_or_directory(abs_path, kind, out)
-                        .is_success()
-                    {
-                        return MatchStatus::Success;
+                    let abs_dir = [dir_info.abs_path, b"node_modules"];
+                    if let Some(status) = this.try_to_resolve_package(abs_dir, &query, out) {
+                        return status;
                     }
                 }
 
@@ -2846,22 +2942,42 @@ impl<'a> Resolver<'a> {
             for path in node_path.split(|&b| b == delim).filter(|s| !s.is_empty()) {
                 let cwd = bun_core::top_level_dir();
                 let path = bun_sys::typed_spelling(cwd, path, from_portable_rooted);
-                let Some(abs_path) = abs_path_in(bufs!(node_modules_check), &[&path, as_path])
-                else {
-                    continue;
+                // The cache would go on missing a scope that the running program installs.
+                let is_missing = |name: &[u8]| {
+                    if this.care_about_path_attributes || !name.starts_with(b"@") {
+                        return false;
+                    }
+                    let dir = bun_paths::Path::resolve(&[cwd, &path, name]);
+                    let known = this.dir_cache.get_or_put(&dir);
+                    if known.value().is_some() {
+                        return false;
+                    }
+                    if !bun_sys::exists_z(&dir) {
+                        return true;
+                    }
+                    if known.has_checked_if_exists() {
+                        let scope = bun_paths::dirname_or_root(&dir).len();
+                        let requested = bun_paths::Path::resolve(&[cwd, &path, as_path]);
+                        for missed in bun_paths::ancestors(requested.as_bytes())
+                            .take_while(|it| it.len() >= scope)
+                        {
+                            Self::bust_dir_cache_in(this.rfs(), missed);
+                        }
+                    }
+                    false
                 };
-                let abs_path: &[u8] = abs_path;
-                if let Some(debug) = this.debug_logs.as_mut() {
-                    debug.add_note_fmt(format_args!(
-                        "Checking for a package in the NODE_PATH directory \"{}\"",
-                        bstr::BStr::new(abs_path)
-                    ));
-                }
-                if this
-                    .load_as_file_or_directory(abs_path, kind, out)
-                    .is_success()
-                {
-                    return MatchStatus::Success;
+                let esm = esm_.filter(|esm| esm.version.is_empty() && !is_missing(esm.name));
+                let query = PackageQuery { esm, ..query };
+                let status = match this.try_to_resolve_package([&path, b""], &query, out) {
+                    // NODE_PATH often names source folders, so unlike in Node.js "exports" hides no file here.
+                    Some(MatchStatus::NotFound) => {
+                        let query = PackageQuery { esm: None, ..query };
+                        this.try_to_resolve_package([&path, b""], &query, out)
+                    }
+                    status => status,
+                };
+                if let Some(status) = status {
+                    return status;
                 }
             }
         }
@@ -3134,7 +3250,7 @@ impl<'a> Resolver<'a> {
                                 // outlives this frame.
                                 let interned = Fs::file_system::DirnameStore::instance()
                                     .append_slice(import_path)
-                                    .expect("unreachable");
+                                    .unwrap_or_oom();
                                 let mut path = Fs::Path::init(interned);
                                 path.is_disabled = true;
                                 *out = MatchResult {
@@ -3153,7 +3269,7 @@ impl<'a> Resolver<'a> {
                     };
 
                     // The path is empty for a resolution that has no folder in the cache, such as a
-                    // git checkout. On Windows, opening "" would open the cwd.
+                    // git checkout.
                     if dir_path_for_resolution.is_empty() {
                         return MatchStatus::NotFound;
                     }
@@ -3164,110 +3280,10 @@ impl<'a> Resolver<'a> {
                 match package_dir_info {
                     Ok(dir_info_to_use_) => {
                         if let Some(pkg_dir_info) = dir_info_to_use_ {
-                            let abs_package_path = pkg_dir_info.abs_path;
-                            if let Some(package_json) = pkg_dir_info.package_json {
-                                if let Some(exports_map) = package_json.exports.as_ref() {
-                                    // The condition set is determined by the kind of import
-                                    // NOTE: reshaped for borrowck — see identical note above.
-                                    // Resolve against the path "/", then join it with the absolute
-                                    // directory path. This is done because ESM package resolution uses
-                                    // URLs while our path resolution uses file system paths. We don't
-                                    // want problems due to Windows paths, which are very unlike URL
-                                    // paths. We also want to avoid any "%" characters in the absolute
-                                    // directory path accidentally being interpreted as URL escapes.
-                                    {
-                                        let esm_resolution = ESModule {
-                                            conditions: match kind {
-                                                ast::ImportKind::Require
-                                                | ast::ImportKind::RequireResolve => {
-                                                    &this.opts.conditions.require
-                                                }
-                                                _ => &this.opts.conditions.import,
-                                            },
-                                            debug_logs: this.debug_logs.as_mut(),
-                                            stack_check: StackCheck::init(),
-                                        }
-                                        .resolve(b"/", esm.subpath, &exports_map.root);
-
-                                        if this
-                                            .handle_esm_resolution(
-                                                esm_resolution,
-                                                abs_package_path,
-                                                kind,
-                                                package_json,
-                                                esm.subpath,
-                                                out,
-                                            )
-                                            .is_success()
-                                        {
-                                            out.is_node_module = true;
-                                            return MatchStatus::Success;
-                                        }
-                                    }
-
-                                    // Some popular packages forget to include the extension in their
-                                    // exports map, so we try again without the extension.
-                                    // (same comment as above)
-                                    //
-                                    // We limit this behavior just to ".js" files.
-                                    let extname = bun_paths::extension(esm.subpath);
-                                    if extname == b".js" && esm.subpath.len() > 3 {
-                                        let esm_resolution = ESModule {
-                                            conditions: match kind {
-                                                ast::ImportKind::Require
-                                                | ast::ImportKind::RequireResolve => {
-                                                    &this.opts.conditions.require
-                                                }
-                                                _ => &this.opts.conditions.import,
-                                            },
-                                            debug_logs: this.debug_logs.as_mut(),
-                                            stack_check: StackCheck::init(),
-                                        }
-                                        .resolve(
-                                            b"/",
-                                            &esm.subpath[0..esm.subpath.len() - 3],
-                                            &exports_map.root,
-                                        );
-                                        if this
-                                            .handle_esm_resolution(
-                                                esm_resolution,
-                                                abs_package_path,
-                                                kind,
-                                                package_json,
-                                                esm.subpath,
-                                                out,
-                                            )
-                                            .is_success()
-                                        {
-                                            out.is_node_module = true;
-                                            return MatchStatus::Success;
-                                        }
-                                    }
-
-                                    // if they hid "package.json" from "exports", still allow importing it.
-                                    if esm.subpath == b"./package.json" {
-                                        *out = MatchResult {
-                                            path_pair: PathPair {
-                                                primary: Fs::Path::init(
-                                                    package_json.source.path.text,
-                                                ),
-                                                secondary: None,
-                                            },
-                                            dirname_fd: pkg_dir_info.get_file_descriptor(),
-                                            file_fd: FD::INVALID,
-                                            is_node_module: package_json
-                                                .source
-                                                .path
-                                                .is_node_module(),
-                                            package_json: Some(package_json),
-                                            dir_info: Some(dir_info),
-                                            ..Default::default()
-                                        };
-                                        return MatchStatus::Success;
-                                    }
-
-                                    return MatchStatus::NotFound;
-                                }
+                            if let Some(status) =
+                                this.esm_resolve_algorithm(esm, pkg_dir_info, kind, out)
+                            {
+                                return status;
                             }
 
                             let Some(abs_path) = abs_path_in(
@@ -3291,7 +3307,6 @@ impl<'a> Resolver<'a> {
                                 .load_as_file_or_directory(abs_path, kind, out)
                                 .is_success()
                             {
-                                out.is_node_module = true;
                                 return MatchStatus::Success;
                             }
                         }
@@ -3304,6 +3319,146 @@ impl<'a> Resolver<'a> {
         }
 
         MatchStatus::NotFound
+    }
+
+    /// Looks for the package in the directory that `abs_dir` joins to. `None`: the search goes on.
+    fn try_to_resolve_package(
+        &mut self,
+        abs_dir: [&[u8]; 2],
+        query: &PackageQuery<'_>,
+        out: &mut MatchResult,
+    ) -> Option<MatchStatus> {
+        let kind = query.kind;
+        let parts = [abs_dir[0], abs_dir[1], query.as_path];
+        let copy;
+        let mut abs_path: &[u8] = abs_path_in(bufs!(node_modules_check), &parts)?;
+        if let Some(debug) = self.debug_logs.as_mut() {
+            debug.add_note_fmt(format_args!(
+                "Checking for a package in the directory \"{}\"",
+                bstr::BStr::new(abs_path)
+            ));
+        }
+
+        let mut scope = self.extension_order_scope();
+        let this = &mut *scope;
+
+        // Try node's new package resolution rules
+        if let Some(esm) = query.esm
+            // This join can fail even though `abs_path` fit, because `<name>/..` normalizes to a shorter path.
+            && let Some(abs_package_path) = abs_path_in(
+                bufs!(esm_absolute_package_path),
+                &[abs_dir[0], abs_dir[1], esm.name],
+            )
+            && let Ok(Some(pkg_dir_info)) = this.dir_info_cached(abs_package_path)
+        {
+            // Check the "exports" map
+            if let Some(status) = this.esm_resolve_algorithm(esm, pkg_dir_info, kind, out) {
+                return Some(status);
+            }
+
+            if abs_dir[1] == b"node_modules" {
+                this.extension_order = this.opts.extension_order.kind(kind, true);
+            }
+
+            // Check the "browser" map
+            match this.check_browser_map(pkg_dir_info, abs_path, BrowserPathKind::AbsolutePath) {
+                None => {}
+                // `"./a": "pkg/a"` would never end.
+                Some(Remapped::To { path, .. })
+                    if query.written_in != WrittenIn::Code && is_package_path(path) => {}
+                Some(remapped) => {
+                    // Looking for another package reuses the buffer of `abs_path`.
+                    copy = abs_path.to_vec();
+                    abs_path = &copy;
+                    let status =
+                        this.load_remapped(abs_path, remapped, kind, query.global_cache, out);
+                    if status.is_success() {
+                        out.is_remapped |=
+                            matches!(remapped, Remapped::To { path, .. } if !is_package_path(path));
+                        return Some(status);
+                    }
+                }
+            }
+        }
+
+        // Try node's old package resolution rules
+        Some(this.load_as_file_or_directory(abs_path, kind, out)).filter(MatchStatus::is_success)
+    }
+
+    /// `None` if the package in `pkg_dir_info` has no "exports" map.
+    fn esm_resolve_algorithm(
+        &mut self,
+        esm: Package<'_>,
+        pkg_dir_info: DirInfoRef,
+        kind: ast::ImportKind,
+        out: &mut MatchResult,
+    ) -> Option<MatchStatus> {
+        let package_json = pkg_dir_info.package_json?;
+        let exports_map = package_json.exports.as_ref()?;
+
+        let mut scope = self.extension_order_scope();
+        let this = &mut *scope;
+        this.extension_order = this.opts.extension_order.kind(kind, true);
+
+        // Some popular packages forget to include the extension in their
+        // exports map, so we try again without the extension.
+        //
+        // This is useful for browser-like environments
+        // where you want a file extension in the URL
+        // pathname by convention. Vite does this.
+        //
+        // React is an example of a package that doesn't include file extensions.
+        // {
+        //     "exports": {
+        //         ".": "./index.js",
+        //         "./jsx-runtime": "./jsx-runtime.js",
+        //     }
+        // }
+        //
+        // We limit this behavior just to ".js" files.
+        let without_js = (esm.subpath.strip_suffix(b".js")).filter(|it| !it.ends_with(b"/"));
+        for subpath in core::iter::once(esm.subpath).chain(without_js) {
+            // Resolve against the path "/", then join it with the absolute
+            // directory path. This is done because ESM package resolution uses
+            // URLs while our path resolution uses file system paths. We don't
+            // want problems due to Windows paths, which are very unlike URL
+            // paths. We also want to avoid any "%" characters in the absolute
+            // directory path accidentally being interpreted as URL escapes.
+            let esm_resolution = ESModule {
+                conditions: this.opts.conditions.of_exports(kind),
+                debug_logs: this.debug_logs.as_mut(),
+                stack_check: StackCheck::init(),
+            }
+            .resolve(b"/", subpath, &exports_map.root);
+
+            let status = this.handle_esm_resolution(
+                esm_resolution,
+                pkg_dir_info.abs_path,
+                kind,
+                package_json,
+                esm.subpath,
+                out,
+            );
+            if status.is_success() {
+                return Some(status);
+            }
+        }
+
+        // if they hid "package.json" from "exports", still allow importing it.
+        if esm.subpath == b"./package.json" {
+            *out = MatchResult {
+                path_pair: PathPair {
+                    primary: Path::init(package_json.source.path.text),
+                    secondary: None,
+                },
+                dirname_fd: pkg_dir_info.get_file_descriptor(),
+                package_json: Some(package_json),
+                ..Default::default()
+            };
+            return Some(MatchStatus::Success);
+        }
+
+        Some(MatchStatus::NotFound)
     }
 
     fn dir_info_for_resolution(
@@ -3327,12 +3482,6 @@ impl<'a> Resolver<'a> {
         let mut entries_map = self.rfs().entries.lock();
         let mut cached_dir_entry_result = entries_map.get_or_put(dir_path);
 
-        // NOTE: always assigned by either the cached-hit arm or the
-        // `needs_iter` block below; null-init so rustc accepts the proof.
-        let mut dir_entries_option: *mut Fs::file_system::real_fs::EntriesOption =
-            core::ptr::null_mut();
-        let mut needs_iter = true;
-        let mut in_place: Option<*mut Fs::file_system::DirEntry> = None;
         let open_dir = match bun_sys::open_dir_for_iteration(FD::cwd(), dir_path) {
             Ok(d) => d,
             Err(err) => {
@@ -3347,94 +3496,23 @@ impl<'a> Resolver<'a> {
         };
         let close_dir = bun_sys::CloseOnDrop::new(open_dir);
 
-        if let Some(cached_entry) = entries_map.at_index(cached_dir_entry_result.index) {
-            if let Fs::file_system::real_fs::EntriesOption::Entries(entries) = cached_entry {
-                if !entries.is_stale_for(self.generation) {
-                    dir_entries_option = cached_entry;
-                    needs_iter = false;
-                } else {
-                    in_place = Some(std::ptr::from_mut(*entries));
+        let dir_entries_option =
+            match entries_map.fresh_listing(&cached_dir_entry_result, self.generation) {
+                Some(cached) => cached,
+                None => {
+                    let listing = entries_map.read_listing(
+                        &mut cached_dir_entry_result,
+                        dir_path,
+                        self.generation,
+                        open_dir,
+                        self.store_fd,
+                    )?;
+                    if self.store_fd {
+                        let _stored = close_dir.into_raw();
+                    }
+                    listing
                 }
-            }
-        }
-
-        if needs_iter {
-            // SAFETY: (block-wide) `in_place`/`dir_entries_ptr`/`dir_entries_option` point to slots
-            // in `rfs.entries` (BSSMap singleton) or a fresh leaked Box; both outlive this fn and
-            // are accessed under its lock.
-            let mut new_entry = Fs::file_system::DirEntry::init(
-                if let Some(existing) = in_place {
-                    // SAFETY: see block-wide note above.
-                    unsafe { &*existing }.dir
-                } else {
-                    Fs::file_system::DirnameStore::instance()
-                        .append_slice(dir_path)
-                        .expect("unreachable")
-                },
-                self.generation,
-            );
-
-            // Pre-size `data` so the per-entry inserts below skip the
-            // 1→2→4→…→N hashbrown rehash cascade from an empty table. 64
-            // covers a typical node_modules package dir; larger dirs still
-            // rehash from there (cheap relative to starting at 0).
-            new_entry.data.reserve(64);
-
-            let mut dir_iterator = bun_sys::iterate_dir(open_dir);
-            // Hoist the `FilenameStore` singleton resolve out of the per-entry loop
-            // (see `DirEntry::add_entry` doc-comment) and reuse the appender state.
-            let mut filename_store = FilenameStoreAppender::new();
-            while let Ok(Some(_value)) = dir_iterator.next() {
-                new_entry
-                    .add_entry_with_store(
-                        // SAFETY: see block-wide note above.
-                        in_place.map(|existing| unsafe { &mut (*existing).data }),
-                        &_value,
-                        &mut filename_store,
-                    )
-                    .expect("unreachable");
-            }
-            if let Some(existing) = in_place {
-                // SAFETY: see block-wide note above.
-                // NOTE: `StringHashMap` (std::HashMap newtype)
-                // has no separate `clear_and_free`; `clear()` drops all entries.
-                unsafe { &mut *existing }.data.clear();
-            }
-
-            if self.store_fd {
-                new_entry.fd = close_dir.into_raw();
-            }
-            // NOTE: see `dir_info_cached_maybe_log` — `DirEntry.data` holds a `NonNull`,
-            // so a zeroed slot is UB; box `new_entry` directly for the fresh case.
-            let dir_entries_ptr = match in_place {
-                Some(p) => {
-                    // SAFETY: dir_entries_ptr is a live BSSMap slot (`in_place`).
-                    unsafe { *p = new_entry };
-                    p
-                }
-                None => bun_core::heap::into_raw(Box::new(new_entry)),
             };
-
-            bun_core::scoped_log!(
-                crate::fs_full::Fs,
-                "readdir({}, {}) = {}",
-                open_dir,
-                bstr::BStr::new(dir_path),
-                // SAFETY: `dir_entries_ptr` is a live BSSMap slot (`in_place`) or a freshly
-                // boxed entry (see block-wide note above).
-                unsafe { (*dir_entries_ptr).data.count() },
-            );
-
-            dir_entries_option = entries_map
-                .put(
-                    &mut cached_dir_entry_result,
-                    Fs::file_system::real_fs::EntriesOption::Entries(
-                        // SAFETY: `dir_entries_ptr` is a live BSSMap slot (`in_place`) or a freshly boxed entry.
-                        unsafe { &mut *dir_entries_ptr },
-                    ),
-                )
-                .expect("unreachable");
-        }
 
         // SAFETY: ARENA — `dir_entries_option` is a slot in `rfs.entries` (BSSMap) and
         // outlives the resolver. Hoist the `&'static [u8] dir` read out so no `&EntriesOption`
@@ -3515,7 +3593,7 @@ impl<'a> Resolver<'a> {
         abs_package_path: &[u8],
         kind: ast::ImportKind,
         package_json: &'static PackageJSON,
-        package_subpath: &[u8],
+        key: &[u8],
         out: &mut MatchResult,
     ) -> MatchStatus {
         let status = self.load_esm_resolution(
@@ -3523,11 +3601,14 @@ impl<'a> Resolver<'a> {
             abs_package_path,
             kind,
             package_json,
-            package_subpath,
             out,
         );
         if !status.is_success() {
-            self.esm_failure.get_or_insert(esm_resolution.status);
+            self.esm_failure.get_or_insert_with(|| EsmFailure {
+                resolution: esm_resolution,
+                package_json,
+                key: key.into(),
+            });
         }
         status
     }
@@ -3538,7 +3619,6 @@ impl<'a> Resolver<'a> {
         abs_package_path: &[u8],
         kind: ast::ImportKind,
         package_json: &'static PackageJSON,
-        package_subpath: &[u8],
         out: &mut MatchResult,
     ) -> MatchStatus {
         use crate::package_json::Status;
@@ -3642,62 +3722,13 @@ impl<'a> Resolver<'a> {
                         return MatchStatus::Success;
                     }
                     esm_resolution.status = Status::UnsupportedDirectoryImport;
-
-                    // Try to have a friendly error message if people forget the "/index.js" suffix
-                    if ends_with_star {
-                        if let Ok(Some(dir_info_ref)) = self.dir_info_cached(abs_esm_path) {
-                            for ext in self.opts.ext_order_slice(extension_order).iter() {
-                                let Some(file_name) =
-                                    with_suffix_in(bufs!(load_as_file), b"index", ext)
-                                else {
-                                    continue;
-                                };
-                                let index_query =
-                                    dir_info_ref.get_entry(self.generation, file_name);
-                                if let Some(iq) = index_query {
-                                    if iq.entry().kind(self.rfs(), self.store_fd)
-                                        == Fs::file_system::EntryKind::File
-                                    {
-                                        if let Some(debug) = self.debug_logs.as_mut() {
-                                            let mut ms = Vec::with_capacity(1 + file_name.len());
-                                            ms.push(b'/');
-                                            ms.extend_from_slice(file_name);
-                                            let parts =
-                                                [package_json.name.as_ref(), package_subpath];
-                                            debug.add_note_fmt(format_args!(
-                                                "The import {} is missing the suffix {}",
-                                                bstr::BStr::new(
-                                                    bun_paths::Path::join(&parts).as_bytes()
-                                                ),
-                                                bstr::BStr::new(&ms)
-                                            ));
-                                        }
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-
                     return MatchStatus::NotFound;
                 }
 
                 let absolute_out_path: &[u8] = entry_query
                     .entry()
-                    .abs_path_or_fill(|| {
-                        Interned::from_static(
-                            self.fs()
-                                .dirname_store
-                                .append_slice(abs_esm_path)
-                                .expect("unreachable"),
-                        )
-                    })
+                    .abs_path_or_fill(|| abs_esm_path)
                     .as_bytes();
-                let module_type = if let Some(pkg) = resolved_dir_info.package_json {
-                    pkg.module_type
-                } else {
-                    options::ModuleType::Unknown
-                };
 
                 *out = MatchResult {
                     path_pair: PathPair {
@@ -3706,10 +3737,7 @@ impl<'a> Resolver<'a> {
                     },
                     dirname_fd,
                     file_fd: entry_query.entry().fd(),
-                    dir_info: Some(resolved_dir_info),
-                    is_node_module: true,
                     package_json: Some(resolved_dir_info.package_json.unwrap_or(package_json)),
-                    module_type,
                     ..Default::default()
                 };
                 MatchStatus::Success
@@ -3722,7 +3750,6 @@ impl<'a> Resolver<'a> {
                     .load_as_file_or_directory(abs_esm_path, kind, out)
                     .is_success()
                 {
-                    out.is_node_module = true;
                     out.package_json = out.package_json.or(Some(package_json));
                     return MatchStatus::Success;
                 }
@@ -3829,22 +3856,12 @@ impl<'a> Resolver<'a> {
         query: &crate::fs::EntryLookup,
         out: &mut MatchResult,
     ) -> bool {
-        let Ok(abs_path) = query.entry().abs_path_or_try_fill(|| {
-            Ok::<_, ()>(Interned::from_static(
-                self.fs()
-                    .dirname_store
-                    .append_slice(&query.entry().build_abs_path().ok_or(())?)
-                    .expect("unreachable"),
-            ))
-        }) else {
+        let Some(abs_path) =
+            (query.entry()).abs_path_or_try_fill(|| query.entry().build_abs_path())
+        else {
             return false;
         };
         let abs_path: &[u8] = abs_path.as_bytes();
-        let module_type = if let Some(pkg) = resolved_dir_info.package_json {
-            pkg.module_type
-        } else {
-            options::ModuleType::Unknown
-        };
 
         *out = MatchResult {
             path_pair: PathPair {
@@ -3853,10 +3870,7 @@ impl<'a> Resolver<'a> {
             },
             dirname_fd,
             file_fd: query.entry().fd(),
-            dir_info: Some(resolved_dir_info),
-            is_node_module: true,
             package_json: Some(resolved_dir_info.package_json.unwrap_or(package_json)),
-            module_type,
             ..Default::default()
         };
         true
@@ -3899,24 +3913,22 @@ impl<'a> Resolver<'a> {
         // Since tsconfig.json is cached permanently, in our DirEntries cache
         // we must use the global allocator
         let contents = crate::cache::Fs::read_file_and_close(file, dirname_fd)?;
+        Ok(self.parse_tsconfig_contents(file, contents))
+    }
 
-        // The file name needs to be persistent because it can have errors
-        // and if those errors need to print the filename
-        // then it will be undefined memory if we parse another tsconfig.json later
-        let key_path = self
-            .fs()
-            .dirname_store
-            .append_slice(file)
-            .expect("unreachable");
-
+    fn parse_tsconfig_contents(
+        &mut self,
+        file: &[u8],
+        contents: Vec<u8>,
+    ) -> Option<Box<TSConfigJSON>> {
         // `TSConfigJSON` owns copies of every field, so the bytes drop with `source`.
-        let source = bun_ast::Source::init_path_string_owned(key_path, contents);
+        let source = bun_ast::Source::init_path_string_owned(file, contents);
         let file_dir = source.path.source_dir();
 
-        let mut result = match TSConfigJSON::parse(self.log, &source, &mut self.caches.json)? {
-            Some(r) => r,
-            None => return Ok(None),
-        };
+        let result = TSConfigJSON::parse(self.log, &source, &mut self.caches.json);
+        // It tells sources apart by their addresses, which the next one can have.
+        self.log.line_column_tracker.set(None);
+        let mut result = result?;
 
         // `baseUrl` can be longer than a path buffer. Joins against it are checked, so a long one never matches.
         let in_file_dir = |path: &[u8]| -> Box<[u8]> {
@@ -3941,7 +3953,7 @@ impl<'a> Resolver<'a> {
         // NOTE: return the `Box` so the caller (`dir_info_uncached`) takes
         // ownership — intermediate configs in an extends-chain are dropped,
         // the final one is interned into the DirInfo cache.
-        Ok(Some(result))
+        Some(result)
     }
 
     /// One of them may not exist.
@@ -3963,6 +3975,7 @@ impl<'a> Resolver<'a> {
         file: &[u8],
         dirname_fd: FD,
         package_id: Option<Install::PackageID>,
+        last: Option<&'static PackageJSON>,
     ) -> Option<&'static PackageJSON> {
         use crate::package_json::{IncludeDependencies, IncludeScripts};
         // NOTE: `IncludeDependencies` is a
@@ -3973,6 +3986,7 @@ impl<'a> Resolver<'a> {
         } else {
             IncludeScripts::IgnoreScripts
         };
+        let known_path = last.map(|last| last.source.path.text);
         let pkg = if ALLOW_DEPENDENCIES {
             PackageJSON::parse::<{ IncludeDependencies::Local }>(
                 self,
@@ -3980,6 +3994,7 @@ impl<'a> Resolver<'a> {
                 dirname_fd,
                 package_id,
                 include_scripts,
+                known_path,
             )
         } else {
             PackageJSON::parse::<{ IncludeDependencies::None }>(
@@ -3988,11 +4003,15 @@ impl<'a> Resolver<'a> {
                 dirname_fd,
                 package_id,
                 include_scripts,
+                known_path,
             )
         };
         let pkg = pkg?;
 
-        Some(intern_package_json(pkg))
+        Some(match last {
+            Some(last) if last.is_same_as(&pkg) => last,
+            _ => intern_package_json(pkg),
+        })
     }
 
     fn dir_info_cached(&mut self, path: &[u8]) -> crate::CrateResult<Option<DirInfoRef>> {
@@ -4102,10 +4121,18 @@ impl<'a> Resolver<'a> {
         // in-bounds of the `MAX_PATH_BYTES` buffer, which outlives this fn.
         let path: &mut [u8] = &mut dir_info_uncached_path_buf[..input_path_len + 1];
 
+        // `DirEntry::dir` may lack the separator, and a `DirInfo` takes no memory only if it is spelled as before.
+        let last_path = |result: &allocators::OnceResult<DirInfo::DirInfo>| {
+            (self.dir_cache.removed_value(result))
+                .map(|busted| busted.abs_path)
+                .filter(|path| path.ends_with(&[SEP]))
+                .unwrap_or_default()
+        };
+
         queue[0].write(DirEntryResolveQueueItem {
+            safe_path: last_path(&top_result),
             result: top_result,
             path_len: input_path_len,
-            safe_path: b"",
             fd: FD::INVALID,
         });
 
@@ -4128,15 +4155,17 @@ impl<'a> Resolver<'a> {
             }
             let slot = queue[i].write(DirEntryResolveQueueItem {
                 path_len: top.len(),
+                safe_path: last_path(&result),
                 result,
-                safe_path: b"",
                 fd: FD::INVALID,
             });
 
             if let Some(top_entry) = entries_map.get(top) {
                 match top_entry {
                     Fs::file_system::real_fs::EntriesOption::Entries(entries) => {
-                        slot.safe_path = entries.dir;
+                        if slot.safe_path.is_empty() {
+                            slot.safe_path = entries.dir;
+                        }
                         slot.fd = entries.fd;
                     }
                     Fs::file_system::real_fs::EntriesOption::Err(err) => {
@@ -4349,107 +4378,19 @@ impl<'a> Resolver<'a> {
 
             let mut cached_dir_entry_result = entries_map.get_or_put(dir_path);
 
-            let mut dir_entries_option: *mut Fs::file_system::real_fs::EntriesOption =
-                core::ptr::null_mut();
-            let mut needs_iter = true;
-            let mut in_place: Option<*mut Fs::file_system::DirEntry> = None;
-
-            if let Some(cached_entry) = entries_map.at_index(cached_dir_entry_result.index) {
-                if let Fs::file_system::real_fs::EntriesOption::Entries(entries) = cached_entry {
-                    if !entries.is_stale_for(self.generation) {
-                        dir_entries_option = cached_entry;
-                        needs_iter = false;
-                    } else {
-                        in_place = Some(std::ptr::from_mut(*entries));
-                    }
-                }
-            }
-
-            if needs_iter {
-                // SAFETY: (block-wide) `in_place`/`dir_entries_ptr`/`dir_entries_option` point to
-                // slots in `rfs.entries` (BSSMap singleton) or a fresh leaked Box; both outlive this
-                // fn and are accessed under its lock.
-                let mut new_entry = Fs::file_system::DirEntry::init(
-                    if let Some(existing) = in_place {
-                        // SAFETY: see block-wide note above.
-                        unsafe { &*existing }.dir
-                    } else {
-                        Fs::file_system::DirnameStore::instance()
-                            .append_slice(dir_path)
-                            .expect("unreachable")
-                    },
-                    self.generation,
-                );
-
-                // Pre-size `data` so the per-entry inserts below skip the
-                // 1→2→4→…→N hashbrown rehash cascade from an empty table. 64
-                // covers a typical node_modules package dir; larger dirs
-                // still rehash from there (cheap relative to starting at 0).
-                new_entry.data.reserve(64);
-
-                // A permission-denied ancestor has no fd to enumerate; its
-                // entry set stays empty.
-                if open_dir.is_valid() {
-                    let mut dir_iterator = bun_sys::iterate_dir(open_dir);
-                    // NOTE: `WrappedIterator::next` returns
-                    // `Result<Option<IteratorResult>>`, so use `?`-style break-on-error.
-                    // Hoist the `FilenameStore` singleton resolve out of the per-entry loop
-                    // (see `DirEntry::add_entry` doc-comment) and reuse the appender state.
-                    let mut filename_store = FilenameStoreAppender::new();
-                    loop {
-                        let _value = match dir_iterator.next() {
-                            Ok(Some(v)) => v,
-                            Ok(None) => break,
-                            Err(_) => break,
-                        };
-                        new_entry
-                            .add_entry_with_store(
-                                // SAFETY: see block-wide note above.
-                                in_place.map(|existing| unsafe { &mut (*existing).data }),
-                                &_value,
-                                &mut filename_store,
-                            )
-                            .expect("unreachable");
-                    }
-                }
-                if let Some(existing) = in_place {
-                    // SAFETY: see block-wide note above.
-                    // NOTE: bun_collections::StringHashMap exposes `clear`, which drops all entries.
-                    unsafe { &mut *existing }.data.clear();
-                }
-                new_entry.fd = if self.store_fd { open_dir } else { FD::INVALID };
-                // NOTE: `DirEntry.data` is a `HashMap`
-                // (`NonNull` inside), so a zeroed slot is UB and `*ptr = new_entry` would drop it.
-                // Box `new_entry` directly for the fresh case; assign-into only for `in_place`.
-                let dir_entries_ptr = match in_place {
-                    Some(p) => {
-                        // SAFETY: dir_entries_ptr is a live BSSMap slot (`in_place`).
-                        unsafe { *p = new_entry };
-                        p
-                    }
-                    None => bun_core::heap::into_raw(Box::new(new_entry)),
+            let dir_entries_option =
+                match entries_map.fresh_listing(&cached_dir_entry_result, self.generation) {
+                    Some(cached) => cached,
+                    // A permission-denied ancestor has no fd to enumerate; its
+                    // entry set stays empty.
+                    None => entries_map.read_listing(
+                        &mut cached_dir_entry_result,
+                        dir_path,
+                        self.generation,
+                        open_dir,
+                        self.store_fd,
+                    )?,
                 };
-                // NOTE (Stacked Borrows): log BEFORE `entries.put` stores the
-                // `&'static mut DirEntry` — a later read through the parent raw
-                // pointer would pop that reference's Unique tag (the ordering
-                // is unobservable).
-                bun_core::scoped_log!(
-                    crate::fs_full::Fs,
-                    "readdir({}, {}) = {}",
-                    open_dir,
-                    bstr::BStr::new(dir_path),
-                    // SAFETY: `dir_entries_ptr` is a live BSSMap slot (`in_place`) or a
-                    // freshly boxed entry (see block-wide note above).
-                    unsafe { (*dir_entries_ptr).data.count() },
-                );
-                dir_entries_option = entries_map.put(
-                    &mut cached_dir_entry_result,
-                    Fs::file_system::real_fs::EntriesOption::Entries(
-                        // SAFETY: `dir_entries_ptr` is a live BSSMap slot (`in_place`) or a freshly boxed entry.
-                        unsafe { &mut *dir_entries_ptr },
-                    ),
-                )?;
-            }
 
             top_parent = Some(self.dir_info_uncached(
                 &mut entries_map,
@@ -4656,18 +4597,6 @@ impl<'a> Resolver<'a> {
         let this = &mut *indented;
         let imports_map = package_json.imports.as_ref().unwrap();
 
-        if import_path.len() == 1 || import_path.starts_with(b"#/") {
-            if let Some(debug) = this.debug_logs.as_mut() {
-                debug.add_note_fmt(format_args!(
-                    "The path \"{}\" must not equal \"#\" and must not start with \"#/\"",
-                    bstr::BStr::new(import_path)
-                ));
-            }
-            this.esm_failure
-                .get_or_insert(crate::package_json::Status::InvalidModuleSpecifier);
-            return MatchStatus::NotFound;
-        }
-
         // NOTE: keeping the `ESModule`'s borrow of `self.debug_logs` alive
         // across the subsequent `&mut self` calls would be aliased-&mut UB, so
         // the `ESModule` is constructed as a temporary whose
@@ -4731,94 +4660,66 @@ impl<'a> Resolver<'a> {
             package_json.source.path.name().dir,
             kind,
             package_json,
-            b"",
+            import_path,
             out,
         )
     }
 
-    pub(crate) fn check_browser_map<const KIND: BrowserMapPathKind>(
+    fn match_disabled(&self, abs_path: &[u8], out: &mut MatchResult) -> MatchStatus {
+        let abs_path = bun_core::handle_oom(self.fs().dirname_store.append_slice(abs_path));
+        *out = MatchResult::default();
+        out.path_pair.primary = Path::init(abs_path);
+        out.path_pair.primary.is_disabled = true;
+        MatchStatus::Success
+    }
+
+    /// Loads what the "browser" map has in place of `abs_path`.
+    fn load_remapped(
         &mut self,
-        dir_info: &DirInfo::DirInfo,
-        input_path_: &[u8],
-    ) -> Option<&'static [u8]> {
-        let package_json = dir_info.package_json?;
-        let browser_map = &package_json.browser_map;
-
-        if browser_map.count() == 0 {
-            return None;
-        }
-
-        let mut input_path = input_path_;
-
-        if KIND == BrowserMapPathKind::AbsolutePath {
-            let abs_path = dir_info.abs_path;
-            // Turn absolute paths into paths relative to the "browser" map location
-            if !input_path.starts_with(abs_path) {
-                return None;
-            }
-
-            input_path = &input_path[abs_path.len()..];
-        }
-
-        if input_path.is_empty()
-            || (input_path.len() == 1 && (input_path[0] == b'.' || input_path[0] == SEP))
-        {
-            // No bundler supports remapping ".", so we don't either
-            return None;
-        }
-
-        // Normalize the path so we can compare against it without getting confused by "./"
-        let mut cleaned = bun_paths::Path::new();
-        cleaned.push_inside(input_path);
-        let cleaned: &[u8] = &cleaned;
-
-        if cleaned.len() == 1 && cleaned[0] == b'.' {
-            // No bundler supports remapping ".", so we don't either
-            return None;
-        }
-
-        let mut checker = BrowserMapPath {
-            remapped: b"",
-            cleaned,
-            input_path,
-            extension_order: self.opts.ext_order_slice(self.extension_order),
-            map: &package_json.browser_map,
-        };
-
-        if checker.check_path(input_path) {
-            return Some(checker.remapped);
-        }
-
-        // First try the import path as a package path
-        if is_package_path(checker.input_path) {
-            let dot_relative = with_suffix_in(bufs!(abs_to_rel), b"./", checker.input_path)?;
-            match KIND {
-                BrowserMapPathKind::AbsolutePath => {
-                    if checker.check_path(dot_relative) {
-                        return Some(checker.remapped);
-                    }
-                }
-                BrowserMapPathKind::PackagePath => {
-                    // Browserify allows a browser map entry of "./pkg" to override a package
-                    // path of "require('pkg')". This is weird, and arguably a bug. But we
-                    // replicate this bug for compatibility. However, Browserify only allows
-                    // this within the same package. It does not allow such an entry in a
-                    // parent package to override this in a child package. So this behavior
-                    // is disallowed if there is a "node_modules" folder in between the child
-                    // package and the parent package.
-                    let is_in_same_package = match dir_info.parent {
-                        Some(parent) => !parent.is_node_modules(),
-                        None => true,
-                    };
-
-                    if is_in_same_package && checker.check_path(dot_relative) {
-                        return Some(checker.remapped);
-                    }
-                }
+        abs_path: &[u8],
+        remapped: Remapped,
+        kind: ast::ImportKind,
+        global_cache: GlobalCache,
+        out: &mut MatchResult,
+    ) -> MatchStatus {
+        match remapped {
+            Remapped::Disabled => self.match_disabled(abs_path, out),
+            Remapped::To { scope, path } => {
+                let written_in = WrittenIn::BrowserField;
+                self.resolve_without_remapping(scope, path, kind, global_cache, written_in, out)
             }
         }
+    }
 
-        None
+    /// What the "browser" map of its own directory has in place of `abs_path`, if that can be found.
+    fn remap_file(
+        &mut self,
+        abs_path: &[u8],
+        kind: ast::ImportKind,
+        global_cache: GlobalCache,
+    ) -> Option<MatchResult> {
+        if !self.care_about_browser_field {
+            return None;
+        }
+        let dir_info = (self.dir_info_cached(bun_paths::dirname_or_root(abs_path))).ok()??;
+        let remapped = self.check_browser_map(dir_info, abs_path, BrowserPathKind::AbsolutePath)?;
+        let mut out = MatchResult::default();
+        let status = self.load_remapped(abs_path, remapped, kind, global_cache, &mut out);
+        status.is_success().then_some(out)
+    }
+
+    fn result_of_match(&self, found: MatchResult) -> ResultUnion<'static> {
+        let mut flags = ResultFlags::default();
+        flags.set_external_kind(found.external_kind);
+        ResultUnion::Success(Result {
+            path_pair: found.path_pair,
+            dirname_fd: found.dirname_fd,
+            file_fd: found.file_fd,
+            package_json: found.package_json,
+            jsx: self.opts.jsx.clone(),
+            flags,
+            ..Default::default()
+        })
     }
 
     pub(crate) fn load_from_main_field(
@@ -4848,43 +4749,16 @@ impl<'a> Resolver<'a> {
             return MatchStatus::NotFound;
         };
 
-        if this.care_about_browser_field {
-            // Potentially remap using the "browser" field
-            if let Some(browser_scope) = dir_info.get_enclosing_browser_scope() {
-                if let Some(browser_json) = browser_scope.package_json {
-                    if let Some(remap) = this
-                        .check_browser_map::<{ BrowserMapPathKind::AbsolutePath }>(
-                            browser_scope,
-                            field_abs_path,
-                        )
-                    {
-                        // Is the path disabled?
-                        if remap.is_empty() {
-                            let store = &this.fs().dirname_store;
-                            let mut _path =
-                                Path::init(store.append_slice(field_abs_path).expect("oom"));
-                            _path.is_disabled = true;
-                            *out = MatchResult {
-                                path_pair: PathPair {
-                                    primary: _path,
-                                    secondary: None,
-                                },
-                                package_json: Some(browser_json),
-                                ..Default::default()
-                            };
-                            return MatchStatus::Success;
-                        }
-
-                        // `remap` is relative to the package that owns the browser map.
-                        field_abs_path = match abs_path_in(
-                            bufs!(field_abs_path),
-                            &[browser_scope.abs_path, &from_portable_rooted(remap)],
-                        ) {
-                            Some(remapped) => remapped,
-                            None => return MatchStatus::NotFound,
-                        };
-                    }
-                }
+        // Potentially remap using the "browser" field
+        match this.check_browser_map(dir_info, field_abs_path, BrowserPathKind::AbsolutePath) {
+            None => {}
+            Some(Remapped::Disabled) => return this.match_disabled(field_abs_path, out),
+            Some(Remapped::To { scope, path }) => {
+                let parts = [scope.abs_path, &from_portable_rooted(path)];
+                field_abs_path = match abs_path_in(field_abs_path, &parts) {
+                    Some(remapped) => remapped,
+                    None => return MatchStatus::NotFound,
+                };
             }
         }
 
@@ -4979,15 +4853,8 @@ impl<'a> Resolver<'a> {
         };
         if let Some((Some(lookup), dirname_fd)) = looked_up {
             if lookup.entry().kind(self.rfs(), self.store_fd) == Fs::file_system::EntryKind::File {
-                let Ok(out_buf) = lookup.entry().abs_path_or_try_fill(|| {
-                    let parts = [dir_info.abs_path, base];
-                    let out_buf_ = abs_path_in(bufs!(index), &parts).ok_or(())?;
-                    Ok::<_, ()>(Interned::from_static(
-                        self.fs()
-                            .dirname_store
-                            .append_slice(out_buf_)
-                            .expect("unreachable"),
-                    ))
+                let Some(out_buf) = lookup.entry().abs_path_or_try_fill(|| {
+                    abs_path_in(bufs!(index), &[dir_info.abs_path, base]).map(|path| &**path)
                 }) else {
                     return MatchStatus::NotFound;
                 };
@@ -5037,90 +4904,42 @@ impl<'a> Resolver<'a> {
     pub(crate) fn load_as_index_with_browser_remapping(
         &mut self,
         dir_info: DirInfoRef,
-        path_: &[u8],
+        path: &[u8],
         extension_order: options::ExtOrder,
         out: &mut MatchResult,
     ) -> MatchStatus {
-        // In order for our path handling logic to be correct, it must end with a trailing slash.
-        let mut path = path_;
-        if !bun_paths::has_trailing_sep(path) {
-            let with_sep = bufs!(remap_path_trailing_slash);
-            if (with_sep.set(path))
-                .and_then(|()| with_sep.push_trailing_sep())
-                .is_err()
-            {
+        // Potentially remap using the "browser" field
+        if self.care_about_browser_field
+            && let Some(abs_path) = abs_path_in(bufs!(remap_path), &[path, b"index"])
+            && let Some(remapped) =
+                self.check_browser_map(dir_info, abs_path, BrowserPathKind::AbsolutePath)
+        {
+            let Remapped::To { scope, path } = remapped else {
+                return self.match_disabled(abs_path, out);
+            };
+            let parts = [scope.abs_path, &from_portable_rooted(path)];
+            let Some(remapped_abs) = abs_path_in(abs_path, &parts) else {
                 return MatchStatus::NotFound;
+            };
+
+            // Is this a file?
+            if let Some(file_result) = self.load_as_file(remapped_abs, extension_order) {
+                *out = MatchResult {
+                    dirname_fd: file_result.dirname_fd,
+                    path_pair: PathPair {
+                        primary: Path::init(file_result.path),
+                        secondary: None,
+                    },
+                    ..Default::default()
+                };
+                return MatchStatus::Success;
             }
-            path = with_sep;
-        }
 
-        if self.care_about_browser_field {
-            if let Some(browser_scope) = dir_info.get_enclosing_browser_scope() {
-                const FIELD_REL_PATH: &[u8] = b"index";
-
-                if let Some(browser_json) = browser_scope.package_json {
-                    let index_paths = [path, FIELD_REL_PATH];
-                    let Some(index_abs_path) = abs_path_in(bufs!(remap_path), &index_paths) else {
-                        return MatchStatus::NotFound;
-                    };
-                    if let Some(remap) = self
-                        .check_browser_map::<{ BrowserMapPathKind::AbsolutePath }>(
-                            browser_scope,
-                            index_abs_path,
-                        )
-                    {
-                        // Is the path disabled?
-                        if remap.is_empty() {
-                            let store = &self.fs().dirname_store;
-                            let mut _path =
-                                Path::init(store.append_slice(index_abs_path).expect("oom"));
-                            _path.is_disabled = true;
-                            *out = MatchResult {
-                                path_pair: PathPair {
-                                    primary: _path,
-                                    secondary: None,
-                                },
-                                package_json: Some(browser_json),
-                                ..Default::default()
-                            };
-                            return MatchStatus::Success;
-                        }
-
-                        // `remap` is relative to the browser scope, which may be an ancestor of `path`.
-                        let new_paths = [browser_scope.abs_path, &from_portable_rooted(remap)];
-                        let Some(remapped_abs) = abs_path_in(bufs!(remap_path), &new_paths) else {
-                            return MatchStatus::NotFound;
-                        };
-                        let remapped_abs: &[u8] = remapped_abs;
-
-                        // Is this a file
-                        if let Some(file_result) = self.load_as_file(remapped_abs, extension_order)
-                        {
-                            *out = MatchResult {
-                                dirname_fd: file_result.dirname_fd,
-                                path_pair: PathPair {
-                                    primary: Path::init(file_result.path),
-                                    secondary: None,
-                                },
-                                ..Default::default()
-                            };
-                            return MatchStatus::Success;
-                        }
-
-                        // Is it a directory with an index?
-                        if let Ok(Some(new_dir)) = self.dir_info_cached(remapped_abs) {
-                            if self
-                                .load_as_index(new_dir, extension_order, out)
-                                .is_success()
-                            {
-                                return MatchStatus::Success;
-                            }
-                        }
-
-                        return MatchStatus::NotFound;
-                    }
-                }
-            }
+            // Is it a directory with an index?
+            return match self.dir_info_cached(remapped_abs) {
+                Ok(Some(dir_info)) => self.load_as_index(dir_info, extension_order, out),
+                _ => MatchStatus::NotFound,
+            };
         }
 
         self.load_as_index(dir_info, extension_order, out)
@@ -5437,16 +5256,8 @@ impl<'a> Resolver<'a> {
                     debug.add_note_fmt(format_args!("Found file \"{}\" ", bstr::BStr::new(base)));
                 }
 
-                let Ok(abs_path) = query.entry().abs_path_or_try_fill(|| {
-                    Ok::<_, ()>(Interned::from_static(
-                        this.fs()
-                            .dirname_store
-                            .append_slice(&query.entry().build_abs_path().ok_or(())?)
-                            .expect("unreachable"),
-                    ))
-                }) else {
-                    return None;
-                };
+                let abs_path =
+                    (query.entry()).abs_path_or_try_fill(|| query.entry().build_abs_path())?;
 
                 // The listing ignores case, so the test is made on what it answers.
                 let is_outfile_of_build = this.outfile_of_build.is_some_and(|outfile| {
@@ -5525,10 +5336,7 @@ impl<'a> Resolver<'a> {
                                     .abs_path_or_fill(|| {
                                         let mut path = bun_paths::Path::from(query.entry().dir);
                                         path.push(file_name);
-                                        let store = &this.fs().filename_store;
-                                        Interned::from_static(
-                                            store.append_slice(&path).expect("unreachable"),
-                                        )
+                                        path
                                     })
                                     .as_bytes(),
                                 dirname_fd: ts_dirname_fd,
@@ -5558,9 +5366,7 @@ impl<'a> Resolver<'a> {
             // Start watching it automatically,
             if let Some(watcher) = this.watcher.as_ref() {
                 if let Some(dir) = dir_entry.get().dir() {
-                    bun_removable_features::removable_body_of_either!(HotReload, Bundler, {
-                        watcher.on_maybe_watch_directory(dir)
-                    });
+                    watch_directory(watcher, dir);
                 }
             }
         }
@@ -5591,17 +5397,7 @@ impl<'a> Resolver<'a> {
 
                 // now that we've found it, we allocate it.
                 return Some(LoadResult {
-                    path: query
-                        .entry()
-                        .abs_path_or_fill(|| {
-                            Interned::from_static(
-                                self.fs()
-                                    .dirname_store
-                                    .append_slice(path)
-                                    .expect("unreachable"),
-                            )
-                        })
-                        .as_bytes(),
+                    path: query.entry().abs_path_or_fill(|| path).as_bytes(),
                     dirname_fd,
                     file_fd: query.entry().fd(),
                 });
@@ -5633,6 +5429,15 @@ impl<'a> Resolver<'a> {
             };
         }
 
+        let busted = self.dir_cache.removed_value(result);
+        // The JSON parser puts nodes in the thread's store, which only the next transpile resets.
+        let parses_again = busted.is_some()
+            && [&b"package.json"[..], b"tsconfig.json", b"jsconfig.json"]
+                .into_iter()
+                .any(|name| entries!().has_comptime_query(name));
+        let arena = parses_again.then(bun_alloc::Arena::new);
+        let mut ast_memory = arena.as_ref().map(bun_ast::ASTMemoryAllocator::borrowing);
+        let _ast_scope = ast_memory.as_mut().map(bun_ast::ASTMemoryAllocator::enter);
         let mut info = DirInfo::DirInfo {
             abs_path: path,
             // .abs_real_path = path,
@@ -5718,12 +5523,7 @@ impl<'a> Resolver<'a> {
                         } else if !parent_.abs_real_path.is_empty()
                             && let Some(joined) = Fs::join_dir_entry(parent_.abs_real_path, base)
                         {
-                            // this might leak a little i'm not sure
-                            symlink = self
-                                .fs()
-                                .dirname_store
-                                .append_slice(&joined)
-                                .expect("unreachable");
+                            symlink = lookup.entry().set_symlink(&joined)?;
 
                             if let Some(logs) = self.debug_logs.as_mut() {
                                 let mut buf = Vec::new();
@@ -5735,7 +5535,6 @@ impl<'a> Resolver<'a> {
                                 );
                                 logs.add_note(buf);
                             }
-                            lookup.entry().set_symlink(Interned::from_static(symlink));
                             info.abs_real_path = symlink;
                         }
                     }
@@ -5754,6 +5553,7 @@ impl<'a> Resolver<'a> {
                 if lookup.entry().kind(self.rfs(), self.store_fd)
                     == Fs::file_system::EntryKind::File
                 {
+                    let last = busted.and_then(|busted| busted.package_json);
                     // A package in the global cache has a `package_id`, and keeps it even if its
                     // tarball shipped a `node_modules` folder.
                     info.package_json = if self.use_package_manager()
@@ -5768,6 +5568,7 @@ impl<'a> Resolver<'a> {
                                 FD::INVALID
                             },
                             package_id,
+                            last,
                         )
                     } else {
                         self.parse_package_json::<false>(
@@ -5778,6 +5579,7 @@ impl<'a> Resolver<'a> {
                                 FD::INVALID
                             },
                             None,
+                            last,
                         )
                     };
 
@@ -5840,16 +5642,42 @@ impl<'a> Resolver<'a> {
                 } else {
                     FD::ZERO
                 };
+                let is_of_dependency = info.is_node_modules() || info.is_inside_node_modules();
                 // It is for the resolvers that read it. What is wrong with it is not an error of
                 // one that reads another in its place.
-                let is_ignored = self.opts.tsconfig_override.is_some();
+                let is_ignored = is_of_dependency || self.opts.overrides_tsconfig();
                 let _ignored = is_ignored.then(|| self.log.set_for_scope(bun_ast::Log::init()));
-                loaded = self.load_tsconfig(tsconfigpath, fd).map(|tsconfig| {
-                    // A leaked Box, interned into DirInfo: it outlives the resolver.
-                    info.tsconfig_json = tsconfig.map(|it| &*Box::leak(it));
+                loaded = self.load_tsconfig(tsconfigpath, fd).map(|mut tsconfig| {
+                    if let Some(tsconfig) = tsconfig.as_deref_mut()
+                        && !info.abs_real_path.is_empty()
+                    {
+                        tsconfig.name_jsx_files_by_real_path();
+                    }
+                    let last = busted.and_then(|busted| busted.tsconfig_json);
+                    info.tsconfig_json = tsconfig.map(|it| match last {
+                        Some(last) if *last == *it => {
+                            TSConfigJSON::destroy(it);
+                            last
+                        }
+                        // A leaked Box, interned into DirInfo: it outlives the resolver.
+                        _ => &*Box::leak(it),
+                    });
                     info.enclosing_tsconfig_json = info.tsconfig_json;
                 });
             }
+        }
+
+        if let Some(tsconfig) = info.enclosing_tsconfig_json
+            && (tsconfig.has_base_url() || tsconfig.paths.count() > 0)
+            && tsconfig.is_inside_node_modules()
+        {
+            let is_source = |name: &[u8]| {
+                name.ends_with(b".jsx")
+                    || (is_typescript_path(name) && !bun_paths::stem(name).ends_with(b".d"))
+            };
+            let has_sources = tsconfig.abs_path.ends_with(b"jsconfig.json")
+                || entries!().data.iter().any(|(name, _)| is_source(name));
+            (info.flags).set_present(DirInfo::Flag::HasPackageSources, has_sources);
         }
 
         // If another thread cached the directory meanwhile, the value with a package ID wins.
@@ -5890,6 +5718,13 @@ impl<'a> Resolver<'a> {
                 None
             }
         };
+        self.follow_tsconfig_extends(parsed_tsconfig)
+    }
+
+    fn follow_tsconfig_extends(
+        &mut self,
+        parsed_tsconfig: Option<Box<TSConfigJSON>>,
+    ) -> crate::CrateResult<Option<Box<TSConfigJSON>>> {
         if let Some(mut current) = parsed_tsconfig {
             // With `current`, a chain of up to 64 configs.
             let mut parent_configs: BoundedArray<Box<TSConfigJSON>, 63> = BoundedArray::default();
@@ -5918,12 +5753,18 @@ impl<'a> Resolver<'a> {
             }
 
             let mut merged_config = current;
+            merged_config.jsx_files =
+                vec![(merged_config.abs_path.clone(), merged_config.jsx_flags)];
             // starting from the base config (end of the list)
             // successively apply the inheritable attributes to the next config
             while let Some(mut parent_config) = parent_configs.pop() {
                 let mc = &mut *merged_config;
-                mc.emit_decorator_metadata =
-                    mc.emit_decorator_metadata || parent_config.emit_decorator_metadata;
+                if let Some(v) = parent_config.emit_decorator_metadata {
+                    mc.emit_decorator_metadata = Some(v);
+                }
+                if let Some(v) = parent_config.experimental_decorators {
+                    mc.experimental_decorators = Some(v);
+                }
                 if let Some(v) = parent_config.use_define_for_class_fields {
                     mc.use_define_for_class_fields = Some(v);
                 }
@@ -5932,10 +5773,16 @@ impl<'a> Resolver<'a> {
                 }
                 mc.jsx = parent_config.merge_jsx(mc.jsx.clone());
                 mc.jsx_flags.insert_all(parent_config.jsx_flags);
+                for (_, of_file) in &mut mc.jsx_files {
+                    of_file.remove_all(parent_config.jsx_flags);
+                }
+                let path = parent_config.abs_path.clone();
+                mc.jsx_files.push((path, parent_config.jsx_flags));
 
                 if let Some(value) = parent_config.preserve_imports_not_used_as_values {
                     mc.preserve_imports_not_used_as_values = Some(value);
                 }
+                mc.abs_path = core::mem::take(&mut parent_config.abs_path);
 
                 // TypeScript replaces paths across extends (child overrides parent
                 // entirely), so when a more-specific config defines paths, replace
@@ -5967,21 +5814,29 @@ impl<'a> Resolver<'a> {
     /// `opts.tsconfig_override`, which this resolver and its workers read in place of the
     /// configuration file of every directory. It is not in `DirInfo`, which every resolver of the
     /// process shares: the runtime, and every `Bun.build`. `None`: there is none.
-    fn tsconfig_override(&mut self) -> Option<Option<Arc<TSConfigJSON>>> {
-        if !self.opts.load_tsconfig_json {
+    pub fn tsconfig_override(&mut self) -> Option<Option<Arc<TSConfigJSON>>> {
+        if !self.opts.load_tsconfig_json || !self.opts.overrides_tsconfig() {
             return None;
         }
-        let path = self.opts.tsconfig_override.as_deref()?;
         if self.opts.tsconfig_override_json.is_none() {
-            let mut path = bun_paths::Path::from(path);
-            // As for `tsc -p`, and for the type check.
-            if bun_sys::directory_exists_at(FD::cwd(), &path).unwrap_or(false) {
-                path.resolve_in_place(&[b"tsconfig.json"]);
-            }
-            let loaded = self.load_tsconfig(&path, FD::INVALID).ok().flatten();
-            self.opts.tsconfig_override_json = Some(loaded.map(Arc::from));
+            self.opts.tsconfig_override_json = Some(self.parse_tsconfig_override().map(Arc::from));
         }
         self.opts.tsconfig_override_json.clone()
+    }
+
+    fn parse_tsconfig_override(&mut self) -> Option<Box<TSConfigJSON>> {
+        if let Some(raw) = &self.opts.tsconfig_raw {
+            let path =
+                bun_paths::Path::from_parts(&[bun_core::top_level_dir(), b"<tsconfig.json>"]);
+            let parsed = self.parse_tsconfig_contents(&path, raw.to_vec());
+            return self.follow_tsconfig_extends(parsed).ok().flatten();
+        }
+        let mut path = bun_paths::Path::from(self.opts.tsconfig_override.as_deref()?);
+        // As for `tsc -p`, and for the type check.
+        if bun_sys::directory_exists_at(FD::cwd(), &path).unwrap_or(false) {
+            path.resolve_in_place(&[b"tsconfig.json"]);
+        }
+        self.load_tsconfig(&path, FD::INVALID).ok().flatten()
     }
 
     /// The `compilerOptions` that decide how the TypeScript file at `path` becomes JavaScript, if it is in a package with
@@ -6054,6 +5909,22 @@ impl<'a> Resolver<'a> {
         }
     }
 
+    /// The tsconfig.json of the project, which is the nearest to `working_directory`, and the files that it extends do
+    /// not decide the JSX options that `user` states.
+    pub fn note_stated_jsx(
+        &mut self,
+        user: &::bun_options_types::schema::api::Jsx,
+        working_directory: &DirInfo::DirInfo,
+    ) {
+        self.stated_jsx = StatedJsx {
+            fields: StatedJsx::fields_of(user),
+            project: match self.tsconfig_override() {
+                Some(_) => None,
+                None => working_directory.enclosing_tsconfig_json,
+            },
+        };
+    }
+
     /// `DirInfo::tsconfig_json`, for this resolver.
     pub fn tsconfig_json(&mut self, dir_info: &DirInfo::DirInfo) -> Option<TSConfigRef> {
         match self.tsconfig_override() {
@@ -6094,62 +5965,70 @@ impl core::ops::Deref for TSConfigRef {
     }
 }
 
-// ─── nested helper types ───────────────────────────────────────────────────
-
-#[derive(Clone, Copy, PartialEq, Eq, core::marker::ConstParamTy)]
-pub enum BrowserMapPathKind {
-    PackagePath,
-    AbsolutePath,
+/// A Node.js builtin that has no polyfill for the browser.
+fn stubbed_builtin(name: &[u8]) -> ResultUnion<'_> {
+    let mut result = Result::default();
+    result.path_pair.primary = Fs::Path::init_with_namespace(name, b"node");
+    result.path_pair.primary.is_disabled = true;
+    ResultUnion::Success(result)
 }
 
-pub(crate) struct BrowserMapPath<'b> {
-    pub(crate) remapped: &'static [u8],
-    pub(crate) cleaned: &'b [u8],
-    pub(crate) input_path: &'b [u8],
-    pub(crate) extension_order: &'b [Box<[u8]>],
-    pub(crate) map: &'static BrowserMap,
-}
-
-impl<'b> BrowserMapPath<'b> {
-    /// On a match only `self.remapped` is updated; the matched candidate may
-    /// borrow threadlocal scratch buffers and must never be stored back into
-    /// the checker.
-    pub(crate) fn check_path(&mut self, path_to_check: &[u8]) -> bool {
-        // Check for equality, then try adding implicit extensions
-        if self.check_exact(&bun_paths::to_native(path_to_check))
-            || self.check_extensions(self.cleaned)
-        {
-            return true;
-        }
-
-        // If that failed, try assuming this is a directory and looking for an "index" file
-        let index_path = bun_paths::Path::join(&[path_to_check, b"index"]);
-        self.check_exact(&index_path) || self.check_extensions(&index_path)
-    }
-
-    fn check_exact(&mut self, path: &[u8]) -> bool {
-        let remapped = self.map.get(path);
-        remapped.inspect(|&it| self.remapped = it).is_some()
-    }
-
-    fn check_extensions(&mut self, path: &[u8]) -> bool {
-        self.extension_order.iter().any(|ext| {
-            with_suffix_in(bufs!(extension_path), path, ext).is_some_and(|it| self.check_exact(it))
+/// `real_path` by way of a link at or above `dir`.
+pub(crate) fn path_through_link(dir: DirInfoRef, real_path: &[u8]) -> Option<bun_paths::Path> {
+    core::iter::successors(Some(dir), |dir| dir.parent)
+        .take_while(|dir| !dir.abs_real_path.is_empty())
+        .find_map(|dir| {
+            let rest = bun_paths::strip_prefix(real_path, dir.abs_real_path)?;
+            Some(bun_paths::Path::resolve(&[dir.abs_path, rest]))
         })
-    }
 }
 
+/// Looks up the file `path` of `dir` in the "sideEffects" of the nearest package.json.
+/// Unlike in esbuild, `found_by`, which led to the file at `found_at`, can keep it too, and one
+/// without a name only drops it if that agrees.
 fn primary_side_effects(
-    side_effects: &crate::package_json::SideEffects,
+    dir: DirInfoRef,
     path: &[u8],
+    found_by: Option<&PackageJSON>,
+    found_at: &[u8],
 ) -> SideEffects {
-    if side_effects.has_side_effects(path) {
-        SideEffects::HasSideEffects
-    } else if matches!(side_effects, crate::package_json::SideEffects::False) {
-        SideEffects::NoSideEffectsPackageJson
-    } else {
-        SideEffects::NoSideEffectsPackageJsonArray
+    use crate::package_json::SideEffects::{False, Listed};
+    const KEPT: SideEffects = SideEffects::HasSideEffects;
+
+    let said = found_by.and_then(|pkg| pkg.side_effects_of(found_at));
+    if said == Some(KEPT) {
+        return KEPT;
     }
+    // What is in "node_modules/pkg/dist/node_modules" without a package.json takes the `false` of "pkg".
+    let is_vendored = |dir: DirInfoRef| {
+        dir.is_inside_node_modules()
+            && dir.parent.is_some_and(|it| it.package_json.is_none())
+            && dir
+                .enclosing_package_json
+                .is_some_and(|it| matches!(it.side_effects, False))
+    };
+    core::iter::successors(Some(dir), |dir| dir.parent)
+        .skip_while(|dir| {
+            dir.package_json.is_none() && (!dir.is_node_modules() || is_vendored(dir))
+        })
+        .take_while(|dir| !dir.is_node_modules())
+        .find_map(|dir| {
+            let pkg = dir.package_json?;
+            // A copy in "dist" may have a list that names nothing from there.
+            match (&pkg.side_effects, dir.enclosing_package_json) {
+                (Listed { .. }, Some(named))
+                    if pkg.name.is_empty()
+                        && matches!(named.side_effects, Listed { .. })
+                        && named.side_effects_of(path) == Some(KEPT) =>
+                {
+                    Some(KEPT)
+                }
+                _ if found_by.is_some_and(|it| core::ptr::eq(it, pkg)) && path == found_at => said,
+                _ => (pkg.side_effects_of(path))
+                    .filter(|it| said.is_some() || !pkg.name.is_empty() || *it == KEPT),
+            }
+        })
+        .unwrap_or(KEPT)
 }
 
 #[inline]
@@ -6197,7 +6076,7 @@ fn installed_package_folder(path: &[u8]) -> Option<&[u8]> {
 /// is esbuild's `rewrittenFileExtensions` table plus Bun's `.js` → `.mts`
 /// (oven-sh/bun#12580). `inside_node_modules` gates only `.mjs` and `.cjs`:
 /// `DISABLE_AUTO_JS_TO_TS_IN_NODE_MODULES` never applied to `.js`/`.jsx`.
-pub(crate) fn rewritten_file_extensions(
+pub fn rewritten_file_extensions(
     ext: &[u8],
     inside_node_modules: impl Fn() -> bool,
 ) -> &'static [&'static [u8]] {
@@ -6213,4 +6092,12 @@ pub(crate) fn rewritten_file_extensions(
         b".cjs" => &[b".cts"],
         _ => &[],
     }
+}
+
+// Only the code of these features sets `Resolver::watcher`.
+#[inline(never)]
+fn watch_directory(watcher: &bun_watcher::Watcher, directory: &'static [u8]) {
+    bun_removable_features::removable_definition!(HotReload, watch_directory);
+    bun_removable_features::removable_definition!(Bundler, watch_directory);
+    watcher.on_maybe_watch_directory(directory);
 }

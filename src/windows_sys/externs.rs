@@ -471,6 +471,9 @@ pub struct FILE_FS_ATTRIBUTE_INFORMATION {
 /// In `FILE_FS_ATTRIBUTE_INFORMATION::FileSystemAttributes` (`winnt.h`).
 pub const FILE_SUPPORTS_REPARSE_POINTS: ULONG = 0x0000_0080;
 
+/// In `FILE_FS_DEVICE_INFORMATION::Characteristics` (`wdm.h`).
+pub const FILE_REMOTE_DEVICE: ULONG = 0x10;
+
 // Layout asserts against the C headers (checked via clang on Windows). Gated on
 // `windows` because this crate is also compiled on LP64 targets where
 // `c_ulong` is 64-bit, which perturbs these offsets.
@@ -488,7 +491,7 @@ const _: () = {
     assert!(core::mem::size_of::<FILE_FS_SIZE_INFORMATION>() == 24);
     assert!(core::mem::size_of::<FILE_FS_DEVICE_INFORMATION>() == 8);
     assert!(core::mem::size_of::<FILE_FS_VOLUME_INFORMATION>() == 24);
-    assert!(core::mem::offset_of!(FILE_FS_ATTRIBUTE_INFORMATION, FileSystemName) == 12);
+    assert!(core::mem::size_of::<FILE_FS_ATTRIBUTE_INFORMATION>() == 44);
     assert!(core::mem::offset_of!(FILE_FS_VOLUME_INFORMATION, VolumeSerialNumber) == 8);
 };
 
@@ -756,6 +759,11 @@ pub mod ntdll {
             ShareAccess: ULONG,
             OpenOptions: ULONG,
         ) -> NTSTATUS;
+        pub fn NtOpenEvent(
+            EventHandle: *mut HANDLE,
+            DesiredAccess: ACCESS_MASK,
+            ObjectAttributes: *const OBJECT_ATTRIBUTES,
+        ) -> NTSTATUS;
         pub fn NtCreateNamedPipeFile(
             FileHandle: *mut HANDLE,
             DesiredAccess: ACCESS_MASK,
@@ -906,6 +914,7 @@ pub mod kernel32 {
         pub Type: u32,
     }
     pub const MEM_COMMIT: u32 = 0x1000;
+    pub const MEM_RESERVE: u32 = 0x2000;
 
     pub const PAGE_NOACCESS: u32 = 0x01;
     pub const PAGE_READONLY: u32 = 0x02;
@@ -926,6 +935,23 @@ pub mod kernel32 {
         pub safe fn GetLastError() -> DWORD;
         /// No preconditions; writes the thread-local Win32 error slot.
         pub safe fn SetLastError(dwErrCode: DWORD);
+        pub fn VirtualAlloc(
+            lpAddress: LPVOID,
+            dwSize: usize,
+            flAllocationType: DWORD,
+            flProtect: DWORD,
+        ) -> LPVOID;
+        pub fn VirtualProtect(
+            lpAddress: LPVOID,
+            dwSize: usize,
+            flNewProtect: DWORD,
+            lpflOldProtect: &mut DWORD,
+        ) -> BOOL;
+        pub fn RtlAddFunctionTable(
+            FunctionTable: *mut RUNTIME_FUNCTION,
+            EntryCount: DWORD,
+            BaseAddress: u64,
+        ) -> BOOLEAN;
         pub fn VirtualQuery(
             lpAddress: LPCVOID,
             lpBuffer: *mut MEMORY_BASIC_INFORMATION,

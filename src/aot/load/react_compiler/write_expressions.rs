@@ -3,9 +3,7 @@ use super::writer::{NodeShape, TreeWriter, UnsupportedNode, Written};
 use bun_ast::op::{Level, TABLE};
 use bun_ast::{E, Expr, ExprData, ExprTag, G, Loc, LocRef, OpCode, OptionalChain, Ref, flags};
 use bun_core::identifier::is_identifier;
-use bun_core::strings::{
-    contains_char, index_of_char_usize, is_valid_utf8, wtf8_to_utf16, wtf16_to_wtf8,
-};
+use bun_core::strings::{contains_char, index_of_char_usize};
 use bun_react_compiler::SymbolOrigin;
 use bun_sema::atom::{Atom, known, number_to_string};
 use bun_sema::hir::{
@@ -57,7 +55,7 @@ impl TreeWriter<'_, '_> {
             ExprData::EBigInt(big_int) => {
                 ExprKind::BigInt(self.atoms.intern(big_int.value.slice()))
             }
-            ExprData::EString(text) => ExprKind::String(self.atoms.intern(&string_text(text))),
+            ExprData::EString(text) => ExprKind::String(self.atoms.intern(&text.wtf8())),
             ExprData::ERegExp(regexp) => {
                 let pattern = self.atoms.intern(regexp.pattern());
                 let flags = self.atoms.intern(regexp.flags());
@@ -86,7 +84,7 @@ impl TreeWriter<'_, '_> {
                 return Ok(self.write_member_of_global(known::globalThis, b"Object", range));
             }
             ExprData::ECall(call) => {
-                let base = self.write_chain_base(&call.target, call.optional_chain)?;
+                let base = self.write_callee(&call.target, call.kind, call.optional_chain)?;
                 let close = (call.close_paren_loc, call.can_be_unwrapped_if_unused);
                 let shape = match call.was_jsx_element {
                     true => NodeShape::Other,
@@ -351,7 +349,7 @@ impl TreeWriter<'_, '_> {
 
     fn write_template(&mut self, template: &E::Template, loc: Loc) -> Written<ExprId> {
         let tag = match &template.tag {
-            Some(tag) => Some(self.write_chain_base(&tag.expr, None)?.0),
+            Some(tag) => Some(self.write_callee(&tag.expr, tag.kind, None)?.0),
             None => None,
         };
         let is_raw = matches!(&template.tag, Some(tag) if self.is_call_of_raw_template(&tag.expr));
@@ -409,9 +407,7 @@ impl TreeWriter<'_, '_> {
         is_tagged: bool,
     ) -> Written<Atom> {
         match contents {
-            E::TemplateContents::Cooked(text) if !is_tagged => {
-                Ok(self.atoms.intern(&string_text(text)))
-            }
+            E::TemplateContents::Cooked(text) if !is_tagged => Ok(self.atoms.intern(&text.wtf8())),
             E::TemplateContents::Raw(raw) if !contains_char(raw.slice(), b'\\') => {
                 Ok(self.atoms.intern(&normalize_line_terminators(raw.slice())))
             }
@@ -492,10 +488,7 @@ impl TreeWriter<'_, '_> {
                 true => NameKind::ComputedString,
                 false => NameKind::StringLiteral,
             };
-            return Ok((
-                PropKey::Name(self.atoms.intern(&string_text(text))),
-                name_kind,
-            ));
+            return Ok((PropKey::Name(self.atoms.intern(&text.wtf8())), name_kind));
         }
         if let ExprData::ENumber(number) = &key.data
             && !is_negative(number.value())
@@ -569,6 +562,24 @@ impl TreeWriter<'_, '_> {
             }
         };
         Ok((written, chain))
+    }
+
+    fn write_callee(
+        &mut self,
+        callee: &Expr,
+        kind: E::CallKind,
+        link: Option<OptionalChain>,
+    ) -> Written<(ExprId, Chain)> {
+        let (right, chain) = self.write_chain_base(callee, link)?;
+        if !kind.drops_this_of(callee) {
+            return Ok((right, chain));
+        }
+        let range = (self.file[right].pos, self.file[right].end);
+        let left = self.write_number_literal(0.0, (range.0, range.0));
+        let op = BinOp::Comma;
+        let value = self.add_expression_at(ExprKind::Binary { op, left, right }, range);
+        self.parenthesize(value);
+        Ok((value, chain))
     }
 
     fn write_dot(&mut self, dot: &E::Dot, loc: Loc) -> Written<ExprId> {
@@ -872,30 +883,6 @@ fn operator_of(code: OpCode) -> Operator {
         OpCode::BinLogicalOrAssign => Operator::Assignment(Some(BinOp::Or)),
         OpCode::BinLogicalAndAssign => Operator::Assignment(Some(BinOp::And)),
     }
-}
-
-fn string_text(text: &E::EString) -> Cow<'_, [u8]> {
-    if text.is_utf16() {
-        return Cow::Owned(wtf16_to_wtf8(text.slice16()));
-    }
-    let bytes = match text.next {
-        None => Cow::Borrowed(text.slice8()),
-        Some(_) => Cow::Owned(join_rope(text)),
-    };
-    if is_valid_utf8(&bytes) {
-        return bytes;
-    }
-    Cow::Owned(wtf16_to_wtf8(&wtf8_to_utf16(&bytes)))
-}
-
-fn join_rope(text: &E::EString) -> Vec<u8> {
-    let mut joined = Vec::with_capacity(text.len());
-    let mut part = Some(text);
-    while let Some(current) = part {
-        joined.extend_from_slice(current.slice8());
-        part = current.next.as_deref();
-    }
-    joined
 }
 
 fn normalize_line_terminators(raw: &[u8]) -> Cow<'_, [u8]> {

@@ -347,6 +347,11 @@ it.each(["add", "install"] as const)(
   },
 );
 
+it("bun add --analyze goes on after a CSS rule that has no effect", async () => {
+  await writeFile(join(package_dir, "a.css"), `.a { &-b { top: 0 } }`);
+  expect(await analyze("add", `import "bar"; import "./a.css";`)).toEqual({ added: ["bar"], errors: [], exitCode: 0 });
+});
+
 it("bun add --analyze leaves out builtins, paths and aliases, with or without a subpath", async () => {
   expect(
     await analyze(

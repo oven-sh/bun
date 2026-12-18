@@ -248,6 +248,10 @@ allows src/sema/import_sites/call_sites.rs a query behind a specifier
     if strings::contains_char(inputs.atoms.bytes(name), b'?'));
 allows src/bundler/aot/defines.rs a dotted path of --define
     matches!(path.root, DefineRoot::Global(name) if contains_char(atoms.bytes(name), b'.'))
+allows src/aot/load/defined_paths.rs a key of --define that is a keyword
+    && name != known::this
+allows src/sema/fold/define_trie.rs a member behind a path of --drop
+    let is_dropped = (state.is_dropped && name != known::bind) || ends_dropped_path;
 allows src/sema/import_sites/call_sites.rs a constructor that cannot be followed
     return by_binding.unwrap_or(name == known::Worker);
 allows src/aot/test_runs/files_of_run.rs a name that may be a loader
@@ -287,6 +291,20 @@ finds src/aot/load/hoisted_mocks.rs matches!
     return matches!(name, known::require);
 allows src/aot/modules/referents.rs the exports of the module's own parameter
     return key == MemberKey::Name(known::exports) && bound.binding(object) == Binding::CommonJs(CommonJsVariable::Module);
+allows src/aot/modules/commonjs_exports.rs the exports of the object of another module
+    key == MemberKey::Name(known::exports) && !is_own_module(object)
+finds src/aot/modules/commonjs_exports.rs ==
+    return name == known::eval;
+allows src/sema/import_sites/named_paths.rs an export of node:child_process
+    const FUNCTIONS: [&[u8]; 2] = [b"execFile", b"spawn"];
+    return find_members_below_module(module).is_some_and(|names| names.iter().any(|it| FUNCTIONS.contains(&atoms.bytes(*it))));
+finds src/sema/import_sites/named_paths.rs ==
+    return name == known::bind;
+allows src/aot/modules/wrapped.rs the call of a function literal
+    let callee = match hir.member_key(user) {
+        Some((object, MemberKey::Name(known::call))) if object == written => user,
+        _ => written,
+    };
 allows src/aot/modules/wrapped/bootstrap.rs the exports of the record that webpack's runtime makes
     return name == known::exports && self.names(object, symbol);
 allows src/aot/modules/wrapped/browserify.rs the call of a body in the object of browserify's runtime

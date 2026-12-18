@@ -344,6 +344,8 @@ fn annex_b_blocked() {
     for text in [
         "import f = require('x'); { function f() {} } f;",
         "namespace N { export const b = 1; } import f = N.b; { function f() {} } f;",
+        "import g = require('x'); { function f() {} } g;",
+        "{ function f() {} } export = 1;",
     ] {
         analyzed("a.cts", text, |s| {
             assert_eq!(s.bound.runtime.annex_b_functions(), [], "{text}");
@@ -414,32 +416,65 @@ fn annex_b_blocked() {
 }
 
 #[test]
-fn annex_b_leaves_the_arguments_object() {
+fn annex_b_replaces_the_arguments_object() {
     for text in [
         "function g() { { function arguments() {} } return arguments; }",
         "function g(x) { { function arguments() {} } return arguments; }",
         "function g(...x) { { function arguments() {} } return arguments; }",
         "function g() { var arguments; { function arguments() {} } return arguments; }",
         "function g() { if (g) function arguments() {} return arguments; }",
+        "function g() { if (g) function arguments() {} var arguments; return arguments; }",
         "const o = { g() { { function arguments() {} } return arguments; } };",
     ] {
-        analyzed("a.cjs", text, |s| {
+        analyzed_hoist(text, |s, hoist| {
             let owner = CodeUnit::Function(s.function("g"));
-            assert_eq!(s.bound.runtime.annex_b_functions(), [], "{text}");
+            assert_eq!(hoist.function, s.function("arguments"), "{text}");
+            assert_eq!(hoist.arguments_of, Some(owner), "{text}");
             assert_eq!(s.binding("arguments", 0), Arguments(owner), "{text}");
         });
     }
-    analyzed("a.cjs", "{ function arguments() {} } arguments;", |s| {
-        assert_eq!(s.bound.runtime.annex_b_functions(), []);
+    analyzed_hoist("{ function arguments() {} } arguments;", |s, hoist| {
+        assert_eq!(hoist.arguments_of, Some(CodeUnit::File));
         assert_eq!(s.binding("arguments", 0), Arguments(CodeUnit::File));
     });
     for text in [
         "const g = () => { { function arguments() {} } return arguments; };",
         "function g() { function arguments() {} { function arguments() {} } return arguments; }",
+        "function g(x = 1) { { function arguments() {} } var arguments; return arguments; }",
+        "function g(x = 1) { if (x) function arguments() {} var arguments; return arguments; }",
     ] {
         analyzed_hoist(text, |s, hoist| {
             let hoisted = Symbol(hoist.var_symbol);
+            assert_eq!(hoist.arguments_of, None, "{text}");
             assert_eq!(s.binding("arguments", 0), hoisted, "{text}");
+        });
+    }
+}
+
+#[test]
+fn annex_b_leaves_the_arguments_object_that_parameters_see() {
+    for text in [
+        "function g(x = () => arguments) { { function arguments() {} } return arguments; }",
+        "function* g(x = () => arguments) { if (x) function arguments() {} yield arguments; }",
+        "function g(x = () => arguments) { switch (x) { case 1: function arguments() {} } arguments; }",
+        "const o = { g(x = () => arguments) { { function arguments() {} } return arguments; } };",
+    ] {
+        analyzed_hoist(text, |s, hoist| {
+            let function = s.function("g");
+            let copy = ParameterVarCopy {
+                function,
+                parameter: SymbolId::NONE,
+                variable: hoist.var_symbol,
+            };
+            assert_eq!(hoist.arguments_of, None, "{text}");
+            assert_eq!(s.bound.runtime.parameter_var_copies(), [copy], "{text}");
+            let seen_by_parameters = Arguments(CodeUnit::Function(function));
+            assert_eq!(s.binding("arguments", 0), seen_by_parameters, "{text}");
+            assert_eq!(
+                s.binding("arguments", 1),
+                Symbol(hoist.var_symbol),
+                "{text}"
+            );
         });
     }
 }
@@ -885,6 +920,16 @@ fn direct_and_indirect_eval() {
         analyzed(path, text, |s| {
             assert_eq!(s.bound.runtime.eval_scopes().len(), 1, "{path}: {text}");
             assert!(s.bound.eval_scope(calls(s)[0]).is_some(), "{path}: {text}");
+        });
+    }
+    for &text in UNREACHABLE_EVALS {
+        analyzed("a.cjs", text, |s| {
+            assert_eq!(s.bound.runtime.eval_scopes(), [], "{text}");
+        });
+    }
+    for &text in REACHABLE_EVALS {
+        analyzed("a.cjs", text, |s| {
+            assert_eq!(s.bound.runtime.eval_scopes().len(), 1, "{text}");
         });
     }
     for &text in INDIRECT_EVALS {

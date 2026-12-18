@@ -1,6 +1,16 @@
 import { describe, expect, test } from "bun:test";
-import { bunExe, isDebug, isWindows, tempDir } from "harness";
-import { cpSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
+import {
+  cpSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import { longLimit, spawn } from "../children";
 import { env, linesOf, tsc } from "./differential";
@@ -519,6 +529,36 @@ describe.concurrent("the saved state", () => {
     expect((await it.check("-b")).codes).toEqual(["TS2322"]);
   });
 
+  describe.each<object>([
+    { tsBuildInfoFile: "info\0" },
+    { tsBuildInfoFile: "cache/deep\0/info" },
+    { outDir: "out\0" },
+    ...(isWindows ? [{ tsBuildInfoFile: "info:stream" }] : []),
+  ])("nothing is written for the invalid path of %j", options => {
+    const entries = [...Object.keys(files), "tsconfig.json"].sort();
+
+    test("TS5033 with incremental", async () => {
+      using it = project({ ...files, "tsconfig.json": config(options) });
+      const { codes, output } = await it.check();
+      expect(readdirSync(it.cwd).sort()).toEqual(entries);
+      expect(codes).toEqual(["TS5033", "TS2322"]);
+      expect(output.stdout).toContain(".bun-check.tsbuildinfo': EINVAL");
+    });
+
+    test("no error with -b alone", async () => {
+      using it = project({ ...files, "tsconfig.json": config({ ...options, ...off }) });
+      const { codes } = await it.check("-b");
+      expect(readdirSync(it.cwd).sort()).toEqual(entries);
+      expect(codes).toEqual(["TS2322"]);
+    });
+  });
+
+  test.skipIf(isWindows)("its name can have a colon, except on Windows", async () => {
+    using it = project({ ...files, "tsconfig.json": config({ tsBuildInfoFile: "info:app" }) });
+    expect((await it.check()).codes).toEqual(["TS2322"]);
+    expect(it.written()).toEqual(["info:app.bun-check.tsbuildinfo"]);
+  });
+
   test("-b and a plain check don't share one", async () => {
     using it = project({
       "tsconfig.json": `{ "files": [], "references": [{ "path": "lib" }] }`,
@@ -728,4 +768,25 @@ test.concurrent("a project is checked again only if the declarations of its refe
   expect(await it.check("-b")).toMatchObject({ output, checked: 1 });
   it.edit({ "lib/a.ts": ["2", `""`] });
   expect((await it.check("-b")).output).toEqual({ ...output, stdout: output.stdout.replace("number", "string") });
+});
+
+test.concurrent("a file with several references and many imports stays unchanged from run to run", async () => {
+  const index = "node_modules/dep/index.d.ts";
+  const files: Files = { "tsconfig.json": config({ skipLibCheck: true }), [index]: "" };
+  for (const name of "abcd") {
+    files[`node_modules/dep/${name}.d.ts`] = `export {};`;
+    files[index] += `/// <reference path="${name}.d.ts" />\n`;
+  }
+  for (let i = 1; i <= 100; i++) {
+    files[`node_modules/dep/m${i}.d.ts`] = `export const v${i}: number;`;
+    files[index] += `export { v${i} } from "./m${i}";\n`;
+    files[`user${i}.ts`] = `import { v${i} } from "dep";\nexport const own${i} = v${i};\n`;
+  }
+  using it = project(files);
+  expect((await it.check()).codes).toEqual([]);
+  // The order of the map of imports differs from run to run.
+  for (let i = 1; i <= (isDebug || isASAN ? 3 : 20); i++) {
+    it.edit({ [`user${i}.ts`]: files[`user${i}.ts`] + "// comment" });
+    expect((await it.check()).checked).toBe(1);
+  }
 });

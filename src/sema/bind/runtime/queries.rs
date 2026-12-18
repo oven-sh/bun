@@ -358,6 +358,11 @@ impl RuntimeBindings<'_> {
         self.depends_on_sloppy_mode
     }
 
+    /// The goal of a file that was just bound.
+    pub fn reset_module_goal(&mut self) {
+        self.goal = ModuleGoal::default();
+    }
+
     pub fn set_module_goal(&mut self, format: ModuleFormat, has_sloppy_functions: bool) {
         self.goal = match format {
             ModuleFormat::CommonJs => ModuleGoal::Script,
@@ -493,10 +498,10 @@ impl Bound<'_> {
 
     /// Whether an export specifier or an import-equals declaration names `symbol`.
     pub fn is_named_by_export(&self, symbol: SymbolId) -> bool {
-        let binding = Binding::Symbol(symbol);
-        let references = &self.runtime.references;
-        (references.exported_bindings.iter()).any(|entry| entry.1 == binding)
-            || (references.entity_root_bindings.iter()).any(|entry| entry.1 == binding)
+        has_bit(
+            &self.runtime.references.symbols_named_by_exports,
+            symbol.idx(),
+        )
     }
 
     pub fn exports_value(&self, statement: StmtId) -> bool {
@@ -525,9 +530,15 @@ impl Bound<'_> {
         (is_shown && self.has_runtime_value(local)).then_some(local)
     }
 
+    fn is_initialized_first(&self, symbol: SymbolId) -> bool {
+        let first = &self.runtime.stability.initialized_first;
+        first.binary_search(&symbol).is_ok()
+    }
+
     pub fn initial_state(&self, symbol: SymbolId) -> InitialState {
         match self.binding_kind(symbol) {
             BindingKind::Var => InitialState::Undefined,
+            BindingKind::Const if self.is_initialized_first(symbol) => InitialState::Undefined,
             BindingKind::TypeScriptContainer => {
                 let scope = self.scopes.get(self.symbol_scope(symbol).idx());
                 match scope.is_none_or(|scope| matches!(scope.kind, ScopeKind::File)) {
@@ -671,6 +682,13 @@ impl Bound<'_> {
         *self.runtime.redeclared_own_require.get_or_init(find)
     }
 
+    pub fn redeclared_own_module(
+        &self,
+        find: impl FnOnce() -> Option<SymbolId>,
+    ) -> Option<SymbolId> {
+        *self.runtime.redeclared_own_module.get_or_init(find)
+    }
+
     pub fn stores(&self) -> &[SymbolStore] {
         &self.runtime.references.stores[..]
     }
@@ -702,8 +720,11 @@ impl Bound<'_> {
     pub fn stores_to(&self, symbol: SymbolId) -> &[SymbolStore] {
         let stores = &self.runtime.references.stores[..];
         let start = stores.partition_point(|store| store.symbol < symbol);
-        let len = stores[start..].partition_point(|store| store.symbol == symbol);
-        &stores[start..start + len]
+        let from = &stores[start..];
+        if from.first().is_none_or(|store| store.symbol != symbol) {
+            return &[];
+        }
+        &from[..from.partition_point(|store| store.symbol == symbol)]
     }
 
     #[inline]

@@ -8,6 +8,7 @@
  *      can be disabled if necessary. Consult cppbind.ts for details.
  */
 #include "root.h"
+#include "RemovableFeatures.h"
 
 #include "CodeGenerationFromStrings.h"
 #include <JavaScriptCore/OwedOutOfMemoryError.h>
@@ -110,6 +111,7 @@
 #include "JavaScriptCore/TypedArrayController.h"
 #include "JavaScriptCore/VM.h"
 #include "JavaScriptCore/WasmFaultSignalHandler.h"
+#include "ZeroStack.h"
 #include "ZigGlobalObject.h"
 #include "helpers.h"
 #include "JavaScriptCore/JSObjectInlines.h"
@@ -3733,43 +3735,28 @@ bool JSC__JSValue__asArrayBuffer(
 // independent copy, and leave `ab` attached; the bytes being read never move.
 //
 // A view with no ArrayBuffer yet (`Buffer.allocUnsafeSlow`, `new Uint8Array(n)`
-// past fastSizeLimit: OversizeTypedArray) is held, not adopted: materializing
-// an ArrayBuffer just to pin it registers the bytes with the heap a second
-// time and, because ArrayBuffers are only reclaimed by full collections,
-// turns every threadpool fs/zlib/crypto op over a fresh Buffer into full-GC
-// pressure. Such a view cannot be detached without JS first touching
-// `.buffer`. Known gap: if JS does that mid-op, the new ArrayBuffer is
-// unpinned, so `transfer(0)` frees the storage at once and a same-length
-// `transfer()` frees it when the new owner is collected.
-// The caller keeps the returned kind and only calls unpin for `Pinned`; a
-// held view is kept alive by the caller's own root, and nothing here needs
-// undoing for it.
-enum class PinKind : uint8_t { None = 0,
-    Pinned = 1,
-    Held = 2 };
-static PinKind pinStorage(JSC::JSValue value)
+// past fastSizeLimit: OversizeTypedArray) gets none just to be pinned: that would
+// register the bytes with the heap a second time and, because ArrayBuffers are
+// only reclaimed by full collections, turn every threadpool fs/zlib/crypto op
+// over a fresh Buffer into full-GC pressure. JSArrayBufferView counts the pins
+// until something asks for the ArrayBuffer, which is then made with them.
+static bool pinStorage(JSC::JSValue value)
 {
-    JSC::ArrayBuffer* buf = nullptr;
-    if (auto* jb = dynamicDowncast<JSC::JSArrayBuffer>(value))
-        buf = jb->impl();
-    else if (auto* view = dynamicDowncast<JSC::JSArrayBufferView>(value)) {
-        if (view->isDetached())
-            return PinKind::None;
-        if (!view->hasArrayBuffer() && view->mode() == JSC::OversizeTypedArray)
-            return PinKind::Held;
-        buf = view->possiblySharedBuffer();
-    }
+    if (auto* view = dynamicDowncast<JSC::JSArrayBufferView>(value))
+        return view->pinStorage();
+    auto* jb = dynamicDowncast<JSC::JSArrayBuffer>(value);
+    auto* buf = jb ? jb->impl() : nullptr;
     if (!buf || buf->isDetached())
-        return PinKind::None;
+        return false;
     if (!buf->isShared())
         buf->pin();
-    return PinKind::Pinned;
+    return true;
 }
-CPP_DECL uint8_t JSC__JSValue__pinArrayBuffer(JSC::EncodedJSValue v)
+CPP_DECL bool JSC__JSValue__pinArrayBuffer(JSC::EncodedJSValue v)
 {
-    return static_cast<uint8_t>(pinStorage(JSC::JSValue::decode(v)));
+    return pinStorage(JSC::JSValue::decode(v));
 }
-// Only call this for a value that `pinStorage` returned `Pinned` for. That buffer still exists because pinned buffers can't be detached.
+// Only call this for a value that `pinStorage` returned true for.
 CPP_DECL void JSC__JSValue__unpinArrayBuffer(JSC::EncodedJSValue v)
 {
     // Reached from finalizers during GC sweep, where classInfo() (and so any
@@ -3779,18 +3766,12 @@ CPP_DECL void JSC__JSValue__unpinArrayBuffer(JSC::EncodedJSValue v)
         return;
     JSC::JSCell* cell = value.asCell();
     JSC::JSType type = cell->type();
-    JSC::ArrayBuffer* buf = nullptr;
-    if (type == JSC::ArrayBufferType)
-        buf = static_cast<JSC::JSArrayBuffer*>(cell)->impl();
-    else if (type == JSC::DataViewType)
-        buf = static_cast<JSC::JSDataView*>(cell)->possiblySharedBuffer();
-    else if (JSC::isTypedArrayType(type)) {
-        auto* view = static_cast<JSC::JSArrayBufferView*>(cell);
-        if (JSC::isWastefulTypedArray(view->mode()))
-            buf = view->butterfly()->indexingHeader()->arrayBuffer();
-    }
-    if (buf && !buf->isShared())
-        buf->unpin();
+    if (type == JSC::ArrayBufferType) {
+        auto* buf = static_cast<JSC::JSArrayBuffer*>(cell)->impl();
+        if (buf && !buf->isShared())
+            buf->unpin();
+    } else if (type == JSC::DataViewType || JSC::isTypedArrayType(type))
+        static_cast<JSC::JSArrayBufferView*>(cell)->unpinStorage();
 }
 
 // Returns the ArrayBuffer that `value` already has, or null. Never materializes one.
@@ -3880,16 +3861,12 @@ CPP_DECL void JSC__JSValue__arrayBufferExtent(JSC::EncodedJSValue v, uint8_t** o
 // `FastTypedArray` case from `pinArrayBuffer`, because that's the one mode
 // where `possiblySharedBuffer()` actually COPIES data
 // (`ArrayBuffer::tryCreate(span())`) — and it's ≤ fastSizeLimit elements, so
-// the caller dupes instead. Every other mode goes through `pinStorage` (pin an
-// existing ArrayBuffer, hold an OversizeTypedArray without adopting it).
+// the caller dupes instead. So it does for a `WebAssembly.Memory` and for a
+// resizable buffer. Anything else goes through `pinStorage`.
 //
 //   0  Detached/null — nothing to read.
-//   1  `FastTypedArray` — ≤ fastSizeLimit elements, GC-movable. Caller
-//      should dupe `out_ptr[0..out_len]`; no unpin.
-//   2  Pinned an existing ArrayBuffer; caller MUST `unpinArrayBuffer(v)`
-//      when done.
-//   3  Held: a bufferless OversizeTypedArray; nothing to unpin, caller roots
-//      the value for the duration as it already does for 2.
+//   1  Caller must dupe `out_ptr[0..out_len]`; no unpin.
+//   2  Pinned; caller MUST `unpinArrayBuffer(v)` when done.
 //
 // `out_ptr`/`out_len` describe the VIEW's byte range (offset+length).
 CPP_DECL int32_t JSC__JSValue__borrowBytesForOffThread(JSC::EncodedJSValue v, const uint8_t** out_ptr, size_t* out_len)
@@ -3897,24 +3874,24 @@ CPP_DECL int32_t JSC__JSValue__borrowBytesForOffThread(JSC::EncodedJSValue v, co
     auto value = JSC::JSValue::decode(v);
     if (auto* view = dynamicDowncast<JSC::JSArrayBufferView>(value)) {
         if (view->isDetached()) return 0;
-        if (view->mode() == JSC::FastTypedArray) {
+        if (view->mode() == JSC::FastTypedArray || JSC__JSValue__canBeFreedWhilePinned(v)) {
             *out_ptr = static_cast<const uint8_t*>(view->vector());
             *out_len = view->byteLength();
             return 1;
         }
-        auto kind = pinStorage(view);
-        if (kind == PinKind::None) return 0;
+        if (!pinStorage(view)) return 0;
         *out_ptr = static_cast<const uint8_t*>(view->vector());
         *out_len = view->byteLength();
-        return kind == PinKind::Held ? 3 : 2;
+        return 2;
     }
     if (auto* jb = dynamicDowncast<JSC::JSArrayBuffer>(value)) {
         auto* buf = jb->impl();
         if (!buf || buf->isDetached()) return 0;
-        if (!buf->isShared())
-            buf->pin();
         *out_ptr = static_cast<const uint8_t*>(buf->data());
         *out_len = buf->byteLength();
+        if (JSC__JSValue__canBeFreedWhilePinned(v)) return 1;
+        if (!buf->isShared())
+            buf->pin();
         return 2;
     }
     return 0;
@@ -4026,6 +4003,7 @@ JSC__JSModuleLoader__loadAndEvaluateModule(JSC::JSGlobalObject* globalObject,
 
     auto* promise = JSC::loadAndEvaluateModule(globalObject, name, nullptr, nullptr);
     EXCEPTION_ASSERT(!!promise == !scope.exception());
+    defaultGlobalObject(globalObject)->dropAsyncContextAtEventLoop();
     return promise;
 }
 #pragma mark - JSC::JSPromise
@@ -4259,7 +4237,7 @@ JSC::EncodedJSValue JSC__JSGlobalObject__generateHeapSnapshot(JSC::JSGlobalObjec
         JSC::throwOutOfMemoryError(globalObject, scope);
         return {};
     }
-    JSC::JSValue result = JSONParseWithException(globalObject, jsonString);
+    JSC::JSValue result = JSC::callRemovable<JSC::RemovableFeature::JSONParse, JSC::RemovedFeatureStub::Throw, JSC::JSONParseWithException>(globalObject, jsonString);
     RETURN_IF_EXCEPTION(scope, {});
     return JSC::JSValue::encode(result);
 }
@@ -5028,16 +5006,6 @@ JSC::EncodedJSValue JSC__JSValue__toError_(JSC::EncodedJSValue JSValue0)
 }
 
 #pragma mark - JSC::VM
-
-// sanitizeStack only clears below the frames that call it, and those have slots that they never write,
-// like the argument home space on Windows x64. A cell's address left there keeps the cell alive.
-extern "C" NEVER_INLINE SUPPRESS_ASAN void Bun__zeroStackBelow()
-{
-    // The frames down to the collector take 2.3 KB in a debug build.
-    volatile uintptr_t words[3584 / sizeof(uintptr_t)];
-    for (auto& word : words)
-        word = 0;
-}
 
 // Its frame has to lie on what VM::run_gc() zeroed.
 NEVER_INLINE size_t JSC__VM__runGC(JSC::VM* vm, bool sync)

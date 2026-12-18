@@ -74,6 +74,14 @@ pub trait NamedValues: Sync {
     fn find_library_export(&self, _specifier: Atom, _name: Atom) -> Option<ClassDeclaration> {
         None
     }
+
+    fn find_class_passed_to_mixin(
+        &self,
+        _mixin: FunctionRef,
+        _index: u32,
+    ) -> Option<ClassDeclaration> {
+        None
+    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]

@@ -621,7 +621,7 @@ impl OverrideMap {
 
     /// Replaces the rule with the same (parent, parent range, target, target range); `buf` is the buffer `rule` was appended into.
     pub(crate) fn push_scoped(&mut self, rule: ScopedOverride, buf: &[u8]) {
-        if self.scoped_names.contains(&rule.dep.name_hash) {
+        if self.scoped_names.insert(rule.dep.name_hash, ()).is_some() {
             if let Some(existing) = self.scoped.iter_mut().find(|existing| {
                 existing.dep.name_hash == rule.dep.name_hash
                     && match (&existing.parent, &rule.parent) {
@@ -640,8 +640,6 @@ impl OverrideMap {
                 *existing = rule;
                 return;
             }
-        } else {
-            self.scoped_names.insert(rule.dep.name_hash, ());
         }
         self.scoped.push(rule);
     }
@@ -1209,8 +1207,7 @@ fn parse_override_value(
     let name = ctx.builder.append::<SemverString>(key);
 
     // https://docs.npmjs.com/cli/v9/configuring-npm/package-json#overrides
-    let literal: SemverString = if value[0] == b'$' {
-        let ref_name = &value[1..];
+    let literal: SemverString = if let [b'$', ref_name @ ..] = value {
         let ref_name_str = SemverString::init(ref_name, ref_name);
         // The spec the root declares for `ref_name`, as written: a range `Package::parse` linked
         // to a workspace is still that range here (and in bun.lock), and the root's `workspaces`

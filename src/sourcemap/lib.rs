@@ -11,6 +11,8 @@ pub use error::{Error, Result};
 
 #[path = "Chunk.rs"]
 pub mod chunk;
+#[path = "InputSourceMap.rs"]
+pub mod input_source_map;
 #[path = "InternalSourceMap.rs"]
 pub mod internal_source_map;
 #[path = "LineOffsetTable.rs"]
@@ -19,6 +21,7 @@ pub mod line_offset_table;
 pub mod mapping;
 #[path = "ParsedSourceMap.rs"]
 pub mod parsed_source_map;
+pub mod url;
 
 pub use bun_base64::vlq;
 pub use vlq::VLQ;
@@ -37,6 +40,7 @@ unsafe impl Sync for ParsedSourceMap {}
 pub use bun_core::Ordinal;
 
 pub use chunk::Chunk;
+pub use input_source_map::InputSourceMap;
 pub use internal_source_map::InternalSourceMap;
 
 // ── leaf types that compile cleanly today ─────────────────────────────────
@@ -248,9 +252,13 @@ pub struct SourceMapPieces {
     pub prefix: Vec<u8>,
     pub mappings: Vec<u8>,
     pub suffix: Vec<u8>,
+    /// Where the entries of `sourcesContent` start in `prefix`.
+    pub contents_offset: usize,
+    /// The source indices of the files, if those entries are left for the writer to insert.
+    pub omitted_contents: Vec<u32>,
 }
 
-/// This function is extremely hot.
+#[inline(always)]
 pub(crate) fn append_mapping_to_buffer(
     buffer: &mut bun_core::MutableString,
     last_byte: u8,
@@ -259,45 +267,96 @@ pub(crate) fn append_mapping_to_buffer(
 ) {
     let needs_comma = last_byte != 0 && last_byte != b';' && last_byte != b'"';
 
-    let vlqs: [VLQ; 4] = [
-        // Record the generated column (the line is recorded using ';' elsewhere)
-        VLQ::encode(
-            current_state
-                .generated_column
-                .saturating_sub(prev_state.generated_column),
-        ),
-        // Record the generated source
-        VLQ::encode(
-            current_state
-                .source_index
-                .saturating_sub(prev_state.source_index),
-        ),
-        // Record the original line
-        VLQ::encode(
-            current_state
-                .original_line
-                .saturating_sub(prev_state.original_line),
-        ),
-        // Record the original column
-        VLQ::encode(
-            current_state
-                .original_column
-                .saturating_sub(prev_state.original_column),
-        ),
-    ];
+    // The generated line is recorded using ';' elsewhere
+    let (prev, current) = (prev_state, current_state);
+    append_deltas(
+        &mut buffer.list,
+        needs_comma,
+        current.generated_column.wrapping_sub(prev.generated_column),
+        current.source_index.wrapping_sub(prev.source_index),
+        current.original_line.wrapping_sub(prev.original_line),
+        current.original_column.wrapping_sub(prev.original_column),
+    );
+}
 
-    // More than a comma and four of the longest take.
-    const ROOM: usize = 4 * size_of::<VLQ>();
-    let start = buffer.list.len();
-    buffer.list.extend_from_slice(&[b','; ROOM]);
-    let room = &mut buffer.list[start..][..ROOM];
-    let mut len = usize::from(needs_comma);
-    for item in &vlqs {
-        let bytes = item.padded();
-        room[len..len + bytes.len()].copy_from_slice(bytes);
-        len += usize::from(item.len);
+/// This function is extremely hot. Most mappings are put together in a register and stored once.
+#[inline(never)]
+fn append_deltas(
+    buffer: &mut Vec<u8>,
+    needs_comma: bool,
+    generated_column: i32,
+    source_index: i32,
+    original_line: i32,
+    original_column: i32,
+) {
+    /// The one or two digits of -256 to 255.
+    static SHORT: [u16; 512] = {
+        let mut table = [0; 512];
+        let mut i = 0;
+        while i < table.len() {
+            let [first, second, ..] = *VLQ::encode(i as i32 - 256).padded();
+            table[i] = u16::from_le_bytes([first, second]);
+            i += 1;
+        }
+        table
+    };
+    let short = |delta: i32| SHORT.get(delta.wrapping_add(256) as u32 as usize);
+    if source_index == 0
+        && let Some(&generated_column) = short(generated_column)
+        && let Some(&original_line) = short(original_line)
+        && let Some(&original_column) = short(original_column)
+    {
+        let mut len = usize::from(needs_comma);
+        let mut text = u64::from(needs_comma) * u64::from(b',');
+        for digits in [
+            generated_column,
+            b'A'.into(),
+            original_line,
+            original_column,
+        ] {
+            text |= u64::from(digits) << (len * 8);
+            len += 1 + usize::from(digits > 0xFF);
+        }
+        let end = buffer.len() + len;
+        buffer.extend_from_slice(&text.to_le_bytes());
+        return buffer.truncate(end);
     }
-    buffer.list.truncate(start + len);
+
+    if needs_comma {
+        buffer.push(b',');
+    }
+    for delta in [
+        generated_column,
+        source_index,
+        original_line,
+        original_column,
+    ] {
+        append_vlq(buffer, delta);
+    }
+}
+
+#[inline(never)]
+pub(crate) fn append_vlq(buffer: &mut Vec<u8>, value: i32) {
+    let vlq = VLQ::encode(value);
+    let end = buffer.len() + usize::from(vlq.len);
+    buffer.extend_from_slice(vlq.padded());
+    buffer.truncate(end);
+}
+
+/// `items.partition_point(is_before)`, which is likely to be close to `hint`.
+#[inline]
+pub(crate) fn partition_point_near<T>(
+    items: &[T],
+    hint: usize,
+    is_before: impl Fn(&T) -> bool,
+) -> usize {
+    let start = hint.saturating_sub(6);
+    match items.get(start..).and_then(<[T]>::first_chunk::<18>) {
+        Some([first, near @ .., last]) if is_before(first) && !is_before(last) => {
+            start + 1 + near.partition_point(is_before)
+        }
+        _ => items.partition_point(is_before),
+    }
 }
 
 /// https://github.com/getsentry/rfcs/blob/main/text/0081-sourcemap-debugid.md
@@ -725,15 +784,9 @@ impl SourceMapPieces {
 
             let potential_start_of_run = current;
 
-            current = decode_vlq_assume_valid(mappings, current).start;
-            current = decode_vlq_assume_valid(mappings, current).start;
-            current = decode_vlq_assume_valid(mappings, current).start;
-
-            if current < mappings.len() {
-                let c = mappings[current];
-                if c != b',' && c != b';' {
-                    current = decode_vlq_assume_valid(mappings, current).start;
-                }
+            // Skip over the original position and name, if present
+            while !matches!(mappings.get(current), None | Some(b',' | b';')) {
+                current += 1;
             }
 
             if current < mappings.len() && mappings[current] == b',' {
@@ -1085,6 +1138,24 @@ pub fn append_source_map_chunk<'a>(
     j.push_static(source_map);
 }
 
+/// Like [`append_source_map_chunk`], for one mapping that only has a generated position.
+pub fn append_null_mapping(
+    j: &mut bun_core::string_joiner::StringJoiner<'_>,
+    prev_end_state: SourceMapState,
+    start_state: SourceMapState,
+) {
+    let mut mapping = vec![b';'; start_state.generated_line.max(0) as usize];
+    let mut column = start_state.generated_column;
+    if mapping.is_empty() {
+        column -= prev_end_state.generated_column;
+        if j.last_byte() != b';' {
+            mapping.push(b',');
+        }
+    }
+    mapping.extend_from_slice(VLQ::encode(column).slice());
+    j.push_owned(mapping.into_boxed_slice());
+}
+
 /// Always returns UTF-8.
 fn find_source_mapping_url_u8(source: &[u8]) -> Option<bun_core::Utf8Bytes<'_>> {
     const NEEDLE: &[u8] = b"\n//# sourceMappingURL=";
@@ -1103,9 +1174,9 @@ fn find_source_mapping_url_u16(source: &[u16]) -> Option<bun_core::Utf8Bytes<'st
         .map(|p| start + p)
         .unwrap_or(source.len());
     let mut url = &source[start..end];
-    while let Some(&last) = url.last() {
+    while let Some((&last, rest)) = url.split_last() {
         if last == b' ' as u16 || last == b'\r' as u16 {
-            url = &url[..url.len() - 1];
+            url = rest;
         } else {
             break;
         }

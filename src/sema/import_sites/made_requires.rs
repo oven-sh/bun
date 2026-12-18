@@ -4,7 +4,9 @@ use super::call_sites::{
 };
 use super::parameters::{find_parameter_key_path, find_values_passed_for_pattern};
 use super::touched_exports::is_only_tested;
-use super::wrapper_variables::names_redeclared_require;
+use super::wrapper_variables::{
+    names_redeclared_module, names_redeclared_require, redeclares_module,
+};
 use crate::atom::{Atom, known};
 use crate::bind::{
     Binding, BindingInitializer, BindingKind, BindingStability, Bound, CodeUnit, CommonJsVariable,
@@ -1369,8 +1371,7 @@ fn find_require_in_all_stores(
         && !bound.is_visible_to_eval(holder)
         && !bound.is_appended_symbol(holder)
         && !bound.runtime.is_stored_by_function_of_block(holder)
-        && !(bound.runtime.redeclared_commonjs_variables().iter()).any(|it| it.0 == holder)
-        && !is_exported(bound, holder);
+        && !(bound.runtime.redeclared_commonjs_variables().iter()).any(|it| it.0 == holder);
     if !is_stored_as_written {
         return None;
     }
@@ -1414,8 +1415,10 @@ fn find_require_in_all_stores(
             _ => return None,
         }
     }
-    held.flatten()
-        .filter(|_| !is_used_otherwise_than_called(hir, bound, holder))
+    // `is_exported` goes through every export of the file, so it comes last.
+    held.flatten().filter(|_| {
+        !is_used_otherwise_than_called(hir, bound, holder) && !is_exported(bound, holder)
+    })
 }
 
 fn return_value_of_function(hir: &File<'_>, call: Call, function: FnId) -> Option<ExprId> {
@@ -1771,16 +1774,15 @@ fn follow_each_side_once(
                 return found.find(|&it| it == OwnRequire::MadeForChoice);
             }
         }
-        if let Some((object, MemberKey::Name(known::require))) = hir.member_key(e)
-            && is_free_common_js(
-                hir,
-                bound,
-                hir.skip_type_assertions(object),
-                CommonJsVariable::Module,
-            )
-            && !may_be_modified(hir, bound, CommonJsVariable::Module)
-        {
-            return Some(OwnRequire::OfFile);
+        if let Some((object, MemberKey::Name(known::require))) = hir.member_key(e) {
+            let object = hir.skip_type_assertions(object);
+            let is_own_module = is_free_common_js(hir, bound, object, CommonJsVariable::Module)
+                && !may_be_modified(hir, bound, CommonJsVariable::Module);
+            if is_own_module
+                || !left.is_proofs_alone() && names_redeclared_module(hir, bound, object)
+            {
+                return Some(OwnRequire::OfFile);
+            }
         }
         let Some(source) = settled_initializer(hir, bound, e) else {
             if let Some(made) = find_made_require(text, e, left) {
@@ -1879,8 +1881,9 @@ fn find_require_written_as(
     left: StepsLeft,
 ) -> Option<WrittenRequire> {
     match follow_to_own_require(Text::of(hir, bound, Some(decisions)), e, left)? {
-        OwnRequire::OfFile => (!may_be_modified(hir, bound, CommonJsVariable::Require))
-            .then_some((None, RequireOrigin::OfFile)),
+        OwnRequire::OfFile => (!may_be_modified(hir, bound, CommonJsVariable::Require)
+            && !redeclares_module(bound))
+        .then_some((None, RequireOrigin::OfFile)),
         OwnRequire::Made => Some((None, RequireOrigin::Made)),
         OwnRequire::MadeForPath(_) | OwnRequire::MadeForChoice => None,
         OwnRequire::OfOtherFile(path) => Some((Some(path), RequireOrigin::OfFile)),

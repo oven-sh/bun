@@ -23,6 +23,8 @@ const SHORT_PATIENCE: Duration = Duration::from_millis(100);
 /// The same if that is less likely, the first time.
 const LONG_PATIENCE: Duration = Duration::from_secs(1);
 
+const WATCHER_STACK_SIZE: u32 = 2 << 20;
+
 #[derive(Clone, Copy)]
 struct Order {
     /// When it was first parked, or else queued.
@@ -189,7 +191,7 @@ impl State {
             return Ok(());
         }
         if self.idle_threads == 0 {
-            spawn("Bundler", thread_main)?;
+            spawn("Bundler", bun_sema_driver::WORKER_STACK_SIZE, thread_main)?;
             self.idle_threads = 1;
         }
         IDLE.signal();
@@ -214,7 +216,7 @@ impl State {
             && !self.started.is_empty()
             && !self.queue.is_empty()
         {
-            self.has_watcher = spawn("Bundler Watcher", || watch()).is_ok();
+            self.has_watcher = spawn("Bundler Watcher", WATCHER_STACK_SIZE, || watch()).is_ok();
         }
     }
 }
@@ -504,9 +506,9 @@ fn finish(seat: &Seat) -> Locked {
     state
 }
 
-fn spawn(name: &str, main: fn()) -> std::io::Result<()> {
+fn spawn(name: &str, stack_size: u32, main: fn()) -> std::io::Result<()> {
     let thread = std::thread::Builder::new().name(name.into());
-    thread.spawn(main).map(drop)
+    thread.stack_size(stack_size as usize).spawn(main).map(drop)
 }
 
 fn thread_main() {

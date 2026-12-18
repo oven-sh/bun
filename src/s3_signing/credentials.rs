@@ -157,6 +157,8 @@ pub struct S3Credentials {
     pub scheme: HttpScheme,
     /// indicates if the endpoint is a virtual hosted style bucket
     pub virtual_hosted_style: bool,
+    /// The environment gave an endpoint without a host. Read it through `endpoint_is_refused`.
+    endpoint_has_no_host: bool,
 }
 
 // `S3Credentials` owns its bytes via
@@ -176,6 +178,7 @@ impl Clone for S3Credentials {
             storage_class: self.storage_class,
             scheme: self.scheme,
             virtual_hosted_style: self.virtual_hosted_style,
+            endpoint_has_no_host: self.endpoint_has_no_host,
         }
     }
 }
@@ -193,6 +196,7 @@ impl Default for S3Credentials {
             storage_class: None,
             scheme: HttpScheme::Https,
             virtual_hosted_style: false,
+            endpoint_has_no_host: false,
         }
     }
 }
@@ -210,6 +214,7 @@ impl S3Credentials {
         bucket: Box<[u8]>,
         session_token: Box<[u8]>,
         scheme: HttpScheme,
+        endpoint_has_no_host: bool,
     ) -> Self {
         Self {
             ref_count: RefCount::init(),
@@ -222,7 +227,13 @@ impl S3Credentials {
             storage_class: None,
             scheme,
             virtual_hosted_style: false,
+            endpoint_has_no_host,
         }
+    }
+
+    /// The environment gave an endpoint without a host and no `endpoint` option replaced it, so nothing can be signed.
+    pub fn endpoint_is_refused(&self) -> bool {
+        self.endpoint.is_empty() && self.endpoint_has_no_host
     }
 
     pub fn estimated_size(&self) -> usize {
@@ -246,6 +257,7 @@ impl S3Credentials {
             storage_class: None,
             scheme: self.scheme,
             virtual_hosted_style: self.virtual_hosted_style,
+            endpoint_has_no_host: self.endpoint_has_no_host,
         })
     }
 
@@ -253,6 +265,15 @@ impl S3Credentials {
         &self,
         sign_options: &SignOptions<'_>,
         sign_query_option: Option<SignQueryOptions>,
+    ) -> Result<SignResult, SignError> {
+        self.sign(sign_options, sign_query_option, ALLOW_EMPTY_PATH)
+    }
+
+    fn sign(
+        &self,
+        sign_options: &SignOptions<'_>,
+        sign_query_option: Option<SignQueryOptions>,
+        allow_empty_path: bool,
     ) -> Result<SignResult, SignError> {
         let method = sign_options.method;
         let request_path = sign_options.path;
@@ -312,8 +333,8 @@ impl S3Credentials {
         };
         let mut full_path = request_path;
         // handle \\ on bucket name
-        if strings::starts_with(full_path, b"/") || strings::starts_with(full_path, b"\\") {
-            full_path = &full_path[1..];
+        if let [b'/' | b'\\', rest @ ..] = full_path {
+            full_path = rest;
         }
 
         let mut path: &[u8] = full_path;
@@ -334,11 +355,12 @@ impl S3Credentials {
             }
         }
 
-        let path = normalize_name(path);
+        // A trailing `/` is part of the key: `dir/` is a folder marker. Other outer separators are not.
+        let path = strings::trim_right(strings::trim_left(path, b"/\\"), b"\\");
         let bucket = normalize_name(bucket);
 
         // if we allow path.len == 0 it will list the bucket for now we disallow
-        if !ALLOW_EMPTY_PATH && path.is_empty() {
+        if !allow_empty_path && path.is_empty() {
             return Err(SignError::InvalidPath);
         }
 
@@ -369,6 +391,9 @@ impl S3Credentials {
                 // only the host part is needed here
                 break 'brk_host Box::<[u8]>::from(host);
             } else {
+                if self.endpoint_is_refused() {
+                    return Err(SignError::EndpointHasNoHost);
+                }
                 if !is_valid_host_component(region) {
                     return Err(SignError::InvalidEndpoint);
                 }
@@ -1060,6 +1085,8 @@ pub enum SignError {
     InvalidPath,
     #[error("InvalidEndpoint")]
     InvalidEndpoint,
+    #[error("EndpointHasNoHost")]
+    EndpointHasNoHost,
     #[error("InvalidSessionToken")]
     InvalidSessionToken,
     #[error("InvalidHeaderValue")]

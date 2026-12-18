@@ -4,7 +4,8 @@ use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{Binding, BindingInitializer, Bound, CommonJsVariable, Decl};
 use bun_sema::fold::{Constant, Decisions, FoldedValue};
 use bun_sema::hir::{
-    self, BinOp, Branches, CallId, Chain, ExprId, ExprKind, IdList, ImportEqualsId, OtherValues,
+    self, BinOp, Branches, CallId, Chain, ExprId, ExprKind, IdList, ImportEqualsId, ImportPhase,
+    OtherValues,
 };
 use bun_sema::import_sites::{
     ImportSite, ImportSiteKind, ImportSpecifier, JsxImport, OwnRequire, RequireCallForm,
@@ -18,9 +19,10 @@ use bun_sema::import_sites::{
     may_call_have_made_base_of_require, may_call_have_made_path, may_require_get_members,
     may_still_be_undefined,
 };
-use bun_sema::program::{FileId, Files};
+use bun_sema::program::{FileId, Files, has_unread_options};
 use bun_sema::resolve::ExternalKind;
 use bun_sema::util::{FxHashMap, FxHashSet};
+use bun_sema_driver::host::to_native;
 use smallvec::{SmallVec, smallvec};
 
 use crate::builtins::id::{BuiltinId, RuntimeModule};
@@ -64,8 +66,13 @@ enum SiteCall {
 
 #[derive(Copy, Clone)]
 enum ComputedLoad {
-    Require { form: SiteCall },
-    Import { options: Option<ValueId> },
+    Require {
+        form: SiteCall,
+    },
+    Import {
+        options: Option<ValueId>,
+        phase: Option<ImportPhase>,
+    },
     Resolve,
 }
 
@@ -76,7 +83,7 @@ enum ResolveGoal {
     Url,
 }
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct KnownOfName {
     all_names_are_known: bool,
     names_no_library_module: bool,
@@ -349,6 +356,53 @@ pub(crate) fn lower_import_call(
     }
 }
 
+/// What `await import("bun")` gives. Nobody but the await takes the promise, so the object is in no promise.
+/// `await import("node:fs")` gives the namespace that an import statement names, once the module has run.
+pub(crate) fn lower_await_of_import(
+    lowering: &mut FunctionLowering<'_, '_, '_, '_, '_>,
+    operand: ExprId,
+) -> Option<ValueId> {
+    let hir = lowering.file.hir;
+    let call = hir.skip_type_assertions(operand);
+    let ExprKind::ImportCall { args, .. } = hir[call].kind else {
+        return None;
+    };
+    let position = hir[call].pos;
+    if args.len() != 1
+        || hir.replaces_evaluation(position)
+        || hir.replaced_evaluation(call).is_some()
+    {
+        return None;
+    }
+    let modules = lowering.file.inputs.modules;
+    let site = ImportSiteKind::ImportCall(call);
+    let SiteAnswer::Module(module) = modules.site_answer(lowering.file.file, site) else {
+        return None;
+    };
+    let decisions = lowering.file.decisions();
+    let Some(object) = find_object_replacing_namespace(hir, decisions, args, module) else {
+        let name = hir.skip_type_assertions(hir.id_at(args, 0));
+        let is_of_library = matches!(
+            modules.interop(module).kind,
+            ModuleKind::Runtime | ModuleKind::RuntimeSource
+        );
+        if !is_of_library
+            || modules.runs_tests()
+            || !decisions.is_constant_under_minify_syntax(hir, name)
+        {
+            return None;
+        }
+        lowering.set_position(position);
+        let promise = lowering.emit_import_of_module(args, module, None);
+        lowering.emit_await(promise);
+        return Some(lowering.emit_namespace_asked_by_name(module));
+    };
+    lowering.set_position(position);
+    let nothing = lowering.builder.undefined();
+    lowering.emit_await(nothing);
+    Some(lowering.emit_builtin_import(object, None))
+}
+
 fn lower_written_import(
     lowering: &mut FunctionLowering<'_, '_, '_, '_, '_>,
     call: ExprId,
@@ -365,7 +419,18 @@ fn lower_written_import(
         lowering.builder.check_evaluation(false);
     }
     let modules = lowering.file.inputs.modules;
-    match modules.site_answer(lowering.file.file, ImportSiteKind::ImportCall(call)) {
+    let phase = ImportSiteKind::ImportCall(call).phase_of_written_module(hir);
+    let answer = modules.site_answer(lowering.file.file, ImportSiteKind::ImportCall(call));
+    let analysis = &lowering.file.compiled.analysis;
+    let site = analysis.import_site_index(ImportSiteKind::ImportCall(call));
+    // The written module has the attributes that the build has read. The loader finds a WebAssembly file by name, but no code: TS100309.
+    let is_left_to_loader = phase == Some(ImportPhase::Source)
+        && site.is_some_and(|site| has_unread_options(hir, &analysis.import_sites[site]));
+    let answer = match is_left_to_loader {
+        true => SiteAnswer::Computed(Candidates::All),
+        false => answer,
+    };
+    match answer {
         SiteAnswer::Module(module) => {
             let first = hir.ids(args).next();
             let specifier = lowering.lower_computed_specifier(SiteAnswer::Module(module), first);
@@ -376,11 +441,9 @@ fn lower_written_import(
             if let (Some(text), Some(node)) = (specifier, first)
                 && (lowering.file).is_whole_path_for_loader(SiteAnswer::Module(module), node)
             {
-                let referrer = lowering.file.module_id();
-                return lowering
-                    .builder
-                    .import_dynamic(text, options, referrer, false, false);
+                return lowering.emit_import_by_name(text, options, phase, KnownOfName::default());
             }
+            let options = options.filter(|_| phase.is_none());
             let test = specifier.zip(first).and_then(|(text, node)| {
                 let written = lowering.file.decisions().specifier(node);
                 lowering.branch_on_path_made_by_call(written, node, text)
@@ -419,9 +482,7 @@ fn lower_written_import(
             lowering.lower_arguments_for_effect(args, 2);
             lowering.set_position(position);
             let referrer = lowering.file.module_id();
-            let load = ComputedLoad::Import { options };
-            let analysis = &lowering.file.compiled.analysis;
-            let site = analysis.import_site_index(ImportSiteKind::ImportCall(call));
+            let load = ComputedLoad::Import { options, phase };
             let written = site.map_or(ImportSpecifier::Unknown, |site| {
                 analysis.import_sites[site].specifier
             });
@@ -429,7 +490,7 @@ fn lower_written_import(
             let mut names = analysis.alternatives_of(&written).iter();
             let is_choice = names.all(|it| matches!(it, ImportSpecifier::Constant(_)));
             // The loader finds what a test has written to the file. It also knows which type asked for the file first.
-            if options.is_none() || (is_choice && !modules.runs_tests()) {
+            if options.is_none() || phase.is_some() || (is_choice && !modules.runs_tests()) {
                 return lowering.emit_computed_load(load, referrer, name, specifier, candidates);
             }
             lowering.emit_behind_test_of_name(load, name, specifier, &mut |this, is_path_alone| {
@@ -448,17 +509,9 @@ fn lower_written_import(
                 let options = lowering.lower_expression(second);
                 lowering.lower_arguments_for_effect(args, 2);
                 lowering.set_position(position);
-                let referrer = lowering.file.module_id();
-                return lowering.builder.import_dynamic(
-                    specifier,
-                    Some(options),
-                    referrer,
-                    false,
-                    false,
-                );
+                let known = KnownOfName::default();
+                return lowering.emit_import_by_name(specifier, Some(options), phase, known);
             }
-            let analysis = &lowering.file.compiled.analysis;
-            let site = analysis.import_site_index(ImportSiteKind::ImportCall(call));
             let written = site.map(|site| analysis.import_sites[site].specifier);
             if let (Some(first), Some(ImportSpecifier::Constant(name))) =
                 (hir.ids(args).next(), written)
@@ -467,8 +520,12 @@ fn lower_written_import(
                 let specifier = lowering.lower_expression(first);
                 lowering.lower_arguments_for_effect(args, 1);
                 lowering.set_position(position);
-                let referrer = lowering.file.module_id();
-                return (lowering.builder).import_dynamic(specifier, None, referrer, false, false);
+                return lowering.emit_import_by_name(
+                    specifier,
+                    None,
+                    phase,
+                    KnownOfName::default(),
+                );
             }
             lowering.lower_arguments_for_effect(args, 0);
             lowering.set_position(position);
@@ -494,7 +551,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         if let ModuleRef::External { specifier, .. } = module
             && self.file.inputs.modules.external_kind(module) == Some(ExternalKind::HostValue)
         {
-            let specifier = self.file.intern_atom(specifier);
+            let specifier = to_native(self.file.queries.atom_bytes(specifier)).to_vec();
+            let specifier = self.file.intern_bytes(&specifier);
             let specifier = self.builder.string(specifier);
             let referrer = self.file.module_id();
             return self
@@ -502,6 +560,32 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 .import_dynamic(specifier, options, referrer, false, false);
         }
         self.emit_import_through_facade(module, options)
+    }
+
+    fn emit_import_by_name(
+        &mut self,
+        specifier: ValueId,
+        options: Option<ValueId>,
+        phase: Option<ImportPhase>,
+        known: KnownOfName,
+    ) -> ValueId {
+        let helper = match phase {
+            Some(ImportPhase::Source) => BuiltinId::CompilerHelpersImportSourceByName,
+            Some(ImportPhase::Defer) => BuiltinId::CompilerHelpersImportDeferredByName,
+            Some(ImportPhase::Evaluation) | None => {
+                let referrer = self.file.module_id();
+                return self.builder.import_dynamic(
+                    specifier,
+                    options,
+                    referrer,
+                    known.all_names_are_known,
+                    known.names_no_library_module,
+                );
+            }
+        };
+        let options = options.unwrap_or_else(|| self.builder.undefined());
+        let referrer = self.emit_text(self.file.inputs.sources.public_path(self.file.file));
+        self.emit_builtin_call(helper, &[specifier, options, referrer])
     }
 
     fn emit_import_through_facade(
@@ -2654,8 +2738,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 let spelling = self.file.intern_atom(written);
                 self.emit_require_of_candidate(module, spelling)
             }
-            ComputedLoad::Import { options } => {
-                self.emit_import_through_facade(spelled.module, options)
+            ComputedLoad::Import { options, phase } => {
+                self.emit_import_through_facade(spelled.module, options.filter(|_| phase.is_none()))
             }
             ComputedLoad::Resolve => self.emit_resolve_of_name(
                 spelled.spelling,
@@ -2803,13 +2887,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 all_are_known,
                 no_library_module,
             ),
-            ComputedLoad::Import { options } => (self.builder).import_dynamic(
-                specifier,
-                options,
-                referrer,
-                all_are_known,
-                no_library_module,
-            ),
+            ComputedLoad::Import { options, phase } => {
+                self.emit_import_by_name(specifier, options, phase, known)
+            }
             ComputedLoad::Resolve => {
                 self.emit_resolve_dynamic(specifier, referrer, ResolveGoal::Path)
             }

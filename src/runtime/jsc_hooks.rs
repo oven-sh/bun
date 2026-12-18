@@ -20,6 +20,7 @@ use core::ptr;
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::bun_string_jsc;
 use bun_jsc::debugger::Debugger;
+use bun_jsc::lazy_transpiler::LazyTranspiler;
 use bun_jsc::module_loader::{ArenaResetGuard, FetchFlags};
 use bun_jsc::resolved_source::{Bytecode, ModuleSystem};
 use bun_jsc::runtime_transpiler_cache::RuntimeTranspilerCache;
@@ -79,6 +80,8 @@ pub(crate) struct RuntimeState {
     /// Lazy-init by [`crate::dns_jsc::global_resolver`]; released when this box
     /// drops in [`deinit_runtime_state`].
     pub(crate) dns_resolver: core::cell::OnceCell<bun_ptr::RefPtr<crate::dns_jsc::Resolver>>,
+    /// Closes `dns_resolver`. Whoever makes the resolver sets it: an executable that makes none keeps nothing of DNS.
+    pub(crate) stop_dns: core::cell::Cell<Option<fn() -> SweepResult>>,
     /// `vm.body_value_pool` — pooled storage for `Body.Value`
     /// (`Request.body` payloads).
     /// Boxed because `HiveAllocator` is `Fallback<HiveRef<Body::Value, 256>, 256>`
@@ -264,7 +267,7 @@ fn ssl_ctx_cache_get_or_create(
 /// VM init does that names a `bun_runtime` type.
 fn init_runtime_state(
     handle: VmHandle,
-    transpiler: &mut Transpiler<'static>,
+    transpiler: &LazyTranspiler,
     opts: &InitOptions,
 ) -> (OpaqueRuntimeState, Option<&'static Debugger>) {
     // With a module graph, `apply_standalone_runtime_flags` has yet to apply `compile.autoloadTsconfig: false`.
@@ -275,7 +278,7 @@ fn init_runtime_state(
             .is_some_and(|program| program.allows_code_from_disk)
     });
     if reads_tsconfig {
-        transpiler.configure_from_tsconfig();
+        transpiler.configure(|t| t.configure_from_tsconfig());
     }
 
     let debugger = match opts.thread {
@@ -288,6 +291,7 @@ fn init_runtime_state(
         sql_rare: Default::default(),
         ssl_ctx_cache: Default::default(),
         dns_resolver: core::cell::OnceCell::new(),
+        stop_dns: core::cell::Cell::new(None),
         body_value_pool: {
             // `Box::new(ManuallyDrop::new(HiveAllocator::init()))` still builds the
             // ~100 KB pool in a stack temporary before moving it into the box (see
@@ -329,7 +333,7 @@ fn init_runtime_state(
 /// `BUN_INSPECT*` env vars into the initial value of `vm.debugger` so
 /// `ensure_debugger` (below) actually starts the inspector.
 fn configure_debugger(
-    transpiler: &mut Transpiler<'static>,
+    transpiler: &LazyTranspiler,
     cli_flag: &bun_options_types::context::Debugger,
 ) -> Option<&'static Debugger> {
     use bun_core::env_var;
@@ -458,10 +462,12 @@ fn configure_debugger(
     bun_jsc::runtime_transpiler_cache::IS_DISABLED
         .store(true, core::sync::atomic::Ordering::Relaxed);
     if debugger.mode != Mode::Connect {
-        transpiler.options.minify_identifiers = false;
-        transpiler.options.minify_syntax = false;
-        transpiler.options.minify_whitespace = false;
-        transpiler.options.debugger = true;
+        transpiler.configure(|t| {
+            t.options.minify_identifiers = false;
+            t.options.minify_syntax = false;
+            t.options.minify_whitespace = false;
+            t.options.debugger = true;
+        });
     }
     Some(Box::leak(Box::new(debugger)))
 }
@@ -502,15 +508,22 @@ fn load_preloads(
     let global = vm.global();
     vm.is_in_preload.set(true);
     bun_jsc::compiled_program::will_run_preloads(global);
+    // An executable whose trimming removed the resolver refuses preload scripts.
+    bun_removable_features::call_removable!(FileResolution, Abort, begin_preloads, vm, then)
+}
 
+#[inline(never)]
+fn begin_preloads(
+    vm: &VirtualMachine,
+    then: AfterPreloads,
+) -> bun_jsc::CrateResult<&JSInternalPromise> {
+    let global = vm.global();
     let options = &vm.transpiler.get().options;
     if options.rewrite_jest_for_tests && options.vitest_globals {
-        bun_removable_features::call_removable!(
-            Test,
-            Abort,
-            crate::test_runner::jest::Jest::define_vitest_globals,
-            global
-        )
+        // Only the code of `bun test` sets these options.
+        removable_body_behind_value!(Test, {
+            crate::test_runner::jest::Jest::define_vitest_globals(global)
+        })
         .inspect_err(|_| _ = vm.end_preloads())
         .map_err(|_| bun_jsc::CrateError::JSError)?;
     }
@@ -522,6 +535,7 @@ fn load_preloads(
 }
 
 /// Returns `load` if there is a preload left, or else the promise of what comes after them.
+#[inline(never)]
 fn continue_load<'a>(
     vm: &'a VirtualMachine,
     load: &'a JSInternalPromise,
@@ -599,8 +613,17 @@ pub(crate) fn on_resolve_preload(
     let index = get(1)?.as_number() as usize;
     let top_level_dir = get(2)?.as_array_buffer(vm.global()).unwrap();
     let then = AfterPreloads::ALL[get(3)?.as_number() as usize];
-    let next = continue_load(vm, load, index, top_level_dir.byte_slice(), then)
-        .or_else(|err| vm.reject_failed_load(err))?;
+    let next = bun_removable_features::call_removable!(
+        FileResolution,
+        Abort,
+        continue_load,
+        vm,
+        load,
+        index,
+        top_level_dir.byte_slice(),
+        then,
+    )
+    .or_else(|err| vm.reject_failed_load(err))?;
     if !ptr::eq(next, load) {
         load.pipe_from(vm.global(), next);
     }
@@ -730,6 +753,14 @@ fn ensure_debugger(vm: &VirtualMachine, block_until_connected: bool) {
 /// PERF: the one fn-ptr indirection is dwarfed by the kqueue/epoll syscall it
 /// gates.
 fn auto_tick(vm: &VirtualMachine) {
+    auto_tick_within(vm, None);
+}
+
+/// The longest wait for a caller that checks a flag set by a signal handler. A signal does not end the poll, which retries on `EINTR`.
+pub(crate) const MS_BETWEEN_SIGNAL_CHECKS: i64 = 1000;
+
+/// [`auto_tick`] that waits for I/O no longer than `longest_wait_ms`.
+pub(crate) fn auto_tick_within(vm: &VirtualMachine, longest_wait_ms: Option<i64>) {
     debug_assert!(vm.event_loop().is_at_top_level());
     let el = vm.event_loop();
     let loop_ = el.uws_loop();
@@ -747,15 +778,11 @@ fn auto_tick(vm: &VirtualMachine) {
         loop_.unref_count(pending_unref);
     }
 
-    // ── DateHeaderTimer / imminent-GC ───────────────────────────────────
-    let state = try_runtime_state();
-    if let Some(state) = state {
-        state.timer.update_date_header_timer_if_necessary(loop_, vm);
-    }
+    // ── imminent-GC ─────────────────────────────────────────────────────
     el.run_imminent_gc_timer();
 
     // ── poll the I/O loop with the next-timer deadline ──────────────────
-    let Some(state) = state else {
+    let Some(state) = try_runtime_state() else {
         // No high-tier state (unit test) — fall back to a non-blocking I/O
         // poll. The uws loop must always be polled
         // (`tick_with_timeout`/`tick_without_idle`); `EventLoop::tick()` would only
@@ -768,51 +795,68 @@ fn auto_tick(vm: &VirtualMachine) {
         return;
     };
 
+    // An immediate that just ran may have satisfied the condition the caller waits on.
+    let has_work = has_yielded_tasks || did_run_immediates;
+    poll_and_drain_timers(vm, state, has_work, longest_wait_ms);
+
+    vm.on_after_event_loop();
+    // SAFETY: `vm.global` is set during `VirtualMachine::init` and outlives the VM.
+    let _ = unsafe { (*vm.global.get()).handle_rejected_promises() };
+}
+
+/// Hands the soonest timer to the poll, where `us_internal_next_wakeup_ns` decides how long to wait.
+fn poll_and_drain_timers(
+    vm: &VirtualMachine,
+    state: &RuntimeState,
+    has_work: bool,
+    longest_wait_ms: Option<i64>,
+) {
+    let el = vm.event_loop();
+    let loop_ = el.uws_loop();
+
     // ── addons' uv_idle_t / uv_prepare_t ────────────────────────────────
     // Run them before reading `has_pending_immediate` because their callbacks can queue work.
     let uv_idle_started = state.uv_loop.before_poll(vm);
 
-    // Call `ctx.timer.getTimeout(..)` ONLY inside
-    // `if (loop.isActive())` — `get_timeout` has side effects (pops + fires
-    // due `WTFTimer` heap entries), so it must stay guarded by `is_active()`
-    // rather than running unconditionally.
-    {
+    // `get_timeout` has side effects (pops + fires due `WTFTimer` heap
+    // entries), so it must stay guarded by `is_active()`.
+    if loop_.is_active() {
         // Read `immediate_tasks` AFTER
         // `tickImmediateTasks` swaps `next_immediate_tasks` in, so this
-        // reflects next-tick immediates (queued during the drain above).
+        // reflects next-tick immediates (queued during the caller's drain).
         // A started idle handle keeps the poll from blocking, like in libuv.
-        // An immediate that just ran may have satisfied the condition the caller waits on.
-        let has_pending_immediate = has_yielded_tasks
-            || did_run_immediates
-            || uv_idle_started
-            || el.immediate_task_count() > 0
-            || el.has_pending_tasks();
+        let has_pending_immediate = has_work || uv_idle_started || el.immediate_task_count() > 0 || el.has_pending_tasks()
+            // `tick()` ends with the 'unhandledRejection' listeners, which can queue microtasks and buffer writes.
+            || (vm.script_allowed()
+                && (el.deferred_tasks.may_have_unrun_tasks()
+                    || bun_jsc::cpp::Bun__hasJobsForCheckpoint(vm.global())));
+        // Before `get_timeout`: the first call arms the idle GC timer, and a
+        // timer armed after the poll deadline is computed is not in that deadline.
+        el.process_gc_timer();
+        trim_pipe_read_scratch(vm, loop_);
+        // `get_timeout` reads CLOCK_MONOTONIC to compare against the timer heap; hand that
+        // same reading to the tick for the park hook's idle-sweep rate limit. It is lazy,
+        // and so is the hook: NOW_NS_UNKNOWN means it took none.
+        let mut now: Option<bun_core::Timespec> = None;
         let mut timespec = bun_core::Timespec { sec: 0, nsec: 0 };
-        if loop_.is_active() {
-            // Before `get_timeout`: the first call arms the idle GC timer, and a
-            // timer armed after the poll deadline is computed is not in that deadline.
-            el.process_gc_timer();
-            trim_pipe_read_scratch(vm, loop_);
-            // `get_timeout` reads CLOCK_MONOTONIC to compare against the timer heap; hand that
-            // same reading to the tick for the park hook's idle-sweep rate limit. It is lazy,
-            // and so is the hook: NOW_NS_UNKNOWN means it took none.
-            let mut now: Option<bun_core::Timespec> = None;
-            let have_timeout =
-                (state.timer).get_timeout(&mut timespec, has_pending_immediate, vm, &mut now);
-            let now_ns = now.map_or(bun_uws::NOW_NS_UNKNOWN, |t| t.ns());
-            loop_.tick_with_timeout(if have_timeout { Some(&timespec) } else { None }, now_ns);
+        let have_timeout =
+            (state.timer).get_timeout(&mut timespec, has_pending_immediate, vm, &mut now);
+        let now_ns = now.map_or(bun_uws::NOW_NS_UNKNOWN, |t| t.ns());
+        // The GC timers that `get_timeout` fired can have run a finalizer that queued a task.
+        let longest_wait = if el.has_pending_tasks() {
+            Some(bun_core::Timespec::EPOCH)
         } else {
-            loop_.tick_without_idle();
-        }
+            longest_wait_ms.map(|ms| bun_core::Timespec::EPOCH.add_ms(ms))
+        };
+        let timeout = timer::All::soonest(have_timeout.then_some(timespec), longest_wait);
+        loop_.tick_with_timeout(timeout.as_ref(), now_ns);
+    } else {
+        loop_.tick_without_idle();
     }
 
     // ── addons' uv_check_t (libuv runs them right after its poll) ────────
     state.uv_loop.after_poll(vm);
     state.timer.drain_timers(vm);
-
-    vm.on_after_event_loop();
-    // SAFETY: `vm.global` is set during `VirtualMachine::init` and outlives the VM.
-    let _ = unsafe { (*vm.global.get()).handle_rejected_promises() };
 }
 
 #[inline]
@@ -843,6 +887,7 @@ fn auto_tick_active(vm: &VirtualMachine) {
     let el = vm.event_loop();
     let loop_ = el.uws_loop();
 
+    let did_run_immediates = el.immediate_task_count() > 0;
     el.tick_immediate_tasks();
     let has_yielded_tasks = el.promote_yield_tasks();
 
@@ -856,35 +901,9 @@ fn auto_tick_active(vm: &VirtualMachine) {
         vm.on_after_event_loop();
         return;
     };
-    state.timer.update_date_header_timer_if_necessary(loop_, vm);
 
-    let uv_idle_started = state.uv_loop.before_poll(vm);
-
-    {
-        let has_pending_immediate = has_yielded_tasks
-            || uv_idle_started
-            || el.immediate_task_count() > 0
-            || el.has_pending_tasks();
-        let mut timespec = bun_core::Timespec { sec: 0, nsec: 0 };
-        if loop_.is_active() {
-            // Before `get_timeout` — see the matching call in `auto_tick`.
-            el.process_gc_timer();
-            trim_pipe_read_scratch(vm, loop_);
-            // `get_timeout` reads CLOCK_MONOTONIC to compare against the timer heap; hand that
-            // same reading to the tick for the park hook's idle-sweep rate limit. It is lazy,
-            // and so is the hook: NOW_NS_UNKNOWN means it took none.
-            let mut now: Option<bun_core::Timespec> = None;
-            let have_timeout =
-                (state.timer).get_timeout(&mut timespec, has_pending_immediate, vm, &mut now);
-            let now_ns = now.map_or(bun_uws::NOW_NS_UNKNOWN, |t| t.ns());
-            loop_.tick_with_timeout(if have_timeout { Some(&timespec) } else { None }, now_ns);
-        } else {
-            loop_.tick_without_idle();
-        }
-    }
-
-    state.uv_loop.after_poll(vm);
-    state.timer.drain_timers(vm);
+    // An immediate that just ran may have settled the entry point's promise, which the caller checks.
+    poll_and_drain_timers(vm, state, has_yielded_tasks || did_run_immediates, None);
 
     vm.on_after_event_loop();
 }
@@ -1381,8 +1400,8 @@ fn stop_dns_for_vm_teardown() -> SweepResult {
         return SweepResult::Idle;
     };
     let mut result = SweepResult::Idle;
-    if let Some(resolver) = state.dns_resolver.get() {
-        result = result.and(resolver.close_client_for_terminate());
+    if let Some(stop) = state.stop_dns.get() {
+        result = result.and(stop());
     }
     #[cfg(target_os = "macos")]
     crate::dns_jsc::dns_sd::SharedConnection::close_for_terminate();
@@ -1861,6 +1880,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
         | L::Yaml
         | L::Json5
         | L::Xml
+        | L::Binary
         | L::Text
         | L::Md => {
             let _ast_scope = bun_ast::ast_memory_allocator::Scope::enter(None);
@@ -1970,21 +1990,20 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 bun_resolver::package_json::MacroMap::default()
             } else {
                 // Note: `MacroMap`'s value type
-                // (`StringArrayHashMap<Box<[u8]>>`) has only the fallible
-                // `clone() -> Result<_, AllocError>` (no trait `Clone`), so
+                // (`StringArrayHashMap<Box<[u8]>>`) has only an inherent
+                // `clone()` (no trait `Clone`), so
                 // the outer map can't be `clone()`d generically. Re-key
-                // shallowly here matching `bun_bundler::transpiler` and treat
-                // the inner OOM as a process-fatal alloc failure.
+                // shallowly here matching `bun_bundler::transpiler`.
                 let src = &jsc_vm.transpiler.get().options.macro_remap;
                 if src.is_empty() {
                     // Hot path: a module with no `--define`/`with { type: "macro" }`
-                    // remappings skips the per-entry re-key + per-value fallible
+                    // remappings skips the per-entry re-key + per-value
                     // `clone()` entirely.
                     bun_resolver::package_json::MacroMap::default()
                 } else {
                     let mut m = bun_resolver::package_json::MacroMap::default();
                     for (k, v) in src.iter() {
-                        m.insert(k, bun_core::handle_oom(v.clone()));
+                        m.insert(k, v.clone());
                     }
                     m
                 }
@@ -2047,9 +2066,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     opened_file: Some(&mut input_file),
                     macro_remappings,
                     jsx: options.jsx.clone(),
-                    emit_decorator_metadata: options.emit_decorator_metadata,
-                    experimental_decorators: options.experimental_decorators,
-                    use_define_for_class_fields: options.use_define_for_class_fields,
+                    ts_config: options.ts_config,
                     virtual_source,
                     data_url_body: Some(&mut data_url_body),
                     dont_bundle_twice: true,
@@ -2090,7 +2107,8 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 // Both the file-only and transpiled arms hit the same
                 // `parse_internal` body, so
                 // dispatch at runtime via the const-generic bool.
-                let return_file_only = disable_transpilying || loader == L::Json;
+                let return_file_only =
+                    disable_transpilying || matches!(loader, L::Json | L::Binary);
                 let parse_result: Option<ParseResult> = if DATA_ONLY {
                     // SAFETY: JS thread; a data file runs no script.
                     let transpiler = unsafe { &mut *transpiler };
@@ -2208,6 +2226,18 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     FetchFlags::Transpile => {}
                 }
 
+                if loader == L::Binary {
+                    return Ok(ResolvedSource {
+                        jsvalue_for_export: bun_jsc::JSUint8Array::from_bytes_copy(
+                            global_object,
+                            &source.contents,
+                        )?,
+                        source_url: input_specifier.create_if_different(path.text),
+                        tag: ResolvedSourceTag::ExportDefaultOnly,
+                        ..Default::default()
+                    });
+                }
+
                 if matches!(loader, L::Text)
                     && (DATA_ONLY || bun_jsc::compiled_program::compiled_program().is_some())
                 {
@@ -2313,6 +2343,11 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 // RuntimeTranspilerCache hit: skip print.
                 if let Some(mut entry) = cache.entry.take() {
                     use bun_jsc::runtime_transpiler_cache::ModuleType as CacheModuleType;
+                    let system = if entry.metadata.module_type == CacheModuleType::Cjs {
+                        ModuleSystem::CommonJs
+                    } else {
+                        ModuleSystem::Esm
+                    };
                     // Register the cached sourcemap so error
                     // stacks remap to original positions even on a cache hit.
                     jsc_vm.source_mappings.put_mappings(
@@ -2320,6 +2355,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         bun_core::MutableString {
                             list: core::mem::take(&mut entry.sourcemap).into_vec(),
                         },
+                        system,
                     );
                     // Rebuild the cached ESM record for the
                     // isolation source-provider cache (same shape as
@@ -2333,11 +2369,6 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         )
                     } else {
                         None
-                    };
-                    let system = if entry.metadata.module_type == CacheModuleType::Cjs {
-                        ModuleSystem::CommonJs
-                    } else {
-                        ModuleSystem::Esm
                     };
                     // Node compile cache hook (transpiler-cache-hit path); must
                     // read `output_code` before it is consumed below. UTF-16
@@ -2437,7 +2468,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     });
                 printer.ctx.reset();
                 {
-                    let mapper = jsc_vm.source_map_handler(&cache);
+                    let mapper = jsc_vm.source_map_handler(&cache, system);
                     let print_result = jsc_vm.transpiler.get().print_with_source_map(
                         // The arena of the AST, not that of the VM's transpiler.
                         &arena_guard.1,
@@ -2674,8 +2705,8 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
 
             // `export default <path string>`.
             use bun_jsc::resolved_source::Tag as ResolvedSourceTag;
-            if matches!(loader, L::Css) {
-                if bun_css::css_modules::is_module_path(path.text) {
+            if loader.is_css() || loader == L::Empty {
+                if bun_css::css_modules::is_module(loader, path.text) {
                     let exports = bun_removable_features::call_removable_or!(
                         Bundler,
                         Throw,
@@ -2690,6 +2721,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         jsc_vm,
                         global_object,
                         path.text,
+                        loader,
                         args.virtual_source,
                         args.log
                     )?;
@@ -2814,6 +2846,7 @@ fn css_module_exports(
     jsc_vm: &VirtualMachine,
     global: &JSGlobalObject,
     path_text: &[u8],
+    loader: Loader,
     virtual_source: Option<&bun_ast::Source<'_>>,
     log: &bun_ast::Log,
 ) -> crate::Result<JSValue> {
@@ -2823,7 +2856,7 @@ fn css_module_exports(
         Some(source) => std::borrow::Cow::Borrowed(&*source.contents),
         None => read(path_text, log).ok_or(crate::Error::ParseError)?.into(),
     };
-    let exports = match load_exports(&mut CssModuleHost(jsc_vm), path_text, &contents) {
+    let exports = match load_exports(&mut CssModuleHost(jsc_vm), path_text, loader, &contents) {
         Ok(exports) => exports,
         Err(Failure::StackOverflow) => return Err(global.throw_stack_overflow().into()),
         Err(Failure::Path(error)) => return Err(error.into()),
@@ -3045,7 +3078,7 @@ fn __bun_fetch_builtin_module(
     // A WebAssembly file is no module of the graph (`is_module_of_graph`): the loader of its path reads it from the executable (`contents_in_executable`).
     if let Some(file) = bun_standalone_graph::Graph::get_ref()
         .and_then(|graph| graph_file_of_key(graph, spec))
-        .filter(|file| is_module_of_graph(file, &jsc_vm.transpiler.get().options.loaders))
+        .filter(|file| is_module_of_graph(file, configured_loaders(jsc_vm)))
     {
         use bun_standalone_graph::StandaloneModuleGraph::ModuleFormat;
 
@@ -3156,6 +3189,11 @@ fn force_loader_from_api_u8(api_loader: u8) -> Option<Loader> {
         20 => Some(L::Json5),
         21 => Some(L::Md),
         22 => Some(L::Xml),
+        23 => Some(L::Binary),
+        24 => Some(L::Empty),
+        25 => Some(L::Copy),
+        26 => Some(L::LocalCss),
+        27 => Some(L::GlobalCss),
         // 254 = `_none`; everything else is open-tail.
         _ => None,
     }
@@ -3172,9 +3210,9 @@ pub(crate) fn loader_for_path(
     }
     let name = path.name();
     let ext = name.ext;
-    let result = loaders
-        .get(ext)
-        .copied()
+    let result = Loader::from_file_extension(name.filename, |ext| loaders.get(ext).copied())
+        // The bundler leaves such a file to the runtime.
+        .filter(|&loader| loader != Loader::Copy)
         .or_else(|| Loader::from_string(ext));
     if result.is_none() || result == Some(Loader::Json) {
         let str = name.filename;
@@ -3256,21 +3294,34 @@ fn graph_file_of_key(
 /// Whether `__bun_fetch_builtin_module` serves a file of the executable's graph. The loader of a WebAssembly file reads it, as it reads a file on disk.
 fn is_module_of_graph(
     file: &bun_standalone_graph::File,
-    loaders: &bun_ast::LoaderHashTable,
+    loaders: Option<&bun_ast::LoaderHashTable>,
 ) -> bool {
     match file.loader {
         Loader::Wasm => false,
         // What `type: "file"` or `--asset` embedded is a WebAssembly file by its name.
-        Loader::File => loader_for_path(&Fs::Path::init(file.name), loaders) != Some(Loader::Wasm),
+        Loader::File => {
+            let path = Fs::Path::init(file.name);
+            let loader = match loaders {
+                Some(loaders) => loader_for_path(&path, loaders),
+                None => Loader::from_string(path.name().ext),
+            };
+            loader != Some(Loader::Wasm)
+        }
         _ => true,
     }
+}
+
+/// `None` when nothing has needed the transpiler yet: reading them doesn't make it.
+fn configured_loaders(jsc_vm: &VirtualMachine) -> Option<&bun_ast::LoaderHashTable> {
+    let transpiler = jsc_vm.transpiler.get_if_made()?;
+    Some(&transpiler.options.loaders)
 }
 
 /// The contents of the file at `path` where the executable holds them, for `loader` to read. `None`: the file is on disk.
 fn contents_in_executable(
     path: &[u8],
     loader: Option<Loader>,
-    loaders: &bun_ast::LoaderHashTable,
+    loaders: Option<&bun_ast::LoaderHashTable>,
 ) -> Option<(std::borrow::Cow<'static, [u8]>, Contents)> {
     let written = match loader {
         Some(
@@ -3281,8 +3332,11 @@ fn contents_in_executable(
             | Loader::Yaml
             | Loader::Xml
             | Loader::Md
+            | Loader::Binary
             | Loader::Text
-            | Loader::Css,
+            | Loader::Css
+            | Loader::LocalCss
+            | Loader::GlobalCss,
         ) => bun_standalone_graph::find_written_file(path),
         _ => bun_standalone_graph::find_written_code(path),
     };
@@ -3327,7 +3381,7 @@ fn get_loader_and_virtual_source<'a>(
     };
     let mut virtual_source: Option<&'a bun_ast::Source<'a>> = None;
     let mut contents = Contents::OfFile;
-    let attribute_loader = type_attribute_str.and_then(Loader::from_string);
+    let attribute_loader = type_attribute_str.and_then(Loader::from_type_attribute);
     let suffix = match attribute_loader {
         Some(_) => None,
         None => options::ImportSuffix::find(query, loader),
@@ -3390,7 +3444,7 @@ fn get_loader_and_virtual_source<'a>(
             attribute_loader
                 .or_else(|| suffix.map(options::ImportSuffix::loader))
                 .or(loader),
-            &jsc_vm.transpiler.get().options.loaders,
+            Some(&jsc_vm.transpiler.get().options.loaders),
         )
     {
         *virtual_source_to_use = Some(bun_ast::Source {
@@ -3430,6 +3484,7 @@ fn get_loader_and_virtual_source<'a>(
     })
 }
 
+#[inline(never)]
 fn package_json_of<'a>(
     jsc_vm: &'a VirtualMachine,
     path: &Fs::Path<'_>,
@@ -3487,7 +3542,14 @@ pub(crate) extern "C" fn Bun__isESModuleByExtensionOrPackageType(
 ) -> bool {
     let path = path.to_utf8();
     let path = Fs::Path::init(path.slice());
-    let package_json = package_json_of(global.bun_vm(), &path);
+    // Only the code of `bun test` comes here.
+    let package_json = bun_removable_features::call_removable!(
+        FileResolution,
+        ReturnDefault,
+        package_json_of,
+        global.bun_vm(),
+        &path,
+    );
     module_type_of(&path, package_json) == ModuleType::Esm
 }
 
@@ -3543,6 +3605,8 @@ fn what_loading_gives(loader: Loader) -> Loaded {
         | Loader::Md => Loaded::Code,
         Loader::Sqlite | Loader::SqliteEmbedded | Loader::Html => Loaded::HostObject,
         Loader::Css
+        | Loader::LocalCss
+        | Loader::GlobalCss
         | Loader::File
         | Loader::Json
         | Loader::Jsonc
@@ -3552,6 +3616,9 @@ fn what_loading_gives(loader: Loader) -> Loaded {
         | Loader::Text
         | Loader::Yaml
         | Loader::Json5
+        | Loader::Binary
+        | Loader::Empty
+        | Loader::Copy
         | Loader::Xml => Loaded::Data,
     }
 }
@@ -3593,8 +3660,13 @@ fn loader_refusal_error<const DATA_ONLY: bool>(
     lr: &LoaderResult<'_>,
     log: &mut bun_ast::Log,
 ) -> Option<JSValue> {
-    let refusal =
-        refusal_of_what_loading_gives::<DATA_ONLY>(global, specifier, is_commonjs_require, loader)?;
+    let refusal = refusal_of_what_loading_gives::<DATA_ONLY>(
+        global,
+        specifier,
+        is_commonjs_require,
+        loader,
+        lr.is_main,
+    )?;
     let is_read_from_disk = loader.is_java_script_like()
         && lr.virtual_source.is_none()
         && !lr.path.text.starts_with(b"data:")
@@ -3613,6 +3685,7 @@ fn refusal_of_what_loading_gives<const DATA_ONLY: bool>(
     specifier: &bun_core::String,
     is_commonjs_require: bool,
     loader: Loader,
+    is_main: bool,
 ) -> Option<JSValue> {
     if !DATA_ONLY && bun_jsc::compiled_program::compiled_program().is_none() {
         return None;
@@ -3632,10 +3705,24 @@ fn refusal_of_what_loading_gives<const DATA_ONLY: bool>(
     if loaded == Loaded::Data {
         return None;
     }
+    // A test run bundles no pages: what serves one reads it from disk, as in plain `bun test`.
+    if !DATA_ONLY
+        && loader == Loader::Html
+        && bun_jsc::virtual_machine::isBunTest.load(core::sync::atomic::Ordering::Relaxed)
+    {
+        return None;
+    }
     // Whether an executable holds a native addon is a matter of how it is packaged, which a test run cannot know.
     if loader == Loader::Napi
         && (bun_jsc::compiled_program::lets_test_run_load_addon(global, specifier)
             || bun_jsc::compiled_program::is_file_in_executable(specifier))
+    {
+        return None;
+    }
+    // As an entry point it loads as wasi-runner.js, which is code.
+    if loader == Loader::Wasm
+        && !is_main
+        && bun_jsc::compiled_program::has_web_assembly_file(specifier)
     {
         return None;
     }
@@ -3818,6 +3905,15 @@ fn transpile_file<const DATA_ONLY: bool>(
         return ptr::null_mut();
     }
 
+    if !DATA_ONLY
+        && jsc_vm.use_isolation_source_provider_cache()
+        && lr.virtual_source.is_none()
+        && lr.loader.is_none_or(|it| it.is_java_script_like())
+    {
+        let files = &jsc_vm.module_loader.source_files;
+        files.note_load(_specifier.slice(), lr.path.text);
+    }
+
     let module_type = module_type_of(&lr.path, lr.package_json);
     let pkg_name: Option<&[u8]> = lr
         .package_json
@@ -3918,7 +4014,13 @@ fn transpile_file<const DATA_ONLY: bool>(
             break 'loader l;
         }
         let (has_loaded, is_in_preload) = (jsc_vm.has_loaded.get(), jsc_vm.is_in_preload.get());
-        if has_loaded || is_in_preload {
+        // The main module of an executable does not set `has_loaded`.
+        let is_copied_into_executable = || {
+            bun_standalone_graph::Graph::get_ref()
+                .and_then(|graph| graph.find_asset_under_root(lr.path.text))
+                .is_some_and(|file| file.loader == Loader::Copy)
+        };
+        if has_loaded || is_in_preload || is_copied_into_executable() {
             // Extensionless files in this context are treated as the JS loader.
             if lr.path.name().ext.is_empty() || lr.path.text.starts_with(b"data:") {
                 break 'loader Loader::Tsx;
@@ -4069,7 +4171,12 @@ pub(crate) fn transpile_as_loaded(
         flags: FetchFlags::Transpile,
         extra: &extra,
     };
-    transpile_source_code::<false>(jsc_vm, &args).ok()
+    let transpiled = transpile_source_code::<false>(jsc_vm, &args).ok()?;
+    if !transpiled.is_commonjs_module {
+        // The file has run, as compiled code.
+        jsc_vm.source_mappings.store_waiting(path);
+    }
+    Some(transpiled)
 }
 
 /// BunCompiledModules.cpp. An error of the class that `bun run` throws at the import of a file of data that its parser refuses, with the place that the parser named at the build. Empty where the build kept nothing under the path.
@@ -4124,11 +4231,10 @@ pub(crate) extern "C" fn Bun__compiledProgramDataFileIsPrintedAsJavaScript(
     path: &bun_core::String,
 ) -> bool {
     let path = path.to_utf8();
-    let loaders = &global.bun_vm().transpiler.get().options.loaders;
-    matches!(
-        loader_for_path(&Fs::Path::init(path.slice()), loaders),
-        Some(Loader::Text | Loader::Md)
-    )
+    let path = Fs::Path::init(path.slice());
+    let loader =
+        (global.bun_vm().transpiler).with_loaders(|loaders| loader_for_path(&path, loaders));
+    matches!(loader, Some(Loader::Text | Loader::Md))
 }
 
 /// Where the bytes of a module are, by the path that the loader gave it, for `Bun__webAssemblyModuleSourceOfFile` to read them again.
@@ -4219,8 +4325,7 @@ fn compile_web_assembly_module_source(
             }
         }
         Some(ModuleSourceBytes::InFile) => {
-            let loaders = &vm.transpiler.get().options.loaders;
-            match contents_in_executable(path, Some(Loader::Wasm), loaders) {
+            match contents_in_executable(path, Some(Loader::Wasm), configured_loaders(vm)) {
                 Some((contents, _)) => contents,
                 None => match bun_sys::File::read_from(bun_sys::Fd::cwd(), path) {
                     Ok(contents) => Cow::Owned(contents),
@@ -4352,73 +4457,312 @@ pub(crate) extern "C" fn Bun__transpileVirtualModule(
 /// The filename is a hash of the contents, so every `dlopen()` of the same
 /// embedded library — across calls, Worker VMs, and restarts — shares one
 /// file instead of leaking a copy per call (#29585). Returns `None` when the
-/// input is empty, absent from the graph, or a filesystem step fails.
-pub(crate) fn resolve_embedded_file(input_path: &[u8], extname: &[u8]) -> Option<bun_paths::Path> {
+/// input is empty or absent from the graph.
+pub(crate) fn resolve_embedded_file(
+    input_path: &[u8],
+    extname: &[u8],
+) -> bun_sys::Result<Option<bun_paths::Path>> {
     if input_path.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     if let Some(path) = bun_standalone_graph::find_written_code(input_path) {
-        return Some(bun_paths::Path::from(&path));
+        return Ok(Some(bun_paths::Path::from(&path)));
     }
-    let file = bun_standalone_graph::Graph::get_ref()?.find_library(input_path)?;
-    let file_contents: &[u8] = file.contents();
+    let graph = bun_standalone_graph::Graph::get_ref();
+    let Some(file) = graph.and_then(|graph| graph.find_library(input_path)) else {
+        return Ok(None);
+    };
+    let contents = file.contents();
+    // 0600: the file persists, only the owning euid ever dlopens it, and the
+    // embedded bytes may come from a binary that is not world-readable.
+    let written = write_embedded_file(contents, extname, 0o600);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let written = written.or_else(|err| copy_embedded_library_to_memory(contents).ok_or(err));
+    written.map(Some)
+}
 
+/// The message of `ERR_DLOPEN_FAILED` where `resolve_embedded_file` fails.
+pub(crate) fn describe_unwritten_library(err: &bun_sys::Error) -> String {
+    let (code, label) = err.uv_code_label().unwrap_or(("EUNKNOWN", "unknown error"));
+    format!(
+        "{code}: {label}, {} '{}'. Bun writes the libraries of an executable to {} before it loads them. Set BUN_TMPDIR or TMPDIR to another folder",
+        <&'static str>::from(err.syscall),
+        bstr::BStr::new(&err.path),
+        bstr::BStr::new(Fs::RealFS::tmpdir_path()),
+    )
+}
+
+/// A process can't be started from a file in the executable: this one is written to the folder for temporary files.
+/// An error says where in `dest`. No other error of a spawn has that, and node:child_process knows it by this.
+pub(crate) fn write_embedded_program(path: &[u8]) -> bun_sys::Result<Option<bun_paths::Path>> {
+    let graph = bun_standalone_graph::Graph::get_ref().filter(|_| bun_paths::is_absolute(path));
+    let file = graph.and_then(|graph| graph.find_library(path));
+    // The code of the executable itself, as in `process.argv[1]`, is no program.
+    let Some(file) = file.filter(|file| !file.loader.is_javascript_like()) else {
+        return Ok(None);
+    };
+    let extension = bun_paths::extension(path);
+    let extname = match cfg!(windows) {
+        true => extension.strip_prefix(b".").unwrap_or(extension),
+        false => b"exe",
+    };
+    write_embedded_file(file.contents(), extname, 0o700)
+        .map(Some)
+        .map_err(|err| err.with_path_dest(path, &err.path))
+}
+
+/// What a spawn throws where `write_embedded_program` fails.
+pub(crate) fn describe_unwritten_program(err: &bun_sys::Error) -> bun_jsc::SystemError {
+    let mut described = bun_jsc::SystemError::from(err.to_system_error());
+    let message = format!(
+        "{}. Bun writes the programs of an executable to {} before it starts them. Set BUN_TMPDIR or TMPDIR to another folder",
+        described.message,
+        bstr::BStr::new(Fs::RealFS::tmpdir_path()),
+    );
+    described.message = bun_core::String::clone_utf8(message.as_bytes());
+    described
+}
+
+/// Where the folder for temporary files is missing or can't be written. A folder that is mounted noexec says that no file
+/// of the program's may be run, so nothing goes around that.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cold]
+fn copy_embedded_library_to_memory(contents: &[u8]) -> Option<bun_paths::Path> {
+    // One file for a library, which the loader then loads only once.
+    static COPIES: bun_threading::Guarded<Vec<(u64, bun_sys::Fd)>> =
+        bun_threading::Guarded::new(Vec::new());
+
+    if is_tmpdir_mounted_noexec() || !bun_sys::exists(b"/proc/self/fd") {
+        return None;
+    }
+    let hash = bun_wyhash::hash(contents);
+    let mut copies = COPIES.lock();
+    let known = copies.iter().find(|copy| copy.0 == hash);
+    let descriptor = match known.map(|copy| copy.1) {
+        Some(descriptor) => descriptor,
+        None => {
+            let flags = bun_sys::MemfdFlags::Executable;
+            let descriptor = bun_sys::memfd_create(c"bun-embedded-library".into(), flags).ok()?;
+            let file = bun_sys::File::from_fd(descriptor);
+            file.write_all(contents).ok()?;
+            let descriptor = file.into_raw();
+            copies.push((hash, descriptor));
+            descriptor
+        }
+    };
+    let path = format!("/proc/self/fd/{}", descriptor.native());
+    Some(bun_paths::Path::from(path.as_bytes()))
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn is_tmpdir_mounted_noexec() -> bool {
+    let path = bun_core::ZBox::from_bytes(Fs::RealFS::tmpdir_path());
+    let mut stat = core::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: the path ends with NUL, and a call that succeeds has written `stat`.
+    unsafe {
+        libc::statvfs(path.as_ptr().cast(), stat.as_mut_ptr()) == 0
+            && stat.assume_init().f_flag & libc::ST_NOEXEC != 0
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+fn is_tmpdir_mounted_noexec() -> bool {
+    false
+}
+
+/// A random number that stays the same for this process and all its threads.
+fn number_of_process() -> u64 {
+    static NUMBER: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *NUMBER.get_or_init(bun_core::fast_random)
+}
+
+/// Writes a file that other threads and processes may be writing too: under a name of its own, made by `name_own`, and `rename`
+/// puts it in its place. `None`: the whole file is in its place. Otherwise that can't be taken, and the file is where it was written.
+fn write_beside_others(
+    folder: bun_sys::Fd,
+    contents: &[u8],
+    mode: bun_sys::Mode,
+    name_own: &dyn Fn(&str) -> bun_core::ZBox,
+    rename: &dyn Fn(&bun_core::ZStr) -> bun_sys::Result<()>,
+    is_in_place: &dyn Fn() -> bool,
+) -> bun_sys::Result<Option<bun_sys::UnlinkOnDrop<bun_core::ZBox>>> {
+    #[cfg(unix)]
+    use bun_sys::close_on_fork::File;
+    use bun_sys::{E, O, UnlinkOnDrop};
+    use core::sync::atomic::{AtomicU32, Ordering};
+    #[cfg(windows)]
+    type File = bun_sys::File;
+    static FILES: AtomicU32 = AtomicU32::new(0);
+
+    let mut further_tries = 0..16;
+    loop {
+        // The threads of a process draw the same random numbers, and two containers that share the folder have processes of one id.
+        let own = name_own(&format!(
+            "{:x}-{:x}-{:016x}",
+            std::process::id(),
+            FILES.fetch_add(1, Ordering::Relaxed),
+            bun_core::fast_random()
+        ));
+        let flags = O::CREAT | O::EXCL | O::CLOEXEC | O::WRONLY;
+        let file = match File::openat(folder, &own, flags, mode) {
+            Err(err) if err.get_errno() == E::EEXIST && further_tries.next().is_some() => continue,
+            created => created?,
+        };
+        let written = UnlinkOnDrop::new(folder, own);
+        let is_complete = file.write_all(contents);
+        // Closed before others find it, in the children of other threads too: no process starts from a file that is open for writing.
+        drop(file);
+        is_complete?;
+        let Err(err) = rename(&written) else {
+            written.keep();
+            return Ok(None);
+        };
+        // Windows replaces no program that runs. Another process has put it there then.
+        if is_in_place() {
+            return Ok(None);
+        }
+        if err.get_errno() != E::ENOENT {
+            return Ok(Some(written));
+        }
+        // Something has removed it.
+        if further_tries.next().is_none() {
+            return Err(err);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn write_embedded_file(
+    file_contents: &[u8],
+    extname: &[u8],
+    mode: bun_sys::Mode,
+) -> bun_sys::Result<bun_paths::Path> {
     // `.bun-{uid}-{wyhash(contents)}.{ext}`: the hash dedupes; the uid keeps
     // users on a shared `/tmp` from colliding.
     let content_hash = bun_wyhash::hash(file_contents);
     let uid = extract_owner_uid();
-    let mut canonical_name_buf = [0u8; 64];
-    let canonical_name = bun_core::fmt::buf_print_z(
-        &mut canonical_name_buf,
-        format_args!(
-            ".bun-{}-{:x}.{}",
-            uid,
-            content_hash,
-            bun_core::fmt::s(extname)
-        ),
-    )
-    .ok()?;
+    let extname = bstr::BStr::new(extname);
+    let canonical_name =
+        bun_core::ZBox::from_vec(format!(".bun-{uid}-{content_hash:x}.{extname}").into_bytes());
+    let name_of_process = format!(
+        ".bun-{uid}-{content_hash:x}-{:x}.{extname}",
+        number_of_process()
+    );
+    let name_of_process = bun_core::ZBox::from_vec(name_of_process.into_bytes());
 
-    // Reuse the canonical file from a previous run if it is still ours with
-    // the right size. `lstatat` so a planted symlink fails the ISREG check
-    // instead of being followed.
-    let tmpdir = Fs::FileSystem::get().tmpdir().ok()?;
+    let tmpdir = Fs::FileSystem::get()
+        .tmpdir()
+        .map_err(|err| err.with_path(Fs::RealFS::tmpdir_path()))?;
     let tmpdir_fd: bun_sys::Fd = tmpdir.fd;
     let in_tmpdir = |name: &[u8]| {
         bun_paths::Path::resolve(&[bun_core::top_level_dir(), Fs::RealFS::tmpdir_path(), name])
     };
-    if let Ok(st) = bun_sys::lstatat(tmpdir_fd, canonical_name) {
+    // `lstatat` so a planted symlink fails the ISREG check instead of being
+    // followed.
+    let is_whole_and_ours = |name: &bun_core::ZStr| {
+        let Ok(st) = bun_sys::lstatat(tmpdir_fd, name) else {
+            return false;
+        };
         let size_ok = st.st_size as usize == file_contents.len();
-        #[cfg(unix)]
         let ours = st.st_uid == uid && bun_sys::S::ISREG(st.st_mode as u32);
-        #[cfg(windows)]
-        let ours = true;
-        // A relative one is in the working directory, where a file of ours can have any author.
-        if size_ok && ours && bun_paths::is_absolute(Fs::RealFS::tmpdir_path()) {
-            return Some(in_tmpdir(canonical_name));
-        }
+        size_ok && ours
+    };
+    // Reuse the canonical file from a previous run if it is still there.
+    // A relative one is in the working directory, where a file of ours can have any author.
+    let is_in_place =
+        || bun_paths::is_absolute(Fs::RealFS::tmpdir_path()) && is_whole_and_ours(&canonical_name);
+    if is_in_place() {
+        return Ok(in_tmpdir(canonical_name.as_bytes()));
+    }
+    if is_whole_and_ours(&name_of_process) {
+        return Ok(in_tmpdir(name_of_process.as_bytes()));
     }
 
-    // Write to a unique scratch name, then atomically rename it into place.
-    let mut scratch_buf = bun_paths::path_buffer_pool::get();
-    let scratch_name = Fs::FileSystem::tmpname(extname, &mut scratch_buf[..], content_hash).ok()?;
-
-    // 0600: the file persists, only the owning euid ever dlopens it, and the
-    // embedded bytes may come from a binary that is not world-readable.
-    let tmpfile = bun_sys::Tmpfile::create_with_mode(tmpdir_fd, scratch_name, 0o600).ok()?;
-    tmpfile.file.write_all(file_contents).ok()?;
-
-    // On sticky `/tmp` the rename fails EACCES/EPERM when another user owns
-    // the destination; fall back to the scratch file.
-    let final_name = match tmpfile.finish(canonical_name) {
-        Ok(()) => canonical_name,
-        Err((_, scratch)) => {
-            scratch.keep();
-            scratch_name
-        }
+    let elsewhere = write_beside_others(
+        tmpdir_fd,
+        file_contents,
+        mode,
+        &|own| bun_core::ZBox::from_vec(format!(".bun-{own}.{extname}").into_bytes()),
+        &|written| bun_sys::renameat(tmpdir_fd, written, tmpdir_fd, &canonical_name),
+        &is_in_place,
+    )
+    .or_else(|err| match is_in_place() {
+        true => Ok(None),
+        false => Err(err.with_path(in_tmpdir(canonical_name.as_bytes()).as_bytes())),
+    })?;
+    let Some(written) = elsewhere else {
+        return Ok(in_tmpdir(canonical_name.as_bytes()));
     };
-    Some(in_tmpdir(final_name))
+    // On sticky `/tmp` the rename fails EACCES/EPERM when another user owns
+    // the destination. This process keeps one file then, under a name that it finds again.
+    if bun_sys::renameat(tmpdir_fd, &written, tmpdir_fd, &name_of_process).is_ok() {
+        written.keep();
+    } else if !is_whole_and_ours(&name_of_process) {
+        return Ok(in_tmpdir(written.keep().as_bytes()));
+    }
+    Ok(in_tmpdir(name_of_process.as_bytes()))
+}
+
+/// The files lie in a folder of the user's own, and so do the libraries that a program looks for beside itself.
+#[cfg(windows)]
+fn write_embedded_file(
+    file_contents: &[u8],
+    extname: &[u8],
+    mode: bun_sys::Mode,
+) -> bun_sys::Result<bun_paths::Path> {
+    let folder = make_or_find_folder_for_embedded_files()?;
+    let extname = bstr::BStr::new(extname);
+    let in_folder = |name: String| bun_paths::Path::resolve(&[folder.as_bytes(), name.as_bytes()]);
+    let path = in_folder(format!("{:x}.{extname}", bun_wyhash::hash(file_contents)));
+    let is_whole = || {
+        bun_sys::lstat(&path).is_ok_and(|it| {
+            bun_sys::S::ISREG(it.st_mode as u32) && it.st_size as usize == file_contents.len()
+        })
+    };
+    if is_whole() {
+        return Ok(path);
+    }
+    let elsewhere = write_beside_others(
+        bun_sys::Fd::cwd(),
+        file_contents,
+        mode,
+        &|own| bun_core::ZBox::from_bytes(in_folder(format!("{own}.{extname}")).as_bytes()),
+        &|written| bun_sys::rename(written, &path),
+        &is_whole,
+    );
+    match elsewhere {
+        Ok(None) => Ok(path),
+        Ok(Some(written)) => Ok(bun_paths::Path::from(written.keep().as_bytes())),
+        Err(_) if is_whole() => Ok(path),
+        Err(err) => Err(err.with_path(path.as_bytes())),
+    }
+}
+
+/// In the folder for temporary files, one that only this user can access. Where the usual name is taken, the process has its own.
+#[cfg(windows)]
+fn make_or_find_folder_for_embedded_files() -> bun_sys::Result<bun_paths::Path> {
+    let tmpdir = Fs::RealFS::tmpdir_path();
+    Fs::FileSystem::get()
+        .tmpdir()
+        .map_err(|err| err.with_path(tmpdir))?;
+    let uid = extract_owner_uid();
+    let in_tmpdir = |name: String| {
+        bun_paths::Path::resolve(&[bun_core::top_level_dir(), tmpdir, name.as_bytes()])
+    };
+    let folder = in_tmpdir(format!(".bun-{uid}"));
+    // A relative one is in the working directory, where a folder of ours can have any author.
+    if bun_paths::is_absolute(tmpdir) && make_or_find_private_folder(folder.as_bytes(), uid) {
+        return Ok(folder);
+    }
+    let folder_of_process = in_tmpdir(format!(".bun-{uid}-{:x}", number_of_process()));
+    if make_or_find_private_folder(folder_of_process.as_bytes(), uid) {
+        return Ok(folder_of_process);
+    }
+    Err(
+        bun_sys::Error::from_code(bun_sys::E::EACCES, bun_sys::Tag::mkdir)
+            .with_path(folder_of_process.as_bytes()),
+    )
 }
 
 /// euid, not uid: `open(2)` sets the new file's owner to euid, so a
@@ -4446,13 +4790,12 @@ fn make_or_find_private_folder(path: &[u8], uid: u32) -> bool {
 
 #[cfg(windows)]
 fn make_or_find_private_folder(path: &[u8], _uid: u32) -> bool {
-    bun_sys::windows::private_folder::make_or_find(path)
+    // Where others can make folders too, only a new one is taken.
+    bun_sys::windows::private_folder::make_or_find(path, !Fs::RealFS::is_tmpdir_closed())
 }
 
 /// An addon may load libraries by a path relative to itself (`$ORIGIN/../lib`, `@loader_path/../lib`).
 fn write_next_to_libraries(addon_path: &[u8]) -> Option<Vec<u8>> {
-    use bun_sys::O;
-
     let graph = bun_standalone_graph::Graph::get_ref()?;
     let addon = graph.find_library(addon_path)?;
     let mut files: Vec<(&[u8], &[u8])> = graph.preserved_shared_libraries().collect();
@@ -4467,15 +4810,19 @@ fn write_next_to_libraries(addon_path: &[u8]) -> Option<Vec<u8>> {
 
     let uid = extract_owner_uid();
     let name = format!(".bun-{uid}-{hash:x}");
+    let tmpdir = Fs::RealFS::tmpdir_path();
     let persistent_folder =
-        bun_paths::Path::from_parts(&[Fs::RealFS::tmpdir_path(), name.as_bytes()]).to_vec();
+        bun_paths::Path::resolve(&[bun_core::top_level_dir(), tmpdir, name.as_bytes()]).to_vec();
     let per_process_folder = [
         &persistent_folder[..],
-        format!("-{:x}", bun_core::fast_random()).as_bytes(),
+        format!("-{:x}", number_of_process()).as_bytes(),
     ]
     .concat();
-    let folder = [persistent_folder, per_process_folder]
+    // A relative one is in the working directory, where a folder of ours can have any author.
+    let persistent_folder = bun_paths::is_absolute(tmpdir).then_some(persistent_folder);
+    let folder = persistent_folder
         .into_iter()
+        .chain([per_process_folder])
         .find(|folder| make_or_find_private_folder(folder, uid))?;
     let written_path = |path: &[u8]| {
         let mut written = bun_paths::Path::from(&folder);
@@ -4501,27 +4848,22 @@ fn write_next_to_libraries(addon_path: &[u8]) -> Option<Vec<u8>> {
             0o700,
         )
         .ok()?;
-        let scratch = bun_core::ZBox::from_vec(
-            [
-                to.as_bytes(),
-                format!(".{:x}", bun_core::fast_random()).as_bytes(),
-            ]
-            .concat(),
+        let elsewhere = write_beside_others(
+            bun_sys::Fd::cwd(),
+            contents,
+            0o600,
+            &|own| bun_core::ZBox::from_vec([to.as_bytes(), b".", own.as_bytes()].concat()),
+            &|written| bun_sys::rename(written, &to),
+            &is_written,
         );
-        let flags = O::WRONLY | O::CREAT | O::EXCL;
-        let scratch = bun_sys::Tmpfile::open(bun_sys::Fd::cwd(), scratch, flags, 0o600).ok()?;
-        let is_complete = scratch.file.write_all(contents).is_ok();
-        let scratch = scratch.close();
-        if is_complete && bun_sys::rename(&scratch, &to).is_ok() {
-            scratch.keep();
-        } else if !is_written() {
+        if !matches!(elsewhere, Ok(None)) && !is_written() {
             return None;
         }
     }
     Some(written_path(addon.name).to_vec())
 }
 
-/// Support embedded .node files. `Dead` when `path` is not an embedded file.
+/// Support embedded .node files. `Dead` when `path` is not an embedded file, or when this throws.
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn Bun__resolveEmbeddedNodeFile(path: &bun_core::String) -> bun_core::String {
     bun_jsc::mark_binding();
@@ -4529,13 +4871,93 @@ pub(crate) extern "C" fn Bun__resolveEmbeddedNodeFile(path: &bun_core::String) -
         return bun_core::String::DEAD;
     }
     let input_path = path.to_utf8();
-    if let Some(path) = write_next_to_libraries(input_path.slice()) {
+    let graph = bun_standalone_graph::Graph::get_ref();
+    let installed = graph.and_then(|graph| graph.find_installed_addon(input_path.slice()));
+    if let Some(path) = installed.or_else(|| write_next_to_libraries(input_path.slice())) {
         return bun_core::String::clone_utf8(&path);
     }
     match resolve_embedded_file(input_path.slice(), b"node") {
-        Some(path) => bun_core::String::clone_utf8(&path),
-        None => bun_core::String::DEAD,
+        Ok(Some(path)) => bun_core::String::clone_utf8(&path),
+        Ok(None) => bun_core::String::DEAD,
+        Err(err) => {
+            let message = describe_unwritten_library(&err);
+            let code = bun_jsc::ErrCode::ERR_DLOPEN_FAILED;
+            let global = VirtualMachine::get().global();
+            let _ = global.err(code, format_args!("{message}")).throw();
+            bun_core::String::DEAD
+        }
     }
+}
+
+/// Loads the libraries that `write_next_to_libraries` wrote beside an addon, which then finds them by name. It may look for
+/// one through a symbolic link, as in pnpm's `node_modules`, and an executable has no links. Returns whether there are any.
+#[cfg(unix)]
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn Bun__loadLibrariesBesideAddon(
+    name: &bun_core::String,
+    written_path: &bun_core::String,
+) -> bool {
+    use bun_sys::{DynLib, RTLD};
+
+    let Some(graph) = bun_standalone_graph::Graph::get_ref() else {
+        return false;
+    };
+    let Some(addon) = graph.find_library(name.to_utf8().slice()) else {
+        return false;
+    };
+    let written_path = written_path.to_utf8();
+    let Some(folder) = written_path.slice().strip_suffix(addon.name) else {
+        return false;
+    };
+    let mut waiting: Vec<bun_core::ZBox> = graph
+        .preserved_shared_libraries()
+        .map(|(path, _)| bun_core::ZBox::from_vec([folder, path].concat()))
+        .collect();
+    let has_libraries = !waiting.is_empty();
+    // One may need another, so as long as some load, the rest are tried again.
+    loop {
+        let count = waiting.len();
+        waiting.retain(|library| {
+            // SAFETY: the program brings its libraries, as it brings the addon that needs them.
+            let loaded = unsafe { DynLib::open_with_flags(library, RTLD::LAZY) };
+            loaded.map(DynLib::leak).is_none()
+        });
+        if waiting.is_empty() || waiting.len() == count {
+            return has_libraries;
+        }
+    }
+}
+
+/// What to add to the error of an addon that can't be loaded, if it's a file of the executable and the folder for temporary
+/// files is at fault. `is_written`: `Bun__resolveEmbeddedNodeFile` has given a path.
+#[cfg(unix)]
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn Bun__describeUnusableTmpdir(
+    path: &bun_core::String,
+    is_written: bool,
+) -> bun_core::String {
+    let Some(graph) = bun_standalone_graph::Graph::get_ref() else {
+        return bun_core::String::DEAD;
+    };
+    if graph.find_library(path.to_utf8().slice()).is_none() {
+        return bun_core::String::DEAD;
+    }
+    let tmpdir = Fs::RealFS::tmpdir_path();
+    let is_whole = is_written && graph.preserved_shared_libraries().next().is_none();
+    let reason = if is_tmpdir_mounted_noexec() {
+        "is mounted noexec"
+    } else if !is_whole
+        && bun_sys::access(&bun_core::ZBox::from_bytes(tmpdir), bun_sys::posix::W_OK).is_err()
+    {
+        "can't be written"
+    } else {
+        return bun_core::String::DEAD;
+    };
+    let text = format!(
+        ". Bun writes the addons of an executable to {} before it loads them, and this folder {reason}. Set BUN_TMPDIR or TMPDIR to another one",
+        bun_core::fmt::s(tmpdir)
+    );
+    bun_core::String::clone_utf8(text.as_bytes())
 }
 
 /// C++ entry point: if `specifier` names a builtin module, writes its resolved

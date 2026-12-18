@@ -40,7 +40,7 @@ from = "sched::pick"
 never = ["std::vec::Vec::push"]
 ```
 
-`disabled` takes a lint name or a whole family. A few lints are off until their `*-enabled` key is set. The keys are documented in [`src/lib.rs`](src/lib.rs) and [`world/src/lints/mod.rs`](world/src/lints/mod.rs).
+`disabled` takes a lint name or a whole family. A few lints are off until their `*-enabled` key is set. The keys are documented in [`src/lib.rs`](src/lib.rs) and [`world/src/lints/mod.rs`](world/src/lints/mod.rs), those of `pending-errors` in [`world/src/pending/rules.rs`](world/src/pending/rules.rs).
 
 ## Baseline
 
@@ -54,6 +54,8 @@ baseline = "mordant-baseline.toml"
 ```sh
 MORDANT_BASELINE_WRITE=1 cargo mordant --workspace
 ```
+
+In one file, branches that change neighbouring lines conflict. If the name is that of a directory (`mkdir mordant-baseline`, `baseline = "mordant-baseline"`), it gets a small file for each lint and file. Commit the `.keep` in it, so that git keeps the directory when the last finding is fixed.
 
 The baseline holds a count, not which findings. So a file that goes over shows every finding of that lint, with the count the baseline allows: the new one is among them.
 
@@ -71,27 +73,40 @@ cargo mordant --workspace --keep-going --deny-stale-baseline
 
 ## Lints
 
-There are 55, in families. Each family is a lint group, so `#![allow(mordant_naming)]` silences every naming lint. `cargo mordant --list` describes each in a line, and [`ui/`](ui) has examples.
+There are 78, in families. Each family is a lint group, so `#![allow(mordant_naming)]` silences every naming lint. `cargo mordant --list` describes each in a line, and [`ui/`](ui) has examples.
 
 | Family         | Group                 | Lints |
 | -------------- | --------------------- | ----- |
-| State          | `mordant_state`       | `options_as_enum` `bool_cluster` `runtime_typestate` `always_unwrapped_option` `derived_field` `field_valid_only_when` `bool_beside_option` `option_bool_as_enum` `bool_tags_result` `parallel_vecs` `parallel_params` `stringly_state` `tuple_wants_struct` `some_still_unchecked` |
-| Checks         | `mordant_checks`      | `unchecked_construction` `defaulted_failure` `unchecked_input_len` `guard_blind_to_action` `stale_across_reentry` `error_collapsed_to_bool` `narrowed_two_ways` `cast_bypasses_from` `sentinel_integer` `bound_checked_only_in_debug` |
-| Errors         | `mordant_errors`      | `stringly_error` `stringified_error` `discarded_error` `unread_error_variant` |
-| Enums          | `mordant_enums`       | `wildcard_over_own_enum` `param_wider_than_callers` `return_wider_than_body` `enum_collapsed_to_bool` `bool_named_like_variant` |
-| Duplication    | `mordant_duplication` | `same_match_twice` `reimplemented_helper` `duplicate_body` `generic_body_not_generic` `const_param_copies_code` |
+| State          | `mordant_state`       | `options_as_enum` `bool_cluster` `runtime_typestate` `always_unwrapped_option` `derived_field` `field_valid_only_when` `bool_beside_option` `option_bool_as_enum` `bool_tags_result` `parallel_vecs` `parallel_params` `stringly_state` `number_as_enum` `tuple_wants_struct` `some_still_unchecked` `null_means_absent` `padded_option` |
+| Checks         | `mordant_checks`      | `unchecked_construction` `defaulted_failure` `unchecked_input_len` `guard_blind_to_action` `stale_across_reentry` `error_collapsed_to_bool` `narrowed_two_ways` `cast_bypasses_from` `sentinel_integer` `bound_checked_only_in_debug` `tested_then_unwrapped` `tested_then_indexed` `tested_then_asserted` `found_then_looked_up` |
+| Errors         | `mordant_errors`      | `stringly_error` `stringified_error` `discarded_error` `unread_error_variant` `error_never_returned` `failure_as_success` `pending_error_dropped` `pending_error_panics` `error_wrapper_escapes` `promise_abandoned` |
+| Enums          | `mordant_enums`       | `wildcard_over_own_enum` `param_wider_than_callers` `return_wider_than_body` `enum_collapsed_to_bool` `bool_named_like_variant` `unhandled_variant` |
+| Duplication    | `mordant_duplication` | `same_match_twice` `reimplemented_helper` `duplicate_body` `generic_body_not_generic` `const_param_copies_code` `forgotten_field` `one_sided_call` `repeated_condition` |
 | Naming         | `mordant_naming`      | `bare_bool_args` `arg_named_like_other_param` `interchangeable_aliases` `index_of_other_kind` `unit_mismatch` `bool_picks_one_of_two` |
 | Keys and locks | `mordant_keys_locks`  | `key_not_identity` `insert_then_unwrap` `lock_order` `lock_taken_twice` |
 | Comments       | `mordant_comments`    | `stale_safety_comment` `stale_panic_message` |
-| Unsafe         | `mordant_unsafe`      | `safe_fn_returns_shared_mut` `unsafe_send_covers_more_than_pointers` `freed_while_borrowed` |
-| Unused         | `mordant_unused`      | `unused_pub` |
+| Unsafe         | `mordant_unsafe`      | `safe_fn_returns_shared_mut` `unsafe_send_covers_more_than_pointers` `freed_while_borrowed` `leaked_on_exit` |
+| Size           | `mordant_size`        | `compressible_embed` `wide_table` |
+| Unused         | `mordant_unused`      | `unused_pub` `never_read` `never_set` `variant_never_arrives` |
 | Custom         | `mordant_custom`      | `forbidden_reach` |
 
 ### Workspace lints
 
 Most lints see one crate at a time. The ones that `cargo mordant --list-workspace-lints` names see every crate and every `--target` of the run at once: each compilation records its types and control flow, and the lints in [`world/`](world) read the records once cargo is done.
 
-They take a `pub` item of a library to have users that they cannot see, unless its package has `publish = false` or `mordant.toml` has `closed-workspace = true`. Code under a `cfg`, feature or profile that the run does not build is not seen, and neither are tests. They do not follow a panic, and they take a `debug_assert!` at its word. `#[expect]` acts as `#[allow]` for these lints.
+They take a `pub` item of a library to have users that they cannot see, unless its package has `publish = false` or `mordant.toml` has `closed-workspace = true`. Code under a `cfg`, feature or profile that the run does not build is not seen, and neither are tests. The `mordant_unused` ones read such code as text, and stay quiet about a name that it mentions. They do not follow a panic, and they take a `debug_assert!` at its word. `#[expect]` acts as `#[allow]` for these lints.
+
+`forgotten_field` needs no configuration. It can be told which functions have to let go of everything of some types, and which fields it should not ask for:
+
+```toml
+[mordant]
+fields-left-out-on-purpose = ["Table::shared"]
+
+[[mordant.full-resets]]
+by = ["Table::turn_over"] # writes each field
+of = ["Table"]            # of these types
+holding = ["Seat"]        # that owns one of these
+```
 
 ## Develop
 

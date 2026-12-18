@@ -77,7 +77,7 @@ impl PercentEncoding {
             | b'='
             | b':'
             | b'@' => true,
-            b'%' => str.len() >= 3 && str[1].is_ascii_hexdigit() && str[2].is_ascii_hexdigit(),
+            b'%' => matches!(str, [_, a, b, ..] if a.is_ascii_hexdigit() && b.is_ascii_hexdigit()),
             _ => false,
         }
     }
@@ -246,7 +246,7 @@ impl<'a> DataURL<'a> {
                 break 'use_base64;
             }
 
-            if counter.len > total_base64_encode_len {
+            if counter.len >= total_base64_encode_len {
                 break 'use_base64;
             }
 

@@ -1,8 +1,9 @@
 import { pathToFileURL } from "bun";
-import { describe, expect, it, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, test } from "bun:test";
 import {
   chmodSync,
   chownSync,
+  existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -26,8 +27,10 @@ import {
   joinP,
   tempDir,
   tempDirWithFiles,
+  unprivilegedSpawnOptions,
+  withoutAsanQuarantine,
 } from "harness";
-import { join, resolve, sep } from "path";
+import { dirname, join, resolve, sep } from "path";
 
 const fixture = (...segs: string[]) => resolve(import.meta.dir, "fixtures", ...segs);
 
@@ -482,6 +485,91 @@ describe("NODE_PATH test", () => {
     expect(exitCode).toBe(0);
     expect(stdout.toString().trim()).toBe("NODE_PATH from lib works");
   });
+
+  it.concurrent.each([
+    ["@scope/plugin", 1],
+    ["@scope/plugin", 3],
+    ["@scope/plugin/lib/main", 3],
+  ])("should find %s, which is installed after %d failed lookups", async (name, lookups) => {
+    using dir = tempDir("node-path-installed-later", {
+      "index.cjs": `
+        let failed = 0;
+        for (let i = 0; i < ${lookups}; i++) {
+          try {
+            require.resolve("${name}");
+          } catch {
+            failed++;
+          }
+        }
+        require("fs").renameSync(__dirname + "/downloaded", __dirname + "/modules/@scope");
+        console.log(failed, require("${name}"));`,
+      "modules": {},
+      "downloaded/plugin/package.json": `{ "name": "@scope/plugin" }`,
+      "downloaded/plugin/index.js": `module.exports = "loaded";`,
+      "downloaded/plugin/lib/main.js": `module.exports = "loaded";`,
+    });
+    expect(
+      await bunRun(["--no-install", join(String(dir), "index.cjs")], { NODE_PATH: join(String(dir), "modules") }),
+    ).toMatchObject({ stdout: `${lookups} loaded`, stderr: "", exitCode: 0 });
+  });
+
+  it.concurrent("should not take a version off the name of a folder", async () => {
+    using dir = tempDir("node-path-version", {
+      "index.cjs": `console.log(require("pkg@1"), require("pkg"));`,
+      "modules/pkg@1/index.js": `module.exports = "v1";`,
+      "modules/pkg/package.json": `{ "exports": "./main.js" }`,
+      "modules/pkg/main.js": `module.exports = "v2";`,
+    });
+    expect(
+      await bunRun(["--no-install", join(String(dir), "index.cjs")], { NODE_PATH: join(String(dir), "modules") }),
+    ).toMatchObject({ stdout: "v1 v2", stderr: "", exitCode: 0 });
+  });
+
+  it.concurrent('should follow "exports"', async () => {
+    using dir = tempDir("node-path-exports", {
+      "index.cjs": `console.log(require("pkg"), require("pkg/sub"), require("pkg/main.js"));`,
+      "modules/pkg/package.json": `{ "main": "main.js", "exports": { ".": "./dist/index.js", "./sub": "./dist/sub.js" } }`,
+      "modules/pkg/main.js": `module.exports = "main";`,
+      "modules/pkg/sub.js": `module.exports = "sub";`,
+      "modules/pkg/dist/index.js": `module.exports = "dist/index";`,
+      "modules/pkg/dist/sub.js": `module.exports = "dist/sub";`,
+    });
+    expect(
+      await bunRun(["--no-install", join(String(dir), "index.cjs")], { NODE_PATH: join(String(dir), "modules") }),
+    ).toMatchObject({ stdout: "dist/index dist/sub main", stderr: "", exitCode: 0 });
+  });
+});
+
+it.concurrent('a self-reference has the "exports" of a package.json that was read again', async () => {
+  using dir = tempDir("self-reference-edited", {
+    "package.json": `{ "name": "app", "exports": { "./a": "./a.js" } }`,
+    "a.js": `module.exports = "a";`,
+    "b.js": `module.exports = "b";`,
+    "src/routes/load.cjs": `module.exports = name => require(name);`,
+    "index.cjs": `
+      const load = require("./src/routes/load.cjs");
+      console.log(load("app/a"));
+      require("fs").writeFileSync(__dirname + "/package.json", '{ "name": "app", "exports": { "./b": "./b.js" } }');
+      // Like a change under --hot, a failed lookup takes the folder out of the cache.
+      try { require("./missing.js"); } catch {}
+      console.log(load("app/b"));`,
+  });
+  const result = await bunRun(["--no-install", join(String(dir), "index.cjs")]);
+  expect(result).toMatchObject({ stdout: "a\nb", stderr: "", exitCode: 0 });
+});
+
+it.concurrent.each([
+  ["#/a.js", { "#/*": "./src/*" }],
+  ["#/a", { "#/a": { browser: "./missing.js", default: "./src/a.js" } }],
+  ["#null", { "#null": [null, "./src/a.js"] }],
+  ["#invalid", { "#invalid": ["../outside.js", "./src/a.js"] }],
+])('finds %s in "imports": %j', async (specifier, imports) => {
+  using dir = tempDir("package-imports", {
+    "package.json": JSON.stringify({ imports }),
+    "index.cjs": `import("${specifier}").then(a => console.log(a.default, require("${specifier}")));`,
+    "src/a.js": `module.exports = "a";`,
+  });
+  expect(await bunRun(join(String(dir), "index.cjs"))).toMatchObject({ stdout: "a a", stderr: "", exitCode: 0 });
 });
 
 it("can resolve with source directories that do not exist", () => {
@@ -3179,4 +3267,575 @@ test("workers concurrently resolve the same files through a symlinked directory"
     symlinkSync(join(String(dir), "real"), join(String(dir), `symlink${symlink}`), "junction");
   }
   expect(await bunRun(join(String(dir), "entry.cjs"))).toSpawn(String((symlinkCount * fileCount) / 2));
+});
+
+test("each of several tsconfig.json files of one size has its warning on its own line", async () => {
+  const lines = [1, 2, 3, 4];
+  const tsconfig = (line: number) =>
+    `{${"\n".repeat(line - 1).padEnd(2000)}"compilerOptions": { "importsNotUsedAsValues": "x" } }`;
+  using dir = tempDir("resolve-tsconfig-warnings", {
+    ...Object.fromEntries(lines.map(line => [line, { "tsconfig.json": tsconfig(line), "index.js": "" }])),
+    "entry.js": lines.map(line => `import "./${line}";`).join(""),
+    "build.js": `
+      const { logs } = await Bun.build({ entrypoints: [import.meta.dir + "/entry.js"] });
+      console.log(logs.map(log => log.position.line).sort().join());
+    `,
+  });
+  // The next file has to get the memory of the last.
+  expect(await bunRun(join(String(dir), "build.js"), withoutAsanQuarantine(bunEnv))).toSpawn(lines.join());
+});
+
+// A failed lookup takes folders out of the cache, because what was looked for may be newer than what was read of them.
+describe.concurrent("after a failed lookup", () => {
+  const prelude = `
+    const fs = require("node:fs");
+    const { join, relative } = require("node:path");
+    const { createRequire } = require("node:module");
+    const at = (...parts) => join(__dirname, ...parts);
+    const from = folder => createRequire(at(folder, "importer.js"));
+    // Where this runs compiled, require.resolve() answers from the executable for what the build has found.
+    const here = from(".");
+    const write = (file, text = "") => {
+      fs.mkdirSync(at(file, ".."), { recursive: true });
+      fs.writeFileSync(at(file), text);
+    };
+    const link = (target, name, type = "junction") => {
+      fs.rmSync(at(name), { force: true, recursive: true });
+      fs.symlinkSync(at(target), at(name), type);
+    };
+    const find = resolve => {
+      try {
+        return relative(__dirname, resolve()).replaceAll("\\\\", "/");
+      } catch (error) {
+        return error.code.replace(/^ERR_/, "");
+      }
+    };
+    const show = resolve => console.log(find(resolve));
+    const missIn = folder => {
+      if (find(() => from(folder).resolve("./missing")) !== "MODULE_NOT_FOUND") throw new Error("found in " + folder);
+    };
+  `;
+  const create = (files: DirectoryTree, main: string) =>
+    tempDir("resolve-after-miss", { "package.json": "{}", ...files, "main.cjs": prelude + main });
+  type Options = { env?: typeof bunEnv; through?: string[]; uid?: number; gid?: number };
+  const runIn = async (dir: string, { through = [], ...options }: Options = {}) => {
+    await using proc = Bun.spawn({
+      cmd: [...through, bunExe(), "--no-install", join(dir, "main.cjs")],
+      env: bunEnv,
+      ...options,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const shut = join(dir, "node_modules/shut");
+    if (existsSync(shut)) chmodSync(shut, 0o755);
+    return { stdout: stdout.trim(), stderr, exitCode };
+  };
+  const run = async (files: DirectoryTree, main: string, options?: Options) => {
+    using dir = create(files, main);
+    return await runIn(String(dir), options);
+  };
+  // For serial tests: as root, this changes the folders above for as long as it runs.
+  const runUnprivileged: typeof run = async (files, main, options) => {
+    using dir = create(files, main);
+    using unprivileged = unprivilegedSpawnOptions(String(dir));
+    return await runIn(String(dir), { ...options, uid: unprivileged.uid, gid: unprivileged.gid });
+  };
+
+  describe("memory does not grow", () => {
+    // A name of more than 31 bytes is stored apart from its entry, and a second time in lower case.
+    const longName = (i: number) => `A${Buffer.alloc(100, "a")}${i}.js`;
+    const manyFiles = (folder: string) =>
+      Object.fromEntries(Array.from({ length: 400 }, (_, i) => [`${folder}/${longName(i)}`, ""]));
+    const icons = () => ({ "node_modules/icons/package.json": "{}", ...manyFiles("node_modules/icons") });
+    const rows = <T>(row: (i: number) => [string, T]) =>
+      Object.fromEntries(Array.from({ length: 600 }, (_, i) => row(i)));
+    const longPath = Buffer.alloc(100, "a").toString();
+    // PATH_MAX is 1024 on macOS.
+    const longFolder = Array(7).fill(longPath).join("/");
+
+    const cases: [name: string, files: () => DirectoryTree, setup: string, lookup: string, runs?: boolean][] = [
+      ["a file of a package", icons, "", `require("icons/missing")`],
+      ["createRequire() in a folder that does not exist", icons, "", `from("virtual").resolve("icons/missing")`],
+      [
+        "Bun.resolveSync() in a folder that does not exist",
+        icons,
+        "",
+        `Bun.resolveSync("icons/missing", at("virtual"))`,
+      ],
+      ["as for import", icons, "", `Bun.resolveSync("icons/missing", __dirname, true)`],
+      [
+        "paths",
+        () => ({ ...manyFiles("src"), "other/a.js": "" }),
+        "",
+        `from("src").resolve("missing", { paths: [at("other")] })`,
+      ],
+      ["a relative path", () => manyFiles("src"), "", `from("src")("./missing")`],
+      ["an absolute path", () => manyFiles("src"), "", `require(at("src/missing"))`],
+      ["a package", () => manyFiles("src"), "", `from("src")("missing")`],
+      [
+        "a subpath import",
+        () => ({ ...manyFiles("src"), "src/package.json": `{ "imports": {} }` }),
+        "",
+        `from("src")("#missing")`,
+      ],
+      [
+        "names that differ only in case",
+        () => manyFiles("src"),
+        `for (const name of fs.readdirSync(at("src"))) write("src/" + name.toLowerCase());`,
+        `from("src")("./missing")`,
+        isLinux,
+      ],
+      [
+        "a long path",
+        () => ({ [`${longFolder}/package.json`]: "{}" }),
+        `const { resolve } = from("${longFolder}");`,
+        `(Array.from({ length: ${isASAN || isDebug ? 20 : 200} }, () => find(() => resolve("a"))), resolve("a"))`,
+      ],
+      [
+        "a large package.json",
+        () => ({
+          "node_modules/dates/package.json": JSON.stringify({
+            exports: rows(i => [`./${i}`, { import: { a: {}, b: {}, c: {}, d: {}, default: `./${longPath}.js` } }]),
+          }),
+        }),
+        "",
+        `require("dates/missing")`,
+      ],
+      [
+        "a large tsconfig.json",
+        () => ({
+          "tsconfig.json": `{ "extends": "./base.json" }`,
+          "base.json": JSON.stringify({ compilerOptions: { paths: rows(i => [`@${i}/*`, [`./${longPath}/*`]]) } }),
+        }),
+        "",
+        `require("missing")`,
+      ],
+    ];
+    const measure = async (files: DirectoryTree, setup: string, lookup: string, start = run) => {
+      const main = `${setup}
+        const found = new Set();
+        // Rounds of one size, so that each has as much garbage to collect.
+        const rss = Array.from({ length: 6 }, () => {
+          for (let i = 0; i < 20; i++) found.add(find(() => ${lookup}));
+          Bun.gc(true);
+          return process.memoryUsage.rss();
+        });
+        console.log(JSON.stringify({ growth: (rss[5] - rss[0]) / 1024 / 1024, found: [...found] }));`;
+      // The first start of each compiler takes megabytes.
+      const result = await start(files, main, { env: { ...withoutAsanQuarantine(bunEnv), BUN_JSC_useJIT: "0" } });
+      expect(result).toMatchObject({ stderr: "", exitCode: 0 });
+      return JSON.parse(result.stdout) as { growth: number; found: string[] };
+    };
+    // It was 14 MB or more in each case.
+    const limit = isASAN || isDebug ? 5 : 4;
+
+    for (const [name, files, setup, lookup, runs = true] of cases) {
+      test.skipIf(!runs)(name, async () => {
+        const { growth, found } = await measure(files(), setup, lookup);
+        expect(found).toEqual(["MODULE_NOT_FOUND"]);
+        expect(growth).toBeLessThan(limit);
+      });
+    }
+
+    test.serial.skipIf(isWindows)("a package that cannot be read", async () => {
+      const files = { ...manyFiles("node_modules"), "node_modules/shut/a.js": "" };
+      const setup = `fs.chmodSync(at("node_modules/shut"), 0);`;
+      const { growth, found } = await measure(files, setup, `here("shut/a.js")`, runUnprivileged);
+      expect(found).toEqual(["MODULE_NOT_FOUND"]);
+      expect(growth).toBeLessThan(limit);
+    });
+
+    test("files that are written and then required", async () => {
+      const lookup = `(write("src/" + ++count + ".js"), from("src").resolve("./" + count + ".js"))`;
+      const { growth, found } = await measure(manyFiles("src"), `let count = 0;`, lookup);
+      expect(found).toEqual(Array.from({ length: 120 }, (_, i) => `src/${i + 1}.js`));
+      expect(growth).toBeLessThan(limit);
+    });
+  });
+
+  test.each<[name: string, files: DirectoryTree, main: string, expected: string[]]>([
+    [
+      "a file that was removed is gone, and back when it is written again",
+      { "a.js": "" },
+      `show(() => here.resolve("./a"));
+      fs.rmSync(at("a.js"));
+      missIn(".");
+      show(() => here.resolve("./a"));
+      write("a.js");
+      show(() => here.resolve("./a"));`,
+      ["a.js", "MODULE_NOT_FOUND", "a.js"],
+    ],
+    [
+      "a folder that was removed is gone, and back with what it holds now",
+      { "src/a.js": "", "src/b.js": "" },
+      `show(() => here.resolve("./src/a"));
+      fs.rmSync(at("src"), { recursive: true });
+      missIn("src");
+      show(() => here.resolve("./src/a"));
+      write("src/b.js");
+      show(() => here.resolve("./src/b"));
+      show(() => here.resolve("./src/a"));`,
+      ["src/a.js", "MODULE_NOT_FOUND", "src/b.js", "MODULE_NOT_FOUND"],
+    ],
+    [
+      "a file has the case that it was renamed to",
+      { "a.js": "" },
+      `show(() => here.resolve("./missing"));
+      fs.renameSync(at("a.js"), at("A.js"));
+      missIn(".");
+      show(() => here.resolve("./A.js"));`,
+      ["MODULE_NOT_FOUND", "A.js"],
+    ],
+    [
+      "a file no longer has the case that it was first asked for with",
+      { "a.js": "" },
+      `find(() => here.resolve("./A"));
+      missIn(".");
+      show(() => here.resolve("./a"));`,
+      ["a.js"],
+    ],
+    [
+      "a file that became a folder, and a folder that became a file",
+      { "a.js": "", "b.js/index.js": "" },
+      `show(() => here.resolve("./a.js"));
+      show(() => here.resolve("./b.js"));
+      fs.rmSync(at("a.js"));
+      fs.rmSync(at("b.js"), { recursive: true });
+      write("a.js/index.js");
+      write("b.js");
+      missIn(".");
+      show(() => here.resolve("./a.js"));
+      show(() => here.resolve("./b.js"));`,
+      ["a.js", "b.js/index.js", "a.js/index.js", "b.js"],
+    ],
+    [
+      "a link to a folder leads to its new target",
+      { "one/a.js": "", "one/sub/b.js": "", "two/a.js": "", "two/sub/b.js": "" },
+      `link("one", "link");
+      missIn(".");
+      show(() => require.resolve("./link/a"));
+      show(() => require.resolve("./link/sub/b"));
+      link("two", "link");
+      for (const folder of [".", "link", "link/sub"]) missIn(folder);
+      show(() => require.resolve("./link/a"));
+      show(() => require.resolve("./link/sub/b"));`,
+      ["one/a.js", "one/sub/b.js", "two/a.js", "two/sub/b.js"],
+    ],
+    [
+      "a link that became a folder leads nowhere",
+      { "one/a.js": "" },
+      `link("one", "link");
+      missIn(".");
+      show(() => require.resolve("./link/a"));
+      fs.rmSync(at("link"), { recursive: true });
+      write("link/a.js");
+      for (const folder of [".", "link"]) missIn(folder);
+      show(() => require.resolve("./link/a"));`,
+      ["one/a.js", "link/a.js"],
+    ],
+    [
+      "an edit of package.json that keeps its size",
+      { "package.json": `{ "imports": { "#it": "./a.js" } }`, "a.js": "", "b.js": "" },
+      `show(() => here.resolve("#it"));
+      write("package.json", '{ "imports": { "#it": "./b.js" } }');
+      missIn(".");
+      show(() => here.resolve("#it"));
+      fs.rmSync(at("package.json"));
+      missIn(".");
+      show(() => here.resolve("#it"));`,
+      ["a.js", "b.js", "MODULE_NOT_FOUND"],
+    ],
+    [
+      "an edit of a file that tsconfig.json extends",
+      {
+        "tsconfig.json": `{ "extends": "./config/base.json" }`,
+        "config/base.json": `{ "compilerOptions": { "paths": { "it": ["../a.js"] } } }`,
+        "a.js": "",
+        "b.js": "",
+      },
+      `show(() => here.resolve("it"));
+      write("config/base.json", '{ "compilerOptions": { "paths": { "it": ["../b.js"] } } }');
+      missIn(".");
+      show(() => here.resolve("it"));
+      write("config/base.json", '{ "compilerOptions": { "paths": { "as": ["../b.js"] } } }');
+      missIn(".");
+      show(() => here.resolve("it"));`,
+      ["a.js", "b.js", "MODULE_NOT_FOUND"],
+    ],
+    [
+      "a folder has the tsconfig.json that its parent has now",
+      { "src/a.js": "" },
+      `show(() => from("src").resolve("it"));
+      write("tsconfig.json", '{ "compilerOptions": { "paths": { "it": ["./src/a.js"] } } }');
+      missIn(".");
+      show(() => from("src").resolve("it"));`,
+      ["MODULE_NOT_FOUND", "src/a.js"],
+    ],
+    [
+      "a package that was installed around a folder that does not exist",
+      { "node_modules/other/index.js": "" },
+      `const resolve = name => show(() => from("virtual/deep").resolve(name + "/a.js"));
+      for (const name of ["above", "@scope/above", "within"]) resolve(name), resolve(name);
+      write("node_modules/above/a.js");
+      write("node_modules/@scope/above/a.js");
+      resolve("above");
+      resolve("@scope/above");
+      write("virtual/node_modules/within/a.js");
+      resolve("within");`,
+      [
+        ...Array(6).fill("MODULE_NOT_FOUND"),
+        "node_modules/above/a.js",
+        "node_modules/@scope/above/a.js",
+        "virtual/node_modules/within/a.js",
+      ],
+    ],
+    [
+      "a package that was installed around a relative folder of paths",
+      { "node_modules/other/index.js": "" },
+      `process.chdir(__dirname);
+      for (const [name, folder] of [["a", "."], ["b", "./"], ["c", "./sub"]]) {
+        show(() => require.resolve(name, { paths: [folder] }));
+        write("node_modules/" + name + "/index.js");
+        show(() => require.resolve(name, { paths: [folder] }));
+      }`,
+      ["a", "b", "c"].flatMap(name => ["MODULE_NOT_FOUND", `node_modules/${name}/index.js`]),
+    ],
+    [
+      "a package that came with a new target of node_modules, and with an edit of package.json",
+      { "one/old/index.js": "", "two/old/index.js": "", "two/new/index.js": "", "src/a.js": "" },
+      `link("one", "node_modules");
+      missIn(".");
+      show(() => from("src").resolve("old"));
+      show(() => from("src").resolve("new"));
+      link("two", "node_modules");
+      write("package.json", '{ "name": "app", "exports": { "./a": "./src/a.js" } }');
+      show(() => from("src").resolve("new"));
+      show(() => from("src").resolve("app/a"));`,
+      ["one/old/index.js", "MODULE_NOT_FOUND", "two/new/index.js", "src/a.js"],
+    ],
+    [
+      "a package that was installed around a folder that is written with slashes",
+      { "src/deep/a.js": "" },
+      `const resolve = () => show(() => Bun.resolveSync("it/a.js", at("src/deep").replaceAll("\\\\", "/")));
+      resolve();
+      resolve();
+      write("node_modules/it/a.js");
+      resolve();`,
+      ["MODULE_NOT_FOUND", "MODULE_NOT_FOUND", "node_modules/it/a.js"],
+    ],
+  ])("%s", async (_, files, main, expected) => {
+    expect(await run(files, main)).toSpawn(expected.join("\n"));
+  });
+
+  // Links to files take a privilege on Windows.
+  test.skipIf(isWindows)("a link to a file leads to its new target, and nowhere once it is a file", async () => {
+    const main = `
+      for (const target of ["one.js", "two.js", "dangling.js", "one.js"]) {
+        link(target, "link.js", "file");
+        missIn(".");
+        show(() => require.resolve("./link"));
+      }
+      fs.rmSync(at("link.js"));
+      write("link.js");
+      missIn(".");
+      show(() => require.resolve("./link"));`;
+    expect(await run({ "one.js": "", "two.js": "" }, main)).toSpawn(
+      "one.js\ntwo.js\nMODULE_NOT_FOUND\none.js\nlink.js",
+    );
+  });
+
+  test.skipIf(!isLinux)("of two names that differ only in case, the one that is left", async () => {
+    const main = `
+      for (const [gone, left] of [["a.js", "A.js"], ["A.js", "a.js"]]) {
+        write(gone);
+        write(left);
+        missIn(".");
+        fs.rmSync(at(gone));
+        missIn(".");
+        show(() => require.resolve("./" + left));
+      }`;
+    expect(await run({}, main)).toSpawn("A.js\na.js");
+  });
+
+  test.serial.skipIf(isWindows)("a folder that can be read again, and one that no longer can", async () => {
+    const main = `
+      for (const mode of [0, 0o755, 0, 0o755]) {
+        fs.chmodSync(at("node_modules/shut"), mode);
+        missIn("node_modules/shut");
+        show(() => here.resolve("shut/a.js"));
+        show(() => here.resolve("./node_modules/shut/a.js"));
+      }`;
+    const [shut, open] = ["MODULE_NOT_FOUND\nMODULE_NOT_FOUND", "node_modules/shut/a.js\nnode_modules/shut/a.js"];
+    expect(await runUnprivileged({ "node_modules/shut/a.js": "" }, main)).toSpawn([shut, open, shut, open].join("\n"));
+  });
+
+  test.skipIf(isLinux)("a build leaves a file the case that it was first asked for with", async () => {
+    const main = `
+      const first = require.resolve("./A");
+      Bun.build({ entrypoints: [at("entry.js")] }).then(() => console.log(require.resolve("./a") === first));`;
+    expect(await run({ "a.js": "", "entry.js": `import "./a";` }, main)).toSpawn("true");
+  });
+
+  test("a worker leaves no allocator heap behind", async () => {
+    const main = `
+      const heaps = () => require("bun:jsc").heapStats().mimalloc.heaps.current;
+      (async () => {
+        const before = heaps();
+        for (let i = 0; i < 4; i++) await require("node:events").once(new Worker(at("worker.cjs")), "close");
+        console.log(heaps() - before);
+      })();`;
+    const result = await run({ "worker.cjs": `try { require("./missing"); } catch {}` }, main);
+    expect(result).toMatchObject({ stdout: expect.stringMatching(/^-?\d+$/), stderr: "", exitCode: 0 });
+    expect(Number(result.stdout)).toBeLessThan(3);
+  });
+
+  describe("in folders whose times are old enough to count", () => {
+    type Case = { files: DirectoryTree; links?: Record<string, string>; main: string; expected: string[] };
+    const missing = "MODULE_NOT_FOUND";
+    const importers = {
+      "a folder on disk": `here.resolve(name)`,
+      "a folder that does not exist": `from("virtual").resolve(name)`,
+      "a folder that does not exist, written with slashes": `Bun.resolveSync(name, at("virtual").replaceAll("\\\\", "/"))`,
+      "a file in the place of the folder": `Bun.resolveSync(name, __filename)`,
+    };
+    const cases: Record<string, Case> = {
+      ...Object.fromEntries(
+        Object.entries(importers).map(([importer, resolve]) => [
+          `a package is read again only if its folder has changed, from ${importer}`,
+          {
+            files: { "node_modules/it/package.json": `{ "exports": {} }`, "node_modules/it/a.js": "" },
+            main: `
+              const name = "it/a";
+              show(() => ${resolve});
+              // This leaves the folder as it is, so it shows only if the folder is read again.
+              write("node_modules/it/package.json", '{ "exports": { "./a": "./a.js" } }');
+              show(() => ${resolve});
+              write("node_modules/it/new.js");
+              show(() => ${resolve});`,
+            expected: [missing, missing, "node_modules/it/a.js"],
+          },
+        ]),
+      ),
+      "a file is added below the folder of the package": {
+        files: { "node_modules/it/lib/a.js": "" },
+        main: `
+          for (const file of ["it/lib/b.js", "it/dist/b.js"]) {
+            show(() => from("virtual").resolve(file));
+            write("node_modules/" + file);
+            show(() => from("virtual").resolve(file));
+          }`,
+        expected: [missing, "node_modules/it/lib/b.js", missing, "node_modules/it/dist/b.js"],
+      },
+      "the folder of the importer is added as the target of a link": {
+        files: { "node_modules/it/a.js": "" },
+        links: { "app/virtual": "store/virtual" },
+        main: `
+          show(() => from("app/virtual").resolve("it/b.js"));
+          write("store/virtual/tsconfig.json", '{ "compilerOptions": { "paths": { "it/*": ["./*"] } } }');
+          write("store/virtual/b.js");
+          show(() => from("app/virtual").resolve("it/b.js"));`,
+        expected: [missing, "store/virtual/b.js"],
+      },
+      "packages are added as the targets of links": {
+        files: {},
+        links: { "node_modules/a": "store/a", "node_modules/b": "store/b" },
+        main: `
+          for (const name of ["a", "b"]) {
+            show(() => require.resolve(name));
+            write("store/" + name + "/index.js");
+            show(() => require.resolve(name));
+          }`,
+        expected: [missing, "store/a/index.js", missing, "store/b/index.js"],
+      },
+      "another importer has seen a change of a folder above first": {
+        files: { "tsconfig.json": "{}", "node_modules/it/a.js": "", "src/b.js": "" },
+        main: `
+          show(() => from("src/virtual").resolve("it/b.js"));
+          write("tsconfig.json", '{ "compilerOptions": { "paths": { "it/*": ["./src/*"] } } }');
+          missIn(".");
+          show(() => from("src/virtual").resolve("it/b.js"));`,
+        expected: [missing, "src/b.js"],
+      },
+    };
+    const outOfDescriptors: Case = {
+      files: { "node_modules/it/index.js": "" },
+      main: `
+        const descriptors = [];
+        try {
+          for (;;) descriptors.push(fs.openSync(__filename));
+        } catch {}
+        // Enough for node_modules, and not for the package as well.
+        fs.closeSync(descriptors.pop());
+        const found = find(() => here.resolve("it"));
+        descriptors.forEach(fs.closeSync);
+        console.log(found);
+        show(() => here.resolve("it"));`,
+      expected: [missing, "node_modules/it/index.js"],
+    };
+    const denied: Record<string, Case & { folder: string; mode: number }> = {
+      "the folders around a package are read again only once it can be read": {
+        files: { "node_modules/shut/a.js": "", "a.js": "" },
+        folder: "node_modules/shut",
+        mode: 0,
+        main: `
+          show(() => require.resolve("shut/a.js"));
+          write("package.json", '{ "name": "shut", "exports": { "./a.js": "./a.js" } }');
+          show(() => require.resolve("shut/a.js"));
+          write("package.json", "{}");
+          fs.chmodSync(at("node_modules/shut"), 0o755);
+          show(() => require.resolve("shut/a.js"));`,
+        expected: [missing, missing, "node_modules/shut/a.js"],
+      },
+      "a folder between the importer and node_modules can only be passed through": {
+        files: { "node_modules/it/a.js": "", "home/user/a.js": "" },
+        folder: "home",
+        mode: 0o111,
+        main: `
+          for (let i = 0; i < 2; i++) {
+            for (const name of ["../missing", "./missing", "it/a.js"]) show(() => from("home/user").resolve(name));
+          }`,
+        expected: [missing, missing, "node_modules/it/a.js", missing, missing, "node_modules/it/a.js"],
+      },
+    };
+
+    const dirs = new Map<Case, string>();
+    const cleanup = new DisposableStack();
+    let unprivileged: Options = {};
+    beforeAll(async () => {
+      for (const it of [...Object.values(cases), outOfDescriptors, ...Object.values(denied)]) {
+        const dir = String(cleanup.use(create(it.files, it.main)));
+        dirs.set(it, dir);
+        for (const [name, target] of Object.entries(it.links ?? {})) {
+          // Windows makes a junction only to a folder that exists.
+          for (const folder of [dirname(name), target]) mkdirSync(join(dir, folder), { recursive: true });
+          symlinkSync(join(dir, target), join(dir, name), "junction");
+          rmSync(join(dir, target), { recursive: true });
+        }
+      }
+      for (const it of isWindows ? [] : Object.values(denied)) {
+        const { uid, gid } = cleanup.use(unprivilegedSpawnOptions(dirs.get(it)!));
+        unprivileged = { uid, gid };
+        const folder = join(dirs.get(it)!, it.folder);
+        chmodSync(folder, it.mode);
+        cleanup.defer(() => chmodSync(folder, 0o755));
+      }
+      // SETTLING_TIME in src/resolver/resolver.rs. Nothing can set the time at which a folder has changed.
+      await Bun.sleep(3100);
+    });
+    afterAll(() => cleanup.dispose());
+
+    test.each(Object.entries(cases))("%s", async (_, it) => {
+      expect(await runIn(dirs.get(it)!)).toSpawn(it.expected.join("\n"));
+    });
+
+    test.skipIf(isWindows)("a package could not be opened for want of a file descriptor", async () => {
+      const through = ["sh", "-c", 'ulimit -n 200 && exec "$0" "$@"'];
+      expect(await runIn(dirs.get(outOfDescriptors)!, { through })).toSpawn(outOfDescriptors.expected.join("\n"));
+    });
+
+    test.skipIf(isWindows).each(Object.entries(denied))("%s", async (_, it) => {
+      expect(await runIn(dirs.get(it)!, unprivileged)).toSpawn(it.expected.join("\n"));
+    });
+  });
 });

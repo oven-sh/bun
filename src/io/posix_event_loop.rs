@@ -230,6 +230,7 @@ impl FilePoll {
         self.has_flag(Flags::PollWritable)
             || self.has_flag(Flags::PollReadable)
             || self.has_flag(Flags::PollProcess)
+            || self.has_flag(Flags::PollGoneProcess)
             || self.has_flag(Flags::PollMachport)
             || self.has_flag(Flags::PollMemoryPressure)
     }
@@ -251,7 +252,8 @@ impl FilePoll {
         !self.has_flag(Flags::NeedsRearm)
             && (self.has_flag(Flags::PollReadable)
                 || self.has_flag(Flags::PollWritable)
-                || self.has_flag(Flags::PollProcess))
+                || self.has_flag(Flags::PollProcess)
+                || self.has_flag(Flags::PollGoneProcess))
     }
 
     /// This decrements the active counter if it was previously incremented
@@ -449,6 +451,15 @@ impl FilePoll {
                     flags: EV::ADD | one_shot_flag,
                     ext: [self.generation_number() as u64, 0],
                 },
+                PollKind::GoneProcess => kevent64_s {
+                    ident: ident(),
+                    filter: EVFILT::USER,
+                    data: 0,
+                    fflags: NOTE::TRIGGER,
+                    udata: Pollable::init(self).ptr() as u64,
+                    flags: EV::ADD | one_shot_flag,
+                    ext: [self.generation_number() as u64, 0],
+                },
                 // System-wide memory pressure. ident is always 0; EV_CLEAR so each
                 // transition delivers once (matches libdispatch's registration).
                 PollKind::MemoryPressure => kevent64_s {
@@ -542,6 +553,7 @@ impl FilePoll {
         }
 
         self.activate(loop_);
+        self.remove_flags(Flags::PollGoneProcess);
         self.set_flag(match flag {
             PollKind::Readable => Flags::PollReadable,
             PollKind::Process => {
@@ -554,6 +566,8 @@ impl FilePoll {
                     Flags::PollProcess
                 }
             }
+            #[cfg(target_os = "macos")]
+            PollKind::GoneProcess => Flags::PollGoneProcess,
             PollKind::Writable => Flags::PollWritable,
             PollKind::MemoryPressure => Flags::PollMemoryPressure,
         });
@@ -617,6 +631,10 @@ impl FilePoll {
             if self.has_flag(Flags::PollProcess) {
                 break 'brk PollKind::Process;
             }
+            #[cfg(target_os = "macos")]
+            if self.has_flag(Flags::PollGoneProcess) {
+                break 'brk PollKind::GoneProcess;
+            }
             if self.has_flag(Flags::PollMemoryPressure) {
                 break 'brk PollKind::MemoryPressure;
             }
@@ -631,6 +649,7 @@ impl FilePoll {
             );
             self.remove_flags(
                 Flags::PollProcess
+                    | Flags::PollGoneProcess
                     | Flags::PollReadable
                     | Flags::PollWritable
                     | Flags::PollMachport
@@ -690,6 +709,15 @@ impl FilePoll {
                     filter: EVFILT::PROC,
                     data: 0,
                     fflags: NOTE::EXIT,
+                    udata: Pollable::init(self).ptr() as u64,
+                    flags: EV::DELETE,
+                    ext: [0, 0],
+                },
+                PollKind::GoneProcess => kevent64_s {
+                    ident: ident(),
+                    filter: EVFILT::USER,
+                    data: 0,
+                    fflags: 0,
                     udata: Pollable::init(self).ptr() as u64,
                     flags: EV::DELETE,
                     ext: [0, 0],
@@ -807,6 +835,7 @@ impl FilePoll {
                 | Flags::PollReadable
                 | Flags::PollWritable
                 | Flags::PollProcess
+                | Flags::PollGoneProcess
                 | Flags::PollMachport
                 | Flags::PollMemoryPressure,
         );
@@ -838,6 +867,9 @@ pub enum PollKind {
     Readable,
     Writable,
     Process,
+    /// For a pid that `Process` refuses because it has exited: ready at once, behind what is ready already.
+    #[cfg(target_os = "macos")]
+    GoneProcess,
     MemoryPressure,
 }
 
@@ -851,6 +883,8 @@ pub enum Flags {
     PollWritable,
     /// Poll for process-related events
     PollProcess,
+    /// See `PollKind::GoneProcess`
+    PollGoneProcess,
     /// Poll for machport events
     PollMachport,
     /// Poll for memory-pressure events (Darwin `EVFILT_MEMORYSTATUS`, Linux PSI `EPOLLPRI`)
@@ -907,6 +941,10 @@ impl Flags {
         } else if kqueue_event.filter == EVFILT::PROC {
             flags.insert(Flags::Process);
         } else {
+            #[cfg(target_os = "macos")]
+            if kqueue_event.filter == EVFILT::USER {
+                flags.insert(Flags::Process);
+            }
             #[cfg(target_os = "macos")]
             if kqueue_event.filter == EVFILT::MACHPORT {
                 flags.insert(Flags::Machport);

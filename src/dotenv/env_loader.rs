@@ -1,11 +1,11 @@
-use core::cell::Cell;
+use core::cell::{Cell, OnceCell};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
-use bun_alloc::AllocError;
 use bun_collections::{ArrayHashMapExt, GetOrPutResult, StringSet};
+use bun_core::fmt::quote;
 use bun_core::{self, Output};
-use bun_core::{CStringList, strings};
+use bun_core::{CStringList, ZStr, strings, zstr};
 use bun_paths::{self, Path};
 use bun_sys;
 use bun_url::{HttpScheme, URL};
@@ -134,6 +134,33 @@ pub struct S3Credentials {
     pub session_token: Box<[u8]>,
     /// Important for MinIO support.
     pub scheme: HttpScheme,
+    /// What signing fails with when `S3_ENDPOINT` or `AWS_ENDPOINT` is set and has no host: it is never read as unset.
+    pub endpoint_error: Option<Box<[u8]>>,
+}
+
+/// The message for an endpoint variable that is set and has no host.
+fn s3_endpoint_without_host(name: &str, value: &[u8]) -> Box<[u8]> {
+    // A value with an `@` can hold a password, so it is not shown.
+    if strings::contains_char(value, b'@') {
+        return format!("Invalid S3 endpoint. {name} has no host")
+            .into_bytes()
+            .into();
+    }
+    // A value can hold the lines after an open quote, so only the start of its first line is shown.
+    const SHOWN: usize = 25;
+    let line = &value[..strings::index_of_any(value, b"\r\n").unwrap_or(value.len())];
+    let shown = if line.len() > SHOWN + "...".len() {
+        strings::truncate_to_char_boundary(line, SHOWN)
+    } else {
+        line
+    };
+    let cut = if shown.len() < value.len() { "..." } else { "" };
+    format!(
+        "Invalid S3 endpoint. {name} {}{cut} has no host",
+        quote(shown)
+    )
+    .into_bytes()
+    .into()
 }
 
 pub struct Loader {
@@ -143,6 +170,9 @@ pub struct Loader {
 
     /// only populated with files specified explicitly (e.g. --env-file arg)
     pub(crate) custom_files_loaded: StringSet,
+
+    /// The paths of the files that a value is made of. See `HashTableValue::files`.
+    files_of_values: Vec<Vec<Box<[u8]>>>,
 
     /// Hides the `[Nms] ".env"` line and the `error loading .env file` lines.
     pub quiet: bool,
@@ -154,7 +184,7 @@ pub struct Loader {
     pub(crate) reject_unauthorized: Cell<Option<bool>>,
 
     // Local POD mirror of `bun_s3_signing::S3Credentials` — see type doc above.
-    aws_credentials: Option<S3Credentials>,
+    aws_credentials: OnceCell<S3Credentials>,
 }
 
 static DID_LOAD_CCACHE_PATH: AtomicBool = AtomicBool::new(false);
@@ -178,7 +208,7 @@ fn is_ipc_channel_key(key: &[u8]) -> bool {
 }
 
 impl Loader {
-    /// Shared "empty-ish" predicate for proxy env vars: an unset/empty value,
+    /// Shared "empty-ish" predicate for proxy and S3 endpoint env vars: an unset/empty value,
     /// or a literal empty-quote pair left over from shell `export FOO=""` /
     /// `export FOO=''`.
     #[inline]
@@ -214,6 +244,13 @@ impl Loader {
         self.get(b"BUN_ENV").or_else(|| self.get(b"NODE_ENV"))
     }
 
+    /// As if the process had started with this `NODE_ENV` and `BUN_ENV`.
+    pub fn set_node_env(&mut self, value: &[u8]) {
+        self.load_process();
+        self.map.put(b"NODE_ENV", value);
+        self.map.put(b"BUN_ENV", value);
+    }
+
     pub fn is_production(&self) -> bool {
         self.get_node_env() == Some(b"production")
     }
@@ -247,61 +284,69 @@ impl Loader {
             .is_some()
     }
 
-    pub fn get_s3_credentials(&mut self) -> &S3Credentials {
-        if self.aws_credentials.is_none() {
-            // Copy to `Box<[u8]>` so the cached struct owns its bytes and we
-            // can release the `&self` borrow before writing `&mut self.aws_credentials`.
-            // One-shot and cached — copies are negligible.
-            let access_key_id: Box<[u8]> = self
-                .get(b"S3_ACCESS_KEY_ID")
-                .or_else(|| self.get(b"AWS_ACCESS_KEY_ID"))
-                .map(Box::from)
-                .unwrap_or_default();
-            let secret_access_key: Box<[u8]> = self
-                .get(b"S3_SECRET_ACCESS_KEY")
-                .or_else(|| self.get(b"AWS_SECRET_ACCESS_KEY"))
-                .map(Box::from)
-                .unwrap_or_default();
-            let region: Box<[u8]> = self
-                .get(b"S3_REGION")
-                .or_else(|| self.get(b"AWS_REGION"))
-                .map(Box::from)
-                .unwrap_or_default();
+    /// `endpoint_error` of the credentials that `get_s3_credentials` read.
+    pub fn s3_endpoint_error(&self) -> Option<&[u8]> {
+        self.aws_credentials.get()?.endpoint_error.as_deref()
+    }
 
-            let mut endpoint: Box<[u8]> = Box::default();
-            let mut scheme = HttpScheme::Https;
-            if let Some(parsed) = self
-                .get(b"S3_ENDPOINT")
-                .or_else(|| self.get(b"AWS_ENDPOINT"))
-                .and_then(URL::parse_s3_endpoint)
-            {
-                endpoint = parsed.host_with_path;
-                scheme = parsed.scheme;
+    pub fn get_s3_credentials(&self) -> &S3Credentials {
+        if let Some(known) = self.aws_credentials.get() {
+            return known;
+        }
+        let access_key_id: Box<[u8]> = self
+            .get(b"S3_ACCESS_KEY_ID")
+            .or_else(|| self.get(b"AWS_ACCESS_KEY_ID"))
+            .map(Box::from)
+            .unwrap_or_default();
+        let secret_access_key: Box<[u8]> = self
+            .get(b"S3_SECRET_ACCESS_KEY")
+            .or_else(|| self.get(b"AWS_SECRET_ACCESS_KEY"))
+            .map(Box::from)
+            .unwrap_or_default();
+        let region: Box<[u8]> = self
+            .get(b"S3_REGION")
+            .or_else(|| self.get(b"AWS_REGION"))
+            .map(Box::from)
+            .unwrap_or_default();
+
+        let mut endpoint: Box<[u8]> = Box::default();
+        let mut scheme = HttpScheme::Https;
+        let mut endpoint_error = None;
+        if let Some((name, value)) = ["S3_ENDPOINT", "AWS_ENDPOINT"]
+            .into_iter()
+            .find_map(|name| Some((name, self.get(name.as_bytes())?)))
+        {
+            match URL::parse_s3_endpoint(value) {
+                Some(parsed) => {
+                    endpoint = parsed.host_with_path;
+                    scheme = parsed.scheme;
+                }
+                None if Self::is_emptyish(value) => {}
+                None => endpoint_error = Some(s3_endpoint_without_host(name, value)),
             }
-
-            let bucket: Box<[u8]> = self
-                .get(b"S3_BUCKET")
-                .or_else(|| self.get(b"AWS_BUCKET"))
-                .map(Box::from)
-                .unwrap_or_default();
-            let session_token: Box<[u8]> = self
-                .get(b"S3_SESSION_TOKEN")
-                .or_else(|| self.get(b"AWS_SESSION_TOKEN"))
-                .map(Box::from)
-                .unwrap_or_default();
-
-            self.aws_credentials = Some(S3Credentials {
-                access_key_id,
-                secret_access_key,
-                region,
-                endpoint,
-                bucket,
-                session_token,
-                scheme,
-            });
         }
 
-        self.aws_credentials.as_ref().unwrap()
+        let bucket: Box<[u8]> = self
+            .get(b"S3_BUCKET")
+            .or_else(|| self.get(b"AWS_BUCKET"))
+            .map(Box::from)
+            .unwrap_or_default();
+        let session_token: Box<[u8]> = self
+            .get(b"S3_SESSION_TOKEN")
+            .or_else(|| self.get(b"AWS_SESSION_TOKEN"))
+            .map(Box::from)
+            .unwrap_or_default();
+
+        self.aws_credentials.get_or_init(|| S3Credentials {
+            access_key_id,
+            secret_access_key,
+            region,
+            endpoint,
+            bucket,
+            session_token,
+            scheme,
+            endpoint_error,
+        })
     }
 
     /// Checks whether `NODE_TLS_REJECT_UNAUTHORIZED` is set to `0` (matching
@@ -420,16 +465,14 @@ impl Loader {
                 .get_or_put_without_value(b"CMAKE_CXX_COMPILER_LAUNCHER");
             if !cxx_gop.found_existing {
                 *cxx_gop.key_ptr = Box::<[u8]>::from(&**cxx_gop.key_ptr);
-                *cxx_gop.value_ptr = HashTableValue {
-                    value: ccache_path.clone(),
-                };
+                *cxx_gop.value_ptr = HashTableValue::new(ccache_path.clone());
             }
             let c_gop = self
                 .map
                 .get_or_put_without_value(b"CMAKE_C_COMPILER_LAUNCHER");
             if !c_gop.found_existing {
                 *c_gop.key_ptr = Box::<[u8]>::from(&**c_gop.key_ptr);
-                *c_gop.value_ptr = HashTableValue { value: ccache_path };
+                *c_gop.value_ptr = HashTableValue::new(ccache_path);
             }
         }
     }
@@ -520,10 +563,6 @@ impl Loader {
         self.get(&key[1..]).unwrap_or(key)
     }
 
-    // `copyForDefine` moved up into `bun_bundler::defines::copy_env_for_define`
-    // — it constructs `E::String` + `DefineData`, both higher-tier types, and
-    // only reads `self.map.map.{keys,values}()` from this crate.
-
     pub fn init() -> Loader {
         Self::init_with_map(Map::init())
     }
@@ -533,41 +572,44 @@ impl Loader {
             map,
             default_files_loaded: EnumSet::empty(),
             custom_files_loaded: StringSet::new(),
+            files_of_values: Vec::new(),
             quiet: false,
             quiet_loaded_files: false,
             did_load_process: false,
             reject_unauthorized: Cell::new(None),
-            aws_credentials: None,
+            aws_credentials: OnceCell::new(),
         }
     }
 
     /// A `Worker`'s loader: the map, with the explicit entries marked loaded so a pipe is not read twice.
-    pub fn clone_for_worker(&self) -> Result<Loader, AllocError> {
-        Ok(Loader {
-            map: self.map.clone_with_allocator()?,
+    pub fn clone_for_worker(&self) -> Loader {
+        Loader {
+            map: self.map.clone_with_allocator(),
             default_files_loaded: EnumSet::empty(),
-            custom_files_loaded: self.custom_files_loaded.clone()?,
+            custom_files_loaded: self.custom_files_loaded.clone(),
+            files_of_values: self.files_of_values.clone(),
             quiet: false,
             quiet_loaded_files: false,
             did_load_process: false,
             reject_unauthorized: Cell::new(None),
-            aws_credentials: None,
-        })
+            aws_credentials: OnceCell::new(),
+        }
     }
 
     /// Clones the loader for a macro VM. The clone remembers which files `self` loaded, so it only
     /// reads the ones `self` skipped.
-    pub fn clone_loaded(&self) -> Result<Loader, AllocError> {
-        Ok(Loader {
-            map: self.map.clone_with_allocator()?,
+    pub fn clone_loaded(&self) -> Loader {
+        Loader {
+            map: self.map.clone_with_allocator(),
             default_files_loaded: self.default_files_loaded,
-            custom_files_loaded: self.custom_files_loaded.clone()?,
+            custom_files_loaded: self.custom_files_loaded.clone(),
+            files_of_values: self.files_of_values.clone(),
             quiet: self.quiet,
             quiet_loaded_files: self.quiet_loaded_files,
             did_load_process: self.did_load_process,
             reject_unauthorized: Cell::new(None),
-            aws_credentials: None,
-        })
+            aws_credentials: OnceCell::new(),
+        }
     }
 
     pub fn load_process(&mut self) {
@@ -603,7 +645,7 @@ impl Loader {
     // mostly for tests
     pub fn load_from_string<const OVERWRITE: bool, const EXPAND: bool>(&mut self, str: &[u8]) {
         let mut value_buffer: Vec<u8> = Vec::new();
-        Parser::parse_bytes::<OVERWRITE, false, EXPAND>(str, &mut self.map, &mut value_buffer)
+        Parser::parse_bytes::<OVERWRITE, false, EXPAND>(str, &mut self.map, &mut value_buffer);
     }
 
     pub fn load<D: DirEntryProbe + ?Sized>(
@@ -639,6 +681,57 @@ impl Loader {
             self.print_loaded(start);
         }
         Ok(())
+    }
+
+    /// Loads the files that `Transpiler::run_env_loader` loads after `load_process`, without listing the working directory.
+    /// Returns whether there are any.
+    pub fn load_from_cwd(
+        &mut self,
+        env_files: &[Box<[u8]>],
+        skips_default_files: bool,
+    ) -> crate::Result<bool> {
+        let exists = |name: &&ZStr| bun_sys::exists_at(bun_sys::Fd::cwd(), name);
+        let mut found = DirEntryKeys(Vec::new());
+        // No file is loaded from a directory that can't be listed.
+        if !skips_default_files
+            && Self::DEFAULT_FILES.iter().any(exists)
+            && bun_sys::Dir::open(b".").is_ok()
+        {
+            let names = Self::DEFAULT_FILES.iter().filter(|name| exists(name));
+            found.0.extend(names.map(|name| Box::from(name.as_bytes())));
+        }
+        if found.0.is_empty() && env_files.is_empty() {
+            return Ok(false);
+        }
+        let suffix = if self.is_test() {
+            DotEnvFileSuffix::Test
+        } else if self.is_production() {
+            DotEnvFileSuffix::Production
+        } else {
+            DotEnvFileSuffix::Development
+        };
+        let env_files: Vec<&[u8]> = env_files.iter().map(|file| &**file).collect();
+        self.load(&found, &env_files, suffix, skips_default_files)?;
+        Ok(true)
+    }
+
+    const DEFAULT_FILES: [&ZStr; 8] = [
+        zstr!(".env"),
+        zstr!(".env.local"),
+        zstr!(".env.development"),
+        zstr!(".env.development.local"),
+        zstr!(".env.production"),
+        zstr!(".env.production.local"),
+        zstr!(".env.test"),
+        zstr!(".env.test.local"),
+    ];
+
+    /// The paths of the env files that the value of the variable is made of: the one that has the variable, and those of the variables that
+    /// its value names.
+    pub fn files_of_variable(&self, name: &[u8]) -> &[Box<[u8]>] {
+        let files = self.map.map.get(name).and_then(|variable| variable.files);
+        let files = files.and_then(|files| self.files_of_values.get(files as usize));
+        files.map_or(&[][..], |files| &files[..])
     }
 
     fn loaded_count(&self) -> usize {
@@ -819,7 +912,7 @@ impl Loader {
                 }
             }
             ReadEnvFile::Bytes(buf) => {
-                Parser::parse_bytes::<OVERRIDE, false, true>(&buf, &mut self.map, value_buffer);
+                self.add_variables::<OVERRIDE>(base, &buf, value_buffer);
             }
         }
 
@@ -863,12 +956,49 @@ impl Loader {
                 }
             }
             ReadEnvFile::Bytes(buf) => {
-                Parser::parse_bytes::<OVERRIDE, false, true>(&buf, &mut self.map, value_buffer);
+                self.add_variables::<OVERRIDE>(file_path, &buf, value_buffer);
             }
         }
 
         self.custom_files_loaded.insert(file_path);
         Ok(())
+    }
+
+    fn add_variables<const OVERRIDE: bool>(
+        &mut self,
+        file_path: &[u8],
+        contents: &[u8],
+        value_buffer: &mut Vec<u8>,
+    ) {
+        let count_before = self.map.map.count();
+        let reads =
+            Parser::parse_bytes::<OVERRIDE, false, true>(contents, &mut self.map, value_buffer);
+        let variables = self.map.map.values_mut();
+        if variables.len() == count_before {
+            return;
+        }
+        let this_file = self.files_of_values.len() as u32;
+        // `process.chdir()` may change the folder that a relative path starts from.
+        let file_path = Path::resolve(&[bun_core::top_level_dir(), file_path]);
+        self.files_of_values.push(vec![file_path.to_vec().into()]);
+        for variable in &mut variables[count_before..] {
+            variable.files = Some(this_file);
+        }
+        // In the order in which the values were expanded: one that reads another value takes over the files that it is made of by then.
+        for VariableRead { reader, read } in reads {
+            let (Some(own), Some(taken_over)) = (variables[reader].files, variables[read].files)
+            else {
+                continue;
+            };
+            let own = &self.files_of_values[own as usize];
+            let added = self.files_of_values[taken_over as usize].iter();
+            let added: Vec<_> = added.filter(|file| !own.contains(file)).cloned().collect();
+            if !added.is_empty() {
+                let files = [&own[..], &added].concat();
+                variables[reader].files = Some(self.files_of_values.len() as u32);
+                self.files_of_values.push(files);
+            }
+        }
     }
 }
 
@@ -924,6 +1054,12 @@ fn read_env_file_contents(
             }
         }
     }
+}
+
+/// The value of a variable names another variable. Both are places in the map.
+struct VariableRead {
+    reader: usize,
+    read: usize,
 }
 
 struct Parser<'a> {
@@ -1101,22 +1237,35 @@ impl<'a> Parser<'a> {
         strings::trim(&self.src[start..end], WHITESPACE_CHARS)
     }
 
-    fn expand_value(&mut self, map: &Map, value: &[u8]) -> Option<&[u8]> {
+    /// `read` gets the places of the variables whose values are taken.
+    fn expand_value(&mut self, map: &Map, value: &[u8], read: &mut Vec<usize>) -> Option<&[u8]> {
         if value.len() < 2 {
             return None;
         }
         self.value_buffer.clear();
-        if !Self::expand_into(map, value, self.value_buffer, 0) {
+        if !Self::expand_into(map, value, self.value_buffer, read, 0) {
             return None;
         }
         Some(self.value_buffer.as_slice())
+    }
+
+    fn read_variable<'m>(map: &'m Map, key: &[u8], read: &mut Vec<usize>) -> Option<&'m [u8]> {
+        let place = map.map.get_index(key)?;
+        read.push(place);
+        Some(&map.map.values()[place].value)
     }
 
     /// Left-to-right expansion of `$NAME` / `${NAME}` / `${NAME:-default}`.
     /// `${...}` locates its matching `}` by depth (`${` opens, `}` closes,
     /// `\x` skipped); malformed forms fall through as literal text. The `:-`
     /// default clause is expanded recursively.
-    fn expand_into(map: &Map, value: &[u8], out: &mut Vec<u8>, depth: u8) -> bool {
+    fn expand_into(
+        map: &Map,
+        value: &[u8],
+        out: &mut Vec<u8>,
+        read: &mut Vec<usize>,
+        depth: u8,
+    ) -> bool {
         #[inline]
         fn is_ident(b: u8) -> bool {
             matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_')
@@ -1178,14 +1327,14 @@ impl<'a> Parser<'a> {
                 let key = &inner[..key_end];
                 let rest = &inner[key_end..];
                 if rest.is_empty() {
-                    if let Some(v) = map.get(key) {
+                    if let Some(v) = Self::read_variable(map, key, read) {
                         out.extend_from_slice(v);
                     }
                 } else if let Some(default) = rest.strip_prefix(b":-") {
-                    if let Some(v) = map.get(key) {
+                    if let Some(v) = Self::read_variable(map, key, read) {
                         out.extend_from_slice(v);
                     } else if depth < 200 {
-                        Self::expand_into(map, default, out, depth + 1);
+                        Self::expand_into(map, default, out, read, depth + 1);
                     } else {
                         out.extend_from_slice(default);
                     }
@@ -1202,7 +1351,7 @@ impl<'a> Parser<'a> {
                 while k < value.len() && is_ident(value[k]) {
                     k += 1;
                 }
-                if let Some(v) = map.get(&value[key_start..k]) {
+                if let Some(v) = Self::read_variable(map, &value[key_start..k], read) {
                     out.extend_from_slice(v);
                 }
                 pos = k;
@@ -1217,7 +1366,8 @@ impl<'a> Parser<'a> {
     fn parse<const OVERRIDE: bool, const IS_PROCESS: bool, const EXPAND: bool>(
         &mut self,
         map: &mut Map,
-    ) {
+    ) -> Vec<VariableRead> {
+        let mut reads = Vec::new();
         let mut count = map.map.count();
         while self.pos < self.src.len() {
             let Some(key) = self.parse_key::<true>() else {
@@ -1238,7 +1388,7 @@ impl<'a> Parser<'a> {
                 }
                 // else: previous value freed by Drop on assignment below
             }
-            *entry.value_ptr = HashTableValue { value: value_owned };
+            *entry.value_ptr = HashTableValue::new(value_owned);
         }
         if !IS_PROCESS && EXPAND {
             // borrowck — index-based iteration: clone the value bytes, run
@@ -1247,18 +1397,22 @@ impl<'a> Parser<'a> {
             // is bounded by file size.
             let total = map.map.count();
             let mut idx = count;
+            let mut read = Vec::new();
             while idx < total {
                 let current: Box<[u8]> = Box::from(&*map.map.values()[idx].value);
-                if let Some(expanded) = self.expand_value(map, &current) {
-                    map.map.values_mut()[idx] = HashTableValue {
-                        value: Box::from(expanded),
-                    };
+                if let Some(expanded) = self.expand_value(map, &current, &mut read) {
+                    map.map.values_mut()[idx] = HashTableValue::new(Box::from(expanded));
                 }
+                reads.extend(
+                    read.drain(..)
+                        .map(|read| VariableRead { reader: idx, read }),
+                );
                 idx += 1;
             }
             count = 0;
         }
         let _ = count;
+        reads
     }
 
     /// Builds a [`Parser`] over `src` (minus any UTF-8 BOM) and runs [`Parser::parse`] into `map`.
@@ -1266,7 +1420,7 @@ impl<'a> Parser<'a> {
         src: &[u8],
         map: &mut Map,
         value_buffer: &mut Vec<u8>,
-    ) {
+    ) -> Vec<VariableRead> {
         // Clear the buffer before each parse to ensure no leftover data
         value_buffer.clear();
         let mut parser = Parser {
@@ -1285,6 +1439,14 @@ pub struct HashTableValue {
     // `Box<[u8]>` is owned-by-default, trading some copies for uniform
     // ownership.
     pub value: Box<[u8]>,
+    /// The place in `Loader::files_of_values` of the files that the value is made of. `None`: no file gave it.
+    files: Option<u32>,
+}
+
+impl HashTableValue {
+    pub fn new(value: Box<[u8]>) -> HashTableValue {
+        HashTableValue { value, files: None }
+    }
 }
 
 // On Windows, environment variables are case-insensitive. So we use a case-insensitive hash map.
@@ -1360,12 +1522,7 @@ impl Map {
         {
             debug_assert!(strings::index_of_char(key, b'\x00').is_none());
         }
-        self.map.put(
-            key,
-            HashTableValue {
-                value: Box::from(value),
-            },
-        )
+        self.map.put(key, HashTableValue::new(Box::from(value)))
     }
 
     pub fn ensure_unused_capacity(&mut self, additional_count: usize) {
@@ -1377,20 +1534,14 @@ impl Map {
         {
             debug_assert!(strings::index_of_char(key, b'\x00').is_none());
         }
-        self.map.put_assume_capacity(
-            key,
-            HashTableValue {
-                value: Box::from(value),
-            },
-        );
+        self.map
+            .put_assume_capacity(key, HashTableValue::new(Box::from(value)));
     }
 
     #[inline]
     pub fn put_alloc_key_and_value(&mut self, key: &[u8], value: &[u8]) {
         let gop = self.map.get_or_put(key);
-        *gop.value_ptr = HashTableValue {
-            value: Box::from(value),
-        };
+        *gop.value_ptr = HashTableValue::new(Box::from(value));
         if !gop.found_existing {
             *gop.key_ptr = Box::from(key);
         }
@@ -1419,23 +1570,20 @@ impl Map {
 
     #[inline]
     pub fn put_default(&mut self, key: &[u8], value: &[u8]) {
-        let _ = self.map.get_or_put_value(
-            key,
-            HashTableValue {
-                value: Box::from(value),
-            },
-        );
+        let _ = self
+            .map
+            .get_or_put_value(key, HashTableValue::new(Box::from(value)));
     }
 
     pub fn remove(&mut self, key: &[u8]) {
         let _ = self.map.swap_remove(key);
     }
 
-    pub fn clone_with_allocator(&self) -> Result<Map, AllocError> {
+    pub fn clone_with_allocator(&self) -> Map {
         // allocator param dropped — global mimalloc
-        Ok(Map {
-            map: self.map.clone()?,
-        })
+        Map {
+            map: self.map.clone(),
+        }
     }
 
     /// The process's own (no `.env`), minus `git rev-parse --local-env-vars` except `GIT_CONFIG*`.

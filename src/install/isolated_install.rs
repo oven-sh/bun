@@ -2043,12 +2043,11 @@ pub(crate) fn install_isolated_packages(
         let entry_nested_folder = entries.items_nested_folder();
 
         // The columns sliced here are never mutated through `installer.lockfile`.
-        let lockfile_ptr = core::ptr::NonNull::from(lockfile);
-        let lockfile_ref = bun_ptr::BackRef::<Lockfile>::from(lockfile_ptr);
-        let lockfile_ro: &Lockfile = lockfile_ref.get();
-        let string_buf = &lockfile_ro.buffers.string_bytes[..];
+        let lockfile_ptr: *mut Lockfile = lockfile;
+        let lockfile: &Lockfile = lockfile;
+        let string_buf = &lockfile.buffers.string_bytes[..];
 
-        let pkgs = &lockfile_ro.packages;
+        let pkgs = &lockfile.packages;
         let pkg_names = pkgs.items_name();
         let pkg_resolutions = pkgs.items_resolution();
 
@@ -2058,36 +2057,16 @@ pub(crate) fn install_isolated_packages(
         let tasks_in_flight = bun_threading::WaitGroup::init();
 
         let entry_count = u32::try_from(store.entries.len()).expect("int cast");
-        let tasks: Box<[installer::Task]> = (entry_node_ids.ids())
-            .map(|entry_id| installer::Task {
-                entry_id,
-                // Patched below once `installer` has an address. It's never dereferenced before
-                // that.
-                installer: bun_ptr::BackRef::from(core::ptr::NonNull::dangling()),
-                result: installer::Result::None,
-                relink: installer::Relink::Off,
-                newly_trusted: false,
-                blocked_scripts: 0,
-                scripts: None,
-                left_out_links: Vec::new(),
-                task: bun_threading::thread_pool::CountedTask::new(
-                    installer::Task::callback,
-                    &tasks_in_flight,
-                ),
-                next: bun_threading::Link::new(),
-            })
-            .collect();
-
         let installed = IdSet::init_empty(pkgs.len())?;
         let trusted_dependencies_from_update_requests =
             manager.find_trusted_dependencies_from_update_requests();
         let manager_ptr: *mut PackageManager = manager;
         let mut installer = store::Installer {
-            lockfile: lockfile_ptr.as_ptr(),
+            lockfile: lockfile_ptr,
             manager: manager_ptr,
             installed,
             store: &store,
-            tasks,
+            tasks: Box::default(),
             tasks_in_flight: &tasks_in_flight,
             waiters: IdVec::from_elem(Default::default(), store.entries.len()),
             trusted_dependencies_from_update_requests,
@@ -2113,11 +2092,25 @@ pub(crate) fn install_isolated_packages(
 
         let installer_ptr: *mut store::Installer<'static> =
             (&raw mut installer).cast::<()>().cast();
-        let installer_backref =
-            bun_ptr::BackRef::from(core::ptr::NonNull::new(installer_ptr).unwrap());
-        for task in installer.tasks.iter_mut() {
-            task.installer = installer_backref;
-        }
+        // SAFETY: `installer` is never moved and owns the tasks. Its `Drop` waits for the tasks in flight.
+        let installer_backref = unsafe { bun_ptr::BackRef::from_raw(installer_ptr) };
+        installer.tasks = (entry_node_ids.ids())
+            .map(|entry_id| installer::Task {
+                entry_id,
+                installer: installer_backref,
+                result: installer::Result::None,
+                relink: installer::Relink::Off,
+                newly_trusted: false,
+                blocked_scripts: 0,
+                scripts: None,
+                left_out_links: Vec::new(),
+                task: bun_threading::thread_pool::CountedTask::new(
+                    installer::Task::callback,
+                    &tasks_in_flight,
+                ),
+                next: bun_threading::Link::new(),
+            })
+            .collect();
 
         // Check this before any file system work, because an entry is linked under names that later
         // entries declare.
@@ -2136,7 +2129,7 @@ pub(crate) fn install_isolated_packages(
             } else {
                 (deps.slice().iter())
                     .map(|dep| {
-                        lockfile_ro.buffers.dependencies[dep.dep_id]
+                        lockfile.buffers.dependencies[dep.dep_id]
                             .name
                             .slice(string_buf)
                     })
@@ -2212,7 +2205,7 @@ pub(crate) fn install_isolated_packages(
                     let nested = entry_nested_folder[entry_id];
                     let folder = folder.slice(string_buf);
                     // The resolver rejects most of these, so they come from an edited or old lockfile.
-                    let refused = match nested || !lockfile_ro.is_trusted_folder_package(pkg_id) {
+                    let refused = match nested || !lockfile.is_trusted_folder_package(pkg_id) {
                         true => crate::bin::bin_target_escapes_package_dir(folder),
                         false => is_whole_file_system(folder),
                     };

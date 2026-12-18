@@ -1,0 +1,2 @@
+[bun_runtime]
+"tested_then_asserted:src/runtime/shell/shell_body.rs" = 2

@@ -1,5 +1,6 @@
 use std::rc::Rc;
 
+use bun_core::lexer_tables::is_in_object_prototype;
 use bun_sema::atom::number_to_string;
 use bun_sema::hir::FnId;
 
@@ -83,6 +84,7 @@ impl Global {
             (Global::Date, b"prototype") => Some(Global::DatePrototype),
             (Global::Number, b"prototype") => Some(Global::NumberPrototype),
             (Global::String, b"prototype") => Some(Global::StringPrototype),
+            (Global::ImportMeta, b"require") => Some(Global::Require),
             (Global::Require, b"resolve") => Some(Global::RequireResolve),
             (Global::FileSystem, b"default") => Some(Global::FileSystem),
             (Global::FileSystem, b"readFileSync") => Some(Global::ReadFileSync),
@@ -296,7 +298,7 @@ impl Object {
         let is_index = !key.is_empty()
             && key.len() < 10
             && key.iter().all(u8::is_ascii_digit)
-            && (key.len() == 1 || key[0] != b'0');
+            && !matches!(key, [b'0', _, ..]);
         let digits = std::str::from_utf8(key).ok().filter(|_| is_index)?;
         digits.parse().ok()
     }
@@ -320,7 +322,7 @@ impl Object {
         }
         match self.properties.iter().find(|it| *it.0 == *key) {
             Some((_, value)) => value.clone(),
-            None if self.kind == ObjectKind::Unseen || is_object_prototype_name(key) => {
+            None if self.kind == ObjectKind::Unseen || is_in_object_prototype(key) => {
                 Value::Unknown
             }
             None => Value::Undefined,
@@ -362,22 +364,4 @@ fn is_array_index(key: &[u8]) -> bool {
     is_canonical
         && key.iter().all(u8::is_ascii_digit)
         && (key.len() < 10 || key.len() == 10 && key <= &b"4294967294"[..])
-}
-
-fn is_object_prototype_name(key: &[u8]) -> bool {
-    matches!(
-        key,
-        b"constructor"
-            | b"hasOwnProperty"
-            | b"isPrototypeOf"
-            | b"propertyIsEnumerable"
-            | b"toLocaleString"
-            | b"toString"
-            | b"valueOf"
-            | b"__proto__"
-            | b"__defineGetter__"
-            | b"__defineSetter__"
-            | b"__lookupGetter__"
-            | b"__lookupSetter__"
-    )
 }

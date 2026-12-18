@@ -1,0 +1,12 @@
+# An innermost loop adds the result of an unknown method to a sum. The sum is asked for a number all the same: without its test an unboxing is no longer fused into a type check, and the loop restarts at one place more.
+# f1 = getInt
+# LIBRARY: own
+# -- source: main.js
+# "use strict";
+# var C = exports.DataBuffer = function (b) { this.data = b; this.read = 0; };
+# C.prototype.getInt = function getInt(n) { var rval = 0; do { rval = (rval << 8) + this.data.getInt8(this.read++); n -= 8; } while (n > 0); return rval; };
+# globalThis.publish = exports;
+# -- end of source
+# RUN: compile UnboxingsFusedIntoTypeChecks IterationRestartsEmitted mechanisms=all
+# CHECK: statistic UnboxingsFusedIntoTypeChecks 3
+# CHECK: statistic IterationRestartsEmitted 2

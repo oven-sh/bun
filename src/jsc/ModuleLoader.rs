@@ -6,6 +6,7 @@
 //! `declare_linked!` decls.
 
 use bun_alloc::Arena as ArenaAllocator;
+use bun_collections::StringHashMap;
 use bun_options_types::LoaderExt as _;
 
 use crate::virtual_machine::{MAIN_FILE_NAME, MainEntryPoint, VirtualMachine};
@@ -26,6 +27,7 @@ pub struct ModuleLoader {
     pub eval_source: core::cell::OnceCell<Box<bun_ast::Source<'static>>>,
     /// User's `-e` bytes under `--interactive` (see `Eval::interactive_script`).
     pub interactive_eval_script: core::cell::Cell<Option<&'static [u8]>>,
+    pub source_files: SourceFiles,
 }
 
 static IS_ALLOWED_TO_USE_INTERNAL_TESTING_APIS: core::sync::atomic::AtomicBool =
@@ -279,38 +281,167 @@ extern "C" fn Bun__getDefaultLoader(
     use bun_ast::Loader;
     use bun_options_types::schema::api;
     let filename = str.to_utf8();
-    let loader =
-        match type_attribute.and_then(|attribute| Loader::from_string(&attribute.to_utf8())) {
-            Some(
-                Loader::File
-                | Loader::Wasm
-                | Loader::Napi
-                | Loader::Base64
-                | Loader::Dataurl
-                | Loader::Bunsh
-                | Loader::Sqlite
-                | Loader::SqliteEmbedded
-                | Loader::Html,
-            ) => return api::Loader::_none,
-            Some(loader) => loader,
-            None => {
-                match global
-                    .bun_vm()
-                    .transpiler
-                    .get()
-                    .options
-                    .loader(bun_resolver::fs::PathName::init(filename.slice()).ext)
-                {
-                    Loader::File | Loader::Bunsh => Loader::Js,
-                    loader => loader,
-                }
+    let loader = match type_attribute
+        .and_then(|attribute| Loader::from_type_attribute(&attribute.to_utf8()))
+    {
+        Some(
+            Loader::File
+            | Loader::Wasm
+            | Loader::Napi
+            | Loader::Base64
+            | Loader::Dataurl
+            | Loader::Bunsh
+            | Loader::Sqlite
+            | Loader::SqliteEmbedded
+            | Loader::Html,
+        ) => return api::Loader::_none,
+        Some(loader) => loader,
+        None => {
+            let ext = bun_resolver::fs::PathName::init(filename.slice()).ext;
+            let loaded_as = (global.bun_vm().transpiler)
+                .with_loaders(|loaders| loaders.get(ext).copied())
+                .unwrap_or(Loader::File);
+            let loader = match loaded_as {
+                // As in `loader_for_path`, only the bundler copies a file.
+                Loader::Copy => Loader::from_string(ext).unwrap_or(Loader::File),
+                loader => loader,
+            };
+            match loader {
+                Loader::File | Loader::Bunsh => Loader::Js,
+                loader => loader,
             }
-        };
+        }
+    };
     match loader {
         // `to_api` would turn it into `json`.
         Loader::Jsonc => api::Loader::jsonc,
         loader => loader.to_api(),
     }
+}
+
+/// What tells whether a file has changed.
+struct SourceFileState {
+    /// Nanoseconds since 1970.
+    modified_at: i64,
+    changed_at: i64,
+    size: i64,
+    /// False if the file was written so shortly before that another write could leave it with the same times.
+    is_settled: bool,
+}
+
+impl SourceFileState {
+    fn read(path: &[u8]) -> Option<Self> {
+        const SECOND: i64 = 1_000_000_000;
+        let stat = bun_sys::stat(&bun_core::ZBox::from_bytes(path)).ok()?;
+        let stat = bun_sys::PosixStat::init(&stat);
+        let nanoseconds =
+            |time: bun_core::Timespec| time.sec.saturating_mul(SECOND).saturating_add(time.nsec);
+        let (modified_at, changed_at) = (nanoseconds(stat.mtime()), nanoseconds(stat.ctime()));
+        // The clock that the times of a file come from ticks every 10 ms on some Linux machines and every 16 ms on Windows. Some
+        // file systems store whole seconds only, and FAT every other one.
+        let has_fractions = modified_at % SECOND != 0 && changed_at % SECOND != 0;
+        let longest_tick = if has_fractions {
+            SECOND / 50
+        } else {
+            2 * SECOND
+        };
+        let last_change = modified_at.max(changed_at);
+        Some(Self {
+            modified_at,
+            changed_at,
+            size: i64::try_from(stat.size).unwrap_or(i64::MAX),
+            is_settled: i128::from(last_change.saturating_add(longest_tick))
+                < bun_core::time::nano_timestamp(),
+        })
+    }
+
+    fn equals(&self, now: &Self) -> bool {
+        (self.modified_at, self.changed_at, self.size)
+            == (now.modified_at, now.changed_at, now.size)
+    }
+}
+
+struct SourceFile {
+    /// `None`: the module's key is the path. It isn't for `import("./file.ts?1")`.
+    path: Option<Box<[u8]>>,
+    before_read: Option<SourceFileState>,
+    /// How many threads read it.
+    loads_on_threads: u32,
+}
+
+/// The files of the modules in `IsolatedModuleCache`, by the module's key. Only `bun test --isolate` fills it.
+#[derive(Default)]
+pub struct SourceFiles(jsc::JsCell<StringHashMap<SourceFile>>);
+
+impl SourceFiles {
+    /// Call before the file is read. The state from before its first load stays until `forget_changed`, so it's older than every
+    /// text that has been read, also if several loads overlap.
+    pub fn note_load(&self, key: &[u8], path: &[u8]) {
+        if !bun_paths::is_absolute::<u8>(path) {
+            return;
+        }
+        self.0.with_mut(|files| {
+            files.entry_ref(key).or_insert_with(|| SourceFile {
+                path: (key != path).then(|| Box::from(path)),
+                before_read: SourceFileState::read(path),
+                loads_on_threads: 0,
+            });
+        });
+    }
+
+    /// A thread is to read the file. If this gives true, `did_load_on_thread` has to follow once the text is in the cache.
+    pub(crate) fn will_load_on_thread(&self, key: &[u8]) -> bool {
+        self.0.with_mut(|files| {
+            let file = files.get_mut(key);
+            file.map(|file| file.loads_on_threads += 1).is_some()
+        })
+    }
+
+    pub(crate) fn did_load_on_thread(&self, key: &[u8]) {
+        self.0.with_mut(|files| {
+            if let Some(file) = files.get_mut(key) {
+                file.loads_on_threads -= 1;
+            }
+        });
+    }
+
+    /// The next load notes the state anew, and the file is read again only once for each change. While a thread reads it, the
+    /// state stays: the text from before the change can still get into the cache.
+    fn forget_changed(&self, key: &[u8]) {
+        self.0.with_mut(|files| {
+            if files
+                .get(key)
+                .is_some_and(|file| file.loads_on_threads == 0)
+            {
+                files.remove(key);
+            }
+        });
+    }
+
+    /// False also if it can't be told.
+    fn is_unchanged(&self, key: &[u8]) -> bool {
+        if !bun_paths::is_absolute::<u8>(key) {
+            return true;
+        }
+        self.0.get().get(key).is_some_and(|file| {
+            let before = file.before_read.as_ref();
+            before.filter(|it| it.is_settled).is_some_and(|before| {
+                SourceFileState::read(file.path.as_deref().unwrap_or(key))
+                    .is_some_and(|now| before.equals(&now))
+            })
+        })
+    }
+}
+
+/// C++ entry point. See `IsolatedModuleCache::didUnloadModule`.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__VM__isSourceFileUnchanged(vm: &VirtualMachine, key: &bun_core::String) -> bool {
+    let (files, key) = (&vm.module_loader.source_files, key.to_utf8());
+    let is_unchanged = files.is_unchanged(&key);
+    if !is_unchanged {
+        files.forget_changed(&key);
+    }
+    is_unchanged
 }
 
 /// C++ entry point: `IsolatedModuleCache`'s key for plugin-supplied contents and their loader. Never 0.
@@ -369,9 +500,7 @@ pub(crate) fn has_extension_or_namespace(specifier: &[u8]) -> bool {
         // '.' followed by either a letter or a non-ascii character
         // maybe there are non-ascii file extensions?
         // we mostly want to cheaply rule out "../" and ".." and "./"
-        if !ext.is_empty()
-            && (ext[0].is_ascii_lowercase() || ext[0].is_ascii_uppercase() || ext[0] > 127)
-        {
+        if matches!(ext.first(), Some(b'a'..=b'z' | b'A'..=b'Z' | 128..)) {
             return true;
         }
     }

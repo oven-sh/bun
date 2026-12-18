@@ -1,7 +1,8 @@
-# require(name): the name may be that of any module of the library: what those modules alone lead to keeps nothing and has the place of the call
+# require(name): the name may be that of any module of the library: what those modules alone lead to keeps nothing and has the place of the call. The evaluator lets code in that may name anything
 # -- source: what-only-a-module-loaded-by-a-name-of-the-run-can-name-is-named-at-run-time.cts
 # declare const input: any;
 # require(input);
+# new Function(input);
 # -- end of source
 # OPTIONS: exclude=FeaturesNamedAtRunTime,CodeOutsideImage
 # RUN: features

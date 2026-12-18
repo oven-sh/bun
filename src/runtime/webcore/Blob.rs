@@ -863,7 +863,15 @@ impl BlobExt for Blob {
 
         if let Some(store) = self.store.get() {
             if let store::Data::File(f) = &store.data {
-                if let PathOrFileDescriptor::Fd(_) = f.pathlike {
+                // A slice of a regular file is read at its own place, also a second time.
+                let is_slice_of_regular_file = |fd: bun_sys::Fd| {
+                    self.is_file_slice.get()
+                        && bun_sys::fstat(fd)
+                            .is_ok_and(|stat| bun_sys::is_regular_file(stat.st_mode as _))
+                };
+                if let PathOrFileDescriptor::Fd(fd) = f.pathlike
+                    && !is_slice_of_regular_file(fd)
+                {
                     // in the case we have a file descriptor store, we want to de-duplicate
                     // readable streams. in every other case we want `.stream()` to be its
                     // own stream.

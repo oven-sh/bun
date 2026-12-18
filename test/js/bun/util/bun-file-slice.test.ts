@@ -684,6 +684,16 @@ describe("a size of 0 that is still right is no end", () => {
     expect(await Promise.all(texts)).toEqual(["Name", "Name", "ame", "ame"]);
   });
 
+  it.if(isLinux)("of a slice in /sys, which says that it's larger than it is", async () => {
+    const path = "/sys/devices/system/cpu/online";
+    const whole = readFileSync(path, "latin1");
+    const file = Bun.file(path);
+    const slices = [file, file.slice(1), file.slice(0, 2)];
+    expect(file.size).toBeGreaterThan(whole.length);
+    const texts = slices.flatMap(slice => [slice.text(), new Response(slice.stream()).text()]);
+    expect(await Promise.all(texts)).toEqual([whole, whole.slice(1), whole.slice(0, 2)].flatMap(text => [text, text]));
+  });
+
   it.if(isLinux)("of a slice in /proc that is made after the size was asked for", async () => {
     const file = Bun.file("/proc/self/status");
     expect(file.size).toBe(0);

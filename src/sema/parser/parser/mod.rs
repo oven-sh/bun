@@ -451,6 +451,7 @@ pub(crate) fn run<'a>(
     }
     set_up_lexer(&mut lx, &options);
     lx.comments = std::mem::take(&mut file.comments);
+    lx.literals = std::mem::take(&mut file.literals);
     let is_compiled_javascript = options.compiles && lx.is_ecmascript;
     let is_flow = options.dialect.flow && options.language.is_javascript_code();
     let is_general = options.recovers || jsdoc.reads || is_flow || options.attach_comments;
@@ -484,6 +485,7 @@ pub(crate) fn run<'a>(
     let (comment_directives, leading_comments) = (lx.comment_directives, lx.leading_comments);
     let ignore_comments = lx.ignore_comments;
     f.comments = lx.comments;
+    f.literals = lx.literals;
     if scratch.first_parse.stage == FirstParseStage::Recorded {
         scratch.recorded_first_parse = first_parse;
     }
@@ -545,6 +547,7 @@ fn set_up_lexer(lx: &mut Lexer<'_>, options: &Options) {
     lx.recovers = options.recovers;
     lx.attach_comments = options.attach_comments;
     lx.family = options.dialect.family;
+    lx.records_literals = options.compiles;
     lx.records_html_opens =
         options.dialect.is_oxc() || lx.is_ecmascript && options.dialect.module_or_script;
     lx.accepts_legacy_octal = options.accepts_legacy_octal;

@@ -894,6 +894,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                                 _ => ExprKind::Satisfies { expr: left, ty },
                             }
                         };
+                    self.lx.note_end_of_type();
                     left = self.finish_expr(kind, start);
                     if self.token() == T::GreaterThan {
                         self.lx.rescan_greater_than();
@@ -2231,8 +2232,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             let insert_at = self.not_type_arguments.partition_point(|it| *it < at);
             self.not_type_arguments.insert(insert_at, at);
         }
-        if type_arguments.is_none() {
-            self.reject_type_arguments_with_an_error(less_than);
+        match type_arguments {
+            Some(_) => self.lx.note_type_arguments(at.0),
+            None => self.reject_type_arguments_with_an_error(less_than),
         }
         type_arguments
     }

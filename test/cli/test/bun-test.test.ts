@@ -481,6 +481,28 @@ describe("bun test", () => {
       expect(stderr).not.toContain("::group::");
       expect(stderr).not.toContain("::endgroup::");
     });
+    test.each([
+      [{ NO_COLOR: undefined }, true],
+      [{ NO_COLOR: "1" }, false],
+      [{ NO_COLOR: undefined, FORCE_COLOR: "0" }, false],
+      [{ NO_COLOR: undefined, GITHUB_ACTIONS: undefined }, false],
+    ])("the report under %j has colors: %p", (env: Record<string, string | undefined>, hasColors) => {
+      const input = `
+        import { test, expect } from "bun:test";
+        test("fails", () => {
+          console.error(\`for child processes: \${process.env.FORCE_COLOR}.\`);
+          expect(1).toBe(2);
+        });
+      `;
+      for (const args of [[], ["--parallel=2"]]) {
+        const stderr = runTest({ args, input: [input, input], env: { GITHUB_ACTIONS: "true", ...env } });
+        expect(stderr.includes("\x1b[")).toBe(hasColors);
+        expect(stderr).toContain(`for child processes: ${env.FORCE_COLOR}.`);
+        const annotations = stderr.split("\n").filter(line => line.startsWith("::error "));
+        expect(annotations).toHaveLength("GITHUB_ACTIONS" in env ? 0 : 2);
+        expect(annotations.join()).not.toContain("\x1b");
+      }
+    });
     test("should group logs when enabled", () => {
       const stderr = runTest({
         env: {

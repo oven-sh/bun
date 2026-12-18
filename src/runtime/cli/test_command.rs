@@ -2598,6 +2598,7 @@ impl TestCommand {
             Output::is_github_action(),
             core::sync::atomic::Ordering::Relaxed,
         );
+        Output::enable_colors_of_github_action();
 
         if !ctx.test_options.test_worker && !run_compiled::is_second_process() {
             // print the version so you know its doing stuff if it takes a sec

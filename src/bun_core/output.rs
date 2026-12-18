@@ -675,6 +675,13 @@ pub fn is_github_action() -> bool {
     false
 }
 
+/// The log of a GitHub Actions job shows colors, but it is no terminal. `NO_COLOR` and `FORCE_COLOR` go first.
+pub fn enable_colors_of_github_action() {
+    if is_github_action() && !Source::is_no_color() && Source::get_force_color_depth().is_none() {
+        ENABLE_ANSI_COLORS_STDERR.store(true, Ordering::Relaxed);
+    }
+}
+
 pub fn is_ai_agent() -> bool {
     static VALUE: AtomicBool = AtomicBool::new(false);
     static ONCE: std::sync::Once = std::sync::Once::new();

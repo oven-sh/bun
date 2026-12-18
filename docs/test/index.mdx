@@ -69,7 +69,7 @@ By default the test runner runs all tests in a single process: it loads all `--p
 
 ### GitHub Actions
 
-`bun test` automatically detects when it's running inside GitHub Actions and emits GitHub Actions annotations to the console directly.
+`bun test` automatically detects when it's running inside GitHub Actions and emits GitHub Actions annotations to the console directly. Its report has colors there, unless you set `NO_COLOR=1` or `FORCE_COLOR=0`.
 
 No configuration is needed, other than installing `bun` in the workflow and running `bun test`.
 

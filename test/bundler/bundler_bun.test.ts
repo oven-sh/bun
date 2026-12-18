@@ -447,23 +447,30 @@ error: Hello World`,
         run: { stdout },
       });
     }
-    itBundled("bun/ExportsConditionsProductionInImportedHTML" + backend.toUpperCase(), {
-      files: {
-        "server.js": /* js */ `
-          import "pkg1";
-          import page from "./index.html";
-          await import(page.files.find(file => file.loader === "js").path);
-        `,
-        "index.html": `<script type="module" src="./client.js"></script>`,
-        "client.js": `import "pkg1"`,
-        "node_modules/pkg1/package.json": `{ "exports": { "production": "./production.js" } }`,
-        "node_modules/pkg1/production.js": `console.log('production')`,
-      },
-      backend,
-      target: "bun",
-      outdir: "/out",
-      run: { stdout: "production\nproduction" },
-    });
+    for (const [name, development, picked] of [
+      ["ProductionInImportedHTML", false, "production"],
+      ["NoProductionInImportedHTML", true, "default"],
+    ] as const) {
+      itBundled("bun/ExportsConditions" + name + backend.toUpperCase(), {
+        files: {
+          "server.js": `import "pkg1"; export { default as page } from "./index.html"`,
+          "index.html": `<script type="module" src="./client.js"></script>`,
+          "client.js": `import "pkg1"`,
+          "node_modules/pkg1/package.json": `{ "exports": { "production": "./production.js", "default": "./default.js" } }`,
+          "node_modules/pkg1/production.js": `console.log('production')`,
+          "node_modules/pkg1/default.js": `console.log('default')`,
+        },
+        backend,
+        development,
+        target: "bun",
+        outdir: "/out",
+        onAfterBundle(api) {
+          const [, script] = api.readFile("/out/index.html").match(/src="(.+?)"/)!;
+          api.expectFile("/out/" + script).toContain(`console.log("${picked}")`);
+          api.expectFile("/out/server.js").toContain(`console.log("${picked}")`);
+        },
+      });
+    }
     itBundled("bun/ExportsConditionsDevelopmentInProduction" + backend.toUpperCase(), {
       files: {
         "src/entry.js": `import 'pkg1'`,

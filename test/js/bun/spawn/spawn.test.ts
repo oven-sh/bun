@@ -401,7 +401,7 @@ for (let [gcTick, label] of [
             stdout: "pipe",
             stderr: "pipe",
           });
-          const result = [await proc.stdout.text(), await proc.stderr.text(), await proc.exited];
+          const result = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
           expect(result).toEqual(["3\n", "", 0]);
         });
 
@@ -457,6 +457,32 @@ for (let [gcTick, label] of [
           } finally {
             closeSync(fd);
           }
+        });
+
+        // Nothing can wait for a device that is always ready.
+        it.skipIf(isWindows).each(["path", "descriptor"])("of a device, by its %s", async how => {
+          const fd = openSync("/dev/urandom", "r");
+          try {
+            const part = () => Bun.file((how === "path" ? "/dev/urandom" : fd) as string).slice(16, 48);
+            await using proc = spawn({ cmd, env: bunEnv, stdin: part(), stderr: "inherit" });
+            const { stdout } = spawnSync({ cmd, env: bunEnv, stdin: part(), stderr: "inherit" });
+            const read = [await part().bytes(), await part().stream().bytes(), await proc.stdout.bytes(), stdout];
+            expect(read.map(bytes => bytes.length)).toEqual([32, 32, 32, 32]);
+          } finally {
+            closeSync(fd);
+          }
+        });
+
+        it("which grows while the child waits", () => {
+          using dir = tempDir("spawn-stdin-slice", { "stdin.txt": "0123456789" });
+          const script = `
+            const { appendFileSync, readFileSync } = require("fs");
+            appendFileSync("stdin.txt", "ABCDEF");
+            process.stdout.write(readFileSync(0));
+          `;
+          const stdin = Bun.file(join(String(dir), "stdin.txt")).slice(4, 10);
+          const { stdout } = spawnSync({ cmd: [bunExe(), "-e", script], cwd: String(dir), env: bunEnv, stdin });
+          expect(stdout.toString()).toBe("456789");
         });
 
         it("of a file that is not there", () => {

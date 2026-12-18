@@ -197,6 +197,15 @@ impl Lazy {
                 is_nonblocking = false;
             }
 
+            if is_nonblocking
+                && !is_atty
+                && !sys::S::ISFIFO(mode)
+                && !sys::S::ISSOCK(mode)
+                && !bun_io::fd_wait::can_be_polled(fd)
+            {
+                is_nonblocking = false;
+            }
+
             // pollable: `S.ISFIFO(mode) or S.ISSOCK(mode)`
             this.pollable =
                 (sys::S::ISFIFO(mode) || sys::S::ISSOCK(mode)) || is_nonblocking || is_atty;
@@ -331,9 +340,13 @@ impl FileReader {
             if pollable {
                 self.io_ref.set(Some(self.ref_guard()));
             }
-            if self.bytes_to_skip.get() > 0
-                && sys::fstat(file.fd()).is_ok_and(|stat| sys::S::ISREG(stat.st_mode as _))
-            {
+            // Read with pread(): also a disk opened as a descriptor, not only a regular file.
+            #[cfg(unix)]
+            let reads_at_offset = file_type == FileType::File;
+            #[cfg(windows)]
+            let reads_at_offset = self.bytes_to_skip.get() > 0
+                && sys::fstat(file.fd()).is_ok_and(|stat| sys::S::ISREG(stat.st_mode as _));
+            if reads_at_offset {
                 self.bytes_to_skip.set(0);
             }
             let limit = self.max_size;

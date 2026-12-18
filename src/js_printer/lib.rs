@@ -1799,11 +1799,8 @@ pub(crate) mod __gated_printer {
         /// In the parameters or the body of a function of the source. The wrapper of a module has no location and no name.
         pub(crate) is_in_function: bool,
         /// Where in the output the body of the innermost function starts, if that is a method.
-        pub(crate) method_body_start: Option<core::num::NonZeroUsize>,
+        pub(crate) method_body_start: Option<usize>,
         pub(crate) is_in_class: bool,
-
-        /// By location, which generated expressions share with the one they come from.
-        pub(crate) printed_expr_comments: Option<Box<bun_collections::HashMap<i32, ()>>>,
 
         pub(crate) was_lazy_export: bool,
         /// Only for [`Dialect::BunJs`].
@@ -2698,8 +2695,7 @@ pub(crate) mod __gated_printer {
             );
             self.print_space();
             let is_method = func.flags.contains(G::FnFlags::IsUniqueFormalParameters);
-            let start =
-                core::num::NonZeroUsize::new(self.writer.slice().len()).filter(|_| is_method);
+            let start = is_method.then(|| self.writer.slice().len());
             let outer_start = core::mem::replace(&mut self.method_body_start, start);
             self.print_block(func.body.loc, slice_of(func.body.stmts), None);
             self.method_body_start = outer_start;
@@ -5198,21 +5194,6 @@ pub(crate) mod __gated_printer {
         }
 
         #[inline(never)]
-        fn print_comments_of_arg(&mut self, arg: &Expr) {
-            let comments = self.options.trivia.expr_comments.at(arg.loc);
-            if comments.is_empty() {
-                return;
-            }
-
-            // Mark these comments as printed so we don't print them again.
-            // Unlike in esbuild, a path keeps them in each place that it is inlined into.
-            let printed = self.printed_expr_comments.get_or_insert_default();
-            if printed.insert(arg.loc.start, ()).is_none() || arg.unwrap_inlined().is_string() {
-                self.print_expr_comments(comments);
-            }
-        }
-
-        #[inline(never)]
         fn print_expr_comments(&mut self, comments: &[ExprComment<'_>]) {
             for &(_, text) in comments {
                 if text.starts_with(b"/*") && !strings::contains_char(text, b'\n') {
@@ -5232,9 +5213,7 @@ pub(crate) mod __gated_printer {
                     self.print_comma(true);
                     self.print_space();
                 }
-                if !self.options.trivia.expr_comments.0.is_empty() {
-                    self.print_comments_of_arg(arg);
-                }
+                self.print_expr_comments_at_loc(arg.loc);
                 self.print_expr(*arg, Level::Comma, ExprFlag::none());
             }
         }
@@ -7480,7 +7459,6 @@ pub(crate) mod __gated_printer {
                 is_in_function: false,
                 method_body_start: None,
                 is_in_class: false,
-                printed_expr_comments: None,
                 was_lazy_export: false,
                 module_info: None,
             }

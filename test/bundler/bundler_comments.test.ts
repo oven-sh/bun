@@ -563,27 +563,6 @@ describe("magic comments", () => {
     format: "cjs" as const,
   };
 
-  itBundled("are not repeated in generated code", {
-    files: {
-      "/entry.js": `f(/* webpackOuter: a */ class { @dec a = g(/* webpackInner: a */ 1); @dec b });`,
-    },
-    onAfterBundle(api) {
-      expect(api.readFile("/out.js").match(/webpack\w+/g)).toEqual(["webpackOuter", "webpackInner"]);
-    },
-  });
-
-  itBundled("stay on a require() that is an argument", {
-    files: { "/entry.js": `f(require(/* webpackIgnore: true */ "x"));` },
-    bundling: false,
-    onAfterBundle: api => api.expectFile("/out.js").toContain(`f(require(/* webpackIgnore: true */ "x"))`),
-  });
-
-  itBundled("stay on each use of an inlined path", {
-    files: { "/entry.js": `const path = /* webpackIgnore: true */ "x"; f(path); new Worker(path);` },
-    minifySyntax: true,
-    onAfterBundle: api => api.expectFile("/out.js").toContain(`new Worker(/* webpackIgnore: true */ "x")`),
-  });
-
   itBundled("are not prose that starts like an option", {
     files: { "/entry.js": `// webpackConfig is merged here\nclass A { @dec a = 1 }` },
     onAfterBundle: api => api.expectFile("/out.js").not.toContain("webpackConfig"),

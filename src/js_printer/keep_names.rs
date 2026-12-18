@@ -368,7 +368,7 @@ impl<'a, W: WriterTrait> Printer<'a, W> {
         if self.options.minify_whitespace
             && !self.options.minify_restructure
             && let Some(body) =
-                (self.method_body_start).and_then(|it| self.writer.slice().get(it.get()..))
+                (self.method_body_start).and_then(|it| self.writer.slice().get(it..))
             && !bun_core::strings::contains_char(body, b')')
             && class.properties.iter().all(|it| it.value.is_none())
         {

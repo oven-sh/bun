@@ -430,9 +430,7 @@ pub(crate) fn has_extension_or_namespace(specifier: &[u8]) -> bool {
         // '.' followed by either a letter or a non-ascii character
         // maybe there are non-ascii file extensions?
         // we mostly want to cheaply rule out "../" and ".." and "./"
-        if !ext.is_empty()
-            && (ext[0].is_ascii_lowercase() || ext[0].is_ascii_uppercase() || ext[0] > 127)
-        {
+        if matches!(ext.first(), Some(b'a'..=b'z' | b'A'..=b'Z' | 128..)) {
             return true;
         }
     }

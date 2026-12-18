@@ -2815,9 +2815,8 @@ pub(crate) mod __gated_printer {
             let mut fields = (properties.iter().enumerate())
                 .filter(|(_, it)| it.value.is_none() && !keep_names::is_static_initializer(it));
             let (index, first) = fields.clone().next()?;
-            // "accessor #a" starts at its keyword, and "#a; #b;" runs no code, so they keep their names.
-            (first.kind == G::PropertyKind::Normal
-                && matches!(first.key?.data, ExprData::EPrivateIdentifier(_))
+            // "#a; #b;" runs no code, so "#a" keeps its name.
+            (matches!(first.key?.data, ExprData::EPrivateIdentifier(_))
                 && fields.any(|(_, it)| it.initializer.is_some()))
             .then_some(index)
         }

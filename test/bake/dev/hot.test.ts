@@ -464,6 +464,24 @@ devTest("the page has only the text of a file that is also code", {
     await c.expectMessage("2");
   },
 });
+devTest("a boundary can set import.meta.hot.data to null", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import n from "./dep";
+      console.log(n);
+      import.meta.hot.data = null;
+      import.meta.hot.accept();
+    `,
+    "dep.ts": `export default 1;`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage(1);
+    await dev.write("dep.ts", `export default 2;`);
+    await c.expectMessage(2);
+  },
+});
 devTest("an import of the text of a file doesn't move a boundary ahead when the code of the file is affected", {
   files: {
     "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),

@@ -1113,23 +1113,34 @@ function isForCallback(importer: HMRModule, named: Id, key: Id, toAccept: HotUpd
   return !toAccept.some(it => it.named === named && it.cb === importer.depAccepts![named]);
 }
 
-/** The order in which the search for boundaries gets to `reached` if each file is one module. */
+/** The order in which the search for boundaries gets to `reached` if the code of each file is one module. */
 function inOrderOfFiles(updated: HMRModule[], reached: HMRModule[]) {
-  if (reached.every(it => it.file === it.id)) return reached;
-  const byFile = new Map<Id, Set<HMRModule>>();
-  for (const it of reached) byFile.set(it.file, (byFile.get(it.file) ?? new Set()).add(it));
-  // The loop also gets to the entries that it adds.
-  const order = new Map([[updated[0].file, byFile.get(updated[0].file)!]]);
-  for (const ofFile of order.values()) {
-    const imports = [...ofFile]
+  const codeByFile = new Map<Id, Set<HMRModule>>();
+  for (const it of reached) if (it.file !== it.id) codeByFile.set(it.file, new Set());
+  for (const it of reached) if (codeByFile.has(it.file) && !isData(it)) codeByFile.get(it.file)!.add(it);
+  if ([...codeByFile.values()].every(it => it.size < 2)) return reached;
+
+  function importersOf(mod: HMRModule) {
+    const code = codeByFile.get(mod.file);
+    if (!code?.has(mod)) return mod.selfAccept ? [] : mod.importers.keys();
+    return [...code]
       .filter(mod => !mod.selfAccept)
-      .flatMap(mod => [...mod.importers].filter(([it]) => !updated.includes(mod) || !findDepAccept(it, mod)));
-    for (const [it] of imports.sort((a, b) => a[1] - b[1])) {
-      if (byFile.get(it.file)?.has(it)) order.set(it.file, byFile.get(it.file)!);
+      .flatMap(mod => [...mod.importers].filter(([it]) => !updated.includes(mod) || !findDepAccept(it, mod)))
+      .sort((a, b) => a[1] - b[1])
+      .map(([it]) => it);
+  }
+
+  const toOrder = new Set(reached);
+  const order = new Set(updated);
+  for (const mod of order) {
+    for (const it of importersOf(mod)) {
+      if (!toOrder.has(it)) continue;
+      order.add(it);
+      codeByFile.get(it.file)?.forEach(other => order.add(other));
     }
   }
   // The import that accepts one module can be the way up from another one.
-  return [...order.values(), reached].flatMap(it => [...it]);
+  return [...order, ...reached];
 }
 
 /** Also moves the source map of each updated module to `sourceMapId`, and lets modules that have `data` accept. */
@@ -1168,19 +1179,11 @@ function findBoundaries(modules: Record<Id, UnloadedModule>, sourceMapId: Source
       if (!mod) break;
       reached.push(mod);
 
-      // Stop propagation if the module is self-accepting
-      let hadSelfAccept = true;
-      if (mod.selfAccept) {
-        hadSelfAccept = false;
-      }
       // Modules that mutate data are implied to handle updates via reusing their `data` property
-      else if (Object.keys(mod.data).length > 0) {
-        mod.selfAccept ??= implicitAcceptFunction;
-        hadSelfAccept = false;
-      }
+      if (!mod.selfAccept && Object.keys(mod.data).length > 0) mod.selfAccept = implicitAcceptFunction;
 
       // All importers will be visited
-      if (hadSelfAccept && mod.importers.size === 0) {
+      if (!mod.selfAccept && mod.importers.size === 0) {
         failures ??= new Set();
         failures.add(key);
         break;
@@ -1192,7 +1195,7 @@ function findBoundaries(modules: Record<Id, UnloadedModule>, sourceMapId: Source
           if (isForCallback(importer, named, key, toAccept)) {
             toAccept.push({ cb: importer.depAccepts![named], key, named });
           }
-        } else if (hadSelfAccept) {
+        } else if (!mod.selfAccept) {
           if (visited.has(importer)) continue;
           visited.add(importer);
           queue.push(importer);
@@ -1205,15 +1208,17 @@ function findBoundaries(modules: Record<Id, UnloadedModule>, sourceMapId: Source
   const updatedData = Object.keys(modules)
     .flatMap(key => registry.get(key) ?? [])
     .filter(isData);
+  const filesWithData = new Set<unknown>(updatedData.map(it => it.file));
 
-  // Data stays behind the importers that come with it. Those are listed newest first, so a file goes where its last module is.
+  // Data stays behind the importers that come with it.
   const groups = new Map<Id | HMRModule | undefined, Id[]>();
   for (const key of Object.keys(modules)) {
     const mod = registry.get(key);
     const group = mod && !isData(mod) ? mod.file : mod;
     const keys = groups.get(group) ?? [];
     keys.push(key);
-    groups.delete(group);
+    // The newest importer is first, so a file goes to its last module, but not behind the importers of its own data.
+    if (!filesWithData.has(group)) groups.delete(group);
     groups.set(group, keys);
   }
 

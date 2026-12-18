@@ -555,7 +555,10 @@ devTest("a page links a data file that onLoad gives its own loader", {
   const plugin = `{
     name: "a",
     setup(build) {
-      build.onLoad({ filter: /a[.]sfc$/ }, async args => ({ contents: await Bun.file(args.path).text(), loader: "js" }));
+      build.onLoad({ filter: /a[.]sfc$/ }, async args => {
+        const contents = await Bun.file(args.path).text();
+        return args.with.type === "json" ? { contents: JSON.stringify(contents), loader: "json" } : { contents, loader: "js" };
+      });
     },
   }`;
   const page = {
@@ -575,8 +578,8 @@ devTest("a page links a data file that onLoad gives its own loader", {
         "mid.ts": `import "./index"; import n from ${typed}; export default +n; ${accept}`,
       },
     ],
-    [
-      "a boundary depends on the one that ran before it",
+    ...[undefined, "typed.ts"].map(savedBefore => [
+      `a boundary depends on the one that ran before it (${savedBefore ?? "nothing"} is saved first)`,
       {
         "index.ts": `import "./first"; import "./second";`,
         "first.ts": `import n from "./typed"; globalThis.n = n; ${accept}`,
@@ -585,13 +588,33 @@ devTest("a page links a data file that onLoad gives its own loader", {
         "plain.ts": `export { default } from "./a.sfc";`,
       },
       "a.sfc",
-      "typed.ts",
+      savedBefore,
+    ]),
+    [
+      "a third one is data",
+      {
+        "index.ts": `import n from "./mid"; import ${typed}; console.log(n);`,
+        "mid.ts": `import n from "./a.sfc"; import "./a.sfc" with { type: "json" }; export default +n;`,
+      },
     ],
     [
       "they are the boundaries of another file",
       {
         "index.ts": `import ${typed}; import "./dep"; import n from "./a.sfc"; console.log(n);`,
         "a.sfc": `import n from "./dep"; export default +n; ${accept}`,
+        "dep.ts": `export default 1;`,
+      },
+      "dep.ts",
+    ],
+    [
+      "they are boundaries below another one",
+      {
+        "index.ts": `import "./a.sfc"; import ${typed}; import n from "./mid"; import "./far"; console.log(n);`,
+        "a.sfc": `import "./dep"; ${accept}`,
+        "mid.ts": `import n from "./plain"; export default +n; ${accept}`,
+        "plain.ts": `export { default } from "./dep";`,
+        "far.ts": `import "./farther";`,
+        "farther.ts": `import "./dep";`,
         "dep.ts": `export default 1;`,
       },
       "dep.ts",
@@ -651,6 +674,65 @@ devTest("a page links a data file that onLoad gives its own loader", {
       await c.expectMessage(2, 2);
     },
   });
+  devTest("onLoad makes code of two modules of a file, and a boundary that accepts the file doesn't run again", {
+    files: {
+      ...page,
+      "index.ts": `
+        import "./a.sfc";
+        import "./plain";
+        import "./typed";
+        console.log("index");
+        import.meta.hot.accept("./a.sfc", () => {});
+        ${accept}
+      `,
+      "plain.ts": `import "./a.sfc";`,
+      "typed.ts": `import n from ${typed}; console.log(n); ${accept}`,
+      "a.sfc": `export default 1;`,
+    },
+    async test(dev) {
+      await using c = await dev.client("/");
+      await c.expectMessage(1, "index");
+      await dev.write("a.sfc", `export default 2;`);
+      await dev.write("a.sfc", `export default 3;`);
+      await c.expectMessage(2, 3);
+    },
+  });
+  devTest("onLoad makes code of two modules of a file, and their boundaries are disposed in the order that they run", {
+    files: {
+      ...page,
+      "index.ts": `import "./first"; import "./second";`,
+      "first.ts": `import ${typed}; import.meta.hot.dispose(() => console.log("first")); ${accept}`,
+      "second.ts": `import "./a.sfc"; import.meta.hot.dispose(() => console.log("second")); ${accept}`,
+      "a.sfc": `export default 1;`,
+    },
+    async test(dev) {
+      await using c = await dev.client("/");
+      await dev.write("a.sfc", `export default 2;`);
+      await c.expectMessage("first", "second");
+    },
+  });
+  devTest("server: a load that failed doesn't decide the order of the importers of a file", {
+    framework: minimalFramework,
+    pluginFile: `export default [${plugin}];`,
+    files: {
+      "routes/index.ts": `export { default } from "../page";`,
+      "page.ts": `import "./broken"; import "./a.sfc"; export default () => {};`,
+      "broken.ts": `import "./page"; throw new Error("broken");`,
+      "plain.ts": `export { default } from "./a.sfc";`,
+      "mid.ts": `import n from ${typed}; export default n + ""; ${accept}`,
+      "a.sfc": `export default 1;`,
+    },
+    async test(dev) {
+      expect((await dev.fetch("/")).status).toBe(500);
+      await dev.write(
+        "page.ts",
+        `import "./plain"; import n from "./mid"; const copy = n; export default () => new Response(copy); ${accept}`,
+      );
+      await dev.fetch("/").equals("1");
+      await dev.write("a.sfc", `export default 2;`);
+      await dev.fetch("/").equals("2");
+    },
+  });
 }
 devTest("a boundary that accepts a module with a type runs again for the module that it imports", {
   files: {
@@ -683,6 +765,39 @@ devTest("a boundary that accepts a module with a type runs again for the module 
     await c.expectMessage(1);
     await dev.write("a.sfc", `export default 2;`);
     await c.expectMessage(2);
+  },
+});
+devTest("server: a module that imports the data of its own file doesn't move its importers ahead", {
+  framework: minimalFramework,
+  pluginFile: `
+    export default [
+      {
+        name: "a",
+        setup(build) {
+          build.onLoad({ filter: /a[.]json$/ }, args => {
+            if (args.with.type) return { contents: 'import "./a.json"', loader: "js" };
+          });
+        },
+      },
+    ];
+  `,
+  files: {
+    "routes/index.ts": `export { default } from "../page";`,
+    "page.ts": `
+      import n from "./mid";
+      import "./a.json" with { type: "text" };
+      const copy = n;
+      export default () => new Response(copy);
+      import.meta.hot.accept();
+    `,
+    "mid.ts": `import n from "./plain"; export default n + ""; import.meta.hot.accept();`,
+    "plain.ts": `export { default } from "./a.json";`,
+    "a.json": `1`,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("1");
+    await dev.write("a.json", `2`);
+    await dev.fetch("/").equals("2");
   },
 });
 devTest("onLoad gets the pluginData of each module of a file that changed", {

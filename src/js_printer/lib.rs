@@ -2991,9 +2991,10 @@ pub(crate) mod __gated_printer {
         #[cold]
         #[inline(never)]
         pub(crate) fn print_require_error(&mut self, text: &[u8]) {
-            self.print(b"(()=>{throw new Error(\"Cannot require module \"+");
-            self.print_string_literal_utf8(text, false);
-            self.print(b");})()");
+            let message = [b"Cannot find module '".as_slice(), text, b"'"].concat();
+            self.print(b"(()=>{var e=new Error(");
+            self.print_string_literal_utf8(&message, false);
+            self.print(b");throw e.code=\"MODULE_NOT_FOUND\",e})()");
         }
 
         #[inline]

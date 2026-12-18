@@ -6029,6 +6029,26 @@ pub mod bv2_impl {
     }
 
     impl<'a> BundleV2<'a> {
+        /// Whether the importer is a package that lists `record` as optional. An import statement has no place to throw.
+        fn is_optional_for_package(
+            &mut self,
+            importer: &bun_ast::Source,
+            target: Target,
+            record: &ImportRecord,
+        ) -> bool {
+            let can_throw = matches!(
+                record.kind,
+                ImportKind::Require | ImportKind::RequireResolve | ImportKind::Dynamic
+            );
+            if !can_throw || !importer.path.is_node_module() || !is_package_path(record.path.text) {
+                return false;
+            }
+            let resolver = &mut self.transpiler_for_target(target).resolver;
+            let dir = resolver.read_dir_info_ignore_error(importer.path.source_dir());
+            (dir.and_then(|dir| dir.enclosing_package_json))
+                .is_some_and(|package| package.lists_as_optional(record.path.text))
+        }
+
         /// Resolve all unresolved import records for a module, or only `ctx.only_records`.
         /// Skips records that are already resolved (valid source_index), unused, or internal.
         /// Adds the new modules to `resolve_queue`, returns any fatal error. Also used by `resolve_records_of_parsed_file`.
@@ -6471,6 +6491,11 @@ pub mod bv2_impl {
                             if err == _resolver::Error::ModuleNotFound {
                                 let add_error = bun_ast::Log::add_resolve_error_with_text_dupe;
 
+                                if self.is_optional_for_package(source, target, import_record) {
+                                    import_record
+                                        .flags
+                                        .insert(bun_ast::ImportRecordFlags::HANDLES_IMPORT_ERRORS);
+                                }
                                 if !import_record
                                     .flags
                                     .contains(bun_ast::ImportRecordFlags::HANDLES_IMPORT_ERRORS)

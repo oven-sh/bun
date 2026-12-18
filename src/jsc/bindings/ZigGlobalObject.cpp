@@ -2005,20 +2005,23 @@ void GlobalObject::promiseRejectionTracker(JSGlobalObject* obj, JSC::JSPromise* 
     if (!globalObj->isThreadLocalDefaultGlobalObject && !Bun::isRetiredTestIsolationRealm(globalObj)) [[unlikely]]
         globalObj = defaultGlobalObject(obj->vm());
 
-    auto& queueOfRealm = globalObj->m_aboutToBeNotifiedRejectedPromises;
-    auto [queue, owner] = rejectedPromisesOfThread(globalObj, queueOfRealm);
-    switch (operation) {
-    case JSPromiseRejectionOperation::Reject:
-        // Whose rejection this is (a Bun.ModuleGraph's or the global object's) is
-        // decided now, in the context it is rejected in, and travels with it.
-        queue.append(obj->vm(), owner, promise, Bun::moduleGraphRejecting(globalObj), globalObj->asyncContextData()->getInternalField(0));
-        break;
-    case JSPromiseRejectionOperation::Handle:
-        // Reported as unhandled before it got this handler: queue the rejectionHandled event.
-        if (queue.didHandle(owner, promise) || (&queue != &queueOfRealm && queueOfRealm.wasReported(promise)))
-            didHandleReportedRejection(globalObj, promise);
-        break;
-    }
+    auto track = [](GlobalObject* globalObj, JSPromise* promise, JSPromiseRejectionOperation operation) ALWAYS_INLINE_LAMBDA {
+        auto& queueOfRealm = globalObj->m_aboutToBeNotifiedRejectedPromises;
+        auto [queue, owner] = rejectedPromisesOfThread(globalObj, queueOfRealm);
+        switch (operation) {
+        case JSPromiseRejectionOperation::Reject:
+            // Whose rejection this is (a Bun.ModuleGraph's or the global object's) is
+            // decided now, in the context it is rejected in, and travels with it.
+            queue.append(globalObj->vm(), owner, promise, Bun::moduleGraphRejecting(globalObj), globalObj->asyncContextData()->getInternalField(0));
+            break;
+        case JSPromiseRejectionOperation::Handle:
+            // Reported as unhandled before it got this handler: queue the rejectionHandled event.
+            if (queue.didHandle(owner, promise) || (&queue != &queueOfRealm && queueOfRealm.wasReported(promise)))
+                didHandleReportedRejection(globalObj, promise);
+            break;
+        }
+    };
+    JSC::callWithCopyForThreads(track, globalObj, promise, operation);
 }
 
 JSC_DEFINE_CUSTOM_GETTER(errorConstructorPrepareStackTraceGetter,
@@ -2212,7 +2215,8 @@ JSC_DEFINE_HOST_FUNCTION(functionQueueMicrotask,
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     JSValue callback = callFrame->argument(0);
-    V::validateFunction(scope, lexicalGlobalObject, callback, "callback"_s);
+    if (!callback.isCell() || !JSC::isFunctionType(callback.asCell()->type())) [[unlikely]]
+        V::validateFunction(scope, lexicalGlobalObject, callback, "callback"_s);
     RETURN_IF_EXCEPTION(scope, {});
 
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);

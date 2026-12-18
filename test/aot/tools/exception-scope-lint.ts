@@ -174,6 +174,8 @@ export async function findPlacesThatOweCheck(buildFolder: string, llvm: string) 
   }
   const answers = new Map<string, boolean>();
   function reachesScope(name: string | undefined, depth = 0): boolean {
+    // It calls the jobs through a table.
+    if (name === "JSC::runInternalMicrotask") return true;
     if (!name || depth > 8 || !known.has(name)) return false;
     if (answers.has(name)) return answers.get(name)!;
     answers.set(name, false);

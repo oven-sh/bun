@@ -1262,6 +1262,8 @@ pub mod bv2_impl {
                 Waiter {
                     waiter: core::ptr::NonNull<crate::aot::plugins::PluginWaiter>,
                     path: Box<[u8]>,
+                    /// "/app/src/a.ts" when `path` is the key "src/a.ts" of `files`.
+                    absolute_path: Box<[u8]>,
                     namespace: Box<[u8]>,
                     with: With,
                 },

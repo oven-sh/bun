@@ -6,7 +6,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use bun_ast::{Data, ImportKind, Kind, Location, Log, Msg};
 use bun_bundler::bundle_v2::BundleV2;
-use bun_bundler::bundle_v2::api::JSBundler::{Load, Plugin, Resolve, With};
+use bun_bundler::bundle_v2::api::JSBundler::{Load, LoadOwner, Plugin, Resolve, With};
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::{JSGlobalObject, JSValue, JsResult, LogJsc as _};
 use bun_resolver::PluginData;
@@ -186,6 +186,17 @@ pub(crate) fn suffix(plugin: JsLocal<'_>, id: u64) -> Vec<u8> {
         Request::Load(load) => load.owner.path().ignored_suffix().to_vec(),
     })
     .unwrap_or_default()
+}
+
+/// `None` unless this is a load of an `--aot` build.
+pub(crate) fn absolute_path(plugin: JsLocal<'_>, id: u64) -> Option<Vec<u8>> {
+    with_request(plugin, id, |request| match request {
+        Request::Load(Load {
+            owner: LoadOwner::Waiter { absolute_path, .. },
+            ..
+        }) => Some(absolute_path.to_vec()),
+        _ => None,
+    })?
 }
 
 pub(crate) fn plugin_data_index(plugin: JsLocal<'_>, id: u64) -> Option<u32> {

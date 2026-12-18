@@ -845,6 +845,13 @@ export function runOnLoadPlugins(
       this.lastAttributes?.$delete(moduleKey);
     }
 
+    // With `aot` and `files: { "src/a.ts": ... }`, `path` is "src/a.ts", but onResolve() returned "/app/src/a.ts".
+    // path.resolve() would name another file after a process.chdir().
+    let dataKey = moduleKey;
+    if (this.dataForOnLoad && namespace === "file" && !require("node:path").isAbsolute(path)) {
+      const absolutePath = $bindgen("bundler_plugin.bind.ts", "absolutePath")(this, internalID);
+      if (absolutePath) dataKey = `file:${absolutePath}`;
+    }
     const dataOfImport = attributesOfImport && this.pluginData ? this.loadPluginData(internalID, true) : undefined;
 
     // Imports with and without such a type share this load, and any of them can come first.
@@ -877,9 +884,7 @@ export function runOnLoadPlugins(
           side: isServerSide ? "server" : "client",
           suffix,
           pluginData:
-            dataOfImport !== undefined
-              ? dataOfImport
-              : this.dataForOnLoad?.$get(moduleKey + JSON.stringify(attributes)),
+            dataOfImport !== undefined ? dataOfImport : this.dataForOnLoad?.$get(dataKey + JSON.stringify(attributes)),
         } as $Node.BundlerPlugin.OnLoadArgs;
         var result = callback(Object.defineProperty(args, "with", withProperty));
 

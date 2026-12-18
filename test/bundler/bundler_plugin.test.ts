@@ -770,6 +770,52 @@ describe("bundler", () => {
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect({ stdout, stderr, exitCode }).toEqual({ stdout: "in resolveDir only there\n", stderr: "", exitCode: 0 });
   });
+  test.concurrent.skipIf(!!unsupported)("an in-memory file with a relative key gets its pluginData (aot)", async () => {
+    using dir = tempDir("plugin-data-files", {
+      "entry.js": `import "alias";`,
+      "build.js": `
+        await Bun.build({
+          entrypoints: ["./entry.js"],
+          files: { "src/a.ts": "" },
+          compile: { outfile: "./app", aot: true },
+          plugins: [{
+            name: "alias",
+            setup(build) {
+              build.onResolve({ filter: /^alias$/ }, () => ({ path: require("path").resolve("src/a.ts"), pluginData: "data" }));
+              build.onLoad({ filter: /a\\.ts$/ }, args => void console.log(args.pluginData));
+            },
+          }],
+        });
+      `,
+    });
+    expect(await bunRun(join(String(dir), "build.js"))).toSpawn("data");
+  });
+  test.concurrent.skipIf(!!unsupported)("an in-memory file keeps its own pluginData after chdir() (aot)", async () => {
+    using dir = tempDir("plugin-data-files-chdir", {
+      "entry.js": `import "twin";`,
+      "sub/src/a.ts": `import "alias";`,
+      "build.js": `
+        const at = path => require("path").join(import.meta.dir, path);
+        await Bun.build({
+          entrypoints: [at("entry.js")],
+          files: { "src/a.ts": "" },
+          compile: { outfile: at("app"), aot: true },
+          plugins: [{
+            name: "alias",
+            setup(build) {
+              build.onResolve({ filter: /^twin$/ }, () => ({ path: at("sub/src/a.ts"), pluginData: "twin" }));
+              build.onResolve({ filter: /^alias$/ }, () => {
+                process.chdir(at("sub"));
+                return { path: at("src/a.ts"), pluginData: "own" };
+              });
+              build.onLoad({ filter: /a\\.ts$/ }, args => void console.log(args.pluginData));
+            },
+          }],
+        });
+      `,
+    });
+    expect(await bunRun(join(String(dir), "build.js"))).toSpawn("twin\nown");
+  });
   test.each([
     ["is not a string", 1, 'onLoad plugins must return an object with "resolveDir" as a string'],
     ["has a null byte", "lib\0other", 'onLoad plugins must return a "resolveDir" without null bytes'],

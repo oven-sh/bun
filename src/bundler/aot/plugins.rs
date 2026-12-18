@@ -472,6 +472,7 @@ impl PluginRequests {
         let owner = LoadOwner::Waiter {
             waiter,
             path: self.told_path(request.module).into(),
+            absolute_path: bun_paths::to_native(request.module.path).into(),
             namespace: request.module.namespace.into(),
             with: request.attributes.to_vec(),
         };

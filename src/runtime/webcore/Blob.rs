@@ -1561,7 +1561,8 @@ impl BlobExt for Blob {
             && self.is_file_slice.get()
             && let Some(size @ 1..) = size_on_disk(self)
         {
-            self.size.set(size);
+            // The slice keeps its own end, for what copies the stream: see `is_slice_of_its_own`.
+            self.asked_size.set(size.min(self.asked_size.get()));
         }
     }
 
@@ -3255,15 +3256,15 @@ pub(crate) fn write_file_with_source_destination(
                 }
             }
             store::Data::File(_) | store::Data::S3(_) => {
-                // A file is uploaded to its end, whatever size somebody has asked for before.
-                let whole_file = (source_store.data.tag() == store::DataTag::File
-                    && !is_slice_of_its_own(source_blob))
-                .then(|| Blob::init_with_store(source_store.clone()));
+                // A file or a slice is uploaded to its end, whatever size somebody has asked for before.
+                if source_store.data.tag() == store::DataTag::File {
+                    read_to_its_end(source_blob);
+                }
                 // stream
                 if let Some(stream) = ReadableStream::from_js(
                     ReadableStream::from_blob_copy_ref(
                         cx,
-                        whole_file.as_ref().unwrap_or(source_blob),
+                        source_blob,
                         s3.options.part_size as crate::webcore::blob::SizeType,
                     )?,
                     cx.global(),

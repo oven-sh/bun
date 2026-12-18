@@ -159,6 +159,25 @@ describe("node:test", () => {
     });
   });
 
+  test("before() and after() with a timeout of their own override the runner default", async () => {
+    const { exitCode, stdout, stderr } = await runTests(["33-hook-timeouts.js"], {}, ["--timeout", "100"]);
+    expect(stdout).toContain("before, before without a limit, before in a suite, test, after in a suite");
+    expect(stderr).toContain("1 pass");
+    expect({ exitCode, stderr }).toMatchObject({
+      exitCode: 0,
+      stderr: expect.stringContaining("0 fail"),
+    });
+  });
+
+  test("before() with a timeout below the runner default may block for longer", async () => {
+    const { exitCode, stderr } = await runTests(["34-hook-blocks-past-its-timeout.js"], {}, ["--timeout", "60000"]);
+    expect(stderr).toContain("1 pass");
+    expect({ exitCode, stderr }).toMatchObject({
+      exitCode: 0,
+      stderr: expect.stringContaining("0 fail"),
+    });
+  });
+
   test("should not leak file-level beforeEach hooks across files in one process", async () => {
     const { exitCode, stderr } = await runTests(["14-root-hooks-a.js", "14-root-hooks-b.js"]);
     expect(stderr).toContain("4 pass");

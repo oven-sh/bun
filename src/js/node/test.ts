@@ -31,8 +31,8 @@ type RegisterSuite = (name: string, fn: () => unknown, options?: object) => void
 interface BunTest {
   test: Register & { todo: Register; skip: Register };
   describe: RegisterSuite & { todo: RegisterSuite; skip: RegisterSuite };
-  beforeAll(fn: (done: Done) => void): void;
-  afterAll(fn: (done: Done) => void): void;
+  beforeAll(fn: (done: Done) => void, timeout?: number): void;
+  afterAll(fn: (done: Done) => void, timeout?: number): void;
 }
 
 const kDefaultName = "<anonymous>";
@@ -1673,6 +1673,8 @@ class TestNode {
 // Bumped by the runner's enter_file. Bound privately rather than read off the
 // bun:test module object, which is public API.
 const fileGeneration: () => number = $bindgen("jest.bind.ts", "fileGeneration");
+// What bun:test's clock gives a hook with a timeout of its own.
+const hookTimeout: (own: number) => number = $bindgen("jest.bind.ts", "nodeTestHookTimeout");
 // Overrides the running bun:test sequence result: `false` → skip, `true` → todo.
 // `done` binds the intended sequence so a late call after the bun:test watchdog
 // moved on cannot write onto the currently-running test.
@@ -2216,7 +2218,7 @@ function registerAfterAll(owner: TestNode, hook?: Hook) {
         finish(err ?? new Error("after hook failed"));
       },
     );
-  });
+  }, bunTestHookTimeout(hook));
   owner.pendingAfterAll++;
 }
 
@@ -2712,6 +2714,10 @@ function bunTestOptions(options: TestOptions) {
   return undefined;
 }
 
+function bunTestHookTimeout(hook: Hook | undefined) {
+  return typeof hook?.timeout === "number" ? hookTimeout(hook.timeout) : undefined;
+}
+
 function currentCollectionParent(): TestNode {
   const node = currentNode();
   if (node !== undefined && !node.isExecutionPhase && node.isSuite) {
@@ -3024,7 +3030,7 @@ function before(arg0: unknown, arg1: unknown) {
         done(err ?? new Error("before hook failed"));
       },
     );
-  });
+  }, bunTestHookTimeout(hook));
 }
 
 function after(arg0: unknown, arg1: unknown) {

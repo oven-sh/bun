@@ -42601,11 +42601,11 @@
     "windows-aarch64": 426
   },
   "js/node/test_runner/node-test.test.ts": {
-    "default": 1900,
-    "asan": 7500,
-    "musl": 2200,
-    "windows": 3200,
-    "windows-aarch64": 3200
+    "default": 4100,
+    "asan": 12000,
+    "musl": 4400,
+    "windows": 5800,
+    "windows-aarch64": 5800
   },
   "js/node/timers.promises/timers.promises.test.ts": {
     "default": 200,

@@ -167,7 +167,14 @@ export default b.declarations(
   ),
   extendAll(
     ["Test"],
-    ...nativeBindings("Bindgen", "jest.bind.ts", "askedByCompiledTestFile", "fileGeneration", "nodeTestMarkResult"),
+    ...nativeBindings(
+      "Bindgen",
+      "jest.bind.ts",
+      "askedByCompiledTestFile",
+      "fileGeneration",
+      "nodeTestHookTimeout",
+      "nodeTestMarkResult",
+    ),
   ),
   extendAll(
     bundlerFeatures,

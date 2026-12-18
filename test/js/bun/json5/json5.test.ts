@@ -2,7 +2,7 @@
 // Expected values verified against json5@2.2.3 reference implementation.
 import { JSON5 } from "bun";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, integersThatNeedRounding, tempDir } from "harness";
+import { bunEnv, bunExe, integersThatNeedRounding, isDebug, tempDir } from "harness";
 import { join } from "node:path";
 
 describe("escape sequences", () => {
@@ -805,6 +805,67 @@ describe("stringify", () => {
     expect(JSON5.stringify({ "0key": 1 })).toEqual("{'0key':1}");
     expect(JSON5.stringify({ "key-name": 1 })).toEqual("{'key-name':1}");
     expect(JSON5.stringify({ "": 1 })).toEqual("{'':1}");
+  });
+
+  // Since https://github.com/oven-sh/bun/pull/50747 the JavaScript lexer accepts characters in an identifier that
+  // JSON5.parse does not accept in a key without quotes.
+  test("quotes keys that only the JavaScript lexer reads as identifiers, and no others", () => {
+    expect(JSON5.stringify({ "ジョン・スミス": 1 })).toEqual("{'ジョン・スミス':1}");
+    expect(JSON5.parse(JSON5.stringify({ "ジョン・スミス": 1 })!)).toEqual({ "ジョン・スミス": 1 });
+    expect(JSON5.stringify([{ "ジョン・スミス": { "a･": 1 } }], null, 2)).toEqual(
+      "[\n  {\n    'ジョン・スミス': {\n      'a･': 1,\n    },\n  },\n]",
+    );
+
+    expect(JSON5.stringify({ café: 3, 日本語: 4, ジョン: 5 })).toEqual("{café:3,日本語:4,ジョン:5}");
+    // After the first character: a digit, `$`, `_`, a combining mark, ZWNJ, ZWJ and an Arabic-Indic digit. As the
+    // first character: a letter number.
+    expect(
+      JSON5.stringify({ a1: 1, $a: 2, _a: 3, a$_: 4, "a\u0301": 5, "a\u200c\u200d": 6, "a\u0661": 7, "\u2160a": 8 }),
+    ).toEqual("{a1:1,$a:2,_a:3,a$_:4,a\u0301:5,a\u200c\u200d:6,a\u0661:7,\u2160a:8}");
+  });
+
+  test("quotes every BMP character that only the JavaScript lexer accepts in an identifier", () => {
+    const characters =
+      "0558 058B-058C 05C8-05C9 088F 0897 0B53-0B54 0C5C 0CDC 1ACF-1AF0 1C89-1C8A 208F 209D-209F 30FB A7CB-A7CF A7D2 A7D4 A7DA-A7DD A7E2 A7F1 AB6C-AB6D FF65"
+        .split(" ")
+        .flatMap(range => {
+          const [first, last = first] = range.split("-").map(hex => parseInt(hex, 16));
+          return Array.from({ length: last - first + 1 }, (_, i) => String.fromCharCode(first + i));
+        });
+    expect(characters).toHaveLength(68);
+
+    // Each one as the first and as a later character of a key.
+    const keys = characters.flatMap(character => [character + "a", "a" + character]);
+    const object = Object.fromEntries(keys.map(key => [key, 1]));
+    const text = JSON5.stringify(object)!;
+    expect(text).toEqual("{" + keys.map(key => `'${key}':1`).join(",") + "}");
+    expect(JSON5.stringify(object, null, 2)).toEqual("{\n" + keys.map(key => `  '${key}': 1,\n`).join("") + "}");
+    expect(Object.keys(JSON5.parse(text) as object)).toEqual(keys);
+  });
+
+  // The 126,976 keys take 38 seconds in a debug build.
+  test.skipIf(isDebug)("a key with any BMP character reads back, and has quotes only if JSON5.parse needs them", () => {
+    const reads = (text: string, key: string) => {
+      try {
+        return Bun.deepEquals(JSON5.parse(text), { [key]: 1 }, true);
+      } catch {
+        return false;
+      }
+    };
+    const notReadBack: string[] = [];
+    const needlessQuotes: string[] = [];
+    for (let unit = 0; unit <= 0xffff; unit++) {
+      // An unpaired surrogate is not a character.
+      if (unit >= 0xd800 && unit <= 0xdfff) continue;
+      const character = String.fromCharCode(unit);
+      for (const key of [character + "a", "a" + character]) {
+        const text = JSON5.stringify({ [key]: 1 })!;
+        const unquoted = `{${key}:1}`;
+        if (!reads(text, key)) notReadBack.push(text);
+        else if (text !== unquoted && reads(unquoted, key)) needlessQuotes.push(text);
+      }
+    }
+    expect({ notReadBack, needlessQuotes }).toEqual({ notReadBack: [], needlessQuotes: [] });
   });
 
   test("stringifies arrays", () => {

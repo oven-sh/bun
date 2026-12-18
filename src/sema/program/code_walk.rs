@@ -217,6 +217,8 @@ struct WalkState<'s, 'r> {
     found_by_time: Vec<u32>,
     deepest: u32,
     depths_read_by_plugins: Option<(u32, u32)>,
+    /// Files with what they loaded before they were analyzed again, if the host `notes_unreached_files()`.
+    targets_before: Option<Vec<(u32, u32)>>,
 }
 
 impl WalkState<'_, '_> {
@@ -277,7 +279,10 @@ impl<'a, 's: 'r, 'r> CodeLoadContext<'a, 's, 'r> {
             context: self,
             spawn_background_readers,
             early_prefetch,
-            state: Guarded::new(WalkState::default()),
+            state: Guarded::new(WalkState {
+                targets_before: (self.host.notes_unreached_files()).then(Vec::new),
+                ..WalkState::default()
+            }),
             paths_without_loader: ShardedMap::default(),
             has_changed: Condvar::new(),
             has_to_read: Condvar::new(),
@@ -320,6 +325,9 @@ impl<'a, 's: 'r, 'r> CodeLoadContext<'a, 's, 'r> {
             parsed,
             steps,
         } = ordered.expect("the files were put in order");
+        if let Some(targets_before) = state.targets_before.take() {
+            note_unreached_files(self.host, &state.files, targets_before);
+        }
         logged.end("files of code: their order, beside the look for stale files");
 
         let updates = entries.iter().map(|entry| {
@@ -1429,9 +1437,8 @@ fn take_noted_files<'s, 'r>(
 }
 
 fn drop_parsed_file(state: &mut WalkState<'_, '_>, index: u32) {
-    let file = &mut state.files[index as usize];
-    file.parsed = None;
-    file.targets.clear();
+    state.files[index as usize].parsed = None;
+    clear_targets(state, index);
     state.barrels.forget_parsed_file(index);
 }
 
@@ -1480,8 +1487,39 @@ fn set_import_meta_main(state: &mut WalkState<'_, '_>, index: u32, is_main: Opti
     }
 }
 
+fn clear_targets(state: &mut WalkState<'_, '_>, index: u32) {
+    let targets = &mut state.files[index as usize].targets;
+    if let Some(targets_before) = &mut state.targets_before {
+        let loaded = targets.iter().filter(|&&target| target != NOT_LOADED);
+        targets_before.extend(loaded.map(|&target| (index, target)));
+    }
+    targets.clear();
+}
+
+/// `order_files()` has taken the files that the program has.
+fn note_unreached_files(
+    host: &dyn CodeHost,
+    files: &[WalkedFile<'_, '_>],
+    targets_before: Vec<(u32, u32)>,
+) {
+    let mut askers: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+    for (asker, target) in targets_before {
+        askers.entry(target).or_default().push(asker);
+    }
+    let path_of = |file: u32| files[file as usize].target.key.path;
+    for (index, file) in (0..).zip(files) {
+        if let Some(parsed) = &file.parsed {
+            let mut loads = parsed.code.targets.iter().map(|target| target.key.path);
+            let askers = askers.get(&index).map_or(&[][..], |askers| &askers[..]);
+            let mut askers = askers.iter().map(|&asker| path_of(asker));
+            let payload = parsed.payload.as_ref();
+            host.note_unreached_file(path_of(index), payload, &mut loads, &mut askers);
+        }
+    }
+}
+
 fn forget_targets(state: &mut WalkState<'_, '_>, index: u32) {
-    state.files[index as usize].targets.clear();
+    clear_targets(state, index);
     state.barrels.forget_folded_file(index);
 }
 

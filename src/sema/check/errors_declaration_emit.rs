@@ -41,10 +41,12 @@ use std::sync::atomic::Ordering::Relaxed;
 
 mod commonjs;
 mod publish;
+pub(super) mod text;
 
 use commonjs::{can_transform_cjs_require_to_import, is_cjs_require_importable_binding};
 
 pub use publish::{DeclaredImport, ExportKind, Linkage, NamedGlobal, Untyped, names_declared_by};
+use text::{Piece, Text, text};
 
 /// `endOfChain` of `getSymbolChain`
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -201,17 +203,17 @@ struct SymbolTrackerImpl {
 /// The text `ensureType` and `ensureNoInitializer` emit after a declaration's name.
 enum Ensured {
     Nothing,
-    Type(Vec<u8>),
+    Type(Text),
     /// `CreateLiteralConstValue`
     Initializer(Vec<u8>),
 }
 
 impl Ensured {
-    fn text(&self) -> Vec<u8> {
+    fn text(&self) -> Text {
         match self {
-            Ensured::Nothing => Vec::new(),
-            Ensured::Type(ty) => [b": ", &ty[..]].concat(),
-            Ensured::Initializer(value) => [b" = ", &value[..]].concat(),
+            Ensured::Nothing => Text::default(),
+            Ensured::Type(ty) => text![b": ", ty],
+            Ensured::Initializer(value) => text![b" = ", value],
         }
     }
 }
@@ -240,16 +242,16 @@ struct Statement {
     /// In source order.
     modifiers: Vec<Flags>,
     /// The text after the modifiers.
-    text: Vec<u8>,
+    text: Text,
 }
 
 impl Statement {
-    fn new(kind: StatementKind, text: Vec<u8>) -> Statement {
+    fn new(kind: StatementKind, text: impl Into<Text>) -> Statement {
         Statement {
             kind,
             comments: Vec::new(),
             modifiers: Vec::new(),
-            text,
+            text: text.into(),
         }
     }
 
@@ -430,9 +432,9 @@ fn positions_are_on_same_line(text: &[u8], pos1: usize, pos2: usize) -> bool {
 }
 
 /// An element of a list. `range` is `Pos()` and `End()` of the node it's emitted for, which locate its comments.
-pub(super) struct Element {
+pub(super) struct Element<T = Vec<u8>> {
     pub(super) range: Option<(usize, usize)>,
-    pub(super) text: Vec<u8>,
+    pub(super) text: T,
 }
 
 /// `ListFormat`, as far as `emitListItems` depends on it.
@@ -453,30 +455,65 @@ impl ListFormat {
     };
 }
 
+/// What a [`Writer`] writes to: the bytes of the type printer, or the text of a declaration file.
+pub(super) trait Buffer: Default {
+    fn is_empty(&self) -> bool;
+    fn write(&mut self, bytes: &[u8]);
+    fn append(&mut self, other: &Self);
+}
+
+impl Buffer for Vec<u8> {
+    fn is_empty(&self) -> bool {
+        Vec::is_empty(self)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+
+    fn append(&mut self, other: &Self) {
+        self.extend_from_slice(other);
+    }
+}
+
+impl Buffer for Text {
+    fn is_empty(&self) -> bool {
+        Text::is_empty(self)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+
+    fn append(&mut self, other: &Self) {
+        self.add(other);
+    }
+}
+
 /// The subset of `EmitTextWriter` that a list with comments needs. `source` is the source text of the file that
 /// contains the comments.
-pub(super) struct Writer<'a> {
+pub(super) struct Writer<'a, T = Vec<u8>> {
     source: &'a [u8],
-    text: Vec<u8>,
+    text: T,
     indent: usize,
     is_at_start_of_line: bool,
     /// `LFSpaceBetweenSiblings` of a list on several lines.
     pub(super) space_between_siblings: bool,
 }
 
-impl<'a> Writer<'a> {
+impl<'a, T: Buffer> Writer<'a, T> {
     /// Its output continues a line indented by `indent` levels.
-    pub(super) fn new(source: &'a [u8], indent: usize) -> Writer<'a> {
+    pub(super) fn new(source: &'a [u8], indent: usize) -> Writer<'a, T> {
         Writer {
             source,
-            text: Vec::new(),
+            text: T::default(),
             indent,
             is_at_start_of_line: false,
             space_between_siblings: false,
         }
     }
 
-    pub(super) fn into_text(self) -> Vec<u8> {
+    pub(super) fn into_text(self) -> T {
         self.text
     }
 
@@ -485,14 +522,25 @@ impl<'a> Writer<'a> {
             return;
         }
         if std::mem::take(&mut self.is_at_start_of_line) {
-            self.text.extend_from_slice(&b"    ".repeat(self.indent));
+            self.text.write(&b"    ".repeat(self.indent));
         }
-        self.text.extend_from_slice(text);
+        self.text.write(text);
+    }
+
+    /// `write`, for what the writer writes to.
+    fn write_text(&mut self, text: &T) {
+        if text.is_empty() {
+            return;
+        }
+        if std::mem::take(&mut self.is_at_start_of_line) {
+            self.text.write(&b"    ".repeat(self.indent));
+        }
+        self.text.append(text);
     }
 
     pub(super) fn write_line(&mut self) {
         if !self.is_at_start_of_line {
-            self.text.push(b'\n');
+            self.text.write(b"\n");
             self.is_at_start_of_line = true;
         }
     }
@@ -561,7 +609,7 @@ impl<'a> Writer<'a> {
     /// ` &`. `parent_end` is `End()` of the node that contains the list.
     pub(super) fn emit_list_items(
         &mut self,
-        elements: &[Element],
+        elements: &[Element<T>],
         delimiter: &[u8],
         format: ListFormat,
         parent_end: usize,
@@ -601,7 +649,7 @@ impl<'a> Writer<'a> {
             if let Some((pos, _)) = child.range {
                 self.emit_leading_comments(pos);
             }
-            self.write(&child.text);
+            self.write_text(&child.text);
             if let Some((_, end)) = child.range.filter(|it| it.1 != parent_end) {
                 self.emit_trailing_comments(end);
             }
@@ -623,7 +671,7 @@ impl<'a> Writer<'a> {
 
     /// `emitListItems` for `LFParameters` that are synthesized, as is their parent. `range` is an element's
     /// `CommentRange`. `End()` of each is the parent's, -1.
-    pub(super) fn emit_synthesized_parameters(&mut self, elements: &[Element]) {
+    pub(super) fn emit_synthesized_parameters(&mut self, elements: &[Element<T>]) {
         for (i, child) in elements.iter().enumerate() {
             if i != 0 {
                 self.write(b", ");
@@ -632,11 +680,24 @@ impl<'a> Writer<'a> {
                 self.emit_trailing_comments_of_position(pos, false);
                 self.emit_leading_comments(pos);
             }
-            self.write(&child.text);
+            self.write_text(&child.text);
             if let Some((_, end)) = child.range {
                 self.emit_trailing_comments(end);
             }
         }
+    }
+}
+
+impl Writer<'_, Text> {
+    /// `write`, for a piece of text that can have marks.
+    fn write_piece(&mut self, piece: Piece<'_>) {
+        if piece.len() == 0 {
+            return;
+        }
+        if std::mem::take(&mut self.is_at_start_of_line) {
+            self.text.extend_from_slice(&b"    ".repeat(self.indent));
+        }
+        self.text.add(piece);
     }
 }
 
@@ -769,7 +830,7 @@ struct DeclarationEmit<'c, 'p, 's> {
     expando_hosts: FxHashMap<StmtId, Vec<Statement>>,
     /// `expandoHosts` for the function declarations, keyed by statement: the signature, which `transformExpandoHost`
     /// prints where the first assignment is transformed, outside of the function.
-    expando_host_signatures: FxHashMap<StmtId, Vec<u8>>,
+    expando_host_signatures: FxHashMap<StmtId, Text>,
     /// `expandoMembers`, keyed by the host's statement.
     expando_members: FxHashMap<StmtId, Vec<Statement>>,
     /// `deferredExpandoAssignments`, keyed by the host's statement.
@@ -829,7 +890,21 @@ impl<'p, 's> Checker<'p, 's> {
     /// none is emitted for such a file (`sourceFileMayBeEmitted`) or because the transformer found a blocking error
     /// (`declBlocked`), which is reported.
     pub fn emit_declaration_file(&mut self, file: FileId) -> Option<Vec<u8>> {
-        self.transform_declarations(file, true)
+        let mut text = self.transform_declarations(file, true)?.into_bytes();
+        let files = self.files();
+        let module = files.module(file);
+        // `getSourceMappingURL`, without `mapRoot`. Nothing follows it, not even a line break.
+        if files.options.writes_declaration_maps
+            && let Some(output) = match module.content_mapped {
+                Some(_) => Some(files.declaration_file_path(file)),
+                None => crate::resolve::output_declaration_file_name(module.file_name(), None),
+            }
+        {
+            let name =
+                &output[strings::last_index_of_char(&output, b'/').map_or(0, |slash| slash + 1)..];
+            text.extend_from_slice(&[b"//# sourceMappingURL=", name, b".map"].concat());
+        }
+        Some(text)
     }
 
     /// The `path` of the reference to `target` in the declaration file of `file`.
@@ -848,7 +923,7 @@ impl<'p, 's> Checker<'p, 's> {
         )
     }
 
-    fn transform_declarations(&mut self, file: FileId, writes: bool) -> Option<Vec<u8>> {
+    fn transform_declarations(&mut self, file: FileId, writes: bool) -> Option<Text> {
         let files = self.files();
         let module = files.module(file);
         // `getDeclarationDiagnostics`: `getSourceFilesToEmit`, `isSourceFileNotJson`.
@@ -899,19 +974,7 @@ impl<'p, 's> Checker<'p, 's> {
             self.finish_isolated_declarations(isolated_declarations);
         }
         self.declaration_indent = None;
-        let mut text = text.filter(|_| writes && !is_skipped);
-        // `getSourceMappingURL`, without `mapRoot`. Nothing follows it, not even a line break.
-        if files.options.writes_declaration_maps
-            && let Some(text) = &mut text
-            && let Some(output) = match module.content_mapped {
-                Some(_) => Some(files.declaration_file_path(file)),
-                None => crate::resolve::output_declaration_file_name(module.file_name(), None),
-            }
-        {
-            let name =
-                &output[strings::last_index_of_char(&output, b'/').map_or(0, |slash| slash + 1)..];
-            text.extend_from_slice(&[b"//# sourceMappingURL=", name, b".map"].concat());
-        }
+        let text = text.filter(|_| writes && !is_skipped);
         for error in found {
             let TrackerDiagnostic {
                 start,
@@ -3149,7 +3212,7 @@ impl<'p> SymbolTracker<'p> for SymbolTrackerImpl {
 
 impl<'p> DeclarationEmit<'_, 'p, '_> {
     /// `visitSourceFile`, `transformSourceFile`
-    fn transform_source_file(&mut self) -> Vec<u8> {
+    fn transform_source_file(&mut self) -> Text {
         self.set_indent(0);
         let detached = self.detached_comments_text();
         self.precalculate_visibility();
@@ -3201,14 +3264,13 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         if after.ends_with(b" ") {
             after.push(b'\n');
         }
-        [
+        text![
             shebang,
             detached,
             directives,
             self.statements_text(&statements),
             after,
         ]
-        .concat()
     }
 
     /// `getReferencedFiles`, `getTypeReferences`, `getLibReferences`, `emitTripleSlashDirectives`: the directives that
@@ -3330,15 +3392,16 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
 
     /// `emitCommentsBeforeNode`, `text`, `emitCommentsAfterNode`, for a node that continues a line. `range` is its
     /// `Pos()`, if that differs from `containerPos`, and its `End()`.
-    fn with_comments(&self, range: (Option<u32>, u32), text: &[u8]) -> Vec<u8> {
+    fn with_comments<'a>(&self, range: (Option<u32>, u32), text: impl Into<Piece<'a>>) -> Text {
+        let text: Piece<'a> = text.into();
         if !self.writes() || range.1 == 0 || self.c.files().options.remove_comments {
-            return text.to_vec();
+            return Text::concat(&[text]);
         }
-        let mut writer = Writer::new(&self.c.hir(self.file()).text, self.indent);
+        let mut writer = Writer::<Text>::new(&self.c.hir(self.file()).text, self.indent);
         if let Some(pos) = range.0 {
             writer.emit_leading_comments(pos as usize);
         }
-        writer.write(text);
+        writer.write_piece(text);
         writer.emit_trailing_comments(range.1 as usize);
         writer.into_text()
     }
@@ -3385,8 +3448,8 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
 
     /// Puts each statement on its own line. Empty if only the diagnostics are requested: every level of nested namespaces
     /// would keep the text of all levels in it.
-    fn statements_text(&self, statements: &[Statement]) -> Vec<u8> {
-        let mut text = Vec::new();
+    fn statements_text(&self, statements: &[Statement]) -> Text {
+        let mut text = Text::default();
         if !self.writes() {
             return text;
         }
@@ -3394,19 +3457,19 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             text.extend_from_slice(&self.indentation());
             text.extend_from_slice(&statement.comments);
             text.extend_from_slice(&modifiers_text(&statement.modifiers));
-            text.extend_from_slice(&statement.text);
+            text.add(&statement.text);
             text.push(b'\n');
         }
         text
     }
 
     /// `{`, each of `lines` on its own line indented one more level, and `}`.
-    fn block(&self, lines: &[Vec<u8>]) -> Vec<u8> {
-        let mut text = b"{\n".to_vec();
+    fn block(&self, lines: &[Text]) -> Text {
+        let mut text: Text = b"{\n".to_vec().into();
         for line in lines {
             text.extend_from_slice(&self.indentation());
             text.extend_from_slice(b"    ");
-            text.extend_from_slice(line);
+            text.add(line);
             text.push(b'\n');
         }
         text.extend_from_slice(&self.indentation());
@@ -3554,11 +3617,11 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
     }
 
     /// `<A, B>`, or nothing.
-    fn visit_type_parameters(&mut self, type_parameters: Span<TypeParamId>) -> Vec<u8> {
+    fn visit_type_parameters(&mut self, type_parameters: Span<TypeParamId>) -> Text {
         let file = self.file();
         let hir = self.c.hir(file);
         let Some(first) = type_parameters.iter().next() else {
-            return Vec::new();
+            return Text::default();
         };
         // `Pos()` of the first: the end of the `<`. There's only trivia between the two.
         let start = hir[first].start;
@@ -3583,7 +3646,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             pos = (pos.is_some() && hir.text.get(comma) == Some(&b',')).then_some(comma + 1);
         }
         let list = self.list_text(elements, ListFormat::SINGLE_LINE);
-        [b"<", &list[..], b">"].concat()
+        text![b"<", list, b">"]
     }
 
     /// Same as `visit_type_parameters`, for type arguments, which have already been visited.
@@ -4054,7 +4117,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
     /// An `ExportDeclaration`, which is preserved.
     fn export_declaration(&mut self, s: StmtId) -> Statement {
         let hir = self.c.hir(self.file());
-        let mut text = b"export ".to_vec();
+        let mut text: Text = b"export ".to_vec().into();
         let from_expression = hir.exports_from_expressions.iter().find(|it| it.0 == s);
         let spec = match hir[s].kind {
             StmtKind::ExportNamed(export) => {
@@ -4075,7 +4138,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                     let (start, end) = (hir[item].start as usize, hir[item].end as usize);
                     items.push(Element {
                         range: pos.map(|pos| (pos, end)),
-                        text: hir.text[start..end].to_vec(),
+                        text: hir.text[start..end].to_vec().into(),
                     });
                     pos = after_comma(hir[item].end);
                 }
@@ -4087,7 +4150,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                         has_trailing_comma: pos.is_some(),
                     };
                     let items = self.list_text(items, format);
-                    text.extend_from_slice(&[b"{ ", &items[..], b" }"].concat());
+                    text.add(&text![b"{ ", items, b" }"]);
                 }
                 export.spec
             }
@@ -4132,9 +4195,9 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                     };
                     let start = start_inside_parentheses(hir, e);
                     let inside = hir.text.get(start as usize..end as usize);
-                    text.resize(text.len() + around.len(), b'(');
+                    text.extend_from_slice(&b"(".repeat(around.len()));
                     text.extend_from_slice(inside.unwrap_or_default());
-                    text.resize(text.len() + around.len(), b')');
+                    text.extend_from_slice(&b")".repeat(around.len()));
                 }
                 Some(_) => {}
                 None => text.extend_from_slice(&self.module_specifier_text(s, spec)),
@@ -4191,7 +4254,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             kind,
             comments: Vec::new(),
             modifiers: modifiers.collect(),
-            text,
+            text: text.into(),
         }
     }
 
@@ -4332,7 +4395,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             self.needs_declare,
         );
         let modified = ModifiedNode::new(bound.parent_of_stmt(s) == Parent::File);
-        let other = |modifiers: Vec<Flags>, text: Vec<u8>| {
+        let other = |modifiers: Vec<Flags>, text: Text| {
             Some(vec![Statement {
                 kind: StatementKind::Other,
                 comments: Vec::new(),
@@ -4370,7 +4433,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                     },
                     comments: Vec::new(),
                     modifiers,
-                    text: [b"type ", name, &type_parameters[..], b" = ", &ty[..], b";"].concat(),
+                    text: text![b"type ", name, type_parameters, b" = ", ty, b";"],
                 }])
             }
             StmtKind::Interface(i) => {
@@ -4397,14 +4460,13 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                     members.extend(self.visit_member(m));
                 }
                 self.set_indent(self.indent - 1);
-                let mut text =
-                    [b"interface ", self.name(hir[i].name), &type_parameters[..]].concat();
+                let mut text = text![b"interface ", self.name(hir[i].name), type_parameters];
                 if !extends.is_empty() {
                     text.extend_from_slice(b" extends ");
                     text.extend_from_slice(&extends.join(&b", "[..]));
                 }
                 text.push(b' ');
-                text.extend_from_slice(&self.block(&members));
+                text.add(&self.block(&members));
                 other(modifiers, text)
             }
             StmtKind::Fn(f) => {
@@ -4430,10 +4492,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                         modified,
                     );
                     let name = self.name(hir[f].name);
-                    other(
-                        modifiers,
-                        [b"function ", name, &signature[..], b";"].concat(),
-                    )
+                    other(modifiers, text![b"function ", name, signature, b";"])
                 }
             }
             StmtKind::Enum(e) => {
@@ -4496,7 +4555,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
     }
 
     /// `transformExpandoHost` for a function: the function `name` with `signature`, replacing the statement `s`.
-    fn expando_host(&mut self, s: StmtId, name: Atom, signature: &[u8]) -> Vec<Statement> {
+    fn expando_host(&mut self, s: StmtId, name: Atom, signature: &Text) -> Vec<Statement> {
         let (hir, bound) = (self.c.hir(self.file()), self.c.bound(self.file()));
         let parent_is_file = bound.parent_of_stmt(s) == Parent::File;
         let modified = ModifiedNode::new(parent_is_file);
@@ -4512,7 +4571,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             kind: StatementKind::Other,
             comments: Vec::new(),
             modifiers,
-            text: [b"function ", name, signature, b";"].concat(),
+            text: text![b"function ", name, signature, b";"],
         }];
         if is_default_export {
             self.result_has_external_module_indicator |= parent_is_file;
@@ -4562,17 +4621,16 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         self.set_indent(self.indent + 1);
         let body = self.statements_text(members);
         self.set_indent(self.indent - 1);
-        let head = [b"namespace ", name, b" {\n"].concat();
         Statement {
             kind: StatementKind::Other,
             comments: Vec::new(),
             modifiers,
-            text: [&head[..], &body[..], &self.indentation()[..], b"}"].concat(),
+            text: text![b"namespace ", name, b" {\n", body, self.indentation(), b"}"],
         }
     }
 
     /// `transformEnumDeclaration`, starting at the keyword.
-    fn transform_enum_declaration(&mut self, e: EnumId) -> Vec<u8> {
+    fn transform_enum_declaration(&mut self, e: EnumId) -> Text {
         let file = self.file();
         let hir = self.c.hir(file);
         let mut members = Vec::with_capacity(hir[e].members.len());
@@ -4580,7 +4638,9 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             if !self.writes() || self.c.should_strip_internal(file, hir[m].loc.pos) {
                 continue;
             }
-            let mut member = self.text_of(ReusedNode::PropertyName(hir.name(hir.node(m))));
+            let mut member: Text = self
+                .text_of(ReusedNode::PropertyName(hir.name(hir.node(m))))
+                .into();
             // "Rewrite enum values to their constants, if available"
             match self.c.enum_member_value(file, m) {
                 Some(EnumValue::Number(bits)) => {
@@ -4606,15 +4666,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         }
         let name = self.name(hir[e].name);
         let members = self.list_text(members, ListFormat::MultiLine);
-        [
-            b"enum ",
-            name,
-            b" {",
-            &members[..],
-            &self.indentation()[..],
-            b"}",
-        ]
-        .concat()
+        text![b"enum ", name, b" {", members, self.indentation(), b"}"]
     }
 
     /// `transformModuleDeclaration`
@@ -4632,12 +4684,12 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             if nested_module_declaration(hir, outer) == Some(s));
         let (kind, head) = match module.name {
             // `IsAmbientModule`, which includes `IsGlobalScopeAugmentation`.
-            ModuleName::Global => (StatementKind::AmbientModule, b"global".to_vec()),
+            ModuleName::Global => (StatementKind::AmbientModule, b"global".to_vec().into()),
             ModuleName::String(name) => {
                 let source_quote = hir.text.get(module.name_pos as usize).copied();
                 let quote = source_quote.filter(|&it| it == b'\'').unwrap_or(b'"');
                 let name = super::print::quoted(self.name(name), quote, false);
-                let mut head = [b"module ", &name[..]].concat();
+                let mut head: Text = text![b"module ", name];
                 if module.attributes.is_some() {
                     self.visit_type(module.attributes, false);
                     head.extend_from_slice(b" with ");
@@ -4646,21 +4698,18 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                 (StatementKind::AmbientModule, head)
             }
             // `emitNestedModuleName`: it follows its parent's name.
-            ModuleName::Ident(name) if is_nested => {
-                (StatementKind::Other, self.name(name).to_vec())
+            ModuleName::Ident(name) if is_nested => (StatementKind::Other, text![self.name(name)]),
+            ModuleName::Ident(name) => {
+                (StatementKind::Other, text![b"namespace ", self.name(name)])
             }
-            ModuleName::Ident(name) => (
-                StatementKind::Other,
-                [b"namespace ", self.name(name)].concat(),
-            ),
         };
         // "eagerly transform nested namespaces (the nesting doesn't need any elision or painting done)"
         if let Some(inner) = nested_module_declaration(hir, m) {
             self.visit_statement(inner);
             let body = self.emitted_statements.remove(&inner).unwrap_or_default();
             let text = match body.first() {
-                Some(body) => [&head[..], b".", &body.text[..]].concat(),
-                None => [&head[..], b";"].concat(),
+                Some(body) => text![head, b".", body.text],
+                None => text![head, b";"],
             };
             return Statement {
                 kind,
@@ -4713,12 +4762,12 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             positions_are_on_same_line(&hir.text[..], hir[s].loc.end as usize, open)
         };
         let text = if !module.has_body {
-            [&head[..], b";"].concat()
+            text![head, b";"]
         } else if statements.is_empty() && is_on_one_line() {
             // `isEmptyBlock`: `LFSingleLineBlockStatements`
-            [&head[..], b" { }"].concat()
+            text![head, b" { }"]
         } else {
-            [&head[..], b" {\n", &body[..], &self.indentation()[..], b"}"].concat()
+            text![head, b" {\n", body, self.indentation(), b"}"]
         };
         Statement {
             kind,
@@ -4797,7 +4846,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         {
             return None;
         }
-        let mut declarations: Vec<Element> = Vec::new();
+        let mut declarations: Vec<Element<Text>> = Vec::new();
         let mut extra_imports: Vec<Statement> = Vec::new();
         // The imports of the declarations that are also declared as variables. They follow the other imports.
         let mut partial_imports: Vec<Statement> = Vec::new();
@@ -4860,7 +4909,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                 let loc = hir[d].loc;
                 declarations.push(Element {
                     range: (loc.end != 0).then_some((loc.pos as usize, loc.end as usize)),
-                    text: [&name[..], &ensured.text()[..]].concat(),
+                    text: text![name, ensured.text()],
                 });
             }
             (
@@ -4885,7 +4934,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         let list_end = decls.iter().next_back().map_or(0, |d| hir[d].loc.end);
         let declarations =
             self.list_text_in(declarations, ListFormat::SINGLE_LINE, list_end as usize);
-        let mut list = [keyword, &declarations[..]].concat();
+        let mut list = text![keyword, declarations];
         if list_end != hir[s].loc.end {
             list = self.with_comments((None, list_end), &list);
         }
@@ -4893,14 +4942,14 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             kind: StatementKind::Other,
             comments: Vec::new(),
             modifiers: self.ensure_modifiers(hir.stmt_modifiers(s), modified),
-            text: [&list[..], b";"].concat(),
+            text: text![list, b";"],
         });
         Some(extra_imports)
     }
 
     /// `recreateBindingPattern`, and `walkBindingPattern`, which doesn't check visibility. Returns each name with its
     /// type.
-    fn recreate_binding_pattern(&mut self, pat: PatId, only_visible: bool) -> Vec<Vec<u8>> {
+    fn recreate_binding_pattern(&mut self, pat: PatId, only_visible: bool) -> Vec<Text> {
         let hir = self.c.hir(self.file());
         let elements: Vec<PatId> = match hir[pat].kind {
             PatKind::Object(props) => props.iter().map(|p| hir[p].value).collect(),
@@ -4911,11 +4960,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
     }
 
     /// `recreateBindingElements` for the elements whose names are `elements`.
-    fn recreate_binding_elements(
-        &mut self,
-        elements: Vec<PatId>,
-        only_visible: bool,
-    ) -> Vec<Vec<u8>> {
+    fn recreate_binding_elements(&mut self, elements: Vec<PatId>, only_visible: bool) -> Vec<Text> {
         let hir = self.c.hir(self.file());
         let mut names = Vec::with_capacity(elements.len());
         for element in elements {
@@ -4929,7 +4974,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                     // The declaration is synthesized, but its name is the node from the file.
                     let pos = self.c.end_of_token_before(self.file(), hir[element].pos);
                     let name = self.with_comments((Some(pos), hir[element].end), self.name(name));
-                    names.push([&name[..], &ensured.text()[..]].concat());
+                    names.push(text![name, ensured.text()]);
                 }
                 _ => names.append(&mut self.recreate_binding_pattern(element, only_visible)),
             }
@@ -4954,19 +4999,18 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             b"" => Vec::new(),
             name => [b" ", name].concat(),
         };
-        let head = [
-            b"class",
-            &name[..],
-            &type_parameters[..],
-            &heritage[..],
-            b" ",
-        ]
-        .concat();
         let class = Statement {
             kind: StatementKind::Other,
             comments: Vec::new(),
             modifiers,
-            text: [&head[..], &self.block(&members)[..]].concat(),
+            text: text![
+                b"class",
+                name,
+                type_parameters,
+                heritage,
+                b" ",
+                self.block(&members),
+            ],
         };
         base.into_iter().chain([class]).collect()
     }
@@ -4987,24 +5031,30 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         let type_parameters = self.visit_type_parameters(class.type_params);
         let (_, heritage) = self.visit_class_heritage(c);
         (self.enclosing, self.in_class_expression) = saved;
-        let head = [b"class ", name, &type_parameters[..], &heritage[..], b" "].concat();
         Statement {
             kind: StatementKind::Other,
             comments: Vec::new(),
             modifiers,
-            text: [&head[..], &self.block(&members)[..]].concat(),
+            text: text![
+                b"class ",
+                name,
+                type_parameters,
+                heritage,
+                b" ",
+                self.block(&members),
+            ],
         }
     }
 
     /// `buildClassMembers`: each member, as emitted one indentation level deeper.
-    fn build_class_members(&mut self, c: ClassId) -> Vec<Vec<u8>> {
+    fn build_class_members(&mut self, c: ClassId) -> Vec<Text> {
         let hir = self.c.hir(self.file());
         let members = hir[c].members;
         self.set_indent(self.indent + 1);
         // `transformClassDeclaration` and `transformClassExpressionToDeclaration` collect these before the other
         // members. The node builder copies a type that it has printed in the class before.
         let mut this_properties = self.collect_this_property_assignments(c);
-        let mut parameter_properties: Vec<Vec<u8>> = Vec::new();
+        let mut parameter_properties: Vec<Text> = Vec::new();
         // `GetFirstConstructorWithBody`
         let constructor = members.iter().find(|&m| {
             hir[m].kind == MemberKind::Constructor
@@ -5035,27 +5085,27 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                             b""
                         };
                         let name = self.name(name);
-                        let property =
-                            [&modifiers[..], name, question, &ensured.text()[..], b";"].concat();
+                        let property: Text = text![modifiers, name, question, ensured.text(), b";"];
                         parameter_properties
                             .push(self.with_comments((None, hir[p].loc.end), &property));
                     }
                     _ => {
                         for name in self.recreate_binding_pattern(hir[p].pat, false) {
-                            parameter_properties.push([&modifiers[..], &name[..], b";"].concat());
+                            parameter_properties.push(text![modifiers, name, b";"]);
                         }
                     }
                 }
             }
             self.tracker.get_symbol_accessibility_diagnostic = saved;
         }
-        let mut member_texts: Vec<Vec<u8>> = Vec::new();
+        let mut member_texts: Vec<Text> = Vec::new();
         // "When the class has at least one private identifier, create a unique constant identifier to retain the
         // nominal typing behavior"
         if (members.iter()).any(|m| matches!(hir[m].key, PropKey::Private(_))) {
-            member_texts.push(b"#private;".to_vec());
+            member_texts.push(b"#private;".to_vec().into());
         }
-        member_texts.append(&mut self.create_late_bound_index_signatures(c));
+        let signatures = self.create_late_bound_index_signatures(c);
+        member_texts.extend(signatures.into_iter().map(Text::from));
         member_texts.append(&mut parameter_properties);
         member_texts.append(&mut this_properties);
         for m in members.iter() {
@@ -5229,7 +5279,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                     } else {
                         Vec::new()
                     },
-                    text: [b"const ", &name[..], b": ", &ty[..], b";"].concat(),
+                    text: [b"const ", &name[..], b": ", &ty[..], b";"].concat().into(),
                 });
                 let arguments = self.type_arguments_text(class.extends_args);
                 heritage = [b" extends ", &name[..], &arguments[..]].concat();
@@ -5383,7 +5433,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             kind: StatementKind::Other,
             comments: Vec::new(),
             modifiers: declare,
-            text: [b"const ", &name[..], &ensured.text()[..], b";"].concat(),
+            text: text![b"const ", name, ensured.text(), b";"],
         };
         let (declaration, is_hoisted) = match hir[unwrapped].kind {
             ExprKind::Class(c) => (self.transform_class_expression(c, &name, declare), true),
@@ -5400,14 +5450,14 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                 if full_signature.is_some() {
                     self.visit_type(full_signature, false);
                     let ty = self.text_of(ReusedNode::Type(full_signature));
-                    (constant(&Ensured::Type(ty), declare), true)
+                    (constant(&Ensured::Type(ty.into()), declare), true)
                 } else {
                     let signature = self.transform_signature(f);
                     let function = Statement {
                         kind: StatementKind::Other,
                         comments: Vec::new(),
                         modifiers: declare,
-                        text: [b"function ", &name[..], &signature[..], b";"].concat(),
+                        text: text![b"function ", name, signature, b";"],
                     };
                     (function, true)
                 }
@@ -5488,24 +5538,17 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
     }
 
     /// `ensureTypeParams`, `updateParamList`, `ensureType`: `<T>(a: T): T`
-    fn transform_signature(&mut self, f: FnId) -> Vec<u8> {
+    fn transform_signature(&mut self, f: FnId) -> Text {
         let type_parameters = self.ensure_type_params(f);
         let parameters = self.update_param_list(f);
         let returned = self.ensure_type(self.c.hir(self.file()).node(f), false);
-        [
-            &type_parameters[..],
-            b"(",
-            &parameters[..],
-            b")",
-            &returned.text()[..],
-        ]
-        .concat()
+        text![type_parameters, b"(", parameters, b")", returned.text()]
     }
 
     /// `ensureTypeParams`: `<A, B>`, or nothing.
-    fn ensure_type_params(&mut self, f: FnId) -> Vec<u8> {
+    fn ensure_type_params(&mut self, f: FnId) -> Text {
         if self.is_private_function(f) {
-            return Vec::new();
+            return Text::default();
         }
         let file = self.file();
         let hir = self.c.hir(file);
@@ -5537,13 +5580,13 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         if !self.suppresses_new_contexts {
             self.tracker.get_symbol_accessibility_diagnostic = saved.1;
         }
-        type_parameters
+        type_parameters.into()
     }
 
     /// `updateParamList`: the parameters, joined with `, `.
-    fn update_param_list(&mut self, f: FnId) -> Vec<u8> {
+    fn update_param_list(&mut self, f: FnId) -> Text {
         if self.is_private_function(f) {
-            return Vec::new();
+            return Text::default();
         }
         let function = self.c.hir(self.file())[f];
         let mut parameters = Vec::with_capacity(function.params.len() + 1);
@@ -5559,7 +5602,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
     }
 
     /// `updateAccessorParamList`: the parameters, joined with `, `.
-    fn update_accessor_param_list(&mut self, f: FnId, is_private: bool) -> Vec<u8> {
+    fn update_accessor_param_list(&mut self, f: FnId, is_private: bool) -> Text {
         let function = self.c.hir(self.file())[f];
         let mut new_params = Vec::with_capacity(2);
         if !is_private && let Some(this_param) = function.this_param.some() {
@@ -5572,9 +5615,9 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                 None => Element {
                     range: None,
                     text: if is_private {
-                        b"value".to_vec()
+                        b"value".to_vec().into()
                     } else {
-                        b"value: any".to_vec()
+                        b"value: any".to_vec().into()
                     },
                 },
             });
@@ -5583,7 +5626,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
     }
 
     /// `ensureParameter`, as an element of `Parameters`.
-    fn ensure_parameter_in_list(&mut self, p: ParamId) -> Element {
+    fn ensure_parameter_in_list(&mut self, p: ParamId) -> Element<Text> {
         let loc = self.c.hir(self.file())[p].loc;
         Element {
             range: (loc.end != 0).then_some((loc.pos as usize, loc.end as usize)),
@@ -5592,19 +5635,19 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
     }
 
     /// `emitListItems`: see `Writer::emit_list_items`.
-    fn list_text(&self, elements: Vec<Element>, format: ListFormat) -> Vec<u8> {
+    fn list_text(&self, elements: Vec<Element<Text>>, format: ListFormat) -> Text {
         self.list_text_in(elements, format, usize::MAX)
     }
 
     /// Same as `list_text`, in a parent that may end where its last element ends.
     fn list_text_in(
         &self,
-        mut elements: Vec<Element>,
+        mut elements: Vec<Element<Text>>,
         format: ListFormat,
         parent_end: usize,
-    ) -> Vec<u8> {
+    ) -> Text {
         if !self.writes() {
-            return Vec::new();
+            return Text::default();
         }
         if self.c.files().options.remove_comments {
             elements.iter_mut().for_each(|it| it.range = None);
@@ -5615,7 +5658,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
     }
 
     /// `ensureParameter`
-    fn ensure_parameter(&mut self, p: ParamId) -> Vec<u8> {
+    fn ensure_parameter(&mut self, p: ParamId) -> Text {
         let file = self.file();
         let hir = self.c.hir(file);
         let saved = self.tracker.get_symbol_accessibility_diagnostic;
@@ -5641,7 +5684,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         } else {
             self.text_of(ReusedNode::BindingName(hir[p].pat))
         };
-        [rest, &name[..], question, &ensured.text()[..]].concat()
+        text![rest, name, question, ensured.text()]
     }
 
     /// `visitBindingName`
@@ -5669,7 +5712,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
     }
 
     /// `visitDeclarationSubtree` for a type parameter.
-    fn visit_type_parameter(&mut self, tp: TypeParamId) -> Vec<u8> {
+    fn visit_type_parameter(&mut self, tp: TypeParamId) -> Text {
         let hir = self.c.hir(self.file());
         let saved = self.tracker.get_symbol_accessibility_diagnostic;
         if !self.suppresses_new_contexts {
@@ -5678,12 +5721,12 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         self.visit_type(hir[tp].constraint, false);
         self.visit_type(hir[tp].default, false);
         self.tracker.get_symbol_accessibility_diagnostic = saved;
-        self.text_of(ReusedNode::TypeParameter(tp))
+        self.text_of(ReusedNode::TypeParameter(tp)).into()
     }
 
     /// `visitDeclarationSubtree` for a member of a class, an interface or a type literal. Returns `None` if nothing is
     /// emitted for it.
-    fn visit_member(&mut self, m: MemberId) -> Option<Vec<u8>> {
+    fn visit_member(&mut self, m: MemberId) -> Option<Text> {
         let (hir, bound) = (self.c.hir(self.file()), self.c.bound(self.file()));
         let member = hir[m];
         if self.c.should_strip_internal(self.file(), member.loc.pos) {
@@ -5742,12 +5785,14 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         if is_written {
             let modified = ModifiedNode::Nested;
             let modifiers = modifiers_text(&self.ensure_modifiers(member.modifiers, modified));
-            let name = self.text_of(ReusedNode::PropertyName(hir.name(hir.node(m))));
+            let name: Text = self
+                .text_of(ReusedNode::PropertyName(hir.name(hir.node(m))))
+                .into();
             let head = match member.kind {
                 MemberKind::Method if member.flags.contains(Flags::REPARSED) => {
                     self.head_of_reparsed_method(m, &modifiers, &name)
                 }
-                _ => [&modifiers[..], &name[..]].concat(),
+                _ => text![modifiers, name],
             };
             let question: &[u8] = if member.flags.contains(Flags::OPTIONAL) {
                 b"?"
@@ -5757,7 +5802,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             member_text = match member.kind {
                 MemberKind::Property => {
                     let ensured = self.ensure_type(hir.node(m), false);
-                    Some([&head[..], question, &ensured.text()[..], b";"].concat())
+                    Some(text![head, question, ensured.text(), b";"])
                 }
                 // `omitPrivateMethodType`: emitted once, regardless of its overloads.
                 MemberKind::Method if is_private => {
@@ -5766,39 +5811,37 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                     let is_first = symbol.is_none()
                         || files.decls_of(files.sym(self.file(), symbol)).first()
                             == Some(&(self.file(), Decl::Member(m)));
-                    is_first.then(|| [&head[..], b";"].concat())
+                    is_first.then(|| text![head, b";"])
                 }
                 MemberKind::Method => {
                     let signature = self.transform_signature(f);
-                    Some([&head[..], question, &signature[..], b";"].concat())
+                    Some(text![head, question, signature, b";"])
                 }
-                MemberKind::CallSignature => {
-                    Some([&self.transform_signature(f)[..], b";"].concat())
-                }
+                MemberKind::CallSignature => Some(text![self.transform_signature(f), b";"]),
                 MemberKind::ConstructSignature => {
-                    Some([b"new ", &self.transform_signature(f)[..], b";"].concat())
+                    Some(text![b"new ", self.transform_signature(f), b";"])
                 }
                 MemberKind::Constructor => {
                     let parameters = self.update_param_list(f);
-                    Some([&modifiers[..], b"constructor(", &parameters[..], b");"].concat())
+                    Some(text![modifiers, b"constructor(", parameters, b");"])
                 }
                 MemberKind::Getter => {
                     let parameters = self.update_accessor_param_list(f, is_private);
                     let ensured = self.ensure_type(hir.node(m), false);
-                    let name = [&modifiers[..], b"get ", &name[..], b"("].concat();
-                    Some([&name[..], &parameters[..], b")", &ensured.text()[..], b";"].concat())
+                    let returned = ensured.text();
+                    Some(text![
+                        modifiers, b"get ", name, b"(", parameters, b")", returned, b";"
+                    ])
                 }
                 MemberKind::Setter => {
                     let parameters = self.update_accessor_param_list(f, is_private);
-                    let name = [&modifiers[..], b"set ", &name[..]].concat();
-                    Some([&name[..], b"(", &parameters[..], b");"].concat())
+                    Some(text![modifiers, b"set ", name, b"(", parameters, b");"])
                 }
                 MemberKind::IndexSignature => {
                     self.visit_type(hir[f].ret, false);
                     let value = self.text_of(ReusedNode::Type(hir[f].ret));
                     let parameters = self.update_param_list(f);
-                    let key = [&modifiers[..], b"[", &parameters[..], b"]: "].concat();
-                    Some([&key[..], &value[..], b";"].concat())
+                    Some(text![modifiers, b"[", parameters, b"]: ", value, b";"])
                 }
                 MemberKind::StaticBlock => None,
             };
@@ -5820,13 +5863,13 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             self.tracker.error_name_node,
         ) = saved;
         let member_text = self.with_comments((None, member.loc.end), &member_text?);
-        Some([self.leading_comments(member.loc.pos), member_text].concat())
+        Some(text![self.leading_comments(member.loc.pos), member_text])
     }
 
     /// The modifiers and the name of the method `m`, which `reparseJSDocSignature` makes from an `@overload` tag. The
     /// name is a clone of the host's name and has its `Pos()`. `Pos()` of `m` is in the tag, so `emitLeadingComments`
     /// writes the comments before the name.
-    fn head_of_reparsed_method(&mut self, m: MemberId, modifiers: &[u8], name: &[u8]) -> Vec<u8> {
+    fn head_of_reparsed_method(&mut self, m: MemberId, modifiers: &[u8], name: &Text) -> Text {
         let hir = self.c.hir(self.file());
         // The host follows the methods made from its tags.
         let mut host = m;
@@ -5840,14 +5883,14 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             pos_before(&hir.text, host.name_pos as usize)
         };
         if modifiers.is_empty() {
-            return [&self.leading_comments(pos as u32)[..], name].concat();
+            return text![self.leading_comments(pos as u32), name];
         }
         let mut writer = Writer::new(&hir.text, self.indent);
         writer.write(modifiers);
         if self.writes() && !self.c.files().options.remove_comments {
             writer.emit_leading_comments(pos);
         }
-        writer.write(name);
+        writer.write_text(name);
         writer.into_text()
     }
 
@@ -6075,14 +6118,14 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         {
             if !hir.is_js() {
                 self.visit_type(annotation, false);
-                return Ensured::Type(self.text_of(ReusedNode::Type(annotation)));
+                return Ensured::Type(self.text_of(ReusedNode::Type(annotation)).into());
             }
             let (at, tracker) = (self.enclosing, &mut self.tracker);
             if let Some(text) = self
                 .c
                 .try_js_type_node_to_type_node(file, annotation, at, flags, tracker)
             {
-                return Ensured::Type(text);
+                return Ensured::Type(text.into());
             }
         }
         let saved = (
@@ -6131,7 +6174,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         if !self.suppresses_new_contexts {
             self.tracker.get_symbol_accessibility_diagnostic = saved.1;
         }
-        Ensured::Type(text)
+        Ensured::Type(text.into())
     }
 
     /// `getTypeOfSymbol` for the symbol of `export default e` or `export = e`.

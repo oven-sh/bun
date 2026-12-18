@@ -405,6 +405,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         if used_as == UsedAs::CallTarget
                             && name == b"require"
                             && !p.is_module_hidden
+                            && !(p.is_module_initialized
+                                && p.reassignments.may_assign(b"module", p.define))
                         {
                             // Only a bundle renames a local "require" that would shadow this one
                             if !p.options.bundle {

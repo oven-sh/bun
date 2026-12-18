@@ -1790,6 +1790,19 @@ describe("bundler", () => {
       run: { stdout: "script\ndep" },
     });
   }
+  for (const [name, declaration, stdout] of [
+    ["Assigned", `var module = module || {}; module = { require: () => "own" }`, "own"],
+    ["BareWithFallback", `var module; if (!module) module = {}`, "dep"],
+  ]) {
+    itBundled(`cjs2esm/RequireOfVarModule${name}`, {
+      files: {
+        "/entry.js": `import { value } from "./lib.cjs"; console.log(value)`,
+        "/lib.cjs": `${declaration}; exports.value = module.require("./dep.cjs")`,
+        "/dep.cjs": `module.exports = "dep"`,
+      },
+      run: { stdout },
+    });
+  }
   // "var module" is the parameter of the CommonJS wrapper again, so these files need no wrapper either.
   for (const minifySyntax of [false, true]) {
     const files = {

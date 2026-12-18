@@ -2234,13 +2234,11 @@ impl BlobExt for Blob {
     }
 
     fn size_when_created(&self) -> usize {
-        let own = self.own_report();
+        let own = self.own_cost();
         let store = self.report_store(&self.shared_payload);
-        self.reported_estimated_size.store(
-            own.marked + store.marked,
-            core::sync::atomic::Ordering::Relaxed,
-        );
-        own.allocated + store.allocated
+        self.reported_estimated_size
+            .store(own + store.marked, core::sync::atomic::Ordering::Relaxed);
+        own + store.allocated
     }
 
     fn into_js(self, global_object: &JSGlobalObject) -> JSValue {

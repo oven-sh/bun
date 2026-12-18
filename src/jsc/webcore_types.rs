@@ -380,7 +380,8 @@ impl Blob {
             }
     }
 
-    fn own_cost(&self) -> usize {
+    /// The type and the name, which no other object holds.
+    pub fn own_cost(&self) -> usize {
         let content_type = self.content_type.get();
         content_type.as_slice().len() * usize::from(content_type.is_owned())
             + self.name.get().byte_slice().len()
@@ -389,15 +390,6 @@ impl Blob {
     /// For a heap snapshot, where each Blob that views a store shows what it views.
     pub fn memory_cost(&self) -> usize {
         self.own_cost() + self.store_cost()
-    }
-
-    /// What the Blob alone tells the GC, for a JS `Blob`.
-    pub fn own_report(&self) -> StoreReport {
-        let own = self.own_cost();
-        StoreReport {
-            marked: own,
-            allocated: own,
-        }
     }
 
     /// What the store tells the GC, for the JS object that holds this Blob and has `payload`. A JS `Blob`, a

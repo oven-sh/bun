@@ -5266,6 +5266,38 @@ describe.concurrent("a test file's module mocks are undone when it ends", () => 
       );
     });
 
+    test("behind the mock that a preload makes for it, after test files that end that mock", async () => {
+      await expectFixturesToPass(
+        {
+          "bunfig.toml": `[test]\npreload = ["./preload.ts"]`,
+          "preload.ts": `import { mock } from "bun:test"; mock.module("./db.cjs", () => ({ db: "preload" }));`,
+          "db.cjs": `exports.db = "real";`,
+          "1.test.ts": `
+            ${api}
+            test("ends it and mocks again", () => {
+              vi.doMock("./db.cjs", () => ({ db: "mock" }));
+              vi.doUnmock("./db.cjs");
+              expect(require("./db.cjs").db).toBe("real");
+              vi.doMock("./db.cjs", () => ({ db: "mock" }));
+              expect(require("./db.cjs").db).toBe("mock");
+            });
+          `,
+          "2.test.ts": `
+            ${api}
+            test("mocks and ends it", () => {
+              require("./db.cjs");
+              vi.doMock("./db.cjs", () => ({ db: "mock" }));
+              expect(require("./db.cjs").db).toBe("mock");
+              vi.doUnmock("./db.cjs");
+              expect(require("./db.cjs").db).toBe("real");
+            });
+          `,
+          "3.test.ts": `${api} test("preload", () => expect(require("./db.cjs").db).toBe("preload"));`,
+        },
+        3,
+      );
+    });
+
     test("with one copy of what a file that loads after the mock requires", async () => {
       const one = `
         ${api}

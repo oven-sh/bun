@@ -9119,8 +9119,14 @@ __attribute__((minsize)) static void giveBackPreloadModules(Zig::GlobalObject* g
 
     dropKeptModulesOfReplacedModules(globalObject);
     HashSet<String> keys;
+    // The mock of a preload goes over the file again, so the file has to be back by then.
+    auto isMockedByPreload = [&](const String& key) {
+        if (auto* mock = registeredModuleMock(globalObject, key); mock && mock->isFromPreload)
+            return true;
+        return plugins.displacedPreloadModuleMocks.containsIf([&](const auto& displaced) { return uncheckedDowncast<JSModuleMock>(displaced.get())->specifier->tryGetValue().data == key; });
+    };
     auto add = [&](const String& key) {
-        if (!onlyOfPreload || !plugins.testFileOfKeptModules.contains(key))
+        if (!onlyOfPreload || !plugins.testFileOfKeptModules.contains(key) || (!plugins.callersThatMayKeepMocks.contains(key) && isMockedByPreload(key)))
             keys.add(key);
     };
     for (auto& key : plugins.evictedPreloadModules.keys())
@@ -9437,8 +9443,8 @@ extern "C" [[ZIG_EXPORT(nothrow)]] __attribute__((minsize)) void JSMock__undoMod
     if (scope.exception()) [[unlikely]]
         (void)scope.tryClearException();
 
-    // The eviction below finds out what else ran under the mocks, and what may keep something of that.
-    giveBackPreloadModules(globalObject, true);
+    // If a function has requested something under the mocks, the eviction below finds out what may keep it, and what has to run again with that.
+    giveBackPreloadModules(globalObject, !plugins.importCallersUnderMocks.isEmpty());
     if (scope.exception()) [[unlikely]]
         (void)scope.tryClearException();
 

@@ -552,8 +552,7 @@ fn evaluate_instruction(
             {
                 if let PropertyLiteral::String(prop_name) = property {
                     if prop_name.slice() == b"length" {
-                        // Use UTF-16 code unit count to match JS .length semantics
-                        let len = s.len_utf16() as f64;
+                        let len = f64::from(s.estring().javascript_length());
                         let loc = *loc;
                         let result = Constant::Primitive {
                             value: PrimitiveValue::Number(FloatValue::new(len)),
@@ -845,14 +844,6 @@ fn is_reserved_word(s: &[u8]) -> bool {
     )
 }
 
-fn push_units(out: &mut Vec<u16>, s: &bun_ast::E::EString) {
-    if s.is_utf16() {
-        out.extend_from_slice(s.slice16());
-    } else {
-        out.extend(s.slice8().iter().map(|&b| b as u16));
-    }
-}
-
 /// Check if a character is valid as the start of a JS identifier (ID_Start + _ + $).
 fn is_id_start(c: char) -> bool {
     c == '_' || c == '$' || c.is_alphabetic()
@@ -913,10 +904,7 @@ fn evaluate_binary_op(
                     _ => {
                         // Concatenate as code units: JS `+` can pair up
                         // surrogate halves split across the operands.
-                        let (le, re) = (l.estring(), r.estring());
-                        let mut units = Vec::with_capacity(le.len() + re.len());
-                        push_units(&mut units, le);
-                        push_units(&mut units, re);
+                        let units = [l.estring().code_units(), r.estring().code_units()].concat();
                         Some(PrimitiveValue::String(JsString::from_code_units(&units)))
                     }
                 }

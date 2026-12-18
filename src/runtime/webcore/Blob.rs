@@ -4443,6 +4443,8 @@ fn is_open_ended(slice: &Blob) -> bool {
 /// What a child process reads for a slice of a file. Not the file itself, whose position is not where every program starts to read.
 pub(crate) enum PartForChild {
     Bytes(Vec<u8>),
+    /// A pipe, whose next byte is the first of the slice.
+    Pipe(bun_sys::File),
     Stream,
 }
 
@@ -4451,7 +4453,7 @@ pub(crate) fn part_for_child(
     blob: &Blob,
     flavor: crate::node::types::Flavor,
 ) -> Option<bun_sys::Result<PartForChild>> {
-    use crate::node::fs;
+    use crate::node::types::Flavor;
     if !blob.is_file_slice.get() {
         return None;
     }
@@ -4469,26 +4471,55 @@ pub(crate) fn part_for_child(
     if size == 0 {
         return Some(Ok(PartForChild::Bytes(Vec::new())));
     }
-    if flavor == fs::Flavor::Async {
+    if flavor == Flavor::Async {
         return Some(Ok(PartForChild::Stream));
     }
+    if size_of_regular_file(&stat).is_some() {
+        return Some(read_part(file.pathlike.clone(), offset, size).map(PartForChild::Bytes));
+    }
     // A pipe cannot seek.
-    let bytes_to_skip = match size_of_regular_file(&stat) {
-        Some(_) => 0,
-        None => offset,
-    };
+    Some(if is_open_ended(blob) {
+        pipe_behind(file, offset).map(PartForChild::Pipe)
+    } else {
+        read_part(file.pathlike.clone(), 0, offset + size).map(|mut bytes| {
+            bytes.drain(..bytes.len().min(offset as usize));
+            PartForChild::Bytes(bytes)
+        })
+    })
+}
+
+fn read_part(
+    path: PathOrFileDescriptor<'static>,
+    offset: SizeType,
+    size: SizeType,
+) -> bun_sys::Result<Vec<u8>> {
+    use crate::node::fs;
     let args = fs::args::ReadFile {
         encoding: crate::node::types::Encoding::Buffer,
-        path: file.pathlike.clone(),
-        offset: offset - bytes_to_skip,
-        max_size: Some(size.saturating_add(bytes_to_skip).min(MAX_SIZE)),
+        path,
+        offset,
+        max_size: Some(size),
         ..Default::default()
     };
-    let read = fs::NodeFS::default().read_file(&args, fs::Flavor::Sync);
-    Some(read.map(|read| {
-        let bytes = read.slice();
-        PartForChild::Bytes(bytes[bytes.len().min(bytes_to_skip as usize)..].to_vec())
-    }))
+    let read = fs::NodeFS::default().read_file(&args, fs::Flavor::Sync)?;
+    Ok(read.slice().to_vec())
+}
+
+/// Reads and drops the first `count` bytes. The writer may never close the pipe, so the child gets it and not its bytes.
+fn pipe_behind(file: &store::File, count: SizeType) -> bun_sys::Result<bun_sys::File> {
+    let pipe = match &file.pathlike {
+        PathOrFileDescriptor::Fd(fd) => bun_sys::File::from_fd(bun_sys::dup(*fd)?),
+        PathOrFileDescriptor::Path(path) => {
+            let mut buf = bun_paths::Path::new();
+            let flags = bun_sys::O::RDONLY | bun_sys::O::CLOEXEC;
+            bun_sys::File::open(path.slice_z(&mut buf), flags, 0)
+                .map_err(|err| err.with_path(path.slice()))?
+        }
+    };
+    if count > 0 {
+        read_part(PathOrFileDescriptor::Fd(pipe.fd()), 0, count)?;
+    }
+    Ok(pipe)
 }
 
 /// The end that a negative index of `slice` counts from, if `blob` is a file on disk with a size.

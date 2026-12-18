@@ -51,6 +51,8 @@ pub(crate) enum Stdio {
     SocketFd,
     Ipc,
     ReadableStream(webcore::ReadableStream),
+    /// Opened for the child, as its stdin.
+    OwnedFd(sys::File),
     /// A slice of a file that Bun streams to the child itself. `subprocess.stdin` is `undefined`, as for a whole file.
     FileSlice(webcore::ReadableStream),
 }
@@ -229,6 +231,7 @@ impl Stdio {
             Self::Fd(fd) => SpawnOptionsStdio::Pipe(*fd),
             #[cfg(any(target_os = "linux", target_os = "android"))]
             Self::Memfd(memfd) => SpawnOptionsStdio::Pipe(memfd.handle()),
+            Self::OwnedFd(file) => SpawnOptionsStdio::Pipe(file.handle()),
             Self::Path(pathlike) => {
                 SpawnOptionsStdio::Path(pathlike.slice().to_vec().into_boxed_slice())
             }
@@ -486,6 +489,7 @@ impl Stdio {
             PartForChild::Bytes(bytes) => {
                 return self.extract_blob(global, webcore::blob::Any::from_owned_slice(bytes), i);
             }
+            PartForChild::Pipe(pipe) => *self = Stdio::OwnedFd(pipe),
             PartForChild::Stream => {
                 let stream = webcore::ReadableStream::from_blob_copy_ref(cx, slice, 0)?;
                 *self = match webcore::ReadableStream::from_js(stream, global)? {

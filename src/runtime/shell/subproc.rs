@@ -389,6 +389,7 @@ impl ShellSubprocess {
             Stdio::Pipe
             | Stdio::ReadableStream(_)
             | Stdio::FileSlice(_)
+            | Stdio::OwnedFd(_)
             | Stdio::SocketFd
             | Stdio::Dup2(_) => {
                 unreachable!("the shell pipes stdin from a blob only")

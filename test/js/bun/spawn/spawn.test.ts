@@ -454,6 +454,24 @@ for (let [gcTick, label] of [
             writeSync(fd, "0123456789");
             const { stdout } = spawnSync({ cmd, env: bunEnv, stdin: Bun.file(path).slice(4, 8), stderr: "inherit" });
             expect(stdout.toString()).toBe("2345");
+
+            // The end of the pipe never comes.
+            const readOnce = "process.stdout.write(b.subarray(0, require('fs').readSync(0, b)))";
+            // "6789" is left.
+            for (const [source, skipped] of [
+              [path, 6],
+              [fd, 2],
+            ] as const) {
+              writeSync(fd, "abcdef");
+              const { stdout, exitedDueToTimeout } = spawnSync({
+                cmd: [bunExe(), "-e", `const b = Buffer.alloc(8); ${readOnce}`],
+                env: bunEnv,
+                stdin: Bun.file(source as string).slice(skipped),
+                stderr: "inherit",
+                timeout: 20_000,
+              });
+              expect([stdout.toString(), exitedDueToTimeout]).toEqual(["cdef", undefined]);
+            }
           } finally {
             closeSync(fd);
           }

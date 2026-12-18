@@ -1940,7 +1940,8 @@ pub fn move_opened_file_at(
     };
     let mut rc = rename_as(win32::FileInformationClass::FileRenameInformationEx, flags);
     // exFAT and FAT32 only implement the legacy class, where `Flags` is `BOOLEAN ReplaceIfExists`.
-    if rc == win32::ntstatus::INVALID_PARAMETER {
+    // ReFS has the status that the new class is not supported.
+    if rc == win32::ntstatus::INVALID_PARAMETER || translate_nt_status_to_errno(rc) == E::ENOTSUP {
         rc = rename_as(
             win32::FileInformationClass::FileRenameInformation,
             ULONG::from(replace_if_exists),

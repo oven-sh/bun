@@ -256,8 +256,16 @@ fn warn_of_guesses_left_out(
             found.is_some_and(|path| held.contains(&path[..]))
         };
         let guessed = files.analysis(file).names_from_data_files.iter();
-        let guessed = guessed.filter(|it| it.2 && !is_held(files.atoms().bytes(it.0)));
-        let guessed: Vec<(ExprId, Atom)> = guessed.map(|it| (it.1, it.0)).collect();
+        let guessed = guessed.filter(|it| it.2).map(|it| (it.1, it.0));
+        let source = parsed_source(files, file);
+        let arms = source.map_or(&[][..], |it| &it.contents.names.guessed_arms);
+        // A word that is handed to a function that has `require` may be no name of a file.
+        let names_file = |name: &[u8]| host.find_file_that_require_finds(&folder, name).is_some();
+        let arms = arms.iter().map(|&(name, argument)| (argument, name));
+        let arms = arms.filter(|it| names_file(files.atoms().bytes(it.1)));
+        let guessed = guessed.chain(arms);
+        let guessed = guessed.filter(|it| !is_held(files.atoms().bytes(it.1)));
+        let guessed: Vec<(ExprId, Atom)> = guessed.collect();
         for of_site in guessed.chunk_by(|one, next| one.0 == next.0) {
             let names: Vec<&[u8]> = of_site.iter().map(|it| files.atoms().bytes(it.1)).collect();
             let span = Span::of_node(files.hir(file), file, NodeData::Expr(of_site[0].0));
@@ -1138,6 +1146,8 @@ impl<'a> Build<'a> {
             holds_it_for_uses_of_files_alone: roots.holds_it_for_uses_of_files_alone,
             is_held_only_for_loads_by_unknown_names: roots.is_held_only_for_loads_by_unknown_names,
             finish_asset_reads: project.finish_asset_reads,
+            files_read_by_modules: &|| host.files_read_by_modules(),
+            unreached_files: &|| host.unreached_files(),
             known_library_regions: &|| {
                 let reach = runtime_host.reach.as_ref()?;
                 let files = runtime.files();

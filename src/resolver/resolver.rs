@@ -1112,6 +1112,31 @@ impl<'a> Resolver<'a> {
             && self.looks_in_executable_alone_from(source_dir, import_path)
     }
 
+    /// For a package that was not found: whether an executable would have to read package.json files to find it, and was not built for that.
+    /// The package is on disk then, or an `#import` asks for its own package.json.
+    pub fn needs_package_json(&self, source_dir: &[u8], specifier: &[u8]) -> bool {
+        if self.opts.load_package_json || strings::contains_char(specifier, 0) {
+            return false;
+        }
+        let is_embedded =
+            ::bun_options_types::standalone_path::is_bun_standalone_file_path(source_dir);
+        if specifier.starts_with(b"#") {
+            return !is_embedded;
+        }
+        let name = match crate::package_json::Package::parse_name(specifier) {
+            Some(name) if !name.is_empty() && is_package_path(specifier) => name,
+            _ => return false,
+        };
+        let folder = match is_embedded {
+            true => Fs::FileSystem::get().top_level_dir(),
+            false => source_dir,
+        };
+        bun_paths::ancestors(bun_paths::without_trailing_sep(folder)).any(|folder| {
+            let parts = [folder, b"node_modules", name, b"package.json"];
+            bun_sys::exists(bun_paths::Path::resolve(&parts).as_bytes())
+        })
+    }
+
     /// The same for one folder, be it the importer's or one that `require.resolve(name, { paths })` was given.
     fn looks_in_executable_alone_from(&self, source_dir: &[u8], import_path: &[u8]) -> bool {
         let graph = self.standalone_module_graph;

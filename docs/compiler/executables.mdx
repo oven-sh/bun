@@ -513,6 +513,8 @@ bun build --compile --compile-autoload-package-json ./app.ts --outfile myapp
 bun build --compile --compile-autoload-tsconfig --compile-autoload-package-json ./app.ts --outfile myapp
 ```
 
+Without `--compile-autoload-package-json`, the executable ignores the `exports`, `main` and `imports` of packages that it loads from disk. `import("some-package")` then loads the package's `index.js`, even if its `package.json` names another file, and fails if there is none.
+
 ### Disabling config loading at runtime
 
 To disable `.env` or `bunfig.toml` loading for deterministic execution:

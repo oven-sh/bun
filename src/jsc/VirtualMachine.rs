@@ -5004,6 +5004,14 @@ impl VirtualMachine {
                     location: None,
                 });
             }
+            if resolver.needs_package_json(folder, specifier) {
+                notes.push(bun_ast::Data {
+                    text: std::borrow::Cow::Borrowed(
+                        b"this executable doesn't read package.json files, which say where the files of a package are. To let it, build it with --compile-autoload-package-json, or with compile: { autoloadPackageJson: true } in Bun.build().",
+                    ),
+                    location: None,
+                });
+            }
             msg.notes = notes.into_boxed_slice();
             return Ok(Err(crate::ResolveMessage::create(global, &msg, source)));
         }

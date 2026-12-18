@@ -2771,10 +2771,10 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
 fn watcher_for_file<'a>(
     jsc_vm: &'a VirtualMachine,
     path: &[u8],
-) -> Option<&'a bun_watcher::OwnedWatcher> {
+) -> Option<&'a std::sync::Arc<bun_watcher::Watcher>> {
     let is_watched =
         || bun_paths::is_absolute(path) && !bun_core::strings::contains(path, b"node_modules");
-    jsc_vm.bun_watcher.get().as_ref().filter(|_| is_watched())
+    jsc_vm.watcher().filter(|_| is_watched())
 }
 
 fn auto_watch_file(jsc_vm: &VirtualMachine, path: &[u8]) {

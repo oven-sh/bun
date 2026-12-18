@@ -1062,6 +1062,7 @@ dependencies = [
  "bun_removable_features",
  "bun_resolver",
  "bun_threading",
+ "bun_watcher",
  "thiserror",
 ]
 

@@ -6722,8 +6722,16 @@ impl<'p, 's> Checker<'p, 's> {
         }
         match allowed.first() {
             Some(Ending::Minimal) | None => match no_extension.strip_suffix(b"/index") {
-                // `index` is preserved if a file has the same name as the directory. Only the program's files are
-                // known.
+                // `tryGetAnyFileFromPath`: `index` is preserved if a file has the same name as the directory. The load
+                // has asked the host about the directory of each `index` file of the program.
+                Some(_)
+                    if (files.shadowed_directories)
+                        .binary_search(&parent_directory(source_file_name))
+                        .is_ok() =>
+                {
+                    no_extension.to_vec()
+                }
+                // Of any other path to such a file, only the program's files are known.
                 Some(without_index)
                     if ![
                         b".ts".as_slice(),

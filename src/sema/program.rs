@@ -1068,6 +1068,9 @@ pub struct Files<'s> {
     /// to it, in order. The `package.json` of each is in `package_jsons` under the path of the
     /// symlink.
     pub linked_directories: &'s [(&'s [u8], &'s [u8])],
+    /// `tryGetAnyFileFromPath`: the directories of the `index` files of the program that have the name of a file,
+    /// which an import of the directory resolves to. Sorted.
+    pub shadowed_directories: &'s [&'s [u8]],
     /// (identifier expressions, type nodes) of each file, indexed by `FileId`. Used to estimate how much a file costs
     /// to check.
     pub sizes: &'s [(u32, u32)],
@@ -1424,10 +1427,11 @@ struct ModuleSummary<'s> {
     targets_of_declarations: usize,
 }
 
-/// (`Files::package_jsons`, `Files::linked_directories`)
+/// (`Files::package_jsons`, `Files::linked_directories`, `Files::shadowed_directories`)
 type PackageTables<'s> = (
     ArenaHashMap<'s, &'s [u8], &'s Json>,
     &'s [(&'s [u8], &'s [u8])],
+    &'s [&'s [u8]],
 );
 
 #[derive(Copy, Clone)]
@@ -8262,6 +8266,7 @@ impl<'s> Files<'s> {
             module_format_errors: session.keep(module_format_errors),
             package_jsons: map_in(arena),
             linked_directories: &[],
+            shadowed_directories: &[],
             redirect_targets,
             sizes: arena
                 .alloc_slice_fill_iter(summaries.iter().map(|it| (it.identifiers, it.type_nodes))),
@@ -8369,8 +8374,11 @@ impl<'s> Files<'s> {
                 }
             }
         }
-        if let Some((package_jsons, linked_directories)) = package_tables.lock().take() {
+        if let Some((package_jsons, linked_directories, shadowed_directories)) =
+            package_tables.lock().take()
+        {
             (files.package_jsons, files.linked_directories) = (package_jsons, linked_directories);
+            files.shadowed_directories = shadowed_directories;
         }
         drop(leftovers);
         // Owns the resolver's paths. Freed on another thread during `link`.
@@ -8756,7 +8764,8 @@ impl<'s> Files<'s> {
         module.set_trees(parse.hir, parse.bound);
     }
 
-    /// Builds `Files::package_jsons` and `Files::linked_directories` in the calling thread's arena.
+    /// Builds `Files::package_jsons`, `Files::linked_directories` and `Files::shadowed_directories` in the calling
+    /// thread's arena.
     fn package_tables(
         session: &'s Session,
         resolver: &Resolver,
@@ -8766,6 +8775,7 @@ impl<'s> Files<'s> {
         let arena = session.arena();
         let mut package_jsons: FxHashMap<&'s [u8], Arc<Json>> = FxHashMap::default();
         let mut previous_scope = Atom::NONE;
+        let mut shadowed_directories: Vec<&'s [u8]> = Vec::new();
         for summary in summaries {
             let path: &'s [u8] = summary.file_name;
             if strings::contains(path, b"/node_modules/")
@@ -8784,7 +8794,13 @@ impl<'s> Files<'s> {
                     package_jsons.insert(slice_in(directory, arena), json);
                 }
             }
+            if remove_file_extension(path).ends_with(b"/index") {
+                shadowed_directories.push(parent_directory(path));
+            }
         }
+        shadowed_directories.shared_sort_unstable();
+        shadowed_directories.dedup();
+        shadowed_directories.retain(|directory| resolver.try_get_any_file_from_path(directory));
         let mut linked_directories: &'s [(&'s [u8], &'s [u8])] = &[];
         let emitted = summaries.iter().filter(|summary| summary.may_be_emitted);
         let found = resolver.linked_directories(emitted.map(|summary| summary.file_name));
@@ -8806,7 +8822,8 @@ impl<'s> Files<'s> {
         let jsons = session.keep(jsons).iter().map(|json| &**json);
         let mut package_jsons: ArenaHashMap<'s, &'s [u8], &'s Json> = map_in(arena);
         package_jsons.extend(directories.into_iter().zip(jsons));
-        (package_jsons, linked_directories)
+        let shadowed_directories = slice_in(&shadowed_directories, arena);
+        (package_jsons, linked_directories, shadowed_directories)
     }
 
     /// Frees the HIR of `file`, whose `tree_readers` isn't `Referrers`. Its text is retained for the report.

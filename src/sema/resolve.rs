@@ -3286,6 +3286,13 @@ impl<'h> Resolver<'h> {
             .map(|package| std::sync::Arc::clone(&package.json))
     }
 
+    /// `tryGetAnyFileFromPath`: true if a file has the name of the directory at `path` and an extension that module
+    /// resolution chooses over the directory: `GetSupportedExtensions` with `allowJs`, `.node` and `.json`.
+    pub fn try_get_any_file_from_path(&self, path: &[u8]) -> bool {
+        (KNOWN_EXTENSIONS.into_iter().chain([&b".node"[..]]))
+            .any(|extension| self.host.is_file(&[path, extension].concat()))
+    }
+
     /// `Resolver.GetPackageScopeForPath`: the nearest `package.json` in `dir` or an ancestor
     /// directory, and its directory.
     fn package_scope<'d>(&self, dir: &'d [u8]) -> Option<(&'d [u8], &Package<'h>)> {

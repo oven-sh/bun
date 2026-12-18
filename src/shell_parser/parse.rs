@@ -2763,8 +2763,15 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                             fell_through = true;
                         }
                         // 3. Word breakers
-                        c if c == u32::from(b' ') => {
-                            const _: () = assert!(SPECIAL_CHARS_TABLE.is_set(b' ' as usize));
+                        c if c == u32::from(b' ')
+                            || c == u32::from(b'\t')
+                            || (c == u32::from(b'\r') && self.is_at_end_of_line()) =>
+                        {
+                            const _: () = assert!(
+                                SPECIAL_CHARS_TABLE.is_set(b' ' as usize)
+                                    && SPECIAL_CHARS_TABLE.is_set(b'\t' as usize)
+                                    && SPECIAL_CHARS_TABLE.is_set(b'\r' as usize)
+                            );
                             if self.chars.state == CharState::Normal {
                                 self.break_word(AddDelimiter::AfterWord);
                                 fell_through = true;
@@ -2782,8 +2789,13 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                 // cases that break 'escaped fall through to appendCharToStrPool below.
             }
             // Treat newline preceded by backslash as whitespace
-            else if char == u32::from(b'\n') {
+            else if char == u32::from(b'\n')
+                || (char == u32::from(b'\r') && self.is_at_end_of_line())
+            {
                 debug_assert!(input.escaped);
+                if char == u32::from(b'\r') {
+                    let _ = self.eat();
+                }
                 if self.chars.state != CharState::Double {
                     self.break_word(AddDelimiter::AfterWord);
                 }
@@ -3375,6 +3387,11 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
 
     fn peek(&mut self) -> Option<InputChar> {
         self.chars.peek()
+    }
+
+    /// Windows ends a line with a carriage return and a newline.
+    fn is_at_end_of_line(&mut self) -> bool {
+        (self.peek()).is_none_or(|next| !next.escaped && next.char == u32::from(b'\n'))
     }
 
     /// Up to the newline, which ends the command in front of the comment.

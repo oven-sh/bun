@@ -30,7 +30,7 @@ use bun_ptr::{AliasableBox, OptionCellExt as _, RefPtr};
 use bun_sys::{self, Fd, SystemErrno};
 use bun_uws::ssl_wrapper::{self, SSLWrapper};
 use bun_uws::{
-    self as uws, SocketOwner as _, SocketOwnerRef, SocketWithOwner, Transport,
+    self as uws, SocketOwner as _, SocketOwnerRef, SocketWithOwner, TlsRole, Transport,
     us_bun_verify_error_t,
 };
 
@@ -75,8 +75,6 @@ pub(crate) struct WindowsNamedPipe {
     pub(crate) current_timeout: Cell<u32>,
     pub(crate) flags: Cell<Flags>,
 }
-
-bun_event_loop::impl_timer_owner!(WindowsNamedPipe; from_timer_ptr => event_loop_timer);
 
 // `close` re-enters `on_close`, which may queue the free of `this`.
 bun_jsc::impl_abort_handle_owner!(WindowsNamedPipe, abort_handle, |this, _cause| {
@@ -438,19 +436,19 @@ impl WindowsNamedPipe {
     }
 
     pub(crate) fn accept(&self, pipe: Pipe, ssl_ctx: Option<boringssl::OwnedSslCtx>) {
-        self.init_tls_wrapper(ssl_ctx, false);
+        self.init_tls_wrapper(ssl_ctx, TlsRole::Server);
         self.start(pipe);
     }
 
     fn open(&self, fd: Fd, ssl_ctx: Option<boringssl::OwnedSslCtx>) -> bun_sys::Result<()> {
-        self.init_tls_wrapper(ssl_ctx, true);
+        self.init_tls_wrapper(ssl_ctx, TlsRole::Client);
         let pipe = Pipe::open_duplex(self.vm.uws_loop().port(), fd)?;
         self.on_connect(Ok(pipe));
         Ok(())
     }
 
     fn connect(&self, path: &[u8], ssl_ctx: Option<boringssl::OwnedSslCtx>) -> bun_sys::Result<()> {
-        self.init_tls_wrapper(ssl_ctx, true);
+        self.init_tls_wrapper(ssl_ctx, TlsRole::Client);
         let this = self.keep_alive();
         let port = self.vm.uws_loop().port();
         let queues = &crate::jsc_hooks::runtime_state_of(self.vm).pipe_connect_queues;
@@ -463,10 +461,10 @@ impl WindowsNamedPipe {
     }
 
     /// Makes the TLS engine if `ssl_ctx` asks for one.
-    fn init_tls_wrapper(&self, ssl_ctx: Option<boringssl::OwnedSslCtx>, is_client: bool) {
+    fn init_tls_wrapper(&self, ssl_ctx: Option<boringssl::OwnedSslCtx>, role: TlsRole) {
         let Some(ctx) = ssl_ctx else { return };
         self.wrapper
-            .get_or_init(|| SSLWrapper::init_with_ctx(ctx, is_client));
+            .get_or_init(|| SSLWrapper::init_with_ctx(ctx, role));
     }
 
     fn start(&self, pipe: Pipe) {

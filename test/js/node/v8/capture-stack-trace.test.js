@@ -556,6 +556,12 @@ test("CallFrame.p.isNative", () => {
   Error.prepareStackTrace = prevPrepareStackTrace;
 });
 
+test("nativeFrameForTesting throws for a value that can't be called", () => {
+  const error = new TypeError("nativeFrameForTesting needs a function to call");
+  expect(() => nativeFrameForTesting({})).toThrow(error);
+  expect(() => nativeFrameForTesting()).toThrow(error);
+});
+
 // getFunction() must report undefined for a callee that user code could never
 // have called: a host function, a builtin, an async or generator body function,
 // a wasm frame, a program frame. A call to a body function crashed the process.
@@ -1185,6 +1191,152 @@ test("a name that throws: the default Error.prepareStackTrace throws, error.stac
     },
   });
 });
+
+// https://github.com/oven-sh/bun/issues/41151
+test.each([
+  ["both arguments", (error, callSites) => origPrepareStackTrace(error, callSites)],
+  ["the first argument alone", error => origPrepareStackTrace(error)],
+])(
+  "Error.captureStackTrace on an object that inherits from an Error, with a callback that passes on %s",
+  (_, callback) => {
+    Error.prepareStackTrace = callback;
+    function CustomError() {
+      Error.captureStackTrace(this, this.constructor);
+    }
+    CustomError.prototype = new Error();
+    // `this.constructor` is Error, which is not on the stack, so no frame is left.
+    expect(new CustomError().stack).toBe("Error");
+  },
+);
+
+// How follow-redirects makes its error types. A derived type constructs its base while the module loads.
+function createErrorType(code, message, baseClass) {
+  function CustomError() {
+    Error.captureStackTrace(this, this.constructor);
+    this.code = code;
+    this.message = message;
+  }
+  CustomError.prototype = new baseClass();
+  Object.defineProperties(CustomError.prototype, {
+    constructor: { value: CustomError },
+    name: { value: `Error [${code}]` },
+  });
+  return CustomError;
+}
+
+test("the error types of follow-redirects, with a callback that calls the default", () => {
+  Error.prepareStackTrace = (error, callSites) => origPrepareStackTrace(error, callSites);
+  const Derived = createErrorType("ERR_DERIVED", "derived", createErrorType("ERR_BASE", "base", Error));
+  function constructs() {
+    const error = new Derived();
+    return error;
+  }
+  const error = constructs();
+  expect(String(error)).toBe("Error [ERR_DERIVED]: derived");
+  const [header, frame] = error.stack.split("\n");
+  expect(header).toStartWith("Error [ERR_DERIVED]: ");
+  expect(frame).toStartWith(`    at constructs (${import.meta.path}:`);
+
+  // @babel/core hands the default a list of its own, with frames that are not CallSite objects.
+  Error.prepareStackTrace = (error, callSites) =>
+    origPrepareStackTrace(error, [{ toString: () => "virtual.js" }, callSites[0].getFunctionName()]);
+  expect(constructs().stack.split("\n").slice(1)).toEqual(["    at virtual.js", "    at constructs"]);
+});
+
+// The header is "Error [ERR_DERIVED]: base": the stack of an object that is not an Error is formatted at the capture, and V8 formats it at the first read.
+test.todo("the stack of an object that is not an Error has the message that is assigned after the capture", () => {
+  Error.prepareStackTrace = (error, callSites) => origPrepareStackTrace(error, callSites);
+  const Derived = createErrorType("ERR_DERIVED", "derived", createErrorType("ERR_BASE", "base", Error));
+  expect(new Derived().stack.split("\n")[0]).toBe("Error [ERR_DERIVED]: derived");
+});
+
+test.each([
+  ["an empty object", () => ({}), "Error"],
+  ["an object with no prototype", () => Object.create(null), "Error"],
+  ["a name and a message", () => ({ name: "Named", message: "boom" }), "Named: boom"],
+  ["a message alone", () => ({ message: "boom" }), "Error: boom"],
+  ["an empty name", () => ({ name: "", message: "boom" }), "boom"],
+  ["an empty name and message", () => ({ name: "", message: "" }), ""],
+  ["a null name and message", () => ({ name: null, message: null }), "null: null"],
+  ["a toString() of its own", () => ({ name: "Named", toString: () => "not called" }), "Named"],
+  ["Object.create(RangeError.prototype)", () => Object.create(RangeError.prototype), "RangeError"],
+  ["an object that inherits from an Error", () => Object.create(new TypeError("boom")), "TypeError: boom"],
+  ["a function", () => function fn() {}, "fn"],
+  ["an array", () => [], "Error"],
+  ["a DOMException", () => new DOMException("boom", "AbortError"), "AbortError: boom"],
+])("the default Error.prepareStackTrace formats an object that is not an Error: %s", (_, make, header) => {
+  const byHand = make();
+  const keys = Reflect.ownKeys(byHand);
+  expect(origPrepareStackTrace(byHand, [])).toBe(header);
+  expect(origPrepareStackTrace(byHand, ["a", "b"])).toBe(`${header}\n    at a\n    at b`);
+  expect(Reflect.ownKeys(byHand)).toEqual(keys);
+
+  Error.prepareStackTrace = (error, callSites) => origPrepareStackTrace(error, callSites);
+  const captured = make();
+  function captures() {
+    Error.captureStackTrace(captured);
+  }
+  captures();
+  expect(captured.stack).toStartWith(`${header}\n    at captures (${import.meta.path}:`);
+});
+
+test("the default Error.prepareStackTrace formats objects that Error.captureStackTrace rejects", () => {
+  const reads = [];
+  const proxy = new Proxy(new TypeError("boom"), { get: (target, key) => (reads.push(key), target[key]) });
+  expect({
+    proxy: origPrepareStackTrace(proxy, ["a"]),
+    reads,
+    wasmStruct: origPrepareStackTrace(createWasmStruct(), ["a"]),
+  }).toEqual({
+    proxy: "TypeError: boom\n    at a",
+    reads: ["name", "message"],
+    wasmStruct: "Error\n    at a",
+  });
+});
+
+test("the default Error.prepareStackTrace formats an object of a node:vm context", () => {
+  const object = runInContext(
+    `Error.prepareStackTrace = (error, callSites) => "in the context: " + original(error, callSites);
+     ({ name: "Named", message: "boom" })`,
+    createContext({ original: origPrepareStackTrace }),
+  );
+  function captures() {
+    Error.captureStackTrace(object);
+  }
+  captures();
+  expect(object.stack).toStartWith(`in the context: Named: boom\n    at captures (${import.meta.path}:`);
+});
+
+test.each(["name", "message"])(
+  "the default Error.prepareStackTrace throws what the %s getter of an object that is not an Error throws",
+  key => {
+    const thrown = new RangeError(`from ${key}`);
+    const object = Object.defineProperty({}, key, {
+      get() {
+        throw thrown;
+      },
+    });
+    let caught;
+    try {
+      origPrepareStackTrace(object, []);
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBe(thrown);
+  },
+);
+
+test.each([[undefined], [null], [true], [1], [1n], ["a string"], [Symbol("a symbol")]])(
+  "the default Error.prepareStackTrace throws a TypeError for %p",
+  primitive => {
+    expect(() => origPrepareStackTrace(primitive, [])).toThrow(
+      expect.objectContaining({
+        name: "TypeError",
+        message: "Error.prepareStackTrace requires the first argument be an object",
+      }),
+    );
+  },
+);
 
 test("CallFrame.p.getScriptNameOrSourceURL inside eval", () => {
   let prevPrepareStackTrace = Error.prepareStackTrace;
@@ -2089,6 +2241,76 @@ test.concurrent.each([
   expect(exitCode).toBe(0);
 });
 
+// The code of a suspended async function is not on the stack, so a collection can drop it for old age.
+const targetsFormattedAtCapture = [
+  ["a plain object", `({})`],
+  ["an Error whose stack was read", `(error => (error.stack, error))(new Error("x"))`],
+];
+const asyncCallSites = `(_, sites) => sites.filter(s => s.isAsync()).map(s => s.getFunctionName() + ":" + s.getLineNumber()).join()`;
+const collectsInVmGetter = (target, returned) =>
+  `const context = vm.createContext({ collect: () => Bun.gc(true) });
+   const target = vm.runInContext(${JSON.stringify(target)}, context);
+   vm.runInContext(${JSON.stringify(`Object.defineProperty(Error, "prepareStackTrace", { get() { collect(); return ${returned}; } })`)}, context);
+   const capture = () => { Error.captureStackTrace(target); };`;
+test.concurrent.each(
+  targetsFormattedAtCapture.flatMap(([name, target]) => [
+    [name, "a node:vm Error.prepareStackTrace getter that returns nothing", collectsInVmGetter(target, "undefined")],
+    [
+      name,
+      "a node:vm Error.prepareStackTrace getter that returns a function",
+      collectsInVmGetter(target, asyncCallSites),
+    ],
+    [
+      name,
+      // The call sites of the synchronous frames come first, and take more than gcMaxHeapSize.
+      "the allocation of the call sites",
+      `const target = ${target};
+       Error.stackTraceLimit = Infinity;
+       Error.prepareStackTrace = ${asyncCallSites};
+       function capture(depth = 3000) { if (depth) capture(depth - 1); else Error.captureStackTrace(target); }`,
+    ],
+  ]),
+)("Error.captureStackTrace on %s keeps its async frames through a collection in %s", async (_, __, setup) => {
+  const source = [
+    // heapSize() counts marked cells, so only a collection changes it.
+    `async function a() { await 1; const size = heapSize(); capture(); console.log("collected:", heapSize() !== size); }`,
+    `async function b() {`,
+    `  await a(); }`, // 3
+    `async function c() {`,
+    `  await b(); }`, // 5
+    `async function d() {`,
+    `  await c(); }`, // 7
+    `import vm from "node:vm";`,
+    `import { heapSize } from "bun:jsc";`,
+    setup,
+    `Bun.gc(true);`,
+    `await d();`,
+    `const lines = [...target.stack.matchAll(/at async (\\w+) \\(.*:(\\d+):\\d+\\)/g)];`,
+    `console.log(lines.length ? lines.map(([, name, line]) => name + ":" + line).join() : target.stack);`,
+  ].join("\n");
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-e", source],
+    env: {
+      ...bunEnv,
+      BUN_JSC_forceCodeBlockToJettisonDueToOldAge: "1",
+      BUN_JSC_gcMaxHeapSize: String(64 * 1024),
+      BUN_JSC_useConcurrentGC: "0",
+      // A read of a dead cell crashes in a release build too.
+      BUN_JSC_useZombieMode: "1",
+    },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  // The lines of the awaits. A frame that had lost its code before the walk has the line where its function starts.
+  expect({ stdout: stdout.trim(), stderr, signalCode: proc.signalCode }).toEqual({
+    stdout: "collected: true\nb:3,c:5,d:7",
+    stderr: "",
+    signalCode: null,
+  });
+  expect(exitCode).toBe(0);
+});
+
 test("Error.prepareStackTrace call sites keep their own file when a hidden frame is on the stack", async () => {
   // A bound function call is a frame with private implementation visibility. JSC omits it from the
   // trace unless showPrivateScriptsInStackTraces is on (debug builds turn it on); Bun then has to
@@ -2269,7 +2491,7 @@ test("Error.captureStackTrace accepts objects that aren't themselves a Proxy", (
   });
 });
 
-test("Error.captureStackTrace rejects a WebAssembly GC object", () => {
+function createWasmStruct() {
   // (type $s (struct (field (mut i32))))
   // (func (export "mk") (result (ref null $s)) struct.new_default $s)
   // prettier-ignore
@@ -2280,7 +2502,11 @@ test("Error.captureStackTrace rejects a WebAssembly GC object", () => {
     7, 6, 1, 2, 0x6d, 0x6b, 0, 0,
     10, 7, 1, 5, 0, 0xfb, 1, 0, 0x0b,
   ]);
-  const struct = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports.mk();
+  return new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports.mk();
+}
+
+test("Error.captureStackTrace rejects a WebAssembly GC object", () => {
+  const struct = createWasmStruct();
   expect(() => Error.captureStackTrace(struct)).toThrow(new TypeError("invalid_argument"));
 });
 

@@ -8,6 +8,7 @@ import {
   addMapping,
   clearDisconnectedSourceMaps,
   configureSourceMapGCSize,
+  derefMapping,
   getKnownSourceMaps,
   SourceMapURL,
 } from "./client/stack-trace";
@@ -15,6 +16,7 @@ import { initWebSocket } from "./client/websocket";
 import "./debug";
 import { MessageId } from "./generated";
 import {
+  compileModuleSources,
   emitEvent,
   fullReload,
   loadModuleAsync,
@@ -22,6 +24,7 @@ import {
   onServerSideReload,
   replaceModules,
   setRefreshRuntime,
+  waitForSourcesOf,
 } from "./hmr-module";
 import { td } from "./shared";
 
@@ -84,7 +87,7 @@ const scriptTags: Map<string, PendingHmrQueue> =
   new Map<string, PendingHmrQueue>();
 (globalThis as any)[pendingScriptSymbol] = scriptTags;
 
-globalThis[Symbol.for("bun:hmr")] = (modules: any, id: string) => {
+globalThis[Symbol.for("bun:hmr")] = (modules: any, unchanged: any, id: string) => {
   const queue = scriptTags.get(id);
   let entry = queue?.shift() ?? null;
   if (queue && queue.length === 0) {
@@ -95,6 +98,10 @@ globalThis[Symbol.for("bun:hmr")] = (modules: any, id: string) => {
     throw new Error("Unknown HMR script: " + id);
   }
 
+  for (const key of Object.keys(unchanged)) {
+    if (!unloadedModuleRegistry[key]) modules[key] = unchanged[key];
+  }
+
   const { script, size, url } = entry;
   const map: SourceMapURL = {
     id,
@@ -103,6 +110,7 @@ globalThis[Symbol.for("bun:hmr")] = (modules: any, id: string) => {
     size,
   };
   addMapping(url, map);
+  if (map.refs === 0) derefMapping(map);
   script.remove();
   replaceModules(modules, map).catch(e => {
     console.error(e);
@@ -143,7 +151,7 @@ const handlers = {
     const reader = new DataViewReader(view, 1);
 
     // The code generating each list is annotated with equivalent "List n"
-    // comments in dev_server/finalize.rs's finalize_bundle_inner function.
+    // comments in dev_server/finalize.rs's finalize_bundle function.
 
     // List 1
     const serverSideRoutesUpdated = new Set();
@@ -367,6 +375,10 @@ try {
     const refreshRuntime = await loadModuleAsync(refresh, false, null);
     setRefreshRuntime(refreshRuntime);
   }
+
+  compileModuleSources({ ...unloadedModuleRegistry });
+  const compiling = waitForSourcesOf(config.main);
+  if (compiling) await compiling;
 
   await loadModuleAsync(config.main, false, null);
 

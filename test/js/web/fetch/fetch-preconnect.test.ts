@@ -7,30 +7,29 @@ import { join } from "node:path";
 // This feature is mostly meant for serverless JS environments, so we can no-op it on Windows.
 describe.concurrent.todoIf(isWindows)("fetch.preconnect", () => {
   it("fetch.preconnect works", async () => {
-    // A request that is sent before the client has seen its end of the connection open dials for itself.
     let connections = 0;
-    for (let attempt = 0; attempt < 10 && connections !== 1; attempt++) {
-      connections = 0;
-      const opened = Promise.withResolvers<void>();
-      using listener = Bun.listen({
-        port: 0,
-        hostname: "localhost",
-        socket: {
-          open() {
-            connections++;
-            opened.resolve();
-          },
-          data(socket) {
-            socket.end("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
-          },
+    const opened = Promise.withResolvers<void>();
+    using listener = Bun.listen({
+      port: 0,
+      hostname: "localhost",
+      socket: {
+        open() {
+          connections++;
+          opened.resolve();
         },
-      });
-      fetch.preconnect(`http://localhost:${listener.port}`);
-      await opened.promise;
-      await Bun.sleep(attempt * 10);
-      const response = await fetch(`http://localhost:${listener.port}`);
-      expect(response.status).toBe(200);
-    }
+        data(socket) {
+          socket.end("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        },
+      },
+    });
+    using other = Bun.serve({ port: 0, fetch: () => new Response() });
+    fetch.preconnect(`http://localhost:${listener.port}`);
+    await opened.promise;
+    // A request that is sent before the client has seen its end of the connection open dials for itself. The thread
+    // that carries this one has seen it by the time it has the answer.
+    await fetch(other.url);
+    const response = await fetch(`http://localhost:${listener.port}`);
+    expect(response.status).toBe(200);
     expect(connections).toBe(1);
   });
 

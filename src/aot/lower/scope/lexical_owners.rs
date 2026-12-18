@@ -79,7 +79,7 @@ pub(super) struct ScopeObjectSearch {
 /// expression and declares nothing, so that the activation has no variables of evals while the code runs.
 fn is_in_only_eval(hir: &hir::File<'_>, bound: &Bound<'_>, function: FnId, pos: u32) -> bool {
     let mut known = hir.known_evaluations.iter();
-    let evaluated = known.find(|it| !it.is_in_global_scope && (it.start..it.end).contains(&pos));
+    let evaluated = known.find(|it| !it.is_in_global_scope() && (it.start..it.end).contains(&pos));
     let Some(evaluation) = evaluated else {
         return false;
     };

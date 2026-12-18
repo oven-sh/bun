@@ -10,9 +10,9 @@ use bun_core::{Global, Output, strings};
 use bun_options_types::context::ContextData;
 use bun_paths::{Path, without_trailing_sep};
 
-pub(crate) use self::declarations::{add_declaration_files, is_declaration_file};
+pub(crate) use self::declarations::add_declaration_files;
 pub(crate) use self::package_files::add_package_files;
-pub(crate) use self::typed_files::{TypedOutputs, add_typed_files, is_typed_file};
+pub(crate) use self::typed_files::{TypedOutputs, add_typed_files};
 use super::configuration::{exit_without_entry_point, load_script_as_code};
 use crate::cli::script_or_command::nearest_package_json;
 
@@ -227,6 +227,11 @@ pub(crate) fn configure_library(ctx: &mut ContextData) {
         let outdir: &[u8] = if outdir.is_empty() { b"." } else { &outdir };
         ctx.bundler_options.outdir = outdir.into();
     }
+    ctx.args.entry_points = bun_bundler::entry_point_globs::expand(
+        &ctx.args.entry_points,
+        None,
+        bun_glob::walk::Globstar::StopsAtSymlinks,
+    );
     if ctx.args.entry_points.is_empty() {
         let found = find_default_entry_points(working_directory, &ctx.bundler_options.outdir);
         ctx.args.entry_points = found.unwrap_or_else(|error| error.exit());

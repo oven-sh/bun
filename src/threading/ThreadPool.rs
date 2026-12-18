@@ -371,10 +371,9 @@ impl ThreadPool {
     /// when it is next idle, and wakes them. Does not wait for any of them.
     pub fn push_idle_task_to_each_thread(&self, mut new_task: impl FnMut() -> Batch) {
         let mut next = self.threads.load(Ordering::Acquire);
-        while let Some(thread) = NonNull::new(next) {
-            // A registered worker stays in the list, and alive, until the pool shuts down:
-            // `Thread::pop` walks the same links.
-            let thread = bun_ptr::BackRef::from(thread);
+        // SAFETY: a registered worker stays in the list, and alive, until the pool shuts down:
+        // `Thread::pop` walks the same links.
+        while let Some(thread) = unsafe { next.as_ref() } {
             thread.push_idle_task(new_task());
             next = thread.next.get();
         }
@@ -478,25 +477,13 @@ impl Task {
         const _: () = assert!(core::mem::offset_of!(Task, node) == 0);
         node.cast::<Task>()
     }
-
-    /// Project `NonNull<Task>` → `NonNull<Node>` for the intrusive `node` field.
-    ///
-    /// `node` is the first field of `#[repr(C)] Task`, so the pointer cast is
-    /// address-preserving and needs no `unsafe` deref. Single safe accessor for
-    /// the recurring `addr_of_mut!((*task.as_ptr()).node)` pattern.
-    #[inline]
-    fn node_of(task: NonNull<Task>) -> NonNull<Node> {
-        const _: () = assert!(core::mem::offset_of!(Task, node) == 0);
-        task.cast::<Node>()
-    }
 }
 
 /// An unordered collection of Tasks which can be submitted for scheduling as a group.
 #[derive(Default)]
 pub struct Batch {
-    pub len: usize,
-    pub(crate) head: Option<NonNull<Task>>,
-    pub(crate) tail: Option<NonNull<Task>>,
+    len: usize,
+    list: Option<node::List>,
 }
 
 impl Batch {
@@ -504,36 +491,39 @@ impl Batch {
     /// SAFETY: `task` is in no queue, and is live and left alone until its callback is called, on any thread
     /// that the batch is given to.
     pub unsafe fn from(task: *mut Task) -> Batch {
-        let task = NonNull::new(task);
-        if let Some(task) = task {
+        // SAFETY: fn contract.
+        let node = unsafe {
             // A rescheduled task may still carry the link from its last batch.
-            // SAFETY: fn contract.
-            unsafe { (*Task::node_of(task).as_ptr()).next = ptr::null_mut() };
-        }
+            (*task).node.next = ptr::null_mut();
+            NonNull::new_unchecked(&raw mut (*task).node)
+        };
         Batch {
             len: 1,
-            head: task,
-            tail: task,
+            list: Some(node::List {
+                head: node,
+                tail: node,
+            }),
         }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
     }
 
     /// Another batch into this one, taking ownership of its tasks.
     pub fn push(&mut self, batch: Batch) {
-        if batch.len == 0 {
+        let Some(pushed) = batch.list else {
             return;
+        };
+        match &mut self.list {
+            None => self.list = Some(pushed),
+            Some(list) => {
+                // SAFETY: a task of this batch.
+                unsafe { (*list.tail.as_ptr()).next = pushed.head.as_ptr() };
+                list.tail = pushed.tail;
+            }
         }
-        if self.len == 0 {
-            *self = batch;
-        } else {
-            let tail_node = Task::node_of(self.tail.unwrap());
-            let new_next = batch
-                .head
-                .map_or(ptr::null_mut(), |h| Task::node_of(h).as_ptr());
-            // SAFETY: self.len != 0 implies tail is Some; intrusive list link assignment.
-            unsafe { (*tail_node.as_ptr()).next = new_next };
-            self.tail = batch.tail;
-            self.len += batch.len;
-        }
+        self.len += batch.len;
     }
 }
 
@@ -544,14 +534,15 @@ impl Batch {
             return core::mem::take(self);
         }
         let mut first = Batch::default();
-        for _ in 0..count {
-            let task = self.head.expect("`len` counts it").as_ptr();
+        while first.len < count
+            && let Some(list) = self.list.take()
+        {
+            let task = Task::from_node(list.head.as_ptr());
             // SAFETY: a task of this batch, which it leaves.
-            unsafe {
-                self.head = NonNull::new(Task::from_node((*task).node.next));
-                self.len -= 1;
-                first.push(Batch::from(task));
-            }
+            let (next, removed) = unsafe { ((*task).node.next, Batch::from(task)) };
+            self.list = NonNull::new(next).map(|head| node::List { head, ..list });
+            self.len -= 1;
+            first.push(removed);
         }
         first
     }
@@ -705,44 +696,19 @@ impl ThreadPool {
         // `tasks` drops here after all worker threads have finished touching it.
     }
 
-    fn schedule_impl(&self, Batch { len, head, tail }: Batch, try_current: bool) {
-        // Sanity check
-        if len == 0 {
+    fn schedule_impl(&self, batch: Batch, try_current: bool) {
+        let Some(mut list) = batch.list else {
             return;
-        }
-
-        // Extract out the `Node`s from the `Task`s
-        // batch.len != 0 implies head/tail are Some.
-        let mut list = node::List {
-            head: Task::node_of(head.unwrap()),
-            tail: Task::node_of(tail.unwrap()),
         };
 
-        let current: *mut Thread = 'blk: {
-            if !try_current {
-                break 'blk ptr::null_mut();
-            }
-            let Some(current) = NonNull::new(Thread::current()) else {
-                break 'blk ptr::null_mut();
-            };
+        if try_current
+            // SAFETY: the pointer is null or this worker's `Thread`, a local of `Thread::run` further up the stack.
+            && let Some(current) = unsafe { Thread::current().as_ref() }
             // Make sure thread is part of this thread pool, not a different one.
-            // `current` is the calling worker's own stack-local `Thread` (set in
-            // `ThreadRegistration::new`); BackRef invariant — pointee outlives
-            // this read — holds for the `thread_pool` field load.
-            if bun_ptr::BackRef::from(current).thread_pool.as_const_ptr()
-                == std::ptr::from_ref::<ThreadPool>(self)
-            {
-                current.as_ptr()
-            } else {
-                ptr::null_mut()
-            }
-        };
-        if !current.is_null() {
-            // SAFETY: current is the calling thread's own Thread; exclusive access.
-            unsafe {
-                if (*current).run_buffer.push(&mut list).is_err() {
-                    (*current).run_queue.push(&list);
-                }
+            && ptr::eq(current.thread_pool.as_const_ptr(), self)
+        {
+            if current.run_buffer.push(&mut list).is_err() {
+                current.run_queue.push(&list);
             }
         } else {
             self.run_queue.push(&list);
@@ -786,13 +752,10 @@ impl ThreadPool {
     }
 
     fn schedule_for_idle_threads(&self, batch: &Batch) {
-        let (Some(head), Some(tail)) = (batch.head, batch.tail) else {
+        let Some(list) = &batch.list else {
             return;
         };
-        self.run_queue.push(&node::List {
-            head: Task::node_of(head),
-            tail: Task::node_of(tail),
-        });
+        self.run_queue.push(list);
         let mut sync = self.sync.load(Ordering::Relaxed);
         let summoned = loop {
             let summoned = batch.len.min(sync.idle_and_unsignaled()) as u16;
@@ -818,7 +781,7 @@ impl ThreadPool {
 
     /// Starts a thread for each task, which runs that task first. `spawned` already counts these threads.
     fn spawn_for_each(&self, mut batch: Batch) {
-        struct FirstTask(NonNull<Task>);
+        struct FirstTask(NonNull<Node>);
         // SAFETY: as `Task`.
         unsafe impl Send for FirstTask {}
 
@@ -829,9 +792,12 @@ impl ThreadPool {
             are_all_spawned.store(1, Ordering::Release);
             Futex::wake(&are_all_spawned, u32::MAX);
         }
-        while batch.len > 0 {
+        loop {
             let first = batch.split_off_first(1);
-            let task = FirstTask(first.head.expect("one task"));
+            let Some(list) = &first.list else {
+                return;
+            };
+            let task = FirstTask(list.head);
             let pool = bun_ptr::BackRef::new(self);
             let gate = std::sync::Arc::clone(&are_all_spawned);
             let spawned = std::thread::Builder::new()
@@ -1089,20 +1055,29 @@ impl ThreadPool {
     }
 
     #[inline(never)]
-    fn wait(&self, _is_waking: bool) -> Result<Woken, WaitError> {
-        let mut is_idle = false;
-        let mut is_waking = _is_waking;
+    fn wait(&self, worker: &Thread, is_waking: bool) -> Result<Woken, WaitError> {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Waiter {
+            Waking,
+            Awake,
+            Idle,
+        }
+        let mut waiter = if is_waking {
+            Waiter::Waking
+        } else {
+            Waiter::Awake
+        };
         let mut sync = self.sync.load(Ordering::Relaxed);
 
         loop {
             if sync.state() == SyncState::Shutdown {
                 return Err(WaitError::Shutdown);
             }
-            if is_waking {
+            if waiter == Waiter::Waking {
                 debug_assert!(sync.state() == SyncState::Waking);
             }
 
-            if is_idle && sync.summoned() > 0 {
+            if waiter == Waiter::Idle && sync.summoned() > 0 {
                 let mut new_sync = sync;
                 new_sync.set_summoned(sync.summoned() - 1);
                 sync = match self.sync.cmpxchg_weak(
@@ -1118,7 +1093,7 @@ impl ThreadPool {
             } else if sync.notified() {
                 let mut new_sync = sync;
                 new_sync.set_notified(false);
-                if is_idle {
+                if waiter == Waiter::Idle {
                     new_sync.set_idle(new_sync.idle() - 1);
                 }
                 if sync.state() == SyncState::Signaled {
@@ -1135,14 +1110,15 @@ impl ThreadPool {
                 ) {
                     Some(cur) => cur,
                     None => {
-                        let is_waking = is_waking || (sync.state() == SyncState::Signaled);
+                        let is_waking =
+                            waiter == Waiter::Waking || sync.state() == SyncState::Signaled;
                         return Ok(Woken::Notified { is_waking });
                     }
                 };
-            } else if !is_idle {
+            } else if waiter != Waiter::Idle {
                 let mut new_sync = sync;
                 new_sync.set_idle(new_sync.idle() + 1);
-                if is_waking {
+                if waiter == Waiter::Waking {
                     new_sync.set_state(SyncState::Pending);
                 }
 
@@ -1154,8 +1130,7 @@ impl ThreadPool {
                 ) {
                     Some(cur) => cur,
                     None => {
-                        is_waking = false;
-                        is_idle = true;
+                        waiter = Waiter::Idle;
                         continue;
                     }
                 };
@@ -1164,16 +1139,12 @@ impl ThreadPool {
                     self.stats.sleeps.fetch_add(1, Ordering::Relaxed);
                 }
 
-                // `current` is the calling worker's own stack-local `Thread`;
-                // BackRef invariant (pointee outlives holder) holds for the
-                // `&self` `drain_idle_events` calls in `Event::wait`.
-                let current = NonNull::new(Thread::current()).map(bun_ptr::BackRef::from);
                 // A thread that was woken for a notification may have answered a summons instead, and the other way round.
                 let is_wanted = || {
                     let sync = self.sync.load(Ordering::Relaxed);
                     sync.summoned() > 0 || sync.notified()
                 };
-                self.idle_event.wait(current.as_deref(), &is_wanted);
+                self.idle_event.wait(Some(worker), &is_wanted);
                 sync = self.sync.load(Ordering::Relaxed);
             }
         }
@@ -1243,13 +1214,10 @@ impl ThreadPool {
         // After receiving the shutdown signal, shutdown the next thread in the pool.
         // We have to do that without touching the thread pool itself since its memory is invalidated by now.
         // So just follow our .next link.
-        let Some(next_thread) = NonNull::new(thread.next.get()) else {
-            return;
-        };
-        // `next_thread` is a registered worker still blocked in
-        // `join_event.wait()`; the BackRef invariant (pointee outlives holder)
-        // holds for the duration of this `notify()` call.
-        bun_ptr::BackRef::from(next_thread).join_event.notify();
+        // SAFETY: a registered worker does not return from its `join_event.wait()` before this `notify()`.
+        if let Some(next_thread) = unsafe { thread.next.get().as_ref() } {
+            next_thread.join_event.notify();
+        }
     }
 
     /// For a pool that had threads at `shutdown()`.
@@ -1264,13 +1232,11 @@ impl ThreadPool {
 
         // If there are threads, start off the chain sending it the shutdown signal.
         // The thread receives the shutdown signal and sends it to the next thread, and the next..
-        let Some(thread) = NonNull::new(self.threads.load(Ordering::Acquire)) else {
-            return;
-        };
-        // `thread` is a registered worker blocked in `join_event.wait()`;
-        // BackRef invariant (pointee outlives holder) holds for this
-        // `notify()` call.
-        bun_ptr::BackRef::from(thread).join_event.notify();
+        // SAFETY: a registered worker does not return from its `join_event.wait()` before this `notify()`.
+        // Acquire pairs with the Release CAS in `ThreadRegistration::new`.
+        if let Some(thread) = unsafe { self.threads.load(Ordering::Acquire).as_ref() } {
+            thread.join_event.notify();
+        }
     }
 }
 
@@ -1390,16 +1356,14 @@ impl Thread {
         CURRENT.with(|c| c.get())
     }
 
-    pub fn push_idle_task(&self, Batch { head, tail, .. }: Batch) {
-        let list = node::List {
-            head: Task::node_of(head.expect("not empty")),
-            tail: Task::node_of(tail.expect("not empty")),
-        };
-        self.idle_queue.push(&list);
+    pub fn push_idle_task(&self, batch: Batch) {
+        if let Some(list) = batch.list {
+            self.idle_queue.push(&list);
+        }
     }
 
     /// Thread entry point which runs a worker for the ThreadPool
-    fn run(thread_pool: bun_ptr::BackRef<ThreadPool>, mut first_task: Option<NonNull<Task>>) {
+    fn run(thread_pool: bun_ptr::BackRef<ThreadPool>, mut first_task: Option<NonNull<Node>>) {
         {
             let mut counter_buf = [0u8; 100];
             let int = COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -1452,10 +1416,10 @@ impl Thread {
         let mut is_waking = false;
         loop {
             let wait_start = if stats { now_ns() } else { 0 };
-            let mut own = first_task.take().map(Task::node_of);
+            let mut own = first_task.take();
             let woken = match own {
                 Some(_) => Ok(Woken::Notified { is_waking: false }),
-                None => pool.wait(is_waking),
+                None => pool.wait(&self_, is_waking),
             };
             is_waking = match woken {
                 Ok(Woken::Notified { is_waking }) => is_waking,

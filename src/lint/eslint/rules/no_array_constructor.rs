@@ -122,7 +122,7 @@ impl Rule for NoArrayConstructor {
         let Some(call) = as_array_call(e) else {
             return;
         };
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             if is_reported_by_oxlint(call) {
                 cx.report(e, PREFER_LITERAL).fix(|fixer| replace_as_oxlint(fixer, e, call));
             }

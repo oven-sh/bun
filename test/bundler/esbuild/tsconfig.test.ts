@@ -1,4 +1,7 @@
-import { describe, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
+import { bunEnv, bunExe, tempDir } from "harness";
+import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { itBundled } from "../expectBundled";
 
 // Tests ported from:
@@ -6,9 +9,64 @@ import { itBundled } from "../expectBundled";
 
 // For debug, all files are written to $TEMP/bun-bundle-tests/tsconfig
 
+/** An object is written as JSON. The first file is the entry point. */
+type Files = Record<string, string | { linkTo: string } | object>;
+
+const options = (compilerOptions: object) => ({ compilerOptions });
+
+function createProject(files: Files) {
+  const dir = tempDir("tsconfig", {});
+  const links: [target: string, path: string][] = [];
+  for (const [name, file] of Object.entries(files)) {
+    const path = join(String(dir), name);
+    mkdirSync(dirname(path), { recursive: true });
+    if (typeof file === "string") writeFileSync(path, file);
+    else if ("linkTo" in file) links.push([join(dirname(path), file.linkTo), path]);
+    else writeFileSync(path, JSON.stringify(file).replaceAll("{{root}}", String(dir).replaceAll("\\", "/")));
+  }
+  for (const [target, path] of links) symlinkSync(target, path, "junction");
+  return dir;
+}
+
+async function bun(cwd: string, ...args: string[]) {
+  await using proc = Bun.spawn({ cmd: [bunExe(), ...args], cwd: String(cwd), env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return { stdout, stderr, exitCode };
+}
+
+/** Both the program and its bundle print `lines`. Returns the warnings of the build. */
+async function expectOutput(files: Files, lines: string[], flags: string[] = []) {
+  using dir = createProject(files);
+  const entry = "./" + Object.keys(files)[0];
+  const expected = { stdout: lines.join("\n") + "\n", stderr: "", exitCode: 0 };
+  expect(await bun(dir, "--no-install", ...flags, entry)).toEqual(expected);
+  const build = await bun(dir, "build", ...flags, entry, "--outfile=out.mjs");
+  expect(build).toMatchObject({ stderr: expect.not.stringContaining("error:"), exitCode: 0 });
+  expect(await bun(dir, "--no-install", "./out.mjs")).toEqual(expected);
+  return [...build.stderr.matchAll(/^warn: (.*)/gm)].map(match => match[1]).sort();
+}
+
+/** Prints the kind of decorators, of class fields and of JSX that it was compiled with. */
+const printsSettings = /* tsx */ `
+  let decorators, hasMetadata = false;
+  Reflect.metadata = () => () => void (hasMetadata = true);
+  const decorator = (_, key) => void (decorators = typeof key === "string" ? "experimental" : "standard");
+  class Decorated { @decorator method() {} }
+  class Fields { field; }
+  const base = tag => "base(" + tag + ")", baseFragment = "baseFragment", derivedFragment = "derivedFragment";
+  console.log(hasMetadata ? "metadata" : decorators, "field" in new Fields() ? "define" : "assign", <></>);
+`;
+const jsxPackages = Object.fromEntries(
+  ["react", "preact"].flatMap(name =>
+    ["index", "jsx-runtime", "jsx-dev-runtime"].map(file => [
+      `node_modules/${name}/${file}.js`,
+      `export const Fragment = 0, jsx = () => "${name}", jsxDEV = jsx, createElement = jsx;`,
+    ]),
+  ),
+);
+
 describe("bundler", () => {
-  itBundled("tsconfig/Paths", ({ root }) => ({
-    todo: true,
+  itBundled("tsconfig/Paths", {
     files: {
       "/entry.ts": /* ts */ `
         import baseurl_dot from './baseurl_dot'
@@ -52,8 +110,8 @@ describe("bundler", () => {
               "test5/*": ["./test5-first/*", "./test5-second/*"],
               "/virtual-in/test": ["./actual/test"],
               "/virtual-in-star/*": ["./actual/*"],
-              "/virtual-out/test": ["${root}/baseurl_dot/actual/test"],
-              "/virtual-out-star/*": ["${root}/baseurl_dot/actual/*"],
+              "/virtual-out/test": ["{{root}}/baseurl_dot/actual/test"],
+              "/virtual-out-star/*": ["{{root}}/baseurl_dot/actual/*"],
             }
           }
         }
@@ -106,8 +164,8 @@ describe("bundler", () => {
               "test5/*": ["./test5-first/*", "./test5-second/*"],
               "/virtual-in/test": ["./actual/test"],
               "/virtual-in-star/*": ["./actual/*"],
-              "/virtual-out/test": ["${root}/baseurl_nested/nested/actual/test"],
-              "/virtual-out-star/*": ["${root}/baseurl_nested/nested/actual/*"],
+              "/virtual-out/test": ["{{root}}/baseurl_nested/nested/actual/test"],
+              "/virtual-out-star/*": ["{{root}}/baseurl_nested/nested/actual/*"],
             }
           }
         }
@@ -128,9 +186,8 @@ describe("bundler", () => {
       stdout:
         '{"baseurl_dot":{"test0":"test0-success","test1":"test1-success","test2":"test2-success","test3":"test3-success","test4":"test4-success","test5":"test5-success","absoluteIn":"absolute-success","absoluteInStar":"absolute-success","absoluteOut":"absolute-success","absoluteOutStar":"absolute-success"},"baseurl_nested":{"test0":"test0-success","test1":"test1-success","test2":"test2-success","test3":"test3-success","test4":"test4-success","test5":"test5-success","absoluteIn":"absolute-success","absoluteInStar":"absolute-success","absoluteOut":"absolute-success","absoluteOutStar":"absolute-success"}}',
     },
-  }));
+  });
   itBundled("tsconfig/PathsNoBaseURL", {
-    todo: true,
     files: {
       "/entry.ts": /* ts */ `
         import simple from './simple'
@@ -230,7 +287,6 @@ describe("bundler", () => {
         '{"simple":{"test0":"test0-success","test1":"test1-success","test2":"test2-success","test3":"test3-success","test4":"test4-success","test5":"test5-success","absolute":"absolute-success"},"extended":{"test0":"test0-success","test1":"test1-success","test2":"test2-success","test3":"test3-success","test4":"test4-success","test5":"test5-success","absolute":"absolute-success"}}',
     },
   });
-  // TODO: warnings shouldnt stop build?
   itBundled("tsconfig/BadPathsNoBaseURL", {
     // GENERATED
     todo: true,
@@ -628,6 +684,7 @@ describe("bundler", () => {
     },
   });
   itBundled("tsconfig/ReactJSXDevNotReact", {
+    development: true,
     files: {
       "/Users/user/project/entry.tsx": `console.log(<><div/><div/></>)`,
       "/Users/user/project/node_modules/notreact/jsx-dev-runtime.ts": `
@@ -654,6 +711,7 @@ describe("bundler", () => {
     },
   });
   itBundled("tsconfig/ReactJSXDev", {
+    development: true,
     files: {
       "/Users/user/project/entry.tsx": `console.log(<><div/><div/></>)`,
       "/Users/user/project/node_modules/react/jsx-dev-runtime.ts": `
@@ -698,6 +756,7 @@ describe("bundler", () => {
       `,
     },
     external: ["react"],
+    development: true,
     env: {
       NODE_ENV: "development",
     },
@@ -805,6 +864,7 @@ describe("bundler", () => {
     },
     external: ["react"],
     outfile: "/Users/user/project/out.js",
+    development: true,
     env: {
       NODE_ENV: "development",
     },
@@ -950,9 +1010,7 @@ describe("bundler", () => {
       stdout: "ok",
     },
   });
-  return;
   itBundled("tsconfig/NestedJSX", {
-    // GENERATED
     files: {
       "/Users/user/project/entry.ts": /* ts */ `
         import factory from './factory'
@@ -964,6 +1022,7 @@ describe("bundler", () => {
       "/Users/user/project/factory/tsconfig.json": /* json */ `
         {
           "compilerOptions": {
+            "jsx": "react",
             "jsxFactory": "h"
           }
         }
@@ -972,6 +1031,7 @@ describe("bundler", () => {
       "/Users/user/project/fragment/tsconfig.json": /* json */ `
         {
           "compilerOptions": {
+            "jsx": "react",
             "jsxFragmentFactory": "a.b"
           }
         }
@@ -980,15 +1040,19 @@ describe("bundler", () => {
       "/Users/user/project/both/tsconfig.json": /* json */ `
         {
           "compilerOptions": {
+            "jsx": "react",
             "jsxFactory": "R.c",
             "jsxFragmentFactory": "R.F"
           }
         }
       `,
     },
+    onAfterBundle(api) {
+      for (const call of ["h(React.Fragment,", "React.createElement(a.b,", "R.c(R.F,"])
+        api.expectFile("/out.js").toContain(call);
+    },
   });
   itBundled("tsconfig/ReactJSXWithDevInMainConfig", {
-    // GENERATED
     files: {
       "/Users/user/project/entry.tsx": `console.log(<><div/><div/></>)`,
       "/Users/user/project/tsconfig.json": /* json */ `
@@ -1000,12 +1064,16 @@ describe("bundler", () => {
       `,
     },
     outfile: "/Users/user/project/out.js",
+    development: true,
     jsx: {
       development: true,
     },
+    external: ["react"],
+    onAfterBundle(api) {
+      api.expectFile("/Users/user/project/out.js").toContain(`from "react/jsx-dev-runtime"`);
+    },
   });
   itBundled("tsconfig/JsonBaseUrl", {
-    // GENERATED
     files: {
       "/Users/user/project/src/app/entry.js": /* js */ `
         import fn from 'lib/util'
@@ -1024,9 +1092,9 @@ describe("bundler", () => {
         }
       `,
     },
+    run: { stdout: "123" },
   });
   itBundled("tsconfig/JsconfigJsonBaseUrl", {
-    // GENERATED
     files: {
       "/Users/user/project/src/app/entry.js": /* js */ `
         import fn from 'lib/util'
@@ -1045,9 +1113,9 @@ describe("bundler", () => {
         }
       `,
     },
+    run: { stdout: "123" },
   });
   itBundled("tsconfig/JsonAbsoluteBaseUrl", {
-    // GENERATED
     files: {
       "/Users/user/project/src/app/entry.js": /* js */ `
         import fn from 'lib/util'
@@ -1056,7 +1124,7 @@ describe("bundler", () => {
       "/Users/user/project/src/tsconfig.json": /* json */ `
         {
           "compilerOptions": {
-            "baseUrl": "/Users/user/project/src"
+            "baseUrl": "{{root}}/Users/user/project/src"
           }
         }
       `,
@@ -1066,9 +1134,9 @@ describe("bundler", () => {
         }
       `,
     },
+    run: { stdout: "123" },
   });
   itBundled("tsconfig/JsonCommentAllowed", {
-    // GENERATED
     files: {
       "/Users/user/project/src/app/entry.js": /* js */ `
         import fn from 'lib/util'
@@ -1088,9 +1156,9 @@ describe("bundler", () => {
         }
       `,
     },
+    run: { stdout: "123" },
   });
   itBundled("tsconfig/JsonTrailingCommaAllowed", {
-    // GENERATED
     files: {
       "/Users/user/project/src/app/entry.js": /* js */ `
         import fn from 'lib/util'
@@ -1109,7 +1177,508 @@ describe("bundler", () => {
         }
       `,
     },
+    run: { stdout: "123" },
   });
+
+  describe.concurrent("tsconfig/Extends", () => {
+    test.each([
+      [["./base.json"], { baseUrl: "." }],
+      ["./base", { baseUrl: "." }],
+      ["./base", { paths: { "*": ["./*"] } }],
+      ["shared", { paths: { "*": ["../*", "${configDir}/*"] } }],
+    ])("the catch-all of %j with %j does not hide an installed package", async (name, base) => {
+      const files = {
+        "entry.ts": `import pkg from "pkg"; console.log(pkg);`,
+        "tsconfig.json": { extends: name },
+        "base.json": options(base),
+        "node_modules/shared/tsconfig.json": options(base),
+        "pkg.json": `"settings"`,
+        "node_modules/pkg/package.json": { exports: "./exported.js" },
+        "node_modules/pkg/exported.js": `export default "exported";`,
+        "node_modules/pkg/index.js": `export default "hidden";`,
+      };
+      await expectOutput(files, ["exported"]);
+      using dir = createProject(files);
+      expect((await bun(dir, "build", "./entry.ts", "--packages=external")).stdout).toContain(`from "pkg"`);
+    });
+
+    test.each([
+      "// empty",
+      `{ "a": 1 "b": 2 }`,
+      `{ "compilerOptions": { "strict": true, "strict": true } }`,
+      `{ "compilerOptions": { "moduleSuffixes": [".ios", ""], "paths": { "a": ["lib/a"] } } }`,
+    ])("a shared base that is %p does not fail the build or warn", async base => {
+      const files = {
+        "entry.ts": `console.log("ran");`,
+        "tsconfig.json": { extends: ["./missing", "installed", "linked", "./base.json"] },
+        "node_modules/installed/tsconfig.json": base,
+        "node_modules/linked": { linkTo: "../packages/linked" },
+        "packages/linked/tsconfig.json": base,
+        "base.json": base,
+      };
+      expect(await expectOutput(files, ["ran"])).toEqual([]);
+    });
+
+    // prettier-ignore
+    test.each([
+      ["its own catch-all", { baseUrl: "." }, { paths: { "*": ["./*"] } }, "next", { "node_modules/next/index.js": `export default "good";`, "node_modules/shared/next.json": `"bad"` }],
+      ["its own baseUrl", { paths: { "*": ["../*"] } }, { baseUrl: "src" }, "name", { "src/name.js": `export default "good";`, "name.js": `export default "bad";` }],
+      ["its own paths", { baseUrl: "." }, { paths: { "@/*": ["./*"] } }, "@/data.json", { "data.json": `"good"`, "node_modules/shared/data.json": `"bad"` }],
+      ["the JSX of a dependency", { jsx: "react", jsxFactory: "h" }, {}, "dep", { "node_modules/dep/index.jsx": `export default <a /> === "react" && "good";` }],
+    ])("a project with a shared base keeps %s", async (_, base, derived, path, others) => {
+      const files = {
+        "entry.ts": `import value from "${path}"; console.log(value);`,
+        "tsconfig.json": { extends: "shared", ...options(derived) },
+        "node_modules/shared/tsconfig.json": options(base),
+      };
+      await expectOutput({ ...files, ...others, ...jsxPackages }, ["good"]);
+    });
+
+    const classic = { jsx: "react", jsxFactory: "base", jsxFragmentFactory: "baseFragment" };
+    const metadata = { experimentalDecorators: true, emitDecoratorMetadata: true };
+    // prettier-ignore
+    test.each([
+      [{}, { experimentalDecorators: true }, "experimental define react"],
+      [{ experimentalDecorators: true }, { experimentalDecorators: false }, "standard define react"],
+      [{ ...metadata, useDefineForClassFields: false }, {}, "metadata assign react"],
+      [{ useDefineForClassFields: false, jsxImportSource: "preact" }, { useDefineForClassFields: true }, "standard define preact"],
+      [classic, { jsxFragmentFactory: "derivedFragment" }, "standard define base(derivedFragment)"],
+      [classic, { jsx: "preserve" }, "standard define base(baseFragment)"],
+    ])("%j then %j", async (base, derived, expected) => {
+      const configs = { "base.json": options(base), "tsconfig.json": { extends: "./base.json", ...options(derived) } };
+      await expectOutput({ "entry.tsx": printsSettings, ...jsxPackages, ...configs }, [expected]);
+    });
+
+    test("a bundled linked package has the settings of the project that links to it, not of a root that inherits", async () => {
+      const files = {
+        "app/entry.ts": `import "linked";`,
+        "app/tsconfig.json": options({ experimentalDecorators: true }),
+        "app/node_modules/linked": { linkTo: "../../packages/linked" },
+        "packages/linked/index.tsx": printsSettings,
+        "tsconfig.json": { extends: "./base.json" },
+        "base.json": options({ strict: true }),
+      };
+      using dir = createProject({ ...files, ...jsxPackages });
+      const build = await bun(dir, "build", "./app/entry.ts", "--outfile=out.mjs");
+      expect(build).toMatchObject({ stderr: "", exitCode: 0 });
+      expect(await bun(dir, "./out.mjs")).toEqual({ stdout: "experimental define react\n", stderr: "", exitCode: 0 });
+    });
+
+    test.each([
+      ["preserve", "/** @jsx h */", {}],
+      ["react-native", "", { jsxFactory: "h" }],
+    ])("%p leaves the classic runtime of a base alone", async (jsx, pragma, derived) => {
+      const files = {
+        "entry.tsx": `${pragma}\nconst h = tag => "h " + tag; console.log(<a />);`,
+        "base.json": options({ jsx: "react" }),
+        "middle.json": { extends: "./base.json", ...options({ jsx }) },
+        "tsconfig.json": { extends: "./middle.json", ...options(derived) },
+      };
+      await expectOutput({ ...files, ...jsxPackages }, ["h a"]);
+    });
+
+    test.each([
+      [{ extends: "shared/base.json", ...options({ jsx: "preserve" }) }],
+      [{ extends: "shared/library.json", ...options({ jsx: "preserve" }) }],
+      [{ extends: "./middle.json", ...options({ jsx: "preserve" }) }],
+      [{ extends: "shared/app.json" }],
+      [{ extends: ["shared/base.json", "./preserve.json"] }],
+      [{ extends: "./packages/shared/base", ...options({ jsx: "preserve" }) }],
+      [{ extends: "./packages/shared/library", ...options({ jsx: "preserve" }) }],
+      [{ extends: ["./packages/shared/base.json"], ...options({ jsx: "preserve" }) }],
+      [{ extends: "./node_modules/shared/library.json", ...options({ jsx: "preserve" }) }],
+    ])(`"preserve" drops the classic runtime of %j`, async config => {
+      const files = {
+        "entry.tsx": `console.log(<a />);`,
+        "tsconfig.json": config,
+        "middle.json": { extends: "shared/base.json" },
+        "preserve.json": options({ jsx: "preserve" }),
+        "node_modules/shared": { linkTo: "../packages/shared" },
+        "packages/shared/base.json": options({ jsx: "react", jsxFactory: "h" }),
+        "packages/shared/library.json": { extends: "./base.json" },
+        "packages/shared/app.json": { extends: "./base.json", ...options({ jsx: "preserve" }) },
+      };
+      await expectOutput({ ...files, ...jsxPackages }, ["react"]);
+    });
+
+    test.each([
+      ["shared", {}, "standard"],
+      ["./base", {}, "standard"],
+      [["./decorators.json", "./metadata.json"], {}, "standard"],
+      [["./metadata.json", "./decorators.json"], {}, "standard"],
+      ["./metadata", { experimentalDecorators: true }, "experimental"],
+      ["./middle.json", { experimentalDecorators: true }, "experimental"],
+      ["./array.json", { experimentalDecorators: true }, "experimental"],
+      ["./middle.json", metadata, "metadata"],
+      ["shared", { experimentalDecorators: false }, "standard"],
+      ["shared", { emitDecoratorMetadata: true }, "metadata"],
+    ])("emitDecoratorMetadata in the shared base %j, then %j", async (name, derived, expected) => {
+      const files = {
+        "entry.tsx": printsSettings,
+        "tsconfig.json": { extends: name, ...options(derived) },
+        "base.json": options(metadata),
+        "decorators.json": options({ experimentalDecorators: true }),
+        "metadata.json": options({ emitDecoratorMetadata: true }),
+        "middle.json": { extends: "shared" },
+        "array.json": { extends: ["./base.json"] },
+        "node_modules/shared/tsconfig.json": options(metadata),
+      };
+      await expectOutput({ ...files, ...jsxPackages }, [`${expected} define react`]);
+    });
+
+    // prettier-ignore
+    test.each([
+      ["a class that imports it back", "./other", { "other.ts": `import { User } from "./user"; export class Type { @(() => {}) user: User }` }],
+      ["a type beside its subclass", "./other", { "other.ts": `import { User } from "./user"; export interface Type {} new (class extends User {})();` }],
+      ["a type from a barrel", "./barrel", { "barrel.ts": `export { Type } from "./other";`, "other.ts": `export interface Type {}` }],
+      ["a type from a declaration file", "./other", { "other.d.ts": `export interface Type {}` }],
+      ["a type from @types", "lambda", { "node_modules/@types/lambda/index.d.ts": `export interface Type {}` }],
+    ])("under a shared base with emitDecoratorMetadata, a class can name %s", async (_, path, others) => {
+      const files = {
+        "entry.ts": `import { User } from "./user"; console.log(typeof User);`,
+        "user.ts": `import { Type } from "${path}"; export class User { @(() => {}) field: Type }`,
+        "tsconfig.json": { extends: "shared", ...options({ experimentalDecorators: true }) },
+        "node_modules/shared/tsconfig.json": options(metadata),
+      };
+      expect(await expectOutput({ ...files, ...others }, ["function"])).toEqual([]);
+    });
+
+    const withSharedJSX = (base: object, derived = {}, pragma = "") => ({
+      "entry.tsx": `${pragma}\nconst h = () => "h", base = () => "base"; console.log(<a />);`,
+      "tsconfig.json": { extends: "shared", ...options(derived) },
+      "node_modules/shared/tsconfig.json": options(base),
+      ...jsxPackages,
+    });
+
+    test.each([
+      [{ jsx: "react" }, {}, "", "react"],
+      [{ jsx: "react", jsxFactory: "React.createElement" }, {}, "", "react"],
+      [classic, { jsxImportSource: "preact" }, "", "preact"],
+      [classic, {}, "/** @jsxImportSource preact */", "preact"],
+    ])("the classic runtime of the shared base %j, then %j %s", async (base, derived, pragma, expected) => {
+      await expectOutput({ ...withSharedJSX(base, derived, pragma), "bunfig.toml": "" }, [expected]);
+    });
+
+    // prettier-ignore
+    describe.each([
+      [{ jsxImportSource: "preact" }, { importSource: "react" }, ["--jsx-import-source=react"], `jsxImportSource = "react"`, "react"],
+      [classic, { importSource: "preact" }, ["--jsx-import-source=preact"], `jsxImportSource = "preact"`, "preact"],
+      [classic, { runtime: "automatic" }, ["--jsx-runtime=automatic"], `jsx = "react-jsx"`, "react"],
+      [{ jsx: "react-jsx" }, { runtime: "classic", factory: "h" }, ["--jsx-runtime=classic", "--jsx-factory=h"], `jsx = "react"\njsxFactory = "h"`, "h"],
+    ] as const)("the shared base %j loses to %j", (base, jsx, flags, bunfig, expected) => {
+      test("as flags", () => expectOutput(withSharedJSX(base), [expected], [...flags]));
+      test("in bunfig.toml", () => expectOutput({ ...withSharedJSX(base), "bunfig.toml": bunfig }, [expected]));
+      test("in Bun.build", async () => {
+        using dir = createProject(withSharedJSX(base));
+        await Bun.build({ entrypoints: [`${dir}/entry.tsx`], outdir: `${dir}/out`, jsx });
+        expect(await bun(dir, "./out/entry.js")).toEqual({ stdout: expected + "\n", stderr: "", exitCode: 0 });
+      });
+    });
+  });
+
+  describe.concurrent("tsconfig/Override", () => {
+    test("is read in place of the nearest one, and goes before node_modules", async () => {
+      const files = {
+        "src/app/entry.ts": `import "foo";`,
+        "src/node_modules/foo/index.js": `console.log("default");`,
+        "src/foo-bad.ts": `console.log("bad");`,
+        "src/tsconfig.json": options({ paths: { foo: ["./foo-bad.ts"] } }),
+        "other/foo-good.ts": `console.log("good");`,
+        "other/tsconfig.json": options({ paths: { foo: ["./foo-good.ts"] } }),
+        "other/config-for-ts.json": { extends: "./tsconfig.json" },
+      };
+      expect(await expectOutput(files, ["good"], ["--tsconfig-override=other/config-for-ts.json"])).toEqual([]);
+    });
+
+    const override = options({
+      experimentalDecorators: true,
+      useDefineForClassFields: false,
+      jsx: "react",
+      jsxFactory: "base",
+      jsxFragmentFactory: "baseFragment",
+    });
+    const overridden = "experimental assign base(baseFragment)\n";
+
+    test("applies to modules from plugins and from memory", async () => {
+      using dir = createProject({ "override.json": override });
+      await Bun.build({
+        entrypoints: ["/entry.tsx"],
+        files: {
+          "/entry.tsx": `import "./imported.tsx"; import "virtual"; ${printsSettings}`,
+          "/imported.tsx": printsSettings,
+        },
+        plugins: [
+          {
+            name: "virtual",
+            setup(build) {
+              build.onResolve({ filter: /^virtual$/ }, () => ({ path: "a", namespace: "virtual" }));
+              build.onLoad({ filter: /a/, namespace: "virtual" }, () => ({ contents: printsSettings, loader: "tsx" }));
+            },
+          },
+        ],
+        tsconfig: join(String(dir), "override.json"),
+        outdir: String(dir),
+        naming: "out.mjs",
+      });
+      expect(await bun(dir, "./out.mjs")).toEqual({ stdout: overridden.repeat(3), stderr: "", exitCode: 0 });
+    });
+
+    const raw = JSON.stringify({ extends: "./override.json", ...options({ paths: { a: ["./src/a.tsx"] } }) });
+    const buildWith = (value: string) =>
+      `await Bun.build({ entrypoints: ["./src/entry.ts"], outdir: "out", tsconfigRaw: ${value} })`;
+    test.each([
+      ["--tsconfig-raw", ["build", "./src/entry.ts", "--outdir=out", `--tsconfig-raw=${raw}`]],
+      ["tsconfigRaw as an object", ["-e", buildWith(raw)]],
+      ["tsconfigRaw as a string", ["-e", buildWith(JSON.stringify("// comment\n" + raw))]],
+    ])("%s", async (_, args) => {
+      using dir = createProject({
+        "src/entry.ts": `import "a";`,
+        "src/a.tsx": printsSettings,
+        "src/tsconfig.json": "not read",
+        "override.json": override,
+      });
+      expect(await bun(dir, ...args)).toMatchObject({ stderr: "", exitCode: 0 });
+      expect(await bun(dir, "./out/entry.js")).toEqual({ stdout: overridden, stderr: "", exitCode: 0 });
+    });
+
+    test.each([
+      [
+        "Cannot use both --tsconfig-raw and --tsconfig-override",
+        ["build", "./src/entry.ts", "--tsconfig-raw={}", "--tsconfig-override=."],
+      ],
+      ["Cannot use both tsconfigRaw and tsconfig", ["-e", buildWith(`{}, tsconfig: "."`)]],
+      ["tsconfigRaw must be a string or an object", ["-e", buildWith("[]")]],
+      ["<tsconfig.json>:1:2", ["build", "./src/entry.ts", "--tsconfig-raw={!}"]],
+      ["<tsconfig.json>:1:3", ["-e", buildWith(`"{ !}"`)]],
+    ])("fails with %s", async (message, args) => {
+      using dir = createProject({ "src/entry.ts": "" });
+      expect(await bun(dir, ...args)).toMatchObject({ stderr: expect.stringContaining(message), exitCode: 1 });
+    });
+
+    test("is an error if it is missing", async () => {
+      using dir = createProject({ "entry.ts": "" });
+      const { stderr, exitCode } = await bun(dir, "build", "entry.ts", "--tsconfig-override=missing.json");
+      expect(stderr).toMatch(/^error: Cannot find tsconfig file ".*missing\.json"/);
+      expect(exitCode).toBe(1);
+    });
+  });
+
+  itBundled("tsconfig/PathsWithExternalPackagesSameInteropAsRelative", {
+    files: {
+      "/entry.ts": `import "@/a"; import "./src/b"`,
+      "/src/a.ts": `import cjs from "cjs"; console.log(typeof cjs)`,
+      "/src/b.ts": `import cjs from "cjs"; console.log(typeof cjs)`,
+      "/package.json": `{ "type": "module" }`,
+      "/tsconfig.json": `{ "compilerOptions": { "paths": { "@/*": ["./src/*"] } } }`,
+      "/node_modules/cjs/package.json": `{ "main": "./index.cjs" }`,
+      "/node_modules/cjs/index.cjs": `exports.__esModule = true; exports.default = () => {}`,
+    },
+    packages: "external",
+    target: "node",
+    format: "cjs",
+    outfile: "/out.cjs",
+    run: { stdout: "object\nobject" },
+  });
+
+  describe.concurrent("tsconfig/InsideNodeModules", () => {
+    const importer = `console.log(require("dep"), require("local"));`;
+    const installed = {
+      "node_modules/dep/package.json": { exports: "./exported.js" },
+      "node_modules/dep/exported.js": `module.exports = "installed";`,
+      "node_modules/dep/index.js": `module.exports = "index";`,
+    };
+
+    test.each([
+      [{ baseUrl: "src" }, "mapped", "installed"],
+      [{ paths: { "*": ["./src/*"] } }, "mapped", "installed"],
+      [{ baseUrl: "src", paths: { dep: ["dep"] } }, "mapped", "mapped"],
+      [{ baseUrl: "src", paths: { "d*": ["d*"] } }, "mapped", "mapped"],
+      [{ paths: { "*": ["./node_modules/*", "./src/*"] } }, "index", "index"],
+    ])("the program's %j", async (compilerOptions, inProgram, inPackage) => {
+      const files = {
+        "entry.js": `${importer} require("pkg");`,
+        "tsconfig.json": { compilerOptions },
+        "src/dep.js": `module.exports = "mapped";`,
+        "src/local.js": `module.exports = "local";`,
+        "node_modules/pkg/index.js": importer,
+        ...installed,
+      };
+      await expectOutput(files, [`${inProgram} local`, `${inPackage} local`]);
+    });
+
+    test.each([
+      [{ baseUrl: "src" }, "installed"],
+      [{ paths: { "*": ["./src/*"] } }, "installed"],
+      [{ paths: { dep: ["./src/dep"], local: ["./src/local"] } }, "mapped"],
+    ])("a package's %j", async (compilerOptions, inJavaScript) => {
+      const files = {
+        "entry.js": `require("pkg/dist"); require("pkg/src");`,
+        "node_modules/pkg/tsconfig.json": { compilerOptions },
+        "node_modules/pkg/dist/index.js": importer,
+        "node_modules/pkg/dist/index.d.ts": "",
+        "node_modules/pkg/src/index.ts": importer,
+        "node_modules/pkg/src/dep.ts": `export = "mapped";`,
+        "node_modules/pkg/src/local.ts": `export = "local";`,
+        ...installed,
+      };
+      await expectOutput(files, [`${inJavaScript} local`, "mapped local"]);
+    });
+
+    test("a package's paths for itself and for a sibling", async () => {
+      const files = {
+        "entry.js": `require("pkg/dist/sub");`,
+        "node_modules/pkg/package.json": { name: "pkg", main: "dist/index.js" },
+        "node_modules/pkg/tsconfig.json": { compilerOptions: { paths: { pkg: ["./src"], dep: ["../dep/src"] } } },
+        "node_modules/pkg/dist/sub.js": `console.log(require("pkg"), require("dep"));`,
+        "node_modules/pkg/dist/index.js": `module.exports = "dist";`,
+        "node_modules/pkg/src/index.ts": `export = "mapped";`,
+        "node_modules/dep/src/index.ts": `export = "mapped";`,
+        ...installed,
+      };
+      await expectOutput(files, ["dist installed"]);
+    });
+
+    test.each([
+      ["tsconfig.json", "index.jsx"],
+      ["jsconfig.json", "index.js"],
+    ])("a package's %s is for its %s", async (config, source) => {
+      const files = {
+        "entry.js": `require("pkg/src/${source}");`,
+        [`node_modules/pkg/${config}`]: options({ baseUrl: "src" }),
+        [`node_modules/pkg/src/${source}`]: importer,
+        "node_modules/pkg/src/dep.js": `module.exports = "mapped";`,
+        "node_modules/pkg/src/local.js": `module.exports = "local";`,
+        ...installed,
+      };
+      await expectOutput(files, ["mapped local"]);
+    });
+
+    test("an override is the program's, wherever it is", async () => {
+      const files = {
+        "entry.js": `require("pkg");`,
+        "mapped.js": `module.exports = "mapped";`,
+        "node_modules/.cache/tsconfig.json": options({ paths: { dep: ["../../mapped.js"] } }),
+        "node_modules/pkg/index.js": `console.log(require("dep"));`,
+        ...installed,
+      };
+      await expectOutput(files, ["mapped"], ["--tsconfig-override=node_modules/.cache/tsconfig.json"]);
+    });
+
+    test("what is wrong with a package's tsconfig.json is not reported", async () => {
+      const files = {
+        "entry.ts": `import "./foo"; import "bar"; import "baz";`,
+        "foo/tsconfig.json": { extends: "extends for foo" },
+        "foo/index.js": `console.log("foo");`,
+        "node_modules/bar/tsconfig.json": { extends: "extends for bar", ...options({ paths: { a: ["lib/a"] } }) },
+        "node_modules/bar/index.js": `console.log("bar");`,
+        "node_modules/baz/tsconfig.json": `{ <%= template %> }`,
+        "node_modules/baz/index.js": `console.log("baz");`,
+      };
+      expect(await expectOutput(files, ["foo", "bar", "baz"])).toEqual([]);
+    });
+  });
+
+  const unusedImports = /* ts */ `
+    import {b1} from "b"
+    import {c1, type c2} from "c"
+    import {type e1, type e2} from "e"
+    import f1, {} from "f"
+    import g1, {g2} from "g"
+    import h1, {type h2} from "h"
+    import * as i1 from "i"
+    import "j"
+    import type {k1} from "k"
+    export {type l1} from "l"
+    export type {m1} from "m"
+    declare module "n" { import {type o1} from "o" }
+  `;
+  for (const [name, compilerOptions] of [
+    ["RemoveUnusedImports", { importsNotUsedAsValues: "remove" }],
+    ["ImportsNotUsedAsValuesIsIgnored", { importsNotUsedAsValues: "preserve" }],
+    ["PreserveValueImportsIsIgnored", { preserveValueImports: true }],
+  ] as const) {
+    itBundled(`tsconfig/${name}`, {
+      files: { "/entry.ts": unusedImports, "/tsconfig.json": JSON.stringify({ compilerOptions }) },
+      bundling: false,
+      minifyWhitespace: true,
+      onAfterBundle: api => expect(api.readFile("/out.js").trim()).toBe(`import"j";`),
+    });
+  }
+  for (const target of ["browser", "bun", "node"] as const) {
+    test.each([{ preserveValueImports: true }, { importsNotUsedAsValues: "preserve" }])(
+      `Bun.Transpiler for ${target} trims unused imports with %j`,
+      async compilerOptions => {
+        const tsconfig = JSON.stringify({ compilerOptions });
+        const transpiler = new Bun.Transpiler({ loader: "ts", target, trimUnusedImports: true, tsconfig });
+        const code = `import { A } from "a"; import { type B } from "b"; export { type C } from "c"; f();`;
+        expect({
+          sync: transpiler.transformSync(code),
+          async: await transpiler.transform(code),
+          imports: transpiler.scan(code).imports,
+        }).toEqual({ sync: "f();\n", async: "f();\n", imports: [] });
+        const untrimmed = new Bun.Transpiler({ loader: "ts", target, tsconfig });
+        expect(untrimmed.transformSync(code)).toBe(`import { A } from "a";\nf();\n`);
+      },
+    );
+  }
+  itBundled("tsconfig/PreserveUnusedImports", {
+    todo: true, // A bundle never keeps an unused import.
+    files: {
+      "/entry.ts": `import {x, y} from "./foo"; console.log(1 as x)`,
+      "/foo.ts": `console.log("foo")`,
+      "/tsconfig.json": JSON.stringify(options({ importsNotUsedAsValues: "preserve" })),
+    },
+    run: { stdout: "foo\n1" },
+  });
+
+  itBundled("tsconfig/IgnoredTargetSilent", {
+    files: {
+      "/entry.ts": `console.log(await 123n)`,
+      "/tsconfig.json": JSON.stringify(options({ target: "ES5" })),
+    },
+    bundleWarnings: {},
+    run: { stdout: "123n" },
+  });
+  for (const [target, usesDefine] of [
+    ["ES2020", false],
+    ["ESNext", true],
+  ] as const) {
+    itBundled(`tsconfig/UseDefineForClassFields${target}`, {
+      todo: !usesDefine, // "target" is not read.
+      files: {
+        "/entry.ts": `console.log("field" in new (class { field })())`,
+        "/tsconfig.json": JSON.stringify(options({ target })),
+      },
+      run: { stdout: String(usesDefine) },
+    });
+  }
+
+  for (const [name, compilerOptions, isStrict] of [
+    ["AlwaysStrictFalse", { alwaysStrict: false }, false],
+    ["AlwaysStrictTrue", { alwaysStrict: true }, true],
+    ["StrictFalse", { strict: false }, false],
+    ["StrictTrue", { strict: true }, true],
+    ["StrictFalseAlwaysStrictTrue", { strict: false, alwaysStrict: true }, true],
+    ["StrictTrueAlwaysStrictFalse", { strict: true, alwaysStrict: false }, false],
+  ] as const) {
+    const tsconfig = { "/tsconfig.json": JSON.stringify({ compilerOptions }) };
+    const todo = isStrict; // "strict" and "alwaysStrict" are not read.
+    itBundled(`tsconfig/WithStatement${name}`, {
+      todo,
+      files: { "/entry.ts": `with (x) y`, ...tsconfig },
+      format: "cjs",
+      bundleErrors: isStrict ? { "/entry.ts": ["With statements cannot be used in strict mode"] } : undefined,
+    });
+    itBundled(`tsconfig/EmitDirective${name}`, {
+      todo,
+      files: { "/entry.cts": `console.log(function () { return !this }())`, ...tsconfig },
+      format: "cjs",
+      outfile: "/out.cjs",
+      run: [{ stdout: String(isStrict) }, { file: "/entry.cts", setCwd: true, stdout: String(isStrict) }],
+    });
+  }
+
+  return;
   itBundled("tsconfig/JsonExtends", {
     // GENERATED
     files: {
@@ -1253,73 +1822,6 @@ describe("bundler", () => {
       `,
     },
   });
-  itBundled("tsconfig/JsonOverrideMissing", {
-    // GENERATED
-    files: {
-      "/Users/user/project/src/app/entry.ts": `import 'foo'`,
-      "/Users/user/project/src/foo-bad.ts": `console.log('bad')`,
-      "/Users/user/project/src/tsconfig.json": /* json */ `
-        {
-          "compilerOptions": {
-            "baseUrl": ".",
-            "paths": {
-              "foo": ["./foo-bad.ts"]
-            }
-          }
-        }
-      `,
-      "/Users/user/project/other/foo-good.ts": `console.log('good')`,
-      "/Users/user/project/other/config-for-ts.json": /* json */ `
-        {
-          "compilerOptions": {
-            "baseUrl": ".",
-            "paths": {
-              "foo": ["./foo-good.ts"]
-            }
-          }
-        }
-      `,
-    },
-    outfile: "/Users/user/project/out.js",
-  });
-  itBundled("tsconfig/JsonOverrideNodeModules", {
-    // GENERATED
-    files: {
-      "/Users/user/project/src/app/entry.ts": `import 'foo'`,
-      "/Users/user/project/src/node_modules/foo/index.js": `console.log('default')`,
-      "/Users/user/project/src/foo-bad.ts": `console.log('bad')`,
-      "/Users/user/project/src/tsconfig.json": /* json */ `
-        {
-          "compilerOptions": {
-            "baseUrl": ".",
-            "paths": {
-              "foo": ["./foo-bad.ts"]
-            }
-          }
-        }
-      `,
-      "/Users/user/project/other/foo-good.ts": `console.log('good')`,
-      "/Users/user/project/other/config-for-ts.json": /* json */ `
-        {
-          "compilerOptions": {
-            "baseUrl": ".",
-            "paths": {
-              "foo": ["./foo-good.ts"]
-            }
-          }
-        }
-      `,
-    },
-    outfile: "/Users/user/project/out.js",
-  });
-  itBundled("tsconfig/JsonOverrideInvalid", {
-    // GENERATED
-    files: {
-      "/entry.ts": ``,
-    },
-    /* TODO FIX expectedScanLog: `ERROR: Cannot find tsconfig file "this/file/doesn't/exist/tsconfig.json"
-  `, */
-  });
   itBundled("tsconfig/JsonNodeModulesImplicitFile", {
     // GENERATED
     files: {
@@ -1338,330 +1840,6 @@ describe("bundler", () => {
         }
       `,
     },
-  });
-  itBundled("tsconfig/JsonInsideNodeModules", {
-    // GENERATED
-    files: {
-      "/Users/user/project/src/app/entry.tsx": `import 'foo'`,
-      "/Users/user/project/src/node_modules/foo/index.tsx": `console.log(<div/>)`,
-      "/Users/user/project/src/node_modules/foo/tsconfig.json": /* json */ `
-        {
-          "compilerOptions": {
-            "jsxFactory": "TEST_FAILED"
-          }
-        }
-      `,
-    },
-  });
-  itBundled("tsconfig/WarningsInsideNodeModules", {
-    // GENERATED
-    files: {
-      "/Users/user/project/src/entry.tsx": /* tsx */ `
-        import "./foo"
-        import "bar"
-      `,
-      "/Users/user/project/src/foo/tsconfig.json": `{ "extends": "extends for foo" }`,
-      "/Users/user/project/src/foo/index.js": ``,
-      "/Users/user/project/src/node_modules/bar/tsconfig.json": `{ "extends": "extends for bar" }`,
-      "/Users/user/project/src/node_modules/bar/index.js": ``,
-    },
-    /* TODO FIX expectedScanLog: `Users/user/project/src/foo/tsconfig.json: WARNING: Cannot find base config file "extends for foo"
-  `, */
-  });
-  itBundled("tsconfig/RemoveUnusedImports", {
-    // GENERATED
-    files: {
-      "/Users/user/project/src/entry.ts": /* ts */ `
-        import {x, y} from "./foo"
-        console.log(1 as x)
-      `,
-      "/Users/user/project/src/tsconfig.json": /* json */ `
-        {
-        "compilerOptions": {
-          "importsNotUsedAsValues": "remove"
-        }
-      }
-      `,
-    },
-  });
-  itBundled("tsconfig/PreserveUnusedImports", {
-    // GENERATED
-    files: {
-      "/Users/user/project/src/entry.ts": /* ts */ `
-        import {x, y} from "./foo"
-        console.log(1 as x)
-      `,
-      "/Users/user/project/src/tsconfig.json": /* json */ `
-        {
-        "compilerOptions": {
-          "importsNotUsedAsValues": "preserve"
-        }
-      }
-      `,
-    },
-    outfile: "/Users/user/project/out.js",
-  });
-  itBundled("tsconfig/ImportsNotUsedAsValuesPreserve", {
-    // GENERATED
-    files: {
-      "/Users/user/project/src/entry.ts": /* ts */ `
-        import {x, y} from "./foo"
-        import z from "./foo"
-        import * as ns from "./foo"
-        console.log(1 as x, 2 as z, 3 as ns.y)
-      `,
-      "/Users/user/project/src/tsconfig.json": /* json */ `
-        {
-        "compilerOptions": {
-          "importsNotUsedAsValues": "preserve"
-        }
-      }
-      `,
-    },
-    format: "esm",
-    outfile: "/Users/user/project/out.js",
-    mode: "convertformat",
-  });
-  itBundled("tsconfig/PreserveValueImports", {
-    // GENERATED
-    files: {
-      "/Users/user/project/src/entry.ts": /* ts */ `
-        import {} from "a"
-        import {b1} from "b"
-        import {c1, type c2} from "c"
-        import {d1, d2, type d3} from "d"
-        import {type e1, type e2} from "e"
-        import f1, {} from "f"
-        import g1, {g2} from "g"
-        import h1, {type h2} from "h"
-        import * as i1 from "i"
-        import "j"
-      `,
-      "/Users/user/project/src/tsconfig.json": /* json */ `
-        {
-        "compilerOptions": {
-          "preserveValueImports": true
-        }
-      }
-      `,
-    },
-    format: "esm",
-    outfile: "/Users/user/project/out.js",
-    mode: "convertformat",
-  });
-  itBundled("tsconfig/PreserveValueImportsAndImportsNotUsedAsValuesPreserve", {
-    // GENERATED
-    files: {
-      "/Users/user/project/src/entry.ts": /* ts */ `
-        import {} from "a"
-        import {b1} from "b"
-        import {c1, type c2} from "c"
-        import {d1, d2, type d3} from "d"
-        import {type e1, type e2} from "e"
-        import f1, {} from "f"
-        import g1, {g2} from "g"
-        import h1, {type h2} from "h"
-        import * as i1 from "i"
-        import "j"
-      `,
-      "/Users/user/project/src/tsconfig.json": /* json */ `
-        {
-        "compilerOptions": {
-          "importsNotUsedAsValues": "preserve",
-          "preserveValueImports": true
-        }
-      }
-      `,
-    },
-    format: "esm",
-    outfile: "/Users/user/project/out.js",
-    mode: "convertformat",
-  });
-  itBundled("tsconfig/Target", {
-    // GENERATED
-    files: {
-      "/Users/user/project/src/entry.ts": /* ts */ `
-        import "./es2018"
-        import "./es2019"
-        import "./es2020"
-        import "./es4"
-      `,
-      "/Users/user/project/src/es2018/index.ts": /* ts */ `
-        let x = { ...y }   // es2018 syntax
-        try { y } catch {} // es2019 syntax
-        x?.y()             // es2020 syntax
-      `,
-      "/Users/user/project/src/es2019/index.ts": /* ts */ `
-        let x = { ...y }   // es2018 syntax
-        try { y } catch {} // es2019 syntax
-        x?.y()             // es2020 syntax
-      `,
-      "/Users/user/project/src/es2020/index.ts": /* ts */ `
-        let x = { ...y }   // es2018 syntax
-        try { y } catch {} // es2019 syntax
-        x?.y()             // es2020 syntax
-      `,
-      "/Users/user/project/src/es4/index.ts": ``,
-      "/Users/user/project/src/es2018/tsconfig.json": /* json */ `
-        {
-        "compilerOptions": {
-          "target": "ES2018"
-        }
-      }
-      `,
-      "/Users/user/project/src/es2019/tsconfig.json": /* json */ `
-        {
-        "compilerOptions": {
-          "target": "es2019"
-        }
-      }
-      `,
-      "/Users/user/project/src/es2020/tsconfig.json": /* json */ `
-        {
-        "compilerOptions": {
-          "target": "ESNext"
-        }
-      }
-      `,
-      "/Users/user/project/src/es4/tsconfig.json": /* json */ `
-        {
-        "compilerOptions": {
-          "target": "ES4"
-        }
-      }
-      `,
-    },
-    outfile: "/Users/user/project/out.js",
-    /* TODO FIX expectedScanLog: `Users/user/project/src/es4/tsconfig.json: WARNING: Unrecognized target environment "ES4"
-  `, */
-  });
-  itBundled("tsconfig/TargetError", {
-    // GENERATED
-    files: {
-      "/Users/user/project/src/entry.ts": `x = 123n`,
-      "/Users/user/project/src/tsconfig.json": /* json */ `
-        {
-        "compilerOptions": {
-          "target": "ES2019"
-        }
-      }
-      `,
-    },
-    outfile: "/Users/user/project/out.js",
-    /* TODO FIX expectedScanLog: `Users/user/project/src/entry.ts: ERROR: Big integer literals are not available in the configured target environment ("ES2019")
-  Users/user/project/src/tsconfig.json: NOTE: The target environment was set to "ES2019" here:
-  `, */
-  });
-  itBundled("tsconfig/TargetIgnored", {
-    // GENERATED
-    files: {
-      "/Users/user/project/src/entry.ts": `x = 123n`,
-      "/Users/user/project/src/tsconfig.json": /* json */ `
-        {
-        "compilerOptions": {
-          "target": "ES2019"
-        }
-      }
-      `,
-    },
-    outfile: "/Users/user/project/out.js",
-  });
-  itBundled("tsconfig/UseDefineForClassFieldsES2020", {
-    // GENERATED
-    files: {
-      "/Users/user/project/src/entry.ts": /* ts */ `
-        Foo = class {
-          useDefine = false
-        }
-      `,
-      "/Users/user/project/src/tsconfig.json": /* json */ `
-        {
-        "compilerOptions": {
-          "target": "ES2020"
-        }
-      }
-      `,
-    },
-  });
-  itBundled("tsconfig/UseDefineForClassFieldsESNext", {
-    // GENERATED
-    files: {
-      "/Users/user/project/src/entry.ts": /* ts */ `
-        Foo = class {
-          useDefine = true
-        }
-      `,
-      "/Users/user/project/src/tsconfig.json": /* json */ `
-        {
-        "compilerOptions": {
-          "target": "ESNext"
-        }
-      }
-      `,
-    },
-  });
-  itBundled("tsconfig/UnrecognizedTargetWarning", {
-    // GENERATED
-    files: {
-      "/Users/user/project/src/entry.ts": /* ts */ `
-        import "./a"
-        import "b"
-      `,
-      "/Users/user/project/src/a/index.ts": ``,
-      "/Users/user/project/src/a/tsconfig.json": /* json */ `
-        {
-        "compilerOptions": {
-          "target": "es3"
-        }
-      }
-      `,
-      "/Users/user/project/src/node_modules/b/index.ts": ``,
-      "/Users/user/project/src/node_modules/b/tsconfig.json": /* json */ `
-        {
-        "compilerOptions": {
-          "target": "es3"
-        }
-      }
-      `,
-    },
-    /* TODO FIX expectedScanLog: `Users/user/project/src/a/tsconfig.json: WARNING: Unrecognized target environment "es3"
-  `, */
-  });
-  itBundled("tsconfig/TargetWarning", {
-    // GENERATED
-    files: {
-      "/Users/user/project/src/entry.ts": `await 0`,
-      "/Users/user/project/src/tsconfig.json": /* json */ `
-        {
-        "compilerOptions": {
-          "target": "es6"
-        }
-      }
-      `,
-    },
-    outfile: "/Users/user/project/out.js",
-    unsupportedJSFeatures: "es6",
-    /* TODO FIX expectedScanLog: `Users/user/project/src/entry.ts: ERROR: Top-level await is not available in the configured target environment ("es6")
-  Users/user/project/src/tsconfig.json: NOTE: The target environment was set to "es6" here:
-  `, */
-  });
-  itBundled("tsconfig/OverriddenTargetWarning", {
-    // GENERATED
-    files: {
-      "/Users/user/project/src/entry.ts": `await 0`,
-      "/Users/user/project/src/tsconfig.json": /* json */ `
-        {
-        "compilerOptions": {
-          "target": "es6"
-        }
-      }
-      `,
-    },
-    outfile: "/Users/user/project/out.js",
-    unsupportedJSFeatures: "es2020",
-    targetFromAPI: "TargetWasConfigured",
-    /* TODO FIX expectedScanLog: `Users/user/project/src/entry.ts: ERROR: Top-level await is not available in the configured target environment (es2020)
-  `, */
   });
   itBundled("tsconfig/NoBaseURLExtendsPaths", {
     // GENERATED
@@ -1744,263 +1922,6 @@ describe("bundler", () => {
       }
       `,
     },
-  });
-  itBundled("tsconfig/ModuleSuffixesInsert", {
-    // GENERATED
-    files: {
-      "/Users/user/project/src/entry.ts": /* ts */ `
-        import "./foo"
-        import "./bar.js"
-        import "./baz.a.js"
-      `,
-      "/Users/user/project/src/foo.a.ts": `console.log('foo.a')`,
-      "/Users/user/project/src/foo.b.ts": `console.log('foo.b')`,
-      "/Users/user/project/src/foo.ts": `console.log('foo')`,
-      "/Users/user/project/src/bar.a.ts": `console.log('bar.a')`,
-      "/Users/user/project/src/bar.b.ts": `console.log('bar.b')`,
-      "/Users/user/project/src/bar.ts": `console.log('bar')`,
-      "/Users/user/project/src/baz.a.ts": `console.log('baz.a')`,
-      "/Users/user/project/src/baz.b.ts": `console.log('baz.b')`,
-      "/Users/user/project/src/baz.ts": `console.log('baz')`,
-      "/Users/user/project/tsconfig.json": /* json */ `
-        {
-        "compilerOptions": {
-          "moduleSuffixes": [".a", ".b", ""]
-        }
-      }
-      `,
-    },
-  });
-  itBundled("tsconfig/ModuleSuffixesNoInsert", {
-    // GENERATED
-    files: {
-      "/Users/user/project/src/entry.ts": /* ts */ `
-        import "./foo.b"
-        import "./bar.js"
-        import "./baz.b.js"
-      `,
-      "/Users/user/project/src/foo.a.ts": `console.log('foo.a')`,
-      "/Users/user/project/src/foo.b.ts": `console.log('foo.b')`,
-      "/Users/user/project/src/foo.ts": `console.log('foo')`,
-      "/Users/user/project/src/bar.ts": `console.log('bar')`,
-      "/Users/user/project/src/baz.a.ts": `console.log('baz.a')`,
-      "/Users/user/project/src/baz.b.ts": `console.log('baz.b')`,
-      "/Users/user/project/src/baz.ts": `console.log('baz')`,
-      "/Users/user/project/tsconfig.json": /* json */ `
-        {
-        "compilerOptions": {
-          "moduleSuffixes": [".a", ".b", ""]
-        }
-      }
-      `,
-    },
-  });
-  itBundled("tsconfig/ModuleSuffixesNoEmpty", {
-    // GENERATED
-    files: {
-      "/Users/user/project/src/entry.ts": /* ts */ `
-        import "./foo.js"
-        import "./bar"
-      `,
-      "/Users/user/project/src/foo.b.ts": `console.log('foo.b')`,
-      "/Users/user/project/src/bar.ts": `console.log('bar')`,
-      "/Users/user/project/tsconfig.json": /* json */ `
-        {
-        "compilerOptions": {
-          "moduleSuffixes": [".a", ".b"]
-        }
-      }
-      `,
-    },
-    /* TODO FIX expectedScanLog: `Users/user/project/src/entry.ts: ERROR: Could not resolve "./bar"
-  `, */
-  });
-  itBundled("tsconfig/WithStatementAlwaysStrictFalse", {
-    // GENERATED
-    files: {
-      "/Users/user/project/src/entry.ts": `with (x) y`,
-      "/Users/user/project/tsconfig.json": /* json */ `
-        {
-        "compilerOptions": {
-          "alwaysStrict": false
-        }
-      }
-      `,
-    },
-    outfile: "/Users/user/project/out.js",
-  });
-  itBundled("tsconfig/WithStatementAlwaysStrictTrue", {
-    // GENERATED
-    files: {
-      "/Users/user/project/src/entry.ts": `with (x) y`,
-      "/Users/user/project/tsconfig.json": /* json */ `
-        {
-        "compilerOptions": {
-          "alwaysStrict": true
-        }
-      }
-      `,
-    },
-    /* TODO FIX expectedScanLog: `Users/user/project/src/entry.ts: ERROR: With statements cannot be used in strict mode
-  Users/user/project/tsconfig.json: NOTE: TypeScript's "alwaysStrict" setting was enabled here:
-  `, */
-  });
-  itBundled("tsconfig/WithStatementStrictFalse", {
-    // GENERATED
-    files: {
-      "/Users/user/project/src/entry.ts": `with (x) y`,
-      "/Users/user/project/tsconfig.json": /* json */ `
-        {
-        "compilerOptions": {
-          "strict": false
-        }
-      }
-      `,
-    },
-    outfile: "/Users/user/project/out.js",
-  });
-  itBundled("tsconfig/WithStatementStrictTrue", {
-    // GENERATED
-    files: {
-      "/Users/user/project/src/entry.ts": `with (x) y`,
-      "/Users/user/project/tsconfig.json": /* json */ `
-        {
-        "compilerOptions": {
-          "strict": true
-        }
-      }
-      `,
-    },
-    /* TODO FIX expectedScanLog: `Users/user/project/src/entry.ts: ERROR: With statements cannot be used in strict mode
-  Users/user/project/tsconfig.json: NOTE: TypeScript's "strict" setting was enabled here:
-  `, */
-  });
-  itBundled("tsconfig/WithStatementStrictFalseAlwaysStrictTrue", {
-    // GENERATED
-    files: {
-      "/Users/user/project/src/entry.ts": `with (x) y`,
-      "/Users/user/project/tsconfig.json": /* json */ `
-        {
-        "compilerOptions": {
-          "strict": false,
-          "alwaysStrict": true
-        }
-      }
-      `,
-    },
-    /* TODO FIX expectedScanLog: `Users/user/project/src/entry.ts: ERROR: With statements cannot be used in strict mode
-  Users/user/project/tsconfig.json: NOTE: TypeScript's "alwaysStrict" setting was enabled here:
-  `, */
-  });
-  itBundled("tsconfig/WithStatementStrictTrueAlwaysStrictFalse", {
-    // GENERATED
-    files: {
-      "/Users/user/project/src/entry.ts": `with (x) y`,
-      "/Users/user/project/tsconfig.json": /* json */ `
-        {
-        "compilerOptions": {
-          "strict": true,
-          "alwaysStrict": false
-        }
-      }
-      `,
-    },
-    outfile: "/Users/user/project/out.js",
-  });
-  itBundled("tsconfig/AlwaysStrictTrueEmitDirectivePassThrough", {
-    // GENERATED
-    files: {
-      "/Users/user/project/src/implicit.ts": `console.log('this file should start with "use strict"')`,
-      "/Users/user/project/src/explicit.ts": /* ts */ `
-        'use strict'
-        console.log('this file should start with "use strict"')
-      `,
-      "/Users/user/project/tsconfig.json": /* json */ `
-        {
-        "compilerOptions": {
-          "alwaysStrict": true
-        }
-      }
-      `,
-    },
-    entryPoints: ["/Users/user/project/src/implicit.ts", "/Users/user/project/src/explicit.ts"],
-    mode: "passthrough",
-  });
-  itBundled("tsconfig/AlwaysStrictTrueEmitDirectiveFormat", {
-    // GENERATED
-    files: {
-      "/Users/user/project/src/implicit.ts": `console.log('this file should start with "use strict"')`,
-      "/Users/user/project/src/explicit.ts": /* ts */ `
-        'use strict'
-        console.log('this file should start with "use strict"')
-      `,
-      "/Users/user/project/tsconfig.json": /* json */ `
-        {
-        "compilerOptions": {
-          "alwaysStrict": true
-        }
-      }
-      `,
-    },
-    entryPoints: ["/Users/user/project/src/implicit.ts", "/Users/user/project/src/explicit.ts"],
-    mode: "convertformat",
-  });
-  itBundled("tsconfig/AlwaysStrictTrueEmitDirectiveBundleIIFE", {
-    // GENERATED
-    files: {
-      "/Users/user/project/src/implicit.ts": `console.log('this file should start with "use strict"')`,
-      "/Users/user/project/src/explicit.ts": /* ts */ `
-        'use strict'
-        console.log('this file should start with "use strict"')
-      `,
-      "/Users/user/project/tsconfig.json": /* json */ `
-        {
-        "compilerOptions": {
-          "alwaysStrict": true
-        }
-      }
-      `,
-    },
-    entryPoints: ["/Users/user/project/src/implicit.ts", "/Users/user/project/src/explicit.ts"],
-    outdir: "/Users/user/project/out",
-  });
-  itBundled("tsconfig/AlwaysStrictTrueEmitDirectiveBundleCJS", {
-    // GENERATED
-    files: {
-      "/Users/user/project/src/implicit.ts": `console.log('this file should start with "use strict"')`,
-      "/Users/user/project/src/explicit.ts": /* ts */ `
-        'use strict'
-        console.log('this file should start with "use strict"')
-      `,
-      "/Users/user/project/tsconfig.json": /* json */ `
-        {
-        "compilerOptions": {
-          "alwaysStrict": true
-        }
-      }
-      `,
-    },
-    entryPoints: ["/Users/user/project/src/implicit.ts", "/Users/user/project/src/explicit.ts"],
-    outdir: "/Users/user/project/out",
-  });
-  itBundled("tsconfig/AlwaysStrictTrueEmitDirectiveBundleESM", {
-    // GENERATED
-    files: {
-      "/Users/user/project/src/implicit.ts": `console.log('this file should not start with "use strict"')`,
-      "/Users/user/project/src/explicit.ts": /* ts */ `
-        'use strict'
-        console.log('this file should not start with "use strict"')
-      `,
-      "/Users/user/project/tsconfig.json": /* json */ `
-        {
-        "compilerOptions": {
-          "alwaysStrict": true
-        }
-      }
-      `,
-    },
-    entryPoints: ["/Users/user/project/src/implicit.ts", "/Users/user/project/src/explicit.ts"],
-    outdir: "/Users/user/project/out",
   });
   itBundled("tsconfig/ExtendsDotWithoutSlash", {
     // GENERATED
@@ -2089,5 +2010,81 @@ describe("bundler", () => {
     outdir: "/Users/user/project/out",
     /* TODO FIX expectedScanLog: `Users/user/project/src/tsconfig.json: WARNING: Cannot find base config file "../"
   `, */
+  });
+  itBundled("tsconfig/ImportsNotUsedAsValuesPreserve", {
+    // GENERATED
+    files: {
+      "/Users/user/project/src/entry.ts": /* ts */ `
+        import {x, y} from "./foo"
+        import z from "./foo"
+        import * as ns from "./foo"
+        console.log(1 as x, 2 as z, 3 as ns.y)
+      `,
+      "/Users/user/project/src/tsconfig.json": /* json */ `
+        {
+        "compilerOptions": {
+          "importsNotUsedAsValues": "preserve"
+        }
+      }
+      `,
+    },
+    format: "esm",
+    outfile: "/Users/user/project/out.js",
+    mode: "convertformat",
+  });
+  itBundled("tsconfig/PreserveValueImports", {
+    // GENERATED
+    files: {
+      "/Users/user/project/src/entry.ts": /* ts */ `
+        import {} from "a"
+        import {b1} from "b"
+        import {c1, type c2} from "c"
+        import {d1, d2, type d3} from "d"
+        import {type e1, type e2} from "e"
+        import f1, {} from "f"
+        import g1, {g2} from "g"
+        import h1, {type h2} from "h"
+        import * as i1 from "i"
+        import "j"
+      `,
+      "/Users/user/project/src/tsconfig.json": /* json */ `
+        {
+        "compilerOptions": {
+          "preserveValueImports": true
+        }
+      }
+      `,
+    },
+    format: "esm",
+    outfile: "/Users/user/project/out.js",
+    mode: "convertformat",
+  });
+  itBundled("tsconfig/PreserveValueImportsAndImportsNotUsedAsValuesPreserve", {
+    // GENERATED
+    files: {
+      "/Users/user/project/src/entry.ts": /* ts */ `
+        import {} from "a"
+        import {b1} from "b"
+        import {c1, type c2} from "c"
+        import {d1, d2, type d3} from "d"
+        import {type e1, type e2} from "e"
+        import f1, {} from "f"
+        import g1, {g2} from "g"
+        import h1, {type h2} from "h"
+        import * as i1 from "i"
+        import "j"
+      `,
+      "/Users/user/project/src/tsconfig.json": /* json */ `
+        {
+        "compilerOptions": {
+          "importsNotUsedAsValues": "preserve",
+          "preserveValueImports": true
+        }
+      }
+      `,
+    },
+    format: "esm",
+    outfile: "/Users/user/project/out.js",
+    mode: "convertformat",
   });
 });

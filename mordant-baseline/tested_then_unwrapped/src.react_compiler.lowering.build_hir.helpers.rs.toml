@@ -1,0 +1,2 @@
+[bun_react_compiler]
+"tested_then_unwrapped:src/react_compiler/lowering/build_hir/helpers.rs" = 2

@@ -487,14 +487,13 @@ fn package_takes_from_test_runner() {
 fn the_line_on_code_outside_the_run_says_each_count() {
     let counts = CodeOutsideRun {
         files: 6052,
-        parsed_at_first: 4502,
-        parsed_later: 3,
+        parsed: 4505,
         import_what_is_sought: 1,
         take_from_test_runner: 1500,
     };
     assert_eq!(
         line_of_code_outside_run(26, &counts),
-        "AOT test run | files on disk that the run does not reach 6052, asked about 26 files of the run | parsed because they write the last word of one 4502, later 3 | of those parsed 1500 take from the test runner | 1 take nothing from it and import what is sought"
+        "AOT test run | files on disk that the run does not reach 6052, asked about 26 files of the run | parsed 4505 | of those 1500 take from the test runner | 1 take nothing from it and import what is sought"
     );
 }
 

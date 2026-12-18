@@ -3,6 +3,8 @@
 unsafe extern "C" {
     safe fn Bun__isIDStart(code_point: u32) -> bool;
     safe fn Bun__isIDContinue(code_point: u32) -> bool;
+    safe fn Bun__isMark(code_point: u32) -> bool;
+    safe fn Bun__isRightToLeftOrArabicNumber(code_point: u32) -> bool;
 }
 
 /// `ID_Start`
@@ -12,6 +14,16 @@ pub fn is_id_start(code_point: u32) -> bool {
         Ok(byte) if byte.is_ascii() => byte.is_ascii_alphabetic(),
         _ => Bun__isIDStart(code_point),
     }
+}
+
+/// `General_Category=Mark`
+pub(crate) fn is_mark(code_point: u32) -> bool {
+    Bun__isMark(code_point)
+}
+
+/// `Bidi_Class` is `R`, `AL` or `AN`.
+pub(crate) fn is_right_to_left_or_arabic_number(code_point: u32) -> bool {
+    Bun__isRightToLeftOrArabicNumber(code_point)
 }
 
 /// `ID_Continue`

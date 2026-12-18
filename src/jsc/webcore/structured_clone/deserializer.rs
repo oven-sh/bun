@@ -17,7 +17,7 @@ use crate::js_array::ArrayStorage;
 use crate::js_array_buffer::ArrayBufferContents;
 use crate::js_final_object::{DictionaryNames, InlineSlots, Shape};
 use crate::js_object::Identifier;
-use crate::js_string::RacyText;
+use crate::js_string::{RacyText, TextEncoding};
 use crate::webcore::DOMException;
 use crate::webcore_types::serializable;
 use crate::{
@@ -143,7 +143,7 @@ impl CopiedNames {
     #[inline]
     fn text(&self, Pooled { start, header }: Pooled) -> Text<'_> {
         let bytes = &self.bytes[start..][..format::byte_length(header)];
-        Text::new(bytes, header & format::IS_8BIT != 0)
+        Text::new(bytes, format::encoding_in_header(header))
     }
 }
 
@@ -152,6 +152,12 @@ struct Frame {
     /// Its index in `objects`.
     object: u32,
     expects: Expects,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Collection {
+    Set,
+    Map,
 }
 
 #[derive(Clone, Copy)]
@@ -170,7 +176,7 @@ enum Expects {
     /// They are in `values` from `start` on.
     Entry {
         start: u32,
-        is_map: bool,
+        collection: Collection,
     },
 }
 
@@ -594,9 +600,9 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
                 self.predicted_properties(Some(number), it)
             }
             (Expects::PredictedProperty(it), _) => self.stop_predicting(number, it, child),
-            (Expects::Entry { start, is_map }, _) => {
+            (Expects::Entry { start, collection }, _) => {
                 child.map_or(Ok(()), |it| self.values.try_push(it))?;
-                self.entries(number, start, is_map)
+                self.entries(number, start, collection)
             }
             (Expects::Slot { shape, slot }, _) => {
                 let object = self.made(number).fresh::<JSFinalObject>().unwrap();
@@ -647,9 +653,9 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
     }
 
     #[inline]
-    fn close<T>(&mut self, container: JsLocal<'a, T>) -> Result<JsLocal<'a>> {
+    fn close<T>(&mut self, container: JsLocal<'a, T>) -> JsLocal<'a> {
         self.depth -= 1;
-        Ok(container.as_value())
+        container.as_value()
     }
 
     #[inline]
@@ -686,7 +692,8 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
             }
             tag::ARRAY => self.array(payload as u32),
             tag::OBJECT_REFERENCE => self.reference(payload as u32),
-            tag::MAP | tag::SET => self.collection(tag == tag::MAP),
+            tag::MAP => self.collection(Collection::Map),
+            tag::SET => self.collection(Collection::Set),
             tag::DATE => self.date(f64::from_bits(payload)),
             tag::VIEW => self.view(),
             tag::UNDEFINED..=tag::DOUBLE => self.immediate(tag, payload),
@@ -810,7 +817,7 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
         }
         match self.input.rest.first().map(u128::to_le_bytes) {
             Some([length @ 1..=10, 0, 0, 0x80, name @ ..]) if name[0].is_ascii_digit() => {
-                may_be_index(Text::new(&name[..length.into()], true))
+                may_be_index(Text::new(&name[..length.into()], TextEncoding::Latin1))
             }
             _ => false,
         }
@@ -864,7 +871,7 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
                 let shape = self.shapes.get(shape as usize).unwrap();
                 let object = shape.create_object(self.heap, self.values, at.values as usize);
                 self.objects.set(number as usize, object.upcast());
-                return self.close(object);
+                return Ok(self.close(object));
             }
             match self.predict_again(at) {
                 Some(list) => at.list = list,
@@ -927,7 +934,7 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
         }
         self.input = input;
         if pending.is_none() {
-            return self.close(self.made(number));
+            return Ok(self.close(self.made(number)));
         }
         self.close_pending(number, pending)
     }
@@ -956,7 +963,7 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
         };
         self.scratch.names.truncate(pending.names as usize);
         self.objects.set(number as usize, object.upcast());
-        self.close(object)
+        Ok(self.close(object))
     }
 
     /// Adds `value`. Whether the object exists now, and has the properties so far.
@@ -1215,7 +1222,7 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
             }
         }
         self.input = input;
-        self.close(object)
+        Ok(self.close(object))
     }
 
     #[cold]
@@ -1306,7 +1313,7 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
             let index = self.input.u32()?;
             if index >= NON_INDEX_PROPERTIES {
                 if index == TERMINATOR {
-                    return self.close(array);
+                    return Ok(self.close(array));
                 }
                 if index == NON_INDEX_PROPERTIES {
                     return self.properties(number, Pending::NONE);
@@ -1361,7 +1368,7 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
         if end == NON_INDEX_PROPERTIES {
             return self.properties(number, Pending::NONE);
         }
-        self.close(array)
+        Ok(self.close(array))
     }
 
     #[inline(never)]
@@ -1373,22 +1380,23 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
     }
 
     #[inline(never)]
-    fn collection(&mut self, is_map: bool) -> Result<JsLocal<'a>> {
+    fn collection(&mut self, collection: Collection) -> Result<JsLocal<'a>> {
         self.check_before_container()?;
         self.input.skip(1)?;
-        self.objects.push(match is_map {
-            true => self.heap.create_map().upcast(),
-            false => self.heap.create_set().upcast(),
+        self.objects.push(match collection {
+            Collection::Map => self.heap.create_map().upcast(),
+            Collection::Set => self.heap.create_set().upcast(),
         });
         let start = self.values.len() as u32;
-        let number = self.descend(Expects::Entry { start, is_map })?;
-        self.entries(number, start, is_map)
+        let number = self.descend(Expects::Entry { start, collection })?;
+        self.entries(number, start, collection)
     }
 
     #[inline(never)]
-    fn entries(&mut self, number: u32, start: u32, is_map: bool) -> Result<JsLocal<'a>> {
-        let end_tag = tag::NON_SET_PROPERTIES - u8::from(is_map);
-        let is_at_key = |count: usize| (count as u32 ^ start) & u32::from(is_map) == 0;
+    fn entries(&mut self, number: u32, start: u32, collection: Collection) -> Result<JsLocal<'a>> {
+        let end_tag = tag::NON_SET_PROPERTIES - u8::from(collection == Collection::Map);
+        let is_at_key =
+            |count: usize| (count as u32 ^ start) & u32::from(collection == Collection::Map) == 0;
         let (values, mut input) = (self.values, self.input);
         loop {
             while values.len() <= MAX_PENDING_VALUES
@@ -1408,7 +1416,7 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
             match self.value(Attempts::One) {
                 Ok(value) => values.try_push(value)?,
                 Err(stop) => {
-                    return self.interrupt(stop, number, Expects::Entry { start, is_map });
+                    return self.interrupt(stop, number, Expects::Entry { start, collection });
                 }
             }
             input = self.input;
@@ -1416,7 +1424,7 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
         self.input = input;
         self.add_entries(number, start)?;
         if self.input.skip_terminator() {
-            return self.close(self.made(number));
+            return Ok(self.close(self.made(number)));
         }
         self.properties(number, Pending::NONE)
     }
@@ -1549,7 +1557,7 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
         self.input.skip(2)?;
         let text = RacyText {
             bytes: self.input.take(length.into())?,
-            is_8bit: tag == tag::LATIN1,
+            encoding: format::encoding_of_tag(tag),
         };
         let string = self.memory_of_strings.copy(self.heap, text)?;
         self.texts.push(string);
@@ -1649,7 +1657,7 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
     #[inline]
     fn leaf(&mut self, tag: u8) -> Result<JsLocal<'a>> {
         let heap = self.heap;
-        let empty = Text::new(&[], true);
+        let empty = Text::new(&[], TextEncoding::Latin1);
         Ok(match tag {
             tag::EMPTY_STRING => heap.copy_text(empty.into())?.as_value(),
             tag::BIG_INT => self.big_int()?.as_value(),
@@ -1816,7 +1824,10 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
     fn buffer(&mut self, tag: u8) -> Result<JsLocal<'a, JSArrayBuffer>> {
         let buffer = match tag {
             tag::TRANSFERRED_BUFFER => return self.transferred_buffer(),
-            tag::ATTACHED_BUFFER => self.attached_contents()?.try_into_js(self.heap),
+            tag::ATTACHED_BUFFER => {
+                let buffer = self.attached_contents()?.try_into_js(self.heap);
+                Some(buffer.ok_or(Failure::OutOfMemory)?)
+            }
             tag::RESIZABLE_BUFFER => {
                 let (length, max_length) = (self.input.u64()?, self.input.u64()?);
                 self.heap
@@ -1839,7 +1850,7 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
         }
         let attached = &mut self.envelope()?.attached;
         let buffer = attached.take_contents(index)?.try_into_js(heap);
-        let buffer = buffer.ok_or(Failure::Invalid)?;
+        let buffer = buffer.ok_or(Failure::OutOfMemory)?;
         if transferred.len() == 0 {
             transferred.push_empty_slots(attached.all().len());
         }
@@ -1934,9 +1945,9 @@ fn decode_element<'a>(bits: u64) -> Option<JsLocal<'a>> {
     let value = JSValue::from_encoded(bits as usize);
     Some(match value {
         _ if value.is_empty() => return None,
-        _ if value.is_int32() => JsLocal::int32(value.as_int32()),
-        _ if value.is_number() => JsLocal::number(value.as_double()),
-        _ if value.is_boolean() => JsLocal::boolean(value.as_boolean()),
+        _ if let Some(int) = value.get_int32() => JsLocal::int32(int),
+        _ if let Some(double) = value.get_double() => JsLocal::number(double),
+        _ if let Some(boolean) = value.get_boolean() => JsLocal::boolean(boolean),
         _ if value.is_null() => JsLocal::NULL,
         _ => JsLocal::UNDEFINED,
     })
@@ -1959,7 +1970,9 @@ fn array_of<'h, 'a>(
 
 fn may_be_index(name: Text<'_>) -> bool {
     let digits = name.bytes;
-    name.is_8bit && (1..=10).contains(&digits.len()) && digits.iter().all(u8::is_ascii_digit)
+    name.encoding == TextEncoding::Latin1
+        && (1..=10).contains(&digits.len())
+        && digits.iter().all(u8::is_ascii_digit)
 }
 
 /// Follows the transitions of the engine.
@@ -1971,9 +1984,11 @@ fn existing_shape<'a, 'n>(
 ) -> Option<Shape<'a>> {
     let shape = names.try_fold(heap.empty_shape(count)?, |shape, name| {
         let name = Some(name).filter(|it| it.bytes.len() <= MAX_SHORT_NAME)?;
-        match name.is_8bit {
-            true => shape.existing_with_latin1(heap, name.bytes),
-            false => shape.existing_with_utf16(heap, name.utf16_in(&mut Aligned::new())),
+        match name.encoding {
+            TextEncoding::Latin1 => shape.existing_with_latin1(heap, name.bytes),
+            TextEncoding::Utf16 => {
+                shape.existing_with_utf16(heap, name.utf16_in(&mut Aligned::new()))
+            }
         }
     });
     shape.filter(|&it| it.slot_count() == count)

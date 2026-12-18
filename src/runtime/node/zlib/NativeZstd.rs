@@ -189,10 +189,9 @@ mod _impl {
             let message = format_args!("pledgedSrcSize must be {must_be}");
             Err(global.err(code, message).throw())
         };
-        if !value.is_number() {
+        let Some(size) = value.get_number() else {
             return throw(jsc::ErrorCode::INVALID_ARG_TYPE, "a number");
-        }
-        let size = value.as_number();
+        };
         if !value.is_integer() || size.abs() > jsc::MAX_SAFE_INTEGER as f64 {
             return throw(jsc::ErrorCode::OUT_OF_RANGE, "a safe integer");
         }
@@ -206,6 +205,13 @@ mod _impl {
         Error::init(error.message(), error as c_int, error.name())
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Frame {
+        NothingEmitted,
+        PartlyEmitted,
+        Ended,
+    }
+
     /// https://github.com/nodejs/node/blob/1d3835e7dd524f2813e5b761be6cd2f20597f8c9/src/node_zlib.cc#L1833-L1909
     struct Compressor {
         encoder: Encoder,
@@ -213,8 +219,7 @@ mod _impl {
         /// The encoder goes by the length of the input instead if its first step ends the frame.
         pledged_left: Option<u64>,
         has_broken_pledge: bool,
-        has_ended_frame: bool,
-        has_emitted_part_of_frame: bool,
+        frame: Frame,
         /// Even with little input.
         may_be_slow: bool,
     }
@@ -226,7 +231,7 @@ mod _impl {
         }
 
         fn reset(&mut self, drops_output: bool) -> Result<(), Error> {
-            if self.has_emitted_part_of_frame || drops_output {
+            if self.frame == Frame::PartlyEmitted || drops_output {
                 return Err(Error::init(
                     c"Cannot reset a zstd stream with an incomplete frame; end the frame or discard the output produced so far",
                     bun_zstd::Error::StageWrong as c_int,
@@ -234,7 +239,7 @@ mod _impl {
                 ));
             }
             self.encoder.reset_session();
-            (self.has_broken_pledge, self.has_ended_frame) = (false, false);
+            (self.has_broken_pledge, self.frame) = (false, Frame::NothingEmitted);
             self.pledge().map_err(codec_error)
         }
 
@@ -245,18 +250,19 @@ mod _impl {
             flush: EndDirective,
         ) -> Result<(), Error> {
             // Ending it again would append an empty frame.
-            if !(self.has_ended_frame && input.is_empty()) {
+            if !(self.frame == Frame::Ended && input.is_empty()) {
                 let (consumed, result) = self.encoder.step(input, out, flush);
                 *input = &input[consumed..];
                 if let Some(left) = &mut self.pledged_left {
                     *left = left.wrapping_sub(consumed as u64);
                 }
-                self.has_ended_frame = result == Ok(Status::Complete) && flush == EndDirective::End;
-                if self.has_ended_frame {
-                    self.has_emitted_part_of_frame = false;
+                if result == Ok(Status::Complete) && flush == EndDirective::End {
+                    self.frame = Frame::Ended;
                     self.has_broken_pledge |= self.pledged_left.take().is_some_and(|it| it != 0);
+                } else if self.frame == Frame::PartlyEmitted || out.written() != 0 {
+                    self.frame = Frame::PartlyEmitted;
                 } else {
-                    self.has_emitted_part_of_frame |= out.written() != 0;
+                    self.frame = Frame::NothingEmitted;
                 }
                 result.map_err(codec_error)?;
             }
@@ -363,8 +369,7 @@ mod _impl {
                         pledged_src_size,
                         pledged_left: None,
                         has_broken_pledge: false,
-                        has_ended_frame: false,
-                        has_emitted_part_of_frame: false,
+                        frame: Frame::NothingEmitted,
                         may_be_slow: !dictionary.is_empty(),
                     });
                     // Node loads the dictionary before setting the pledged size.

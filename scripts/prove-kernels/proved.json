@@ -4,8 +4,8 @@
     "src/jsc/bindings/highway_brotli.cpp": "07660766ba7aba22"
   },
   "brotli_quick": {
-    "src/highway/brotli_quick.rs": "8f320127b4d58ab0",
-    "src/jsc/bindings/highway_brotli_quick.cpp": "7b34c52375fb8402"
+    "src/highway/brotli_quick.rs": "823995b4fd6feca4",
+    "src/jsc/bindings/highway_brotli_quick.cpp": "9f45f6267cc8a134"
   },
   "brotli_(commands|enter|lengths|lists|machine|panics|rfc|trees|window|wrappers)": {
     "src/highway/brotli_decoder.rs": "f8e3049345d2f13d",
@@ -40,7 +40,7 @@
     "src/jsc/bindings/highway_deflate.cpp": "55b1ff3f66cf38eb"
   },
   "inflate\\w*": {
-    "src/highway/inflate.rs": "a32a1ba01de6526c",
+    "src/highway/inflate.rs": "08006b59bfa09825",
     "src/jsc/bindings/highway_inflate.cpp": "7807191ec244ad42"
   },
   "inflate|zlib": {
@@ -56,8 +56,8 @@
     "src/jsc/bindings/highway_zstd_stages.cpp": "3ddaf84e45b7b604"
   },
   "zstd_ladder": {
-    "src/highway/zstd_ladder.rs": "c7b7ef9495138c38",
-    "src/jsc/bindings/highway_zstd_ladder.cpp": "1b5791129492cd4f"
+    "src/highway/zstd_ladder.rs": "84ac9df5b661f141",
+    "src/jsc/bindings/highway_zstd_ladder.cpp": "9dd7eeb8bcc57e8f"
   },
   "zstd_(checksum|literals|rfc|rust|sequences)\\w*": {
     "src/highway/unzstd/checksum.rs": "c73d0a2083d013f7",

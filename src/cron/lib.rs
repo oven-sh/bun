@@ -1,5 +1,7 @@
 //! What `Bun.cron` computes without the engine or the OS: schedules, and the text each OS scheduler is given.
 
+#![cfg_attr(not(test), forbid(unsafe_code))]
+
 pub mod crontab;
 mod expression;
 pub mod launchd;

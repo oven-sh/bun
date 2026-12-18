@@ -6,7 +6,6 @@
 #include "JSEventListener.h"
 #include "ZigGlobalObject.h"
 
-#include "JSDOMConstructor.h"
 #include "JSDOMConvertBase.h"
 #include "JSDOMConvertBoolean.h"
 #include "JSDOMConvertDictionary.h"

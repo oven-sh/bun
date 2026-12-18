@@ -1,4 +1,5 @@
 pub(crate) mod entry_points;
+mod held_requires;
 pub(crate) mod load_names;
 mod scan;
 #[cfg(test)]
@@ -43,15 +44,38 @@ use crate::test_runs::{
     fix_what_every_run_folds_by, list_names_that_tests_may_add,
 };
 
+/// Each is more than the one before.
+#[derive(Copy, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum WorkerConstructorUse {
+    #[default]
+    None,
+    Named,
+    HandedOn,
+}
+
+impl WorkerConstructorUse {
+    pub(crate) fn is_named(self) -> bool {
+        self != WorkerConstructorUse::None
+    }
+
+    pub(crate) fn is_handed_on(self) -> bool {
+        self == WorkerConstructorUse::HandedOn
+    }
+
+    fn raise_to(&mut self, seen: WorkerConstructorUse) {
+        *self = seen.max(*self);
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct FileContents {
     pub names: NamedLoads,
     pub worker_starts: Vec<WorkerStart>,
     pub urls_with_code: Vec<Atom>,
+    pub folders_of_templates: Vec<Atom>,
     pub texts_behind_object_urls: Vec<(Atom, Option<Atom>)>,
     pub code_by_levels_above_root: Vec<(usize, Atom, Option<Option<Atom>>)>,
-    pub names_worker_constructor: bool,
-    pub hands_worker_constructor_on: bool,
+    pub worker_constructor: WorkerConstructorUse,
     pub starts_worker_out_of_sight: bool,
     pub node_workers_out_of_sight: Vec<NodeWorkerOutOfSight>,
     pub named_node_workers: Vec<ExprId>,
@@ -107,8 +131,7 @@ pub(crate) struct ProgramContents {
     pub loads_by_unknown_path: bool,
     pub loads_code_on_disk_by_unknown_path: bool,
     pub embeds_addon_as_file: bool,
-    pub names_worker_constructor: bool,
-    pub hands_worker_constructor_on: bool,
+    pub worker_constructor: WorkerConstructorUse,
     pub starts_worker_out_of_sight: bool,
     pub run: RunContents,
     pub any_file_may_become_main_module: bool,
@@ -121,6 +144,22 @@ impl ProgramContents {
 
     pub(crate) fn can_replace_builtin_functions(&self) -> bool {
         !self.replaced_builtins.is_empty()
+    }
+
+    pub(crate) fn can_replace_prototype_functions(&self) -> bool {
+        const LISTED_WHERE_ANY_GLOBAL_MAY_BE_REPLACED: BuiltinId = BuiltinId::Function;
+        [
+            BuiltinId::ObjectGetPrototypeOf,
+            BuiltinId::ObjectSetPrototypeOf,
+            BuiltinId::Process,
+            LISTED_WHERE_ANY_GLOBAL_MAY_BE_REPLACED,
+        ]
+        .iter()
+        .any(|place| {
+            self.replaced_builtins
+                .binary_search(&place.to_wire())
+                .is_ok()
+        })
     }
 
     pub(crate) fn is_followed_worker(&self, file: FileId, at: ExprId) -> bool {
@@ -142,11 +181,15 @@ pub(crate) struct ContentsInput<'a, 's> {
 
 const FILES_LOOKED_AT_IN_A_RUN: usize = 64;
 
-struct LookInput<'a, 's> {
-    files: &'a Files<'s>,
-    is_test_run: bool,
+#[derive(Copy, Clone)]
+struct FilesOfRun<'a> {
     whose: &'a [WhoseFile],
     rejects_uncompiled_code: &'a [bool],
+}
+
+struct LookInput<'a, 's> {
+    files: &'a Files<'s>,
+    run: Option<FilesOfRun<'a>>,
 }
 
 fn mocks_module_that_it_does_not_spell(files: &Files<'_>, file: FileId) -> bool {
@@ -198,8 +241,7 @@ struct FoundInFiles {
     with_imported_replacements: Vec<FileId>,
     any_module_loads_again: bool,
     loads_by_unknown: LoadsByUnknown,
-    names_worker_constructor: bool,
-    hands_worker_constructor_on: bool,
+    worker_constructor: WorkerConstructorUse,
     starts_worker_out_of_sight: bool,
 }
 
@@ -222,8 +264,7 @@ impl FoundInFiles {
             with_imported_replacements: take(&mut self.with_imported_replacements),
             any_module_loads_again: true,
             loads_by_unknown: LoadsByUnknown::all(),
-            names_worker_constructor: true,
-            hands_worker_constructor_on: true,
+            worker_constructor: WorkerConstructorUse::HandedOn,
             starts_worker_out_of_sight: true,
         };
     }
@@ -235,7 +276,9 @@ impl FoundInFiles {
         };
         let (builtins, contents) = (&source.builtins, &source.contents);
         self.names_added.extend_from_slice(builtins.names_added());
-        if input.is_test_run && input.whose[file.idx()] != WhoseFile::OfProduct {
+        if let Some(run) = input.run
+            && run.whose[file.idx()] != WhoseFile::OfProduct
+        {
             (self.replaced_members).extend_from_slice(builtins.replaced_members());
             (self.opened_holders).extend_from_slice(builtins.opened_holders());
             let of_run = &source.of_run;
@@ -248,7 +291,7 @@ impl FoundInFiles {
         let stores_loader_functions = builtins.stores_loader_functions();
         let mocks_any_module =
             builtins.hands_mock_on() || mocks_module_that_it_does_not_spell(files, file);
-        let any_module_loads_again = !input.is_test_run
+        let any_module_loads_again = input.run.is_none()
             && (!builtins.keys_taken_out_of_module_cache().is_empty()
                 || builtins.loses_sight_of_module_cache()
                 || builtins.resets_modules());
@@ -258,7 +301,7 @@ impl FoundInFiles {
             false => {
                 let loads =
                     LoadsByUnknown::new(names.loads_by_unknown_name, names.loads_by_unknown_path);
-                match input.rejects_uncompiled_code.get(file.idx()) {
+                match (input.run).and_then(|run| run.rejects_uncompiled_code.get(file.idx())) {
                     Some(true) => loads - LoadsByUnknown::PATH_OF_CODE_ON_DISK,
                     Some(false) | None => loads,
                 }
@@ -295,8 +338,7 @@ impl FoundInFiles {
             },
             any_module_loads_again,
             loads_by_unknown,
-            names_worker_constructor: contents.names_worker_constructor,
-            hands_worker_constructor_on: contents.hands_worker_constructor_on,
+            worker_constructor: contents.worker_constructor,
             starts_worker_out_of_sight: contents.starts_worker_out_of_sight,
         });
     }
@@ -322,8 +364,7 @@ impl FoundInFiles {
             .append(&mut following.with_imported_replacements);
         self.any_module_loads_again |= following.any_module_loads_again;
         self.loads_by_unknown |= following.loads_by_unknown;
-        self.names_worker_constructor |= following.names_worker_constructor;
-        self.hands_worker_constructor_on |= following.hands_worker_constructor_on;
+        (self.worker_constructor).raise_to(following.worker_constructor);
         self.starts_worker_out_of_sight |= following.starts_worker_out_of_sight;
     }
 }
@@ -565,7 +606,7 @@ pub(crate) fn collect_program_contents(input: ContentsInput<'_, '_>) -> ProgramC
         platform,
         in_parallel,
     } = input;
-    let is_test_run = options.load.runs_tests && !options.aot.checks_only;
+    let is_test_run = options.load.runs_tests() && !options.aot.checks_only;
     let run_input = RunInput {
         files,
         options,
@@ -575,9 +616,10 @@ pub(crate) fn collect_program_contents(input: ContentsInput<'_, '_>) -> ProgramC
     let whose_files = is_test_run.then(|| find_whose_files(&run_input));
     let look_input = LookInput {
         files,
-        is_test_run,
-        whose: whose_files.as_ref().map_or(&[], |(whose, _)| whose),
-        rejects_uncompiled_code: whose_files.as_ref().map_or(&[], |(_, alone)| alone),
+        run: whose_files.as_ref().map(|found| FilesOfRun {
+            whose: &found.whose,
+            rejects_uncompiled_code: &found.rejects_uncompiled_code,
+        }),
     };
     let runs = files.compiled_files().chunks(FILES_LOOKED_AT_IN_A_RUN);
     let mut runs: Vec<(&[FileId], FoundInFiles)> =
@@ -645,7 +687,7 @@ pub(crate) fn collect_program_contents(input: ContentsInput<'_, '_>) -> ProgramC
     let asking = take(&mut all.ask_for_names_that_are_not_listed);
     let added_through_helpers = match asking.is_empty() {
         true => Vec::new(),
-        false => list_names_that_tests_may_add(files, look_input.whose),
+        false => list_names_that_tests_may_add(files, look_input.run.map_or(&[], |run| run.whose)),
     };
     for &file in &asking {
         let Some(source) = parsed_source(files, file) else {
@@ -712,7 +754,7 @@ pub(crate) fn collect_program_contents(input: ContentsInput<'_, '_>) -> ProgramC
         method_that_hands_out_global_object_may_come_out: all
             .method_that_hands_out_global_object_may_come_out,
         any_module_loads_again: match is_test_run {
-            true => run.loads.is_every_file,
+            true => run.loads.is_every_file(),
             false => all.any_module_loads_again,
         },
         loads_by_unknown_name: all.loads_by_unknown.contains(LoadsByUnknown::NAME),
@@ -721,8 +763,7 @@ pub(crate) fn collect_program_contents(input: ContentsInput<'_, '_>) -> ProgramC
             .loads_by_unknown
             .contains(LoadsByUnknown::PATH_OF_CODE_ON_DISK),
         embeds_addon_as_file: embeds_addon_as_file(files),
-        names_worker_constructor: all.names_worker_constructor,
-        hands_worker_constructor_on: all.hands_worker_constructor_on,
+        worker_constructor: all.worker_constructor,
         starts_worker_out_of_sight: all.starts_worker_out_of_sight,
         run,
         any_file_may_become_main_module,

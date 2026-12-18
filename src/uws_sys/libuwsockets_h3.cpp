@@ -53,12 +53,10 @@ bool uws_h3_app_add_server_name(uws_h3_app_t* app, const char* hostname,
     return ((H3App*)app)->addServerNameWithOptions(hostname, options);
 }
 
-us_quic_udp_t* uws_h3_app_listen_with_config(uws_h3_app_t* app, const char* host, uint16_t port, int32_t options)
+us_quic_udp_t* uws_h3_app_listen_with_config(uws_h3_app_t* app, const char* host, uint16_t port, int32_t options,
+    int* error, int* dns_error)
 {
-    std::string h = host && host[0] ? std::string(host) : std::string {};
-    us_quic_udp_t* socket;
-    ((H3App*)app)->listen(h, port, options, [&](us_quic_udp_t* ls) { socket = ls; });
-    return socket;
+    return ((H3App*)app)->listen(host && host[0] ? host : nullptr, port, options, error, dns_error);
 }
 
 int uws_h3_listen_socket_port(us_quic_udp_t* ls) { return us_quic_listen_socket_port(ls); }
@@ -211,6 +209,22 @@ void uws_h3_req_get_header(uws_h3_req_t* req, const us_iovec_t* lower, us_iovec_
 }
 
 #pragma clang attribute pop
+
+struct uws_h3_header_list_t {
+    const us_quic_header_t* ptr;
+    size_t len;
+};
+
+uws_h3_header_list_t uws_h3_req_get_headers(uws_h3_req_t* req)
+{
+    auto headers = ((Http3Request*)req)->getHeaders();
+    return { headers.data(), headers.size() };
+}
+
+void uws_h3_req_get_parameter(uws_h3_req_t* req, unsigned short index, us_iovec_t* dest)
+{
+    ffi_sv(((Http3Request*)req)->getParameter(index), dest);
+}
 
 /* Not always_inline, so that the switch in uws_add_route is not duplicated in every caller. */
 void uws_h3_app_route(uws_h3_app_t* app, uws_route_kind_t kind, const us_iovec_t* pattern, uws_h3_method_handler handler, void* user_data)

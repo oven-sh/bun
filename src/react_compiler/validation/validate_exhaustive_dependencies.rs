@@ -1,10 +1,10 @@
 use crate::collections::{FxHashSet as HashSet, IdBitSet, IdMap, sort_slice_by};
 use crate::diagnostics::{
-    CompilerDiagnostic, CompilerDiagnosticDetail, CompilerSuggestion, CompilerSuggestionOperation,
+    CompilerDiagnostic, CompilerDiagnosticDetail, CompilerSuggestion, CompilerSuggestionKind,
     ErrorCategory, SourceLocation,
 };
 use crate::hir::environment::Environment;
-use crate::hir::environment_config::ExhaustiveEffectDepsMode;
+use crate::hir::environment_config::ExhaustiveDepsReportMode;
 use crate::hir::visitors::{lvalues, operands, terminal_operands, value_lvalues};
 use crate::hir::{
     AstAlloc, BlockId, DependencyPathEntry, HirFunction, HirVec, Identifier, IdentifierId,
@@ -107,10 +107,7 @@ pub(crate) fn validate_exhaustive_dependencies(
 
 /// Whether the function has what the callbacks are for: manual memoization, or an effect to validate.
 fn has_dependencies_to_validate(func: &HirFunction, env: &Environment) -> bool {
-    let validates_effects = !matches!(
-        env.config.validate_exhaustive_effect_dependencies,
-        ExhaustiveEffectDepsMode::Off
-    );
+    let validates_effects = env.config.validate_exhaustive_effect_dependencies.is_some();
     func.body.blocks.values().any(|block| {
         block.instructions.iter().any(|instr_id| {
             match &func.instructions[instr_id.0 as usize].value {
@@ -211,7 +208,7 @@ type Compare = fn(&[u8], &[u8]) -> std::cmp::Ordering;
 struct Callbacks<'a> {
     start_memo: &'a mut Option<StartMemoInfo>,
     validate_memo: bool,
-    validate_effect: ExhaustiveEffectDepsMode,
+    validate_effect: Option<ExhaustiveDepsReportMode>,
     reactive: &'a IdBitSet<IdentifierId>,
     compare: Compare,
     diagnostics: Vec<CompilerDiagnostic>,
@@ -241,15 +238,6 @@ fn is_stable_type(ty: &Type) -> bool {
         ),
         Type::Object { shape_id: Some(id) } => matches!(*id, "BuiltInUseRefId"),
         _ => false,
-    }
-}
-
-fn effect_report_mode(mode: ExhaustiveEffectDepsMode) -> &'static str {
-    match mode {
-        ExhaustiveEffectDepsMode::All => "all",
-        ExhaustiveEffectDepsMode::MissingOnly => "missing-only",
-        ExhaustiveEffectDepsMode::ExtraOnly => "extra-only",
-        ExhaustiveEffectDepsMode::Off => unreachable!(),
     }
 }
 
@@ -898,7 +886,7 @@ fn collect_dependencies(
                                     cb.compare,
                                     sm.deps_loc.unwrap_or(None),
                                     ErrorCategory::MemoDependencies,
-                                    "all",
+                                    ExhaustiveDepsReportMode::All,
                                     identifiers,
                                     types,
                                 )?;
@@ -955,7 +943,7 @@ fn collect_dependencies(
                     if let Some(cb) = callbacks.as_mut() {
                         let callee_ty = get_identifier_type(callee.identifier, identifiers, types);
                         if is_effect_hook(callee_ty)
-                            && !matches!(cb.validate_effect, ExhaustiveEffectDepsMode::Off)
+                            && let Some(effect_report_mode) = cb.validate_effect
                         {
                             if args.len() >= 2 {
                                 let fn_arg = match &args[0] {
@@ -981,8 +969,6 @@ fn collect_dependencies(
                                         }),
                                     ) = (fn_deps, manual_deps)
                                     {
-                                        let effect_report_mode =
-                                            effect_report_mode(cb.validate_effect);
                                         // Convert manual deps to ManualMemoDependency format
                                         let manual_memo_deps: Vec<ManualMemoDependency> =
                                             manual_dep_list
@@ -1067,7 +1053,7 @@ fn collect_dependencies(
                     if let Some(cb) = callbacks.as_mut() {
                         let prop_ty = get_identifier_type(property.identifier, identifiers, types);
                         if is_effect_hook(prop_ty)
-                            && !matches!(cb.validate_effect, ExhaustiveEffectDepsMode::Off)
+                            && let Some(effect_report_mode) = cb.validate_effect
                         {
                             if args.len() >= 2 {
                                 let fn_arg = match &args[0] {
@@ -1093,8 +1079,6 @@ fn collect_dependencies(
                                         }),
                                     ) = (fn_deps, manual_deps)
                                     {
-                                        let effect_report_mode =
-                                            effect_report_mode(cb.validate_effect);
                                         let manual_memo_deps: Vec<ManualMemoDependency> =
                                             manual_dep_list
                                                 .iter()
@@ -1229,7 +1213,7 @@ fn validate_dependencies(
     compare: Compare,
     manual_memo_loc: Option<SourceLocation>,
     category: ErrorCategory,
-    exhaustive_deps_report_mode: &str,
+    exhaustive_deps_report_mode: ExhaustiveDepsReportMode,
     identifiers: &[Identifier],
     types: &[Type],
 ) -> Result<Option<CompilerDiagnostic>, CompilerDiagnostic> {
@@ -1401,19 +1385,11 @@ fn validate_dependencies(
         extra.push(dep);
     }
 
-    // Filter based on report mode
-    let filtered_missing: Vec<&InferredDependency> = if exhaustive_deps_report_mode == "extra-only"
-    {
-        Vec::new()
-    } else {
-        missing
+    let (filtered_missing, filtered_extra) = match exhaustive_deps_report_mode {
+        ExhaustiveDepsReportMode::All => (missing, extra),
+        ExhaustiveDepsReportMode::MissingOnly => (missing, Vec::new()),
+        ExhaustiveDepsReportMode::ExtraOnly => (Vec::new(), extra),
     };
-    let filtered_extra: Vec<&ManualMemoDependency> =
-        if exhaustive_deps_report_mode == "missing-only" {
-            Vec::new()
-        } else {
-            extra
-        };
 
     if filtered_missing.is_empty() && filtered_extra.is_empty() {
         return Ok(None);
@@ -1442,10 +1418,8 @@ fn validate_dependencies(
                 .join(", ")
         );
         Some(CompilerSuggestion {
-            op: CompilerSuggestionOperation::Replace,
             range: (start_index as usize, end_index as usize),
-            description: "Update dependencies".to_string(),
-            text: Some(text),
+            kind: CompilerSuggestionKind::UpdateDependencies(text),
         })
     });
 
@@ -1562,7 +1536,7 @@ fn validate_dependencies(
     // (matches TS: only adds hint when suggestion != null, using suggestion.text)
     if let Some(ref suggestions) = diagnostic.suggestions {
         if let Some(suggestion) = suggestions.first() {
-            if let Some(ref text) = suggestion.text {
+            if let CompilerSuggestionKind::UpdateDependencies(ref text) = suggestion.kind {
                 diagnostic.details.push(CompilerDiagnosticDetail::Hint {
                     message: format!("Inferred dependencies: `{text}`"),
                 });

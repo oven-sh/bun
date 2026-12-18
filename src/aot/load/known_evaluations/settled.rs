@@ -11,7 +11,7 @@ use bun_sema::hir::{
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
-use super::values::{EnvironmentId, Global, Object, ObjectId, Value};
+use super::values::{EnvironmentId, Global, Object, ObjectId, ObjectKind, Value};
 use super::{end_of_body, start_of_code, strings};
 use crate::builtins::id::BuiltinId;
 use crate::builtins::table;
@@ -331,7 +331,7 @@ impl Settler<'_, '_> {
             let text = atoms.intern(text);
             let is_function = |root: ExprId| matches!(hir[root].kind, ExprKind::Fn(_));
             known.any(|it| {
-                !it.is_in_global_scope
+                !it.is_in_global_scope()
                     && !it.is_called()
                     && is_function(hir.skip_type_assertions(it.function))
                     && hir.ids(it.arguments).next() == Some(text)
@@ -565,7 +565,8 @@ impl Settler<'_, '_> {
         match value {
             Value::Object(id) => {
                 let object = &self.objects[id.0];
-                (object.is_array && !object.is_open).then(|| object.elements.clone())
+                (object.kind == ObjectKind::Array && !object.is_open)
+                    .then(|| object.elements.clone())
             }
             _ => None,
         }
@@ -777,7 +778,7 @@ impl Settler<'_, '_> {
                 let mut index = 0;
                 loop {
                     let object = &self.objects[id.0];
-                    if object.is_open || !object.is_array {
+                    if object.is_open || object.kind != ObjectKind::Array {
                         return None;
                     }
                     let Some(value) = object.elements.get(index).cloned() else {
@@ -799,7 +800,7 @@ impl Settler<'_, '_> {
                 let Value::Object(id) = self.expression(expr)? else {
                     return None;
                 };
-                if self.objects[id.0].is_array {
+                if self.objects[id.0].kind == ObjectKind::Array {
                     return None;
                 }
                 let keys = self.objects[id.0].keys()?;
@@ -1085,7 +1086,7 @@ impl Settler<'_, '_> {
     /// It may be any value that the object holds, or call a getter that the program has added to arrays.
     fn unknown_property(&mut self, object: &Value) -> Value {
         match object {
-            Value::Object(id) if self.objects[id.0].is_array => self.lose(object),
+            Value::Object(id) if self.objects[id.0].kind == ObjectKind::Array => self.lose(object),
             Value::Object(id) => {
                 for (_, value) in self.objects[id.0].properties.clone() {
                     self.lose(&value);
@@ -1099,7 +1100,7 @@ impl Settler<'_, '_> {
     fn property(&mut self, object: &Value, key: &[u8]) -> Value {
         match object {
             Value::Object(id)
-                if self.objects[id.0].is_array
+                if self.objects[id.0].kind == ObjectKind::Array
                     && key != b"length"
                     && Object::index_of_key(key).is_none() =>
             {
@@ -1426,7 +1427,7 @@ impl Settler<'_, '_> {
         let written = hir.written_args(call);
         if self.evals.calls.contains(&call) {
             let args = self.arguments(written)??;
-            let (Value::String(text), others) = (args.first()?, &args[1..]) else {
+            let (Value::String(text), others) = args.split_first()? else {
                 return None;
             };
             self.found.push((call, Rc::clone(text)));
@@ -1579,7 +1580,9 @@ impl Settler<'_, '_> {
                 }
                 Some(value)
             }
-            Value::Object(id) if self.objects[id.0].is_array && !self.objects[id.0].is_open => {
+            Value::Object(id)
+                if self.objects[id.0].kind == ObjectKind::Array && !self.objects[id.0].is_open =>
+            {
                 self.call_array_method(*id, name, args)
             }
             _ => Some(None),
@@ -1592,16 +1595,16 @@ impl Settler<'_, '_> {
         replaces_all: bool,
         args: &[Value],
     ) -> Option<Option<Value>> {
-        let (literal, is_global) = match args {
-            [Value::String(literal), _] if !literal.is_empty() => {
-                (Rc::clone(literal), replaces_all)
+        let (literal, is_global, replacement) = match args {
+            [Value::String(literal), replacement] if !literal.is_empty() => {
+                (Rc::clone(literal), replaces_all, replacement)
             }
-            [Value::Pattern(pattern), _] if pattern.is_global || !replaces_all => {
-                (Rc::clone(&pattern.literal), pattern.is_global)
+            [Value::Pattern(pattern), replacement] if pattern.is_global || !replaces_all => {
+                (Rc::clone(&pattern.literal), pattern.is_global, replacement)
             }
             _ => return Some(None),
         };
-        let Some(replacement) = args[1].to_text() else {
+        let Some(replacement) = replacement.to_text() else {
             return Some(None);
         };
         let Some(replacement) = strings::expand_replacement(&replacement, &literal) else {

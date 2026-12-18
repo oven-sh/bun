@@ -16,6 +16,7 @@ var ObjectAssign = Object.assign;
 const ObjectKeys = Object.keys;
 var BufferConcat = Buffer.concat;
 var BufferIsEncoding = Buffer.isEncoding;
+const BufferPrototypeUtf8Slice = Buffer.prototype.utf8Slice;
 
 var kEmptyObject = ObjectCreate(null);
 let signals;
@@ -681,7 +682,11 @@ function spawnSync(file, args, options?): SpawnSyncResult {
 
   return result;
 }
-const moduleToForkInExecutable: (path: string) => string | undefined = $bindgen(
+const moduleToForkInExecutable: (
+  path: string,
+  cwd: string | undefined,
+  hasBeBun: boolean,
+) => { ownModule?: string[]; scriptOnDisk?: string; needsBeBun: boolean } | undefined = $bindgen(
   "node_util_binding.bind.ts",
   "moduleToForkInExecutable",
 );
@@ -840,17 +845,20 @@ function fork(modulePath, args: string[] | Record<string, unknown> | null = [], 
   }
 
   const env = options.env || process.env;
-  // With BUN_BE_BUN=1 an executable is `bun`, which takes the path of a file.
-  const ownModule =
-    typeof modulePath === "string" && options.execPath === process.execPath && !env.BUN_BE_BUN
-      ? moduleToForkInExecutable(modulePath)
+  const cwd = options.cwd != null ? getValidatedPath(options.cwd, "options.cwd") : undefined;
+  const inExecutable =
+    typeof modulePath === "string" && options.execPath === process.execPath
+      ? moduleToForkInExecutable(
+          modulePath,
+          isUint8Array(cwd) ? BufferPrototypeUtf8Slice.$call(cwd) : cwd,
+          !!env.BUN_BE_BUN,
+        )
       : undefined;
-  if (ownModule) {
-    args = ["--bun-fork=" + ownModule, ...(args as string[])];
-  } else {
-    if (ownModule === "") options.env = { ...env, BUN_BE_BUN: "1" };
-    args = [...execArgv, modulePath, ...(args as string[])];
-  }
+  if (inExecutable?.needsBeBun) options.env = { ...env, BUN_BE_BUN: "1" };
+  args = [
+    ...(inExecutable?.ownModule ?? [...execArgv, inExecutable?.scriptOnDisk ?? modulePath]),
+    ...(args as string[]),
+  ];
 
   if (typeof options.stdio === "string") {
     options.stdio = stdioStringToArray(options.stdio, "ipc");
@@ -1578,14 +1586,16 @@ class ChildProcess extends EventEmitter {
     } catch (ex) {
       const publishes = spawnErrorChannel.hasSubscribers && this.#handle === undefined;
       const exCode =
-        ex != null && typeof ex === "object" && Object.hasOwn(ex, "code") ? (ex as SystemError).code : undefined;
+        ex != null && typeof ex === "object" && ObjectHasOwn(ex, "code") ? (ex as SystemError).code : undefined;
       if (
         // node sends these errors on the next tick rather than throwing
         exCode === "EACCES" ||
         exCode === "EAGAIN" ||
         exCode === "EMFILE" ||
         exCode === "ENFILE" ||
-        exCode === "ENOENT"
+        exCode === "ENOENT" ||
+        // Bun alone has these, of any code: a program in an executable can't be written to `dest`, where it would start from.
+        (exCode !== undefined && ObjectHasOwn(ex as object, "dest"))
       ) {
         this.#handle = null;
         (ex as SystemError).syscall = "spawn " + this.spawnfile;

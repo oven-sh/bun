@@ -61,6 +61,12 @@ enum PlaceOfKeys {
     Object(ExprId),
 }
 
+#[derive(Copy, Clone)]
+enum FunctionOrClass {
+    Function(FnId),
+    Class(ClassId),
+}
+
 #[derive(Default)]
 struct WalkOverKeys {
     pending: SmallVec<[PlaceOfKeys; 4]>,
@@ -127,12 +133,6 @@ fn is_test_hook(id: BuiltinId) -> bool {
             .contains(&Some(table::entry(id).name))
 }
 
-fn mocks_modules(object: BuiltinId) -> bool {
-    let mut members = table::members(object).iter();
-    object == table::canonical_id(BuiltinId::BunTestMock)
-        || members.any(|&member| table::resets_modules(member))
-}
-
 pub(super) fn writes_on_first_operand(function: BuiltinId) -> bool {
     matches!(
         find_writer(function),
@@ -180,7 +180,8 @@ fn find_writer(function: BuiltinId) -> Option<Writer> {
                 Writer::SystemTime
             } else if names.isolate_modules.contains(&name) {
                 Writer::LoadedModules
-            } else if names.mock_module.contains(&name) && holder.is_some_and(mocks_modules) {
+            } else if names.mock_module.contains(&name) && holder.is_some_and(table::mocks_modules)
+            {
                 Writer::MockedModules
             } else {
                 return None;
@@ -386,7 +387,7 @@ impl WritesFound {
                 continue;
             }
             self.runner_objects_out_of_sight.push(reached);
-            self.hands_mock_on |= mocks_modules(reached);
+            self.hands_mock_on |= table::mocks_modules(reached);
             if holds_matchers {
                 self.note_writer_out_of_sight(Writer::Matchers);
                 continue;
@@ -1325,29 +1326,29 @@ impl Resolver<'_, '_> {
         true
     }
 
-    fn find_declaration_behind(&self, name: ExprId) -> (Option<FnId>, Option<ClassId>) {
+    fn find_declaration_behind(&self, name: ExprId) -> Option<FunctionOrClass> {
         let (hir, bound) = (self.input.hir, self.input.bound);
         let name = hir.skip_type_assertions(name);
         let (ExprKind::Ident(_), Binding::Symbol(symbol)) = (hir[name].kind, bound.binding(name))
         else {
-            return (None, None);
+            return None;
         };
         match *bound.symbol(symbol).decls {
-            [Decl::Fn(function)] => return (Some(function), None),
-            [Decl::Class(class)] => return (None, Some(class)),
+            [Decl::Fn(function)] => return Some(FunctionOrClass::Function(function)),
+            [Decl::Class(class)] => return Some(FunctionOrClass::Class(class)),
             _ => {}
         }
         if !self.is_stable(symbol) {
-            return (None, None);
+            return None;
         }
         let BindingInitializer::Expression(initializer) = bound.binding_initializer(hir, symbol)
         else {
-            return (None, None);
+            return None;
         };
         match hir[hir.skip_type_assertions(initializer)].kind {
-            ExprKind::Fn(function) => (Some(function), None),
-            ExprKind::Class(class) => (None, Some(class)),
-            _ => (None, None),
+            ExprKind::Fn(function) => Some(FunctionOrClass::Function(function)),
+            ExprKind::Class(class) => Some(FunctionOrClass::Class(class)),
+            _ => None,
         }
     }
 
@@ -1410,14 +1411,18 @@ impl Resolver<'_, '_> {
                 }
                 Some(_) => false,
                 None => {
-                    if let (Some(function), _) = self.find_declaration_behind(hir[call].callee) {
+                    if let Some(FunctionOrClass::Function(function)) =
+                        self.find_declaration_behind(hir[call].callee)
+                    {
                         self.push_values_returned_by(function, &mut walk.pending);
                     }
                     false
                 }
             },
             ExprKind::New(call) => {
-                if let (_, Some(class)) = self.find_declaration_behind(hir[call].callee) {
+                if let Some(FunctionOrClass::Class(class)) =
+                    self.find_declaration_behind(hir[call].callee)
+                {
                     let members = hir[class].members.iter().map(|it| hir[it]);
                     walk.keys.extend(members.filter_map(|it| match it.key {
                         PropKey::Name(name)

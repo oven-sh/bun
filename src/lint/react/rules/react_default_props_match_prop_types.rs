@@ -1,7 +1,8 @@
 use crate::util_components::Components;
-use crate::util_components_list::{DeclaredPropTypes, DefaultProps};
+use crate::util_components_list::{DeclaredPropTypes, DefaultProps, Requirement};
 use crate::util_default_props::defaults;
-use crate::util_prop_types::{declared, is_in_object_prototype};
+use crate::util_prop_types::declared;
+use bun_core::lexer_tables::is_in_object_prototype;
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
 use std::borrow::Cow;
@@ -66,7 +67,7 @@ impl DefaultPropsMatchPropTypes {
         }
         for (default_prop_name, node) in default_props {
             let message = match prop_types.get(default_prop_name) {
-                Some(prop) if self.allow_required_defaults || prop.is_required != Some(true) => continue,
+                Some(prop) if self.allow_required_defaults || prop.requirement != Requirement::Required => continue,
                 Some(_) => REQUIRED_HAS_DEFAULT,
                 // `propTypes[name]` finds a function inherited from `Object.prototype`.
                 None if is_in_object_prototype(default_prop_name) => continue,

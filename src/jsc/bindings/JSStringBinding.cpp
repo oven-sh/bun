@@ -2,6 +2,7 @@
 
 #include "Bindgen/IDLConvert.h"
 #include "BunString.h"
+#include "CanStayInClone.h"
 #include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/StringConstructor.h>
 #include <wtf/UnalignedAccess.h>
@@ -13,6 +14,8 @@ using namespace JSC;
 extern "C" const StringImpl* JSC__JSString__tryGetValueImpl(JSString* string) { return string->tryGetValueImpl(); }
 
 extern "C" bool JSC__JSString__isEmpty(JSString* string) { return !string->length(); }
+extern "C" uint32_t JSC__JSString__lengthIfLatin1Rope(JSString* string) { return string->isNonSubstringRope() && string->is8Bit() ? string->length() : 0; }
+extern "C" void JSC__JSString__iterate(JSString* string, jsstring_iterator* iterator) { string->value(iterator); }
 
 extern "C" uintptr_t JSC__JSString__addressOfAtom(JSString* string)
 {
@@ -61,11 +64,7 @@ extern "C" JSString* JSC__JSValue__toUSVString(EncodedJSValue value, JSGlobalObj
     return WebCore::convert<Bun::Bindgen::IDLRawUSVString>(*globalObject, JSValue::decode(value));
 }
 
-extern "C" bool JSC__JSString__ownsItsCharacters(JSString* string)
-{
-    auto* impl = string->tryGetValueImpl();
-    return impl && !impl->isSubString();
-}
+extern "C" bool JSC__JSString__ownsItsCharacters(JSString* string) { return ownsItsCharacters(string); }
 
 extern "C" StringImpl* JSC__Identifier__latin1AtomFor(JSGlobalObject* globalObject, StringImpl& string)
 {
@@ -112,6 +111,55 @@ extern "C" EncodedJSValue JSC__JSString__createByCopying(JSGlobalObject* globalO
     else
         copyFirstAndLast<uint16_t>(to, characters, byteLength);
     return JSValue::encode(jsNontrivialString(globalObject->vm(), String(WTF::move(impl))));
+}
+
+extern "C" JSString* JSC__JSString__concat(JSGlobalObject* globalObject, JSString* first, JSString* second, JSString* third)
+{
+    return jsString(globalObject, first, second, third);
+}
+
+extern "C" int32_t JSC__JSString__toInt32(JSString* string, JSGlobalObject* globalObject)
+{
+    return JSValue(string).toInt32(globalObject);
+}
+
+extern "C" StringImpl* JSC__JSValue__toStringImpl(EncodedJSValue value, JSGlobalObject* globalObject)
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    String string = JSValue::decode(value).toWTFString(globalObject);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    return string.releaseImpl().leakRef();
+}
+
+extern "C" EncodedJSValue JSC__JSString__adopt(JSGlobalObject* globalObject, StringImpl* string)
+{
+    return JSValue::encode(jsString(globalObject->vm(), String(adoptRef(*string))));
+}
+
+// It refs `string` before it allocates.
+extern "C" EncodedJSValue JSC__JSString__createSharing(JSGlobalObject* globalObject, StringImpl& string)
+{
+    size_t cost = string.cost();
+    JSString* result = jsOwnedStringKeepingImpl(globalObject->vm(), string);
+    globalObject->vm().heap.reportExtraMemoryAllocated(result, cost);
+    return JSValue::encode(result);
+}
+
+extern "C" JSString* JSC__JSString__createFromCodeUnit(JSGlobalObject* globalObject, char16_t unit)
+{
+    return jsSingleCharacterString(globalObject->vm(), unit);
+}
+
+// This and the next are the cache of jsStringWithCache().
+extern "C" EncodedJSValue JSC__JSString__cachedFor(JSGlobalObject* globalObject, StringImpl& string)
+{
+    auto* last = globalObject->vm().lastCachedString.get();
+    return last && last->getValueImpl() == &string ? JSValue::encode(last) : EncodedJSValue {};
+}
+
+extern "C" void JSC__JSString__cache(JSGlobalObject* globalObject, EncodedJSValue string)
+{
+    globalObject->vm().lastCachedString.setWithoutWriteBarrier(asString(JSValue::decode(string)));
 }
 
 // Another holder has been charged for it, but now this heap keeps it alive, too.

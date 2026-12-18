@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
+import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { itBundled } from "../expectBundled";
 
@@ -78,28 +79,192 @@ describe("css", () => {
     entryPoints: ["/foo-entry.js", "/bar-entry.js"],
     splitting: true,
     outdir: "/out",
-
+    run: ["foo", "bar"].map(name => ({ file: `/out/${name}-entry.js`, stdout: `{\n  baz: "baz_I7o34g",\n}` })),
     onAfterBundle(api) {
-      api.expectFile("/out/foo-entry.js").toMatchInlineSnapshot(`
-        "// common.module.css
-        var common_module_default = {
-          baz: "baz_I7o34g"
-        };
+      const scripts = readdirSync(api.outdir).filter(name => name.endsWith(".js"));
+      expect(scripts.sort()).toEqual(["bar-entry.js", "foo-entry.js"]);
+    },
+  });
 
-        // foo-entry.js
-        console.log(common_module_default);
-        "
-      `);
-      api.expectFile("/out/bar-entry.js").toMatchInlineSnapshot(`
-        "// common.module.css
-        var common_module_default = {
-          baz: "baz_I7o34g"
-        };
+  for (const minifyIdentifiers of [false, true]) {
+    const suffix = minifyIdentifiers ? "Minified" : "";
+    itBundled(`css-module/SharedModuleKeepsTheOrderOfSideEffects${suffix}`, {
+      files: {
+        "/a.js": `import "./setup.js"; import "./widget.js";`,
+        "/b.js": `import "./setup.js"; import "./widget.js";`,
+        "/c.js": `import "./widget.js";`,
+        "/setup.js": `import styles from "./common.module.css"; console.log("setup", styles.baz);`,
+        "/widget.js": `import { baz } from "./common.module.css"; console.log("widget", baz);`,
+        "/common.module.css": `.baz { color: red }`,
+      },
+      entryPoints: ["/a.js", "/b.js", "/c.js"],
+      splitting: true,
+      minifyIdentifiers,
+      outdir: "/out",
+      run: { file: "/out/a.js", stdout: "setup baz_I7o34g\nwidget baz_I7o34g" },
+    });
 
-        // bar-entry.js
-        console.log(common_module_default);
-        "
-      `);
+    itBundled(`css-module/SharedModuleStaysOutOfTheEntryChunk${suffix}`, {
+      files: {
+        "/entry.js": `import { show } from "./lib.js"; import("./a.js").then(() => import("./b.js")); show("entry");`,
+        "/lib.js": `export const show = console.log; globalThis.padding = "${Buffer.alloc(4096, "x")}";`,
+        "/a.js": `import { show } from "./lib.js"; import styles from "./common.module.css"; show(styles.baz);`,
+        "/b.js": `import { show } from "./lib.js"; import styles from "./common.module.css"; show(styles.baz);`,
+        "/common.module.css": `.baz { color: red }`,
+      },
+      splitting: true,
+      minifyIdentifiers,
+      minChunkSize: 16384,
+      outdir: "/out",
+      run: { file: "/out/entry.js", stdout: "entry\nbaz_I7o34g\nbaz_I7o34g" },
+      onAfterBundle(api) {
+        const scripts = readdirSync(api.outdir).filter(name => name.endsWith(".js"));
+        const withNames = scripts.filter(name => api.readFile(`/out/${name}`).includes("baz_I7o34g"));
+        expect(withNames.map(name => name.split("-")[0]).sort()).toEqual(["a", "b"]);
+      },
+    });
+
+    itBundled(`css-module/SharedModuleExportedByAnImportedEntryPoint${suffix}`, {
+      files: {
+        "/a.js": `export { default as styles } from "./common.module.css"; console.log("a");`,
+        "/b.js": `import { styles } from "./a.js"; console.log(styles.baz);`,
+        "/common.module.css": `.baz { color: red }`,
+      },
+      runtimeFiles: {
+        "/test.js": `import { styles } from "./out/a.js"; import "./out/b.js"; console.log(styles.baz);`,
+      },
+      entryPoints: ["/a.js", "/b.js"],
+      splitting: true,
+      minifyIdentifiers,
+      outdir: "/out",
+      run: { file: "/test.js", stdout: "a\nbaz_I7o34g\nbaz_I7o34g" },
+    });
+  }
+
+  for (const [mode, options] of Object.entries({
+    "": {},
+    Minified: { minifyIdentifiers: true, minifySyntax: true },
+    CommonJS: { format: "cjs" },
+    Splitting: { splitting: true },
+  } as const)) {
+    for (const [name, entry] of Object.entries({
+      Namespace: `import * as ns from "./common.module.css"; show({ ...ns }, { ...ns }.default);`,
+      ReExport: `import * as ns from "./again.js"; show({ ...ns }, { ...ns.all });`,
+      Require: `import styles from "./common.module.css"; show(require("./common.module.css"), styles);`,
+      DynamicImport: `import("./common.module.css").then(ns => show(ns, ns.default));`,
+      WrappedImporter: `const ns = require("./again.js"); show(ns, ns.all);`,
+    })) {
+      itBundled(`css-module/${name}${mode}`, {
+        ...options,
+        files: {
+          "/entry.js": `${entry} function show(a, b) { console.log(a.baz, b.baz); }`,
+          "/again.js": `export { baz } from "./common.module.css"; export * as all from "./common.module.css";`,
+          "/common.module.css": `.baz { color: red }`,
+        },
+        outdir: "/out",
+        run: { file: "/out/entry.js", stdout: "baz_I7o34g baz_I7o34g" },
+        onAfterBundle: api => api.expectFile("/out/entry.css").toContain(".baz_I7o34g"),
+      });
+    }
+  }
+
+  for (const [loader, extension, css, exports] of [
+    ["local-css", ".css", ".a_H .b .c_H{animation:1s d_H}@keyframes d_H{}", { a: "a_H", c: "c_H", d: "d_H" }],
+    ["global-css", ".module.css", ".a .b .c_H{animation:1s d}@keyframes d{}", { c: "c_H" }],
+  ] as const) {
+    const unhash = (text: string) => text.replace(/_[\w-]{6}/g, "_H").trim();
+    const contents = `.a :global(.b) :local(.c) { animation: 1s d } @keyframes d {}`;
+    const files = {
+      "/entry.js": `import styles from "./styles${extension}"; console.log(JSON.stringify(styles));`,
+      [`/styles${extension}`]: contents,
+    };
+    const plugin: Bun.BunPlugin = {
+      name: loader,
+      setup: build => void build.onLoad({ filter: /\.css$/ }, () => ({ contents, loader })),
+    };
+    for (const [name, options] of Object.entries({
+      cli: { backend: "cli" as const, loader: { [extension]: loader } },
+      api: { backend: "api" as const, loader: { [extension]: loader } },
+      plugin: { backend: "api" as const, plugins: [plugin] },
+    })) {
+      itBundled(`css-module/loader-${loader}-${name}`, {
+        ...options,
+        files,
+        outdir: "/out",
+        minifyWhitespace: true,
+        onAfterBundle: api => expect(unhash(api.readFile("/out/entry.css"))).toBe(css),
+        run: { file: "/out/entry.js", validate: ({ stdout }) => expect(JSON.parse(unhash(stdout))).toEqual(exports) },
+      });
+    }
+
+    test.concurrent.each([
+      ["bun run", ["run"], "entry.js", JSON.stringify(exports)],
+      ["--no-bundle", ["build", "--no-bundle", "--minify-whitespace"], `styles${extension}`, css],
+    ])(`${loader} with %s`, async (_, command, file, expected) => {
+      using dir = tempDir("css-module-loader", { "entry.js": files["/entry.js"], [`styles${extension}`]: contents });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), ...command, `--loader=${extension}:${loader}`, file],
+        env: bunEnv,
+        cwd: String(dir),
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout: unhash(stdout), stderr, exitCode }).toEqual({ stdout: expected, stderr: "", exitCode: 0 });
+    });
+  }
+
+  itBundled("css-module/StringExportNames", {
+    files: {
+      "/entry.js": `import * as ns from "./common.module.css"; import { "a-b" as ab } from "./common.module.css";
+        console.log(ns["a-b"], { ...ns }["a-b"], ab);`,
+      "/common.module.css": `.a-b { color: red }`,
+    },
+    outdir: "/out",
+    run: { file: "/out/entry.js", stdout: "a-b_I7o34g a-b_I7o34g a-b_I7o34g" },
+  });
+
+  itBundled("css-module/DynamicImportOfAnEntryPoint", {
+    files: {
+      "/entry.js": `console.log((await import("./common.module.css")).baz, (await import("./plain.css")).default);`,
+      "/common.module.css": `.baz { color: red }`,
+      "/plain.css": `.plain { color: red }`,
+    },
+    entryPoints: ["/entry.js", "/common.module.css"],
+    splitting: true,
+    outdir: "/out",
+    run: { file: "/out/entry.js", stdout: "baz_I7o34g {}" },
+    onAfterBundle(api) {
+      api.expectFile("/out/entry.js").not.toMatch(/import\("[^"]*\.css"\)/);
+      api.expectFile("/out/common.module.css").toContain(".baz_I7o34g");
+    },
+  });
+
+  test.concurrent("the metafile has one input for a style sheet that JavaScript imports", async () => {
+    using dir = tempDir("css-module-metafile", {
+      "entry.js": `console.log(require("./a.module.css"));`,
+      "a.module.css": `.a{top:0}`,
+    });
+    const { metafile } = await Bun.build({ entrypoints: [join(String(dir), "entry.js")], metafile: true });
+    const input = Object.keys(metafile!.inputs).find(path => path.endsWith("a.module.css"))!;
+    expect(metafile!.inputs[input].bytes).toBe(9);
+    expect(Object.values(metafile!.outputs).map(output => output.inputs[input]?.bytesInOutput > 0)).toEqual([
+      true,
+      true,
+    ]);
+  });
+
+  itBundled("css-module/SharedBareImportNeedsNoChunk", {
+    files: {
+      "/foo.js": `import "./common.module.css";`,
+      "/bar.js": `import "./common.module.css";`,
+      "/common.module.css": `.baz { color: red }`,
+    },
+    entryPoints: ["/foo.js", "/bar.js"],
+    splitting: true,
+    outdir: "/out",
+    onAfterBundle(api) {
+      const scripts = readdirSync(api.outdir).filter(name => name.endsWith(".js"));
+      expect(scripts.sort()).toEqual(["bar.js", "foo.js"]);
     },
   });
 
@@ -732,21 +897,6 @@ test("a resolve error in CSS covers the whole url() and composes path", async ()
 });
 
 describe("bare :global", () => {
-  itBundled("css-module/BareGlobalPseudoClassIsAnError", {
-    files: {
-      "/index.module.css": /* css */ `
-      :global.foo {
-        color: red;
-      }
-      `,
-    },
-    outdir: "/out",
-    entryPoints: ["/index.module.css"],
-    bundleErrors: {
-      "/index.module.css": ["CSS module class: 'global' is currently not supported."],
-    },
-  });
-
   // react-datepicker ships such a file.
   itBundled("css-module/BareGlobalPseudoClassInPlainCss", {
     files: {
@@ -862,7 +1012,6 @@ describe("css modules", () => {
       css: `.wrapper { @apply flex; & cite { @apply text-base; } } .hidden { @mixin larger-than $x { display: none } }`,
       out: `.wrapper_H { @apply flex; } .wrapper_H cite { @apply text-base; } .hidden_H { @mixin larger-than $x { display: none } }`,
       styles: { wrapper: "wrapper_H", hidden: "hidden_H" },
-      logs: ["@apply", "@apply", "@mixin"].map(name => `invalid @ rule encountered: '${name}'`),
     },
     {
       name: ":local() inside :global()",
@@ -883,12 +1032,50 @@ describe("css modules", () => {
       styles: { a: "a_H", b: "b_H", n: "n_H" },
     },
     {
+      name: "a bare :global or :local needs no space around it",
+      css: `:global.g, .a:global.h:local.b, .a:global .i, :local.c, .a :global > .j { color: red }`,
+      out: `.g, .a_H.h.b_H, .a_H .i, .c_H, .a_H > .j { color: red; }`,
+      styles: { a: "a_H", b: "b_H", c: "c_H" },
+    },
+    {
+      name: "a :global block is a part of the block around it",
+      css: `.a { top: 0; :global { left: 0; .g { top: 1px } :local { .b { top: 2px } } } .c { top: 3px } }
+        :global { .h { top: 4px } @keyframes spin { to { top: 0 } } } .d { top: 5px }`,
+      out: `.a_H { top: 0; left: 0; } .a_H .g { top: 1px; } .a_H .b_H { top: 2px; } .a_H .c_H { top: 3px; } .h { top: 4px; } @keyframes spin { to { top: 0; } } .d_H { top: 5px; }`,
+      styles: { a: "a_H", b: "b_H", c: "c_H", d: "d_H" },
+    },
+    {
+      name: "a bare :global at the end of the selector makes the block global",
+      css: `.a :global { .g { top: 0 } } .b { :global > .h { top: 1px } }`,
+      out: `.a_H .g { top: 0; } .b_H > .h { top: 1px; }`,
+      styles: { a: "a_H", b: "b_H" },
+    },
+    {
+      name: "names in the values of a :global block",
+      css: `.a { :global { animation: 1s spin; view-transition-name: hero; composes: g } } .b { animation: 1s spin }
+        :global { ::view-transition-old(hero) { top: 0 } }`,
+      out: `.a_H { animation: 1s spin; view-transition-name: hero; } .b_H { animation: 1s spin_H; } ::view-transition-old(hero) { top: 0; }`,
+      styles: { a: "g a_H", b: "b_H" },
+    },
+    {
       name: "view transition names and classes inside :global()",
       css: `:global(::view-transition-old(root)) { opacity: 0 }
         :global(::view-transition-group(*.card)) { top: 0 }
         ::view-transition-new(hero) { opacity: 1 }`,
       out: `::view-transition-old(root) { opacity: 0; } ::view-transition-group(*.card) { top: 0; } ::view-transition-new(hero_H) { opacity: 1; }`,
       styles: {},
+    },
+    {
+      name: "a view transition name after a bare :global matches its declaration",
+      css: `:global .g { view-transition-name: hero } :global .h::view-transition-old(hero) { top: 0 } :global ::view-transition-new(root) { top: 1px }`,
+      out: `.g { view-transition-name: hero_H; } .h::view-transition-old(hero_H) { top: 0; } ::view-transition-new(root) { top: 1px; }`,
+      styles: {},
+    },
+    {
+      name: "the name in env() is global",
+      css: `.a { top: env(titlebar-area-height) }`,
+      out: `.a_H { top: env(titlebar-area-height); }`,
+      styles: { a: "a_H" },
     },
     {
       name: "a container name is global in the declaration and in the query",
@@ -919,7 +1106,6 @@ describe("css modules", () => {
     {
       name: "in a nested rule, then in the rule that holds it",
       css: `.c { color: red } .a { .z { composes: c; color: blue } composes: c }`,
-      styles: { c: "c_H", a: "c_H a_H", z: "z_H" },
       logs: [nested],
     },
     {
@@ -931,23 +1117,32 @@ describe("css modules", () => {
     {
       name: "in @media inside a rule",
       css: `.c { color: red } .a { @media print { composes: c; color: blue } }`,
-      styles: { c: "c_H", a: "a_H" },
       logs: [nested],
+    },
+    {
+      name: "under a list of single classes",
+      css: `.c { color: red } .a, :local(.b) { composes: c; color: blue }`,
+      styles: { c: "c_H", a: "c_H a_H", b: "c_H b_H" },
+      logs: [],
+    },
+    {
+      name: "under a list with another selector in it",
+      css: `.c { color: red } .a, .b:hover { composes: c; color: blue }`,
+      logs: [notSingleClass],
     },
     {
       name: "under a selector that is not one class",
       css: `.c { color: red } .a .b { composes: c; color: blue }`,
-      styles: { c: "c_H", a: "a_H", b: "b_H" },
       logs: [notSingleClass],
     },
     {
       name: "refused, from a file that does not exist",
       css: `.a .b { composes: x from "./missing.module.css"; color: blue }`,
-      styles: { a: "a_H", b: "b_H" },
       logs: [notSingleClass],
     },
   ])("composes $name", async ({ css, styles, logs }) => {
     const result = await bundle({ "styles.module.css": css });
+    if (!styles) return expect(result).toEqual({ logs });
     expect({ styles: result.styles, logs: result.logs }).toEqual({ styles, logs });
     expect(result.css).toContain("color: #00f;");
     expect(result.css).not.toContain("composes");
@@ -1016,9 +1211,7 @@ describe("css modules", () => {
 
 describe("bare :global and :local: what stays an error", () => {
   describe.each([
-    ["NoSpaceBefore", ".a:global .b", "CSS module class: 'global' is currently not supported."],
-    ["NoSpaceAfterLocal", ":local.a", "CSS module class: 'local' is currently not supported."],
-    ["NothingAfter", ".a :global ", "Found a dangling combinator with no selector"],
+    ["NothingAfter", ".a > :global ", "Found a dangling combinator with no selector"],
     ["FunctionAfterPart", ".a::part(x):global(.g)", "Token is not allowed in this state"],
   ])("%s", (name, selector, error) => {
     itBundled(`css-module/BareGlobal${name}IsAnError`, {

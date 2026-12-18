@@ -7,6 +7,8 @@ use core::ffi::{c_int, c_void};
 use core::net::{IpAddr, SocketAddr};
 use core::ptr::{self, NonNull};
 
+use crate::app::ListenError;
+use crate::quic::Header;
 use crate::response::{
     CorkCallback, CorkContext, OnDataCallback, State, WriteResult, on_aborted_or_timeout_thunk,
     on_data_thunk, on_writable_thunk,
@@ -16,6 +18,7 @@ use crate::router::{RouteKind, Router, Routes};
 use crate::socket_context::BunSocketContextOptions;
 use crate::{AnyResponse, SocketAddress, UsIoVec, thunk};
 use bun_core::CStrRef;
+use bun_core::ffi::FfiSlice;
 use bun_http_types::Method::Method;
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -33,10 +36,10 @@ impl ListenSocket {
     }
     pub fn get_local_address<'a>(&self, buf: &'a mut [u8; 16]) -> Option<&'a [u8]> {
         let n = c::uws_h3_listen_socket_local_address(self, buf);
-        if n <= 0 {
+        let Ok(n @ 1..) = usize::try_from(n) else {
             return None;
-        }
-        Some(&buf[..usize::try_from(n).expect("int cast")])
+        };
+        Some(&buf[..n])
     }
 }
 
@@ -68,6 +71,18 @@ impl Request {
         let mut value = UsIoVec::new(b"");
         c::uws_h3_req_get_header(self, &UsIoVec::new(name), &mut value);
         Some(value.as_slice()).filter(|value| !value.is_empty())
+    }
+    /// `:authority`, or the `Host` field that stands in for it, comes last as `host`.
+    pub fn fields(&self) -> impl Iterator<Item = (&[u8], &[u8])> + Clone {
+        let list = c::uws_h3_req_get_headers(self).as_slice().iter();
+        list.map(|header| (header.name_bytes(), header.value_bytes()))
+            .filter(|(name, _)| !name.starts_with(b":") && name != b"host")
+            .chain([(&b"host"[..], self.header(b"host").unwrap_or_default())])
+    }
+    pub fn parameter(&self, index: u16) -> &[u8] {
+        let mut value = UsIoVec::new(b"");
+        c::uws_h3_req_get_parameter(self, index, &mut value);
+        value.as_slice()
     }
 }
 
@@ -303,10 +318,15 @@ impl Endpoint {
         host: Option<CStrRef<'_>>,
         port: u16,
         options: i32,
-    ) -> Option<&ListenSocket> {
-        let socket = c::uws_h3_app_listen_with_config(self.app()?, host, port, options)?;
+    ) -> Result<&ListenSocket, ListenError> {
+        let mut failure = ListenError::default();
+        let ListenError { error, dns_error } = &mut failure;
+        let socket = self.app().and_then(|app| {
+            c::uws_h3_app_listen_with_config(app, host, port, options, error, dns_error)
+        });
+        let socket = socket.ok_or(failure)?;
         self.listener.0.set(Some(socket.into()));
-        Some(socket)
+        Ok(socket)
     }
 
     pub fn stop(&self, abrupt: bool) {
@@ -422,6 +442,8 @@ mod c {
             host: Option<CStrRef<'_>>,
             port: u16,
             options: i32,
+            error: &mut c_int,
+            dns_error: &mut c_int,
         ) -> Option<&'a ListenSocket>;
         pub(super) safe fn uws_h3_listen_socket_port(ls: &ListenSocket) -> i32;
         pub(super) safe fn uws_h3_listen_socket_local_address(
@@ -497,6 +519,12 @@ mod c {
         pub(super) safe fn uws_h3_req_get_header<'a>(
             req: &'a Request,
             name: &UsIoVec<'_>,
+            out: &mut UsIoVec<'a>,
+        );
+        pub(super) safe fn uws_h3_req_get_headers(req: &Request) -> FfiSlice<'_, Header>;
+        pub(super) safe fn uws_h3_req_get_parameter<'a>(
+            req: &'a Request,
+            index: u16,
             out: &mut UsIoVec<'a>,
         );
     }

@@ -25,6 +25,8 @@ pub(crate) use bun_jsc::ResolveMessage;
 pub(crate) mod archive;
 #[path = "api/BunObject.rs"]
 pub(crate) mod bun_object;
+#[path = "api/bundler_plugin.rs"]
+pub(crate) mod bundler_plugin;
 #[path = "api/crash_handler_jsc.rs"]
 pub(crate) mod crash_handler_jsc;
 #[path = "api/cron.rs"]
@@ -121,11 +123,6 @@ pub(crate) mod bun {
     pub(crate) use super::bun_ssl_context_cache as ssl_context_cache;
     pub(crate) use super::bun_subprocess as subprocess;
     pub(crate) use process::Rusage;
-
-    pub(crate) mod terminal {
-        pub(crate) use crate::api::bun_terminal_body::Terminal;
-    }
-    pub(crate) use terminal::Terminal;
 
     pub(crate) mod h2_frame_parser {
         pub(crate) use crate::api::h2_frame_parser_body::H2FrameParser;

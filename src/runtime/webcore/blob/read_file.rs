@@ -5,10 +5,10 @@ use core::mem::MaybeUninit;
 use scopeguard::ScopeGuard;
 
 #[cfg(not(windows))]
-use crate::webcore::blob::MAX_SIZE;
-#[cfg(not(windows))]
 use crate::webcore::blob::fd_job::{self, FdJob, FdOp, Step};
 use crate::webcore::blob::{Blob, SizeType, Store};
+#[cfg(not(windows))]
+use crate::webcore::blob::{MAX_SIZE, part_of_file, part_of_pipe};
 use crate::webcore::node_types::PathOrFileDescriptor;
 use bun_core::String as BunString;
 #[cfg(not(windows))]
@@ -113,10 +113,6 @@ impl PendingReadFileCompletion {
     }
 }
 
-// SAFETY: it holds JS-thread state (promise, Blob); it is only ever completed or cancelled on
-// the JS thread, as a Job's `Js` side.
-unsafe impl bun_jsc::job::JsAffine for PendingReadFileCompletion {}
-
 pub(crate) type ReadFileResult = Result<Box<[u8]>, Box<SystemError>>;
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -130,6 +126,8 @@ pub(crate) struct ReadFile {
     cached_mode: bun_sys::Mode,
     offset: SizeType,
     max_length: SizeType,
+    /// `part_of_pipe`
+    max_length_of_pipe: SizeType,
     buffer: Vec<u8>,
     could_block: bool,
 }
@@ -142,11 +140,13 @@ impl ReadFile {
         cx: &bun_jsc::JsThread<'_>,
     ) {
         let store = blob.store().expect("infallible: store present").clone();
+        let (offset, max_length) = part_of_file(blob);
         let read = ReadFile {
             cached_mode: store.data.as_file().mode(),
             store,
-            offset: blob.offset.get(),
-            max_length: blob.size.get(),
+            offset,
+            max_length,
+            max_length_of_pipe: part_of_pipe(blob),
             buffer: Vec::new(),
             could_block: false,
         };
@@ -208,6 +208,9 @@ impl FdOp for ReadFile {
         }
 
         self.could_block = !bun_sys::is_regular_file(stat.st_mode as _);
+        if self.could_block {
+            self.max_length = self.max_length_of_pipe;
+        }
         let expected = match (self.could_block, stat.st_size as i64) {
             (false, size @ 1..) => (size as SizeType).min(MAX_SIZE).min(self.max_length),
             (true, 0) => self.max_length.min(4096),

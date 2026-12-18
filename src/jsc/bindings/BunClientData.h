@@ -76,11 +76,8 @@ class DOMWrapperWorld;
 #include <wtf/StdLibExtras.h>
 #include <wtf/WeakHashSet.h>
 #include "JSCTaskScheduler.h"
-#include "HTTPHeaderIdentifiers.h"
 #include "BunCommonStrings.h"
 #include "Bindgen/SchemaStrings.h"
-#include "DOMURLBaseCache.h"
-#include "NodeHTTPRequestHeaderValues.h"
 #include "NodeVMOptionNames.h"
 #include "NodeVMSourceOriginCache.h"
 namespace Zig {
@@ -91,6 +88,13 @@ class VersionSqlite3;
 namespace Bun {
 class StrongRootBlock;
 struct IsolatedInternalModule;
+
+struct IsolatedSource {
+    // A Zig::SourceProvider.
+    RefPtr<JSC::SourceProvider> provider;
+    // See IsolatedModuleCache::didUnloadModule().
+    bool isModuleUnloaded { false };
+};
 }
 
 namespace JSC {
@@ -197,19 +201,10 @@ public:
 
     ExtendedDOMClientIsoSubspaces& clientSubspaces() { return *m_clientSubspaces.get(); }
 
-    // Constructed eagerly so the concurrent GC marker
-    // (Zig::GlobalObject::visitChildrenImpl) never races the mutator on a
-    // lazy std::optional::emplace(). The ctor only calls
-    // LazyProperty::initLater ~90 times (stores a tagged function pointer),
-    // so there is no startup cost worth deferring.
-    WebCore::HTTPHeaderIdentifiers& httpHeaderIdentifiers() { return m_httpHeaderIdentifiers; }
-
     // Public so Bun::commonStrings(vm) below is a static_cast and a member load.
     Bun::CommonStrings commonStrings;
     Bun::Bindgen::SchemaStrings schemaStrings;
 
-    WebCore::DOMURLBaseCache& urlBaseCache() { return m_urlBaseCache; }
-    Bun::NodeHTTPRequestHeaderValues& nodeHTTPRequestHeaderValues() { return m_nodeHTTPRequestHeaderValues; }
     Bun::NodeVMOptionNames& nodeVMOptionNames() { return m_nodeVMOptionNames; }
     Bun::NodeVMSourceOriginCache& nodeVMSourceOriginCache() { return m_nodeVMSourceOriginCache; }
 
@@ -266,10 +261,29 @@ public:
     // downcasts on lookup. Values hold strong refs by design: this map is the
     // only owner once the previous global is GC'd, so a weak map would empty
     // after every swap.
-    WTF::HashMap<WTF::String, RefPtr<JSC::SourceProvider>> isolationSourceProviderCache;
+    WTF::HashMap<WTF::String, Bun::IsolatedSource> isolationSourceProviderCache;
     Vector<Bun::IsolatedInternalModule> isolationInternalModules;
 
     void reconcileWeakReferencesAtGCEnd(JSC::VM&, JSC::CollectionScope) final;
+
+    struct CloneStructure {
+        uint64_t keyListID { 0 };
+        JSC::Structure* structure { nullptr };
+    };
+    CloneStructure& cloneStructureFor(uint64_t keyListID) { return m_cloneStructures[(keyListID * 0x9E3779B97F4A7C15) >> 58]; }
+
+    // The structures of the last objects that were made for `req.headers`, and the names that they were made for.
+    struct RequestHeadersStructures {
+        struct Entry {
+            Vector<uint8_t> names;
+            JSC::Structure* structure { nullptr };
+        };
+        std::array<Entry, 4> entries;
+        size_t next { 0 };
+        // Of Object.prototype, when they were made. Each realm has one of its own.
+        JSC::Structure* ofObjectPrototype { nullptr };
+    };
+    RequestHeadersStructures& requestHeadersStructures() { return m_requestHeadersStructures; }
 
     JSC::DecoderStringTable* decoderStringTable() final { return m_decoderStringTable.get(); }
     void setDecoderStringTable(std::span<const uint8_t>);
@@ -280,6 +294,9 @@ public:
 
 private:
     bool isWebCoreJSClientData() const final { return true; }
+
+    std::array<CloneStructure, 64> m_cloneStructures {};
+    RequestHeadersStructures m_requestHeadersStructures;
     std::unique_ptr<JSC::DecoderStringTable> m_decoderStringTable;
     RefPtr<JSC::PrelinkedModuleGraph> m_prelinkedModuleGraph;
     bool m_prelinkedModuleGraphChecked { false };
@@ -311,10 +328,6 @@ private:
 
     std::unique_ptr<ExtendedDOMClientIsoSubspaces> m_clientSubspaces;
 
-    WebCore::HTTPHeaderIdentifiers m_httpHeaderIdentifiers;
-
-    WebCore::DOMURLBaseCache m_urlBaseCache;
-    Bun::NodeHTTPRequestHeaderValues m_nodeHTTPRequestHeaderValues;
     Bun::NodeVMOptionNames m_nodeVMOptionNames;
     Bun::NodeVMSourceOriginCache m_nodeVMSourceOriginCache;
 

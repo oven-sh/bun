@@ -7,7 +7,7 @@
 //! This is sometimes abbreviated as SCB
 
 use bun_collections::array_hash_map::ArrayHashAdapter;
-use bun_collections::{ArrayHashMap, DynamicBitSet, MultiArrayList};
+use bun_collections::{ArrayHashMap, DynamicBitSet, MapEntry, MultiArrayList};
 
 use super::base::IndexInt;
 use super::use_directive::UseDirective;
@@ -76,13 +76,15 @@ impl List {
         })?;
         // For borrowck we hand the adapter just the `source_index` column
         // it needs.
-        let gop = self.map.get_or_put_adapted(
+        let entry = self.map.entry_adapted(
             &source_index,
             &Adapter {
                 source_indices: self.list.items::<"source_index", IndexInt>(),
             },
-        )?;
-        debug_assert!(!gop.found_existing);
+            (),
+        );
+        debug_assert!(matches!(entry, MapEntry::Vacant(_)));
+        entry.insert(());
         Ok(())
     }
 

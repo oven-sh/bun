@@ -50,7 +50,7 @@ impl From<bool> for Standing {
 fn is_laid_as_prototype_object(
     hir: &hir::File<'_>,
     bound: &Bound<'_>,
-    written: WrittenStores<'_>,
+    written: &WrittenStores<'_>,
     literal: ExprId,
 ) -> bool {
     if written.is_named_prototype_literal(literal) {
@@ -71,7 +71,7 @@ fn is_laid_as_prototype_object(
 fn find_standing(
     hir: &hir::File<'_>,
     bound: &Bound<'_>,
-    written: WrittenStores<'_>,
+    written: &WrittenStores<'_>,
     mut value: ExprId,
     declares_this: bool,
 ) -> Standing {
@@ -1442,23 +1442,14 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         }
         let FunctionRef { file, function } = function;
         let (hir, bound) = (self.c.hir(file), self.c.bound(file));
-        let named = match bound.fns[function.idx()].owner {
-            FnOwner::Expr(_) => {
-                find_constant_holding(hir, bound, function).map(|(symbol, _)| symbol)
+        let symbol = match bound.fns[function.idx()].owner {
+            FnOwner::Expr(_)
+                if let Some((symbol, _)) = find_constant_holding(hir, bound, function) =>
+            {
+                symbol
             }
-            FnOwner::Stmt(_) => Some(bound.declared_symbol(Decl::Fn(function))),
-            FnOwner::None | FnOwner::Member(_) | FnOwner::Type(_) => None,
-        };
-        if let Some(symbol) = named {
-            let of_file = self.prototype_links(file);
-            let used = *of_file
-                .declarations_used_like_constructors
-                .get_or_init(|| self.compute_declarations_used_like_constructors(file));
-            return used.binary_search(&symbol).is_ok();
-        }
-        match bound.fns[function.idx()].owner {
             FnOwner::Expr(expression) => {
-                self.stands_where_a_constructor_stands(
+                return self.stands_where_a_constructor_stands(
                     file,
                     expression,
                     declares_this(hir, function),
@@ -1466,10 +1457,16 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                     && !(is_stored_into_member(hir, bound, expression)
                         && (self.is_initializer_at_path(FunctionRef { file, function })
                             || self.is_static_method(file, expression)
-                            || self.reads_member_nobody_has_stored(FunctionRef { file, function })))
+                            || self
+                                .reads_member_nobody_has_stored(FunctionRef { file, function })));
             }
-            FnOwner::Stmt(_) => unreachable!("a declared function has a name"),
-            FnOwner::None | FnOwner::Member(_) | FnOwner::Type(_) => true,
-        }
+            FnOwner::Stmt(_) => bound.declared_symbol(Decl::Fn(function)),
+            FnOwner::None | FnOwner::Member(_) | FnOwner::Type(_) => return true,
+        };
+        let of_file = self.prototype_links(file);
+        let used = *of_file
+            .declarations_used_like_constructors
+            .get_or_init(|| self.compute_declarations_used_like_constructors(file));
+        used.binary_search(&symbol).is_ok()
     }
 }

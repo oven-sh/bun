@@ -7,7 +7,7 @@ use crate::api::bun::subprocess as JscSubprocess;
 use crate::shell::interpreter::{Interpreter, NodeId, ShellInterpreter, ShellInterpreterPtr};
 use crate::shell::io_writer::{self, IOWriter};
 use crate::shell::states::cmd::Cmd;
-use crate::shell::{self as sh, Yield};
+use crate::shell::{self as sh, EnvStr, Yield};
 use bun_alloc::Arena;
 use bun_collections::VecExt;
 use bun_core::{CStrList, CStrRef};
@@ -44,8 +44,6 @@ use JscSubprocess::StaticPipeWriter;
 pub(crate) use JscSubprocess::StdioKind;
 
 use crate::shell::ShellErr;
-
-pub(crate) use JscSubprocess::StdioResult;
 
 bun_output::define_scoped_log!(log, SHELL_SUBPROC, visible);
 
@@ -202,11 +200,6 @@ impl ShellSubprocess {
         self.stdout.iter().chain(&self.stderr)
     }
 
-    /// Cloned: `PipeReader::start` can drop the slot's `Rc`.
-    pub(crate) fn clone_readers(&self) -> [Option<Rc<PipeReader>>; 2] {
-        [self.stdout.clone(), self.stderr.clone()]
-    }
-
     pub(crate) fn kill(&self) {
         if !self.process.has_exited() {
             let _ = self.process.kill(bun_core::SignalCode::SIGKILL as u8);
@@ -289,7 +282,7 @@ impl ShellSubprocess {
         }
     }
 
-    /// The caller starts the [readers](Self::clone_readers) once the `Cmd` owns the result.
+    /// The caller starts the readers once the `Cmd` owns the result.
     // `sh::Result`'s `ShellErr` is a shared shell-wide error type defined in
     // `shell_body.rs`; boxing it here would change `pub fn` signatures across
     // every `?`-propagating shell caller.
@@ -299,8 +292,7 @@ impl ShellSubprocess {
         shellio: &ShellIO,
         mut spawn_args: SpawnArgs<'_>,
         cmd: NodeId,
-        notify_caller_process_already_exited: &mut bool,
-    ) -> sh::Result<AliasableBox<Self>> {
+    ) -> sh::Result<(AliasableBox<Self>, Spawned, [Option<UnstartedReader>; 2])> {
         let event_loop = interp.event_loop;
         let cmd_parent = CmdHandle {
             interp: ShellInterpreterPtr::new(interp),
@@ -326,7 +318,11 @@ impl ShellSubprocess {
             #[cfg(unix)]
             no_sigpipe,
             #[cfg(windows)]
-            inherits_all_handles: matches!(event_loop, EventLoopHandle::Mini(_)),
+            inherited_handles: if matches!(event_loop, EventLoopHandle::Mini(_)) {
+                bun_sys::windows::process::InheritedHandles::All
+            } else {
+                bun_sys::windows::process::InheritedHandles::Explicit(None)
+            },
             ..Default::default()
         };
 
@@ -350,31 +346,35 @@ impl ShellSubprocess {
 
         // `to_process_handle` consumes the result for pid/pidfd; pull the fd handles out first.
         let spawn_stdin = spawn_result.stdin.take();
-        let spawn_stdout = spawn_result.stdout.take();
-        let spawn_stderr = spawn_result.stderr.take();
-
-        let mut this = AliasableBox::new(ShellSubprocess {
-            cmd_parent,
-            process: spawn_result.to_process_handle(event_loop),
-            stdin: None,
-            stdout: PipeReader::init(
+        let stdout = spawn_result.stdout.take().map(|pipe| {
+            PipeReader::init(
                 OutKind::Stdout,
                 &spawn_args.stdio[1],
                 spawn_args.redirect_stdout.take(),
                 shellio.stdout.as_ref(),
                 event_loop,
-                spawn_stdout,
+                pipe,
                 cmd_parent,
-            ),
-            stderr: PipeReader::init(
+            )
+        });
+        let stderr = spawn_result.stderr.take().map(|pipe| {
+            PipeReader::init(
                 OutKind::Stderr,
                 &spawn_args.stdio[2],
                 spawn_args.redirect_stderr.take(),
                 shellio.stderr.as_ref(),
                 event_loop,
-                spawn_stderr,
+                pipe,
                 cmd_parent,
-            ),
+            )
+        });
+
+        let mut this = AliasableBox::new(ShellSubprocess {
+            cmd_parent,
+            process: spawn_result.to_process_handle(event_loop),
+            stdin: None,
+            stdout: stdout.as_ref().map(|it| Rc::clone(&it.reader)),
+            stderr: stderr.as_ref().map(|it| Rc::clone(&it.reader)),
             ctrl_c_child,
             abort_handle: jsc::AbortHandle::for_owner::<ShellSubprocess>(),
         });
@@ -386,7 +386,12 @@ impl ShellSubprocess {
             }
             Stdio::Fd(_) | Stdio::Inherit | Stdio::Path(_) | Stdio::Ignore => {}
             Stdio::Ipc | Stdio::Capture => {}
-            Stdio::Pipe | Stdio::ReadableStream(_) | Stdio::SocketFd | Stdio::Dup2(_) => {
+            Stdio::Pipe
+            | Stdio::ReadableStream(_)
+            | Stdio::FileSlice(_)
+            | Stdio::OwnedFd(_)
+            | Stdio::SocketFd
+            | Stdio::Dup2(_) => {
                 unreachable!("the shell pipes stdin from a blob only")
             }
             #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -403,23 +408,33 @@ impl ShellSubprocess {
             }
         }
 
-        if this.process.watch().is_err() {
-            *notify_caller_process_already_exited = true;
-        }
+        let spawned = match this.process.watch() {
+            Ok(()) => Spawned::Watched,
+            Err(_) => Spawned::Unwatched,
+        };
 
         match this.stdin.as_ref().map(|stdin| stdin.start(event_loop)) {
             None | Some(Ok(PipeState::Open)) => {}
             Some(Ok(PipeState::Closed)) => this.stdin = None,
             Some(Err(err)) => {
+                let pipes = [stdout, stderr].map(|it| it.map(|it| it.pipe));
                 Self::abort_after_failed_start(this);
+                drop(pipes);
                 return Err(ShellErr::Sys(err.to_shell_system_error()));
             }
         }
 
         log!("returning");
 
-        Ok(this)
+        Ok((this, spawned, [stdout, stderr]))
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Spawned {
+    Watched,
+    /// No exit event will come, so the caller has to [reap](ShellSubprocess::reap) it.
+    Unwatched,
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -450,8 +465,15 @@ pub(crate) struct SpawnArgs<'a> {
 impl<'a> SpawnArgs<'a> {
     pub(crate) fn default<const IS_SYNC: bool>(
         arena: &'a Arena,
-        event_loop: EventLoopHandle,
+        interp: &'a ShellInterpreter,
     ) -> SpawnArgs<'a> {
+        let path = match interp.event_loop {
+            EventLoopHandle::Js { .. } => jsc::virtual_machine::VirtualMachine::get()
+                .env_loader()
+                .get(b"PATH"),
+            // `fill_env` reads `PATH` from `export_env`.
+            EventLoopHandle::Mini(_) => None,
+        };
         let mut out = SpawnArgs {
             arena,
             argv: Vec::new(),
@@ -466,16 +488,10 @@ impl<'a> SpawnArgs<'a> {
             // has no PATH). PATH="" (explicit empty) is preserved — that's a
             // deliberate "search nothing" and substituting a default would
             // change argv[0] resolution on existing platforms.
-            // SAFETY: `event_loop.env()` returns the long-lived `*mut Loader`
-            // owned by the VM (valid for the lifetime of the spawn args).
-            path: unsafe {
-                if let Some(p) = (*event_loop.env()).get(b"PATH") {
-                    p
-                } else if cfg!(unix) {
-                    BUN_DEFAULT_PATH_FOR_SPAWN.to_cstr().to_bytes()
-                } else {
-                    b""
-                }
+            path: match path {
+                Some(path) => path,
+                None if cfg!(unix) => BUN_DEFAULT_PATH_FOR_SPAWN.to_cstr().to_bytes(),
+                None => b"",
             },
             // .ipc_mode = IPCMode.none,
             // .ipc_callback = .zero,
@@ -488,25 +504,15 @@ impl<'a> SpawnArgs<'a> {
         out
     }
 
-    /// `object_iter` should be a some type with the following fields:
-    /// - `next() bool`
-    pub(crate) fn fill_env<const DISABLE_PATH_LOOKUP_FOR_ARV0: bool>(
+    pub(crate) fn fill_env<'m, 'e: 'm>(
         &mut self,
-        env_iter: &mut crate::shell::env_map::Iterator<'_, '_>,
+        env: impl Iterator<Item = (&'m EnvStr<'e>, &'m EnvStr<'e>)>,
     ) {
-        // Note: `bun_collections::array_hash_map::Iter` doesn't impl
-        // `ExactSizeIterator`; use `size_hint` for the reservation.
-        self.env_array
-            .reserve_exact(env_iter.size_hint().0.saturating_sub(self.env_array.len()));
+        self.env_array.reserve(env.size_hint().1.unwrap_or(0));
 
-        if DISABLE_PATH_LOOKUP_FOR_ARV0 {
-            // If the env object does not include a $PATH, it must disable path lookup for argv[0]
-            self.path = b"";
-        }
-
-        while let Some(entry) = env_iter.next() {
-            let key = entry.key_ptr.slice();
-            let value = entry.value_ptr.slice();
+        for (key, value) in env {
+            let key = key.slice();
+            let value = value.slice();
 
             // Build a NUL-terminated `key=value` string in the spawn arena.
             // Bumpalo owns the bytes; freed when the spawn arena is reset.
@@ -522,7 +528,7 @@ impl<'a> SpawnArgs<'a> {
             line[len] = 0;
             let line: &'a [u8] = line;
 
-            if key == b"PATH" {
+            if crate::shell::env_map::name_eql(key, b"PATH") {
                 self.path = &line[b"PATH=".len()..len];
             }
 
@@ -551,7 +557,6 @@ pub(crate) struct PipeReader {
     state: Cell<PipeReaderState>,
     /// The read error, until `take_captured_error` takes it.
     err: Cell<Option<Box<SystemError>>>,
-    stdio_result: Cell<StdioResult>,
     out_type: OutKind,
     captured_writer: CapturedWriter,
     pub(crate) buffered_output: RefCell<BufferedOutput>,
@@ -559,6 +564,18 @@ pub(crate) struct PipeReader {
     /// `IOWriter::interp` / `IOReader::interp` for the same pattern. Wired
     /// from `CmdHandle::interp` at `PipeReader::init` time.
     interp: ShellInterpreterPtr,
+}
+
+pub(crate) struct UnstartedReader {
+    /// `start` can drop the subprocess's `Rc`.
+    reader: Rc<PipeReader>,
+    pipe: bun_sys::File,
+}
+
+impl UnstartedReader {
+    pub(crate) fn start(self, interp: &ShellInterpreter) {
+        self.reader.start(interp, self.pipe);
+    }
 }
 
 pub(crate) enum BufferedOutput {
@@ -696,37 +713,24 @@ impl PipeReader {
         self.state.get() != PipeReaderState::Pending && self.captured_writer_done()
     }
 
-    /// `None` if `stdio` is not a pipe that the shell reads.
     fn init(
         out_type: OutKind,
         stdio: &Stdio,
         redirect_buf: Option<jsc::PinnedArrayBuffer>,
         shellio: Option<&Rc<IOWriter>>,
         event_loop: EventLoopHandle,
-        result: StdioResult,
+        pipe: bun_sys::File,
         cmd: CmdHandle,
-    ) -> Option<Rc<PipeReader>> {
-        debug_assert!(redirect_buf.is_none() || matches!(stdio, Stdio::Pipe | Stdio::Capture));
-        let capture = match stdio {
-            Stdio::Pipe => None,
-            Stdio::Capture => shellio.cloned(),
-            Stdio::Inherit | Stdio::Ipc | Stdio::Dup2(_) | Stdio::Ignore => return None,
-            Stdio::Path(_) | Stdio::Fd(_) | Stdio::Blob(_) => return None,
-            Stdio::ReadableStream(_) | Stdio::SocketFd => return None,
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            Stdio::Memfd(_) => unreachable!("the shell makes no memfd"),
-        };
-
+    ) -> UnstartedReader {
         let rc = Rc::new(PipeReader {
             cmd: Cell::new(Some(cmd.id)),
             reader: BufferedReader::init(),
             event_loop,
-            stdio_result: Cell::new(result),
             out_type,
             state: Cell::new(PipeReaderState::Pending),
             err: Cell::new(None),
             captured_writer: CapturedWriter {
-                writer: capture,
+                writer: shellio.filter(|_| matches!(stdio, Stdio::Capture)).cloned(),
                 written: Cell::new(0),
                 err: Cell::new(None),
             },
@@ -745,12 +749,11 @@ impl PipeReader {
         let owner = Owner::new(PollTag::ShellPipeReader, this_ptr.cast());
         // SAFETY: `owner` points to the heap allocation that holds this reader.
         unsafe { rc.reader.set_owner(owner) };
-        Some(rc)
+        UnstartedReader { reader: rc, pipe }
     }
 
     /// Also reads the data that is already available.
-    pub(crate) fn start(self: &Rc<Self>, interp: &ShellInterpreter) {
-        let pipe = self.stdio_result.take().unwrap();
+    fn start(self: &Rc<Self>, interp: &ShellInterpreter, pipe: bun_sys::File) {
         let started = self
             .reader
             .start_exclusive_pipe(self.event_loop.as_event_loop_ctx(), pipe);

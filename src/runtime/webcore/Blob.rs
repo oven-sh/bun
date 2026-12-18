@@ -546,7 +546,6 @@ impl BlobExt for Blob {
                     true => self.size.get(),
                     false => MAX_SIZE,
                 })?;
-                self.resolve_size();
                 file.serialize(writer)?;
             }
         }
@@ -908,16 +907,11 @@ impl BlobExt for Blob {
     }
 
     fn get_exists_sync(&self) -> JSValue {
-        match self.store.get() {
-            _ if self.size.get() == MAX_SIZE => self.resolve_size(),
-            // A failed stat is not an answer to keep: the file may exist by now.
-            Some(store)
-                if let store::Data::File(file) = &store.data
-                    && file.seekable().is_none() =>
-            {
-                resolve_file_stat(file)
-            }
-            _ => {}
+        // A failed stat is not an answer to keep: the file may exist by now.
+        if let Some(store::Data::File(file)) = self.store().map(|store| &store.data)
+            && file.seekable().is_none()
+        {
+            resolve_file_stat(file);
         }
 
         // If there's no store that means it's empty and we just return true
@@ -1077,6 +1071,26 @@ impl BlobExt for Blob {
             )
             .to_js());
         };
+
+        if let Some(source) = readable_stream.stat_file()
+            && is_same_regular_file(&source, stat_file(file))
+            && has_content_to_lose(&file.pathlike)
+        {
+            if let Some(promise) = write_stream_of_itself(self, cx, readable_stream, options)? {
+                return Ok(promise);
+            }
+            if matches!(file.pathlike, PathOrFileDescriptor::Path(_)) {
+                return Ok(cx
+                    .global()
+                    .err(
+                        jsc::ErrorCode::INVALID_STATE_TypeError,
+                        format_args!(
+                            "Invalid state: ReadableStream has had a reader, and writing it to the file that it reads would empty the file. Read the file first, for example with `await file.bytes()`"
+                        ),
+                    )
+                    .reject());
+            }
+        }
 
         let file = &file.pathlike;
         let options = streams::FileSinkOptions {
@@ -1544,8 +1558,15 @@ impl BlobExt for Blob {
         }
     }
 
-    /// For the stream of a body, which ends there: also a slice ends where the file does now.
+    /// For the stream of a body, which ends there: also a slice ends where the file does now. The store of a `Bun.file()` that the program
+    /// keeps only knows what the file had when the first stream was made.
     fn resolve_size_for_stream(&self) {
+        if self.size.get() == MAX_SIZE
+            && let Some(store::Data::File(file)) = self.store().map(|store| &store.data)
+            && file.seekable() == Some(true)
+        {
+            resolve_file_stat(file);
+        }
         self.resolve_size();
         if self.is_file_slice.get()
             && let Some(size @ 1..) = size_on_disk(self)
@@ -3648,6 +3669,49 @@ pub(crate) fn write_file_internal(
     write_file_with_source_destination(cx, &mut source_blob, &mut destination_blob, &options)
 }
 
+/// `stream` still reads the file of `destination`, which opening would empty: all of it is taken first. `None`: the stream can't be.
+fn write_stream_of_itself(
+    destination: &Blob,
+    cx: &bun_jsc::JsThread<'_>,
+    mut stream: ReadableStream,
+    options: &WriteFileOptions,
+) -> JsResult<Option<JSValue>> {
+    stream.extend_to_end_of_file();
+    if let Some(content) = stream.to_any_blob(cx.global()) {
+        let mut source = webcore::body::Value::from(content).use_();
+        let mut destination = destination.dupe();
+        // A stream doesn't change the mode of a file that exists.
+        let options = WriteFileOptions {
+            mode: None,
+            ..*options
+        };
+        return write_file_with_source_destination(cx, &mut source, &mut destination, &options)
+            .map(Some);
+    }
+    let source = stream.source();
+    let Some(bytes) = source.bytes() else {
+        return Ok(None);
+    };
+    if !stream.try_lock_native(cx.global()) {
+        return Ok(None);
+    }
+    let task = Box::new(WriteFileWaitFromLockedValueTask {
+        global_this: bun_ptr::BackRef::new(cx.global()),
+        context: cx.context().id(),
+        file_blob: destination.dupe(),
+        promise: jsc::JSPromiseStrong::init(cx.global()),
+        mkdirp_if_not_exists: options.mkdirp_if_not_exists.unwrap_or(true),
+    });
+    let promise = task.promise.value();
+    bytes.collect_for(
+        task,
+        WriteFileWaitFromLockedValueTask::then,
+        stream.value(),
+        cx,
+    );
+    Ok(Some(promise))
+}
+
 fn validate_writable_blob<'a>(
     global_this: &JSGlobalObject,
     blob: &'a Blob,
@@ -4605,7 +4669,24 @@ pub(crate) fn size_on_disk(blob: &Blob) -> Option<SizeType> {
     })
 }
 
-fn stat_file(file: &store::File) -> bun_sys::Result<bun_sys::Stat> {
+/// Whether `file` can be opened for writing and holds something that this would lose.
+fn has_content_to_lose(file: &PathOrFileDescriptor) -> bool {
+    let PathOrFileDescriptor::Path(path) = file else {
+        return true;
+    };
+    let flags = bun_sys::O::WRONLY | bun_sys::O::NONBLOCK | bun_sys::O::CLOEXEC;
+    bun_sys::File::open(path.slice_z(&mut bun_paths::Path::new()), flags, 0)
+        .and_then(|file| file.stat())
+        .is_ok_and(|stat| size_of_regular_file(&stat).is_some_and(|size| size > 0))
+}
+
+fn is_same_regular_file(a: &bun_sys::Stat, b: bun_sys::Result<bun_sys::Stat>) -> bool {
+    bun_sys::S::ISREG(a.st_mode as _)
+        && !matches!(a.st_ino, 0 | u64::MAX)
+        && b.is_ok_and(|b| (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino))
+}
+
+pub(crate) fn stat_file(file: &store::File) -> bun_sys::Result<bun_sys::Stat> {
     match &file.pathlike {
         PathOrFileDescriptor::Path(path) => {
             bun_sys::stat(path.slice_z(&mut bun_paths::Path::new()))

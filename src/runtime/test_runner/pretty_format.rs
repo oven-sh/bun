@@ -319,6 +319,8 @@ enum Purpose<'a> {
     LikeOlderBun {
         /// Turns true once the output has diverged, so printing can stop.
         differs: &'a core::cell::Cell<bool>,
+        /// The format of the file or of the runner that may have written the snapshot.
+        format: SnapshotFormat,
     },
     WithSerializers(Serializers),
 }
@@ -342,7 +344,6 @@ pub(crate) struct Formatter<'a> {
     pub(crate) always_newline_scope: bool,
     pub(crate) snapshot_format: SnapshotFormat,
     purpose: Purpose<'a>,
-    same_as_older_bun: bool,
     ancestors: ObjectList,
     copied: usize,
     print_basic_prototype: bool,
@@ -373,7 +374,6 @@ impl<'a> Formatter<'a> {
             always_newline_scope: false,
             snapshot_format: SnapshotFormat::Bun,
             purpose: Purpose::Plain,
-            same_as_older_bun: true,
             ancestors: ObjectList::default(),
             copied: 0,
             print_basic_prototype: false,
@@ -1410,7 +1410,6 @@ impl<'a> Formatter<'a> {
                     let printable = if was_function && self.is_like_older_bun() {
                         bun_core::String::static_(b"Function")
                     } else {
-                        self.same_as_older_bun &= !was_function;
                         value.get_class_name(self.global_this)?
                     };
                     self.add_for_new_line(printable.length());
@@ -1562,7 +1561,10 @@ impl<'a> Formatter<'a> {
                             }
                             return Err(JsError::Thrown);
                         }
-                        return Ok(());
+                        // Older versions went on to print it as an object too: `}Response {}`.
+                        if !self.is_like_older_bun() {
+                            return Ok(());
+                        }
                     } else if let Some(request) = value.as_class_ref::<crate::webcore::Request>() {
                         let mut bridge = AsFmt::new(&mut *writer.ctx);
                         if request
@@ -1596,7 +1598,9 @@ impl<'a> Formatter<'a> {
                             }
                             return Err(JsError::Thrown);
                         }
-                        return Ok(());
+                        if !self.is_like_older_bun() {
+                            return Ok(());
+                        }
                     } else if let Some(blob) = value.as_class_ref::<crate::webcore::Blob>() {
                         let mut bridge = AsFmt::new(&mut *writer.ctx);
                         if blob
@@ -1990,7 +1994,10 @@ impl<'a> Formatter<'a> {
                         let _tag = Tag::get(type_value, self.global_this)?;
 
                         if _tag.cell == JSType::Symbol {
-                            tag_name_slice = Utf8Bytes::EMPTY;
+                            tag_name_slice = match self.name_of_react_type(value, type_value)? {
+                                Some(name) if name != b"React.Fragment" => Utf8Bytes::Owned(name),
+                                _ => Utf8Bytes::EMPTY,
+                            };
                         } else if _tag.cell.is_string_like() {
                             tag_name_view = type_value.to_js_string_view(self.global_this)?;
                             tag_name_slice = tag_name_view.to_utf8();
@@ -1998,7 +2005,10 @@ impl<'a> Formatter<'a> {
                         } else if _tag.cell.is_object() || type_value.is_callable() {
                             let name = type_value.get_name_property(self.global_this)?;
                             tag_name_slice = if name.is_empty() {
-                                Utf8Bytes::Borrowed(b"NoName")
+                                match self.name_of_react_type(value, type_value)? {
+                                    Some(name) => Utf8Bytes::Owned(name),
+                                    None => Utf8Bytes::Borrowed(b"NoName"),
+                                }
                             } else {
                                 name.into_utf8()
                             };
@@ -2082,7 +2092,10 @@ impl<'a> Formatter<'a> {
                                                 let children_string =
                                                     children.to_js_string_view(this.global_this)?;
                                                 if children_string.is_empty() {
-                                                    break 'print_children;
+                                                    if this.is_like_older_bun() {
+                                                        break 'print_children;
+                                                    }
+                                                    break 'children;
                                                 }
                                                 if ENABLE_ANSI_COLORS {
                                                     writer.write_all(
@@ -2104,31 +2117,14 @@ impl<'a> Formatter<'a> {
                                                         .expect("unreachable");
                                                 }
                                             }
-                                            Tag::JSX => {
-                                                writer.write_all(b">\n");
-
-                                                {
-                                                    let mut indented = IndentScope::new(this);
-                                                    let this = &mut *indented;
-                                                    this.write_indent(writer.ctx)
-                                                        .expect("unreachable");
-                                                    this.format::<W, ENABLE_ANSI_COLORS>(
-                                                        Tag::get(children, this.global_this)?,
-                                                        writer.ctx,
-                                                        children,
-                                                        this.global_this,
-                                                    )?;
-                                                }
-
-                                                writer.write_all(b"\n");
-                                                this.write_indent(writer.ctx)
-                                                    .expect("unreachable");
-                                            }
                                             Tag::Array => {
                                                 let length =
                                                     children.get_length(this.global_this)? as usize;
                                                 if length == 0 {
-                                                    break 'print_children;
+                                                    if this.is_like_older_bun() {
+                                                        break 'print_children;
+                                                    }
+                                                    break 'children;
                                                 }
                                                 writer.write_all(b">\n");
 
@@ -2165,7 +2161,45 @@ impl<'a> Formatter<'a> {
                                                 this.write_indent(writer.ctx)
                                                     .expect("unreachable");
                                             }
-                                            _ => break 'children,
+                                            // Older versions left out every other child.
+                                            // Jest and Vitest only do so for these.
+                                            Tag::Undefined | Tag::Null => break 'children,
+                                            Tag::Boolean if !this.is_like_older_bun() || !children.to_boolean() => break 'children,
+                                            _ if tag.tag != Tag::JSX
+                                                && let Purpose::LikeOlderBun { differs, format } = this.purpose =>
+                                            {
+                                                // The same text can be theirs, for an element with no child.
+                                                if format != SnapshotFormat::Bun {
+                                                    differs.set(true);
+                                                }
+                                                break 'children;
+                                            }
+                                            Tag::Integer | Tag::Double | Tag::BigInt => {
+                                                writer.write_all(b">");
+                                                this.format::<W, ENABLE_ANSI_COLORS>(
+                                                    tag, writer.ctx, children, this.global_this,
+                                                )?;
+                                            }
+                                            _ => {
+                                                writer.write_all(b">\n");
+
+                                                {
+                                                    let mut indented = IndentScope::new(this);
+                                                    let this = &mut *indented;
+                                                    this.write_indent(writer.ctx)
+                                                        .expect("unreachable");
+                                                    this.format::<W, ENABLE_ANSI_COLORS>(
+                                                        tag,
+                                                        writer.ctx,
+                                                        children,
+                                                        this.global_this,
+                                                    )?;
+                                                }
+
+                                                writer.write_all(b"\n");
+                                                this.write_indent(writer.ctx)
+                                                    .expect("unreachable");
+                                            }
                                         }
 
                                         writer.write_all(b"</");
@@ -2232,9 +2266,7 @@ impl<'a> Formatter<'a> {
 
                     let each = PropertyIterator::<W, ENABLE_ANSI_COLORS>::for_each;
                     let result = if iter.formatter.is_like_older_bun() {
-                        value
-                            .for_each_property_ordered_with_non_enumerable(global, &mut iter, each)
-                            .map(|()| true)
+                        value.for_each_property_ordered_with_non_enumerable(global, &mut iter, each)
                     } else {
                         value.for_each_property_ordered_calling_getters(global, &mut iter, each)
                     };
@@ -2242,7 +2274,7 @@ impl<'a> Formatter<'a> {
                     let iter_i = iter.i;
                     let iter_always_newline = iter.always_newline;
                     drop(quoting);
-                    self.same_as_older_bun &= result?;
+                    result?;
 
                     if iter_i == 0 {
                         let object_name = value.get_class_name(self.global_this)?;
@@ -2459,15 +2491,12 @@ impl<'a> Formatter<'a> {
             return Ok(());
         }
         let mut result = result;
+        // Older versions printed it as a plain object, along with the fiber in its `_owner`.
         if result.tag == Tag::JSX
+            && self.is_like_older_bun()
             && value.get_own_truthy(global_this, "$$typeof")? == Some(JSValue::symbol_for(global_this, REACT_19_ELEMENT))
         {
-            // Older versions printed it as a plain object, along with the fiber in its `_owner`.
-            if self.is_like_older_bun() {
-                result.tag = Tag::Object;
-            } else {
-                self.same_as_older_bun = false;
-            }
+            result.tag = Tag::Object;
         }
         if self.snapshot_format.is_pretty_format() || self.has_serializers() {
             let mut printed = Vec::new();
@@ -2481,16 +2510,12 @@ impl<'a> Formatter<'a> {
         let mut scope = SetForScope::new(self, |this| &mut this.global_this, global_this);
         let this = &mut *scope;
 
-        if let Purpose::LikeOlderBun { differs } = this.purpose {
+        if let Purpose::LikeOlderBun { differs, .. } = this.purpose {
             this.failed |= differs.get();
-        } else if matches!(result.tag, Tag::Object | Tag::Array | Tag::JSON) {
-            match super::dom_format::print_in_snapshot(this, writer, value) {
-                Ok(false) => {}
-                printed => {
-                    this.same_as_older_bun = false;
-                    return printed.map(drop);
-                }
-            }
+        } else if matches!(result.tag, Tag::Object | Tag::Array | Tag::JSON)
+            && super::dom_format::print_in_snapshot(this, writer, value)?
+        {
+            return Ok(());
         }
 
         // This looks incredibly redundant. Each tag variant dispatches to its
@@ -3436,19 +3461,23 @@ impl JestPrettyFormat {
     /// True if `saved` is what older versions of Bun wrote for `value`, so their snapshots still pass.
     /// They printed DOM nodes as plain objects, accessors as `[native code]`, and non-enumerable properties.
     #[cold]
-    pub(crate) fn did_older_bun_print(global: &JSGlobalObject, value: JSValue, saved: &[u8]) -> JsResult<bool> {
+    pub(crate) fn did_older_bun_print(
+        global: &JSGlobalObject,
+        value: JSValue,
+        saved: &[u8],
+        format: SnapshotFormat,
+    ) -> JsResult<bool> {
         let differs = core::cell::Cell::new(false);
         let mut expected = ExpectedText { rest: saved, differs: &differs };
         let mut formatter = Formatter::new(global);
         formatter.quote_strings = true;
-        formatter.purpose = Purpose::LikeOlderBun { differs: &differs };
+        formatter.purpose = Purpose::LikeOlderBun { differs: &differs, format };
         let tag = Tag::get(value, global)?;
         let mut bridge = AsFmt::new(&mut expected);
         formatter.format::<_, false>(tag, &mut bun_io::write::FmtAdapter::new(&mut bridge), value, global)?;
         Ok(!differs.get() && expected.rest.is_empty())
     }
 
-    /// Returns true if an older Bun would have printed the same text, so `did_older_bun_print` can be skipped.
     #[inline(never)]
     #[optimize(size)]
     pub(crate) fn print_snapshot(
@@ -3457,7 +3486,7 @@ impl JestPrettyFormat {
         property_matchers: Option<JSValue>,
         out: &mut Vec<u8>,
         format: SnapshotFormat,
-    ) -> JsResult<bool> {
+    ) -> JsResult<()> {
         let mut formatter = Formatter::new(global);
         formatter.snapshot_format = format;
         if let Some(plugins) = Self::serializers(global)? {
@@ -3467,8 +3496,7 @@ impl JestPrettyFormat {
             formatter.quote_strings = true;
             let tag = Tag::get(value, global)?;
             let mut bridge = AsFmt::new(out);
-            formatter.format::<_, false>(tag, &mut bun_io::write::FmtAdapter::new(&mut bridge), value, global)?;
-            return Ok(formatter.same_as_older_bun && !formatter.has_serializers());
+            return formatter.format::<_, false>(tag, &mut bun_io::write::FmtAdapter::new(&mut bridge), value, global);
         }
 
         let value = match property_matchers {
@@ -3493,7 +3521,7 @@ impl JestPrettyFormat {
         if multiline {
             out.push(b'\n');
         }
-        Ok(false)
+        Ok(())
     }
 }
 
@@ -4494,6 +4522,21 @@ impl Formatter<'_> {
         out.push(b'<');
         out.extend_from_slice(tag);
         out.extend_from_slice(" \u{2026} />".as_bytes());
+    }
+
+    /// The name of a React type that is no function and no tag, if it has one. Older versions printed none.
+    fn name_of_react_type(&self, element: JSValue, type_: JSValue) -> JsResult<Option<Vec<u8>>> {
+        let global = self.global_this;
+        if self.is_like_older_bun() || type_.is_callable() {
+            return Ok(None);
+        }
+        for (symbol, name) in [(&b"react.strict_mode"[..], &b"React.StrictMode"[..]), (b"react.profiler", b"React.Profiler")] {
+            if type_ == JSValue::symbol_for(global, symbol) {
+                return Ok(Some(name.to_vec()));
+            }
+        }
+        let legacy = member(global, element, "$$typeof")? == JSValue::symbol_for(global, b"react.element");
+        Ok(Some(Self::react_type_name(global, type_, legacy)?).filter(|name| name != b"UNDEFINED"))
     }
 
     fn react_type_name(global: &JSGlobalObject, type_: JSValue, legacy: bool) -> JsResult<Vec<u8>> {

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 87ad96de1d8825dcd5e1190ef06888ded6168c18aafc74f4a653c7758627e84d.
+// Written against that file with the SHA-256 0043145def56aaa007cd9b25d8b24a1d8d17580f0216ce32dd6da61e22492434.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -49,6 +49,7 @@ const { $data } = require("node:fs/promises");
 const FileHandle = $data.FileHandle;
 const netSymbols = require("internal/net/symbols");
 const kHeldReads: typeof netSymbols.kHeldReads = netSymbols.kHeldReads;
+const kCarriesHttp2: typeof netSymbols.kCarriesHttp2 = netSymbols.kCarriesHttp2;
 const bunSocketServerOptions: typeof netSymbols.bunSocketServerOptions = CAN_REPLACE_BUILT_IN_FUNCTIONS
   ? (Symbol.for("::bunnetserveroptions::") as typeof netSymbols.bunSocketServerOptions)
   : netSymbols.bunSocketServerOptions;
@@ -4766,6 +4767,7 @@ class ServerHttp2Session extends Http2Session {
       this.#alpnProtocol = "h2c";
     }
     this[bunHTTP2Socket] = socket;
+    socket[kCarriesHttp2] = true;
     const nativeSocket = socket._handle;
     this[kDeferWriteCallback] = deferWriteCallbackForSocket(nativeSocket);
     this.#encrypted = socket instanceof TLSSocket;
@@ -5978,6 +5980,7 @@ class ClientHttp2Session extends Http2Session {
     if (typeof options?.createConnection === "function") {
       socket = options.createConnection(url, options);
       this[bunHTTP2Socket] = socket;
+      socket[kCarriesHttp2] = true;
 
       if (socket.connecting || socket.secureConnecting) {
         const connectEvent = socket instanceof tls.TLSSocket ? "secureConnect" : "connect";
@@ -6005,6 +6008,7 @@ class ClientHttp2Session extends Http2Session {
         onConnect.bind(this),
       );
       this[bunHTTP2Socket] = socket;
+      socket[kCarriesHttp2] = true;
     }
     this.#encrypted = socket instanceof TLSSocket;
     const nativeSocket = socket._handle;

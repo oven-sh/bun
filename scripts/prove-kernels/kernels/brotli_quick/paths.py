@@ -129,7 +129,7 @@ class Join(Rework):
     def pre(self, s, a):
         w, facts = self.w, {"limit": And(a.limit == a.top, ULE(a.limit, a.chunk_start + CHUNK + 32))}
         facts |= {"stop": order(a.limit, a.stop, w.size - 80), "some": order(4, vars(a)["from"] + 1, a.to)}
-        facts |= {"use": And(w.seam_bits != 0, w.dictionary_end == 0), "seams": w.tables(a, a.state)["seams"]}
+        facts |= {"use": w.seam_bits != 0, "seams": w.tables(a, a.state)["seams"]}
         return super().pre(s, a) | facts
 
     def post(self, s, a, new, result):
@@ -142,6 +142,7 @@ class Join(Rework):
         span = If(a.mark == 0, 0, a.span - 1)
         far = SimpleNamespace(**vars(a) | {"top": a.stop, "span": span})
         is_long = lambda start, end: Or(a.mark == 0, ULE(most(start, a.covered) + a.span, end))
+        is_near = lambda it, at: And(w.is_before(it, at), ULE(it, w.max_backward), ULE(w.dictionary_end + it, at))
 
         def extended(s):
             def also(it, start, end, distance):
@@ -186,7 +187,7 @@ class Join(Rework):
 
         def chosen(s):
             (start, end, distance), (at, first, last) = s.lanes("chosen", 4), now(s, "at first last")
-            facts = {"small": self.small(s, "first", "last"), "distance": w.is_before(distance, start)}
+            facts = {"small": self.small(s, "first", "last"), "distance": is_near(distance, start)}
             facts |= {"range": order(start, at, at + 2, end), "replaces": replaces(s, start, first)}
             facts["first"] = If(s["first"] == s["count"], ULE(at, limit), distance != s["distance"])
             facts["last"] = order(resized(s["next"]), last, a.to)
@@ -203,7 +204,7 @@ class Join(Rework):
         after = lambda s: {"after": order(s["next"], s["after"], s["to"])}
 
         def weighed(s):
-            facts = {"start": And(ULE(s["start"], s["at"]), w.is_before(s["other"], resized(s["start"])))}
+            facts = {"start": And(ULE(s["start"], s["at"]), is_near(s["other"], resized(s["start"])))}
             facts["same"] = Or(s["other"] != s["distance"], s["before"] == s["count"])
             return ending(s) | facts | before(s)
 
@@ -211,7 +212,7 @@ class Join(Rework):
             (_, end, distance), (at, start, count) = s.lanes("chosen", 4), now(s, "at start count")
             last = out(s, "ends", count - 1)
             facts = {"small": self.small(s, "at", "start", "count")} | made(s, count)
-            facts["range"] = And(order(last, start, at, end - 2), ULE(s["met"], at), w.is_before(distance, start))
+            facts["range"] = And(order(last, start, at, end - 2), ULE(s["met"], at), is_near(distance, start))
             facts["limit"] = And(ULE(last, limit), ULE(start, limit + 8))
             facts["few"] = Or(count == 2, ULE(2 * (count - 3) + a.chunk_start, last + 256))
             return facts | {"long": Or(count != 2, is_long(start, least(at, limit) + 1))}

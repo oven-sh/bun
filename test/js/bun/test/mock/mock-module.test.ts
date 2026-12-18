@@ -4445,6 +4445,82 @@ describe.concurrent("a test file's module mocks are undone when it ends", () => 
       );
     });
 
+    test.each([
+      ["and the mocking file imports it", 'import { callDep, model } from "./app";', 'expect(callDep()).toBe("mock");'],
+      ["and the mocking file doesn't import it", 'import "./dep";', ""],
+      [
+        "and the mocking file imports it after the mock ends",
+        'import "./dep";',
+        'vi.doUnmock("./dep"); expect((await import("./app")).callDep()).toBe("real");',
+      ],
+    ])("when an earlier file loaded it, %s", async (_, imports, checks) => {
+      const mocks = `
+        ${api}
+        ${imports}
+        mock.module("./dep", () => ({ dep: () => "mock" }));
+        test("mocks", async () => { ${checks} });
+      `;
+      await expectFixturesToPass(
+        { ...shared, ...esImporters, "1.test.ts": plain, "2.test.ts": mocks, "3.test.ts": plain, "4.test.ts": mocks, "5.test.ts": plain },
+        5,
+      );
+    });
+
+    test("but leaves when a later file import()s it under the mock", async () => {
+      const file = (value: string) => `
+        import { expect, mock, test } from "bun:test";
+        import "./dep";
+        if (${JSON.stringify(value)} !== "real") mock.module("./dep", () => ({ dep: () => ${JSON.stringify(value)} }));
+        test("reads the mock as it loads", async () => {
+          expect((await import("./above")).atLoad).toBe(${JSON.stringify(value)});
+          expect(require("./required.cjs").atLoad).toBe(${JSON.stringify(value)});
+        });
+      `;
+      await expectFixturesToPass(
+        {
+          "dep.ts": `export const dep = () => "real";`,
+          "at-load.ts": `import { dep } from "./dep"; export const atLoad = dep();`,
+          "above.ts": `export { atLoad } from "./at-load";`,
+          "required.cjs": `exports.atLoad = require("./dep").dep();`,
+          "1.test.ts": file("real"),
+          "2.test.ts": file("two"),
+          "3.test.ts": file("real"),
+          "4.test.ts": file("four"),
+          "5.test.ts": file("five"),
+        },
+        5,
+      );
+    });
+
+    test("with a module that a preload loaded below it", async () => {
+      const under = (value: string) => `
+        import { expect, mock, test } from "bun:test";
+        if (${JSON.stringify(value)} !== "real") mock.module("./dep", () => ({ dep: () => ${JSON.stringify(value)} }));
+        test("loads it", async () => {
+          const { callDb, model } = await import("./uses-db");
+          expect(callDb()).toBe(${JSON.stringify(value)});
+          expect(model).toBe((globalThis.model ??= model));
+        });
+      `;
+      await expectFixturesToPass(
+        {
+          ...shared,
+          "db.ts": `import { dep } from "./dep"; export const db = () => dep();`,
+          "uses-db.ts": `
+            import { db } from "./db";
+            import { register } from "./registry";
+            export const model = register("model");
+            export const callDb = () => db();
+          `,
+          "1.test.ts": under("mock"),
+          "2.test.ts": under("real"),
+          "3.test.ts": under("mock"),
+        },
+        3,
+        ["--preload", "./db.ts"],
+      );
+    });
+
     test("but not what was still running, or ran again, under the mock", async () => {
       const file = `
         import { expect, mock, test } from "bun:test";

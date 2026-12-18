@@ -162,8 +162,13 @@ public:
         WTF::HashMap<String, unsigned> testFileOfModule = {};
         // For each loaded module that the running test file has patched with a mock: its importers, direct or not, that had run by then.
         WTF::HashMap<String, WTF::HashSet<String>> importersThatRanBeforeMock = {};
-        // Importers that the end of an earlier test file spared for this, and what they import of one another. See Bun::adoptKeptModule().
-        WTF::HashMap<String, WTF::HashSet<String>> keptModules = {};
+        // What has been imported or required since the running test file started. With what those import, it is what the file holds: it counts as loaded by the file, whichever file fetched it.
+        WTF::HashSet<String> modulesAskedFor = {};
+        // Those of them that have yet to be claimed. See claimModulesOfTestFile().
+        Vector<String> modulesToClaim = {};
+        // Importers of a mocked module that ran for an earlier test file. They leave once one of them is asked for, because on its own this file would load them under the mock.
+        WTF::HashSet<String> outdatedImporters = {};
+        Vector<String> mocksWithOutdatedImporters = {};
         // A compiled file is in no require map. This is the file that required it first, if that runs from source.
         WTF::HashMap<String, String> requirersOfCompiledFiles = {};
         // Data files that a reset has evicted under a mock whose end restores their original, with the test file in which their next load does not show it yet.
@@ -199,6 +204,14 @@ public:
         // Calls callbacks while `answer` is null or undefined. Returns an object, a pending or rejected promise, or empty if all declined.
         static JSC::JSValue ask(JSC::JSGlobalObject* globalObject, Matches& matches, JSC::JSValue answer);
 
+        void forgetModulesOfTestFile()
+        {
+            modulesAskedFor.clear();
+            modulesToClaim.clear();
+            outdatedImporters.clear();
+            mocksWithOutdatedImporters.clear();
+        }
+
         // The next module under this key runs after the mocks of what it imports.
         void forgetThatRanBeforeMock(const String& key)
         {
@@ -228,6 +241,8 @@ public:
             moduleMocksBeingLoaded.clear();
             loadedByImportActual.clear();
             importersThatRanBeforeMock.clear();
+            outdatedImporters.clear();
+            mocksWithOutdatedImporters.clear();
             filesWithEarlierOriginal.clear();
             filesWithRestoredOriginal.clear();
             filesMockedOverHook.clear();
@@ -448,7 +463,7 @@ JSC::JSObject* compiledMockExportHolder(JSC::JSGlobalObject*, JSC::JSObject* mod
 // Flushes modulesToEvictOnceLoaded after a synchronous load. Does nothing inside an outer synchronous load.
 void evictModulesThatHaveLoaded(Zig::GlobalObject*);
 void evictModuleThatNothingFetches(Zig::GlobalObject*, const JSC::Identifier& key);
-// A module in keptModules that the running test file asks for counts as loaded by it, with the kept ones that it imports. So the file's own mocks don't evict what it holds.
-void adoptKeptModule(Zig::GlobalObject*, const String& key);
+// The running test file is about to import or require this key. Call it only if `testFile` is over 1. It may evict the module, but runs no script.
+void willLoadForTestFile(Zig::GlobalObject*, const String& key);
 JSC::Structure* createModuleMockStructure(JSC::VM& vm, JSC::JSGlobalObject* globalObject, JSC::JSValue prototype);
 }

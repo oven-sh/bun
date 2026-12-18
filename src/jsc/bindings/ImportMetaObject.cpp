@@ -465,10 +465,14 @@ extern "C" JSC::EncodedJSValue functionImportMeta__resolveSyncPrivate(JSC::JSGlo
 
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
     bool isRequireDotResolve = callFrame->argument(3).isTrue();
-    if (!globalObject->onLoadPlugins.keptModules.isEmpty() && !isRequireDotResolve) [[unlikely]] {
-        String key = JSC::JSValue::decode(result).toWTFString(globalObject);
-        RETURN_IF_EXCEPTION(scope, {});
-        Bun::adoptKeptModule(globalObject, key);
+    if (globalObject->onLoadPlugins.testFile > 1 && !isRequireDotResolve) [[unlikely]] {
+        auto* requirer = dynamicDowncast<Bun::JSCommonJSModule>(callFrame->argument(5));
+        if (!requirer || requirer->moduleGraph() == Bun::testFileModuleGraph(globalObject)) {
+            String key = JSC::JSValue::decode(result).toWTFString(globalObject);
+            RETURN_IF_EXCEPTION(scope, {});
+            Bun::willLoadForTestFile(globalObject, key);
+            RETURN_IF_EXCEPTION(scope, {});
+        }
     }
     return result;
 }

@@ -3066,7 +3066,14 @@ pub(crate) mod __gated_printer {
                 }
             }
 
-            if record.source_index.is_valid() && record.phase != ImportPhase::Source {
+            // `hmr.dynamicImport` gives the namespace object, and `hmr.require` would not.
+            let is_hmr_dynamic_import = record.kind == ImportKind::Dynamic
+                && record.flags.contains(ImportRecordFlags::IMPORTS_STYLESHEET);
+
+            if record.source_index.is_valid()
+                && record.phase != ImportPhase::Source
+                && !is_hmr_dynamic_import
+            {
                 let mut meta = self.options.require_or_import_meta_for_source(
                     record.source_index.get(),
                     was_unwrapped_require,

@@ -431,6 +431,8 @@ bun_dispatch::link_interface! {
         fn track_resolution_failure(import_source: &[u8], specifier: &[u8], kind: bun_ast::ImportKind, resolved_in: bake_types::Graph, renderer: bake_types::Graph, loader: bun_ast::Loader) -> Result<(), crate::Error>;
         fn is_file_cached(abs_path: &[u8], side: bake_types::Graph) -> Option<bake_types::CacheEntry>;
         fn asset_hash(abs_path: &[u8]) -> Option<u64>;
+        fn loader_of_importers(abs_path: &[u8], side: bake_types::Graph, path_loader: bun_ast::Loader) -> Option<bun_ast::Loader>;
+        fn can_change_loader(abs_path: &[u8], side: bake_types::Graph, path_loader: bun_ast::Loader, to: bun_ast::Loader) -> bool;
         /// Drops the bundle, so `bv2` dangles after the call.
         fn finish_async_bundle(bv2: *mut bundle_v2::BundleV2<'_>) -> Result<(), bun_alloc::AllocError>;
         fn register_barrel_with_deferrals(path: &[u8]) -> Result<(), crate::Error>;

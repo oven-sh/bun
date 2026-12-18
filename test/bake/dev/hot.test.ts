@@ -868,3 +868,75 @@ for (const [how, callback] of [
     },
   });
 }
+
+for (const [name, evaluate] of [
+  ["a module", ``],
+  ["a module with top-level await", `await 0;`],
+]) {
+  const disposes = (label: string) => `
+    import { value as shared } from "./shared";
+    ${evaluate}
+    export const value = shared;
+    console.log("${label}" + value);
+    import.meta.hot.dispose(() => {});
+    import.meta.hot.accept(next => console.log("accepted ${label}" + next.value));
+  `;
+  devTest(`${name} that was disposed of runs once if its importer runs again`, {
+    files: {
+      // `index.js` comes before at least one of the two, in whichever direction the importers are visited.
+      "index.html": emptyHtmlFile({ scripts: ["a.js", "index.js"] }),
+      "index.js": `
+        import "./shared";
+        import "./a";
+        import "./b";
+        import.meta.hot.accept();
+      `,
+      "a.js": disposes("a"),
+      "b.js": disposes("b"),
+      "shared.js": `export const value = 1;`,
+    },
+    async test(dev) {
+      await using c = await dev.client("/");
+      await c.expectMessageInAnyOrder("a1", "b1");
+      await dev.write("shared.js", `export const value = 2;`);
+      await c.expectMessageInAnyOrder("a2", "b2", "accepted a2", "accepted b2");
+    },
+  });
+}
+devTest("a module runs again after the data file that it imports", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import data from "./data.json";
+      console.log(data.value);
+      import.meta.hot.accept();
+    `,
+    "data.json": `{ "value": "1" }`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("1");
+    await dev.write("data.json", `{ "value": "2" }`);
+    await c.expectMessage("2");
+  },
+});
+for (const circle of [``, `import "./circle";`]) {
+  devTest(`a server module runs when the file that it started to import is fixed (${circle})`, {
+    framework: minimalFramework,
+    files: {
+      "routes/index.ts": `
+        import { value } from "../module";
+        export default () => new Response(value);
+      `,
+      "module.ts": `export const value = "1";`,
+      "circle.ts": `import "./module";`,
+      "broken.ts": `export const value = (`,
+    },
+    async test(dev) {
+      await dev.fetch("/").equals("1");
+      await dev.write("module.ts", `${circle} export { value } from "./broken";`);
+      await dev.write("broken.ts", `export const value = "2";`);
+      await dev.fetch("/").equals("2");
+    },
+  });
+}

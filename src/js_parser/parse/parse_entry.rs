@@ -672,7 +672,6 @@ impl<'a> JavaScriptParser<'a, '_> {
         &mut self,
         expr: Expr,
         helper_call: &'static [u8],
-        symbols: js_ast::symbol::List<'a>,
     ) -> Result<Box<js_ast::Ast<'a>>, Error> {
         let p = self;
 
@@ -681,12 +680,6 @@ impl<'a> JavaScriptParser<'a, '_> {
         if p.options.features.minify_syntax || p.options.features.inlining {
             p.should_fold_typescript_constant_expressions = true;
         }
-
-        // If we added to `p.symbols` it's going to fuck up all the indices
-        // in the `symbols` array.
-        debug_assert!(p.symbols.len() == 0);
-        // The buffer is already arena-backed, so this is a plain move.
-        p.symbols = symbols;
 
         p.prepare_for_visit_pass(&[]);
 

@@ -150,8 +150,8 @@ impl HotReloadEvent {
                 let Some(file) = dev.graphs.client.bundled_files.get(abs_path) else {
                     continue;
                 };
-                if file.file_kind() == FileKind::Css {
-                    entry_points.append_css(abs_path);
+                if file.content.is_css_root() {
+                    entry_points.append_js(abs_path, bake::Graph::Client);
                 }
             }
         }

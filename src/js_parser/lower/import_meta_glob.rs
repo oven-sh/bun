@@ -104,7 +104,7 @@ struct Options<'a> {
 /// A pattern split at its first segment that has glob syntax.
 struct Pattern {
     negated: bool,
-    /// Absolute. Empty when `below` matches against the whole path.
+    /// Absolute.
     dir: Vec<u8>,
     below: Below,
 }
@@ -327,10 +327,24 @@ impl Pattern {
             Below::Name(name) => path == name,
             Below::Glob(glob) => {
                 let path = with_posix_separators(path);
-                bun_glob::r#match(glob, strings::trim_leading_char(&path, b'/')).matches()
+                bun_glob::r#match(glob, &path).matches()
             }
         }
     }
+}
+
+/// The deepest directory that every including pattern is below.
+fn shared_dir(patterns: &[Pattern]) -> Option<&[u8]> {
+    let mut dirs = (patterns.iter())
+        .filter(|pattern| !pattern.negated)
+        .map(|pattern| pattern.dir.as_slice());
+    let mut shared = dirs.next()?;
+    for dir in dirs {
+        while path_below(shared, dir).is_none() {
+            shared = bun_paths::dirname(shared)?;
+        }
+    }
+    Some(shared)
 }
 
 fn find_files(
@@ -339,15 +353,7 @@ fn find_files(
     importer: &[u8],
 ) -> Result<Vec<Vec<u8>>, String> {
     let mut files = Vec::<Vec<u8>>::new();
-    // Only skip "node_modules" below the directory all patterns share, which may itself be inside one.
-    let mut shared_dir: Option<&[u8]> = None;
     for pattern in patterns.iter().filter(|pattern| !pattern.negated) {
-        let mut shared = shared_dir.unwrap_or(&pattern.dir);
-        while path_below(shared, &pattern.dir).is_none() {
-            shared = bun_paths::dirname(shared).unwrap_or_default();
-        }
-        shared_dir = Some(shared);
-
         let glob = match &pattern.below {
             Below::Glob(glob) => glob,
             Below::Name(name) => {
@@ -388,7 +394,8 @@ fn find_files(
         }
     }
 
-    let below_shared_dir = shared_dir.unwrap_or_default().len().saturating_sub(1);
+    // Only skip "node_modules" below the shared directory, which may itself be inside one.
+    let below_shared_dir = (shared_dir(patterns).unwrap_or_default().len()).saturating_sub(1);
     files.retain(|file| {
         **file != *importer
             && (exhaustive
@@ -546,7 +553,10 @@ impl<'a> Arguments<'a, '_> {
         };
 
         let mut patterns = Vec::with_capacity(globs.len());
-        for &(glob, glob_loc) in globs {
+        // Every `!**` pattern goes last, because it starts at the directory that the including patterns share.
+        let is_last = |&&(glob, _): &&(&[u8], Loc)| glob.starts_with(b"!**");
+        let first = globs.iter().filter(|glob| !is_last(glob));
+        for &(glob, glob_loc) in first.chain(globs.iter().filter(is_last)) {
             let (negated, glob) = match glob {
                 [b'!', glob @ ..] => (true, glob),
                 _ => (false, glob),
@@ -556,15 +566,8 @@ impl<'a> Arguments<'a, '_> {
             } else if glob.starts_with(b"./") || glob.starts_with(b"../") {
                 Pattern::new(negated, &base_dir, glob)
             } else if glob.starts_with(b"**") {
-                if negated {
-                    Some(Pattern {
-                        negated,
-                        dir: Vec::new(),
-                        below: Below::Glob(glob.to_vec()),
-                    })
-                } else {
-                    Pattern::new(negated, root, glob)
-                }
+                let dir = if negated { shared_dir(&patterns) } else { None };
+                Pattern::new(negated, dir.unwrap_or(root), glob)
             } else if let Some(host) = &mut host
                 && let Some((dir, aliased)) =
                     host.resolve_glob_alias(importer_dir.unwrap_or(root), glob)

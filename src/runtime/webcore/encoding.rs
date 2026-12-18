@@ -3,10 +3,10 @@
 
 use crate::node::types::Encoding;
 use crate::webcore::jsc::{JSGlobalObject, JSValue, JsResult, StringJsc as _};
+use bun_base64::Alphabet;
 use bun_core::String as BunString;
 use bun_core::strings;
 use bun_simdutf_sys::simdutf as bun_simdutf;
-use core::mem::MaybeUninit;
 
 // `bun_core::String` exposes safe `Vec<u8>`/`Vec<u16>` → WTF::ExternalStringImpl
 // constructors; delegate so the FFI ownership-transfer invariant is enforced
@@ -54,7 +54,6 @@ mod enc {
     use super::Encoding;
     pub(super) const UTF8: u8 = Encoding::Utf8 as u8;
     pub(super) const UTF16LE: u8 = Encoding::Utf16le as u8;
-    pub(super) const ASCII: u8 = Encoding::Ascii as u8;
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -99,34 +98,18 @@ pub(crate) use dispatch_encoding;
 // Exported C ABI entry points
 // ────────────────────────────────────────────────────────────────────────────
 
-/// # Safety
-/// Caller (C++) must guarantee `input[..len]` and `to[..to_len]` are valid for
-/// reading / writing respectively for the duration of the call.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn Bun__encoding__writeLatin1(
-    input: *const u8,
-    len: usize,
-    to: *mut u8,
-    to_len: usize,
-    encoding: u8,
-) -> usize {
-    // SAFETY: forwarded from this fn's contract.
-    let (input, to) = unsafe {
-        (
-            bun_core::ffi::slice(input, len),
-            bun_core::ffi::slice_mut(to, to_len),
-        )
-    };
-    let r = dispatch_encoding!(encoding_from_u8(encoding), {
+// HOST_EXPORT(Bun__encoding__writeLatin1, c)
+pub(crate) fn write_latin1(input: &[u8], to: &mut [u8], encoding: u8) -> usize {
+    dispatch_encoding!(encoding_from_u8(encoding), {
         Encoding::Ucs2 => write_u8::<{ enc::UTF16LE }, false>(input, to),
         Encoding::Buffer => unreachable!(),
-    }, |E| write_u8::<E, false>(input, to));
-    r.unwrap_or(0)
+    }, |E| write_u8::<E, false>(input, to))
 }
 
 /// # Safety
 /// Caller (C++) must guarantee `input[..len]` and `to[..to_len]` are valid for
 /// reading / writing respectively for the duration of the call.
+/// Either may be null at length 0; they may overlap only for `Ucs2` and `Utf16le`.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn Bun__encoding__writeUTF16(
     input: *const u16,
@@ -135,46 +118,55 @@ unsafe extern "C" fn Bun__encoding__writeUTF16(
     to_len: usize,
     encoding: u8,
 ) -> usize {
-    // SAFETY: forwarded from this fn's contract.
-    let r = unsafe {
-        dispatch_encoding!(encoding_from_u8(encoding), {
-            Encoding::Latin1 => write_u16::<{ enc::ASCII }, false>(input, len, to, to_len),
-            Encoding::Ucs2 => write_u16::<{ enc::UTF16LE }, false>(input, len, to, to_len),
-            Encoding::Buffer => unreachable!(),
-        }, |E| write_u16::<E, false>(input, len, to, to_len))
-    };
-    r.unwrap_or(0)
+    dispatch_encoding!(encoding_from_u8(encoding), {
+        Encoding::Ucs2 | Encoding::Utf16le => {
+            let written = (len * 2).min(to_len) & !1;
+            // SAFETY: forwarded from this fn's contract; `copy` allows the ranges to overlap.
+            unsafe { core::ptr::copy(input.cast::<u8>(), to, written) };
+            written
+        },
+        Encoding::Buffer => unreachable!(),
+    }, |E| {
+        // SAFETY: forwarded from this fn's contract; the encodings that may overlap do not get here.
+        let (input, to) = unsafe {
+            (bun_core::ffi::slice(input, len), bun_core::ffi::slice_mut(to, to_len))
+        };
+        write_u16::<E, false>(input, to)
+    })
 }
 
-/// # Safety
-/// Caller (C++) must guarantee `input[..len]` is valid for reading.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn Bun__encoding__byteLengthLatin1AsUTF8(input: *const u8, len: usize) -> usize {
-    // SAFETY: forwarded from this fn's contract.
-    let input = unsafe { bun_core::ffi::slice(input, len) };
+// HOST_EXPORT(TextEncoder__encodeInto16, c)
+pub(crate) fn encode_utf16_into(
+    input: &[u16],
+    to: &mut [u8],
+) -> bun_core::strings::EncodeIntoResult {
+    strings::copy_utf16_into_utf8(to, input)
+}
+
+// HOST_EXPORT(TextEncoder__encodeInto8, c)
+pub(crate) fn encode_latin1_into(
+    input: &[u8],
+    to: &mut [u8],
+) -> bun_core::strings::EncodeIntoResult {
+    strings::copy_latin1_into_utf8(to, input)
+}
+
+// HOST_EXPORT(Bun__encoding__byteLengthLatin1AsUTF8, c)
+pub(crate) fn byte_length_latin1_as_utf8(input: &[u8]) -> usize {
     byte_length_u8::<{ enc::UTF8 }>(input)
 }
 
-/// # Safety
-/// Caller (C++) must guarantee `input[..len]` is valid for reading.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn Bun__encoding__byteLengthUTF16AsUTF8(input: *const u16, len: usize) -> usize {
-    // SAFETY: forwarded from this fn's contract.
-    let input = unsafe { bun_core::ffi::slice(input, len) };
+// HOST_EXPORT(Bun__encoding__byteLengthUTF16AsUTF8, c)
+pub(crate) fn byte_length_utf16_as_utf8(input: &[u16]) -> usize {
     strings::element_length_utf16_into_utf8(input)
 }
 
-/// # Safety
-/// Caller (C++) must guarantee `input[..len]` is valid for reading.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn Bun__encoding__constructFromLatin1(
+// HOST_EXPORT(Bun__encoding__constructFromLatin1, c)
+pub(crate) fn construct_from_latin1(
     global_object: &JSGlobalObject,
-    input: *const u8,
-    len: usize,
+    input: &[u8],
     encoding: u8,
 ) -> JSValue {
-    // SAFETY: forwarded from this fn's contract.
-    let input = unsafe { bun_core::ffi::slice(input, len) };
     let bytes = dispatch_encoding!(encoding_from_u8(encoding), {
         Encoding::Ucs2 => construct_from_u8::<{ enc::UTF16LE }>(input),
         Encoding::Latin1 | Encoding::Buffer => unreachable!(),
@@ -182,17 +174,12 @@ unsafe extern "C" fn Bun__encoding__constructFromLatin1(
     bun_jsc::HostReturn::or_pending_exception(JSValue::create_buffer(global_object, bytes))
 }
 
-/// # Safety
-/// Caller (C++) must guarantee `input[..len]` is valid for reading.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn Bun__encoding__constructFromUTF16(
+// HOST_EXPORT(Bun__encoding__constructFromUTF16, c)
+pub(crate) fn construct_from_utf16(
     global_object: &JSGlobalObject,
-    input: *const u16,
-    len: usize,
+    input: &[u16],
     encoding: u8,
 ) -> JSValue {
-    // SAFETY: forwarded from this fn's contract.
-    let input = unsafe { bun_core::ffi::slice(input, len) };
     let bytes = dispatch_encoding!(encoding_from_u8(encoding), {
         Encoding::Ucs2 => construct_from_u16::<{ enc::UTF16LE }>(input),
         Encoding::Buffer => unreachable!(),
@@ -200,71 +187,46 @@ unsafe extern "C" fn Bun__encoding__constructFromUTF16(
     bun_jsc::HostReturn::or_pending_exception(JSValue::create_buffer(global_object, bytes))
 }
 
+bun_opaque::opaque_handle! {
+    /// `Target` in `BunAOTCompile.cpp`.
+    pub(crate) struct ByteSink;
+}
+pub(crate) type AppendBytes = extern "C" fn(&ByteSink, bun_core::ffi::FfiSlice<'_>);
+
 /// `Buffer.from(string, encoding)` at compile time, for a constant string.
-///
-/// # Safety
-/// Caller (C++) must guarantee `input[..len]` is valid for reading and that `append` may be called with `sink`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn Bun__encoding__encodeLatin1(
-    input: *const u8,
-    len: usize,
+// HOST_EXPORT(Bun__encoding__encodeLatin1, c)
+pub(crate) fn encode_latin1(
+    input: &[u8],
     encoding: u8,
-    sink: *mut core::ffi::c_void,
-    append: unsafe extern "C" fn(*mut core::ffi::c_void, *const u8, usize),
+    sink: &crate::webcore::encoding::ByteSink,
+    append: crate::webcore::encoding::AppendBytes,
 ) {
-    // SAFETY: forwarded from this fn's contract.
-    let input = unsafe { bun_core::ffi::slice(input, len) };
     let bytes = construct_from_u8_dyn(input, encoding_from_u8(encoding));
-    // SAFETY: forwarded from this fn's contract.
-    unsafe { append(sink, bytes.as_ptr(), bytes.len()) };
+    append(sink, bytes.as_slice().into());
 }
 
 /// The same for a 16-bit string.
-///
-/// # Safety
-/// Caller (C++) must guarantee `input[..len]` is valid for reading and that `append` may be called with `sink`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn Bun__encoding__encodeUTF16(
-    input: *const u16,
-    len: usize,
+// HOST_EXPORT(Bun__encoding__encodeUTF16, c)
+pub(crate) fn encode_utf16(
+    input: &[u16],
     encoding: u8,
-    sink: *mut core::ffi::c_void,
-    append: unsafe extern "C" fn(*mut core::ffi::c_void, *const u8, usize),
+    sink: &crate::webcore::encoding::ByteSink,
+    append: crate::webcore::encoding::AppendBytes,
 ) {
-    // SAFETY: forwarded from this fn's contract.
-    let input = unsafe { bun_core::ffi::slice(input, len) };
     let bytes = construct_from_u16_dyn(input, encoding_from_u8(encoding));
-    // SAFETY: forwarded from this fn's contract.
-    unsafe { append(sink, bytes.as_ptr(), bytes.len()) };
+    append(sink, bytes.as_slice().into());
 }
 // for SQL statement
-/// # Safety
-/// Caller (C++) must guarantee `input[..len]` is valid for reading.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn Bun__encoding__toStringUTF8(
-    input: *const u8,
-    len: usize,
-    global_object: &JSGlobalObject,
-) -> JSValue {
-    // SAFETY: forwarded from this fn's contract.
-    let input = unsafe { bun_core::ffi::slice(input, len) };
+// HOST_EXPORT(Bun__encoding__toStringUTF8, c)
+pub(crate) fn utf8_to_js(input: &[u8], global_object: &JSGlobalObject) -> JSValue {
     match to_string_comptime::<{ enc::UTF8 }>(input, global_object) {
         Ok(v) => v,
         Err(_) => JSValue::ZERO,
     }
 }
 
-/// # Safety
-/// Caller (C++) must guarantee `input[..len]` is valid for reading.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn Bun__encoding__toString(
-    input: *const u8,
-    len: usize,
-    global_object: &JSGlobalObject,
-    encoding: u8,
-) -> JSValue {
-    // SAFETY: forwarded from this fn's contract.
-    let input = unsafe { bun_core::ffi::slice(input, len) };
+// HOST_EXPORT(Bun__encoding__toString, c)
+pub(crate) fn bytes_to_js(input: &[u8], global_object: &JSGlobalObject, encoding: u8) -> JSValue {
     match to_string(input, global_object, encoding_from_u8(encoding)) {
         Ok(v) => v,
         Err(_) => JSValue::ZERO,
@@ -274,11 +236,11 @@ unsafe extern "C" fn Bun__encoding__toString(
 pub(crate) fn to_string(
     input: &[u8],
     global_object: &JSGlobalObject,
-    encoding: impl Into<Encoding>,
+    encoding: Encoding,
 ) -> JsResult<JSValue> {
     // treat buffer as utf8 — callers are expected to check that before
     // constructing `Buffer` objects
-    dispatch_encoding!(encoding.into(), {
+    dispatch_encoding!(encoding, {
         Encoding::Buffer => to_string_comptime::<{ enc::UTF8 }>(input, global_object),
     }, |E| to_string_comptime::<E>(input, global_object))
 }
@@ -354,8 +316,8 @@ pub(crate) fn to_bun_string_from_owned_slice(input: Vec<u8>, encoding: Encoding)
 
         // The output is strictly larger than the input, so the owned
         // allocation cannot be reused; drop it at end of scope.
-        Encoding::Base64url => encode_base64_to_bun_string(&input, true),
-        Encoding::Base64 => encode_base64_to_bun_string(&input, false),
+        Encoding::Base64url => encode_base64_to_bun_string(&input, Alphabet::UrlSafe),
+        Encoding::Base64 => encode_base64_to_bun_string(&input, Alphabet::Standard),
     }
 }
 
@@ -366,8 +328,8 @@ fn to_string_comptime<const ENCODING: u8>(
     to_bun_string_comptime::<ENCODING>(input).into_js(global)
 }
 
-pub(crate) fn to_bun_string(input: &[u8], encoding: impl Into<Encoding>) -> BunString {
-    dispatch_encoding!(encoding.into(), |E| to_bun_string_comptime::<E>(input))
+pub(crate) fn to_bun_string(input: &[u8], encoding: Encoding) -> BunString {
+    dispatch_encoding!(encoding, |E| to_bun_string_comptime::<E>(input))
 }
 
 fn to_bun_string_comptime<const ENCODING: u8>(input: &[u8]) -> BunString {
@@ -393,17 +355,15 @@ fn to_bun_string_comptime<const ENCODING: u8>(input: &[u8]) -> BunString {
             str
         }
         Encoding::Buffer | Encoding::Utf8 => {
-            let converted = match strings::to_utf16_alloc(input, false, false) {
-                Ok(v) => v,
-                Err(_) => return BunString::utf16_transcode_failure(input),
-            };
-            if let Some(utf16) = converted {
-                return create_external_globally_allocated_utf16(utf16);
+            use strings::DecodedUtf8;
+            match strings::decode_utf8_alloc(input, false) {
+                Ok(DecodedUtf8::Ascii) => BunString::clone_latin1(input),
+                Ok(DecodedUtf8::Latin1(latin1)) => {
+                    create_external_globally_allocated_latin1(latin1)
+                }
+                Ok(DecodedUtf8::Utf16(utf16)) => create_external_globally_allocated_utf16(utf16),
+                Err(_) => BunString::utf16_transcode_failure(input),
             }
-
-            // If we get here, it means we can safely assume the string is 100% ASCII characters
-            // For this, we rely on WebKit to manage the memory.
-            BunString::clone_latin1(input)
         }
         Encoding::Ucs2 | Encoding::Utf16le => {
             // Avoid incomplete characters
@@ -431,9 +391,9 @@ fn to_bun_string_comptime<const ENCODING: u8>(input: &[u8]) -> BunString {
             str
         }
 
-        Encoding::Base64url => encode_base64_to_bun_string(input, true),
+        Encoding::Base64url => encode_base64_to_bun_string(input, Alphabet::UrlSafe),
 
-        Encoding::Base64 => encode_base64_to_bun_string(input, false),
+        Encoding::Base64 => encode_base64_to_bun_string(input, Alphabet::Standard),
     }
 }
 
@@ -444,14 +404,13 @@ fn to_bun_string_comptime<const ENCODING: u8>(input: &[u8]) -> BunString {
 /// buffer wrapped in an external WTF string, because cycling large blocks
 /// through WTF's string allocator on every call is measurably more expensive
 /// than letting mimalloc reuse them.
-fn encode_base64_to_bun_string(input: &[u8], url_safe: bool) -> BunString {
+fn encode_base64_to_bun_string(input: &[u8], alphabet: Alphabet) -> BunString {
     // Output size above which the external-string strategy is used.
     const EXTERNAL_MIN_LEN: usize = 32 * 1024;
 
-    let to_len = if url_safe {
-        bun_base64::url_safe_encode_len(input)
-    } else {
-        bun_base64::encode_len(input)
+    let to_len = match alphabet {
+        Alphabet::UrlSafe => bun_base64::url_safe_encode_len(input),
+        Alphabet::Standard => bun_base64::encode_len(input),
     };
 
     if to_len < EXTERNAL_MIN_LEN {
@@ -459,10 +418,9 @@ fn encode_base64_to_bun_string(input: &[u8], url_safe: bool) -> BunString {
         if str.is_dead() {
             return str;
         }
-        let wrote = if url_safe {
-            bun_base64::encode_url_safe(chars, input)
-        } else {
-            bun_base64::encode(chars, input)
+        let wrote = match alphabet {
+            Alphabet::UrlSafe => bun_base64::encode_url_safe(chars, input),
+            Alphabet::Standard => bun_base64::encode(chars, input),
         };
         debug_assert_eq!(wrote, to_len);
         return str;
@@ -478,7 +436,7 @@ fn encode_base64_to_bun_string(input: &[u8], url_safe: bool) -> BunString {
         return BunString::OUT_OF_MEMORY;
     }
     bun_core::vec::append_with(&mut to, to_len, |spare| {
-        bun_simdutf::base64::encode(input, spare, url_safe)
+        bun_simdutf::base64::encode(input, spare, alphabet)
     });
     debug_assert_eq!(to.len(), to_len);
     create_external_globally_allocated_latin1(to)
@@ -490,9 +448,9 @@ fn encode_base64_to_bun_string(input: &[u8], url_safe: bool) -> BunString {
 pub(crate) fn write_u8<const ENCODING: u8, const ALLOW_PARTIAL_WRITE: bool>(
     input: &[u8],
     to: &mut [u8],
-) -> Result<usize, crate::Error> {
+) -> usize {
     if input.is_empty() || to.is_empty() {
-        return Ok(0);
+        return 0;
     }
 
     // TODO: increase temporary buffer size for larger amounts of data
@@ -502,7 +460,7 @@ pub(crate) fn write_u8<const ENCODING: u8, const ALLOW_PARTIAL_WRITE: bool>(
             let written = input.len().min(to.len());
             to[..written].copy_from_slice(&input[..written]);
 
-            Ok(written)
+            written
         }
         Encoding::Ascii => {
             let written = input.len().min(to.len());
@@ -516,7 +474,7 @@ pub(crate) fn write_u8<const ENCODING: u8, const ALLOW_PARTIAL_WRITE: bool>(
                 strings::copy_latin1_into_ascii(to, remain);
             }
 
-            Ok(written)
+            written
         }
         Encoding::Utf8 => {
             let r = strings::copy_latin1_into_utf8(to, input);
@@ -529,7 +487,7 @@ pub(crate) fn write_u8<const ENCODING: u8, const ALLOW_PARTIAL_WRITE: bool>(
                 to[written] = 0xC0 | (input[r.read] >> 6);
                 written += 1;
             }
-            Ok(written)
+            written
         }
         // encode latin1 into UTF16
         Encoding::Ucs2 | Encoding::Utf16le => {
@@ -556,14 +514,18 @@ pub(crate) fn write_u8<const ENCODING: u8, const ALLOW_PARTIAL_WRITE: bool>(
                 to[written] = buf[written / 2];
                 written += 1;
             }
-            Ok(written)
+            written
         }
 
-        Encoding::Hex => Ok(strings::decode_hex_to_bytes_truncate(to, input)),
+        Encoding::Hex => strings::decode_hex_to_bytes_truncate(to, input),
 
         Encoding::Base64 | Encoding::Base64url => {
-            let is_urlsafe = matches!(encoding_from_u8(ENCODING), Encoding::Base64url);
-            Ok(bun_base64::decode_lenient(to, input, is_urlsafe))
+            let alphabet = if matches!(encoding_from_u8(ENCODING), Encoding::Base64url) {
+                Alphabet::UrlSafe
+            } else {
+                Alphabet::Standard
+            };
+            bun_base64::decode_lenient(to, input, alphabet)
         }
     }
 }
@@ -587,104 +549,42 @@ fn byte_length_u8<const ENCODING: u8>(input: &[u8]) -> usize {
     }
 }
 
-/// # Safety
-/// `input` must be valid for reading `len` `u16`s and `to` must be valid for
-/// writing `to_len` bytes; either pointer may be null when its length is 0 (a
-/// detached `ArrayBufferView` has a null vector and a byte length of 0). For
-/// `Ucs2`/`Utf16le` the ranges may overlap (memmove semantics); for all other
-/// encodings they must not.
-pub(crate) unsafe fn write_u16<const ENCODING: u8, const ALLOW_PARTIAL_WRITE: bool>(
-    input: *const u16,
-    len: usize,
-    to: *mut u8,
-    to_len: usize,
-) -> Result<usize, crate::Error> {
-    if len == 0 || to_len == 0 {
-        return Ok(0);
+pub(crate) fn write_u16<const ENCODING: u8, const ALLOW_PARTIAL_WRITE: bool>(
+    input: &[u16],
+    to: &mut [u8],
+) -> usize {
+    if input.is_empty() || to.is_empty() {
+        return 0;
     }
-
-    // NOTE: Do NOT eagerly materialize `&[u16]` / `&mut [u8]` slices over `input`/`to` here.
-    // The Ucs2/Utf16le arm is spec'd to accept overlapping input/output (it copies with
-    // memmove semantics). Building a `&mut [u8]` whose memory is also
-    // covered by a live `&[u16]` would violate `slice::from_raw_parts_mut`'s exclusive-access
-    // contract (aliased-&mut UB). Each arm below constructs only the slice views it needs,
-    // and the Ucs2/Utf16le arm stays raw-pointer-only.
 
     match encoding_from_u8(ENCODING) {
         Encoding::Utf8 => {
-            // SAFETY: caller guarantees `input[..len]` and `to[..to_len]` are valid and
-            // non-overlapping for this encoding.
-            let (input_slice, to_slice) = unsafe {
-                (
-                    bun_core::ffi::slice(input, len),
-                    bun_core::ffi::slice_mut(to, to_len),
-                )
-            };
-            Ok(
-                strings::copy_utf16_into_utf8_impl::<ALLOW_PARTIAL_WRITE>(to_slice, input_slice)
-                    .written,
-            )
+            strings::copy_utf16_into_utf8_impl::<ALLOW_PARTIAL_WRITE>(to, input).written
         }
         Encoding::Latin1 | Encoding::Ascii | Encoding::Buffer => {
-            let out = len.min(to_len);
-            // SAFETY: caller guarantees `input[..len]` and `to[..to_len]` are valid and
-            // non-overlapping for this encoding.
-            let (input_slice, to_slice) = unsafe {
-                (
-                    bun_core::ffi::slice(input, out),
-                    bun_core::ffi::slice_mut(to, to_len),
-                )
-            };
-            strings::copy_u16_into_u8(to_slice, input_slice);
-            Ok(out)
+            let out = input.len().min(to.len());
+            strings::copy_u16_into_u8(to, &input[..out]);
+            out
         }
         // string is already encoded, just need to copy the data
         Encoding::Ucs2 | Encoding::Utf16le => {
-            if ALLOW_PARTIAL_WRITE {
-                let bytes_input_len = len * 2;
-                let written = bytes_input_len.min(to_len);
-                let input_u8 = input.cast::<u8>();
-                // SAFETY: ranges may overlap; use ptr::copy (memmove).
-                unsafe { core::ptr::copy(input_u8, to, written) };
-                Ok(written)
-            } else {
-                let bytes_input_len = len * 2;
-                let written = bytes_input_len.min(to_len);
-                if written < 2 {
-                    return Ok(0);
-                }
-
-                let fixed_len = (written / 2) * 2;
-                let input_u8 = input.cast::<u8>();
-                // SAFETY: ranges may overlap; use ptr::copy (memmove).
-                unsafe { core::ptr::copy(input_u8, to, fixed_len) };
-                Ok(fixed_len)
+            let input = bun_core::slice_as_bytes(input);
+            let mut written = input.len().min(to.len());
+            if !ALLOW_PARTIAL_WRITE {
+                written &= !1;
             }
+            to[..written].copy_from_slice(&input[..written]);
+            written
         }
 
-        Encoding::Hex => {
-            // SAFETY: caller guarantees `input[..len]` and `to[..to_len]` are valid and
-            // non-overlapping for this encoding.
-            let (input_slice, to_slice) = unsafe {
-                (
-                    bun_core::ffi::slice(input, len),
-                    bun_core::ffi::slice_mut(to, to_len),
-                )
-            };
-            Ok(strings::decode_hex_to_bytes_truncate(to_slice, input_slice))
-        }
+        Encoding::Hex => strings::decode_hex_to_bytes_truncate(to, input),
 
         Encoding::Base64 | Encoding::Base64url => {
             // Match Node.js: two-byte strings are decoded from the low byte of
             // each UTF-16 code unit (so e.g. U+013D behaves like '=' and
             // U+1234 like '4'), the same narrowing Node's lenient fallback
             // decoder applies.
-            // SAFETY: caller guarantees `input[..len]` is valid.
-            let input_slice = unsafe { bun_core::ffi::slice(input, len) };
-            let narrowed = narrow_u16_to_u8(input_slice);
-            // SAFETY: caller guarantees `to[..to_len]` is valid for writing; `input_slice`
-            // is dead by now, so no other view of caller memory is live.
-            let to = unsafe { bun_core::ffi::slice_mut(to, to_len) };
+            let narrowed = narrow_u16_to_u8(input);
             write_u8::<ENCODING, ALLOW_PARTIAL_WRITE>(&narrowed, to)
         } // else => return &[_]u8{};
     }
@@ -699,24 +599,14 @@ fn construct_from_u8<const ENCODING: u8>(input: &[u8]) -> Vec<u8> {
         Encoding::Buffer | Encoding::Latin1 | Encoding::Ascii => input.to_vec(),
         Encoding::Utf8 => {
             // need to encode
-            strings::allocate_latin1_into_utf8(input).unwrap_or_default()
+            strings::allocate_latin1_into_utf8(input)
         }
         // encode latin1 into UTF16
         // return as bytes
         Encoding::Ucs2 | Encoding::Utf16le => {
-            // Each Latin-1 byte widens to one native-endian u16 code unit
-            // (`copy_latin1_into_utf16` is exactly that loop). Write the bytes
-            // directly into a `Vec<u8>` so we never depend on an allocator-
-            // layout-dependent `Vec<u16> → Vec<u8>` header reinterpret.
-            let out_len = input.len() * 2;
-            let mut to: Vec<u8> = Vec::with_capacity(out_len);
-            let (pairs, _) = to.spare_capacity_mut().as_chunks_mut::<2>();
-            for (out, &b) in pairs.iter_mut().zip(input) {
-                *out = u16::from(b).to_ne_bytes().map(MaybeUninit::new);
-            }
-            // SAFETY: the loop wrote one pair per input byte, i.e. all `out_len` reserved bytes.
-            unsafe { to.set_len(out_len) };
-            to
+            // Byte pairs: a `Vec<u16>` cannot become a `Vec<u8>` without a copy.
+            let pairs: Vec<[u8; 2]> = input.iter().map(|&b| u16::from(b).to_ne_bytes()).collect();
+            pairs.into_flattened()
         }
 
         Encoding::Hex => construct_from_hex(input),
@@ -728,23 +618,19 @@ fn construct_from_u8<const ENCODING: u8>(input: &[u8]) -> Vec<u8> {
                 return Vec::new();
             }
 
-            let is_urlsafe = matches!(encoding_from_u8(ENCODING), Encoding::Base64url);
+            let alphabet = if matches!(encoding_from_u8(ENCODING), Encoding::Base64url) {
+                Alphabet::UrlSafe
+            } else {
+                Alphabet::Standard
+            };
             let outlen = bun_base64::decode_lenient_len(slice.len());
-            // Decode into uninitialized spare capacity: the decoder only ever
-            // writes to the destination, and only the `wrote` bytes it
-            // initialized are committed below. This buffer becomes the
-            // Buffer's storage, so a zero-fill would be pure overhead for
-            // large inputs.
-            let mut to: Vec<u8> = Vec::new();
-            // SAFETY: the returned spare bytes are write-only until committed.
-            let dest = unsafe { bun_core::vec::reserve_spare_bytes(&mut to, outlen) };
-            let wrote = bun_base64::decode_lenient(&mut dest[..outlen], slice, is_urlsafe);
-            if wrote == 0 {
+            let mut to: Vec<u8> = Vec::with_capacity(outlen);
+            bun_core::vec::append_with(&mut to, outlen, |spare| {
+                bun_base64::decode_lenient_buf(spare, slice, alphabet)
+            });
+            if to.is_empty() {
                 return Vec::new();
             }
-            // SAFETY: the decoder initialized the first `wrote` bytes
-            // (`wrote <= outlen <= capacity`).
-            unsafe { bun_core::vec::commit_spare(&mut to, wrote) };
             to
         }
     }
@@ -781,13 +667,9 @@ fn construct_from_u16<const ENCODING: u8>(input: &[u16]) -> Vec<u8> {
 /// The low byte of every code unit, in a fresh exactly-sized `Vec<u8>`.
 fn narrow_u16_to_u8(input: &[u16]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::with_capacity(input.len());
-    // SAFETY: `copy_u16_into_u8` only writes `dst`, initializing exactly `input.len()` bytes.
-    unsafe {
-        bun_core::vec::fill_spare(&mut out, 0, |dst| {
-            strings::copy_u16_into_u8(&mut dst[..input.len()], input);
-            (input.len(), ())
-        })
-    };
+    bun_core::vec::append_with(&mut out, input.len(), |spare| {
+        bun_highway::copy_u16_to_u8(input, spare)
+    });
     out
 }
 
@@ -798,15 +680,13 @@ fn construct_from_hex<Char: strings::HexChar>(input: &[Char]) -> Vec<u8> {
         return Vec::new();
     }
 
-    let mut to: Vec<u8> = Vec::new();
-    // SAFETY: the returned spare bytes are write-only until committed.
-    let dest = unsafe { bun_core::vec::reserve_spare_bytes(&mut to, outlen) };
-    let wrote = strings::decode_hex_to_bytes_truncate(&mut dest[..outlen], input);
-    if wrote == 0 {
+    let mut to: Vec<u8> = Vec::with_capacity(outlen);
+    bun_core::vec::append_with(&mut to, outlen, |spare| {
+        strings::decode_hex_to_bytes_truncate_buf(spare, input)
+    });
+    if to.is_empty() {
         return Vec::new();
     }
-    // SAFETY: the decoder initialized the first `wrote` bytes (`wrote <= outlen <= capacity`).
-    unsafe { bun_core::vec::commit_spare(&mut to, wrote) };
     to
 }
 

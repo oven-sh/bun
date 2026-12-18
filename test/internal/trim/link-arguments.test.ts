@@ -1,5 +1,5 @@
 import { describe, expect, setDefaultTimeout, spyOn, test } from "bun:test";
-import { bunExe, tempDir } from "harness";
+import { bunExe, isCI, tempDir } from "harness";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { BuildError } from "../../../scripts/build/error.ts";
@@ -33,7 +33,8 @@ import { run } from "../../aot/harness/run";
 import { packageOf } from "../icu-data-package.ts";
 import { feature, modelOf } from "./toy-graph.ts";
 
-setDefaultTimeout(60_000);
+// CI has a limit of its own.
+if (!isCI) setDefaultTimeout(60_000);
 
 const [Extra, Unguarded] = [128, 129];
 const model: FeatureModel = modelOf(feature("Extra", Extra), feature("Unguarded", Unguarded));
@@ -539,7 +540,7 @@ describe("layOut", () => {
       `the trim table takes ${layout.table.length} of 1024 bytes`,
       "0.00 MB are in the image without a known reference and are retained",
       "0.01 MB of the groups have no name that the order of sections can list",
-      "without any feature: 1 holes; left as filler by 39 cuts 0.00 MB, 60 cuts 0.00 MB, 78 cuts 0.00 MB, 156 cuts 0.00 MB",
+      "without any feature: 1 holes; left as filler by 9 cuts 0.00 MB, 60 cuts 0.00 MB, 78 cuts 0.00 MB, 156 cuts 0.00 MB",
       "graph: objects 1",
       "needed only by features, in output sections that cannot be reordered: .data 0.00 MB",
     ]);

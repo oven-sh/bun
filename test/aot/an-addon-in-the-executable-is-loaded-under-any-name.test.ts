@@ -3,8 +3,8 @@
 // An addon on disk stays refused, and so does a script that lies in the executable as a file: that is text that nobody has compiled.
 // ./addons-named-by-the-platform/addon.c is built with the system's C compiler against the headers in src/runtime/napi, without node-gyp.
 import { expect } from "bun:test";
-import { copyFileSync, mkdirSync, rmSync, writeFileSync } from "fs";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { copyFileSync, mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "fs";
+import { bunEnv, bunExe, isMusl, isWindows, tempDir } from "harness";
 import { join, resolve } from "path";
 import { cCompiler, without } from "./harness/capabilities";
 import { built, slot, spawned } from "./harness/commands";
@@ -53,7 +53,19 @@ say("a script on disk", () => require(process.argv[3]).add(40, 2));
 say("a script that lies in the executable as a file", () => require([text].join("")).add(40, 2));
 `;
 
-describe.skipIf(!!without("a C compiler") || isWindows)("compile/aot/an-addon-in-the-executable", () => {
+// `node_modules` lies two folders above the one that the program is built in, as in a monorepo. `database` looks for its addon first.
+const aboveTheRoot = {
+  "repo/packages/app/main.cjs": `console.log(require("direct").add(40, 2), require("database").load());`,
+  "repo/node_modules/direct/package.json": `{ "name": "direct", "version": "1.0.0", "main": "index.js" }`,
+  "repo/node_modules/direct/index.js": `module.exports = require("./addon.node");`,
+  "repo/node_modules/database/package.json": `{ "name": "database", "version": "1.0.0", "main": "lib/index.js" }`,
+  "repo/node_modules/database/lib/index.js": `const fs = require("node:fs"), path = require("node:path");
+const prebuild = path.join(__dirname, "..", "prebuilds", \`\${process.platform}-\${process.arch}.node\`);
+exports.load = () => (fs.existsSync(prebuild) ? require(prebuild).add(40, 2) : "no prebuild");
+`,
+};
+
+describe.skipIf(!!without("C compiler") || isWindows)("compile/aot/an-addon-in-the-executable", () => {
   const folder = String(tempDir("aot-addon-in-the-executable", {}));
   afterAll(() => rmSync(folder, { recursive: true, force: true }));
   const sources = join(folder, "sources");
@@ -126,6 +138,96 @@ describe.skipIf(!!without("a C compiler") || isWindows)("compile/aot/an-addon-in
           exitCode: 0,
         });
         expect(said(await spawned([closed], elsewhere, bunEnv))).toEqual(reference);
+      }),
+    600_000,
+  );
+
+  test(
+    "it loads from a package two folders above the entry point",
+    () =>
+      slot(async () => {
+        using dir = tempDir("aot-addon-above-the-root", aboveTheRoot);
+        const repo = join(String(dir), "repo");
+        const packages = join(repo, "node_modules");
+        copyFileSync(join(sources, "addon.node"), join(packages, "direct", "addon.node"));
+        mkdirSync(join(packages, "database", "prebuilds"));
+        const prebuild = `${process.platform}-${process.arch}.node`;
+        copyFileSync(join(sources, "addon.node"), join(packages, "database", "prebuilds", prebuild));
+        const app = join(repo, "packages", "app");
+        const executable = join(String(dir), "main");
+        built(
+          await spawned([bunExe(), "build", "--compile", "--aot", "./main.cjs", "--outfile", executable], app, bunEnv),
+        );
+        renameSync(repo, join(String(dir), "moved-away"));
+        expect(said(await spawned([executable], elsewhere, bunEnv))).toEqual({
+          lines: ["42 42"],
+          stderr: "",
+          exitCode: 0,
+        });
+      }),
+    600_000,
+  );
+
+  // The package of the addon names the library that the addon loads, as sharp does, so that a build finds it.
+  // musl finds a library that is loaded by its path alone.
+  test.each(isMusl ? ["npm"] : ["npm", "pnpm"])(
+    "it loads a library of another package by a path relative to itself, as %s lays them out",
+    layout =>
+      slot(async () => {
+        const isMac = process.platform === "darwin";
+        const library = isMac ? "libanswer.1.dylib" : "libanswer.so.1";
+        using dir = tempDir("aot-addon-with-a-library", {
+          "repo/app/main.cjs": `console.log(require("native").add(40, 2));`,
+          "repo/node_modules/native/package.json": `{ "name": "native", "version": "1.0.0", "main": "index.js" }`,
+          "repo/node_modules/native/index.js": `try { require.resolve("library/binary"); } catch {}
+module.exports = require("./lib/addon.node");
+`,
+          "repo/node_modules/native/lib/empty.txt": "",
+          "repo/node_modules/library/package.json": `{ "name": "library", "version": "1.0.0", "exports": { "./binary": "./lib/${library}" } }`,
+          "repo/node_modules/library/lib/answer.c": "int answer(void) { return 42; }",
+        });
+        const repo = join(String(dir), "repo");
+        const packages = join(repo, "node_modules");
+        if (layout === "pnpm") {
+          const inStore = (name: string) => join(packages, ".pnpm", name, "node_modules");
+          for (const name of ["native", "library"]) {
+            mkdirSync(inStore(name), { recursive: true });
+            renameSync(join(packages, name), join(inStore(name), name));
+          }
+          symlinkSync("../../library/node_modules/library", join(inStore("native"), "library"));
+          symlinkSync(".pnpm/native/node_modules/native", join(packages, "native"));
+          symlinkSync(".pnpm/library/node_modules/library", join(packages, "library"));
+        }
+        const folder = join(packages, "library", "lib");
+        const compileC = async (...args: string[]) => {
+          const { stderr, exitCode } = await spawned([cCompiler!, "-shared", "-fPIC", ...args], repo, bunEnv);
+          expect({ stderr, exitCode }).toEqual({ stderr: expect.not.stringContaining("error"), exitCode: 0 });
+        };
+        const name = isMac ? `-Wl,-install_name,@rpath/${library}` : `-Wl,-soname,${library}`;
+        await compileC(name, join(folder, "answer.c"), "-o", join(folder, library));
+        await compileC(
+          ...(isMac ? ["-undefined", "dynamic_lookup"] : ["-Wl,--no-as-needed"]),
+          "-I" + resolve(import.meta.dir, "../../src/runtime/napi"),
+          join(import.meta.dir, "addons-named-by-the-platform", "addon.c"),
+          join(folder, library),
+          `-Wl,-rpath,${isMac ? "@loader_path" : "$ORIGIN"}/../../library/lib`,
+          "-o",
+          join(packages, "native", "lib", "addon.node"),
+        );
+        const executable = join(String(dir), "main");
+        built(
+          await spawned(
+            [bunExe(), "build", "--compile", "--aot", "./main.cjs", "--outfile", executable],
+            join(repo, "app"),
+            bunEnv,
+          ),
+        );
+        renameSync(repo, join(String(dir), "moved-away"));
+        expect(said(await spawned([executable], elsewhere, { ...bunEnv, BUN_TMPDIR: String(dir) }))).toEqual({
+          lines: ["42"],
+          stderr: "",
+          exitCode: 0,
+        });
       }),
     600_000,
   );

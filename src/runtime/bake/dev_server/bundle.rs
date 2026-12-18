@@ -1,6 +1,7 @@
 //! Starting bundles: choosing entry points, the bundle queue, and plugin loading.
 
 use super::*;
+use bun_core::UnwrapOrOom as _;
 use bun_ptr::detach_lifetime_mut;
 
 impl DevServer {
@@ -8,7 +9,7 @@ impl DevServer {
         &mut self,
         entry_points: &mut EntryPointList,
         rbi: route_bundle::Index,
-    ) -> crate::Result<()> {
+    ) {
         let server_file_names = self.graphs.server.bundled_files.keys();
         let client_file_names = self.graphs.client.bundled_files.keys();
 
@@ -25,43 +26,40 @@ impl DevServer {
                     server_file_names,
                     entry_points,
                     OpaqueFileIdOrOptional::Id(rt_server_file),
-                )?;
+                );
                 self.append_opaque_entry_point::<{ bake::Side::Client }>(
                     client_file_names,
                     entry_points,
                     rt_client_file,
-                )?;
+                );
                 self.append_opaque_entry_point::<{ bake::Side::Server }>(
                     server_file_names,
                     entry_points,
                     route.file_page,
-                )?;
+                );
                 self.append_opaque_entry_point::<{ bake::Side::Server }>(
                     server_file_names,
                     entry_points,
                     route.file_layout,
-                )?;
+                );
                 while let Some(parent_index) = route.parent {
                     route = self.router.route_ptr(parent_index);
                     self.append_opaque_entry_point::<{ bake::Side::Server }>(
                         server_file_names,
                         entry_points,
                         route.file_layout,
-                    )?;
+                    );
                 }
                 // A router whose pages also run in the browser: the same files, in the client graph.
                 for path in self.client_page_files(bundle.route_index).iter() {
-                    let stale = match self.graphs.client.get_file_index(path) {
-                        Some(index) => self.graphs.client.stale_files.is_set(index.get() as usize),
-                        None => true,
-                    };
-                    if stale {
-                        entry_points.append_js(path, bake::Graph::Client)?;
+                    let file = self.graphs.client.bundled_files.get(path);
+                    if file.is_none_or(incremental_graph::File::is_stale) {
+                        entry_points.append_js(path, bake::Graph::Client);
                     }
                 }
             }
             route_bundle::Data::Html(html) => {
-                entry_points.append_html(&html.html_bundle.bundle.path)?;
+                entry_points.append_html(&html.html_bundle.bundle.path);
             }
         }
 
@@ -71,11 +69,10 @@ impl DevServer {
                     continue;
                 };
                 if file.kind == FileKind::Css {
-                    entry_points.append_css(abs_path).expect("oom");
+                    entry_points.append_css(abs_path);
                 }
             }
         }
-        Ok(())
     }
 }
 
@@ -93,36 +90,19 @@ impl DevServer {
 
         let _g = self.graph_safety_lock.guard();
 
-        macro_rules! check {
-            ($g:expr, |$file:ident| $bundled_for_side:expr) => {{
-                let g = $g;
-                let index = g.bundled_files.get_index(path)?;
-                if g.stale_files.is_set(index) {
-                    return None;
-                }
-                let $file = g.get_file_by_index(incremental_graph::FileIndex::init(
-                    u32::try_from(index).expect("int cast"),
-                ));
-                if !$bundled_for_side {
-                    return None;
-                }
-                return Some(CacheEntry {
-                    kind: $file.file_kind(),
-                });
-            }};
-        }
-        match side {
-            bake::Graph::Client => check!(&self.graphs.client, |_file| true),
-            // The server and SSR graphs share one record per file. Only a JS record tracks which graph bundled it.
-            bake::Graph::Server | bake::Graph::Ssr => check!(&self.graphs.server, |file| {
-                file.file_kind() != FileKind::Js
-                    || if side == bake::Graph::Ssr {
-                        file.is_ssr
-                    } else {
-                        file.is_rsc
-                    }
-            }),
-        }
+        let file = match side {
+            bake::Graph::Client => self.graphs.client.bundled_files.get(path),
+            bake::Graph::Server | bake::Graph::Ssr => self.graphs.server.bundled_files.get(path),
+        }?;
+        // The server and SSR graphs share one record per file.
+        let bundled_for_side = match side {
+            bake::Graph::Client => true,
+            bake::Graph::Server => file.is_rsc,
+            bake::Graph::Ssr => file.is_ssr,
+        };
+        (!file.is_stale() && bundled_for_side).then(|| CacheEntry {
+            kind: file.file_kind(),
+        })
     }
 
     fn append_opaque_entry_point<const SIDE: bake::Side>(
@@ -130,32 +110,23 @@ impl DevServer {
         file_names: &[Box<[u8]>],
         entry_points: &mut EntryPointList,
         optional_id: impl Into<OpaqueFileIdOrOptional>,
-    ) -> crate::Result<()> {
+    ) {
         let file = match optional_id.into() {
             OpaqueFileIdOrOptional::Optional(o) => match o {
                 Some(f) => f,
-                None => return Ok(()),
+                None => return,
             },
             OpaqueFileIdOrOptional::Id(f) => f,
         };
 
         let file_index = from_opaque_file_id::<SIDE>(file);
-        let stale = match SIDE {
-            bake::Side::Server => self
-                .graphs
-                .server
-                .stale_files
-                .is_set(file_index.get() as usize),
-            bake::Side::Client => self
-                .graphs
-                .client
-                .stale_files
-                .is_set(file_index.get() as usize),
+        let files = match SIDE {
+            bake::Side::Server => self.graphs.server.bundled_files.values(),
+            bake::Side::Client => self.graphs.client.bundled_files.values(),
         };
-        if stale {
-            entry_points.append_js(&file_names[file_index.get() as usize], SIDE.graph())?;
+        if files[file_index.get() as usize].is_stale() {
+            entry_points.append_js(&file_names[file_index.get() as usize], SIDE.graph());
         }
-        Ok(())
     }
 
     pub(crate) fn route_bundle_ptr(&mut self, idx: route_bundle::Index) -> &mut RouteBundle {
@@ -189,7 +160,7 @@ pub(crate) struct EntryPointList {
 
 pub(crate) mod entry_point_list {
     bitflags::bitflags! {
-        #[derive(Default, Copy, Clone)]
+        #[derive(Copy, Clone)]
         #[repr(transparent)]
         pub struct Flags: u8 {
             const CLIENT = 1 << 0;
@@ -208,7 +179,7 @@ impl EntryPointList {
         EntryPointList::default()
     }
 
-    pub(crate) fn append_js(&mut self, abs_path: &[u8], side: bake::Graph) -> crate::Result<()> {
+    pub(crate) fn append_js(&mut self, abs_path: &[u8], side: bake::Graph) {
         self.append(
             abs_path,
             match side {
@@ -219,7 +190,7 @@ impl EntryPointList {
         )
     }
 
-    pub(crate) fn append_css(&mut self, abs_path: &[u8]) -> crate::Result<()> {
+    pub(crate) fn append_css(&mut self, abs_path: &[u8]) {
         self.append(
             abs_path,
             entry_point_list::Flags::CLIENT | entry_point_list::Flags::CSS,
@@ -227,7 +198,7 @@ impl EntryPointList {
     }
 
     /// The html file of a route: an import attribute or a bunfig `[loader]` entry may have made it html.
-    pub(crate) fn append_html(&mut self, abs_path: &[u8]) -> crate::Result<()> {
+    pub(crate) fn append_html(&mut self, abs_path: &[u8]) {
         self.append(
             abs_path,
             entry_point_list::Flags::CLIENT | entry_point_list::Flags::HTML,
@@ -235,18 +206,8 @@ impl EntryPointList {
     }
 
     /// Deduplictes requests to bundle the same file twice.
-    pub(crate) fn append(
-        &mut self,
-        abs_path: &[u8],
-        flags: entry_point_list::Flags,
-    ) -> crate::Result<()> {
-        let gop = self.set.get_or_put(abs_path)?;
-        if gop.found_existing {
-            *gop.value_ptr |= flags;
-        } else {
-            *gop.value_ptr = flags;
-        }
-        Ok(())
+    pub(crate) fn append(&mut self, abs_path: &[u8], flags: entry_point_list::Flags) {
+        *self.set.entry_ref(abs_path).or_insert(flags) |= flags;
     }
 }
 
@@ -256,28 +217,26 @@ impl DevServer {
         path: &bun_bundler::bun_fs::Path<'_>,
         contents: crate::webcore::blob::Any,
         content_hash: u64,
-    ) -> crate::Result<()> {
+    ) {
         let _g = self.graph_safety_lock.guard();
-        let _ = self.replace_asset_path(
+        self.replace_asset_path(
             path.text,
             contents,
             &MimeType::by_extension(path.name().ext_without_leading_dot()),
             content_hash,
-        )?;
-        Ok(())
+        );
     }
 
     pub(crate) fn on_plugins_resolved(
         &mut self,
         plugins: ::core::ptr::NonNull<crate::api::js_bundler::Plugin>,
-    ) -> crate::Result<()> {
+    ) {
         self.plugins = Some(Plugins::Borrowed(plugins));
         self.plugin_state = PluginState::Loaded;
         self.start_next_bundle_if_present();
-        Ok(())
     }
 
-    pub(crate) fn on_plugins_rejected(&mut self) -> crate::Result<()> {
+    pub(crate) fn on_plugins_rejected(&mut self) {
         self.plugin_state = PluginState::Err;
         // Completing the last request on a stopped server frees `self`, so count as a pending request until the end.
         let _pending = self.server.map(PendingRequest::new);
@@ -291,7 +250,6 @@ impl DevServer {
         }
         self.next_bundle.route_queue.clear_retaining_capacity();
         // TODO: allow recovery from this state
-        Ok(())
     }
 }
 
@@ -308,7 +266,7 @@ impl TestingBatch {
         }
     }
 
-    pub(crate) fn append(&mut self, entry_points: &EntryPointList) -> crate::Result<()> {
+    pub(crate) fn append(&mut self, entry_points: &EntryPointList) {
         debug_assert!(!entry_points.set.is_empty());
         for (k, v) in entry_points
             .set
@@ -316,9 +274,8 @@ impl TestingBatch {
             .iter()
             .zip(entry_points.set.values())
         {
-            self.entry_points.append(k, *v)?;
+            self.entry_points.append(k, *v);
         }
-        Ok(())
     }
 }
 
@@ -358,21 +315,13 @@ impl DevServer {
         let mut ast_memory_store = bun_ast::ASTMemoryAllocator::borrowing(&heap);
         let ast_scope = ast_memory_store.enter();
 
-        // The bundler stores
-        // `Option<NonNull<AnyEventLoop>>`. Park the value in `heap`
-        // — bumpalo chunks are heap-allocated, so the address is stable across
-        // the move of `heap` into `bv2.graph.heap` and lives exactly as long
-        // as `bv2`.
-        let event_loop: bun_bundler::linker_context_mod::EventLoop =
-            Some(::core::ptr::NonNull::from(heap.alloc(
-                bun_event_loop::AnyEventLoop::js(self.vm().event_loop_ptr()),
-            )));
-
         let heap_ptr: *const bun_alloc::Arena = &raw const *heap;
         // SAFETY: `heap` is `Box`-allocated above and moved into
         // `CurrentBundle` (which also owns `bv2`); the boxed arena's address
         // is stable for the lifetime of `bv2.graph.heap`'s borrow.
         let heap_ref: &'static bun_alloc::Arena = unsafe { &*heap_ptr };
+        let event_loop =
+            heap_ref.alloc(bun_event_loop::AnyEventLoop::js(self.vm().event_loop_ptr()));
         // SAFETY: `self` holds the transpilers at a fixed address and outlives every use of `bv2`.
         // Until `bv2` is dropped, nothing else uses the client and SSR ones. `self` still uses the
         // server one on this thread (`finalize_bundle`).
@@ -396,14 +345,10 @@ impl DevServer {
             }),
             heap_ref,
             event_loop,
-            Some(::core::ptr::NonNull::from(
-                bun_threading::work_pool::WorkPool::get(),
-            )),
+            Some(bun_threading::work_pool::WorkPool::get()),
             heap_ref,
         );
         bv2.bun_watcher = Some(Arc::clone(&self.bun_watcher));
-        bv2.asynchronous = true;
-        bv2.dev_server = Some(self.bundler_handle());
 
         {
             let _g = self.graph_safety_lock.guard();
@@ -415,13 +360,11 @@ impl DevServer {
         // mirror of this file's `EntryPointList` (moved down so `bun_bundler`
         // can name it without depending on `bun_runtime`). Convert by value —
         // both `Flags` are `#[repr(transparent)] u8` with identical bit layout.
-        let start_data = bv2.start_from_bake_dev_server(&{
+        let start_data = bv2.start_from_bake_dev_server(self.bundler_handle(), &{
             let mut bt = bundler::bake_types::EntryPointList::empty();
             for (k, v) in entry_points.set.iter() {
-                bun_core::handle_oom(
-                    bt.set
-                        .put(k, bundler::bake_types::EntryPointFlags(v.bits())),
-                );
+                bt.set
+                    .put(k, bundler::bake_types::EntryPointFlags(v.bits()));
             }
             bt
         })?;
@@ -429,7 +372,7 @@ impl DevServer {
         // End the AST scope and move its state into the bundle so the small
         // `AstVec`s built during setup stay alive until the bundle completes.
         drop(ast_scope);
-        let ast_alloc_state = ast_memory_store.take_ast_state();
+        let ast_alloc_state = ast_memory_store.into_ast_state();
         self.current_bundle = Some(CurrentBundle {
             _bv2: bv2,
             _heap: heap,
@@ -441,6 +384,7 @@ impl DevServer {
             script_requests: Vec::new(),
             resolution_failure_entries: Default::default(),
             pending_request,
+            _in_flight: BundleInFlight::new(self.vm()),
         });
 
         self.next_bundle.route_queue.clear_retaining_capacity();
@@ -454,14 +398,13 @@ impl DevServer {
             self.publish(
                 HmrTopic::TestingWatchSynchronization,
                 &[MessageId::TestingWatchSynchronization.char(), 2],
-                Opcode::BINARY,
+                Opcode::Binary,
             );
             return;
         }
 
         self.start_async_bundle(batch.entry_points, true, Instant::now())
-            // bun.handleOom(err) — Rust aborts on OOM by default
-            .expect("OOM");
+            .unwrap_or_oom();
     }
 
     pub(super) fn start_next_bundle_if_present(&mut self) {
@@ -487,8 +430,7 @@ impl DevServer {
                 let route_bundle_index = self.next_bundle.route_queue.keys()[i];
                 let rb = self.route_bundle_ptr(route_bundle_index);
                 rb.server_state = route_bundle::State::Bundling;
-                self.append_route_entry_points_if_not_stale(&mut entry_points, route_bundle_index)
-                    .expect("oom");
+                self.append_route_entry_points_if_not_stale(&mut entry_points, route_bundle_index);
             }
 
             // The bundle that just finished may have already bundled every file in the queued framework
@@ -504,22 +446,18 @@ impl DevServer {
                             self.router.type_ptr_const(route.r#type).server_file
                         });
                         let file_index = from_opaque_file_id::<{ bake::Side::Server }>(file);
-                        self.graphs
-                            .server
-                            .stale_files
-                            .set(file_index.get() as usize);
+                        self.graphs.server.mark_stale(file_index.get() as usize);
                     }
                     self.append_route_entry_points_if_not_stale(
                         &mut entry_points,
                         route_bundle_index,
-                    )
-                    .expect("oom");
+                    );
                 }
             }
 
             if !entry_points.set.is_empty() {
                 self.start_async_bundle(entry_points, is_reload, timer)
-                    .expect("oom");
+                    .unwrap_or_oom();
             }
 
             self.next_bundle.route_queue.clear_retaining_capacity();

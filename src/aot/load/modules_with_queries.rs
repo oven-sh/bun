@@ -1,5 +1,6 @@
 use bun_core::fmt::hex_byte_lower;
 use bun_core::strings;
+use bun_sema::resolve::basename;
 use bun_sema::util::ShardedMap;
 
 const START_OF_QUERY: &[u8] = b"%3f";
@@ -13,6 +14,7 @@ pub(crate) struct ModuleWithQuery {
 #[derive(Default)]
 pub(crate) struct ModulesWithQueries {
     modules: ShardedMap<Vec<u8>, ModuleWithQuery>,
+    targets_of_phases: ShardedMap<Vec<u8>, Option<Vec<u8>>>,
 }
 
 impl ModulesWithQueries {
@@ -44,6 +46,27 @@ impl ModulesWithQueries {
             };
             self.modules.insert_ref(path, module);
         }
+    }
+
+    pub(crate) fn add_module_of_phase(
+        &self,
+        file: &[u8],
+        name: &[u8],
+        text: Vec<u8>,
+        target: Option<&[u8]>,
+    ) -> Vec<u8> {
+        self.add_text(file, name, text);
+        let (_, path) = create_path_of_text(file, name);
+        (self.targets_of_phases).insert_ref(path.clone(), target.map(<[u8]>::to_vec));
+        path
+    }
+
+    pub(crate) fn is_module_of_phase(&self, path: &[u8]) -> bool {
+        self.find(path).is_some() && self.targets_of_phases.get_ref(path).is_some()
+    }
+
+    pub(crate) fn target_of_phase(&self, path: &[u8]) -> Option<&[u8]> {
+        self.targets_of_phases.get_ref(path)?.as_deref()
     }
 
     pub(crate) fn find_text(&self, file: &[u8], specifier: &[u8]) -> Option<Vec<u8>> {
@@ -86,7 +109,7 @@ pub(crate) fn find_worker_constructor(query: &[u8]) -> Option<&'static str> {
 }
 
 fn write_worker_wrapper(file: &[u8], constructor: &str) -> Vec<u8> {
-    let name = strings::basename_posix(file);
+    let name = basename(file);
     let quote = |text: Vec<u8>| {
         bun_core::fmt::format_json_string_utf8(&text, Default::default()).to_string()
     };
@@ -110,7 +133,7 @@ fn create_path_of_text(file: &[u8], specifier: &[u8]) -> (Vec<u8>, Vec<u8>) {
 }
 
 fn create_path(file: &[u8], query: &[u8]) -> Vec<u8> {
-    let name_start = file.len() - strings::basename_posix(file).len();
+    let name_start = file.len() - basename(file).len();
     let name = &file[name_start..];
     let stem_end = name_start + strings::index_of_char_usize(name, b'.').unwrap_or(name.len());
     let mut path = Vec::with_capacity(file.len() + 3 * query.len());

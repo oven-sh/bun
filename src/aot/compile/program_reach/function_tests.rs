@@ -19,6 +19,8 @@ fn find_lines_left_out(main: &str) -> Vec<String> {
             admits_inspector: false,
             isolates_code_from_disk: false,
             mocks_any_module: false,
+            makes_executable: true,
+            calls_pass_namespaces: true,
             files_started_by_runner: &[],
             files_with_kept_imports: &[],
             starts_of_workers: &[],
@@ -268,6 +270,8 @@ fn variable_that_a_function_in_a_function_names_stays_with_the_outer_function() 
             admits_inspector: false,
             isolates_code_from_disk: false,
             mocks_any_module: false,
+            makes_executable: true,
+            calls_pass_namespaces: true,
             files_started_by_runner: &[],
             files_with_kept_imports: &[],
             starts_of_workers: &[],
@@ -297,6 +301,8 @@ fn find_files_left_out(files: &[(&str, &str)]) -> Vec<String> {
             admits_inspector: false,
             isolates_code_from_disk: false,
             mocks_any_module: false,
+            makes_executable: true,
+            calls_pass_namespaces: true,
             files_started_by_runner: &[],
             files_with_kept_imports: &[],
             starts_of_workers: &[],
@@ -305,7 +311,7 @@ fn find_files_left_out(files: &[(&str, &str)]) -> Vec<String> {
         let (left_out, _) = find_left_out_code(&input, &run_serially);
         let names = left_out.files.iter().map(|&file| {
             let name = input.files.module(file).file_name();
-            let name = name.rsplit(|&byte| byte == b'/').next().expect("a name");
+            let name = bun_core::strings::after_last_char(name, b'/');
             String::from_utf8_lossy(name).into_owned()
         });
         names.collect()
@@ -330,4 +336,53 @@ fn text_spells_a_file_for_a_load_by_an_unknown_name_where_it_is_reached() {
         ("kept.ts", "export const b = 2;"),
     ];
     assert_eq!(find_files_left_out(&files), ["spelled.ts"]);
+}
+
+const EXPORT_HELPER_OF_BUN: &str = "var __defProp = Object.defineProperty;
+var __returnValue = (v) => v;
+function __exportSetter(name, newValue) {
+  this[name] = __returnValue.bind(null, newValue);
+}
+var __export = (target, all) => {
+  for (var name in all)
+    __defProp(target, name, {
+      get: all[name],
+      enumerable: true,
+      configurable: true,
+      set: __exportSetter.bind(all, name)
+    });
+};
+";
+
+#[test]
+fn namespace_that_nobody_reads_is_not_filled() {
+    let main = format!(
+        "{EXPORT_HELPER_OF_BUN}
+        var barn = {{}};
+        __export(barn, {{ paintZebra: () => paintZebra, stable: () => stable }});
+        var stable = {{}};
+        __export(stable, {{ feedYak: () => feedYak }});
+        var herd = {{}};
+        __export(herd, {{ washLlama: () => washLlama, shed: () => shed }});
+        var shed = {{}};
+        __export(shed, {{ shearSheep: () => shearSheep }});
+        function paintZebra() {{ return 1; }}
+        function feedYak() {{ return 2; }}
+        function washLlama() {{ return 3; }}
+        function shearSheep() {{ return 4; }}
+        var flock = {{}};
+        __export(flock, {{ countGeese: () => countGeese, plumDuck: () => plumDuck }});
+        function countGeese() {{ return 5; }}
+        function plumDuck() {{ return 6; }}
+        console.log(Object.keys(herd), flock.countGeese);
+        export {{}};"
+    );
+    assert_eq!(
+        find_lines_left_out(&main),
+        [
+            "function paintZebra() { return 1; }",
+            "function feedYak() { return 2; }",
+            "function plumDuck() { return 6; }"
+        ]
+    );
 }

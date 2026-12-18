@@ -749,6 +749,9 @@ describe.concurrent.skipIf(!isLinux)("against a stub crontab (Linux)", () => {
       "table": untouched,
       "job.ts": "",
       "a b#é.ts": "",
+      "a\\b.ts": "",
+      "a\\\\b.ts": "",
+      "a\\": "",
       "fixture.js": fixture,
     });
     chmodSync(`${dir}/bin/crontab`, 0o755);
@@ -780,6 +783,53 @@ describe.concurrent.skipIf(!isLinux)("against a stub crontab (Linux)", () => {
       tempFiles: 0,
       exitCode: 0,
     });
+  });
+
+  test.each(["tmp", ".", "./-r"])("crontab gets an absolute path when TMPDIR is %s", async TMPDIR => {
+    const fixture = `require("fs").mkdirSync("-r"); await Bun.cron.remove("t");`;
+    const BEFORE_INSTALL = `case "$1" in /*) ;; *) exit 1;; esac`;
+    expect(await run(fixture, { TMPDIR, BEFORE_INSTALL })).toEqual({
+      stdout: "",
+      stderr: "",
+      table: kept,
+      tempFiles: 0,
+      exitCode: 0,
+    });
+  });
+
+  test("calls that are not awaited one by one all take effect", async () => {
+    const fixture = `
+      const settled = [];
+      const note = name => settled.push(name);
+      await Promise.all([
+        Bun.cron("./job.ts", "0 1 * * *", "a").then(() => note("a")),
+        Bun.cron.remove("t").then(() => note("remove t")),
+        Bun.cron("./job.ts", "0 2 * * *", "b").then(() => note("b")),
+        Bun.cron("./job.ts", "0 3 * * *", "a").then(() => note("a again")),
+      ]);
+      console.log(settled.join());
+    `;
+    const { stdout, stderr, table, tempFiles, exitCode } = await run(fixture);
+    expect({ stdout, stderr, table: table.match(/^.* (?:keep|old)$|--cron-title=.*?'.*?'/gm), tempFiles }).toEqual({
+      stdout: "a,remove t,b,a again\n",
+      stderr: "",
+      table: ["0 1 * * * keep", "--cron-title=b --cron-period='0 2 * * *'", "--cron-title=a --cron-period='0 3 * * *'"],
+      tempFiles: 0,
+    });
+    expect(exitCode).toBe(0);
+  });
+
+  test("a call that fails does not hold up the ones after it", async () => {
+    const fixture = `
+      const call = title => Bun.cron("./job.ts", "@daily", title).then(() => "ok", e => e.message);
+      console.log(await Promise.all([call("a"), call("b")]));
+    `;
+    const { stdout, stderr, table, exitCode } = await run(fixture, {
+      BEFORE_INSTALL: "[ -e failed ] || { touch failed; exit 1; }",
+    });
+    expect({ stdout, stderr }).toEqual({ stdout: '[ "Process exited with code 1", "ok" ]\n', stderr: "" });
+    expect(table.match(/--cron-title=\w+/g)).toEqual(["--cron-title=b"]);
+    expect(exitCode).toBe(0);
   });
 
   // Across file systems this copies the executable, which is over 1 GB in a debug build.
@@ -819,11 +869,24 @@ describe.concurrent.skipIf(!isLinux)("against a stub crontab (Linux)", () => {
     { path: `"file://localhost" + import.meta.dir + "/job.ts?query#hash"`, script: "/job.ts" },
     { path: `Bun.pathToFileURL("a b#é.ts").href`, script: "/a b#é.ts" },
     { path: `Bun.pathToFileURL("a b#é.ts")`, script: "/a b#é.ts" },
+    { path: String.raw`Bun.pathToFileURL("a\\b.ts")`, script: String.raw`/a\b.ts` },
+    { path: String.raw`import.meta.dir + "/a\\b.ts"`, script: String.raw`/a\b.ts` },
   ])("$path registers $script", async ({ path, script }) => {
     expect(await run(`await Bun.cron(${path}, "@daily", "t");`)).toEqual({
       stdout: "",
       stderr: "",
       table: `${kept}# bun-cron: t\n0 0 * * * 'bun' run --cron-title=t --cron-period='0 0 * * *' '${script}'\n`,
+      tempFiles: 0,
+      exitCode: 0,
+    });
+  });
+
+  test.each(["/a\\\\b.ts", "/a\\"])("%s, which some crons and shells read otherwise, throws", async name => {
+    const call = `Bun.cron(import.meta.dir + ${JSON.stringify(name)}, "@daily", "t")`;
+    expect(await run(`try { await ${call}; } catch (e) { console.log(e.message); }`)).toEqual({
+      stdout: "Path must not end with a backslash or contain two in a row\n",
+      stderr: "",
+      table: untouched,
       tempFiles: 0,
       exitCode: 0,
     });
@@ -1569,6 +1632,25 @@ describe("cron execution mode", () => {
     expect(output.scheduledTime).toBeLessThanOrEqual(after + 1000);
     // Verify the controller has exactly these three keys
     expect(output.keys).toEqual(["cron", "scheduledTime", "type"]);
+    expect(exitCode).toBe(0);
+  });
+
+  test.concurrent.each([
+    ["an object", "{ name: 'nightly', scheduled(controller) { console.log(this.name, controller.type); } }"],
+    [
+      "an instance of a class",
+      "new (class { #name = 'nightly'; async scheduled(controller) { console.log(this.#name, controller.type); } })()",
+    ],
+  ])("`this` is the default export: %s", async (_, object) => {
+    using dir = tempDir("bun-cron-test", { "scheduled.ts": `export default ${object};` });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "run", "--cron-title=my-job", "--cron-period=30 2 * * 1", `${dir}/scheduled.ts`],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr }).toEqual({ stdout: "nightly scheduled\n", stderr: "" });
     expect(exitCode).toBe(0);
   });
 

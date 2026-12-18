@@ -9,8 +9,9 @@ use bun_sema::hir::{self, ExprId};
 use bun_sema::hir_from_data::{DataValue, HostValue};
 use bun_sema::program::{FileRole, HostLoader, HostModuleId};
 use bun_sema::resolve::{
-    CachedConfig, CodeHost, CodeOptions, CodeParseRequest, CodeRequest, ExternalKind, FinishedFile,
-    HostPayload, HostResolution, LoaderRequest, MacroRequest, ParseOptions, ParsedCode, Paths,
+    CachedConfig, CaseSensitivity, CodeHost, CodeOptions, CodeParseRequest, CodeRequest,
+    ExternalKind, FinishedFile, HostPayload, HostResolution, LoaderRequest, MacroRequest,
+    ParseOptions, ParsedCode, Paths,
 };
 use bun_sema_standalone as _;
 use std::num::NonZeroUsize;
@@ -388,6 +389,7 @@ fn try_load<R>(
         fold: &fold,
         atoms,
         libs: Libs::Directory(&code.working_directory),
+        run: None,
         project_origin: match roots {
             Roots::Written(_) => FileOrigin::NoFile,
             Roots::Runtime(_) => FileOrigin::Runtime,
@@ -477,6 +479,76 @@ fn read_from_bun_check<T: Send + Sync>(
     result.into_inner().expect("`bun check` loads the program")
 }
 
+/// How many flow walks `bun check` of the project takes on one thread, and the codes of what it reports.
+pub(super) fn walks_of_bun_check(files: &[(&str, &str)]) -> (u64, Vec<u32>) {
+    let disk = project_disk(files, 1);
+    let config_path = inside(PROJECT, b"tsconfig.json");
+    let project = config::load_for_build(&disk, &Session::new(), &config_path);
+    let project = project.expect("tsconfig.json cannot be read");
+    let walks = AtomicU64::new(0);
+    // One task checks the files, and its count is that of all of them so far.
+    let after_file = |checker: &mut Checker<'_, '_>, _: FileId| {
+        walks.fetch_max(checker.count_walks(), Ordering::Relaxed);
+    };
+    let request = Request {
+        after_file: Some(&after_file),
+        ..check_request()
+    };
+    let report = check_project(&disk, project, &request, Report::default(), Instant::now());
+    let codes = report.diagnostics.iter().map(|it| it.code).collect();
+    (walks.into_inner(), codes)
+}
+
+/// The files that `Request::after_file` is called for, each with whether that was on a thread of the pool.
+pub(super) fn visits_of_bun_check(
+    files: &[(&str, &str)],
+    visits_unchecked_files: bool,
+) -> Vec<(Vec<u8>, bool)> {
+    let disk = project_disk(files, 1);
+    let config_path = inside(PROJECT, b"tsconfig.json");
+    let project = config::load_for_build(&disk, &Session::new(), &config_path);
+    let project = project.expect("tsconfig.json cannot be read");
+    let visits = Guarded::new(Vec::new());
+    let after_file = |checker: &mut Checker<'_, '_>, file: FileId| {
+        let path = checker.file_path(file).to_vec();
+        visits.lock().push((path, crate::is_pool_thread()));
+    };
+    let request = Request {
+        plan_options: PlanOptions {
+            visits_unchecked_files,
+            ..PlanOptions::default()
+        },
+        after_file: Some(&after_file),
+        ..check_request()
+    };
+    check_project(&disk, project, &request, Report::default(), Instant::now());
+    let mut visits = std::mem::take(&mut *visits.lock());
+    visits.sort();
+    visits
+}
+
+/// How many files `bun check` of the project checks again if its threads take them in the order that `Request::order`
+/// says, and what it reports.
+pub(super) fn rechecks_of_bun_check(
+    files: &[(&str, &str)],
+    threads: usize,
+    order: u32,
+) -> (usize, Vec<String>) {
+    let disk = project_disk(files, threads);
+    let config_path = inside(PROJECT, b"tsconfig.json");
+    let project = config::load_for_build(&disk, &Session::new(), &config_path);
+    let project = project.expect("tsconfig.json cannot be read");
+    let request = Request {
+        threads,
+        order,
+        ..check_request()
+    };
+    let report = check_project(&disk, project, &request, Report::default(), Instant::now());
+    let texts = report.diagnostics.iter();
+    let texts = texts.map(|it| String::from_utf8_lossy(&it.text).into_owned());
+    (report.tasks_run - report.files_checked, texts.collect())
+}
+
 pub(super) fn from_bun_check<T: Send + Sync>(
     files: &[(&str, &str)],
     read: impl Fn(&Files<'_>) -> T + Sync,
@@ -502,17 +574,29 @@ pub(super) fn from_bun_check_without_configuration<T: Send + Sync>(
 
 macro_rules! delegate_host_to_disk {
     () => {
+        delegate_reads_to_disk!();
+        delegate_host_without_reads_to_disk!();
+    };
+}
+
+macro_rules! delegate_reads_to_disk {
+    () => {
         fn read(&self, path: &[u8]) -> Option<Cow<'static, [u8]>> {
             self.0.read(path)
         }
         fn read_source(&self, path: &[u8]) -> Cow<'static, [u8]> {
             self.0.read_source(path)
         }
-        fn origin(&self, path: &[u8]) -> usize {
-            self.0.origin(path)
-        }
         fn take_unreadable(&self) -> Vec<Vec<u8>> {
             self.0.take_unreadable()
+        }
+    };
+}
+
+macro_rules! delegate_host_without_reads_to_disk {
+    () => {
+        fn origin(&self, path: &[u8]) -> usize {
+            self.0.origin(path)
         }
         fn is_file(&self, path: &[u8]) -> bool {
             self.0.is_file(path)
@@ -529,8 +613,8 @@ macro_rules! delegate_host_to_disk {
         fn entries(&self, path: &[u8]) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
             self.0.entries(path)
         }
-        fn is_case_sensitive(&self) -> bool {
-            self.0.is_case_sensitive()
+        fn case_sensitivity(&self) -> CaseSensitivity {
+            self.0.case_sensitivity()
         }
         fn script_kind(&self, path: &[u8]) -> Option<ScriptKind> {
             self.0.script_kind(path)
@@ -636,6 +720,36 @@ impl CodeHost for ClaimsNodeFs<'_> {
             _ => HostResolution::Unclaimed,
         }
     }
+}
+
+pub(super) struct CannotRead<'a>(&'a host::Disk, Vec<u8>, Guarded<Vec<Vec<u8>>>);
+
+impl<'a> CannotRead<'a> {
+    pub(super) fn new(disk: &'a host::Disk, path: &str) -> CannotRead<'a> {
+        let path = inside(PROJECT, path.as_bytes());
+        CannotRead(disk, path, Guarded::new(Vec::new()))
+    }
+}
+
+impl Host for CannotRead<'_> {
+    delegate_host_without_reads_to_disk!();
+
+    fn read(&self, path: &[u8]) -> Option<Cow<'static, [u8]>> {
+        (path != self.1).then(|| self.0.read(path)).flatten()
+    }
+    fn read_source(&self, path: &[u8]) -> Cow<'static, [u8]> {
+        self.read(path).unwrap_or_else(|| {
+            self.2.lock().push(path.to_vec());
+            Cow::default()
+        })
+    }
+    fn take_unreadable(&self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut *self.2.lock())
+    }
+}
+
+impl CodeHost for CannotRead<'_> {
+    delegate_parsers_to_disk!();
 }
 
 pub(super) struct LacksBunTypes<'a>(pub &'a host::Disk);

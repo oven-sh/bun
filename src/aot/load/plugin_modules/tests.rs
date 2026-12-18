@@ -7,6 +7,7 @@ use bun_ast::{Loc, Log};
 use bun_sema::atom::Interner;
 use bun_sema::fold::FoldOptions;
 use bun_sema::hir_from_data::DataModule;
+use bun_sema::resolve::CaseSensitivity;
 use bun_sema::session::Arena;
 use bun_sema_standalone as _;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -79,11 +80,16 @@ impl SourceProvider for TestProvider {
     }
 }
 
+fn resolve(plugins: &PluginModules<'_>, request: &CodeRequest<'_>) -> PluginResolution {
+    plugins.resolve(request, request.importer)
+}
+
 fn plugin_source(text: &'static [u8]) -> Loaded {
     Loaded::Source {
         contents: Cow::Borrowed(text),
         loader: Loader::Json,
-        is_from_plugin: true,
+        origin: SourceOrigin::Plugin,
+        resolve_dir: None,
     }
 }
 
@@ -140,6 +146,7 @@ fn request<'r>(specifier: &'r [u8], importer: &'r [u8]) -> CodeRequest<'r> {
         directory: b"/p",
         kind: CodeImportKind::Import,
         form: CodeImportForm::Static,
+        attributes: &[],
     }
 }
 
@@ -168,26 +175,26 @@ fn resolve_calls_provider_once_per_request() {
     let plugins = PluginModules::new(&provider, &disk, &messages, &[]);
 
     for _ in 0..2 {
-        let resolution = plugins.resolve(&request(b"./a", b"/p/main.ts"));
+        let resolution = resolve(&plugins, &request(b"./a", b"/p/main.ts"));
         assert!(matches!(resolution, PluginResolution::NotHandled));
     }
     assert_eq!(provider.resolve_count.load(Relaxed), 1);
 
-    plugins.resolve(&request(b"./a", b"/p/other.ts"));
+    resolve(&plugins, &request(b"./a", b"/p/other.ts"));
     assert_eq!(provider.resolve_count.load(Relaxed), 2);
 
     let required = CodeRequest {
         kind: CodeImportKind::Require,
         ..request(b"./a", b"/p/main.ts")
     };
-    plugins.resolve(&required);
+    resolve(&plugins, &required);
     assert_eq!(provider.resolve_count.load(Relaxed), 3);
 
     let dynamic = CodeRequest {
         form: CodeImportForm::Dynamic,
         ..request(b"./a", b"/p/main.ts")
     };
-    plugins.resolve(&dynamic);
+    resolve(&plugins, &dynamic);
     assert_eq!(provider.resolve_count.load(Relaxed), 4);
 }
 
@@ -223,7 +230,7 @@ fn imports_of_virtual_module_start_in_directory_of_its_path() {
         (b"/elsewhere/made-up/name", b"/elsewhere/made-up"),
     ];
     for (plugin_path, directory) in directories {
-        let path = resolved_path(plugins.resolve(&request(plugin_path, b"/p/main.ts")));
+        let path = resolved_path(resolve(&plugins, &request(plugin_path, b"/p/main.ts")));
         let found = plugins.directory_of_virtual_module(&path, b"/work");
         assert_eq!(
             found.as_deref(),
@@ -249,10 +256,13 @@ fn resolve_sends_kind_and_file_importer() {
     };
     let (disk, messages) = (empty_disk(), LoadMessages::default());
     let plugins = PluginModules::new(&provider, &disk, &messages, &[]);
-    plugins.resolve(&CodeRequest {
-        kind: CodeImportKind::EntryPoint,
-        ..request(b"./main.ts", b"")
-    });
+    resolve(
+        &plugins,
+        &CodeRequest {
+            kind: CodeImportKind::EntryPoint,
+            ..request(b"./main.ts", b"")
+        },
+    );
     assert_eq!(provider.resolve_count.load(Relaxed), 1);
 }
 
@@ -265,8 +275,8 @@ fn virtual_paths_keep_modules_apart() {
     let (disk, messages) = (empty_disk(), LoadMessages::default());
     let plugins = PluginModules::new(&provider, &disk, &messages, &[]);
 
-    let upper = resolved_path(plugins.resolve(&request(b"virtual:Config", b"/p/a.ts")));
-    let lower = resolved_path(plugins.resolve(&request(b"virtual:config", b"/p/a.ts")));
+    let upper = resolved_path(resolve(&plugins, &request(b"virtual:Config", b"/p/a.ts")));
+    let lower = resolved_path(resolve(&plugins, &request(b"virtual:config", b"/p/a.ts")));
     assert_ne!(upper, lower);
     for path in [&upper, &lower] {
         assert!(path.starts_with(HOST_ROOT));
@@ -313,6 +323,15 @@ fn virtual_path_is_normalized() {
 }
 
 #[test]
+fn virtual_path_holds_the_path_that_the_plugin_gave() {
+    for path in ["/p/@scope/Name.vue", "./a/../b//", "a/%2f/%41", "C:\\größe"] {
+        let virtual_path = create_virtual_path(b"a/b", path.as_bytes());
+        assert_eq!(path_given_by_plugin(&virtual_path), Some(path.into()));
+    }
+    assert_eq!(path_given_by_plugin(b"/p/plugin/v/a"), None);
+}
+
+#[test]
 fn resolve_answers_without_virtual_path() {
     let provider = TestProvider {
         resolve_answer: resolve_specifier_in_namespace,
@@ -322,17 +341,17 @@ fn resolve_answers_without_virtual_path() {
     let plugins = PluginModules::new(&provider, &disk, &messages, &[]);
 
     for specifier in [&b"on-disk"[..], b"no-namespace"] {
-        let path = resolved_path(plugins.resolve(&request(specifier, b"/p/a.ts")));
+        let path = resolved_path(resolve(&plugins, &request(specifier, b"/p/a.ts")));
         assert_eq!(path, b"/p/other.ts");
         assert_eq!(plugins.virtual_module(&path), None);
     }
     let PluginResolution::External { specifier } =
-        plugins.resolve(&request(b"external", b"/p/a.ts"))
+        resolve(&plugins, &request(b"external", b"/p/a.ts"))
     else {
         panic!("expected PluginResolution::External");
     };
     assert_eq!(specifier, b"elsewhere");
-    let failed = plugins.resolve(&request(b"failed", b"/p/a.ts"));
+    let failed = resolve(&plugins, &request(b"failed", b"/p/a.ts"));
     assert!(matches!(failed, PluginResolution::NotHandled));
 }
 
@@ -353,7 +372,7 @@ fn plugin_module_is_loaded_once() {
 
     let loaded = plugins.loaded(path).unwrap();
     assert_eq!(loaded.loader, Loader::Json);
-    assert!(loaded.is_from_plugin);
+    assert!(matches!(loaded.text, StoredText::OfPlugin(_)));
 }
 
 #[test]
@@ -369,7 +388,7 @@ fn plain_file_is_read_again() {
 
     let loaded = plugins.loaded(path).unwrap();
     assert_eq!(loaded.loader, Loader::Ts);
-    assert!(!loaded.is_from_plugin);
+    assert!(!matches!(loaded.text, StoredText::OfPlugin(_)));
 }
 
 #[test]
@@ -379,7 +398,8 @@ fn plain_file_gone_on_later_read_is_missing() {
             Ok(Loaded::Source {
                 contents: Cow::Borrowed(b"let a"),
                 loader: request.default_loader,
-                is_from_plugin: false,
+                origin: SourceOrigin::File,
+                resolve_dir: None,
             })
         },
         ..TestProvider::default()
@@ -411,7 +431,7 @@ fn virtual_module_is_loaded_by_plugin_name_without_file() {
     let (disk, messages) = (empty_disk(), LoadMessages::default());
     let plugins = PluginModules::new(&provider, &disk, &messages, &[]);
 
-    let path = resolved_path(plugins.resolve(&request(b"virtual:Config", b"/p/a.ts")));
+    let path = resolved_path(resolve(&plugins, &request(b"virtual:Config", b"/p/a.ts")));
     assert_eq!(text(plugins.read(&path, Loader::Js)), b"{}");
 }
 
@@ -427,7 +447,7 @@ fn load_plugin_question_names_the_plugin_module() {
     let (disk, messages) = (empty_disk(), LoadMessages::default());
     let plugins = PluginModules::new(&provider, &disk, &messages, &[]);
 
-    let path = resolved_path(plugins.resolve(&request(b"virtual:Config", b"/p/a.ts")));
+    let path = resolved_path(resolve(&plugins, &request(b"virtual:Config", b"/p/a.ts")));
     assert!(plugins.has_load_plugin(&path));
     assert!(!plugins.has_load_plugin(b"/p/a.ts"));
     assert_eq!(provider.load_count.load(Relaxed), 0);
@@ -521,7 +541,7 @@ fn in_memory_file_name_case_follows_disk() {
     let plugins = PluginModules::new(&provider, &disk, &messages, &in_memory_files);
 
     let read = plugins.read(b"/project/A.bin", Loader::File);
-    let expected = !disk.is_case_sensitive();
+    let expected = disk.case_sensitivity() == CaseSensitivity::Insensitive;
     assert_eq!(matches!(read, ModuleText::Text(_)), expected);
 }
 
@@ -566,7 +586,8 @@ fn asset_deferred_after_finished_reads_gets_code_and_loader_of_plugin() {
     let code = Loaded::Source {
         contents: Cow::Borrowed(b"export default 1;"),
         loader: Loader::Js,
-        is_from_plugin: true,
+        origin: SourceOrigin::Plugin,
+        resolve_dir: None,
     };
     *provider.deferred_answers.lock() = vec![answer_for_file(asset, Ok(code))];
     let read = plugins.read(asset, Loader::File);
@@ -584,7 +605,7 @@ fn asset_deferred_after_finished_reads_gets_code_and_loader_of_plugin() {
     );
     let loaded = plugins.loaded(asset).unwrap();
     assert_eq!(loaded.loader, Loader::Js);
-    assert!(loaded.is_from_plugin);
+    assert!(matches!(loaded.text, StoredText::OfPlugin(_)));
     assert_eq!(provider.load_count.load(Relaxed), 2);
     assert!(take_messages(&messages).is_empty());
 }
@@ -606,7 +627,7 @@ fn deferred_virtual_module_is_answered_by_plugin_name() {
     ];
     let (disk, messages) = (empty_disk(), LoadMessages::default());
     let plugins = PluginModules::new(&provider, &disk, &messages, &[]);
-    let path = resolved_path(plugins.resolve(&request(b"virtual:Config", b"/p/a.ts")));
+    let path = resolved_path(resolve(&plugins, &request(b"virtual:Config", b"/p/a.ts")));
     let read = plugins.read(&path, Loader::Js);
     assert!(matches!(read, ModuleText::Deferred));
 
@@ -730,7 +751,7 @@ fn unanswered_deferred_load_is_an_internal_error() {
     };
     let (disk, messages) = (empty_disk(), LoadMessages::default());
     let plugins = PluginModules::new(&provider, &disk, &messages, &[]);
-    let path = resolved_path(plugins.resolve(&request(b"virtual:Config", b"/p/a.ts")));
+    let path = resolved_path(resolve(&plugins, &request(b"virtual:Config", b"/p/a.ts")));
     plugins.read(&path, Loader::Js);
 
     let reads = plugins.finish_deferred_reads();

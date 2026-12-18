@@ -164,11 +164,19 @@ impl<T, F> Walk<T, F> {
                 state = self.state.lock();
                 match found {
                     Ok((directories, files)) => {
-                        // This thread takes one.
-                        let count = directories.len() + files.len();
-                        self.has_waiting.notify_many(count.saturating_sub(1));
+                        let (count, has_files) =
+                            (directories.len() + files.len(), !files.is_empty());
                         state.add(depth + 1, directories);
                         (files.into_iter()).for_each(|(file, size)| state.add_file(file, size));
+                        let only_some_take_files = (pool.threads_for(state.total_size)
+                            ..pool.threads())
+                            .contains(&state.workers);
+                        if has_files && only_some_take_files {
+                            self.has_waiting.notify_all();
+                        } else {
+                            // This thread takes one.
+                            self.has_waiting.notify_many(count.saturating_sub(1));
+                        }
                         pool.expect_files(state.total_size);
                     }
                     Err(_) if state.has_failed_above(depth + 1) => {}

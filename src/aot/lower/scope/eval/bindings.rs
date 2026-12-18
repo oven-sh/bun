@@ -3,7 +3,7 @@ use bun_sema::bind::{
     Binding, BindingKind, Bound, CodeUnit, Decl, EvalScope, PrivateMembers, ScopeId, ScopeKind,
     SymbolId, is_among_parameters,
 };
-use bun_sema::hir::{self, ClassId, ExprId, MemberId};
+use bun_sema::hir::{self, ClassId, ClassSide, ExprId, MemberId};
 use bun_sema::util::SharedSort;
 use smallvec::SmallVec;
 
@@ -15,7 +15,7 @@ use crate::lower::private_names::{PrivateBinding, PrivateHolder};
 use crate::lower::scope::{
     ArgumentsObject, BindingForm, BindingRef, ScopeSlot, Storage, environments, find_entry,
 };
-use crate::lower::{FileLowering, FunctionLowering, commonjs, layouts, module};
+use crate::lower::{FileLowering, FunctionLowering, class, commonjs, layouts, module};
 use crate::modules::{ImportBinding, Shape, SyntheticExportId};
 
 type ScopeDepths = SmallVec<[(ScopeId, u32); 8]>;
@@ -25,6 +25,7 @@ pub(super) type EvalOperands = SmallVec<[ValueId; 4]>;
 struct EvalRecord<'l, 'f, 'a, 'c, 'p, 's> {
     lowering: &'l mut FunctionLowering<'f, 'a, 'c, 'p, 's>,
     context: EvalContext,
+    file_declares_arguments: bool,
     entered_from_parameters: FunctionScopes,
     bindings: Vec<EvalBinding>,
     operands: EvalOperands,
@@ -60,7 +61,8 @@ fn compute_scope_depths(file: &FileLowering<'_, '_, '_, '_>, innermost: ScopeId)
         let parameter_variables = BindingRef::Slot(scope, ScopeSlot::ParameterEvalVariables);
         depth += match file.scopes.placement(parameter_variables) {
             Some(_) => 4,
-            None => 2,
+            // Parameters may lie one deeper than their scope, and constants one less deep than theirs.
+            None => 3,
         };
     };
     while scope.is_some() {
@@ -180,7 +182,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             let variables = BindingRef::Slot(file_scope, slot);
             self.file.scopes.placement(variables).is_some()
         });
-        let names = self.file.bound.ids(eval_scope.file_symbols);
+        let names = self.file.bound.ids(eval_scope.names_of_file());
         let (listed_once, handed_over): (Vec<SymbolId>, Vec<SymbolId>) =
             names.partition(|&symbol| {
                 !holds_variables_of_evals && self.file.is_reached_without_operand(symbol)
@@ -190,9 +192,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             context: EvalContext {
                 flags: EvalScopeFlags::default(),
                 this_scope: None,
-                owner: CodeUnit::File,
                 class: None,
             },
+            file_declares_arguments: false,
             entered_from_parameters: FunctionScopes::new(),
             bindings: Vec::with_capacity(listed_once.len()),
             operands: SmallVec::new(),
@@ -221,9 +223,14 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let depths = compute_scope_depths(self.file, eval_scope.scope);
         let entered_from_parameters =
             find_functions_entered_from_parameters(self.file.hir, bound, &depths, call);
+        let file_declares_arguments = context.this_scope.is_none()
+            && (self.file)
+                .find_name_of_file(&eval_scope, known::arguments)
+                .is_some();
         let mut record = EvalRecord {
             lowering: self,
             context,
+            file_declares_arguments,
             entered_from_parameters,
             bindings: Vec::new(),
             operands: SmallVec::new(),
@@ -390,7 +397,7 @@ impl EvalRecord<'_, '_, '_, '_, '_, '_> {
 
     fn add_owner_bindings(&mut self, scope: ScopeId, depth: u32) {
         let flags = self.context.flags;
-        let owner = self.context.owner;
+        let owner = self.lowering.file.bound.code_unit(scope);
         let arguments_depth = self.compute_parameter_depth(Binding::Arguments(owner), scope, depth);
         self.add_arguments_binding(owner, arguments_depth);
         let new_target = BindingRef::Slot(scope, ScopeSlot::NewTarget);
@@ -446,8 +453,8 @@ impl EvalRecord<'_, '_, '_, '_, '_, '_> {
         let allows_super_call = context.class == Some(class)
             && context.flags.contains(EvalScopeFlags::ALLOWS_SUPER_CALL);
         let names = || bound.private_names_of_class(class);
-        let has_static_name = names().any(|(_, name)| name.is_static);
-        let has_instance_name = names().any(|(_, name)| !name.is_static);
+        let has_static_name = names().any(|(_, name)| name.side == ClassSide::Static);
+        let has_instance_name = names().any(|(_, name)| name.side == ClassSide::Instance);
         if allows_super_call || has_static_name {
             let binding = create_binding(EvalBindingKind::ClassObject, None, depth);
             self.add_stored(binding, stored_class_object);
@@ -455,6 +462,12 @@ impl EvalRecord<'_, '_, '_, '_, '_, '_> {
         let stored_token = class_slot(scope, ClassSlot::ClassToken);
         let token = has_instance_name.then(|| self.add_stored_operand(stored_token));
         let class_object = has_static_name.then(|| self.add_stored_operand(stored_class_object));
+        let mut tokens = vec![(ClassSlot::ClassToken, token)];
+        for first in class::list_more_private_names(self.lowering.file.hir, class) {
+            let slot = ClassSlot::TokenOfMorePrivateNames(first);
+            let token = self.add_stored_operand(class_slot(scope, slot));
+            tokens.push((slot, Some(token)));
+        }
         for (id, name) in names() {
             let file = &mut *self.lowering.file;
             let resolved = file.resolve_private_name(id);
@@ -462,12 +475,16 @@ impl EvalRecord<'_, '_, '_, '_, '_, '_> {
             let text = file.intern_bytes(text);
             let binding = create_binding(EvalBindingKind::PrivateName, Some(text), depth);
             let binding = match resolved.holder {
-                PrivateHolder::Instance { layout, field } => EvalBinding {
-                    layout: Some(layout),
-                    field: Some(field),
-                    operand: token,
-                    ..binding
-                },
+                PrivateHolder::Instance { layout, field } => {
+                    let slot = self.lowering.file.token_slot(layout);
+                    let token = tokens.iter().find(|entry| entry.0 == slot);
+                    EvalBinding {
+                        layout: Some(layout),
+                        field: Some(field),
+                        operand: token.and_then(|entry| entry.1),
+                        ..binding
+                    }
+                }
                 PrivateHolder::ClassObject => EvalBinding {
                     operand: class_object,
                     ..binding
@@ -550,7 +567,7 @@ impl EvalRecord<'_, '_, '_, '_, '_, '_> {
             }
             return;
         }
-        if self.context.owner == CodeUnit::File {
+        if self.context.this_scope.is_none() && !self.file_declares_arguments {
             self.add_arguments_binding(CodeUnit::File, depth);
         }
         let scope = module::file_scope(self.lowering.file);

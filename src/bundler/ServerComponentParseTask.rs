@@ -59,7 +59,7 @@ pub struct ClientEntryWrapper {
 // CONCURRENCY: thread-pool callback — runs on worker threads, one task per
 // `ServerComponentParseTask` (heap-allocated, scheduled exactly once). Writes:
 // own fields + `Log` (local) + result is posted via
-// `ctx.loop_.enqueue_task_concurrent` (MPSC). Reads `ctx: &BundleV2` shared.
+// `post_result` (MPSC). Reads `ctx: &BundleV2` shared.
 fn task_callback_wrap(thread_pool_task: *mut ThreadPoolTask) {
     // SAFETY: `thread_pool_task` points to the `task` field of the boxed
     // `ServerComponentParseTask` that BundleV2 gave to the pool, which runs it once.
@@ -170,14 +170,14 @@ impl Default for ServerComponentParseTask<'_> {
 
 fn generate_client_entry_wrapper(data: &ClientEntryWrapper, b: &mut AstBuilder) -> Result<(), OOM> {
     let path = bun_ast::StoreStr::new(b.bump.alloc_slice_copy(&data.path));
-    let record = b.add_import_record(path.slice(), ImportKind::Stmt)?;
+    let record = b.add_import_record(path.slice(), ImportKind::Stmt);
     let namespace_ref = b.new_symbol(symbol::Kind::Other, b"main")?;
     b.append_stmt(S::Import {
         namespace_ref,
         import_record_index: record,
         is_single_line: true,
         ..Default::default()
-    })?;
+    });
     b.import_records[record as usize]
         .flags
         .insert(ImportRecordFlags::WAS_ORIGINALLY_BARE_IMPORT);
@@ -215,7 +215,7 @@ fn generate_client_reference_proxy(
         // In production, the path here must be the final chunk path, but
         // that information is not yet available since chunks are not
         // computed. The unique_key replacement system is used here.
-        if ctx.transpiler().options.has_dev_server() {
+        if ctx.transpiler().options.has_dev_server {
             b.bump.alloc_slice_copy(data.other_source.path.pretty)
         } else {
             let mut buf = bun_alloc::ArenaString::new_in(b.bump);
@@ -314,7 +314,7 @@ fn generate_client_reference_proxy(
                     loc: Loc::EMPTY,
                     ref_,
                 },
-            })?;
+            });
         } else {
             // export const Component = registerClientReference(...);
             let export_ref = b.new_symbol(symbol::Kind::Other, key)?;
@@ -330,7 +330,7 @@ fn generate_client_reference_proxy(
                 is_export: true,
                 kind: S::Kind::KConst,
                 ..Default::default()
-            })?;
+            });
         }
     }
 

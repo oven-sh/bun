@@ -9,6 +9,7 @@
 
 #include "BunClientData.h"
 #include "LintHost.h"
+#include "RemovableFeatures.h"
 #include "ZigGlobalObject.h"
 #include <JavaScriptCore/ArgList.h>
 #include <JavaScriptCore/FunctionExecutableInlines.h>
@@ -1043,7 +1044,7 @@ JSC_DEFINE_HOST_FUNCTION(jsLintIsOfKnownPackage, (JSGlobalObject*, CallFrame* ca
     auto* function = dynamicDowncast<JSFunction>(callFrame->argument(0));
     if (!function || function->isHostOrBuiltinFunction())
         return JSValue::encode(jsBoolean(false));
-    CString url = function->jsExecutable()->sourceURL().utf8();
+    CString url = makeUTF8CString(function->jsExecutable()->sourceURL());
     return JSValue::encode(jsBoolean(Bun__Lint__isInKnownPackage(reinterpret_cast<const uint8_t*>(url.data()), url.length())));
 }
 
@@ -1162,22 +1163,25 @@ JSC_DEFINE_HOST_FUNCTION(jsLintSetWantsWhole, (JSGlobalObject*, CallFrame* callF
     return JSValue::encode(jsUndefined());
 }
 
-void noteModuleLoadedForLint(JSGlobalObject* globalObject, JSValue file, JSObject* module)
+static NEVER_INLINE void callModuleLoadedHook(JSGlobalObject* globalObject, JSValue file, JSObject* module)
 {
+    BUN_REMOVABLE_DEFINITION(LintModuleLoading, callModuleLoadedHook);
     JSValue note = lintHook(globalObject, 2);
-    if (!note) [[likely]]
-        return;
     MarkedArgumentBuffer arguments;
     arguments.append(file);
     arguments.append(module);
     JSC::call(globalObject, note, getCallData(note), jsUndefined(), arguments);
 }
 
-void noteImportCallForLint(Zig::GlobalObject* globalObject)
+void noteModuleLoadedForLint(JSGlobalObject* globalObject, JSValue file, JSObject* module)
 {
-    JSValue hooks = lintHooks(globalObject);
-    if (!hooks) [[likely]]
-        return;
+    if (lintHooks(globalObject)) [[unlikely]]
+        callModuleLoadedHook(globalObject, file, module);
+}
+
+static NEVER_INLINE void noteImportCallOfPlugin(Zig::GlobalObject* globalObject, JSValue hooks)
+{
+    BUN_REMOVABLE_DEFINITION(LintModuleLoading, noteImportCallOfPlugin);
     auto& vm = getVM(globalObject);
     bool isOfPlugin = false;
     StackVisitor::visit(vm.topCallFrame, vm, [&](StackVisitor& visitor) {
@@ -1191,12 +1195,16 @@ void noteImportCallForLint(Zig::GlobalObject* globalObject)
         asObject(hooks)->putDirect(vm, WebCore::builtinNames(vm).dataPrivateName(), jsBoolean(true), PropertyAttribute::DontEnum | 0);
 }
 
-// What `slot` of `object` has. Empty: to read it would load a module.
-JSValue valueUnlessLintLazy(JSGlobalObject* globalObject, JSObject* object, const Identifier& name, PropertySlot& slot)
+void noteImportCallForLint(Zig::GlobalObject* globalObject)
 {
-    JSValue ifLoaded = slot.isValue() ? JSValue() : lintHook(globalObject, 1);
-    if (!ifLoaded) [[likely]]
-        return slot.getValue(globalObject, name);
+    if (JSValue hooks = lintHooks(globalObject)) [[unlikely]]
+        noteImportCallOfPlugin(globalObject, hooks);
+}
+
+static NEVER_INLINE JSValue valueIfLoaded(JSGlobalObject* globalObject, JSObject* object, const Identifier& name)
+{
+    BUN_REMOVABLE_DEFINITION(LintModuleLoading, valueIfLoaded);
+    JSValue ifLoaded = lintHook(globalObject, 1);
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     MarkedArgumentBuffer arguments;
@@ -1206,6 +1214,14 @@ JSValue valueUnlessLintLazy(JSGlobalObject* globalObject, JSObject* object, cons
     JSValue value = JSC::call(globalObject, ifLoaded, getCallData(ifLoaded), jsUndefined(), arguments);
     RETURN_IF_EXCEPTION(scope, {});
     return value == ifLoaded ? JSValue() : value;
+}
+
+// What `slot` of `object` has. Empty: to read it would load a module.
+JSValue valueUnlessLintLazy(JSGlobalObject* globalObject, JSObject* object, const Identifier& name, PropertySlot& slot)
+{
+    if (slot.isValue() || !lintHooks(globalObject)) [[likely]]
+        return slot.getValue(globalObject, name);
+    return valueIfLoaded(globalObject, object, name);
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsLintIsPlain, (JSGlobalObject*, CallFrame* callFrame))

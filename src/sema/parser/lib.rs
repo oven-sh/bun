@@ -5,12 +5,13 @@
 //! parses speculatively in the same places as that parser, so both resolve every ambiguity the same way.
 //!
 //! It's compiled twice. The first instance only parses valid code. It has no error recovery, reports no errors, and
-//! rejects any text it can't vouch for ([`Rejection`]). The second ([`Options::recovers`], [`Options::reads_jsdoc`])
+//! rejects any text it can't vouch for ([`Rejection`]). The second ([`Options::recovers`], [`Options::jsdoc`])
 //! continues after an error the way TypeScript's parser does and reports the same errors. [`summarize`] and its
 //! siblings try the first instance and fall back to the second for text the first rejected.
 
 #![forbid(unsafe_code)]
 
+mod head;
 mod lexer;
 mod names;
 mod parser;
@@ -18,8 +19,9 @@ mod pragmas;
 mod summarize;
 mod token;
 
+pub use bun_sema::resolve::JsDocComments;
 pub use names::FileAtoms;
-pub use parser::{AppendedExpression, AppendedExpressionFilter, keyword_suggestion};
+pub use parser::{AppendedExpression, AppendedExpressionFilter, AppendedKind, keyword_suggestion};
 
 use bun_sema::atom::Intern;
 use bun_sema::hir::FileBuilder;
@@ -27,7 +29,7 @@ use parser::ahead::Ahead;
 pub use summarize::{
     COUNTS, CompileParseOptions, Counts, PartError, Parts, Summary, ThreadCaches,
     parse_appended_expressions, parse_for_compile, parse_for_compile_in, summarize, summarize_as,
-    summarize_in, summarize_top_level, summarize_without_comments, with_summary,
+    summarize_head, summarize_in, summarize_top_level, summarize_without_comments, with_summary,
     with_summary_in_place,
 };
 
@@ -124,17 +126,44 @@ impl Rejected {
     }
 }
 
+#[derive(Copy, Clone, Default, PartialEq, Eq)]
+pub enum Language {
+    /// JavaScript without JSX, as in a [`Part`].
+    Js,
+    /// `.js`, `.jsx`, `.mjs`, `.cjs`
+    Jsx,
+    /// `.json`: `parseJSONText`. It counts as JavaScript with JSX, as in `initializeState`.
+    Json,
+    Tsx,
+    #[default]
+    Ts,
+    /// `.d.ts` and the like.
+    Declaration,
+}
+
+impl Language {
+    #[inline(always)]
+    pub(crate) fn is_javascript(self) -> bool {
+        matches!(self, Language::Js | Language::Jsx | Language::Json)
+    }
+
+    /// JavaScript, but not JSON.
+    #[inline(always)]
+    pub(crate) fn is_javascript_code(self) -> bool {
+        matches!(self, Language::Js | Language::Jsx)
+    }
+
+    /// JSX is part of the grammar and `<T>e` isn't.
+    #[inline(always)]
+    pub(crate) fn has_jsx(self) -> bool {
+        matches!(self, Language::Jsx | Language::Json | Language::Tsx)
+    }
+}
+
 /// Parser options.
 #[derive(Copy, Clone, Default)]
 pub struct Options {
-    /// `.d.ts` and the like.
-    pub is_declaration_file: bool,
-    /// JSX is part of the grammar and `<T>e` isn't.
-    pub is_jsx: bool,
-    /// `.js`, `.jsx`, `.mjs`, `.cjs`
-    pub is_javascript: bool,
-    /// `.json`: `parseJSONText`. Set together with `is_javascript` and `is_jsx`, as in `initializeState`.
-    pub is_json: bool,
+    pub language: Language,
     /// The top level isn't an await context.
     pub await_is_a_name: bool,
     /// For oxc, in a file whose name doesn't tell whether it's a module or a script. Until something marks it as a
@@ -142,21 +171,24 @@ pub struct Options {
     pub is_module_or_script: bool,
     /// Report syntax errors and continue after them, like TypeScript's parser.
     pub recovers: bool,
-    /// Read JSDoc tags the way TypeScript's parser does. In a JavaScript file they become types, casts and
+    /// `Read`: JSDoc tags are read the way TypeScript's parser does. In a JavaScript file they become types, casts and
     /// declarations. In a TypeScript file only the tags the checker looks at are read. Only [`parse`] supports this,
     /// for TypeScript's dialect and for JavaScript parsed with `compiles`.
-    pub reads_jsdoc: bool,
+    pub jsdoc: JsDocComments,
     pub dialect: bun_sema::resolve::Dialect,
     /// Parse only this part of the text.
     pub part: Option<Part>,
     /// Records what a formatter needs to attach comments to nodes: `enclosing_node`, `preceding_node` and
     /// `following_node` of `hir::Comment`, and the HTML-like comments of a script.
     pub attach_comments: bool,
+    /// Accepts `a + b as T * c`, `a ** b as T ** c`, `-a as T ** b` and a `#name` as a JSX name, which TypeScript
+    /// rejects since 7.1 (the first since 7.0), as `Dialect::is_typescript_5` does.
+    pub is_before_typescript_7_1: bool,
     /// Parsing for `bun compile`.
     pub compiles: bool,
     /// The lexer reads text as `bun run` does. `compiles` implies it.
     pub reads_as_bun_run: bool,
-    /// With `compiles`, in a file whose name names no language, such as a script without an extension: it is read as TypeScript, and `bun run` accepts the octal forms of JavaScript in it.
+    /// With `compiles`, in TypeScript that is read as `bun run` reads it: in a test run, or in a file whose name names no language. The octal forms of JavaScript are accepted.
     pub accepts_legacy_octal: bool,
     /// With `compiles`: the engine gets the text as it is written, so a comment says of no call that it is pure.
     pub ignores_pure_comments: bool,
@@ -165,6 +197,8 @@ pub struct Options {
     /// Of a TypeScript module only the `import` and `export` statements in front of the others are parsed. A text whose
     /// other statements may name a file, or declare what other files see, is rejected (`parser/skipped_blocks.rs`).
     pub reads_module_statements_alone: bool,
+    /// The top-level statements that start after this position are left out.
+    pub end_of_head: Option<u32>,
     /// The caller doesn't read `hir::File::comments`, which may be incomplete.
     pub drops_comments: bool,
     /// The interner gives all threads the same atoms, so those of `util::with_helpers` can parse parts of the text.
@@ -203,14 +237,27 @@ pub struct Scratch {
     /// A file that's no longer needed. The next file reuses its lists and its box. It's boxed because a `FileBuilder`
     /// is large and gets moved around a lot.
     recycled: Option<Box<FileBuilder>>,
-    /// The result of `parser::jsdoc::read_by_checker` while a TypeScript file is parsed a second time. Otherwise 0.
-    jsdoc_wanted: u8,
+    /// True while a TypeScript file is parsed a second time, to read its JSDoc comments.
+    reads_typescript_jsdoc: bool,
     /// For the next parse.
     ahead: Ahead,
     /// From the last parsed text.
     html_opens: lexer::HtmlOpens,
     /// True if the last parsed text has a top-level `await` and every one of them could be a name: `await (a)`.
     has_only_ambiguous_awaits: bool,
+    /// For the next parse.
+    first_parse: parser::FirstParse,
+    /// From the last first parse.
+    recorded_first_parse: parser::FirstParse,
+}
+
+/// The order in which an error counts as the first.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ErrorOrder {
+    /// As the parser reported them.
+    Reported,
+    /// As they stand in the text.
+    Text,
 }
 
 impl Scratch {
@@ -220,10 +267,10 @@ impl Scratch {
     }
 
     /// Returns an error the parser reported in the last rejected text (`len` bytes long) before it gave up, if any:
-    /// either the first in the text or the first reported.
+    /// the first one in `order`.
     pub fn error_before_rejection(
         &self,
-        is_first_in_text: bool,
+        order: ErrorOrder,
         len: usize,
     ) -> Option<&bun_sema::hir::Diagnostic> {
         let errors = self.recycled.iter().flat_map(|it| &it.diagnostics);
@@ -231,9 +278,9 @@ impl Scratch {
         let mut errors = errors.filter(|it| {
             it.kind == bun_sema::hir::DiagnosticKind::Parse && (it.start as usize) < len
         });
-        match is_first_in_text {
-            true => errors.min_by_key(|it| it.start),
-            false => errors.next(),
+        match order {
+            ErrorOrder::Text => errors.min_by_key(|it| it.start),
+            ErrorOrder::Reported => errors.next(),
         }
     }
 
@@ -253,16 +300,6 @@ pub struct Parsed {
     /// The end of the last token of [`Options::part`] (or of the text), and the end of the token after it, which is the
     /// last one scanned.
     pub end: (u32, u32),
-    /// `jsdoc::tags_in` the comments that were dropped and in the first so many of the others.
-    tags_in_first_comments: (u8, usize),
-}
-
-impl Parsed {
-    fn read_by_checker(&self, text: &[u8], is_declaration_file: bool) -> u8 {
-        let (found, first) = self.tags_in_first_comments;
-        let found = found | parser::jsdoc::tags_in(text, &self.file.comments[first..]);
-        parser::jsdoc::read_by_checker(text, found, is_declaration_file)
-    }
 }
 
 /// Parses `text` into HIR. Names are interned in `atoms`.
@@ -272,46 +309,47 @@ pub(crate) fn parse(
     atoms: &dyn Intern,
     scratch: &mut Scratch,
 ) -> Result<Parsed, Rejected> {
-    let is_declaration_file = options.is_declaration_file;
     if let Some(share) = Ahead::share_of(text, &options)
         && let Some(parsed) = parse_in_shares(text, options, atoms, scratch, share)
     {
         return Ok(parsed);
     }
-    // Which comments of a TypeScript file get read depends on all of its comments. The text says which it will most likely
-    // be, and the comments that the parse has found say whether that was right.
-    if options.reads_jsdoc && !options.is_javascript && !options.skips_function_blocks {
-        let guessed = parser::jsdoc::guess_what_checker_reads(text, is_declaration_file);
-        if guessed != 0 {
-            scratch.jsdoc_wanted = guessed;
-            let parsed = parser::run(text, options, Some(atoms), scratch);
-            scratch.jsdoc_wanted = 0;
-            if let Ok(parsed) = parsed {
-                if parsed.read_by_checker(text, is_declaration_file) == guessed {
-                    return Ok(parsed);
-                }
-                scratch.recycle(parsed.file);
+    let can_read_jsdoc = options.jsdoc == JsDocComments::Read
+        && matches!(options.language, Language::Ts | Language::Tsx);
+    // Whether the comments of a TypeScript file get read depends on all of its comments. The text says what it will
+    // most likely be, and the comments that the parse has found say whether that was right.
+    if can_read_jsdoc
+        && !options.skips_function_blocks
+        && parser::jsdoc::guess_is_read_by_checker(text)
+    {
+        scratch.reads_typescript_jsdoc = true;
+        let parsed = parser::run(text, options, Some(atoms), scratch);
+        scratch.reads_typescript_jsdoc = false;
+        if let Ok(parsed) = parsed {
+            if parser::jsdoc::is_read_by_checker(text, &parsed.file.comments) {
+                return Ok(parsed);
             }
+            scratch.recycle(parsed.file);
         }
     }
     let parsed = parser::run(text, options, Some(atoms), scratch)?;
     // Nobody reads the comments of a tree of which something was left out.
     let is_left_out = parsed.file.rare_syntax & bun_sema::hir::rare::LEFT_OUT != 0;
-    if !options.reads_jsdoc || options.is_javascript || is_left_out {
-        return Ok(parsed);
-    }
-    let wanted = parsed.read_by_checker(text, is_declaration_file);
-    if wanted == 0 {
+    if !can_read_jsdoc
+        || is_left_out
+        || !parser::jsdoc::is_read_by_checker(text, &parsed.file.comments)
+    {
         return Ok(parsed);
     }
     scratch.recycle(parsed.file);
-    scratch.jsdoc_wanted = wanted;
+    scratch.reads_typescript_jsdoc = true;
     let parsed = parser::run(text, options, Some(atoms), scratch);
-    scratch.jsdoc_wanted = 0;
+    scratch.reads_typescript_jsdoc = false;
     parsed
 }
 
-/// `None` if one thread has to parse the text from its start.
+/// `None` if one thread has to parse the text from its start. The text is a declaration file, whose JSDoc comments the
+/// checker doesn't read.
 fn parse_in_shares(
     text: &[u8],
     options: Options,
@@ -319,20 +357,12 @@ fn parse_in_shares(
     scratch: &mut Scratch,
     share: usize,
 ) -> Option<Parsed> {
-    if options.reads_jsdoc && parser::jsdoc::guess_what_checker_reads(text, true) != 0 {
-        return None;
-    }
     let stops = scratch.stops.find_again(text);
     scratch.ahead = Ahead::parse(text, options, atoms, stops, share);
     if scratch.ahead.is_empty() {
         return None;
     }
-    let parsed = parser::run(text, options, Some(atoms), scratch).ok()?;
-    if !options.reads_jsdoc || parsed.read_by_checker(text, true) == 0 {
-        return Some(parsed);
-    }
-    scratch.recycle(parsed.file);
-    None
+    parser::run(text, options, Some(atoms), scratch).ok()
 }
 
 /// Parses `text` into HIR with file-local atoms. `Scratch::atoms` resolves them until the next file is parsed.
@@ -353,7 +383,7 @@ pub fn appears_to_be_binary(text: &[u8], is_jsx: bool) -> bool {
         return false;
     }
     let options = Options {
-        is_jsx,
+        language: if is_jsx { Language::Tsx } else { Language::Ts },
         recovers: true,
         compiles: true,
         ..Options::default()
@@ -382,7 +412,7 @@ mod entries_tests {
         let file = match is_short {
             true => summarize_top_level(arena, path, None, text, &atoms, false, false, false),
             false => Some(summarize(
-                arena, path, None, text, &atoms, false, false, false,
+                arena, path, None, text, &atoms, false, false, false, false,
             )),
         };
         let file = file.expect("the text has no errors");
@@ -430,6 +460,20 @@ mod entries_tests {
             let (short, whole) = (count_entries(text, true), count_entries(text, false));
             assert_eq!((short, whole.2), ((1, whole.1, false), false), "{text}");
         }
+    }
+
+    #[test]
+    fn a_module_with_an_error_is_parsed_again_only_if_await_is_a_name_in_it() {
+        let count = |rest: &str| count_entries(&format!("export const a: = 1;\n{rest}"), false).0;
+        let without_await = count("export async function f() {}");
+        for rest in [
+            "// await\nexport async function f() {}",
+            "export const text = 'await';",
+            "export async function f(p: Promise<void>) { await p; }",
+        ] {
+            assert_eq!(count(rest), without_await, "{rest}");
+        }
+        assert_ne!(count("await (a);"), without_await);
     }
 
     #[test]

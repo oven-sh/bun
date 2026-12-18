@@ -183,8 +183,8 @@ const listenerRegistration = (eventTarget: b.TableType) =>
       listener: [
         b.retained,
         // dispatchEvent hands the listener the event that it was handed. What native code dispatches on a signal, and `open` and `close` elsewhere, is an Event. The events of the classes below Event are made by
-        // MessagePort.cpp, BroadcastChannel.cpp, WebSocket.cpp, Worker.cpp, WorkerMessagingProxy.cpp and src/runtime/webview/ChromeBackend.cpp alone. Worker says so in its rows (eventsOfWorker). WHOEVER GIVES MessageChannel,
-        // BroadcastChannel, WebSocket, Bun.WebView OR THE BINDINGS createNodeWorkerConstructor, createNodeWorkerThreadsBinding, createWebSocketBindingForWs ROWS SAYS THERE WHICH EVENTS THEY MAKE.
+        // envelope.rs, Worker.rs, worker_mailbox.rs, websocket/events.rs and src/runtime/webview/ChromeBackend.cpp alone. Worker says so in its rows (eventsOfWorker). WHOEVER GIVES MessageChannel,
+        // BroadcastChannel, WebSocket, Bun.WebView OR THE BINDINGS OF Worker.bind.ts AND WebSocket.bind.ts ROWS SAYS THERE WHICH EVENTS THEY MAKE.
         b.called({
           afterwards: "TouchesOnlyWhatRowNames",
           times: "PerEvent",
@@ -241,7 +241,7 @@ const eventHandlerAttribute = (eventTarget: b.TableType) =>
     },
   }) satisfies b.GetterField;
 
-// JSEventListener.cpp, eventHandlerAttribute(): it answers the object that was stored last, and null after anything else.
+// EventTarget.rs, event_handler(): it answers the object that was stored last, and null after anything else.
 const eventHandlerAttributeKeptIn = (cell: string, eventTarget: b.TableType) => {
   const attribute = eventHandlerAttribute(eventTarget);
   const { uses } = attribute.setter;
@@ -287,7 +287,7 @@ const heapsReadByClone = [
   "ExternalState",
 ];
 const heapsWrittenByTransfer = ["TypedArrayStorage", "TypedArrayElements", "ExternalState"];
-// A view that keeps its bytes in its cell gets a buffer.
+// A view that keeps its bytes in its cell can get a buffer.
 const heapsWrittenByClone = ["TypedArrayStorage", "ExternalState"];
 const membersReadByClone = ["name", "message", "stack", "cause"];
 const cloned = [
@@ -332,7 +332,7 @@ const timelineEntries = newArrayOf(timelineEntry);
 // `timing` and toJSON() hand out one object, which the first of them makes.
 const madeAtFirstRequest = b.createdIn(b.instance("PerformanceTiming").fresh, b.nativeCell(performanceTimingCell));
 
-// JSPerformanceTimingPrototypeTableValues in webcore/JSPerformanceTiming.cpp.
+// As in src/jsc/webcore/Performance.bind.ts.
 const momentsOfPageLoad = [
   "navigationStart",
   "unloadEventStart",
@@ -637,6 +637,7 @@ const serverOptionNames = [
   "hmr",
   "console",
   "chromeDevToolsAutomaticWorkspaceFolders",
+  "allowedHosts",
   "routes",
   "static",
   "dir",
@@ -661,6 +662,7 @@ const serverOptionNames = [
   "hostname",
   "host",
   "unix",
+  "fd",
   "baseURI",
   "id",
   "reusePort",
@@ -683,8 +685,8 @@ const pluginsSetUpUnder = (...path: readonly string[]) =>
     args: [b.any],
     result: "Escapes",
   });
-// The server, the URL, the method, the dispatch bits, the response, whether there is a body, the socket, whether it is new, its duplex, whether the request is HTTP/1.0, the bytes after the head, and whether the request was pipelined.
-const nodeRequestHandlerArguments = Array.from({ length: 12 }, () => b.any);
+// The URL, the method, the dispatch bits, the response, whether there is a body, the socket, whether it is new, its duplex, whether the request is HTTP/1.0, the bytes after the head, and whether the request was pipelined.
+const nodeRequestHandlerArguments = Array.from({ length: 11 }, () => b.any);
 const routeMethodNames = ["CONNECT", "DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT", "TRACE"];
 
 // A socket is one object for as long as it lives, whichever handler it is handed to.
@@ -820,7 +822,10 @@ const bundlerOptionNames = [
   "allow",
   "allowCodeFromDisk",
   "allowUnresolved",
+  "absPaths",
+  "allowOverwrite",
   "aot",
+  "aotAllowCodeFromDisk",
   "aotCheck",
   "aotExplain",
   "aotHarden",
@@ -844,12 +849,14 @@ const bundlerOptionNames = [
   "compile",
   "conditions",
   "copyright",
+  "cssTarget",
   "define",
   "deprecatedNamespaceObjectSetters",
   "description",
   "development",
   "disallowCodeGenerationFromStrings",
   "drop",
+  "dropLabels",
   "dts",
   "emitDCEAnnotations",
   "entry",
@@ -858,6 +865,7 @@ const bundlerOptionNames = [
   "env",
   "execArgv",
   "executablePath",
+  "explain",
   "external",
   "factory",
   "features",
@@ -872,12 +880,15 @@ const bundlerOptionNames = [
   "identifiers",
   "ignoreDCEAnnotations",
   "importSource",
+  "inputSourcemaps",
   "inspector",
   "jitPolicy",
   "json",
   "jsx",
   "keep",
   "keepNames",
+  "legalComments",
+  "lineLimit",
   "loader",
   "locales",
   "log",
@@ -896,6 +907,7 @@ const bundlerOptionNames = [
   "outfile",
   "packages",
   "plugins",
+  "preserveSymlinks",
   "publicPath",
   "publisher",
   "reactCompiler",
@@ -903,6 +915,7 @@ const bundlerOptionNames = [
   "reactCompilerParseTestPragmas",
   "reactFastRefresh",
   "remove",
+  "restructure",
   "root",
   "runtime",
   "sideEffects",
@@ -916,6 +929,7 @@ const bundlerOptionNames = [
   "treeShaking",
   "trim",
   "tsconfig",
+  "tsconfigRaw",
   "version",
   "whitespace",
   "windows",
@@ -929,14 +943,9 @@ const startedByOptions = {
   implementation: b.hostCall,
 } as const;
 
-const servers = b.union(
-  b.instance("HTTPServer"),
-  b.instance("HTTPSServer"),
-  b.instance("DebugHTTPServer"),
-  b.instance("DebugHTTPSServer"),
-);
+const servers = b.union(b.instance("HTTPServer"), b.instance("HTTPSServer"));
 
-const serverClassNames = ["HTTPServer", "HTTPSServer", "DebugHTTPServer", "DebugHTTPSServer"];
+const serverClassNames = ["HTTPServer", "HTTPSServer"];
 const thisServer = b.operand("this");
 const serverState = [b.readsContents(), b.writesContents()];
 
@@ -1007,7 +1016,7 @@ const serverMembers = {
     returns: thisServer,
     uses: { this: serverState, options: serverOptions(thisServer) },
   },
-  // The handler gets a request of its own and no second argument: a copy of the Request that is passed, which is told from any other object by its class.
+  // The handler gets a request of its own: a copy of the Request that is passed, which is told from any other object by its class. Any other object is read as its href.
   fetch: {
     ...startedByOptions,
     args: { request: b.any.optional, options: b.any.optional },
@@ -1018,7 +1027,7 @@ const serverMembers = {
         b.keptCalled(requestHandlerCell, {
           times: "Once",
           this: thisServer,
-          args: [b.instance("Request").fresh],
+          args: [b.instance("Request").fresh, thisServer],
           result: "Escapes",
         }),
       ],
@@ -1049,7 +1058,7 @@ const serverMembers = {
     ...changesServerState,
     throws: true,
     args: { request: b.any.optional, seconds: b.any.optional },
-    returns: b.union(b.undefined, b.strictNull),
+    returns: b.undefined,
     uses: { this: serverState, request: [b.readsContents(), b.writesContents()], seconds: b.inspected },
   },
   port: readsServerState(b.union(b.f64, b.undefined)),
@@ -1427,6 +1436,7 @@ const queriesOfDNS = [
   "resolvePtr",
   "resolveSoa",
   "resolveSrv",
+  "resolveTlsa",
   "resolveTxt",
   "reverse",
 ];
@@ -1445,6 +1455,7 @@ const plainObjects = [
   "Bun.TOML",
   "Bun.XML",
   "Bun.YAML",
+  "Bun.diff",
   "Bun.dns",
   "Bun.markdown",
   "Bun.password",
@@ -1594,10 +1605,7 @@ export default b.declarations(
       deepMatch: deepComparison({ subset: b.object, value: b.object }, { subset: matchedDeeply, value: matchedDeeply }),
       concatArrayBuffers,
       readableStreamToArray: streamConsumer(newArrayOf(b.any)),
-      // A stream whose only chunk is a string settles with a Uint8Array.
-      readableStreamToArrayBuffer: streamConsumer(
-        b.union(b.instance("ArrayBuffer"), b.instance("Uint8Array").exactly).fresh,
-      ),
+      readableStreamToArrayBuffer: streamConsumer(b.instance("ArrayBuffer").fresh),
       readableStreamToBlob: streamConsumer(b.instance("Blob").fresh),
       readableStreamToBytes: streamConsumer(b.instance("Uint8Array").exactly.fresh),
       // The bytes are handed to `FormData.from` when they have arrived, which no program can replace. What the promise finds under `then` above the form may be anything.
@@ -1897,7 +1905,7 @@ export default b.declarations(
     writes: externalState,
     implementation: b.hostCall,
   }),
-  // FormatStackTraceForJS.cpp: it answers the text of the stack, or throws where its first operand is no error.
+  // FormatStackTraceForJS.cpp: it answers the text of the stack, or throws where its first operand is no object.
   b.hostFunction(
     formatsStackCell,
     "FormatStackTraceForJS.cpp",
@@ -1940,11 +1948,11 @@ export default b.declarations(
   // Whatever it is called on, the target is the global object.
   b.fn("dispatchEvent", { ...eventDispatch(globalObject), this: b.any, implementation: b.generic }),
 
-  b.namespace("performance", { now: clockReading("AOT__performanceNow") }),
+  b.namespace("performance", { now: clockReading("Bun__Bindgen__PerformanceMemberFunction__now") }),
   b.inherits("performance", "Performance.prototype"),
   b.class("Performance", {
     extends: "EventTarget",
-    instanceCppClass: b.cppClass("JSPerformance"),
+    instanceCppClass: b.cppClass("Bun::Bindgen::Generated::JSPerformance", "GeneratedPerformance.h"),
     proto: {
       timeOrigin: {
         this: timeline,
@@ -2030,7 +2038,7 @@ export default b.declarations(
     },
   }),
   b.class("PerformanceTiming", {
-    instanceCppClass: b.cppClass("JSPerformanceTiming"),
+    instanceCppClass: b.cppClass("Bun::Bindgen::Generated::JSPerformanceTiming", "GeneratedPerformance.h"),
     proto: {
       ...Object.fromEntries(
         momentsOfPageLoad.map(name => [

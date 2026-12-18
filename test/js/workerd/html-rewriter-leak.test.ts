@@ -1600,12 +1600,15 @@ test.concurrent("a parked rewrite that dies with its handler promise does not re
       const encoder = new TextEncoder();
       const tick = () => new Promise(resolve => setImmediate(resolve));
       let cancelled = 0;
+      const inputs = [];
       for (let i = 0; i < N; i++) {
         let controller;
         const input = new ReadableStream({
           start: c => void (controller = c),
-          cancel: () => void cancelled++,
+          // An input that nothing refers to can still be named by a stale word in a live native frame.
+          cancel: () => void (inputs[i].deref() || cancelled++),
         });
+        inputs.push(new WeakRef(input));
         // Nothing keeps the Response, the input or the handler's promise.
         new HTMLRewriter().on("p", { element: () => new Promise(() => {}) }).transform(new Response(input));
         controller.enqueue(encoder.encode("<p>x</p>"));
@@ -1848,9 +1851,9 @@ test.concurrent("onEndTag() on a parked element whose rewrite was collected", as
 });
 
 // Reading the output resumes a rewrite that was held back, so a handler runs inside clone() or
-// text(). A shell redirect marks the body used whatever is reading it. (The first case leaked a
-// root. All four used the replaced body, which crashed debug builds.)
-describe.concurrent("a handler uses up the output body while it is being read", () => {
+// text(). A shell redirect marked the body used whatever was reading it. (The first case leaked a
+// root. All four used the replaced body, which crashed debug builds.) Now the redirect is refused.
+describe.concurrent("a handler redirects the output body to a command while it is being read", () => {
   async function check(method: string, makeStream: string) {
     const code = /* js */ `
       const { heapStats } = require("bun:jsc");
@@ -1869,21 +1872,25 @@ describe.concurrent("a handler uses up the output body while it is being read", 
         const out = new HTMLRewriter()
           .on("b", {
             element() {
-              shell = Bun.$\`\${process.execPath} --version < \${out}\`.quiet().then(() => {});
+              shell = Bun.$\`\${process.execPath} --version < \${out}\`.quiet().then(() => "ran", e => e.code);
             },
           })
           .transform(input);
         ${makeStream};
         const ranBefore = !!shell;
-        const result = out.${method}();
+        const result = (async () => out.${method}())().then(it => (it instanceof Response ? it.text() : it)).then(it => it.length, e => e.name);
         return { ranInside: !ranBefore && !!shell, bodyUsed: out.bodyUsed, result };
       }
       const { ranInside, bodyUsed, result } = run();
-      await shell;
-      const { length } = await (result instanceof Response ? result.text() : result);
-      Bun.gc(true);
-      const rootedStreams = heapStats().protectedObjectTypeCounts.ReadableStream ?? 0;
-      process.stdout.write(JSON.stringify({ ranInside, bodyUsed, length, rootedStreams }));
+      const [reader, command] = await Promise.all([result, shell]);
+      // The body's root goes with the Response.
+      let rootedStreams;
+      for (let i = 0; i < 20 && rootedStreams !== 0; i++) {
+        await new Promise(resolve => setImmediate(resolve));
+        Bun.gc(true);
+        rootedStreams = heapStats().protectedObjectTypeCounts.ReadableStream ?? 0;
+      }
+      process.stdout.write(JSON.stringify({ ranInside, bodyUsed, reader, command, rootedStreams }));
     `;
 
     await using proc = Bun.spawn({
@@ -1894,7 +1901,15 @@ describe.concurrent("a handler uses up the output body while it is being read", 
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect(withoutAsanWarning(stderr)).toBe("");
-    expect(stdout).toBe(JSON.stringify({ ranInside: true, bodyUsed: true, length: 32771, rootedStreams: 0 }));
+    expect(stdout).toBe(
+      JSON.stringify({
+        ranInside: true,
+        bodyUsed: method === "text",
+        reader: 32771,
+        command: "ERR_BODY_ALREADY_USED",
+        rootedStreams: 0,
+      }),
+    );
     expect(exitCode).toBe(0);
   }
 

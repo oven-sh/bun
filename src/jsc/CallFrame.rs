@@ -6,7 +6,7 @@ use crate::{JSGlobalObject, JSValue};
 #[cfg(debug_assertions)]
 use bun_core::ZStr;
 
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     /// Call Frame for JavaScript -> Native function calls. The bindings
     /// generator decodes its arguments in C++: see `docs/project/bindgen.mdx`.
     pub struct CallFrame;
@@ -17,7 +17,7 @@ impl CallFrame {
         let mut str = bun_core::String::default();
         let mut line: c_uint = 0;
         let mut column: c_uint = 0;
-        Bun__CallFrame__getCallerSrcLoc(self, global_this, &mut str, &mut line, &mut column);
+        Bun__CallFrame__getCallerSrcLoc(Some(self), global_this, &mut str, &mut line, &mut column);
         CallerSrcLoc { str, line, column }
     }
 
@@ -46,7 +46,7 @@ impl JSGlobalObject {
 }
 
 /// This is an advanced iterator struct which is used by various APIs. In
-/// Node.fs, `will_be_async` is set to true which allows string/path APIs to
+/// Node.fs, `call` is set to `Async` which allows string/path APIs to
 /// know if they have to do threadsafe clones.
 pub struct ArgumentsSlice<'a> {
     /// Backing storage for `remaining()`; `Cow` so an owning caller can pass `Owned`.
@@ -54,9 +54,15 @@ pub struct ArgumentsSlice<'a> {
     /// Cursor into `remaining_buf`; advances on `eat()`.
     remaining_start: usize,
     pub vm: &'a VirtualMachine,
-    pub will_be_async: bool,
-    /// An errno a converter met under `will_be_async`; the binding rejects its promise with it.
-    pub deferred_error: Option<Box<bun_sys::SystemError>>,
+    pub call: CallKind,
+}
+
+pub enum CallKind {
+    Sync,
+    Async {
+        /// An errno a converter met; the binding rejects its promise with it.
+        deferred_error: Option<Box<bun_sys::SystemError>>,
+    },
 }
 
 impl<'a> ArgumentsSlice<'a> {
@@ -71,9 +77,13 @@ impl<'a> ArgumentsSlice<'a> {
             remaining_buf: Cow::Borrowed(slice),
             remaining_start: 0,
             vm,
-            will_be_async: false,
-            deferred_error: None,
+            call: CallKind::Sync,
         }
+    }
+
+    #[inline]
+    pub fn will_be_async(&self) -> bool {
+        matches!(self.call, CallKind::Async { .. })
     }
 
     pub fn eat(&mut self) {
@@ -101,7 +111,7 @@ impl<'a> ArgumentsSlice<'a> {
 // caller must NUL-scan, so it stays `unsafe fn`.
 unsafe extern "C" {
     safe fn Bun__CallFrame__getCallerSrcLoc(
-        cf: &CallFrame,
+        cf: Option<&CallFrame>,
         global: &JSGlobalObject,
         out_str: &mut bun_core::String,
         out_line: &mut c_uint,

@@ -5,14 +5,16 @@ use bun_core::strings::const_bytes_eq;
 use bun_core::{CodeGenerationFromStrings, Global, Output};
 use bun_options_types::context::ContextData;
 use bun_options_types::global_cache::GlobalCache;
-use bun_removable_features::{Feature, RuntimeRequirement, is_removed, is_trimmed};
+use bun_removable_features::{
+    Feature, Removal, RuntimeRequirement, is_removed, is_trimmed, removal_of,
+};
 use bun_resolver::StandaloneModuleGraph;
 use bun_resolver::compiled_program::CompiledProgram;
 use bun_trim::OptionRequirement;
 
 use crate::cli::arguments::{
-    AUTO_REQUIREMENTS, AUTO_TABLE, CODE_GENERATION_PARAM, HOT_RELOAD_PARAMS, INSTALL_PARAM,
-    NODE_SHORT_ALIASES, ParamType, UNHANDLED_REJECTIONS_PARAM,
+    AUTO_REQUIREMENTS, AUTO_TABLE, BUNDLED_CA_PARAM, CODE_GENERATION_PARAM, HOT_RELOAD_PARAMS,
+    INSTALL_PARAM, NODE_SHORT_ALIASES, ParamType, UNHANDLED_REJECTIONS_PARAM,
 };
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -536,6 +538,16 @@ fn find_unhandled_rejections_without_warnings(words: &[&[u8]]) -> Option<Unusabl
     })
 }
 
+/// The certificates also leave a program without TLS, where the option changes nothing.
+fn find_bundled_ca_without_certificates(words: &[&[u8]]) -> Option<UnusableOption> {
+    let is_refused = removal_of(Feature::BundledRootCerts) == Removal::Requested
+        && (walk_option_words(words).iter()).any(|option| option.index == BUNDLED_CA_PARAM);
+    is_refused.then(|| UnusableOption {
+        origin: OptionOrigin::Flag(label_of(BUNDLED_CA_PARAM).into_boxed_slice()),
+        obstacle: Obstacle::FeatureRemoved,
+    })
+}
+
 /// Before `bun_jsc::initialize`, which fixes the engine's options.
 pub(crate) fn refuse_code_the_compiler_did_not_see() {
     let admits = bun_jsc::compiled_program::admits_unknown_javascript;
@@ -559,6 +571,7 @@ pub(crate) fn reject_unusable_arguments() {
     }
     exit_if_unusable(find_unusable_option(&words, obstacle_in_this_executable));
     exit_if_unusable(find_unhandled_rejections_without_warnings(&words));
+    exit_if_unusable(find_bundled_ca_without_certificates(&words));
     warn_of_ignored_options(&words);
 }
 
@@ -622,15 +635,11 @@ pub(crate) fn is_debugger_admitted() -> bool {
     build_of_this_executable().is_none_or(|build| build.admits_inspector)
 }
 
-/// `flag`: the option that asks for the debugger, `None` where `BUN_INSPECT` does.
 #[cold]
 #[inline(never)]
-pub(crate) fn exit_for_unadmitted_debugger(flag: Option<&'static str>) -> ! {
+pub(crate) fn exit_for_unadmitted_debugger(flag: &'static str) -> ! {
     exit_for(&UnusableOption {
-        origin: match flag {
-            Some(flag) => OptionOrigin::Flag(Box::from(flag.as_bytes())),
-            None => OptionOrigin::EnvironmentVariable("BUN_INSPECT"),
-        },
+        origin: OptionOrigin::Flag(Box::from(flag.as_bytes())),
         obstacle: Obstacle::BuiltWithoutInspector,
     })
 }

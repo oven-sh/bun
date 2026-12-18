@@ -1,7 +1,7 @@
 //! Runs one function through the compiler.
 
-use crate::convert::{ConvertError, Converted, Recorded, Root, WrappedDefault, convert};
-use crate::finding::{Detail, Finding, Suggestion};
+use crate::convert::{ConvertError, Converted, JsxKind, Recorded, Root, WrappedDefault, convert};
+use crate::finding::{Detail, Finding, FindingKind, Suggestion};
 use crate::host::LintHost;
 use bun_ast::ASTMemoryAllocator;
 use bun_core::strings;
@@ -12,7 +12,7 @@ use bun_react_compiler::diagnostics::{
     CompilerSuggestion, ErrorCategory, SourceLocation,
 };
 use bun_react_compiler::hir::ReactFunctionType;
-use bun_react_compiler::hir::environment_config::ExhaustiveEffectDepsMode;
+use bun_react_compiler::hir::environment_config::ExhaustiveDepsReportMode;
 use bun_react_compiler::lowering::FunctionNode;
 use bun_react_compiler::{Categories, EnvironmentConfig};
 
@@ -50,6 +50,7 @@ fn config_of(flavor: Flavor, has_no_foreign_config: bool) -> EnvironmentConfig {
         unreachable_code_is_reported_at_its_function: is_oxlint,
         tagged_templates_are_always_called: is_oxlint,
         react_is_known_by_its_module: false,
+        numbers_are_those_of_the_engine: false,
         dependencies_are_sorted_by_bytes: is_oxlint,
         validate_no_set_state_in_render: true,
         validate_no_set_state_in_effects: true,
@@ -67,10 +68,8 @@ fn config_of(flavor: Flavor, has_no_foreign_config: bool) -> EnvironmentConfig {
         validate_no_derived_computations_in_effects: true,
         validate_exhaustive_memoization_dependencies: true,
         // The plugin keeps this behind a flag that's off, so its `exhaustive-effect-dependencies` never reports.
-        validate_exhaustive_effect_dependencies: match is_oxlint || has_no_foreign_config {
-            true => ExhaustiveEffectDepsMode::All,
-            false => ExhaustiveEffectDepsMode::Off,
-        },
+        validate_exhaustive_effect_dependencies: (is_oxlint || has_no_foreign_config)
+            .then_some(ExhaustiveDepsReportMode::All),
         ..EnvironmentConfig::default()
     }
 }
@@ -81,7 +80,7 @@ impl<'a> Compiler<'a> {
             file,
             flavor,
             wanted,
-            config: config_of(flavor, file.language().has_no_foreign_config),
+            config: config_of(flavor, file.language().has_no_foreign_config()),
             arena: bun_alloc::Arena::new(),
         }
     }
@@ -106,7 +105,7 @@ impl<'a> Compiler<'a> {
             Err(ConvertError::ThisParameter) => return Err(Vec::new()),
             Err(ConvertError::TooDeep) => return Err(vec![too_deep()]),
         };
-        let host = LintHost::new(&converted, arena, self.file.text());
+        let host = LintHost::new(&converted, self.file.text());
         let node = match &converted.root {
             Root::Function(function) => FunctionNode::Function(function),
             Root::Arrow(arrow) => FunctionNode::Arrow(arrow),
@@ -142,11 +141,10 @@ impl<'a> Compiler<'a> {
                 "(BuildHIR::lowerExpression) Handle Import expressions".to_owned(),
                 span,
             ),
-            Recorded::DefaultIsJsx { span, is_fragment } => {
-                let kind = if is_fragment {
-                    "JSXFragment"
-                } else {
-                    "JSXElement"
+            Recorded::DefaultIsJsx { span, jsx_kind } => {
+                let kind = match jsx_kind {
+                    JsxKind::Fragment => "JSXFragment",
+                    JsxKind::Element => "JSXElement",
                 };
                 todo(
                     format!("{CANNOT_BE_REORDERED}{kind}` cannot be safely reordered"),
@@ -196,7 +194,7 @@ fn implicit_arguments(span: Span) -> Finding {
             message: Some("Implicit 'arguments' is not supported".to_owned()),
         }],
         suggestions: Vec::new(),
-        is_error_detail: false,
+        kind: FindingKind::Diagnostic,
         function_span: None,
     }
 }
@@ -241,7 +239,7 @@ fn todo(reason: String, span: Span) -> Finding {
             message: None,
         }],
         suggestions: Vec::new(),
-        is_error_detail: true,
+        kind: FindingKind::ErrorDetail,
         function_span: None,
     }
 }
@@ -259,7 +257,7 @@ fn duplicate_fbt_tags(tag: &str, name: &str, tag_spans: &[Span]) -> Finding {
         )),
         details: tag_spans.iter().map(detail).collect(),
         suggestions: Vec::new(),
-        is_error_detail: false,
+        kind: FindingKind::Diagnostic,
         function_span: None,
     }
 }
@@ -273,7 +271,7 @@ fn too_deep() -> Finding {
         description: Some("The function body is nested too deeply".to_owned()),
         details: Vec::new(),
         suggestions: Vec::new(),
-        is_error_detail: true,
+        kind: FindingKind::ErrorDetail,
         function_span: None,
     }
 }
@@ -290,10 +288,8 @@ fn suggestions(converted: &Converted, all: Option<Vec<CompilerSuggestion>>) -> V
         let start = converted.span_of(u32::try_from(it.range.0).ok()?)?;
         let end = converted.span_of(u32::try_from(it.range.1).ok()?)?;
         Some(Suggestion {
-            op: it.op,
             range: Span::new(start.start, end.end.max(start.start)),
-            description: it.description,
-            text: it.text,
+            kind: it.kind,
         })
     };
     all.into_iter().flatten().filter_map(converted).collect()
@@ -313,7 +309,7 @@ fn description_of(converted: &Converted, it: &CompilerDiagnostic) -> Option<Stri
     }
 }
 
-fn findings(converted: &Converted, error: CompilerError) -> impl Iterator<Item = Finding> + '_ {
+fn findings(converted: &Converted<'_>, error: CompilerError) -> impl Iterator<Item = Finding> {
     error.details.into_iter().map(move |it| match it {
         CompilerErrorOrDiagnostic::Diagnostic(it) => Finding {
             category: it.category,
@@ -329,7 +325,7 @@ fn findings(converted: &Converted, error: CompilerError) -> impl Iterator<Item =
                 })
                 .collect(),
             suggestions: suggestions(converted, it.suggestions),
-            is_error_detail: false,
+            kind: FindingKind::Diagnostic,
             function_span: None,
         },
         CompilerErrorOrDiagnostic::ErrorDetail(it) => Finding {
@@ -341,7 +337,7 @@ fn findings(converted: &Converted, error: CompilerError) -> impl Iterator<Item =
                 message: None,
             }],
             suggestions: suggestions(converted, it.suggestions),
-            is_error_detail: true,
+            kind: FindingKind::ErrorDetail,
             function_span: None,
         },
     })

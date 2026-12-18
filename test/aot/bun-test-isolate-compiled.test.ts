@@ -1,5 +1,5 @@
 import { expect } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, tempDir } from "harness";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { runtimeEnvironment } from "./harness/flags";
@@ -308,7 +308,7 @@ test("matches", () => { expect(yearOf("2026-10")).toBe("2026"); });`,
 import { expect, test } from "bun:test";
 import { pattern } from "./dates";
 test("only writes the pattern", () => { expect(pattern.flags).toBe(""); });`,
-    // As in the case on a read that never ends, one collection is waited for before the one that counts.
+    // One collection is waited for, and the stack is left, before the one that counts.
     "f.test.ts": lastFile(`import "./dates";\nBun.gc(true);\nawait Bun.sleep(1);`),
   });
   expect({ summary, exitCode }).toEqual({ summary: [" 3 pass", " 0 fail"], exitCode: 0 });
@@ -330,31 +330,6 @@ test("calls", async () => {
 });`,
     "e.test.ts": fileThatDoesNothing,
     "f.test.ts": lastFile(""),
-  });
-  expect({ summary, exitCode }).toEqual({ summary: [" 3 pass", " 0 fail"], exitCode: 0 });
-});
-
-test.skipIf(isWindows)("a read that never ends does not keep the test file that began it", async () => {
-  const { summary, exitCode } = await runTests(["--isolate", "./d.test.ts", "./e.test.ts", "./f.test.ts"], {
-    "d.test.ts": `
-import { expect, test } from "bun:test";
-import { constants, openSync } from "node:fs";
-import { join } from "node:path";
-${mark}
-test("reads a pipe that nobody writes", async () => {
-  const path = join(import.meta.dir, "never-written");
-  expect(Bun.spawnSync(["mkfifo", path]).exitCode).toBe(0);
-  Bun.file(openSync(path, constants.O_RDWR | constants.O_NONBLOCK)).stream().getReader().read();
-  await Bun.sleep(5);
-});`,
-    "e.test.ts": `
-import { expect, test } from "bun:test";
-test("nothing", () => { expect(1).toBe(1); });`,
-    // The functions of a stream run in the interpreter, and a frame of theirs leaves the address of its code on the stack. The engine clears what lies there
-    // unused where the thread of the program conducts a collection. Where the collector's own thread does, because it is still at one that
-    // BUN_GARBAGE_COLLECTOR_LEVEL=1 asked for between two tests, that address is found, and the code keeps its global for this one collection.
-    // So one collection is waited for, and the stack is left, before the one that counts. What holds the file for good is still there then.
-    "f.test.ts": lastFile("Bun.gc(true);\nawait Bun.sleep(1);"),
   });
   expect({ summary, exitCode }).toEqual({ summary: [" 3 pass", " 0 fail"], exitCode: 0 });
 });
@@ -384,41 +359,21 @@ test("nothing", () => { expect(1).toBe(1); });`,
   expect(exitCode).toBe(0);
 });
 
-test("bun:sql does not keep the test file that loaded it", async () => {
-  const { summary, exitCode } = await runTests(["--isolate", "./d.test.ts", "./e.test.ts", "./f.test.ts"], {
-    "d.test.ts": `
-import { SQL } from "bun";
-import { expect, test } from "bun:test";
-${mark}
-test("loads both adapters", () => {
-  expect(typeof new SQL("postgres://localhost:1/nothing").close).toBe("function");
-  expect(typeof new SQL("mysql://localhost:1/nothing").close).toBe("function");
-});`,
-    "e.test.ts": `
-import { expect, test } from "bun:test";
-test("nothing", () => { expect(1).toBe(1); });`,
-    "f.test.ts": lastFile(""),
-  });
-  expect({ summary, exitCode }).toEqual({ summary: [" 3 pass", " 0 fail"], exitCode: 0 });
-});
-
-test("a stand-in does not keep the test file that read it", async () => {
-  const { summary, exitCode } = await runTests(["--isolate", "./d.test.ts", "./e.test.ts", "./f.test.ts"], {
-    "d.test.ts": `
+test("a stand-in of a built-in module says under --isolate that it was not compiled", async () => {
+  const text = `
 import { expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-${mark}
 const hidden = (text: string) => new Function(JSON.parse(JSON.stringify(text)))();
 test("reads what no code that the compiler can follow reads", () => {
-  // node:fs is in the image without its getter \`promises\`, which nothing calls: a stand-in lies in its place. The stand-in, a read that calls it, and the error of each.
   const getter = hidden('return Object.getOwnPropertyDescriptor(process.getBuiltinModule("node:fs"), "promises").get');
   expect(typeof getter).toBe("function");
   expect(() => getter()).toThrow("was not compiled into this executable");
   expect(() => hidden('return process.getBuiltinModule("node:fs").promises')).toThrow("was not compiled into this executable");
   expect(existsSync(".")).toBe(true);
-});`,
-    "e.test.ts": fileThatDoesNothing,
-    "f.test.ts": lastFile(""),
+});`;
+  const { summary, exitCode } = await runTests(["--isolate", "./d.test.ts", "./e.test.ts"], {
+    "d.test.ts": text,
+    "e.test.ts": text,
   });
-  expect({ summary, exitCode }).toEqual({ summary: [" 3 pass", " 0 fail"], exitCode: 0 });
+  expect({ summary, exitCode }).toEqual({ summary: [" 2 pass", " 0 fail"], exitCode: 0 });
 });

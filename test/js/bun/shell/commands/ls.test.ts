@@ -1,7 +1,7 @@
 import { $ } from "bun";
 import { beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { isLinux, isPosix, isRoot, tempDir, tempDirWithFiles } from "harness";
-import { chmodSync } from "node:fs";
+import { isLinux, isPosix, isRoot, isWindows, tempDir, tempDirWithFiles } from "harness";
+import { chmodSync, mkdirSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { createTestBuilder } from "../util";
 const TestBuilder = createTestBuilder(import.meta.path);
@@ -15,11 +15,22 @@ beforeAll(() => {
   setDefaultTimeout(1000 * 60 * 5);
 });
 
-const BUN = process.argv0;
-const DEV_NULL = process.platform === "win32" ? "NUL" : "/dev/null";
+test.skipIf(!isWindows)("a file below a device path is not a directory", async () => {
+  using dir = tempDir("ls-device-path", { "a.txt": "" });
+  const file = `\\\\.\\${dir}\\a.txt`;
+  expect(await $`ls ${file}`.text()).toBe(`${file}\n`);
+  expect((await $`cd ${file}`.quiet()).stderr.toString()).toBe(`cd: not a directory: ${file}\n`);
+});
 
-let node_modules_tempdir: string;
-let nodeModulesSetup: Promise<string[]>;
+test("an empty operand is not the working directory", async () => {
+  using dir = tempDir("ls-empty-operand", { "a.txt": "" });
+  const { stdout, stderr, exitCode } = await $`ls ${""}`.cwd(String(dir)).quiet();
+  expect({ stdout: stdout.toString(), stderr: stderr.toString(), exitCode }).toEqual({
+    stdout: "",
+    stderr: "ls: No such file or directory\n",
+    exitCode: 1,
+  });
+});
 
 let tempdir: string;
 let allFiles: string[] = [];
@@ -45,26 +56,7 @@ const sortedLsOutput = (s: string) =>
 
 describe.concurrent("bunshell ls", () => {
   beforeAll(async () => {
-    node_modules_tempdir = tempDirWithFiles("ls-node_modules", {});
     tempdir = tempDirWithFiles("ls", {});
-    // Kick off the expensive `bun install` without awaiting so the other 26 tests
-    // (which don't depend on it) can run concurrently while it completes.
-    nodeModulesSetup = $`echo ${packagejson()} > package.json; ${BUN} install &> ${DEV_NULL}`
-      .quiet()
-      .throws(true)
-      .cwd(node_modules_tempdir)
-      .then(() =>
-        isPosix
-          ? Bun.$`ls -RA .`
-              .quiet()
-              .throws(true)
-              .cwd(node_modules_tempdir)
-              .text()
-              .then(s => sortedLsOutput(s))
-          : [],
-      );
-    // Avoid an unhandled rejection if install fails before the node_modules test awaits it.
-    nodeModulesSetup.catch(() => {});
     await $`touch a b c; mkdir foo; touch foo/a foo/b foo/c`.quiet().throws(true).cwd(tempdir);
 
     allFiles = ["./foo:", "a", "a", "b", "b", "c", "c", "foo"];
@@ -72,10 +64,23 @@ describe.concurrent("bunshell ls", () => {
 
   describe("recursive", () => {
     test.if(isPosix)("node_modules", async () => {
-      const allNodeModuleFiles = await nodeModulesSetup;
-      const s = await Bun.$`ls -RA .`.quiet().throws(true).cwd(node_modules_tempdir).text();
-      const lines = sortedLsOutput(s);
-      expect(lines).toEqual(allNodeModuleFiles);
+      const files: Record<string, string> = {};
+      const expected = ["node_modules", "./node_modules:", ".bin", "./node_modules/.bin:"];
+      for (let i = 0; i < 200; i++) {
+        let nested = "./node_modules";
+        for (const name of [`package-${i}`, "lib", ".hidden", "nested"]) {
+          nested += `/${name}`;
+          files[`${nested}/index.js`] = files[`${nested}/.npmignore`] = "";
+          expected.push(name, `${nested}:`, "index.js", ".npmignore");
+        }
+        expected.push(`bin-${i}`);
+      }
+      using dir = tempDir("ls-node_modules", files);
+      mkdirSync(join(dir, "node_modules/.bin"));
+      for (let i = 0; i < 200; i++) symlinkSync(`../package-${i}/index.js`, join(dir, `node_modules/.bin/bin-${i}`));
+
+      const s = await Bun.$`ls -RA .`.quiet().throws(true).cwd(dir).text();
+      expect(sortedLsOutput(s)).toEqual(expected.sort());
     });
 
     test("basic", async () => {
@@ -494,29 +499,3 @@ describe.concurrent("bunshell ls", () => {
     });
   });
 });
-
-function packagejson() {
-  return `{
-  "name": "dummy",
-  "dependencies": {
-    "@biomejs/biome": "^1.5.3",
-    "@vscode/debugadapter": "^1.61.0",
-    "esbuild": "^0.17.15",
-    "eslint": "^8.20.0",
-    "eslint-config-prettier": "^8.5.0",
-    "mitata": "^0.1.3",
-    "peechy": "0.4.34",
-    "prettier": "3.2.2",
-    "react": "next",
-    "react-dom": "next",
-    "source-map-js": "^1.0.2",
-    "typescript": "^5.0.2"
-  },
-  "devDependencies": {
-    "@types/react": "^18.0.25",
-    "@typescript-eslint/eslint-plugin": "^5.31.0",
-    "@typescript-eslint/parser": "^5.31.0"
-  },
-  "version": "0.0.0"
-}`;
-}

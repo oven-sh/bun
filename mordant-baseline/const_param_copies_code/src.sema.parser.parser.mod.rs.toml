@@ -1,0 +1,2 @@
+[bun_sema_parser]
+"const_param_copies_code:src/sema/parser/parser/mod.rs" = 1

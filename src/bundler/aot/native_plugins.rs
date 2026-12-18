@@ -1,6 +1,6 @@
 use bstr::BStr;
 use bun_alloc::Arena;
-use bun_aot::load::source_provider::{Failed, Loaded, ModuleName};
+use bun_aot::load::source_provider::{Failed, Loaded, ModuleName, SourceOrigin};
 use bun_ast::{Loader, Loc, Log};
 use bun_ptr::{ParentRef, detach_lifetime};
 use std::borrow::Cow;
@@ -15,7 +15,7 @@ use crate::parse_task::parse_worker::get_code_for_parse_task;
 pub(crate) fn has_before_parse_plugins(context: &BuildContext) -> bool {
     context
         .bundle()
-        .plugins_ref()
+        .plugins()
         .is_some_and(|plugins| plugins.has_on_before_parse_plugins())
 }
 
@@ -29,11 +29,12 @@ pub(crate) fn run_before_parse(
         Loaded::Source {
             contents,
             loader,
-            is_from_plugin: false,
+            origin: SourceOrigin::File,
+            ..
         } => (&**contents, *loader),
         // The bundler parses what `onLoad` yields as it is.
         Loaded::Source {
-            is_from_plugin: true,
+            origin: SourceOrigin::Plugin,
             ..
         }
         | Loaded::Deferred
@@ -100,7 +101,8 @@ fn run_plugins(
         Ok(entry) if from_plugin => Ok(Some(Loaded::Source {
             contents: Cow::Owned(entry.contents.to_vec()),
             loader,
-            is_from_plugin: true,
+            origin: SourceOrigin::Plugin,
+            resolve_dir: None,
         })),
         Ok(_) => Ok(None),
         Err(error) => {
@@ -138,14 +140,16 @@ mod tests {
                 let source = Loaded::Source {
                     contents: Cow::Borrowed(b"let a;"),
                     loader: Loader::Ts,
-                    is_from_plugin: true,
+                    origin: SourceOrigin::Plugin,
+                    resolve_dir: None,
                 };
                 assert!(matches!(
                     run_before_parse(context, MODULE, source, &mut log),
                     Ok(Loaded::Source {
                         contents: Cow::Borrowed(b"let a;"),
                         loader: Loader::Ts,
-                        is_from_plugin: true,
+                        origin: SourceOrigin::Plugin,
+                        ..
                     })
                 ));
                 assert!(matches!(

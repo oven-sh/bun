@@ -5,7 +5,7 @@
 #include "DOMClientIsoSubspaces.h"
 #include "DOMIsoSubspaces.h"
 #include "ErrorCode.h"
-#include "JSAbortSignal.h"
+#include "GeneratedEventTarget.h"
 #include "JSDirectStreamSource.h"
 #include "JSStreamsRuntime.h"
 #include "JSDOMBinding.h"
@@ -56,7 +56,6 @@ static JSC_DECLARE_CUSTOM_GETTER(jsReadableStreamPrototypeGetter_nodeReadable);
 static JSC_DECLARE_CUSTOM_GETTER(jsReadableStreamPrototypeGetter_nodeErrored);
 static JSC_DECLARE_CUSTOM_GETTER(jsReadableStreamPrototypeGetter_nodeDisturbed);
 static JSC_DECLARE_CUSTOM_GETTER(jsReadableStreamPrototype_nativePtrGetter);
-static JSC_DECLARE_CUSTOM_SETTER(jsReadableStreamPrototype_nativePtrSetter);
 static JSC_DECLARE_HOST_FUNCTION(jsReadableStreamPrototype_inspectCustom);
 
 using JSReadableStreamPrototype = JSDOMPrototype<JSReadableStream>;
@@ -214,7 +213,7 @@ static ConvertedStreamPipeOptions convertStreamPipeOptions(JSC::VM& vm, JSGlobal
     JSValue signal = optionsObject->get(globalObject, builtinNames(vm).signalPublicName());
     RETURN_IF_EXCEPTION(scope, result);
     if (!signal.isUndefined()) {
-        auto* abortSignal = dynamicDowncast<JSAbortSignal>(signal);
+        auto* abortSignal = dynamicDowncast<Bun::Bindgen::Generated::JSAbortSignal>(signal);
         if (!abortSignal) {
             throwTypeError(globalObject, scope, "The pipe options' 'signal' property must be an AbortSignal"_s);
             return result;
@@ -373,7 +372,7 @@ template<> void JSReadableStreamPrototype::finishCreation(VM& vm)
 
     // Bun private-name accessor read by surviving builtins (`stream.$bunNativePtr`).
     auto& names = builtinNames(vm);
-    putDirectCustomAccessor(vm, names.bunNativePtrPrivateName(), DOMAttributeGetterSetter::create(vm, jsReadableStreamPrototype_nativePtrGetter, jsReadableStreamPrototype_nativePtrSetter, DOMAttributeAnnotation { JSReadableStream::info(), nullptr }), JSC::PropertyAttribute::CustomAccessor | JSC::PropertyAttribute::DOMAttribute | JSC::PropertyAttribute::DontDelete);
+    putDirectCustomAccessor(vm, names.bunNativePtrPrivateName(), DOMAttributeGetterSetter::create(vm, jsReadableStreamPrototype_nativePtrGetter, nullptr, DOMAttributeAnnotation { JSReadableStream::info(), nullptr }), JSC::PropertyAttribute::CustomAccessor | JSC::PropertyAttribute::DOMAttribute | JSC::PropertyAttribute::DontDelete | JSC::PropertyAttribute::ReadOnly);
 
     const auto nodeStreamStateAttributes = JSC::PropertyAttribute::CustomAccessor | JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::ReadOnly;
     const auto nodeStreamStateAnnotation = DOMAttributeAnnotation { JSReadableStream::info(), nullptr };
@@ -466,12 +465,11 @@ void JSReadableStream::analyzeHeap(JSCell* cell, HeapAnalyzer& analyzer)
     analyzeBarrierEdge(vm, analyzer, cell, thisObject->m_closedPromise, "closedPromise"_s);
 }
 
-void JSReadableStream::materializeIfNeeded(JSGlobalObject* globalObject)
+NEVER_INLINE void JSReadableStream::materializeSlow(JSGlobalObject* globalObject)
 {
+    auto scope = DECLARE_THROW_SCOPE(getVM(globalObject));
     const auto mode = m_bunMode;
-    if (mode == BunStreamMode::Default) [[likely]]
-        return;
-    // A native sink locked this stream without a reader (ReadableStream__lockNative) and didn't start it.
+    // A native sink locked this stream without a reader (ReadableStream__tryLockNative) and didn't start it.
     // Don't start its source here. The caller's acquire will fail on the lock.
     if (m_lockedWithoutReader)
         return;
@@ -481,6 +479,22 @@ void JSReadableStream::materializeIfNeeded(JSGlobalObject* globalObject)
         setUpDirectStreamController(globalObject, this, DirectSinkKind::ArrayBuffer);
     else
         materializeNativeSource(globalObject, this);
+    if (JSC::Exception* exception = scope.exception()) [[unlikely]] {
+        // The lazy state is spent, so the failure goes on the stream (File API "get stream": a chunk that cannot be read errors it).
+        TRY_CLEAR_EXCEPTION(scope, );
+        webStreamControllerError(globalObject, this, exception->value());
+        RETURN_IF_EXCEPTION(scope, );
+        m_lazyStartFailed = true;
+        // Still thrown: getReader(), tee() and pipeThrough() always threw it, and that throw is how a Bun.serve handler reaches error().
+        throwException(globalObject, scope, exception);
+    }
+}
+
+void JSReadableStream::materializeOrError(JSGlobalObject* globalObject)
+{
+    // The gate already errored the stream with what it throws.
+    atStreamsBoundary(
+        globalObject, [&] { materializeIfNeeded(globalObject); }, [](JSValue) {});
 }
 
 // Prototype host functions
@@ -636,6 +650,9 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableStreamPrototypeFunction_pipeTo, (JSGlobalObje
             RELEASE_AND_RETURN(scope, promiseRejectedWith(lexicalGlobalObject, Bun::createError(lexicalGlobalObject, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "Invalid state: The ReadableStream is locked"_s)));
         if (isWritableStreamLocked(destination))
             RELEASE_AND_RETURN(scope, promiseRejectedWith(lexicalGlobalObject, Bun::createError(lexicalGlobalObject, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "Invalid state: The WritableStream is locked"_s)));
+        // A source that fails to start is an errored source: the pipe aborts the destination with its error.
+        stream->materializeOrError(lexicalGlobalObject);
+        RETURN_IF_EXCEPTION(scope, nullptr);
         RELEASE_AND_RETURN(scope, readableStreamPipeTo(lexicalGlobalObject, stream, destination, options.preventClose, options.preventAbort, options.preventCancel, options.signal));
     })));
 }
@@ -647,7 +664,7 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableStreamPrototypeFunction_tee, (JSGlobalObject 
     auto* stream = dynamicDowncast<JSReadableStream>(callFrame->thisValue());
     if (!stream) [[unlikely]]
         return Bun::ERR::INVALID_THIS(scope, lexicalGlobalObject, "ReadableStream"_s);
-    auto branches = readableStreamTee(lexicalGlobalObject, stream);
+    auto branches = readableStreamTee(lexicalGlobalObject, stream, /* isBodyClone */ false);
     RETURN_IF_EXCEPTION(scope, {});
     auto* array = constructEmptyArray(lexicalGlobalObject, nullptr, 2);
     RETURN_IF_EXCEPTION(scope, {});
@@ -742,9 +759,6 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableStreamPrototypeFunction_blob, (JSGlobalObject
 }
 
 // Bun private-name accessor ($bunNativePtr).
-// JSC brand-checks DOMAttribute getters (PropertySlot::customGetter) but invokes
-// custom setters with any receiver inheriting the accessor, so the setter validates
-// thisValue itself.
 
 JSC_DEFINE_CUSTOM_GETTER(jsReadableStreamPrototype_nativePtrGetter, (JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, PropertyName propertyName))
 {
@@ -755,19 +769,6 @@ JSC_DEFINE_CUSTOM_GETTER(jsReadableStreamPrototype_nativePtrGetter, (JSGlobalObj
         return throwVMDOMAttributeGetterTypeError(lexicalGlobalObject, scope, JSReadableStream::info(), propertyName);
     JSValue nativePtr = stream->nativePtrForJS();
     return JSValue::encode(nativePtr.isEmpty() ? jsUndefined() : nativePtr);
-}
-
-JSC_DEFINE_CUSTOM_SETTER(jsReadableStreamPrototype_nativePtrSetter, (JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue encodedValue, PropertyName propertyName))
-{
-    auto& vm = JSC::getVM(lexicalGlobalObject);
-    auto scope = DECLARE_THROW_SCOPE(vm);
-    auto* stream = dynamicDowncast<JSReadableStream>(JSValue::decode(thisValue));
-    if (!stream) [[unlikely]] {
-        throwDOMAttributeSetterTypeError(lexicalGlobalObject, scope, JSReadableStream::info(), propertyName);
-        return false;
-    }
-    stream->m_nativePtr.set(vm, stream, JSValue::decode(encodedValue));
-    return true;
 }
 
 } // namespace WebCore

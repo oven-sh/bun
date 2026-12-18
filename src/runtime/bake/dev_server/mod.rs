@@ -9,7 +9,6 @@
 //! Theorized and designed over 2 years out of pure love —— paper clover <3
 //! For questions about its core philosophy, email `devserver@paperclover.net`
 
-use ::core::ffi::c_void;
 use bun_bundler::mal_prelude::*;
 use std::io::Write as _;
 use std::sync::Arc;
@@ -25,9 +24,9 @@ use bun_jsc::bun_string_jsc;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsResult};
 use bun_jsc::{LogJsc as _, StringJsc as _};
-use bun_paths::{self as paths, PathBuffer};
+use bun_paths as paths;
 use bun_sys as sys;
-use bun_uws::{self as uws, AnyResponse, Opcode, Request, WebSocketUpgradeContext};
+use bun_uws::{self as uws, AnyResponse, Opcode, Request};
 use bun_watcher::WatchItemColumns as _;
 use bun_wyhash::{Wyhash, hash};
 
@@ -90,16 +89,15 @@ use bundle::{RouteIndexAndRecurseFlag, TestingBatch};
 use deferred_request::{DeferredScriptRequest, Handler, ResponseAndMethod};
 pub(crate) use directory_watch_store::DirectoryWatchStore;
 use ensure_route::{
-    BundleQueueType, HTMLRouter, ReqOrSaved, RequestEnsureRouteBundledCtx, ensure_route_is_bundled,
+    BundleQueueType, HTMLRouter, RequestEnsureRouteBundledCtx, ensure_route_is_bundled,
     trace_route_failures,
 };
 use failures::mark_all_route_children;
 pub(crate) use finalize::{CachedFileIndex, HotUpdateContext};
-use hmr_socket::hmr_socket_behavior;
 pub(crate) use hot_reload_event::{HotReloadEvent, PendingReloadEvent};
 use http::{
-    DevHandlerId, dev_route_tramp, extract_pathname_from_url, host_forbidden,
-    is_allowed_dev_origin, on_outdated_js_corked, origin_forbidden,
+    DevHandlerId, extract_pathname_from_url, host_forbidden, is_allowed_dev_origin, on_dev_route,
+    on_outdated_js_corked, origin_forbidden,
 };
 pub(crate) use http::{is_allowed_dev_host, is_allowed_host_header};
 pub(crate) use lifecycle::init;
@@ -163,6 +161,11 @@ impl IncrementalResult {
         client_components_affected: Vec::new(),
     };
 
+    /// Whether `owner` failed in the current bundle.
+    pub(crate) fn added_failure_for(&self, owner: serialized_failure::Owner) -> bool {
+        (self.failures_added.iter()).any(|failure| failure.get_owner().encode() == owner.encode())
+    }
+
     /// Clears each list retaining capacity, asserts `failures_removed` was
     /// already drained, and intentionally leaves `had_adjusted_edges`
     /// untouched.
@@ -210,12 +213,8 @@ impl GraphTraceState {
     }
 
     pub(crate) fn clear_and_free(&mut self) {
-        self.client_bits
-            .resize(0, false)
-            .expect("freeing memory can not fail");
-        self.server_bits
-            .resize(0, false)
-            .expect("freeing memory can not fail");
+        self.client_bits = DynamicBitSet::default();
+        self.server_bits = DynamicBitSet::default();
         self.failures = Vec::new();
     }
 }
@@ -230,38 +229,12 @@ pub(crate) mod source_map_store;
 
 pub(crate) use serialized_failure::SerializedFailure;
 
-/// Local response trait — the response type is a generic bound.
-/// Method shapes mirror `bun_uws_sys::Response<SSL>` so the `R`-generic
-/// bodies type-check. `bun_uws` exposes no equivalent trait; if it ever
-/// grows one, this can be replaced by it.
-pub(crate) trait ResponseLike {
-    fn write_status(&mut self, status: &[u8]);
-    fn end(&mut self, data: &[u8], close_connection: bool);
-    fn as_any_response(&mut self) -> bun_uws::AnyResponse;
-}
-
-// `AnyResponse` already type-erases SSL/TCP/H3 — it satisfies `resp: anytype`
-// trivially. The trait methods take `&mut self` (matching `Response<SSL>`'s
-// shape); `AnyResponse` is `Copy`, so the inherent by-value methods are called
-// on `*self`.
-impl ResponseLike for bun_uws::AnyResponse {
-    fn write_status(&mut self, status: &[u8]) {
-        (*self).write_status(status)
-    }
-    fn end(&mut self, data: &[u8], close_connection: bool) {
-        (*self).end(data, close_connection)
-    }
-    fn as_any_response(&mut self) -> bun_uws::AnyResponse {
-        *self
-    }
-}
-
 /// `DevServer.HmrSocket` — per-WebSocket state. Method bodies (open/close/
 /// message handlers) live in [`hmr_socket`].
 pub(crate) struct HmrSocket {
-    /// Null once `Drop for DevServer` has released this socket, which it then closes.
+    /// Null once `DevServer::close_hmr_sockets` has released this socket, which it then closes.
     pub(crate) dev: *mut DevServer,
-    pub(crate) underlying: Option<bun_uws::AnyWebSocket>,
+    pub(crate) underlying: Option<*mut bun_uws::us_socket_t>,
     pub(crate) subscriptions: crate::bake::dev_server::HmrTopicBits,
     /// By telling DevServer the active route, this enables receiving detailed
     /// `hot_update` events for when the route is updated.
@@ -426,6 +399,23 @@ pub(crate) struct CurrentBundle {
     /// failures can be created asynchronously, and out of order.
     pub(crate) resolution_failure_entries: ArrayHashMap<serialized_failure::OwnerPacked, Log>,
     pub(crate) pending_request: Option<PendingRequest>,
+    pub(crate) _in_flight: BundleInFlight,
+}
+
+/// Counts a bundle in `VirtualMachine::dev_server_bundles`.
+pub(crate) struct BundleInFlight(());
+
+impl BundleInFlight {
+    pub(crate) fn new(vm: &VirtualMachine) -> Self {
+        vm.dev_server_bundles.update(|n| n + 1);
+        Self(())
+    }
+}
+
+impl Drop for BundleInFlight {
+    fn drop(&mut self) {
+        VirtualMachine::get().dev_server_bundles.update(|n| n - 1);
+    }
 }
 
 pub(crate) struct NextBundle {
@@ -518,7 +508,7 @@ pub(crate) struct DevServer {
     // Each logical graph gets its own bundler configuration.
     // Note: `'static` is the DevServer-self lifetime stand-in (see
     // `CurrentBundle.bv2`). `Transpiler<'a>` borrows the global
-    // `Fs::FileSystem` singleton + `dot_env::Loader`, both of which outlive
+    // `dot_env::Loader`, which outlives
     // the server.
     pub(crate) server_transpiler: Transpiler<'static>,
     pub(crate) client_transpiler: Transpiler<'static>,
@@ -527,7 +517,8 @@ pub(crate) struct DevServer {
     /// The log used by all `server_transpiler`, `client_transpiler` and `ssr_transpiler`.
     /// Note that it is rarely correct to write messages into it. Instead, associate
     /// messages with the IncrementalGraph file or Route using `SerializedFailure`
-    pub(crate) log: Log,
+    // Declared after the transpilers, which borrow it, so that it is dropped after them.
+    log: bun_ptr::AliasableBox<Log>,
     pub(crate) plugin_state: PluginState,
     pub(crate) plugins: Option<Plugins>,
     /// See `CurrentBundle` doc comment.

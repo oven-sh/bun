@@ -1,0 +1,14 @@
+[package]
+name = "bun_malloc"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+path = "lib.rs"
+doctest = false
+
+[lints]
+workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

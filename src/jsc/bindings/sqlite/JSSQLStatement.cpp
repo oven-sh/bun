@@ -3,6 +3,7 @@
 #include "root.h"
 
 #include "JavaScriptCore/Error.h"
+#include "JavaScriptCore/ErrorInstanceInlines.h"
 #include "JavaScriptCore/JSBigInt.h"
 #include "JavaScriptCore/Structure.h"
 #include "JavaScriptCore/ThrowScope.h"
@@ -13,7 +14,7 @@
 #include "JavaScriptCore/JSType.h"
 
 #include "JSSQLStatement.h"
-#include "ScriptExecutionContext.h"
+#include "GeneratedDomContext.h"
 #include <JavaScriptCore/JSObjectInlines.h>
 #include <JavaScriptCore/MathCommon.h>
 #include <limits>
@@ -1319,7 +1320,7 @@ public:
                 m_text = m_ascii.span().first(characters.size());
                 return true;
             }
-        } else if (auto converted = view->tryGetUTF8()) {
+        } else if (auto converted = tryMakeUTF8CString(view.data)) {
             m_converted = WTF::move(converted.value());
             m_text = byteCast<char>(m_converted.span());
             return true;
@@ -2395,6 +2396,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsSqlStatementGetColumnNames, (JSGlobalObject * lexical
     CHECK_THIS
     CHECK_PREPARED
 
+    JSC::EnsureStillAliveScope keepsStatement { castedThis };
     auto* stmt = castedThis->stmt.get();
     int count = sqlite3_column_count(stmt);
     JSC::JSArray* array = JSC::constructEmptyArray(lexicalGlobalObject, static_cast<ArrayAllocationProfile*>(nullptr), count);
@@ -2455,6 +2457,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsSqlStatementGetColumnTypes, (JSGlobalObject * lexical
     CHECK_PREPARED
 
     // The types are those of the first row, so the statement runs. Only one that writes nothing may.
+    JSC::EnsureStillAliveScope keepsStatement { castedThis };
     auto* stmt = castedThis->stmt.get();
     if (!sqlite3_stmt_readonly(stmt)) {
         throwException(lexicalGlobalObject, scope, createError(lexicalGlobalObject, "columnTypes is not available for non-read-only statements (INSERT, UPDATE, DELETE, etc.)"_s));

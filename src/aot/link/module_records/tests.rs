@@ -50,7 +50,7 @@ fn ask_walks_of(files: &[(String, String)], mocked: &[&str]) -> [Vec<String>; 2]
                 for export in graph
                     .exports(file)
                     .iter()
-                    .filter(|it| it.is_from_star_export)
+                    .filter(|it| it.origin != ExportOrigin::Own)
                 {
                     let comes_from = match export.binding {
                         ExportBinding::Variable(declared) => declared.file,
@@ -206,7 +206,6 @@ fn link_test_run(files: &[(&str, &str)]) -> Program {
     with_loaded_test_run(files, &default_settings(), |build, loaded| {
         let bound = build.bind_modules(loaded);
         assert!(!build.diagnostics.has_errors(), "module binding failed");
-        let bound = bound.expect("module binding reports every failure");
         let units = build.check_and_lower(loaded, &bound);
         let unreached = build.take_unreached_runtime_files();
         let projects = loaded.projects.as_ref().map(|id, project| LinkProject {
@@ -534,6 +533,45 @@ fn import_call_of_replaced_namespace_resolves_the_object() {
 }
 
 #[test]
+fn awaited_import_call_of_replaced_namespace_makes_no_promise() {
+    let print = |awaited: &str| {
+        let main = format!("export const loaded = await {awaited};\n");
+        let program = link_program(&[("main.js", main.as_str())]);
+        print_functions_of(&program, module_named(&program, "main.js"))
+    };
+    for awaited in ["import('bun')", "(import('b' + 'un'))"] {
+        let printed = print(awaited);
+        assert!(!printed.contains(" = ImportModule "), "{printed}");
+        assert!(!printed.contains("builtin=PromiseResolve"), "{printed}");
+        assert!(printed.contains(" = Await "), "{printed}");
+    }
+    assert!(print("import('bun').then()").contains("builtin=PromiseResolve"));
+    assert!(print("import('node:buffer')").contains(" = ImportModule "));
+}
+
+#[test]
+fn awaited_import_call_of_library_module_names_its_namespace() {
+    let print = |awaited: &str| {
+        let main = format!("export const loaded = await {awaited};\n");
+        let program = link_program(&[("main.js", main.as_str())]);
+        print_functions_of(&program, module_named(&program, "main.js"))
+    };
+    for awaited in ["import('node:buffer')", "import('node:' + 'buffer')"] {
+        let printed = print(awaited);
+        assert!(printed.contains(" = ImportModule "), "{printed}");
+        assert!(printed.contains(" = ModuleNamespace "), "{printed}");
+    }
+    for awaited in [
+        "import('node:buffer').then(it => it)",
+        "import('node:buffer', {})",
+        "[import('node:buffer')]",
+    ] {
+        let printed = print(awaited);
+        assert!(!printed.contains(" = ModuleNamespace "), "{printed}");
+    }
+}
+
+#[test]
 fn external_record_has_kind_and_referrer() {
     let kinds = [
         (PLUGIN_URL, generated::ExternalKind::UncompiledCode),
@@ -799,6 +837,9 @@ fn export_has_an_entry_where_the_object_of_the_module_is_asked_for_it() {
     let program = link_program_without_bun_modules(&[("main.js", main), library]);
     assert!(record_named(&program, "library.js").exports.is_empty());
     let main = "import * as library from './library.js';\nconsole.log(library.read);\n";
+    let program = link_program_without_bun_modules(&[("main.js", main), library]);
+    assert!(record_named(&program, "library.js").exports.is_empty());
+    let main = "import * as library from './library.js';\nconst copy = library;\nconsole.log(copy.read);\n";
     let program = link_program_without_bun_modules(&[("main.js", main), library]);
     let record = record_named(&program, "library.js");
     assert_eq!(export_names(&program, record), [b"read"]);

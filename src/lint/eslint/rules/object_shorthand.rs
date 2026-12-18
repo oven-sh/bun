@@ -5,15 +5,23 @@ use bun_lint::utils::string_utils;
 
 /// Require or disallow method and property shorthand syntax for object literals.
 pub struct ObjectShorthand {
-    applies_to_methods: bool,
-    applies_to_props: bool,
-    is_never: bool,
-    is_consistent: bool,
-    is_consistent_as_needed: bool,
+    /// `None` for an unknown value, which an oxlint config can have.
+    apply: Option<Apply>,
     ignores_constructors: bool,
     methods_ignore_pattern: Option<Regex>,
     avoids_quotes: bool,
     avoids_explicit_return_arrows: bool,
+}
+
+/// The first option.
+#[derive(Copy, Clone, PartialEq)]
+enum Apply {
+    Always,
+    Methods,
+    Properties,
+    Never,
+    Consistent,
+    ConsistentAsNeeded,
 }
 
 const EXPECTED_ALL_PROPERTIES_SHORTHANDED: &Message = &Message::new(
@@ -94,7 +102,7 @@ fn is_redundant(prop: Prop) -> bool {
         return false;
     };
     // oxlint doesn't look into parentheses.
-    if is_proto_key(key) || value.file().language().is_oxlint && value.is_parenthesized() {
+    if is_proto_key(key) || value.file().language().is_oxlint() && value.is_parenthesized() {
         return false;
     }
     match value.kind() {
@@ -227,6 +235,16 @@ fn make_function_longform<'a>(fixer: Fixer<'a>, prop: Prop<'a>, func: Func<'a>) 
 }
 
 impl ObjectShorthand {
+    #[inline]
+    fn applies_to_methods(&self) -> bool {
+        matches!(self.apply, Some(Apply::Always | Apply::Methods))
+    }
+
+    #[inline]
+    fn applies_to_props(&self) -> bool {
+        matches!(self.apply, Some(Apply::Always | Apply::Properties))
+    }
+
     /// ESLint's `checkConsistency`
     fn check_consistency<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
         let ExprKind::Object(props) = e.kind() else {
@@ -245,7 +263,7 @@ impl ObjectShorthand {
         }
         if shorthand > 0 {
             cx.report(e, UNEXPECTED_MIX);
-        } else if self.is_consistent_as_needed
+        } else if self.apply == Some(Apply::ConsistentAsNeeded)
             && props
                 .iter()
                 .filter(|it| can_have_shorthand(*it))
@@ -264,7 +282,7 @@ impl ObjectShorthand {
     ) -> Option<Finding<'a>> {
         match (prop.kind(), value.as_fn(), value.as_ident()) {
             (PropKind::Method, Some(func), _) => {
-                let message = if self.is_never {
+                let message = if self.apply == Some(Apply::Never) {
                     EXPECTED_METHOD_LONGFORM
                 } else if self.avoids_quotes && is_string_literal_key(key, file) {
                     EXPECTED_LITERAL_METHOD_LONGFORM
@@ -273,16 +291,16 @@ impl ObjectShorthand {
                 };
                 Some(Finding::MethodLongform(message, func))
             }
-            (PropKind::Shorthand, ..) if self.is_never => match key.kind() {
+            (PropKind::Shorthand, ..) if self.apply == Some(Apply::Never) => match key.kind() {
                 KeyKind::Ident(name) => Some(Finding::PropertyLongform(name)),
                 _ => None,
             },
-            (PropKind::Init, Some(func), _) if self.applies_to_methods && func.name().is_none() => {
+            (PropKind::Init, Some(func), _) if self.applies_to_methods() && func.name().is_none() => {
                 let name = ast_utils::get_static_key_name(key);
                 let name = name.as_deref();
                 // For oxlint, only an identifier key can name a constructor.
                 let can_be_constructor =
-                    !file.language().is_oxlint || matches!(key.kind(), KeyKind::Ident(_));
+                    !file.language().is_oxlint() || matches!(key.kind(), KeyKind::Ident(_));
                 if (self.ignores_constructors
                     && can_be_constructor
                     && name.is_some_and(is_constructor))
@@ -303,14 +321,14 @@ impl ObjectShorthand {
                 };
                 is_method.then_some(Finding::MethodShorthand(func))
             }
-            (PropKind::Init, _, Some(name)) if self.applies_to_props => {
+            (PropKind::Init, _, Some(name)) if self.applies_to_props() => {
                 let is_quoted = match key.kind() {
                     KeyKind::Ident(key) if key == name => false,
                     KeyKind::String(key) if key == name && !self.avoids_quotes => true,
                     _ => return None,
                 };
-                // A JSDoc type annotation would be lost.
-                let has_type_annotation = file.comments_in(prop).any(|comment| {
+                // A JSDoc type annotation would be lost. ESLint 8 doesn't look.
+                let has_type_annotation = file.language().eslint_major >= 9 && file.comments_in(prop).any(|comment| {
                     let value = comment.comment_value();
                     let start = if is_quoted {
                         value
@@ -332,11 +350,11 @@ impl ObjectShorthand {
     #[inline]
     fn may_find(&self, prop: Prop, value: Expr) -> bool {
         match prop.kind() {
-            PropKind::Method => self.is_never || self.avoids_quotes,
-            PropKind::Shorthand => self.is_never,
+            PropKind::Method => self.apply == Some(Apply::Never) || self.avoids_quotes,
+            PropKind::Shorthand => self.apply == Some(Apply::Never),
             PropKind::Init => match value.tag() {
-                ExprTag::Fn => self.applies_to_methods,
-                ExprTag::Ident => self.applies_to_props,
+                ExprTag::Fn => self.applies_to_methods(),
+                ExprTag::Ident => self.applies_to_props(),
                 _ => false,
             },
             _ => false,
@@ -368,7 +386,7 @@ impl ObjectShorthand {
             }
             Finding::MethodShorthand(func) => {
                 // oxlint points at the function.
-                let location = if cx.language().is_oxlint {
+                let location = if cx.language().is_oxlint() {
                     value.span()
                 } else {
                     prop.span()
@@ -396,17 +414,20 @@ impl Rule for ObjectShorthand {
     no_state!();
 
     fn new(options: &Options) -> Self {
-        let apply = options.str(0).unwrap_or("always");
         let params = options.object(1);
         let pattern = params
             .str("methodsIgnorePattern")
             .filter(|it| !it.is_empty());
         ObjectShorthand {
-            applies_to_methods: matches!(apply, "methods" | "always"),
-            applies_to_props: matches!(apply, "properties" | "always"),
-            is_never: apply == "never",
-            is_consistent: apply == "consistent",
-            is_consistent_as_needed: apply == "consistent-as-needed",
+            apply: match options.str(0).unwrap_or("always") {
+                "always" => Some(Apply::Always),
+                "methods" => Some(Apply::Methods),
+                "properties" => Some(Apply::Properties),
+                "never" => Some(Apply::Never),
+                "consistent" => Some(Apply::Consistent),
+                "consistent-as-needed" => Some(Apply::ConsistentAsNeeded),
+                _ => None,
+            },
             ignores_constructors: params.bool_or("ignoreConstructors", false),
             methods_ignore_pattern: pattern.and_then(|it| Regex::new(it, "u").ok()),
             avoids_quotes: params.bool_or("avoidQuotes", false),
@@ -416,10 +437,12 @@ impl Rule for ObjectShorthand {
 
     fn narrow<'a>(&self, _: &'a File<'a>) -> On {
         let mut on = On::new();
-        if self.is_consistent || self.is_consistent_as_needed {
+        if matches!(self.apply, Some(Apply::Consistent | Apply::ConsistentAsNeeded)) {
             on = on.exprs(&[ExprTag::Object]);
         }
-        if self.applies_to_methods || self.applies_to_props || self.is_never || self.avoids_quotes {
+        if matches!(self.apply, Some(Apply::Always | Apply::Methods | Apply::Properties | Apply::Never))
+            || self.avoids_quotes
+        {
             on = on.props();
         }
         on

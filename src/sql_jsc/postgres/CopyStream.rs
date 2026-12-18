@@ -10,7 +10,6 @@ use bun_core::String as BunString;
 use bun_core::strings;
 use bun_jsc::JSUint8Array;
 use bun_jsc::bindgen::{JsLocal, JsScope, JsWrapper};
-use bun_ptr::ParentRef;
 use bun_sql::postgres::AnyPostgresError;
 use bun_sql::postgres::frontend;
 use bun_sql::postgres::pipeline::MAX_PIPELINE_SIZE;
@@ -72,19 +71,14 @@ fn starts_with_copy(text: &BunString) -> bool {
 }
 
 impl PostgresSQLConnection {
-    fn copying(&self, state: CopyStream) -> Option<ParentRef<PostgresSQLQuery>> {
+    fn copying(&self, state: CopyStream) -> Option<&PostgresSQLQuery> {
         let head = self.pipeline.get().head().ok()?;
-        (head.request.copy.get() == state && !head.is_rejected())
-            .then(|| ParentRef::from(head.request.as_non_null()))
+        (head.request.copy.get() == state && !head.is_rejected()).then_some(&head.request)
     }
 
-    fn call_copy(&self, request: &PostgresSQLQuery, chunk: JSValue) -> JSValue {
-        let Some(callback) = request
-            .this_value
-            .get()
-            .try_get()
-            .and_then(js::copy_get_cached)
-        else {
+    /// Does not borrow the request, because `callback` can remove it from the queue.
+    fn call_copy(&self, callback: Option<JSValue>, chunk: JSValue) -> JSValue {
+        let Some(callback) = callback else {
             return JSValue::ZERO;
         };
         self.event_loop().run_callback_with_result(
@@ -102,7 +96,7 @@ impl PostgresSQLConnection {
             return false;
         };
         request.copy.set(open);
-        self.call_copy(&request, JSValue::UNDEFINED);
+        self.call_copy(request.copy_callback(), JSValue::UNDEFINED);
         true
     }
 
@@ -159,7 +153,7 @@ impl PostgresSQLConnection {
             return true;
         };
         match JSUint8Array::from_bytes(self.global(), bytes.into_boxed_slice()) {
-            Ok(chunk) => self.call_copy(&request, chunk) != JSValue::FALSE,
+            Ok(chunk) => self.call_copy(request.copy_callback(), chunk) != JSValue::FALSE,
             Err(err) => {
                 self.fail(b"Failed to read data", js_error_to_postgres(err));
                 true
@@ -186,7 +180,7 @@ impl PostgresSQLConnection {
             return;
         }
         self.update_flags(|f| f.toggle(ConnectionFlags::COPY_OUT_PAUSED));
-        let _ = match *self.socket.get() {
+        let _ = match self.socket.get() {
             Socket::SocketTcp(socket) if reading => socket.resume_stream(),
             Socket::SocketTcp(socket) => socket.pause_stream(),
             Socket::SocketTls(socket) if reading => socket.resume_stream(),
@@ -200,7 +194,7 @@ impl PostgresSQLConnection {
             return;
         }
         if let Some(request) = self.copying(CopyStream::WritableOpen) {
-            self.call_copy(&request, JSValue::UNDEFINED);
+            self.call_copy(request.copy_callback(), JSValue::UNDEFINED);
         }
     }
 
@@ -234,6 +228,10 @@ impl PostgresSQLConnection {
 impl PostgresSQLQuery {
     pub(crate) fn is_copy_statement(&self) -> bool {
         starts_with_copy(&self.query)
+    }
+
+    fn copy_callback(&self) -> Option<JSValue> {
+        js::copy_get_cached(self.this_value.try_get()?)
     }
 
     fn copy_seat(&self, open: CopyStream) -> Option<Seat> {

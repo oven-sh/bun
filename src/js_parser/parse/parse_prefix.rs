@@ -18,7 +18,7 @@ type PResult<T> = crate::CrateResult<T>;
 // The 30+ per-token `t_*` helpers are private; only `parse_prefix` is surfaced. Helper
 // names pfx_-prefixed to avoid colliding with parseStmt.rs / parseSuffix.rs mixins on the same `P`.
 
-impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_ONLY> {
+impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     fn pfx_t_super(p: &mut Self, level: Level) -> PResult<Expr> {
         let loc = p.lexer.loc();
         let super_range = p.lexer.range();
@@ -153,7 +153,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 }
             }
 
-            AsyncPrefixExpression::IsAwait => match p.fn_or_arrow_data_parse.allow_await {
+            AsyncPrefixExpression::IsAwait => match p.meaning_of_await_before_token() {
                 AwaitOrYield::ForbidAll => {
                     p.log().add_range_error(
                         Some(p.source),
@@ -161,6 +161,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         b"The keyword \"await\" cannot be used here",
                     );
                 }
+                AwaitOrYield::AllowExpr if !p.is_await_before_operand(p.lexer.token) => {}
                 AwaitOrYield::AllowExpr => {
                     if AsyncPrefixExpression::find(raw) != AsyncPrefixExpression::IsAwait {
                         p.log().add_range_error(
@@ -265,9 +266,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 ..Default::default()
             }]);
 
-            let _ = p
-                .push_scope_for_parse_pass(scope::Kind::FunctionArgs, loc)
-                .expect("unreachable");
+            p.push_scope_for_parse_pass(scope::Kind::FunctionArgs, loc);
             // pop_scope runs before `?` propagates
             let mut fn_or_arrow_data = FnOrArrowDataParse {
                 needs_async_loc: loc,
@@ -507,6 +506,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         let loc = p.lexer.loc();
         p.lexer.next()?;
         let value = p.parse_expr(Level::Prefix)?;
+        p.note_assignment_to(&value);
         Ok(p.new_expr(
             E::Unary {
                 op: OpCode::UnPreDec,
@@ -521,6 +521,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         let loc = p.lexer.loc();
         p.lexer.next()?;
         let value = p.parse_expr(Level::Prefix)?;
+        p.note_assignment_to(&value);
         Ok(p.new_expr(
             E::Unary {
                 op: OpCode::UnPreInc,
@@ -544,17 +545,13 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         p.lexer.next()?;
         let mut name: Option<js_ast::LocRef> = None;
 
-        let _ = p
-            .push_scope_for_parse_pass(scope::Kind::ClassName, loc)
-            .expect("unreachable");
+        p.push_scope_for_parse_pass(scope::Kind::ClassName, loc);
 
         // Parse an optional class name
         if p.lexer.token == T::TIdentifier {
             let name_text = p.lexer.identifier;
             if !Self::IS_TYPESCRIPT_ENABLED || name_text != b"implements" {
-                if p.fn_or_arrow_data_parse.allow_await != AwaitOrYield::AllowIdent
-                    && name_text == b"await"
-                {
+                if p.is_await_reserved() && name_text == b"await" {
                     p.log().add_range_error(
                         Some(p.source),
                         p.lexer.range(),
@@ -607,17 +604,13 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         p.lexer.next()?;
         let mut name: Option<js_ast::LocRef> = None;
 
-        let _ = p
-            .push_scope_for_parse_pass(scope::Kind::ClassName, loc)
-            .expect("unreachable");
+        p.push_scope_for_parse_pass(scope::Kind::ClassName, loc);
 
         // Parse an optional class name
         if p.lexer.token == T::TIdentifier {
             let name_text = p.lexer.identifier;
             if !Self::IS_TYPESCRIPT_ENABLED || name_text != b"implements" {
-                if p.fn_or_arrow_data_parse.allow_await != AwaitOrYield::AllowIdent
-                    && name_text == b"await"
-                {
+                if p.is_await_reserved() && name_text == b"await" {
                     p.log().add_range_error(
                         Some(p.source),
                         p.lexer.range(),
@@ -772,12 +765,12 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         // Is this a binding pattern?
         if p.will_need_binding_pattern() {
             // noop
-        } else if errors.is_none() {
+        } else if let Some(errors) = errors {
+            // In this case, we can't distinguish between the two yet
+            self_errors.merge_into(errors);
+        } else {
             // Is this an expression?
             p.log_expr_errors(&mut self_errors);
-        } else {
-            // In this case, we can't distinguish between the two yet
-            self_errors.merge_into(errors.unwrap());
         }
         let items_list = ExprNodeList::from_arena_slice(&items);
         Ok(p.new_expr(
@@ -858,12 +851,12 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
         if p.will_need_binding_pattern() {
             // Is this a binding pattern?
-        } else if errors.is_none() {
+        } else if let Some(errors) = errors {
+            // In this case, we can't distinguish between the two yet
+            self_errors.merge_into(errors);
+        } else {
             // Is this an expression?
             p.log_expr_errors(&mut self_errors);
-        } else {
-            // In this case, we can't distinguish between the two yet
-            self_errors.merge_into(errors.unwrap());
         }
 
         // BumpVec → Vec via arena slice; see pfx_t_open_bracket.
@@ -988,6 +981,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
     }
 
     // Before splitting this up, this used 3 KB of stack space per call.
+    #[inline(never)]
     pub(crate) fn parse_prefix(
         &mut self,
         level: Level,
@@ -1000,7 +994,12 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             T::TOpenBrace => Self::pfx_t_open_brace(p, errors),
             T::TLessThan => Self::pfx_t_less_than(p, level, errors, flags),
             T::TImport => Self::pfx_t_import(p, level),
-            T::TOpenParen => Self::pfx_t_open_paren(p, level, flags),
+            T::TOpenParen => {
+                if let Some(errors) = errors {
+                    errors.invalid_parens = Some(p.lexer.loc());
+                }
+                Self::pfx_t_open_paren(p, level, flags)
+            }
             T::TPrivateIdentifier => Self::pfx_t_private_identifier(p, level),
             T::TIdentifier => Self::pfx_t_identifier(p, level, flags),
             T::TFalse => Self::pfx_t_false(p),
@@ -1032,4 +1031,24 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             }
         }
     }
+}
+
+pub(crate) fn can_start_operand(token: T) -> bool {
+    !matches!(
+        token,
+        T::TEndOfFile
+            | T::TSemicolon
+            | T::TCloseParen
+            | T::TCloseBracket
+            | T::TCloseBrace
+            | T::TComma
+            | T::TColon
+            | T::TEquals
+            | T::TDot
+            | T::TQuestion
+            | T::TQuestionDot
+            | T::TEqualsGreaterThan
+            | T::TInstanceof
+            | T::TIn
+    )
 }

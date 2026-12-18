@@ -5,6 +5,7 @@ use bun_ast::Loc;
 use bun_collections::MultiArrayList;
 use bun_core::{self, Utf8Bytes};
 use bun_core::{declare_scope, scoped_log};
+use bun_paths::portable::from_portable_rooted;
 use bun_semver::String as SemverString;
 
 use crate::vlq::decode as decode_vlq;
@@ -113,23 +114,12 @@ pub struct List {
 
 impl List {
     fn ensure_with_names(&mut self) -> Result<(), bun_alloc::AllocError> {
-        if matches!(self.r#impl, ListValue::WithNames(_)) {
+        let ListValue::WithoutNames(without_names) = &self.r#impl else {
             return Ok(());
-        }
-
-        // Move the without_names list out, build the with_names list, then
-        // assign back (satisfies the borrow checker). The old list drops at
-        // end of scope.
-        let ListValue::WithoutNames(without_names) = core::mem::replace(
-            &mut self.r#impl,
-            ListValue::WithNames(MultiArrayList::default()),
-        ) else {
-            unreachable!()
         };
 
         let mut with_names: MultiArrayList<Mapping> = MultiArrayList::default();
         with_names.ensure_total_capacity(without_names.len())?;
-        // `without_names` drops at end of scope (was `defer without_names.deinit(allocator)`).
 
         // MultiArrayList has no
         // public `set_len`; rebuild element-wise (capacity already reserved, so no
@@ -239,10 +229,7 @@ impl List {
     // own their storage and free on Drop.
 
     pub fn get_name(&self, index: i32) -> Option<&[u8]> {
-        if index < 0 {
-            return None;
-        }
-        let i = usize::try_from(index).expect("int cast");
+        let i = usize::try_from(index).ok()?;
 
         if i >= self.names.len() {
             return None;
@@ -297,18 +284,15 @@ impl Lookup {
 
         let name: &[u8] = &source_map.external_source_names[source_idx];
 
-        let display = if source_map.standalone_module_graph.is_none()
+        if source_map.standalone_module_graph.is_none()
             && bun_paths::is_absolute(base_filename)
+            && !bun_core::strings::contains(name, b"://")
         {
-            // `platform::Auto` is a cfg-selected
-            // type alias (Posix on unix, Windows on windows).
-            let dir = bun_paths::resolve_path::dirname::<bun_paths::platform::Auto>(base_filename);
-            bun_paths::resolve_path::join_abs::<bun_paths::platform::Auto>(dir, name)
-        } else {
-            name
-        };
+            let path = path_of_source(base_filename, name);
+            return Some(bun_core::String::clone_utf8(&path));
+        }
 
-        Some(bun_core::String::clone_utf8(display))
+        Some(bun_core::String::clone_utf8(name))
     }
 
     /// Only valid if `lookup.source_map.is_external()`
@@ -357,15 +341,8 @@ impl Lookup {
 
             let name: &[u8] = &source_map.external_source_names[index];
 
-            let mut buf = bun_paths::path_buffer_pool::get();
-            // `platform::Auto` is
-            // cfg-selected (Posix on unix, Windows on windows).
-            let dir = bun_paths::resolve_path::dirname::<bun_paths::platform::Auto>(base_filename);
-            // `name` comes from the source map and can be any length. A path too long for `buf` is too long to open.
-            let path = bun_paths::resolve_path::join_abs_string_buf_checked::<
-                bun_paths::platform::Loose,
-            >(dir, &mut buf[..], &[name])?;
-            match bun_sys::File::read_from(bun_sys::Fd::cwd(), path) {
+            let path = path_of_source(base_filename, name);
+            match bun_sys::File::read_from(bun_sys::Fd::cwd(), &path) {
                 Ok(r) => break 'bytes r,
                 Err(_) => return None,
             }
@@ -373,6 +350,15 @@ impl Lookup {
 
         Some(Utf8Bytes::Owned(bytes))
     }
+}
+
+/// `source` is an entry of the `sources` of the map for `generated_file`.
+fn path_of_source(generated_file: &[u8], source: &[u8]) -> bun_paths::Path {
+    let source: &[u8] = &crate::url::path_from_source(source);
+    let dir = bun_paths::dirname_or_root(generated_file);
+    let mut path = bun_paths::Path::resolve(&[dir, &from_portable_rooted(source)]);
+    path.copy_trailing_sep_from(source);
+    path
 }
 
 impl Mapping {
@@ -508,15 +494,15 @@ pub fn parse(
             .columns
             .zero_based()
             .wrapping_add(generated_column_delta.value);
-        if generated_column < 0 {
+        let Some(generated_column) = Ordinal::try_from_zero_based(generated_column) else {
             return Err(ParseFail {
                 err: crate::Error::InvalidGeneratedColumnValue,
                 loc: Loc {
                     start: i32::try_from(bytes.len() - remain.len()).unwrap_or(i32::MAX),
                 },
             });
-        }
-        generated.columns = Ordinal::from_zero_based(generated_column);
+        };
+        generated.columns = generated_column;
 
         remain = &remain[generated_column_delta.start..];
 
@@ -576,15 +562,15 @@ pub fn parse(
             .lines
             .zero_based()
             .wrapping_add(original_line_delta.value);
-        if original_line < 0 {
+        let Some(original_line) = Ordinal::try_from_zero_based(original_line) else {
             return Err(ParseFail {
                 err: crate::Error::InvalidOriginalLineValue,
                 loc: Loc {
                     start: i32::try_from(bytes.len() - remain.len()).unwrap_or(i32::MAX),
                 },
             });
-        }
-        original.lines = Ordinal::from_zero_based(original_line);
+        };
+        original.lines = original_line;
         remain = &remain[original_line_delta.start..];
 
         // Read the original column
@@ -602,15 +588,15 @@ pub fn parse(
             .columns
             .zero_based()
             .wrapping_add(original_column_delta.value);
-        if original_column < 0 {
+        let Some(original_column) = Ordinal::try_from_zero_based(original_column) else {
             return Err(ParseFail {
                 err: crate::Error::InvalidOriginalColumnValue,
                 loc: Loc {
                     start: i32::try_from(bytes.len() - remain.len()).unwrap_or(i32::MAX),
                 },
             });
-        }
-        original.columns = Ordinal::from_zero_based(original_column);
+        };
+        original.columns = original_column;
         remain = &remain[original_column_delta.start..];
 
         if remain.len() > 0 {

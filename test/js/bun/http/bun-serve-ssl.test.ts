@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync, symlinkSync } from "fs";
-import { bunEnv, bunExe, expiredTls, isWindows, tempDir, tls as tlsCert } from "harness";
+import { bunEnv, bunExe, bunRun, expiredTls, isWindows, tempDir, tls as tlsCert } from "harness";
 import { once } from "node:events";
 import net from "node:net";
 import tls from "node:tls";
@@ -349,6 +349,39 @@ describe("Bun.serve per-serverName client certificate policy", () => {
     },
   );
 
+  test.each(["TLSv1.2", "TLSv1.3"] as const)(
+    "closes a refused client without waiting for its close_notify (%s)",
+    async version => {
+      using server = Bun.serve({
+        port: 0,
+        idleTimeout: 0,
+        tls: { key: serverKey, cert: serverCert, ca: clientCa, requestCert: true, rejectUnauthorized: true },
+        fetch: () => new Response("served"),
+      });
+      // allowHalfOpen keeps this side open after the server's close_notify, so the client never answers it.
+      const refused = tls.connect({
+        host: "127.0.0.1",
+        port: server.port,
+        rejectUnauthorized: false,
+        allowHalfOpen: true,
+        minVersion: version,
+        maxVersion: version,
+        ...untrustedClient,
+      } as tls.ConnectionOptions);
+      const closed = Promise.withResolvers<void>();
+      refused.on("error", () => {});
+      refused.on("close", () => closed.resolve());
+      try {
+        await once(refused, "end");
+        // The kernel answers a write to a closed socket with a reset, which closes this side.
+        refused.write("x");
+        await closed.promise;
+      } finally {
+        refused.destroy();
+      }
+    },
+  );
+
   test("a session established on the open default name cannot be resumed to bypass a gated name", async () => {
     using server = Bun.serve({
       port: 0,
@@ -653,11 +686,26 @@ test.skipIf(isWindows).each(["relative", "absolute"])(
   },
 );
 
-test.skipIf(isWindows)("a keyFile with a trailing slash is not the file without it", () => {
+test.skipIf(isWindows)("a backslash is part of a name in keyFile, certFile and the cwd", async () => {
+  using dir = tempDir("bun-serve-ssl-backslash", {
+    "a\\b": {
+      "key.pem": tlsCert.key,
+      "c\\cert.pem": tlsCert.cert,
+      "serve.js": String.raw`
+        const tls = { keyFile: import.meta.dir + "/key.pem", certFile: "c\\cert.pem" };
+        using server = Bun.serve({ port: 0, tls, fetch: () => new Response("served") });
+        console.log(await (await fetch(server.url, { tls: { rejectUnauthorized: false } })).text());
+      `,
+    },
+  });
+  expect(await bunRun(join(String(dir), "a\\b", "serve.js"))).toSpawn("served");
+});
+
+test.skipIf(isWindows).each(["/", "\\"])("keyFile with a trailing %s is rejected", sep => {
   using dir = tempDir("bun-serve-ssl-slash", { "key.pem": tlsCert.key, "cert.pem": tlsCert.cert });
   const certFile = join(String(dir), "cert.pem");
   expect(() =>
-    Bun.serve({ port: 0, tls: { keyFile: join(String(dir), "key.pem") + "/", certFile }, fetch: () => new Response() }),
+    Bun.serve({ port: 0, tls: { keyFile: join(String(dir), "key.pem") + sep, certFile }, fetch: () => new Response() }),
   ).toThrow("Unable to access keyFile path");
 });
 
@@ -723,6 +771,92 @@ describe.concurrent("client certificate policy", () => {
         exitCode: 0,
       });
     });
+  });
+});
+
+// node:https passes the context it built in createServer() this way. No other server reads the key.
+test("Bun.serve() ignores tls.secureContext", async () => {
+  const pem = (name: string) => readFileSync(join(import.meta.dir, "../../node/test/fixtures/keys", name), "utf8");
+  const secureContext = tls.createSecureContext({ key: pem("agent1-key.pem"), cert: pem("agent1-cert.pem") }).context;
+  using server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    tls: { ...tlsCert, secureContext } as Bun.TLSOptions,
+    fetch: () => new Response("ok"),
+  });
+  const client = tls.connect({ port: server.port, host: "127.0.0.1", ca: tlsCert.cert });
+  await once(client, "secureConnect");
+  const { CN } = client.getPeerCertificate().subject;
+  client.destroy();
+  expect(CN).toBe("server-bun");
+});
+
+describe("tls.minVersion and tls.maxVersion take node:tls's version names", () => {
+  const serve = (bounds: Bun.TLSOptions) =>
+    Bun.serve({ port: 0, hostname: "127.0.0.1", tls: { ...tlsCert, ...bounds }, fetch: () => new Response("ok") });
+
+  test.each(["TLSv1.2", "TLSv1.3"] as const)("Bun.serve negotiates %s when it's both bounds", async version => {
+    using server = serve({ minVersion: version, maxVersion: version });
+    const client = tls.connect({ port: server.port, host: "127.0.0.1", ca: tlsCert.cert, servername: "localhost" });
+    await once(client, "secureConnect");
+    const negotiated = client.getProtocol();
+    client.destroy();
+    expect(negotiated).toBe(version);
+  });
+
+  test("fetch applies them", async () => {
+    using server = serve({ minVersion: "TLSv1.3" });
+    const request = (bounds: Bun.TLSOptions) =>
+      fetch(`https://localhost:${server.port}/`, { tls: { ca: tlsCert.cert, ...bounds } }).then(
+        response => response.text(),
+        () => "refused",
+      );
+    expect([await request({ minVersion: "TLSv1.3" }), await request({ maxVersion: "TLSv1.2" })]).toEqual([
+      "ok",
+      "refused",
+    ]);
+  });
+
+  test("a number that is no protocol code leaves the default bounds", async () => {
+    const versions = ["TLSv1", "TLSv1.1", "TLSv1.2", "TLSv1.3"] as const;
+    // The versions that a client pinned to one version at a time gets.
+    const accepted = async (bounds: object) => {
+      using server = serve(bounds);
+      const got: string[] = [];
+      for (const version of versions) {
+        const { promise, resolve } = Promise.withResolvers<boolean>();
+        const client = tls
+          .connect({
+            port: server.port,
+            host: "127.0.0.1",
+            ca: tlsCert.cert,
+            servername: "localhost",
+            minVersion: version,
+            maxVersion: version,
+            ciphers: "ALL",
+          })
+          .on("secureConnect", () => resolve(true))
+          .on("error", () => resolve(false));
+        if (await promise) got.push(version);
+        client.destroy();
+      }
+      return got;
+    };
+    // The clients do speak TLS 1.0 and 1.1.
+    expect(await accepted({ minVersion: "TLSv1" })).toEqual([...versions]);
+    for (const code of [5, 0x0305]) {
+      expect(await accepted({ minVersion: code })).toEqual(["TLSv1.2", "TLSv1.3"]);
+      expect(await accepted({ maxVersion: code })).toEqual(["TLSv1.2", "TLSv1.3"]);
+    }
+  });
+
+  test("another string throws ERR_TLS_INVALID_PROTOCOL_VERSION", () => {
+    expect(() => serve({ minVersion: "TLSv9" as any })).toThrow(
+      expect.objectContaining({
+        code: "ERR_TLS_INVALID_PROTOCOL_VERSION",
+        message: '"TLSv9" is not a valid minimum TLS protocol version',
+      }),
+    );
   });
 });
 

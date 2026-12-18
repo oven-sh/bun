@@ -1,7 +1,6 @@
 //! YAML parser.
 //!
-//! `Encoding` is modeled as a trait with an associated `Unit` type (`u8` or
-//! `u16`), and `Parser<Enc>` is generic over `Enc: Encoding`.
+//! `Parser<Enc>` is generic over `Enc: Encoding`, which only `Utf8` implements.
 //!
 //! Several scanners are state-machine loops written as
 //! `let mut __c = x; loop { match __c { ... } }` with `__c = y; continue;`.
@@ -9,11 +8,13 @@
 
 use core::cmp::Ordering;
 use core::fmt;
+use core::ops::DerefMut;
 
 use bun_alloc::AllocError;
 use bun_ast::{self, E, Expr, G};
 use bun_ast::{self as ast, Loc};
 use bun_collections::{StringHashMap, VecExt};
+use bun_core::scoped::SetForScope;
 use bun_core::{self, StackCheck};
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -38,7 +39,7 @@ pub enum CyclicAliases {
 impl YAML {
     pub fn parse(
         source: &bun_ast::Source,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         bump: &bun_alloc::Arena,
         cyclic_aliases: CyclicAliases,
     ) -> Result<Expr, YamlParseError> {
@@ -190,31 +191,6 @@ pub enum Context {
     FlowKey,
 }
 
-pub(crate) struct ContextStack {
-    list: Vec<Context>,
-}
-
-impl ContextStack {
-    pub(crate) fn init() -> Self {
-        Self { list: Vec::new() }
-    }
-
-    pub(crate) fn set(&mut self, context: Context) -> Result<(), AllocError> {
-        self.list.push(context);
-        Ok(())
-    }
-
-    pub(crate) fn unset(&mut self, context: Context) {
-        let prev_context = self.list.pop();
-        debug_assert!(prev_context.is_some() && prev_context.unwrap() == context);
-    }
-
-    pub(crate) fn get(&self) -> Context {
-        // top level context is always BLOCK-OUT
-        self.list.last().copied().unwrap_or(Context::BlockOut)
-    }
-}
-
 // ───────────────────────────────────────────────────────────────────────────
 // Chomp
 // ───────────────────────────────────────────────────────────────────────────
@@ -305,7 +281,7 @@ impl IndentIndicator {
         self as u8
     }
 
-    pub(crate) const fn from_raw(n: u8) -> Self {
+    pub(crate) const fn from_raw(n: u32) -> Self {
         match n {
             0 => IndentIndicator::Auto,
             1 => IndentIndicator::N1,
@@ -321,30 +297,6 @@ impl IndentIndicator {
             // after a `b'1'..=b'9'` guard, so this arm is unreachable.
             _ => panic!("invalid IndentIndicator"),
         }
-    }
-}
-
-pub(crate) struct IndentStack {
-    list: Vec<Indent>,
-}
-
-impl IndentStack {
-    pub(crate) fn init() -> Self {
-        Self { list: Vec::new() }
-    }
-
-    pub(crate) fn push(&mut self, indent: Indent) -> Result<(), AllocError> {
-        self.list.push(indent);
-        Ok(())
-    }
-
-    pub(crate) fn pop(&mut self) {
-        debug_assert!(!self.list.is_empty());
-        self.list.pop();
-    }
-
-    pub(crate) fn get(&self) -> Option<Indent> {
-        self.list.last().copied()
     }
 }
 
@@ -368,9 +320,7 @@ impl Pos {
     }
 
     pub(crate) fn loc(self) -> bun_ast::Loc {
-        bun_ast::Loc {
-            start: i32::try_from(self.0).expect("int cast"),
-        }
+        bun_ast::usize2loc(self.0)
     }
 
     pub(crate) fn add(self, n: usize) -> Pos {
@@ -408,13 +358,6 @@ impl Line {
 // Encoding trait
 // ───────────────────────────────────────────────────────────────────────────
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum EncodingKind {
-    Latin1,
-    Utf8,
-    Utf16,
-}
-
 /// Stack buffer for an ASCII literal widened to `Enc::Unit`. Rust cannot do
 /// const transcoding behind a trait method, so the literal is widened at the
 /// call site into this inline buffer instead.
@@ -448,11 +391,9 @@ impl<U: Copy + Default> AsRef<[U]> for EncLit<U> {
     }
 }
 
-/// Code-unit encoding of the parser input; `Unit` is `u8` or `u16`.
+/// Code-unit encoding of the parser input.
 pub trait Encoding: Copy + 'static {
     type Unit: Copy + Eq + Ord + Default + fmt::Debug + Into<u32> + 'static;
-
-    const KIND: EncodingKind;
 
     /// Zero unit (used as EOF sentinel).
     const NUL: Self::Unit;
@@ -473,27 +414,8 @@ pub trait Encoding: Copy + 'static {
     /// Number of leading units to skip if `input` starts with [3] c-byte-order-mark.
     fn bom_len(input: &[Self::Unit]) -> usize;
 
-    /// Reinterpret a `&[Unit]` slice as `&[u8]` for `StringHashMap` keying
-    /// (`anchors` / `tag_handles`). `StringHashMap` is keyed by `&[u8]`, so we
-    /// route through this
-    /// method — identity for `u8` encodings, byte-reinterpret (`len * 2`) for
-    /// `Utf16`. Byte-reinterpret preserves key uniqueness; do **not** use this
-    /// for text (see `NodeScalar::to_expr` for the encoding-aware string path).
+    /// The units as bytes.
     fn key_bytes(s: &[Self::Unit]) -> &[u8];
-
-    /// Construct a Unit from a `u16` code unit. Only meaningful for `Utf16`
-    /// (identity); the `u8` encodings mark this `unreachable!()` because every
-    /// call site is gated on `Enc::KIND == EncodingKind::Utf16`.
-    fn unit_from_u16(u: u16) -> Self::Unit;
-
-    /// Reinterpret `&[Unit]` as `&[u16]`. Identity for `Utf16`; the `u8`
-    /// encodings keep this default `unreachable!()` because every call site is
-    /// gated on `Enc::KIND == EncodingKind::Utf16` (same pattern as
-    /// `unit_from_u16`). Feeds [`bun_core::strings::narrow_ascii_u16`].
-    #[inline]
-    fn as_u16_slice(_s: &[Self::Unit]) -> &[u16] {
-        unreachable!("as_u16_slice on u8 encoding")
-    }
 }
 
 #[inline]
@@ -508,41 +430,10 @@ fn byte_literal(s: &'static [u8]) -> EncLit<u8> {
 }
 
 #[derive(Clone, Copy)]
-pub struct Latin1;
-#[derive(Clone, Copy)]
 pub struct Utf8;
-#[derive(Clone, Copy)]
-pub struct Utf16;
-
-impl Encoding for Latin1 {
-    type Unit = u8;
-    const KIND: EncodingKind = EncodingKind::Latin1;
-    const NUL: u8 = 0;
-    fn ch(c: u8) -> u8 {
-        c
-    }
-    #[inline]
-    fn literal(s: &'static [u8]) -> EncLit<u8> {
-        byte_literal(s)
-    }
-    #[inline]
-    fn key_bytes(s: &[u8]) -> &[u8] {
-        s
-    }
-    #[inline]
-    fn unit_from_u16(_u: u16) -> u8 {
-        // Only reachable from `EncodingKind::Utf16`-gated arms.
-        unreachable!("unit_from_u16 on Latin1")
-    }
-    #[inline]
-    fn bom_len(_input: &[u8]) -> usize {
-        0
-    }
-}
 
 impl Encoding for Utf8 {
     type Unit = u8;
-    const KIND: EncodingKind = EncodingKind::Utf8;
     const NUL: u8 = 0;
     fn ch(c: u8) -> u8 {
         c
@@ -556,61 +447,12 @@ impl Encoding for Utf8 {
         s
     }
     #[inline]
-    fn unit_from_u16(_u: u16) -> u8 {
-        // Only reachable from `EncodingKind::Utf16`-gated arms.
-        unreachable!("unit_from_u16 on Utf8")
-    }
-    #[inline]
     fn bom_len(input: &[u8]) -> usize {
-        if input.len() >= 3 && input[0] == 0xEF && input[1] == 0xBB && input[2] == 0xBF {
+        if matches!(input, [0xEF, 0xBB, 0xBF, ..]) {
             3
         } else {
             0
         }
-    }
-}
-
-impl Encoding for Utf16 {
-    type Unit = u16;
-    const KIND: EncodingKind = EncodingKind::Utf16;
-    const NUL: u16 = 0;
-    fn ch(c: u8) -> u16 {
-        c as u16
-    }
-    #[inline]
-    fn literal(s: &'static [u8]) -> EncLit<u16> {
-        // All call sites pass ASCII, so widen byte-by-byte into the inline buffer.
-        debug_assert!(s.len() <= 8, "Enc::literal: bump EncLit cap");
-        let mut buf = [0u16; 8];
-        let mut i = 0;
-        while i < s.len() {
-            debug_assert!(s[i] < 0x80, "Enc::literal expects ASCII");
-            buf[i] = s[i] as u16;
-            i += 1;
-        }
-        EncLit {
-            buf,
-            len: s.len() as u8,
-        }
-    }
-    #[inline]
-    fn key_bytes(s: &[u16]) -> &[u8] {
-        // Reinterpret `&[u16]` as `&[u8]` of `len * 2` for byte-keyed hashing.
-        // Uniqueness is preserved (equal u16 slices ⇔ equal byte slices). Same
-        // pattern as `bun_ast::E::EString::hash()` for the utf16 arm.
-        bun_core::slice_as_bytes(s)
-    }
-    #[inline]
-    fn unit_from_u16(u: u16) -> u16 {
-        u
-    }
-    #[inline]
-    fn bom_len(input: &[u16]) -> usize {
-        if input.first() == Some(&0xFEFF) { 1 } else { 0 }
-    }
-    #[inline]
-    fn as_u16_slice(s: &[u16]) -> &[u16] {
-        s
     }
 }
 
@@ -619,7 +461,7 @@ impl Encoding for Utf16 {
 // ───────────────────────────────────────────────────────────────────────────
 
 pub(crate) mod chars {
-    use super::{Encoding, EncodingKind};
+    use super::Encoding;
 
     pub(crate) fn is_ns_dec_digit<Enc: Encoding>(c: Enc::Unit) -> bool {
         matches!(Enc::wide(c), 0x30..=0x39)
@@ -638,34 +480,14 @@ pub(crate) mod chars {
     }
 
     pub(crate) fn is_ns_char<Enc: Encoding>(c: Enc::Unit) -> bool {
-        let cw = Enc::wide(c);
-        match Enc::KIND {
-            EncodingKind::Utf8 => match cw {
-                0x20 /* ' ' */ | 0x09 /* '\t' */ => false,
-                0x0A | 0x0D => false,
-                // TODO: exclude BOM
-                0x21..=0x7E => true,
-                0x80..=0xFF => true,
-                // TODO: include 0x85, [0xa0 - 0xd7ff], [0xe000 - 0xfffd], [0x010000 - 0x10ffff]
-                _ => false,
-            },
-            EncodingKind::Utf16 => match cw {
-                0x20 | 0x09 => false,
-                0x0A | 0x0D => false,
-                // TODO: exclude BOM
-                0x21..=0x7E => true,
-                0x85 => true,
-                0xA0..=0xD7FF => true,
-                0xE000..=0xFFFD => true,
-                // TODO: include [0x010000 - 0x10ffff]
-                _ => false,
-            },
-            EncodingKind::Latin1 => match cw {
-                0x20 | 0x09 => false,
-                0x0A | 0x0D => false,
-                // TODO: !!!!
-                _ => true,
-            },
+        match Enc::wide(c) {
+            0x20 /* ' ' */ | 0x09 /* '\t' */ => false,
+            0x0A | 0x0D => false,
+            // TODO: exclude BOM
+            0x21..=0x7E => true,
+            0x80..=0xFF => true,
+            // TODO: include 0x85, [0xa0 - 0xd7ff], [0xe000 - 0xfffd], [0x010000 - 0x10ffff]
+            _ => false,
         }
     }
 
@@ -852,8 +674,8 @@ pub(crate) struct StringBuilder<'i, Enc: Encoding> {
 }
 
 impl<'i, Enc: Encoding> StringBuilder<'i, Enc> {
-    pub(crate) fn append_source(&mut self, unit: Enc::Unit, pos: Pos) -> Result<(), AllocError> {
-        self.drain_whitespace()?;
+    pub(crate) fn append_source(&mut self, unit: Enc::Unit, pos: Pos) {
+        self.drain_whitespace();
 
         assert!(self.input[pos.cast()] == unit);
         match &mut self.str {
@@ -869,10 +691,26 @@ impl<'i, Enc: Encoding> StringBuilder<'i, Enc> {
                 list.push(unit);
             }
         }
-        Ok(())
     }
 
-    fn drain_whitespace(&mut self) -> Result<(), AllocError> {
+    /// Appends the source from the unit `append_source` just took, exclusive, up to `end`.
+    fn extend_source(&mut self, off: Pos, end: Pos) {
+        debug_assert!(self.whitespace_buf.is_empty());
+        match &mut self.str {
+            YamlString::Range(range) => {
+                debug_assert!(range.end == off);
+                range.end = end;
+            }
+            YamlString::List(list) => {
+                list.extend_from_slice(&self.input[off.cast()..end.cast()]);
+            }
+        }
+    }
+
+    fn drain_whitespace(&mut self) {
+        if self.whitespace_buf.is_empty() {
+            return;
+        }
         let buf = core::mem::take(&mut self.whitespace_buf);
         let input = self.input;
         for ws in &buf {
@@ -905,7 +743,6 @@ impl<'i, Enc: Encoding> StringBuilder<'i, Enc> {
         let mut buf = buf;
         buf.clear();
         self.whitespace_buf = buf;
-        Ok(())
     }
 
     /// Discards pending (not yet drained) whitespace.
@@ -913,29 +750,18 @@ impl<'i, Enc: Encoding> StringBuilder<'i, Enc> {
         self.whitespace_buf.clear();
     }
 
-    pub(crate) fn append_source_whitespace(
-        &mut self,
-        unit: Enc::Unit,
-        pos: Pos,
-    ) -> Result<(), AllocError> {
+    pub(crate) fn append_source_whitespace(&mut self, unit: Enc::Unit, pos: Pos) {
         self.whitespace_buf.push(Whitespace::Source { unit, pos });
-        Ok(())
     }
 
-    pub(crate) fn append_whitespace(&mut self, unit: Enc::Unit) -> Result<(), AllocError> {
+    pub(crate) fn append_whitespace(&mut self, unit: Enc::Unit) {
         self.whitespace_buf.push(Whitespace::New(unit));
-        Ok(())
     }
 
-    pub(crate) fn append_whitespace_n_times(
-        &mut self,
-        unit: Enc::Unit,
-        n: usize,
-    ) -> Result<(), AllocError> {
+    pub(crate) fn append_whitespace_n_times(&mut self, unit: Enc::Unit, n: usize) {
         for _ in 0..n {
             self.whitespace_buf.push(Whitespace::New(unit));
         }
-        Ok(())
     }
 
     pub(crate) fn append_expected_source_slice(
@@ -943,8 +769,8 @@ impl<'i, Enc: Encoding> StringBuilder<'i, Enc> {
         off: Pos,
         end: Pos,
         expected: &[Enc::Unit],
-    ) -> Result<(), AllocError> {
-        self.drain_whitespace()?;
+    ) {
+        self.drain_whitespace();
 
         let input = self.input;
         assert!(&input[off.cast()..end.cast()] == expected);
@@ -962,7 +788,6 @@ impl<'i, Enc: Encoding> StringBuilder<'i, Enc> {
                 list.extend_from_slice(&input[off.cast()..end.cast()]);
             }
         }
-        Ok(())
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -1051,21 +876,12 @@ impl<'i, Enc: Encoding> ScalarResolverCtx<'i, Enc> {
         }
     }
 
-    pub(crate) fn append_source(
-        &mut self,
-        parser: &Parser<'i, Enc>,
-        unit: Enc::Unit,
-        pos: Pos,
-    ) -> Result<(), AllocError> {
+    pub(crate) fn append_source(&mut self, parser: &Parser<'i, Enc>, unit: Enc::Unit, pos: Pos) {
         self.check_append(parser);
         self.str_builder.append_source(unit, pos)
     }
 
-    pub(crate) fn append_source_whitespace(
-        &mut self,
-        unit: Enc::Unit,
-        pos: Pos,
-    ) -> Result<(), AllocError> {
+    pub(crate) fn append_source_whitespace(&mut self, unit: Enc::Unit, pos: Pos) {
         self.str_builder.append_source_whitespace(unit, pos)
     }
 
@@ -1075,34 +891,29 @@ impl<'i, Enc: Encoding> ScalarResolverCtx<'i, Enc> {
         parser: &Parser<'i, Enc>,
         off: Pos,
         end: Pos,
-    ) -> Result<(), AllocError> {
+    ) {
         for _pos in off.cast()..end.cast() {
             let pos = Pos::from(_pos);
             let unit = parser.input[pos.cast()];
             match Enc::wide(unit) {
                 0x20 | 0x09 | 0x0D | 0x0A => {
-                    self.str_builder.append_source_whitespace(unit, pos)?;
+                    self.str_builder.append_source_whitespace(unit, pos);
                 }
                 _ => {
                     self.check_append(parser);
-                    self.str_builder.append_source(unit, pos)?;
+                    self.str_builder.append_source(unit, pos);
                 }
             }
         }
-        Ok(())
     }
 
-    pub(crate) fn append_whitespace(&mut self, unit: Enc::Unit) -> Result<(), AllocError> {
+    pub(crate) fn append_whitespace(&mut self, unit: Enc::Unit) {
         self.str_builder.append_whitespace(unit)
     }
 
-    pub(crate) fn append_whitespace_n_times(
-        &mut self,
-        unit: Enc::Unit,
-        n: usize,
-    ) -> Result<(), AllocError> {
+    pub(crate) fn append_whitespace_n_times(&mut self, unit: Enc::Unit, n: usize) {
         if n == 0 {
-            return Ok(());
+            return;
         }
         self.str_builder.append_whitespace_n_times(unit, n)
     }
@@ -1112,10 +923,10 @@ impl<'i, Enc: Encoding> ScalarResolverCtx<'i, Enc> {
         scalar: NodeScalar<Enc>,
         off: Pos,
         text: impl AsRef<[Enc::Unit]>,
-    ) -> Result<(), AllocError> {
+    ) {
         let text = text.as_ref();
         self.str_builder
-            .append_expected_source_slice(off, off.add(text.len()), text)?;
+            .append_expected_source_slice(off, off.add(text.len()), text);
 
         self.resolved = true;
 
@@ -1158,14 +969,13 @@ impl<'i, Enc: Encoding> ScalarResolverCtx<'i, Enc> {
                 // also always becomes a string
             }
         }
-        Ok(())
     }
 
     pub(crate) fn try_resolve_number(
         &mut self,
         parser: &mut Parser<'i, Enc>,
         first_char: FirstChar,
-    ) -> Result<(), AllocError> {
+    ) {
         let nan = f64::NAN;
         let inf = f64::INFINITY;
 
@@ -1175,55 +985,55 @@ impl<'i, Enc: Encoding> ScalarResolverCtx<'i, Enc> {
                     let n_start = parser.pos;
                     parser.inc(1);
                     if parser.remain_starts_with(Enc::literal(b"an")) {
-                        self.resolve(NodeScalar::Number(nan), n_start, Enc::literal(b"nan"))?;
+                        self.resolve(NodeScalar::Number(nan), n_start, Enc::literal(b"nan"));
                         parser.inc(2);
-                        return Ok(());
+                        return;
                     }
-                    self.append_source(parser, Enc::ch(b'n'), n_start)?;
-                    return Ok(());
+                    self.append_source(parser, Enc::ch(b'n'), n_start);
+                    return;
                 }
                 0x4E /* 'N' */ => {
                     let n_start = parser.pos;
                     parser.inc(1);
                     if parser.remain_starts_with(Enc::literal(b"aN")) {
-                        self.resolve(NodeScalar::Number(nan), n_start, Enc::literal(b"NaN"))?;
+                        self.resolve(NodeScalar::Number(nan), n_start, Enc::literal(b"NaN"));
                         parser.inc(2);
-                        return Ok(());
+                        return;
                     }
                     if parser.remain_starts_with(Enc::literal(b"AN")) {
-                        self.resolve(NodeScalar::Number(nan), n_start, Enc::literal(b"NAN"))?;
+                        self.resolve(NodeScalar::Number(nan), n_start, Enc::literal(b"NAN"));
                         parser.inc(2);
-                        return Ok(());
+                        return;
                     }
-                    self.append_source(parser, Enc::ch(b'N'), n_start)?;
-                    return Ok(());
+                    self.append_source(parser, Enc::ch(b'N'), n_start);
+                    return;
                 }
                 0x69 /* 'i' */ => {
                     let i_start = parser.pos;
                     parser.inc(1);
                     if parser.remain_starts_with(Enc::literal(b"nf")) {
-                        self.resolve(NodeScalar::Number(inf), i_start, Enc::literal(b"inf"))?;
+                        self.resolve(NodeScalar::Number(inf), i_start, Enc::literal(b"inf"));
                         parser.inc(2);
-                        return Ok(());
+                        return;
                     }
-                    self.append_source(parser, Enc::ch(b'i'), i_start)?;
-                    return Ok(());
+                    self.append_source(parser, Enc::ch(b'i'), i_start);
+                    return;
                 }
                 0x49 /* 'I' */ => {
                     let i_start = parser.pos;
                     parser.inc(1);
                     if parser.remain_starts_with(Enc::literal(b"nf")) {
-                        self.resolve(NodeScalar::Number(inf), i_start, Enc::literal(b"Inf"))?;
+                        self.resolve(NodeScalar::Number(inf), i_start, Enc::literal(b"Inf"));
                         parser.inc(2);
-                        return Ok(());
+                        return;
                     }
                     if parser.remain_starts_with(Enc::literal(b"NF")) {
-                        self.resolve(NodeScalar::Number(inf), i_start, Enc::literal(b"INF"))?;
+                        self.resolve(NodeScalar::Number(inf), i_start, Enc::literal(b"INF"));
                         parser.inc(2);
-                        return Ok(());
+                        return;
                     }
-                    self.append_source(parser, Enc::ch(b'I'), i_start)?;
-                    return Ok(());
+                    self.append_source(parser, Enc::ch(b'I'), i_start);
+                    return;
                 }
                 _ => {}
             },
@@ -1231,7 +1041,7 @@ impl<'i, Enc: Encoding> ScalarResolverCtx<'i, Enc> {
                 if Enc::wide(parser.next()) == 0x2E
                     && (Enc::wide(parser.peek(1)) == 0x69 || Enc::wide(parser.peek(1)) == 0x49)
                 {
-                    self.append_source(parser, Enc::ch(b'.'), parser.pos)?;
+                    self.append_source(parser, Enc::ch(b'.'), parser.pos);
                     parser.inc(1);
                     match Enc::wide(parser.next()) {
                         0x69 /* 'i' */ => {
@@ -1242,12 +1052,12 @@ impl<'i, Enc: Encoding> ScalarResolverCtx<'i, Enc> {
                                     NodeScalar::Number(if first_char == FirstChar::Negative { -inf } else { inf }),
                                     i_start,
                                     Enc::literal(b"inf"),
-                                )?;
+                                );
                                 parser.inc(2);
-                                return Ok(());
+                                return;
                             }
-                            self.append_source(parser, Enc::ch(b'i'), i_start)?;
-                            return Ok(());
+                            self.append_source(parser, Enc::ch(b'i'), i_start);
+                            return;
                         }
                         0x49 /* 'I' */ => {
                             let i_start = parser.pos;
@@ -1257,24 +1067,24 @@ impl<'i, Enc: Encoding> ScalarResolverCtx<'i, Enc> {
                                     NodeScalar::Number(if first_char == FirstChar::Negative { -inf } else { inf }),
                                     i_start,
                                     Enc::literal(b"Inf"),
-                                )?;
+                                );
                                 parser.inc(2);
-                                return Ok(());
+                                return;
                             }
                             if parser.remain_starts_with(Enc::literal(b"NF")) {
                                 self.resolve(
                                     NodeScalar::Number(if first_char == FirstChar::Negative { -inf } else { inf }),
                                     i_start,
                                     Enc::literal(b"INF"),
-                                )?;
+                                );
                                 parser.inc(2);
-                                return Ok(());
+                                return;
                             }
-                            self.append_source(parser, Enc::ch(b'I'), i_start)?;
-                            return Ok(());
+                            self.append_source(parser, Enc::ch(b'I'), i_start);
+                            return;
                         }
                         _ => {
-                            return Ok(());
+                            return;
                         }
                     }
                 }
@@ -1322,7 +1132,7 @@ impl<'i, Enc: Encoding> ScalarResolverCtx<'i, Enc> {
                 }
 
                 0x2C | 0x5D | 0x7D /* , ] } */ => {
-                    match parser.context.get() {
+                    match parser.context {
                         // it's valid for ',' ']' '}' to end the scalar
                         // in flow context
                         Context::FlowIn | Context::FlowKey => break 'end (parser.pos, true),
@@ -1445,10 +1255,10 @@ impl<'i, Enc: Encoding> ScalarResolverCtx<'i, Enc> {
         };
         let _ = plus;
 
-        self.append_unknown_source_slice(parser, start, end)?;
+        self.append_unknown_source_slice(parser, start, end);
 
         if !valid {
-            return Ok(());
+            return;
         }
 
         let lexed = parser.slice(start, end);
@@ -1456,7 +1266,7 @@ impl<'i, Enc: Encoding> ScalarResolverCtx<'i, Enc> {
             if x || o || hex {
                 let unsigned = match parse_unsigned_radix0::<Enc>(lexed) {
                     Ok(v) => v,
-                    Err(_) => return Ok(()),
+                    Err(_) => return,
                 };
                 break 'scalar NodeScalar::Number(unsigned as f64);
             }
@@ -1465,11 +1275,11 @@ impl<'i, Enc: Encoding> ScalarResolverCtx<'i, Enc> {
             // `wtf::parse_double` prefix-parses, so `1+1` would resolve as 1.
             // Validate the consumed slice matches the schema before parsing.
             if !is_core_schema_number::<Enc>(lexed, first_char) {
-                return Ok(());
+                return;
             }
             let float = match parse_double_generic::<Enc>(lexed) {
                 Ok(v) => v,
-                Err(_) => return Ok(()),
+                Err(_) => return,
             };
 
             break 'scalar NodeScalar::Number(float);
@@ -1489,7 +1299,6 @@ impl<'i, Enc: Encoding> ScalarResolverCtx<'i, Enc> {
             }
             _ => {}
         }
-        Ok(())
     }
 }
 
@@ -1546,41 +1355,13 @@ fn is_core_schema_number<Enc: Encoding>(s: &[Enc::Unit], first_char: FirstChar) 
     i == len
 }
 
-/// Port of `bun.jsc.wtf.parseDouble(slice)` over an encoding-generic slice.
-/// `bun_core::wtf::parse_double` takes `&[u8]`; for `Utf8`/`Latin1` we narrow
-/// via `Enc::key_bytes` (identity). For `Utf16` the lexer guarantees the
-/// slice is ASCII-only, so it is narrowed via
-/// [`bun_core::strings::narrow_ascii_u16`].
 fn parse_double_generic<Enc: Encoding>(s: &[Enc::Unit]) -> Result<f64, ()> {
-    match Enc::KIND {
-        EncodingKind::Utf8 | EncodingKind::Latin1 => {
-            bun_core::wtf::parse_double(Enc::key_bytes(s)).map_err(|_| ())
-        }
-        EncodingKind::Utf16 => {
-            let mut buf = vec![0u8; s.len()];
-            bun_core::strings::narrow_ascii_u16(Enc::as_u16_slice(s), &mut buf)
-                .expect("lexer guarantees ASCII");
-            bun_core::wtf::parse_double(&buf).map_err(|_| ())
-        }
-    }
+    bun_core::wtf::parse_double(Enc::key_bytes(s)).map_err(|_| ())
 }
 
-/// Parses a `u64` from an encoding-generic slice with radix
-/// auto-detection: `0x`/`0X` (hex), `0o`/`0O` (oct), `0b`/`0B`
-/// (bin), else decimal; `_` is a digit separator. Utf8/Latin1 narrow via
-/// `Enc::key_bytes`; Utf16 narrows via [`bun_core::strings::narrow_ascii_u16`].
+/// Radix auto-detection: `0x`/`0X` (hex), `0o`/`0O` (oct), `0b`/`0B` (bin), else decimal; `_` is a digit separator.
 fn parse_unsigned_radix0<Enc: Encoding>(s: &[Enc::Unit]) -> Result<u64, ()> {
-    match Enc::KIND {
-        EncodingKind::Utf8 | EncodingKind::Latin1 => {
-            bun_core::fmt::parse_unsigned::<u64>(Enc::key_bytes(s), 0).map_err(|_| ())
-        }
-        EncodingKind::Utf16 => {
-            let mut buf = vec![0u8; s.len()];
-            bun_core::strings::narrow_ascii_u16(Enc::as_u16_slice(s), &mut buf)
-                .expect("lexer guarantees ASCII");
-            bun_core::fmt::parse_unsigned::<u64>(&buf, 0).map_err(|_| ())
-        }
-    }
+    bun_core::fmt::parse_unsigned::<u64>(Enc::key_bytes(s), 0).map_err(|_| ())
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -1641,8 +1422,6 @@ impl<Enc: Encoding> NodeScalar<Enc> {
             NodeScalar::Boolean(value) => Expr::init(E::Boolean { value: *value }, pos.loc()),
             NodeScalar::Number(value) => Expr::init(E::Number::new(*value), pos.loc()),
             NodeScalar::String(value) => {
-                // For `Utf16` we route through `E::String::init_utf16`.
-                //
                 // LIFETIME: `YamlString::List` is a global-alloc `Vec` that is
                 // dropped with the local `scalar` immediately after this
                 // returns — the resulting `EString.data` would dangle. Dupe
@@ -1653,11 +1432,7 @@ impl<Enc: Encoding> NodeScalar<Enc> {
                     YamlString::Range(range) => range.slice(input),
                     YamlString::List(list) => bump.alloc_slice_copy(list.as_slice()),
                 };
-                let estring = match Enc::KIND {
-                    EncodingKind::Utf16 => E::String::init_utf16(Enc::as_u16_slice(s)),
-                    _ => E::String::init(Enc::key_bytes(s)),
-                };
-                Expr::init(estring, pos.loc())
+                Expr::init(E::String::init(Enc::key_bytes(s)), pos.loc())
             }
         }
     }
@@ -1693,13 +1468,13 @@ fn yaml_merge_key_expr_eql(l: &Expr, r: &Expr) -> bool {
         (ast::ExprData::ENumber(ln), ast::ExprData::ENumber(rn)) => ln.value() == rn.value(),
         (ast::ExprData::EString(ls), ast::ExprData::EString(rs)) => {
             // UTF-8/UTF-16-aware string equality.
-            if ls.is_utf16 != rs.is_utf16 {
-                if ls.is_utf16 {
+            if ls.is_utf16() != rs.is_utf16() {
+                if ls.is_utf16() {
                     rs.eql_bytes(ls.data.slice())
                 } else {
                     ls.eql_bytes(rs.data.slice())
                 }
-            } else if ls.is_utf16 {
+            } else if ls.is_utf16() {
                 ls.slice16() == rs.slice16()
             } else {
                 ls.data == rs.data
@@ -1811,6 +1586,14 @@ pub enum ScalarStyle {
     Block,
     /// [120] single-quoted or [109] double-quoted.
     Quoted,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlockStyle {
+    /// [170] `|`
+    Literal,
+    /// [174] `>`
+    Folded,
 }
 
 #[derive(Clone, Copy)]
@@ -2006,7 +1789,7 @@ impl ParseResultError {
     pub(crate) fn add_to_log(
         &self,
         source: &bun_ast::Source,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
     ) -> Result<(), YamlParseError> {
         match self {
             ParseResultError::Oom => return Err(YamlParseError::OutOfMemory),
@@ -2176,8 +1959,9 @@ pub struct Parser<'i, Enc: Encoding> {
     /// `NodeScalar::to_expr`).
     pub(crate) bump: &'i bun_alloc::Arena,
 
-    pub(crate) context: ContextStack,
-    pub(crate) block_indents: IndentStack,
+    pub(crate) context: Context,
+    /// Of the innermost block collection.
+    pub(crate) block_indent: Option<Indent>,
 
     pub(crate) explicit_document_start_line: Option<Line>,
 
@@ -2235,8 +2019,8 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                 indent: Indent::NONE,
                 line: Line::from(1),
             }),
-            context: ContextStack::init(),
-            block_indents: IndentStack::init(),
+            context: Context::BlockOut,
+            block_indent: None,
             explicit_document_start_line: None,
             anchors: StringHashMap::default(),
             open_collections: Vec::new(),
@@ -2383,7 +2167,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
             self.try_skip_s_white()?;
 
             self.tag_handles
-                .put(Enc::key_bytes(handle.slice(self.input)), ())?;
+                .put(Enc::key_bytes(handle.slice(self.input)), ());
 
             self.parse_directive_tag_prefix()?;
             self.try_skip_to_new_line()?;
@@ -2489,21 +2273,24 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
     /// [149] c-ns-flow-map-json-key-entry — when a JSON-style key (quoted
     /// scalar, flow sequence, flow mapping) appears in flow context, the scan
     /// for a following `:` is in `flow-key` (per [150] c-s-implicit-json-key),
-    /// so an adjacent `:` with no separation is recognized. Returns true iff
-    /// FlowKey was pushed; the caller must then `unset_json_key()` once after
-    /// the relevant scan, regardless of its result.
-    fn maybe_set_json_key(&mut self, allowed: bool) -> Result<bool, ParseError> {
-        if allowed && self.context.get() == Context::FlowIn {
-            self.context.set(Context::FlowKey)?;
-            return Ok(true);
+    /// so an adjacent `:` with no separation is recognized.
+    #[must_use]
+    fn maybe_in_json_key(&mut self, allowed: bool) -> impl DerefMut<Target = Self> {
+        let mut this = SetForScope::saving(self, |this| &mut this.context);
+        if allowed && this.context == Context::FlowIn {
+            this.context = Context::FlowKey;
         }
-        Ok(false)
+        this
     }
 
-    fn unset_json_key(&mut self, was_set: bool) {
-        if was_set {
-            self.context.unset(Context::FlowKey);
-        }
+    #[must_use]
+    fn in_context(&mut self, context: Context) -> impl DerefMut<Target = Self> {
+        SetForScope::new(self, |this| &mut this.context, context)
+    }
+
+    #[must_use]
+    fn in_block(&mut self, indent: Indent) -> impl DerefMut<Target = Self> {
+        SetForScope::new(self, |this| &mut this.block_indent, Some(indent))
     }
 
     /// [142]/[143] Consume the `?` and parse the flow explicit-entry key.
@@ -2570,19 +2357,17 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     | TokenData::MappingEnd
                     | TokenData::SequenceEnd
             ) {
-                return self.props_to_e_node(&scanned_tag, scanned_anchor, start.loc());
+                return Ok(self.props_to_e_node(&scanned_tag, scanned_anchor, start.loc()));
             }
         }
 
-        self.context.set(Context::FlowKey)?;
-        let k = self.parse_node(ParseNodeOptions {
-            explicit_mapping_key: true,
-            scanned_tag,
-            scanned_anchor,
-            ..Default::default()
-        });
-        self.context.unset(Context::FlowKey);
-        k
+        self.in_context(Context::FlowKey)
+            .parse_node(ParseNodeOptions {
+                explicit_mapping_key: true,
+                scanned_tag,
+                scanned_anchor,
+                ..Default::default()
+            })
     }
 
     fn parse_flow_sequence(&mut self, anchor: Option<PendingAnchor>) -> Result<Expr, ParseError> {
@@ -2597,41 +2382,39 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
     fn parse_flow_sequence_entries(&mut self) -> Result<E::Array, ParseError> {
         let mut seq: ast::ExprNodeList = bun_alloc::AstAlloc::vec();
 
-        self.context.set(Context::FlowIn)?;
-
-        // Capture the fallible body's result and unset `FlowIn` on EVERY exit
-        // (including `?` paths). The post-`]` scan happens AFTER `FlowIn` is
-        // popped, so only the loop body lives inside the closure.
-        let result: Result<(), ParseError> = (|| {
-            self.scan(ScanOptions::default())?;
-            while !matches!(self.token.data, TokenData::SequenceEnd) {
-                let item = if matches!(self.token.data, TokenData::MappingKey) {
+        // The scan after `]` is outside of `FlowIn`.
+        {
+            let mut scope = self.in_context(Context::FlowIn);
+            let this = &mut *scope;
+            this.scan(ScanOptions::default())?;
+            while !matches!(this.token.data, TokenData::SequenceEnd) {
+                let item = if matches!(this.token.data, TokenData::MappingKey) {
                     // [150] ns-flow-pair ::= '?' s-separate ns-flow-map-explicit-entry
-                    let pair_start = self.token.start;
-                    let key = self.parse_flow_explicit_key()?;
-                    let value = if matches!(self.token.data, TokenData::MappingValue) {
-                        self.scan(ScanOptions::default())?;
+                    let pair_start = this.token.start;
+                    let key = this.parse_flow_explicit_key()?;
+                    let value = if matches!(this.token.data, TokenData::MappingValue) {
+                        this.scan(ScanOptions::default())?;
                         if matches!(
-                            self.token.data,
+                            this.token.data,
                             TokenData::CollectEntry | TokenData::SequenceEnd
                         ) {
-                            Expr::init(E::Null {}, self.token.start.loc())
+                            Expr::init(E::Null {}, this.token.start.loc())
                         } else {
                             // [147] the value is ns-flow-node; threading the
                             // value's own indent as current_mapping_indent
                             // makes the Scalar arm's cmi==scalar_indent check
                             // return the bare scalar instead of consuming a
                             // trailing `: …` as a nested mapping.
-                            self.parse_node(ParseNodeOptions {
-                                current_mapping_indent: Some(self.token.indent),
+                            this.parse_node(ParseNodeOptions {
+                                current_mapping_indent: Some(this.token.indent),
                                 ..Default::default()
                             })?
                         }
                     } else {
-                        Expr::init(E::Null {}, self.token.start.loc())
+                        Expr::init(E::Null {}, this.token.start.loc())
                     };
                     let mut props = MappingProps::init();
-                    self.append_entry(&mut props, key, value)?;
+                    this.append_entry(&mut props, key, value)?;
                     Expr::init(
                         E::Object {
                             properties: props.move_list(),
@@ -2640,29 +2423,24 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         pair_start.loc(),
                     )
                 } else {
-                    self.parse_node(ParseNodeOptions {
+                    this.parse_node(ParseNodeOptions {
                         flow_pair_allowed: true,
                         ..Default::default()
                     })?
                 };
                 seq.push(item);
 
-                if matches!(self.token.data, TokenData::SequenceEnd) {
+                if matches!(this.token.data, TokenData::SequenceEnd) {
                     break;
                 }
 
-                if !matches!(self.token.data, TokenData::CollectEntry) {
+                if !matches!(this.token.data, TokenData::CollectEntry) {
                     return Err(Self::unexpected_token());
                 }
 
-                self.scan(ScanOptions::default())?;
+                this.scan(ScanOptions::default())?;
             }
-
-            Ok(())
-        })();
-
-        self.context.unset(Context::FlowIn);
-        result?;
+        }
 
         self.scan(ScanOptions::default())?;
 
@@ -2684,49 +2462,45 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
     fn parse_flow_mapping_entries(&mut self) -> Result<E::Object, ParseError> {
         let mut props = MappingProps::init();
 
-        self.context.set(Context::FlowIn)?;
+        // The scan after `}` is outside of `FlowIn`.
+        {
+            let mut scope = self.in_context(Context::FlowIn);
+            let this = &mut *scope;
+            this.scan(ScanOptions::default())?;
 
-        // Capture the fallible body's result and unset `FlowIn` on EVERY exit
-        // (including `?` paths). The post-`}` scan happens AFTER `FlowIn` is
-        // popped, so only the loop body lives inside the closure.
-        let result: Result<(), ParseError> = (|| {
-            self.scan(ScanOptions::default())?;
-
-            while !matches!(self.token.data, TokenData::MappingEnd) {
+            while !matches!(this.token.data, TokenData::MappingEnd) {
                 // [142] `? …` and bare `:` are handled here so the key parse
                 // never reaches parse_node's MappingKey arm (which routes
                 // through block-mapping logic).
-                let key = if matches!(self.token.data, TokenData::MappingKey) {
-                    self.parse_flow_explicit_key()?
-                } else if matches!(self.token.data, TokenData::MappingValue) {
+                let key = if matches!(this.token.data, TokenData::MappingKey) {
+                    this.parse_flow_explicit_key()?
+                } else if matches!(this.token.data, TokenData::MappingValue) {
                     // [147] e-node key followed by `:`
-                    Expr::init(E::Null {}, self.token.start.loc())
+                    Expr::init(E::Null {}, this.token.start.loc())
                 } else {
-                    self.context.set(Context::FlowKey)?;
-                    let k = self.parse_node(ParseNodeOptions::default());
-                    self.context.unset(Context::FlowKey);
-                    k?
+                    this.in_context(Context::FlowKey)
+                        .parse_node(ParseNodeOptions::default())?
                 };
 
-                match self.token.data {
+                match this.token.data {
                     TokenData::CollectEntry => {
-                        let value = Expr::init(E::Null {}, self.token.start.loc());
+                        let value = Expr::init(E::Null {}, this.token.start.loc());
                         props.append(G::Property {
                             key: Some(key),
                             value: Some(value),
                             ..Default::default()
-                        })?;
+                        });
 
-                        self.scan(ScanOptions::default())?;
+                        this.scan(ScanOptions::default())?;
                         continue;
                     }
                     TokenData::MappingEnd => {
-                        let value = Expr::init(E::Null {}, self.token.start.loc());
+                        let value = Expr::init(E::Null {}, this.token.start.loc());
                         props.append(G::Property {
                             key: Some(key),
                             value: Some(value),
                             ..Default::default()
-                        })?;
+                        });
                         continue;
                     }
                     TokenData::MappingValue => {}
@@ -2735,46 +2509,41 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     }
                 }
 
-                self.scan(ScanOptions::default())?;
+                this.scan(ScanOptions::default())?;
 
                 if matches!(
-                    self.token.data,
+                    this.token.data,
                     TokenData::MappingEnd | TokenData::CollectEntry
                 ) {
-                    let value = Expr::init(E::Null {}, self.token.start.loc());
+                    let value = Expr::init(E::Null {}, this.token.start.loc());
                     props.append(G::Property {
                         key: Some(key),
                         value: Some(value),
                         ..Default::default()
-                    })?;
+                    });
                 } else {
                     // [147] the value is ns-flow-node; threading the value's
                     // own indent as current_mapping_indent makes the Scalar
                     // arm's cmi==scalar_indent check return the bare scalar
                     // instead of consuming a trailing `: …` as a nested
                     // mapping (`{a: b: c}`).
-                    let value = self.parse_node(ParseNodeOptions {
-                        current_mapping_indent: Some(self.token.indent),
+                    let value = this.parse_node(ParseNodeOptions {
+                        current_mapping_indent: Some(this.token.indent),
                         ..Default::default()
                     })?;
-                    self.append_entry(&mut props, key, value)?;
+                    this.append_entry(&mut props, key, value)?;
                 }
 
                 // [140] ns-s-flow-map-entries: after an entry, only `,` or `}`.
-                match self.token.data {
+                match this.token.data {
                     TokenData::CollectEntry => {
-                        self.scan(ScanOptions::default())?;
+                        this.scan(ScanOptions::default())?;
                     }
                     TokenData::MappingEnd => {}
                     _ => return Err(Self::unexpected_token()),
                 }
             }
-
-            Ok(())
-        })();
-
-        self.context.unset(Context::FlowIn);
-        result?;
+        }
 
         self.scan(ScanOptions::default())?;
 
@@ -2805,56 +2574,49 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
             }
         }
 
-        self.block_indents.push(sequence_indent)?;
+        let mut scope = self.in_block(sequence_indent);
+        let this = &mut *scope;
 
-        // Capture the fallible body's result and pop `block_indents` on EVERY
-        // exit (including `?` paths).
-        let result: Result<E::Array, ParseError> = (|| {
-            let mut seq: ast::ExprNodeList = bun_alloc::AstAlloc::vec();
+        let mut seq: ast::ExprNodeList = bun_alloc::AstAlloc::vec();
 
-            let mut prev_line = Line::from(0);
+        let mut prev_line = Line::from(0);
 
-            while matches!(self.token.data, TokenData::SequenceEntry)
-                && self.token.indent == sequence_indent
-            {
-                // [184] each `-` sits at s-indent(n) (spaces only).
-                if self.tab_after_indent {
-                    return Err(ParseError::TabIndentation);
-                }
-                let entry_line = self.token.line;
-                let entry_start = self.token.start;
+        while matches!(this.token.data, TokenData::SequenceEntry)
+            && this.token.indent == sequence_indent
+        {
+            // [184] each `-` sits at s-indent(n) (spaces only).
+            if this.tab_after_indent {
+                return Err(ParseError::TabIndentation);
+            }
+            let entry_line = this.token.line;
+            let entry_start = this.token.start;
 
-                if !seq.is_empty() && prev_line == entry_line {
-                    // only the first entry can be another sequence entry on the
-                    // same line
-                    break;
-                }
-
-                prev_line = entry_line;
-
-                self.scan(ScanOptions {
-                    additional_parent_indent: Some(sequence_indent.add(1)),
-                    ..Default::default()
-                })?;
-
-                let item = self.parse_block_indented(
-                    sequence_indent,
-                    entry_line,
-                    entry_start.add(2),
-                    BlockIndentedKind::SeqEntry,
-                )?;
-
-                seq.push(item);
+            if !seq.is_empty() && prev_line == entry_line {
+                // only the first entry can be another sequence entry on the same line
+                break;
             }
 
-            Ok(E::Array {
-                items: seq,
-                ..Default::default()
-            })
-        })();
+            prev_line = entry_line;
 
-        self.block_indents.pop();
-        result
+            this.scan(ScanOptions {
+                additional_parent_indent: Some(sequence_indent.add(1)),
+                ..Default::default()
+            })?;
+
+            let item = this.parse_block_indented(
+                sequence_indent,
+                entry_line,
+                entry_start.add(2),
+                BlockIndentedKind::SeqEntry,
+            )?;
+
+            seq.push(item);
+        }
+
+        Ok(E::Array {
+            items: seq,
+            ..Default::default()
+        })
     }
 
     /// [190] c-l-block-map-explicit-key. The current token is the `?`.
@@ -2864,24 +2626,19 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
         mapping_indent: Indent,
         mapping_line: Line,
     ) -> Result<Expr, ParseError> {
-        self.block_indents.push(mapping_indent)?;
+        let mut this = self.in_block(mapping_indent);
 
-        let key: Result<Expr, ParseError> = (|| {
-            self.scan(ScanOptions {
-                additional_parent_indent: Some(mapping_indent.add(1)),
-                ..Default::default()
-            })?;
+        this.scan(ScanOptions {
+            additional_parent_indent: Some(mapping_indent.add(1)),
+            ..Default::default()
+        })?;
 
-            self.parse_block_indented(
-                mapping_indent,
-                mapping_line,
-                mapping_start,
-                BlockIndentedKind::MapExplicitKey,
-            )
-        })();
-
-        self.block_indents.pop();
-        key
+        this.parse_block_indented(
+            mapping_indent,
+            mapping_line,
+            mapping_start,
+            BlockIndentedKind::MapExplicitKey,
+        )
     }
 
     /// `anchor` is the [200] block collection's own anchor; an anchor on
@@ -2920,228 +2677,204 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
             }
         }
 
-        // The block_indents stack drives scan()'s flow-context indent guard
+        // `block_indent` drives scan()'s flow-context indent guard
         // (continuation lines in a flow collection must be at indent > the
         // enclosing block's). When reached via the implicit-pair path from a
         // flow collection (`["a": b]`), the key's column is not a block
-        // boundary — pushing it would reject `["a":\nb]` per [149]/[80].
-        let pushed_block_indent = !matches!(self.context.get(), Context::FlowIn | Context::FlowKey);
-        if pushed_block_indent {
-            self.block_indents.push(mapping_indent)?;
+        // boundary — setting it would reject `["a":\nb]` per [149]/[80].
+        let mut block = SetForScope::saving(self, |this| &mut this.block_indent);
+        let this = &mut *block;
+        if !matches!(this.context, Context::FlowIn | Context::FlowKey) {
+            this.block_indent = Some(mapping_indent);
         }
 
-        // Capture the fallible body's result and pop `block_indents` on EVERY
-        // exit (including `?` paths).
-        let result: Result<E::Object, ParseError> = (|| {
-            let mut props = MappingProps::init();
-            let mut first_entry_end_line = mapping_line;
+        let mut props = MappingProps::init();
+        let mut first_entry_end_line = mapping_line;
 
-            {
-                // get the first value
-                let mapping_value_start = self.token.start;
-                let mapping_value_line = self.token.line;
+        {
+            // get the first value
+            let mapping_value_start = this.token.start;
+            let mapping_value_line = this.token.line;
 
-                let value: Expr = match self.token.data {
-                    // it's a !!set entry
-                    TokenData::MappingKey => {
-                        if self.token.line == mapping_line {
-                            return Err(Self::unexpected_token());
-                        }
-                        Expr::init(E::Null {}, mapping_value_start.loc())
+            let value: Expr = match this.token.data {
+                // it's a !!set entry
+                TokenData::MappingKey => {
+                    if this.token.line == mapping_line {
+                        return Err(Self::unexpected_token());
                     }
-                    TokenData::MappingValue => 'value: {
-                        first_entry_end_line = mapping_value_line;
-                        // [191] l-block-map-explicit-value(n) ::= s-indent(n) ':' …
-                        // The `:` must be at exactly the `?` indent (block ctx).
-                        if mapping_value_line != mapping_line
-                            && !matches!(self.context.get(), Context::FlowIn | Context::FlowKey)
-                            && (self.token.indent != mapping_indent || self.tab_after_indent)
-                        {
-                            if self.token.indent.is_less_than(mapping_indent) {
-                                // [189] e-node — `:` belongs to an outer
-                                // construct; this entry has no value.
-                                break 'value Expr::init(E::Null {}, mapping_value_start.loc());
-                            }
-                            return Err(if self.tab_after_indent {
-                                ParseError::TabIndentation
-                            } else {
-                                Self::unexpected_token()
-                            });
+                    Expr::init(E::Null {}, mapping_value_start.loc())
+                }
+                TokenData::MappingValue => 'value: {
+                    first_entry_end_line = mapping_value_line;
+                    // [191] in block context, the `:` must be at exactly the `?` indent.
+                    if mapping_value_line != mapping_line
+                        && !matches!(this.context, Context::FlowIn | Context::FlowKey)
+                        && (this.token.indent != mapping_indent || this.tab_after_indent)
+                    {
+                        if this.token.indent.is_less_than(mapping_indent) {
+                            // [189] e-node: the `:` belongs to an outer construct.
+                            break 'value Expr::init(E::Null {}, mapping_value_start.loc());
                         }
-                        // [191] explicit `:` is on a new line at mapping_indent;
-                        // a same-line `- ` after it is a compact sequence whose
-                        // indent is column-based, not line-based.
-                        let parent_indent = if mapping_value_line != mapping_line {
-                            Some(mapping_indent.add(1))
+                        return Err(if this.tab_after_indent {
+                            ParseError::TabIndentation
                         } else {
-                            None
-                        };
-                        self.scan(ScanOptions {
-                            additional_parent_indent: parent_indent,
-                            ..Default::default()
-                        })?;
-
-                        break 'value self.parse_block_indented(
-                            mapping_indent,
-                            mapping_value_line,
-                            mapping_value_start,
-                            BlockIndentedKind::MapValue { flow_pair_allowed },
-                        )?;
+                            Self::unexpected_token()
+                        });
                     }
-                    // [189] explicit-value is optional; the current token is the
-                    // next entry (or end of mapping). Implicit first entries
-                    // always arrive here with `:` so this arm is explicit-only.
-                    _ => Expr::init(E::Null {}, mapping_value_start.loc()),
-                };
-
-                self.append_entry(&mut props, first_key, value)?;
-            }
-
-            if self.context.get() == Context::FlowIn {
-                return Ok(E::Object {
-                    properties: props.move_list(),
-                    ..Default::default()
-                });
-            }
-
-            self.context.set(Context::BlockIn)?;
-
-            // Same capture-then-unset pattern, nested.
-            let inner: Result<(), ParseError> = (|| {
-                let mut previous_line = first_entry_end_line;
-
-                while !matches!(
-                    self.token.data,
-                    TokenData::Eof | TokenData::DocumentStart | TokenData::DocumentEnd
-                ) && self.token.indent == mapping_indent
-                    && self.token.line != previous_line
-                {
-                    // [192]/[195] each entry sits at s-indent(n) (spaces only).
-                    if self.tab_after_indent {
-                        return Err(ParseError::TabIndentation);
-                    }
-                    let key_line = self.token.line;
-                    previous_line = key_line;
-                    let explicit_key = matches!(self.token.data, TokenData::MappingKey);
-
-                    let key = self.parse_node(ParseNodeOptions {
-                        current_mapping_indent: Some(mapping_indent),
+                    // [191] `- ` after an explicit `:` is a compact sequence, indented by column.
+                    let parent_indent = if mapping_value_line != mapping_line {
+                        Some(mapping_indent.add(1))
+                    } else {
+                        None
+                    };
+                    this.scan(ScanOptions {
+                        additional_parent_indent: parent_indent,
                         ..Default::default()
                     })?;
 
-                    match self.token.data {
-                        TokenData::Eof => {
-                            if explicit_key {
-                                let value = Expr::init(E::Null {}, self.pos.loc());
-                                props.append(G::Property {
-                                    key: Some(key),
-                                    value: Some(value),
-                                    ..Default::default()
-                                })?;
-                                continue;
-                            }
-                            return Err(Self::unexpected_token());
-                        }
-                        TokenData::MappingValue if explicit_key => {
-                            // [191] l-block-map-explicit-value ::= s-indent(n) ':' …
-                            if self.token.indent != mapping_indent || self.tab_after_indent {
-                                if self.token.indent.is_less_than(mapping_indent) {
-                                    // [189] e-node — `:` belongs to an outer
-                                    // construct; this entry has no value.
-                                    let value = Expr::init(E::Null {}, self.pos.loc());
-                                    props.append(G::Property {
-                                        key: Some(key),
-                                        value: Some(value),
-                                        ..Default::default()
-                                    })?;
-                                    continue;
-                                }
-                                return Err(if self.tab_after_indent {
-                                    ParseError::TabIndentation
-                                } else {
-                                    Self::unexpected_token()
-                                });
-                            }
-                        }
-                        TokenData::MappingValue => {
-                            if key_line != self.token.line {
-                                return Err(ParseError::MultilineImplicitKey);
-                            }
-                        }
-                        TokenData::MappingKey => {}
-                        _ => {
-                            if explicit_key {
-                                // [189] explicit-value is optional; the current
-                                // token is the next entry's key.
-                                let value = Expr::init(E::Null {}, self.pos.loc());
-                                props.append(G::Property {
-                                    key: Some(key),
-                                    value: Some(value),
-                                    ..Default::default()
-                                })?;
-                                continue;
-                            }
-                            return Err(Self::unexpected_token());
-                        }
-                    }
-
-                    let mapping_value_line = self.token.line;
-                    let mapping_value_start = self.token.start;
-                    // Mirrors first_entry_end_line: when this entry has an
-                    // explicit `:`, the next entry must start on a later line.
-                    if matches!(self.token.data, TokenData::MappingValue) {
-                        previous_line = mapping_value_line;
-                    }
-
-                    let value: Expr = match self.token.data {
-                        // it's a !!set entry
-                        TokenData::MappingKey => {
-                            if self.token.line == key_line {
-                                return Err(Self::unexpected_token());
-                            }
-                            Expr::init(E::Null {}, mapping_value_start.loc())
-                        }
-                        _ => {
-                            let parent_indent = if mapping_value_line != key_line {
-                                Some(mapping_indent.add(1))
-                            } else {
-                                None
-                            };
-                            self.scan(ScanOptions {
-                                additional_parent_indent: parent_indent,
-                                ..Default::default()
-                            })?;
-
-                            self.parse_block_indented(
-                                mapping_indent,
-                                mapping_value_line,
-                                mapping_value_start,
-                                BlockIndentedKind::MapValue {
-                                    flow_pair_allowed: false,
-                                },
-                            )?
-                        }
-                    };
-
-                    self.append_entry(&mut props, key, value)?;
+                    break 'value this.parse_block_indented(
+                        mapping_indent,
+                        mapping_value_line,
+                        mapping_value_start,
+                        BlockIndentedKind::MapValue { flow_pair_allowed },
+                    )?;
                 }
+                // [189] an explicit key with no value. An implicit one always arrives with `:`.
+                _ => Expr::init(E::Null {}, mapping_value_start.loc()),
+            };
 
-                Ok(())
-            })();
+            this.append_entry(&mut props, first_key, value)?;
+        }
 
-            self.context.unset(Context::BlockIn);
-            inner?;
-
-            Ok(E::Object {
+        if this.context == Context::FlowIn {
+            return Ok(E::Object {
                 properties: props.move_list(),
                 ..Default::default()
-            })
-        })();
-
-        if pushed_block_indent {
-            self.block_indents.pop();
+            });
         }
-        result
+
+        let mut scope = this.in_context(Context::BlockIn);
+        let this = &mut *scope;
+
+        let mut previous_line = first_entry_end_line;
+
+        while !matches!(
+            this.token.data,
+            TokenData::Eof | TokenData::DocumentStart | TokenData::DocumentEnd
+        ) && this.token.indent == mapping_indent
+            && this.token.line != previous_line
+        {
+            // [192]/[195] each entry sits at s-indent(n) (spaces only).
+            if this.tab_after_indent {
+                return Err(ParseError::TabIndentation);
+            }
+            let key_line = this.token.line;
+            previous_line = key_line;
+            let explicit_key = matches!(this.token.data, TokenData::MappingKey);
+
+            let key = this.parse_node(ParseNodeOptions {
+                current_mapping_indent: Some(mapping_indent),
+                ..Default::default()
+            })?;
+
+            match this.token.data {
+                TokenData::Eof => {
+                    if explicit_key {
+                        let value = Expr::init(E::Null {}, this.pos.loc());
+                        props.append(G::Property {
+                            key: Some(key),
+                            value: Some(value),
+                            ..Default::default()
+                        });
+                        continue;
+                    }
+                    return Err(Self::unexpected_token());
+                }
+                TokenData::MappingValue if explicit_key => {
+                    // [191] l-block-map-explicit-value ::= s-indent(n) ':' …
+                    if this.token.indent != mapping_indent || this.tab_after_indent {
+                        if this.token.indent.is_less_than(mapping_indent) {
+                            // [189] e-node: the `:` belongs to an outer construct.
+                            let value = Expr::init(E::Null {}, this.pos.loc());
+                            props.append(G::Property {
+                                key: Some(key),
+                                value: Some(value),
+                                ..Default::default()
+                            });
+                            continue;
+                        }
+                        return Err(if this.tab_after_indent {
+                            ParseError::TabIndentation
+                        } else {
+                            Self::unexpected_token()
+                        });
+                    }
+                }
+                TokenData::MappingValue => {
+                    if key_line != this.token.line {
+                        return Err(ParseError::MultilineImplicitKey);
+                    }
+                }
+                TokenData::MappingKey => {}
+                _ => {
+                    if explicit_key {
+                        // [189] no explicit value: the token is the next entry's key.
+                        let value = Expr::init(E::Null {}, this.pos.loc());
+                        props.append(G::Property {
+                            key: Some(key),
+                            value: Some(value),
+                            ..Default::default()
+                        });
+                        continue;
+                    }
+                    return Err(Self::unexpected_token());
+                }
+            }
+
+            let mapping_value_line = this.token.line;
+            let mapping_value_start = this.token.start;
+            // The next entry must start on a later line than the `:`.
+            if matches!(this.token.data, TokenData::MappingValue) {
+                previous_line = mapping_value_line;
+            }
+
+            let value: Expr = match this.token.data {
+                // it's a !!set entry
+                TokenData::MappingKey => {
+                    if this.token.line == key_line {
+                        return Err(Self::unexpected_token());
+                    }
+                    Expr::init(E::Null {}, mapping_value_start.loc())
+                }
+                _ => {
+                    let parent_indent = if mapping_value_line != key_line {
+                        Some(mapping_indent.add(1))
+                    } else {
+                        None
+                    };
+                    this.scan(ScanOptions {
+                        additional_parent_indent: parent_indent,
+                        ..Default::default()
+                    })?;
+
+                    this.parse_block_indented(
+                        mapping_indent,
+                        mapping_value_line,
+                        mapping_value_start,
+                        BlockIndentedKind::MapValue {
+                            flow_pair_allowed: false,
+                        },
+                    )?
+                }
+            };
+
+            this.append_entry(&mut props, key, value)?;
+        }
+
+        Ok(E::Object {
+            properties: props.move_list(),
+            ..Default::default()
+        })
     }
 }
 
@@ -3166,12 +2899,11 @@ impl MappingProps {
         }
     }
 
-    pub(crate) fn append(&mut self, mut prop: G::Property) -> Result<(), AllocError> {
+    pub(crate) fn append(&mut self, mut prop: G::Property) {
         if let Some(key) = &prop.key {
             prop.flags |= E::own_key_property_flags(key);
         }
         self.list.push(prop);
-        Ok(())
     }
 
     pub(crate) fn merge(
@@ -3185,10 +2917,7 @@ impl MappingProps {
             let idx = self.merge_indexed;
             let key = self.list[idx].key.as_ref().unwrap();
             let hash = yaml_merge_key_expr_hash(key);
-            self.merge_index
-                .get_or_put(hash)?
-                .value_ptr
-                .push(idx as u32);
+            self.merge_index.entry(hash).or_default().push(idx as u32);
             self.merge_indexed += 1;
         }
 
@@ -3206,8 +2935,8 @@ impl MappingProps {
             *budget = budget.checked_sub(1).ok_or(AllocError)?;
             self.list.push(*merge_prop);
             self.merge_index
-                .get_or_put(merge_hash)?
-                .value_ptr
+                .entry(merge_hash)
+                .or_default()
                 .push((self.list.len() - 1) as u32);
             self.merge_indexed = self.list.len();
         }
@@ -3257,11 +2986,12 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
             }
         }
 
-        Ok(props.append(G::Property {
+        props.append(G::Property {
             key: Some(key),
             value: Some(value),
             ..Default::default()
-        })?)
+        });
+        Ok(())
     }
 
     fn reject_open_merge_source(&mut self, node: &Expr) -> Result<(), ParseError> {
@@ -3379,7 +3109,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
 
     // By value so binding consumes the `#[must_use]` anchor token.
     #[allow(clippy::needless_pass_by_value)]
-    fn bind_anchor(&mut self, anchor: PendingAnchor, node: Expr) -> Result<(), AllocError> {
+    fn bind_anchor(&mut self, anchor: PendingAnchor, node: Expr) {
         let stack = self.close_anchor(&anchor);
         self.anchors
             .put(Enc::key_bytes(anchor.name.slice(self.input)), (node, stack))
@@ -3415,7 +3145,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
         debug_assert!(closed.is_some_and(|c| collection_id(&c.node) == collection_id(&node)));
 
         *slot = result?;
-        self.bind_anchor(anchor, node)?;
+        self.bind_anchor(anchor, node);
         Ok(node)
     }
 
@@ -3715,7 +3445,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
         // a continuation line) it does not apply. Reached via the
         // implicit-pair fallthrough when `parse_block_mapping` is entered
         // from a flow-seq item (`["a":\nb]`).
-        let in_flow = matches!(self.context.get(), Context::FlowIn | Context::FlowKey);
+        let in_flow = matches!(self.context, Context::FlowIn | Context::FlowKey);
 
         loop {
             // [196] s-l+block-node(n) reaches content via [197] flow-in-block
@@ -3761,7 +3491,11 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         // re-detect it since pos is already past the tab.
                         self.scan(ScanOptions::default())?;
                     }
-                    return self.props_to_e_node(&value_tag, value_anchor, indicator_start.loc());
+                    return Ok(self.props_to_e_node(
+                        &value_tag,
+                        value_anchor,
+                        indicator_start.loc(),
+                    ));
                 }
             }
 
@@ -3796,9 +3530,13 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         BlockIndentedKind::MapValue {
                             flow_pair_allowed: true
                         }
-                    ) && matches!(self.context.get(), Context::FlowIn | Context::FlowKey) =>
+                    ) && matches!(self.context, Context::FlowIn | Context::FlowKey) =>
                 {
-                    return self.props_to_e_node(&value_tag, value_anchor, indicator_start.loc());
+                    return Ok(self.props_to_e_node(
+                        &value_tag,
+                        value_anchor,
+                        indicator_start.loc(),
+                    ));
                 }
                 _ => {
                     return self.parse_node(ParseNodeOptions {
@@ -3834,7 +3572,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
         tag: &Option<Token<Enc>>,
         anchor: Option<PendingAnchor>,
         loc: Loc,
-    ) -> Result<Expr, ParseError> {
+    ) -> Expr {
         let resolved_tag = match tag {
             Some(Token {
                 data: TokenData::Tag(t),
@@ -3844,9 +3582,9 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
         };
         let e_node = resolved_tag.resolve_null(loc);
         if let Some(anchor) = anchor {
-            self.bind_anchor(anchor, e_node)?;
+            self.bind_anchor(anchor, e_node);
         }
-        Ok(e_node)
+        e_node
     }
 
     /// Charges the budget for every node reachable from `root`, once per path
@@ -3882,7 +3620,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                 if on_path.contains(&id) {
                     continue;
                 }
-                on_path.put(id, ())?;
+                on_path.put(id, ());
                 stack.push(Visit::Exit(id));
             }
             match &node.data {
@@ -4002,13 +3740,13 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         {
                             break 'node copy;
                         }
-                        if self.context.get() == Context::FlowKey {
+                        if self.context == Context::FlowKey {
                             self.drop_anchors(node_props);
                             return Ok(copy);
                         }
                         // [192] implicit key sits at s-indent(n) (spaces only).
                         if alias_tab_after_indent
-                            && matches!(self.context.get(), Context::BlockOut | Context::BlockIn)
+                            && matches!(self.context, Context::BlockOut | Context::BlockIn)
                         {
                             return Err(ParseError::TabIndentation);
                         }
@@ -4029,7 +3767,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         }
 
                         // [147] flow-map value is ns-flow-node, not a pair.
-                        if self.context.get() == Context::FlowIn && !opts.flow_pair_allowed {
+                        if self.context == Context::FlowIn && !opts.flow_pair_allowed {
                             self.drop_anchors(node_props);
                             return Ok(copy);
                         }
@@ -4053,11 +3791,9 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     let sequence_indent = self.token.indent;
                     let sequence_line = self.token.line;
                     let sequence_tab_after_indent = self.tab_after_indent;
-                    let anchor = node_props.take_flow_node_anchor(sequence_line);
-                    let json_key = self.maybe_set_json_key(opts.flow_pair_allowed)?;
-                    let seq = self.parse_flow_sequence(anchor);
-                    self.unset_json_key(json_key);
-                    let seq = seq?;
+                    let seq = self
+                        .maybe_in_json_key(opts.flow_pair_allowed)
+                        .parse_flow_sequence(node_props.take_flow_node_anchor(sequence_line))?;
 
                     if matches!(self.token.data, TokenData::MappingValue) {
                         if self.token.indent.is_less_than(sequence_indent)
@@ -4067,12 +3803,12 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         {
                             break 'node seq;
                         }
-                        if self.context.get() == Context::FlowKey {
+                        if self.context == Context::FlowKey {
                             break 'node seq;
                         }
                         // [192] implicit key sits at s-indent(n) (spaces only).
                         if sequence_tab_after_indent
-                            && matches!(self.context.get(), Context::BlockOut | Context::BlockIn)
+                            && matches!(self.context, Context::BlockOut | Context::BlockIn)
                         {
                             return Err(ParseError::TabIndentation);
                         }
@@ -4088,7 +3824,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         }
 
                         // [147] flow-map value is ns-flow-node, not a pair.
-                        if self.context.get() == Context::FlowIn && !opts.flow_pair_allowed {
+                        if self.context == Context::FlowIn && !opts.flow_pair_allowed {
                             break 'node seq;
                         }
 
@@ -4133,12 +3869,10 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     let mapping_indent = self.token.indent;
                     let mapping_line = self.token.line;
                     let mapping_tab_after_indent = self.tab_after_indent;
-                    let anchor = node_props.take_flow_node_anchor(mapping_line);
 
-                    let json_key = self.maybe_set_json_key(opts.flow_pair_allowed)?;
-                    let map = self.parse_flow_mapping(anchor);
-                    self.unset_json_key(json_key);
-                    let map = map?;
+                    let map = self
+                        .maybe_in_json_key(opts.flow_pair_allowed)
+                        .parse_flow_mapping(node_props.take_flow_node_anchor(mapping_line))?;
 
                     if matches!(self.token.data, TokenData::MappingValue) {
                         if self.token.indent.is_less_than(mapping_indent)
@@ -4148,12 +3882,12 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         {
                             break 'node map;
                         }
-                        if self.context.get() == Context::FlowKey {
+                        if self.context == Context::FlowKey {
                             break 'node map;
                         }
                         // [192] implicit key sits at s-indent(n) (spaces only).
                         if mapping_tab_after_indent
-                            && matches!(self.context.get(), Context::BlockOut | Context::BlockIn)
+                            && matches!(self.context, Context::BlockOut | Context::BlockIn)
                         {
                             return Err(ParseError::TabIndentation);
                         }
@@ -4169,7 +3903,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         }
 
                         // [147] flow-map value is ns-flow-node, not a pair.
-                        if self.context.get() == Context::FlowIn && !opts.flow_pair_allowed {
+                        if self.context == Context::FlowIn && !opts.flow_pair_allowed {
                             break 'node map;
                         }
 
@@ -4188,7 +3922,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                 }
 
                 TokenData::MappingKey => {
-                    if matches!(self.context.get(), Context::FlowIn | Context::FlowKey) {
+                    if matches!(self.context, Context::FlowIn | Context::FlowKey) {
                         // Only reachable when a flow `?` appears in a position
                         // where ns-flow-pair is not allowed (e.g. as a flow-map
                         // value, or after another `?`). Both parse_flow_mapping
@@ -4238,11 +3972,11 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                 }
 
                 TokenData::MappingValue => {
-                    if self.context.get() == Context::FlowKey {
+                    if self.context == Context::FlowKey {
                         break 'node Expr::init(E::Null {}, self.token.start.loc());
                     }
                     // [195] block `:` (e-node key) sits at s-indent(n) only.
-                    if self.tab_after_indent && !matches!(self.context.get(), Context::FlowIn) {
+                    if self.tab_after_indent && !matches!(self.context, Context::FlowIn) {
                         return Err(ParseError::TabIndentation);
                     }
                     if let Some(current_mapping_indent) = opts.current_mapping_indent {
@@ -4264,7 +3998,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
 
                     let anchors = node_props.take_implicit_key_anchors(colon_line)?;
                     if let Some(key_anchor) = anchors.key_anchor {
-                        self.bind_anchor(key_anchor, first_key)?;
+                        self.bind_anchor(key_anchor, first_key);
                     }
 
                     let mapping = self.parse_block_mapping(
@@ -4296,18 +4030,13 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         _ => unreachable!("token.data was Scalar at match guard"),
                     };
 
-                    let json_key = if scalar.style == ScalarStyle::Quoted {
-                        self.maybe_set_json_key(opts.flow_pair_allowed)?
-                    } else {
-                        false
-                    };
-                    let r = self.scan(ScanOptions {
+                    let can_be_json_key =
+                        scalar.style == ScalarStyle::Quoted && opts.flow_pair_allowed;
+                    self.maybe_in_json_key(can_be_json_key).scan(ScanOptions {
                         tag: node_props.tag(),
                         outside_context: true,
                         ..Default::default()
-                    });
-                    self.unset_json_key(json_key);
-                    r?;
+                    })?;
 
                     if matches!(self.token.data, TokenData::MappingValue) {
                         // this might be the start of a new object with an implicit key
@@ -4327,7 +4056,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         // entry; in compact position ([185]) it cannot be the
                         // compact mapping's first key either.
                         if scalar_tab_after_indent
-                            && matches!(self.context.get(), Context::BlockOut | Context::BlockIn)
+                            && matches!(self.context, Context::BlockOut | Context::BlockIn)
                         {
                             return Err(ParseError::TabIndentation);
                         }
@@ -4342,7 +4071,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                             }
                         }
 
-                        match self.context.get() {
+                        match self.context {
                             Context::FlowKey => {
                                 // 1
                                 break 'node scalar.data.to_expr(
@@ -4364,7 +4093,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         // above already handles the same-line case; this
                         // covers the multiline-property case where they
                         // diverge.
-                        if self.context.get() == Context::FlowIn && !opts.flow_pair_allowed {
+                        if self.context == Context::FlowIn && !opts.flow_pair_allowed {
                             break 'node scalar.data.to_expr(scalar_start, self.input, self.bump);
                         }
 
@@ -4372,7 +4101,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
 
                         let anchors = node_props.take_implicit_key_anchors(scalar_line)?;
                         if let Some(key_anchor) = anchors.key_anchor {
-                            self.bind_anchor(key_anchor, implicit_key)?;
+                            self.bind_anchor(key_anchor, implicit_key);
                         }
 
                         let mapping = self.parse_block_mapping(
@@ -4421,7 +4150,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
         };
 
         if let Some(anchor) = has_anchor {
-            self.bind_anchor(anchor, resolved)?;
+            self.bind_anchor(anchor, resolved);
         }
 
         Ok(resolved)
@@ -4433,6 +4162,23 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
             return self.input[pos.cast()];
         }
         Enc::NUL
+    }
+
+    /// Skips the units before the first NUL, line break or `is_special` unit, leaving out the
+    /// whitespace they end with: what follows it decides whether it is content.
+    #[inline]
+    fn skip_scalar_text(&mut self, is_special: impl Fn(u32) -> bool) {
+        let off = self.pos.cast();
+        let mut len = 0;
+        for (i, &unit) in self.input[off..].iter().enumerate() {
+            match Enc::wide(unit) {
+                0 | 0x0A | 0x0D => break,
+                0x20 | 0x09 => {}
+                c if is_special(c) => break,
+                _ => len = i + 1,
+            }
+        }
+        self.inc(len);
     }
 
     fn fold_lines(&mut self) -> usize {
@@ -4534,14 +4280,14 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     }
 
                     if !ctx.resolved && ctx.str_builder.len() == 0 {
-                        ctx.append_source(self, Enc::ch(b'-'), self.pos)?;
+                        ctx.append_source(self, Enc::ch(b'-'), self.pos);
                         self.inc(1);
-                        ctx.try_resolve_number(self, FirstChar::Negative)?;
+                        ctx.try_resolve_number(self, FirstChar::Negative);
                         __c = Enc::wide(self.next());
                         continue;
                     }
 
-                    ctx.append_source(self, Enc::ch(b'-'), self.pos)?;
+                    ctx.append_source(self, Enc::ch(b'-'), self.pos);
                     self.inc(1);
                     __c = Enc::wide(self.next());
                     continue;
@@ -4559,21 +4305,21 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     if !ctx.resolved && ctx.str_builder.len() == 0 {
                         match Enc::wide(self.peek(1)) {
                             0x6E | 0x4E | 0x69 | 0x49 /* 'n' 'N' 'i' 'I' */ => {
-                                ctx.append_source(self, Enc::ch(b'.'), self.pos)?;
+                                ctx.append_source(self, Enc::ch(b'.'), self.pos);
                                 self.inc(1);
-                                ctx.try_resolve_number(self, FirstChar::Dot)?;
+                                ctx.try_resolve_number(self, FirstChar::Dot);
                                 __c = Enc::wide(self.next());
                                 continue;
                             }
                             _ => {
-                                ctx.try_resolve_number(self, FirstChar::Other)?;
+                                ctx.try_resolve_number(self, FirstChar::Other);
                                 __c = Enc::wide(self.next());
                                 continue;
                             }
                         }
                     }
 
-                    ctx.append_source(self, Enc::ch(b'.'), self.pos)?;
+                    ctx.append_source(self, Enc::ch(b'.'), self.pos);
                     self.inc(1);
                     __c = Enc::wide(self.next());
                     continue;
@@ -4584,7 +4330,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         return Ok(ctx.done(self));
                     }
 
-                    match self.context.get() {
+                    match self.context {
                         Context::BlockOut | Context::BlockIn => {}
                         // [130] `:` is ns-plain-char only when followed by
                         // ns-plain-safe(c); in flow context that excludes
@@ -4599,7 +4345,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         }
                     }
 
-                    ctx.append_source(self, Enc::ch(b':'), self.pos)?;
+                    ctx.append_source(self, Enc::ch(b':'), self.pos);
                     self.inc(1);
                     __c = Enc::wide(self.next());
                     continue;
@@ -4615,14 +4361,14 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         return Ok(ctx.done(self));
                     }
 
-                    ctx.append_source(self, Enc::ch(b'#'), self.pos)?;
+                    ctx.append_source(self, Enc::ch(b'#'), self.pos);
                     self.inc(1);
                     __c = Enc::wide(self.next());
                     continue;
                 }
 
                 0x2C | 0x5B | 0x5D | 0x7B | 0x7D /* , [ ] { } */ => {
-                    match self.context.get() {
+                    match self.context {
                         Context::BlockIn | Context::BlockOut => {}
                         Context::FlowIn | Context::FlowKey => {
                             return Ok(ctx.done(self));
@@ -4630,7 +4376,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     }
 
                     let c = self.next();
-                    ctx.append_source(self, c, self.pos)?;
+                    ctx.append_source(self, c, self.pos);
                     self.inc(1);
                     __c = Enc::wide(self.next());
                     continue;
@@ -4638,7 +4384,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
 
                 0x20 | 0x09 /* ' ' '\t' */ => {
                     let c = self.next();
-                    ctx.append_source_whitespace(c, self.pos)?;
+                    ctx.append_source_whitespace(c, self.pos);
                     self.inc(1);
                     __c = Enc::wide(self.next());
                     continue;
@@ -4658,7 +4404,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
 
                     let lines = self.fold_lines();
 
-                    if let Some(block_indent) = self.block_indents.get() {
+                    if let Some(block_indent) = self.block_indent {
                         match self.line_indent.cmp(block_indent) {
                             Ordering::Greater => {
                                 // continue (whitespace already stripped)
@@ -4674,10 +4420,10 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     ctx.str_builder.clear_whitespace();
 
                     if lines == 0 && !self.is_eof() {
-                        ctx.append_whitespace(Enc::ch(b' '))?;
+                        ctx.append_whitespace(Enc::ch(b' '));
                     }
 
-                    ctx.append_whitespace_n_times(Enc::ch(b'\n'), lines)?;
+                    ctx.append_whitespace_n_times(Enc::ch(b'\n'), lines);
 
                     __c = Enc::wide(self.next());
                     continue;
@@ -4688,7 +4434,19 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     if ctx.resolved || ctx.str_builder.len() != 0 {
                         let start = self.pos;
                         self.inc(1);
-                        ctx.append_source(self, c, start)?;
+                        ctx.append_source(self, c, start);
+                        let off = self.pos;
+                        match self.context {
+                            Context::BlockIn | Context::BlockOut => {
+                                self.skip_scalar_text(|c| matches!(c, 0x3A | 0x23 /* : # */));
+                            }
+                            Context::FlowIn | Context::FlowKey => {
+                                self.skip_scalar_text(|c| {
+                                    matches!(c, 0x3A | 0x23 | 0x2C | 0x5B | 0x5D | 0x7B | 0x7D /* : # , [ ] { } */)
+                                });
+                            }
+                        }
+                        ctx.str_builder.extend_source(off, self.pos);
                         __c = Enc::wide(self.next());
                         continue;
                     }
@@ -4701,12 +4459,12 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                             let n_start = self.pos;
                             self.inc(1);
                             if self.remain_starts_with(Enc::literal(b"ull")) {
-                                ctx.resolve(NodeScalar::Null, n_start, Enc::literal(b"null"))?;
+                                ctx.resolve(NodeScalar::Null, n_start, Enc::literal(b"null"));
                                 self.inc(3);
                                 __c = Enc::wide(self.next());
                                 continue;
                             }
-                            ctx.append_source(self, c, n_start)?;
+                            ctx.append_source(self, c, n_start);
                             __c = Enc::wide(self.next());
                             continue;
                         }
@@ -4714,25 +4472,25 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                             let n_start = self.pos;
                             self.inc(1);
                             if self.remain_starts_with(Enc::literal(b"ull")) {
-                                ctx.resolve(NodeScalar::Null, n_start, Enc::literal(b"Null"))?;
+                                ctx.resolve(NodeScalar::Null, n_start, Enc::literal(b"Null"));
                                 self.inc(3);
                                 __c = Enc::wide(self.next());
                                 continue;
                             }
                             if self.remain_starts_with(Enc::literal(b"ULL")) {
-                                ctx.resolve(NodeScalar::Null, n_start, Enc::literal(b"NULL"))?;
+                                ctx.resolve(NodeScalar::Null, n_start, Enc::literal(b"NULL"));
                                 self.inc(3);
                                 __c = Enc::wide(self.next());
                                 continue;
                             }
-                            ctx.append_source(self, c, n_start)?;
+                            ctx.append_source(self, c, n_start);
                             __c = Enc::wide(self.next());
                             continue;
                         }
                         0x7E /* '~' */ => {
                             let start = self.pos;
                             self.inc(1);
-                            ctx.resolve(NodeScalar::Null, start, Enc::literal(b"~"))?;
+                            ctx.resolve(NodeScalar::Null, start, Enc::literal(b"~"));
                             __c = Enc::wide(self.next());
                             continue;
                         }
@@ -4740,12 +4498,12 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                             let t_start = self.pos;
                             self.inc(1);
                             if self.remain_starts_with(Enc::literal(b"rue")) {
-                                ctx.resolve(NodeScalar::Boolean(true), t_start, Enc::literal(b"true"))?;
+                                ctx.resolve(NodeScalar::Boolean(true), t_start, Enc::literal(b"true"));
                                 self.inc(3);
                                 __c = Enc::wide(self.next());
                                 continue;
                             }
-                            ctx.append_source(self, c, t_start)?;
+                            ctx.append_source(self, c, t_start);
                             __c = Enc::wide(self.next());
                             continue;
                         }
@@ -4753,18 +4511,18 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                             let t_start = self.pos;
                             self.inc(1);
                             if self.remain_starts_with(Enc::literal(b"rue")) {
-                                ctx.resolve(NodeScalar::Boolean(true), t_start, Enc::literal(b"True"))?;
+                                ctx.resolve(NodeScalar::Boolean(true), t_start, Enc::literal(b"True"));
                                 self.inc(3);
                                 __c = Enc::wide(self.next());
                                 continue;
                             }
                             if self.remain_starts_with(Enc::literal(b"RUE")) {
-                                ctx.resolve(NodeScalar::Boolean(true), t_start, Enc::literal(b"TRUE"))?;
+                                ctx.resolve(NodeScalar::Boolean(true), t_start, Enc::literal(b"TRUE"));
                                 self.inc(3);
                                 __c = Enc::wide(self.next());
                                 continue;
                             }
-                            ctx.append_source(self, c, t_start)?;
+                            ctx.append_source(self, c, t_start);
                             __c = Enc::wide(self.next());
                             continue;
                         }
@@ -4772,12 +4530,12 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                             let f_start = self.pos;
                             self.inc(1);
                             if self.remain_starts_with(Enc::literal(b"alse")) {
-                                ctx.resolve(NodeScalar::Boolean(false), f_start, Enc::literal(b"false"))?;
+                                ctx.resolve(NodeScalar::Boolean(false), f_start, Enc::literal(b"false"));
                                 self.inc(4);
                                 __c = Enc::wide(self.next());
                                 continue;
                             }
-                            ctx.append_source(self, c, f_start)?;
+                            ctx.append_source(self, c, f_start);
                             __c = Enc::wide(self.next());
                             continue;
                         }
@@ -4785,40 +4543,40 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                             let f_start = self.pos;
                             self.inc(1);
                             if self.remain_starts_with(Enc::literal(b"alse")) {
-                                ctx.resolve(NodeScalar::Boolean(false), f_start, Enc::literal(b"False"))?;
+                                ctx.resolve(NodeScalar::Boolean(false), f_start, Enc::literal(b"False"));
                                 self.inc(4);
                                 __c = Enc::wide(self.next());
                                 continue;
                             }
                             if self.remain_starts_with(Enc::literal(b"ALSE")) {
-                                ctx.resolve(NodeScalar::Boolean(false), f_start, Enc::literal(b"FALSE"))?;
+                                ctx.resolve(NodeScalar::Boolean(false), f_start, Enc::literal(b"FALSE"));
                                 self.inc(4);
                                 __c = Enc::wide(self.next());
                                 continue;
                             }
-                            ctx.append_source(self, c, f_start)?;
+                            ctx.append_source(self, c, f_start);
                             __c = Enc::wide(self.next());
                             continue;
                         }
 
                         0x2D /* '-' */ => {
-                            ctx.append_source(self, Enc::ch(b'-'), self.pos)?;
+                            ctx.append_source(self, Enc::ch(b'-'), self.pos);
                             self.inc(1);
-                            ctx.try_resolve_number(self, FirstChar::Negative)?;
+                            ctx.try_resolve_number(self, FirstChar::Negative);
                             __c = Enc::wide(self.next());
                             continue;
                         }
 
                         0x2B /* '+' */ => {
-                            ctx.append_source(self, Enc::ch(b'+'), self.pos)?;
+                            ctx.append_source(self, Enc::ch(b'+'), self.pos);
                             self.inc(1);
-                            ctx.try_resolve_number(self, FirstChar::Positive)?;
+                            ctx.try_resolve_number(self, FirstChar::Positive);
                             __c = Enc::wide(self.next());
                             continue;
                         }
 
                         0x30..=0x39 /* '0'..'9' */ => {
-                            ctx.try_resolve_number(self, FirstChar::Other)?;
+                            ctx.try_resolve_number(self, FirstChar::Other);
                             __c = Enc::wide(self.next());
                             continue;
                         }
@@ -4826,14 +4584,14 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         0x2E /* '.' */ => {
                             match Enc::wide(self.peek(1)) {
                                 0x6E | 0x4E | 0x69 | 0x49 /* 'n' 'N' 'i' 'I' */ => {
-                                    ctx.append_source(self, Enc::ch(b'.'), self.pos)?;
+                                    ctx.append_source(self, Enc::ch(b'.'), self.pos);
                                     self.inc(1);
-                                    ctx.try_resolve_number(self, FirstChar::Dot)?;
+                                    ctx.try_resolve_number(self, FirstChar::Dot);
                                     __c = Enc::wide(self.next());
                                     continue;
                                 }
                                 _ => {
-                                    ctx.try_resolve_number(self, FirstChar::Other)?;
+                                    ctx.try_resolve_number(self, FirstChar::Other);
                                     __c = Enc::wide(self.next());
                                     continue;
                                 }
@@ -4843,7 +4601,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         _ => {
                             let start = self.pos;
                             self.inc(1);
-                            ctx.append_source(self, c, start)?;
+                            ctx.append_source(self, c, start);
                             __c = Enc::wide(self.next());
                             continue;
                         }
@@ -4876,7 +4634,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     if indent_indicator.is_some() {
                         return Err(ParseError::UnexpectedCharacter);
                     }
-                    indent_indicator = Some(IndentIndicator::from_raw(u8::try_from(__c - 0x30).expect("int cast")));
+                    indent_indicator = Some(IndentIndicator::from_raw(__c - 0x30));
                     self.inc(1);
                     __c = Enc::wide(self.next());
                     continue;
@@ -4961,7 +4719,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
         &mut self,
         indent_indicator: IndentIndicator,
         chomp: Chomp,
-        folded: bool,
+        style: BlockStyle,
         start: Pos,
         line: Line,
     ) -> Result<Token<Enc>, ParseError> {
@@ -4973,7 +4731,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
             content_indent: Indent,
             max_leading_indent: Indent,
             line: Line,
-            folded: bool,
+            style: BlockStyle,
             explicit_indent: bool,
             /// Folded: was the previous content line more-indented (started with
             /// space/tab beyond content_indent)? Breaks adjacent to such lines
@@ -4984,7 +4742,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
         }
 
         impl<Enc: Encoding> LiteralScalarCtx<Enc> {
-            fn done(mut self) -> Result<Token<Enc>, AllocError> {
+            fn done(mut self) -> Token<Enc> {
                 // [165] b-chomped-last(CLIP|KEEP) ::= b-as-line-feed | <end-of-input>
                 // When the last content line ends at EOF without a break, treat
                 // the EOF as an implicit final break so Clip and Keep agree.
@@ -5009,7 +4767,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     }
                 }
 
-                Ok(Token::scalar(ScalarInit {
+                Token::scalar(ScalarInit {
                     start: self.start,
                     indent: self.content_indent,
                     line: self.line,
@@ -5017,7 +4775,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         data: NodeScalar::String(YamlString::List(self.text)),
                         style: ScalarStyle::Block,
                     },
-                }))
+                })
             }
 
             fn append(&mut self, c: Enc::Unit) -> Result<(), ParseError> {
@@ -5043,7 +4801,10 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                 // First content of a new line after one or more line breaks:
                 // flush them, then remember whether *this* line is more-indented
                 // for the next fold decision.
-                if self.folded && !self.prev_more_indented && !self.cur_more_indented {
+                if self.style == BlockStyle::Folded
+                    && !self.prev_more_indented
+                    && !self.cur_more_indented
+                {
                     if self.leading_newlines == 1 {
                         self.text.push(Enc::ch(b' '));
                     } else {
@@ -5068,7 +4829,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
         let explicit_indent: Option<Indent> = match indent_indicator {
             IndentIndicator::Auto => None,
             n => {
-                let parent = self.block_indents.get().map(Indent::cast).unwrap_or(0);
+                let parent = self.block_indent.map(Indent::cast).unwrap_or(0);
                 Some(Indent::from(parent + usize::from(n.get())))
             }
         };
@@ -5076,7 +4837,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
         let mut ctx = LiteralScalarCtx::<Enc> {
             chomp,
             text: Vec::new(),
-            folded,
+            style,
             start,
             line,
             leading_newlines: 0,
@@ -5106,7 +4867,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     if explicit_indent.is_none() {
                         ctx.content_indent = self.line_indent;
                     }
-                    return Ok(ctx.done()?);
+                    return Ok(ctx.done());
                 }
                 0x0D => {
                     if Enc::wide(self.peek(1)) == 0x0A {
@@ -5177,7 +4938,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
         // A line is part of the body iff its indentation is >= content_indent
         // and strictly > the parent block's indent. Collapse both into one
         // bound so the per-character body loop does a single comparison.
-        let min_indent = match self.block_indents.get() {
+        let min_indent = match self.block_indent {
             Some(b) => Indent::from(content_indent.cast().max(b.cast() + 1)),
             None => content_indent,
         };
@@ -5191,7 +4952,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     if !self.is_eof() {
                         return Err(ParseError::UnexpectedCharacter);
                     }
-                    return Ok(ctx.done()?);
+                    return Ok(ctx.done());
                 }
                 0x0D => {
                     if Enc::wide(self.peek(1)) == 0x0A {
@@ -5265,10 +5026,10 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         && self.remain_starts_with(Enc::literal(b"---"))
                         && self.is_any_or_eof_at(Enc::literal(b" \t\n\r"), 3)
                     {
-                        return Ok(ctx.done()?);
+                        return Ok(ctx.done());
                     }
                     if self.line_indent.is_less_than(min_indent) {
-                        return Ok(ctx.done()?);
+                        return Ok(ctx.done());
                     }
                     ctx.append(Enc::ch(b'-'))?;
                     self.inc(1);
@@ -5281,10 +5042,10 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         && self.remain_starts_with(Enc::literal(b"..."))
                         && self.is_any_or_eof_at(Enc::literal(b" \t\n\r"), 3)
                     {
-                        return Ok(ctx.done()?);
+                        return Ok(ctx.done());
                     }
                     if self.line_indent.is_less_than(min_indent) {
-                        return Ok(ctx.done()?);
+                        return Ok(ctx.done());
                     }
                     ctx.append(Enc::ch(b'.'))?;
                     self.inc(1);
@@ -5293,12 +5054,19 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                 }
                 c => {
                     if self.line_indent.is_less_than(min_indent) {
-                        return Ok(ctx.done()?);
+                        return Ok(ctx.done());
                     }
                     let unit = self.next();
                     let _ = c;
                     ctx.append(unit)?;
                     self.inc(1);
+                    let rest = &self.input[self.pos.cast()..];
+                    let len = rest
+                        .iter()
+                        .position(|&unit| matches!(Enc::wide(unit), 0 | 0x0A | 0x0D))
+                        .unwrap_or(rest.len());
+                    ctx.text.extend_from_slice(&rest[..len]);
+                    self.inc(len);
                     __c = Enc::wide(self.next());
                     continue;
                 }
@@ -5312,8 +5080,13 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
 
         let (indent_indicator, chomp) = self.scan_block_header()?;
 
-        let result =
-            self.scan_auto_indented_literal_scalar(indent_indicator, chomp, false, start, line);
+        let result = self.scan_auto_indented_literal_scalar(
+            indent_indicator,
+            chomp,
+            BlockStyle::Literal,
+            start,
+            line,
+        );
         self.whitespace_buf.clear();
         result
     }
@@ -5324,7 +5097,13 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
 
         let (indent_indicator, chomp) = self.scan_block_header()?;
 
-        self.scan_auto_indented_literal_scalar(indent_indicator, chomp, true, start, line)
+        self.scan_auto_indented_literal_scalar(
+            indent_indicator,
+            chomp,
+            BlockStyle::Folded,
+            start,
+            line,
+        )
     }
 
     fn scan_single_quoted_scalar(&mut self) -> Result<Token<Enc>, ParseError> {
@@ -5370,7 +5149,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                             }
                         }
                     }
-                    if let Some(block_indent) = self.block_indents.get() {
+                    if let Some(block_indent) = self.block_indent {
                         if self.line_indent.is_less_than_or_equal(block_indent) {
                             return Err(ParseError::UnexpectedCharacter);
                         }
@@ -5404,6 +5183,11 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                 _ => {
                     text.push(self.next());
                     self.inc(1);
+                    let off = self.pos;
+                    self.skip_scalar_text(|c| c == 0x27 /* ' */);
+                    if self.pos != off {
+                        text.extend_from_slice(self.slice(off, self.pos));
+                    }
                 }
             }
         }
@@ -5451,7 +5235,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                             }
                         }
                     }
-                    if let Some(block_indent) = self.block_indents.get() {
+                    if let Some(block_indent) = self.block_indent {
                         if self.line_indent.is_less_than_or_equal(block_indent) {
                             return Err(ParseError::UnexpectedCharacter);
                         }
@@ -5484,7 +5268,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                             self.newline();
                             self.inc(1);
                             let lines = self.fold_lines();
-                            if let Some(block_indent) = self.block_indents.get() {
+                            if let Some(block_indent) = self.block_indent {
                                 if self.line_indent.is_less_than_or_equal(block_indent) {
                                     return Err(ParseError::UnexpectedCharacter);
                                 }
@@ -5512,26 +5296,10 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         0x2F /* '/' */ => text.push(Enc::ch(b'/')),
                         0x5C /* '\\' */ => text.push(Enc::ch(b'\\')),
 
-                        0x4E /* 'N' */ => match Enc::KIND {
-                            EncodingKind::Utf8 => text.extend_from_slice(&Enc::literal(&[0xC2, 0x85])),
-                            EncodingKind::Utf16 => text.push(Enc::unit_from_u16(0x0085)),
-                            EncodingKind::Latin1 => return Err(ParseError::UnexpectedCharacter),
-                        },
-                        0x5F /* '_' */ => match Enc::KIND {
-                            EncodingKind::Utf8 => text.extend_from_slice(&Enc::literal(&[0xC2, 0xA0])),
-                            EncodingKind::Utf16 => text.push(Enc::unit_from_u16(0x00A0)),
-                            EncodingKind::Latin1 => return Err(ParseError::UnexpectedCharacter),
-                        },
-                        0x4C /* 'L' */ => match Enc::KIND {
-                            EncodingKind::Utf8 => text.extend_from_slice(&Enc::literal(&[0xE2, 0x80, 0xA8])),
-                            EncodingKind::Utf16 => text.push(Enc::unit_from_u16(0x2028)),
-                            EncodingKind::Latin1 => return Err(ParseError::UnexpectedCharacter),
-                        },
-                        0x50 /* 'P' */ => match Enc::KIND {
-                            EncodingKind::Utf8 => text.extend_from_slice(&Enc::literal(&[0xE2, 0x80, 0xA9])),
-                            EncodingKind::Utf16 => text.push(Enc::unit_from_u16(0x2029)),
-                            EncodingKind::Latin1 => return Err(ParseError::UnexpectedCharacter),
-                        },
+                        0x4E /* 'N' */ => text.extend_from_slice(&Enc::literal(&[0xC2, 0x85])),
+                        0x5F /* '_' */ => text.extend_from_slice(&Enc::literal(&[0xC2, 0xA0])),
+                        0x4C /* 'L' */ => text.extend_from_slice(&Enc::literal(&[0xE2, 0x80, 0xA8])),
+                        0x50 /* 'P' */ => text.extend_from_slice(&Enc::literal(&[0xE2, 0x80, 0xA9])),
 
                         0x78 /* 'x' */ => self.decode_hex_code_point(Escape::X, &mut text)?,
                         0x75 /* 'u' */ => self.decode_hex_code_point(Escape::LowerU, &mut text)?,
@@ -5544,6 +5312,11 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                 _ => {
                     text.push(self.next());
                     self.inc(1);
+                    let off = self.pos;
+                    self.skip_scalar_text(|c| matches!(c, 0x22 | 0x5C /* " \ */));
+                    if self.pos != off {
+                        text.extend_from_slice(self.slice(off, self.pos));
+                    }
                 }
             }
         }
@@ -5594,30 +5367,11 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
             cp = bun_core::strings::u16_get_supplementary(cp as u16, low as u16);
         }
 
-        match Enc::KIND {
-            EncodingKind::Utf8 => {
-                let ch = char::from_u32(cp).ok_or(ParseError::UnexpectedCharacter)?;
-                let mut buf = [0u8; 4];
-                let s = ch.encode_utf8(&mut buf);
-                for b in s.bytes() {
-                    text.push(Enc::ch(b));
-                }
-            }
-            EncodingKind::Utf16 => {
-                if cp < 0x10000 {
-                    text.push(Enc::unit_from_u16(cp as u16));
-                } else {
-                    let [hi, lo] = bun_core::strings::encode_surrogate_pair(cp);
-                    text.push(Enc::unit_from_u16(hi));
-                    text.push(Enc::unit_from_u16(lo));
-                }
-            }
-            EncodingKind::Latin1 => {
-                if cp > 0xFF {
-                    return Err(ParseError::UnexpectedCharacter);
-                }
-                text.push(Enc::ch(u8::try_from(cp).expect("int cast")));
-            }
+        let ch = char::from_u32(cp).ok_or(ParseError::UnexpectedCharacter)?;
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        for b in s.bytes() {
+            text.push(Enc::ch(b));
         }
         Ok(())
     }
@@ -5683,7 +5437,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                 // s-separate
                 match Enc::wide(self.next()) {
                     0 | 0x20 | 0x09 | 0x0D | 0x0A => {}
-                    0x2C | 0x5B | 0x5D | 0x7B | 0x7D => match self.context.get() {
+                    0x2C | 0x5B | 0x5D | 0x7B | 0x7D => match self.context {
                         Context::BlockOut | Context::BlockIn => {
                             return Err(ParseError::UnexpectedCharacter);
                         }
@@ -5817,7 +5571,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     match Enc::wide(self.peek(1)) {
                         0 | 0x0A | 0x0D | 0x20 | 0x09 => {
                             self.inc(1);
-                            match self.context.get() {
+                            match self.context {
                                 Context::BlockOut | Context::BlockIn => {}
                                 Context::FlowIn | Context::FlowKey => {
                                     self.token.start = start;
@@ -5826,7 +5580,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                             }
                             break 'next Token::sequence_entry(self.token_init(start));
                         }
-                        0x2C | 0x5D | 0x5B | 0x7D | 0x7B => match self.context.get() {
+                        0x2C | 0x5D | 0x5B | 0x7D | 0x7B => match self.context {
                             Context::FlowIn | Context::FlowKey => {
                                 self.inc(1);
                                 self.token = Token::sequence_entry(self.token_init(start));
@@ -5861,7 +5615,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                             self.inc(1);
                             break 'next Token::mapping_key(self.token_init(start));
                         }
-                        0x2C | 0x5D | 0x5B | 0x7D | 0x7B => match self.context.get() {
+                        0x2C | 0x5D | 0x5B | 0x7D | 0x7B => match self.context {
                             Context::BlockIn | Context::BlockOut => {}
                             Context::FlowIn | Context::FlowKey => {
                                 self.inc(1);
@@ -5879,14 +5633,14 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                             self.inc(1);
                             break 'next Token::mapping_value(self.token_init(start));
                         }
-                        0x2C | 0x5D | 0x5B | 0x7D | 0x7B => match self.context.get() {
+                        0x2C | 0x5D | 0x5B | 0x7D | 0x7B => match self.context {
                             Context::BlockIn | Context::BlockOut => {}
                             Context::FlowIn | Context::FlowKey => {
                                 self.inc(1);
                                 break 'next Token::mapping_value(self.token_init(start));
                             }
                         },
-                        _ => match self.context.get() {
+                        _ => match self.context {
                             Context::BlockIn | Context::BlockOut | Context::FlowIn => {}
                             Context::FlowKey => {
                                 self.inc(1);
@@ -5898,7 +5652,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                 }
                 0x2C /* ',' */ => {
                     let start = self.pos;
-                    match self.context.get() {
+                    match self.context {
                         Context::FlowIn | Context::FlowKey => {
                             self.inc(1);
                             break 'next Token::collect_entry(self.token_init(start));
@@ -5961,7 +5715,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     });
                     match Enc::wide(self.next()) {
                         0 | 0x20 | 0x09 | 0x0A | 0x0D => break 'next anchor,
-                        0x2C | 0x5D | 0x5B | 0x7D | 0x7B => match self.context.get() {
+                        0x2C | 0x5D | 0x5B | 0x7D | 0x7B => match self.context {
                             Context::BlockIn | Context::BlockOut => {}
                             Context::FlowKey | Context::FlowIn => break 'next anchor,
                         },
@@ -5982,7 +5736,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     });
                     match Enc::wide(self.next()) {
                         0 | 0x20 | 0x09 | 0x0A | 0x0D => break 'next alias,
-                        0x2C | 0x5D | 0x5B | 0x7D | 0x7B => match self.context.get() {
+                        0x2C | 0x5D | 0x5B | 0x7D | 0x7B => match self.context {
                             Context::BlockIn | Context::BlockOut => {}
                             Context::FlowKey | Context::FlowIn => break 'next alias,
                         },
@@ -5995,7 +5749,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                 }
                 0x7C /* '|' */ => {
                     let start = self.pos;
-                    match self.context.get() {
+                    match self.context {
                         Context::BlockOut | Context::BlockIn => {
                             let indicator_indent = self.line_indent;
                             self.inc(1);
@@ -6015,7 +5769,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                 }
                 0x3E /* '>' */ => {
                     let start = self.pos;
-                    match self.context.get() {
+                    match self.context {
                         Context::BlockOut | Context::BlockIn => {
                             let indicator_indent = self.line_indent;
                             self.inc(1);
@@ -6085,7 +5839,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                 0x09 /* '\t' */ => {
                     if count_indentation
                         && additional_parent_indent.is_none()
-                        && self.context.get() == Context::BlockIn
+                        && self.context == Context::BlockIn
                     {
                         return Err(ParseError::TabIndentation);
                     }
@@ -6115,10 +5869,10 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
             self.note_written_token();
         }
 
-        match self.context.get() {
+        match self.context {
             Context::BlockOut | Context::BlockIn => {}
             Context::FlowIn | Context::FlowKey => {
-                if let Some(block_indent) = self.block_indents.get() {
+                if let Some(block_indent) = self.block_indent {
                     if !opts.outside_context
                         && self.token.line != previous_token_line
                         && self.token.indent.is_less_than_or_equal(block_indent)

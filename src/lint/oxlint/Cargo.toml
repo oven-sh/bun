@@ -11,7 +11,7 @@ bun_lint.workspace = true
 bun_core.workspace = true
 bun_glob.workspace = true
 smallvec.workspace = true
-rustc-hash = "2"
+rustc-hash.workspace = true
 
 [lints]
 workspace = true

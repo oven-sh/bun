@@ -2,9 +2,9 @@ import type { S3File, S3Options } from "bun";
 import { S3Client, s3 as defaultS3, file, randomUUIDv7 } from "bun";
 import { afterAll, describe, expect, it } from "bun:test";
 import { createHash, createHmac, randomUUID } from "crypto";
-import { bunEnv, bunExe, getSecret, isCI, tempDir, tempDirWithFiles } from "harness";
+import { bunEnv, bunExe, tempDir, tempDirWithFiles } from "harness";
 import path from "path";
-import { spawnServer } from "s3-server";
+import { serve, spawnServer, type S3Server } from "s3-server";
 const s3 = (...args: Parameters<typeof defaultS3.file>) => defaultS3.file(...args);
 const S3 = (...args) => new S3Client(...args);
 
@@ -15,41 +15,47 @@ type S3Credentials = S3Options & {
 // The S3 server of test/packages/s3-server, in a process of its own. It needs
 // no container, so these tests run on each platform. It has a region, so it
 // refuses a signature for another region, as Amazon S3 does.
-const localServer = await spawnServer({
+const serverOptions = {
   bunExe: bunExe(),
   env: bunEnv,
-  region: "us-east-1",
   buckets: ["buntest", { name: "buntest-us-west-1", region: "us-west-1" }],
+};
+const [localServer, tlsServer] = await Promise.all([
+  spawnServer({ ...serverOptions, region: "us-east-1" }),
+  spawnServer({
+    ...serverOptions,
+    // What a client that is told no region signs for.
+    region: process.env.S3_REGION || process.env.AWS_REGION || "auto",
+    tls: {
+      cert: path.join(import.meta.dir, "../http/fixtures/cert.pem"),
+      key: path.join(import.meta.dir, "../http/fixtures/cert.key"),
+    },
+  }),
+]);
+const { NODE_TLS_REJECT_UNAUTHORIZED } = process.env;
+process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
+afterAll(async () => {
+  if (NODE_TLS_REJECT_UNAUTHORIZED === undefined) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+  else process.env.NODE_TLS_REJECT_UNAUTHORIZED = NODE_TLS_REJECT_UNAUTHORIZED;
+  await Promise.all([localServer.stop(), tlsServer.stop()]);
 });
-afterAll(() => localServer.stop());
 const localCredentials: S3Credentials = {
   ...localServer.clientOptions("buntest"),
   service: "s3-server" as string,
 };
+// Like Cloudflare R2: the client is told no region, and has to sign for "auto".
+const tlsCredentials: S3Credentials = {
+  ...tlsServer.clientOptions("buntest"),
+  region: undefined,
+  service: "s3-server with TLS" as string,
+};
 
-const allCredentials: S3Credentials[] = [
-  {
-    accessKeyId: getSecret("S3_R2_ACCESS_KEY"),
-    secretAccessKey: getSecret("S3_R2_SECRET_KEY"),
-    endpoint: getSecret("S3_R2_ENDPOINT"),
-    bucket: getSecret("S3_R2_BUCKET"),
-    service: "R2" as string,
-  },
-  localCredentials,
-];
-const r2Credentials = allCredentials[0];
-describe.concurrent.skipIf(!r2Credentials.endpoint && !isCI)("Virtual Hosted-Style", () => {
-  if (!r2Credentials.endpoint) {
-    return;
-  }
-  const r2Url = new URL(r2Credentials.endpoint);
-  // R2 do support virtual hosted style lets use it
-  r2Url.hostname = `${r2Credentials.bucket}.${r2Url.hostname}`;
-
+const allCredentials: S3Credentials[] = [tlsCredentials, localCredentials];
+describe.concurrent("Virtual Hosted-Style", () => {
   const credentials: S3Options = {
-    accessKeyId: r2Credentials.accessKeyId,
-    secretAccessKey: r2Credentials.secretAccessKey,
-    endpoint: r2Url.toString(),
+    accessKeyId: tlsCredentials.accessKeyId,
+    secretAccessKey: tlsCredentials.secretAccessKey,
+    endpoint: `https://buntest.localhost:${tlsServer.port}/`,
     virtualHostedStyle: true,
   };
 
@@ -83,7 +89,7 @@ describe.concurrent.skipIf(!r2Credentials.endpoint && !isCI)("Virtual Hosted-Sty
       const client = new Bun.S3Client(credentials);
       const presigned = client.presign("filename.txt");
       const url = new URL(presigned);
-      expect(url.hostname).toBe(r2Url.hostname);
+      expect(url.host).toBe(`buntest.localhost:${tlsServer.port}`);
     }
 
     {
@@ -180,7 +186,7 @@ for (let credentials of allCredentials) {
     const mediumPayload = makePayLoadFrom("Bun is the best runtime ever", 6 * 1024 * 1024);
     // less than 5 MiB
     const bigishPayload = makePayLoadFrom("Bun is the best runtime ever", 1 * 1024 * 1024);
-    describe.skipIf(!s3Options.accessKeyId)("s3", () => {
+    describe("s3", () => {
       for (let bucketInName of [true, false]) {
         describe.concurrent("fetch", () => {
           describe(bucketInName ? "bucket in path" : "bucket in options", () => {
@@ -516,7 +522,7 @@ for (let credentials of allCredentials) {
                 for (let partSize of [5, 7, 10]) {
                   // the larger payload causes OOM in CI.
                   for (let payload of [bigishPayload]) {
-                    // lets skip tests with more than 10 parts on cloud providers
+                    // One server is enough for how the parts are cut and queued.
                     it.skipIf(credentials.service !== "s3-server")(
                       `should be able to upload large files using writer() in multiple parts with partSize=${partSize} queueSize=${queueSize} payloadQuantity=${payloadQuantity} payloadSize=${payload.length * payloadQuantity}`,
                       async () => {
@@ -907,8 +913,7 @@ for (let credentials of allCredentials) {
         });
       }
       describe.concurrent("special characters", () => {
-        // supabase will throw InvalidKey
-        it.skipIf(credentials.service === "supabase")("should allow special characters in the path", async () => {
+        it("should allow special characters in the path", async () => {
           const options = { ...s3Options, bucket: S3Bucket };
           const s3file = s3(`🌈🦄${randomUUID()}.txt`, options);
           await s3file.write("Hello Bun!");
@@ -952,11 +957,13 @@ for (let credentials of allCredentials) {
 
         it("should allow ending with forward slash", async () => {
           const options = { ...s3Options, bucket: S3Bucket };
-          const s3file = s3(`${randomUUID()}/`, options);
+          const name = randomUUID();
+          const s3file = s3(`${name}/`, options);
           await s3file.write("Hello Bun!");
-          await s3file.exists();
+          // The `/` is part of the key: the object without it was not written.
+          const stored = { text: await s3file.text(), withoutSlash: await s3(name, options).exists() };
           await s3file.unlink();
-          expect().pass();
+          expect(stored).toEqual({ text: "Hello Bun!", withoutSlash: false });
         });
 
         it("should allow ending with backslash", async () => {
@@ -1160,14 +1167,8 @@ for (let credentials of allCredentials) {
           await Promise.all(
             [s3, (path, ...args) => S3(...args).file(path), file].map(async fn => {
               try {
-                const s3file =
-                  credentials.service === "s3-server"
-                    ? // The bucket is in another region than the endpoint.
-                      fn("s3://buntest-us-west-1/credentials-test", s3Options)
-                    : fn("s3://bucket/credentials-test", {
-                        ...s3Options, // credentials and endpoint dont match
-                        endpoint: "s3.us-west-1.amazonaws.com",
-                      });
+                // The bucket is in another region than the endpoint.
+                const s3file = fn("s3://buntest-us-west-1/credentials-test", s3Options);
                 await s3file.write("Hello Bun!");
                 expect.unreachable();
               } catch (e: any) {
@@ -2200,5 +2201,145 @@ describe("presigned url signature", () => {
       const { signature, expected } = verifyPresignedUrl(presigned, credentials);
       expect(signature).toBe(expected);
     }
+  });
+});
+
+// `dir/` is the folder marker of the S3 console, and another object than `dir`. Each test has a
+// server of its own, which checks the SigV4 signature against the path it received.
+describe("object key separators", () => {
+  // `prefix` is what a path has before the key. `root` is what the request target has before it.
+  const styles = {
+    "path style": (server: S3Server) => ({
+      options: server.clientOptions("bucket"),
+      prefix: "",
+      root: "/bucket/",
+    }),
+    "virtual hosted-style": (server: S3Server) => ({
+      options: { ...server.clientOptions(), endpoint: server.virtualHostedUrl("bucket"), virtualHostedStyle: true },
+      prefix: "",
+      root: "/",
+    }),
+    "bucket in the path": (server: S3Server) => ({
+      options: server.clientOptions(),
+      prefix: "bucket/",
+      root: "/bucket/",
+    }),
+    "s3:// URL": (server: S3Server) => ({
+      options: server.clientOptions(),
+      prefix: "s3://bucket/",
+      root: "/bucket/",
+    }),
+  };
+
+  /** What the server received: the request line, the key that it found there, and its error. */
+  function received(server: S3Server) {
+    return server.requests.map(({ operation, method, url, key, errorCode }) => ({
+      request: `${operation}: ${method} ${new URL(url).pathname}`,
+      key,
+      error: errorCode,
+    }));
+  }
+
+  describe.each(Object.keys(styles) as (keyof typeof styles)[])("%s", style => {
+    // [the key as given, the key that is sent]: every trailing `/` stays, a leading `/` does not.
+    it.concurrent.each([
+      ["dir", "dir"],
+      ["dir/", "dir/"],
+      ["a/b/", "a/b/"],
+      ["dir//", "dir//"],
+      ["/dir/", "dir/"],
+    ])("sends the key %j as %j", async (given, key) => {
+      await using server = serve({ buckets: ["bucket"] });
+      const { options, prefix, root } = styles[style](server);
+      const client = new S3Client(options);
+      const path = prefix + given;
+      const url = "s3://" + (prefix && "bucket/") + given;
+
+      await client.write(path, "value");
+      const read = {
+        exists: await client.exists(path),
+        text: await client.file(path).text(),
+        slice: await client.file(path).slice(0, 2).text(),
+        stream: await new Response(client.file(path).stream()).text(),
+        fetch: await (await fetch(url, { s3: options })).text(),
+      };
+      await fetch(url, { method: "PUT", body: "value", s3: options });
+      await fetch(url, { method: "PUT", body: new Blob(["value"]).stream(), s3: options });
+      await Bun.write(client.file(path), "value");
+      await client.delete(path);
+
+      const target = root + key;
+      expect({ signed: new URL(client.presign(path)).pathname, read, received: received(server) }).toEqual({
+        signed: target,
+        read: { exists: true, text: "value", slice: "va", stream: "value", fetch: "value" },
+        received: [
+          { request: `PutObject: PUT ${target}`, key, error: undefined },
+          { request: `HeadObject: HEAD ${target}`, key, error: undefined },
+          { request: `GetObject: GET ${target}`, key, error: undefined },
+          { request: `GetObject: GET ${target}`, key, error: undefined },
+          { request: `GetObject: GET ${target}`, key, error: undefined },
+          { request: `GetObject: GET ${target}`, key, error: undefined },
+          { request: `PutObject: PUT ${target}`, key, error: undefined },
+          { request: `PutObject: PUT ${target}`, key, error: undefined },
+          { request: `PutObject: PUT ${target}`, key, error: undefined },
+          { request: `DeleteObject: DELETE ${target}`, key, error: undefined },
+        ],
+      });
+    });
+  });
+
+  it("delete of a folder marker leaves the object of the same name", async () => {
+    await using server = serve({ buckets: ["bucket"] });
+    const client = new S3Client(server.clientOptions("bucket"));
+    await client.write("report", "the report");
+    await client.write("report/", "");
+
+    await client.delete("report/");
+    expect({
+      report: await client.file("report").text(),
+      marker: await client.exists("report/"),
+    }).toEqual({ report: "the report", marker: false });
+  });
+
+  it("each key that list() returns reads its own object", async () => {
+    await using server = serve({ buckets: ["bucket"] });
+    const client = new S3Client(server.clientOptions("bucket"));
+    const objects = { "photos": "a file", "photos/": "", "photos/cat.txt": "a cat" };
+    for (const [key, value] of Object.entries(objects)) await client.write(key, value);
+
+    const listed = (await client.list()).contents!.map(entry => entry.key);
+    const values = await Promise.all(listed.map(key => client.file(key).text()));
+    expect(Object.fromEntries(listed.map((key, i) => [key, values[i]]))).toEqual(objects);
+  });
+
+  it("a multipart upload sends each part to the key", async () => {
+    await using server = serve({ buckets: ["bucket"] });
+    const client = new S3Client(server.clientOptions("bucket"));
+    const partSize = 5 * 1024 * 1024;
+
+    const writer = client.file("uploads/").writer({ partSize });
+    writer.write(Buffer.alloc(partSize + 1, "a"));
+    await writer.end();
+
+    expect(received(server)).toEqual([
+      { request: "CreateMultipartUpload: POST /bucket/uploads/", key: "uploads/", error: undefined },
+      { request: "UploadPart: PUT /bucket/uploads/", key: "uploads/", error: undefined },
+      { request: "UploadPart: PUT /bucket/uploads/", key: "uploads/", error: undefined },
+      { request: "CompleteMultipartUpload: POST /bucket/uploads/", key: "uploads/", error: undefined },
+    ]);
+  });
+
+  it("a leading separator and a trailing backslash are not part of the key", () => {
+    // Nothing is sent to this endpoint: this test only signs.
+    const client = new S3Client({
+      accessKeyId: "test",
+      secretAccessKey: "test",
+      bucket: "bucket",
+      endpoint: "https://s3.example.com",
+    });
+    const paths = ["/dir", "//dir", "\\dir", "dir\\"];
+    expect(paths.map(path => new URL(client.presign(path)).pathname)).toEqual(paths.map(() => "/bucket/dir"));
+    expect(["/dir", "\\dir", "dir\\"].map(path => client.file(path).name)).toEqual(["dir", "dir", "dir"]);
+    expect(() => client.presign("/")).toThrow(expect.objectContaining({ code: "ERR_S3_INVALID_PATH" }));
   });
 });

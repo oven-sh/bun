@@ -2,6 +2,7 @@
 import { SQL } from "bun";
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, describeWithContainer, tempDir, withoutAsanQuarantine } from "harness";
+import { existsSync, readFileSync } from "node:fs";
 import type { Socket } from "node:net";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
@@ -50,8 +51,11 @@ const rowsOf = async (sql: SQL) => [...(await sql`select a, b from copied order 
 
 const copyOutOfMiB = (rows: number) =>
   `copy (select repeat('x', ${MiB - 1}) from generate_series(1, ${rows})) to stdout`;
-/** In MiB. Linux lets the two sockets of a connection hold 10 MiB, and a port proxy doubles that. */
-const moreThanTheSocketsHold = 32;
+const largestBuffer = (name: string) => Number(readFileSync(`/proc/sys/net/ipv4/${name}`, "utf8").split(/\s/)[2]) / MiB;
+/** In MiB. The two sockets of a connection hold 10 MiB, or 36 since Linux 6.16, and a port proxy doubles that. */
+const moreThanTheSocketsHold = existsSync("/proc/sys/net/ipv4/tcp_rmem")
+  ? Math.ceil(2 * (largestBuffer("tcp_rmem") + largestBuffer("tcp_wmem"))) + 12
+  : 32;
 
 /** A COPY TO STDOUT whose consumer has taken one chunk and stopped. Returns once the server has stopped too. */
 async function aConsumerThatStopped(sql: SQL, monitor: SQL) {
@@ -329,6 +333,33 @@ describeWithContainer("postgres", { image: "postgres_plain", concurrent: true },
         message: "COPY from stdin failed: Error: the source broke",
       });
       expect(await rowsOf(sql)).toEqual([]);
+    });
+
+    // The first COPY example of docs/runtime/sql.mdx, with a file that does not exist.
+    test("a source file that does not open", async () => {
+      using dir = tempDir("postgres-copy", {});
+      await using sql = await session();
+      const pid = await pidOf(sql);
+      const query = sql`copy copied from stdin (format csv)`;
+      const writable = query.writable();
+      const opened = await outcome(
+        Bun.file(path.join(String(dir), "in.csv"))
+          .stream()
+          .pipeTo(writable),
+      );
+      // The pipe aborts the COPY with the open error. A COPY that nothing aborts waits for data and keeps the connection.
+      const aborted = await writable.getWriter().ready.then(
+        () => "still writable",
+        e => e,
+      );
+      if (aborted === "still writable") query.cancel();
+      expect(failure(opened)).toMatchObject({ code: "ENOENT" });
+      expect(aborted).toBe(opened);
+      expect(failure(await outcome(query))).toMatchObject({
+        errno: "57014",
+        message: expect.stringContaining("ENOENT: no such file or directory"),
+      });
+      expect([await pidOf(sql), await rowsOf(sql)]).toEqual([pid, []]);
     });
 
     // The server sends CopyInResponse, then the error, without reading a byte.

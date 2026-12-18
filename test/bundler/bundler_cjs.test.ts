@@ -63,6 +63,35 @@ describe("bundler", () => {
     },
   });
 
+  // `require()` of an ES module returns its export named "module.exports", as `bun run` does.
+  itBundled("cjs/require_of_module_exports_export", {
+    files: {
+      "/entry.js": /* js */ `
+        const make = require('./make.mjs');
+        const { name } = require('./named.mjs');
+        console.log(make('a'), new (require('./class.mjs'))().x, name, require('./plain.mjs').make('b'));
+      `,
+      "/make.mjs": /* js */ `
+        function make(x) { return 'made ' + x; }
+        export default make;
+        export { make as 'module.exports' };
+      `,
+      "/named.mjs": /* js */ `
+        const exported = { name: 'inner' };
+        export const name = 'outer';
+        export { exported as 'module.exports' };
+      `,
+      "/class.mjs": /* js */ `
+        class C { x = 1 }
+        export { C as 'module.exports' };
+      `,
+      "/plain.mjs": /* js */ `
+        export function make(x) { return 'plain ' + x; }
+      `,
+    },
+    run: { stdout: "made a 1 inner plain b" },
+  });
+
   // Test 3: import with module.exports = function
   itBundled("cjs/__toESM_import_syntax_function", {
     files: {
@@ -1569,4 +1598,447 @@ describe("bundler", () => {
       stdout: "function/undefined",
     },
   });
+  // ============================================================================
+  // The named exports of `format: "cjs"` output, as Node's ESM loader sees them
+  //
+  // Node takes the named exports of a CommonJS file from a scan of its text,
+  // made before it runs the file. The output names them in a statement that
+  // never runs: `0 && (module.exports = { add: null, version: null });`.
+  // Bun's runtime does not need that statement, so the importers run in Node.
+  // ============================================================================
+
+  // Prints the names Node's ESM loader gives for `file`, and the names that
+  // `require(file)` has at run time.
+  const logExportNames = (file: string) => /* js */ `
+    import { createRequire } from "node:module";
+    import * as star from "${file}";
+    const names = ns => Object.keys(ns).filter(key => key !== "default" && key !== "module.exports").sort();
+    const dynamic = await import("${file}");
+    const required = createRequire(import.meta.url)("${file}");
+    console.log(JSON.stringify({ star: names(star), dynamic: names(dynamic), required: names(required) }));
+  `;
+  const sameExportNames = (...names: string[]) => JSON.stringify({ star: names, dynamic: names, required: names });
+  // Prints only the names Node's ESM loader gives for each file.
+  const logScannedNames = (...files: string[]) => /* js */ `
+    const names = ns => Object.keys(ns).filter(key => key !== "default" && key !== "module.exports").sort();
+    console.log(JSON.stringify([${files.map(file => `names(await import("${file}"))`).join(", ")}]));
+  `;
+
+  for (const backend of ["cli", "api"] as const) {
+    for (const minify of [false, true]) {
+      itBundled(`cjs/NodeReadsExportNames_${backend}${minify ? "_minify" : ""}`, {
+        files: {
+          "/entry.mjs": /* js */ `
+            export function add(a, b) { return a + b; }
+            export const version = "1.2.3";
+            export default "the default";
+          `,
+        },
+        runtimeFiles: {
+          "/named.mjs": /* js */ `
+            import lib, { add, version } from "./out.cjs";
+            console.log(add(1, 2), version, lib.default);
+          `,
+          "/names.mjs": logExportNames("./out.cjs"),
+        },
+        outfile: "/out.cjs",
+        format: "cjs",
+        target: "node",
+        backend,
+        minifySyntax: minify,
+        minifyWhitespace: minify,
+        minifyIdentifiers: minify,
+        run: [
+          { file: "/named.mjs", runtime: "node", stdout: "3 1.2.3 the default" },
+          { file: "/names.mjs", runtime: "node", stdout: sameExportNames("add", "version") },
+        ],
+      });
+    }
+  }
+
+  // Every name is written as `name: null`, as a JSON string unless it is an
+  // ASCII identifier, and not as the shorthand `{ add, version }` that esbuild
+  // writes. merve 1.0 (Node 24.14, 25.6 to 25.8) stops at a shorthand `get`,
+  // cjs-module-lexer stops at a bare identifier newer than its Unicode tables,
+  // and Bun's own loader rejects a shorthand `await`, so Bun loads the file
+  // here too.
+  itBundled("cjs/NodeReadsExportNamesThatAreNotPlainIdentifiers", {
+    files: {
+      "/entry.mjs": /* js */ `
+        "use strict";
+        const x = 1;
+        export { x as class, x as let, x as static, x as await, x as get, x as "c-d", x as ünï, x as plain, x as "a\\"b\\\\c" };
+      `,
+    },
+    runtimeFiles: {
+      "/names.mjs": logExportNames("./out.cjs"),
+    },
+    outfile: "/out.cjs",
+    format: "cjs",
+    target: "node",
+    onAfterBundle(api) {
+      expect(api.readFile("/out.cjs")).toEndWith(
+        `0 && (module.exports = { "a\\"b\\\\c": null, await: null, "c-d": null, class: null, get: null, let: null, plain: null, static: null, "ünï": null });\n`,
+      );
+    },
+    run: ["node", "bun"].map(runtime => ({
+      file: "/names.mjs",
+      runtime: runtime as "node" | "bun",
+      stdout: sameExportNames('a"b\\c', "await", "c-d", "class", "get", "let", "plain", "static", "ünï"),
+    })),
+  });
+
+  // An entry point that something require()s gets an ESM wrapper, and the end
+  // of the file calls that wrapper. The names follow the call.
+  for (const minify of [false, true]) {
+    itBundled(`cjs/NodeReadsExportNamesOfWrappedEntry${minify ? "_minify" : ""}`, {
+      files: {
+        "/entry.mjs": /* js */ `
+          export const value = [1, 2, 3].map(n => n * 2);
+          export function self() { return require("./entry.mjs"); }
+        `,
+      },
+      runtimeFiles: {
+        "/names.mjs": logExportNames("./out.cjs"),
+      },
+      outfile: "/out.cjs",
+      format: "cjs",
+      target: "node",
+      minifyWhitespace: minify,
+      onAfterBundle(api) {
+        expect(api.readFile("/out.cjs")).toEndWith(
+          minify
+            ? `init_entry();0&&(module.exports={self:null,value:null});\n`
+            : `init_entry();\n// Annotate the CommonJS export names for ESM import in node:\n0 && (module.exports = { self: null, value: null });\n`,
+        );
+      },
+      run: { file: "/names.mjs", runtime: "node", stdout: sameExportNames("self", "value") },
+    });
+  }
+
+  // The file of one entry point can print in the output of another. Each output
+  // names the exports of its own entry point only.
+  itBundled("cjs/NodeReadsExportNamesOfEachEntryPoint", {
+    files: {
+      "/a.ts": `import { b } from "./b.ts"; export const a = b + 1;`,
+      "/b.ts": `export const b = 1; export const other = 2;`,
+    },
+    runtimeFiles: {
+      "/names.mjs": logScannedNames("./out/a.js", "./out/b.js"),
+    },
+    entryPoints: ["/a.ts", "/b.ts"],
+    outdir: "/out",
+    format: "cjs",
+    target: "node",
+    run: { file: "/names.mjs", runtime: "node", stdout: `[["a"],["b","other"]]` },
+  });
+
+  // `export * from "ext"` of an external is `...require("ext")` in the
+  // statement. Node then scans that file for its names.
+  const externalStarFiles = {
+    "/node_modules/ext/index.js": `exports.fromExt = 1;`,
+    "/node_modules/ext2/index.js": `exports.fromExt2 = 2;`,
+    "/names.mjs": logExportNames("./out.cjs"),
+  };
+  itBundled("cjs/NodeReadsExportNamesThroughExternalExportStar", {
+    files: {
+      "/entry.mjs": `export * from "ext"; export * from "ext2"; export const own = 1;`,
+    },
+    runtimeFiles: externalStarFiles,
+    external: ["ext", "ext2"],
+    outfile: "/out.cjs",
+    format: "cjs",
+    target: "node",
+    onAfterBundle(api) {
+      expect(api.readFile("/out.cjs")).toEndWith(
+        `0 && (module.exports = { own: null, ...require("ext"), ...require("ext2") });\n`,
+      );
+    },
+    run: { file: "/names.mjs", runtime: "node", stdout: sameExportNames("fromExt", "fromExt2", "own") },
+  });
+  for (const minify of [false, true]) {
+    itBundled(`cjs/NodeReadsExportNamesThroughExternalExportStarOnly${minify ? "_minify" : ""}`, {
+      files: {
+        "/entry.mjs": `export * from "ext"; export * from "ext2"; export default 5;`,
+      },
+      runtimeFiles: externalStarFiles,
+      external: ["ext", "ext2"],
+      outfile: "/out.cjs",
+      format: "cjs",
+      target: "node",
+      minifyWhitespace: minify,
+      onAfterBundle(api) {
+        expect(api.readFile("/out.cjs")).toEndWith(
+          minify
+            ? `0&&(module.exports={...require("ext"),...require("ext2")});\n`
+            : `0 && (module.exports = { ...require("ext"), ...require("ext2") });\n`,
+        );
+      },
+      run: { file: "/names.mjs", runtime: "node", stdout: sameExportNames("fromExt", "fromExt2") },
+    });
+  }
+  itBundled("cjs/NodeReadsExportNamesWithLineLimit", {
+    files: {
+      "/entry.mjs": `export * from "ext"; export const first = 1, second = 2;`,
+    },
+    runtimeFiles: externalStarFiles,
+    external: ["ext"],
+    outfile: "/out.cjs",
+    format: "cjs",
+    target: "node",
+    lineLimit: 32,
+    onAfterBundle(api) {
+      expect(api.readFile("/out.cjs")).toEndWith(`{ first: null,\nsecond: null,\n...require("ext") });\n`);
+    },
+    run: { file: "/names.mjs", runtime: "node", stdout: sameExportNames("first", "fromExt", "second") },
+  });
+  // The specifier is a JSON string too.
+  itBundled("cjs/ExportNamesStatementQuotesSpecifier", {
+    files: {
+      "/entry.mjs": `export * from 'we"ird'; export const own = 1;`,
+    },
+    external: ['we"ird'],
+    backend: "api",
+    outfile: "/out.cjs",
+    format: "cjs",
+    target: "node",
+    onAfterBundle(api) {
+      expect(api.readFile("/out.cjs")).toEndWith(`0 && (module.exports = { own: null, ...require("we\\"ird") });\n`);
+    },
+  });
+
+  // The names that `export *` of a bundled CommonJS file adds are only known at
+  // run time. The statement names the rest.
+  itBundled("cjs/NodeReadsOwnExportNamesNextToBundledCommonJSExportStar", {
+    files: {
+      "/entry.mjs": `export * from "./dep.cjs"; export const own = 1;`,
+      "/dep.cjs": `exports.fromDep = 1;`,
+    },
+    runtimeFiles: {
+      "/names.mjs": logScannedNames("./out.cjs"),
+    },
+    outfile: "/out.cjs",
+    format: "cjs",
+    target: "node",
+    onAfterBundle(api) {
+      const out = api.readFile("/out.cjs");
+      expect(out).toContain("__reExport(exports_entry, ");
+      expect(out).toEndWith(`0 && (module.exports = { own: null });\n`);
+    },
+    run: { file: "/names.mjs", runtime: "node", stdout: `[["own"]]` },
+  });
+
+  // Node adds the names `default` and `module.exports` itself. Node 23.0 to 23.9
+  // aborts when the scan gives them that name.
+  itBundled("cjs/ExportNamesStatementLeavesOutModuleExports", {
+    files: {
+      "/entry.mjs": `export * from "./dep.mjs"; export const own = 1;`,
+      "/dep.mjs": `const P = 1; export { P as "module.exports", P as depName };`,
+    },
+    runtimeFiles: {
+      "/names.mjs": logScannedNames("./out.cjs"),
+    },
+    outfile: "/out.cjs",
+    format: "cjs",
+    target: "node",
+    onAfterBundle(api) {
+      expect(api.readFile("/out.cjs")).toEndWith(`0 && (module.exports = { depName: null, own: null });\n`);
+    },
+    run: { file: "/names.mjs", runtime: "node", stdout: `[["depName","own"]]` },
+  });
+
+  // No statement when there is nothing to name, and none for another target.
+  for (const [name, options] of Object.entries({
+    DefaultOnly: { files: { "/entry.mjs": `export default function f() { return 1; }` } },
+    ModuleExportsOnly: { files: { "/entry.mjs": `const f = 1; export default f; export { f as "module.exports" };` } },
+    NoExports: { files: { "/entry.mjs": `console.log("side effect");` } },
+    CommonJSEntry: { files: { "/entry.cjs": `exports.a = 1; module.exports.b = 2;` } },
+    TargetBrowser: { files: { "/entry.mjs": `export const a = 1;` }, target: "browser" },
+  } as const)) {
+    itBundled(`cjs/NoExportNamesStatement_${name}`, {
+      outfile: "/out.cjs",
+      format: "cjs",
+      target: "node",
+      ...options,
+      onAfterBundle(api) {
+        // Neither the `module.exports` form nor the `exports.name` one that a CommonJS entry point would get.
+        expect(api.readFile("/out.cjs")).not.toContain("0 && (");
+      },
+    });
+  }
+
+  // Node cannot load a chunk that has the `@bun-cjs` wrapper, so that chunk
+  // gets no statement. A chunk for Node without the wrapper gets one.
+  for (const [name, options] of Object.entries({
+    TargetBun: { target: "bun" },
+    BunHashbang: { target: "node", files: { "/entry.mjs": `#!/usr/bin/env bun\nexport const a = 1;` } },
+  } as const)) {
+    itBundled(`cjs/ExportNamesStatementOnlyWithoutBunWrapper_${name}`, {
+      files: { "/entry.mjs": `export const a = 1;` },
+      outfile: "/out.cjs",
+      format: "cjs",
+      ...options,
+      onAfterBundle(api) {
+        const out = api.readFile("/out.cjs");
+        expect(out).toContain("// @bun @bun-cjs");
+        expect(out).not.toContain("0 && (");
+      },
+    });
+  }
+});
+
+// In Node.js `require`, `__dirname` and `__filename` are parameters, which a `var` of the same name leaves as they are.
+describe("a var named like a parameter of a CommonJS module", () => {
+  for (const [name, source, expected] of [
+    ["require", `var require; module.exports = typeof require + require("./dep.cjs");`, "functiondep"],
+    [
+      "a-list",
+      `var requirejs, require, define; module.exports = typeof requirejs + require("./dep.cjs");`,
+      "undefineddep",
+    ],
+    ["itself", `var require = require; module.exports = typeof require;`, "function"],
+    ["a-default", `var require = require || (() => "own"); module.exports = require("fs").constants.F_OK;`, "0"],
+    ["no-exports", `var require = require || (() => "own"); console.log(require("fs").constants.F_OK);`, "0\n{}"],
+    [
+      "a-function",
+      `var first = typeof require; var require = x => "own " + x; module.exports = first + require("a");`,
+      "functionown a",
+    ],
+    ["a-block", `if (false) { var require = 1; } module.exports = typeof require;`, "function"],
+    ["a-property", `var require, r = {}; r.require = 1; module.exports = require("./dep.cjs") + r.require;`, "dep1"],
+    ["dirname", `var __dirname, __filename; module.exports = typeof __dirname + typeof __filename;`, "stringstring"],
+    [
+      "own-function",
+      `function require(x) { return "own " + x; } module.exports = require("./dep.cjs");`,
+      "own ./dep.cjs",
+    ],
+    ["nested", `module.exports = (function () { var require; return typeof require; })();`, "undefined"],
+    ["a-pattern", `var { require } = { require: x => "mine " + x }; module.exports = require("fs");`, "mine fs"],
+    ["a-renamed-pattern", `var { a: require } = { a: x => "mine " + x }; module.exports = require("fs");`, "mine fs"],
+    ["an-array-pattern", `var [require] = [x => "mine " + x]; module.exports = require("fs");`, "mine fs"],
+    [
+      "a-nested-pattern",
+      `var { a: [, { require }] } = { a: [0, { require: x => "mine " + x }] }; module.exports = require("fs");`,
+      "mine fs",
+    ],
+    ["a-comment", `var require /* not that one */ = x => "mine " + x; module.exports = require("fs");`, "mine fs"],
+    ["for-of", `for (var require of [x => "mine " + x]); module.exports = require("fs");`, "mine fs"],
+    [
+      "for-of-a-pattern",
+      `for (var { require } of [{ require: x => "mine " + x }]); module.exports = require("fs");`,
+      "mine fs",
+    ],
+    ["for-in", `for (var require in { key: 1 }); module.exports = require;`, "key"],
+    ["an-assigned-pattern", `var require; [require] = [x => "mine " + x]; module.exports = require("fs");`, "mine fs"],
+    [
+      "an-assigned-loop",
+      `var require; for (require of [x => "mine " + x]); module.exports = require("fs");`,
+      "mine fs",
+    ],
+    ["counted", `var require; require++; module.exports = String(require);`, "NaN"],
+    ["only-in-a-comment", `/* require = 1 */ var require; module.exports = require("./dep.cjs");`, "dep"],
+    ["in-a-block-of-a-loop", `for (var require; ;) { module.exports = require("./dep.cjs"); break; }`, "dep"],
+  ]) {
+    for (const minifyIdentifiers of [false, true]) {
+      itBundled(`cjs/VarOfParameter-${name}${minifyIdentifiers ? "-minified" : ""}`, {
+        target: "bun",
+        minifyIdentifiers,
+        files: {
+          "/entry.cjs": `console.log(require("./file.cjs"));`,
+          "/file.cjs": source,
+          "/dep.cjs": `module.exports = "dep";`,
+        },
+        run: { stdout: expected },
+      });
+    }
+  }
+});
+
+describe("a var named __dirname or __filename", () => {
+  // node:path of a browser bundle splits at "/" alone.
+  const ownFolder = String.raw`__dirname.split(/[\\/]/).pop()`;
+  const withoutPath = [
+    [
+      "a-value",
+      `var __dirname = "/own", __filename = "/own/a.js"; module.exports = __dirname + __filename;`,
+      "/own/own/a.js",
+    ],
+    ["assigned-later", `var __dirname; __dirname = "/own"; module.exports = __dirname;`, "/own"],
+    ["a-closure", `var __dirname = "/own"; module.exports = (() => __dirname)();`, "/own"],
+    ["a-function", `var __dirname = "/own"; module.exports = f(); function f() { return __dirname; }`, "/own"],
+    ["after-a-call", `var now = Date.now(); var __dirname = "/own"; module.exports = __dirname;`, "/own"],
+    ["a-computed-value", `var __dirname = ["", "own"].join("/"); module.exports = __dirname;`, "/own"],
+    ["no-exports", `var __dirname = "/own"; console.log(__dirname);`, "/own\n{}"],
+  ];
+  const withPath = [
+    ["no-value", `var __dirname; module.exports = ${ownFolder};`, "own-folder"],
+    [
+      "read-first",
+      `var first = ${ownFolder}; var __dirname = "/own"; module.exports = first + __dirname;`,
+      "own-folder/own",
+    ],
+    ["or", `var __dirname = __dirname || "/own"; module.exports = ${ownFolder};`, "own-folder"],
+    [
+      "typeof",
+      `var __dirname = typeof __dirname === "string" ? ${ownFolder} : "/own"; module.exports = __dirname;`,
+      "own-folder",
+    ],
+    ["joined", `var __dirname = require("path").join(__dirname, "sub"); module.exports = ${ownFolder};`, "sub"],
+    ["appended", `var __dirname; __dirname += "/sub"; module.exports = ${ownFolder};`, "sub"],
+    ["a-condition", `if (Date.now() < 0) { var __dirname = "/own"; } module.exports = ${ownFolder};`, "own-folder"],
+    ["a-loop", `for (var __dirname of []); module.exports = ${ownFolder};`, "own-folder"],
+    [
+      "a-hoisted-function",
+      `var first = f(); var __dirname = "/own"; module.exports = first + __dirname; function f() { return ${ownFolder}; }`,
+      "own-folder/own",
+    ],
+    ["a-pattern", `var { __dirname } = { __dirname: "/own" }; module.exports = __dirname;`, "/own"],
+    ["an-assigned-pattern", `var __dirname; [__dirname] = ["/own"]; module.exports = __dirname;`, "/own"],
+    ["for-in", `for (var __filename in { own: 1 }); module.exports = __filename;`, "own"],
+  ];
+  for (const [rows, hasPath] of [
+    [withoutPath, false],
+    [withPath, true],
+  ] as const) {
+    for (const [name, source, expected] of rows) {
+      for (const target of ["browser", "node", "bun"] as const) {
+        itBundled(`cjs/VarOfPath-${name}-${target}`, {
+          target,
+          files: {
+            "/entry.js": `console.log(require("./own-folder/file.cjs"));`,
+            "/own-folder/file.cjs": source,
+          },
+          onAfterBundle(api) {
+            if (hasPath) return;
+            const withoutComments = api.readFile("/out.js").replace(/^\/\/.*$/gm, "");
+            expect(withoutComments).not.toContain("own-folder");
+          },
+          run: { stdout: expected },
+        });
+      }
+    }
+  }
+});
+
+describe("a CommonJS module that import()s itself and throws", () => {
+  for (const minifySyntax of [false, true]) {
+    itBundled(`cjs/ThrowingModuleImportsItself${minifySyntax ? "-minified" : ""}`, {
+      target: "bun",
+      minifySyntax,
+      minifyWhitespace: minifySyntax,
+      minifyIdentifiers: minifySyntax,
+      files: {
+        "/entry.cjs": `
+          try { require("./throws.cjs"); } catch {}
+          try { require("./throws.cjs"); } catch {}
+        `,
+        "/throws.cjs": `
+          console.log("runs");
+          import("./throws.cjs").catch(error => console.log(error.message));
+          throw new Error("thrown");
+        `,
+      },
+      run: { stdout: "runs\nruns\nruns\nthrown\nthrown\nthrown" },
+    });
+  }
 });

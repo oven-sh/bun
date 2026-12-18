@@ -149,6 +149,20 @@ build.onLoad({ filter: /^a$/, namespace: "virtual" }, () => ({ contents: "base",
 build.onLoad({ filter: /^b/, namespace: "virtual" }, () => ({ contents: "data", loader: "dataurl" }));`,
     ],
   },
+  "the loaders binary and empty": {
+    alone: true,
+    files: {
+      "main.ts": `// @ts-nocheck
+import a from "virtual:binary"; import b from "virtual:empty"; import c from "./c.txt" with { type: "bytes" };
+console.log(a.toHex(), b, c.toHex(), (await import("./c.txt", { with: { type: "bytes" } })).default.toHex());`,
+      "c.txt": "﻿c",
+    },
+    plugins: [
+      `build.onResolve({ filter: /^virtual:/ }, (args: any) => ({ path: args.path.slice(8), namespace: "virtual" }));
+build.onLoad({ filter: /.*/, namespace: "virtual" }, (args: any) => ({ contents: "a", loader: args.path }));`,
+    ],
+    prints: "61 {} efbbbf63 efbbbf63\n",
+  },
   "the loaders md and xml": {
     alone: true,
     files: {

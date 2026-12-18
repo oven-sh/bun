@@ -51,7 +51,7 @@ pub(crate) fn parse(heap: &JsHeap<'_>, input: &[u8]) -> JsResult<JSValue> {
                 }
                 Err(json5::ExternalError::SyntaxError) => {
                     if !log.msgs.is_empty() {
-                        let first_msg = &log.msgs[0];
+                        let first_msg = &log.msgs.get_mut()[0];
                         return Err(global.throw_value(global.create_syntax_error_instance(
                             format_args!(
                                 "JSON5 Parse error: {}",
@@ -94,7 +94,8 @@ impl From<JsError> for StringifyError {
 
 type StringifyResult<T> = Result<T, StringifyError>;
 
-enum Space {
+/// `JSON.stringify`'s `space`.
+pub(super) enum Space {
     Minified,
     Number(u32),
     /// +1 WTF ref owned for the lifetime of the `Stringifier`.
@@ -102,12 +103,12 @@ enum Space {
 }
 
 impl Space {
-    fn init(global: &JSGlobalObject, space_value: JSValue) -> JsResult<Space> {
+    #[inline(always)]
+    pub(super) fn init(global: &JSGlobalObject, space_value: JSValue) -> JsResult<Space> {
         let space = space_value.unwrap_boxed_primitive(global)?;
-        if space.is_number() {
+        if let Some(num_f) = space.get_number() {
             // Clamp on the float to match the spec's min(10, ToIntegerOrInfinity(space)).
             // toInt32() wraps large values and Infinity to 0, which is wrong.
-            let num_f = space.as_number();
             if num_f.is_nan() || num_f < 1.0 {
                 // handles NaN, -Infinity, 0, negatives
                 return Ok(Space::Minified);
@@ -148,12 +149,11 @@ impl Stringifier {
             return Ok(());
         }
 
-        if unwrapped.is_number() {
-            if unwrapped.is_int32() {
-                self.builder.append_int(unwrapped.as_int32());
+        if let Some(num) = unwrapped.get_number() {
+            if let Some(int) = unwrapped.get_int32() {
+                self.builder.append_int(int);
                 return Ok(());
             }
-            let num = unwrapped.as_number();
             if num.is_infinite() && num.is_sign_negative() {
                 self.builder.append_latin1(b"-Infinity");
             } else if num.is_infinite() {
@@ -172,12 +172,9 @@ impl Stringifier {
                 .into());
         }
 
-        if unwrapped.is_boolean() {
-            self.builder.append_latin1(if unwrapped.as_boolean() {
-                b"true"
-            } else {
-                b"false"
-            });
+        if let Some(boolean) = unwrapped.get_boolean() {
+            self.builder
+                .append_latin1(if boolean { b"true" } else { b"false" });
             return Ok(());
         }
 
@@ -188,16 +185,7 @@ impl Stringifier {
         }
 
         // Object or array — check for circular references.
-        // The call site is wired for fallible
-        // allocation (Err → OutOfMemory), but `zig_hash_map`'s grow path currently
-        // allocates infallibly and aborts on OOM, so the Err arm only becomes live
-        // once the collections-side grow is made fallible.
-        let was_present = self
-            .visiting
-            .get_or_put(unwrapped)
-            .map_err(|_| StringifyError::Js(JsError::OutOfMemory))?
-            .found_existing;
-        if was_present {
+        if self.visiting.insert(unwrapped, ()).is_some() {
             return Err(global
                 .throw(format_args!("Converting circular structure to JSON5"))
                 .into());

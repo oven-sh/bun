@@ -18,13 +18,13 @@ pub(crate) struct Batch {
 }
 
 impl Batch {
-    pub(crate) fn start(interp: &Interpreter, cmd: NodeId, tasks: usize) {
+    pub(crate) fn start(interp: &mut Interpreter, cmd: NodeId, tasks: usize) {
         let me = Builtin::of_mut(interp, cmd);
         *me.running.get_mut() = tasks;
         me.state = State::Batch(Batch::default());
     }
 
-    pub(crate) fn of(interp: &Interpreter, cmd: NodeId) -> Option<&mut Batch> {
+    pub(crate) fn of<'a>(interp: &'a mut Interpreter, cmd: NodeId) -> Option<&'a mut Batch> {
         match &mut Builtin::of_mut(interp, cmd).state {
             State::Batch(batch) => Some(batch),
             _ => None,
@@ -32,7 +32,7 @@ impl Batch {
     }
 
     pub(crate) fn report(
-        interp: &Interpreter,
+        interp: &mut Interpreter,
         cmd: NodeId,
         err: Option<Vec<u8>>,
         out: Vec<u8>,
@@ -45,43 +45,38 @@ impl Batch {
         Self::print(interp, cmd, err, out)
     }
 
-    fn print(interp: &Interpreter, cmd: NodeId, err: Option<Vec<u8>>, out: Vec<u8>) -> Yield {
+    fn print(interp: &mut Interpreter, cmd: NodeId, err: Option<Vec<u8>>, out: Vec<u8>) -> Yield {
         if let Some(err) = err {
-            match Builtin::sink(interp, cmd, IoKind::Stderr) {
-                Sink::Fd(fd) => {
-                    let Some(batch) = Self::of(interp, cmd) else {
-                        return Yield::suspended();
-                    };
+            match Builtin::sink_and_state(interp, cmd, IoKind::Stderr) {
+                (Sink::Fd(fd), State::Batch(batch)) => {
                     batch.writes.push_back(Some(out));
                     return fd.enqueue(&err);
                 }
-                Sink::Memory(memory) => drop(memory.write(&err)),
+                (Sink::Fd(_), _) => return Yield::suspended(),
+                (Sink::Memory(memory), _) => drop(memory.write(&err)),
             }
         }
-        match Builtin::sink(interp, cmd, IoKind::Stdout) {
-            Sink::Fd(fd) => {
-                // An empty write completes at once, which releases what the oldest entry holds back.
-                if let Some(batch) = Self::of(interp, cmd)
-                    && (!out.is_empty() || !batch.writes.is_empty())
-                {
-                    batch.writes.push_back(None);
-                    return fd.enqueue(&out);
-                }
+        match Builtin::sink_and_state(interp, cmd, IoKind::Stdout) {
+            // An empty write completes at once, which releases what the oldest entry holds back.
+            (Sink::Fd(fd), State::Batch(batch)) if !out.is_empty() || !batch.writes.is_empty() => {
+                batch.writes.push_back(None);
+                return fd.enqueue(&out);
             }
-            Sink::Memory(memory) => drop(memory.write(&out)),
+            (Sink::Fd(_), _) => {}
+            (Sink::Memory(memory), _) => drop(memory.write(&out)),
         }
         Self::settle(interp, cmd)
     }
 
     /// Whether the write failed makes no difference.
-    pub(crate) fn on_write(interp: &Interpreter, cmd: NodeId) -> Yield {
+    pub(crate) fn on_write(interp: &mut Interpreter, cmd: NodeId) -> Yield {
         match Self::of(interp, cmd).and_then(|batch| batch.writes.pop_front().flatten()) {
             Some(out) => Self::print(interp, cmd, None, out),
             None => Self::settle(interp, cmd),
         }
     }
 
-    pub(crate) fn settle(interp: &Interpreter, cmd: NodeId) -> Yield {
+    pub(crate) fn settle(interp: &mut Interpreter, cmd: NodeId) -> Yield {
         let me = Builtin::of_mut(interp, cmd);
         let State::Batch(batch) = &mut me.state else {
             return Yield::suspended();
@@ -94,6 +89,7 @@ impl Batch {
         if let Some((err, out)) = batch.ebusy.as_mut().and_then(|it| it.next_failure()) {
             return Self::print(interp, cmd, err, out);
         }
-        Builtin::done(interp, cmd, ExitCode::from(batch.failed))
+        let exit_code = ExitCode::from(batch.failed);
+        Builtin::done(interp, cmd, exit_code)
     }
 }

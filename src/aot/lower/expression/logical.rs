@@ -53,7 +53,7 @@ fn where_left_sides_go_at_once(
     answers
 }
 
-fn is_written_as_boolean(kind: ExprKind) -> bool {
+pub(in crate::lower) fn is_written_as_boolean(kind: ExprKind) -> bool {
     match kind {
         ExprKind::True | ExprKind::False | ExprKind::Unary { op: UnOp::Not, .. } => true,
         ExprKind::Binary { op, .. } => matches!(
@@ -124,6 +124,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         usage: ResultUsage,
         tail: Tail<'_>,
     ) -> ValueId {
+        if usage == ResultUsage::Value && self.is_boolean_chain_with_object_test(expression) {
+            return self.lower_condition_as_value(expression);
+        }
         let hir = self.file.hir;
         let decisions = self.file.decisions();
         let mut spine: SmallVec<[(ExprId, LogicalOperator, ExprId); 4]> = SmallVec::new();
@@ -244,6 +247,14 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 break;
             }
             let Branches { yes, no } = hir.branches(branches);
+            if let Some(answer) = self.find_answer_of_case(test) {
+                current = if answer { yes } else { no };
+                self.enter_counted_expression(current);
+                if answer {
+                    break;
+                }
+                continue;
+            }
             if decisions.is_dead_expr(yes) {
                 self.lower_test_with_known_answer(test, in_bun_run.is_dead_expr(yes));
                 current = no;
@@ -303,30 +314,24 @@ fn lower_part_of_comma(
 
 pub(super) fn lower_comma_prefix(
     lowering: &mut FunctionLowering<'_, '_, '_, '_, '_>,
-    expression: ExprId,
+    prefix: ExprId,
     usage: ResultUsage,
-) -> ExprId {
+) {
     let hir = lowering.file.hir;
     let mut rights: SmallVec<[ExprId; 8]> = SmallVec::new();
-    let mut innermost = expression;
+    let mut innermost = prefix;
     while let ExprKind::Binary {
         op: BinOp::Comma,
         left,
         right,
     } = hir[innermost].kind
+        && !is_decided(lowering.file, innermost)
     {
-        if innermost != expression && is_decided(lowering.file, innermost) {
-            break;
-        }
         rights.push(right);
         innermost = left;
     }
-    let Some((&last, earlier)) = rights.split_first() else {
-        unreachable!("lower_comma_prefix takes a comma expression");
-    };
     lower_part_of_comma(lowering, innermost, usage);
-    for &right in earlier.iter().rev() {
+    for &right in rights.iter().rev() {
         lower_part_of_comma(lowering, right, usage);
     }
-    last
 }

@@ -1,0 +1,2 @@
+[bun_react_compiler]
+"tested_then_unwrapped:src/react_compiler/inference/propagate_scope_dependencies_hir.rs" = 5

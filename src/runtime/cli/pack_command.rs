@@ -1,7 +1,6 @@
 use bun_collections::VecExt;
 use core::fmt;
 use std::borrow::Cow;
-use std::io::Write as _;
 
 use crate::cli::publish_command as Publish;
 use crate::cli::run_command::{ConfigureEnvOptions, RunCommand};
@@ -18,22 +17,12 @@ use bun_install::PackageManager;
 use bun_install::package_manager::LogLevel;
 use bun_install::package_manager::workspace_manifests::WorkspaceManifests;
 use bun_install::package_manager::workspace_package_json_cache as WorkspacePackageJSONCache;
+use bun_install_types::DependencyGroup;
 use bun_js_printer as js_printer;
 use bun_parsers::json as JSON;
-use bun_paths::resolve_path::{self, normalize_buf_z_spill};
-use bun_paths::{self as path, SEP_STR};
+use bun_paths::{self as path, Path, without_trailing_sep};
 use bun_sha_hmac::sha;
 use bun_sys::{self, CloseOnDrop, Dir, Fd, FdDirExt as _, File, dir_iterator as DirIterator};
-
-/// Returns a raw projection, because `pack()` holds the resulting `&mut MapEntry` across other uses
-/// of `ctx.manager`.
-#[inline]
-fn pm_workspace_cache<'a>(
-    m: *mut PackageManager,
-) -> &'a mut WorkspacePackageJSONCache::WorkspacePackageJSONCache {
-    // SAFETY: `m` is the caller's live `&mut PackageManager`; `pack()` touches the cache only through here.
-    unsafe { &mut (*m).workspace_package_json_cache }
-}
 
 pub(crate) struct PackCommand;
 
@@ -55,19 +44,16 @@ pub(crate) struct Stats {
 impl<'a> Context<'a> {
     pub(crate) fn print_summary(
         stats: Stats,
-        maybe_shasum: Option<&[u8; sha::SHA1::DIGEST]>,
-        maybe_integrity: Option<&[u8; sha::SHA512::DIGEST]>,
+        digests: Option<(&[u8; sha::SHA1::DIGEST], &[u8; sha::SHA512::DIGEST])>,
         log_level: LogLevel,
     ) {
         if log_level != LogLevel::Silent && log_level != LogLevel::Quiet {
             bun_core::prettyln!("\n<r><b><blue>Total files<r>: {}", stats.total_files);
-            if let Some(shasum) = maybe_shasum {
+            if let Some((shasum, integrity)) = digests {
                 bun_core::prettyln!(
                     "<b><blue>Shasum<r>: {}",
                     bun_fmt::bytes_to_hex_lower_string(shasum),
                 );
-            }
-            if let Some(integrity) = maybe_integrity {
                 bun_core::prettyln!(
                     "<b><blue>Integrity<r>: {}",
                     bun_fmt::integrity::<true>(*integrity),
@@ -114,7 +100,7 @@ impl PackCommand {
         ctx: Command::Context<'_>,
         manager: &mut PackageManager,
         original_cwd: &[u8],
-    ) -> crate::Result<()> {
+    ) {
         if manager.options.log_level != LogLevel::Silent
             && manager.options.log_level != LogLevel::Quiet
         {
@@ -130,15 +116,14 @@ impl PackCommand {
             Output::err_generic(
                 "cannot use both filename and destination at the same time with tarball: filename \"{}\" and destination \"{}\"",
                 (
-                    bstr::BStr::new(strings::without_trailing_slash(options.pack_filename)),
-                    bstr::BStr::new(strings::without_trailing_slash(options.pack_destination)),
+                    bstr::BStr::new(without_trailing_sep(options.pack_filename)),
+                    bstr::BStr::new(without_trailing_sep(options.pack_destination)),
                 ),
             );
             Global::crash();
         }
         // The path is relative to `original_cwd`, and `PackageManager::init` has changed the
         // directory since.
-        let mut abs_buf = bun_paths::path_buffer_pool::get();
         for (what, option) in [
             ("filename", &mut options.pack_filename),
             ("destination name", &mut options.pack_destination),
@@ -146,25 +131,21 @@ impl PackCommand {
             if option.is_empty() {
                 continue;
             }
-            let Some(abs) = resolve_path::join_abs_string_buf_checked::<path::platform::Auto>(
-                original_cwd,
-                &mut abs_buf,
-                &[*option],
-            ) else {
+            let spelling = bun_sys::converted_spelling(option, path::from_portable);
+            let mut abs = Path::resolve(&[original_cwd, &spelling]);
+            // `--filename out/` names a directory, so writing the tarball to it has to fail.
+            abs.copy_trailing_sep_from(option);
+            let Ok(abs) = abs.check_len() else {
                 Output::err_generic(
                     "archive {} too long: \"{}\"",
-                    (
-                        what,
-                        bstr::BStr::new(strings::without_trailing_slash(*option)),
-                    ),
+                    (what, bstr::BStr::new(without_trailing_sep(*option))),
                 );
                 Global::crash();
             };
-            *option = crate::cli::cli_dupe(abs);
+            *option = crate::cli::cli_dupe(&abs);
         }
-        drop(abs_buf);
 
-        let abs_pkg_json = ZBox::from_bytes(manager.original_package_json_path.as_bytes());
+        let abs_pkg_json = manager.original_package_json_path.to_zbox();
 
         let pack_ctx = Context {
             manager,
@@ -195,7 +176,6 @@ impl PackCommand {
                 PackError::RestrictedUnscopedPackage | PackError::PrivatePackage => unreachable!(),
             }
         }
-        Ok(())
     }
 }
 
@@ -297,12 +277,11 @@ pub(crate) struct PackQueue {
 }
 impl PackQueue {
     /// Drops a path that's already queued, so that no file is packed twice.
-    fn add(&mut self, item: PackQueueItem) -> Result<(), AllocError> {
-        if self.seen.get_or_put(item.path.as_bytes())?.found_existing {
-            return Ok(());
+    fn add(&mut self, item: PackQueueItem) {
+        if self.seen.get_or_put(item.path.as_bytes()).found_existing {
+            return;
         }
         self.heap.push(item);
-        Ok(())
     }
     fn count(&self) -> usize {
         self.heap.len()
@@ -339,8 +318,16 @@ fn iterate_included_project_tree(
     includes: &[Pattern<'_>],
     excludes: &[Pattern<'_>],
     root_dir: &Dir,
+    root_path: &[u8],
     log_level: LogLevel,
-) -> Result<(), AllocError> {
+) {
+    #[derive(PartialEq)]
+    enum Inclusion {
+        Excluded,
+        ByPattern,
+        Always,
+    }
+
     let mut dirs = vec![DirInfo(Dir::from_fd(root_dir.fd), Box::default(), 1)];
     let mut included_dirs: Vec<DirInfo> = Vec::new();
 
@@ -351,71 +338,73 @@ fn iterate_included_project_tree(
 
         let mut dir_iter = DirIterator::iterate(Fd::from_std_dir(dir));
         while let Some(entry) = next_dir_entry(&mut dir_iter, &dir_subpath) {
-            if entry.kind != bun_sys::FileKind::File && entry.kind != bun_sys::FileKind::Directory {
+            if entry.kind() != bun_sys::FileKind::File
+                && entry.kind() != bun_sys::FileKind::Directory
+            {
                 continue;
             }
 
             let entry_name = entry.name.slice_u8();
-            let entry_subpath = entry_subpath(&dir_subpath, entry_name)?;
+            let entry_subpath = entry_subpath(&dir_subpath, entry_name);
 
-            let mut included = false;
-            let mut is_unconditionally_included = false;
+            let mut inclusion = Inclusion::Excluded;
 
             if dir_depth == 1 {
                 if entry_name == b"package.json" || entry_name == b"node_modules" {
                     continue;
                 }
 
-                if entry.kind == bun_sys::FileKind::File
+                if entry.kind() == bun_sys::FileKind::File
                     && is_unconditionally_included_file(entry_name)
                 {
-                    included = true;
-                    is_unconditionally_included = true;
+                    inclusion = Inclusion::Always;
                 }
             }
 
             if let Some((pattern, kind)) = is_unconditionally_excluded(entry_name, dir_depth) {
-                print_ignored(log_level, kind, pattern, &entry_subpath, entry.kind);
+                print_ignored(log_level, kind, pattern, &entry_subpath, entry.kind());
                 continue;
             }
 
-            if !included {
+            if inclusion == Inclusion::Excluded {
                 for include in includes {
                     if include.flags.contains(PatternFlags::DIRS_ONLY)
-                        && entry.kind != bun_sys::FileKind::Directory
+                        && entry.kind() != bun_sys::FileKind::Directory
                     {
                         continue;
                     }
 
                     // `index.js` matches only at the root, `**/index.js` at any depth
                     if include.glob.r#match(entry_subpath.as_bytes()).matches() {
-                        included = true;
+                        inclusion = Inclusion::ByPattern;
                     }
                 }
             }
 
             // There may be a "narrowing" exclusion that excludes a subset
             // of files within an included directory/pattern.
-            if included && !is_unconditionally_included && !excludes.is_empty() {
+            if inclusion == Inclusion::ByPattern && !excludes.is_empty() {
                 for exclude in excludes {
                     if exclude.flags.contains(PatternFlags::DIRS_ONLY)
-                        && entry.kind != bun_sys::FileKind::Directory
+                        && entry.kind() != bun_sys::FileKind::Directory
                     {
                         continue;
                     }
 
                     let result = exclude.glob.r#match(entry_subpath.as_bytes());
                     if result.is_negated() && !result.matches() {
-                        included = false;
+                        inclusion = Inclusion::Excluded;
                     }
                 }
             }
 
-            if entry.kind == bun_sys::FileKind::File {
-                if included && !is_listed_bin(bins, BinType::File, &entry_subpath) {
+            if entry.kind() == bun_sys::FileKind::File {
+                if inclusion != Inclusion::Excluded
+                    && !is_listed_bin(bins, BinType::File, &entry_subpath)
+                {
                     pack_queue.add(PackQueueItem {
                         path: entry_subpath,
-                    })?;
+                    });
                 }
                 continue;
             }
@@ -425,7 +414,7 @@ fn iterate_included_project_tree(
             // TODO: do not traverse directories whose files a pattern all excludes (`!test/**`)
             let subdir = open_subdir(dir, entry_name, &entry_subpath);
             let subdir = DirInfo(subdir, entry_subpath.as_bytes().into(), dir_depth + 1);
-            if included {
+            if inclusion != Inclusion::Excluded {
                 included_dirs.push(subdir);
             } else {
                 dirs.push(subdir);
@@ -440,11 +429,10 @@ fn iterate_included_project_tree(
             bins,
             Some(excludes),
             included_dir_info,
+            (root_path, 0),
             log_level,
-        )?;
+        );
     }
-
-    Ok(())
 }
 
 fn print_ignored(
@@ -531,9 +519,9 @@ pub(crate) fn next_dir_entry<'a>(
         Err(err) => fail_read_dir(err, dir_subpath),
     };
     #[cfg(not(windows))]
-    if entry.kind == bun_sys::FileKind::Unknown {
+    if entry.kind() == bun_sys::FileKind::Unknown {
         match bun_sys::lstatat(dir, entry.name.as_zstr()) {
-            Ok(stat) => entry.kind = bun_sys::kind_from_mode(stat.st_mode as bun_sys::Mode),
+            Ok(stat) => entry.set_kind(bun_sys::kind_from_mode(stat.st_mode as bun_sys::Mode)),
             // Removed since it was listed. No walk packs an `Unknown`.
             Err(err) if err.get_errno() == bun_sys::E::ENOENT => {}
             Err(err) => fail_read_dir(err, dir_subpath),
@@ -557,11 +545,9 @@ fn fail_read_dir(err: bun_sys::Error, dir_subpath: &[u8]) -> ! {
     Global::crash();
 }
 
-fn entry_subpath(dir_subpath: &[u8], entry_name: &[u8]) -> Result<ZBox, AllocError> {
+fn entry_subpath(dir_subpath: &[u8], entry_name: &[u8]) -> ZBox {
     let sep: &[u8] = if dir_subpath.is_empty() { b"" } else { b"/" };
-    Ok(ZBox::from_vec_with_nul(
-        [dir_subpath, sep, entry_name, b"\0"].concat(),
-    ))
+    ZBox::from_vec_with_nul([dir_subpath, sep, entry_name, b"\0"].concat())
 }
 
 /// A package that is packed into one of the tarball's `node_modules` folders.
@@ -609,22 +595,17 @@ impl Bundle {
         }
     }
 
-    fn place(
-        &mut self,
-        parent: Option<usize>,
-        name: &[u8],
-        real_path: Box<[u8]>,
-    ) -> Result<usize, AllocError> {
+    fn place(&mut self, parent: Option<usize>, name: &[u8], real_path: Box<[u8]>) -> usize {
         let subpath = self.subpath_in(parent, name);
         let index = self.packages.len();
-        self.placed.put(&subpath, index)?;
+        self.placed.put(&subpath, index);
         self.packages.push(BundledPackage {
             name_start: subpath.len() - name.len(),
             subpath: subpath.into_boxed_slice(),
             real_path,
             parent,
         });
-        Ok(index)
+        index
     }
 
     /// The package that `require(name)` in the bundled package `from` resolves to once the tarball
@@ -643,7 +624,6 @@ impl Bundle {
 /// The folder that `require(name)` resolves to from `from`, with symlinks resolved, and whether it
 /// is in `from`'s own `node_modules`. The search does not go above `project`.
 fn resolve_installed(project: &[u8], from: &[u8], name: &[u8]) -> Option<(Box<[u8]>, bool)> {
-    let mut spill: Vec<u8> = Vec::new();
     let mut real_path_buf = bun_paths::path_buffer_pool::get();
     let ancestors = || core::iter::successors(Some(from), |&dir| path::dirname(dir));
     let last = ancestors()
@@ -654,9 +634,7 @@ fn resolve_installed(project: &[u8], from: &[u8], name: &[u8]) -> Option<(Box<[u
         if path::basename(dir) == b"node_modules" {
             continue;
         }
-        let parts: [&[u8]; 3] = [dir, b"node_modules", name];
-        let candidate =
-            resolve_path::join_z_spill::<resolve_path::platform::Auto>(&mut spill, &parts);
+        let candidate: &ZStr = &Path::join(&[dir, b"node_modules", name]);
         let Some(found) = open_dir_if_present(&Dir::cwd(), candidate) else {
             continue;
         };
@@ -725,7 +703,7 @@ fn iterate_bundled_deps(
         };
         let subpath = bundle.subpath_in(None, &dep.name);
         if !bundle.placed.contains_key(subpath.as_slice()) {
-            bundle.place(None, &dep.name, real_path)?;
+            bundle.place(None, &dep.name, real_path);
         }
         bundled_deps.push(dep);
     }
@@ -773,7 +751,7 @@ fn add_bundled_dep(
     let dir = (Dir::cwd().open_dir(&real_path, ITERABLE))
         .unwrap_or_else(|err| fail_open_dir(err.into(), &real_path));
 
-    let log = manager.log_mut();
+    let log = manager.log;
 
     let source = match File::read_from(dir.fd, b"package.json") {
         Ok(bytes) => Some(bun_ast::Source::init_path_string_owned(
@@ -790,9 +768,9 @@ fn add_bundled_dep(
             Global::crash();
         }
     };
-    let mut parse = || {
+    let parse = || {
         (source.as_ref())
-            .and_then(|source| JSON::parse_package_json_utf8(source, &mut *log, cli_arena()).ok())
+            .and_then(|source| JSON::parse_package_json_utf8(source, log, cli_arena()).ok())
             .inspect(|json| drop_shadowed_properties(*json))
     };
     let mut json = parse();
@@ -809,7 +787,7 @@ fn add_bundled_dep(
     }
 
     if let Some(json) = &json {
-        find_dependencies_to_bundle(bundle, index, json, root_path)?;
+        find_dependencies_to_bundle(bundle, index, json, root_path);
     }
     if is_own_package {
         return add_own_package(
@@ -830,12 +808,14 @@ fn add_bundled_dep(
     while let Some(DirInfo(dir, dir_subpath, dir_depth)) = dirs.pop() {
         let mut iter = DirIterator::iterate(Fd::from_std_dir(&dir));
         while let Some(entry) = next_dir_entry(&mut iter, &dir_subpath) {
-            if entry.kind != bun_sys::FileKind::File && entry.kind != bun_sys::FileKind::Directory {
+            if entry.kind() != bun_sys::FileKind::File
+                && entry.kind() != bun_sys::FileKind::Directory
+            {
                 continue;
             }
 
             let entry_name = entry.name.slice_u8();
-            let entry_subpath_ = entry_subpath(&dir_subpath, entry_name)?;
+            let entry_subpath_ = entry_subpath(&dir_subpath, entry_name);
 
             if dir_depth == PACKAGE_DEPTH && entry_name == b"node_modules" {
                 continue;
@@ -844,14 +824,14 @@ fn add_bundled_dep(
             if let Exclusion::Excluded(pattern, kind) =
                 is_excluded(&entry, &entry_subpath_, dir_depth, &[], &None)
             {
-                print_ignored(log_level, kind, pattern, &entry_subpath_, entry.kind);
+                print_ignored(log_level, kind, pattern, &entry_subpath_, entry.kind());
                 continue;
             }
 
-            if entry.kind == bun_sys::FileKind::File {
+            if entry.kind() == bun_sys::FileKind::File {
                 let in_package = &entry_subpath_.as_bytes()[subpath.len() + 1..];
                 bundle.files.push(BundledFile {
-                    source: entry_subpath(&real_path, in_package)?,
+                    source: entry_subpath(&real_path, in_package),
                     path: entry_subpath_,
                     edited: None,
                 });
@@ -883,8 +863,8 @@ fn add_own_package(
 ) -> Result<(), AllocError> {
     let mut add_file = |file: &[u8], edited: Option<Box<[u8]>>| -> Result<(), AllocError> {
         bundle.files.push(BundledFile {
-            path: entry_subpath(subpath, file)?,
-            source: entry_subpath(real_path, file)?,
+            path: entry_subpath(subpath, file),
+            source: entry_subpath(real_path, file),
             edited,
         });
         Ok(())
@@ -918,8 +898,9 @@ fn add_own_package(
                     &[],
                     Some(&[]),
                     DirInfo(dir, subpath.into(), depth),
+                    (real_path, subpath.len()),
                     log_level,
-                )?;
+                );
                 for file in files.into_paths() {
                     add_file(&file.as_bytes()[subpath.len() + 1..], None)?;
                 }
@@ -934,7 +915,7 @@ fn add_own_package(
             }
         },
     };
-    let (published, _) = published_files(&dir, real_path, &json, cli_arena(), log_level)?;
+    let (published, _) = published_files(&dir, real_path, &json, cli_arena(), log_level);
     for file in published.into_paths() {
         add_file(file.as_bytes(), None)?;
     }
@@ -943,12 +924,7 @@ fn add_own_package(
 
 /// Gives each dependency of the bundled package `index` a place in the tarball, chosen so that the
 /// unpacked package resolves the same copy of the dependency as it does on disk.
-fn find_dependencies_to_bundle(
-    bundle: &mut Bundle,
-    index: usize,
-    json: &Expr,
-    root_path: &[u8],
-) -> Result<(), AllocError> {
+fn find_dependencies_to_bundle(bundle: &mut Bundle, index: usize, json: &Expr, root_path: &[u8]) {
     for dependency_group in [
         b"dependencies".as_slice(),
         b"optionalDependencies".as_slice(),
@@ -1008,12 +984,10 @@ fn find_dependencies_to_bundle(
                 );
                 Global::crash();
             }
-            let placed = bundle.place(parent, dep_name, real_path)?;
+            let placed = bundle.place(parent, dep_name, real_path);
             bundle.pending.push(placed);
         }
     }
-
-    Ok(())
 }
 
 /// `files_excludes` is set when `root_dir` is a directory that is packed whole: one that `"files"`
@@ -1023,8 +997,10 @@ fn iterate_project_tree(
     bins: &[BinInfo],
     files_excludes: Option<&[Pattern<'_>]>,
     root_dir: DirInfo,
+    // Where the package is on disk, and the length of its own subpath.
+    (package_path, package_subpath_len): (&[u8], usize),
     log_level: LogLevel,
-) -> Result<(), AllocError> {
+) {
     let root_depth = root_dir.2;
     let mut ignores: Vec<IgnorePatterns<'_>> = Vec::new();
 
@@ -1049,29 +1025,32 @@ fn iterate_project_tree(
             ignores.pop();
         }
 
-        if let Some(patterns) = IgnorePatterns::read_from_disk(dir, dir_depth) {
+        let dir_path = [package_path, &dir_subpath[package_subpath_len..]];
+        if let Some(patterns) = IgnorePatterns::read_from_disk(dir, dir_path, dir_depth) {
             ignores.push(patterns);
         }
 
         let mut dir_iter = DirIterator::iterate(Fd::from_std_dir(dir));
         while let Some(entry) = next_dir_entry(&mut dir_iter, &dir_subpath) {
-            if entry.kind != bun_sys::FileKind::File && entry.kind != bun_sys::FileKind::Directory {
+            if entry.kind() != bun_sys::FileKind::File
+                && entry.kind() != bun_sys::FileKind::Directory
+            {
                 continue;
             }
 
             let entry_name = entry.name.slice_u8();
-            let entry_subpath_ = entry_subpath(&dir_subpath, entry_name)?;
+            let entry_subpath_ = entry_subpath(&dir_subpath, entry_name);
 
             if dir_depth == 1 {
                 // The root package.json and the bundled dependencies are handled separately.
-                if (entry_name == b"package.json" && entry.kind == bun_sys::FileKind::File)
+                if (entry_name == b"package.json" && entry.kind() == bun_sys::FileKind::File)
                     || entry_name == b"node_modules"
                 {
                     continue;
                 }
             } else if files_excludes.is_some()
                 && dir_depth == root_depth
-                && entry.kind == bun_sys::FileKind::Directory
+                && entry.kind() == bun_sys::FileKind::Directory
                 && entry_name == b"node_modules"
             {
                 continue;
@@ -1082,16 +1061,16 @@ fn iterate_project_tree(
                     Exclusion::Included => None,
                     Exclusion::WalkOnly(pattern, kind) => Some((pattern.into(), kind)),
                     Exclusion::Excluded(pattern, kind) => {
-                        print_ignored(log_level, kind, pattern, &entry_subpath_, entry.kind);
+                        print_ignored(log_level, kind, pattern, &entry_subpath_, entry.kind());
                         continue;
                     }
                 };
 
-            if entry.kind == bun_sys::FileKind::File {
+            if entry.kind() == bun_sys::FileKind::File {
                 if !is_listed_bin(bins, BinType::File, &entry_subpath_) {
                     pack_queue.add(PackQueueItem {
                         path: entry_subpath_,
-                    })?;
+                    });
                 }
             } else if !is_listed_bin(bins, BinType::Dir, &entry_subpath_) {
                 let subdir = open_subdir(dir, entry_name, &entry_subpath_);
@@ -1102,8 +1081,6 @@ fn iterate_project_tree(
             }
         }
     }
-
-    Ok(())
 }
 
 /// JS truthiness of `private`, like npm's `if (manifest.private)` check.
@@ -1166,17 +1143,12 @@ pub(crate) struct BinInfo {
 fn get_package_bins(json: &Expr) -> Vec<BinInfo> {
     let mut bins: Vec<BinInfo> = Vec::new();
 
-    let mut path_buf = bun_paths::path_buffer_pool::get();
-    let mut path_spill: Vec<u8> = Vec::new();
     let mut add = |value: &Expr, ty: BinType| {
         let Some(value) = value.as_string(cli_arena()) else {
             return;
         };
-        if let Some(subpath) = bin_subpath(value, ty, &mut path_buf, &mut path_spill) {
-            bins.push(BinInfo {
-                path: ZBox::from_bytes(subpath),
-                ty,
-            });
+        if let Some(path) = bin_subpath(value, ty) {
+            bins.push(BinInfo { path, ty });
         }
     };
 
@@ -1208,15 +1180,26 @@ pub(crate) fn non_empty_bin(json: &Expr) -> Option<bun_ast::expr::Query> {
     })
 }
 
-pub(crate) fn bin_subpath<'a>(
-    value: &[u8],
-    ty: BinType,
-    buf: &'a mut [u8],
-    spill: &'a mut Vec<u8>,
-) -> Option<&'a [u8]> {
-    let normalized = normalize_buf_z_spill::<path::platform::Posix>(buf, spill, value).as_bytes();
+/// A path in package.json starts at the package's root. `..` stops there, unless it follows a leading `/`.
+pub(crate) fn path_in_package(written: &[u8]) -> ZBox {
+    let below_root = path::from_portable(strings::trim_left(written, b"/\\"));
+    let joined = Path::join(&[b".", &below_root]);
+    let mut path = Path::from(b"/");
+    if written.starts_with(b"/") && path::climbs_out(&joined) {
+        path.extend_from_slice(without_trailing_sep(&joined));
+    } else {
+        path.push_inside(&below_root);
+    }
+    if written.ends_with(b"/") {
+        path.push_trailing_sep();
+    }
+    ZBox::from_bytes(&path.into_portable()[1..])
+}
+
+pub(crate) fn bin_subpath(value: &[u8], ty: BinType) -> Option<ZBox> {
+    let normalized: &[u8] = &path_in_package(value);
     let subpath = match ty {
-        BinType::Dir => strings::without_trailing_slash(normalized),
+        BinType::Dir => without_trailing_sep(normalized),
         BinType::File if normalized.ends_with(b"/") || normalized == b"package.json" => {
             return None;
         }
@@ -1226,17 +1209,12 @@ pub(crate) fn bin_subpath<'a>(
     // lockfiles.
     let never_packed =
         || strings::split(subpath, b"/").any(|name| is_unconditionally_excluded(name, 2).is_some());
-    (!is_package_root_or_outside(subpath) && !never_packed()).then_some(subpath)
+    (!is_package_root_or_outside(subpath) && !never_packed()).then(|| ZBox::from_bytes(subpath))
 }
 
 /// A NUL ends the path that the OS gets, so a path that has one counts as outside.
 pub(crate) fn is_package_root_or_outside(p: &[u8]) -> bool {
-    p.is_empty()
-        || p == b"."
-        || path::is_absolute_loose(p)
-        || p == b".."
-        || p.starts_with(b"../")
-        || strings::contains_char(p, 0)
+    p.is_empty() || path::portable::is_absolute(p) || path::portable::climbs_out(p)
 }
 
 /// `Unknown` if `bin_path` is missing or a parent component is not a real directory.
@@ -1245,16 +1223,12 @@ pub(crate) fn bin_kind_without_following_symlinks(
     bin_path: &[u8],
 ) -> bun_sys::FileKind {
     // A trailing slash would make `lstat` resolve a symlink to a directory.
-    let bin_path = strings::without_trailing_slash(bin_path);
-    let mut spill: Vec<u8> = Vec::new();
+    let bin_path = without_trailing_sep(bin_path);
     let slashes = (bin_path.iter().enumerate()).filter_map(|(i, &c)| (c == b'/').then_some(i));
     for end in slashes.chain([bin_path.len()]) {
         // Use the absolute path, because on Windows `lstatat` reports a reparse point as the kind
         // of its target.
-        let parts: [&[u8]; 2] = [abs_workspace_path, &bin_path[..end]];
-        let abs_path =
-            resolve_path::join_z_spill::<resolve_path::platform::Auto>(&mut spill, &parts);
-        let stat = match bun_sys::lstat(abs_path) {
+        let stat = match bun_sys::lstat(&Path::join(&[abs_workspace_path, &bin_path[..end]])) {
             Ok(stat) => stat,
             Err(err) if is_absent(err.get_errno()) => break,
             Err(err) => fail_file(err, "stat", bin_path),
@@ -1377,7 +1351,7 @@ fn is_excluded<'a>(
         }
         for pattern in ignore.list.iter() {
             if pattern.flags.contains(PatternFlags::DIRS_ONLY)
-                && entry.kind != bun_sys::FileKind::Directory
+                && entry.kind() != bun_sys::FileKind::Directory
             {
                 continue;
             }
@@ -1392,7 +1366,7 @@ fn is_excluded<'a>(
                 if !result.matches() {
                     ignored = false;
                 } else if ignored
-                    && entry.kind == bun_sys::FileKind::Directory
+                    && entry.kind() == bun_sys::FileKind::Directory
                     && negation_reaches_below(pattern, rel)
                 {
                     walk_only = true;
@@ -1441,7 +1415,7 @@ pub(crate) fn published_files(
     json_root: &Expr,
     bump: &bun_alloc::Arena,
     log_level: LogLevel,
-) -> Result<(PackQueue, Vec<BinInfo>), AllocError> {
+) -> (PackQueue, Vec<BinInfo>) {
     let mut pack_queue = PackQueue::default();
     let bins = get_package_bins(json_root);
 
@@ -1450,8 +1424,8 @@ pub(crate) fn published_files(
         match bin.ty {
             BinType::File if kind == bun_sys::FileKind::File => {
                 pack_queue.add(PackQueueItem {
-                    path: ZBox::from_bytes(bin.path.as_bytes()),
-                })?;
+                    path: bin.path.to_zbox(),
+                });
             }
             BinType::Dir if kind == bun_sys::FileKind::Directory => {
                 if let Some(bin_dir) = open_dir_if_present(root_dir, &bin.path) {
@@ -1460,8 +1434,9 @@ pub(crate) fn published_files(
                         &[],
                         None,
                         DirInfo(bin_dir, bin.path.as_bytes().into(), 2),
+                        (root_path, 0),
                         log_level,
-                    )?;
+                    );
                 }
             }
             _ => {}
@@ -1474,9 +1449,10 @@ pub(crate) fn published_files(
             &bins,
             None,
             DirInfo(Dir::from_fd(root_dir.fd), Box::default(), 1),
+            (root_path, 0),
             log_level,
-        )?;
-        return Ok((pack_queue, bins));
+        );
+        return (pack_queue, bins);
     };
 
     #[cold]
@@ -1489,18 +1465,11 @@ pub(crate) fn published_files(
     };
     let mut includes: Vec<Pattern<'_>> = Vec::new();
     let mut excludes: Vec<Pattern<'_>> = Vec::new();
-    let mut path_buf = bun_paths::path_buffer_pool::get();
-    let mut path_spill: Vec<u8> = Vec::new();
     while let Some(files_entry) = files_array.next() {
         let Some(file_entry_str) = files_entry.as_string(bump) else {
             fail_files();
         };
-        let normalized = normalize_buf_z_spill::<path::platform::Posix>(
-            &mut path_buf,
-            &mut path_spill,
-            file_entry_str,
-        );
-        match Pattern::from_utf8(normalized.as_bytes()) {
+        match Pattern::from_utf8(&path_in_package(file_entry_str)) {
             Some(parsed) if parsed.flags.contains(PatternFlags::NEGATED) => excludes.push(parsed),
             Some(parsed) => includes.push(parsed),
             None => {}
@@ -1513,18 +1482,19 @@ pub(crate) fn published_files(
         &includes,
         &excludes,
         root_dir,
+        root_path,
         log_level,
-    )?;
-    Ok((pack_queue, bins))
+    );
+    (pack_queue, bins)
 }
 
 /// Reads it through the manager's cache. Exits if it can't be read or parsed.
 pub(crate) fn package_json_entry<'a>(
-    manager: &mut PackageManager,
+    manager: &'a mut PackageManager,
     abs_package_json_path: &ZStr,
-) -> &'a mut WorkspacePackageJSONCache::MapEntry {
-    let log = manager.log_mut();
-    match pm_workspace_cache(manager).get_with_path(
+) -> &'a WorkspacePackageJSONCache::MapEntry {
+    let log = manager.log;
+    match manager.workspace_package_json_cache.get_with_path(
         log,
         abs_package_json_path.as_bytes(),
         WorkspacePackageJSONCache::GetJSONOptions {
@@ -1567,7 +1537,7 @@ pub(crate) fn drop_shadowed_properties(json: Expr) {
     let mut is_last: Vec<bool> = (object.properties.slice().iter().rev())
         .map(|property| {
             let key = property.key.as_ref().and_then(Expr::as_utf8_string_literal);
-            key.is_none_or(|key| !bun_core::handle_oom(seen.get_or_put(key)).found_existing)
+            key.is_none_or(|key| !seen.get_or_put(key).found_existing)
         })
         .collect();
     object.properties.retain(|_| is_last.pop().unwrap_or(true));
@@ -1578,27 +1548,22 @@ pub(crate) fn drop_shadowed_properties(json: Expr) {
     }
 }
 
-/// Applies the `publishConfig` of `package_json`, then rejects what `bun publish` cannot publish: a
-/// provenance request, a restricted package without a scope, or a private package.
+/// Also rejects a private package.
 fn apply_publish_config(
     manager: &mut PackageManager,
     package_json: &Expr,
     package_name: &[u8],
-) -> Result<(), PackError> {
-    let is_scoped = bun_install::dependency::is_scoped_package_name(package_name)
-        .map_err(|_| PackError::InvalidPackageName)?;
-    manager
-        .options
-        .apply_publish_config(package_json, cli_arena(), package_name)?;
-    Publish::PublishCommand::refuse_provenance(manager, package_json);
-    if manager.options.publish_config.access == Some(bun_install::Access::Restricted) && !is_scoped
-    {
-        return Err(PackError::RestrictedUnscopedPackage);
-    }
+) -> Result<Publish::PackageName, PackError> {
+    let package_name = Publish::PackageName::with_publish_config(
+        manager,
+        package_json,
+        cli_arena(),
+        package_name,
+    )?;
     if is_private_package(package_json) {
         return Err(PackError::PrivatePackage);
     }
-    Ok(())
+    Ok(package_name)
 }
 
 /// Both become part of the tarball's filename.
@@ -1606,7 +1571,7 @@ fn name_and_version(package_json: &Expr) -> Result<(&'static [u8], &'static [u8]
     let field =
         |name: &[u8], missing: PackError, invalid: PackError| -> Result<&'static [u8], PackError> {
             let value = (package_json.get(name).ok_or(missing)?)
-                .as_string_cloned(cli_arena())?
+                .as_string_cloned(cli_arena())
                 .ok_or(invalid)?;
             if value.is_empty() || has_unsafe_tarball_filename_part(value) {
                 return Err(invalid);
@@ -1648,14 +1613,14 @@ pub(crate) fn pack(
 ) -> Result<Option<Publish::Context>, PackError> {
     let log_level = ctx.manager.options.log_level;
     let bump = cli_arena();
-    let mut json = package_json_entry(ctx.manager, abs_package_json_path);
+    let mut json = package_json_entry(ctx.manager, abs_package_json_path).root;
 
-    let (mut package_name, mut package_version) = name_and_version(&json.root)?;
+    let (mut package_name, mut package_version) = name_and_version(&json)?;
     // The target from the command line and config files, before `publishConfig` is applied.
     let target_before = for_publish.then(|| ctx.manager.options.publish_target(package_name));
-    if for_publish {
-        apply_publish_config(ctx.manager, &json.root, package_name)?;
-    }
+    let mut published_name = for_publish
+        .then(|| apply_publish_config(ctx.manager, &json, package_name))
+        .transpose()?;
 
     if let Err(err) = RunCommand::configure_env_for_run(
         &mut *ctx.command_ctx,
@@ -1670,28 +1635,27 @@ pub(crate) fn pack(
             return Err(PackError::OutOfMemory);
         }
         Output::err_generic(
-            "failed to run pack scripts due to error: {}\n",
+            "failed to run pack scripts: {}\n",
             format_args!("{}", err.name()),
         );
         Global::crash();
     }
 
-    let abs_workspace_path: &[u8] = path::string_paths::without_trailing_slash_windows_path(
-        strings::without_suffix_comptime(abs_package_json_path.as_bytes(), b"package.json"),
-    );
+    let abs_workspace_path =
+        path::without_trailing_sep(path::dirname_or_root(abs_package_json_path.as_bytes()));
     let script_env = &mut ctx.manager.env_mut().map;
-    script_env.put(b"npm_command", b"pack")?;
+    script_env.put(b"npm_command", b"pack");
     // `configure_env_for_run` described the workspace root's package.json, not the one packed.
-    script_env.put(b"npm_package_json", abs_package_json_path.as_bytes())?;
-    script_env.put(b"npm_package_name", package_name)?;
-    script_env.put(b"npm_package_version", package_version)?;
+    script_env.put(b"npm_package_json", abs_package_json_path.as_bytes());
+    script_env.put(b"npm_package_name", package_name);
+    script_env.put(b"npm_package_version", package_version);
 
     let mut ran_scripts = false;
     let mut postpack_script: Option<Box<[u8]>> = None;
     let mut publish_script: Option<Box<[u8]>> = None;
     let mut postpublish_script: Option<Box<[u8]>> = None;
     if ctx.manager.options.do_.run_scripts()
-        && let Some(scripts) = json.root.get(b"scripts")
+        && let Some(scripts) = json.get(b"scripts")
         && matches!(scripts.data, ExprData::EObject(_))
     {
         let script = |name: &[u8]| scripts.get(name).and_then(|script| script.as_string(bump));
@@ -1715,12 +1679,12 @@ pub(crate) fn pack(
 
     // The scripts may have edited any package.json in the workspace, and the cache predates them.
     if ran_scripts {
-        pm_workspace_cache(ctx.manager).map.clear();
-        json = package_json_entry(ctx.manager, abs_package_json_path);
-        (package_name, package_version) = name_and_version(&json.root)?;
+        ctx.manager.workspace_package_json_cache.map.clear();
+        json = package_json_entry(ctx.manager, abs_package_json_path).root;
+        (package_name, package_version) = name_and_version(&json)?;
         if let Some(target_before) = &target_before {
-            ctx.manager.options.set_publish_target(target_before)?;
-            apply_publish_config(ctx.manager, &json.root, package_name)?;
+            ctx.manager.options.set_publish_target(target_before);
+            published_name = Some(apply_publish_config(ctx.manager, &json, package_name)?);
         }
     }
 
@@ -1731,16 +1695,12 @@ pub(crate) fn pack(
         Publish::PublishCommand::refuse_tag(ctx.manager, package_version);
     }
 
-    ctx.bundled_deps = get_bundled_deps(&json.root, "bundledDependencies")
-        .or_else(|| get_bundled_deps(&json.root, "bundleDependencies"))
+    ctx.bundled_deps = get_bundled_deps(&json, "bundledDependencies")
+        .or_else(|| get_bundled_deps(&json, "bundleDependencies"))
         .unwrap_or_default();
 
     let mut workspace_manifests =
-        needs_workspace_manifests(json.root).then(|| WorkspaceManifests::load(ctx.manager));
-    if workspace_manifests.is_some() {
-        // Loading added the other workspaces' package.json files to the cache `json` points into.
-        json = package_json_entry(ctx.manager, abs_package_json_path);
-    }
+        needs_workspace_manifests(json).then(|| WorkspaceManifests::load(ctx.manager));
 
     let root_dir: Dir = match Dir::cwd().open_dir(abs_workspace_path, ITERABLE) {
         Ok(d) => d,
@@ -1760,11 +1720,11 @@ pub(crate) fn pack(
         .flatten();
 
     let (mut pack_queue, bins) =
-        published_files(&root_dir, abs_workspace_path, &json.root, bump, log_level)?;
+        published_files(&root_dir, abs_workspace_path, &json, bump, log_level);
 
     let bundled_files = iterate_bundled_deps(
         &mut ctx.bundled_deps,
-        json.root,
+        json,
         &mut ctx.stats,
         ctx.manager,
         &mut workspace_manifests,
@@ -1772,9 +1732,7 @@ pub(crate) fn pack(
         log_level,
     )?;
 
-    // Bundling a workspace can load the manifests too, which resets the `Store`, so fetch the entry
-    // again before copying it.
-    json = package_json_entry(ctx.manager, abs_package_json_path);
+    let json = package_json_entry(ctx.manager, abs_package_json_path);
     // Edit a copy. The edits add `Store` nodes, and the next workspace of `bun publish -r` still
     // reads the cached tree.
     let root = json.root.deep_clone(bump);
@@ -1808,13 +1766,11 @@ pub(crate) fn pack(
             if prints_bare_filename {
                 Context::print_tarball_path(bare_filename, log_level);
             } else {
-                let mut dest_buf = bun_paths::path_buffer_pool::get();
                 let (abs_tarball_dest, _) = tarball_destination(
                     ctx.manager.options.pack_destination,
                     ctx.manager.options.pack_filename,
                     abs_workspace_path,
                     bare_filename,
-                    &mut dest_buf[..],
                 );
                 Context::print_tarball_path(
                     bstr::BStr::new(abs_tarball_dest.as_bytes()),
@@ -1823,7 +1779,7 @@ pub(crate) fn pack(
             }
         }
 
-        Context::print_summary(ctx.stats, None, None, log_level);
+        Context::print_summary(ctx.stats, None, log_level);
 
         if let Some(postpack_script_str) = &postpack_script {
             run_lifecycle_script(
@@ -1834,8 +1790,8 @@ pub(crate) fn pack(
             )?;
         }
 
-        return Ok(for_publish.then(|| Publish::Context {
-            package_name: package_name.into(),
+        return Ok(published_name.map(|package_name| Publish::Context {
+            package_name,
             package_version: package_version.into(),
             tarball_bytes: Box::new([]),
             publish_script,
@@ -1858,8 +1814,7 @@ pub(crate) fn pack(
     };
 
     // `bun publish` uploads the bytes from memory. Only `bun pm pack` writes a file.
-    let mut dest_buf = bun_paths::path_buffer_pool::get();
-    let abs_tarball_dest: Option<&ZStr> = if for_publish {
+    let abs_tarball_dest: Option<Path> = if for_publish {
         None
     } else {
         let (abs_tarball_dest, abs_tarball_dest_dir_end) = tarball_destination(
@@ -1867,12 +1822,12 @@ pub(crate) fn pack(
             ctx.manager.options.pack_filename,
             abs_workspace_path,
             bare_filename,
-            &mut dest_buf[..],
         );
         // create the directory if it doesn't exist
         let _ = Dir::cwd().make_path(&abs_tarball_dest.as_bytes()[..abs_tarball_dest_dir_end]);
         Some(abs_tarball_dest)
     };
+    let abs_tarball_dest: Option<&ZStr> = abs_tarball_dest.as_deref();
     let is_typed_filename = !ctx.manager.options.pack_filename.is_empty();
     let tarball_file =
         abs_tarball_dest.and_then(|dest| Some((open_tarball(dest, is_typed_filename)?, dest)));
@@ -1930,11 +1885,9 @@ pub(crate) fn pack(
                 0,
             )
             .map(CloseOnDrop::new)
-            .and_then(|file| file.make_lib_uv_owned_for_syscall(bun_sys::Tag::open))
             .unwrap_or_else(|err| fail_file(err, "open", path));
 
-            let stat = bun_sys::sys_uv::fstat(file.fd())
-                .unwrap_or_else(|err| fail_file(err, "stat", path));
+            let stat = bun_sys::fstat(file.fd()).unwrap_or_else(|err| fail_file(err, "stat", path));
 
             pack_list.push(PackListEntry {
                 subpath: ZBox::from_bytes(path),
@@ -2015,7 +1968,10 @@ pub(crate) fn pack(
             package_name,
             package_version,
             &mut root,
-            &json.source,
+            &bun_ast::Source::init_path_string(
+                abs_package_json_path.as_bytes(),
+                &*edited_package_json,
+            ),
             shasum,
             integrity,
             workspace_readme,
@@ -2038,7 +1994,7 @@ pub(crate) fn pack(
         }
     }
 
-    Context::print_summary(ctx.stats, Some(&shasum), Some(&integrity), log_level);
+    Context::print_summary(ctx.stats, Some((&shasum, &integrity)), log_level);
 
     if for_publish {
         Output::flush();
@@ -2054,8 +2010,8 @@ pub(crate) fn pack(
         )?;
     }
 
-    Ok(for_publish.then(|| Publish::Context {
-        package_name: package_name.into(),
+    Ok(published_name.map(|package_name| Publish::Context {
+        package_name,
         package_version: package_version.into(),
         tarball_bytes: tarball_bytes.into_boxed_slice(),
         publish_script,
@@ -2113,56 +2069,28 @@ pub(crate) fn published_version(version: &[u8]) -> Option<&[u8]> {
 }
 
 /// Returns the tarball path and the length of the directory the caller creates (0 for `--filename`).
-fn tarball_destination<'a>(
+fn tarball_destination(
     pack_destination: &[u8],
     pack_filename: &[u8],
     abs_workspace_path: &[u8],
     tarball_name: TarballNameFormatter<'_>,
-    dest_buf: &'a mut [u8],
-) -> (&'a ZStr, usize) {
+) -> (Path, usize) {
     if !pack_filename.is_empty() {
-        if pack_filename.len() + 1 > dest_buf.len() {
-            Output::err_generic(
-                "archive filename too long: \"{}\"",
-                format_args!("{}", bstr::BStr::new(pack_filename)),
-            );
-            Global::crash();
-        }
-        dest_buf[..pack_filename.len()].copy_from_slice(pack_filename);
-        return (ZStr::nul_terminate(dest_buf, pack_filename.len()), 0);
+        return (Path::from(pack_filename), 0);
     }
 
-    #[cold]
-    fn too_long(dir: &[u8], tarball_name: TarballNameFormatter<'_>) -> ! {
+    let mut dest = Path::resolve(&[abs_workspace_path, pack_destination]);
+    let dir_len = dest.len();
+    dest.push_fmt(format_args!("{tarball_name}"));
+    if dest.len() >= path::MAX_PATH_BYTES {
+        let dir = without_trailing_sep(&dest[..dir_len]);
         Output::err_generic(
             "archive destination name too long: \"{}/{}\"",
-            (
-                bstr::BStr::new(strings::without_trailing_slash(dir)),
-                tarball_name,
-            ),
+            (bstr::BStr::new(dir), tarball_name),
         );
         Global::crash();
     }
-    let Some(dir) = resolve_path::join_abs_string_buf_checked::<resolve_path::platform::Auto>(
-        abs_workspace_path,
-        dest_buf,
-        &[pack_destination],
-    ) else {
-        too_long(pack_destination, tarball_name);
-    };
-    let dir_len_full = dir.len();
-    let dir_len_trimmed = strings::without_trailing_slash(dir).len();
-
-    let mut cursor = std::io::Cursor::new(&mut dest_buf[dir_len_trimmed..]);
-    if write!(&mut cursor, "{}{}\x00", SEP_STR, tarball_name).is_err() {
-        too_long(&dest_buf[..dir_len_full], tarball_name);
-    }
-    let tarball_name_len = usize::try_from(cursor.position()).expect("int cast");
-
-    (
-        ZStr::from_buf(&dest_buf[..], dir_len_trimmed + tarball_name_len - 1),
-        dir_len_full,
-    )
+    (dest, dir_len)
 }
 
 pub(crate) fn fmt_tarball_filename<'a>(
@@ -2211,14 +2139,11 @@ impl<'a> fmt::Display for TarballNameFormatter<'a> {
 
 /// The temporary file that `open_tarball` created. A failed pack can exit from many places, so an
 /// exit callback removes the file.
-static UNFINISHED_TARBALL: bun_core::Mutex<Option<(File, ZBox)>> = bun_core::Mutex::new(None);
+static UNFINISHED_TARBALL: bun_core::Mutex<Option<bun_sys::Tmpfile<Path>>> =
+    bun_core::Mutex::new(None);
 
 extern "C" fn remove_unfinished_tarball() {
-    if let Some((file, path)) = UNFINISHED_TARBALL.lock().take() {
-        // Windows cannot delete the file while it is open.
-        drop(file);
-        let _ = bun_sys::unlink(&path);
-    }
+    *UNFINISHED_TARBALL.lock() = None;
 }
 
 /// Creates a temporary file next to the destination, which `finish_tarball` renames over it. If
@@ -2242,41 +2167,37 @@ fn open_tarball(abs_tarball_dest: &ZStr, is_typed_filename: bool) -> Option<Fd> 
     let mut name_buf = [0u8; 64];
     let name = path::fs::FileSystem::tmpname(b"tmp", &mut name_buf, bun_core::fast_random())
         .expect("unreachable");
-    let tmp = ZBox::from_vec_with_nul(
-        [
-            path::dirname_simple(abs_tarball_dest.as_bytes()),
-            SEP_STR.as_bytes(),
-            UNFINISHED_TARBALL_PREFIX,
-            name.as_bytes_with_nul(),
-        ]
-        .concat(),
-    );
-    let file = File::openat(
+    let mut tmp = Path::from(abs_tarball_dest);
+    tmp.set_basename(UNFINISHED_TARBALL_PREFIX);
+    tmp.extend_from_slice(name);
+    let tmp = bun_sys::Tmpfile::open(
         Fd::cwd(),
-        &tmp,
+        tmp,
         bun_sys::O::WRONLY | bun_sys::O::CREAT | bun_sys::O::EXCL | bun_sys::O::CLOEXEC,
         mode,
     )
     .ok()?;
-    let fd = file.fd();
-    *UNFINISHED_TARBALL.lock() = Some((file, tmp));
+    let fd = tmp.file.fd();
+    *UNFINISHED_TARBALL.lock() = Some(tmp);
     Global::add_exit_callback(remove_unfinished_tarball);
     Some(fd)
 }
 
 fn finish_tarball(abs_tarball_dest: &ZStr, is_typed_filename: bool) {
-    let Some((file, tmp)) = UNFINISHED_TARBALL.lock().take() else {
+    let Some(tmp) = UNFINISHED_TARBALL.lock().take() else {
         return;
     };
     // Windows cannot rename the file while it is open.
-    drop(file);
+    let tmp = tmp.close();
     if bun_sys::rename(&tmp, abs_tarball_dest).is_ok() {
+        tmp.keep();
         return;
     }
     // A file that is a mount point, or another user's file in a sticky directory, cannot be
     // replaced but can still be written to.
     let tarball_bytes = File::read_from(Fd::cwd(), tmp.as_bytes());
-    let _ = bun_sys::unlink(&tmp);
+    // What follows can exit.
+    drop(tmp);
     match tarball_bytes {
         Ok(tarball_bytes) => {
             write_tarball_in_place(abs_tarball_dest, &tarball_bytes, is_typed_filename)
@@ -2512,23 +2433,22 @@ impl<'a> Substitution<'a> {
 /// Section order is the order errors get reported in.
 pub(crate) fn for_each_dependency(
     package_json: Expr,
-    mut f: impl FnMut(&'static [u8], &mut bun_ast::G::Property),
+    mut f: impl FnMut(DependencyGroup, &mut bun_ast::G::Property),
 ) {
-    use bun_install_types::DependencyGroup;
     for group in [
-        DependencyGroup::DEPENDENCIES,
-        DependencyGroup::DEV,
-        DependencyGroup::PEER,
-        DependencyGroup::OPTIONAL,
+        DependencyGroup::Dependencies,
+        DependencyGroup::Dev,
+        DependencyGroup::Peer,
+        DependencyGroup::Optional,
     ] {
-        let Some(section) = package_json.get(group.prop) else {
+        let Some(section) = package_json.get(group.prop()) else {
             continue;
         };
         let ExprData::EObject(mut dependencies) = section.data else {
             continue;
         };
         for dependency in dependencies.properties.slice_mut() {
-            f(group.prop, dependency);
+            f(group, dependency);
         }
     }
 }
@@ -2653,7 +2573,7 @@ fn edit_root_package_json(
         let Some(dependency_name) = name.as_utf8_string_literal() else {
             Output::err_generic(
                 "expected string value for dependency name in \"{}\"",
-                format_args!("{}", bstr::BStr::new(dependency_group)),
+                format_args!("{}", bstr::BStr::new(dependency_group.prop())),
             );
             Global::crash();
         };
@@ -2670,7 +2590,7 @@ fn edit_root_package_json(
                     (
                         what,
                         bstr::BStr::new(dependency_name),
-                        bstr::BStr::new(dependency_group),
+                        bstr::BStr::new(dependency_group.prop()),
                         why,
                     ),
                 );
@@ -2804,26 +2724,17 @@ impl IgnorePatterns<'_> {
     /// Fatal, because otherwise the tarball would include the files that were supposed to be
     /// ignored.
     fn ignore_file_fail(
-        dir: &Dir,
+        [root, below_root]: [&[u8]; 2],
         ignore_kind: IgnorePatternsKind,
         action: &str,
         err: bun_sys::Error,
     ) -> ! {
-        let mut buf = bun_paths::path_buffer_pool::get();
-        let dir_path: &[u8] = match bun_sys::get_fd_path(Fd::from_std_dir(dir), &mut buf) {
-            Ok(p) => &*p,
-            Err(_) => b"",
-        };
+        let name = <&str>::from(ignore_kind);
+        let path = Path::from_parts(&[root, below_root, name.as_bytes()]);
         Output::err(
             crate::Error::from(err),
-            "failed to {} {} at: \"{}{}{}\"",
-            (
-                action,
-                <&str>::from(ignore_kind),
-                bstr::BStr::new(strings::without_trailing_slash(dir_path)),
-                SEP_STR,
-                <&str>::from(ignore_kind),
-            ),
+            "failed to {} {} at: \"{}\"",
+            (action, name, bstr::BStr::new(path.as_bytes())),
         );
         Global::crash();
     }
@@ -2857,7 +2768,11 @@ impl IgnorePatterns<'_> {
     }
 
     /// ignore files are always ignored, don't need to worry about opening or reading twice
-    fn read_from_disk(dir: &Dir, dir_depth: usize) -> Option<IgnorePatterns<'static>> {
+    fn read_from_disk(
+        dir: &Dir,
+        dir_path: [&[u8]; 2],
+        dir_depth: usize,
+    ) -> Option<IgnorePatterns<'static>> {
         let mut opened: Option<(File, IgnorePatternsKind)> = None;
         for kind in [IgnorePatternsKind::Npmignore, IgnorePatternsKind::Gitignore] {
             match dir.open_file(<&str>::from(kind).as_bytes(), bun_sys::O::RDONLY, 0) {
@@ -2866,14 +2781,14 @@ impl IgnorePatterns<'_> {
                     break;
                 }
                 Err(err) if err.get_errno() == bun_sys::E::ENOENT => {}
-                Err(err) => Self::ignore_file_fail(dir, kind, "open", err),
+                Err(err) => Self::ignore_file_fail(dir_path, kind, "open", err),
             }
         }
         let (ignore_file, ignore_kind) = opened?;
 
         let contents = ignore_file
             .read_to_end()
-            .unwrap_or_else(|err| Self::ignore_file_fail(dir, ignore_kind, "read", err));
+            .unwrap_or_else(|err| Self::ignore_file_fail(dir_path, ignore_kind, "read", err));
 
         let mut patterns: Vec<Pattern<'_>> = Vec::new();
         let mut has_rel_path = false;
@@ -2985,8 +2900,7 @@ fn is_special_file_or_variant(filename: &[u8], name: &'static [u8]) -> bool {
     let Some((stem, extension)) = filename.split_at_checked(name.len()) else {
         return false;
     };
-    strings_eql(stem, name)
-        && (extension.is_empty() || (extension.len() > 1 && extension[0] == b'.'))
+    strings_eql(stem, name) && matches!(extension, [] | [b'.', _, ..])
 }
 
 pub(crate) mod bindings {

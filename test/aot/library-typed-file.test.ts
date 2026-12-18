@@ -56,7 +56,7 @@ const USED = { said: [], typedFiles: 3, exitCode: 0, signal: null, stdout: "7 1.
 
 async function install(root: string) {
   const built = await spawned(
-    [bunExe(), "compile", "--library", "src/index.ts", "src/version.ts"],
+    [bunExe(), "build", "--library", "src/index.ts", "src/version.ts"],
     join(root, "library"),
     env,
   );
@@ -73,7 +73,7 @@ async function compile(root: string) {
   return { said, typedFiles, exitCode: build.exitCode, signal: build.signal, stdout: ran?.stdout };
 }
 
-describe.concurrent("a program compiled against a package that bun compile --library wrote", () => {
+describe.concurrent("a program compiled against a package that bun build --library wrote", () => {
   test("compiles the .aot.ts file of every entry point, without any setup", async () => {
     using dir = tempDir("aot-library-typed-file", library);
     await install(String(dir));
@@ -101,6 +101,20 @@ describe.concurrent("a program compiled against a package that bun compile --lib
     using dir = tempDir("aot-library-typed-file-printed-otherwise", {
       ...library,
       "library/src/area.ts": library["library/src/area.ts"].replace("return shape", replacement),
+    });
+    await install(String(dir));
+    expect(await compile(String(dir))).toEqual(USED);
+  });
+
+  test("a cast of a pure call is written into an .aot.ts file that compiles", async () => {
+    using dir = tempDir("aot-library-typed-file-pure-call", {
+      ...library,
+      "library/src/version.ts": `/* @__NO_SIDE_EFFECTS__ */
+function find(text: string): string | undefined {
+  return text;
+}
+export const version: string = find("1.2")!.trim() + (find(".3") as string).trim();
+`,
     });
     await install(String(dir));
     expect(await compile(String(dir))).toEqual(USED);

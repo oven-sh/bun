@@ -5,8 +5,7 @@ use bun_jsc::bun_string_jsc;
 use bun_jsc::{
     JSGlobalObject, JSPromiseStrong, JSValue, Job, JobContext, JsResult, JsThread, SysErrorJsc as _,
 };
-use bun_paths::resolve_path::join_string_buf;
-use bun_paths::{self as resolve_path, MAX_PATH_BYTES, platform};
+use bun_paths::MAX_PATH_BYTES;
 use bun_sys as syscall;
 
 use crate::generated_bindgen::glob::{GlobScanArgument, GlobScanOptions};
@@ -48,11 +47,7 @@ impl<'a> IntoError<'a> for ScanError<'a> {
 
 struct ScanOpts {
     cwd: Option<Box<[u8]>>,
-    dot: bool,
-    absolute: bool,
-    only_files: bool,
-    follow_symlinks: bool,
-    error_on_broken_symlinks: bool,
+    walk: walk::Options,
 }
 
 impl ScanOpts {
@@ -71,27 +66,17 @@ impl ScanOpts {
         if bun_core::strings::contains_char(cwd, 0) {
             return Err(ScanError::NullBytes("cwd", Box::from(cwd)));
         }
-        if resolve_path::Platform::AUTO.is_absolute(cwd) {
+        if bun_paths::is_absolute(cwd) {
             return Ok(Some(Box::from(cwd)));
         }
 
-        let mut path_buf2 = [0u8; MAX_PATH_BYTES * 2];
-        let in_executable = bun_core::working_directory_in_executable();
-        let cwd_str: Box<[u8]> = if let Some(directory) = in_executable {
-            Box::from(join_string_buf::<platform::Auto>(
-                &mut path_buf2,
-                &[directory, cwd],
-            ))
-        } else if !absolute {
-            Box::from(join_string_buf::<platform::Auto>(&mut path_buf2, &[cwd]))
-        } else {
-            let mut path_buf = bun_paths::path_buffer_pool::get();
-            let cwd_len = bun_sys::getcwd(&mut path_buf[..]).map_err(ScanError::Sys)?;
-            Box::from(join_string_buf::<platform::Auto>(
-                &mut path_buf2,
-                &[&path_buf[..cwd_len], cwd],
-            ))
+        let mut base_buf = bun_paths::path_buffer_pool::get();
+        let base: &[u8] = match bun_core::working_directory_in_executable() {
+            Some(directory) => directory,
+            None if absolute => bun_sys::getcwd_z(&mut base_buf).map_err(ScanError::Sys)?,
+            None => b"",
         };
+        let cwd_str: Box<[u8]> = bun_paths::Path::join(&[base, cwd]).as_bytes().into();
         if cwd_str.len() > MAX_PATH_BYTES {
             return Err(ScanError::CwdTooLong(fn_name));
         }
@@ -116,11 +101,13 @@ impl ScanOpts {
                 None => None,
             }
             .or_else(|| bun_core::working_directory_in_executable().map(Box::from)),
-            dot: options.dot,
-            absolute: options.absolute,
-            only_files: options.only_files,
-            follow_symlinks: options.follow_symlinks,
-            error_on_broken_symlinks: options.throw_error_on_broken_symlink,
+            walk: walk::Options {
+                dot: options.dot,
+                absolute: options.absolute,
+                only_files: options.only_files,
+                follow_symlinks: options.follow_symlinks,
+                error_on_broken_symlinks: options.throw_error_on_broken_symlink,
+            },
         })
     }
 }
@@ -131,9 +118,10 @@ impl ScanOpts {
 pub(crate) mod standalone_accessor {
     use bun_core::ZStr;
     use bun_glob::walk::{Accessor, AccessorDirEntry, AccessorDirIter};
-    use bun_paths::{PathBuffer, Platform, platform, resolve_path};
+    use bun_paths::Path;
     use bun_standalone_graph::Graph;
-    use bun_sys::{E, Error as SysError, FileKind, Result as Maybe, Stat, Tag};
+    use bun_standalone_graph::compiled_program::SourcePathKind;
+    use bun_sys::{E, Error as SysError, Result as Maybe, Stat, Tag};
 
     pub(crate) struct StandaloneAccessor;
 
@@ -144,11 +132,11 @@ pub(crate) mod standalone_accessor {
     }
 
     /// `path` resolved against the handle's directory when relative.
-    fn resolve<'a>(handle: &StandaloneHandle, path: &'a [u8], buf: &'a mut PathBuffer) -> &'a [u8] {
-        if Platform::AUTO.is_absolute(path) {
-            return path;
+    fn resolve(handle: &StandaloneHandle, path: &[u8]) -> Path {
+        match bun_paths::is_absolute(path) {
+            true => Path::from(path),
+            false => Path::join(&[handle.dir, path]),
         }
-        resolve_path::join_string_buf::<platform::Auto>(buf, &[handle.dir, path])
     }
 
     fn open_resolved(path: &[u8]) -> Maybe<StandaloneHandle> {
@@ -167,7 +155,7 @@ pub(crate) mod standalone_accessor {
     }
 
     pub(crate) struct StandaloneDirIter {
-        entries: std::vec::IntoIter<(Box<[u8]>, bool)>,
+        entries: std::vec::IntoIter<(Box<[u8]>, SourcePathKind)>,
         name: Box<[u8]>,
     }
 
@@ -175,18 +163,13 @@ pub(crate) mod standalone_accessor {
         type Handle = StandaloneHandle;
 
         fn next(&mut self) -> Maybe<Option<AccessorDirEntry<'_>>> {
-            let Some((name, is_dir)) = self.entries.next() else {
+            let Some((name, kind)) = self.entries.next() else {
                 return Ok(None);
             };
             self.name = name;
             Ok(Some(AccessorDirEntry {
                 name: &self.name,
-                kind: if is_dir {
-                    FileKind::Directory
-                } else {
-                    FileKind::File
-                },
-                symlink_target: None,
+                kind: bun_sys::FileKind::from(kind).into(),
             }))
         }
 
@@ -214,14 +197,11 @@ pub(crate) mod standalone_accessor {
             handle: &StandaloneHandle,
             path: &ZStr,
         ) -> Result<Maybe<StandaloneHandle>, bun_core::Error> {
-            // Pooled: a stack `PathBuffer` is ~64 KB on Windows.
-            let mut buf = bun_paths::path_buffer_pool::get();
-            Ok(open_resolved(resolve(handle, path.as_bytes(), &mut buf)))
+            Ok(open_resolved(&resolve(handle, path)))
         }
 
         fn statat(handle: &StandaloneHandle, path: &ZStr) -> Maybe<Stat> {
-            let mut buf = bun_paths::path_buffer_pool::get();
-            let resolved = resolve(handle, path.as_bytes(), &mut buf);
+            let resolved: &[u8] = &resolve(handle, path);
             Graph::get_ref()
                 .and_then(|graph| {
                     graph
@@ -277,7 +257,6 @@ pub(crate) struct WalkTask {
     err: Option<WalkTaskErr>,
 }
 
-#[derive(bun_jsc::JsAffine)]
 pub(crate) struct WalkJs {
     promise: JSPromiseStrong,
 }
@@ -346,42 +325,23 @@ impl Glob {
         }
         let match_opts = ScanOpts::new(argument, fn_name)?;
 
-        fn init_walker<'a, A: walk::Accessor>(
+        fn init_walker<A: walk::Accessor>(
             pattern: &[u8],
             opts: &ScanOpts,
-        ) -> Result<Box<walk::GlobWalker<A, false>>, ScanError<'a>> {
-            let result = match &opts.cwd {
-                Some(cwd) => walk::GlobWalker::<A, false>::init_with_cwd(
-                    pattern,
-                    cwd,
-                    opts.dot,
-                    opts.absolute,
-                    opts.follow_symlinks,
-                    opts.error_on_broken_symlinks,
-                    opts.only_files,
-                    None,
-                ),
-                None => walk::GlobWalker::<A, false>::init(
-                    pattern,
-                    opts.dot,
-                    opts.absolute,
-                    opts.follow_symlinks,
-                    opts.error_on_broken_symlinks,
-                    opts.only_files,
-                    None,
-                ),
+        ) -> Box<walk::GlobWalker<A, false>> {
+            let walker = match &opts.cwd {
+                Some(cwd) => {
+                    walk::GlobWalker::<A, false>::init_with_cwd(pattern, cwd, opts.walk, None)
+                }
+                None => walk::GlobWalker::<A, false>::init(pattern, opts.walk, None),
             };
-            result
-                .map_err(|err| ScanError::Runtime(err.into()))?
-                .map(Box::new)
-                .map_err(ScanError::Sys)
+            Box::new(walker)
         }
 
         // Match the walker's root choice (`Iterator::init`): an absolute
         // pattern roots at its literal prefix and ignores the cwd, a relative
         // pattern roots at the cwd. A `/$bunfs/` root walks the graph, as does an embedded directory that is not on disk.
-        let pattern_is_absolute = resolve_path::is_absolute(self.pattern.slice())
-            || (cfg!(windows) && resolve_path::is_absolute_posix(self.pattern.slice()));
+        let pattern_is_absolute = bun_paths::is_absolute(self.pattern.slice());
         let in_standalone_graph = bun_standalone_graph::Graph::get_ref().is_some_and(|graph| {
             if pattern_is_absolute {
                 let pattern = self.pattern.slice();
@@ -391,7 +351,7 @@ impl Glob {
                     .unwrap_or(pattern.len());
                 let folder = pattern[..literal]
                     .iter()
-                    .rposition(|&c| resolve_path::is_sep_any(c))
+                    .rposition(|&c| bun_paths::is_sep(c))
                     .unwrap_or(0);
                 bun_standalone_graph::is_bun_standalone_file_path(pattern)
                     || graph.owns_directory(&pattern[..folder])
@@ -405,13 +365,13 @@ impl Glob {
 
         if in_standalone_graph {
             return Ok(AnyGlobWalker::Standalone(
-                init_walker::<StandaloneAccessor>(self.pattern.slice(), &match_opts)?,
+                init_walker::<StandaloneAccessor>(self.pattern.slice(), &match_opts),
             ));
         }
         Ok(AnyGlobWalker::Fs(init_walker::<walk::SyscallAccessor>(
             self.pattern.slice(),
             &match_opts,
-        )?))
+        )))
     }
 }
 

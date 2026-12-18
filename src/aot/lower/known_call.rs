@@ -1,18 +1,18 @@
 use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{
-    Binding, BindingInitializer, Decl, InitialState, Parent, ScopeId, StoreKind, SymbolId,
+    Binding, BindingInitializer, Decl, FnOwner, InitialState, Parent, ScopeId, StoreKind, SymbolId,
 };
 use bun_sema::check::aot::{FunctionRef, ObjectMemberKind};
 use bun_sema::hir::{
-    self, BinOp, Call, Chain, ExprId, ExprKind, FnBody, FnId, FnKind, MemberKey, NodeData, PatKind,
-    PropKey, PropKind, StmtId, StmtKind, UnOp,
+    self, BinOp, Call, Chain, ExprId, ExprKind, FnBody, FnId, FnKind, MemberId, MemberKey,
+    NodeData, PatKind, PropKey, PropKind, StmtId, StmtKind, UnOp,
 };
 use bun_sema::program::FileId;
 use smallvec::SmallVec;
 
 use super::call::{Arguments, Callee};
 use super::captures::Capture;
-use super::expression::Tail;
+use super::expression::{Stepped, Tail, UpdateStep, UpdateValue};
 use super::function::EntryArguments;
 use super::member::PropertyName;
 use super::scope::{BindingForm, BindingRef, Storage};
@@ -21,15 +21,17 @@ use crate::builtins::Resolved;
 use crate::builtins::id::BuiltinId;
 use crate::ir::generated::{ECMAMode, IllTypedCause, OperandKind};
 use crate::ir::{
-    BlockId, DeclaredType, Edge, FunctionId, FunctionKey, PropertyKeyId, TypeTable, ValueId,
+    BlockId, DeclaredType, Edge, FunctionId, FunctionKey, LocalVariable, PropertyKeyId, TypeTable,
+    ValueId,
 };
 use crate::known_helpers::{
     HeldFunction, Helper, KnownCallee, PrivateFieldAccess, PrivateMemberKind, PrivateStateKind,
-    PrivateStateRole, PrivateStateSite, PublicFieldAnswer, ResolveInput, ResolvedReference, Shape,
-    calls_only_published_helpers, resolve_callee, resolve_private_field_call, resolve_public_field,
-    resolve_reference,
+    PrivateStateRole, PrivateStateSite, PrivateTarget, PublicFieldAnswer, ResolveInput,
+    ResolvedReference, Shape, calls_only_published_helpers, resolve_callee,
+    resolve_private_field_call, resolve_public_field, resolve_reference,
 };
 use crate::load::sources::parsed_source;
+use crate::modules::parent_of_pattern;
 
 #[derive(Copy, Clone)]
 pub(in crate::lower) struct PrivateStateAccess {
@@ -45,6 +47,12 @@ pub(super) struct LoweredCall {
     declaration: Option<FnId>,
     pub(super) arguments: SmallVec<[ValueId; 4]>,
     pub(super) slow_path: BlockId,
+}
+
+/// Where the slow path of a call meets the fast one again.
+pub(super) struct JoinOfSlowPath {
+    result: LocalVariable,
+    done: BlockId,
 }
 
 pub(in crate::lower) type BuiltinPathExpr = (ExprId, BuiltinId);
@@ -74,12 +82,18 @@ enum ClassHelper {
     MustBeCertain,
 }
 
+/// `Object.defineProperty(Constructor, "prototype", { writable: false })`
+struct LockOfPrototype {
+    callee: ExprId,
+    name: ExprId,
+    descriptor: ExprId,
+}
+
 struct CreateClassPlan {
     defines_both_sides: bool,
     define_properties: ResolvedReference,
     define_property: ExprId,
-    lock_prototype: Option<(ExprId, ExprId)>,
-    lock_prototype_callee: Option<ExprId>,
+    lock_prototype: Option<LockOfPrototype>,
     converts_keys: bool,
     builtins_are_locked: bool,
     prototype_name: PropertyKeyId,
@@ -172,8 +186,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     pub(in crate::lower) fn try_lower_update_of_private_state(
         &mut self,
         stepped: ExprId,
-        is_increment: bool,
-        is_old_kept: bool,
+        step: UpdateStep,
+        yielded: UpdateValue,
     ) -> Option<ValueId> {
         let hir = self.file.hir;
         let (call, MemberKey::Name(name)) = hir.member_key(self.file.skip_type_syntax(stepped))?
@@ -205,9 +219,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let result = self.builder.create_variable(None);
         let done = self.create_block();
         let read = self.emit_state_get(access);
-        let (old, updated) = self.emit_step(read, is_increment, is_old_kept);
+        let Stepped { old, updated } = self.emit_step(read, step, yielded);
         self.emit_state_set(access, updated);
-        let answer = if is_old_kept { old } else { updated };
+        let answer = yielded.pick(old, updated);
         self.builder.write_variable(result, answer);
         self.jump(done);
         self.file.known_helpers_lowered.calls += 1;
@@ -218,12 +232,13 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             lowered.callee,
             lowered.declaration,
             lowered.arguments,
+            Tail::No,
         );
         let name = PropertyName::Constant(self.file.name_key(name));
         let read = self.emit_get(wrapper, name);
-        let (old, updated) = self.emit_step(read, is_increment, is_old_kept);
+        let Stepped { old, updated } = self.emit_step(read, step, yielded);
         self.emit_set(wrapper, name, updated);
-        let answer = if is_old_kept { old } else { updated };
+        let answer = yielded.pick(old, updated);
         self.builder.write_variable(result, answer);
         self.jump(done);
 
@@ -231,21 +246,21 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         Some(self.builder.read_variable(result))
     }
 
-    fn emit_step(
+    pub(in crate::lower) fn emit_step(
         &mut self,
         read: ValueId,
-        is_increment: bool,
-        is_old_kept: bool,
-    ) -> (ValueId, ValueId) {
-        let old = match is_old_kept {
-            true => self.builder.to_numeric(read),
-            false => read,
+        step: UpdateStep,
+        yielded: UpdateValue,
+    ) -> Stepped {
+        let old = match yielded {
+            UpdateValue::Old => self.builder.to_numeric(read),
+            UpdateValue::New => read,
         };
-        let updated = match is_increment {
-            true => self.builder.increment(old),
-            false => self.builder.decrement(old),
+        let updated = match step {
+            UpdateStep::Increment => self.builder.increment(old),
+            UpdateStep::Decrement => self.builder.decrement(old),
         };
-        (old, updated)
+        Stepped { old, updated }
     }
 
     fn emit_slow_call(
@@ -254,11 +269,12 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         callee: Callee,
         declaration: Option<FnId>,
         arguments: SmallVec<[ValueId; 4]>,
+        tail: Tail<'_>,
     ) -> ValueId {
         let arguments = Arguments::Values(arguments);
         match declaration {
             Some(declaration) => self.emit_call_of_declaration(call, declaration, arguments),
-            None => self.emit_call_expression(call, callee, arguments, Tail::No),
+            None => self.emit_call_expression(call, callee, arguments, tail),
         }
     }
 
@@ -302,7 +318,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             return Some(lowered);
         }
         let callee = resolve_callee(&resolve_input(self.file), self.file.file, site.callee)?;
-        if !is_lowered(self.file, callee.file) {
+        if !is_lowered(self.file, callee.file) || self.may_be_never_made(&callee) {
             return None;
         }
         let helper = callee.helper(helpers)?;
@@ -388,20 +404,27 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     }
 
     pub(super) fn lower_call_operands(&mut self, call: ExprId, site: Call) -> LoweredCall {
+        let mut lowered = self.lower_called_function(call, site);
+        let Arguments::Values(arguments) = self.lower_arguments(site.args) else {
+            unreachable!("a call with a spread argument is not a known call");
+        };
+        lowered.arguments = arguments;
+        self.set_position(self.file.hir[call].pos);
+        lowered
+    }
+
+    /// The caller fills in the arguments.
+    pub(super) fn lower_called_function(&mut self, call: ExprId, site: Call) -> LoweredCall {
         let declaration = self.file.scopes.function_called_by_name(call);
         let callee = match declaration {
             Some(_) => Callee::without_key(self.builder.undefined(), None, None),
             None => self.lower_callee(site.callee, None, None),
         };
-        let Arguments::Values(arguments) = self.lower_arguments(site.args) else {
-            unreachable!("a call with a spread argument is not a known call");
-        };
-        self.set_position(self.file.hir[call].pos);
         LoweredCall {
             call,
             callee,
             declaration,
-            arguments,
+            arguments: SmallVec::new(),
             slow_path: self.create_block(),
         }
     }
@@ -411,6 +434,16 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         lowered: LoweredCall,
         fast_result: ValueId,
     ) -> ValueId {
+        let joined = self.begin_slow_path(&lowered, fast_result);
+        self.finish_slow_path(lowered, joined, Tail::No)
+    }
+
+    /// Goes on in the slow path, where the caller may complete the arguments.
+    pub(super) fn begin_slow_path(
+        &mut self,
+        lowered: &LoweredCall,
+        fast_result: ValueId,
+    ) -> JoinOfSlowPath {
         self.file.known_helpers_lowered.calls += 1;
         let result = self.builder.create_variable(None);
         let done = self.create_block();
@@ -418,6 +451,15 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.jump(done);
 
         self.continue_in(lowered.slow_path);
+        JoinOfSlowPath { result, done }
+    }
+
+    pub(super) fn finish_slow_path(
+        &mut self,
+        lowered: LoweredCall,
+        JoinOfSlowPath { result, done }: JoinOfSlowPath,
+        tail: Tail<'_>,
+    ) -> ValueId {
         let LoweredCall {
             call,
             callee,
@@ -425,7 +467,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             arguments,
             ..
         } = lowered;
-        let returned = self.emit_slow_call(call, callee, declaration, arguments);
+        let returned = self.emit_slow_call(call, callee, declaration, arguments, tail);
         self.builder.write_variable(result, returned);
         self.jump(done);
 
@@ -447,8 +489,14 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         function: FnId,
         slow_path: BlockId,
     ) {
-        let function = reference_function(self.file, home, function);
-        let is_closure = self.builder.is_closure_of(function, value);
+        // No value is a closure of a function that is never made, and nothing defines it to be named.
+        let is_closure = match is_left_out(self.file, home, function) {
+            true => self.builder.boolean(false),
+            false => {
+                let function = reference_function(self.file, home, function);
+                self.builder.is_closure_of(function, value)
+            }
+        };
         self.emit_guard(is_closure, slow_path);
     }
 
@@ -466,6 +514,13 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let value = self.lower_expression(path);
         self.guard_builtin(value, builtin, slow_path);
         value
+    }
+
+    /// What holds from the start may be left out where every call of it is lowered in place.
+    fn may_be_never_made(&self, callee: &KnownCallee) -> bool {
+        let is_certain = !callee.needs_guard() && callee.holds_from_the_start;
+        let (file, mut functions) = (&*self.file, callee.functions.iter());
+        !is_certain && functions.any(|held| is_left_out(file, callee.file, held.closure))
     }
 
     fn guard_callee(&mut self, lowered: &LoweredCall, callee: &KnownCallee, held: HeldFunction) {
@@ -649,8 +704,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                     (plan.define_property, BuiltinId::ObjectDefineProperty),
                     slow_path,
                 );
-                if let Some(path) = plan.lock_prototype_callee {
-                    self.guard_builtin_path((path, BuiltinId::ObjectDefineProperty), slow_path);
+                if let Some(lock) = &plan.lock_prototype {
+                    let path = (lock.callee, BuiltinId::ObjectDefineProperty);
+                    self.guard_builtin_path(path, slow_path);
                 }
                 define
             } else {
@@ -690,9 +746,12 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 self.emit_written_descriptor(&plan, define, target, literal);
             }
         }
-        if let Some(lock) = plan.lock_prototype {
+        if let Some(lock) = &plan.lock_prototype {
             let (name, descriptor) = match is_in_this_file {
-                true => (self.lower_expression(lock.0), self.lower_expression(lock.1)),
+                true => (
+                    self.lower_expression(lock.name),
+                    self.lower_expression(lock.descriptor),
+                ),
                 false => self.emit_lock_of_prototype(&plan),
             };
             let holder = self.emit_builtin_itself(BuiltinId::Object);
@@ -902,8 +961,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             let function = self.lower_expression(site.callee);
             let written = self.lower_expression(written);
             let no_object = self.claim_primitive(on_object.not_taken_value);
+            let unread = self.builder.undefined();
             let arguments = match has_value {
-                true => &[no_object, written, value][..],
+                true => &[no_object, written, unread][..],
                 false => &[no_object, written],
             };
             // `key in object` throws.
@@ -911,6 +971,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             self.builder.throw(thrown);
             self.continue_in(on_object.taken);
             object = self.claim_operand_kind(on_object.taken_value, OperandKind::Object);
+        } else if self.builder.this_value() != Some(object) {
+            // `this` of a derived class is read out of a variable that is empty until `super()` answers, and it always answers with an object.
+            object = self.claim_operand_kind(object, OperandKind::Object);
         }
         let has = self.emit_has(object, key);
         self.builder
@@ -1244,7 +1307,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let kind = helper_call.access(state.kind);
         let kind = kind.expect("a supported helper call has an access kind");
         let callee = &helper_call.callee;
-        if !is_lowered(self.file, callee.file) {
+        if !is_lowered(self.file, callee.file) || self.may_be_never_made(callee) {
             return None;
         }
         let lowered = self.lower_call_operands(call, site);
@@ -1342,10 +1405,15 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         if !helper_call.compares_classes() {
             return None;
         }
-        let (helper, kind) = (helper_call.helper, helper_call.member_kind);
-        let member = match (helper, kind, helper_call.member) {
-            (Helper::ClassPrivateFieldGet, PrivateMemberKind::Method, Some(member)) => Some(member),
-            (Helper::ClassPrivateFieldIn, _, _) => None,
+        let member = match (helper_call.helper, helper_call.target) {
+            (
+                Helper::ClassPrivateFieldGet,
+                PrivateTarget::Member {
+                    kind: PrivateMemberKind::Method,
+                    argument: Some(member),
+                },
+            ) => Some(member),
+            (Helper::ClassPrivateFieldIn, _) => None,
             _ => return None,
         };
         let state = self.file.hir.id_at(site.args, helper_call.state);
@@ -1633,7 +1701,7 @@ impl FileLowering<'_, '_, '_, '_> {
         };
         let define_property = find_callee(hir, find_last_of_sequence(hir, define, 0)?)?;
         let mut builtins_are_locked = find_define_property(define_property)?;
-        let (mut lock_prototype, mut lock_prototype_callee) = (None, None);
+        let mut lock_prototype = None;
         if locks_prototype {
             let statements = find_statements(hir, create_class);
             let lock = match statements[..] {
@@ -1654,15 +1722,17 @@ impl FileLowering<'_, '_, '_, '_> {
                 return None;
             };
             let site = hir[site];
-            lock_prototype = Some((hir.id_at(site.args, 1), hir.id_at(site.args, 2)));
-            lock_prototype_callee = Some(path);
+            lock_prototype = Some(LockOfPrototype {
+                callee: path,
+                name: hir.id_at(site.args, 1),
+                descriptor: hir.id_at(site.args, 2),
+            });
         }
         Some(CreateClassPlan {
             defines_both_sides,
             define_properties,
             define_property,
             lock_prototype,
-            lock_prototype_callee,
             converts_keys,
             builtins_are_locked,
             prototype_name: {
@@ -1748,6 +1818,9 @@ impl FileLowering<'_, '_, '_, '_> {
         let [definition, getter] = known_binding.functions[..] else {
             return None;
         };
+        if is_left_out(self, self.file, getter) {
+            return None;
+        }
         let (has_own_property, call_name) = self.find_has_own_property(export_star)?;
         Some(ExportStarPlan {
             create_binding,
@@ -1793,6 +1866,80 @@ impl FileLowering<'_, '_, '_, '_> {
 
 fn is_lowered(file: &FileLowering<'_, '_, '_, '_>, home: FileId) -> bool {
     file.inputs.files[home.idx()].is_some()
+}
+
+/// It is never made: it stands in a file, a function or a declaration that the executable leaves out.
+pub(in crate::lower) fn is_left_out(
+    file: &FileLowering<'_, '_, '_, '_>,
+    home: FileId,
+    function: FnId,
+) -> bool {
+    if !is_lowered(file, home) {
+        return true;
+    }
+    let functions = file.inputs.library_functions;
+    let declarations = functions.left_out_declarations();
+    let bound = file.queries.files().bound(home);
+    let hir = file.queries.files().hir(home);
+    let is_in_left_out_class = |member: MemberId| {
+        let class = bound.member_class(member);
+        class.is_some_and(|class| declarations.is_class_left_out(home, class))
+    };
+    let is_node_left_out = |node: Parent| match node {
+        Parent::FnBody(function) => {
+            matches!(bound.fns[function.idx()].owner, FnOwner::Member(member) if is_in_left_out_class(member))
+                || functions.is_left_out(FunctionRef {
+                    file: home,
+                    function,
+                })
+        }
+        Parent::MemberInit(member) => is_in_left_out_class(member),
+        Parent::ClassExtends(class) => {
+            declarations.is_class_left_out(home, class)
+                && !declarations.is_heritage_check_kept(home, class)
+        }
+        Parent::MemberKey(member) => {
+            is_in_left_out_class(member) && !declarations.is_key_conversion_kept(home, member)
+        }
+        Parent::Stmt(statement) => declarations.is_statement_left_out(home, statement),
+        Parent::VarInit(declarator) => declarations.is_declarator_left_out(home, declarator),
+        _ => false,
+    };
+    let step_outward = |&node: &Parent| match node {
+        Parent::Expr(expression) => Some(bound.parent_of_expr(expression)),
+        Parent::Prop(property) | Parent::PropKey(property) | Parent::MethodKey(property) => {
+            let literal = bound.prop_owner[property.idx()].some()?;
+            Some(bound.parent_of_expr(literal))
+        }
+        Parent::PatPropDefault(property) | Parent::PatKey(property) => {
+            Some(parent_of_pattern(bound, hir[property].value))
+        }
+        Parent::PatElemDefault(element) => Some(parent_of_pattern(bound, hir[element].pat)),
+        // A check that is kept of a left-out class is still evaluated.
+        Parent::ClassExtends(class) if !declarations.is_heritage_check_kept(home, class) => {
+            Some(bound.class_owner[class.idx()].to_parent())
+        }
+        Parent::MemberKey(member) if !declarations.is_key_conversion_kept(home, member) => {
+            let class = bound.member_class(member)?;
+            Some(bound.class_owner[class.idx()].to_parent())
+        }
+        Parent::Stmt(statement) => Some(bound.parent_of_stmt(statement)),
+        Parent::VarInit(declarator) => Some(Parent::Stmt(bound.var_stmt[declarator.idx()])),
+        Parent::Case(case) => Some(Parent::Stmt(bound.case_stmt[case.idx()])),
+        Parent::FnBody(function) => match bound.fns[function.idx()].owner {
+            FnOwner::Expr(written) => Some(bound.parent_of_expr(written)),
+            FnOwner::Stmt(statement) => Some(bound.parent_of_stmt(statement)),
+            FnOwner::None | FnOwner::Member(_) | FnOwner::Type(_) => None,
+        },
+        _ => None,
+    };
+    // A path ends at a parameter, an initializer of a field or a decorator. It goes on at the function that encloses those.
+    let mut around = core::iter::successors(Some(function), |&inner| {
+        bound.fns[inner.idx()].enclosing.some()
+    });
+    around.any(|from| {
+        core::iter::successors(Some(Parent::FnBody(from)), step_outward).any(is_node_left_out)
+    })
 }
 
 fn is_plain_call(file: &FileLowering<'_, '_, '_, '_>, site: Call) -> bool {
@@ -1915,7 +2062,9 @@ var __exportStar = (this && this.__exportStar) || function(m, exports) {
             reparses_function_sources: false,
             removable: Default::default(),
             minifies_identifiers: false,
+            minifies_whitespace: false,
             obfuscates: false,
+            lists_names_in_map: false,
             counts_executions: false,
             runs_tests: false,
             divides_small_files: false,

@@ -9,7 +9,7 @@ use bun_sema::hir::StmtId;
 use bun_sema::import_sites::JsxMode;
 use bun_sema::module_format::DeclaredModuleType;
 use bun_sema::session::Session;
-use bun_sema_parser::{CompileParseOptions, parse_for_compile};
+use bun_sema_parser::{CompileParseOptions, JsDocComments, parse_for_compile};
 
 use super::{ExportScan, ModuleValue};
 
@@ -22,7 +22,8 @@ fn with_scan<R>(text: &str, then: impl FnOnce(&ExportScan<'_, '_>) -> R) -> R {
         script_kind: None,
         experimental_decorators: false,
         every_file_is_a_module: false,
-        reads_jsdoc: true,
+        jsdoc: JsDocComments::Read,
+        accepts_legacy_octal: false,
         ignores_pure_comments: false,
     };
     let mut hir = parse_for_compile(arena, &parse_options, text.as_bytes(), &atoms);

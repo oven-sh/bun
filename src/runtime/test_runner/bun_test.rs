@@ -7,7 +7,7 @@ use std::rc::{Rc, Weak};
 use bun_core::{Output, Timespec};
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::{self as jsc, GlobalRef, JSGlobalObject, JSValue, JsResult, Strong, StrongCell};
-use bun_jsc::virtual_machine::VirtualMachine;
+use bun_jsc::virtual_machine::{ErrorOrigin, VirtualMachine};
 use bun_jsc::js_promise::Status as PromiseStatus;
 use bun_ptr::{CellExt as _, RefPtr};
 use bun_sema::util::SmallLocalVec;
@@ -230,18 +230,18 @@ pub(crate) mod js_fns {
             };
 
             let Some(bun_test) = &bun_test_root.clone_active_file_unless_in_preload(global_this.bun_vm()) else {
-                if tag.deferred().is_some() {
+                let Some(hook_tag) = tag.as_hook_tag() else {
                     return Err(global_this.throw(format_args!(
                         "Cannot call {}() in preload. It can only be called inside a test.",
                         tag_name
                     )));
-                }
+                };
                 bun_core::scoped_log!(bun_test_group, "genericHook in preload");
 
                 let preload = bun_test_root.preload();
                 preload.scope.append_hook(
                     &preload.entries,
-                    tag.as_hook_tag().unwrap(),
+                    hook_tag,
                     args.callback,
                     cfg,
                     BaseScopeCfg::default(),
@@ -252,18 +252,18 @@ pub(crate) mod js_fns {
 
             match bun_test.phase.get() {
                 Phase::Collection => {
-                    if tag.deferred().is_some() {
+                    let Some(hook_tag) = tag.as_hook_tag() else {
                         return Err(global_this.throw(format_args!(
                             "Cannot call {}() outside of a test. It can only be called inside a test.",
                             tag_name
                         )));
-                    }
+                    };
                     if fixtures.is_some() {
                         bun_test.expect_file_scoped_fixtures();
                     }
                     bun_test.active_scope().append_hook(
                         &bun_test.entries,
-                        tag.as_hook_tag().unwrap(),
+                        hook_tag,
                         args.callback,
                         cfg,
                         BaseScopeCfg::default(),
@@ -641,6 +641,13 @@ enum RecordingTarget {
     Unhandled,
 }
 
+/// How the promise of a test callback settled.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Settlement {
+    Fulfilled,
+    Rejected,
+}
+
 impl BunTest {
     fn init(
         preload: Rc<Preload>,
@@ -889,33 +896,32 @@ impl BunTest {
         global_this: &JSGlobalObject,
         result: JSValue,
         key: *const RefData,
-        is_catch: bool,
-    ) -> JsResult<()> {
+        settlement: Settlement,
+    ) {
         let _g = group_begin!();
 
         let Some(refdata) = Jest::runner().and_then(|runner| runner.bun_test_root.take_pending_then_ref(key)) else {
-            return Ok(());
+            return;
         };
         let has_one_ref = refdata.has_one_ref();
         let Some(this) = refdata.buntest_weak.upgrade() else {
             bun_core::scoped_log!(bun_test_group, "bunTestThenOrCatch -> the BunTest is no longer active");
-            return Ok(());
+            return;
         };
 
-        if is_catch && !refdata.timed_out.get() {
+        if settlement == Settlement::Rejected && !refdata.timed_out.get() {
             this.on_uncaught_exception(global_this, Some(result), true, &refdata.phase);
         }
-        if !has_one_ref && !is_catch {
+        if !has_one_ref && settlement == Settlement::Fulfilled {
             bun_core::scoped_log!(bun_test_group, "bunTestThenOrCatch -> refdata has multiple refs; don't add result until the last ref");
-            return Ok(());
+            return;
         }
-        if !is_catch {
+        if settlement == Settlement::Fulfilled {
             this.adopt_teardown(&refdata.phase, result);
         }
 
         this.add_result(refdata.phase);
         Self::run_next_tick(&refdata.buntest_weak, global_this, refdata.phase);
-        Ok(())
     }
 
     pub(crate) fn bun_test_then(
@@ -923,7 +929,8 @@ impl BunTest {
         value: JsLocal<'_>,
         context: *mut RefData,
     ) -> JsResult<()> {
-        Self::bun_test_then_or_catch(cx.global(), value.to_js(), context, false)
+        Self::bun_test_then_or_catch(cx.global(), value.to_js(), context, Settlement::Fulfilled);
+        Ok(())
     }
 
     pub(crate) fn bun_test_catch(
@@ -931,7 +938,8 @@ impl BunTest {
         value: JsLocal<'_>,
         context: *mut RefData,
     ) -> JsResult<()> {
-        Self::bun_test_then_or_catch(cx.global(), value.to_js(), context, true)
+        Self::bun_test_then_or_catch(cx.global(), value.to_js(), context, Settlement::Rejected);
+        Ok(())
     }
 
     fn on_done_error(global_this: &JSGlobalObject, done: &DoneCallback, error: JSValue) {
@@ -950,7 +958,7 @@ impl BunTest {
                 return;
             }
         }
-        let _ = global_this.bun_vm().uncaught_exception(global_this, error, false);
+        let _ = global_this.bun_vm().uncaught_exception(global_this, error, ErrorOrigin::UncaughtException);
     }
 
     pub(crate) fn bun_test_done_callback(
@@ -1084,7 +1092,7 @@ impl BunTest {
         while let Some(result) = this.result_queue.with_taken(VecDeque::pop_front) {
             global_this.clear_termination_exception();
             let step_result: StepResult = match this.phase.get() {
-                Phase::Collection => Collection::step(this, global_this, &result)?,
+                Phase::Collection => Collection::step(this, global_this, &result),
                 Phase::Execution => Execution::Execution::step(this, global_this, &result)?,
                 Phase::Done => StepResult::Complete,
             };
@@ -1200,7 +1208,7 @@ impl BunTest {
                     self.reporter.update_summary(|summary| summary.shuffled += 1);
                 }
                 self.execution.load_from_order(order);
-                debug::dump_order(self)?;
+                debug::dump_order(self);
                 Ok(Advance::Cont)
             }
             Phase::Execution => {
@@ -1261,7 +1269,8 @@ impl BunTest {
                 args_slice,
                 move || drop(on_stack),
             )
-            .and_then(|returned| Self::promise_of_thenable(global_this, returned))
+            // A callback that takes `done` ends through it: `then()` of what it also returns is not called.
+            .and_then(|returned| if cfg_done_parameter { Ok(returned) } else { Self::promise_of_thenable(global_this, returned) })
         {
             Ok(v) => v,
             Err(_) => {
@@ -1279,11 +1288,8 @@ impl BunTest {
             // Prevent the user's Promise rejection from going into the uncaught promise rejection queue.
             if !result.is_empty() {
                 if let Some(promise) = result.as_promise() {
-                    // SAFETY: `as_promise` returned a non-null GC-managed JSPromise.
-                    unsafe {
-                        if (*promise).status() == PromiseStatus::Rejected {
-                            (*promise).set_handled();
-                        }
+                    if promise.status() == PromiseStatus::Rejected {
+                        promise.set_handled();
                     }
                 }
             }
@@ -1315,8 +1321,7 @@ impl BunTest {
 
                 bun_core::scoped_log!(bun_test_group, "callTestCallback -> promise: data {}", cfg_data);
 
-                // S012: `JSPromise` is an `opaque_ffi!` ZST — safe `*mut → &mut` deref.
-                match bun_jsc::JSPromise::opaque_mut(promise).status() {
+                match promise.status() {
                     PromiseStatus::Pending => {
                         // not immediately resolved; register 'then' to handle the result when it becomes available
                         let this_ref: RefPtr<RefData> = uncalled_done
@@ -1337,12 +1342,12 @@ impl BunTest {
                     }
                     PromiseStatus::Fulfilled => {
                         // Do not register a then callback when it's already fulfilled.
-                        let value = bun_jsc::JSPromise::opaque_mut(promise).result(global_this.vm());
+                        let value = promise.result(global_this.vm());
                         this.adopt_teardown(&cfg_data, value);
                         return Some(cfg_data);
                     }
                     PromiseStatus::Rejected => {
-                        let value = bun_jsc::JSPromise::opaque_mut(promise).result(global_this.vm());
+                        let value = promise.result(global_this.vm());
                         this.on_uncaught_exception(global_this, Some(value), true, &cfg_data);
 
                         // We previously marked it as handled above.
@@ -1521,7 +1526,6 @@ impl BunTest {
 
 struct OnStack<'a> {
     cell: &'a Cell<Option<EntryData>>,
-    outer: Option<EntryData>,
 }
 
 impl<'a> OnStack<'a> {
@@ -1530,13 +1534,14 @@ impl<'a> OnStack<'a> {
             RefDataValue::Execution { entry_data, .. } => entry_data,
             _ => None,
         };
-        OnStack { cell, outer: cell.replace(entry) }
+        cell.set(entry);
+        OnStack { cell }
     }
 }
 
 impl Drop for OnStack<'_> {
     fn drop(&mut self) {
-        self.cell.set(self.outer);
+        self.cell.set(None);
     }
 }
 
@@ -1662,8 +1667,8 @@ impl RunTestsTask {
         let this = self;
         // Box drops at end of scope; the Weak drops with it.
         let Some(strong) = this.weak.upgrade() else { return Ok(()) };
-        // Never run tests under JS or while the file loads. `TestCommand::run` drains the queue later.
-        if this.global_this.vm().is_entered() || strong.is_loading.get() {
+        // Never run tests while the file loads. `TestCommand::run` drains the queue later.
+        if strong.is_loading.get() {
             return Ok(());
         }
         if let Err(e) = BunTest::run(&strong, &this.global_this) {

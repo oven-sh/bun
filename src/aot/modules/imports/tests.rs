@@ -93,9 +93,12 @@ impl BoundProgram<'_, '_, '_> {
 
     fn exported(&self, name: RequiredName, export_name: &str, specifier: &str) -> RequiredName {
         RequiredName {
-            asked_by: Some(ExportStatement {
-                export_name: self.atom(export_name),
-                specifier: self.atom(specifier),
+            asked_by: Some(AskingExport::Named {
+                statement: ExportStatement {
+                    export_name: self.atom(export_name),
+                    specifier: self.atom(specifier),
+                },
+                drops_if_absent: false,
             }),
             ..name
         }
@@ -1347,6 +1350,51 @@ fn member_of_what_an_export_helper_fills_is_the_binding_behind_its_getter() {
             assert_eq!(program.member("main.cjs", name), None, "{name}");
         }
     });
+}
+
+const FILLED_BY_THE_EXPORT_HELPER_OF_BUN: &str = r#"var __defProp = Object.defineProperty;
+var __returnValue = (v) => v;
+function __exportSetter(name, newValue) {
+  this[name] = __returnValue.bind(null, newValue);
+}
+var __export = (target, all) => {
+  for (var name in all)
+    __defProp(target, name, {
+      get: all[name],
+      enumerable: true,
+      configurable: true,
+      set: __exportSetter.bind(all, name)
+    });
+};
+var lib_exports = {};
+__export(lib_exports, { add: () => add });
+function add(a) { return a; }
+console.log(lib_exports.add);
+"#;
+
+#[test]
+fn member_that_may_be_defined_again_is_the_binding_where_the_object_goes_nowhere() {
+    for (rest, is_bound) in [
+        ("", true),
+        (
+            "var { add: taken } = lib_exports; console.log(taken);",
+            false,
+        ),
+        ("console.log(lib_exports);", false),
+        ("const { ...rest } = lib_exports;", false),
+        ("lib_exports.other = 1;", false),
+        ("delete lib_exports.other;", false),
+        ("lib_exports.hasOwnProperty('add');", false),
+        ("export { lib_exports };", false),
+        ("console.log({ ...lib_exports });", true),
+        ("console.log({ ...lib_exports }, lib_exports);", false),
+    ] {
+        let text = format!("{FILLED_BY_THE_EXPORT_HELPER_OF_BUN}{rest}\nexport {{}};");
+        with_program(&[("main.mjs", &text)], |program| {
+            let member = program.member("main.mjs", "add");
+            assert_eq!(member.is_some(), is_bound, "{rest}");
+        });
+    }
 }
 
 #[test]

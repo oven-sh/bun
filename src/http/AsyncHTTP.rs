@@ -1,3 +1,4 @@
+use core::marker::PhantomData;
 use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -5,30 +6,33 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use bun_ast::{Loc, Log};
 use bun_core::FeatureFlags;
 use bun_core::MutableString;
-use bun_ptr::AliasableBox;
-use bun_url::{PercentEncoding, URL};
+use bun_core::UnwrapOrOom as _;
+use bun_ptr::{AliasableBox, Unique, UniqueMut};
+use bun_url::{ParsedURL, PercentEncoding, URL};
+use std::borrow::Cow;
 
 use bun_dotenv::Loader as DotEnvLoader;
 
 use crate::headers::{self, Headers};
+use crate::request_owner::no_owner;
 use crate::{
     FetchRedirect, FinishedRequest, Flags, HTTPClient, HTTPRequestBody, HTTPVerboseLevel,
-    InternalState, Method, Signals,
+    InternalState, Method, MethodRef, Signals,
 };
-use crate::{HTTPClientResult, HTTPClientResultCallback};
+use crate::{HTTPClientResult, RequestOwner};
 
 use crate::ssl_config::SharedPtr as SSLConfigSharedPtr;
 
 bun_core::declare_scope!(AsyncHTTP, visible);
 
 // Lifetime `'a` covers every borrowed input the caller hands in: `url`,
-// `http_proxy`, `request_header_buf`, the borrowed `HTTPRequestBody::Bytes`
-// payload, and `client.{header_buf,unix_socket_path,if_modified_since,progress}`.
+// the body's bytes, and `client.{header_buf,unix_socket_path,proxy,progress,signals}`.
 pub struct AsyncHTTP<'a> {
     request_headers: headers::EntryList,
     pub request_body: HTTPRequestBody<'a>,
-    method: Method,
-    url: URL<'a>,
+    method: MethodRef,
+    /// The URL before redirects, set once a redirect is followed.
+    original_url: Option<ParsedURL<'a>>,
     /// Set by the first attempt.
     original: Option<OriginalClientState<'a>>,
     /// Intrusive link for `UnboundedQueue(AsyncHTTP, .next)` in HTTPThread.
@@ -37,7 +41,6 @@ pub struct AsyncHTTP<'a> {
     pub(crate) next: bun_threading::Link<AsyncHTTP<'static>>,
 
     pub client: HTTPClient<'a>,
-    pub async_http_id: u32,
 
     pub elapsed: u64,
 }
@@ -47,20 +50,14 @@ pub struct AsyncHTTP<'a> {
 struct OriginalClientState<'a> {
     flags: Flags,
     remaining_redirect_count: i8,
-    http_proxy: Option<&'a [u8]>,
     unix_socket_path: &'a [u8],
 }
 
-// SAFETY: `next` is the sole intrusive link for `UnboundedQueue(AsyncHTTP, .next)`.
-// Only implemented for the lifetime-erased form — the queue is heterogeneous
-// over borrow scopes and `next` is always stored as `Link<AsyncHTTP<'static>>`.
-unsafe impl bun_threading::Linked for AsyncHTTP<'static> {
-    #[inline]
-    unsafe fn link(item: *mut Self) -> *const bun_threading::Link<Self> {
-        // SAFETY: `item` is valid and properly aligned per `UnboundedQueue` contract.
-        unsafe { core::ptr::addr_of!((*item).next) }
-    }
-}
+bun_core::intrusive_field!(AsyncHTTP<'static>, next: bun_threading::Link<Self>);
+
+// SAFETY: the fields that only the HTTP thread may use are `None` or empty outside a request attempt, `signals` points
+// to atomics, and the owner is `Send`.
+unsafe impl Send for AsyncHTTP<'static> {}
 
 pub(crate) static ACTIVE_REQUESTS_COUNT: AtomicUsize = AtomicUsize::new(0);
 pub static MAX_SIMULTANEOUS_REQUESTS: AtomicUsize = AtomicUsize::new(256);
@@ -68,17 +65,6 @@ pub static MAX_SIMULTANEOUS_REQUESTS: AtomicUsize = AtomicUsize::new(256);
 // ──────────────────────────────────────────────────────────────────────────
 // helpers
 // ──────────────────────────────────────────────────────────────────────────
-
-fn noop_result_callback(_: *mut (), _: Option<FinishedRequest>, _: HTTPClientResult<'_>) {}
-
-#[inline(always)]
-const fn noop_callback() -> HTTPClientResultCallback {
-    HTTPClientResultCallback {
-        ctx: core::ptr::null_mut(),
-        function: noop_result_callback,
-        release_at_shutdown: None,
-    }
-}
 
 /// Read the HTTP-thread monotonic timer in nanoseconds.
 #[inline]
@@ -131,24 +117,23 @@ pub fn basic_authorization(url: &URL<'_>) -> Option<Vec<u8>> {
 /// `HTTPClient` has no `Default` (it has a `Drop` impl with side-effects), so
 /// this is the single place that enumerates the field set.
 fn make_client<'a>(
-    method: Method,
-    url: URL<'a>,
+    method: MethodRef,
+    url: ParsedURL<'a>,
     header_entries: headers::EntryList,
-    header_buf: &'a [u8],
-    signals: Signals,
-    async_http_id: u32,
-    http_proxy: Option<URL<'a>>,
+    header_buf: Cow<'a, [u8]>,
+    signals: Signals<'a>,
     proxy_headers: Option<Headers>,
     redirect_type: FetchRedirect,
-    result_callback: HTTPClientResultCallback,
 ) -> HTTPClient<'a> {
     HTTPClient {
-        result_callback,
+        owner: no_owner(),
+        async_http_id: crate::ASYNC_HTTP_ID_MONOTONIC.fetch_add(1, Ordering::Relaxed),
+        holds_slot: false,
         method,
         header_entries,
         header_buf,
         url,
-        connected_url: URL::default(),
+        prev_url: None,
         verbose: HTTPVerboseLevel::None,
         // Note: DEFAULT_REDIRECT_COUNT (= 127) is crate-private in lib.rs;
         // duplicated as a literal here.
@@ -156,29 +141,27 @@ fn make_client<'a>(
         allow_retry: false,
         h2_retries: 0,
         redirect_type,
-        redirect: Vec::new(),
-        prev_redirect: Vec::new(),
         progress: None,
         flags: Flags::default(),
+        is_streaming_response_body: false,
         idle_timeout_seconds: None,
         state: InternalState::default(),
         tls_props: None,
         custom_ssl_ctx: None,
-        if_modified_since: b"",
-        // The client dials and authenticates a proxy from this one parse, whoever made the URL.
-        http_proxy: http_proxy.map(|proxy| URL::parse_single_reader(proxy.href)),
-        proxy_settings: None,
+        if_modified_since: Default::default(),
+        proxy: None,
         proxy_headers,
         proxy_authorization: None,
         proxy_tunnel: None,
+        carrier: crate::Carrier::None,
         pending_h2: None,
         signals,
-        async_http_id,
         unix_socket_path: b"",
         compress: None,
         compressed_request_body: Vec::new(),
         compressed_body_len: 0,
         pool: crate::PoolOptions::default(),
+        tracing: None,
     }
 }
 
@@ -186,7 +169,7 @@ fn make_client<'a>(
 // load_env
 // ──────────────────────────────────────────────────────────────────────────
 
-pub fn load_env(logger: &mut Log, env: &DotEnvLoader) {
+pub fn load_env(logger: &Log, env: &DotEnvLoader) {
     if let Some(max_http_requests) = env.get(b"BUN_CONFIG_MAX_HTTP_REQUESTS") {
         // Note: env vars are bytes — never round-trip through &str.
         let max: u16 = match bun_core::parse_int::<u16>(max_http_requests, 10) {
@@ -224,10 +207,9 @@ pub fn load_env(logger: &mut Log, env: &DotEnvLoader) {
 
 #[derive(Default)]
 pub struct Options<'a> {
-    pub http_proxy: Option<URL<'a>>,
-    pub proxy_settings: Option<Box<crate::ProxySettings>>,
+    pub proxy_settings: Option<crate::ProxySettings<'a>>,
     pub proxy_headers: Option<Headers>,
-    pub signals: Option<Signals>,
+    pub signals: Option<Signals<'a>>,
     pub unix_socket_path: Option<&'a [u8]>,
     pub disable_timeout: Option<bool>,
     /// Per-request idle timeout override in seconds; see
@@ -256,13 +238,11 @@ impl<'a> AsyncHTTP<'a> {
         &MAX_SIMULTANEOUS_REQUESTS
     }
 
-    /// A store into the shared signal `Store`, not into `self`.
-    pub fn enable_response_body_streaming(&self) {
-        self.client.signals.store(
-            crate::signals::Field::ResponseBodyStreaming,
-            true,
-            Ordering::Release,
-        );
+    /// The URL before redirects.
+    pub fn original_url(&self) -> &URL<'_> {
+        let client = &self.client;
+        let replaced = self.original_url.as_ref().or(client.prev_url.as_ref());
+        replaced.unwrap_or(&client.url).get()
     }
 }
 
@@ -270,40 +250,32 @@ impl<'a> AsyncHTTP<'a> {
 // Preconnect
 // ──────────────────────────────────────────────────────────────────────────
 
-type Href = std::borrow::Cow<'static, [u8]>;
-
-fn on_preconnect_result(
-    href: *mut Href,
-    finished: Option<FinishedRequest>,
-    _: HTTPClientResult<'_>,
-) {
-    drop(finished);
-    // SAFETY: the box that `preconnect()` leaked; this is its only result.
-    unsafe { bun_core::heap::destroy(href) };
-}
-
-pub fn preconnect(href: Href) {
+/// `tls_props` is what the request this is for will pass: a pooled socket is only taken by a request with the same one.
+pub fn preconnect(href: Cow<'static, [u8]>, tls_props: Option<SSLConfigSharedPtr>) {
     if !FeatureFlags::IS_FETCH_PRECONNECT_SUPPORTED {
         return;
     }
 
     crate::http_thread::init(&Default::default());
 
-    let href = bun_core::heap::into_raw(Box::new(href));
-    // SAFETY: freed after the request that borrows it.
-    let url = URL::parse(unsafe { &*href });
+    let url = match href {
+        Cow::Borrowed(href) => URL::parse(href).into(),
+        Cow::Owned(href) => ParsedURL::parse(href),
+    };
     let mut async_http = AsyncHTTP::init(
         Method::GET,
         url,
         headers::EntryList::default(),
+        Cow::default(),
         b"",
-        b"",
-        HTTPClientResultCallback::new(href, on_preconnect_result),
         FetchRedirect::Manual,
-        Options::default(),
+        Options {
+            tls_props,
+            ..Default::default()
+        },
     );
     async_http.client.flags.is_preconnect_only = true;
-    crate::HTTPThread::schedule([async_http]);
+    crate::HTTPThread::schedule([async_http.with_owner(no_owner())]);
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -311,53 +283,57 @@ pub fn preconnect(href: Href) {
 // ──────────────────────────────────────────────────────────────────────────
 
 impl<'a> AsyncHTTP<'a> {
+    /// `method` is a verb, or a [`MethodRef`] whose token is in `headers_buf`.
+    #[inline]
     pub fn init(
-        method: Method,
-        url: URL<'a>,
+        method: impl Into<MethodRef>,
+        url: ParsedURL<'a>,
         headers: headers::EntryList,
-        headers_buf: &'a [u8],
+        headers_buf: Cow<'a, [u8]>,
         request_body: &'a [u8],
-        callback: HTTPClientResultCallback,
         redirect_type: FetchRedirect,
         options: Options<'a>,
     ) -> Box<AsyncHTTP<'a>> {
-        let async_http_id = if options
-            .signals
-            .as_ref()
-            .map(|s| s.aborted.is_some())
-            .unwrap_or(false)
-        {
-            crate::ASYNC_HTTP_ID_MONOTONIC.fetch_add(1, Ordering::Relaxed)
-        } else {
-            0
-        };
+        Self::init_with_method(
+            method.into(),
+            url,
+            headers,
+            headers_buf,
+            request_body,
+            redirect_type,
+            options,
+        )
+    }
 
-        let signals = options.signals.unwrap_or_default();
-
+    fn init_with_method(
+        method: MethodRef,
+        url: ParsedURL<'a>,
+        headers: headers::EntryList,
+        headers_buf: Cow<'a, [u8]>,
+        request_body: &'a [u8],
+        redirect_type: FetchRedirect,
+        options: Options<'a>,
+    ) -> Box<AsyncHTTP<'a>> {
         let client = make_client(
             method,
-            url.clone(),
+            url,
             // Note: the same `headers` value goes in both `AsyncHTTP.request_headers`
             // and `client.header_entries`; `MultiArrayList` owns its allocation, so clone here.
-            headers.clone().expect("OOM"),
+            headers.clone().unwrap_or_oom(),
             headers_buf,
-            signals,
-            async_http_id,
-            options.http_proxy,
+            options.signals.unwrap_or_default(),
             options.proxy_headers,
             redirect_type,
-            callback,
         );
 
         let mut this = Box::new(AsyncHTTP {
             request_headers: headers,
             request_body: HTTPRequestBody::Bytes(request_body),
             method,
-            url,
+            original_url: None,
             original: None,
             next: bun_threading::Link::new(),
             client,
-            async_http_id,
             elapsed: 0,
         });
         if let Some(val) = options.unix_socket_path {
@@ -367,8 +343,7 @@ impl<'a> AsyncHTTP<'a> {
             this.client.flags.disable_timeout = val;
         }
         if let Some(val) = options.idle_timeout_seconds {
-            this.client.idle_timeout_seconds =
-                Some(crate::normalize_idle_timeout_seconds(val.into()));
+            this.client.idle_timeout_seconds = Some(val);
         }
         if let Some(val) = options.verbose {
             this.client.verbose = val;
@@ -389,7 +364,8 @@ impl<'a> AsyncHTTP<'a> {
             this.client.tls_props = Some(val);
         }
         this.client.compress = options.compress;
-        this.client.proxy_settings = options.proxy_settings;
+        this.client.proxy = options.proxy_settings.map(crate::Proxy::new);
+        this.client.resolve_proxy();
         this.client.pool = options.pool;
         if options.bypass_pool {
             this.client.flags.pool_bypass = crate::PoolBypass::NotThisHop;
@@ -400,7 +376,7 @@ impl<'a> AsyncHTTP<'a> {
     /// Construct an `AsyncHTTP` for a synchronous request driven via
     /// [`send_sync`].
     ///
-    /// Borrowed inputs (`url`, `headers_buf`, `request_body`, `http_proxy`)
+    /// Borrowed inputs (`url`, `headers_buf`, `request_body`)
     /// are tied to lifetime `'a` and must outlive the returned value — in
     /// practice they live on the calling stack frame and the request is driven
     /// to completion via `send_sync` before that frame returns.
@@ -410,20 +386,17 @@ impl<'a> AsyncHTTP<'a> {
         headers: headers::EntryList,
         headers_buf: &'a [u8],
         request_body: &'a [u8],
-        http_proxy: Option<URL<'a>>,
-        proxy_settings: Option<Box<crate::ProxySettings>>,
+        proxy_settings: Option<crate::ProxySettings<'a>>,
         redirect_type: FetchRedirect,
     ) -> Box<AsyncHTTP<'a>> {
         Self::init(
             method,
-            url,
+            url.into(),
             headers,
-            headers_buf,
+            headers_buf.into(),
             request_body,
-            noop_callback(),
             redirect_type,
             Options {
-                http_proxy,
                 proxy_settings,
                 ..Options::default()
             },
@@ -449,21 +422,6 @@ impl SyncResultSlot {
         }
     }
 
-    fn on_result(
-        this: *mut SyncResultSlot,
-        finished: Option<FinishedRequest>,
-        result: HTTPClientResult<'_>,
-    ) {
-        // `init_sync` sets no streaming signal, so the last result is the only one.
-        let request = finished.expect("one result");
-        debug_assert!(result.body.is_empty());
-        // SAFETY: `send_and_wait` cannot return before the lock is released.
-        let this = unsafe { &*this };
-        let mut slot = this.slot.lock();
-        *slot = Some((request, result.without_borrowed_body()));
-        this.cv.notify_one();
-    }
-
     fn wait(&self) {
         let mut slot = self.slot.lock();
         while slot.is_none() {
@@ -476,15 +434,35 @@ impl SyncResultSlot {
     }
 }
 
+/// Zero-sized; the pointer to it is the address of a [`SyncResultSlot`].
+struct SyncOwner(PhantomData<&'static SyncResultSlot>);
+
+impl RequestOwner for SyncOwner {
+    /// `init_sync` sets no streaming signal.
+    fn on_progress(self: UniqueMut<'_, Self>, _: HTTPClientResult<'_>) {
+        unreachable!("one result");
+    }
+
+    fn on_finish(self: Unique<Self>, request: FinishedRequest, result: HTTPClientResult<'_>) {
+        debug_assert!(result.body.is_empty());
+        // SAFETY: `send_and_wait` cannot return before the lock is released.
+        let this = unsafe { &*self.as_ptr().cast::<SyncResultSlot>() };
+        let mut slot = this.slot.lock();
+        *slot = Some((request, result.without_borrowed_body()));
+        this.cv.notify_one();
+    }
+}
+
 fn send_and_wait<'a>(requests: impl Iterator<Item = Box<AsyncHTTP<'a>>>, slots: &[SyncResultSlot]) {
     crate::http_thread::init(&Default::default());
-    crate::HTTPThread::schedule(slots.iter().zip(requests).map(|(slot, mut request)| {
-        request.client.result_callback = HTTPClientResultCallback::new(
-            core::ptr::from_ref(slot).cast_mut(),
-            SyncResultSlot::on_result,
-        );
-        // SAFETY: every request is back before this function returns.
-        unsafe { core::mem::transmute::<Box<AsyncHTTP<'a>>, Box<AsyncHTTP<'static>>>(request) }
+    crate::HTTPThread::schedule(slots.iter().zip(requests).map(|(slot, request)| {
+        // SAFETY: this function returns only after every request has finished. `SyncOwner` is zero-sized, so the
+        // `Unique` aliases no bytes of `slot`.
+        unsafe {
+            core::mem::transmute::<Box<AsyncHTTP<'a>>, Box<AsyncHTTP<'static>>>(request).with_owner(
+                Unique::<SyncOwner>::from_raw(core::ptr::from_ref(slot).cast_mut().cast()),
+            )
+        }
     }));
     slots.iter().for_each(SyncResultSlot::wait);
 }
@@ -504,7 +482,7 @@ impl<'a> AsyncHTTP<'a> {
         response_buffer: &mut MutableString,
     ) -> crate::Result<(Box<Self>, HTTPClientResult<'static>)> {
         // `InFlightRequest::connect` sends any other scheme over plain TCP (`fetch("host:port/path")` relies on it); no blocking caller means that.
-        if !self.url.has_http_like_protocol() {
+        if !self.original_url().has_http_like_protocol() {
             return Err(crate::Error::UnsupportedProtocol);
         }
         let slot = SyncResultSlot::new();
@@ -525,7 +503,7 @@ impl<'a> AsyncHTTP<'a> {
     }
 }
 
-/// Owns a request until its last result. A socket's ext slot, a stream or a list of waiters holds it between events.
+/// Owns a request until its last result. What `HTTPClient::carrier` names holds it between events.
 #[must_use]
 pub(crate) struct InFlightRequest {
     // A drop leaks it, because `HttpThread::in_flight` points to it until `finish`.
@@ -557,7 +535,8 @@ impl core::ops::DerefMut for InFlightRequest {
 impl InFlightRequest {
     pub(crate) fn start(http: Box<AsyncHTTP<'static>>) {
         let mut this = Self::new(http.into());
-        crate::http_thread().in_flight.push(this.http.as_non_null());
+        let in_flight = &mut crate::http_thread().in_flight;
+        in_flight.put(this.async_http_id, this.http.as_non_null());
         this.http.on_start();
         this.connect();
     }
@@ -579,33 +558,52 @@ impl InFlightRequest {
         self.into_inner().into_non_null()
     }
 
+    /// See [`crate::HTTPClientResult::left_transport`].
+    pub(crate) fn release_request_body(&mut self) {
+        self.http.request_body = HTTPRequestBody::Bytes(b"");
+        self.state.request_body = bun_ptr::RawSlice::EMPTY;
+        self.state.original_request_body = HTTPRequestBody::Bytes(b"");
+        self.compressed_request_body = Vec::new();
+    }
+
+    /// Stores the first hop's URL as `original_url`. The URL of a later hop is freed.
+    pub(crate) fn release_prev_url(&mut self) {
+        let prev_url = self.prev_url.take();
+        if self.http.original_url.is_none() {
+            self.http.original_url = prev_url;
+        }
+    }
+
+    /// Until the next resume.
+    pub(crate) fn hold(self) {
+        debug_assert!(matches!(self.carrier, crate::Carrier::None));
+        crate::http_thread().held.put(self.async_http_id, self);
+    }
+
+    pub(crate) fn take_held(async_http_id: u64) -> Self {
+        let held = &mut crate::http_thread().held;
+        let this = held.fetch_swap_remove(&async_http_id);
+        release_past_peak(held);
+        this.expect("a request with no carrier is held").1
+    }
+
     pub(crate) fn fail(mut self, err: crate::Error) {
         self.record_failure(err);
         self.finish();
     }
 
-    /// Moves the request to its callback with the last result.
+    /// Moves the request to its owner with the last result.
     pub(crate) fn finish(mut self) {
-        self.unregister_abort_tracker();
-        // Shrink the abort tracker once it has drained from a high-water mark.
-        {
-            let tracker = crate::abort_tracker();
-            let count = tracker.count();
-            if count > 0 {
-                bun_core::scoped_log!(
-                    AsyncHTTP,
-                    "socket_async_http_abort_tracker count: {}",
-                    count
-                );
-            }
-            if tracker.capacity() > 10_000 && count < 100 {
-                tracker.shrink_and_free(count);
-            }
+        self.trace_request_stage();
+        if self.state.flags.has_body_ahead_of_failure {
+            self.send_partial_result();
         }
+        self.hold_slot(false);
 
         let in_flight = &mut crate::http_thread().in_flight;
-        let index = in_flight.iter().position(|&n| n == self.http.as_non_null());
-        in_flight.swap_remove(index.expect("in flight"));
+        let removed = in_flight.swap_remove(&self.async_http_id);
+        assert!(removed, "in flight");
+        release_past_peak(in_flight);
         let mut this = self.into_inner().into_box();
         this.elapsed = http_thread_timer_read().saturating_sub(this.elapsed);
         bun_core::scoped_log!(AsyncHTTP, "finish: {:?}", this.elapsed);
@@ -616,19 +614,35 @@ impl InFlightRequest {
         }
 
         // Release HTTP-thread resources before another thread gets the request.
+        this.client.carrier = crate::Carrier::None;
         this.client.proxy_tunnel = None;
         this.client.custom_ssl_ctx = None;
         this.client.state = InternalState::default();
 
-        let callback = this.client.result_callback;
-        callback.run(Some(this), result);
+        this.client.take_owner().on_finish(this, result);
+    }
+}
 
+fn release_past_peak<V>(map: &mut bun_collections::ArrayHashMap<u64, V>) {
+    if map.capacity() > 10_000 && map.count() < 100 {
+        map.shrink_and_free(map.count());
+    }
+}
+
+impl HTTPClient<'_> {
+    /// Taking a slot back never waits: the request is already under way.
+    pub(crate) fn hold_slot(&mut self, hold: bool) {
+        if core::mem::replace(&mut self.holds_slot, hold) == hold {
+            return;
+        }
+        if hold {
+            ACTIVE_REQUESTS_COUNT.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let active_requests = ACTIVE_REQUESTS_COUNT.fetch_sub(1, Ordering::Relaxed);
         debug_assert!(active_requests > 0);
-
         if crate::http_thread().has_unstarted_tasks()
-            && ACTIVE_REQUESTS_COUNT.load(Ordering::Relaxed)
-                < MAX_SIMULTANEOUS_REQUESTS.load(Ordering::Relaxed)
+            && active_requests <= MAX_SIMULTANEOUS_REQUESTS.load(Ordering::Relaxed)
         {
             crate::HTTPThread::wakeup();
         }
@@ -636,13 +650,10 @@ impl InFlightRequest {
 }
 
 impl AsyncHTTP<'static> {
-    pub(crate) fn release_at_shutdown(self: Box<Self>) {
-        let callback = self.client.result_callback;
+    pub(crate) fn release_at_shutdown(mut self: Box<Self>) {
+        let owner = self.client.take_owner();
         drop(self);
-        if let Some(release) = callback.release_at_shutdown {
-            // SAFETY: paired ctx/fn from `HTTPClientResultCallback::new_with_release`.
-            unsafe { release(callback.ctx) };
-        }
+        owner.on_shutdown();
     }
 }
 
@@ -652,7 +663,7 @@ impl AsyncHTTP<'static> {
 
 impl<'a> AsyncHTTP<'a> {
     fn on_start(&mut self) {
-        let _ = ACTIVE_REQUESTS_COUNT.fetch_add(1, Ordering::Relaxed);
+        self.client.hold_slot(true);
 
         match self.original {
             Some(original) => self.reset_for_retry(original),
@@ -660,13 +671,12 @@ impl<'a> AsyncHTTP<'a> {
                 self.original = Some(OriginalClientState {
                     flags: self.client.flags,
                     remaining_redirect_count: self.client.remaining_redirect_count,
-                    http_proxy: self.client.http_proxy.as_ref().map(|proxy| proxy.href),
                     unix_socket_path: self.client.unix_socket_path,
                 });
             }
         }
 
-        if let Some(proxy) = &self.client.http_proxy {
+        if let Some(proxy) = self.client.http_proxy() {
             self.client.proxy_authorization = basic_authorization(proxy);
         }
 
@@ -684,17 +694,17 @@ impl<'a> AsyncHTTP<'a> {
     fn reset_for_retry(&mut self, original: OriginalClientState<'a>) {
         let client = &mut self.client;
         client.method = self.method;
-        client.url = self.url.clone();
-        client.connected_url = URL::default();
-        client.redirect = Vec::new();
-        client.prev_redirect = Vec::new();
+        let prev_url = client.prev_url.take();
+        if let Some(original_url) = self.original_url.take().or(prev_url) {
+            client.url = original_url;
+        }
         // Cloned from `request_headers` in `init`, and it only shrinks.
         assert!(client.header_entries.capacity() >= self.request_headers.len());
         client.header_entries.clear_retaining_capacity();
         (client.header_entries).append_list_assume_capacity(&self.request_headers);
         client.flags = original.flags;
         client.remaining_redirect_count = original.remaining_redirect_count;
-        client.http_proxy = original.http_proxy.map(URL::parse_single_reader);
+        client.resolve_proxy();
         client.proxy_authorization = None;
         client.unix_socket_path = original.unix_socket_path;
         client.allow_retry = false;

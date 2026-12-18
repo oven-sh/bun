@@ -20,25 +20,25 @@ const doors: [name: string, head: string, statement: string, says: string | unde
     undefined,
   ],
   ["a key that is spelled", withRequire, `delete require.cache[require.resolve("./other.ts")];`, undefined],
-  ["Bun.plugin", "", `Bun.plugin({ name: "p", setup() {} });`, "This names Bun.plugin."],
+  ["Bun.plugin", "", `Bun.plugin({ name: "p", setup() {} });`, "This uses Bun.plugin."],
   ["a file that is spelled, under a query", "", `await import("./other.ts?again");`, undefined],
   [
     "a file that nobody spells, under a query",
     "",
     `await import("./" + process.argv[99] + ".ts?again");`,
-    "This loads a file under a query.",
+    "This loads a file with a query string.",
   ],
   [
     "a key that nobody spells",
     withRequire,
     `delete require.cache[process.argv[99]];`,
-    "This takes a module out of the table of loaded modules under a key that the build can't tell.",
+    "This deletes a module from require.cache under a key that the build can't work out.",
   ],
   [
     "the table handed on",
     `import Module from "node:module";`,
     `(globalThis as any).keep((Module as any)._cache);`,
-    "This file hands the table of loaded modules on to code that may take anything out of it.",
+    "This file passes require.cache to code that may delete anything from it.",
   ],
 ];
 
@@ -64,7 +64,7 @@ for (const opens of [false, true]) {
         line.includes("TS100079")
           ? [
               [
-                line.replace(/^.*TS100079: /, "").replace(/ After that any file .*$/, ""),
+                line.replace(/^.*TS100079: /, "").replace(/ After that, any file .*$/, ""),
                 lines[index + 1]
                   .trim()
                   .replace(/^at .*[\\/]/, "")

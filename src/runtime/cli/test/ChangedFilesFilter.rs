@@ -17,18 +17,13 @@ use bstr::BStr;
 use bun_alloc::Arena;
 use bun_ast::Index;
 use bun_bundler::{BundleV2, Transpiler};
+use bun_collections::string_hash_map::EntryRef;
 use bun_collections::{DynamicBitSet, StringHashMap, StringSet};
-use bun_core::PathBuffer as CorePathBuffer;
 use bun_core::strings;
 use bun_core::{self, Global, Output, ZBox, env_var, fmt as bun_fmt};
 #[cfg(not(windows))]
 use bun_core::{ZStr, getenv_z};
-#[cfg(windows)]
-use bun_jsc::EventLoopHandle;
 use bun_jsc::virtual_machine::VirtualMachine;
-#[cfg(not(windows))]
-use bun_paths::SEP;
-use bun_paths::{self, platform, resolve_path};
 use bun_ptr::Interned;
 #[cfg(not(windows))]
 use bun_resolver::fs::RealFS;
@@ -65,7 +60,7 @@ pub(crate) fn filter<'a>(
     vm: &VirtualMachine,
     test_files: &'a mut [Interned],
     changed_since: &[u8],
-) -> core::result::Result<Result<'a>, crate::Error> {
+) -> Result<'a> {
     let top_level_dir: &[u8] = bun_resolver::fs::FileSystem::get().top_level_dir();
 
     // If this process was restarted by the --watch file watcher, it
@@ -83,7 +78,10 @@ pub(crate) fn filter<'a>(
             Ok(set) => set,
             Err(GitError::GitNotFound) => {
                 Output::err_generic(
-                    "<b>--changed<r> requires <b>git<r> to be installed and in PATH",
+                    bun_core::pretty_str!(
+                        stderr,
+                        "<b>--changed<r> requires <b>git<r> to be installed and in PATH"
+                    ),
                     (),
                 );
                 Global::exit(1);
@@ -96,24 +94,24 @@ pub(crate) fn filter<'a>(
     };
 
     if test_files.is_empty() {
-        return Ok(Result {
+        return Result {
             test_files: &mut test_files[0..0],
             changed_count: changed_files.count(),
             total_tests: 0,
             module_graph_files: Vec::new(),
-        });
+        };
     }
 
     // With a clean working tree and no --watch, nothing can be affected and
     // there is no watcher to seed, so skip the module-graph scan entirely.
     if changed_files.count() == 0 && ctx.debug.hot_reload != HotReload::Watch {
         let total = test_files.len();
-        return Ok(Result {
+        return Result {
             test_files: &mut test_files[0..0],
             changed_count: 0,
             total_tests: total,
             module_graph_files: Vec::new(),
-        });
+        };
     }
 
     // Convert the interned-path list to []const []const u8 for the bundler.
@@ -124,7 +122,7 @@ pub(crate) fn filter<'a>(
     // log, and we want the runtime transpiler left untouched for actually
     // executing tests afterward.
     let arena: &'static Arena = crate::cli::cli_arena();
-    let log: &'static mut bun_ast::Log = arena.alloc(bun_ast::Log::new());
+    let log: &'static bun_ast::Log = arena.alloc(bun_ast::Log::new());
 
     let mut scan_transpiler =
         match Transpiler::init(arena, log, ctx.args.clone(), Some(vm.transpiler.get().env)) {
@@ -146,7 +144,12 @@ pub(crate) fn filter<'a>(
     scan_transpiler.options.ignore_module_resolution_errors = true;
     scan_transpiler.options.output_dir = Box::default();
     scan_transpiler.options.tree_shaking = false;
-    scan_transpiler.configure_linker();
+    // A test can set `process.env.NODE_ENV`, so no branch on it is dead.
+    scan_transpiler.options.env.behavior =
+        bun_bundler::options::EnvBehavior::LoadAllWithoutInlining;
+    // The loader is shared with the tests, which must not get `.env.production`.
+    scan_transpiler.options.env.disable_default_env_files = true;
+    scan_transpiler.configure_from_tsconfig();
     let _ = scan_transpiler.configure_defines();
     // `Transpiler::init` already projected resolver.opts, so sync only the
     // fields we changed above.
@@ -162,7 +165,7 @@ pub(crate) fn filter<'a>(
     let bundle = match BundleV2::scan_module_graph_from_cli(
         &mut scan_transpiler,
         arena,
-        Some(core::ptr::NonNull::from(&event_loop)),
+        &event_loop,
         &entry_points,
     ) {
         Ok(b) => b,
@@ -174,12 +177,12 @@ pub(crate) fn filter<'a>(
             );
             Output::flush();
             let total = test_files.len();
-            return Ok(Result {
+            return Result {
                 test_files,
                 changed_count: changed_files.count(),
                 total_tests: total,
                 module_graph_files: Vec::new(),
-            });
+            };
         }
     };
 
@@ -216,12 +219,11 @@ pub(crate) fn filter<'a>(
         }
         // All scanned entry points are absolute, and the resolver emits
         // absolute file paths as well.
-        let first = bun_core::handle_oom(path_to_index.get_or_put(path_text));
-        if first.found_existing {
+        let EntryRef::Vacant(first) = path_to_index.entry_ref(path_text) else {
             // One file under two `with { type }` loaders is two modules. An entry point is enqueued first.
             continue;
-        }
-        *first.value_ptr = u32::try_from(idx).unwrap();
+        };
+        first.insert(index.get());
         // Copy out of the bundler's arena so the caller can use these paths
         // after the BundleV2 heap is gone.
         graph_files.push(Box::<[u8]>::from(path_text));
@@ -296,12 +298,12 @@ pub(crate) fn filter<'a>(
     // everything needed has been copied out above.
     drop(bundle);
 
-    Ok(Result {
+    Result {
         test_files: &mut test_files[0..write],
         changed_count: changed_files.count(),
         total_tests: total,
         module_graph_files: graph_files,
-    })
+    }
 }
 
 #[cfg(not(windows))]
@@ -327,19 +329,12 @@ pub(crate) fn init_watch_trigger() -> Option<ZBox> {
             let mut rand = [0u8; 16];
             bun_boringssl_sys::rand_bytes(&mut rand);
             let tmpdir = RealFS::tmpdir_path();
-            let mut fresh: Vec<u8> = Vec::new();
-            {
-                use std::io::Write as _;
-                write!(
-                    &mut fresh,
-                    "{}{}.bun-test-changed-{}.trigger",
-                    BStr::new(strings::without_trailing_slash(tmpdir)),
-                    SEP as char,
-                    bun_fmt::hex_lower(&rand),
-                )
-                .expect("unreachable");
-            }
-            let fresh = ZBox::from_vec(fresh);
+            let mut fresh = bun_paths::Path::from(tmpdir);
+            fresh.push_fmt(format_args!(
+                ".bun-test-changed-{}.trigger",
+                bun_fmt::hex_lower(&rand)
+            ));
+            let fresh = fresh.to_zbox();
             // Export once so every exec()'d descendant inherits the same
             // path. Adding (not removing) an env var is safe w.r.t.
             // the environ snapshot; it simply won't be visible to code that
@@ -392,7 +387,7 @@ fn consume_watch_trigger() -> Option<StringSet> {
             if !sys::exists(path) {
                 continue;
             }
-            let _ = set.insert(path); // OOM-only Result
+            set.insert(path);
         }
         // If every triggering path was a deletion, fall back to git so the
         // user at least gets the same behaviour as the initial run rather
@@ -423,13 +418,7 @@ fn get_changed_files(
     top_level_dir: &[u8],
     since: &[u8],
 ) -> core::result::Result<StringSet, GitError> {
-    let mut which_buf = CorePathBuffer([0u8; bun_core::MAX_PATH_BYTES]);
-    let Some(git_path) = which(
-        &mut which_buf,
-        env_var::PATH.get().unwrap_or(b""),
-        top_level_dir,
-        b"git",
-    ) else {
+    let Some(git_path) = &which(env_var::PATH.get().unwrap_or(b""), top_level_dir, b"git") else {
         return Err(GitError::GitNotFound);
     };
 
@@ -562,15 +551,6 @@ fn run_git(git_path: &[u8], cwd: &[u8], args: &[&[u8]]) -> GitResult {
         stderr: spawn_sync::SyncStdio::Buffer,
         stdin: spawn_sync::SyncStdio::Ignore,
         envp: None,
-        // The test command has a JSC VM running; reuse its event loop on
-        // Windows rather than spinning up a MiniEventLoop.
-        #[cfg(windows)]
-        windows: spawn_sync::WindowsOptions {
-            // `init` takes the erased `*mut ()` event-loop pointer
-            // directly, so unwrap it here.
-            loop_: EventLoopHandle::init(VirtualMachine::get().event_loop_ptr()),
-            ..Default::default()
-        },
         ..Default::default()
     }) {
         Ok(p) => p,
@@ -605,21 +585,17 @@ fn run_git(git_path: &[u8], cwd: &[u8], args: &[&[u8]]) -> GitResult {
 /// Parse newline-delimited repo-relative paths from git output, join each
 /// with the repository root, and insert existing files into `set`.
 fn append_paths(set: &mut StringSet, git_root: &[u8], stdout: &[u8]) {
-    let mut buf = bun_paths::path_buffer_pool::get();
     for line in strings::tokenize_any(stdout, b"\r\n") {
         let rel = strings::trim(line, b" \t");
         if rel.is_empty() {
             continue;
         }
-        let abs = resolve_path::join_abs_string_buf::<platform::Auto>(git_root, &mut buf.0, &[rel]);
+        let abs = bun_paths::Path::resolve(&[git_root, rel]);
         // Skip deletions; the bundler can only parse files that exist.
-        if !sys::exists(abs) {
+        if !sys::exists_z(&abs) {
             continue;
         }
-        // `StringSet.insert` dupes the key internally; abort on OOM rather
-        // than propagating so the set can never be left holding a pointer
-        // into our stack `buf` on the errdefer cleanup path.
-        let _ = set.insert(abs); // OOM-only Result
+        set.insert(&abs);
     }
 }
 

@@ -8,10 +8,11 @@ use crate::bind::{Binding, Bound, CommonJsVariable, Decl, Parent, SymbolId};
 use crate::file_analysis::has_written_top_level_await;
 use crate::fold::{Decisions, FoldError, FoldErrorKind};
 use crate::hir::{
-    ExprId, File, Flags, FnBody, NodeData, PatId, PatKind, StmtId, StmtKind, VarKind,
-    find_transpiled_mark, is_marked_as_commonjs,
+    BinOp, ExprId, ExprKind, File, Flags, FnBody, NodeData, PatId, PatKind, StmtId, StmtKind,
+    VarKind, find_transpiled_mark, is_marked_as_commonjs,
 };
 use crate::import_sites::{ImportScan, is_runtime_import};
+use bun_sort::SortByNumber;
 
 #[derive(Default)]
 struct VariableUses {
@@ -52,6 +53,22 @@ pub(crate) fn decide_module_format(
     let evidence = uses.evidence
         | find_redeclared_variable_evidence(hir, bound, decisions)
         | find_statement_evidence(hir, bound, decisions);
+    // An import statement makes the file an ES module, where `module` and `exports` are ordinary names: a file for several
+    // module systems asks for `typeof module` first.
+    if !evidence.is_empty()
+        && scan.first_runtime_import.is_some()
+        && !evidence
+            .intersects(CommonJsEvidence::WITH_STATEMENT | CommonJsEvidence::TOP_LEVEL_RETURN)
+        && !has_live_export_assignment(hir, bound, decisions)
+        && !hir
+            .ids(hir.body)
+            .any(|statement| assigns_commonjs_exports(hir, bound, statement))
+    {
+        return FormatDecision {
+            formats: FormatByDeclaredType::decided_by_text(ModuleFormat::Esm),
+            error: None,
+        };
+    }
     if !evidence.is_empty() {
         let error = scan.first_runtime_import.map(|import| FoldError {
             kind: FoldErrorKind::ImportStatementInCommonJs(evidence),
@@ -104,8 +121,12 @@ fn find_variable_uses(
             CommonJsVariable::Module => {
                 if let Some(comparison) = find_main_module_comparison(hir, bound, ident) {
                     uses.uses_require_or_path |= !decisions.is_dead_expr(comparison);
-                } else if is_live && scan.module_require_objects.binary_search(&ident).is_err() {
-                    uses.evidence |= CommonJsEvidence::MODULE;
+                } else if is_live {
+                    // A call of `module.require` counts as a call of `require`.
+                    match scan.module_require_objects.binary_search(&ident) {
+                        Ok(_) => uses.uses_require_or_path = true,
+                        Err(_) => uses.evidence |= CommonJsEvidence::MODULE,
+                    }
                 }
             }
             CommonJsVariable::Exports => {
@@ -225,7 +246,7 @@ fn find_scopes_that_declare(
             }
         }
     }
-    scopes.sort_by_key(|it| it.start);
+    scopes.sort_by_number(|it| it.start);
     for &(symbol, _) in redeclared {
         if !declared_at_top.contains(&symbol)
             && let Some(first) = scopes.iter_mut().find(|it| it.symbol == symbol)
@@ -281,7 +302,69 @@ fn find_statement_evidence(
     if has_with_statement(hir, bound) {
         evidence |= CommonJsEvidence::WITH_STATEMENT;
     }
+    if has_live_top_level_return(hir, bound, decisions) {
+        evidence |= CommonJsEvidence::TOP_LEVEL_RETURN;
+    }
     evidence
+}
+
+fn has_live_top_level_return(hir: &File<'_>, bound: &Bound<'_>, decisions: &Decisions<'_>) -> bool {
+    let is_outside_functions = |mut statement| loop {
+        statement = match bound.parent_of_stmt(statement) {
+            Parent::Stmt(parent) => parent,
+            Parent::Case(case) => bound.case_stmt[case.idx()],
+            parent => return parent == Parent::File,
+        };
+    };
+    hir.stmts.iter().enumerate().any(|(index, statement)| {
+        let id = StmtId(index as u32);
+        matches!(statement.kind, StmtKind::Return(_))
+            && is_outside_functions(id)
+            && !decisions.is_dead_stmt(id)
+    })
+}
+
+/// Whether the statement assigns to `module.exports` or `exports`, which an ES module doesn't have.
+fn assigns_commonjs_exports(hir: &File<'_>, bound: &Bound<'_>, statement: StmtId) -> bool {
+    let StmtKind::Expr(expr) = hir[statement].kind else {
+        return false;
+    };
+    let mut pending = vec![expr];
+    while let Some(expr) = pending.pop() {
+        match hir[expr].kind {
+            ExprKind::Assign { target, value, .. } => {
+                if is_in_commonjs_exports(hir, bound, target) {
+                    return true;
+                }
+                pending.push(value);
+            }
+            ExprKind::Binary {
+                op: BinOp::Comma,
+                left,
+                right,
+            } => pending.extend([left, right]),
+            _ => {}
+        }
+    }
+    false
+}
+
+fn is_in_commonjs_exports(hir: &File<'_>, bound: &Bound<'_>, mut target: ExprId) -> bool {
+    loop {
+        target = match hir[target].kind {
+            ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. } => obj,
+            ExprKind::As { expr, .. }
+            | ExprKind::Satisfies { expr, .. }
+            | ExprKind::AsConst(expr)
+            | ExprKind::NonNull(expr) => expr,
+            ExprKind::Ident(_) => {
+                let of_module = Binding::CommonJs(CommonJsVariable::Module);
+                let of_exports = Binding::CommonJs(CommonJsVariable::Exports);
+                return [of_module, of_exports].contains(&bound.binding(target));
+            }
+            _ => return false,
+        };
+    }
 }
 
 fn has_with_statement(hir: &File<'_>, bound: &Bound<'_>) -> bool {

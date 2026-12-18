@@ -142,7 +142,7 @@ mod windows_impl {
         let timeout_value: windows::LARGE_INTEGER;
         let timeout_ptr: *const windows::LARGE_INTEGER = match timeout {
             Some(delay) => {
-                timeout_value = -windows::LARGE_INTEGER::try_from(delay / 100).unwrap();
+                timeout_value = -(delay / 100).cast_signed();
                 &timeout_value
             }
             None => core::ptr::null(),
@@ -247,8 +247,8 @@ mod linux_impl {
     ) -> Result<(), TimeoutError> {
         use bun_sys::linux;
         let ts = timeout.map(|timeout_ns| linux::timespec {
-            sec: <_>::try_from(timeout_ns / NS_PER_S).unwrap(),
-            nsec: <_>::try_from(timeout_ns % NS_PER_S).unwrap(),
+            sec: (timeout_ns / NS_PER_S).cast_signed(),
+            nsec: (timeout_ns % NS_PER_S).cast_signed(),
         });
         let rc = linux::futex_wait(ptr, expect, ts.as_ref());
 
@@ -309,8 +309,8 @@ mod freebsd_impl {
         if let Some(timeout_ns) = timeout {
             tm._flags = 0; // use relative time not UMTX_ABSTIME
             tm._clockid = libc::CLOCK_MONOTONIC as u32;
-            tm._timeout.tv_sec = <_>::try_from(timeout_ns / NS_PER_S).unwrap();
-            tm._timeout.tv_nsec = <_>::try_from(timeout_ns % NS_PER_S).unwrap();
+            tm._timeout.tv_sec = (timeout_ns / NS_PER_S).cast_signed();
+            tm._timeout.tv_nsec = (timeout_ns % NS_PER_S).cast_signed();
             tm_size = core::mem::size_of::<libc::_umtx_time>();
             tm_ptr = (&mut tm as *mut libc::_umtx_time).cast();
         }
@@ -406,52 +406,5 @@ mod wasm_impl {
             core::arch::wasm32::memory_atomic_notify(ptr.cast::<i32>().cast_mut(), max_waiters)
         };
         let _ = woken_count; // can be 0 when linker flag 'shared-memory' is not enabled
-    }
-}
-
-/// Deadline is used to wait efficiently for a pointer's value to change using Futex and a fixed timeout.
-///
-/// Futex's timedWait() api uses a relative duration which suffers from over-waiting
-/// when used in a loop which is often required due to the possibility of spurious wakeups.
-///
-/// Deadline instead converts the relative timeout to an absolute one so that multiple calls
-/// to Futex timedWait() can block for and report more accurate error.Timeouts.
-pub(crate) struct Deadline {
-    timeout: Option<u64>,
-    started: std::time::Instant,
-}
-
-impl Deadline {
-    /// Create the deadline to expire after the given amount of time in nanoseconds passes.
-    /// Pass in `null` to have the deadline call `Futex.wait()` and never expire.
-    pub(crate) fn init(expires_in_ns: Option<u64>) -> Deadline {
-        // `Instant::now()` is infallible and cheap, so always initialize
-        // `started` (even when timeout is None) to avoid MaybeUninit gymnastics.
-        Deadline {
-            timeout: expires_in_ns,
-            started: std::time::Instant::now(),
-        }
-    }
-
-    /// Wait until either:
-    /// - the `ptr`'s value changes from `expect`.
-    /// - `Futex.wake()` is called on the `ptr`.
-    /// - A spurious wake occurs.
-    /// - The deadline expires; In which case `error.Timeout` is returned.
-    #[cold]
-    pub(crate) fn wait(&mut self, ptr: &AtomicU32, expect: u32) -> Result<(), TimeoutError> {
-        // Check if we actually have a timeout to wait until.
-        // If not just wait "forever".
-        let Some(timeout_ns) = self.timeout else {
-            wait_forever(ptr, expect);
-            return Ok(());
-        };
-
-        // Get how much time has passed since we started waiting
-        // then subtract that from the init() timeout to get how much longer to wait.
-        // Use overflow to detect when we've been waiting longer than the init() timeout.
-        let elapsed_ns = u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        let until_timeout_ns = timeout_ns.saturating_sub(elapsed_ns);
-        wait(ptr, expect, Some(until_timeout_ns))
     }
 }

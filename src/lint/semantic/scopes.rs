@@ -11,6 +11,7 @@ use crate::language::{Parser, SourceType};
 use crate::runner::in_walk_order;
 use bun_sema::bind::{ClassOwner, FnOwner, MemberOwner, Parent, kind_counts};
 use bun_sema::hir::{self, FnKind, StmtKind, TypeNodeKind, VarKind};
+use bun_sort::SortByNumber;
 use std::cell::OnceCell;
 
 pub(crate) const NONE: u32 = u32::MAX;
@@ -27,11 +28,83 @@ pub(crate) enum Block {
     Type(hir::TypeNodeId),
 }
 
+/// A scope's [`ScopeKind`] with its [`Block`].
+#[derive(Copy, Clone, Debug)]
+pub(crate) enum Origin {
+    Global,
+    Module,
+    Function(hir::FnId),
+    FunctionExpressionName(hir::FnId),
+    Block(hir::StmtId),
+    Switch(hir::StmtId),
+    Catch(hir::StmtId),
+    With(hir::StmtId),
+    For(hir::StmtId),
+    Class(hir::ClassId),
+    ClassFieldInitializer(hir::ExprId),
+    ClassStaticBlock(hir::FnId),
+    TsModule(hir::StmtId),
+    TsEnum(hir::StmtId),
+    Type(hir::StmtId),
+    ConditionalType(hir::TypeNodeId),
+    FunctionType(hir::FnId),
+    MappedType(hir::TypeNodeId),
+    /// See [`has_top_level_function`].
+    TopLevelFunction,
+}
+
+impl Origin {
+    #[inline]
+    pub(crate) fn kind(self) -> ScopeKind {
+        match self {
+            Origin::Global => ScopeKind::Global,
+            Origin::Module => ScopeKind::Module,
+            Origin::Function(_) | Origin::TopLevelFunction => ScopeKind::Function,
+            Origin::FunctionExpressionName(_) => ScopeKind::FunctionExpressionName,
+            Origin::Block(_) => ScopeKind::Block,
+            Origin::Switch(_) => ScopeKind::Switch,
+            Origin::Catch(_) => ScopeKind::Catch,
+            Origin::With(_) => ScopeKind::With,
+            Origin::For(_) => ScopeKind::For,
+            Origin::Class(_) => ScopeKind::Class,
+            Origin::ClassFieldInitializer(_) => ScopeKind::ClassFieldInitializer,
+            Origin::ClassStaticBlock(_) => ScopeKind::ClassStaticBlock,
+            Origin::TsModule(_) => ScopeKind::TsModule,
+            Origin::TsEnum(_) => ScopeKind::TsEnum,
+            Origin::Type(_) => ScopeKind::Type,
+            Origin::ConditionalType(_) => ScopeKind::ConditionalType,
+            Origin::FunctionType(_) => ScopeKind::FunctionType,
+            Origin::MappedType(_) => ScopeKind::MappedType,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn block(self) -> Block {
+        match self {
+            Origin::Global | Origin::Module | Origin::TopLevelFunction => Block::File,
+            Origin::Block(s)
+            | Origin::Switch(s)
+            | Origin::Catch(s)
+            | Origin::With(s)
+            | Origin::For(s)
+            | Origin::TsModule(s)
+            | Origin::TsEnum(s)
+            | Origin::Type(s) => Block::Stmt(s),
+            Origin::Function(f)
+            | Origin::FunctionExpressionName(f)
+            | Origin::ClassStaticBlock(f)
+            | Origin::FunctionType(f) => Block::Fn(f),
+            Origin::Class(c) => Block::Class(c),
+            Origin::ClassFieldInitializer(e) => Block::Expr(e),
+            Origin::ConditionalType(t) | Origin::MappedType(t) => Block::Type(t),
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct ScopeData {
-    pub(crate) kind: ScopeKind,
+    pub(crate) origin: Origin,
     pub(crate) is_strict: bool,
-    pub(crate) block: Block,
     pub(crate) parent: u32,
     /// The last scope inside it, or itself.
     pub(crate) last: u32,
@@ -82,12 +155,19 @@ pub(crate) struct ScopeTree {
     zones: Vec<Zone>,
     /// Sorted by start. A region comes after the regions that contain it. Computed on demand.
     regions: OnceCell<Vec<Region>>,
-    /// The start of each of `zones`, sorted, with the highest end among the zones up to it.
-    /// Computed on demand.
-    zone_ends: OnceCell<Vec<(u32, u32)>>,
-    /// True if some part of a scope is evaluated in the enclosing scope. A scope in such a part has
-    /// that enclosing scope as its `parent`, not the scope whose range it's in.
-    has_lifted_parts: bool,
+    nesting: Nesting,
+}
+
+/// The start of each of `ScopeTree::zones`, sorted, with the highest end among the zones up to it.
+/// Computed on demand.
+type ZoneEnds = OnceCell<Vec<(u32, u32)>>;
+
+enum Nesting {
+    /// Every scope's `parent` is the scope whose range it's in.
+    ByRange(ZoneEnds),
+    /// Some part of a scope is evaluated in the enclosing scope. A scope in such a part has that
+    /// enclosing scope as its `parent`.
+    WithLiftedParts,
 }
 
 #[derive(Copy, Clone)]
@@ -113,7 +193,7 @@ pub(crate) enum Step {
 
 #[derive(Copy, Clone)]
 enum What {
-    Scope(ScopeKind, Block, u32),
+    Scope(Origin, u32),
     /// A part of a scope that's evaluated in the enclosing scope.
     Lifted,
 }
@@ -127,27 +207,39 @@ struct Proto {
     what: What,
 }
 
-fn rank_of(kind: ScopeKind, block: Block) -> u8 {
-    match kind {
-        ScopeKind::Global => 0,
-        ScopeKind::Module => 1,
-        ScopeKind::Function if block == Block::File => 1,
-        ScopeKind::With => 2,
-        ScopeKind::ClassFieldInitializer => 3,
-        ScopeKind::FunctionExpressionName => 4,
+fn rank_of(origin: Origin) -> u8 {
+    match origin {
+        Origin::Global => 0,
+        Origin::Module | Origin::TopLevelFunction => 1,
+        Origin::With(_) => 2,
+        Origin::ClassFieldInitializer(_) => 3,
+        Origin::FunctionExpressionName(_) => 4,
         _ => 5,
     }
 }
 
-/// True if the file is analyzed the way `eslint-scope` does it. Otherwise it's analyzed like
-/// `@typescript-eslint/scope-manager`, which is what oxlint gives its JavaScript plugins for every
-/// file.
-#[inline]
-pub(crate) fn is_javascript_mode(file: &File) -> bool {
-    let language = file.language();
-    file.is_javascript()
-        && language.parser != Parser::TypeScript
-        && (!language.is_oxlint || file.has_oxc_scopes())
+/// Whose analysis a file gets.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum ScopeManager {
+    /// `eslint-scope`
+    EslintScope,
+    /// `@typescript-eslint/scope-manager`, which is what oxlint gives its JavaScript plugins for
+    /// every file.
+    TypescriptEslint,
+}
+
+impl ScopeManager {
+    #[inline]
+    pub(crate) fn of(file: &File) -> ScopeManager {
+        let language = file.language();
+        match file.is_javascript()
+            && language.parser != Parser::TypeScript
+            && (!language.is_oxlint() || file.has_oxc_scopes())
+        {
+            true => ScopeManager::EslintScope,
+            false => ScopeManager::TypescriptEslint,
+        }
+    }
 }
 
 /// ESLint's `scopeManager.isGlobalReturn()`.
@@ -156,26 +248,26 @@ pub(crate) fn has_top_level_function(file: &File) -> bool {
     file.language().has_function_scope_at_top_level()
 }
 
-/// The kind of scope that a function creates.
-pub(crate) fn kind_of_function(file: &File, f: usize) -> Option<ScopeKind> {
+/// The scope that a function creates.
+fn origin_of_function(file: &File, f: hir::FnId) -> Option<Origin> {
     let is_signature = || {
-        matches!(file.bound.fns.get(f).map(|it| it.owner), Some(FnOwner::Member(m))
+        matches!(file.bound.fns.get(f.idx()).map(|it| it.owner), Some(FnOwner::Member(m))
         if matches!(
             file.bound.member_owner.get(m.idx()),
             Some(MemberOwner::Interface(_) | MemberOwner::TypeLiteral(_))
         ))
     };
-    Some(match file.hir.fns.get(f)?.kind {
-        FnKind::Decl | FnKind::Expr | FnKind::Arrow | FnKind::Constructor => ScopeKind::Function,
+    Some(match file.hir.fns.get(f.idx())?.kind {
+        FnKind::Decl | FnKind::Expr | FnKind::Arrow | FnKind::Constructor => Origin::Function(f),
         FnKind::Method | FnKind::Getter | FnKind::Setter => match is_signature() {
-            true => ScopeKind::FunctionType,
-            false => ScopeKind::Function,
+            true => Origin::FunctionType(f),
+            false => Origin::Function(f),
         },
-        FnKind::StaticBlock => ScopeKind::ClassStaticBlock,
+        FnKind::StaticBlock => Origin::ClassStaticBlock(f),
         FnKind::CallSignature
         | FnKind::ConstructSignature
         | FnKind::FunctionType
-        | FnKind::ConstructorType => ScopeKind::FunctionType,
+        | FnKind::ConstructorType => Origin::FunctionType(f),
         FnKind::IndexSignature => return None,
     })
 }
@@ -185,17 +277,17 @@ pub(crate) fn kind_of_function(file: &File, f: usize) -> Option<ScopeKind> {
 pub(crate) fn is_strict_for_oxc<'a>(file: &'a File<'a>, tree: &ScopeTree, scope: u32) -> bool {
     let mut at = tree.scopes.get(scope as usize);
     while let Some(it) = at {
-        let is_strict = match (it.kind, it.block) {
-            (ScopeKind::Class, _) => true,
-            (_, Block::File) => has_use_strict(file, file.body().iter().map(|it| it.id())),
-            (_, Block::Fn(f)) => match file.hir.fns.get(f.idx()).map(|it| it.body) {
+        let is_strict = match it.origin.block() {
+            Block::Class(_) => true,
+            Block::File => has_use_strict(file, file.body().iter().map(|it| it.id())),
+            Block::Fn(f) => match file.hir.fns.get(f.idx()).map(|it| it.body) {
                 Some(hir::FnBody::Block(statements)) => {
                     let ids = file.hir.ids.get(statements.range()).unwrap_or_default();
                     has_use_strict(file, ids.iter().map(|&it| hir::StmtId(it)))
                 }
                 _ => false,
             },
-            _ => false,
+            Block::Stmt(_) | Block::Expr(_) | Block::Type(_) => false,
         };
         if is_strict {
             return true;
@@ -260,7 +352,8 @@ impl ScopeTree {
         });
 
         let language = file.language();
-        let supports_strict = !is_javascript_mode(file) || language.ecma_version >= 5;
+        let supports_strict =
+            ScopeManager::of(file) == ScopeManager::TypescriptEslint || language.ecma_version >= 5;
         let mut tree = ScopeTree {
             scopes: Vec::with_capacity(protos.len()),
             scope_of_fn: vec![NONE; file.hir.fns.len()],
@@ -270,8 +363,7 @@ impl ScopeTree {
             changes: Vec::with_capacity(protos.len() * 2),
             zones: Vec::new(),
             regions: OnceCell::new(),
-            zone_ends: OnceCell::new(),
-            has_lifted_parts: false,
+            nesting: Nesting::ByRange(ZoneEnds::new()),
         };
         let mut scope_of_proto = vec![NONE; if zones.is_empty() { 0 } else { protos.len() }];
         // The open ranges: each one's end, the scope that the text in it belongs to, and the step
@@ -298,7 +390,7 @@ impl ScopeTree {
             let end = proto.end.min(enclosing_end);
             match proto.what {
                 What::Lifted => {
-                    tree.has_lifted_parts = true;
+                    tree.nesting = Nesting::WithLiftedParts;
                     let parent = tree.scopes.get(outer as usize).map_or(NONE, |it| it.parent);
                     if parent != NONE {
                         tree.changes.push(Change {
@@ -309,21 +401,21 @@ impl ScopeTree {
                         stack.push((end, parent, Step::Resume(outer)));
                     }
                 }
-                What::Scope(kind, block, body_start) => {
+                What::Scope(origin, body_start) => {
                     let id = tree.scopes.len() as u32;
                     if let Some(slot) = scope_of_proto.get_mut(index as usize) {
                         *slot = id;
                     }
-                    match block {
-                        Block::Fn(f) if kind != ScopeKind::FunctionExpressionName => {
-                            tree.scope_of_fn[f.idx()] = id;
-                        }
-                        Block::Class(c) => tree.scope_of_class[c.idx()] = id,
+                    match origin {
+                        Origin::Function(f)
+                        | Origin::ClassStaticBlock(f)
+                        | Origin::FunctionType(f) => tree.scope_of_fn[f.idx()] = id,
+                        Origin::Class(c) => tree.scope_of_class[c.idx()] = id,
                         _ => {}
                     }
                     let parent = tree.scopes.get(outer as usize).copied();
                     let is_variable_scope = matches!(
-                        kind,
+                        origin.kind(),
                         ScopeKind::Global
                             | ScopeKind::Module
                             | ScopeKind::Function
@@ -332,9 +424,8 @@ impl ScopeTree {
                             | ScopeKind::TsModule
                     );
                     tree.scopes.push(ScopeData {
-                        kind,
-                        is_strict: supports_strict && tree.is_strict(file, kind, block, parent),
-                        block,
+                        origin,
+                        is_strict: supports_strict && tree.is_strict(file, origin, parent),
                         parent: outer,
                         last: id,
                         variable_scope: match (is_variable_scope, parent) {
@@ -370,10 +461,11 @@ impl ScopeTree {
         }
         tree.zones = zones;
         // ESLint's `Referencer.Program`
-        if is_javascript_mode(file)
+        if ScopeManager::of(file) == ScopeManager::EslintScope
             && language.implied_strict
             && supports_strict
-            && let Some(innermost) = tree.scopes.iter().rposition(|it| it.block == Block::File)
+            && let Some(innermost) =
+                (tree.scopes.iter()).rposition(|it| it.origin.block() == Block::File)
         {
             for scope in &mut tree.scopes[innermost..] {
                 scope.is_strict = true;
@@ -383,43 +475,30 @@ impl ScopeTree {
     }
 
     /// ESLint's `isStrictScope`.
-    fn is_strict<'a>(
-        &self,
-        file: &'a File<'a>,
-        kind: ScopeKind,
-        block: Block,
-        parent: Option<ScopeData>,
-    ) -> bool {
+    fn is_strict<'a>(&self, file: &'a File<'a>, origin: Origin, parent: Option<ScopeData>) -> bool {
         let top_level = || file.body().iter().map(|it| it.id());
         if parent.is_some_and(|it| it.is_strict) {
             return true;
         }
-        match (kind, block) {
-            (
-                ScopeKind::Class
-                | ScopeKind::Module
-                | ScopeKind::ConditionalType
-                | ScopeKind::FunctionType
-                | ScopeKind::MappedType
-                | ScopeKind::TsEnum
-                | ScopeKind::TsModule
-                | ScopeKind::Type,
-                _,
-            ) => true,
+        match origin {
+            Origin::Class(_)
+            | Origin::Module
+            | Origin::ConditionalType(_)
+            | Origin::FunctionType(_)
+            | Origin::MappedType(_)
+            | Origin::TsEnum(_)
+            | Origin::TsModule(_)
+            | Origin::Type(_) => true,
             // "Force strictness of GlobalScope to false when using node.js scope."
-            (ScopeKind::Global, _) => {
-                !has_top_level_function(file) && has_use_strict(file, top_level())
-            }
-            (ScopeKind::Function, Block::File) => has_use_strict(file, top_level()),
-            (ScopeKind::Function, Block::Fn(f)) => {
-                match file.hir.fns.get(f.idx()).map(|it| it.body) {
-                    Some(hir::FnBody::Block(statements)) => {
-                        let ids = file.hir.ids.get(statements.range()).unwrap_or_default();
-                        has_use_strict(file, ids.iter().map(|&it| hir::StmtId(it)))
-                    }
-                    _ => false,
+            Origin::Global => !has_top_level_function(file) && has_use_strict(file, top_level()),
+            Origin::TopLevelFunction => has_use_strict(file, top_level()),
+            Origin::Function(f) => match file.hir.fns.get(f.idx()).map(|it| it.body) {
+                Some(hir::FnBody::Block(statements)) => {
+                    let ids = file.hir.ids.get(statements.range()).unwrap_or_default();
+                    has_use_strict(file, ids.iter().map(|&it| hir::StmtId(it)))
                 }
-            }
+                _ => false,
+            },
             _ => false,
         }
     }
@@ -437,7 +516,7 @@ impl ScopeTree {
             let starts = self.scopes.iter().map(|it| it.start);
             let starts = starts.chain(self.zones.iter().map(|it| it.start));
             let order = in_walk_order(starts, &|at| match self.scopes.get(at as usize) {
-                Some(it) => (it.end, rank_of(it.kind, it.block)),
+                Some(it) => (it.end, rank_of(it.origin)),
                 None => (self.zones.get(at as usize - self.scopes.len()))
                     .map_or((0, 2), |it| (it.end, 2)),
             });
@@ -473,11 +552,11 @@ impl ScopeTree {
     }
 
     /// True if `pos` is in one of `zones`.
-    fn is_in_zone(&self, pos: u32) -> bool {
-        let ends = self.zone_ends.get_or_init(|| {
+    fn is_in_zone(&self, ends: &ZoneEnds, pos: u32) -> bool {
+        let ends = ends.get_or_init(|| {
             let zones = self.zones.iter();
             let mut ends: Vec<(u32, u32)> = zones.map(|it| (it.start, it.end)).collect();
-            ends.sort_unstable();
+            ends.sort_numbers();
             let mut last = 0;
             for it in &mut ends {
                 last = last.max(it.1);
@@ -498,7 +577,7 @@ impl ScopeTree {
         while let Some(scope) = self.scopes.get(at) {
             let encloses_node =
                 end.max(start + 1) <= scope.end && (scope.start, scope.end) != (start, end);
-            if Some(scope.block) == block || encloses_node || scope.parent == NONE {
+            if encloses_node || scope.parent == NONE || Some(scope.origin.block()) == block {
                 break;
             }
             at = scope.parent as usize;
@@ -511,8 +590,8 @@ impl ScopeTree {
     pub(crate) fn scope_of_node(&self, start: u32, end: u32, block: Option<Block>) -> u32 {
         // A debug build takes the fast path wherever it's valid, and compares the results.
         if (cfg!(debug_assertions) || self.regions.get().is_none())
-            && !self.has_lifted_parts
-            && !self.is_in_zone(start)
+            && let Nesting::ByRange(zone_ends) = &self.nesting
+            && !self.is_in_zone(zone_ends, start)
         {
             let scope = self.scope_of_node_outside_zones(start, end, block);
             debug_assert_eq!(scope, self.scope_of_node_by_regions(start, end, block));
@@ -527,13 +606,15 @@ impl ScopeTree {
         let mut at = after.saturating_sub(1);
         loop {
             let region = &regions[at];
-            if block.is_some() && self.scopes.get(region.get as usize).map(|it| it.block) == block {
-                return region.get;
-            }
             // A region with the node's exact range is created by something inside the node.
             let encloses_node =
                 end.max(start + 1) <= region.end && (region.start, region.end) != (start, end);
             if encloses_node || region.parent as usize == at {
+                return region.get;
+            }
+            if block.is_some()
+                && (self.scopes.get(region.get as usize)).map(|it| it.origin.block()) == block
+            {
                 return region.get;
             }
             at = region.parent as usize;
@@ -606,7 +687,7 @@ impl Cursor<'_> {
 /// Lists all of the file's scopes, and the parts of their nodes that are outside them.
 struct Collector<'f, 'a> {
     file: &'f File<'a>,
-    is_javascript: bool,
+    manager: ScopeManager,
     /// Before ES2015 only functions, `catch` and `with` create scopes.
     has_block_scopes: bool,
     protos: Vec<Proto>,
@@ -622,11 +703,12 @@ impl<'f, 'a> Collector<'f, 'a> {
     #[inline(never)]
     fn run(file: &'f File<'a>) -> Collector<'f, 'a> {
         let hir = &file.hir;
-        let is_javascript = is_javascript_mode(file);
+        let manager = ScopeManager::of(file);
         let mut all = Collector {
             file,
-            is_javascript,
-            has_block_scopes: !is_javascript || file.language().ecma_version >= 2015,
+            manager,
+            has_block_scopes: manager == ScopeManager::TypescriptEslint
+                || file.language().ecma_version >= 2015,
             protos: Vec::with_capacity(hir.fns.len() * 2 + hir.classes.len() + 8),
             zones: Vec::new(),
             namespace_exports: Vec::new(),
@@ -638,12 +720,12 @@ impl<'f, 'a> Collector<'f, 'a> {
                 *slot = start;
             }
         }
-        all.scope(ScopeKind::Global, Block::File, 0, u32::MAX);
+        all.scope(Origin::Global, 0, u32::MAX);
         if has_top_level_function(file) {
-            all.scope(ScopeKind::Function, Block::File, 0, u32::MAX);
+            all.scope(Origin::TopLevelFunction, 0, u32::MAX);
         }
         if file.language().scope_source_type() == SourceType::Module && all.has_block_scopes {
-            all.scope(ScopeKind::Module, Block::File, 0, u32::MAX);
+            all.scope(Origin::Module, 0, u32::MAX);
         }
         all.collect_from_tree();
         all.remove_unvisited();
@@ -653,7 +735,7 @@ impl<'f, 'a> Collector<'f, 'a> {
     /// `TypeVisitor.TSImportType` visits the type arguments and nothing else. `PatternVisitor.TSTypeAnnotation` visits nothing.
     fn remove_unvisited(&mut self) {
         let hir = &self.file.hir;
-        if self.is_javascript || self.file.has_oxc_scopes() {
+        if self.manager == ScopeManager::EslintScope || self.file.has_oxc_scopes() {
             self.unvisited.clear();
             return;
         }
@@ -695,7 +777,7 @@ impl<'f, 'a> Collector<'f, 'a> {
         (0..hir.fns.len()).for_each(|i| self.function(i));
         (0..hir.classes.len()).for_each(|i| self.class(i));
         (0..hir.members.len()).for_each(|i| self.member(i));
-        if self.is_javascript {
+        if self.manager == ScopeManager::EslintScope {
             return;
         }
         // Few files have a type that creates a scope, and the binder has counted them.
@@ -720,18 +802,18 @@ impl<'f, 'a> Collector<'f, 'a> {
     }
 
     #[inline]
-    fn scope(&mut self, kind: ScopeKind, block: Block, start: u32, end: u32) {
+    fn scope(&mut self, origin: Origin, start: u32, end: u32) {
         self.protos.push(Proto {
             start,
             end,
-            rank: rank_of(kind, block),
-            what: What::Scope(kind, block, 0),
+            rank: rank_of(origin),
+            what: What::Scope(origin, 0),
         });
     }
 
     /// Adds the scope, and `[start, inside)` as a part of its node that's outside it.
     #[inline]
-    fn scope_from(&mut self, kind: ScopeKind, block: Block, start: u32, inside: u32, end: u32) {
+    fn scope_from(&mut self, origin: Origin, start: u32, inside: u32, end: u32) {
         if start < inside {
             self.zones.push(Zone {
                 start,
@@ -739,7 +821,7 @@ impl<'f, 'a> Collector<'f, 'a> {
                 scope: self.protos.len() as u32,
             });
         }
-        self.scope(kind, block, inside, end);
+        self.scope(origin, inside, end);
     }
 
     fn statement(&mut self, i: usize) {
@@ -765,7 +847,7 @@ impl<'f, 'a> Collector<'f, 'a> {
             matches!(hir.stmts.get(head.idx()).map(|it| it.kind), Some(StmtKind::Var(decls))
                 if hir.var_decls.get(decls.start as usize).is_some_and(|it| it.kind != VarKind::Var))
         };
-        let (block, start, end) = (Block::Stmt(hir::StmtId(i as u32)), stmt.start, stmt.loc.end);
+        let (id, start, end) = (hir::StmtId(i as u32), stmt.start, stmt.loc.end);
         match stmt.kind {
             StmtKind::With { object, .. } => {
                 let after = hir.parens.partition_point(|it| it.0.0 <= object.0);
@@ -773,21 +855,21 @@ impl<'f, 'a> Collector<'f, 'a> {
                     Some(&(expr, _, paren_end)) if expr == object => paren_end,
                     _ => hir.exprs.get(object.idx()).map_or(start, |it| it.end),
                 };
-                self.scope_from(ScopeKind::With, block, start, inside, end);
+                self.scope_from(Origin::With(id), start, inside, end);
             }
             StmtKind::Block(_) if self.has_block_scopes => {
-                self.scope(ScopeKind::Block, block, start, end)
+                self.scope(Origin::Block(id), start, end)
             }
             StmtKind::For { init: head, .. }
             | StmtKind::ForIn { left: head, .. }
             | StmtKind::ForOf { left: head, .. }
                 if declares_lexically(head) =>
             {
-                self.scope(ScopeKind::For, block, start, end);
+                self.scope(Origin::For(id), start, end);
             }
             StmtKind::Switch { expr, .. } if self.has_block_scopes => {
                 let inside = hir.exprs.get(expr.idx()).map_or(start, |it| it.end);
-                self.scope_from(ScopeKind::Switch, block, start, inside, end);
+                self.scope_from(Origin::Switch(id), start, inside, end);
             }
             StmtKind::Try {
                 block: tried,
@@ -798,7 +880,7 @@ impl<'f, 'a> Collector<'f, 'a> {
                 if let (Some(tried), Some(handler)) =
                     (hir.stmts.get(tried.idx()), hir.stmts.get(handler.idx()))
                 {
-                    self.scope(ScopeKind::Catch, block, tried.loc.end, handler.loc.end);
+                    self.scope(Origin::Catch(id), tried.loc.end, handler.loc.end);
                 }
                 let ty = hir
                     .var_decls
@@ -814,10 +896,13 @@ impl<'f, 'a> Collector<'f, 'a> {
     fn function(&mut self, i: usize) {
         let file = self.file;
         let (hir, bound) = (&file.hir, &file.bound);
-        let (Some(func), Some(kind)) = (hir.fns.get(i), kind_of_function(file, i)) else {
+        let id = hir::FnId(i as u32);
+        let (Some(func), Some(origin)) = (hir.fns.get(i), origin_of_function(file, id)) else {
             return;
         };
-        if self.is_synthetic(func.start) || (self.is_javascript && kind == ScopeKind::FunctionType)
+        let kind = origin.kind();
+        if self.is_synthetic(func.start)
+            || (self.manager == ScopeManager::EslintScope && kind == ScopeKind::FunctionType)
         {
             return;
         }
@@ -831,7 +916,6 @@ impl<'f, 'a> Collector<'f, 'a> {
         let Some((whole_start, end)) = range else {
             return;
         };
-        let block = Block::Fn(hir::FnId(i as u32));
         // After the name.
         let from_params = match hir.type_params.get(func.type_params.start as usize) {
             // Not a `@template` tag's.
@@ -846,16 +930,16 @@ impl<'f, 'a> Collector<'f, 'a> {
             | FnKind::CallSignature
             | FnKind::ConstructSignature
             | FnKind::FunctionType
-            | FnKind::ConstructorType => self.scope(kind, block, whole_start, end),
+            | FnKind::ConstructorType => self.scope(origin, whole_start, end),
             FnKind::Expr if func.name.is_some() => {
-                self.scope(ScopeKind::FunctionExpressionName, block, whole_start, end);
-                self.scope(kind, block, from_params, end);
+                self.scope(Origin::FunctionExpressionName(id), whole_start, end);
+                self.scope(origin, from_params, end);
             }
             // A method signature's block is the member.
             _ if kind == ScopeKind::FunctionType => {
-                self.scope_from(kind, block, whole_start, from_params, end)
+                self.scope_from(origin, whole_start, from_params, end)
             }
-            _ => self.scope(kind, block, from_params, end),
+            _ => self.scope(origin, from_params, end),
         }
         if kind != ScopeKind::Function {
             return;
@@ -869,7 +953,7 @@ impl<'f, 'a> Collector<'f, 'a> {
             },
         };
         if let Some(Proto {
-            what: What::Scope(_, _, slot),
+            what: What::Scope(_, slot),
             ..
         }) = self.protos.last_mut()
         {
@@ -943,8 +1027,8 @@ impl<'f, 'a> Collector<'f, 'a> {
                 ends.max().unwrap_or(class.start).max(class.start)
             }
         };
-        let block = Block::Class(hir::ClassId(i as u32));
-        self.scope_from(ScopeKind::Class, block, class.start, inside, end);
+        let origin = Origin::Class(hir::ClassId(i as u32));
+        self.scope_from(origin, class.start, inside, end);
     }
 
     /// A class field's initializer.
@@ -965,12 +1049,7 @@ impl<'f, 'a> Collector<'f, 'a> {
                     .map_or(init.pos, |it| it.start.min(init.pos)),
                 _ => init.pos,
             };
-            self.scope(
-                ScopeKind::ClassFieldInitializer,
-                Block::Expr(member.init),
-                start,
-                init.end,
-            );
+            self.scope(Origin::ClassFieldInitializer(member.init), start, init.end);
         }
     }
 
@@ -985,7 +1064,7 @@ impl<'f, 'a> Collector<'f, 'a> {
         {
             return;
         }
-        let block = Block::Type(hir::TypeNodeId(i as u32));
+        let id = hir::TypeNodeId(i as u32);
         match ty.kind {
             TypeNodeKind::Cond { yes, .. } => {
                 let inside_end = hir
@@ -998,36 +1077,36 @@ impl<'f, 'a> Collector<'f, 'a> {
                     end: ty.end,
                     scope: self.protos.len() as u32,
                 });
-                self.scope(ScopeKind::ConditionalType, block, ty.pos, inside_end);
+                self.scope(Origin::ConditionalType(id), ty.pos, inside_end);
             }
-            _ => self.scope(ScopeKind::MappedType, block, ty.pos, ty.end),
+            _ => self.scope(Origin::MappedType(id), ty.pos, ty.end),
         }
     }
 
-    fn declaration(&mut self, kind: ScopeKind, s: hir::StmtId, name_pos: u32) {
+    fn declaration(&mut self, origin: fn(hir::StmtId) -> Origin, s: hir::StmtId, name_pos: u32) {
         if let Some(stmt) = self.file.hir.stmts.get(s.idx())
             && !matches!(self.file.bound.parent_of_stmt(s), Parent::None)
             && !self.is_synthetic(name_pos)
         {
-            self.scope_from(kind, Block::Stmt(s), stmt.start, name_pos + 1, stmt.loc.end);
+            self.scope_from(origin(s), stmt.start, name_pos + 1, stmt.loc.end);
         }
     }
 
     fn interface(&mut self, it: Option<&hir::Interface>) {
         if let Some(it) = it.filter(|it| !it.type_params.is_empty()) {
-            self.declaration(ScopeKind::Type, it.stmt, it.name_pos);
+            self.declaration(Origin::Type, it.stmt, it.name_pos);
         }
     }
 
     fn alias(&mut self, it: Option<&hir::Alias>) {
         if let Some(it) = it.filter(|it| !it.type_params.is_empty()) {
-            self.declaration(ScopeKind::Type, it.stmt, it.name_pos);
+            self.declaration(Origin::Type, it.stmt, it.name_pos);
         }
     }
 
     fn enumeration(&mut self, it: Option<&hir::Enum>) {
         if let Some(it) = it {
-            self.declaration(ScopeKind::TsEnum, it.stmt, it.name_pos);
+            self.declaration(Origin::TsEnum, it.stmt, it.name_pos);
         }
     }
 
@@ -1037,9 +1116,9 @@ impl<'f, 'a> Collector<'f, 'a> {
         };
         // `namespace A.B.C { }` is one declaration, which the HIR stores as three.
         if self.file.has_oxc_scopes() {
-            self.declaration(ScopeKind::TsModule, it.stmt, it.name_pos);
+            self.declaration(Origin::TsModule, it.stmt, it.name_pos);
         } else if !is_after_dot(self.file, it) {
-            self.declaration(ScopeKind::TsModule, it.stmt, last_name_pos(self.file, it));
+            self.declaration(Origin::TsModule, it.stmt, last_name_pos(self.file, it));
         }
     }
 }

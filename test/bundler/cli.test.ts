@@ -776,6 +776,29 @@ describe.concurrent("output files", () => {
     });
   });
 
+  // Windows removes ".." before it follows a link.
+  test.skipIf(isWindows).each([
+    ["./a.js --outdir=link/..", null],
+    ["./a.js --outdir=link/.. --no-bundle", null],
+    ["./src/a.js --outdir=link/../src", null],
+    ["./deploy/a.js --outdir=link/..", "deploy/a.js"],
+    ["./a.js --outdir=missing/..", "a.js"],
+  ])('%s is checked where ".." leads', async (args, refused) => {
+    using dir = tempDir("output-files", {
+      "a.js": "h( )",
+      "src/a.js": "h( )",
+      "deploy/a.js": "h( )",
+      "deploy/current": {},
+    });
+    fs.symlinkSync("deploy/current", join(String(dir), "link"));
+    expect(await build(String(dir), args)).toMatchObject(
+      refused
+        ? { stderr: expect.stringContaining(`overwrite input file "${refused}"`), exitCode: 1 }
+        : { stderr: "", exitCode: 0 },
+    );
+    expect(fs.readFileSync(join(String(dir), args.split(" ")[0]), "utf8")).toBe("h( )");
+  });
+
   test.each([
     ["pkg", "node_modules/p", "--outdir=pkg"],
     ["node_modules/p", "pkg", "--outdir=pkg --preserve-symlinks"],

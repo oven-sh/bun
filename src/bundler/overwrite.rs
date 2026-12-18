@@ -28,6 +28,23 @@ pub(crate) fn is_same_file(a: &[u8], b: &[u8]) -> bool {
     identity(a).is_some_and(|a| Some(a) == identity(b))
 }
 
+/// Where the OS will find `dir`, which may not exist yet. Except on Windows, ".." leaves the target of a link.
+pub(crate) fn resolve_output_dir(dir: &[u8]) -> Path {
+    if cfg!(windows) || !strings::contains(dir, b"..") {
+        return Path::resolve(&[bun_core::top_level_dir(), dir]);
+    }
+    let start: &[u8] = if bun_paths::is_absolute(dir) {
+        b"/"
+    } else {
+        bun_core::top_level_dir()
+    };
+    let mut buffer = bun_paths::path_buffer_pool::get();
+    bun_paths::components(dir).fold(Path::from(start), |parent, name| {
+        let real = (name == b"..").then(|| bun_sys::realpath(&parent, &mut buffer).ok());
+        Path::resolve(&[real.flatten().unwrap_or(&parent), name])
+    })
+}
+
 fn hash_of_name(path: &[u8]) -> u64 {
     bun_wyhash::hash_ascii_lowercase(0, bun_paths::basename(path))
 }
@@ -65,7 +82,7 @@ pub(crate) fn check<'a>(
     }
 
     let cwd = bun_paths::fs::FileSystem::instance().top_level_dir();
-    let output_dir = Path::resolve(&[cwd, output_dir]);
+    let output_dir = resolve_output_dir(output_dir);
     let is_in_package = |path: &[u8]| strings::contains(path, b"node_modules");
     let is_dir_in_package = is_in_package(&output_dir);
     let mut by_name = bun_hash::FxHashMap::<u64, Outputs>::default();

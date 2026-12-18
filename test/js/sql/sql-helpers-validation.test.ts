@@ -426,10 +426,31 @@ describe("the text of a postgres sql.array()", () => {
     }
   });
 
-  test("a detached view is an error", async () => {
+  test("detached bytes are an error", async () => {
     await using sql = makeSql();
-    const view = new Uint8Array(4);
-    structuredClone(view.buffer, { transfer: [view.buffer] });
-    expect(() => sql.array([view])).toThrow(TypeError);
+    const detached = <T extends ArrayBufferView | ArrayBuffer>(bytes: T) => {
+      const buffer = bytes instanceof ArrayBuffer ? bytes : (bytes.buffer as ArrayBuffer);
+      structuredClone(buffer, { transfer: [buffer] });
+      return bytes;
+    };
+    const message = (bytes: unknown) => {
+      try {
+        return sql.array([bytes]).serializedValues;
+      } catch (error) {
+        return `${(error as Error).name}: ${(error as Error).message}`;
+      }
+    };
+    expect({
+      typedArray: message(detached(new Uint8Array(4))),
+      buffer: message(detached(Buffer.from(new ArrayBuffer(4)))),
+      // its byteOffset throws before Buffer.from() is called
+      dataView: message(detached(new DataView(new ArrayBuffer(4)))),
+      arrayBuffer: message(detached(new ArrayBuffer(4))),
+    }).toEqual({
+      typedArray: "TypeError: Buffer is detached",
+      buffer: "TypeError: Buffer is detached",
+      dataView: "TypeError: Underlying ArrayBuffer has been detached from the view or out-of-bounds",
+      arrayBuffer: "TypeError: Buffer is detached",
+    });
   });
 });

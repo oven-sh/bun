@@ -379,9 +379,12 @@ export function runSetupFunction(
     $putByValDirect(values, bindings.placePluginData(self, id, values.length), value);
   };
   this.pendingRequests ??= [new Map(), new Map(), new Map()];
+  this.requestsByFile ??= [undefined, undefined, undefined];
   $newCppFunction("NodeAsyncHooks.cpp", "jsSetAsyncHooksEnabled", 1)(true);
   this.runRequest ??= (id, graph, file, answer) => {
     const { pendingRequests } = self;
+    if (pendingRequests[graph].$size === 0) self.requestsByFile[graph] = undefined;
+    else if (self.requestsByFile[graph]) indexRequest(graph, id, file);
     pendingRequests[graph].$set(id, file);
 
     // As AsyncLocalStorage.run(), without the time that node:async_hooks takes to load and compile.
@@ -506,24 +509,35 @@ export function runSetupFunction(
     }
   };
 
+  function isPending(id: number) {
+    const { pendingRequests } = self;
+    return pendingRequests[0].$has(id) || pendingRequests[1].$has(id) || pendingRequests[2].$has(id);
+  }
+
+  function indexRequest(graph: number, id: number, file: string) {
+    const byFile = (self.requestsByFile[graph] ??= new Map());
+    const list = byFile.$get(file);
+    if (list) $arrayPush(list, id);
+    else byFile.$set(file, [id]);
+    if (file) indexRequest(graph, id, "");
+  }
+
   /** The build resolves for the target of a request, and lasts until that is answered. */
   function requestsToResolveFor(importer: string): number[] {
     const { pendingRequests } = self;
     let frame = $getInternalField($asyncContext, 0);
     while (frame && (frame.storage as object) !== pendingRequests) frame = frame.prev;
     const current = frame?.value as number;
-    for (let graph = 0; graph < pendingRequests.length; graph++) {
-      if (pendingRequests[graph].$has(current)) return [current];
-    }
+    if (isPending(current)) return [current];
 
     // Called from a queue or an event listener: one request of each graph that the call can be for.
     const ids: number[] = [];
     for (let graph = 0; graph < pendingRequests.length; graph++) {
-      for (const { 0: id, 1: file } of pendingRequests[graph]) {
-        if (importer && file !== importer) continue;
-        $arrayPush(ids, id);
-        break;
-      }
+      const requests = pendingRequests[graph];
+      if (!self.requestsByFile[graph]) requests.$forEach((file, id) => indexRequest(graph, id, file));
+      const list = self.requestsByFile[graph]?.$get(importer) ?? [];
+      while (list.length > 0 && !requests.$has(list[list.length - 1])) list.length--;
+      if (list.length > 0) $arrayPush(ids, list[list.length - 1]);
     }
     if (ids.length > 0) return ids;
     if (importer) return requestsToResolveFor("");
@@ -542,8 +556,7 @@ export function runSetupFunction(
     const kindId = $ImportKindIdToLabel.indexOf((kind === "entry-point" ? "entry-point-build" : kind) as never);
     if (kindId < 0)
       throw $ERR_INVALID_ARG_VALUE("options.kind", kind, 'must be a kind of import, such as "import-statement"');
-    // Throws if no callback is running.
-    requestsToResolveFor("");
+    let ids = requestsToResolveFor(importer);
 
     const messages: Required<$Node.BundlerPlugin.Messages> = { errors: [], warnings: [] };
     let resolved: $Node.BundlerPlugin.Resolved | undefined;
@@ -567,7 +580,9 @@ export function runSetupFunction(
 
     if (!resolved && messages.errors.length === 0) {
       const resolveFor = $bindgen("bundler_plugin.bind.ts", "resolve");
-      const ids = requestsToResolveFor(importer);
+      for (let i = 0; i < ids.length; i++) {
+        if (!isPending(ids[i])) ids = requestsToResolveFor(importer);
+      }
       let result = resolveFor(self, ids[0], path, resolveDir, kindId);
       for (let i = 1; i < ids.length; i++) {
         const first = result.resolved;

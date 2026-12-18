@@ -782,6 +782,8 @@ declare namespace $Node {
     >;
     /** By graph: the importer or the loaded file of each request without an answer. */
     pendingRequests: Map<number, string>[];
+    /** Made for the first queued `resolve()`, and can list answered requests. `""` lists those of every file. */
+    requestsByFile: (Map<string, number[]> | undefined)[];
     /** Calls `answer` with `id` in the async context. The server and the browser can both have a request for `file`. */
     runRequest(id: number, graph: BundlerPlugin.Graph, file: string, answer: () => Promise<unknown> | void): void;
     /** What the callbacks returned, by build. The bundler carries the index to the request that gets the value. */

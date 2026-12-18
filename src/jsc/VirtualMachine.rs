@@ -403,6 +403,8 @@ pub struct VirtualMachine {
     pub commonjs_custom_extensions:
         JsCell<bun_collections::StringArrayHashMap<crate::node_module_module::CustomLoader>>,
     pub has_mutated_built_in_extensions: Cell<u32>,
+    /// `Resolver::commonjs_global_folders`
+    pub(crate) commonjs_global_folders: JsCell<Box<[Box<[u8]>]>>,
 
     pub initial_script_execution_context_identifier: i32,
 
@@ -2914,6 +2916,7 @@ impl VirtualMachine {
             deferred_task_called_js: Cell::new(false),
             commonjs_custom_extensions: JsCell::default(),
             has_mutated_built_in_extensions: Cell::new(0),
+            commonjs_global_folders: JsCell::default(),
             initial_script_execution_context_identifier: context_id,
             root_context: crate::ScriptExecutionContext::root(),
             dead_context: crate::ScriptExecutionContext::dead(),
@@ -4521,6 +4524,7 @@ impl VirtualMachine {
             && !self.finds_entry_points_by_path
             && self.has_mutated_built_in_extensions.get() == 0
             && self.commonjs_custom_extensions.get().len() == 0
+            && self.commonjs_global_folders.get().is_empty()
             && bun_paths::is_absolute(source_to_use);
         let shared =
             is_shared.then(|| SharedResolution::new(source_to_use, normalized_specifier, system));
@@ -5387,6 +5391,7 @@ impl VirtualMachine {
         self.set_main(None);
         self.main_resolved_path.set(bun_core::String::EMPTY);
         self.unhandled_error_counter.set(0);
+        drop(self.commonjs_global_folders.take());
 
         if shares_global {
             self.undo_process_env_side_effects();

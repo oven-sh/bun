@@ -464,6 +464,9 @@ pub struct Resolver<'a> {
     /// When this is null, it is as if it is set to `&.{ path.dirname(referrer) }`.
     pub custom_dir_paths: Option<&'a [bun_core::String]>,
 
+    /// What the last call of `Module._initPaths()` took from `NODE_PATH`. The virtual machine of this resolver owns it.
+    pub commonjs_global_folders: Option<bun_ptr::BackRef<bun_ptr::JsCell<Box<[Box<[u8]>]>>>>,
+
     /// The importer is a file that the executable loaded from disk, so files on disk take precedence over compiled ones.
     pub resolves_for_code_from_disk: bool,
 
@@ -587,6 +590,7 @@ impl<'a> Resolver<'a> {
             // Transient per-resolve scratch (only set for `require(..., {paths})`);
             // never carried across worker init.
             custom_dir_paths: None,
+            commonjs_global_folders: None,
             resolves_for_code_from_disk: false,
             packages_of_code_from_disk: Vec::new(),
             packages_not_in_executable: bun_collections::StringHashMap::new(),
@@ -786,6 +790,7 @@ impl<'a> Resolver<'a> {
             outfile_of_build: None,
             prefer_module_field: true,
             custom_dir_paths: None,
+            commonjs_global_folders: None,
             resolves_for_code_from_disk: false,
             packages_of_code_from_disk: Vec::new(),
             packages_not_in_executable: bun_collections::StringHashMap::new(),
@@ -2937,9 +2942,14 @@ impl<'a> Resolver<'a> {
             .env_loader()
             .and_then(|env| env.get(b"NODE_PATH"))
             .unwrap_or(b"");
-        if !node_path.is_empty() {
+        let given = (this.commonjs_global_folders).filter(|_| kind.is_common_js());
+        let given: &[Box<[u8]>] = given.as_ref().map_or(&[], |it| &it.get().get()[..]);
+        if !node_path.is_empty() || !given.is_empty() {
             let delim = if cfg!(windows) { b';' } else { b':' };
-            for path in node_path.split(|&b| b == delim).filter(|s| !s.is_empty()) {
+            // A module that came from a folder of the start is still found when it is required again.
+            let of_start = (node_path.split(|&b| b == delim))
+                .filter(|s| !s.is_empty() && !given.iter().any(|it| **it == **s));
+            for path in given.iter().map(|it| &**it).chain(of_start) {
                 let cwd = bun_core::top_level_dir();
                 let path = bun_sys::typed_spelling(cwd, path, from_portable_rooted);
                 // The cache would go on missing a scope that the running program installs.

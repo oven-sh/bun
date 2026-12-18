@@ -110,6 +110,21 @@ pub(crate) fn stat(path: &[u8]) -> i32 {
     }
 }
 
+/// `Module._initPaths()`: from now on `require()` searches `folders` before those of the `NODE_PATH` that the process started with.
+pub(crate) fn set_global_folders(folders: Vec<bun_core::Utf8Bytes<'static>>) {
+    // Such a program looks for no package on disk.
+    if crate::compiled_program::program_of_executable()
+        .is_some_and(|program| !program.allows_code_from_disk)
+    {
+        return;
+    }
+    let vm = VirtualMachine::get();
+    let folders = folders.into_iter().map(|it| it.into_vec().into()).collect();
+    vm.commonjs_global_folders.set(folders);
+    let folders = bun_ptr::BackRef::new(&vm.commonjs_global_folders);
+    (vm.transpiler).configure(move |t| t.resolver.commonjs_global_folders = Some(folders));
+}
+
 pub enum CustomLoader {
     Loader(Loader),
     Custom(Strong),

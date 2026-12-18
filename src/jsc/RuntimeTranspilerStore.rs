@@ -803,6 +803,8 @@ impl TranspilerJob {
         transpiler.set_arena(&arena);
         transpiler.resolver.log = &log;
         transpiler.resolver.package_manager_log = None;
+        // The JS thread replaces the list that this refers to. A job resolves no `require()`.
+        transpiler.resolver.commonjs_global_folders = None;
         // SAFETY: `resolver.opts` is a value field of this copy, which is never dropped, so an alias of the job's list, which outlives the copy, can overwrite its list.
         unsafe {
             ptr::write(

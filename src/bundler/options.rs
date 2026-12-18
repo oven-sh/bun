@@ -852,6 +852,7 @@ pub(crate) fn defines_from_transform_options(
             ..defines::string_constant(value, bump)
         };
         define.insert(&env_key(name), data);
+        define.inlined_variables.push(name.into());
     }
     for key in drop.iter().filter(|key| !key.is_empty()) {
         let flags = DefineFlags::METHOD_CALLS_MUST_BE_REPLACED_WITH_UNDEFINED;

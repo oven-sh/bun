@@ -48,12 +48,8 @@ impl UUID {
     pub fn parse(buf: &[u8]) -> Result<UUID, UuidError> {
         let mut uuid = UUID { bytes: [0u8; 16] };
 
-        if buf.len() != 36
-            || buf[8] != b'-'
-            || buf[13] != b'-'
-            || buf[18] != b'-'
-            || buf[23] != b'-'
-        {
+        let buf = buf.as_array::<36>().ok_or(UuidError::InvalidUUID)?;
+        if buf[8] != b'-' || buf[13] != b'-' || buf[18] != b'-' || buf[23] != b'-' {
             return Err(UuidError::InvalidUUID);
         }
 

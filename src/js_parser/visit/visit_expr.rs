@@ -867,7 +867,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         // "a['b' + '']" => "a.b"
                         // "enum A { B = 'b' }; a[A.B]" => "a.b"
                         if prefers_dot && s.is_identifier(p.arena) {
+                            // Unlike esbuild, the linker binds such a use to the export, and a call would lose its "this"
                             let is_import_property_use = e_.optional_chain.is_none()
+                                && !used_as.is_callee()
                                 && p.record_import_property_use(
                                     &e_.target,
                                     s.data.slice(),
@@ -1041,29 +1043,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
                     .join_with_comma(e_.value);
                 }
-
-                if matches!(e_.value.data, Data::ERequireCallTarget) {
-                    p.ignore_usage_of_runtime_require();
-                    *e = p.new_expr(
-                        E::String {
-                            data: b"function".into(),
-                            ..Default::default()
-                        },
-                        expr.loc,
-                    );
-                    return;
-                }
-
-                if let Some(typeof_) = SideEffects::typeof_(&e_.value.data) {
-                    *e = p.new_expr(
-                        E::String {
-                            data: typeof_.into(),
-                            ..Default::default()
-                        },
-                        expr.loc,
-                    );
-                    return;
-                }
             }
             Op::UnDelete => {
                 let was_identifier = matches!(e_.value.data, Data::EIdentifier(_));
@@ -1096,110 +1075,94 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             _ => {
                 let value_used_as = Op::unary_assign_target(e_.op).into();
                 p.visit_expr_as(&mut e_.value, value_used_as);
-
-                // Post-process the unary expression
-                match e_.op {
-                    Op::UnNot => {
-                        p.ignore_namespace_local_test_use(&e_.value);
-                        if p.options.features.minify_syntax {
-                            e_.value = SideEffects::simplify_boolean(p, e_.value);
-                        }
-
-                        if let Some(side_effects) = SideEffects::to_boolean(p, &e_.value.data) {
-                            if !side_effects.could_have_side_effects
-                                || p.can_skip_evaluating(&e_.value)
-                            {
-                                *e = p.new_expr(
-                                    E::Boolean {
-                                        value: !side_effects.value,
-                                    },
-                                    expr.loc,
-                                );
-                                return;
-                            }
-                        }
-
-                        if p.options.features.minify_syntax {
-                            if let Some(exp) = e_.value.maybe_simplify_not() {
-                                *e = exp;
-                                return;
-                            }
-                            if let Data::EImportMetaMain(m) = &mut e_.value.data {
-                                m.inverted = !m.inverted;
-                                *e = e_.value;
-                                return;
-                            }
-                        }
-                    }
-                    Op::UnCpl => {
-                        if p.should_fold_typescript_constant_expressions {
-                            if let Some(value) = SideEffects::to_number(&e_.value.data) {
-                                *e = p.new_expr(
-                                    E::Number::new(f64::from(!js_ast::known_value::to_int32(
-                                        value,
-                                    ))),
-                                    expr.loc,
-                                );
-                                return;
-                            }
-                        }
-                    }
-                    Op::UnVoid => {
-                        if p.can_skip_evaluating(&e_.value) {
-                            *e = p.new_expr(E::Undefined {}, e_.value.loc);
-                            return;
-                        }
-                    }
-                    Op::UnPos => {
-                        if let Some(num) = SideEffects::to_number(&e_.value.data) {
-                            *e = p.new_expr(E::Number::new(num), expr.loc);
-                            return;
-                        }
-                    }
-                    Op::UnNeg => {
-                        if let Some(num) = SideEffects::to_number(&e_.value.data) {
-                            *e = p.new_expr(E::Number::new(-num), expr.loc);
-                            return;
-                        }
-                    }
-
-                    ////////////////////////////////////////////////////////////////////////////////
-                    Op::UnPreDec => {
-                        // TODO: private fields
-                    }
-                    Op::UnPreInc => {
-                        // TODO: private fields
-                    }
-                    Op::UnPostDec => {
-                        // TODO: private fields
-                    }
-                    Op::UnPostInc => {
-                        // TODO: private fields
-                    }
-                    _ => {}
-                }
-
-                if p.options.features.minify_syntax {
-                    // "-(a, b)" => "a, -b"
-                    if !matches!(e_.op, Op::UnDelete | Op::UnTypeof) {
-                        if let Data::EBinary(comma) = &e_.value.data {
-                            if comma.op == Op::BinComma {
-                                *e = comma.left.join_with_comma(p.new_expr(
-                                    E::Unary {
-                                        op: e_.op,
-                                        value: comma.right,
-                                        flags: e_.flags,
-                                    },
-                                    comma.right.loc,
-                                ));
-                                return;
-                            }
-                        }
-                    }
+                if e_.op == Op::UnNot {
+                    p.ignore_namespace_local_test_use(&e_.value);
                 }
             }
         }
+
+        if let Some(folded) = p.fold_visited_unary(expr.loc, &mut e_) {
+            *e = folded;
+        }
     }
+
+    pub(super) fn fold_visited_unary(
+        &mut self,
+        loc: bun_ast::Loc,
+        e: &mut E::Unary,
+    ) -> Option<Expr> {
+        let minify_syntax = self.options.features.minify_syntax;
+        match e.op {
+            Op::UnTypeof => {
+                let name = match e.value.data {
+                    Data::ERequireCallTarget => {
+                        self.ignore_usage_of_runtime_require();
+                        b"function"
+                    }
+                    _ => SideEffects::typeof_(&e.value.data)?,
+                };
+                return Some(self.new_expr(E::String::init(name), loc));
+            }
+            Op::UnNot => {
+                if minify_syntax {
+                    e.value = SideEffects::simplify_boolean(self, e.value);
+                }
+
+                if let Some(known) = SideEffects::to_boolean(self, &e.value.data)
+                    && (!known.could_have_side_effects || self.can_skip_evaluating(&e.value))
+                {
+                    let value = !known.value;
+                    return Some(self.new_expr(E::Boolean { value }, loc));
+                }
+
+                if minify_syntax {
+                    if let Data::EImportMetaMain(main) = &mut e.value.data {
+                        main.inverted = !main.inverted;
+                        return Some(e.value);
+                    }
+
+                    // "!(a, b)" => "a, !b". In place, unlike in esbuild: a copy for each "!" of "!(a, !(b, c))" is quadratic.
+                    let comma_of = |it: Expr| it.data.e_binary().filter(|it| it.op == Op::BinComma);
+                    let commas = core::iter::successors(comma_of(e.value), |it| comma_of(it.right));
+                    if let Some(mut last) = commas.last() {
+                        last.right = last.right.not();
+                        return Some(e.value);
+                    }
+                    return e.value.maybe_simplify_not();
+                }
+            }
+            Op::UnCpl => {
+                if self.should_fold_typescript_constant_expressions
+                    && let Some(value) = SideEffects::to_number(&e.value.data)
+                {
+                    let value = f64::from(!js_ast::known_value::to_int32(value));
+                    return Some(self.new_expr(E::Number::new(value), loc));
+                }
+            }
+            Op::UnVoid => {
+                if self.can_skip_evaluating(&e.value) {
+                    return Some(Expr::init(E::Undefined {}, e.value.loc));
+                }
+            }
+            Op::UnPos => {
+                if let Some(num) = SideEffects::to_number(&e.value.data) {
+                    return Some(self.new_expr(E::Number::new(num), loc));
+                }
+            }
+            Op::UnNeg => {
+                if let Some(num) = SideEffects::to_number(&e.value.data) {
+                    return Some(self.new_expr(E::Number::new(-num), loc));
+                }
+            }
+            _ => return None,
+        }
+
+        // "-(a, b)" => "a, -b"
+        let (left, value) =
+            simplify::operands_of(e.value, Op::BinComma).filter(|_| minify_syntax)?;
+        Some(left.join_with_comma(self.new_expr(E::Unary { value, ..*e }, value.loc)))
+    }
+
     fn e_dot(p: &mut Self, e: &mut Expr, used_as: UsedAs) -> ExprOut {
         let expr = *e;
         let mut e_ = expr.data.e_dot().expect("infallible: variant checked");
@@ -1693,11 +1656,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let Some(items) = p.promise_all_import_items(&inner) else {
                 break 'promise_all_then;
             };
-            let args = e_.args.slice();
-            if args.is_empty() || args.len() > 2 {
+            let ([callback] | [callback, _]) = e_.args.slice() else {
                 break 'promise_all_then;
-            }
-            let Data::EArrow(arrow) = args[0].data else {
+            };
+            let Data::EArrow(arrow) = callback.data else {
                 break 'promise_all_then;
             };
             if arrow.has_rest_arg {
@@ -1744,13 +1706,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if !im.namespace_ref.is_valid() {
                 break 'dyn_import_then;
             }
-            let args = e_.args.slice();
-            if args.is_empty() || args.len() > 2 {
+            let ([callback] | [callback, _]) = e_.args.slice() else {
                 break 'dyn_import_then;
-            }
+            };
             // Only arrows are safe: a `function(m){…}` body can reach the
             // namespace via `arguments[0]` without ever referencing `m`.
-            let Data::EArrow(arrow) = args[0].data else {
+            let Data::EArrow(arrow) = callback.data else {
                 break 'dyn_import_then;
             };
             // `(...ns) => …` binds `ns` to `[namespace]`, not the namespace.
@@ -2122,7 +2083,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if e_.args.len_u32() == 1 {
             if let Some(dot) = e_.target.data.e_dot() {
                 if let Some(target_str) = dot.target.data.e_string() {
-                    if !target_str.is_utf16() && dot.name == b"charCodeAt" {
+                    if !target_str.is_utf16() && dot.name == b"charCodeAt"
+            // esbuild also folds "(0, 'a'.charCodeAt)(0)", which throws
+            && !e_.kind.drops_this_of(&e_.target)
+                    {
                         let arg1 = e_.args.at(0).unwrap_inlined();
                         if let Data::ENumber(n) = &arg1.data {
                             let float = n.value();
@@ -2152,7 +2116,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         // "new foo(1, ...[2, 3], 4)" => "new foo(1, 2, 3, 4)"
         if p.should_mangle()
-            && let Some(args) = simplify::inline_spreads_of_array_literals(&e_.args)
+            && let Some(args) = simplify::inline_spreads_in_arguments(&e_.args)
         {
             e_.args = args;
         }

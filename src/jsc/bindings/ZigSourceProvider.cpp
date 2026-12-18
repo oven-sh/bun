@@ -68,6 +68,16 @@ SourceOrigin toSourceOrigin(const String& sourceURL, bool isBuiltin)
 extern "C" void Bun__addSourceProviderSourceMap(void* bun_vm, SourceProvider* opaque_source_provider, const BunString* specifier);
 extern "C" void Bun__removeSourceProviderSourceMap(void* bun_vm, SourceProvider* opaque_source_provider, const BunString* specifier);
 
+extern "C" void Bun__storeWaitingSourceMap(void* bun_vm, const BunString* path);
+
+void willRunModuleText(GlobalObject* globalObject, SourceProvider& provider)
+{
+    if (!std::exchange(provider.m_mayNeverRun, false)) [[likely]]
+        return;
+    BunString sourceURL = Bun::toString(provider.sourceURL());
+    Bun__storeWaitingSourceMap(globalObject->bunVM(), &sourceURL);
+}
+
 Ref<SourceProvider> SourceProvider::create(
     Zig::GlobalObject* globalObject,
     ResolvedSource& resolvedSource,
@@ -86,7 +96,8 @@ Ref<SourceProvider> SourceProvider::create(
     auto sourceURLString = resolvedSource.source_url.transferToWTFString();
 
     // The record of such a file is made in Bun__analyzeTranspiledModule(), see Bun::hasRunAsCommonJS().
-    if (sourceType == JSC::SourceProviderSourceType::Module && !isBuiltin && !resolvedSource.already_bundled && Bun::hasCommonJSExtension(sourceURLString))
+    bool mayNeverRun = sourceType != JSC::SourceProviderSourceType::Program && !isBuiltin && !resolvedSource.already_bundled && Bun::hasCommonJSExtension(sourceURLString);
+    if (mayNeverRun)
         sourceType = JSC::SourceProviderSourceType::BunTranspiledModule;
 
     const auto getSourceOrigin = [&]() -> SourceOrigin {
@@ -123,6 +134,8 @@ Ref<SourceProvider> SourceProvider::create(
     };
 
     auto provider = getProvider();
+
+    provider->m_mayNeverRun = mayNeverRun;
 
     if (provider->m_alreadyBundled) {
         BunString str = Bun::toString(provider->sourceURL());

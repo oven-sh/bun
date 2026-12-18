@@ -49,7 +49,11 @@ inline void countStartOfModule(const JSC::SourceCode& code)
 namespace Zig {
 
 class GlobalObject;
+class SourceProvider;
 
+// To be called before the text of an ES module is used. That of a .cjs or .cts file never runs if the file has run as CommonJS, so it takes the
+// place of the other text in stack traces only here.
+void willRunModuleText(GlobalObject*, SourceProvider&);
 JSC::SourceOrigin toSourceOrigin(const String& sourceURL, bool isBuiltin);
 class SourceProvider final : public JSC::SourceProvider {
     WTF_DEPRECATED_MAKE_FAST_ALLOCATED(SourceProvider);
@@ -80,6 +84,8 @@ public:
     uint32_t m_tag { 0 };
     bool m_alreadyBundled { false };
     bool m_dependsOnMoreThanSource { false };
+    // See willRunModuleText().
+    bool m_mayNeverRun { false };
     // Set by IsolatedModuleCache::insert() and compared by lookup().
     uint64_t m_madeFromHash { 0 };
 

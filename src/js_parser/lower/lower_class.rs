@@ -1287,7 +1287,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     }
 
     /// A `#private` method cannot be replaced, so the name becomes an accessor for `fn_ref`.
-    /// Returns the function as written, which is defined as a public method to keep its `super`:
+    /// Returns the function as written. If it may use `super`, it is defined as a public method first:
     ///
     ///   static { _m = this.prototype["@#m"]; delete this.prototype["@#m"] }
     ///   "@#m"() {}
@@ -1300,6 +1300,40 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         analysis: PropertyAnalysis,
         hint: &[u8],
         fn_ref: Ref,
+    ) -> Expr {
+        // A decorator can rebuild `function() {}` with `new Function("return " + fn)`, as with esbuild, tsc and
+        // Bun 1.4.5. `"@#m"() {}` is a syntax error there, so it is only for a `super`, which needs a method.
+        // A direct eval can hide one: `eval("super.x")`.
+        let method = if let Some(value) = prop.value
+            && let ExprData::EFunction(function) = value.data
+            && !function.func.flags.contains(Flags::Function::ContainsSuper)
+            && !p.current_scope.contains_direct_eval
+        {
+            value
+        } else {
+            self.define_as_public_method(p, prop, analysis, hint)
+        };
+
+        // The accessor goes last: it has no source mapping, so its stack frame shows the line of what is before it.
+        let (prop, function) = (&unmapped(*prop), Self::use_ref(p, fn_ref, UNMAPPED));
+        match analysis.kind {
+            ElementKind::Getter => self.push_getter(p, prop, call_on_this(function, None)),
+            ElementKind::Setter => self.push_setter(p, prop, UNMAPPED, |_, value| {
+                call_on_this(function, Some(value))
+            }),
+            _ => self.push_getter(p, prop, function),
+        }
+        method
+    }
+
+    /// Adds `"@#m"() {}` to the class, and returns the `_m` that the static block moves it into.
+    #[optimize(size)]
+    fn define_as_public_method(
+        &mut self,
+        p: &mut P<'a, '_, TYPESCRIPT>,
+        prop: &Property,
+        analysis: PropertyAnalysis,
+        hint: &[u8],
     ) -> Expr {
         let (arena, loc) = (p.arena, self.class_loc);
         let prefix: &[u8] = match analysis.kind {
@@ -1323,15 +1357,6 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         let (method_ref, assign) = self.capture(p, concat(arena, &[b"_", hint]), method());
         self.out.static_prologue.push(assign);
         self.out.static_prologue.push(delete(method()));
-
-        let (prop, function) = (&unmapped(*prop), Self::use_ref(p, fn_ref, UNMAPPED));
-        match analysis.kind {
-            ElementKind::Getter => self.push_getter(p, prop, call_on_this(function, None)),
-            ElementKind::Setter => self.push_setter(p, prop, UNMAPPED, |_, value| {
-                call_on_this(function, Some(value))
-            }),
-            _ => self.push_getter(p, prop, function),
-        }
         Self::use_ref(p, method_ref, loc)
     }
 

@@ -70,7 +70,9 @@ test/bundler/transpiler/es-decorators.test.ts: ES Decorators > decorator express
 test/bundler/transpiler/es-decorators.test.ts: ES Decorators > decorator expressions > property access after call in decorator is rejected
 test/bundler/transpiler/es-decorators.test.ts: ES Decorators > decorator expressions > repeated export around a decorator is rejected
 test/bundler/transpiler/es-decorators.test.ts: ES Decorators > decorator expressions > type arguments in decorator member expression are stripped
+test/bundler/transpiler/es-decorators.test.ts: ES Decorators > members stay where they are written > a later super in an arrow that is parsed twice does not count for a private method
 test/bundler/transpiler/es-decorators.test.ts: ES Decorators > members stay where they are written > a read of the class name before its class decorators run is undefined
+test/bundler/transpiler/es-decorators.test.ts: ES Decorators > members stay where they are written > the text of a decorated private method is an expression
 test/bundler/transpiler/es-decorators.test.ts: ES decorators lowering matrix > .ts > accessor/instance/private
 test/bundler/transpiler/es-decorators.test.ts: ES decorators lowering matrix > .ts > accessor/instance/private (class decorator)
 test/bundler/transpiler/es-decorators.test.ts: ES decorators lowering matrix > .ts > accessor/instance/private (class decorator, derived)

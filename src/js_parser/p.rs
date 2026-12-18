@@ -136,6 +136,7 @@ pub(crate) struct ParserSnapshot<'a> {
     latest_arrow_arg_loc: bun_ast::Loc,
     forbid_suffix_after_as_loc: bun_ast::Loc,
     after_arrow_body_loc: bun_ast::Loc,
+    last_super_loc: bun_ast::Loc,
     esm_import_keyword: bun_ast::Range,
     esm_export_keyword: bun_ast::Range,
     enclosing_class_keyword: bun_ast::Range,
@@ -636,6 +637,9 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     /// the class's own binding, which throws as the immutable binding does.
     pub(crate) decorated_class_names: List<'a, (Ref, Ref)>,
     pub(crate) super_ctor: Option<crate::lower::lower_class::SuperCtor>,
+    /// The last `super` parsed so far. At the end of `#m() { super.x }` it is past the start of that method,
+    /// which is how the method gets `ContainsSuper`. Backtracking restores it, or a later method's would count.
+    pub(crate) last_super_loc: bun_ast::Loc,
 
     // When bundling, hoisted top-level local variables declared with "var" in
     // nested scopes are moved up to be declared in the top-level scope instead.
@@ -7149,6 +7153,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             latest_arrow_arg_loc: self.latest_arrow_arg_loc,
             forbid_suffix_after_as_loc: self.forbid_suffix_after_as_loc,
             after_arrow_body_loc: self.after_arrow_body_loc,
+            last_super_loc: self.last_super_loc,
             esm_import_keyword: self.esm_import_keyword,
             esm_export_keyword: self.esm_export_keyword,
             enclosing_class_keyword: self.enclosing_class_keyword,
@@ -7194,6 +7199,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.latest_arrow_arg_loc = snapshot.latest_arrow_arg_loc;
         self.forbid_suffix_after_as_loc = snapshot.forbid_suffix_after_as_loc;
         self.after_arrow_body_loc = snapshot.after_arrow_body_loc;
+        self.last_super_loc = snapshot.last_super_loc;
         self.esm_import_keyword = snapshot.esm_import_keyword;
         self.esm_export_keyword = snapshot.esm_export_keyword;
         self.enclosing_class_keyword = snapshot.enclosing_class_keyword;
@@ -8697,6 +8703,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             temp_ref_count: 0,
             decorated_class_names: BumpVec::new_in(arena),
             super_ctor: None,
+            last_super_loc: bun_ast::Loc::EMPTY,
             relocated_top_level_vars: BumpVec::new_in(arena),
             after_arrow_body_loc: bun_ast::Loc::EMPTY,
             const_values: Default::default(),

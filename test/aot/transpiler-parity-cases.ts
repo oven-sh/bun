@@ -48,6 +48,7 @@ const classFields = "tsconfig compilerOptions.useDefineForClassFields";
 const fieldOverridesAccessor = "TS2610: a field overrides an accessor of the base class";
 const decorators = "ES Decorators";
 const decoratorExpressions = "ES Decorators > decorator expressions";
+const members = "ES Decorators > members stay where they are written";
 const checkerSpeaksFirst = "the program is refused, in the words of the type checker and not of the parser";
 const untypedParameters = "TS7006: the parameters of the decorator have no types";
 const dynamicImport = "bundler > dynamic_import_dce/";
@@ -86,6 +87,9 @@ const expectedFailures: Record<string, Record<string, string>> = {
     [`${classFields} > unset: keeps native class-field ([[Define]]) semantics`]: fieldOverridesAccessor,
   },
   "test/bundler/transpiler/es-decorators.test.ts": {
+    [`${members} > a later super in an arrow that is parsed twice does not count for a private method`]:
+      "the text of a method is its source",
+    [`${members} > the text of a decorated private method is an expression`]: "the text of a method is its source",
     [`${decorators} > accessor with TypeScript annotations > accessor with optional marker (?)`]:
       "TS2564: the accessor has no initializer",
     [`${decoratorExpressions} > decorators on both sides of export are rejected`]: checkerSpeaksFirst,

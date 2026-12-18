@@ -291,6 +291,26 @@ describe("bundler", () => {
     },
     run: { stdout: "top fn" },
   });
+  const shortPrivateNames = [..."abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_$"].map(name => `#${name}`);
+  itBundled("minify/AccessorStorageAvoidsPrivateNamesKeptByDirectEval", {
+    files: {
+      "/entry.js": /* js */ `
+        class Outer {
+          ${shortPrivateNames.map(name => `${name} = 1;`).join(" ")}
+          run() {
+            eval("");
+            return new (class {
+              accessor value = 100;
+              sum(outer) { return this.value + ${shortPrivateNames.map(name => `outer.${name}`).join(" + ")}; }
+            })().sum(this);
+          }
+        }
+        console.log(new Outer().run());
+      `,
+    },
+    minifyIdentifiers: true,
+    run: { stdout: "154" },
+  });
 
   // A symbol read through a `with` body keeps its original name. The renamer
   // must not give that name to another symbol the body can see, such as the

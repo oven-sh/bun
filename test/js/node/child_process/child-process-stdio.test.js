@@ -3,6 +3,7 @@ import { bunEnv, bunExe, isPosix, isWindows } from "harness";
 import { execSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { join } from "node:path";
+import { Readable } from "node:stream";
 
 const CHILD_PROCESS_FILE = import.meta.dir + "/spawned-child.js";
 const OUT_FILE = import.meta.dir + "/stdio-test-out.txt";
@@ -35,6 +36,26 @@ describe("child.stdout", () => {
     const end = once(stdout, "end").then(() => []);
     let received = 0;
     for (let chunk; ([chunk] = await Promise.race([once(stdout, "data"), end])) && chunk;) received += chunk.length;
+    expect(received).toBe(length);
+  });
+
+  it.each([
+    ["the stdout of a child", () => writer(["ignore", "pipe", "inherit"]).stdout],
+    [
+      "the stdout of a child that has written before",
+      async () => {
+        const child = writer(["ignore", "pipe", "inherit"]);
+        await once(child.stdout, "readable");
+        return child.stdout;
+      },
+    ],
+    ["a Blob", () => Readable.fromWeb(new Blob([Buffer.alloc(length)]).stream())],
+    ["a Response", () => Readable.fromWeb(new Response(Buffer.alloc(length)).body)],
+  ])("a loop of once('data') gets the last chunk of %s before 'end'", async (_, open) => {
+    const stream = await open();
+    const end = new Promise(resolve => stream.on("end", () => resolve([])));
+    let received = 0;
+    for (let chunk; ([chunk] = await Promise.race([once(stream, "data"), end])) && chunk;) received += chunk.length;
     expect(received).toBe(length);
   });
 

@@ -25,6 +25,8 @@ describe.each(["source.txt", "a source.txt"])("$ with a slice of Bun.file: %s", 
     ["cat, without a blank", (slice: Blob) => $`cat <${slice}`, "234"],
     ["a program", (slice: Blob) => $`${program} < ${slice}`.env(env), "234"],
     ["a pipeline", (slice: Blob) => $`echo ${"é"} && cat < ${slice} | cat`, "é\n234"],
+    ["$(...)", (slice: Blob) => $`echo $(cat < ${slice})`, "234\n"],
+    ["(...) and with operators close by", (slice: Blob) => $`(cat<${slice});cat<${slice}&&echo`, "234234\n"],
   ])("behind `<` of %s it is the slice", async (_, command, expected) => {
     using file = source();
     expect(await command(file.slice).text()).toBe(expected);
@@ -34,6 +36,7 @@ describe.each(["source.txt", "a source.txt"])("$ with a slice of Bun.file: %s", 
     using file = source();
     const { path, slice } = file;
     expect(await $`cat ${slice}`.text()).toBe("0123456789");
+    expect(await $`cat < ${Bun.file(path.slice(0, -4)).slice(1)}.txt`.text()).toBe("0123456789");
     expect(await $`echo ${slice} "<${slice}" '<'${slice}`.text()).toBe(`${path} <${path} <${path}\n`);
     await $`echo written > ${slice}`;
     expect(readFileSync(path, "utf8")).toBe("written\n");
@@ -54,6 +57,7 @@ test("$ with a slice of Bun.file behind `<` of the builtin cat", async () => {
         await $\`cat < \${file.slice(3, 3)}\`.text(),
         await $\`cat < \${file.slice(0, 2)} && cat < \${file.slice(2, 4)}\`.text(),
         await $\`cat < \${file.slice(2, 5)} | cat\`.text(),
+        await $\`echo $(cat < \${file.slice(2, 5)}) $(cat < \${new Response("567")})\`.text(),
         (await $\`cat < \${Bun.file("large.txt").slice(5, -5)}\`.text()).length,
       ];
       console.log(JSON.stringify(results));
@@ -68,7 +72,7 @@ test("$ with a slice of Bun.file behind `<` of the builtin cat", async () => {
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout, stderr, exitCode }).toEqual({
-    stdout: JSON.stringify(["234", "34567", "89", "", "0123", "234", 1024 * 1024 - 10]) + "\n",
+    stdout: JSON.stringify(["234", "34567", "89", "", "0123", "234", "234 567\n", 1024 * 1024 - 10]) + "\n",
     stderr: "",
     exitCode: 0,
   });
@@ -90,4 +94,8 @@ test.each([
   const ofPath = await run(path);
   expect(ofPath).toMatchObject({ stdout: "", stderr: expect.stringContaining(path), exitCode: 1 });
   expect(await run(Bun.file(path).slice(1))).toEqual(ofPath);
+});
+
+test("$ with a Response behind `<` at the end of $(...)", async () => {
+  expect(await $`echo $(cat < ${new Response("567")})`.text()).toBe("567\n");
 });

@@ -5,8 +5,9 @@ use bun_ast::ImportKind;
 use bun_ast::base::RefTag;
 use bun_ast::server_component_boundary;
 use bun_ast::symbol;
-use bun_ast::{DeclaredSymbol, DeclaredSymbolList, Dependency, Symbol};
+use bun_ast::{DeclaredSymbol, DeclaredSymbolList, Dependency, DependencyTarget, Symbol};
 use bun_collections::{ArrayHashMap, AutoBitSet, DynamicBitSet as BitSet, MultiArrayList, VecExt};
+use bun_hash::FxHashSet;
 use core::sync::atomic::AtomicU32;
 
 use crate::{ImportTracker, Index, JSAst, Part, Ref, UseDirective, import_record, index, part};
@@ -148,6 +149,8 @@ pub mod js_meta {
         pub(crate) needs_export_symbol_from_runtime: bool,
         pub(crate) did_wrap_dependencies: bool,
         pub(crate) needs_synthetic_default_export: bool,
+        /// The chunk of this `import()`ed file exports its namespace object as `default`: only that has all the exports.
+        pub(crate) default_export_is_namespace: bool,
         /// Of a lazy export: an importer wrote `* as ns`, or a key that is not an identifier.
         pub(crate) needs_string_exports: bool,
         /// Entry points are linked together, so one of them may also be a part of another.
@@ -285,9 +288,11 @@ impl Drop for LinkerGraph<'_> {
 //   a file in two `internal_bake_dev` chunks has its import records written by both.
 //   Nothing writes the `module_scope` or `symbols` column of `ast` while workers run.
 // - `Symbol.link`, a `Cell` that `follow()` writes only to shorten a chain.
-//   `LinkerContext::link()` shortens them all with `follow_all()` before workers
-//   follow any. The dev server skips `link()`: its links come from the parser and
-//   stay within one file, and tasks that run at the same time work on different files.
+//   `LinkerContext::link()` shortens them all with `follow_all()`. In step 5, which is
+//   ahead of that, and in the dev server, which skips `link()`, chains come from the parser
+//   and stay within one file, and tasks that run at the same time work on different files.
+//   The link from `process_html_import_files` leaves its file. It ends at an export of the
+//   runtime, whose own `link` is empty, so there is nothing to shorten and no task writes it.
 // Only the bundle thread allocates from the arena; workers use `worker.arena()`.
 unsafe impl Sync for LinkerGraph<'_> {}
 
@@ -529,10 +534,11 @@ impl SymbolUseColumns<'_, '_> {
         );
         let dependencies =
             &mut self.parts[source_index as usize].as_mut_slice()[part_index as usize].dependencies;
-        dependencies.extend(part_ids.iter().map(move |&part_id| Dependency {
-            source_index: source_index_to_import_from,
-            part_index: part_id,
-        }));
+        dependencies.extend(Dependency::on_symbol(
+            source_index_to_import_from.get(),
+            ref_,
+            part_ids,
+        ));
     }
 }
 
@@ -651,6 +657,25 @@ impl<'a> LinkerGraph<'a> {
             id,
             ref_,
         )
+    }
+
+    /// The parts that `dependency` adds to a walk, which has those of the symbols in `seen`.
+    pub(crate) fn unseen_parts_of<'s>(
+        &'s self,
+        dependency: &'s Dependency,
+        seen: &mut FxHashSet<Ref>,
+    ) -> &'s [u32] {
+        match &dependency.target {
+            DependencyTarget::Part(part_index) => core::slice::from_ref(part_index),
+            &DependencyTarget::Symbol(inner_index) => {
+                let id = dependency.source_index.get();
+                let symbol = Ref::new(inner_index, id, RefTag::Symbol);
+                match seen.insert(symbol) {
+                    true => self.top_level_symbol_to_parts(id, symbol),
+                    false => &[],
+                }
+            }
+        }
     }
 }
 
@@ -895,88 +920,33 @@ impl<'a> LinkerGraph<'a> {
         }
     }
 
-    pub(crate) fn propagate_async_dependencies(&mut self) -> Result<(), crate::Error> {
-        // Explicit-stack postorder DFS (was per-edge recursive). A parent's
-        // flag is read from each child after that child's subtree is fully
-        // processed; `AfterChild` is the resumption point for that read.
-        #[derive(Copy, Clone)]
-        enum Frame {
-            Enter(usize),
-            AfterChild { parent: usize, child: usize },
-        }
-
+    /// Marks each file that imports an async one, directly or through others, as async.
+    pub(crate) fn propagate_async_dependencies(&mut self) {
         let import_records = self.ast.items_import_records();
         let flags = self.meta.items_flags_mut();
-        let len = import_records.len();
-        let mut visited = AutoBitSet::init_empty(self.ast.len())?;
-        let mut stack: Vec<Frame> = Vec::new();
-
-        for root in 0..len {
-            if visited.is_set(root) {
-                continue;
-            }
-            stack.push(Frame::Enter(root));
-
-            while let Some(frame) = stack.pop() {
-                match frame {
-                    Frame::AfterChild { parent, child } => {
-                        if flags[child].is_async_or_has_async_dependency {
-                            flags[parent].is_async_or_has_async_dependency = true;
-                        }
-                    }
-                    Frame::Enter(index) => {
-                        if visited.is_set(index) {
-                            continue;
-                        }
-                        visited.set(index);
-                        if flags[index].is_async_or_has_async_dependency {
-                            continue;
-                        }
-
-                        let mark = stack.len();
-                        for import_record in import_records[index].as_slice().iter() {
-                            match import_record.kind {
-                                ImportKind::Stmt => {}
-
-                                // Any use of `import()` that makes the parent async will necessarily use
-                                // top-level await, so this will have already been detected by `validateTLA`,
-                                // and `is_async_or_has_async_dependency` will already be true.
-                                //
-                                // We don't want to process these imports here because `import()` can appear in
-                                // non-top-level contexts (like inside an async function) or in contexts that
-                                // don't use `await`, which don't necessarily make the parent module async.
-                                ImportKind::Dynamic => continue,
-
-                                // `require()` cannot import async modules.
-                                ImportKind::Require | ImportKind::RequireResolve => continue,
-
-                                // Entry points; not imports from JS
-                                ImportKind::EntryPointRun | ImportKind::EntryPointBuild => continue,
-                                // CSS imports
-                                ImportKind::At
-                                | ImportKind::AtConditional
-                                | ImportKind::Url
-                                | ImportKind::Composes => continue,
-                                // Other non-JS imports
-                                ImportKind::HtmlManifest | ImportKind::Internal => continue,
-                            }
-
-                            let import_index: usize = import_record.source_index.get() as usize;
-                            if import_index >= len {
-                                continue;
-                            }
-                            stack.push(Frame::Enter(import_index));
-                            stack.push(Frame::AfterChild {
-                                parent: index,
-                                child: import_index,
-                            });
-                        }
-                        stack[mark..].reverse();
-                    }
+        let mut importers: Vec<Vec<u32>> = vec![Vec::new(); import_records.len()];
+        for (importer, records) in import_records.iter().enumerate() {
+            for record in records.as_slice() {
+                // An `import()` that makes its file async is awaited at the top level, which `validate_tla` has seen.
+                // `require()` cannot load an async module.
+                if record.kind == ImportKind::Stmt
+                    && let Some(importers) = importers.get_mut(record.source_index.get() as usize)
+                {
+                    importers.push(importer as u32);
                 }
             }
         }
-        Ok(())
+
+        let is_async = |&file: &u32| flags[file as usize].is_async_or_has_async_dependency;
+        let mut pending: Vec<u32> = (0..import_records.len() as u32).filter(is_async).collect();
+        while let Some(file) = pending.pop() {
+            for &importer in &importers[file as usize] {
+                let is_async = &mut flags[importer as usize].is_async_or_has_async_dependency;
+                if !core::mem::replace(is_async, true) {
+                    pending.push(importer);
+                }
+            }
+        }
     }
 }
 

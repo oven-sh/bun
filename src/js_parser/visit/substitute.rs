@@ -513,15 +513,7 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
                 )
                 .filter(Expr::is_primitive_literal)
             }
-            ExprData::EUnary(e) => match e.op {
-                OpCode::UnNot => SideEffects::simplify_boolean(self, e.value).maybe_simplify_not(),
-                OpCode::UnTypeof => {
-                    Some(Expr::init(E::String::init(e.value.data.to_typeof()?), loc))
-                }
-                OpCode::UnPos => Some(Expr::init(E::Number::new(e.value.data.to_number()?), loc)),
-                OpCode::UnNeg => Some(Expr::init(E::Number::new(-e.value.data.to_number()?), loc)),
-                _ => None,
-            },
+            ExprData::EUnary(mut e) => self.fold_visited_unary(loc, &mut e),
             ExprData::EBinary(e) => {
                 let mut visitor = BinaryExpressionVisitor {
                     e,

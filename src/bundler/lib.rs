@@ -94,8 +94,6 @@ pub(crate) use bun_ast::{Part, Ref};
 pub use bun_js_printer::MangledProps;
 pub use options_impl::PathTemplate;
 
-pub use HTMLImportManifest::html_import_manifest;
-
 /// The two halves of `prefix` + `suffix`, without a doubled separator or a `./` between them.
 pub(crate) fn cheap_prefix_normalizer<'a>(prefix: &'a [u8], suffix: &'a [u8]) -> [&'a [u8]; 2] {
     if prefix.is_empty() {
@@ -117,7 +115,7 @@ pub(crate) fn cheap_prefix_normalizer<'a>(prefix: &'a [u8], suffix: &'a [u8]) ->
 
 pub use bundle_v2::{
     CompileResult, ContentHasher, ImportTracker, PartRange, StableRef, WrapKind,
-    generic_path_with_pretty_initialized, target_from_hashbang,
+    generic_path_with_pretty_initialized, loader_from_hashbang, target_from_hashbang,
 };
 pub use chunk::{CrossChunkImportItem, CrossChunkImportItemList, bun_renamer};
 pub use linker_graph::{

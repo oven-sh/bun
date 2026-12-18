@@ -10,9 +10,7 @@ use bun_paths::OSPath;
 use bun_paths::{self as path, OSPathSlice};
 use bun_semver::String as SemverString;
 use bun_sha_hmac::SHA256;
-#[cfg(not(windows))]
-use bun_sys::OpenDirOptions;
-use bun_sys::{self as sys, Dir, EntryKind, Fd, walker_skippable};
+use bun_sys::{self as sys, Dir, EntryKind, Fd, OpenDirOptions, walker_skippable};
 use bun_threading::thread_pool::Batch;
 #[cfg(windows)]
 use bun_threading::wait_group::{Pending, WaitGroup};
@@ -1725,7 +1723,30 @@ pub(crate) fn move_aside<'a>(
         }
         // Either it doesn't exist or it has to stay. For example, the contents of a mount point
         // (EBUSY) aren't Bun's to delete.
-        Err(_) => None,
+        Err(err) => {
+            if err.get_errno() != sys::E::ENOENT {
+                delete_patch_markers(destination_dir, subpath);
+            }
+            None
+        }
+    }
+}
+
+/// Deletes the `.bun-tag-*` files of a folder that other files are linked into, so that it doesn't
+/// pass for a package with the patch that it had before.
+fn delete_patch_markers(destination_dir: &Dir, subpath: &ZStr) {
+    let options = OpenDirOptions {
+        iterate: true,
+        no_follow: true,
+    };
+    let Ok(dir) = destination_dir.open_dir(subpath.as_bytes(), options) else {
+        return;
+    };
+    let mut iter = sys::iterate_dir(dir.fd());
+    while let Ok(Some(entry)) = iter.next() {
+        if strings::has_prefix(entry.name.slice_u8(), crate::bun_hash_tag) {
+            let _ = sys::unlinkat(&dir, entry.name.as_zstr());
+        }
     }
 }
 
@@ -2089,7 +2110,11 @@ impl PackageFiles<'_> {
             }
         }
         // No staging (`Staging::Off`, `dest` is occupied, the rename is refused): link in place.
-        self.install_into(destination_dir, method_, resolution_tag, owner)
+        let result = self.install_into(destination_dir, method_, resolution_tag, owner);
+        if let InstallResult::Failure(_) = result {
+            delete_patch_markers(destination_dir, dest);
+        }
+        result
     }
 
     fn install_into(

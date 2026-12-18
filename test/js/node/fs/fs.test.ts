@@ -1803,6 +1803,55 @@ it("readdirSync works on empty directories", () => {
   expect(readdirSync(path).length).toBe(0);
 });
 
+describe("a WriteStream writes the chunks that wait together", () => {
+  const chunks = Array.from({ length: 5000 }, (_, i) => `line ${i}\n`);
+
+  it.each([
+    ["from the start", undefined],
+    ["at a position", 3],
+  ])("%s", async (_, start) => {
+    using dir = tempDir("write-stream", { "file": "ab|" });
+    const path = join(String(dir), "file");
+    const writev = spyOn(fs, "writev");
+    const write = spyOn(fs, "write");
+    try {
+      const stream = createWriteStream(path, { start, flags: start === undefined ? "w" : "r+" });
+      for (const chunk of chunks) stream.write(chunk);
+      await new Promise<void>(resolve => stream.end(resolve));
+      expect(stream.bytesWritten).toBe(chunks.join("").length);
+      expect(writev.mock.calls.length + write.mock.calls.length).toBeLessThan(5);
+    } finally {
+      writev.mockRestore();
+      write.mockRestore();
+    }
+    expect(readFileSync(path, "utf8")).toBe((start === undefined ? "" : "ab|") + chunks.join(""));
+  });
+
+  it("goes on behind what was written if that was only a part", async () => {
+    using dir = tempDir("write-stream", { "file": "" });
+    const path = join(String(dir), "file");
+    const { open, close, write } = fs;
+    const positions: (number | null | undefined)[] = [];
+    const stream = createWriteStream(path, {
+      start: 0,
+      fs: {
+        open,
+        close,
+        write,
+        writev(fd, buffers, position, callback) {
+          positions.push(position);
+          const all = Buffer.concat(buffers as Buffer[]);
+          write(fd, all, 0, Math.min(all.length, 7), position, (error, written) => callback(error, written, buffers));
+        },
+      },
+    });
+    for (const chunk of ["a", "bcde", "fghi", "jklmnop"]) stream.write(chunk);
+    await new Promise<void>(resolve => stream.end(resolve));
+    expect(readFileSync(path, "utf8")).toBe("abcdefghijklmnop");
+    expect(positions).toEqual([0, 7, 14]);
+  });
+});
+
 it("readdirSync works on directories with under 32 files", () => {
   const path = tmpdirSync();
   writeFileSync(`${path}/a`, "a");

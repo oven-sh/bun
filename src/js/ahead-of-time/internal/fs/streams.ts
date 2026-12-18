@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/fs/streams.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 b2bcaf42d1059300878ec6c47dedc64de6db893d3b9b84de78f4b5209a0f5d8d.
+// Written against that file with the SHA-256 a70612299da98d2c7652d15eaac39b85fbda7ca7423bbf814c9c6d6d35898296.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // fs.ReadStream and fs.WriteStream are lazily loaded to avoid importing 'node:stream' until required
@@ -600,7 +600,6 @@ function WriteStream(
     if (!write) this._write = null!;
     if (!writev) this._writev = null!;
   } else {
-    this._writev = undefined;
     $assert(this[kFs].write, "assuming user does not delete fs.write!");
   }
 
@@ -732,7 +731,7 @@ function writevAll(
   cb: ErrorCallback,
   retries = 0,
 ) {
-  this[kFs].writev!(this.fd, chunks, this.pos, (er, bytesWritten, buffers) => {
+  this[kFs].writev!(this.fd, chunks, pos, (er, bytesWritten, buffers) => {
     // No data currently available and operation should be retried later.
     if (er?.code === "EAGAIN") {
       er = null;
@@ -747,7 +746,7 @@ function writevAll(
 
     retries = bytesWritten ? 0 : retries + 1;
     size -= bytesWritten!;
-    pos! += bytesWritten!;
+    if (pos !== undefined) pos += bytesWritten!;
 
     // Try writing non-zero number of bytes up to 5 times.
     if (retries > 5) {

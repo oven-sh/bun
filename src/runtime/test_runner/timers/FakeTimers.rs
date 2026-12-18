@@ -20,6 +20,7 @@ use bun_ptr::CellExt as _;
 
 // JSMock C++ bindings (fake timers are only used by bun:test, so these stay local).
 unsafe extern "C" {
+    safe fn JSMock__rememberStubbingModules(global: &JSGlobalObject);
     safe fn JSMock__setOverridenDateNow(global: &JSGlobalObject, value: f64);
     safe fn JSMock__getCurrentUnixTimeMs() -> f64;
     safe fn JSMock__isRestoredSpy(value: JSValue) -> bool;
@@ -1502,6 +1503,7 @@ fn use_fake_timers(
         Flavor::Vi | Flavor::Jest => ApiSet::DEFAULT,
         Flavor::ViOfVitest => ApiSet(ApiSet::DEFAULT.0 | ApiSet::IMMEDIATES.0),
     };
+    JSMock__rememberStubbingModules(global);
     let mut options = Options::from_js(global, options.to_js(), flavor, faked)?;
     options.fakes_abort_signal_timeout = flavor != Flavor::ViOfVitest;
     if flavor == Flavor::ViOfVitest && options.faked.contains(Api::Performance) {

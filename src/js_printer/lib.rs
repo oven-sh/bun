@@ -3349,6 +3349,7 @@ pub(crate) mod __gated_printer {
             if module_type != bundle_opts::Format::InternalBakeDev {
                 self.print_import_call_start(record.phase);
                 self.print_expr_comments(leading_interior_comments);
+                // This mirrors the check in `print_expr_comments` that ends the line after such a comment:
                 // "import(/* é */ 'x')" => "import(/* é */\n'x')". An ".aot.ts" file repeats a "@ts-ignore" only
                 // above lines that have a mapping, so the path needs one. Other targets keep this on one line.
                 if self.dialect == Dialect::BunJs

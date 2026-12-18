@@ -183,6 +183,8 @@ public:
         WTF::HashSet<String> modulesHeldByTestFile = {};
         // Of those, what was asked for by import(), require() and the like. Then by import statements, with the module that has the statement.
         WTF::HashSet<String> modulesRequestedByCalls = {};
+        // Those that the engine has yet to hear of.
+        WTF::Vector<String> modulesRequestedSinceMock = {};
         Vector<std::pair<String, String>> modulesRequestedByStatements = {};
         // Like loadedByImportActual, for what an earlier test file loaded.
         WTF::HashSet<String> heldByImportActual = {};

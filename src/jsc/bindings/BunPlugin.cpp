@@ -4114,8 +4114,17 @@ static Vector<JSC::AOT::ModuleID> compiledModulesMockedByTestFile(const BunPlugi
         return mocked;
     for (auto& [key, value] : *plugins.virtualModules) {
         auto* mock = dynamicDowncast<JSModuleMock>(value.get());
-        if (auto module = mock && !mock->isFromPreload ? Bun::findMockedModule(key) : std::nullopt)
+        if (!mock || mock->isFromPreload)
+            continue;
+        if (auto module = Bun::findMockedModule(key)) {
             mocked.append(*module);
+            continue;
+        }
+        // The engine doesn't know who has required a mock without a file.
+        for (auto& [requirer, required] : plugins.requiresOfModules) {
+            if (auto module = required.contains(key) ? Bun::compiledModuleForPath(requirer) : std::nullopt)
+                mocked.append(*module);
+        }
     }
     return mocked;
 }
@@ -4134,8 +4143,13 @@ static void noteModulesFromBeforeMock(Zig::GlobalObject* globalObject)
             if (auto module = Bun::compiledModuleForPath(key))
                 mocking.append(*module);
         }
+        // What vi.importActual() alone has loaded is not under its own key, so the next file runs it again.
+        for (auto& key : plugins.loadedByImportActual) {
+            if (auto module = Bun::compiledModuleForPath(key))
+                mocking.append(*module);
+        }
         // The engine knows the import() and require() of compiled code, but not vi.importActual().
-        for (auto& key : plugins.modulesRequestedByCalls) {
+        for (auto& key : std::exchange(plugins.modulesRequestedSinceMock, {})) {
             if (auto module = Bun::compiledModuleForPath(key))
                 requested.append(*module);
         }
@@ -9151,6 +9165,7 @@ extern "C" [[ZIG_EXPORT(nothrow)]] __attribute__((minsize)) void JSMock__undoMod
     plugins.loadedByImportActual.clear();
     plugins.modulesHeldByTestFile.clear();
     plugins.modulesRequestedByCalls.clear();
+    plugins.modulesRequestedSinceMock.clear();
     plugins.modulesRequestedByStatements.clear();
     plugins.heldByImportActual.clear();
     plugins.modulesToHoldWith.clear();
@@ -9247,8 +9262,14 @@ extern "C" [[ZIG_EXPORT(nothrow)]] __attribute__((minsize)) void JSMock__undoMod
     Vector<String, 4> retainedCompiledFiles;
     // giveBackPreloadModules() runs before the moves that the ends below request.
     forEachPreloadMock(globalObject, [](JSModuleMock* mock) { mock->isUnderActualKey |= std::exchange(mock->wasRemovedByReset, false); });
-    if (vm.hasCompiledCode())
-        JSC::AOT::willEndMocksOfTestFile(globalObject, compiledModulesMockedByTestFile(plugins).span());
+    if (vm.hasCompiledCode()) {
+        Vector<JSC::AOT::ModuleID> mockedByPreload;
+        forEachPreloadMock(globalObject, [&](JSModuleMock* mock) {
+            if (auto module = Bun::findMockedModule(mock->specifier->tryGetValue().data))
+                mockedByPreload.append(*module);
+        });
+        JSC::AOT::willEndMocksOfTestFile(globalObject, compiledModulesMockedByTestFile(plugins).span(), mockedByPreload.span());
+    }
 #endif
     for (auto* mock : lastPatchFirst) {
 #if ENABLE(AOT)
@@ -10802,8 +10823,8 @@ void holdModuleForTestFile(Zig::GlobalObject* globalObject, const String& key, c
     }
     plugins.modulesHeldByTestFile.add(key);
     // What a factory asks for may have yet to load.
-    if (!isImportStatement && plugins.runningModuleMocks.isEmpty())
-        plugins.modulesRequestedByCalls.add(key);
+    if (!isImportStatement && plugins.runningModuleMocks.isEmpty() && plugins.modulesRequestedByCalls.add(key).isNewEntry)
+        plugins.modulesRequestedSinceMock.append(key);
     BUN_END_REMOVABLE_ENTRY_POINT
 }
 

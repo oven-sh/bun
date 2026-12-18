@@ -228,6 +228,18 @@ pub fn copy_file(in_: InputType<'_>, out: InputType<'_>) -> CopyFileReturnType {
     copy_file_with_state(in_, out, &mut state)
 }
 
+/// Whether a copy of the file should share its blocks, by `FICLONE` or `copy_file_range()`.
+///
+/// XFS keeps the caller waiting until the source is on the disk first. With one block at most there is little to share.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[inline]
+pub fn is_worth_cloning(source: &crate::Stat) -> bool {
+    // NFS says up to 1 MB, and copies on the server.
+    const MOST_IN_ONE_BLOCK: u64 = 64 * 1024;
+    let size = source.st_size as u64;
+    size == 0 || size > (source.st_blksize as u64).min(MOST_IN_ONE_BLOCK)
+}
+
 static CAN_USE_COPY_FILE_RANGE: AtomicI32 = AtomicI32::new(0);
 
 #[inline]

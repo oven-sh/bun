@@ -282,7 +282,10 @@ impl CopyFile {
         {
             use bun_sys::S::{ISCHR, ISFIFO, ISREG, ISSOCK};
             let dest_mode = self.destination_cached_mode;
-            let syscall = if ISREG(mode) && (ISREG(dest_mode) || dest_mode == 0) {
+            let syscall = if ISREG(mode)
+                && (ISREG(dest_mode) || dest_mode == 0)
+                && bun_sys::copy_file::is_worth_cloning(stat)
+            {
                 // Bun.write(Bun.file("a"), Bun.file("b"))
                 TryWith::CopyFileRange
             } else if ISFIFO(mode) && ISFIFO(dest_mode) {

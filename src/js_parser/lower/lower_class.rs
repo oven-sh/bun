@@ -1897,13 +1897,7 @@ fn object(entries: &[(Expr, Expr)], loc: Loc) -> Expr {
             value: Some(value),
             ..Default::default()
         };
-        // Under a computed key, a function gets its name at run time, which is slow.
-        let is_computed = match key.data {
-            ExprData::EString(_) => is_string(key, b"__proto__"),
-            ExprData::ENumber(n) => n.value().is_sign_negative() || !n.value().is_finite(),
-            _ => true,
-        };
-        if is_computed {
+        if !matches!(key.data, ExprData::EString(_)) || is_string(key, b"__proto__") {
             property.flags.insert(Flags::Property::IsComputed);
         }
         object.properties.push(property);

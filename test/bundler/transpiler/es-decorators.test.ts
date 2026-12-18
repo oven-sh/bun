@@ -1729,14 +1729,6 @@ describe("ES Decorators", () => {
       expect(exitCode).toBe(0);
     });
 
-    test.concurrent("a function under a number is not named through a computed key", async () => {
-      const { stdout, stderr, exitCode } = await runDecorator(`
-        class A { accessor 1 = () => "a"; accessor [-1] = () => "b" }
-        console.log(new A()[1](), new A()[-1](), String(A).includes("[1]:"));
-      `);
-      expect({ stdout, stderr, exitCode }).toEqual({ stdout: "a b false\n", stderr: "", exitCode: 0 });
-    });
-
     test.concurrent("decorated fields are defined, not assigned", async () => {
       const { stdout, stderr, exitCode } = await runDecorator(`
         const dec = (v, ctx) => {};

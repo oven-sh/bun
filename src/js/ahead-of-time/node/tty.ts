@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/tty.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 5a16b665e8c34205195116bf353c4c868090d571a6e7671f180ad285b34d6a02.
+// Written against that file with the SHA-256 edbb0032f891d6bef98e96765933f56c5ef6d9124e8788ddf1ebe033a718a22a.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 // Hardcoded module "node:tty"
 
@@ -32,9 +32,6 @@ const kRawModeState = Symbol("rawModeState");
 const kTerminal = Symbol("terminal");
 const kIsUnref = Symbol("isUnref");
 
-/** `null` if it reads from its descriptor like a file. */
-type Terminal = import("../../internal/tty/terminal").Terminal | null;
-
 type Environment = Record<string, string | undefined>;
 type DoneCallback = (error?: Error | null) => void;
 
@@ -46,7 +43,8 @@ declare global {
       /** On `process.stdin`, which is a native readable. */
       $bunNativePtr?: $Bindgen.FileInternalReadableStreamSource;
       [kRawModeState]?: Uint8Array;
-      [kTerminal]?: Terminal;
+      /** `null` if it reads from its descriptor like a file. */
+      [kTerminal]?: Terminal | null;
       [kIsUnref]?: boolean;
       ref(): this;
       unref(): this;

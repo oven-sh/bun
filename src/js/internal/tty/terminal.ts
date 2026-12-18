@@ -6,12 +6,16 @@ const { read: readChunk, cancel: cancelReader } = ReadableStreamDefaultReader.pr
 
 type Reader = ReadableStreamDefaultReader<Uint8Array<ArrayBuffer>>;
 
-export type Terminal = {
-  source: $Bindgen.FileInternalReadableStreamSource | undefined;
-  reader: Reader;
-};
+declare global {
+  namespace $Node {
+    type Terminal = {
+      source: $Bindgen.FileInternalReadableStreamSource | undefined;
+      reader: Reader;
+    };
+  }
+}
 
-function open(path: string, isRef: boolean): Terminal {
+function open(path: string, isRef: boolean): $Node.Terminal {
   const native = streamOfBlob.$call(file(path));
   const source = native.$bunNativePtr;
   const reader = getReader.$call(native) as Reader;
@@ -23,7 +27,7 @@ function rethrow(error: unknown) {
   throw error;
 }
 
-async function read(stream: $Node.TTYReadStream, { reader }: Terminal) {
+async function read(stream: $Node.TTYReadStream, { reader }: $Node.Terminal) {
   let value: Uint8Array<ArrayBuffer> | undefined;
   try {
     ({ value } = await readChunk.$call(reader));
@@ -40,7 +44,7 @@ async function read(stream: $Node.TTYReadStream, { reader }: Terminal) {
   }
 }
 
-function cancel({ reader }: Terminal) {
+function cancel({ reader }: $Node.Terminal) {
   cancelReader.$call(reader).$then(undefined, () => {});
 }
 

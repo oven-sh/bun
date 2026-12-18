@@ -29,9 +29,6 @@ const kRawModeState = Symbol("rawModeState");
 const kTerminal = Symbol("terminal");
 const kIsUnref = Symbol("isUnref");
 
-/** `null` if it reads from its descriptor like a file. */
-type Terminal = import("../internal/tty/terminal").Terminal | null;
-
 type Environment = Record<string, string | undefined>;
 type DoneCallback = (error?: Error | null) => void;
 
@@ -43,7 +40,8 @@ declare global {
       /** On `process.stdin`, which is a native readable. */
       $bunNativePtr?: $Bindgen.FileInternalReadableStreamSource;
       [kRawModeState]?: Uint8Array;
-      [kTerminal]?: Terminal;
+      /** `null` if it reads from its descriptor like a file. */
+      [kTerminal]?: Terminal | null;
       [kIsUnref]?: boolean;
       ref(): this;
       unref(): this;

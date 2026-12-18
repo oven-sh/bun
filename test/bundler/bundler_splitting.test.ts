@@ -1707,6 +1707,50 @@ describe("bundler", () => {
     run: { file: "/out/b.js", stdout: "x reads 0\ny\ne string\n1\nx\ng\nb" },
   });
 
+  itBundled("splitting/SharedChunkOwnerLoadTimeReadOfVarDeclaredTwice", {
+    files: {
+      ...cycleWithLoadTimeRead,
+      "/m6.js": `import { v2 } from "./m2.js"; export const w6 = typeof v2; var v6 = "6"; export var v6 = "six";`,
+    },
+    entryPoints: ["/index.js", "/worker.js"],
+    splitting: true,
+    target: "bun",
+    outdir: "/out",
+    format: "esm",
+    run: [
+      { file: "/out/index.js", stdout: "ok SIX" },
+      { file: "/out/worker.js", stdout: "worker" },
+    ],
+  });
+
+  // In the order of a.js, the require() in x.js puts y.js behind the call of s, which reads w, and ahead of the other s.
+  itBundled("splitting/SharedChunkOwnerWithRequireBetweenDeclarations", {
+    files: {
+      "/a.js": `import "./g.js"; console.log("a");`,
+      "/b.js": `globalThis.k = 1; import("./x.js").then(() => console.log("b"));`,
+      "/e.js": `import { w } from "./y.js"; export const e = typeof w;`,
+      "/y.js": `import "./x.js"; export let w = String("w");`,
+      "/g.js": /* js */ `
+        import "./x.js"; import { w } from "./y.js";
+        export function f(k) { return k ? w.toUpperCase() : 0 }
+      `,
+      "/x.js": /* js */ `
+        import { f } from "./g.js";
+        var s = () => f(globalThis.k);
+        console.log("x reads", s());
+        console.log(require("./e.js").e);
+        var s = () => 0;
+        var s = () => 1;
+      `,
+    },
+    entryPoints: ["/a.js", "/b.js"],
+    splitting: true,
+    target: "bun",
+    outdir: "/out",
+    format: "esm",
+    run: { file: "/out/b.js", stdout: "x reads W\nstring\nb" },
+  });
+
   // import("bun:wrap") makes the runtime an entry point. x.js and y.js fold into the chunk of the runtime.
   itBundled("splitting/SharedChunkOwnerWithRuntimeAsEntryPoint", {
     files: {
@@ -5182,4 +5226,38 @@ describe("bundler", () => {
       await expectUtilCallToBeMapped(onDisk.code, onDisk.map);
     });
   });
+});
+
+describe("an import()ed module with the exports of a CommonJS module", () => {
+  for (const [name, module, read] of [
+    ["only", `export * from "./c.cjs";`, "c"],
+    [
+      "and-its-own",
+      `export * from "./c.cjs"; export const own = "own"; export default "default";`,
+      "c + m.own + m.default",
+    ],
+    ["through-another", `export * from "./through.mjs";`, "c"],
+    ["after-await", `export * from "./c.cjs"; await 0;`, "c"],
+  ]) {
+    itBundled(`splitting/ImportOfExportStarFromCommonJS-${name}`, {
+      files: {
+        "/entry.js": `
+          const m = await import("./module.mjs");
+          console.log(m.${read});
+          const other = await import("./other.mjs");
+          console.log(other.namespace.c, m === (await import("./module.mjs")));
+        `,
+        "/module.mjs": module,
+        "/through.mjs": `export * from "./c.cjs";`,
+        "/other.mjs": `export * as namespace from "./module.mjs";`,
+        "/c.cjs": `var exports = module.exports; exports.c = "c";`,
+      },
+      entryPoints: ["/entry.js"],
+      splitting: true,
+      target: "bun",
+      format: "esm",
+      outdir: "/out",
+      run: { file: "/out/entry.js", stdout: `${name === "and-its-own" ? "cowndefault" : "c"}\nc true` },
+    });
+  }
 });

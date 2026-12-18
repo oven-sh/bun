@@ -831,6 +831,15 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
             _ => {}
         }
 
+        // On one line, an unmapped wrapper would take the name of the last mapping before it.
+        if c.options.minify_whitespace
+            && c.options.full_source_maps
+            && ast.wrapper_ref.is_valid()
+            && let Some(wrapper) = stmts.outside_wrapper_prefix.last_mut()
+        {
+            wrapper.loc = Loc { start: 0 };
+        }
+
         out_stmts = bun_ast::StoreSlice::new_mut(stmts.outside_wrapper_prefix.as_mut_slice());
     }
 
@@ -1109,6 +1118,7 @@ fn only_functions_are_declared(
 fn parts_used_early(c: &LinkerContext, id: usize) -> Vec<bool> {
     let parts = &c.graph.ast.items_parts()[id];
     let (mut used, mut pending) = (vec![false; parts.len()], Vec::new());
+    let mut seen = bun_hash::FxHashSet::default();
     let used_early = parts.iter().enumerate().map(|(index, part)| {
         if index != bun_ast::NAMESPACE_EXPORT_PART_INDEX as usize
             && c.graph.parts_live[id].is_set(index)
@@ -1120,7 +1130,8 @@ fn parts_used_early(c: &LinkerContext, id: usize) -> Vec<bool> {
             if !core::mem::replace(&mut used[next], true) {
                 let dependencies = parts[next].dependencies.iter();
                 let in_file = dependencies.filter(|it| it.source_index.get() as usize == id);
-                pending.extend(in_file.map(|it| it.part_index as usize));
+                let unseen = in_file.flat_map(|it| c.graph.unseen_parts_of(it, &mut seen));
+                pending.extend(unseen.map(|&it| it as usize));
             }
         }
         used[index]

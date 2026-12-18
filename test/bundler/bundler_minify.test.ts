@@ -33,6 +33,7 @@ describe("minified syntax", () => {
         ["x = (null?.a).b", "x=(void 0).b;"],
       ],
       JSXSpread: [["x = <a b {...null} {...{ c }} {...d} />", `x=h("a",{b:!0,c,...d});`]],
+      IndexedArray: [["x([0, class extends a {}][1])", "x(class extends a{});"]],
       FoldAfterInlining: [
         ["x = () => { let dev = false; return dev ? a() : b() }", "x=()=>b();"],
         ["x = () => { let dev = true; if (!dev) a() }", "x=()=>{};"],
@@ -88,6 +89,13 @@ describe("minified syntax", () => {
     "for (a of [1, 2]) switch (a) { case 1: if (a) break; log(0); break; default: log(a) }",
     "try { throw 1 } catch (c) { var c = 2 } return c",
     "try { throw 1 } catch (c) { return eval('c') }",
+    "a = { toString() { log(1) } }; !class { static [a] = -1n }; return 1",
+    "a = { toString() { log(1) } }; void class { [a]() {} }; return 1",
+    "a = { toString() { log(1) } }; return [class { static [a] = 1 }, 2][1]",
+    "!class extends a {}; return 1",
+    "((c = c) => {})(); return 1",
+    "(function (c = [typeof d], d) {})(); return 1",
+    "((c, d = c, e = () => e) => {})(); return 1",
     "(function () { try { class C extends a {} } catch { log(1) } })(); return 2",
     "try { return Boolean(class extends a {}) } catch { return false }",
     "try { const C = class extends a {}; return C ? 'yes' : 'no' } catch { return 'no' }",
@@ -2894,7 +2902,7 @@ describe("bundler", () => {
           function (a) { const b = { ["c"]: 1 }; return !b ? a : a.b(); },
           function (a) { return (0, () => a)().b(); },
         ].map(String).filter(text => !/return \\S+\\(/.test(text)));
-        console.log(String(function ({ a = (0, String.raw)\`\`, b }) {}).split(")")[0].endsWith("b }"));
+        console.log(String(function ({ a = cjs\`\`, b }) {}).split(")")[0].endsWith("b }"));
       `,
       "/lib.cjs": `Object.assign(module.exports, { cjs() {} })`,
     },

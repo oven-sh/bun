@@ -489,6 +489,22 @@ pub(crate) fn scan_imports_and_exports(
                     }
                 }
             }
+
+            if code_splitting && output_format == Format::Esm {
+                for source_index in &reachable {
+                    let id = source_index.get() as usize;
+                    if id < dependency_wrapper.import_records.len()
+                        && entry_point_kinds[id] == EntryPoint::Kind::DynamicImport
+                        && dependency_wrapper.exports_kind[id]
+                            == ExportsKind::EsmWithDynamicFallback
+                        && dependency_wrapper.exports_names_of_commonjs(source_index.get())
+                    {
+                        let flags = &mut dependency_wrapper.flags[id];
+                        flags.default_export_is_namespace = true;
+                        flags.needs_synthetic_default_export = true;
+                    }
+                }
+            }
         }
 
         mark_wrapped_cycles(meta.flags, ast.import_records);
@@ -914,10 +930,15 @@ pub(crate) fn scan_imports_and_exports(
                             import_source_index,
                             import_ref,
                         );
+                        let dependency = Dependency::on_symbol(
+                            import_source_index,
+                            import_ref,
+                            parts_declaring_symbol,
+                        );
                         for &part_index in named_import.local_parts_with_uses.slice() {
                             // An inlined import does not keep its declaration. Unlike in esbuild it
                             // keeps the files, so that minifying does not change which ones run.
-                            let mut parts_declaring_symbol = parts_declaring_symbol;
+                            let mut dependency = dependency;
                             let symbol_uses = &uses.parts[id][part_index as usize].symbol_uses;
                             if this.options.minify_syntax && !symbol_uses.contains(&r#ref) {
                                 let parts = &mut uses.parts[import_source_index as usize];
@@ -929,25 +950,19 @@ pub(crate) fn scan_imports_and_exports(
                                         });
                                         parts.len() as u32 - 1
                                     });
-                                parts_declaring_symbol = core::slice::from_ref(empty_part);
+                                dependency = Some(Dependency::on_part(
+                                    import.data.source_index,
+                                    *empty_part,
+                                ));
                             }
 
                             let part: &mut Part =
                                 &mut uses.parts[id].as_mut_slice()[part_index as usize];
-                            let total_len = parts_declaring_symbol.len()
-                                + re_exports.len()
-                                + part.dependencies.len() as usize;
-                            part.dependencies.ensure_total_capacity(total_len);
+                            part.dependencies
+                                .ensure_unused_capacity(1 + re_exports.len());
 
                             // Depend on the file containing the imported symbol
-                            for &resolved_part_index in parts_declaring_symbol {
-                                part.dependencies.append_assume_capacity(Dependency {
-                                    source_index: bun_ast::Index::source(
-                                        import_source_index as usize,
-                                    ),
-                                    part_index: resolved_part_index,
-                                });
-                            }
+                            part.dependencies.extend(dependency);
 
                             // Also depend on any files that re-exported this symbol in between the
                             // file containing the import and the file containing the imported symbol
@@ -996,35 +1011,29 @@ pub(crate) fn scan_imports_and_exports(
                         target_source_index.get(),
                         target_ref,
                     );
-                    dependencies.reserve(top_to_parts.len());
-                    for part_index in top_to_parts {
-                        dependencies.push(Dependency {
-                            // `crate::Index` ↔ `bun_ast::Index` are both
-                            // `#[repr(transparent)] u32` newtypes;
-                            // bridge by `.value` until B-3
-                            // collapses them to a single re-export.
-                            source_index: bun_ast::Index(target_source_index.get()),
-                            part_index: *part_index,
-                        });
-                    }
+                    dependencies.extend(Dependency::on_symbol(
+                        target_source_index.get(),
+                        target_ref,
+                        top_to_parts,
+                    ));
                 }
 
                 dependencies.reserve(extra_count);
 
                 // Ensure "exports" is included if the current output format needs it
                 if include_namespace {
-                    dependencies.push(Dependency {
-                        source_index: bun_ast::Index::source(source_index as usize),
-                        part_index: bun_ast::NAMESPACE_EXPORT_PART_INDEX,
-                    });
+                    dependencies.push(Dependency::on_part(
+                        *source_index_,
+                        bun_ast::NAMESPACE_EXPORT_PART_INDEX,
+                    ));
                 }
 
                 // Include the wrapper if present
                 if add_wrapper {
-                    dependencies.push(Dependency {
-                        source_index: bun_ast::Index::source(source_index as usize),
-                        part_index: meta.wrapper_part_index[id].get(),
-                    });
+                    dependencies.push(Dependency::on_part(
+                        *source_index_,
+                        meta.wrapper_part_index[id].get(),
+                    ));
                 }
 
                 // Represent these constraints with a dummy part
@@ -1083,6 +1092,7 @@ pub(crate) fn scan_imports_and_exports(
             for part_index in 0..parts_len {
                 let mut to_esm_uses: u32 = 0;
                 let mut promise_all_uses: u32 = 0;
+                let mut import_once_uses: u32 = 0;
                 let mut to_common_js_uses: u32 = 0;
                 let mut runtime_require_uses: u32 = 0;
                 let mut preload_uses: u32 = 0;
@@ -1162,6 +1172,17 @@ pub(crate) fn scan_imports_and_exports(
                                 ast.import_records[id].as_mut_slice()[import_record_index as usize]
                                     .flags
                                     .insert(ImportRecordFlags::CROSS_CHUNK_REQUIRE_DEFAULT);
+                            }
+                            if is_external_dyn && meta.flags[other_id].default_export_is_namespace {
+                                let flag = match kind {
+                                    ImportKind::Require => {
+                                        ImportRecordFlags::CROSS_CHUNK_REQUIRE_DEFAULT
+                                    }
+                                    _ => ImportRecordFlags::CROSS_CHUNK_IMPORT_DEFAULT,
+                                };
+                                ast.import_records[id].as_mut_slice()[import_record_index as usize]
+                                    .flags
+                                    .insert(flag);
                             }
 
                             // If this wasn't originally a "require()" call, then we may need
@@ -1256,6 +1277,15 @@ pub(crate) fn scan_imports_and_exports(
                                 .flags
                                 .insert(ImportRecordFlags::WRAP_WITH_TO_ESM);
                             to_esm_uses += 1;
+                            if kind == ImportKind::Dynamic
+                                && other_flags.wrap == WrapKind::Cjs
+                                && other_flags.is_required_in_try
+                            {
+                                ast.import_records[id].as_mut_slice()[import_record_index as usize]
+                                    .flags
+                                    .insert(ImportRecordFlags::KEEPS_ERROR_OF_COMMONJS);
+                                import_once_uses += 1;
+                            }
                         }
 
                         // If this is an ESM wrapper, also depend on the exports object
@@ -1435,6 +1465,13 @@ pub(crate) fn scan_imports_and_exports(
                         Index::part(part_index as u32),
                         b"__toESM",
                         to_esm_uses,
+                    );
+
+                    uses.generate_runtime_symbol_import_and_use(
+                        source_index,
+                        Index::part(part_index as u32),
+                        b"__importOnce",
+                        import_once_uses,
                     );
 
                     // If there's a CommonJS require of an ES6 module, then we're going to need the
@@ -1643,6 +1680,26 @@ impl DependencyWrapper<'_> {
         false
     }
 
+    /// Through "export *".
+    fn exports_names_of_commonjs(&self, source_index: IndexInt) -> bool {
+        let mut files = vec![source_index];
+        let mut next = 0;
+        while let Some(&file) = files.get(next) {
+            next += 1;
+            if self.exports_kind[file as usize] == ExportsKind::Cjs {
+                return true;
+            }
+            for &star in self.export_star_records[file as usize].iter() {
+                let other =
+                    self.import_records[file as usize].as_slice()[star as usize].source_index;
+                if other.is_valid() && !files.contains(&other.get()) {
+                    files.push(other.get());
+                }
+            }
+        }
+        false
+    }
+
     fn enter_export_star(&mut self, source_index: IndexInt) -> ExportStarEntry {
         // Terminate the traversal now if this file already has dynamic exports
         match self.exports_kind[source_index as usize] {
@@ -1739,6 +1796,7 @@ impl ExportStarContext {
                 self.on_stack.unset(source_index as usize);
                 continue;
             };
+            let nth = frame.next_record;
             frame.next_record += 1;
 
             // A lifted file's export star was `module.exports = ns`, so it re-exports `default` too.
@@ -1772,13 +1830,11 @@ impl ExportStarContext {
             if meta.flags[source_index as usize].wrap == WrapKind::None {
                 initialized_by = None;
                 if meta.flags[other_id].wrap == WrapKind::Esm {
-                    initialized_by = graph.ast.items_parts()[source_index as usize]
-                        .iter()
-                        .position(|part| part.import_record_indices.contains(&import_id))
-                        .map(|part_index| Dependency {
-                            source_index: bun_ast::Index::init(source_index),
-                            part_index: part_index as u32,
-                        });
+                    let parts = &graph.ast.items_parts()[source_index as usize];
+                    initialized_by = (nth..parts.len())
+                        .chain(0..nth.min(parts.len()))
+                        .find(|&it| parts[it].import_record_indices.contains(&import_id))
+                        .map(|it| Dependency::on_part(Index::init(source_index), it as u32));
                 }
             }
 

@@ -2833,7 +2833,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 // A script can have its own `require`.
                 || (self.reassignments.has_var_require_with_fallback
                     && self.options.module_type != options::ModuleType::Cjs
-                    && !self.reassignments.has_commonjs_name));
+                    && !self.uses_commonjs_names()));
         let [var_dirname, var_filename] = [b"__dirname".as_slice(), b"__filename"].map(|name| {
             (self.find_var_of_module(name)).filter(|_| !self.overwrites_parameter(name, stmts))
         });

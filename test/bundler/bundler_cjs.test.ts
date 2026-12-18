@@ -2010,8 +2010,10 @@ describe("a fallback for require in a .js file", () => {
   const call = `console.log(require("./missing"));`;
   for (const [name, source] of [
     ["", call],
-    ["WithComment", `${call} /* exports nothing */`],
+    ["WithComment", `${call} /* exports.a */ typeof module;`],
     ["WithParameters", `(function (module, exports) { exports.a = module; })({}, {}); ${call}`],
+    ["WithConst", `const module = { exports: 1 }; module.exports; ${call}`],
+    ["WithFunction", `function exports() {} exports.a = 1; ${call}`],
     ["WithArrow", `((module, exports) => { exports.a = module; })({}, {}); ${call}`],
   ]) {
     itBundled(`cjs/RequireWithFallbackInScript${name}`, {
@@ -2021,7 +2023,7 @@ describe("a fallback for require in a .js file", () => {
   }
   itBundled("cjs/RequireWithFallbackAndModule", {
     files: {
-      "/src/entry.js": `${declaration} module.id; console.log(require("./dep.js"));`,
+      "/src/entry.js": `${declaration} console.log(require("./dep.js")); module.exports = 1;`,
       "/src/dep.js": `module.exports = "dep";`,
     },
     run: { stdout: "dep" },

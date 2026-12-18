@@ -111,6 +111,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if matches!(target.data, ExprData::EImportMeta(_)) {
                 p.did_parse_import_meta_property(name.slice());
             }
+            p.note_property(&target, name.slice());
 
             let loc = left.loc;
             *left = p.new_expr(

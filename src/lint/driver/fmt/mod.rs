@@ -1462,14 +1462,21 @@ impl Run<'_> {
     }
 
     /// Prettier's `formatStdin`
-    fn format_stdin(mut self, configs: &Configs, ignored: &Ignored, name: &[u8]) -> Outcome {
+    fn format_stdin(
+        mut self,
+        configs: &Configs,
+        conventions: Conventions,
+        ignored: &Ignored,
+        name: &[u8],
+    ) -> Outcome {
         let text = match read_stdin() {
             Ok(text) => text,
             Err(error) => return self.fail(&error),
         };
         let path = paths::resolve(&self.environment.cwd, &paths::from_native(name));
         let is_read_only = self.options.check || self.options.list_different;
-        // Prettier's `listDifferent` prints the `error.message` of what `check` throws and does nothing else.
+        // Prettier's `listDifferent` prints the `error.message` of what `check` throws and does nothing else. A run with
+        // no config does the same when there's no parser: Prettier's `cli/infer-parser` tests have no config.
         let exits_zero_on_error = configs.flavor() == Flavor::Prettier && is_read_only;
         // An ignored file's config isn't even read.
         let is_inside_package =
@@ -1496,7 +1503,11 @@ impl Run<'_> {
             && not_installed.is_empty()
         {
             let config = configs.config_file_path(&scope);
-            return self.format_stdin_with_prettier((Some(&path), config), (name, &text));
+            return self.format_stdin_with_prettier(
+                conventions,
+                (Some(&path), config),
+                (name, &text),
+            );
         }
         let mut options = match configs.options_for(&scope, &path) {
             Ok(options) => options,
@@ -1544,7 +1555,7 @@ impl Run<'_> {
             display_name: name,
             paths: &[&path],
         };
-        self.print_stdin(configs, piped, options)
+        self.print_stdin(configs, conventions, piped, options)
     }
 
     /// `prettier --parser x < file`: Prettier's `formatStdin` without `--stdin-filepath`. Nothing that's keyed on a
@@ -1585,10 +1596,10 @@ impl Run<'_> {
             // Without the plugin, Prettier has no `svelte` parser either.
             if &*parser == b"svelte" || !configs.lists_unknown_plugins(&scope, None) {
                 self.error(&cannot_resolve_parser(&parser));
-                self.out.exit_code = match (conventions, exits_zero_on_error) {
-                    (Conventions::Native, _) => 2,
-                    (Conventions::Prettier | Conventions::Oxfmt, true) => 0,
-                    (Conventions::Prettier | Conventions::Oxfmt, false) => 1,
+                self.out.exit_code = match conventions {
+                    Conventions::Native => 2,
+                    _ if conventions.exits_zero_on_failed_check(is_read_only) => 0,
+                    Conventions::Prettier | Conventions::Oxfmt => 1,
                 };
                 return self.out;
             }
@@ -1596,7 +1607,11 @@ impl Run<'_> {
             let not_installed = self.not_installed(configs, &scope, None);
             if not_installed.is_empty() {
                 let config = configs.config_file_path(&scope);
-                return self.format_stdin_with_prettier((None, config), (b"stdin", &text));
+                return self.format_stdin_with_prettier(
+                    conventions,
+                    (None, config),
+                    (b"stdin", &text),
+                );
             }
             self.report_unsupported(&mut [(&parser, 1)], &not_installed);
             if self.options.allow_unsupported && !is_read_only {
@@ -1617,7 +1632,7 @@ impl Run<'_> {
             display_name: b"stdin",
             paths,
         };
-        self.print_stdin(configs, piped, options)
+        self.print_stdin(configs, conventions, piped, options)
     }
 
     /// Returns the missing packages among those needed to hand the file at `path` to the project's own Prettier.
@@ -1644,6 +1659,7 @@ impl Run<'_> {
     /// Formats standard input in a plugin's language. See `prettier.rs`. `display_name` is its name in error messages.
     fn format_stdin_with_prettier(
         mut self,
+        conventions: Conventions,
         (path, config): (Option<&[u8]>, Option<&[u8]>),
         (display_name, text): (&[u8], &[u8]),
     ) -> Outcome {
@@ -1654,7 +1670,9 @@ impl Run<'_> {
             // Prettier's `listDifferent` prints the `error.message` of what `check` throws and does nothing else.
             Err(Unformatted::Message(message)) if is_read_only => {
                 self.error(&message);
-                self.out.exit_code = 0;
+                if conventions.exits_zero_on_failed_check(is_read_only) {
+                    self.out.exit_code = 0;
+                }
             }
             // For a `ConfigError`, such as a parser that no plugin provides, Prettier's `handleError` prints only
             // `error.message`.
@@ -1679,14 +1697,19 @@ impl Run<'_> {
     }
 
     /// Formats standard input, then prints the result or the `--check` verdict.
-    fn print_stdin(mut self, configs: &Configs, piped: Piped, mut options: Resolved) -> Outcome {
+    fn print_stdin(
+        mut self,
+        configs: &Configs,
+        conventions: Conventions,
+        piped: Piped,
+        mut options: Resolved,
+    ) -> Outcome {
         let Piped {
             text,
             display_name: name,
             paths,
         } = piped;
         let is_read_only = self.options.check || self.options.list_different;
-        let exits_zero_on_error = configs.flavor() == Flavor::Prettier && is_read_only;
         for warning in std::mem::take(&mut *configs.warnings.lock()) {
             self.warn(&warning);
         }
@@ -1742,7 +1765,9 @@ impl Run<'_> {
                     self.out.stdout = text;
                 }
             }
-            Err(failure @ Failure::Syntax(_)) if exits_zero_on_error => {
+            Err(failure @ Failure::Syntax(_))
+                if conventions.exits_zero_on_failed_check(is_read_only) =>
+            {
                 self.report(name, &failure);
                 self.out.exit_code = 0;
             }
@@ -2640,7 +2665,7 @@ impl Run<'_> {
                 Err(Fatal(error)) => return self.fail_to_start(configs.flavor(), &error),
             };
             match &options.stdin_filepath {
-                Some(name) => self.format_stdin(&configs, &ignored, name),
+                Some(name) => self.format_stdin(&configs, conventions, &ignored, name),
                 None => self.format_files(&configs, conventions, &mut ignored),
             }
         };

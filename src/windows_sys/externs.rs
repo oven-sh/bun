@@ -741,6 +741,11 @@ pub mod ntdll {
             ShareAccess: ULONG,
             OpenOptions: ULONG,
         ) -> NTSTATUS;
+        pub fn NtOpenEvent(
+            EventHandle: *mut HANDLE,
+            DesiredAccess: ACCESS_MASK,
+            ObjectAttributes: *const OBJECT_ATTRIBUTES,
+        ) -> NTSTATUS;
         pub fn NtCreateNamedPipeFile(
             FileHandle: *mut HANDLE,
             DesiredAccess: ACCESS_MASK,
@@ -918,7 +923,12 @@ pub mod kernel32 {
             flAllocationType: DWORD,
             flProtect: DWORD,
         ) -> LPVOID;
-        #[cfg(target_arch = "x86_64")]
+        pub fn VirtualProtect(
+            lpAddress: LPVOID,
+            dwSize: usize,
+            flNewProtect: DWORD,
+            lpflOldProtect: &mut DWORD,
+        ) -> BOOL;
         pub fn RtlAddFunctionTable(
             FunctionTable: *mut RUNTIME_FUNCTION,
             EntryCount: DWORD,

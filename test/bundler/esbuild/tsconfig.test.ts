@@ -1244,6 +1244,21 @@ describe("bundler", () => {
       await expectOutput({ "entry.tsx": printsSettings, ...jsxPackages, ...configs }, [expected]);
     });
 
+    test("a bundled linked package has the settings of the project that links to it, not of a root that inherits", async () => {
+      const files = {
+        "app/entry.ts": `import "linked";`,
+        "app/tsconfig.json": options({ experimentalDecorators: true }),
+        "app/node_modules/linked": { linkTo: "../../packages/linked" },
+        "packages/linked/index.tsx": printsSettings,
+        "tsconfig.json": { extends: "./base.json" },
+        "base.json": options({ strict: true }),
+      };
+      using dir = createProject({ ...files, ...jsxPackages });
+      const build = await bun(dir, "build", "./app/entry.ts", "--outfile=out.mjs");
+      expect(build).toMatchObject({ stderr: "", exitCode: 0 });
+      expect(await bun(dir, "./out.mjs")).toEqual({ stdout: "experimental define react\n", stderr: "", exitCode: 0 });
+    });
+
     test.each([
       ["preserve", "/** @jsx h */", {}],
       ["react-native", "", { jsxFactory: "h" }],
@@ -1443,6 +1458,23 @@ describe("bundler", () => {
     });
   });
 
+  itBundled("tsconfig/PathsWithExternalPackagesSameInteropAsRelative", {
+    files: {
+      "/entry.ts": `import "@/a"; import "./src/b"`,
+      "/src/a.ts": `import cjs from "cjs"; console.log(typeof cjs)`,
+      "/src/b.ts": `import cjs from "cjs"; console.log(typeof cjs)`,
+      "/package.json": `{ "type": "module" }`,
+      "/tsconfig.json": `{ "compilerOptions": { "paths": { "@/*": ["./src/*"] } } }`,
+      "/node_modules/cjs/package.json": `{ "main": "./index.cjs" }`,
+      "/node_modules/cjs/index.cjs": `exports.__esModule = true; exports.default = () => {}`,
+    },
+    packages: "external",
+    target: "node",
+    format: "cjs",
+    outfile: "/out.cjs",
+    run: { stdout: "object\nobject" },
+  });
+
   describe.concurrent("tsconfig/InsideNodeModules", () => {
     const importer = `console.log(require("dep"), require("local"));`;
     const installed = {
@@ -1469,22 +1501,37 @@ describe("bundler", () => {
       await expectOutput(files, [`${inProgram} local`, `${inPackage} local`]);
     });
 
-    test.each([{ baseUrl: "src" }, { paths: { dep: ["./src/dep"], local: ["./src/local"] } }])(
-      "a package's %j",
-      async compilerOptions => {
-        const files = {
-          "entry.js": `require("pkg/dist"); require("pkg/src");`,
-          "node_modules/pkg/tsconfig.json": { compilerOptions },
-          "node_modules/pkg/dist/index.js": importer,
-          "node_modules/pkg/dist/index.d.ts": "",
-          "node_modules/pkg/src/index.ts": importer,
-          "node_modules/pkg/src/dep.ts": `export = "mapped";`,
-          "node_modules/pkg/src/local.ts": `export = "local";`,
-          ...installed,
-        };
-        await expectOutput(files, ["installed local", "mapped local"]);
-      },
-    );
+    test.each([
+      [{ baseUrl: "src" }, "installed"],
+      [{ paths: { "*": ["./src/*"] } }, "installed"],
+      [{ paths: { dep: ["./src/dep"], local: ["./src/local"] } }, "mapped"],
+    ])("a package's %j", async (compilerOptions, inJavaScript) => {
+      const files = {
+        "entry.js": `require("pkg/dist"); require("pkg/src");`,
+        "node_modules/pkg/tsconfig.json": { compilerOptions },
+        "node_modules/pkg/dist/index.js": importer,
+        "node_modules/pkg/dist/index.d.ts": "",
+        "node_modules/pkg/src/index.ts": importer,
+        "node_modules/pkg/src/dep.ts": `export = "mapped";`,
+        "node_modules/pkg/src/local.ts": `export = "local";`,
+        ...installed,
+      };
+      await expectOutput(files, [`${inJavaScript} local`, "mapped local"]);
+    });
+
+    test("a package's paths for itself and for a sibling", async () => {
+      const files = {
+        "entry.js": `require("pkg/dist/sub");`,
+        "node_modules/pkg/package.json": { name: "pkg", main: "dist/index.js" },
+        "node_modules/pkg/tsconfig.json": { compilerOptions: { paths: { pkg: ["./src"], dep: ["../dep/src"] } } },
+        "node_modules/pkg/dist/sub.js": `console.log(require("pkg"), require("dep"));`,
+        "node_modules/pkg/dist/index.js": `module.exports = "dist";`,
+        "node_modules/pkg/src/index.ts": `export = "mapped";`,
+        "node_modules/dep/src/index.ts": `export = "mapped";`,
+        ...installed,
+      };
+      await expectOutput(files, ["dist installed"]);
+    });
 
     test.each([
       ["tsconfig.json", "index.jsx"],

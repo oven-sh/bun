@@ -263,6 +263,9 @@ pub mod Runtime {
         // TODO: make this a bitset of all unsupported features
         pub lower_using: bool,
 
+        /// Only the bundler sets this: `__importSource` is in its runtime alone.
+        pub lower_import_source: bool,
+
         /// The printer escapes everything that is not ASCII.
         pub ascii_only: bool,
 
@@ -330,6 +333,7 @@ pub mod Runtime {
                 standard_decorators: false,
                 remove_cjs_module_wrapper: false,
                 lower_using: true,
+                lower_import_source: false,
                 ascii_only: false,
                 inline_script: false,
                 bundler_feature_flags: None,
@@ -856,14 +860,52 @@ impl From<js_ast::AssignTarget> for UsedAs {
     }
 }
 
+/// Which calls of "x" are removed. Set by `--drop`, and by the methods of `import.meta.hot` when HMR is off.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum DroppedCalls {
+    #[default]
+    None,
+    /// "x()", "x.a()", "x.a.b()" and "x[a]()"
+    All,
+    /// "x()", "x.call()" and "x.apply()"
+    Own,
+}
+
+impl DroppedCalls {
+    #[inline]
+    pub(crate) fn of_property(self, name: &[u8]) -> Self {
+        match (self, name) {
+            (Self::All, _) | (Self::Own, b"call" | b"apply") => self,
+            _ => Self::None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn of_computed_property(self, key: &Expr) -> Self {
+        match (self, key.data) {
+            // A name that is not ASCII
+            (Self::All, js_ast::ExprData::EString(_)) => self,
+            (Self::All, _) => Self::Own,
+            _ => Self::None,
+        }
+    }
+}
+
+/// What a define replaced, where that matters to the parent.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Substituted {
+    #[default]
+    None,
+    PropertyAccess,
+    /// With `--define q=document.querySelector`, "q()" is called on "document". Not so in esbuild.
+    NameWithPath,
+}
+
 /// What a visited expression tells its parent.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ExprOut {
-    /// "x()", "x.a()" and "x.a.b()" are removed. Set by `--drop`, and by the methods of
-    /// `import.meta.hot` when HMR is off.
-    pub(crate) call_must_be_replaced_with_undefined: bool,
-    /// With `--define q=document.querySelector`, "q()" is called on "document". Not so in esbuild.
-    pub(crate) is_defined_as_property_access: bool,
+    pub(crate) dropped_calls: DroppedCalls,
+    pub(crate) substituted: Substituted,
 }
 
 /// This function exists to tie all of these checks together in one place

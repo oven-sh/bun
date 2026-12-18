@@ -199,3 +199,10 @@ pub fn first_ty(args: &[Arg]) -> Option<Ty> {
         _ => None,
     })
 }
+
+pub fn type_args(args: &[Arg]) -> impl Iterator<Item = Ty> {
+    args.iter().filter_map(|arg| match arg {
+        Arg::Ty(it) => Some(*it),
+        _ => None,
+    })
+}

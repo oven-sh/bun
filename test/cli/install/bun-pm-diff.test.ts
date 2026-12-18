@@ -1031,6 +1031,13 @@ describe.concurrent("bun pm diff (canonical re-print)", () => {
     expect(exitCode).toBe(0);
   });
 
+  test.each(["undefined", "NaN"])("a file with `var %s` is unminified", async name => {
+    const filler = Array.from({ length: 80 }, (_, i) => `g(${i});`).join("");
+    const code = `function m(){var ${name}}function n(t){return t===undefined?NaN:1}${filler}`;
+    const { text } = await pretty({ "a/x.min.js": `${code}h(1);\n`, "b/x.min.js": `${code}h(2);\n` });
+    expect(text).toMatch(/\nx\.min\.js ─+ unminified \+1 -1\n/);
+  });
+
   test("a directive after a banner comment stays where it is written", async () => {
     const filler = Array.from({ length: 40 }, (_, i) => `n.p${i}=t+${i};`).join("");
     const long = (mul: number) => `module.exports=function(n,t){${filler}return n*${mul}};\n`;

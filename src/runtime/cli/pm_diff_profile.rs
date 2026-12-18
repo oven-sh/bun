@@ -7,7 +7,6 @@ use bun_ast::expr::Data as E;
 use bun_ast::stmt::Data as S;
 use bun_ast::{Binding, Expr, Stmt};
 use bun_core::StackCheck;
-use bun_core::strings::CodeUnits;
 
 /// One order-independent hash per symbol (indexed by `Ref::inner_index`); 0 when the symbol is never used.
 /// `None` if the tree is too deep to walk.
@@ -274,8 +273,8 @@ impl Walker {
                     if let (Some(k), Some(v)) = (&p.key, &p.value) {
                         // `{ name: sym }`: the key it is filed under says what `sym` is for.
                         if let E::EString(k) = &k.data {
-                            if let CodeUnits::U8(k) = k.code_units() {
-                                self.note(v, b':', k, 0);
+                            if k.is_utf8() {
+                                self.note(v, b':', k.slice8(), 0);
                             }
                         }
                     }

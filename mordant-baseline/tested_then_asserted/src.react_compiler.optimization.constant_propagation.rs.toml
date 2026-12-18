@@ -1,2 +1,0 @@
-[bun_react_compiler]
-"tested_then_asserted:src/react_compiler/optimization/constant_propagation.rs" = 2

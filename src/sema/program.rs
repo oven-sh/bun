@@ -27,7 +27,9 @@ use self::ambient_patterns::{AmbientPattern, PatternAugmentation};
 pub use self::ambient_patterns::{ImportAttribute, ImportAttributes, ModuleAttribute};
 pub use self::code_file::byte_range_of_node;
 pub use self::code_graph::*;
-pub use self::code_imports::{may_name_type_at_run_time, writes_out_options_without_type};
+pub use self::code_imports::{
+    has_unread_options, may_name_type_at_run_time, writes_out_options_without_type,
+};
 pub use self::code_load::CompileInputs;
 pub use self::earlier_outputs::{BuildFiles, package_around, written_by_build};
 pub use self::retire::{ModuleCell, ReadingTask, ReadingWithoutKeeping};
@@ -44,6 +46,7 @@ use crate::check::errors::{SuggestionLookup, is_close};
 use crate::check::spans::{Spans, skip_trivia, skip_trivia_back};
 use crate::components::Components;
 use crate::content_mapper::{self, DiagnosticDirective, ExternalDiagnostic, SpanMap};
+use crate::fold::slice_in;
 use crate::hir::{self, *};
 use crate::json::Json;
 use crate::resolve::{
@@ -160,14 +163,6 @@ const BYTES_PER_IDENTIFIER: u32 = 40;
 fn count_identifiers(hir: &hir::File) -> u32 {
     let tags = hir.exprs.iter().map(|it| it.kind.tag());
     tags.filter(|&tag| tag == ExprTag::Ident).count() as u32
-}
-
-/// Copies `list` into `arena`. An empty list allocates nothing.
-fn slice_in<'s, T: Copy>(list: &[T], arena: &'s Arena) -> &'s [T] {
-    if list.is_empty() {
-        return &[];
-    }
-    arena.alloc_slice_copy(list)
 }
 
 /// Calls `work(index, module)` for every module, in parallel on the host's threads. `index` doesn't
@@ -9551,6 +9546,13 @@ impl<'s> Files<'s> {
     /// themselves are in `options.problems`.
     pub fn program_problems(&self) -> &[Problem] {
         self.program_errors
+    }
+
+    /// See `Options::reports_files_outside_its_roots`.
+    pub fn has_files_outside_its_roots(&self) -> bool {
+        let included = self.include_errors.iter().map(|it| &it.3);
+        let mut problems = self.program_errors.iter().chain(included);
+        problems.any(|problem| matches!(problem.code, 6059 | 6307))
     }
 
     /// `GetIncludeProcessorDiagnostics`: errors about the inclusion of a file in the program,

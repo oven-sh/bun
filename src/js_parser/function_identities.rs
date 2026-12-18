@@ -9,7 +9,6 @@ use bun_ast::expr::Data;
 use bun_ast::stmt::Data as StmtData;
 use bun_ast::{self as ast, Expr, G, Ref, Stmt, StmtOrExpr, b::B};
 use bun_collections::HashMap;
-use bun_core::strings::CodeUnits;
 use bun_sort::SortByNumber;
 use bun_wyhash::Wyhash;
 
@@ -702,9 +701,10 @@ impl<'p, 'a, 'log> Walker<'p, 'a, 'log> {
     fn string(&mut self, string: &ast::E::EString) {
         let mut part = Some(string);
         while let Some(string) = part {
-            match string.code_units() {
-                CodeUnits::U8(utf8) => self.bytes(utf8),
-                CodeUnits::U16(utf16) => self.bytes(bun_core::slice_as_bytes(utf16)),
+            if string.is_utf8() {
+                self.bytes(string.slice8());
+            } else {
+                self.bytes(bun_core::slice_as_bytes(string.slice16()));
             }
             part = string.next.as_deref();
         }
@@ -883,9 +883,10 @@ impl<'p, 'a, 'log> Walker<'p, 'a, 'log> {
             if let (false, Some(Data::EString(name))) =
                 (is_computed, property.key.as_ref().map(|key| &key.data))
             {
-                match name.code_units() {
-                    CodeUnits::U8(utf8) => constructor.update(utf8),
-                    CodeUnits::U16(utf16) => constructor.update(bun_core::slice_as_bytes(utf16)),
+                if name.is_utf8() {
+                    constructor.update(name.slice8());
+                } else {
+                    constructor.update(bun_core::slice_as_bytes(name.slice16()));
                 }
             }
             if let Some(block) = block {
@@ -1345,8 +1346,7 @@ impl<'p, 'a, 'log> Walker<'p, 'a, 'log> {
                 // What is imported is a name, unless it is a chunk's path: that is a name a build gave it.
                 match &e.expr.data {
                     Data::EString(path)
-                        if let CodeUnits::U8(path) = path.code_units()
-                            && self.is_path_of_a_chunk(path) => {}
+                        if path.is_utf8() && self.is_path_of_a_chunk(path.slice8()) => {}
                     _ => self.key(&e.expr),
                 }
                 self.expr(&e.options);

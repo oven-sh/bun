@@ -7,7 +7,6 @@ use core::fmt;
 use crate::Loc;
 use bun_alloc::Arena as Bump;
 use bun_collections::VecExt;
-use bun_core::strings::CodeUnits;
 use bun_core::{self};
 
 use crate::{DebugOnlyDisabler, E, G, Op, Ref, Symbol};
@@ -590,7 +589,7 @@ impl Expr {
     #[inline]
     pub fn as_string_hash_utf8(&self, hash_fn: fn(&[u8]) -> u64) -> Option<u64> {
         match &self.data {
-            Data::EString(str) if let CodeUnits::U8(utf8) = str.code_units() => Some(hash_fn(utf8)),
+            Data::EString(str) if str.is_utf8() => Some(hash_fn(&str.data)),
             Data::EString(_) => {
                 debug_assert!(
                     false,
@@ -607,8 +606,8 @@ impl Expr {
     pub(crate) fn as_string_hash(&self, bump: &Bump, hash_fn: fn(&[u8]) -> u64) -> Option<u64> {
         match &self.data {
             Data::EString(str) => {
-                if let CodeUnits::U8(utf8) = str.code_units() {
-                    return Some(hash_fn(utf8));
+                if str.is_utf8() {
+                    return Some(hash_fn(&str.data));
                 }
                 let utf8_str = str.string(bump);
                 // bump-allocated, freed on reset
@@ -649,18 +648,30 @@ impl Expr {
                     *rotations_left -= 1;
                     return before.join_with_comma(join(op, last, b, rotations_left));
                 }
-
-                // "a op (b op c)" => "(a op b) op c"
-                // "a op (b op (c op d))" => "((a op b) op c) op d"
-                if let Some((left, right)) = operands_of(b, op) {
-                    *rotations_left -= 1;
-                    return join(op, join(op, a, left, rotations_left), right, rotations_left);
-                }
             }
-            binary(op, a, b)
+
+            // "a op (b op c)" => "(a op b) op c"
+            // "a op (b op (c op d))" => "((a op b) op c) op d"
+            let mut chain = bun_collections::smallvec::SmallVec::<[Expr; 8]>::new();
+            let mut first = b;
+            while let Some((left, right)) = operands_of(first, op) {
+                // Rotating only a part of "b" would add parentheses for each operand that joins it
+                if chain.len() as u32 == *rotations_left {
+                    return binary(op, a, b);
+                }
+                chain.push(right);
+                first = left;
+            }
+            *rotations_left -= chain.len() as u32;
+            let mut joined = binary(op, a, first);
+            while let Some(right) = chain.pop() {
+                joined = join(op, joined, right, rotations_left);
+            }
+            joined
         }
 
         // Rotating copies "b", so a chain that grows from the right would take quadratic memory.
+        // With this limit it gets parentheses once for every 128 operands.
         join(op, a, b, &mut 128)
     }
 
@@ -1478,14 +1489,6 @@ impl Data {
         }
     }
     #[inline]
-    pub fn e_binary_mut(&mut self) -> Option<&mut E::Binary> {
-        if let Data::EBinary(v) = self {
-            Some(&mut **v)
-        } else {
-            None
-        }
-    }
-    #[inline]
     pub fn e_class(&self) -> Option<StoreRef<E::Class>> {
         if let Data::EClass(v) = *self {
             Some(v)
@@ -1529,14 +1532,6 @@ impl Data {
     pub fn e_dot(&self) -> Option<StoreRef<E::Dot>> {
         if let Data::EDot(v) = *self {
             Some(v)
-        } else {
-            None
-        }
-    }
-    #[inline]
-    pub fn e_dot_mut(&mut self) -> Option<&mut E::Dot> {
-        if let Data::EDot(v) = self {
-            Some(&mut **v)
         } else {
             None
         }
@@ -2160,9 +2155,11 @@ impl Data {
             }
             Data::EString(e) => {
                 // Only the *first* rope segment is hashed.
-                match e.code_units() {
-                    CodeUnits::U8(utf8) => hasher.update(utf8),
-                    CodeUnits::U16(utf16) => hasher.update(bun_core::slice_as_bytes(utf16)),
+                let current: &E::String = e;
+                if current.is_utf8() {
+                    hasher.update(&current.data);
+                } else {
+                    hasher.update(bun_core::slice_as_bytes(current.slice16()));
                 }
                 hasher.update(b"\x00");
             }

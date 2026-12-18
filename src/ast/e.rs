@@ -2,11 +2,12 @@
 
 use core::cmp::Ordering;
 use core::fmt;
+use std::borrow::Cow;
 
 use bun_alloc::Arena as Bump;
 
 use bun_collections::{VecExt, index_sort};
-use bun_core::strings::{self, CodeUnits};
+use bun_core::strings;
 
 use crate::{Expr, ExprNodeIndex, ExprNodeList, G, OptionalChain, Ref, StoreRef};
 use bun_alloc::ArenaVecExt as _;
@@ -128,6 +129,10 @@ bitflags::bitflags! {
         ///   "var a = Object.freeze({b: 1}); delete (true ? a['b'] : a['b'])"
         /// ```
         const WAS_ORIGINALLY_DELETE_OF_IDENTIFIER_OR_PROPERTY_ACCESS = 1 << 1;
+
+        /// The `typeof X` that decorator metadata has in front of `X.name`. It is not a use of the
+        /// import `X`, which is not in the bundle if the linker binds `X.name` to an export.
+        const GUARDS_IMPORT_PROPERTY_USE = 1 << 2;
     }
 }
 
@@ -736,36 +741,8 @@ impl Number {
         }
     }
 
-    #[inline]
-    pub fn to_usize(self) -> usize {
-        self.to::<usize>()
-    }
-
-    pub(crate) fn to<T: NumberCast>(self) -> T {
-        let clamped = self.value().trunc().max(0.0).min(T::MAX_AS_F64);
-        T::from_f64(clamped)
-    }
-
     // `toJS` alias deleted — lives in `js_parser_jsc` extension trait.
 }
-
-/// Helper trait for `Number::to<T>()`.
-pub trait NumberCast: Copy {
-    const MAX_AS_F64: f64;
-    fn from_f64(v: f64) -> Self;
-}
-macro_rules! impl_number_cast {
-    ($($t:ty),*) => {$(
-        impl NumberCast for $t {
-            const MAX_AS_F64: f64 = {
-                let max = <$t>::MAX as f64;
-                if max > f64::MAX { f64::MAX } else { max }
-            };
-            #[inline] fn from_f64(v: f64) -> Self { v as $t }
-        }
-    )*};
-}
-impl_number_cast!(usize);
 
 pub struct BigInt {
     // Arena-owned slice (`StoreStr`: lifetime-erased arena ownership, bulk-freed
@@ -1539,6 +1516,7 @@ pub struct EString {
 /// What [`EString::data`] holds.
 #[derive(Clone, Copy)]
 pub enum StringContent {
+    /// Any bytes, as in a path. JavaScript sees [`EString::code_units`], which are the bytes only in ASCII.
     Utf8,
     Utf16,
     /// Set only by the TOML parser on a date/time literal (`data` is its
@@ -1626,14 +1604,6 @@ impl EString {
             )
         }
     }
-    /// UTF-8 or UTF-16, of this node alone: the rest of a rope is in `next`.
-    #[inline(always)]
-    pub fn code_units(&self) -> CodeUnits<'_> {
-        match self.content {
-            StringContent::Utf8 | StringContent::TomlDateTime(_) => CodeUnits::U8(self.slice8()),
-            StringContent::Utf16 => CodeUnits::U16(self.slice16()),
-        }
-    }
     /// Const constructor for `'static` literals (Prefill globals).
     pub const fn from_static(data: &'static [u8]) -> Self {
         Self {
@@ -1672,7 +1642,8 @@ impl EString {
         // (reinterpreted as bytes) and the **u16 element count**. Safe-cast the
         // full `2*len` byte view, then reslice to the first `len` bytes — same
         // pointer/length pair as the old raw-slice construction, without an
-        // `unsafe` block. Consumers re-slice via `code_units`.
+        // `unsafe` block. Consumers must check `is_utf16` and re-slice via
+        // `slice16`.
         let bytes = &bun_core::slice_as_bytes(data)[..data.len()];
         Self {
             data: Str::new(bytes),
@@ -1696,10 +1667,10 @@ impl EString {
     }
     /// Ensure `data` is UTF-8 (transcode from UTF-16 rope if needed).
     pub fn to_utf8(&mut self, bump: &Bump) {
-        let CodeUnits::U16(utf16) = self.code_units() else {
+        if !self.is_utf16() {
             return;
-        };
-        let v = strings::to_utf8_alloc(utf16);
+        }
+        let v = strings::to_utf8_alloc(self.slice16());
         self.data = Str::new(bump.alloc_slice_copy(&v));
         self.content = StringContent::Utf8;
     }
@@ -1735,9 +1706,10 @@ impl EString {
     }
 
     pub fn eql_bytes(&self, other: &[u8]) -> bool {
-        match self.code_units() {
-            CodeUnits::U8(utf8) => strings::eql_long(utf8, other),
-            CodeUnits::U16(utf16) => strings::utf16_eql_string(utf16, other),
+        if self.is_utf8() {
+            strings::eql_long(&self.data, other)
+        } else {
+            strings::utf16_eql_string(self.slice16(), other)
         }
     }
 
@@ -1775,6 +1747,7 @@ impl EString {
             return;
         }
         self.data = Str::new(self.flatten_rope(bump));
+        self.rope_len = self.data.len() as u32;
         self.next = None;
     }
 
@@ -1784,8 +1757,7 @@ impl EString {
             return Flattened::Borrowed(self);
         }
         let mut copy = self.shallow_clone();
-        copy.data = Str::new(self.flatten_rope(bump));
-        copy.next = None;
+        copy.resolve_rope_if_needed(bump);
         Flattened::Owned(copy)
     }
 
@@ -1795,33 +1767,61 @@ impl EString {
         bytes.extend_from_slice(&self.data);
         let mut str_ = self.next;
         while let Some(part) = str_ {
+            // The rest of a character, or of a surrogate pair, can meet the start of one
+            if let [0x80..=0xBF, ..] | [0xED, 0xB0..=0xBF, ..] = *part.get().data {
+                return bump.alloc_slice_copy(&self.wtf8());
+            }
             bytes.extend_from_slice(&part.get().data);
             str_ = part.get().next;
         }
         bytes.into_bump_slice()
     }
 
+    fn rope_parts(&self) -> impl Iterator<Item = &[u8]> {
+        debug_assert!(self.is_utf8());
+        core::iter::successors(Some(self), |part| part.next.as_deref()).map(EString::slice8)
+    }
+
+    /// The value in JavaScript, which is what the printer writes.
+    pub fn code_units(&self) -> Cow<'_, [u16]> {
+        if self.is_utf16() {
+            return Cow::Borrowed(self.slice16());
+        }
+        (self.rope_parts())
+            .flat_map(strings::wtf8_decoded_units)
+            .collect()
+    }
+
+    /// [`Self::code_units`] in the one encoding that has the same bytes for the same value.
+    pub fn wtf8(&self) -> Cow<'_, [u8]> {
+        if self.is_utf16() || !self.rope_parts().all(strings::is_valid_utf8) {
+            return Cow::Owned(strings::wtf16_to_wtf8(&self.code_units()));
+        }
+        match self.next {
+            None => Cow::Borrowed(self.slice8()),
+            Some(_) => self.rope_parts().flatten().copied().collect(),
+        }
+    }
+
     /// Return UTF-8 bytes, transcoding if UTF-16.
     /// The transcode allocates via the global arena then copies into `bump`.
     pub fn string<'b>(&self, bump: &'b Bump) -> &'b [u8] {
-        match self.code_units() {
+        if self.is_utf8() {
             // `self.data` is arena-owned with the same lifetime as `bump`;
             // StoreStr re-borrows under that contract.
-            CodeUnits::U8(_) => self.data.slice(),
-            CodeUnits::U16(utf16) => {
-                let v = strings::to_utf8_alloc(utf16);
-                bump.alloc_slice_copy(&v)
-            }
+            self.data.slice()
+        } else {
+            let v = strings::to_utf8_alloc(self.slice16());
+            bump.alloc_slice_copy(&v)
         }
     }
 
     pub(crate) fn string_cloned<'b>(&self, bump: &'b Bump) -> &'b [u8] {
-        match self.code_units() {
-            CodeUnits::U8(utf8) => bump.alloc_slice_copy(utf8),
-            CodeUnits::U16(utf16) => {
-                let v = strings::to_utf8_alloc(utf16);
-                bump.alloc_slice_copy(&v)
-            }
+        if self.is_utf8() {
+            bump.alloc_slice_copy(&self.data)
+        } else {
+            let v = strings::to_utf8_alloc(self.slice16());
+            bump.alloc_slice_copy(&v)
         }
     }
 
@@ -1829,9 +1829,10 @@ impl EString {
         if self.is_blank() {
             return 0;
         }
-        match self.code_units() {
-            CodeUnits::U8(utf8) => bun_wyhash::hash(utf8),
-            CodeUnits::U16(utf16) => bun_wyhash::hash(bun_core::slice_as_bytes(utf16)),
+        if self.is_utf8() {
+            bun_wyhash::hash(&self.data)
+        } else {
+            bun_wyhash::hash(bun_core::slice_as_bytes(self.slice16()))
         }
     }
 }
@@ -1840,8 +1841,8 @@ impl EString {
 // Ordering / equality / rope-mutation helpers.
 impl EString {
     pub fn is_identifier(&mut self, bump: &Bump) -> bool {
-        if let CodeUnits::U16(utf16) = self.code_units() {
-            return crate::lexer_tables::is_identifier_utf16(utf16);
+        if !self.is_utf8() {
+            return crate::lexer_tables::is_identifier_utf16(self.slice16());
         }
         crate::lexer_tables::is_identifier(self.slice(bump))
     }
@@ -1851,36 +1852,50 @@ impl EString {
     #[inline]
     pub fn order(&self, other: &EString) -> Ordering {
         debug_assert!(self.is_utf8() == other.is_utf8());
-        match self.code_units() {
-            CodeUnits::U8(utf8) => strings::order(utf8, &other.data),
-            CodeUnits::U16(utf16) => strings::order_t(utf16, other.slice16()),
-        }
-    }
-
-    pub fn javascript_length(&self) -> Option<u32> {
-        if self.rope_len > 0 {
-            // We only support ascii ropes for now
-            return Some(self.rope_len);
-        }
-        match self.code_units() {
-            CodeUnits::U8(utf8) if !strings::is_all_ascii(utf8) => None,
-            CodeUnits::U8(ascii) => Some(ascii.len() as u32),
-            CodeUnits::U16(utf16) => Some(utf16.len() as u32),
-        }
-    }
-
-    // `eql`, split by operand type.
-    pub fn eql_string(&self, other: &EString) -> bool {
         if self.is_utf8() {
-            if other.is_utf8() {
-                strings::eql_long(&self.data, &other.data)
-            } else {
-                strings::utf16_eql_string(other.slice16(), &self.data)
-            }
-        } else if other.is_utf8() {
-            strings::utf16_eql_string(self.slice16(), &other.data)
+            strings::order_utf16(&self.data, &other.data)
         } else {
-            self.slice16() == other.slice16()
+            strings::order_t(self.slice16(), other.slice16())
+        }
+    }
+
+    pub fn javascript_length(&self) -> u32 {
+        if self.is_utf16() {
+            return self.slice16().len() as u32;
+        }
+        let length = |part| match strings::is_all_ascii(part) {
+            true => part.len(),
+            false => strings::wtf8_decoded_units(part).count(),
+        };
+        self.rope_parts().map(length).sum::<usize>() as u32
+    }
+
+    /// Of a rope, only the first part is read.
+    pub fn code_unit_at(&self, index: usize) -> Option<u16> {
+        if self.is_utf16() {
+            return self.slice16().get(index).copied();
+        }
+        let start = self.data.get(..=index)?;
+        if strings::is_all_ascii(start) {
+            return Some(start[index].into());
+        }
+        strings::wtf8_decoded_units(&self.data).nth(index)
+    }
+
+    /// `===` of two strings that are not ropes.
+    pub fn eql_string(&self, other: &EString) -> bool {
+        match (self.is_utf8(), other.is_utf8()) {
+            (true, true) => {
+                self.data == other.data
+                    || (!strings::is_all_ascii(&self.data)
+                        && !strings::is_all_ascii(&other.data)
+                        && self.order(other).is_eq())
+            }
+            (true, false) => {
+                strings::wtf8_decoded_units(&self.data).eq(other.slice16().iter().copied())
+            }
+            (false, true) => other.eql_string(self),
+            (false, false) => self.slice16() == other.slice16(),
         }
     }
 
@@ -1946,20 +1961,24 @@ fn array_sorter_is_less_than(lhs: &Expr, rhs: &Expr) -> Ordering {
 
 impl fmt::Display for EString {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let quoted = |part: &EString, f: &mut fmt::Formatter<'_>| match part.code_units() {
-            CodeUnits::U8(utf8) => write!(f, "\"{}\"", bstr::BStr::new(utf8)),
-            CodeUnits::U16(utf16) => write!(f, "\"{}\"", bun_core::fmt::utf16(utf16)),
-        };
         f.write_str("E.String")?;
         if self.next.is_none() {
             f.write_str("(")?;
-            quoted(self, f)?;
+            if self.is_utf8() {
+                write!(f, "\"{}\"", bstr::BStr::new(&self.data))?;
+            } else {
+                write!(f, "\"{}\"", bun_core::fmt::utf16(self.slice16()))?;
+            }
             f.write_str(")")?;
         } else {
             f.write_str("(rope: [")?;
             let mut it: Option<&EString> = Some(self);
             while let Some(part) = it {
-                quoted(part, f)?;
+                if part.is_utf8() {
+                    write!(f, "\"{}\"", bstr::BStr::new(&part.data))?;
+                } else {
+                    write!(f, "\"{}\"", bun_core::fmt::utf16(part.slice16()))?;
+                }
                 it = part.next.as_deref();
                 if it.is_some() {
                     f.write_str(" ")?;
@@ -2031,13 +2050,8 @@ pub enum TemplateContents {
     Raw(Str),
 }
 impl TemplateContents {
-    /// `None` for raw or UTF-16 contents.
-    #[inline]
-    pub(crate) fn cooked_utf8(&self) -> Option<&EString> {
-        match self {
-            TemplateContents::Cooked(c) if c.is_utf8() => Some(c),
-            _ => None,
-        }
+    pub(crate) fn is_utf8(&self) -> bool {
+        matches!(self, TemplateContents::Cooked(c) if c.is_utf8())
     }
 
     bun_core::enum_unwrap!(pub TemplateContents, Cooked => fn cooked / cooked_mut -> EString);
@@ -2059,7 +2073,7 @@ impl Template {
     /// "`a${'b'}c`" => "`abc`"
     pub fn fold(&mut self, bump: &Bump, loc: crate::Loc) -> Expr {
         if self.tag.is_some()
-            || matches!(&self.head, TemplateContents::Cooked(head) if !head.is_utf8())
+            || (matches!(self.head, TemplateContents::Cooked(_)) && !self.head.cooked().is_utf8())
         {
             // we only fold utf-8/ascii for now
             // `self` is Store/arena-allocated, so capturing its address as a

@@ -152,6 +152,18 @@ describe("bundler", () => {
     },
   });
 
+  itBundled("compile/ExternalReExportAsJSON+bytecode", {
+    compile: true,
+    format: "esm",
+    bytecode: true,
+    external: ["pkg"],
+    files: {
+      "/entry.ts": `import { config } from "./barrel"; console.log(config.a);`,
+      "/barrel.ts": `export { default as config } from "pkg/a.jsonc" with { type: "json" };`,
+    },
+    runtimeFiles: { "/node_modules/pkg/a.jsonc": `{ /* comment */ "a": 1 }` },
+    run: { stdout: "1", setCwd: true },
+  });
   itBundled("compile/CopyLoaderAndBytes", {
     compile: true,
     files: {
@@ -166,6 +178,15 @@ describe("bundler", () => {
     },
     loader: { ".json": "copy" },
     run: { stdout: "1 3 62" },
+  });
+  itBundled("compile/CopyLoaderUnknownExtension", {
+    compile: true,
+    files: {
+      "/entry.ts": `import path from "./a.dat"; console.log(await Bun.file(path).text());`,
+      "/a.dat": `throw 1`,
+    },
+    loader: { ".dat": "copy" },
+    run: { stdout: "throw 1" },
   });
   for (const bytecode of [false, true]) {
     itBundled(`compile/CopyLoaderStaticImports${bytecode ? "+bytecode" : ""}`, {
@@ -382,6 +403,31 @@ describe("bundler", () => {
         "/async-mod.ts": `export const value = await Promise.resolve(99);`,
       },
       stdout: "value: 99",
+    },
+    {
+      // The only `await` outside of a function is the `await init_config()` that the linker writes.
+      name: "AwaitOfWrappedImport",
+      files: {
+        "/entry.ts": `
+          import { value } from "./config.ts";
+          if (false) await 0;
+          import("./config.ts").then(config => console.log(value, config.value));
+        `,
+        "/config.ts": `export const value = await Promise.resolve(99);`,
+      },
+      stdout: "99 99",
+    },
+    {
+      // Bun looks for a server in the default export once the entry point has been evaluated.
+      name: "AwaitOfWrappedEntryPoint",
+      files: {
+        "/entry.ts": `
+          globalThis.load = () => import("./entry.ts");
+          await new Promise(setImmediate);
+          export default { get fetch() { console.log("evaluated"); process.exit(0); } };
+        `,
+      },
+      stdout: "evaluated",
     },
     {
       // Multiple dynamic imports: several separate modules in the graph,

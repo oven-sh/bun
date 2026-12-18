@@ -3229,8 +3229,8 @@ describe("the receive windows that state reports (RFC 9113 §6.9.1)", () => {
     });
   });
 
-  // node counts the bytes of a frame as they arrive: [400, 65135] and 65135 between the two reads.
-  test("count a DATA frame when its header arrives", async () => {
+  /** Sends a 1,000-byte DATA frame in two writes. Reads the windows between the two reads of the server, and after them. */
+  async function frameInTwoReads() {
     using peer = await serverWithOpenStream();
     const { c, stream, session } = peer;
     const frame = encodeFrame(FrameType.DATA, 0, 1, Buffer.alloc(1000, 0x61));
@@ -3240,10 +3240,23 @@ describe("the receive windows that state reports (RFC 9113 §6.9.1)", () => {
     const between = { delivered: chunk.length, ...windows(session, stream) };
     c.send(frame.subarray(9 + 400));
     await peer.served();
-    const after = { ...windows(session, stream), updates: [peer.updates(0), peer.updates(1)] };
-    expect({ between, after }).toEqual({
-      between: { delivered: 400, session: [1000, 65535 - 1000], streams: [65535 - 1000] },
-      after: { session: [1000, 65535 - 1000], streams: [65535 - 1000], updates: [[], []] },
+    return { between, after: { ...windows(session, stream), updates: [peer.updates(0), peer.updates(1)] } };
+  }
+
+  test("count a DATA frame that arrives in two reads once", async () => {
+    expect((await frameInTwoReads()).after).toEqual({
+      session: [1000, 65535 - 1000],
+      streams: [65535 - 1000],
+      updates: [[], []],
+    });
+  });
+
+  // Reads [1000, 64535] and 64535: the engine counts a frame when its header arrives (#43949).
+  test.todo("count the bytes of a DATA frame as they arrive", async () => {
+    expect((await frameInTwoReads()).between).toEqual({
+      delivered: 400,
+      session: [400, 65535 - 400],
+      streams: [65535 - 400],
     });
   });
 

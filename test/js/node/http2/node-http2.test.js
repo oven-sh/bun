@@ -2641,16 +2641,16 @@ describe("the receive windows in Http2Session#state and Http2Stream#state", () =
   ])(
     "setLocalWindowSize() moves the session and not the stream: %s",
     async (_, steps, [effectiveLocalWindowSize, effectiveRecvDataLength, localWindowSize]) => {
+      const received = Promise.withResolvers();
       const server = http2.createServer();
       server.on("stream", stream => {
-        stream.on("error", () => {});
+        stream.on("error", received.reject);
         stream.respond({ ":status": 200 });
         stream.write(Buffer.alloc(1000, "a"));
       });
       await once(server.listen(0, "127.0.0.1"), "listening");
       const client = http2.connect(`http://127.0.0.1:${server.address().port}`);
       try {
-        const received = Promise.withResolvers();
         client.on("error", received.reject);
         await once(client, "connect");
         let req;

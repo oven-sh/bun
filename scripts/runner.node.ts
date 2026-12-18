@@ -2475,16 +2475,12 @@ interface RemappedTrace {
 function makeFolderOfThisUser(folder: string, execPath: string) {
   // The owner, SYSTEM and Administrators.
   const rights = ["S-1-3-4", "S-1-5-18", "S-1-5-32-544"].map(sid => `*${sid}:(OI)(CI)F`);
-  const run = (name: string, ...args: string[]) => {
-    const program = join(process.env.SystemRoot ?? "C:\\Windows", "System32", `${name}.exe`);
-    const { status, stdout, stderr } = spawnSync(program, args, { encoding: "utf8", windowsHide: true });
-    if (status !== 0) throw new Error(`${name} failed for ${folder}: ${stderr || stdout}`);
-    return stdout;
-  };
-  // What an administrator makes belongs to all of them.
-  const [, sid] = run("whoami", "/user", "/fo", "csv", "/nh").match(/"(S-[\d-]+)"/)!;
-  run("icacls", folder, "/setowner", `*${sid}`);
-  run("icacls", folder, "/inheritance:r", "/grant:r", ...rights);
+  const icacls = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "icacls.exe");
+  const { status, stdout, stderr } = spawnSync(icacls, [folder, "/inheritance:r", "/grant:r", ...rights], {
+    encoding: "utf8",
+    windowsHide: true,
+  });
+  if (status !== 0) throw new Error(`icacls failed for ${folder}: ${stderr || stdout}`);
   checkThatBunUses(folder, execPath);
 }
 

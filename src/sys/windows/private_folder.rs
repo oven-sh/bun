@@ -69,12 +69,6 @@ const RIGHTS_TO_REPLACE: Rights = Rights {
     counts_inherit_only: false,
 };
 
-/// To make a folder in a folder.
-const RIGHT_TO_ADD_FOLDERS: Rights = Rights {
-    mask: FILE_ADD_SUBDIRECTORY | win32::GENERIC_WRITE | GENERIC_ALL,
-    counts_inherit_only: false,
-};
-
 #[repr(C)]
 struct ServiceSid {
     revision: u8,
@@ -202,77 +196,6 @@ impl TokenSid {
     }
 }
 
-/// The owner and the access list of a file.
-struct Security {
-    /// What the other two point into.
-    _descriptor: Vec<u64>,
-    owner: PSID,
-    dacl: *mut c_void,
-}
-
-impl Security {
-    fn read(handle: HANDLE) -> Option<Security> {
-        let mut needed: DWORD = 0;
-        let mut buffer = vec![0u64; 128];
-        // SAFETY: the buffer is writable for the length given.
-        let is_read = unsafe {
-            GetKernelObjectSecurity(
-                handle,
-                OWNER_AND_DACL,
-                buffer.as_mut_ptr().cast(),
-                size_of_val(&buffer[..]) as DWORD,
-                &raw mut needed,
-            )
-        } != 0;
-        if !is_read {
-            buffer.resize((needed as usize).div_ceil(8), 0);
-        }
-        let descriptor: *mut c_void = buffer.as_mut_ptr().cast();
-        let (mut owner, mut dacl, mut is_present, mut is_defaulted): (
-            PSID,
-            *mut c_void,
-            BOOL,
-            BOOL,
-        ) = (null_mut(), null_mut(), 0, 0);
-        // SAFETY: `buffer` holds `needed` bytes; what the two getters hand out points into it, and it lives as long as the result.
-        let is_read = unsafe {
-            (is_read
-                || GetKernelObjectSecurity(
-                    handle,
-                    OWNER_AND_DACL,
-                    descriptor,
-                    needed,
-                    &raw mut needed,
-                ) != 0)
-                && GetSecurityDescriptorOwner(descriptor, &raw mut owner, &raw mut is_defaulted)
-                    != 0
-                && GetSecurityDescriptorDacl(
-                    descriptor,
-                    &raw mut is_present,
-                    &raw mut dacl,
-                    &raw mut is_defaulted,
-                ) != 0
-        };
-        (is_read && !owner.is_null() && is_present != 0 && !dacl.is_null()).then_some(Security {
-            _descriptor: buffer,
-            owner,
-            dacl,
-        })
-    }
-
-    /// `None` for one that can't be read.
-    fn entries(&self) -> impl Iterator<Item = Option<*mut Ace>> {
-        // SAFETY: `dacl` is a valid ACL, which begins with this header.
-        let count = unsafe { (*self.dacl.cast::<Acl>()).count };
-        (0..count).map(|index| {
-            let mut ace: *mut Ace = null_mut();
-            // SAFETY: `dacl` is a valid ACL and `ace` a valid out-param.
-            let is_found = unsafe { GetAce(self.dacl, index.into(), &raw mut ace) } != 0;
-            is_found.then_some(ace)
-        })
-    }
-}
-
 struct User {
     sid: TokenSid,
     /// The AppContainer that the process runs in. It can only open what lets in both: the user and the container.
@@ -319,17 +242,61 @@ impl User {
 
     /// Whether the file belongs to somebody trusted, and nobody else has one of `rights` to it.
     fn alone_has(&self, rights: Rights, handle: HANDLE) -> bool {
-        let Some(security) = Security::read(handle) else {
-            return false;
+        let mut needed: DWORD = 0;
+        let mut buffer = vec![0u64; 128];
+        // SAFETY: the buffer is writable for the length given.
+        let is_read = unsafe {
+            GetKernelObjectSecurity(
+                handle,
+                OWNER_AND_DACL,
+                buffer.as_mut_ptr().cast(),
+                size_of_val(&buffer[..]) as DWORD,
+                &raw mut needed,
+            )
+        } != 0;
+        if !is_read {
+            buffer.resize((needed as usize).div_ceil(8), 0);
+        }
+        let descriptor: *mut c_void = buffer.as_mut_ptr().cast();
+        let (mut owner, mut dacl, mut is_present, mut is_defaulted): (
+            PSID,
+            *mut c_void,
+            BOOL,
+            BOOL,
+        ) = (null_mut(), null_mut(), 0, 0);
+        // SAFETY: `buffer` holds `needed` bytes; what the two getters hand out points into it, and it lives to the end of this function.
+        let is_read = unsafe {
+            (is_read
+                || GetKernelObjectSecurity(
+                    handle,
+                    OWNER_AND_DACL,
+                    descriptor,
+                    needed,
+                    &raw mut needed,
+                ) != 0)
+                && GetSecurityDescriptorOwner(descriptor, &mut owner, &mut is_defaulted) != 0
+                && GetSecurityDescriptorDacl(
+                    descriptor,
+                    &mut is_present,
+                    &mut dacl,
+                    &mut is_defaulted,
+                ) != 0
         };
-        // SAFETY: `owner` is the SID of a descriptor that the system handed over.
-        if !unsafe { self.trusts(security.owner) } {
+        if !is_read || owner.is_null() || is_present == 0 || dacl.is_null() {
             return false;
         }
-        security.entries().all(|ace| {
-            let Some(ace) = ace else {
+        // SAFETY: `owner` is the SID of a descriptor that the system handed over.
+        if !unsafe { self.trusts(owner) } {
+            return false;
+        }
+        // SAFETY: `dacl` is a valid ACL, which begins with this header.
+        let count = unsafe { (*dacl.cast::<Acl>()).count };
+        (0..count).all(|index| {
+            let mut ace: *mut Ace = null_mut();
+            // SAFETY: `dacl` is a valid ACL and `ace` a valid out-param.
+            if unsafe { GetAce(dacl, index.into(), &mut ace) } == 0 {
                 return false;
-            };
+            }
             // SAFETY: every entry begins with its kind and its flags.
             let (kind, flags) = unsafe { ((*ace).kind, (*ace).flags) };
             if ACCESS_DENIED_ACES.contains(&kind)
@@ -343,27 +310,6 @@ impl User {
                     (*ace).mask & rights.mask == 0
                         || self.may_have_access((&raw mut (*ace).sid).cast())
                 }
-        })
-    }
-
-    /// Whether the folder at `path` is known to be where it is: others can't add one to the folder that it is in, or it belongs to
-    /// this user or to Windows, or profiles are in it.
-    fn is_in_place(&self, path: &[u8], folder: HANDLE, parent: HANDLE) -> bool {
-        self.alone_has(RIGHT_TO_ADD_FOLDERS, parent)
-            || self.is_owned_by_user_or_windows(folder)
-            || super::getenv_w(bun_core::wstr!("USERPROFILE")).is_some_and(|profile| {
-                let profile = bun_core::strings::to_utf8_alloc(&profile);
-                bun_paths::dirname(&profile[..]).is_some_and(|it| it.eq_ignore_ascii_case(path))
-            })
-    }
-
-    fn is_owned_by_user_or_windows(&self, handle: HANDLE) -> bool {
-        Security::read(handle).is_some_and(|security| {
-            let windows = (&raw const TRUSTED_INSTALLER).cast_mut().cast();
-            [self.sid.as_ptr(), windows]
-                .into_iter()
-                // SAFETY: all are valid SIDs.
-                .any(|sid| unsafe { EqualSid(security.owner, sid) } != 0)
         })
     }
 
@@ -482,37 +428,28 @@ impl User {
         self.alone_has(RIGHTS_TO_CHANGE, folder.handle.as_raw_handle())
     }
 
-    /// Whether only trusted accounts can rename or remove the folders that `folder` is in, and each is known to be in its place.
+    /// Whether only trusted accounts can rename or remove the folders that `folder` is in.
     fn alone_can_replace_parents_of(&self, folder: &Folder) -> bool {
         if !self.alone_can_unmount(&folder.path, &folder.handle) {
             return false;
         }
-        let sharing = SHARE_ALL_BUT_DELETION | win32::FILE_SHARE_DELETE;
-        let mut inner: Option<(&[u8], OwnedHandle)> = None;
-        for path in bun_paths::ancestors(&folder.path[..]).skip(1) {
-            let Some(handle) = Folder::open_for(win32::READ_CONTROL, sharing, path) else {
-                return false;
-            };
-            // The root of a drive or a volume can't be renamed.
-            let rights = match bun_paths::dirname(path).is_none() || is_root_of_volume(&handle) {
-                true => RIGHTS_TO_REPLACE_ENTRIES,
-                false => RIGHTS_TO_REPLACE,
-            };
-            let (inner_path, inner_handle) = match &inner {
-                Some((path, handle)) => (*path, handle),
-                None => (&folder.path[..], &folder.handle),
-            };
-            let is_closed = self.alone_has(rights, handle.as_raw_handle())
-                && self.alone_can_unmount(path, &handle)
-                && self.is_in_place(
-                    inner_path,
-                    inner_handle.as_raw_handle(),
-                    handle.as_raw_handle(),
-                );
+        let mut parent = bun_paths::dirname(&folder.path[..]);
+        while let Some(path) = parent {
+            parent = bun_paths::dirname(path);
+            let sharing = SHARE_ALL_BUT_DELETION | win32::FILE_SHARE_DELETE;
+            let is_closed =
+                Folder::open_for(win32::READ_CONTROL, sharing, path).is_some_and(|handle| {
+                    // The root of a drive or a volume can't be renamed.
+                    let rights = match parent.is_none() || is_root_of_volume(&handle) {
+                        true => RIGHTS_TO_REPLACE_ENTRIES,
+                        false => RIGHTS_TO_REPLACE,
+                    };
+                    self.alone_has(rights, handle.as_raw_handle())
+                        && self.alone_can_unmount(path, &handle)
+                });
             if !is_closed {
                 return false;
             }
-            inner = Some((path, handle));
         }
         true
     }
@@ -522,17 +459,11 @@ impl User {
     fn alone_can_redirect(&self, path: &[u8], links_left: u32) -> bool {
         let path = bun_paths::Path::resolve(&[path]);
         let ancestors: Vec<&[u8]> = bun_paths::ancestors(&path[..]).collect();
-        let mut parent: Option<OwnedHandle> = None;
         // From the root on, so that there is no link in front of the first one that is found.
         for &entry in ancestors.iter().rev() {
             let Some(handle) = Folder::open_entry(entry) else {
                 return false;
             };
-            if let Some(parent) = &parent
-                && !self.is_in_place(entry, handle.as_raw_handle(), parent.as_raw_handle())
-            {
-                return false;
-            }
             if is_plain_folder(&handle) {
                 let rights = match bun_paths::dirname(entry) {
                     None => RIGHTS_TO_REPLACE_ENTRIES,
@@ -541,7 +472,6 @@ impl User {
                 if !self.alone_has(rights, handle.as_raw_handle()) {
                     return false;
                 }
-                parent = Some(handle);
                 continue;
             }
             if !self.alone_has(RIGHTS_TO_CHANGE, handle.as_raw_handle()) {
@@ -555,7 +485,6 @@ impl User {
                 if !self.alone_has(RIGHTS_TO_REPLACE_ENTRIES, root.as_raw_handle()) {
                     return false;
                 }
-                parent = Some(root);
                 continue;
             }
             let mut buf = bun_paths::path_buffer_pool::get();

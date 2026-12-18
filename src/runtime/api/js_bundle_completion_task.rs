@@ -1065,6 +1065,15 @@ impl JSBundleCompletionTask {
 
         transpiler.configure_from_tsconfig();
         transpiler.configure_defines()?;
+        if !config.jsx.development {
+            transpiler.options.force_node_env = options::ForceNodeEnv::Unspecified;
+            transpiler.options.jsx.development = false;
+        }
+        if config.react_fast_refresh && transpiler.options.production {
+            let message = &b"reactFastRefresh requires development: true"[..];
+            (transpiler.log()).add_error(None, bun_ast::Loc::EMPTY, message);
+            return Err(bun_bundler::Error::BuildFailed);
+        }
 
         // After configure_defines(): downloading the target reads proxy/TLS settings from the loaded env.
         transpiler.options.compile_target_builtins = match &config.compile {

@@ -2,8 +2,9 @@ use bun_sort::SortByNumber;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::mal_prelude::*;
-use bun_ast::{ImportKind, ImportRecord, StmtData, StmtOrExpr};
+use bun_ast::{DependencyTarget, ImportKind, ImportRecord, StmtData, StmtOrExpr};
 use bun_collections::{AutoBitSet, HashMap, StringHashMap, VecExt};
+use bun_hash::{FxHashMap, FxHashSet};
 use bun_sema::components::strongly_connected_components;
 use bun_threading::Guarded;
 
@@ -605,6 +606,8 @@ impl<'a> Trial<'a> {
 struct LoadTimeReads {
     /// Per file: the id of its part 0. The id of a part is that plus its index.
     first_part_id: Vec<u32>,
+    /// From this id on, each stands for a `DependencyTarget::Symbol`: a hoisted part that names its declarations.
+    first_symbol_id: u32,
     file_of_part: Vec<IndexInt>,
     /// `Hoisted` also for a part that does not run where it prints.
     effects: Vec<LoadEffect>,
@@ -617,6 +620,8 @@ struct ReadsScratch {
     /// Per part of the chunk that is not hoisted: the index of its run.
     position: Vec<u32>,
     visited: Vec<bool>,
+    /// Per symbol: the file of the first search that came to it.
+    first_file: Vec<IndexInt>,
 }
 
 impl ReadsScratch {
@@ -624,6 +629,7 @@ impl ReadsScratch {
         ReadsScratch {
             position: vec![u32::MAX; reads.effects.len()],
             visited: vec![false; reads.effects.len()],
+            first_file: vec![u32::MAX; reads.effects.len() - reads.first_symbol_id as usize],
         }
     }
 }
@@ -639,53 +645,63 @@ impl LoadTimeReads {
             first_part_id.push(file_of_part.len() as u32);
             file_of_part.resize(file_of_part.len() + parts.len(), file as IndexInt);
         }
-        let parts_len = file_of_part.len();
+        let first_symbol_id = file_of_part.len() as u32;
 
-        let for_each_live_part = |each: &mut dyn FnMut(usize, u32, &bun_ast::Part)| {
-            for source_index in c.graph.reachable_files.iter() {
-                let file = source_index.get() as usize;
-                if !c.graph.files_live.is_set(file) || css[file].is_some() {
+        let mut effects = vec![LoadEffect::Hoisted; file_of_part.len()];
+        // An id, and one of its dependents.
+        let mut edges: Vec<(u32, u32)> = Vec::new();
+        let mut id_of_symbol: FxHashMap<(IndexInt, u32), u32> = FxHashMap::default();
+        let mut seen = FxHashSet::default();
+        for source_index in c.graph.reachable_files.iter() {
+            let file = source_index.get() as usize;
+            if !c.graph.files_live.is_set(file) || css[file].is_some() {
+                continue;
+            }
+            for (part_index, part) in all_parts[file].as_slice().iter().enumerate() {
+                if !c.graph.parts_live[file].is_set(part_index) {
                     continue;
                 }
-                for (part_index, part) in all_parts[file].as_slice().iter().enumerate() {
-                    if c.graph.parts_live[file].is_set(part_index) {
-                        each(file, first_part_id[file] + part_index as u32, part);
+                let id = first_part_id[file] + part_index as u32;
+                // A wrapped file runs when it is called, and a namespace object prints ahead of every file.
+                if flags[file].wrap == Wrap::None
+                    && file as u32 != Index::RUNTIME.value()
+                    && part_index as u32 != bun_ast::NAMESPACE_EXPORT_PART_INDEX
+                {
+                    effects[id as usize] = LoadEffect::of(part);
+                }
+                for dependency in part.dependencies.iter() {
+                    let other = dependency.source_index.get();
+                    let mut dependent = id;
+                    if let DependencyTarget::Symbol(symbol) = dependency.target {
+                        dependent = *id_of_symbol.entry((other, symbol)).or_insert_with(|| {
+                            file_of_part.push(other);
+                            file_of_part.len() as u32 - 1
+                        });
+                        edges.push((dependent, id));
                     }
+                    let parts = c.graph.unseen_parts_of(dependency, &mut seen).iter();
+                    edges.extend(parts.map(|it| (first_part_id[other as usize] + it, dependent)));
                 }
             }
-        };
+        }
+        effects.resize(file_of_part.len(), LoadEffect::Hoisted);
 
-        let mut effects = vec![LoadEffect::Hoisted; parts_len];
-        let mut dependents_start: Vec<u32> = vec![0; parts_len + 2];
-        for_each_live_part(&mut |file, id, part| {
-            // A wrapped file runs when it is called, and a namespace object prints ahead of every file.
-            if flags[file].wrap == Wrap::None
-                && file as u32 != Index::RUNTIME.value()
-                && id - first_part_id[file] != bun_ast::NAMESPACE_EXPORT_PART_INDEX
-            {
-                effects[id as usize] = LoadEffect::of(part);
-            }
-            for dependency in part.dependencies.iter() {
-                let to =
-                    first_part_id[dependency.source_index.get() as usize] + dependency.part_index;
-                dependents_start[to as usize + 2] += 1;
-            }
-        });
+        let mut dependents_start: Vec<u32> = vec![0; file_of_part.len() + 2];
+        for &(id, _) in &edges {
+            dependents_start[id as usize + 2] += 1;
+        }
         for i in 2..dependents_start.len() {
             dependents_start[i] += dependents_start[i - 1];
         }
-        let mut dependents: Vec<u32> = vec![0; dependents_start[parts_len + 1] as usize];
-        for_each_live_part(&mut |_, id, part| {
-            for dependency in part.dependencies.iter() {
-                let to =
-                    first_part_id[dependency.source_index.get() as usize] + dependency.part_index;
-                dependents[dependents_start[to as usize + 1] as usize] = id;
-                dependents_start[to as usize + 1] += 1;
-            }
-        });
+        let mut dependents: Vec<u32> = vec![0; edges.len()];
+        for (id, dependent) in edges {
+            dependents[dependents_start[id as usize + 1] as usize] = dependent;
+            dependents_start[id as usize + 1] += 1;
+        }
 
         LoadTimeReads {
             first_part_id,
+            first_symbol_id,
             file_of_part,
             effects,
             dependents_start,
@@ -726,7 +742,11 @@ impl LoadTimeReads {
         &self,
         c: &LinkerContext,
         runs: &[PartRun],
-        ReadsScratch { position, visited }: &mut ReadsScratch,
+        ReadsScratch {
+            position,
+            visited,
+            first_file,
+        }: &mut ReadsScratch,
     ) -> bool {
         self.for_each_part_backward(c, runs, |run_index, id| {
             position[id as usize] = run_index;
@@ -736,18 +756,27 @@ impl LoadTimeReads {
         // `import` statements are hoisted, so a file that a part can name does not print between two parts of its file.
         let mut queue: Vec<u32> = Vec::new();
         let is_broken = self.for_each_part_backward(c, runs, |run_index, written| {
+            let file = self.file_of_part[written as usize];
             queue.push(written);
             while let Some(id) = queue.pop() {
                 for &dependent in self.dependents_of(id) {
                     if self.effects[dependent as usize] == LoadEffect::Evaluates {
                         if position[dependent as usize] < run_index
-                            && self.file_of_part[dependent as usize]
-                                != self.file_of_part[written as usize]
+                            && self.file_of_part[dependent as usize] != file
                         {
                             return true;
                         }
                     } else if !visited[dependent as usize] {
-                        visited[dependent as usize] = true;
+                        // A search passes over the readers in its own file, so a symbol takes one from a second file.
+                        if let Some(symbol) = dependent.checked_sub(self.first_symbol_id) {
+                            let first = core::mem::replace(&mut first_file[symbol as usize], file);
+                            if first == file {
+                                continue;
+                            }
+                            visited[dependent as usize] = first != u32::MAX;
+                        } else {
+                            visited[dependent as usize] = true;
+                        }
                         queue.push(dependent);
                     }
                 }
@@ -759,6 +788,7 @@ impl LoadTimeReads {
             false
         });
         visited.fill(false);
+        first_file.fill(u32::MAX);
         is_broken
     }
 }

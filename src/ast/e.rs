@@ -2,6 +2,7 @@
 
 use core::cmp::Ordering;
 use core::fmt;
+use std::borrow::Cow;
 
 use bun_alloc::Arena as Bump;
 
@@ -1534,6 +1535,7 @@ pub struct EString {
 /// What [`EString::data`] holds.
 #[derive(Clone, Copy)]
 pub enum StringContent {
+    /// Any bytes, as in a path. JavaScript sees [`EString::code_units`], which are the bytes only in ASCII.
     Utf8,
     Utf16,
     /// Set only by the TOML parser on a date/time literal (`data` is its
@@ -1764,6 +1766,7 @@ impl EString {
             return;
         }
         self.data = Str::new(self.flatten_rope(bump));
+        self.rope_len = self.data.len() as u32;
         self.next = None;
     }
 
@@ -1773,8 +1776,7 @@ impl EString {
             return Flattened::Borrowed(self);
         }
         let mut copy = self.shallow_clone();
-        copy.data = Str::new(self.flatten_rope(bump));
-        copy.next = None;
+        copy.resolve_rope_if_needed(bump);
         Flattened::Owned(copy)
     }
 
@@ -1784,10 +1786,40 @@ impl EString {
         bytes.extend_from_slice(&self.data);
         let mut str_ = self.next;
         while let Some(part) = str_ {
+            // The rest of a character, or of a surrogate pair, can meet the start of one
+            if let [0x80..=0xBF, ..] | [0xED, 0xB0..=0xBF, ..] = *part.get().data {
+                return bump.alloc_slice_copy(&self.wtf8());
+            }
             bytes.extend_from_slice(&part.get().data);
             str_ = part.get().next;
         }
         bytes.into_bump_slice()
+    }
+
+    fn rope_parts(&self) -> impl Iterator<Item = &[u8]> {
+        debug_assert!(self.is_utf8());
+        core::iter::successors(Some(self), |part| part.next.as_deref()).map(EString::slice8)
+    }
+
+    /// The value in JavaScript, which is what the printer writes.
+    pub fn code_units(&self) -> Cow<'_, [u16]> {
+        if self.is_utf16() {
+            return Cow::Borrowed(self.slice16());
+        }
+        (self.rope_parts())
+            .flat_map(strings::wtf8_decoded_units)
+            .collect()
+    }
+
+    /// [`Self::code_units`] in the one encoding that has the same bytes for the same value.
+    pub fn wtf8(&self) -> Cow<'_, [u8]> {
+        if self.is_utf16() || !self.rope_parts().all(strings::is_valid_utf8) {
+            return Cow::Owned(strings::wtf16_to_wtf8(&self.code_units()));
+        }
+        match self.next {
+            None => Cow::Borrowed(self.slice8()),
+            Some(_) => self.rope_parts().flatten().copied().collect(),
+        }
     }
 
     /// Return UTF-8 bytes, transcoding if UTF-16.
@@ -1840,38 +1872,49 @@ impl EString {
     pub fn order(&self, other: &EString) -> Ordering {
         debug_assert!(self.is_utf8() == other.is_utf8());
         if self.is_utf8() {
-            strings::order(&self.data, &other.data)
+            strings::order_utf16(&self.data, &other.data)
         } else {
             strings::order_t(self.slice16(), other.slice16())
         }
     }
 
-    pub fn javascript_length(&self) -> Option<u32> {
-        if self.rope_len > 0 {
-            // We only support ascii ropes for now
-            return Some(self.rope_len);
+    pub fn javascript_length(&self) -> u32 {
+        if self.is_utf16() {
+            return self.slice16().len() as u32;
         }
-        if self.is_utf8() {
-            if !strings::is_all_ascii(&self.data) {
-                return None;
-            }
-            return Some(self.data.len() as u32);
-        }
-        Some(self.slice16().len() as u32)
+        let length = |part| match strings::is_all_ascii(part) {
+            true => part.len(),
+            false => strings::wtf8_decoded_units(part).count(),
+        };
+        self.rope_parts().map(length).sum::<usize>() as u32
     }
 
-    // `eql`, split by operand type.
+    /// Of a rope, only the first part is read.
+    pub fn code_unit_at(&self, index: usize) -> Option<u16> {
+        if self.is_utf16() {
+            return self.slice16().get(index).copied();
+        }
+        let start = self.data.get(..=index)?;
+        if strings::is_all_ascii(start) {
+            return Some(start[index].into());
+        }
+        strings::wtf8_decoded_units(&self.data).nth(index)
+    }
+
+    /// `===` of two strings that are not ropes.
     pub fn eql_string(&self, other: &EString) -> bool {
-        if self.is_utf8() {
-            if other.is_utf8() {
-                strings::eql_long(&self.data, &other.data)
-            } else {
-                strings::utf16_eql_string(other.slice16(), &self.data)
+        match (self.is_utf8(), other.is_utf8()) {
+            (true, true) => {
+                self.data == other.data
+                    || (!strings::is_all_ascii(&self.data)
+                        && !strings::is_all_ascii(&other.data)
+                        && self.order(other).is_eq())
             }
-        } else if other.is_utf8() {
-            strings::utf16_eql_string(self.slice16(), &other.data)
-        } else {
-            self.slice16() == other.slice16()
+            (true, false) => {
+                strings::wtf8_decoded_units(&self.data).eq(other.slice16().iter().copied())
+            }
+            (false, true) => other.eql_string(self),
+            (false, false) => self.slice16() == other.slice16(),
         }
     }
 

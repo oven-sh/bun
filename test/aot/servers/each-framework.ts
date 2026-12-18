@@ -334,7 +334,6 @@ async function askAgainAndAgain(origins: string[], servers: Server[], times: num
 export function testFramework(framework: string) {
   const servers = serversOf(framework);
   const entry = `./all/${framework}.ts`;
-  // The bundler inlines process.env.NODE_ENV and defaults it to "development", which would make Express put stack traces into its answers.
   const flags = ["--define", 'process.env.NODE_ENV="production"', "--target=bun"];
   afterAll(() => dir[Symbol.dispose]());
 

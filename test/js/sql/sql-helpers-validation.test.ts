@@ -325,6 +325,67 @@ test("Bun.SQL does not depend on globalThis.Array", async () => {
   expect(exitCode).toBe(0);
 });
 
+// `query.setText()` hands the native query to any program, so its methods cannot trust their arguments.
+// A child makes the calls: in a build with assertions, a method that trusts its argument aborts the process.
+test.concurrent.each(["postgres", "mysql"])(
+  "%s: describeResult() of the native query rejects what is not the number of a result",
+  async adapter => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+          const sql = new Bun.SQL("${adapter}://bun_sql_test@127.0.0.1:1/bun_sql_test", { max: 1 });
+          const handle = sql\`select 1\`.setText("select 1");
+          const outcomes = {};
+          for (const [label, ...args] of [
+            ["no argument"],
+            ["undefined", undefined],
+            ["null", null],
+            ["boolean", true],
+            ["string", "0"],
+            ["object", {}],
+            ["bigint", 0n],
+            ["symbol", Symbol()],
+            ["negative", -1],
+            ["fraction", 0.5],
+            ["NaN", NaN],
+            ["a number that no result has", 0],
+          ]) {
+            try {
+              outcomes[label] = handle.describeResult(...args);
+            } catch (error) {
+              outcomes[label] = error.code;
+            }
+          }
+          console.log(JSON.stringify(outcomes));
+        `,
+      ],
+      env: bunEnv,
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout: stdout && JSON.parse(stdout), stderr }).toEqual({
+      stdout: {
+        "no argument": "ERR_INVALID_ARG_TYPE",
+        "undefined": "ERR_INVALID_ARG_TYPE",
+        "null": "ERR_INVALID_ARG_TYPE",
+        "boolean": "ERR_INVALID_ARG_TYPE",
+        "string": "ERR_INVALID_ARG_TYPE",
+        "object": "ERR_INVALID_ARG_TYPE",
+        "bigint": "ERR_INVALID_ARG_TYPE",
+        "symbol": "ERR_INVALID_ARG_TYPE",
+        "negative": "ERR_OUT_OF_RANGE",
+        "fraction": "ERR_OUT_OF_RANGE",
+        "NaN": "ERR_OUT_OF_RANGE",
+        "a number that no result has": null,
+      },
+      stderr: "",
+    });
+    expect(exitCode).toBe(0);
+  },
+);
+
 test("line and column of a PostgresError are PostgreSQL's fields or absent, never a place in a JavaScript source", async () => {
   await using sql = new SQL("postgres://bun_sql_test@127.0.0.1:1/bun_sql_test", { max: 2 });
   const madeByTheClient = await sql.unsafe("begin").catch(e => e);

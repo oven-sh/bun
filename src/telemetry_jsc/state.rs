@@ -293,10 +293,12 @@ impl VmState {
         if self.flush_waiters.borrow().is_empty() {
             self.stop_waiting_for_exports();
         }
+        let mut result = Ok(());
         for (_, mut promise) in ready {
-            promise.resolve(self.global(), JSValue::UNDEFINED)?;
+            let resolved = promise.resolve(self.global(), JSValue::UNDEFINED);
+            result = result.and(resolved);
         }
-        Ok(())
+        result
     }
 
     fn stop_waiting_for_exports(&self) {

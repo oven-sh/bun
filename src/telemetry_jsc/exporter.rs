@@ -798,13 +798,20 @@ impl Exporter for JsExporter {
 
     /// No microtask runs: the queue also holds the program's, which `process.exit()` has cut off.
     fn export_now(&self, payload: &ExportPayload) -> ExportResult {
-        match (self.owner_state()).map(|state| self.deliver(state, payload)) {
-            Some(Ok(Delivery::Settled(result))) => result,
-            Some(Ok(Delivery::Pending(_))) => {
+        let Some(state) = self.owner_state() else {
+            return ExportResult::Abandoned;
+        };
+        // The termination that ended the call for an earlier batch.
+        if state.global().has_exception() {
+            return ExportResult::Abandoned;
+        }
+        match self.deliver(state, payload) {
+            Ok(Delivery::Settled(result)) => result,
+            Ok(Delivery::Pending(_)) => {
                 warn_of_pending_export();
                 ExportResult::Failure
             }
-            Some(Err(_)) | None => ExportResult::Abandoned,
+            Err(_) => ExportResult::Abandoned,
         }
     }
 

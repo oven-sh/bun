@@ -316,6 +316,171 @@ describe.each(["open", "fsync"])("Utf8Stream closes each file that reopen() open
   });
 });
 
+const waits: Record<string, (stream: any, flush: () => void, write: (text: string) => void) => unknown> = {
+  "flush() while the file opens": (_, flush) => flush(),
+  "two calls while the file opens": (_, flush) => {
+    flush();
+    flush();
+  },
+  "flush() while reopen() opens a file": async (stream, flush) => {
+    await once(stream, "ready");
+    stream.reopen();
+    flush();
+  },
+  "flush() in a 'ready' listener": (stream, flush) => stream.once("ready", flush),
+  "flush() of an open file": async (stream, flush) => {
+    await once(stream, "ready");
+    flush();
+  },
+  "flush() while the file opens, then write()": (_, flush, write) => {
+    flush();
+    write("text");
+  },
+  "flush() and end() while the file opens": (stream, flush) => {
+    flush();
+    stream.end();
+  },
+};
+
+describe.each(["utf8", "buffer"])("Utf8Stream.flush() with nothing to write, contentMode: %p", contentMode => {
+  describe.each([false, true])("sync: %p", sync => {
+    test.each(Object.keys(waits).flatMap(name => [0, 10].map(minLength => [name, minLength] as const)))(
+      "%s, minLength: %d",
+      async (name, minLength) => {
+        using dir = tempDir("utf8-stream-flush", {});
+        const dest = join(String(dir), "file");
+        const sizes: number[] = [];
+        const calls: number[] = [];
+        const stream = new Utf8Stream({
+          dest,
+          sync,
+          contentMode,
+          minLength,
+          fs: {
+            write(fd: number, data: any, ...rest: any[]) {
+              sizes.push(data.length);
+              return (fs.write as any)(fd, data, ...rest);
+            },
+            writeSync(fd: number, data: any, ...rest: any[]) {
+              sizes.push(data.length);
+              return (fs.writeSync as any)(fd, data, ...rest);
+            },
+          },
+        });
+        const close = once(stream, "close");
+        const flushed: Promise<unknown>[] = [];
+        const flush = () => {
+          const call = calls.push(0) - 1;
+          const { promise, resolve, reject } = Promise.withResolvers<void>();
+          flushed.push(promise);
+          stream.flush((error?: Error) => {
+            calls[call]++;
+            error ? reject(error) : resolve();
+          });
+        };
+        let text = "";
+        await waits[name](stream, flush, part => {
+          text += part;
+          stream.write(contentMode === "buffer" ? Buffer.from(part) : part);
+        });
+        if (flushed.length === 0) await once(stream, "ready");
+        await Promise.all(flushed);
+        if (!name.includes("end()")) stream.end();
+        await close;
+        expect(calls).toEqual(calls.map(() => 1));
+        expect(sizes).not.toContain(0);
+        expect(fs.readFileSync(dest, "utf8")).toBe(text);
+      },
+    );
+  });
+});
+
+test("Utf8Stream calls the callback of flush() if a 'ready' listener destroys it", async () => {
+  using dir = tempDir("utf8-stream-flush-destroy", {});
+  const stream = new Utf8Stream({ dest: join(String(dir), "file"), sync: false });
+  stream.on("error", () => {});
+  const close = new Promise(resolve => stream.once("close", resolve));
+  stream.once("ready", () => stream.destroy());
+  let calls = 0;
+  await new Promise<void>(resolve => {
+    stream.flush(() => {
+      calls++;
+      resolve();
+    });
+  });
+  await close;
+  expect(calls).toBe(1);
+});
+
+describe.each([false, true])("Utf8Stream.end() after reopen(), sync: %p", sync => {
+  test.each(["while a write runs", "in a 'write' listener", "while the file opens", "while a file opens that fails"])(
+    "%s",
+    async when => {
+      using dir = tempDir("utf8-stream-reopen-end", {});
+      const dest = join(String(dir), "file");
+      let fails = false;
+      const refuse = () => Object.assign(new Error("no such file"), { code: "ENOENT" });
+      const stream = new Utf8Stream({
+        dest,
+        sync,
+        fs: {
+          open: (path: string, flags: string, mode: number, callback: (error: Error | null, fd?: number) => void) =>
+            fails ? setImmediate(callback, refuse()) : fs.open(path, flags, mode, callback),
+          openSync(path: string, flags: string, mode: number) {
+            if (fails) throw refuse();
+            return fs.openSync(path, flags, mode);
+          },
+        },
+      });
+      stream.on("error", () => {});
+      await once(stream, "ready");
+      const close = new Promise(resolve => stream.once("close", resolve));
+      const reopenAndEnd = () => {
+        try {
+          stream.reopen();
+        } catch {
+          // With sync: true reopen() itself throws.
+        }
+        stream.end();
+      };
+      fails = when.endsWith("fails");
+      if (when === "in a 'write' listener") stream.once("write", reopenAndEnd);
+      if (!when.startsWith("while a file") && when !== "while the file opens") stream.write("text");
+      if (when !== "in a 'write' listener") reopenAndEnd();
+      await close;
+      expect(fs.readFileSync(dest, "utf8")).toBe(when.includes("write") ? "text" : "");
+    },
+  );
+});
+
+test("Utf8Stream.reopen() keeps the file open if open() gives its number again", async () => {
+  using dir = tempDir("utf8-stream-same-number", {});
+  const dest = join(String(dir), "file");
+  const fd = fs.openSync(dest, "a");
+  const closed: number[] = [];
+  const stream = new Utf8Stream({
+    dest,
+    sync: false,
+    fs: {
+      open: (..._: any[]) => setImmediate(_.at(-1), null, fd),
+      close(fd: number, callback: (error?: Error | null) => void) {
+        closed.push(fd);
+        fs.close(fd, callback);
+      },
+    },
+  });
+  await once(stream, "ready");
+  stream.reopen();
+  await once(stream, "ready");
+  stream.write("text");
+  await once(stream, "drain");
+  expect(closed).toEqual([]);
+  stream.end();
+  await once(stream, "close");
+  expect(closed).toEqual([fd]);
+  expect(fs.readFileSync(dest, "utf8")).toBe("text");
+});
+
 test.skipIf(isWindows)("Utf8Stream.destroy() gives up a write that waits for a full pipe", async () => {
   using dir = tempDir("utf8-stream-pipe", {});
   const path = join(String(dir), "pipe");

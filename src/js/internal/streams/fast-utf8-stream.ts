@@ -97,6 +97,8 @@ class Utf8Stream extends EventEmitter {
   #writing = false;
   #ending = false;
   #reopening = false;
+  // The files of reopen() calls that came while one was being opened.
+  #filesToOpen: any[] = [];
   #asyncDrainScheduled = false;
   #flushPending = 0;
   #flushInProgress = 0;
@@ -296,14 +298,12 @@ class Utf8Stream extends EventEmitter {
       throw $ERR_INVALID_STATE("Utf8Stream is destroyed");
     }
 
-    if (this.#opening) {
-      this.once("ready", () => {
-        if (!this.#destroyed) this.reopen(file);
-      });
+    if (this.#ending) {
       return;
     }
 
-    if (this.#ending) {
+    if (this.#opening) {
+      this.#filesToOpen.push(file);
       return;
     }
 
@@ -328,17 +328,11 @@ class Utf8Stream extends EventEmitter {
       throw $ERR_INVALID_STATE("Utf8Stream is destroyed");
     }
 
-    if (this.#opening) {
-      this.once("ready", () => {
-        if (!this.#destroyed) this.end();
-      });
-      return;
-    }
-
     if (this.#ending) {
       return;
     }
 
+    // While a file is opened or written, what comes next goes on with it.
     this.#ending = true;
 
     if (this.#writing) {
@@ -495,13 +489,7 @@ class Utf8Stream extends EventEmitter {
 
     if (this.#destroyed) {
       this.#writing = false;
-      if (this.#flushPending > 0) {
-        if (this.#len === 0) {
-          this.#scheduleDrain();
-        } else {
-          this.emit("error", $ERR_INVALID_STATE("Utf8Stream is destroyed"));
-        }
-      }
+      this.#settleFlushOfDestroyed();
       return;
     }
 
@@ -512,8 +500,7 @@ class Utf8Stream extends EventEmitter {
     const len = this.#len;
     if (this.#reopening) {
       this.#writing = false;
-      this.#reopening = false;
-      this.reopen();
+      this.#openFile(this.#file);
     } else if (len > 0 && (len > this.#minLength || this.#flushPending)) {
       this.#actualWrite();
     } else if (this.#ending) {
@@ -567,9 +554,14 @@ class Utf8Stream extends EventEmitter {
             if (this.listenerCount("error") > 0) {
               this.emit("error", err);
             }
+            this.#finishEnding();
           });
         } else {
-          this.emit("error", err);
+          try {
+            this.emit("error", err);
+          } finally {
+            if (!this.#openNextFile()) this.#finishEnding();
+          }
         }
         return;
       }
@@ -584,7 +576,7 @@ class Utf8Stream extends EventEmitter {
       this.#writing = false;
 
       // Here and not in a 'ready' listener, so that it happens once for each file that was opened.
-      if (previousFd !== -1) {
+      if (previousFd !== -1 && previousFd !== fd) {
         this.#fs.close(previousFd, err => {
           if (err) this.emit("error", err);
         });
@@ -597,15 +589,18 @@ class Utf8Stream extends EventEmitter {
       }
 
       if (this.#destroyed) {
+        this.#settleFlushOfDestroyed();
         return;
       }
 
-      // start
-      if (!this.#writing && (this.#len > this.#minLength || this.#flushPending)) {
+      // Do not emit 'drain' if a 'ready' listener started a write:
+      // #release() will emit the real 'drain' when that write completes.
+      if (this.#writing || this.#openNextFile()) return;
+      if (this.#len > 0 && (this.#len > this.#minLength || this.#flushPending)) {
         this.#actualWrite();
-      } else if (reopening && !this.#writing) {
-        // Do not emit 'drain' if a 'ready' listener started a write:
-        // #release() will emit the real 'drain' when that write completes.
+      } else if (this.#ending) {
+        this.#finishEnding();
+      } else if (reopening || this.#flushPending) {
         process.nextTick(() => this.#emitDrain());
       }
     };
@@ -632,6 +627,15 @@ class Utf8Stream extends EventEmitter {
     }
   }
 
+  #openNextFile() {
+    if (this.#filesToOpen.length === 0 || this.#destroyed || this.#writing) return false;
+    const file = this.#filesToOpen.shift();
+    if (file) this.#file = file;
+    this.#reopening = true;
+    this.#openFile(this.#file);
+    return true;
+  }
+
   #scheduleDrain() {
     if (this.#sync) {
       if (!this.#asyncDrainScheduled) {
@@ -653,8 +657,18 @@ class Utf8Stream extends EventEmitter {
     this.emit("drain");
   }
 
+  // The data that a flush() waits for is written, or destroy() has dropped it.
+  #settleFlushOfDestroyed() {
+    if (this.#flushPending === 0) return;
+    if (this.#len === 0) {
+      this.#scheduleDrain();
+    } else {
+      this.emit("error", $ERR_INVALID_STATE("Utf8Stream is destroyed"));
+    }
+  }
+
   #finishEnding() {
-    if (!this.#ending || this.#writing || this.#destroyed) return;
+    if (!this.#ending || this.#writing || this.#destroyed || this.#fd === -1) return;
     if (this.#len > 0) {
       this.#actualWrite();
       return;
@@ -845,8 +859,7 @@ class Utf8Stream extends EventEmitter {
     process.nextTick(() => {
       if (this.#destroyed || this.#writing) return;
       if (this.#reopening) {
-        this.#reopening = false;
-        this.reopen();
+        this.#openFile(this.#file);
       } else if (this.#ending) {
         this.#finishEnding();
       } else if (this.#len > 0 && (this.#len > this.#minLength || this.#flushPending)) {
@@ -1014,6 +1027,15 @@ class Utf8Stream extends EventEmitter {
     this.once("error", onError);
   }
 
+  #startFlush() {
+    if (this.#writing) return;
+    if (this.#len > 0) {
+      this.#actualWrite();
+    } else {
+      process.nextTick(() => this.#emitDrain());
+    }
+  }
+
   #flushBuffer(cb: FlushCallback | null) {
     validateFunction(cb, "cb");
 
@@ -1036,16 +1058,7 @@ class Utf8Stream extends EventEmitter {
       this.#callFlushCallbackOnDrain(cb);
     }
 
-    if (this.#writing) {
-      return;
-    }
-
-    if (this.#bufs.length === 0) {
-      this.#bufs.push([]);
-      this.#lens.push(0);
-    }
-
-    this.#actualWrite();
+    this.#startFlush();
   }
 
   #flushUtf8(cb: FlushCallback | null) {
@@ -1070,15 +1083,7 @@ class Utf8Stream extends EventEmitter {
       this.#callFlushCallbackOnDrain(cb);
     }
 
-    if (this.#writing) {
-      return;
-    }
-
-    if (this.#bufs.length === 0) {
-      this.#bufs.push("");
-    }
-
-    this.#actualWrite();
+    this.#startFlush();
   }
 
   #writeBuffer(data) {

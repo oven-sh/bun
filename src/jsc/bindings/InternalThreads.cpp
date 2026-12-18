@@ -26,7 +26,6 @@ JSC_DEFINE_HOST_FUNCTION(jsIsOnSpawnedThread, (JSGlobalObject * globalObject, Ca
     return JSValue::encode(jsBoolean(globalObject->vm().isThreadVM()));
 }
 
-
 JSC_DEFINE_HOST_FUNCTION(jsIsThreadEnding, (JSGlobalObject * globalObject, CallFrame*))
 {
     return JSValue::encode(jsBoolean(Bun__JSThreads__isEnding(WebCore::clientData(globalObject->vm())->bunVM)));

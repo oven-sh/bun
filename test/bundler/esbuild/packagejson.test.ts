@@ -818,6 +818,9 @@ describe("bundler", () => {
   for (const [name, importer, specifier, json, loaded] of [
     ["SubpathKeyWithoutDot", "../entry", "pkg/lib/a", { browser: { "lib/a": "./shim" } }, "pkg/shim"],
     ["SubpathMissingAddon", "../entry", "pkg/lib/b.node", { browser: { "lib/b.node": false } }, ""],
+    ["SubpathMissingAddonAtRoot", "../entry", "pkg/b.node", { browser: { "b.node": false } }, ""],
+    ["SubpathMissingAtRoot", "../entry", "pkg/b", { browser: { b: "./shim" } }, "pkg/shim"],
+    ["SubpathFolderWithoutIndex", "../entry", "pkg/lib", { browser: { lib: "./shim" } }, "pkg/shim"],
     ["SubpathThatDoesNotExist", "../entry", "pkg/lib/b", { browser: { "./lib/b.js": "./shim" } }, "pkg/shim"],
     ["SubpathToPackage", "../entry", "pkg/lib/a", { browser: { "./lib/a": "dep" } }, "dep/index"],
     ["SubpathToMissingPackage", "../entry", "pkg/lib/a", { browser: { "./lib/a": "missing" } }, "pkg/lib/a"],
@@ -855,6 +858,7 @@ describe("bundler", () => {
     ["Remapped", "pkg/crypto", { crypto: "./web.js" }, "crypto"],
     ["Scoped", "@scope/pkg/crypto", { crypto: false }, "crypto"],
     ["Folder", "pkg/fs", { fs: false }, "fs/index"],
+    ["WithDot", "pkg/socket.io", { "socket.io": false }, "socket.io"],
     ["WithSlash", "pkg/fs/promises", { "fs/promises": false }, "fs/promises"],
     ["BesideFileKey", "pkg/crypto", { crypto: false, "./crypto.js": "./web.js" }, "web"],
     ["ScopedBesideFileKey", "@scope/pkg/crypto", { crypto: false, "./crypto.js": "./web.js" }, "web"],
@@ -870,7 +874,10 @@ describe("bundler", () => {
       files: Object.fromEntries([
         ["/entry.js", `require("${specifier}")`],
         [`${dir}/package.json`, JSON.stringify({ browser })],
-        ...["crypto", "fs/index", "fs/promises", "web"].map(it => [`${dir}/${it}.js`, `console.log("${it}")`]),
+        ...["crypto", "fs/index", "fs/promises", "socket.io", "web"].map(it => [
+          `${dir}/${it}.js`,
+          `console.log("${it}")`,
+        ]),
       ]),
       run: { stdout: loaded },
     });

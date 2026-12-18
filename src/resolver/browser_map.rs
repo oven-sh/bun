@@ -118,11 +118,12 @@ impl Resolver<'_> {
         })
     }
 
-    /// Unlike in esbuild, the key "crypto" is for that module and not for "pkg/crypto".
+    /// Unlike in esbuild, the key "crypto" is for that module and not for a "pkg/crypto" that exists.
     pub(crate) fn check_browser_map_for_subpath(
         &mut self,
         dir: DirInfoRef,
         abs_path: &[u8],
+        kind: bun_ast::ImportKind,
     ) -> Option<Remapped> {
         let remapped = self.check_browser_map(dir, abs_path, BrowserPathKind::AbsolutePath)?;
         let scope = dir.get_enclosing_browser_scope()?;
@@ -133,6 +134,7 @@ impl Resolver<'_> {
             || extensions.iter().any(|ext| path.ends_with(ext))
             // "lib/a" is a path, and "fs/promises" a module.
             || (strings::contains_char(path, b'/') && !Alias::has(path, bun_ast::Target::Node, Cfg::default()))
+            || !self.load_as_file_or_directory(abs_path, kind, &mut Default::default()).is_success()
         {
             return Some(remapped);
         }

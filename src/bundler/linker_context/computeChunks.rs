@@ -287,7 +287,8 @@ pub(crate) fn compute_chunks<'a>(
         );
     }
     this.copied_css_stubs = this.find_copied_css_stubs()?;
-    if code_splitting && this.options.fold_chunks {
+    // With `await_classes`, this is the second time.
+    if code_splitting && this.options.fold_chunks && this.graph.await_classes.is_empty() {
         let min_chunk_size = this.options.min_chunk_size;
         merge_small_chunks(this, temp, min_chunk_size)?;
     }
@@ -336,8 +337,12 @@ pub(crate) fn compute_chunks<'a>(
                         if has_no_script || !contributes_code.is_set(source_index.get() as usize) {
                             continue;
                         }
-                        let js_chunk_key =
-                            temp.alloc_slice_copy(entry_bits.bytes(this.graph.entry_points.len()));
+                        let await_class = this.graph.await_class(source_index.get());
+                        let js_chunk_key = temp.alloc_slice_copy(&Chunk::key(
+                            entry_bits,
+                            this.graph.entry_points.len(),
+                            await_class,
+                        ));
                         let js_chunk_entry = js_chunks.get_or_put(js_chunk_key);
 
                         if !js_chunk_entry.found_existing {
@@ -346,6 +351,7 @@ pub(crate) fn compute_chunks<'a>(
                                     && ast_targets[source_index.get() as usize] == Target::Browser;
                             *js_chunk_entry.value_ptr = Chunk {
                                 entry_bits: entry_bits.clone()?,
+                                await_class,
                                 entry_point: chunk::EntryPoint::non_entry_point(
                                     source_index.get(),
                                     0,

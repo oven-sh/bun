@@ -226,6 +226,9 @@ pub mod linker_context {
     #[path = "findAsyncImports.rs"]
     pub(crate) mod find_async_imports;
 
+    #[path = "findAwaitedChunks.rs"]
+    pub(crate) mod find_awaited_chunks;
+
     #[path = "startAsyncModulesInPlace.rs"]
     pub(crate) mod start_async_modules_in_place;
 

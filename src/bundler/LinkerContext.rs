@@ -64,6 +64,7 @@ use crate::linker_context::start_async_modules_in_place::Placements;
 // do_step5 / create_exports_for_file are inherent methods on LinkerContext (see
 // `linker_context/doStep5.rs`), not free functions — no item re-export.
 pub(crate) use crate::linker_context::compute_cross_chunk_dependencies::compute_cross_chunk_dependencies;
+use crate::linker_context::find_awaited_chunks::find_awaited_chunks;
 pub(crate) use crate::linker_context::generate_chunks_in_parallel::generate_chunks_in_parallel;
 pub(crate) use crate::linker_context::rename_symbols_in_chunk::rename_symbols_in_chunk;
 
@@ -737,6 +738,16 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
 
         if FeatureFlags::HELP_CATCH_MEMORY_ISSUES {
             self.check_for_memory_corruption();
+        }
+
+        if let Some(await_classes) = find_awaited_chunks(self, &mut chunks)? {
+            self.graph.await_classes = await_classes;
+            for chunk_index in self.graph.files.items_entry_point_chunk_index_mut() {
+                *chunk_index.get_mut() = 0;
+            }
+            chunks = compute_chunks(self, log)?;
+            let again = find_awaited_chunks(self, &mut chunks)?;
+            debug_assert!(again.is_none());
         }
 
         compute_cross_chunk_dependencies(self, &mut chunks)?;

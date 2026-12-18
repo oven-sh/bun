@@ -333,8 +333,8 @@ impl S3Credentials {
         };
         let mut full_path = request_path;
         // handle \\ on bucket name
-        if strings::starts_with(full_path, b"/") || strings::starts_with(full_path, b"\\") {
-            full_path = &full_path[1..];
+        if let [b'/' | b'\\', rest @ ..] = full_path {
+            full_path = rest;
         }
 
         let mut path: &[u8] = full_path;

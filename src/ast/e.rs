@@ -1885,7 +1885,12 @@ impl EString {
     /// `===` of two strings that are not ropes.
     pub fn eql_string(&self, other: &EString) -> bool {
         match (self.is_utf8(), other.is_utf8()) {
-            (true, true) => self.data == other.data || self.order(other).is_eq(),
+            (true, true) => {
+                self.data == other.data
+                    || (!strings::is_all_ascii(&self.data)
+                        && !strings::is_all_ascii(&other.data)
+                        && self.order(other).is_eq())
+            }
             (true, false) => {
                 strings::wtf8_decoded_units(&self.data).eq(other.slice16().iter().copied())
             }

@@ -6113,10 +6113,6 @@ pub fn get_fcntl_flags(_fd: Fd) -> Maybe<FcntlInt> {
 pub fn set_nonblocking(fd: Fd) -> Maybe<()> {
     update_nonblocking(fd, true)
 }
-#[cfg(target_os = "linux")]
-pub fn set_append(fd: Fd) -> Maybe<()> {
-    fcntl(fd, Fcntl::SetFl, get_fcntl_flags(fd)? | O::APPEND as isize).map(drop)
-}
 /// GETFL → toggle O_NONBLOCK → SETFL (only if changed).
 pub fn update_nonblocking(fd: Fd, nonblocking: bool) -> Maybe<()> {
     #[cfg(unix)]

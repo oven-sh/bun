@@ -2106,7 +2106,7 @@ mod crash_dump;
 mod network_interfaces;
 pub use network_interfaces::network_interfaces;
 pub mod process_info;
-mod registry;
+pub mod registry;
 pub mod rescle;
 pub mod system;
 mod user;

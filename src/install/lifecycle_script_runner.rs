@@ -351,22 +351,23 @@ impl<'a> ScriptArgv<'a> {
 
 /// `None` unless all that `script` does is to run the `node-gyp` of
 /// [`PackageManager::ensure_temp_node_gyp_script`], or if that has to be left to a process.
-#[cfg(target_os = "linux")]
 fn start_node_gyp(
     script: &[u8],
     envp: &[Option<CStrRef<'_>>],
     options: &SpawnOptions<'_>,
-) -> Option<(SpawnResult, std::thread::JoinHandle<bun_gyp::Outcome>)> {
-    let words = bun_gyp::simple_command(script)?;
+) -> Option<(SpawnResult, std::thread::JoinHandle<bun_gyp::Finished>)> {
+    let words = bun_gyp::words_of_script(script)?;
     let args = words.strip_prefix(&[b"node-gyp".to_vec()])?.to_vec();
     let mut env = bun_dotenv::Loader::init().map;
     for variable in envp.iter().flatten() {
         let variable = variable.to_cstr().to_bytes();
-        let (name, value) = bun_core::strings::split_once_char(variable, b'=')?;
-        env.put(name, value);
+        // Windows has names like `=C:`.
+        let equals = bun_core::strings::index_of_char_pos(variable, b'=', 1)?;
+        env.put(&variable[..equals], &variable[equals + 1..]);
     }
     let found = bun_which::which(env.get(b"PATH")?, &options.cwd, b"node-gyp")?;
-    if found.dirname() != env.get(b"BUN_WHICH_IGNORE_CWD")
+    let temporary = env.get(b"BUN_WHICH_IGNORE_CWD")?;
+    if found.dirname() != Some(temporary)
         || (env.get(b"npm_config_node_gyp")).is_some_and(|path| !path.is_empty())
         // `bun x` takes `--bun` from it.
         || (env.get(b"BUN_OPTIONS")).is_some_and(|options| !options.is_empty())
@@ -381,21 +382,18 @@ fn start_node_gyp(
         return None;
     }
 
-    let mut spawned = SpawnResult::default();
     let output = match options.stdout {
         bun_spawn::Stdio::Inherit => bun_gyp::Output::Inherit,
         bun_spawn::Stdio::Ignore => bun_gyp::Output::Ignore,
-        _ => {
-            let (output, memfd) = bun_gyp::Output::to_memfd()?;
-            spawned.stderr = Some(memfd);
-            spawned.memfds[2] = true;
-            output
-        }
+        _ => bun_gyp::Output::collect_in(temporary)?,
     };
     let inherits_stdin = matches!(options.stdin, bun_spawn::Stdio::Inherit);
     let job = bun_gyp::Job::new(args, &options.cwd, env, inherits_stdin, output);
-    let (socket, thread) = job.spawn()?;
-    spawned.stdout = Some(socket);
+    let (pipe, thread) = job.spawn()?;
+    let spawned = SpawnResult {
+        stdout: Some(pipe),
+        ..Default::default()
+    };
     Some((spawned, thread))
 }
 
@@ -410,8 +408,8 @@ pub struct LifecycleScriptSubprocess<'a> {
     /// `None` between scripts (`reset_polls`).
     pub(crate) process: Option<ProcessHandle>,
     /// In place of `process`. `stdout` ends when it does.
-    #[cfg(target_os = "linux")]
-    node_gyp: Option<std::thread::JoinHandle<bun_gyp::Outcome>>,
+    node_gyp: Option<std::thread::JoinHandle<bun_gyp::Finished>>,
+    node_gyp_output: Vec<u8>,
     pub(crate) stdout: OutputReader,
     pub(crate) stderr: OutputReader,
     /// `BackRef`, not `&'a`: the install loop holds `&mut PackageManager` while scripts run.
@@ -588,26 +586,29 @@ impl<'a> LifecycleScriptSubprocess<'a> {
         };
         match status {
             Some(status) => this.handle_exit(status),
-            #[cfg(target_os = "linux")]
             None => this.handle_node_gyp_outcome(),
-            #[cfg(not(target_os = "linux"))]
-            None => unreachable!("only the built-in node-gyp has no process"),
         }
     }
 
-    #[cfg(target_os = "linux")]
     fn handle_node_gyp_outcome(mut self: Box<Self>) {
-        let code = match self.node_gyp.take().map(std::thread::JoinHandle::join) {
-            Some(Ok(bun_gyp::Outcome::Succeeded)) => 0,
-            Some(Ok(bun_gyp::Outcome::HandOver)) => {
-                let reason = self.stderr.take_final_buffer();
+        let finished = self.node_gyp.take().and_then(|thread| thread.join().ok());
+        let (outcome, output) = finished.map(|it| (it.outcome, it.output)).unzip();
+        let code = match outcome {
+            Some(bun_gyp::Outcome::Succeeded) => 0,
+            Some(bun_gyp::Outcome::HandOver) => {
                 self.reset_polls();
-                *self.stderr.buffer() = reason;
+                self.node_gyp_output = output.unwrap_or_default();
                 return self.start(true);
             }
-            _ => 1,
+            Some(bun_gyp::Outcome::Failed) | None => 1,
         };
-        self.handle_exit(Status::Exited(bun_spawn::Exited { code, signal: 0 }));
+        self.node_gyp_output = output.unwrap_or_default();
+        self.handle_exit(Status::Exited(bun_spawn::Exited {
+            code,
+            signal: 0,
+            #[cfg(windows)]
+            raw: code.into(),
+        }));
     }
 
     /// Re-prime a recycled reader for a fresh socket fd.
@@ -640,6 +641,7 @@ impl<'a> LifecycleScriptSubprocess<'a> {
         let _ = ALIVE_COUNT.fetch_add(1, Ordering::Relaxed);
 
         self.current_script_index = next_script_index;
+        self.node_gyp_output.clear();
         self.start(false);
     }
 
@@ -745,7 +747,6 @@ impl<'a> LifecycleScriptSubprocess<'a> {
                 it.is_some_and(|it| !it.to_cstr().to_bytes().starts_with(&assignment))
             });
         }
-        #[cfg(target_os = "linux")]
         if !node_gyp_handed_over
             && flag.get().unwrap_or(false)
             && let Some((spawned, thread)) =
@@ -800,7 +801,6 @@ impl<'a> LifecycleScriptSubprocess<'a> {
             active.insert(this.cast());
             (*this).start_readers(&mut spawned);
 
-            #[cfg(target_os = "linux")]
             if (*this).node_gyp.is_some() {
                 return Self::maybe_finished(this);
             }
@@ -820,6 +820,8 @@ impl<'a> LifecycleScriptSubprocess<'a> {
 
     pub(crate) fn print_output(&mut self) {
         if !self.manager().options.log_level.is_verbose() {
+            (self.stderr.final_buffer()).splice(..0, self.node_gyp_output.drain(..));
+
             // Reuse the memory
             // Reshaped for borrowck — evaluate
             // the stderr-capacity check first (immutable), then take the
@@ -1095,8 +1097,8 @@ impl<'a> LifecycleScriptSubprocess<'a> {
             current_script_index: 0,
             remaining_fds: 0,
             process: None,
-            #[cfg(target_os = "linux")]
             node_gyp: None,
+            node_gyp_output: Vec::new(),
             stdout: OutputReader::init(),
             stderr: OutputReader::init(),
             started_at: 0,

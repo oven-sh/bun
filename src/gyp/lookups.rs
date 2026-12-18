@@ -3,8 +3,12 @@
 use bun_core::strings;
 use bun_paths::Path;
 
+#[cfg(windows)]
+use crate::cmd::simple_command;
 use crate::host::{Host, read_file, realpath};
-use crate::{python, shell};
+use crate::python;
+#[cfg(unix)]
+use crate::shell::simple_command;
 
 /// <https://github.com/nodejs/nan/blob/v2.22.2/include_dirs.js>
 const NAN: &[u8] = b"console.log(require('path').relative('.', __dirname));\n";
@@ -67,7 +71,7 @@ fn resolve(cwd: &[u8], name: &[u8], main: &[u8]) -> Option<Vec<u8>> {
 
 /// What `command` prints in `cwd`, if that is known without running it.
 pub(crate) fn output_of(host: &Host, command: &[u8], cwd: &[u8]) -> Option<Vec<u8>> {
-    let words = shell::simple_command(command)?;
+    let words = simple_command(command)?;
     let [b"node", flag, code] =
         <[_; 3]>::try_from(words.iter().map(Vec::as_slice).collect::<Vec<_>>()).ok()?
     else {
@@ -82,7 +86,7 @@ pub(crate) fn output_of(host: &Host, command: &[u8], cwd: &[u8]) -> Option<Vec<u
     }
     let code = strings::replace_owned(code, b"\"", b"'");
     let code = code.strip_suffix(b";").unwrap_or(&code);
-    let cwd = realpath(&Path::from(cwd)).ok()?;
+    let cwd = host.as_process_cwd(cwd)?;
 
     if (flag, code) == (b"-e", b"require('nan')") {
         let file = resolve(&cwd, b"nan", b"include_dirs.js")?;

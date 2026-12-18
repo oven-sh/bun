@@ -10,16 +10,15 @@ use bun_paths::Path;
 use crate::error::{Result, check_limits, gyp_error, unsupported, unsupported_argument};
 use crate::host::{self, Exit, Host, Streams};
 use crate::options::Options;
-use crate::python::{self, is_word, span};
+use crate::python::{self, span};
 use crate::value::{Dict, List, Text, Value};
-use crate::{headers, input, make, shell};
+use crate::{generator, headers, input, shell};
 
 pub(crate) const PLAN_PATH: &[u8] = b"build/bun-gyp.json";
 pub(crate) const CONFIG_PATH: &[u8] = b"build/config.gypi";
-pub(crate) const MAKEFILE_PATH: &[u8] = b"build/Makefile";
 const ADDON_GYPI_PATH: &[u8] = b"bun:addon.gypi";
 
-/// What `configure` leaves for `build` in place of a Makefile.
+/// What `configure` leaves for `build` in place of a Makefile or a solution.
 pub(crate) struct Plan {
     pub(crate) targets: Dict,
     pub(crate) toolchain: Dict,
@@ -48,7 +47,7 @@ impl Plan {
         let (targets, toolchain) = (loaded.targets, json.dict(b"toolchain")?);
         // Finds what is not supported while the node-gyp package can still do the configuring.
         for build_type in [b"Debug".as_slice(), b"Release"] {
-            make::generate(host, &targets, build_type, &toolchain)?;
+            generator::generate(host, &targets, build_type, &toolchain)?;
         }
         json.set(b"targets", Value::Dict(targets.clone()));
         json.set(b"files", Value::List(List::from_iter(loaded.files)));
@@ -80,6 +79,16 @@ fn bun_as_runtime() -> String {
     } else {
         "arm64"
     };
+    let clang = u8::from(cfg!(target_os = "macos"));
+    let of_platform = if cfg!(windows) {
+        r#""nasm_version": 2,"#
+    } else if !cfg!(target_os = "macos") {
+        r#""napi_build": "0.0","#
+    } else if cfg!(target_arch = "aarch64") {
+        r#""arm_fpu": "neon","#
+    } else {
+        ""
+    };
     format!(
         r#"{{
             "version": "v{version}",
@@ -100,7 +109,7 @@ fn bun_as_runtime() -> String {
                     "node_builtin_shareable_builtins": [],
                     "node_byteorder": "little",
                     "node_without_node_options": true,
-                    "clang": 0,
+                    "clang": {clang},
                     "control_flow_guard": false,
                     "coverage": false,
                     "dcheck_always_on": 0,
@@ -110,7 +119,7 @@ fn bun_as_runtime() -> String {
                     "enable_pgo_use": false,
                     "error_on_warn": false,
                     "force_dynamic_crt": 0,
-                    "napi_build": "0.0",
+                    {of_platform}
                     "host_arch": "{arch}",
                     "target_arch": "{arch}",
                     "asan": 0,
@@ -120,17 +129,32 @@ fn bun_as_runtime() -> String {
     )
 }
 
+#[cfg(unix)]
+fn is_same_file(a: &bun_sys::Stat, b: &bun_sys::Stat) -> bool {
+    (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+}
+
+#[cfg(windows)]
+fn is_same_file(a: &bun_sys::Stat, b: &bun_sys::Stat) -> bool {
+    a.is_same_file(b)
+}
+
 /// The node-gyp package runs in the first `node` on PATH, and builds for it. A version manager can make that
 /// depend on the directory, so each build asks.
 fn find_runtime(host: &Host) -> Result<Dict> {
+    // By a symlink, or by a hard link on Windows.
     let is_this_executable = |node: &Path| {
         let this = bun_core::self_exe_path().ok();
-        host::realpath(node).is_ok_and(|node| this.is_some_and(|this| node == this.as_bytes()))
+        let this = this.and_then(|it| bun_sys::stat(it).ok());
+        (this.zip(bun_sys::stat(node).ok())).is_some_and(|(a, b)| is_same_file(&a, &b))
     };
     let node = host.which(b"node", &host.cwd);
     let Some(node) = node.filter(|it| !is_this_executable(it)) else {
         return python::parse_json(bun_as_runtime().as_bytes(), "in process");
     };
+    if cfg!(windows) && !bun_paths::extension(&node).eq_ignore_ascii_case(b".exe") {
+        return Err(unsupported!("the script {}", BStr::new(node.as_bytes())));
+    }
     let code = "const { version, arch, release, config } = process; JSON.stringify({ version, arch, release, config })";
     let argv: [&[u8]; 3] = [&node, b"-p", code.as_bytes()];
     let (exit, stdout) = host.run(&node, &argv, &host.cwd, Streams::CaptureStdout)?;
@@ -144,7 +168,7 @@ fn find_runtime(host: &Host) -> Result<Dict> {
 
 pub(crate) fn refuse_other_toolchains(host: &Host, options: &Options) -> Result<()> {
     let is_set = |name: &&str| host.non_empty_env(name.as_bytes()).is_some();
-    if let Some(name) = ["GYP_CROSSCOMPILE", "GYP_GENERATOR_FLAGS", "MAKE"]
+    if let Some(name) = ["GYP_CROSSCOMPILE", "GYP_GENERATOR_FLAGS"]
         .into_iter()
         .find(is_set)
     {
@@ -161,22 +185,11 @@ pub(crate) fn refuse_other_toolchains(host: &Host, options: &Options) -> Result<
     if cross_tools.iter().any(is_set) {
         return Err(unsupported!("cross-compiling"));
     }
-    if options.text(b"make").is_some() {
-        return Err(unsupported!("--make"));
-    }
-    let is_assignment = |word: &[u8]| {
-        let name = span(word, |it| is_word(*it) || *it == b'.');
-        name > 0 && word.get(name) == Some(&b'=')
-    };
-    if strings::tokenize_any(host.env.get(b"MAKEFLAGS").unwrap_or_default(), b" \t\n")
-        .any(is_assignment)
-    {
-        return Err(unsupported!("the variables in $MAKEFLAGS"));
-    }
-    Ok(())
+    generator::refuse_other_tools(host, options)
 }
 
 /// gyp's `GetCompilerPredefines`.
+#[cfg(unix)]
 fn refuse_web_assembly(host: &Host) -> Result<()> {
     let (compiler, flags) = match (host.non_empty_env(b"CC"), host.non_empty_env(b"CXX")) {
         (Some(cc), _) => (cc, host.env.get(b"CFLAGS")),
@@ -224,28 +237,43 @@ fn installed_headers(host: &Host, runtime: &Dict, version: &[u8]) -> Result<Opti
     Ok((parts.join(&b'.') == version).then_some(prefix))
 }
 
+#[cfg(unix)]
+fn find_default_python(host: &mut Host) -> Option<Vec<u8>> {
+    let Some(path) = host.which(b"python3", &host.cwd) else {
+        return host.python_executable(&host.which(b"python", &host.cwd)?, &[]);
+    };
+    let (path, _) = host.unchecked_python.insert((path, OnceLock::new()));
+    Some(path.to_vec())
+}
+
+#[cfg(windows)]
+fn find_default_python(host: &mut Host) -> Option<Vec<u8>> {
+    host.default_python = Some(OnceLock::new());
+    None
+}
+
 /// Only for the packages that run it themselves, so there does not have to be one.
 fn find_python(host: &mut Host, options: &Options) -> Vec<u8> {
     let option = options.text(b"python");
-    let candidates = match host.non_empty_env(b"NODE_GYP_FORCE_PYTHON") {
-        Some(forced) => vec![Some(forced)],
-        None => vec![
-            option.as_deref(),
-            host.env.get(b"PYTHON"),
-            Some(b"python3"),
-            Some(b"python"),
-        ],
+    let forced = host.non_empty_env(b"NODE_GYP_FORCE_PYTHON");
+    let requested = match forced {
+        Some(forced) => [Some(forced), None],
+        None => [option.as_deref(), host.env.get(b"PYTHON")],
     };
-    let mut unchecked = None;
-    let found = candidates.into_iter().flatten().find_map(|candidate| {
-        let path = host.which(candidate, &host.cwd)?;
-        if candidate != b"python3" {
-            return host.python_executable(&path);
-        }
-        Some(unchecked.insert(path).to_vec())
-    });
-    host.unchecked_python = unchecked.map(|path| (path, OnceLock::new()));
-    found.unwrap_or_else(|| b"python".to_vec())
+    let found = (requested.into_iter().flatten())
+        .find_map(|name| host.python_executable(&host.which(name, &host.cwd)?, &[]));
+    let found = match (found, forced) {
+        (None, None) => find_default_python(host),
+        (found, _) => found,
+    };
+    let is_found = found.is_some();
+    let python = found.unwrap_or_else(|| b"python".to_vec());
+    if is_found || cfg!(unix) {
+        host.env.put(b"PYTHON", &python);
+    } else {
+        host.env.remove(b"PYTHON");
+    }
+    python
 }
 
 fn base_config(host: &Host, options: &Options, runtime: &Dict, node_dir: &[u8]) -> Result<Dict> {
@@ -305,7 +333,7 @@ fn variable_of(option: &[u8]) -> Vec<u8> {
 fn write_config_gypi(
     host: &Host,
     options: &Options,
-    runtime: &Dict,
+    (runtime, toolchain): (&Dict, &Dict),
     node_dir: &[u8],
     python: &[u8],
 ) -> Result<List> {
@@ -323,7 +351,7 @@ fn write_config_gypi(
         defaults.set(b"msvs_configuration_platform", "ARM64");
         defaults.set(b"xcode_configuration_platform", "arm64");
     }
-    config.set(b"target_defaults", Value::Dict(defaults));
+    config.set(b"target_defaults", Value::Dict(defaults.clone()));
 
     let variables = config.dict(b"variables")?;
     variables.set(b"target_arch", arch);
@@ -334,6 +362,7 @@ fn write_config_gypi(
         b"standalone_static_library",
         Value::Int(i64::from(!is_thin)),
     );
+    generator::add_to_config(toolchain, &defaults, &variables)?;
     let private = List::default();
     for (name, value) in options.values.entries() {
         if Options::is_known(&name) || *name == *b"argv" {
@@ -376,7 +405,7 @@ fn parse_gyp_arguments(host: &Host, args: &[Vec<u8>]) -> Result<(Dict, Vec<Text>
         match (flag, value) {
             (b"-D", _) => defines.push(value.to_vec()),
             (b"-I" | b"--include", _) => includes.push(value.into()),
-            (b"-f" | b"--format", b"make") => {}
+            (b"-f" | b"--format", generator::FORMAT) => {}
             _ => return Err(unsupported_argument(arg)),
         }
     }
@@ -395,11 +424,13 @@ fn parse_gyp_arguments(host: &Host, args: &[Vec<u8>]) -> Result<(Dict, Vec<Text>
 pub(crate) fn configure(host: &mut Host, options: &mut Options, args: &[Vec<u8>]) -> Result<()> {
     host::remove_file(&host.path(PLAN_PATH))?;
     refuse_other_toolchains(host, options)?;
+    #[cfg(unix)]
     refuse_web_assembly(host)?;
     let (defined, included) = parse_gyp_arguments(host, args)?;
     if defined.has(b"OS") || options.values.has(b"OS") {
         return Err(unsupported!("setting the variable OS"));
     }
+    let toolchain = generator::find_toolchain(host, options)?;
     let runtime = find_runtime(host)?;
     let release = headers::release_of(host, options, &runtime)?;
     if options.text(b"nodedir").is_none()
@@ -410,37 +441,39 @@ pub(crate) fn configure(host: &mut Host, options: &mut Options, args: &[Vec<u8>]
     let (node_dir, lib_dir): (_, &[u8]) = match options.text(b"nodedir") {
         Some(node_dir) => (host.expand_home(&node_dir)?, b"$(Configuration)"),
         None => (
-            headers::ensure_headers(host, options, &release)?,
+            headers::ensure_headers(host, options, &runtime, &release)?,
             b"<(target_arch)",
         ),
     };
 
     let python = find_python(host, options);
-    host.env.put(b"PYTHON", &python);
     host::make_directory(&host.path(b"build"))?;
-    let private = write_config_gypi(host, options, &runtime, &node_dir, &python)?;
+    let private = write_config_gypi(host, options, (&runtime, &toolchain), &node_dir, &python)?;
 
     let variables = Dict::default();
-    for (name, value) in make::GENERATOR_VARIABLES {
-        variables.set(name.as_bytes(), value);
-    }
+    generator::set_variables(host, &variables);
     variables.extend(&defined);
     variables.set(b"library", "shared_library");
     variables.set(b"visibility", "default");
     variables.set(b"node_root_dir", &node_dir);
     let lib_file = Path::join(&[&node_dir, lib_dir, &[&release.name[..], b".lib"].concat()]);
-    variables.set(b"node_lib_file", &**lib_file);
+    let separator: &[u8] = if cfg!(windows) { br"\\" } else { br"\" };
+    variables.set(
+        b"node_lib_file",
+        strings::replace_owned(&lib_file, br"\", separator),
+    );
     variables.set(b"module_root_dir", &host.cwd);
     variables.set(b"node_engine", "v8");
     variables.set(b"node_gyp_dir", Value::None);
 
     let if_exists = |path: Path| bun_sys::exists_z(&path).then(|| Text::from(&**path));
-    let user_include = match (host.non_empty_env(b"GYP_CONFIG_DIR"), host.home()) {
-        (Some(directory), _) => {
+    let user_include = match host.non_empty_env(b"GYP_CONFIG_DIR") {
+        Some(directory) => {
             if_exists(host.resolve(&[&host.expand_home(directory)?, b"include.gypi"]))
         }
-        (None, Ok(home)) => if_exists(host.resolve(&[home, b".gyp/include.gypi"])),
-        (None, Err(_)) => None,
+        None => ([host.non_empty_env(b"HOME"), host.home().ok()].into_iter())
+            .flatten()
+            .find_map(|home| if_exists(host.resolve(&[home, b".gyp/include.gypi"]))),
     };
     let mut includes = Vec::from_iter(user_include);
     includes.extend(included);
@@ -456,8 +489,12 @@ pub(crate) fn configure(host: &mut Host, options: &mut Options, args: &[Vec<u8>]
     plan.set(b"variables", Value::Dict(variables));
     plan.set(b"includes", Value::List(List::from_iter(includes)));
     plan.set(b"private", Value::List(private));
-    let toolchain = make::toolchain_from_environment(host);
     plan.set(b"toolchain", Value::Dict(toolchain));
     Plan::write(host, options, plan)?;
-    Ok(host::remove_file(&host.path(MAKEFILE_PATH))?)
+    #[cfg(windows)]
+    generator::write_sources(host)?;
+    for path in generator::PROJECT_PATHS {
+        host::remove_file(&host.path(path))?;
+    }
+    Ok(())
 }

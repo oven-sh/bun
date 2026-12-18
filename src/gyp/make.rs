@@ -1,35 +1,73 @@
 //! The commands that the Makefile of
-//! <https://github.com/nodejs/node-gyp/blob/v13.1.0/gyp/pylib/gyp/generator/make.py> runs on Linux.
+//! <https://github.com/nodejs/node-gyp/blob/v13.1.0/gyp/pylib/gyp/generator/make.py> runs.
 
 use bstr::BStr;
 use bun_core::strings;
-use bun_paths::{basename, dirname_or_root as dirname};
+use bun_paths::{Path, basename, dirname_or_root as dirname};
 use bun_sort::SharedSort;
 
-use crate::error::{Result, check_limits, gyp_error, spend, unsupported};
-use crate::host::{Host, join_path, normpath, realpath};
-use crate::input::build_file_of;
-use crate::python::is_word;
-use crate::shell;
+use crate::error::{Result, check_limits, gyp_error, spend, unsupported, unsupported_argument};
+use crate::execute::{self, Edge, Graph, Jobs, refuse_conflicting_rules};
+use crate::host::{self, Exit, Host, Variable, join_path, normpath, realpath};
+use crate::input::{build_file_of, needed_targets};
+use crate::options::Options;
+use crate::python::{is_word, leading_number, span};
 use crate::value::{Dict, Map, Text, unique};
+use crate::xcode::{self, CompilerFlags, XcodeSettings};
+use crate::{sh, shell};
 
-pub(crate) const GENERATOR_VARIABLES: [(&str, &str); 22] = [
+#[derive(PartialEq, Eq)]
+enum Flavor {
+    /// Also on Android, unless `-f make-android` says otherwise.
+    Linux,
+    Mac,
+    FreeBsd,
+}
+
+const FLAVOR: Flavor = if cfg!(target_os = "macos") {
+    Flavor::Mac
+} else if cfg!(target_os = "freebsd") {
+    Flavor::FreeBsd
+} else {
+    Flavor::Linux
+};
+const IS_MAC: bool = matches!(FLAVOR, Flavor::Mac);
+
+pub(crate) const FORMAT: &[u8] = b"make";
+/// What the node-gyp package generates.
+pub(crate) const PROJECT_PATHS: [&[u8]; 1] = [b"build/Makefile"];
+
+const fn unless_mac(other: &'static str, mac: &'static str) -> &'static str {
+    if IS_MAC { mac } else { other }
+}
+
+const VARIABLES: [(&str, &str); 22] = [
     ("GENERATOR", "make"),
     ("GENERATOR_FLAVOR", ""),
-    ("OS", "linux"),
+    (
+        "OS",
+        match FLAVOR {
+            Flavor::Linux => "linux",
+            Flavor::Mac => "mac",
+            Flavor::FreeBsd => "freebsd",
+        },
+    ),
     ("EXECUTABLE_PREFIX", ""),
     ("EXECUTABLE_SUFFIX", ""),
     ("STATIC_LIB_PREFIX", "lib"),
     ("SHARED_LIB_PREFIX", "lib"),
     ("STATIC_LIB_SUFFIX", ".a"),
-    ("SHARED_LIB_SUFFIX", ".so"),
+    ("SHARED_LIB_SUFFIX", unless_mac(".so", ".dylib")),
     ("INTERMEDIATE_DIR", "$(obj).$(TOOLSET)/$(TARGET)/geni"),
     ("SHARED_INTERMEDIATE_DIR", "$(obj)/gen"),
     ("PRODUCT_DIR", "$(builddir)"),
     ("PRODUCT_DIR_ABS", "build/$(BUILDTYPE)"),
     ("PRODUCT_DIR_ABS_CSTR", "build/$(BUILDTYPE)"),
-    ("SHARED_LIB_DIR", "$(builddir)/lib.$(TOOLSET)"),
-    ("LIB_DIR", "$(obj).$(TOOLSET)"),
+    (
+        "SHARED_LIB_DIR",
+        unless_mac("$(builddir)/lib.$(TOOLSET)", "$(builddir)"),
+    ),
+    ("LIB_DIR", unless_mac("$(obj).$(TOOLSET)", "$(builddir)")),
     ("CONFIGURATION_NAME", "$(BUILDTYPE)"),
     ("RULE_INPUT_ROOT", "%(INPUT_ROOT)s"),
     ("RULE_INPUT_DIRNAME", "%(INPUT_DIRNAME)s"),
@@ -38,8 +76,26 @@ pub(crate) const GENERATOR_VARIABLES: [(&str, &str); 22] = [
     ("RULE_INPUT_NAME", "$(notdir $<)"),
 ];
 
+pub(crate) fn set_variables(_: &Host, variables: &Dict) {
+    for (name, value) in VARIABLES {
+        variables.set(name.as_bytes(), value);
+    }
+}
+
+pub(crate) fn add_to_config(_: &Dict, _: &Dict, _: &Dict) -> Result<()> {
+    Ok(())
+}
+
+pub(crate) fn is_path_section(section: &[u8]) -> bool {
+    IS_MAC && xcode::is_path_section(section)
+}
+
+pub(crate) fn is_non_configuration_key(key: &[u8]) -> bool {
+    IS_MAC && xcode::is_non_configuration_key(key)
+}
+
 /// `configure` writes these into the Makefile, so `build` does not need them in its environment.
-pub(crate) fn toolchain_from_environment(host: &Host) -> Dict {
+pub(crate) fn find_toolchain(host: &mut Host, _: &Options) -> Result<Dict> {
     let toolchain = Dict::default();
     let env = |name: &[u8]| host.env.get(name);
     toolchain.set(b"CC.target", env(b"CC").unwrap_or(b"$(CC)"));
@@ -47,7 +103,7 @@ pub(crate) fn toolchain_from_environment(host: &Host) -> Dict {
     toolchain.set(b"AR.target", env(b"AR").unwrap_or(b"$(AR)"));
     let link = env(b"LINK_target").or_else(|| env(b"LINK"));
     toolchain.set(b"LINK.target", link.unwrap_or(b"$(LINK)"));
-    toolchain
+    Ok(toolchain)
 }
 
 /// What a name means when it is not in the environment.
@@ -62,8 +118,10 @@ fn default_of(name: &[u8]) -> Option<&'static [u8]> {
         b"AS" => b"as",
         b"CC" => b"cc",
         b"CPP" => b"$(CC) -E",
-        b"CXX" => b"g++",
+        b"CXX" if cfg!(target_os = "linux") => b"g++",
+        b"CXX" => b"c++",
         b"LD" => b"ld",
+        b"MAKE" if FLAVOR == Flavor::FreeBsd => b"gmake",
         b"MAKE" => b"make",
         b"RM" => b"rm -f",
         _ => return None,
@@ -81,7 +139,9 @@ fn is_unknown_name(name: &[u8]) -> bool {
 }
 
 pub(crate) enum Step {
-    Shell,
+    Shell {
+        exported: Vec<Variable>,
+    },
     /// The listed headers are in this file afterwards.
     Compile {
         depfile: Vec<u8>,
@@ -91,43 +151,111 @@ pub(crate) enum Step {
         ar: Vec<u8>,
         objects: Vec<u8>,
     },
+    /// `command` without the `rm` before it.
+    Replace {
+        command: Vec<u8>,
+    },
     Copy,
     Touch,
 }
 
-/// Paths are relative to `build/`, where the command runs. As in make, two spellings of a path are two files.
-pub(crate) struct Edge {
-    pub(crate) label: Vec<u8>,
-    pub(crate) command: Vec<u8>,
-    pub(crate) step: Step,
-    /// Not empty.
-    pub(crate) outputs: Vec<Vec<u8>>,
-    pub(crate) inputs: Vec<Vec<u8>>,
-    /// Have to exist first, but do not make the outputs stale.
-    pub(crate) order_only: Vec<Vec<u8>>,
-}
+impl Step {
+    pub(crate) fn needs_its_inputs(&self) -> bool {
+        true
+    }
 
-impl Edge {
-    fn within_limits(self) -> Result<Self> {
-        let paths = [&self.outputs, &self.inputs, &self.order_only];
-        let paths = paths.into_iter().flatten();
-        spend(paths.map(|path| size_of_val(path) + path.len()).sum());
-        spend(self.label.len() + self.command.len());
-        check_limits().map(|()| self)
+    pub(crate) fn writes_into_parents_of<'a>(&self, outputs: &'a [Vec<u8>]) -> &'a [Vec<u8>] {
+        &outputs[..1]
     }
 }
 
-#[derive(Default)]
-pub(crate) struct Graph {
-    pub(crate) edges: Vec<Edge>,
-    pub(crate) goals: Map<Vec<u8>, Vec<Vec<u8>>>,
+fn parse_depfile(text: &[u8]) -> Vec<Vec<u8>> {
+    let mut words = Vec::new();
+    let mut word = Vec::new();
+    let mut bytes = text.iter().copied().chain(*b"\n").peekable();
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b'\\' if bytes.peek() != Some(&b'\n') => {
+                let escaped = bytes.next();
+                word.extend((!matches!(escaped, Some(b' ' | b'#'))).then_some(byte));
+                word.extend(escaped);
+            }
+            _ if byte == b'\\' || byte.is_ascii_whitespace() => {
+                if !word.is_empty() && !word.ends_with(b":") {
+                    words.push(strings::replace_owned(&word, b"$$", b"$"));
+                }
+                word.clear();
+            }
+            _ => word.push(byte),
+        }
+    }
+    words
 }
 
-pub(crate) const RESPONSE_FILE_SUFFIX: &[u8] = b".ar-file-list";
+impl Edge {
+    /// In `directory`. Also returns the files that it read. `scratch` is the start of a name for files of its own.
+    pub(crate) fn run(
+        &self,
+        host: &Host,
+        directory: &[u8],
+        scratch: &[u8],
+    ) -> Result<(Exit, Vec<Vec<u8>>)> {
+        let path = |path: &[u8]| Path::from(&join_path(directory, path));
+        let script = Path::from(&[scratch, b".sh"].concat());
+        let shell = |command, exported| host.run_shell(command, directory, exported, &script);
+        let failed = |err: bun_sys::Error| gyp_error!("{} failed: {err}", BStr::new(&self.label));
+        let output = path(&self.outputs[0]);
+        let exit = match &self.step {
+            Step::Shell { exported } => shell(&self.command, exported)?,
+            Step::Compile { depfile } => {
+                let (exit, depfile) = (shell(&self.command, &[])?, path(depfile));
+                // An assembler file that is not preprocessed has none.
+                if exit == Exit::Code(0) && bun_sys::exists_z(&depfile) {
+                    let read = parse_depfile(&host::read_file(&depfile)?);
+                    bun_sys::unlink(&depfile)?;
+                    return Ok((exit, read));
+                }
+                exit
+            }
+            Step::Archive { ar, objects } => {
+                let list = Path::from(&[&output, RESPONSE_FILE_SUFFIX].concat());
+                host::write_file(&list, objects)?;
+                host::remove_file(&output).map_err(failed)?;
+                shell(ar, &[])?
+            }
+            Step::Replace { command } if IS_MAC => {
+                host::remove_file(&output).map_err(failed)?;
+                let exit = shell(command, &[(b"ZERO_AR_DATE".into(), b"1".into())])?;
+                // The variable also makes the archive itself as old as that.
+                if exit == Exit::Code(0) {
+                    sh::touch(&output).map_err(failed)?;
+                }
+                exit
+            }
+            Step::Replace { command } => {
+                host::remove_file(&output).map_err(failed)?;
+                shell(command, &[])?
+            }
+            Step::Copy => {
+                sh::link_or_copy(&path(&self.inputs[0]), &output).map_err(failed)?;
+                Exit::Code(0)
+            }
+            Step::Touch => {
+                sh::touch(&output).map_err(failed)?;
+                Exit::Code(0)
+            }
+        };
+        Ok((exit, Vec::new()))
+    }
+}
+
+const RESPONSE_FILE_SUFFIX: &[u8] = b".ar-file-list";
 
 enum Language {
     C,
     Cxx,
+    ObjC,
+    ObjCxx,
 }
 
 /// With the path without its extension.
@@ -136,6 +264,8 @@ fn language_of(source: &[u8]) -> Option<(&[u8], Language)> {
     match extension {
         b"c" | b"s" | b"S" => Some((stem, Language::C)),
         b"cc" | b"cpp" | b"cxx" => Some((stem, Language::Cxx)),
+        b"m" if IS_MAC => Some((stem, Language::ObjC)),
+        b"mm" if IS_MAC => Some((stem, Language::ObjCxx)),
         _ => None,
     }
 }
@@ -152,6 +282,8 @@ fn output_basename(target: &Dict, name: &[u8], kind: &Text) -> Result<Vec<u8>> {
     let library = name.strip_prefix(b"lib").unwrap_or(name);
     let [prefix, stem, extension]: [&[u8]; 3] = match &**kind {
         b"static_library" => [b"lib", library, b".a"],
+        b"shared_library" if IS_MAC => [b"lib", library, b".dylib"],
+        b"loadable_module" if IS_MAC => [b"", library, b".so"],
         b"shared_library" | b"loadable_module" => [b"lib", library, b".so"],
         b"executable" => [b"", name, b""],
         b"none" => [b"", &stamp, b""],
@@ -163,7 +295,7 @@ fn output_basename(target: &Dict, name: &[u8], kind: &Text) -> Result<Vec<u8>> {
         }
     };
     let product_extension = (target.text(b"product_extension")?)
-        .filter(|it| !it.is_empty())
+        .filter(|it| !it.is_empty() || (IS_MAC && **kind != *b"none"))
         .map(|it| [b".", &*it].concat());
     Ok([
         target.text(b"product_prefix")?.as_deref().unwrap_or(prefix),
@@ -207,8 +339,9 @@ fn copy_edge(from: Vec<u8>, to: Vec<u8>, order_only: Vec<Vec<u8>>) -> Result<Edg
 struct TargetMakefile<'a> {
     host: &'a Host,
     /// The first of a name counts.
-    assigned: Vec<(&'a [u8], &'a [u8])>,
+    assigned: Vec<(Text, Text)>,
     base_path: Vec<u8>,
+    xcode: Option<XcodeSettings<'a>>,
 }
 
 impl TargetMakefile<'_> {
@@ -229,18 +362,20 @@ impl TargetMakefile<'_> {
                 out.push(b'$');
                 continue;
             }
-            let assigned = self.assigned.iter().find(|(it, _)| *it == name);
+            let assigned = self.assigned.iter().find(|(it, _)| **it == *name);
             if name.is_empty()
                 || !name
                     .iter()
                     .all(|it| is_word(*it) || matches!(it, b'.' | b'-'))
                 || expanding.contains(&name)
                 || (assigned.is_none() && default_of(name).is_none() && is_unknown_name(name))
+                // It depends on what starts make.
+                || (IS_MAC && name == b"SDKROOT" && self.host.env.get(name).is_none())
             {
                 let reference = BStr::new(&reference[..reference.len() - rest.len()]);
                 return Err(unsupported!("${reference} in {}", BStr::new(text)));
             }
-            let value = (assigned.map(|(_, value)| *value))
+            let value = (assigned.map(|(_, value)| &**value))
                 .or_else(|| self.host.env.get(name))
                 .or_else(|| default_of(name));
             spend(size_of_val(&value) + value.map_or(0, <[u8]>::len));
@@ -311,6 +446,17 @@ impl TargetMakefile<'_> {
         (directories.map(|it| [flag, &self.source_path(it)].concat())).collect()
     }
 
+    fn with_xcode_variables(&self, text: Vec<u8>) -> Result<Vec<u8>> {
+        match &self.xcode {
+            Some(xcode) if strings::contains_char(&text, b'$') => {
+                let is_wanted = |name: &[u8]| strings::contains(&text, name);
+                let variables = xcode.variables(&self.base_path, is_wanted)?;
+                xcode::expand(&text, &variables)
+            }
+            _ => Ok(text),
+        }
+    }
+
     fn action(&mut self, action: &Dict, qualified_name: &[u8], deps: &[Vec<u8>]) -> Result<Edge> {
         let action_name = action.required_text("action_name")?;
         let raw_outputs = action.texts(b"outputs")?;
@@ -328,19 +474,34 @@ impl TargetMakefile<'_> {
             }
         }));
         // A relative output is not prefixed with $(srcdir), so it never exists and the action always runs.
-        let outputs = raw_outputs.iter().map(|it| self.file(&self.absolutify(it)));
-        let outputs = outputs.collect::<Result<Vec<_>>>()?;
-        let inputs = action.texts(b"inputs")?;
-        let inputs = inputs.iter().map(|it| self.file(&self.source_path(it)));
-        let inputs = inputs.collect::<Result<_>>()?;
+        let outputs = (raw_outputs.iter())
+            .map(|it| self.file(&self.with_xcode_variables(self.absolutify(it))?))
+            .collect::<Result<Vec<_>>>()?;
+        // The variables of the action are assigned to the name without these expansions.
+        if IS_MAC && *self.with_xcode_variables(raw_outputs[0].to_vec())? != *raw_outputs[0] {
+            return Err(unsupported!("the output {}", raw_outputs[0]));
+        }
+        let inputs = (action.texts(b"inputs")?.iter())
+            .map(|it| self.file(&self.source_path(&self.with_xcode_variables(it.to_vec())?)))
+            .collect::<Result<_>>()?;
+        let words = (action.texts(b"action")?.iter())
+            .map(|it| Ok(self.with_xcode_variables(it.to_vec())?.into()))
+            .collect::<Result<Vec<_>>>()?;
+        let mut own: Vec<(Text, Text)> = vec![
+            ("obj".into(), "$(abs_obj)".into()),
+            ("builddir".into(), "$(abs_builddir)".into()),
+        ];
+        let exported = match &self.xcode {
+            Some(xcode) => xcode.variables(&self.base_path, |_| true)?,
+            None => Vec::new(),
+        };
+        own.extend((exported.iter()).map(|(name, value)| (name.into(), value.into())));
 
         let message = action.text(b"message")?.unwrap_or_else(|| {
             let name = [qualified_name, b"#target_", &action_name].concat();
             let name = name.iter().map(|it| if is_word(*it) { *it } else { b'_' });
             name.collect::<Vec<_>>().into()
         });
-        let label = spaced(&[&self.make(&spaced(&[b"ACTION", &message]))?, &outputs[0]]);
-
         let mut command =
             b"LD_LIBRARY_PATH=$(builddir)/lib.host:$(builddir)/lib.target:$$LD_LIBRARY_PATH; \
             export LD_LIBRARY_PATH; cd "
@@ -354,17 +515,22 @@ impl TargetMakefile<'_> {
         if !directories.is_empty() {
             command.extend([b"mkdir -p ", &spaced(&directories)[..], b"; "].concat());
         }
-        command.extend(shell::encode_list(&action.texts(b"action")?));
-        let absolute: [(&[u8], &[u8]); 2] =
-            [(b"obj", b"$(abs_obj)"), (b"builddir", b"$(abs_builddir)")];
-        self.assigned.splice(..0, absolute);
+        command.extend(shell::encode_list(&words));
+        let count = own.len();
+        self.assigned.splice(..0, own);
+        let label = self.make(&spaced(&[b"ACTION", &message]));
         let command = self.make(&command);
-        self.assigned.drain(..absolute.len());
+        let exported: Result<_> = (exported.into_iter())
+            .map(|(name, value)| Ok((name, self.make(&value)?)))
+            .collect();
+        self.assigned.drain(..count);
 
         let edge = Edge {
-            label,
+            label: spaced(&[&label?, &outputs[0]]),
             command: command?,
-            step: Step::Shell,
+            step: Step::Shell {
+                exported: exported?,
+            },
             outputs,
             inputs,
             order_only: deps.to_vec(),
@@ -387,17 +553,28 @@ impl TargetMakefile<'_> {
             ]
             .concat()
         });
+        let listed = |key| -> Result<Vec<Vec<u8>>> {
+            Ok((configuration.texts(key)?.iter().map(|it| it.to_vec())).collect())
+        };
+        let flags = match &self.xcode {
+            Some(xcode) => xcode.compiler_flags()?,
+            None => CompilerFlags {
+                all: listed(b"cflags")?,
+                c: listed(b"cflags_c")?,
+                cxx: listed(b"cflags_cc")?,
+                objc: Vec::new(),
+                objcxx: Vec::new(),
+            },
+        };
         let common_flags = spaced(&[
             &defines.collect::<Vec<_>>().join(&b' '),
             &self.flags(&self.directory_flags(b"-I", &configuration.texts(b"include_dirs")?))?,
-            &self.flags(&configuration.texts(b"cflags")?)?,
+            &self.flags(&flags.all)?,
         ]);
-        let c = (
-            self.flags(&configuration.texts(b"cflags_c")?)?,
+        let (c, cxx) = (self.flags(&flags.c)?, self.flags(&flags.cxx)?);
+        let (objc, objcxx) = (self.flags(&flags.objc)?, self.flags(&flags.objcxx)?);
+        let (cflags, cxxflags) = (
             self.make(b"$(CFLAGS.target)")?,
-        );
-        let cxx = (
-            self.flags(&configuration.texts(b"cflags_cc")?)?,
             self.make(b"$(CXXFLAGS.target)")?,
         );
 
@@ -415,24 +592,24 @@ impl TargetMakefile<'_> {
             let object = self.file(&object)?;
             let input = self.file(&self.source_path(source))?;
             let depfile = [&object[..], b".d"].concat();
-            let (compiler, (own, from_environment)) = match language {
-                Language::C => ("CC", &c),
-                Language::Cxx => ("CXX", &cxx),
+            let (compiler, label): (&[u8], &[u8]) = match language {
+                Language::C => (b"$(CC.target)", b"CC(target)"),
+                Language::ObjC => (b"$(CC.target)", b"CXX(target)"),
+                Language::Cxx | Language::ObjCxx => (b"$(CXX.target)", b"CXX(target)"),
+            };
+            let (files, depflags) = (
+                spaced(&[b"-o", &object, &input]),
+                spaced(&[b"-MMD -MF", &depfile]),
+            );
+            let arguments: [&[u8]; 6] = match language {
+                Language::C => [&files, &common_flags, &c, &depflags, &cflags, b"-c"],
+                Language::Cxx => [&files, &common_flags, &cxx, &depflags, &cxxflags, b"-c"],
+                Language::ObjC => [&common_flags, &c, &objc, &depflags, b"-c", &files],
+                Language::ObjCxx => [&common_flags, &cxx, &objcxx, &depflags, b"-c", &files],
             };
             let edge = Edge {
-                label: spaced(&[format!("{compiler}(target)").as_bytes(), &object]),
-                command: spaced(&[
-                    &self.make(format!("$({compiler}.target)").as_bytes())?,
-                    b"-o",
-                    &object,
-                    &input,
-                    &common_flags,
-                    own,
-                    b"-MMD -MF",
-                    &depfile,
-                    from_environment,
-                    b"-c",
-                ]),
+                label: spaced(&[label, &object]),
+                command: spaced(&[&self.make(compiler)?, &spaced(&arguments)]),
                 step: Step::Compile { depfile },
                 outputs: vec![object],
                 inputs: vec![input],
@@ -441,6 +618,39 @@ impl TargetMakefile<'_> {
             edges.push(edge.within_limits()?);
         }
         Ok(edges)
+    }
+
+    /// The start of the label, the command and the step.
+    fn archive(&self, output: &[u8], inputs: &[Vec<u8>]) -> Result<(&'static [u8], Vec<u8>, Step)> {
+        let objects = inputs.iter().filter(|it| it.ends_with(b".o"));
+        let objects: Vec<&[u8]> = objects.map(Vec::as_slice).collect();
+        let (label, last): (&[u8], _) = match &self.xcode {
+            Some(xcode) => (
+                b"LIBTOOL-STATIC",
+                spaced(&[
+                    b"libtool",
+                    &self.flags(&xcode.libtool_flags()?)?,
+                    // gyp-mac-tool removes these from the output.
+                    b"-no_warning_for_no_symbols -static -o",
+                    output,
+                ]),
+            ),
+            None => (
+                b"AR(target)",
+                spaced(&[&self.make(b"$(AR.target)")?, b"crs", output]),
+            ),
+        };
+        let removes = spaced(&[b"rm -f", output, b"&&"]);
+        if FLAVOR != Flavor::Linux {
+            let command = spaced(&[&last, &spaced(&objects)]);
+            let shown = spaced(&[&removes, &command]);
+            return Ok((label, shown, Step::Replace { command }));
+        }
+        let ar = spaced(&[&last, &[b"@", output, RESPONSE_FILE_SUFFIX].concat()]);
+        let objects = objects.iter().flat_map(|it| [it, b"\n".as_slice()]);
+        let objects = objects.collect::<Vec<_>>().concat();
+        let shown = spaced(&[&removes, &ar]);
+        Ok((label, shown, Step::Archive { ar, objects }))
     }
 
     /// The start of the label, and the command.
@@ -452,6 +662,45 @@ impl TargetMakefile<'_> {
         inputs: &[Vec<u8>],
         deps: &[Vec<u8>],
     ) -> Result<(&'static [u8], Vec<u8>)> {
+        if let Some(xcode) = &self.xcode {
+            let mut own = xcode.linker_flags(&|path| self.source_path(path))?;
+            own.extend(self.directory_flags(b"-L", &configuration.texts(b"library_dirs")?));
+            let libs = unique(target.texts(b"libraries")?);
+            let libs = libs.iter().map(|it| xcode.library_flag(it));
+            let quoted = [b"\"", output, b"\""].concat();
+            let (label, [kind, output, start]): (&[u8], [&[u8]; 3]) =
+                match &*target.required_text("type")? {
+                    b"executable" => (b"LINK(target)", [b"", &quoted, b"./"]),
+                    b"shared_library" => (b"SOLINK(target)", [b"-shared", &quoted, b"./"]),
+                    _ => (b"SOLINK_MODULE(target)", [b"-bundle", output, b""]),
+                };
+            // The linker writes the paths into the product as they are spelled.
+            let builddir = self.file(b"$(builddir)/")?;
+            let inputs: Vec<_> = (inputs.iter())
+                .map(|it| {
+                    [
+                        if it.starts_with(&builddir) {
+                            start
+                        } else {
+                            b""
+                        },
+                        it,
+                    ]
+                    .concat()
+                })
+                .collect();
+            let command = spaced(&[
+                &self.make(b"$(LINK.target)")?,
+                kind,
+                &self.flags(&own)?,
+                &self.make(b"$(LDFLAGS.target)")?,
+                b"-o",
+                output,
+                &inputs.join(&b' '),
+                &self.flags(&libs.collect::<Result<Vec<_>>>()?)?,
+            ]);
+            return Ok((label, command));
+        }
         let mut own: Vec<Vec<u8>> = (configuration
             .texts(b"ldflags")?
             .iter()
@@ -504,19 +753,6 @@ impl TargetMakefile<'_> {
     }
 }
 
-/// A .gyp file that is named in two ways has its targets twice. Otherwise, make mixes the two rules.
-fn refuse_conflicting_rules(edges: &[Edge]) -> Result<()> {
-    let mut commands: Map<&[u8], &[u8]> = Map::default();
-    for edge in edges {
-        for output in &edge.outputs {
-            if *commands.entry(output).or_insert(&edge.command) != edge.command {
-                return Err(unsupported!("more than one rule for {}", BStr::new(output)));
-            }
-        }
-    }
-    Ok(())
-}
-
 pub(crate) fn generate(
     host: &Host,
     targets: &Dict,
@@ -529,7 +765,7 @@ pub(crate) fn generate(
     let mut makefiles: Map<Text, Vec<u8>> = Map::default();
     let curdir = realpath(&host.path(b"build"))?;
     let srcdir = host.relative_path(b".", b"build");
-    let toolchain = (toolchain.entries().into_iter())
+    let tools = (toolchain.entries().into_iter())
         .map(|(name, value)| Ok((name, value.expect_scalar()?)))
         .collect::<Result<Vec<_>>>()?;
 
@@ -545,7 +781,7 @@ pub(crate) fn generate(
             (b"BUILDTYPE", build_type),
             (b"TARGET", &name),
             (b"TOOLSET", b"target"),
-            (b"SHELL", b"/bin/sh"),
+            (b"SHELL", sh::SH),
             (b"CURDIR", &curdir),
             (b"srcdir", &srcdir),
             (b"builddir", b"./$(BUILDTYPE)"),
@@ -554,12 +790,19 @@ pub(crate) fn generate(
             (b"abs_builddir", b"$(CURDIR)/$(BUILDTYPE)"),
             (b"abs_obj", b"$(abs_builddir)/obj"),
         ];
+        let output_basename = output_basename(&target, &name, &kind)?;
+        let xcode = IS_MAC.then(|| {
+            let executable = output_basename.clone();
+            XcodeSettings::new(host, toolchain, &target, &configuration, executable)
+        });
         let mut makefile = TargetMakefile {
             host,
             assigned: (assigned.into_iter())
-                .chain(toolchain.iter().map(|(name, value)| (&**name, &**value)))
+                .map(|(name, value)| (name.into(), value.into()))
+                .chain(tools.iter().cloned())
                 .collect(),
             base_path: host.relative_path(dirname(build_file_of(&qualified_name)), b"."),
+            xcode: xcode.transpose()?,
         };
 
         let dependencies = target.texts(b"dependencies")?;
@@ -585,11 +828,10 @@ pub(crate) fn generate(
             for path in copy.texts(b"files")? {
                 let from = makefile.source_path(&path);
                 let to = makefile.source_path(&join_path(&destination, basename(&from)));
-                let to = makefile.file(&to)?;
+                let to = makefile.file(&makefile.with_xcode_variables(to)?)?;
+                let from = makefile.file(&makefile.with_xcode_variables(from)?)?;
                 extra_outputs.push(to.clone());
-                graph
-                    .edges
-                    .push(copy_edge(makefile.file(&from)?, to, deps.clone())?);
+                graph.edges.push(copy_edge(from, to, deps.clone())?);
             }
         }
 
@@ -608,37 +850,22 @@ pub(crate) fn generate(
         let directory = match (target.text(b"product_dir")?, &*kind) {
             (Some(directory), _) => directory.to_vec(),
             (None, b"executable") => b"$(builddir)".to_vec(),
+            (None, kind) if IS_MAC && kind != b"none" => b"$(builddir)".to_vec(),
             (None, _) => join_path(b"$(obj).target", &makefile.base_path),
         };
-        let directory = directory.strip_suffix(b"/").unwrap_or(&directory);
-        let output = join_path(directory, &output_basename(&target, &name, &kind)?);
-        let output = makefile.file(&output)?;
+        let output = makefile.file(&join_path(&directory, &output_basename))?;
 
         let (label, command, step): (&[u8], _, _) = match &*kind {
             b"none" => {
                 inputs = deps;
                 (b"TOUCH", spaced(&[b"touch", &output]), Step::Touch)
             }
-            b"static_library" => {
-                let response_file = [b"@", &output[..], RESPONSE_FILE_SUFFIX].concat();
-                let ar = spaced(&[
-                    &makefile.make(b"$(AR.target)")?,
-                    b"crs",
-                    &output,
-                    &response_file,
-                ]);
-                let objects = inputs.iter().filter(|it| it.ends_with(b".o"));
-                let objects = objects
-                    .flat_map(|it| [&it[..], b"\n"])
-                    .collect::<Vec<_>>()
-                    .concat();
-                let command = spaced(&[b"rm -f", &output, b"&&", &ar]);
-                (b"AR(target)", command, Step::Archive { ar, objects })
-            }
+            b"static_library" => makefile.archive(&output, &inputs)?,
             _ => {
                 let (label, command) =
                     makefile.link(&target, &configuration, &output, &inputs, &deps)?;
-                (label, command, Step::Shell)
+                let exported = Vec::new();
+                (label, command, Step::Shell { exported })
             }
         };
         let edge = Edge {
@@ -675,27 +902,121 @@ pub(crate) fn generate(
 
     refuse_conflicting_rules(&graph.edges)?;
 
-    let mut needed: Vec<Text> = (targets.entries().into_iter().map(|(name, _)| name))
-        .filter(|name| build_file_of(name) == b"binding.gyp")
-        .collect();
-    let mut index = 0;
-    while let Some(name) = needed.get(index) {
-        index += 1;
-        let target = targets.dict(name)?;
-        for dependency in [
-            target.texts(b"dependencies")?,
-            target.texts(b"dependencies_original")?,
-        ]
-        .concat()
-        {
-            if !needed.contains(&dependency) {
-                needed.push(dependency);
-            }
-        }
-    }
+    let mut needed = needed_targets(targets)?;
     // The order in which the Makefile includes the targets. A build with one job follows it.
     needed.shared_sort_by_key(|name| makefiles.get(name));
     let all = needed.iter().filter_map(|name| install_paths.remove(name));
     graph.goals.insert(b"all".to_vec(), all.collect());
     Ok(graph)
+}
+
+pub(crate) fn merge_settings_of_file(file: &Dict, target: &Dict) -> Result<()> {
+    if IS_MAC {
+        xcode::merge_settings_of_file(file, target)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn refuse_other_tools(host: &Host, options: &Options) -> Result<()> {
+    if host.non_empty_env(b"MAKE").is_some() {
+        return Err(unsupported!("$MAKE"));
+    }
+    if options.text(b"make").is_some() {
+        return Err(unsupported!("--make"));
+    }
+    let is_assignment = |word: &[u8]| {
+        let name = span(word, |it| is_word(*it) || *it == b'.');
+        name > 0 && word.get(name) == Some(&b'=')
+    };
+    if strings::tokenize_any(host.env.get(b"MAKEFLAGS").unwrap_or_default(), b" \t\n")
+        .any(is_assignment)
+    {
+        return Err(unsupported!("the variables in $MAKEFLAGS"));
+    }
+    Ok(())
+}
+
+pub(crate) fn default_jobs(host: &Host) -> Jobs {
+    let mut flags = strings::tokenize_any(host.env.get(b"MAKEFLAGS").unwrap_or_default(), b" \t\n");
+    while let Some(flag) = flags.next() {
+        let count = match flag.strip_prefix(b"--jobs") {
+            Some(rest) if rest.first().copied().is_some_and(is_word) => continue,
+            Some(rest) => rest.strip_prefix(b"=").unwrap_or(rest),
+            None if flag == b"-j" => flags.next().unwrap_or_default(),
+            None => match flag.strip_prefix(b"-j") {
+                Some(count) => count,
+                None => continue,
+            },
+        };
+        let count = leading_number(count);
+        return Jobs::at_most(count.unwrap_or_else(|| bun_core::get_core_count().into()));
+    }
+    Jobs::at_most(1)
+}
+
+/// What follows `build` on the command line. Returns the goals.
+pub(crate) fn parse_arguments(
+    host: &mut Host,
+    options: &Options,
+    args: Vec<Vec<u8>>,
+) -> Result<Vec<Vec<u8>>> {
+    if options.is_verbose() {
+        host.env.put(b"V", b"1");
+    }
+    let mut goals = Vec::new();
+    for arg in args {
+        match strings::split_once_char(&arg, b'=') {
+            // The Makefile does not assign these, so it makes no difference that they are not from the environment.
+            Some((
+                name @ (b"V" | b"AR" | b"CC" | b"CXX" | b"LINK" | b"CFLAGS" | b"CPPFLAGS"
+                | b"CXXFLAGS" | b"LDFLAGS"),
+                value,
+            )) => host.env.put(name, value),
+            None if !arg.starts_with(b"-") && !strings::contains_any(&arg, b":@") => {
+                goals.push(arg);
+            }
+            _ => return Err(unsupported_argument(&arg)),
+        }
+    }
+    if goals.is_empty() {
+        goals.push(b"all".to_vec());
+    }
+    Ok(goals)
+}
+
+pub(crate) fn run(
+    host: &mut Host,
+    graph: &Graph,
+    goals: &[Vec<u8>],
+    build_type: &[u8],
+    python: &[u8],
+    jobs: Jobs,
+) -> Result<()> {
+    let bins = host.path(b"build/node_gyp_bins");
+    bun_sys::delete_tree_absolute(&bins)?;
+    let is_on_path = (host.which(b"python3", &host.cwd)).is_some_and(|it| **it == *python);
+    if python.starts_with(b"/") && !is_on_path {
+        bun_sys::mkdir(&bins, 0o777)?;
+        let link = Path::from_parts(&[&bins, b"python3".as_slice()]);
+        match bun_sys::symlink(&Path::from(python), &link) {
+            Ok(()) => {
+                let path = host.env.get(b"PATH").unwrap_or_default();
+                let path = [&bins, b":".as_slice(), path].concat();
+                host.env.put(b"PATH", &path);
+            }
+            Err(err) => host.print_stderr(format_args!("warn: python3 is not on PATH: {err}")),
+        }
+    }
+
+    // make exports the variables of its command line.
+    let outer_build_type = host.env.get(b"BUILDTYPE").map(<[u8]>::to_vec);
+    host.env.put(b"BUILDTYPE", build_type);
+    let result = execute::execute(host, graph, goals, build_type, jobs);
+    match outer_build_type {
+        Some(outer) => host.env.put(b"BUILDTYPE", &outer),
+        None => host.env.remove(b"BUILDTYPE"),
+    }
+    let removed = bun_sys::delete_tree_absolute(&bins);
+    result?;
+    Ok(removed?)
 }

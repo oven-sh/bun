@@ -9,9 +9,8 @@ path = "lib.rs"
 [lints]
 workspace = true
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[dependencies]
 bstr.workspace = true
-libc.workspace = true
 thiserror.workspace = true
 bun_collections.workspace = true
 bun_core.workspace = true
@@ -20,7 +19,7 @@ bun_http.workspace = true
 bun_paths.workspace = true
 bun_sha_hmac.workspace = true
 bun_sort.workspace = true
-bun_spawn_sys.workspace = true
+bun_spawn.workspace = true
 bun_sys.workspace = true
 bun_tar.workspace = true
 bun_threading.workspace = true
@@ -28,3 +27,11 @@ bun_url.workspace = true
 bun_which.workspace = true
 bun_wyhash.workspace = true
 bun_yarr.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+bun_spawn_sys.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+bun_ast.workspace = true
+bun_parsers.workspace = true

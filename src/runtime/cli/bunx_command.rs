@@ -863,7 +863,6 @@ impl BunxCommand {
     }
 
     /// Returns if the node-gyp package has to run instead.
-    #[cfg(target_os = "linux")]
     fn run_builtin_node_gyp(
         env: &bun_dotenv::Loader,
         inherited_path: &[u8],
@@ -914,7 +913,8 @@ impl BunxCommand {
             if force_using_bun {
                 Run::create_fake_temporary_node_executable(&mut path, &mut b"".as_slice())?;
             }
-            path.extend([inherited_path, b":", env.get(b"PATH").unwrap_or_default()].concat());
+            let computed = env.get(b"PATH").unwrap_or_default();
+            path.extend([inherited_path, computed].join(&bun_paths::DELIMITER));
             variables.put(b"PATH", &path);
         }
         let job = bun_gyp::Job::new(
@@ -924,7 +924,7 @@ impl BunxCommand {
             true,
             bun_gyp::Output::Inherit,
         );
-        match job.spawn().map(|(_, thread)| thread.join()) {
+        match (job.spawn()).map(|(_, thread)| thread.join().map(|it| it.outcome)) {
             Some(Ok(bun_gyp::Outcome::Succeeded)) => Global::exit(0),
             Some(Ok(bun_gyp::Outcome::Failed) | Err(_)) => Global::exit(1),
             _ if is_child => Global::exit(HAND_OVER.into()),
@@ -1008,7 +1008,6 @@ impl BunxCommand {
             env_loader.map.remove(b"BUN_INSPECT");
         }
 
-        #[cfg(target_os = "linux")]
         if opts.package_name == b"node-gyp"
             && opts.binary_name.is_none()
             && bun_core::env_var::feature_flag::BUN_FEATURE_FLAG_EXPERIMENTAL_NODE_GYP

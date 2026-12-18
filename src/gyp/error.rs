@@ -27,11 +27,16 @@ impl From<bun_sys::Error> for Error {
 
 pub(crate) type Result<T, E = Error> = core::result::Result<T, E>;
 
+#[cold]
+pub(crate) fn error_of(kind: fn(String) -> Error, message: core::fmt::Arguments<'_>) -> Error {
+    kind(message.to_string())
+}
+
 macro_rules! unsupported {
-    ($($arg:tt)*) => { $crate::error::Error::Unsupported(format!($($arg)*)) };
+    ($($arg:tt)*) => { $crate::error::error_of($crate::error::Error::Unsupported, format_args!($($arg)*)) };
 }
 macro_rules! gyp_error {
-    ($($arg:tt)*) => { $crate::error::Error::Gyp(format!($($arg)*)) };
+    ($($arg:tt)*) => { $crate::error::error_of($crate::error::Error::Gyp, format_args!($($arg)*)) };
 }
 pub(crate) use {gyp_error, unsupported};
 

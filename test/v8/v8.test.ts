@@ -8,7 +8,6 @@ import {
   expectRssDeltaBelow,
   isASAN,
   isBroken,
-  isLinux,
   isMusl,
   isWindows,
   nodeExeMatchingAbi,
@@ -104,7 +103,7 @@ async function build(srcDir: string, tmpDir: string, buildMode: BuildMode): Prom
     console.error(`build failed: ${exitCode}, bailing out`);
     process.exit(1);
   }
-  expect(await Bun.file(join(tmpDir, "build/bun-gyp.json")).exists()).toBe(isLinux);
+  expect(await Bun.file(join(tmpDir, "build/bun-gyp.json")).exists()).toBe(true);
 
   const description = `build ${basename(srcDir)} in ${BuildMode[buildMode]} mode`;
 

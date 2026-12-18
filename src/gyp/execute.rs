@@ -1,16 +1,76 @@
-//! Runs the commands whose outputs are missing or stale, in `build/`.
+//! Runs the commands whose outputs are missing or stale.
 
-use std::collections::BTreeSet;
+use core::cmp::Reverse;
+use std::collections::BinaryHeap;
 
 use bstr::BStr;
 use bun_core::strings;
-use bun_paths::Path;
+use bun_paths::{Path, SEP};
 use bun_threading::{Condvar, Guarded};
 
-use crate::error::{Error, Result, check_limits, gyp_error};
+use crate::error::{Error, Result, check_limits, gyp_error, spend, unsupported};
+use crate::generator::Step;
 use crate::host::{self, Exit, Host, join_path};
-use crate::make::{Edge, Graph, RESPONSE_FILE_SUFFIX, Step};
 use crate::value::{Map, unique};
+
+/// Paths are relative to `build/`. As in make, two spellings of a path are two files.
+pub(crate) struct Edge {
+    pub(crate) label: Vec<u8>,
+    pub(crate) command: Vec<u8>,
+    pub(crate) step: Step,
+    /// Not empty.
+    pub(crate) outputs: Vec<Vec<u8>>,
+    pub(crate) inputs: Vec<Vec<u8>>,
+    /// Have to exist first, but do not make the outputs stale.
+    pub(crate) order_only: Vec<Vec<u8>>,
+}
+
+impl Edge {
+    pub(crate) fn within_limits(self) -> Result<Self> {
+        let paths = [&self.outputs, &self.inputs, &self.order_only];
+        let paths = paths.into_iter().flatten();
+        spend(paths.map(|path| size_of_val(path) + path.len()).sum());
+        spend(self.label.len() + self.command.len());
+        check_limits().map(|()| self)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Graph {
+    pub(crate) edges: Vec<Edge>,
+    pub(crate) goals: Map<Vec<u8>, Vec<Vec<u8>>>,
+}
+
+/// A .gyp file that is named in two ways has its targets twice. Otherwise, make mixes the two rules, and
+/// MSBuild runs both.
+pub(crate) fn refuse_conflicting_rules(edges: &[Edge]) -> Result<()> {
+    let mut commands: Map<&[u8], &[u8]> = Map::default();
+    for edge in edges {
+        for output in &edge.outputs {
+            if *commands.entry(output).or_insert(&edge.command) != edge.command {
+                return Err(unsupported!("more than one rule for {}", BStr::new(output)));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Jobs {
+    pub(crate) count: usize,
+    #[cfg(windows)]
+    pub(crate) targets_take_turns: bool,
+}
+
+impl Jobs {
+    pub(crate) fn at_most(count: usize) -> Self {
+        Self {
+            count,
+            #[cfg(windows)]
+            targets_take_turns: false,
+        }
+    }
+}
 
 /// In all the builds of this process.
 static RUNNING: Guarded<usize> = Guarded::new(0);
@@ -38,32 +98,9 @@ impl Drop for Slot {
     }
 }
 
-fn parse_depfile(text: &[u8]) -> Vec<Vec<u8>> {
-    let mut words = Vec::new();
-    let mut word = Vec::new();
-    let mut bytes = text.iter().copied().chain(*b"\n").peekable();
-    while let Some(byte) = bytes.next() {
-        match byte {
-            b'\\' if bytes.peek() != Some(&b'\n') => {
-                let escaped = bytes.next();
-                word.extend((!matches!(escaped, Some(b' ' | b'#'))).then_some(byte));
-                word.extend(escaped);
-            }
-            _ if byte == b'\\' || byte.is_ascii_whitespace() => {
-                if !word.is_empty() && !word.ends_with(b":") {
-                    words.push(strings::replace_owned(&word, b"$$", b"$"));
-                }
-                word.clear();
-            }
-            _ => word.push(byte),
-        }
-    }
-    words
-}
-
 struct Schedule {
     /// Positions in `Build::order`.
-    ready: BTreeSet<usize>,
+    ready: BinaryHeap<Reverse<usize>>,
     /// How many prerequisites have not finished, by position.
     waiting_for: Vec<usize>,
     running: usize,
@@ -83,7 +120,9 @@ struct Build<'a> {
     schedule_changed: Condvar,
 }
 
+#[derive(Clone, Copy)]
 enum Visit {
+    NotYet,
     InProgress,
     At(usize),
 }
@@ -105,7 +144,7 @@ impl<'a> Build<'a> {
         &mut self,
         edges: &'a [Edge],
         paths: &mut dyn Iterator<Item = &'a Vec<u8>>,
-        visits: &mut Map<usize, Visit>,
+        visits: &mut [Visit],
     ) -> Result<Vec<usize>> {
         check_limits()?;
         let mut found = Vec::new();
@@ -113,12 +152,12 @@ impl<'a> Build<'a> {
             let Some(&index) = self.producers.get(&path[..]) else {
                 continue;
             };
-            match visits.get(&index) {
+            match visits[index] {
                 // make drops a circular dependency too.
-                Some(Visit::InProgress) => {}
-                Some(Visit::At(position)) => found.push(*position),
-                None => {
-                    visits.insert(index, Visit::InProgress);
+                Visit::InProgress => {}
+                Visit::At(position) => found.push(position),
+                Visit::NotYet => {
+                    visits[index] = Visit::InProgress;
                     let edge = &edges[index];
                     let mut needs = edge.inputs.iter().chain(&edge.order_only);
                     let prerequisites = self.visit(edges, &mut needs, visits)?;
@@ -128,16 +167,33 @@ impl<'a> Build<'a> {
                     schedule.waiting_for.push(prerequisites.len());
                     schedule
                         .ready
-                        .extend(prerequisites.is_empty().then_some(position));
+                        .extend(prerequisites.is_empty().then_some(Reverse(position)));
                     for prerequisite in prerequisites {
                         self.order[prerequisite].1.push(position);
                     }
-                    visits.insert(index, Visit::At(position));
+                    visits[index] = Visit::At(position);
                     found.push(position);
                 }
             }
         }
         Ok(unique(found))
+    }
+
+    #[cfg(windows)]
+    fn wait_for_earlier_targets(&mut self) {
+        let schedule = self.schedule.get_mut();
+        let mut last_of_previous = None;
+        for position in 1..self.order.len() {
+            let [previous, step] = [position - 1, position].map(|it| &self.order[it].0.step);
+            if !step.has_target_of(previous) {
+                last_of_previous = Some(position - 1);
+            }
+            if let Some(last) = last_of_previous {
+                self.order[last].1.push(position);
+                schedule.waiting_for[position] += 1;
+            }
+        }
+        (schedule.ready).retain(|Reverse(position)| schedule.waiting_for[*position] == 0);
     }
 
     fn is_up_to_date(&self, edge: &Edge, discovered: &[u8]) -> bool {
@@ -153,13 +209,13 @@ impl<'a> Build<'a> {
 
     /// The kernel resolves the `a/..` of an object's path, so `a` has to exist.
     fn make_parents(&self, path: &[u8]) -> Result<()> {
-        let package = [&self.host.cwd[..], b"/"].concat();
+        let package = [&self.host.cwd[..], &[SEP]].concat();
         let mut from = if path.starts_with(&package) {
             package.len()
         } else {
-            1
+            bun_paths::root(path).len().max(1)
         };
-        while let Some(slash) = strings::index_of_char_pos(path, b'/', from) {
+        while let Some(slash) = strings::index_of_char_pos(path, SEP, from) {
             host::make_directory(&self.path(&path[..slash]))?;
             from = slash + 1;
         }
@@ -179,14 +235,18 @@ impl<'a> Build<'a> {
             return Ok(());
         }
         // Not earlier: an action can write a source that it does not list as an output.
-        if let Some(missing) = self.missing_from(&edge.inputs) {
+        if let Some(missing) = self.missing_from(&edge.inputs)
+            && edge.step.needs_its_inputs()
+        {
             let output = BStr::new(output);
             return Err(gyp_error!(
                 "No rule to make target '{missing}', needed by '{output}'"
             ));
         }
         host::remove_file(&record_path)?;
-        self.make_parents(output)?;
+        for path in edge.step.writes_into_parents_of(&edge.outputs) {
+            self.make_parents(path)?;
+        }
         let shown = if self.verbose {
             BStr::new(&edge.command)
         } else {
@@ -195,50 +255,18 @@ impl<'a> Build<'a> {
 
         let _slot = Slot::take(self.jobs);
         self.host.print_stdout(format_args!("  {shown}"));
-        let failed = |err: bun_sys::Error| gyp_error!("{label} failed: {err}");
-        let command = match &edge.step {
-            Step::Shell | Step::Compile { .. } => Some(&edge.command),
-            Step::Archive { ar, objects } => {
-                host::write_file(
-                    &self.path(&[output, RESPONSE_FILE_SUFFIX].concat()),
-                    objects,
-                )?;
-                host::remove_file(&self.path(output)).map_err(failed)?;
-                Some(ar)
-            }
-            Step::Copy => {
-                host::link_or_copy(&self.path(&edge.inputs[0]), &self.path(output))
-                    .map_err(failed)?;
-                None
-            }
-            Step::Touch => {
-                host::touch(&self.path(output)).map_err(failed)?;
-                None
-            }
-        };
-        if let Some(command) = command {
-            let script = Path::from(&[&record_path, b".sh".as_slice()].concat());
-            let exit = self.host.run_shell(command, &self.directory, &script)?;
-            if exit != Exit::Code(0) {
-                return Err(gyp_error!("{label} failed with {exit}"));
-            }
+        let (exit, discovered) = edge.run(self.host, &self.directory, &record_path)?;
+        if exit != Exit::Code(0) {
+            return Err(gyp_error!("{label} failed with {exit}"));
         }
-
-        if let Step::Compile { depfile } = &edge.step {
-            let depfile = self.path(depfile);
-            // An assembler file that is not preprocessed has none.
-            if bun_sys::exists_z(&depfile) {
-                record.extend(parse_depfile(&host::read_file(&depfile)?).join(&0));
-                bun_sys::unlink(&depfile)?;
-            }
-        }
+        record.extend(discovered.join(&0));
         Ok(host::write_file(&record_path, &record)?)
     }
 
     fn work(&self) {
         let mut schedule = self.schedule.lock();
         while schedule.failure.is_none() {
-            let Some(position) = schedule.ready.pop_first() else {
+            let Some(Reverse(position)) = schedule.ready.pop() else {
                 if schedule.running == 0 {
                     return;
                 }
@@ -255,7 +283,7 @@ impl<'a> Build<'a> {
             for &dependent in dependents {
                 schedule.waiting_for[dependent] -= 1;
                 if schedule.waiting_for[dependent] == 0 {
-                    schedule.ready.insert(dependent);
+                    schedule.ready.push(Reverse(dependent));
                 }
             }
             if let Err(error) = result {
@@ -271,7 +299,7 @@ pub(crate) fn execute(
     graph: &Graph,
     requested: &[Vec<u8>],
     build_type: &[u8],
-    jobs: usize,
+    jobs: Jobs,
 ) -> Result<()> {
     let directory = host.path(b"build");
     let producers = (graph.edges.iter().enumerate())
@@ -280,19 +308,19 @@ pub(crate) fn execute(
         host,
         records: Path::from_parts(&[&directory, build_type, b".deps"]),
         directory,
-        jobs,
+        jobs: jobs.count,
         verbose: host.non_empty_env(b"V").is_some(),
         producers: producers.collect(),
         order: Vec::new(),
         schedule: Guarded::new(Schedule {
-            ready: BTreeSet::new(),
+            ready: BinaryHeap::new(),
             waiting_for: Vec::new(),
             running: 0,
             failure: None,
         }),
         schedule_changed: Condvar::new(),
     };
-    build.make_parents(&[build_type, b"/.deps/"].concat())?;
+    build.make_parents(&[build_type, &[SEP], b".deps", &[SEP]].concat())?;
 
     let mut wanted = Vec::new();
     for goal in requested {
@@ -303,15 +331,18 @@ pub(crate) fn execute(
         }
         wanted.extend(paths);
     }
-    build.visit(&graph.edges, &mut wanted.into_iter(), &mut Map::default())?;
+    let mut visits = vec![Visit::NotYet; graph.edges.len()];
+    build.visit(&graph.edges, &mut wanted.into_iter(), &mut visits)?;
+    #[cfg(windows)]
+    if jobs.targets_take_turns {
+        build.wait_for_earlier_targets();
+    }
 
     std::thread::scope(|scope| {
-        for _ in 1..jobs.min(build.order.len()) {
+        for _ in 1..jobs.count.min(build.order.len()) {
             let worker = std::thread::Builder::new().stack_size(crate::STACK_SIZE);
             let spawned = worker.spawn_scoped(scope, || {
-                bun_core::output::Source::configure_named_thread_no_js(bun_core::zstr!(
-                    "node-gyp job"
-                ));
+                bun_core::output::Source::configure_named_thread(bun_core::zstr!("node-gyp job"));
                 build.work();
             });
             // The threads that there are do the work.

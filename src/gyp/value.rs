@@ -31,10 +31,17 @@ impl fmt::Display for Text {
     }
 }
 
+impl Text {
+    #[inline(never)]
+    fn new(bytes: &[u8]) -> Self {
+        spend(bytes.len() + 2 * size_of::<usize>());
+        Self(bytes.into())
+    }
+}
+
 impl<T: AsRef<[u8]>> From<T> for Text {
     fn from(bytes: T) -> Self {
-        spend(bytes.as_ref().len() + 2 * size_of::<usize>());
-        Self(bytes.as_ref().into())
+        Self::new(bytes.as_ref())
     }
 }
 
@@ -249,18 +256,24 @@ impl List {
 pub(crate) struct Dict(Rc<RefCell<Vec<(Text, Value)>>>);
 
 impl Dict {
+    #[inline(never)]
     pub(crate) fn get(&self, key: &[u8]) -> Option<Value> {
         let entries = self.0.borrow();
         let (_, value) = entries.iter().find(|(it, _)| **it == *key)?;
         Some(value.clone())
     }
 
+    #[inline(never)]
     pub(crate) fn has(&self, key: &[u8]) -> bool {
         self.get(key).is_some()
     }
 
     pub(crate) fn set(&self, key: &[u8], value: impl Into<Value>) {
-        let value = value.into();
+        self.set_value(key, value.into());
+    }
+
+    #[inline(never)]
+    fn set_value(&self, key: &[u8], value: Value) {
         let mut entries = self.0.borrow_mut();
         match entries.iter_mut().find(|(it, _)| **it == *key) {
             Some(entry) => entry.1 = value,
@@ -274,6 +287,7 @@ impl Dict {
         Some(entries.remove(index).1)
     }
 
+    #[inline(never)]
     pub(crate) fn entries(&self) -> Vec<(Text, Value)> {
         spend(size_of_val(&self.0.borrow()[..]));
         self.0.borrow().clone()
@@ -292,6 +306,7 @@ impl Dict {
         Ok(Self(Rc::new(RefCell::new(entries))))
     }
 
+    #[inline(never)]
     pub(crate) fn is_truthy(&self, key: &[u8]) -> bool {
         self.get(key).is_some_and(|value| value.is_truthy())
     }
@@ -307,14 +322,17 @@ impl Dict {
         }
     }
 
+    #[inline(never)]
     pub(crate) fn text(&self, key: &[u8]) -> Result<Option<Text>> {
         self.get(key).map(|it| it.expect_scalar()).transpose()
     }
 
+    #[inline(never)]
     pub(crate) fn required_text(&self, key: &str) -> Result<Text> {
         (self.text(key.as_bytes())?).ok_or_else(|| unsupported!("leaving out '{key}'"))
     }
 
+    #[inline(never)]
     pub(crate) fn items(&self, key: &[u8]) -> Result<Vec<Value>> {
         match self.get(key) {
             Some(value) => Ok(value.expect_list()?.items()),
@@ -322,6 +340,7 @@ impl Dict {
         }
     }
 
+    #[inline(never)]
     pub(crate) fn texts(&self, key: &[u8]) -> Result<Vec<Text>> {
         match self.get(key) {
             Some(value) => value.expect_list()?.texts(),
@@ -329,11 +348,13 @@ impl Dict {
         }
     }
 
+    #[inline(never)]
     pub(crate) fn dicts(&self, key: &[u8]) -> Result<Vec<Dict>> {
         self.items(key)?.iter().map(Value::expect_dict).collect()
     }
 
     /// Empty, and not a part of `self`, if there is none.
+    #[inline(never)]
     pub(crate) fn dict(&self, key: &[u8]) -> Result<Dict> {
         match self.get(key) {
             Some(value) => value.expect_dict(),
@@ -348,7 +369,10 @@ pub(crate) type Map<K, V> = bun_collections::hashbrown::HashMap<K, V, bun_wyhash
 pub(crate) fn unique<T: Clone + Eq + core::hash::Hash>(
     items: impl IntoIterator<Item = T>,
 ) -> Vec<T> {
-    let mut seen = Set::default();
-    let items = items.into_iter();
-    items.filter(|item| seen.insert(item.clone())).collect()
+    fn without_repetitions<T: Clone + Eq + core::hash::Hash>(mut items: Vec<T>) -> Vec<T> {
+        let mut seen = Set::default();
+        items.retain(|item| seen.insert(item.clone()));
+        items
+    }
+    without_repetitions(items.into_iter().collect())
 }

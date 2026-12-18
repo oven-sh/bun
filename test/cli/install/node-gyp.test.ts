@@ -1,5 +1,17 @@
-import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, expiredTls, isLinux, isRoot, tempDir, tls } from "harness";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import {
+  bunEnv,
+  bunExe,
+  expiredTls,
+  isAndroid,
+  isFreeBSD,
+  isLinux,
+  isMacOS,
+  isRoot,
+  isWindows,
+  tempDir,
+  tls,
+} from "harness";
 import {
   chmodSync,
   copyFileSync,
@@ -10,6 +22,7 @@ import {
   readdirSync,
   readFileSync,
   readlinkSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -21,7 +34,7 @@ import { dirname, join } from "node:path";
 
 // The tests read the commands from `--verbose`. What it "links" writes a C file when it runs.
 const fakeCompiler = `#!/bin/sh
-[ -z "$PARENTS" ] || { cat /proc/$PPID/cmdline; echo; } >> "$PARENTS"
+[ -z "$PARENTS" ] || { ${isMacOS || isFreeBSD ? "/bin/ps -ww -o args= -p $PPID" : "cat /proc/$PPID/cmdline; echo"}; } >> "$PARENTS"
 for arg; do
   case "$previous" in -o) out=$arg ;; -MF) depfile=$arg ;; esac
   case "$arg" in -dM) echo "$PREDEFINES"; exit 0 ;; -*) ;; *.c | *.cc) source=$arg ;; esac
@@ -46,11 +59,17 @@ const headers = {
   "include/node/node_api.h": "",
   "include/node/config.gypi": "# Do not edit.\n{ 'variables': { 'from': 'head'\n  'ers', \"yes\": true } }",
   "include/node/common.gypi": `{ 'target_defaults': {
-    'cflags': ['-Wall'], 'defines': ['BUILDING_V8_SHARED=1'],
+    'cflags': ['-Wall'], 'defines': ['BUILDING_V8_SHARED=1'], 'msvs_cygwin_shell': 0,
+    'conditions': [['target_arch in "x64 arm64"', { 'msvs_configuration_platform': '<(target_arch)' }]],
     'configurations': { 'Debug': { 'cflags': ['-O0'] }, 'Release': { 'cflags': ['-O3'] } } } }`,
 };
 const simple = { "binding.gyp": `{ 'targets': [{ 'target_name': 'a', 'sources': ['a.c'] }] }`, "a.c": "" };
 const target = (extra: string) => `{ 'targets': [{ 'target_name': 'a', 'sources': ['a.c'], ${extra} }] }`;
+/** The key of a target that has flags for the C compiler. */
+const cflags = (list: string) => (isMacOS ? `'xcode_settings': { 'OTHER_CFLAGS': ${list} }` : `'cflags': ${list}`);
+const osName = isMacOS ? "mac" : isWindows ? "win" : isFreeBSD ? "freebsd" : "linux";
+const exceptOnWindows = <T>(row: T) => (isWindows ? [] : [row]);
+const define = (text: string) => (isWindows ? ` /D ${text} ` : ` '-D${text}' `);
 const emptyFiles = (...names: string[]) => Object.fromEntries(names.map(name => [name, ""]));
 
 function write(root: string, files: Record<string, string>, mode?: number) {
@@ -60,18 +79,24 @@ function write(root: string, files: Record<string, string>, mode?: number) {
   }
 }
 
-/** PATH has no Python, make or Node.js. The project has a node-gyp package that only says how it was run. */
-function project(files: Record<string, string>, fixture?: string) {
-  const dir = tempDir("node-gyp", {});
-  const root = String(dir);
-  const cwd = join(root, "project");
-  if (fixture) cpSync(join(import.meta.dir, "fixtures", "node-gyp", fixture), cwd, { recursive: true });
-  write(cwd, { "package.json": "{}", ...files });
-  write(cwd, { "node_modules/.bin/node-gyp": `#!/bin/sh\necho "the package: $*"\n` }, 0o755);
-  write(join(root, "headers"), headers);
+const filesIn = (directory: string) =>
+  existsSync(directory) ? [...new Bun.Glob("**").scanSync(directory)].map(it => it.replaceAll("\\", "/")).sort() : [];
+
+const cachePath = isMacOS ? "home/Library/Caches/node-gyp" : isWindows ? "cache/node-gyp/Cache" : "cache/node-gyp";
+
+function addTools(root: string) {
+  write(root, { "project/node_modules/.bin/node-gyp": `#!/bin/sh\necho "the package: $*"\n` }, 0o755);
   write(
     join(root, "bin"),
-    { "cc": fakeCompiler, "g++": fakeCompiler, "ar": `#!/bin/sh\ncat "\${3#@}" >> "$2"\n` },
+    {
+      "cc": fakeCompiler,
+      "g++": fakeCompiler,
+      "c++": fakeCompiler,
+      "ar": `#!/bin/sh\nout=$2; shift 2; case "$1" in @*) cat "\${1#@}" ;; *) for arg; do echo "$arg"; done ;; esac >> "$out"\n`,
+      "libtool": `#!/bin/sh\nwhile [ "$1" != -o ]; do shift; done; out=$2; shift 2; for arg; do echo "$arg"; done >> "$out"\n`,
+      "xcodebuild": "#!/bin/sh\necho Xcode 16.4\necho Build version 16F6\n",
+      "xcrun": `#!/bin/sh\n[ "$2" != nope ] && echo "/SDKs/$2.sdk"\n`,
+    },
     0o755,
   );
   for (const tool of [
@@ -90,6 +115,70 @@ function project(files: Record<string, string>, fixture?: string) {
   ]) {
     symlinkSync(Bun.which(tool)!, join(root, "bin", tool));
   }
+}
+
+let windowsTool: ReturnType<typeof tempDir> | undefined;
+beforeAll(async () => {
+  if (!isWindows) return;
+  windowsTool = tempDir("node-gyp-tool", {});
+  await Bun.build({
+    entrypoints: [join(import.meta.dir, "fixtures/node-gyp/windows-tool-fixture.ts")],
+    compile: { outfile: join(String(windowsTool), "tool.exe"), autoloadBunfig: false, autoloadDotenv: false },
+  });
+});
+afterAll(() => windowsTool?.[Symbol.dispose]());
+
+function addWindowsTool(path: string) {
+  mkdirSync(dirname(path), { recursive: true });
+  linkSync(join(String(windowsTool), "tool.exe"), path);
+}
+
+const nativeHost = process.arch === "arm64" ? "arm64" : "x64";
+function addVisualStudio(directory: string, toolset = "v143", version = "14.44.1") {
+  write(directory, {
+    "MSBuild/Current/Bin/MSBuild.exe": "",
+    [`VC/Auxiliary/Build/Microsoft.VCToolsVersion.${toolset}.default.props`]: `<VCToolsVersion Condition="">${version}</VCToolsVersion>`,
+  });
+  for (const target of ["x64", "x86", "arm64"]) {
+    mkdirSync(join(directory, "VC/Tools/MSVC", version, "lib", target), { recursive: true });
+    for (const tool of ["cl", "link", "lib", "ml", "ml64", "armasm64"]) {
+      addWindowsTool(join(directory, "VC/Tools/MSVC", version, `bin/Host${nativeHost}`, target, tool + ".exe"));
+    }
+  }
+}
+
+function addWindowsTools(root: string) {
+  addWindowsTool(join(root, "project/node_modules/.bin/node-gyp.exe"));
+  addVisualStudio(join(root, "vs"));
+  addWindowsTool(join(root, "sdk/bin/10.0.1.0", nativeHost, "rc.exe"));
+  write(root, emptyFiles("sdk/Include/10.0.1.0/shared/sdkddkver.h", "bin/.keep"));
+  write(root, emptyFiles("headers/Debug/node.lib", "headers/Release/node.lib"));
+  for (const target of ["x64", "x86", "arm64"]) {
+    mkdirSync(join(root, "sdk/Lib/10.0.1.0/um", target), { recursive: true });
+  }
+}
+
+/** It prints `output`, whatever it is asked. */
+function addNode(directory: string, output: string) {
+  if (!isWindows) return write(directory, { node: `#!/bin/sh\necho '${output}'\n` }, 0o755);
+  addWindowsTool(join(directory, "node.exe"));
+  write(directory, { "node.txt": output });
+}
+
+function addNodeGyp(directory: string, sh: string, cmd: string) {
+  const files = isWindows ? { "node-gyp.cmd": `@echo off\r\n${cmd}\r\n` } : { "node-gyp": `#!/bin/sh\n${sh}\n` };
+  write(join(directory, "node_modules/.bin"), files, 0o755);
+}
+
+/** PATH has no Python, make or Node.js. The project has a node-gyp package that only says how it was run. */
+function project(files: Record<string, string>, fixture?: string) {
+  const dir = tempDir("node-gyp", {});
+  const root = String(dir);
+  const cwd = join(root, "project");
+  if (fixture) cpSync(join(import.meta.dir, "fixtures", "node-gyp", fixture), cwd, { recursive: true });
+  write(cwd, { "package.json": "{}", ...files });
+  write(join(root, "headers"), headers);
+  (isWindows ? addWindowsTools : addTools)(root);
 
   const baseEnv = {
     ...Object.fromEntries(
@@ -97,12 +186,26 @@ function project(files: Record<string, string>, fixture?: string) {
         ([name]) =>
           !/^(npm_|GYP_|BUN_JSC_|MAKE|JOBS$|V$|PYTHON$|.*FLAGS$|(NODE|BUN)_OPTIONS$|.*_PROXY$|CC$|CXX$|AR$|LINK$)/i.test(
             name,
+          ) &&
+          !/^(PATH$|ProgramData$|USERPROFILE$|LOCALAPPDATA$|VC|VS|WindowsSDK|UniversalCRT|NETFX|Preferred|NODE_EXTRA_CA_CERTS$)/i.test(
+            name,
           ),
       ),
     ),
-    PATH: join(root, "bin"),
+    PATH: join(root, "bin") + (isWindows ? ";" + join(process.env.SystemRoot!, "System32") : ""),
     HOME: join(root, "home"),
+    USERPROFILE: join(root, "home"),
+    ProgramData: join(root, "ProgramData"),
+    VCINSTALLDIR: join(root, "vs/VC/"),
+    VSCMD_VER: "17.14.0",
+    WindowsSDKVersion: "10.0.1.0\\",
+    WindowsSdkDir_10: join(root, "sdk/"),
+    UniversalCRTSdkDir_10: join(root, "ucrt/"),
+    NETFXKitsDir: join(root, "netfx/"),
+    BUN_EXE: bunExe(),
+    JOBS: isWindows ? "1" : undefined,
     XDG_CACHE_HOME: join(root, "cache"),
+    LOCALAPPDATA: join(root, "cache"),
     BUN_FEATURE_FLAG_EXPERIMENTAL_NODE_GYP: "1",
     BUN_FEATURE_FLAG_NO_ORPHANS: undefined,
     BUN_CONFIG_REGISTRY: "http://127.0.0.1:1",
@@ -114,22 +217,27 @@ function project(files: Record<string, string>, fixture?: string) {
     const normalize = (text: string) =>
       text
         .replaceAll(root, "<dir>")
+        .replaceAll(JSON.stringify(root).slice(1, -1), "<dir>")
+        .replaceAll(/<dir>[^\s"']*/g, path => (isWindows ? path.replaceAll("\\", "/") : path))
+        .replaceAll(`Host${nativeHost}/`, "Host/")
+        .replaceAll("\r\n", "\n")
         .replace(/(?<=\S) +/g, " ")
         .trimEnd();
-    return { stdout: normalize(stdout), stderr: normalize(stderr), exitCode };
+    const result = { stdout: normalize(stdout), stderr: normalize(stderr), exitCode };
+    return Object.defineProperty(result, "pid", { value: proc.pid }) as typeof result & { pid: number };
   }
   return {
     root,
     cwd,
     env: baseEnv,
+    cache: join(root, cachePath),
     bun,
     install: (args: string[], env?: Record<string, string | undefined>) =>
       bun(["install", ...args], { BUN_INSTALL_CACHE_DIR: join(root, "install-cache"), ...env }),
     gyp: (args: string[], env?: Record<string, string | undefined>) => bun(["x", "node-gyp", ...args], env),
     read: (name: string) => readFileSync(join(cwd, name), "utf8"),
     config: () => JSON.parse(readFileSync(join(cwd, "build/config.gypi"), "utf8").replace(/#.*/, "")),
-    built: () =>
-      [...new Bun.Glob("**").scanSync(join(cwd, "build"))].filter(name => !name.endsWith("ar-file-list")).sort(),
+    built: () => filesIn(join(cwd, "build")).filter(name => !name.endsWith("ar-file-list")),
     /** Makes a file newer than everything that was built. */
     touch(name: string) {
       const later = new Date(Date.now() + 60_000);
@@ -173,7 +281,16 @@ async function mkfifo(...paths: string[]) {
   expect(await Bun.spawn(["mkfifo", ...paths]).exited).toBe(0);
 }
 
+const parents = (p: { root: string }) =>
+  readFileSync(join(p.root, "parents"), "utf8").replaceAll("\0", " ").replaceAll(/ +$/gm, "");
+
+/** For cmd. */
+const waitFor = (path: string) =>
+  `call "%BUN_EXE%" -e "while (!require('fs').existsSync(process.argv[1])) Bun.sleepSync(5)" "${path}"`;
+
 const taskset = Bun.which("taskset");
+/** On macOS and FreeBSD, nothing ends a process with its parent, so a compiler that is running finishes. */
+const signalsOrphans = !isMacOS && !isFreeBSD;
 
 /** Nothing signals that a compiler does not start, so each gives one too many some time to. */
 const countRunning = (root: string, limit: number) =>
@@ -219,15 +336,28 @@ const withoutBoilerplate = (stdout: string) =>
       / '-D(USING_UV_SHARED=1|USING_V8_SHARED=1|V8_DEPRECATION_WARNINGS=1|_LARGEFILE_SOURCE|_FILE_OFFSET_BITS=64)'/g,
       "",
     )
-    .replaceAll(/ -I<dir>\/headers\S+| -MMD -MF \S+/g, "")
+    .replaceAll(/ -I<dir>\/headers\S+| -MMD -MF \S+| -arch (arm64|x86_64)| '-D_DARWIN_USE_64_BIT_INODE=1'/g, "")
     .replaceAll(/LD_LIBRARY_PATH=\S+ export LD_LIBRARY_PATH; /g, "");
 
-describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
+describe.concurrent("built-in node-gyp", () => {
   // The fixtures give the commands that node-gyp 13.1.0 gives to make.
-  describe("commands", () => {
-    test("one target", async () => {
+  describe.skipIf(isWindows)("commands", () => {
+    test.skipIf(!isLinux && !isMacOS)("one target", async () => {
       using p = project(simple);
-      expect(await p.gyp(["rebuild", "--verbose"])).toMatchInlineSnapshot(`
+      const result = await p.gyp(["rebuild", "--verbose", "--arch=x64"]);
+      if (isMacOS)
+        expect(result).toMatchInlineSnapshot(`
+        {
+          "exitCode": 0,
+          "stderr": "",
+          "stdout": 
+        "  cc -o Release/obj.target/a/a.o ../a.c '-DNODE_GYP_MODULE_NAME=a' '-DUSING_UV_SHARED=1' '-DUSING_V8_SHARED=1' '-DV8_DEPRECATION_WARNINGS=1' '-D_DARWIN_USE_64_BIT_INODE=1' '-D_LARGEFILE_SOURCE' '-D_FILE_OFFSET_BITS=64' '-DBUILDING_NODE_EXTENSION' -I<dir>/headers/include/node -I<dir>/headers/src -I<dir>/headers/deps/openssl/config -I<dir>/headers/deps/openssl/openssl/include -I<dir>/headers/deps/uv/include -I<dir>/headers/deps/zlib -I<dir>/headers/deps/v8/include -fasm-blocks -mpascal-strings -Os -gdwarf-2 -arch x86_64 -MMD -MF Release/obj.target/a/a.o.d -c
+          c++ -bundle -undefined dynamic_lookup -arch x86_64 -L./Release -o Release/a.node Release/obj.target/a/a.o"
+        ,
+        }
+      `);
+      else
+        expect(result).toMatchInlineSnapshot(`
         {
           "exitCode": 0,
           "stderr": "",
@@ -238,7 +368,17 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
         ,
         }
       `);
-      expect(p.built()).toMatchInlineSnapshot(`
+      if (isMacOS)
+        expect(p.built()).toMatchInlineSnapshot(`
+        [
+          "Release/a.node",
+          "Release/obj.target/a/a.o",
+          "bun-gyp.json",
+          "config.gypi",
+        ]
+      `);
+      else
+        expect(p.built()).toMatchInlineSnapshot(`
         [
           "Release/a.node",
           "Release/obj.target/a.node",
@@ -249,7 +389,7 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
       `);
     });
 
-    test("variables, conditions, merging and filters", async () => {
+    test.skipIf(!isLinux && !isMacOS)("variables, conditions, merging and filters", async () => {
       using p = project(
         { ...emptyFiles("a.c", "b.c", "d_win.c"), "inc/late.gypi": "{'defines': ['LA\\\r\nTE']}\r\n" },
         "language",
@@ -257,7 +397,12 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
       const { stdout, stderr, exitCode } = await p.gyp(["rebuild", "-v"]);
       expect(stderr).toBe("");
       const lines = withoutBoilerplate(stdout).split("\n");
-      expect(lines[0].split(/ (?='?-)/)).toMatchInlineSnapshot(`
+      if (isMacOS)
+        expect(lines[0].split(" '-DZ=.' ")[1]).toMatchInlineSnapshot(
+          `"'-DC3' '-DC4' '-DC7' '-DC8' '-DC10' '-DC11' '-DC13' '-DC14' '-DC17' '-DC18' '-DBUILDING_NODE_EXTENSION' '-DT1' '-DT2' '-DBASE' '-DREL' -I/abs -I../inc/here -I../up -I../depth -I../7 -fasm-blocks -mpascal-strings -Os -gdwarf-2 -c"`,
+        );
+      else
+        expect(lines[0].split(/ (?='?-)/)).toMatchInlineSnapshot(`
         [
           "  cc",
           "-o Release/obj.target/language/a.o ../a.c",
@@ -334,7 +479,12 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
           "-c",
         ]
       `);
-      expect(lines.slice(-2)).toMatchInlineSnapshot(`
+      if (isMacOS)
+        expect(lines.at(-1)).toMatchInlineSnapshot(
+          `"  c++ -bundle -undefined dynamic_lookup -L./Release -o Release/language.node Release/obj.target/language/a.o Release/obj.target/language/b.o Release/obj.target/language/d_win.o"`,
+        );
+      else
+        expect(lines.slice(-2)).toMatchInlineSnapshot(`
         [
           "  g++ -o Release/obj.target/language.node -shared -Wl,-z,relro -Wl,-soname=language.node -Wl,--start-group Release/obj.target/language/a.o Release/obj.target/language/b.o Release/obj.target/language/d_win.o -Wl,--end-group ",
           "  ln -f "Release/obj.target/language.node" "Release/language.node" 2>/dev/null || (rm -rf "Release/language.node" && cp -af "Release/obj.target/language.node" "Release/language.node")",
@@ -346,11 +496,14 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
     test.each([
       ["'variables': { 'l': ['', 'a'] }, 'defines': ['X=<(l)']", `'-DX="" a'`],
       ["'defines': ['X=<(a\\nb)']", "'-DX=<(a\nb)'"],
-      ["'conditions': [['1==1', { 'libraries': ['a/../b.a'] }]]", "-Wl,--end-group a/../b.a"],
+      [
+        "'conditions': [['1==1', { 'libraries': ['a/../b.a'] }]]",
+        isMacOS ? "a.o a/../b.a" : "-Wl,--end-group a/../b.a",
+      ],
       [`'conditions': [['"" in OS and "a" in ("a",) and [1] != [1, 2]', { 'defines': ['X'] }]]`, "'-DX'"],
       ["'configurations': { 'Release': { 'inherit_from': ['Release'], 'defines': ['X'] } }", "'-DX'"],
-      ["'type': 'static_library', 'link_settings': { 'cflags': ['-DNOT'] }", "-fPIC -O3 -MMD"],
-      ["'link_settings': { 'cflags': ['-DOWN'] }", "-fPIC -DOWN -O3 -MMD"],
+      ["'type': 'static_library', 'link_settings': { 'defines': ['NOT'] }", "'-D_FILE_OFFSET_BITS=64' -I"],
+      ["'link_settings': { 'defines': ['OWN'] }", "'-DOWN'"],
     ])("%s", async (extra, expected) => {
       using p = project({ ...simple, "binding.gyp": target(extra) });
       expect((await p.gyp(["rebuild", "-v"])).stdout).toContain(expected);
@@ -362,10 +515,10 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
         "binding.gyp": `{ 'targets': [
           { 'target_name': 'a', 'sources': ['a.c'], 'dependencies': ['b', 'c'], 'defines': ['N=>(_dependencies)'] },
           { 'target_name': 'b', 'type': 'none', 'dependencies': ['c'], 'export_dependent_settings': ['c'] },
-          { 'target_name': 'c', 'type': 'none', 'direct_dependent_settings': { 'cflags': ['-DONCE'] } }] }`,
+          { 'target_name': 'c', 'type': 'none', 'direct_dependent_settings': { ${cflags("['-DONCE']")} } }] }`,
       });
       const { stdout } = await p.gyp(["rebuild", "-v"]);
-      expect(stdout).toContain("-fPIC -DONCE -O3");
+      expect(stdout.match(/-DONCE/g)).toHaveLength(1);
       expect(stdout).toContain("'-DN=binding.gyp:b binding.gyp:c'");
     });
 
@@ -398,12 +551,43 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
       expect((await p.gyp(["rebuild", "-v"])).stdout).toContain("'-Da' '-Db' '-Dc' '-Dd' '-De' '-Dg' '-Dh' '-Di' '-DB");
     });
 
-    test("dependencies", async () => {
+    test.skipIf(!isLinux && !isMacOS)("dependencies", async () => {
       const sources = ["m.cc", "main.c", "deps/a.c", "deps/b.c", "deps/s.c", "deps/h.c", "other/o.c", "other/p.c"];
       using p = project(emptyFiles(...sources, "prebuilt.o"), "dependencies");
       const { stdout, stderr, exitCode } = await p.gyp(["rebuild", "--debug", "--loglevel=silly"]);
       expect(stderr).toBe("");
-      expect(withoutBoilerplate(stdout)).toMatchInlineSnapshot(`
+      if (isMacOS)
+        expect(withoutBoilerplate(stdout)).toMatchInlineSnapshot(`
+        "  cc -o Debug/obj.target/b/deps/b.o ../deps/b.c '-DNODE_GYP_MODULE_NAME=b' -fasm-blocks -mpascal-strings -Os -gdwarf-2 -c
+          rm -f Debug/prebee.a && libtool -no_warning_for_no_symbols -static -o Debug/prebee.a Debug/obj.target/b/deps/b.o
+          cc -o Debug/obj.target/behind_shared/deps/h.o ../deps/h.c '-DNODE_GYP_MODULE_NAME=behind_shared' -fasm-blocks -mpascal-strings -Os -gdwarf-2 -c
+          rm -f Debug/behind_shared.a && libtool -no_warning_for_no_symbols -static -o Debug/behind_shared.a Debug/obj.target/behind_shared/deps/h.o
+          touch Debug/obj.target/deps/group.stamp
+          cc -o Debug/obj.target/hard/deps/h.o ../deps/h.c '-DNODE_GYP_MODULE_NAME=hard' -fasm-blocks -mpascal-strings -Os -gdwarf-2 -c
+          rm -f Debug/hard.a && libtool -no_warning_for_no_symbols -static -o Debug/hard.a Debug/obj.target/hard/deps/h.o
+          cc -o Debug/obj.target/linked/deps/h.o ../deps/h.c '-DNODE_GYP_MODULE_NAME=linked' -fasm-blocks -mpascal-strings -Os -gdwarf-2 -c
+          rm -f Debug/linked.a && libtool -no_warning_for_no_symbols -static -o Debug/linked.a Debug/obj.target/linked/deps/h.o
+          touch Debug/obj.target/deps/settings.stamp
+          cc -o Debug/obj.target/liba/deps/a.o ../deps/a.c '-DNODE_GYP_MODULE_NAME=liba' '-DALL_B' '-DDIRECT_B' '-DFROM_NONE' -fasm-blocks -mpascal-strings -Os -gdwarf-2 -c
+          rm -f Debug/a.a && libtool -no_warning_for_no_symbols -static -o Debug/a.a Debug/obj.target/liba/deps/a.o
+          cc -o Debug/obj.target/only_original/deps/h.o ../deps/h.c '-DNODE_GYP_MODULE_NAME=only_original' -fasm-blocks -mpascal-strings -Os -gdwarf-2 -c
+          rm -f Debug/only_original.a && libtool -no_warning_for_no_symbols -static -o Debug/only_original.a Debug/obj.target/only_original/deps/h.o
+          cc -o Debug/obj.target/shared/deps/s.o ../deps/s.c '-DNODE_GYP_MODULE_NAME=shared' -fasm-blocks -mpascal-strings -Os -gdwarf-2 -c
+          c++ -shared -L./Debug -install_name @rpath/libshared.dylib -o "Debug/libshared.dylib" ./Debug/obj.target/shared/deps/s.o ./Debug/behind_shared.a -lrt
+          cc -o Debug/obj.target/o/other/o.o ../other/o.c '-DNODE_GYP_MODULE_NAME=o' -fasm-blocks -mpascal-strings -Os -gdwarf-2 -c
+          rm -f Debug/o.a && libtool -no_warning_for_no_symbols -static -o Debug/o.a Debug/obj.target/o/other/o.o
+          cc -o Debug/obj.target/p/other/p.o ../other/p.c '-DNODE_GYP_MODULE_NAME=p' -fasm-blocks -mpascal-strings -Os -gdwarf-2 -c
+          rm -f Debug/p.a && libtool -no_warning_for_no_symbols -static -o Debug/p.a Debug/obj.target/p/other/p.o
+          c++ -o Debug/obj.target/m/m.o ../m.cc '-DNODE_GYP_MODULE_NAME=m' '-DDEPTH=..' '-DALL_B' '-DDIRECT_A' '-DDIRECT_B' '-DFROM_NONE' '-DBUILDING_NODE_EXTENSION' -I../deps/inc_a -fasm-blocks -mpascal-strings -Os -gdwarf-2 -c
+          c++ -bundle -undefined dynamic_lookup -L./Debug -L../ld_m -L/abs -L../deps/ld_a -o Debug/m.node Debug/obj.target/m/m.o Debug/a.a Debug/libshared.dylib Debug/o.a Debug/p.a Debug/prebee.a Debug/hard.a -lm -ldl -lrt
+          cc -o Debug/obj.target/placed/deps/b.o ../deps/b.c '-DNODE_GYP_MODULE_NAME=placed' '-DBUILDING_NODE_EXTENSION' -I./Debug/inc -fasm-blocks -mpascal-strings -Os -gdwarf-2 -c
+          c++ -bundle -undefined dynamic_lookup -L./Debug -o Debug/sub/placed.node Debug/obj.target/placed/deps/b.o ../prebuilt.o Debug/libshared.dylib 
+          ln -f "Debug/sub/placed.node" "Debug/placed.node" 2>/dev/null || (rm -rf "Debug/placed.node" && cp -af "Debug/sub/placed.node" "Debug/placed.node")
+          cc -o Debug/obj.target/tool/main.o ../main.c '-DNODE_GYP_MODULE_NAME=tool' '-DALL_B' '-DFROM_NONE' '-DDIRECT_A' '-DDIRECT_B' -I../deps/inc_a -fasm-blocks -mpascal-strings -Os -gdwarf-2 -c
+          c++ -L./Debug -L../deps/ld_a -o "Debug/tool" ./Debug/obj.target/tool/main.o ./Debug/a.a ./Debug/prebee.a ./Debug/hard.a -lm -ldl"
+      `);
+      else
+        expect(withoutBoilerplate(stdout)).toMatchInlineSnapshot(`
         "  cc -o Debug/obj.target/b/deps/b.o ../deps/b.c '-DNODE_GYP_MODULE_NAME=b' -Wall -fPIC -O0 -c
           rm -f Debug/obj.target/deps/prebee.a && ar crs Debug/obj.target/deps/prebee.a @Debug/obj.target/deps/prebee.a.ar-file-list
           ln -f "Debug/obj.target/deps/prebee.a" "Debug/prebee.a" 2>/dev/null || (rm -rf "Debug/prebee.a" && cp -af "Debug/obj.target/deps/prebee.a" "Debug/prebee.a")
@@ -446,19 +630,44 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
       expect(exitCode).toBe(0);
 
       // A static library only waits for the static libraries that are a `hard_dependency`.
-      expect((await p.gyp(["build", "--release", "liba"])).stdout.match(/(?<=COPY ).*/g)).toEqual([
+      expect((await p.gyp(["build", "--release", "liba"])).stdout.match(/(?<=COPY |LIBTOOL-STATIC ).*/g)).toEqual([
         "Release/hard.a",
         "Release/linked.a",
         "Release/a.a",
       ]);
     });
 
-    test("actions and copies", async () => {
+    test.skipIf(!isLinux && !isMacOS)("actions and copies", async () => {
       const files = ["gen.c", "a.c", "asm.S", "asm2.s", "data/one.txt", "data/dir/two.txt", "with space.txt"];
       using p = project(emptyFiles(...files, "sub/in.txt"), "actions");
       const { stdout, stderr, exitCode } = await p.gyp(["rebuild"], { V: "1" });
       expect(stderr).toBe("");
-      expect(withoutBoilerplate(stdout)).toMatchInlineSnapshot(`
+      if (isMacOS)
+        expect(withoutBoilerplate(stdout)).toMatchInlineSnapshot(`
+        "  cc -o Release/obj.target/gen/gen.o ../gen.c '-DNODE_GYP_MODULE_NAME=gen' -fasm-blocks -mpascal-strings -Os -gdwarf-2 -c
+          c++ -L./Release -o "Release/gen" ./Release/obj.target/gen/gen.o 
+          cd ../sub; mkdir -p <dir>/project/build/Release/obj/gen/inc <dir>/project/build/Release/obj/gen/inc/more; sh make.sh "<dir>/project/build/Release/obj/gen/inc/made.h" "<dir>/project/build/Release/obj/gen/inc/more/also.h"
+          touch Release/obj.target/sub/header.stamp
+          cd ../.; mkdir -p <dir>/project/build/Release/obj/gen; "<dir>/project/build/Release/gen" "<dir>/project/build/Release/obj/gen/g1.c"
+          cd ../.; mkdir -p <dir>/project/build/Release/obj.target/a/geni; sh -c "echo \\"int g2;\\" > <dir>/project/build/Release/obj.target/a/geni/g2.c"
+          cd ../.; mkdir -p build/rel; touch build/rel/out.txt
+          cc -o Release/obj.target/a/a.o ../a.c '-DNODE_GYP_MODULE_NAME=a' '-DBUILDING_NODE_EXTENSION' -I./Release/obj/gen/inc -fasm-blocks -mpascal-strings -Os -gdwarf-2 -c
+          cc -o Release/obj.target/a/asm.o ../asm.S '-DNODE_GYP_MODULE_NAME=a' '-DBUILDING_NODE_EXTENSION' -I./Release/obj/gen/inc -fasm-blocks -mpascal-strings -Os -gdwarf-2 -c
+          cc -o Release/obj.target/a/asm2.o ../asm2.s '-DNODE_GYP_MODULE_NAME=a' '-DBUILDING_NODE_EXTENSION' -I./Release/obj/gen/inc -fasm-blocks -mpascal-strings -Os -gdwarf-2 -c
+          cc -o Release/obj.target/a/gen/g1.o Release/obj/gen/g1.c '-DNODE_GYP_MODULE_NAME=a' '-DBUILDING_NODE_EXTENSION' -I./Release/obj/gen/inc -fasm-blocks -mpascal-strings -Os -gdwarf-2 -c
+          cc -o Release/obj.target/a/geni/g2.o Release/obj.target/a/geni/g2.c '-DNODE_GYP_MODULE_NAME=a' '-DBUILDING_NODE_EXTENSION' -I./Release/obj/gen/inc -fasm-blocks -mpascal-strings -Os -gdwarf-2 -c
+          c++ -bundle -undefined dynamic_lookup -L./Release -o Release/a.node Release/obj.target/a/a.o Release/obj.target/a/asm.o Release/obj.target/a/asm2.o Release/obj.target/a/gen/g1.o Release/obj.target/a/geni/g2.o 
+          cd ../.; touch "<dir>/project/build/Release/ran"
+          ln -f "../data/one.txt" "Release/copied/one.txt" 2>/dev/null || (rm -rf "Release/copied/one.txt" && cp -af "../data/one.txt" "Release/copied/one.txt")
+          ln -f "../data/dir" "Release/copied/dir" 2>/dev/null || (rm -rf "Release/copied/dir" && cp -af "../data/dir" "Release/copied/dir")
+          ln -f "../with space.txt" "Release/copied/with space.txt" 2>/dev/null || (rm -rf "Release/copied/with space.txt" && cp -af "../with space.txt" "Release/copied/with space.txt")
+          ln -f "Release/a.node" "Release/copied/a.node" 2>/dev/null || (rm -rf "Release/copied/a.node" && cp -af "Release/a.node" "Release/copied/a.node")
+          ln -f "Release/a.node" "../build/lib/a.node" 2>/dev/null || (rm -rf "../build/lib/a.node" && cp -af "Release/a.node" "../build/lib/a.node")
+          ln -f "../data/one.txt" "<dir>/project/build/abs/one.txt" 2>/dev/null || (rm -rf "<dir>/project/build/abs/one.txt" && cp -af "../data/one.txt" "<dir>/project/build/abs/one.txt")
+          touch Release/obj.target/after.stamp"
+      `);
+      else
+        expect(withoutBoilerplate(stdout)).toMatchInlineSnapshot(`
         "  cc -o Release/obj.target/gen/gen.o ../gen.c '-DNODE_GYP_MODULE_NAME=gen' -Wall -fPIC -O3 -c
           g++ -o Release/gen -Wl,--start-group Release/obj.target/gen/gen.o -Wl,--end-group
           cd ../sub; mkdir -p <dir>/project/build/Release/obj/gen/inc <dir>/project/build/Release/obj/gen/inc/more; sh make.sh "<dir>/project/build/Release/obj/gen/inc/made.h" "<dir>/project/build/Release/obj/gen/inc/more/also.h"
@@ -482,7 +691,37 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
           ln -f "../data/one.txt" "<dir>/project/build/abs/one.txt" 2>/dev/null || (rm -rf "<dir>/project/build/abs/one.txt" && cp -af "../data/one.txt" "<dir>/project/build/abs/one.txt")
           touch Release/obj.target/after.stamp"
       `);
-      expect(p.built()).toMatchInlineSnapshot(`
+      if (isMacOS)
+        expect(p.built()).toMatchInlineSnapshot(`
+        [
+          "Release/a.node",
+          "Release/copied/a.node",
+          "Release/copied/dir/two.txt",
+          "Release/copied/one.txt",
+          "Release/copied/with space.txt",
+          "Release/gen",
+          "Release/obj.target/a/a.o",
+          "Release/obj.target/a/asm.o",
+          "Release/obj.target/a/asm2.o",
+          "Release/obj.target/a/gen/g1.o",
+          "Release/obj.target/a/geni/g2.c",
+          "Release/obj.target/a/geni/g2.o",
+          "Release/obj.target/after.stamp",
+          "Release/obj.target/gen/gen.o",
+          "Release/obj.target/sub/header.stamp",
+          "Release/obj/gen/g1.c",
+          "Release/obj/gen/inc/made.h",
+          "Release/obj/gen/inc/more/also.h",
+          "Release/ran",
+          "abs/one.txt",
+          "bun-gyp.json",
+          "config.gypi",
+          "lib/a.node",
+          "rel/out.txt",
+        ]
+      `);
+      else
+        expect(p.built()).toMatchInlineSnapshot(`
         [
           "Release/a.node",
           "Release/copied/a.node",
@@ -522,7 +761,7 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
       });
     });
 
-    test("a dependency behind a symlink, outside of the package", async () => {
+    test.skipIf(!isLinux && !isMacOS)("a dependency behind a symlink, outside of the package", async () => {
       using p = project({
         "binding.gyp": `{ 'targets': [{ 'target_name': 'a', 'sources': ['../far/far.c'], 'dependencies': ['link/l.gyp:l'] }] }`,
         "../far/l.gyp": `{ 'targets': [{ 'target_name': 'l', 'type': 'static_library', 'sources': ['l.c'],
@@ -532,7 +771,15 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
       symlinkSync("../far", join(p.cwd, "link"));
       const { stdout, stderr, exitCode } = await p.gyp(["rebuild", "-v"]);
       expect(stderr).toBe("");
-      expect(withoutBoilerplate(stdout)).toMatchInlineSnapshot(`
+      if (isMacOS)
+        expect(withoutBoilerplate(stdout)).toMatchInlineSnapshot(`
+        "  cc -o Release/obj.target/l/../far/l.o ../../far/l.c '-DNODE_GYP_MODULE_NAME=l' -fasm-blocks -mpascal-strings -Os -gdwarf-2 -c
+          rm -f Release/l.a && libtool -no_warning_for_no_symbols -static -o Release/l.a Release/obj.target/l/../far/l.o
+          cc -o Release/obj.target/a/../far/far.o ../../far/far.c '-DNODE_GYP_MODULE_NAME=a' '-DBUILDING_NODE_EXTENSION' -I../../far -fasm-blocks -mpascal-strings -Os -gdwarf-2 -c
+          c++ -bundle -undefined dynamic_lookup -L./Release -o Release/a.node Release/obj.target/a/../far/far.o Release/l.a"
+      `);
+      else
+        expect(withoutBoilerplate(stdout)).toMatchInlineSnapshot(`
         "  cc -o Release/obj.target/l/../far/l.o ../../far/l.c '-DNODE_GYP_MODULE_NAME=l' -Wall -fPIC -O3 -c
           rm -f Release/obj.target/../far/l.a && ar crs Release/obj.target/../far/l.a @Release/obj.target/../far/l.a.ar-file-list
           ln -f "Release/obj.target/../far/l.a" "Release/l.a" 2>/dev/null || (rm -rf "Release/l.a" && cp -af "Release/obj.target/../far/l.a" "Release/l.a")
@@ -543,7 +790,7 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
       expect(exitCode).toBe(0);
     });
 
-    test("options and environment", async () => {
+    test.skipIf(!isLinux && !isMacOS)("options and environment", async () => {
       using p = project(emptyFiles("a.c", "b.cc"), "environment");
       write(p.root, { "home/.gyp/include.gypi": `{ 'target_defaults': { 'defines': ['HOME_GYP'] } }` });
       const options = ["--thin=yes", "--opt=cli", "--many=M1", "--many=M2", "--arc", "ia32", "--no-thing", "-v"];
@@ -565,7 +812,16 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
         npm_config_argv: "<(nope)",
       });
       expect(stderr).toBe("");
-      expect(withoutBoilerplate(stdout)).toMatchInlineSnapshot(`
+      if (isMacOS)
+        expect(withoutBoilerplate(stdout)).toMatchInlineSnapshot(`
+        "  cc -DCC -o Release/obj.target/s/a.o ../a.c '-DHOME_GYP' '-DEXTRA' '-DOWN_COMMON' '-DNODE_GYP_MODULE_NAME=s' -fasm-blocks -mpascal-strings -Os -gdwarf-2 -DCPP_ENV -DC_ENV -c
+          rm -f Release/s.a && libtool -no_warning_for_no_symbols -static -o Release/s.a Release/obj.target/s/a.o
+          cc -DCC -o Release/obj.target/a/a.o ../a.c '-DHOME_GYP' '-DEXTRA' '-DOWN_COMMON' '-DNODE_GYP_MODULE_NAME=a' '-DOPT=cli' '-DOWN=yes' '-DENV=package' '-DGD=a b' '-DARCH=ia32' '-DM1' '-DM2' '-DNUM3' '-DBARE' '-DBUILDING_NODE_EXTENSION' -fasm-blocks -mpascal-strings -Os -gdwarf-2 -DCPP_ENV -DC_ENV -c
+          g++ -DCXX -o Release/obj.target/a/b.o ../b.cc '-DHOME_GYP' '-DEXTRA' '-DOWN_COMMON' '-DNODE_GYP_MODULE_NAME=a' '-DOPT=cli' '-DOWN=yes' '-DENV=package' '-DGD=a b' '-DARCH=ia32' '-DM1' '-DM2' '-DNUM3' '-DBARE' '-DBUILDING_NODE_EXTENSION' -fasm-blocks -mpascal-strings -Os -gdwarf-2 -DCPP_ENV -DCXX_ENV -c
+          g++ -DLINK -bundle -undefined dynamic_lookup -L./Release -Wl,-rpath,\\$ORIGIN -o Release/a.node Release/obj.target/a/a.o Release/obj.target/a/b.o Release/s.a"
+      `);
+      else
+        expect(withoutBoilerplate(stdout)).toMatchInlineSnapshot(`
         "  cc -DCC -o Release/obj.target/s/a.o ../a.c '-DHOME_GYP' '-DEXTRA' '-DOWN_COMMON' '-DNODE_GYP_MODULE_NAME=s' -Wall -O3 -DCPP_ENV -DC_ENV -c
           rm -f Release/obj.target/s.a && <dir>/bin/ar crs Release/obj.target/s.a @Release/obj.target/s.a.ar-file-list
           ln -f "Release/obj.target/s.a" "Release/s.a" 2>/dev/null || (rm -rf "Release/s.a" && cp -af "Release/obj.target/s.a" "Release/s.a")
@@ -586,6 +842,19 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
         },
       });
       expect(exitCode).toBe(0);
+    });
+
+    test("what differs between the systems", async () => {
+      using p = project({
+        "binding.gyp": `{ 'targets': [{ 'target_name': 'a', 'type': 'static_library', 'sources': ['a.cc'],
+          'defines': ['OS=<(OS)'], 'include_dirs': ['$(MAKE)/$(SHELL)'] }] }`,
+        "a.cc": "",
+      });
+      const { stdout } = await p.gyp(["rebuild", "-v"]);
+      expect(stdout).toStartWith(isLinux ? "  g++ " : "  c++ ");
+      expect(stdout).toContain(`'-DOS=${osName}'`);
+      expect(stdout).toContain(` -I${isFreeBSD ? "gmake" : "make"}/${isAndroid ? "/system/bin/sh" : "/bin/sh"} `);
+      expect(stdout.includes(".ar-file-list")).toBe(isLinux || isAndroid);
     });
 
     test("a command that is too long for one argument", async () => {
@@ -610,17 +879,1017 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
     });
   });
 
+  describe.skipIf(!isMacOS)("xcode_settings", () => {
+    const sources = ["a.c", "b.cc", "c.m", "d.mm"];
+    const settings = (xcode_settings: object, rest: object = {}) => ({
+      ...emptyFiles(...sources),
+      "binding.gyp": JSON.stringify({ targets: [{ target_name: "a", sources, xcode_settings, ...rest }] }),
+    });
+    const commands = async (files: Record<string, string>, args: string[] = []) => {
+      using p = project(files);
+      const { stdout, stderr, exitCode } = await p.gyp(["rebuild", "-v", ...args]);
+      expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+      return stdout;
+    };
+
+    test("like those of Node.js", async () => {
+      const stdout = await commands(
+        settings({
+          ALWAYS_SEARCH_USER_PATHS: "NO",
+          CLANG_CXX_LANGUAGE_STANDARD: "gnu++20",
+          CLANG_CXX_LIBRARY: "libc++",
+          DYLIB_INSTALL_NAME_BASE: "@rpath",
+          GCC_CW_ASM_SYNTAX: "NO",
+          GCC_DYNAMIC_NO_PIC: "NO",
+          GCC_ENABLE_CPP_EXCEPTIONS: "NO",
+          GCC_ENABLE_CPP_RTTI: "NO",
+          GCC_ENABLE_PASCAL_STRINGS: "NO",
+          GCC_OPTIMIZATION_LEVEL: "3",
+          GCC_STRICT_ALIASING: "NO",
+          MACOSX_DEPLOYMENT_TARGET: "13.5",
+          OTHER_CFLAGS: ["-DC"],
+          OTHER_LDFLAGS: ["-Wl,-search_paths_first"],
+          PREBINDING: "NO",
+          WARNING_CFLAGS: ["-Wextra"],
+        }),
+      );
+      expect(withoutBoilerplate(stdout)).toMatchInlineSnapshot(`
+        "  cc -o Release/obj.target/a/a.o ../a.c '-DNODE_GYP_MODULE_NAME=a' '-DBUILDING_NODE_EXTENSION' -O3 -gdwarf-2 -fno-strict-aliasing -mmacosx-version-min=13.5 -Wextra -DC -c
+          c++ -o Release/obj.target/a/b.o ../b.cc '-DNODE_GYP_MODULE_NAME=a' '-DBUILDING_NODE_EXTENSION' -O3 -gdwarf-2 -fno-strict-aliasing -mmacosx-version-min=13.5 -Wextra -std=gnu++20 -stdlib=libc++ -fno-rtti -fno-exceptions -DC -c
+          cc '-DNODE_GYP_MODULE_NAME=a' '-DBUILDING_NODE_EXTENSION' -O3 -gdwarf-2 -fno-strict-aliasing -mmacosx-version-min=13.5 -Wextra -DC -c -o Release/obj.target/a/c.o ../c.m
+          c++ '-DNODE_GYP_MODULE_NAME=a' '-DBUILDING_NODE_EXTENSION' -O3 -gdwarf-2 -fno-strict-aliasing -mmacosx-version-min=13.5 -Wextra -std=gnu++20 -stdlib=libc++ -fno-rtti -fno-exceptions -DC -c -o Release/obj.target/a/d.o ../d.mm
+          c++ -bundle -Wl,-search_paths_first -undefined dynamic_lookup -mmacosx-version-min=13.5 -L./Release -stdlib=libc++ -o Release/a.node Release/obj.target/a/a.o Release/obj.target/a/b.o Release/obj.target/a/c.o Release/obj.target/a/d.o"
+      `);
+    });
+
+    test("that are switched on", async () => {
+      const names = [
+        "CLANG_ENABLE_OBJC_ARC",
+        "CLANG_WARN_CONSTANT_CONVERSION",
+        "CLANG_WARN_OBJC_MISSING_PROPERTY_SYNTHESIS",
+        "DEAD_CODE_STRIPPING",
+        "GCC_CHAR_IS_UNSIGNED_CHAR",
+        "GCC_DYNAMIC_NO_PIC",
+        "GCC_ENABLE_SSE3_EXTENSIONS",
+        "GCC_ENABLE_SSE41_EXTENSIONS",
+        "GCC_ENABLE_SSE42_EXTENSIONS",
+        "GCC_ENABLE_SUPPLEMENTAL_SSE3_INSTRUCTIONS",
+        "GCC_INLINES_ARE_PRIVATE_EXTERN",
+        "GCC_OBJC_CALL_CXX_CDTORS",
+        "GCC_STRICT_ALIASING",
+        "GCC_SYMBOLS_PRIVATE_EXTERN",
+        "GCC_TREAT_WARNINGS_AS_ERRORS",
+        "GCC_WARN_ABOUT_MISSING_NEWLINE",
+        "LLVM_LTO",
+        "PREBINDING",
+      ];
+      const stdout = await commands(settings(Object.fromEntries(names.map(name => [name, "YES"]))), ["--arch=x64"]);
+      expect(withoutBoilerplate(stdout)).toMatchInlineSnapshot(`
+        "  cc -o Release/obj.target/a/a.o ../a.c '-DNODE_GYP_MODULE_NAME=a' '-DBUILDING_NODE_EXTENSION' -Wconstant-conversion -funsigned-char -fasm-blocks -mdynamic-no-pic -mpascal-strings -Os -gdwarf-2 -fstrict-aliasing -fvisibility=hidden -Werror -Wnewline-eof -flto -msse3 -mssse3 -msse4.1 -msse4.2 -c
+          c++ -o Release/obj.target/a/b.o ../b.cc '-DNODE_GYP_MODULE_NAME=a' '-DBUILDING_NODE_EXTENSION' -Wconstant-conversion -funsigned-char -fasm-blocks -mdynamic-no-pic -mpascal-strings -Os -gdwarf-2 -fstrict-aliasing -fvisibility=hidden -Werror -Wnewline-eof -flto -msse3 -mssse3 -msse4.1 -msse4.2 -fvisibility-inlines-hidden -c
+          cc '-DNODE_GYP_MODULE_NAME=a' '-DBUILDING_NODE_EXTENSION' -Wconstant-conversion -funsigned-char -fasm-blocks -mdynamic-no-pic -mpascal-strings -Os -gdwarf-2 -fstrict-aliasing -fvisibility=hidden -Werror -Wnewline-eof -flto -msse3 -mssse3 -msse4.1 -msse4.2 -fobjc-arc -Wobjc-missing-property-synthesis -c -o Release/obj.target/a/c.o ../c.m
+          c++ '-DNODE_GYP_MODULE_NAME=a' '-DBUILDING_NODE_EXTENSION' -Wconstant-conversion -funsigned-char -fasm-blocks -mdynamic-no-pic -mpascal-strings -Os -gdwarf-2 -fstrict-aliasing -fvisibility=hidden -Werror -Wnewline-eof -flto -msse3 -mssse3 -msse4.1 -msse4.2 -fvisibility-inlines-hidden -fobjc-arc -Wobjc-missing-property-synthesis -fobjc-call-cxx-cdtors -c -o Release/obj.target/a/d.o ../d.mm
+          c++ -bundle -undefined dynamic_lookup -Wl,-dead_strip -Wl,-prebind -L./Release -o Release/a.node Release/obj.target/a/a.o Release/obj.target/a/b.o Release/obj.target/a/c.o Release/obj.target/a/d.o"
+      `);
+    });
+
+    test.each([
+      [{}, {}, ["--arch=x64"], " -gdwarf-2 -arch x86_64 -MMD "],
+      [{ ARCHS: ["i386"] }, {}, ["--arch=arm64"], " -gdwarf-2 -arch arm64 -MMD "],
+      [{ GCC_ENABLE_SSE3_EXTENSIONS: "YES" }, {}, ["--arch=arm64"], " -arch arm64 -MMD "],
+      [{ ARCHS: ["arm64"] }, {}, ["--arch=x64"], " -arch arm64 -MMD "],
+      [{ ARCHS: ["arm64", "x86_64"] }, {}, ["--arch=x64"], " -arch i386 -MMD "],
+      [{ ARCHS: ["arm64", "x86_64"], VALID_ARCHS: ["arm64"] }, {}, ["--arch=x64"], " -arch arm64 -MMD "],
+      [{ GCC_GENERATE_DEBUGGING_SYMBOLS: "NO" }, {}, [], " -Os -arch "],
+      [{ GCC_C_LANGUAGE_STANDARD: "ansi" }, {}, [], " -ansi -MMD -MF Release/obj.target/a/a.o.d "],
+      [{ GCC_C_LANGUAGE_STANDARD: "c99" }, {}, [], " -std=c99 -MMD "],
+      [{ GCC_ENABLE_OBJC_GC: "required" }, {}, [], " -fobjc-gc-only -MMD "],
+      [{ GCC_THREADSAFE_STATICS: "NO" }, {}, [], " -fno-threadsafe-statics -MMD "],
+      [{ OTHER_CFLAGS: ["-DC"], OTHER_CPLUSPLUSFLAGS: ["-DA", "$(inherited)", "-DB"] }, {}, [], " -DA -DC -DB -MMD "],
+      [{ SDKROOT: "macosx" }, {}, [], " -isysroot /SDKs/macosx.sdk -fasm-blocks "],
+      [{ SDKROOT: "/sdk" }, {}, [], " -undefined dynamic_lookup -isysroot /sdk -arch "],
+      [{ SDKROOT: "nope" }, {}, [], " -undefined dynamic_lookup -arch "],
+      [{ SDKROOT: "x" }, { mac_framework_dirs: ["$(SDKROOT)/F"] }, [], " -L./Release -F/SDKs/x.sdk/F -o "],
+      [{ SDKROOT: "x" }, { libraries: ["$(SDKROOT)/usr/lib/libz.dylib"] }, [], "d.o /SDKs/x.sdk/usr/lib/libz.dylib"],
+      [{}, { libraries: ["$(SDKROOT)/A.framework", "libb.dylib", "-lc"] }, [], "d.o -framework A -lb -lc"],
+      [{ LIBRARY_SEARCH_PATHS: ["lib", "/abs"] }, {}, [], " -L../lib -L/abs -arch "],
+      [{ LD_RUNPATH_SEARCH_PATHS: ["@loader_path"] }, {}, [], " -L./Release -Wl,-rpath,@loader_path -o "],
+      [
+        { OTHER_LDFLAGS: ["-Llib", "-exported_symbols_list x"] },
+        {},
+        [],
+        " -bundle -L../lib -exported_symbols_list ../x ",
+      ],
+      [{ OTHER_LDFLAGS: ["-Wl,-unexported_symbols_list,x"] }, {}, [], " -Wl,-unexported_symbols_list,../x "],
+      [{ ORDER_FILE: "o" }, {}, [], " -Wl,-order_file -Wl,../o -arch "],
+      [{ DYLIB_CURRENT_VERSION: "2" }, { type: "shared_library" }, [], " -current_version 2 -arch "],
+      [{}, { type: "shared_library" }, [], ' -install_name @rpath/a.dylib -o "Release/a.dylib" ./Release/obj.target/'],
+      [
+        { DYLIB_INSTALL_NAME_BASE: "@rpath/x/../y" },
+        { type: "shared_library" },
+        [],
+        " -install_name @rpath/y/a.dylib ",
+      ],
+      [{ LD_DYLIB_INSTALL_NAME: "x y" }, { type: "shared_library" }, [], " -install_name x\\ y -o "],
+      [
+        { OTHER_LDFLAGS: ["-x"] },
+        { type: "static_library" },
+        [],
+        "  rm -f Release/a.a && libtool -x -no_warning_for_no_symbols -static -o Release/a.a ",
+      ],
+      [{}, { cflags: ["-DNOT"], ldflags: ["-not"] }, [], " -bundle -undefined dynamic_lookup -arch "],
+    ])("%j with %j and %j", async (xcodeSettings, rest, args, expected) => {
+      expect(await commands(settings(xcodeSettings, rest), args)).toContain(expected);
+    });
+
+    test("are in the environment of actions", async () => {
+      const names = [
+        ...["BUILT_PRODUCTS_DIR", "CONFIGURATION", "DYLIB_INSTALL_NAME_BASE", "EXECUTABLE_NAME", "MACH_O_TYPE"],
+        ...["LD_DYLIB_INSTALL_NAME", "PRODUCT_NAME", "PRODUCT_TYPE", "SDKROOT", "SRCROOT", "XCODE_VERSION_ACTUAL"],
+      ];
+      const action = { action_name: "x", inputs: [], outputs: ["o"], action: ["sh", "env.sh", "${PRODUCT_NAME}"] };
+      using p = project({
+        ...settings({ SDKROOT: "macosx" }, { actions: [action] }),
+        "env.sh": [...names, "1"].map(name => `echo "${name}=$${name}"\n`).join(""),
+      });
+      expect((await p.gyp(["rebuild"])).stdout).toMatchInlineSnapshot(`
+        "  ACTION binding_gyp_a_target_x o
+        BUILT_PRODUCTS_DIR=<dir>/project/build/Release
+        CONFIGURATION=Release
+        DYLIB_INSTALL_NAME_BASE=@rpath
+        EXECUTABLE_NAME=a.node
+        MACH_O_TYPE=mh_bundle
+        LD_DYLIB_INSTALL_NAME=@rpath/a.node
+        PRODUCT_NAME=a
+        PRODUCT_TYPE=com.apple.product-type.library.dynamic
+        SDKROOT=/SDKs/macosx.sdk
+        SRCROOT=<dir>/project/
+        XCODE_VERSION_ACTUAL=1640
+        1=a
+          CC(target) Release/obj.target/a/a.o
+          CXX(target) Release/obj.target/a/b.o
+          CXX(target) Release/obj.target/a/c.o
+          CXX(target) Release/obj.target/a/d.o
+          SOLINK_MODULE(target) Release/a.node"
+      `);
+    });
+
+    test("of the file are below those of the target", async () => {
+      const stdout = await commands({
+        "binding.gyp": JSON.stringify({
+          xcode_settings: { GCC_OPTIMIZATION_LEVEL: "1", GCC_C_LANGUAGE_STANDARD: "c99" },
+          targets: [{ target_name: "a", sources: ["a.c"], xcode_settings: { GCC_OPTIMIZATION_LEVEL: "2" } }],
+        }),
+        "a.c": "",
+      });
+      expect(stdout).toMatch(/ -O2 -gdwarf-2 -arch \w+ -std=c99 -MMD /);
+    });
+
+    test("leave $(SDKROOT) in flags to the environment", async () => {
+      using p = project(settings({}, { include_dirs: ["$(SDKROOT)/x"] }));
+      expect((await p.gyp(["rebuild", "-v"], { SDKROOT: "/sdk" })).stdout).toContain(" -I/sdk/x ");
+      expect((await p.gyp(["rebuild"], { SDKROOT: undefined })).stderr).toStartWith(
+        "note: using the node-gyp package: $(SDKROOT) in ",
+      );
+    });
+
+    test("do not exhaust the memory", async () => {
+      const action = ["x", Buffer.alloc(100_000, "${SDKROOT}").toString()];
+      const actions = [{ action_name: "x", inputs: [], outputs: ["o"], action }];
+      using p = project(settings({ SDKROOT: "/" + long }, { actions }));
+      expect((await p.gyp(["configure"])).stderr).toBe(tooLarge);
+    });
+
+    test("ask Xcode once, and only if they have to", async () => {
+      using p = project({
+        "binding.gyp": `{ 'targets': [{ 'target_name': 'a', 'sources': ['a.c'], 'xcode_settings': { 'SDKROOT': 'x' } },
+          { 'target_name': 'b', 'sources': ['a.c'], 'xcode_settings': { 'SDKROOT': 'x' } }] }`,
+        "a.c": "",
+      });
+      const tool = `#!/bin/sh\necho "$(basename $0) $*" >> ${p.root}/log\necho /sdk\n`;
+      write(p.root, { "bin/xcrun": tool, "bin/xcodebuild": tool });
+      expect((await p.gyp(["configure"])).exitCode).toBe(0);
+      expect((await p.gyp(["build"])).exitCode).toBe(0);
+      expect(p.read("../log")).toBe("xcrun --sdk x --show-sdk-path\n");
+    });
+
+    test("do not put dates into archives", async () => {
+      using p = project(settings({}, { type: "static_library" }));
+      write(p.root, { "bin/libtool": `#!/bin/sh\necho "$ZERO_AR_DATE" > Release/a.a\n` });
+      expect((await p.gyp(["rebuild"])).exitCode).toBe(0);
+      expect(p.read("build/Release/a.a")).toBe("1\n");
+    });
+
+    test.each([
+      [{}, { mac_bundle: 1 }, "the bundle a"],
+      [{}, { postbuilds: [{ postbuild_name: "x", action: ["true"] }] }, "the postbuilds of target a"],
+      [{ DEBUG_INFORMATION_FORMAT: "dwarf-with-dsym" }, {}, "the postbuilds of target a"],
+      [{ DEPLOYMENT_POSTPROCESSING: "YES", STRIP_INSTALLED_PRODUCT: "YES" }, {}, "the postbuilds of target a"],
+      [{ DEBUG_INFORMATION_FORMAT: "stabs" }, {}, "the debug format stabs"],
+      [{ GCC_PREFIX_HEADER: "a.h" }, {}, "GCC_PREFIX_HEADER of target a"],
+      [{ IPHONEOS_DEPLOYMENT_TARGET: "9" }, {}, "IPHONEOS_DEPLOYMENT_TARGET of target a"],
+      [{ SDKROOT: "iphoneos" }, {}, "the SDK iphoneos"],
+      [{ ARCHS: ["$(NATIVE_ARCH)"] }, {}, "the architecture $(NATIVE_ARCH)"],
+      [{ OTHER_LDFLAGS: ["-sectcreate a b c"] }, {}, "-sectcreate"],
+      [{ LD_DYLIB_INSTALL_NAME: "$(X)" }, { type: "shared_library" }, "the install name $(X)"],
+      [
+        {},
+        { actions: [{ action_name: "x", inputs: [], outputs: ["${SRCROOT}/o"], action: ["true"] }] },
+        "the output ${SRCROOT}/o",
+      ],
+    ])("%j with %j are for the node-gyp package", async (xcodeSettings, rest, reason) => {
+      using p = project(settings(xcodeSettings, rest));
+      expect(await p.gyp(["configure", "--arch=x64"])).toEqual({
+        stdout: "the package: configure --arch=x64",
+        stderr: `note: using the node-gyp package: ${reason} is not supported`,
+        exitCode: 0,
+      });
+    });
+  });
+
+  // The commands are the ones that MSBuild runs for the projects of node-gyp 13.1.0.
+  describe.skipIf(!isWindows)("in place of MSBuild", () => {
+    const gyp = (...targets: object[]) => JSON.stringify({ targets });
+    const a = (rest: object) => ({ "binding.gyp": gyp({ target_name: "a", sources: ["a.c"], ...rest }), "a.c": "" });
+    const rebuild = ["rebuild", "-v", "--arch=x64"];
+    const short = (stdout: string) =>
+      stdout
+        .replaceAll(/<dir>\/vs\/VC\/Tools\/MSVC\/[\d.]+\/bin\/Host\/|<dir>\/sdk\/bin\/10\.0\.1\.0\/\w+\//g, "")
+        .replaceAll(/ \/I"?<dir>\/headers\S+| \/D (USING_\w+|V8_\w+|_FILE_OFFSET_BITS|_LARGEFILE_SOURCE)(=\d+)?/g, "")
+        .replaceAll(/ kernel32\.lib .* odbc32\.lib/g, "")
+        .replaceAll(/^.*win_delay_load_hook\.cc"?\n/gm, "");
+    const handedOver = (args: string[], reason: string) => ({
+      stdout: ["the package:", ...args].join(" "),
+      stderr: `note: using the node-gyp package: ${reason} is not supported`,
+      exitCode: 0,
+    });
+
+    test("one target", async () => {
+      using p = project(simple);
+      expect(await p.gyp(rebuild)).toMatchInlineSnapshot(`
+        {
+          "exitCode": 0,
+          "stderr": "",
+          "stdout": 
+        "  <dir>/vs/VC/Tools/MSVC/14.44.1/bin/Host/x64/cl.exe /FS /c /I"<dir>/headers/include/node" /I"<dir>/headers/src" /I"<dir>/headers/deps/openssl/config" /I"<dir>/headers/deps/openssl/openssl/include" /I"<dir>/headers/deps/uv/include" /I"<dir>/headers/deps/zlib" /I"<dir>/headers/deps/v8/include" /Zi /nologo /W1 /WX- /diagnostics:column /O2 /GL /D NODE_GYP_MODULE_NAME=a /D USING_UV_SHARED=1 /D USING_V8_SHARED=1 /D V8_DEPRECATION_WARNINGS=1 /D BUILDING_NODE_EXTENSION /D "HOST_BINARY=\\"node.exe\\"" /D _WINDLL /Gm- /EHsc /MD /GS /fp:precise /Zc:wchar_t /Zc:forScope /Zc:inline /Fo"Release\\obj\\a\\\\" /Fd"Release\\obj\\a\\vc143.pdb" /external:W1 /Gd /TP /wd4251 /FC /errorReport:queue "<dir>/project/build/win_delay_load_hook.cc"
+          <dir>/vs/VC/Tools/MSVC/14.44.1/bin/Host/x64/cl.exe /FS /c /I"<dir>/headers/include/node" /I"<dir>/headers/src" /I"<dir>/headers/deps/openssl/config" /I"<dir>/headers/deps/openssl/openssl/include" /I"<dir>/headers/deps/uv/include" /I"<dir>/headers/deps/zlib" /I"<dir>/headers/deps/v8/include" /Zi /nologo /W1 /WX- /diagnostics:column /O2 /GL /D NODE_GYP_MODULE_NAME=a /D USING_UV_SHARED=1 /D USING_V8_SHARED=1 /D V8_DEPRECATION_WARNINGS=1 /D BUILDING_NODE_EXTENSION /D "HOST_BINARY=\\"node.exe\\"" /D _WINDLL /Gm- /EHsc /MD /GS /fp:precise /Zc:wchar_t /Zc:forScope /Zc:inline /Fo"Release\\obj\\a\\\\a.obj" /Fd"Release\\obj\\a\\vc143.pdb" /external:W1 /Gd /TC /wd4251 /FC /errorReport:queue ..\\a.c
+          <dir>/vs/VC/Tools/MSVC/14.44.1/bin/Host/x64/link.exe /ERRORREPORT:QUEUE /OUT:"<dir>/project/build/Release/a.node" /INCREMENTAL:NO /NOLOGO kernel32.lib user32.lib gdi32.lib winspool.lib comdlg32.lib advapi32.lib shell32.lib ole32.lib oleaut32.lib uuid.lib odbc32.lib delayimp.lib "<dir>//headers//Release//node.lib" Delayimp.lib /DELAYLOAD:node.exe /MANIFEST /MANIFESTUAC:"level='asInvoker' uiAccess='false'" /manifest:embed /DEBUG:FULL /PDB:"<dir>/project/build/Release/a.pdb" /OPT:REF /OPT:ICF /TLBID:1 /DYNAMICBASE /NXCOMPAT /MACHINE:X64 /LTCG:INCREMENTAL /ignore:4199 /DLL Release\\obj\\a\\win_delay_load_hook.obj Release\\obj\\a\\\\a.obj"
+        ,
+        }
+      `);
+      expect(p.built()).toMatchInlineSnapshot(`
+        [
+          "Release/a.node",
+          "Release/obj/a/a.obj",
+          "Release/obj/a/win_delay_load_hook.obj",
+          "bun-gyp.json",
+          "config.gypi",
+          "win_delay_load_hook.cc",
+        ]
+      `);
+      expect(p.config().target_defaults).toMatchObject({
+        msbuild_toolset: "v143",
+        msvs_windows_target_platform_version: "10.0.1.0",
+      });
+      expect(p.config().variables).toMatchObject({ enable_lto: "false", enable_thin_lto: "false" });
+      expect(p.read("build/win_delay_load_hook.cc")).toContain("__pfnDliNotifyHook2");
+    });
+
+    test.each([
+      ["ia32", "x86/cl.exe", " /O2 /Oy- ", "/MACHINE:X86 /SAFESEH "],
+      ["x64", "x64/cl.exe", " /O2 /GL ", "/MACHINE:X64 "],
+      ["arm64", "ARM64/cl.exe", " /D _ARM64_WINAPI_PARTITION_DESKTOP_SDK_AVAILABLE=1 /D _WINDLL ", "/MACHINE:ARM64 "],
+    ])("--arch=%s", async (arch, ...expected) => {
+      using p = project(simple);
+      const { stdout } = await p.gyp(["rebuild", "-v", "--arch=" + arch]);
+      for (const it of expected) expect(stdout).toContain(it);
+    });
+
+    test("dependencies", async () => {
+      using p = project({
+        "binding.gyp": gyp(
+          { target_name: "m", sources: ["m.cc"], dependencies: ["deps/d.gyp:s", "deps/d.gyp:d", "n"] },
+          { target_name: "x", type: "executable", sources: ["m.cc"], dependencies: ["deps/d.gyp:d", "m"] },
+          { target_name: "n", type: "none" },
+        ),
+        "deps/d.gyp": gyp(
+          {
+            target_name: "s",
+            type: "static_library",
+            sources: ["src/s.c", "../up.c"],
+            dependencies: ["t"],
+            direct_dependent_settings: { include_dirs: ["inc"] },
+          },
+          { target_name: "t", type: "static_library", sources: ["t.c"], link_settings: { libraries: ["-lws2_32"] } },
+          { target_name: "d", type: "shared_library", sources: ["t.c"], product_name: "renamed" },
+        ),
+        ...emptyFiles("m.cc", "up.c", "deps/src/s.c", "deps/t.c"),
+      });
+      const { stdout, stderr, exitCode } = await p.gyp(rebuild);
+      expect(stderr).toBe("");
+      expect(short(stdout)).toMatchInlineSnapshot(`
+        "  x64/cl.exe /FS /c /Zi /nologo /W1 /WX- /diagnostics:column /O2 /GL /D NODE_GYP_MODULE_NAME=d /D "HOST_BINARY=\\"node.exe\\"" /D _WINDLL /Gm- /EHsc /MD /GS /fp:precise /Zc:wchar_t /Zc:forScope /Zc:inline /Fo"Release\\obj\\d\\\\deps\\t.obj" /Fd"Release\\obj\\d\\vc143.pdb" /external:W1 /Gd /TC /wd4251 /FC /errorReport:queue ..\\..\\deps\\t.c
+          x64/link.exe /ERRORREPORT:QUEUE /OUT:"<dir>/project/build/Release/renamed.dll" /INCREMENTAL:NO /NOLOGO delayimp.lib "<dir>//headers//Release//node.lib" Delayimp.lib /DELAYLOAD:node.exe /MANIFEST /MANIFESTUAC:"level='asInvoker' uiAccess='false'" /manifest:embed /DEBUG:FULL /PDB:"<dir>/project/build/Release/renamed.pdb" /OPT:REF /OPT:ICF /TLBID:1 /DYNAMICBASE /NXCOMPAT /IMPLIB:"<dir>/project/build/Release/renamed.lib" /MACHINE:X64 /LTCG:INCREMENTAL /ignore:4199 /DLL Release\\obj\\d\\win_delay_load_hook.obj Release\\obj\\d\\\\deps\\t.obj
+          x64/cl.exe /FS /c /Zi /nologo /W1 /WX- /diagnostics:column /O2 /GL /D NODE_GYP_MODULE_NAME=s /D "HOST_BINARY=\\"node.exe\\"" /Gm- /EHsc /MD /GS /fp:precise /Zc:wchar_t /Zc:forScope /Zc:inline /Fo"Release\\obj\\s\\\\deps\\src\\s.obj" /Fd"<dir>/project/build/Release/s.pdb" /external:W1 /Gd /TC /wd4251 /FC /errorReport:queue ..\\..\\deps\\src\\s.c
+          x64/cl.exe /FS /c /Zi /nologo /W1 /WX- /diagnostics:column /O2 /GL /D NODE_GYP_MODULE_NAME=s /D "HOST_BINARY=\\"node.exe\\"" /Gm- /EHsc /MD /GS /fp:precise /Zc:wchar_t /Zc:forScope /Zc:inline /Fo"Release\\obj\\s\\\\up.obj" /Fd"<dir>/project/build/Release/s.pdb" /external:W1 /Gd /TC /wd4251 /FC /errorReport:queue ..\\..\\up.c
+          x64/lib.exe /OUT:"<dir>/project/build/Release/s.lib" /NOLOGO /MACHINE:X64 /LTCG:INCREMENTAL Release\\obj\\s\\win_delay_load_hook.obj Release\\obj\\s\\\\deps\\src\\s.obj Release\\obj\\s\\\\up.obj
+          x64/cl.exe /FS /c /Zi /nologo /W1 /WX- /diagnostics:column /O2 /GL /D NODE_GYP_MODULE_NAME=t /D "HOST_BINARY=\\"node.exe\\"" /Gm- /EHsc /MD /GS /fp:precise /Zc:wchar_t /Zc:forScope /Zc:inline /Fo"Release\\obj\\t\\\\deps\\t.obj" /Fd"<dir>/project/build/Release/t.pdb" /external:W1 /Gd /TC /wd4251 /FC /errorReport:queue ..\\..\\deps\\t.c
+          x64/lib.exe /OUT:"<dir>/project/build/Release/t.lib" /NOLOGO /MACHINE:X64 /LTCG:INCREMENTAL Release\\obj\\t\\win_delay_load_hook.obj Release\\obj\\t\\\\deps\\t.obj
+          x64/cl.exe /FS /c /I..\\deps\\inc /Zi /nologo /W1 /WX- /diagnostics:column /O2 /GL /D NODE_GYP_MODULE_NAME=m /D BUILDING_NODE_EXTENSION /D "HOST_BINARY=\\"node.exe\\"" /D _WINDLL /Gm- /EHsc /MD /GS /fp:precise /Zc:wchar_t /Zc:forScope /Zc:inline /Fo"Release\\obj\\m\\\\m.obj" /Fd"Release\\obj\\m\\vc143.pdb" /external:W1 /Gd /TP /wd4251 /FC /errorReport:queue ..\\m.cc
+          x64/link.exe /ERRORREPORT:QUEUE /OUT:"<dir>/project/build/Release/m.node" /INCREMENTAL:NO /NOLOGO delayimp.lib "<dir>//headers//Release//node.lib" ws2_32.lib Delayimp.lib /DELAYLOAD:node.exe /MANIFEST /MANIFESTUAC:"level='asInvoker' uiAccess='false'" /manifest:embed /DEBUG:FULL /PDB:"<dir>/project/build/Release/m.pdb" /OPT:REF /OPT:ICF /TLBID:1 /DYNAMICBASE /NXCOMPAT /MACHINE:X64 /LTCG:INCREMENTAL /ignore:4199 /DLL Release\\obj\\m\\win_delay_load_hook.obj Release\\obj\\m\\\\m.obj "<dir>/project/build/Release/s.lib" "<dir>/project/build/Release/t.lib" "<dir>/project/build/Release/renamed.lib"
+          x64/cl.exe /FS /c /Zi /nologo /W1 /WX- /diagnostics:column /O2 /GL /D NODE_GYP_MODULE_NAME=x /D "HOST_BINARY=\\"node.exe\\"" /Gm- /EHsc /MD /GS /fp:precise /Zc:wchar_t /Zc:forScope /Zc:inline /Fo"Release\\obj\\x\\\\m.obj" /Fd"Release\\obj\\x\\vc143.pdb" /external:W1 /Gd /TP /wd4251 /FC /errorReport:queue ..\\m.cc
+          x64/link.exe /ERRORREPORT:QUEUE /OUT:"<dir>/project/build/Release/x.exe" /INCREMENTAL:NO /NOLOGO delayimp.lib "<dir>//headers//Release//node.lib" Delayimp.lib /DELAYLOAD:node.exe /MANIFEST /MANIFESTUAC:"level='asInvoker' uiAccess='false'" /manifest:embed /DEBUG:FULL /PDB:"<dir>/project/build/Release/x.pdb" /OPT:REF /OPT:ICF /TLBID:1 /DYNAMICBASE /NXCOMPAT /IMPLIB:"<dir>/project/build/Release/x.lib" /MACHINE:X64 /LTCG:INCREMENTAL /ignore:4199 Release\\obj\\x\\win_delay_load_hook.obj Release\\obj\\x\\\\m.obj "<dir>/project/build/Release/renamed.lib""
+      `);
+      expect(p.built().filter(name => !name.endsWith(".obj"))).toMatchInlineSnapshot(`
+        [
+          "Release/m.node",
+          "Release/renamed.dll",
+          "Release/s.lib",
+          "Release/t.lib",
+          "Release/x.exe",
+          "bun-gyp.json",
+          "config.gypi",
+          "win_delay_load_hook.cc",
+        ]
+      `);
+      expect(exitCode).toBe(0);
+    });
+
+    test("a dependency outside of the package, which other packages can build at the same time", async () => {
+      using p = project({
+        "sub/binding.gyp": gyp({ target_name: "a", dependencies: ["../../far/l.gyp:l"] }),
+        "../far/l.gyp": gyp({ target_name: "l", type: "static_library", sources: ["l.c"] }),
+        "../far/l.c": "",
+      });
+      expect((await p.gyp(["rebuild", "-C", "sub"])).exitCode).toBe(0);
+      expect(filesIn(p.root).filter(name => name.endsWith("l.obj"))).toEqual([
+        expect.stringMatching(/^project\/sub\/build\/_[0-9a-f]+\/Release\/obj\/l\/far\/l\.obj$/),
+      ]);
+      expect(p.read("sub/build/Release/a.node")).toMatch(/\\build\\Release\\l\.lib"?$/);
+    });
+
+    test("only the targets of binding.gyp and what they depend on, in the order of the solution", async () => {
+      const none = (name: string, rest = {}) => ({
+        target_name: name,
+        type: "none",
+        msvs_prebuild: "rem " + name,
+        ...rest,
+      });
+      using p = project({
+        "binding.gyp": gyp(none("z", { dependencies: ["deps/d.gyp:y"] }), none("c"), none("e")),
+        "deps/d.gyp": gyp(none("y"), none("unused", { msvs_large_pdb: 1 })),
+      });
+      expect((await p.gyp(["rebuild"])).stdout.match(/(?<=^  rem ).*/gm)).toEqual(["c", "y", "e", "z"]);
+    });
+
+    test("one target after the other, unless it is asked for jobs", async () => {
+      using p = project({
+        "binding.gyp": gyp({ target_name: "a", sources: ["a.c"] }, { target_name: "b", sources: ["b.c"] }),
+        "a.c": "",
+        "b.c": "#run if not exist Release\\a.node exit 1\n",
+      });
+      expect((await p.gyp(["rebuild"], { JOBS: undefined })).exitCode).toBe(0);
+      write(p.cwd, {
+        "a.c": `#run echo> a.txt\n#run ${waitFor("b.txt")}\n`,
+        "b.c": `#run echo> b.txt\n#run ${waitFor("a.txt")}\n`,
+      });
+      expect((await p.gyp(["rebuild"], { JOBS: "4" })).exitCode).toBe(0);
+    });
+
+    test("nothing after another configure", async () => {
+      using p = project(simple);
+      expect((await p.gyp(["configure", "build"])).exitCode).toBe(0);
+      expect(await p.gyp(["configure", "build"])).toEqual({ stdout: "", stderr: "", exitCode: 0 });
+    });
+
+    test("a precompiled header from a source that is excluded", async () => {
+      using p = project({
+        ...emptyFiles("b.cc", "pch.cc", "no.cc", "pch.h"),
+        ...a({
+          "sources": ["pch.cc", "b.cc", "no.cc"],
+          "sources!": ["pch.cc", "no.cc"],
+          "msvs_precompiled_header": "pch.h",
+          "msvs_precompiled_source": "pch.cc",
+        }),
+      });
+      expect((await p.gyp(["rebuild"])).exitCode).toBe(0);
+      expect(p.read("build/Release/a.node")).toEndWith(
+        String.raw`hook.obj Release\obj\a\\b.obj Release\obj\a\\pch.obj`,
+      );
+    });
+
+    test("fails if the compiler does not tell what it included", async () => {
+      using p = project(simple);
+      expect((await p.gyp(["rebuild"], { DEPENDENCIES: "{}" })).stderr).toEndWith(".json has no list of includes");
+    });
+
+    test("other kinds of sources", async () => {
+      const sources = ["a.c", "r.rc", "x.asm", "y.S", "e.def", "h.h", "o.mm"];
+      using p = project({ ...emptyFiles(...sources), ...a({ sources, resource_include_dirs: ["res"] }) });
+      expect(short((await p.gyp(rebuild)).stdout)).toMatchInlineSnapshot(`
+        "  x64/ml64.exe /c /nologo /Zi /Fo"Release\\obj\\a\\x.obj" /W3 /errorReport:prompt /Ta..\\x.asm
+          x64/ml64.exe /c /nologo /Zi /Fo"Release\\obj\\a\\y.obj" /W3 /errorReport:prompt /Ta..\\y.S
+          rc.exe /D NODE_GYP_MODULE_NAME=a /D BUILDING_NODE_EXTENSION /D "HOST_BINARY=\\"node.exe\\"" /l"0x0409" /I..\\res /nologo /fo"Release\\obj\\a\\r.res" ..\\r.rc
+          x64/cl.exe /FS /c /Zi /nologo /W1 /WX- /diagnostics:column /O2 /GL /D NODE_GYP_MODULE_NAME=a /D BUILDING_NODE_EXTENSION /D "HOST_BINARY=\\"node.exe\\"" /D _WINDLL /Gm- /EHsc /MD /GS /fp:precise /Zc:wchar_t /Zc:forScope /Zc:inline /Fo"Release\\obj\\a\\\\a.obj" /Fd"Release\\obj\\a\\vc143.pdb" /external:W1 /Gd /TC /wd4251 /FC /errorReport:queue ..\\a.c
+          x64/cl.exe /FS /c /Zi /nologo /W1 /WX- /diagnostics:column /O2 /GL /D NODE_GYP_MODULE_NAME=a /D BUILDING_NODE_EXTENSION /D "HOST_BINARY=\\"node.exe\\"" /D _WINDLL /Gm- /EHsc /MD /GS /fp:precise /Zc:wchar_t /Zc:forScope /Zc:inline /Fo"Release\\obj\\a\\\\o.obj" /Fd"Release\\obj\\a\\vc143.pdb" /external:W1 /Gd /TP /wd4251 /FC /errorReport:queue ..\\o.mm
+          x64/link.exe /ERRORREPORT:QUEUE /OUT:"<dir>/project/build/Release/a.node" /INCREMENTAL:NO /NOLOGO delayimp.lib "<dir>//headers//Release//node.lib" Delayimp.lib /DEF:"..\\e.def" /DELAYLOAD:node.exe /MANIFEST /MANIFESTUAC:"level='asInvoker' uiAccess='false'" /manifest:embed /DEBUG:FULL /PDB:"<dir>/project/build/Release/a.pdb" /OPT:REF /OPT:ICF /TLBID:1 /DYNAMICBASE /NXCOMPAT /MACHINE:X64 /LTCG:INCREMENTAL /ignore:4199 /DLL Release\\obj\\a\\r.res Release\\obj\\a\\win_delay_load_hook.obj Release\\obj\\a\\\\a.obj Release\\obj\\a\\\\o.obj Release\\obj\\a\\x.obj Release\\obj\\a\\y.obj"
+      `);
+      // Nothing tells which files these include.
+      expect((await p.gyp(["build"])).stdout.match(/(?<=^  )\w+/gm)).toEqual(["ml64", "ml64", "rc", "link"]);
+      expect(short((await p.gyp(["rebuild", "-v", "--arch=ia32"])).stdout)).toContain(
+        String.raw`x86/ml.exe /c /nologo /Zi /Fo"Release\obj\a\x.obj" /W3 /errorReport:prompt /Ta..\x.asm`,
+      );
+      expect(short((await p.gyp(["rebuild", "-v", "--arch=arm64"])).stdout)).toContain(
+        String.raw`  ARM64/cl.exe /c /P /Fi"Release\obj\a\x.asm" /TC ..\x.asm` +
+          "\n" +
+          String.raw`  ARM64/armasm64.exe Release\obj\a\x.asm -o "Release\obj\a\x.obj"`,
+      );
+    });
+
+    test("a precompiled header", async () => {
+      const sources = ["a.c", "b.cc", "pch.cc"];
+      using p = project({
+        ...emptyFiles(...sources, "inc/pch.h"),
+        ...a({ sources, msvs_precompiled_header: "inc/pch.h", msvs_precompiled_source: "pch.cc" }),
+      });
+      const { stdout } = await p.gyp(rebuild);
+      expect(stdout.match(/\/Y[cu]\S+ \/Fp\S+|\/FI\S+|\S+\.cc?"?$/gm)).toMatchInlineSnapshot(`
+        [
+          "/Yc"pch.h" /Fp"Release\\obj\\a\\a.pch"",
+          "/FIpch.h",
+          "..\\pch.cc",
+          "/Yu"pch.h" /Fp"Release\\obj\\a\\a.pch"",
+          "/FIpch.h",
+          ""<dir>/project/build/win_delay_load_hook.cc"",
+          "..\\a.c",
+          "/Yu"pch.h" /Fp"Release\\obj\\a\\a.pch"",
+          "/FIpch.h",
+          "..\\b.cc",
+        ]
+      `);
+      p.touch("pch.cc");
+      expect((await p.gyp(["build"])).stdout.match(/\w+\.(obj|node)$/gm)).toEqual([
+        "pch.obj",
+        "win_delay_load_hook.obj",
+        "b.obj",
+        "a.node",
+      ]);
+    });
+
+    test.each([
+      ["VCCLCompilerTool", { ExceptionHandling: 1 }, " /Gm- /EHsc /MD "],
+      ["VCCLCompilerTool", { ExceptionHandling: "0" }, " /Gm- /MD "],
+      ["VCCLCompilerTool", { ExceptionHandling: "2", RuntimeLibrary: 1 }, " /EHa /MTd "],
+      ["VCCLCompilerTool", { RuntimeTypeInfo: "true" }, " /Zc:inline /GR /Fo"],
+      ["VCCLCompilerTool", { RuntimeTypeInfo: "false" }, " /Zc:inline /GR- /Fo"],
+      ["VCCLCompilerTool", { WarnAsError: "true", WarningLevel: 4 }, " /W4 /WX /diagnostics:column "],
+      ["VCCLCompilerTool", { WarningLevel: 0 }, " /external:W0 "],
+      ["VCCLCompilerTool", { DebugInformationFormat: 1 }, "cl.exe /c /Z7 "],
+      ["VCCLCompilerTool", { DebugInformationFormat: 4 }, "cl.exe /FS /c /ZI "],
+      ["VCCLCompilerTool", { MultiProcessorCompilation: "true", ProcessorNumber: 3 }, " /MP3 /O2 "],
+      ["VCCLCompilerTool", { ProcessorNumber: 3 }, " /diagnostics:column /O2 "],
+      ["VCCLCompilerTool", { CompileAs: 2 }, " /TP "],
+      ["VCCLCompilerTool", { AdditionalOptions: ["/std:c++20", "/a b"] }, " /std:c++20 /a b ..\\a.c"],
+      ["VCCLCompilerTool", { AdditionalIncludeDirectories: ["x y/", '"q"', "a;b"] }, ' /I"x y/" /Iq /Ia /Ib '],
+      ["VCCLCompilerTool", { DisableSpecificWarnings: ["4100"] }, " /wd4100 /wd4251 "],
+      ["VCCLCompilerTool", { PreprocessorDefinitions: ["OWN"] }, " /D OWN /D NODE_GYP_MODULE_NAME=a "],
+      ["VCCLCompilerTool", { ProgramDataBaseFileName: "$(OutDir)/x.pdb" }, ' /Fd"<dir>/project/build/Release/x.pdb" '],
+      ["VCLinkerTool", { SubSystem: 1 }, " /SUBSYSTEM:CONSOLE "],
+      ["VCLinkerTool", { LinkIncremental: 1 }, " /INCREMENTAL:NO /NOLOGO "],
+      ["VCLinkerTool", { LinkIncremental: 2 }, ' /INCREMENTAL /ILK:"Release\\obj\\a\\a.ilk" '],
+      ["VCLinkerTool", { LinkTimeCodeGeneration: 1 }, ' /LTCG /LTCGOUT:"Release\\obj\\a\\a.iobj" '],
+      ["VCLinkerTool", { GenerateManifest: "false" }, " /MANIFEST:NO "],
+      ["VCLinkerTool", { EnableUAC: "false" }, " /MANIFESTUAC:NO /manifest:embed "],
+      ["VCLinkerTool", { UACExecutionLevel: 2 }, ` /MANIFESTUAC:"level='requireAdministrator' uiAccess='false'" `],
+      ["VCLinkerTool", { GenerateMapFile: "true", MapFileName: "x.map" }, ' /MAP:"x.map" '],
+      ["VCLinkerTool", { OptimizeReferences: 2, EnableCOMDATFolding: 1 }, " /OPT:REF /OPT:NOICF "],
+      ["VCLinkerTool", { OutputFile: "$(OutDir)x.y" }, ' /OUT:"<dir>/project/build/Release/x.y" '],
+      ["VCLinkerTool", { AdditionalLibraryDirectories: ["l"] }, " /LIBPATH:l "],
+      ["VCLinkerTool", { DelayLoadDLLs: ["x.dll"] }, " Delayimp.lib /DELAYLOAD:x.dll /DELAYLOAD:node.exe "],
+      ["VCManifestTool", { AdditionalManifestFiles: "m.manifest" }, " /manifestinput:m.manifest "],
+    ])("msvs_settings of %s: %j", async (tool, settings, expected) => {
+      using p = project(a({ msvs_settings: { [tool]: settings } }));
+      expect(short((await p.gyp(rebuild)).stdout)).toContain(expected);
+    });
+
+    test.each([
+      [{ msbuild_settings: { ClCompile: { ConformanceMode: "true" } } }, " /Zc:inline /permissive- /Fo"],
+      [{ msbuild_settings: { ClCompile: { LanguageStandard: "stdcpp20" } } }, " /Zc:inline /Fo"],
+      [{ msbuild_settings: { ClCompile: { LanguageStandard_C: "stdc17" } } }, " /Zc:inline /std:c17 /Fo"],
+      [{ msbuild_settings: { ClCompile: { AdditionalOptions: "/x %(AdditionalOptions)" } } }, " /x ..\\a.c"],
+      [{ msbuild_settings: { Link: { UACExecutionLevel: "" } } }, ` /MANIFESTUAC:"level='' uiAccess='false'" `],
+      [{ msvs_configuration_attributes: { CharacterSet: "1" } }, " /D _WINDLL /D _UNICODE /D UNICODE "],
+      [{ msvs_configuration_attributes: { CharacterSet: "2" } }, " /D _WINDLL /D _MBCS "],
+      [{ msvs_configuration_attributes: { OutputDirectory: "out" } }, ' /OUT:"..\\out\\a.node" '],
+      [{ msvs_configuration_attributes: { IntermediateDirectory: "$(OutDir)/i" } }, "/build/Release/i//a.obj"],
+      [{ msvs_disabled_warnings: [4200] }, " /wd4251 /wd4200 "],
+      [{ msvs_system_include_dirs: ["sys"], include_dirs: ["a/b/", "/abs"] }, " /I..\\a\\b /I\\abs /I..\\sys "],
+      [{ library_dirs: ["a/b"] }, " /LIBPATH:..\\a\\b delayimp.lib "],
+      [{ libraries: ["-lx", "y.lib", "-lx.lib", "z/w"] }, 'node.lib" y.lib x.lib z\\w.lib Delayimp.lib '],
+      [{ product_dir: "<(PRODUCT_DIR)/sub", product_name: "b" }, ' /OUT:"<dir>/project/build/Release/sub/b.node" '],
+      [{ type: "shared_library" }, ' /IMPLIB:"<dir>/project/build/Release/a.lib" '],
+      [{ msvs_requires_importlibrary: 1, type: "shared_library" }, ' /IMPLIB:"<dir>/project/build/Release/a.lib" '],
+      [{ win_delay_load_hook: "false" }, " /DLL Release\\obj\\a\\\\a.obj"],
+      [{ defines: ['A="b c"', "D=e f"] }, ' /D "A=\\"b c\\"" /D "D=e f" '],
+      [{ defines: ["A=a;b", "B=#", "C=$(D)", "E='"] }, ` /D "A=a;b" /D B=\\043 /D "C=$(D)" /D "E='" `],
+      [{ defines: ["A=é中"] }, ' /D "A=é中" '],
+      [{ defines: ["_HAS_TR1=0", "A"] }, " /D A /D BUILDING_NODE_EXTENSION "],
+      [{ defines: ["A=<(OS)<(MSVS_VERSION)<(EXECUTABLE_SUFFIX)<(GENERATOR)"] }, " /D A=win2015.exemsvs "],
+      [{ defines: ["A=<!(echo %GYP_MSVS_VERSION%)"] }, " /D A=2015 "],
+      [{ defines: ["<!@(echo A B)"] }, " /D A /D B "],
+      [{ include_dirs: ["$(ConfigurationName)/$(PlatformName)/$(projectname)"] }, " /IRelease\\x64\\a "],
+      [{ include_dirs: ["$(FROM_ENV)"] }, " /Ia /Ib "],
+    ])("%j", async (rest, expected) => {
+      using p = project(a(rest));
+      expect(short((await p.gyp(rebuild, { FROM_ENV: "a;b" })).stdout)).toContain(expected);
+    });
+
+    test("gives the tools what is not ASCII", async () => {
+      using p = project({ ...a({ sources: ["é 中.c"] }), "é 中.c": "#include ü.h\n", "ü.h": "" });
+      expect((await p.gyp(["rebuild"])).exitCode).toBe(0);
+      expect(await p.gyp(["build"])).toEqual({ stdout: "", stderr: "", exitCode: 0 });
+      p.touch("ü.h");
+      expect((await p.gyp(["build"])).stdout).toStartWith("  cl Release\\obj\\a\\é 中.obj\n");
+    });
+
+    test("gives the tools their environment", async () => {
+      using p = project({ ...simple, "a.c": "#run set INCLUDE & set LIB & set PATH\n" });
+      const { stdout } = await p.gyp(["rebuild", "--arch=x64"], { INCLUDE: "not", LIB: "not", LIBPATH: "not" });
+      const variable = (name: string) => new RegExp(`^${name}=(.*)`, "im").exec(stdout)![1].split(";");
+      expect({
+        INCLUDE: variable("INCLUDE"),
+        LIB: variable("LIB"),
+        LIBPATH: variable("LIBPATH"),
+      }).toMatchInlineSnapshot(`
+        {
+          "INCLUDE": [
+            "<dir>/vs/VC/Tools/MSVC/14.44.1/include",
+            "<dir>/vs/VC/Tools/MSVC/14.44.1/atlmfc/include",
+            "<dir>/vs/VC/Auxiliary/VS/include",
+            "<dir>/ucrt/Include/10.0.1.0/ucrt",
+            "<dir>/vs/VC/Auxiliary/VS/UnitTest/include",
+            "<dir>/sdk/Include/10.0.1.0/um",
+            "<dir>/sdk/Include/10.0.1.0/shared",
+            "<dir>/sdk/Include/10.0.1.0/winrt",
+            "<dir>/sdk/Include/10.0.1.0/cppwinrt",
+            "<dir>/netfx/Include/um",
+          ],
+          "LIB": [
+            "<dir>/vs/VC/Tools/MSVC/14.44.1/lib/x64",
+            "<dir>/vs/VC/Tools/MSVC/14.44.1/atlmfc/lib/x64",
+            "<dir>/vs/VC/Auxiliary/VS/lib/x64",
+            "<dir>/ucrt/lib/10.0.1.0/ucrt/x64",
+            "<dir>/vs/VC/Auxiliary/VS/UnitTest/lib",
+            "<dir>/sdk/lib/10.0.1.0/um/x64",
+            "<dir>/netfx/lib/um/x64",
+          ],
+          "LIBPATH": [
+            "<dir>/vs/VC/Tools/MSVC/14.44.1/atlmfc/lib/x64",
+            "<dir>/vs/VC/Tools/MSVC/14.44.1/lib/x64",
+          ],
+        }
+      `);
+      expect(variable("PATH").filter(it => it.startsWith("<dir>"))).toEqual([
+        "<dir>/vs/VC/Tools/MSVC/14.44.1/bin/Host/x64/",
+        `<dir>/vs/VC/Tools/MSVC/14.44.1/bin/Host/${nativeHost}`,
+        `<dir>/sdk/bin/10.0.1.0/${nativeHost}/`,
+        "<dir>/sdk/bin/10.0.1.0/x86",
+        "<dir>/vs/Common7/tools",
+        "<dir>/vs/Common7/ide",
+        "<dir>/vs/MSBuild/Current/Bin",
+        "<dir>/project/node_modules/.bin",
+        "<dir>/node_modules/.bin",
+        "<dir>/bin",
+        "<dir>/project/build/../bin/",
+      ]);
+    });
+
+    test.skipIf(navigator.hardwareConcurrency < 2).each([
+      [[], { JOBS: undefined }],
+      [["-j", "2"], {}],
+    ])("compiles in parallel with %j %j", async (args, env) => {
+      using p = project({
+        ...a({ sources: ["a.c", "b.c"], win_delay_load_hook: "false" }),
+        "a.c": `#run echo> a.txt\n#run ${waitFor("b.txt")}\n`,
+        "b.c": `#run echo> b.txt\n#run ${waitFor("a.txt")}\n`,
+      });
+      expect((await p.gyp(["rebuild", ...args], env)).exitCode).toBe(0);
+    });
+
+    describe("actions and copies", () => {
+      const writes = `require("fs").appendFileSync(__dirname + "/log", JSON.stringify(process.argv.slice(2)) + "\\n");
+        require("fs").writeFileSync(process.argv[2], "");`;
+      const action = (name: string, inputs: string[], output: string, ...args: string[]) => ({
+        action_name: name,
+        inputs,
+        outputs: [output],
+        action: ["node", "w.js", output, ...args],
+      });
+      function withNode(files: Record<string, string>) {
+        const p = project({ "w.js": writes, ...files });
+        addWindowsTool(join(p.root, "bin/node.exe"));
+        return p;
+      }
+
+      test("run before the compiler, after what they read", async () => {
+        using p = withNode({
+          ...a({
+            sources: ["a.c", "<(SHARED_INTERMEDIATE_DIR)/g.c"],
+            actions: [
+              action(
+                "second",
+                ["<(INTERMEDIATE_DIR)/first.txt"],
+                "<(SHARED_INTERMEDIATE_DIR)/g.c",
+                "a/b",
+                "-c/d",
+                "e=f/g",
+              ),
+              { ...action("first", [], "<(INTERMEDIATE_DIR)/first.txt"), message: "In $(ConfigurationName)" },
+              { ...action("third", ["in"], "<(INTERMEDIATE_DIR)/h.c"), process_outputs_as_sources: 1 },
+              action("fourth", ["in"], "<(INTERMEDIATE_DIR)/x.obj"),
+            ],
+          }),
+          in: "",
+        });
+        expect((await p.gyp(["rebuild"])).stdout).toMatchInlineSnapshot(`
+          "  In Release
+            third, and also fourth
+            second
+            cl Release\\obj\\a\\win_delay_load_hook.obj
+            cl Release\\obj\\a\\a.obj
+            cl Release\\obj\\a\\obj\\global_intermediate\\g.obj
+            cl Release\\obj\\a\\h.obj
+            link <dir>/project/build/Release/a.node"
+        `);
+        expect(p.read("log").replaceAll(JSON.stringify(p.cwd).slice(1, -1), "<cwd>")).toMatchInlineSnapshot(`
+          "["Release\\\\obj\\\\a\\\\first.txt"]
+          ["Release\\\\obj\\\\a\\\\h.c"]
+          ["Release\\\\obj\\\\a\\\\x.obj"]
+          ["<cwd>\\\\build\\\\Release\\\\obj/global_intermediate/g.c","../a/b","-c/d","e=f/g"]
+          "
+        `);
+        expect(p.read("build/Release/a.node")).toContain(" /DLL Release\\obj\\a\\\\x.obj ");
+        expect((await p.gyp(["build"])).stdout).toBe("");
+        p.touch("in");
+        expect((await p.gyp(["build"])).stdout.split("\n")).toEqual([
+          "  third, and also fourth",
+          "  cl Release\\obj\\a\\h.obj",
+          "  link <dir>/project/build/Release/a.node",
+        ]);
+      });
+
+      test.each([
+        [["x"], true],
+        [["%OS%"], false],
+        [["a&b"], true],
+        [['a"&echo."b'], false],
+      ])("with %j do not take cmd: %p", async (args, isDirect) => {
+        using p = withNode(a({ type: "none", actions: [action("x", [], "<(PRODUCT_DIR)/o", ...args)] }));
+        expect((await p.gyp(["configure"])).exitCode).toBe(0);
+        const { pid, exitCode } = await p.gyp(["build"], { PARENTS: join(p.root, "parents") });
+        expect(parents(p) === `node ${pid}\n`).toBe(isDirect);
+        expect(exitCode).toBe(0);
+      });
+
+      test.each([["node"], ["w.cmd"]])("stop the build when %s fails", async program => {
+        const fails = { action_name: "x", inputs: [], outputs: ["o"], action: [program, "fail.js"] };
+        using p = withNode({ ...a({ actions: [fails] }), "fail.js": "process.exit(3)", "build/w.cmd": "@exit /b 3" });
+        expect(await p.gyp(["configure", "build"])).toEqual({
+          stdout: "  x",
+          stderr: "error: x failed with exit code 3",
+          exitCode: 1,
+        });
+      });
+
+      test("do not notice a failure after a file was copied", async () => {
+        const fails = { action_name: "x", inputs: ["<(PRODUCT_DIR)/c/f"], outputs: ["o"], action: ["node", "fail.js"] };
+        const copies = [{ destination: "<(PRODUCT_DIR)/c", files: ["f"] }];
+        using p = withNode({ ...a({ type: "none", actions: [fails], copies }), "fail.js": "process.exit(3)", "f": "" });
+        expect((await p.gyp(["rebuild"])).exitCode).toBe(0);
+      });
+
+      test("copy files and directories", async () => {
+        const copies = [{ destination: "<(PRODUCT_DIR)/c d", files: ["f", "top/", "s/deep/", "é", "gone"] }];
+        using p = project({ ...a({ type: "none", copies }), ...emptyFiles("f", "top/x", "s/deep/y/z", "é") });
+        expect((await p.gyp(["rebuild"])).exitCode).toBe(0);
+        expect(filesIn(join(p.cwd, "build/Release/c d"))).toEqual(["deep/y/z", "f", "top/x", "é"]);
+        write(p.cwd, { f: "new" });
+        p.touch("f");
+        expect((await p.gyp(["build"])).exitCode).toBe(0);
+        expect(p.read("build/Release/c d/f")).toBe("new");
+      });
+
+      test("give cmd what is not ASCII", async () => {
+        using p = withNode(a({ type: "none", actions: [action("x", [], "<(PRODUCT_DIR)/é中", "-%OS%")] }));
+        expect((await p.gyp(["rebuild"])).exitCode).toBe(0);
+        expect(p.read("log")).toEndWith('é中","-Windows_NT"]\n');
+      });
+
+      test("are between the events", async () => {
+        using p = withNode({
+          ...a({
+            msvs_prebuild: "echo pre>> ..\\log",
+            msvs_postbuild: 'if exist "$(TargetPath)" echo post>> ..\\log',
+            actions: [action("x", [], "o")],
+          }),
+          "a.c": "#run echo compile>> ..\\log\n",
+        });
+        expect((await p.gyp(["rebuild"])).exitCode).toBe(0);
+        expect(p.read("log").split(/\s+/)).toEqual(["pre", '["../o"]', "compile", "post", ""]);
+      });
+
+      test("of a dependency run first, in its directory", async () => {
+        using p = withNode({
+          ...a({ dependencies: ["deps/d.gyp:n"] }),
+          "a.c": "#run if not exist ..\\deps\\o exit 1\n",
+          "deps/d.gyp": gyp({ target_name: "n", type: "none", actions: [action("x", [], "o")] }),
+          "deps/w.js": writes,
+        });
+        expect((await p.gyp(["rebuild"])).exitCode).toBe(0);
+        expect(p.read("deps/log")).toBe('["../../deps/o"]\n');
+      });
+    });
+
+    describe("finds Visual Studio", () => {
+      const components = ["VC.Tools.x86.x64", "Windows11SDK.1", "Windows10SDK.0", "Windows11SDK.9.UWP"];
+      function install(p: { root: string }, name: string, version: string, toolset: string, own = components) {
+        addVisualStudio(join(p.root, name), toolset);
+        write(join(p.root, "ProgramData/Microsoft/VisualStudio/Packages/_Instances", name), {
+          "state.json": `\uFEFF{ "x": [1.5, "\\ud83d\\ude00"], "installationPath": ${JSON.stringify(join(p.root, name))},
+            "installationVersion": "${version}" }`,
+          "state.packages.json": JSON.stringify({
+            packages: own.map(it => ({ id: "Microsoft.VisualStudio.Component." + it })),
+          }),
+        });
+      }
+      const outside = { VCINSTALLDIR: undefined, VSCMD_VER: undefined, WindowsSDKVersion: undefined };
+
+      test.each([
+        [[], {}, "2026", "v145"],
+        [["--msvs_version=2022"], {}, "2022", "v143"],
+        [[], { npm_config_msvs_version: "2019" }, "2019", "v142"],
+        [["--msvs_version=../2019"], {}, "2019", "v142"],
+      ])("with %j %j", async (args, env, year, toolset) => {
+        using p = project(simple);
+        install(p, "2019", "16.11.1", "v142");
+        install(p, "2026", "18.0.1", "v145");
+        install(p, "2022", "17.1.1", "v143");
+        install(p, "2017", "15.9.1", "v141");
+        install(p, "2030", "19.0.1", "v146");
+        expect((await p.gyp([...rebuild, ...args], { ...outside, ...env })).stdout).toStartWith(`  <dir>/${year}/VC/`);
+        expect(p.config().target_defaults).toMatchObject({
+          msbuild_toolset: toolset,
+          msvs_windows_target_platform_version: "10.0.1.0",
+        });
+      });
+
+      test.each([[["VC.Tools.x86.x64"]], [["Windows11SDK.1"]]])("that has more than %j", async own => {
+        using p = project(simple);
+        install(p, "2026", "18.0.1", "v145", own);
+        install(p, "2022", "17.1.1", "v143");
+        write(p.root, { "ProgramData/Microsoft/VisualStudio/Packages/_Instances/unfinished/state.json": "{}" });
+        expect((await p.gyp(rebuild, outside)).stdout).toStartWith("  <dir>/2022/VC/");
+      });
+
+      test("or leaves a state that it does not understand to the node-gyp package", async () => {
+        using p = project(simple);
+        install(p, "2022", "17.1.1", "v143");
+        const other = "ProgramData/Microsoft/VisualStudio/Packages/_Instances/other";
+        write(join(p.root, other), { "state.json": "{}", "state.packages.json": "{}" });
+        expect(await p.gyp(rebuild, outside)).toEqual(handedOver(rebuild, `the state in <dir>/${other}`));
+      });
+
+      test("of the command prompt", async () => {
+        using p = project(simple);
+        install(p, "2026", "18.0.1", "v145");
+        expect((await p.gyp(rebuild)).stdout).toStartWith("  <dir>/vs/VC/");
+        expect(await p.gyp(["rebuild", "--msvs_version=2026"])).toEqual(
+          handedOver(["rebuild", "--msvs_version=2026"], "running without Visual Studio 2019 or newer"),
+        );
+      });
+
+      test("once", async () => {
+        using p = project(simple);
+        install(p, "2022", "17.1.1", "v143");
+        expect((await p.gyp(["configure"], outside)).exitCode).toBe(0);
+        install(p, "2026", "18.0.1", "v145");
+        expect((await p.gyp(["build", "-v"], outside)).stdout).toStartWith("  <dir>/2022/VC/");
+      });
+
+      test("and the tools of %VCToolsVersion%, but not in a command prompt", async () => {
+        using p = project(simple);
+        addVisualStudio(join(p.root, "2022"), "v143", "14.30.1");
+        install(p, "2022", "17.1.1", "v143");
+        const env = { VCToolsVersion: "14.30.1" };
+        expect((await p.gyp(rebuild, { ...outside, ...env })).stdout).toContain("/MSVC/14.30.1/bin/");
+        expect((await p.gyp(rebuild, env)).stdout).toContain("/MSVC/14.44.1/bin/");
+      });
+
+      test("and the first of the versions that it chooses from", async () => {
+        using p = project(simple);
+        addVisualStudio(join(p.root, "vs"), "v143", "14.51.1");
+        const path = (name: string) =>
+          `$([System.IO.Path]::GetFullPath($(MSBuildThisFileDirectory)\\v143\\${name}.props))`;
+        write(join(p.root, "vs/VC/Auxiliary/Build"), {
+          "Microsoft.VCToolsVersion.v143.default.props": `<VCToolsVersionLatest>14.52</VCToolsVersionLatest>
+            ${["52", "51", "44"].map(name => `<When Condition="EXISTS('${path(name)}')"><A>${path(name)}</A></When>`)}`,
+          "v143/51.props": "<VCToolsVersion>14.51.1</VCToolsVersion>",
+          "v143/44.props": "<VCToolsVersion>14.44.1</VCToolsVersion>",
+        });
+        expect((await p.gyp(rebuild)).stdout).toContain("/MSVC/14.51.1/bin/");
+      });
+
+      test("and its 32-bit tools, if it has no others", async () => {
+        using p = project(simple);
+        const bin = join(p.root, "vs/VC/Tools/MSVC/14.44.1/bin");
+        renameSync(join(bin, `Host${nativeHost}`), join(bin, "Hostx86"));
+        expect((await p.gyp(rebuild)).stdout).toContain("/bin/Hostx86/x64/link.exe ");
+      });
+
+      test("and the libraries for Spectre", async () => {
+        using p = project({
+          ...a({ msvs_configuration_attributes: { SpectreMitigation: "Spectre" } }),
+          "a.c": "#run set LIB\n",
+        });
+        expect(await p.gyp(rebuild)).toEqual(
+          handedOver(rebuild, "running without <dir>/vs/VC/Tools/MSVC/14.44.1/lib/spectre/x64"),
+        );
+        mkdirSync(join(p.root, "vs/VC/Tools/MSVC/14.44.1/lib/spectre/x64"), { recursive: true });
+        const { stdout } = await p.gyp(rebuild);
+        expect(stdout).toContain(" /Qspectre ");
+        expect(stdout).toContain("LIB=<dir>/vs/VC/Tools/MSVC/14.44.1/lib/spectre/x64;");
+      });
+
+      test.each([
+        ["vs/MSBuild", "running without Visual Studio 2019 or newer"],
+        ["vs/VC/Auxiliary", 'MSVC ""'],
+        ["vs/VC/Tools/MSVC/14.44.1/lib/x64", "running without <dir>/vs/VC/Tools/MSVC/14.44.1/lib/x64"],
+        ["sdk/Include", "running without <dir>/sdk/Include/10.0.1.0/shared/sdkddkver.h"],
+        ["sdk/Lib", "running without <dir>/sdk/Lib/10.0.1.0/um/x64"],
+      ])("or leaves it to the node-gyp package without %s", async (missing, reason) => {
+        using p = project(simple);
+        rmSync(join(p.root, missing), { recursive: true });
+        expect(await p.gyp(rebuild)).toEqual(handedOver(rebuild, reason));
+      });
+
+      test("or leaves an old compiler to the node-gyp package", async () => {
+        using p = project(simple);
+        addVisualStudio(join(p.root, "vs"), "v143", "14.28.1");
+        expect(await p.gyp(rebuild)).toEqual(handedOver(rebuild, 'MSVC "14.28.1"'));
+      });
+    });
+
+    test.each([
+      [
+        { msvs_settings: { VCCLCompilerTool: { AssemblerOutput: 1 } } },
+        "the setting VCCLCompilerTool/AssemblerOutput: 1",
+      ],
+      [{ msvs_settings: { VCCLCompilerTool: { Optimization: 9 } } }, "the setting VCCLCompilerTool/Optimization: 9"],
+      [
+        { msvs_settings: { VCCLCompilerTool: { WarnAsError: "True" } } },
+        'the setting VCCLCompilerTool/WarnAsError: "True"',
+      ],
+      [{ msbuild_settings: { ClCompile: { SDLCheck: "x" } } }, "the setting ClCompile/SDLCheck: x"],
+      [{ msvs_settings: { VCCLCompilerTool: { SDLCheck: 1 } } }, "the setting VCCLCompilerTool/SDLCheck: 1"],
+      [{ msvs_settings: { VCLinkerTool: { SectionAlignment: "x" } } }, "the setting Link/SectionAlignment: x"],
+      [{ msvs_settings: { Nope: { X: 1 } } }, "the setting Nope/X: 1"],
+      [{ msbuild_settings: { ClCompile: { _ObjectFileName: "x" } } }, "the setting ClCompile/_ObjectFileName"],
+      [{ msbuild_settings: { ClCompile: { LanguageStandard_C: "x" } } }, "the setting ClCompile/LanguageStandard_C: x"],
+      [{ msbuild_toolset: "ClangCL" }, "the toolset ClangCL"],
+      [{ msvs_configuration_platform: "Itanium" }, "the platform Itanium"],
+      [{ msvs_configuration_attributes: { CharacterSet: "9" } }, "the character set 9"],
+      [{ msvs_configuration_attributes: { VCToolsVersion: "1" } }, "the attribute VCToolsVersion of target a"],
+      [{ msvs_large_pdb: 1 }, "the msvs_large_pdb of target a"],
+      [{ msvs_props: ["x.props"] }, "the msvs_props of target a"],
+      [{ msvs_precompiled_header: "a.h" }, "half of the settings for a precompiled header"],
+      [{ type: "windows_driver" }, "the driver a"],
+      [{ sources: ["a.idl"] }, "the source ..\\a.idl"],
+      [{ sources: ["a;b.c"] }, "the file name ..\\a;b.c"],
+      [{ configurations: { Release_x64: {} } }, "the configuration Release_x64"],
+      [{ include_dirs: ["$(Nope)"] }, "the property $(Nope"],
+      [{ include_dirs: ["$([System.IO.Path]::GetTempPath())"] }, "the property $("],
+      [{ include_dirs: ["@(ClCompile)"] }, expect.stringContaining("the reference in ")],
+      [{ include_dirs: ["%OS%"] }, "the variable %OS%"],
+      [
+        { actions: [{ action_name: "x", inputs: [], outputs: ["o"], action: ["x"], msvs_cygwin_shell: 1 }] },
+        "msvs_cygwin_shell",
+      ],
+    ])("the node-gyp package runs for %j", async (rest, reason) => {
+      using p = project(a(rest));
+      const { stdout, stderr, exitCode } = await p.gyp(["configure"]);
+      expect({ stdout, reason: /package: (.*) is not supported$/.exec(stderr)?.[1], exitCode }).toEqual({
+        stdout: "the package: configure",
+        reason,
+        exitCode: 0,
+      });
+    });
+
+    const userProps = "cache/Microsoft/MSBuild/v4.0/Microsoft.Cpp.x64.user.props";
+    test.each([
+      [[], {}, { "Directory.Build.props": "" }, "<dir>/Directory.Build.props"],
+      [[], {}, { "project/Directory.Build.targets": "" }, "<dir>/project/Directory.Build.targets"],
+      [[], {}, { "cache/vcpkg/vcpkg.user.props": "" }, "<dir>/cache/vcpkg/vcpkg.user.props"],
+      [[], {}, { [userProps]: "<Project><PropertyGroup><X>1</X></PropertyGroup></Project>" }, "<dir>/" + userProps],
+      [[], {}, { "bin/node.cmd": "" }, "the script <dir>/bin/node.cmd"],
+      [[], { UseEnv: "true" }, {}, "%UseEnv%"],
+      [[], { cltoolexe: "x" }, {}, "%cltoolexe%"],
+      [["--solution=x.sln"], {}, {}, "--solution"],
+      [["--", "-f", "make"], {}, {}, "the argument -f"],
+      [["--arch=mips"], { npm_config_nodedir: undefined }, {}, "the architecture mips"],
+    ])("the node-gyp package runs for %j %j %j", async (args, env, files, reason) => {
+      using p = project(simple);
+      write(p.root, files);
+      expect(await p.gyp(["rebuild", ...args], env)).toEqual(handedOver(["rebuild", ...args], reason));
+    });
+
+    test.each(["a%b", "a;b"])("the node-gyp package runs in the directory %s", async name => {
+      using p = project({ [name + "/binding.gyp"]: simple["binding.gyp"] });
+      expect(await p.gyp(["configure", "-C", name])).toEqual(
+        handedOver(["configure", "-C", name], "a path with % or ;"),
+      );
+    });
+
+    test("ignores the empty properties that Visual Studio gave to users, and -f msvs", async () => {
+      using p = project(simple);
+      write(p.root, { [userProps]: `<?xml version="1.0"?>\r\n<Project>\r\n<PropertyGroup />\r\n</Project>` });
+      expect(await p.gyp(["configure", "--", "-f", "msvs"])).toEqual({ stdout: "", stderr: "", exitCode: 0 });
+    });
+
+    test("does not take over clang from the configuration of Node.js", async () => {
+      using p = project(simple);
+      write(p.root, { "headers/include/node/config.gypi": `{ "variables": { "clang": 1, "enable_lto": "true" } }` });
+      expect((await p.gyp(["configure"])).exitCode).toBe(0);
+      expect(p.config().variables).toMatchObject({ clang: 0, enable_lto: "false" });
+    });
+
+    test("fails on two module definition files", async () => {
+      using p = project(a({ sources: ["a.def", "b.def"] }));
+      expect((await p.gyp(["configure"])).stderr).toBe("error: Multiple module definition files in target a");
+    });
+
+    test("looks for Python once something can need it", async () => {
+      using p = project(a({ defines: ["A=<(python)"] }));
+      expect(await p.gyp(rebuild)).toEqual(handedOver(rebuild, "running without Python"));
+      for (const name of ["python", "py"]) {
+        addWindowsTool(join(p.root, `bin/${name}.exe`));
+        write(p.root, { [`bin/${name}.txt`]: "from_" + name });
+        expect((await p.gyp(rebuild)).stdout).toContain(` /D A=from_${name} `);
+      }
+      expect((await p.gyp(rebuild, { PYTHON: "python" })).stdout).toContain(" /D A=from_python ");
+
+      write(p.cwd, a({ defines: ["A=<!(echo %PYTHON%)"], msvs_prebuild: "set PYTHON" }));
+      const { stdout } = await p.gyp(rebuild, { PYTHON: "nope" });
+      expect(stdout).toContain(" /D A=from_py ");
+      expect(stdout).toContain("\nPYTHON=from_py\n");
+
+      rmSync(join(p.root, "ran"));
+      write(p.cwd, simple);
+      expect((await p.gyp(rebuild)).exitCode).toBe(0);
+      expect(existsSync(join(p.root, "ran"))).toBe(false);
+    });
+
+    test("does not exhaust the memory with properties", async () => {
+      const times = (name: string) => Buffer.alloc(8000 * (name.length + 3), `$(${name})`).toString();
+      const attributes = { OutputDirectory: times("Platform"), IntermediateDirectory: times("OutDir") };
+      using p = project(a({ msvs_configuration_attributes: attributes, product_name: times("IntDir") }));
+      expect((await p.gyp(["configure"])).stderr).toBe(tooLarge);
+    });
+
+    test.each([
+      [undefined, {}, true],
+      ["node-gyp configure build", {}, true],
+      ["node-gyp configure 'build'", {}, false],
+      ["true && node-gyp rebuild", {}, false],
+      [undefined, { BUN_OPTIONS: "--smol" }, false],
+    ])("runs the tools for the script %j with %j from bun install: %p", async (scripts, env, isInProcess) => {
+      using p = project({});
+      symlinkSync(bunExe(), join(p.root, "bin/bun.exe"));
+      await addDependencies(p, { native: { ...simple, scripts } as Package });
+      const { pid, exitCode } = await p.install([], { ...env, PARENTS: join(p.root, "parents") });
+      expect(parents(p) === `cl ${pid}\ncl ${pid}\nlink ${pid}\n`).toBe(isInProcess);
+      expect(existsSync(join(p.cwd, "node_modules/native/build/Release/a.node"))).toBe(true);
+      expect(exitCode).toBe(0);
+    });
+  });
+
   describe("build", () => {
     const two = {
       "binding.gyp": `{ 'targets': [{ 'target_name': 'a', 'sources': ['a.c'] }, { 'target_name': 'b', 'sources': ['b.c'] }] }`,
-      "a.c": "#include a\\ b$$.h\n",
+      "a.c": isWindows ? "#include a b$.h\n" : "#include a\\ b$$.h\n",
       "a b$.h": "",
       "b.c": "",
     };
-    const steps = (name: string, buildType = "Release") =>
-      `  CC(target) ${buildType}/obj.target/${name}/${name}.o\n` +
-      `  SOLINK_MODULE(target) ${buildType}/obj.target/${name}.node\n` +
-      `  COPY ${buildType}/${name}.node`;
+    const hook = (name: string, buildType = "Release") =>
+      isWindows ? `  cl ${buildType}\\obj\\${name}\\win_delay_load_hook.obj\n` : "";
+    const ownSteps = (name: string, buildType = "Release") => {
+      if (isWindows)
+        return `  cl ${buildType}\\obj\\${name}\\${name}.obj\n  link <dir>/project/build/${buildType}/${name}.node`;
+      const compile = `  CC(target) ${buildType}/obj.target/${name}/${name}.o\n`;
+      if (isMacOS) return `${compile}  SOLINK_MODULE(target) ${buildType}/${name}.node`;
+      return `${compile}  SOLINK_MODULE(target) ${buildType}/obj.target/${name}.node\n  COPY ${buildType}/${name}.node`;
+    };
+    const steps = (name: string, buildType = "Release") => hook(name, buildType) + ownSteps(name, buildType);
+    const object = isWindows ? "build/Release/obj/a/a.obj" : "build/Release/obj.target/a/a.o";
     const ran = (stdout: string) => ({ stdout, stderr: "", exitCode: 0 });
 
     test("runs what is stale", async () => {
@@ -628,47 +1897,53 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
       expect(await p.gyp(["configure", "build"])).toEqual(ran(steps("a") + "\n" + steps("b")));
       expect(await p.gyp(["build"])).toEqual(ran(""));
       rmSync(join(p.cwd, "build/Release/b.node"));
-      expect(await p.gyp(["build"])).toEqual(ran("  COPY Release/b.node"));
+      expect(await p.gyp(["build"])).toEqual(ran(steps("b").split("\n").at(-1)!));
       p.touch("a b$.h");
-      expect(await p.gyp(["build"])).toEqual(ran(steps("a")));
+      expect(await p.gyp(["build"])).toEqual(ran(ownSteps("a")));
     });
 
     test("runs what has another command", async () => {
-      using p = project(simple);
-      expect(await p.gyp(["rebuild"])).toEqual(ran(steps("a")));
-      expect(await p.gyp(["build"], { CFLAGS: "-DOTHER" })).toEqual(ran(steps("a")));
-      expect(await p.gyp(["build", "--debug"])).toEqual(ran(steps("a", "Debug")));
+      using p = project({ ...simple, "binding.gyp": target("'include_dirs': ['$(OTHER)']") });
+      expect(await p.gyp(["rebuild"], { OTHER: "1" })).toEqual(ran(steps("a")));
+      if (!isWindows) expect(await p.gyp(["build"], { CFLAGS: "-DOTHER", OTHER: "1" })).toEqual(ran(steps("a")));
+      expect(await p.gyp(["build"], { OTHER: "2" })).toEqual(ran(steps("a")));
+      expect(await p.gyp(["build", "--debug"], { OTHER: "2" })).toEqual(ran(steps("a", "Debug")));
     });
 
-    test("reads binding.gyp again after it changed, and keeps the compiler of configure", async () => {
-      using p = project({ ...simple, "b.c": "" });
-      expect(await p.gyp(["configure"], { CC: "cc -DCONFIGURED" })).toEqual(ran(""));
-      write(p.cwd, { "binding.gyp": simple["binding.gyp"].replaceAll("'a", "'b") });
-      p.touch("binding.gyp");
-      const { stdout } = await p.gyp(["build", "-v"]);
-      expect(stdout).toStartWith("  cc -DCONFIGURED -o Release/obj.target/b/b.o ../b.c ");
-    });
+    test.skipIf(isWindows)(
+      "reads binding.gyp again after it changed, and keeps the compiler of configure",
+      async () => {
+        using p = project({ ...simple, "b.c": "" });
+        expect(await p.gyp(["configure"], { CC: "cc -DCONFIGURED" })).toEqual(ran(""));
+        write(p.cwd, { "binding.gyp": simple["binding.gyp"].replaceAll("'a", "'b") });
+        p.touch("binding.gyp");
+        const { stdout } = await p.gyp(["build", "-v"]);
+        expect(stdout).toStartWith("  cc -DCONFIGURED -o Release/obj.target/b/b.o ../b.c ");
+      },
+    );
 
-    test.each(["b", "b.node", "Release/b.node"])("only the target %s", async goal => {
+    test.each(isWindows ? ["b"] : ["b", "b.node", "Release/b.node"])("only the target %s", async goal => {
       using p = project(two);
       expect(await p.gyp(["configure", "build", goal])).toEqual(ran(steps("b")));
     });
 
     test("--directory", async () => {
       using p = project({ "sub/binding.gyp": simple["binding.gyp"], "sub/a.c": "" });
-      expect(await p.gyp(["-C", "sub", "rebuild"])).toEqual(ran(steps("a")));
+      expect(await p.gyp(["-C", "sub", "rebuild"])).toEqual(ran(steps("a").replace("project/", "project/sub/")));
       expect(await p.gyp(["clean", "--directory=sub"])).toEqual(ran(""));
       expect(readdirSync(join(p.cwd, "sub")).sort()).toEqual(["a.c", "binding.gyp"]);
     });
 
     // Opening a FIFO blocks until the other end is opened, so this ends only if both compile at once.
-    test.each([
-      [["-j", "2"], {}],
-      [["--jobs=2"], { JOBS: "1" }],
-      [[], { JOBS: "2" }],
-      [[], { MAKEFLAGS: "-j2" }],
-      ...(navigator.hardwareConcurrency > 1 ? [[["-j", "max"], {}]] : []),
-    ] as [string[], Record<string, string>][])("in parallel with %j %j", async (args, env) => {
+    test
+      .skipIf(isWindows)
+      .each([
+        [["-j", "2"], {}],
+        [["--jobs=2"], { JOBS: "1" }],
+        [[], { JOBS: "2" }],
+        [[], { MAKEFLAGS: "-j2" }],
+        ...(navigator.hardwareConcurrency > 1 ? [[["-j", "max"], {}]] : []),
+      ] as [string[], Record<string, string>][])("in parallel with %j %j", async (args, env) => {
       using p = project({ ...two, "a.c": "#run echo > ../fifo\n", "b.c": "#run cat ../fifo > ../got\n" });
       await mkfifo(join(p.cwd, "fifo"));
       const { stderr, exitCode } = await p.gyp(["rebuild", ...args], env);
@@ -676,7 +1951,7 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
       expect(p.read("got")).toBe("\n");
     });
 
-    test("in parallel after a step that the others wait for", async () => {
+    test.skipIf(isWindows)("in parallel after a step that the others wait for", async () => {
       using p = project({
         "binding.gyp": target(`'sources+': ['b.c'],
           'actions': [{ 'action_name': 'x', 'inputs': [], 'outputs': ['o'], 'action': ['mkfifo', 'fifo'] }]`),
@@ -703,32 +1978,38 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
     test("does not use the plan of an earlier configure", async () => {
       using p = project(simple);
       expect((await p.gyp(["configure"])).exitCode).toBe(0);
-      expect((await p.gyp(["configure"], { CC: "nope" })).exitCode).toBe(1);
-      expect(p.built()).toEqual(["config.gypi"]);
+      expect((await p.gyp(["configure", "--target=x"], { npm_config_nodedir: undefined })).exitCode).toBe(1);
+      expect(p.built()).not.toContain("bun-gyp.json");
     });
 
     test("stops at a failure, and runs the command again the next time", async () => {
       using p = project({ ...two, "a.c": "#error broken\n" });
-      const failed = {
-        stdout: "  CC(target) Release/obj.target/a/a.o",
-        stderr: "../a.c: error: broken\nerror: CC(target) Release/obj.target/a/a.o failed with exit code 1",
-        exitCode: 1,
-      };
-      expect(await p.gyp(["rebuild"])).toEqual(failed);
-      write(p.cwd, { "build/Release/obj.target/a/a.o": "half" });
+      const failed = isWindows
+        ? {
+            stdout: "  cl Release\\obj\\a\\a.obj\n..\\a.c: error: broken",
+            stderr: "error: cl Release\\obj\\a\\a.obj failed with exit code 2",
+            exitCode: 1,
+          }
+        : {
+            stdout: "  CC(target) Release/obj.target/a/a.o",
+            stderr: "../a.c: error: broken\nerror: CC(target) Release/obj.target/a/a.o failed with exit code 1",
+            exitCode: 1,
+          };
+      expect(await p.gyp(["rebuild"])).toEqual({ ...failed, stdout: hook("a") + failed.stdout });
+      write(p.cwd, { [object]: "half" });
       expect(await p.gyp(["build"])).toEqual(failed);
     });
 
     test("a command that fails after it once passed leaves nothing that looks built", async () => {
       using p = project(simple);
       expect(await p.gyp(["rebuild"])).toEqual(ran(steps("a")));
-      write(p.cwd, { "a.c": "#run echo half > Release/obj.target/a/a.o; exit 1\n" });
-      rmSync(join(p.cwd, "build/Release/obj.target/a/a.o"));
+      write(p.cwd, { "a.c": `#run echo half > ../${object} && exit 1\n` });
+      rmSync(join(p.cwd, object));
       expect((await p.gyp(["build"])).exitCode).toBe(1);
       expect((await p.gyp(["build"])).exitCode).toBe(1);
     });
 
-    test("a source that an action writes without saying so", async () => {
+    test.skipIf(isWindows)("a source that an action writes without saying so", async () => {
       using p = project({
         "binding.gyp": `{ 'targets': [{ 'target_name': 'a', 'sources': ['a.c'], 'actions': [{ 'action_name': 'x',
           'inputs': [], 'outputs': ['o'], 'action': ['touch', 'a.c'] }] }] }`,
@@ -743,11 +2024,12 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
       expect((await p.gyp(["rebuild"])).exitCode).toBe(0);
       write(p.cwd, { "binding.gyp": library("'a.c'") });
       p.touch("binding.gyp");
-      expect((await p.gyp(["build"])).stdout).toStartWith("  AR(target) Release/obj.target/l.a");
-      expect(p.read("build/Release/obj.target/l.a")).toBe("Release/obj.target/l/a.o\n");
+      expect((await p.gyp(["build"])).stdout).toMatch(/^  (AR\(target\)|LIBTOOL-STATIC|lib) \S+l\.(a|lib)/);
+      if (isWindows) expect(p.read("build/Release/l.lib")).toEndWith("hook.obj Release\\obj\\l\\\\a.obj");
+      else expect(p.read("build/Release/l.a")).toBe("Release/obj.target/l/a.o\n");
     });
 
-    test("actions, copies and stamps wait for the dependencies", async () => {
+    test.skipIf(isWindows)("actions, copies and stamps wait for the dependencies", async () => {
       const writes = (name: string) => `{ 'target_name': '${name}', 'type': 'none',
         'actions': [{ 'action_name': 'w', 'inputs': [], 'outputs': ['${name}.out'], 'action': ['touch', '${name}.txt'] }] }`;
       using p = project({
@@ -766,18 +2048,18 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
       ]);
     });
 
-    test("takes variables for make", async () => {
+    test.skipIf(isWindows)("takes variables for make", async () => {
       using p = project({
         ...simple,
-        "binding.gyp": target("'cflags': ['-DSHELL=$(SHELL)', '-DV=$(V)']"),
+        "binding.gyp": target(cflags("['-DSHELL=$(SHELL)', '-DV=$(V)']")),
         "a.c": "#run echo $V $CFLAGS\n",
       });
       expect(await p.gyp(["configure"])).toEqual(ran(""));
       const { stdout } = await p.gyp(["build", "V=1", "CFLAGS=-DA=b", "a"], { SHELL: "/bin/fish", CFLAGS: "-DNOT" });
-      expect(withoutBoilerplate(stdout)).toContain(" -DSHELL=/bin/sh -DV=1 -O3 -DA=b -c\n1 -DA=b\n");
+      expect(withoutBoilerplate(stdout)).toMatch(/ -DSHELL=(\/system)?\/bin\/sh -DV=1( -O3)? -DA=b -c\n1 -DA=b\n/);
     });
 
-    test("an action that changes a product in place", async () => {
+    test.skipIf(isWindows)("an action that changes a product in place", async () => {
       using p = project({
         ...simple,
         "binding.gyp": `{ 'targets': [{ 'target_name': 'a', 'sources': ['a.c'] },
@@ -794,8 +2076,8 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
       );
     });
 
-    test("in a directory that is a symlink", async () => {
-      using p = project({ ...simple, "binding.gyp": target("'cflags': ['-DIN=$(abs_builddir)']") });
+    test.skipIf(isWindows)("in a directory that is a symlink", async () => {
+      using p = project({ ...simple, "binding.gyp": target(cflags("['-DIN=$(abs_builddir)']")) });
       mkdirSync(join(p.root, "far/out"), { recursive: true });
       symlinkSync("../far/out", join(p.cwd, "build"));
       const { stdout, exitCode } = await p.gyp(["configure", "build", "-v"]);
@@ -825,7 +2107,7 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
       using p = project({ ...simple, "build/Release": "not a directory" });
       expect(await p.gyp(["configure", "build"])).toEqual({
         stdout: "",
-        stderr: expect.stringMatching(/^error: E(NOTDIR|EXIST)/),
+        stderr: expect.stringMatching(/^error: E(NOTDIR|EXIST|NOENT)/),
         exitCode: 1,
       });
     });
@@ -851,7 +2133,7 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
       expect(existsSync(join(p.cwd, "build"))).toBe(false);
     });
 
-    test("an action whose input is its output", async () => {
+    test.skipIf(isWindows)("an action whose input is its output", async () => {
       using p = project({
         "binding.gyp": `{ 'targets': [{ 'target_name': 'a', 'type': 'none', 'actions': [{ 'action_name': 'x',
           'inputs': ['<(PRODUCT_DIR)/x'], 'outputs': ['<(PRODUCT_DIR)/x'], 'action': ['touch', '<(PRODUCT_DIR)/x'] }] }] }`,
@@ -880,8 +2162,11 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
     ["'includes': ['nope.gypi']", "nope.gypi not found (cwd: <dir>/project)"],
     ["'type': 'nope'", "Target a has an invalid target type 'nope'"],
     ["'defines': 'x'", "Attempt to merge values of incompatible types for key defines in binding.gyp"],
-    ["'sources+': ['nope.c']", "No rule to make target '../nope.c', needed by 'Release/obj.target/a/nope.o'"],
-    ["'defines': ['<!@(echo \\\\\")']", 'No closing quotation in "'],
+    ...exceptOnWindows([
+      "'sources+': ['nope.c']",
+      "No rule to make target '../nope.c', needed by 'Release/obj.target/a/nope.o'",
+    ]),
+    ...exceptOnWindows(["'defines': ['<!@(echo \\\\\")']", 'No closing quotation in "']),
   ])("fails on %s", async (extra, message) => {
     using p = project({ ...simple, "binding.gyp": target(extra) });
     expect(await p.gyp(["rebuild"])).toEqual({ stdout: "", stderr: "error: " + message, exitCode: 1 });
@@ -893,7 +2178,7 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
     [["configure", "--target=../../x"], { npm_config_nodedir: undefined }, "Invalid version number: ../../x"],
     [["configure", "--target=20.1.2-/../x"], { npm_config_nodedir: undefined }, "Invalid version number: 20.1.2-/../x"],
     [["configure", "--target=20.1.2+a/b"], { npm_config_nodedir: undefined }, "Invalid version number: 20.1.2+a/b"],
-    [["configure"], { CC: "nope" }, "The compiler nope was not found"],
+    ...exceptOnWindows([["configure"], { CC: "nope" }, "The compiler nope was not found"]),
     [
       ["configure", "--target=27.0.0-pre"],
       { npm_config_nodedir: undefined },
@@ -908,24 +2193,30 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
     test.each([
       ["'rules': [{ 'rule_name': 'r', 'extension': 'y' }]", "the rules of target a is not supported"],
       ["'toolset': 'host'", "the toolset of target a is not supported"],
-      ["'cflags': ['$(shell echo x)']", "$(shell echo x) in -Wall -fPIC $(shell echo x) -O0 is not supported"],
-      ["'configurations': { 'Release': { 'ldflags': ['$@'] } }", "$@ in $@ is not supported"],
-      ["'cflags': ['-DA=#']", "the # in -Wall -fPIC -DA=# -O0 is not supported"],
+      ...exceptOnWindows([
+        cflags("['$(shell echo x)']"),
+        expect.stringMatching(/^\$\(shell echo x\) in .* is not supported$/),
+      ]),
+      ...exceptOnWindows([
+        `'configurations': { 'Release': { ${cflags("['$@']")} } }`,
+        expect.stringMatching(/^\$@ in /),
+      ]),
+      ...exceptOnWindows([cflags("['-DA=#']"), expect.stringMatching(/^the # in .* is not supported$/)]),
       ["'defines': ['<|(list a b)']", "<|(list a b) in binding.gyp is not supported"],
       ["'defines': ['<!pymod_do_main(m)']", "<!pymod_do_main(m) in binding.gyp is not supported"],
       ["'include_dirs': ['<(node_gyp_dir)']", "the variable node_gyp_dir is not supported"],
       ["'conditions': [['node_gyp_dir', {}]]", "the variable node_gyp_dir is not supported"],
-      ["'cflags': ['$(CC.host)']", expect.stringContaining("$(CC.host) in")],
-      ["'cflags': ['$(LIBS)']", expect.stringContaining("$(LIBS) in")],
-      [
+      ...exceptOnWindows([cflags("['$(CC.host)']"), expect.stringContaining("$(CC.host) in")]),
+      ...exceptOnWindows([cflags("['$(LIBS)']"), expect.stringContaining("$(LIBS) in")]),
+      ...exceptOnWindows([
         `'actions': [{ 'action_name': 'x', 'inputs': [], 'outputs': [''], 'action': ['x'] },
                      { 'action_name': 'y', 'inputs': [], 'outputs': [''], 'action': ['y'] }]`,
         "more than one rule for . is not supported",
-      ],
+      ]),
       ["'defines': ['a' if 1 else 'b']", 'the syntax at "if" in binding.gyp is not supported'],
       ["'x': 1.5", 'the syntax at "1.5 }] }" is not supported'],
       ["'x': True", "the value True of x in binding.gyp is not supported"],
-      ["'conditions': [['OS < 1', {}]]", 'ordering "linux" and 1 is not supported'],
+      ["'conditions': [['OS < 1', {}]]", `ordering "${osName}" and 1 is not supported`],
       ["'conditions': [['1 < 2 < 3', {}]]", expect.stringContaining('the syntax at "<"')],
       ["'conditions': [['OS.title()', {}]]", expect.stringContaining(".title()")],
       ["'conditions': [['v(\"1a\")', {}]]", expect.stringContaining('the version "1a"')],
@@ -933,18 +2224,21 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
       ["'includes': ['binding.gyp']", "the cycle of includes at binding.gyp is not supported"],
       ["'variables': { 'a': 'x<(a)' }", "nesting or recursion this deep is not supported"],
       ["'product_name': 'x\\0y'", "a null byte in a string is not supported"],
-      ["'product_name': '<!(printf \"x\\\\0y\")'", "a null byte in the output of /bin/sh is not supported"],
+      ...exceptOnWindows([
+        "'product_name': '<!(printf \"x\\\\0y\")'",
+        "a null byte in the output of /bin/sh is not supported",
+      ]),
       ["'x': ['<@(_x)']", "nesting or recursion this deep is not supported"],
       ["'copies': [{ 'destination': 'x', 'files': 'y' }]", '"y" in place of a list is not supported'],
-      ["'copies': [{ 'destination': '$$X', 'files': ['y'] }]", "copying ../$X/y is not supported"],
-      ["'copies': [{ 'destination': 'x', 'files': ['*.so'] }]", "the wildcard in $(srcdir)/x/*.so is not supported"],
-      ["'sources': ['[ab].c']", expect.stringContaining("the wildcard in")],
+      ...exceptOnWindows(["'copies': [{ 'destination': '$$X', 'files': ['y'] }]", "copying ../$X/y is not supported"]),
+      ["'copies': [{ 'destination': 'x', 'files': ['*.so'] }]", expect.stringMatching(/^the wildcard in \S+\*\.so /)],
+      ...exceptOnWindows(["'sources': ['[ab].c']", expect.stringContaining("the wildcard in")]),
       [
         "'actions': [{ 'action_name': 'x', 'inputs': ['?'], 'outputs': ['x'], 'action': ['true'] }]",
-        "the wildcard in $(srcdir)/? is not supported",
+        expect.stringMatching(/^the wildcard in \S+\? is not supported$/),
       ],
-      ["'includes': ['/dev/zero']", expect.stringMatching(/^EFBIG: \/dev\/zero/)],
-      ["'x': '<!(while :; do cat /dev/zero; done)'", expect.stringMatching(/^EFBIG/)],
+      ...exceptOnWindows(["'includes': ['/dev/zero']", expect.stringMatching(/^EFBIG: \/dev\/zero/)]),
+      ...exceptOnWindows(["'x': '<!(while :; do cat /dev/zero; done)'", expect.stringMatching(/^EFBIG/)]),
       ["'x': 'a\nb'", expect.stringContaining("the syntax at")],
       ["'x': '\\ud800'", "the escape \\ud800 is not supported"],
       ["'x': 99999999999999999999", expect.stringContaining('the syntax at "99999999999999999999"')],
@@ -961,7 +2255,7 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
     });
 
     test.each([
-      [["--make=gmake"], {}, "--make"],
+      ...exceptOnWindows([["--make=gmake"], {}, "--make"]),
       [["--target=0.12.18"], {}, "the target 0.12.18"],
       [["--target=20"], {}, "the target 20"],
       [["--OS=mac"], {}, "setting the variable OS"],
@@ -969,13 +2263,23 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
       [["--", "-f", "ninja"], {}, "the argument -f"],
       [["--", "-Gflag"], {}, "the argument -Gflag"],
       [["-"], {}, "the argument -"],
-      [[], { npm_config_nodedir: undefined, HOME: undefined, XDG_CACHE_HOME: undefined }, "running without $HOME"],
-      [[], { MAKE: "gmake" }, "$MAKE"],
-      [[], { MAKEFLAGS: " -- CC=x" }, "the variables in $MAKEFLAGS"],
+      [
+        [],
+        {
+          npm_config_nodedir: undefined,
+          HOME: undefined,
+          XDG_CACHE_HOME: undefined,
+          USERPROFILE: "",
+          LOCALAPPDATA: undefined,
+        },
+        isWindows ? "running without $USERPROFILE" : "running without $HOME",
+      ],
+      ...exceptOnWindows([[], { MAKE: "gmake" }, "$MAKE"]),
+      ...exceptOnWindows([[], { MAKEFLAGS: " -- CC=x" }, "the variables in $MAKEFLAGS"]),
       [[], { GYP_GENERATOR_FLAGS: "a=b" }, "$GYP_GENERATOR_FLAGS"],
       [[], { CC_host: "cc" }, "cross-compiling"],
-      [[], { CXX: "g++", PREDEFINES: "#define __wasm__ 1" }, "WebAssembly"],
-      [[], { CFLAGS: "$(CFLAGS)" }, "$(CFLAGS) in $(CFLAGS)"],
+      ...exceptOnWindows([[], { CXX: "g++", PREDEFINES: "#define __wasm__ 1" }, "WebAssembly"]),
+      ...exceptOnWindows([[], { CFLAGS: "$(CFLAGS)" }, "$(CFLAGS) in $(CFLAGS)"]),
     ])("for rebuild %j %j", async (args, env, reason) => {
       using p = project(simple);
       expect(await p.gyp(["rebuild", ...args], env)).toEqual({
@@ -1009,10 +2313,11 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
     );
 
     test("in a directory that it configured last", async () => {
-      using p = project({ ...simple, "build/Makefile": "" });
+      const generated = { [isWindows ? "build/binding.sln" : "build/Makefile"]: "" };
+      using p = project({ ...simple, ...generated });
       expect((await p.gyp(["configure"])).exitCode).toBe(0);
-      expect(p.built()).toEqual(["bun-gyp.json", "config.gypi"]);
-      write(p.cwd, { "build/Makefile": "" });
+      expect(p.built()).toEqual(["bun-gyp.json", "config.gypi", ...(isWindows ? ["win_delay_load_hook.cc"] : [])]);
+      write(p.cwd, generated);
       expect(await p.gyp(["build"])).toEqual({ stdout: "the package: build", stderr: "", exitCode: 0 });
     });
 
@@ -1043,7 +2348,7 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
     });
   });
 
-  test.each([
+  test.skipIf(isWindows).each([
     [["--python=./good"], { PYTHON: "./other" }, "<dir>/project/good"],
     [["--python=nope"], { PYTHON: "./other" }, "<dir>/project/other"],
     [["--python=./old"], { PYTHON: "./other" }, "<dir>/project/other"],
@@ -1062,7 +2367,7 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
     expect(existsSync(join(p.cwd, "build/node_gyp_bins"))).toBe(false);
   });
 
-  test("does not run the python3 on PATH before a file refers to it", async () => {
+  test.skipIf(isWindows)("does not run the python3 on PATH before a file refers to it", async () => {
     using p = project({ ...simple, "a.c": '#run echo "$PATH"\n' });
     write(p.root, { "bin/python3": `#!/bin/sh\necho >> ${join(p.root, "ran")}\necho $WORKS\n` }, 0o755);
     expect((await p.gyp(["rebuild"])).stdout).not.toContain("node_gyp_bins");
@@ -1075,7 +2380,7 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
     );
   });
 
-  test("builds without the link to Python if it cannot be made", async () => {
+  test.skipIf(isWindows)("builds without the link to Python if it cannot be made", async () => {
     using p = project(simple);
     write(p.root, { "bin/python": `#!/bin/sh\necho /${Buffer.alloc(5000, "x")}\n` }, 0o755);
     const { stderr, exitCode } = await p.gyp(["rebuild"]);
@@ -1101,33 +2406,32 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
         `{ ${variables} 'targets': [{ 'target_name': 'a', 'sources': ['a.c'], 'defines': ['${uses}'] }] }`;
       using p = project({ ...simple, "binding.gyp": gyp("X=<(a_b)") });
       const env = { npm_config_a_b: "given" };
-      expect((await p.gyp(["rebuild", "-v"], env)).stdout).toContain(" '-DX=given' ");
+      expect((await p.gyp(["rebuild", "-v"], env)).stdout).toContain(define("X=given"));
       const edit = (uses: string) => (write(p.cwd, { "binding.gyp": gyp(uses) }), p.touch("binding.gyp"));
       edit("Y=<(a_b)");
-      expect((await p.gyp(["build", "-v"], env)).stdout).toContain(" '-DY=given' ");
+      expect((await p.gyp(["build", "-v"], env)).stdout).toContain(define("Y=given"));
       expect((await p.gyp(["build"])).stderr).toStartWith("error: the variable a_b is not supported\n");
       edit("Z");
-      expect((await p.gyp(["build", "-v"])).stdout).toContain(" '-DZ' ");
+      expect((await p.gyp(["build", "-v"])).stdout).toContain(define("Z"));
     },
   );
 
   test.each([[["x", "node-gyp", "rebuild"]], [["install"]]])(
     "does not pass on what controls the process of bun %j",
     async args => {
-      using p = project({
-        ...simple,
-        "a.c": '#run echo "[$BUN_OPTIONS$BUN_INSPECT_NOTIFY$NODE_CHANNEL_FD$BUN_INTERNAL_NODE_GYP_CHILD]" > ../seen\n',
-      });
+      using p = project({ ...simple, "a.c": `#run ${isWindows ? "set" : "export -p"} > ../seen\n` });
+      const seen = () =>
+        p.read("seen").match(/BUN_OPTIONS|BUN_INSPECT_NOTIFY|NODE_CHANNEL_FD|BUN_INTERNAL_NODE_GYP_CHILD|BUN_EXE/g);
       rmSync(join(p.cwd, "node_modules"), { recursive: true });
       const env = { BUN_INSPECT_NOTIFY: "unix:///nope", NODE_CHANNEL_FD: "9" };
       expect((await p.bun(args, env)).exitCode).toBe(0);
-      expect(p.read("seen")).toBe("[]\n");
+      expect(seen()).toEqual(["BUN_EXE"]);
       expect((await p.bun(args, { BUN_OPTIONS: "--smol", BUN_FEATURE_FLAG_NO_ORPHANS: "1" })).exitCode).toBe(0);
-      expect(p.read("seen")).toBe("[]\n");
+      expect(seen()).toEqual(["BUN_EXE"]);
     },
   );
 
-  test.each([
+  test.skipIf(isWindows).each([
     ["its parent dies", "", ":", "SIGKILL"],
     ["it is terminated", "exec", "", "SIGTERM"],
   ] as const)("takes all its descendants with it with --no-orphans when %s", async (_, exec, after, signal) => {
@@ -1143,7 +2447,7 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
     expect(await killOnceStarted(proc, signal)).toContain("started");
   });
 
-  test.each([
+  test.skipIf(isWindows).each([
     [["rebuild"], "", 0],
     [["rebuild"], "; exit 78", 1],
     [["list"], "", 0],
@@ -1157,7 +2461,7 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
     expect(result.exitCode).toBe(exitCode);
   });
 
-  test("says that the compiler did not list its macros", async () => {
+  test.skipIf(isWindows)("says that the compiler did not list its macros", async () => {
     using p = project(simple);
     write(p.root, { "bin/picky": "#!/bin/sh\necho noise >&2; exit 2\n" }, 0o755);
     expect(await p.gyp(["configure"], { CXX: "picky" })).toEqual({
@@ -1204,7 +2508,7 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
   ])("does not exhaust the stack or the memory of bun install with %s", async (_, value, handsOver) => {
     using p = project({});
     await addDependencies(p, { native: { ...simple, "binding.gyp": target(`'x': ${value}`) } });
-    write(p.cwd, { "node_modules/.bin/node-gyp": "#!/bin/sh\ntouch handed-over\n" }, 0o755);
+    addNodeGyp(p.cwd, "touch handed-over", "echo> handed-over");
     const { exitCode } = await p.install([]);
     expect({ handedOver: existsSync(join(p.cwd, "node_modules/native/handed-over")), exitCode }).toEqual({
       handedOver: handsOver,
@@ -1226,14 +2530,22 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
   });
 
   test.each([
-    ["flags", () => ({ sources: numbered(5000, ".cc"), cflags_cc: [long] })],
     [
+      "flags",
+      () => ({
+        sources: numbered(5000, ".cc"),
+        cflags_cc: [long],
+        xcode_settings: { OTHER_CPLUSPLUSFLAGS: [long] },
+        msvs_settings: { VCCLCompilerTool: { AdditionalOptions: [long] } },
+      }),
+    ],
+    ...exceptOnWindows([
       "prerequisites",
       () => ({
         sources: numbered(3000, ".c"),
         copies: [{ destination: long.slice(0, 200), files: numbered(500, "") }],
       }),
-    ],
+    ] as const),
     ["keys", () => ({ [long]: 1, configurations: Object.fromEntries(numbered(5000, "").map(name => [name, {}])) })],
     [
       "sums",
@@ -1254,13 +2566,13 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
     expect((await p.gyp(["configure"])).stderr).toBe(tooLarge);
   });
 
-  test("does not exhaust the memory with the variables of make", async () => {
+  test.skipIf(isWindows)("does not exhaust the memory with the variables of make", async () => {
     using p = project(simple);
     const env = Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`V${i}`, `$(V${i + 1})$(V${i + 1})`]));
     expect((await p.gyp(["configure"], { ...env, V40: long, CFLAGS: "$(V0)" })).stderr).toBe(tooLarge);
   });
 
-  describe("runs a program as sh would", () => {
+  describe.skipIf(isWindows)("runs a program as sh would", () => {
     const shows = { "bin/show-it": `#!/bin/sh\nfor arg; do printf '[%s]' "$arg"; done\n` };
     test.each([
       [String.raw`show-it a  'b c' "d e" f\ g '' ""`, "[a][b c][d e][f g][][]"],
@@ -1317,9 +2629,7 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
       using p = project({ "binding.gyp": target(`'x': '<!(${name} -dM)'`) });
       write(p.root, { "bin/x86_64-linux-gnu-gcc": fakeCompiler, "project/cc": fakeCompiler }, 0o755);
       expect((await p.gyp(["configure", "-v"], { PARENTS: join(p.root, "parents") })).exitCode).toBe(0);
-      expect(new Set(readFileSync(join(p.root, "parents"), "utf8").split("\n"))).toEqual(
-        new Set([[bunExe(), "x", "node-gyp", "configure", "-v", ""].join("\0"), ""]),
-      );
+      expect(new Set(parents(p).split("\n"))).toEqual(new Set([`${bunExe()} x node-gyp configure -v`, ""]));
     });
 
     test("with the PWD of the directory that it runs in", async () => {
@@ -1343,7 +2653,7 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
     });
   });
 
-  describe("copies", () => {
+  describe.skipIf(isWindows)("copies", () => {
     const copies = (destination: string, file: string) =>
       `{ 'targets': [{ 'target_name': 'a', 'type': 'none', 'copies': [{ 'destination': '${destination}', 'files': ['${file}'] }] }] }`;
 
@@ -1489,19 +2799,29 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
         }),
         "sub/b.c": "",
       });
-      write(p.root, { "bin/node": `#!/bin/sh\necho "$2" >> ${join(p.root, "ran")}\nexec ${bunExe()} "$@"\n` }, 0o755);
+      if (!isWindows) {
+        write(p.root, { "bin/node": `#!/bin/sh\necho "$2" >> ${join(p.root, "ran")}\nexec ${bunExe()} "$@"\n` }, 0o755);
+      } else if (!existsSync(join(p.root, "bin/node.exe"))) {
+        addWindowsTool(join(p.root, "bin/node.exe"));
+      }
       rmSync(join(p.root, "ran"), { force: true });
       const { stdout, stderr } = await p.gyp(["rebuild", "-v"], env);
       expect(stderr).toBe("");
       return {
-        out: /'-DOUT=(.*?)'/.exec(stdout)![1],
+        out: isWindows
+          ? / \/D "?OUT=(.*?)"? \/D /
+              .exec(stdout)![1]
+              .replaceAll('\\"', '"')
+              .replaceAll('/"', '"')
+              .replaceAll("\\", "/")
+          : /'-DOUT=(.*?)'/.exec(stdout)![1],
         ran: readFileSync(join(p.root, "ran"), "utf8").includes("require"),
       };
     }
 
     test.each([
       [`node -e "require('nan')"`, "nan", nan, "../node_modules/nan"],
-      [`node -e 'require("nan");'`, "nan", nan, "../node_modules/nan"],
+      ...exceptOnWindows([`node -e 'require("nan");'`, "nan", nan, "../node_modules/nan"]),
       [
         `node -p "require('node-addon-api').include"`,
         "node-addon-api",
@@ -1552,7 +2872,9 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
       write(p.cwd, { "node_modules/a/a.c": "" });
       write(join(p.cwd, "node_modules/nan"), nan);
       write(join(p.cwd, "node_modules/node_modules/nan"), nan);
-      expect((await p.gyp(["rebuild", "-v", "-C", "node_modules/a"])).stdout).toContain("'-DOUT=../nan'");
+      expect((await p.gyp(["rebuild", "-v", "-C", "node_modules/a"])).stdout).toContain(
+        define("OUT=" + join("..", "nan")),
+      );
     });
 
     test("in the nearest node_modules, behind a symlink", async () => {
@@ -1560,7 +2882,7 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
       write(join(p.cwd, "node_modules/nan"), nan);
       write(join(p.root, "store/nan"), nan);
       mkdirSync(join(p.cwd, "sub/node_modules"), { recursive: true });
-      symlinkSync(join(p.root, "store/nan"), join(p.cwd, "sub/node_modules/nan"));
+      symlinkSync(join(p.root, "store/nan"), join(p.cwd, "sub/node_modules/nan"), "junction");
       expect(await expand(p, `node -e "require('nan')"`)).toEqual({ out: "../../store/nan", ran: false });
     });
 
@@ -1605,7 +2927,7 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
     });
   });
 
-  test("a checkout of Node.js as --nodedir, and the rarer inputs", async () => {
+  test.skipIf(isWindows)("a checkout of Node.js as --nodedir, and the rarer inputs", async () => {
     using p = project({
       ...simple,
       "binding.gyp": target(
@@ -1627,7 +2949,7 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
     expect(stderr).toStartWith("warn: using process.config: ENOENT");
     expect(stdout).toContain("'-DCONFIG_DIR' '-DEXTRA' ");
     expect(stdout).toContain("'-DA=v8' '-DB=<dir>/checkout/$(Configuration)/node.lib' '-DC=x' '-DD=d' ");
-    expect(stdout).toContain("  g++ -DLINK_TARGET -o ");
+    expect(stdout).toContain("  g++ -DLINK_TARGET -");
   });
 
   test("ignores the bunfig.toml of the package", async () => {
@@ -1635,7 +2957,7 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
     expect(await p.gyp(["configure"])).toEqual({ stdout: "", stderr: "", exitCode: 0 });
   });
 
-  test("applies BUN_OPTIONS once, and leaves it for the node-gyp package", async () => {
+  test.skipIf(isWindows)("applies BUN_OPTIONS once, and leaves it for the node-gyp package", async () => {
     using p = project({ "sub/binding.gyp": simple["binding.gyp"], "sub/a.c": "" });
     write(p.cwd, { "node_modules/.bin/node-gyp": `#!/bin/sh\necho "$BUN_OPTIONS"\n` }, 0o755);
     const env = { BUN_OPTIONS: "--cwd=sub" };
@@ -1644,7 +2966,7 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
     expect(await p.gyp(["list"], env)).toEqual({ stdout: "--cwd=sub", stderr: "", exitCode: 0 });
   });
 
-  test("works from an executable that is named bunx", async () => {
+  test.skipIf(isWindows)("works from an executable that is named bunx", async () => {
     using p = project(simple);
     try {
       linkSync(bunExe(), join(p.root, "bunx"));
@@ -1665,18 +2987,19 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
 
   describe("runtime", () => {
     const node = (variables: object) =>
-      `#!/bin/sh\necho noise\necho '${JSON.stringify({
+      `noise\n${JSON.stringify({
         version: "v20.1.2",
         arch: "arm64",
         release: { name: "node" },
         config: { variables: { from: "node", ...variables }, target_defaults: { default_configuration: "Debug" } },
-      })}'\n`;
+      })}`;
     const env = { npm_config_nodedir: undefined };
+    const cachedFiles = { ...headers, "installVersion": "11\n", "arm64/node.lib": "", "x64/node.lib": "" };
 
     test("is the node on PATH", async () => {
       using p = project(simple);
-      write(p.root, { "bin/node": node({}) }, 0o755);
-      write(join(p.root, "cache/node-gyp/20.1.2"), { ...headers, installVersion: "11\n" });
+      addNode(join(p.root, "bin"), node({}));
+      write(join(p.cache, "20.1.2"), cachedFiles);
       expect(await p.gyp(["configure"], env)).toEqual({ stdout: "", stderr: "", exitCode: 0 });
       expect(p.config()).toMatchObject({
         target_defaults: {
@@ -1684,22 +3007,23 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
           msvs_configuration_platform: "ARM64",
           xcode_configuration_platform: "arm64",
         },
-        variables: { from: "node", target_arch: "arm64", nodedir: join(p.root, "cache/node-gyp/20.1.2") },
+        variables: { from: "node", target_arch: "arm64", nodedir: join(p.cache, "20.1.2") },
       });
     });
 
     test("is the node in node_modules/.bin for bun x", async () => {
       using p = project(simple);
-      write(p.root, { "bin/node": node({ from: "PATH" }), "project/node_modules/.bin/node": node({}) }, 0o755);
+      addNode(join(p.root, "bin"), node({ from: "PATH" }));
+      addNode(join(p.cwd, "node_modules/.bin"), node({}));
       expect((await p.gyp(["configure", "--force-process-config"])).exitCode).toBe(0);
       expect(p.config().variables.from).toBe("node");
     });
 
     test("is Bun with --bun", async () => {
       using p = project(simple);
-      write(p.root, { "bin/node": node({}) }, 0o755);
+      addNode(join(p.root, "bin"), node({}));
       const nodedir = join(p.root, "home/dev", process.versions.node);
-      write(nodedir, { ...headers, installVersion: "12\n" });
+      write(nodedir, { ...cachedFiles, installVersion: "12\n" });
       const result = await p.bun(["--bun", "x", "node-gyp", "configure", "--devdir=~/dev"], env);
       expect(result).toEqual({ stdout: "", stderr: "", exitCode: 0 });
       expect(Object.entries(p.config().variables)).toEqual([
@@ -1707,12 +3031,13 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
         ["nodedir", nodedir],
         ["python", "python"],
         ["standalone_static_library", 1],
+        ...(isWindows ? [["msbuild_path", join(p.root, "vs/MSBuild/Current/Bin/MSBuild.exe")]] : []),
       ]);
     });
 
     test("is Bun with --bun and --no-orphans", async () => {
       using p = project({ "sub/package.json": "{}", "sub/binding.gyp": simple["binding.gyp"] });
-      write(p.root, { "bin/node": node({}) }, 0o755);
+      addNode(join(p.root, "bin"), node({}));
       const env = { BUN_OPTIONS: "--bun --cwd=sub", BUN_FEATURE_FLAG_NO_ORPHANS: "1" };
       expect((await p.gyp(["configure", "--force-process-config"], env)).exitCode).toBe(0);
       expect(p.read("sub/build/config.gypi")).toContain(`"node_module_version": ${process.versions.modules},`);
@@ -1722,8 +3047,8 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
       const scripts = { install: "node-gyp configure --force-process-config" };
       using p = project({ ...simple, "package.json": JSON.stringify({ scripts }) });
       rmSync(join(p.cwd, "node_modules"), { recursive: true });
-      write(p.root, { "bin/node": node({}) }, 0o755);
-      symlinkSync(bunExe(), join(p.root, "bin/bun"));
+      addNode(join(p.root, "bin"), node({}));
+      symlinkSync(bunExe(), join(p.root, "bin", isWindows ? "bun.exe" : "bun"));
       expect((await p.install([], { BUN_OPTIONS: "--bun" })).exitCode).toBe(0);
       expect(p.config().variables.node_module_version).toBe(Number(process.versions.modules));
     });
@@ -1731,7 +3056,7 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
     test("is Bun with --bun in an install script", async () => {
       const scripts = { install: `'${bunExe()}' --bun x node-gyp configure --force-process-config` };
       using p = project({ ...simple, "package.json": JSON.stringify({ scripts }) });
-      write(p.root, { "bin/node": node({}) }, 0o755);
+      addNode(join(p.root, "bin"), node({}));
       expect((await p.install([])).exitCode).toBe(0);
       expect(p.config().variables.node_module_version).toBe(Number(process.versions.modules));
     });
@@ -1746,7 +3071,7 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
     test("can have its headers next to it", async () => {
       using p = project(simple);
       const prefix = join(p.root, "headers");
-      write(p.root, { "bin/node": node({ use_prefix_to_find_headers: true, node_prefix: prefix }) }, 0o755);
+      addNode(join(p.root, "bin"), node({ use_prefix_to_find_headers: true, node_prefix: prefix }));
       write(prefix, {
         "include/node/node_version.h":
           "#define NODE_MAJOR_VERSION 20\n#define NODE_MINOR_VERSION 1\n#define NODE_PATCH_VERSION 2\n",
@@ -1756,8 +3081,8 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
       expect((await p.gyp(["configure", "--force-process-config"], env)).exitCode).toBe(0);
       expect(p.config().variables).toMatchObject({ from: "node", nodedir: prefix });
 
-      const other = join(p.root, "cache/node-gyp/20.1.3");
-      write(other, { ...headers, installVersion: "11\n" });
+      const other = join(p.cache, "20.1.3");
+      write(other, cachedFiles);
       expect((await p.gyp(["configure", "--target=20.1.3"], env)).exitCode).toBe(0);
       expect(p.config().variables).toMatchObject({ from: "node", nodedir: other });
     });
@@ -1771,9 +3096,14 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
         compress: "gzip",
       }).bytes();
 
+    const librarySums = ["x64/node", "x86/node", "arm64/node", "x64/fork"]
+      .map(name => `${Bun.SHA256.hash("", "hex")}  win-${name}.lib\n`)
+      .join("");
+    const onWindows = (it: string) => (isWindows ? [it] : []);
+
     function serve(
       tarball: Uint8Array,
-      { sum = Bun.SHA256.hash(tarball, "hex"), failures = 0, status = 503 } = {},
+      { sum = Bun.SHA256.hash(tarball, "hex"), failures = 0, status = 503, library = "" } = {},
       options = {},
     ) {
       const requests: string[] = [];
@@ -1784,15 +3114,18 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
         fetch({ url }) {
           const { pathname } = new URL(url);
           requests.push(pathname);
-          if (pathname !== tarballPath) return new Response(`0 other\n${sum}  ./node-v20.1.2-headers.tar.gz\n`);
+          if (pathname.endsWith(".lib")) return new Response(library);
+          if (pathname !== tarballPath)
+            return new Response(`0 other\n${sum}  ./node-v20.1.2-headers.tar.gz\n${librarySums}`);
           return failures-- > 0 ? new Response("", { status }) : new Response(tarball);
         },
       });
       return Object.assign(server, { requests });
     }
-    const cached = (p: { root: string }) =>
-      existsSync(join(p.root, "cache")) ? [...new Bun.Glob("**").scanSync(join(p.root, "cache/node-gyp"))].sort() : [];
-    const installed = [...Object.keys(headers).sort(), "installVersion"].map(name => "20.1.2/" + name);
+    const cached = (p: { cache: string }) => filesIn(p.cache);
+    const installed = [...Object.keys(headers), "installVersion", ...onWindows(`${process.arch}/node.lib`)]
+      .map(name => "20.1.2/" + name)
+      .sort();
 
     test.each(["npm_config_dist_url", "npm_config_disturl", "NODEJS_ORG_MIRROR"])(
       "are downloaded once from %s",
@@ -1801,9 +3134,13 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
         await using server = serve(await pack({ ...headers, "README.md": "" }));
         for (let i = 0; i < 2; i++)
           expect((await p.gyp(["configure"], { ...env, [name]: server.url.href })).exitCode).toBe(0);
-        expect(server.requests.sort()).toEqual(["/v20.1.2/SHASUMS256.txt", tarballPath]);
+        expect(server.requests.sort()).toEqual([
+          "/v20.1.2/SHASUMS256.txt",
+          tarballPath,
+          ...onWindows(`/v20.1.2/win-${process.arch}/node.lib`),
+        ]);
         expect(cached(p)).toEqual(installed);
-        expect(readFileSync(join(p.root, "cache/node-gyp/20.1.2/installVersion"), "utf8")).toBe("11\n");
+        expect(readFileSync(join(p.cache, "20.1.2/installVersion"), "utf8")).toBe("11\n");
       },
     );
 
@@ -1812,14 +3149,16 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
       await using server = serve(await pack(headers));
       const release = { name: "fork", headersUrl: new URL(tarballPath, server.url).href };
       const runtime = { version: "v20.1.2", arch: "x64", release, config: { variables: {} } };
-      write(p.root, { "bin/node": `#!/bin/sh\necho '${JSON.stringify(runtime)}'\n` }, 0o755);
+      addNode(join(p.root, "bin"), JSON.stringify(runtime));
       expect((await p.gyp(["configure"], env)).exitCode).toBe(0);
-      expect(cached(p)).toEqual(installed.map(name => "fork-" + name));
+      expect(cached(p)).toEqual(
+        installed.map(name => "fork-" + name.replace(`${process.arch}/node.lib`, "x64/fork.lib")).sort(),
+      );
     });
 
     test("replace an older install", async () => {
       using p = project(simple);
-      write(join(p.root, "cache/node-gyp/20.1.2"), { "include/node/common.gypi": "broken", "installVersion": "9\n" });
+      write(join(p.cache, "20.1.2"), { "include/node/common.gypi": "broken", "installVersion": "9\n" });
       await using server = serve(await pack(headers), { failures: 3 });
       expect((await p.gyp(["configure", "--dist-url", server.url.href], env)).exitCode).toBe(0);
       expect(server.requests.filter(it => it === tarballPath)).toHaveLength(4);
@@ -1857,6 +3196,39 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
       expect(exitCode).toBe(1);
     });
 
+    test.skipIf(!isWindows).each([
+      ["--arch=ia32", "win-x86", "ia32"],
+      ["--arch=arm64", "win-arm64", "arm64"],
+      ["--target_arch=arm64", "win-arm64", "arm64"],
+    ])("come with the library for %s", async (option, remote, local) => {
+      using p = project(simple);
+      write(join(p.cache, "20.1.2"), { ...headers, "installVersion": "11\n", "x64/node.lib": "" });
+      await using server = serve(await pack(headers));
+      await p.gyp(["configure", option, "--dist-url", server.url.href], env);
+      expect(server.requests).toEqual([`/v20.1.2/${remote}/node.lib`, "/v20.1.2/SHASUMS256.txt"]);
+      expect(cached(p)).toContain(`20.1.2/${local}/node.lib`);
+    });
+
+    test.skipIf(!isWindows)("are refused with another library", async () => {
+      using p = project(simple);
+      await using server = serve(await pack(headers), { library: "other" });
+      const { stderr, exitCode } = await p.gyp(["configure", "--dist-url", server.url.href], env);
+      expect(stderr).toMatch(/\nerror: win-\w+\/node\.lib has the checksum \w{64}, but SHASUMS256\.txt has \w{64}$/);
+      expect(cached(p)).toEqual([]);
+      expect(exitCode).toBe(1);
+    });
+
+    test.skipIf(!isWindows).each(["..\\..\\x.h", "C:x.h", "a.h:stream.h", "NUL/x.h", "con.h"])(
+      "are refused from a tarball with %s",
+      async name => {
+        using p = project(simple);
+        await using server = serve(await pack({ ...headers, [name]: "" }));
+        const { stderr } = await p.gyp(["configure", "--dist-url", server.url.href], env);
+        expect(stderr).toContain("error: The headers tarball has an entry outside of it: ");
+        expect(cached(p)).toEqual([]);
+      },
+    );
+
     test("come from a mirror that needs credentials", async () => {
       using p = project(simple);
       await using upstream = serve(await pack(headers));
@@ -1871,7 +3243,9 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
       const mirrorUrl = `http://someone:hunter2@${mirror.url.host}`;
       expect(await p.gyp(["configure"], { ...env, NODEJS_ORG_MIRROR: mirrorUrl })).toEqual({
         stdout: "",
-        stderr: "Downloading node-v20.1.2-headers.tar.gz\nDownloading SHASUMS256.txt",
+        stderr: ["node-v20.1.2-headers.tar.gz", "SHASUMS256.txt", ...onWindows(`win-${process.arch}/node.lib`)]
+          .map(name => "Downloading " + name)
+          .join("\n"),
         exitCode: 0,
       });
     });
@@ -1922,28 +3296,37 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
       );
     });
 
-    test("are only the regular files of a tarball", async () => {
+    test.skipIf(isWindows)("are only the regular files of a tarball", async () => {
       using p = project(simple);
       write(join(p.root, "node"), headers);
       symlinkSync("/etc/passwd", join(p.root, "node/link.h"));
       expect(await Bun.spawn(["tar", "cf", "headers.tar", "node"], { cwd: p.root }).exited).toBe(0);
       expect((await p.gyp(["configure", "--tarball", join(p.root, "headers.tar")], env)).exitCode).toBe(0);
-      expect(readdirSync(join(p.root, "cache/node-gyp/20.1.2")).sort()).toEqual(["include", "installVersion"]);
+      expect(readdirSync(join(p.cache, "20.1.2")).sort()).toEqual(["include", "installVersion"]);
     });
 
     test("come from --tarball every time", async () => {
       using p = project(simple);
-      write(join(p.root, "cache/node-gyp/20.1.2"), { "include/node/common.gypi": "broken", "installVersion": "11\n" });
+      write(join(p.cache, "20.1.2"), { "include/node/common.gypi": "broken", "installVersion": "11\n" });
       writeFileSync(join(p.root, "headers.tgz"), await pack(headers));
-      const result = await p.gyp(["configure", "--tarball", join(p.root, "headers.tgz")], env);
-      expect(result).toEqual({ stdout: "", stderr: "", exitCode: 0 });
+      await using server = serve(await pack(headers));
+      const args = ["configure", "--tarball", join(p.root, "headers.tgz"), "--dist-url", server.url.href];
+      expect(await p.gyp(args, env)).toEqual({
+        stdout: "",
+        stderr: isWindows ? `Downloading win-${process.arch}/node.lib\nDownloading SHASUMS256.txt` : "",
+        exitCode: 0,
+      });
+      expect(server.requests).toEqual(
+        isWindows ? [`/v20.1.2/win-${process.arch}/node.lib`, "/v20.1.2/SHASUMS256.txt"] : [],
+      );
     });
 
     test("do not count as installed after an install that failed", async () => {
       using p = project(simple);
-      write(join(p.root, "cache/node-gyp/20.1.2"), { "z.h/in the way": "", "installVersion": "11\n" });
+      write(join(p.cache, "20.1.2"), { "z.h/in the way": "", "installVersion": "11\n" });
       writeFileSync(join(p.root, "headers.tgz"), await pack({ "a.h": "", "z.h": "" }));
-      await p.gyp(["configure", "--tarball", join(p.root, "headers.tgz")], env);
+      await using server = serve(await pack(headers));
+      await p.gyp(["configure", "--tarball", join(p.root, "headers.tgz"), "--dist-url", server.url.href], env);
       expect(cached(p)).toEqual(["20.1.2/a.h", "20.1.2/z.h/in the way"]);
     });
 
@@ -1955,14 +3338,14 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
     });
 
     // The default store only loads the files in $SSL_CERT_DIR that are named after a hash.
-    test("come from a server that the CA store of bun x trusts", async () => {
+    test.skipIf(!isLinux)("come from a server that the CA store of bun x trusts", async () => {
       using p = project({ ...simple, "certs/ca.pem": tls.cert });
       await using server = serve(await pack(headers), {}, { tls });
       const args = ["node-gyp", "configure", "--dist-url", server.url.href];
       const withStore = { ...env, SSL_CERT_DIR: join(p.cwd, "certs"), NODE_USE_SYSTEM_CA: undefined };
       expect((await p.bun(["x", ...args], withStore)).stdout).toStartWith("the package: ");
       for (const BUN_FEATURE_FLAG_NO_ORPHANS of [undefined, "1"]) {
-        rmSync(join(p.root, "cache"), { recursive: true });
+        rmSync(p.cache, { recursive: true });
         await p.bun(["x", "--use-system-ca", ...args], { ...withStore, BUN_FEATURE_FLAG_NO_ORPHANS });
         expect(cached(p)).toEqual(installed);
       }
@@ -2012,10 +3395,11 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
     test("are downloaded by one of the builds that start together", async () => {
       using p = project(simple);
       await using server = serve(await pack(headers));
-      await addDependencies(p, { one: simple, two: simple, three: { ...simple, scripts: "true && node-gyp rebuild" } });
+      const inAnotherProcess = isWindows ? {} : { three: { ...simple, scripts: "true && node-gyp rebuild" } };
+      await addDependencies(p, { one: simple, two: simple, ...inAnotherProcess });
       const { exitCode } = await p.install([], { ...env, npm_config_dist_url: server.url.href });
       expect({ requests: server.requests, exitCode }).toEqual({
-        requests: [tarballPath, "/v20.1.2/SHASUMS256.txt"],
+        requests: [tarballPath, "/v20.1.2/SHASUMS256.txt", ...onWindows(`/v20.1.2/win-${process.arch}/node.lib`)],
         exitCode: 0,
       });
     });
@@ -2044,6 +3428,7 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
         exitCode: 0,
       });
       rmSync(join(p.cwd, "node_modules"), { recursive: true });
+      if (isWindows) symlinkSync(bunExe(), join(p.root, "bin/bun.exe"));
       expect((await p.install([], untrusting)).exitCode).toBe(0);
     });
 
@@ -2066,9 +3451,10 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
       );
     });
 
-    test.skipIf(isRoot)("do not go into a package that was removed in the meantime", async () => {
+    test.skipIf(isRoot || isWindows)("do not go into a package that was removed in the meantime", async () => {
       using p = project(simple);
-      mkdirSync(join(p.root, "cache"), 0o555);
+      mkdirSync(dirname(p.cache), { recursive: true });
+      chmodSync(dirname(p.cache), 0o555);
       const tarball = await pack(headers);
       await using server = Bun.serve({
         port: 0,
@@ -2084,14 +3470,14 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
       expect(existsSync(p.cwd)).toBe(false);
     });
 
-    test.skipIf(isRoot)("go into build/ when the cache is read-only", async () => {
+    test.skipIf(isRoot || isWindows)("go into build/ when the cache is read-only", async () => {
       using p = project(simple);
-      mkdirSync(join(p.root, "cache"));
-      chmodSync(join(p.root, "cache"), 0o555);
+      mkdirSync(dirname(p.cache), { recursive: true });
+      chmodSync(dirname(p.cache), 0o555);
       await using server = serve(await pack(headers));
       const { stderr, exitCode } = await p.gyp(["configure", "--dist-url", server.url.href], env);
       expect(stderr.split("\n").at(-1)).toBe(
-        'warn: "<dir>/cache/node-gyp" is not writable, so the headers go into "<dir>/project/build/node-gyp/20.1.2"',
+        `warn: "<dir>/${cachePath}" is not writable, so the headers go into "<dir>/project/build/node-gyp/20.1.2"`,
       );
       expect(p.config().variables.nodedir).toBe(join(p.cwd, "build/node-gyp/20.1.2"));
       expect(exitCode).toBe(0);
@@ -2099,26 +3485,24 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
   });
 
   describe("bun install", () => {
-    const parents = (p: { root: string }) => readFileSync(join(p.root, "parents"), "utf8").replaceAll("\0", " ");
-
-    test("builds the binding.gyp of the project in its own process", async () => {
+    test.skipIf(isWindows)("builds the binding.gyp of the project in its own process", async () => {
       using p = project(simple);
       rmSync(join(p.cwd, "node_modules"), { recursive: true });
       const { stdout, stderr, exitCode } = await p.install([], { PARENTS: join(p.root, "parents") });
       expect(stderr).toContain("$ node-gyp rebuild");
       expect(stdout).toContain("  CC(target) Release/obj.target/a/a.o\n");
-      expect(parents(p)).toBe(`${bunExe()} install \n${bunExe()} install \n`);
+      expect(parents(p)).toBe(`${bunExe()} install\n${bunExe()} install\n`);
       expect(statSync(join(p.cwd, "build/Release/a.node")).isFile()).toBe(true);
       expect(exitCode).toBe(0);
     });
 
-    test.each([
+    test.skipIf(isWindows).each([
       [undefined, [], {}, "install"],
       ["node-gyp configure 'build'", [], {}, "install"],
       [undefined, ["--silent"], {}, "install --silent"],
       [undefined, ["--verbose"], {}, "install --verbose"],
       ["false || node-gyp rebuild", [], {}, "x --silent node-gyp rebuild"],
-      [undefined, [], { BUN_FEATURE_FLAG_DISABLE_MEMFD: "1" }, "x --silent node-gyp rebuild"],
+      [undefined, [], { BUN_FEATURE_FLAG_DISABLE_MEMFD: "1" }, "install"],
       [undefined, [], { BUN_FEATURE_FLAG_NO_ORPHANS: "1" }, "x node-gyp rebuild"],
       [undefined, [], { BASH_ENV: "/dev/null" }, "x --silent node-gyp rebuild"],
       [undefined, [], { BUN_OPTIONS: "" }, "install"],
@@ -2126,7 +3510,7 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
       using p = project({});
       await addDependencies(p, { native: { ...simple, scripts } as Package });
       const { stdout, exitCode } = await p.install(args, { ...env, PARENTS: join(p.root, "parents") });
-      expect(parents(p).replaceAll(/^\S+ /gm, "")).toBe(`${parent} \n${parent} \n`);
+      expect(parents(p).replaceAll(/^\S+ /gm, "")).toBe(`${parent}\n${parent}\n`);
       expect(stdout.includes("CC(target)")).toBe(args[0] === "--verbose");
       expect(exitCode).toBe(0);
     });
@@ -2136,7 +3520,8 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
       ["a dependency", ""],
     ])("gives the commands of %s the input %j", async (owner, expected) => {
       using p = project({});
-      const files = { ...simple, "binding.gyp": target(`'x': '<!(cat > ${join(p.root, "input")})'`) };
+      const reads = `${isWindows ? "more" : "cat"} > ${join(p.root, "input")}`;
+      const files = { ...simple, "binding.gyp": target(`'x': ${JSON.stringify(`<!(${reads})`)}`) };
       await addDependencies(p, owner === "a dependency" ? { native: files } : {});
       if (owner === "the project") write(p.cwd, files);
       await using proc = Bun.spawn({
@@ -2146,7 +3531,7 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
         stdio: [Buffer.from("typed"), "ignore", "ignore"],
       });
       expect(await proc.exited).toBe(0);
-      expect(readFileSync(join(p.root, "input"), "utf8")).toBe(expected);
+      expect(readFileSync(join(p.root, "input"), "utf8").trim()).toBe(expected);
     });
 
     test.each([
@@ -2172,10 +3557,10 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
       });
       rmSync(join(p.cwd, "node_modules"), { recursive: true });
       expect((await p.install([])).exitCode).toBe(0);
-      expect(p.read("log")).toBe("pre\ncompile\npost\n");
+      expect(p.read("log").split(/\s+/)).toEqual(["pre", "compile", "post", ""]);
     });
 
-    test.each([
+    test.skipIf(isWindows).each([
       [{}, true],
       [{ npm_config_node_gyp: "./other" }, false],
     ])("leaves it to another node-gyp with %j", async (env, keepsBin) => {
@@ -2188,7 +3573,7 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
       expect(exitCode).toBe(0);
     });
 
-    test("is not held up by a daemon that the compiler starts", async () => {
+    test.skipIf(isWindows)("is not held up by a daemon that the compiler starts", async () => {
       using p = project({});
       const fifo = join(p.root, "fifo");
       await mkfifo(fifo);
@@ -2198,14 +3583,14 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
       expect((await p.install([])).exitCode).toBe(0);
     });
 
-    test("expands $(PWD) to the directory of the package", async () => {
+    test.skipIf(isWindows)("expands $(PWD) to the directory of the package", async () => {
       using p = project({});
       await addDependencies(p, { native: { ...simple, "binding.gyp": target("'include_dirs': ['$(PWD)/x']") } });
       const { stdout } = await p.install(["--verbose"], { V: "1", PWD: p.cwd });
       expect(stdout).toContain(" -I<dir>/project/node_modules/native/x ");
     });
 
-    test("has the programs of the directory that a script runs bun x in", async () => {
+    test.skipIf(isWindows)("has the programs of the directory that a script runs bun x in", async () => {
       const scripts = { postinstall: `cd native && '${bunExe()}' x node-gyp configure` };
       using p = project({
         "package.json": JSON.stringify({ scripts }),
@@ -2215,11 +3600,15 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
       expect((await p.install([])).exitCode).toBe(0);
     });
 
-    test("takes the compilers with it when it is killed", async () => {
+    test.skipIf(!signalsOrphans)("takes the compilers with it when it is killed", async () => {
       using p = project(simple);
       rmSync(join(p.cwd, "node_modules"), { recursive: true });
-      await mkfifo(join(p.root, "never"));
-      write(p.root, { "bin/cc": `#!/bin/sh\necho started\nread line < ${p.root}/never\n` }, 0o755);
+      if (isWindows) {
+        write(p.cwd, { "a.c": "#hang started\n" });
+      } else {
+        await mkfifo(join(p.root, "never"));
+        write(p.root, { "bin/cc": `#!/bin/sh\necho started\nread line < ${p.root}/never\n` }, 0o755);
+      }
       await using proc = Bun.spawn({
         cmd: [bunExe(), "install"],
         cwd: p.cwd,
@@ -2229,19 +3618,28 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
       expect(await killOnceStarted(proc, "SIGKILL")).toContain("started");
     });
 
-    test("stops the other builds when one fails", async () => {
+    test.skipIf(!signalsOrphans)("stops the other builds when one fails", async () => {
       using p = project({});
       const [started, never] = [join(p.root, "started"), join(p.root, "never")];
-      await mkfifo(started, never);
-      write(p.root, { "bin/slow-cc": `#!/bin/sh\necho > ${started}\nread line < ${never}\n` }, 0o755);
-      await addDependencies(p, {
-        slow: { ...simple, scripts: "node-gyp configure build CC=slow-cc" },
-        fails: { ...simple, "a.c": `#run cat ${started}; exit 1\n` },
-      });
+      if (isWindows) {
+        await addDependencies(p, {
+          slow: { ...simple, "a.c": `#hang ${started}\n` },
+          fails: { ...simple, "a.c": `#run ${waitFor(started)}\n#error broken\n` },
+        });
+      } else {
+        await mkfifo(started, never);
+        write(p.root, { "bin/slow-cc": `#!/bin/sh\necho > ${started}\nread line < ${never}\n` }, 0o755);
+        await addDependencies(p, {
+          slow: { ...simple, scripts: "node-gyp configure build CC=slow-cc" },
+          fails: { ...simple, "a.c": `#run cat ${started}; exit 1\n` },
+        });
+      }
       // With --verbose the compilers have the pipes, so this waits for them too.
       const { stderr, exitCode } = await p.install(["--verbose", "--concurrent-scripts=2"], { JOBS: "2" });
       expect(stderr).toContain('error: install script from "fails" exited with 1');
-      expect(readdirSync(join(p.cwd, "node_modules"))).toEqual([]);
+      // Windows does not remove the directory that a compiler is in.
+      if (isWindows) expect(filesIn(join(p.cwd, "node_modules"))).not.toContain("slow/package.json");
+      else expect(readdirSync(join(p.cwd, "node_modules"))).toEqual([]);
       expect(exitCode).toBe(1);
     });
 
@@ -2274,13 +3672,14 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
         [["native"], [], true],
       ])("with trustedDependencies %j and %j runs the commands of a dependency: %p", async (trusted, flags, runs) => {
         using p = project({});
-        const native = { ...simple, "binding.gyp": target(`'defines': ['<!(touch ${join(p.root, "ran")})']`) };
+        const runsIt = JSON.stringify(`X<!(echo> ${join(p.root, "ran")})`);
+        const native = { ...simple, "binding.gyp": target(`'defines': [${runsIt}]`) };
         await addDependencies(p, { native }, { trustedDependencies: trusted });
         const { exitCode } = await p.install(["--linker", linker, ...flags]);
         expect({ ran: existsSync(join(p.root, "ran")), exitCode }).toEqual({ ran: runs, exitCode: 0 });
       });
 
-      test.each([
+      test.skipIf(isWindows).each([
         [undefined, {}],
         ["true && node-gyp rebuild", {}],
         [undefined, { BUN_OPTIONS: "--bun" }],
@@ -2300,9 +3699,9 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
         using p = project({});
         await addDependencies(p, { native: { ...simple, "a.c": "#error broken\n" } });
         const { stderr, exitCode } = await p.install(["--linker", linker]);
+        const [step, code] = isWindows ? ["cl Release\\obj\\a\\a.obj", 2] : ["CC(target) Release/obj.target/a/a.o", 1];
         expect(stderr).toContain(
-          "  CC(target) Release/obj.target/a/a.o\n../a.c: error: broken\n" +
-            "error: CC(target) Release/obj.target/a/a.o failed with exit code 1\n\n" +
+          `  ${step}\n${join("..", "a.c")}: error: broken\nerror: ${step} failed with exit code ${code}\n\n` +
             'error: install script from "native" exited with 1',
         );
         expect(existsSync(join(p.cwd, "node_modules/native/package.json"))).toBe(false);
@@ -2321,22 +3720,23 @@ describe.skipIf(!isLinux).concurrent("built-in node-gyp", () => {
       test("runs the node-gyp package once it finds what it does not support", async () => {
         using p = project({});
         const log = join(p.root, "log");
-        const gyp = target(`'defines': ['<!(echo ran >> ${log})'], 'toolset': 'host'`);
+        const gyp = target(`'defines': [${JSON.stringify(`<!(echo ran>> ${log})`)}], 'toolset': 'host'`);
         await addDependencies(p, { native: { ...simple, "binding.gyp": gyp } });
-        write(p.root, { "node_modules/.bin/node-gyp": `#!/bin/sh\necho "the package: $*" >&2\nexit 7\n` }, 0o755);
+        addNodeGyp(p.root, 'echo "the package: $*" >&2; exit 7', ">&2 echo the package: %*& exit 7");
+        if (isWindows) symlinkSync(bunExe(), join(p.root, "bin/bun.exe"));
         const { stderr, exitCode } = await p.install(["--linker", linker]);
         expect(stderr).toContain(
           "note: using the node-gyp package: the toolset of target a is not supported\nthe package: rebuild\n\n" +
             'error: install script from "native" exited with 7',
         );
-        expect(readFileSync(log, "utf8")).toBe("ran\n");
+        expect(readFileSync(log, "utf8").trim()).toBe("ran");
         expect(exitCode).toBe(7);
       });
     });
   });
 
   const [cc, cxx] = [Bun.which("cc"), Bun.which("c++")];
-  test.skipIf(!cc || !cxx)("an addon that the system compiler built loads", async () => {
+  test.skipIf(!cc || !cxx || isWindows)("an addon that the system compiler built loads", async () => {
     using p = project({
       "binding.gyp": target(
         `'include_dirs': ['${join(import.meta.dir, "../../../src/runtime/napi")}'], 'defines': ['N=42']`,

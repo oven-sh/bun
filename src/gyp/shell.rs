@@ -82,9 +82,17 @@ pub(crate) fn split_words(text: &[u8]) -> Result<Vec<Vec<u8>>> {
 }
 
 /// The arguments of `command`, if all that `sh -c` has to do is to look up the first and run it.
-pub fn simple_command(command: &[u8]) -> Option<Vec<Vec<u8>>> {
+pub(crate) fn simple_command(command: &[u8]) -> Option<Vec<Vec<u8>>> {
     if strings::contains_char(command, 0) {
         return None;
     }
     split(command, Dialect::Sh)
+}
+
+/// The same for a script of a package.json. On Windows, `cmd` parses the arguments again in node-gyp.cmd.
+pub fn words_of_script(script: &[u8]) -> Option<Vec<Vec<u8>>> {
+    if cfg!(windows) && strings::contains_any(script, b"\"'\\%^") {
+        return None;
+    }
+    simple_command(script)
 }

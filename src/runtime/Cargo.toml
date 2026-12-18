@@ -56,6 +56,7 @@ bun_dotenv.workspace = true
 bun_event_loop.workspace = true
 bun_exe_format.workspace = true
 bun_glob.workspace = true
+bun_gyp.workspace = true
 bun_highway.workspace = true
 bun_histogram.workspace = true
 bun_hpack.workspace = true
@@ -133,9 +134,6 @@ bun_icu_data.workspace = true
 bun_install_jsc.workspace = true
 bun_patch_jsc.workspace = true
 bun_css_jsc.workspace = true
-
-[target.'cfg(target_os = "linux")'.dependencies]
-bun_gyp.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 bun_iocp.workspace = true

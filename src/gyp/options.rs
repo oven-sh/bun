@@ -95,6 +95,13 @@ impl Options {
             || self.text(name).is_some_and(is_address)
     }
 
+    pub(crate) fn is_verbose(&self) -> bool {
+        matches!(
+            self.text(b"loglevel").as_deref(),
+            Some(b"verbose" | b"silly")
+        )
+    }
+
     pub(crate) fn is_known(name: &[u8]) -> bool {
         KNOWN_OPTIONS.contains(&name)
     }

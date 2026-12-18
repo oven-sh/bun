@@ -486,6 +486,10 @@ impl Interpreter<'_> {
 }
 
 /// `place` ends a message, as in "in binding.gyp".
+pub(crate) fn leading_number(text: &[u8]) -> Option<usize> {
+    bun_core::fmt::parse_decimal(&text[..span(text, u8::is_ascii_digit)]).filter(|it| *it > 0)
+}
+
 pub(crate) fn evaluate(source: &[u8], variables: Variables<'_>, place: &str) -> Result<Value> {
     let tokens = tokenize(source)?;
     let mut interpreter = Interpreter {

@@ -739,13 +739,16 @@ name = "bun_gyp"
 version = "0.0.0"
 dependencies = [
  "bstr",
+ "bun_ast",
  "bun_collections",
  "bun_core",
  "bun_dotenv",
  "bun_http",
+ "bun_parsers",
  "bun_paths",
  "bun_sha_hmac",
  "bun_sort",
+ "bun_spawn",
  "bun_spawn_sys",
  "bun_sys",
  "bun_tar",

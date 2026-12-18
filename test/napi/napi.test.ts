@@ -7,7 +7,6 @@ import {
   canBuildNodeAddons,
   isASAN,
   isCI,
-  isLinux,
   isMacOS,
   isMusl,
   isWindows,
@@ -66,7 +65,7 @@ beforeAll(async () => {
       console.error("build failed, bailing out!");
       process.exit(1);
     }
-    expect(existsSync(join(__dirname, "napi-app/build/bun-gyp.json"))).toBe(isLinux);
+    expect(existsSync(join(__dirname, "napi-app/build/bun-gyp.json"))).toBe(true);
     console.timeEnd("Building node-gyp");
   }
   // node-gyp rebuild can take a while under a debug/ASAN binary (and the

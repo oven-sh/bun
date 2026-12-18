@@ -8,6 +8,7 @@ use bun_core::{MutableString, ZStr, strings, zstr};
 use bun_http::ssl_config::{Builder, global_registry};
 use bun_paths::{Path, basename};
 use bun_sys::{Dir, E, File, O};
+use bun_threading::Guarded;
 use bun_url::{URL, whatwg};
 
 use crate::error::{Error, Result, gyp_error, unsupported};
@@ -68,7 +69,13 @@ pub(crate) fn release_of(host: &Host, options: &Options, runtime: &Dict) -> Resu
         .or_else(|| options.text(b"disturl"))
         .or_else(|| host.non_empty_env(b"NODEJS_ORG_MIRROR").map(<[u8]>::to_vec));
     let tarball_url = match (dist_url, own.text(b"headersUrl")?) {
-        (None, Some(url)) if !url.is_empty() => url.to_vec(),
+        (None, Some(url)) if !url.is_empty() => {
+            let next_to_it = [bun_paths::dirname_or_root(&url), b"/win-"].concat();
+            if (own.text(b"libUrl")?).is_some_and(|it| !it.starts_with(&next_to_it)) {
+                return Err(unsupported!("this process.release.libUrl"));
+            }
+            url.to_vec()
+        }
         (dist_url, _) => {
             let base = dist_url.as_deref().unwrap_or(b"https://nodejs.org/dist");
             let suffix: &[u8] = if prerelease.is_none() {
@@ -201,36 +208,47 @@ fn download(
     }
 }
 
-fn download_verified(host: &Host, options: &Options, tarball_url: &[u8]) -> Result<Vec<u8>> {
-    let sums_name = "SHASUMS256.txt";
-    let url = whatwg::Parsed::from_utf8(tarball_url).filter(|url| url.is_http_or_https());
-    let sums_url = (url.as_deref()).and_then(|url| {
-        whatwg::Parsed::from_string_with_base(&bun_core::String::static_(sums_name), Some(url))
-    });
-    let Some((url, sums_url)) = url.zip(sums_url) else {
+/// `name` is relative to the directory of the tarball.
+fn download_sibling(
+    host: &Host,
+    options: &Options,
+    release: &Release,
+    name: &[u8],
+) -> Result<Vec<u8>> {
+    let base = whatwg::Parsed::from_utf8(&release.tarball_url).filter(|url| url.is_http_or_https());
+    let url = if name == basename(&release.tarball_url) {
+        base
+    } else {
+        let name = bun_core::String::clone_utf8(name);
+        (base.as_deref()).and_then(|it| whatwg::Parsed::from_string_with_base(&name, Some(it)))
+    };
+    let Some(url) = url else {
         return Err(gyp_error!(
             "The URL to download the headers from is not a valid http: or https: URL"
         ));
     };
-    let name = BStr::new(basename(tarball_url));
-    let tarball = download(host, options, url, name)?;
-    let sums = download(host, options, sums_url, BStr::new(sums_name))?;
+    download(host, options, url, BStr::new(name))
+}
 
-    let expected = strings::split(&sums, b"\n").find_map(|line| {
+const SUMS_NAME: &str = "SHASUMS256.txt";
+
+fn verify(name: &[u8], contents: &[u8], sums: &[u8]) -> Result<()> {
+    let expected = strings::split(sums, b"\n").find_map(|line| {
         let mut fields = strings::tokenize_any(line, b" \t\r");
         let (sum, file) = fields.next().zip(fields.next())?;
         (file.strip_prefix(b"./").unwrap_or(file) == name).then_some(sum)
     });
     let mut digest = [0; 32];
-    bun_sha_hmac::sha::SHA256::hash(&tarball, &mut digest);
+    bun_sha_hmac::sha::SHA256::hash(contents, &mut digest);
+    let name = BStr::new(name);
     let actual = bun_core::fmt::bytes_to_hex_lower_string(&digest);
     match expected {
-        Some(expected) if expected == actual.as_bytes() => Ok(tarball),
+        Some(expected) if expected == actual.as_bytes() => Ok(()),
         Some(expected) => Err(gyp_error!(
-            "{name} has the checksum {actual}, but {sums_name} has {}",
+            "{name} has the checksum {actual}, but {SUMS_NAME} has {}",
             BStr::new(expected)
         )),
-        None => Err(gyp_error!("{sums_name} has no checksum for {name}")),
+        None => Err(gyp_error!("{SUMS_NAME} has no checksum for {name}")),
     }
 }
 
@@ -249,7 +267,13 @@ fn read_headers(tarball: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         {
             continue;
         }
-        if strings::split(path, b"/").any(|component| component == b"..") {
+        let leaves = |component: &[u8]| {
+            component == b".."
+                || (cfg!(windows)
+                    && (strings::contains_any(component, b":\\")
+                        || bun_paths::portable::names_windows_device(component)))
+        };
+        if strings::split(path, b"/").any(leaves) {
             let path = BStr::new(path);
             return Err(gyp_error!(
                 "The headers tarball has an entry outside of it: {path}"
@@ -281,6 +305,11 @@ fn write_atomically(directory: &Dir, path: &Path, contents: &[u8]) -> bun_sys::M
     written
         .and_then(|()| bun_sys::renameat(directory, &temporary, directory, path))
         .inspect_err(|_| _ = bun_sys::unlinkat(directory, &temporary))
+        // Windows does not replace a file that a compiler has open.
+        .or_else(|err| match File::read_from(directory, path) {
+            Ok(existing) if existing == contents => Ok(()),
+            _ => Err(err),
+        })
 }
 
 fn unpack(files: &[(Vec<u8>, Vec<u8>)], base: &Dir, directory: &[u8]) -> bun_sys::Maybe<()> {
@@ -295,20 +324,64 @@ fn unpack(files: &[(Vec<u8>, Vec<u8>)], base: &Dir, directory: &[u8]) -> bun_sys
     write_atomically(base, &marker, format!("{INSTALL_VERSION}\n").as_bytes())
 }
 
+/// <https://github.com/sindresorhus/env-paths/blob/v2.2.1/index.js>
+fn cache_directory(host: &Host) -> Result<Path> {
+    let (variable, default, below): (&[u8], &[u8], &[u8]) = if cfg!(windows) {
+        (b"LOCALAPPDATA", b"AppData/Local", b"node-gyp/Cache")
+    } else if cfg!(target_os = "macos") {
+        (b"", b"Library/Caches", b"node-gyp")
+    } else {
+        (b"XDG_CACHE_HOME", b".cache", b"node-gyp")
+    };
+    Ok(match host.non_empty_env(variable) {
+        Some(cache) => host.resolve(&[cache, below]),
+        None => host.resolve(&[host.home()?, default, below]),
+    })
+}
+
+/// What an addon for Windows links against.
+struct ImportLibrary {
+    remote: Vec<u8>,
+    local: Vec<u8>,
+}
+
+impl ImportLibrary {
+    fn of(options: &Options, runtime: &Dict, release: &Release) -> Result<Self> {
+        let option = (options.text(b"target_arch")).or_else(|| options.text(b"arch"));
+        let arch = match option {
+            Some(arch) => arch,
+            None => runtime.required_text("arch")?.to_vec(),
+        };
+        let remote: &[u8] = match &arch[..] {
+            b"ia32" => b"x86",
+            b"x64" | b"arm64" => &arch,
+            _ => return Err(unsupported!("the architecture {}", BStr::new(&arch))),
+        };
+        Ok(Self {
+            remote: [b"win-", remote, b"/", &release.name, b".lib"].concat(),
+            local: [&arch[..], b"/", &release.name, b".lib"].concat(),
+        })
+    }
+}
+
+/// Windows has no locks for directories.
+static INSTALLING: Guarded<()> = Guarded::new(());
+
 /// Returns the directory that has `include/node`.
-pub(crate) fn ensure_headers(host: &Host, options: &Options, release: &Release) -> Result<Vec<u8>> {
+pub(crate) fn ensure_headers(
+    host: &Host,
+    options: &Options,
+    runtime: &Dict,
+    release: &Release,
+) -> Result<Vec<u8>> {
     if release.is_pre {
         return Err(gyp_error!(
             "\"pre\" versions of node cannot be installed, use the --nodedir flag instead"
         ));
     }
-    let dev_dir = match (
-        options.text(b"devdir"),
-        host.non_empty_env(b"XDG_CACHE_HOME"),
-    ) {
-        (Some(dev_dir), _) => host.resolve(&[&host.expand_home(&dev_dir)?]),
-        (None, Some(cache)) => host.resolve(&[cache, b"node-gyp"]),
-        (None, None) => host.resolve(&[host.home()?, b".cache/node-gyp"]),
+    let dev_dir = match options.text(b"devdir") {
+        Some(dev_dir) => host.resolve(&[&host.expand_home(&dev_dir)?]),
+        None => cache_directory(host)?,
     };
     let version_dir = match &release.name[..] {
         b"node" => release.version.clone(),
@@ -316,7 +389,9 @@ pub(crate) fn ensure_headers(host: &Host, options: &Options, release: &Release) 
     };
     let directory = host.resolve(&[&dev_dir, &version_dir]);
     let tarball = options.text(b"tarball");
-    let is_installed = || {
+    let library = cfg!(windows).then(|| ImportLibrary::of(options, runtime, release));
+    let library = library.transpose()?;
+    let has_headers = || {
         let marker = read_file(&Path::from_parts(&[
             &directory,
             b"installVersion".as_slice(),
@@ -327,23 +402,49 @@ pub(crate) fn ensure_headers(host: &Host, options: &Options, release: &Release) 
                 bun_core::fmt::parse_decimal(digits).is_some_and(|it: u32| it >= INSTALL_VERSION)
             })
     };
+    let exists = |it: &ImportLibrary| bun_sys::exists_z(&host.resolve(&[&directory, &it.local]));
+    let is_installed = || has_headers() && library.iter().all(exists);
     if is_installed() {
         return Ok(directory.to_vec());
     }
 
     // Only saves the builds that start together from all downloading.
     let lock = bun_sys::mkdir_recursive(&dev_dir).and_then(|()| Dir::open(&dev_dir));
-    if let Ok(lock) = &lock
-        && bun_sys::flock(lock.fd(), bun_sys::FileLockMode::Exclusive, false).is_ok()
-        && is_installed()
-    {
+    let _in_this_process = INSTALLING.lock();
+    #[cfg(unix)]
+    if let Ok(lock) = &lock {
+        let _ = bun_sys::flock(lock.fd(), bun_sys::FileLockMode::Exclusive, false);
+    }
+    if is_installed() {
         return Ok(directory.to_vec());
     }
 
-    let files = read_headers(&match &tarball {
+    let mut sums = None;
+    let mut download_verified = |name: &[u8]| -> Result<Vec<u8>> {
+        let contents = download_sibling(host, options, release, name)?;
+        let sums = match &mut sums {
+            Some(sums) => sums,
+            None => sums.insert(download_sibling(
+                host,
+                options,
+                release,
+                SUMS_NAME.as_bytes(),
+            )?),
+        };
+        verify(name, &contents, sums).map(|()| contents)
+    };
+    if let (Some(library), Ok(dev_dir)) = (library.as_ref().filter(|_| has_headers()), &lock) {
+        let path = Path::from_parts(&[&version_dir, &library.local]);
+        write_atomically(dev_dir, &path, &download_verified(&library.remote)?)?;
+        return Ok(directory.to_vec());
+    }
+    let mut files = read_headers(&match &tarball {
         Some(path) => read_file(&host.path(path))?,
-        None => download_verified(host, options, &release.tarball_url)?,
+        None => download_verified(basename(&release.tarball_url))?,
     })?;
+    if let Some(ImportLibrary { remote, local }) = library {
+        files.push((local, download_verified(&remote)?));
+    }
     match lock.and_then(|dev_dir| unpack(&files, &dev_dir, &version_dir)) {
         Err(err) if matches!(err.get_errno(), E::EACCES | E::EROFS) => {
             // node-gyp uses $TMPDIR/.node-gyp, where another user can have put headers.

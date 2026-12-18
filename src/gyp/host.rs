@@ -5,47 +5,57 @@ use std::sync::OnceLock;
 use bstr::BStr;
 use bun_core::{CStringList, ZStr, strings};
 use bun_paths::Path;
-use bun_spawn_sys::{SpawnOptions, Stdio};
+use bun_spawn::{SpawnOptions, SpawnResult, Stdio};
 use bun_sys::{E, Fd, File, Maybe, O};
 
 use crate::error::{Result, gyp_error, spend, unsupported};
-use crate::shell;
+use crate::value::Value;
 
 pub enum Output {
     Inherit,
     Ignore,
-    /// Gets both streams.
-    To(File),
+    /// Both streams. Not a pipe, which only ends after the servers that some compilers start.
+    Collect(File),
 }
 
 impl Output {
-    /// With the file to read afterwards.
-    pub fn to_memfd() -> Option<(Self, File)> {
-        if !bun_sys::can_use_memfd() {
-            return None;
+    pub fn collect_in(directory: &[u8]) -> Option<Self> {
+        let name = format!(".{:x}", bun_core::fast_random());
+        let path = Path::from_parts(&[directory, name.as_bytes()]);
+        let flags = O::RDWR | O::CREAT | O::EXCL | O::APPEND | O::CLOEXEC;
+        let file = File::open(&path, flags, 0o600).ok()?;
+        bun_sys::unlink(&path).ok()?;
+        Some(Self::Collect(file))
+    }
+
+    pub(crate) fn collected(&self) -> Vec<u8> {
+        match self {
+            Self::Collect(file) => (file.seek_to(0))
+                .and_then(|()| file.read_to_end())
+                .unwrap_or_default(),
+            Self::Inherit | Self::Ignore => Vec::new(),
         }
-        let flags = bun_sys::MemfdFlags::NonExecutable;
-        let memfd = File::from_fd(bun_sys::memfd_create(c"node-gyp".into(), flags).ok()?);
-        // The kernel does not lock the position of a memfd, and compilers write side by side.
-        bun_sys::set_append(memfd.fd()).ok()?;
-        let written = File::from_fd(bun_sys::dup(memfd.fd()).ok()?);
-        Some((Self::To(written), memfd))
     }
 }
 
 pub(crate) struct Host {
-    /// Without symlinks.
+    /// As `process.cwd()` has it: without symlinks, except on Windows.
     pub(crate) cwd: Vec<u8>,
     pub(crate) env: bun_dotenv::Map,
     pub(crate) inherits_stdin: bool,
     pub(crate) output: Output,
     /// A `python3` that was taken for its name, and whether it works.
+    #[cfg(unix)]
     pub(crate) unchecked_python: Option<(Path, OnceLock<bool>)>,
+    /// `None` unless `configure` has left the search for later.
+    #[cfg(windows)]
+    pub(crate) default_python: Option<OnceLock<Option<Vec<u8>>>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Exit {
-    Code(i32),
+    Code(u32),
+    #[cfg(unix)]
     Signal(i32),
 }
 
@@ -53,6 +63,7 @@ impl core::fmt::Display for Exit {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match *self {
             Self::Code(code) => write!(f, "exit code {code}"),
+            #[cfg(unix)]
             Self::Signal(signal) => match bun_sys::SignalCode(signal as u8).name() {
                 Some(name) => f.write_str(name),
                 None => write!(f, "signal {signal}"),
@@ -68,19 +79,55 @@ pub(crate) enum Streams {
     CaptureStdoutQuietly,
 }
 
-const SH: &ZStr = bun_core::zstr!("/bin/sh");
+pub(crate) struct Invocation<'a> {
+    pub(crate) program: &'a ZStr,
+    pub(crate) argv: &'a [&'a [u8]],
+    /// Absolute.
+    pub(crate) cwd: &'a [u8],
+    pub(crate) streams: Streams,
+    pub(crate) exported: &'a [Variable],
+    /// `argv` is joined with spaces, without quoting it.
+    #[cfg(windows)]
+    pub(crate) is_command_line: bool,
+}
 
-/// MAX_ARG_STRLEN, which counts the NUL.
-const MAX_ARGUMENT_BYTES: usize = 128 * 1024;
+pub(crate) type Variable = (Vec<u8>, Vec<u8>);
 
-/// `sh` has a meaning of its own for words like `command` and `a=b`, and a package that is not trusted can put
-/// programs of these names on the PATH.
-fn is_program_in_every_shell(name: &[u8]) -> bool {
-    const PROGRAMS: [&[u8]; 8] = [
-        b"ar", b"cc", b"ccache", b"clang", b"gcc", b"node", b"python", b"python3",
-    ];
-    PROGRAMS.contains(&name)
-        || (strings::index_of_any(name, b"/-+").is_some() && !strings::contains_char(name, b'='))
+#[cfg(unix)]
+fn wait_for(child: &SpawnResult) -> Maybe<Exit> {
+    let status = bun_spawn_sys::posix_spawn::posix_spawn::wait4(child.pid, 0, None)?.status as i32;
+    Ok(if libc::WIFSIGNALED(status) {
+        Exit::Signal(libc::WTERMSIG(status))
+    } else {
+        Exit::Code(libc::WEXITSTATUS(status) as u32)
+    })
+}
+
+#[cfg(unix)]
+fn kill(child: &SpawnResult) {
+    bun_spawn_sys::ffi::kill(child.pid, libc::SIGKILL);
+}
+
+#[cfg(windows)]
+fn handle_of(child: &SpawnResult) -> bun_sys::windows::HANDLE {
+    use std::os::windows::io::AsRawHandle;
+    (child.handle.as_ref()).map_or(bun_sys::windows::INVALID_HANDLE_VALUE, |it| {
+        it.as_raw_handle()
+    })
+}
+
+#[cfg(windows)]
+fn wait_for(child: &SpawnResult) -> Maybe<Exit> {
+    use bun_sys::windows;
+    windows::kernel32::WaitForSingleObject(handle_of(child), windows::INFINITE);
+    (windows::process::exit_code(handle_of(child)).map(Exit::Code))
+        .map_err(|err| bun_sys::Error::from_win32(err, bun_sys::Tag::waitpid))
+}
+
+#[cfg(windows)]
+fn kill(child: &SpawnResult) {
+    let signal = bun_sys::SignalCode::SIGKILL.0.into();
+    let _ = bun_sys::windows::process::kill(handle_of(child), signal);
 }
 
 pub(crate) fn realpath(path: &ZStr) -> Maybe<Vec<u8>> {
@@ -124,6 +171,7 @@ fn read_to_end(file: &File) -> Maybe<Vec<u8>> {
 }
 
 /// As `sh` does when it starts. Compilers write it into the debug information.
+#[cfg(unix)]
 pub(crate) fn set_pwd(env: &mut bun_dotenv::Map, cwd: &[u8]) -> Maybe<()> {
     let real_cwd = realpath(&Path::from(cwd))?;
     let is_cwd = |pwd: &[u8]| {
@@ -145,10 +193,16 @@ pub(crate) fn write_file(path: &ZStr, contents: &[u8]) -> Maybe<()> {
 
 /// Python's `os.path.join`.
 pub(crate) fn join_path(a: &[u8], b: &[u8]) -> Vec<u8> {
-    if b.starts_with(b"/") || a.is_empty() {
+    if bun_paths::is_fully_qualified(b) || a.is_empty() {
         return b.to_vec();
     }
-    [a, b"/", b].concat()
+    if bun_paths::has_leading_sep(b) {
+        return [bun_paths::volume(a), b].concat();
+    }
+    if bun_paths::has_trailing_sep(a) {
+        return [a, b].concat();
+    }
+    [a, bun_paths::SEP_STR.as_bytes(), b].concat()
 }
 
 /// Python's `os.path.normpath`.
@@ -166,6 +220,14 @@ impl Host {
         let mut path = Path::from(&self.cwd);
         path.resolve_in_place(parts);
         path
+    }
+
+    /// What `process.cwd()` is in `directory`.
+    pub(crate) fn as_process_cwd(&self, directory: &[u8]) -> Option<Vec<u8>> {
+        if cfg!(windows) {
+            return Some(self.resolve(&[directory]).to_vec());
+        }
+        realpath(&self.path(directory)).ok()
     }
 
     pub(crate) fn exists(&self, path: &[u8]) -> bool {
@@ -190,7 +252,8 @@ impl Host {
     }
 
     pub(crate) fn home(&self) -> Result<&[u8]> {
-        (self.non_empty_env(b"HOME")).ok_or_else(|| unsupported!("running without $HOME"))
+        let name = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        (self.non_empty_env(name.as_bytes())).ok_or_else(|| unsupported!("running without ${name}"))
     }
 
     pub(crate) fn expand_home(&self, path: &[u8]) -> Result<Vec<u8>> {
@@ -208,7 +271,7 @@ impl Host {
         let file = match &self.output {
             Output::Inherit => File::borrow(&inherited),
             Output::Ignore => return,
-            Output::To(file) => file,
+            Output::Collect(file) => file,
         };
         // A reader that went away is no reason to stop the build.
         let _ = file.write_all(format!("{line}\n").as_bytes());
@@ -230,16 +293,33 @@ impl Host {
         cwd: &[u8],
         streams: Streams,
     ) -> Result<(Exit, Vec<u8>)> {
-        let argv = CStringList::from_parts(argv.iter().map(|arg| [arg.as_ref()]));
+        self.invoke(&Invocation {
+            program,
+            argv: &Vec::from_iter(argv.iter().map(AsRef::as_ref)),
+            cwd,
+            streams,
+            exported: &[],
+            #[cfg(windows)]
+            is_command_line: false,
+        })
+    }
+
+    pub(crate) fn invoke(&self, invocation: &Invocation<'_>) -> Result<(Exit, Vec<u8>)> {
+        let (program, cwd, streams) = (invocation.program, invocation.cwd, invocation.streams);
+        let argv = CStringList::from_parts(invocation.argv.iter().map(|arg| [*arg]));
 
         let mut env = self.env.clone_with_allocator();
+        for (name, value) in invocation.exported {
+            env.put(name, value);
+        }
+        #[cfg(unix)]
         set_pwd(&mut env, cwd)?;
         let envp = env.to_envp();
 
         let shown = || match &self.output {
             Output::Inherit => Stdio::Inherit,
             Output::Ignore => Stdio::Ignore,
-            Output::To(file) => Stdio::Pipe(file.fd()),
+            Output::Collect(file) => Stdio::Pipe(file.fd()),
         };
         let pipe = match streams {
             Streams::Show => None,
@@ -262,186 +342,78 @@ impl Host {
             can_block_entire_thread_to_reduce_cpu_usage_in_fast_path: true,
             // It is sent when this thread ends, which waits for the child.
             linux_pdeathsig: Some(bun_sys::SignalCode::SIGKILL.0),
+            #[cfg(windows)]
+            verbatim_arguments: invocation.is_command_line,
             ..Default::default()
         };
-        let child = bun_spawn_sys::spawn_process_posix(
-            &options,
-            argv.as_list(),
-            Some(envp.as_list()),
-        )
-        .map_err(|err| gyp_error!("Could not run {}: {}", BStr::new(program), err.name()))??;
+        let child = bun_spawn::spawn_process(&options, argv.as_list(), Some(envp.as_list()))
+            .map_err(|err| gyp_error!("Could not run {}: {}", BStr::new(program), err.name()))??;
 
         let read = pipe.map(|[read, write]| {
             drop(write);
             read_to_end(&read)
         });
         if let Some(Err(_)) = read {
-            bun_spawn_sys::ffi::kill(child.pid, libc::SIGKILL);
+            kill(&child);
         }
-        let status =
-            bun_spawn_sys::posix_spawn::posix_spawn::wait4(child.pid, 0, None)?.status as i32;
+        let exit = wait_for(&child)?;
         let stdout = read.transpose()?.unwrap_or_default();
         if strings::contains_char(&stdout, 0) {
             let program = BStr::new(program.as_bytes());
             return Err(unsupported!("a null byte in the output of {program}"));
         }
-        let exit = if libc::WIFSIGNALED(status) {
-            Exit::Signal(libc::WTERMSIG(status))
-        } else {
-            Exit::Code(libc::WEXITSTATUS(status))
-        };
         Ok((exit, stdout))
     }
 
-    /// `None` if it takes `sh` to run `command`.
-    fn run_without_sh(
-        &self,
-        command: &[u8],
-        cwd: &[u8],
-        streams: Streams,
-    ) -> Option<Result<(Exit, Vec<u8>)>> {
-        let argv = shell::simple_command(command)?;
-        let name = argv.first().filter(|it| is_program_in_every_shell(it))?;
-        match self.run(&self.which(name, cwd)?, &argv, cwd, streams) {
-            // `sh` runs a script that has no `#!`, and has the usual words for the other cases.
-            Err(crate::error::Error::Sys(err)) if err.syscall == bun_sys::Tag::posix_spawn => None,
-            result => Some(result),
+    /// `None` if it does not run, or is too old.
+    pub(crate) fn python_executable(&self, path: &ZStr, options: &[&[u8]]) -> Option<Vec<u8>> {
+        let code = "import sys; sys.stdout.buffer.write(\
+            sys.executable.encode('utf-8') if sys.version_info >= (3, 6) else b'')";
+        let argv = [&[path.as_bytes()], options, &[b"-c", code.as_bytes()]].concat();
+        match self.run(path, &argv, &self.cwd, Streams::CaptureStdoutQuietly) {
+            Ok((Exit::Code(0), stdout)) => {
+                Some(stdout.trim_ascii().to_vec()).filter(|it| !it.is_empty())
+            }
+            _ => None,
         }
     }
 
-    /// `sh -c command`
-    pub(crate) fn capture_shell(&self, command: &[u8], cwd: &[u8]) -> Result<(Exit, Vec<u8>)> {
-        let streams = Streams::CaptureStdout;
-        (self.run_without_sh(command, cwd, streams))
-            .unwrap_or_else(|| self.run(SH, &[SH.as_bytes(), b"-c", command], cwd, streams))
-    }
-
-    /// `sh -c command`. A command that is too long for that goes into `script`.
-    pub(crate) fn run_shell(&self, command: &[u8], cwd: &[u8], script: &ZStr) -> Result<Exit> {
-        let (exit, _) = match self.run_without_sh(command, cwd, Streams::Show) {
-            Some(result) => result?,
-            None if command.len() >= MAX_ARGUMENT_BYTES => {
-                write_file(script, command)?;
-                self.run(SH, &[SH.as_bytes(), script], cwd, Streams::Show)?
-            }
-            None => self.run(SH, &[SH.as_bytes(), b"-c", command], cwd, Streams::Show)?,
-        };
-        Ok(exit)
-    }
-
-    /// `None` if it does not run, or is too old.
-    pub(crate) fn python_executable(&self, path: &ZStr) -> Option<Vec<u8>> {
-        let code =
-            "import sys; sys.stdout.write(sys.executable if sys.version_info >= (3, 6) else '')";
-        let argv: [&[u8]; 3] = [path, b"-c", code.as_bytes()];
-        let (_, stdout) = (self.run(path, &argv, &self.cwd, Streams::CaptureStdoutQuietly)).ok()?;
-        Some(stdout.trim_ascii().to_vec()).filter(|it| !it.is_empty())
-    }
-
-    /// Most packages never run it, so it is only tried once a .gyp file refers to it.
-    pub(crate) fn check_python(&self) -> Result<()> {
+    /// Most packages never run it, so it is only tried once a .gyp file refers to it. Returns the value for that.
+    #[cfg(unix)]
+    pub(crate) fn check_python(&self, value: Value) -> Result<Value> {
         match &self.unchecked_python {
             Some((path, works))
-                if !works.get_or_init(|| self.python_executable(path).is_some()) =>
+                if !works.get_or_init(|| self.python_executable(path, &[]).is_some()) =>
             {
                 Err(unsupported!("the broken {}", BStr::new(path.as_bytes())))
             }
-            _ => Ok(()),
+            _ => Ok(value),
         }
-    }
-}
-
-pub(crate) fn touch(path: &ZStr) -> Maybe<()> {
-    let now = || bun_sys::TimeLike {
-        sec: 0,
-        nsec: bun_sys::UTIME_NOW,
-    };
-    match bun_sys::utimens(path, now(), now()) {
-        Err(err) if err.get_errno() == E::ENOENT => {
-            File::open(path, O::WRONLY | O::CREAT | O::CLOEXEC, 0o666).map(drop)
-        }
-        result => result,
-    }
-}
-
-/// `ln -f from to || (rm -rf to && cp -af from to)`, but it does not remove `from`.
-pub(crate) fn link_or_copy(from: &ZStr, to: &ZStr) -> Maybe<()> {
-    let refused = |errno, path: &[u8]| {
-        bun_sys::Error::from_code(errno, bun_sys::Tag::copyfile).with_path(path)
-    };
-    let identity = |path: &ZStr| bun_sys::lstat(path).map(|stat| (stat.st_dev, stat.st_ino));
-    let is_same = |a: &ZStr, b: &ZStr| identity(a).is_ok_and(|a| identity(b).is_ok_and(|b| a == b));
-    if bun_sys::Dir::open(to).is_ok() && !bun_sys::S::ISDIR(bun_sys::lstat(from)?.st_mode) {
-        let inside = Path::from_parts(&[to, bun_paths::basename(from)]);
-        let link = || remove_file(&inside).and_then(|()| bun_sys::link(from, &inside));
-        if is_same(from, &inside) || link().is_ok() {
-            return Ok(());
-        }
-    }
-    // As `rm` does.
-    if matches!(bun_paths::basename(to), b"" | b"." | b"..") {
-        return Err(refused(E::EINVAL, to));
-    }
-    if is_same(from, to) {
-        return Ok(());
-    }
-    let parent = realpath(&Path::from(bun_paths::dirname_or_root(from)))?;
-    if bun_paths::ancestors(&parent).any(|ancestor| is_same(&Path::from(ancestor), to)) {
-        return Err(refused(E::EINVAL, to));
-    }
-    bun_sys::delete_tree_absolute(to)?;
-    if bun_sys::link(from, to).is_ok() {
-        return Ok(());
     }
 
-    let mut pending = vec![(Path::from(from), Path::from(to))];
-    let mut directories = Vec::new();
-    let mut copy_of_root = None;
-    while let Some((from, to)) = pending.pop() {
-        let stat = bun_sys::lstat(&from)?;
-        if bun_sys::S::ISDIR(stat.st_mode) {
-            // Into itself.
-            if copy_of_root == Some((stat.st_dev, stat.st_ino)) {
-                return Err(refused(E::EINVAL, &from));
-            }
-            let mut entries = bun_sys::dir_iterator::iterate_owned(bun_sys::Dir::open(&from)?);
-            while let Some(entry) = entries.next()? {
-                let name = entry.name.slice_u8();
-                pending.push((
-                    Path::from_parts(&[&from, name]),
-                    Path::from_parts(&[&to, name]),
-                ));
-            }
-            bun_sys::mkdir(&to, 0o700)?;
-            copy_of_root = copy_of_root.or_else(|| identity(&to).ok());
-            directories.push((to, stat));
-            continue;
+    #[cfg(windows)]
+    pub(crate) fn check_python(&self, value: Value) -> Result<Value> {
+        if !matches!(&value, Value::Str(it) if **it == *b"python") {
+            return Ok(value);
         }
-        if bun_sys::S::ISLNK(stat.st_mode) {
-            let mut buffer = bun_paths::path_buffer_pool::get();
-            let len = bun_sys::readlink(&from, &mut buffer[..])?;
-            bun_sys::symlink(&Path::from(&buffer[..len]), &to)?;
-        } else if bun_sys::S::ISREG(stat.st_mode) {
-            let source = File::open(&from, O::RDONLY | O::CLOEXEC, 0)?;
-            let copy = File::open(&to, O::WRONLY | O::CREAT | O::EXCL | O::CLOEXEC, 0o600)?;
-            bun_sys::copy_file(source.fd(), copy.fd())?;
-        } else {
-            return Err(refused(E::ENOTSUP, &from));
+        match self.default_python() {
+            None => Ok(value),
+            Some(Some(found)) => Ok(found.into()),
+            // The package knows more places.
+            Some(None) => Err(unsupported!("running without Python")),
         }
-        copy_mode_and_time(&to, &stat)?;
     }
-    (directories.iter().rev()).try_for_each(|(to, stat)| copy_mode_and_time(to, stat))
-}
 
-fn copy_mode_and_time(to: &ZStr, from: &bun_sys::Stat) -> Maybe<()> {
-    let time = |time: bun_core::Timespec| bun_sys::TimeLike {
-        sec: time.sec,
-        nsec: time.nsec,
-    };
-    if !bun_sys::S::ISLNK(from.st_mode) {
-        // Not setuid and setgid, because the owner is not copied.
-        bun_sys::chmod(to, from.st_mode & 0o1777)?;
+    /// The name tells nothing: Windows has a `python.exe` that only points to its store.
+    #[cfg(windows)]
+    pub(crate) fn default_python(&self) -> Option<Option<&[u8]>> {
+        let candidates: [(&[u8], &[&[u8]]); 3] =
+            [(b"py.exe", &[b"-3"]), (b"python3", &[]), (b"python", &[])];
+        let found = self.default_python.as_ref()?.get_or_init(|| {
+            candidates.into_iter().find_map(|(name, options)| {
+                self.python_executable(&self.which(name, &self.cwd)?, options)
+            })
+        });
+        Some(found.as_deref())
     }
-    let (atime, mtime) = (bun_sys::stat_atime(from), bun_sys::stat_mtime(from));
-    bun_sys::lutimens(to, time(atime), time(mtime))
 }

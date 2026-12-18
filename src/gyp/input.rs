@@ -12,7 +12,7 @@ use crate::error::{Result, check_limits, gyp_error, spend, unsupported};
 use crate::host::{Exit, Host, Streams, join_path, normpath, read_file};
 use crate::python::{evaluate, evaluate_literal, is_word, span};
 use crate::value::{Dict, List, Map, Set, Text, Value, unique};
-use crate::{lookups, shell};
+use crate::{generator, lookups, shell};
 
 pub(crate) struct Loaded {
     /// By `file:name`, each after its dependencies.
@@ -37,7 +37,8 @@ fn is_path_section(section: &[u8]) -> bool {
             | b"libraries"
             | b"outputs"
             | b"sources"
-    ) || singular.ends_with(b"_file")
+    ) || generator::is_path_section(section)
+        || singular.ends_with(b"_file")
         || singular.ends_with(b"_path")
         || singular.ends_with(b"_dir")
 }
@@ -358,6 +359,8 @@ impl Expansion<'_> {
             host.run(&program, &argv, &cwd, Streams::CaptureStdout)?
         } else if let Some(stdout) = lookups::output_of(host, contents, &cwd) {
             (Exit::Code(0), stdout)
+        } else if let Some(files) = contents.strip_prefix(b"cat ").filter(|_| cfg!(windows)) {
+            host.capture_shell(&[b"type ", files].concat(), &cwd)?
         } else {
             host.capture_shell(contents, &cwd)?
         };
@@ -400,10 +403,10 @@ impl Expansion<'_> {
             let replacement = if reference.is_command {
                 Value::Str(self.run_command(contents.clone(), reference.is_array)?)
             } else if let Some(value) = variables.get(&contents)? {
-                if *contents == *b"python" {
-                    self.host.check_python()?;
+                match &*contents {
+                    b"python" => self.host.check_python(value)?,
+                    _ => value,
                 }
-                value
             } else if contents.ends_with(b"!") || contents.ends_with(b"/") {
                 Value::List(List::default())
             } else {
@@ -675,7 +678,7 @@ fn is_configuration_key(key: &[u8]) -> bool {
             | b"toolsets"
             | b"type"
             | b"variables"
-    )
+    ) && !generator::is_non_configuration_key(key)
 }
 
 fn merge_with_inheritance(
@@ -735,6 +738,7 @@ struct Loader<'a> {
     command_results: CommandResults,
     files: Dict,
     targets_of: Dict,
+    data_of: Dict,
 }
 
 impl Loader<'_> {
@@ -795,7 +799,7 @@ impl Loader<'_> {
             return [build_file, b":", name].concat().into();
         }
         let mut file = normpath(&join_path(dirname(build_file), file));
-        if !file.starts_with(b"/") {
+        if !bun_paths::is_absolute(&file) {
             file = self.host.relative_path(&file, b".");
         }
         [&file, b":".as_slice(), name].concat().into()
@@ -815,12 +819,11 @@ impl Loader<'_> {
     fn load_target_build_file(&mut self, path: &[u8]) -> Result<()> {
         check_limits()?;
         // The later phases see the value that the last call leaves here.
-        let depth = self.host.relative_path(b".", dirname(path));
-        let depth = if depth.is_empty() {
-            b".".to_vec()
-        } else {
-            depth
-        };
+        let mut depth = self.host.relative_path(b".", dirname(path));
+        strings::replace_char_in_place(&mut depth, b'\\', b'/');
+        if depth.is_empty() {
+            depth.push(b'.');
+        }
         self.variables.own.push(("DEPTH".into(), depth.into()));
         if self.targets_of.has(path) {
             return Ok(());
@@ -849,6 +852,7 @@ impl Loader<'_> {
         }
         let list = targets.iter().cloned().map(Value::Dict);
         self.targets_of.set(path, Value::List(list.collect()));
+        self.data_of.set(path, Value::Dict(data));
         for target in targets {
             for dependency in target.texts(b"dependencies")? {
                 self.load_target_build_file(build_file_of(
@@ -1043,6 +1047,29 @@ impl Targets {
     }
 }
 
+/// The targets of binding.gyp, and what they depend on.
+pub(crate) fn needed_targets(targets: &Dict) -> Result<Vec<Text>> {
+    let mut needed: Vec<Text> = (targets.entries().into_iter().map(|(name, _)| name))
+        .filter(|name| build_file_of(name) == b"binding.gyp")
+        .collect();
+    let mut index = 0;
+    while let Some(name) = needed.get(index) {
+        index += 1;
+        let target = targets.dict(name)?;
+        for dependency in [
+            target.texts(b"dependencies")?,
+            target.texts(b"dependencies_original")?,
+        ]
+        .concat()
+        {
+            if !needed.contains(&dependency) {
+                needed.push(dependency);
+            }
+        }
+    }
+    Ok(needed)
+}
+
 pub(crate) fn load(
     host: &Host,
     variables: &Dict,
@@ -1062,6 +1089,7 @@ pub(crate) fn load(
         command_results: CommandResults::default(),
         files: Dict::default(),
         targets_of: Dict::default(),
+        data_of: Dict::default(),
     };
     loader.load_target_build_file(b"binding.gyp")?;
 
@@ -1128,6 +1156,7 @@ pub(crate) fn load(
         set_up_configurations(host, target, build_file_of(name))?;
         process_list_filters(&Value::Dict(target.clone()))?;
         loader.process(target, b'^', build_file_of(name))?;
+        generator::merge_settings_of_file(&loader.data_of.dict(build_file_of(name))?, target)?;
         result.set(name, Value::Dict(target.clone()));
     }
     Ok(Loaded {

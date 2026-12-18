@@ -364,6 +364,8 @@ describe("the text of a postgres sql.array()", () => {
       function: literal([Object.assign(() => 1, { toString: () => raw`a"b\c` })]),
       dates: literal([new Date(0), new Date("2024-01-02T03:04:05.678Z")]),
       bytes: literal([Buffer.from("a\\"), new Uint8Array([0, 1, 255]).subarray(1), new Uint16Array([1]).buffer]),
+      views: literal([new Uint16Array([1, 2, 3]).subarray(1), new DataView(new Uint8Array([9, 8, 7]).buffer, 1)]),
+      noBytes: literal([new Uint8Array(0), new ArrayBuffer(0)]),
       objects: literal([{ a: raw`x"y\z` }, { toJSON: () => 'j"s' }, { toJSON: () => undefined }]),
       nested: literal([
         [1, "a"],
@@ -383,6 +385,8 @@ describe("the text of a postgres sql.array()", () => {
       function: raw`{"a\"b\\c"}`,
       dates: '{"1970-01-01T00:00:00.000Z","2024-01-02T03:04:05.678Z"}',
       bytes: raw`{"\\x615c","\\x01ff","\\x0100"}`,
+      views: raw`{"\\x02000300","\\x0807"}`,
+      noBytes: raw`{"\\x","\\x"}`,
       objects: raw`{"{\"a\":\"x\\\"y\\\\z\"}","\"j\\\"s\"",NULL}`,
       nested: raw`{{"1","a"},{{"q\""},{NULL}},{NULL,"2"}}`,
       json: raw`{"1","null","null",NULL,"\"q\\\"\"","\"\\\\\"","{\"a\":\"\\\\\"}","5"}`,
@@ -407,15 +411,25 @@ describe("the text of a postgres sql.array()", () => {
     }
   });
 
-  test("bytes are written without a call of Buffer.prototype.toString", async () => {
+  test("the bytes of a view are written without Buffer.from() and Buffer.prototype.toString", async () => {
     await using sql = makeSql();
     const bytes = Buffer.from("a");
     const toString = spyOn(Buffer.prototype, "toString").mockReturnValue('61","62');
+    const from = spyOn(Buffer, "from");
     try {
       expect(sql.array([bytes]).serializedValues).toBe(raw`{"\\x61"}`);
       expect(toString).not.toHaveBeenCalled();
+      expect(from).not.toHaveBeenCalled();
     } finally {
       toString.mockRestore();
+      from.mockRestore();
     }
+  });
+
+  test("a detached view is an error", async () => {
+    await using sql = makeSql();
+    const view = new Uint8Array(4);
+    structuredClone(view.buffer, { transfer: [view.buffer] });
+    expect(() => sql.array([view])).toThrow(TypeError);
   });
 });

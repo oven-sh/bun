@@ -124,8 +124,11 @@ function quoteElement(text: string) {
 }
 
 const BufferPrototypeHexSlice = Buffer.prototype.hexSlice;
-function hex(bytes: Buffer) {
-  return '"\\\\x' + BufferPrototypeHexSlice.$call(bytes) + '"';
+function hex(view: ArrayBufferView) {
+  const digits = BufferPrototypeHexSlice.$call(view);
+  // A detached view has no digits either, and Buffer.from() throws for it.
+  if (digits.length === 0) Buffer.from(view.buffer, view.byteOffset, view.byteLength);
+  return '"\\\\x' + digits + '"';
 }
 
 function jsonElement(value: unknown) {
@@ -153,7 +156,7 @@ function arrayLiteral(values: ArrayLike<unknown>, kind: ArrayKind): string {
         literal += text;
       }
     } else if (value instanceof Date) literal += quoteElement(value.toISOString());
-    else if (ArrayBuffer.isView(value)) literal += hex(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+    else if (ArrayBuffer.isView(value)) literal += hex(value);
     else if (value instanceof ArrayBuffer || value instanceof SharedArrayBuffer) literal += hex(Buffer.from(value));
     else literal += jsonElement(value);
   }

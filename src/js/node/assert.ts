@@ -47,7 +47,9 @@ type nodeAssert = typeof import("node:assert");
 
 const kOptions = Symbol("options");
 
-const { isDeepEqual, isDeepStrictEqual } = require("internal/util/comparisons");
+const { isDeepStrictEqual } = require("internal/util/comparisons");
+// node's loose mode: primitives are compared with `==`, prototypes and symbol keys aren't compared.
+const isDeepEqual = $newCppFunction("NodeUtilTypesModule.cpp", "jsFunctionIsDeepEqual", 2);
 
 var _inspect: $BunModules["internal/util/inspect"]["inspect"] | undefined;
 function lazyInspect() {

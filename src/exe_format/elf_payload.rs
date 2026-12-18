@@ -5,12 +5,11 @@ use bun_core::LosslessFrom;
 use bun_sys::elf::PT_LOAD;
 
 use crate::elf::{
-    BunSectionInfo, CODE_SECTION_NAME, END_SECTION_NAME, Elf64_Ehdr, Elf64_Phdr, Elf64_Shdr,
-    ElfError, ElfFile, PF_W, SHF_ALLOC, SHF_EXECINSTR, SHF_TLS, SHF_WRITE, SHT_NOBITS,
-    SHT_PROGBITS, read_ehdr, validate_elf64_le, write_u64_le,
+    BunSectionInfo, Elf64_Ehdr, Elf64_Phdr, Elf64_Shdr, ElfError, ElfFile, PF_W, SHF_ALLOC,
+    SHF_TLS, SHT_NOBITS, read_ehdr, validate_elf64_le, write_u64_le,
 };
 use crate::elf_program_headers::{
-    PAYLOAD_SEGMENT_COUNT, PT_BUN_PAYLOAD, PT_NULL, find_reserved_segment, move_table_to_start,
+    PAYLOAD_SEGMENT_COUNT, PT_BUN_PAYLOAD, PT_NULL, find_reserved_segment,
 };
 use crate::mapped_file::{ReadOnce, TemplateBytes};
 use crate::{align_up, read_struct, write_struct};
@@ -159,13 +158,7 @@ struct PayloadPlan {
     replaces_payload: bool,
     /// `.bun` as linked: where BUN_COMPILED holds the payload's address.
     pointer_file_offset: u64,
-    /// The section in front of the pointer, and its size with the pointer.
-    pointer_section: Option<(u16, u64)>,
     section_index: u16,
-    code_section_index: Option<u16>,
-    end_section_index: Option<u16>,
-    /// Relative to the start of the section, if it has a segment and a section of its own.
-    code: Option<Range<u64>>,
     address: u64,
     file_offset: u64,
     content_size: u64,
@@ -203,37 +196,6 @@ impl PayloadPlan {
                 .iter()
                 .all(|write| is_in_head(write.file_offset, phdr_size))
             && (self.replaces_payload || is_in_head(self.pointer_file_offset, size_of::<u64>()))
-    }
-
-    /// The header of the section at `index`, if it is one of the payload.
-    fn update_payload_section(&self, index: u16, linked: &Elf64_Shdr) -> Option<Elf64_Shdr> {
-        let content = 0..self.content_size;
-        let (range, flags) = match &self.code {
-            None if index == self.section_index => (content, SHF_WRITE),
-            Some(code) if index == self.section_index => (0..code.start, 0),
-            Some(code) if Some(index) == self.code_section_index => (code.clone(), SHF_EXECINSTR),
-            Some(code) if Some(index) == self.end_section_index => (code.end..content.end, 0),
-            _ if [self.code_section_index, self.end_section_index].contains(&Some(index)) => {
-                (0..0, 0)
-            }
-            _ => return None,
-        };
-        let unused = Elf64_Shdr {
-            sh_name: linked.sh_name,
-            ..read_struct(&[0; size_of::<Elf64_Shdr>()])
-        };
-        if range.is_empty() {
-            return Some(unused);
-        }
-        Some(Elf64_Shdr {
-            sh_type: SHT_PROGBITS,
-            sh_flags: SHF_ALLOC | flags,
-            sh_addr: self.address + range.start,
-            sh_offset: self.file_offset + range.start,
-            sh_size: range.end - range.start,
-            sh_addralign: size_of::<u64>() as u64,
-            ..unused
-        })
     }
 
     fn moved_tail_offset(&self, offset: u64) -> u64 {
@@ -283,20 +245,6 @@ impl<'a> ElfFile<TemplateBytes<'a>> {
 }
 
 impl<D: core::ops::DerefMut<Target = [u8]>> ElfFile<D> {
-    /// GNU strip takes a file whose program headers are behind the ELF header. Compiled code needs a section of its own then, which an
-    /// older Bun doesn't have: strip refuses an executable that is made from one.
-    pub fn move_headers_for_strip(&mut self, has_code: bool) -> Result<(), ElfError> {
-        let ehdr = read_ehdr(&self.data);
-        if has_code
-            && (self.find_section_index(ehdr, CODE_SECTION_NAME)?.is_none()
-                || self.find_section_index(ehdr, END_SECTION_NAME)?.is_none())
-        {
-            return Ok(());
-        }
-        let _ = move_table_to_start(&mut self.data);
-        Ok(())
-    }
-
     /// Where the first byte of a payload of this length is at run time. `None`: the loader chooses where the executable goes.
     pub fn payload_address(&self, payload_length: u64) -> Result<Option<u64>, ElfError> {
         if read_ehdr(&self.data).e_type != ET_EXEC {
@@ -318,9 +266,6 @@ impl<D: core::ops::DerefMut<Target = [u8]>> ElfFile<D> {
 
         let content_size: u64 = size_of::<u64>() as u64 + payload_length;
         let aligned_size = align_up(content_size, page_size);
-        let code_section_index = self.find_section_index(ehdr, CODE_SECTION_NAME)?;
-        let end_section_index = self.find_section_index(ehdr, END_SECTION_NAME)?;
-        let has_code_sections = code_section_index.is_some() && end_section_index.is_some();
 
         let place = match self.find_payload_span(ehdr, &bun_section, page_size)? {
             Some((header_index, span)) => {
@@ -376,7 +321,6 @@ impl<D: core::ops::DerefMut<Target = [u8]>> ElfFile<D> {
             }
         }
         let has_own_segment = spare_headers.contains(&mapping.header_index);
-        let mut code_with_section = None;
         let mut header_writes: Vec<ProgramHeaderWrite> = spare_headers
             .clone()
             .map(|index| header_write(index, Elf64_Phdr::ZEROED))
@@ -386,8 +330,6 @@ impl<D: core::ops::DerefMut<Target = [u8]>> ElfFile<D> {
                 for (write, header) in header_writes.iter_mut().zip(mapping.split_at_code(&code)) {
                     write.header = header;
                 }
-                code_with_section =
-                    Some(code).filter(|code| has_code_sections && code.end <= content_size);
             }
             _ if has_own_segment => header_writes[0].header = mapping.header,
             _ => header_writes.push(header_write(mapping.header_index, mapping.header)),
@@ -403,18 +345,7 @@ impl<D: core::ops::DerefMut<Target = [u8]>> ElfFile<D> {
         let plan = PayloadPlan {
             replaces_payload,
             pointer_file_offset: bun_section.file_offset,
-            pointer_section: match replaces_payload {
-                true => None,
-                false => self.find_section_for_pointer(
-                    ehdr,
-                    &bun_section,
-                    &[code_section_index, end_section_index],
-                ),
-            },
             section_index: bun_section.section_index,
-            code_section_index,
-            end_section_index,
-            code: code_with_section,
             address: mapping.address,
             file_offset: mapping.file_offset,
             content_size,
@@ -431,36 +362,6 @@ impl<D: core::ops::DerefMut<Target = [u8]>> ElfFile<D> {
             return Err(ElfError::InvalidElfFile);
         }
         Ok(plan)
-    }
-
-    /// The header of `.bun` moves to the payload. GNU strip drops bytes that are in no section, so the pointer that stays behind gets
-    /// into the one in front of it, which is `.data`.
-    fn find_section_for_pointer(
-        &self,
-        ehdr: Elf64_Ehdr,
-        bun_section: &BunSectionInfo,
-        other_payload_sections: &[Option<u16>],
-    ) -> Option<(u16, u64)> {
-        let (index, section) = (0..ehdr.e_shnum)
-            .filter(|&index| {
-                index != bun_section.section_index && !other_payload_sections.contains(&Some(index))
-            })
-            .map(|index| (index, self.read_shdr(ehdr.e_shoff, index)))
-            .filter(|(_, shdr)| {
-                shdr.sh_flags & SHF_ALLOC != 0
-                    && shdr.sh_size != 0
-                    && (shdr.sh_addr.checked_add(shdr.sh_size))
-                        .is_some_and(|end| end <= bun_section.vaddr)
-            })
-            .max_by_key(|(_, shdr)| shdr.sh_addr)?;
-        let is_data = section.sh_type == SHT_PROGBITS
-            && section.sh_flags & (SHF_WRITE | SHF_TLS) == SHF_WRITE
-            && section
-                .sh_offset
-                .checked_add(bun_section.vaddr - section.sh_addr)
-                == Some(bun_section.file_offset);
-        let end = bun_section.vaddr.checked_add(bun_section.size)?;
-        is_data.then(|| (index, end - section.sh_addr))
     }
 
     fn place_on_linked_segments(
@@ -569,20 +470,10 @@ impl<D: core::ops::DerefMut<Target = [u8]>> ElfFile<D> {
                         .checked_add(header.p_memsz)
                         .is_some_and(|end| end <= span_end))
         };
-        // The payload starts with its length. The section can end in front of the code.
-        let content_size = usize::try_from(bun_section.file_offset)
-            .ok()
-            .and_then(|offset| self.data.get(offset..)?.first_chunk::<8>())
-            .and_then(|length| u64::from_le_bytes(*length).checked_add(size_of::<u64>() as u64))
-            .ok_or(ElfError::InvalidElfFile)?;
-        let is_section_of_payload = bun_section.size == content_size
-            || (headers.get(header_index + 1))
-                .is_some_and(|first| first.p_type == PT_LOAD && first.p_filesz == bun_section.size);
         let spans_section = span.p_vaddr == bun_section.vaddr
             && span.p_offset == bun_section.file_offset
             && span.p_filesz == span.p_memsz
-            && is_section_of_payload
-            && content_size.checked_next_multiple_of(page_size) == Some(span.p_filesz);
+            && bun_section.size.checked_next_multiple_of(page_size) == Some(span.p_filesz);
         let is_followed_by_pieces = headers
             .get(pieces.clone())
             .is_some_and(|pieces| pieces.iter().all(is_piece));
@@ -820,12 +711,10 @@ impl<D: core::ops::DerefMut<Target = [u8]>> ElfFile<D> {
             let mut shdr: Elf64_Shdr =
                 read_struct(&self.data[shdr_file_offset_usz..][..size_of::<Elf64_Shdr>()]);
 
-            if let Some(of_payload) = plan.update_payload_section(i as u16, &shdr) {
-                shdr = of_payload;
-            } else if let Some((index, size)) = plan.pointer_section
-                && i == index as usize
-            {
-                shdr.sh_size = size;
+            if i == plan.section_index as usize {
+                shdr.sh_offset = plan.file_offset;
+                shdr.sh_size = plan.content_size;
+                shdr.sh_addr = plan.address;
             } else if shdr.sh_type != SHT_NOBITS
                 && shdr.sh_offset >= plan.tail_start
                 && shdr.sh_offset < plan.tail_end
@@ -949,13 +838,6 @@ mod tests {
     fn section_bytes<'a>(elf: &'a [u8], name: &[u8]) -> &'a [u8] {
         let section = find_section(elf, name);
         &elf[section.sh_offset as usize..][..section.sh_size as usize]
-    }
-
-    /// `.bun`, and the sections that go on behind it if the code has a segment of its own.
-    fn payload_bytes(elf: &[u8]) -> Vec<u8> {
-        [b".bun".as_slice(), CODE_SECTION_NAME, END_SECTION_NAME]
-            .map(|name| section_bytes(elf, name))
-            .concat()
     }
 
     fn is_zero(bytes: &[u8]) -> bool {
@@ -1086,12 +968,6 @@ mod tests {
         let pointer_offset = rw_phdr.p_offset + (pointer_address - rw_phdr.p_vaddr);
         let pointer = &elf[pointer_offset as usize..][..8];
         assert_eq!(pointer, shdr.sh_addr.to_le_bytes());
-        let data = find_section(&elf, b".data");
-        assert_eq!(
-            pointer_offset - data.sh_offset,
-            pointer_address - data.sh_addr
-        );
-        assert_eq!(data.sh_addr + data.sh_size, pointer_address + 16);
 
         let tail_sections: [&[u8]; 2] = [b".comment", b".shstrtab"];
         for name in tail_sections {
@@ -1225,23 +1101,15 @@ mod tests {
             );
             assert_eq!((span.p_filesz, span.p_memsz), (5 * page, 5 * page));
             assert!(load_segments(&written).is_sorted_by_key(|(_, phdr)| phdr.p_vaddr));
-            let plain = find_section(&without_code, b".bun");
-            let sections = [b".bun".as_slice(), CODE_SECTION_NAME, END_SECTION_NAME];
-            let expected = [
-                (SHF_ALLOC, 0, page),
-                (SHF_ALLOC | SHF_EXECINSTR, page, 2 * page),
-                (SHF_ALLOC, 3 * page, plain.sh_size - 3 * page),
-            ];
-            for (name, (flags, start, size)) in sections.into_iter().zip(expected) {
-                let section = find_section(&written, name);
-                assert_eq!((section.sh_flags, section.sh_size), (flags, size));
-                assert_eq!(section.sh_addr, plain.sh_addr + start);
-                assert_eq!(section.sh_offset, plain.sh_offset + start);
-            }
-            for name in &sections[1..] {
-                assert_eq!(find_section(&without_code, name).sh_type, 0);
-            }
-            assert!(payload_bytes(&written) == section_bytes(&without_code, b".bun"));
+            let (section, plain) = (
+                find_section(&written, b".bun"),
+                find_section(&without_code, b".bun"),
+            );
+            assert_eq!(
+                (section.sh_addr, section.sh_offset, section.sh_size),
+                (plain.sh_addr, plain.sh_offset, plain.sh_size)
+            );
+            assert!(section_bytes(&written, b".bun") == section_bytes(&without_code, b".bun"));
             assert_eq!(written.len(), without_code.len());
 
             let to_the_end = write_with_code(
@@ -1432,29 +1300,11 @@ mod tests {
                 ];
                 assert_eq!(payload_segments(&written), expected);
                 assert_eq!(find_section(&written, b".bun").sh_addr, address);
-                assert!(payload_bytes(&written)[size_of::<u64>()..] == payload);
+                assert!(section_bytes(&written, b".bun")[size_of::<u64>()..] == payload);
                 let (_, linked_segment) = load_segment_at(&written, pointer_address);
                 assert!(linked_segment.p_vaddr + linked_segment.p_memsz <= address);
                 assert!(write_with_code(&written, &payload, code) == written);
             }
-        }
-    }
-
-    #[test]
-    fn headers_stay_if_the_code_gets_no_section() {
-        for architecture in ARCHITECTURES {
-            let mut reserved = template(architecture);
-            assert_eq!(reserve_payload_segments(&mut reserved), Ok(true));
-            let code_section = section_header_offset(&reserved, CODE_SECTION_NAME);
-            let older = edited::<Elf64_Shdr>(&reserved, code_section, |it| it.sh_name = 0);
-            let is_moved = |elf: &[u8], has_code: bool| {
-                let mut bytes = elf.to_vec();
-                let mut elf = ElfFile::over(TemplateBytes::Kept(&mut bytes)).unwrap();
-                elf.move_headers_for_strip(has_code).unwrap();
-                read_ehdr(&elf.data).e_phoff == size_of::<Elf64_Ehdr>() as u64
-            };
-            assert!(is_moved(&reserved, true) && is_moved(&reserved, false));
-            assert!(is_moved(&older, false) && !is_moved(&older, true));
         }
     }
 
@@ -1492,7 +1342,7 @@ mod tests {
                 (grown.len() - written.len()) as u64,
                 appended.sh_offset - section.sh_offset
             );
-            assert!(payload_bytes(&written) == section_bytes(&grown, b".bun"));
+            assert!(section_bytes(&written, b".bun") == section_bytes(&grown, b".bun"));
             let (_, rw_phdr_written) = load_segment_at(&written, pointer_address);
             assert_eq!(
                 (rw_phdr_written.p_filesz, rw_phdr_written.p_memsz),

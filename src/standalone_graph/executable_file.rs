@@ -459,8 +459,6 @@ pub(crate) fn write_elf(
         let _ = reserve_payload_segments(&mut template);
     }
     let mut elf = ElfFile::over(template).map_err(Template)?;
-    elf.move_headers_for_strip(payload.image_range().is_some())
-        .map_err(Elf)?;
     elf.normalize_interpreter();
     let made_for = payload.address_of_image_outside_graph();
     if let Some(image) = payload.image_range() {

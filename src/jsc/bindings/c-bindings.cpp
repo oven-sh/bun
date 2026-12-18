@@ -1363,11 +1363,6 @@ extern "C" uint64_t* Bun__getStandaloneModuleGraphMachoLength()
 
 extern "C" BlobHeader __attribute__((section(".bun"), aligned(BLOB_HEADER_ALIGNMENT), used)) BUN_COMPILED = { 0 };
 
-// Only for their names: `bun build --compile --aot` points these sections at the code in the payload and at what is behind it
-// (elf_payload.rs). strip wants each section in one segment.
-extern "C" uint64_t __attribute__((section(".bun.code"), used, retain)) Bun__placeOfPayloadCode = 0;
-extern "C" uint64_t __attribute__((section(".bun.end"), used, retain)) Bun__placeOfPayloadEnd = 0;
-
 extern "C" uint64_t* Bun__getStandaloneModuleGraphELFVaddr()
 {
     return &BUN_COMPILED.size;

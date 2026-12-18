@@ -1,14 +1,12 @@
 use core::mem::size_of;
 use core::ops::Range;
 
-use bun_sys::elf::{PT_INTERP, PT_LOAD};
+use bun_sys::elf::PT_LOAD;
 
 pub(crate) use crate::elf::PF_W;
-use crate::elf::{
-    Elf64_Ehdr, Elf64_Phdr, Elf64_Shdr, SHF_ALLOC, SHN_LORESERVE, read_ehdr, validate_elf64_le,
-};
+use crate::elf::{Elf64_Ehdr, Elf64_Phdr, Elf64_Shdr, SHN_LORESERVE, read_ehdr, validate_elf64_le};
 use crate::image::ImageError;
-use crate::{align_up, read_struct, write_struct};
+use crate::{read_struct, write_struct};
 
 // In PT_LOOS..=PT_HIOS: the kernel and every libc skip it.
 pub const PT_BUN_RESERVED: u32 = 0x6fb0_0001;
@@ -17,7 +15,6 @@ pub const PT_BUN_PAYLOAD: u32 = 0x6fb0_0002;
 pub(crate) const PT_NULL: u32 = 0;
 pub(crate) const PT_NOTE: u32 = 4;
 pub(crate) const PT_PHDR: u32 = 6;
-const SHT_NOTE: u32 = 7;
 // FreeBSD reads program headers from the first page only (imgact_elf.c, phdr_in_zero_page).
 const MAX_TABLE_END_OFFSET: u64 = 4096;
 // Linux refuses a table that is larger than a page (binfmt_elf.c, load_elf_phdrs).
@@ -31,9 +28,6 @@ const PN_XNUM: u16 = 0xffff;
 const PROGRAM_HEADER_SIZE: usize = size_of::<Elf64_Phdr>();
 const PROGRAM_HEADER_ALIGNMENT: u64 = 8;
 const ROOM_NOTE_NAME: &[u8] = b"Bun\0";
-const ROOM_NOTE_HEADER_SIZE: u64 = (size_of::<NoteHeader>() + ROOM_NOTE_NAME.len()) as u64;
-// Of what lies between the ELF header and the note.
-const MAX_ALIGNMENT_BEFORE_ROOM: u64 = 16;
 
 /// `PT_BUN_PAYLOAD`, data before the compiled code, the code, data after it.
 pub const PAYLOAD_SEGMENT_COUNT: usize = 4;
@@ -323,167 +317,14 @@ impl ProgramHeaderTable {
     }
 }
 
-/// Puts the program headers right behind the ELF header, where GNU strip writes them. The path of the loader and the notes that lie
-/// there move up, and the note that has room for headers gets shorter. `false`: the file is as it was.
-pub(crate) fn move_table_to_start(elf: &mut [u8]) -> Result<bool, ImageError> {
-    let mut ehdr = read_header(elf)?;
-    let table_start = size_of::<Elf64_Ehdr>() as u64;
-    if ehdr.e_phoff == table_start {
-        return Ok(true);
-    }
-    let mut headers = ProgramHeaderTable::read(elf, &ehdr)?.headers;
-    let table_end = table_start + table_size(headers.len());
-    let room = (headers.iter())
-        .filter(|segment| segment.p_type == PT_NOTE)
-        .find_map(|segment| find_room_descriptor(elf, segment));
-    let Some(room) = room else {
-        return Ok(false);
-    };
-    let (note_start, room_end) = (room.offset - ROOM_NOTE_HEADER_SIZE, room.offset + room.size);
-    let Some(table_address) = find_table_address(
-        &headers,
-        FileExtent {
-            offset: table_start,
-            size: room_end - table_start,
-        },
-    ) else {
-        return Ok(false);
-    };
-
-    let section_headers = ehdr.e_shoff as usize..;
-    let mut sections: Vec<Elf64_Shdr> = elf[section_headers.clone()]
-        .as_chunks::<{ size_of::<Elf64_Shdr>() }>()
-        .0
-        .iter()
-        .take(usize::from(ehdr.e_shnum))
-        .map(|bytes| read_struct(bytes))
-        .collect();
-    let is_before_room = |section: &&Elf64_Shdr| {
-        section.sh_flags & SHF_ALLOC != 0 && (table_start..note_start).contains(&section.sh_offset)
-    };
-    let is_movable = |section: &Elf64_Shdr| {
-        let is_loader_path = |header: &Elf64_Phdr| {
-            header.p_type == PT_INTERP && header.p_offset == section.sh_offset
-        };
-        section.sh_addralign <= MAX_ALIGNMENT_BEFORE_ROOM
-            && section.sh_offset + section.sh_size <= note_start
-            && (section.sh_type == SHT_NOTE || headers.iter().any(is_loader_path))
-    };
-    let moved_start = (sections.iter().filter(is_before_room))
-        .map(|section| section.sh_offset)
-        .min()
-        .unwrap_or(note_start);
-    let distance = align_up(
-        table_end.saturating_sub(moved_start),
-        MAX_ALIGNMENT_BEFORE_ROOM,
-    );
-    let new_room_start = room.offset + distance;
-    // FreeBSD wants the path of the loader in the first page too.
-    let is_in_reach = elf[EI_OSABI] != ELFOSABI_FREEBSD || new_room_start <= MAX_TABLE_END_OFFSET;
-    let is_table_in_room = (room.offset..room_end).contains(&ehdr.e_phoff);
-    if !is_table_in_room
-        || !is_in_reach
-        || new_room_start > room_end
-        || !sections.iter().filter(is_before_room).all(is_movable)
-    {
-        return Ok(false);
-    }
-
-    // The note keeps its end.
-    let moved = |offset: u64, size: u64| {
-        let keeps_end = offset + size > note_start;
-        let is_moved = (moved_start..=note_start).contains(&offset) && size > 0;
-        is_moved.then(|| match keeps_end {
-            true => size - distance,
-            false => size,
-        })
-    };
-    for header in &mut headers {
-        if header.p_type == PT_PHDR {
-            let size = table_end - table_start;
-            *header = Elf64_Phdr {
-                p_offset: table_start,
-                p_vaddr: table_address,
-                p_paddr: table_address,
-                p_filesz: size,
-                p_memsz: size,
-                ..*header
-            };
-        } else if matches!(header.p_type, PT_LOAD | PT_NULL | PT_BUN_RESERVED) {
-            continue;
-        } else if let Some(size) = moved(header.p_offset, header.p_filesz) {
-            *header = Elf64_Phdr {
-                p_offset: header.p_offset + distance,
-                p_vaddr: header.p_vaddr + distance,
-                p_paddr: header.p_paddr + distance,
-                p_filesz: size,
-                p_memsz: size,
-                ..*header
-            };
-        }
-    }
-    for section in &mut sections {
-        if section.sh_flags & SHF_ALLOC != 0
-            && let Some(size) = moved(section.sh_offset, section.sh_size)
-        {
-            section.sh_offset += distance;
-            section.sh_addr += distance;
-            section.sh_size = size;
-        }
-    }
-
-    let [
-        table_start,
-        table_end,
-        moved_start,
-        old_room_start,
-        new_room_start,
-        room_end,
-    ] = [
-        table_start,
-        table_end,
-        moved_start,
-        room.offset,
-        new_room_start,
-        room_end,
-    ]
-    .map(|offset| offset as usize);
-    elf.copy_within(moved_start..old_room_start, moved_start + distance as usize);
-    elf[table_start..moved_start + distance as usize].fill(0);
-    elf[new_room_start..room_end].fill(0);
-    let note_header = NoteHeader {
-        name_size: ROOM_NOTE_NAME.len() as u32,
-        descriptor_size: (room_end - new_room_start) as u32,
-        note_type: NT_BUN_PROGRAM_HEADER_ROOM,
-    };
-    write_struct(
-        &mut elf[new_room_start - ROOM_NOTE_HEADER_SIZE as usize..],
-        &note_header,
-    );
-    let entries = elf[table_start..table_end]
-        .as_chunks_mut::<PROGRAM_HEADER_SIZE>()
-        .0;
-    for (entry, header) in entries.iter_mut().zip(&headers) {
-        write_struct(entry, header);
-    }
-    let entries = elf[section_headers]
-        .as_chunks_mut::<{ size_of::<Elf64_Shdr>() }>()
-        .0;
-    for (entry, section) in entries.iter_mut().zip(&sections) {
-        write_struct(entry, section);
-    }
-    ehdr.e_phoff = table_start as u64;
-    write_struct(elf, &ehdr);
-    Ok(true)
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::align_up;
     use crate::elf::{
-        EM_AARCH64, EM_X86_64, SHF_EXECINSTR, SHF_WRITE, SHT_NOBITS, SHT_PROGBITS, SHT_STRTAB,
+        EM_AARCH64, EM_X86_64, SHF_ALLOC, SHF_EXECINSTR, SHF_WRITE, SHT_NOBITS, SHT_PROGBITS,
+        SHT_STRTAB,
     };
-    use crate::elf_ranges::reserve_payload_segments;
     use crate::image::Architecture;
     use crate::macho_types::MH_MAGIC_64;
 
@@ -511,6 +352,7 @@ pub(crate) mod tests {
     const PF_X: u32 = 1;
     const PF_R: u32 = 4;
     const SHT_DYNAMIC: u32 = 6;
+    const SHT_NOTE: u32 = 7;
     const NT_GNU_BUILD_ID: u32 = 3;
 
     // The top byte of the product differs from page to page, so a shift by whole pages shows.
@@ -677,8 +519,6 @@ pub(crate) mod tests {
         let dynamic = toy.add_section(".dynamic", SHT_DYNAMIC, writable, 0x100);
         toy.add_section(".data", SHT_PROGBITS, writable, 2 * page_size);
         let payload = toy.add_section(".bun", SHT_PROGBITS, writable, 16);
-        toy.add_section(".bun.code", SHT_PROGBITS, writable, 8);
-        toy.add_section(".bun.end", SHT_PROGBITS, writable, 8);
         let bss = toy.add_section(".bss", SHT_NOBITS, writable, 2 * page_size);
         toy.add_section(".comment", SHT_PROGBITS, 0, 0x20);
 
@@ -777,53 +617,6 @@ pub(crate) mod tests {
             let elf = edited(&toy(), |elf| edit_header(elf, edit));
             assert_eq!(read_header(&elf).err(), Some(ImageError::MalformedHeaders));
         }
-    }
-
-    #[test]
-    fn table_moves_behind_the_elf_header() {
-        let mut elf = toy();
-        assert_eq!(move_table_to_start(&mut elf), Ok(true));
-        assert!(elf == toy());
-
-        assert_eq!(reserve_payload_segments(&mut elf), Ok(true));
-        assert_eq!(read_ehdr(&elf).e_phoff, ROOM_OFFSET);
-        let before = read_table(&elf).headers;
-        assert_eq!(move_table_to_start(&mut elf), Ok(true));
-        let table_end = EHDR_SIZE + before.len() as u64 * PHDR_SIZE;
-        assert_eq!(read_ehdr(&elf).e_phoff, EHDR_SIZE);
-        let after = read_table(&elf).headers;
-        assert_eq!(after.len(), before.len());
-        for (old, new) in before.iter().zip(&after) {
-            assert_eq!((new.p_type, new.p_flags), (old.p_type, old.p_flags));
-            let ends = |it: &Elf64_Phdr| (it.p_offset + it.p_filesz, it.p_vaddr + it.p_memsz);
-            match new.p_type {
-                PT_PHDR => assert_eq!((new.p_offset, ends(new).0), (EHDR_SIZE, table_end)),
-                PT_NOTE => {
-                    let moved_note = align_up(table_end - NOTES_OFFSET, 16) + NOTES_OFFSET;
-                    assert_eq!((new.p_offset, ends(new)), (moved_note, ends(old)));
-                    let room = find_room_descriptor(&elf, new).unwrap();
-                    assert_eq!(room.offset, moved_note + NOTE_HEADER_SIZE);
-                    assert!(is_zero_at(&elf, room.offset, room.size));
-                    let old_room = find_room_descriptor(&toy(), old).unwrap();
-                    assert_eq!(room.offset + room.size, old_room.offset + old_room.size);
-                }
-                _ => assert_eq!((new.p_offset, ends(new)), (old.p_offset, ends(old))),
-            }
-            assert_eq!(
-                new.p_vaddr.wrapping_sub(new.p_offset),
-                old.p_vaddr.wrapping_sub(old.p_offset)
-            );
-        }
-        let moved = elf.clone();
-        assert_eq!(move_table_to_start(&mut elf), Ok(true));
-        assert!(elf == moved);
-
-        let without_room = toy_elf(Architecture::X86_64, false);
-        let mut elsewhere = without_room.clone();
-        edit_header(&mut elsewhere, |ehdr| ehdr.e_phoff += 8);
-        let unchanged = elsewhere.clone();
-        assert_eq!(move_table_to_start(&mut elsewhere), Ok(false));
-        assert!(elsewhere == unchanged);
     }
 
     #[test]

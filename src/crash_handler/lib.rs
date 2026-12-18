@@ -1854,24 +1854,14 @@ mod draft {
             reset_on_posix();
         }
 
-        install_hooks();
-    }
-
-    #[cfg(windows)]
-    static REPORTS_ABORTS: core::sync::atomic::AtomicBool =
-        core::sync::atomic::AtomicBool::new(false);
-
-    /// For a process that has loaded a compiled program or compiles one: an assertion of the engine that fails there calls `abort()`, which on Windows raises no exception.
-    pub fn report_aborts() {
+        // `abort()` raises no exception on Windows. An assertion of the engine that fails calls it.
         #[cfg(windows)]
         {
-            if !bun_core::CRASH_HANDLER_INSTALLED.load(Ordering::Relaxed) {
-                return;
-            }
-            REPORTS_ABORTS.store(true, Ordering::Relaxed);
             bun_sys::windows::set_abort_handler(Some(handle_abort_windows));
             WTFSetAbortReporter(Some(report_abort_windows));
         }
+
+        install_hooks();
     }
 
     /// One-shot state registration into lower-tier crates. Storage moved down:
@@ -2101,10 +2091,8 @@ mod draft {
             // SAFETY: no memory-safety preconditions; clears the top-level
             // filter back to the OS default.
             unsafe { bun_sys::windows::kernel32::SetUnhandledExceptionFilter(None) };
-            if REPORTS_ABORTS.swap(false, Ordering::Relaxed) {
-                bun_sys::windows::set_abort_handler(None);
-                WTFSetAbortReporter(None);
-            }
+            bun_sys::windows::set_abort_handler(None);
+            WTFSetAbortReporter(None);
             return;
         }
 

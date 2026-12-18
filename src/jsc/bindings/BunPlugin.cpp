@@ -474,6 +474,21 @@ JSC::JSObject* BunPlugin::Group::find(JSC::JSGlobalObject* globalObject, String&
     return nullptr;
 }
 
+#if OS(WINDOWS)
+// The resolver's spelling of a path with a drive. Code can write "/" in it, as in `import.meta.dirname + "/a.ts"`.
+static String withBackslashes(const String& path)
+{
+    if (path.length() < 3 || !isASCIIAlpha(path[0]) || path[1] != ':')
+        return path;
+    size_t query = path.find('?');
+    String file = query == notFound ? path : path.left(query);
+    if (!file.contains('/') && isASCIIUpper(path[0]))
+        return path;
+    file = makeStringByReplacingAll(file, '/', '\\');
+    return makeString(toASCIIUpper(file[0]), StringView(file).substring(1), query == notFound ? StringView() : StringView(path).substring(query));
+}
+#endif
+
 // pathAndQueryOfFileURL() returns null if a percent escape in the specifier doesn't decode to UTF-8. Retry with every "%" escaped.
 static String relativeSpecifierToPathAndQuery(const URL& base, const String& specifier)
 {
@@ -4857,8 +4872,13 @@ __attribute__((minsize)) static bool resolveModuleMockSpecifier(Zig::GlobalObjec
         return false;
     }
 
-    if (!specifier.startsWith("./"_s) && !specifier.startsWith(".."_s))
+    if (!specifier.startsWith("./"_s) && !specifier.startsWith(".."_s)) {
+#if OS(WINDOWS)
+        specifier = withBackslashes(specifier);
+        specifierString = jsString(vm, specifier);
+#endif
         return false;
+    }
 
     // If module resolution fails, we try to resolve it relative to the current file
     auto relativeURL = URL(url, specifier);
@@ -9274,6 +9294,10 @@ std::optional<String> BunPlugin::OnLoad::resolveVirtualModule(const String& path
             ASSERT(url.isValid());
             key = relativeSpecifierToPathAndQuery(url, specifier);
         }
+#if OS(WINDOWS)
+        else if (!virtualModules->contains(key))
+            key = withBackslashes(key);
+#endif
         return virtualModules->contains(key) ? std::optional<String> { key } : std::nullopt;
     };
     if (auto found = find(path))

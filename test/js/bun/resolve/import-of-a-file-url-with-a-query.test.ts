@@ -375,6 +375,41 @@ describe.concurrent("import of a file URL with a query", () => {
     expect(exitCode).toBe(0);
   });
 
+  // On Windows join() writes "\\" between the names, and the resolver does too.
+  test.each([[], ["--aot"]])("mock.module() of a path answers for each spelling of it %p", async (...flags) => {
+    using dir = tempDir("file-url-with-a-query-mock-of-a-spelling", {
+      ...files,
+      "mock.test.mjs": `
+        import { expect, mock, test } from "bun:test";
+        import { join } from "path";
+        const slash = file => import.meta.dirname + "/" + file;
+        const joined = file => join(import.meta.dirname, file);
+        mock.module("./gone.svg", () => ({ default: "gone" }));
+        mock.module("./module.mjs", () => ({ default: "module" }));
+        mock.module(slash("slash.svg"), () => ({ default: "slash" }));
+        mock.module(joined("joined.svg"), () => ({ default: "joined" }));
+        test.each(["gone.svg", "module.mjs", "slash.svg", "joined.svg"])("%s", async file => {
+          const load = async specifier => (await import(specifier)).default;
+          const name = file.split(".")[0];
+          for (const path of [slash(file), joined(file)]) {
+            expect([await load(path), await load(path + "?react"), await load(path + "?a/b")]).toEqual([name, name, name]);
+            expect(require(path).default).toBe(name);
+          }
+        });
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "test", ...flags, "mock.test.mjs"],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(stderr).toContain(" 4 pass");
+    expect(exitCode).toBe(0);
+  });
+
   test("mock.module() with the same URL", async () => {
     using dir = tempDir("file-url-with-a-query-mock", {
       ...files,

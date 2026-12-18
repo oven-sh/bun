@@ -1,6 +1,16 @@
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
-import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, statSync, symlinkSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { userInfo } from "node:os";
 import { basename, join } from "node:path";
 
@@ -105,6 +115,22 @@ console.log(exitCode, stdout.toString().trim());
     expect((await run(String(dir), ["icacls", written.own, "/grant", "*S-1-1-0:(OI)(CI)F"])).exitCode).toBe(0);
     expect(await once.start()).toEqual(answer);
     expect(readdirSync(once.folder)).toHaveLength(2);
+
+    // One that belongs to all administrators, in a folder where others can make folders too, is left as it is. The files lie in the
+    // folder that Windows has for this user, also if both are there from before.
+    const shelf = temporary("shelf");
+    const ofAdministrators = temporary(join("shelf", "temp"));
+    expect(await ofAdministrators.start()).toEqual(answer);
+    const fromBefore = writtenIn(ofAdministrators.folder);
+    const icacls = async (...args: string[]) => expect((await run(String(dir), ["icacls", ...args])).exitCode).toBe(0);
+    await icacls(shelf.folder, "/grant", "*S-1-5-32-545:(AD)");
+    await icacls(ofAdministrators.folder, "/setowner", "*S-1-5-32-544");
+    for (let start = 0; start < 2; start++) {
+      writeFileSync(join(fromBefore.own, fromBefore.file), "not used");
+      expect(await ofAdministrators.start()).toEqual(answer);
+      expect(readFileSync(join(fromBefore.own, fromBefore.file), "utf8")).toBe("not used");
+      expect(readdirSync(ofAdministrators.folder)).toEqual([basename(fromBefore.own)]);
+    }
 
     // A link to a folder is left alone, and so is the folder.
     const linked = temporary("linked");

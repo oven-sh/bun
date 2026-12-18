@@ -2499,7 +2499,8 @@ impl<'a> Resolver<'a> {
     pub fn bust_dir_cache_of_new_file(&mut self, source_dir: &[u8], path: &[u8]) -> bool {
         // `./hello` can be `./hello/index.js`.
         let is_folder = bun_sys::directory_exists_at(FD::cwd(), &bun_core::ZBox::from_bytes(path));
-        let mut busted = is_folder.unwrap_or(false)
+        let mut busted = self.bust_dir_cache_of_new_main_file(path);
+        busted |= is_folder.unwrap_or(false)
             && self.note_versions_of_folder_and_config(path)
             && self.bust_dir_cache(path);
         for folder in bun_paths::ancestors(path).skip(1) {
@@ -2515,7 +2516,48 @@ impl<'a> Resolver<'a> {
         busted
     }
 
-    /// For a package that was not found from `source_dir`: whether it was installed after the folders around it were read.
+    /// The same for a file of an installed package, whose configuration files are read only once while its folder stays the same.
+    fn bust_dir_cache_of_new_file_of_package(&mut self, package: &[u8], path: &[u8]) -> bool {
+        let is_folder = bun_sys::directory_exists_at(FD::cwd(), &bun_core::ZBox::from_bytes(path));
+        let mut busted = is_folder.unwrap_or(false) && self.bust_dir_cache_if_changed(path);
+        for folder in bun_paths::ancestors(path).skip(1) {
+            if folder.len() < package.len() || !self.bust_dir_cache_if_changed(folder) {
+                break;
+            }
+            busted = true;
+        }
+        busted
+    }
+
+    /// The same for the file that "main" in the package.json of `folder` names.
+    fn bust_dir_cache_of_new_main_file(&mut self, folder: &[u8]) -> bool {
+        let Some(main) = (self.dir_cache.get(folder))
+            .and_then(|info| info.package_json)
+            .and_then(|package_json| package_json.main_fields.get(&b"main"[..]))
+        else {
+            return false;
+        };
+        let main = bun_paths::Path::resolve(&[folder, &main[..]]);
+        self.bust_dir_cache_of_new_file_of_package(folder, &main)
+    }
+
+    /// The same for the file that "exports" or "imports" led to in the last lookup.
+    pub fn bust_dir_cache_of_new_target(&mut self) -> bool {
+        let Some(failure) = self.esm_failure.take() else {
+            return false;
+        };
+        let target = bun_paths::without_leading_sep(&failure.resolution.path);
+        let Some(package) = bun_paths::dirname(failure.package_json.source.path.text) else {
+            return false;
+        };
+        if target.is_empty() {
+            return false;
+        }
+        let target = bun_paths::Path::resolve(&[package, target]);
+        self.bust_dir_cache_of_new_file_of_package(package, &target)
+    }
+
+    /// For a package that was not found from `source_dir`: whether it was installed or changed after the folders around it were read.
     /// Then their listings are thrown away, and so is each `DirInfo` from `source_dir` up to the folder with the `node_modules`: each holds its parent.
     pub fn bust_dir_cache_of_new_package(
         &mut self,
@@ -2543,11 +2585,13 @@ impl<'a> Resolver<'a> {
             return false;
         };
         let package = bun_paths::Path::resolve(&[folder, b"node_modules", name]);
+        let requested = bun_paths::Path::resolve(&[folder, b"node_modules", &path]);
         if self.finds_package_folder(source_dir, folder, package.as_bytes()) {
             // It may have been read while it was being installed.
-            return self.bust_dir_cache_if_changed(package.as_bytes());
+            return self.bust_dir_cache_of_new_main_file(&requested)
+                | self.bust_dir_cache_of_new_file_of_package(&package, &requested)
+                | self.bust_dir_cache_if_changed(&package);
         }
-        let requested = bun_paths::Path::resolve(&[folder, b"node_modules", &path]);
         let modules = bun_paths::Path::resolve(&[folder, b"node_modules"]);
         let around = || {
             let sources =

@@ -4542,6 +4542,7 @@ impl VirtualMachine {
                 ModuleSystem::CommonJs => bun_ast::ImportKind::Require,
             };
             match self.transpiler.with_mut(|t| {
+                t.resolver.esm_failure = None;
                 t.resolver.resolve_and_auto_install(
                     source_to_use,
                     normalized_specifier,
@@ -4633,8 +4634,11 @@ impl VirtualMachine {
                         bust_parent_from(folder) || busted_working_directory || has_new_package
                     };
 
+                    let busted_target =
+                        (self.transpiler).with_mut(|t| t.resolver.bust_dir_cache_of_new_target());
+
                     // Only re-query if we previously had something cached.
-                    if busted {
+                    if busted || busted_target {
                         continue;
                     }
                     return Err(crate::CrateError::ModuleNotFound);

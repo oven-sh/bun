@@ -766,6 +766,26 @@ it("a failed require() is asked again after the folder has changed", async () =>
         "a file behind a link": ["./link/b.js", { "one/a.js": "", link: "one" }, dir => fs.writeFileSync(dir + "/one/b.js", "")],
         "imports": ["#b", { "package.json": '{ "imports": { "#a": "./a.js" } }', "a.js": "" }, dir =>
           fs.writeFileSync(dir + "/package.json", '{ "imports": { "#b": "./a.js" } }')],
+        "a file that imports names": ["#b", { "package.json": '{ "imports": { "#b": "./sub/b.js" } }', "sub/a.js": "" }, dir =>
+          fs.writeFileSync(dir + "/sub/b.js", "")],
+        "a file in a folder of a package": ["pkg/sub/late", { "node_modules/pkg/sub/a.js": "" }, dir =>
+          fs.writeFileSync(dir + "/node_modules/pkg/sub/late.js", "")],
+        "a folder in a package": ["@scope/pkg/sub/late", { "node_modules/@scope/pkg/a.js": "" }, dir => {
+          fs.mkdirSync(dir + "/node_modules/@scope/pkg/sub");
+          fs.writeFileSync(dir + "/node_modules/@scope/pkg/sub/late.js", "");
+        }],
+        "a file that exports names": ["pkg/late", {
+          "node_modules/pkg/package.json": '{ "exports": { "./*": "./dist/*.js" } }',
+          "node_modules/pkg/dist/a.js": "",
+        }, dir => fs.writeFileSync(dir + "/node_modules/pkg/dist/late.js", "")],
+        "a file that main names": ["pkg", {
+          "node_modules/pkg/package.json": '{ "main": "./dist/main.js" }',
+          "node_modules/pkg/dist/a.js": "",
+        }, dir => fs.writeFileSync(dir + "/node_modules/pkg/dist/main.js", "")],
+        "a package that is built late": ["pkg", { "node_modules/pkg/package.json": '{ "main": "./dist" }' }, dir => {
+          fs.mkdirSync(dir + "/node_modules/pkg/dist");
+          fs.writeFileSync(dir + "/node_modules/pkg/dist/index.js", "");
+        }],
       };
       const root = fs.realpathSync.native(__dirname);
       const folderOf = (name, age) => path.join(root, name.replaceAll(" ", "-") + "-" + age);
@@ -828,6 +848,12 @@ it("a failed require() is asked again after the folder has changed", async () =>
     "a file behind a link": then("one/b.js"),
     // Node.js reads a package.json only once.
     "imports": then("a.js"),
+    "a file that imports names": then("sub/b.js"),
+    "a file in a folder of a package": then("node_modules/pkg/sub/late.js"),
+    "a folder in a package": then("node_modules/@scope/pkg/sub/late.js"),
+    "a file that exports names": then("node_modules/pkg/dist/late.js"),
+    "a file that main names": then("node_modules/pkg/dist/main.js"),
+    "a package that is built late": then("node_modules/pkg/dist/index.js"),
   });
   expect(exitCode).toBe(0);
 });

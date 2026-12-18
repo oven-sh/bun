@@ -666,6 +666,44 @@ test.each([true, false])(
   },
 );
 
+test.each(["utf8", "buffer"])(
+  "Utf8Stream.flushSync() leaves all that was written in the file, in order, at any moment of a write, contentMode: %p",
+  async contentMode => {
+    using dir = tempDir("utf8-stream-flush-sync-any-moment", {});
+    // The file is read right after each flushSync(), so nothing has to reach the disk.
+    const options = { sync: false, contentMode, fs: { fsyncSync() {} } };
+    const streams = Array.from({ length: 4 }, (_, i) => {
+      const dest = join(String(dir), `file-${i}`);
+      return { dest, stream: new Utf8Stream({ dest, ...options }), written: "" };
+    });
+    await Promise.all(streams.map(({ stream }) => once(stream, "ready")));
+    let random = 1;
+    const next = (limit: number) => (random = (random * 48271) % 2147483647) % limit;
+    for (let i = 0; i < 500; i++) {
+      const one = streams[next(streams.length)];
+      const text = `${i}:${Buffer.alloc(next(300), "x")}\n`;
+      one.stream.write(contentMode === "buffer" ? Buffer.from(text) : text);
+      one.written += text;
+      const moment = next(4);
+      if (moment === 1) await null;
+      else if (moment === 2) await new Promise(resolve => setImmediate(resolve));
+      else if (moment === 3) {
+        const end = performance.now() + next(50) / 1000;
+        while (performance.now() < end) {}
+      }
+      if (next(3) === 0) continue;
+      one.stream.flushSync();
+      const content = fs.readFileSync(one.dest, "utf8");
+      if (content !== one.written) expect({ call: i, content }).toEqual({ call: i, content: one.written });
+    }
+    for (const { stream, dest, written } of streams) {
+      stream.end();
+      await once(stream, "close");
+      expect(fs.readFileSync(dest, "utf8")).toBe(written);
+    }
+  },
+);
+
 test("Utf8Stream calls the callback of flush() if destroy() follows flushSync()", async () => {
   using dir = tempDir("utf8-stream-flush-sync-destroy", {});
   const dest = join(String(dir), "file");

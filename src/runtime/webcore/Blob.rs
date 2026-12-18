@@ -2527,10 +2527,22 @@ impl<'a> FormDataContext<'a> {
                         }
                         store::Data::File(file) => {
                             // TODO: make this async + lazy
-                            let (_, size) = part_of_file(blob);
-                            match read_part(file.pathlike.clone(), own_place(blob), size) {
+                            // Use a fresh stack
+                            // `NodeFS` (it is stateless aside from a path scratch
+                            // buffer; a per-VM cache would be purely a perf reuse).
+                            let mut node_fs = crate::node::fs::NodeFS::default();
+                            let (offset, size) = part_of_file(blob);
+                            let rf_args = crate::node::fs::args::ReadFile {
+                                encoding: crate::node::types::Encoding::Buffer,
+                                path: file.pathlike.clone(),
+                                offset,
+                                max_size: Some(size),
+                                ..Default::default()
+                            };
+                            let res = node_fs.read_file(&rf_args, crate::node::fs::Flavor::Sync);
+                            match res {
                                 Err(err) => self.read_error = Some(err),
-                                Ok(bytes) => joiner.push_owned(bytes.into_boxed_slice()),
+                                Ok(result) => joiner.push_cloned(result.slice()),
                             }
                         }
                         store::Data::Bytes(_) => joiner.push(blob.shared_view()),
@@ -3076,14 +3088,13 @@ pub(crate) fn write_file_with_source_destination(
     }
     // If this is file <> file, we can just copy the file
     else if destination_type == store::DataTag::File && source_type == store::DataTag::File {
-        let (_, length) = part_of_file(source_blob);
+        let (offset, length) = part_of_file(source_blob);
         // A slice of the destination limits what is written.
         let (_, limit) = part_of_file(destination_blob);
         return Ok(CopyFile::create(
             destination_store,
             source_store,
-            // A whole file goes on from the position if the destination is a pipe, also on Windows.
-            own_place(source_blob).filter(|_| source_blob.is_file_slice.get()),
+            offset,
             length.min(limit),
             cx,
             options.mkdirp_if_not_exists.unwrap_or(true),
@@ -4376,34 +4387,6 @@ pub(crate) fn part_of_pipe(blob: &Blob) -> SizeType {
     }
 }
 
-fn descriptor_of(blob: &Blob) -> Option<Fd> {
-    match &blob.store()?.data.as_file().pathlike {
-        PathOrFileDescriptor::Fd(fd) => Some(*fd),
-        PathOrFileDescriptor::Path(_) => None,
-    }
-}
-
-fn is_stdin(blob: &Blob) -> bool {
-    descriptor_of(blob).is_some_and(|fd| fd.stdio_tag() == Some(bun_core::Stdio::StdIn))
-}
-
-/// Where a read of `blob` starts, if that is a place of its own: the position of the descriptor then neither matters nor moves. `None` goes
-/// on from where the descriptor stands, and leaves it behind what was read. So does the start of stdin, which is what nobody has read yet.
-pub(crate) fn own_place(blob: &Blob) -> Option<SizeType> {
-    let (offset, _) = part_of_file(blob);
-    // Windows reads a descriptor of the program from the start of the file.
-    let has_place = blob.is_file_slice.get() || (cfg!(windows) && descriptor_of(blob).is_some());
-    (has_place && !(is_stdin(blob) && offset == 0)).then_some(offset)
-}
-
-/// `own_place` for a stream. Every stream of a whole descriptor has the whole file, so that a server can send it again. Only stdin goes on.
-pub(crate) fn start_of_stream(blob: &Blob) -> Option<SizeType> {
-    match is_stdin(blob) {
-        true => own_place(blob),
-        false => Some(part_of_file(blob).0),
-    }
-}
-
 /// Whether the size of `blob` is the answer: somebody has asked for it, and it's not a slice of a file, which may have changed.
 #[inline]
 fn knows_size(blob: &Blob) -> bool {
@@ -4491,38 +4474,37 @@ pub(crate) fn part_for_child(
     if flavor == Flavor::Async {
         return Some(Ok(PartForChild::Stream));
     }
-    if size_of_regular_file(&stat).is_some() {
-        let read = read_part(file.pathlike.clone(), own_place(blob), size);
+    if let Some(size_of_file) = size_of_regular_file(&stat) {
+        let read = match &file.pathlike {
+            // A file that reports no size, as in /proc, is read to its end.
+            PathOrFileDescriptor::Fd(fd) if size_of_file > 0 => {
+                read_at(*fd, offset, size.min(size_of_file.saturating_sub(offset)))
+            }
+            pathlike => read_part(pathlike.clone(), offset, size),
+        };
         return Some(read.map(PartForChild::Bytes));
     }
     // A pipe cannot seek.
     Some(if is_open_ended(blob) {
         pipe_behind(file, offset).map(PartForChild::Pipe)
     } else {
-        read_part(file.pathlike.clone(), None, offset + size).map(|mut bytes| {
+        read_part(file.pathlike.clone(), 0, offset + size).map(|mut bytes| {
             bytes.drain(..bytes.len().min(offset as usize));
             PartForChild::Bytes(bytes)
         })
     })
 }
 
-/// `start` is what `own_place` says.
-pub(crate) fn read_part(
+fn read_part(
     path: PathOrFileDescriptor<'static>,
-    start: Option<SizeType>,
+    offset: SizeType,
     size: SizeType,
 ) -> bun_sys::Result<Vec<u8>> {
     use crate::node::fs;
-    if let (PathOrFileDescriptor::Fd(fd), Some(offset)) = (&path, start)
-        // A file that reports no size, as in /proc, is read to its end.
-        && let Some(size_of_file @ 1..) = size_of_regular_file(&bun_sys::fstat(*fd)?)
-    {
-        return read_at(*fd, offset, size.min(size_of_file.saturating_sub(offset)));
-    }
     let args = fs::args::ReadFile {
         encoding: crate::node::types::Encoding::Buffer,
         path,
-        offset: start.unwrap_or(0),
+        offset,
         max_size: Some(size),
         ..Default::default()
     };
@@ -4561,7 +4543,7 @@ fn pipe_behind(file: &store::File, count: SizeType) -> bun_sys::Result<bun_sys::
         }
     };
     if count > 0 {
-        read_part(PathOrFileDescriptor::Fd(pipe.fd()), None, count)?;
+        read_part(PathOrFileDescriptor::Fd(pipe.fd()), 0, count)?;
     }
     Ok(pipe)
 }

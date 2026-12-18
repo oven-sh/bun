@@ -34,9 +34,9 @@ pub struct FileReader {
     pub(crate) done: Cell<bool>,
     pub(crate) pending: streams::Pending,
     pub(crate) pending_value: Strong,
-    /// `blob::start_of_stream` of the blob that this reads. Read-only after construction.
+    /// Read-only after construction (set via struct literal in `from_blob_*`).
     pub(crate) start_offset: Option<usize>,
-    /// Length of the slice window; the reader is limited to it when it is started and ends the stream there. Read-only after init.
+    /// Length of the slice window at `start_offset`; the reader is limited to it when it is started and ends the stream there. Read-only after init.
     pub(crate) max_size: Option<usize>,
     /// `blob::part_of_pipe`: takes the place of `max_size` when the file is found to be a pipe. Read-only after init.
     pub(crate) max_size_of_pipe: Option<usize>,
@@ -237,6 +237,15 @@ impl Lazy {
     }
 }
 
+/// Where the program that had this stdin before has stopped. `None` if it's no file on disk.
+fn position_on_disk(stdin: Fd) -> Option<usize> {
+    let stat = sys::fstat(stdin).ok()?;
+    if !sys::S::ISREG(stat.st_mode as _) {
+        return None;
+    }
+    usize::try_from(sys::lseek(stdin, 0, libc::SEEK_CUR).ok()?).ok()
+}
+
 impl FileReader {
     pub(crate) fn ref_guard(self: &Source) -> NativeRef<Self> {
         // SAFETY: `NewSource::new` is the only constructor, and returns a `RefPtr`.
@@ -290,6 +299,7 @@ impl FileReader {
         #[cfg(unix)]
         let was_lazy = !matches!(self.lazy.get(), Lazy::None);
         let mut lazy_file = None;
+        let mut start_offset = self.start_offset;
         let mut pollable = false;
         #[cfg(unix)]
         let mut file_type = FileType::File;
@@ -303,11 +313,16 @@ impl FileReader {
                 }
                 blob::store::Data::File(file) => {
                     let open_result = Lazy::open_file_blob(file);
+                    let is_stdin = matches!(&file.pathlike, PathOrFileDescriptor::Fd(fd)
+                        if fd.stdio_tag() == Some(bun_core::Stdio::StdIn));
                     // drop the RefPtr<Store>; `lazy` was already cleared above
                     drop(store);
                     match open_result {
                         Err(err) => return streams::Start::Err(err),
                         Ok(opened) => {
+                            if is_stdin && !self.is_file_slice {
+                                start_offset = position_on_disk(opened.file.fd()).or(start_offset);
+                            }
                             lazy_file = Some(opened.file);
                             pollable = opened.pollable;
                             #[cfg(unix)]
@@ -359,7 +374,7 @@ impl FileReader {
             self.reader
                 .set_limit(limit.map(|limit| limit.saturating_add(self.bytes_to_skip.get())));
             let (event_loop, fd) = (self.event_loop_ctx(), file.into());
-            let start_result = if let Some(offset) = self.start_offset {
+            let start_result = if let Some(offset) = start_offset {
                 self.reader
                     .start_file_offset(event_loop, fd, pollable, offset)
             } else {

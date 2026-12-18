@@ -8,7 +8,7 @@ use scopeguard::ScopeGuard;
 use crate::webcore::blob::fd_job::{self, FdJob, FdOp, Step};
 use crate::webcore::blob::{Blob, SizeType, Store};
 #[cfg(not(windows))]
-use crate::webcore::blob::{MAX_SIZE, own_place, part_of_file, part_of_pipe};
+use crate::webcore::blob::{MAX_SIZE, part_of_file, part_of_pipe};
 use crate::webcore::node_types::PathOrFileDescriptor;
 use bun_core::String as BunString;
 #[cfg(not(windows))]
@@ -124,8 +124,7 @@ pub(crate) struct ReadFile {
     store: RefPtr<Store>,
     /// What the store knew when the read was asked for.
     cached_mode: bun_sys::Mode,
-    /// `own_place`. The position of the descriptor is used instead once it is found that this cannot be.
-    start: Option<SizeType>,
+    offset: SizeType,
     max_length: SizeType,
     /// `part_of_pipe`
     max_length_of_pipe: SizeType,
@@ -141,11 +140,11 @@ impl ReadFile {
         cx: &bun_jsc::JsThread<'_>,
     ) {
         let store = blob.store().expect("infallible: store present").clone();
-        let (_, max_length) = part_of_file(blob);
+        let (offset, max_length) = part_of_file(blob);
         let read = ReadFile {
             cached_mode: store.data.as_file().mode(),
             store,
-            start: own_place(blob),
+            offset,
             max_length,
             max_length_of_pipe: part_of_pipe(blob),
             buffer: Vec::new(),
@@ -167,11 +166,12 @@ impl ReadFile {
         stack_buffer: &mut [MaybeUninit<u8>],
     ) -> bun_sys::Result<usize> {
         let is_socket = bun_sys::S::ISSOCK(self.cached_mode);
-        let position = (self.start).map(|start| start as i64 + self.buffer.len() as i64);
-        let read = |buf: BorrowedCursor<'_, u8>| match position {
-            Some(position) => bun_sys::pread_buf(fd, buf, position),
-            None if is_socket => bun_sys::recv_non_block_buf(fd, buf),
-            None => crate::node::fs::read_descriptor(fd, buf),
+        let read = |buf: BorrowedCursor<'_, u8>| {
+            if is_socket {
+                bun_sys::recv_non_block_buf(fd, buf)
+            } else {
+                crate::node::fs::read_descriptor(fd, buf)
+            }
         };
 
         let buffer = &mut self.buffer;
@@ -217,11 +217,9 @@ impl FdOp for ReadFile {
             _ => 0,
         };
 
-        if self.could_block
-            && let Some(start @ 1..) = self.start.take()
-        {
+        if self.offset > 0 {
             // A pipe cannot seek, and is read anyway.
-            let _ = bun_sys::set_file_offset(fd.get(), start);
+            let _ = bun_sys::set_file_offset(fd.get(), self.offset);
         }
 
         // procfs reports 0 for files that have content, so fstat() alone does not make it empty.

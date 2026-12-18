@@ -17,8 +17,8 @@ use crate::webcore::blob::{MAX_SIZE, SizeType, Store};
 pub(crate) struct CopyFile {
     source: Target,
     destination: Target,
-    /// `own_place` of the source.
-    start: Option<SizeType>,
+    /// In the source.
+    offset: SizeType,
     max_length: SizeType,
     mkdirp_if_not_exists: bool,
     destination_mode: Option<Mode>,
@@ -74,7 +74,7 @@ impl CopyFile {
     pub(crate) fn create(
         destination_store: RefPtr<Store>,
         source_store: RefPtr<Store>,
-        start: Option<SizeType>,
+        offset: SizeType,
         max_length: SizeType,
         cx: &JsThread<'_>,
         mkdirp_if_not_exists: bool,
@@ -87,7 +87,7 @@ impl CopyFile {
         let copy = CopyFile {
             source,
             destination,
-            start,
+            offset,
             max_length,
             mkdirp_if_not_exists,
             destination_mode,
@@ -101,7 +101,7 @@ impl CopyFile {
 
     /// `None` if the copy needs the read/write loop.
     fn try_copy_file(&self) -> Option<sys::Result<SizeType>> {
-        if let Some(1..) = self.start {
+        if self.offset > 0 {
             return None;
         }
         let [from, to] = [&self.source, &self.destination].map(|target| match target {
@@ -249,9 +249,9 @@ impl CopyFile {
         };
 
         Ok(Transfer {
-            offset: self.start.unwrap_or(0),
+            offset: self.offset,
             should_read_at_offset: source_stat.is_some()
-                && (self.start.is_some()
+                && (self.offset > 0
                     || source.is_borrowed()
                         && !(destination.is_borrowed() && destination_can_block)),
             is_same_file: source_stat

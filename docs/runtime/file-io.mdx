@@ -42,13 +42,6 @@ Bun.file(1234);
 Bun.file(new URL(import.meta.url)); // reference to the current file
 ```
 
-Where a read of `Bun.file(fd)` starts depends on what you read:
-
-- **Stdin** goes on from its current position, and the next reader gets what follows. `Bun.stdin.slice(0, n)` is the next `n` bytes.
-- **A slice** has a place of its own. `Bun.file(fd).slice(0, n)` is always the first `n` bytes of the file, and reading it doesn't move the descriptor.
-- **`stream()` and `new Response(Bun.file(fd))`** have the whole file each time, and don't move the descriptor.
-- **`text()`, `json()`, `bytes()`, `arrayBuffer()` and `Bun.write()`** read from the current position to the end, and leave the descriptor there. On Windows, they read the whole file and don't move the descriptor.
-
 A `BunFile` can point to a location on disk where a file does not exist.
 
 ```ts

@@ -62,8 +62,9 @@ use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::{HTTPHeaderName, StringJsc as _, URLJsc as _};
 // `FromJsEnum for FetchRedirect` lives in bun_http_jsc; importing the impl crate
 // brings the trait impl into scope for `JSValue::get_optional_enum::<FetchRedirect>`.
+use crate::node;
 use crate::node::types::PathLikeExt as _;
-use crate::node::types::PathOrFileDescriptor;
+use crate::node::types::{Encoding, PathOrFileDescriptor};
 use crate::webcore::blob::{BlobContentType, BlobExt as _};
 use crate::webcore::body::{BodyMixin, InternalBlob, Value as BodyValue};
 use crate::webcore::headers_ref::any_blob_content_type_opt;
@@ -1209,9 +1210,16 @@ fn fetch_impl(
             }
 
             // TODO: make this async + lazy
-            let (_, blob_size) = blob::part_of_file(body.blob());
-            let path = PathOrFileDescriptor::Fd(opened_file.fd());
-            let res = blob::read_part(path, blob::own_place(body.blob()), blob_size);
+            let (blob_offset, blob_size) = blob::part_of_file(body.blob());
+            let mut node_fs = node::fs::NodeFS::default();
+            let rf_args = node::fs::args::ReadFile {
+                encoding: Encoding::Buffer,
+                path: PathOrFileDescriptor::Fd(opened_file.fd()),
+                offset: blob_offset,
+                max_size: Some(blob_size),
+                ..Default::default()
+            };
+            let res = node_fs.read_file(&rf_args, node::fs::Flavor::Sync);
 
             // Eagerly close before constructing the (potentially large) JS result.
             drop(opened_file);
@@ -1222,8 +1230,10 @@ fn fetch_impl(
                     let rejected_value = JSPromise::rejected_promise(global_this, err_js).to_js();
                     return Ok(rejected_value);
                 }
-                Ok(bytes) => {
-                    body = HTTPRequestBody::AnyBlob(blob::Any::from_owned_slice(bytes));
+                Ok(result) => {
+                    body = HTTPRequestBody::AnyBlob(blob::Any::from_owned_slice(
+                        result.slice().to_vec(),
+                    ));
                 }
             }
         }

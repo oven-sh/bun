@@ -13,7 +13,7 @@ use crate::node::fs::error_for_caller;
 use crate::webcore::blob::read_file::{
     PendingReadFileCompletion, ReadFileCompletion, directory_error,
 };
-use crate::webcore::blob::{Blob, SizeType, Store, own_place, part_of_file, stat_to_js_mtime};
+use crate::webcore::blob::{Blob, SizeType, Store, part_of_file, stat_to_js_mtime};
 use crate::webcore::node_types::PathOrFileDescriptor;
 
 const MAX_BUFFER_LEN: usize = bun_jsc::ArrayBuffer::MAX_SIZE as usize;
@@ -21,8 +21,7 @@ const MAX_BUFFER_LEN: usize = bun_jsc::ArrayBuffer::MAX_SIZE as usize;
 pub(crate) struct ReadFile {
     store: RefPtr<Store>,
     target: Target,
-    /// `own_place`.
-    start: Option<SizeType>,
+    offset: SizeType,
     max_length: SizeType,
     result: Result<Vec<u8>, Failure>,
     /// Copied to the store in `then`.
@@ -47,7 +46,7 @@ impl OwnedJob for ReadFile {
         run_and_finish(job, can_block, move |this, io| {
             this.result = opened.and_then(|(file, stat)| {
                 let result = if can_block {
-                    read_stream(&file, this.start.unwrap_or(0), this.max_length as usize, io)
+                    read_stream(&file, this.offset, this.max_length as usize, io)
                 } else {
                     this.read_regular_file(&file, stat.st_size)
                 };
@@ -84,11 +83,11 @@ fn pathlike(store: &Store) -> &PathOrFileDescriptor<'static> {
 impl ReadFile {
     pub(crate) fn start(blob: &Blob, completion: Box<dyn ReadFileCompletion>, cx: &JsThread<'_>) {
         let store = blob.store().expect("infallible: store present").clone();
-        let (_, max_length) = part_of_file(blob);
+        let (offset, max_length) = part_of_file(blob);
         let read = ReadFile {
             target: Target::new(pathlike(&store)),
             store,
-            start: own_place(blob),
+            offset,
             max_length,
             result: Ok(Vec::new()),
             last_modified: None,
@@ -108,12 +107,11 @@ impl ReadFile {
     }
 
     fn read_regular_file(&self, file: &JobFile, size: u64) -> sys::Result<Vec<u8>> {
-        let position = match self.start {
-            Some(start) => start,
-            None if file.is_borrowed() => sys::lseek(file.fd(), 0, libc::SEEK_CUR)? as u64,
-            None => 0,
-        };
-        let len = size.saturating_sub(position).min(self.max_length) as usize;
+        let len = size.saturating_sub(self.offset).min(self.max_length) as usize;
+        if file.is_borrowed() && self.offset > 0 {
+            // Leaves the caller's file position at the start of the slice.
+            let _ = file.seek_to(self.offset);
+        }
         let mut bytes = Vec::new();
         if len == 0 {
             return Ok(bytes);
@@ -121,9 +119,14 @@ impl ReadFile {
         if len > MAX_BUFFER_LEN || bytes.try_reserve_exact(len).is_err() {
             return Err(sys::Error::oom());
         }
-        append_with(&mut bytes, len, |spare| match self.start {
-            Some(start) => file.pread_all_buf(spare, start),
-            None => file.read_all_buf(spare),
+        append_with(&mut bytes, len, |spare| {
+            if file.is_borrowed() {
+                return file.pread_all_buf(spare, self.offset);
+            }
+            if self.offset > 0 {
+                file.seek_to(self.offset)?;
+            }
+            file.read_all_buf(spare)
         })?;
         Ok(bytes)
     }

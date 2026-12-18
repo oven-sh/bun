@@ -541,6 +541,7 @@ impl ReadableStream {
                 NewSource::into_readable_stream(reader, cx)
             }
             webcore::blob::store::Data::File(_) => {
+                let (offset, size) = webcore::blob::part_of_file(blob);
                 let limit = |size: webcore::blob::SizeType| {
                     (size != webcore::blob::MAX_SIZE).then_some(size as usize)
                 };
@@ -550,9 +551,8 @@ impl ReadableStream {
                         event_loop: core::cell::Cell::new(jsc::EventLoopHandle::init(
                             cx.vm().event_loop_ptr(),
                         )),
-                        start_offset: webcore::blob::start_of_stream(blob)
-                            .map(|offset| offset as usize),
-                        max_size: limit(webcore::blob::part_of_file(blob).1),
+                        start_offset: Some(offset as usize),
+                        max_size: limit(size),
                         max_size_of_pipe: limit(webcore::blob::part_of_pipe(blob)),
                         is_file_slice: blob.is_file_slice.get(),
                         lazy: bun_jsc::JsCell::new(webcore::file_reader::Lazy::Blob(store.clone())),

@@ -25,8 +25,8 @@ pub(crate) struct CopyFile {
     destination_cached_mode: Mode,
     #[cfg(any(target_os = "linux", target_os = "android"))]
     destination_is_atty: bool,
-    /// `own_place` of the source.
-    start: Option<SizeType>,
+    /// In the source.
+    offset: SizeType,
     /// `MAX_SIZE` for a whole file.
     max_length: SizeType,
     mkdirp: bool,
@@ -68,7 +68,7 @@ impl CopyFile {
     pub(crate) fn create(
         destination: RefPtr<Store>,
         source: RefPtr<Store>,
-        start: Option<SizeType>,
+        offset: SizeType,
         max_length: SizeType,
         cx: &bun_jsc::JsThread<'_>,
         mkdirp: bool,
@@ -81,7 +81,7 @@ impl CopyFile {
             destination_is_atty: destination.data.as_file().is_atty(),
             destination,
             source,
-            start,
+            offset,
             max_length,
             mkdirp,
             new_mode,
@@ -107,7 +107,7 @@ impl CopyFile {
         #[cfg(target_os = "macos")]
         let known_stat = match (source_file, destination_file) {
             (PathOrFileDescriptor::Path(from), PathOrFileDescriptor::Path(to))
-                if self.start.unwrap_or(0) == 0 =>
+                if self.offset == 0 =>
             {
                 let from = &Path::from(from.slice());
                 let stat = bun_sys::stat(from)?;
@@ -189,11 +189,11 @@ impl CopyFile {
     fn copy_onto_itself(&self, src: Fd, dest: Fd, stat: &Stat) -> bun_sys::Result<SizeType> {
         const CHUNK_SIZE: SizeType = 256 * 1024;
         let size = size_of_file(stat);
-        let start = match self.start {
-            None if self.source.data.as_file().pathlike.is_fd() => {
+        let start = match self.offset {
+            0 if self.source.data.as_file().pathlike.is_fd() => {
                 bun_sys::lseek(src, 0, libc::SEEK_CUR)? as SizeType
             }
-            start => start.unwrap_or(0),
+            offset => offset,
         };
         let length = self.max_length.min(size.saturating_sub(start));
         let target = match bun_sys::get_fcntl_flags(dest)? as i32 & bun_sys::O::APPEND {
@@ -260,11 +260,6 @@ impl CopyFile {
 
     fn copy_opened(&self, src: Fd, dest: Fd, stat: &Stat) -> Result<SizeType, Box<SystemError>> {
         let mode = stat.st_mode as Mode;
-        let offset = self.start.unwrap_or(0);
-        // The position of a file that this has opened is nobody else's.
-        let reads_at_offset =
-            bun_sys::S::ISREG(mode) && self.source.data.as_file().pathlike.is_fd();
-        let start = self.start.filter(|_| reads_at_offset);
         let mut max_length = self.max_length;
         if max_length == 0 {
             return Ok(0);
@@ -272,7 +267,7 @@ impl CopyFile {
         // BSD fstat on a pipe reports bytes currently buffered in st_size;
         // only a regular-file st_size is a length.
         if stat.st_size > 0 && bun_sys::S::ISREG(mode) {
-            max_length = max_length.min(size_of_file(stat).saturating_sub(offset));
+            max_length = max_length.min(size_of_file(stat).saturating_sub(self.offset));
             if max_length == 0 {
                 return Ok(0);
             }
@@ -287,9 +282,7 @@ impl CopyFile {
         {
             use bun_sys::S::{ISCHR, ISFIFO, ISREG, ISSOCK};
             let dest_mode = self.destination_cached_mode;
-            let syscall = if start.is_some() {
-                TryWith::Sendfile
-            } else if ISREG(mode) && (ISREG(dest_mode) || dest_mode == 0) {
+            let syscall = if ISREG(mode) && (ISREG(dest_mode) || dest_mode == 0) {
                 // Bun.write(Bun.file("a"), Bun.file("b"))
                 TryWith::CopyFileRange
             } else if ISFIFO(mode) && ISFIFO(dest_mode) {
@@ -300,27 +293,23 @@ impl CopyFile {
             } else {
                 return Err(unsupported_non_regular_file_error());
             };
-            if start.is_none() {
-                seek_or_skip(src, offset)?;
-            }
-            Ok(self.copy_in_kernel(syscall, src, start, dest, max_length)?)
+            seek_or_skip(src, self.offset)?;
+            Ok(self.copy_in_kernel(syscall, src, dest, max_length)?)
         }
 
         #[cfg(any(target_os = "macos", target_os = "freebsd"))]
         {
-            if start.is_none() {
-                seek_or_skip(src, offset)?;
-            }
+            seek_or_skip(src, self.offset)?;
             let mut copied = 0;
             // The other ways read the source from its start to its end, and fcopyfile() cuts the destination to the size of the
             // source. /dev/stdout keeps what it holds when it is opened.
             let is_empty = || bun_sys::fstat(dest).is_ok_and(|stat| stat.st_size == 0);
             if !self.opens_destination()
-                || self.start.is_some()
+                || self.offset > 0
                 || self.max_length != MAX_SIZE
                 || !is_empty()
             {
-                read_write_loop_capped(src, start, dest, max_length, &mut copied)?;
+                read_write_loop_capped(src, dest, max_length, &mut copied)?;
                 return Ok(copied);
             }
 
@@ -352,8 +341,6 @@ impl CopyFile {
         &self,
         syscall: TryWith,
         src: Fd,
-        // For `Sendfile`, in place of the position of `src`.
-        start: Option<SizeType>,
         dest: Fd,
         max_length: SizeType,
     ) -> bun_sys::Result<SizeType> {
@@ -367,7 +354,6 @@ impl CopyFile {
             max_length as usize
         };
         let mut copied: SizeType = 0;
-        let mut offset = start.map(|start| start as i64);
         let mut may_clear_append = self.destination_is_atty;
 
         // Without copy_file_range(), sendfile() and splice() are probably missing too.
@@ -376,7 +362,7 @@ impl CopyFile {
             let (from, to) = (src.native(), dest.native());
             let written: isize = match syscall {
                 TryWith::CopyFileRange => linux::copy_file_range(from, to, None, remain, 0),
-                TryWith::Sendfile => linux::sendfile(to, from, offset.as_mut(), remain),
+                TryWith::Sendfile => linux::sendfile(to, from, None, remain),
                 TryWith::Splice => linux::splice(from, to, remain),
             };
 
@@ -399,7 +385,7 @@ impl CopyFile {
             }
         }
 
-        if self.opens_destination() && self.max_length == MAX_SIZE && start.is_none() {
+        if self.opens_destination() && self.max_length == MAX_SIZE {
             let size = if unknown_size { 0 } else { remain };
             read_write_loop(src, dest, size, &mut copied)?;
         } else {
@@ -408,8 +394,7 @@ impl CopyFile {
             } else {
                 remain as SizeType
             };
-            let rest = start.map(|start| start + copied);
-            read_write_loop_capped(src, rest, dest, cap, &mut copied)?;
+            read_write_loop_capped(src, dest, cap, &mut copied)?;
         }
         if self.opens_destination() {
             let _ = bun_sys::ftruncate(dest, copied as i64);
@@ -465,8 +450,6 @@ fn skip_bytes(src: Fd, count: SizeType) -> bun_sys::Result<()> {
 #[inline(never)] // 64 KB stack buffer
 fn read_write_loop_capped(
     src_fd: Fd,
-    // In place of the position of `src_fd`.
-    start: Option<SizeType>,
     dest_fd: Fd,
     cap: SizeType,
     total: &mut u64,
@@ -476,12 +459,7 @@ fn read_write_loop_capped(
     while remaining > 0 {
         let want = (stack_buf.len() as SizeType).min(remaining) as usize;
         let mut buf = bun_core::vec::BorrowedBuf::from(&mut stack_buf[..want]);
-        let amt = match start {
-            Some(start) => {
-                bun_sys::pread_buf(src_fd, buf.unfilled(), (start + cap - remaining) as i64)?
-            }
-            None => bun_sys::read_buf(src_fd, buf.unfilled())?,
-        };
+        let amt = bun_sys::read_buf(src_fd, buf.unfilled())?;
         if amt == 0 {
             break;
         }

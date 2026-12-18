@@ -17,6 +17,7 @@ use bun_threading::thread_pool::Batch;
 use bun_threading::wait_group::{Pending, WaitGroup};
 use bun_threading::work_pool::{OwnedTask, Task as WorkPoolTask};
 
+use crate::lockfile::FolderSource;
 use crate::package_installer::NodeModulesFolder;
 use crate::package_manager::package_manager_lifecycle::PreinstallStates;
 use crate::package_manager::{INBOX, THREAD_POOL};
@@ -1035,6 +1036,7 @@ impl<'a> PackageInstall<'a> {
         integrity: &Integrity,
         skips_verify: bool,
         root_node_modules_dir: &Dir,
+        folder_source: Option<FolderSource>,
     ) -> bool {
         let verified = match resolution.kind() {
             resolution::Kind::Git(repo) | resolution::Kind::Github(repo) => {
@@ -1054,17 +1056,11 @@ impl<'a> PackageInstall<'a> {
             resolution::Kind::Symlink(_) | resolution::Kind::Workspace(_) => {
                 self.verify_link(root_node_modules_dir)
             }
-            resolution::Kind::Folder(_) => {
-                let tree_id = self.node_modules.tree_id;
-                if self.lockfile.is_workspace_tree_id(tree_id)
-                    || self.lockfile.is_folder_tree_id(tree_id)
-                {
-                    self.verify_folder()
-                } else {
-                    // Inside an installed package, and replaced together with it.
-                    self.verify_directory_exists(root_node_modules_dir)
-                }
-            }
+            resolution::Kind::Folder(_) => match folder_source {
+                Some(FolderSource::Project(_)) => self.verify_folder(),
+                // Inside an installed package, and replaced together with it.
+                _ => self.verify_directory_exists(root_node_modules_dir),
+            },
             _ => self.verify_package_json_name_and_version(root_node_modules_dir),
         };
 

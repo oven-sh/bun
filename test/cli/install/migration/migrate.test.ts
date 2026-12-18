@@ -2849,6 +2849,53 @@ describe("package-lock.json migration fixes", () => {
       },
     );
 
+    // npm writes such an entry for an optional dependency that it did not install. The migrated row is a folder that
+    // no package.json and no rule names, so nothing is linked for it.
+    test.concurrent.each(linkers)(
+      "an entry that only says optional is not read as a folder of the project (%s)",
+      async linker => {
+        using registry = localRegistry();
+        const dependencies = { "optional-lifecycle-fail": "1.1.1" };
+        using dir = synthetic(
+          `npm-migrate-optional-placeholder-${linker}`,
+          {
+            "package.json": JSON.stringify({ name: "placeholder", dependencies }),
+            "package-lock.json": npmLock("placeholder", {
+              "": { name: "placeholder", dependencies },
+              "node_modules/optional-lifecycle-fail": {
+                version: "1.1.1",
+                resolved: registry.tarball("optional-lifecycle-fail", "1.1.1"),
+                integrity: registry.integrity("optional-lifecycle-fail", "1.1.1"),
+                optionalDependencies: { "lifecycle-fail": "1.1.1" },
+              },
+              "node_modules/optional-lifecycle-fail/node_modules/lifecycle-fail": { optional: true },
+            }),
+          },
+          registry.url,
+        );
+
+        // The migrating install, a second one, and one from bun.lock alone.
+        const outputs: string[] = [];
+        for (const args of [[], [], ["--frozen-lockfile"]]) {
+          const install = await run(dir, "install", "--linker", linker, ...args);
+          expect(install.stderr).not.toContain("error");
+          expect(install.exitCode).toBe(0);
+          outputs.push(install.stdout);
+        }
+        expect(outputs[1]).toContain("(no changes)");
+        expect(outputs[2]).toContain("(no changes)");
+        const { lock } = await readLock(dir);
+        expect(lock.packages["optional-lifecycle-fail/lifecycle-fail"][0]).toBe(
+          "lifecycle-fail@file:node_modules/optional-lifecycle-fail/node_modules/lifecycle-fail",
+        );
+        // The hoisted linker puts a dependency into the package's own node_modules. The isolated linker puts it
+        // next to the package.
+        const dependent = fs.realpathSync(join(String(dir), "node_modules", "optional-lifecycle-fail"));
+        const places = [join(dependent, "node_modules", "lifecycle-fail"), join(dependent, "..", "lifecycle-fail")];
+        expect(places.map(place => fs.lstatSync(place, { throwIfNoEntry: false }))).toEqual([undefined, undefined]);
+      },
+    );
+
     // The target's key starts with the package's key and then climbs out of the package and of the project, so it
     // is not inside the package. It is skipped like every other transitive folder outside the project. The
     // directory is planted where the path leads from the package and where it leads from the project.

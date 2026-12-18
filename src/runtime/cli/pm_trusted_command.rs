@@ -163,6 +163,7 @@ impl Blocked {
 
         let mut blocked: Vec<Blocked> = Vec::new();
         let mut top_level_dir = Path::from_top_level_dir();
+        let mut folders = None;
 
         let mut tree_iterator =
             tree::Iterator::<{ tree::IteratorPathStyle::NodeModules }>::init(lockfile);
@@ -177,7 +178,12 @@ impl Blocked {
                 else {
                     continue;
                 };
-                if lockfile.is_folder_inside_declarer(dep_id) {
+                // As in the hoisted linker, the scripts of such a `file:` folder don't run.
+                if lockfile.packages.items_resolution()[package_id].tag == ResolutionTag::Folder
+                    && !lockfile
+                        .folder_source(&mut folders, node_modules.tree_id, dep_id, package_id)
+                        .is_named()
+                {
                     continue;
                 }
                 let alias = &lockfile.buffers.dependencies.as_slice()[dep_id].name;

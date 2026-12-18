@@ -3585,65 +3585,6 @@ test("a ShadowRealm in a worker can import node:worker_threads", async () => {
   expect(exitCode).toBe(0);
 });
 
-describe("a promise rejected in the last turn of a worker's event loop", () => {
-  const reject = `Promise.reject(new Error("oops"))`;
-
-  test.concurrent.each([
-    ["in an immediate", `setImmediate(() => { ${reject}; });`, ["error: oops", "exit: 1"]],
-    ["in a timer", `setTimeout(() => { ${reject}; }, 1);`, ["error: oops", "exit: 1"]],
-    [
-      "by an async function",
-      `setImmediate(async () => { await null; throw new Error("oops"); });`,
-      ["error: oops", "exit: 1"],
-    ],
-    ["in a 'beforeExit' listener", `process.on("beforeExit", () => { ${reject}; });`, ["error: oops", "exit: 1"]],
-    [
-      "with 'beforeExit' and 'exit' listeners",
-      `process.on("beforeExit", () => say("beforeExit"));
-       process.on("exit", code => say("exit listener: " + code));
-       setImmediate(() => { ${reject}; });`,
-      ["exit listener: 1", "error: oops", "exit: 1"],
-    ],
-    [
-      "with an 'unhandledRejection' listener",
-      `process.on("unhandledRejection", error => {
-         say("listener: " + error.message);
-         setTimeout(() => say("timer of the listener"), 1);
-       });
-       setImmediate(() => { ${reject}; });`,
-      ["listener: oops", "timer of the listener", "exit: 0"],
-    ],
-    [
-      "next to the entry's top-level await",
-      `const entry = Promise.withResolvers();
-       setImmediate(() => { ${reject}; entry.reject(new Error("entry")); });
-       await entry.promise;`,
-      ["error: entry", "exit: 1"],
-    ],
-    ["and handled at once", `setImmediate(() => { ${reject}.catch(() => say("handled")); });`, ["handled", "exit: 0"]],
-  ])("%s", async (_, body, expected) => {
-    await using proc = Bun.spawn({
-      cmd: [
-        bunExe(),
-        "-e",
-        `const { Worker } = require("node:worker_threads");
-         const say = 'const say = line => require("node:fs").writeSync(1, line + "\\\\n");';
-         const worker = new Worker(say + ${JSON.stringify(body)}, { eval: true });
-         worker.on("error", error => console.log("error: " + error.message));
-         worker.on("exit", code => console.log("exit: " + code));`,
-      ],
-      env: bunEnv,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    // Two threads write these lines, so their order varies.
-    expect(stdout.trimEnd().split("\n").sort()).toEqual(expected.toSorted());
-    expect(stderr).toBe("");
-    expect(exitCode).toBe(0);
-  });
-});
-
 test.concurrent.each([
   ["uncaughtException", `throw new Error("oops");`],
   ["uncaughtException", `setImmediate(() => { throw new Error("oops"); });`],

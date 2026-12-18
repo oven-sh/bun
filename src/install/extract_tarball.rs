@@ -171,6 +171,31 @@ pub(crate) fn uses_streaming_extraction() -> bool {
         .unwrap_or(false)
 }
 
+/// Writes `tag` to the `.bun-tag` at `path`, in the place of what the archive has there. A write that fails
+/// leaves no file, because `PackageInstall::verify` accepts an empty tag.
+fn write_bun_tag(dir: sys::Fd, path: &ZStr, tag: &[u8]) {
+    let write = || {
+        sys::File::openat(
+            dir,
+            path,
+            sys::O::WRONLY
+                | sys::O::CREAT
+                | sys::O::TRUNC
+                | if cfg!(windows) { 0 } else { sys::O::NOFOLLOW },
+            0o664,
+        )
+        .and_then(|f| f.write_all(tag))
+    };
+    if write().is_ok() {
+        return;
+    }
+    // A directory does not open for writing.
+    let _ = sys::Dir::borrow(&dir).delete_tree(path);
+    if write().is_err() {
+        let _ = sys::unlinkat(dir, path);
+    }
+}
+
 impl ExtractTarball {
     /// Derive the display name and a filesystem-safe basename for this
     /// package. Shared by the buffered `extract()` path below and the
@@ -348,30 +373,6 @@ impl ExtractTarball {
                     if !self.github_resolved.is_empty() {
                         resolved = self.github_resolved;
                     }
-
-                    // This tag is used to know which version of the package was
-                    // installed from GitHub. package.json version becomes sort of
-                    // meaningless in cases like this.
-                    if !resolved.is_empty() {
-                        // Create/truncate `.bun-tag`, then write the resolved tag.
-                        if sys::File::openat(
-                            extract_destination.fd(),
-                            bun_core::zstr!(".bun-tag"),
-                            sys::O::WRONLY
-                                | sys::O::CREAT
-                                | sys::O::TRUNC
-                                | if cfg!(windows) { 0 } else { sys::O::NOFOLLOW },
-                            0o664,
-                        )
-                        .and_then(|f| f.write_all(resolved))
-                        .is_err()
-                        {
-                            let _ = sys::unlinkat(
-                                extract_destination.fd(),
-                                bun_core::zstr!(".bun-tag"),
-                            );
-                        }
-                    }
                 }
                 _ => {
                     struct SkippedHeader(bool);
@@ -477,6 +478,14 @@ impl ExtractTarball {
                         );
                         return Err(crate::Error::InstallFailed);
                     }
+                    // This tag is used to know which version of the package was
+                    // installed from GitHub. package.json version becomes sort of
+                    // meaningless in cases like this.
+                    write_bun_tag(
+                        tmpdir,
+                        &Path::from_parts(&[tmpname, b".bun-tag"]),
+                        resolved,
+                    );
                     directories::cached_github_folder_name_print(
                         &mut bufs.folder_name_buf,
                         resolved,
@@ -494,21 +503,11 @@ impl ExtractTarball {
                     };
                     // Records which bytes a copy in node_modules came from. See
                     // `PackageInstall::verify`.
-                    let tag_path = &Path::from_parts(&[tmpname, b".bun-tag"]);
-                    if sys::File::openat(
+                    write_bun_tag(
                         tmpdir,
-                        tag_path,
-                        sys::O::WRONLY
-                            | sys::O::CREAT
-                            | sys::O::TRUNC
-                            | if cfg!(windows) { 0 } else { sys::O::NOFOLLOW },
-                        0o664,
-                    )
-                    .and_then(|f| f.write_all(tag.sri(&mut [0; Integrity::MAX_SRI_LEN])))
-                    .is_err()
-                    {
-                        let _ = sys::unlinkat(tmpdir, tag_path);
-                    }
+                        &Path::from_parts(&[tmpname, b".bun-tag"]),
+                        tag.sri(&mut [0; Integrity::MAX_SRI_LEN]),
+                    );
                     directories::cached_tarball_folder_name_print(
                         &mut bufs.folder_name_buf,
                         integrity,

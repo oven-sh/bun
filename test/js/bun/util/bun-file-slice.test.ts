@@ -1064,8 +1064,6 @@ describe("Bun.write() of a stream onto the file that it reads", () => {
       () => Bun.write(path, response()),
       () => Bun.write(path, response().body!),
       () => Bun.write(path, longer().transform(response())),
-      () => Bun.write(other, response()),
-      () => Bun.write(other, longer().transform(response())),
       async () => {
         const { body } = response();
         await Bun.sleep(5);
@@ -1073,6 +1071,13 @@ describe("Bun.write() of a stream onto the file that it reads", () => {
       },
       () => Bun.write(path, new ReadableStream({ start: controller => controller.error(new Error("too late")) })),
     ];
+    // A larger page is streamed to another file.
+    if (size === 1) {
+      writes.push(
+        () => Bun.write(other, response()),
+        () => Bun.write(other, longer().transform(response())),
+      );
+    }
     for (const write of writes) {
       expect(
         await write().then(

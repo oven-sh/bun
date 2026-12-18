@@ -1816,7 +1816,7 @@ impl ReactRefresh {
 
     /// https://github.com/facebook/react/blob/d1afcb43fd506297109c32ff462f6f659f9110ae/packages/react-refresh/src/ReactFreshBabelPlugin.js#L408
     pub(crate) fn is_hook_name(id: &[u8]) -> bool {
-        id.len() >= 4 && id.starts_with(b"use") && id[3].is_ascii_uppercase()
+        matches!(id, [b'u', b's', b'e', b'A'..=b'Z', ..])
     }
 }
 

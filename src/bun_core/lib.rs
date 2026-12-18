@@ -1461,9 +1461,9 @@ pub(crate) mod strings_impl {
             }
             *dst.first_chunk_mut().unwrap() = first;
             *dst.last_chunk_mut().unwrap() = last;
-        } else if n > 0 {
+        } else if let (Some(&first), Some(&last)) = (src.first(), src.last()) {
             // The first, the middle and the last of one, two or three bytes are all of them.
-            let (first, middle, last) = (src[0], src[n / 2], src[n - 1]);
+            let middle = src[n / 2];
             if (first | middle | last) >= 0x80 {
                 return false;
             }
@@ -1587,10 +1587,10 @@ pub(crate) mod strings_impl {
 
     pub(crate) fn starts_with_uuid(s: &[u8]) -> bool {
         // 8-4-4-4-12 hex with dashes
-        if s.len() < 36 {
+        let Some(uuid) = s.first_chunk::<36>() else {
             return false;
-        }
-        for (i, &b) in s[..36].iter().enumerate() {
+        };
+        for (i, &b) in uuid.iter().enumerate() {
             let ok = match i {
                 8 | 13 | 18 | 23 => b == b'-',
                 _ => b.is_ascii_hexdigit(),
@@ -1608,18 +1608,9 @@ pub(crate) mod strings_impl {
     pub(crate) fn starts_with_npm_secret(s: &[u8]) -> usize {
         // Case-insensitive
         // `npm`, then `_` or `s_`/`S_`, then 36..=48 alnum. Returns consumed length or 0.
-        if s.len() < 3 {
+        let [b'n' | b'N', b'p' | b'P', b'm' | b'M', ..] = s else {
             return 0;
-        }
-        if !(s[0] == b'n' || s[0] == b'N') {
-            return 0;
-        }
-        if !(s[1] == b'p' || s[1] == b'P') {
-            return 0;
-        }
-        if !(s[2] == b'm' || s[2] == b'M') {
-            return 0;
-        }
+        };
         let mut i = 3usize;
         if i < s.len() && (s[i] == b's' || s[i] == b'S') {
             i += 1;
@@ -1638,7 +1629,7 @@ pub(crate) mod strings_impl {
         i
     }
     fn starts_with_redacted_item(text: &[u8], item: &'static [u8]) -> Option<(usize, usize)> {
-        if text.len() < item.len() || &text[..item.len()] != item {
+        if !text.starts_with(item) {
             return None;
         }
 

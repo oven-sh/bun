@@ -2567,17 +2567,21 @@ impl LinkerContext<'_, '_> {
             if part.keeps_chunk_order
                 && self.graph.entry_points.len() > 1
                 && !self.file_has_no_side_effects(source_index)
-                && !self.graph.ast.items_import_records()[source_index as usize].is_empty()
-                && (!part.import_record_indices.is_empty()
-                    || (part.dependencies.iter()).any(|it| {
-                        it.source_index.get() != source_index
-                            || match it.target {
-                                bun_ast::DependencyTarget::Part(other) => {
-                                    other as usize != part_index
-                                }
-                                bun_ast::DependencyTarget::Symbol(_) => true,
-                            }
-                    }))
+                && let records = &self.graph.ast.items_import_records()[source_index as usize]
+                && !records.is_empty()
+                // Reading a CSS module would run the chunk that it is in early. See `find_copied_css_stubs`.
+                && !records.iter().any(|it| {
+                    it.source_index.is_valid()
+                        && self.css_source_index(it.source_index.get()).is_some()
+                        && !self.is_css_without_exports(it.source_index.get())
+                })
+                && (!part.import_record_indices.is_empty() || (part.dependencies.iter()).any(|it| {
+                    it.source_index.get() != source_index
+                        || match it.target {
+                            bun_ast::DependencyTarget::Part(other) => other as usize != part_index,
+                            bun_ast::DependencyTarget::Symbol(_) => true,
+                        }
+                }))
             {
                 can_be_removed_if_unused = false;
             }

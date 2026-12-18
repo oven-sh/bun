@@ -2063,6 +2063,18 @@ describe("bundler", () => {
     onAfterBundle: api => api.expectFile("/out/entry.js").not.toContain("REMOVE"),
   });
 
+  itBundled("splitting/EvaluationOrderOfFileWithUnusedReaderOfCssModule", {
+    files: {
+      "/main.js": `import "./first.js"; import "./second.js"`,
+      "/first.js": `import { a } from "./s.module.css"; const unused = [...[a]]; console.log("first")`,
+      "/second.js": `export { b } from "./s.module.css"; export const lazy = () => import("./first.js"); console.log("second")`,
+      "/s.module.css": `.a { color: red } .b { color: blue }`,
+    },
+    entryPoints: ["/main.js", "/second.js"],
+    splitting: true,
+    run: { file: "/out/main.js", stdout: "first\nsecond" },
+  });
+
   itBundled("splitting/LastCallIsKeptRestructured", {
     files: { "/entry.js": `function identity(x) { return x } identity("result")` },
     splitting: true,

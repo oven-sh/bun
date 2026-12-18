@@ -2103,6 +2103,10 @@ function f() { for (async of []) {} }
 function f() { var await; var yield; }
 function f(await, yield) {}
 var yield = 1; yield;
+// The body of a function in the parameters of an arrow function has its own await and yield expressions.
+var f = (a = async () => await !b, c = function* () { yield; }) => a;
+var f = async (a = async () => { await b; }) => a;
+var f = (a = class { async m() { await !b; } static *n() { yield; } }) => a;
 //// early-errors/await-and-yield.accepted.js
 // await at the top level of a module and in async functions, yield in generators.
 await 1;
@@ -2113,6 +2117,23 @@ async function* g() { yield await 1; }
 class C { async m() { await 1; } }
 class C { static { (async () => { await 1; })(); } }
 function* g() { yield; }
+//// early-errors/await-and-yield.rejected.cjs
+// The parameters of an arrow function have no await and no yield expression, whatever is around it.
+var f = (a = await !b) => a;
+var f = (a = await {}) => a;
+var f = (a = await [b]) => a;
+var f = ({ a = await !b }) => a;
+var f = ({ [await !b]: a }) => a;
+var f = (a = { [await !b]: 1 }) => a;
+var f = (a = class { [await !b]() {} }) => a;
+var f = (a = class extends (await !b) {}) => a;
+var f = async (a = await !b) => a;
+async function f() { return (a = await (b)) => a; }
+async function f() { return (a = class { [await b]() {} }) => a; }
+function* g() { return (a = yield) => a; }
+function* g() { return ({ [yield]: a }) => a; }
+function* g() { return (a = { [yield* b]: 1 }) => a; }
+function* g() { return (a = class { [yield]() {} }) => a; }
 //// early-errors/await-and-yield.rejected.js
 // await and yield expressions outside of async and generator code or in parameters, and await and yield as names where they are reserved. The async arrow function is an argument, because bun run drops an unused one before JavaScriptCore reads it.
 function f() { await 1; }

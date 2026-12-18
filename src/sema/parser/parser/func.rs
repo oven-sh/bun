@@ -983,12 +983,14 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             true => Ambiguity::Allowed,
             false => Ambiguity::Disallowed,
         };
-        // oxc first parses the parameters as an expression, in the context around the arrow function.
-        let outer_context = match self.options.dialect.is_oxc() {
-            true => self.context & (ctx::YIELD | ctx::AWAIT | ctx::TOP_LEVEL),
-            false => 0,
+        // oxc first parses the parameters as an expression, in the context around the arrow function. ECMAScript has the
+        // parameters of an arrow function in that context too, so code that is compiled is read this way.
+        let outer_context = self.context & (ctx::YIELD | ctx::AWAIT | ctx::TOP_LEVEL);
+        let context = match (self.options.dialect.is_oxc(), self.options.compiles) {
+            (true, _) => signature_context(flags) | outer_context,
+            (false, true) => outer_context,
+            (false, false) => signature_context(flags),
         };
-        let context = signature_context(flags) | outer_context;
         let odd_parameters = self.odd_parameters;
         let (this_param, params) = self.parameters_if(context, ambiguity)?;
         let parameters = (odd_parameters, this_param);

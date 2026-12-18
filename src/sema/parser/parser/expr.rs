@@ -2298,6 +2298,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 self.import_expression()
             }
             _ if self.is_identifier() => {
+                if self.options.compiles && matches!(self.token(), T::Await | T::Yield) {
+                    self.refuse_name_of_operator();
+                }
                 if self.token() == T::Await {
                     self.note_await_as_a_name();
                 }

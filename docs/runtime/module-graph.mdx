@@ -1,0 +1,131 @@
+---
+title: ModuleGraph
+description: Run many instances of one app in a single process with Bun.ModuleGraph. Each instance gets fresh module state and its own timers and I/O; compiled code is shared.
+---
+
+<Warning>`Bun.ModuleGraph` is experimental.</Warning>
+
+A `Bun.ModuleGraph` loads your modules again, in the same process and the same global object. Each graph has its own module instances, its own `require.cache`, and its own values for the names you pass as `globals`. Parsed code, bytecode and JIT-compiled code are shared between graphs, for as long as a graph that ran the code is reachable. Use it to run many instances of one app, such as one per tenant, without a process for each.
+
+The first module a graph imports is its main module: `import.meta.main` and `require.main === module` are true there, and nowhere else in the graph.
+
+```ts host.ts icon="/icons/typescript.svg"
+// A `process` of the tenant's own: its module code sees this one.
+const tenantProcess = Object.create(process, { env: { value: { TENANT: "a" }, enumerable: true } });
+
+const graph = new Bun.ModuleGraph({
+  globals: { process: tenantProcess }, // free identifiers in the graph's modules
+  onError(error, kind) {
+    console.error("tenant failed", kind, error);
+  },
+});
+
+const app = await graph.import("./app.ts");
+await graph.run(() => app.handle(new Request("http://localhost/")));
+
+graph.dispose();
+```
+
+## What a graph owns
+
+Each graph has its own context for timers and I/O. What its code opens belongs to the graph:
+
+- timers
+- `Bun.serve` and `Bun.listen` servers, sockets, `fetch()` requests, WebSockets
+- watchers
+- child processes, including `Bun.$`, and `Bun.Terminal` terminals
+- workers
+- database connections
+- files opened through `Bun.file().writer()`, `bun:sqlite` and `node:sqlite`
+- graphs its code makes
+
+The context follows the code through `await`, timers, socket handlers and event listeners, like `AsyncLocalStorage`.
+
+## Disposing
+
+`graph.dispose()` closes everything the graph owns, and drops its module registry and `require.cache`. Like a terminated worker, the graph hears nothing afterwards:
+
+- No `close` handler, `onExit` or `'error'` event is called.
+- A `fetch()` or a connection that was in flight doesn't reject.
+- A promise that waits on a request, a child's exit, a file read, compression, `crypto.subtle`, a DNS lookup, `Bun.build` or a stream never settles.
+- `FinalizationRegistry` callbacks are still called.
+- Microtasks and `process.nextTick` callbacks the graph had queued still run, once. What they start doesn't: a connection isn't dialed, a UDP socket isn't bound, and a server they start accepts no connections. Its promise stays pending rather than rejecting, so code that retries on failure stops there.
+
+Errors in what still runs, such as those ticks, still go to the graph's `onError`. After `dispose()`:
+
+- Functions of the graph that the host still holds keep working.
+- `graph.import()`, `graph.run()` and the graph's `require()` fail with `ERR_INVALID_STATE`. So does `import()` from a function of the graph that the host calls.
+- An `import()` by the graph's own leftover code stays pending, and modules that hadn't run yet never will.
+- An `import()` that hadn't finished may reject or never settle, because what its modules waited for went with the graph. If you might dispose a graph while importing into it, race the import [like a call](#calling-into-a-graph).
+- Don't use the graph's sockets, workers, child processes, streams or `Response` objects from the host. An operation on one may fail or never complete: `await worker.terminate()`, `server.close(callback)` and waiting for a child's `'exit'` can wait for ever. A database the graph had open reports "Database has closed". Data that was buffered and not yet written is dropped.
+
+### What `dispose()` doesn't stop
+
+`dispose()` releases what a graph holds. It isn't a sandbox:
+
+| Work the graph's code started                                                | After `dispose()`                                                                                                                                                              |
+| ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| A process from `Bun.spawn` or `child_process.spawn()`                        | Started, then killed, so a very short command can finish                                                                                                                       |
+| Synchronous calls such as `Bun.spawnSync` and `fs.writeFileSync`             | Run to completion                                                                                                                                                              |
+| A `node:http` or `node:https` request without an `agent` of the graph's own  | Goes on, and its callbacks still run: a request belongs to whoever made its `Agent`, by default the shared `http.globalAgent`. Give the graph's code an `Agent` it made itself |
+| A `node:quic` endpoint                                                       | Stays open, and its handlers keep running. Close it before you dispose the graph                                                                                               |
+| A file descriptor from `fs.openSync()`, a `FileHandle` or a `node:fs` stream | Stays open, as when a worker terminates. Close it before you dispose the graph                                                                                                 |
+
+### Native addons
+
+Native addons are shared, but a Node-API async work item or thread-safe function belongs to the graph whose code created it, and its calls run in that graph's context. After `dispose()`, the addon's completion callback still runs, so it can free what it allocated, but it can't call into JavaScript: `napi_call_function` and the like return `napi_cannot_run_js`. A promise it settles for the disposed graph stays pending, and one for the host or another graph settles.
+
+A thread-safe function keeps the process running only while the graph that created it lives, whoever refs it with `napi_ref_threadsafe_function`. A ref that the host takes after the graph was disposed holds until it's released. Refs from the graph's leftover code, from the function's own calls or from another thread then hold nothing.
+
+If an addon keeps one thread-safe function for everybody and calls your callbacks from it, load the addon in the host first, so that the function is the host's.
+
+## Calling into a graph
+
+A function runs in its caller's context, whichever graph defined it. Code the host calls directly runs in the host's context. Use `run()` to run it in the graph's:
+
+```ts
+app.start(); // what this opens is the host's
+graph.run(() => app.start()); // what this opens is the graph's
+```
+
+A promise that `run()` returns is the graph's: if the graph is disposed before it settles, it never does. When the host awaits a graph's function and may dispose the graph meanwhile, race it against a promise of the host's:
+
+```ts
+const disposed = Promise.withResolvers<never>();
+const response = await Promise.race([graph.run(() => app.handle(request)), disposed.promise]);
+// elsewhere: graph.dispose(); disposed.reject(new Error("tenant was disposed"));
+```
+
+`Bun.ModuleGraph.current` is the graph whose context the calling code runs in, or `undefined` in the host's. A host function that several graphs share through `globals` can use it to tell its callers apart.
+
+A host function that a graph calls runs in that graph's context, so the asynchronous work it starts is dropped at `dispose()`. For work that must finish whatever happens to the graph, such as an audit log, run it in a snapshot of the host's context:
+
+```ts
+import { AsyncLocalStorage } from "node:async_hooks";
+
+const asHost = AsyncLocalStorage.snapshot(); // taken by the host, outside any graph
+const graph = new Bun.ModuleGraph({
+  globals: { record: (entry: string) => asHost(() => appendToAuditLog(entry)) },
+});
+```
+
+## Errors
+
+Uncaught exceptions and unhandled rejections go to the `onError` of the graph in whose context they happen, not to the process-wide handlers. Where the code runs decides, not who wrote it:
+
+- A function of the graph that the host calls directly runs in the host's context, so what it throws later is the host's. Call it through `run()` to give its errors to the graph.
+- A host function that the graph's code calls runs in the graph's context, so what it throws there is the graph's.
+- `run()` rethrows what the function throws. If the caller doesn't catch it, it's still the graph's.
+- An error that no code threw belongs to whoever opened the thing it happened to: a socket the graph opened that fails with no `error` handler reports to the graph's `onError`.
+- If a module throws while it's evaluated, the promise of `graph.import()` rejects. If nobody handles it, that's an unhandled rejection of the caller's.
+
+`onError` runs in the context the graph was made in: the host's, or another graph's. An error it lets escape goes on to that context and doesn't come back to the same handler. A graph that has no `onError` hands its errors to the graph it was made in, and so on up to the host.
+
+## What is shared
+
+The global object, `globalThis` properties, plugins and native addons are shared by every graph and the host. So is `process`, unless you replace it through `globals`. `ModuleGraph` separates instances of an app you trust from each other. It isn't a security sandbox.
+
+- Listeners that a graph adds to something the host owns outlive `dispose()`. That includes signal, `process.stdin` and `'exit'` listeners on the shared `process`, and listeners on an emitter the host passed in.
+- `http.globalAgent` and `https.globalAgent` are shared. A request a graph makes without an `agent` uses a connection that isn't the graph's: `dispose()` doesn't close it, and it keeps the process running like any connection of the host's.
+- The channels of `node:diagnostics_channel` are shared. A graph's subscriber hears what the host and other graphs publish, and stays subscribed after `dispose()`.
+- In `bun test`, `mock.module()` applies to what a graph loads afterwards. A graph that already loaded the module keeps the instance it has.

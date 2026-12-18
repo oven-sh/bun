@@ -1,10 +1,7 @@
 // https://github.com/oven-sh/bun/issues/32659
 import { heapStats } from "bun:jsc";
 
-const rss =
-  process.platform === "darwin" && typeof Bun.unsafe.memoryFootprint === "function"
-    ? Bun.unsafe.memoryFootprint
-    : process.memoryUsage.rss;
+const rss = process.memoryUsage.rss;
 
 const ITER = Number(process.env.ITERATIONS ?? "60");
 const MAX_GROWTH_MB = Number(process.env.MAX_GROWTH_MB ?? "55");
@@ -31,10 +28,7 @@ using server = Bun.serve({
 // reclaimed by GC finalization.
 const held: unknown[] = [];
 
-Bun.gc(true);
-const rss0 = rss();
-
-for (let n = 0; n < ITER; n++) {
+async function abortWithBufferedBody() {
   sent = 0;
   const ac = new AbortController();
   const res = await fetch(server.url, { signal: ac.signal });
@@ -51,8 +45,16 @@ for (let n = 0; n < ITER; n++) {
     last = sent;
   }
   ac.abort();
-  held.push(res, reader);
+  return [res, reader];
 }
+
+// The buffers of a transfer that is under way are in the baseline.
+for (let n = 0; n < 10; n++) await abortWithBufferedBody();
+
+Bun.gc(true);
+const rss0 = rss();
+
+for (let n = 0; n < ITER; n++) held.push(...(await abortWithBufferedBody()));
 
 Bun.gc(true);
 await Bun.sleep(1);

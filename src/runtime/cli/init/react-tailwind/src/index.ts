@@ -1,19 +1,24 @@
 import { serve } from "bun";
 import index from "./index.html";
 
+// `bun dev` passes --hot. Deploy with `bun start`.
+const isDevelopment =
+  process.env.NODE_ENV !== "production" &&
+  process.execArgv.some((flag) => flag === "--hot" || flag === "--watch");
+
 const server = serve({
   routes: {
     // Serve index.html for all unmatched routes.
     "/*": index,
 
     "/api/hello": {
-      async GET(req) {
+      GET() {
         return Response.json({
           message: "Hello, world!",
           method: "GET",
         });
       },
-      async PUT(req) {
+      PUT() {
         return Response.json({
           message: "Hello, world!",
           method: "PUT",
@@ -21,7 +26,7 @@ const server = serve({
       },
     },
 
-    "/api/hello/:name": async req => {
+    "/api/hello/:name": (req) => {
       const name = req.params.name;
       return Response.json({
         message: `Hello, ${name}!`,
@@ -29,7 +34,7 @@ const server = serve({
     },
   },
 
-  development: process.env.NODE_ENV !== "production" && {
+  development: isDevelopment && {
     // Enable browser hot reloading in development
     hmr: true,
 

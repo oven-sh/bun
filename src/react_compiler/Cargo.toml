@@ -8,19 +8,22 @@ path = "lib.rs"
 
 [features]
 # Fixture-harness support: test-only `// @pragma` parsing, the pragma-gated
-# passes (outline_jsx, name_anonymous_functions, lint-mode validators), and
-# BUN_REACT_COMPILER_TIMING. None of this is reachable from `Bun.build()`;
-# gating it lets LTO drop ~120 KB of .text from release binaries.
+# passes (outline_jsx, name_anonymous_functions), BUN_REACT_COMPILER_TIMING and
+# BUN_REACT_COMPILER_DUMP_HIR. None of this is reachable from `Bun.build()` or
+# `bun lint`; gating it lets LTO drop it from release binaries.
 fixtures = []
 
 [lints]
 workspace = true
 
 [dependencies]
+bun_sort.workspace = true
 bun_ast = { path = "../ast" }
 bun_alloc.workspace = true
 bun_core.workspace = true
 bun_collections.workspace = true
-rustc-hash = "2"
+bun_removable_features.workspace = true
+bun_threading.workspace = true
+rustc-hash.workspace = true
 enumset.workspace = true
 smallvec.workspace = true

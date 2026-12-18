@@ -19,6 +19,14 @@ function parseJSCFlags(filePath: string): Record<string, string> {
   const content = fs.readFileSync(filePath, "utf-8");
   const env: Record<string, string> = {};
 
+  // Behind `// @bun` a file is not transpiled, and Bun reads its bytes as Latin-1: a literal with a character above
+  // U+007F would be another string there. Such a fixture has no pragma, or writes the character as an escape.
+  if (content.startsWith("// @bun") && /[^\x00-\x7f]/.test(content)) {
+    throw new Error(
+      `${path.basename(filePath)} is behind "// @bun" and has a character above U+007F, which Bun would read as Latin-1`,
+    );
+  }
+
   for (const line of content.split("\n")) {
     if (line === "// @bun" || line.trim() === "") continue;
     if (!line.startsWith("//@")) break;
@@ -50,6 +58,8 @@ function parseJSCFlags(filePath: string): Record<string, string> {
   return env;
 }
 
+// Tests from JavaScriptCore's own suite (vendor/WebKit/JSTests/stress). The fork's CI runs that suite on Linux with
+// glibc only. Here each file runs once on every lane of Bun: macOS, Windows, musl, and the builds with ASAN.
 const jsFixtures = [
   // FTL - Math intrinsics
   "ftl-arithsin.js",
@@ -64,6 +74,8 @@ const jsFixtures = [
   // FTL - RegExp
   "ftl-regexp-exec.js",
   "ftl-regexp-test.js",
+  // Yarr JIT
+  "regexp-unicode-surrogate-mask.js",
   // FTL - Arguments
   "ftl-getmyargumentslength.js",
   "ftl-getmyargumentslength-inline.js",
@@ -102,6 +114,7 @@ const jsFixtures = [
   "ftl-library-inlining-loops.js",
   "ftl-new-negative-array-size.js",
   "ftl-in-overflow.js",
+  "ftl-repatching-ic-stub-call-and-return.js",
   // DFG
   "dfg-ssa-swap.js",
   "dfg-to-primitive-pass-symbol.js",
@@ -117,10 +130,76 @@ const jsFixtures = [
   "dfg-exception-try-catch-in-constructor-with-inlined-throw.js",
   "dfg-call-class-constructor.js",
   "dfg-osr-entry-should-not-use-callframe-argument.js",
+  "dfg-get-by-val-constant-symbol-key.js",
+  "integer-range-optimization-constant-index-bounds.js",
+  "phi-of-double-and-int32-used-only-by-bit-ops.js",
+  // Comparison
+  "loose-equality-boolean-fast-path.js",
+  "loose-equality-boolean-literal.js",
+  "relational-compare-to-primitive-order.js",
+  "relational-compare-to-primitive-strings.js",
+  // Keyed access
+  "get-by-val-megamorphic-string-base.js",
+  "array-profile-hole-store-that-converts-indexing-type.js",
+  "put-by-val-nullish-base-before-to-property-key.js",
+  // Strings of one character
+  "string-from-char-code-non-latin1-single-character-cache.js",
+  "array-indexof-cow-atom-strings-non-latin1-single-character.js",
+  // Bytecode
+  "bytecode-basic-block-successors.js",
+  "bytecode-basic-block-successors-many-blocks.js",
+  // Baseline
+  "baseline-reuse-result-register-across-bytecodes.js",
+  "baseline-reuse-result-register-scope-and-conversions.js",
+  // Generators: the locals that live across a suspension
+  "generator-save-restore-locals-many-locals.js",
+  "generator-save-restore-locals-mixed-types.js",
+  "generator-save-restore-locals-exceptions.js",
+  "generator-save-restore-locals-captured.js",
+  "generator-save-restore-locals-varying-live-sets.js",
+  "generator-save-restore-locals-tier-up.js",
+  "generator-save-restore-locals-tdz.js",
+  // Generators: the frame slots of the generator that the locals are saved in
+  "generator-frame-slots-double.js",
+  "generator-frame-slots-large-frame.js",
+  "generator-frame-slots-sinking.js",
+  "generator-frame-slots-tier-up.js",
+  "generator-frame-slots-zero-and-subclass.js",
+  "async-function-throwing-default-parameter-frame-slots.js",
+  // Iteration of a Map or Set that never had an entry
+  "for-of-map-without-storage-in-generator.js",
+  "for-of-set-without-storage-in-generator.js",
+  "for-of-map-or-set-without-storage-across-suspensions.js",
+  "destructuring-map-or-set-without-storage.js",
+  "spread-map-or-set-without-storage.js",
   // Allocation sinking / OSR / LICM
   "varargs-inlined-simple-exit.js",
   "loop-unrolling.js",
+  "loop-unrolling-tuple-node-aliasing.js",
   "licm-no-pre-header.js",
+  // RegExp
+  "regexp-greedy-group-in-tail-position.js",
+  "regexp-greedy-group-with-minimum-can-match-empty.js",
+  "regexp-repeated-group-saves-the-alternative-that-matched.js",
+  "regexp-long-source.js",
+  "regexp-lookaround-releases-paren-contexts.js",
+  "regexp-tail-loop-with-many-alternatives.js",
+  "regexp-repeated-group-with-many-alternatives.js",
+  "regexp-many-single-character-alternatives.js",
+  "regexp-split-atom-subject-without-match.js",
+  "regexp-substring-global-atom-cache-shared-result.js",
+  "string-replace-leading-or-trailing-spaces-regexp.js",
+  "string-split-rope-and-substring-subject.js",
+  // Builtins
+  "function-prototype-call-not-called-as-a-method.js",
+  "array-prototype-flat-trailing-holes-and-empty-arrays.js",
+  "big-int-to-string-small.js",
+  "typedarray-constructor-iterator-before-length.js",
+  // Reoptimization: after a watchpoint fires, and after exits at the entry of optimized code
+  "recompile-after-watchpoints-fire-one-after-another.js",
+  "repeated-entry-exits-accumulate-baseline-time.js",
+  // Parser
+  "class-field-named-static-or-async-before-close-brace.js",
 ];
 
 const wasmFixtures = [
@@ -238,6 +317,82 @@ describe.concurrent("JSC JIT Stress Tests", () => {
       );
     }
   });
+
+  describe("RegExp", () => {
+    // Bytecode or a flat program for the interpreter is compiled, and with this option printed, only for a match that the JIT's code gave up on.
+    test.each([
+      { script: `"aa a".match(/(?:a|[ ]?)*/g)`, result: `["aa a",""]`, interpreted: false },
+      { script: `"aa a".match(/(?:a|[ ]?)+/g)`, result: `["aa a",""]`, interpreted: false },
+      { script: `"aa a".match(/(?:(a)|[ ]?)+/g)`, result: `["aa a",""]`, interpreted: false },
+      { script: `/^(?:a|[ ]?){2,}$/.test("aa a")`, result: `true`, interpreted: false },
+      { script: `/(?:a|[ ]?)+/.exec("aa a")`, result: `["aa a"]`, interpreted: false },
+      { script: `/(?:(a)|[ ]?)+/.exec("aa a")`, result: `["aa a","a"]`, interpreted: true },
+      // The JIT's code ran out of stack after some number of start positions, and the interpreter then ran out of steps.
+      { script: `/(?=((?:ab|c)+))\\1x/.exec("ab".repeat(512) + "yabx")?.index`, result: `1025`, interpreted: false },
+      { script: `/(?=((?:ab|c)+))\\1x/.exec("ab".repeat(2048) + "yabx")?.index`, result: `4097`, interpreted: false },
+    ])("$script", async ({ script, result, interpreted }) => {
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "-e", `console.log(JSON.stringify(${script}))`],
+        env: { ...fixtureEnv, BUN_JSC_dumpCompiledRegExpPatterns: "1" },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+      expect({
+        result: stdout.trim(),
+        interpreted: /BodyAlternativeBegin|Runs on a flat program/.test(stderr),
+      }).toEqual({
+        result,
+        interpreted,
+      });
+      expect(exitCode).toBe(0);
+    });
+  });
+
+  test(
+    "the DFG inlines the callee of Function.prototype.call.bind(callee)",
+    async () => {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `
+          const { hasOwnProperty } = Object.prototype;
+          const hasOwn = Function.prototype.call.bind(hasOwnProperty);
+          function bound(object, key) { return hasOwn(object, key); }
+          function direct(object, key) { return hasOwnProperty.call(object, key); }
+          const objects = [{ a: 1 }, { b: 2 }];
+          let count = 0;
+          for (let i = 0; i < 100000; i++) count += bound(objects[i & 1], "a") + direct(objects[i & 1], "b");
+          console.log(count);
+        `,
+        ],
+        env: {
+          ...fixtureEnv,
+          BUN_JSC_useConcurrentJIT: "0",
+          BUN_JSC_useFTLJIT: "0",
+          BUN_JSC_dumpGraphAfterParsing: "1",
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+      const graphs = stderr.split("Graph after parsing:");
+      const hasNode = (name: string) =>
+        graphs.find(graph => graph.includes(`DFG for ${name}#`))?.includes("\tHasOwnProperty(");
+      expect({ stdout: stdout.trim(), direct: hasNode("direct"), bound: hasNode("bound") }).toEqual({
+        stdout: "100000",
+        direct: true,
+        bound: true,
+      });
+      expect(exitCode).toBe(0);
+    },
+    fixtureTimeout,
+  );
 
   describe("Wasm (BBQ/OMG)", () => {
     for (const fixture of wasmFixtures) {

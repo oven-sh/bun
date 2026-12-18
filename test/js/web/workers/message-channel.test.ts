@@ -3,7 +3,7 @@ test("simple usage", done => {
   const port1 = channel.port1;
   const port2 = channel.port2;
 
-  port2.onmessage = (e: MessageEvent) => {
+  port2.onmessage = e => {
     expect(e.data).toEqual("hello");
     done();
   };
@@ -17,7 +17,7 @@ test("transfer message port", done => {
   const port1 = channel.port1;
   const port2 = channel.port2;
 
-  port2.onmessage = (e: MessageEvent) => {
+  port2.onmessage = e => {
     expect(e.data).toEqual("hello");
     expect(e.ports).toHaveLength(1);
     expect(e.ports[0]).toBeInstanceOf(MessagePort);
@@ -32,7 +32,7 @@ test("transfer array buffer", done => {
   const port1 = channel.port1;
   const port2 = channel.port2;
 
-  port2.onmessage = (e: MessageEvent) => {
+  port2.onmessage = e => {
     expect(e.data).toBeInstanceOf(ArrayBuffer);
     expect(e.data.byteLength).toEqual(8);
     done();
@@ -62,25 +62,25 @@ test("transfer message ports and post messages", done => {
   const c1 = new MessageChannel();
   const c2 = new MessageChannel();
 
-  c1.port1.onmessage = (e: MessageEvent) => {
+  c1.port1.onmessage = e => {
     const port = e.ports[0];
     expect(port).toBeInstanceOf(MessagePort);
     expect(e.data).toEqual("hello from channel 1 port 2");
-    port.onmessage = (e: MessageEvent) => {
+    port.onmessage = e => {
       expect(e.data).toEqual("hello from channel 1 port 2");
       done();
     };
     port.postMessage("hello from channel 1 port 1", [c1.port1]);
   };
 
-  c1.port2.onmessage = (e: MessageEvent) => {
+  c1.port2.onmessage = e => {
     const port = e.ports[0];
     expect(port).toBeInstanceOf(MessagePort);
     expect(e.data).toEqual("hello from channel 2 port 1");
     port.postMessage("hello from channel 1 port 2");
   };
 
-  c2.port1.onmessage = (e: MessageEvent) => {
+  c2.port1.onmessage = e => {
     const port = e.ports[0];
     expect(port).toBeInstanceOf(MessagePort);
     expect(e.data).toEqual("hello from channel 1 port 1");
@@ -101,7 +101,7 @@ test("message channel created on main thread", done => {
     done();
   };
   const channel = new MessageChannel();
-  channel.port1.onmessage = (e: MessageEvent) => {
+  channel.port1.onmessage = e => {
     if (e.data === "done!") return done();
     expect(e.data).toEqual("received port!");
     channel.port1.postMessage("more message!");
@@ -215,7 +215,7 @@ test("many message channels", done => {
     c4.port1.postMessage("Should succeed");
     channel0.port1.postMessage({ id: "done" });
 
-    channel0.port2.onmessage = function (event: MessageEvent) {
+    channel0.port2.onmessage = function (event) {
       if (event.data.id == "send-port") {
         expect(event.ports.length).toBeGreaterThan(0);
         expect(event.ports[0]).toBe(event.data.port);
@@ -239,7 +239,7 @@ test("many message channels", done => {
     };
   }
 
-  channel.port2.onmessage = function (event: MessageEvent) {
+  channel.port2.onmessage = function (event) {
     if (event.data == "noport" || event.data == "zero ports") {
       expect(event.ports).toBeDefined();
       expect(event.ports.length).toBe(0);
@@ -294,7 +294,7 @@ test("cloneable and non-transferable equals (BunFile)", async () => {
   const { promise, resolve, reject } = Promise.withResolvers();
   mc.port1.onmessage = ({ data }) => {
     try {
-      expect(data).toBeInstanceOf(file.__proto__.constructor);
+      expect(data).toBeInstanceOf((file as any).__proto__.constructor);
       expect(data.name).toEqual(import.meta.filename);
       expect(data.type).toEqual("text/javascript;charset=utf-8");
       // expect(data).not.toBeEmptyObject();
@@ -332,10 +332,7 @@ test("cloneable and non-transferable equals (net.BlockList)", async () => {
   await promise;
 });
 
-// close() sets m_isDetached and then queues the 'close' event as a task. While that
-// task is pending, hasPendingActivity() must keep the JS wrapper alive: otherwise a
-// GC in that window severs the JSEventListener weak and the dispatch hits a dead
-// wrapper (debug: ASSERTION FAILED: m_wrapper).
+// close() queues the 'close' event as a task, which must keep the port and its listeners alive.
 test("a pending close event survives GC after the port becomes unreachable", async () => {
   let fired = 0;
   for (let i = 0; i < 50; i++) {
@@ -411,9 +408,7 @@ test("explicitly-closed close-listener ports are collected; open ones are pinned
   expect(count() - afterClosed).toBeGreaterThanOrEqual(40);
 });
 
-// registerCloseContext()'s retroactive peer-Closed check posts a peerClosed task before
-// attach()'s drain when on('close') precedes on('message'); peerClosed() must still flush
-// the queued messages first so 'close' stays terminal.
+// With on('close') first, the news of the closed peer is queued ahead of the messages.
 test("on('close') before on('message') still delivers queued messages before 'close'", async () => {
   require("worker_threads"); // installs .on/.off on MessagePort
   const { port1, port2 } = new MessageChannel();
@@ -431,10 +426,7 @@ test("on('close') before on('message') still delivers queued messages before 'cl
   expect(order).toEqual(["m1", "m2", "close"]);
 });
 
-// A 'message' handler running inside peerClosed()'s flush can transfer this port; the
-// remaining inbox belongs to the new owner and must not be popped-and-dropped by the
-// stale port. flushQueuedMessagesBeforeClose() breaks on m_isDetached to guard this.
-test("transferring a port from inside peerClosed()'s flush preserves the remaining inbox", async () => {
+test("transferring a port while it gets the last messages of a closed peer preserves the remaining inbox", async () => {
   require("worker_threads");
   const { port1, port2 } = new MessageChannel();
   const carrier = new MessageChannel();
@@ -456,4 +448,32 @@ test("transferring a port from inside peerClosed()'s flush preserves the remaini
   await done.promise;
   // m1 delivered to the old owner; m2/m3 buffered for the new owner.
   expect(seen).toEqual(["old:m1", "new:m2", "new:m3"]);
+});
+
+test("a message listener whose signal is aborted does not start the port", async () => {
+  const { receiveMessageOnPort } = require("worker_threads");
+  const { port1, port2 } = new MessageChannel();
+  port1.addEventListener("message", () => {}, { signal: AbortSignal.abort() });
+  port2.postMessage("kept");
+  // A started port has its turn before one that is posted to later.
+  const later = new MessageChannel();
+  await new Promise(resolve => {
+    later.port1.onmessage = resolve;
+    later.port2.postMessage(null);
+  });
+  expect(receiveMessageOnPort(port1)).toEqual({ message: "kept" });
+  port1.close();
+  later.port1.close();
+});
+
+test("ref() works on a port whose peer arrived where script cannot reach it", async () => {
+  const { receiveMessageOnPort } = require("worker_threads");
+  const carrier = new MessageChannel();
+  const { port1, port2 } = new MessageChannel();
+  carrier.port1.postMessage("no reference to it", [port2]);
+  expect(receiveMessageOnPort(carrier.port2)).toEqual({ message: "no reference to it" });
+  (port1 as any).ref();
+  expect((port1 as any).hasRef()).toBe(true);
+  port1.close();
+  carrier.port1.close();
 });

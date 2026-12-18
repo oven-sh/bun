@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { chmodSync, rmSync } from "fs";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isRoot, isWindows, tempDir } from "harness";
 import { join } from "path";
 
 // An ancestor directory the process may traverse but not read (mode 0o111 —
@@ -8,7 +8,7 @@ import { join } from "path";
 // for readable subtrees: the resolver treats it as an opaque, empty
 // directory. Previously the whole walk failed with "error loading current
 // directory". Root bypasses permission checks, so skip there.
-describe.skipIf(isWindows || process.getuid?.() === 0)("resolver with unreadable ancestor", () => {
+describe.skipIf(isWindows || isRoot)("resolver with unreadable ancestor", () => {
   test("bun run works under an execute-only ancestor", () => {
     using dir = tempDir("xonly-ancestor", {
       "outer/project/package.json": JSON.stringify({
@@ -42,7 +42,7 @@ describe.skipIf(isWindows || process.getuid?.() === 0)("resolver with unreadable
     const project = join(dir, "project");
     // Execute-only: chdir succeeds, but `bun run` must read the requested
     // directory for script discovery, which is denied -- unlike ancestors,
-    // this stays fatal ("error loading current directory").
+    // this stays fatal ("error: could not read the current directory").
     chmodSync(project, 0o111);
     try {
       const proc = Bun.spawnSync({
@@ -51,7 +51,7 @@ describe.skipIf(isWindows || process.getuid?.() === 0)("resolver with unreadable
         env: bunEnv,
       });
       expect(proc.exitCode).not.toBe(0);
-      expect(proc.stderr.toString()).toContain("error loading current directory");
+      expect(proc.stderr.toString()).toContain("error: could not read the current directory");
       expect(proc.stdout.toString()).not.toContain("should-not-run");
     } finally {
       chmodSync(project, 0o755);

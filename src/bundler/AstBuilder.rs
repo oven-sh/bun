@@ -5,14 +5,12 @@
 //! For in-depth details on the fields, most of these are documented
 //! inside of `js_parser`
 
-use core::mem::MaybeUninit;
-
 use bun_alloc::Arena as Bump;
 
 use bun_alloc::AllocError as OOM;
 use bun_ast::{ImportKind, ImportRecord};
 use bun_ast::{Loc, Range, Source};
-use bun_collections::VecExt;
+use bun_collections::{MapEntry, VecExt};
 use bun_core::Output;
 use bun_core::{MutableString, strings};
 
@@ -35,16 +33,15 @@ use bun_paths::fs::{Path as FsPath, PathName};
 
 pub(crate) struct AstBuilder<'a, 'bump> {
     pub(crate) bump: &'bump Bump,
-    pub(crate) source: &'a Source,
+    pub(crate) source: &'a Source<'a>,
     pub(crate) source_index: u32,
     pub(crate) stmts: Vec<Stmt>,
-    pub(crate) scopes: Vec<*mut Scope>,
-    pub(crate) symbols: Vec<Symbol>,
-    pub(crate) import_records: Vec<ImportRecord>,
+    pub(crate) symbols: Vec<Symbol<'bump>>,
+    pub(crate) import_records: Vec<ImportRecord<'bump>>,
     pub(crate) named_imports: NamedImports,
     pub(crate) named_exports: NamedExports,
     pub(crate) import_records_for_current_part: Vec<u32>,
-    pub(crate) current_scope: *mut Scope,
+    pub(crate) current_scope: Scope<'bump>,
     pub(crate) module_ref: Ref,
     pub(crate) declared_symbols: DeclaredSymbolList,
     /// When set, codegen is altered
@@ -60,22 +57,19 @@ pub(crate) struct AstBuilder<'a, 'bump> {
 impl<'a, 'bump> AstBuilder<'a, 'bump> {
     pub(crate) fn init(
         bump: &'bump Bump,
-        source: &'a Source,
+        source: &'a Source<'a>,
         hot_reloading: bool,
     ) -> Result<Self, OOM> {
-        let scope: *mut Scope = bump.alloc(Scope {
-            kind: ScopeKind::Entry,
-            label_ref: Ref::NONE,
-            parent: None,
-            ..Default::default()
-        });
         let mut ab = AstBuilder {
             bump,
-            current_scope: scope,
+            current_scope: Scope {
+                kind: ScopeKind::Entry,
+                label_ref: Ref::NONE,
+                ..Default::default()
+            },
             source,
             source_index: source.index.0,
             stmts: Vec::new(),
-            scopes: Vec::new(),
             symbols: Vec::new(),
             import_records: Vec::new(),
             import_records_for_current_part: Vec::new(),
@@ -91,66 +85,46 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
         Ok(ab)
     }
 
-    /// Exclusive borrow of the bump-arena `Scope` that `current_scope` points
-    /// at. Centralizes the `unsafe { &mut *self.current_scope }` deref so the
-    /// invariant is stated once.
-    ///
-    /// SAFETY (encapsulated): `current_scope` is set to a live `bump.alloc`
-    /// allocation in [`init`](Self::init) / [`push_scope`](Self::push_scope)
-    /// and is never null afterwards. All other copies of this pointer (in
-    /// `self.scopes` and child `Scope.parent` links) are stored as raw
-    /// pointers / `StoreRef`s and are never dereferenced while a `&mut self`
-    /// borrow is held, so the returned `&mut Scope` is unique for its lifetime.
-    #[inline]
-    pub(crate) fn current_scope_mut(&mut self) -> &mut Scope {
-        debug_assert!(
-            !self.current_scope.is_null(),
-            "AstBuilder.current_scope read before init()"
-        );
-        // SAFETY: see fn doc — non-null bump-arena slot, exclusively borrowed
-        // through `&mut self`.
-        unsafe { &mut *self.current_scope }
-    }
-
-    pub(crate) fn new_symbol(&mut self, kind: SymbolKind, identifier: &[u8]) -> Result<Ref, OOM> {
+    pub(crate) fn new_symbol(
+        &mut self,
+        kind: SymbolKind,
+        identifier: &'bump [u8],
+    ) -> Result<Ref, OOM> {
         let inner_index: RefInt = RefInt::try_from(self.symbols.len()).unwrap();
         self.symbols.push(Symbol {
             kind,
-            original_name: bun_ast::StoreStr::new(identifier),
+            original_name: identifier,
             ..Default::default()
         });
         let ref_ = Ref::new(inner_index, self.source_index, RefTag::Symbol);
-        self.current_scope_mut().generated.push(ref_);
+        self.current_scope.generated.push(ref_);
         self.declared_symbols.append(DeclaredSymbol {
             ref_,
-            is_top_level: self.scopes.is_empty()
-                || core::ptr::eq(self.current_scope, self.scopes[0]),
+            is_top_level: true,
         })?;
         Ok(ref_)
     }
 
-    pub(crate) fn get_symbol(&mut self, ref_: Ref) -> &mut Symbol {
+    pub(crate) fn get_symbol(&mut self, ref_: Ref) -> &mut Symbol<'bump> {
         debug_assert!(ref_.source_index() == self.source.index.0);
         &mut self.symbols[ref_.inner_index() as usize]
     }
 
-    pub(crate) fn add_import_record(
-        &mut self,
-        path: &'static [u8],
-        kind: ImportKind,
-    ) -> Result<u32, OOM> {
+    pub(crate) fn add_import_record(&mut self, path: &'static [u8], kind: ImportKind) -> u32 {
         let index = self.import_records.len();
         self.import_records.push(ImportRecord {
             path: FsPath::init(path),
             kind,
             range: Range::default(),
             tag: Default::default(),
+            phase: Default::default(),
+            attributes: Default::default(),
             loader: None,
             source_index: Default::default(),
             original_path: b"",
             flags: Default::default(),
         });
-        Ok(u32::try_from(index).expect("int cast"))
+        u32::try_from(index).expect("int cast")
     }
 
     pub(crate) fn add_import_stmt<const N: usize>(
@@ -158,17 +132,15 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
         path: &'static [u8],
         identifiers_to_import: [&'static [u8]; N],
     ) -> Result<[Expr; N], OOM> {
-        let mut out: [MaybeUninit<Expr>; N] = [const { MaybeUninit::uninit() }; N];
+        let mut out = [Expr::EMPTY; N];
 
-        let record = self.add_import_record(path, ImportKind::Stmt)?;
+        let record = self.add_import_record(path, ImportKind::Stmt);
 
         let path_name = PathName::init(path);
         let non_unique =
-            MutableString::ensure_valid_identifier(path_name.non_unique_name_string_base())?;
+            MutableString::ensure_valid_identifier(path_name.non_unique_name_string_base());
         let name = strings::append(b"import_", &non_unique);
-        // Copy into the arena so the raw `*const [u8]` stored on the
-        // Symbol outlives this stack frame.
-        let name: &[u8] = self.bump.alloc_slice_copy(&name);
+        let name = self.bump.alloc_slice_copy(&name);
         let namespace_ref = self.new_symbol(SymbolKind::Other, name)?;
 
         let clauses: &mut [ClauseItem] = self.bump.alloc_slice_fill_default(N);
@@ -189,10 +161,10 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
                         ..Default::default()
                     }));
             }
-            out_ref.write(self.new_expr(E::ImportIdentifier {
+            *out_ref = self.new_expr(E::ImportIdentifier {
                 ref_,
                 ..Default::default()
-            }));
+            });
             *clause = ClauseItem {
                 name: LocRef {
                     loc: Loc::EMPTY,
@@ -210,18 +182,14 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
             items: bun_ast::StoreSlice::new_mut(clauses),
             is_single_line: N < 1,
             ..Default::default()
-        })?;
+        });
 
-        // SAFETY: every element of `out` was written in the loop above (loop
-        // runs exactly N times). `Expr` is `Copy`, so by-value `assume_init`
-        // per element is equivalent to `MaybeUninit::array_assume_init`.
-        Ok(out.map(|e| unsafe { e.assume_init() }))
+        Ok(out)
     }
 
-    pub(crate) fn append_stmt<T: StatementData>(&mut self, data: T) -> Result<(), OOM> {
+    pub(crate) fn append_stmt<T: StatementData>(&mut self, data: T) {
         self.stmts.reserve(1);
         self.stmts.push(self.new_stmt(data));
-        Ok(())
     }
 
     pub(crate) fn new_stmt<T: StatementData>(&self, data: T) -> Stmt {
@@ -232,7 +200,7 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
         Expr::init::<T>(data, Loc::EMPTY)
     }
 
-    pub(crate) fn new_external_symbol(&mut self, name: &[u8]) -> Result<Ref, OOM> {
+    pub(crate) fn new_external_symbol(&mut self, name: &'bump [u8]) -> Result<Ref, OOM> {
         let ref_ = self.new_symbol(SymbolKind::Other, name)?;
         let sym = self.get_symbol(ref_);
         sym.set_must_not_be_renamed(true);
@@ -248,8 +216,6 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
         target: options::Target,
     ) -> Result<crate::BundledAst<'bump>, OOM> {
         // TODO: missing import scanner
-        debug_assert!(self.scopes.is_empty());
-        let module_scope = self.current_scope;
 
         let mut parts = bun_ast::PartList::with_capacity_in(2, self.bump);
         // `*parts.mut_(i) = ...` on a grown-but-uninitialized slot first
@@ -267,7 +233,7 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
             // pretend that every symbol was used
             symbol_uses: 'uses: {
                 let mut map = PartSymbolUseMap::default();
-                map.ensure_total_capacity(self.symbols.len())?;
+                map.ensure_total_capacity(self.symbols.len());
                 for i in 0..self.symbols.len() {
                     map.put_assume_capacity(
                         Ref::new(
@@ -284,25 +250,23 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
         });
 
         let mut top_level_symbols_to_parts = TopLevelSymbolToParts::default();
-        // SAFETY: module_scope is a live arena allocation (set in init, scopes stack is empty)
-        let module_scope_ref = unsafe { &*module_scope };
-        let generated_len = module_scope_ref.generated.len();
-        top_level_symbols_to_parts.ensure_total_capacity(generated_len)?;
+        let generated_len = self.current_scope.generated.len();
+        top_level_symbols_to_parts.ensure_total_capacity(generated_len);
         // `ArrayHashMap` keeps keys/values in private `Vec`s and rebuilds
         // hashes on every `put_assume_capacity`, so a plain pre-reserved
         // insert loop suffices (and `re_index` is a no-op here). `Vec` is
         // move-only, so allocate a fresh one per key.
-        for &ref_ in module_scope_ref.generated.slice() {
+        for &ref_ in self.current_scope.generated.slice() {
             top_level_symbols_to_parts
                 .put_assume_capacity(ref_, bun_alloc::AstAlloc::vec_from_slice(&[1]));
         }
-        top_level_symbols_to_parts.re_index()?;
+        top_level_symbols_to_parts.re_index();
 
         // For more details on this section, look at js_parser.toAST
         // This is mimicking how it calls ImportScanner
         //
         // `ImportScanner` is currently monomorphized
-        // over the concrete `P<'_, TS, J, SCAN>` parser only (see
+        // over the concrete `P<'_, TS>` parser only (see
         // ImportScanner.rs:30), so the equivalent transform is open-coded here
         // for the stmt shapes `AstBuilder` callers actually emit (`S.Import`,
         // `S.Local{is_export}`, `S.ExportDefault(expr)`). Without this, the
@@ -315,13 +279,16 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
         // A `Vec<Stmt>` would
         // drop with `self`, leaving `parts[1].stmts` dangling once the
         // builder goes out of scope (UAF in the printer). Copy the `Copy`
-        // `Stmt`s/`*mut Scope`s into the bump arena so the returned
+        // `Stmt`s into the bump arena so the returned
         // `BundledAst` owns them with parser-arena lifetime.
         if self.hot_reloading {
             // get a estimate on how many statements there are going to be
             let prealloc_count = self.stmts.len() + 2;
             let mut hmr_stmts: Vec<Stmt> = Vec::with_capacity(prealloc_count);
             let mut export_props: Vec<G::Property> = Vec::new();
+            let mut has_exports = false;
+            // As in `ConvertESMExportsForHmr::resolve_local_exports`: a module with a body stores its exports from the body.
+            let has_body = !self.stmts.iter().all(Stmt::declares_without_running);
 
             // Walk the input stmts once, mirroring what `ImportScanner.scan`
             // (with `hot_module_reloading_transformations=true`) followed by
@@ -347,7 +314,7 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
                                     is_exported: false,
                                     local_parts_with_uses: bun_alloc::AstAlloc::vec(),
                                 },
-                            )?;
+                            );
                         }
                         // convertStmt: `deduplicatedImport` is a no-op for
                         // AstBuilder (each generated file emits at most one
@@ -358,92 +325,58 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
                         // convertStmt: strip `export`, then visitBindingToExport
                         // for each decl. AstBuilder only emits `B.Identifier`
                         // bindings with `kind != .import` and
-                        // `has_been_assigned_to == false`, so the simple
-                        // `'abc,'` arm of visitRefToExport applies.
+                        // `has_been_assigned_to == false`, so the `.Local` arm of visitRefToExport applies.
                         st.is_export = false;
+                        hmr_stmts.push(*stmt);
                         for i in 0..st.decls.len_u32() as usize {
-                            let binding = st.decls.slice()[i].binding;
+                            let G::Decl { binding, value } = st.decls.slice()[i];
                             if let B::BIdentifier(id) = binding.data {
                                 let ref_ = id.r#ref;
                                 let original_name =
                                     self.symbols[ref_.inner_index() as usize].original_name;
                                 // ImportScanner.recordExportedBinding → recordExport
-                                self.record_export(binding.loc, original_name.slice(), ref_)?;
-                                export_props.push(G::Property {
-                                    key: Some(Expr::init(
-                                        E::String::init(original_name.slice()),
-                                        binding.loc,
-                                    )),
-                                    value: Some(Expr::init_identifier(ref_, binding.loc)),
-                                    ..Default::default()
-                                });
+                                self.record_export(binding.loc, original_name, ref_);
+                                has_exports = true;
+                                let local = Expr::init_identifier(ref_, binding.loc);
+                                if has_body && value.is_some() {
+                                    hmr_stmts.push(self.store_in_namespace(original_name, local));
+                                } else {
+                                    export_props.push(G::Property {
+                                        key: Some(Expr::init(
+                                            E::String::init(original_name),
+                                            binding.loc,
+                                        )),
+                                        value: Some(local),
+                                        ..Default::default()
+                                    });
+                                }
                             }
                         }
-                        hmr_stmts.push(*stmt);
                     }
                     bun_ast::StmtData::SExportDefault(st) => {
                         // ImportScanner: recordExport("default", default_name.ref)
                         let default_ref = st.default_name.ref_;
-                        self.record_export(st.default_name.loc, b"default", default_ref)?;
+                        self.record_export(st.default_name.loc, b"default", default_ref);
+                        has_exports = true;
                         // convertStmt: AstBuilder only emits the `.expr` arm
                         // (`registerClientReference(...)`), which is not
-                        // `can_be_moved()` — generate a temp const binding and
-                        // reference it from `export_props`.
-                        // SAFETY: `StmtOrExpr` lives in the arena and has no
-                        // Drop fields, so a bitwise read is a plain value copy.
-                        let value = unsafe { core::ptr::read(&raw const st.value) }.to_expr();
-                        let temp_id = self.generate_temp_ref(Some(b"default_export"));
-                        parts[1].declared_symbols.append(DeclaredSymbol {
-                            ref_: temp_id,
-                            is_top_level: true,
-                        })?;
-                        parts[1]
-                            .symbol_uses
-                            .put(temp_id, symbol::Use::unscoped(1))?;
-                        VecExt::append(&mut self.current_scope_mut().generated, temp_id);
-                        export_props.push(G::Property {
-                            key: Some(Expr::init(E::String::init(b"default"), stmt.loc)),
-                            value: Some(Expr::init_identifier(temp_id, stmt.loc)),
-                            ..Default::default()
-                        });
-                        hmr_stmts.push(Stmt::alloc(
-                            S::Local {
-                                kind: S::Kind::KConst,
-                                decls: G::DeclList::from_slice(&[G::Decl {
-                                    binding: Binding::alloc(
-                                        self.bump,
-                                        bun_ast::b::Identifier { r#ref: temp_id },
-                                        stmt.loc,
-                                    ),
-                                    value: Some(value),
-                                }]),
-                                ..Default::default()
-                            },
-                            stmt.loc,
-                        ));
+                        // `can_be_moved()`: the body adds it to the namespace.
+                        hmr_stmts.push(self.store_in_namespace(b"default", st.value.to_expr()));
                     }
                     _ => hmr_stmts.push(*stmt),
                 }
             }
 
             // ConvertESMExportsForHmr.finalize:
-            if !export_props.is_empty() {
-                // `hmr.exports = { ... };`
+            if has_exports {
+                // `hmr.namespace = { ... };`
                 hmr_stmts.push(Stmt::alloc(
                     S::SExpr {
                         value: Expr::assign(
-                            Expr::init(
-                                E::Dot {
-                                    target: Expr::init_identifier(self.hmr_api_ref, Loc::EMPTY),
-                                    name: b"exports".into(),
-                                    name_loc: Loc::EMPTY,
-                                    ..Default::default()
-                                },
-                                Loc::EMPTY,
-                            ),
+                            self.hmr_namespace(),
                             Expr::init(
                                 E::Object {
-                                    properties: G::PropertyList::move_from_list(export_props),
+                                    properties: bun_alloc::AstAlloc::vec_from_iter(export_props),
                                     ..Default::default()
                                 },
                                 Loc::EMPTY,
@@ -456,7 +389,7 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
                 // mark a dependency on module_ref so it is renamed
                 parts[1]
                     .symbol_uses
-                    .put(self.module_ref, symbol::Use::unscoped(1))?;
+                    .put(self.module_ref, symbol::Use::unscoped(1));
                 parts[1].declared_symbols.append(DeclaredSymbol {
                     ref_: self.module_ref,
                     is_top_level: true,
@@ -465,10 +398,10 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
             // Head-part bookkeeping (only `parts[0]`, which is the empty
             // namespace-export part): mark dead and depend on `parts[1]`.
             parts[0].tag = bun_ast::PartTag::DeadDueToInlining;
-            parts[0].dependencies.push(bun_ast::Dependency {
-                part_index: 1,
-                source_index: bun_ast::Index(self.source_index),
-            });
+            parts[0].dependencies.push(bun_ast::Dependency::on_part(
+                bun_ast::Index(self.source_index),
+                1,
+            ));
 
             let stmts_in_bump: &mut [Stmt] = self.bump.alloc_slice_copy(hmr_stmts.as_slice());
             parts[1].stmts = bun_ast::StoreSlice::new_mut(stmts_in_bump);
@@ -500,7 +433,7 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
                                     is_exported: false,
                                     local_parts_with_uses: bun_alloc::AstAlloc::vec(),
                                 },
-                            )?;
+                            );
                         }
                     }
                     bun_ast::StmtData::SLocal(st) if st.is_export => {
@@ -511,7 +444,7 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
                     }
                     bun_ast::StmtData::SExportDefault(st) => {
                         let default_ref = st.default_name.ref_;
-                        self.record_export(st.default_name.loc, b"default", default_ref)?;
+                        self.record_export(st.default_name.loc, b"default", default_ref);
                     }
                     _ => {}
                 }
@@ -521,22 +454,17 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
         }
 
         parts[1].declared_symbols = core::mem::take(&mut self.declared_symbols);
-        parts[1].scopes =
-            bun_ast::StoreSlice::new_mut(self.bump.alloc_slice_copy(self.scopes.as_slice()));
-        parts[1].import_record_indices = bun_ast::PartImportRecordIndices::move_from_list(
-            core::mem::take(&mut self.import_records_for_current_part),
-        );
-
-        // SAFETY: module_scope is a live arena allocation. `Scope` is no-Drop
-        // arena POD, so a bitwise read is a plain value copy.
-        let module_scope_value: Scope = unsafe { core::ptr::read(module_scope) };
+        parts[1].import_record_indices = bun_alloc::AstAlloc::vec_from_iter(core::mem::take(
+            &mut self.import_records_for_current_part,
+        ));
 
         Ok(crate::BundledAst {
             parts,
-            module_scope: module_scope_value,
+            module_scope: core::mem::take(&mut self.current_scope),
             symbols: bun_alloc::vec_from_iter_in(core::mem::take(&mut self.symbols), self.bump),
             exports_ref: Ref::NONE,
             wrapper_ref: Ref::NONE,
+            import_meta_ref: Ref::NONE,
             module_ref: self.module_ref,
             import_records: bun_alloc::vec_from_iter_in(
                 core::mem::take(&mut self.import_records),
@@ -557,42 +485,67 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
             top_level_await_keyword: Range::NONE,
             nested_scope_slot_counts: Default::default(),
             hashbang: b"".into(),
+            trivia: &bun_ast::trivia::Trivia::EMPTY,
+            directives: bun_ast::StoreSlice::EMPTY,
             export_default_alias_of_import: Ref::NONE,
-            css: None,
             url_for_css: b"",
-            require_ref: Ref::NONE,
             tla_check: Default::default(),
             commonjs_named_exports: Default::default(),
             redirect_import_record_index: u32::MAX,
+            const_values: Default::default(),
             ts_enums: Default::default(),
         })
     }
 
-    // stub methods for ImportScanner duck typing
-
-    pub(crate) fn generate_temp_ref(&mut self, name: Option<&[u8]>) -> Ref {
-        self.new_symbol(SymbolKind::Other, name.unwrap_or(b"temp"))
-            .expect("OOM")
-        // Rust aborts on OOM by default; explicit expect for clarity
+    /// `hmr.namespace`
+    fn hmr_namespace(&self) -> Expr {
+        Expr::init(
+            E::Dot {
+                target: Expr::init_identifier(self.hmr_api_ref, Loc::EMPTY),
+                name: b"namespace".into(),
+                name_loc: Loc::EMPTY,
+                ..Default::default()
+            },
+            Loc::EMPTY,
+        )
     }
 
-    pub(crate) fn record_export(&mut self, _loc: Loc, alias: &[u8], ref_: Ref) -> Result<(), OOM> {
-        if self.named_exports.get(alias).is_some() {
+    /// `hmr.namespace.name = value;`
+    fn store_in_namespace(&self, name: &[u8], value: Expr) -> Stmt {
+        Stmt::alloc(
+            S::SExpr {
+                value: Expr::assign(
+                    Expr::init(
+                        E::Dot {
+                            target: self.hmr_namespace(),
+                            name: name.into(),
+                            name_loc: Loc::EMPTY,
+                            ..Default::default()
+                        },
+                        Loc::EMPTY,
+                    ),
+                    value,
+                ),
+                ..Default::default()
+            },
+            Loc::EMPTY,
+        )
+    }
+
+    // stub methods for ImportScanner duck typing
+
+    pub(crate) fn record_export(&mut self, _loc: Loc, alias: &[u8], ref_: Ref) {
+        let MapEntry::Vacant(entry) = self.named_exports.entry_ref(alias) else {
             // Duplicate exports are an error
             Output::panic(format_args!(
                 "In generated file, duplicate export \"{}\"",
                 bstr::BStr::new(alias),
             ));
-        } else {
-            self.named_exports.put(
-                alias,
-                NamedExport {
-                    alias_loc: Loc::EMPTY,
-                    ref_,
-                },
-            )?;
-        }
-        Ok(())
+        };
+        entry.insert(NamedExport {
+            alias_loc: Loc::EMPTY,
+            ref_,
+        });
     }
 
     pub(crate) fn record_exported_binding(&mut self, binding: Binding) {
@@ -601,8 +554,7 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
             B::BIdentifier(ident) => {
                 // Reshaped for borrowck — capture original_name before calling &mut self method
                 let original_name = self.symbols[ident.r#ref.inner_index() as usize].original_name;
-                self.record_export(binding.loc, original_name.slice(), ident.r#ref)
-                    .expect("unreachable");
+                self.record_export(binding.loc, original_name, ident.r#ref);
             }
             B::BArray(array) => {
                 for prop in array.items() {

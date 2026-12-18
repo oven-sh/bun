@@ -5,13 +5,11 @@ const { ClientRequest } = require("node:_http_client");
 const { validateHeaderName, validateHeaderValue, parsers } = require("node:_http_common");
 const { IncomingMessage } = require("node:_http_incoming");
 const { OutgoingMessage } = require("node:_http_outgoing");
-const { Server, ServerResponse } = require("node:_http_server");
+const { Server, ServerResponse, _connectionListener } = require("node:_http_server");
 
 const { METHODS, STATUS_CODES, setMaxHTTPHeaderSize, getMaxHTTPHeaderSize } = require("internal/http");
 
 if (process.env.NODE_DEBUG) require("node:util").debuglog("http");
-
-const { WebSocket, CloseEvent, MessageEvent } = globalThis;
 
 function createServer(options, callback) {
   return new Server(options, callback);
@@ -42,6 +40,7 @@ function get(url, options, cb) {
 }
 
 const http_exports = {
+  _connectionListener,
   Agent,
   Server,
   METHODS,
@@ -89,7 +88,7 @@ function noopRestore() {}
 // (The fetch() global dispatcher half is not applicable here.)
 function setGlobalProxyFromEnv(env = process.env) {
   validateObject(env, "proxyEnv");
-  const { parseProxyUrl } = require("internal/http");
+  const { parseProxyUrl, redactInvalidProxyUrl } = require("internal/http");
   const httpProxy = parseProxyUrl(env, "http:");
   const httpsProxy = parseProxyUrl(env, "https:");
 
@@ -98,10 +97,10 @@ function setGlobalProxyFromEnv(env = process.env) {
   }
 
   if (httpProxy !== null && URL.canParse(httpProxy) === false) {
-    throw $ERR_PROXY_INVALID_CONFIG(`Invalid proxy URL: ${httpProxy}`);
+    throw $ERR_PROXY_INVALID_CONFIG(redactInvalidProxyUrl(httpProxy));
   }
   if (httpsProxy !== null && URL.canParse(httpsProxy) === false) {
-    throw $ERR_PROXY_INVALID_CONFIG(`Invalid proxy URL: ${httpsProxy}`);
+    throw $ERR_PROXY_INVALID_CONFIG(redactInvalidProxyUrl(httpsProxy));
   }
 
   let originalHttpsAgent, originalHttpAgent;

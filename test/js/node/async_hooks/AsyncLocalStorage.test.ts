@@ -1,8 +1,11 @@
 import { AsyncLocalStorage, AsyncResource } from "async_hooks";
 import { heapStats } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe } from "harness";
+import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import http2 from "http2";
+import { once } from "node:events";
+import http from "node:http";
+import net from "node:net";
 
 describe("AsyncLocalStorage", () => {
   test("throw inside of AsyncLocalStorage.run() will be passed out", () => {
@@ -129,7 +132,7 @@ describe("AsyncLocalStorage", () => {
     als.disable();
     expect(snap(() => als.exit(() => als.getStore()))).toBeUndefined();
 
-    const withDefault = new AsyncLocalStorage<string>({ defaultValue: "D" });
+    const withDefault = new AsyncLocalStorage<string | undefined>({ defaultValue: "D" });
     let snap2!: <T>(fn: () => T) => T;
     withDefault.run("Y", () => {
       snap2 = AsyncLocalStorage.snapshot();
@@ -915,7 +918,7 @@ describe("async context passes through", () => {
     const s = new AsyncLocalStorage<string>();
     const server = http2.createServer();
     server.on("stream", stream => {
-      stream.respond({ ":status": 200 });
+      (stream as http2.ServerHttp2Stream).respond({ ":status": 200 });
       stream.end("ok");
     });
     await new Promise<void>(r => server.listen(0, r));
@@ -1337,7 +1340,7 @@ describe("async context passes through", () => {
 
   test("Bun.build plugin", async () => {
     const s = new AsyncLocalStorage<string>();
-    let a = undefined;
+    let a = undefined as string | undefined;
     await s.run("value", async () => {
       return Bun.build({
         entrypoints: [import.meta.path],
@@ -1389,7 +1392,7 @@ describe("async generators", () => {
       yield 1;
       yield 2;
     }
-    const seen: unknown[] = [];
+    const seen: unknown[][] = [];
     await Promise.all([
       als.run("A", async () => {
         for await (const x of gen()) seen.push(["A-loop", x, als.getStore()]);
@@ -1477,6 +1480,63 @@ describe("enterWith() does not leak past the callback that called it", () => {
     expect(exitCode).toBe(0);
   });
 
+  test.concurrent("immediates behind one that throws", async () => {
+    const { stdout, exitCode } = await run(
+      prelude +
+        `
+        process.on("uncaughtException", () => { seen.push("uncaughtException:" + als.getStore()); });
+        setImmediate(() => { als.enterWith("immediate1"); throw new Error("thrown"); });
+        setImmediate(() => { seen.push("immediate2:" + als.getStore()); als.enterWith("immediate2"); throw new Error("thrown"); });
+        setImmediate(() => { seen.push("immediate3:" + als.getStore()); });
+      `,
+    );
+    expect(stdout).toEqual([
+      "uncaughtException:immediate1",
+      "immediate2:undefined",
+      "uncaughtException:immediate2",
+      "immediate3:undefined",
+      "exit:undefined",
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
+  const callbacksBehindModuleBody = {
+    setTimeout: `setTimeout(note, 1);`,
+    setImmediate: `setImmediate(note);`,
+    MessagePort: `const { port1, port2 } = new MessageChannel(); port1.onmessage = () => { port1.close(); note(); }; port2.postMessage(1);`,
+    PerformanceObserver: `new PerformanceObserver(note).observe({ entryTypes: ["mark"] }); performance.mark("mark");`,
+    gzip: `(await import("node:zlib")).gzip("text", note);`,
+    unhandledRejection: `process.once("unhandledRejection", note); Promise.reject(new Error("rejected"));`,
+    "Bun.serve": `const server = Bun.serve({ port: 0, fetch() { note(); return new Response("ok"); } }); fetch(server.url).then(() => server.stop());`,
+  };
+  const ends = { "ends": "", "awaits": "await new Promise(resolve => setTimeout(resolve, 20));" };
+  for (const [callback, source] of Object.entries(callbacksBehindModuleBody)) {
+    for (const [end, rest] of Object.entries(ends)) {
+      test.concurrent(`a module's body that calls enterWith() and then ${end}: ${callback}`, async () => {
+        using dir = tempDir("async-context-of-module-body", {
+          "main.mjs": `
+            import { AsyncLocalStorage } from "node:async_hooks";
+            const als = new AsyncLocalStorage();
+            const note = () => console.log(String(als.getStore()));
+            ${source}
+            als.enterWith("body");
+            ${rest}
+          `,
+        });
+        await using proc = Bun.spawn({
+          cmd: [bunExe(), "main.mjs"],
+          cwd: String(dir),
+          env: bunEnv,
+          stdout: "pipe",
+          stderr: "inherit",
+        });
+        const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+        expect(stdout).toBe("undefined\n");
+        expect(exitCode).toBe(0);
+      });
+    }
+  }
+
   test.concurrent("promise reactions and microtasks run under the frame they captured", async () => {
     const { stdout, exitCode } = await run(
       prelude +
@@ -1546,6 +1606,188 @@ describe("enterWith() does not leak past the callback that called it", () => {
       expect(exitCode).toBe(0);
     },
   );
+});
+
+// As in Node.js, an event from the event loop runs in the context that its object was created in (C), whatever the
+// contexts are that its listener was added in (L) and that the event was caused in (P).
+describe("events run in the context that Node.js runs them in", () => {
+  const cases: Record<string, { source: string; seen: string }> = {
+    MessagePort: {
+      source: `
+        const { port1, port2 } = C(() => new MessageChannel());
+        L(() => {
+          port1.onmessage = () => { see("message")(); port1.close(); };
+        });
+        P(() => port2.postMessage(1));
+      `,
+      seen: "message=C",
+    },
+    "MessagePort of node:worker_threads": {
+      source: `
+        const { MessageChannel } = require("node:worker_threads");
+        const { port1, port2 } = C(() => new MessageChannel());
+        const onMessage = () => { see("message")(); P(() => port2.close()); };
+        L(() => port1.on("message", onMessage).on("close", see("close")));
+        P(() => port2.postMessage(1));
+      `,
+      seen: "message=C close=C",
+    },
+    "MessagePort made in no context": {
+      source: `
+        const { port1, port2 } = new MessageChannel();
+        L(() => {
+          port1.onmessage = ({ data }) => { see("message")(); if (data === 2) port1.close(); };
+        });
+        P(() => { port2.postMessage(1); port2.postMessage(2); });
+      `,
+      seen: "message=undefined message=undefined",
+    },
+    BroadcastChannel: {
+      source: `
+        const a = C(() => new BroadcastChannel("channel")), b = new BroadcastChannel("channel");
+        L(() => {
+          a.onmessage = () => { see("message")(); a.close(); b.close(); };
+        });
+        P(() => b.postMessage(1));
+      `,
+      seen: "message=C",
+    },
+    Worker: {
+      source: `
+        const { Worker } = require("node:worker_threads");
+        const worker = C(() => new Worker("require('node:worker_threads').parentPort.once('message', function (it) { this.postMessage(it) })", { eval: true }));
+        L(() => worker.on("online", see("online")).on("message", see("message")).on("exit", see("exit")));
+        P(() => worker.postMessage(1));
+      `,
+      seen: "online=C message=C exit=C",
+    },
+    "Worker's error": {
+      source: `
+        const { Worker } = require("node:worker_threads");
+        const worker = C(() => new Worker("throw new Error('thrown')", { eval: true }));
+        L(() => worker.on("error", see("error")).on("exit", see("exit")));
+      `,
+      seen: "error=C exit=C",
+    },
+    "Worker's stdout": {
+      source: `
+        const { Worker } = require("node:worker_threads");
+        const worker = C(() => new Worker("console.log(1)", { eval: true, stdout: true }));
+        L(() => worker.stdout.once("data", see("data")));
+      `,
+      seen: "data=C",
+    },
+    "AbortSignal.timeout()": {
+      source: `
+        const signal = C(() => AbortSignal.timeout(5));
+        const done = keepAlive();
+        L(() => signal.addEventListener("abort", () => { see("abort")(); done(); }));
+      `,
+      seen: "abort=C",
+    },
+    "AbortSignal.any()": {
+      source: `
+        const signal = C(() => AbortSignal.timeout(5));
+        const any = P(() => AbortSignal.any([signal]));
+        const done = keepAlive();
+        L(() => any.addEventListener("abort", () => { see("abort")(); done(); }));
+      `,
+      seen: "abort=C",
+    },
+    AbortController: {
+      source: `
+        const controller = C(() => new AbortController());
+        L(() => controller.signal.addEventListener("abort", see("abort")));
+        P(() => controller.abort());
+      `,
+      seen: "abort=P",
+    },
+    PerformanceObserver: {
+      source: `
+        const done = keepAlive();
+        const observer = C(() => new PerformanceObserver(() => { see("entries")(); observer.disconnect(); done(); }));
+        L(() => observer.observe({ entryTypes: ["mark"] }));
+        P(() => performance.mark("a"));
+        C(() => performance.mark("b"));
+      `,
+      seen: "entries=P",
+    },
+    unhandledRejection: {
+      source: `
+        L(() => process.on("unhandledRejection", reason => { see(reason)(); als.enterWith("entered"); }));
+        Promise.reject("first");
+        P(() => Promise.reject("second"));
+        C(async () => { await 1; als.enterWith("later"); throw "third"; });
+      `,
+      seen: "first=undefined second=P third=later",
+    },
+  };
+  if (!isWindows) {
+    cases.signals = {
+      source: `
+        L(() => process.on("SIGUSR2", see("first")));
+        const done = keepAlive();
+        C(() => process.on("SIGUSR2", () => { see("second")(); done(); }));
+        P(() => process.kill(process.pid, "SIGUSR2"));
+      `,
+      seen: "first=L second=L",
+    };
+  }
+  for (const [name, { source, seen }] of Object.entries(cases)) {
+    test.concurrent(name, async () => {
+      const prelude = `
+        const { AsyncLocalStorage } = require("node:async_hooks");
+        const als = new AsyncLocalStorage();
+        const seen = [];
+        const see = name => () => { seen.push(name + "=" + als.getStore()); };
+        const [C, L, P] = ["C", "L", "P"].map(name => callback => als.run(name, callback));
+        const keepAlive = () => { const timer = setInterval(() => {}, 1000); return () => clearInterval(timer); };
+        process.on("exit", () => console.log(seen.join(" ")));
+      `;
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "-e", prelude + source],
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "inherit",
+      });
+      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      expect(stdout).toBe(seen + "\n");
+      expect(exitCode).toBe(0);
+    });
+  }
+});
+
+test.skipIf(isWindows)("a signal keeps no store once its listeners are removed", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+        const { AsyncLocalStorage } = require("node:async_hooks");
+        const als = new AsyncLocalStorage();
+        const stores = ["SIGUSR2", "SIGHUP", "SIGWINCH", "SIGURG", "SIGIO", "SIGTTIN", "SIGTTOU", "SIGCONT"].map(name => {
+          const store = {};
+          als.run(store, () => process.on(name, () => {}));
+          process.removeAllListeners(name);
+          return new WeakRef(store);
+        });
+        const alive = () => stores.filter(it => it.deref()).length;
+        (async () => {
+          for (let i = 0; i < 20 && alive() > 2; i++) {
+            Bun.gc(true);
+            await new Promise(resolve => setTimeout(resolve, 10));
+          }
+          console.log(alive() <= 2);
+        })();
+      `,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout).toBe("true\n");
+  expect(exitCode).toBe(0);
 });
 
 // With a store active, awaiting and .then() must not allocate side objects to
@@ -1621,4 +1863,180 @@ test("exit() and nested run() release the shadowed outer store", async () => {
   // without the fix every store of an affected mode is retained
   for (const n of alive()) expect(n).toBeLessThanOrEqual(N / 2);
   for (const t of timers) clearTimeout(t);
+});
+
+// node runs 'uncaughtException' handlers inside the async context the failing callback was STARTED in:
+// not whatever was current where the exception is finally reported, and not a context the callback
+// entered itself before it threw.
+test("an uncaughtException handler reads the store the callback that threw was started in", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+        const { AsyncLocalStorage } = require("node:async_hooks");
+        const fs = require("node:fs");
+        const { EventEmitter } = require("node:events");
+        const als = new AsyncLocalStorage();
+        const seen = {};
+        // How each callback is scheduled; every one is scheduled inside als.run("outer").
+        const sources = {
+          "process.nextTick": boom => process.nextTick(boom),
+          setTimeout: boom => setTimeout(boom, 1),
+          setImmediate: boom => setImmediate(boom),
+          "fs.readFile callback": boom => fs.readFile(__filename, boom),
+          "an EventEmitter listener, emitted from a timer": boom => { const e = new EventEmitter(); e.on("x", boom); setTimeout(() => e.emit("x"), 1); },
+        };
+        const names = [];
+        for (const name of Object.keys(sources)) names.push(name + ": throws", name + ": throws inside its own run()");
+        // A timer made with no store at all, whose callback enters one and throws there.
+        names.push("setTimeout with no store: throws inside its own run()");
+        process.on("uncaughtException", error => {
+          seen[error.message] = String(als.getStore());
+          if (Object.keys(seen).length === names.length) {
+            console.log(JSON.stringify(seen));
+            process.exit(0);
+          }
+        });
+        for (const [name, schedule] of Object.entries(sources)) {
+          als.run("outer", () => schedule(() => { throw new Error(name + ": throws"); }));
+          als.run("outer", () => schedule(() => als.run("inner", () => { throw new Error(name + ": throws inside its own run()"); })));
+        }
+        setTimeout(() => als.run("inner", () => { throw new Error("setTimeout with no store: throws inside its own run()"); }), 1);
+      `,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  const expected: Record<string, string> = {};
+  for (const name of [
+    "process.nextTick",
+    "setTimeout",
+    "setImmediate",
+    "fs.readFile callback",
+    "an EventEmitter listener, emitted from a timer",
+  ]) {
+    expected[name + ": throws"] = "outer";
+    expected[name + ": throws inside its own run()"] = "outer";
+  }
+  expected["setTimeout with no store: throws inside its own run()"] = "undefined";
+  expect({ stdout: stdout && JSON.parse(stdout), stderr, exitCode }).toEqual({
+    stdout: expected,
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
+// What node does, with no Bun.ModuleGraph anywhere: a server socket's own events arrive in nobody's async
+// context, and a request's events keep the context its socket became ready in.
+test("node:http: socket events of a server and of a client request run in the async context node runs them in", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+        const { AsyncLocalStorage } = require("node:async_hooks");
+        const http = require("node:http");
+        const net = require("node:net");
+        const util = require("node:util");
+        const als = new AsyncLocalStorage();
+        const out = {};
+        const store = () => String(als.getStore());
+
+        // 1. A server started inside a store: what its connections' sockets hear is not in that store.
+        const server = http.createServer((request, response) => {
+          request.socket.on("close", () => { out["server: request.socket 'close'"] = store(); step2(); });
+          response.end("ok");
+        });
+        server.on("upgrade", (request, socket) => {
+          socket.on("data", () => { out["server: upgraded socket 'data'"] = store(); });
+          socket.on("end", () => socket.end());
+          socket.on("close", () => { out["server: upgraded socket 'close'"] = store(); step3(); });
+        });
+        als.run("the store at listen()", () => server.listen(0, "127.0.0.1", () => {
+          // A plain request whose connection closes.
+          const socket = net.connect(server.address().port, "127.0.0.1", () => socket.end("GET / HTTP/1.1\\r\\nHost: x\\r\\nConnection: close\\r\\n\\r\\n"));
+          socket.resume();
+        }));
+        function step2() {
+          // An upgrade: the peer writes, then closes.
+          const socket = net.connect(server.address().port, "127.0.0.1", () => {
+            socket.write("GET / HTTP/1.1\\r\\nHost: x\\r\\nConnection: Upgrade\\r\\nUpgrade: probe\\r\\n\\r\\n");
+            setTimeout(() => { socket.write("hello"); setTimeout(() => socket.end(), 20); }, 20);
+          });
+          socket.resume();
+        }
+
+        // 2. An Agent whose createConnection answers later, from a store of its own: the request's events
+        // keep that one, as in node.
+        function step3() {
+          const agent = new http.Agent();
+          out["util.inspect(agent) mentions ownerFrame"] = util.inspect(agent).includes("ownerFrame");
+          out["own symbols of an Agent"] = Object.getOwnPropertySymbols(agent).map(String).filter(name => name.includes("ownerFrame"));
+          agent.createConnection = (options, callback) => {
+            als.run("the store createConnection answered in", () => setTimeout(() => callback(null, net.connect(options)), 5));
+          };
+          als.run("the requester's store", () => {
+            const request = http.get({ port: server.address().port, host: "127.0.0.1", agent }, response => {
+              out["client: 'response'"] = store();
+              response.resume();
+              response.on("end", () => {
+                console.log(JSON.stringify(out));
+                process.exit(0);
+              });
+            });
+            request.on("socket", () => { out["client: 'socket'"] = store(); });
+          });
+        }
+      `,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout: stdout && JSON.parse(stdout), stderr, exitCode }).toEqual({
+    stdout: {
+      "server: request.socket 'close'": "undefined",
+      "server: upgraded socket 'data'": "undefined",
+      "server: upgraded socket 'close'": "undefined",
+      "util.inspect(agent) mentions ownerFrame": false,
+      "own symbols of an Agent": [],
+      "client: 'socket'": "the store createConnection answered in",
+      "client: 'response'": "the store createConnection answered in",
+    },
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
+test("node:http: 'close' of a server's socket runs in no store when the response that closes the connection waited for 'drain'", async () => {
+  const als = new AsyncLocalStorage<string>();
+  const { promise: storeAtClose, resolve: onClose } = Promise.withResolvers<string>();
+  const server = http.createServer((request, response) => {
+    request.socket.once("close", () => onClose(String(als.getStore())));
+    als.run("the request's store", () => {
+      expect(response.write(Buffer.alloc(3_000_000, "x"))).toBe(false);
+      response.once("drain", () => response.end());
+    });
+  });
+  als.run("the store at listen()", () => server.listen(0, "127.0.0.1"));
+  await once(server, "listening");
+  const client = net.connect((server.address() as net.AddressInfo).port, "127.0.0.1");
+  try {
+    client.resume().write("GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    expect(await storeAtClose).toBe("undefined");
+  } finally {
+    client.destroy();
+    server.close();
+  }
+});
+
+test("AsyncLocalStorage.bind() names the argument when it is not a function", () => {
+  // @ts-expect-error
+  expect(() => AsyncLocalStorage.bind(1)).toThrow(
+    'The "fn" argument must be of type function. Received type number (1)',
+  );
 });

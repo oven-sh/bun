@@ -1,7 +1,20 @@
 import { spawnSync } from "bun";
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isWindows, tempDir, tmpdirSync } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  forEachLine,
+  isASAN,
+  isLinux,
+  isWindows,
+  pathWithGit,
+  tempDir,
+  testsAtOnce,
+  tmpdirSync,
+  untilEveryThreadIs,
+} from "harness";
 import { appendFileSync, writeFileSync } from "node:fs";
+import { availableParallelism } from "node:os";
 import { basename, join } from "node:path";
 
 // Each case spawns a full `bun test` process; give the concurrent group
@@ -21,6 +34,7 @@ const emptyGitConfig = join(tmpdirSync(), "empty.gitconfig");
 writeFileSync(emptyGitConfig, "");
 const gitEnv = {
   ...bunEnv,
+  PATH: pathWithGit(),
   GIT_CONFIG_NOSYSTEM: "1",
   GIT_CONFIG_GLOBAL: emptyGitConfig,
   GIT_AUTHOR_NAME: "Test",
@@ -39,9 +53,6 @@ function git(cwd: string, ...args: string[]) {
 
 function initRepo(cwd: string) {
   git(cwd, "init", "-q");
-  git(cwd, "config", "user.name", "Test");
-  git(cwd, "config", "user.email", "test@example.com");
-  git(cwd, "config", "commit.gpgsign", "false");
   git(cwd, "add", "-A");
   git(cwd, "commit", "-q", "-m", "initial");
 }
@@ -49,11 +60,12 @@ function initRepo(cwd: string) {
 async function runTestChanged(
   cwd: string,
   extra: string[] = [],
+  env: Record<string, string> = {},
 ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
   await using proc = Bun.spawn({
     cmd: [bunExe(), "test", "--changed", ...extra],
     cwd,
-    env: gitEnv,
+    env: { ...gitEnv, ...env },
     stdout: "pipe",
     stderr: "pipe",
     stdin: "ignore",
@@ -71,6 +83,9 @@ function ranFiles(stderr: string, names: string[]): string[] {
 // The --watch test at the end is the slow one; everything else is independent
 // git repos so run them concurrently.
 describe.concurrent("bun test --changed", () => {
+  // On Windows the time goes into starting processes, so more tests at once end no sooner, and each takes longer.
+  if (isWindows) testsAtOnce(2 * availableParallelism());
+
   const fixture = {
     "package.json": JSON.stringify({ name: "changed-test", type: "module" }),
     // a.test.ts -> util.ts -> helper.ts (transitive, two levels)
@@ -168,6 +183,56 @@ describe.concurrent("bun test --changed", () => {
 
     const { stderr, exitCode } = await runTestChanged(String(dir));
     expect(ranFiles(stderr, ["one.test.ts", "two.test.ts", "three.test.ts"])).toEqual(["one.test.ts", "two.test.ts"]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("a file imported under two import attributes selects all importers", async () => {
+    // data.json is two modules in the graph: one per loader.
+    using dir = tempDir("test-changed-two-attributes", {
+      "package.json": JSON.stringify({ name: "two-attributes", type: "module" }),
+      "data.json": `{"v":1}\n`,
+      "one.test.ts": `import { test, expect } from "bun:test";\nimport data from "./data.json";\ntest("one", () => expect(data.v).toBe(1));\n`,
+      "two.test.ts": `import { test, expect } from "bun:test";\nimport text from "./data.json" with { type: "text" };\ntest("two", () => expect(text).toContain("v"));\n`,
+      "three.test.ts": `import { test, expect } from "bun:test";\ntest("three", () => expect(1).toBe(1));\n`,
+    });
+    initRepo(String(dir));
+    appendFileSync(join(String(dir), "data.json"), "\n");
+
+    const { stderr, exitCode } = await runTestChanged(String(dir));
+    expect(ranFiles(stderr, ["one.test.ts", "two.test.ts", "three.test.ts"])).toEqual(["one.test.ts", "two.test.ts"]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("a require() behind NODE_ENV selects the test", async () => {
+    const body = (load: string) => `
+      process.env.NODE_ENV = "production";
+      ${load} require("./prod.js") }
+      test("loads", () => expect(globalThis.loaded).toBe(true));`;
+    using dir = tempDir("test-changed-node-env", {
+      "prod.js": `globalThis.loaded = true;\n`,
+      "if.test.js": body(`if (process.env.NODE_ENV === "production") {`),
+      "switch.test.js": body(`switch (process.env.NODE_ENV) { case "production":`),
+    });
+    initRepo(String(dir));
+    appendFileSync(join(String(dir), "prod.js"), "// touched\n");
+
+    const { stderr, exitCode } = await runTestChanged(String(dir));
+    expect(ranFiles(stderr, ["if.test.js", "switch.test.js"])).toEqual(["if.test.js", "switch.test.js"]);
+    expect(exitCode).toBe(0);
+  });
+
+  test.each(["production", "development"])("loads no other .env files with NODE_ENV=%s", async NODE_ENV => {
+    using dir = tempDir("test-changed-dotenv", {
+      ".env.test": "FROM_TEST=1",
+      ".env.local": "FROM_LOCAL=1",
+      [`.env.${NODE_ENV}`]: "FROM_MODE=1",
+      "a.test.js": `test("a", () => console.log(Object.keys(process.env).filter(key => key.startsWith("FROM_"))));\n`,
+    });
+    initRepo(String(dir));
+    appendFileSync(join(String(dir), "a.test.js"), "// touched\n");
+
+    const { stdout, exitCode } = await runTestChanged(String(dir), [], { NODE_ENV });
+    expect(stdout).toContain(`[ "FROM_TEST" ]`);
     expect(exitCode).toBe(0);
   });
 
@@ -393,6 +458,64 @@ describe.concurrent("bun test --changed", () => {
     expect(ranFiles(stderr, testNames)).toEqual(["alias.test.ts", "relative.test.ts"]);
     expect(exitCode).toBe(0);
   });
+
+  test.skipIf(!isLinux)("a scan that cannot start ends the threads it started", async () => {
+    using dir = tempDir("test-changed-scan-fails", {
+      "a.test.js": `
+import { test } from "bun:test";
+import { readdirSync, readFileSync } from "node:fs";
+const isPool = tid => {
+  try {
+    return readFileSync("/proc/self/task/" + tid + "/comm", "utf8").startsWith("Bun Pool");
+  } catch {
+    return false;
+  }
+};
+test("threads", () => {
+  // The kernel lists a thread for a moment after it is joined.
+  const deadline = performance.now() + 2000;
+  let left;
+  while ((left = readdirSync("/proc/self/task").filter(isPool).length) && performance.now() < deadline);
+  console.log(left);
+});
+`,
+    });
+    initRepo(String(dir));
+    appendFileSync(join(String(dir), "a.test.js"), "// touched\n");
+
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "test", "--changed", "--tsconfig-override", "missing.json"],
+      cwd: String(dir),
+      // The scan's transpiler is left to the exit.
+      env: { ...gitEnv, ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "detect_leaks=0"].filter(Boolean).join(":") },
+      stdout: "pipe",
+      stderr: "pipe",
+      stdin: "ignore",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toContain("failed to build module graph");
+    expect(stdout.trim().split("\n").at(-1)).toBe("0");
+    expect(exitCode).toBe(0);
+  });
+
+  test("a node:vm timeout can interrupt a hot loop", async () => {
+    using dir = tempDir("test-changed-vm-timeout", {
+      "package.json": JSON.stringify({ name: "vm-timeout", type: "module" }),
+      "hot.test.ts": `import { test, expect } from "bun:test";
+import vm from "node:vm";
+test("hot", () => {
+  const code = "let i = 0; function f(x) { return x + 1 } while (true) { i = f(i) }";
+  expect(() => vm.runInNewContext(code, {}, { timeout: 100 })).toThrow("timed out");
+});
+`,
+    });
+    initRepo(String(dir));
+    appendFileSync(join(String(dir), "hot.test.ts"), "// touched\n");
+
+    const { stderr, exitCode } = await runTestChanged(String(dir));
+    expect(stderr).toContain("1 pass");
+    expect(exitCode).toBe(0);
+  });
 });
 
 // On Windows, `bun test --watch` runs as a parent watcher-manager that
@@ -511,6 +634,40 @@ describe.skipIf(isWindows)("bun test --changed --watch", () => {
     proc.kill();
     reader.releaseLock();
   }, 60_000);
+
+  test.skipIf(!isLinux)("editing many test files at once reruns all of them", async () => {
+    const names = Array.from({ length: 12 }, (_, i) => `many-${i}.test.ts`);
+    using dir = tempDir("test-changed-watch-many", {
+      "package.json": JSON.stringify({ name: "watch", type: "module" }),
+      ...Object.fromEntries(names.map(name => [name, `import { test } from "bun:test";\ntest("t", () => {});\n`])),
+    });
+    initRepo(String(dir));
+
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "test", "--changed", "--watch", "--no-clear-screen"],
+      cwd: String(dir),
+      env: gitEnv,
+      stdout: "ignore",
+      stderr: "pipe",
+      stdin: "ignore",
+      killSignal: "SIGKILL",
+    });
+    const lines = forEachLine(proc.stderr);
+    async function nextSummary() {
+      while (true) {
+        const { value, done } = await lines.next();
+        if (done || value.startsWith("Ran ")) return value?.replace(/ \[.*/, "");
+      }
+    }
+    expect(await nextSummary()).toBe("Ran 0 tests across 0 files.");
+
+    // Stopped, so that the watcher gets them in one batch.
+    proc.kill("SIGSTOP");
+    await untilEveryThreadIs("T", proc.pid);
+    for (const name of names) appendFileSync(join(String(dir), name), "// touched\n");
+    proc.kill("SIGCONT");
+    expect(await nextSummary()).toBe("Ran 12 tests across 12 files.");
+  });
 
   test("trigger file path handed to restarted runs has a 128-bit random hex suffix", async () => {
     using dir = tempDir("test-changed-watch-trigger-name", {

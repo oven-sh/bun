@@ -1,32 +1,31 @@
 //! Resolver output and bookkeeping types: `Result`, `MatchResult`, `LoadResult`,
-//! `PathPair`, `PendingResolution`, `DebugLogs`, and friends. These are the
+//! `PathPair`, `DebugLogs`, and friends. These are the
 //! value types the [`crate::Resolver`] state machine produces and threads
 //! through `resolve_without_remapping` / `load_as_file_or_directory`.
 
+use core::ops::{Deref, DerefMut};
 use std::io::Write as _;
 
 use ::bun_ast::import_record as ast;
-use ::bun_install_types::resolver_hooks as Install;
 use bun_alloc as allocators;
 use bun_core::MutableString;
 use bun_sys::Fd as FD;
 
-use crate::dir_info::DirInfoRef;
+use crate::dir_info::DirInfo;
 use crate::options;
 use crate::package_json::PackageJSON;
-use crate::resolver::Dependency;
 
 // NOTE: `Path` in the body is the `'static`-interned variant (paths borrow
 // DirnameStore/FilenameStore). Alias here so the bare-`Path` use sites resolve
 // without a per-site lifetime annotation.
 type Path = crate::fs::Path<'static>;
 
-pub struct PathPair {
-    pub primary: Path,
-    pub secondary: Option<Path>,
+pub struct PathPair<'r> {
+    pub primary: crate::fs::Path<'r>,
+    pub secondary: Option<crate::fs::Path<'r>>,
 }
 
-impl Default for PathPair {
+impl Default for PathPair<'_> {
     fn default() -> Self {
         Self {
             primary: Path::empty(),
@@ -35,47 +34,11 @@ impl Default for PathPair {
     }
 }
 
-pub(crate) struct PathPairIter<'a> {
-    index: u8,
-    ctx: &'a mut PathPair,
-}
-
-impl<'a> PathPairIter<'a> {
-    pub(crate) fn next(&mut self) -> Option<&mut Path> {
-        if let Some(path_) = self.next_() {
-            let p: *mut Path = path_;
-            // SAFETY: `p` is the exclusive `&mut Path` just returned by `next_()`,
-            // coerced to a raw pointer so `self` can be re-borrowed for the
-            // recursive call; `p` is not dereferenced after that call, so no two
-            // live `&mut` into `self.ctx` overlap.
-            unsafe {
-                if (*p).is_disabled {
-                    return self.next();
-                }
-                return Some(&mut *p);
-            }
-        }
-        None
-    }
-
-    fn next_(&mut self) -> Option<&mut Path> {
-        let ind = self.index;
-        self.index = self.index.saturating_add(1);
-
-        match ind {
-            0 => Some(&mut self.ctx.primary),
-            1 => self.ctx.secondary.as_mut(),
-            _ => None,
-        }
-    }
-}
-
-impl PathPair {
-    pub(crate) fn iter(&mut self) -> PathPairIter<'_> {
-        PathPairIter {
-            ctx: self,
-            index: 0,
-        }
+impl<'r> PathPair<'r> {
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut crate::fs::Path<'r>> {
+        core::iter::once(&mut self.primary)
+            .chain(&mut self.secondary)
+            .filter(|path| !path.is_disabled)
     }
 }
 
@@ -85,12 +48,13 @@ impl PathPair {
 // `result.primary_side_effects_data = loader.side_effects()` type-checks.
 use bun_ast::SideEffects;
 
-pub struct Result {
-    pub path_pair: PathPair,
+pub struct Result<'r> {
+    pub path_pair: PathPair<'r>,
 
     pub jsx: options::jsx::Pragma,
+    pub ts_config: bun_options_types::tsconfig::TSConfig,
 
-    pub package_json: Option<*const PackageJSON>,
+    pub package_json: Option<&'static PackageJSON>,
 
     // If present, any ES6 imports to this file can be considered to have no side
     // effects. This means they should be removed if unused.
@@ -108,11 +72,12 @@ pub struct Result {
     pub flags: ResultFlags,
 }
 
-impl Default for Result {
+impl Default for Result<'_> {
     fn default() -> Self {
         Self {
             path_pair: PathPair::default(),
             jsx: options::jsx::Pragma::default(),
+            ts_config: Default::default(),
             package_json: None,
             primary_side_effects_data: SideEffects::HasSideEffects,
             module_type: options::ModuleType::Unknown,
@@ -131,12 +96,6 @@ bitflags::bitflags! {
         const IS_EXTERNAL = 1 << 0;
         const REWRITE_IMPORT_PATH = 1 << 1;
         const IS_STANDALONE_MODULE = 1 << 2;
-        // This is true when the package was loaded from within the node_modules directory.
-        const IS_FROM_NODE_MODULES = 1 << 3;
-        const EMIT_DECORATOR_METADATA = 1 << 5;
-        const EXPERIMENTAL_DECORATORS = 1 << 6;
-        /// tsconfig `"useDefineForClassFields": false` was set explicitly.
-        const SET_SEMANTICS_FOR_CLASS_FIELDS = 1 << 7;
     }
 }
 
@@ -182,68 +141,24 @@ impl ResultFlags {
     pub(crate) fn is_standalone_module(self) -> bool {
         self.contains(Self::IS_STANDALONE_MODULE)
     }
-    #[inline]
-    pub(crate) fn is_from_node_modules(self) -> bool {
-        self.contains(Self::IS_FROM_NODE_MODULES)
-    }
-    #[inline]
-    pub(crate) fn set_is_from_node_modules(&mut self, v: bool) {
-        self.set(Self::IS_FROM_NODE_MODULES, v)
-    }
-    #[inline]
-    pub fn emit_decorator_metadata(self) -> bool {
-        self.contains(Self::EMIT_DECORATOR_METADATA)
-    }
-    #[inline]
-    pub(crate) fn set_emit_decorator_metadata(&mut self, v: bool) {
-        self.set(Self::EMIT_DECORATOR_METADATA, v)
-    }
-    #[inline]
-    pub fn experimental_decorators(self) -> bool {
-        self.contains(Self::EXPERIMENTAL_DECORATORS)
-    }
-    #[inline]
-    pub(crate) fn set_experimental_decorators(&mut self, v: bool) {
-        self.set(Self::EXPERIMENTAL_DECORATORS, v)
-    }
-    /// Effective `useDefineForClassFields`; `false` only when tsconfig set it to `false`.
-    #[inline]
-    pub fn use_define_for_class_fields(self) -> bool {
-        !self.contains(Self::SET_SEMANTICS_FOR_CLASS_FIELDS)
-    }
-    #[inline]
-    pub(crate) fn set_use_define_for_class_fields(&mut self, v: bool) {
-        self.set(Self::SET_SEMANTICS_FOR_CLASS_FIELDS, !v)
-    }
 }
 
-pub enum ResultUnion {
-    Success(Result),
+#[expect(clippy::large_enum_variant, reason = "`Success` is the common case")]
+pub enum ResultUnion<'r> {
+    Success(Result<'r>),
     Failure(crate::Error),
-    Pending(PendingResolution),
     NotFound,
 }
 
-impl Result {
-    /// Read-only view of the `package_json` field. It stores `Option<*const _>`
-    /// (rather than `Option<&'static _>`) so [`Default`] / zeroed-init stays
-    /// bit-valid. Takes the `Copy` field, not `&self`, so a site that already
-    /// borrows `self` mutably (e.g. while iterating `path_pair`) can read it.
-    /// Single deref site for the ARENA-backed pointer — same invariant as
-    /// [`dir_info::DirInfo::package_json`].
-    #[inline]
-    pub(crate) fn deref_package_json(
-        ptr: Option<*const PackageJSON>,
-    ) -> Option<&'static PackageJSON> {
-        // SAFETY: ARENA — every `*const PackageJSON` stored in
-        // `Result::package_json` is interned in the resolver's process-lifetime
-        // PackageJSON cache (or a `'static` fallback-module literal); never
-        // freed while a `Result` is live (see LIFETIMES.tsv). No
-        // `&mut PackageJSON` is ever materialized concurrently with a read.
-        ptr.map(|p| unsafe { &*p })
+impl<'r> Result<'r> {
+    pub(crate) fn external(path: &'r [u8]) -> ResultUnion<'r> {
+        let mut result = Result::default();
+        result.path_pair.primary = crate::fs::Path::init(path);
+        result.flags = ResultFlags::IS_EXTERNAL;
+        ResultUnion::Success(result)
     }
 
-    pub fn path(&mut self) -> Option<&mut Path> {
+    pub fn path(&mut self) -> Option<&mut crate::fs::Path<'r>> {
         if !self.path_pair.primary.is_disabled {
             return Some(&mut self.path_pair.primary);
         }
@@ -257,7 +172,7 @@ impl Result {
         None
     }
 
-    pub fn path_const(&self) -> Option<&Path> {
+    pub fn path_const(&self) -> Option<&crate::fs::Path<'r>> {
         if !self.path_pair.primary.is_disabled {
             return Some(&self.path_pair.primary);
         }
@@ -273,33 +188,12 @@ impl Result {
 }
 
 pub struct DirEntryResolveQueueItem {
-    pub(crate) result: allocators::Result,
-    // NOTE: `RawSlice<u8>` (not `&'static [u8]`) — these point into the
-    // threadlocal `dir_info_uncached_path` buffer and are consumed before
-    // `dir_info_cached_maybe_log` returns. `RawSlice` is `repr(transparent)`
-    // over `*const [u8]` so the bit-level zero-init invariant for `Bufs` is
-    // unchanged (the array slot is `MaybeUninit`-wrapped), and read sites use
-    // safe `.slice()` instead of an open-coded raw-ptr deref.
-    pub(crate) unsafe_path: bun_ptr::RawSlice<u8>,
-    pub(crate) safe_path: bun_ptr::RawSlice<u8>,
+    pub(crate) result: allocators::OnceResult<DirInfo>,
+    /// The directory is the first `path_len` bytes of the input path.
+    pub(crate) path_len: usize,
+    /// Empty, or a `DirEntry::dir` from the dirname store.
+    pub(crate) safe_path: &'static [u8],
     pub(crate) fd: FD,
-}
-
-// `bun_alloc::Result` doesn't derive Clone (yet); all its fields are Copy, so
-// hand-roll Clone here for the queue-item move at `dir_info_cached`.
-impl Clone for DirEntryResolveQueueItem {
-    fn clone(&self) -> Self {
-        Self {
-            result: allocators::Result {
-                hash: self.result.hash,
-                index: self.result.index,
-                status: self.result.status,
-            },
-            unsafe_path: self.unsafe_path,
-            safe_path: self.safe_path,
-            fd: self.fd,
-        }
-    }
 }
 
 pub struct DebugLogs {
@@ -315,24 +209,24 @@ pub enum FlushMode {
 }
 
 impl DebugLogs {
-    pub fn init() -> core::result::Result<DebugLogs, bun_alloc::AllocError> {
-        let mutable = MutableString::init(0)?;
-        Ok(DebugLogs {
+    pub fn init() -> DebugLogs {
+        let mutable = MutableString::init(0);
+        DebugLogs {
             what: Vec::new(),
             indent: mutable,
             notes: Vec::new(),
-        })
+        }
     }
 
     // deinit → Drop (only frees `notes`)
 
     #[cold]
-    pub(crate) fn increase_indent(&mut self) {
-        self.indent.append(b" ").expect("unreachable");
+    fn increase_indent(&mut self) {
+        self.indent.append(b" ");
     }
 
     #[cold]
-    pub(crate) fn decrease_indent(&mut self) {
+    fn decrease_indent(&mut self) {
         let new_len = self.indent.list.len() - 1;
         self.indent.list.truncate(new_len);
     }
@@ -362,15 +256,52 @@ impl DebugLogs {
     }
 }
 
+pub(crate) trait HasDebugLogs {
+    fn debug_logs(&mut self) -> Option<&mut DebugLogs>;
+}
+
+/// `&mut T`, whose debug logs are indented until this drops.
+#[must_use]
+pub(crate) struct Indented<'a, T: HasDebugLogs>(&'a mut T);
+
+impl<'a, T: HasDebugLogs> Indented<'a, T> {
+    pub(crate) fn new(target: &'a mut T) -> Self {
+        if let Some(debug) = target.debug_logs() {
+            debug.increase_indent();
+        }
+        Self(target)
+    }
+}
+
+impl<T: HasDebugLogs> Deref for Indented<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        self.0
+    }
+}
+
+impl<T: HasDebugLogs> DerefMut for Indented<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.0
+    }
+}
+
+impl<T: HasDebugLogs> Drop for Indented<'_, T> {
+    fn drop(&mut self) {
+        if let Some(debug) = self.0.debug_logs() {
+            debug.decrease_indent();
+        }
+    }
+}
+
 pub struct MatchResult {
-    pub(crate) path_pair: PathPair,
+    pub(crate) path_pair: PathPair<'static>,
     pub(crate) dirname_fd: FD,
     pub(crate) file_fd: FD,
-    pub(crate) is_node_module: bool,
-    pub(crate) package_json: Option<*const PackageJSON>,
-    pub(crate) dir_info: Option<DirInfoRef>,
-    pub(crate) module_type: options::ModuleType,
-    pub(crate) is_external: bool,
+    pub(crate) package_json: Option<&'static PackageJSON>,
+    pub(crate) external_kind: ExternalKind,
+    /// The "browser" map of its package led to it.
+    pub(crate) is_remapped: bool,
 }
 
 impl Default for MatchResult {
@@ -379,11 +310,9 @@ impl Default for MatchResult {
             path_pair: PathPair::default(),
             dirname_fd: FD::INVALID,
             file_fd: FD::INVALID,
-            is_node_module: false,
             package_json: None,
-            dir_info: None,
-            module_type: options::ModuleType::Unknown,
-            is_external: false,
+            external_kind: ExternalKind::NotExternal,
+            is_remapped: false,
         }
     }
 }
@@ -392,12 +321,11 @@ impl Default for MatchResult {
 /// payload (~300 bytes) is written through an `out: &mut MatchResult` parameter
 /// instead of being moved by value through every nested level. **`out` is only
 /// valid to read when the returned status is `Success`**; on `NotFound` /
-/// `Pending` / `Failure` it may hold partially-written state from an earlier
+/// `Failure` it may hold partially-written state from an earlier
 /// attempt and must be ignored.
 pub enum MatchStatus {
     NotFound,
     Success,
-    Pending(Box<PendingResolution>),
     Failure(crate::Error),
 }
 
@@ -406,35 +334,6 @@ impl MatchStatus {
     pub(crate) fn is_success(&self) -> bool {
         matches!(self, MatchStatus::Success)
     }
-}
-
-pub struct PendingResolution {
-    pub esm: crate::package_json::PackageExternal,
-    pub dependency: Dependency::Version,
-    pub root_dependency_id: Install::DependencyID,
-    pub import_record_id: u32,
-    pub string_buf: Vec<u8>,
-    pub tag: PendingResolutionTag,
-}
-
-impl Default for PendingResolution {
-    fn default() -> Self {
-        Self {
-            esm: Default::default(),
-            dependency: Default::default(),
-            root_dependency_id: Install::INVALID_PACKAGE_ID,
-            import_record_id: u32::MAX,
-            string_buf: Vec::new(),
-            tag: PendingResolutionTag::Download,
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum PendingResolutionTag {
-    Download,
-    Resolve,
-    Done,
 }
 
 pub struct LoadResult {

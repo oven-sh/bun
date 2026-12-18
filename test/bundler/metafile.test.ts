@@ -1,11 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import { tempDir } from "harness";
+import { statSync } from "node:fs";
+import { basename, isAbsolute, join } from "node:path";
 
 // Type definitions for metafile structure
 interface MetafileImport {
   path: string;
   kind: string;
   original?: string;
+  entryPoint?: string;
   external?: boolean;
   with?: { type: string };
 }
@@ -52,6 +55,16 @@ describe("bundler metafile", () => {
     expect(typeof metafile.inputs).toBe("object");
     expect(metafile.outputs).toBeDefined();
     expect(typeof metafile.outputs).toBe("object");
+  });
+
+  test("a module that the browser field disables is an input", async () => {
+    using dir = tempDir("metafile-disabled", {
+      "package.json": `{ "browser": { "ws": false } }`,
+      "index.js": `import { a } from "ws"; console.log(a);`,
+    });
+    const { inputs } = (await Bun.build({ entrypoints: [`${dir}/index.js`], metafile: true })).metafile as Metafile;
+    expect(Object.values(inputs).flatMap(input => input.imports.map(it => it.path))).toEqual(["(disabled):ws"]);
+    expect(inputs["(disabled):ws"]).toMatchObject({ bytes: 0, imports: [] });
   });
 
   test("metafile inputs contain file metadata", async () => {
@@ -383,6 +396,56 @@ describe("bundler metafile", () => {
     expect(jsonImport!.with!.type).toBe("json");
   });
 
+  test("metafile has the attributes as they are written", async () => {
+    using dir = tempDir("metafile-written-attributes", {
+      "entry.js": `
+        export { default } from "./a.txt" with { type: "bytes" };
+        import "external" with { type: "css", '"': "é" };
+        import("external", { with: { a: "b" } });`,
+      "a.txt": "a",
+    });
+    const { metafile } = await Bun.build({ entrypoints: [`${dir}/entry.js`], external: ["external"], metafile: true });
+    expect(Object.values(metafile!.inputs).flatMap(input => input.imports.map(imp => imp.with))).toEqual([
+      { type: "bytes" },
+      { type: "css", '"': "é" },
+      { a: "b" },
+    ]);
+  });
+
+  // Like esbuild: only a file that is in the build under two loaders gets the
+  // attribute in its name. A lone `with { type }` import keeps the plain name.
+  test("metafile names one file under two import attributes apart", async () => {
+    using dir = tempDir("metafile-two-import-attributes", {
+      "entry.js": `
+        import obj from "./data.json";
+        import text from "./data.json" with { type: "text" };
+        import readme from "./README.md" with { type: "text" };
+        console.log(obj, text, readme);
+      `,
+      "data.json": `{"key": "value"}`,
+      "README.md": `# hi`,
+    });
+
+    const result = await Bun.build({
+      entrypoints: [`${dir}/entry.js`],
+      metafile: true,
+    });
+    expect(result.success).toBe(true);
+
+    const { inputs, outputs } = result.metafile as Metafile;
+    const name = (key: string) => key.split(/[\\/]/).pop()!;
+    const names = ["README.md", "data.json", "data.json with { type: 'text' }", "entry.js"];
+    expect(Object.keys(inputs).map(name).sort()).toEqual(names);
+    expect(Object.keys(Object.values(outputs)[0].inputs).map(name).sort()).toEqual(names);
+
+    const entry = Object.entries(inputs).find(([key]) => name(key) === "entry.js")![1];
+    expect(entry.imports.map(imp => [name(imp.path), imp.with?.type, imp.path in inputs])).toEqual([
+      ["data.json", "json", true],
+      ["data.json with { type: 'text' }", "text", true],
+      ["README.md", "text", true],
+    ]);
+  });
+
   test("metafile tracks require-call imports", async () => {
     using dir = tempDir("metafile-require-test", {
       "entry.js": `const foo = require("./foo.js"); console.log(foo);`,
@@ -456,6 +519,96 @@ describe("bundler metafile", () => {
     const outputs = (result.metafile as Metafile).outputs as Record<string, MetafileOutput>;
     const outputPaths = Object.keys(outputs);
     expect(outputPaths).toContain(dynamicImport!.path);
+  });
+
+  describe.each(["browser", "bun"] as const)("target %s", target => {
+    test.each([
+      { kind: "dynamic-import", call: `import("./lazy.js").then(m => console.log(m.value))` },
+      ...(target === "bun"
+        ? [{ kind: "require-call", call: `export const load = () => require("./lazy.js").value` }]
+        : []),
+    ])("metafile names the input a split $kind loads as entryPoint", async ({ kind, call }) => {
+      using dir = tempDir("metafile-split-import-test", {
+        "entry.js": `import { shared } from "./shared.js"; console.log(shared); ${call};`,
+        "lazy.js": `import { shared } from "./shared.js"; export const value = shared + 1;`,
+        "shared.js": `export const shared = 123;`,
+      });
+
+      const result = await Bun.build({
+        entrypoints: [`${dir}/entry.js`],
+        metafile: true,
+        splitting: true,
+        target,
+      });
+
+      expect(result.success).toBe(true);
+      const { inputs, outputs } = result.metafile as Metafile;
+      const [lazyInput] = Object.keys(inputs).filter(path => path.endsWith("lazy.js"));
+      const [entryInput] = Object.keys(inputs).filter(path => path.endsWith("entry.js"));
+      const [lazyOutput] = Object.keys(outputs).filter(path => outputs[path].entryPoint === lazyInput);
+      expect(lazyInput).toBeString();
+      expect(lazyOutput).toMatch(/^\.\/chunk-[a-z0-9]+\.js$/);
+      expect(inputs[entryInput].imports.filter(imp => imp.kind === kind)).toEqual([
+        { path: lazyOutput, kind, original: "./lazy.js", entryPoint: lazyInput, external: true },
+      ]);
+      // A static import has no chunk of its own to name.
+      expect(inputs[entryInput].imports.filter(imp => imp.kind === "import-statement")).toEqual([
+        {
+          path: Object.keys(inputs).find(path => path.endsWith("shared.js"))!,
+          kind: "import-statement",
+          original: "./shared.js",
+        },
+      ]);
+    });
+  });
+
+  test("metafile names the same input as entryPoint when two entry points import() it", async () => {
+    using dir = tempDir("metafile-split-import-two-entries", {
+      "a.js": `import("./lazy.js").then(m => console.log("a", m.value));`,
+      "b.js": `import("./lazy.js").then(m => console.log("b", m.value));`,
+      "lazy.js": `export const value = 1;`,
+    });
+    const result = await Bun.build({
+      entrypoints: [`${dir}/a.js`, `${dir}/b.js`],
+      metafile: true,
+      splitting: true,
+    });
+    expect(result.success).toBe(true);
+    const { inputs } = result.metafile as Metafile;
+    const input = (name: string) => Object.keys(inputs).find(path => path.endsWith(name))!;
+    const split = (name: string) =>
+      inputs[input(name)].imports.filter(imp => imp.kind === "dynamic-import").map(imp => imp.entryPoint);
+    expect({ a: split("a.js"), b: split("b.js") }).toEqual({ a: [input("lazy.js")], b: [input("lazy.js")] });
+  });
+
+  test("metafile lists a file that the server and an HTML page share once, with the imports of both", async () => {
+    using dir = tempDir("metafile-shared-with-page", {
+      "main.ts": `import page from "./page.html"; import { side } from "./shared"; console.log(page, side);`,
+      "page.html": `<script type="module" src="./app.ts"></script>`,
+      "app.ts": `import { side } from "./shared"; console.log(side);`,
+      "shared.ts": `export { side } from "lib";`,
+      "node_modules/lib/package.json": JSON.stringify({
+        name: "lib",
+        exports: { browser: "./browser.js", default: "./server.js" },
+      }),
+      "node_modules/lib/browser.js": `export const side = "browser";`,
+      "node_modules/lib/server.js": `export const side = "server";`,
+    });
+    const result = await Bun.build({
+      entrypoints: [`${dir}/main.ts`],
+      outdir: `${dir}/out`,
+      target: "bun",
+      metafile: "meta.json",
+    });
+    expect(result.success).toBe(true);
+    const json = await Bun.file(`${dir}/out/meta.json`).text();
+    const { inputs } = JSON.parse(json) as Metafile;
+    const keys = Object.keys(inputs);
+    const inputKeyCount = json.slice(0, json.indexOf('"outputs"')).match(/^    "[^"]+": \{$/gm)!.length;
+    expect(inputKeyCount).toBe(keys.length);
+    const shared = inputs[keys.find(path => path.endsWith("shared.ts"))!];
+    const libFiles = shared.imports.map(({ path }) => path.slice(path.lastIndexOf("/") + 1));
+    expect(libFiles.sort()).toEqual(["browser.js", "server.js"]);
   });
 
   test("metafile includes cssBundle for CSS outputs", async () => {
@@ -614,6 +767,195 @@ describe("bundler metafile", () => {
   });
 });
 
+describe.concurrent("metafile outputs", () => {
+  async function build(files: Record<string, string | Buffer>, ...args: string[]) {
+    using dir = tempDir("metafile-outputs", files);
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "build",
+        "--outdir=out",
+        "--asset-naming=[name].[ext]",
+        "--metafile=m.json",
+        "--metafile-md=m.md",
+        ...args,
+      ],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    expect(await Promise.all([proc.stderr.text(), proc.exited])).toEqual(["", 0]);
+    const json = await Bun.file(`${dir}/m.json`).text();
+    return { ...(JSON.parse(json) as Metafile), json, markdown: await Bun.file(`${dir}/m.md`).text() };
+  }
+
+  test("assets", async () => {
+    const { inputs, outputs, markdown } = await build(
+      {
+        "a.js": `import x from "./x.png"; import "./y.copy"; import "./a.css"; console.log(x);`,
+        "a.css": `a { background: url(big.png) }`,
+        "x.png": "12345",
+        "y.copy": "123",
+        "big.png": Buffer.alloc(200_000),
+      },
+      "a.js",
+      "--loader=.copy:copy",
+      "--public-path=/a/long/public/path/",
+      "--minify-whitespace",
+    );
+    expect([inputs["x.png"].bytes, inputs["y.copy"].bytes]).toEqual([5, 3]);
+    expect(outputs["./x.png"]).toEqual({
+      bytes: 5,
+      inputs: { "x.png": { bytesInOutput: 5 } },
+      imports: [],
+      exports: [],
+    });
+    // Pages preload the imports of an output as modules.
+    expect([outputs["./a.js"].imports, outputs["./a.css"].imports]).toEqual([[], []]);
+    expect(outputs["./a.js"].inputs["x.png"].bytesInOutput).toBe(`var x_default="/a/long/public/path/x.png";`.length);
+    expect(outputs["./a.css"].inputs["a.css"].bytesInOutput).toBe(outputs["./a.css"].bytes - "\n".length);
+    expect(markdown).not.toMatch(/Loads these chunks|Code-split chunks/);
+  });
+
+  test("an output of a bundle only imports other outputs", async () => {
+    const { outputs } = await build(
+      {
+        "a.ts": `import "a"; require("b"); import("c");`,
+        "b.css": `@import "https://example.com/a.css" print; a { background: url(https://example.com/b.png) }`,
+      },
+      ...["a.ts", "b.css", "--packages=external", "--target=node"],
+    );
+    expect([outputs["./a.js"].imports, outputs["./b.css"].imports]).toEqual([[], []]);
+    expect(Object.keys(outputs["./b.css"].inputs)).toEqual(["b.css"]);
+  });
+
+  test("identical assets are one output", async () => {
+    const files = { "a.js": `f(require("./b/x.png"), require("./c/x.png"))`, "b/x.png": "x", "c/x.png": "x" };
+    expect((await build(files, "a.js")).json.match(/"\.\/x\.png":/g)).toHaveLength(1);
+  });
+
+  test.each(["file", "copy"])("--no-bundle lists an asset of the %s loader", async loader => {
+    const { inputs, outputs } = await build({ "a.png": "abc" }, "a.png", "--no-bundle", `--loader=.png:${loader}`);
+    expect(inputs).toEqual({ "a.png": { bytes: 3, imports: [] } });
+    expect(outputs).toEqual({
+      "./a.png": { bytes: 3, inputs: { "a.png": { bytesInOutput: 3 } }, imports: [], exports: [], entryPoint: "a.png" },
+    });
+  });
+
+  test("--no-bundle", async () => {
+    const files = { "a.js": `import a from "./x";\nexport let b = import("y");\n`, "b.css": `@import "z";\n` };
+    const { inputs, outputs } = await build(files, "a.js", "b.css", "--no-bundle");
+    expect(inputs).toEqual({ "a.js": { bytes: 49, imports: [] }, "b.css": { bytes: 13, imports: [] } });
+    expect(outputs["./a.js"]).toEqual({
+      bytes: 49,
+      inputs: { "a.js": { bytesInOutput: 49 } },
+      imports: [
+        { path: "./x", kind: "import-statement", external: true },
+        { path: "y", kind: "dynamic-import", external: true },
+      ],
+      exports: ["b"],
+      entryPoint: "a.js",
+    });
+    expect(outputs["./b.css"].imports).toEqual([{ path: "z", kind: "import-rule", external: true }]);
+  });
+
+  test.each(['"', "\t"])("%j in the name of a chunk is escaped", async char => {
+    using dir = tempDir("metafile-chunk-name", { "a.js": `import("./b.js")`, "b.js": `f()` });
+    const { metafile } = await Bun.build({
+      entrypoints: [join(String(dir), "a.js")],
+      splitting: true,
+      metafile: true,
+      naming: { chunk: `x${char}[name].[ext]` },
+    });
+    const chunk = `./x${char}b.js`;
+    for (const files of [metafile!.inputs, metafile!.outputs]) {
+      expect(Object.values(files).flatMap(file => file.imports)).toMatchObject([{ path: chunk }]);
+    }
+    expect(Object.keys(metafile!.outputs)).toContain(chunk);
+  });
+
+  test("a copied entry point has an entryPoint", async () => {
+    const files = { "a.png": "a", "b.png": "b", "c.js": `import "./b.png"` };
+    const { outputs } = await build(files, "a.png", "c.js", "--loader=.png:copy");
+    expect([outputs["./a.png"].entryPoint, outputs["./b.png"].entryPoint]).toEqual(["a.png", undefined]);
+  });
+
+  test("a CSS module entry point exports its class names", async () => {
+    const { outputs } = await build({ "a.module.css": `.x { top: 0 } .y { left: 0 }` }, "a.module.css");
+    expect(outputs["./a.module.css"].exports).toEqual(["default", "x", "y"]);
+  });
+
+  test("absPaths", async () => {
+    using dir = tempDir("metafile-abs", {
+      "a.js": `import "./a.css"; import("./b.js"); import("ext");`,
+      "b.js": `f()`,
+      "a.css": `a { top: 0 }`,
+    });
+    const abs = (path: string) => join(String(dir), path);
+    const options = {
+      entrypoints: [abs("a.js")],
+      outdir: abs("out"),
+      splitting: true,
+      external: ["ext"],
+      naming: { chunk: "[name].[ext]" },
+      metafile: true,
+    };
+    const { inputs, outputs } = (await Bun.build({ ...options, absPaths: ["log", "metafile"] })).metafile!;
+    expect(inputs[abs("a.js")].imports.map(it => it.path)).toEqual([abs("a.css"), abs("out/b.js"), "ext"]);
+    expect(outputs[abs("out/a.js")]).toMatchObject({
+      inputs: { [abs("a.js")]: {} },
+      imports: [{ path: abs("out/b.js") }],
+      entryPoint: abs("a.js"),
+      cssBundle: abs("out/a.css"),
+    });
+    expect(await Bun.file(abs("out/b.js")).text()).not.toContain(` ${abs("b.js")}`);
+
+    await Bun.build({ ...options, absPaths: ["code"] });
+    expect(await Bun.file(abs("out/b.js")).text()).toContain(` ${abs("b.js")}`);
+    expect(await Bun.file(abs("out/a.css")).text()).toContain(` ${abs("a.css")}`);
+    expect(() => Bun.build({ ...options, absPaths: ["x" as any] })).toThrow(
+      `absPaths can only contain "code", "log", "metafile"`,
+    );
+  });
+
+  test("absPaths keeps modules apart that differ by a suffix", async () => {
+    using dir = tempDir("metafile-abs-suffix", { "a.js": `import "./b.js?v=1"; import "./b.js?v=2";`, "b.js": `f()` });
+    const [a, ...b] = ["a.js", "b.js?v=1", "b.js?v=2"].map(path => join(String(dir), path));
+    const { inputs, outputs } = (await Bun.build({ entrypoints: [a], metafile: true, absPaths: ["metafile"] }))
+      .metafile!;
+    expect(Object.keys(inputs).sort()).toEqual([a, ...b]);
+    expect(inputs[a].imports.map(it => it.path)).toEqual(b);
+    expect(Object.keys(Object.values(outputs)[0].inputs).sort()).toEqual([a, ...b]);
+  });
+
+  test("--abs-paths keeps modules apart that differ by their type", async () => {
+    const files = {
+      "a.js": `
+        import b from "./b.json";
+        import text from "./b.json" with { type: "text" };
+        import c from "./c.json" with { type: "text" };
+        f(b, text, c, import("./d.js#x"));`,
+      "b.json": `1`,
+      "c.json": `2`,
+      "d.js": `f()`,
+    };
+    const { inputs, outputs } = await build(files, "a.js", "--abs-paths=metafile", "--splitting");
+    const names = (paths: string[]) =>
+      paths
+        .filter(isAbsolute)
+        .map(path => basename(path))
+        .sort();
+    expect(names(Object.keys(inputs))).toEqual(["a.js", "b.json", "b.json with { type: 'text' }", "c.json", "d.js#x"]);
+    expect(names(Object.values(outputs).flatMap(it => it.entryPoint ?? []))).toEqual(["a.js", "d.js#x"]);
+  });
+
+  test.each([[[]], [["--no-bundle"]]])("--abs-paths %j", async flags => {
+    const { inputs, outputs } = await build({ "a.js": `f()` }, "a.js", "--abs-paths=code,metafile", ...flags);
+    expect([...Object.keys(inputs), ...Object.keys(outputs)].map(isAbsolute)).toEqual([true, true]);
+  });
+});
+
 describe("Bun.build metafile option variants", () => {
   test("metafile: string writes JSON to file path", async () => {
     using dir = tempDir("metafile-string-path", {
@@ -624,7 +966,7 @@ describe("Bun.build metafile option variants", () => {
     const result = await Bun.build({
       entrypoints: [`${dir}/entry.js`],
       outdir: `${dir}/dist`,
-      metafile: "output-meta.json",
+      metafile: "output-meta.json" as any,
     });
 
     expect(result.success).toBe(true);
@@ -655,7 +997,7 @@ describe("Bun.build metafile option variants", () => {
     const result = await Bun.build({
       entrypoints: [`${dir}/main.js`],
       outdir: `${dir}/dist`,
-      metafile: { json: "custom-meta.json" },
+      metafile: { json: "custom-meta.json" } as any,
     });
 
     expect(result.success).toBe(true);
@@ -679,7 +1021,7 @@ describe("Bun.build metafile option variants", () => {
     const result = await Bun.build({
       entrypoints: [`${dir}/app.js`],
       outdir: `${dir}/dist`,
-      metafile: { markdown: "analysis.md" },
+      metafile: { markdown: "analysis.md" } as any,
     });
 
     expect(result.success).toBe(true);
@@ -711,7 +1053,7 @@ describe("Bun.build metafile option variants", () => {
       metafile: {
         json: "meta.json",
         markdown: "meta.md",
-      },
+      } as any,
     });
 
     expect(result.success).toBe(true);
@@ -787,7 +1129,7 @@ describe("Bun.build metafile option variants", () => {
     const result = await Bun.build({
       entrypoints: [`${dir}/test.js`],
       outdir: `${dir}/dist`,
-      metafile: { markdown: "meta.md" },
+      metafile: { markdown: "meta.md" } as any,
     });
 
     expect(result.success).toBe(true);
@@ -1088,6 +1430,68 @@ describe("bun build --metafile-md", () => {
     expect(content).toContain("require-call");
   });
 
+  test("markdown reports a split import() / require() as an import of the input it loads", async () => {
+    using dir = tempDir("metafile-md-split-imports", {
+      "entry.js": `
+        import("./lazy.js").then(m => console.log(m.value));
+        import("external-pkg").then(m => console.log(m));
+        export const load = () => require("./required.js").value;
+      `,
+      "lazy.js": `export const value = 1;`,
+      "required.js": `export const value = 2;`,
+    });
+
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "build",
+        "entry.js",
+        "--metafile-md",
+        "--outdir=dist",
+        "--splitting",
+        "--target=bun",
+        "--external=external-pkg",
+      ],
+      env: bunEnv,
+      cwd: String(dir),
+      stderr: "pipe",
+      stdout: "pipe",
+    });
+
+    const [, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+    expect(stderr).toBe("");
+    expect(exitCode).toBe(0);
+
+    const lines = (await Bun.file(`${dir}/meta.md`).text()).split("\n");
+
+    // lazy.js and required.js are bundled into chunks of their own. Only external-pkg is external.
+    expect(lines.filter(line => /^\[(IMPORT|EXTERNAL):/.test(line))).toEqual([
+      "[IMPORT: entry.js -> lazy.js]",
+      "[EXTERNAL: entry.js imports external-pkg]",
+      "[IMPORT: entry.js -> required.js]",
+    ]);
+    expect(lines.filter(line => line.startsWith("[IMPORTED_BY:")).sort()).toEqual([
+      "[IMPORTED_BY: lazy.js <- entry.js]",
+      "[IMPORTED_BY: required.js <- entry.js]",
+    ]);
+    expect(lines.filter(line => line.includes("External imports"))).toEqual(["| External imports | 1 |"]);
+
+    // The module graph lists the same edges.
+    expect(lines.filter(line => line.startsWith("- **Imported by**")).sort()).toEqual([
+      "- **Imported by** (1 files): `entry.js`",
+      "- **Imported by** (1 files): `entry.js`",
+      "- **Imported by**: (entry point or orphan)",
+    ]);
+    expect(
+      lines.filter(line => line.startsWith("  - `")).map(line => line.replace(/contributes [^,]+/, "contributes N")),
+    ).toEqual([
+      "  - `lazy.js` (dynamic-import, contributes N, specifier: `./lazy.js`)",
+      "  - `external-pkg` (dynamic-import, **external**)",
+      "  - `required.js` (require-call, contributes N, specifier: `./required.js`)",
+    ]);
+  });
+
   test("markdown shows commonly imported modules", async () => {
     using dir = tempDir("metafile-md-common-imports", {
       "a.js": `import { shared } from "./shared.js"; console.log("a", shared);`,
@@ -1292,20 +1696,37 @@ describe("bun build --metafile-md", () => {
 });
 
 describe("bun build --metafile", () => {
+  test.skipIf(isWindows)("is valid JSON when the name of a chunk has a backslash", async () => {
+    using dir = tempDir("metafile-backslash", { "a.js": `import("./lazy.js");`, "lazy.js": `console.log(1);` });
+    const { metafile } = await Bun.build({
+      entrypoints: [`${dir}/a.js`],
+      outdir: `${dir}/out`,
+      splitting: true,
+      metafile: true,
+      naming: { entry: "[name].js", chunk: "c\\[name].[ext]" },
+    });
+    const imported = Object.values(metafile!.outputs).flatMap(output => output.imports.map(it => it.path));
+    expect(imported).toEqual(["./c\\lazy.js"]);
+    expect(Object.values(metafile!.inputs).flatMap(input => input.imports.map(it => it.path))).toEqual(imported);
+  });
+
   // Bun.spawn replaces a lone surrogate in a JS string with U+FFFD before it reaches argv,
   // so the raw bytes have to come from the shell. Windows argv is UTF-16 and cannot carry them.
-  test.skipIf(isWindows)("escapes a lone surrogate and an invalid byte in an output path", async () => {
+  // "\355\240\200" is U+D800 in WTF-8, "\377" is not valid UTF-8 at all, "\342\202" is cut off.
+  test.skipIf(isWindows).each([
+    ["a lone surrogate and an invalid byte", "\\355\\240\\200\\377", "\uD800\uFFFD"],
+    ["a sequence that is cut off", "\\342\\202", "\uFFFD"],
+  ])("escapes %s in an output path", async (_, octal, expected) => {
     using dir = tempDir("metafile-wtf8", {
       "index.js": `console.log(1);`,
     });
 
-    // "\355\240\200" is U+D800 in WTF-8, "\377" is not valid UTF-8 at all.
     // No --outdir: the bundle goes to stdout and only the metafile is written.
     await using proc = Bun.spawn({
       cmd: [
         "sh",
         "-c",
-        `"$1" build index.js --metafile=meta.json --entry-naming "x$(printf '\\355\\240\\200\\377')-[name].[ext]"`,
+        `"$1" build index.js --metafile=meta.json --entry-naming "x$(printf '${octal}')-[name].[ext]"`,
         "sh",
         bunExe(),
       ],
@@ -1324,6 +1745,215 @@ describe("bun build --metafile", () => {
     // Throws on invalid UTF-8.
     const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
     const metafile = JSON.parse(text) as Metafile;
-    expect(Object.keys(metafile.outputs)).toEqual(["./x\uD800\uFFFD-index.js"]);
+    expect(Object.keys(metafile.outputs)).toEqual([`./x${expected}-index.js`]);
+  });
+});
+
+// The bundler writes the final path of a chunk or an asset into the chunks that reference it
+// only after it hashes the chunk contents, and appends the source map comment after that.
+describe("metafile outputs[..].bytes is the size of the emitted file", () => {
+  const splitFiles = {
+    "a.ts": `import { shared } from "./shared.ts";\nconsole.log("a", shared);\nimport("./lazy.ts").then(m => console.log(m.lazy));\n`,
+    "b.ts": `import { shared } from "./shared.ts";\nconsole.log("b", shared);\n`,
+    "lazy.ts": `import { shared } from "./shared.ts";\nexport const lazy = "lazy " + shared;\n`,
+    "shared.ts": `export const shared = "shared value";\n`,
+  };
+
+  // An outdir takes the loop that writes each chunk to disk. No outdir takes the in-memory loop.
+  const destinations = ["on disk", "in memory"] as const;
+  const outdirFor = (dir: unknown, destination: (typeof destinations)[number]) =>
+    destination === "on disk" ? `${dir}/dist` : undefined;
+
+  /** `bytes` of every metafile output, next to the size of the file the build produced for it. */
+  function outputSizes(result: Bun.BuildOutput, outdir: string | undefined) {
+    const reported: Record<string, number | undefined> = {};
+    const actual: Record<string, number | undefined> = {};
+    for (const [key, output] of Object.entries((result.metafile as Metafile).outputs)) {
+      reported[key] = output.bytes;
+      actual[key] = outdir
+        ? statSync(`${outdir}/${key}`).size
+        : result.outputs.find(artifact => artifact.path === key)?.size;
+    }
+    return { reported, actual };
+  }
+
+  const withoutHash = (key: string) => key.replace(/-[a-z0-9]+\./, "-[hash].");
+
+  const sourcemaps = ["none", "linked", "inline", "external"] as const;
+  test.each(sourcemaps.flatMap(sourcemap => destinations.map(destination => ({ sourcemap, destination }))))(
+    "chunks that import other chunks (sourcemap: $sourcemap, $destination)",
+    async ({ sourcemap, destination }) => {
+      using dir = tempDir("metafile-bytes-splitting", splitFiles);
+      const outdir = outdirFor(dir, destination);
+
+      const result = await Bun.build({
+        entrypoints: [`${dir}/a.ts`, `${dir}/b.ts`],
+        outdir,
+        splitting: true,
+        sourcemap,
+        metafile: true,
+      });
+      expect(result.success).toBe(true);
+
+      // a, b and lazy each import the shared chunk, and a also imports the lazy chunk.
+      const { outputs } = result.metafile as Metafile;
+      expect(
+        Object.values(outputs)
+          .map(output => output.imports.length)
+          .sort((a, b) => a - b),
+      ).toEqual([0, 1, 1, 2]);
+
+      const { reported, actual } = outputSizes(result, outdir);
+      expect(reported).toEqual(actual);
+    },
+  );
+
+  test.each(destinations)("chunks that reference copied assets (%s)", async destination => {
+    using dir = tempDir("metafile-bytes-asset", {
+      "entry.ts": `import logo from "./logo.svg";\nimport "./style.css";\nconsole.log(logo);\n`,
+      "logo.svg": `<svg xmlns="http://www.w3.org/2000/svg"></svg>\n`,
+      "style.css": `body { background: url("./big.png"); }\n`,
+      // A stylesheet inlines a smaller file as a data: URL instead of a path.
+      "big.png": Buffer.alloc(128 * 1024, "a").toString(),
+    });
+    const outdir = outdirFor(dir, destination);
+
+    const result = await Bun.build({
+      entrypoints: [`${dir}/entry.ts`],
+      outdir,
+      metafile: true,
+    });
+    expect(result.success).toBe(true);
+
+    const text = (suffix: string) => result.outputs.find(artifact => artifact.path.endsWith(suffix))!.text();
+    expect(await text("entry.js")).toMatch(/"\.\/logo-[a-z0-9]+\.svg"/);
+    expect(await text("entry.css")).toMatch(/url\("\.\/big-[a-z0-9]+\.png"\)/);
+
+    const { reported, actual } = outputSizes(result, outdir);
+    expect(Object.keys(reported).map(withoutHash).sort()).toEqual([
+      "./big-[hash].png",
+      "./entry.css",
+      "./entry.js",
+      "./logo-[hash].svg",
+    ]);
+    expect(reported).toEqual(actual);
+  });
+
+  test.each(destinations)("an HTML entry point (%s)", async destination => {
+    using dir = tempDir("metafile-bytes-html", {
+      "index.html": `<!doctype html><html><head><link rel="stylesheet" href="./style.css"></head><body><script type="module" src="./app.ts"></script><img src="./logo.svg"></body></html>\n`,
+      "app.ts": `console.log("app");\n`,
+      "style.css": `body { color: red; }\n`,
+      "logo.svg": `<svg xmlns="http://www.w3.org/2000/svg"></svg>\n`,
+    });
+    const outdir = outdirFor(dir, destination);
+
+    const result = await Bun.build({
+      entrypoints: [`${dir}/index.html`],
+      outdir,
+      metafile: true,
+    });
+    expect(result.success).toBe(true);
+
+    // The document references its stylesheet, its script and its image by their final paths.
+    const html = await result.outputs.find(artifact => artifact.path.endsWith("index.html"))!.text();
+    expect(html.match(/(?:href|src)="\.\/[^"]+"/g)?.map(withoutHash)).toEqual([
+      `href="./chunk-[hash].css"`,
+      `src="./chunk-[hash].js"`,
+      `src="./logo-[hash].svg"`,
+    ]);
+
+    const { reported, actual } = outputSizes(result, outdir);
+    expect(Object.keys(reported).map(withoutHash).sort()).toEqual([
+      "./chunk-[hash].css",
+      "./chunk-[hash].js",
+      "./index.html",
+      "./logo-[hash].svg",
+    ]);
+    expect(reported).toEqual(actual);
+  });
+
+  // `compile` with `target: "browser"` writes one HTML file with the script and the stylesheet inlined.
+  // Each inlined chunk keeps its metafile output, with no file of its own to compare against:
+  // its bytes are what the document has between the tags.
+  test.each(destinations)("a standalone HTML file (%s)", async destination => {
+    using dir = tempDir("metafile-bytes-standalone", {
+      "index.html": `<!doctype html><html><head><link rel="stylesheet" href="./style.css"></head><body><script type="module" src="./app.ts"></script></body></html>\n`,
+      "app.ts": `import logo from "./logo.svg";\nconsole.log("app", logo);\n`,
+      "style.css": `body { color: red; }\n`,
+      "logo.svg": `<svg xmlns="http://www.w3.org/2000/svg"></svg>\n`,
+    });
+
+    const result = await Bun.build({
+      entrypoints: [`${dir}/index.html`],
+      outdir: outdirFor(dir, destination),
+      compile: true,
+      target: "browser",
+      sourcemap: "inline",
+      metafile: true,
+    });
+    expect(result.outputs.map(artifact => artifact.loader)).toEqual(["html"]);
+
+    const html = await result.outputs[0].text();
+    const between = (open: string, close: string) => {
+      const start = html.indexOf(open);
+      const end = html.indexOf(close, start);
+      expect({ open, start: start >= 0, end: end >= 0 }).toEqual({ open, start: true, end: true });
+      return html.slice(start + open.length, end);
+    };
+    const script = between(`<script type="module">`, "</script>");
+    const style = between("<style>", "</style>");
+    expect(script).toContain(`"data:image/svg+xml;base64,`);
+    expect(script).toContain("//# sourceMappingURL=data:application/json;base64,");
+
+    const { outputs } = result.metafile as Metafile;
+    expect(
+      Object.fromEntries(Object.entries(outputs).map(([key, output]) => [withoutHash(key), output.bytes])),
+    ).toEqual({
+      "./index.html": Buffer.byteLength(html),
+      "./chunk-[hash].js": Buffer.byteLength(script),
+      "./chunk-[hash].css": Buffer.byteLength(style),
+    });
+  });
+
+  test("bun build --metafile --metafile-md", async () => {
+    using dir = tempDir("metafile-bytes-cli", splitFiles);
+
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "build",
+        "a.ts",
+        "b.ts",
+        "--splitting",
+        "--sourcemap=linked",
+        "--outdir=dist",
+        "--metafile=meta.json",
+        "--metafile-md=meta.md",
+      ],
+      env: bunEnv,
+      cwd: String(dir),
+      stderr: "pipe",
+      stdout: "pipe",
+    });
+    const [, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+
+    const { outputs } = (await Bun.file(`${dir}/meta.json`).json()) as Metafile;
+    expect(Object.keys(outputs)).toHaveLength(4);
+    // a, b and lazy. The report prints the size of each in full in its raw data section.
+    const entryKeys = Object.keys(outputs).filter(key => outputs[key].entryPoint !== undefined);
+    expect(entryKeys).toHaveLength(3);
+    const markdown = await Bun.file(`${dir}/meta.md`).text();
+    const entries = [...markdown.matchAll(/^\[ENTRY: \S+ -> (\S+) \((\d+) bytes\)\]$/gm)];
+
+    const onDisk = (keys: string[]) => Object.fromEntries(keys.map(key => [key, statSync(`${dir}/dist/${key}`).size]));
+    expect({
+      json: Object.fromEntries(Object.entries(outputs).map(([key, output]) => [key, output.bytes])),
+      markdown: Object.fromEntries(entries.map(([, key, bytes]) => [key, Number(bytes)])),
+    }).toEqual({
+      json: onDisk(Object.keys(outputs)),
+      markdown: onDisk(entryKeys),
+    });
   });
 });

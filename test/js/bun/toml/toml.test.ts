@@ -1,6 +1,6 @@
 import { TOML } from "bun";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
 import { join } from "node:path";
 
 // Hand-written coverage beyond the official conformance suite
@@ -51,8 +51,27 @@ describe("input types", () => {
     expect(TOML.parse(sab)).toEqual(expected);
   });
 
+  test("a Blob whose bytes are not in memory is refused, and does not parse as nothing", () => {
+    const s3 = new Bun.S3Client({ accessKeyId: "id", secretAccessKey: "secret", bucket: "bucket" });
+    for (const file of [Bun.file(import.meta.path), s3.file("key")]) {
+      expect(() => TOML.parse(file)).toThrow("File blob cannot be used here");
+    }
+  });
+
   test("Blob parses synchronously", () => {
     expect(TOML.parse(new Blob([doc]))).toEqual(expected);
+  });
+
+  test("an asset of Bun.build() parses as its bytes, and one written to outdir is refused", async () => {
+    using dir = tempDir("toml-build-output", {
+      "entry.js": `import doc from "./doc.toml" with { type: "file" };\nconsole.log(doc);`,
+      "doc.toml": doc,
+    });
+    const entrypoints = [join(String(dir), "entry.js")];
+    const assetOf = (build: Bun.BuildOutput) => build.outputs.find(output => output.kind === "asset")!;
+    expect(TOML.parse(assetOf(await Bun.build({ entrypoints })))).toEqual(expected);
+    const written = assetOf(await Bun.build({ entrypoints, outdir: join(String(dir), "out") }));
+    expect(() => TOML.parse(written)).toThrow("File blob cannot be used here");
   });
 
   test("DataView over a SharedArrayBuffer", () => {
@@ -60,6 +79,40 @@ describe("input types", () => {
     const sab = new SharedArrayBuffer(bytes.length);
     new Uint8Array(sab).set(bytes);
     expect(TOML.parse(new DataView(sab))).toEqual(expected);
+  });
+
+  test("parses a SharedArrayBuffer that another thread is writing", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        /* js */ `
+          const { Worker } = require("node:worker_threads");
+          const bytes = new Uint8Array(new SharedArrayBuffer(1 << 14)).fill("\\n".charCodeAt(0));
+          const writer = new Worker(
+            \`const { workerData: bytes, parentPort } = require("node:worker_threads");
+             parentPort.postMessage("ready");
+             // Each pass over the buffer flips every byte, so that a byte the parser reads twice differs.
+             for (let i = 0; ; i++) bytes[i % bytes.length] = (Math.floor(i / bytes.length) % 2 ? "#" : "\\\\n").charCodeAt(0);\`,
+            { eval: true, workerData: bytes },
+          );
+          writer.once("message", () => {
+            for (let i = 0; i < 4000; i++) {
+              try {
+                Bun.TOML.parse(bytes);
+              } catch {}
+            }
+            console.log("done");
+            process.exit(0);
+          });
+        `,
+      ],
+      env: bunEnv,
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout).toBe("done\n");
+    expect(exitCode).toBe(0);
   });
 
   test("non-string values are coerced via toString", () => {
@@ -551,6 +604,163 @@ describe("robustness", () => {
     expect(o[`key_${n - 1}`]).toBe(n - 1);
   });
 
+  // A table's keys are found by a scan while the table is small, and through
+  // a hash index once it has grown. These tests do not know where the parser
+  // switches: they run table sizes up to 130 keys.
+  describe("a table of any size", () => {
+    const maxSize = 130;
+    // The first `size` of `maxSize` lines. All are slices of one string: a
+    // debug build is slow to build a document for each size.
+    const prefixes = (line: (i: number) => string) => {
+      const ends = [0];
+      let all = "";
+      for (let i = 0; i < maxSize; i++) ends.push((all += line(i)).length);
+      return (size: number) => all.slice(0, ends[size]);
+    };
+    // `n` lines, each `before`, the line's number, `after`. Joined natively,
+    // for the same reason.
+    const numbered = (n: number, before: string, after: string) =>
+      before + [...Array(n).keys()].join(after + before) + after;
+
+    test("rejects a second definition of its first and of its last key", () => {
+      // [as first written, as the error message names it, written with an escape]
+      const spellings: ((i: number) => string)[][] = [
+        [i => `f${i}`, i => `f${i}`, i => `"\\u0066${i}"`],
+        // A key that is not ASCII is stored as UTF-16. These are 2, 3 and 4 bytes of UTF-8.
+        [i => `"é中𠮷${i}"`, i => `é中𠮷${i}`, i => `"\\u00E9\\u4E2D\\U00020BB7${i}"`],
+      ];
+      for (const [written, name, escaped] of spellings) {
+        const keys = prefixes(i => `${written(i)} = ${i}\n`);
+        for (let size = 1; size <= maxSize; size++) {
+          const last = size - 1;
+          expect(syntaxError(`${keys(size)}${escaped(0)} = 0`).message).toBe(
+            `TOML Parse error: Cannot redefine key '${name(0)}'`,
+          );
+          expect(syntaxError(`${keys(size)}${written(last)} = 0`).message).toBe(
+            `TOML Parse error: Cannot redefine key '${name(last)}'`,
+          );
+        }
+      }
+    });
+
+    test("does not take a key of another table for one of its own", () => {
+      const keys = prefixes(i => `f${i} = ${i}\n`);
+      for (let size = 1; size <= maxSize; size++) {
+        // `b` holds the same key texts as `a`. That is not an error. The last line is.
+        expect(syntaxError(`[a]\n${keys(size)}[b]\n${keys(size)}[b.f${size - 1}]`).message).toBe(
+          `TOML Parse error: Cannot redefine key 'f${size - 1}' as a table`,
+        );
+      }
+    });
+
+    test("is searched by the table headers and dotted keys that go through it", () => {
+      const keys = prefixes(i => `f${i} = ${i}\n`);
+      const names = Array.from({ length: maxSize }, (_, i) => `f${i}`);
+      const values = Array.from({ length: maxSize }, (_, i) => i);
+      for (let size = 0; size <= maxSize; size++) {
+        // `early` and `dotted` are in `a` before it grows, `late` and `list` are added after.
+        const { a } = TOML.parse(
+          `[a.early]\nkept = 1\n[a]\ndotted.x = 1\n${keys(size)}dotted.y = 2\n"__proto__" = "own"\n` +
+            `[a.late]\n[[a.list]]\n[[a.list]]\n[a.early.deep]\nv = 1\n[a.late.deep]\n`,
+        ) as any;
+        expect(Object.keys(a)).toEqual(["early", "dotted", ...names.slice(0, size), "__proto__", "late", "list"]);
+        expect(Object.values(a).slice(2, 2 + size)).toEqual(values.slice(0, size));
+        expect([a.early, a.dotted, Object.getOwnPropertyDescriptor(a, "__proto__")!.value, a.late, a.list]).toEqual([
+          { kept: 1, deep: { v: 1 } },
+          { x: 1, y: 2 },
+          "own",
+          { deep: {} },
+          [{}, {}],
+        ]);
+      }
+    });
+
+    // The second half of each document goes through every key of the table
+    // again. A key that is not found again is added a second time, and then
+    // the result has lost what the first one held.
+    test("finds each of its keys again", () => {
+      // [a key's text before its number as written, and as the result names it]
+      const kinds = [
+        ["k", "k"],
+        ['"é中𠮷', "é中𠮷"],
+      ];
+      for (let size = 10; size <= maxSize; size += 10) {
+        for (const [written, name] of kinds) {
+          const quote = written === name ? "" : '"';
+          const dotted = numbered(size, written, `${quote}.x = 1\n`) + numbered(size, written, `${quote}.y = 2\n`);
+          expect(JSON.stringify(TOML.parse(dotted))).toBe(
+            `{${numbered(size, `"${name}`, '":{"x":1,"y":2},').slice(0, -1)}}`,
+          );
+          const headers =
+            numbered(size, `[${written}`, `${quote}]\nx = 1\n`) + numbered(size, `[${written}`, `${quote}.y]\n`);
+          expect(JSON.stringify(TOML.parse(headers))).toBe(
+            `{${numbered(size, `"${name}`, '":{"x":1,"y":{}},').slice(0, -1)}}`,
+          );
+        }
+      }
+    });
+
+    // Each table has its own index. `early` is in a table before the table
+    // grows, `late` is added after, and every table holds the same key texts.
+    test("is told apart from a thousand others with the same keys", () => {
+      const tables = isDebug ? 60 : 1000;
+      const keys = numbered(maxSize, "f", " = 0\n");
+      const doc =
+        numbered(tables, "[t", `]\nearly.x = 1\n${keys}late.x = 2\n`) +
+        numbered(tables, "[t", ".early.z]\n") +
+        numbered(tables, "[t", ".late.z]\n");
+      const table = `{"early":{"x":1,"z":{}},${numbered(maxSize, '"f', '":0,')}"late":{"x":2,"z":{}}}`;
+      expect(JSON.stringify(TOML.parse(doc))).toBe(`{${numbered(tables, '"t', `":${table},`).slice(0, -1)}}`);
+    });
+
+    // Each key of a table used to be compared with every key before it, so these documents took minutes. A child parses
+    // them and is killed if it does not finish.
+    test("is parsed in time linear in the number of its keys", async () => {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `const numbers = [...Array(${isDebug || isASAN ? 10_000 : 60_000}).keys()];
+           const keys = numbers.join(" = 1\\nk");
+           const documents = [
+             "k" + keys + " = 1\\nk0 = 1",
+             "k" + numbers.join(".x = 1\\nk") + ".x = 1\\nk0.x = 1",
+             "[t" + numbers.join("]\\n[t") + "]\\n[t0]",
+             "a = {k" + numbers.join(" = 1, k") + " = 1, k0 = 1}",
+             "k" + keys + " = 1\\n" + Buffer.alloc(6 * numbers.length, "[[z]]\\n") + "[k0]",
+           ];
+           for (const document of documents) {
+             try {
+               Bun.TOML.parse(document);
+               console.log("parsed");
+             } catch (error) {
+               console.log(error.message);
+             }
+           }`,
+        ],
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "inherit",
+        timeout: 30_000,
+        killSignal: "SIGKILL",
+      });
+      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      expect({ stdout, exitCode, signalCode: proc.signalCode }).toEqual({
+        stdout: [
+          "Cannot redefine key 'k0'",
+          "Cannot redefine key 'x'",
+          "Cannot redefine table 't0'",
+          "Cannot redefine key 'k0'",
+          "Cannot redefine key 'k0' as a table",
+        ]
+          .map(message => `TOML Parse error: ${message}\n`)
+          .join(""),
+        exitCode: 0,
+        signalCode: null,
+      });
+    });
+  });
+
   test("values survive garbage collection", () => {
     const doc = 'a = "héllo wörld 🌍"\nb = [1, 2.5, true, "x"]\n[t]\nc = 1979-05-27\n';
     const results: any[] = [];
@@ -706,7 +916,7 @@ describe("TOML.stringify", () => {
     expect(TOML.stringify({ max: Number.MAX_SAFE_INTEGER })).toBe("max = 9007199254740991\n");
     // A double-encoded +0 (not an int32-tagged value) must not gain a sign.
     expect(TOML.stringify({ z: new Float64Array(1)[0] })).toBe("z = 0\n");
-    expect(Object.is(TOML.parse(TOML.stringify({ z: new Float64Array(1)[0] })).z, 0)).toBe(true);
+    expect(Object.is((TOML.parse(TOML.stringify({ z: new Float64Array(1)[0] })!) as { z: number }).z, 0)).toBe(true);
   });
 
   test("integral doubles beyond the safe range are emitted as floats", () => {
@@ -720,7 +930,7 @@ describe("TOML.stringify", () => {
     const d = new Date(Date.UTC(1979, 4, 27, 7, 32, 0, 999));
     expect(TOML.stringify({ d })).toBe("d = 1979-05-27T07:32:00.999Z\n");
     // It reads back as the Temporal.Instant of the same moment.
-    expect(TOML.parse(TOML.stringify({ d })).d.epochMilliseconds).toBe(d.getTime());
+    expect((TOML.parse(TOML.stringify({ d })!) as { d: Temporal.Instant }).d.epochMilliseconds).toBe(d.getTime());
     // Fraction uses auto precision (trailing zeros trimmed), so a Date and a
     // Temporal.Instant spell the same instant identically.
     expect(TOML.stringify({ d: new Date(0) })).toBe("d = 1970-01-01T00:00:00Z\n");
@@ -777,7 +987,7 @@ describe("TOML.stringify", () => {
     const zdt = Temporal.ZonedDateTime.from("2024-06-15T12:34:56+02:00[Europe/Berlin]");
     expect(TOML.stringify({ zdt })).toBe("zdt = 2024-06-15T12:34:56+02:00\n");
     // The same instant comes back, as an Instant.
-    expect(TOML.parse(TOML.stringify({ zdt })).zdt.equals(zdt.toInstant())).toBe(true);
+    expect((TOML.parse(TOML.stringify({ zdt })!) as { zdt: Temporal.Instant }).zdt.equals(zdt.toInstant())).toBe(true);
   });
 
   test("a ZonedDateTime with a sub-minute offset falls back to the UTC instant form", () => {
@@ -786,7 +996,7 @@ describe("TOML.stringify", () => {
     const zdt = Temporal.ZonedDateTime.from("1800-01-01T00:00[Europe/Berlin]");
     expect(zdt.offsetNanoseconds % 60_000_000_000).not.toBe(0);
     expect(TOML.stringify({ zdt })).toBe(`zdt = ${zdt.toInstant().toString()}\n`);
-    expect(TOML.parse(TOML.stringify({ zdt })).zdt.equals(zdt.toInstant())).toBe(true);
+    expect((TOML.parse(TOML.stringify({ zdt })!) as { zdt: Temporal.Instant }).zdt.equals(zdt.toInstant())).toBe(true);
   });
 
   test("a non-ISO calendar date emits its ISO fields without the calendar annotation", () => {
@@ -847,14 +1057,16 @@ describe("TOML.stringify", () => {
       ["9999-12-31T23:59:59.999999999+00:00", "9999-12-31T23:59:59.999999999Z"],
     ];
     for (const [source, printed] of cases) {
-      const i = TOML.parse(`i = ${source}`).i as Temporal.Instant;
+      const i = (TOML.parse(`i = ${source}`) as { i: Temporal.Instant }).i;
       expect(TOML.stringify({ i })).toBe(`i = ${printed}\n`);
-      expect((TOML.parse(`i = ${printed}`).i as Temporal.Instant).epochNanoseconds).toBe(i.epochNanoseconds);
+      expect((TOML.parse(`i = ${printed}`) as { i: Temporal.Instant }).i.epochNanoseconds).toBe(i.epochNanoseconds);
     }
     // A ZonedDateTime keeps its own offset when that spelling fits, else the same rule applies.
     const zdt = Temporal.Instant.from("+010000-01-01T00:00:00Z").toZonedDateTimeISO("+02:00");
     expect(TOML.stringify({ zdt })).toBe("zdt = 9999-12-31T23:00:00-01:00\n");
-    expect((TOML.parse(TOML.stringify({ zdt })).zdt as Temporal.Instant).epochNanoseconds).toBe(zdt.epochNanoseconds);
+    expect((TOML.parse(TOML.stringify({ zdt })!) as { zdt: Temporal.Instant }).zdt.epochNanoseconds).toBe(
+      zdt.epochNanoseconds,
+    );
   });
 
   test("null values throw with the offending key", () => {
@@ -926,6 +1138,61 @@ describe("TOML.stringify", () => {
     Bun.gc(true);
     expect(TOML.parse(TOML.stringify({ ok: true }))).toEqual({ ok: true });
   });
+
+  test("a long header path stays in root-first order", () => {
+    const segments = Array.from({ length: 200 }, (_, i) => "k" + i);
+    let table: object = {};
+    for (let i = segments.length; i-- > 0;) table = { [segments[i]]: table };
+    expect(TOML.stringify(table)).toBe(`[${segments.join(".")}]\n`);
+  });
+
+  test("a table nested to the recursion limit reports the limit instead of crashing", async () => {
+    // The deepest table writes one header that holds its whole path. The walk
+    // over that path recursed once per segment, on top of the one frame per
+    // level the stack check had already accounted for, so it ran off the stack
+    // and the process died with SIGSEGV. That happens at a depth just under
+    // the limit the stack check allows, and the limit follows the frame sizes
+    // of the build (a debug+ASAN frame is several times a release frame), so
+    // the child searches for it: every probe near the limit probes the crash.
+    const fixture = `
+      const stringifies = depth => {
+        let table = {};
+        for (let i = 0; i < depth; i++) table = { a: table };
+        try {
+          Bun.TOML.stringify(table);
+          return true;
+        } catch (e) {
+          if (!(e instanceof RangeError)) throw e;
+          return false;
+        }
+      };
+      // The ceiling bounds the run on a host with a very large stack, where
+      // the limit is past any depth worth probing.
+      let accepted = 0;
+      let rejected = 1024;
+      while (rejected < 1 << 18 && stringifies(rejected)) {
+        accepted = rejected;
+        rejected *= 2;
+      }
+      while (rejected - accepted > 1) {
+        const probe = (accepted + rejected) >> 1;
+        if (stringifies(probe)) accepted = probe;
+        else rejected = probe;
+      }
+      console.log("limit " + accepted);
+    `;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", fixture], env: bunEnv, stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout: stdout.replace(/\d+/, "N"), stderr, exitCode, signalCode: proc.signalCode }).toEqual({
+      stdout: "limit N\n",
+      stderr: "",
+      exitCode: 0,
+      signalCode: null,
+    });
+    // The search costs ~20 stringify calls near the limit. That is ~0.2s on a
+    // release build and ~4s under debug+ASAN, so it needs more than the 5s
+    // default on a slow machine.
+  }, 60_000);
 });
 
 // The TOML.stringify suite above covers parse(stringify(jsValue)). These cover
@@ -947,7 +1214,7 @@ describe("stringify(parse) round-trips", () => {
     for (const [doc, out] of cases) {
       const once = TOML.parse(doc) as any;
       expect(TOML.stringify(once)).toBe(out);
-      expect((TOML.parse(TOML.stringify(once)) as any).d.toString()).toBe(once.d.toString());
+      expect((TOML.parse(TOML.stringify(once)!) as any).d.toString()).toBe(once.d.toString());
     }
   });
 
@@ -961,7 +1228,7 @@ describe("stringify(parse) round-trips", () => {
   test("nan, inf, -inf, and signed zero round-trip as values, not just as text", () => {
     // toEqual treats NaN as NaN and -0 as 0, so assert with Object.is.
     for (const x of [NaN, Infinity, -Infinity, -0, 0]) {
-      expect(Object.is(TOML.parse(TOML.stringify({ x })).x, x)).toBe(true);
+      expect(Object.is((TOML.parse(TOML.stringify({ x })!) as { x: number }).x, x)).toBe(true);
     }
   });
 
@@ -982,7 +1249,7 @@ describe("stringify(parse) round-trips", () => {
 
   test("float extremes round-trip exactly and the exponent form is valid TOML", () => {
     for (const x of [Number.MAX_VALUE, Number.MIN_VALUE, Number.EPSILON, 1e-7, 1e-300, 0.1, 1 / 3]) {
-      expect(Object.is(TOML.parse(TOML.stringify({ x })).x, x)).toBe(true);
+      expect(Object.is((TOML.parse(TOML.stringify({ x })!) as { x: number }).x, x)).toBe(true);
     }
     // JSC's shortest repr picks exponent form here; TOML allows `int-part exp`.
     expect(TOML.stringify({ x: 1e-7 })).toBe("x = 1e-7\n");

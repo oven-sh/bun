@@ -22,7 +22,6 @@ using namespace JSC;
 
 // Keep this list sorted.
 #define BUN_COMMON_PRIVATE_IDENTIFIERS_EACH_PROPERTY_NAME(macro) \
-    macro($$typeof) \
     macro(AbortSignal) \
     macro(Buffer) \
     macro(ReadableByteStreamController) \
@@ -37,19 +36,15 @@ using namespace JSC;
     macro(WritableStream) \
     macro(WritableStreamDefaultController) \
     macro(WritableStreamDefaultWriter) \
-    macro(_debugInfo) \
-    macro(_debugStack) \
-    macro(_debugTask) \
     macro(_events) \
-    macro(_owner) \
-    macro(_store) \
     macro(abort) \
-    macro(addAbortAlgorithmToSignal) \
     macro(arrayBuffer) \
     macro(asUint8Array) \
+    macro(asymmetricMatch) \
     macro(atimeMs) \
     macro(attributes) \
     macro(autoAllocateChunkSize) \
+    macro(bareStandardStreamPrototypes) \
     macro(basename) \
     macro(birthtimeMs) \
     macro(blob) \
@@ -68,51 +63,61 @@ using namespace JSC;
     macro(ctimeMs) \
     macro(data) \
     macro(decode) \
+    macro(defaultTimeout) \
     macro(dest) \
+    macro(detail) \
     macro(dirname) \
-    macro(domain) \
+    macro(document) \
     macro(drain) \
     macro(encoding) \
     macro(end) \
+    macro(env) \
     macro(errno) \
     macro(esmLoadSync) \
     macro(esmNamespaceForCjs) \
     macro(esmRegistryDelete) \
     macro(esmRegistryEvaluatedKeys) \
+    macro(esmRegistryHasEvaluated) \
     macro(evaluateCommonJSModule) \
     macro(evictIsolationSourceProviderCache) \
-    macro(expires) \
+    macro(exchange) \
     macro(exports) \
     macro(extname) \
     macro(fastPath) \
     macro(fatal) \
     macro(fd) \
+    macro(fdIsWriteOnly) \
     macro(filename) \
     macro(flush) \
     macro(format) \
+    macro(globScan) \
+    macro(globScanSync) \
     macro(handleEvent) \
     macro(headers) \
     macro(highWaterMark) \
     macro(host) \
     macro(hostDefinedImportType) \
     macro(hostname) \
-    macro(httpOnly) \
     macro(ignoreBOM) \
+    macro(ignoresNonReadEvents) \
     macro(importer) \
     macro(inherits) \
+    macro(initialExports) \
     macro(internal) \
     macro(internalMessage) \
     macro(internalModuleRegistry) \
     macro(internalRequire) \
-    macro(isAbortSignal) \
     macro(isAbsolute) \
+    macro(isEqualNode) \
+    macro(isOpen) \
+    macro(isPrepared) \
     macro(isUncloneable) \
     macro(isUntransferable) \
     macro(join) \
     macro(json) \
     macro(kResistStopPropagation) \
-    macro(key) \
     macro(lazy) \
+    macro(lightStandardStreams) \
     macro(lineText) \
     macro(loadEsmIntoCjs) \
     macro(main) \
@@ -120,50 +125,61 @@ using namespace JSC;
     macro(makeDOMException) \
     macro(makeErrorWithCode) \
     macro(makeGetterTypeError) \
-    macro(maxAge) \
+    macro(masked) \
+    macro(maxHeaderPairs) \
     macro(metafileJson) \
     macro(method) \
     macro(min) \
     macro(mockedFunction) \
     macro(mode) \
+    macro(moduleGraph) \
     macro(mtimeMs) \
     macro(napiDlopenHandle) \
     macro(napiWrappedContents) \
+    macro(natives) \
+    macro(nodeName) \
+    macro(nodeType) \
     macro(normalize) \
     macro(onClose) \
     macro(onDrain) \
+    macro(onEndCallbacks) \
     macro(originalColumn) \
     macro(originalLine) \
     macro(overridableRequire) \
+    macro(ownReadableState) \
     macro(parse) \
-    macro(partitioned) \
     macro(path) \
     macro(paths) \
     macro(peekPromiseSettledValue) \
     macro(peekPromiseStatus) \
     macro(pokePromiseAsHandled) \
     macro(port) \
+    macro(prev) \
     macro(preventAbort) \
     macro(preventCancel) \
     macro(preventClose) \
     macro(processBindingConstants) \
-    macro(props) \
     macro(pull) \
     macro(rawHeaders) \
-    macro(read) \
     macro(readable) \
     macro(readableType) \
     macro(redirect) \
     macro(relative) \
-    macro(removeAbortAlgorithmFromSignal) \
+    macro(requestListener) \
     macro(require) \
+    macro(requireCacheCompiledEntry) \
+    macro(requireCacheDidDelete) \
+    macro(requireCacheWillSet) \
+    macro(isHiddenFromRequireCache) \
+    macro(requireCommonJS) \
     macro(requireESM) \
     macro(requireMap) \
     macro(requireNativeModule) \
     macro(resolveSync) \
-    macro(sameSite) \
-    macro(secure) \
+    macro(resumeUnlessFlowing) \
+    macro(runTail) \
     macro(self) \
+    macro(setColumnNameTransform) \
     macro(sharedFd) \
     macro(signal) \
     macro(size) \
@@ -173,6 +189,7 @@ using namespace JSC;
     macro(statusCode) \
     macro(statusMessage) \
     macro(statusText) \
+    macro(storage) \
     macro(stream) \
     macro(syscall) \
     macro(text) \
@@ -180,11 +197,11 @@ using namespace JSC;
     macro(textEncoderStreamEncoder) \
     macro(toClass) \
     macro(toNamespacedPath) \
+    macro(traceRequire) \
     macro(transform) \
     macro(type) \
     macro(updateRef) \
     macro(url) \
-    macro(validated) \
     macro(vmErrorDecorated) \
     macro(warning) \
     macro(webStreamClosedPromise) \
@@ -196,6 +213,17 @@ using namespace JSC;
     macro(written) \
     BUN_ADDITIONAL_BUILTIN_NAMES(macro)
 // --- END of BUN_COMMON_PRIVATE_IDENTIFIERS_EACH_PROPERTY_NAME ---
+
+// Among the names above: those that only src/js reads and writes, never native code. A property under one of them is an
+// ordinary property that nothing lists: a Proxy reads and writes it on its target, without a trap. Keep this list sorted.
+#define BUN_MODULE_PRIVATE_IDENTIFIERS_EACH_PROPERTY_NAME(macro) \
+    macro(exchange) \
+    macro(ignoresNonReadEvents) \
+    macro(isOpen) \
+    macro(isPrepared) \
+    macro(ownReadableState) \
+    macro(requestListener) \
+    macro(resumeUnlessFlowing)
 
 class BunBuiltinNames {
     WTF_MAKE_NONCOPYABLE(BunBuiltinNames);

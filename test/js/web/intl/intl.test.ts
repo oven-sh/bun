@@ -16,7 +16,7 @@ import { bunEnv, bunExe, isLinux, isMacOS, isWindows, libcPathForDlopen } from "
 // ICU they were generated against; macOS uses Apple's libicucore, so snapshot
 // diffs there are expected and not a regression. The structural sweep below
 // runs everywhere.
-const SNAPSHOT_ICU_VERSION = "78.3";
+const SNAPSHOT_ICU_VERSION = "79.1";
 const snapshotIf = !isMacOS && process.versions.icu === SNAPSHOT_ICU_VERSION ? test : test.skip;
 
 const LOCALES = ["en", "de", "fr", "ja", "ko", "ru", "zh", "zh-Hant", "ar", "th", "es-419", "pt-PT"] as const;
@@ -328,6 +328,24 @@ describe("Intl.getCanonicalLocales", () => {
     }).toEqual({ in: "id", iw: "he", mo: "ro", ji: "yi" });
     // sh/tl/no are kept as-is (ICU ships bundles under both names)
     expect(Intl.getCanonicalLocales(["sh", "tl", "no"])).toEqual(["sh", "tl", "no"]);
+  });
+
+  test("tags of a language, a script and a region", () => {
+    const canonical = {
+      "EN-us": "en-US",
+      "eng": "en",
+      "deu-DD": "de-DE",
+      "iw-hebr-il": "he-Hebr-IL",
+      "fil-PH": "fil-PH",
+      "es-419": "es-419",
+      "sr-latn-ba": "sr-Latn-BA",
+      "und-Latn": "und-Latn",
+      "en-US-posix": "en-US-u-va-posix",
+      "ca-ES-valencia": "ca-ES-valencia",
+    };
+    expect(Object.keys(canonical).map(tag => Intl.getCanonicalLocales(tag)[0])).toEqual(Object.values(canonical));
+    const available = ["en-US", "fil-PH", "es-419", "sr-Latn-BA", "zh-Hant-HK", "ca-ES-valencia"];
+    expect(Intl.ListFormat.supportedLocalesOf([...available, "zz-ZZ"])).toEqual(available);
   });
 });
 

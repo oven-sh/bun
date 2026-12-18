@@ -1,143 +1,187 @@
-use core::ffi::c_void;
-
-use bun_sys::Fd;
 #[cfg(not(windows))]
-use bun_sys::FdExt;
+use core::cell::Cell;
 
-#[cfg(target_os = "macos")]
-use crate::FilePollFlag;
-use crate::{FilePollRef, Owner};
+#[cfg(not(windows))]
+use bun_ptr::CellExt as _;
+#[cfg(not(windows))]
+use bun_sys::{self as sys, Fd, MaybeOwnedFile};
 
-pub enum PollOrFd {
-    Poll(FilePollRef),
-    Fd(Fd),
-    Closed,
+#[cfg(not(windows))]
+use crate::posix_event_loop::OneShotFlag;
+#[cfg(not(windows))]
+use crate::{EventLoopHandle, FilePoll, FilePollFlag, OwnedFilePoll, Owner, PollKind};
+
+/// An fd, and its poll once it is waited on.
+#[cfg(not(windows))]
+pub(crate) struct PipeHandle {
+    /// `INVALID` when closed.
+    file: Cell<MaybeOwnedFile>,
+    poll: Cell<PollOrOwner>,
 }
 
-impl PollOrFd {
-    pub(crate) fn tag_name(&self) -> &'static str {
-        match self {
-            PollOrFd::Poll(_) => "poll",
-            PollOrFd::Fd(_) => "fd",
-            PollOrFd::Closed => "closed",
+/// The owner is stored in the poll while there is one.
+#[cfg(not(windows))]
+enum PollOrOwner {
+    /// Forced: the kernel keeps a fired poll for as long as the file is open.
+    Poll(OwnedFilePoll<true>),
+    Owner(Owner),
+}
+
+#[cfg(not(windows))]
+impl Default for PollOrOwner {
+    fn default() -> Self {
+        Self::Owner(Owner::NULL)
+    }
+}
+
+#[cfg(not(windows))]
+impl PipeHandle {
+    pub(crate) const fn closed() -> Self {
+        Self {
+            file: Cell::new(MaybeOwnedFile::INVALID),
+            poll: Cell::new(PollOrOwner::Owner(Owner::NULL)),
         }
     }
 
-    pub(crate) fn set_owner(&mut self, owner: Owner) {
-        if let PollOrFd::Poll(poll) = self {
-            poll.set_owner(owner);
+    /// `None` without a poll. The cell is empty and `owner()` is NULL while `f` runs.
+    pub(crate) fn with_poll<R>(&self, f: impl FnOnce(&FilePoll) -> R) -> Option<R> {
+        self.poll.with_taken(|poll| match poll {
+            PollOrOwner::Poll(poll) => Some(f(poll)),
+            PollOrOwner::Owner(_) => None,
+        })
+    }
+
+    fn take_poll(&self) -> Option<OwnedFilePoll<true>> {
+        let owner = PollOrOwner::Owner(self.owner());
+        match self.poll.replace(owner) {
+            PollOrOwner::Poll(poll) => Some(poll),
+            PollOrOwner::Owner(_) => None,
         }
+    }
+
+    /// # Safety
+    /// `owner.ptr` points to a live value of the type `__bun_run_io` casts `owner.tag` to, until `self`
+    /// is dropped or has another owner.
+    pub(crate) unsafe fn set_owner(&self, owner: Owner) {
+        self.poll.with_taken(|poll| match poll {
+            // SAFETY: caller contract. The poll leaves `self` by `take_from` alone, which replaces its owner.
+            PollOrOwner::Poll(poll) => unsafe { poll.set_owner(owner) },
+            PollOrOwner::Owner(previous) => *previous = owner,
+        });
+    }
+
+    pub(crate) fn owner(&self) -> Owner {
+        self.poll.with_taken(|poll| match poll {
+            PollOrOwner::Poll(poll) => poll.owner(),
+            PollOrOwner::Owner(owner) => *owner,
+        })
     }
 
     pub(crate) fn get_fd(&self) -> Fd {
-        match self {
-            PollOrFd::Closed => Fd::INVALID,
-            PollOrFd::Fd(fd) => *fd,
-            PollOrFd::Poll(poll) => poll.fd(),
+        self.file.with_taken(|file| file.fd())
+    }
+
+    pub(crate) fn owns_file(&self) -> bool {
+        self.file.with_taken(|file| file.is_owned())
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.get_fd() == Fd::INVALID
+    }
+
+    pub(crate) fn has_poll(&self) -> bool {
+        self.with_poll(|_| ()).is_some()
+    }
+
+    pub(crate) fn is_watching(&self) -> bool {
+        self.with_poll(FilePoll::is_watching) == Some(true)
+    }
+
+    /// Does nothing without a poll.
+    pub(crate) fn set_poll_flag(&self, flag: FilePollFlag) {
+        self.with_poll(|poll| poll.set_flag(flag));
+    }
+
+    pub(crate) fn set_file(&self, file: MaybeOwnedFile) {
+        self.close();
+        self.file.set(file);
+    }
+
+    /// Releases the poll.
+    pub(crate) fn take_file(&self) -> MaybeOwnedFile {
+        drop(self.take_poll());
+        self.file.take()
+    }
+
+    pub(crate) fn add_poll(&self, ev: EventLoopHandle) {
+        // SAFETY: `set_owner`'s contract. Nothing is dispatched to `Owner::NULL`.
+        let poll = unsafe { OwnedFilePoll::new(ev, self.get_fd(), self.owner()) };
+        self.poll.set(PollOrOwner::Poll(poll));
+    }
+
+    /// Leaves `other` closed. Both keep their owner.
+    pub(crate) fn take_from(&self, other: &PipeHandle) {
+        self.set_file(other.file.take());
+        if let Some(poll) = other.take_poll() {
+            // SAFETY: `set_owner`'s contract.
+            unsafe { poll.set_owner(self.owner()) };
+            self.poll.set(PollOrOwner::Poll(poll));
         }
     }
 
-    pub fn get_poll(&self) -> Option<FilePollRef> {
-        match self {
-            PollOrFd::Poll(poll) => Some(*poll),
-            _ => None,
-        }
+    /// Asks for one event. Does nothing without a poll.
+    pub(crate) fn register(&self, kind: PollKind) -> sys::Result<()> {
+        self.with_poll(|poll| poll.register_with(kind, OneShotFlag::Dispatch))
+            .unwrap_or(Ok(()))
     }
 
-    pub(crate) fn get_poll_mut(&mut self) -> Option<FilePollRef> {
-        match self {
-            PollOrFd::Poll(poll) => Some(*poll),
-            _ => None,
-        }
-    }
-
-    pub fn close_impl<F>(
-        &mut self,
-        ctx: Option<*mut c_void>,
-        on_close_fn: Option<F>,
-        close_fd: bool,
-    ) where
-        F: FnOnce(*mut c_void),
-    {
-        let fd = self.get_fd();
-        #[cfg(target_os = "macos")]
-        let mut close_async = true;
-        #[cfg(all(not(target_os = "macos"), not(windows)))]
+    /// `false` if it was closed already.
+    pub(crate) fn close(&self) -> bool {
+        #[cfg(not(target_os = "macos"))]
         let close_async = true;
-        if matches!(self, PollOrFd::Poll(_)) {
-            // workaround kqueue bug.
-            // 1) non-blocking FIFO
-            // 2) open for writing only = fd 2, nonblock
-            // 3) open for reading only = fd 3, nonblock
-            // 4) write(3, "something") = 9
-            // 5) read(2, buf, 9) = 9
-            // 6) read(2, buf, 9) = -1 (EAGAIN)
-            // 7) ON ANOTHER THREAD: close(3) = 0,
-            // 8) kevent(2, EVFILT_READ, EV_ADD | EV_ENABLE | EV_DISPATCH, 0, 0, 0) = 0
-            // 9) ??? No more events for fd 2
-            // Take ownership of the Box before
-            // calling deinit_force_unregister, then leave self = Closed.
-            let old = core::mem::replace(self, PollOrFd::Closed);
-            if let PollOrFd::Poll(poll) = old {
-                #[cfg(target_os = "macos")]
-                {
-                    if poll.has_flag(FilePollFlag::PollWritable)
-                        && poll.has_flag(FilePollFlag::Nonblocking)
-                    {
-                        close_async = false;
-                    }
-                }
-                // Consumes the underlying allocation.
-                poll.deinit_force_unregister();
-            }
+        // kqueue misses the EOF of a non-blocking FIFO whose write end closes on another thread just before the read end is re-armed.
+        #[cfg(target_os = "macos")]
+        let close_async = self.with_poll(|poll| {
+            poll.has_flag(FilePollFlag::PollWritable) && poll.has_flag(FilePollFlag::Nonblocking)
+        }) != Some(true);
+        match self.take_file() {
+            MaybeOwnedFile::Owned(file) if close_async => crate::closer::Closer::close(file),
+            MaybeOwnedFile::Owned(file) => drop(file),
+            MaybeOwnedFile::Borrowed(fd) => return fd != Fd::INVALID,
         }
-
-        if fd != Fd::INVALID {
-            *self = PollOrFd::Closed;
-
-            // TODO: We should make this call compatible using bun.FD
-            #[cfg(windows)]
-            {
-                if close_fd {
-                    crate::closer::Closer::close(fd, bun_sys::windows::libuv::Loop::get());
-                }
-            }
-            #[cfg(not(windows))]
-            {
-                if close_async && close_fd {
-                    crate::closer::Closer::close(fd, ());
-                } else {
-                    if close_fd {
-                        let _ = fd.close_allowing_bad_file_descriptor(None);
-                    }
-                }
-            }
-            if let Some(f) = on_close_fn {
-                // SAFETY: caller guarantees ctx is Some and properly aligned
-                // for the callback's expected pointee type.
-                f(ctx.expect("ctx must be Some when on_close_fn is provided"));
-            }
-        } else {
-            *self = PollOrFd::Closed;
-        }
+        true
     }
 
-    pub(crate) fn close<F>(&mut self, ctx: Option<*mut c_void>, on_close_fn: Option<F>)
-    where
-        F: FnOnce(*mut c_void),
-    {
-        self.close_impl(ctx, on_close_fn, true);
-    }
-
-    /// Unregisters and releases the poll; the fd stays open for its owner to close.
-    pub fn close_without_closing_fd(&mut self) {
-        self.close_impl(None, None::<fn(*mut c_void)>, false);
+    /// A borrowed fd keeps its poll, to be used again.
+    pub(crate) fn close_if_owned(&self) {
+        if self.owns_file() {
+            self.close();
+        }
     }
 }
 
-// Sunk to `bun_io` so `FilePoll::file_type()` needs no aio→io edge; re-export
-// keeps the historical `bun_io::FileType` / `bun_io::pipes::FileType` paths.
-pub use crate::posix_event_loop::FileType;
+#[cfg(not(windows))]
+impl Drop for PipeHandle {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// Kind of fd a `FilePoll` (or pipe reader/writer) is wrapping.
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub enum FileType {
+    File,
+    Pipe,
+    NonblockingPipe,
+    Socket,
+}
+
+#[cfg(not(windows))]
+impl FileType {
+    pub(crate) fn is_blocking(self) -> bool {
+        self == FileType::Pipe
+    }
+}
 
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub enum ReadState {
@@ -148,13 +192,14 @@ pub enum ReadState {
     /// Received a 0-byte read, or the reader's limit or byte budget is used up: nothing more will be read
     Eof,
 
-    /// Received an EAGAIN
+    /// Received an EAGAIN, or a socket has had its share of this turn of the event loop
     Drained,
 }
 
 /// One delivery from a `BufferedReader`. The variant says who owns the bytes, so a consumer never has to work that out from the pointer.
 pub enum Chunk<'a> {
-    /// The loop's shared scratch: gone once `on_read_chunk` returns. Copy what you keep.
+    /// The loop's shared scratch: gone once the closure returns. Copy what you keep.
+    #[cfg(not(windows))]
     Scratch(&'a [u8]),
     /// The reader's own buffer, which it clears and reuses after the call. Copy what you keep, or `take()` it when moving beats copying.
     Buffer(&'a mut Vec<u8>),
@@ -166,6 +211,7 @@ impl Chunk<'_> {
     /// The bytes as an owned `Vec`, moving rather than copying where the variant allows.
     pub fn take(self) -> Vec<u8> {
         match self {
+            #[cfg(not(windows))]
             Chunk::Scratch(bytes) => bytes.to_vec(),
             Chunk::Buffer(buffer) => core::mem::take(buffer),
             Chunk::Owned(buffer) => buffer,
@@ -181,6 +227,7 @@ impl core::ops::Deref for Chunk<'_> {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
         match self {
+            #[cfg(not(windows))]
             Chunk::Scratch(bytes) => bytes,
             Chunk::Buffer(buffer) => buffer,
             Chunk::Owned(buffer) => buffer,

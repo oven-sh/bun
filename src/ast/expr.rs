@@ -5,11 +5,11 @@
 use core::fmt;
 
 use crate::Loc;
-use bun_alloc::{AllocError, Arena as Bump};
+use bun_alloc::Arena as Bump;
 use bun_collections::VecExt;
 use bun_core::{self};
 
-use crate::{DebugOnlyDisabler, E, G, Op, Ref};
+use crate::{DebugOnlyDisabler, E, G, Op, Ref, Symbol};
 use bun_alloc::ArenaVecExt as _;
 // Re-export so downstream crates can name `ast::expr::StoreRef` (some callers
 // route through `expr::`).
@@ -50,6 +50,13 @@ impl Expr {
         }
     }
 
+    pub fn is_function_or_class(&self) -> bool {
+        matches!(
+            self.data,
+            Data::EArrow(_) | Data::EFunction(_) | Data::EClass(_)
+        )
+    }
+
     pub fn can_be_inlined_from_property_access(&self) -> bool {
         match self.data {
             // if the array has a spread we must keep it
@@ -73,6 +80,16 @@ impl Expr {
         self.data.can_be_moved()
     }
 
+    #[inline]
+    pub fn has_no_side_effects_comment(&self) -> bool {
+        use crate::flags::{Arrow, Function};
+        match &self.data {
+            Data::EArrow(e) => e.flags.contains(Arrow::HasNoSideEffectsComment),
+            Data::EFunction(e) => e.func.flags.contains(Function::HasNoSideEffectsComment),
+            _ => false,
+        }
+    }
+
     pub fn unwrap_inlined(self) -> Expr {
         if let Data::EInlinedEnum(inlined) = self.data {
             return inlined.value;
@@ -88,10 +105,15 @@ impl Expr {
         }
     }
 
-    pub fn to_empty(self) -> Expr {
-        Expr {
-            data: Data::EMissing(E::Missing {}),
-            loc: self.loc,
+    /// The `a` of `a` or `a.b.c`.
+    pub fn root_of_dot_chain(mut self) -> Option<Ref> {
+        loop {
+            match self.data {
+                Data::EDot(dot) => self = dot.target,
+                Data::EIdentifier(id) => return Some(id.ref_),
+                Data::EImportIdentifier(id) => return Some(id.ref_),
+                _ => return None,
+            }
         }
     }
 
@@ -112,15 +134,19 @@ impl Expr {
 }
 
 impl Expr {
-    pub fn deep_clone(&self, bump: &Bump) -> Result<Expr, AllocError> {
+    pub fn deep_clone(&self, bump: &Bump) -> Result<Expr, crate::Error> {
         let _g = bun_alloc::ast_alloc::DetachAstHeap::new();
-        self.deep_clone_no_detach(bump)
+        self.deep_clone_no_detach(bump, bun_core::StackCheck::init())
     }
     #[inline]
-    fn deep_clone_no_detach(&self, bump: &Bump) -> Result<Expr, AllocError> {
+    pub fn deep_clone_no_detach(
+        &self,
+        bump: &Bump,
+        stack_check: bun_core::StackCheck,
+    ) -> Result<Expr, crate::Error> {
         Ok(Expr {
             loc: self.loc,
-            data: self.data.deep_clone_no_detach(bump)?,
+            data: self.data.deep_clone_no_detach(bump, stack_check)?,
         })
     }
 
@@ -153,6 +179,36 @@ impl Expr {
     #[inline]
     pub fn is_string(&self) -> bool {
         matches!(self.data, Data::EString(_))
+    }
+
+    /// Calls `is_match` with every expression that is in tail position when `self` is the value of a `return`.
+    pub fn any_in_tail_position(&self, is_match: &mut impl FnMut(&Expr) -> bool) -> bool {
+        match &self.data {
+            Data::EIf(either) => {
+                either.yes.any_in_tail_position(is_match) | either.no.any_in_tail_position(is_match)
+            }
+            Data::EBinary(binary)
+                if matches!(
+                    binary.op,
+                    crate::OpCode::BinComma
+                        | crate::OpCode::BinLogicalAnd
+                        | crate::OpCode::BinLogicalOr
+                        | crate::OpCode::BinNullishCoalescing
+                ) =>
+            {
+                binary.right.any_in_tail_position(is_match)
+            }
+            _ => is_match(self),
+        }
+    }
+
+    /// Whether `return self` makes a tail call.
+    pub fn ends_in_call(&self) -> bool {
+        self.any_in_tail_position(&mut |last| match &last.data {
+            Data::ECall(_) | Data::ERequireString(_) | Data::ERequireResolveString(_) => true,
+            Data::ETemplate(template) => template.tag.is_some(),
+            _ => false,
+        })
     }
 
     /// Materialize an immutable JSON leaf/container value as an `Expr`.
@@ -299,19 +355,19 @@ impl Expr {
         None
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn as_string<'b>(&self, bump: &'b Bump) -> Option<&'b [u8]> {
         match &self.data {
-            Data::EString(str) => Some(str.string(bump).expect("OOM")),
+            Data::EString(str) => Some(str.string(bump)),
             _ => None,
         }
     }
 
     #[inline]
-    pub fn as_string_cloned<'b>(&self, bump: &'b Bump) -> Result<Option<&'b [u8]>, AllocError> {
+    pub fn as_string_cloned<'b>(&self, bump: &'b Bump) -> Option<&'b [u8]> {
         match &self.data {
-            Data::EString(str) => Ok(Some(str.string_cloned(bump)?)),
-            _ => Ok(None),
+            Data::EString(str) => Some(str.string_cloned(bump)),
+            _ => None,
         }
     }
 
@@ -366,134 +422,10 @@ impl Expr {
 
     // toJS alias deleted — `to_js` lives in `bun_js_parser_jsc::expr_jsc` extension trait.
 
-    /// Only use this for pretty-printing JSON. Do not use in transpiler.
-    ///
-    /// This does not handle edgecases like `-1` or stringifying arbitrary property lookups.
-    pub(crate) fn get_by_index(&self, index: u32, index_str: &[u8], bump: &Bump) -> Option<Expr> {
-        match &self.data {
-            Data::EArray(array) => {
-                if index >= array.items.len_u32() {
-                    return None;
-                }
-                Some(array.items.slice()[index as usize])
-            }
-            Data::EArrayJSON(array) => {
-                let items = array.get().items();
-                let item = items.get(index as usize)?;
-                Some(Expr::from_json_value(item, self.loc))
-            }
-            Data::EObjectJSON(object) => object
-                .get()
-                .properties()
-                .iter()
-                .find(|p| p.key.slice() == index_str)
-                .map(|p| Expr::from_json_value(&p.value, p.key_loc)),
-            Data::EObject(object) => {
-                for prop in object.properties.slice_const() {
-                    let Some(key) = &prop.key else { continue };
-                    match &key.data {
-                        Data::EString(str) => {
-                            if str.eql_bytes(index_str) {
-                                return prop.value;
-                            }
-                        }
-                        Data::ENumber(num) => {
-                            if num.to_u32() == index {
-                                return prop.value;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                None
-            }
-            Data::EString(str) => {
-                let mut str = *str;
-                if str.len() > index as usize {
-                    let slice = str.slice(bump);
-                    // TODO: this is not correct since .length refers to UTF-16 code units and not UTF-8 bytes
-                    // However, since this is only used in the JSON prettifier for `bun pm view`, it's not a blocker for shipping.
-                    if slice.len() > index as usize {
-                        return Some(Expr::init(
-                            E::String {
-                                data: Str::new(&slice[index as usize..][..1]),
-                                ..Default::default()
-                            },
-                            self.loc,
-                        ));
-                    }
-                }
-                None
-            }
-            _ => None,
-        }
-    }
-
-    /// This supports lookups like:
-    /// - `foo`
-    /// - `foo.bar`
-    /// - `foo[123]`
-    /// - `foo[123].bar`
-    /// - `foo[123].bar[456]`
-    /// - `foo[123].bar[456].baz`
-    /// - `foo[123].bar[456].baz.qux` // etc.
-    ///
-    /// This is not intended for use by the transpiler, instead by pretty printing JSON.
-    // The arena is threaded explicitly because get_by_index allocates an
-    // E.String slice into &Bump.
-    pub fn get_path_may_be_index(&self, bump: &Bump, name: &[u8]) -> Option<Expr> {
-        if name.is_empty() {
-            return None;
-        }
-
-        if let Some(idx) = bun_core::strings::index_of_any(name, b"[.") {
-            match name[idx] {
-                b'[' => {
-                    let end_idx = bun_core::strings::index_of_char_usize(name, b']')? as usize;
-                    let mut base_expr = *self;
-                    if idx > 0 {
-                        let key = &name[..idx];
-                        base_expr = base_expr.get(key)?;
-                    }
-
-                    let index_str: &[u8] = &name[idx + 1..end_idx];
-                    // Path segments are bytes, not UTF-8.
-                    let index: u32 = bun_core::parse_unsigned(index_str, 10).ok()?;
-                    let rest: &[u8] = if name.len() > end_idx {
-                        &name[end_idx + 1..]
-                    } else {
-                        b""
-                    };
-                    let result = base_expr.get_by_index(index, index_str, bump)?;
-                    if !rest.is_empty() {
-                        return result.get_path_may_be_index(bump, rest);
-                    }
-                    return Some(result);
-                }
-                b'.' => {
-                    let key = &name[..idx];
-                    let sub_expr = self.get(key)?;
-                    let subpath: &[u8] = if name.len() > idx {
-                        &name[idx + 1..]
-                    } else {
-                        b""
-                    };
-                    if !subpath.is_empty() {
-                        return sub_expr.get_path_may_be_index(bump, subpath);
-                    }
-                    return Some(sub_expr);
-                }
-                _ => unreachable!(),
-            }
-        }
-
-        self.get(name)
-    }
-
     /// Don't use this if you care about performance.
     ///
     /// Sets the value of a property, creating it if it doesn't exist.
-    pub fn set(&mut self, _bump: &Bump, name: &[u8], value: Expr) -> Result<(), AllocError> {
+    pub fn set(&mut self, _bump: &Bump, name: &[u8], value: Expr) {
         debug_assert!(matches!(self.data, Data::EObject(_)));
         let Data::EObject(obj) = &mut self.data else {
             unreachable!()
@@ -506,7 +438,7 @@ impl Expr {
             };
             if key_str.eql_bytes(name) {
                 prop.value = Some(value);
-                return Ok(());
+                return;
             }
         }
 
@@ -524,18 +456,12 @@ impl Expr {
                 ..Default::default()
             },
         );
-        Ok(())
     }
 
     /// Don't use this if you care about performance.
     ///
     /// Sets the value of a property to a string, creating it if it doesn't exist.
-    pub fn set_string(
-        expr: &mut Expr,
-        _bump: &Bump,
-        name: &[u8],
-        value: &[u8],
-    ) -> Result<(), AllocError> {
+    pub fn set_string(expr: &mut Expr, _bump: &Bump, name: &[u8], value: &[u8]) {
         debug_assert!(matches!(expr.data, Data::EObject(_)));
         let Data::EObject(obj) = &mut expr.data else {
             unreachable!()
@@ -554,7 +480,7 @@ impl Expr {
                     },
                     Loc::EMPTY,
                 ));
-                return Ok(());
+                return;
             }
         }
 
@@ -578,21 +504,6 @@ impl Expr {
                 ..Default::default()
             },
         );
-        Ok(())
-    }
-
-    pub fn get_string<'b>(
-        &self,
-        bump: &'b Bump,
-        name: &[u8],
-    ) -> Result<Option<(&'b [u8], Loc)>, AllocError> {
-        let expr = self;
-        if let Some(q) = expr.as_property(name) {
-            if let Some(str) = q.expr.as_string(bump) {
-                return Ok(Some((str, q.expr.loc)));
-            }
-        }
-        Ok(None)
     }
 
     pub fn get_number(&self, name: &[u8]) -> Option<(f64, Loc)> {
@@ -604,14 +515,10 @@ impl Expr {
         None
     }
 
-    pub fn get_string_cloned<'b>(
-        &self,
-        bump: &'b Bump,
-        name: &[u8],
-    ) -> Result<Option<&'b [u8]>, AllocError> {
+    pub fn get_string_cloned<'b>(&self, bump: &'b Bump, name: &[u8]) -> Option<&'b [u8]> {
         match self.as_property(name) {
             Some(q) => q.expr.as_string_cloned(bump),
-            None => Ok(None),
+            None => None,
         }
     }
 
@@ -673,19 +580,16 @@ impl Expr {
         let Data::EString(s) = &self.data else {
             return None;
         };
-        s.string(bump).ok()
+        Some(s.string(bump))
     }
 
     /// `as_string_hash` for JSON-parsed trees (always UTF-8, no rope) where no
     /// `Bump` is in scope. Debug-asserts the UTF-8 invariant; release falls
     /// back to a transient arena for the UTF-16 path.
     #[inline]
-    pub fn as_string_hash_utf8(
-        &self,
-        hash_fn: fn(&[u8]) -> u64,
-    ) -> Result<Option<u64>, AllocError> {
+    pub fn as_string_hash_utf8(&self, hash_fn: fn(&[u8]) -> u64) -> Option<u64> {
         match &self.data {
-            Data::EString(str) if str.is_utf8() => Ok(Some(hash_fn(&str.data))),
+            Data::EString(str) if str.is_utf8() => Some(hash_fn(&str.data)),
             Data::EString(_) => {
                 debug_assert!(
                     false,
@@ -694,26 +598,22 @@ impl Expr {
                 let bump = Bump::new();
                 self.as_string_hash(&bump, hash_fn)
             }
-            _ => Ok(None),
+            _ => None,
         }
     }
 
     #[inline]
-    pub(crate) fn as_string_hash(
-        &self,
-        bump: &Bump,
-        hash_fn: fn(&[u8]) -> u64,
-    ) -> Result<Option<u64>, AllocError> {
+    pub(crate) fn as_string_hash(&self, bump: &Bump, hash_fn: fn(&[u8]) -> u64) -> Option<u64> {
         match &self.data {
             Data::EString(str) => {
                 if str.is_utf8() {
-                    return Ok(Some(hash_fn(&str.data)));
+                    return Some(hash_fn(&str.data));
                 }
-                let utf8_str = str.string(bump)?;
+                let utf8_str = str.string(bump);
                 // bump-allocated, freed on reset
-                Ok(Some(hash_fn(utf8_str)))
+                Some(hash_fn(utf8_str))
             }
-            _ => Ok(None),
+            _ => None,
         }
     }
 }
@@ -739,58 +639,40 @@ impl Expr {
     // pass at runtime here. Revisit once `Code` gains `ConstParamTy` — call
     // sites are a handful of literal ops.
     pub fn join_with_left_associative_op(op: Op::Code, a: Expr, b: Expr) -> Expr {
-        Self::join_with_left_associative_op_with_check(op, a, b, bun_core::StackCheck::init())
-    }
+        use crate::simplify::{binary, operands_of};
 
-    fn join_with_left_associative_op_with_check(
-        op: Op::Code,
-        a: Expr,
-        b: Expr,
-        stack_check: bun_core::StackCheck,
-    ) -> Expr {
-        if stack_check.is_safe_to_recurse() {
-            // "(a, b) op c" => "a, b op c"
-            if let Data::EBinary(mut comma) = a.data {
-                if comma.op == crate::OpCode::BinComma {
-                    comma.right = Self::join_with_left_associative_op_with_check(
-                        op,
-                        comma.right,
-                        b,
-                        stack_check,
-                    );
-                    return a;
+        fn join(op: Op::Code, a: Expr, b: Expr, rotations_left: &mut u32) -> Expr {
+            if *rotations_left > 0 {
+                // "(a, b) op c" => "a, b op c"
+                if let Some((before, last)) = operands_of(a, Op::Code::BinComma) {
+                    *rotations_left -= 1;
+                    return before.join_with_comma(join(op, last, b, rotations_left));
                 }
             }
 
             // "a op (b op c)" => "(a op b) op c"
             // "a op (b op (c op d))" => "((a op b) op c) op d"
-            if let Data::EBinary(binary) = b.data {
-                if binary.op == op {
-                    return Self::join_with_left_associative_op_with_check(
-                        op,
-                        Self::join_with_left_associative_op_with_check(
-                            op,
-                            a,
-                            binary.left,
-                            stack_check,
-                        ),
-                        binary.right,
-                        stack_check,
-                    );
+            let mut chain = bun_collections::smallvec::SmallVec::<[Expr; 8]>::new();
+            let mut first = b;
+            while let Some((left, right)) = operands_of(first, op) {
+                // Rotating only a part of "b" would add parentheses for each operand that joins it
+                if chain.len() as u32 == *rotations_left {
+                    return binary(op, a, b);
                 }
+                chain.push(right);
+                first = left;
             }
+            *rotations_left -= chain.len() as u32;
+            let mut joined = binary(op, a, first);
+            while let Some(right) = chain.pop() {
+                joined = join(op, joined, right, rotations_left);
+            }
+            joined
         }
 
-        // "a op b" => "a op b"
-        // "(a op b) op c" => "(a op b) op c"
-        Expr::init(
-            E::Binary {
-                op,
-                left: a,
-                right: b,
-            },
-            a.loc,
-        )
+        // Rotating copies "b", so a chain that grows from the right would take quadratic memory.
+        // With this limit it gets parentheses once for every 128 operands.
+        join(op, a, b, &mut 128)
     }
 
     // Uses the thread-local `data::Store`, so no allocator parameter is needed.
@@ -855,24 +737,6 @@ impl Expr {
             right.extract_numeric_value()?,
         ])
     }
-
-    pub fn extract_string_values(
-        left: &Data,
-        right: &Data,
-        bump: &Bump,
-    ) -> Option<[crate::StoreRef<E::String>; 2]> {
-        let mut l_string = Data::extract_string_value(*left)?;
-        let mut r_string = Data::extract_string_value(*right)?;
-        // `extract_string_value` returns the arena `StoreRef`; mutate via DerefMut.
-        l_string.resolve_rope_if_needed(bump);
-        r_string.resolve_rope_if_needed(bump);
-
-        if l_string.is_utf8() != r_string.is_utf8() {
-            return None;
-        }
-
-        Some([l_string, r_string])
-    }
 }
 
 // We don't need to dynamically allocate booleans: `E::Boolean` is inline in
@@ -934,6 +798,7 @@ impl_into_expr_data_boxed! {
     Index => EIndex,
     Arrow => EArrow,
     JSXElement => EJsxElement,
+    JSXText => EJsxText,
     BigInt => EBigInt,
     Object => EObject,
     ObjectJSON => EObjectJSON,
@@ -1147,6 +1012,7 @@ pub enum Tag {
     ESpecial,
     EInlinedEnum,
     ENameOfSymbol,
+    EJsxText,
 }
 
 impl Tag {
@@ -1247,8 +1113,8 @@ impl Expr {
     // will potentially be simplified to avoid generating unnecessary extra "!"
     // operators. For example, calling this with "!!x" will return "!x" instead
     // of returning "!!!x".
-    pub(crate) fn not(&self, bump: &Bump) -> Expr {
-        self.maybe_simplify_not(bump).unwrap_or_else(|| {
+    pub fn not(&self) -> Expr {
+        self.maybe_simplify_not().unwrap_or_else(|| {
             Expr::init(
                 E::Unary {
                     op: crate::OpCode::UnNot,
@@ -1270,7 +1136,7 @@ impl Expr {
     /// whole operator (i.e. the "!x") if it can be simplified, or false if not.
     /// It's separate from "Not()" above to avoid allocation on failure in case
     /// that is undesired.
-    pub fn maybe_simplify_not(&self, bump: &Bump) -> Option<Expr> {
+    pub fn maybe_simplify_not(&self) -> Option<Expr> {
         let expr = self;
         match expr.data {
             Data::ENull(_) | Data::EUndefined(_) => {
@@ -1300,46 +1166,26 @@ impl Expr {
                     return Some(un.value);
                 }
             }
-            Data::EBinary(mut ex) => {
-                // TODO: evaluate whether or not it is safe to do this mutation since it's modifying in-place.
+            Data::EBinary(ex) => {
                 // Make sure that these transformations are all safe for special values.
                 // For example, "!(a < b)" is not the same as "a >= b" if a and/or b are
                 // NaN (or undefined, or null, or possibly other problem cases too).
-                //
-                // `StoreRef` is a `Copy` `NonNull` handle, so copying it out of
-                // the (immutable) `Data` and `DerefMut`-ing reaches the same
-                // arena slot.
-                match ex.op {
-                    crate::OpCode::BinLooseEq => {
-                        // "!(a == b)" => "a != b"
-                        ex.op = crate::OpCode::BinLooseNe;
-                        return Some(*expr);
-                    }
-                    crate::OpCode::BinLooseNe => {
-                        // "!(a != b)" => "a == b"
-                        ex.op = crate::OpCode::BinLooseEq;
-                        return Some(*expr);
-                    }
-                    crate::OpCode::BinStrictEq => {
-                        // "!(a === b)" => "a !== b"
-                        ex.op = crate::OpCode::BinStrictNe;
-                        return Some(*expr);
-                    }
-                    crate::OpCode::BinStrictNe => {
-                        // "!(a !== b)" => "a === b"
-                        ex.op = crate::OpCode::BinStrictEq;
-                        return Some(*expr);
-                    }
+                let op = match ex.op {
+                    // "!(a == b)" => "a != b"
+                    crate::OpCode::BinLooseEq => crate::OpCode::BinLooseNe,
+                    crate::OpCode::BinLooseNe => crate::OpCode::BinLooseEq,
+                    crate::OpCode::BinStrictEq => crate::OpCode::BinStrictNe,
+                    crate::OpCode::BinStrictNe => crate::OpCode::BinStrictEq,
+                    // "!(a, b)" => "a, !b"
                     crate::OpCode::BinComma => {
-                        // "!(a, b)" => "a, !b"
-                        ex.right = ex.right.not(bump);
-                        return Some(*expr);
+                        return Some(ex.left.join_with_comma(ex.right.not()));
                     }
-                    _ => {}
-                }
+                    _ => return None,
+                };
+                return Some(expr.at(E::Binary { op, ..*ex }));
             }
             Data::EInlinedEnum(inlined) => {
-                return inlined.value.maybe_simplify_not(bump);
+                return inlined.value.maybe_simplify_not();
             }
             _ => {}
         }
@@ -1347,7 +1193,7 @@ impl Expr {
         None
     }
 
-    pub(crate) fn to_string_expr_without_side_effects(&self, bump: &Bump) -> Option<Expr> {
+    pub fn to_string_expr_without_side_effects(&self, bump: &Bump) -> Option<Expr> {
         let expr = self;
         let unwrapped = expr.unwrap_inlined();
         let slice: Option<&[u8]> = match unwrapped.data {
@@ -1495,6 +1341,8 @@ pub enum Data {
     EInlinedEnum(StoreRef<E::InlinedEnum>),
 
     ENameOfSymbol(StoreRef<E::NameOfSymbol>),
+
+    EJsxText(StoreRef<E::JSXText>),
 }
 
 // ── Layout guards ─────────────────────────────────────────────────────────
@@ -1531,6 +1379,10 @@ const _: () = assert!(core::mem::size_of::<StoreRef<E::Binary>>() == core::mem::
 const _: () = assert!(core::mem::size_of::<crate::G::FnBody>() == 16);
 const _: () = assert!(core::mem::size_of::<E::Arrow>() <= 32);
 const _: () = assert!(core::mem::size_of::<crate::S::Block>() == 16);
+// The phase of an import is on its record, or in `import_record_index` for a call without one.
+const _: () = assert!(core::mem::size_of::<E::Import>() == 44);
+const _: () = assert!(core::mem::size_of::<crate::S::Import>() == 48);
+const _: () = assert!(core::mem::size_of::<crate::ImportRecord<'_>>() == 112);
 
 // Field-style accessors (`data.e_string()`, `data.e_object()`). The match arms
 // in this file use these heavily; keeping them as inherent methods avoids
@@ -1597,12 +1449,6 @@ impl Data {
     /// Panics if not an object — callers gate with `is_object()` /
     /// `is_e_object()` first.
     #[inline]
-    pub fn as_e_object(&self) -> StoreRef<E::Object> {
-        self.e_object()
-            .expect("ExprData::as_e_object on non-object")
-    }
-    /// Mutable counterpart of `as_e_object()`; panics if not an object.
-    #[inline]
     pub fn as_e_object_mut(&mut self) -> &mut E::Object {
         self.e_object_mut()
             .expect("ExprData::as_e_object_mut on non-object")
@@ -1638,14 +1484,6 @@ impl Data {
     pub fn e_binary(&self) -> Option<StoreRef<E::Binary>> {
         if let Data::EBinary(v) = *self {
             Some(v)
-        } else {
-            None
-        }
-    }
-    #[inline]
-    pub fn e_binary_mut(&mut self) -> Option<&mut E::Binary> {
-        if let Data::EBinary(v) = self {
-            Some(&mut **v)
         } else {
             None
         }
@@ -1699,14 +1537,6 @@ impl Data {
         }
     }
     #[inline]
-    pub fn e_dot_mut(&mut self) -> Option<&mut E::Dot> {
-        if let Data::EDot(v) = self {
-            Some(&mut **v)
-        } else {
-            None
-        }
-    }
-    #[inline]
     pub fn e_index(&self) -> Option<StoreRef<E::Index>> {
         if let Data::EIndex(v) = *self {
             Some(v)
@@ -1717,14 +1547,6 @@ impl Data {
     #[inline]
     pub fn e_arrow(&self) -> Option<StoreRef<E::Arrow>> {
         if let Data::EArrow(v) = *self {
-            Some(v)
-        } else {
-            None
-        }
-    }
-    #[inline]
-    pub fn e_jsx_element(&self) -> Option<StoreRef<E::JSXElement>> {
-        if let Data::EJsxElement(v) = *self {
             Some(v)
         } else {
             None
@@ -1812,7 +1634,8 @@ fn json_value_deep_clone(
     value: &E::JsonValue,
     loc: Loc,
     bump: &Bump,
-) -> Result<Expr, bun_alloc::AllocError> {
+    stack_check: bun_core::StackCheck,
+) -> Result<Expr, crate::Error> {
     Ok(match value {
         E::JsonValue::String(s) => {
             let bytes: &[u8] = bump.alloc_slice_copy(s.slice());
@@ -1820,11 +1643,11 @@ fn json_value_deep_clone(
         }
         E::JsonValue::Object(o) => Expr {
             loc,
-            data: Data::EObjectJSON(*o).deep_clone_no_detach(bump)?,
+            data: Data::EObjectJSON(*o).deep_clone_no_detach(bump, stack_check)?,
         },
         E::JsonValue::Array(a) => Expr {
             loc,
-            data: Data::EArrayJSON(*a).deep_clone_no_detach(bump)?,
+            data: Data::EArrayJSON(*a).deep_clone_no_detach(bump, stack_check)?,
         },
         _ => Expr::from_json_value(value, loc),
     })
@@ -1852,29 +1675,20 @@ impl Data {
 // Data — heavy transform/analysis methods (clone/deep_clone/fold/etc).
 
 impl Data {
-    /// Deep-clone this subtree into `bump`.
-    ///
-    /// Nodes go into `bump`; embedded `AstVec`s (`items`/`properties`/…)
-    /// allocate via `AstAlloc`, which reads the thread's active allocation
-    /// state. If a per-parse `ASTMemoryAllocator` scope is active that state
-    /// is bulk-freed while the cloned tree (e.g. `WorkspacePackageJSONCache`)
-    /// still references the buffers — UAF. This entry point installs a
-    /// [`DetachAstHeap`] guard so
-    /// those vecs land on global mimalloc. The guard is installed once here
-    /// and at [`Expr::deep_clone`]; the recursive body goes through
-    /// `*_no_detach` so we don't pay 3 TLS ops per node.
-    pub fn deep_clone(&self, bump: &Bump) -> Result<Data, AllocError> {
-        let _g = bun_alloc::ast_alloc::DetachAstHeap::new();
-        self.deep_clone_no_detach(bump)
-    }
-
-    fn deep_clone_no_detach(&self, bump: &Bump) -> Result<Data, AllocError> {
+    fn deep_clone_no_detach(
+        &self,
+        bump: &Bump,
+        stack_check: bun_core::StackCheck,
+    ) -> Result<Data, crate::Error> {
+        if !stack_check.is_safe_to_recurse() {
+            return Err(crate::Error::StackOverflow);
+        }
         let this = *self;
         match &this {
             Data::EArray(el) => {
                 let items = el
                     .items
-                    .try_deep_clone_with(|e| e.deep_clone_no_detach(bump))?;
+                    .try_deep_clone_with(|e| e.deep_clone_no_detach(bump, stack_check))?;
                 let item = bump.alloc(E::Array {
                     items,
                     comma_after_spread: el.comma_after_spread,
@@ -1900,7 +1714,12 @@ impl Data {
                             E::EString::init(key_bytes),
                             row.key_loc,
                         )),
-                        value: Some(json_value_deep_clone(&row.value, value_loc, bump)?),
+                        value: Some(json_value_deep_clone(
+                            &row.value,
+                            value_loc,
+                            bump,
+                            stack_check,
+                        )?),
                         kind: G::PropertyKind::Normal,
                         initializer: None,
                         ..Default::default()
@@ -1922,7 +1741,7 @@ impl Data {
                     Vec::with_capacity_in(rows.len(), bun_alloc::AstAlloc);
                 for (i, value) in rows.iter().enumerate() {
                     let loc = item_locs.map_or(crate::Loc::EMPTY, |l| l[i]);
-                    items.push(json_value_deep_clone(value, loc, bump)?);
+                    items.push(json_value_deep_clone(value, loc, bump, stack_check)?);
                 }
                 let item = bump.alloc(E::Array {
                     items,
@@ -1935,7 +1754,7 @@ impl Data {
             Data::EUnary(el) => {
                 let item = bump.alloc(E::Unary {
                     op: el.op,
-                    value: el.value.deep_clone_no_detach(bump)?,
+                    value: el.value.deep_clone_no_detach(bump, stack_check)?,
                     flags: el.flags,
                 });
                 Ok(Data::EUnary(StoreRef::from_bump(item)))
@@ -1943,8 +1762,8 @@ impl Data {
             Data::EBinary(el) => {
                 let item = bump.alloc(E::Binary {
                     op: el.op,
-                    left: el.left.deep_clone_no_detach(bump)?,
-                    right: el.right.deep_clone_no_detach(bump)?,
+                    left: el.left.deep_clone_no_detach(bump, stack_check)?,
+                    right: el.right.deep_clone_no_detach(bump, stack_check)?,
                 });
                 Ok(Data::EBinary(StoreRef::from_bump(item)))
             }
@@ -1953,53 +1772,52 @@ impl Data {
                 let src_props: &[G::Property] = el.properties.slice();
                 let mut properties = bun_alloc::ArenaVec::with_capacity_in(src_props.len(), bump);
                 for prop in src_props.iter() {
-                    properties.push(prop.deep_clone(bump)?);
+                    properties.push(prop.deep_clone(bump, stack_check)?);
                 }
                 let properties = crate::StoreSlice::new_mut(properties.into_bump_slice_mut());
 
                 let item = bump.alloc(E::Class {
                     class_keyword: el.class_keyword,
-                    ts_decorators: el
-                        .ts_decorators
-                        .try_deep_clone_with(|e| e.deep_clone_no_detach(bump))?,
+                    ts_decorators: G::deep_clone_decorators(&el.ts_decorators, bump, stack_check)?,
                     class_name: el.class_name,
                     extends: match &el.extends {
-                        Some(e) => Some(e.deep_clone_no_detach(bump)?),
+                        Some(e) => Some(e.deep_clone_no_detach(bump, stack_check)?),
                         None => None,
                     },
                     body_loc: el.body_loc,
                     close_brace_loc: el.close_brace_loc,
                     properties,
-                    has_decorators: el.has_decorators,
-                    should_lower_standard_decorators: el.should_lower_standard_decorators,
+                    decorators: el.decorators,
+                    has_auto_accessor: el.has_auto_accessor,
                 });
                 Ok(Data::EClass(StoreRef::from_bump(item)))
             }
             Data::ENew(el) => {
                 let item = bump.alloc(E::New {
-                    target: el.target.deep_clone_no_detach(bump)?,
+                    target: el.target.deep_clone_no_detach(bump, stack_check)?,
                     args: el
                         .args
-                        .try_deep_clone_with(|e| e.deep_clone_no_detach(bump))?,
+                        .try_deep_clone_with(|e| e.deep_clone_no_detach(bump, stack_check))?,
                     can_be_unwrapped_if_unused: el.can_be_unwrapped_if_unused,
                     close_parens_loc: el.close_parens_loc,
+                    is_in_tail_position: el.is_in_tail_position,
                 });
                 Ok(Data::ENew(StoreRef::from_bump(item)))
             }
             Data::EFunction(el) => {
                 let item = bump.alloc(E::Function {
-                    func: el.func.deep_clone(bump)?,
+                    func: el.func.deep_clone(bump, stack_check)?,
                 });
                 Ok(Data::EFunction(StoreRef::from_bump(item)))
             }
             Data::ECall(el) => {
                 let item = bump.alloc(E::Call {
-                    target: el.target.deep_clone_no_detach(bump)?,
+                    target: el.target.deep_clone_no_detach(bump, stack_check)?,
                     args: el
                         .args
-                        .try_deep_clone_with(|e| e.deep_clone_no_detach(bump))?,
+                        .try_deep_clone_with(|e| e.deep_clone_no_detach(bump, stack_check))?,
                     optional_chain: el.optional_chain,
-                    is_direct_eval: el.is_direct_eval,
+                    kind: el.kind,
                     close_paren_loc: el.close_paren_loc,
                     can_be_unwrapped_if_unused: el.can_be_unwrapped_if_unused,
                     was_jsx_element: el.was_jsx_element,
@@ -2008,7 +1826,7 @@ impl Data {
             }
             Data::EDot(el) => {
                 let item = bump.alloc(E::Dot {
-                    target: el.target.deep_clone_no_detach(bump)?,
+                    target: el.target.deep_clone_no_detach(bump, stack_check)?,
                     name: el.name,
                     name_loc: el.name_loc,
                     optional_chain: el.optional_chain,
@@ -2020,8 +1838,8 @@ impl Data {
             }
             Data::EIndex(el) => {
                 let item = bump.alloc(E::Index {
-                    target: el.target.deep_clone_no_detach(bump)?,
-                    index: el.index.deep_clone_no_detach(bump)?,
+                    target: el.target.deep_clone_no_detach(bump, stack_check)?,
+                    index: el.index.deep_clone_no_detach(bump, stack_check)?,
                     optional_chain: el.optional_chain,
                     is_import_property_use: el.is_import_property_use,
                 });
@@ -2030,7 +1848,7 @@ impl Data {
             Data::EArrow(el) => {
                 let mut args = bun_alloc::ArenaVec::with_capacity_in(el.args.len(), bump);
                 for i in 0..el.args.len() {
-                    args.push(el.args[i].deep_clone(bump)?);
+                    args.push(el.args[i].deep_clone(bump, stack_check)?);
                 }
                 let item = bump.alloc(E::Arrow {
                     args: crate::StoreSlice::new(args.into_bump_slice()),
@@ -2041,21 +1859,22 @@ impl Data {
                     is_async: el.is_async,
                     has_rest_arg: el.has_rest_arg,
                     prefer_expr: el.prefer_expr,
-                    has_react_hooks_suppression: el.has_react_hooks_suppression,
+                    flags: el.flags,
                 });
                 Ok(Data::EArrow(StoreRef::from_bump(item)))
             }
             Data::EJsxElement(el) => {
                 let item = bump.alloc(E::JSXElement {
                     tag: match &el.tag {
-                        Some(tag) => Some(tag.deep_clone_no_detach(bump)?),
+                        Some(tag) => Some(tag.deep_clone_no_detach(bump, stack_check)?),
                         None => None,
                     },
-                    properties: el.properties.try_deep_clone_with(|p| p.deep_clone(bump))?,
+                    properties: el
+                        .properties
+                        .try_deep_clone_with(|p| p.deep_clone(bump, stack_check))?,
                     children: el
                         .children
-                        .try_deep_clone_with(|e| e.deep_clone_no_detach(bump))?,
-                    key_prop_index: el.key_prop_index,
+                        .try_deep_clone_with(|e| e.deep_clone_no_detach(bump, stack_check))?,
                     flags: el.flags,
                     close_tag_loc: el.close_tag_loc,
                 });
@@ -2063,7 +1882,9 @@ impl Data {
             }
             Data::EObject(el) => {
                 let item = bump.alloc(E::Object {
-                    properties: el.properties.try_deep_clone_with(|p| p.deep_clone(bump))?,
+                    properties: el
+                        .properties
+                        .try_deep_clone_with(|p| p.deep_clone(bump, stack_check))?,
                     comma_after_spread: el.comma_after_spread,
                     is_single_line: el.is_single_line,
                     is_parenthesized: el.is_parenthesized,
@@ -2074,14 +1895,17 @@ impl Data {
             }
             Data::ESpread(el) => {
                 let item = bump.alloc(E::Spread {
-                    value: el.value.deep_clone_no_detach(bump)?,
+                    value: el.value.deep_clone_no_detach(bump, stack_check)?,
                 });
                 Ok(Data::ESpread(StoreRef::from_bump(item)))
             }
             Data::ETemplate(el) => {
                 let item = bump.alloc(E::Template {
                     tag: match &el.tag {
-                        Some(tag) => Some(tag.deep_clone_no_detach(bump)?),
+                        Some(tag) => Some(E::TemplateTag {
+                            expr: tag.expr.deep_clone_no_detach(bump, stack_check)?,
+                            ..*tag
+                        }),
                         None => None,
                     },
                     parts: el.parts,
@@ -2100,14 +1924,14 @@ impl Data {
             }
             Data::EAwait(el) => {
                 let item = bump.alloc(E::Await {
-                    value: el.value.deep_clone_no_detach(bump)?,
+                    value: el.value.deep_clone_no_detach(bump, stack_check)?,
                 });
                 Ok(Data::EAwait(StoreRef::from_bump(item)))
             }
             Data::EYield(el) => {
                 let item = bump.alloc(E::Yield {
                     value: match &el.value {
-                        Some(value) => Some(value.deep_clone_no_detach(bump)?),
+                        Some(value) => Some(value.deep_clone_no_detach(bump, stack_check)?),
                         None => None,
                     },
                     is_star: el.is_star,
@@ -2116,16 +1940,16 @@ impl Data {
             }
             Data::EIf(el) => {
                 let item = bump.alloc(E::If {
-                    test: el.test.deep_clone_no_detach(bump)?,
-                    yes: el.yes.deep_clone_no_detach(bump)?,
-                    no: el.no.deep_clone_no_detach(bump)?,
+                    test: el.test.deep_clone_no_detach(bump, stack_check)?,
+                    yes: el.yes.deep_clone_no_detach(bump, stack_check)?,
+                    no: el.no.deep_clone_no_detach(bump, stack_check)?,
                 });
                 Ok(Data::EIf(StoreRef::from_bump(item)))
             }
             Data::EImport(el) => {
                 let item = bump.alloc(E::Import {
-                    expr: el.expr.deep_clone_no_detach(bump)?,
-                    options: el.options.deep_clone_no_detach(bump)?,
+                    expr: el.expr.deep_clone_no_detach(bump, stack_check)?,
+                    options: el.options.deep_clone_no_detach(bump, stack_check)?,
                     import_record_index: el.import_record_index,
                     namespace_ref: el.namespace_ref,
                 });
@@ -2142,8 +1966,7 @@ impl Data {
                     next: el.next,
                     end: el.end,
                     rope_len: el.rope_len,
-                    is_utf16: el.is_utf16,
-                    toml_datetime: el.toml_datetime,
+                    content: el.content,
                 });
                 Ok(Data::EString(StoreRef::from_bump(item)))
             }
@@ -2166,52 +1989,77 @@ impl Data {
     /// Hashes each scalar individually so the output is deterministic — no
     /// padding bytes are fed to the hasher (this is only consumed by React
     /// Refresh signature generation; only stability is required).
-    pub fn write_to_hasher<H, S>(&self, hasher: &mut H, symbol_table: &mut S)
+    pub fn write_to_hasher<H>(&self, hasher: &mut H, symbol_table: &[Symbol])
     where
         H: bun_core::Hasher + ?Sized,
-        S: crate::base::SymbolTable + ?Sized,
     {
-        // Local mirror of `bun.writeAnyToHasher` for padding-free POD —
-        // `bun_core::write_any_to_hasher` is bound by `AsBytes` (ints only) and
-        // we cannot extend that trait from this crate-file scope. `NoUninit`
-        // bound lets `bytemuck::bytes_of` view the value's bytes safely.
-        #[inline(always)]
-        fn raw<H: bun_core::Hasher + ?Sized, T: bytemuck::NoUninit>(h: &mut H, v: T) {
-            h.update(bytemuck::bytes_of(&v));
+        self.write_to_hasher_with_check(hasher, symbol_table, bun_core::StackCheck::init());
+    }
+
+    fn write_to_hasher_with_check<H>(
+        &self,
+        hasher: &mut H,
+        symbol_table: &[Symbol],
+        stack_check: bun_core::StackCheck,
+    ) where
+        H: bun_core::Hasher + ?Sized,
+    {
+        if !stack_check.is_safe_to_recurse() {
+            return;
         }
+
+        use bun_core::write_any_to_hasher as raw;
         #[inline(always)]
-        fn name_of<H: bun_core::Hasher + ?Sized, S: crate::base::SymbolTable + ?Sized>(
-            h: &mut H,
-            symbol_table: &mut S,
-            r: Ref,
-        ) {
-            let sym = r.get_symbol(symbol_table);
-            // SAFETY: `original_name` is an arena-owned slice valid for the
-            // parser/AST arena that `symbol_table` borrows from.
-            h.update(sym.original_name.slice());
+        fn name_of<H: bun_core::Hasher + ?Sized>(h: &mut H, symbol_table: &[Symbol], r: Ref) {
+            h.update(symbol_table[r.inner_index() as usize].original_name);
         }
 
         raw(hasher, self.tag() as u8);
         match self {
             Data::ENameOfSymbol(e) => name_of(hasher, symbol_table, e.ref_),
+            Data::EJsxText(e) => hasher.update(e.raw.slice()),
             Data::EArray(e) => {
                 raw(hasher, e.is_single_line);
                 raw(hasher, e.is_parenthesized);
                 raw(hasher, e.was_originally_macro);
                 raw(hasher, e.items.len_u32());
                 for item in e.items.slice() {
-                    item.data.write_to_hasher(hasher, symbol_table);
+                    item.data
+                        .write_to_hasher_with_check(hasher, symbol_table, stack_check);
                 }
             }
             Data::EUnary(e) => {
                 raw(hasher, e.flags.bits());
                 raw(hasher, e.op as u8);
-                e.value.data.write_to_hasher(hasher, symbol_table);
+                e.value
+                    .data
+                    .write_to_hasher_with_check(hasher, symbol_table, stack_check);
             }
             Data::EBinary(e) => {
-                raw(hasher, e.op as u8);
-                e.left.data.write_to_hasher(hasher, symbol_table);
-                e.right.data.write_to_hasher(hasher, symbol_table);
+                // Not recursive on the left: the parser builds `a + b + …` in a loop, to any depth.
+                let mut node = *e;
+                let mut parents: Vec<StoreRef<E::Binary>> = Vec::new();
+                loop {
+                    raw(hasher, node.op as u8);
+                    let Data::EBinary(left) = node.left.data else {
+                        break;
+                    };
+                    raw(hasher, node.left.data.tag() as u8);
+                    parents.push(node);
+                    node = left;
+                }
+                node.left
+                    .data
+                    .write_to_hasher_with_check(hasher, symbol_table, stack_check);
+                node.right
+                    .data
+                    .write_to_hasher_with_check(hasher, symbol_table, stack_check);
+                while let Some(parent) = parents.pop() {
+                    parent
+                        .right
+                        .data
+                        .write_to_hasher_with_check(hasher, symbol_table, stack_check);
+                }
             }
             Data::EClass(_) => {}
             Data::ENew(_) | Data::ECall(_) => {}
@@ -2239,13 +2087,19 @@ impl Data {
                 // the prior raw-byte reinterpretation produced.
                 raw(hasher, e.optional_chain.map_or(2u8, |c| c as u8));
                 raw(hasher, e.name.len());
-                e.target.data.write_to_hasher(hasher, symbol_table);
+                e.target
+                    .data
+                    .write_to_hasher_with_check(hasher, symbol_table, stack_check);
                 hasher.update(&e.name);
             }
             Data::EIndex(e) => {
                 raw(hasher, e.optional_chain.map_or(2u8, |c| c as u8));
-                e.target.data.write_to_hasher(hasher, symbol_table);
-                e.index.data.write_to_hasher(hasher, symbol_table);
+                e.target
+                    .data
+                    .write_to_hasher_with_check(hasher, symbol_table, stack_check);
+                e.index
+                    .data
+                    .write_to_hasher_with_check(hasher, symbol_table, stack_check);
             }
             Data::EArrow(_) => {}
             Data::EJsxElement(_e) => {
@@ -2255,17 +2109,23 @@ impl Data {
                 // autofix
             }
             Data::ESpread(e) => {
-                e.value.data.write_to_hasher(hasher, symbol_table);
+                e.value
+                    .data
+                    .write_to_hasher_with_check(hasher, symbol_table, stack_check);
             }
             Data::EAwait(e) => {
-                e.value.data.write_to_hasher(hasher, symbol_table);
+                e.value
+                    .data
+                    .write_to_hasher_with_check(hasher, symbol_table, stack_check);
             }
             Data::EYield(e) => {
                 // Hash the `Option` discriminant, then recurse into the value.
                 raw(hasher, e.is_star);
                 raw(hasher, e.value.is_some());
                 if let Some(value) = &e.value {
-                    value.data.write_to_hasher(hasher, symbol_table);
+                    value
+                        .data
+                        .write_to_hasher_with_check(hasher, symbol_table, stack_check);
                 }
             }
             Data::ETemplate(_e) => {
@@ -2299,7 +2159,7 @@ impl Data {
                 if current.is_utf8() {
                     hasher.update(&current.data);
                 } else {
-                    hasher.update(bytemuck::cast_slice::<u16, u8>(current.slice16()));
+                    hasher.update(bun_core::slice_as_bytes(current.slice16()));
                 }
                 hasher.update(b"\x00");
             }
@@ -2314,7 +2174,9 @@ impl Data {
             }
             Data::EInlinedEnum(e) => {
                 // pretend there is no comment
-                e.value.data.write_to_hasher(hasher, symbol_table);
+                e.value
+                    .data
+                    .write_to_hasher_with_check(hasher, symbol_table, stack_check);
             }
             // no data
             Data::ERequireCallTarget
@@ -2472,7 +2334,7 @@ impl Data {
                             break 'brk PrimitiveType::String;
                         }
 
-                        if left == PrimitiveType::Bigint || right == PrimitiveType::Bigint {
+                        if left == PrimitiveType::Bigint && right == PrimitiveType::Bigint {
                             break 'brk PrimitiveType::Bigint;
                         }
 
@@ -2489,6 +2351,13 @@ impl Data {
                         }
 
                         break 'brk PrimitiveType::Mixed; // Can be number or bigint or string (or an exception)
+                    }
+
+                    crate::OpCode::BinAddAssign => {
+                        break 'brk match binary.right.data.known_primitive_with_check(stack_check) {
+                            PrimitiveType::String => PrimitiveType::String,
+                            _ => PrimitiveType::Mixed,
+                        };
                     }
 
                     crate::OpCode::BinSub
@@ -2576,10 +2445,8 @@ impl Data {
             Data::ENull(_) => Some(0.0),
             Data::EUndefined(_) => Some(f64::NAN),
             Data::EString(str) => {
-                if str.next.is_some() {
-                    return None;
-                }
-                if !str.is_utf8() {
+                // White space that is not ASCII is trimmed too
+                if str.next.is_some() || !str.is_utf8() || !bun_core::is_all_ascii(str.slice8()) {
                     return None;
                 }
                 // +'1' => 1
@@ -2587,20 +2454,7 @@ impl Data {
             }
             Data::EBoolean(b) | Data::EBranchBoolean(b) => Some(if b.value { 1.0 } else { 0.0 }),
             Data::ENumber(n) => Some(n.value()),
-            Data::EInlinedEnum(inlined) => match &inlined.value.data {
-                Data::ENumber(num) => Some(num.value()),
-                Data::EString(str) => {
-                    if str.next.is_some() {
-                        return None;
-                    }
-                    if !str.is_utf8() {
-                        return None;
-                    }
-                    // +'1' => 1
-                    Some(string_to_equivalent_number_value(str.slice8()))
-                }
-                _ => None,
-            },
+            Data::EInlinedEnum(inlined) => inlined.value.data.to_number(),
             _ => None,
         }
     }
@@ -2652,11 +2506,6 @@ impl Data {
     }
 
     // toJS alias deleted — see `bun_js_parser_jsc::expr_jsc::DataJsc` extension trait.
-
-    #[inline]
-    pub fn is_string_value(&self) -> bool {
-        matches!(self, Data::EString(_))
-    }
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -2686,8 +2535,7 @@ impl From<bool> for Equality {
 }
 
 // `adt_const_params` (enum const-generic) is nightly-only. Lower to a sealed
-// ZST trait, same pattern as `bun_paths::resolve_path::PlatformT`; callers use
-// `Data::eql::<P, LooseEql>(...)` / `<P, StrictEql>`.
+// ZST trait; callers use `Data::eql::<P, LooseEql>(...)` / `<P, StrictEql>`.
 pub trait EqlKindT: Copy {
     const STRICT: bool;
 }
@@ -2703,9 +2551,7 @@ impl EqlKindT for StrictEql {
 }
 
 /// Minimal parser surface needed by `Data::eql` — only the arena and the
-/// module ref are touched. Kept separate from
-/// `ast::p::ParserLike` so this file does not grow that trait (out of scope);
-/// blanket-impl'd for every `P<...>` instantiation below.
+/// module ref are touched. Blanket-impl'd for every `P<...>` instantiation below.
 pub trait EqlParser {
     fn arena(&self) -> &Bump;
     fn module_ref(&self) -> Ref;
@@ -2887,6 +2733,7 @@ crate::new_store!(
         E::EString,
         E::InlinedEnum,
         E::NameOfSymbol,
+        E::JSXText,
     ],
     512
 );
@@ -2904,7 +2751,8 @@ pub use data::Store;
 // Helpers
 // ───────────────────────────────────────────────────────────────────────────
 
-fn string_to_equivalent_number_value(str: &[u8]) -> f64 {
+/// `Number(str)`.
+pub fn string_to_equivalent_number_value(str: &[u8]) -> f64 {
     // +"" -> 0
     if str.is_empty() {
         return 0.0;

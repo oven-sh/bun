@@ -85,7 +85,7 @@ fn is_enabled_once() {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         is_enabled_on_linux_once();
-        if !Linux::is_supported() {
+        if IS_ENABLED.load(Ordering::SeqCst) && !Linux::is_supported() {
             IS_ENABLED.store(false, Ordering::SeqCst);
         }
     }
@@ -111,7 +111,10 @@ pub fn trace(event: PerfEvent) -> Ctx {
 
     #[cfg(target_os = "macos")]
     {
-        return Ctx::Enabled(Darwin::init(event as i32));
+        return match Darwin::get() {
+            Some(log) => Ctx::Enabled(Darwin::init(log, event as i32)),
+            None => Ctx::Disabled(Disabled),
+        };
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
@@ -141,12 +144,9 @@ mod darwin_impl {
     }
 
     impl Darwin {
-        pub(crate) fn init(name: i32) -> Self {
+        pub(crate) fn init(log: &'static OSLog, name: i32) -> Self {
             Self {
-                // SAFETY: `is_enabled()` returned true, which implies `Darwin::get()` is Some
-                // (see `is_enabled_once`).
-                interval: Self::get()
-                    .expect("unreachable")
+                interval: log
                     .signpost(name)
                     .interval(SignpostCategory::PointsOfInterest),
             }

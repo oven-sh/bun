@@ -40,7 +40,7 @@ The source code of the `random` function occurs nowhere in the bundle. Instead, 
 
 ## When to use macros
 
-For small things you would otherwise write a one-off build script for, bundle-time code execution can be easier to maintain. It lives with the rest of your code and runs with the rest of the build. Bun parallelizes it automatically, and if it fails, the build fails too.
+For small things you would otherwise write a one-off build script for, bundle-time code execution can be easier to maintain. It lives with the rest of your code and runs with the rest of the build. If it fails, the build fails too.
 
 If you find yourself running a lot of code at bundle-time though, consider running a server instead.
 
@@ -114,7 +114,12 @@ When Bun's transpiler sees a macro import, it calls the function using Bun's Jav
 
 Macros run synchronously in the transpiler during the visiting phase, after the transpiler parses the file into an AST. They run in the order their calls appear in the file; the transpiler does not load or run a macro module until it reaches a call to one of its exports. The transpiler waits for each macro to finish before continuing, and awaits any Promise a macro returns.
 
-Bun's bundler is multi-threaded, so macros execute in parallel in multiple spawned JavaScript "workers".
+All macros run on one separate thread, which lasts until the process exits.
+
+- Macros share nothing with the code that imports them: not globals, modules, `Bun.plugin()` registrations, changes to `process.env`, the IPC channel, or the debugger.
+- Macros share all of that with each other. Each file that a macro imports is loaded once per process.
+- Files that a macro imports use the command line flags and `bunfig.toml`, not the options passed to `Bun.build()` or `Bun.Transpiler`. Their packages are not [auto-installed](/runtime/auto-install).
+- The thread that loads the entry point, a test file or a module from an `onLoad` plugin, or calls `require()`, `transformSync()` or `scan()`, is blocked until the macro finishes. A macro that waits for that thread never finishes.
 
 ## Dead code elimination
 

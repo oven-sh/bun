@@ -4,6 +4,7 @@ import { bunEnv, bunExe, bunRun, isGlibcVersionAtLeast, isMacOS, tempDir, tmpdir
 import { createReadStream, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { Duplex, duplexPair, finished, PassThrough, Readable, Stream, Transform, Writable } from "node:stream";
+import { text } from "node:stream/consumers";
 import { finished as finishedP } from "node:stream/promises";
 import { join } from "path";
 
@@ -478,7 +479,7 @@ it("Readable.fromWeb on an already-errored web stream emits 'error' and destroys
 
 // Delivering a 64 KiB file chunk re-enters the native reader: push() over the
 // highWaterMark pauses it, and the next _read unpauses it mid-delivery. On
-// Windows that used to free the buffer an in-flight libuv file read was still
+// Windows that used to free the buffer an in-flight file read was still
 // writing into, corrupting the heap (#39890).
 it("Readable.fromWeb(Bun.file().stream()) survives pause/unpause during chunk delivery (#39890)", async () => {
   using dir = tempDir("fromweb-file-39890", {
@@ -626,6 +627,290 @@ it("Readable.fromWeb: destroy(err) after consuming a chunk cancels the web sourc
     name: "RangeError",
     message: "consumer-gone",
   });
+});
+
+it.each(["before the first read", "after a chunk"])(
+  "Readable.fromWeb: destroy() %s emits no 'error' if the source's cancel() rejects, as in Node",
+  async when => {
+    const web = new ReadableStream({
+      pull(c) {
+        c.enqueue(new Uint8Array(1));
+      },
+      cancel() {
+        return Promise.reject(new Error("cancel failed"));
+      },
+    });
+    const r = Readable.fromWeb(web);
+    const events = [];
+    r.on("error", err => events.push(err.message));
+    const closed = new Promise(resolve => r.once("close", resolve));
+    if (when === "after a chunk") await new Promise(resolve => r.once("data", resolve));
+    r.destroy();
+    await closed;
+    expect({ events, errored: r.errored }).toEqual({ events: [], errored: null });
+  },
+);
+
+describe("Readable.fromWeb() of a native stream that something has started", () => {
+  // Each block has its own fill byte, so a chunk that is missing, repeated or out of order shows.
+  const payload = Buffer.concat(Array.from({ length: 16 }, (_, i) => Buffer.alloc(64 * 1024, i)));
+  const collect = async readable => Buffer.concat(await Array.fromAsync(readable));
+  const failure = readable =>
+    finishedP(readable).then(
+      () => undefined,
+      error => error,
+    );
+  const sources = {
+    "Bun.file().stream()": path => Bun.file(path).stream(),
+    "new Response(Bun.file()).body": path => new Response(Bun.file(path)).body,
+    "new Blob().stream()": () => new Blob([payload]).stream(),
+    "new Response(bytes).body": () => new Response(payload).body,
+  };
+
+  describe.each(Object.keys(sources))("%s", name => {
+    const make = () => {
+      const dir = tempDir("fromweb-started", { "payload.bin": payload });
+      return { web: sources[name](join(String(dir), "payload.bin")), [Symbol.dispose]: () => dir[Symbol.dispose]() };
+    };
+
+    it("reads everything after a reader that read nothing", async () => {
+      using made = make();
+      made.web.getReader().releaseLock();
+      expect((await collect(Readable.fromWeb(made.web))).equals(payload)).toBe(true);
+    });
+
+    it("reads the rest after a reader that read one chunk", async () => {
+      using made = make();
+      const reader = made.web.getReader();
+      const { value } = await reader.read();
+      reader.releaseLock();
+      expect(Buffer.concat([value, await collect(Readable.fromWeb(made.web))]).equals(payload)).toBe(true);
+    });
+
+    it("ends without data after a reader that read to the end", async () => {
+      using made = make();
+      expect((await collect(made.web)).equals(payload)).toBe(true);
+      expect((await collect(Readable.fromWeb(made.web))).length).toBe(0);
+    });
+
+    it("ends without data after cancel()", async () => {
+      using made = make();
+      await made.web.cancel();
+      expect((await collect(Readable.fromWeb(made.web))).length).toBe(0);
+    });
+
+    it("reads everything if a getter in the options starts the stream", async () => {
+      using made = make();
+      let reads = 0;
+      const readable = Readable.fromWeb(made.web, {
+        get highWaterMark() {
+          reads++;
+          made.web.getReader().releaseLock();
+          return 64 * 1024;
+        },
+      });
+      expect(reads).toBe(1);
+      expect((await collect(readable)).equals(payload)).toBe(true);
+    });
+
+    it("is locked from the call on, and still after 'end'", async () => {
+      using made = make();
+      made.web.getReader().releaseLock();
+      const readable = Readable.fromWeb(made.web);
+      const atTheCall = made.web.locked;
+      expect(() => Readable.fromWeb(made.web)).toThrow(expect.objectContaining({ code: "ERR_INVALID_STATE" }));
+      expect((await collect(readable)).equals(payload)).toBe(true);
+      expect({ atTheCall, afterEnd: made.web.locked }).toEqual({ atTheCall: true, afterEnd: true });
+    });
+
+    it("fails with an AbortError if the signal is already aborted, and stays locked", async () => {
+      using made = make();
+      made.web.getReader().releaseLock();
+      const reason = new Error("stop");
+      const error = await failure(Readable.fromWeb(made.web, { signal: AbortSignal.abort(reason) }));
+      expect({ name: error?.name, code: error?.code, cause: error?.cause, locked: made.web.locked }).toEqual({
+        name: "AbortError",
+        code: "ABORT_ERR",
+        cause: reason,
+        locked: true,
+      });
+    });
+
+    it.each([
+      ["highWaterMark", { highWaterMark: -1 }, "ERR_INVALID_ARG_VALUE"],
+      ["signal", { signal: {} }, "ERR_INVALID_ARG_TYPE"],
+    ])("stays locked if an invalid %s makes the Readable constructor throw", (_, options, code) => {
+      using made = make();
+      made.web.getReader().releaseLock();
+      expect(() => Readable.fromWeb(made.web, options)).toThrow(expect.objectContaining({ code }));
+      expect(made.web.locked).toBe(true);
+    });
+  });
+
+  // The stream stays locked in each of these, so nothing else could close its source.
+  // The child writes more than a pipe holds, so the result doesn't depend on when the pipe closes.
+  describe.each([
+    ["nothing has started", false],
+    ["something has started", true],
+  ])("a child's stdout that %s", (_, started) => {
+    it.each([
+      ["the Readable constructor throws", true],
+      ["the signal is already aborted", false],
+    ])("closes the source if %s", async (_, throws) => {
+      const child = `
+        const fs = require("fs");
+        process.stdin.once("data", () => {
+          let result = "written";
+          try {
+            for (let rest = Buffer.alloc(1024 * 1024, "x"); rest.length; ) rest = rest.subarray(fs.writeSync(1, rest));
+          } catch (error) {
+            result = "failed:" + error.code;
+          }
+          fs.writeSync(2, result);
+          process.exit(0);
+        });
+      `;
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "-e", child],
+        env: bunEnv,
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      if (started) proc.stdout.getReader().releaseLock();
+      if (throws) {
+        const signal = {
+          get aborted() {
+            throw new Error("boom");
+          },
+          addEventListener() {},
+          removeEventListener() {},
+        };
+        expect(() => Readable.fromWeb(proc.stdout, { signal })).toThrow("boom");
+      } else {
+        const error = await failure(Readable.fromWeb(proc.stdout, { signal: AbortSignal.abort() }));
+        expect(error?.name).toBe("AbortError");
+      }
+      expect(proc.stdout.locked).toBe(true);
+      proc.stdin.write("go");
+      await proc.stdin.end();
+      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+      expect({ stderr, exitCode }).toEqual({ stderr: "failed:EPIPE", exitCode: 0 });
+    });
+  });
+
+  // process.stdin reads from the stream that Bun.stdin.stream() returns, and pauses its source when it lets go of it.
+  it.each([
+    ["pause()", `process.stdin.pause();`],
+    ["resume() and pause()", `process.stdin.resume(); process.stdin.pause();`],
+    [
+      "one 'data' event and pause()",
+      `await new Promise(resolve => process.stdin.once("data", chunk => { head = chunk.length; process.stdin.pause(); resolve(); }));`,
+    ],
+  ])("reads the rest of Bun.stdin.stream() after process.stdin's %s", async (_, before) => {
+    // More than the pipe and the reader can buffer, so most of it is still unread when process.stdin pauses.
+    const size = 4 * 1024 * 1024;
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+          const { Readable } = require("node:stream");
+          let head = 0, rest = 0;
+          ${before}
+          // process.stdin lets go of the stream a tick after pause().
+          await new Promise(resolve => setImmediate(resolve));
+          for await (const chunk of Readable.fromWeb(Bun.stdin.stream())) rest += chunk.length;
+          // What process.stdin read before it let go is in its own buffer.
+          console.log(head + process.stdin.readableLength + rest);
+        `,
+      ],
+      env: bunEnv,
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    proc.stdin.write(Buffer.alloc(size, "x"));
+    await proc.stdin.end();
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: size + "\n", stderr: "", exitCode: 0 });
+  });
+});
+
+it("Readable.fromWeb() with an already aborted signal fails with an AbortError and cancels the stream", async () => {
+  let cancelledWith;
+  const web = new ReadableStream({
+    cancel(reason) {
+      cancelledWith = reason;
+    },
+  });
+  const error = await finishedP(Readable.fromWeb(web, { signal: AbortSignal.abort() })).then(
+    () => undefined,
+    error => error,
+  );
+  expect({ name: error?.name, code: error?.code, cancelledWithIt: cancelledWith === error }).toEqual({
+    name: "AbortError",
+    code: "ABORT_ERR",
+    cancelledWithIt: true,
+  });
+});
+
+// A native-backed Readable pushes its pull results synchronously, so while it flows Readable has the next chunk
+// buffered when a 'data' listener runs, and it pushes EOF a tick after the last chunk. destroy() stopped neither: flow()
+// emitted the buffered chunk with `destroyed === true`, and 'end' followed. Node's fromWeb pushes asynchronously, so
+// nothing is buffered or due at that point, and it emits only 'close'.
+describe.each([
+  ["Blob.stream()", size => new Blob([Buffer.alloc(size, "x")]).stream()],
+  ["Response.body", size => new Response(Buffer.alloc(size, "x")).body],
+])("Readable.fromWeb(%s): destroy() inside a 'data' listener", (_, makeWeb) => {
+  // With today's chunking, 100 bytes are the only chunk and EOF is due a tick later, 16484 bytes are two chunks with
+  // the last one buffered behind the first, and 1 MiB has more buffered behind every chunk.
+  it.each([100, 16384 + 100, 1024 * 1024])("of a %d byte body stops 'data' and 'end'", async size => {
+    const r = Readable.fromWeb(makeWeb(size));
+    const events = [];
+    const { promise: closed, resolve } = Promise.withResolvers();
+    r.on("data", () => {
+      events.push(`data destroyed=${r.destroyed}`);
+      r.destroy();
+    });
+    r.on("end", () => events.push("end"));
+    r.on("close", () => {
+      events.push("close");
+      resolve();
+    });
+    await closed;
+    expect(events).toEqual(["data destroyed=false", "close"]);
+  });
+});
+
+it("Readable.fromWeb: destroy() on a paused stream keeps the buffered chunk for read(), as in Node", async () => {
+  const r = Readable.fromWeb(new Blob([Buffer.alloc(1024, "x")]).stream());
+  const { promise, resolve } = Promise.withResolvers();
+  r.once("readable", () => {
+    r.destroy();
+    resolve(r.read());
+  });
+  const chunk = await promise;
+  expect(chunk?.length).toBe(1024);
+});
+
+// Once the source has ended, what is buffered is all that is left. Node delivers it after destroy(), and to drop it
+// would let 'end' follow data that never arrived.
+it("Readable.fromWeb: a stream that ended while paused still delivers every byte after destroy(), as in Node", async () => {
+  const size = 16384 + 100;
+  const r = Readable.fromWeb(new Blob([Buffer.alloc(size, "x")]).stream());
+  let bytes = 0;
+  r.on("data", chunk => {
+    bytes += chunk.length;
+    r.destroy();
+  });
+  r.pause();
+  const closed = new Promise(resolve => r.once("close", resolve));
+  r.read(0);
+  while (!r._readableState.ended) await new Promise(resolve => setImmediate(resolve));
+  r.resume();
+  await closed;
+  expect(bytes).toBe(size);
 });
 
 it("Readable.toWeb(Readable.fromWeb(rs)).cancel(reason) propagates to the web source", async () => {
@@ -1376,6 +1661,40 @@ describe("webstreams adapters (Node v26 sync)", () => {
       expect(exitCode).toBe(0);
     });
   });
+
+  it("Duplex.toWeb doesn't throw when the duplex is destroyed with an error after the writer closed", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+          import { Duplex } from "node:stream";
+          const duplex = new Duplex({
+            allowHalfOpen: false,
+            read() {},
+            write(chunk, encoding, callback) { callback(); },
+            final(callback) { setImmediate(callback); },
+          });
+          const { readable, writable } = Duplex.toWeb(duplex);
+          duplex.on("error", e => console.log("duplex error:" + e.message));
+          duplex.on("close", () => console.log("close event, errored:" + duplex.errored?.message));
+          duplex.push(null);
+          const { done } = await readable.getReader().read();
+          await writable.getWriter().close();
+          console.log("close resolved, done:" + done);
+          duplex.destroy(new Error("boom"));
+        `,
+      ],
+      env: bunEnv,
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ out: stdout, err: stderr }).toEqual({
+      out: "close resolved, done:true\nduplex error:boom\nclose event, errored:boom\n",
+      err: "",
+    });
+    expect(exitCode).toBe(0);
+  });
 });
 
 for (const size of [0x10, 0xffff, 0x10000, 0x1f000, 0x20000, 0x20010, 0x7ffff, 0x80000, 0xa0000, 0xa0010]) {
@@ -1658,6 +1977,18 @@ describe("fromList string chunk boundary (nodejs/node#61884)", () => {
   });
 });
 
+it.each([
+  ["base64", "YWJjZA=="],
+  ["base64url", "YWJjZA"],
+  ["hex", "61626364"],
+])("setEncoding(%j) after the end keeps what the decoder holds back", (encoding, expected) => {
+  const r = new Readable({ read() {} });
+  r.push(Buffer.from("abcd"));
+  r.push(null);
+  r.setEncoding(encoding);
+  expect(r.read()).toBe(expected);
+});
+
 describe("maybeReadMore is a no-op while a read is in flight (nodejs/node#60454)", () => {
   it("does not schedule a redundant _read while kReading is set", async () => {
     let reads = 0;
@@ -1690,6 +2021,26 @@ describe("maybeReadMore is a no-op while a read is in flight (nodejs/node#60454)
     // setImmediate fires, so this is a deterministic ordering, not a timeout.
     await new Promise(resolve => setImmediate(resolve));
     expect(reads).toBe(1);
+  });
+});
+
+describe("Duplex.from(blob)", () => {
+  it("reads a File", async () => {
+    expect(await text(Duplex.from(new File(["from a File"], "file.txt")))).toBe("from a File");
+  });
+
+  it("reads an S3 file", async () => {
+    using server = Bun.serve({
+      port: 0,
+      fetch: req => new Response("from " + new URL(req.url).pathname),
+    });
+    const s3 = new Bun.S3Client({
+      accessKeyId: "test",
+      secretAccessKey: "test",
+      bucket: "bucket",
+      endpoint: server.url.href,
+    });
+    expect(await text(Duplex.from(s3.file("key.txt")))).toBe("from /bucket/key.txt");
   });
 });
 
@@ -1848,4 +2199,49 @@ it("internal FixedQueue backing list is not holey (test-fixed-queue.js)", () => 
   let holes = 0;
   for (let i = 0; i < list.length; i++) if (!(i in list)) holes++;
   expect(holes).toBe(0);
+});
+
+it("stream/consumers do not read Blob and TextDecoder from globalThis", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `globalThis.Blob = globalThis.TextDecoder = class {};
+       const consumers = require("node:stream/consumers");
+       const from = () => require("node:stream").Readable.from([Buffer.from("12")]);
+       Promise.all([
+         consumers.arrayBuffer(from()).then(arrayBuffer => arrayBuffer.byteLength),
+         consumers.blob(from()).then(blob => blob.text()),
+         consumers.buffer(from()).then(buffer => buffer.toString()),
+         consumers.json(from()),
+         consumers.text(from()),
+       ]).then(results => console.log(JSON.stringify(results)));`,
+    ],
+    env: bunEnv,
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stderr).toBe("");
+  expect(JSON.parse(stdout)).toEqual([2, "12", "12", 12, "12"]);
+  expect(exitCode).toBe(0);
+});
+
+it("Readable.fromWeb's native source accepts pull(view) without the flags array", async () => {
+  // The Blob source doesn't define setFlowing(), so the Readable calls this one with the native source as `this`.
+  const { promise, resolve } = Promise.withResolvers();
+  Object.defineProperty(Object.prototype, "setFlowing", {
+    configurable: true,
+    value() {
+      delete Object.prototype.setFlowing;
+      this.start(65536);
+      const view = new Uint8Array(64);
+      resolve(Buffer.from(view.subarray(0, this.pull(view))).toString());
+    },
+  });
+  try {
+    Readable.fromWeb(new Blob(["hello world"]).stream()).resume();
+    expect(await promise).toBe("hello world");
+  } finally {
+    delete Object.prototype.setFlowing;
+  }
 });

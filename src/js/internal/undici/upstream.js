@@ -1,4 +1,4 @@
-// undici 8.12.4 sha512-8Mx+uNKKER2bA4AdtedkqRbwUCIJFr2nJckXRe5yrDqzePqwLP7VNcctN8/XdmDSbF7mS+jJKIszlL+vbam1VA== by scripts/update-undici.ts, one line for each file of lib/. Do not edit.
+// undici 8.12.4 by scripts/update-undici.ts, one line for each file of lib/. Do not edit.
 function assert(ok,message){if(!ok)throw Object.assign($ERR_ASSERTION(message??"false == true"),{name:"AssertionError"})}
 function bun(){return require("internal/undici/bun")}
 // MIT License. undici: Copyright (c) Matteo Collina and Undici contributors. llhttp: Copyright Fedor Indutny, 2018.

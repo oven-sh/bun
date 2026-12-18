@@ -1,6 +1,6 @@
 import { fetchDispatcherInternals } from "bun:internal-for-testing";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, jest } from "bun:test";
-import { bunEnv, bunExe, isLinux, isWindows, tempDir, tls as tlsCert } from "harness";
+import { bunEnv, bunExe, isDebug, isLinux, isWindows, tempDir, tls as tlsCert } from "harness";
 import diagnosticsChannel from "node:diagnostics_channel";
 import { lookup } from "node:dns";
 import { once } from "node:events";
@@ -1343,6 +1343,28 @@ describe("undici dispatchers", () => {
       const script = `const undici = require("undici"); console.log((${expression}));`;
       expect(await run(script)).toEqual({ lines: ["true"], exitCode: 0 });
     });
+
+    it.concurrent("what is not implemented can be imported, and throws when it is used", async () => {
+      const script = `
+        import { parseCookie, WebSocketError, WebSocketStream } from "undici";
+        for (const use of [() => parseCookie("a=b"), () => new WebSocketError(), () => new WebSocketStream("ws://a")])
+          await Promise.try(use).catch(error => console.log(error.message));`;
+      const lines = Array(3).fill("This function is not yet implemented in Bun");
+      expect(await run(script)).toEqual({ lines, exitCode: 0 });
+    });
+
+    // In a new process: the package has to load first, and what it defines on the global object cannot be deleted.
+    it.concurrent(
+      "beside the package",
+      async () => {
+        const cmd = [bunExe(), "test", join(import.meta.dir, "undici-package.fixture.ts")];
+        await using proc = Bun.spawn({ cmd, env: { ...bunEnv, NO_PROXY: "*" }, stderr: "pipe" });
+        const [, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        expect([stderr, exitCode]).toEqual([expect.stringMatching(/ \d\d pass/), 0]);
+      },
+      // It takes a debug build 10 seconds to load.
+      isDebug ? 90_000 : undefined,
+    );
   });
 
   describe("under fetch() and request()", () => {

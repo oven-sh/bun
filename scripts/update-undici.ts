@@ -1,24 +1,24 @@
 // Writes src/js/internal/undici/upstream.js: the dispatchers of the `undici` package, with patches/undici.
 //
-//   bun scripts/update-undici.ts [version]
+//   bun scripts/update-undici.ts
 //
-// Without an argument the version stays: run it so after a change to a patch or to this file.
+// It takes the `undici8` package that test/package.json installs. For another version, change that and install it first.
 import { $ } from "bun";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, posix } from "node:path";
 
 const root = dirname(import.meta.dir);
 const to = join(root, "src/js/internal/undici/upstream.js");
-const version = process.argv[2] ?? /^\/\/ undici (\S+)/.exec(readFileSync(to, "utf8"))![1];
+const installed = require.resolve("undici8/package.json", { paths: [join(root, "test")] });
+const { version } = require(installed);
 
 const work = mkdtempSync(join(tmpdir(), "undici-"));
 process.on("exit", () => rmSync(work, { recursive: true }));
 writeFileSync(join(work, "package.json"), "{}");
-// Checks the tarballs against the integrity that the registry gives. Copies, because the patches change files.
-await $`${process.execPath} add --ignore-scripts --backend=copyfile undici@${version} terser@5.51.4`.cwd(work).quiet();
-const [, integrity] = /"undici@.*"(sha512-.*)"/.exec(readFileSync(join(work, "bun.lock"), "utf8"))!;
-const from = join(work, "node_modules/undici");
+await $`${process.execPath} add --ignore-scripts terser@5.51.4`.cwd(work).quiet();
+const from = join(work, "undici");
+cpSync(dirname(installed), from, { recursive: true });
 await $`git apply ${join(root, "patches/undici/bun.patch")}`.cwd(from);
 
 /** What is the same in many places. Each has to match. */
@@ -107,7 +107,7 @@ const files = [...lines.keys()].sort();
 writeFileSync(
   to,
   [
-    `// undici ${version} ${integrity} by scripts/update-undici.ts, one line for each file of lib/. Do not edit.`,
+    `// undici ${version} by scripts/update-undici.ts, one line for each file of lib/. Do not edit.`,
     `function assert(ok,message){if(!ok)throw Object.assign($ERR_ASSERTION(message??"false == true"),{name:"AssertionError"})}`,
     `function bun(){return require("internal/undici/bun")}`,
     `// MIT License. undici: Copyright (c) Matteo Collina and Undici contributors. llhttp: Copyright Fedor Indutny, 2018.`,
@@ -118,3 +118,4 @@ writeFileSync(
 
 const versions = join(root, "src/jsc/bindings/BunProcess.cpp");
 writeFileSync(versions, readFileSync(versions, "utf8").replace(/(?<="undici", ")[^"]*/, version));
+console.log(`Wrote undici ${version}`);

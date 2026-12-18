@@ -315,6 +315,18 @@ function ping(ws: WebSocket, body?: Buffer) {
   if (ws.readyState === WebSocket.OPEN) ws.ping(body);
 }
 
+class WebSocketStream {
+  constructor() {
+    notImplemented();
+  }
+}
+
+class WebSocketError {
+  constructor() {
+    notImplemented();
+  }
+}
+
 class EventSource extends EventTarget {
   static CONNECTING = 0;
   static OPEN = 1;
@@ -335,6 +347,10 @@ function getCookies() {
 }
 
 function getSetCookies() {
+  notImplemented();
+}
+
+function parseCookie() {
   notImplemented();
 }
 
@@ -518,6 +534,7 @@ const moduleExports = {
   Headers,
   install,
   MessageEvent,
+  parseCookie,
   parseMIMEType,
   ping,
   pipeline,
@@ -531,6 +548,8 @@ const moduleExports = {
   stream,
   upgrade,
   WebSocket,
+  WebSocketError,
+  WebSocketStream,
 };
 
 export default moduleExports;

@@ -328,12 +328,13 @@ const { statusCode, body } = await request("https://example.com", {
 
 These APIs are not implemented:
 
-| API                                                        | What happens                              |
-| ---------------------------------------------------------- | ----------------------------------------- |
-| Cookie and MIME type functions                             | They throw, and `parseCookie` is missing. |
-| `EventSource`, `FileReader`, `caches`, `setGlobalOrigin()` | They exist and do nothing.                |
-| `dispatcher` option of `WebSocket`                         | Bun ignores it.                           |
-| `WebSocketStream`, `WebSocketError`                        | They are missing.                         |
+| API                                      | What happens                                    |
+| ---------------------------------------- | ----------------------------------------------- |
+| Cookie and MIME type functions           | They throw.                                     |
+| `WebSocketStream`, `WebSocketError`      | They throw.                                     |
+| `EventSource`, `FileReader`, `caches`    | They do nothing, and their methods are missing. |
+| `setGlobalOrigin()`, `getGlobalOrigin()` | They do nothing.                                |
+| `dispatcher` option of `WebSocket`       | Bun ignores it.                                 |
 
 ---
 

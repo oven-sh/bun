@@ -202,6 +202,16 @@ public:
         };
         WTF::HashMap<String, AnswerForImport> answersForImports = {};
 
+        // A key that a file: URL with a query has been resolved to. An ES module runs anew for each query. Plugins and CommonJS go by the path.
+        struct KeyOfFileURL {
+            unsigned pathLength { 0 };
+            // Set once the CommonJS file has run. If the module leaves the registry then, the next import decides anew.
+            bool hasRun { false };
+        };
+        using KeysOfFileURLs = WTF::HashMap<String, KeyOfFileURL>;
+        // Those of the global object's loader. See Bun::keysOfFileURLsOf().
+        KeysOfFileURLs keysOfFileURLs = {};
+
         // An import whose kept answer is `previous` goes on with `answer`, having asked `numberAsked` more callbacks.
         void replaceAnswerForImport(JSC::VM& vm, const String& key, JSC::JSValue previous, JSC::JSValue answer, size_t numberAsked)
         {

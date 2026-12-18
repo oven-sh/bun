@@ -4253,14 +4253,6 @@ static bool isInExecutable(const WTF::String& path)
     return Bun::isFileInExecutable(path) || (!Bun::runsCompiledModules() && Bun::isCompiledModule(path));
 }
 
-WTF::String GlobalObject::pathInKeyOfFileURL(const WTF::String& key) const
-{
-    if (m_keysOfFileURLsWithQuery.isEmpty() || key.isNull()) [[likely]]
-        return {};
-    auto found = m_keysOfFileURLsWithQuery.find(key);
-    return found == m_keysOfFileURLsWithQuery.end() ? WTF::String() : key.left(found->value);
-}
-
 JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject,
     JSModuleLoader* loader, JSValue key,
     JSValue referrer, RefPtr<JSC::ScriptFetcher>, bool useImportMap)
@@ -4331,12 +4323,7 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
     WTF::String resolved;
     bool hasModuleMocks = globalObject->onLoadPlugins.hasVirtualModules();
     if (hasModuleMocks) {
-        std::optional<String> resolvedString;
-        if (!queryOfFileURL.isNull()) [[unlikely]]
-            resolvedString = globalObject->onLoadPlugins.resolveVirtualModule(makeString(keyString, queryOfFileURL), referrerString);
-        if (!resolvedString)
-            resolvedString = globalObject->onLoadPlugins.resolveVirtualModule(keyString, referrerString);
-        if (resolvedString)
+        if (auto resolvedString = globalObject->onLoadPlugins.resolveVirtualModule(queryOfFileURL.isNull() ? keyString : makeString(keyString, queryOfFileURL), referrerString))
             resolved = resolvedString.value();
     } else {
         ASSERT(!globalObject->onLoadPlugins.mustDoExpensiveRelativeLookup);
@@ -4357,17 +4344,21 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
         resolved = res.result.value.transferToWTFString();
         auto query = queryZ.transferToWTFString();
 
-        // Both make the same key. The import that loads the module first decides what it is.
-        const auto isInRegistry = [&] { return loader && loader->registryEntry(Identifier::fromString(vm, resolved)); };
+        const auto keysOfFileURLs = [&]() -> auto& { return Bun::keysOfFileURLsOf(globalObject, Bun::moduleGraphOfLoader(globalObject, loader)); };
+        const auto isInRegistry = [&] { return !!loader->registryEntry(Identifier::fromString(vm, resolved)); };
         if (!query.isEmpty()) {
             resolved = makeString(resolved, query);
-            if (!globalObject->m_keysOfFileURLsWithQuery.isEmpty() && !isInRegistry()) [[unlikely]]
-                globalObject->m_keysOfFileURLsWithQuery.remove(resolved);
+            // The registry has no entry yet for a module that is being fetched.
+            if (auto& keys = keysOfFileURLs(); !keys.isEmpty() && loader) [[unlikely]] {
+                auto found = keys.find(resolved);
+                if (found != keys.end() && found->value.hasRun && !isInRegistry())
+                    keys.remove(found);
+            }
         } else if (!queryOfFileURL.isNull() && isAbsolutePath(resolved) && !isInExecutable(resolved)) {
             unsigned pathLength = resolved.length();
             resolved = makeString(resolved, queryOfFileURL);
-            if (!isInRegistry())
-                globalObject->m_keysOfFileURLsWithQuery.add(resolved, pathLength);
+            if (loader && !isInRegistry())
+                keysOfFileURLs().set(resolved, BunPlugin::OnLoad::KeyOfFileURL { .pathLength = pathLength });
         }
     }
     if (hasModuleMocks) [[unlikely]]

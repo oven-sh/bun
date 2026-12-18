@@ -165,6 +165,11 @@ JSMap* requireMapOf(Zig::GlobalObject* globalObject, JSModuleGraph* graph)
     return graph ? graph->requireMap() : globalObject->requireMap();
 }
 
+Zig::BunPlugin::OnLoad::KeysOfFileURLs& keysOfFileURLsOf(Zig::GlobalObject* globalObject, JSModuleGraph* graph)
+{
+    return graph ? graph->keysOfFileURLs : globalObject->onLoadPlugins.keysOfFileURLs;
+}
+
 void throwIfModuleGraphDisposed(JSGlobalObject* globalObject, ThrowScope& scope, JSModuleGraph* graph)
 {
     if (graph && graph->disposed())

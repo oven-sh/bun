@@ -1941,8 +1941,14 @@ static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sou
                 auto scope = DECLARE_THROW_SCOPE(vm);
                 RefPtr<JSC::SourceProvider> provider = WTF::move(sourceProvider);
 
-                WTF::String pathOfFile = globalObject->pathInKeyOfFileURL(moduleKey.string());
-                JSValue keyValue = pathOfFile.isNull() ? identifierToJSValue(vm, moduleKey) : JSC::jsString(vm, WTF::move(pathOfFile));
+                JSValue keyValue = identifierToJSValue(vm, moduleKey);
+                if (auto& keys = keysOfFileURLsOf(globalObject, graph.get()); !keys.isEmpty()) [[unlikely]] {
+                    const WTF::String& key = moduleKey.string();
+                    if (auto found = keys.find(key); found != keys.end()) {
+                        keyValue = JSC::jsString(vm, key.left(found->value.pathLength));
+                        found->value.hasRun = true;
+                    }
+                }
                 // Nothing evaluates in a disposed Bun.ModuleGraph: a module that had not run yet never does.
                 // (The graph's loader, which is evaluating this, keeps the graph alive.)
                 Bun::throwIfModuleGraphDisposed(globalObject, scope, graph.get());
@@ -2045,10 +2051,12 @@ std::optional<JSC::SourceCode> createCommonJSModule(
     WTF::String sourceURL = sourceProvider->sourceURL();
     SourceOrigin sourceOrigin = sourceProvider->sourceOrigin();
 
-    WTF::String key = requireMapKey->value(globalObject);
-    RETURN_IF_EXCEPTION(scope, {});
-    if (WTF::String pathOfFile = globalObject->pathInKeyOfFileURL(key); !pathOfFile.isNull()) [[unlikely]]
-        requireMapKey = JSC::jsString(vm, WTF::move(pathOfFile));
+    if (auto& keys = keysOfFileURLsOf(globalObject, graph); !keys.isEmpty()) [[unlikely]] {
+        WTF::String key = requireMapKey->value(globalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (auto found = keys.find(key); found != keys.end())
+            requireMapKey = JSC::jsString(vm, key.left(found->value.pathLength));
+    }
 
     JSMap* requireMap = requireMapOf(globalObject, graph);
     JSValue entry = requireMap->get(globalObject, requireMapKey);

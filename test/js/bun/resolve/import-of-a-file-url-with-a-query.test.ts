@@ -259,6 +259,59 @@ describe.concurrent("import of a file URL with a query", () => {
     expect(paths[1]).toBe(paths[0].replace("1", "2"));
   });
 
+  test.each([
+    ["the URL", "in one loader", "import(url)", "import(path)", ["file.cjs", "file.cjs"]],
+    ["the path", "in one loader", "import(path)", "import(url)", ["file.cjs", "file.cjs"]],
+    ["the URL", "in two loaders", "import(url)", "graph.import(path)", ["file.cjs", "file.cjs?1"]],
+    ["the path", "in two loaders", "import(path)", "graph.import(url)", ["file.cjs?1", "file.cjs"]],
+  ])(
+    "a CommonJS file imported by its URL and by its path at once, %s first, %s",
+    async (_, __, first, second, names) => {
+      const main = `
+      import { createRequire } from "module";
+      const { ROOT, FOLDER } = process.env;
+      const url = ROOT + "/file.cjs?1", path = FOLDER + "/file.cjs?1";
+      const graph = new Bun.ModuleGraph();
+      const imported = (await Promise.all([${first}, ${second}])).map(module => module.default);
+      const required = createRequire(import.meta.url)("./file.cjs");
+      console.log(JSON.stringify([
+        imported.map(({ filename }) => filename.slice(FOLDER.length + 1)),
+        imported[0] === required,
+      ]));
+    `;
+      const found = await run(main, { "file.cjs": `module.exports = { filename: __filename };` });
+      expect(found).toEqual([names, names[0] === "file.cjs"]);
+    },
+  );
+
+  test.each(["import(url), import(path)", "import(path), import(url)"])(
+    "a CommonJS file that `bun test --aot` compiles, imported by its URL and by its path at once: %s",
+    async imports => {
+      using dir = tempDir("file-url-with-a-query-compiled-at-once", {
+        "file.cjs": `module.exports = { filename: __filename };`,
+        "file.test.mjs": `
+          import { expect, test } from "bun:test";
+          test("file", async () => {
+            const path = import.meta.dirname + "/file.cjs?1", url = new URL("./file.cjs?1", import.meta.url).href;
+            const modules = (await Promise.all([${imports}])).map(module => module.default);
+            const [byURL] = ${imports.startsWith("import(url)") ? "modules" : "modules.reverse()"};
+            expect(byURL.filename.endsWith("file.cjs")).toBe(true);
+          });
+        `,
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "test", "--aot", "file.test.mjs"],
+        cwd: String(dir),
+        env: bunEnv,
+        stdout: "ignore",
+        stderr: "pipe",
+      });
+      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+      expect(stderr).toContain(" 1 pass");
+      expect(exitCode).toBe(0);
+    },
+  );
+
   test("filters of a plugin for the end of the path", async () => {
     const main = `
       const { ROOT, FOLDER } = process.env;
@@ -292,11 +345,21 @@ describe.concurrent("import of a file URL with a query", () => {
         import { pathToFileURL } from "url";
         mock.module("./gone.svg", () => ({ default: "gone" }));
         mock.module("./module.mjs", () => ({ default: "module" }));
+        mock.module("./gone.svg?raw", () => ({ default: "raw" }));
         test.each(["gone.svg", "module.mjs"])("%s", async file => {
-          const url = pathToFileURL(import.meta.dirname + "/" + file).href;
+          const path = import.meta.dirname + "/" + file;
+          const url = pathToFileURL(path).href;
           const load = async specifier => (await import(specifier)).default;
           const name = file.split(".")[0];
-          expect([await load("./" + file + "?react"), await load(url + "?react"), await load(url)]).toEqual([name, name, name]);
+          for (const specifier of ["./" + file, path, url]) {
+            expect([await load(specifier), await load(specifier + "?react")]).toEqual([name, name]);
+          }
+        });
+        test("the mock of a query", async () => {
+          const path = import.meta.dirname + "/gone.svg?raw";
+          for (const specifier of ["./gone.svg?raw", path, pathToFileURL(path.slice(0, -4)).href + "?raw"]) {
+            expect((await import(specifier)).default).toBe("raw");
+          }
         });
       `,
     });
@@ -308,7 +371,7 @@ describe.concurrent("import of a file URL with a query", () => {
       stderr: "pipe",
     });
     const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
-    expect(stderr).toContain(" 2 pass");
+    expect(stderr).toContain(" 3 pass");
     expect(exitCode).toBe(0);
   });
 

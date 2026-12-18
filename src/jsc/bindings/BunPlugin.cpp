@@ -9170,8 +9170,9 @@ JSValue BunPlugin::OnLoad::run(JSC::JSGlobalObject* globalObject, const String& 
     findCallbacks();
     RETURN_IF_EXCEPTION(scope, {});
     if (matches.callbacks.isEmpty() && !namespaceLength) {
-        if (String pathOfFile = defaultGlobalObject(globalObject)->pathInKeyOfFileURL(path); !pathOfFile.isNull()) [[unlikely]] {
-            path = WTF::move(pathOfFile);
+        auto& keys = Bun::keysOfFileURLsOf(defaultGlobalObject(globalObject), Bun::moduleGraphOfLoader(globalObject, matches.loader));
+        if (auto found = keys.find(path); found != keys.end()) [[unlikely]] {
+            path = path.left(found->value.pathLength);
             findCallbacks();
             RETURN_IF_EXCEPTION(scope, {});
         }
@@ -9265,24 +9266,24 @@ std::optional<String> BunPlugin::OnLoad::resolveVirtualModule(const String& path
     if (path.isNull()) [[unlikely]]
         return std::nullopt;
 
-    if (this->mustDoExpensiveRelativeLookup) {
-        String joinedPath = path;
-
-        if (path.startsWith("./"_s) || path.startsWith(".."_s)) {
+    bool isRelative = this->mustDoExpensiveRelativeLookup && (path.startsWith("./"_s) || path.startsWith(".."_s));
+    const auto find = [&](const String& specifier) -> std::optional<String> {
+        String key = specifier;
+        if (isRelative) {
             auto url = WTF::URL::fileURLWithFileSystemPath(from);
             ASSERT(url.isValid());
-            joinedPath = relativeSpecifierToPathAndQuery(url, path);
-            // The mock of a file answers for each of its queries.
-            if (!virtualModules->contains(joinedPath)) {
-                if (size_t query = path.find('?'); query != notFound)
-                    joinedPath = relativeSpecifierToPathAndQuery(url, path.left(query));
-            }
+            key = relativeSpecifierToPathAndQuery(url, specifier);
         }
+        return virtualModules->contains(key) ? std::optional<String> { key } : std::nullopt;
+    };
+    if (auto found = find(path))
+        return found;
 
-        return virtualModules->contains(joinedPath) ? std::optional<String> { joinedPath } : std::nullopt;
-    }
-
-    return virtualModules->contains(path) ? std::optional<String> { path } : std::nullopt;
+    // The mock of a file answers for each of its queries, but not for the original module or a copy of the mock.
+    size_t query = path.find('?');
+    if (query == notFound || (!isRelative && !isAbsolutePath(path)) || withoutOriginalModuleQuery(path) != path || !specifierOfUnwaitedModuleMockKey(path).isNull())
+        return std::nullopt;
+    return find(path.left(query));
 }
 
 EncodedJSValue BunPlugin::OnResolve::run(JSC::JSGlobalObject* globalObject, const BunString* namespaceString, const BunString* path, const BunString* importer, const BunString* importerNamespace, const BunString* resolveDir, Asker asker)

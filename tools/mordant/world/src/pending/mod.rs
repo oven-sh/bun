@@ -133,9 +133,15 @@ struct User {
 struct Solver<'a> {
     rules: &'a Rules<'a>,
     codes: RefCell<FastMap<Def, Option<Rc<Code>>>>,
-    answers: RefCell<FastMap<Query, Rc<Answer>>>,
+    /// The answers that hold for any caller, with how many walks deep each went.
+    whole: RefCell<FastMap<Query, (Rc<Answer>, u32)>>,
+    /// The answers that `DEPTH` or a recursion cut short, with the depth from which each holds.
+    /// They depend on who asked, so they are kept for one call site.
+    cut: RefCell<FastMap<Query, (Rc<Answer>, u32)>>,
     users: RefCell<FastMap<Exit, Rc<Vec<User>>>>,
     depth: Cell<u32>,
+    /// How deep the walk under way went: more than `DEPTH` if it was cut short.
+    deepest: Cell<u32>,
 }
 
 impl<'r> Solver<'r> {
@@ -143,9 +149,11 @@ impl<'r> Solver<'r> {
         Solver {
             rules,
             codes: RefCell::default(),
-            answers: RefCell::default(),
+            whole: RefCell::default(),
+            cut: RefCell::default(),
             users: RefCell::default(),
             depth: Cell::default(),
+            deepest: Cell::default(),
         }
     }
 
@@ -174,26 +182,47 @@ impl<'r> Solver<'r> {
 
     /// The paths end where a function calls itself.
     fn enter(&self, query: Query) -> Rc<Answer> {
-        if let Some(known) = self.answers.borrow().get(&query) {
+        let depth = self.depth.get();
+        if let Some((known, height)) = self.whole.borrow().get(&query)
+            && depth + height <= DEPTH
+        {
+            self.deepest.update(|it| it.max(depth + height));
             return known.clone();
         }
-        let (ends, depth) = (
-            Rc::new(Answer {
-                settles: true,
-                ..Answer::default()
-            }),
-            self.depth.get(),
-        );
-        let Some(code) = self.code(query.def).filter(|_| depth < DEPTH) else {
+        if let Some((known, from)) = self.cut.borrow().get(&query)
+            && depth >= *from
+        {
+            self.deepest.set(u32::MAX);
+            return known.clone();
+        }
+        let ends = Rc::new(Answer {
+            settles: true,
+            ..Answer::default()
+        });
+        let Some(code) = self.code(query.def) else {
             return ends;
         };
-        self.answers.borrow_mut().insert(query.clone(), ends);
+        if depth == DEPTH {
+            self.deepest.set(u32::MAX);
+            return ends;
+        }
+        let deeper = self.cut.borrow_mut().insert(query.clone(), (ends, depth));
+        let around = self.deepest.replace(depth + 1);
         self.depth.set(depth + 1);
         let mut walk = self.walk(query.def, &code, query.is_taken);
         walk.budget = query.budget;
         let answer = Rc::new(walk.enter(&query.args));
         self.depth.set(depth);
-        self.answers.borrow_mut().insert(query, answer.clone());
+        let deepest = self.deepest.get();
+        self.deepest.set(deepest.max(around));
+        let mut cut = self.cut.borrow_mut();
+        if deepest > DEPTH {
+            cut.insert(query, (answer.clone(), depth));
+            return answer;
+        }
+        cut.remove(&query);
+        cut.extend(deeper.map(|it| (query.clone(), it)));
+        (self.whole.borrow_mut()).insert(query, (answer.clone(), deepest - depth));
         answer
     }
 
@@ -214,6 +243,7 @@ impl<'r> Solver<'r> {
         if known.set(dest, val) || code.is_after(block, at_shutdown) {
             return None;
         }
+        self.cut.borrow_mut().clear();
         let mut walk = self.walk(func, code, is_taken);
         walk.site = Some(block);
         Some(walk.follow((*to)?, known))
@@ -414,6 +444,11 @@ impl<'r> Solver<'r> {
         let mut sites = sites(rules, func, &body);
         let mut passes_on = sites.extract_if(.., |it| it.1 == Val::Unknown).count() > 0;
         sites.first()?;
+        let builds_error = |it: &Stmt| {
+            matches!(&it.kind, StmtKind::Assign(_, Rvalue::Aggregate(Aggregate::Adt { def, variant, .. }, _))
+                if rules.variants.get(def) == Some(variant))
+        };
+        passes_on |= (body.each_block()).any(|it| it.1.stmts.iter().any(builds_error));
         let code = &Code::new(body);
         for (block, val) in sites {
             let data = code.body.block(block);
@@ -503,7 +538,7 @@ pub fn faults(world: &World, config: &PendingError, reentry: &Patterns) -> Vec<F
     let rules = Rules::new(world, config, reentry);
     let calls = world.calls();
     let matters = |it: &(Def, Edge)| rules.wrapping.contains(&it.0) || rules.tell.from(world, it.0);
-    let is_open = |it| !rules.takers.contains(&it) && !rules.raisers.contains(&it);
+    let is_open = |it| !rules.takers.contains(&it) && !rules.named_raisers.contains(&it);
     let funcs = world.funcs().map(|it| it.def).filter(|&it| is_open(it));
     let funcs: Vec<Def> = funcs
         .filter(|&it| calls.callees(it).iter().any(matters))

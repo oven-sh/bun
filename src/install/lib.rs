@@ -446,6 +446,16 @@ impl RunCommand {
         })
     }
 
+    /// What [`Self::windows_node_shim_dir`] is called under `%TEMP%`.
+    #[cfg(windows)]
+    pub const WINDOWS_TEMP_DIR_NAME: &'static str = if bun_core::env::IS_DEBUG {
+        "bun-node-debug"
+    } else if bun_core::env::GIT_SHA_SHORT.is_empty() {
+        "bun-node"
+    } else {
+        const_format::concatcp!("bun-node-", bun_core::env::GIT_SHA_SHORT)
+    };
+
     /// Under `%TEMP%`, or beside bun.exe when that is another drive, which no hard link reaches. Beside it other users may not
     /// be able to make files, unless they can replace bun.exe too. If they are, it's under `%TEMP%` too, with a copy of bun.exe as
     /// `node.exe`.
@@ -459,13 +469,6 @@ impl RunCommand {
     fn choose_windows_node_shim_dir() -> Option<bun_paths::OSPath> {
         use bun_sys::windows as win;
 
-        const TEMP_DIR_NAME: &str = if bun_core::env::IS_DEBUG {
-            "bun-node-debug"
-        } else if bun_core::env::GIT_SHA_SHORT.is_empty() {
-            "bun-node"
-        } else {
-            const_format::concatcp!("bun-node-", bun_core::env::GIT_SHA_SHORT)
-        };
         const BESIDE_EXE_DIR_NAME: &str = "bun-node";
 
         // The case of a drive letter varies.
@@ -492,7 +495,7 @@ impl RunCommand {
                 (!win::private_folder::is_folder_as_closed_as(&exe)).then(choose_temp_dir)
             });
         let (parent, name) = if let Some(temp_dir) = &temp_dir {
-            (&temp_dir[..], TEMP_DIR_NAME)
+            (&temp_dir[..], Self::WINDOWS_TEMP_DIR_NAME)
         } else {
             let exe_dir = bun_paths::dirname(image_path)?;
             // In a nested `bun run` the process is the `bun.exe` link, which is in the directory.

@@ -14,6 +14,7 @@ use super::*;
 use crate::bind::{Decl, FnOwner, MemberOwner, Parent, PatParent, ScopeId, SymbolId};
 use crate::check::errors_jsx::JsxFactory;
 use crate::util::SharedSort;
+use bun_core::decimal_options::DecimalOptions;
 use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 use std::ops::ControlFlow;
@@ -6908,10 +6909,16 @@ impl<'p, 's> Checker<'p, 's> {
                 } else if !(is_type_only && is_checked_again) {
                     let hir = self.hir(file);
                     let is_equality = matches!(op, BinOp::EqEq | BinOp::EqEqEq);
+                    let is_strict = matches!(op, BinOp::EqEqEq | BinOp::NotEqEq);
+                    let is_compared_by_reference = |operand| {
+                        is_literal_expression_of_object(hir, operand)
+                            && (is_strict
+                                || !hir.is_decimal_literal(operand)
+                                || !DecimalOptions::of_process().has_operators())
+                    };
                     // A JavaScript file reports only `===` and `!==`.
-                    if (is_literal_expression_of_object(hir, left)
-                        || is_literal_expression_of_object(hir, right))
-                        && (!hir.is_js() || matches!(op, BinOp::EqEqEq | BinOp::NotEqEq))
+                    if (is_compared_by_reference(left) || is_compared_by_reference(right))
+                        && (!hir.is_js() || is_strict)
                     {
                         let always = if is_equality { "false" } else { "true" };
                         self.error_at(self.span_of_expr(file, e), 2839, &[Arg::Text(always)]);

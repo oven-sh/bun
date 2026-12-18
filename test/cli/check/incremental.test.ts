@@ -502,6 +502,24 @@ describe.concurrent("the saved state", () => {
     expect(await it.check()).toEqual(first);
   });
 
+  test("what was found without Decimal operators isn't used with them", async () => {
+    using it = project({ "a.ts": `export const f = (a: any) => a == 1m;` });
+    it.env = { ...decimal("1", "1"), BUN_JSC_useDecimalOperators: "0" };
+    const first = await it.check();
+    expect(first).toMatchObject({ codes: ["TS2839"], checked: 1, output: { exitCode: 1 } });
+    expect(await it.check()).toEqual({ ...first, loaded: 0, checked: 0 });
+    it.env = { ...decimal("1", "1"), BUN_JSC_useDecimalOperators: "1" };
+    expect(await it.check()).toMatchObject({ codes: [], checked: 1, output: { exitCode: 0 } });
+  });
+
+  test("Decimal operators make no difference without the literals", async () => {
+    using it = project(files);
+    it.env = { ...decimal("1", "0"), BUN_JSC_useDecimalOperators: "0" };
+    const first = await it.check();
+    it.env = { ...decimal("1", "0"), BUN_JSC_useDecimalOperators: "1" };
+    expect(await it.check()).toEqual({ ...first, loaded: 0, checked: 0 });
+  });
+
   test.each<[string, (bytes: Buffer) => Uint8Array | string]>([
     ["empty", () => ""],
     ["cut off", bytes => bytes.subarray(0, -20)],

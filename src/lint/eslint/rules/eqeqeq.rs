@@ -1,3 +1,4 @@
+use bun_core::decimal_options::DecimalOptions;
 use bun_lint::prelude::*;
 
 /// Require the use of `===` and `!==`.
@@ -53,6 +54,13 @@ fn oxlint_literal_type(e: Expr) -> Option<&'static str> {
         ExprKind::Regex(_) => Some("regex"),
         _ => literal_type(e),
     }
+}
+
+/// With operators, `==` compares two Decimals by value.
+fn are_compared_by_value(left: Expr, right: Expr) -> bool {
+    left.tag() == ExprTag::Decimal
+        && right.tag() == ExprTag::Decimal
+        && DecimalOptions::of_process().has_operators()
 }
 
 impl Eqeqeq {
@@ -121,7 +129,7 @@ impl Eqeqeq {
             Tool::Eslint => fixer.replace(operator, expected),
         };
         // The change is safe if both sides are known to have the same type.
-        if is_typeof || are_literals_of_same_type {
+        if is_typeof || are_literals_of_same_type && !are_compared_by_value(left, right) {
             report.fix(change);
         } else {
             report.suggest_with(

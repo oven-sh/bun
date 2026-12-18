@@ -106,7 +106,8 @@ bun_core::declare_scope!(cache, visible);
 /// Version 67: A string from a define, a macro, a path or a regular expression is folded by its UTF-16 code units,
 /// and bytes that are not UTF-8 are printed as U+FFFD.
 /// Version 68: Fixes to the parser of version 61.
-const EXPECTED_VERSION: u32 = 68;
+/// Version 69: A block-level function stays in its block next to an enum or an unreachable `let` of its name.
+const EXPECTED_VERSION: u32 = 69;
 
 /// Source files smaller than this are not written to / read from the on-disk
 /// transpiler cache. Originally 50 KiB, which excluded almost every file in a

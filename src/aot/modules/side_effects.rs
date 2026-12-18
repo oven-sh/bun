@@ -22,8 +22,8 @@ fn is_pattern(entry: &[u8]) -> bool {
 
 pub(crate) fn names(directory: &[u8], entry: &[u8], path: &[u8]) -> bool {
     if strings::index_of_any(entry, b"/\\").is_none() {
-        return match is_pattern(entry) {
-            // An entry without a slash matches at any depth: `*.css` is `**/*.css`.
+        return match is_pattern(entry) || matches!(entry, b"" | b"." | b"..") {
+            // An entry without a slash matches at any depth: `*.css` is `**/*.css`, and `.` is `**`.
             true => names(directory, &[b"**/", entry].concat(), path),
             // `a.js` needs no glob for that. It matches `lib/a.js`, but not `lib/ba.js`.
             false => path
@@ -123,7 +123,10 @@ mod tests {
 
     #[test]
     fn file_that_pattern_matches_has_side_effects() {
-        let cases: [(&[u8], &[&str], &[&str]); 6] = [
+        let cases: [(&[u8], &[&str], &[&str]); 9] = [
+            (b"", &["a.js", "lib/a.js"], &[]),
+            (b".", &["a.js", "lib/a.js"], &[]),
+            (b"..", &[], &["a.js", "lib/a.js"]),
             (b"a.js", &["a.js", "lib/a.js"], &["b.js", "lib/ba.js"]),
             (
                 b"./lib/*.js",

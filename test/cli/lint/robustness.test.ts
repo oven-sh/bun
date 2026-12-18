@@ -39,15 +39,20 @@ describe.concurrent("bun lint", () => {
         ...(it.compilerOptions && { "tsconfig.json": JSON.stringify({ compilerOptions: it.compilerOptions }) }),
       });
       const args = ["lint", "-c", configName, "--threads", "2", ...(it.args ?? ["-f", "unix"]), it.file];
+      // The output goes to files, not to pipes, so that the limit counts only the linter's own time. A long report is
+      // printed in parts, and through a pipe each part waits until this process reads it. This process reads on the
+      // thread that starts the other cases, and on a slow Windows machine one process start takes up to half a second.
+      const output = { stdout: join(String(dir), "stdout.txt"), stderr: join(String(dir), "stderr.txt") };
       await using proc = spawn({
         cmd: isWindows ? [bunExe(), ...args] : ["sh", "-c", `ulimit -c 0; ${limit}exec "$0" "$@"`, bunExe(), ...args],
         env,
         cwd: String(dir),
-        stdout: "pipe",
-        stderr: "pipe",
+        stdout: Bun.file(output.stdout),
+        stderr: Bun.file(output.stderr),
         timeout: seconds * 1000,
       });
-      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      const exitCode = await proc.exited;
+      const [stdout, stderr] = [readFileSync(output.stdout, "utf8"), readFileSync(output.stderr, "utf8")];
 
       const text = readFileSync(join(String(dir), it.file), "utf8");
       if (it.keeps) expect(text.match(it.keeps[0])?.length ?? 0).toBe(it.keeps[1]);

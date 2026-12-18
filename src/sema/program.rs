@@ -9469,6 +9469,7 @@ impl<'s> Files<'s> {
             Exposure::Open
         };
         let adds_no_globals = exposure == Exposure::Closed
+            && hir.origins.is_empty()
             && matches!(hir.kind, FileKind::Code(ScriptKind::Ts | ScriptKind::Tsx))
             && hir.has_module_syntax;
         let (type_resolutions_trace, resolutions_trace) =

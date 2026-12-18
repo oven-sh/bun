@@ -37,6 +37,7 @@ mod errors_flow;
 mod errors_grammar;
 mod errors_grammar_modifiers;
 mod errors_heritage;
+mod errors_holes;
 mod errors_implicit;
 mod errors_isolated_declarations;
 mod errors_iteration;
@@ -67,6 +68,8 @@ mod links;
 mod mapped;
 mod order;
 mod print;
+mod proofs;
+mod qualifiers;
 pub(crate) mod regexp_scanner;
 mod relate;
 mod related;
@@ -432,6 +435,10 @@ pub struct Program<'s> {
     auto_array_type: TypeId,
     /// See `Services::file_info`. Built on first use.
     package_names_of_linked_files: std::sync::OnceLock<FxHashMap<FileId, Vec<u8>>>,
+    /// `None`: no file has a qualifier.
+    vocabulary: Option<qualifiers::Vocabulary<'s>>,
+    /// A file has a `{ x | x > 0 }`.
+    has_conditions: bool,
     /// See `Checker::modules_that_export`. The first task that has built one and commits after its file publishes it.
     exporting_modules:
         std::sync::OnceLock<std::sync::Arc<errors_declaration_emit::ExportingModules>>,
@@ -805,6 +812,8 @@ pub struct ProgramInputs {
     /// For each file: whether it is a leaf, and how many nodes of each kind it has.
     node_counts: Vec<(bool, [usize; 10])>,
     aot_symbols: aot::ProgramSymbols,
+    qualifiers: Option<qualifiers::Declared>,
+    has_conditions: bool,
 }
 
 impl ProgramInputs {
@@ -829,6 +838,8 @@ impl ProgramInputs {
         ProgramInputs {
             node_counts: counts.collect(),
             aot_symbols: aot::ProgramSymbols::resolve(files),
+            qualifiers: qualifiers::Declared::read(files),
+            has_conditions: proofs::are_there_conditions(files),
         }
     }
 }
@@ -938,6 +949,8 @@ impl<'s> Program<'s> {
             only_checked_file,
             auto_array_type,
             package_names_of_linked_files: Default::default(),
+            vocabulary: (inputs.qualifiers.as_ref()).map(|it| it.in_arena(session.arena())),
+            has_conditions: inputs.has_conditions,
             exporting_modules: Default::default(),
             exporting_modules_stopped_at: std::sync::atomic::AtomicU32::new(u32::MAX),
             #[cfg(any(test, feature = "test_support"))]
@@ -1329,6 +1342,8 @@ impl<'s> Program<'s> {
             reads_types_alone: false,
             recursive_conditionals: Default::default(),
             refused_instantiations_tried: Default::default(),
+            known_about_qualifiers: Default::default(),
+            types_with_origins: Default::default(),
             instantiations_spent_on_refused: 0,
             cycles_entered: Default::default(),
             records_cycles_entered: Default::default(),
@@ -3380,6 +3395,8 @@ pub struct Checker<'p, 's> {
     recursive_conditionals: crate::util::FxHashMap<(FileId, TypeNodeId), bool>,
     /// `compute_refused_instantiations`
     refused_instantiations_tried: crate::util::FxHashSet<(TypeId, MapperId)>,
+    known_about_qualifiers: qualifiers::Known,
+    types_with_origins: qualifiers::TypesWithOrigins,
     /// `compute_refused_instantiations`
     instantiations_spent_on_refused: u64,
     cycles_entered: std::cell::RefCell<Vec<Query>>,

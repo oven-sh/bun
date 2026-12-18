@@ -1,8 +1,8 @@
 //! Which files a change can give other errors, and which files their check can look into.
 
 use super::state::{
-    DECLARES_GLOBALS, Edge, File, HAS_INCLUDE_PROBLEMS, IS_CHECKED, IS_PENDING, NO_FILE,
-    SEARCHES_PROGRAM, SHARES_ERRORS,
+    DECLARES_GLOBALS, Edge, File, HAS_INCLUDE_PROBLEMS, HAS_QUALIFIERS, IS_CHECKED, IS_PENDING,
+    NO_FILE, SEARCHES_PROGRAM, SHARES_ERRORS,
 };
 use bun_sema::program::surface::{
     Detail, EVERYTHING, GLOBAL, Import, MEMBERS, NO_PART, Name, STAR, Surface, Use, hash_of,
@@ -152,6 +152,9 @@ pub(super) fn affected_files(
     in_old: &[u32],
     has_other_inputs: bool,
 ) -> Option<Vec<bool>> {
+    if old.iter().chain(new).any(|it| it.has(HAS_QUALIFIERS)) {
+        return None;
+    }
     // `globalFileOrderChanged`, `handleFileDelete`, `handleGlobalScopeChange`
     let old_globals = (0..old.len() as u32).filter(|&it| old[it as usize].has(DECLARES_GLOBALS));
     let new_globals = (0..new.len()).filter(|&it| new[it].has(DECLARES_GLOBALS));

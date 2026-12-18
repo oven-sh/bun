@@ -207,9 +207,7 @@ pub(crate) fn write_with_assets<W: Write + ?Sized>(
             }
             chunks_to_visit.push(import.chunk_index);
         }
-        if let Content::Javascript(js) = &ch.content {
-            chunks_to_visit.extend_from_slice(&js.css_chunks);
-        }
+        chunks_to_visit.extend_from_slice(&ch.css_chunks);
     }
 
     // Start the files array

@@ -1076,16 +1076,9 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
                     } else {
                         None
                     },
-                    referenced_css_chunks: match &chunk.content {
-                        // `output_file::Index` is `#[repr(transparent)]` over u32.
-                        crate::chunk::Content::Javascript(js) => js
-                            .css_chunks
-                            .iter()
-                            .map(|&i| crate::output_file::Index::init(i))
-                            .collect(),
-                        crate::chunk::Content::Css(_) => Box::default(),
-                        crate::chunk::Content::Html => Box::default(),
-                    },
+                    referenced_css_chunks: (chunk.css_chunks.iter())
+                        .map(|&i| crate::output_file::Index::init(i))
+                        .collect(),
                     bake_extra: 'brk: {
                         let Some(framework) = c.framework else {
                             break 'brk BakeExtra::default();

@@ -561,6 +561,11 @@ console.log("About manifest:", aboutHtml);
       expect(aboutHref).toBe(homeHref);
       expect(home.files.filter(file => file.loader === "css").map(file => file.path)).toEqual([homeHref]);
       expect(about.files.filter(file => file.loader === "css").map(file => file.path)).toEqual([aboutHref]);
+      // Neither page has a script.
+      expect([home, about].map(it => it.files.map(file => file.loader).sort())).toEqual([
+        ["css", "html"],
+        ["css", "html"],
+      ]);
     },
   });
 

@@ -1875,6 +1875,20 @@ describe("metafile outputs[..].bytes is the size of the emitted file", () => {
     expect(reported).toEqual(actual);
   });
 
+  test.each(destinations)("an HTML entry point without a script (%s)", async destination => {
+    using dir = tempDir("metafile-bytes-html-no-script", {
+      "index.html": `<head><link rel="stylesheet" href="./style.css"></head><body>text</body>`,
+      "style.css": `body { color: red; }`,
+    });
+    const outdir = outdirFor(dir, destination);
+    const result = await Bun.build({ entrypoints: [`${dir}/index.html`], outdir, metafile: true });
+    const { reported, actual } = outputSizes(result, outdir);
+    expect(Object.keys(reported).map(withoutHash).sort()).toEqual(["./chunk-[hash].css", "./index.html"]);
+    expect(reported).toEqual(actual);
+    const { outputs } = result.metafile as Metafile;
+    expect(withoutHash(outputs["./index.html"].cssBundle!)).toBe("./chunk-[hash].css");
+  });
+
   // `compile` with `target: "browser"` writes one HTML file with the script and the stylesheet inlined.
   // Each inlined chunk keeps its metafile output, with no file of its own to compare against:
   // its bytes are what the document has between the tags.

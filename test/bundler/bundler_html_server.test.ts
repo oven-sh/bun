@@ -69,6 +69,24 @@ describe.concurrent("bundler", () => {
       run: { stdout: "undefined undefined undefined\nstring" },
     });
 
+    itBundled(`compile/${backend}/HTMLServerPageWithoutScript`, {
+      compile: true,
+      backend,
+      files: {
+        "/entry.ts": /* js */ `
+          import index from "./index.html";
+          using server = Bun.serve({ port: 0, routes: { "/": index } });
+          const html = await (await fetch(server.url)).text();
+          const css = await fetch(new URL(html.match(/href="(.*?)"/)[1], server.url));
+          console.log(html.includes("<script"), css.status, (await css.text()).includes("red"));
+          console.log(index.files.map(file => file.loader).sort().join());
+        `,
+        "/index.html": `<head><link rel="stylesheet" href="./styles.css"></head><body>text</body>`,
+        "/styles.css": `body { color: red }`,
+      },
+      run: { stdout: "false 200 true\ncss,html" },
+    });
+
     itBundled(`compile/${backend}/HTMLServerMultipleRoutes`, {
       compile: true,
       backend: backend,

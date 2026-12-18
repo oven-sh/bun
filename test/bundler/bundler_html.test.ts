@@ -1,5 +1,6 @@
 import { describe, expect } from "bun:test";
 import { bunEnv, bunExe, isWindows } from "harness";
+import { readdirSync } from "node:fs";
 import path from "node:path";
 import { type BundlerTestBundleAPI, itBundled } from "./expectBundled";
 
@@ -805,6 +806,53 @@ body {
       expect(cssBundle).toContain("box-sizing: border-box");
     },
   });
+
+  // https://github.com/oven-sh/bun/issues/16920
+  for (const splitting of [false, true]) {
+    for (const publicPath of ["", "https://cdn.example.com/"]) {
+      itBundled(
+        `html/pages-with-and-without-scripts${splitting ? "-splitting" : ""}${publicPath ? "-public-path" : ""}`,
+        {
+          outdir: "out/",
+          splitting,
+          publicPath: publicPath || undefined,
+          files: {
+            "/styled.html": `<head><link rel="stylesheet" href="./shared.css"></head><body><img src="./logo.png"></body>`,
+            "/plain.html": `<head></head><body>no files</body>`,
+            "/external.html": `<head><script src="https://cdn.example.com/a.js"></script></head>`,
+            "/empty.html": `<head><script src="./empty.js"></script></head>`,
+            "/app.html": `<head><link rel="stylesheet" href="./shared.css"><script src="./app.js"></script></head>`,
+            "/shared.css": `body { color: red }`,
+            "/logo.png": "png bytes",
+            "/empty.js": "",
+            "/app.js": `console.log("app");`,
+          },
+          entryPoints: ["/styled.html", "/plain.html", "/external.html", "/empty.html", "/app.html"],
+          onAfterBundle(api) {
+            const scriptsOf = (page: string) =>
+              [...api.readFile(`out/${page}.html`).matchAll(/<script[^>]* src="(.*?)"/g)].map(match => match[1]);
+            const stylesheetOf = (page: string) => api.readFile(`out/${page}.html`).match(/ href="(.*?\.css)"/)?.[1];
+
+            expect({
+              styled: scriptsOf("styled"),
+              plain: scriptsOf("plain"),
+              external: scriptsOf("external"),
+            }).toEqual({ styled: [], plain: [], external: ["https://cdn.example.com/a.js"] });
+
+            const written = readdirSync(api.join("out")).filter(file => file.endsWith(".js"));
+            const loaded = [...scriptsOf("empty"), ...scriptsOf("app")].map(src => path.posix.basename(src));
+            expect(loaded).toHaveLength(2);
+            expect(written.sort()).toEqual(loaded.sort());
+
+            const stylesheet = stylesheetOf("styled")!;
+            expect(stylesheet).toStartWith(publicPath || "./");
+            expect(stylesheetOf("app")).toBe(stylesheet);
+            expect(api.readFile("out/" + path.posix.basename(stylesheet))).toContain("red");
+          },
+        },
+      );
+    }
+  }
 
   // A browser reads `\\app.js` as `/app.js`.
   itBundled("html/absolute-path-written-with-a-backslash", {

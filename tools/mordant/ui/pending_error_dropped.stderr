@@ -145,13 +145,13 @@ LL |         checked(self, host_run(self, f, arg))
    = help: pass the error on, or take the failure and report it
 
 warning: the error of `run` is dropped, and outside code can run with the failure pending
-  --> $DIR/pending_error_dropped.rs:95:13
+  --> $DIR/pending_error_dropped.rs:99:13
    |
 LL |     let _ = host.run(f, f);
    |             ^^^^^^^^^^^^^^
    |
 note: this calls `pending_error_dropped::Host::run`
-  --> $DIR/pending_error_dropped.rs:97:5
+  --> $DIR/pending_error_dropped.rs:101:5
    |
 LL |     host.run(f, f)
    |     ^^^^^^^^^^^^^^
@@ -162,5 +162,116 @@ LL |         checked(self, host_run(self, f, arg))
    |                       ^^^^^^^^^^^^^^^^^^^^^^
    = help: pass the error on, or take the failure and report it
 
-warning: 11 warnings emitted
+warning: the error of `run` is dropped, and outside code can run with the failure pending
+  --> $DIR/pending_error_dropped.rs:105:13
+   |
+LL |     let _ = host.run(f, f);
+   |             ^^^^^^^^^^^^^^
+   |
+note: this calls `pending_error_dropped::Host::run`
+  --> $DIR/pending_error_dropped.rs:107:5
+   |
+LL |     host.run(f, f)
+   |     ^^^^^^^^^^^^^^
+note: this calls `pending_error_dropped::host_run`
+  --> $DIR/auxiliary/host.in:28:23
+   |
+LL |         checked(self, host_run(self, f, arg))
+   |                       ^^^^^^^^^^^^^^^^^^^^^^
+   = help: pass the error on, or take the failure and report it
+
+warning: the error of `run` is dropped, and outside code can run with the failure pending
+  --> $DIR/pending_error_dropped.rs:127:13
+   |
+LL |     let _ = host.run(f, f);
+   |             ^^^^^^^^^^^^^^
+   |
+note: this calls `pending_error_dropped::b5`
+  --> $DIR/pending_error_dropped.rs:128:35
+   |
+LL |     if far { a0(host, f) } else { b5(host, f) }
+   |                                   ^^^^^^^^^^^
+note: this calls `pending_error_dropped::b6`
+  --> $DIR/pending_error_dropped.rs:124:1
+   |
+LL | chain!(a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 c0 c1 c2 c3 c4 c5 c6 c7 c8 c9);
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: this calls `pending_error_dropped::b7`
+  --> $DIR/pending_error_dropped.rs:124:1
+   |
+LL | chain!(a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 c0 c1 c2 c3 c4 c5 c6 c7 c8 c9);
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: this calls `pending_error_dropped::b8`
+  --> $DIR/pending_error_dropped.rs:124:1
+   |
+LL | chain!(a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 c0 c1 c2 c3 c4 c5 c6 c7 c8 c9);
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: this calls `pending_error_dropped::b9`
+  --> $DIR/pending_error_dropped.rs:124:1
+   |
+LL | chain!(a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 c0 c1 c2 c3 c4 c5 c6 c7 c8 c9);
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: this calls `pending_error_dropped::c0`
+  --> $DIR/pending_error_dropped.rs:124:1
+   |
+LL | chain!(a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 c0 c1 c2 c3 c4 c5 c6 c7 c8 c9);
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: this calls `pending_error_dropped::c1`
+  --> $DIR/pending_error_dropped.rs:124:1
+   |
+LL | chain!(a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 c0 c1 c2 c3 c4 c5 c6 c7 c8 c9);
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: this calls `pending_error_dropped::c2`
+  --> $DIR/pending_error_dropped.rs:124:1
+   |
+LL | chain!(a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 c0 c1 c2 c3 c4 c5 c6 c7 c8 c9);
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: this calls `pending_error_dropped::c3`
+  --> $DIR/pending_error_dropped.rs:124:1
+   |
+LL | chain!(a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 c0 c1 c2 c3 c4 c5 c6 c7 c8 c9);
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: this calls `pending_error_dropped::c4`
+  --> $DIR/pending_error_dropped.rs:124:1
+   |
+LL | chain!(a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 c0 c1 c2 c3 c4 c5 c6 c7 c8 c9);
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: this calls `pending_error_dropped::c5`
+  --> $DIR/pending_error_dropped.rs:124:1
+   |
+LL | chain!(a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 c0 c1 c2 c3 c4 c5 c6 c7 c8 c9);
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: this calls `pending_error_dropped::c6`
+  --> $DIR/pending_error_dropped.rs:124:1
+   |
+LL | chain!(a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 c0 c1 c2 c3 c4 c5 c6 c7 c8 c9);
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: this calls `pending_error_dropped::c7`
+  --> $DIR/pending_error_dropped.rs:124:1
+   |
+LL | chain!(a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 c0 c1 c2 c3 c4 c5 c6 c7 c8 c9);
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: this calls `pending_error_dropped::c8`
+  --> $DIR/pending_error_dropped.rs:124:1
+   |
+LL | chain!(a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 c0 c1 c2 c3 c4 c5 c6 c7 c8 c9);
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: this calls `pending_error_dropped::c9`
+  --> $DIR/pending_error_dropped.rs:124:1
+   |
+LL | chain!(a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 c0 c1 c2 c3 c4 c5 c6 c7 c8 c9);
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: this calls `pending_error_dropped::Host::run`
+  --> $DIR/pending_error_dropped.rs:124:1
+   |
+LL | chain!(a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 c0 c1 c2 c3 c4 c5 c6 c7 c8 c9);
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: this calls `pending_error_dropped::host_run`
+  --> $DIR/auxiliary/host.in:28:23
+   |
+LL |         checked(self, host_run(self, f, arg))
+   |                       ^^^^^^^^^^^^^^^^^^^^^^
+   = help: pass the error on, or take the failure and report it
+
+warning: 13 warnings emitted
 

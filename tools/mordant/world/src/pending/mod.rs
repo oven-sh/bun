@@ -444,11 +444,7 @@ impl<'r> Solver<'r> {
         let mut sites = sites(rules, func, &body);
         let mut passes_on = sites.extract_if(.., |it| it.1 == Val::Unknown).count() > 0;
         sites.first()?;
-        let builds_error = |it: &Stmt| {
-            matches!(&it.kind, StmtKind::Assign(_, Rvalue::Aggregate(Aggregate::Adt { def, variant, .. }, _))
-                if rules.variants.get(def) == Some(variant))
-        };
-        passes_on |= (body.each_block()).any(|it| it.1.stmts.iter().any(builds_error));
+        passes_on = passes_on || returns_new_error(rules, &body);
         let code = &Code::new(body);
         for (block, val) in sites {
             let data = code.body.block(block);
@@ -490,6 +486,42 @@ impl<'r> Solver<'r> {
         }
         Some(passes_on)
     }
+}
+
+/// Whether the function writes the variant into what it returns.
+fn returns_new_error(rules: &Rules<'_>, body: &Body) -> bool {
+    let (mut returned, mut queue) = (FastSet::from_iter([RETURN]), vec![RETURN]);
+    while let Some(local) = queue.pop() {
+        for (_, data) in body.each_block() {
+            let mut sources = Vec::new();
+            for stmt in &data.stmts {
+                match &stmt.kind {
+                    StmtKind::Assign(to, _) if to.local != local => {}
+                    StmtKind::Assign(
+                        _,
+                        Rvalue::Aggregate(Aggregate::Adt { def, variant, .. }, _),
+                    ) if rules.variants.get(def) == Some(variant) => {
+                        return true;
+                    }
+                    StmtKind::Assign(_, value) => sources.extend(value.operands()),
+                    _ => {}
+                }
+            }
+            if let Term::Call {
+                callee, args, dest, ..
+            } = &data.term
+                && dest.local == local
+                && !callee
+                    .resolved()
+                    .is_some_and(|it| rules.takers.contains(&it))
+            {
+                sources.extend(args);
+            }
+            let sources = sources.into_iter().filter_map(|it| Some(it.place()?.local));
+            queue.extend(sources.filter(|&it| returned.insert(it)));
+        }
+    }
+    false
 }
 
 /// Whether a `?` follows the call that ends the block.

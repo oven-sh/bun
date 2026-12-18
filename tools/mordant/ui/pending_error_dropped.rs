@@ -91,13 +91,64 @@ fn runs_after_ping(host: &Host, f: Item, n: u8) -> Result<Item, Fault> {
     host.run(f, f)
 }
 
+fn calls_pong(host: &Host, n: u8) -> bool {
+    pong(host, n)
+}
+
+fn runs_after_calls_pong(host: &Host, f: Item, n: u8) -> Result<Item, Fault> {
+    let _ = host.run(f, f);
+    calls_pong(host, n);
+    host.run(f, f)
+}
+
 fn runs_after_pong(host: &Host, f: Item, n: u8) -> Result<Item, Fault> {
     let _ = host.run(f, f);
     pong(host, n);
     host.run(f, f)
 }
 
+macro_rules! chain {
+    ($last:ident) => {
+        fn $last(host: &Host, f: Item) -> Result<Item, Fault> {
+            host.run(f, f)
+        }
+    };
+    ($first:ident $next:ident $($rest:ident)*) => {
+        fn $first(host: &Host, f: Item) -> Result<Item, Fault> {
+            $next(host, f)
+        }
+        chain!($next $($rest)*);
+    };
+}
+
+chain!(a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 c0 c1 c2 c3 c4 c5 c6 c7 c8 c9);
+
+fn runs_at_end_of_chain(host: &Host, f: Item, far: bool) -> Result<Item, Fault> {
+    let _ = host.run(f, f);
+    if far { a0(host, f) } else { b5(host, f) }
+}
+
 // Quiet from here on.
+
+// The whole chain is too deep to follow, also after its end was followed.
+fn too_deep(host: &Host, f: Item) -> Result<Item, Fault> {
+    let _ = host.run(f, f);
+    a0(host, f)
+}
+
+fn describe(fault: Fault) -> usize {
+    fault as usize
+}
+
+fn names_the_fault(host: &Host, f: Item, slot: &mut Option<Fault>) -> Result<Item, Fault> {
+    *slot = host.run(f, f).err();
+    if describe(Fault::Raised) == f.0 { Err(Fault::NoMemory) } else { Ok(f) }
+}
+
+fn drops_another_fault(host: &Host, f: Item) -> Result<Item, Fault> {
+    let _ = names_the_fault(host, f, &mut None);
+    host.run(f, f)
+}
 
 fn careful(host: &Host, f: Item) -> Result<Item, Fault> {
     if send(host, f).is_none() && host.has_fault() {

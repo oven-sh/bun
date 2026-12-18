@@ -639,6 +639,9 @@ Loading has these other limits. To avoid them, load the modules before you start
   - A load can throw `Cannot load a module that another thread is still linking`. On the main thread, later loads of that module keep throwing it.
 - If a thread deletes a CommonJS file from `require.cache` while the main thread is importing it, and a `require()` of an ES module imports it too, both can get a module without exports. A named import then throws a `SyntaxError`. The module stays empty until you delete it again.
 - If a thread rewrites a CommonJS file and deletes it from `require.cache` while the main thread is importing it, that import or a nested `require()` can run the old text. The old exports then stay in `require.cache` until you delete the file from it again.
+- Don't import a CommonJS file by a `file:` URL with a query while another thread is loading it, or from inside its own cycle. It can run twice, or the import can get partial exports.
+- `module.syncBuiltinESMExports()` can miss an export that another thread is reading for the first time. The import keeps the old value until the next call.
+- `module.syncBuiltinESMExports()` calls the getters that you define on a built-in module. If such a getter waits for a thread that also calls it, the import can keep the old value. If the getter requires a module that is calling it on another thread, it gets that module half evaluated.
 - If a module's top-level `await` resumes on one thread while another is still evaluating its importer's other imports, a thread that the module starts then waits for that importer in `import()`. If the importer awaits the thread, the program hangs without an error.
 - `import defer` and `import.defer()` don't wait for a module with a top-level `await` that another thread is starting, whether it's the deferred module or one of its dependencies. Reading an export can then throw `Unable to synchronously evaluate deferred module`, and the import succeeds even if that module fails later. Use `import()` instead, or await `import.defer()` before you start the threads.
 - The first use of a deferred namespace throws the same `TypeError`, without any top-level `await`, while another thread is evaluating a module that it reaches through a further `import defer`.
@@ -758,6 +761,8 @@ Don't change a mock or reset the modules while another thread is loading a modul
 ### Async module mocks
 
 Await an `import()` of a module that has an async `mock.module()` factory before other threads load it.
+
+With `--aot`, don't mock or unmock a built-in module after `vi.resetModules()` while other threads use it. They can see the mock through a namespace that they imported earlier.
 
 While the factory is pending, another thread's `import()` of the module from the test file waits for it. The test hangs if the factory awaits that import, and can hang if the factory's thread waits for it with `join()`.
 
@@ -894,6 +899,8 @@ A PostgreSQL or MySQL transaction of `Bun.SQL` doesn't keep its thread alive bet
 When a thread ends, an idle socket that is unref'd emits `"error"` with `ECONNRESET` and then `"close"`, but no `"end"`. A `for await`, `pipeline()`, `once(socket, "end")` or HTTP request that is waiting on it fails. That thread doesn't report the error as uncaught, because the main thread would have exited in its place. On any other thread it's an ordinary error. While `fn` itself awaits such a socket, the thread and the socket stay, and `join()` and `asyncJoin()` wait for as long as the peer is silent.
 
 An open TLS connection is reset when its thread ends, so the peer can lose the last writes, even after their callbacks have run. That includes the responses of an unref'd server. If the data must arrive, don't unref the socket or the server, and close it when you're done.
+
+If you close a `Bun.listen()` or `Bun.connect()` socket that has both unread input and undelivered output, its thread stays alive until the peer has closed too, or the wait times out.
 
 A `node:quic` endpoint stays open when its thread ends. `connect()` opens one for each thread, so keep `session.endpoint` and `close()` it when the thread is done.
 

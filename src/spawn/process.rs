@@ -138,6 +138,15 @@ pub enum OwnerLoop {
 }
 
 #[cfg(unix)]
+impl OwnerLoop {
+    fn add_awaited_exits(&self, delta: i32) {
+        if let Self::Js { owner, .. } = self {
+            owner.add_awaited_exits(delta);
+        }
+    }
+}
+
+#[cfg(unix)]
 impl From<EventLoopHandle> for OwnerLoop {
     fn from(handle: EventLoopHandle) -> Self {
         match handle {
@@ -338,7 +347,9 @@ impl Process {
             return Ok(());
         }
         self.leave_to_waiter_thread();
-        waiter_thread_posix::reap_on_thread(self.clone()).inspect_err(|_| self.detach_poller())
+        waiter_thread_posix::reap_on_thread(self.clone())
+            .inspect(|_| self.event_loop.add_awaited_exits(1))
+            .inspect_err(|_| self.detach_poller())
     }
 
     /// As [`Self::watch_or_reap`], with its error as the exit.
@@ -963,6 +974,7 @@ pub mod waiter_thread_posix {
             result: &bun_sys::Result<WaitPidResult>,
             rusage: &mut Rusage,
         ) {
+            self.event_loop.add_awaited_exits(-1);
             if self.is_on_waiter_thread() {
                 self.detach_poller();
             }
@@ -1128,6 +1140,7 @@ pub mod waiter_thread_posix {
 
         /// Only call this after `start()` returns `Ok`.
         pub(crate) fn append(process: RefPtr<Process>) {
+            process.event_loop.add_awaited_exits(1);
             // `js_process.queue` is an MPSC lock-free queue; `append` is the producer half.
             INSTANCE.js_process.append(process);
 

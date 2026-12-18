@@ -56,6 +56,7 @@ bun_dispatch::link_interface! {
         fn enqueue_task_after_yield(task: Task);
         fn js_poster() -> any_event_loop::JsPoster;
         fn poster_to_owner() -> any_event_loop::JsPoster;
+        fn add_awaited_exits(delta: i32);
     }
 }
 

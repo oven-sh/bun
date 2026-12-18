@@ -95,6 +95,23 @@ describe("the flag", () => {
 
 describe("the event loop of a thread", () => {
   prints(
+    "a socket that has connected again hears of a reset",
+    `const net = require("node:net");
+     new Thread(async () => {
+       const server = net.createServer(peer => peer.on("data", () => peer.resetAndDestroy()));
+       await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+       const socket = new net.Socket().on("error", () => {});
+       for (let i = 0; i < 3; i++) {
+         socket.connect(server.address().port, "127.0.0.1", () => socket.write("x"));
+         await new Promise(resolve => socket.once("close", resolve));
+         console.log("closed");
+       }
+       server.close();
+     });`,
+    ["closed", "closed", "closed"],
+  );
+
+  prints(
     "runs while the main thread is blocked in join()",
     `new Thread(() => {
        setTimeout(() => { console.log("timeout"); setImmediate(() => console.log("immediate")); }, 1);
@@ -736,6 +753,17 @@ describe.each([
 });
 
 describe("uncaught errors", () => {
+  fails(
+    "the error of a request does not undo the exit code that a thread sets while it is printed",
+    `const setCode = () => (new Thread(() => (process.exitCode = 7)).join(), "of the request");
+     const error = Object.defineProperty(new Error(), "message", { get: setCode });
+     const server = Bun.serve({ port: 0, development: false, fetch() { throw error; } });
+     fetch(server.url).then(response => (console.log(response.status), process.exit()));`,
+    ["500"],
+    "of the request",
+    7,
+  );
+
   const onExit = `process.on("exit", code => console.log("exit", code));`;
 
   fails(

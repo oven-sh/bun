@@ -6,7 +6,7 @@ use bun_resolver::{ExternalKind, Resolver};
 use crate::bundle_v2::BundleV2;
 use crate::bundle_v2::api::JSBundler::ResolveSuccess;
 use crate::options::Target;
-use crate::resolve_import::{DISABLED_URL, can_ignore_suffix, split_suffix};
+use crate::resolve_import::{DISABLED_URL, can_ignore_suffix, split_file_url, split_suffix};
 use crate::transpiler::resolver_bundle_options_subset;
 
 impl BundleV2<'_> {
@@ -59,7 +59,11 @@ impl BundleV2<'_> {
             return Some(file);
         }
         resolve(specifier).or_else(|| {
-            let (path, suffix) = split_suffix(specifier)?;
+            let of_url = split_file_url(specifier);
+            let (path, suffix) = match &of_url {
+                Some((path, query)) => (&path[..], *query),
+                None => split_suffix(specifier)?,
+            };
             let mut answer = resolve(path).filter(|answer| *answer.namespace == *b"file")?;
             answer.suffix = suffix.into();
             let path = bun_paths::fs::Path::init(&answer.path);

@@ -4,9 +4,11 @@
 #include "headers-handwritten.h"
 #include <JavaScriptCore/ArgList.h>
 #include <JavaScriptCore/JSGlobalObject.h>
+#include <JavaScriptCore/ModuleThreads.h>
 #include <JavaScriptCore/Strong.h>
 #include <JavaScriptCore/Weak.h>
 #include <JavaScriptCore/WeakInlines.h>
+#include <JavaScriptCore/WriteBarrier.h>
 #include <wtf/ListHashSet.h>
 #include "helpers.h"
 
@@ -164,6 +166,8 @@ public:
         WTF::HashMap<String, unsigned> testFileOfModule = {};
         // A compiled file is in no require map. This is the file that required it first, if that runs from source.
         WTF::HashMap<String, String> requirersOfCompiledFiles = {};
+        // The compiled files that required a file that runs from source after it had loaded. The module object of that file only names the first one.
+        WTF::HashMap<String, WTF::HashSet<String>> laterRequirersOfFilesFromSource = {};
         // Data files that a reset has evicted under a mock whose end restores their original, with the test file in which their next load does not show it yet.
         WTF::HashMap<String, unsigned> dataFilesResetUnderMocks = {};
         WTF::ListHashSet<String> modulesToEvictOnceLoaded = {};
@@ -191,7 +195,67 @@ public:
             JSC::JSString* path { nullptr };
             JSC::MarkedArgumentBuffer callbacks;
             size_t next { 0 };
+            // Null if the load has an import attribute: the loader keeps such modules under another key.
+            JSC::JSModuleLoader* loader { nullptr };
+            bool isForImport { false };
+            // Set when run() answers an import with a module that require() has already made.
+            JSC::JSObject* requiredModule { nullptr };
         };
+
+        // A require() can ask for a module that an import has asked for and that has not run yet. It gets the same answer, so that the callbacks run once.
+        struct AnswerForImport {
+            JSC::WriteBarrier<JSC::Unknown> answer;
+            size_t next { 0 };
+            // How many more callbacks a require() has asked, behind a promise that the import still waits for.
+            size_t askedByRequire { 0 };
+            // The module has run for that require(). The entry goes once the import has its answer.
+            bool hasRun { false };
+            unsigned timesCleared { 0 };
+        };
+        // Those of one loader. Its graph or the global object visits them. See Bun::answersForImportsOf(). Guarded by that owner's cellLock().
+        using AnswersForImports = WTF::HashMap<String, AnswerForImport>;
+        AnswersForImports answersForImports = {};
+        // An answer from before the callbacks were cleared doesn't count.
+        unsigned timesCleared { 0 };
+
+        // A key that a file: URL with a query has been resolved to. An ES module runs anew for each query. Plugins and CommonJS go by the path.
+        struct KeyOfFileURL {
+            unsigned pathLength { 0 };
+            // Set once the CommonJS file has run. If the module leaves the registry then, the next import decides anew.
+            bool hasRun { false };
+        };
+        using KeysOfFileURLs = WTF::HashMap<String, KeyOfFileURL>;
+        // Those of the global object's loader. See Bun::keysOfFileURLsOf().
+        KeysOfFileURLs keysOfFileURLs = {};
+
+        // An import whose kept answer is `previous` goes on with `answer`, having asked `numberAsked` more callbacks.
+        static void replaceAnswerForImport(JSC::VM& vm, AnswersForImports& answers, JSC::JSCell* owner, const String& key, JSC::JSValue previous, JSC::JSValue answer, size_t numberAsked)
+        {
+            auto found = answers.find(key);
+            if (found == answers.end() || found->value.answer.get() != previous)
+                return;
+            found->value.answer.set(vm, owner, answer);
+            found->value.next += numberAsked;
+        }
+
+        // The CommonJS modules that require() made from source that a plugin returned. While such a module is in require.cache,
+        // an import of its file uses it and doesn't ask the plugin again.
+        struct RequiredModule {
+            JSC::Weak<JSC::JSObject> module;
+            RefPtr<JSC::SourceProvider> source;
+            bool ignoresESModuleAnnotation;
+        };
+        WTF::HashMap<JSC::JSObject*, RequiredModule> requiredModules = {};
+
+        void addRequiredModule(JSC::JSObject* module, Ref<JSC::SourceProvider>&& source, bool ignoresESModuleAnnotation)
+        {
+            JSC::ModuleLocker moduleLocker;
+            if (WTF::isPowerOfTwo(requiredModules.size()))
+                requiredModules.removeIf([](auto& other) { return !other.value.module; });
+            requiredModules.set(module, RequiredModule { JSC::Weak<JSC::JSObject> { module }, WTF::move(source), ignoresESModuleAnnotation });
+        }
+        // Null if a plugin has to answer.
+        JSC::JSObject* findRequiredModule(JSC::JSGlobalObject* globalObject, const String& key, Matches& matches);
 
         JSC::JSValue run(JSC::JSGlobalObject* globalObject, const String& key, Matches& matches);
         // Calls callbacks while `answer` is null or undefined. Returns an object, a pending or rejected promise, or empty if all declined.
@@ -206,6 +270,8 @@ public:
         void clearKeepingBodyMocks()
         {
             Base::clear();
+            ++timesCleared;
+            requiredModules.clear();
             virtualModules = nullptr;
             mustDoExpensiveRelativeLookup = false;
             displacedPreloadModuleMocks.clear();

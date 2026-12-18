@@ -1700,3 +1700,59 @@ prints(
   },
   1,
 );
+
+prints(
+  "threads import file: URLs with queries at once",
+  {
+    "main.mjs": `
+      const threads = start(async thread => {
+        const load = i => import(new URL("./file.cjs?" + thread + "-" + i, import.meta.url).href);
+        until("all", 4);
+        const loaded = await Promise.all(Array.from({ length: ${isDebug ? 100 : 600} }, (_, i) => load(i)));
+        return loaded.every(it => it.value === 1);
+      });
+      print([await Promise.all(threads.map(thread => thread.asyncJoin())), runs]);`,
+    "file.cjs": `ran("file"); exports.value = 1;`,
+  },
+  [four(true), { file: 1 }],
+);
+
+describe("syncBuiltinESMExports()", () => {
+  const imports = `import os, { hostname } from "node:os"; import { syncBuiltinESMExports } from "node:module";`;
+
+  prints(
+    "does not store an older value over that of another thread's call",
+    {
+      "main.mjs": `${imports}
+        const synced = [0];
+        // The other call has to wait for this one, which nothing shows. So this wait times out.
+        const get = () => (signal("read"), Atomics.wait(synced, 0, 0, 100), "old");
+        Object.defineProperty(os, "hostname", { get });
+        const thread = new Thread(syncBuiltinESMExports);
+        until("read");
+        Object.defineProperty(os, "hostname", { value: "new" });
+        syncBuiltinESMExports();
+        Atomics.store(synced, 0, 1), Atomics.notify(synced, 0);
+        thread.join();
+        print(hostname);`,
+    },
+    "new",
+  );
+
+  prints(
+    "keeps a mock that another thread installs meanwhile",
+    {
+      "main.mjs": `${imports}
+        import { mock } from "bun:test";
+        const main = Thread.current;
+        Object.defineProperty(os, "hostname", { get: () => (Thread.current !== main && (signal("read"), until("mocked")), "patched") });
+        const thread = new Thread(syncBuiltinESMExports);
+        until("read");
+        mock.module("node:os", () => ({ hostname: "mock" }));
+        signal("mocked");
+        thread.join();
+        print(hostname);`,
+    },
+    "mock",
+  );
+});

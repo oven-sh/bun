@@ -7900,6 +7900,7 @@ declare module "bun" {
      * Forcefully closes the socket connection immediately. This is an abrupt termination, unlike the graceful shutdown initiated by `end()`.
      * It uses `SO_LINGER` with `l_onoff=1` and `l_linger=0` before calling `close(2)`.
      * Consider using {@link close close()} or {@link end end()} for graceful shutdowns.
+     * After those, the connection can stay open for up to 10 seconds until the peer closes its side. `terminate()` ends that wait.
      *
      * In the `handshake` callback of a TLS 1.3 client, this refuses the server
      * before the client certificate is sent.

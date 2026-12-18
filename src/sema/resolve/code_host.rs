@@ -98,6 +98,9 @@ pub trait CodeHost: Host {
     ) {
     }
 
+    /// If it `notes_unreached_files()`: `user` was analyzed with a value that `source` exports, or exports again.
+    fn note_value_source(&self, _user: &[u8], _source: &[u8]) {}
+
     /// True if the file, which has no known extension, parses as code.
     fn is_code(&self, _path: &[u8]) -> bool {
         true

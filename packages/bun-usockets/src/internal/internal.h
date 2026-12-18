@@ -501,6 +501,9 @@ struct us_socket_t {
   };
   /* Timer-sweep ticks this socket has spent parked in the low-priority queue since us_socket_timeout() armed its timeout. Fits in the same gap. */
   unsigned char low_prio_ticks;
+  /* Staggered dial: 1 + the position in connect_state->addrinfo_head of the address this attempt dials,
+   * 0 for none or a position that does not fit. Fits in the same gap. */
+  unsigned char address_number;
 
   struct us_socket_group_t *group;
   /* NULL for plain TCP. Direct BoringSSL `SSL*`; set by us_internal_ssl_attach

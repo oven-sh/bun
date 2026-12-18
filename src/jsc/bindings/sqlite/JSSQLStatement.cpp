@@ -1570,6 +1570,15 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementDeserialize, (JSC::JSGlobalObject * lexic
     memcpy(data.get(), ptr, byteLength);
     memset(data.get() + byteLength, 0, slack);
 
+    // SQLite opens no image in WAL mode: there is no log in memory. Its manual says to set both versions of the format to 1.
+    static constexpr char magic[] = "SQLite format 3";
+    if (byteLength > 19 && !memcmp(data.get(), magic, sizeof(magic))) {
+        for (size_t version : { 18, 19 }) {
+            if (data.get()[version] == 2)
+                data.get()[version] = 1;
+        }
+    }
+
     SqlitePtr<sqlite3> db;
     int openStatus = sqlite3_open_v2(":memory:", outPtr(db), Bun::SqliteSharedCache::withoutDefault(DEFAULT_SQLITE_FLAGS), nullptr);
     if (openStatus != SQLITE_OK) {

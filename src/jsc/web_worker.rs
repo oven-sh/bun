@@ -1168,6 +1168,7 @@ pub(crate) fn on_unhandled_rejection(
     // they may change process.exitCode). Run them before arming termination — a pending
     // termination exception makes dispatchExitInternal skip 'exit' (as terminate() should),
     // and its processIsExiting guard stops shutdown() from running them twice.
+    vm.set_exit_code_unless_another_thread_exits(1);
     virtual_machine::ExitHandler::dispatch_on_exit(vm);
     // A Thread calls `exit()` next.
     if !vm.is_js_thread() {

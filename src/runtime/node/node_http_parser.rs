@@ -414,9 +414,7 @@ impl Driver<'_> {
         } else {
             input.value
         };
-        if value.materialize_array_buffer_view_buffer() {
-            *pinned = PinnedArrayBuffer::pin(global, value);
-        }
+        *pinned = PinnedArrayBuffer::pin(global, value);
         *input = **pinned
             .as_ref()
             .ok_or_else(|| global.throw_out_of_memory())?;

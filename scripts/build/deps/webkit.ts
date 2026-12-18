@@ -9,6 +9,12 @@
 export const WEBKIT_VERSION = "autobuild-preview-pr-1153-bb6f52dc";
 
 /**
+ * The commit that the tarballs of a preview are built from. Its tag, `autobuild-preview-pr-<N>-<sha8>`, only has the
+ * first 8 characters. Undefined for every other version.
+ */
+export const WEBKIT_PREVIEW_COMMIT: string | undefined = "bb6f52dc36b27fc06cda668afaeb4bc38a5d44e0";
+
+/**
  * WebKit (JavaScriptCore) — the JS engine, with WTF and bmalloc.
  *
  * Two modes via `cfg.webkit`:
@@ -89,6 +95,19 @@ function prebuiltSuffix(cfg: Config): string {
 
 export function webkitReleaseTag(version: string): string {
   return version.startsWith("autobuild-") ? version : `autobuild-${version}`;
+}
+
+/** Returns `commit` if it is the one of the preview `version`. Every other version has none. */
+export function previewCommit(version: string, commit: string | undefined): string | undefined {
+  const isPreview = version.startsWith("autobuild-preview-");
+  const isRight = isPreview
+    ? commit !== undefined && /^[0-9a-f]{40}$/.test(commit) && version.endsWith(`-${commit.slice(0, 8)}`)
+    : commit === undefined;
+  if (isRight) return commit;
+  throw new BuildError(`WEBKIT_PREVIEW_COMMIT doesn't belong to ${version}: ${commit}`, {
+    file: "scripts/build/deps/webkit.ts",
+    hint: isPreview ? "Set it to the whole sha of the commit that the tag ends with." : "Set it to undefined.",
+  });
 }
 
 /** The sha256 of every tarball of `WEBKIT_VERSION`'s release. Written by scripts/pin-webkit.ts. */

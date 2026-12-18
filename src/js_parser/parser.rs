@@ -1156,6 +1156,7 @@ pub struct FnOrArrowDataVisit {
     /// Since the start of the innermost "try" statement.
     pub(crate) has_return: bool,
     pub(crate) is_outside_fn_or_arrow: bool,
+    pub(crate) has_block_function_named_arguments: bool,
 
     /// This is used to silence unresolvable imports due to "require" calls inside
     /// a try/catch statement. The assumption is that the try/catch statement is

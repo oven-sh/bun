@@ -1,7 +1,7 @@
-// A Windows executable lists its sections in a table in front of the first of them. `bun build --compile` adds one section for the program, with `--aot` and
-// without, and `--trim` adds sections around what it cuts out. The table can grow up to the address of the first section.
+// A Windows executable lists its sections in a table in front of the first of them. `bun build --compile` adds one section for the program, or three with
+// `--aot`, and `--trim` adds sections around what it cuts out. The table can grow up to the address of the first section.
 import { expect } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isDebug, isWindows, tempDir } from "harness";
 import { closeSync, openSync, readSync } from "node:fs";
 import { join } from "node:path";
 import "../bundler/compile-trim-features";
@@ -12,6 +12,8 @@ import { test } from "./supported";
 const headerSize = 40;
 // Tools that start a program through Detours handle no more.
 const mostSections = 32;
+// Three for the program, one for what the table of functions gives up, and eleven for cuts. With fewer, every executable grows.
+const leastFreeSlots = 15;
 
 function sectionTableOf(path: string) {
   const bytes = Buffer.alloc(4096);
@@ -51,6 +53,7 @@ test.skipIf(!isWindows)("Bun leaves room for the sections that a build adds", ()
   const table = sectionTableOf(bunExe());
   console.error(describeTable("bun", table));
   expect(table.count + table.freeSlots).toBeGreaterThanOrEqual(mostSections);
+  if (!isDebug) expect(mostSections - table.count).toBeGreaterThanOrEqual(leastFreeSlots);
 });
 
 for (const flags of [[], ["--aot"], ["--trim"], ["--aot", "--trim"]]) {
@@ -71,6 +74,7 @@ for (const flags of [[], ["--aot"], ["--trim"], ["--aot", "--trim"]]) {
       const table = sectionTableOf(executable);
       console.error(describeTable(`bun build --compile ${flags.join(" ")}, ${Bun.file(executable).size} bytes`, table));
       expect(table.count).toBeLessThanOrEqual(mostSections);
+      expect(table.names).toEndWith(flags.includes("--aot") ? " .bundata .buncode .bundata" : " .bun");
       const run = await spawned([join(folder, "program.exe")], folder, bunEnv);
       expect({ stdout: run.stdout, exitCode: run.exitCode }).toEqual({ stdout: "ran\n", exitCode: 0 });
     },

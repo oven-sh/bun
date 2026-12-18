@@ -72,6 +72,7 @@
 #include "ZigSourceProvider.h"
 #include <JavaScriptCore/FunctionPrototype.h>
 #include "JSCommonJSModule.h"
+#include <wtf/Scope.h>
 #include "ModuleGraph.h"
 #include <JavaScriptCore/JSBoundFunction.h>
 #include <JavaScriptCore/JSLexicalEnvironment.h>
@@ -249,6 +250,10 @@ void noteModuleLoadedForLint(JSGlobalObject*, JSValue file, JSObject* module);
 static bool evaluateCommonJSModuleOnce(JSC::VM& vm, Zig::GlobalObject* globalObject, JSCommonJSModule* moduleObject, JSString* dirname, JSValue filename)
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
+    // The file can drop the last reference to its module.
+    JSC::EnsureStillAliveScope keepAlive(moduleObject);
+    moduleObject->isRunning = true;
+    auto fileEnds = WTF::makeScopeExit([&] { moduleObject->isRunning = false; });
     CellLocker threadLocker { moduleObject };
     SourceCode code = WTF::move(moduleObject->sourceCode);
     threadLocker.unlockEarly();
@@ -315,6 +320,7 @@ static bool evaluateCommonJSModuleOnce(JSC::VM& vm, Zig::GlobalObject* globalObj
         moduleObject->putDirect(vm, WebCore::clientData(vm)->builtinNames().requirePublicName(), requireFunction, 0);
         RETURN_IF_EXCEPTION(scope, );
         moduleObject->hasEvaluated = true;
+        moduleObject->hasBegunToRun = true;
     };
 
     if (Bun__VM__specifierIsEvalEntryPoint(globalObject->bunVM(), JSValue::encode(filename))) [[unlikely]] {
@@ -442,6 +448,32 @@ static bool evaluateCommonJSModuleOnce(JSC::VM& vm, Zig::GlobalObject* globalObj
         }
     }
     return true;
+}
+
+static JSCommonJSModule* findInRequireMap(Zig::GlobalObject* globalObject, JSModuleLoader* loader, const Identifier& key)
+{
+    JSMap* requireMap = requireMapOf(globalObject, moduleGraphOfLoader(globalObject, loader));
+    if (!requireMap->size())
+        return nullptr;
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSValue entry = requireMap->get(globalObject, jsString(vm, key.string()));
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    return dynamicDowncast<JSCommonJSModule>(entry);
+}
+
+bool hasRunAsCommonJS(Zig::GlobalObject* globalObject, JSModuleLoader* loader, const Identifier& key)
+{
+    if (!hasCommonJSExtension(key.string())) [[likely]]
+        return false;
+    auto* module = findInRequireMap(globalObject, loader, key);
+    return module && module->hasBegunToRun;
+}
+
+bool isRunningAsCommonJS(Zig::GlobalObject* globalObject, JSModuleLoader* loader, const Identifier& key)
+{
+    auto* module = findInRequireMap(globalObject, loader, key);
+    return module && module->isRunning;
 }
 
 bool JSCommonJSModule::load(JSC::VM& vm, Zig::GlobalObject* globalObject)
@@ -1852,6 +1884,25 @@ void RequireResolveFunctionPrototype::finishCreation(JSC::VM& vm)
     Bun::putToStringTagWithoutTransition(vm, this, info());
 }
 
+// The object of a module that is required is made before its source is known. Behind the path, the key that `__dirname` was taken from can have a query with a separator in it.
+static void leaveQueryOutOfDirname(Zig::GlobalObject* globalObject, JSCommonJSModule* module)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto* filename = dynamicDowncast<JSString>(module->filename());
+    const WTF::String& url = module->sourceCode.provider()->sourceURL();
+    if (!filename || url.isEmpty() || filename->length() <= url.length()) [[likely]]
+        return;
+    WTF::String path = filename->value(globalObject);
+    RETURN_IF_EXCEPTION(scope, void());
+    size_t index = url.reverseFind(PLATFORM_SEP);
+    if (index == WTF::notFound || !path.startsWith(url) || path.find(PLATFORM_SEP, url.length()) == WTF::notFound)
+        return;
+    JSString* dirname = JSC::jsSubstring(globalObject, filename, 0, index);
+    RETURN_IF_EXCEPTION(scope, void());
+    module->m_dirname.set(vm, module, dirname);
+}
+
 void JSCommonJSModule::evaluate(
     Zig::GlobalObject* globalObject,
     const WTF::String& key,
@@ -1878,6 +1929,7 @@ void JSCommonJSModule::evaluate(
     this->ignoreESModuleAnnotation = source.tag == ResolvedSourceTagPackageJSONTypeModule;
     if (!isBuiltIn && !globalObject->hasOverriddenModuleWrapper && Bun::IsolatedModuleCache::canUse(vm, globalObject->bunVM())) {
         Bun::IsolatedModuleCache::insertIfAbsent(vm, key, sourceProvider.get());
+        Bun::IsolatedModuleCache::didLoadInGraph(globalObject, moduleGraph(), key);
     }
     CellLocker threadLocker { this };
     if (this->hasEvaluated)
@@ -1885,6 +1937,10 @@ void JSCommonJSModule::evaluate(
 
     this->sourceCode = JSC::SourceCode(WTF::move(sourceProvider));
 
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    leaveQueryOutOfDirname(globalObject, this);
+    RETURN_IF_EXCEPTION(scope, void());
+    scope.release();
     evaluateCommonJSModuleOnce(vm, globalObject, this, this->m_dirname.get(), this->m_filename.get());
 }
 
@@ -1899,6 +1955,11 @@ void JSCommonJSModule::evaluate(
     if (this->hasEvaluated)
         return;
     this->sourceCode = JSC::SourceCode(WTF::move(sourceProvider));
+
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    leaveQueryOutOfDirname(globalObject, this);
+    RETURN_IF_EXCEPTION(scope, void());
+    scope.release();
     evaluateCommonJSModuleOnce(vm, globalObject, this, this->m_dirname.get(), this->m_filename.get());
 }
 
@@ -2022,6 +2083,9 @@ static JSCommonJSModule* createModuleObjectForImport(Zig::GlobalObject* globalOb
     auto scope = DECLARE_THROW_SCOPE(vm);
     WTF::String path = filename->value(globalObject);
     RETURN_IF_EXCEPTION(scope, nullptr);
+    // Behind the path, `filename` can have a query with a separator in it.
+    if (const WTF::String& url = sourceProvider->sourceURL(); !url.isEmpty() && path.startsWith(url))
+        path = url;
     size_t index = path.reverseFind(PLATFORM_SEP, path.length());
     JSString* dirname = jsEmptyString(vm);
     if (index != WTF::notFound) {
@@ -2115,6 +2179,7 @@ std::optional<JSC::SourceCode> createCommonJSModule(
         auto sourceProvider = Zig::SourceProvider::create(globalObject, source, JSC::SourceProviderSourceType::Program, isBuiltIn);
         if (!isBuiltIn && !globalObject->hasOverriddenModuleWrapper && Bun::IsolatedModuleCache::canUse(vm, globalObject->bunVM())) {
             Bun::IsolatedModuleCache::insertIfAbsent(vm, sourceURL, sourceProvider.get());
+            Bun::IsolatedModuleCache::didLoadInGraph(globalObject, graph, sourceURL);
         }
         sourceOrigin = sourceProvider->sourceOrigin();
         if (holdsData && threadsEnabled() && vm.group()->hasThreads()) [[unlikely]] {

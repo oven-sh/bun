@@ -694,7 +694,7 @@ fn find_adjacent_web_assembly(
             if let Some(bytes) = provider.read_web_assembly(to_native(&path)) {
                 found.push(AdjacentWebAssembly {
                     named_by: file,
-                    path,
+                    path: to_native(&path).to_vec(),
                     bytes,
                 });
             }

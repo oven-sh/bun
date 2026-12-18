@@ -766,7 +766,8 @@ it.each([0, 3, -3, 20])("a slice from %d whose end is larger than any file", asy
 describe("Bun.write() of a stream onto the file that it reads", () => {
   const line = "<p>text of a page</p>\n";
   const sizes = [1, 100, 300, 1024];
-  const pageOf = (kilobytes: number) => line.repeat(Math.ceil((kilobytes * 1024) / line.length));
+  const pageOf = (kilobytes: number) =>
+    Buffer.alloc(Math.ceil((kilobytes * 1024) / line.length) * line.length, line).toString();
   const longer = () =>
     new HTMLRewriter().on("p", { element: p => void p.setAttribute("title", Buffer.alloc(40, "x").toString()) });
   const toLonger = (page: string) => page.replaceAll("<p>", `<p title="${Buffer.alloc(40, "x")}">`);

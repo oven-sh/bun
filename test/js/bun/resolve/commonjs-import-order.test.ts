@@ -10,9 +10,22 @@ const says = (name: string) => `console.log("${name}"); exports.value = "${name}
 const usesB = { "b.cjs": says("b"), "module.mjs": `import b from "./b.cjs"; console.log(b.value + b.value);` };
 const idOfB = `const id = require.resolve("./b.cjs");`;
 const replacesB = `${idOfB} require.cache[id] = { id, filename: id, loaded: true, exports: { value: "other" } };`;
+const readsBAfterwards = `
+  import { createRequire } from "node:module";
+  import b from "./b.cjs";
+  const require = createRequire(import.meta.url);
+  console.log(b.value + b.value);
+  console.log(require.cache[require.resolve("./b.cjs")].exports.value);
+  console.log(require("./b.cjs").value);
+`;
 const programsThatTakeBOut: [title: string, files: Record<string, string>, printed: string][] = [
   ["deletes it", { ...usesB, "a.cjs": says("a") + `delete require.cache[require.resolve("./b.cjs")];` }, "a b bb"],
   ["replaces it", { ...usesB, "a.cjs": says("a") + replacesB }, "a b bb"],
+  [
+    "replaces it with an object that require() gets afterwards",
+    { "a.cjs": says("a") + replacesB, "b.cjs": says("b"), "module.mjs": readsBAfterwards },
+    "a b bb other other",
+  ],
   [
     "deletes it after a require()",
     { ...usesB, "a.cjs": says("a") + `${idOfB} require(id); delete require.cache[id];` },
@@ -29,6 +42,50 @@ const programsThatTakeBOut: [title: string, files: Record<string, string>, print
 
 const programs: [title: string, files: Record<string, string>, printed: string][] = [
   ...programsThatTakeBOut,
+  [
+    "one that was replaced and that a file it requires requires back",
+    {
+      "main.mjs": `import "./a.cjs"; import b from "./b.cjs"; console.log(b.value + b.value);`,
+      "a.cjs": says("a") + replacesB,
+      "b.cjs": `require("./c.cjs"); console.log(require(__filename).value);` + says("b"),
+      "c.cjs": `console.log(require("./b.cjs").value);` + says("c"),
+    },
+    "a other c other b bb",
+  ],
+  [
+    "one that was replaced and that a module it requires imports back",
+    {
+      "main.mjs": `import "./a.cjs"; import b from "./b.cjs"; console.log(b.value + b.value);`,
+      "a.cjs": says("a") + replacesB,
+      "b.cjs": says("b") + `require("./c.mjs");`,
+      "c.mjs": `import b from "./b.cjs"; console.log("c" + b.value);`,
+    },
+    "a b cb bb",
+  ],
+  [
+    "one that deletes itself and that a module it requires imports back",
+    {
+      "main.mjs": `import "./a.cjs"; import b from "./b.cjs"; console.log(b.value + b.value);`,
+      "a.cjs": says("a"),
+      "b.cjs": says("b") + `delete require.cache[__filename]; require("./c.mjs");`,
+      "c.mjs": `import b from "./b.cjs"; console.log("c" + b.value);`,
+    },
+    "a b cb bb",
+  ],
+  [
+    "one that was replaced and that throws",
+    {
+      "main.mjs": `
+        import { createRequire } from "node:module";
+        await import("./module.mjs").catch(error => console.log(error.message));
+        console.log(createRequire(import.meta.url)("./b.cjs").value);
+      `,
+      "module.mjs": `import "./a.cjs"; import "./b.cjs";`,
+      "a.cjs": says("a") + replacesB,
+      "b.cjs": `exports.value = "b"; throw new Error("b");`,
+    },
+    "a b other",
+  ],
   [
     "two files",
     { "main.mjs": `import "./a.cjs"; import "./b.cjs";`, "a.cjs": says("a") + long, "b.cjs": says("b") },
@@ -389,7 +446,7 @@ describe.concurrent.each(["--isolate", "--isolate=modules", "--parallel=1"])("%s
     const tests = { "1.test.mjs": testFile, "2.test.mjs": testFile };
     const { stdout, stderr, exitCode } = await run(["test", flag], { ...files, ...tests });
     // With --isolate=modules each test file has a module graph of its own, which doesn't keep the order. Then b.cjs can run before a.cjs.
-    const shown = flag === "--isolate=modules" ? /^bb$/ : /^(a|b|bb)$/;
+    const shown = flag === "--isolate=modules" ? /^(bb|other)$/ : /^(a|b|bb|other)$/;
     const words = (text: string) => text.split(/\s+/).filter(word => shown.test(word));
     expect({ printed: words(`${stdout}\n${stderr}`), exitCode }).toEqual({
       printed: words(`${printed} ${printed}`),

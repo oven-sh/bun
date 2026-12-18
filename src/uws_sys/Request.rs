@@ -75,6 +75,9 @@ bun_opaque::opaque_handle! {
 }
 
 impl Request {
+    pub fn get_yield(&self) -> bool {
+        c::uws_req_get_yield(self)
+    }
     pub fn set_yield(&self, yield_: bool) {
         c::uws_req_set_yield(self, yield_)
     }
@@ -115,6 +118,7 @@ mod c {
     use core::ffi::{c_ushort, c_void};
 
     unsafe extern "C" {
+        pub(super) safe fn uws_req_get_yield(res: &Request) -> bool;
         pub(super) safe fn uws_req_set_yield(res: &Request, yield_: bool);
         pub(super) safe fn uws_req_get_parsed(res: &Request) -> *const c_void;
         pub(super) safe fn uws_req_get_parameter<'a>(

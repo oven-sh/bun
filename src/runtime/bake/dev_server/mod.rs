@@ -97,7 +97,7 @@ pub(crate) use finalize::{CachedFileIndex, HotUpdateContext};
 pub(crate) use hot_reload_event::{HotReloadEvent, PendingReloadEvent};
 use http::{
     DevHandlerId, extract_pathname_from_url, host_forbidden, is_allowed_dev_origin, on_dev_route,
-    on_outdated_js_corked, origin_forbidden,
+    on_outdated_js_corked, on_request, origin_forbidden,
 };
 pub(crate) use http::{is_allowed_dev_host, is_allowed_host_header};
 pub(crate) use lifecycle::init;

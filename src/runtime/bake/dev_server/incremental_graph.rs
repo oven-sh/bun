@@ -346,8 +346,8 @@ pub(crate) struct Graphs {
     pub(crate) server: IncrementalGraph<{ Side::Server }>,
     /// State populated during bundling and hot updates. Often cleared
     pub(crate) incremental_result: IncrementalResult,
-    /// Route index by file, including layouts and unbundled routes.
-    pub(crate) route_lookup: ArrayHashMap<ServerFileIndex, RouteIndexAndRecurseFlag>,
+    /// Route indices by file, including layouts and unbundled routes. Symlinks can make one file that of several.
+    pub(crate) route_lookup: ArrayHashMap<ServerFileIndex, Vec<RouteIndexAndRecurseFlag>>,
     /// Accessible via `/_bun/asset/<key>`.
     pub(crate) assets: Assets,
     /// Kept until the file is rebuilt, in the wire format that the HMR runtime expects.
@@ -355,6 +355,17 @@ pub(crate) struct Graphs {
 }
 
 impl Graphs {
+    pub(crate) fn add_route_of_file(
+        &mut self,
+        file: ServerFileIndex,
+        route: RouteIndexAndRecurseFlag,
+    ) {
+        let gop = self.route_lookup.get_or_put(file);
+        if !gop.value_ptr.contains(&route) {
+            gop.value_ptr.push(route);
+        }
+    }
+
     pub(crate) fn abs_path(&self, file: AnyFileIndex) -> &[u8] {
         match file {
             AnyFileIndex::Client(index) => &self.client.bundled_files.keys()[index.get() as usize],
@@ -1334,22 +1345,16 @@ impl Graphs {
             (file.route, file.is_client_component_boundary)
         };
         if route == RouteKind::Route {
-            let route_index = self
-                .route_lookup
-                .get(&file_index)
-                .copied()
-                .unwrap_or_else(|| {
-                    bun_core::Output::panic(format_args!(
-                        "Route not in lookup index: {} {:?}",
-                        file_index.get(),
-                        bstr::BStr::new(
-                            &self.server.bundled_files.keys()[file_index.get() as usize]
-                        ),
-                    ))
-                });
+            let routes = self.route_lookup.get(&file_index).unwrap_or_else(|| {
+                bun_core::Output::panic(format_args!(
+                    "Route not in lookup index: {} {:?}",
+                    file_index.get(),
+                    bstr::BStr::new(&self.server.bundled_files.keys()[file_index.get() as usize]),
+                ))
+            });
             self.incremental_result
                 .framework_routes_affected
-                .push(route_index);
+                .extend_from_slice(routes);
         }
         if is_scb {
             self.incremental_result

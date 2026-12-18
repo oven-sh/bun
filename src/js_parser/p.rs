@@ -273,8 +273,9 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     // Used for forcing CommonJS
     pub(crate) has_with_scope: bool,
 
-    /// A module-scope `var` has the name of a top-level function, which module code rejects.
-    pub(crate) has_top_level_function_merged_with_var: bool,
+    /// Names that both a top-level function and a `var` declare, as in `function f() {} { var f }`.
+    /// Module code rejects that.
+    pub(crate) functions_merged_with_var: RefMap,
 
     pub(crate) is_file_considered_to_have_esm_exports: bool,
 
@@ -3146,8 +3147,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                         == js_ast::symbol::Kind::Hoisted
                                     && Symbol::is_kind_function(existing_kind)
                                 {
-                                    self.has_top_level_function_merged_with_var = true;
-                                    self.symbols[existing_idx].set_is_function_and_var(true);
+                                    self.functions_merged_with_var
+                                        .insert(member_in_scope.ref_, ());
                                 }
                                 continue 'next_member;
                             }
@@ -4545,13 +4546,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 && kind == js_ast::symbol::Kind::Hoisted))
                     {
                         // "var foo; function foo() {}" or "function foo() {} var foo;"
-                        self.has_top_level_function_merged_with_var = true;
-                        self.symbols[symbol_idx].set_is_function_and_var(true);
+                        self.functions_merged_with_var.insert(existing.ref_, ());
                     }
-                    // Each declaration gets a new symbol, and `append_part` reads the flag from the last one.
-                    // So pass it on, also to the second "var" of "function f() {} if (a) var f; if (b) var f".
-                    if self.symbols[symbol_idx].is_function_and_var() {
-                        self.symbols[ref_.inner_index() as usize].set_is_function_and_var(true);
+                    // Each declaration gets a new symbol, and `append_part` looks up the last one.
+                    // So add each of them, also the second "var" of "function f() {} if (a) var f; if (b) var f".
+                    if self.functions_merged_with_var.contains_key(&existing.ref_) {
+                        self.functions_merged_with_var.insert(ref_, ());
                     }
                 }
                 MR::BecomePrivateGetSetPair => {
@@ -4909,7 +4909,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 // and a top-level "var f" next to it is a syntax error in an ES module.
                 // "label: function f() {}" is turned into a variable itself, so it still needs the "var f".
                 if self.options.bundle
-                    && self.symbols[ref_.inner_index() as usize].is_function_and_var()
+                    && self.functions_merged_with_var.contains_key(&ref_)
                     && !(self.labeled_functions.iter())
                         .any(|&it| js_ast::symbol::follow_symbols(&self.symbols, it) == ref_)
                 {
@@ -8625,7 +8625,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             hoisted_ref_for_sloppy_mode_block_fn: Default::default(),
             has_typescript_commonjs_syntax: false,
             has_with_scope: false,
-            has_top_level_function_merged_with_var: false,
+            functions_merged_with_var: Default::default(),
             is_file_considered_to_have_esm_exports: false,
             has_called_runtime: false,
             part_uses: Vec::new(),

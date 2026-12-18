@@ -129,10 +129,6 @@ bitflags::bitflags! {
         /// An import item (`ns.name`) or a lifted export that a use calls as a method.
         const CALLED_AS_METHOD = 1 << 6;
 
-        /// Declared by both a top-level function and a `var`, as in `function f() {} { var f }`.
-        /// Shares its bit with `CALLED_AS_METHOD`, which is never set on such a symbol.
-        const IS_FUNCTION_AND_VAR = 1 << 6;
-
         /// A call of this function declaration or lifted export ignores `this`.
         const CALL_IGNORES_THIS = 1 << 7;
 
@@ -187,7 +183,6 @@ symbol_flag_accessors! {
     remove_overwritten_function_declaration, set_remove_overwritten_function_declaration => REMOVE_OVERWRITTEN_FUNCTION_DECLARATION;
     has_been_assigned_to, set_has_been_assigned_to => HAS_BEEN_ASSIGNED_TO;
     called_as_method, set_called_as_method => CALLED_AS_METHOD;
-    is_function_and_var, set_is_function_and_var => IS_FUNCTION_AND_VAR;
     call_ignores_this, set_call_ignores_this => CALL_IGNORES_THIS;
     call_can_be_unwrapped_if_unused, set_call_can_be_unwrapped_if_unused => CALL_CAN_BE_UNWRAPPED_IF_UNUSED;
     is_default_export_name, set_is_default_export_name => IS_DEFAULT_EXPORT_NAME;

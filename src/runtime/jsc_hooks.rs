@@ -4502,7 +4502,9 @@ fn name_folders_for_embedded_files() -> String {
 /// An error says where in `dest`. No other error of a spawn has that, and node:child_process knows it by this.
 pub(crate) fn write_embedded_program(path: &[u8]) -> bun_sys::Result<Option<bun_paths::Path>> {
     let graph = bun_standalone_graph::Graph::get_ref().filter(|_| bun_paths::is_absolute(path));
-    let Some(file) = graph.and_then(|graph| graph.find_library(path)) else {
+    let file = graph.and_then(|graph| graph.find_library(path));
+    // The code of the executable itself, as in `process.argv[1]`, is no program.
+    let Some(file) = file.filter(|file| !file.loader.is_javascript_like()) else {
         return Ok(None);
     };
     let extension = bun_paths::extension(path);

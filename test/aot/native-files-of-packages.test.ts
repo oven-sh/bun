@@ -226,6 +226,35 @@ console.log(Bun.spawnSync([tool, "1"]).stdout.toString().trim());
     expect(ran).toEqual({ stdout: "tool 1\n", stderr: "", exitCode: 0 });
   }, 120_000);
 
+  test.each([["ahead of time", "--aot"], ["as a bundle"]])(
+    "the code of an executable that is compiled %s is no program, and a script that it embeds is one",
+    async (_, ...flags) => {
+      using dir = tempDir("own-code-is-no-program", {
+        "main.mjs": `import { spawn } from "node:child_process";
+import script from "./script.js" with { type: "file" };
+spawn(process.argv[1]).on("error", error => {
+  console.log(error.code);
+  spawn(script).stdout.on("data", text => console.log(String(text).trim()));
+});
+`,
+        "script.js": "#!/bin/sh\necho script\n",
+      });
+      const [outfile, folder] = ["built", "tmp"].map(name => join(String(dir), name));
+      mkdirSync(folder);
+      const build = [bunExe(), "build", "--compile", ...flags, "./main.mjs", "--outfile", outfile];
+      const built = await run(String(dir), build);
+      expect({ stderr: built.exitCode ? built.stderr : "", exitCode: built.exitCode }).toEqual({
+        stderr: "",
+        exitCode: 0,
+      });
+      const ran = await run(String(dir), [outfile], { ...bunEnv, BUN_TMPDIR: folder });
+      expect(ran).toEqual({ stdout: "ENOENT\nscript\n", stderr: "", exitCode: 0 });
+      // The script alone was written.
+      expect(readdirSync(folder)).toHaveLength(1);
+    },
+    120_000,
+  );
+
   test("the error of a program that can't be written names the folder for temporary files", async () => {
     using dir = tempDir("program-without-tmp", {
       "main.ts": `import tool from "./tool.sh" with { type: "file" };

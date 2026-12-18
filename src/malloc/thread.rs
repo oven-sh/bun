@@ -5,7 +5,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize
 
 use crate::bitmap::Stash;
 use crate::cell::{Link, Plain};
-use crate::heap::{HEAPS, Heap, MAIN, RECENT};
+use crate::heap::{Heap, MAIN, RECENT};
 use crate::inbox::Inbox;
 use crate::list::List;
 use crate::lock::Lock;
@@ -14,7 +14,7 @@ use crate::options::{self, Opt};
 use crate::page::Page;
 use crate::shard::Shard;
 use crate::spares::Spares;
-use crate::{arena, map, orphans, os, sample, scavenger, slab, stats, sweep};
+use crate::{arena, heap_pool, map, orphans, os, sample, scavenger, slab, stats, sweep};
 
 #[repr(C)]
 pub(crate) struct Thread {
@@ -169,11 +169,12 @@ impl Thread {
             heap.abandon(shard, self);
         }
         if let Some(heap) = self.spare_heap.take() {
-            HEAPS.put(heap);
+            heap_pool::put(heap);
         }
         self.spares.release_all();
         self.homes.iter().for_each(arena::Home::leave);
         sweep::forget(self);
+        scavenger::did_leave_orphans();
         stats::THREADS.sub(1);
         os::tls::set(&ENDED);
         THREADS.put(self);
@@ -276,7 +277,7 @@ mod fork {
     use crate::{bitmap, heap, meta, profile};
 
     /// Once these are held, no record is added.
-    static OUTER: [&Lock; 4] = [&INIT_LOCK, &THREADS.lock, &HEAPS.lock, &SHARDS.lock];
+    static OUTER: [&Lock; 4] = [&INIT_LOCK, &THREADS.lock, &heap_pool::LOCK, &SHARDS.lock];
 
     /// In the order in which they nest.
     fn inner() -> impl Iterator<Item = &'static Lock> {

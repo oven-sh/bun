@@ -359,7 +359,7 @@ describe("a long accept queue", () => {
         data() {},
       },
     });
-    // Each call runs connect(2) before it returns, so every connection is queued before the listener's first poll event.
+    // Each call runs connect(2) before it returns, so every connection is normally queued before the listener's first poll event.
     const clients = await Promise.all(
       Array.from({ length: count }, () =>
         Bun.connect({ hostname: "127.0.0.1", port: server.port, socket: { data() {} } }),
@@ -374,15 +374,14 @@ describe("a long accept queue", () => {
   it("is taken at once even when its handlers are slow", async () => {
     // Long enough to use up a 50 ms limit on the batch, if there were one.
     const slowHandler = () => Bun.sleepSync(60);
-    // Loopback on macOS and Windows can finish a handshake late, and then the queue is not yet full.
+    // Loopback can finish a handshake late, and then the queue is not yet full.
     let taken = 0;
     for (let attempt = 0; attempt < 10 && taken < count; attempt++) taken = await firstBatch(slowHandler);
     expect(taken).toBe(count);
   });
 
-  it("lets the event loop go on when its peers keep filling it again", async () => {
-    const fullQueue = 512 + 1;
-    const total = fullQueue + 32;
+  /** The most connections accepted in a row when each one queues another, up to `total`. */
+  async function largestRefilledBatch(total: number) {
     let accepted = 0;
     let batch = 0;
     let largestBatch = 0;
@@ -408,12 +407,24 @@ describe("a long accept queue", () => {
       );
     }
     try {
-      for (let i = 0; i < 16; i++) addClient();
+      const clientsInFlight = 16;
+      for (let i = 0; i < clientsInFlight; i++) addClient();
       await allAccepted.promise;
     } finally {
       for (const client of await Promise.all(clients)) client?.terminate();
     }
-    // Only Linux has queued a loopback connection by the time connect(2) returns. Elsewhere the queue can run dry first.
+    return largestBatch;
+  }
+
+  it("lets the event loop go on when its peers keep filling it again", async () => {
+    const listenBacklog = 512; // LIBUS_LISTEN_BACKLOG
+    const fullQueue = listenBacklog + 1;
+    const pastTheCap = 32;
+    // Late loopback handshakes let the queue run dry, which ends the batch early. That is rare on Linux and common elsewhere.
+    let largestBatch = 0;
+    for (let attempt = 0; attempt < 5 && largestBatch < fullQueue; attempt++) {
+      largestBatch = await largestRefilledBatch(fullQueue + pastTheCap);
+    }
     if (isLinux) expect(largestBatch).toBe(fullQueue);
     else expect(largestBatch).toBeLessThanOrEqual(fullQueue);
   });

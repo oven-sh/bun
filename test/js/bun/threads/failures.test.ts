@@ -289,3 +289,40 @@ test.concurrent.each(["--hot", "--watch"])("under %s, timers go on after a rejec
   const { value } = await proc.stdout.getReader().read();
   expect(new TextDecoder().decode(value)).toContain("goes on");
 });
+
+test.concurrent(
+  "process.exitCode of a thread outlasts an error of Bun.serve that the main thread is printing",
+  async () => {
+    const code = /* js */ `
+    const turns = new Int32Array(new SharedArrayBuffer(8));
+    const thread = new Thread(() => {
+      while (!Atomics.load(turns, 0)) Atomics.wait(turns, 0, 0);
+      process.exitCode = 3;
+      Atomics.store(turns, 1, 1);
+      Atomics.notify(turns, 1);
+    });
+    const server = Bun.serve({
+      port: 0,
+      development: false,
+      fetch() {
+        throw Object.defineProperty(new Error(), "message", {
+          get() {
+            Atomics.store(turns, 0, 1);
+            Atomics.notify(turns, 0);
+            while (!Atomics.load(turns, 1)) Atomics.wait(turns, 1, 0);
+            return "from the handler";
+          },
+        });
+      },
+    });
+    await (await fetch(server.url)).text();
+    await thread.asyncJoin();
+    await server.stop(true);
+    process.exit();
+  `;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "--useJSThreads", "-e", code], env: bunEnv, stderr: "pipe" });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(stderr).toContain("error: from the handler");
+    expect(exitCode).toBe(3);
+  },
+);

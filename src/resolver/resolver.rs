@@ -503,12 +503,19 @@ struct FolderVersion {
 impl FolderVersion {
     /// `None` also if the folder has just changed: its next change could have the same time.
     fn read(path: &[u8]) -> Option<Self> {
-        /// More than the resolution of the times of any file system.
+        /// More than the resolution of the times that are trusted.
         const SETTLING_TIME: std::time::Duration = std::time::Duration::from_secs(3);
-        let stat = bun_sys::stat(&bun_core::ZBox::from_bytes(path)).ok()?;
+        let path = bun_core::ZBox::from_bytes(path);
+        #[cfg(windows)]
+        let stat = bun_sys::windows::stat_with_exact_times(&path)?;
+        #[cfg(not(windows))]
+        let stat = bun_sys::stat(&path).ok()?;
+        #[cfg(not(windows))]
+        if !bun_sys::has_exact_times(&path) {
+            return None;
+        }
         let stat = bun_sys::PosixStat::init(&stat);
         let changed = stat.ctime();
-        // On Windows, FAT and exFAT keep no such time. They answer the year 1601, which is negative.
         let settled_at = std::time::Duration::from_secs(u64::try_from(changed.sec).ok()?)
             .saturating_add(SETTLING_TIME);
         let now = std::time::UNIX_EPOCH.elapsed().ok()?;
@@ -2527,7 +2534,89 @@ impl<'a> Resolver<'a> {
         true
     }
 
-    /// For a package that was not found from `source_dir`: whether it was installed after the folders around it were read.
+    /// The same for the configuration files in it.
+    fn note_versions_of_folder_and_config(&mut self, path: &[u8]) -> bool {
+        let known = self.dir_cache.get(path);
+        let has =
+            |name: &[u8]| known.is_some_and(|it| it.get_entry(self.generation, name).is_some());
+        let has_package_json = has(b"package.json");
+        // A tsconfig.json can extend others.
+        let is_outdated = has(b"tsconfig.json") || has(b"jsconfig.json");
+        let package_json = bun_paths::Path::from_parts(&[path, b"package.json"]);
+        self.note_folder_version(path)
+            | (has_package_json && self.note_folder_version(&package_json))
+            | is_outdated
+    }
+
+    /// For a file that was not found at `path`: whether the folders that lead there from `source_dir` can have changed since they were
+    /// read. Then they are busted. Both paths are absolute and normalized.
+    pub fn bust_dir_cache_of_new_file(&mut self, source_dir: &[u8], path: &[u8]) -> bool {
+        // `./hello` can be `./hello/index.js`.
+        let is_folder = bun_sys::directory_exists_at(FD::cwd(), &bun_core::ZBox::from_bytes(path));
+        let mut busted = self.bust_dir_cache_of_new_main_file(path);
+        busted |= is_folder.unwrap_or(false)
+            && self.note_versions_of_folder_and_config(path)
+            && self.bust_dir_cache(path);
+        for folder in bun_paths::ancestors(path).skip(1) {
+            if !self.note_versions_of_folder_and_config(folder) || !self.bust_dir_cache(folder) {
+                break;
+            }
+            busted = true;
+            // The folder around a link knows where the link leads.
+            if bun_paths::strip_prefix(folder, source_dir).is_none_or(<[u8]>::is_empty) {
+                break;
+            }
+        }
+        busted
+    }
+
+    /// The same for a file of an installed package, whose configuration files are read only once while its folder stays the same.
+    fn bust_dir_cache_of_new_file_of_package(&mut self, package: &[u8], path: &[u8]) -> bool {
+        let is_folder = bun_sys::directory_exists_at(FD::cwd(), &bun_core::ZBox::from_bytes(path));
+        let mut busted = is_folder.unwrap_or(false) && self.bust_dir_cache_if_changed(path);
+        for folder in bun_paths::ancestors(path).skip(1) {
+            if folder.len() < package.len() || !self.bust_dir_cache_if_changed(folder) {
+                break;
+            }
+            busted = true;
+        }
+        busted
+    }
+
+    /// The same for the file that "main" in the package.json of `folder` names.
+    fn bust_dir_cache_of_new_main_file(&mut self, folder: &[u8]) -> bool {
+        let Some(main) = (self.dir_cache.get(folder))
+            .and_then(|info| info.package_json)
+            .and_then(|package_json| package_json.main_fields.get(&b"main"[..]))
+        else {
+            return false;
+        };
+        let main = bun_paths::Path::resolve(&[folder, &main[..]]);
+        self.bust_dir_cache_of_new_file_of_package(folder, &main)
+    }
+
+    /// The same for the file that "exports" or "imports" led to in the last lookup.
+    pub fn bust_dir_cache_of_new_target(&mut self) -> bool {
+        // Not taken: an executable gets the code of its error from it.
+        let Some(EsmFailure {
+            resolution,
+            lookup: Some((package_json, _)),
+        }) = &self.esm_failure
+        else {
+            return false;
+        };
+        let target = bun_paths::without_leading_sep(&resolution.path);
+        let Some(package) = bun_paths::dirname(package_json.source.path.text) else {
+            return false;
+        };
+        if target.is_empty() {
+            return false;
+        }
+        let target = bun_paths::Path::resolve(&[package, target]);
+        self.bust_dir_cache_of_new_file_of_package(package, &target)
+    }
+
+    /// For a package that was not found from `source_dir`: whether it was installed or changed after the folders around it were read.
     /// Then their listings are thrown away, and so is each `DirInfo` from `source_dir` up to the folder with the `node_modules`: each holds its parent.
     pub fn bust_dir_cache_of_new_package(
         &mut self,
@@ -2555,11 +2644,13 @@ impl<'a> Resolver<'a> {
             return false;
         };
         let package = bun_paths::Path::resolve(&[folder, b"node_modules", name]);
+        let requested = bun_paths::Path::resolve(&[folder, b"node_modules", &path]);
         if self.finds_package_folder(source_dir, folder, package.as_bytes()) {
             // It may have been read while it was being installed.
-            return self.bust_dir_cache_if_changed(package.as_bytes());
+            return self.bust_dir_cache_of_new_main_file(&requested)
+                | self.bust_dir_cache_of_new_file_of_package(&package, &requested)
+                | self.bust_dir_cache_if_changed(&package);
         }
-        let requested = bun_paths::Path::resolve(&[folder, b"node_modules", &path]);
         let modules = bun_paths::Path::resolve(&[folder, b"node_modules"]);
         let around = || {
             let sources =
@@ -2679,6 +2770,9 @@ impl<'a> Resolver<'a> {
 
     /// The first dependency of the package of `file` makes a "node_modules" that its `DirInfo` lacks.
     fn bust_dir_cache_for_new_node_modules(&mut self, file: &[u8]) -> bool {
+        // A plugin can write `/` in the path of a file.
+        #[cfg(windows)]
+        let file = &bun_paths::Path::resolve(&[file]);
         let cached = self.dir_cache.get_or_put(bun_paths::dirname_or_root(file));
         let dirs = core::iter::successors(cached.value(), |dir| dir.parent);
         let Some(package) = (dirs.clone())

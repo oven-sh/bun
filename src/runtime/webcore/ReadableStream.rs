@@ -206,9 +206,11 @@ impl ReadableStream {
                 if let Some(offset) = blobby.start_offset {
                     blob.offset.set(offset as webcore::blob::SizeType);
                 }
-                if let Some(size) = blobby.max_size {
+                // Of a whole file it is the size that somebody asked for: see `part_of_file`.
+                if let Some(size) = blobby.max_size_of_pipe {
                     blob.size.set(size as webcore::blob::SizeType);
                 }
+                blob.is_file_slice.set(blobby.is_file_slice);
                 // it should be lazy, file shouldn't have opened yet.
                 debug_assert!(blobby.flow.get() == webcore::file_reader::Flow::NotStarted);
                 webcore::blob::Any::Blob(blob)
@@ -544,18 +546,20 @@ impl ReadableStream {
                 NewSource::into_readable_stream(reader, cx)
             }
             webcore::blob::store::Data::File(_) => {
+                let (offset, size) = webcore::blob::part_of_file(blob);
+                let limit = |size: webcore::blob::SizeType| {
+                    (size != webcore::blob::MAX_SIZE).then_some(size as usize)
+                };
                 let reader = NewSource::new(
                     cx.global(),
                     FileReader {
                         event_loop: core::cell::Cell::new(jsc::EventLoopHandle::init(
                             cx.vm().event_loop_ptr(),
                         )),
-                        start_offset: Some(blob.offset.get() as usize),
-                        max_size: if blob.size.get() != webcore::blob::MAX_SIZE {
-                            Some(blob.size.get() as usize)
-                        } else {
-                            None
-                        },
+                        start_offset: Some(offset as usize),
+                        max_size: limit(size),
+                        max_size_of_pipe: limit(webcore::blob::part_of_pipe(blob)),
+                        is_file_slice: blob.is_file_slice.get(),
                         lazy: bun_jsc::JsCell::new(webcore::file_reader::Lazy::Blob(store.clone())),
                         ..Default::default()
                     },

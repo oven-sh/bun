@@ -185,6 +185,13 @@ void us_socket_discard_input(struct us_socket_t *s) {
     }
 }
 
+int us_socket_close_would_drop_output(struct us_socket_t *s) {
+    if (s->flags.is_closed || !us_socket_is_established(s)) {
+        return 0;
+    }
+    return bsd_has_undelivered_output(us_poll_fd(&s->p)) && bsd_queued_input(us_poll_fd(&s->p)) == LIBUS_QUEUED_INPUT_DATA;
+}
+
 /* Detach c from its group + drop the borrowed SSL_CTX ref, but leave c
  * allocated. After this, c->group is NULL and the embedding owner may safely
  * deinit; the only remaining link is into a loop-owned list. */

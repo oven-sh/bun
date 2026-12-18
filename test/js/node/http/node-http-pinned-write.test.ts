@@ -124,14 +124,12 @@ describe.concurrent("node:http large Buffer writes are sent zero-copy", () => {
     });
     await once(server.listen(0, "127.0.0.1"), "listening");
     const body = await (await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}`)).bytes();
-    expect([payload.length, others.length, sha1(body)]).toEqual([0, 4, expectedHash]);
+    expect([payload.length, others.length, sha1(body)]).toEqual([CHUNK_SIZE, 4, expectedHash]);
   });
 
   // A plain Buffer has no ArrayBuffer until `.buffer` is touched, and the
-  // pending write holds it without materializing one (doing so registers the
-  // bytes with the GC a second time). transfer() mid-write therefore detaches,
-  // as in Node, but it moves the storage rather than freeing it, so the bytes
-  // still to be written reach the client intact.
+  // pending write pins it without materializing one (doing so registers the
+  // bytes with the GC a second time). transfer() mid-write copies, as above.
   test.skipIf(isWindows)("a plain Buffer transferred while its write is pending still arrives intact", async () => {
     const payload = makePayload(CHUNK_SIZE);
     const expectedHash = sha1(payload);
@@ -173,7 +171,7 @@ describe.concurrent("node:http large Buffer writes are sent zero-copy", () => {
     const body = received.subarray(received.indexOf("\r\n\r\n") + 4);
     expect(body.length).toBe(CHUNK_SIZE);
     expect(sha1(body)).toBe(expectedHash);
-    expect(detachedWhilePending).toBe(true);
+    expect(detachedWhilePending).toBe(false);
     expect(moved?.byteLength).toBe(CHUNK_SIZE);
   });
 

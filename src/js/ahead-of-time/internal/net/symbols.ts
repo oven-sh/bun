@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/net/symbols.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 fd5f89c3aa6b99b5641f470773000399e735e9f444d8ae27526bcb4623d1f2ee.
+// Written against that file with the SHA-256 cfcf561bb5852a9e24625357d1207178c2f2da642b33937bdba89d601bc881a5.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 export default {
@@ -21,6 +21,8 @@ export default {
   kEnableTrace: Symbol("kEnableTrace"),
   // True on a TLSSocket whose connection node:http's responses write to as well. They would overtake a write that waits in the stream's buffer.
   kSharesWrites: Symbol("kSharesWrites"),
+  // True on a socket whose connection an http2 session writes its frames to.
+  kCarriesHttp2: Symbol("kCarriesHttp2"),
   // net.Server.prototype method. node:http calls it on its own server, whose connections uWS accepts.
   kForeignListener: Symbol("kForeignListener"),
   // A function that node:http puts on a socket it handed to 'connect' or 'upgrade'. net.Socket calls it when the connection has closed.
@@ -77,6 +79,7 @@ export default {
   readonly kBoundSocketConsume: unique symbol;
   readonly kDestroyOnRead: unique symbol;
   readonly kSharesWrites: unique symbol;
+  readonly kCarriesHttp2: unique symbol;
   readonly kForeignListener: unique symbol;
   readonly kHandleClosed: unique symbol;
   readonly kPreHandshakeWrite: unique symbol;

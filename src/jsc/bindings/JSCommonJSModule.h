@@ -112,6 +112,8 @@ public:
     bool hasBegunToRun : 1 { false };
     // The code of the file is on the stack.
     bool isRunning : 1 { false };
+    // An import has the file's source and runs this object, unless require() does so first.
+    bool isAwaitedByImport : 1 { false };
     // Of the module object of a file of an ahead-of-time executable: the number of the file in the executable. Its `exports`, `parent` and `children` are the engine's to answer.
     static constexpr uint32_t noCompiledModule = UINT32_MAX;
     uint32_t compiledModule { noCompiledModule };

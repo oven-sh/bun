@@ -1584,6 +1584,7 @@ impl VirtualMachine {
         &'a self,
         cache: &'a RuntimeTranspilerCache,
         source_mapping_url: bun_ast::Range,
+        system: ModuleSystem,
     ) -> RuntimeSourceMapHandler<'a> {
         RuntimeSourceMapHandler {
             source_mappings: &self.source_mappings,
@@ -1591,6 +1592,7 @@ impl VirtualMachine {
             cache,
             source_mapping_url,
             support: self.source_mappings.source_maps_support(),
+            system,
         }
     }
 
@@ -1713,12 +1715,7 @@ impl VirtualMachine {
 
     /// Whether it would have without `refs` of its keep-alives.
     pub fn has_work_left_besides(&self, refs: u32) -> bool {
-        // Must be read before the queues: the waiter thread posts a child's exit, then stops counting the child.
-        #[cfg(unix)]
-        if bun_spawn::process::WaiterThread::is_watching() {
-            return true;
-        }
-        if self.has_queued_work() {
+        if self.event_loop().has_awaited_exits() || self.has_queued_work() {
             return true;
         }
         let timers = (runtime_hooks().timers_left)();
@@ -3968,7 +3965,13 @@ impl VirtualMachine {
                     break;
                 };
                 if p.status() == crate::js_promise::Status::Pending {
-                    self.auto_tick();
+                    if self.hot_reload_deferred.get() && !self.reload_waits_for_entry_point() {
+                        bun_removable_features::removable_body_behind_value!(HotReload, {
+                            self.reload()
+                        });
+                        continue;
+                    }
+                    self.event_loop().auto_tick_asleep();
                 }
             }
         } else {
@@ -4072,6 +4075,7 @@ pub struct RuntimeSourceMapHandler<'a> {
     pub(crate) source_mapping_url: bun_ast::Range,
     /// The source maps switch as the JS thread had it when it asked for the module.
     pub(crate) support: SourceMapsSupport,
+    pub(crate) system: ModuleSystem,
 }
 
 impl bun_js_printer::OnSourceMapChunk for RuntimeSourceMapHandler<'_> {
@@ -4103,6 +4107,7 @@ impl bun_js_printer::OnSourceMapChunk for RuntimeSourceMapHandler<'_> {
                 chunk.buffer,
                 self.source_mapping_url,
                 self.support,
+                self.system,
             );
             return Ok(());
         }
@@ -4138,6 +4143,7 @@ impl RuntimeSourceMapHandler<'_> {
             chunk.buffer,
             self.source_mapping_url,
             self.support,
+            self.system,
         );
 
         let encode_len = bun_base64::encode_len(temp_json_buffer.list.as_slice());
@@ -4936,7 +4942,11 @@ impl VirtualMachine {
     pub fn report_exception_in_hot_reloaded_module_if_needed(&self) {
         while let Some(promise) = self.pending_internal_promise() {
             match promise.status() {
-                crate::js_promise::Status::Pending => break,
+                crate::js_promise::Status::Pending => {
+                    if !self.hot_reload_deferred.get() || self.reload_waits_for_entry_point() {
+                        break;
+                    }
+                }
                 crate::js_promise::Status::Rejected => {
                     if self.pending_internal_promise_reported_at.get()
                         != self.hot_reload_counter.get()
@@ -5009,7 +5019,18 @@ impl VirtualMachine {
         crate::posix_signal_handle::did_not_restart();
     }
 
-    /// Performs a hot reload: re-evaluates the entry point once any pending entry-point load settles.
+    /// Whether a hot reload waits until the entry point has settled. It does as long as something is left that could settle it:
+    /// of two loads that run at once, the second takes over the servers of the first while that still uses them.
+    fn reload_waits_for_entry_point(&self) -> bool {
+        // The entry point can have thrown just now, and its error is still to be reported.
+        if crate::cpp::Bun__hasJobsForCheckpoint(self.global()) {
+            return true;
+        }
+        let held = u32::from(self.event_loop().holds_forever_poll.get());
+        self.has_work_left_besides(held) || crate::cpp::Bun__FFI__hasThreadsafeCallbacks()
+    }
+
+    /// Performs a hot reload: evaluates the entry point again, once the load before it has settled or can't settle anymore.
     pub(crate) fn reload(&self) {
         if self.hot_reload.get() == HotReload::Watch {
             // Watch reload replaces the process: never defer on a pending
@@ -5021,8 +5042,10 @@ impl VirtualMachine {
         if let Some(p) = self.pending_internal_promise() {
             match p.status() {
                 crate::js_promise::Status::Pending => {
-                    self.hot_reload_deferred.set(true);
-                    return;
+                    if self.reload_waits_for_entry_point() {
+                        self.hot_reload_deferred.set(true);
+                        return;
+                    }
                 }
                 crate::js_promise::Status::Rejected => {
                     if self.pending_internal_promise_reported_at.get()
@@ -5427,6 +5450,7 @@ impl VirtualMachine {
                 ModuleSystem::CommonJs => bun_ast::ImportKind::Require,
             };
             match self.transpiler.with_mut(|t| {
+                t.resolver.esm_failure = None;
                 let preserve_symlinks = t.resolver.opts.preserve_symlinks;
                 t.resolver.opts.preserve_symlinks =
                     preserves_main_symlinks.unwrap_or(preserve_symlinks);
@@ -5462,13 +5486,22 @@ impl VirtualMachine {
 
                     let path = bun_resolver::path_of_specifier(normalized_specifier, import_kind);
                     let bust_parent_from = |base: &[u8]| {
-                        let parts = [top_level_dir, base, &path, b".."];
-                        bust_dir_cache(&bun_paths::Path::resolve(&parts))
+                        if bun_resolver::is_package_path(&path) {
+                            let parts = [top_level_dir, base, &path, b".."];
+                            return bust_dir_cache(&bun_paths::Path::resolve(&parts));
+                        }
+                        let base = bun_paths::Path::resolve(&[top_level_dir, base]);
+                        let requested = bun_paths::Path::resolve(&[top_level_dir, &base, &path]);
+                        (self.transpiler)
+                            .with_mut(|t| t.resolver.bust_dir_cache_of_new_file(&base, &requested))
                     };
                     let busted = if bun_paths::is_absolute(normalized_specifier) {
                         // `load_as_file` caches the listing under the specifier's own slashes, so bust that key too.
                         let as_spelled = bun_paths::dirname_or_root(normalized_specifier);
-                        bust_dir_cache(as_spelled) | bust_parent_from(source_to_use)
+                        let busted = bust_parent_from(source_to_use);
+                        (self.transpiler)
+                            .with_mut(|t| t.resolver.bust_dir_cache_if_changed(as_spelled))
+                            || busted
                     } else {
                         let mut busted_working_directory = false;
                         // The folder of a module of an executable stands for a folder on disk, and that is where the resolver has looked.
@@ -5517,8 +5550,11 @@ impl VirtualMachine {
                         bust_parent_from(folder) || busted_working_directory || has_new_package
                     };
 
+                    let busted_target =
+                        (self.transpiler).with_mut(|t| t.resolver.bust_dir_cache_of_new_target());
+
                     // Only re-query if we previously had something cached.
-                    if busted {
+                    if busted || busted_target {
                         continue;
                     }
                     return Err(crate::CrateError::ModuleNotFound);

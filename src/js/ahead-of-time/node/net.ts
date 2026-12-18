@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 d1ae9322b914be93a29ddcd4f3da3c97f11ab7538d398c2a2473e86a2563f3a3.
+// Written against that file with the SHA-256 52ddc1a5db1e3a0007beec126e01954e830d51be4188d9d5ee17b293aeecb7a5.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -65,6 +65,7 @@ const kBoundSocketConsume: typeof netSymbols.kBoundSocketConsume = netSymbols.kB
 const kForeignListener: typeof netSymbols.kForeignListener = netSymbols.kForeignListener;
 const kHandleClosed: typeof netSymbols.kHandleClosed = netSymbols.kHandleClosed;
 const kSharesWrites: typeof netSymbols.kSharesWrites = netSymbols.kSharesWrites;
+const kCarriesHttp2: typeof netSymbols.kCarriesHttp2 = netSymbols.kCarriesHttp2;
 const kPreHandshakeWrite: typeof netSymbols.kPreHandshakeWrite = netSymbols.kPreHandshakeWrite;
 const kEnableTrace: typeof netSymbols.kEnableTrace = netSymbols.kEnableTrace;
 const kPsk: typeof netSymbols.kPsk = netSymbols.kPsk;
@@ -322,6 +323,7 @@ declare global {
       [kDestroyOnRead]: boolean;
       [kTLSEngineInput]?: (chunk: Uint8Array) => void;
       [kSharesWrites]?: boolean;
+      [kCarriesHttp2]?: boolean;
       [kupgraded]: Socket | null;
       [kOnUpgradedClose]: (() => void) | undefined;
       [kOwesRawClose]: boolean;
@@ -551,6 +553,7 @@ const ArrayPrototypeJoin = Array.prototype.join;
 const ArrayPrototypePush = Array.prototype.push;
 const MathMax = Math.max;
 const MathMin = Math.min;
+const ObjectHasOwn = Object.hasOwn;
 
 interface UVErrnos {
   UV_EBADF: number;
@@ -1387,6 +1390,22 @@ function onReadEnd(self: $Node.Socket, err?: NativeSocketError) {
   }
 }
 
+// Node stops reading at the peer's end, so it hears of a reset behind that only from a write: the one in flight, or the next.
+// Without a listener that error would be an uncaught exception, so the socket closes quietly. No write of the stream's would tell a
+// socket whose handle node:http2 writes to, or node:http, which puts a _final of its own on the socket for as long.
+function isResetBehindEnd(self) {
+  return (
+    self[kended] &&
+    !self.destroyed &&
+    !self.writableFinished &&
+    self[kHandleClosed] === undefined &&
+    !self[kCarriesHttp2] &&
+    !ObjectHasOwn(self, "_final") &&
+    self.listenerCount("error") > 0 &&
+    self.listenerCount(kReadError) === 0
+  );
+}
+
 function onHandleClose(self, handle, err) {
   if (self[kclosed] || isOfEarlierConnection(self, handle)) return;
   self[kclosed] = true;
@@ -1394,6 +1413,7 @@ function onHandleClose(self, handle, err) {
   if (closeWithTLSSocket(self, handle)) return;
   // A connection attempt that lost the race and a handle that a TLS upgrade replaced end quietly.
   if (handle !== self._handle) err = undefined;
+  if (err && isResetBehindEnd(self)) return void onWriteComplete(self, handle, err.errno);
   onReadEnd(self, err);
   self[kHandleClosed]?.();
   // Node destroys the socket with this error. Where it isn't reported, a half-open socket ends its writable side at 'end' like any other.

@@ -2592,6 +2592,11 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 // RuntimeTranspilerCache hit: skip print.
                 if let Some(mut entry) = cache.entry.take() {
                     use bun_jsc::runtime_transpiler_cache::ModuleType as CacheModuleType;
+                    let system = if entry.metadata.module_type == CacheModuleType::Cjs {
+                        ModuleSystem::CommonJs
+                    } else {
+                        ModuleSystem::Esm
+                    };
                     // Register the cached sourcemap so error
                     // stacks remap to original positions even on a cache hit.
                     let own_source_map =
@@ -2603,6 +2608,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         },
                         entry.metadata.source_mapping_url,
                         jsc_vm.source_mappings.source_maps_support(),
+                        system,
                     );
                     // Rebuild the cached ESM record for the
                     // isolation source-provider cache (same shape as
@@ -2616,11 +2622,6 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         )
                     } else {
                         None
-                    };
-                    let system = if entry.metadata.module_type == CacheModuleType::Cjs {
-                        ModuleSystem::CommonJs
-                    } else {
-                        ModuleSystem::Esm
                     };
                     // Node compile cache hook (transpiler-cache-hit path); must
                     // read `output_code` before it is consumed below. UTF-16
@@ -2726,7 +2727,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     });
                 printer.ctx.reset();
                 {
-                    let mapper = jsc_vm.source_map_handler(&cache, source_mapping_url);
+                    let mapper = jsc_vm.source_map_handler(&cache, source_mapping_url, system);
                     let print_result = jsc_vm.transpiler.get().print_with_source_map(
                         // The arena of the AST, not that of the VM's transpiler.
                         &arena_guard.1,
@@ -4295,6 +4296,15 @@ fn transpile_file<const DATA_ONLY: bool>(
         return ptr::null_mut();
     }
 
+    if !DATA_ONLY
+        && jsc_vm.use_isolation_source_provider_cache()
+        && lr.virtual_source.is_none()
+        && lr.loader.is_none_or(|it| it.is_java_script_like())
+    {
+        let files = &jsc_vm.module_loader.source_files;
+        files.note_load(_specifier.slice(), lr.path.text);
+    }
+
     let module_type = match INPUT_TYPE.get() {
         Some(input_type) if lr.is_main && lr.virtual_source.is_some() => match input_type.system {
             InputSystem::Esm => ModuleType::Esm,
@@ -4585,7 +4595,12 @@ pub(crate) fn transpile_as_loaded(
         flags: FetchFlags::Transpile,
         extra: &extra,
     };
-    transpile_source_code::<false>(jsc_vm, &args).ok()
+    let transpiled = transpile_source_code::<false>(jsc_vm, &args).ok()?;
+    if !transpiled.is_commonjs_module {
+        // The file has run, as compiled code.
+        jsc_vm.source_mappings.store_waiting(path);
+    }
+    Some(transpiled)
 }
 
 /// BunCompiledModules.cpp. An error of the class that `bun run` throws at the import of a file of data that its parser refuses, with the place that the parser named at the build. Empty where the build kept nothing under the path.
@@ -4914,7 +4929,9 @@ pub(crate) fn describe_unwritten_library(err: &bun_sys::Error) -> String {
 /// An error says where in `dest`. No other error of a spawn has that, and node:child_process knows it by this.
 pub(crate) fn write_embedded_program(path: &[u8]) -> bun_sys::Result<Option<bun_paths::Path>> {
     let graph = bun_standalone_graph::Graph::get_ref().filter(|_| bun_paths::is_absolute(path));
-    let Some(file) = graph.and_then(|graph| graph.find_library(path)) else {
+    let file = graph.and_then(|graph| graph.find_library(path));
+    // The code of the executable itself, as in `process.argv[1]`, is no program.
+    let Some(file) = file.filter(|file| !file.loader.is_javascript_like()) else {
         return Ok(None);
     };
     if !bun_core::env_var::can_store_code_on_disk() {
@@ -5331,7 +5348,12 @@ pub(crate) extern "C" fn Bun__resolveEmbeddedNodeFile(path: &bun_core::String) -
         return bun_core::String::DEAD;
     }
     let input_path = path.to_utf8();
-    if let Some(path) = write_next_to_libraries(input_path.slice()) {
+    let graph = bun_standalone_graph::Graph::get_ref();
+    // It can lie below the working directory.
+    let installed = graph
+        .filter(|_| bun_core::env_var::is_trusted())
+        .and_then(|graph| graph.find_installed_addon(input_path.slice()));
+    if let Some(path) = installed.or_else(|| write_next_to_libraries(input_path.slice())) {
         return bun_core::String::clone_utf8(&path);
     }
     match resolve_embedded_file(input_path.slice(), b"node") {

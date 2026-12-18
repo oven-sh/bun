@@ -16,6 +16,26 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/an-import-call-below-a-refused-require-settles.test.ts": {
+    "default": 3800,
+    "asan": 49400
+  },
+  "aot/a-mock-reaches-commonjs-files-that-required-a-file-from-disk.test.ts": {
+    "default": 4100,
+    "asan": 16400
+  },
+  "aot/a-require-of-a-module-that-is-being-loaded-is-refused.test.ts": {
+    "default": 3000,
+    "asan": 12000
+  },
+  "aot/a-mock-factory-that-is-called-while-a-built-in-module-starts.test.ts": {
+    "default": 4500,
+    "asan": 18000
+  },
+  "aot/a-link-with-code-on-disk-lists-each-importer-once.test.ts": {
+    "default": 14000,
+    "asan": 56000
+  },
   "aot/an-import-call-after-a-load-that-failed-on-a-circle.test.ts": {
     "default": 3000,
     "asan": 12000
@@ -618,6 +638,10 @@
   "aot/one-file-under-several-types-and-queries.test.ts": {
     "default": 4000,
     "asan": 5600
+  },
+  "aot/imports-by-file-url.test.ts": {
+    "default": 520,
+    "asan": 1000
   },
   "aot/resolved-urls-keep-their-queries.test.ts": {
     "default": 520,
@@ -11966,11 +11990,11 @@
     "windows-aarch64": 100
   },
   "js/bun/resolve/resolve-error.test.ts": {
-    "default": 200,
-    "asan": 1300,
-    "musl": 300,
-    "windows": 400,
-    "windows-aarch64": 600
+    "default": 4500,
+    "asan": 6000,
+    "musl": 4600,
+    "windows": 6100,
+    "windows-aarch64": 7800
   },
   "js/bun/resolve/resolve-ts.test.ts": {
     "default": 200,
@@ -54868,6 +54892,10 @@
   "aot/parallel/two-places-of-one-unit-each/patterns-made-by-the-generator-from-seed-12.cjs": {
     "default": 12000,
     "asan": 119000
+  },
+  "js/node/net/node-net-reset-behind-end.test.ts": {
+    "default": 1000,
+    "asan": 6000
   },
   "aot/the-heap-limit-does-not-count-long-strings-from-buffers.test.ts": {
     "default": 3000,

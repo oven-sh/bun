@@ -319,6 +319,7 @@ pub(crate) fn load(
         MutableString { list },
         bun_ast::Range::NONE,
         vm.source_mappings.source_maps_support(),
+        module.printed.system,
     );
     Some(ResolvedSource {
         source_url: specifier.create_if_different(path.text),

@@ -1157,7 +1157,7 @@ impl Tag {
     pub const read: Tag = Tag(38);
     pub const readlink: Tag = Tag(39);
     pub const rename: Tag = Tag(40);
-    pub(crate) const stat: Tag = Tag(41);
+    pub const stat: Tag = Tag(41);
     pub const statfs: Tag = Tag(42);
     pub const symlink: Tag = Tag(43);
     #[cfg(not(windows))]
@@ -4064,6 +4064,39 @@ pub fn statfs(path: &ZStr) -> Maybe<StatFS> {
             return Err(Error::from_code_int(e, Tag::statfs).with_path(path.as_bytes()));
         }
         return Ok(st);
+    }
+}
+
+/// Whether the file system at `path` takes its times from the clock of this machine and tells each second apart.
+/// FAT and network drives don't. Nothing is assumed of others, such as FUSE.
+#[cfg(unix)]
+pub fn has_exact_times(path: &ZStr) -> bool {
+    let Ok(stat) = statfs(path) else {
+        return false;
+    };
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        const EXT: u32 = 0xEF53;
+        const XFS: u32 = 0x5846_5342;
+        const BTRFS: u32 = 0x9123_683E;
+        const ZFS: u32 = 0x2FC1_2FC1;
+        const F2FS: u32 = 0xF2F5_2010;
+        const BCACHEFS: u32 = 0xCA45_1A4E;
+        const TMPFS: u32 = 0x0102_1994;
+        const OVERLAYFS: u32 = 0x794C_7630;
+        matches!(
+            stat.f_type as u32,
+            EXT | XFS | BTRFS | ZFS | F2FS | BCACHEFS | TMPFS | OVERLAYFS
+        )
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        // SAFETY: the kernel ends the name with a NUL.
+        let name = unsafe { core::ffi::CStr::from_ptr(stat.f_fstypename.as_ptr()) };
+        matches!(
+            name.to_bytes(),
+            b"apfs" | b"hfs" | b"ufs" | b"zfs" | b"tmpfs"
+        )
     }
 }
 

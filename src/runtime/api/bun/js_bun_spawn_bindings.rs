@@ -1205,6 +1205,7 @@ fn spawn_maybe_sync(
     let [stdin, stdout, stderr] = stdio;
     let stdin_stream = match &stdin {
         Stdio::ReadableStream(stream) => Some(stream.value()),
+        Stdio::FileSlice(_) => Some(JSValue::UNDEFINED),
         _ => None,
     };
 

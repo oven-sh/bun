@@ -1386,6 +1386,12 @@ pub mod fs {
             TemporaryFolder::of(Self::platform_temp_dir_compute()).path()
         }
 
+        /// `platform_temp_dir`, if no other user can put anything in it and later processes of this user find it again.
+        #[cfg(windows)]
+        pub fn lasting_platform_temp_dir() -> Option<&'static [u8]> {
+            TemporaryFolder::of(Self::platform_temp_dir_compute()).lasting_path()
+        }
+
         /// That of a non-empty `BUN_TMPDIR`, or else the one behind `platform_temp_dir`.
         #[cfg(windows)]
         fn temporary_folder() -> &'static TemporaryFolder {

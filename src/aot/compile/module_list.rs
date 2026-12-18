@@ -3,7 +3,7 @@ use crate::engine::EngineResult;
 use crate::ir::generated::ModuleRequestKind;
 use crate::ir::{Id, LayoutId, Program};
 use crate::link::ProgramModule;
-use crate::load::host::{FilesReadByModules, UnreachedFile};
+use crate::load::host::{FilesReadByModules, UnreachedFile, ValueSources};
 use crate::load::module_paths::compute_display_path;
 use crate::load::sources::parsed_source;
 use crate::load::{EntryPointKind, ProgramFile, ProjectId, SourceKind, Sources, is_host_path};
@@ -79,7 +79,7 @@ pub(super) fn collect_module_list(
     let compiled: FxHashSet<&[u8]> = compiled.map(name_of).collect();
     let mut unreached = (loaded.unreached_files)();
     unreached.retain(|file| !compiled.contains(&file.path[..]));
-    let found = find_modules_that_chose_others(
+    let mut found = find_modules_that_chose_others(
         files,
         sources,
         &files_read,
@@ -87,6 +87,14 @@ pub(super) fn collect_module_list(
         &pages,
         &unreached,
     );
+    let value_sources = (loaded.value_sources)();
+    let mut listed: FxHashSet<&[u8]> = files_of_program.iter().map(|&it| name_of(it)).collect();
+    listed.extend(found.iter().map(|it| it.path(files)));
+    let mut added = add_value_sources(&value_sources, &mut listed);
+    let left_out = files.compiled_files().iter().copied();
+    let left_out = left_out.map(ModuleNotInProgram::LeftOut);
+    let not_in_program = left_out.chain(unreached.iter().map(ModuleNotInProgram::Unreached));
+    found.extend(not_in_program.filter(|it| added.remove(it.path(files))));
     let mut unreached: Vec<&UnreachedFile> = Vec::new();
     for module in found {
         match module {
@@ -134,7 +142,10 @@ pub(super) fn collect_module_list(
         exports: main.map_or_else(Vec::new, |file| collector.export_names(file)),
         inlined_strings: Vec::new(),
     };
-    let files_read = files_read.into_values().flatten();
+    // A CSS module can be read for a module that isn't listed.
+    let files_read = files_read.into_iter();
+    let files_read = files_read.filter(|(module, _)| listed.contains(&module[..]));
+    let files_read = files_read.flat_map(|(_, files)| files);
     let files_read =
         files_read.map(|(path, size)| (compute_display_path(project_root, &path).into_vec(), size));
     list.add_files(unreached);
@@ -149,6 +160,33 @@ pub(super) fn collect_module_list(
 enum ModuleNotInProgram<'f> {
     LeftOut(FileId),
     Unreached(&'f UnreachedFile),
+}
+
+impl<'f> ModuleNotInProgram<'f> {
+    fn path(self, files: &'f Files<'_>) -> &'f [u8] {
+        match self {
+            ModuleNotInProgram::LeftOut(file) => files.module(file).file_name(),
+            ModuleNotInProgram::Unreached(file) => &file.path,
+        }
+    }
+}
+
+/// Adds the files that the listed ones have values from, such as a constant or the text of a file, and returns those that it added.
+fn add_value_sources<'f>(
+    value_sources: &'f ValueSources,
+    listed: &mut FxHashSet<&'f [u8]>,
+) -> FxHashSet<&'f [u8]> {
+    let mut users: Vec<&[u8]> = listed.iter().copied().collect();
+    let mut added = FxHashSet::default();
+    while let Some(user) = users.pop() {
+        for source in value_sources.get(user).into_iter().flatten() {
+            if listed.insert(source) {
+                added.insert(&source[..]);
+                users.push(source);
+            }
+        }
+    }
+    added
 }
 
 /// The modules that aren't in the program, but had a say in what the executable holds: the build has read a file to evaluate their code, or

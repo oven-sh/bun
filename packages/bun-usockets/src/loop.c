@@ -116,9 +116,10 @@ static void us_internal_trim_scratch(struct us_loop_t *loop) {
 }
 
 #ifndef _WIN32
-/* More than a stray CRLF or HTTP/2 frame is an upload, which is what lingering is for. */
-static int us_internal_lingers_idly(struct us_socket_t *s) {
-    return s->lingering && s->lingered_bytes <= 1024 && !s->ssl_spilled;
+/* Whether only the peer still has something to do here. More than a stray CRLF or HTTP/2 frame is an upload, which is what lingering is for. */
+static int us_internal_waits_for_peer(struct us_socket_t *s, int is_uploading) {
+    return s->lingering && !s->ssl_spilled && (s->lingered_bytes > 1024) == is_uploading &&
+           (is_uploading || us_socket_queued_input(s) != LIBUS_QUEUED_INPUT_DATA);
 }
 
 /* Whether a reset would cut off what the kernel has yet to send. Elsewhere that can't be told from what a vanished peer never acknowledges. */
@@ -132,8 +133,8 @@ int us_internal_has_unsent_bytes(struct us_socket_t *s) {
     return unsent > 0;
 }
 
-/* For a listener that has no descriptor to accept with. Runs close handlers. */
-static void us_internal_close_oldest_lingering_sockets(struct us_loop_t *loop) {
+/* Returns how many it closed. Runs close handlers. */
+static int us_internal_close_oldest_lingering_sockets_of_kind(struct us_loop_t *loop, int is_uploading) {
     enum { MAX_CLOSED = 32 };
     struct us_socket_t *oldest[MAX_CLOSED];
     size_t left = loop->data.num_lingering, found = 0;
@@ -142,7 +143,7 @@ static void us_internal_close_oldest_lingering_sockets(struct us_loop_t *loop) {
         /* Newest first. */
         for (struct us_socket_t *s = group->head_sockets; s && left; s = s->next) {
             left -= s->lingering;
-            if (!us_internal_lingers_idly(s) || s->timeout > deadline || us_internal_has_unsent_bytes(s)) continue;
+            if (!s->lingering || s->timeout > deadline || !us_internal_waits_for_peer(s, is_uploading) || us_internal_has_unsent_bytes(s)) continue;
             if (s->timeout < deadline) {
                 deadline = s->timeout;
                 found = 0;
@@ -150,11 +151,21 @@ static void us_internal_close_oldest_lingering_sockets(struct us_loop_t *loop) {
             oldest[found++ % MAX_CLOSED] = s;
         }
     }
+    int closed = 0;
     for (size_t i = 0; i < found && i < MAX_CLOSED; i++) {
         struct us_socket_t *s = oldest[i];
-        if (!us_socket_is_closed(s) && us_internal_lingers_idly(s) && us_socket_queued_input(s) != LIBUS_QUEUED_INPUT_DATA) {
+        if (!us_socket_is_closed(s) && us_internal_waits_for_peer(s, is_uploading)) {
             us_internal_socket_close_raw(s, LIBUS_SOCKET_CLOSE_CODE_CLEAN_SHUTDOWN, NULL);
+            closed++;
         }
+    }
+    return closed;
+}
+
+/* For a listener that has no descriptor to accept with. An upload is cut off only once no idle socket is left. */
+static void us_internal_close_oldest_lingering_sockets(struct us_loop_t *loop) {
+    if (!us_internal_close_oldest_lingering_sockets_of_kind(loop, 0)) {
+        us_internal_close_oldest_lingering_sockets_of_kind(loop, 1);
     }
 }
 #endif
@@ -231,16 +242,16 @@ static uint32_t us_internal_idle_sweeps(struct us_loop_t *loop) {
 static void us_internal_skip_idle_sweeps(struct us_loop_t *loop, uint32_t idle_sweeps, long long wait_end_ns) {
     struct us_internal_loop_data_t *data = &loop->data;
     const long long now = (long long) us_internal_monotonic_ns();
-    /* A second late: the process was stopped in the poll. Holding a sweep back gives it a period to catch up before a timeout fires.
-     * A stop that ends sooner can't be told from sleep. */
-    if (now - wait_end_ns > 1000000000LL) idle_sweeps--;
     const long long since_first = us_internal_sooner(now, wait_end_ns) - data->sweep_next_tick_ns;
-    if (since_first < 0 || !idle_sweeps) {
+    if (since_first < 0) {
         return;
     }
     long long skipped = since_first / LIBUS_TIMEOUT_GRANULARITY_NS + 1;
     if (skipped > idle_sweeps) skipped = idle_sweeps;
-    const long long last_ns = data->sweep_next_tick_ns + (skipped - 1) * LIBUS_TIMEOUT_GRANULARITY_NS;
+    long long last_ns = data->sweep_next_tick_ns + (skipped - 1) * LIBUS_TIMEOUT_GRANULARITY_NS;
+    /* A second late: the process was stopped in the poll, and gets a period to catch up before a timeout fires.
+     * A stop that ends sooner can't be told from sleep. */
+    if (skipped == idle_sweeps && now - wait_end_ns > 1000000000LL) last_ns = now;
     data->sweep_tick += (uint32_t) skipped;
     data->sweep_next_tick_ns = last_ns + LIBUS_TIMEOUT_GRANULARITY_NS;
     /* The coarse reading comes first, as in us_internal_restart_sweep_timer. */

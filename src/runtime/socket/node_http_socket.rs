@@ -40,7 +40,11 @@ impl<const SSL: bool> NewSocket<SSL> {
         this.protos.set(config.protos.clone());
         this.update_flags(|f| {
             f.set(SocketFlags::REJECT_UNAUTHORIZED, reject_unauthorized);
-            f.insert(SocketFlags::NO_DELAY | SocketFlags::HELD_BY_SERVER);
+            f.insert(
+                SocketFlags::NO_DELAY
+                    | SocketFlags::HELD_BY_SERVER
+                    | SocketFlags::BELONGS_TO_NODE_NET,
+            );
         });
         let global = config.handlers.global_object;
         Self::data_set_cached(this.get_this_value(&global), &global, config.data);

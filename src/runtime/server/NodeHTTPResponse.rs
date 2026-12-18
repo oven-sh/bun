@@ -107,8 +107,6 @@ pub(crate) struct NodeHTTPResponse {
     /// view. The cached `pendingWriteBuffer` slot GC-roots the JS cell; for
     /// buffers the underlying ArrayBuffer is additionally `pin()`ed.
     pending_pinned_write_owner: Cell<crate::node::StringOrBuffer<'static>>,
-    /// In the place of a pin, for a view without an ArrayBuffer.
-    pending_pinned_write_hold: Cell<Option<bun_jsc::HeldVector>>,
 
     /// Held while the deferred flush is registered.
     auto_flush_ref: Cell<Option<RefPtr<Self>>>,
@@ -2033,7 +2031,6 @@ impl NodeHTTPResponse {
             if let StringOrBuffer::Buffer(bytes) = &owner {
                 bytes.unpin();
             }
-            self.pending_pinned_write_hold.set(None);
             drop(owner);
             let this_value = if js_this.is_empty() {
                 self.get_this_value()
@@ -2315,10 +2312,6 @@ impl NodeHTTPResponse {
     ) -> JsResult<JSValue> {
         let len = chunk.len();
         let bytes = match chunk.buffer_value {
-            // A view without an ArrayBuffer has nothing to pin, so `transfer()` would take the bytes.
-            Some(buffer) if !buffer.materialize_array_buffer_view_buffer() => {
-                return Err(global_object.throw_out_of_memory());
-            }
             Some(buffer) => StringOrBuffer::buffer_from_js(global_object, buffer, Flavor::Async)?,
             None => chunk.bytes,
         };
@@ -2421,11 +2414,7 @@ impl NodeHTTPResponse {
                         ab.unpin();
                         None
                     }
-                    Some(ab) => {
-                        let hold = bun_jsc::HeldVector::new_if_unpinned(&ab);
-                        self.pending_pinned_write_hold.set(hold);
-                        Some(ab.pinned)
-                    }
+                    Some(ab) => Some(ab.pinned),
                     None => Some(false),
                 },
                 None => Some(false),
@@ -2953,7 +2942,6 @@ pub(crate) unsafe extern "C" fn NodeHTTPResponse__createForJS(
         bytes_written: Cell::new(0),
         pending_pinned_write_len: Cell::new(0),
         pending_pinned_write_owner: Cell::new(crate::node::StringOrBuffer::EMPTY),
-        pending_pinned_write_hold: Cell::new(None),
         auto_flush_ref: Cell::new(None),
         held: JsCell::new(None),
     });

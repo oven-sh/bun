@@ -1,5 +1,5 @@
 import { beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, tls } from "harness";
 // Namespace import so a missing binding fails only the kernel tests below
 // (accessing an absent export is `undefined`), not the whole file.
 import * as internalForTesting from "bun:internal-for-testing";
@@ -1647,4 +1647,296 @@ test("fields of a message are joined whatever the limit of the tests is", async 
   const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
   expect(stdout).toBe("1200002\n10,1200000\n");
   expect(exitCode).toBe(0);
+});
+
+describe("the memory of a header list", () => {
+  // Each script runs in a process of its own, so that it measures no more than what it makes.
+  async function run(script: string, env: Record<string, string> = {}) {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", script],
+      env: { ...bunEnv, ...env },
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    return { stdout, exitCode };
+  }
+  const collect = /* js */ `
+    const { heapStats } = require("bun:jsc");
+    const collect = () => (Bun.gc(true), heapStats().extraMemorySize);
+  `;
+
+  // A header list removes the space at the end of a value, so each list has a copy of its own. Nothing in a script
+  // dies before its last measurement. So the GC counts these bytes and this string the same each time.
+  const values = /* js */ `
+    const { estimateShallowMemoryUsageOf: shallow, heapStats } = require("bun:jsc");
+      const size = 256 * 1024;
+      const bytes = Buffer.alloc(size, "a");
+      bytes[size - 1] = 0x20;
+      const value = bytes.toString("latin1");
+      const headers = () => ({ "x-big": value });
+      const url = "https://example.com/";
+      const keep = [bytes];
+
+      const units = bytes => Math.round((bytes / size) * 4) / 4;
+      const extra = () => heapStats().extraMemorySize;
+      const collect = () => (Bun.gc(true), extra());
+      const results = {};
+      const request = () => new Request(url, { headers: headers() });
+      const response = () => new Response(null, { headers: headers() });
+  `;
+
+  test.concurrent("one object at a time reports it to the GC", async () => {
+    const { stdout, exitCode } = await run(/* js */ `
+      ${values}
+      // \`create\` returns the Request or Response, and then what it made it from.
+      function measure(name, create, inspects = false) {
+        const before = collect();
+        const [owner] = (keep[keep.length] = [create()].flat());
+        const row = (results[name] = { created: { gc: units(collect() - before), owner: units(shallow(owner)) } });
+        if (inspects) {
+          // Another object for the same list, which does not take its place.
+          Bun.inspect(owner);
+          row.inspected = units(collect() - before);
+        }
+        const list = (keep[keep.length] = owner.headers);
+        row.read = { gc: units(collect() - before), owner: units(shallow(owner)), headers: units(shallow(list)) };
+      }
+      const copied = (create, copy) => () => {
+        const from = create();
+        return [copy(from), from];
+      };
+
+      measure("new Request(url, { headers })", request);
+      measure("new Request(url, { headers }), inspected", request, true);
+      measure("new Request(url, { headers: [pair] })", () => new Request(url, { headers: [["x-big", value]] }));
+      measure("new Response(body, { headers })", response);
+      measure("new Response(body, { headers }), inspected", response, true);
+      measure("Response.json(value, { headers })", () => Response.json({}, { headers: headers() }));
+      measure(
+        "new Request(url, { headers: new Headers() })",
+        copied(() => new Headers(headers()), init => new Request(url, { headers: init })),
+      );
+      measure("new Request(request)", copied(request, from => new Request(from)));
+      measure("request.clone()", copied(request, from => from.clone()));
+      measure("new Response(body, response)", copied(response, from => new Response("body", from)));
+      measure("response.clone()", copied(response, from => from.clone()));
+      // The list is made from the type of the Blob when something asks for it.
+      const blob = new Blob(["body"], { type: "text/" + Buffer.alloc(size - 1, "a").toString().trimEnd() });
+      measure("new Response(blob)", () => new Response(blob));
+      {
+        const owner = (keep[keep.length] = new Response(blob));
+        const before = collect();
+        owner.text();
+        results["response.text()"] = { gc: units(collect() - before), owner: units(shallow(owner)) };
+      }
+      console.log(JSON.stringify(results));
+    `);
+
+    // In units of the size of the one header value. `gc` is how much `heapStats().extraMemorySize` has grown.
+    const alone = { created: { gc: 1, owner: 1 }, read: { gc: 1, owner: 0, headers: 1 } };
+    // What it is made from has a list too.
+    const copied = { created: { gc: 2, owner: 1 }, read: { gc: 2, owner: 0, headers: 1 } };
+    expect(JSON.parse(stdout)).toEqual({
+      "new Request(url, { headers })": alone,
+      "new Request(url, { headers }), inspected": { ...alone, inspected: 1 },
+      "new Request(url, { headers: [pair] })": alone,
+      "new Response(body, { headers })": alone,
+      "new Response(body, { headers }), inspected": { ...alone, inspected: 1 },
+      "Response.json(value, { headers })": alone,
+      "new Request(url, { headers: new Headers() })": copied,
+      "new Request(request)": copied,
+      "request.clone()": copied,
+      "new Response(body, response)": copied,
+      "response.clone()": copied,
+      "new Response(blob)": { created: { gc: 0, owner: 0 }, read: { gc: 1, owner: 0, headers: 1 } },
+      "response.text()": { gc: 1, owner: 1 },
+    });
+    expect(exitCode).toBe(0);
+  });
+
+  test.concurrent("the GC is told what a list allocates, and not what it shares", async () => {
+    const { stdout, exitCode } = await run(
+      /* js */ `
+        ${values}
+        {
+          const owner = new Request(url);
+          const list = owner.headers;
+          Bun.inspect(owner);
+          const before = collect();
+          const growth = (results["Headers"] = {});
+          // The GC has marked \`list\`, so it adds what \`list\` says it has grown by at once.
+          const step = () => [units(extra() - before), units(collect() - before)];
+          list.set("x-big", value);
+          growth.set = step();
+          list.append("x-big", value);
+          growth.append = step();
+          // Each is less than the GC takes note of.
+          const [small, smallBefore] = [Buffer.alloc(126, "b").toString(), extra()];
+          for (let i = 0; i < 100; i++) list.append("x-small", small);
+          growth.small = extra() - smallBefore > 99 * small.length;
+          // The two lists share their strings, and each counts all of them.
+          const copy = new Headers(list);
+          growth.copy = units(collect() - before);
+          list.delete("x-big");
+          list.delete("x-small");
+          growth.delete = units(collect() - before);
+          growth.owner = units(shallow(owner));
+          keep.push(owner, copy);
+        }
+
+        // A copy allocates no strings, so it does not bring a collection closer. Its Headers are all there.
+        const list = new Headers(headers());
+        const count = () => heapStats().objectTypeCounts.Headers ?? 0;
+        const [before, copies] = [count(), 500];
+        for (let i = 0; i < copies; i++) new Headers(list);
+        results["uncollected copies"] = (count() - before) / copies;
+        // Each of these has a copy of the value, so the GC is told, and collects them as they are made.
+        const responses = () => heapStats().objectTypeCounts.Response ?? 0;
+        const responsesBefore = responses();
+        const many = (32 << 20) / size;
+        for (let i = 0; i < many; i++) response();
+        results["collected Responses"] = responses() - responsesBefore < many * 0.75;
+        const from = request();
+        const requests = () => heapStats().objectTypeCounts.Request ?? 0;
+        const clonesBefore = requests();
+        for (let i = 0; i < copies; i++) from.clone();
+        results["uncollected clones"] = (requests() - clonesBefore) / copies;
+        console.log(JSON.stringify(results));
+      `,
+      // Without the timer, only what the GC is told of allocations makes it collect.
+      { BUN_GC_TIMER_DISABLE: "1" },
+    );
+    expect(JSON.parse(stdout)).toEqual({
+      // In units of the size of the one header value: what `heapStats().extraMemorySize` has grown by, before and
+      // after a collection.
+      "Headers": { set: [1, 1], append: [2, 2], small: true, copy: 4, delete: 2, owner: 0 },
+      "uncollected copies": 1,
+      "collected Responses": true,
+      "uncollected clones": 1,
+    });
+    expect(exitCode).toBe(0);
+  });
+
+  test.concurrent("a Request reports the headers that Bun.serve() copies for it", async () => {
+    const { stdout, exitCode } = await run(/* js */ `
+      ${collect}
+      const tls = ${JSON.stringify(tls)};
+      const value = Buffer.alloc(12_000, "a").toString();
+      let before = 0;
+      // The first request of each kind makes more than its own objects.
+      const sync = request =>
+        new Response(String(request.url.endsWith("?first") || collect() - before > value.length / 2));
+      const async = async request => {
+        // Until the handler returns, HTTP/1.1 has the headers only in the buffer of the socket.
+        await new Promise(resolve => setImmediate(resolve));
+        return sync(request);
+      };
+      await using server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        tls,
+        http2: true,
+        http3: true,
+        routes: { "/routes/sync": sync, "/routes/async": async },
+        fetch: request => (request.url.includes("/fetch/sync") ? sync(request) : async(request)),
+      });
+
+      const results = {};
+      for (const protocol of ["http1.1", "http2", "http3"]) {
+        for (const path of ["/fetch/sync", "/fetch/async", "/routes/sync", "/routes/async"]) {
+          for (const first of ["?first", ""]) {
+            before = collect();
+            const response = await fetch("https://127.0.0.1:" + server.port + path + first, {
+              headers: { "x-big": value },
+              protocol,
+              // fetch() over HTTP/3 doesn't accept a custom CA.
+              tls: protocol === "http3" ? { rejectUnauthorized: false } : { ca: tls.cert },
+            });
+            results[protocol + " " + path] = (await response.text()) === "true";
+          }
+        }
+      }
+      console.log(JSON.stringify(results));
+    `);
+    // Whether the GC counts the headers of a Request whose `.headers` nothing has read.
+    expect(JSON.parse(stdout)).toEqual({
+      // A handler that returns at once reads them where they are. Nothing is copied.
+      "http1.1 /fetch/sync": false,
+      "http1.1 /fetch/async": true,
+      "http1.1 /routes/sync": false,
+      "http1.1 /routes/async": true,
+      "http2 /fetch/sync": true,
+      "http2 /fetch/async": true,
+      "http2 /routes/sync": true,
+      "http2 /routes/async": true,
+      "http3 /fetch/sync": true,
+      "http3 /fetch/async": true,
+      "http3 /routes/sync": true,
+      "http3 /routes/async": true,
+    });
+    expect(exitCode).toBe(0);
+  });
+
+  test.concurrent("a fetch() Response reports it, and a Response that was sent does not", async () => {
+    const { stdout, exitCode } = await run(/* js */ `
+      ${collect}
+      const fields = Array.from({ length: 16 }, (_, index) => ["x-big-" + index, Buffer.alloc(4096, "b").toString()]);
+      const total = fields.length * 4096;
+      let sent;
+      await using server = Bun.serve({ port: 0, fetch: () => (sent = new Response("ok", { headers: fields })) });
+      await (await fetch(server.url)).text();
+
+      const before = collect();
+      const response = await fetch(server.url);
+      // The list of \`sent\` went with what was written. Its object and \`response\` are alive.
+      const created = collect() - before;
+      const headers = response.headers;
+      const read = collect() - before;
+      console.log(
+        JSON.stringify({
+          created: Math.round(created / total),
+          read: Math.round(read / total),
+          received: [...headers].filter(([name]) => name.startsWith("x-big-")).length,
+          sent: [...sent.headers].length,
+          body: await response.text(),
+        }),
+      );
+    `);
+    expect(JSON.parse(stdout)).toEqual({ created: 1, read: 1, received: 16, sent: 0, body: "ok" });
+    expect(exitCode).toBe(0);
+  });
+
+  test.concurrent("dead Requests with large headers are collected while Bun.serve() takes more", async () => {
+    const { stdout, exitCode } = await run(
+      /* js */ `
+        const { heapStats } = require("bun:jsc");
+        const count = 1000;
+        await using server = Bun.serve({
+          port: 0,
+          async fetch() {
+            await new Promise(resolve => setImmediate(resolve));
+            return new Response("ok");
+          },
+        });
+        const fields = "x-big: " + Buffer.alloc(12_000, "a").toString() + "\\r\\n";
+        const request = "GET / HTTP/1.1\\r\\nHost: a\\r\\n" + fields + "\\r\\n";
+        const answered = Promise.withResolvers();
+        let responses = 0;
+        const socket = require("node:net").connect(server.port, "127.0.0.1", () => socket.write(request));
+        socket.on("data", chunk => {
+          for (let at = -1; (at = chunk.indexOf("HTTP/1.1 200", at + 1)) !== -1; ) responses++;
+          if (responses < count) socket.write(request);
+          else answered.resolve();
+        });
+        socket.on("error", answered.reject);
+        await answered.promise;
+        socket.destroy();
+        console.log(heapStats().objectTypeCounts.Request < count * 0.75);
+      `,
+      // Without the timer, only what the GC is told of allocations makes it collect.
+      { BUN_GC_TIMER_DISABLE: "1" },
+    );
+    expect(stdout).toBe("true\n");
+    expect(exitCode).toBe(0);
+  });
 });

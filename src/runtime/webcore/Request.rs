@@ -79,8 +79,7 @@ pub(crate) struct Request {
     /// Bun.serve's RequestContext holds a weak reference, which can outlive the wrapper.
     pub(crate) weak_ptr_data: WeakPtrData,
     pub(crate) flags: Flags,
-    // We must report a consistent value for this
-    reported_estimated_size: Cell<usize>,
+    reported_size: body::ReportedSize,
 }
 
 // A `#[repr(C)]` 4-byte struct for direct
@@ -147,6 +146,18 @@ impl BodyMixin for Request {
     fn ensure_headers(&self, global_this: &JSGlobalObject) -> bun_jsc::JsResult<()> {
         self.ensure_fetch_headers(global_this).map(|_| ())
     }
+    #[inline]
+    fn header_list(&self) -> Option<&HeadersRef> {
+        self.headers.get()
+    }
+    #[inline]
+    fn reported_size(&self) -> &body::ReportedSize {
+        &self.reported_size
+    }
+    #[inline]
+    fn estimated_size_without_body(&self) -> usize {
+        self.estimated_size_of_url()
+    }
 }
 
 // ─── header accessors & simple getters ──────────────────────────────────────
@@ -177,8 +188,14 @@ impl Request {
         &self,
         req: impl Into<bun_uws::AnyRequest<'a>>,
     ) -> &HeadersRef {
-        self.headers
-            .get_or_init(|| HeadersRef::create_from_request(req))
+        if let Some(headers) = self.headers.get() {
+            return headers;
+        }
+        let headers = self
+            .headers
+            .get_or_init(|| HeadersRef::create_from_request(req));
+        self.did_change_headers();
+        headers
     }
 
     /// Copies the URL and headers out of `req`, which is `None` for HTTP/2 and HTTP/3.
@@ -228,6 +245,7 @@ impl Request {
                 );
             }
             let headers = self.headers.get_or_init(|| headers);
+            self.did_change_headers();
             result.map(|()| headers)
         }
     }
@@ -248,7 +266,8 @@ impl Request {
     /// This should only be called by the JS code. use getFetchHeaders to get the current headers or ensureFetchHeaders to get the headers and create them if they don't exist.
     pub(crate) fn get_headers(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
         let global_this = cx.global();
-        Ok(self.ensure_fetch_headers(global_this)?.to_js(global_this))
+        let headers = self.ensure_fetch_headers(global_this)?;
+        Ok(self.headers_to_js(headers, global_this))
     }
 
     pub(crate) fn clone_headers(&self) -> Option<HeadersRef> {
@@ -277,6 +296,7 @@ impl Request {
         self.request_context.get().memory_cost()
             + self.url.get().byte_slice().len()
             + self.body_value().memory_cost()
+            + self.header_list_to_report().map_or(0, |it| it.cost())
     }
 }
 
@@ -299,17 +319,12 @@ impl Request {
             request_context: Cell::new(AnyRequestContext::NULL),
             ref_count: Cell::new(1),
             weak_ptr_data: WeakPtrData::EMPTY,
-            reported_estimated_size: Cell::new(0),
+            reported_size: Default::default(),
         }
     }
 
     pub(crate) fn estimated_size(&self) -> usize {
-        self.reported_estimated_size.get()
-    }
-
-    pub(crate) fn calculate_estimated_byte_size(&self) {
-        self.reported_estimated_size
-            .set(self.body_value().estimated_size() + self.estimated_size_of_url());
+        self.reported_size.get()
     }
 }
 
@@ -329,8 +344,7 @@ impl Request {
         self: RefPtr<Self>,
         global_object: &JSGlobalObject,
     ) -> bun_jsc::WrapperGuard<'_, Self> {
-        self.calculate_estimated_byte_size();
-        let this = js::wrap(self, global_object);
+        let this = Self::create_object(self, |it| js::wrap(it, global_object));
         this.set_js_ref_weak();
 
         this.check_body_stream_ref(global_object);
@@ -417,7 +431,7 @@ impl Request {
             let headers_js = self
                 .ensure_fetch_headers(formatter.global_this())
                 .map_err(js_err)?
-                .to_js(formatter.global_this());
+                .to_js_unreported(formatter.global_this());
             formatter
                 .print_as::<_, ENABLE_ANSI_COLORS>(
                     bun_jsc::FormatTag::Private,
@@ -894,7 +908,7 @@ impl Request {
             request_context: Cell::new(AnyRequestContext::NULL),
             ref_count: Cell::new(1),
             weak_ptr_data: WeakPtrData::EMPTY,
-            reported_estimated_size: Cell::new(0),
+            reported_size: Default::default(),
         }
     }
 
@@ -1066,7 +1080,6 @@ impl Request {
             body,
             flags,
         );
-        req.calculate_estimated_byte_size();
         Ok(req)
     }
 
@@ -1078,7 +1091,7 @@ impl Request {
     ) -> JsResult<JsWrapper<'a, Self>> {
         let request = Self::construct_into(&cx.js_thread(), input.to_js(), init.to_js())?;
         let request = RefPtr::new(request);
-        let this_value = structure.create(&cx.heap, request);
+        let this_value = Self::create_object(request, |it| structure.create(&cx.heap, it));
         this_value.set_js_ref_weak();
         Self::wrapped_by(this_value).check_body_stream_ref(cx.global());
         Ok(this_value)
@@ -1139,7 +1152,7 @@ impl Request {
             request_context: Cell::new(request_context),
             ref_count: Cell::new(1),
             weak_ptr_data: WeakPtrData::EMPTY,
-            reported_estimated_size: Cell::new(0),
+            reported_size: Default::default(),
         }
     }
 }

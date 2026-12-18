@@ -22,14 +22,18 @@ use crate::jsc::HTTPHeaderName;
 pub(crate) use crate::webcore::InternalBlob;
 use bun_core::{String as BunString, StringView};
 use bun_core::{Utf8Bytes, WTFString, WTFStringImplExt as _};
+use bun_jsc::HeadersRef;
 use bun_jsc::JsCell;
 use bun_jsc::StringJsc as _;
 use bun_jsc::SysErrorJsc as _;
 use bun_jsc::bindgen::JsScope;
 use bun_jsc::bun_string_jsc;
+use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::webcore_types::BlobInterface;
-use bun_ptr::BackRef;
+use bun_ptr::{BackRef, RefPtr};
 use bun_removable_features::removable_body_behind_value;
+use core::cell::Cell;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 bun_core::declare_scope!(BodyValue, visible);
 
@@ -509,6 +513,26 @@ pub enum Value {
     Empty,
     Error(ValueError),
     Null,
+}
+
+/// What a `Request` or a `Response` reports to the GC.
+#[derive(Default)]
+pub(crate) struct ReportedSize {
+    /// In bytes. A marking thread reads it.
+    size: AtomicUsize,
+    /// How many of them are those of the header list.
+    headers: Cell<u32>,
+    /// Whether a JS object reports `size`. Only then is the GC told that it grows.
+    has_object: Cell<bool>,
+    /// Whether the `Headers` object of `.headers` reports the header list, in place of this.
+    headers_have_object: Cell<bool>,
+}
+
+impl ReportedSize {
+    #[inline]
+    pub(crate) fn get(&self) -> usize {
+        self.size.load(Ordering::Relaxed)
+    }
 }
 
 const POOL_SIZE: usize = if bun_alloc::heap_breakdown::ENABLED {
@@ -1301,6 +1325,10 @@ pub(crate) trait BodyMixin: BodyOwnerJs + Sized {
     fn get_content_type(&self) -> Option<Utf8Bytes<'_>>;
     /// Creates the header list if there is none yet, which copies the body's `Content-Type` into it.
     fn ensure_headers(&self, global_this: &JSGlobalObject) -> JsResult<()>;
+    fn header_list(&self) -> Option<&HeadersRef>;
+    fn reported_size(&self) -> &ReportedSize;
+    /// What the object owns beside its body and its header list.
+    fn estimated_size_without_body(&self) -> usize;
 
     /// Call before a reader spends the body: a used body no longer has the `Content-Type`.
     fn copy_content_type_to_headers(&self, global_this: &JSGlobalObject) -> JsResult<()> {
@@ -1313,6 +1341,83 @@ pub(crate) trait BodyMixin: BodyOwnerJs + Sized {
     // ────────────────────────────────────────────────────────────────────
     // Twin methods (identical for Request/Response); [`BodyOwnerJs`] reaches each class's generated module.
     // ────────────────────────────────────────────────────────────────────
+
+    /// The header list as far as this reports it: not once `.headers` has an object, which reports it then.
+    fn header_list_to_report(&self) -> Option<&HeadersRef> {
+        let list = self.header_list()?;
+        (!self.reported_size().headers_have_object.get()).then_some(list)
+    }
+
+    /// Tells the GC that the JS object has come to hold `allocated` more bytes. A `Request` of `routes` holds no
+    /// reference to its object: the GC then counts the bytes when it next marks the object. This can collect.
+    fn report_extra_memory(&self, allocated: usize) {
+        if allocated > bun_jsc::VM::MIN_EXTRA_MEMORY {
+            let owner = self.js_ref().unwrap_or(JSValue::UNDEFINED);
+            let vm = VirtualMachine::get().jsc_vm();
+            vm.report_extra_memory_allocated(owner, allocated);
+        }
+    }
+
+    /// Creates the JS object of `this` with `create`. The new object tells the GC what `this` has allocated. From
+    /// then on it reports what `this` holds, which is more for a header list that shares its strings, or that is
+    /// an allocation too small for the GC to take note of. The body is counted as it is now.
+    fn create_object<W>(this: RefPtr<Self>, create: impl FnOnce(RefPtr<Self>) -> W) -> W
+    where
+        Self: bun_ptr::AnyRefCounted,
+    {
+        let reported = this.reported_size();
+        let own = this.estimated_size_without_body() + this.get_body_value().estimated_size();
+        let (headers, allocated) =
+            (this.header_list_to_report()).map_or((0, 0), |it| (it.cost(), it.allocated_cost()));
+        let allocated = if allocated > bun_jsc::VM::MIN_EXTRA_MEMORY {
+            allocated
+        } else {
+            0
+        };
+        reported.headers.set(headers as u32);
+        reported.size.store(own + allocated, Ordering::Relaxed);
+        let owner = this.clone();
+        let object = create(this);
+        let reported = owner.reported_size();
+        if headers != allocated {
+            reported.size.store(own + headers, Ordering::Relaxed);
+        }
+        reported.has_object.set(true);
+        object
+    }
+
+    /// Call it once the header list is set, or has an object that reports it, or native code has changed it.
+    /// Without this, the JS object reports the list as it was. It does not count the body again. This can collect.
+    fn did_change_headers(&self) {
+        let reported = self.reported_size();
+        if !reported.has_object.get() {
+            return;
+        }
+        let headers = (self.header_list_to_report()).map_or(0, |it| it.cost() as u32);
+        let before = reported.headers.replace(headers);
+        if headers == before {
+            return;
+        }
+        let size = (reported.get() - before as usize) + headers as usize;
+        reported.size.store(size, Ordering::Relaxed);
+        self.report_extra_memory(headers.saturating_sub(before) as usize);
+    }
+
+    /// The value of `.headers`, which reports `list` from now on. The GC is not told of the same bytes again.
+    fn headers_to_js(&self, list: &HeadersRef, global_this: &JSGlobalObject) -> JSValue {
+        if self.reported_size().headers_have_object.replace(true) {
+            return list.to_js_unreported(global_this);
+        }
+        let headers = list.to_js_reporting(global_this);
+        self.did_change_headers();
+        headers
+    }
+
+    /// Call it once another list, or none, is in the place of the one that the object of `.headers` may report.
+    fn did_replace_headers(&self) {
+        self.reported_size().headers_have_object.set(false);
+        self.did_change_headers();
+    }
 
     /// JS-side `js.gc.stream` cache is the
     /// source of truth; fall back to the native `Locked.readable` slot.

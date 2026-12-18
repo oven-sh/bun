@@ -1,6 +1,7 @@
 //! <https://fetch.spec.whatwg.org/#headers-class>
 
 use core::cell::{Cell, RefCell, RefMut};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use bun_alloc::{AllocError, BabyVec};
 use bun_collections::smallvec::SmallVec;
@@ -14,12 +15,13 @@ use bun_uws::{AnyRequest, AnyResponse};
 use super::HTTPHeaderName;
 use super::webidl::{self, IterationKind, Pair, StringType};
 use crate::bindgen::{
-    Error, IntoError, JsHeap, JsLocal, JsNewTarget, JsPayload, JsScope, JsWrapper, Result,
+    Error, IntoError, JsHeap, JsLocal, JsNewTarget, JsPayload, JsScope, JsStructure, JsWrapper,
+    Result,
 };
 use crate::generated_bindgen::fetch_headers::{js_Headers, js_HeadersIterator};
 use crate::js_object::Identifier;
 use crate::webcore_types::BodyFacts;
-use crate::{JSArray, JSGlobalObject, JSObject, JSString, JSValue, JsResult, PreparedString};
+use crate::{JSArray, JSGlobalObject, JSObject, JSString, JSValue, JsResult, PreparedString, VM};
 
 type Text<'a> = JsLocal<'a, JSString>;
 
@@ -278,37 +280,6 @@ impl List {
         self.others.shrink_to_fit();
     }
 
-    #[inline]
-    fn push(&mut self, name: Name, value: WTFString) {
-        match name {
-            Name::Known(HTTPHeaderName::SetCookie) => self.cookies.push(value),
-            Name::Known(name) => {
-                if self.known.len() == self.known.capacity() {
-                    self.grow_known();
-                }
-                self.known.push((name, value));
-            }
-            Name::Other(name) => {
-                if self.others.len() == self.others.capacity() {
-                    self.grow_others();
-                }
-                self.others.push((name, value));
-            }
-        }
-    }
-
-    fn remove_known(&mut self, name: HTTPHeaderName) -> (Option<WTFString>, BabyVec<WTFString>) {
-        if name == HTTPHeaderName::SetCookie {
-            return (None, core::mem::take(&mut self.cookies));
-        }
-        let index = self.index_of_known(name);
-        (index.map(|it| self.known.remove(it).1), BabyVec::new())
-    }
-
-    fn remove_other(&mut self, name: EncodedSlice<'_>) -> Option<Pair> {
-        self.index_of_other(name).map(|it| self.others.remove(it))
-    }
-
     fn joined_cookies(&self) -> core::result::Result<Option<WTFString>, AllocError> {
         let cookies = match &self.cookies[..] {
             [] => return Ok(None),
@@ -318,29 +289,195 @@ impl List {
         WTFString::try_join(cookies, b", ").map(Some)
     }
 
-    /// `self` is empty.
-    fn copy_from(&mut self, other: &Self) {
-        if other.known.len() > self.known.inline_size() {
-            self.known = SmallVec::from_vec(other.known.to_vec());
-        } else {
-            self.known.extend(other.known.iter().cloned());
-        }
-        self.others.clone_from(&other.others);
-        self.cookies.clone_from(&other.cookies);
-    }
-
     fn values_mut(&mut self) -> impl Iterator<Item = &mut WTFString> {
         let known = self.known.iter_mut().map(|it| &mut it.1);
         let others = self.others.iter_mut().map(|it| &mut it.1);
         known.chain(others).chain(&mut self.cookies)
     }
 
-    /// `self` is empty. A parser has checked them.
+    /// [`Change`] keeps `FetchHeaders::cost` equal to this, with the size of the `FetchHeaders`.
+    fn memory_cost(&self) -> usize {
+        size_of_val(&self.known[..])
+            + size_of_val(&self.others[..])
+            + size_of_val(&self.cookies[..])
+            + self.strings().map(|it| it.byte_length()).sum::<usize>()
+    }
+
+    fn strings(&self) -> impl Iterator<Item = &WTFString> {
+        let known = self.known.iter().map(|it| &it.1);
+        let others = self.others.iter().flat_map(|(name, value)| [name, value]);
+        known.chain(others).chain(&self.cookies)
+    }
+}
+
+fn cost_of_cookies(cookies: &[WTFString]) -> usize {
+    size_of_val(cookies) + cookies.iter().map(|it| it.byte_length()).sum::<usize>()
+}
+
+/// A value of the list, and where to count what replaces it.
+struct Slot<'c> {
+    value: &'c mut WTFString,
+    grown: &'c mut usize,
+}
+
+impl Slot<'_> {
+    /// Returns the value that was there.
+    #[inline]
+    fn replace(self, value: WTFString) -> WTFString {
+        let grown =
+            (self.grown.wrapping_add(value.byte_length())).wrapping_sub(self.value.byte_length());
+        *self.grown = grown;
+        core::mem::replace(self.value, value)
+    }
+}
+
+/// The list, to write to. Every name and value is added and removed here, where its bytes are counted: the rest of
+/// the file only reads them, and changes the capacity. What a method does not keep, it returns.
+struct Change<'l> {
+    list: RefMut<'l, List>,
+    cost: &'l AtomicU32,
+    /// In bytes, modulo 2^64.
+    grown: usize,
+}
+
+impl core::ops::Deref for Change<'_> {
+    type Target = List;
+    #[inline]
+    fn deref(&self) -> &List {
+        &self.list
+    }
+}
+
+impl Drop for Change<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        let before = self.cost.load(Ordering::Relaxed);
+        let after = if before == u32::MAX {
+            size_of::<FetchHeaders>() + self.list.memory_cost()
+        } else {
+            (before as usize).wrapping_add(self.grown)
+        };
+        let after = u32::try_from(after).unwrap_or(u32::MAX);
+        self.cost.store(after, Ordering::Relaxed);
+        // A list of every length is checked where it is given an object.
+        debug_assert!(self.list.len() > 64 || FetchHeaders::is_cost_of(after, &self.list));
+    }
+}
+
+impl Change<'_> {
+    #[inline]
+    fn gain(&mut self, bytes: usize) {
+        self.grown = self.grown.wrapping_add(bytes);
+    }
+
+    #[inline]
+    fn lose(&mut self, bytes: usize) {
+        self.grown = self.grown.wrapping_sub(bytes);
+    }
+
+    /// `None` for `Set-Cookie`.
+    #[inline]
+    fn value_mut(&mut self, name: &Name) -> Option<Slot<'_>> {
+        let Self { list, grown, .. } = self;
+        (list.value_mut(name)).map(|value| Slot { value, grown })
+    }
+
+    #[inline]
+    fn push(&mut self, name: Name, value: WTFString) {
+        let list = &mut *self.list;
+        let bytes = value.byte_length();
+        self.grown = self.grown.wrapping_add(match name {
+            Name::Known(HTTPHeaderName::SetCookie) => {
+                list.cookies.push(value);
+                bytes + size_of::<WTFString>()
+            }
+            Name::Known(name) => {
+                if list.known.len() == list.known.capacity() {
+                    list.grow_known();
+                }
+                list.known.push((name, value));
+                bytes + size_of::<(HTTPHeaderName, WTFString)>()
+            }
+            Name::Other(name) => {
+                if list.others.len() == list.others.capacity() {
+                    list.grow_others();
+                }
+                let bytes = bytes + name.byte_length();
+                list.others.push((name, value));
+                bytes + size_of::<Pair>()
+            }
+        });
+    }
+
+    #[inline]
+    fn try_push_cookie(&mut self, value: WTFString) -> core::result::Result<(), WTFString> {
+        let bytes = value.byte_length() + size_of::<WTFString>();
+        webidl::try_push(&mut self.list.cookies, value)?;
+        self.gain(bytes);
+        Ok(())
+    }
+
+    /// Returns the cookies that were there.
+    #[inline]
+    fn set_cookie(&mut self, value: WTFString) -> BabyVec<WTFString> {
+        self.gain(value.byte_length() + size_of::<WTFString>());
+        let old = core::mem::replace(&mut self.list.cookies, BabyVec::from(Box::from([value])));
+        self.lose(cost_of_cookies(&old));
+        old
+    }
+
+    fn remove_known(&mut self, name: HTTPHeaderName) -> (Option<WTFString>, BabyVec<WTFString>) {
+        if name == HTTPHeaderName::SetCookie {
+            let cookies = core::mem::take(&mut self.list.cookies);
+            self.lose(cost_of_cookies(&cookies));
+            return (None, cookies);
+        }
+        let index = self.list.index_of_known(name);
+        let value = index.map(|it| self.list.known.remove(it).1);
+        if let Some(value) = &value {
+            self.lose(value.byte_length() + size_of::<(HTTPHeaderName, WTFString)>());
+        }
+        (value, BabyVec::new())
+    }
+
+    fn remove_other(&mut self, name: EncodedSlice<'_>) -> Option<Pair> {
+        let index = self.list.index_of_other(name)?;
+        let pair = self.list.others.remove(index);
+        self.lose(pair.0.byte_length() + pair.1.byte_length() + size_of::<Pair>());
+        Some(pair)
+    }
+
+    /// The list is empty, and `cost` is what `other` costs with its `FetchHeaders`.
+    fn copy_from(&mut self, other: &List, cost: usize) {
+        let list = &mut *self.list;
+        if other.known.len() > list.known.inline_size() {
+            list.known = SmallVec::from_vec(other.known.to_vec());
+        } else {
+            list.known.extend(other.known.iter().cloned());
+        }
+        list.others.clone_from(&other.others);
+        list.cookies.clone_from(&other.cookies);
+        self.gain(cost - size_of::<FetchHeaders>());
+    }
+
+    /// <https://fetch.spec.whatwg.org/#concept-header-value-normalize>
+    fn normalize_values(&mut self) -> core::result::Result<(), AllocError> {
+        let Self { list, grown, .. } = self;
+        for value in list.values_mut() {
+            if let Some(given) = normalize(value)? {
+                *grown =
+                    (grown.wrapping_add(value.byte_length())).wrapping_sub(given.byte_length());
+            }
+        }
+        Ok(())
+    }
+
+    /// The list is empty. A parser has checked them.
     fn append_message<'f>(&mut self, fields: impl Iterator<Item = (&'f [u8], &'f [u8])> + Clone) {
         let copy = |bytes| bun_core::handle_oom(WTFString::try_from_latin1(bytes));
         let mut names = SmallVec::<[_; 64]>::new();
         names.extend(fields.clone().map(|it| HTTPHeaderName::from_bytes(it.0)));
-        self.reserve_for(names.iter().copied());
+        self.list.reserve_for(names.iter().copied());
         for ((name, value), known) in fields.zip(&names) {
             let name = known.map_or_else(|| Name::Other(copy(name)), Name::Known);
             let Some(first) = self.value_mut(&name) else {
@@ -348,23 +485,14 @@ impl List {
                 self.push(name, value);
                 continue;
             };
-            let parts = [first.latin1_slice(), name.separator(), value];
+            let parts = [first.value.latin1_slice(), name.separator(), value];
             let length = parts.iter().map(|it| it.len()).sum();
-            *first = bun_core::handle_oom(WTFString::try_latin1_with(length, |mut to| {
+            let joined = bun_core::handle_oom(WTFString::try_latin1_with(length, |mut to| {
                 parts.iter().for_each(|it| to.append(it));
             }));
+            first.replace(joined);
         }
-        self.shrink_to_fit();
-    }
-
-    fn memory_cost(&self) -> usize {
-        let known = self.known.iter().map(|it| &it.1);
-        let others = self.others.iter().flat_map(|(name, value)| [name, value]);
-        let strings = known.chain(others).chain(&self.cookies);
-        size_of_val(&self.known[..])
-            + size_of_val(&self.others[..])
-            + size_of_val(&self.cookies[..])
-            + strings.map(|it| it.byte_length()).sum::<usize>()
+        self.list.shrink_to_fit();
     }
 }
 
@@ -401,6 +529,7 @@ impl HeadersInit {
             return Ok(Self(Ok(None)));
         }
         let headers = HeadersRef::create_empty();
+        headers.shares_strings.set(true);
         (headers.list.borrow_mut()).reserve_for(pairs.iter().map(|it| it.0));
         for (known, pair) in pairs.drain(..) {
             heap.check_termination()?;
@@ -437,8 +566,7 @@ impl HeadersInit {
     pub fn copy_of(headers: &FetchHeaders) -> Self {
         let copy = headers.clone_this();
         // To append an empty value leaves a space at the end.
-        let result =
-            (copy.list.borrow_mut().values_mut()).try_for_each(|it| normalize(it).map(drop));
+        let result = copy.change().normalize_values();
         Self((result.map(|()| Some(copy))).map_err(Refused::from))
     }
 
@@ -453,11 +581,18 @@ impl HeadersInit {
 pub struct FetchHeaders {
     ref_count: Cell<u32>,
     list: RefCell<List>,
-    changes: Cell<u64>,
+    /// It stays at `u32::MAX` once it gets there, and every iterator then reads the list again for each field.
+    changes: Cell<u32>,
+    /// In bytes, of this and of what `list` holds. At `u32::MAX` it is counted again with each change. A marking
+    /// thread reads it.
+    cost: AtomicU32,
     /// How many of the changes were not asked for by JavaScript.
     native_removals: Cell<u16>,
     /// Of the body of the `fetch()` response that the list is from. HEAD and 304 have no body to hold them.
     body_facts: Cell<BodyFacts>,
+    /// Whether strings were those of JavaScript or of another list when this one was made. If not, all of them were
+    /// allocated for it.
+    shares_strings: Cell<bool>,
 }
 
 const _: () = assert!(size_of::<FetchHeaders>() == 96);
@@ -480,15 +615,17 @@ impl HeadersRef {
             ref_count: Cell::new(1),
             list: RefCell::default(),
             changes: Cell::new(0),
+            cost: AtomicU32::new(size_of::<FetchHeaders>() as u32),
             native_removals: Cell::new(0),
             body_facts: Cell::new(BodyFacts::empty()),
+            shares_strings: Cell::new(false),
         }))
     }
 
     #[inline]
     fn of_message<'f>(fields: impl Iterator<Item = (&'f [u8], &'f [u8])> + Clone) -> Self {
         let this = Self::create_empty();
-        this.list.borrow_mut().append_message(fields);
+        this.change().append_message(fields);
         this
     }
 
@@ -523,25 +660,65 @@ impl HeadersRef {
         js_Headers::has_original_iterator(headers).then(|| headers.payload_guard().list.clone())
     }
 
-    /// A new object, which shares the list.
-    pub fn to_js(&self, global: &JSGlobalObject) -> JSValue {
-        let is_shared = self.ref_count.get() > 1;
-        let reported_size = if is_shared { 0 } else { self.memory_cost() };
-        let list = self.clone();
-        (Headers {
-            list,
-            reported_size,
-        }
-        .into_js(JsHeap::from_global(global)))
-        .to_js()
+    /// A new object for a list that nothing else holds. It reports the list to the GC.
+    pub fn into_js(self, global: &JSGlobalObject) -> JSValue {
+        let (heap, allocated) = (JsHeap::from_global(global), self.allocated_cost());
+        let headers = Headers::unreported(self).into_js(heap);
+        Headers::start_reporting(headers, heap, allocated);
+        headers.to_js()
+    }
+
+    /// A new object, which shares the list. It reports the list to the GC in place of the caller, who has told the GC
+    /// of these bytes.
+    pub fn to_js_reporting(&self, global: &JSGlobalObject) -> JSValue {
+        let heap = JsHeap::from_global(global);
+        let headers = Headers::unreported(self.clone()).into_js(heap);
+        Headers::start_reporting(headers, heap, 0);
+        headers.to_js()
+    }
+
+    /// A new object, which shares the list. It does not report the list to the GC: the caller goes on doing so.
+    pub fn to_js_unreported(&self, global: &JSGlobalObject) -> JSValue {
+        (Headers::unreported(self.clone()).into_js(JsHeap::from_global(global))).to_js()
     }
 }
 
 impl FetchHeaders {
     #[inline]
-    fn change(&self) -> RefMut<'_, List> {
-        self.changes.update(|it| it + 1);
-        self.list.borrow_mut()
+    fn change(&self) -> Change<'_> {
+        self.changes.update(|it| it.saturating_add(1));
+        Change {
+            list: self.list.borrow_mut(),
+            cost: &self.cost,
+            grown: 0,
+        }
+    }
+
+    fn is_cost_of(cost: u32, list: &List) -> bool {
+        cost == u32::MAX || cost as usize == size_of::<Self>() + list.memory_cost()
+    }
+
+    /// In bytes: what the one object that reports the list to the GC reports each time it is marked. It does not
+    /// read the list.
+    #[inline]
+    pub fn cost(&self) -> usize {
+        self.cost.load(Ordering::Relaxed) as usize
+    }
+
+    /// What the first object to report the list tells the GC that it has allocated: the list, and the strings that
+    /// nothing else holds. Whoever made the others has told the GC of them.
+    pub fn allocated_cost(&self) -> usize {
+        debug_assert!(Self::is_cost_of(
+            self.cost.load(Ordering::Relaxed),
+            &self.list.borrow()
+        ));
+        let cost = self.cost();
+        if !self.shares_strings.get() || cost <= VM::MIN_EXTRA_MEMORY {
+            return cost;
+        }
+        let list = self.list.borrow();
+        let shared = list.strings().filter(|it| it.ref_count() != 1);
+        cost.saturating_sub(shared.map(|it| it.byte_length()).sum())
     }
 
     /// Whoever stores one of these describes a body of their own.
@@ -566,12 +743,12 @@ impl FetchHeaders {
         let verdict = validate(name.other(), &value);
         let mut list = self.change();
         let result = if let Some(first) = list.value_mut(&name) {
-            (join(first, &value, name.separator(), verdict))
-                .map(|joined| core::mem::replace(first, joined))
+            (join(first.value, &value, name.separator(), verdict))
+                .map(|joined| first.replace(joined))
         } else if let Err(reason) = verdict {
             Err(reason)
         } else if let Name::Known(HTTPHeaderName::SetCookie) = name {
-            let result = webidl::try_push(&mut list.cookies, value);
+            let result = list.try_push_cookie(value);
             drop(list);
             return result.map_err(|_| AllocError.into());
         } else {
@@ -586,16 +763,17 @@ impl FetchHeaders {
 
     /// It releases strings.
     #[inline]
-    fn set_valid(&self, name: Name, mut value: WTFString) {
+    fn set_valid(&self, name: Name, value: WTFString) {
         self.will_store(&name);
         let mut list = self.change();
         if let Name::Known(HTTPHeaderName::SetCookie) = name {
-            let old = core::mem::replace(&mut list.cookies, BabyVec::from(Box::from([value])));
+            let old = list.set_cookie(value);
             drop(list);
             drop(old);
         } else if let Some(old) = list.value_mut(&name) {
-            core::mem::swap(old, &mut value);
+            let old = old.replace(value);
             drop(list);
+            drop(old);
         } else {
             list.push(name, value);
         }
@@ -672,13 +850,18 @@ impl FetchHeaders {
 
     pub fn clone_this(&self) -> HeadersRef {
         let clone = HeadersRef::create_empty();
-        clone.list.borrow_mut().copy_from(&self.list.borrow());
+        (clone.change()).copy_from(&self.list.borrow(), self.cost());
         clone.set_body_facts(self.body_facts());
+        clone.shares_strings.set(true);
         clone
     }
 
+    /// As [`cost`](Self::cost), and right for a list of 4 GB and more, which it reads.
     fn memory_cost(&self) -> usize {
-        size_of::<Self>() + self.list.borrow().memory_cost()
+        match self.cost.load(Ordering::Relaxed) {
+            u32::MAX => size_of::<Self>() + self.list.borrow().memory_cost(),
+            cost => cost as usize,
+        }
     }
 
     fn write_to(&self, response: AnyResponse, is_allowed: impl Fn(HTTPHeaderName) -> bool) {
@@ -782,15 +965,18 @@ struct Cursor {
     /// For those of the other names that are not in lowercase.
     lowercase: Box<[Option<WTFString>]>,
     index: usize,
-    changes: u64,
+    changes: u32,
     native_removals: u16,
 }
 
 impl Cursor {
     #[inline(never)]
     fn collect(&mut self, headers: &FetchHeaders, list: &List) {
-        let removals = (headers.native_removals.get()).wrapping_sub(self.native_removals);
-        if removals > 0 && u64::from(removals) == headers.changes.get() - self.changes {
+        let (removals, changes) = (
+            (headers.native_removals.get()).wrapping_sub(self.native_removals),
+            headers.changes.get(),
+        );
+        if removals > 0 && changes < u32::MAX && u32::from(removals) == changes - self.changes {
             let passed = self.places.iter().take(self.index);
             let is_gone = |it: &&Place| match **it {
                 Place::Known(name, _) => !list.has_known(name),
@@ -800,7 +986,7 @@ impl Cursor {
             self.index -= passed.filter(is_gone).count();
         }
         self.native_removals = headers.native_removals.get();
-        self.changes = headers.changes.get();
+        self.changes = changes;
 
         if self.places.len() != list.len() {
             self.places = vec![Place::Cookie(0); list.len()].into_boxed_slice();
@@ -878,7 +1064,8 @@ impl Cursor {
         headers: &FetchHeaders,
         list: &'l List,
     ) -> Option<(NameRef<'l>, &'l WTFString)> {
-        if self.places.is_empty() || self.changes != headers.changes.get() {
+        let changes = headers.changes.get();
+        if self.places.is_empty() || self.changes != changes || changes == u32::MAX {
             self.collect(headers, list);
         }
         let place = *self.places.get(self.index)?;
@@ -908,7 +1095,10 @@ fn other_name<'l>(lowercase: &'l [Option<WTFString>], list: &'l List, index: u32
 
 pub struct Headers {
     list: HeadersRef,
-    reported_size: usize,
+    /// Whether this is the object that reports the list to the GC. A marking thread reads it.
+    reports: AtomicBool,
+    /// The most that the list has cost when the GC was told of it.
+    announced: Cell<u32>,
 }
 
 fn create_array<'a>(
@@ -924,11 +1114,52 @@ impl Headers {
     }
 
     pub(crate) fn estimated_size(&self) -> usize {
-        self.reported_size
+        if self.reports.load(Ordering::Relaxed) {
+            self.list.cost()
+        } else {
+            0
+        }
+    }
+
+    /// [`start_reporting`](Self::start_reporting) follows, but for a list that another object goes on reporting.
+    fn unreported(list: HeadersRef) -> Self {
+        let (reports, announced) = (AtomicBool::new(false), Cell::new(0));
+        Self {
+            list,
+            reports,
+            announced,
+        }
+    }
+
+    /// Makes a new object the one that reports its list. The GC has not been told of `allocated` of the bytes. This
+    /// can collect.
+    fn start_reporting<'a>(this_value: JsWrapper<'a, Self>, heap: &JsHeap<'a>, allocated: usize) {
+        let this = this_value.payload_guard();
+        (this.announced).set(this.list.cost.load(Ordering::Relaxed));
+        this.reports.store(true, Ordering::Relaxed);
+        if allocated > VM::MIN_EXTRA_MEMORY {
+            heap.report_extra_memory(this_value.as_value(), allocated);
+        }
+    }
+
+    /// Tells the GC what the list has grown by since it was last told, once that is more than it ignores. This can
+    /// collect, so the list is not borrowed.
+    #[inline]
+    fn report_growth<'a>(&self, heap: &JsHeap<'a>, this_value: JsWrapper<'a, Self>) {
+        let cost = self.list.cost.load(Ordering::Relaxed);
+        let grown = cost.saturating_sub(self.announced.get()) as usize;
+        if grown > VM::MIN_EXTRA_MEMORY && self.reports.load(Ordering::Relaxed) {
+            self.announced.set(cost);
+            heap.report_extra_memory(this_value.as_value(), grown);
+        }
     }
 
     pub(crate) fn memory_cost(&self) -> usize {
-        self.list.memory_cost()
+        if self.reports.load(Ordering::Relaxed) {
+            self.list.memory_cost()
+        } else {
+            0
+        }
     }
 
     pub(crate) fn constructor<'a>(
@@ -938,14 +1169,7 @@ impl Headers {
     ) -> Result<'a, JsWrapper<'a, Self>> {
         if let Some(other) = HeadersRef::cast_as_init(cx.global(), init.to_js()) {
             let structure = new_target.structure(cx)?;
-            let (list, reported_size) = (other.clone_this(), 0);
-            return Ok(structure.create(
-                &cx.heap,
-                Self {
-                    list,
-                    reported_size,
-                },
-            ));
+            return Ok(Self::create(cx, structure, other.clone_this()));
         }
         let init = if init.is_undefined() {
             HeadersInit(Ok(None))
@@ -954,29 +1178,37 @@ impl Headers {
         };
         let structure = new_target.structure(cx)?;
         let list = (init.validate(&cx.heap)?).unwrap_or_else(HeadersRef::create_empty);
-        let reported_size = list.memory_cost();
-        Ok(structure.create(
-            &cx.heap,
-            Self {
-                list,
-                reported_size,
-            },
-        ))
+        Ok(Self::create(cx, structure, list))
+    }
+
+    /// For a list that nothing else holds.
+    fn create<'a>(
+        cx: &mut JsScope<'a>,
+        structure: JsStructure<'a, Self>,
+        list: HeadersRef,
+    ) -> JsWrapper<'a, Self> {
+        let allocated = list.allocated_cost();
+        let this_value = structure.create(&cx.heap, Self::unreported(list));
+        Self::start_reporting(this_value, &cx.heap, allocated);
+        this_value
     }
 
     pub(crate) fn append<'a>(
         &self,
+        this_value: JsWrapper<'a, Self>,
         heap: &JsHeap<'a>,
         name: WTFString,
         value: WTFString,
     ) -> Result<'a, ()> {
         let known = HTTPHeaderName::find(name.to_encoded_slice());
-        let result = heap.unless_thrown(|| self.list.append(known, (name, value)))?;
-        result.map_err(|it| it.into_error(heap))
+        let result = heap.unless_thrown(|| self.list.append(known, (name, value)));
+        self.report_growth(heap, this_value);
+        result?.map_err(|it| it.into_error(heap))
     }
 
     pub(crate) fn set<'a>(
         &self,
+        this_value: JsWrapper<'a, Self>,
         heap: &JsHeap<'a>,
         name: WTFString,
         value: WTFString,
@@ -990,8 +1222,9 @@ impl Headers {
             }
             self.list.set_valid(name, value);
             Ok(())
-        })?;
-        result.map_err(|it| it.into_error(heap))
+        });
+        self.report_growth(heap, this_value);
+        result?.map_err(|it| it.into_error(heap))
     }
 
     pub(crate) fn delete<'a>(&self, heap: &JsHeap<'a>, name: Text<'a>) -> Result<'a, ()> {

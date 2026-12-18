@@ -307,24 +307,45 @@ describe.each(["compileStreaming", "instantiateStreaming"] as const)(
 
     // The head and a body that does not decode arrive in one read, so fetch() resolves with a
     // Response whose body has failed already. The check makes the error of that body.
-    test.each(runners)("a Response whose body failed before the call, called from $from", async ({ run }) => {
-      using server = Bun.listen({
-        hostname: "127.0.0.1",
-        port: 0,
-        socket: {
-          data(socket) {
-            socket.end(
-              "HTTP/1.1 200 OK\r\nContent-Type: application/wasm\r\nContent-Encoding: gzip\r\nContent-Length: 16\r\nConnection: close\r\n\r\nthis is not gzip",
-            );
-          },
+    const sendsABodyThatDoesNotDecode = {
+      hostname: "127.0.0.1",
+      port: 0,
+      socket: {
+        data(socket: { end(data: string): unknown }) {
+          socket.end(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/wasm\r\nContent-Encoding: gzip\r\nContent-Length: 16\r\nConnection: close\r\n\r\nthis is not gzip",
+          );
         },
-      });
+      },
+    };
+
+    test.each(runners)("a Response whose body failed before the call, called from $from", async ({ run }) => {
+      using server = Bun.listen(sendsABodyThatDoesNotDecode);
       const response = await fetch(`http://127.0.0.1:${server.port}/`);
       const caught = await rejectionOf(run, response);
 
       expect(caught).toBeInstanceOf(TypeError);
       expect(caught.code).toBe("ZlibError");
       expect(caught.stack).toMatch(listsTheAwaitingFunctions);
+    });
+
+    // The Response keeps the error of its body. A second call must not get it with the frames of the first.
+    test("a second call with a Response whose body failed gets an error of its own", async () => {
+      using server = Bun.listen(sendsABodyThatDoesNotDecode);
+      const response = await fetch(`http://127.0.0.1:${server.port}/`);
+      const first = await rejectionOf(runners[0].run, response);
+      async function secondCaller() {
+        await WebAssembly[method](response);
+      }
+      const second = await secondCaller().catch(error => error);
+
+      expect(first.code).toBe("ZlibError");
+      expect(second).not.toBe(first);
+      expect({ code: second.code, message: second.message }).toEqual({
+        code: "ERR_WEBASSEMBLY_RESPONSE",
+        message: "WebAssembly response body has already been used",
+      });
+      expect(second.stack).toMatch(/^TypeError: .*\n {4}at async secondCaller \(/);
     });
 
     // An error that the program made keeps the frames that it has.

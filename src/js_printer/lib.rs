@@ -1716,6 +1716,13 @@ impl ExprFlag {
     }
 }
 
+/// For the key "#secret" => "#e", whether the source map has the name "#secret" as well as its position.
+#[derive(Clone, Copy)]
+enum PrivateKeyMapping {
+    WithName,
+    WithoutName,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ClauseItemAs {
     Import,
@@ -2775,16 +2782,8 @@ pub(crate) mod __gated_printer {
                     continue;
                 }
 
-                if unnamed_field == Some(i)
-                    && let Some(mut key) = item.key
-                {
-                    // Map the key here. Without a location, `print_property` adds no name to it.
-                    self.add_source_mapping(key.loc);
-                    key.loc = bun_ast::Loc::EMPTY;
-                    self.print_property(&G::Property {
-                        key: Some(key),
-                        ..*item
-                    });
+                if unnamed_field == Some(i) {
+                    self.print_property_with(item, PrivateKeyMapping::WithoutName);
                 } else {
                     self.print_property(item);
                 }
@@ -5568,7 +5567,11 @@ pub(crate) mod __gated_printer {
             }
         }
 
-        pub(crate) fn print_property(&mut self, item_in: &G::Property) {
+        pub(crate) fn print_property(&mut self, item: &G::Property) {
+            self.print_property_with(item, PrivateKeyMapping::WithName);
+        }
+
+        fn print_property_with(&mut self, item_in: &G::Property, private_key: PrivateKeyMapping) {
             let mut item = *item_in;
             if self.dialect != Dialect::Json {
                 if item.kind == G::PropertyKind::Spread {
@@ -5684,7 +5687,13 @@ pub(crate) mod __gated_printer {
             match &key.data {
                 ExprData::EPrivateIdentifier(priv_) => {
                     debug_assert!(self.dialect != Dialect::Json);
-                    self.print_symbol_at(key.loc, priv_.ref_);
+                    match private_key {
+                        PrivateKeyMapping::WithName => self.print_symbol_at(key.loc, priv_.ref_),
+                        PrivateKeyMapping::WithoutName => {
+                            self.add_source_mapping(key.loc);
+                            self.print_symbol(priv_.ref_);
+                        }
+                    }
                 }
                 ExprData::EString(key_str) => {
                     let key_str = key_str.flattened(self.bump);

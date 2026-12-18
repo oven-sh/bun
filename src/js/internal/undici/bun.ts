@@ -2,7 +2,8 @@
 const upstream = require("internal/undici/upstream");
 const AsyncContextFrame = require("internal/async_context_frame");
 const errors = upstream.core_errors();
-const { kBody, kClients, kClose, kClosed, kDestroy, kDestroyed, kDispatch, kUrl } = upstream.core_symbols();
+const { kBody, kClients, kClose, kClosed, kDestroy, kDestroyed } = upstream.core_symbols();
+const { kDispatch, kOriginless, kResume, kUrl } = upstream.core_symbols();
 const { kHttpProxyAgent, kHttpsProxyAgent, kNoProxyAgent } = upstream.core_symbols();
 const { kMockAgent } = upstream.mock_mock_symbols();
 
@@ -157,7 +158,7 @@ function adopt(Base: new (...args: any[]) => any, at: number) {
         for (let j = 0; $isArray(some) && j < some.length; j++) $arrayPush(interceptors, some[j]);
       }
       if (level >= 0) options.interceptors = undefined;
-      if (!at) tidy(options, Base.name);
+      if (!at) tidy(options);
       options.requestTls &&= own(options.requestTls);
       options.proxyTls &&= own(options.proxyTls);
       super(args[0], args[1]);
@@ -165,14 +166,18 @@ function adopt(Base: new (...args: any[]) => any, at: number) {
       // No private fields: `this` can be a Proxy or an heir of the dispatcher.
       const agent: any = this;
       const frame = AsyncContextFrame.currentGraphFrame();
-      let next = (opts: any, handler: unknown) => {
-        if ($getByIdDirect(opts, "__bunFetch") && this[kNative]?.dispatch(opts, handler)) return true;
-        // As in node:http, a connection belongs to the Bun.ModuleGraph that made its dispatcher.
-        if (AsyncContextFrame.graphOf(frame) === AsyncContextFrame.currentGraph())
-          return super[kDispatch](opts, handler);
-        return AsyncContextFrame.run(frame, super[kDispatch], this, opts, handler);
-      };
-      for (let i = interceptors.length; i--;) next = interceptors[i](wrapDispatch(next));
+      // As in node:http, a connection belongs to the Bun.ModuleGraph that made its dispatcher.
+      const asOwner = (method: any, a: unknown, b?: unknown) =>
+        AsyncContextFrame.graphOf(frame) === AsyncContextFrame.currentGraph()
+          ? method.$call(this, a, b)
+          : AsyncContextFrame.run(frame, method, this, a, b);
+      const resume = agent[kResume];
+      if (resume) agent[kResume] = (isSync: unknown) => asOwner(resume, isSync);
+      let next = (opts: any, handler: unknown) =>
+        ($getByIdDirect(opts, "__bunFetch") && this[kNative]?.dispatch(opts, handler)) ||
+        asOwner(super[kDispatch], opts, handler);
+      const origin = agent[kOriginless] ? null : agent[kUrl]?.origin;
+      for (let i = interceptors.length; i--;) next = interceptors[i](wrapDispatch(next), origin);
       agent[kDispatch] = (opts: any, handler: unknown) => {
         const max = opts.maxRedirections ?? options.maxRedirections;
         return max ? redirect(next, max, { origin: agent[kUrl]?.origin, ...opts }, handler) : next(opts, handler);
@@ -210,7 +215,7 @@ function endsScheme(text: string, isSecure?: boolean) {
 }
 
 /** For the options of Agent, ProxyAgent and EnvHttpProxyAgent. */
-function tidy(options: any, name: string) {
+function tidy(options: any) {
   // undici's Client throws on these.
   options.keepAlive = options.socketTimeout = options.requestTimeout = undefined;
   options.idleTimeout = options.maxKeepAliveTimeout = undefined;
@@ -224,12 +229,6 @@ function tidy(options: any, name: string) {
   if (typeof uri === "string" && uri) {
     options.uri = endsScheme(uri) ? "" : "http://";
     for (let i = 0; i < uri.length; i++) options.uri += uri[i] === "\\" ? "%5C" : uri[i];
-  }
-  if (name === "EnvHttpProxyAgent") {
-    // The same TLS options for the origin with a proxy and without.
-    const { connect, requestTls, tls } = options;
-    if (connect || requestTls || tls) options.requestTls = { ...tls, ...requestTls, ...connect };
-    if (!$isCallable(connect)) options.connect = options.requestTls;
   }
 }
 

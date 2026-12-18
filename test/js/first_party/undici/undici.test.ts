@@ -910,11 +910,15 @@ describe("undici dispatchers", () => {
       relay(socket, +req.url.split(":").at(-1), "HTTP/1.1 200 OK\r\n\r\n");
     });
   const socks5 = (socket: net.Socket) =>
-    socket.once("data", () => {
-      socket.write(Buffer.from([5, 0]));
-      socket.once("data", ask =>
-        relay(socket, ask.readUInt16BE(ask.length - 2), Buffer.from([5, 0, 0, 1, 0, 0, 0, 0, 0, 0])),
-      );
+    socket.once("data", async methods => {
+      const answer = async (...bytes: number[]) => (socket.write(Buffer.from(bytes)), (await once(socket, "data"))[0]);
+      const hasLogin = methods.includes(2, 2);
+      let ask = await answer(5, hasLogin ? 2 : 0);
+      if (hasLogin) {
+        tunnels.push(ask.latin1Slice(2, 2 + ask[1]) + ":" + ask.latin1Slice(3 + ask[1]));
+        ask = await answer(1, 0);
+      }
+      relay(socket, ask.readUInt16BE(ask.length - 2), Buffer.from([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]));
     });
 
   const upgraded = "HTTP/1.1 101 OK\r\nconnection: upgrade\r\nupgrade: x\r\n\r\nup";
@@ -990,6 +994,8 @@ describe("undici dispatchers", () => {
           () => new undici.ProxyAgent({ uri: "${secureProxy.origin}", requestTls: tls, proxyTls: { ca } }),
           () => new undici.ProxyAgent({ uri: "https://${host}:${secureProxy.port}", requestTls: open, proxyTls: ${given} }),
           () => new undici.Socks5ProxyAgent("${socks.origin}", { requestTls: tls }),
+          () => new undici.EnvHttpProxyAgent({ noProxy: "*", tls: ${given} }),
+          () => new undici.EnvHttpProxyAgent({ noProxy: "", httpsProxy: "${proxy.origin}", requestTls: tls }),
         ]) {
           Object.prototype.connect = open;
           const dispatcher = make();
@@ -998,7 +1004,7 @@ describe("undici dispatchers", () => {
           console.log(await ${send}.then(() => "resolved", function code(error) { return error.cause ? code(error.cause) : error.code; }));
           await dispatcher.destroy();
         }`;
-      const lines = Array(9).fill(expected);
+      const lines = Array(11).fill(expected);
       expect(await run(script, { NODE_NO_WARNINGS: "1" })).toEqual({ lines, exitCode: 0 });
     });
 
@@ -1137,6 +1143,115 @@ describe("undici dispatchers", () => {
       await agent.close();
     });
 
+    it.each(["ProxyAgent", "Socks5ProxyAgent"])("%s decodes the credentials for SOCKS likewise", async name => {
+      tunnels = [];
+      const agent = new undici[name](`socks5://u%e9%40:100%sure@127.0.0.1:${socks.port}`);
+      await json(agent).finally(() => agent.close());
+      expect(tunnels).toEqual(["u\xe9@:100%sure"]);
+    });
+
+    describe("an abort before the request starts", () => {
+      const origin = "http://a.test";
+      /** No lookup answers. */
+      function stuck(options?: object) {
+        const { promise: asked, resolve } = Promise.withResolvers();
+        const lookup = jest.fn(resolve);
+        return { agent: new undici.Agent({ connect: { lookup }, ...options }), asked, lookup };
+      }
+      const mine = new Error("mine");
+
+      it.each([
+        [mine, "Error"],
+        [undefined, 20],
+        ["", "UND_ERR_ABORTED"],
+        [0, "UND_ERR_ABORTED"],
+      ])("rejects at once: %p", async (reason, expected) => {
+        const [{ agent, asked }, controller] = [stuck(), new AbortController()];
+        const send = () => [
+          get(agent, { origin, signal: controller.signal }),
+          request(origin, { dispatcher: agent, signal: controller.signal }),
+          undici.stream(origin, { dispatcher: agent, signal: controller.signal }, () => new PassThrough()),
+        ];
+        const pending = send().map(codeOf);
+        await asked;
+        controller.abort(reason);
+        expect(await Promise.all([...pending, ...send().map(codeOf)])).toEqual(Array(6).fill(expected));
+        await agent.destroy();
+      });
+
+      it.each([undefined, 1])("frees the origin, connections: %p", async connections => {
+        const [{ agent, asked }, controller] = [stuck({ maxOrigins: 1, connections }), new AbortController()];
+        const pending = codeOf(get(agent, { origin, signal: controller.signal }));
+        await asked;
+        controller.abort();
+        await Promise.all([pending, once(agent, "connectionError")]);
+        expect(await codeOf(get(agent))).toBe("resolved");
+        await agent.destroy();
+      });
+
+      const legacy = ["onConnect", "onHeaders", "onData", "onComplete", "onError"];
+      it.each<[string, () => Function]>([
+        ["decompress()", undici.interceptors.decompress],
+        ["cache()", undici.interceptors.cache],
+        [
+          "an interceptor of undici 6",
+          () => (dispatch: Function) => (opts: object, handler: any) =>
+            dispatch(opts, Object.fromEntries(legacy.map(name => [name, handler[name].bind(handler)]))),
+        ],
+      ])("is not retried over %s", async (_, interceptor) => {
+        const [{ agent, asked, lookup }, controller] = [stuck(), new AbortController()];
+        const retries = new undici.RetryAgent(agent.compose(interceptor()), { minTimeout: 1 });
+        const pending = get(retries, { origin, signal: controller.signal }).catch((error: unknown) => error);
+        await asked;
+        controller.abort(mine);
+        expect([await pending, lookup.mock.calls.length]).toEqual([mine, 1]);
+        await agent.destroy();
+      });
+
+      it("has an error, also from pipeline()", async () => {
+        const [{ agent, asked }, heard] = [stuck(), jest.fn()];
+        const { signal } = new AbortController();
+        const pipeline = agent.pipeline({ origin, path: "/", method: "GET", signal }, () => {});
+        await asked;
+        diagnosticsChannel.subscribe("undici:request:error", heard);
+        pipeline.on("error", () => {}).destroy();
+        diagnosticsChannel.unsubscribe("undici:request:error", heard);
+        expect(heard.mock.calls.map(([{ error }]) => error?.code)).toEqual(["UND_ERR_ABORTED"]);
+        await agent.destroy();
+      });
+
+      it("leaves the next connection to the ModuleGraph of the Client", async () => {
+        const { promise: asked, resolve } = Promise.withResolvers();
+        const lookup = jest.fn((_, __, done) => setImmediate(done, null, [{ address: "127.0.0.1", family: 4 }]));
+        lookup.mockImplementationOnce(resolve as any);
+        const client = new undici.Client(`https://localhost:${secure.port}`, { connect: { ca, lookup } });
+        const graph = new Bun.ModuleGraph();
+        const controller = graph.run(() => new AbortController());
+        graph.run(() => void get(client, { servername: "a.test", signal: controller.signal }).catch(() => {}));
+        const response = codeOf(get(client));
+        await asked;
+        graph.run(() => controller.abort());
+        graph.dispose();
+        expect(await response).toBe("resolved");
+        await client.destroy();
+      });
+    });
+
+    it("a cache in `interceptors` goes by the origin of its Pool", async () => {
+      await using other = await listen(
+        http.createServer((req, res) => {
+          if (req.url === "/") res.writeHead(302, { location: plain.origin + "/asset" }).end();
+          else res.writeHead(200, { "cache-control": "max-age=60" }).end("{}");
+        }),
+      );
+      const cache = undici.interceptors.cache({ store: new undici.cacheStores.MemoryCacheStore() });
+      const pool = new undici.Pool(other.origin, { maxRedirections: 1, interceptors: { Pool: [cache] } });
+      const agent = new undici.Agent().compose(cache);
+      expect(await json(pool, { origin: other.origin })).toEqual({});
+      expect(await json(agent, { path: "/asset" })).toMatchObject({ url: "/asset" });
+      await Promise.all([pool.destroy(), agent.destroy()]);
+    });
+
     // What a copy of undici in a bundle passes.
     class ForeignFormData extends Map<string, unknown> {
       [Symbol.toStringTag] = "FormData";
@@ -1201,6 +1316,17 @@ describe("undici dispatchers", () => {
       });
     });
 
+    it.each([
+      ["of the request", {}, { maxRedirections: 1 }],
+      ["of the agent", { maxRedirections: 1 }, {}],
+    ])("the server name does not go to another origin with the redirects %s", async (_, options, more) => {
+      const lookup = (_: string, __: object, done: Function) => done(null, [{ address: "127.0.0.1", family: 4 }]);
+      const agent = new undici.Agent({ connect: { ca, lookup }, ...options });
+      const path = "/to?url=" + encodeURIComponent(`https://a.test:${secure.port}/`);
+      const response = get(agent, { origin: secure.origin, path, servername: "localhost", ...more });
+      expect(await codeOf(response).finally(() => agent.destroy())).toBe("ERR_TLS_CERT_ALTNAME_INVALID");
+    });
+
     it.concurrent.each([
       ["https:", () => secureProxy],
       ["socks5: over TLS", () => secureSocks],
@@ -1224,7 +1350,7 @@ describe("undici dispatchers", () => {
     });
 
     it.concurrent("a tunnel checks the certificate against an address in place of a server name", async () => {
-      // The SOCKS proxy goes by the port. 127.0.0.1 and localhost are in the certificate.
+      // The SOCKS proxy goes by the port. 127.0.0.1, ::1 and localhost are in the certificate.
       const script = `
         const { ProxyAgent } = require("undici"), ca = ${JSON.stringify(ca)};
         const get = (uri, address, servername) => new ProxyAgent({ uri, requestTls: { ca, servername } })
@@ -1232,12 +1358,14 @@ describe("undici dispatchers", () => {
           .then(res => console.log(res.statusCode) ?? res.body.dump(), error => console.log(error.code));
         (async () => {
           await get("${socks.origin}", "127.0.0.1");
+          await get("${socks.origin}", "[::1]");
           await get("${socks.origin}", "192.0.2.1");
+          await get("${socks.origin}", "[2001:db8::1]");
           await get("${proxy.origin}", "localhost", "192.0.2.1");
           Object.defineProperty(Object.prototype, "host", { get: () => "localhost", set() {} });
           await get("${socks.origin}", "192.0.2.1");
         })();`;
-      const lines = ["200", ...Array(3).fill("ERR_TLS_CERT_ALTNAME_INVALID")];
+      const lines = ["200", "200", ...Array(4).fill("ERR_TLS_CERT_ALTNAME_INVALID")];
       expect(await run(script, { NODE_NO_WARNINGS: "1" })).toEqual({ lines, exitCode: 0 });
     });
 
@@ -1721,11 +1849,12 @@ describe("undici dispatchers", () => {
       });
 
       const retry = { minTimeout: 1, methods: ["POST"] };
-      it.each<[string, number, () => object]>([
-        ["RetryAgent", 503, () => new undici.RetryAgent(new Agent(), retry)],
-        ["retry()", 503, () => new Agent().compose(undici.interceptors.retry(retry))],
-        ["redirect()", 307, () => wrap(new Agent().compose(undici.interceptors.redirect()), { maxRedirections: 2 })],
-      ])("sends the whole body each time that %s asks, on one connection", async (_, status, make) => {
+      const redirects = () => wrap(new Agent().compose(undici.interceptors.redirect()), { maxRedirections: 2 });
+      it.each<[string, number, string, () => object]>([
+        ["RetryAgent", 503, "UND_ERR_REQ_RETRY", () => new undici.RetryAgent(new Agent(), retry)],
+        ["retry()", 503, "UND_ERR_REQ_RETRY", () => new Agent().compose(undici.interceptors.retry(retry))],
+        ["redirect()", 307, "TypeError", redirects],
+      ])("sends the whole body each time that %s asks, on one connection", async (_, status, spent, make) => {
         let seen: string[] = [];
         await using server = await listen(
           http.createServer(async (req, res) => {
@@ -1739,6 +1868,14 @@ describe("undici dispatchers", () => {
           expect(seen).toEqual(Array(3).fill(await new Response(body).text()));
         }
         expect(server.sockets.size).toBe(1);
+
+        // Nothing is left of a stream.
+        seen = [];
+        const body = Readable.from(["a"]);
+        expect([await codeOf(fetch(server.origin, { method: "POST", body, dispatcher: make() })), seen]).toEqual([
+          spent,
+          ["a"],
+        ]);
       });
 
       it("streams up and down, and waits for a handler that has paused", async () => {

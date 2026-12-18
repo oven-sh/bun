@@ -57,11 +57,11 @@ describe("jsdom 31 sends with a dispatcher of undici", () => {
       request.open(method, path);
       request.send(body);
       await once(request, "loadend");
-      return [request.status, request.responseText];
+      return [request.status, request.getResponseHeader("content-encoding"), request.responseText];
     };
     expect([await send("POST", "/echo", "body"), await send("GET", "/")]).toEqual([
-      [200, "POST body"],
-      [200, expect.stringContaining("<h1>page</h1>")],
+      [200, null, "POST body"],
+      [200, "gzip", expect.stringContaining("<h1>page</h1>")],
     ]);
   });
 });

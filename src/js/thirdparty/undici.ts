@@ -29,7 +29,7 @@ function dispatcherOf(options: any) {
   return dispatcher === ({} as any).dispatcher ? undefined : dispatcher;
 }
 
-// https://github.com/nodejs/undici/blob/v8.12.4/index.js#L74-L119
+// https://github.com/nodejs/undici/blob/v8.14.1/index.js#L74-L119
 function resolve(url: any, opts: any) {
   const util = require("internal/undici/upstream").core_util();
   if (!url || (typeof url !== "string" && typeof url !== "object")) throw invalidArgument("invalid url");

@@ -4,10 +4,20 @@ Late: a file or a module loads when it is used, not with the first `new Agent()`
 Own: what script has put on Object.prototype is no option, as for Bun's fetch().
 5 to 7: packages that were written for these versions get this module too.
 
+pipeline() aborts without a reason.
+--- a/lib/api/abort-signal.js
++++ b/lib/api/abort-signal.js
+@@ -69,3 +69,4 @@
+   let installed = null
+-  return (cancel) => {
++  return (remove) => {
++    const cancel = (reason) => remove(reason || new RequestAbortedError())
+     if (handler.reason) {
+
 request() has formData() with any dispatcher.
 --- a/lib/api/readable.js
 +++ b/lib/api/readable.js
-@@ -224,4 +224,3 @@
+@@ -236,4 +236,3 @@
    async formData () {
 -    // TODO: Implement.
 -    throw new NotSupportedError()
@@ -89,7 +99,7 @@ Late. The controller is for the callbacks of 5 to 7.
  } = require('./util')
 -const { channels } = require('./diagnostics.js')
  const { headerNameLowerCasedRecord } = require('./constants')
-@@ -97,2 +96,6 @@
+@@ -99,2 +98,6 @@
  class Request {
 +  static Controller = RequestController
 +  static kResume = kResume
@@ -115,12 +125,12 @@ Late. 5 to 7: the Blob of another library is a Blob.
 -const { tree } = require('./tree')
 +const tree = { lookup: (name) => require('./tree').tree.lookup(name) }
  
-@@ -87,3 +86,3 @@
+@@ -90,3 +89,3 @@
  function isBlobLike (object) {
 -  return object instanceof Blob
 +  return object instanceof Blob || (/^(Blob|File)$/.test(object?.[Symbol.toStringTag]) && typeof (object.stream ?? object.arrayBuffer) === 'function')
  }
-@@ -367,3 +366,3 @@
+@@ -370,3 +369,3 @@
    if (typeof stream.destroy === 'function') {
 -    if (Object.getPrototypeOf(stream).constructor === IncomingMessage) {
 +    if (Object.getPrototypeOf(stream).constructor.name === 'IncomingMessage') {
@@ -147,19 +157,19 @@ Late.
 The check of an idle socket has to come after a poll.
 --- a/lib/dispatcher/client-h1.js
 +++ b/lib/dispatcher/client-h1.js
-@@ -1099,3 +1099,4 @@
+@@ -1102,3 +1102,4 @@
    // return immediately — the hybrid those issues asked for.
 -  socket[kIdleSocketValidationTimeout] = setImmediate(() => {
 +  // After a timer Bun runs immediates before it polls. The second one comes after.
 +  socket[kIdleSocketValidationTimeout] = setImmediate(() => { socket[kIdleSocketValidationTimeout] = setImmediate(() => {
      socket[kIdleSocketValidationTimeout] = null
-@@ -1106,3 +1107,3 @@
+@@ -1109,3 +1110,3 @@
      }
 -  })
 +  }) })
  }
 
-Late. Own. 5 to 7: `throwOnError` is no error.
+Late. Own. 5 to 7: `throwOnError` is no error. An Agent lets go of an origin when it hears that the connection failed or closed.
 --- a/lib/dispatcher/client.js
 +++ b/lib/dispatcher/client.js
 @@ -4,3 +4,3 @@
@@ -167,16 +177,23 @@ Late. Own. 5 to 7: `throwOnError` is no error.
 -const http = require('node:http')
 +const http = { get maxHeaderSize () { return $bindgen('node_http_binding.bind.ts', 'getMaxHTTPHeaderSize')() } }
  const util = require('../core/util.js')
-@@ -60,3 +60,3 @@
+@@ -61,3 +61,3 @@
  const connectH1 = require('./client-h1.js')
 -const connectH2 = require('./client-h2.js')
 +const connectH2 = (client, socket) => require('./client-h2.js')(client, socket)
  
-@@ -408,3 +408,3 @@
+@@ -413,3 +413,3 @@
    [kDispatch] (opts, handler) {
 -    const request = new Request(this[kUrl].origin, opts, handler)
 +    const request = new Request(this[kUrl].origin, { __proto__: null, ...opts, throwOnError: null }, handler)
  
+@@ -531,3 +531,5 @@
+   if (cancel !== null && client[kSize] === 0) {
+-    cancel(new InformationalError('no request waits for this connection'))
++    const err = new InformationalError('no request waits for this connection')
++    cancel(err)
++    client.emit('connectionError', client[kUrl], [client], err)
+   }
 
 Late. 5 to 7: their handlers, and `dispatcher` in the options is no error.
 --- a/lib/dispatcher/dispatcher-base.js
@@ -186,7 +203,7 @@ Late. 5 to 7: their handlers, and `dispatcher` in the options is no error.
 -const buffer = require('node:buffer')
 +const buffer = { get kStringMaxLength () { return require('node:buffer').kStringMaxLength } }
  const Dispatcher = require('./dispatcher')
-@@ -167,2 +167,5 @@
+@@ -176,2 +176,5 @@
  
 +    handler = require('../bun').wrapHandler(handler)
 +    if (opts?.dispatcher) opts = { ...opts, dispatcher: null }
@@ -196,7 +213,7 @@ Late. 5 to 7: their handlers, and `dispatcher` in the options is no error.
 Late: index.js assigns these five. 5 to 7: their handlers, `throwOnError` and `maxRedirections`.
 --- a/lib/dispatcher/dispatcher.js
 +++ b/lib/dispatcher/dispatcher.js
-@@ -5,2 +5,8 @@
+@@ -6,2 +6,8 @@
  class Dispatcher extends EventEmitter {
 +  request (opts, callback) { return require('../api/api-request').$call(require('../bun').withLegacyOptions(this, opts), opts, callback) }
 +  stream (opts, factory, callback) { return require('../api/api-stream').$call(require('../bun').withLegacyOptions(this, opts), opts, factory, callback) }
@@ -205,7 +222,7 @@ Late: index.js assigns these five. 5 to 7: their handlers, `throwOnError` and `m
 +  connect (opts, callback) { return require('../api/api-connect').$call(require('../bun').withLegacyOptions(this, opts), opts, callback) }
 +
    dispatch () {
-@@ -40,2 +46,4 @@
+@@ -47,2 +53,4 @@
        }
 +
 +      dispatch = require('../bun').wrapDispatch(dispatch)
@@ -220,7 +237,7 @@ Late.
 +const toRawHeaders = (headers) => require('../core/util').toRawHeaders(headers)
  const { kOriginless, kUrl } = require('../core/symbols')
 
-Reads the environment as fetch() does: ALL_PROXY, empty values, the rules of NO_PROXY.
+Own. Reads the environment as fetch() does: ALL_PROXY, empty values, the rules of NO_PROXY.
 --- a/lib/dispatcher/env-http-proxy-agent.js
 +++ b/lib/dispatcher/env-http-proxy-agent.js
 @@ -21,3 +21,7 @@
@@ -232,7 +249,12 @@ Reads the environment as fetch() does: ALL_PROXY, empty values, the rules of NO_
 +    httpProxy ??= envProxyFor('http://') ?? ''
 +    httpsProxy ??= envProxyFor('https://') ?? ''
  
-@@ -79,3 +83,3 @@
+@@ -29,3 +33,3 @@
+     // as-is on direct routes and cannot be applied to the target of a proxy.
+-    const { connect, tls, requestTls } = agentOpts
++    const { connect, tls, requestTls } = opts
+     const connectOpts = typeof connect === 'function' ? undefined : connect
+@@ -97,3 +101,3 @@
      port = Number.parseInt(port, 10) || DEFAULT_PORTS[protocol] || 0
 -    if (!this.#shouldProxy(hostname, port)) {
 +    if (this.#opts.noProxy == null ? require('../bun').isNoProxy(hostname, port) : !this.#shouldProxy(hostname, port)) {
@@ -273,7 +295,7 @@ Late. Takes the credentials that fetch() takes. Keeps its limits for http: origi
 -      this.#client = factory(proxyUrl, { connect })
 +      this.#client = factory(proxyUrl, { ...options, connect })
      } else {
-@@ -80,7 +81,7 @@
+@@ -79,7 +80,7 @@
        origin,
 -      path = '/',
 -      headers = {}
@@ -284,7 +306,7 @@ Late. Takes the credentials that fetch() takes. Keeps its limits for http: origi
 -    opts.path = origin + path
 +    opts = { ...opts, path: origin + path }
  
-@@ -140,6 +141,4 @@
+@@ -143,6 +144,4 @@
        this[kProxyHeaders]['proxy-authorization'] = opts.token
 -    } else if (username && password) {
 -      this[kProxyHeaders]['proxy-authorization'] = `Basic ${Buffer.from(`${decodeURIComponent(username)}:${decodeURIComponent(password)}`).toString('base64')}`
@@ -293,16 +315,16 @@ Late. Takes the credentials that fetch() takes. Keeps its limits for http: origi
 +    } else if (username || password) {
 +      this[kProxyHeaders]['proxy-authorization'] = require('../bun').basicAuthorization(url)
      }
-@@ -148,3 +147,3 @@
+@@ -151,3 +150,3 @@
      const connectHTTP1 = buildConnector({ timeout: connectTimeout, ...opts.proxyTls, allowH2: false })
 -    this[kConnectEndpoint] = buildConnector({ timeout: connectTimeout, ...opts.requestTls })
 +    this[kConnectEndpoint] = buildConnector({ timeout: connectTimeout, allowH2: opts.allowH2, ...opts.requestTls })
      this[kConnectEndpointHTTP1] = buildConnector({ timeout: connectTimeout, ...opts.requestTls, allowH2: false })
-@@ -182,2 +181,3 @@
+@@ -187,2 +186,3 @@
            connect: forwardConnect,
 +          options,
            factory: agentFactory,
-@@ -199,4 +199,5 @@
+@@ -204,4 +204,5 @@
  
 -    this[kAgent] = new Agent({
 +    this[kAgent] = this[require('../bun').kInnerAgent] = new Agent({
@@ -310,10 +332,14 @@ Late. Takes the credentials that fetch() takes. Keeps its limits for http: origi
 +      [require('../bun').kProxy]: { opts, protocol, url: origin, headers: this[kProxyHeaders], respectNoProxy: false },
        factory,
 
-Own.
+Own. Decodes credentials as ProxyAgent does.
 --- a/lib/dispatcher/socks5-proxy-agent.js
 +++ b/lib/dispatcher/socks5-proxy-agent.js
-@@ -79,3 +79,3 @@
+@@ -43,2 +43,3 @@
+   constructor (proxyUrl, options = {}) {
++    const decodeURIComponent = require('node:querystring').unescapeBuffer
+     super(options)
+@@ -80,3 +81,3 @@
      }
 -    this[kRequestTls] = requestTls
 +    this[kRequestTls] = { __proto__: null, ...requestTls }
@@ -322,16 +348,25 @@ Own.
 5 to 7: `maxRedirections` may come back to a URL. A Location in UTF-8 is read as UTF-8.
 --- a/lib/handler/redirect-handler.js
 +++ b/lib/handler/redirect-handler.js
-@@ -101,3 +101,3 @@
+@@ -107,3 +107,3 @@
        ? null
 -      : headers.location || null
 +      : require('../bun').decodeLocation(headers.location) || null
  
-@@ -145,3 +145,3 @@
+@@ -152,3 +152,3 @@
      const redirectUrlString = `${origin}${path}`
 -    for (const historyUrl of this.history) {
 +    for (const historyUrl of this.mayComeBack ? [] : this.history) {
        if (historyUrl.toString() === redirectUrlString) {
+
+Not every handler passes on the controller of a request that was aborted before it started.
+--- a/lib/handler/retry-handler.js
++++ b/lib/handler/retry-handler.js
+@@ -611,3 +611,3 @@
+     // the consumer aborted it to decide retry-vs-propagate.
+-    if (controller?.aborted || isDisturbed(this.opts.body) || (this.headersSent && (!this.resume || !this.retryOpts.resume))) {
++    if (controller?.aborted || this.opts.signal?.aborted || isDisturbed(this.opts.body) || (this.headersSent && (!this.resume || !this.retryOpts.resume))) {
+       this.handler.onResponseError?.(this.controllerProxy, err)
 
 Tells its Agent, which has the mocks among its clients. 5 to 7: `maxRedirections`.
 --- a/lib/mock/mock-agent.js
@@ -372,7 +407,7 @@ The shared timer belongs to no Bun.ModuleGraph, and each timeout runs in the one
  class FastTimer {
 +  _frame = AsyncContextFrame.currentGraphFrame();
    [kFastTimer] = true
-@@ -295,3 +299,3 @@
+@@ -295,3 +298,3 @@
      // better resolution.
 -    if (!fastNowTimeout || fastTimers.length === 1) {
 +    if (!fastNowTimeout || fastNowTimeout._destroyed || fastTimers.length === 1) {

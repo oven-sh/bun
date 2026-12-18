@@ -41,6 +41,8 @@ const rewrites: [files: RegExp, from: RegExp, to: string][] = [
     "{ deref: () => socket }$1; socket.once('close', clearConnectTimeout)",
   ],
   [/^core\/request$/, /(?<= |\()channels\./g, "this.channels?."],
+  // After abort("") or abort(0), request() would resolve without a response.
+  [/^api\//, /\?\?(?= new RequestAbortedError)/g, "||"],
   // As in Node.js, fake timers drive these delays. src/codegen/replacements.ts takes the bare names out of their reach.
   [/^(mock\/mock-utils|handler\/retry-handler)$/, /(?<![.\w])(set|clear)Timeout\(/g, "globalThis.$&"],
   // One for all files, below: node:assert takes 0.8 ms to load.

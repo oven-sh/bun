@@ -693,32 +693,41 @@ impl RunCommand {
 
             let image_path = win::exe_path_w();
             // A hard link has no target to read back, so compare file identity instead.
-            let image_stat = bun_sys::File::openat_os_path(
+            let image = bun_sys::File::openat_os_path(
                 bun_sys::Fd::cwd(),
                 image_path,
                 bun_sys::O::RDONLY,
                 0,
             )
-            .and_then(|image| image.stat())
+            .and_then(|image| Ok((image.stat()?, image)))
             .ok();
-            // As in the POSIX EEXIST branch: a rebuilt bun is a different file.
-            let leads_to_image = |link_path: &bun_paths::OSPath, image: &bun_sys::Stat| {
-                bun_sys::openat_windows(
-                    bun_sys::Fd::cwd(),
-                    link_path,
-                    bun_sys::O::RDONLY | bun_sys::O::NOFOLLOW,
-                    0,
-                )
-                .map(bun_sys::File::from_fd)
-                .and_then(|link| link.stat())
-                .is_ok_and(|link| {
-                    let is_same = link.st_dev == image.st_dev && link.st_ino == image.st_ino;
-                    // A copy has the size and the time of the original.
-                    let of_content =
-                        |it: &bun_sys::Stat| (it.st_size, it.st_mtime, it.st_mtime_nsec);
-                    is_same || of_content(&link) == of_content(image)
-                })
+            // The headers of a program have the time of its link. A copy has the same ones, and so has another install.
+            let have_same_headers = |a: &bun_sys::File, b: &bun_sys::File| {
+                let read = |file: &bun_sys::File| {
+                    let mut headers = [0; 1024];
+                    let len = file.pread_all(&mut headers, 0).ok()?;
+                    Some((len, headers))
+                };
+                read(a).is_some_and(|headers| read(b) == Some(headers))
             };
+            // As in the POSIX EEXIST branch: a rebuilt bun is a different program.
+            let leads_to_image =
+                |link_path: &bun_paths::OSPath, image: &(bun_sys::Stat, bun_sys::File)| {
+                    let (image_stat, image) = image;
+                    bun_sys::openat_windows(
+                        bun_sys::Fd::cwd(),
+                        link_path,
+                        bun_sys::O::RDONLY | bun_sys::O::NOFOLLOW,
+                        0,
+                    )
+                    .map(bun_sys::File::from_fd)
+                    .and_then(|link| Ok((link.stat()?, link)))
+                    .is_ok_and(|(stat, link)| {
+                        (stat.st_dev, stat.st_ino) == (image_stat.st_dev, image_stat.st_ino)
+                            || (stat.st_size == image_stat.st_size
+                                && have_same_headers(&link, image))
+                    })
+                };
             let is_in_lasting_temp_dir = || {
                 bun_resolver::fs::RealFS::lasting_platform_temp_dir().is_some_and(|temp_dir| {
                     dir.dirname() == Some(&bun_paths::OSPath::from(temp_dir)[..])
@@ -744,7 +753,7 @@ impl RunCommand {
                     };
                     match err {
                         win::Win32Error::ALREADY_EXISTS => {
-                            let keep = image_stat
+                            let keep = image
                                 .as_ref()
                                 .is_none_or(|image| leads_to_image(&link_path, image));
                             // In one step: a script that another process starts now finds one of the two. Windows
@@ -768,7 +777,7 @@ impl RunCommand {
                         win::Win32Error::NOT_SAME_DEVICE | win::Win32Error::ACCESS_DENIED
                             if !tried_to_copy && is_in_lasting_temp_dir() =>
                         {
-                            if (image_stat.as_ref())
+                            if (image.as_ref())
                                 .is_some_and(|image| leads_to_image(&link_path, image))
                             {
                                 break;

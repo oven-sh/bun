@@ -1,6 +1,17 @@
 import { $ } from "bun";
 import { describe, expect, it } from "bun:test";
-import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, readdirSync, statSync, utimesSync } from "fs";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  linkSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from "fs";
 import {
   bunEnv as bunEnv_,
   bunExe,
@@ -1653,6 +1664,7 @@ describe.concurrent("bun run", () => {
       "package.json": JSON.stringify({ name: "two", scripts: { v: `node -e "console.log(process.execPath)"` } }),
       "a/.keep": "",
       "b/.keep": "",
+      "rebuilt/.keep": "",
       "temp/.keep": "",
     });
     const installs = ["a", "b"].map(folder => join(String(dir), folder, "bun.exe"));
@@ -1677,9 +1689,24 @@ describe.concurrent("bun run", () => {
       return { folder: dirname(dirname(stdout.trim())).toLowerCase(), stderr, exitCode };
     };
     const found = { folder: temp.toLowerCase(), stderr: '$ node -e "console.log(process.execPath)"\n', exitCode: 0 };
+    const idOf = (file: string) => statSync(file, { bigint: true }).ino;
+    expect(await run(installs[0])).toEqual(found);
+    const [folder] = readdirSync(temp).filter(name => name.startsWith("bun-node"));
+    const node = join(temp, folder, "node.exe");
     for (let round = 0; round < 5; round++) {
       expect(await Promise.all([...installs, ...installs, ...installs].map(run))).toEqual(Array(6).fill(found));
+      // Both are the same build, so one `node.exe` is for both.
+      expect(idOf(node)).toBe(idOf(installs[0]));
     }
+
+    // Another build has another time in its headers, and gets a `node.exe` of its own.
+    const bytes = readFileSync(bunExe());
+    const timeOfLink = bytes.readUInt32LE(0x3c) + 8;
+    bytes.writeUInt32LE((bytes.readUInt32LE(timeOfLink) ^ 1) >>> 0, timeOfLink);
+    const rebuilt = join(String(dir), "rebuilt", "bun.exe");
+    writeFileSync(rebuilt, bytes);
+    expect(await run(rebuilt)).toEqual(found);
+    expect(idOf(node)).toBe(idOf(rebuilt));
   });
 
   // So it is for an account that isn't an administrator's if bun.exe is in Program Files. Windows refuses a hard link to such a file.

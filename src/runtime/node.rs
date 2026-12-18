@@ -59,8 +59,6 @@ pub(crate) mod node_fs_constant;
 
 #[path = "node/util/parse_args.rs"]
 pub(crate) mod parse_args_impl;
-#[path = "node/util/parse_args_utils.rs"]
-pub(crate) mod parse_args_utils;
 #[path = "node/util/validators.rs"]
 pub(crate) mod validators_impl;
 pub(crate) mod util {

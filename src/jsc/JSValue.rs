@@ -2475,7 +2475,7 @@ impl JSValue {
 
     // ── Proxy internals. ───────────────────────────────
     /// Asserts `self` is a `Proxy`.
-    pub(crate) fn get_proxy_internal_field(self, field: ProxyField) -> JSValue {
+    pub fn get_proxy_internal_field(self, field: ProxyField) -> JSValue {
         debug_assert!(self.is_cell() && self.js_type() == JSType::ProxyObject);
         Bun__ProxyObject__getInternalField(self, field as u32)
     }

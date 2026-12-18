@@ -303,13 +303,19 @@ impl Mailbox {
         error: JsLocal<'a>,
     ) -> Completion {
         message.make_thread_shareable();
-        let dispatched = dispatch_error_at_global_scope(cx, &message, error);
+        // The parent's copy of the value is made before the worker's own listeners run, as its message was: a
+        // listener that stops the worker leaves nothing of the value to read.
         let (value, cloned) = match kind {
             WorkerKind::Node => ThrownValue::new(cx, error),
             _ => (None, Ok(())),
         };
+        // As in Node, a stop inside the clone (a getter of the value exits) leaves nothing to report.
+        if !VirtualMachine::get().script_allowed() {
+            return cloned;
+        }
+        let dispatched = dispatch_error_at_global_scope(cx, &message, error);
         self.report(ErrorReport::Uncaught { message, value });
-        dispatched.and(cloned)
+        cloned.and(dispatched)
     }
 
     /// Only the thread itself is left, if there was one.

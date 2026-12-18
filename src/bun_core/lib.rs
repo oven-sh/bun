@@ -576,8 +576,8 @@ pub enum JsError {
     /// Allocation failure; caller must throw an `OutOfMemoryError`.
     OutOfMemory = 1,
     /// The VM has been terminated (a worker's `terminate()` / `process.exit()`), and its
-    /// TerminationException was taken where it unwound past the outermost script frame: nothing is
-    /// pending. Stand down — no more script runs on this VM.
+    /// TerminationException was taken where it unwound past the outermost script frame: no exception
+    /// is pending. Stand down — no more script runs on this VM.
     Terminated = 2,
 }
 

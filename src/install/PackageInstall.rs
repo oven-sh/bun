@@ -9,6 +9,7 @@ use bun_core::{MutableString, ZStr};
 use bun_paths::OSPath;
 use bun_paths::{self as path, OSPathSlice};
 use bun_semver::String as SemverString;
+use bun_sha_hmac::SHA256;
 #[cfg(not(windows))]
 use bun_sys::OpenDirOptions;
 use bun_sys::{self as sys, Dir, EntryKind, Fd, walker_skippable};
@@ -303,19 +304,26 @@ impl StagingPath<'_> {
 
 impl core::fmt::Display for StagingPath<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let seed = match self.1 {
-            Staging::Unlocked(seed) => seed,
-            Staging::Locked | Staging::Off => 0,
+        let mut hasher = SHA256::init();
+        let hash_len = match self.1 {
+            Staging::Unlocked(seed) => {
+                hasher.update(&seed.to_le_bytes());
+                8
+            }
+            Staging::Locked | Staging::Off => 16,
         };
+        hasher.update(self.0);
+        let mut digest = [0; SHA256::DIGEST];
+        hasher.r#final(&mut digest);
         let name_start = strings::last_index_of_char(self.0, b'/').map_or(0, |slash| slash + 1);
         let scope = &self.0[..name_start];
         // Use a hash, because the name itself may already be NAME_MAX bytes long.
         write!(
             f,
-            "{}{}{:016x}",
+            "{}{}{}",
             bstr::BStr::new(scope),
             Self::PREFIX,
-            bun_wyhash::hash_with_seed(seed, self.0)
+            bun_core::fmt::hex_lower(&digest[..hash_len])
         )
     }
 }

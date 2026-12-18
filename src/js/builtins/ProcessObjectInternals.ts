@@ -172,7 +172,7 @@ export function getStdinStream(
     }
   }
 
-  const ReadStream = isTTY ? require("node:tty").ReadStream : require("node:fs").ReadStream;
+  const ReadStream = isTTY ? require("internal/tty/read_stream").getReadStreamOfStdin() : require("node:fs").ReadStream;
   const stream = new ReadStream(null, { fd, autoClose: false });
 
   const originalOn = stream.on;

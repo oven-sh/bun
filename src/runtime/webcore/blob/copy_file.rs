@@ -164,6 +164,11 @@ impl CopyFile {
                     Some(file) => file,
                     None => creating_parents(&mut self.mkdirp, path.as_bytes(), open)?,
                 };
+                // Opening /dev/stdout gives the descriptor of the program, and stat() of that path has another st_dev.
+                #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+                {
+                    is_same_file = is_same_file || bun_sys::fstat(file.fd()).is_ok_and(is_source);
+                }
                 file.into()
             }
         };
@@ -299,8 +304,14 @@ impl CopyFile {
         #[cfg(any(target_os = "macos", target_os = "freebsd"))]
         {
             let mut copied = 0;
-            // The other ways read the source from its start to its end.
-            if !self.opens_destination() || self.offset > 0 || self.max_length != MAX_SIZE {
+            // The other ways read the source from its start to its end, and fcopyfile() cuts the destination to the size of the
+            // source. /dev/stdout keeps what it holds when it is opened.
+            let is_empty = || bun_sys::fstat(dest).is_ok_and(|stat| stat.st_size == 0);
+            if !self.opens_destination()
+                || self.offset > 0
+                || self.max_length != MAX_SIZE
+                || !is_empty()
+            {
                 read_write_loop_capped(src, dest, max_length, &mut copied)?;
                 return Ok(copied);
             }

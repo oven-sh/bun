@@ -325,7 +325,7 @@ const IS_UV_FS_COPYFILE_DISABLED =
   describe("a part of a file", () => {
     const makeBytes = size => Buffer.alloc(size, Buffer.from(Array.from({ length: 251 }, (_, i) => i)));
     // The large one is written in several parts, and has its room reserved on Linux.
-    const sizes = [20_000, 5_000_000];
+    const sizes = [0, 300, 20_000, 5_000_000];
     const slices = [
       [0, 10],
       [10_003, 10_013],
@@ -333,6 +333,8 @@ const IS_UV_FS_COPYFILE_DISABLED =
       [-10],
       [-20, -10],
       [0, -10],
+      [100, -100],
+      [4096, 8192],
       [5, 5],
       [0, 0],
       [19_995, 9_000_000],
@@ -363,7 +365,12 @@ const IS_UV_FS_COPYFILE_DISABLED =
         } finally {
           fs.closeSync(fd);
         }
+        fs.copyFileSync(longer, target);
+        const known = Bun.file(target);
+        expect(known.size).toBe(size + 100);
+        expect(isRight(await write(known, part()))).toEqual(right);
       }
+      if (size < 1000) return;
       expect(await write(target, Bun.file(source).slice(100, 1000).slice(10, 20))).toEqual([
         10,
         bytes.subarray(110, 120),
@@ -504,11 +511,20 @@ const IS_UV_FS_COPYFILE_DISABLED =
       expect(await run(dir, command)).toEqual({ stdout: "first\n" + contents, stderr: "1000" });
     });
 
-    // Elsewhere /dev/stdout opens the file anew.
-    it.skipIf(!isMacOS)("/dev/stdout, a file with a line in it", async () => {
-      using dir = tempDir("bun-write-dev-stdout", { "src.txt": contents });
-      expect(await run(dir, `"$BUN" -e "$SCRIPT" > out.txt`)).toEqual({ stdout: "", stderr: "1000" });
-      expect(fs.readFileSync(join(String(dir), "out.txt"), "utf8")).toStartWith("first\nSSS");
+    // Elsewhere /dev/stdout opens the file anew. The limit is for a Bun that never stops to append a file to itself.
+    it.skipIf(!isMacOS).each([
+      ["a file with a line in it", "> out.txt", "out.txt", "first\n"],
+      ["appended to a longer file", ">> log.txt", "log.txt", Buffer.alloc(5000, "L") + "first\n"],
+      ["appended to the source", ">> src.txt", "src.txt", contents + "first\n"],
+    ])("/dev/stdout, %s", async (_, redirect, name, before) => {
+      using dir = tempDir("bun-write-dev-stdout", {
+        "src.txt": contents,
+        "log.txt": Buffer.alloc(5000, "L").toString(),
+      });
+      const source = name === "src.txt" ? before : contents;
+      const { stdout, stderr } = await run(dir, `ulimit -f 2048; "$BUN" -e "$SCRIPT" ${redirect}`);
+      expect({ stdout, stderr }).toEqual({ stdout: "", stderr: String(source.length) });
+      expect(fs.readFileSync(join(String(dir), name), "utf8")).toBe(before + source);
     });
 
     it("/dev/null", async () => {

@@ -1,23 +1,96 @@
-//! What `mkdir` with mode 0700 and a look at `st_uid` and `st_mode` are on POSIX.
+//! What `mkdir` with mode 0700 and a look at `st_uid` and `st_mode` are on POSIX, and the folder for temporary files.
 
 use core::ffi::{c_int, c_void};
 use core::ptr::null_mut;
 use std::os::windows::io::{AsRawHandle as _, IntoRawHandle as _, OwnedHandle};
 
-use bun_core::WStr;
 use bun_windows_sys::externs as win32;
 use win32::{BOOL, DWORD, HANDLE};
+
+use super::user::profile_directory;
+use crate::Tag;
 
 type PSID = *mut c_void;
 
 const TOKEN_USER: c_int = 1;
+const TOKEN_APP_CONTAINER_SID: c_int = 31;
 const OWNER_AND_DACL: DWORD = 1 | 4;
 const SDDL_REVISION_1: DWORD = 1;
+const CREATOR_OWNER: c_int = 3;
 const LOCAL_SYSTEM: c_int = 22;
 const BUILTIN_ADMINISTRATORS: c_int = 26;
+const CREATOR_OWNER_RIGHTS: c_int = 71;
 const ACCESS_ALLOWED_ACE: u8 = 0;
-const ACCESS_DENIED_ACE: u8 = 1;
-const FILE_FLAG_OPEN_REPARSE_POINT: DWORD = 0x0020_0000;
+const ACCESS_ALLOWED_CALLBACK_ACE: u8 = 9;
+/// `ACCESS_DENIED_ACE_TYPE` and its object, callback and callback object kinds.
+const ACCESS_DENIED_ACES: [u8; 4] = [1, 6, 10, 12];
+
+const INHERIT_ONLY_ACE: u8 = 0x8;
+
+const FILE_ADD_FILE: DWORD = 0x0002;
+const FILE_ADD_SUBDIRECTORY: DWORD = 0x0004;
+const FILE_WRITE_EA: DWORD = 0x0010;
+const FILE_DELETE_CHILD: DWORD = 0x0040;
+const WRITE_DAC: DWORD = 0x0004_0000;
+const WRITE_OWNER: DWORD = 0x0008_0000;
+const GENERIC_ALL: DWORD = 0x1000_0000;
+
+/// What only trusted accounts are to have.
+#[derive(Clone, Copy)]
+struct Rights {
+    mask: DWORD,
+    /// Whether an entry counts that is only for what is made in the folder.
+    counts_inherit_only: bool,
+}
+
+const ANY_RIGHT: Rights = Rights {
+    mask: DWORD::MAX,
+    counts_inherit_only: true,
+};
+/// To change a folder, what is in it or who can access it.
+const RIGHTS_TO_CHANGE: Rights = Rights {
+    mask: RIGHTS_TO_REPLACE_ENTRIES.mask
+        | FILE_ADD_FILE
+        | FILE_ADD_SUBDIRECTORY
+        | FILE_WRITE_EA
+        | win32::FILE_WRITE_ATTRIBUTES
+        | win32::DELETE
+        | win32::GENERIC_WRITE,
+    counts_inherit_only: true,
+};
+/// To rename or remove what others have in a folder.
+const RIGHTS_TO_REPLACE_ENTRIES: Rights = Rights {
+    mask: FILE_DELETE_CHILD | WRITE_DAC | WRITE_OWNER | GENERIC_ALL,
+    counts_inherit_only: false,
+};
+/// The same, or to rename or remove the folder itself.
+const RIGHTS_TO_REPLACE: Rights = Rights {
+    mask: RIGHTS_TO_REPLACE_ENTRIES.mask | win32::DELETE,
+    counts_inherit_only: false,
+};
+
+#[repr(C)]
+struct ServiceSid {
+    revision: u8,
+    count: u8,
+    authority: [u8; 6],
+    numbers: [u32; 6],
+}
+
+/// Owns the folders of Windows.
+static TRUSTED_INSTALLER: ServiceSid = ServiceSid {
+    revision: 1,
+    count: 6,
+    authority: [0, 0, 0, 0, 0, 5],
+    numbers: [
+        80,
+        956_008_885,
+        3_418_522_649,
+        1_831_038_044,
+        1_853_292_631,
+        2_271_478_464,
+    ],
+};
 
 #[repr(C)]
 struct Acl {
@@ -59,6 +132,7 @@ unsafe extern "system" {
     fn GetAce(acl: *mut c_void, index: DWORD, ace: *mut *mut Ace) -> BOOL;
     fn EqualSid(a: PSID, b: PSID) -> BOOL;
     fn IsWellKnownSid(sid: PSID, kind: c_int) -> BOOL;
+    fn IsTokenRestricted(token: HANDLE) -> BOOL;
     fn ConvertSidToStringSidW(sid: PSID, text: *mut *mut u16) -> BOOL;
     fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
         text: *const u16,
@@ -71,7 +145,6 @@ unsafe extern "system" {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn LocalFree(memory: *mut c_void) -> *mut c_void;
-    fn RemoveDirectoryW(path: *const u16) -> BOOL;
 }
 
 /// What the system allocated with `LocalAlloc`.
@@ -84,28 +157,58 @@ impl<T> Drop for Local<T> {
     }
 }
 
-struct User(Box<[u64; 16]>);
+/// What the token says of one SID: a pointer, and behind it the SID itself.
+struct TokenSid(Box<[u64; 16]>);
 
-impl User {
-    fn current() -> Option<User> {
-        let token = super::process_token()?;
-        let mut user = Box::new([0u64; 16]);
+impl TokenSid {
+    fn query(token: HANDLE, class: c_int) -> Option<TokenSid> {
+        let mut sid = Box::new([0u64; 16]);
         let mut length: DWORD = 0;
         // SAFETY: `token` is open; the buffer is writable for the length given.
         let is_read = unsafe {
             win32::GetTokenInformation(
-                token.as_raw_handle(),
-                TOKEN_USER,
-                user.as_mut_ptr().cast(),
-                size_of_val(&*user) as DWORD,
+                token,
+                class,
+                sid.as_mut_ptr().cast(),
+                size_of_val(&*sid) as DWORD,
                 &mut length,
             )
         };
-        (is_read != 0).then_some(User(user))
+        // The pointer is null where the token has no such SID.
+        (is_read != 0 && sid[0] != 0).then_some(TokenSid(sid))
     }
 
-    fn sid(&self) -> PSID {
+    fn as_ptr(&self) -> PSID {
         self.0[0] as usize as PSID
+    }
+
+    fn to_text(&self) -> Option<String> {
+        let mut text: *mut u16 = null_mut();
+        // SAFETY: a valid SID and a valid out-param.
+        if unsafe { ConvertSidToStringSidW(self.as_ptr(), &raw mut text) } == 0 {
+            return None;
+        }
+        let text = Local(text);
+        // SAFETY: the system wrote a NUL-terminated string.
+        Some(String::from_utf16_lossy(unsafe {
+            bun_core::ffi::wstr_units(text.0)
+        }))
+    }
+}
+
+struct User {
+    sid: TokenSid,
+    /// The AppContainer that the process runs in. It can only open what lets in both: the user and the container.
+    container: Option<TokenSid>,
+}
+
+impl User {
+    fn current() -> Option<User> {
+        let token = super::process_token()?;
+        Some(User {
+            sid: TokenSid::query(token.as_raw_handle(), TOKEN_USER)?,
+            container: TokenSid::query(token.as_raw_handle(), TOKEN_APP_CONTAINER_SID),
+        })
     }
 
     /// # Safety
@@ -113,17 +216,47 @@ impl User {
     unsafe fn trusts(&self, sid: PSID) -> bool {
         // SAFETY: both are valid SIDs: one out of the token, the other by caller contract.
         unsafe {
-            EqualSid(sid, self.sid()) != 0
-                || IsWellKnownSid(sid, LOCAL_SYSTEM) != 0
-                || IsWellKnownSid(sid, BUILTIN_ADMINISTRATORS) != 0
+            // The two of an owner stand for one that is trusted itself.
+            [
+                CREATOR_OWNER,
+                CREATOR_OWNER_RIGHTS,
+                LOCAL_SYSTEM,
+                BUILTIN_ADMINISTRATORS,
+            ]
+            .into_iter()
+            .any(|kind| IsWellKnownSid(sid, kind) != 0)
+                || EqualSid(sid, self.sid.as_ptr()) != 0
+                || EqualSid(sid, (&raw const TRUSTED_INSTALLER).cast_mut().cast()) != 0
         }
     }
 
-    fn has_exclusive_access(&self, handle: HANDLE) -> bool {
+    /// # Safety
+    /// `sid` points to a valid SID.
+    unsafe fn may_have_access(&self, sid: PSID) -> bool {
+        let is_own_container = (self.container.as_ref())
+            // SAFETY: both are valid SIDs: one out of the token, the other by caller contract.
+            .is_some_and(|container| unsafe { EqualSid(sid, container.as_ptr()) } != 0);
+        // SAFETY: caller contract.
+        is_own_container || unsafe { self.trusts(sid) }
+    }
+
+    /// Whether the file belongs to somebody trusted, and nobody else has one of `rights` to it.
+    fn alone_has(&self, rights: Rights, handle: HANDLE) -> bool {
         let mut needed: DWORD = 0;
-        // SAFETY: a length of 0 asks for the length only.
-        unsafe { GetKernelObjectSecurity(handle, OWNER_AND_DACL, null_mut(), 0, &mut needed) };
-        let mut buffer = vec![0u64; (needed as usize).div_ceil(8)];
+        let mut buffer = vec![0u64; 128];
+        // SAFETY: the buffer is writable for the length given.
+        let is_read = unsafe {
+            GetKernelObjectSecurity(
+                handle,
+                OWNER_AND_DACL,
+                buffer.as_mut_ptr().cast(),
+                size_of_val(&buffer[..]) as DWORD,
+                &raw mut needed,
+            )
+        } != 0;
+        if !is_read {
+            buffer.resize((needed as usize).div_ceil(8), 0);
+        }
         let descriptor: *mut c_void = buffer.as_mut_ptr().cast();
         let (mut owner, mut dacl, mut is_present, mut is_defaulted): (
             PSID,
@@ -133,7 +266,14 @@ impl User {
         ) = (null_mut(), null_mut(), 0, 0);
         // SAFETY: `buffer` holds `needed` bytes; what the two getters hand out points into it, and it lives to the end of this function.
         let is_read = unsafe {
-            GetKernelObjectSecurity(handle, OWNER_AND_DACL, descriptor, needed, &mut needed) != 0
+            (is_read
+                || GetKernelObjectSecurity(
+                    handle,
+                    OWNER_AND_DACL,
+                    descriptor,
+                    needed,
+                    &raw mut needed,
+                ) != 0)
                 && GetSecurityDescriptorOwner(descriptor, &mut owner, &mut is_defaulted) != 0
                 && GetSecurityDescriptorDacl(
                     descriptor,
@@ -157,28 +297,33 @@ impl User {
             if unsafe { GetAce(dacl, index.into(), &mut ace) } == 0 {
                 return false;
             }
-            // SAFETY: an entry of either kind that is let through is a header, a mask and a SID.
-            unsafe {
-                let (kind, sid) = ((*ace).kind, (&raw mut (*ace).sid).cast());
-                kind == ACCESS_DENIED_ACE || (kind == ACCESS_ALLOWED_ACE && self.trusts(sid))
+            // SAFETY: every entry begins with its kind and its flags.
+            let (kind, flags) = unsafe { ((*ace).kind, (*ace).flags) };
+            if ACCESS_DENIED_ACES.contains(&kind)
+                || (flags & INHERIT_ONLY_ACE != 0 && !rights.counts_inherit_only)
+            {
+                return true;
             }
+            // SAFETY: an entry of these two kinds is a header, a mask and a SID.
+            matches!(kind, ACCESS_ALLOWED_ACE | ACCESS_ALLOWED_CALLBACK_ACE)
+                && unsafe {
+                    (*ace).mask & rights.mask == 0
+                        || self.may_have_access((&raw mut (*ace).sid).cast())
+                }
         })
     }
 
-    /// Returns whether there is a new folder at `path`.
-    fn create(&self, path: &WStr) -> bool {
-        let mut sid: *mut u16 = null_mut();
-        // SAFETY: a valid SID and a valid out-param.
-        if unsafe { ConvertSidToStringSidW(self.sid(), &raw mut sid) } == 0 {
-            return false;
+    /// Opens the folder at `path`, which nobody else can access. `disposition` is `FILE_CREATE` or `FILE_OPEN_IF`. The latter is
+    /// for a parent that only trusted accounts can write to.
+    fn make_private(&self, path: &[u8], disposition: u32) -> Option<Folder> {
+        let nt_path = crate::nt_path(path, Tag::mkdir).ok()?;
+        let user = self.sid.to_text()?;
+        let mut text = format!("O:{user}D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+        if let Some(container) = &self.container {
+            text.push_str(&format!("(A;OICI;FA;;;{})", container.to_text()?));
         }
-        let sid = Local(sid);
-        // SAFETY: the system wrote a NUL-terminated string.
-        let user = String::from_utf16_lossy(unsafe { bun_core::ffi::wstr_units(sid.0) });
-        let text: Vec<u16> =
-            format!("O:{user}D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)\0")
-                .encode_utf16()
-                .collect();
+        text.push('\0');
+        let text: Vec<u16> = text.encode_utf16().collect();
         let mut descriptor: *mut c_void = null_mut();
         // SAFETY: `text` is NUL-terminated; `descriptor` is a valid out-param.
         if unsafe {
@@ -190,40 +335,178 @@ impl User {
             )
         } == 0
         {
-            return false;
+            return None;
         }
         let descriptor = Local(descriptor);
-        let mut attributes = win32::SECURITY_ATTRIBUTES {
-            nLength: size_of::<win32::SECURITY_ATTRIBUTES>() as DWORD,
-            lpSecurityDescriptor: descriptor.0,
-            bInheritHandle: 0,
+        let options = crate::NtCreateFileOptions {
+            access_mask: win32::FILE_LIST_DIRECTORY
+                | win32::FILE_READ_ATTRIBUTES
+                | win32::READ_CONTROL
+                | win32::SYNCHRONIZE,
+            disposition,
+            options: win32::FILE_DIRECTORY_FILE
+                | win32::FILE_OPEN_REPARSE_POINT
+                | win32::FILE_SYNCHRONOUS_IO_NONALERT,
+            attributes: win32::FILE_ATTRIBUTE_NORMAL,
+            sharing_mode: SHARE_ALL_BUT_DELETION,
         };
-        // SAFETY: `path` is NUL-terminated; `descriptor` outlives the call.
-        unsafe { win32::CreateDirectoryW(path.as_ptr(), &raw mut attributes) != 0 }
+        // SAFETY: `descriptor` is a valid security descriptor, which outlives the call.
+        let handle =
+            unsafe { super::NtCreateFileAs(None, &nt_path, options, descriptor.0) }.ok()?;
+        let is_private =
+            is_plain_folder(&handle) && self.alone_has(ANY_RIGHT, handle.as_raw_handle());
+        let is_always_new = disposition == win32::FILE_CREATE;
+        // In a parent that others can write to, only the path that the system has for the folder is sure to lead to it.
+        let path = query_path(&handle).or_else(|| (!is_always_new).then(|| path.to_vec()));
+        match path.filter(|_| is_private) {
+            Some(path) => Some(Folder { handle, path }),
+            None => {
+                if is_always_new {
+                    let _ = super::fs::reopen_and_delete(handle);
+                }
+                None
+            }
+        }
+    }
+
+    fn alone_can_change(&self, folder: &Folder) -> bool {
+        self.alone_has(RIGHTS_TO_CHANGE, folder.handle.as_raw_handle())
+    }
+
+    /// Whether only trusted accounts can rename or remove the folders that `folder` is in.
+    fn alone_can_replace_parents_of(&self, folder: &Folder) -> bool {
+        if !self.alone_can_unmount(&folder.path, &folder.handle) {
+            return false;
+        }
+        let mut parent = bun_paths::dirname(&folder.path[..]);
+        while let Some(path) = parent {
+            parent = bun_paths::dirname(path);
+            let sharing = SHARE_ALL_BUT_DELETION | win32::FILE_SHARE_DELETE;
+            let is_closed =
+                Folder::open_for(win32::READ_CONTROL, sharing, path).is_some_and(|handle| {
+                    // The root of a drive or a volume can't be renamed.
+                    let rights = match parent.is_none() || is_root_of_volume(&handle) {
+                        true => RIGHTS_TO_REPLACE_ENTRIES,
+                        false => RIGHTS_TO_REPLACE,
+                    };
+                    self.alone_has(rights, handle.as_raw_handle())
+                        && self.alone_can_unmount(path, &handle)
+                });
+            if !is_closed {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// If `path` is a folder that a volume is mounted at, whether only trusted accounts can change that folder. `handle` is open for
+    /// what `path` leads to.
+    fn alone_can_unmount(&self, path: &[u8], handle: &OwnedHandle) -> bool {
+        if bun_paths::dirname(path).is_none() || !is_root_of_volume(handle) {
+            return true;
+        }
+        let Ok(path) = crate::long_path(path, Tag::open) else {
+            return false;
+        };
+        let sharing = SHARE_ALL_BUT_DELETION | win32::FILE_SHARE_DELETE;
+        let flags = win32::FILE_FLAG_BACKUP_SEMANTICS | win32::FILE_OPEN_REPARSE_POINT;
+        let existing = win32::OPEN_EXISTING;
+        super::CreateFileW(&path, win32::READ_CONTROL, sharing, existing, flags)
+            .is_ok_and(|mount| self.alone_has(RIGHTS_TO_CHANGE, mount.as_raw_handle()))
     }
 }
 
-/// The folder at `path`, held open, if it's one that `user` can open and has for itself.
-fn open(path: &WStr, user: &User) -> Option<OwnedHandle> {
-    let handle = super::CreateFileW(
-        path,
-        win32::FILE_LIST_DIRECTORY | win32::READ_CONTROL,
-        win32::FILE_SHARE_READ | win32::FILE_SHARE_WRITE,
-        win32::OPEN_EXISTING,
-        win32::FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-    )
-    .ok()?;
-    let is_folder = super::GetFileInformationByHandle(handle.as_raw_handle()).is_ok_and(|found| {
-        found.dwFileAttributes
-            & (win32::FILE_ATTRIBUTE_DIRECTORY | win32::FILE_ATTRIBUTE_REPARSE_POINT)
-            == win32::FILE_ATTRIBUTE_DIRECTORY
-    });
-    (is_folder && user.has_exclusive_access(handle.as_raw_handle())).then_some(handle)
+/// While a folder is open this way, nobody can rename or remove it, nor rename one that it is in.
+const SHARE_ALL_BUT_DELETION: DWORD = win32::FILE_SHARE_READ | win32::FILE_SHARE_WRITE;
+
+struct Folder {
+    handle: OwnedHandle,
+    path: Vec<u8>,
 }
 
-/// Makes the folder unless there is something at `path`. An empty folder that turns out to be of no use is removed: not every
-/// drive keeps who can access one.
-pub fn make_or_find(path: &[u8]) -> bool {
+fn join(parent: &[u8], name: &str) -> Vec<u8> {
+    bun_paths::Path::from_parts(&[parent, name.as_bytes()]).to_vec()
+}
+
+/// Whether it's a folder and not a link to one.
+fn is_plain_folder(handle: &OwnedHandle) -> bool {
+    let kind = win32::FILE_ATTRIBUTE_DIRECTORY | win32::FILE_ATTRIBUTE_REPARSE_POINT;
+    super::GetFileInformationByHandle(handle.as_raw_handle())
+        .is_ok_and(|found| found.dwFileAttributes & kind == win32::FILE_ATTRIBUTE_DIRECTORY)
+}
+
+/// A volume can be mounted at a folder, and then it needs no letter.
+fn is_root_of_volume(handle: &OwnedHandle) -> bool {
+    let mut buf = bun_paths::w_path_buffer_pool::get();
+    let in_volume = win32::GetFinalPathNameByHandleFormat {
+        volume_name: win32::VolumeName::None,
+    };
+    super::GetFinalPathNameByHandle(handle.as_raw_handle(), in_volume, &mut buf[..])
+        .is_ok_and(|path| *path == [u16::from(b'\\')])
+}
+
+/// Without links. An AppContainer isn't told it for other drives than that of Windows.
+fn query_path(handle: &OwnedHandle) -> Option<Vec<u8>> {
+    let mut buf = bun_paths::w_path_buffer_pool::get();
+    let handle = handle.as_raw_handle();
+    let path = super::GetFinalPathNameByHandle(handle, Default::default(), &mut buf[..]).ok()?;
+    Some(bun_core::strings::to_utf8_alloc(path))
+}
+
+impl Folder {
+    fn new(handle: OwnedHandle) -> Option<Folder> {
+        if !is_plain_folder(&handle) {
+            return None;
+        }
+        let path = query_path(&handle)?;
+        Some(Folder { handle, path })
+    }
+
+    fn open_for(access: DWORD, sharing: DWORD, path: &[u8]) -> Option<OwnedHandle> {
+        super::CreateFileW(
+            &crate::long_path(path, Tag::open).ok()?,
+            access,
+            sharing,
+            win32::OPEN_EXISTING,
+            win32::FILE_FLAG_BACKUP_SEMANTICS,
+        )
+        .ok()
+    }
+
+    /// The folder that `path` leads to, if this user can make files and folders in it.
+    fn open(path: &[u8]) -> Option<Folder> {
+        let access = win32::READ_CONTROL | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY;
+        Folder::new(Folder::open_for(access, SHARE_ALL_BUT_DELETION, path)?)
+    }
+
+    /// The path, without links, of the folder that `path` leads to.
+    fn find(path: &[u8]) -> Option<Vec<u8>> {
+        let sharing = SHARE_ALL_BUT_DELETION | win32::FILE_SHARE_DELETE;
+        Folder::new(Folder::open_for(
+            win32::FILE_READ_ATTRIBUTES,
+            sharing,
+            path,
+        )?)
+        .map(|it| it.path)
+    }
+
+    fn make_and_open(path: &[u8]) -> Option<Folder> {
+        Folder::open(path).or_else(|| {
+            crate::mkdir_recursive(path).ok()?;
+            Folder::open(path)
+        })
+    }
+
+    /// Leaves it open until the process ends. Nobody can rename or remove it until then, nor rename a folder that it is in.
+    fn hold(self) -> Vec<u8> {
+        let _ = self.handle.into_raw_handle();
+        self.path
+    }
+}
+
+/// Makes the folder at `path`, or finds it. Returns whether nobody else can access it. With `must_be_new` a folder
+/// that is there already isn't taken. That is for a parent that other users can write to.
+pub fn make_or_find(path: &[u8], must_be_new: bool) -> bool {
     static VERIFIED_FOLDERS: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
     let Ok(mut verified_folders) = VERIFIED_FOLDERS.lock() else {
         return false;
@@ -231,32 +514,199 @@ pub fn make_or_find(path: &[u8]) -> bool {
     if verified_folders.iter().any(|folder| folder == path) {
         return true;
     }
+    let disposition = match must_be_new {
+        true => win32::FILE_CREATE,
+        false => win32::FILE_OPEN_IF,
+    };
+    let Some(folder) = User::current().and_then(|user| user.make_private(path, disposition)) else {
+        return false;
+    };
+    folder.hold();
+    verified_folders.push(path.to_vec());
+    true
+}
+
+/// Whether no other user can make something in the folder that `file` is in, unless they can replace `file` too.
+pub fn is_folder_as_closed_as(file: &[u8]) -> bool {
     let Some(user) = User::current() else {
         return false;
     };
-    let Ok(wide) = crate::long_path(path, crate::Tag::mkdir) else {
-        return false;
+    let alone_can_change = |path: &[u8]| {
+        let sharing = SHARE_ALL_BUT_DELETION | win32::FILE_SHARE_DELETE;
+        Folder::open_for(win32::READ_CONTROL, sharing, path)
+            .is_some_and(|handle| user.alone_has(RIGHTS_TO_CHANGE, handle.as_raw_handle()))
     };
-    let mut opened = None;
-    // It tries twice: an empty folder that was there before makes room for a new one.
-    for _ in 0..2 {
-        let is_new = user.create(&wide);
-        opened = open(&wide, &user);
-        if opened.is_some() {
-            break;
-        }
-        // SAFETY: `wide` is NUL-terminated.
-        let is_removed = unsafe { RemoveDirectoryW(wide.as_ptr()) } != 0;
-        // Another new one would be of no more use.
-        if is_new || !is_removed {
-            break;
-        }
+    bun_paths::dirname(file).is_some_and(alone_can_change) || !alone_can_change(file)
+}
+
+/// What became of a folder for temporary files that the environment names.
+pub struct TemporaryFolder {
+    preferred: Vec<u8>,
+    /// `preferred` without links, if it belongs to this user.
+    found: Option<Vec<u8>>,
+    own: std::sync::OnceLock<Option<Vec<u8>>>,
+}
+
+impl TemporaryFolder {
+    /// Looks at the folder at the first call for it.
+    pub fn of(preferred: &[u8]) -> &'static TemporaryFolder {
+        /// For `BUN_TMPDIR`, and for the orders in which Bun and Node.js read the other variables.
+        static FOLDERS: [std::sync::OnceLock<TemporaryFolder>; 3] =
+            [const { std::sync::OnceLock::new() }; 3];
+        let mut folders = FOLDERS.iter().map(|folder| {
+            folder.get_or_init(|| TemporaryFolder {
+                preferred: preferred.to_vec(),
+                found: find_preferred_folder(preferred),
+                own: std::sync::OnceLock::new(),
+            })
+        });
+        folders
+            .find(|folder| folder.preferred == preferred)
+            .expect("the variables stay the same")
     }
-    let Some(handle) = opened else {
-        return false;
+
+    /// The folder that the environment names, if no other user can put anything in it.
+    pub fn preferred(&self) -> Option<&[u8]> {
+        self.found.as_deref()
+    }
+
+    /// `preferred()`, or else the one that Windows has for this user, whatever the environment says.
+    fn of_user(&self) -> Option<&[u8]> {
+        let own = || {
+            self.own
+                .get_or_init(|| find_or_make_own_folder(&self.preferred))
+        };
+        self.preferred().or_else(|| own().as_deref())
+    }
+
+    /// Whether no other user can put anything in `path()`.
+    pub fn belongs_to_user(&self) -> bool {
+        self.of_user().is_some()
+    }
+
+    pub fn path(&self) -> &[u8] {
+        self.of_user().unwrap_or(&self.preferred)
+    }
+}
+
+/// The folder that `preferred` names in the environment, if no other user can write to it or replace it. One that is missing is
+/// made, if that holds for the folder that it is to be in. A name that isn't fully qualified depends on where Bun was started.
+fn find_preferred_folder(preferred: &[u8]) -> Option<Vec<u8>> {
+    let user = User::current()?;
+    if !bun_paths::is_fully_qualified(preferred) {
+        return None;
+    }
+    let belongs_to_user = |folder: &Folder| {
+        user.alone_can_change(folder) && user.alone_can_replace_parents_of(folder)
     };
-    // `handle` stays open on purpose: it does not share deletion, so nobody can put another folder in this one's place.
-    let _ = handle.into_raw_handle();
-    verified_folders.push(path.to_vec());
-    true
+    let found = Folder::open(preferred).or_else(|| {
+        let preferred = bun_paths::without_trailing_sep(preferred);
+        Folder::open(bun_paths::dirname(preferred)?).filter(belongs_to_user)?;
+        // Another process may be making it too.
+        let _ = crate::mkdir(&bun_core::ZBox::from_bytes(preferred), 0o700);
+        Folder::open(preferred)
+    });
+    let folder = found.filter(belongs_to_user)?;
+    // Only a link makes a difference. The spelling stays.
+    let is_same = folder.path.eq_ignore_ascii_case(preferred)
+        || expand_short_names(preferred)
+            .is_some_and(|long| folder.path.eq_ignore_ascii_case(&long));
+    Some(match is_same {
+        true => preferred.to_vec(),
+        false => folder.path,
+    })
+}
+
+fn find_or_make_own_folder(preferred: &[u8]) -> Option<Vec<u8>> {
+    let user = User::current()?;
+    let own = match &user.container {
+        Some(_) => find_folder_of_container(&user),
+        // Such a process can open few folders.
+        None if is_token_restricted() => return None,
+        None => find_own_folder(&user),
+    };
+    if own.is_some() {
+        return own;
+    }
+    // An account without a profile.
+    let shared = Folder::open(preferred).filter(|_| bun_paths::is_fully_qualified(preferred))?;
+    let name = format!(
+        ".bun-{}-{:x}",
+        super::user_unique_id(),
+        bun_core::fast_random()
+    );
+    let folder = user.make_private(&join(&shared.path, &name), win32::FILE_CREATE)?;
+    Some(folder.hold())
+}
+
+/// Windows makes it along with the container, and sets `TEMP` to it: `AppData\Local\Packages\<container>\AC\Temp` in the profile.
+fn find_folder_of_container(user: &User) -> Option<Vec<u8>> {
+    let temp = bun_core::strings::to_utf8_alloc(&super::getenv_w(bun_core::wstr!("TEMP"))?);
+    let access = win32::READ_CONTROL | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY;
+    let handle = Folder::open_for(access, SHARE_ALL_BUT_DELETION, &temp)?;
+    if !is_plain_folder(&handle) || !user.alone_has(RIGHTS_TO_CHANGE, handle.as_raw_handle()) {
+        return None;
+    }
+    let profile = bun_core::strings::to_utf8_alloc(&profile_directory().ok()?);
+    let packages = join(&profile, r"AppData\Local\Packages");
+    let is_of_container = |path: &Vec<u8>| {
+        bun_paths::is_parent_or_equal(&packages, path) == bun_paths::ParentEqual::Parent
+            && matches!(
+                bun_paths::components(&path[packages.len()..]).collect::<Vec<_>>()[..],
+                [name, b"AC", b"Temp"] if name != b".."
+            )
+    };
+    // `TEMP` can have short names in it or lead through a link.
+    let without_links = query_path(&handle);
+    [Some(temp), without_links]
+        .into_iter()
+        .flatten()
+        .find(is_of_container)
+}
+
+fn find_own_folder(user: &User) -> Option<Vec<u8>> {
+    // SAFETY: the SID of a token is valid.
+    let is_system = unsafe { IsWellKnownSid(user.sid.as_ptr(), LOCAL_SYSTEM) } != 0;
+    if is_system
+        && let Some(folder) = query_folder_of_system()
+        && let Some(folder) = Folder::open(&folder)
+        && user.alone_can_change(&folder)
+        && user.alone_can_replace_parents_of(&folder)
+    {
+        return Some(folder.path);
+    }
+    // Who else can write to the profile isn't asked: an administrator can have let others in, and it is the account's all the same.
+    let profile = bun_core::strings::to_utf8_alloc(&profile_directory().ok()?);
+    let local = join(&Folder::find(&profile)?, r"AppData\Local");
+    let local = Folder::find(&local).or_else(|| Folder::make_and_open(&local).map(|it| it.path))?;
+    Folder::make_and_open(&join(&local, "Temp"))
+        .filter(|folder| user.alone_can_change(folder))
+        .or_else(|| user.make_private(&join(&local, "bun-temp"), win32::FILE_OPEN_IF))
+        .map(|folder| folder.path)
+}
+
+/// `GetTempPath2W` has a folder of its own for the system account. For others it would follow the environment. Older versions of
+/// Windows lack it.
+fn query_folder_of_system() -> Option<Vec<u8>> {
+    type GetTempPath2W = extern "system" fn(DWORD, *mut u16) -> DWORD;
+    // SAFETY: the signature matches `fileapi.h`.
+    let get_folder: GetTempPath2W =
+        unsafe { super::find_export(bun_core::wstr!("kernel32.dll"), c"GetTempPath2W") }?;
+    let mut buf = bun_paths::w_path_buffer_pool::get();
+    let len = get_folder(buf.len() as DWORD, buf.as_mut_ptr()) as usize;
+    let path = buf.get(..len).filter(|path| !path.is_empty())?;
+    Some(bun_core::strings::to_utf8_alloc(path))
+}
+
+/// `C:\Program Files` for `C:\PROGRA~1`.
+fn expand_short_names(path: &[u8]) -> Option<Vec<u8>> {
+    let long = super::get_long_path_name(&crate::long_path(path, Tag::open).ok()?).ok()?;
+    let long = long.strip_prefix(bun_core::w!("\\\\?\\")).unwrap_or(&long);
+    Some(bun_core::strings::to_utf8_alloc(long))
+}
+
+fn is_token_restricted() -> bool {
+    // SAFETY: the token is open.
+    super::process_token()
+        .is_some_and(|token| unsafe { IsTokenRestricted(token.as_raw_handle()) != 0 })
 }

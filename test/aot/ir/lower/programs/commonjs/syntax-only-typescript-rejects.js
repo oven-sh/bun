@@ -8,10 +8,10 @@ with (o) { console.log(x); }
 var variable = 1;
 console.log(delete variable, variable);
 var let = "let";
-var yield = "yield";
+var package = "package";
 var static = "static";
 var implements = "implements";
-console.log(let, yield, static, implements);
+console.log(let, package, static, implements);
 a: function f() { return "a labeled function"; }
 console.log(f());
 b: var c = 1;

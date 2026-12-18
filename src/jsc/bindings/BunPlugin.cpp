@@ -4117,8 +4117,18 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
             if (isExternalizedByVitest(globalObject, importer) && (evict.packagesToRestore.contains(key) || evict.packagesToStash.contains(key)))
                 continue;
 #if ENABLE(AOT)
-            // A CommonJS file that required a module that isn't compiled. The original of a compiled file is compiled.
-            auto requirer = vm.hasCompiledCode() && !testFile && !stays && importer != key && !isBuiltinModuleKey(key) && !Bun::compiledModuleForPath(key.endsWith("?actual"_s) ? key.left(key.length() - "?actual"_s.length()) : key) ? Bun::compiledModuleForPath(importer) : std::nullopt;
+            // A CommonJS file that required a file that runs from source. The original of a compiled file is compiled.
+            auto runsFromSource = [&] {
+                bool isOriginal = key.endsWith("?actual"_s);
+                auto file = Bun::compiledModuleForPath(isOriginal ? key.left(key.length() - "?actual"_s.length()) : key);
+                return !file || (!isOriginal && JSC::AOT::isEvicted(globalObject, *file));
+            };
+            auto requirer = vm.hasCompiledCode() && importer != key && !isBuiltinModuleKey(key) && runsFromSource() ? Bun::compiledModuleForPath(importer) : std::nullopt;
+            if (requirer && (testFile || stays)) {
+                auto loadedBy = JSC::AOT::evaluatedBy(globalObject, *requirer);
+                if (loadedBy != JSC::AOT::LoadedBy::EarlierTestFile && (loadedBy != JSC::AOT::LoadedBy::ThisTestFile || (stays && evict.onlyImportersFromEarlierTestFiles)))
+                    requirer = std::nullopt;
+            }
             if (requirer && !JSC::AOT::isESModule(*requirer) && !JSC::AOT::wasLoadedInPreload(globalObject, *requirer) && !JSC::AOT::wasRunByPreloadHook(globalObject, *requirer)) {
                 // Like any other patched-in-place module that requires an evicted one.
                 bool stayed = staysInRegistry.remove(importer);

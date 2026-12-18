@@ -764,10 +764,11 @@ pub(crate) fn spawn_scavenger() -> bool {
     }
 }
 
-pub(crate) fn random() -> u64 {
+/// Linux gives all of up to 256 bytes or none.
+pub(crate) fn fill_random(words: &mut [u64]) {
     let _errno = keep_errno();
-    let mut value = super::weak_random();
-    let (out, size) = ((&raw mut value).cast::<c_void>(), size_of_val(&value));
+    super::fill_weakly(words, process_random());
+    let (out, size) = (words.as_mut_ptr().cast::<c_void>(), size_of_val(words));
     // SAFETY: `out` has `size` writable bytes.
     unsafe {
         cfg_select! {
@@ -784,7 +785,24 @@ pub(crate) fn random() -> u64 {
             _ => libc::syscall(libc::SYS_getrandom, out, size, libc::GRND_NONBLOCK),
         }
     };
-    value
+}
+
+/// What the kernel gives each process at its start, or 0.
+fn process_random() -> u64 {
+    let bytes = cfg_select! {
+        all(target_os = "linux", not(miri)) => getauxval(libc::AT_RANDOM) as usize,
+        target_os = "android" => {
+            // SAFETY: no preconditions.
+            unsafe { libc::getauxval(libc::AT_RANDOM) as usize }
+        }
+        _ => 0,
+    };
+    if bytes == 0 {
+        return 0;
+    }
+    // SAFETY: it is the address of 16 bytes that stay for as long as the process.
+    let [_, bits] = unsafe { at::<[u64; 2]>(bytes).read_unaligned() };
+    crate::bits::mix(bits)
 }
 
 /// Whether the process has more rights than whoever made its environment.

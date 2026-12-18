@@ -1191,6 +1191,9 @@ mod __bss_macro_smoke {
 
 pub mod heap_breakdown;
 
+mod hash_key;
+use hash_key::HashKey;
+
 // ──────────────────────────────────────────────────────────────────────────
 // IndexMap / Result
 // (`IndexType`, `ItemStatus`, `NOT_FOUND`, `UNASSIGNED` defined above.)
@@ -1199,7 +1202,7 @@ pub mod heap_breakdown;
 type HashKeyType = u64;
 
 /// Identity hash on a u64 key. Keys here are already
-/// `bun_wyhash` outputs, so rehashing with std's SipHash just costs cycles.
+/// `HashKey` outputs, so rehashing with std's SipHash just costs cycles.
 #[derive(Default, Clone, Copy)]
 pub struct IdentityU64Hasher(u64);
 impl core::hash::Hasher for IdentityU64Hasher {
@@ -1511,6 +1514,7 @@ impl<const COUNT: usize, const ITEM_LENGTH: usize> BSSStringList<COUNT, ITEM_LEN
 
 pub struct BSSMapInner<ValueType, const COUNT: usize, const REMOVE_TRAILING_SLASHES: bool> {
     pub(crate) index: IndexMap,
+    key: HashKey,
     overflow_list: OverflowList<ValueType, BSS_OVERFLOW_BLOCK_SIZE>,
     mutex: Mutex<()>,
     // Only `[0..backing_buf_used]` is initialized.
@@ -1534,6 +1538,7 @@ impl<ValueType, const COUNT: usize, const REMOVE_TRAILING_SLASHES: bool>
         unsafe {
             addr_of_mut!((*slot).mutex).write(Mutex::new(()));
             addr_of_mut!((*slot).index).write(IndexMap::default());
+            addr_of_mut!((*slot).key).write(HashKey::random());
             addr_of_mut!((*slot).backing_buf_used).write(0);
         }
     }
@@ -1545,17 +1550,17 @@ impl<ValueType, const COUNT: usize, const REMOVE_TRAILING_SLASHES: bool>
     /// is never needed by callers, only the hash. `#[inline(always)]` + the
     /// const-generic branch fold to identical codegen at each monomorphization.
     #[inline(always)]
-    fn key_hash(denormalized_key: &[u8]) -> u64 {
+    fn key_hash(&self, denormalized_key: &[u8]) -> u64 {
         let key = if REMOVE_TRAILING_SLASHES {
             trim_right(denormalized_key, SEP_STR.as_bytes())
         } else {
             denormalized_key
         };
-        bun_wyhash::hash(key)
+        self.key.hash(key)
     }
 
     pub fn get_or_put(&mut self, denormalized_key: &[u8]) -> Result {
-        let _key = Self::key_hash(denormalized_key);
+        let _key = self.key_hash(denormalized_key);
 
         let _guard = self.mutex.lock();
         match self.index.entry(_key) {
@@ -1583,7 +1588,7 @@ impl<ValueType, const COUNT: usize, const REMOVE_TRAILING_SLASHES: bool>
     }
 
     pub fn get(&mut self, denormalized_key: &[u8]) -> Option<&mut ValueType> {
-        let _key = Self::key_hash(denormalized_key);
+        let _key = self.key_hash(denormalized_key);
         // Hold the lock across `slot_at` —
         // a concurrent `put()` could otherwise mutate `overflow_list`/`backing_buf` while
         // we dereference `index`.
@@ -1655,7 +1660,7 @@ impl<ValueType, const COUNT: usize, const REMOVE_TRAILING_SLASHES: bool>
     /// Returns true if the entry was removed.
     pub fn remove(&mut self, denormalized_key: &[u8]) -> bool {
         let _guard = self.mutex.lock();
-        let _key = Self::key_hash(denormalized_key);
+        let _key = self.key_hash(denormalized_key);
         self.index.remove(&_key).is_some()
     }
 }
@@ -1664,7 +1669,10 @@ impl<ValueType, const COUNT: usize, const REMOVE_TRAILING_SLASHES: bool>
 type OnceSlot<ValueType> = Option<&'static Option<ValueType>>;
 
 /// Like [`BSSMapInner`], but values are immutable after `put` and returned as `&'static`.
-pub struct BSSOnceMap<ValueType: 'static, const COUNT: usize>(Mutex<BSSOnceMapInner<ValueType>>);
+pub struct BSSOnceMap<ValueType: 'static, const COUNT: usize>(
+    Mutex<BSSOnceMapInner<ValueType>>,
+    HashKey,
+);
 
 struct BSSOnceMapInner<ValueType: 'static> {
     index: HashMap<HashKeyType, OnceSlot<ValueType>, IndexMapHasher>,
@@ -1692,15 +1700,22 @@ impl<ValueType> OnceResult<ValueType> {
 impl<ValueType, const COUNT: usize> BSSOnceMap<ValueType, COUNT> {
     pub fn init() -> &'static Self {
         let (this, backing_buf) = bss_lazy_slice(COUNT);
-        this.write(Self(Mutex::new(BSSOnceMapInner {
+        let inner = BSSOnceMapInner {
             index: HashMap::default(),
             removed: HashMap::default(),
             slots: BSSSlots::new(backing_buf),
-        })))
+        };
+        this.write(Self(Mutex::new(inner), HashKey::random()))
+    }
+
+    #[inline(always)]
+    fn key_hash(&self, denormalized_key: &[u8]) -> u64 {
+        self.1
+            .hash(trim_right(denormalized_key, SEP_STR.as_bytes()))
     }
 
     pub fn get_or_put(&self, denormalized_key: &[u8]) -> OnceResult<ValueType> {
-        let hash = BSSMapInner::<ValueType, COUNT, true>::key_hash(denormalized_key);
+        let hash = self.key_hash(denormalized_key);
         let slot = *self.0.lock().index.entry(hash).or_insert(Some(&None));
         OnceResult { hash, slot }
     }
@@ -1710,7 +1725,7 @@ impl<ValueType, const COUNT: usize> BSSOnceMap<ValueType, COUNT> {
     }
 
     pub fn get(&self, denormalized_key: &[u8]) -> Option<&'static ValueType> {
-        let hash = BSSMapInner::<ValueType, COUNT, true>::key_hash(denormalized_key);
+        let hash = self.key_hash(denormalized_key);
         (*self.0.lock().index.get(&hash)?)?.as_ref()
     }
 
@@ -1756,7 +1771,7 @@ impl<ValueType, const COUNT: usize> BSSOnceMap<ValueType, COUNT> {
 
     /// Returns true if the entry was removed.
     pub fn remove(&self, denormalized_key: &[u8]) -> bool {
-        let hash = BSSMapInner::<ValueType, COUNT, true>::key_hash(denormalized_key);
+        let hash = self.key_hash(denormalized_key);
         let BSSOnceMapInner { index, removed, .. } = &mut *self.0.lock();
         let lost = index.remove(&hash);
         if let Some(Some(slot @ Some(_))) = lost {

@@ -399,19 +399,18 @@ pub(crate) fn spawn_scavenger() -> bool {
     thread != 0
 }
 
-pub(crate) fn random() -> u64 {
+pub(crate) fn fill_random(words: &mut [u64]) {
     let _error = keep_last_error();
-    let mut value = super::weak_random();
-    // SAFETY: the names are C strings, the function has this type, and `value` has that size.
+    super::fill_weakly(words, 0);
+    // SAFETY: the names are C strings, the function has this type, and `words` has that size.
     unsafe {
         let library = GetModuleHandleA(c"bcryptprimitives.dll".as_ptr());
-        let fill: Option<unsafe extern "system" fn(&mut u64, usize) -> i32> =
+        let fill: Option<unsafe extern "system" fn(*mut u64, usize) -> i32> =
             core::mem::transmute(GetProcAddress(library, c"ProcessPrng".as_ptr()));
         if let Some(fill) = fill {
-            fill(&mut value, size_of::<u64>());
+            fill(words.as_mut_ptr(), size_of_val(words));
         }
     }
-    value
 }
 
 /// Calls `each` with every `NAME=value` that starts with `prefix`, in any case, and is short and in ASCII.

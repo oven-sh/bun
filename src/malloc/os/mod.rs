@@ -66,10 +66,25 @@ pub(crate) struct ProcessInfo {
     pub(crate) page_faults: usize,
 }
 
-/// For when the system has no random bytes to give: the clock, and where the stack is.
-fn weak_random() -> u64 {
+pub(crate) fn random() -> u64 {
+    random_words::<1>()[0]
+}
+
+pub(crate) fn random_words<const N: usize>() -> [u64; N] {
+    let mut words = [0; N];
+    fill_random(&mut words);
+    words
+}
+
+/// For when the system has no random bytes to give: `seed`, the clock, and where the stack is.
+fn fill_weakly(words: &mut [u64], seed: u64) {
+    use crate::bits::mix;
     let local = 0u8;
-    crate::bits::mix(now() ^ crate::bits::mix((&raw const local).addr() as u64))
+    let mut state = seed ^ now() ^ mix((&raw const local).addr() as u64);
+    for word in words {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        *word = mix(state);
+    }
 }
 
 fn has_prefix(entry: &[u8], prefix: &[u8]) -> bool {

@@ -522,15 +522,15 @@ describe("bundler", () => {
           minifyWhitespace: true,
         }),
         splitting: scenario.chunks !== undefined,
+        // Otherwise `validate` selects the CLI for all of them.
+        backend: scenario.chunks === undefined ? "api" : "cli",
         files: scenario.files,
         run: {
           stdout: scenario.stdout,
-          ...(scenario.chunks !== undefined && {
-            env: { BUN_JSC_verboseDiskCache: "1" },
-            validate({ stderr }) {
-              expect(stderr.match(/\[Disk Cache\] Cache hit/g)?.length).toBe(scenario.chunks);
-            },
-          }),
+          env: { BUN_JSC_verboseDiskCache: "1" },
+          validate({ stderr }) {
+            expect(stderr.match(/\[Disk Cache\] Cache hit/g)?.length).toBe(scenario.chunks ?? 1);
+          },
         },
       });
     }

@@ -845,13 +845,12 @@ pub(crate) fn watching(vm: &bun_jsc::virtual_machine::VirtualMachine) -> Option<
 /// may start with a byte order mark.
 fn already_read(cwd: &[u8], sources: &mut dyn Iterator<Item = (&[u8], &[u8])>) -> AlreadyRead {
     use bun_core::strings::without_utf8_bom;
-    use bun_sema_driver::host::{allow_server_named_in, from_native, is_below_backslash};
+    use bun_sema_driver::host::{from_native, is_below_backslash};
     sources
         .map(|(path, text)| (Path::resolve(&[cwd, path]), text))
         // The checker would take `a\b/c.ts` for `a/b/c.ts`.
         .filter(|(path, _)| !is_below_backslash(path) || !bun_sys::exists_z(path))
         .map(|(path, text)| (from_native(&path), without_utf8_bom(text).to_vec()))
-        .inspect(|(path, _)| allow_server_named_in(path))
         .collect()
 }
 
@@ -1086,10 +1085,13 @@ fn pages_of(cwd: &[u8], page: &[u8]) -> Vec<Vec<u8>> {
 /// Absolute paths of the local files that the HTML entry point `page` imports, found with the
 /// bundler's HTML scanner. Empty if the page can't be read or parsed. The bundler reports that.
 fn imports_of_page(cwd: &[u8], page: &[u8]) -> Vec<Vec<u8>> {
+    use bun_sema_driver::host::{allow_server_named_in, from_native, is_refused, to_native};
     let page = Path::resolve(&[cwd, page]);
     let Ok(contents) = bun_sys::File::read_from(bun_core::Fd::cwd(), &page) else {
         return Vec::new();
     };
+    allow_server_named_in(&from_native(cwd));
+    allow_server_named_in(&from_native(&page));
     let source = bun_ast::Source::init_path_string(&page[..], &contents[..]);
     let log = bun_ast::Log::init();
     // The scanner resolves `/src/main.tsx` against `FileSystem`'s top-level directory, which
@@ -1100,20 +1102,12 @@ fn imports_of_page(cwd: &[u8], page: &[u8]) -> Vec<Vec<u8>> {
     let records = bun_bundler::html_scanner::scan_import_records(&log, &source);
     let directory = bun_paths::dirname_or_root(&page);
     let is_url = |path: &[u8]| path.starts_with(b"//") || bun_core::strings::contains(path, b"://");
-    // `\\server\share\a.ts` is as remote as `//server/share/a.ts`.
-    let is_remote = |path: &[u8]| {
-        use bun_sema::resolve::{displayed_path, is_refused_network_path};
-        use bun_sema_driver::host::from_native;
-        let [path, page, cwd] = [path, &page, cwd].map(from_native);
-        let is_refused =
-            |base: &[u8]| is_refused_network_path(&displayed_path(&path), &displayed_path(base));
-        is_refused(&page) && is_refused(&cwd)
-    };
     (records.unwrap_or_default().iter())
         .map(|record| record.path.text())
         .filter(|path| !is_url(path))
         .map(|path| Path::resolve(&[directory, path]).to_vec())
-        .filter(|path| !is_remote(path))
+        // These become the paths to check, whose servers are allowed.
+        .filter(|path| !is_refused(to_native(&from_native(path))))
         .collect()
 }
 

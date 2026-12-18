@@ -1900,8 +1900,34 @@ pub fn is_refused_network_path(path: &[u8], base: &[u8]) -> bool {
     is_network_path(path) && !is_on_server_of_base()
 }
 
+/// The servers that the disk may be read from. The whole process shares them, as it does its connections.
+static ALLOWED_SERVERS: bun_threading::Guarded<Vec<Vec<u8>>> =
+    bun_threading::Guarded::new(Vec::new());
+
+/// `path`: a native path or one in TypeScript's format.
+pub fn is_on_allowed_server(path: &[u8]) -> bool {
+    unc_server(path).is_some_and(|server| {
+        (ALLOWED_SERVERS.lock().iter()).any(|it| it.eq_ignore_ascii_case(server))
+    })
+}
+
+/// Makes `is_on_allowed_server` true for the server of `path`, if it has one.
+pub fn add_allowed_server(path: &[u8]) {
+    if let Some(server) = unc_server(path)
+        && !is_on_allowed_server(path)
+    {
+        ALLOWED_SERVERS.lock().push(server.to_vec());
+    }
+}
+
+/// True if it must not be cached that `path` is missing, because its server can still be allowed, for example when a
+/// link leads there. Ask before the lookup: another thread can allow it in between.
+fn may_appear_later(path: &[u8]) -> bool {
+    is_network_path(path) && !is_on_allowed_server(&displayed_path(path))
+}
+
 /// The `server` of `//server/share`. `//?/` and `//./` begin a device path, which can lead to any server.
-pub fn unc_server(path: &[u8]) -> Option<&[u8]> {
+fn unc_server(path: &[u8]) -> Option<&[u8]> {
     match &path[..unc_root_length(path)] {
         [_, _, server @ ..] if !matches!(server, b"" | b"?" | b".") => Some(server),
         _ => None,
@@ -3212,6 +3238,7 @@ impl<'h> Resolver<'h> {
         if let Some(normalized) = normalized_for_lookup(path) {
             return self.is_dir(&normalized);
         }
+        let is_provisional = may_appear_later(path);
         // `projectReferenceDtsFakingVfs.DirectoryExists`
         let result = self.host.is_dir(path)
             || (!self.options.referenced_outputs.is_empty()
@@ -3219,6 +3246,9 @@ impl<'h> Resolver<'h> {
                     || self.path_through_linked_package(path).is_some_and(|real| {
                         self.directory_exists_if_project_reference_decl_dir(&real)
                     })));
+        if is_provisional {
+            return result;
+        }
         *self.caches.dirs.insert_ref(self.keep(path), result)
     }
 
@@ -3229,8 +3259,12 @@ impl<'h> Resolver<'h> {
         if let Some(normalized) = normalized_for_lookup(path) {
             return self.is_file(&normalized);
         }
+        let is_provisional = may_appear_later(path);
         // Most misses are in directories that don't exist.
         let result = self.is_dir(parent_directory(path)) && self.host.is_file(path);
+        if is_provisional {
+            return result;
+        }
         *self.caches.files.insert_ref(self.keep(path), result)
     }
 
@@ -3243,6 +3277,9 @@ impl<'h> Resolver<'h> {
             return self.package(&normalized);
         }
         let path = inside(dir, b"package.json");
+        if may_appear_later(&path) && !self.is_file(&path) {
+            return None;
+        }
         // `getPackageJsonInfo`: a file that can't be read or parsed is a package without fields.
         let package = self.is_file(&path).then(|| {
             let text = self.read_manifest_text(&path);

@@ -18,10 +18,10 @@ pub use bun_sema::json::Json;
 use bun_sema::program::BuildFiles;
 use bun_sema::resolve::{
     CachedConfig, CaseSensitivity, FileStamp, Host, ModuleDetection, ParseOptions, Paths,
-    ScriptKind, ancestors, basename, case_insensitive_hash, contains_path, inside,
-    is_declaration_file_name, is_javascript, is_network_path, is_plainly_normalized, is_same_path,
-    join, output_declaration_file_name, parent_directory, remove_file_extension, root_length,
-    to_file_name_lower_case, to_path, typescript_path, unc_server,
+    ScriptKind, add_allowed_server, ancestors, basename, case_insensitive_hash, contains_path,
+    inside, is_declaration_file_name, is_javascript, is_network_path, is_on_allowed_server,
+    is_plainly_normalized, is_same_path, join, output_declaration_file_name, parent_directory,
+    remove_file_extension, root_length, to_file_name_lower_case, to_path, typescript_path,
 };
 use bun_sema::session::{Arena, Session};
 use bun_sema::util::SharedSort;
@@ -68,19 +68,10 @@ pub(crate) fn to_syscall_path(path: &[u8]) -> Option<&[u8]> {
     (is_representable && !is_refused(native)).then_some(native)
 }
 
-/// The servers that the checker may read from. The whole process shares them, as it does its connections.
-static ALLOWED_SERVERS: bun_threading::Guarded<Vec<Vec<u8>>> =
-    bun_threading::Guarded::new(Vec::new());
-
 /// `allow_server_of` that follows no links. Also for a server that the process has been to already, where refusing
 /// protects nothing: the target of a link, or a file that the bundler has found.
 pub fn allow_server_named_in(path: &[u8]) {
-    if let Some(server) = unc_server(to_native(path)) {
-        let mut servers = ALLOWED_SERVERS.lock();
-        if !servers.iter().any(|it| it.eq_ignore_ascii_case(server)) {
-            servers.push(server.to_vec());
-        }
-    }
+    add_allowed_server(to_native(path));
 }
 
 /// Lets the checker read from the server that `path` is on, if it's on one. Only for a path from someone who can run
@@ -116,20 +107,18 @@ pub fn allow_servers_of_arguments(cwd: &[u8], paths: &mut dyn Iterator<Item = &[
 /// servers.
 fn is_nt_object_name(native: &[u8]) -> bool {
     matches!(native, [b'/' | b'\\', ..])
-        && (bun_core::strings::tokenize(&Path::resolve(&[native]), b"/\\").next())
+        && (bun_core::strings::tokenize_any(&Path::resolve(&[native]), b"/\\").next())
             .is_some_and(|first| first == b"??" || first.eq_ignore_ascii_case(b"Device"))
 }
 
 /// True if the system must not be asked about the path `native`. Windows logs in to a server just to tell whether a file
 /// exists there, so `import "//server/share/a"` would send the user's credentials to `server`. `osvfs` refuses every
 /// network path. Here the servers of `allow_server_of` are the exception.
-pub(crate) fn is_refused(native: &[u8]) -> bool {
+pub fn is_refused(native: &[u8]) -> bool {
     if !is_network_path(native) {
         return cfg!(windows) && is_nt_object_name(native);
     }
-    let servers = ALLOWED_SERVERS.lock();
-    !unc_server(native)
-        .is_some_and(|server| servers.iter().any(|it| it.eq_ignore_ascii_case(server)))
+    !is_on_allowed_server(native)
 }
 
 pub(crate) fn stat(path: &[u8]) -> Option<bun_sys::Stat> {
@@ -355,7 +344,7 @@ pub fn types_named_for(
 pub fn from_argument(cwd: &[u8], path: &[u8]) -> Vec<u8> {
     let is_native = match cfg!(windows) {
         // `\\?\C:\a` is `C:\a`.
-        true => path.starts_with(br"\\?\"),
+        true => is_network_path(path),
         false => path.starts_with(b"/"),
     };
     match is_native {
@@ -846,6 +835,9 @@ impl Disk {
     /// `project`: a path in the project, in the checker's path format. See `allow_server_of`.
     pub fn with_already_read(threads: usize, already_read: AlreadyRead, project: &[u8]) -> Self {
         allow_server_of(project);
+        for path in already_read.keys() {
+            allow_server_named_in(path);
+        }
         let case_sensitivity = file_system_case_sensitivity(project);
         Disk {
             threads,
@@ -963,6 +955,10 @@ impl Disk {
         // other entries.
         let cell = match self.directories.get_ref(path) {
             Some(known) => known,
+            // Not cached, because a link or the bundler can lead to its server later.
+            None if is_refused(to_native(path)) => {
+                return &Directory::Missing;
+            }
             None => (self.directories).insert_ref(path.to_vec(), OnceLock::new()),
         };
         cell.get_or_init(|| {
@@ -2097,5 +2093,23 @@ impl Host for Disk {
     }
     fn run_regions_inline(&self, work: &mut dyn FnMut()) {
         crate::run_regions_inline_during(work);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn nt_object_names() {
+        for path in [
+            "/Device/Mup/a/b",
+            "/a/../Device/Mup/a",
+            "/./device/a",
+            "/a/../??/UNC/a",
+        ] {
+            assert!(super::is_nt_object_name(path.as_bytes()), "{path}");
+        }
+        for path in ["/", "/Devices/a", "/a/Device/b", "C:/Device/a", "Device/a"] {
+            assert!(!super::is_nt_object_name(path.as_bytes()), "{path}");
+        }
     }
 }

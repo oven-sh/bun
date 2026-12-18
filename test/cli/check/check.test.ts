@@ -37446,10 +37446,9 @@ export const a: string = [fromPaths, fromRootDirs, fromReference, fromReferenceP
       test.skipIf(isRoot)("isn't where an incremental check saves its results", async () => {
         using dir = project({});
         const toRoot = repeat("../", realpathSync(String(dir)).split(/[\\/]/).filter(Boolean).length);
-        writeFileSync(
-          join(String(dir), "tsconfig.json"),
-          withOptions({ incremental: true, tsBuildInfoFile: `\${configDir}/${toRoot}??/UNC/localhost/none/info` }),
-        );
+        // Neither is TS5116, which only looks at how the path starts. On Windows `..` can't leave the drive.
+        const tsBuildInfoFile = (isWindows ? "/Device/Mup" : `\${configDir}/${toRoot}??/UNC`) + "/localhost/none/info";
+        writeFileSync(join(String(dir), "tsconfig.json"), withOptions({ incremental: true, tsBuildInfoFile }));
         const { stdout, exitCode } = await check(dir);
         expect(stdout).toMatch(/TS5033: Could not write file '.*': .*(EINVAL|invalid argument)/i);
         expect(exitCode).toBe(1);
@@ -37484,12 +37483,15 @@ export const a: string = [fromPaths, fromRootDirs, fromReference, fromReferenceP
         expect(exitCode).toBe(1);
       });
 
-      test.skipIf(!isWindows)("isn't confused with a local argument that starts with \\\\?\\", async () => {
-        using dir = project({ "a.ts": unusedLocal, "args.txt": "--noUnusedLocals" });
-        const { stdout, exitCode } = await check(dir, [`@\\\\?\\${realpathSync(String(dir))}\\args.txt`]);
-        expect(codesOf(stdout)).toEqual(["TS6133"]);
-        expect(exitCode).toBe(1);
-      });
+      test.skipIf(!isWindows).each(["\\\\?\\", "//?/", "\\??\\"])(
+        "isn't confused with a local argument that starts with %s",
+        async prefix => {
+          using dir = project({ "a.ts": unusedLocal, "args.txt": "--noUnusedLocals" });
+          const { stdout, exitCode } = await check(dir, [`@${prefix}${realpathSync(String(dir))}\\args.txt`]);
+          expect(codesOf(stdout)).toEqual(["TS6133"]);
+          expect(exitCode).toBe(1);
+        },
+      );
 
       test.skipIf(!isWindows)("is read by `bun build --check` next to a file of the bundle", async () => {
         using remote = tempDir("bun-check", {
@@ -37545,6 +37547,53 @@ export const a: string = [fromPaths, fromRootDirs, fromReference, fromReferenceP
         expect(stdout).toContain("imported-by-the-remote-file");
         expect(exitCode).toBe(0);
       });
+
+      test("is read once its server is allowed, even if it was refused before", async () => {
+        using remote = tempDir("bun-check", {
+          "shared.js": "",
+          "p/package.json": `{ "main": "main.js" }`,
+          "p/main.js": "",
+        });
+        using dir = project({
+          "a.js": `import "${onServer(remote)}/shared";\nimport "${onServer(remote)}/p";\n`,
+          "b.js": `import "shared";\nimport "p";\n`,
+          ".eslintrc.json": JSON.stringify({
+            root: true,
+            parserOptions: { ecmaVersion: 2022, sourceType: "module" },
+            plugins: ["import"],
+            rules: { "import/no-unresolved": "error" },
+            overrides: [{ files: ["b.js"], settings: { "import/resolver": { node: { paths: [onServer(remote)] } } } }],
+          }),
+        });
+        const { stdout, exitCode } = await run(String(dir), ["lint", "--threads=1", "a.js", "b.js"]);
+        expect(stdout.match(/module '.*'/g)).toEqual(["shared", "p"].map(it => `module '${onServer(remote)}/${it}'`));
+        expect(exitCode).toBe(1);
+      });
+
+      test.skipIf(!isWindows)("is read if it's a script of a page and an argument is on its server", async () => {
+        using remote = server();
+        const src = `${onServer(remote)}/wrong.ts`.replaceAll("/", "\\");
+        using dir = project({
+          "index.html": `<script type="module" src="${src}"></script>`,
+          "html.d.ts": `declare module "*.html";\n`,
+          "a.ts": `import page from "./index.html";\npage;\n`,
+        });
+        const { stdout, exitCode } = await check(dir, ["a.ts", `@${onServer(remote)}/args.txt`]);
+        expect(codesOf(stdout)).toEqual(["TS2322"]);
+        expect(exitCode).toBe(1);
+      });
+
+      test.skipIf(!isWindows)(
+        "is read if it's a script of a page and the working directory is on its server",
+        async () => {
+          using remote = server();
+          using dir = tempDir("bun-check", { "index.html": `<script type="module" src="/wrong.ts"></script>` });
+          const cwd = onServer(remote).replaceAll("/", "\\");
+          const { stdout, stderr, exitCode } = await run(cwd, ["--check", join(String(dir), "index.html")]);
+          expect(codesOf(stdout + stderr)).toEqual(["TS2322"]);
+          expect(exitCode).toBe(1);
+        },
+      );
 
       test.skipIf(!isWindows)("isn't read if it's a script of a page", async () => {
         using remote = server();

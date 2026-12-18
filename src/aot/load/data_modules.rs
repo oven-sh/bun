@@ -25,10 +25,11 @@ pub(crate) fn parse_data_module<'s>(
     source: &SourceFile<'_>,
     arena: &'s Arena,
     atoms: &Interner<'s>,
+    note_file_read: &dyn Fn(&[u8], usize),
 ) -> ParsedDataModule<'s> {
     let (mut failure, mut failed_at) = (None, None);
     let module = messages.with_log(|log| {
-        let module = provider.parse_data(source, arena, atoms, log);
+        let module = provider.parse_data_noting_files(source, arena, atoms, log, note_file_read);
         let msgs = log.msgs.get_mut();
         if matches!(module, Err(DataFailure::InvalidText))
             && let Some(first) = msgs.iter().position(|it| it.kind == Kind::Err)
@@ -441,7 +442,14 @@ mod tests {
             contents: b"a = 1",
             loader: Loader::Toml,
         };
-        let parsed = parse_data_module(&WithoutServices, &messages, &source, arena, &atoms);
+        let parsed = parse_data_module(
+            &WithoutServices,
+            &messages,
+            &source,
+            arena,
+            &atoms,
+            &|_, _| {},
+        );
         let default = default_export(&parsed.hir);
         let ExprKind::Unary {
             op: UnOp::Void,
@@ -469,7 +477,14 @@ mod tests {
             contents: b"{",
             loader: Loader::Json,
         };
-        let parsed = parse_data_module(&WithoutServices, &messages, &source, arena, &atoms);
+        let parsed = parse_data_module(
+            &WithoutServices,
+            &messages,
+            &source,
+            arena,
+            &atoms,
+            &|_, _| {},
+        );
         let said = &b"\"/project/a.json\" is not valid JSON"[..];
         assert_eq!(parsed.failure.as_deref(), Some(said));
         let log = written_log(&messages);
@@ -487,7 +502,14 @@ mod tests {
             contents: b"\0asm",
             loader: Loader::Wasm,
         };
-        let parsed = parse_data_module(&WithoutServices, &messages, &source, arena, &atoms);
+        let parsed = parse_data_module(
+            &WithoutServices,
+            &messages,
+            &source,
+            arena,
+            &atoms,
+            &|_, _| {},
+        );
         assert!(parsed.web_assembly.is_none());
         assert_eq!(written_log(&messages).errors.get(), 1);
     }
@@ -504,7 +526,14 @@ mod tests {
                 contents: b"\0asm",
                 loader,
             };
-            parse_data_module(&EmbeddingProvider, &messages, &source, arena, &atoms)
+            parse_data_module(
+                &EmbeddingProvider,
+                &messages,
+                &source,
+                arena,
+                &atoms,
+                &|_, _| {},
+            )
         };
 
         let wasm = parse(Loader::Wasm);
@@ -533,7 +562,14 @@ mod tests {
                 contents: b"\0asm\x01\0\0\0",
                 loader,
             };
-            parse_data_module(&EmbeddingProvider, &messages, &source, arena, &atoms)
+            parse_data_module(
+                &EmbeddingProvider,
+                &messages,
+                &source,
+                arena,
+                &atoms,
+                &|_, _| {},
+            )
         };
 
         let file = parse(Loader::File);
@@ -559,7 +595,14 @@ mod tests {
             contents: b"\0asm\x02\0\0\0",
             loader: Loader::File,
         };
-        let file = parse_data_module(&EmbeddingProvider, &messages, &source, arena, &atoms);
+        let file = parse_data_module(
+            &EmbeddingProvider,
+            &messages,
+            &source,
+            arena,
+            &atoms,
+            &|_, _| {},
+        );
         assert!(file.web_assembly.is_none());
         assert!(written_log(&messages).msgs.is_empty());
     }
@@ -575,7 +618,14 @@ mod tests {
             contents: br#"{"a":1}"#,
             loader: Loader::Json,
         };
-        let parsed = parse_data_module(&WithoutServices, &messages, &source, arena, &atoms);
+        let parsed = parse_data_module(
+            &WithoutServices,
+            &messages,
+            &source,
+            arena,
+            &atoms,
+            &|_, _| {},
+        );
         let [(root, HostValue::Data(value))] = *parsed.host_values else {
             panic!("expected one value, found {:?}", parsed.host_values);
         };

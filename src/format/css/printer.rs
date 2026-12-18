@@ -1063,6 +1063,33 @@ impl<'a> Printer<'a, '_> {
         let node = statement.node();
         let is_placeholder = node.name.starts_with(b"prettier-placeholder");
         let semicolon = self.semicolon_of_at_rule(statement.scope);
+        if !node.head.is_empty() {
+            let (head, spaces) = node.head.split_at(node.head.trim_ascii_end().len());
+            // In Less it may be the name of a variable.
+            match head.get(1 + node.name.len()..) {
+                Some(params) if self.syntax() != Syntax::Less => {
+                    self.sink.token("@");
+                    self.sink.text(&maybe_to_lower_case(node.name));
+                    self.sink.text(params);
+                }
+                _ => self.sink.text(head),
+            }
+            // A form feed ends an SCSS comment.
+            if ends_with_unescaped_backslash(head) || bun_core::strings::contains_char(spaces, 0x0C)
+            {
+                self.sink
+                    .text(if spaces.is_empty() { b" " } else { spaces });
+            } else if last_line_has_inline_comment(head)
+                && bun_core::strings::contains_char(spaces, b'\n')
+            {
+                self.sink.hard_line();
+            } else if node.has_block {
+                self.sink.token(" ");
+            }
+            return self
+                .sink
+                .token(if node.has_block { "{" } else { semicolon });
+        }
         // `/^\(\s*\)$/`
         let is_detached_ruleset_call = node
             .raw_params

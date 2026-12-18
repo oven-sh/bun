@@ -2662,6 +2662,14 @@ describe.concurrent("bun fmt", () => {
       expect(await inBothFlavors(files)).toEqual([expected, expected]);
     });
 
+    test("is one in an unclosed url( if the file ends with a )", async () => {
+      // Prettier 3.9.9 prints `@media a;`.
+      const files = { "a.scss": "@media a url(b {\n}\n@include c(d)" };
+      const errors = [problem("a.scss", "Unclosed bracket", [1, 13, "@media a url(b {"])];
+      const expected = { files, errors, exitCode: 2 };
+      expect(await inBothFlavors(files)).toEqual([expected, expected]);
+    });
+
     // Each row is the head of a rule and Prettier 3.9.9's output for the whole file.
     test.each([
       ["@media a // (b\n{", "@media a //;\n"],
@@ -2794,6 +2802,483 @@ describe.concurrent("bun fmt", () => {
     const files = { "a.css": `@custom-selector   :--a ${before};\n`, "b.css": written };
     const result = await format(files, ["--log-level=warn"], { reads: ["a.css", "b.css"] });
     expect(result).toMatchObject({ files: { "a.css": written, "b.css": written }, stderr: "", exitCode: 0 });
+  });
+
+  describe("a comment in the parameters of an at-rule", () => {
+    // Each row is the language, the text and Bun's output, both without the rule that follows, and Prettier 3.9.9's
+    // output, or `null` if it rejects the text.
+    type Row = [language: string, before: string, after: string, byPrettier?: string | null];
+    const check = async (...[language, before, after, byPrettier]: Row) => {
+      const [a, b, written] = [`a.${language}`, `b.${language}`, after + ".a:hover {\n  b: c;\n}\n"];
+      if (byPrettier) expect(written).not.toBe(byPrettier);
+      const files = { [a]: before + ".a:hover{b:c}\n", [b]: written };
+      for (const result of await Promise.all([
+        format(files, ["--log-level=warn"], { reads: [a, b] }),
+        format(files, ["--log-level=warn", "--flavor=oxfmt"], { reads: [a, b] }),
+      ])) {
+        expect(result).toMatchObject({ files: { [a]: written, [b]: written }, stderr: "", exitCode: 0 });
+      }
+    };
+
+    test.each<Row>([
+      ["less", "@a:   b // (c\n  d;\n", "@a:   b // (c\n  d;\n", "@a: b // (c\n  d; .a: hover{b: c};\n"],
+      ["less", "@A :   b // [c\n;\n", "@A :   b // [c\n;\n", "@A: b // [c\n  ; .a: hover{b: c};\n"],
+      ["less", "@a://b (c\n  d;\n", "@a://b (c\n  d;\n", "@a: //b (c\n  d; .a: hover{b: c};\n"],
+      ["less", "@a: b// ((c)\n;\n", "@a: b// ((c)\n;\n", "@a: b// ((c)\n;\n.a:hover{b:c};\n"],
+      ["less", "@a: f(\n  b // {\n);\n", "@a: f(\n  b // {\n);\n", "@a: f(\n    b // {\n  )\n  ; .a: hover{b: c};\n"],
+      [
+        "less",
+        "@a: f(b, // 1) c [d\n  e);\n",
+        "@a: f(b, // 1) c [d\n  e);\n",
+        "@a: f(\n    b,\n    // 1) c [d\n    e\n  )\n  ; .a: hover{b: c};\n",
+      ],
+      [
+        "less",
+        "@a: f(b; // (c\n  [d; e], {f: g;});\n",
+        "@a: f(b; // (c\n  [d; e], {f: g;});\n",
+        "@a: f(\n    b; // (c\n    [d; e],\n    {f: g;}\n  )\n  ; .a: hover{b: c};\n",
+      ],
+      ["less", "@a: // (b\n{C:d}\n", "@a: // (b\n{\n  C: d;\n};\n", "@a: // (b\n  {C: d} .a: hover{b: c};\n"],
+      ["less", "x{@a:   b // (c\n}\n", "x {\n  @a:   b // (c\n  ;\n}\n", null],
+      ["less", "x{@r() // (a\n;}\n", "x {\n  @r() // (a\n  ;\n}\n", null],
+      // Not every `//` starts a comment.
+      [
+        "less",
+        "@import url( //a ) // (b\n;\n",
+        "@import url( //a ) // (b\n;\n",
+        "@import url(//a) // (b\n  ; .a: hover{b: c};\n",
+      ],
+      [
+        "less",
+        "@import URL( //a ) // (b\n;\n",
+        "@import URL( //a ) // (b\n;\n",
+        "@import URL( //a ) // (b\n;\n.a:hover{b:c};\n",
+      ],
+      [
+        "less",
+        '@a: image-url( // (b\n  "c");\n',
+        '@a: image-url( // (b\n  "c");\n',
+        '@a: image-url(\n    // (b\n    "c"\n  )\n  ; .a: hover{b: c};\n',
+      ],
+      [
+        "less",
+        "@a: myurl( // (b\n  c);\n",
+        "@a: myurl( // (b\n  c);\n",
+        "@a: myurl(\n    // (b\n    c\n  )\n  ; .a: hover{b: c};\n",
+      ],
+      [
+        "less",
+        "@a: .url( // (b\n  c)[d];\n",
+        "@a: .url( // (b\n  c)[d];\n",
+        "@a: .url(\n    // (b\n    c\n  )\n  [d]; .a: hover{b: c};\n",
+      ],
+      ["less", '@a: f("//b") // (c\n;\n', '@a: f("//b") // (c\n;\n', '@a: f("//b") // (c\n  ; .a: hover{b: c};\n'],
+      ["less", "@a: // (b\n  c\\//d;\n", "@a: // (b\n  c\\//d;\n", "@a: // (b\n  c\\ //d;\n  .a: hover{b: c};\n"],
+      ["less", "@a: // (b\n  http://c;\n", "@a: // (b\n  http://c;\n", "@a: // (b\n  http: //c;\n  .a: hover{b: c};\n"],
+      [
+        "less",
+        "@a: f(b:// (c\n  d);\n",
+        "@a: f(b:// (c\n  d);\n",
+        "@a: f(\n    b: // (c\n    d\n  )\n  ; .a: hover{b: c};\n",
+      ],
+      [
+        "less",
+        "@a: f(1://b (c\n  d);\n",
+        "@a: f(1://b (c\n  d);\n",
+        "@a: f(\n    1: //b (c\n    d\n  )\n  ; .a: hover{b: c};\n",
+      ],
+      ["less", "@a-1b://c (d\n  e;\n", "@a-1b://c (d\n  e;\n", "@a-1b: //c (d\n  e; .a: hover{b: c};\n"],
+      [
+        "less",
+        "@keyframes   a // (b\n{to{c:d}}\n",
+        "@keyframes   a // (b\n{\n  to {\n    c: d;\n  }\n}\n",
+        "@keyframes a // (b\n{to{c:d}}\n.a:hover{b:c};\n",
+      ],
+      [
+        "less",
+        "@layer a // (b\n// c\n; /* d\n e */\n",
+        "@layer a // (b\n// c\n; /* d\n e */\n",
+        "@layer a // (b\n// c\n; /* d\n e */\n.a:hover{b:c};\n",
+      ],
+      ["less", "@a: b // (c\n  d\\ ;\n", "@a: b // (c\n  d\\ ;\n", "@a: b // (c\n  d\\; .a: hover{b: c};\n"],
+      [
+        "less",
+        "@keyframes // (a\n  /* // */ b\\ \n{to{c:d}}\n",
+        "@keyframes // (a\n  /* // */ b\\ \n{\n  to {\n    c: d;\n  }\n}\n",
+        "@keyframes // (a\n  /* // */ b\\ \n{to{c:d}}\n.a:hover{b:c};\n",
+      ],
+      [
+        "less",
+        "@keyframes // (a\n  @{b} {to{c:d}}\n",
+        "@keyframes // (a\n  @{b} {\n  to {\n    c: d;\n  }\n}\n",
+        "@keyframes // (a\n  @{b} {to{c:d}}\n.a:hover{b:c};\n",
+      ],
+      ["less", "@a: b// [c)\n;\n", "@a: b// [c)\n;\n", "@a: b// [c)\n;\n.a:hover{b:c};\n"],
+      [
+        "less",
+        '@a: b // (c\'s "d" *\n;\n',
+        '@a: b // (c\'s "d" *\n;\n',
+        '@a: b // (c\'s "d" *\n  ; .a: hover{b: c};\n',
+      ],
+      // A later comment doesn't close it.
+      [
+        "less",
+        "@a: b // (c\n;\n// d)\n",
+        "@a: b // (c\n;\n// d)\n",
+        "@a: b // (c\n  ; // d)\n  .a: hover{\n  b: c;\n};\n",
+      ],
+      [
+        "less",
+        "@a: b // (c\n;\n@d: e // (f\n  g // h; i)\n;\n",
+        "@a: b // (c\n;\n@d: e // (f\n  g // h; i)\n;\n",
+        "@a: b // (c\n  ; @d: e // (f\n  g // h; i)\n  ; .a: hover{b: c};\n",
+      ],
+      [
+        "less",
+        "@a: b // (c\n;\nx{#d > .e();}\n",
+        "@a: b // (c\n;\nx {\n  #d > .e();\n}\n",
+        "@a: b // (c\n  ; x{#d > .e() ;} .a: hover{b: c};\n",
+      ],
+      [
+        "less",
+        "@a: b // (c\n;\nx{d: e(f)}\ny{#g > .h();}\n",
+        "@a: b // (c\n;\nx {\n  d: e(f);\n}\ny {\n  #g > .h();\n}\n",
+        "@a: b // (c\n  ; x{d: e(f)} y{#g > .h() ;} .a: hover{b: c};\n",
+      ],
+      [
+        "less",
+        "@a: b // (c\n;\n.d(\n  @e; // 1) f\n  @g\n) {h:i}\n",
+        "@a: b // (c\n;\n.d(\n  @e; // 1) f\n  @g\n) {\n  h: i;\n}\n",
+        "@a: b // (c\n  ;\n  .d(\n    @e; // 1) f\n    @g\n  ){\n  h: i;\n};\n.a:hover {\n  b: c;\n}\n",
+      ],
+      ["less", "@a: b // (c\n;\n// url(d\n", "@a: b // (c\n;\n// url(d\n", null],
+      [
+        "less",
+        "@foo (a) // (b\n; c);\n@d: e // (f\n;\n",
+        "@foo (a) // (b\n; c);\n@d: e // (f\n;\n",
+        "@foo (a) // (b\n; c);\n@d: e // (f\n  ; .a: hover{b: c};\n",
+      ],
+      // postcss-less counts offsets from the end of the first comment.
+      [
+        "less",
+        "x{a: url(\n\"b\")}\n// c's\ny{d: 'e'}\n@layer f // (g\n;\n",
+        'x {\n  a: url("b");\n}\n// c\'s\ny {\n  d: "e";\n}\n@layer f // (g\n;\n',
+        'x {\n  a: url("b");\n}\n// c\'s\ny {\n  d: "e";\n}\n@layer f // (g\n;\n.a:hover{b:c};\n',
+      ],
+      [
+        "less",
+        "/* prettier-ignore */\n@a:   b // (c\n;\n",
+        "/* prettier-ignore */\n@a:   b // (c\n;\n",
+        "/* prettier-ignore */\n@a:   b // (c\n;\n.a:hover{b:c}\n",
+      ],
+    ])("doesn't open a bracket: %s %j", check);
+
+    test.each<Row>([
+      [
+        "less",
+        "@media   a // b; c\n{d{e:f}}\n",
+        "@media   a // b; c\n{\n  d {\n    e: f;\n  }\n}\n",
+        "@media a // b;\nc {\n  d {\n    e: f;\n  }\n}\n.a:hover {\n  b: c;\n}\n",
+      ],
+      ["less", "@media a // b { c\n{d{e:f}}\n", "@media a // b { c\n{\n  d {\n    e: f;\n  }\n}\n", null],
+      [
+        "less",
+        "@media a // b } c\n  and (d){e{f:g}}\n",
+        "@media a // b } c\n  and (d) {\n  e {\n    f: g;\n  }\n}\n",
+        null,
+      ],
+      [
+        "less",
+        "@media a//b; c\n{d{e:f}}\n",
+        "@media a//b; c\n{\n  d {\n    e: f;\n  }\n}\n",
+        "@media a//b;\nc {\n  d {\n    e: f;\n  }\n}\n.a:hover {\n  b: c;\n}\n",
+      ],
+      [
+        "less",
+        "@media   a // (b; c\n  and (d) {e{f:g}}\n",
+        "@media a // (b; c\n  and (d) {\n  e {\n    f: g;\n  }\n}\n",
+        "@media a //;\n",
+      ],
+      [
+        "less",
+        '@media a // b; "c"\n\n{d{e:f}}\n',
+        '@media a // b; "c"\n{\n  d {\n    e: f;\n  }\n}\n',
+        "@media a // b;\nc {\n  d {\n    e: f;\n  }\n}\n.a:hover {\n  b: c;\n}\n",
+      ],
+      ["less", "@media a // b;\n{c{d:e}}\n", "@media a // b;\n{\n  c {\n    d: e;\n  }\n}\n", null],
+      ["less", "@media a // b;\n/* c */\n{d{e:f}}\n", "@media a // b;\n/* c */ {\n  d {\n    e: f;\n  }\n}\n", null],
+      [
+        "less",
+        "@media a // b;\n  and (c) // d; e\n{f{g:h}}\n",
+        "@media a // b;\n  and (c) // d; e\n{\n  f {\n    g: h;\n  }\n}\n",
+        null,
+      ],
+      [
+        "less",
+        "@media a // b;\n  and (c) // (d\n{e{f:g}}\n",
+        "@media a // b;\n  and (c) // (d\n{\n  e {\n    f: g;\n  }\n}\n",
+        null,
+      ],
+      [
+        "less",
+        "@media a // b;\n  and (c) // [d\n{e{f:g}}\n",
+        "@media a // b;\n  and (c) // [d\n{\n  e {\n    f: g;\n  }\n}\n",
+        null,
+      ],
+      [
+        "less",
+        "@media a // b;\n  and (c) // 1) d (e\n{f{g:h}}\n",
+        "@media a // b;\n  and (c) // 1) d (e\n{\n  f {\n    g: h;\n  }\n}\n",
+        null,
+      ],
+      [
+        "less",
+        "@media a // b;\n  and (c) // d { e\n{f{g:h}}\n",
+        "@media a // b;\n  and (c) // d { e\n{\n  f {\n    g: h;\n  }\n}\n",
+        null,
+      ],
+      [
+        "less",
+        "@media a // b;\n  and (c) // d } e\n{f{g:h}}\n",
+        "@media a // b;\n  and (c) // d } e\n{\n  f {\n    g: h;\n  }\n}\n",
+        null,
+      ],
+      [
+        "less",
+        "@media a // b;\n  and (c) // url(d\n{e{f:g(h)}}\n",
+        "@media a // b;\n  and (c) // url(d\n{\n  e {\n    f: g(h);\n  }\n}\n",
+        null,
+      ],
+      [
+        "less",
+        "@media a, // b;\n  @cD {e{f:g}}\n",
+        "@media a, // b;\n  @cD {\n  e {\n    f: g;\n  }\n}\n",
+        "@media a, // b;\n@cd {\n  e {\n    f: g;\n  }\n}\n.a:hover {\n  b: c;\n}\n",
+      ],
+      [
+        "less",
+        "@media a, // b;\n  @c[d] {e{f:g}}\n",
+        "@media a, // b;\n  @c[d] {\n  e {\n    f: g;\n  }\n}\n",
+        "@media a, // b;\n@c [d] {\n  e {\n    f: g;\n  }\n}\n.a:hover {\n  b: c;\n}\n",
+      ],
+      [
+        "less",
+        "@supports (a: f(http://b)) {\n@media c // d; e\n{f{g:h}}}\n",
+        "@supports (a: f(http://b)) {\n  @media c // d; e\n  {\n    f {\n      g: h;\n    }\n  }\n}\n",
+        "@supports (a: f(http://b)) {\n  @media c // d;\n  e {\n    f {\n      g: h;\n    }\n  }\n}\n.a:hover {\n  b: c;\n}\n",
+      ],
+      ["less", "@media a // b; url(c\n{d{e:f(g)}}\n", "@media a // b; url(c\n{\n  d {\n    e: f(g);\n  }\n}\n", null],
+      [
+        "less",
+        "@media a // b {\n  and (c) {d{e:f}}\n",
+        "@media a // b {\n  and (c) {\n  d {\n    e: f;\n  }\n}\n",
+        null,
+      ],
+      [
+        "less",
+        "@media a, // b; c\n  @{d} {e{f:g}}\n",
+        "@media a, // b; c\n  @{d} {\n  e {\n    f: g;\n  }\n}\n",
+        "@media a, // b;\nc @{d} {\n  e {\n    f: g;\n  }\n}\n.a:hover {\n  b: c;\n}\n",
+      ],
+      ["less", "@media a // b; (c\n{x{#d > .e();}}\n", "@media a // b; (c\n{\n  x {\n    #d > .e();\n  }\n}\n", null],
+      [
+        "less",
+        "@media a // b; c\n\u00a0{d{e:f}}\n",
+        "@media a // b; c\n\u00a0 {\n  d {\n    e: f;\n  }\n}\n",
+        "@media a // b;\nc \u00a0 {\n  d {\n    e: f;\n  }\n}\n.a:hover {\n  b: c;\n}\n",
+      ],
+      ["less", "x{@media a // @{b}\n{c:d}}\n", "x {\n  @media a // @{b}\n  {\n    c: d;\n  }\n}\n", null],
+      ["less", "@container (a) // b; (c\n{d{e:f}}\n", "@container (a) // b; (c\n{\n  d {\n    e: f;\n  }\n}\n", null],
+      ["less", "x{.media() // [{]\n;}\n", "x {\n  .media(); // [{]\n}\n", null],
+      [
+        "less",
+        "@media : a // b;\n;\n@media c // d; e\n{f{g:h}}\n",
+        "@media: a // b\n;\n@media c // d; e\n{\n  f {\n    g: h;\n  }\n}\n",
+        "@media: a // b\n;\n@media c // d;\ne {\n  f {\n    g: h;\n  }\n}\n.a:hover {\n  b: c;\n}\n",
+      ],
+      [
+        "less",
+        "x{a: url(\n\"b\")}\n// c's\ny{d: 'e'}\n@media f // g {\n{h{i:j}}\n",
+        'x {\n  a: url("b");\n}\n// c\'s\ny {\n  d: "e";\n}\n@media f // g {\n{\n  h {\n    i: j;\n  }\n}\n',
+        null,
+      ],
+      [
+        "less",
+        "@media /* #{ */ a // b; c\n{d{e:f}}\n",
+        "@media /* #{ */ a // b; c\n{\n  d {\n    e: f;\n  }\n}\n",
+        "@media a // b;\nc {\n  d {\n    e: f;\n  }\n}\n.a:hover {\n  b: c;\n}\n",
+      ],
+      // Prettier makes this of a `{` on the next line.
+      [
+        "less",
+        "x{@media a // b {\nc:d;}}\n",
+        "x {\n  @media a // b\n  {\n    c: d;\n  }\n}\n",
+        "x {\n  @media a // b {\n    c: d;\n  }\n}\n.a:hover {\n  b: c;\n}\n",
+      ],
+    ])("doesn't end them: %s %j", check);
+
+    test.each<Row>([
+      [
+        "scss",
+        "@media #{$a} /* b */ {c{d:e}}\n",
+        "@media #{$a} /* b */ {\n  c {\n    d: e;\n  }\n}\n",
+        "@media #{$a} {\n  c {\n    d: e;\n  }\n}\n.a:hover {\n  b: c;\n}\n",
+      ],
+      [
+        "scss",
+        "@MEDIA /* a */ #{$b}{c{d:e}}\n",
+        "@media /* a */ #{$b} {\n  c {\n    d: e;\n  }\n}\n",
+        "@media #{$b} {\n  c {\n    d: e;\n  }\n}\n.a:hover {\n  b: c;\n}\n",
+      ],
+      [
+        "scss",
+        "@media #{$a} /* http://b */ and (c) {d{e:f}}\n",
+        "@media #{$a} /* http://b */ and (c) {\n  d {\n    e: f;\n  }\n}\n",
+        "@media #{$a}  and (c) {\n  d {\n    e: f;\n  }\n}\n.a:hover {\n  b: c;\n}\n",
+      ],
+      [
+        "scss",
+        "@media #{$a} // b\n  and (c) {d{e:f}}\n",
+        "@media #{$a} // b\n  and (c) {\n  d {\n    e: f;\n  }\n}\n",
+        "@media #{$a} \n  and (c) {\n  d {\n    e: f;\n  }\n}\n.a:hover {\n  b: c;\n}\n",
+      ],
+      [
+        "scss",
+        "@media #{$a} /* b */\n{c{d:e}}\n",
+        "@media #{$a} /* b */ {\n  c {\n    d: e;\n  }\n}\n",
+        "@media #{$a} {\n  c {\n    d: e;\n  }\n}\n.a:hover {\n  b: c;\n}\n",
+      ],
+      [
+        "scss",
+        "@media #{$a} /* http://b */ {c{d:e}}\n",
+        "@media #{$a} /* http://b */ {\n  c {\n    d: e;\n  }\n}\n",
+        "@media #{$a} {\n  c {\n    d: e;\n  }\n}\n.a:hover {\n  b: c;\n}\n",
+      ],
+      [
+        "scss",
+        "@media /* #{a} */ // b\n{c{d:e}}\n",
+        "@media /* #{a} */ // b\n{\n  c {\n    d: e;\n  }\n}\n",
+        "@media {\n  c {\n    d: e;\n  }\n}\n.a:hover {\n  b: c;\n}\n",
+      ],
+      [
+        "scss",
+        "@custom-media --a #{$b} // c\f;\n",
+        "@custom-media --a #{$b} // c\f;\n",
+        "@custom-media --a #{$b};\n.a:hover {\n  b: c;\n}\n",
+      ],
+      [
+        "scss",
+        "@custom-media --a #{$b}// c\n// d\n; /* e */\n",
+        "@custom-media --a #{$b}// c\n// d\n; /* e */\n",
+        "@custom-media --a #{$b}; /* e */\n.a:hover {\n  b: c;\n}\n",
+      ],
+      [
+        "scss",
+        "@custom-media --a #{$b} c// d\n;\n",
+        "@custom-media --a #{$b} c// d\n;\n",
+        "@custom-media --a #{$b} c// d;\n.a:hover {\n  b: c;\n}\n",
+      ],
+      [
+        "scss",
+        "@custom-media   --a #{$b} // c\n;\n",
+        "@custom-media --a #{$b}; // c\n",
+        "@custom-media --a #{$b};\n.a:hover {\n  b: c;\n}\n",
+      ],
+      [
+        "css",
+        "@media a /* #{ */ {b{c:d}}\n",
+        "@media a /* #{ */ {\n  b {\n    c: d;\n  }\n}\n",
+        "@media a {\n  b {\n    c: d;\n  }\n}\n.a:hover {\n  b: c;\n}\n",
+      ],
+    ])("stays next to an interpolation: %s %j", check);
+
+    test.each<Row>([
+      // A later comment in the parameters closes the bracket.
+      ["less", "@a: b // (c\n  d // e; f)\n  g;\n", "@a: b // (c\n  d // e; f)\n  g;\n"],
+      ["less", "@a: f(\n  b; // (c\n  d; // e)\n  g; h\n);\n", "@a: f(\n  b; // (c\n  d; // e)\n  g; h\n);\n"],
+      [
+        "less",
+        "@container (a) // (b\n// c; d)\n{e{f:g}}\n",
+        "@container (a) // (b\n// c; d)\n{\n  e {\n    f: g;\n  }\n}\n",
+      ],
+      // Less takes these for text.
+      ["less", "@foo (a) // (b\n; c);\n", "@foo (a) // (b\n; c);\n"],
+      [
+        "less",
+        "@layer a // (b\n;\n// c)\n@layer d;\n@foo (e) // (f\n; g);\n",
+        "@layer a // (b\n;\n// c)\n@layer d;\n@foo (e) // (f\n; g);\n",
+      ],
+      ["less", "@foo (a) // [b\n; c];\n", "@foo (a) // [b\n; c];\n"],
+      ["less", "@foo (a) // b; c\n{d{e:f}}\n", "@foo (a) // b;\nc {\n  d {\n    e: f;\n  }\n}\n"],
+      [
+        "less",
+        "@media   (a:url( //b ))   and (c:d){e{f:g}}\n",
+        "@media (a: url( //b )) and (c: d) {\n  e {\n    f: g;\n  }\n}\n",
+      ],
+      // The rest of the query is printed like a selector, which does no harm.
+      ["less", "@media a // b;\n    and (c) {d{e:f}}\n", "@media a // b;\nand (c) {\n  d {\n    e: f;\n  }\n}\n"],
+      ["less", "@media a, // b;\n// url(c\nd {e{f:g}}\n", "@media a, // b;\n// url(c\nd {\n  e {\n    f: g;\n  }\n}\n"],
+      [
+        "less",
+        "@media a, // b;\n  // c; (d\n  /* e */\n  f {g{h:i}}\n",
+        "@media a, // b;\n// c; (d\n/* e */\nf {\n  g {\n    h: i;\n  }\n}\n",
+      ],
+      [
+        "less",
+        "@media a, // b;\n  c // d: (e) [f]\n{g{h:i}}\n",
+        "@media a, // b;\nc // d: (e) [f]\n{\n  g {\n    h: i;\n  }\n}\n",
+      ],
+      [
+        "less",
+        "@media a // b; // c\n  and (d) // :) (e;)\n{f{g:h}}\n",
+        "@media a // b; // c\nand (d) // :) (e;)\n{\n  f {\n    g: h;\n  }\n}\n",
+      ],
+      [
+        "less",
+        "@media a // b;\n  and (c) // d] [{]\n{e{f:g}}\n",
+        "@media a // b;\nand (c) // d] [{]\n{\n  e {\n    f: g;\n  }\n}\n",
+      ],
+      ["less", "@media a, // b;\n  @{C} {d{e:f}}\n", "@media a, // b;\n@{C} {\n  d {\n    e: f;\n  }\n}\n"],
+      // These aren't queries.
+      ["less", "@media : a // b;\n;\n", "@media: a // b\n;\n"],
+      ["less", "x{.media() // a;\n@B{c:d}}\n", "x {\n  .media() // a;\n  @b {\n    c: d;\n  }\n}\n"],
+      ["css", "@foo a // (b\n; c);\n", "@foo a // (b\n; c);\n"],
+      ["css", "@media a // b;\n", "@media a // b;\n"],
+      ["scss", "@media   #{$a}   and (b:c) {d{e:f}}\n", "@media #{$a}   and (b:c) {\n  d {\n    e: f;\n  }\n}\n"],
+    ])("as Prettier prints it: %s %j", check);
+
+    test("stays before an escaped space at the end of the file", async () => {
+      // Prettier 3.9.9 prints `@custom-media --a #{$b}  d\;`.
+      const result = await format({ "a.scss": "@custom-media --a #{$b} /* c */ d\\ " }, [], { reads: ["a.scss"] });
+      expect(result.files).toEqual({ "a.scss": "@custom-media --a #{$b} /* c */ d\\ ;\n" });
+      expect(result.exitCode).toBe(0);
+    });
+
+    // Each row is the text, the message, its line and column, and Prettier 3.9.9's output. Less 4.9.1 and oxfmt 0.72.0
+    // reject all of them.
+    test.each<[string, string, number, number, string]>([
+      ["@media (a) // b {\n  c{d:e}\n}\n", 'Unexpected "}"', 3, 1, "@media (a) // b {\n  c {\n    d: e;\n  }\n}\n"],
+      ["@media (a // b;\n{c{d:e}}\n", "Unclosed bracket", 1, 8, "@media ;\n"],
+      [
+        "@media (a: http://b) {c{d:e}}\n",
+        "Unclosed bracket",
+        1,
+        8,
+        "@media (a: http://b) {\n  c {\n    d: e;\n  }\n}\n",
+      ],
+      ["@a: b // (c\n;\n@media (d {e{f:g}}\n", "Unclosed bracket", 3, 8, "@a: b // (c\n;\n@media (d {e{f:g}};\n"],
+      ["@a: b // (c\n;\nx{d e}\n", "Expected a declaration or a rule", 3, 3, "@a: b // (c\n  ; x{d e};\n"],
+    ])("doesn't hide a syntax error: %j", async (text, message, line, column) => {
+      const files = { "a.less": text };
+      for (const flags of [[], ["--flavor=oxfmt"]]) {
+        const result = await format(files, ["--log-level=error", ...flags], { reads: ["a.less"] });
+        expect({ files: result.files, error: result.stderr.split("\n\n")[0], exitCode: result.exitCode }).toEqual({
+          files,
+          error: problem("a.less", message, [line, column, text.split("\n")[line - 1]]),
+          exitCode: 2,
+        });
+      }
+    });
   });
 
   describe("a selector without a namespace", () => {
@@ -7511,6 +7996,20 @@ try {
       {},
       300_000,
       (list: (item: (i: number) => string) => string) => [`www.a${list(() => ".")}b\n`, `www.a${list(() => ".")}b\n`],
+    ],
+    [
+      "open brackets in the comments of Less variables",
+      "a.less",
+      {},
+      100_000,
+      (list: (item: (i: number) => string) => string) => Array(2).fill(list(() => "@a: b // (c\n;\n")),
+    ],
+    [
+      "Less media queries without a block",
+      "a.less",
+      {},
+      100_000,
+      (list: (item: (i: number) => string) => string) => Array(2).fill(list(() => "@media a // b;\n")),
     ],
   ] as const)("many %s don't take quadratic time", async (_, name, options, count, texts) => {
     const length = isDebug || isASAN ? count / 10 : count;

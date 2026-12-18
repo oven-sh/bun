@@ -1157,6 +1157,65 @@ describe("bundler", () => {
   });
 
   // A `try` body that can't throw loses its handler and `try` terminal, but the code after the `try` must be kept.
+  for (const reactCompiler of [true, false]) {
+    itBundled(`react-compiler/ValueThatDependsOnTryUpdates${reactCompiler ? "" : "Uncompiled"}`, {
+      files: {
+        "/entry.jsx": /* jsx */ `
+          import { useMemo } from "react";
+          const check = n => { if (n) throw new Error("e" + n); };
+          function Ternary({ n }) { let x; try { x = JSON.parse(n) ? "on" : "off"; } catch { x = "bad"; } return <i>{x}</i>; }
+          function Returned({ n }) { try { return <i>{n ? "on" : "off"}</i>; } catch { return null; } }
+          function Switch({ n }) { let x; try { switch (n) { case 1: x = "a"; break; default: x = "b"; } } catch { return null; } return <i>{x}</i>; }
+          function Around({ n }) {
+            let x;
+            if (n) { try { check(0); x = "on"; } catch { return null; } } else { try { check(0); x = "off"; } catch { return null; } }
+            return <i>{x}</i>;
+          }
+          function Throws({ n }) { let x = "ok"; try { check(n); } catch { x = "bad"; } return <i>{x}</i>; }
+          function Nested({ n }) { let x = "ok"; try { try { check(n); } catch { x = "inner"; check(n - 1); } } catch { x = "outer"; } return <i>{x}</i>; }
+          function Loop({ n }) { let x = 0; try { for (const i of [1, 2]) { check(i > n); x = i; } } catch {} return <i>{x}</i>; }
+          function Caught({ n }) { try { check(n); } catch (e) { return <i>{e.message}</i>; } return <i>ok</i>; }
+          function Mutated({ n }) { const list = []; try { check(n); list.push(1); } catch {} return <i>{list.length + 1}</i>; }
+          function Memo({ n }) { const x = useMemo(() => { try { check(n); return "ok"; } catch { return "bad"; } }, [n]); return <i>{x}</i>; }
+          function Callback({ n }) {
+            const error = useMemo(() => { try { check(n); return null; } catch (e) { return e; } }, [n]);
+            const show = () => error.message;
+            return error ? <i onClick={show}>bad</i> : <i>ok</i>;
+          }
+
+          for (const render of [Ternary, Returned, Switch, Around, Throws, Nested, Loop, Caught, Mutated, Memo, Callback]) {
+            globalThis.cache = undefined;
+            const texts = [0, 1, 2].map(n => render({ n }).children);
+            const isMemoized = render({ n: 0 }) === render({ n: 0 });
+            console.log(render.name, texts.join(), isMemoized);
+          }
+        `,
+        "/node_modules/react/index.js": `exports.useMemo = f => f();`,
+        "/node_modules/react/jsx-runtime.js": `exports.jsx = (type, props) => props;`,
+        "/node_modules/react/jsx-dev-runtime.js": `exports.jsxDEV = (type, props) => props;`,
+        "/node_modules/react/compiler-runtime.js": `exports.c = n => (globalThis.cache ??= Array(n).fill(Symbol.for("react.memo_cache_sentinel")));`,
+      },
+      reactCompiler,
+      target: "browser",
+      backend: "cli",
+      run: {
+        stdout: `
+          Ternary off,on,on ${reactCompiler}
+          Returned off,on,on ${reactCompiler}
+          Switch b,a,b ${reactCompiler}
+          Around off,on,on ${reactCompiler}
+          Throws ok,bad,bad ${reactCompiler}
+          Nested ok,inner,outer ${reactCompiler}
+          Loop 0,1,2 ${reactCompiler}
+          Caught ok,e1,e2 ${reactCompiler}
+          Mutated 2,1,1 ${reactCompiler}
+          Memo ok,bad,bad ${reactCompiler}
+          Callback ok,bad,bad ${reactCompiler}
+        `,
+      },
+    });
+  }
+
   itBundled("react-compiler/DeadTryBodyKeepsTheCodeAfterIt", {
     files: {
       "/entry.jsx": /* jsx */ `

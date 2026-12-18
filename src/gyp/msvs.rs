@@ -466,6 +466,13 @@ fn libraries_of(target: &Dict) -> Result<Vec<Vec<u8>>> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum Architecture {
+    X86,
+    X64,
+    Arm64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ConfigurationType {
     Application,
     DynamicLibrary,
@@ -493,6 +500,7 @@ struct Project<'a> {
     target: &'a Dict,
     configuration: Dict,
     kind: ConfigurationType,
+    architecture: Architecture,
     /// From the directory of the project to that of the .gyp file.
     prefix: Vec<u8>,
     properties: Properties<'a>,
@@ -600,10 +608,10 @@ impl<'a> Project<'a> {
         let mut properties = shared.clone();
         let platform = configuration.text(b"msvs_configuration_platform")?;
         let platform = platform.unwrap_or_else(|| "Win32".into());
-        let short_name = match &platform.to_ascii_lowercase()[..] {
-            b"win32" => "x86",
-            b"x64" => "x64",
-            b"arm64" => "ARM64",
+        let (architecture, short_name) = match &platform.to_ascii_lowercase()[..] {
+            b"win32" => (Architecture::X86, "x86"),
+            b"x64" => (Architecture::X64, "x64"),
+            b"arm64" => (Architecture::Arm64, "ARM64"),
             _ => return Err(unsupported!("the platform {platform}")),
         };
         let sdk = configuration.required_text("msvs_windows_target_platform_version")?;
@@ -627,10 +635,13 @@ impl<'a> Project<'a> {
             ("WindowsTargetPlatformVersion", &sdk),
             ("LinkCompiled", (!is_static).to_string().as_bytes()),
             ("_LinkDLL", when(is_dll, "true").as_bytes()),
-            ("_TrueOnX86", when(short_name == "x86", "true").as_bytes()),
+            (
+                "_TrueOnX86",
+                when(architecture == Architecture::X86, "true").as_bytes(),
+            ),
             (
                 "_FalseUnlessX64",
-                when(short_name != "x64", "false").as_bytes(),
+                when(architecture != Architecture::X64, "false").as_bytes(),
             ),
         ] {
             properties.set_literal(property, value);
@@ -704,7 +715,7 @@ impl<'a> Project<'a> {
         };
         let arm64 = "_ARM64_WINAPI_PARTITION_DESKTOP_SDK_AVAILABLE=1";
         let definitions = [
-            when(short_name == "ARM64", arm64),
+            when(architecture == Architecture::Arm64, arm64),
             when(is_dll, "_WINDLL"),
             unicode,
             multi_byte,
@@ -771,6 +782,7 @@ impl<'a> Project<'a> {
             target,
             configuration,
             kind,
+            architecture,
             prefix,
             properties,
             context,
@@ -1142,7 +1154,6 @@ impl<'a> Project<'a> {
     }
 
     fn assemble(&mut self, settings: &Settings, sources: &[Vec<u8>]) -> Result<Vec<Vec<u8>>> {
-        let architecture = self.expand("$(PlatformTarget)")?;
         let mut metadata = settings.evaluate(&MASM, &self.properties)?;
         let (mut objects, mut outputs) = (Vec::new(), Vec::new());
         let before = self.last_outputs.clone();
@@ -1151,7 +1162,7 @@ impl<'a> Project<'a> {
             let object = self.intermediate(&file, b".obj")?;
             let input = quote_if_needed(&file);
             self.last_outputs.clone_from(&before);
-            let (name, arguments) = if architecture == b"ARM64" {
+            let (name, arguments) = if self.architecture == Architecture::Arm64 {
                 let text = self.intermediate(&file, bun_paths::extension(&file))?;
                 let arguments = [b"/c /P /Fi", &quote(&text)[..], b" /TC ", &input].concat();
                 self.last_outputs = vec![self.push_untracked((VC_BIN, "cl"), arguments, &text)?];
@@ -1160,10 +1171,8 @@ impl<'a> Project<'a> {
             } else {
                 metadata.set("_ObjectFileName", &object);
                 let arguments = [b"/c ", &metadata.switches()?[..], b" /Ta", &input].concat();
-                (
-                    if architecture == b"x64" { "ml64" } else { "ml" },
-                    arguments,
-                )
+                let is_x64 = self.architecture == Architecture::X64;
+                (if is_x64 { "ml64" } else { "ml" }, arguments)
             };
             outputs.push(self.push_untracked((VC_BIN, name), arguments, &object)?);
             objects.push(object);
@@ -1209,7 +1218,10 @@ impl<'a> Project<'a> {
         // The compilers that run at the same time have to take turns to write it.
         let shares_database = shared.is("DebugInformationFormat", "ProgramDatabase")
             || shared.is("DebugInformationFormat", "EditAndContinue");
+        let is_parallel = strings::tokenize(&shared.switches()?, b" ")
+            .any(|it| matches!(it, [b'/' | b'-', b'M', b'P', ..]));
 
+        let first_edge = self.edges.len();
         let (mut named_by_compiler, mut named) = (Vec::new(), Vec::new());
         for source in sources {
             let file = self.file(source)?;
@@ -1281,6 +1293,16 @@ impl<'a> Project<'a> {
                 [&outputs, &inputs],
                 &database,
             )?;
+        }
+        if !is_parallel {
+            let edges = &mut self.edges[first_edge..];
+            if let Some(index) = sources.iter().position(|it| Some(it) == creator.as_ref()) {
+                edges[..=index].rotate_right(1);
+            }
+            for index in 1..edges.len() {
+                let previous = edges[index - 1].outputs[0].clone();
+                edges[index].order_only.push(previous);
+            }
         }
         named_by_compiler.extend(named);
         Ok(named_by_compiler)
@@ -1364,11 +1386,11 @@ impl<'a> Project<'a> {
         inputs.extend(with_directory.cloned());
         let definitions = metadata.list("ModuleDefinitionFile").iter();
         inputs.extend(definitions.filter(|it| !it.is_empty()).cloned());
-        let also_writes = match name {
-            "link" => {
+        let also_writes = match self.kind {
+            ConfigurationType::StaticLibrary => Default::default(),
+            _ => {
                 ["ProgramDatabaseFile", "ImportLibrary", "MapFileName"].map(|it| metadata.text(it))
             }
-            _ => Default::default(),
         };
         let action = |program, arguments| Action::ResponseFile { program, arguments };
         let files = [&[metadata.text("OutputFile").to_vec()], &inputs[..]];

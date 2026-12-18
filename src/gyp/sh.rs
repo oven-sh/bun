@@ -51,6 +51,16 @@ impl Host {
         }
     }
 
+    /// Python's `subprocess.run(argv)`.
+    pub(crate) fn capture(
+        &self,
+        program: &ZStr,
+        argv: &[&[u8]],
+        cwd: &[u8],
+    ) -> Result<(Exit, Vec<u8>)> {
+        self.run(program, argv, cwd, Streams::CaptureStdout)
+    }
+
     /// Python's `subprocess.run(command, shell=True)`.
     pub(crate) fn capture_shell(&self, command: &[u8], cwd: &[u8]) -> Result<(Exit, Vec<u8>)> {
         let streams = Streams::CaptureStdout;

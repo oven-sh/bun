@@ -38,6 +38,9 @@ impl Output {
     }
 }
 
+/// In place of one that was not found.
+pub(crate) const PYTHON: &[u8] = b"python";
+
 pub(crate) struct Host {
     /// As `process.cwd()` has it: without symlinks, except on Windows.
     pub(crate) cwd: Vec<u8>,
@@ -47,9 +50,8 @@ pub(crate) struct Host {
     /// A `python3` that was taken for its name, and whether it works.
     #[cfg(unix)]
     pub(crate) unchecked_python: Option<(Path, OnceLock<bool>)>,
-    /// `None` unless `configure` has left the search for later.
     #[cfg(windows)]
-    pub(crate) default_python: Option<OnceLock<Option<Vec<u8>>>>,
+    pub(crate) default_python: OnceLock<Vec<u8>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -365,12 +367,19 @@ impl Host {
         Ok((exit, stdout))
     }
 
+    /// A package that is not trusted can have a bin of that name.
+    pub(crate) fn which_python(&self, name: &[u8]) -> Option<Path> {
+        let path = bun_which::strip_bin_dirs(self.env.get(b"PATH").unwrap_or_default());
+        bun_which::which(&path, &self.cwd, name)
+    }
+
     /// `None` if it does not run, or is too old.
-    pub(crate) fn python_executable(&self, path: &ZStr, options: &[&[u8]]) -> Option<Vec<u8>> {
+    pub(crate) fn python_executable(&self, name: &[u8], options: &[&[u8]]) -> Option<Vec<u8>> {
+        let path = self.which_python(name)?;
         let code = "import sys; sys.stdout.buffer.write(\
             sys.executable.encode('utf-8') if sys.version_info >= (3, 6) else b'')";
         let argv = [&[path.as_bytes()], options, &[b"-c", code.as_bytes()]].concat();
-        match self.run(path, &argv, &self.cwd, Streams::CaptureStdoutQuietly) {
+        match self.run(&path, &argv, &self.cwd, Streams::CaptureStdoutQuietly) {
             Ok((Exit::Code(0), stdout)) => {
                 Some(stdout.trim_ascii().to_vec()).filter(|it| !it.is_empty())
             }
@@ -393,27 +402,36 @@ impl Host {
 
     #[cfg(windows)]
     pub(crate) fn check_python(&self, value: Value) -> Result<Value> {
-        if !matches!(&value, Value::Str(it) if **it == *b"python") {
-            return Ok(value);
-        }
-        match self.default_python() {
-            None => Ok(value),
-            Some(Some(found)) => Ok(found.into()),
-            // The package knows more places.
-            Some(None) => Err(unsupported!("running without Python")),
-        }
+        Ok(match value {
+            Value::Str(it) if *it == *PYTHON => self.default_python().into(),
+            value => value,
+        })
     }
 
     /// The name tells nothing: Windows has a `python.exe` that only points to its store.
     #[cfg(windows)]
-    pub(crate) fn default_python(&self) -> Option<Option<&[u8]>> {
-        let candidates: [(&[u8], &[&[u8]]); 3] =
-            [(b"py.exe", &[b"-3"]), (b"python3", &[]), (b"python", &[])];
-        let found = self.default_python.as_ref()?.get_or_init(|| {
-            candidates.into_iter().find_map(|(name, options)| {
-                self.python_executable(&self.which(name, &self.cwd)?, options)
+    pub(crate) fn default_python(&self) -> &[u8] {
+        let on_path: [(&[u8], &[&[u8]]); 3] =
+            [(b"py.exe", &[b"-3"]), (b"python3", &[]), (PYTHON, &[])];
+        let places: [(&[u8], &str, &str); 5] = [
+            (b"LOCALAPPDATA", r"\Programs\Python", ""),
+            (b"ProgramW6432", "", ""),
+            (b"LOCALAPPDATA", r"\Programs\Python", "-32"),
+            (b"ProgramW6432", "", "-32"),
+            (b"ProgramFiles(x86)", "", "-32"),
+        ];
+        let installed = |version| {
+            places.iter().find_map(|(variable, below, suffix)| {
+                let rest = format!(r"{below}\Python{version}{suffix}\python.exe");
+                let path = [self.non_empty_env(variable)?, rest.as_bytes()].concat();
+                self.python_executable(&path, &[])
             })
-        });
-        Some(found.as_deref())
+        };
+        self.default_python.get_or_init(|| {
+            (on_path.into_iter())
+                .find_map(|(name, options)| self.python_executable(name, options))
+                .or_else(|| ["311", "310", "39", "38"].into_iter().find_map(installed))
+                .unwrap_or_else(|| PYTHON.to_vec())
+        })
     }
 }

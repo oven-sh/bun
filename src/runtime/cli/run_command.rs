@@ -187,7 +187,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         static SHELL: bun_core::Once<Option<bun_core::ZBox>> = bun_core::Once::new();
         SHELL
             .get_or_init(|| {
-                let path = bun_install::lifecycle_script_runner::strip_bin_dirs(path);
+                let path = bun_which::strip_bin_dirs(path);
                 Self::find_shell_impl(&path, cwd)
             })
             .as_deref()

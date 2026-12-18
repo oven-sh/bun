@@ -1,6 +1,7 @@
 //! <https://github.com/nodejs/node-gyp/blob/v13.1.0/lib/configure.js> and
 //! <https://github.com/nodejs/node-gyp/blob/v13.1.0/lib/create-config-gypi.js>
 
+#[cfg(unix)]
 use std::sync::OnceLock;
 
 use bstr::BStr;
@@ -8,7 +9,7 @@ use bun_core::strings;
 use bun_paths::Path;
 
 use crate::error::{Result, check_limits, gyp_error, unsupported, unsupported_argument};
-use crate::host::{self, Exit, Host, Streams};
+use crate::host::{self, Exit, Host, PYTHON, Streams};
 use crate::options::Options;
 use crate::python::{self, span};
 use crate::value::{Dict, List, Text, Value};
@@ -238,42 +239,38 @@ fn installed_headers(host: &Host, runtime: &Dict, version: &[u8]) -> Result<Opti
 }
 
 #[cfg(unix)]
-fn find_default_python(host: &mut Host) -> Option<Vec<u8>> {
-    let Some(path) = host.which(b"python3", &host.cwd) else {
-        return host.python_executable(&host.which(b"python", &host.cwd)?, &[]);
+fn use_default_python(host: &mut Host) -> Vec<u8> {
+    let python = match host.which_python(b"python3") {
+        Some(path) => (host.unchecked_python.insert((path, OnceLock::new())).0).to_vec(),
+        None => (host.python_executable(PYTHON, &[])).unwrap_or_else(|| PYTHON.to_vec()),
     };
-    let (path, _) = host.unchecked_python.insert((path, OnceLock::new()));
-    Some(path.to_vec())
+    host.env.put(b"PYTHON", &python);
+    python
 }
 
+/// See [`Host::default_python`].
 #[cfg(windows)]
-fn find_default_python(host: &mut Host) -> Option<Vec<u8>> {
-    host.default_python = Some(OnceLock::new());
-    None
+fn use_default_python(host: &mut Host) -> Vec<u8> {
+    host.env.remove(b"PYTHON");
+    PYTHON.to_vec()
 }
 
 /// Only for the packages that run it themselves, so there does not have to be one.
-fn find_python(host: &mut Host, options: &Options) -> Vec<u8> {
+fn find_python(host: &mut Host, options: &Options) -> Result<Vec<u8>> {
     let option = options.text(b"python");
-    let forced = host.non_empty_env(b"NODE_GYP_FORCE_PYTHON");
-    let requested = match forced {
-        Some(forced) => [Some(forced), None],
-        None => [option.as_deref(), host.env.get(b"PYTHON")],
+    let found = match host.non_empty_env(b"NODE_GYP_FORCE_PYTHON") {
+        Some(forced) => Some(
+            (host.python_executable(forced, &[]))
+                .ok_or_else(|| unsupported!("the broken $NODE_GYP_FORCE_PYTHON"))?,
+        ),
+        None => ([option.as_deref(), host.env.get(b"PYTHON")].into_iter())
+            .find_map(|name| host.python_executable(name?, &[])),
     };
-    let found = (requested.into_iter().flatten())
-        .find_map(|name| host.python_executable(&host.which(name, &host.cwd)?, &[]));
-    let found = match (found, forced) {
-        (None, None) => find_default_python(host),
-        (found, _) => found,
+    let Some(python) = found else {
+        return Ok(use_default_python(host));
     };
-    let is_found = found.is_some();
-    let python = found.unwrap_or_else(|| b"python".to_vec());
-    if is_found || cfg!(unix) {
-        host.env.put(b"PYTHON", &python);
-    } else {
-        host.env.remove(b"PYTHON");
-    }
-    python
+    host.env.put(b"PYTHON", &python);
+    Ok(python)
 }
 
 fn base_config(host: &Host, options: &Options, runtime: &Dict, node_dir: &[u8]) -> Result<Dict> {
@@ -446,7 +443,7 @@ pub(crate) fn configure(host: &mut Host, options: &mut Options, args: &[Vec<u8>]
         ),
     };
 
-    let python = find_python(host, options);
+    let python = find_python(host, options)?;
     host::make_directory(&host.path(b"build"))?;
     let private = write_config_gypi(host, options, (&runtime, &toolchain), &node_dir, &python)?;
 

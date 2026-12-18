@@ -105,7 +105,7 @@ impl Job {
             #[cfg(unix)]
             unchecked_python: None,
             #[cfg(windows)]
-            default_python: None,
+            default_python: std::sync::OnceLock::new(),
         };
         Self { args, host }
     }

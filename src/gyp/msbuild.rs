@@ -467,9 +467,22 @@ impl Settings {
             NumberedBoolean(..) => Some(b"= false= true=".as_slice()),
             _ => None,
         };
+        let is_checked = match name {
+            b"ImageHasSafeExceptionHandlers"
+            | b"LinkDLL"
+            | b"MultiProcessorCompilation"
+            | b"SupportNobindOfDelayLoadedDLL"
+            | b"TreatLibWarningAsErrors" => false,
+            b"EmbedManifest"
+            | b"GenerateDebugInformation"
+            | b"MinimalRebuild"
+            | b"UseLibraryDependencyInputs" => true,
+            _ => matches!(setting.1, Boolean(..)),
+        };
         let is_boolean = matches!(value, Value::Str(it) if matches!(&**it, b"true" | b"false"));
         let converted = match numbered {
-            None if matches!(setting.1, Boolean(..)) && !is_boolean => return Ok(None),
+            // gyp drops it.
+            None if is_checked && !is_boolean => return Ok(Some(())),
             None => copy(value)?,
             Some(numbered) => {
                 let position = bun_core::fmt::parse_decimal(value.expect_scalar()?.trim_ascii());

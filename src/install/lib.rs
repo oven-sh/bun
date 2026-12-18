@@ -480,7 +480,7 @@ impl RunCommand {
         static ONCE: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
 
         ONCE.get_or_init(|| {
-            let path = lifecycle_script_runner::strip_bin_dirs(path);
+            let path = bun_which::strip_bin_dirs(path);
             let found = Self::find_shell_impl(&path, cwd)?;
             // Includes trailing NUL so the caller may treat it as `[:0]const u8`.
             Some(found.as_bytes_with_nul().to_vec())

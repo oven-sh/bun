@@ -46,8 +46,8 @@ impl Host {
 
     /// For the commands of the package.
     pub(crate) fn with_python(&self, exported: &[Variable]) -> Vec<Variable> {
-        let python = self.default_python().flatten();
-        let python = python.map(|it| (b"PYTHON".to_vec(), it.to_vec()));
+        let python = (self.env.get(b"PYTHON").is_none())
+            .then(|| (b"PYTHON".to_vec(), self.default_python().to_vec()));
         exported.iter().cloned().chain(python).collect()
     }
 
@@ -55,6 +55,23 @@ impl Host {
         let path = self.non_empty_env(b"ComSpec").map(Path::from);
         (path.filter(|it| bun_paths::is_fully_qualified(it)))
             .ok_or_else(|| unsupported!("running without %ComSpec%"))
+    }
+
+    /// Python's `subprocess.run(argv)`.
+    pub(crate) fn capture(
+        &self,
+        program: &Path,
+        argv: &[&[u8]],
+        cwd: &[u8],
+    ) -> Result<(Exit, Vec<u8>)> {
+        self.invoke(&Invocation {
+            program,
+            argv,
+            cwd,
+            streams: Streams::CaptureStdout,
+            exported: &self.with_python(&[]),
+            is_command_line: false,
+        })
     }
 
     /// Python's `subprocess.run(command, shell=True)`.

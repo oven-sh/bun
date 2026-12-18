@@ -6,6 +6,7 @@ use bun_ast::{E::ObjectJSON, ExprData, expr::data::Store};
 use bun_core::{WStr, strings, wstr};
 use bun_paths::Path;
 use bun_sort::SharedSort;
+use bun_sys::E;
 use bun_sys::windows::registry::Key;
 
 use crate::error::{Result, unsupported};
@@ -64,10 +65,12 @@ fn installed_instances(host: &Host) -> Result<Vec<Instance>> {
     let mut instances = Vec::new();
     while let Ok(Some(entry)) = entries.next() {
         let path = |name: &[u8]| Path::from_parts(&[&directory, entry.name.slice_u8(), name]);
-        let (state, packages) = (path(b"state.json"), path(b"state.packages.json"));
-        // An installation that did not finish.
-        let (Ok(state), Ok(packages)) = (read_file(&state), read_file(&packages)) else {
-            continue;
+        let read = |name: &[u8]| read_file(&path(name));
+        let both = read(b"state.json").and_then(|it| Ok((it, read(b"state.packages.json")?)));
+        let (state, packages) = match both {
+            // An installation that did not finish.
+            Err(err) if matches!(err.get_errno(), E::ENOENT | E::ENOTDIR) => continue,
+            both => both?,
         };
         let packages = read_json(&packages, |json| {
             let packages = json.get(b"packages")?.as_array()?.items().iter();
@@ -125,19 +128,8 @@ impl Instance {
 }
 
 pub(crate) fn find(host: &Host, options: &Options) -> Result<Dict> {
-    let mut instances = match host.non_empty_env(b"VCINSTALLDIR") {
-        Some(directory) => {
-            let prompt = instance_of_command_prompt(host, directory);
-            let mut instances = installed_instances(host)?;
-            instances.retain(|it| it.path.eq_ignore_ascii_case(&prompt.path));
-            instances.insert(0, prompt);
-            instances
-        }
-        None => installed_instances(host)?,
-    };
-    instances.shared_sort_by_key(|it| core::cmp::Reverse(it.year_and_toolset()));
     let requested = options.text(b"msvs-version");
-    let found = instances.iter().find_map(|instance| {
+    let describe = |instance: &Instance| {
         let (year, toolset) = instance.year_and_toolset()?;
         let is_wanted = requested.as_deref().is_none_or(|it| {
             it == year.as_bytes() || host.resolve(&[it]).eq_ignore_ascii_case(&instance.path)
@@ -151,8 +143,19 @@ pub(crate) fn find(host: &Host, options: &Options) -> Result<Dict> {
         found.set(b"msbuild", &**instance.msbuild()?);
         found.set(b"sdk", instance.sdk()?);
         Some(found)
-    });
-    found.ok_or_else(|| unsupported!("running without Visual Studio 2019 or newer"))
+    };
+    let prompt = host.non_empty_env(b"VCINSTALLDIR");
+    let prompt = prompt.map(|it| instance_of_command_prompt(host, it));
+    if let Some(found) = prompt.as_ref().and_then(describe) {
+        return Ok(found);
+    }
+    let mut instances = installed_instances(host)?;
+    if let Some(prompt) = prompt {
+        instances.retain(|it| it.path.eq_ignore_ascii_case(&prompt.path));
+    }
+    instances.shared_sort_by_key(|it| core::cmp::Reverse(it.year_and_toolset()));
+    (instances.iter().find_map(describe))
+        .ok_or_else(|| unsupported!("running without Visual Studio 2019 or newer"))
 }
 
 fn registry_value(keys: &[&WStr], name: &WStr) -> Option<Vec<u8>> {

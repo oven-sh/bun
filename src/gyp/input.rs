@@ -9,7 +9,7 @@ use bun_core::strings;
 use bun_paths::dirname_or_root as dirname;
 
 use crate::error::{Result, check_limits, gyp_error, spend, unsupported};
-use crate::host::{Exit, Host, Streams, join_path, normpath, read_file};
+use crate::host::{Exit, Host, join_path, normpath, read_file};
 use crate::python::{evaluate, evaluate_literal, is_word, span};
 use crate::value::{Dict, List, Map, Set, Text, Value, unique};
 use crate::{generator, lookups, shell};
@@ -341,6 +341,13 @@ struct Expansion<'a> {
 const MAX_DEPTH: usize = 1000;
 
 impl Expansion<'_> {
+    fn value_of(&self, variables: &Variables<'_>, name: &[u8]) -> Result<Option<Value>> {
+        match variables.get(name)? {
+            Some(value) if name == b"python" => self.host.check_python(value).map(Some),
+            value => Ok(value),
+        }
+    }
+
     fn run_command(&mut self, contents: Text, is_array: bool) -> Result<Text> {
         let (host, build_file) = (self.host, self.build_file);
         let key = (dirname(build_file).into(), contents);
@@ -356,7 +363,7 @@ impl Expansion<'_> {
                 gyp_error!("No such program while executing command '{contents}' in {build_file}")
             })?;
             let argv: Vec<&[u8]> = argv.iter().map(|arg| &**arg).collect();
-            host.run(&program, &argv, &cwd, Streams::CaptureStdout)?
+            host.capture(&program, &argv, &cwd)?
         } else if let Some(stdout) = lookups::output_of(host, contents, &cwd) {
             (Exit::Code(0), stdout)
         } else if let Some(files) = contents.strip_prefix(b"cat ").filter(|_| cfg!(windows)) {
@@ -402,11 +409,8 @@ impl Expansion<'_> {
 
             let replacement = if reference.is_command {
                 Value::Str(self.run_command(contents.clone(), reference.is_array)?)
-            } else if let Some(value) = variables.get(&contents)? {
-                match &*contents {
-                    b"python" => self.host.check_python(value)?,
-                    _ => value,
-                }
+            } else if let Some(value) = self.value_of(variables, &contents)? {
+                value
             } else if contents.ends_with(b"!") || contents.ends_with(b"/") {
                 Value::List(List::default())
             } else {
@@ -484,7 +488,7 @@ impl Expansion<'_> {
                 .expand_to_scalar(&expression, variables)?
                 .expect_scalar()?;
             let place = format!("while evaluating condition '{expanded}' in {build_file}");
-            if evaluate(&expanded, &|name| variables.get(name), &place)?.is_truthy() {
+            if evaluate(&expanded, &|name| self.value_of(variables, name), &place)?.is_truthy() {
                 return Ok(Some(then.clone()));
             }
         }
@@ -738,7 +742,6 @@ struct Loader<'a> {
     command_results: CommandResults,
     files: Dict,
     targets_of: Dict,
-    data_of: Dict,
 }
 
 impl Loader<'_> {
@@ -852,7 +855,6 @@ impl Loader<'_> {
         }
         let list = targets.iter().cloned().map(Value::Dict);
         self.targets_of.set(path, Value::List(list.collect()));
-        self.data_of.set(path, Value::Dict(data));
         for target in targets {
             for dependency in target.texts(b"dependencies")? {
                 self.load_target_build_file(build_file_of(
@@ -1089,7 +1091,6 @@ pub(crate) fn load(
         command_results: CommandResults::default(),
         files: Dict::default(),
         targets_of: Dict::default(),
-        data_of: Dict::default(),
     };
     loader.load_target_build_file(b"binding.gyp")?;
 
@@ -1156,7 +1157,7 @@ pub(crate) fn load(
         set_up_configurations(host, target, build_file_of(name))?;
         process_list_filters(&Value::Dict(target.clone()))?;
         loader.process(target, b'^', build_file_of(name))?;
-        generator::merge_settings_of_file(&loader.data_of.dict(build_file_of(name))?, target)?;
+        generator::merge_settings_of_file(&loader.files.dict(build_file_of(name))?, target)?;
         result.set(name, Value::Dict(target.clone()));
     }
     Ok(Loaded {

@@ -6,7 +6,7 @@ use core::time::Duration;
 use bstr::BStr;
 use bun_core::{MutableString, ZStr, strings, zstr};
 use bun_http::ssl_config::{Builder, global_registry};
-use bun_paths::{Path, basename};
+use bun_paths::{Path, basename, dirname_or_root as dirname};
 use bun_sys::{Dir, E, File, O};
 use bun_threading::Guarded;
 use bun_url::{URL, whatwg};
@@ -301,7 +301,12 @@ fn write_atomically(directory: &Dir, path: &Path, contents: &[u8]) -> bun_sys::M
     let mut temporary = Path::from(path.as_bytes());
     write!(temporary, ".{:x}", bun_core::fast_random());
     let flags = O::WRONLY | O::CREAT | O::EXCL | O::CLOEXEC;
-    let written = File::make_openat(directory, &temporary, flags, 0o666)?.write_all(contents);
+    let create = || File::openat(directory, &temporary, flags, 0o666);
+    let file = create().or_else(|_| {
+        directory.make_path(dirname(path))?;
+        create()
+    });
+    let written = file?.write_all(contents);
     written
         .and_then(|()| bun_sys::renameat(directory, &temporary, directory, path))
         .inspect_err(|_| _ = bun_sys::unlinkat(directory, &temporary))
@@ -310,6 +315,10 @@ fn write_atomically(directory: &Dir, path: &Path, contents: &[u8]) -> bun_sys::M
             Ok(existing) if existing == contents => Ok(()),
             _ => Err(err),
         })
+}
+
+fn is_read_only(err: &bun_sys::Error) -> bool {
+    matches!(err.get_errno(), E::EACCES | E::EPERM | E::EROFS)
 }
 
 fn unpack(files: &[(Vec<u8>, Vec<u8>)], base: &Dir, directory: &[u8]) -> bun_sys::Maybe<()> {
@@ -435,8 +444,10 @@ pub(crate) fn ensure_headers(
     };
     if let (Some(library), Ok(dev_dir)) = (library.as_ref().filter(|_| has_headers()), &lock) {
         let path = Path::from_parts(&[&version_dir, &library.local]);
-        write_atomically(dev_dir, &path, &download_verified(&library.remote)?)?;
-        return Ok(directory.to_vec());
+        match write_atomically(dev_dir, &path, &download_verified(&library.remote)?) {
+            Err(err) if is_read_only(&err) => {}
+            result => return result.map(|()| directory.to_vec()).map_err(Error::Sys),
+        }
     }
     let mut files = read_headers(&match &tarball {
         Some(path) => read_file(&host.path(path))?,
@@ -446,7 +457,7 @@ pub(crate) fn ensure_headers(
         files.push((local, download_verified(&remote)?));
     }
     match lock.and_then(|dev_dir| unpack(&files, &dev_dir, &version_dir)) {
-        Err(err) if matches!(err.get_errno(), E::EACCES | E::EROFS) => {
+        Err(err) if is_read_only(&err) => {
             // node-gyp uses $TMPDIR/.node-gyp, where another user can have put headers.
             let relative = Path::from_parts(&[b"build/node-gyp".as_slice(), &version_dir]);
             let local = host.path(&relative);

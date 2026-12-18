@@ -370,7 +370,10 @@ impl TargetMakefile<'_> {
                 || expanding.contains(&name)
                 || (assigned.is_none() && default_of(name).is_none() && is_unknown_name(name))
                 // It depends on what starts make.
-                || (IS_MAC && name == b"SDKROOT" && self.host.env.get(name).is_none())
+                || (IS_MAC
+                    && name == b"SDKROOT"
+                    && assigned.is_none()
+                    && self.host.non_empty_env(name).is_none())
             {
                 let reference = BStr::new(&reference[..reference.len() - rest.len()]);
                 return Err(unsupported!("${reference} in {}", BStr::new(text)));

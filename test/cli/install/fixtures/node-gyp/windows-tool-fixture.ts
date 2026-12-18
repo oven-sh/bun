@@ -11,12 +11,13 @@ if (name === "node-gyp") {
   console.log(`the package: ${args.join(" ")}`);
   process.exit(0);
 }
-if (["node", "py", "python"].includes(name)) {
+if (["node", "py", "python", "python3"].includes(name)) {
   const next = (file: string) => resolve(process.execPath, "..", file);
   appendFileSync(next("../ran"), `${args[1]}\n`);
   if (existsSync(next(name + ".txt"))) {
+    writeFileSync(next(name + ".args"), args.join(" "));
     console.log(readFileSync(next(name + ".txt"), "utf8"));
-    process.exit(0);
+    process.exit(existsSync(next(name + ".fails")) ? 1 : 0);
   }
   process.exit(spawnSync(process.env.BUN_EXE!, args, { stdio: "inherit" }).status);
 }

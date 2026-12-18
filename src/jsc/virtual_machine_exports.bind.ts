@@ -18,3 +18,5 @@ export const RustDomains = b.dictionary({
 });
 
 export const rustDomainsForTesting = b.fn({ returns: RustDomains });
+
+export const trackedImportCount = b.fn({ returns: b.usize, capability: "heap" });

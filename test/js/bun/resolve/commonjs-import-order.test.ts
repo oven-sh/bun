@@ -376,6 +376,88 @@ test.concurrent("a Bun.ModuleGraph that is disposed while its files are asked fo
   expect({ stdout: stdout.endsWith("a b"), stderr, exitCode }).toEqual({ stdout: true, stderr: "", exitCode: 0 });
 });
 
+test.concurrent("what a Bun.ModuleGraph has imported isn't kept track of while others still load", async () => {
+  const files = {
+    "graphs.mjs": `
+      import { trackedImportCount } from "bun:internal-for-testing";
+      let left = 200, most = 0;
+      const load = async () => {
+        while (left-- > 0) {
+          await new Bun.ModuleGraph().import("./main.mjs");
+          most = Math.max(most, trackedImportCount());
+        }
+      };
+      await Promise.all([load(), load(), load(), load()]);
+      console.log(most < 100 ? "few" : most);
+    `,
+    "main.mjs": `import "./a.cjs"; import "./b.cjs";`,
+    "a.cjs": `exports.value = 1;`,
+    "b.cjs": `exports.value = 2;`,
+  };
+  expect(await run(["graphs.mjs"], files)).toEqual({ stdout: "few", stderr: "", exitCode: 0 });
+});
+
+test.concurrent("a Bun.ModuleGraph is disposed while its files wait for each other", async () => {
+  const files = {
+    "graphs.mjs": `
+      for (let turns = 0; turns < 20; turns++) {
+        const graph = new Bun.ModuleGraph();
+        graph.import("./disposed.mjs").catch(() => {});
+        for (let i = 0; i < turns; i++) await new Promise(resolve => setImmediate(resolve));
+        graph.dispose();
+      }
+      await new Bun.ModuleGraph().import("./main.mjs");
+    `,
+    "disposed.mjs": `import "./slow.cjs"; import "./fast.cjs";`,
+    "slow.cjs": `exports.value = 1;\n` + long,
+    "fast.cjs": `exports.value = 1;`,
+    "main.mjs": `import "./a.cjs"; import "./b.cjs";`,
+    "a.cjs": says("a") + long,
+    "b.cjs": says("b"),
+  };
+  expect(await run(["graphs.mjs"], files)).toEqual({ stdout: "a b", stderr: "", exitCode: 0 });
+});
+
+test.concurrent("a file of a Bun.ModuleGraph disposes it while others wait behind it", async () => {
+  const files = {
+    "graphs.mjs": `
+      const graph = new Bun.ModuleGraph({ globals: { dispose: () => graph.dispose() } });
+      graph.import("./disposed.mjs").catch(() => {});
+      await import("./main.mjs");
+    `,
+    "disposed.mjs": `import "./disposes.cjs"; import "./slow.cjs"; import "./behind.cjs";`,
+    "disposes.cjs": says("disposes") + `dispose(); globalThis.begins = true;`,
+    "slow.cjs": says("slow") + long + long,
+    "behind.cjs": says("behind"),
+    "main.mjs": `while (!globalThis.begins) await new Promise(setImmediate); await import("./after.mjs");`,
+    "after.mjs": `import "./a.cjs"; import "./b.cjs";`,
+    "a.cjs": says("a") + long,
+    "b.cjs": says("b"),
+  };
+  expect(await run(["graphs.mjs"], files)).toEqual({ stdout: "disposes a b", stderr: "", exitCode: 0 });
+});
+
+test.concurrent(
+  "a file that two Bun.ModuleGraphs and the program load waits for what stands before it there",
+  async () => {
+    const files = {
+      "graphs.mjs": `
+      globalThis.order = [];
+      const orders = [[], []];
+      const [fast, slow] = orders.map(order => new Bun.ModuleGraph({ globals: { order } }));
+      await Promise.all([slow.import("./slow.mjs"), fast.import("./fast.mjs"), import("./fast.mjs")]);
+      console.log([order, ...orders].map(it => it.join("+")).join(" "));
+    `,
+      "fast.mjs": `import "./shared.cjs";`,
+      "slow.mjs": `import "./slow.cjs"; import "./shared.cjs";`,
+      "slow.cjs": `exports.value = order.push("slow");\n` + long + long,
+      "shared.cjs": `exports.value = order.push("shared");`,
+    };
+    const result = await run(["graphs.mjs"], files);
+    expect(result).toEqual({ stdout: "shared shared slow+shared", stderr: "", exitCode: 0 });
+  },
+);
+
 test.concurrent.each(["cjs", "mjs", "[cm]js"])("a plugin loads the files: %s", async extension => {
   const files = {
     "plugin.js": `
@@ -433,7 +515,7 @@ test.concurrent("a plugin imports a module while a file is asked for", async () 
   expect(result).toEqual({ stdout: "a b", stderr: "", exitCode: 0 });
 });
 
-test.concurrent("the test files of a run with --isolate", async () => {
+test.concurrent.each(["--isolate", "--isolate=modules"])("the test files of a run with %s", async isolate => {
   const testFile = `import "./main.mjs"; import { test } from "bun:test"; test("runs", () => {});`;
   const files = {
     "1.test.mjs": testFile,
@@ -443,7 +525,7 @@ test.concurrent("the test files of a run with --isolate", async () => {
     "a.cjs": says("a"),
     "b.cjs": says("b"),
   };
-  const { stdout, exitCode } = await run(["test", "--isolate"], files);
+  const { stdout, exitCode } = await run(["test", isolate], files);
   expect({ printed: stdout.replace(/^bun test \S+ \S+ /, "").split(/\s+/), exitCode }).toEqual({
     printed: ["a", "b", "a", "b"],
     exitCode: 0,

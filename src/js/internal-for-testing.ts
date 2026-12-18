@@ -111,6 +111,8 @@ export const sslCtxLiveCount = $bindgen("SecureContext.bind.ts", "liveCount");
 
 export const napiThreadsafeFunctionLiveCount = $bindgen("napi_body.bind.ts", "threadsafeFunctionLiveCount");
 
+export const trackedImportCount = $bindgen("virtual_machine_exports.bind.ts", "trackedImportCount");
+
 export const bundlerWorkerLiveCount = $bindgen("JSBundler.bind.ts", "workerLiveCount");
 
 export const semverIntersects = $bindgen("SemverObjectInternals.bind.ts", "intersects") as (

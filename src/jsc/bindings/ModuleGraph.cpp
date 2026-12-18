@@ -160,6 +160,17 @@ JSModuleGraph* moduleGraphOfLoader(JSGlobalObject* globalObject, JSModuleLoader*
     return moduleGraphOfOverlay(globalObject->vm(), loader->moduleScope());
 }
 
+uint32_t contextIdentifierOf(JSModuleGraph* graph)
+{
+    return graph ? graph->context().identifier() : 0;
+}
+
+// For RuntimeTranspilerStore.rs.
+extern "C" uint32_t Bun__contextOfModuleLoader(JSGlobalObject* globalObject, EncodedJSValue loader)
+{
+    return contextIdentifierOf(moduleGraphOfLoader(globalObject, uncheckedDowncast<JSModuleLoader>(JSValue::decode(loader))));
+}
+
 JSMap* requireMapOf(Zig::GlobalObject* globalObject, JSModuleGraph* graph)
 {
     return graph ? graph->requireMap() : globalObject->requireMap();

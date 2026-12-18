@@ -837,6 +837,19 @@ describe.concurrent("output files", () => {
     expect(Object.keys(inputs).map(read)).toEqual(Object.values(inputs));
   });
 
+  test("a copy that a plugin loads warns when it lands on its own path", async () => {
+    using dir = tempDir("output-files", { "e.js": `import "./x.svg";`, "x.svg": "original" });
+    const { logs } = await Bun.build({
+      entrypoints: [join(String(dir), "e.js")],
+      outdir: String(dir),
+      naming: { entry: "out.js", asset: "[name].[ext]" },
+      plugins: [
+        { name: "svg", setup: b => void b.onLoad({ filter: /\.svg$/ }, () => ({ contents: "new", loader: "copy" })) },
+      ],
+    });
+    expect(logs.map(it => it.message)).toEqual([expect.stringMatching(/^Overwriting input file ".*x\.svg"/)]);
+  });
+
   test("--no-bundle names the inputs of the outputs that share a path", async () => {
     using dir = tempDir("output-files", { "a.ts": `//! a\nf();`, "a.js": `//! b\nf();` });
     const args = "a.ts a.js --no-bundle --sourcemap --legal-comments=external --outdir=out";

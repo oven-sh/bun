@@ -1516,12 +1516,17 @@ fn check_overwritten_inputs(
     let chunks = (chunks.iter())
         .filter(|chunk| !is_inlined || matches!(chunk.content, crate::chunk::Content::Html))
         .map(|chunk| &*chunk.final_rel_path);
-    // A copy that lands on its own path is written back unchanged.
+    let is_loaded_by_plugin = |index: u32| {
+        c.parse_graph().input_files.items_flags()[index as usize]
+            .contains(crate::Graph::InputFileFlags::IS_LOADED_BY_PLUGIN)
+    };
+    // A copy that lands on its own path is written back unchanged, unless a plugin gave its contents.
     let copies = (c.graph.additional_output_files.iter())
         .filter(|file| file.loader == Loader::Copy && !is_inlined)
         .filter(|file| {
             let dest = bun_paths::Path::resolve(&[dir, &file.dest_path]);
-            !crate::overwrite::is_same_file(&dest, &file.src_path)
+            (file.source_index.unwrap()).is_some_and(|index| is_loaded_by_plugin(index.get()))
+                || !crate::overwrite::is_same_file(&dest, &file.src_path)
         })
         .map(|file| &*file.dest_path);
     let outputs = &mut chunks.chain(copies);
@@ -1532,8 +1537,7 @@ fn check_overwritten_inputs(
         let is_stub = c.css_source_index(index.get()).is_some();
         (path.is_file() && !is_in_memory && !is_stub).then_some(crate::overwrite::Input {
             path: path.text,
-            is_loaded_by_plugin: c.parse_graph().input_files.items_flags()[index.get() as usize]
-                .contains(crate::Graph::InputFileFlags::IS_LOADED_BY_PLUGIN),
+            is_loaded_by_plugin: is_loaded_by_plugin(index.get()),
         })
     });
     // Other assets are left out: one that lands on its own path is written back unchanged.

@@ -5,8 +5,9 @@ use bun_ast::ImportKind;
 use bun_ast::base::RefTag;
 use bun_ast::server_component_boundary;
 use bun_ast::symbol;
-use bun_ast::{DeclaredSymbol, DeclaredSymbolList, Dependency, Symbol};
+use bun_ast::{DeclaredSymbol, DeclaredSymbolList, Dependency, DependencyTarget, Symbol};
 use bun_collections::{ArrayHashMap, AutoBitSet, DynamicBitSet as BitSet, MultiArrayList, VecExt};
+use bun_hash::FxHashSet;
 use core::sync::atomic::AtomicU32;
 
 use crate::{ImportTracker, Index, JSAst, Part, Ref, UseDirective, import_record, index, part};
@@ -287,9 +288,11 @@ impl Drop for LinkerGraph<'_> {
 //   a file in two `internal_bake_dev` chunks has its import records written by both.
 //   Nothing writes the `module_scope` or `symbols` column of `ast` while workers run.
 // - `Symbol.link`, a `Cell` that `follow()` writes only to shorten a chain.
-//   `LinkerContext::link()` shortens them all with `follow_all()` before workers
-//   follow any. The dev server skips `link()`: its links come from the parser and
-//   stay within one file, and tasks that run at the same time work on different files.
+//   `LinkerContext::link()` shortens them all with `follow_all()`. In step 5, which is
+//   ahead of that, and in the dev server, which skips `link()`, chains come from the parser
+//   and stay within one file, and tasks that run at the same time work on different files.
+//   The link from `process_html_import_files` leaves its file. It ends at an export of the
+//   runtime, whose own `link` is empty, so there is nothing to shorten and no task writes it.
 // Only the bundle thread allocates from the arena; workers use `worker.arena()`.
 unsafe impl Sync for LinkerGraph<'_> {}
 
@@ -531,10 +534,11 @@ impl SymbolUseColumns<'_, '_> {
         );
         let dependencies =
             &mut self.parts[source_index as usize].as_mut_slice()[part_index as usize].dependencies;
-        dependencies.extend(part_ids.iter().map(move |&part_id| Dependency {
-            source_index: source_index_to_import_from,
-            part_index: part_id,
-        }));
+        dependencies.extend(Dependency::on_symbol(
+            source_index_to_import_from.get(),
+            ref_,
+            part_ids,
+        ));
     }
 }
 
@@ -653,6 +657,25 @@ impl<'a> LinkerGraph<'a> {
             id,
             ref_,
         )
+    }
+
+    /// The parts that `dependency` adds to a walk, which has those of the symbols in `seen`.
+    pub(crate) fn unseen_parts_of<'s>(
+        &'s self,
+        dependency: &'s Dependency,
+        seen: &mut FxHashSet<Ref>,
+    ) -> &'s [u32] {
+        match &dependency.target {
+            DependencyTarget::Part(part_index) => core::slice::from_ref(part_index),
+            &DependencyTarget::Symbol(inner_index) => {
+                let id = dependency.source_index.get();
+                let symbol = Ref::new(inner_index, id, RefTag::Symbol);
+                match seen.insert(symbol) {
+                    true => self.top_level_symbol_to_parts(id, symbol),
+                    false => &[],
+                }
+            }
+        }
     }
 }
 

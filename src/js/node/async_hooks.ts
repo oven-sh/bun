@@ -67,6 +67,7 @@ function assertValidFrame(frame: unknown): boolean {
     // A Bun.ModuleGraph's context is a frame whose storage is the graph, a module mock's factory
     // runs in one whose storage is the mock, and the active OpenTelemetry span is the storage of
     // one: made in ModuleGraph.cpp (null prototype), or a copy of one made here.
+    // BundlerPlugin.ts makes one like them for each request.
     $assert(
       f instanceof Frame || Object.getPrototypeOf(f) === null,
       "AsyncContextData must be a Frame chain or undefined, got",
@@ -74,7 +75,7 @@ function assertValidFrame(frame: unknown): boolean {
     );
     $assert(
       $isObject((f as Frame).storage),
-      "Frame.storage must be an AsyncLocalStorage, a ModuleGraph, a module mock, an OpenTelemetry span or context, or (leaving a graph's context) the global object",
+      "Frame.storage must be an AsyncLocalStorage, a ModuleGraph, a module mock, an OpenTelemetry span or context, a bundler plugin's requests, or (leaving a graph's context) the global object",
     );
     $assert((f as Frame).masked === undefined || $isJSArray((f as Frame).masked), "Frame.masked must be an array");
     $assert(n < 10000, "AsyncContextData chain is unreasonably long (cycle?)");

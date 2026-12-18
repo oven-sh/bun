@@ -918,6 +918,52 @@ static bool isModuleEvaluating(JSC::AbstractModuleRecord* record)
     return cyclic && cyclic->status() == JSC::CyclicModuleRecord::Status::Evaluating;
 }
 
+// Whether a CommonJS file that is running is the module itself or below it. The loader has no record for such a file until its code has ended, so no load that needs the file ends before.
+static bool leadsToRunningCommonJSFile(Zig::GlobalObject* globalObject, JSC::JSModuleLoader* loader, const JSC::Identifier& rootKey, JSC::ScriptFetchParameters::Type rootType)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    Vector<JSC::CyclicModuleRecord*, 8> modules;
+    HashSet<JSC::CyclicModuleRecord*> visited;
+    const auto visitRecord = [&](JSC::AbstractModuleRecord* record) {
+        // A module is New until everything below it is loaded.
+        auto* module = dynamicDowncast<JSC::CyclicModuleRecord>(record);
+        if (module && module->status() == JSC::CyclicModuleRecord::Status::New && visited.add(module).isNewEntry)
+            modules.append(module);
+    };
+    const auto isRunningOrVisit = [&](const JSC::Identifier& key, JSC::ScriptFetchParameters::Type type) {
+        auto* entry = loader->getRegisteredMayBeNull(key, type);
+        if (!entry)
+            return false;
+        if (!entry->record())
+            return Bun::isRunningAsCommonJS(globalObject, loader, key);
+        visitRecord(entry->record());
+        return false;
+    };
+
+    bool isRunning = isRunningOrVisit(rootKey, rootType);
+    RETURN_IF_EXCEPTION(scope, false);
+    while (!isRunning && !modules.isEmpty()) {
+        auto* module = modules.takeLast();
+        for (const auto& request : module->requestedModules()) {
+            JSC::ModuleMapKey mapKey { request.m_specifier.impl(), request.type() };
+            if (auto loaded = module->loadedModules().find(mapKey); loaded != module->loadedModules().end()) {
+                visitRecord(loaded->value.m_module.get());
+                continue;
+            }
+            auto* resolved = module->resolvedRequests().get(mapKey);
+            if (!resolved)
+                continue;
+            isRunning = isRunningOrVisit(JSC::Identifier::fromUid(vm, resolved), request.type());
+            RETURN_IF_EXCEPTION(scope, false);
+            if (isRunning)
+                break;
+        }
+    }
+    return isRunning;
+}
+
 // No load of this entry is in flight: it evaluated (maybe with an error) or its load failed.
 static bool isModuleLoadSettled(JSC::ModuleRegistryEntry* entry)
 {
@@ -1328,6 +1374,77 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmRegistryEvaluatedKeys, (JSC::JSGlobalObject 
     return JSValue::encode(array);
 }
 
+// Whether evaluating the loaded graph of this module ends without waiting: no module of it awaits, none is being linked or evaluated, and no CommonJS file of it is still running.
+static bool canEvaluateGraphSynchronously(Zig::GlobalObject* globalObject, JSC::JSModuleLoader* loader, JSC::AbstractModuleRecord* root)
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    using Status = JSC::CyclicModuleRecord::Status;
+    Vector<JSC::AbstractModuleRecord*, 8> modules { root };
+    HashSet<JSC::AbstractModuleRecord*> visited;
+    while (!modules.isEmpty()) {
+        auto* record = modules.takeLast();
+        if (!visited.add(record).isNewEntry)
+            continue;
+        auto* module = dynamicDowncast<JSC::CyclicModuleRecord>(record);
+        if (!module) {
+            bool isRunning = Bun::isRunningAsCommonJS(globalObject, loader, record->moduleKey());
+            RETURN_IF_EXCEPTION(scope, false);
+            if (isRunning)
+                return false;
+            continue;
+        }
+        if (module->status() == Status::Evaluated)
+            continue;
+        if ((module->status() != Status::Unlinked && module->status() != Status::Linked) || module->hasTLA())
+            return false;
+        for (const auto& request : module->requestedModules()) {
+            if (request.m_phase != JSC::ModulePhase::Source)
+                modules.append(JSC::JSModuleLoader::getImportedModule(module, request));
+        }
+    }
+    return true;
+}
+
+// Loads, links and evaluates a module that another load has fetched but not finished. The steps of that load wait in a queue that runs only after the caller.
+// Returns null if the module cannot be evaluated now.
+static JSC::JSPromise* finishLoadOfModule(Zig::GlobalObject* globalObject, JSC::JSModuleLoader* loader, JSC::AbstractModuleRecord* record)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    using Status = JSC::CyclicModuleRecord::Status;
+    auto* module = dynamicDowncast<JSC::CyclicModuleRecord>(record);
+    if (!module || Bun::isRecordOfCompiledModule(module) || (module->status() != Status::New && module->status() != Status::Unlinked && module->status() != Status::Linked))
+        return nullptr;
+    // What stands before the module in its graph has not run yet.
+    bool leadsBack = leadsToRunningCommonJSFile(globalObject, loader, module->moduleKey(), module->moduleType());
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    if (leadsBack)
+        return nullptr;
+
+    JSC::VM::SynchronousModuleQueueScope queue(vm);
+    JSC::JSPromise* loading = loader->loadRequestedModules(globalObject, record, nullptr);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    JSC::JSModuleLoader::drainSynchronousModuleQueue(globalObject);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    if (loading->status() == JSC::JSPromise::Status::Rejected)
+        return loading;
+    if (loading->status() == JSC::JSPromise::Status::Pending)
+        return nullptr;
+    bool canEvaluate = canEvaluateGraphSynchronously(globalObject, loader, record);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    if (!canEvaluate)
+        return nullptr;
+
+    record->link(globalObject, nullptr);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    JSC::JSPromise* evaluating = record->evaluate(globalObject);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    JSC::JSModuleLoader::drainSynchronousModuleQueue(globalObject);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    return evaluating;
+}
+
 JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
 {
     Zig::GlobalObject* globalObject = uncheckedDowncast<Zig::GlobalObject>(lexicalGlobalObject);
@@ -1366,6 +1483,19 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * lexicalGlob
 
     JSPromise* promise = loader->loadModuleSync(globalObject, key, nullptr, nullptr);
     RETURN_IF_EXCEPTION(scope, {});
+
+    // Loading what is missing fetches modules again, which would call an onLoad() callback or a mock factory once more.
+    bool runsCodeToFetch = globalObject->onLoadPlugins.hasVirtualModules() || !globalObject->onLoadPlugins.isEmpty();
+    if (promise->status() == JSPromise::Status::Pending && entryBefore && !runsCodeToFetch) {
+        if (auto* entry = loader->registryEntry(key)) {
+            JSPromise* finished = finishLoadOfModule(globalObject, loader, entry->record());
+            RETURN_IF_EXCEPTION(scope, {});
+            if (finished) {
+                promise->markAsHandled();
+                promise = finished;
+            }
+        }
+    }
 
     switch (promise->status()) {
     case JSPromise::Status::Fulfilled:
@@ -4142,7 +4272,7 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
         if (moduleName->startsWith("file://"_s)) {
             auto url = WTF::URL(moduleName);
             if (url.isValid() && !url.isEmpty()) {
-                keyString = url.fileSystemPath();
+                keyString = Bun::pathAndQueryOfFileURL(url);
             } else {
                 keyString = moduleName;
             }

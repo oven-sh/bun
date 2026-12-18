@@ -3626,8 +3626,7 @@ declare module "bun" {
      *
      * Equivalent CLI flag: `--development`
      *
-     * @default false with `compile.aot`, unless `define` sets `process.env.NODE_ENV` to `"development"`.
-     * Otherwise `NODE_ENV` chooses.
+     * @default false, unless `define` sets `process.env.NODE_ENV` to `"development"`
      */
     development?: boolean;
 
@@ -3893,8 +3892,8 @@ declare module "bun" {
            * Each build starts the programs it needs, and they have exited when
            * the returned promise settles.
            *
-           * Without it no program starts, and a project that lists content
-           * mappers fails the check with TS18068. Bun reads it from this object
+           * Without it no program starts, and a file that needs a content
+           * mapper fails the check with TS18068. Bun reads it from this object
            * only: the flags of the running process and `tsconfig.json` do not
            * turn it on.
            *
@@ -3984,6 +3983,7 @@ declare module "bun" {
       factory?: string;
       fragment?: string;
       sideEffects?: boolean;
+      /** Pass `false` to use `jsx` instead of `jsxDEV` in a development build. It can't turn `jsxDEV` on in a production build. */
       development?: boolean;
     };
 
@@ -3992,6 +3992,7 @@ declare module "bun" {
      *
      * This adds the necessary code transformations for React Fast Refresh (hot module
      * replacement for React components), but does not emit hot-module code itself.
+     * Requires `development: true`.
      *
      * @default false
      */
@@ -4335,8 +4336,6 @@ declare module "bun" {
      *
      * Requires a `target` that matches the platform and Bun version running the build. `format` has
      * no effect: each file keeps the module format it is written in.
-     *
-     * The build is for production by default. See `development`.
      *
      * With `aot`, `Bun.build` throws on a member of `compile` that it doesn't know.
      *

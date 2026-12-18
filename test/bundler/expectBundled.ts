@@ -635,6 +635,12 @@ function expectBundled(
     "dce",
     "snapshotSourceMap",
     "expectExactFilesize",
+    "bundleWarnings",
+    "cjs2esm",
+    "dceKeepMarkerCount",
+    "matchesReference",
+    "runtimeFiles",
+    "outputPaths",
   ] as const) {
     if (bundleErrors && opts[key]) throw new Error(`expectBundled("${id}", ...): ${key} never runs with bundleErrors.`);
   }

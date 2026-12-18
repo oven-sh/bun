@@ -23,7 +23,7 @@ import {
   tempDir,
   tempDirWithFiles,
 } from "harness";
-import { basename, dirname, join } from "path";
+import { basename, delimiter, dirname, join } from "path";
 
 const bunEnv: typeof bunEnv_ = {
   ...bunEnv_,
@@ -1534,6 +1534,32 @@ describe.concurrent("bun run", () => {
     expect({ stdout, stderr, exitCode }).toEqual({ stdout: ["ok"], stderr: "$ node watch.js\n", exitCode: 0 });
   });
 
+  it("scripts find node in PATH and in NODE where bun stands in for it", async () => {
+    using dir = tempDir("bun-run-stands-in-for-node", {
+      "package.json": JSON.stringify({
+        name: "stands-in",
+        scripts: { go: `node a.js && "$NODE" a.js && "$npm_node_execpath" a.js` },
+      }),
+      "a.js": `console.log(typeof Bun);`,
+    });
+    const env = Object.fromEntries(
+      Object.entries(bunEnv).filter(([k]) => !["PATH", "NODE", "NPM_NODE_EXECPATH"].includes(k.toUpperCase())),
+    );
+    env.PATH = (process.env.PATH ?? "")
+      .split(delimiter)
+      .filter(p => p && !["node", "node.exe", "node.cmd"].some(name => existsSync(join(p, name))))
+      .join(delimiter);
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "run", "--silent", "go"],
+      cwd: String(dir),
+      env,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "object\nobject\nobject\n", stderr: "", exitCode: 0 });
+  });
+
   // https://github.com/oven-sh/bun/issues/44033
   // Without a node in PATH, scripts get a `node.exe` that is a hard link to bun. A hard link cannot
   // cross volumes, so with %TEMP% on another drive it goes beside bun.exe.
@@ -1835,7 +1861,7 @@ describe.concurrent("bun run", () => {
       "package.json": JSON.stringify({
         name: "shim-uid",
         scripts: {
-          go: `node -e 'console.log(process.env.PATH.split(":").find(e => /bun-node/.test(e))); console.log(typeof Bun);'`,
+          go: `node -e 'console.log(process.env.PATH.split(":").find(e => /bun-node/.test(e))); console.log(typeof Bun);' && "$NODE" -e 'console.log(typeof Bun)' && "$npm_node_execpath" -e 'console.log(typeof Bun)'`,
         },
       }),
     });
@@ -1849,12 +1875,12 @@ describe.concurrent("bun run", () => {
     });
 
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    const [shimDir, bunType] = stdout.trim().split("\n");
+    const [shimDir, ...bunTypes] = stdout.trim().split("\n");
 
     expect(stderr).not.toContain("error");
-    expect({ shimDir, bunType, exitCode }).toEqual({
+    expect({ shimDir, bunTypes, exitCode }).toEqual({
       shimDir: expect.stringMatching(new RegExp(`/bun-node-${process.getuid!()}(-|$)`)),
-      bunType: "object",
+      bunTypes: ["object", "object", "object"],
       exitCode: 0,
     });
   });

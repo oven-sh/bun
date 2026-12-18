@@ -294,10 +294,7 @@ pub(super) struct FlowMemo {
     unions_of_non_nullable_members: FxHashSet<TypeId>,
     /// `switchStatementLinks`
     switch_statement_links: FxHashMap<(FileId, StmtId), SwitchStatementLinks>,
-    /// `contextFreeTypes`, for the results that depend on the incomplete type of a loop in
-    /// progress. The others are in `Program::context_free_expr_types`.
-    context_free_types_in_loops: FxHashMap<(FileId, ExprId), TypeId>,
-    /// How many times one of them was read.
+    /// How many times one of `Program::context_free_types_in_loops` was read.
     reads_of_types_in_loops: u64,
     /// How many times `getNarrowableTypeForReference` may have returned another type than it was given.
     narrowable_types_not_as_given: u64,
@@ -8415,16 +8412,15 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `getContextFreeTypeOfExpression`. tsgo caches the first result, even one that depends on a
-    /// loop's incomplete type (`FlowMemo::context_free_types_in_loops`).
+    /// loop's incomplete type (`Program::context_free_types_in_loops`).
     pub(super) fn context_free_type_of_expression(&mut self, file: FileId, e: ExprId) -> TypeId {
         if let Some(cached_type) = self.p.context_free_expr_types.get(&self.task, &(file, e)) {
             return cached_type;
         }
-        let in_loops = &self.flow_memo.context_free_types_in_loops;
-        if !in_loops.is_empty()
-            && let Some(&cached_type) = in_loops.get(&(file, e))
-        {
+        let node = (file, self.hir(file).node(e));
+        if let Some(cached_type) = self.p.context_free_types_in_loops.get(&self.task, &node) {
             self.flow_memo.reads_of_types_in_loops += 1;
+            self.note_type_of_unfinished_loop(file, e);
             return cached_type;
         }
         let depth = self.flow_type_cache.depth;
@@ -8443,8 +8439,9 @@ impl<'p, 's> Checker<'p, 's> {
         {
             (self.p.context_free_expr_types).rewrite(&self.task, (file, e), ty, stored);
         } else if is_in_back_edge && ty != TypeId::UNRESOLVED {
-            let in_loops = &mut self.flow_memo.context_free_types_in_loops;
-            in_loops.insert((file, e), ty);
+            let in_loops = &self.p.context_free_types_in_loops;
+            in_loops.rewrite(&self.task, node, ty, Stored::new());
+            self.note_type_of_unfinished_loop(file, e);
         }
         ty
     }
@@ -10378,7 +10375,9 @@ impl<'p, 's> Checker<'p, 's> {
                 ExprKind::Spread(inner) => inner,
                 _ => value,
             };
-            (self.flow_memo.context_free_types_in_loops).contains_key(&(file, value))
+            (self.p.context_free_types_in_loops)
+                .get(&self.task, &(file, hir.node(value)))
+                .is_some()
                 || (self.p.context_free_expr_types)
                     .get(&self.task, &(file, value))
                     .is_some()

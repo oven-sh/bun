@@ -3299,17 +3299,10 @@ fn check_paths(disk: &host::Disk, request: &Request) -> Report {
         0 => 1,
         _ => disk.threads().min(by_project.len()),
     };
-    // A program loads all files of its project, also when only a few of them are checked.
-    let files_to_load: Vec<usize> = (by_project.iter())
-        .map(|(config, _, files)| {
-            let project = (config.as_ref()).and_then(|it| projects.load(disk, request, it));
-            files.len().max(project.map_or(0, |it| it.files.len()))
-        })
-        .collect();
     // Programs with the most files go first, so that no thread starts a large one when the others are nearly done.
     let mut in_order: Vec<usize> = (0..by_project.len()).collect();
     if max_concurrent > 1 {
-        in_order.shared_sort_by_key(|&it| Reverse(files_to_load[it]));
+        in_order.shared_sort_by_key(|&it| Reverse(by_project[it].2.len()));
     }
     let run = (!is_single_project).then(|| {
         let run = Run::new(&run_session, disk.provided_paths().cloned().collect());
@@ -3349,7 +3342,7 @@ fn check_paths(disk: &host::Disk, request: &Request) -> Report {
                 .map(Vec::as_slice)
                 .collect();
             let checked_elsewhere: FxHashSet<&[u8]> = all.difference(&own).copied().collect();
-            let room_slot = room.enter(turn, files_to_load[index], files_to_load.iter().sum());
+            let room_slot = room.enter(turn, files.len(), all.len());
             let target = ProjectToCheck {
                 config: config.as_deref(),
                 named: Some((*extent, files.as_slice())),

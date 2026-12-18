@@ -6,7 +6,7 @@ use bun_sys::elf::PT_LOAD;
 
 use crate::elf::{
     BunSectionInfo, Elf64_Ehdr, Elf64_Phdr, Elf64_Shdr, ElfError, ElfFile, PF_W, SHF_ALLOC,
-    SHF_TLS, SHT_NOBITS, read_ehdr, validate_elf64_le, write_u64_le,
+    SHF_TLS, SHF_WRITE, SHT_NOBITS, SHT_PROGBITS, read_ehdr, validate_elf64_le, write_u64_le,
 };
 use crate::elf_program_headers::{
     PAYLOAD_SEGMENT_COUNT, PT_BUN_PAYLOAD, PT_NULL, find_reserved_segment,
@@ -158,6 +158,8 @@ struct PayloadPlan {
     replaces_payload: bool,
     /// `.bun` as linked: where BUN_COMPILED holds the payload's address.
     pointer_file_offset: u64,
+    /// The section in front of the pointer, and its size with the pointer.
+    pointer_section: Option<(u16, u64)>,
     section_index: u16,
     address: u64,
     file_offset: u64,
@@ -345,6 +347,10 @@ impl<D: core::ops::DerefMut<Target = [u8]>> ElfFile<D> {
         let plan = PayloadPlan {
             replaces_payload,
             pointer_file_offset: bun_section.file_offset,
+            pointer_section: match replaces_payload {
+                true => None,
+                false => self.find_section_for_pointer(ehdr, &bun_section),
+            },
             section_index: bun_section.section_index,
             address: mapping.address,
             file_offset: mapping.file_offset,
@@ -362,6 +368,33 @@ impl<D: core::ops::DerefMut<Target = [u8]>> ElfFile<D> {
             return Err(ElfError::InvalidElfFile);
         }
         Ok(plan)
+    }
+
+    /// The header of `.bun` moves to the payload. GNU strip drops bytes that are in no section, so the pointer that stays behind gets
+    /// into the one in front of it, which is `.data`.
+    fn find_section_for_pointer(
+        &self,
+        ehdr: Elf64_Ehdr,
+        bun_section: &BunSectionInfo,
+    ) -> Option<(u16, u64)> {
+        let (index, section) = (0..ehdr.e_shnum)
+            .filter(|&index| index != bun_section.section_index)
+            .map(|index| (index, self.read_shdr(ehdr.e_shoff, index)))
+            .filter(|(_, shdr)| {
+                shdr.sh_flags & SHF_ALLOC != 0
+                    && shdr.sh_size != 0
+                    && (shdr.sh_addr.checked_add(shdr.sh_size))
+                        .is_some_and(|end| end <= bun_section.vaddr)
+            })
+            .max_by_key(|(_, shdr)| shdr.sh_addr)?;
+        let is_data = section.sh_type == SHT_PROGBITS
+            && section.sh_flags & (SHF_WRITE | SHF_TLS) == SHF_WRITE
+            && section
+                .sh_offset
+                .checked_add(bun_section.vaddr - section.sh_addr)
+                == Some(bun_section.file_offset);
+        let end = bun_section.vaddr.checked_add(bun_section.size)?;
+        is_data.then(|| (index, end - section.sh_addr))
     }
 
     fn place_on_linked_segments(
@@ -715,6 +748,10 @@ impl<D: core::ops::DerefMut<Target = [u8]>> ElfFile<D> {
                 shdr.sh_offset = plan.file_offset;
                 shdr.sh_size = plan.content_size;
                 shdr.sh_addr = plan.address;
+            } else if let Some((index, size)) = plan.pointer_section
+                && i == index as usize
+            {
+                shdr.sh_size = size;
             } else if shdr.sh_type != SHT_NOBITS
                 && shdr.sh_offset >= plan.tail_start
                 && shdr.sh_offset < plan.tail_end
@@ -968,6 +1005,12 @@ mod tests {
         let pointer_offset = rw_phdr.p_offset + (pointer_address - rw_phdr.p_vaddr);
         let pointer = &elf[pointer_offset as usize..][..8];
         assert_eq!(pointer, shdr.sh_addr.to_le_bytes());
+        let data = find_section(&elf, b".data");
+        assert_eq!(
+            pointer_offset - data.sh_offset,
+            pointer_address - data.sh_addr
+        );
+        assert_eq!(data.sh_addr + data.sh_size, pointer_address + 16);
 
         let tail_sections: [&[u8]; 2] = [b".comment", b".shstrtab"];
         for name in tail_sections {

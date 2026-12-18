@@ -3,9 +3,8 @@ use core::mem::{offset_of, size_of};
 use bun_core::slice_to_nul;
 
 use crate::elf::{
-    EM_AARCH64, EM_X86_64, Elf64_Ehdr, Elf64_Shdr, SHF_ALLOC, SHF_EXECINSTR, SHF_WRITE,
-    SHN_LORESERVE, SHT_NOBITS, SHT_PROGBITS, SHT_STRTAB, SHT_SYMTAB, STT_FUNC, read_ehdr,
-    validate_elf64_le,
+    EM_AARCH64, EM_X86_64, Elf64_Ehdr, Elf64_Shdr, SHF_EXECINSTR, SHN_LORESERVE, SHT_PROGBITS,
+    SHT_STRTAB, SHT_SYMTAB, STT_FUNC, read_ehdr, validate_elf64_le,
 };
 use crate::image::KnownSection;
 use crate::{align_up, read_struct, write_struct};
@@ -99,15 +98,13 @@ impl SymbolsTail {
     }
 }
 
-const NEW_SECTION_NAMES: &[u8] = b".symtab\0.strtab\0.debug_frame\0.bun.pointer\0";
+const NEW_SECTION_NAMES: &[u8] = b".symtab\0.strtab\0.debug_frame\0";
 const STRTAB_NAME: u32 = 8;
 const DEBUG_FRAME_NAME: u32 = 16;
-const POINTER_NAME: u32 = 29;
 const _: () = assert!(NEW_SECTION_NAMES[STRTAB_NAME as usize - 1] == 0);
 const _: () = assert!(NEW_SECTION_NAMES[DEBUG_FRAME_NAME as usize - 1] == 0);
-const _: () = assert!(NEW_SECTION_NAMES[POINTER_NAME as usize - 1] == 0);
 
-const MAX_NEW_SECTIONS: usize = 4;
+const MAX_NEW_SECTIONS: usize = 3;
 const MAX_OLD_SECTION_NAMES_SIZE: u64 = u32::MAX as u64 - NEW_SECTION_NAMES.len() as u64;
 const SECTION_HEADER_SIZE: usize = size_of::<Elf64_Shdr>();
 const SYMBOL_ENTRY_SIZE: usize = 24;
@@ -260,36 +257,6 @@ fn read_own_symbols(
         entries,
         strings,
         first_global,
-    })
-}
-
-fn find_pointer_section(
-    read: &mut impl FnMut(u64, &mut [u8]) -> bool,
-    headers: &[u8],
-    bun_index: u16,
-    bun_address: u64,
-    sh_name: u32,
-) -> Option<Elf64_Shdr> {
-    let previous_section = read_section_header(headers, (bun_index as usize).checked_sub(1)?);
-    if previous_section.sh_type == SHT_NOBITS || previous_section.sh_flags & SHF_ALLOC == 0 {
-        return None;
-    }
-    let previous_section_end = (previous_section.sh_addr).checked_add(previous_section.sh_size)?;
-    let address = previous_section_end.checked_next_multiple_of(8)?;
-    let offset = (previous_section.sh_offset).checked_add(address - previous_section.sh_addr)?;
-    let mut stored = [0u8; 8];
-    let is_pointer = read(offset, &mut stored) && u64::from_le_bytes(stored) == bun_address;
-    is_pointer.then_some(Elf64_Shdr {
-        sh_name,
-        sh_type: SHT_PROGBITS,
-        sh_flags: SHF_ALLOC | SHF_WRITE,
-        sh_addr: address,
-        sh_offset: offset,
-        sh_size: 8,
-        sh_link: 0,
-        sh_info: 0,
-        sh_addralign: 8,
-        sh_entsize: 0,
     })
 }
 
@@ -471,8 +438,6 @@ pub fn symbols_tail(
     } = sections;
     let shnum = ehdr.e_shnum as usize;
     let first_new_name = names.len() as u32;
-    let pointer_name = first_new_name + POINTER_NAME;
-    let pointer = find_pointer_section(&mut read, &headers, bun_index, bun_address, pointer_name);
 
     let symbols = SymbolTable::parse(table)?;
     let count = symbols.len();
@@ -525,7 +490,7 @@ pub fn symbols_tail(
 
     let section_headers_offset = tail.next_aligned_offset();
     tail.bytes.extend_from_slice(&headers);
-    for shdr in new_sections.iter().chain(pointer.iter()) {
+    for shdr in &new_sections {
         let at = tail.bytes.len();
         tail.bytes.resize(at + SECTION_HEADER_SIZE, 0);
         write_struct(&mut tail.bytes[at..], shdr);
@@ -534,14 +499,14 @@ pub fn symbols_tail(
         bytes: tail.bytes,
         offset: tail.offset,
         section_headers_offset,
-        number_of_sections: (shnum + new_sections.len() + pointer.iter().count()) as u16,
+        number_of_sections: (shnum + new_sections.len()) as u16,
     })
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::elf::ElfFile;
+    use crate::elf::{ElfFile, SHT_NOBITS};
     use crate::elf_ranges::tests::toy_elf;
     use crate::image::Architecture;
 
@@ -898,47 +863,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn names_payload_pointer() {
-        for architecture in ARCHITECTURES {
-            let linked = linked_executable(architecture);
-            let linked_bun = find_section(&linked, b".bun");
-            let previous_index = section_index(&linked, b".bun").unwrap() - 1;
-            let previous_section = section_headers(&linked)[previous_index];
-            let previous_section_end = previous_section.sh_addr + previous_section.sh_size;
-            assert_eq!(previous_section.sh_type, SHT_PROGBITS);
-            assert_eq!(previous_section.sh_flags, SHF_ALLOC | SHF_WRITE);
-            assert_eq!(previous_section_end, linked_bun.sh_addr);
-
-            let old = write_payload(&linked);
-            let new = append_symbols(&old, &toy_table()).unwrap();
-            let pointer = find_section(&new, b".bun.pointer");
-            let payload_address = find_section(&new, b".bun").sh_addr;
-            assert_eq!(read_ehdr(&new).e_shnum - read_ehdr(&old).e_shnum, 4);
-            assert_eq!(pointer.sh_type, SHT_PROGBITS);
-            assert_eq!(pointer.sh_flags, SHF_ALLOC | SHF_WRITE);
-            assert_eq!(pointer.sh_addr, linked_bun.sh_addr);
-            assert_eq!(pointer.sh_offset, linked_bun.sh_offset);
-            assert_eq!(section_bytes(&new, &pointer), payload_address.to_le_bytes());
-
-            let mut other_stored_address = old.clone();
-            other_stored_address[linked_bun.sh_offset as usize] ^= 0xff;
-            let without_pointer = [
-                other_stored_address,
-                edit_section(&old, previous_index, |section| section.sh_type = SHT_NOBITS),
-                edit_section(&old, previous_index, |section| {
-                    section.sh_flags &= !SHF_ALLOC
-                }),
-            ];
-            for (index, file) in without_pointer.iter().enumerate() {
-                let new = append_symbols(file, &toy_table()).unwrap();
-                let added_sections = read_ehdr(&new).e_shnum - read_ehdr(&old).e_shnum;
-                assert_eq!(added_sections, 3, "file {index}");
-                assert_eq!(section_index(&new, b".bun.pointer"), None, "file {index}");
-            }
-        }
-    }
-
-    #[test]
     fn debug_frame_covers_code() {
         let cie_bodies: [(Architecture, [u8; 12]); 2] = [
             (
@@ -1053,9 +977,8 @@ pub(crate) mod tests {
         for failing_read in 0..3 {
             assert!(create_tail_with_failing_read(failing_read).is_none());
         }
-        let without_pointer = create_tail_with_failing_read(3).unwrap();
-        let old_section_count = read_ehdr(&elf).e_shnum;
-        assert_eq!(without_pointer.number_of_sections, old_section_count + 3);
+        let tail = create_tail_with_failing_read(3).unwrap();
+        assert_eq!(tail.number_of_sections, read_ehdr(&elf).e_shnum + 3);
     }
 
     #[test]

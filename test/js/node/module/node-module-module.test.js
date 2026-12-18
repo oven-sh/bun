@@ -1270,6 +1270,34 @@ console.log("survived", require("./late.js"));`,
     });
   });
 
+  test("Module._load without a parent finds a file that is new in a folder it has read", async () => {
+    using dir = tempDir("module-load-new-file", {
+      "folder/early.js": `module.exports = "early";`,
+      "main.cjs": `
+        const { writeFileSync } = require("node:fs");
+        const Module = require("node:module");
+        const path = require("node:path");
+        const file = name => path.join(__dirname, "folder", name);
+
+        console.log(Module._load(file("early.js"), null));
+        for (const [name, request, ...parent] of [
+          ["a.js", "a.js", null],
+          ["b.js", "b.js"],
+          ["c.js", "c", null],
+        ]) {
+          writeFileSync(file(name), \`module.exports = "\${name}";\`);
+          console.log(Module._load(file(request), ...parent));
+        }
+      `,
+    });
+    expect(await bunRun(path.join(String(dir), "main.cjs"))).toEqual({
+      stdout: ["early", "a.js", "b.js", "c.js"].join("\n"),
+      stderr: "",
+      exitCode: 0,
+      signalCode: null,
+    });
+  });
+
   // Node's Module.prototype.require is `Module._load(id, this, false)`, so `this` is only used as the parent.
   test("Module.prototype.require accepts a `this` that isn't a module", async () => {
     using dir = tempDir("module-prototype-require-this", {

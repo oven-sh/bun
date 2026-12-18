@@ -4532,7 +4532,8 @@ impl VirtualMachine {
         // A `loop`
         // returning the resolver result; `retry_on_not_found` is consumed on
         // the first miss.
-        let mut retry_on_not_found = bun_paths::is_absolute(source_to_use);
+        let mut retry_on_not_found =
+            bun_paths::is_absolute(source_to_use) || bun_paths::is_absolute(normalized_specifier);
         // An executable often asks for packages that nobody installs: optional ones, in a `try`.
         // A name with `#` is looked up in package.json, whose folder stays the same when it is edited.
         let busts_only_changed_folders =

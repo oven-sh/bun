@@ -43,7 +43,9 @@ use bun_sql::postgres::AnyPostgresError;
 use bun_sql::postgres::PostgresErrorOptions;
 use bun_sql::postgres::frontend;
 use bun_sql::postgres::handshake::{ChannelBinding, ConnectionStrings, Handshake, Phase, Refusal};
-use bun_sql::postgres::pipeline::{self, Cached, OnCancel, OnError, Protocol, Step, Turn};
+use bun_sql::postgres::pipeline::{
+    self, Cached, ErrorKind, OnCancel, OnError, Protocol, Step, Turn,
+};
 use bun_sql::postgres::postgres_protocol as protocol;
 use bun_sql::postgres::postgres_types::{Int4, ResultFormats};
 use bun_sql::postgres::socket_monitor as SocketMonitor;
@@ -1619,7 +1621,11 @@ impl PostgresSQLConnection {
             return self.fail_with_js_value(js_err);
         }
         let (kind, err) = (err.kind(), StatementError::Protocol(err));
-        let replace = |head: &Entry| {
+        let replace = |head: &Entry, kind: ErrorKind| {
+            if kind == ErrorKind::LostStatement {
+                let types = head.statement.parameter_types().into();
+                return PostgresSQLStatement::new(Box::default(), types, JsCell::default());
+            }
             let query = head.request.query.to_utf8();
             self.statements
                 .with_mut(|cache| cache.replace(query.slice(), &head.statement))

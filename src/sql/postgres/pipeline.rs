@@ -173,6 +173,16 @@ enum Reply {
 #[must_use]
 pub struct Turn(u64);
 
+/// How a Bind is sent. The server refused the ones before it because the statement was lost or stale.
+#[derive(Clone, Copy)]
+enum Attempt {
+    First,
+    /// The statement was prepared again.
+    Second,
+    /// The statement is unnamed, and parsed and bound in one batch.
+    Last,
+}
+
 pub struct Entry<R, E, C> {
     turn: Turn,
     pub request: R,
@@ -180,8 +190,7 @@ pub struct Entry<R, E, C> {
     protocol: Protocol,
     stage: Stage,
     reply: Reply,
-    /// The server refused its Bind because the named statement was lost or stale, and it starts over.
-    retried: bool,
+    attempt: Attempt,
 }
 
 impl<R, E, C> Entry<R, E, C> {
@@ -318,7 +327,7 @@ impl<R, E, C> Pipeline<R, E, C> {
             protocol,
             stage: Stage::Queued,
             reply: Reply::Deliver,
-            retried: false,
+            attempt: Attempt::First,
         });
         turn
     }
@@ -543,12 +552,13 @@ impl<R, E, C> Pipeline<R, E, C> {
         }
     }
 
-    /// With the request that it belongs to. `replace`: gives the statement of a retry in place of a stale one.
+    /// With the request that it belongs to. `replace`: gives the statement of a retry. For
+    /// `StaleStatement` a new one, for `LostStatement` an unnamed one that declares the types of the lost one.
     pub fn on_error(
         &mut self,
         kind: ErrorKind,
         error: E,
-        replace: impl FnOnce(&Entry<R, E, C>) -> RefPtr<Statement<E, C>>,
+        replace: impl FnOnce(&Entry<R, E, C>, ErrorKind) -> RefPtr<Statement<E, C>>,
     ) -> Option<(&Entry<R, E, C>, OnError)> {
         let head = self.queue.front_mut()?;
         let statement = &*head.statement;
@@ -580,13 +590,27 @@ impl<R, E, C> Pipeline<R, E, C> {
                 if lost {
                     statement.state.set(State::Unparsed { stored: true });
                 }
+                let next = match head.attempt {
+                    Attempt::First => Some(Attempt::Second),
+                    Attempt::Second if lost => Some(Attempt::Last),
+                    Attempt::Second | Attempt::Last => None,
+                };
                 // A retry would run after what is written behind it, or get 25P02 in a transaction block.
-                if self.written == 1 && self.transaction_status == b'I' && !head.retried {
-                    if !lost {
-                        head.statement = replace(head);
+                if let Some(next) = next
+                    && self.written == 1
+                    && self.transaction_status == b'I'
+                {
+                    let is_last = matches!(next, Attempt::Last);
+                    if is_last {
+                        head.protocol = Protocol::Extended {
+                            describe_first: false,
+                        };
+                    }
+                    if is_last || !lost {
+                        head.statement = replace(head, kind);
                     }
                     head.stage = Stage::Preparing { describing: false };
-                    head.retried = true;
+                    head.attempt = next;
                     self.written = 0;
                     let cancelled = head.is_cancelling();
                     return Some((head, OnError::Retry { cancelled }));

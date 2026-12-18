@@ -389,7 +389,11 @@ mod requests {
     }
 
     fn error(pipeline: &mut Pipeline, kind: ErrorKind) -> OnError {
-        pipeline.on_error(kind, (), |_| named(0)).unwrap().1
+        let replace = |_: &pipeline::Entry<char, (), ()>, kind: ErrorKind| match kind {
+            LostStatement => pipeline::Statement::new(Box::default(), [25].into(), ()),
+            _ => named(0),
+        };
+        pipeline.on_error(kind, (), replace).unwrap().1
     }
 
     fn prepared(pipelining: bool) -> (Pipeline, Statement) {
@@ -544,8 +548,75 @@ mod requests {
         assert_eq!(ready(&mut pipeline), None);
         assert_eq!(advance(&mut pipeline), [('a', Bind)]);
         assert_eq!(statement.name(), b"P0");
+    }
+
+    /// `a` has found the statement lost, and its second Bind is written.
+    fn bound_again(parameters: usize) -> (Pipeline, Statement) {
+        let (mut pipeline, statement) = (Pipeline::new(true), named(parameters));
+        let _ = push(&mut pipeline, '_', &statement);
+        advance(&mut pipeline);
+        read(&mut pipeline, DESCRIBED);
+        if parameters != 0 {
+            assert_eq!(ready(&mut pipeline), None);
+            advance(&mut pipeline);
+        }
+        read(&mut pipeline, EXECUTED);
+        assert_eq!(ready(&mut pipeline), Some('_'));
+
+        let _ = push(&mut pipeline, 'a', &statement);
+        advance(&mut pipeline);
         let outcome = error(&mut pipeline, LostStatement);
-        assert!(matches!(outcome, OnError::Fail { .. }), "retried once");
+        assert!(matches!(outcome, OnError::Retry { .. }));
+        assert_eq!(ready(&mut pipeline), None);
+        assert_eq!(advance(&mut pipeline), [('a', CloseParse)]);
+        read(&mut pipeline, DESCRIBED);
+        assert_eq!(ready(&mut pipeline), None);
+        assert_eq!(advance(&mut pipeline), [('a', Bind)]);
+        (pipeline, statement)
+    }
+
+    #[test]
+    fn a_statement_that_is_lost_twice_is_bound_unnamed_in_one_batch_and_only_once() {
+        for parameters in [0, 1] {
+            let (mut pipeline, statement) = bound_again(parameters);
+            let outcome = error(&mut pipeline, LostStatement);
+            assert!(matches!(outcome, OnError::Retry { .. }));
+            assert_eq!(advance(&mut pipeline), []);
+            assert_eq!(ready(&mut pipeline), None);
+            assert_eq!(advance(&mut pipeline), [('a', ParseBind)]);
+            assert!(!pipeline.head().unwrap().statement.is_named());
+
+            let outcome = error(&mut pipeline, LostStatement);
+            assert!(matches!(outcome, OnError::Fail { .. }));
+            let _ = push(&mut pipeline, 'b', &statement);
+            assert_eq!(ready(&mut pipeline), Some('a'));
+            assert_eq!(advance(&mut pipeline), [('b', CloseParse)]);
+        }
+    }
+
+    #[test]
+    fn a_statement_that_is_lost_twice_is_not_retried_with_a_request_behind_it() {
+        let (mut pipeline, statement) = bound_again(0);
+        let _ = push(&mut pipeline, 'b', &statement);
+        assert_eq!(advance(&mut pipeline), [('b', Bind)]);
+        let outcome = error(&mut pipeline, LostStatement);
+        assert!(matches!(outcome, OnError::Fail { .. }));
+        assert_eq!(ready(&mut pipeline), Some('a'));
+    }
+
+    #[test]
+    fn a_lost_statement_is_not_retried_in_a_transaction() {
+        for status in [b'T', b'E'] {
+            let (mut pipeline, statement) = prepared(true);
+            assert!(pipeline.on_ready_for_query(status).is_none());
+            let _ = push(&mut pipeline, 'a', &statement);
+            advance(&mut pipeline);
+            let outcome = error(&mut pipeline, LostStatement);
+            assert!(matches!(outcome, OnError::Fail { .. }));
+            let ended = pipeline.on_ready_for_query(b'E');
+            assert_eq!(ended.map(|it| it.request), Some('a'));
+            assert_eq!(advance(&mut pipeline), []);
+        }
     }
 
     #[test]
@@ -705,7 +776,7 @@ mod requests {
     fn a_reply_to_nothing_is_an_error() {
         let mut pipeline = Pipeline::new(true);
         assert_eq!(pipeline.on_result().err(), Some(Error::ExpectedRequest));
-        assert!(pipeline.on_error(Other, (), |_| named(0)).is_none());
+        assert!(pipeline.on_error(Other, (), |_, _| named(0)).is_none());
         pipeline.on_cancel_dialed();
         assert_eq!(ready(&mut pipeline), None);
     }

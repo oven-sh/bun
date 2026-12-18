@@ -278,7 +278,8 @@ const numberOf = (name: string) => name.replace(/_[0-9a-f]{16}$/, "");
 /**
  * Prepares and binds like a server, and answers a Bind with its first parameter in the column `v`. `bindError` can fail
  * a Bind, `parseError` a Parse, and `columns` describes the result. `wire` is what it was asked to Parse, Close and Bind,
- * `names` the whole names of the Parses. With `hold`, the ReadyForQuery after the first error waits for `release()`.
+ * `names` the whole names of the Parses and `declared` their types. With `hold`, the ReadyForQuery after the first
+ * error waits for `release()`.
  */
 async function statementServer(
   bindError: (statement: string) => ServerError | undefined,
@@ -286,10 +287,12 @@ async function statementServer(
     hold = false,
     parseError = (): ServerError | undefined => undefined,
     columns = () => [{ name: "v", typeOid: 25 }],
+    parameter = 25,
   } = {},
 ) {
   const wire: string[] = [];
   const names: string[] = [];
+  const declared: number[][] = [];
   let failed = false;
   let row: Buffer | null = null;
   const mock = await pgMockServer((type, body) => {
@@ -303,7 +306,10 @@ async function statementServer(
     if (failed) return;
     switch (type) {
       case "P": {
-        names.push(body.toString("latin1", 0, body.indexOf(0)));
+        const nameEnd = body.indexOf(0);
+        names.push(body.toString("latin1", 0, nameEnd));
+        const types = body.subarray(body.indexOf(0, nameEnd + 1) + 3);
+        declared.push(Array.from({ length: types.length / 4 }, (_, i) => types.readUInt32BE(i * 4)));
         wire.push("P " + numberOf(names.at(-1)!));
         const refusal = parseError();
         failed = refusal !== undefined;
@@ -313,7 +319,7 @@ async function statementServer(
         wire.push("C " + numberOf(body.toString("latin1", 1, body.length - 1)));
         return pgCloseComplete();
       case "D":
-        return [pgParameterDescription([25]), pgRowDescription(columns())];
+        return [pgParameterDescription([parameter]), pgRowDescription(columns())];
       case "B": {
         const { statement: name, params } = pgDecodeBind(body);
         const statement = numberOf(name);
@@ -331,6 +337,7 @@ async function statementServer(
     url: `postgres://u@127.0.0.1:${mock.port}/db`,
     wire,
     names,
+    declared,
     release: mock.release,
     [Symbol.dispose]: () => void mock.server.close(),
   };
@@ -353,7 +360,28 @@ describe.concurrent("a Bind that finds its prepared statement lost", () => {
     M: `prepared statement "${statement}" does not exist`,
   });
 
-  test("is retried once", async () => {
+  /** Loses each named statement before its Bind. */
+  const forgetfulServer = (isForgetful: () => boolean, parameter?: number) =>
+    statementServer(statement => (statement !== "" && isForgetful() ? lost(statement) : undefined), { parameter });
+
+  test("is retried under the same name, and then with the unnamed statement", async () => {
+    let forgetful = false;
+    using server = await forgetfulServer(() => forgetful);
+    await using sql = new SQL(server.url, { max: 1 });
+    const echo = (v: string) => settled(sql`select ${v} as v`);
+    expect(await echo("a")).toEqual([{ v: "a" }]);
+
+    forgetful = true;
+    expect(await echo("b")).toEqual([{ v: "b" }]);
+    forgetful = false;
+    expect(await echo("c")).toEqual([{ v: "c" }]);
+    const first = ["P P0", "B P0"];
+    const again = ["C P0", ...first];
+    expect(server.wire).toEqual([...first, "B P0", ...again, "P ", "B ", ...again]);
+    expect(new Set(server.names).size).toBe(2);
+  });
+
+  test("is not sent a fourth time", async () => {
     let forgetful = false;
     using server = await statementServer(statement => (forgetful ? lost(statement) : undefined));
     await using sql = new SQL(server.url, { max: 1 });
@@ -361,11 +389,22 @@ describe.concurrent("a Bind that finds its prepared statement lost", () => {
     expect(await echo("a")).toEqual([{ v: "a" }]);
 
     forgetful = true;
-    expect(await echo("b")).toMatchObject({ errno: "26000", message: lost("P0").M });
-    forgetful = false;
-    expect(await echo("c")).toEqual([{ v: "c" }]);
-    expect(server.wire).toEqual(["P P0", "B P0", "B P0", "C P0", "P P0", "B P0", "C P0", "P P0", "B P0"]);
-    expect(new Set(server.names).size).toBe(1);
+    expect(await echo("b")).toMatchObject({ errno: "26000", message: lost("").M });
+    expect(server.wire).toEqual(["P P0", "B P0", "B P0", "C P0", "P P0", "B P0", "P ", "B "]);
+  });
+
+  test("sends the same value with the unnamed statement, which declares the type the server described", async () => {
+    let forgetful = false;
+    const jsonb = 3802;
+    using server = await forgetfulServer(() => forgetful, jsonb);
+    await using sql = new SQL(server.url, { max: 1 });
+    const echo = (v: string) => settled(sql`select ${v}::jsonb as v`);
+    expect(await echo("a")).toEqual([{ v: '"a"' }]);
+
+    forgetful = true;
+    expect(await echo("b")).toEqual([{ v: '"b"' }]);
+    expect(server.wire.slice(-2)).toEqual(["P ", "B "]);
+    expect(server.declared.at(-1)).toEqual([jsonb]);
   });
 
   test("gives it a new name when the server describes it differently", async () => {
@@ -421,9 +460,9 @@ describe.concurrent("a Bind that finds its prepared statement lost", () => {
   });
 
   // What is written behind a query runs whatever becomes of that query, so only the last one is written again.
-  test("rejects every query of a burst on a server that keeps no statement", async () => {
+  test("rejects every query of a burst but the last on a server that keeps no statement", async () => {
     let forgetful = false;
-    using server = await statementServer(statement => (forgetful ? lost(statement) : undefined));
+    using server = await forgetfulServer(() => forgetful);
     await using sql = new SQL(server.url, { max: 1 });
     const echo = (v: string) => settled(sql`select ${v} as v`);
     expect(await echo("a")).toEqual([{ v: "a" }]);
@@ -432,7 +471,7 @@ describe.concurrent("a Bind that finds its prepared statement lost", () => {
     expect(await Promise.all([echo("b"), echo("c"), echo("d")])).toMatchObject([
       { errno: "26000", message: lost("P0").M },
       { errno: "26000", message: lost("P0").M },
-      { errno: "26000", message: lost("P0").M },
+      [{ v: "d" }],
     ]);
     forgetful = false;
     expect(await echo("e")).toEqual([{ v: "e" }]);
@@ -445,6 +484,8 @@ describe.concurrent("a Bind that finds its prepared statement lost", () => {
       "C P0",
       "P P0",
       "B P0",
+      "P ",
+      "B ",
       "C P0",
       "P P0",
       "B P0",

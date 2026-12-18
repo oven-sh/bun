@@ -1612,7 +1612,7 @@ Each connection keeps the statements it used last: 1,024 on PostgreSQL, 256 on M
 
 Each connection gives its PostgreSQL statements names of its own, such as `P0_3f9c1a7be2d40586`.
 
-On PostgreSQL, a prepared statement can stop working: `ALTER TABLE` changes its result (`cached plan must not change result type`), and `DEALLOCATE ALL` or `DISCARD ALL` removes it. Bun then prepares the statement again and runs the query once more. A statement that was removed keeps its name, unless its parameter types or columns changed. Bun can't do this inside a transaction, which the error has already aborted, or when Bun already sent another query behind it on that connection. Then the query rejects with the server's error, and the next run prepares the statement again.
+On PostgreSQL, a prepared statement can stop working: `ALTER TABLE` changes its result (`cached plan must not change result type`), and `DEALLOCATE ALL` or `DISCARD ALL` removes it. Bun then prepares the statement again and runs the query once more. A statement that was removed keeps its name, unless its parameter types or columns changed. If the server doesn't have it then either, Bun runs the query a last time with an unnamed statement. Bun can't do this inside a transaction, which the error has already aborted, or when Bun already sent another query behind it on that connection. Then the query rejects with the server's error, and the next run prepares the statement again.
 
 To disable named prepared statements on PostgreSQL, set `prepare: false` in the connection options. MySQL and MariaDB have no such mode: the `mysql` adapter throws, and the `mariadb` adapter ignores the option.
 

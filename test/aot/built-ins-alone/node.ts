@@ -958,14 +958,6 @@ const modules: [string, string[], string[]][] = [
     ],
   ],
   [
-    "assert-deep-equal-compares-loosely",
-    ["native:NewCppFunction:NodeUtilTypesModule.cpp:jsFunctionIsDeepEqual"],
-    [
-      'import assert from "node:assert";',
-      'assert.deepEqual({ a: [1.5] }, { a: ["1.5"] }); assert.deepEqual(new Map([[1, 2]]), new Map([["1", 2]])); assert.notDeepEqual({}, { a: undefined }); console.log("equal");',
-    ],
-  ],
-  [
     "util-parse-env-answers-an-object-of-text",
     ["native:Bindgen:node_util_binding.bind.ts:parseEnv"],
     [

@@ -206,14 +206,6 @@ export default b.declarations(
       { actual: comparedDeeply, expected: comparedDeeply, skipsPrototypes: b.inspected },
     ),
   ),
-  // The same comparison, loosely: primitives with `==`, which may call what converts a function.
-  b.static(
-    cpp("NodeUtilTypesModule.cpp", "jsFunctionIsDeepEqual"),
-    deepComparison(
-      { actual: b.any.optional, expected: b.any.optional },
-      { actual: comparedDeeply, expected: comparedDeeply },
-    ),
-  ),
   // compareBranch(): of two KeyObjects, wherever it meets them, it calls `equals` of the one in `actual` with the one in `expected`.
   b.static(
     cpp("NodeUtilTypesModule.cpp", "jsFunctionPartialDeepStrictEqual"),

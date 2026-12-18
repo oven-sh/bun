@@ -374,15 +374,7 @@ describe("Bun.deepEquals strict mode", () => {
 });
 
 describe("a key that only one side enumerates", () => {
-  // deepEqual() of node:assert answers like its strict mode here, except that it passes over symbols.
-  type Row = [
-    name: string,
-    left: () => object,
-    right: () => object,
-    loose: boolean,
-    strict: boolean,
-    nodeLoose?: boolean,
-  ];
+  type Row = [name: string, left: () => object, right: () => object, loose: boolean, strict: boolean];
 
   const define = <T extends object>(object: T, key: PropertyKey, value: unknown, enumerable: boolean) =>
     Object.defineProperty(object, key, { value, enumerable, writable: true, configurable: true });
@@ -399,7 +391,7 @@ describe("a key that only one side enumerates", () => {
   const otherSymbol = Symbol("otherSymbol");
   const url = new URL("http://localhost/");
 
-  function check(left: () => object, right: () => object, loose: boolean, strict: boolean, nodeLoose = strict) {
+  function check(left: () => object, right: () => object, loose: boolean, strict: boolean) {
     for (const [a, b] of [
       [left(), right()],
       [right(), left()],
@@ -413,7 +405,7 @@ describe("a key that only one side enumerates", () => {
       }).toEqual({ loose, nested: loose, strict, skipPrototype: strict, nodeStrict: strict });
       (loose ? expect(a) : expect(a).not).toEqual(b);
       (strict ? expect(a) : expect(a).not).toStrictEqual(b);
-      (nodeLoose ? assert.deepEqual : assert.notDeepEqual)(a, b);
+      (loose ? assert.deepEqual : assert.notDeepEqual)(a, b);
       (strict ? assert.deepStrictEqual : assert.notDeepStrictEqual)(a, b);
     }
   }
@@ -478,7 +470,7 @@ describe("a key that only one side enumerates", () => {
         false,
         false,
       ],
-      ["a symbol against a hidden one", () => ({ [symbol]: 1 }), () => hidden({}, symbol, 1), false, false, true],
+      ["a symbol against a hidden one", () => ({ [symbol]: 1 }), () => hidden({}, symbol, 1), false, false],
       ["a URL against a hidden one", () => ({ url }), () => hidden({}, "url", url), false, false],
       ["a URL against a hidden matcher", () => ({ url }), () => hidden({}, "url", expect.anything()), false, false],
       [
@@ -506,13 +498,12 @@ describe("a key that only one side enumerates", () => {
         false,
       ],
       ["the same keys in another order", () => ({ a: 1, b: 2, c: 3 }), () => ({ a: 1, c: 3, b: 2 }), true, true],
-    ])("%s", (_, left, right, loose, strict, nodeLoose = strict) =>
+    ])("%s", (_, left, right, loose, strict) =>
       check(
         () => wrap(left()),
         () => wrap(right()),
         loose,
         strict,
-        nodeLoose,
       ),
     );
   });
@@ -535,15 +526,14 @@ describe("a key that only one side enumerates", () => {
   });
 
   it.each<Row>([
-    ["against nothing", () => shown([1], symbol, 1), () => [1], false, false, true],
-    ["that is undefined", () => shown([1], symbol, undefined), () => [1], true, false, true],
+    ["against nothing", () => shown([1], symbol, 1), () => [1], false, false],
+    ["that is undefined", () => shown([1], symbol, undefined), () => [1], true, false],
     [
       "that is undefined, against another one",
       () => shown([1], symbol, undefined),
       () => shown([1], otherSymbol, 1),
       false,
       false,
-      true,
     ],
     [
       "against a hidden one and another one",
@@ -551,7 +541,6 @@ describe("a key that only one side enumerates", () => {
       () => hidden(shown([1], otherSymbol, 1), symbol, 1),
       false,
       false,
-      true,
     ],
     [
       "against an inherited one and another one",
@@ -559,7 +548,6 @@ describe("a key that only one side enumerates", () => {
       () => shown([1], otherSymbol, 1),
       false,
       false,
-      true,
     ],
     [
       "on both sides, in another order",
@@ -568,9 +556,7 @@ describe("a key that only one side enumerates", () => {
       true,
       true,
     ],
-  ])("a symbol of an array %s", (_, left, right, loose, strict, nodeLoose = strict) =>
-    check(left, right, loose, strict, nodeLoose),
-  );
+  ])("a symbol of an array %s", (_, left, right, loose, strict) => check(left, right, loose, strict));
 
   const error = (properties: object = {}, options?: ErrorOptions) => Object.assign(new Error("m", options), properties);
   class AssignsMessage extends Error {

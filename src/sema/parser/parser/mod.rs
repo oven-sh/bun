@@ -1750,3 +1750,40 @@ macro_rules! take_span {
     }};
 }
 pub(crate) use take_span;
+
+#[cfg(test)]
+mod rollback_tests {
+    use super::*;
+
+    #[test]
+    fn a_rollback_restores_the_last_answer_about_a_declaration() {
+        let text = b"a;";
+        let options = Options::default();
+        let mut scratch = Scratch::default();
+        scratch.names.begin_own(text.len());
+        let mut declared = Declared::default();
+        declared.begin(text.len(), &options);
+        let stops = scratch.stops.find(text);
+        let atoms = &crate::names::NoInterner;
+        let mut lx = Lexer::new(text, stops, atoms, &mut scratch.names);
+        set_up_lexer(&mut lx, &options);
+        let jsdoc = jsdoc::State::new(&options, false, false);
+        let (file, stacks) = (FileBuilder::default(), Stacks::default());
+        let mut parser = Parser::<false>::new(lx, file, stacks, declared, options, jsdoc);
+        parser.next();
+
+        let scan = |from: u32, answer: bool| stmt::DeclarationScan {
+            from,
+            to: from + 1,
+            context: 0,
+            answer,
+        };
+        parser.declaration_scan = scan(1, true);
+        let checkpoint = parser.checkpoint();
+        parser.declaration_scan = scan(5, false);
+        parser.rollback(&checkpoint);
+
+        let restored = parser.declaration_scan;
+        assert_eq!((restored.from, restored.to, restored.answer), (1, 2, true));
+    }
+}

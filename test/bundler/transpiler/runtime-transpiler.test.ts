@@ -139,7 +139,7 @@ describe("json imports", () => {
       players,
       version,
       creator,
-      default: { a: 1 },
+      default: defaultExport,
     }).toEqual(obj);
     expect(other).toEqual({});
 

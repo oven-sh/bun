@@ -75,7 +75,7 @@ describe("bundler", () => {
       `,
     },
     run: {
-      error: 'Cannot find package "express"',
+      error: "Cannot find package 'express'",
       setCwd: true,
     },
     compile: true,

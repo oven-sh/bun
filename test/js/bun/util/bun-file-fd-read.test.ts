@@ -313,14 +313,17 @@ describe.skipIf(!isLinux)("EPOLLERR while Bun.file(fd).text() waits for a socket
       socket: { args: ["i32", "i32", "i32"], returns: "i32" },
       setsockopt: { args: ["i32", "i32", "i32", "ptr", "u32"], returns: "i32" },
       connect: { args: ["i32", "ptr", "u32"], returns: "i32" },
+      dup: { args: ["i32"], returns: "i32" },
+      dup2: { args: ["i32", "i32"], returns: "i32" },
     }).symbols;
+  const owned = (fd: number) => ({ fd, [Symbol.dispose]: () => closeSync(fd) });
 
   /** A socket that the event loop does not know. */
   function connectTo(port: number, type: number) {
     const fd = libc().socket(AF_INET, type, 0);
     const address = new Uint8Array([AF_INET, 0, port >> 8, port & 255, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
     expect(libc().connect(fd, ptr(address), address.length)).toBe(0);
-    return { fd, [Symbol.dispose]: () => closeSync(fd) };
+    return owned(fd);
   }
 
   // read() has nothing to report here, and epoll never stops reporting it.
@@ -349,6 +352,23 @@ describe.skipIf(!isLinux)("EPOLLERR while Bun.file(fd).text() waits for a socket
     await expect(text).rejects.toMatchObject({ syscall: "epoll_ctl" });
     expect(() => readSync(socket.fd, Buffer.alloc(1))).toThrow(expect.objectContaining({ code: "ECONNRESET" }));
   });
+
+  // A terminal that has hung up ends the read, and /dev/null is a character device too. The event
+  // comes from a reset, which reports EPOLLERR and EPOLLHUP together. The close of a pty master
+  // wakes the waiters before the hangup, so they can see EPOLLHUP alone, which is not an error.
+  test("rejects when a character device has taken the number of the socket", async () => {
+    const accepted = Promise.withResolvers<Bun.Socket>();
+    using server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { open: accepted.resolve, data() {} } });
+    using socket = connectTo(server.port, SOCK_STREAM);
+    const text = Bun.file(socket.fd).text();
+    await untilWatched(socket.fd);
+    // Keeps the socket open, and with it the entry that epoll has for the wait.
+    using duplicate = owned(libc().dup(socket.fd));
+    using other = owned(openSync("/dev/null", "r"));
+    expect(libc().dup2(other.fd, socket.fd)).toBe(socket.fd);
+    (await accepted.promise).terminate();
+    expect(await text.catch(error => `rejected: ${error.syscall}`)).toBe("rejected: epoll_ctl");
+  });
 });
 
 describe.skipIf(!isLinux || !existsSync("/dev/pts/ptmx"))("a terminal that hangs up", () => {
@@ -356,8 +376,6 @@ describe.skipIf(!isLinux || !existsSync("/dev/pts/ptmx"))("a terminal that hangs
     dlopen(libcPathForDlopen(), {
       unlockpt: { args: ["i32"], returns: "i32" },
       ptsname: { args: ["i32"], returns: "cstring" },
-      dup: { args: ["i32"], returns: "i32" },
-      dup2: { args: ["i32", "i32"], returns: "i32" },
     }).symbols;
 
   function openTerminal() {
@@ -381,20 +399,6 @@ describe.skipIf(!isLinux || !existsSync("/dev/pts/ptmx"))("a terminal that hangs
     // What read() returns in the moment between close() and the hangup.
     results.delete("rejected: EIO");
     expect([...results]).toEqual(["typed\n"]);
-  });
-
-  test("does not start a read of the file that has taken its number", async () => {
-    using terminal = openTerminal();
-    writeSync(terminal.master, "typed\n");
-    const text = Bun.file(terminal.fd).text();
-    await untilWatched(terminal.fd);
-    const [duplicate, other] = [libc().dup(terminal.fd), openSync("/dev/null", "r")];
-    expect(libc().dup2(other, terminal.fd)).toBe(terminal.fd);
-    closeSync(terminal.master);
-    const result = await text.catch(error => `rejected: ${error.syscall}`);
-    closeSync(duplicate);
-    closeSync(other);
-    expect(result).toBe("rejected: epoll_ctl");
   });
 });
 

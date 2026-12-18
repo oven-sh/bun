@@ -2404,7 +2404,7 @@ describe("tsconfig option", () => {
 
   test("should resolve path mappings", async () => {
     const dir = tempDirWithFiles("tsconfig-api-basic", {
-      "tsconfig.json": `{
+      "tsconfig.build.json": `{
         "compilerOptions": {
           "paths": {
             "@/*": ["./src/*"]
@@ -2420,7 +2420,7 @@ export { greeting };`,
       process.chdir(dir);
       const result = await Bun.build({
         entrypoints: ["./index.ts"],
-        tsconfig: "./tsconfig.json",
+        tsconfig: "./tsconfig.build.json",
       });
       expect(result.success).toBe(true);
       expect(result.outputs).toHaveLength(1);
@@ -2446,7 +2446,7 @@ export { greeting };`,
 
   test("should work from nested directories", async () => {
     const dir = tempDirWithFiles("tsconfig-api-nested", {
-      "tsconfig.json": `{
+      "tsconfig.build.json": `{
         "compilerOptions": {
           "paths": {
             "@/*": ["./src/*"]
@@ -2462,7 +2462,7 @@ export { greeting };`,
       process.chdir(join(dir, "src/nested"));
       const result = await Bun.build({
         entrypoints: ["./index.ts"],
-        tsconfig: "../../tsconfig.json",
+        tsconfig: "../../tsconfig.build.json",
       });
       expect(result.success).toBe(true);
       expect(result.outputs).toHaveLength(1);
@@ -2475,7 +2475,7 @@ export { greeting };`,
 
   test("should handle relative tsconfig paths", async () => {
     const dir = tempDirWithFiles("tsconfig-api-relative", {
-      "tsconfig.json": `{
+      "tsconfig.base.json": `{
         "compilerOptions": {
           "baseUrl": ".",
           "paths": {
@@ -2484,7 +2484,7 @@ export { greeting };`,
         }
       }`,
       "configs/build-tsconfig.json": `{
-        "extends": "../tsconfig.json",
+        "extends": "../tsconfig.base.json",
         "compilerOptions": {
           "baseUrl": ".."
         }
@@ -2647,6 +2647,7 @@ export { greeting };`,
       expect(false).toBe(true);
     } catch (error) {
       promiseRejected = true;
+      expect(error).toBeInstanceOf(AggregateError);
       // Verify onEnd was called before promise rejected
       expect(onEndCalled).toBe(true);
       expect(onEndCalledBeforeReject).toBe(true);

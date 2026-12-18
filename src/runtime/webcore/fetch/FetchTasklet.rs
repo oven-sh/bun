@@ -2536,7 +2536,6 @@ impl FetchTasklet {
 
         tasklet.poll_ref.ref_(bun_io::js_vm_ctx());
         let js_ref = JsThreadRef(tasklet.clone());
-        let ticket = dispatcher.is_none().then(|| cx.vm().ticket());
         // SAFETY: the tasklet is not shared with another thread yet, its abort handle is dropped with it, and nothing
         // else accesses `http_state`.
         let mut http_state = unsafe {
@@ -2544,9 +2543,20 @@ impl FetchTasklet {
             jsc::AbortHandle::arm_owner(node, cx.context());
             Unique::from_raw(UnsafeCell::raw_get(&raw const (*node).http_state))
         };
+        let ready = |tasklet: RefPtr<Self>, ticket, request: Box<AsyncHTTP<'static>>| {
+            // SAFETY: only dereferenced while `HttpThreadRef`, which owns this refcount, is live, and on another
+            // thread only if that has a ticket.
+            let tasklet = unsafe { JsPtr::new(tasklet.into_non_null()) };
+            http_state.http_ref = Some(HttpThreadRef { tasklet, ticket });
+            http_state.async_http_id = request.client.async_http_id;
+            request.with_owner(http_state)
+        };
+        if let Some(dispatcher) = dispatcher {
+            // Not traced: what a dispatcher sends, it publishes.
+            let request = ready(tasklet.clone(), None, request);
+            return FetchDispatch::start(cx.global(), &tasklet, request, dispatcher);
+        }
         let traced = match fetch_trace::hook(cx.global()) {
-            // What a dispatcher sends, it publishes.
-            Some(_) if dispatcher.is_some() => Ok(()),
             Some(hook) => tasklet.start_trace(cx.global(), hook, &mut request),
             None => Ok(()),
         };
@@ -2558,16 +2568,7 @@ impl FetchTasklet {
                 promise.set_handled(cx.global().vm());
             }
         }
-        let dispatched = dispatcher.map(|dispatcher| (tasklet.clone(), dispatcher));
-        // SAFETY: only dereferenced while `HttpThreadRef`, which owns this refcount and the ticket, is live.
-        let tasklet = unsafe { JsPtr::new(tasklet.into_non_null()) };
-        http_state.http_ref = Some(HttpThreadRef { tasklet, ticket });
-        http_state.async_http_id = request.client.async_http_id;
-        let request = request.with_owner(http_state);
-        if let Some((tasklet, dispatcher)) = dispatched {
-            return FetchDispatch::start(cx.global(), &tasklet, request, dispatcher);
-        }
-        http::HTTPThread::schedule([request]);
+        http::HTTPThread::schedule([ready(tasklet, Some(cx.vm().ticket()), request)]);
         traced
     }
 

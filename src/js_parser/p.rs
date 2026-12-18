@@ -3148,6 +3148,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     && Symbol::is_kind_function(existing_kind)
                                 {
                                     self.has_top_level_function_merged_with_var = true;
+                                    self.symbols[existing_idx].set_is_function_and_var(true);
                                 }
                                 continue 'next_member;
                             }
@@ -4546,6 +4547,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     {
                         // "var foo; function foo() {}" or "function foo() {} var foo;"
                         self.has_top_level_function_merged_with_var = true;
+                        self.symbols[symbol_idx].set_is_function_and_var(true);
+                    }
+                    if self.symbols[symbol_idx].is_function_and_var() {
+                        self.symbols[ref_.inner_index() as usize].set_is_function_and_var(true);
                     }
                 }
                 MR::BecomePrivateGetSetPair => {
@@ -4899,6 +4904,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 let Some(ref_) = local.ref_.to_nullable() else {
                     continue;
                 };
+                // "function f() {} var f" is a syntax error in an ES module
+                if self.options.bundle
+                    && self.symbols[ref_.inner_index() as usize].is_function_and_var()
+                    && !(self.labeled_functions.iter())
+                        .any(|&it| js_ast::symbol::follow_symbols(&self.symbols, it) == ref_)
+                {
+                    continue;
+                }
                 let declaration_entry = already_declared.get_or_put(ref_);
                 if !declaration_entry.found_existing {
                     let mut decls = bun_alloc::AstAlloc::vec();

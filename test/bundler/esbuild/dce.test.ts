@@ -2154,6 +2154,19 @@ describe("bundler", () => {
     treeShaking: true,
     bundling: false,
   });
+  itBundled("dce/NestedVarWithNameOfTopLevelFunction", {
+    files: {
+      "/entry.js": /* js */ `
+        function unused() {} { var unused = 1 }
+        function read() {} { console.log(typeof read); var read = 2 }
+        label: function labeled() {} { var labeled = 3 }
+        function braceless() {} if (Date) var braceless = 4;
+        console.log(read, labeled, braceless);
+      `,
+    },
+    outfile: "/out.mjs",
+    run: { stdout: "function\n2 3 4" },
+  });
   itMinified("dce/VarInConstantIfWithoutBraces", {
     files: {
       "/entry.js": `if (ON) var unused = "REMOVE"; console.log(require("./lib.js").get())`,

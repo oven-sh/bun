@@ -596,12 +596,15 @@ impl<'a> ShellSrcBuilder<'a> {
         true
     }
 
-    /// The script ends in `$NAME` or `${NAME`: a value that is put there as text would become a part of the name.
     fn outbuf_ends_with_var_ref(&self) -> bool {
-        let in_front_of_name = (self.outbuf.iter())
+        match self
+            .outbuf
+            .iter()
             .rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
-            .map_or(&b""[..], |i| &self.outbuf[..=i]);
-        in_front_of_name.ends_with(b"$") || in_front_of_name.ends_with(b"${")
+        {
+            Some(i) => self.outbuf[i] == b'$',
+            None => false,
+        }
     }
 
     pub(crate) fn append_utf16_impl(&mut self, utf16: &[u16]) {

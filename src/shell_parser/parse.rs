@@ -2051,23 +2051,6 @@ enum AddDelimiter {
     AfterWord,
 }
 
-/// The length of the `{` ... `}` that `bytes` begins with. All of `bytes`, if it isn't closed.
-fn length_of_braces(bytes: &[u8]) -> usize {
-    let mut depth = 0usize;
-    let mut i = 0;
-    while let Some(&byte) = bytes.get(i) {
-        i += 1;
-        match byte {
-            b'\\' => i += 1,
-            b'{' => depth += 1,
-            b'}' if depth <= 1 => return i,
-            b'}' => depth -= 1,
-            _ => {}
-        }
-    }
-    bytes.len()
-}
-
 #[derive(Clone, Copy)]
 struct BacktrackSnapshot<'src, const ENCODING: StringEncoding> {
     chars: ShellCharIter<'src, ENCODING>,
@@ -2100,9 +2083,6 @@ pub struct Lexer<'bump, 'src, const ENCODING: StringEncoding> {
     /// one must not create an env assignment).
     pub(crate) js_string_ranges: bun_alloc::ArenaVec<'bump, TextRange>,
 
-    /// Where the last `${` that isn't `${NAME}` ends in the source, such as `${NAME:-word}`. All of it is text, also a `${NAME}` in it.
-    unsupported_braces_end: usize,
-
     /// Contains a list of strings we need to escape
     /// Not owned by this struct
     pub(crate) string_refs: &'src [BunString],
@@ -2124,7 +2104,6 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
             strpool: bun_alloc::ArenaVec::new_in(bump),
             errors: bun_alloc::ArenaVec::new_in(bump),
             js_string_ranges: bun_alloc::ArenaVec::new_in(bump),
-            unsupported_braces_end: 0,
             word_start: 0,
             j: 0,
             delimit_quote: false,
@@ -2170,7 +2149,6 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                 &mut self.js_string_ranges,
                 bun_alloc::ArenaVec::new_in(bump),
             ),
-            unsupported_braces_end: self.unsupported_braces_end,
             in_subshell: Some(kind),
             subshell_depth: self.subshell_depth + 1,
             word_start: self.word_start,
@@ -2194,7 +2172,6 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
             bun_alloc::ArenaVec::new_in(bump),
         );
 
-        self.unsupported_braces_end = sublexer.unsupported_braces_end;
         self.chars = sublexer.chars;
         self.word_start = sublexer.word_start;
         self.j = sublexer.j;
@@ -3361,7 +3338,6 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                     c if (u32::from(b'a')..=u32::from(b'z')).contains(&c)
                         || (u32::from(b'A')..=u32::from(b'Z')).contains(&c)
                         || c == u32::from(b'_') => {}
-                    c if c == u32::from(b'{') && !escaped => return self.eat_braced_var_name(),
                     _ => return TextRange { start, end: self.j },
                 }
             }
@@ -3403,34 +3379,6 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                 }
             }
         }
-        TextRange { start, end: self.j }
-    }
-
-    /// Reads `{NAME}`, or `{0}` to `{9}`, from the source itself, so neither an escape nor a JS value can be a part of the name.
-    #[cold]
-    fn eat_braced_var_name(&mut self) -> TextRange {
-        let start = self.j;
-        let position = self.chars.cursor_pos();
-        if position < self.unsupported_braces_end {
-            return TextRange { start, end: start };
-        }
-        let bytes = self.chars.src_bytes_at_cursor();
-        let name_len = match bytes {
-            [b'{', b'0'..=b'9', ..] => 1,
-            [b'{', name @ ..] => name
-                .iter()
-                .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
-                .count(),
-            _ => 0,
-        };
-        if name_len == 0 || bytes.get(1 + name_len) != Some(&b'}') {
-            self.unsupported_braces_end = position + length_of_braces(bytes);
-            return TextRange { start, end: start };
-        }
-        let name = &bytes[1..=name_len];
-        self.strpool.extend_from_slice(name);
-        self.j += u32::try_from(name_len).expect("int cast");
-        self.bump_cursor_ascii(position + name_len + 2, name.last().copied(), b'}');
         TextRange { start, end: self.j }
     }
 

@@ -395,6 +395,56 @@ describe.each(["utf8", "buffer"])("Utf8Stream.flush() with nothing to write, con
   });
 });
 
+test.each([0, 10])("Utf8Stream.flush() can be called many times at once, minLength: %d", async minLength => {
+  using dir = tempDir("utf8-stream-many-flushes", {});
+  const dest = join(String(dir), "file");
+  const stream = new Utf8Stream({ dest, sync: false, minLength });
+  await once(stream, "ready");
+  const warnings: Error[] = [];
+  const receivers: unknown[] = [];
+  const onWarning = (warning: Error) => warnings.push(warning);
+  process.on("warning", onWarning);
+  try {
+    const flushed: Promise<void>[] = [];
+    for (let i = 0; i < 12; i++) {
+      stream.write("line\n");
+      const { promise, resolve, reject } = Promise.withResolvers<void>();
+      flushed.push(promise);
+      stream.flush(function (this: unknown, error?: Error) {
+        receivers.push(this);
+        error ? reject(error) : resolve();
+      });
+    }
+    await Promise.all(flushed);
+    await new Promise(resolve => setImmediate(resolve));
+  } finally {
+    process.off("warning", onWarning);
+  }
+  expect(warnings).toEqual([]);
+  expect(receivers).toEqual(Array(12).fill(undefined));
+  expect(stream.listenerCount("error")).toBe(0);
+  expect(fs.readFileSync(dest, "utf8")).toBe("line\n".repeat(12));
+  stream.end();
+  await once(stream, "close");
+});
+
+test("an error reaches the callback of each flush() that waits for Utf8Stream", async () => {
+  using dir = tempDir("utf8-stream-failed-flushes", {});
+  const refuse = Object.assign(new Error("no space left"), { code: "ENOSPC" });
+  const stream = new Utf8Stream({
+    dest: join(String(dir), "file"),
+    sync: false,
+    fs: { write: (...args: any[]) => setImmediate(args.at(-1), refuse) },
+  });
+  await once(stream, "ready");
+  stream.write("line\n");
+  const errors = await Promise.all(
+    Array.from({ length: 12 }, () => new Promise(resolve => stream.flush((error?: Error) => resolve(error)))),
+  );
+  expect(errors).toEqual(Array(12).fill(refuse));
+  expect(stream.listenerCount("error")).toBe(0);
+});
+
 test("Utf8Stream calls the callback of flush() if a 'ready' listener destroys it", async () => {
   using dir = tempDir("utf8-stream-flush-destroy", {});
   const stream = new Utf8Stream({ dest: join(String(dir), "file"), sync: false });

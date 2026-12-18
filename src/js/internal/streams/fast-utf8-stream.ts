@@ -27,7 +27,6 @@ const kMaxWrite = 16 * 1024;
 const kContentModeBuffer = "buffer";
 const kContentModeUtf8 = "utf8";
 const kNullPrototype = { __proto__: null };
-const kFlush = Symbol("kFlush");
 
 // A synchronous sleep, used only on the EAGAIN/EBUSY retry paths.
 function sleep(ms) {
@@ -101,6 +100,7 @@ class Utf8Stream extends EventEmitter {
   #filesToOpen: any[] = [];
   #asyncDrainScheduled = false;
   #flushPending = 0;
+  #waitingFlushes = new Set<{ cb: FlushCallback }>();
   #flushInProgress = 0;
   #emittingFlush = false;
   #emittingWrite = false;
@@ -680,10 +680,12 @@ class Utf8Stream extends EventEmitter {
   }
 
   #emitFlush() {
-    if (this.#emittingFlush) return;
+    if (this.#emittingFlush || this.#flushPending === 0) return;
     this.#emittingFlush = true;
+    // A callback may call flush() again, which waits for the next time.
+    const flushes = [...this.#waitingFlushes];
     try {
-      this.emit(kFlush);
+      for (const flush of flushes) this.#syncForFlush(flush);
     } finally {
       this.#emittingFlush = false;
     }
@@ -970,61 +972,61 @@ class Utf8Stream extends EventEmitter {
     }
   }
 
+  // All flush() calls share one listener: EventEmitter warns about more than ten.
+  #failWaitingFlushes = (err?: Error | null) => {
+    const flushes = [...this.#waitingFlushes];
+    for (const flush of flushes) {
+      const { cb } = flush;
+      if (this.#stopWaiting(flush)) cb(err);
+    }
+  };
+
   #callFlushCallbackOnDrain(cb: FlushCallback) {
     this.#flushPending++;
-    let waiting = true;
+    this.#waitingFlushes.add({ cb });
+    if (this.listenerCount("error", this.#failWaitingFlushes) === 0) this.on("error", this.#failWaitingFlushes);
+  }
+
+  #stopWaiting(flush: { cb: FlushCallback }) {
+    if (!this.#waitingFlushes.delete(flush)) return false;
+    if (--this.#flushPending === 0) this.off("error", this.#failWaitingFlushes);
+    return true;
+  }
+
+  #syncForFlush(flush: { cb: FlushCallback }) {
+    if (!this.#stopWaiting(flush)) return;
+    const { cb } = flush;
+    this.#flushInProgress++;
     let completed = false;
-    let flushing = false;
-    const stopWaiting = () => {
-      if (!waiting) return false;
-      waiting = false;
-      this.off(kFlush, onDrain);
-      this.off("error", onError);
-      return true;
-    };
-    const complete = (err?: Error | null, finish = true) => {
+    const complete = (err?: Error | null) => {
       if (completed) return;
       completed = true;
-      if (flushing) this.#flushInProgress--;
+      this.#flushInProgress--;
       try {
         cb(err);
       } finally {
-        if (finish) this.#finishEnding();
+        this.#finishEnding();
       }
     };
-    const onDrain = () => {
-      if (!stopWaiting()) return;
-      this.#flushPending--;
-      this.#flushInProgress++;
-      flushing = true;
-      // Only if _fsync is false to avoid double fsync
-      if (!this.#fsync && !this.#destroyed) {
-        try {
-          this.#fs.fsync(this.#fd, err => {
-            // Ignore errors meaning the fd is closed or cannot be synced
-            // (e.g. stdout/stderr attached to a pipe or TTY). A regular
-            // file, including a redirected stdout/stderr, is still synced.
-            if (isIgnorableFsyncError(err)) {
-              complete();
-              return;
-            }
-            complete(err);
-          });
-        } catch (err) {
-          complete(err as Error);
+    // Only if _fsync is false to avoid double fsync
+    if (this.#fsync || this.#destroyed) {
+      complete();
+      return;
+    }
+    try {
+      this.#fs.fsync(this.#fd, err => {
+        // Ignore errors meaning the fd is closed or cannot be synced
+        // (e.g. stdout/stderr attached to a pipe or TTY). A regular
+        // file, including a redirected stdout/stderr, is still synced.
+        if (isIgnorableFsyncError(err)) {
+          complete();
+          return;
         }
-      } else {
-        complete();
-      }
-    };
-    const onError = err => {
-      if (!stopWaiting()) return;
-      this.#flushPending--;
-      complete(err, false);
-    };
-
-    this.once(kFlush, onDrain);
-    this.once("error", onError);
+        complete(err);
+      });
+    } catch (err) {
+      complete(err as Error);
+    }
   }
 
   #startFlush() {

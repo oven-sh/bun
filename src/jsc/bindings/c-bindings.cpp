@@ -22,7 +22,6 @@
 #include <termios.h>
 #include <sys/ioctl.h>
 #if OS(DARWIN)
-#include <libproc.h>
 #include <mach-o/loader.h>
 #endif
 #if defined(BUN_SAFE_STACK)
@@ -1006,21 +1005,6 @@ static bool can_open_as_nonblocking_tty(int32_t fd)
     return result;
 }
 
-#if OS(DARWIN)
-// /dev/tty stands for the terminal that the process has, and kqueue refuses it. This is the terminal's own name.
-static bool nameOfControllingTerminal(std::span<char> path)
-{
-    constexpr std::string_view folder = "/dev/";
-    struct proc_bsdinfo info;
-    if (proc_pidinfo(getpid(), PROC_PIDTBSDINFO, 0, &info, sizeof(info)) != sizeof(info) || info.e_tdev == static_cast<uint32_t>(NODEV)) {
-        return false;
-    }
-    memcpy(path.data(), folder.data(), folder.size());
-    auto name = path.subspan(folder.size());
-    return devname_r(info.e_tdev, S_IFCHR, name.data(), name.size()) != nullptr;
-}
-#endif
-
 extern "C" int32_t open_as_nonblocking_tty(int32_t fd, int32_t mode)
 {
     if (!can_open_as_nonblocking_tty(fd)) {
@@ -1031,11 +1015,6 @@ extern "C" int32_t open_as_nonblocking_tty(int32_t fd, int32_t mode)
     if (ttyname_r(fd, pathbuf, sizeof(pathbuf)) != 0) {
         return -1;
     }
-#if OS(DARWIN)
-    if (strcmp(pathbuf, "/dev/tty") == 0 && !nameOfControllingTerminal(pathbuf)) {
-        return -1;
-    }
-#endif
 
     return open(pathbuf, mode | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
 }

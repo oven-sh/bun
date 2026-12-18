@@ -196,20 +196,6 @@ impl Lazy {
                 return Err(sys::Error::from_code(sys::Errno::EISDIR, sys::Tag::fstat));
             }
 
-            // kqueue refuses /dev/tty, but not the terminal by its own name.
-            #[cfg(target_os = "macos")]
-            let (fd, is_atty) = {
-                let terminal = match is_nonblocking && !is_atty && sys::S::ISCHR(mode) {
-                    true => open_as_nonblocking_tty(fd.native(), sys::O::RDONLY),
-                    false => -1,
-                };
-                if terminal > -1 {
-                    file.set_is_atty();
-                    this.file = sys::File::from_fd(Fd::from_native(terminal));
-                }
-                (this.file.fd(), is_atty || terminal > -1)
-            };
-
             if sys::S::ISREG(mode) {
                 is_nonblocking = false;
             }

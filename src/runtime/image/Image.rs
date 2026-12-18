@@ -14,7 +14,7 @@ use core::mem;
 use crate::webcore::Blob;
 use crate::webcore::BlobExt as _;
 use crate::webcore::blob::store as blob_store;
-use crate::webcore::blob::{ReadBytesHandler, ReadBytesResult};
+use crate::webcore::blob::{ReadBytesHandler, ReadBytesResult, part_of_file};
 use crate::webcore::node_types::PathOrFileDescriptor;
 use bun_core::ZBox;
 use bun_core::base64;
@@ -1236,8 +1236,10 @@ impl BlobReadChain {
         };
         let (is_file, blob) = (blob.needs_to_read_file(), blob.dupe());
         if is_file {
-            // One byte more than the cap tells that the file is over it.
-            blob.size.set(blob.size.get().min(MAX_INPUT_FILE_BYTES + 1));
+            // One byte more than the cap tells that the file is over it. Only a slice limits what is read.
+            blob.size
+                .set(part_of_file(&blob).1.min(MAX_INPUT_FILE_BYTES + 1));
+            blob.is_file_slice.set(true);
         }
 
         let chain = Box::new(BlobReadChain {

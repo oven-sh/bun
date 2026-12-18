@@ -208,6 +208,9 @@ impl FileTakenByType {
 /// The paths of files with the sizes that they had then, by the path of the module.
 pub(crate) type FilesReadByModules = FxHashMap<Vec<u8>, BTreeMap<Vec<u8>, u64>>;
 
+/// By the path of a file: the paths of the files that it has values from. See `CodeHost::note_value_source`.
+pub(crate) type ValueSources = FxHashMap<Vec<u8>, Vec<Vec<u8>>>;
+
 /// See `CodeHost::note_unreached_file`.
 #[derive(Clone)]
 pub(crate) struct UnreachedFile {
@@ -236,6 +239,8 @@ pub(crate) struct LoadHost<'a> {
     files_read_by_modules: Guarded<FilesReadByModules>,
     /// For a metafile.
     unreached_files: Guarded<Vec<UnreachedFile>>,
+    /// For a metafile.
+    value_sources: Guarded<ValueSources>,
     guesses_left_out: Guarded<Option<Option<Vec<u8>>>>,
     resolves_whose_folders_bring_nothing: Guarded<FxHashSet<ResolveWhoseFoldersBringNothing>>,
     found_entry_point_paths: Guarded<Vec<Vec<u8>>>,
@@ -518,6 +523,7 @@ impl<'a> LoadHost<'a> {
             sizes_of_embedded_texts: Guarded::new(FxHashMap::default()),
             files_read_by_modules: Guarded::new(FilesReadByModules::default()),
             unreached_files: Guarded::new(Vec::new()),
+            value_sources: Guarded::new(ValueSources::default()),
             guesses_left_out: Guarded::new(None),
             resolves_whose_folders_bring_nothing: Guarded::new(FxHashSet::default()),
             found_entry_point_paths: Guarded::new(Vec::new()),
@@ -583,6 +589,21 @@ impl<'a> LoadHost<'a> {
 
     pub(crate) fn unreached_files(&self) -> Vec<UnreachedFile> {
         self.unreached_files.lock().clone()
+    }
+
+    pub(crate) fn value_sources(&self) -> ValueSources {
+        self.value_sources.lock().clone()
+    }
+
+    fn note_file_read(&self, module: &[u8], file: &[u8], size: usize) {
+        // As the paths of modules.
+        let file = match self.input.options.code.preserves_symlinks {
+            true => bun_paths::Path::resolve(&[to_native(file)]).to_vec(),
+            false => to_native(&self.disk.realpath(file)).to_vec(),
+        };
+        let mut of_modules = self.files_read_by_modules.lock();
+        let of_module = of_modules.entry(module.to_vec()).or_default();
+        of_module.insert(file, size as u64);
     }
 
     pub(crate) fn files_taken_by_types(&self) -> Vec<FileTakenByType> {
@@ -1257,16 +1278,7 @@ impl LoadHost<'_> {
         is_module: bool,
     ) -> TreeChange {
         let options = &self.input.options.aot;
-        let note_file_read = |file: &[u8], size: usize| {
-            // As the paths of modules.
-            let file = match self.input.options.code.preserves_symlinks {
-                true => bun_paths::Path::resolve(&[to_native(file)]).to_vec(),
-                false => to_native(&self.disk.realpath(file)).to_vec(),
-            };
-            let mut of_modules = self.files_read_by_modules.lock();
-            let of_module = of_modules.entry(path.to_vec()).or_default();
-            of_module.insert(file, size as u64);
-        };
+        let note_file_read = |file: &[u8], size: usize| self.note_file_read(path, file, size);
         // A coverage report has no lines for what a string holds.
         match source.kind == SourceKind::Program
             && options.code_generation_from_strings == CodeGenerationFromStrings::Allowed
@@ -1619,6 +1631,14 @@ impl CodeHost for LoadHost<'_> {
             loads: loads.map(<[u8]>::to_vec).collect(),
             asked_for_by: asked_for_by.map(<[u8]>::to_vec).collect(),
         });
+    }
+
+    fn note_value_source(&self, user: &[u8], source: &[u8]) {
+        let mut sources = self.value_sources.lock();
+        sources
+            .entry(user.to_vec())
+            .or_default()
+            .push(source.to_vec());
     }
 
     fn note_file_left_out(
@@ -2085,7 +2105,13 @@ impl CodeHost for LoadHost<'_> {
             }
             let said_of_text = LoadMessages::default();
             let (provider, messages) = (self.input.provider, &said_of_text);
-            let parsed = parse_data_module(provider, messages, &source, arena, atoms);
+            let note_file_read = |file: &[u8], size: usize| {
+                if self.input.options.lists_modules {
+                    self.note_file_read(path, &from_native(file), size);
+                }
+            };
+            let parsed =
+                parse_data_module(provider, messages, &source, arena, atoms, &note_file_read);
             let is_refused_under_type =
                 parsed.failure.is_some() && !is_from_plugin && loader != self.default_loader(path);
             if !is_refused_under_type && (!is_named_as_code || parsed.failure.is_none()) {

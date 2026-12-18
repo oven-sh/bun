@@ -83,6 +83,7 @@ const seenCodeEntries = [
   "node:module._resolveLookupPaths",
   "node:module.constants",
   "node:module.globalPaths",
+  "node:module.syncBuiltinESMExports",
   "process.binding",
 ];
 

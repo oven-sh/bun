@@ -4777,6 +4777,33 @@ describe.concurrent("a test file's module mocks are undone when it ends", () => 
       );
     });
 
+    test("but not what a CommonJS module required while the file mocked a preload's mock again", async () => {
+      const plain = `
+        import { expect, test } from "bun:test";
+        import { api } from "./api.cjs";
+        test("the mock of the preload", () => expect(api()).toBe("preload"));
+      `;
+      await expectFixturesToPass(
+        {
+          "log.ts": `export const log = () => "real";`,
+          "service.ts": `import { log } from "./log"; export const service = () => log();`,
+          "between.ts": `import { service } from "./service"; export const between = () => service();`,
+          "api.cjs": `const { between } = require("./between.ts"); exports.api = () => between();`,
+          "preload.ts": `import { mock } from "bun:test"; mock.module("./log", () => ({ log: () => "preload" }));`,
+          "1.test.ts": plain,
+          "2.test.ts": `
+            import { mock, test } from "bun:test";
+            mock.module("./log", () => ({ log: () => "mock" }));
+            mock.module("./service", () => ({ service: () => "mock" }));
+            test("mocks", () => {});
+          `,
+          "3.test.ts": plain,
+        },
+        3,
+        ["--preload", "./preload.ts"],
+      );
+    });
+
     test("but not what ran under the mock, or got it from a later require()", async () => {
       await expectFixturesToPass(
         {

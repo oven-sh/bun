@@ -1662,6 +1662,7 @@ static JSValue didFulfillPendingVirtualModule(Zig::GlobalObject* globalObject, P
         JSCell* owner = graph ? static_cast<JSCell*>(graph) : globalObject;
         WTF::String key = asString(pendingModule->internalField(0).get())->value(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
+        matches.pathNamespace = BunPlugin::OnLoad::namespaceOf(vm, key);
         JSValue settled = pendingModule->internalField(PendingVirtualModuleResult::OnLoadPromise).get();
         auto kept = answers.find(key);
         if (kept != answers.end() && kept->value.askedByRequire && kept->value.timesCleared == globalObject->onLoadPlugins.timesCleared) {

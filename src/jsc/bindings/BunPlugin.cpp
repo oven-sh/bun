@@ -9267,6 +9267,7 @@ JSValue BunPlugin::OnLoad::run(JSC::JSGlobalObject* globalObject, const String& 
 
     // `key` can borrow the caller's bytes, and `args.path` outlives this call, so give it a copy.
     matches.path = jsString(vm, path.isolatedCopy());
+    matches.pathNamespace = namespaceOf(vm, key);
 
     // An entry of a module that an import has asked for and that has not run.
     const auto isAwaitingEvaluation = [&](const String& moduleKey) {
@@ -9323,6 +9324,13 @@ JSValue BunPlugin::OnLoad::run(JSC::JSGlobalObject* globalObject, const String& 
     return answer;
 }
 
+JSString* BunPlugin::OnLoad::namespaceOf(JSC::VM& vm, const String& key)
+{
+    BunString keyString = Bun::toString(key);
+    int32_t length = Bun__onLoadNamespaceLength(&keyString);
+    return jsString(vm, length > 0 ? key.left(length).isolatedCopy() : String("file"_s));
+}
+
 JSValue BunPlugin::OnLoad::ask(JSC::JSGlobalObject* globalObject, Matches& matches, JSValue answer)
 {
     auto& vm = JSC::getVM(globalObject);
@@ -9333,8 +9341,9 @@ JSValue BunPlugin::OnLoad::ask(JSC::JSGlobalObject* globalObject, Matches& match
             return {};
         JSObject* callback = matches.callbacks.at(matches.next++).getObject();
 
-        JSObject* paramsObject = JSC::constructEmptyObject(globalObject, globalObject->objectPrototype(), 1);
+        JSObject* paramsObject = JSC::constructEmptyObject(globalObject, globalObject->objectPrototype(), 2);
         paramsObject->putDirect(vm, WebCore::builtinNames(vm).pathPublicName(), matches.path);
+        paramsObject->putDirect(vm, Identifier::fromString(vm, "namespace"_s), matches.pathNamespace);
         JSC::MarkedArgumentBuffer arguments;
         arguments.append(paramsObject);
 

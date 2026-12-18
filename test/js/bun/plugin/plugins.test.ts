@@ -4376,6 +4376,38 @@ describe.concurrent("an onLoad callback that loads an importer of the module it'
   });
 });
 
+it('onLoad is told the namespace, which is "file" for a file', async () => {
+  using dir = tempDir("plugin-onload-namespace", { "told.namespace-of-file": "" });
+  const file = resolve(String(dir), "told.namespace-of-file");
+  const told: object[] = [];
+  plugin({
+    name: "namespace of onLoad",
+    setup(build) {
+      const onLoad = (args: Bun.OnLoadArgs) => {
+        told.push(args);
+        return { exports: {}, loader: "object" as const };
+      };
+      const decline = async (args: Bun.OnLoadArgs) => {
+        told.push(args);
+        await Promise.resolve();
+        return undefined as any;
+      };
+      build.onLoad({ filter: /^told$/, namespace: "namespace-of-onload" }, decline);
+      build.onLoad({ filter: /^told$/, namespace: "namespace-of-onload" }, onLoad);
+      build.onLoad({ filter: /\.namespace-of-file$/ }, decline);
+      build.onLoad({ filter: /\.namespace-of-file$/ }, onLoad);
+    },
+  });
+  await import("namespace-of-onload:told");
+  await import(file);
+  expect(told).toEqual([
+    { path: "told", namespace: "namespace-of-onload" },
+    { path: "told", namespace: "namespace-of-onload" },
+    { path: file, namespace: "file" },
+    { path: file, namespace: "file" },
+  ]);
+});
+
 describe.concurrent("onLoad is called once for a module that an import and a require() load", () => {
   const run = async (files: Record<string, string>) => {
     using dir = tempDir("plugin-onload-once", files);

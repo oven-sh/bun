@@ -209,6 +209,7 @@ public:
 
         struct Matches {
             JSC::JSString* path { nullptr };
+            JSC::JSString* pathNamespace { nullptr };
             JSC::MarkedArgumentBuffer callbacks;
             size_t next { 0 };
             // Null if the load has an import attribute: the loader keeps such modules under another key.
@@ -273,6 +274,8 @@ public:
         JSC::JSObject* findRequiredModule(JSC::JSGlobalObject* globalObject, const String& key, Matches& matches);
 
         JSC::JSValue run(JSC::JSGlobalObject* globalObject, const String& key, Matches& matches);
+        // What a callback gets as `namespace`.
+        static JSC::JSString* namespaceOf(JSC::VM& vm, const String& key);
         // Calls callbacks while `answer` is null or undefined. Returns an object, a pending or rejected promise, or empty if all declined.
         static JSC::JSValue ask(JSC::JSGlobalObject* globalObject, Matches& matches, JSC::JSValue answer);
 

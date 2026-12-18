@@ -2045,6 +2045,13 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
             bun_core::node_module_flags::Bun__Node__ProcessTimeout
                 .store(true, core::sync::atomic::Ordering::Relaxed);
         }
+        if cmd != CommandTag::TestCommand
+            && (has_node_flag("--build-snapshot")
+                || (has_node_flag("--snapshot-blob") && node_options::snapshot_blob_flag_applies()))
+        {
+            (bun_core::node_module_flags::USES_STARTUP_SNAPSHOT)
+                .store(true, core::sync::atomic::Ordering::Relaxed);
+        }
         if is_watched {
             report_to_watcher();
         }

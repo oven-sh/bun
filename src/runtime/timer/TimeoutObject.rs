@@ -142,7 +142,7 @@ impl TimeoutObject {
         });
     }
 
-    fn is_cleared(&self) -> bool {
+    pub(super) fn is_cleared(&self) -> bool {
         matches!(self.phase.get(), Phase::Cleared)
     }
 
@@ -167,6 +167,15 @@ impl TimeoutObject {
     pub(super) fn cancel(&self) {
         self.event_loop_timer.disarm();
         self.phase.set(Phase::Cleared);
+    }
+
+    pub(super) fn delay(&self) -> u32 {
+        self.interval.get()
+    }
+
+    pub(super) fn mark_as_fired(&self) {
+        self.event_loop_timer.disarm();
+        self.phase.set(Phase::Idle);
     }
 
     /// `cancel` on behalf of script.

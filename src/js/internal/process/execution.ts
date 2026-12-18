@@ -8,6 +8,8 @@ const enum NodeMain {
   Stdin,
   Check,
   CheckStdin,
+  BuildSnapshot,
+  Snapshot,
 }
 
 let checker: Function;
@@ -107,8 +109,10 @@ function evaluate(name: string, code: string) {
 }
 
 function main(mode: NodeMain, checkSyntaxNatively: Function) {
-  checker = checkSyntaxNatively;
   const source: string = (process as any)._eval ?? "";
+  if (mode === NodeMain.BuildSnapshot) return require("internal/v8/startup_snapshot").runBuilder(source);
+  if (mode === NodeMain.Snapshot) return require("internal/v8/startup_snapshot").runDeserializeMain();
+  checker = checkSyntaxNatively;
   switch (mode) {
     case NodeMain.Eval:
       return evaluate("[eval]", source);

@@ -4045,18 +4045,24 @@ describe.concurrent("options", () => {
       exitCode: 1,
     };
     const other = `test("other", () => console.log("other"));`;
-    const [testOption, describeOption, undone, ignoredByBunTest] = await Promise.all([
+    const [testOption, describeOption, undone, undoneBlock, ignoredByBunTest] = await Promise.all([
       inCI(`import { test } from "vitest"; test("only", { only: true }, () => {});`),
       inCI(`import { describe } from "vitest"; describe("block", { only: true }, () => { console.log("block"); });`),
       inCI(
         `import { test } from "vitest"; test.only("undone", { only: false }, () => console.log("undone")); ${other}`,
       ),
+      inCI(`
+        import { test, describe } from "vitest";
+        describe.only("block", { only: false }, () => { test("in block", () => console.log("in block")); });
+        ${other}
+      `),
       inCI(`import { test } from "bun:test"; test.only("only", { only: false }, () => {}); ${other}`),
     ]);
-    expect({ testOption, describeOption, undone, ignoredByBunTest }).toEqual({
+    expect({ testOption, describeOption, undone, undoneBlock, ignoredByBunTest }).toEqual({
       testOption: rejected,
       describeOption: rejected,
       undone: { log: ["undone", "other"], errors: [], exitCode: 0 },
+      undoneBlock: { log: ["in block", "other"], errors: [], exitCode: 0 },
       ignoredByBunTest: rejected,
     });
   });

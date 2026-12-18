@@ -483,22 +483,31 @@ describe("NODE_PATH test", () => {
     expect(stdout.toString().trim()).toBe("NODE_PATH from lib works");
   });
 
-  it.concurrent("should find a package that is installed after a failed lookup", async () => {
+  it.concurrent.each([
+    ["@scope/plugin", 1],
+    ["@scope/plugin", 3],
+    ["@scope/plugin/lib/main", 3],
+  ])("should find %s, which is installed after %d failed lookups", async (name, lookups) => {
     using dir = tempDir("node-path-installed-later", {
       "index.cjs": `
-        try {
-          require.resolve("@scope/plugin");
-        } catch {
-          require("fs").renameSync(__dirname + "/downloaded", __dirname + "/modules/@scope");
+        let failed = 0;
+        for (let i = 0; i < ${lookups}; i++) {
+          try {
+            require.resolve("${name}");
+          } catch {
+            failed++;
+          }
         }
-        console.log(require("@scope/plugin"));`,
+        require("fs").renameSync(__dirname + "/downloaded", __dirname + "/modules/@scope");
+        console.log(failed, require("${name}"));`,
       "modules": {},
       "downloaded/plugin/package.json": `{ "name": "@scope/plugin" }`,
       "downloaded/plugin/index.js": `module.exports = "loaded";`,
+      "downloaded/plugin/lib/main.js": `module.exports = "loaded";`,
     });
     expect(
       await bunRun(["--no-install", join(String(dir), "index.cjs")], { NODE_PATH: join(String(dir), "modules") }),
-    ).toMatchObject({ stdout: "loaded", stderr: "", exitCode: 0 });
+    ).toMatchObject({ stdout: `${lookups} loaded`, stderr: "", exitCode: 0 });
   });
 
   it.concurrent("should not take a version off the name of a folder", async () => {

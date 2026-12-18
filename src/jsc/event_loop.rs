@@ -1117,6 +1117,13 @@ impl EventLoop {
         true
     }
 
+    /// Whether `tick_immediate_tasks` has script to run, which can settle what the loop's caller waits for.
+    pub fn has_immediate_work(&self) -> bool {
+        self.immediate_task_count() > 0
+            || self.defers_checkpoint.get()
+            || self.vm_ref().has_pending_gc_performance_entries.get()
+    }
+
     /// `tickImmediateTasks` — swaps the two
     /// immediate queues, drains the now-current batch, then recycles the
     /// drained Vec as the next-tick buffer.
@@ -1500,6 +1507,11 @@ pub fn event_loop_run_callback2(
         this_value,
         &[arg0, arg1],
     );
+}
+
+// HOST_EXPORT(Bun__EventLoop__queuedTaskCount, c)
+pub fn event_loop_queued_task_count() -> usize {
+    VirtualMachine::get().event_loop().queued_task_count()
 }
 
 // HOST_EXPORT(Bun__EventLoop__enter, c)

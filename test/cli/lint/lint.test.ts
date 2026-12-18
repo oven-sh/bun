@@ -2598,7 +2598,7 @@ describe.concurrent("bun lint", () => {
          * other error.
          */
         const count = async (files: Record<string, string>) => {
-          const { raw } = await lint({ ".oxlintrc.json": config, ...files }, ["-f", "json"]);
+          const { raw } = await lintIntoFile({ ".oxlintrc.json": config, ...files }, ["-f", "json"]);
           const errors = (JSON.parse(raw).diagnostics as OxlintDiagnostic[]).filter(it => it.severity === "error");
           return (name: string) => {
             const fileErrors = errors.filter(it => it.filename === name);

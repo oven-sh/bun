@@ -185,6 +185,7 @@ console.log({ a: { b: { c: 1 } } });
     [{}, { compile: { aot: true }, define: defined, development: false }, definedOverProduction],
     [{}, { compile: { aot: true, autoloadDotenv: true, autoloadBunfig: true } }, readsBoth],
     [{}, { compile: {}, development: false }, readsBoth],
+    [{}, { compile: {} }, readsBoth],
   ])("%j Bun.build(%j)", (env, { compile, ...others }, stdout) =>
     slot(async () => {
       const command = (outfile: string) => ["api.ts", JSON.stringify({ ...others, compile: { ...compile, outfile } })];

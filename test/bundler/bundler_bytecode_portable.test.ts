@@ -347,7 +347,7 @@ async function bundle(
   const label = `\`bun build --bytecode ${[...args, entry].join(" ")}\``;
   await using proc = Bun.spawn({
     // Relative entry + fixed cwd: the unminified output names each module by its path relative to cwd.
-    cmd: [bunExe(), "build", "--bytecode", "--target=bun", ...args, "--outdir", outdir, entry],
+    cmd: [bunExe(), "build", "--bytecode", "--development", "--target=bun", ...args, "--outdir", outdir, entry],
     cwd: corpusDir,
     env,
     stdout: "pipe",
@@ -626,7 +626,7 @@ describe("bytecode cache portability", () => {
         script.runInNewContext({ console: { log() {} } }); // the corpus itself, parsed and run in this VM first
         mkdirSync(outdir, { recursive: true });
         writeFileSync(outdir + "/vm.cached", script.createCachedData()); // produced after running it
-        const result = await Bun.build({ entrypoints: [entry], outdir, target: "bun", format: "cjs", bytecode: true });
+        const result = await Bun.build({ entrypoints: [entry], outdir, target: "bun", format: "cjs", bytecode: true, development: true });
         if (!result.success) throw new AggregateError(result.logs);
         const mask = b => { b = new Uint8Array(b); b.fill(0, 0, 4); return b; }; // as fingerprint() does
         const sha = b => new Bun.CryptoHasher("sha256").update(b).digest("hex");

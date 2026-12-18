@@ -4534,15 +4534,21 @@ describe("idle timeout with a forced sweep", () => {
       expect(batches.most).toBeLessThanOrEqual(32 + 16);
     });
 
-    it("is not held to the smallest batch", async () => {
-      // The clients fill the queue meanwhile.
-      using batches = serveClosing(() => void (batches.most === 1 && Bun.sleepSync(20)));
-      // A process that loses the CPU in the middle of a batch gets the smallest one.
-      for (let attempt = 0; attempt < 20 && batches.most <= 32; attempt++) {
-        batches.most = 0;
+    it("is not cut short by a slow handler", async () => {
+      let served = 0;
+      let firstBatch = 0;
+      using batches = serveClosing(() => {
+        if (++served > 1) return;
+        setImmediate(() => (firstBatch = served));
+        // Long enough to use up a 50 ms limit on the batch, if there were one.
+        Bun.sleepSync(60);
+      });
+      // The clients fill the queue during the slow handler, unless they lose the CPU.
+      for (let attempt = 0; attempt < 20 && firstBatch <= 32; attempt++) {
+        served = 0;
         expect(await bunRun(["-e", requests(batches.port, 100, 1)])).toSpawn("");
       }
-      expect(batches.most).toBeGreaterThan(32);
+      expect(firstBatch).toBeGreaterThan(32);
     });
   });
 

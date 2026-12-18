@@ -108,6 +108,10 @@ public:
     bool isPreload : 1 { false };
     // require(file, { type }) has put data here in place of what the file exports. A later require() of the file gets it too, but an import() runs the file.
     bool holdsDataOfTypedRequire : 1 { false };
+    // The code of the file has begun to run. `hasEvaluated` is also set for a module that only got its exports, and the program can write it: `module.loaded`.
+    bool hasBegunToRun : 1 { false };
+    // The code of the file is on the stack.
+    bool isRunning : 1 { false };
     // Of the module object of a file of an ahead-of-time executable: the number of the file in the executable. Its `exports`, `parent` and `children` are the engine's to answer.
     static constexpr uint32_t noCompiledModule = UINT32_MAX;
     uint32_t compiledModule { noCompiledModule };
@@ -240,6 +244,26 @@ inline std::optional<JSC::SourceCode> createCommonJSModule(
 {
     return createCommonJSModule(globalObject, graph, specifierValue, source, false);
 }
+
+inline bool hasCommonJSExtension(WTF::StringView path)
+{
+    size_t length = path.length();
+    if (length < 4)
+        return false;
+    // Every module that is loaded gets here, and memchr() is cheaper than StringView::find() for a path.
+    if (path.is8Bit()) {
+        auto characters = path.span8();
+        if (auto* query = static_cast<const Latin1Character*>(memchr(characters.data(), '?', characters.size())))
+            length = query - characters.data();
+    } else
+        length = std::min(path.find('?'), length);
+    return length >= 4 && path[length - 4] == '.' && path[length - 3] == 'c' && (path[length - 2] == 'j' || path[length - 2] == 't') && path[length - 1] == 's';
+}
+
+// A .cjs or .cts file without exports is an ES module where it is imported, because its text decides. This says whether a require() has
+// run the file before: then the import has nothing to run again.
+bool hasRunAsCommonJS(Zig::GlobalObject*, JSC::JSModuleLoader*, const JSC::Identifier& key);
+bool isRunningAsCommonJS(Zig::GlobalObject*, JSC::JSModuleLoader*, const JSC::Identifier& key);
 
 class RequireResolveFunctionPrototype final : public JSC::JSNonFinalObject {
 public:

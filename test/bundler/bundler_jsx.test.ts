@@ -672,6 +672,7 @@ describe("bundler", () => {
         outdir: "/out",
         target: "bun",
         define: { Defined: "defined" },
+        development: true,
         jsx: { runtime: "preserve" },
         splitting,
         minifySyntax: minify,
@@ -688,7 +689,7 @@ describe("bundler", () => {
       files: { "/index.jsx": `use(<a />);`, "/tsconfig.json": `{ "compilerOptions": { "jsx": "preserve" } }` },
       external: ["react"],
       onAfterBundle(api) {
-        api.expectFile("/out.js").toContain(`jsxDEV("a"`);
+        api.expectFile("/out.js").toContain(`jsx("a"`);
       },
     });
 
@@ -960,11 +961,9 @@ describe("bundler", () => {
   describe("jsxSideEffects", () => {
     itBundled("jsx/sideEffectsIsTheOnlyFlag", {
       backend: "cli",
-      // Only --aot builds for production by default.
-      development: !!process.env.BUN_BUNDLER_TEST_AOT,
       files: {
         "/index.jsx": `<unused />;`,
-        "/node_modules/react/jsx-dev-runtime.js": `export const jsxDEV = tag => console.log(tag);`,
+        "/node_modules/react/jsx-runtime.js": `export const jsx = tag => console.log(tag);`,
       },
       jsx: { sideEffects: true },
       run: { stdout: "unused" },
@@ -975,8 +974,8 @@ describe("bundler", () => {
       env: { NODE_ENV: undefined },
       files: {
         "/index.jsx": `<unused />;`,
-        "/tsconfig.json": `{ "compilerOptions": { "jsx": "react-jsx" } }`,
-        "/node_modules/react/jsx-runtime.js": `export const jsx = tag => console.log(tag);`,
+        "/tsconfig.json": `{ "compilerOptions": { "jsx": "react-jsx", "jsxImportSource": "tiny" } }`,
+        "/node_modules/tiny/jsx-runtime.js": `export const jsx = tag => console.log(tag);`,
       },
       jsx: { sideEffects: true },
       run: { stdout: "unused" },
@@ -1571,6 +1570,7 @@ describe("bundler", () => {
     // JSX that only appears under a compile-time-false branch is dropped by
     // define-DCE before tree-shaking runs. The synthesized import must follow.
     itBundled("jsx/AutoImportDroppedDefineDeadBranch", {
+      development: true,
       files: {
         "/index.tsx": /* tsx */ `
           if (process.env.DEBUG) {

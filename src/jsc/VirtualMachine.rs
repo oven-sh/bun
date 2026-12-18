@@ -27,6 +27,7 @@ use crate::module_loader::{self as ModuleLoader, FetchFlags};
 use crate::node_timing::{Milestone, NodeTiming};
 use crate::rare_data::RareData;
 use crate::resolved_source::ModuleSystem;
+use crate::resolver_jsc::path_without_query;
 use crate::runtime_transpiler_cache::RuntimeTranspilerCache;
 use crate::saved_source_map::{PositionSpace, SavedSourceMap, ShownSource, SourceMapsSupport};
 use crate::webcore::DomContext;
@@ -1680,6 +1681,12 @@ impl VirtualMachine {
         self.has_queued_work_excluding_immediates() || self.has_immediates()
     }
 
+    fn count_unhandled_error(&self) {
+        self.unhandled_error_counter.update(|n| n + 1);
+        // The run loop polls once more before it checks `is_event_loop_alive`.
+        self.uws_loop.wakeup();
+    }
+
     pub fn is_event_loop_alive_excluding_immediates(&self) -> bool {
         self.unhandled_error_counter.get() == 0
             && (self.uws_loop.is_active() || self.has_queued_work_excluding_immediates())
@@ -2140,7 +2147,7 @@ impl VirtualMachine {
                     return true;
                 }
             }
-            self.unhandled_error_counter.update(|n| n + 1);
+            self.count_unhandled_error();
             (self.on_unhandled_rejection.get())(self, global_object, err);
             return true;
         }
@@ -2224,7 +2231,7 @@ impl VirtualMachine {
                 self.exit_after_fatal_report(global_object);
             }
             if !self.should_continue_after_report(unhandled) {
-                self.unhandled_error_counter.update(|n| n + 1);
+                self.count_unhandled_error();
             }
             self.exit_handler.exit_code.set(1);
             (self.on_unhandled_rejection.get())(self, global_object, err);
@@ -4801,7 +4808,7 @@ impl VirtualMachine {
                 let _ = self.event_loop().drain_microtasks();
                 return;
             }
-            self.unhandled_error_counter.update(|n| n + 1);
+            self.count_unhandled_error();
             (self.on_unhandled_rejection.get())(self, global_object, reason);
             return;
         }
@@ -4904,7 +4911,7 @@ impl VirtualMachine {
             }
         }
         if !self.should_continue_after_report(unhandled) {
-            self.unhandled_error_counter.update(|n| n + 1);
+            self.count_unhandled_error();
         }
         (self.on_unhandled_rejection.get())(self, global_object, reason);
     }
@@ -5375,7 +5382,8 @@ impl VirtualMachine {
         let top_level_dir = self.top_level_dir();
         let source_to_use: &[u8] = if !is_special_source {
             if is_a_file_path {
-                bun_resolver::fs::PathName::init(source).dir_with_trailing_slash()
+                bun_resolver::fs::PathName::init(path_without_query(source))
+                    .dir_with_trailing_slash()
             } else {
                 source
             }
@@ -5912,7 +5920,8 @@ impl VirtualMachine {
             // The message is that of `bun run`, which finds the file beside the importer. What helps here is another thing.
             let importer = normalize_source(source);
             let folder = match is_a_file_path {
-                true => bun_resolver::fs::PathName::init(importer).dir_with_trailing_slash(),
+                true => bun_resolver::fs::PathName::init(path_without_query(importer))
+                    .dir_with_trailing_slash(),
                 false => importer,
             };
             let resolver = &jsc_vm.transpiler.get().resolver;

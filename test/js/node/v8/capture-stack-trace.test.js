@@ -1567,6 +1567,32 @@ test("Error.captureStackTrace with caller not in stack clears async frames too",
   expect(err.stack).toBe("Error: async test");
 });
 
+test("Error.captureStackTrace with a function whose frame is gone because it ended in a tail call", () => {
+  function fail(callee) {
+    const error = new Error("invalid");
+    Error.captureStackTrace(error, callee);
+    return error;
+  }
+  // As in zod: the frame of fail() takes the place of this one.
+  const parse = () => fail(parse);
+  function readConfig() {
+    const error = parse();
+    return error;
+  }
+  const neverCalled = () => fail(neverCalled);
+  const functionsIn = error => Array.from(error.stack.matchAll(/^ +at (\w+) \(/gm), match => match[1]);
+
+  expect(functionsIn(readConfig()).slice(0, 2)).toEqual(["fail", "readConfig"]);
+  const { stackTraceLimit } = Error;
+  try {
+    Error.stackTraceLimit = 1;
+    expect(functionsIn(readConfig())).toEqual(["fail"]);
+  } finally {
+    Error.stackTraceLimit = stackTraceLimit;
+  }
+  expect(fail(neverCalled).stack).toBe("Error: invalid");
+});
+
 test("Error.captureStackTrace applies stackTraceLimit after caller removal", () => {
   // Build a deep call chain so the caller sits beyond stackTraceLimit.
   // If the limit were applied before removal, all collected frames would

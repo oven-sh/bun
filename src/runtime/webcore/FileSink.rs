@@ -322,6 +322,7 @@ impl WriteHandler for FileSink {
 
     fn on_close(&self) {
         bun_core::scoped_log!(FileSink, "onClose()");
+        self.fd.set(Fd::INVALID);
         let _entered = self.completion_scope();
 
         self.abort_handle.leave();
@@ -1172,16 +1173,23 @@ impl crate::webcore::sink::ControlledSink for FileSink {
 
 impl FileSink {
     fn get_fd(&self) -> i32 {
+        let fd = self.fd.get();
+        if fd == Fd::INVALID {
+            return -1;
+        }
         #[cfg(windows)]
         {
-            match self.fd.get().decode_windows() {
+            match fd.decode_windows() {
                 bun_sys::fd::DecodeWindows::Windows(_) => -1, // TODO:
                 bun_sys::fd::DecodeWindows::Crt(num) => num,
             }
         }
         #[cfg(not(windows))]
         {
-            self.fd.get().native()
+            if self.writer.is_closed() {
+                return -1;
+            }
+            fd.native()
         }
     }
 

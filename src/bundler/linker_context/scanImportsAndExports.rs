@@ -1405,7 +1405,9 @@ pub(crate) fn scan_imports_and_exports(
                     }
 
                     let mut happens_at_runtime = rec_source_index.is_invalid()
-                        && (flag.is_imported || !output_format.keep_es6_import_export_syntax());
+                        && (flag.is_imported
+                            || flag.default_export_is_namespace
+                            || !output_format.keep_es6_import_export_syntax());
                     if rec_source_index.is_valid() {
                         let other_source_index = rec_source_index.get();
                         let other_id = other_source_index as usize;

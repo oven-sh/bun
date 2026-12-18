@@ -5183,4 +5183,21 @@ describe("an import()ed module with the exports of a CommonJS module", () => {
       run: { file: "/out/entry.js", stdout: `${name === "and-its-own" ? "cowndefault" : "c"}\nc true` },
     });
   }
+
+  itBundled("splitting/ImportOfExportStarFromCommonJSAndExternal", {
+    files: {
+      "/entry.js": `
+        const m = await import("./module.mjs");
+        console.log(m.c, typeof m.join);
+      `,
+      "/module.mjs": `export * from "./c.cjs"; export * from "node:path";`,
+      "/c.cjs": `const c = { c: "c" }; module.exports = c;`,
+    },
+    entryPoints: ["/entry.js"],
+    splitting: true,
+    target: "bun",
+    format: "esm",
+    outdir: "/out",
+    run: { file: "/out/entry.js", stdout: "c function" },
+  });
 });

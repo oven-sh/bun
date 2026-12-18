@@ -1606,6 +1606,76 @@ describe("enterWith() does not leak past the callback that called it", () => {
       expect(exitCode).toBe(0);
     },
   );
+
+  test.concurrent("a job that the main module queued before it made the first storage", async () => {
+    const { stdout, exitCode } = await run(`
+      process.on("unhandledRejection", () => console.log(String(als.getStore())));
+      Promise.reject(1).then(() => {});
+      const als = new (require("node:async_hooks").AsyncLocalStorage)();
+      als.enterWith("body");
+    `);
+    expect(stdout).toEqual(["undefined"]);
+    expect(exitCode).toBe(0);
+  });
+
+  test.concurrent("a handler of node:http that makes the first storage behind an await", async () => {
+    const { stdout, exitCode } = await run(`
+      let als;
+      const server = require("node:http").createServer(async (request, response) => {
+        console.log(request.url + ":" + als?.getStore());
+        await null;
+        als ??= new (require("node:async_hooks").AsyncLocalStorage)();
+        als.enterWith(request.url);
+        response.end();
+        if (request.url === "/second") server.close();
+      });
+      server.listen(0, "127.0.0.1", () => {
+        // Both requests arrive in one read.
+        require("node:net")
+          .connect(server.address().port, "127.0.0.1")
+          .resume()
+          .write("GET /first HTTP/1.1\\r\\nHost: h\\r\\n\\r\\nGET /second HTTP/1.1\\r\\nHost: h\\r\\nConnection: close\\r\\n\\r\\n");
+      });
+    `);
+    expect(stdout).toEqual(["/first:undefined", "/second:undefined"]);
+    expect(exitCode).toBe(0);
+  });
+});
+
+describe("a store that a file enters while it loads is in place for the main module if nothing else is still loading", () => {
+  const files = {
+    "setup.cjs": `
+      const { AsyncLocalStorage } = require("node:async_hooks");
+      globalThis.als = new AsyncLocalStorage();
+      als.enterWith("setup");
+    `,
+    "setup.mjs": `
+      import { AsyncLocalStorage } from "node:async_hooks";
+      globalThis.als = new AsyncLocalStorage();
+      als.enterWith("setup");
+    `,
+    "awaits.mjs": `await null;`,
+    "imports-commonjs.mjs": `import "./setup.cjs"; console.log(als.getStore());`,
+    "imports-await.mjs": `import "./setup.mjs"; import "./awaits.mjs"; console.log(als.getStore());`,
+    "main.cjs": `console.log(als.getStore());`,
+  };
+  test.concurrent.each([
+    ["an imported CommonJS file", ["imports-commonjs.mjs"]],
+    ["a module in front of a top-level await", ["imports-await.mjs"]],
+    ["a preloaded CommonJS file", ["--preload", "./setup.cjs", "main.cjs"]],
+  ])("%s", async (_, args) => {
+    using dir = tempDir("async-context-of-setup", files);
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...args],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout).toBe("setup\n");
+    expect(exitCode).toBe(0);
+  });
 });
 
 // As in Node.js, an event from the event loop runs in the context that its object was created in (C), whatever the

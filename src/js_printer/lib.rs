@@ -3285,6 +3285,27 @@ pub(crate) mod __gated_printer {
                     self.print(b"(");
                 }
 
+                // The chunk's `default` is the namespace object, which a call on a cycle can come too early for.
+                let wrap_with_to_cjs = record
+                    .flags
+                    .contains(ImportRecordFlags::WRAP_WITH_TO_COMMONJS);
+                if wrap_with_to_cjs {
+                    // The renamer does not know about this parameter
+                    let is_taken = self.name_for_symbol(self.options.to_commonjs_ref) == b"m";
+                    let param = if is_taken { b"n" } else { b"m" };
+                    self.print(b"((");
+                    self.print(param);
+                    self.print(b")=>");
+                    self.print(param);
+                    self.print(b".default?");
+                    self.print_symbol(self.options.to_commonjs_ref);
+                    self.print(b"(");
+                    self.print(param);
+                    self.print(b".default):");
+                    self.print(param);
+                    self.print(b")(");
+                }
+
                 if record
                     .flags
                     .contains(ImportRecordFlags::CROSS_CHUNK_REQUIRE)
@@ -3315,6 +3336,9 @@ pub(crate) mod __gated_printer {
                     .contains(ImportRecordFlags::CROSS_CHUNK_REQUIRE_DEFAULT)
                 {
                     self.print(b".default");
+                }
+                if wrap_with_to_cjs {
+                    self.print(b")");
                 }
 
                 if wrap_with_to_esm {

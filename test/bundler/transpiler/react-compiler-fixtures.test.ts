@@ -414,6 +414,16 @@ describe("react-compiler upstream fixtures", () => {
     expect(fixtures.length).toBeGreaterThan(1000);
   });
 
+  // `compile` accepts a fixture with fewer memoized functions than upstream, or none, so only this total shows a lost
+  // one. It leaves out the fixtures that release builds skip. Update it when the fixtures are synced.
+  test.skipIf(!!FILTER)("no function stops being memoized", () => {
+    const memoized = compilable
+      .filter(f => !f.pragmas.keys().some(key => HANDLED_PRAGMAS.has(key)))
+      .map(f => compiled.get(f.name)!)
+      .flatMap(result => ("output" in result ? slotCounts(result.output) : []));
+    expect(memoized.length).toBeGreaterThanOrEqual(324);
+  });
+
   describe.each(filtered.map(f => [f.name, f] as const))("%s", (name, f) => {
     const { pragmas, skip, todo } = f;
     const fn = skip ? test.skip : todo ? test.todo : test.concurrent;

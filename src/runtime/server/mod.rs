@@ -1839,6 +1839,11 @@ impl<const SSL: bool> NewServer<SSL> {
             | server_config::Address::Unix(_) => {}
         }
 
+        // A loop passes from Thread to Thread, without the timer that expires its `Date` header.
+        if this_ref.vm().is_js_thread() {
+            this_ref.vm().uws_loop().expire_date_header();
+        }
+
         let app;
         let route_list_value;
 

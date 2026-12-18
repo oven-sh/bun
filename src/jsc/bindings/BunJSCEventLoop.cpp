@@ -14,11 +14,11 @@ struct TimeoutOfLoop {
 };
 extern "C" bool Bun__JSThreads__tryWaitForLoop(void* _Nonnull loop, const TimeoutOfLoop* _Nullable timeout);
 
-static NEVER_INLINE bool tryWaitForLoopOfThread(void* _Nonnull loop, const timespec* _Nullable timeout)
+static NEVER_INLINE bool tryWaitForLoopOfThread(void* _Nonnull loop, long long waitNs)
 {
-    if (!timeout)
+    if (waitNs < 0)
         return Bun__JSThreads__tryWaitForLoop(loop, nullptr);
-    TimeoutOfLoop wide { timeout->tv_sec, timeout->tv_nsec };
+    TimeoutOfLoop wide { waitNs / 1000000000, waitNs % 1000000000 };
     return Bun__JSThreads__tryWaitForLoop(loop, &wide);
 }
 
@@ -26,6 +26,8 @@ static NEVER_INLINE bool tryWaitForLoopOfThread(void* _Nonnull loop, const times
 // int32_t, but Rust writes it (env parsing) while this thread reads it, so read
 // it as an atomic rather than through a plain `int`.
 extern "C" std::atomic<int32_t> Bun__defaultRemainingRunsUntilSkipReleaseAccess;
+
+extern "C" size_t Bun__EventLoop__queuedTaskCount();
 
 extern "C" void JSC__VM__sanitizeStack(JSC::VM* _Nonnull vm)
 {
@@ -43,15 +45,19 @@ extern "C" void Bun__JSC_acquireHeapAccessAfterWait(JSC::VM* _Nonnull vm)
 // (JSVMClientData::idleCollectionsPending): a requested collection only advances at this thread's safepoints while this
 // thread holds the collector's conn, and a parked thread has none; without access, the conn goes to the collector thread,
 // which finishes the collection while this one sleeps.
-extern "C" int Bun__JSC_onBeforeWait(JSC::VM* _Nonnull vm, int* _Nonnull releasedHeapAccess, void* _Nonnull loop, const timespec* _Nullable timeout)
+//
+// Returns whether a finalizer queued a task, in which case the wait must not block.
+// `hasWaited` is set when this has done the waiting, for a Thread that shares its VM.
+extern "C" bool Bun__JSC_onBeforeWait(JSC::VM* _Nonnull vm, int* _Nonnull releasedHeapAccess, void* _Nonnull loop, long long waitNs, bool* _Nonnull hasWaited)
 {
     ASSERT(vm);
+    const size_t queuedTasks = Bun__EventLoop__queuedTaskCount();
     // Any other thread can need a collection while this one sleeps.
     if (JSC::threadsEnabled()) [[unlikely]] {
-        if (tryWaitForLoopOfThread(loop, timeout))
-            return true;
-        *releasedHeapAccess = JSC::BlockingScope::enter() != nullptr;
-        return false;
+        *hasWaited = tryWaitForLoopOfThread(loop, waitNs);
+        if (!*hasWaited)
+            *releasedHeapAccess = JSC::BlockingScope::enter() != nullptr;
+        return Bun__EventLoop__queuedTaskCount() > queuedTasks;
     }
     const bool previouslyHadAccess = vm->heap.hasAccess();
     // sanity check for debug builds to ensure we're not doing a
@@ -117,5 +123,5 @@ extern "C" int Bun__JSC_onBeforeWait(JSC::VM* _Nonnull vm, int* _Nonnull release
         vm->heap.releaseAccess();
         *releasedHeapAccess = 1;
     }
-    return false;
+    return Bun__EventLoop__queuedTaskCount() > queuedTasks;
 }

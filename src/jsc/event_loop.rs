@@ -1383,6 +1383,11 @@ pub fn event_loop_run_callback2(
     );
 }
 
+// HOST_EXPORT(Bun__EventLoop__queuedTaskCount, c)
+pub fn event_loop_queued_task_count() -> usize {
+    VirtualMachine::get().event_loop().queued_task_count()
+}
+
 // HOST_EXPORT(Bun__EventLoop__enter, c)
 pub fn event_loop_enter(global: &JSGlobalObject) {
     global.bun_vm().event_loop().enter();

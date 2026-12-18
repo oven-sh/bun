@@ -241,3 +241,20 @@ test.concurrent.each([
   // Nothing is collected while one of the threads has no core. The other then allocates that much in a third of a second.
   expect(grown, dependsOnLoad).toBeLessThan(isASAN || isDebug ? 512 : 256);
 });
+
+test.concurrent("a server does not send the Date that an ended thread left in its event loop", async () => {
+  const stale = await run(`
+    const dates = () => Promise.all(Array.from({ length: 32 }, () => new Thread(async () => {
+      const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+      const response = await fetch(server.url, { keepalive: false });
+      await response.text();
+      await server.stop(true);
+      return Date.parse(response.headers.get("date"));
+    }).asyncJoin()));
+    const nextSecond = Math.max(...await dates()) + 1000;
+    // The header's clock is coarser.
+    while (Date.now() < nextSecond + 100) await Bun.sleep(10);
+    return (await dates()).filter(date => !(date >= nextSecond)).length;
+  `);
+  expect(stale).toBe(0);
+});

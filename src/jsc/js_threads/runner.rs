@@ -198,16 +198,10 @@ impl VirtualMachine {
         self.is_js_thread
     }
 
-    /// Microtasks, ticks or unreported rejections. Nothing would wake it for them.
-    #[inline]
-    pub fn is_js_thread_with_jobs(&self) -> bool {
-        self.is_js_thread() && crate::cpp::Bun__hasJobsForCheckpoint(self.global())
-    }
-
     /// The errors of other threads wait for its next tick. See `JSC::DeferredErrors`.
     #[inline]
     pub fn has_turn_to_end(&self) -> bool {
-        Bun__JSThreads__hasTurnToEnd(self.jsc_vm())
+        super::enabled() && Bun__JSThreads__hasTurnToEnd(self.jsc_vm())
     }
 
     /// `None` until the realm has started a thread.
@@ -1057,7 +1051,7 @@ fn run_event_loop(vm: &VirtualMachine) {
         }
         match vm.imports_that_alone_keep_js_thread() {
             0 => vm.auto_tick_active(),
-            _ if vm.is_js_thread_with_jobs() => {}
+            _ if crate::cpp::Bun__hasJobsForCheckpoint(vm.global()) => {}
             count => wait_for_imports(vm, count),
         }
     }

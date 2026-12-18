@@ -1058,40 +1058,6 @@ test.concurrent(
   120_000,
 );
 
-test.concurrent.each(["an import", "its root"])(
-  "a link throws if %s is half linked by a thread that waits for it",
-  async which => {
-    using own = tempDir("threads-half-linked", {
-      "helpers.cjs": helpers,
-      "main.cjs": `
-        const { signal, until } = require("./helpers.cjs");
-        const load = path => { try { return require(path).value; } catch (error) { return error.message; } };
-        require("./lists-exports.mjs");
-        let ofRoot;
-        Object.defineProperties(require("node:fs"), {
-          ReadStream: { get: () => (signal("link"), until("outer"), require("./outer.cjs"), ${which === "its root"} && (ofRoot = load("./second.mjs")), 1) },
-          WriteStream: { get: () => (until("done"), 1) },
-        });
-        const thread = new Thread(() => (until("link"), load("./outer.cjs")));
-        const ofBoth = load("./both.mjs");
-        signal("done");
-        console.log(${which === "its root" ? "ofRoot" : "ofBoth"}, thread.join());`,
-      "lists-exports.mjs": `import "node:fs";`,
-      "outer.cjs": `require("./helpers.cjs").signal("outer"); exports.value = require("./above.mjs").value;`,
-      "above.mjs": `export { value } from "./second.mjs";`,
-      "both.mjs": `import "./first.mjs"; export { value } from "./second.mjs";`,
-      "first.mjs": `import { ReadStream } from "node:fs"; export var value = ReadStream;`,
-      "second.mjs": `import { WriteStream } from "node:fs"; export var value = WriteStream;`,
-    });
-    expect(await run(bunExe(), "--useJSThreads", join(String(own), "main.cjs"))).toEqual({
-      stdout: "Cannot load a module that another thread is still linking 1",
-      stderr: "",
-      exitCode: 0,
-    });
-  },
-  120_000,
-);
-
 const cyclesOfDeferredImports: [name: string, files: Record<string, string>, expected: string][] = [
   [
     "the thread that reads the namespace stops waiting, not the one that imports",

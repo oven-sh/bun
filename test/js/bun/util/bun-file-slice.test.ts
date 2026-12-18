@@ -3,18 +3,21 @@ import { bunEnv, bunExe, isLinux, isRoot, isWindows, tempDir } from "harness";
 import { mkfifo } from "mkfifo";
 import {
   appendFileSync,
+  chmodSync,
   closeSync,
   linkSync,
   openSync,
   readFileSync,
   readSync,
   renameSync,
+  statSync,
   symlinkSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { createServer, request } from "node:http";
 import { join } from "node:path";
+import { isErrored, isReadable } from "node:stream";
 
 const before = Array.from({ length: 700 }, (_, i) => String(i).padStart(4)).join("");
 const after = before + Buffer.alloc(500, "#");
@@ -863,6 +866,58 @@ describe("Bun.write() of a stream onto the file that it reads", () => {
     ).toBe("EACCES");
     expect((await response.text()) === toLonger(page)).toBe(true);
     expect(readFileSync(path, "utf8") === page).toBe(true);
+  });
+
+  it("ends the stream like any other write does", async () => {
+    using dir = tempDir("stream-onto-its-file", {});
+    const path = join(String(dir), "page.html");
+    const page = pageOf(1024);
+    for (const other of [false, true]) {
+      for (const fails of [false, true]) {
+        writeFileSync(path, page);
+        let count = 0;
+        const element = () => {
+          if (++count === page.length / line.length && fails) throw new Error("the last one");
+        };
+        const body = new HTMLRewriter().on("p", { element }).transform(new Response(Bun.file(path))).body!;
+        const write = Bun.write(other ? `${path}.copy` : path, body).then(
+          () => "written",
+          error => error.message,
+        );
+        expect(await write).toBe(fails ? "the last one" : "written");
+        expect([isReadable(body as any), isErrored(body as any), body.locked]).toEqual([false, fails, true]);
+      }
+    }
+  });
+
+  it("is refused if the stream has had a reader", async () => {
+    using dir = tempDir("stream-onto-its-file", {});
+    const path = join(String(dir), "page.html");
+    const page = pageOf(1024);
+    writeFileSync(path, page);
+    for (const stream of [Bun.file(path).stream(), longer().transform(new Response(Bun.file(path))).body!]) {
+      stream.getReader().releaseLock();
+      const write = Bun.write(path, stream).then(
+        () => "written",
+        error => error.code,
+      );
+      expect(await write).toBe("ERR_INVALID_STATE");
+      expect(readFileSync(path, "utf8") === page).toBe(true);
+    }
+  });
+
+  it.skipIf(isWindows)("leaves the mode of the file as it was", async () => {
+    using dir = tempDir("stream-onto-its-file", {});
+    const path = join(String(dir), "page.html");
+    const options = { mode: 0o600 };
+    for (const kilobytes of [1, 1024]) {
+      writeFileSync(path, pageOf(kilobytes));
+      chmodSync(path, 0o640);
+      await Bun.write(path, Bun.file(path).stream(), options);
+      await Bun.write(path, longer().transform(new Response(Bun.file(path))), options);
+      expect(readFileSync(path, "utf8") === toLonger(pageOf(kilobytes))).toBe(true);
+      expect(statSync(path).mode & 0o777).toBe(0o640);
+    }
   });
 
   it("leaves the file as it was if a handler throws", async () => {

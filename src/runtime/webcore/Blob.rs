@@ -1081,9 +1081,21 @@ impl BlobExt for Blob {
         if let Some(source) = readable_stream.stat_file()
             && is_same_regular_file(&source, stat_file(file))
             && has_content_to_lose(&file.pathlike)
-            && let Some(promise) = write_stream_of_itself(self, cx, readable_stream, options)?
         {
-            return Ok(promise);
+            if let Some(promise) = write_stream_of_itself(self, cx, readable_stream, options)? {
+                return Ok(promise);
+            }
+            if matches!(file.pathlike, PathOrFileDescriptor::Path(_)) {
+                return Ok(cx
+                    .global()
+                    .err(
+                        jsc::ErrorCode::INVALID_STATE_TypeError,
+                        format_args!(
+                            "Invalid state: ReadableStream has had a reader, and writing it to the file that it reads would empty the file. Read the file first, for example with `await file.bytes()`"
+                        ),
+                    )
+                    .reject());
+            }
         }
 
         let file = &file.pathlike;
@@ -3667,7 +3679,12 @@ fn write_stream_of_itself(
     if let Some(content) = stream.to_any_blob(cx.global()) {
         let mut source = webcore::body::Value::from(content).use_();
         let mut destination = destination.dupe();
-        return write_file_with_source_destination(cx, &mut source, &mut destination, options)
+        // A stream doesn't change the mode of a file that exists.
+        let options = WriteFileOptions {
+            mode: None,
+            ..*options
+        };
+        return write_file_with_source_destination(cx, &mut source, &mut destination, &options)
             .map(Some);
     }
     let source = stream.source();
@@ -4651,21 +4668,20 @@ pub(crate) fn size_on_disk(blob: &Blob) -> Option<SizeType> {
     })
 }
 
-/// Whether `file` may be written and holds something that opening it would lose.
+/// Whether `file` can be opened for writing and holds something that this would lose.
 fn has_content_to_lose(file: &PathOrFileDescriptor) -> bool {
     let PathOrFileDescriptor::Path(path) = file else {
         return true;
     };
-    let mut buf = bun_paths::Path::new();
-    let path = path.slice_z(&mut buf);
-    bun_sys::access(path, bun_sys::posix::W_OK).is_ok()
-        && bun_sys::stat(path)
-            .is_ok_and(|stat| size_of_regular_file(&stat).is_some_and(|size| size > 0))
+    let flags = bun_sys::O::WRONLY | bun_sys::O::NONBLOCK | bun_sys::O::CLOEXEC;
+    bun_sys::File::open(path.slice_z(&mut bun_paths::Path::new()), flags, 0)
+        .and_then(|file| file.stat())
+        .is_ok_and(|stat| size_of_regular_file(&stat).is_some_and(|size| size > 0))
 }
 
 fn is_same_regular_file(a: &bun_sys::Stat, b: bun_sys::Result<bun_sys::Stat>) -> bool {
     bun_sys::S::ISREG(a.st_mode as _)
-        && a.st_ino != 0
+        && !matches!(a.st_ino, 0 | u64::MAX)
         && b.is_ok_and(|b| (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino))
 }
 

@@ -558,8 +558,13 @@ impl ByteStream {
         cx: &bun_jsc::JsThread<'_>,
     ) {
         debug_assert!(!self.has_received_last_chunk.get());
-        self.buffer_action
-            .set(Some(BufferAction::for_write(task, then, stream, cx)));
+        self.buffer_action.set(Some(BufferAction::for_write(
+            task,
+            then,
+            bun_ptr::BackRef::new(self),
+            stream,
+            cx,
+        )));
         self.signal_drained();
     }
 

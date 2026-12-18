@@ -1749,13 +1749,15 @@ enum BufferConsumer {
     Promise(BufferActionTag, JSPromiseStrong),
     /// With the stream, which nothing else may hold. `None` once it has been called. Not an `OnReceiveValue`: dropping one can end a
     /// request, so `--trim` could no longer remove the server.
-    Write(
-        Option<(
-            Box<WriteFileWaitFromLockedValueTask>,
-            WriteFileThen,
-            jsc::strong::Optional,
-        )>,
-    ),
+    Write(Option<CollectedWrite>),
+}
+
+struct CollectedWrite {
+    task: Box<WriteFileWaitFromLockedValueTask>,
+    then: WriteFileThen,
+    source: BackRef<crate::webcore::byte_stream::Source>,
+    /// Roots `source`.
+    _stream: jsc::strong::Optional,
 }
 
 #[repr(u8)]
@@ -1783,12 +1785,17 @@ impl BufferAction {
     pub(crate) fn for_write(
         task: Box<WriteFileWaitFromLockedValueTask>,
         then: WriteFileThen,
+        source: BackRef<crate::webcore::byte_stream::Source>,
         stream: JSValue,
         cx: &bun_jsc::JsThread<'_>,
     ) -> Self {
-        let stream = jsc::strong::Optional::create(stream, cx.global());
         Self {
-            consumer: BufferConsumer::Write(Some((task, then, stream))),
+            consumer: BufferConsumer::Write(Some(CollectedWrite {
+                task,
+                then,
+                source,
+                _stream: jsc::strong::Optional::create(stream, cx.global()),
+            })),
             context: cx.context().id(),
         }
     }
@@ -1807,9 +1814,10 @@ impl BufferAction {
                 crate::dispatch::fold(settled);
             }
             BufferConsumer::Write(write) => {
-                if let Some((task, then, _stream)) = write.take() {
+                if let Some(write) = write.take() {
+                    write.source.end_locked_stream(None);
                     let content = core::mem::replace(blob, AnyBlob::from_owned_slice(Vec::new()));
-                    crate::dispatch::fold(then(task, &mut BodyValue::from(content)));
+                    crate::dispatch::fold((write.then)(write.task, &mut BodyValue::from(content)));
                 }
             }
         }
@@ -1818,16 +1826,17 @@ impl BufferAction {
     /// Terminal like [`fulfill`](Self::fulfill).
     pub(crate) fn reject(&mut self, global: &JSGlobalObject, err: &StreamError) {
         let _context = global.bun_vm().enter_context(self.context);
-        let err = err.to_js(global);
         match &mut self.consumer {
             BufferConsumer::Promise(_, promise) => {
-                let settled = promise.swap().reject(global, Ok(err));
+                let settled = promise.swap().reject(global, Ok(err.to_js(global)));
                 crate::dispatch::fold(settled);
             }
             BufferConsumer::Write(write) => {
-                if let Some((task, then, _stream)) = write.take() {
-                    let err = ValueError::JSValue(jsc::strong::Optional::create(err, global));
-                    crate::dispatch::fold(then(task, &mut BodyValue::Error(err)));
+                if let Some(write) = write.take() {
+                    write.source.end_locked_stream(Some(err));
+                    let err = jsc::strong::Optional::create(err.to_js(global), global);
+                    let mut body = BodyValue::Error(ValueError::JSValue(err));
+                    crate::dispatch::fold((write.then)(write.task, &mut body));
                 }
             }
         }

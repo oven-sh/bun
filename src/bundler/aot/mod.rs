@@ -139,16 +139,11 @@ fn list_settings_files(
         let path = bun_paths::Path::resolve(&[working_directory, file]).to_vec();
         let real_path = (!options.preserve_symlinks).then(|| real_file_path(&path));
         let path = real_path.flatten().unwrap_or(path);
-        describe_file(working_directory, &path)
+        let stat = bun_sys::stat(&bun_core::ZBox::from_bytes(&path)).ok()?;
+        let name = bun_paths::Path::relative(working_directory, &path).into_portable();
+        Some((name.to_vec(), stat.st_size as u64))
     });
     files.collect()
-}
-
-/// Its path from the working directory, and its size.
-fn describe_file(working_directory: &[u8], path: &[u8]) -> Option<(Vec<u8>, u64)> {
-    let stat = bun_sys::stat(&bun_core::ZBox::from_bytes(path)).ok()?;
-    let name = bun_paths::Path::relative(working_directory, path).into_portable();
-    Some((name.to_vec(), stat.st_size as u64))
 }
 
 pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailure> {
@@ -342,9 +337,6 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
             if let Some(modules) = &mut build.modules {
                 metafile::add_inputs_of_pages(modules, inputs_of_pages);
                 modules.add_files(settings_files);
-                let embedded = files_for_file_system.implicitly_embedded.iter();
-                let embedded = embedded.filter_map(|it| describe_file(working_directory, it));
-                modules.add_files(embedded.collect());
             }
             build.is_source_replaced = is_source_replaced;
             build.package_names = package_names;

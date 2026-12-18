@@ -19,7 +19,6 @@ pub mod macho_ranges;
 pub mod macho_symbols;
 pub mod macho_types;
 pub mod mapped_file;
-pub mod needed_libraries;
 pub mod pe;
 pub mod pe_ranges;
 pub mod pe_unwind;

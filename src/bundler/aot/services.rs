@@ -1,5 +1,4 @@
 use super::assets::EmbeddedFiles;
-use super::options::real_file_path;
 use super::plugins::PluginRequests;
 use super::{assets, components, data_loaders, defines, native_plugins, page_bundles};
 use crate::options_impl::BundleOptions;
@@ -15,9 +14,6 @@ use bun_aot::{SourceProvider, WithoutServices};
 use bun_ast::{ASTMemoryAllocator, Loader, Log, Msg, SideEffects};
 use bun_core::scoped::SetForScope;
 use bun_core::{ZBox, strings};
-use bun_exe_format::needed_libraries::{
-    is_library_of_system, is_named_without_path, list_places_of_library, read_needed_libraries,
-};
 use bun_js_parser::{Define, ExpandedImportMetaGlob};
 use bun_paths::{Path, to_native_in_place};
 use bun_react_compiler::Observer;
@@ -39,8 +35,6 @@ use bun_sema_driver::host::{from_native, is_below_backslash, is_regular_file, to
 use bun_sort::SharedSort;
 use bun_threading::Guarded;
 use core::ptr::NonNull;
-use std::collections::VecDeque;
-use std::rc::Rc;
 use std::sync::OnceLock;
 
 pub(crate) struct BuildContext {
@@ -1128,10 +1122,8 @@ impl SourceProvider for BundlerServices {
             };
             let is_copy =
                 seen.contains(&contents) && strings::index_of(path, b"obj.target").is_some();
-            let needed = read_needed_libraries(&contents);
-            let is_loadable = !needed.is_some_and(|it| it.is_for_other_libc());
             seen.push(contents);
-            !is_copy && is_loadable
+            !is_copy
         });
         addons
     }
@@ -1144,66 +1136,6 @@ impl SourceProvider for BundlerServices {
             .map_or_else(Vec::new, |it| it.0);
         libraries.retain(|path| is_shared_library_name(path) && is_machine_code_of_host(path));
         libraries
-    }
-
-    fn find_libraries_of_addon(&self, addon: &[u8]) -> Vec<Vec<u8>> {
-        // Far more than any addon needs. Only images made to keep the build busy come near them.
-        const MOST_LIBRARIES: usize = 256;
-        let mut places_left = 10_000usize;
-
-        let addon = bun_paths::to_native(addon).to_vec();
-        let mut found = vec![addon.clone()];
-        let mut names_found: Vec<Vec<u8>> = Vec::new();
-        let mut pending: VecDeque<(Vec<u8>, Rc<[Vec<u8>]>)> = VecDeque::new();
-        pending.push_back((addon, Rc::default()));
-        while let Some((image, inherited)) = pending.pop_front() {
-            let Some(folder) = bun_paths::dirname(&image) else {
-                continue;
-            };
-            let Ok(contents) = bun_sys::File::read_from(bun_sys::Fd::cwd(), &image) else {
-                continue;
-            };
-            let Some(needed) = read_needed_libraries(&contents) else {
-                continue;
-            };
-            drop(contents);
-            let search_paths: Rc<[Vec<u8>]> = needed.search_paths_from(folder, &inherited).into();
-            for name in &needed.names {
-                // A loader doesn't look for a library again that it has loaded by the same name.
-                if names_found.contains(name) {
-                    continue;
-                }
-                let places = list_places_of_library(name, folder, &search_paths);
-                if places.len() > places_left || found.len() > MOST_LIBRARIES {
-                    break;
-                }
-                places_left -= places.len();
-                let places = places.iter();
-                let mut places = places.map(|it| Path::resolve(&[folder, it]).to_vec());
-                // A loader goes on when it finds a library for another processor.
-                let Some(library) = places.find(|it| is_machine_code_of_host(it)) else {
-                    continue;
-                };
-                if is_named_without_path(name) {
-                    names_found.push(name.clone());
-                }
-                // A link isn't embedded. The run time loads the library first, and then the addon finds it by its name.
-                let around =
-                    find_node_modules_parent(&library).or_else(|| bun_paths::dirname(&library));
-                let is_link = around.is_some_and(|it| is_reached_through_symlink(it, &library));
-                let library = match is_link {
-                    true => real_file_path(&library).unwrap_or(library),
-                    false => library,
-                };
-                if is_library_of_system(&library) || found.contains(&library) {
-                    continue;
-                }
-                found.push(library.clone());
-                pending.push_back((library, Rc::clone(&search_paths)));
-            }
-        }
-        found.remove(0);
-        found
     }
 
     fn list_excluded_folder(&self, folder: &[u8]) -> Option<Vec<Vec<u8>>> {

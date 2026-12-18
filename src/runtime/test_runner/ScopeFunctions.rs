@@ -1,6 +1,6 @@
 use core::fmt;
 use std::rc::Rc;
-use crate::test_runner::expect::show_unquoted;
+use crate::test_runner::expect::{show_unquoted, throw_shown};
 
 use bun_jsc::bindgen::{Callable, JsLocal, JsScope, JsWrapper};
 use bun_jsc::{JSGlobalObject, JSValue, JsClass, JsResult};
@@ -246,7 +246,7 @@ impl ScopeFunctions {
         let _g = group_log::begin();
 
         if array.is_undefined_or_null() || !array.is_array() {
-            return Err(global.throw(format_args!("Expected array, got {}", show_unquoted(global, array))));
+            return Err(throw_shown(global, format_args!("Expected array, got {}", show_unquoted(global, array))));
         }
 
         if !self.each.is_empty() {
@@ -372,7 +372,7 @@ pub(crate) fn call_as_function<'a>(
 
     if !this.each.is_empty() {
         if this.each.is_undefined_or_null() || !this.each.is_array() {
-            return Err(global.throw(format_args!("Expected array, got {}", show_unquoted(global, this.each))));
+            return Err(throw_shown(global, format_args!("Expected array, got {}", show_unquoted(global, this.each))));
         }
         // Vitest only spreads the rows if every row is an array.
         let mut spread_rows = this.rows == Rows::Each;

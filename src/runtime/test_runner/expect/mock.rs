@@ -6,11 +6,11 @@ use bun_jsc::console_object::Formatter;
 use bun_jsc::{JSGlobalObject, JSValue, JsError, JsResult};
 
 use super::matcher::{Matcher, Verdict, fail};
-use super::{make_formatter, show};
+use super::{make_formatter, show, throw_shown};
 
 #[cold]
 pub(super) fn throw_not_a_mock(global: &JSGlobalObject, with: &str, value: JSValue) -> JsError {
-    global.throw(format_args!("Expected value must be a mock function{with}: {}", show(global, value)))
+    throw_shown(global, format_args!("Expected value must be a mock function{with}: {}", show(global, value)))
 }
 
 /// `mock.mock[property]`, for the arrays that have no native accessor.

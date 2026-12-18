@@ -203,12 +203,29 @@ impl<D: core::ops::DerefMut<Target = [u8]>> ElfFile<D> {
 impl<D: core::ops::DerefMut<Target = [u8]>> ElfFile<D> {
     /// Returns the file offset and section index of the `.bun` section.
     pub(crate) fn find_bun_section(&self, ehdr: Elf64_Ehdr) -> Result<BunSectionInfo, ElfError> {
+        let section_index = self
+            .find_section_index(ehdr, crate::image::KnownSection::Payload.names().elf)?
+            .ok_or(ElfError::BunSectionNotFound)?;
+        let shdr = self.read_shdr(ehdr.e_shoff, section_index);
+        Ok(BunSectionInfo {
+            file_offset: shdr.sh_offset,
+            vaddr: shdr.sh_addr,
+            size: shdr.sh_size,
+            section_index,
+        })
+    }
+
+    pub(crate) fn find_section_index(
+        &self,
+        ehdr: Elf64_Ehdr,
+        wanted_name: &[u8],
+    ) -> Result<Option<u16>, ElfError> {
         let shdr_size = size_of::<Elf64_Shdr>();
         let shdr_table_offset = ehdr.e_shoff;
         let shnum = ehdr.e_shnum;
 
         if shnum == 0 {
-            return Err(ElfError::BunSectionNotFound);
+            return Ok(None);
         }
         let is_table_in_file = shdr_table_offset
             .checked_add(shnum as u64 * shdr_size as u64)
@@ -231,25 +248,19 @@ impl<D: core::ops::DerefMut<Target = [u8]>> ElfFile<D> {
         let strtab =
             &self.data[usize::lossless_from(strtab_offset)..][..usize::lossless_from(strtab_size)];
 
-        // Search for .bun section
         for i in 0..shnum {
             let shdr = self.read_shdr(shdr_table_offset, i);
             let name_offset = shdr.sh_name;
 
             if (name_offset as usize) < strtab.len() {
                 let name = slice_to_nul(&strtab[name_offset as usize..]);
-                if name == crate::image::KnownSection::Payload.names().elf {
-                    return Ok(BunSectionInfo {
-                        file_offset: shdr.sh_offset,
-                        vaddr: shdr.sh_addr,
-                        size: shdr.sh_size,
-                        section_index: i,
-                    });
+                if name == wanted_name {
+                    return Ok(Some(i));
                 }
             }
         }
 
-        Err(ElfError::BunSectionNotFound)
+        Ok(None)
     }
 
     pub(crate) fn read_shdr(&self, table_offset: u64, index: u16) -> Elf64_Shdr {
@@ -440,6 +451,12 @@ pub(crate) const ELFDATA2LSB: u8 = 1;
 use bun_sys::elf::PT_INTERP;
 pub(crate) const PF_W: u32 = 2;
 pub(crate) const SHT_NOBITS: u32 = 8;
+/// BUN_COMPILED, once `.bun` is the payload: strip drops bytes that are in no section.
+pub(crate) const POINTER_SECTION_NAME: &[u8] = b".bun.pointer";
+/// The compiled code of the payload, and what is behind it. `.bun` is then what is in front: strip wants each section in one segment.
+/// Like the one above they are linked into Bun (c-bindings.cpp). They are unused if their type is null.
+pub(crate) const CODE_SECTION_NAME: &[u8] = b".bun.code";
+pub(crate) const END_SECTION_NAME: &[u8] = b".bun.end";
 pub(crate) const SHF_ALLOC: u64 = 0x2;
 pub(crate) const SHF_TLS: u64 = 0x400;
 

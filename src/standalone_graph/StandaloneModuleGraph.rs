@@ -2782,6 +2782,7 @@ pub(crate) fn inject(
                     None,
                     payload,
                     additions.symbols,
+                    additions.makes_template(),
                 ))
             });
             #[cfg(not(target_os = "linux"))]
@@ -2801,6 +2802,7 @@ pub(crate) fn inject(
                     }),
                     payload,
                     additions.symbols,
+                    additions.makes_template(),
                 )
             } else {
                 let template = if additions.has_code {
@@ -2824,6 +2826,7 @@ pub(crate) fn inject(
                     None,
                     payload,
                     additions.symbols,
+                    additions.makes_template(),
                 )
             };
 

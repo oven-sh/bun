@@ -58,7 +58,7 @@ function symbolsOf(path: string) {
       size: Number(file.readBigUInt64LE(at + 16)),
     };
   });
-  return { symbols, firstGlobal: table.info, payload: sections.find(section => section.name === ".bun")!, sections };
+  return { symbols, firstGlobal: table.info, code: sections.find(section => section.name === ".bun.code")!, sections };
 }
 
 const main = `function fibonacciOfTheTest(n: number): number {
@@ -97,9 +97,9 @@ describe.skipIf(!isLinux)("--aot-symbols", () => {
 
     const own = withThem.symbols.filter(isOfTheTest);
     expect(own.map(symbol => symbol.name)).toContain("fibonacciOfTheTest main.ts:1");
-    const { address, size } = withThem.payload;
+    const { address, size } = withThem.code;
     for (const symbol of own) {
-      expect(symbol).toMatchObject({ isLocal: true, isFunction: true, section: ".bun" });
+      expect(symbol).toMatchObject({ isLocal: true, isFunction: true, section: ".bun.code" });
       expect(symbol.size).toBeGreaterThan(0);
       expect(symbol.address).toBeGreaterThanOrEqual(address);
       expect(symbol.address + symbol.size).toBeLessThanOrEqual(address + size);
@@ -107,7 +107,7 @@ describe.skipIf(!isLinux)("--aot-symbols", () => {
 
     // Every symbol of Bun is still there, and local symbols come first, as the format wants.
     const added = new Set(
-      withThem.symbols.filter(symbol => symbol.section === ".bun" && symbol.isLocal && symbol.isFunction),
+      withThem.symbols.filter(symbol => symbol.section === ".bun.code" && symbol.isLocal && symbol.isFunction),
     );
     expect(withThem.symbols.filter(symbol => !added.has(symbol))).toEqual(without.symbols);
     expect(withThem.symbols.slice(0, withThem.firstGlobal).filter(symbol => !symbol.isLocal)).toEqual([]);

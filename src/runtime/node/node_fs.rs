@@ -383,6 +383,15 @@ pub(crate) fn note_opened_for_write(path: &[u8], is_whole: bool) {
     let _ = is_whole;
 }
 
+/// `note_opened_for_write` for an open with `flags`. A file that is deleted on close is as good as removed.
+fn note_opened_with_flags(path: &[u8], flags: i32, is_whole: bool) {
+    if flags & DELETE_ON_CLOSE != 0 {
+        forget_in_executable(path);
+    } else {
+        note_opened_for_write(path, is_whole);
+    }
+}
+
 /// As `note_opened_for_write`, for a file or a folder that was copied. macOS clones a folder whole.
 fn note_copied(path: &[u8]) {
     note_opened_for_write(path, true);
@@ -830,7 +839,8 @@ fn open_embedded_path(flags: i32, path: &[u8]) -> Option<Maybe<FD>> {
 
 /// An embedded file has no descriptor, so its bytes are copied into an unnamed file.
 fn open_embedded_file(contents: &[u8], flags: i32, path: &[u8]) -> Maybe<FD> {
-    if flags & (sys::O::WRONLY | sys::O::RDWR | sys::O::TRUNC | sys::O::APPEND) != 0 {
+    let changes = sys::O::WRONLY | sys::O::RDWR | sys::O::TRUNC | sys::O::APPEND | DELETE_ON_CLOSE;
+    if flags & changes != 0 {
         return Err(sys::Error::from_code(E::EROFS, sys::Tag::open).with_path(path));
     }
     #[cfg(not(windows))]
@@ -4576,8 +4586,9 @@ impl NodeFS {
                     return Err(error);
                 }
                 let opened = path.slice_z(&mut self.sync_error_buf);
-                let file = sys::File::from_fd(sys::open(opened, args.flag.as_int(), args.mode)?);
-                note_opened_for_write(path.slice(), args.flag.as_int() & sys::O::TRUNC != 0);
+                let flags = args.flag.as_int();
+                let file = sys::File::from_fd(sys::open(opened, flags, args.mode)?);
+                note_opened_with_flags(path.slice(), flags, flags & sys::O::TRUNC != 0);
                 while !data.is_empty() {
                     let written = sys::write(file.fd(), data)?;
                     data = &data[written..];
@@ -5562,7 +5573,7 @@ impl NodeFS {
             Ok(fd) => {
                 if is_write {
                     let is_whole = args.flags.as_int() & sys::O::TRUNC != 0;
-                    note_opened_for_write(named.slice(), is_whole);
+                    note_opened_with_flags(named.slice(), args.flags.as_int(), is_whole);
                 }
                 Ok(fd)
             }
@@ -6597,7 +6608,7 @@ impl NodeFS {
                     Err(err) => return Err(err.with_path(p.slice())),
                     Ok(fd) => {
                         opened = sys::File::from_fd(fd);
-                        note_opened_for_write(p.slice(), flags & sys::O::APPEND == 0);
+                        note_opened_with_flags(p.slice(), flags, flags & sys::O::APPEND == 0);
                         &opened
                     }
                 }

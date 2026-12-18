@@ -44,6 +44,24 @@ pub const ONLY_TRANSLATED: i32 = {
     flags & !(O::WRONLY | O::RDWR | O::APPEND | O::CREAT | O::TRUNC | O::EXCL)
 };
 
+// A flag that shared a bit with one of these would delete files or fail opens that never asked for it.
+#[cfg(windows)]
+const _: () = {
+    let read_elsewhere = O::WRONLY
+        | O::RDWR
+        | O::APPEND
+        | O::CREAT
+        | O::TRUNC
+        | O::EXCL
+        | O::NONBLOCK
+        | O::CLOEXEC
+        | O::DIRECTORY
+        | O::PATH
+        | O::NOFOLLOW;
+    assert!(ONLY_TRANSLATED & read_elsewhere == 0);
+    assert!(ONLY_TRANSLATED.count_ones() == 6);
+};
+
 /// Drops `UV_FS_O_EXLOCK` and `UV_FS_O_FILEMAP`, which have no effect.
 pub fn from_uv(flags: i32) -> i32 {
     let matching = UV_FLAGS.iter().filter(|(uv_flag, _)| flags & uv_flag != 0);
@@ -92,6 +110,8 @@ pub(crate) struct CreateParams {
 }
 
 /// `mode` already has the umask applied. `None` for an invalid combination of flags.
+///
+/// As libuv's `fs__open`: <https://github.com/libuv/libuv/blob/v1.51.0/src/win/fs.c#L413-L587>
 pub(crate) fn translate(flags: i32, mode: Mode) -> Option<CreateParams> {
     let has = |flag| flags & flag != 0;
     let mut access = match (has(O::WRONLY), has(O::RDWR)) {

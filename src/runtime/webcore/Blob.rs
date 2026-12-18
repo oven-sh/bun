@@ -1043,6 +1043,7 @@ impl BlobExt for Blob {
             };
 
             let path = s3.path();
+            readable_stream.extend_to_end_of_file();
 
             // When no JS overrides were supplied, hand the store's *base*
             // credentials to the upload.
@@ -1094,6 +1095,8 @@ impl BlobExt for Blob {
             }
         };
 
+        // Not before the destination is open: the stream is still the program's if it can't be.
+        readable_stream.extend_to_end_of_file();
         // `pipe_stream` takes its own refs; init's +1 drops with `file_sink` on return.
         let mut readable_stream = readable_stream;
         match file_sink.pipe_stream(&mut readable_stream, cx.global()) {
@@ -3644,7 +3647,6 @@ pub(crate) fn write_file_internal(
             if readable.is_locked(cx.global()) || readable.is_disturbed(cx.global()) {
                 return Ok(body_used_rejection(cx.global()));
             }
-            readable.extend_to_end_of_file();
             return destination_blob.pipe_readable_stream_to_blob(cx, readable, &options);
         }
 

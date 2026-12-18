@@ -536,6 +536,29 @@ describe("a stream of a Bun.file() ends at the size that was asked for", () => {
       ]);
     });
 
+    it("but a stream keeps its end if the destination is refused", async () => {
+      using dir = tempDir("bun-file-stream-refused", { folder: {} });
+      const source = join(String(dir), "source");
+      const s3 = new Bun.S3Client({ accessKeyId: "key", secretAccessKey: "secret", bucket: "bucket" }).file("target");
+      const refused: Record<string, (stream: any) => Promise<number>> = {
+        "a folder": async stream => await Bun.write(join(String(dir), "folder"), stream),
+        "a missing folder": async stream =>
+          await Bun.write(join(String(dir), "missing", "file"), stream, { createPath: false }),
+        "S3 with a wrong option": async stream => await Bun.write(s3, stream, { partSize: 1 } as any),
+      };
+      const lengths: Record<string, unknown[]> = {};
+      for (const [name, write] of Object.entries(refused)) {
+        writeFileSync(source, Buffer.alloc(3000, "a"));
+        const file = Bun.file(source);
+        expect(file.size).toBe(3000);
+        const stream = file.stream();
+        appendFileSync(source, Buffer.alloc(3000, "b"));
+        const error = await write(stream).catch(error => error);
+        lengths[name] = [error instanceof Error, (await new Response(stream).bytes()).length];
+      }
+      expect(lengths).toEqual(Object.fromEntries(Object.keys(refused).map(name => [name, [true, 3000]])));
+    });
+
     it("also a file onto itself", async () => {
       using dir = tempDir("bun-file-itself", {});
       const path = join(String(dir), "source");

@@ -362,6 +362,7 @@ const aotTestsThatAskTheSystem = [
   "aot/extensionless-entry-points",
   "aot/entry-points-behind-links",
   "aot/cli/entry-points-that-are-not-text",
+  "aot/cli/metafile-paths",
   "aot/resolver/",
   "aot/file-names-in-another-letter-case",
   "aot/build-errors-name-real-paths",

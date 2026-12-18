@@ -119,14 +119,13 @@ impl FdZero for ::bun_sys::Fd {
 }
 
 use ::bun_ast::import_record as ast;
-use ::bun_core::{FeatureFlags, Generation, StackCheck};
+use ::bun_core::{FeatureFlags, Generation, StackCheck, UnwrapOrOom as _};
 use bun_ast::Msg;
 use bun_collections::BoundedArray;
 use bun_dotenv::env_loader as DotEnv;
 use bun_paths::portable::from_portable_rooted;
 use bun_paths::{MAX_PATH_BYTES, PathBuffer, SEP, SEP_STR, StackPath};
 use bun_perf::system_timer::Timer;
-use bun_ptr::Interned;
 use bun_sys::Fd as FD;
 use bun_threading::Mutex;
 use std::borrow::Cow;
@@ -134,7 +133,6 @@ use std::borrow::Cow;
 use crate::browser_map::{BrowserPathKind, Remapped, path_as_spelled_in_scope};
 use crate::esm_failure::EsmFailure;
 use crate::fs as Fs;
-use crate::fs::FilenameStoreAppender;
 use crate::node_fallbacks as NodeFallbackModules;
 use crate::package_json::{ESModule, Package, PackageJSON};
 use crate::tsconfig_json::{StatedJsx, TSConfigJSON};
@@ -296,11 +294,6 @@ fn with_suffix_in<'b>(
     path.set(name).ok()?;
     path.extend_from_slice(suffix).ok()?;
     Some(path)
-}
-
-/// The spelling under which `read_dir_info` keeps an absolute path. On Windows, code can write `/` in the name of its file.
-fn normalize_for_dir_cache(path: &[u8]) -> Option<Vec<u8>> {
-    cfg!(windows).then(|| bun_paths::Path::resolve(&[path]).to_vec())
 }
 
 /// The path that `specifier` spells. As in Node, `import` takes a URL, where `\` is `/` after the name of the package, and `require` takes a path.
@@ -480,7 +473,7 @@ pub struct Resolver<'a> {
     /// What the executable was searched for and doesn't contain, which stays the same while it runs.
     packages_not_in_executable: bun_collections::StringHashMap<PackageLookup>,
 
-    /// What the folders were like when `bust_dir_cache_if_changed` was last called for them.
+    /// What the folders were like when `note_folder_version` was last called for them.
     folder_versions: bun_collections::StringHashMap<FolderVersion>,
 
     /// See `note_stated_jsx`.
@@ -492,55 +485,25 @@ pub struct Resolver<'a> {
 
 /// Differs once an entry was added to a folder or removed from it.
 #[derive(Copy, Clone, PartialEq, Eq)]
-enum FolderVersion {
-    Settled {
-        device: u64,
-        inode: u64,
-        changed: (i64, i64),
-    },
-    /// Also differs once the text of the package.json does.
-    Hashed(u64),
+struct FolderVersion {
+    device: u64,
+    inode: u64,
+    changed: (i64, i64),
 }
 
 impl FolderVersion {
-    fn read(path: &[u8]) -> Option<Self> {
-        Self::read_settled(path).or_else(|| Self::read_hashed(path))
-    }
-
-    /// What a bust throws away is never freed, so a folder whose time does not tell is compared by what it holds.
-    fn read_hashed(path: &[u8]) -> Option<Self> {
-        let dir = bun_sys::Dir::open(path).ok()?;
-        // Without `O_NONBLOCK`, opening a named pipe waits for a writer.
-        let flags = bun_sys::O::RDONLY | bun_sys::O::NONBLOCK;
-        let package_json = (dir.open_file(b"package.json", flags, 0).ok())
-            .filter(|file| matches!(file.kind(), Ok(bun_sys::EntryKind::File)))
-            .and_then(|file| file.read_to_end().ok())
-            .unwrap_or_default();
-        let mut hash = bun_hash::XxHash64::hash(0, &package_json);
-        let mut entries = bun_sys::iterate_dir(dir.fd());
-        while let Some(entry) = entries.next().ok()? {
-            let seed = (entry.ino << 8) | entry.kind() as u64;
-            // A sum, since the order of a listing can change.
-            hash = hash.wrapping_add(bun_hash::XxHash64::hash(seed, entry.name.slice_u8()));
-        }
-        Some(Self::Hashed(hash))
-    }
-
     /// `None` also if the folder has just changed: its next change could have the same time.
-    fn read_settled(path: &[u8]) -> Option<Self> {
+    fn read(path: &[u8]) -> Option<Self> {
         /// More than the resolution of the times of any file system.
         const SETTLING_TIME: std::time::Duration = std::time::Duration::from_secs(3);
-        let path = bun_core::ZBox::from_bytes(path);
-        #[cfg(windows)]
-        let stat = bun_sys::windows::stat_folder_with_exact_times(&path)?;
-        #[cfg(not(windows))]
-        let stat = bun_sys::stat(&path).ok()?;
+        let stat = bun_sys::stat(&bun_core::ZBox::from_bytes(path)).ok()?;
         let stat = bun_sys::PosixStat::init(&stat);
         let changed = stat.ctime();
+        // On Windows, FAT and exFAT keep no such time. They answer the year 1601, which is negative.
         let settled_at = std::time::Duration::from_secs(u64::try_from(changed.sec).ok()?)
             .saturating_add(SETTLING_TIME);
         let now = std::time::UNIX_EPOCH.elapsed().ok()?;
-        (settled_at < now).then_some(Self::Settled {
+        (settled_at < now).then_some(Self {
             device: stat.dev,
             inode: stat.ino,
             changed: (changed.sec, changed.nsec),
@@ -1866,7 +1829,15 @@ impl<'a> Resolver<'a> {
                         }
                     }
 
-                    let symlink = Fs::FilenameStore::instance().append_slice(&real_path)?;
+                    let entries_map = self.rfs().entries.lock();
+                    // Another thread can have busted `dir`. Its successor has the same entries.
+                    let symlink = match self.dir_cache.get(dir.abs_path) {
+                        Some(cached) if core::ptr::eq(cached, dir) => {
+                            query.entry().set_symlink(&real_path)?
+                        }
+                        _ => Fs::FilenameStore::instance().append_slice(&real_path)?,
+                    };
+                    drop(entries_map);
                     if let Some(debug) = self.debug_logs.as_mut() {
                         debug.add_note_fmt(format_args!(
                             "Resolved symlink \"{}\" to \"{}\"",
@@ -1874,7 +1845,6 @@ impl<'a> Resolver<'a> {
                             bstr::BStr::new(path.text())
                         ));
                     }
-                    query.entry().set_symlink(Interned::from_static(symlink));
                     if !result.file_fd.is_valid() && store_fd {
                         result.file_fd = query.entry().fd();
                     }
@@ -2481,23 +2451,26 @@ impl<'a> Resolver<'a> {
 
     /// Bust the directory cache for the given path, which may end in a separator.
     pub fn bust_dir_cache(&mut self, path: &[u8]) -> bool {
-        // The folder can go back to that version after it was read in another.
-        _ = (self.folder_versions).remove(bun_paths::without_trailing_sep(path));
         Self::bust_dir_cache_in(self.rfs(), path)
     }
 
     /// [`Self::bust_dir_cache`], unless the folder has the same entries as at the last call.
     pub fn bust_dir_cache_if_changed(&mut self, path: &[u8]) -> bool {
         let path = bun_paths::without_trailing_sep(path);
+        self.note_folder_version(path) && self.bust_dir_cache(path)
+    }
+
+    /// Whether the folder can have other entries than at the last call. Then the caller has to bust it.
+    fn note_folder_version(&mut self, path: &[u8]) -> bool {
         let version = FolderVersion::read(path);
         if version.is_some() && self.folder_versions.get(path) == version.as_ref() {
             return false;
         }
-        let busted = self.bust_dir_cache(path);
-        if let Some(version) = version {
-            self.folder_versions.put(path, version);
+        match version {
+            Some(version) => self.folder_versions.put(path, version),
+            None => _ = self.folder_versions.remove(path),
         }
-        busted
+        true
     }
 
     /// For a package that was not found from `source_dir`: whether it was installed after the folders around it were read.
@@ -2520,9 +2493,10 @@ impl<'a> Resolver<'a> {
             Some(name) if !name.is_empty() => name,
             _ => return false,
         };
-        let normalized = normalize_for_dir_cache(source_dir);
-        let source_dir =
-            bun_paths::without_trailing_sep(normalized.as_deref().unwrap_or(source_dir));
+        // As `dir_info_cached_maybe_log` spells it.
+        #[cfg(windows)]
+        let source_dir = &bun_paths::Path::resolve(&[self.fs().top_level_dir(), source_dir]);
+        let source_dir = bun_paths::without_trailing_sep(source_dir);
         let Some(folder) = self.find_folder_with_package(source_dir, name) else {
             return false;
         };
@@ -2531,16 +2505,26 @@ impl<'a> Resolver<'a> {
             // It may have been read while it was being installed.
             return self.bust_dir_cache_if_changed(package.as_bytes());
         }
-        let mut busted = false;
-        for source in bun_paths::ancestors(source_dir).take_while(|it| it.len() >= folder.len()) {
-            busted |= self.bust_dir_cache(source);
-        }
         let requested = bun_paths::Path::resolve(&[folder, b"node_modules", &path]);
         let modules = bun_paths::Path::resolve(&[folder, b"node_modules"]);
-        for wanted in
-            bun_paths::ancestors(requested.as_bytes()).take_while(|it| it.len() >= modules.len())
-        {
-            busted |= self.bust_dir_cache(wanted);
+        let around = || {
+            let sources =
+                bun_paths::ancestors(source_dir).take_while(|it| it.len() >= folder.len());
+            let wanted =
+                bun_paths::ancestors(&requested).take_while(|it| it.len() >= modules.len());
+            sources.chain(wanted)
+        };
+        // A `source_dir` that does not exist and a package that cannot be read come here at each call.
+        let mut is_outdated = false;
+        for it in around() {
+            is_outdated |= self.is_dir_cache_outdated(it);
+        }
+        if !is_outdated {
+            return false;
+        }
+        let mut busted = false;
+        for it in around() {
+            busted |= self.bust_dir_cache(it);
         }
         busted
     }
@@ -2576,9 +2560,7 @@ impl<'a> Resolver<'a> {
 
     /// Whether the caches know `package`, which lies in the `node_modules` of `folder`, and lead there from `source_dir`.
     fn finds_package_folder(&mut self, source_dir: &[u8], folder: &[u8], package: &[u8]) -> bool {
-        // `createRequire()` takes a folder that does not exist.
-        let mut around =
-            bun_paths::ancestors(source_dir).find_map(|it| self.read_dir_info_ignore_error(it));
+        let mut around = self.read_dir_info_ignore_error(source_dir);
         while let Some(info) = around
             && bun_paths::without_trailing_sep(info.abs_path) != folder
         {
@@ -2588,12 +2570,26 @@ impl<'a> Resolver<'a> {
             && self.read_dir_info_ignore_error(package).is_some()
     }
 
+    /// Whether reading `path` again can make a difference. Then the caller has to bust it.
+    fn is_dir_cache_outdated(&mut self, path: &[u8]) -> bool {
+        let Some(info) = self.read_dir_info_ignore_error(path) else {
+            return (self.rfs().open_dir(path).map(bun_sys::Dir::from_fd)).is_ok();
+        };
+        let has_lost_parent = bun_paths::dirname(path).is_some_and(|parent| {
+            !(info.parent.zip(self.dir_cache.get(parent))).is_some_and(|(a, b)| core::ptr::eq(a, b))
+        });
+        self.note_folder_version(path) || has_lost_parent
+    }
+
     /// [`Self::bust_dir_cache`] without a resolver: both caches are process-wide.
     pub fn bust_dir_cache_in(fs: &Fs::file_system::RealFS, path: &[u8]) -> bool {
         let path = bun_paths::without_trailing_sep(path);
         Self::assert_valid_cache_key(path);
-        let first_bust = fs.bust_entries_cache(path);
+        // One critical section: while a `DirInfo` is cached, its listing has not been busted.
+        let mut entries_map = fs.entries.lock();
+        let first_bust = entries_map.remove(path);
         let second_bust = DirInfo::hash_map_instance().remove(path);
+        drop(entries_map);
         bun_core::scoped_log!(
             ResolverDev,
             "Bust {} = {}, {}",
@@ -2629,8 +2625,6 @@ impl<'a> Resolver<'a> {
 
     /// The first dependency of the package of `file` makes a "node_modules" that its `DirInfo` lacks.
     fn bust_dir_cache_for_new_node_modules(&mut self, file: &[u8]) -> bool {
-        let normalized = normalize_for_dir_cache(file);
-        let file = normalized.as_deref().unwrap_or(file);
         let cached = self.dir_cache.get_or_put(bun_paths::dirname_or_root(file));
         let dirs = core::iter::successors(cached.value(), |dir| dir.parent);
         let Some(package) = (dirs.clone())
@@ -3167,7 +3161,7 @@ impl<'a> Resolver<'a> {
                                 // outlives this frame.
                                 let interned = Fs::file_system::DirnameStore::instance()
                                     .append_slice(import_path)
-                                    .expect("unreachable");
+                                    .unwrap_or_oom();
                                 let mut path = Fs::Path::init(interned);
                                 path.is_disabled = true;
                                 *out = MatchResult {
@@ -3399,12 +3393,6 @@ impl<'a> Resolver<'a> {
         let mut entries_map = self.rfs().entries.lock();
         let mut cached_dir_entry_result = entries_map.get_or_put(dir_path);
 
-        // NOTE: always assigned by either the cached-hit arm or the
-        // `needs_iter` block below; null-init so rustc accepts the proof.
-        let mut dir_entries_option: *mut Fs::file_system::real_fs::EntriesOption =
-            core::ptr::null_mut();
-        let mut needs_iter = true;
-        let mut in_place: Option<*mut Fs::file_system::DirEntry> = None;
         let open_dir = match bun_sys::open_dir_for_iteration(FD::cwd(), dir_path) {
             Ok(d) => d,
             Err(err) => {
@@ -3419,94 +3407,23 @@ impl<'a> Resolver<'a> {
         };
         let close_dir = bun_sys::CloseOnDrop::new(open_dir);
 
-        if let Some(cached_entry) = entries_map.at_index(cached_dir_entry_result.index) {
-            if let Fs::file_system::real_fs::EntriesOption::Entries(entries) = cached_entry {
-                if !entries.is_stale_for(self.generation) {
-                    dir_entries_option = cached_entry;
-                    needs_iter = false;
-                } else {
-                    in_place = Some(std::ptr::from_mut(*entries));
+        let dir_entries_option =
+            match entries_map.fresh_listing(&cached_dir_entry_result, self.generation) {
+                Some(cached) => cached,
+                None => {
+                    let listing = entries_map.read_listing(
+                        &mut cached_dir_entry_result,
+                        dir_path,
+                        self.generation,
+                        open_dir,
+                        self.store_fd,
+                    )?;
+                    if self.store_fd {
+                        let _stored = close_dir.into_raw();
+                    }
+                    listing
                 }
-            }
-        }
-
-        if needs_iter {
-            // SAFETY: (block-wide) `in_place`/`dir_entries_ptr`/`dir_entries_option` point to slots
-            // in `rfs.entries` (BSSMap singleton) or a fresh leaked Box; both outlive this fn and
-            // are accessed under its lock.
-            let mut new_entry = Fs::file_system::DirEntry::init(
-                if let Some(existing) = in_place {
-                    // SAFETY: see block-wide note above.
-                    unsafe { &*existing }.dir
-                } else {
-                    Fs::file_system::DirnameStore::instance()
-                        .append_slice(dir_path)
-                        .expect("unreachable")
-                },
-                self.generation,
-            );
-
-            // Pre-size `data` so the per-entry inserts below skip the
-            // 1→2→4→…→N hashbrown rehash cascade from an empty table. 64
-            // covers a typical node_modules package dir; larger dirs still
-            // rehash from there (cheap relative to starting at 0).
-            new_entry.data.reserve(64);
-
-            let mut dir_iterator = bun_sys::iterate_dir(open_dir);
-            // Hoist the `FilenameStore` singleton resolve out of the per-entry loop
-            // (see `DirEntry::add_entry` doc-comment) and reuse the appender state.
-            let mut filename_store = FilenameStoreAppender::new();
-            while let Ok(Some(_value)) = dir_iterator.next() {
-                new_entry
-                    .add_entry_with_store(
-                        // SAFETY: see block-wide note above.
-                        in_place.map(|existing| unsafe { &mut (*existing).data }),
-                        &_value,
-                        &mut filename_store,
-                    )
-                    .expect("unreachable");
-            }
-            if let Some(existing) = in_place {
-                // SAFETY: see block-wide note above.
-                // NOTE: `StringHashMap` (std::HashMap newtype)
-                // has no separate `clear_and_free`; `clear()` drops all entries.
-                unsafe { &mut *existing }.data.clear();
-            }
-
-            if self.store_fd {
-                new_entry.fd = close_dir.into_raw();
-            }
-            // NOTE: see `dir_info_cached_maybe_log` — `DirEntry.data` holds a `NonNull`,
-            // so a zeroed slot is UB; box `new_entry` directly for the fresh case.
-            let dir_entries_ptr = match in_place {
-                Some(p) => {
-                    // SAFETY: dir_entries_ptr is a live BSSMap slot (`in_place`).
-                    unsafe { *p = new_entry };
-                    p
-                }
-                None => bun_core::heap::into_raw(Box::new(new_entry)),
             };
-
-            bun_core::scoped_log!(
-                crate::fs_full::Fs,
-                "readdir({}, {}) = {}",
-                open_dir,
-                bstr::BStr::new(dir_path),
-                // SAFETY: `dir_entries_ptr` is a live BSSMap slot (`in_place`) or a freshly
-                // boxed entry (see block-wide note above).
-                unsafe { (*dir_entries_ptr).data.count() },
-            );
-
-            dir_entries_option = entries_map
-                .put(
-                    &mut cached_dir_entry_result,
-                    Fs::file_system::real_fs::EntriesOption::Entries(
-                        // SAFETY: `dir_entries_ptr` is a live BSSMap slot (`in_place`) or a freshly boxed entry.
-                        unsafe { &mut *dir_entries_ptr },
-                    ),
-                )
-                .expect("unreachable");
-        }
 
         // SAFETY: ARENA — `dir_entries_option` is a slot in `rfs.entries` (BSSMap) and
         // outlives the resolver. Hoist the `&'static [u8] dir` read out so no `&EntriesOption`
@@ -3721,14 +3638,7 @@ impl<'a> Resolver<'a> {
 
                 let absolute_out_path: &[u8] = entry_query
                     .entry()
-                    .abs_path_or_fill(|| {
-                        Interned::from_static(
-                            self.fs()
-                                .dirname_store
-                                .append_slice(abs_esm_path)
-                                .expect("unreachable"),
-                        )
-                    })
+                    .abs_path_or_fill(|| abs_esm_path)
                     .as_bytes();
 
                 *out = MatchResult {
@@ -3857,14 +3767,9 @@ impl<'a> Resolver<'a> {
         query: &crate::fs::EntryLookup,
         out: &mut MatchResult,
     ) -> bool {
-        let Ok(abs_path) = query.entry().abs_path_or_try_fill(|| {
-            Ok::<_, ()>(Interned::from_static(
-                self.fs()
-                    .dirname_store
-                    .append_slice(&query.entry().build_abs_path().ok_or(())?)
-                    .expect("unreachable"),
-            ))
-        }) else {
+        let Some(abs_path) =
+            (query.entry()).abs_path_or_try_fill(|| query.entry().build_abs_path())
+        else {
             return false;
         };
         let abs_path: &[u8] = abs_path.as_bytes();
@@ -3927,20 +3832,14 @@ impl<'a> Resolver<'a> {
         file: &[u8],
         contents: Vec<u8>,
     ) -> Option<Box<TSConfigJSON>> {
-        // The file name needs to be persistent because it can have errors
-        // and if those errors need to print the filename
-        // then it will be undefined memory if we parse another tsconfig.json later
-        let key_path = self
-            .fs()
-            .dirname_store
-            .append_slice(file)
-            .expect("unreachable");
-
         // `TSConfigJSON` owns copies of every field, so the bytes drop with `source`.
-        let source = bun_ast::Source::init_path_string_owned(key_path, contents);
+        let source = bun_ast::Source::init_path_string_owned(file, contents);
         let file_dir = source.path.source_dir();
 
-        let mut result = TSConfigJSON::parse(self.log, &source, &mut self.caches.json)?;
+        let result = TSConfigJSON::parse(self.log, &source, &mut self.caches.json);
+        // It tells sources apart by their addresses, which the next one can have.
+        self.log.line_column_tracker.set(None);
+        let mut result = result?;
 
         // `baseUrl` can be longer than a path buffer. Joins against it are checked, so a long one never matches.
         let in_file_dir = |path: &[u8]| -> Box<[u8]> {
@@ -3987,6 +3886,7 @@ impl<'a> Resolver<'a> {
         file: &[u8],
         dirname_fd: FD,
         package_id: Option<Install::PackageID>,
+        last: Option<&'static PackageJSON>,
     ) -> Option<&'static PackageJSON> {
         use crate::package_json::{IncludeDependencies, IncludeScripts};
         // NOTE: `IncludeDependencies` is a
@@ -3997,6 +3897,7 @@ impl<'a> Resolver<'a> {
         } else {
             IncludeScripts::IgnoreScripts
         };
+        let known_path = last.map(|last| last.source.path.text);
         let pkg = if ALLOW_DEPENDENCIES {
             PackageJSON::parse::<{ IncludeDependencies::Local }>(
                 self,
@@ -4004,6 +3905,7 @@ impl<'a> Resolver<'a> {
                 dirname_fd,
                 package_id,
                 include_scripts,
+                known_path,
             )
         } else {
             PackageJSON::parse::<{ IncludeDependencies::None }>(
@@ -4012,11 +3914,15 @@ impl<'a> Resolver<'a> {
                 dirname_fd,
                 package_id,
                 include_scripts,
+                known_path,
             )
         };
         let pkg = pkg?;
 
-        Some(intern_package_json(pkg))
+        Some(match last {
+            Some(last) if last.is_same_as(&pkg) => last,
+            _ => intern_package_json(pkg),
+        })
     }
 
     fn dir_info_cached(&mut self, path: &[u8]) -> crate::CrateResult<Option<DirInfoRef>> {
@@ -4126,10 +4032,18 @@ impl<'a> Resolver<'a> {
         // in-bounds of the `MAX_PATH_BYTES` buffer, which outlives this fn.
         let path: &mut [u8] = &mut dir_info_uncached_path_buf[..input_path_len + 1];
 
+        // `DirEntry::dir` may lack the separator, and a `DirInfo` takes no memory only if it is spelled as before.
+        let last_path = |result: &allocators::OnceResult<DirInfo::DirInfo>| {
+            (self.dir_cache.removed_value(result))
+                .map(|busted| busted.abs_path)
+                .filter(|path| path.ends_with(&[SEP]))
+                .unwrap_or_default()
+        };
+
         queue[0].write(DirEntryResolveQueueItem {
+            safe_path: last_path(&top_result),
             result: top_result,
             path_len: input_path_len,
-            safe_path: b"",
             fd: FD::INVALID,
         });
 
@@ -4152,15 +4066,17 @@ impl<'a> Resolver<'a> {
             }
             let slot = queue[i].write(DirEntryResolveQueueItem {
                 path_len: top.len(),
+                safe_path: last_path(&result),
                 result,
-                safe_path: b"",
                 fd: FD::INVALID,
             });
 
             if let Some(top_entry) = entries_map.get(top) {
                 match top_entry {
                     Fs::file_system::real_fs::EntriesOption::Entries(entries) => {
-                        slot.safe_path = entries.dir;
+                        if slot.safe_path.is_empty() {
+                            slot.safe_path = entries.dir;
+                        }
                         slot.fd = entries.fd;
                     }
                     Fs::file_system::real_fs::EntriesOption::Err(err) => {
@@ -4373,107 +4289,19 @@ impl<'a> Resolver<'a> {
 
             let mut cached_dir_entry_result = entries_map.get_or_put(dir_path);
 
-            let mut dir_entries_option: *mut Fs::file_system::real_fs::EntriesOption =
-                core::ptr::null_mut();
-            let mut needs_iter = true;
-            let mut in_place: Option<*mut Fs::file_system::DirEntry> = None;
-
-            if let Some(cached_entry) = entries_map.at_index(cached_dir_entry_result.index) {
-                if let Fs::file_system::real_fs::EntriesOption::Entries(entries) = cached_entry {
-                    if !entries.is_stale_for(self.generation) {
-                        dir_entries_option = cached_entry;
-                        needs_iter = false;
-                    } else {
-                        in_place = Some(std::ptr::from_mut(*entries));
-                    }
-                }
-            }
-
-            if needs_iter {
-                // SAFETY: (block-wide) `in_place`/`dir_entries_ptr`/`dir_entries_option` point to
-                // slots in `rfs.entries` (BSSMap singleton) or a fresh leaked Box; both outlive this
-                // fn and are accessed under its lock.
-                let mut new_entry = Fs::file_system::DirEntry::init(
-                    if let Some(existing) = in_place {
-                        // SAFETY: see block-wide note above.
-                        unsafe { &*existing }.dir
-                    } else {
-                        Fs::file_system::DirnameStore::instance()
-                            .append_slice(dir_path)
-                            .expect("unreachable")
-                    },
-                    self.generation,
-                );
-
-                // Pre-size `data` so the per-entry inserts below skip the
-                // 1→2→4→…→N hashbrown rehash cascade from an empty table. 64
-                // covers a typical node_modules package dir; larger dirs
-                // still rehash from there (cheap relative to starting at 0).
-                new_entry.data.reserve(64);
-
-                // A permission-denied ancestor has no fd to enumerate; its
-                // entry set stays empty.
-                if open_dir.is_valid() {
-                    let mut dir_iterator = bun_sys::iterate_dir(open_dir);
-                    // NOTE: `WrappedIterator::next` returns
-                    // `Result<Option<IteratorResult>>`, so use `?`-style break-on-error.
-                    // Hoist the `FilenameStore` singleton resolve out of the per-entry loop
-                    // (see `DirEntry::add_entry` doc-comment) and reuse the appender state.
-                    let mut filename_store = FilenameStoreAppender::new();
-                    loop {
-                        let _value = match dir_iterator.next() {
-                            Ok(Some(v)) => v,
-                            Ok(None) => break,
-                            Err(_) => break,
-                        };
-                        new_entry
-                            .add_entry_with_store(
-                                // SAFETY: see block-wide note above.
-                                in_place.map(|existing| unsafe { &mut (*existing).data }),
-                                &_value,
-                                &mut filename_store,
-                            )
-                            .expect("unreachable");
-                    }
-                }
-                if let Some(existing) = in_place {
-                    // SAFETY: see block-wide note above.
-                    // NOTE: bun_collections::StringHashMap exposes `clear`, which drops all entries.
-                    unsafe { &mut *existing }.data.clear();
-                }
-                new_entry.fd = if self.store_fd { open_dir } else { FD::INVALID };
-                // NOTE: `DirEntry.data` is a `HashMap`
-                // (`NonNull` inside), so a zeroed slot is UB and `*ptr = new_entry` would drop it.
-                // Box `new_entry` directly for the fresh case; assign-into only for `in_place`.
-                let dir_entries_ptr = match in_place {
-                    Some(p) => {
-                        // SAFETY: dir_entries_ptr is a live BSSMap slot (`in_place`).
-                        unsafe { *p = new_entry };
-                        p
-                    }
-                    None => bun_core::heap::into_raw(Box::new(new_entry)),
+            let dir_entries_option =
+                match entries_map.fresh_listing(&cached_dir_entry_result, self.generation) {
+                    Some(cached) => cached,
+                    // A permission-denied ancestor has no fd to enumerate; its
+                    // entry set stays empty.
+                    None => entries_map.read_listing(
+                        &mut cached_dir_entry_result,
+                        dir_path,
+                        self.generation,
+                        open_dir,
+                        self.store_fd,
+                    )?,
                 };
-                // NOTE (Stacked Borrows): log BEFORE `entries.put` stores the
-                // `&'static mut DirEntry` — a later read through the parent raw
-                // pointer would pop that reference's Unique tag (the ordering
-                // is unobservable).
-                bun_core::scoped_log!(
-                    crate::fs_full::Fs,
-                    "readdir({}, {}) = {}",
-                    open_dir,
-                    bstr::BStr::new(dir_path),
-                    // SAFETY: `dir_entries_ptr` is a live BSSMap slot (`in_place`) or a
-                    // freshly boxed entry (see block-wide note above).
-                    unsafe { (*dir_entries_ptr).data.count() },
-                );
-                dir_entries_option = entries_map.put(
-                    &mut cached_dir_entry_result,
-                    Fs::file_system::real_fs::EntriesOption::Entries(
-                        // SAFETY: `dir_entries_ptr` is a live BSSMap slot (`in_place`) or a freshly boxed entry.
-                        unsafe { &mut *dir_entries_ptr },
-                    ),
-                )?;
-            }
 
             top_parent = Some(self.dir_info_uncached(
                 &mut entries_map,
@@ -4936,15 +4764,8 @@ impl<'a> Resolver<'a> {
         };
         if let Some((Some(lookup), dirname_fd)) = looked_up {
             if lookup.entry().kind(self.rfs(), self.store_fd) == Fs::file_system::EntryKind::File {
-                let Ok(out_buf) = lookup.entry().abs_path_or_try_fill(|| {
-                    let parts = [dir_info.abs_path, base];
-                    let out_buf_ = abs_path_in(bufs!(index), &parts).ok_or(())?;
-                    Ok::<_, ()>(Interned::from_static(
-                        self.fs()
-                            .dirname_store
-                            .append_slice(out_buf_)
-                            .expect("unreachable"),
-                    ))
+                let Some(out_buf) = lookup.entry().abs_path_or_try_fill(|| {
+                    abs_path_in(bufs!(index), &[dir_info.abs_path, base]).map(|path| &**path)
                 }) else {
                     return MatchStatus::NotFound;
                 };
@@ -5346,16 +5167,8 @@ impl<'a> Resolver<'a> {
                     debug.add_note_fmt(format_args!("Found file \"{}\" ", bstr::BStr::new(base)));
                 }
 
-                let Ok(abs_path) = query.entry().abs_path_or_try_fill(|| {
-                    Ok::<_, ()>(Interned::from_static(
-                        this.fs()
-                            .dirname_store
-                            .append_slice(&query.entry().build_abs_path().ok_or(())?)
-                            .expect("unreachable"),
-                    ))
-                }) else {
-                    return None;
-                };
+                let abs_path =
+                    (query.entry()).abs_path_or_try_fill(|| query.entry().build_abs_path())?;
 
                 // The listing ignores case, so the test is made on what it answers.
                 let is_outfile_of_build = this.outfile_of_build.is_some_and(|outfile| {
@@ -5434,10 +5247,7 @@ impl<'a> Resolver<'a> {
                                     .abs_path_or_fill(|| {
                                         let mut path = bun_paths::Path::from(query.entry().dir);
                                         path.push(file_name);
-                                        let store = &this.fs().filename_store;
-                                        Interned::from_static(
-                                            store.append_slice(&path).expect("unreachable"),
-                                        )
+                                        path
                                     })
                                     .as_bytes(),
                                 dirname_fd: ts_dirname_fd,
@@ -5498,17 +5308,7 @@ impl<'a> Resolver<'a> {
 
                 // now that we've found it, we allocate it.
                 return Some(LoadResult {
-                    path: query
-                        .entry()
-                        .abs_path_or_fill(|| {
-                            Interned::from_static(
-                                self.fs()
-                                    .dirname_store
-                                    .append_slice(path)
-                                    .expect("unreachable"),
-                            )
-                        })
-                        .as_bytes(),
+                    path: query.entry().abs_path_or_fill(|| path).as_bytes(),
                     dirname_fd,
                     file_fd: query.entry().fd(),
                 });
@@ -5540,6 +5340,15 @@ impl<'a> Resolver<'a> {
             };
         }
 
+        let busted = self.dir_cache.removed_value(result);
+        // The JSON parser puts nodes in the thread's store, which only the next transpile resets.
+        let parses_again = busted.is_some()
+            && [&b"package.json"[..], b"tsconfig.json", b"jsconfig.json"]
+                .into_iter()
+                .any(|name| entries!().has_comptime_query(name));
+        let arena = parses_again.then(bun_alloc::Arena::new);
+        let mut ast_memory = arena.as_ref().map(bun_ast::ASTMemoryAllocator::borrowing);
+        let _ast_scope = ast_memory.as_mut().map(bun_ast::ASTMemoryAllocator::enter);
         let mut info = DirInfo::DirInfo {
             abs_path: path,
             // .abs_real_path = path,
@@ -5625,12 +5434,7 @@ impl<'a> Resolver<'a> {
                         } else if !parent_.abs_real_path.is_empty()
                             && let Some(joined) = Fs::join_dir_entry(parent_.abs_real_path, base)
                         {
-                            // this might leak a little i'm not sure
-                            symlink = self
-                                .fs()
-                                .dirname_store
-                                .append_slice(&joined)
-                                .expect("unreachable");
+                            symlink = lookup.entry().set_symlink(&joined)?;
 
                             if let Some(logs) = self.debug_logs.as_mut() {
                                 let mut buf = Vec::new();
@@ -5642,7 +5446,6 @@ impl<'a> Resolver<'a> {
                                 );
                                 logs.add_note(buf);
                             }
-                            lookup.entry().set_symlink(Interned::from_static(symlink));
                             info.abs_real_path = symlink;
                         }
                     }
@@ -5661,6 +5464,7 @@ impl<'a> Resolver<'a> {
                 if lookup.entry().kind(self.rfs(), self.store_fd)
                     == Fs::file_system::EntryKind::File
                 {
+                    let last = busted.and_then(|busted| busted.package_json);
                     // A package in the global cache has a `package_id`, and keeps it even if its
                     // tarball shipped a `node_modules` folder.
                     info.package_json = if self.use_package_manager()
@@ -5675,6 +5479,7 @@ impl<'a> Resolver<'a> {
                                 FD::INVALID
                             },
                             package_id,
+                            last,
                         )
                     } else {
                         self.parse_package_json::<false>(
@@ -5685,6 +5490,7 @@ impl<'a> Resolver<'a> {
                                 FD::INVALID
                             },
                             None,
+                            last,
                         )
                     };
 
@@ -5758,8 +5564,15 @@ impl<'a> Resolver<'a> {
                     {
                         tsconfig.name_jsx_files_by_real_path();
                     }
-                    // A leaked Box, interned into DirInfo: it outlives the resolver.
-                    info.tsconfig_json = tsconfig.map(|it| &*Box::leak(it));
+                    let last = busted.and_then(|busted| busted.tsconfig_json);
+                    info.tsconfig_json = tsconfig.map(|it| match last {
+                        Some(last) if *last == *it => {
+                            TSConfigJSON::destroy(it);
+                            last
+                        }
+                        // A leaked Box, interned into DirInfo: it outlives the resolver.
+                        _ => &*Box::leak(it),
+                    });
                     info.enclosing_tsconfig_json = info.tsconfig_json;
                 });
             }

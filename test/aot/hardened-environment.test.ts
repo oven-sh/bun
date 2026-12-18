@@ -91,6 +91,7 @@ const harmlessValues: Record<string, string> = {
   jsThreadsKeptApart: "2",
   jsThreadStacksPerCarrier: "0",
   jsThreadStealDelay: "5",
+  jsThreadErrorDeadline: "1000",
   jsThreadTimeSlice: "2000",
   largeHeapSize: String(2 ** 24),
   logJSThreadScheduler: "0",

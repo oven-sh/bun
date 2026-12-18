@@ -4109,22 +4109,26 @@ test("a mock reaches importers through many levels as fast as through one", asyn
     files[`${name}-a.test.mjs`] = `
       import { expect, test } from "bun:test";
 
-      test("loads the real modules", async () => {
-        const times = (globalThis.times ??= { deep: [], wide: [], ratio: () => Math.min(...times.deep) / Math.min(...times.wide) });
-        // About 2.5, and over 30 in a release build that searches for each level.
-        times.areClose = times.deep.length >= 3 && times.ratio() < 8;
-        if (times.areClose) return;
+      const times = (globalThis.times ??= { deep: [], wide: [], ratio: () => Math.min(...times.deep) / Math.min(...times.wide) });
+      // About 2.5, and over 30 in a release build that searches for each level.
+      times.areClose = times.deep.length >= 3 && times.ratio() < 8;
+      let values = ["real", "real", "real"];
+      // Loading isn't measured, so it isn't done in a test, which has a time limit.
+      if (!times.areClose) {
         const { value } = await import("./deep0.mjs");
         const { v0, v${count - 1} } = await import("./wide-all.mjs");
-        expect([value, v0, v${count - 1}]).toEqual(["real", "real", "real"]);
+        values = [value, v0, v${count - 1}];
+      }
+      test("loads the real modules", () => {
+        expect(values).toEqual(["real", "real", "real"]);
       });
     `;
     files[`${name}-b.test.mjs`] = `
       import { expect, mock, test } from "bun:test";
 
-      test("mocks them", async () => {
-        const { times } = globalThis;
-        if (times.areClose) return;
+      const { times } = globalThis;
+      let values = ["mocked", "mocked", "mocked"];
+      if (!times.areClose) {
         for (const name of ["deep", "wide"]) {
           const start = performance.now();
           mock.module(\`./\${name}.mjs\`, () => ({ value: "mocked" }));
@@ -4132,7 +4136,10 @@ test("a mock reaches importers through many levels as fast as through one", asyn
         }
         const { value } = await import("./deep0.mjs");
         const { v0, v${count - 1} } = await import("./wide-all.mjs");
-        expect([value, v0, v${count - 1}]).toEqual(["mocked", "mocked", "mocked"]);
+        values = [value, v0, v${count - 1}];
+      }
+      test("mocks them", () => {
+        expect(values).toEqual(["mocked", "mocked", "mocked"]);
       });
     `;
   }

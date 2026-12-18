@@ -687,3 +687,28 @@ test.concurrent.each([
     console.log(list.length === 2);`);
   expect(result).toMatchObject({ missed: [], run: passed });
 });
+
+test.concurrent.each([
+  // The engine makes the reason.
+  `const { promise, resolve } = Promise.withResolvers(); resolve(promise); await promise.catch(carry);`,
+  `const inner = Promise.resolve(); inner.constructor = 1; await Promise.resolve(inner).catch(carry);`,
+  `await Promise.resolve(Object.create(Promise.prototype)).catch(carry);`,
+  `await Promise.resolve(Promise.prototype).catch(carry);`,
+  `carry((await Promise.allSettled([{ then: Promise.prototype.then }]))[0].reason);`,
+  `await Promise.any([{ then: Promise.prototype.then }]).catch(error => carry(error.errors[0]));`,
+  `await Promise.resolve(new Thread(() => Thread.restrict({})).join()).catch(carry);`,
+  `carry((await Promise.allSettled([new Thread(() => Thread.restrict({})).join()]))[0].reason);`,
+  // A promise that is no thenable is the value.
+  `carry(await Object.setPrototypeOf(Promise.resolve(), null));`,
+  `const inner = Promise.resolve(); inner.then = undefined; await (async () => inner)().then(carry);`,
+  `const inner = Promise.resolve(); inner["THEN".toLowerCase()] = 1; await (async () => inner)().then(carry);`,
+])("what a promise is settled with can carry an object: %s", async body => {
+  const result = await analyze(`const list = []; let same;
+    const carry = it => { it.carried = list; same = it.carried; };
+    ${body}
+    const thread = new Thread(it => void (it[1] = 1), same); // shared
+    list[0] = 0; // shared
+    thread.join();
+    console.log(list.length === 2);`);
+  expect(result).toMatchObject({ missed: [], run: passed });
+});

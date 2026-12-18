@@ -2101,12 +2101,19 @@ impl PackageFiles<'_> {
                 ..*self
             }
             .install_into(destination_dir, method_, resolution_tag, owner);
-            if let failure @ InstallResult::Failure(_) = staged {
-                return failure;
-            }
-            if rename_staging_into_place(destination_dir.fd(), &staging, dest).is_ok() {
-                staging.keep();
-                return InstallResult::Success;
+            match staged {
+                InstallResult::Success => {
+                    if rename_staging_into_place(destination_dir.fd(), &staging, dest).is_ok() {
+                        staging.keep();
+                        return InstallResult::Success;
+                    }
+                }
+                // Only clonefile finds out here, not in `make_staging_dir`, that the folder can't be created.
+                InstallResult::Failure(reason)
+                    if cfg!(target_os = "macos")
+                        && reason.err == crate::Error::Sys(bun_errno::SystemErrno::EACCES)
+                        && !sys::exists_at(destination_dir, &staging) => {}
+                failure => return failure,
             }
         }
         // No staging (`Staging::Off`, `dest` is occupied, the rename is refused): link in place.

@@ -484,7 +484,7 @@ impl Watcher {
         file_path: &'a [u8],
         to_static: fn(&'a [u8]) -> Cow<'static, [u8]>,
         hash: HashType,
-    ) -> sys::Result<WatchItemIndex> {
+    ) -> sys::Result<()> {
         #[cfg(windows)]
         {
             let rel = bun_paths::is_parent_or_equal(self.top_level_dir(), file_path);
@@ -493,7 +493,7 @@ impl Watcher {
                     "Directory {} is not in the project directory and will not be watched\n",
                     bstr::BStr::new(file_path)
                 );
-                return Ok(NO_WATCH_ITEM);
+                return Ok(());
             }
         }
 
@@ -538,7 +538,7 @@ impl Watcher {
             #[cfg(any(target_os = "linux", target_os = "android"))]
             eventlist_index,
         });
-        Ok((state.watchlist.len() - 1) as WatchItemIndex)
+        Ok(())
     }
 
     // Below is platform-independent
@@ -623,7 +623,7 @@ impl Watcher {
         self.cwd
     }
 
-    pub fn add_directory(&self, file_path: &[u8], hash: HashType) -> sys::Result<WatchItemIndex> {
+    pub fn add_directory(&self, file_path: &[u8], hash: HashType) -> sys::Result<()> {
         self.add_directory_with(file_path, copy_path, hash)
     }
 
@@ -632,10 +632,11 @@ impl Watcher {
         file_path: &'a [u8],
         to_static: fn(&'a [u8]) -> Cow<'static, [u8]>,
         hash: HashType,
-    ) -> sys::Result<WatchItemIndex> {
+    ) -> sys::Result<()> {
         let state = &mut *self.state.lock();
         if let Some(index) = state.index_of(hash) {
-            return Ok(index);
+            state.keep(index);
+            return Ok(());
         }
         (state.watchlist)
             .ensure_unused_capacity(1)
@@ -715,10 +716,13 @@ impl Watcher {
         self.append_file(state, file, file_path, to_static, hash)
     }
 
-    /// Queues `index` for the next `flush_evictions`.
-    pub fn remove_at_index(&self, index: WatchItemIndex) {
-        debug_assert!(index != NO_WATCH_ITEM);
-        self.state.lock().evictions.append_assume_capacity(index);
+    /// Stops watching the item with `hash` after the next change, unless `add_directory` is called for it before that.
+    /// The watcher thread can be about to report events by their position in the list.
+    pub fn remove(&self, hash: HashType) {
+        let state = &mut *self.state.lock();
+        if let Some(index) = state.index_of(hash) {
+            let _ = state.evictions.append(index);
+        }
     }
 
     pub fn on_maybe_watch_directory(&self, file_path: &'static [u8]) {
@@ -792,6 +796,17 @@ impl State {
             .filter(|it| kinds.get(it.index as usize) == Some(&WatchItemKind::Directory))
             .map(|it| self.watchlist.items_file_path()[it.index as usize].to_vec())
             .collect()
+    }
+
+    /// Undoes [`Watcher::remove`].
+    fn keep(&mut self, index: WatchItemIndex) {
+        while let Some(at) = self.evictions.iter().position(|&it| it == index) {
+            if let Some(last) = self.evictions.pop()
+                && let Some(slot) = self.evictions.slice().get_mut(at)
+            {
+                *slot = last;
+            }
+        }
     }
 
     fn append_assume_capacity(&mut self, item: WatchItem) {
@@ -980,5 +995,107 @@ impl WatchItemColumns for WatchList {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn items_eventlist_index(&self) -> &[platform::EventListIndex] {
         self.items::<"eventlist_index", platform::EventListIndex>()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bun_sema_standalone as _;
+
+    struct IgnoresChanges;
+
+    impl WatcherContext for IgnoresChanges {
+        fn on_file_update(
+            &mut self,
+            _: &[WatchEvent],
+            _: &[&[u8]],
+            _: &WatchList,
+            _: &mut Evictions,
+        ) {
+        }
+        fn on_files_moved_or_created(&mut self, _: &[Vec<u8>]) {}
+        fn on_error(&mut self, _: sys::Error) {}
+    }
+
+    struct Folders {
+        watcher: OwnedWatcher,
+        root: std::path::PathBuf,
+    }
+
+    impl Folders {
+        fn new(test: &str, names: &[&str]) -> Folders {
+            let root = std::env::temp_dir().join(format!("{test}-{}", std::process::id()));
+            std::fs::create_dir_all(&root).unwrap();
+            let path = root.to_str().unwrap().as_bytes().to_vec();
+            let created = Watcher::init(Box::new(IgnoresChanges), path.leak());
+            let folders = Folders {
+                watcher: created.ok().unwrap(),
+                root,
+            };
+            names.iter().for_each(|name| folders.add(name));
+            folders
+        }
+
+        fn path(&self, name: &str) -> Vec<u8> {
+            self.root.join(name).to_str().unwrap().as_bytes().to_vec()
+        }
+
+        fn add(&self, name: &str) {
+            std::fs::create_dir_all(self.root.join(name)).unwrap();
+            let path = self.path(name);
+            let added = self.watcher.add_directory(&path, Watcher::get_hash(&path));
+            assert!(added.is_ok());
+        }
+
+        fn remove(&self, name: &str) {
+            self.watcher.remove(Watcher::get_hash(&self.path(name)));
+        }
+
+        fn change(&self) {
+            self.watcher.flush_evictions(&mut self.watcher.state.lock());
+        }
+
+        fn watched<'a>(&self, names: &[&'a str]) -> Vec<&'a str> {
+            let state = self.watcher.state.lock();
+            assert_eq!(state.indices.len(), state.watchlist.len());
+            let is_watched = |name: &&&str| {
+                let path = self.path(name);
+                let index = state.index_of(Watcher::get_hash(&path));
+                index.is_some_and(|it| *state.watchlist.items_file_path()[it as usize] == path[..])
+            };
+            names.iter().filter(is_watched).copied().collect()
+        }
+    }
+
+    impl Drop for Folders {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    const NAMES: [&str; 5] = ["a", "b", "c", "d", "e"];
+
+    #[test]
+    fn removes_a_folder_that_has_moved_in_the_list() {
+        let folders = Folders::new("watcher-remove", &NAMES[..4]);
+        folders.remove("a");
+        folders.change();
+        assert_eq!(folders.watched(&NAMES), ["b", "c", "d"]);
+        folders.add("e");
+        folders.remove("d");
+        folders.change();
+        assert_eq!(folders.watched(&NAMES), ["b", "c", "e"]);
+    }
+
+    #[test]
+    fn keeps_a_folder_that_is_added_again() {
+        let folders = Folders::new("watcher-keep", &NAMES);
+        folders.remove("a");
+        folders.remove("b");
+        folders.remove("a");
+        folders.add("a");
+        folders.change();
+        assert_eq!(folders.watched(&NAMES), ["a", "c", "d", "e"]);
     }
 }

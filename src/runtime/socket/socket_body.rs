@@ -1118,7 +1118,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         }
 
         let _cell = handlers.keep_cell_alive();
-        if !self.internal_flush() || self.socket.get().is_detached() {
+        if !self.internal_flush(false) || self.socket.get().is_detached() {
             return Ok(());
         }
         if self.has_unsent_bytes() {
@@ -1207,7 +1207,9 @@ impl<const SSL: bool> NewSocket<SSL> {
     }
 
     /// Closes an ended socket once its tail is sent. Until then the socket's own timeout runs, from each send that moved bytes.
-    fn close_if_flushed(&self) {
+    /// `input_may_be_unread` is false after the peer's FIN. Over unread input Linux closes with a reset, which drops what the
+    /// kernel has not sent yet: a FIN first sends what the peer's window takes.
+    fn close_if_flushed(&self, input_may_be_unread: bool) {
         if SSL
             && self.waits_to_send_tail()
             && self.buffered_data_for_node_net.get().len() == 0
@@ -1216,7 +1218,13 @@ impl<const SSL: bool> NewSocket<SSL> {
             self.update_flags(|f| f.remove(Flags::QUEUED_TAIL));
         }
         if self.can_end_after_flush() {
-            self.mark_inactive();
+            // A socket that wrote nothing has no tail to lose. node:net refuses a connection with this `end()`
+            // (`maxConnections`, `blockList`), and the client of a refused connection reads a reset, as in Node.
+            self.mark_inactive_closing(
+                input_may_be_unread
+                    && self.bytes_written.get() > 0
+                    && !self.flags.get().contains(Flags::NOT_TCP),
+            );
         } else {
             self.arm_tail_timeout();
         }
@@ -1495,6 +1503,10 @@ impl<const SSL: bool> NewSocket<SSL> {
     }
 
     pub(crate) fn close_and_detach(&self, code: uws::CloseCode) {
+        self.close_and_detach_by(code, false);
+    }
+
+    fn close_and_detach_by(&self, code: uws::CloseCode, fin_first: bool) {
         let socket = self.socket.get();
         let code = self.settle_queue_for_close(code);
 
@@ -1504,6 +1516,8 @@ impl<const SSL: bool> NewSocket<SSL> {
         // The kernel is still full of the tail, which a reset for unread input would drop.
         if code == uws::CloseCode::Normal && self.flags.get().contains(Flags::QUEUED_TAIL) {
             socket.close_lingering();
+        } else if code == uws::CloseCode::Normal && fin_first {
+            socket.close_after_fin();
         } else {
             socket.close(code);
         }
@@ -1572,12 +1586,17 @@ impl<const SSL: bool> NewSocket<SSL> {
     }
 
     pub(crate) fn mark_inactive(&self) {
+        self.mark_inactive_closing(false);
+    }
+
+    /// `fin_first` is `close_if_flushed`'s: the close of an open socket sends its FIN first.
+    fn mark_inactive_closing(&self, fin_first: bool) {
         if self.flags.get().contains(Flags::IS_ACTIVE) {
             // we have to close the socket before the socket context is closed
             // otherwise we will get a segfault
             // uSockets will defer freeing the TCP socket until the next tick
             if !self.socket.get().is_closed() {
-                self.close_and_detach(uws::CloseCode::Normal);
+                self.close_and_detach_by(uws::CloseCode::Normal, fin_first);
                 // on_close will call mark_inactive again
                 return;
             }
@@ -1802,7 +1821,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             // `on_writable` sends the queued bytes, then closes.
             if self.has_unsent_bytes() {
                 self.update_flags(|f| f.insert(Flags::END_AFTER_FLUSH));
-                self.close_if_flushed();
+                self.close_if_flushed(false);
                 return Ok(());
             }
             self.poll_ref.unref(bun_io::js_vm_ctx());
@@ -1836,7 +1855,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             return;
         }
         self.update_flags(|f| f.insert(Flags::END_AFTER_FLUSH));
-        self.close_if_flushed();
+        self.close_if_flushed(false);
     }
 
     /// The GC finalizer's own close reports the never-finished handshake, and a finalizer may not inspect other cells mid-sweep.
@@ -3003,7 +3022,8 @@ impl<const SSL: bool> NewSocket<SSL> {
     }
 
     /// Sends the queue, then closes a socket that `end()` is waiting to close. Returns false if a send failed for good.
-    fn internal_flush(&self) -> bool {
+    /// `push` is for `flush()`: see `NewSocketHandler::flush`.
+    fn internal_flush(&self, push: bool) -> bool {
         // A TLS socket whose handshake was rejected has no usable transport:
         // never push the buffered tail at it, and report no error (the
         // rejection is surfaced by the handshake path, not by the flush).
@@ -3017,13 +3037,17 @@ impl<const SSL: bool> NewSocket<SSL> {
         }
 
         let _ = self.try_write_empty_packet();
-        self.socket.get().flush();
-        self.close_if_flushed();
+        if push {
+            self.socket.get().flush();
+        } else {
+            self.socket.get().flush_transport();
+        }
+        self.close_if_flushed(true);
         true
     }
 
     pub(crate) fn flush(&self, _: &mut JsScope<'_>) {
-        // `end()` → `internal_flush` → `mark_inactive` → `close_and_detach(Normal)`
+        // `end()` → `internal_flush` → `mark_inactive_closing` → `close_and_detach_by(Normal, ..)`
         // detaches `self.socket` and, for TLS, defers the raw close until the
         // peer's close_notify arrives — leaving `is_active` set so the eventual
         // `on_close` can run `handlers.mark_inactive()`. Without this guard a
@@ -3034,7 +3058,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         if self.socket.get().is_detached() {
             return;
         }
-        let _ = self.internal_flush();
+        let _ = self.internal_flush(!self.flags.get().contains(Flags::NOT_TCP));
     }
 
     /// A forceful close ends the reads of a socket that is already detached, and of the TLS half over it.
@@ -3143,7 +3167,7 @@ impl<const SSL: bool> NewSocket<SSL> {
                     if total > 0 && self.holds_unsent_tls_records() {
                         self.update_flags(|f| f.insert(Flags::QUEUED_TAIL));
                     }
-                    let _ = self.internal_flush();
+                    let _ = self.internal_flush(false);
                 } else if self.waits_to_send_tail() {
                     self.update_flags(|f| f.insert(Flags::QUEUED_TAIL));
                     self.socket.get().set_owner_holds_tail();
@@ -3544,6 +3568,8 @@ bitflags::bitflags! {
         const WRITE_ONLY_FD        = 1 << 18;
         /// C++ points at this socket for a node:http connection, or for the `ws` WebSocket made of it, until `Bun__NodeHTTPSocket__onClose`. The ext of the `us_socket_t` is uWS's.
         const HELD_BY_SERVER       = 1 << 19;
+        /// A unix socket, or an adopted descriptor that is no TCP socket. It has no TCP to push, and a close over unread input drops none of what it sent.
+        const NOT_TCP              = 1 << 20;
         /// TCP_NODELAY is known to be on, so asking for it again costs no syscall. node:net asks for each connection of an http.Server, and the accept has set it.
         const NO_DELAY = 1 << 30;
         /// The `ws` package's WebSocket on this connection has closed, and the kernel had taken everything it queued.

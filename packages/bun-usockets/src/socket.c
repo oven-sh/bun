@@ -377,6 +377,16 @@ struct us_socket_t *us_socket_close_fin_then_reset(struct us_socket_t *s) {
     return us_socket_close(s, LIBUS_SOCKET_CLOSE_CODE_CONNECTION_RESET, NULL);
 }
 
+struct us_socket_t *us_socket_close_after_fin(struct us_socket_t *s) {
+#ifdef __linux__
+    /* After the peer's FIN there is no input to reset over. The poll goes with the close, so its events stay as they are. */
+    if (!s->ssl && !s->read_eof && us_socket_is_established(s) && us_internal_socket_can_raw_write(s)) {
+        bsd_shutdown_socket(us_poll_fd(&s->p));
+    }
+#endif
+    return us_socket_close(s, LIBUS_SOCKET_CLOSE_CODE_CLEAN_SHUTDOWN, NULL);
+}
+
 #ifndef WIN32
 void us_socket_read_now(struct us_socket_t *s) {
     if (us_socket_is_closed(s)) {

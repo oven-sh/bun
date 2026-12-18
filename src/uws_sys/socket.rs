@@ -391,6 +391,14 @@ impl<'a, const IS_SSL: bool> NewSocketHandler<'a, IS_SSL> {
         }
     }
 
+    /// `CloseCode::Normal` with the FIN ahead of the close where a reset would drop unsent bytes: see `us_socket_close_after_fin`.
+    pub fn close_after_fin(&self) {
+        match self.socket {
+            InternalSocket::Connected(s) => s.close_after_fin(),
+            _ => self.close(CloseCode::Normal),
+        }
+    }
+
     /// `CloseCode::Normal` that waits for the peer's FIN over plain TCP too: see `us_socket_close_lingering`.
     pub fn close_lingering(&self) {
         match self.socket {
@@ -489,12 +497,21 @@ impl<'a, const IS_SSL: bool> NewSocketHandler<'a, IS_SSL> {
         )
     }
 
+    /// Drives a transport's queue. A native socket asks Linux to send what TCP autocorking holds back:
+    /// clearing `TCP_CORK` on a `TCP_NODELAY` socket is a push, and nothing sets `TCP_CORK`.
     pub fn flush(&self) {
         on_socket!(self.socket;
             connected s => s.flush(),
             transport t => t.flush(),
             else => {},
         )
+    }
+
+    /// `flush` without the push, which costs a native socket a system call.
+    pub fn flush_transport(&self) {
+        if let InternalSocket::Transport(t) = self.socket {
+            t.get().flush();
+        }
     }
 
     // ── timeouts ────────────────────────────────────────────────────────────

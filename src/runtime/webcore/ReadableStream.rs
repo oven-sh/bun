@@ -206,6 +206,15 @@ impl ReadableStream {
                     blob.size.set(size as webcore::blob::SizeType);
                 }
                 blob.is_file_slice.set(blobby.is_file_slice);
+                // A file that has grown still ends where the stream would have. Stdin is read on from where it is, which no slice is.
+                if let Some(end) = blobby.max_size
+                    && webcore::blob::size_on_disk(&blob)
+                        .is_some_and(|size| size > end as webcore::blob::SizeType)
+                    && !webcore::file_reader::is_stdin(store.data.as_file())
+                {
+                    blob.is_file_slice.set(true);
+                    blob.ends_like_stream.set(true);
+                }
                 // it should be lazy, file shouldn't have opened yet.
                 debug_assert!(blobby.flow.get() == webcore::file_reader::Flow::NotStarted);
                 webcore::blob::Any::Blob(blob)
@@ -541,7 +550,7 @@ impl ReadableStream {
                 NewSource::into_readable_stream(reader, cx)
             }
             webcore::blob::store::Data::File(_) => {
-                let (offset, size) = webcore::blob::part_of_file(blob);
+                let (offset, _) = webcore::blob::part_of_file(blob);
                 let limit = |size: webcore::blob::SizeType| {
                     (size != webcore::blob::MAX_SIZE).then_some(size as usize)
                 };
@@ -552,9 +561,9 @@ impl ReadableStream {
                             cx.vm().event_loop_ptr(),
                         )),
                         start_offset: Some(offset as usize),
-                        max_size: limit(size),
+                        max_size: limit(webcore::blob::part_of_stream(blob)),
                         max_size_of_pipe: limit(webcore::blob::part_of_pipe(blob)),
-                        is_file_slice: blob.is_file_slice.get(),
+                        is_file_slice: webcore::blob::is_slice_of_its_own(blob),
                         lazy: bun_jsc::JsCell::new(webcore::file_reader::Lazy::Blob(store.clone())),
                         ..Default::default()
                     },

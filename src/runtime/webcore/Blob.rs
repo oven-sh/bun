@@ -1246,9 +1246,14 @@ impl BlobExt for Blob {
     ) -> JsResult<JSValue> {
         let global_this = cx.global();
 
-        if self.size.get() == 0 {
+        // A file that was empty when its size was asked for may have bytes by now, and those in /proc always say 0.
+        if self.size.get() == 0 && (self.is_file_slice.get() || size_on_disk(self).is_none()) {
             return Ok(Blob::default().into_js(global_this));
         }
+        let known_size = match self.size.get() {
+            0 => MAX_SIZE,
+            size => size,
+        };
 
         // A string in place of `start` or `end` is the content type.
         let (start, end, content_type) = match (start.to_js(), end.to_js(), content_type.to_js()) {
@@ -1262,7 +1267,7 @@ impl BlobExt for Blob {
             true => size_on_disk(self),
             false => None,
         };
-        let size_i64 = i64::try_from(size.unwrap_or_else(|| self.size.get())).unwrap_or(i64::MAX);
+        let size_i64 = i64::try_from(size.unwrap_or(known_size)).unwrap_or(i64::MAX);
 
         // If the optional start parameter is not used as a parameter, let relativeStart be 0.
         let mut relative_start: i64 = 0;
@@ -1299,7 +1304,7 @@ impl BlobExt for Blob {
 
         let blob =
             self.get_slice_from(global_this, relative_start, relative_end, blob_content_type);
-        if (relative_start > 0 || end.is_number())
+        if (relative_start > 0 || is_negative(start) || end.is_number())
             && let Some(slice) = blob.as_class_ref::<Blob>()
             && slice.needs_to_read_file()
         {

@@ -563,6 +563,31 @@ describe("a size of 0 that is still right is no end", () => {
     expect(await Promise.all(texts)).toEqual(["Name", "Name", "ame", "ame"]);
   });
 
+  it.if(isLinux)("of a slice in /proc that is made after the size was asked for", async () => {
+    const file = Bun.file("/proc/self/status");
+    expect(file.size).toBe(0);
+    const texts = [file.slice(0, 4), file.slice(1, 4)].flatMap(slice => [
+      slice.text(),
+      new Response(slice.stream()).text(),
+    ]);
+    expect(await Promise.all(texts)).toEqual(["Name", "Name", "ame", "ame"]);
+  });
+
+  it("of a slice of a file that was empty and has bytes by now", async () => {
+    using dir = tempDir("bun-file-filled-slice", { source: "", empty: "" });
+    const [source, empty, missing] = ["source", "empty", "missing"].map(name => Bun.file(join(String(dir), name)));
+    expect([source.size, empty.size, missing.size]).toEqual([0, 0, 0]);
+    writeFileSync(join(String(dir), "source"), "0123456789");
+    const slicesOf = (file: Bun.BunFile) => [file.slice(2), file.slice(2, 5), file.slice(0, 4), file.slice(-3)];
+    const textsOf = (file: Bun.BunFile) =>
+      Promise.all(slicesOf(file).flatMap(slice => [slice.text(), new Response(slice.stream()).text()]));
+    const parts = ["23456789", "234", "0123", "789"];
+    expect(await textsOf(source)).toEqual(parts.flatMap(part => [part, part]));
+    expect(slicesOf(source).map(slice => slice.size)).toEqual(parts.map(part => part.length));
+    expect((await textsOf(empty)).join("")).toBe("");
+    expect((await textsOf(missing)).join("")).toBe("");
+  });
+
   it("of an empty file", async () => {
     using dir = tempDir("bun-file-stays-empty", { source: "" });
     const file = Bun.file(join(String(dir), "source"));

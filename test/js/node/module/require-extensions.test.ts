@@ -61,6 +61,21 @@ test("custom require extension overwrite default loader with other default loade
     require.extensions[".js"] = original;
   }
 });
+test("the loader of .js strips the types of a TypeScript file, assigned or called for it", () => {
+  const code = `const value: number = (1 as number)!;\nmodule.exports = { value };\n`;
+  using dir = tempDir("extensions-js-for-ts", { "assigned.ts": code, "called.cts": code });
+  const { ".js": js, ".ts": ts, ".cts": cts } = require.extensions;
+  try {
+    require.extensions[".ts"] = js!;
+    require.extensions[".cts"] = (module, filename) => js!(module, filename);
+    for (const name of ["assigned.ts", "called.cts"]) {
+      expect(require(path.join(String(dir), name))).toEqual({ value: 1 });
+    }
+  } finally {
+    require.extensions[".ts"] = ts;
+    require.extensions[".cts"] = cts;
+  }
+});
 test("test that assigning properties weirdly wont do anything bad", () => {
   const original = require.extensions[".js"];
   try {

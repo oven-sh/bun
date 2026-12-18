@@ -1548,7 +1548,7 @@ impl Run<'_> {
         } else if entry_was_pending && !entry_point_settles_late(vm, global) {
             unsettled_entry_point(vm, global, ctx.runtime_options.eval.eval_and_print);
         } else {
-            while vm.is_event_loop_alive() {
+            while vm.is_root_alive() {
                 vm.tick();
                 vm.auto_tick_active();
             }

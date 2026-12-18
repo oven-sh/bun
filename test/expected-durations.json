@@ -356,6 +356,10 @@
     "default": 4000,
     "asan": 8000
   },
+  "js/bun/threads/same-thread.test.ts": {
+    "default": 21000,
+    "asan": 81000
+  },
   "js/bun/threads/scheduler.test.ts": {
     "default": 26000,
     "asan": 173000

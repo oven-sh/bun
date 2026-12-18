@@ -948,7 +948,7 @@ impl WebWorker {
         vm.tick();
         let mut stopped_by_entry = matches!(observe_entry(vm), EntryOutcome::Stop);
 
-        while !stopped_by_entry && vm.is_event_loop_alive() {
+        while !stopped_by_entry && vm.is_root_alive() {
             vm.tick();
             if self.has_requested_terminate() {
                 break;
@@ -964,6 +964,10 @@ impl WebWorker {
             if let EntryOutcome::Stop = observe_entry(vm) {
                 stopped_by_entry = true;
             }
+        }
+        // `is_root_alive` can have run script.
+        if vm.js_thread_group().is_some() && !stopped_by_entry && !self.has_requested_terminate() {
+            stopped_by_entry = matches!(observe_entry(vm), EntryOutcome::Stop);
         }
 
         log!(
@@ -990,6 +994,9 @@ impl WebWorker {
             // Only emit 'beforeExit' on a natural drain, not on terminate().
             // TODO: is this able to allow the event loop to continue?
             vm.on_before_exit();
+            if vm.js_thread_group().is_some() && !self.has_requested_terminate() {
+                let _ = observe_entry(vm);
+            }
             report_rejections();
             vm.fail_for_deferred_errors();
             // Drained with the entry still pending: an unsettled top-level await,

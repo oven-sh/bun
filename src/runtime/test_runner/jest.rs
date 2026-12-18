@@ -598,6 +598,7 @@ pub(crate) fn node_test_mark_result(todo: bool, done: JsLocal<'_>) {
         return;
     }
     if let Some(sequence) = dcb.running_sequence(&buntest) {
+        sequence.will_excuse_errors();
         sequence.set_result_if_pending(if todo { ExecResult::Todo } else { ExecResult::Skip });
     }
 }
@@ -623,6 +624,8 @@ pub(crate) mod on_unhandled_rejection {
                     if sequence.test_entry != Some(entry)
                         // An expected failure has to come from the test's own callback, not from a stray rejection.
                         || matches!(mode, ScopeMode::Failing | ScopeMode::Fails)
+                        || (sequence.may_hide_earlier_error.get()
+                            && rejection.to_error().unwrap_or(rejection).encoded() != sequence.error_of_skip.get())
                     {
                         // mark errors in hooks as 'unhandled error between tests'
                         current_state_data = RefDataValue::Start;

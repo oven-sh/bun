@@ -2003,7 +2003,7 @@ impl VirtualMachine {
         }
         let mut dispatch = false;
         loop {
-            while self.is_event_loop_alive() {
+            while self.is_root_alive() {
                 // A stop requested meanwhile (worker.terminate(), or process.exit()
                 // from a listener) ends the drain, as it ends the worker's main
                 // loop: what is still in flight is cancelled by teardown, and its
@@ -2026,7 +2026,7 @@ impl VirtualMachine {
                 ExitHandler::dispatch_on_before_exit(self);
                 dispatch = false;
 
-                if self.is_event_loop_alive() {
+                if self.is_root_alive() {
                     continue;
                 }
             }

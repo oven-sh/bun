@@ -166,6 +166,12 @@ pub(crate) struct ExecutionSequence {
     pub(crate) callback_done: Cell<bool>,
     /// The active entry has ended in time, but for `BunTest::waits_for_threads`.
     pub(crate) wait_for_threads: Cell<Option<WaitForThreads>>,
+    /// Threads were still at what came before `will_excuse_errors`.
+    pub(crate) may_hide_earlier_error: Cell<bool>,
+    /// What `skip()` has thrown, encoded. It is only compared.
+    pub(crate) error_of_skip: Cell<usize>,
+    /// Of `wait_for_threads`, which does not count toward the timeout.
+    pub(crate) start_of_wait: Cell<Timespec>,
     /// Names `Snapshots::add_count` counted during this attempt, for `reset_sequence` to undo.
     pub(crate) counted_snapshots: Cell<Vec<Box<[u8]>>>,
     /// Errors thrown during this attempt, for the JUnit report.
@@ -206,6 +212,9 @@ impl ExecutionSequence {
             pending_matchers: Cell::new(0),
             callback_done: Cell::new(false),
             wait_for_threads: Cell::new(None),
+            may_hide_earlier_error: Cell::new(false),
+            error_of_skip: Cell::new(0),
+            start_of_wait: Cell::new(Timespec::EPOCH),
             counted_snapshots: Cell::default(),
             failure: Cell::new(None),
             earlier_failures: Cell::default(),
@@ -314,6 +323,37 @@ impl ExecutionSequence {
                 buntest.entry_of(entry).callback.clear();
             }
         })
+    }
+
+    /// From here on an error need not fail the run: the test has retries, or is skipped or todo.
+    pub(crate) fn will_excuse_errors(&self) {
+        extern "C" fn look_again(global_this: &JSGlobalObject, _: *const core::ffi::c_void) {
+            if let Some(buntest) = super::bun_test::clone_active_strong()
+                && let Some(group) = buntest.execution.active_group()
+                && !global_this.bun_vm().may_earlier_error_of_js_thread_come()
+            {
+                for sequence in group.sequences(&buntest.execution) {
+                    sequence.may_hide_earlier_error.set(false);
+                }
+            }
+        }
+        let vm = VirtualMachine::get();
+        self.may_hide_earlier_error.set(vm.may_earlier_error_of_js_thread_come());
+        if self.may_hide_earlier_error.get() {
+            bun_jsc::js_threads::runner::Bun__JSThreads__tryCallWhenErrorsAreJudged(vm.global(), look_again, core::ptr::null());
+        }
+    }
+
+    pub(crate) fn is_setting_up_test(&self, buntest: &BunTest) -> bool {
+        let next = |id: &SequenceEntryId| buntest.sequence_entry(*id).next.get();
+        self.active_entry.get().is_some_and(|active| {
+            buntest.entry_of(active).is_before_all.get()
+                || core::iter::successors(next(&active), next).any(|id| Some(id) == self.test_entry)
+        })
+    }
+
+    pub(crate) fn has_failed_for_good(&self, buntest: &BunTest) -> bool {
+        self.result.get().is_fail() && self.remaining_retry_count.get() == 0 && self.entry_mode(buntest) != ScopeMode::Fails
     }
 
     /// Vitest's `test.fails` passes if anything in the attempt failed, hooks, fixtures and timeouts included.
@@ -532,7 +572,25 @@ impl Execution {
 
                 debug_assert!(sequence.active_entry.get().is_some());
                 let waits = match sequence.wait_for_threads.get() {
-                    Some(wait) => wait == WaitForThreads::Begun,
+                    Some(WaitForThreads::Begun) => {
+                        buntest.keep_failure_while_waiting(global_this, sequence);
+                        true
+                    }
+                    Some(WaitForThreads::Over) => {
+                        sequence.wait_for_threads.set(None);
+                        if group.sequences(this).iter().all(|it| it.wait_for_threads.get().is_none()) {
+                            global_this.bun_vm().set_failure_of_test_run(false);
+                        }
+                        // The reactions that have run meanwhile can have called one.
+                        if sequence.waits_for_matchers() && let Some(entry) = sequence.active_entry.get() {
+                            let timeout = &buntest.sequence_entry(entry).timespec;
+                            if !timeout.get().eql(&Timespec::EPOCH) {
+                                timeout.set(timeout.get().add_ms(now.duration(&sequence.start_of_wait.get()).ms()));
+                            }
+                            return Ok(StepResult::Waiting { timeout: timeout.get() });
+                        }
+                        false
+                    }
                     None => sequence.waits_for_matchers() || BunTest::waits_for_threads(buntest, global_this, sequence, *data),
                 };
                 if waits {
@@ -565,6 +623,16 @@ impl Execution {
                 return Ok(StepResult::Waiting { timeout: Timespec::EPOCH });
             }
         }
+    }
+
+    /// A test waits for Threads, and the hook after it can be about to clear a timer. Concurrent tests need theirs.
+    pub(crate) fn holds_timers(&self, buntest: &BunTest) -> bool {
+        let Some([sequence]) = self.active_group().map(|group| group.sequences(self)) else {
+            return false;
+        };
+        sequence.wait_for_threads.get().is_some()
+            && (sequence.active_entry.get().is_some_and(|id| buntest.sequence_entry(id).next.get().is_some())
+                || sequence.deferred.with_taken(|deferred| !deferred.is_empty()))
     }
 
     pub(crate) fn active_group(&self) -> Option<&ConcurrentGroup> {
@@ -857,6 +925,9 @@ impl Execution {
             pending_matchers,
             callback_done,
             wait_for_threads,
+            may_hide_earlier_error: _,
+            error_of_skip: _,
+            start_of_wait: _,
             counted_snapshots,
             failure,
             earlier_failures: _,
@@ -1144,6 +1215,9 @@ fn step_sequence_one(
         Execution::on_sequence_started(buntest, global_this, sequence);
     }
     Execution::on_entry_started(next_entry, next_item);
+    if Some(next_id) == sequence.test_entry && (next_item.retry_count > 0 || next_item.base.mode == ScopeMode::Todo) {
+        sequence.will_excuse_errors();
+    }
     if next_item.added_in_phase == AddedInPhase::Preload {
         bun_jsc::compiled_program::will_run_preloads(global_this);
     }

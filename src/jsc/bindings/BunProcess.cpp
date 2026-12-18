@@ -377,6 +377,8 @@ static bool runWhatRunsWhenProcessExits(JSC::JSGlobalObject* globalObject, Proce
     return !thrown || scope.tryClearException();
 }
 
+extern "C" void Bun__JSThreads__didRunExitListeners(void* bunVM);
+
 static void dispatchExitInternal(JSC::JSGlobalObject* globalObject, Process* process, int exitCode)
 {
     if (process->m_isExiting)
@@ -398,6 +400,8 @@ static void dispatchExitInternal(JSC::JSGlobalObject* globalObject, Process* pro
         MarkedArgumentBuffer arguments;
         arguments.append(jsNumber(exitCode));
         emitter.emit(event, arguments);
+        if (JSC::threadsEnabled() && !vm.hasTerminationRequest() && !vm.exceptionForInspection())
+            Bun__JSThreads__didRunExitListeners(bunVM(globalObject));
     }
 
     // A handler of 'uncaughtException' may exit: the listeners of 'exit' have run by now.

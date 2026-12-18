@@ -3661,6 +3661,17 @@ impl TestCommand {
         Ok(())
     }
 
+    pub(crate) fn swap_global(reporter: &CommandLineReporter, vm: &VirtualMachine) {
+        let sweep = crate::jsc_hooks::stop_active_handles_for_test_isolation(vm);
+        vm.swap_global_for_test_isolation();
+        // Otherwise it can have failed because its server or socket was closed just now.
+        if vm.take_late_failure_of_js_thread()
+            && matches!(sweep, bun_jsc::virtual_machine::SweepResult::Idle)
+        {
+            (reporter.jest.unhandled_errors_between_tests).update(|errors| errors + 1);
+        }
+    }
+
     fn run_event_loop_for_watch(vm: &VirtualMachine) {
         vm.event_loop().tick_possibly_forever();
 
@@ -3703,6 +3714,7 @@ impl TestCommand {
                             bun_test::FirstLast {
                                 first: isolate || i == 0,
                                 last: isolate,
+                                may_end_run: false,
                             },
                         ) {
                             handle_top_level_test_error_before_javascript_start(&err);
@@ -3711,8 +3723,7 @@ impl TestCommand {
                         reporter.jest.default_timeout_override.set(u32::MAX);
                         Global::mimalloc_cleanup(false);
                         if isolate {
-                            crate::jsc_hooks::stop_active_handles_for_test_isolation(vm);
-                            vm.swap_global_for_test_isolation();
+                            TestCommand::swap_global(reporter, vm);
                             reporter
                                 .jest
                                 .bun_test_root
@@ -3732,6 +3743,7 @@ impl TestCommand {
                     bun_test::FirstLast {
                         first: isolate || files.len() == 1,
                         last: true,
+                        may_end_run: true,
                     },
                 ) {
                     handle_top_level_test_error_before_javascript_start(&err);
@@ -3905,7 +3917,8 @@ impl TestCommand {
             let next_load_shares_global = !vm.test_isolation_enabled.get()
                 || vm.test_isolation_state.shares_global.get()
                 || repeat_index + 1 < repeat_count;
-            let is_last = first_last.last && repeat_index + 1 == repeat_count;
+            let is_last = !next_load_shares_global
+                || (first_last.may_end_run && repeat_index + 1 == repeat_count);
             let _entered_file = EnteredFile {
                 bun_test_root,
                 global,
@@ -4011,7 +4024,11 @@ impl TestCommand {
                         }
                         continue;
                     }
-                    vm.event_loop().auto_tick_asleep();
+                    if bun_jsc::js_threads::enabled() && buntest.execution.holds_timers(&buntest) {
+                        vm.wait_for_task_of_js_thread();
+                    } else {
+                        vm.event_loop().auto_tick_asleep();
+                    }
                     vm.event_loop().tick();
 
                     while prev_unhandled_count < vm.unhandled_error_counter.get() {
@@ -4083,7 +4100,9 @@ impl TestCommand {
             );
             // Must run after the cleanup above, so rejections from JS it runs are reported in this file.
             let _ = vm.global().handle_rejected_promises();
-            vm.end_test_file_for_js_threads(is_last, reporter.has_failures());
+            vm.end_test_file_for_js_threads(is_last, !next_load_shares_global, &|| {
+                reporter.has_failures()
+            });
 
             if Output::is_github_action() && reporter.worker.get().is_none() {
                 pretty_errorln!("<r>\n::endgroup::\n");

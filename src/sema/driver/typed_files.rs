@@ -1374,6 +1374,7 @@ enum Order {
     Open(u32),
     Close(u32),
     Slot,
+    AfterLastMember,
 }
 
 struct Insertions {
@@ -4050,9 +4051,12 @@ impl<'a> Transfer<'_, 'a, '_> {
                         None if is_terminated => {
                             insertions.add_line_before(javascript, close, text)
                         }
-                        None => {
-                            insertions.add_line_before(javascript, close, &[b";", text].concat())
-                        }
+                        None => insertions.add_line_in_order(
+                            javascript,
+                            close,
+                            Order::AfterLastMember,
+                            &[b";", text].concat(),
+                        ),
                     }
                 };
                 for (place, member) in members.iter().enumerate() {

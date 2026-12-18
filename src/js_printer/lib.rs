@@ -3349,6 +3349,12 @@ pub(crate) mod __gated_printer {
             if module_type != bundle_opts::Format::InternalBakeDev {
                 self.print_import_call_start(record.phase);
                 self.print_expr_comments(leading_interior_comments);
+                // Such a comment ends the line, and a line without a mapping loses its "@ts-ignore".
+                if self.dialect == Dialect::BunJs
+                    && leading_interior_comments.iter().any(|it| !it.1.is_ascii())
+                {
+                    self.add_source_mapping(record.range.loc);
+                }
                 self.print_import_record_path(record);
             } else {
                 self.print_dev_server_import_call_start(record.phase);

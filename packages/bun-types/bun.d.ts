@@ -3892,8 +3892,8 @@ declare module "bun" {
            * Each build starts the programs it needs, and they have exited when
            * the returned promise settles.
            *
-           * Without it no program starts, and a project that lists content
-           * mappers fails the check with TS18068. Bun reads it from this object
+           * Without it no program starts, and a file that needs a content
+           * mapper fails the check with TS18068. Bun reads it from this object
            * only: the flags of the running process and `tsconfig.json` do not
            * turn it on.
            *

@@ -24,8 +24,8 @@ use bun_threading::Guarded;
 
 use super::typed_files::NotedModuleTypes;
 use super::{
-    Entries, KillSwitch, Paths, already_read, command_runs_external_code, content_mapper_transport,
-    has_types_with, log_data_of, request, schema_extensions, script_kind_of,
+    Entries, KillSwitch, Paths, already_read, command_runs_external_code, has_types_with,
+    log_data_of, provided_content_mappers, request, schema_extensions, script_kind_of,
     script_kinds_by_extension, with_pages,
 };
 
@@ -154,7 +154,7 @@ pub(crate) fn check_and_emit_declarations_with_external_code(
     emit_declarations(checked, log, writes_package_json, Some(&content_mappers))
 }
 
-/// `content_mappers`: see `content_mapper_transport`.
+/// `content_mappers`: see `provided_content_mappers`.
 fn emit_declarations(
     checked: TypeChecked,
     log: &bun_ast::Log,
@@ -297,7 +297,7 @@ fn emit_declarations(
         let provided = Provided {
             already_read: already_read(cwd, &mut sources.iter().copied()),
             schema_extensions: schema_extensions(loaders),
-            content_mapper_transport: content_mapper_transport(content_mappers.cloned()),
+            content_mappers: provided_content_mappers(content_mappers.cloned()),
             build_files: BuildFiles {
                 publishes_types: true,
                 ..build_files.clone()

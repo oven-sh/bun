@@ -507,6 +507,8 @@ pub struct Disk {
     pub(crate) scripts_of_page: Option<ScriptsOfPage>,
     /// `Host::content_mapper_processes`
     pub(crate) content_mapper_processes: Option<Processes>,
+    /// `Host::registers_content_mappers`
+    pub(crate) registers_content_mappers: bool,
 }
 
 /// The text of files that the check's caller has already read, by path in the checker's format, as UTF-8, without a
@@ -520,6 +522,19 @@ pub type BeforeRead = Box<dyn Fn(&[u8]) + Send + Sync>;
 
 /// `Host::scripts_of_page`. The paths are in the checker's format.
 pub type ScriptsOfPage = Box<dyn Fn(&[u8]) -> Vec<Vec<u8>> + Send + Sync>;
+
+/// What a check does with the content mappers that configuration files list.
+#[derive(Default)]
+pub enum ContentMappers {
+    /// The caller can't be given `--runExternalCode`. See `Host::registers_content_mappers`.
+    #[default]
+    Unsupported,
+    /// The caller wasn't given `--runExternalCode`.
+    NotAllowed,
+    /// `--runExternalCode`: the transport starts them and talks to them. Only a flag that a person typed on the command
+    /// line may lead to this, or the caller of `Bun.build`.
+    Allowed(Box<dyn Transport>),
+}
 
 /// The inputs that a check's caller provides to its host.
 #[derive(Default)]
@@ -536,10 +551,7 @@ pub struct Provided {
     /// that continues, like one that calls `Bun.build`, watches files, or runs a program or tests after the check. See
     /// `Session::drop_before_the_process_ends`.
     pub ends_the_process: bool,
-    /// `--runExternalCode`: starts the content mappers that configuration files list, and talks to them. `None`: no
-    /// content mapper runs. Only a flag that a person typed on the command line may set this, or the caller of
-    /// `Bun.build`.
-    pub content_mapper_transport: Option<Box<dyn Transport>>,
+    pub content_mappers: ContentMappers,
     /// `Options::build_files`
     pub build_files: BuildFiles,
 }
@@ -814,6 +826,7 @@ impl Disk {
             before_read: None,
             scripts_of_page: None,
             content_mapper_processes: None,
+            registers_content_mappers: false,
         }
     }
 
@@ -2023,6 +2036,9 @@ impl Host for Disk {
     }
     fn content_mapper_processes(&self) -> Option<&Processes> {
         self.content_mapper_processes.as_ref()
+    }
+    fn registers_content_mappers(&self) -> bool {
+        self.registers_content_mappers
     }
     fn loaded(&self) {
         // With shares, the threads continue with the next program's files, so they keep the parser's caches.

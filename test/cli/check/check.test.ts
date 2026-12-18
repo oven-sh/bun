@@ -23175,6 +23175,49 @@ export let z = "s";
       expect(inComments.exitCode).toBe(1);
     });
 
+    // Since microsoft/TypeScript#65834 a property with `declare` that an ancestor declares can be read before its
+    // declaration. `isPropertyDeclaredInAncestorClass` asks the symbol that the binder gave the class, which has the
+    // declarations of its own file: the interface in the other file gives `Other` no ancestor, the one in the same file
+    // gives `Same` one.
+    test("a property redeclared with `declare` has an ancestor only through the declarations in its own file", async () => {
+      using dir = project({
+        "a.ts": `interface Base {
+  x: number;
+}
+interface Other extends Base {}
+`,
+        "b.ts": `class Other {
+  y = this.x;
+  declare x: number;
+}
+interface Same extends Base {}
+class Same {
+  y = this.x;
+  declare x: number;
+}
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(
+        `"b.ts(2,12): error TS2729: Property 'x' is used before its initialization."`,
+      );
+      expect(exitCode).toBe(1);
+
+      // Without `useDefineForClassFields` the same question is asked for every property.
+      using withoutDefine = project({
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, useDefineForClassFields: false },
+        }),
+        "a.ts": "interface Base {\n  x: number;\n}\ninterface Other extends Base {}\n",
+        "b.ts": "class Other {\n  y = this.x;\n  x = 1;\n}\n",
+      });
+      const assigned = await check(withoutDefine);
+      expect(assigned.stdout).toMatchInlineSnapshot(
+        `"b.ts(2,12): error TS2729: Property 'x' is used before its initialization."`,
+      );
+      expect(assigned.exitCode).toBe(1);
+    });
+
     test("`export default I` uses an imported type, unless the statement is misplaced", async () => {
       using dir = project({
         "types.ts": `export interface I { a: 1 }

@@ -4515,6 +4515,42 @@ impl<'p, 's> Checker<'p, 's> {
         false
     }
 
+    /// `getBaseTypes(getDeclaredTypeOfSymbol(symbol))[0]` for the symbol that the binder gave the class `class` of
+    /// `file`, which is what `symbol.Parent()` of a member is. Once `mergeSymbol` has merged the class with a declaration
+    /// of another file, that symbol still has the declarations of its own file only: an interface of another file gives
+    /// it no base type.
+    pub(super) fn first_base_type_of_binder_class(
+        &mut self,
+        file: FileId,
+        class: ClassId,
+    ) -> Option<TypeId> {
+        let id = self.bound(file).class_symbol[class.idx()];
+        let (own, merged) = (Sym { file, id }, self.files().sym(file, id));
+        if own == merged || self.hir(file)[class].extends.is_some() {
+            return self.base_types(merged).first().copied();
+        }
+        // `resolveBaseTypesOfInterface`
+        let hir = self.hir(file);
+        let interfaces: Vec<Decl> = self.files().symbol(own).decls.to_vec();
+        for decl in interfaces {
+            let Decl::Interface(i) = decl else { continue };
+            for node in hir.ids(hir[i].extends) {
+                if matches!(
+                    hir[node].kind,
+                    TypeNodeKind::Error | TypeNodeKind::Heritage { .. }
+                ) {
+                    continue;
+                }
+                let base = self.type_from_node(file, node);
+                let base = self.base_of_interface_without_bun_types(base);
+                if let Some(base) = self.as_base_type(base, |_, _, _| {}) {
+                    return Some(base);
+                }
+            }
+        }
+        None
+    }
+
     /// `getBaseTypes`: the base types of a class or interface, in terms of its own type parameters.
     pub fn base_types(&mut self, sym: Sym) -> List<'p, TypeId> {
         if let Some(known) = self.p.base_types.get_ref(&self.task, &sym) {

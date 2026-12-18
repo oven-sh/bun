@@ -85,4 +85,29 @@ group(`stringify large (${sizeLabel(stringify(largeObject).length)})`, () => {
   bench("json5.stringify", () => JSON5.stringify(largeObject));
 });
 
+// The inputs above are ASCII, which JavaScriptCore stores as 8-bit strings. These are 16-bit strings.
+for (const [kind, text] of [
+  ["BMP", "日本語のテキスト"],
+  ["astral", "😀🎉🚀🌍🎈🔥"],
+]) {
+  const small = { name: text, age: 30, email: `${text}@example.com`, active: true };
+  const large = {
+    items: Array.from({ length: 10000 }, (_, i) => ({
+      id: i,
+      name: `${text}_${i}`,
+      tags: [`${text}_${i % 10}`, `${text}_${i % 5}`],
+    })),
+  };
+
+  group(`stringify small, ${kind} strings (${sizeLabel(stringify(small).length)})`, () => {
+    if (isBun) bench("Bun.JSON5.stringify", () => Bun.JSON5.stringify(small));
+    bench("json5.stringify", () => JSON5.stringify(small));
+  });
+
+  group(`stringify large, ${kind} strings (${sizeLabel(stringify(large).length)})`, () => {
+    if (isBun) bench("Bun.JSON5.stringify", () => Bun.JSON5.stringify(large));
+    bench("json5.stringify", () => JSON5.stringify(large));
+  });
+}
+
 await run();

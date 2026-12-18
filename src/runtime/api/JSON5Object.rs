@@ -1,6 +1,7 @@
 use bun_collections::HashMap;
 use bun_core::StackCheck;
 use bun_core::String as BunString;
+use bun_core::strings::{self, CodeUnits};
 use bun_js_parser::lexer;
 use bun_jsc::bindgen::{JsHeap, JsLocal, JsScope};
 use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsError, JsResult, wtf};
@@ -341,30 +342,9 @@ impl Stringifier {
 
     fn append_quoted_string(&mut self, str: &BunString) {
         self.builder.append_lchar(b'\'');
-        for i in 0..str.length() {
-            let c = str.char_at(i);
-            match c {
-                0x00 => self.builder.append_latin1(b"\\0"),
-                0x08 => self.builder.append_latin1(b"\\b"),
-                0x09 => self.builder.append_latin1(b"\\t"),
-                0x0a => self.builder.append_latin1(b"\\n"),
-                0x0b => self.builder.append_latin1(b"\\v"),
-                0x0c => self.builder.append_latin1(b"\\f"),
-                0x0d => self.builder.append_latin1(b"\\r"),
-                0x27 => self.builder.append_latin1(b"\\'"), // single quote
-                0x5c => self.builder.append_latin1(b"\\\\"), // backslash
-                0x2028 => self.builder.append_latin1(b"\\u2028"),
-                0x2029 => self.builder.append_latin1(b"\\u2029"),
-                0x01..=0x07 | 0x0e..=0x1f | 0x7f => {
-                    // Other control chars → \xHH
-                    self.builder.append_latin1(b"\\x");
-                    self.builder
-                        .append_lchar(bun_core::fmt::hex_char_lower((c >> 4) as u8));
-                    self.builder
-                        .append_lchar(bun_core::fmt::hex_char_lower(c as u8));
-                }
-                _ => self.builder.append_uchar(c),
-            }
+        match str.to_encoded_slice().code_units() {
+            CodeUnits::U8(latin1) => append_escaped(&mut self.builder, latin1),
+            CodeUnits::U16(utf16) => append_escaped(&mut self.builder, utf16),
         }
         self.builder.append_lchar(b'\'');
     }
@@ -385,6 +365,51 @@ impl Stringifier {
                     self.builder.append_string(&clamped);
                 }
             }
+        }
+    }
+}
+
+/// What is between the quotes of a JSON5 string, from Latin-1 or UTF-16 code units.
+fn append_escaped<T: Copy + Into<u16>>(builder: &mut wtf::StringBuilder, units: &[T]) {
+    let at = |i: usize| -> Option<u16> { units.get(i).map(|&unit| unit.into()) };
+    let mut i = 0;
+    while let Some(c) = at(i) {
+        i += 1;
+        match c {
+            // `\0` before a digit is an octal escape, which JSON5 does not have
+            0x00 if matches!(at(i), Some(0x30..=0x39)) => builder.append_latin1(b"\\x00"),
+            0x00 => builder.append_latin1(b"\\0"),
+            0x08 => builder.append_latin1(b"\\b"),
+            0x09 => builder.append_latin1(b"\\t"),
+            0x0a => builder.append_latin1(b"\\n"),
+            0x0b => builder.append_latin1(b"\\v"),
+            0x0c => builder.append_latin1(b"\\f"),
+            0x0d => builder.append_latin1(b"\\r"),
+            0x27 => builder.append_latin1(b"\\'"), // single quote
+            0x5c => builder.append_latin1(b"\\\\"), // backslash
+            0x2028 => builder.append_latin1(b"\\u2028"),
+            0x2029 => builder.append_latin1(b"\\u2029"),
+            0x01..=0x07 | 0x0e..=0x1f | 0x7f => {
+                // Other control chars → \xHH
+                builder.append_latin1(b"\\x");
+                builder.append_lchar(bun_core::fmt::hex_char_lower((c >> 4) as u8));
+                builder.append_lchar(bun_core::fmt::hex_char_lower(c as u8));
+            }
+            // a pair as is; an unpaired surrogate as `\uHHHH` like JSON.stringify
+            0xd800..=0xdfff => match at(i) {
+                Some(trail) if strings::u16_is_lead(c) && strings::u16_is_trail(trail) => {
+                    builder.append_uchar(c);
+                    builder.append_uchar(trail);
+                    i += 1;
+                }
+                _ => {
+                    builder.append_latin1(b"\\u");
+                    for shift in [12u8, 8, 4, 0] {
+                        builder.append_lchar(bun_core::fmt::hex_char_lower((c >> shift) as u8));
+                    }
+                }
+            },
+            _ => builder.append_uchar(c),
         }
     }
 }

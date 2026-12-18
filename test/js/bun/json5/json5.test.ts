@@ -796,6 +796,146 @@ describe("stringify", () => {
     expect(JSON5.stringify("back\\slash")).toEqual("'back\\\\slash'");
   });
 
+  describe("string quoting", () => {
+    const text = (value: unknown, space?: string | number) => JSON5.stringify(value, null, space) as string;
+    const escaped = (value: string) => JSON.stringify(value).slice(1, -1);
+    // The same text in a 16-bit buffer.
+    const wide = (value: string) => Buffer.from(value, "utf16le").toString("utf16le");
+
+    // What is between the quotes, made from the text of JSON.stringify, which is another implementation of the escapes.
+    const fromJSON = (value: string) =>
+      escaped(value).replace(
+        /\\\\|\\"|\\u00([0-9a-f]{2})|['\x7f\u2028\u2029]/g,
+        (token: string, hex: string | undefined, offset: number, json: string) => {
+          if (token === "\\\\") return token;
+          if (token === '\\"') return '"';
+          if (token === "'") return "\\'";
+          if (hex === undefined) return token === "\x7f" ? "\\x7f" : "\\u" + token.charCodeAt(0).toString(16);
+          if (hex === "00") return /\d/.test(json[offset + token.length] ?? "") ? "\\x00" : "\\0";
+          return hex === "0b" ? "\\v" : "\\x" + hex;
+        },
+      );
+
+    // Every code unit that has an escape, and the code units beside them.
+    const ranges = [
+      [0x00, 0x1ff],
+      [0x2020, 0x202f],
+      [0xd7f0, 0xe00f],
+      [0xfff0, 0xffff],
+    ];
+    const samples = [
+      ...ranges.flatMap(([first, last]) =>
+        Array.from({ length: last - first + 1 }, (_, i) => {
+          const unit = String.fromCharCode(first + i);
+          return [unit, `a${unit}b`, `${unit}1`, ...(first + i < 0x100 ? [wide(`a${unit}1`)] : [])];
+        }).flat(),
+      ),
+      "\uDC00\uD800",
+      "\uDC00\uDC00",
+      "\uDC00\uDC00\uD800",
+      "\uD800\uD800",
+      "\uD83D\uD83D\uDE00",
+      "\uD83D\uDE00\uDE00",
+      "\uD800\uD800\uDC00\uDC00",
+    ];
+    const keys = { "a\uD800b": 1, "a\uDC00b": 2, "a\uFFFDb": 3 };
+
+    test("U+0000 is written as \\x00 when a decimal digit follows", () => {
+      // `\0` and then a digit is an octal escape, which JSON5.parse rejects.
+      const cases: [value: string, written: string][] = [
+        ["\x00", "'\\0'"],
+        ["\x00a", "'\\0a'"],
+        ["\x001", "'\\x001'"],
+        ["a\x009", "'a\\x009'"],
+        ["\x00\x000", "'\\0\\x000'"],
+        [wide("\x0012345"), "'\\x0012345'"],
+      ];
+      expect(cases.map(([value]) => text(value))).toEqual(cases.map(([, written]) => written));
+      expect(cases.map(([value]) => JSON5.parse(text(value)))).toEqual(cases.map(([value]) => value));
+      expect(text({ "\x000": "\x000" })).toBe("{'\\x000':'\\x000'}");
+      expect(JSON5.parse(text({ "\x000": "\x000" }))).toEqual({ "\x000": "\x000" });
+    });
+
+    test("an unpaired surrogate is written as \\uHHHH and a pair stays as it is", () => {
+      const cases: [value: string, written: string][] = [
+        ["\uD800", "'\\ud800'"],
+        ["\uDBFF", "'\\udbff'"],
+        ["\uDC00", "'\\udc00'"],
+        ["\uDFFF", "'\\udfff'"],
+        ["\uD7FF\uE000", "'\uD7FF\uE000'"],
+        ["\uD83D\uDE00", "'😀'"],
+        ["\uDC00\uD800", "'\\udc00\\ud800'"],
+        ["\uDC00\uDC00", "'\\udc00\\udc00'"],
+        ["\uDC00\uDC00\uD800", "'\\udc00\\udc00\\ud800'"],
+        ["\uD83D\uD83D\uDE00", "'\\ud83d😀'"],
+        ["\uD83D\uDE00\uDE00", "'😀\\ude00'"],
+        ["abc\uDBFF", "'abc\\udbff'"],
+        ["\uDFFFabc", "'\\udfffabc'"],
+        ["\uD800'\uDC00", "'\\ud800\\'\\udc00'"],
+        ["\uD800\\\uDC00", "'\\ud800\\\\\\udc00'"],
+        ["\uD800\n\uDC00", "'\\ud800\\n\\udc00'"],
+        ["\uD800\0\uDC00", "'\\ud800\\0\\udc00'"],
+        ["\uD800\u2028\uDC00", "'\\ud800\\u2028\\udc00'"],
+      ];
+      expect(cases.map(([value]) => text(value))).toEqual(cases.map(([, written]) => written));
+    });
+
+    test("an unpaired surrogate is written the same way in String objects, arrays, nested objects and keys", () => {
+      expect({
+        boxed: text(new String("\uD800")),
+        nested: text(["\uD800", ["a\uDC00"], { k: "\uD83D\uDE00\uDE00" }]),
+        keys: text(keys),
+        indented: text(keys, 2),
+        tabs: text({ "\uDC00": ["\uD800"] }, "\t"),
+      }).toEqual({
+        boxed: "'\\ud800'",
+        nested: "['\\ud800',['a\\udc00'],{k:'😀\\ude00'}]",
+        keys: "{'a\\ud800b':1,'a\\udc00b':2,'a\uFFFDb':3}",
+        indented: "{\n  'a\\ud800b': 1,\n  'a\\udc00b': 2,\n  'a\uFFFDb': 3,\n}",
+        tabs: "{\n\t'\\udc00': [\n\t\t'\\ud800',\n\t],\n}",
+      });
+    });
+
+    test("every escape is the one that JSON.stringify writes, in the spelling of JSON5", () => {
+      const different = samples.filter(sample => {
+        const written = text(sample);
+        return written !== `'${fromJSON(sample)}'` || !written.isWellFormed();
+      });
+      expect({ count: different.length, first: different.slice(0, 4).map(escaped) }).toEqual({ count: 0, first: [] });
+    });
+
+    test("JSON5.parse reads the text back as the same code units, also from UTF-8 bytes", () => {
+      // The escape is the form that JSON5.parse reads back. It reads a raw unpaired surrogate as U+FFFD.
+      expect(JSON5.parse("'a\\udc00b'")).toBe("a\uDC00b");
+
+      const read = (input: any) => {
+        try {
+          return JSON5.parse(input);
+        } catch {
+          return undefined;
+        }
+      };
+      const lost = [...samples, "\uD800\u2028", "\uD800\u2029"].filter(sample => {
+        const written = text(sample);
+        return read(written) !== sample || read(Buffer.from(written)) !== sample;
+      });
+      expect({ count: lost.length, first: lost.slice(0, 4).map(escaped) }).toEqual({ count: 0, first: [] });
+
+      for (const space of [undefined, 2, "\t"]) {
+        const back = JSON5.parse(text({ keys, values: Object.keys(keys) }, space)) as {
+          keys: object;
+          values: string[];
+        };
+        expect(Object.entries(back.keys).map(([key, value]) => [escaped(key), value])).toEqual([
+          ["a\\ud800b", 1],
+          ["a\\udc00b", 2],
+          ["a\uFFFDb", 3],
+        ]);
+        expect(back.values.map(escaped)).toEqual(["a\\ud800b", "a\\udc00b", "a\uFFFDb"]);
+      }
+    });
+  });
+
   test("stringifies objects with unquoted keys", () => {
     expect(JSON5.stringify({ a: 1, b: "two" })).toEqual("{a:1,b:'two'}");
   });
@@ -1489,6 +1629,7 @@ describe("round-trip: parse → stringify → parse", () => {
     test("string with null char escape", () => psp("'\\0'"));
     test("unicode characters", () => psp("'日本語'"));
     test("emoji", () => psp("'😀'"));
+    test("unpaired surrogate escapes", () => psp("['a\\ud800b', '\\udc00\\ud83d\\ude00', {'\\udfff': 1}]"));
   });
 
   describe("arrays", () => {
@@ -1588,6 +1729,7 @@ describe("round-trip: stringify → parse → stringify", () => {
     test("unicode string", () => sps("日本語"));
     test("emoji string", () => sps("😀🎉"));
     test("string with control chars", () => sps("\x01\x02\x03"));
+    test("string with unpaired surrogates", () => sps("a\uD800b\uDC00\uD83D\uDE00"));
   });
 
   describe("arrays", () => {
@@ -1648,6 +1790,7 @@ describe("round-trip: stringify → parse → stringify", () => {
         nested: { a: { b: [null, Infinity] } },
       }));
     test("empty containers pretty-printed", () => spsPretty({ arr: [], obj: {} }));
+    test("unpaired surrogates in keys and values", () => spsPretty({ "a\uDC00b": ["\uD800", "\uD83D\uDE00\uDE00"] }));
   });
 
   describe("undefined/symbol/function values", () => {

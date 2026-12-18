@@ -58,6 +58,20 @@ unsafe extern "C" fn highway_memmem16(h: *const u16, n: usize, nd: *const u16, k
 }
 
 #[unsafe(no_mangle)]
+unsafe extern "C" fn simdutf__utf8_length_from_utf16le(units: *const u16, len: usize) -> usize {
+    // SAFETY: see `slice_from_raw`.
+    unsafe { slice_from_raw(units, len) }
+        .iter()
+        .map(|unit| match unit {
+            0..0x80 => 1,
+            // Two of them are a pair, of four bytes.
+            0x80..0x800 | 0xD800..0xE000 => 2,
+            _ => 3,
+        })
+        .sum()
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "C" fn simdutf__utf8_length_from_utf16le_with_replacement(
     units: *const u16,
     len: usize,

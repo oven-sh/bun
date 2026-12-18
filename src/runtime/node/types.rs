@@ -1118,18 +1118,17 @@ pub(crate) struct VectorArrayBuffer {
     /// The collected elements, in order. Rooted (and their backing stores
     /// pinned), along with `value`, from `from_js(.., pin: true)` until drop.
     pub(crate) views: Vec<JSValue>,
-    /// The pinned elements over a non-shared `WebAssembly.Memory`. A pin doesn't stop `grow()`
-    /// from freeing the memory's block.
-    wasm: Vec<WasmElement>,
+    /// The pinned elements whose bytes [`can_be_freed_while_pinned`](jsc::ArrayBuffer::can_be_freed_while_pinned).
+    freeable: Vec<FreeableElement>,
     pinned: bool,
 }
 
-struct WasmElement {
+struct FreeableElement {
     /// Its position in `buffers`.
     index: usize,
     view: JSValue,
-    /// The native bytes its iovec points to.
-    native: Option<PinnedArrayBuffer>,
+    /// The bytes its iovec points to: native ones, unless the I/O fills a resizable buffer.
+    target: Option<PinnedArrayBuffer>,
 }
 
 impl Drop for VectorArrayBuffer {
@@ -1157,7 +1156,7 @@ unsafe extern "C" {
             element: JSValue,
             data: *mut u8,
             byte_len: usize,
-            is_wasm_memory: bool,
+            can_be_freed: bool,
         ),
     ) -> i32;
 }
@@ -1167,7 +1166,7 @@ unsafe extern "C" fn append_buffer_span(
     element: JSValue,
     data: *mut u8,
     byte_len: usize,
-    is_wasm_memory: bool,
+    can_be_freed: bool,
 ) {
     // SAFETY: `ctx` is the `&mut VectorArrayBuffer` passed to
     // `Bun__JSArray__collectBufferSpans` by `from_js` below, alive for the
@@ -1178,11 +1177,11 @@ unsafe extern "C" fn append_buffer_span(
     } else {
         (data, byte_len)
     };
-    if is_wasm_memory {
-        out.wasm.push(WasmElement {
+    if can_be_freed {
+        out.freeable.push(FreeableElement {
             index: out.buffers.len(),
             view: element,
-            native: None,
+            target: None,
         });
     }
     // SAFETY: the backing store of `element`. It is pinned, or no JS runs before the I/O. See `from_js`.
@@ -1211,7 +1210,7 @@ impl VectorArrayBuffer {
             value: val,
             buffers: Vec::new(),
             views: Vec::new(),
-            wasm: Vec::new(),
+            freeable: Vec::new(),
             pinned: false,
         };
         bun_jsc::validation_scope!(scope, global_object);
@@ -1240,7 +1239,7 @@ impl VectorArrayBuffer {
         }
         match status {
             0 => {
-                for element in &mut out.wasm {
+                for element in &mut out.freeable {
                     let pinned = if read {
                         PinnedArrayBuffer::root(global_object, element.view).map(|mut pinned| {
                             let len = pinned.byte_len;
@@ -1258,7 +1257,7 @@ impl VectorArrayBuffer {
                     // SAFETY: `pinned` keeps the bytes until `write_back`, which clears `buffers`.
                     out.buffers[element.index] =
                         unsafe { IoVecMut::from_raw(bytes.as_mut_ptr(), bytes.len()) };
-                    element.native = Some(pinned);
+                    element.target = Some(pinned);
                 }
                 Ok(out)
             }
@@ -1284,13 +1283,13 @@ impl VectorArrayBuffer {
     /// See [`PinnedArrayBuffer::write_back`].
     pub(crate) fn write_back(&mut self, bytes_read: usize) {
         let (mut start, mut counted) = (0, 0);
-        for mut element in self.wasm.drain(..) {
+        for mut element in self.freeable.drain(..) {
             start += self.buffers[counted..element.index]
                 .iter()
                 .map(IoVecMut::size)
                 .sum::<usize>();
             counted = element.index;
-            if let Some(pinned) = &mut element.native {
+            if let Some(pinned) = &mut element.target {
                 pinned.write_back(bytes_read.saturating_sub(start));
             }
         }

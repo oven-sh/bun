@@ -552,6 +552,8 @@ impl Watcher {
         to_static: fn(&'a [u8]) -> Cow<'static, [u8]>,
         hash: HashType,
     ) -> sys::Result<()> {
+        // Windows may refuse to put another file in the place of one that is open.
+        let file = file.filter(|_| !WATCHES_BY_PATH);
         let file = file.map(CloseOnDrop::from);
         let watchlist = &mut self.state.lock().watchlist;
 

@@ -5557,7 +5557,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     }
 
     /// `Symbol.iterator` or `Symbol["iterator"]`
-    fn is_symbol_instance(&self, expr: &Expr) -> bool {
+    pub(crate) fn is_symbol_instance(&self, expr: &Expr) -> bool {
         let is_symbol = |target| self.unbound_name(target) == Some(b"Symbol");
         match &expr.data {
             js_ast::ExprData::EDot(dot) => dot.can_be_removed_if_unused && is_symbol(&dot.target),

@@ -1,0 +1,2 @@
+[bun_install]
+"tested_then_indexed:src/install/cache_pack.rs" = 1

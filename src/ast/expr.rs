@@ -648,18 +648,30 @@ impl Expr {
                     *rotations_left -= 1;
                     return before.join_with_comma(join(op, last, b, rotations_left));
                 }
-
-                // "a op (b op c)" => "(a op b) op c"
-                // "a op (b op (c op d))" => "((a op b) op c) op d"
-                if let Some((left, right)) = operands_of(b, op) {
-                    *rotations_left -= 1;
-                    return join(op, join(op, a, left, rotations_left), right, rotations_left);
-                }
             }
-            binary(op, a, b)
+
+            // "a op (b op c)" => "(a op b) op c"
+            // "a op (b op (c op d))" => "((a op b) op c) op d"
+            let mut chain = bun_collections::smallvec::SmallVec::<[Expr; 8]>::new();
+            let mut first = b;
+            while let Some((left, right)) = operands_of(first, op) {
+                // Rotating only a part of "b" would add parentheses for each operand that joins it
+                if chain.len() as u32 == *rotations_left {
+                    return binary(op, a, b);
+                }
+                chain.push(right);
+                first = left;
+            }
+            *rotations_left -= chain.len() as u32;
+            let mut joined = binary(op, a, first);
+            while let Some(right) = chain.pop() {
+                joined = join(op, joined, right, rotations_left);
+            }
+            joined
         }
 
         // Rotating copies "b", so a chain that grows from the right would take quadratic memory.
+        // With this limit it gets parentheses once for every 128 operands.
         join(op, a, b, &mut 128)
     }
 
@@ -683,9 +695,9 @@ impl Expr {
 
     pub fn join_all_with_comma(all: &[Expr]) -> Expr {
         debug_assert!(!all.is_empty());
-        match all.len() {
-            1 => all[0],
-            2 => Expr::join_with_comma(all[0], all[1]),
+        match *all {
+            [only] => only,
+            [first, second] => Expr::join_with_comma(first, second),
             _ => {
                 let mut expr = all[0];
                 for it in &all[1..] {
@@ -1477,14 +1489,6 @@ impl Data {
         }
     }
     #[inline]
-    pub fn e_binary_mut(&mut self) -> Option<&mut E::Binary> {
-        if let Data::EBinary(v) = self {
-            Some(&mut **v)
-        } else {
-            None
-        }
-    }
-    #[inline]
     pub fn e_class(&self) -> Option<StoreRef<E::Class>> {
         if let Data::EClass(v) = *self {
             Some(v)
@@ -1528,14 +1532,6 @@ impl Data {
     pub fn e_dot(&self) -> Option<StoreRef<E::Dot>> {
         if let Data::EDot(v) = *self {
             Some(v)
-        } else {
-            None
-        }
-    }
-    #[inline]
-    pub fn e_dot_mut(&mut self) -> Option<&mut E::Dot> {
-        if let Data::EDot(v) = self {
-            Some(&mut **v)
         } else {
             None
         }
@@ -1791,8 +1787,7 @@ impl Data {
                     body_loc: el.body_loc,
                     close_brace_loc: el.close_brace_loc,
                     properties,
-                    has_decorators: el.has_decorators,
-                    should_lower_standard_decorators: el.should_lower_standard_decorators,
+                    decorators: el.decorators,
                     has_auto_accessor: el.has_auto_accessor,
                 });
                 Ok(Data::EClass(StoreRef::from_bump(item)))

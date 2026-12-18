@@ -212,11 +212,13 @@ pub(crate) fn convert_stmts_for_chunk(
                                 stmt.loc,
                             );
 
-                            // An import of "bun" is printed as a variable, which is not hoisted
                             if should_extract_esm_stmts_for_wrap {
                                 stmts.append(StmtListWhich::OutsideWrapperPrefix, stmt);
-                            } else {
+                            } else if record.path.text == b"bun" {
+                                // Bun turns it into a variable, which is not hoisted above "__reExport"
                                 stmts.inside_wrapper_prefix.append_non_dependency(stmt);
+                            } else {
+                                stmts.append(StmtListWhich::InsideWrapperSuffix, stmt);
                             }
                             if !has_namespace_object {
                                 continue 'stmt_loop;
@@ -293,9 +295,13 @@ pub(crate) fn convert_stmts_for_chunk(
                                     },
                                     stmt.loc,
                                 );
+                                let starts_beside = || {
+                                    c.waits_for_importer(other_source_index as u32, source_index)
+                                };
                                 stmts.inside_wrapper_prefix.append_dependency_in_order(
                                     init_call,
                                     flag.is_async_or_has_async_dependency,
+                                    starts_beside,
                                     c.promise_all_runtime_ref,
                                 );
                             }

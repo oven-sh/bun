@@ -24,9 +24,9 @@ use crate::bun_css;
 use crate::bun_fs;
 
 use crate::BundleV2;
+use crate::HTMLImportManifest;
 #[cfg(debug_assertions)]
 use crate::LinkerContext;
-use crate::html_import_manifest as HTMLImportManifest;
 use crate::options::{self, Loader};
 use crate::{
     AdditionalFile, CompileResult, LinkerGraph, PartRange, PathTemplate, cheap_prefix_normalizer,
@@ -491,6 +491,7 @@ impl ChunkOutput<'_, '_> {
                 }
 
                 let mut count: usize = 0;
+                let mut manifests = std::collections::VecDeque::new();
                 let chunk_dir =
                     chunk.as_referenced(bun_paths::dirname_or_root(&chunk.final_rel_path));
                 let mut from_chunk_dir: &[u8] = &chunk_dir;
@@ -504,14 +505,23 @@ impl ChunkOutput<'_, '_> {
                 let use_outdir_relative_path = from_chunk_dir.is_empty()
                     || reference_path_style == ReferencePathStyle::OutdirRelative
                     || !import_prefix.is_empty();
-                let reference_to = |file_path: &[u8]| {
+                let reference_to = |file_path: &[u8], query: Query| {
                     let file_path: &[u8] = &chunk.as_referenced(file_path);
+                    if query.kind() == QueryKind::ModuleSource {
+                        return bundle.reference_to_copy(
+                            linker_graph.ast.items_target()[query.index() as usize],
+                            import_prefix,
+                            from_chunk_dir,
+                            file_path,
+                        );
+                    }
                     let path = if use_outdir_relative_path {
                         Path::from(file_path)
                     } else {
                         Path::relative(from_chunk_dir, file_path)
                     };
-                    chunk.escape_reference(path.into_portable(), linker_graph)
+                    let path = chunk.escape_reference(path.into_portable(), linker_graph);
+                    (import_prefix, path)
                 };
 
                 let urls_for_css: &[&[u8]] = if standalone_chunk_contents.is_some() {
@@ -529,6 +539,7 @@ impl ChunkOutput<'_, '_> {
                         }
                         QueryKind::Chunk
                         | QueryKind::Asset
+                        | QueryKind::ModuleSource
                         | QueryKind::Scb
                         | QueryKind::HtmlImport => {
                             let index = piece.query.index() as usize;
@@ -557,7 +568,7 @@ impl ChunkOutput<'_, '_> {
                             }
 
                             let file_path: &[u8] = match piece.query.kind() {
-                                QueryKind::Asset => {
+                                QueryKind::Asset | QueryKind::ModuleSource => {
                                     let Some(file) = additional_files[index].slice().last() else {
                                         Output::panic(format_args!(
                                             "Internal error: missing asset file"
@@ -576,20 +587,24 @@ impl ChunkOutput<'_, '_> {
                                 }
 
                                 QueryKind::HtmlImport => {
-                                    count += HTMLImportManifest::count_escaped_json(
+                                    let mut manifest = Vec::new();
+                                    HTMLImportManifest::write_escaped_json(
                                         piece.query.index(),
                                         bundle,
                                         linker_graph,
                                         chunks,
-                                    );
+                                        &mut manifest,
+                                    )
+                                    .map_err(|_| AllocError)?;
+                                    count += manifest.len();
+                                    manifests.push_back(manifest);
                                     continue;
                                 }
                                 QueryKind::None | QueryKind::ChunkId => unreachable!(),
                             };
 
-                            let reference = reference_to(file_path);
-                            let cheap_normalizer =
-                                cheap_prefix_normalizer(import_prefix, &reference);
+                            let (prefix, reference) = reference_to(file_path, piece.query);
+                            let cheap_normalizer = cheap_prefix_normalizer(prefix, &reference);
                             count += cheap_normalizer[0].len() + cheap_normalizer[1].len();
                         }
                         QueryKind::None => {}
@@ -628,6 +643,7 @@ impl ChunkOutput<'_, '_> {
                         }
                         QueryKind::Asset
                         | QueryKind::Chunk
+                        | QueryKind::ModuleSource
                         | QueryKind::Scb
                         | QueryKind::HtmlImport => {
                             let index = piece.query.index() as usize;
@@ -675,7 +691,7 @@ impl ChunkOutput<'_, '_> {
                             }
 
                             let file_path: &[u8] = match piece.query.kind() {
-                                QueryKind::Asset => 'brk: {
+                                QueryKind::Asset | QueryKind::ModuleSource => 'brk: {
                                     let files = &additional_files[index];
                                     debug_assert!(files.len() > 0);
 
@@ -713,21 +729,14 @@ impl ChunkOutput<'_, '_> {
                                 }
 
                                 QueryKind::HtmlImport => {
-                                    let start = total_buf.len();
-                                    HTMLImportManifest::write_escaped_json(
-                                        piece.query.index(),
-                                        bundle,
-                                        linker_graph,
-                                        chunks,
-                                        &mut total_buf,
-                                    )
-                                    .expect("unreachable");
+                                    let manifest = manifests.pop_front().unwrap_or_default();
+                                    total_buf.extend_from_slice(&manifest);
 
                                     if enable_source_map_shifts {
                                         // The placeholder was an HtmlImport unique key, which has
                                         // the same UNIQUE_KEY_LEN as this chunk's own key.
                                         shift.before.advance(chunk.unique_key);
-                                        shift.after.advance(&total_buf[start..]);
+                                        shift.after.advance(&manifest);
                                         shifts.push(shift);
                                     }
                                     continue;
@@ -735,9 +744,8 @@ impl ChunkOutput<'_, '_> {
                                 _ => unreachable!(),
                             };
 
-                            let reference = reference_to(file_path);
-                            let cheap_normalizer =
-                                cheap_prefix_normalizer(import_prefix, &reference);
+                            let (prefix, reference) = reference_to(file_path, piece.query);
+                            let cheap_normalizer = cheap_prefix_normalizer(prefix, &reference);
 
                             if !cheap_normalizer[0].is_empty() {
                                 total_buf.extend_from_slice(cheap_normalizer[0]);
@@ -850,6 +858,8 @@ pub enum QueryKind {
     HtmlImport = 4,
     /// Given a chunk index, print the chunk's content hash as `[hash]` prints it
     ChunkId = 5,
+    /// Given the source index of a WebAssembly file, print what the chunk imports or fetches its copy by
+    ModuleSource = 6,
 }
 
 impl QueryKind {
@@ -863,6 +873,7 @@ impl QueryKind {
             QueryKind::Scb => b'S',
             QueryKind::HtmlImport => b'H',
             QueryKind::ChunkId => b'I',
+            QueryKind::ModuleSource => b'M',
             QueryKind::None => unreachable!(),
         }
     }
@@ -876,6 +887,7 @@ impl QueryKind {
             b'S' => Some(QueryKind::Scb),
             b'H' => Some(QueryKind::HtmlImport),
             b'I' => Some(QueryKind::ChunkId),
+            b'M' => Some(QueryKind::ModuleSource),
             _ => None,
         }
     }

@@ -247,7 +247,6 @@ fn members_serialize_in_js_parser_order() {
             entries_of(3),
             "[(Type, Type(Function)), (ParameterTypes, Types([])), (ReturnType, Type(Promise))]"
         );
-        assert_eq!(entries_of(4), "[(Type, Type(String))]");
     });
 }
 

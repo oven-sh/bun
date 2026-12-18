@@ -117,6 +117,97 @@ test("made by a helper", () => {
   expect(exitCode).toBe(1);
 });
 
+test.concurrent("a test that throws where its error was made, or further up, lists the frames once", async () => {
+  using dir = tempDir("uncaught-trace-listed", {
+    "listed.test.ts": `import { test } from "bun:test";
+import assert from "node:assert";
+interface Config {
+  name: string;
+}
+function check(config: Config) {
+  assert.strictEqual(config.name, "b");
+}
+test("assertion", () => {
+  check({ name: "a" });
+});
+function parse(config: Config) {
+  throw new Error(config.name);
+}
+function load() {
+  try {
+    parse({ name: "c" });
+  } catch (error) {
+    void (error as Error).stack;
+    throw error;
+  }
+}
+test("thrown again", () => {
+  load();
+});
+test("made by the test", () => {
+  const error = new Error("made");
+  void error.stack;
+  function thrower() {
+    throw error;
+  }
+  thrower();
+});`,
+  });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "test"], cwd: String(dir), env: bunEnv, stderr: "pipe" });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  const lines = [...stderr.matchAll(/(thrown from:)|listed\.test\.ts:(\d+):\d+/g)].map(it => it[1] ?? Number(it[2]));
+  expect(lines).toEqual([7, 10, 13, 17, 24, 27, "thrown from:", 30, 32]);
+  expect(exitCode).toBe(1);
+});
+
+for (const [name, throwAgain] of [
+  ["a function without a name", `queueMicrotask(() => { throw e; });`],
+  ["a function with a name", `queueMicrotask(function later() { throw e; });`],
+]) {
+  for (const reads of [false, true]) {
+    test.concurrent(`an error thrown again by ${name}${reads ? " whose stack was read" : ""}`, async () => {
+      const main = `function origin() { throw new Error("made here"); }
+try {
+  origin();
+} catch (e) {
+  ${reads ? "e.stack;" : ""}
+  ${throwAgain}
+}`;
+      using dir = tempDir("uncaught-trace-again", { "main.mjs": main });
+      await using proc = Bun.spawn({ cmd: [bunExe(), "main.mjs"], cwd: String(dir), env: bunEnv, stderr: "pipe" });
+      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+      const lines = [...stderr.matchAll(/(thrown from:)|main\.mjs:(\d+):\d+/g)].map(it => it[1] ?? Number(it[2]));
+      expect(lines).toEqual([1, 3, "thrown from:", 6]);
+      expect(exitCode).toBe(1);
+    });
+  }
+}
+
+test.concurrent("a report lists the frames of an assertion once", async () => {
+  using dir = tempDir("uncaught-trace-reports", {
+    "listed.test.ts": `import { test } from "bun:test";
+import assert from "node:assert";
+function check(name: string) {
+  assert.strictEqual(name, "b");
+}
+test("assertion", () => {
+  check("a");
+});`,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "test", "--reporter=junit", "--reporter-outfile=report.xml"],
+    cwd: String(dir),
+    env: { ...bunEnv, GITHUB_ACTIONS: "true" },
+    stderr: "pipe",
+  });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  const linesIn = (text: string) => [...text.matchAll(/listed\.test\.ts:(\d+):\d+/g)].map(it => Number(it[1]));
+  const annotation = stderr.split("\n").find(line => line.startsWith("::error"))!;
+  expect(linesIn(annotation)).toEqual([4, 7]);
+  expect(linesIn(await Bun.file(`${dir}/report.xml`).text())).toEqual([4, 7]);
+  expect(exitCode).toBe(1);
+});
+
 test.concurrent("an error made in a helper names the helper", async () => {
   const { frames } = await traceOf(
     `function make() { return new TypeError("x"); }\nfunction thrower() {\n  throw make();\n}\nsetTimeout(thrower, 1);`,
@@ -210,3 +301,66 @@ test("kept", () => module_.exports.work(kept));`,
   expect(stderr).not.toContain("throw error;");
   expect(exitCode).toBe(1);
 });
+
+const calledInPlace = `function report(name, run) {
+  try {
+    run();
+  } catch (error) {
+    const [, caller] = error.stack.match(/:\\d+:\\d+\\)?\\n.*:(\\d+:\\d+)\\)?(?:\\n|$)/);
+    console.log(name, caller);
+  }
+}
+report("function", () => {
+  (function () {
+    throw new Error();
+  })();
+});
+report("named function", () => {
+  (function thrower() {
+    throw new Error();
+  })(1,
+     2);
+});
+report("arrow function", () => {
+  (() => {
+    throw new Error();
+  })(
+    1,
+  );
+});
+report("unary", () => {
+  !function () {
+    throw new Error();
+  }();
+});
+report("statements behind the one that throws", () => {
+  (function (it) {
+    if (it) throw new Error();
+    return it;
+  })(1);
+});
+report("tag", () => {
+  (function () {
+    throw new Error();
+  })\`x\`;
+});
+`;
+
+for (const build of [undefined, ["--target=bun"], ["--target=bun", "--minify"]]) {
+  test.concurrent(
+    `the stack of an error thrown by an immediately called function has the position of the call${build ? `: ${build.join(" ")}` : ""}`,
+    async () => {
+      using dir = tempDir("called-in-place", { "main.mjs": calledInPlace });
+      const run = async (...args: string[]) => {
+        await using proc = Bun.spawn({ cmd: [bunExe(), ...args], cwd: String(dir), env: bunEnv, stderr: "inherit" });
+        const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+        expect(exitCode).toBe(0);
+        return stdout;
+      };
+      if (build) await run("build", ...build, "--sourcemap=linked", "main.mjs", "--outfile=out.js");
+      expect(await run(build ? "out.js" : "main.mjs")).toBe(
+        "function 12:5\nnamed function 17:5\narrow function 23:5\nunary 30:4\nstatements behind the one that throws 36:5\ntag 41:5\n",
+      );
+    },
+  );
+}

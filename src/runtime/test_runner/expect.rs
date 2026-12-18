@@ -727,10 +727,10 @@ impl Expect {
                     // perfect; done
                     break;
                 }
-                if src[0] == b'\n' {
+                if let [b'\n', rest @ ..] = src {
                     // this line has less indentation than the first line, but it's empty so that's okay.
                     trimmed_buf[dst_idx] = b'\n';
-                    src = &src[1..];
+                    src = rest;
                     dst_idx += 1;
                     continue;
                 }

@@ -405,3 +405,69 @@ fn main() {
     let _ = publics().iter().any(is_on);
     let _ = wires().iter().any(is_get);
 }
+
+// Flagged: bytes do not make a pointer to a text.
+struct Inner {
+    tag: &'static str,
+}
+#[repr(C)]
+struct Outer(Inner);
+fn inner(is_first: bool) -> Inner {
+    let tag = if is_first { "a" } else { "b" };
+    Inner { tag }
+}
+fn tagged(tag: &'static str) -> Outer {
+    Outer(Inner { tag })
+}
+fn is_first() -> bool {
+    inner(true).tag == "a" || tagged("c").0.tag == "a"
+}
+
+// Fine: bytes make an array.
+struct Magic([u8; 2]);
+#[repr(C)]
+struct Header(Magic);
+fn has_magic(it: &Header) -> bool {
+    [&Magic(*b"ab"), &Magic(*b"cd"), &it.0].iter().any(|it| &it.0 == b"ab")
+}
+
+// Fine: other code can store to it by its symbol.
+struct Racy<T>(std::cell::UnsafeCell<T>);
+unsafe impl<T> Sync for Racy<T> {}
+impl<T: Copy> Racy<T> {
+    const fn new(it: T) -> Self {
+        Racy(std::cell::UnsafeCell::new(it))
+    }
+    fn get(&self) -> T {
+        unsafe { *self.0.get() }
+    }
+    fn set(&self, it: T) {
+        unsafe { *self.0.get() = it }
+    }
+}
+#[no_mangle]
+static SHARED: Racy<&str> = Racy::new("a");
+// Flagged.
+static OWN: Racy<&str> = Racy::new("a");
+fn switched() -> bool {
+    SHARED.set("b");
+    OWN.set("b");
+    SHARED.get() == "a" || OWN.get() == "a"
+}
+
+// Flagged: other code can only read the static.
+#[no_mangle]
+static FIXED: &str = "a";
+fn from_fixed(is_fixed: bool) -> bool {
+    let mode = if is_fixed { FIXED } else { "b" };
+    mode == "a"
+}
+
+// Fine: gets what the other cell held.
+fn swapped() -> bool {
+    let any = std::cell::Cell::new(&*std::env::args().collect::<String>().leak());
+    let few = std::cell::Cell::new("a");
+    few.set("b");
+    any.swap(&few);
+    few.get() == "a"
+}

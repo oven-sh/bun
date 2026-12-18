@@ -329,6 +329,7 @@ impl FS_INFORMATION_CLASS {
     pub const FileFsVolumeInformation: Self = Self(1);
     pub const FileFsSizeInformation: Self = Self(3);
     pub const FileFsDeviceInformation: Self = Self(4);
+    pub const FileFsAttributeInformation: Self = Self(5);
 }
 
 /// `FILE_STANDARD_INFORMATION` (`wdm.h`).
@@ -457,6 +458,19 @@ pub struct FILE_FS_VOLUME_INFORMATION {
     pub VolumeLabel: [WCHAR; 1],
 }
 
+/// `FILE_FS_ATTRIBUTE_INFORMATION` (`ntifs.h`). `FileSystemName` is variable-length, like `VolumeLabel` above. Here it has room
+/// for the names of NTFS and ReFS.
+#[repr(C)]
+pub struct FILE_FS_ATTRIBUTE_INFORMATION {
+    pub FileSystemAttributes: ULONG,
+    pub MaximumComponentNameLength: i32,
+    pub FileSystemNameLength: ULONG,
+    pub FileSystemName: [WCHAR; 4],
+}
+
+/// In `FILE_FS_DEVICE_INFORMATION::Characteristics` (`wdm.h`).
+pub const FILE_REMOTE_DEVICE: ULONG = 0x10;
+
 // Layout asserts against the C headers (checked via clang on Windows). Gated on
 // `windows` because this crate is also compiled on LP64 targets where
 // `c_ulong` is 64-bit, which perturbs these offsets.
@@ -474,6 +488,7 @@ const _: () = {
     assert!(core::mem::size_of::<FILE_FS_SIZE_INFORMATION>() == 24);
     assert!(core::mem::size_of::<FILE_FS_DEVICE_INFORMATION>() == 8);
     assert!(core::mem::size_of::<FILE_FS_VOLUME_INFORMATION>() == 24);
+    assert!(core::mem::size_of::<FILE_FS_ATTRIBUTE_INFORMATION>() == 20);
     assert!(core::mem::offset_of!(FILE_FS_VOLUME_INFORMATION, VolumeSerialNumber) == 8);
 };
 
@@ -741,6 +756,11 @@ pub mod ntdll {
             ShareAccess: ULONG,
             OpenOptions: ULONG,
         ) -> NTSTATUS;
+        pub fn NtOpenEvent(
+            EventHandle: *mut HANDLE,
+            DesiredAccess: ACCESS_MASK,
+            ObjectAttributes: *const OBJECT_ATTRIBUTES,
+        ) -> NTSTATUS;
         pub fn NtCreateNamedPipeFile(
             FileHandle: *mut HANDLE,
             DesiredAccess: ACCESS_MASK,
@@ -918,7 +938,12 @@ pub mod kernel32 {
             flAllocationType: DWORD,
             flProtect: DWORD,
         ) -> LPVOID;
-        #[cfg(target_arch = "x86_64")]
+        pub fn VirtualProtect(
+            lpAddress: LPVOID,
+            dwSize: usize,
+            flNewProtect: DWORD,
+            lpflOldProtect: &mut DWORD,
+        ) -> BOOL;
         pub fn RtlAddFunctionTable(
             FunctionTable: *mut RUNTIME_FUNCTION,
             EntryCount: DWORD,

@@ -4393,7 +4393,7 @@
         },
         {
           "name": "development",
-          "description": "Set NODE_ENV=development",
+          "description": "Set NODE_ENV=development. The default is production",
           "hasValue": false,
           "required": false,
           "multiple": false
@@ -4561,7 +4561,7 @@
         },
         {
           "name": "react-fast-refresh",
-          "description": "Enable React Fast Refresh transform (does not emit hot-module code, use this for testing)",
+          "description": "Enable React Fast Refresh transform (does not emit hot-module code, requires --development)",
           "hasValue": false,
           "required": false,
           "multiple": false
@@ -4683,6 +4683,14 @@
           "hasValue": false,
           "required": false,
           "multiple": true
+        },
+        {
+          "name": "css-target",
+          "description": "The oldest browsers to compile CSS for, like \"chrome120,safari17\". \"esnext\" compiles nothing away",
+          "hasValue": true,
+          "valueType": "val",
+          "required": false,
+          "multiple": false
         },
         {
           "name": "conditions",

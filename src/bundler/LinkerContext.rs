@@ -8,11 +8,13 @@ use bun_ast::{Data, Loc, Log, Range, Source};
 use bun_collections::{ArrayHashMap, AutoBitSet, HashMap, MultiArrayList, VecExt, index_sort};
 use bun_core::{self as bun, FeatureFlags};
 use bun_core::{string_joiner::StringJoiner, strings};
+use bun_hash::FxHashSet;
 use bun_sourcemap::{self as SourceMap, InputSourceMap, LineOffsetTable, SourceMapPieces};
 // Note: alias the *module* (not the `ThreadPool` struct) so
 // `ThreadPoolLib::Task` / `ThreadPoolLib::Batch` resolve as nested items.
 use crate::bake_types as bake;
 use bun_ast::{ImportKind, ImportRecord};
+use bun_sema::components::strongly_connected_components;
 use bun_threading::{WaitGroup, thread_pool as ThreadPoolLib};
 
 use crate::BundledAst as JSAst;
@@ -107,12 +109,16 @@ pub(crate) struct LinkerContext<'l, 'a> {
 
     /// User entry points (by source index) that reach a split browser `import()`: their chunk registers the chunk graph.
     pub(crate) preload_entries: AutoBitSet,
+    /// See `find_copied_css_stubs`. Its length is 0 if there are none.
+    pub(crate) copied_css_stubs: bun_collections::DynamicBitSet,
     /// Files whose only top-level effect, `init_x()` / `require_x()` calls,
     /// `merge_small_chunks` proved to be no-ops where it moved them: a chunk
     /// their chunk imports makes the same calls first.
     pub(crate) inits_already_done: Option<AutoBitSet>,
     /// The part `scan_imports_and_exports` adds to each entry point file (`u32::MAX` elsewhere).
     pub(crate) entry_point_part_indices: Vec<u32>,
+    /// Async modules that import each other, directly or through others, have the same number.
+    import_cycle_of_async_file: std::sync::OnceLock<Vec<u32>>,
 }
 
 // SAFETY: workers share `&LinkerContext`. Of `bundle` they read the graph, the transpilers and the
@@ -140,6 +146,12 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         } else {
             &self.bundle.transpiler.options
         }
+    }
+
+    /// The targets that the file is minified for, if it is a style sheet.
+    pub(crate) fn css_targets(&self, source_index: u32) -> bun_css::Targets {
+        let target = self.graph.ast.items_target()[source_index as usize];
+        self.bundle.transpiler.options.css_targets(target)
     }
 
     #[inline]
@@ -362,18 +374,11 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         let runtime_export =
             |name: &[u8]| runtime_named_exports.get(name).map(|export| export.ref_);
 
-        let options = LinkerOptions::new(&bundle.transpiler.options);
-        let (cjs_runtime_name, esm_runtime_name): (&[u8], &[u8]) = if options.profiler_names {
-            (b"__commonJS", b"__esm")
-        } else {
-            (b"__commonJSMin", b"__esmMin")
-        };
-
         let mut this = Self {
             bundle,
             resolver: &bundle.transpiler.resolver,
-            cjs_runtime_ref: runtime_export(cjs_runtime_name).expect("infallible: runtime export"),
-            esm_runtime_ref: runtime_export(esm_runtime_name).expect("infallible: runtime export"),
+            cjs_runtime_ref: runtime_export(b"__commonJS").expect("infallible: runtime export"),
+            esm_runtime_ref: runtime_export(b"__esm").expect("infallible: runtime export"),
             unbound_module_ref: Ref::NONE,
             promise_all_runtime_ref: runtime_export(b"__promiseAll")
                 .expect("infallible: runtime export"),
@@ -381,7 +386,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             preload_runtime_ref: runtime_export(b"__preload").unwrap_or(Ref::NONE),
             chunks_runtime_ref: runtime_export(b"__chunks").unwrap_or(Ref::NONE),
             graph,
-            options,
+            options: LinkerOptions::new(&bundle.transpiler.options),
             unique_key_prefix: b"",
             source_maps: SourceMapData {
                 line_offsets: SourceMapTasks::new(&bundle.line_offset_wait_group),
@@ -397,8 +402,10 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             renamer_rows: None,
             compile_results: Vec::new(),
             preload_entries: AutoBitSet::init_empty(0).expect("static AutoBitSet"),
+            copied_css_stubs: Default::default(),
             inits_already_done: None,
             entry_point_part_indices: Vec::new(),
+            import_cycle_of_async_file: Default::default(),
         };
 
         if this.options.output_format == Format::Cjs {
@@ -426,9 +433,10 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 }
 
                 // Entry points with ES6 exports must generate an exports object when
-                // targeting CommonJS. Nothing can observe the exports of an IIFE.
+                // targeting CommonJS. Only its own `module.exports` observes those of an IIFE.
                 if ast_flags.contains(AstFlags::USES_EXPORT_KEYWORD)
-                    && this.options.output_format == Format::Cjs
+                    && (this.options.output_format == Format::Cjs
+                        || ast_flags.contains(AstFlags::USES_MODULE_REF))
                 {
                     ast_flags_list[entry_point.get() as usize].insert(AstFlags::USES_EXPORTS_REF);
                     meta_flags_list[entry_point.get() as usize]
@@ -450,6 +458,9 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 .create_batch(self.bundle, &self.graph, reachable);
         let mut files = reachable.to_vec();
         files.retain(|index| !self.expects_contents_from_map(index.get()));
+        if self.options.css_source_maps == SourceMapOption::None {
+            files.retain(|index| self.parse_graph().css_asts[index.get() as usize].is_none());
+        }
         batch.push((self.source_maps.quoted_contents).create_batch(
             self.bundle,
             &self.graph,
@@ -686,10 +697,13 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             }
 
             // after validation propagate async through all importers.
-            self.graph.propagate_async_dependencies()?;
+            self.graph.propagate_async_dependencies();
         }
 
         scan_imports_and_exports(self, log)?;
+        if self.bundle.has_any_top_level_await_modules {
+            crate::source_phase_imports::report_sources_awaited_in_commonjs(self, log);
+        }
 
         // Stop now if there were errors
         if log.has_errors() {
@@ -825,6 +839,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             let _trace2 = bun::perf::trace("Bundler.markFileLiveForTreeShaking");
 
             let mut worklist: Vec<TreeShakeWork> = Vec::new();
+            let mut live_symbols = FxHashSet::default();
 
             // Tree shaking: Each entry point marks all files reachable from itself.
             // `import()` targets are marked live from the live part that holds
@@ -838,11 +853,11 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 {
                     continue;
                 }
-                self.mark_file_live_for_tree_shaking(&mut worklist, entry_point);
+                self.mark_file_live_for_tree_shaking(&mut worklist, &mut live_symbols, entry_point);
             }
 
             if self.module_preload() {
-                self.mark_preload_entries(&mut worklist)?;
+                self.mark_preload_entries(&mut worklist, &mut live_symbols)?;
             }
         }
 
@@ -942,16 +957,26 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
 
     pub(crate) fn generate_source_map_for_chunk(
         &self,
+        chunks: &[Chunk],
         chunk: &Chunk,
         output: &ChunkOutput,
         results: &CompileResultsForSourceMap<'_>,
     ) -> Result<SourceMapPieces, BunError> {
+        let has_map_file = chunk.content.sourcemap(&self.options).has_external_files();
+        let is_in_html = self.options.compile_mode.is_standalone_html();
+
         // An output that is not written anywhere has `sources` relative to the working directory.
         let mut chunk_abs_dir = Path::from(&self.resolver.opts.output_dir);
         if let Some(dir) = self.destination_dir(core::slice::from_ref(chunk)) {
             chunk_abs_dir.set(dir);
+            // An inline map ends up in the page.
+            let pages = (is_in_html && !has_map_file).then_some(chunks);
+            let page = pages.into_iter().flatten().find(|it| {
+                matches!(it.content, crate::chunk::Content::Html)
+                    && it.entry_point.entry_point_id() == chunk.entry_point.entry_point_id()
+            });
             // The final hash is not known yet, but any hash gives as many directories.
-            let mut template = chunk.template.clone();
+            let mut template = page.map_or(&chunk.template, |it| &it.template).clone();
             template.placeholder.hash = Some(template.content_hash(output.isolated_hash));
             let mut rel_path = Vec::new();
             let _ = template.print(&mut rel_path, true);
@@ -961,9 +986,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         results.generate_source_map(
             &|source_index| self.data_for_source_map(source_index),
             SourceMapOptions {
-                omit_contents: self.writes_to_disk()
-                    && !self.options.compile_mode.is_standalone_html()
-                    && chunk.content.sourcemap(&self.options).has_external_files(),
+                omit_contents: self.writes_to_disk() && !is_in_html && has_map_file,
                 chunk_abs_dir: &chunk_abs_dir,
                 sources_are_urls: self.options.full_source_maps,
                 debug_id: output.debug_id(chunk),
@@ -1027,8 +1050,6 @@ pub(crate) struct LinkerOptions<'l> {
     pub(crate) keep_names: bool,
     hides_plugin_frames: std::sync::OnceLock<bool>,
     pub(crate) minify_identifiers: bool,
-    /// Name the closure that wraps a module after its file, for stack traces and profiles.
-    pub(crate) profiler_names: bool,
     pub(crate) is_library: bool,
     pub(crate) banner: &'l [u8],
     pub(crate) footer: &'l [u8],
@@ -1078,12 +1099,10 @@ impl<'l> LinkerOptions<'l> {
             tree_shaking: options.tree_shaking,
             minify_whitespace: options.minify_whitespace,
             minify_syntax: options.minify_syntax,
-            minify_restructure: options.minify_restructure,
+            minify_restructure: options.minify_restructure && !options.is_library,
             keep_names: options.keep_names,
             hides_plugin_frames: Default::default(),
             minify_identifiers: options.minify_identifiers,
-            // Unlike esbuild, output that has no paths in comments has none in its code either
-            profiler_names: !options.minify_identifiers && !options.minify_whitespace,
             is_library: options.is_library,
             banner: &options.banner,
             footer: &options.footer,
@@ -1098,7 +1117,10 @@ impl<'l> LinkerOptions<'l> {
             ),
             module_preload: options.module_preload,
             source_maps: options.source_map,
-            css_source_maps: options.source_map_that_fits_destination(),
+            css_source_maps: match options.output.omit_css_sourcemaps {
+                true => SourceMapOption::None,
+                false => options.source_map_that_fits_destination(),
+            },
             full_source_maps: options.full_source_maps(),
             input_source_maps: options.full_source_maps() && options.output.input_sourcemaps,
             legal_comments: options.legal_comments(),
@@ -1471,6 +1493,11 @@ impl<'a> LinkerContext<'_, 'a> {
         hasher.write(&output.source_map.prefix);
         hasher.write(&output.source_map.mappings);
         hasher.write(&output.source_map.suffix);
+        for &index in &output.source_map.omitted_contents {
+            hasher.write(&self.get_source(index).contents);
+            let originals = (self.input_source_map(index).into_iter()).flat_map(|it| &it.sources);
+            (originals.flat_map(|it| &it.quoted_contents)).for_each(|it| hasher.write(it));
+        }
 
         if !output.external_legal_comments.is_empty() {
             hasher.write(&output.external_legal_comments);
@@ -1803,6 +1830,25 @@ impl<'a> LinkerContext<'_, 'a> {
         true
     }
 
+    /// Whether `file`, an async module that `importer` imports, waits for `importer`.
+    pub(crate) fn waits_for_importer(&self, file: u32, importer: u32) -> bool {
+        let cycle_of_file = self.import_cycle_of_async_file.get_or_init(|| {
+            let flags = self.graph.meta.items_flags();
+            let is_async = |file: u32| {
+                (flags.get(file as usize)).is_some_and(|it| it.is_async_or_has_async_dependency)
+            };
+            let files = self.graph.ast.items_import_records().iter();
+            let async_imports = files.map(|records| {
+                let imports = records.iter().filter(|it| it.kind == ImportKind::Stmt);
+                let files = imports.map(|it| it.source_index.get());
+                files.filter(|&file| is_async(file)).collect()
+            });
+            let edges: Vec<Vec<u32>> = async_imports.collect();
+            strongly_connected_components(&edges).0
+        });
+        cycle_of_file[file as usize] == cycle_of_file[importer as usize]
+    }
+
     pub(crate) fn line_limit(&self) -> js_printer::LineLimit<'_> {
         js_printer::LineLimit {
             bytes: self.options.line_limit,
@@ -1881,6 +1927,9 @@ impl<'a> LinkerContext<'_, 'a> {
             minify_syntax: self.options.minify_syntax,
             minify_restructure: self.options.minify_restructure,
             input_module_type: ast.module_type,
+            input_loader: Some(
+                self.parse_graph().input_files.items_loader()[source_index.get() as usize],
+            ),
             module_type: self.options.output_format,
             import_meta_ref: ast.import_meta_ref,
             import_meta_is_empty: self.options.is_library
@@ -1891,6 +1940,7 @@ impl<'a> LinkerContext<'_, 'a> {
 
             to_esm_ref,
             to_commonjs_ref,
+            import_once_ref: self.runtime_function(b"__importOnce"),
             module_preload_ref: if self.module_preload() {
                 self.preload_runtime_ref
             } else {
@@ -1916,6 +1966,12 @@ impl<'a> LinkerContext<'_, 'a> {
                 Ref::NONE
             },
 
+            wasm_file_for_dev_server: match self.options.output_format {
+                Format::InternalBakeDev => self
+                    .bundle
+                    .wasm_file_for_dev_server(source_index.get() as usize, ast.target),
+                _ => None,
+            },
             input_files_for_dev_server: if self.options.output_format == Format::InternalBakeDev {
                 Some(self.parse_graph().input_files.items_source())
             } else {
@@ -2044,7 +2100,7 @@ impl<'a> LinkerContext<'_, 'a> {
             if let crate::chunk::IntermediateOutput::Pieces(pieces) = &output.intermediate_output {
                 for piece in pieces.slice() {
                     match piece.query.kind() {
-                        crate::chunk::QueryKind::Asset => {
+                        crate::chunk::QueryKind::Asset | crate::chunk::QueryKind::ModuleSource => {
                             let from_chunk_dir = bun_paths::dirname_or_root(&chunk.final_rel_path);
                             let parse_graph = self.parse_graph();
                             let additional_files: &[AdditionalFile] =
@@ -2052,7 +2108,8 @@ impl<'a> LinkerContext<'_, 'a> {
                                     [piece.query.index() as usize]
                                     .slice();
                             debug_assert!(!additional_files.is_empty());
-                            if let AdditionalFile::OutputFile(output_file_id) = &additional_files[0]
+                            if let Some(AdditionalFile::OutputFile(output_file_id)) =
+                                additional_files.last()
                             {
                                 let path = &self.graph.additional_output_files
                                     [*output_file_id as usize]
@@ -2085,7 +2142,8 @@ impl<'a> LinkerContext<'_, 'a> {
             *chunks_with_hash.entry(own).or_default() += 1;
         }
         for (chunk, own) in chunks.iter().zip(&mut own) {
-            if matches!(chunk.content, crate::chunk::Content::Css(_))
+            if self.framework.is_none()
+                && matches!(chunk.content, crate::chunk::Content::Css(_))
                 && chunks_with_hash.get(own) > Some(&1)
             {
                 let entry_point = self.get_source(chunk.entry_point.source_index());
@@ -2334,6 +2392,7 @@ impl LinkerContext<'_, '_> {
     fn mark_preload_entries(
         &mut self,
         worklist: &mut Vec<TreeShakeWork>,
+        live_symbols: &mut FxHashSet<Ref>,
     ) -> Result<(), AllocError> {
         let files_len = self.graph.ast.len();
         let mut reaches = AutoBitSet::init_empty(files_len)?;
@@ -2391,23 +2450,13 @@ impl LinkerContext<'_, '_> {
                 1,
                 Index::RUNTIME,
             );
-            if self.graph.parts_live[id].is_set(part_index as usize) {
-                for dependency in self.graph.ast.items_parts()[id].as_slice()[part_index as usize]
-                    .dependencies
-                    .iter()
-                {
-                    worklist.push(TreeShakeWork::Part {
-                        part_index: dependency.part_index,
-                        source_index: dependency.source_index.get(),
-                    });
-                }
-            } else {
-                worklist.push(TreeShakeWork::Part {
-                    part_index,
-                    source_index: entry,
-                });
-            }
-            self.drain_tree_shake_worklist(worklist);
+            // The part has a new dependency, so it is visited again.
+            self.graph.parts_live[id].unset(part_index as usize);
+            worklist.push(TreeShakeWork::Part {
+                part_index,
+                source_index: entry,
+            });
+            self.drain_tree_shake_worklist(worklist, live_symbols);
         }
         self.preload_entries = preload_entries;
         Ok(())
@@ -2416,21 +2465,26 @@ impl LinkerContext<'_, '_> {
     pub(crate) fn mark_file_live_for_tree_shaking(
         &mut self,
         worklist: &mut Vec<TreeShakeWork>,
+        live_symbols: &mut FxHashSet<Ref>,
         source_index: crate::IndexInt,
     ) {
         debug_assert!(worklist.is_empty());
         worklist.push(TreeShakeWork::File(source_index));
-        self.drain_tree_shake_worklist(worklist);
+        self.drain_tree_shake_worklist(worklist, live_symbols);
     }
 
-    fn drain_tree_shake_worklist(&mut self, worklist: &mut Vec<TreeShakeWork>) {
+    fn drain_tree_shake_worklist(
+        &mut self,
+        worklist: &mut Vec<TreeShakeWork>,
+        live_symbols: &mut FxHashSet<Ref>,
+    ) {
         while let Some(work) = worklist.pop() {
             match work {
                 TreeShakeWork::File(src) => self.mark_file_live_step(worklist, src),
                 TreeShakeWork::Part {
                     part_index,
                     source_index,
-                } => self.mark_part_live_step(worklist, part_index, source_index),
+                } => self.mark_part_live_step(worklist, live_symbols, part_index, source_index),
             }
         }
     }
@@ -2611,6 +2665,7 @@ impl LinkerContext<'_, '_> {
     fn mark_part_live_step(
         &mut self,
         worklist: &mut Vec<TreeShakeWork>,
+        live_symbols: &mut FxHashSet<Ref>,
         part_index: crate::IndexInt,
         source_index: crate::IndexInt,
     ) {
@@ -2665,12 +2720,13 @@ impl LinkerContext<'_, '_> {
 
         for dependency in part.dependencies.iter() {
             let dep_source = dependency.source_index.get();
-            let dep_part = dependency.part_index;
-            if !self.graph.parts_live[dep_source as usize].is_set(dep_part as usize) {
-                worklist.push(TreeShakeWork::Part {
-                    part_index: dep_part,
-                    source_index: dep_source,
-                });
+            for &dep_part in self.graph.unseen_parts_of(dependency, live_symbols) {
+                if !self.graph.parts_live[dep_source as usize].is_set(dep_part as usize) {
+                    worklist.push(TreeShakeWork::Part {
+                        part_index: dep_part,
+                        source_index: dep_source,
+                    });
+                }
             }
         }
 
@@ -2817,12 +2873,10 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
 
     /// Unlike in esbuild, not every file runs again after it threw: `--aot` makes faster code of a wrapper that runs once.
     pub(crate) fn cjs_runtime_ref_for(&self, source_index: usize) -> Ref {
-        if !self.graph.meta.items_flags()[source_index].is_required_in_try {
-            self.cjs_runtime_ref
-        } else if self.options.profiler_names {
+        if self.graph.meta.items_flags()[source_index].is_required_in_try {
             self.runtime_function(b"__commonJSRetry")
         } else {
-            self.runtime_function(b"__commonJSRetryMin")
+            self.cjs_runtime_ref
         }
     }
 
@@ -2854,19 +2908,14 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 let common_js_parts = self.top_level_symbols_to_parts_for_runtime(cjs_runtime_ref);
 
                 // generate a dummy part that depends on the "__commonJS" symbol.
-                let dependencies: DependencyList =
-                    if self.options.output_format != Format::InternalBakeDev {
-                        let mut deps = DependencyList::init_capacity(common_js_parts.len());
-                        for &part in common_js_parts {
-                            deps.append_assume_capacity(Dependency {
-                                part_index: part,
-                                source_index: bun_ast::Index::RUNTIME,
-                            });
-                        }
-                        deps
-                    } else {
-                        DependencyList::new_in(bun_alloc::AstAlloc)
-                    };
+                let mut dependencies = DependencyList::new_in(bun_alloc::AstAlloc);
+                if self.options.output_format != Format::InternalBakeDev {
+                    dependencies.extend(Dependency::on_symbol(
+                        Index::RUNTIME.get(),
+                        cjs_runtime_ref,
+                        common_js_parts,
+                    ));
+                }
                 let mut symbol_uses = PartSymbolUseMap::default();
                 symbol_uses.put(wrapper_ref, SymbolUse::unscoped(1));
                 let exports_ref = self.graph.ast.items_exports_ref()[source_index as usize];
@@ -2979,32 +3028,33 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 };
 
                 // generate a dummy part that depends on the "__esm" and optionally "__promiseAll" symbols
-                let mut dependencies =
-                    DependencyList::init_capacity(esm_parts.len() + promise_all_parts.len());
-                for &part in esm_parts {
-                    dependencies.append_assume_capacity(Dependency {
-                        part_index: part,
-                        source_index: bun_ast::Index::RUNTIME,
-                    });
-                }
-                for &part in promise_all_parts {
-                    dependencies.append_assume_capacity(Dependency {
-                        part_index: part,
-                        source_index: bun_ast::Index::RUNTIME,
-                    });
-                }
+                let mut dependencies = DependencyList::new_in(bun_alloc::AstAlloc);
+                dependencies.extend(Dependency::on_symbol(
+                    Index::RUNTIME.get(),
+                    self.esm_runtime_ref,
+                    esm_parts,
+                ));
+                dependencies.extend(Dependency::on_symbol(
+                    Index::RUNTIME.get(),
+                    self.promise_all_runtime_ref,
+                    promise_all_parts,
+                ));
 
+                // A file whose code can all move out of the closure has no such symbol (`needs_wrapper_ref`).
                 let mut symbol_uses = PartSymbolUseMap::default();
-                symbol_uses.put(wrapper_ref, SymbolUse::unscoped(1));
+                let declared = wrapper_ref.to_nullable().map(|ref_| {
+                    symbol_uses.put(ref_, SymbolUse::unscoped(1));
+                    DeclaredSymbol {
+                        ref_,
+                        is_top_level: true,
+                    }
+                });
                 let part_index = self.graph.add_part_to_file(
                     source_index,
                     Part {
                         symbol_uses,
-                        declared_symbols: DeclaredSymbolList::from_slice(&[DeclaredSymbol {
-                            ref_: wrapper_ref,
-                            is_top_level: true,
-                        }])
-                        .expect("unreachable"),
+                        declared_symbols: DeclaredSymbolList::from_slice(declared.as_slice())
+                            .expect("unreachable"),
                         dependencies,
                         ..Default::default()
                     },
@@ -3039,9 +3089,9 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
 
     pub(crate) fn export_runtime_function(&self) -> &'static [u8] {
         if self.options.deprecated_namespace_object_setters {
-            b"__export"
+            b"__exportSetters"
         } else {
-            b"__exportGetters"
+            b"__export"
         }
     }
 }
@@ -3054,6 +3104,14 @@ struct PropertyAccess {
     name: bun_ast::StoreStr,
     count: u32,
     is_call_target: bool,
+    is_in_metadata: bool,
+}
+
+/// A `dotted_type` that names no value of the namespace `base`.
+struct TypeAccess {
+    part_index: usize,
+    base: Ref,
+    key: Box<[u8]>,
 }
 
 /// What following an import to its export needs.
@@ -3310,7 +3368,7 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
         let mut visited = bun_hash::FxHashSet::default();
         let mut pending = vec![start];
         while let Some(file) = pending.pop() {
-            if self.get_source(file).path.namespace == crate::resolve_import::DISABLED_NAMESPACE {
+            if crate::resolve_import::stands_for_disabled_file(&self.get_source(file).path) {
                 return Some(file);
             }
             let records = &self.ast.items_import_records()[file as usize];
@@ -3444,6 +3502,23 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
                         .get(&tracker.import_ref)
                         .unwrap();
 
+                    if status == ImportTrackerStatus::External
+                        && self.is_default_import_of_bun(
+                            tracker.import_ref,
+                            named_import,
+                            prev_source_index,
+                        )
+                    {
+                        result = MatchImport {
+                            kind: MatchImportKind::Normal,
+                            source_index: prev_source_index,
+                            r#ref: named_import.namespace_ref,
+                            name_loc: named_import.alias_loc,
+                            ..Default::default()
+                        };
+                        break 'loop_;
+                    }
+
                     if named_import.namespace_ref.is_valid() {
                         if result.kind == MatchImportKind::Normal {
                             result.kind = MatchImportKind::NormalAndNamespace;
@@ -3470,7 +3545,7 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
                             .expect("infallible: alias present")
                             .slice();
                         let imported = self.get_source(next_tracker.source_index.get()).path;
-                        if imported.namespace != crate::resolve_import::DISABLED_NAMESPACE {
+                        if !crate::resolve_import::stands_for_disabled_file(&imported) {
                             self.log.add_range_warning_fmt(
                                 Some(source),
                                 source.range_of_identifier(named_import.alias_loc),
@@ -3636,6 +3711,11 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
                         if self.ast.items_named_imports()
                             [ambiguous_tracker.data.source_index.get() as usize]
                             .contains(&ambiguous_tracker.data.import_ref)
+                            && !self
+                                .bundle
+                                .graph
+                                .files_of_source_bindings
+                                .contains(&ambiguous_tracker.data.import_ref)
                         {
                             let ambig =
                                 self.match_import_with_export(ambiguous_tracker.data, re_exports);
@@ -3673,13 +3753,11 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
                             prev_source_index,
                             tracker.import_ref,
                         );
-                        re_exports.reserve(deps.len());
-                        for &dep in deps {
-                            re_exports.push(Dependency {
-                                part_index: dep,
-                                source_index: bun_ast::Index::init(tracker.source_index.get()),
-                            });
-                        }
+                        re_exports.extend(Dependency::on_symbol(
+                            prev_source_index,
+                            tracker.import_ref,
+                            deps,
+                        ));
                     }
 
                     // If this is a re-export of another import, continue for another
@@ -3725,7 +3803,7 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
 
         // If there is a potential ambiguity, all results must be the same
         for ambig in &ambiguous_results {
-            if *ambig != result {
+            if *ambig != result && !self.bundle.bind_the_same_source(ambig.r#ref, result.r#ref) {
                 if result.kind == ambig.kind
                     && ambig.kind == MatchImportKind::Normal
                     && ambig.name_loc.start != 0
@@ -3773,6 +3851,30 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
             && !(record.kind == ImportKind::Require
                 && self.resolved_exports[record.source_index.get() as usize]
                     .contains(b"module.exports"))
+    }
+
+    /// "bun" is printed as `globalThis.Bun`, which is its own default export but has
+    /// no `default` property: bind the import like `import * as X`. `ns.default` on
+    /// `import * as ns` (a generated item) stays a property access, as in ESM output.
+    fn is_default_import_of_bun(
+        &self,
+        import_ref: Ref,
+        named_import: &NamedImport,
+        source_index: crate::IndexInt,
+    ) -> bool {
+        let record = &self.ast.items_import_records()[source_index as usize].as_slice()
+            [named_import.import_record_index as usize];
+        self.output_format != Format::InternalBakeDev
+            && record.tag == bun_ast::ImportRecordTag::Bun
+            && record.phase == bun_ast::ImportPhase::Evaluation
+            && named_import.namespace_ref.is_valid()
+            && named_import
+                .alias
+                .is_some_and(|alias| alias.slice() == b"default")
+            && !self
+                .symbols
+                .get_const(import_ref)
+                .is_some_and(|symbol| symbol.import_item_status == ImportItemStatus::Generated)
     }
 
     /// Whether the export an item of such a record matched can stand in for it.
@@ -3873,16 +3975,65 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
         }
     }
 
+    /// Whether `names`, one inside the other, lead to no value from the namespace of `source_index`.
+    #[cold]
+    fn namespace_lacks<'n>(
+        &mut self,
+        mut source_index: crate::IndexInt,
+        names: impl Iterator<Item = &'n [u8]>,
+    ) -> bool {
+        for name in names {
+            let id = source_index as usize;
+            let Some(mut export) = self.resolved_exports[id].get(name).map(|it| it.data) else {
+                let exports_kind = self.ast.items_exports_kind();
+                let re_exports_at_runtime = self.ast.items_export_star_import_records()[id]
+                    .iter()
+                    .any(|&index| {
+                        let other = self.ast.items_import_records()[id].as_slice()[index as usize]
+                            .source_index;
+                        exports_kind
+                            .get(other.get() as usize)
+                            .is_none_or(|it| it.is_dynamic())
+                    });
+                return !re_exports_at_runtime
+                    && !self.ast.items_flags()[id].contains(AstFlags::COMMONJS_LIFTED_TO_ESM);
+            };
+
+            if self.ast.items_named_imports()[export.source_index.get() as usize]
+                .contains(&export.import_ref)
+            {
+                self.cycle_detector.clear();
+                let result = self.match_import_with_export(export, &mut bun_alloc::AstAlloc::vec());
+                if result.kind != MatchImportKind::Normal {
+                    // "export { Type } from './types'"
+                    return result.kind == MatchImportKind::ProbablyTypescriptType;
+                }
+                export.source_index = crate::Index::init(result.source_index);
+                export.import_ref = result.r#ref;
+            }
+            source_index = export.source_index.get();
+            if !self.is_esm_namespace_ref(source_index, export.import_ref) {
+                break;
+            }
+        }
+        false
+    }
+
     /// The accesses for `bind_import_property_accesses`, and which of them have to stay as written.
     fn resolve_import_property_accesses(
         &mut self,
         source_index: crate::IndexInt,
         imports_to_bind: &crate::RefImportData,
         member_resolutions: &mut ImportMemberResolutions,
+        types: &mut Vec<TypeAccess>,
+        ignored_log: &'m Log,
     ) -> (Vec<PropertyAccess>, Vec<(Ref, bun_ast::StoreStr)>) {
         if self.output_format == Format::InternalBakeDev {
             return Default::default();
         }
+
+        // Decorator metadata would only repeat what the file with a bad re-export reports.
+        let log = core::mem::replace(&mut self.log, ignored_log);
 
         let id = source_index as usize;
         let mut accesses: Vec<PropertyAccess> = Vec::new();
@@ -3900,11 +4051,24 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
                     continue;
                 }
                 let resolved_exports = &self.resolved_exports[target_source as usize];
-                for (name, prop_use) in properties.iter() {
+                for (key, prop_use) in properties.iter() {
+                    if let Some(names) = bun_ast::dotted_type::names(key)
+                        && self.namespace_lacks(target_source, names)
+                    {
+                        types.push(TypeAccess {
+                            part_index,
+                            base: *base,
+                            key: Box::from(&**key),
+                        });
+                        continue;
+                    }
+                    let name_in_metadata = bun_ast::dotted_type::first_name(key);
+                    let name = name_in_metadata.unwrap_or(key);
+
                     // Missing, or only reachable through `export *` from CommonJS: stays an access.
                     let name = if let Some(index) = resolved_exports.get_index(name) {
                         bun_ast::StoreStr::new(&resolved_exports.keys()[index])
-                    } else if &**name == b"default"
+                    } else if name == b"default"
                         && self.ast.items_flags()[target_source as usize]
                             .contains(AstFlags::COMMONJS_LIFTED_TO_ESM)
                         && !LinkerContext::lifted_default_import_needs_wrapper(
@@ -3934,6 +4098,7 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
                         name,
                         count: prop_use.count_estimate,
                         is_call_target: prop_use.is_call_target,
+                        is_in_metadata: name_in_metadata.is_some(),
                     });
                 }
             }
@@ -3944,6 +4109,10 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
             if member_resolutions.contains_key(&key) {
                 continue;
             }
+            self.log = match access.is_in_metadata {
+                true => ignored_log,
+                false => log,
+            };
             self.cycle_detector.clear();
             let mut re_exports: bun_alloc::AstVec<Dependency> = bun_alloc::AstAlloc::vec();
             let result = self.match_import_with_export_inner(
@@ -3966,6 +4135,7 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
             };
             member_resolutions.insert(key, resolved);
         }
+        self.log = log;
 
         // The printer substitutes every `X.name` of the file, so one call that needs `X` as `this` keeps them all.
         let mut keeps_this: Vec<(Ref, bun_ast::StoreStr)> = Vec::new();
@@ -4117,14 +4287,15 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         false
     }
 
-    /// The chunk of a lifted CommonJS module exports its namespace object as `default`.
+    /// The chunk of a lifted CommonJS module, or of an `import()`ed file with exports of one, exports its namespace object as `default`.
     pub(crate) fn chunk_default_export_is_namespace(
         meta_flags: crate::js_meta::Flags,
         ast_flags: AstFlags,
     ) -> bool {
-        meta_flags.needs_synthetic_default_export
-            && meta_flags.wrap != WrapKind::Cjs
-            && ast_flags.contains(AstFlags::COMMONJS_LIFTED_TO_ESM)
+        meta_flags.default_export_is_namespace
+            || (meta_flags.needs_synthetic_default_export
+                && meta_flags.wrap != WrapKind::Cjs
+                && ast_flags.contains(AstFlags::COMMONJS_LIFTED_TO_ESM))
     }
 
     /// Resolves every named import in one file to its matching export,
@@ -4278,11 +4449,34 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             }
         }
 
+        let (mut types, ignored_log) = (Vec::new(), Log::init());
         let (accesses, keeps_this) = matcher.resolve_import_property_accesses(
             source_index,
             imports_to_bind,
             member_resolutions,
+            &mut types,
+            &ignored_log,
         );
+
+        // A type such as `z.infer` does not keep all of `z` in the bundle.
+        for TypeAccess {
+            part_index,
+            base,
+            key,
+        } in types
+        {
+            let parts = self.graph.ast.items_parts_mut()[source_index as usize].as_mut_slice();
+            if let Some(uses) = &mut parts[part_index].import_symbol_property_uses
+                && let Some(properties) = uses.get_ptr_mut(&base)
+            {
+                let _ = properties.remove(&*key);
+            }
+            self.graph
+                .import_member_bindings
+                .entry(base)
+                .or_default()
+                .put(&key, Ref::NONE);
+        }
 
         // A part that calls such an item reads its namespace.
         if !method_call_items.is_empty() {
@@ -4338,13 +4532,14 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         let ast = self.graph.ast.split_mut();
         let meta = self.graph.meta.split_mut();
         let imports_to_bind = &mut meta.imports_to_bind[id];
-        let parts_declaring = |source_index, ref_| {
-            top_level_symbol_to_parts(
+        let dependency_on = |source_index, ref_| {
+            let declaring_parts = top_level_symbol_to_parts(
                 meta.top_level_symbol_to_parts_overlay,
                 ast.top_level_symbols_to_parts,
                 source_index,
                 ref_,
-            )
+            );
+            Dependency::on_symbol(source_index, ref_, declaring_parts)
         };
 
         let mut dependencies: Vec<Dependency> = Vec::new();
@@ -4372,12 +4567,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                     bound_bases.push(base);
                     dependencies
                         .extend_from_slice(imports_to_bind.get(&base).unwrap().re_exports.slice());
-                    for &part in parts_declaring(source_index, base) {
-                        dependencies.push(Dependency {
-                            source_index: bun_ast::Index::source(id),
-                            part_index: part,
-                        });
-                    }
+                    dependencies.extend(dependency_on(source_index, base));
                 }
                 // `name` points into `resolved_exports` keys, which outlive printing.
                 self.graph
@@ -4415,13 +4605,23 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                         },
                     );
                 }
-                for &part in parts_declaring(resolved.source_index, resolved.r#ref) {
-                    dependencies.push(Dependency {
-                        source_index: bun_ast::Index::source(resolved.source_index as usize),
-                        part_index: part,
-                    });
-                }
+                dependencies.extend(dependency_on(resolved.source_index, resolved.r#ref));
                 dependencies.extend_from_slice(&resolved.re_exports);
+            }
+            if part_accesses.iter().any(|it| it.is_in_metadata)
+                && let Some(uses) =
+                    &mut ast.parts[id].as_mut_slice()[part_index].import_symbol_property_uses
+            {
+                for base in &bound_bases {
+                    if let Some(properties) = uses.get_ptr_mut(base)
+                        && let Some(bound) = self.graph.import_member_bindings.get(base)
+                    {
+                        properties.retain(|key, _| {
+                            bun_ast::dotted_type::first_name(key)
+                                .is_none_or(|name| !bound.contains_key(name))
+                        });
+                    }
+                }
             }
             if !dependencies.is_empty() {
                 let part = &mut ast.parts[id].as_mut_slice()[part_index];
@@ -4559,7 +4759,9 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
 
             // Validate the boundary
             match kind {
-                crate::chunk::QueryKind::Asset | crate::chunk::QueryKind::Scb => {
+                crate::chunk::QueryKind::Asset
+                | crate::chunk::QueryKind::ModuleSource
+                | crate::chunk::QueryKind::Scb => {
                     if index >= self.graph.files.len() {
                         if cfg!(debug_assertions) {
                             bun_core::debug_warn!("Invalid output piece boundary");
@@ -4695,16 +4897,19 @@ impl InsideWrapperPrefix {
     }
 
     /// Behind the statements that are there already. What only starts beside an async dependency stands in its list.
+    ///
+    /// `starts_beside`: the dependency waits for this module. Behind an `await`, they would wait for each other.
     pub(crate) fn append_dependency_in_order(
         &mut self,
         call_expr: Expr,
         is_async: bool,
+        starts_beside: impl FnOnce() -> bool,
         promise_all_ref: Ref,
     ) {
         let dependencies = self.sync_dependencies_end + usize::from(self.has_async_dependency);
-        if self.stmts.len() == dependencies {
+        if self.stmts.len() == dependencies || is_async && starts_beside() {
             return if is_async || self.has_async_dependency {
-                self.append_async_dependency(call_expr, promise_all_ref)
+                self.append_to_awaited(call_expr, is_async, promise_all_ref)
             } else {
                 self.append_sync_dependency(call_expr)
             };
@@ -4724,7 +4929,18 @@ impl InsideWrapperPrefix {
         ))
     }
 
+    /// `init_foo()` can throw if it isn't async. `__promiseAll([init_bar(), init_foo])` then still handles the promise of
+    /// `init_bar()`. What stands behind `init_foo` has to be called after it.
+    fn called_by_promise_all(call_expr: Expr) -> Expr {
+        let call = call_expr.data.e_call();
+        call.expect("infallible: variant checked").target
+    }
+
     fn append_async_dependency(&mut self, call_expr: Expr, promise_all_ref: Ref) {
+        self.append_to_awaited(call_expr, true, promise_all_ref)
+    }
+
+    fn append_to_awaited(&mut self, mut call_expr: Expr, is_async: bool, promise_all_ref: Ref) {
         if !self.has_async_dependency {
             self.has_async_dependency = true;
             self.stmts.insert(
@@ -4766,15 +4982,17 @@ impl InsideWrapperPrefix {
             .eql(promise_all_ref)
         {
             // `await __promiseAll` already in place, append to the array argument
-            call.args
-                .mut_(0)
-                .data
-                .e_array_mut()
-                .expect("infallible: variant checked")
-                .items
-                .push(call_expr);
+            let array = call.args.mut_(0).data.e_array_mut();
+            let items = &mut array.expect("infallible: variant checked").items;
+            if !is_async || items.last().is_some_and(|it| it.data.e_call().is_none()) {
+                call_expr = Self::called_by_promise_all(call_expr);
+            }
+            items.push(call_expr);
         } else {
             // convert single `await init_` to `await __promiseAll([init_1(), init_2()])`
+            if !is_async {
+                call_expr = Self::called_by_promise_all(call_expr);
+            }
 
             let promise_all = Expr::init(
                 E::Identifier {

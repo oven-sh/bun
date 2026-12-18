@@ -457,8 +457,8 @@ pub fn parse(
         }
     }
 
-    while remain.len() > 0 {
-        if remain[0] == b';' {
+    while let [first, ..] = *remain {
+        if first == b';' {
             generated.columns = Ordinal::START;
 
             while remain.starts_with(&SEMICOLON_RUN) {
@@ -466,9 +466,9 @@ pub fn parse(
                 remain = &remain[HALF_USIZE..];
             }
 
-            while remain.len() > 0 && remain[0] == b';' {
+            while let [b';', rest @ ..] = remain {
                 generated.lines = generated.lines.add_scalar(1);
-                remain = &remain[1..];
+                remain = rest;
             }
 
             if remain.len() == 0 {
@@ -494,15 +494,15 @@ pub fn parse(
             .columns
             .zero_based()
             .wrapping_add(generated_column_delta.value);
-        if generated_column < 0 {
+        let Some(generated_column) = Ordinal::try_from_zero_based(generated_column) else {
             return Err(ParseFail {
                 err: crate::Error::InvalidGeneratedColumnValue,
                 loc: Loc {
                     start: i32::try_from(bytes.len() - remain.len()).unwrap_or(i32::MAX),
                 },
             });
-        }
-        generated.columns = Ordinal::from_zero_based(generated_column);
+        };
+        generated.columns = generated_column;
 
         remain = &remain[generated_column_delta.start..];
 
@@ -510,16 +510,13 @@ pub fn parse(
         // 4, or 5 variable-length fields. Having one field means there's no
         // original location information, which is pretty useless. Just ignore
         // those entries.
-        if remain.len() == 0 {
-            break;
-        }
-
-        match remain[0] {
-            b',' => {
-                remain = &remain[1..];
+        match remain {
+            [] => break,
+            [b',', rest @ ..] => {
+                remain = rest;
                 continue;
             }
-            b';' => {
+            [b';', ..] => {
                 continue;
             }
             _ => {}
@@ -562,15 +559,15 @@ pub fn parse(
             .lines
             .zero_based()
             .wrapping_add(original_line_delta.value);
-        if original_line < 0 {
+        let Some(original_line) = Ordinal::try_from_zero_based(original_line) else {
             return Err(ParseFail {
                 err: crate::Error::InvalidOriginalLineValue,
                 loc: Loc {
                     start: i32::try_from(bytes.len() - remain.len()).unwrap_or(i32::MAX),
                 },
             });
-        }
-        original.lines = Ordinal::from_zero_based(original_line);
+        };
+        original.lines = original_line;
         remain = &remain[original_line_delta.start..];
 
         // Read the original column
@@ -588,22 +585,22 @@ pub fn parse(
             .columns
             .zero_based()
             .wrapping_add(original_column_delta.value);
-        if original_column < 0 {
+        let Some(original_column) = Ordinal::try_from_zero_based(original_column) else {
             return Err(ParseFail {
                 err: crate::Error::InvalidOriginalColumnValue,
                 loc: Loc {
                     start: i32::try_from(bytes.len() - remain.len()).unwrap_or(i32::MAX),
                 },
             });
-        }
-        original.columns = Ordinal::from_zero_based(original_column);
+        };
+        original.columns = original_column;
         remain = &remain[original_column_delta.start..];
 
-        if remain.len() > 0 {
-            match remain[0] {
+        if let [next, rest @ ..] = remain {
+            match next {
                 b',' => {
                     // 4 column, but there's more on this line.
-                    remain = &remain[1..];
+                    remain = rest;
                 }
                 // 4 column, and there's no more on this line.
                 b';' => {}
@@ -639,16 +636,9 @@ pub fn parse(
                         has_names = true;
                     }
 
-                    if remain.len() > 0 {
-                        match remain[0] {
-                            // There's more on this line.
-                            b',' => {
-                                remain = &remain[1..];
-                            }
-                            // That's the end of the line.
-                            b';' => {}
-                            _ => {}
-                        }
+                    // There's more on this line.
+                    if let [b',', rest @ ..] = remain {
+                        remain = rest;
                     }
                 }
             }

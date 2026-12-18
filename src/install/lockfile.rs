@@ -7,6 +7,7 @@ use std::io::Write as _;
 
 use crate::Error as BunError;
 use bun_alloc::AllocError;
+use bun_collections::string_hash_map::EntryRef;
 use bun_collections::zig_hash_map::MapEntry;
 use bun_collections::{
     ArrayHashMap, ArrayIdentityContext, ArrayIdentityContextU64, HashMap as BunHashMap, IdSet,
@@ -257,9 +258,9 @@ impl LinkedMembers {
         while end < path.len() {
             end = strings::index_of_char_pos(path, b'/', end + 1).unwrap_or(path.len());
             let folder = &path[..end];
-            if self.real_folders.contains_key(folder) {
+            let EntryRef::Vacant(real_folder) = self.real_folders.entry_ref(folder) else {
                 continue;
-            }
+            };
             let abs = Path::resolve(&[FileSystem::get().top_level_dir(), folder]);
             let is_link = !sys::lstat(&abs).is_ok_and(|st| {
                 sys::kind_from_mode(st.st_mode as sys::Mode) != sys::EntryKind::SymLink
@@ -267,7 +268,7 @@ impl LinkedMembers {
             if is_link {
                 return self.add(path);
             }
-            self.real_folders.put(folder, ());
+            real_folder.insert(());
         }
     }
 
@@ -1019,6 +1020,45 @@ impl Lockfile {
             })
     }
 
+    /// Does the root or a workspace depend on the folder package `id` by its path?
+    fn is_workspace_declared_path(&self, id: PackageID) -> bool {
+        let packages = &self.packages;
+        let buf = self.buffers.string_bytes.as_slice();
+        let folder = packages.items_resolution()[id].folder();
+        let Some(folder) = join_top_level_dir(&[folder.slice(buf)]) else {
+            return false;
+        };
+        let names_folder = |parts: &[&[u8]]| {
+            join_top_level_dir(parts)
+                .is_some_and(|named| Path::relative(&named, &folder).is_empty())
+        };
+        (packages.items_resolution().iter())
+            .zip(packages.items_dependencies())
+            .any(|(resolution, declared)| {
+                let declarer_dir: &[u8] = match resolution.kind() {
+                    ResolutionKind::Root => b"",
+                    ResolutionKind::Workspace(dir) => dir.slice(buf),
+                    _ => return false,
+                };
+                declared.ids().any(|row| {
+                    self.buffers.resolutions[row] == id
+                        && crate::dedupe::effective_version(
+                            self,
+                            row,
+                            &self.buffers.dependencies[row],
+                        )
+                        .is_some_and(|version| match &version.value {
+                            // Relative to the project, or to the declarer if it is not rebased yet.
+                            dependency::Value::Folder(path) => {
+                                let path = bun_paths::from_portable(path.slice(buf));
+                                names_folder(&[&path]) || names_folder(&[declarer_dir, &path])
+                            }
+                            _ => false,
+                        })
+                })
+            })
+    }
+
     /// Compares paths, because bun.lock can bind a dependency that a `file:` override applies to,
     /// to any folder.
     fn is_override_selected_package(&self, id: PackageID) -> bool {
@@ -1075,7 +1115,7 @@ impl Lockfile {
                         && match resolution.tag {
                             ResolutionTag::Root | ResolutionTag::Workspace => true,
                             // One that only an override selects may be resolved too late.
-                            ResolutionTag::Folder => self.is_workspace_declared_package(id),
+                            ResolutionTag::Folder => self.is_workspace_declared_path(id),
                             _ => false,
                         }
                 })

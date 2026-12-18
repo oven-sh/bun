@@ -103,30 +103,30 @@ export var __toCommonJS = from => {
 /*__PURE__*/
 var __moduleCache;
 
-// Wraps a CommonJS closure and returns a require() function. `--aot` knows the wrappers by their text (src/aot/known_helpers).
-// The "Min" variants take the closure itself, the others a method named after the file, for stack traces.
-export var __commonJS = (cb, mod) =>
-  function __require() {
-    return (mod || (0, cb[__getOwnPropNames(cb)[0]])((mod = { exports: {} }).exports, mod), mod.exports);
-  };
-export var __commonJSMin = (cb, mod) => () => (mod || cb((mod = { exports: {} }).exports, mod), mod.exports);
+// When you do know the module is CJS
+export var __commonJS = (cb, mod) => () => (mod || cb((mod = { exports: {} }).exports, mod), mod.exports);
 
 // A module that threw runs again, as in Node.js.
-export var __commonJSRetry = (cb, mod) =>
-  function __require() {
-    try {
-      return (mod || (0, cb[__getOwnPropNames(cb)[0]])((mod = { exports: {} }).exports, mod), mod.exports);
-    } catch (e) {
-      throw ((mod = 0), e);
-    }
-  };
-export var __commonJSRetryMin = (cb, mod) => () => {
+export var __commonJSRetry = (cb, mod) => () => {
   try {
     return (mod || cb((mod = { exports: {} }).exports, mod), mod.exports);
   } catch (e) {
     throw ((mod = 0), e);
   }
 };
+
+// For "import()" of such a module: as in Node.js, it doesn't run again after it threw there.
+export var __importOnce = load => {
+  var errors = (__importErrors ??= new WeakMap());
+  if (errors.has(load)) throw errors.get(load);
+  try {
+    return load();
+  } catch (e) {
+    throw (errors.set(load, e), e);
+  }
+};
+/*__PURE__*/
+var __importErrors;
 
 export var __name = (target, name) => {
   Object.defineProperty(target, "name", {
@@ -138,15 +138,13 @@ export var __name = (target, name) => {
   return target;
 };
 
-// ESM export -> CJS export
-// except, writable incase something re-exports
-// (`deprecatedNamespaceObjectSetters`; `__exportGetters` replaces this in 1.5)
+// `__export` with setters, for `deprecatedNamespaceObjectSetters: true`
 var __returnValue = v => v;
 function __exportSetter(name, newValue) {
   this[name] = __returnValue.bind(null, newValue);
 }
 
-export var __export = /* @__PURE__ */ (target, all) => {
+export var __exportSetters = /* @__PURE__ */ (target, all) => {
   for (var name in all)
     __defProp(target, name, {
       get: all[name],
@@ -156,7 +154,8 @@ export var __export = /* @__PURE__ */ (target, all) => {
     });
 };
 
-export var __exportGetters = /* @__PURE__ */ (target, all) => {
+// ESM export -> CJS export
+export var __export = /* @__PURE__ */ (target, all) => {
   for (var name in all)
     __defProp(target, name, {
       get: all[name],
@@ -348,22 +347,15 @@ export var __decorateElement = (array, flags, name, decorators, target, extra) =
 };
 
 // A module whose evaluation threw throws the same error on every later import.
-export var __esm = (fn, res, err) =>
-  function __init() {
-    if (err) throw err[0];
+export var __esm = (fn, res, err) => () => {
+  if (fn)
     try {
-      return (fn && (res = (0, fn[__getOwnPropNames(fn)[0]])((fn = 0))), res);
+      res = fn((fn = 0));
     } catch (e) {
-      throw ((err = [e]), e);
+      err = [e];
     }
-  };
-export var __esmMin = (fn, res, err) => () => {
   if (err) throw err[0];
-  try {
-    return (fn && (res = fn((fn = 0))), res);
-  } catch (e) {
-    throw ((err = [e]), e);
-  }
+  return res;
 };
 
 // This is used for JSX inlining with React.
@@ -371,14 +363,23 @@ export var $$typeof = /* @__PURE__ */ Symbol.for("react.element");
 
 export var __jsonParse = /* @__PURE__ */ a => JSON.parse(a);
 
-export var __promiseAll = args => Promise.all(args);
+// Calls the functions in `args`. The first one that throws ends that, as in a module whose import throws.
+export var __promiseAll = args => {
+  var started = [];
+  try {
+    for (var it of args) started.push(typeof it === "function" ? it() : it);
+  } catch (e) {
+    started.push(Promise.reject(e));
+  }
+  return Promise.all(started);
+};
 
 export var __toBinary = base64 => {
   if (Uint8Array.fromBase64) return Uint8Array.fromBase64(base64);
   var table = new Uint8Array(128);
   for (var i = 0; i < 64; i++) table[i < 26 ? i + 65 : i < 52 ? i + 71 : i < 62 ? i - 4 : i * 4 - 205] = i;
   var n = base64.length,
-    bytes = new Uint8Array((((n - (base64[n - 1] == "=") - (base64[n - 2] == "=")) * 3) / 4) | 0);
+    bytes = new Uint8Array((((n - +(base64[n - 1] == "=") - +(base64[n - 2] == "=")) * 3) / 4) | 0);
   for (var i = 0, j = 0; i < n;) {
     var c0 = table[base64.charCodeAt(i++)],
       c1 = table[base64.charCodeAt(i++)],

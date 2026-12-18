@@ -39,38 +39,9 @@ pub(crate) struct CodeBeside<'a> {
     pub read_file: &'a dyn Fn(&[u8]) -> Option<Vec<u8>>,
     /// Reads a file that the code names by its whole path, which may lie anywhere.
     pub read_file_at_whole_path: &'a dyn Fn(&[u8]) -> Option<Vec<u8>>,
-    /// Is told of each file that a compiled text comes from.
-    pub note_source_of_text: Option<&'a dyn Fn(&[u8])>,
-}
-
-/// The files without which the evaluator finds other texts, each with the calls that they are passed to.
-fn find_sources_of_texts<'s>(
-    hir: &File<'s>,
-    atoms: &Interner<'s>,
-    beside: &CodeBeside<'_>,
-    calls: &[EvaluatingCall],
-    (first_call, text_allowance): (CallId, usize),
-    read: &[Rc<[u8]>],
-    found: &[FoundText],
-) -> Vec<(Rc<[u8]>, Vec<CallId>)> {
-    let sources = read.iter().map(|source| {
-        let is_other = |file: &[u8]| *file != **source;
-        let read_file = |file: &[u8]| (beside.read_file)(file).filter(|_| is_other(file));
-        let read_file_at_whole_path =
-            |file: &[u8]| (beside.read_file_at_whole_path)(file).filter(|_| is_other(file));
-        let without = CodeBeside {
-            path: beside.path,
-            read_file: &read_file,
-            read_file_at_whole_path: &read_file_at_whole_path,
-            note_source_of_text: None,
-        };
-        let mut evaluator = Evaluator::new(hir, atoms, &without, calls, first_call, text_allowance);
-        let found_without: FxHashSet<FoundText> =
-            evaluator.find_texts(calls).0.into_iter().collect();
-        let lost = found.iter().filter(|text| !found_without.contains(*text));
-        (Rc::clone(source), lost.map(|text| text.0).collect())
-    });
-    sources.collect()
+    /// Is told of each file that is read. What it holds may decide which texts are compiled, or that one isn't.
+    /// By its path, with its size.
+    pub note_file_read: Option<&'a dyn Fn(&[u8], usize)>,
 }
 
 type FoundText = (CallId, Vec<Rc<[u8]>>);
@@ -476,14 +447,6 @@ pub(crate) fn write_known_evaluations<'s>(
         let next_call = CallId(hir.calls.len() as u32);
         let mut evaluator = Evaluator::new(hir, atoms, beside, &calls, first_call, text_allowance);
         let (found, left) = evaluator.find_texts(&calls);
-        let sources = match beside.note_source_of_text {
-            Some(_) if !found.is_empty() => {
-                let read = evaluator.list_files_read();
-                let limits = (first_call, text_allowance);
-                find_sources_of_texts(hir, atoms, beside, &calls, limits, &read, &found)
-            }
-            _ => Vec::new(),
-        };
         let mut unknown = evaluator.into_unknown_imports();
         unknown.extend(hir.unknown_imports_of_texts.iter().copied());
         hir.unknown_imports_of_texts = ArenaFew::from_iter_in(unknown.into_iter(), arena);
@@ -491,14 +454,6 @@ pub(crate) fn write_known_evaluations<'s>(
             return change;
         }
         change = TreeChange::Changed;
-        if let Some(note) = beside.note_source_of_text {
-            for (source, calls) in sources {
-                let mut compiled = hir.known_evaluations.iter();
-                if compiled.any(|it| calls.contains(&it.call)) {
-                    note(&source);
-                }
-            }
-        }
         (first_call, text_allowance) = (next_call, left);
     }
     change

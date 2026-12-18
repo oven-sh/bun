@@ -440,7 +440,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         match &mut data.value {
             js_ast::StmtOrExpr::Expr(expr) => {
-                p.propagate_name(expr, |_| Some(js_ast::ClauseItem::DEFAULT_ALIAS));
+                p.propagate_name(expr, |_| {
+                    Some(E::EString::init(js_ast::ClauseItem::DEFAULT_ALIAS))
+                });
                 // `--minify-syntax` drops an unused name. The value would then be named after the generated binding.
                 let expr_name = match expr.data {
                     js_ast::ExprData::EFunction(func) => func.func.name,
@@ -1101,6 +1103,33 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
         data.decls.truncate(new_len);
 
+        if p.leaves_out_var_require && data.kind == S::Kind::KVar {
+            let decls = data.decls.slice_mut();
+            let mut kept = 0;
+            for at in 0..decls.len() {
+                let is_var_require = decls[at].value.is_none()
+                    && matches!(decls[at].binding.data, js_ast::binding::Data::BIdentifier(id)
+                        if p.is_var_require(id.r#ref));
+                if !is_var_require {
+                    decls.swap(kept, at);
+                    kept += 1;
+                }
+            }
+            if kept == 0 && new_len > 0 {
+                return;
+            }
+            data.decls.truncate(kept);
+        }
+
+        if data.kind.is_using()
+            && p.options.features.hot_module_reloading
+            && !p.options.features.lower_using
+            && p.is_in_module_scope()
+        {
+            p.alias_top_level_using(stmts, data, stmt.loc);
+            return;
+        }
+
         // Handle being exported inside a namespace
         if data.is_export
             && let Some(enclosing_namespace_arg_ref) = p.enclosing_namespace_arg_ref
@@ -1138,7 +1167,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // initialized to "null" or "undefined" into a normal variable. Note that
         // "await using" still needs the "await", so we can't do it for those.
         if p.options.features.minify_syntax && data.kind == S::Kind::KUsing {
-            data.kind = S::Kind::KLet;
+            data.kind = S::Kind::KConst;
             for d in data.decls.slice() {
                 if let Some(val) = d.value {
                     if !matches!(val.data, js_ast::ExprData::ENull(_))
@@ -1164,6 +1193,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
 
                 return;
+            }
+        }
+
+        // `if (x) var y = z;` has no scope of its own, so nothing relocated it.
+        if kind == S::Kind::KVar && p.is_inside_single_stmt_body {
+            for decl in data.decls.slice() {
+                if decl.value.is_some() {
+                    p.note_nested_var_assignment(&decl.binding);
+                }
             }
         }
 
@@ -1265,11 +1303,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 name,
             );
         }
-        if p.open_scopes()
-            .take_while(|scope| !scope.kind_stops_hoisting())
-            .any(|scope| {
-                scope.label_ref.is_valid() && p.load_name_from_ref(scope.label_ref) == name
-            })
+        let was_open = p.open_labels.insert(name, ()).is_some();
+        if was_open
+            && p.open_scopes()
+                .take_while(|scope| !scope.kind_stops_hoisting())
+                .any(|scope| {
+                    scope.label_ref.is_valid() && p.load_name_from_ref(scope.label_ref) == name
+                })
         {
             p.log().add_range_error_fmt(
                 Some(p.source),
@@ -1298,14 +1338,19 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         // If we're dropping this statement, consider control flow to be dead
         let should_drop_label = p.define.drop_labels.iter().any(|label| **label == *name);
-        let old_is_control_flow_dead = p.is_control_flow_dead;
-        p.is_control_flow_dead |= should_drop_label;
+        let was_dead = (p.is_control_flow_dead, p.is_in_dead_clause);
+        if should_drop_label {
+            p.enter_dead_branch();
+        }
 
         data.stmt = p.visit_single_stmt(data.stmt, StmtsKind::None);
         p.pop_scope();
+        if !was_open {
+            p.open_labels.remove(&name);
+        }
 
         if should_drop_label {
-            p.is_control_flow_dead = old_is_control_flow_dead;
+            (p.is_control_flow_dead, p.is_in_dead_clause) = was_dead;
             // Unlike in esbuild, a "var" inside stays declared
             if SideEffects::should_keep_stmt_in_dead_control_flow(data.stmt, p.arena) {
                 let test = p.new_expr(E::Boolean { value: false }, stmt.loc);
@@ -1544,7 +1589,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     b"Top-level return cannot be used inside an ECMAScript module",
                 );
             } else if !p.is_control_flow_dead {
-                p.has_top_level_return = true;
+                // The dev server puts each file in a function already
+                p.has_top_level_return = !p.options.features.hot_module_reloading;
             }
         }
 
@@ -1609,9 +1655,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     loc: stmt.loc,
                 });
                 return;
-            } else if block_stmts.len() == 1 && !statement_cares_about_scope(&block_stmts[0]) {
+            } else if let [only] = block_stmts
+                && !statement_cares_about_scope(only)
+            {
                 // Unwrap blocks containing a single statement
-                stmts.push(block_stmts[0]);
+                stmts.push(*only);
                 return;
             }
         }
@@ -1705,11 +1753,20 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         let effects = SideEffects::to_boolean(p, &data.test.data);
+
+        // As the body of the "if" it would become an assignment, which tree shaking keeps
+        if matches!(data.yes.data, StmtData::SLocal(_))
+            && data.no.is_none()
+            && effects.and_then(|known| known.without_side_effects()) == Some(true)
+            && p.should_remove_dead_statements()
+        {
+            return p.visit_and_append_stmt(stmts, &mut data.yes);
+        }
+
         if effects.is_some_and(|k| !k.value) {
-            let old = p.is_control_flow_dead;
-            p.is_control_flow_dead = true;
+            let was_dead = p.enter_dead_branch();
             data.yes = p.visit_single_stmt(data.yes, StmtsKind::None);
-            p.is_control_flow_dead = old;
+            (p.is_control_flow_dead, p.is_in_dead_clause) = was_dead;
         } else {
             data.yes = p.visit_single_stmt(data.yes, StmtsKind::None);
         }
@@ -1717,10 +1774,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // The "else" clause is optional
         if let Some(no) = data.no {
             if effects.is_some_and(|k| k.value) {
-                let old = p.is_control_flow_dead;
-                p.is_control_flow_dead = true;
+                let was_dead = p.enter_dead_branch();
                 data.no = Some(p.visit_single_stmt(no, StmtsKind::None));
-                p.is_control_flow_dead = old;
+                (p.is_control_flow_dead, p.is_in_dead_clause) = was_dead;
             } else {
                 data.no = Some(p.visit_single_stmt(no, StmtsKind::None));
             }
@@ -1761,7 +1817,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 StmtData::SBlock(yes) => yes.stmts.is_empty(),
                 _ => false,
             };
-            if is_empty && data.no.is_none() && p.expr_can_be_removed_if_unused(&data.test) {
+            if is_empty && data.no.is_none() && p.can_skip_evaluating(&data.test) {
                 return;
             }
         }
@@ -1960,6 +2016,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         stmts.push(*stmt);
     }
 
+    /// For code that a constant condition or "--drop" rules out, like "a" in "0 && a". Such code never decides whether the
+    /// file is CommonJS, also inside a dead clause. Returns what to restore.
+    pub(super) fn enter_dead_branch(&mut self) -> (bool, bool) {
+        let was_dead = (self.is_control_flow_dead, self.is_in_dead_clause);
+        (self.is_control_flow_dead, self.is_in_dead_clause) = (true, false);
+        was_dead
+    }
+
     fn enter_dead_clause(&mut self) {
         self.is_in_dead_clause |= !self.is_control_flow_dead;
         self.is_control_flow_dead = true;
@@ -2042,12 +2106,22 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     if let B::B::BIdentifier(id) = decl.binding.data
                         && self.symbols[id.r#ref.inner_index() as usize].kind
                             == js_ast::symbol::Kind::Constant
+                        && let Some((ref_, value)) = self.const_values.fetch_swap_remove(&id.r#ref)
                     {
-                        taken.extend(self.const_values.fetch_swap_remove(&id.r#ref));
+                        self.build_time_values.put(ref_, value);
+                        taken.push((ref_, value));
                     }
                 }
             }
         }
+    }
+
+    /// esbuild visits the values first anyway, so it reads a "const enum" that has not run.
+    fn may_read_enum_of_earlier_case(cases: &[js_ast::Case]) -> bool {
+        (cases.iter())
+            .skip_while(|case| !(case.body.iter()).any(|it| matches!(it.data, StmtData::SEnum(_))))
+            .skip(1)
+            .any(|case| case.value.is_some_and(|it| !it.is_primitive_literal()))
     }
 
     fn s_switch(p: &mut Self, stmts: &mut StmtList<'a>, stmt: &mut Stmt, data: &mut S::Switch) {
@@ -2066,7 +2140,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
             // Which cases are dead depends on all of the values, so those come first
             let mut liveness = Vec::new();
-            if data.test.unwrap_inlined().is_primitive_literal() && p.should_find_dead_clauses() {
+            if data.test.unwrap_inlined().is_primitive_literal()
+                && p.should_find_dead_clauses()
+                && !Self::may_read_enum_of_earlier_case(&data.cases)
+            {
                 for value in data
                     .cases
                     .slice_mut()

@@ -50,6 +50,7 @@ mod compile_ahead_of_time;
 /// Goes to the bundle thread and comes back with the result.
 pub(crate) struct JSBundleCompletionTask {
     config: JSBundlerConfig,
+    build_id: u32,
     /// The context whose script called `Bun.build`. The build cannot be cancelled in a live VM
     /// (see `arm_owner` below), so one for a `Bun.ModuleGraph` that stopped meanwhile runs to
     /// its end and its result is dropped.
@@ -195,6 +196,7 @@ impl JSBundleCompletionTask {
 
         let task = Box::new(JSBundleCompletionTask {
             config,
+            build_id: super::bundler_plugin::next_build_id(),
             context,
             // Copy on the JS thread because only the JS thread writes to the VM's loader.
             env: vm.env_loader().clone_loaded(),
@@ -512,7 +514,7 @@ impl JSBundleCompletionTask {
         }
 
         // Use the target-specific base path for compile mode, not the user-configured public_path
-        let module_prefix = target_base_public_path(compile_options.compile_target.os, b"root/");
+        let module_prefix = target_base_public_path(compile_options.compile_target.os);
 
         let mut flags = StandaloneFlags::default();
         if !compile_options.autoload_dotenv {
@@ -697,9 +699,12 @@ impl JSBundleCompletionTask {
             BuildOwner::Route {
                 route,
                 started_at_ns,
-                ..
+                plugins,
             } => {
                 if deliver {
+                    if let Some(plugins) = *plugins {
+                        super::bundler_plugin::release_plugin_data(plugins, self.build_id);
+                    }
                     route.on_complete(self.result, &self.log, *started_at_ns);
                 } else {
                     route.on_build_abandoned();
@@ -897,6 +902,11 @@ impl JSBundleCompletionTask {
         transpiler.options.bundler_feature_flags = Some(Box::new(config.features.clone()));
         if config.force_node_env != options::ForceNodeEnv::Unspecified {
             transpiler.options.force_node_env = config.force_node_env;
+            transpiler.options.env.node_env = config.force_node_env;
+            transpiler.options.production =
+                config.force_node_env == options::ForceNodeEnv::Production;
+            // A page has the `.env` files that its server has loaded, not those of its mode.
+            transpiler.options.env.disable_default_env_files = true;
         }
 
         transpiler.options.entry_points = config.entry_points.keys().to_vec().into_boxed_slice();
@@ -940,8 +950,7 @@ impl JSBundleCompletionTask {
         // For compile mode, set the public_path to the target-specific base path
         // This ensures embedded resources like yoga.wasm are correctly found
         if let Some(compile_opts) = &config.compile {
-            let base_public_path =
-                target_base_public_path(compile_opts.compile_target.os, b"root/");
+            let base_public_path = target_base_public_path(compile_opts.compile_target.os);
             transpiler.options.public_path = Box::from(base_public_path);
         } else {
             transpiler.options.public_path = Box::from(config.public_path.list.as_slice());
@@ -976,6 +985,7 @@ impl JSBundleCompletionTask {
             config.deprecated_namespace_object_setters;
         transpiler.options.tree_shaking_override = config.tree_shaking;
         transpiler.options.css_chunking = config.css_chunking;
+        transpiler.options.css_target = config.css_target;
         transpiler.options.min_chunk_size = config.min_chunk_size;
         transpiler.options.fold_chunks = config.fold_chunks;
         transpiler.options.module_preload = config.module_preload;
@@ -1059,6 +1069,15 @@ impl JSBundleCompletionTask {
 
         transpiler.configure_from_tsconfig();
         transpiler.configure_defines()?;
+        if !config.jsx.development {
+            transpiler.options.force_node_env = options::ForceNodeEnv::Unspecified;
+            transpiler.options.jsx.development = false;
+        }
+        if config.react_fast_refresh && transpiler.options.production {
+            let message = &b"reactFastRefresh requires development: true"[..];
+            (transpiler.log()).add_error(None, bun_ast::Loc::EMPTY, message);
+            return Err(bun_bundler::Error::BuildFailed);
+        }
 
         // After configure_defines(): downloading the target reads proxy/TLS settings from the loaded env.
         transpiler.options.compile_target_builtins = match &config.compile {
@@ -1208,6 +1227,7 @@ impl JSBundleCompletionTask {
             cancelled: &seat.cancelled,
             poster: ticket,
             turn: seat,
+            build_id: self.build_id,
         };
         let file_map = (!config.files.map.is_empty()).then_some(&config.files);
         let entry_points: Vec<&[u8]> = config.entry_points.keys().iter().map(|b| &**b).collect();

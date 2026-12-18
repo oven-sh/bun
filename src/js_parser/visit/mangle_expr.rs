@@ -4,9 +4,7 @@ use crate::p::P;
 use crate::scan::scan_side_effects::SideEffects;
 use bun_ast::expr::PrimitiveType;
 use bun_ast::known_value::to_int32;
-use bun_ast::simplify::{
-    HelperContext as _, inline_spreads_of_array_literals, mangle_object_spread,
-};
+use bun_ast::simplify::{HelperContext as _, inline_spreads_in_arguments, mangle_object_spread};
 use bun_ast::{E, Expr, ExprData, G, Loc, flags};
 use bun_core::strings;
 
@@ -26,7 +24,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) fn mangle_call(&mut self, loc: Loc, call: &mut E::Call) -> Option<Expr> {
         // "eval(...[a])" is an indirect eval in V8
         if call.kind != E::CallKind::DirectEval
-            && let Some(args) = inline_spreads_of_array_literals(&call.args)
+            && let Some(args) = inline_spreads_in_arguments(&call.args)
         {
             call.args = args;
         }
@@ -72,15 +70,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         match (target.data, name) {
             (ExprData::EString(string), b"charCodeAt") => {
                 let index = usize::try_from(int_arg_or(0)?).unwrap_or(usize::MAX);
-                let string = string.flattened(self.arena);
-                let code = if string.is_utf16() {
-                    string.slice16().get(index).map(|&code| f64::from(code))
-                } else if strings::is_all_ascii(string.slice8()) {
-                    string.slice8().get(index).map(|&code| f64::from(code))
-                } else {
-                    return None;
-                };
-                Some(Expr::init(E::Number::new(code.unwrap_or(f64::NAN)), loc))
+                let code = string.flattened(self.arena).code_unit_at(index);
+                Some(Expr::init(
+                    E::Number::new(code.map_or(f64::NAN, f64::from)),
+                    loc,
+                ))
             }
 
             (ExprData::EIdentifier(_), b"fromCharCode")
@@ -167,7 +161,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     return None;
                 }
                 has_null_prototype = matches!(value.data, ExprData::ENull(_));
-            } else if key.eql_bytes(name) {
+            } else if key.eql_string(&E::String::init(name)) {
                 found = Some(value);
             }
         }
@@ -251,8 +245,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     #[inline(never)]
     pub(crate) fn mangle_class(&self, class: &mut G::Class) {
         // Lowering hands the keys to the decorators, and assigns fields only if no key is computed
-        if class.has_decorators
-            || class.should_lower_standard_decorators
+        if class.decorators != G::ClassDecorators::None
             || (TYPESCRIPT && !self.options.use_define_for_class_fields)
         {
             return;

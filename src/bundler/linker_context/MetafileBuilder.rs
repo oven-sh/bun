@@ -44,6 +44,7 @@ use bun_ast::ExportsKind;
 use bun_ast::ImportKind;
 use bun_ast::{ImportRecord, ImportRecordFlags};
 
+use crate::Graph::InputFileFlags;
 use crate::chunk::{
     ChunkOutput, Content as ChunkContent, ReferencePathStyle, SourceMapShiftTracking,
 };
@@ -285,9 +286,9 @@ fn output_for_chunk<'c>(
     for &source_index in chunk.files_with_parts_in_chunk.keys() {
         bytes_in_output.put(source_index, 0);
     }
-    for result in compile_results {
-        let bytes = accurate_final_byte_count(c, chunk, chunks, result.code())?;
-        if !matches!(chunk.content, ChunkContent::Html) {
+    if !matches!(chunk.content, ChunkContent::Html) {
+        for result in compile_results {
+            let bytes = accurate_final_byte_count(c, chunk, chunks, result.code())?;
             let before = bytes_in_output.get(&result.source_index()).copied();
             bytes_in_output.put(result.source_index(), before.unwrap_or(0) + bytes);
         }
@@ -332,6 +333,9 @@ fn output_for_asset<'c>(c: &'c LinkerContext, asset: &'c OutputFile) -> Output<'
         path: &asset.dest_path,
         bytes: asset.size,
         inputs: Vec::from_iter(source_index.and_then(|i| Some((input_path(c, i)?, asset.size)))),
+        entry_point: source_index
+            .filter(|_| asset.output_kind == crate::options::OutputKind::EntryPoint)
+            .and_then(|i| input_path(c, i)),
         ..Default::default()
     }
 }
@@ -353,6 +357,9 @@ pub(crate) fn generate(c: &LinkerContext, chunks: &[Chunk]) -> crate::Result<Box
     let sources = parse_graph.input_files.items_source();
     let loaders = parse_graph.input_files.items_loader();
     let import_records_list = c.graph.ast.items_import_records();
+    let is_imported_as_source = |i: usize| {
+        parse_graph.input_files.items_flags()[i].contains(InputFileFlags::IS_IMPORTED_AS_SOURCE)
+    };
 
     // Iterate through all files in chunks to collect unique source indices
     let mut seen_sources = DynamicBitSet::init_empty(sources.len())?;
@@ -371,6 +378,8 @@ pub(crate) fn generate(c: &LinkerContext, chunks: &[Chunk]) -> crate::Result<Box
         let i = source_index.get() as usize;
         if i < sources.len()
             && (c.graph.files_live.is_set(i)
+                || sources[i].path.namespace == crate::resolve_import::DISABLED_NAMESPACE
+                || is_imported_as_source(i)
                 || (assets_are_outputs(c) && asset_of(c, i as u32).is_some()))
         {
             seen_sources.set(i);
@@ -397,6 +406,11 @@ pub(crate) fn generate(c: &LinkerContext, chunks: &[Chunk]) -> crate::Result<Box
         if let Some(asset) = asset_of(c, source_index as u32) {
             output_of_unique_key.put(unique_key, &asset.dest_path);
         }
+    }
+
+    let mut file_of_source_import: StringHashMap<u32> = StringHashMap::default();
+    for i in (0..sources.len() as u32).filter(|&i| is_imported_as_source(i as usize)) {
+        file_of_source_import.put(&c.bundle.placeholder_of_copy(i), i);
     }
 
     // A file that is bundled for the server and for a page has a source for each, and one entry in "inputs".
@@ -471,8 +485,9 @@ pub(crate) fn generate(c: &LinkerContext, chunks: &[Chunk]) -> crate::Result<Box
                 // Bundled imports use the target source's pretty path (same string as the
                 // "inputs" key). `record.path.text` is unreliable here: dedup can set
                 // `source_index` without rewriting the path. Externals/chunk refs fall through.
-                let import_path =
-                    input_path(c, record.source_index.get()).unwrap_or(record.path.text);
+                let wasm_file = file_of_source_import.get(record.path.text).copied();
+                let imported = wasm_file.unwrap_or_else(|| record.source_index.get());
+                let import_path = input_path(c, imported).unwrap_or(record.path.text);
                 // The import of a copied file keeps its query.
                 let unique_key = strings::split_any(import_path, b"?#")
                     .next()
@@ -500,10 +515,11 @@ pub(crate) fn generate(c: &LinkerContext, chunks: &[Chunk]) -> crate::Result<Box
                 }
 
                 // Add "external": true for external imports
-                if record
-                    .flags
-                    .contains(ImportRecordFlags::IS_EXTERNAL_WITHOUT_SIDE_EFFECTS)
-                    || !record.source_index.is_valid()
+                if wasm_file.is_none()
+                    && (record
+                        .flags
+                        .contains(ImportRecordFlags::IS_EXTERNAL_WITHOUT_SIDE_EFFECTS)
+                        || !record.source_index.is_valid())
                 {
                     import.extend_from_slice(b",\n          \"external\": true");
                 }
@@ -1097,8 +1113,7 @@ pub fn generate_markdown(metafile_json: &[u8]) -> crate::Result<Box<[u8]>> {
                                     // Try matching by basename or suffix
                                     for (input_key, _) in inputs_obj.iter() {
                                         // Check if target ends with the input key
-                                        if target.ends_with(input_key) {
-                                            let before = &target[..target.len() - input_key.len()];
+                                        if let Some(before) = target.strip_suffix(input_key) {
                                             if (before.last()).is_none_or(|&b| bun_paths::is_sep(b))
                                             {
                                                 matched_key = Some(input_key);
@@ -1475,7 +1490,7 @@ pub fn generate_markdown(metafile_json: &[u8]) -> crate::Result<Box<[u8]>> {
                     write!(md, " `{}`", BStr::new(importer))?;
                 }
             } else {
-                for importer in importers[0..5].iter() {
+                for importer in importers.iter().take(5) {
                     write!(md, " `{}`", BStr::new(importer))?;
                 }
                 write!(md, " +{} more", importers.len() - 5)?;
@@ -1764,12 +1779,12 @@ pub fn generate_markdown(metafile_json: &[u8]) -> crate::Result<Box<[u8]>> {
 /// e.g., "../utils/logger.js" -> "utils/logger.js"
 fn strip_parent_refs(path: &[u8]) -> &[u8] {
     let mut result = path;
-    while result.len() >= 3 && result.starts_with(b"../") {
-        result = &result[3..];
+    while let Some(rest) = result.strip_prefix(b"../") {
+        result = rest;
     }
     // Also handle ./ prefix
-    while result.len() >= 2 && result.starts_with(b"./") {
-        result = &result[2..];
+    while let Some(rest) = result.strip_prefix(b"./") {
+        result = rest;
     }
     result
 }

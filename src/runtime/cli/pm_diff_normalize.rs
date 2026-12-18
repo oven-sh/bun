@@ -874,6 +874,8 @@ impl<'r: 'o + 'n, 'o, 'n> Namer<'r, 'o, 'n> {
             let sym = &symbols[i];
             if self.listed[side][i]
                 || (!self.all_names && sym.original_name.len() > 2)
+                // The printer spells these values differently in a file that declares the name.
+                || matches!(sym.original_name, b"NaN" | b"undefined")
                 || sym.slot_namespace() != bun_ast::symbol::SlotNamespace::Default
             {
                 continue;

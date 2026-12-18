@@ -91,49 +91,59 @@ test("cyclic imports with async dependencies should generate async wrappers", as
   const bundled = await Bun.file(bundledPath).text();
 
   expect(bundled).toMatchInlineSnapshot(`
-    "var __getOwnPropNames = Object.getOwnPropertyNames;
-    var __esm = (fn, res, err) => function __init() {
+    "var __esm = (fn, res, err) => () => {
+      if (fn)
+        try {
+          res = fn(fn = 0);
+        } catch (e) {
+          err = [e];
+        }
       if (err)
         throw err[0];
-      try {
-        return fn && (res = (0, fn[__getOwnPropNames(fn)[0]])(fn = 0)), res;
-      } catch (e) {
-        throw err = [e], e;
-      }
+      return res;
     };
-    var __promiseAll = (args) => Promise.all(args);
+    var __promiseAll = (args) => {
+      var started = [];
+      try {
+        for (var it of args)
+          started.push(typeof it === "function" ? it() : it);
+      } catch (e) {
+        started.push(Promise.reject(e));
+      }
+      return Promise.all(started);
+    };
 
     // src/RecursiveDependencies/StoreDependencyAsync.ts
     var somePromise;
-    var init_StoreDependencyAsync = __esm({ async "src/RecursiveDependencies/StoreDependencyAsync.ts"() {
+    var init_StoreDependencyAsync = __esm(async () => {
       somePromise = await Promise.resolve("Hello World");
-    } });
+    });
 
     // src/RecursiveDependencies/StoreDependency.ts
     function StoreDependency() {
       return "A string from StoreFunc" + somePromise;
     }
-    var init_StoreDependency = __esm({ async "src/RecursiveDependencies/StoreDependency.ts"() {
+    var init_StoreDependency = __esm(async () => {
       await init_StoreDependencyAsync();
-    } });
+    });
 
     // src/RecursiveDependencies/SecondElementImport.ts
     function SecondElementImport() {
       console.log("SecondElementImport called", formValue.key);
       return formValue.key;
     }
-    var init_SecondElementImport = __esm({ async "src/RecursiveDependencies/SecondElementImport.ts"() {
+    var init_SecondElementImport = __esm(async () => {
       await init_BaseElement();
-    } });
+    });
 
     // src/RecursiveDependencies/BaseElementImport.ts
     function BaseElementImport() {
       console.log("BaseElementImport called", SecondElementImport());
       return SecondElementImport();
     }
-    var init_BaseElementImport = __esm({ async "src/RecursiveDependencies/BaseElementImport.ts"() {
+    var init_BaseElementImport = __esm(async () => {
       await init_SecondElementImport();
-    } });
+    });
 
     // src/RecursiveDependencies/BaseElement.ts
     function BaseElement() {
@@ -141,7 +151,7 @@ test("cyclic imports with async dependencies should generate async wrappers", as
       return BaseElementImport();
     }
     var depValue, formValue, listValue;
-    var init_BaseElement = __esm({ async "src/RecursiveDependencies/BaseElement.ts"() {
+    var init_BaseElement = __esm(async () => {
       await __promiseAll([
         init_StoreDependency(),
         init_BaseElementImport()
@@ -153,7 +163,7 @@ test("cyclic imports with async dependencies should generate async wrappers", as
       listValue = {
         key: depValue + "value"
       };
-    } });
+    });
 
     // src/RecursiveDependencies/AsyncEntryPoint.ts
     async function AsyncEntryPoint() {
@@ -165,7 +175,7 @@ test("cyclic imports with async dependencies should generate async wrappers", as
     await Promise.resolve();
     AsyncEntryPoint();
 
-    //# debugId=85534CACDABC38C264756E2164756E21
+    //# debugId=E73D78FD3B0C6F9264756E2164756E21
     //# sourceMappingURL=entryBuild.js.map
     "
   `);

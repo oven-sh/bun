@@ -459,7 +459,7 @@ describe.concurrent("bundler", () => {
     },
     runtimeFiles: {
       "/test.js": /* js */ `
-        import {x, y} from './entry.js'
+        import {x, y} from './out.js'
         import assert from 'assert'
         assert.strictEqual(x, 1)
         assert.strictEqual(y, 2)
@@ -1973,8 +1973,16 @@ describe.concurrent("bundler", () => {
     },
     run: { stdout: "ab x" },
   });
-  for (const deprecatedNamespaceObjectSetters of [true, false]) {
-    itBundled(`importstar/NamespaceObjectSetters${deprecatedNamespaceObjectSetters ? "Deprecated" : "Off"}`, {
+  for (const [name, deprecatedNamespaceObjectSetters, backend] of [
+    ["Default", undefined, "api"],
+    ["DefaultCLI", undefined, "cli"],
+    ["Deprecated", true, "api"],
+    ["DeprecatedCLI", true, "cli"],
+    ["Off", false, "api"],
+    ["OffCLI", false, "cli"],
+  ] as const) {
+    itBundled(`importstar/NamespaceObjectSetters${name}`, {
+      backend,
       files: {
         "/entry.js": /* js */ `
           import * as ns from './lib'

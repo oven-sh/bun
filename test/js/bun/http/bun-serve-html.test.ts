@@ -234,13 +234,13 @@ console.log("How...dashing?");
   {
     const css = await (await fetch(cssSrc!)).text();
     /* the order of the properties may change because we made add more handlers to DeclarationHandler which changes the order in which they are flushed, but semantically it should be the same */
-    expect(css.replace(/chunk-\w+/, "chunk-HASH")).toMatchInlineSnapshot(`
+    expect(css).toMatchInlineSnapshot(`
 "/* styles.css */
 .container {
   text-align: center;
   max-width: 800px;
   margin: 2rem auto;
-  font-family: system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Noto Sans, Ubuntu, Cantarell, Helvetica Neue, sans-serif;
+  font-family: system-ui, sans-serif;
 }
 
 button {
@@ -257,7 +257,6 @@ button:hover {
   color: #fff;
   background: #000;
 }
-/*# sourceMappingURL=/chunk-HASH.css.map */
 "
 `);
   }
@@ -349,10 +348,8 @@ export default p;
     const cssResponse = await fetch(`http://${hostname}:${port}/chunk-${hash}.css`);
     expect(cssResponse.status).toBe(200);
     const css = await cssResponse.text();
-    const map = await (await fetch(`${cssResponse.url}.map`)).json();
-    expect(map.sources).toEqual(["styles.css"]);
     // the base64 encoding of "LMAO OOGA BOOGA"
-    expect(css.replace(/chunk-\w+/, "chunk-HASH")).toMatchInlineSnapshot(`
+    expect(css).toMatchInlineSnapshot(`
 "/* styles.css */
 .text-file-content {
   content: url("data:text/plain;base64,TE1BTyBPT0dBIEJPT0dB");
@@ -360,7 +357,6 @@ export default p;
   white-space: pre;
   font-family: monospace;
 }
-/*# sourceMappingURL=/chunk-HASH.css.map */
 "
 `);
   });
@@ -2328,6 +2324,96 @@ describe("production headers and import.meta.env", () => {
     expect(out.jsCacheControl).toBeNull();
   });
 
+  const inline = `env = "inline"`;
+  const staging = `${inline}
+    define = { "process.env.NODE_ENV" = '"staging"', "process.env.BUN_ENV" = '"staging"', "process.env.SECRET" = "undefined" }`;
+  test.concurrent.each([
+    ["undefined", "development", "production,production", ""],
+    ["undefined", "development", "production,production", inline],
+    ["undefined", "development", "production,staging", staging],
+    ["false", "development", "production,production", inline],
+    ["false", "development", "production,staging", staging],
+    ["undefined", "production", "production,production", `define = { "process.env.NODE_ENV" = '"development"' }`],
+    ["undefined", "production", "production,production", `define = { 'process.env["NODE_ENV"]' = '"development"' }`],
+    ["{ hmr: false }", "production", "development,development", ""],
+    ["{ hmr: false }", "production", "development,development", inline],
+    ["{ hmr: false }", "production", "staging,staging", staging],
+    ["true", "production", "development,development", ""],
+    ["true", "production", "development,development", inline],
+    ["true", "production", "staging,staging", staging],
+  ])("development: %s under NODE_ENV=%s bundles for %s with %j", async (development, ambient, expected, option) => {
+    using dir = tempDir("html-node-env", {
+      "bunfig.toml": `[serve.static]\n${option}\n`,
+      "index.html": `<!DOCTYPE html><script type="module" src="./app.tsx"></script>`,
+      "app.tsx": `import "conditional";
+        console.log("NODE_ENV", process.env.NODE_ENV, "BUN_ENV", process.env.BUN_ENV, process.env.SECRET, <a />);`,
+      "node_modules/react/jsx-runtime.js": `export const jsx = () => "runtime:jsx";`,
+      "node_modules/react/jsx-dev-runtime.js": `export const jsxDEV = () => "runtime:jsxDEV";`,
+      "node_modules/conditional/package.json": `{ "exports": { "development": "./development.js", "default": "./default.js" } }`,
+      "node_modules/conditional/development.js": `console.log("condition:development");`,
+      "node_modules/conditional/default.js": `console.log("condition:default");`,
+      "serve.ts": /*js*/ `
+        import index from "./index.html";
+        using server = Bun.serve({ port: 0, development: ${development}, routes: { "/": index } });
+        const html = await (await fetch(server.url)).text();
+        const js = await (await fetch(new URL(html.match(/src="([^"]+\\.js)"/)[1], server.url))).text();
+        console.log(js.match(/"NODE_ENV",\\s*"(\\w+)",\\s*"BUN_ENV",\\s*"(\\w+)"/).slice(1).join());
+        console.log(js.match(/"condition:(\\w+)"/)[1], js.match(/"runtime:(\\w+)"/)[1]);
+        console.log(js.includes("the-secret"));
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "serve.ts"],
+      env: { ...bunEnv, NODE_ENV: ambient, BUN_ENV: ambient, SECRET: "the-secret" },
+      cwd: String(dir),
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout.trim().split(/\r?\n/)).toEqual([
+      expected,
+      expected.startsWith("production") ? "default jsx" : "development jsxDEV",
+      String(option === inline),
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
+  test.concurrent.each(
+    ["undefined", "{ hmr: false }", "true"].flatMap(development => [
+      [development, "development", [], "inlined:development"],
+      [development, "production", [], "inlined:production"],
+      [development, undefined, [], "inlined:development"],
+      [development, "production", ["--no-env-file"], ""],
+      [development, "production", ["--env-file=.env.development"], "inlined:development"],
+    ]),
+  )(
+    "development: %s under NODE_ENV=%s %j has the .env files of the server",
+    async (development, ambient, flags, expected) => {
+      using dir = tempDir("html-env-files", {
+        "bunfig.toml": `[serve.static]\nenv = "ONLY_IN_*"\n`,
+        ".env.development": "ONLY_IN_DEVELOPMENT=inlined:development\n",
+        ".env.production": "ONLY_IN_PRODUCTION=inlined:production\n",
+        "index.html": `<!DOCTYPE html><script type="module" src="./app.ts"></script>`,
+        "app.ts": `console.log(process.env.ONLY_IN_DEVELOPMENT, process.env.ONLY_IN_PRODUCTION);`,
+        "serve.ts": /*js*/ `
+        import index from "./index.html";
+        using server = Bun.serve({ port: 0, development: ${development}, routes: { "/": index } });
+        const html = await (await fetch(server.url)).text();
+        const js = await (await fetch(new URL(html.match(/src="([^"]+\\.js)"/)[1], server.url))).text();
+        console.log((js.match(/inlined:\\w+/g) ?? []).join());
+      `,
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), ...flags, "serve.ts"],
+        env: { ...bunEnv, NODE_ENV: ambient, BUN_ENV: undefined },
+        cwd: String(dir),
+        stderr: "inherit",
+      });
+      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      expect(stdout.trim()).toBe(expected);
+      expect(exitCode).toBe(0);
+    },
+  );
+
   test("distinct source maps get distinct ETags", async () => {
     const serveTs = /*js*/ `
       import index from "./index.html";
@@ -2370,7 +2456,8 @@ describe("production headers and import.meta.env", () => {
     const run = async (development: string, bunfig: string) => {
       const dir = tempDirWithFiles("html-sourcemap-override", {
         "index.html": `<!DOCTYPE html><html><body><script type="module" src="./app.ts"></script></body></html>`,
-        "app.ts": `console.log("hello" as string);`,
+        "app.ts": `import "./app.css"; console.log("hello" as string);`,
+        "app.css": `a { top: 0 }`,
         "bunfig.toml": bunfig,
         "serve.ts": /*js*/ `
           import index from "./index.html";
@@ -2380,10 +2467,13 @@ describe("production headers and import.meta.env", () => {
           const jsPath = html.match(/src="([^"]+\\.js)"/)[1];
           const js = await (await fetch(new URL(jsPath, base))).text();
           const mapRes = await fetch(new URL(jsPath + ".map", base));
+          const cssMapRes = await fetch(new URL(html.match(/href="([^"]+\\.css)"/)[1] + ".map", base));
+          if (cssMapRes.status !== mapRes.status) throw new Error("the map of the style sheet: " + cssMapRes.status);
           console.log(JSON.stringify({
             hasLinkedMapComment: /sourceMappingURL=\\/chunk-[a-z0-9]+\\.js\\.map/.test(js),
             hasInlineMapComment: js.includes("sourceMappingURL=data:application/json"),
             mapStatus: mapRes.status,
+            cssSources: cssMapRes.ok ? (await cssMapRes.json()).sources : undefined,
           }));
           await server.stop(true);
         `,
@@ -2401,18 +2491,26 @@ describe("production headers and import.meta.env", () => {
         hasLinkedMapComment: boolean;
         hasInlineMapComment: boolean;
         mapStatus: number;
+        cssSources?: string[];
       };
     };
 
+    const cssSources = ["app.css"];
     const cases: [development: string, bunfigValue: string, expected: Awaited<ReturnType<typeof run>>][] = [
       // Opt back into sourcemaps in production.
-      ["false", `"linked"`, { hasLinkedMapComment: true, hasInlineMapComment: false, mapStatus: 200 }],
-      ["false", `true`, { hasLinkedMapComment: true, hasInlineMapComment: false, mapStatus: 200 }],
+      ["false", `"linked"`, { hasLinkedMapComment: true, hasInlineMapComment: false, mapStatus: 200, cssSources }],
+      ["false", `true`, { hasLinkedMapComment: true, hasInlineMapComment: false, mapStatus: 200, cssSources }],
       ["false", `"inline"`, { hasLinkedMapComment: false, hasInlineMapComment: true, mapStatus: 404 }],
       // External emits .map files without a sourceMappingURL comment.
-      ["false", `"external"`, { hasLinkedMapComment: false, hasInlineMapComment: false, mapStatus: 200 }],
+      ["false", `"external"`, { hasLinkedMapComment: false, hasInlineMapComment: false, mapStatus: 200, cssSources }],
       // "none" matches the production default.
       ["false", `"none"`, { hasLinkedMapComment: false, hasInlineMapComment: false, mapStatus: 404 }],
+      // In development, a style sheet only has a map if sourcemap is set.
+      [
+        "{ hmr: false }",
+        `"linked"`,
+        { hasLinkedMapComment: true, hasInlineMapComment: false, mapStatus: 200, cssSources },
+      ],
       // Opt out of sourcemaps in development.
       ["{ hmr: false }", `false`, { hasLinkedMapComment: false, hasInlineMapComment: false, mapStatus: 404 }],
     ];
@@ -2494,4 +2592,46 @@ test.concurrent.skipIf(isWindows).each([
     naming: { entry: "serve.[ext]", chunk: prefix + "[name]-[hash].[ext]" },
   });
   expect(await bunRun(join(String(dir), "out", "serve.js"))).toSpawn("200");
+});
+
+describe.concurrent("bunfig [serve.static] cssTarget", () => {
+  async function serve(development: string, setting: string) {
+    using dir = tempDir("html-css-target", {
+      "index.html": `<!DOCTYPE html><html><head><link rel="stylesheet" href="./a.css"></head></html>`,
+      "a.css": `.a { color: lab(50% 20 30); .b { top: 0 } }`,
+      "bunfig.toml": `[serve.static]\n${setting}`,
+      "serve.ts": /*js*/ `
+        import index from "./index.html";
+        const server = Bun.serve({ port: 0, development: ${development}, routes: { "/": index } });
+        const html = await (await fetch(server.url)).text();
+        console.log(await (await fetch(new URL(html.match(/href="([^"]+\\.css)"/)[1], server.url))).text());
+        await server.stop(true);
+      `,
+    });
+    await using proc = Bun.spawn({ cmd: [bunExe(), "serve.ts"], env: bunEnv, cwd: String(dir), stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { css: stdout.replace(/\/\*.*?\*\/|\s/g, "").replaceAll(";}", "}"), stderr, exitCode };
+  }
+
+  describe.each(["false", "true", "{ hmr: false }"])("development: %s", development => {
+    test.each([
+      ["", ".a{color:lab(50%2030)}.a.b{top:0}"],
+      [`cssTarget = ["firefox120", "chrome90"]`, ".a{color:#a16945;color:lab(50%2030)}.a.b{top:0}"],
+      [`cssTarget = "esnext"`, ".a{color:lab(50%2030);&.b{top:0}}"],
+    ])("%p", async (setting, css) => {
+      expect(await serve(development, setting)).toMatchObject({ css, exitCode: 0 });
+    });
+  });
+
+  test.each([
+    [`"chrome90,netscape4"`, `Invalid cssTarget "netscape4"`],
+    ["[]", "Expected cssTarget to have at least one target"],
+    ["[1]", "expected string"],
+  ])("%s is an error", async (value, message) => {
+    expect(await serve("false", `cssTarget = ${value}`)).toEqual({
+      css: "",
+      stderr: expect.stringContaining(message),
+      exitCode: 1,
+    });
+  });
 });

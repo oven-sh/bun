@@ -235,9 +235,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             );
 
             // First if statement becomes root
-            if root_if.is_none() {
-                root_if = Some(if_stmt);
-            }
+            let root = root_if.get_or_insert(if_stmt);
 
             // Link to previous if statement's else branch
             if let Some(mut prev_if) = current_if {
@@ -253,7 +251,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             };
 
             if p.lexer.token != T::TElse {
-                return Ok(root_if.unwrap());
+                return Ok(*root);
             }
 
             current_if.unwrap().else_loc = p.lexer.loc();
@@ -269,7 +267,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 let no = p.parse_stmt(&mut stmt_opts)?;
                 let mut cur = current_if.unwrap();
                 cur.no = Some(no);
-                return Ok(root_if.unwrap());
+                return Ok(*root);
             }
 
             // Continue with else if
@@ -675,6 +673,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
 
                 p.forbid_initializers(decls, "of", false);
+                if is_var {
+                    for decl in decls {
+                        p.note_value_of_var(&decl.binding);
+                    }
+                }
                 p.lexer.next()?;
                 let value = p.parse_expr(Level::Comma)?;
                 p.lexer.expect(T::TCloseParen)?;
@@ -694,6 +697,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // Detect for-in loops
             if p.lexer.token == T::TIn {
                 p.forbid_initializers(decls, "in", is_var);
+                if is_var {
+                    for decl in decls {
+                        p.note_value_of_var(&decl.binding);
+                    }
+                }
                 if let Some(js_ast::StmtData::SLocal(local)) = init_.map(|init| init.data)
                     && local.kind.is_using()
                 {
@@ -1009,7 +1017,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 p.lexer.next()?;
 
                 // "export default @decorator class Foo {}"
-                if p.lexer.token == T::TAt && opts.ts_decorators.is_none() {
+                let has_decorators_here = p.lexer.token == T::TAt && opts.ts_decorators.is_none();
+                if has_decorators_here {
                     opts.ts_decorators = Some(DeferredTsDecorators {
                         scope_index: p.current_scope.children.len(),
                         values: p.parse_type_script_decorators()?,
@@ -1146,10 +1155,23 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         p.create_default_name(default_loc)
                     };
                     p.has_es_module_syntax = true;
+                    let value = match stmt.data {
+                        // As a statement it would get `default_name`, as in esbuild, which shows in snapshots and may be taken.
+                        js_ast::StmtData::SClass(mut s)
+                            if has_decorators_here
+                                && s.class.class_name.is_none()
+                                && s.class.decorators == G::ClassDecorators::StandardToLower =>
+                        {
+                            js_ast::StmtOrExpr::Expr(
+                                p.new_expr(core::mem::take(&mut s.class), stmt.loc),
+                            )
+                        }
+                        _ => js_ast::StmtOrExpr::Stmt(stmt),
+                    };
                     return Ok(p.s(
                         S::ExportDefault {
                             default_name,
-                            value: js_ast::StmtOrExpr::Stmt(stmt),
+                            value,
                         },
                         loc,
                     ));
@@ -1802,6 +1824,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             p.pop_and_flatten_scope();
             let text = p.load_name_from_ref(name.ref_);
             name.ref_ = p.declare_symbol(js_ast::symbol::Kind::HoistedFunction, name.loc, text);
+            if p.outer_scopes.is_empty() {
+                p.labeled_functions.push(name.ref_);
+            }
             return Ok(stmt);
         }
 

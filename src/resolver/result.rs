@@ -70,7 +70,13 @@ pub struct Result<'r> {
     /// Pack boolean flags to reduce padding overhead.
     /// Previously 6 separate bool fields caused ~42+ bytes of padding waste.
     pub flags: ResultFlags,
+
+    pub plugin_data: Option<PluginData>,
 }
+
+/// Where BundlerPlugin.ts keeps a `pluginData` that a callback returned.
+#[derive(Clone, Copy)]
+pub struct PluginData(pub u32);
 
 impl Default for Result<'_> {
     fn default() -> Self {
@@ -85,6 +91,7 @@ impl Default for Result<'_> {
             file_fd: FD::INVALID,
             import_kind: ast::ImportKind::Stmt,
             flags: ResultFlags::default(),
+            plugin_data: None,
         }
     }
 }
@@ -191,7 +198,7 @@ pub struct DirEntryResolveQueueItem {
     pub(crate) result: allocators::OnceResult<DirInfo>,
     /// The directory is the first `path_len` bytes of the input path.
     pub(crate) path_len: usize,
-    /// Empty, or a `DirEntry::dir` from the dirname store.
+    /// Empty, or a `DirEntry::dir` or `DirInfo::abs_path` from the dirname store.
     pub(crate) safe_path: &'static [u8],
     pub(crate) fd: FD,
 }
@@ -300,6 +307,8 @@ pub struct MatchResult {
     pub(crate) file_fd: FD,
     pub(crate) package_json: Option<&'static PackageJSON>,
     pub(crate) external_kind: ExternalKind,
+    /// The "browser" map of its package led to it.
+    pub(crate) is_remapped: bool,
 }
 
 impl Default for MatchResult {
@@ -310,6 +319,7 @@ impl Default for MatchResult {
             file_fd: FD::INVALID,
             package_json: None,
             external_kind: ExternalKind::NotExternal,
+            is_remapped: false,
         }
     }
 }

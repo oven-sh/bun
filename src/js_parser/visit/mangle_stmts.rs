@@ -45,6 +45,18 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.merge_adjacent_stmts(stmts, kind, 0)
     }
 
+    /// Whether a statement that follows a "throw" or another jump in its list has to stay.
+    fn should_keep_unreachable_stmt(&self, stmt: Stmt) -> bool {
+        // An "export {id}" anywhere in the file can name a declaration of the module scope
+        let is_exportable = self.is_in_module_scope()
+            && match stmt.data {
+                StmtData::SClass(_) => true,
+                StmtData::SLocal(local) => local.kind != S::Kind::KVar,
+                _ => false,
+            };
+        is_exportable || SideEffects::should_keep_stmt_in_dead_control_flow(stmt, self.arena)
+    }
+
     #[inline(never)]
     fn merge_adjacent_stmts(
         &mut self,
@@ -70,9 +82,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let mut merged_tests = 0;
         let mut rest = stmts.iter();
         while let Some(&stmt) = rest.next() {
-            if is_control_flow_dead
-                && !SideEffects::should_keep_stmt_in_dead_control_flow(stmt, self.arena)
-            {
+            if is_control_flow_dead && !self.should_keep_unreachable_stmt(stmt) {
                 // Strip unnecessary statements if the control flow is dead here
                 continue;
             }
@@ -181,31 +191,33 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         }
 
                         // "if (a) return b; else if (c) return d; else return e;" => "if (a) return b; if (c) return d; return e;"
-                        let mut last = stmt;
-                        while let StmtData::SIf(mut s) = last.data
-                            && is_jump_statement(s.yes)
-                            && let Some(no) = s.no.take()
-                        {
-                            result.push(last);
-                            last = no;
+                        if !is_if_nested_too_deep(stmt) {
+                            let mut last = stmt;
+                            while let StmtData::SIf(mut s) = last.data
+                                && is_jump_statement(s.yes)
+                                && let Some(no) = s.no.take()
+                            {
+                                result.push(last);
+                                last = no;
+                            }
+                            self.append_if_or_label_body_preserving_scope(&mut result, last);
+                            is_control_flow_dead |=
+                                result.last().is_some_and(|&last| is_jump_statement(last));
+                            continue;
                         }
-                        self.append_if_or_label_body_preserving_scope(&mut result, last);
-                        is_control_flow_dead |=
-                            result.last().is_some_and(|&last| is_jump_statement(last));
-                        continue;
                     }
                 }
 
                 StmtData::SReturn(mut s) => {
-                    if let Some(value) = &mut s.value {
-                        self.absorb_last_expr_stmt(&mut result, value);
-                    }
-                    is_control_flow_dead = true;
+                    let is_merged = (s.value.as_mut())
+                        .is_some_and(|value| self.absorb_last_expr_stmt(&mut result, value));
+                    // Like esbuild, keep what follows "a(); return b": "a" can read a "let" there. Only restructuring removes it.
+                    is_control_flow_dead = !is_merged || self.should_mangle();
                 }
 
                 StmtData::SThrow(mut s) => {
-                    self.absorb_last_expr_stmt(&mut result, &mut s.value);
-                    is_control_flow_dead = true;
+                    let is_merged = self.absorb_last_expr_stmt(&mut result, &mut s.value);
+                    is_control_flow_dead = !is_merged || self.should_mangle();
                 }
 
                 StmtData::SBreak(_) | StmtData::SContinue(_) => is_control_flow_dead = true,
@@ -322,6 +334,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             result.last().map(|prev| prev.data),
             s.init.map(|init| init.data),
         ) {
+            (Some(prev), _) if has_bare_arrow_or_pattern(prev) => {}
+
             // "a(); for (b();;) ;" => "for (a(), b();;) ;"
             (_, Some(StmtData::SExpr(mut init))) => {
                 _ = self.absorb_last_expr_stmt(result, &mut init.value)
@@ -547,7 +561,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 Some(mangle_if_expr(self, loc, test, yes.value, no.value))
             }
             // "if (1) {}" => ""
-            (StmtData::SEmpty(_), None, _) if self.expr_can_be_removed_if_unused(&test) => return,
+            (StmtData::SEmpty(_), None, _) if self.can_skip_evaluating(&test) => return,
             // "if (a) {}" => "a;"
             (StmtData::SEmpty(_), None, _) => Some(test),
             // "if (!a) {} else b();" => "a && b();"
@@ -566,6 +580,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         match (yes.data, no, negated) {
             (StmtData::SExpr(_), ..) => {}
+            // Each link of an "else if" chain would add a level
+            (_, Some(no), _) if is_if_nested_too_deep(no) || is_jump_value_too_deep(no) => {}
             // "if (a) {} else throw b;" => "if (!a) throw b;"
             (StmtData::SEmpty(_), Some(other), _) => {
                 (test, yes, no) = (negated.unwrap_or_else(|| test.not()), other, None)
@@ -854,6 +870,61 @@ fn case_body_without_break(case: &Case) -> Option<&[Stmt]> {
         )
     });
     can_be_inlined.then_some(stmts)
+}
+
+/// This counts the links of an "else if" chain too, or else the links before a long one would nest again.
+fn is_if_nested_too_deep(stmt: Stmt) -> bool {
+    fn is_too_deep(stmt: Stmt, depth: usize) -> bool {
+        match stmt.data {
+            StmtData::SIf(s) => {
+                depth == MAX_NESTING
+                    || s.no.is_some_and(|no| is_too_deep(no, depth + 1))
+                    || is_too_deep(s.yes, depth + 1)
+            }
+            // "if (a) return; else if (b) c();" is now "{ if (a) return; if (b) c(); }"
+            StmtData::SBlock(block) => {
+                (block.stmts.last()).is_some_and(|&last| is_too_deep(last, depth))
+            }
+            _ => false,
+        }
+    }
+    is_too_deep(stmt, 0)
+}
+
+fn is_jump_value_too_deep(stmt: Stmt) -> bool {
+    match stmt.data {
+        StmtData::SReturn(s) => s.value.is_some_and(is_nested_too_deep),
+        StmtData::SThrow(s) => is_nested_too_deep(s.value),
+        _ => false,
+    }
+}
+
+/// In the initializer of a "for", JavaScriptCore rejects an "in" anywhere inside of these. esbuild moves them there anyway.
+fn has_bare_arrow_or_pattern(stmt: StmtData) -> bool {
+    let mut pending: Vec<Expr> = match stmt {
+        StmtData::SExpr(s) => vec![s.value],
+        StmtData::SLocal(s) => s.decls.iter().filter_map(|decl| decl.value).collect(),
+        _ => return false,
+    };
+    while let Some(expr) = pending.pop() {
+        match expr.data {
+            ExprData::EArrow(_) => return true,
+            ExprData::EBinary(e)
+                if matches!(e.left.data, ExprData::EArray(_) | ExprData::EObject(_)) =>
+            {
+                return true;
+            }
+            ExprData::EBinary(e) => pending.extend([e.left, e.right]),
+            ExprData::EIf(e) => pending.extend([e.yes, e.no]),
+            ExprData::EYield(e) => pending.extend(e.value),
+            // The linker can turn "identity(a)" into "a", and "empty(a, b)" into "a, b"
+            ExprData::ECall(e) if !e.target.has_value_for_this_in_call() => {
+                pending.extend_from_slice(&e.args)
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Putting an operand in front of "a && b && c" copies all of it.

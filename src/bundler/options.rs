@@ -33,11 +33,27 @@ pub use bun_collections::StringSet;
 
 /// The root of a build that names none. Outputs are named from it, so another answer moves them.
 pub fn default_root_dir(entry_points: &[Box<[u8]>]) -> &[u8] {
+    find_root_dir(entry_points, NineOrMore::Differ)
+}
+
+/// A ninth entry point must not rename what a package exports.
+pub fn default_root_dir_of_library(entry_points: &[Box<[u8]>]) -> &[u8] {
+    find_root_dir(entry_points, NineOrMore::AreLikeFewer)
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum NineOrMore {
+    /// They nearly always get the working directory, and builds depend on that.
+    Differ,
+    AreLikeFewer,
+}
+
+fn find_root_dir(entry_points: &[Box<[u8]>], nine_or_more: NineOrMore) -> &[u8] {
     let root = match entry_points {
         [] if cfg!(windows) => None,
         [] => return b"",
         [only] => bun_paths::dirname(only),
-        [first, rest @ ..] => shared_root_dir(first, rest),
+        [first, rest @ ..] => shared_root_dir(first, rest, nine_or_more),
     };
     match root {
         None => b".",
@@ -48,7 +64,11 @@ pub fn default_root_dir(entry_points: &[Box<[u8]>]) -> &[u8] {
 }
 
 /// Compares the entry points as they are written, so it is not always a directory that holds them all.
-fn shared_root_dir<'a>(first: &'a [u8], rest: &'a [Box<[u8]>]) -> Option<&'a [u8]> {
+fn shared_root_dir<'a>(
+    first: &'a [u8],
+    rest: &'a [Box<[u8]>],
+    nine_or_more: NineOrMore,
+) -> Option<&'a [u8]> {
     let all = || core::iter::once(first).chain(rest.iter().map(|it| &it[..]));
     let shortest = all().map(<[u8]>::len).min()?;
     let shared_len = |other: &[u8]| {
@@ -57,12 +77,11 @@ fn shared_root_dir<'a>(first: &'a [u8], rest: &'a [Box<[u8]>]) -> Option<&'a [u8
             .count()
     };
     let shared = all().map(shared_len).min()?;
-    let is_many = rest.len() >= 8;
-    if shortest == 0 || (is_many && shortest == 1 && shared == 1) {
+    let differs = rest.len() >= 8 && nine_or_more == NineOrMore::Differ;
+    if shortest == 0 || (differs && shortest == 1 && shared == 1) {
         return Some(bun_paths::SEP_STR.as_bytes());
     }
-    // Nine or more nearly always get the working directory, and builds depend on that.
-    if is_many {
+    if differs {
         let start = &first[..shortest];
         let is_dir = shared_len(&rest[0]) == shortest && bun_paths::has_trailing_sep(start);
         return is_dir.then_some(start);
@@ -795,9 +814,6 @@ pub(crate) fn defines_from_transform_options(
         let flags = DefineFlags::ONLY_MATCHES_PLAIN_DOT;
         raw_defines.insert(b"process.env.NODE_ENV", (&quoted_node_env, flags));
         raw_defines.insert(b"process.env.BUN_ENV", (&quoted_node_env, flags));
-        if framework_env.is_some_and(|env| env.node_env != ForceNodeEnv::Unspecified) {
-            env_defines.retain(|&(name, _)| !matches!(name, b"NODE_ENV" | b"BUN_ENV"));
-        }
 
         // Automatically set `process.browser` to `true` for browsers and false for node+js
         // This enables some extra dead code elimination
@@ -818,12 +834,25 @@ pub(crate) fn defines_from_transform_options(
         };
         insert_define(&mut define, key, data, log);
     }
+    fn env_key(name: &[u8]) -> Vec<&[u8]> {
+        let mut parts: Vec<&[u8]> = vec![b"process", b"env"];
+        parts.extend(strings::split(name, b"."));
+        parts
+    }
+    if framework_env.is_some_and(|env| env.node_env != ForceNodeEnv::Unspecified) {
+        // The mode stays, and so does a define, which can be there to keep a variable out of the bundle
+        env_defines.retain(|&(name, _)| {
+            define.get(&env_key(name)).is_none()
+                && define.get(&[b"process", b"env", name]).is_none()
+        });
+    }
     for &(name, value) in &env_defines {
         let data = DefineData {
             flags: DefineFlags::ONLY_MATCHES_PLAIN_DOT,
             ..defines::string_constant(value, bump)
         };
-        define.insert(&[b"process", b"env", name], data);
+        define.insert(&env_key(name), data);
+        define.inlined_variables.push(name.into());
     }
     for key in drop.iter().filter(|key| !key.is_empty()) {
         let flags = DefineFlags::METHOD_CALLS_MUST_BE_REPLACED_WITH_UNDEFINED;
@@ -931,28 +960,25 @@ pub fn loaders_from_transform_options(
         loaders.insert(ext, loader_values[i]);
     }
 
-    // contains+insert (only when absent); `Loader` is not `Default`
-    // so the `V: Default`-gated `StringArrayHashMap::get_or_put_value` does not
-    // apply.
     for ext in DEFAULT_LOADER_EXT {
-        if !loaders.contains(*ext) {
-            loaders.insert(*ext, *DEFAULT_LOADERS.get(*ext).unwrap());
-        }
+        loaders
+            .entry_ref(*ext)
+            .or_insert_with(|| *DEFAULT_LOADERS.get(*ext).unwrap());
     }
 
     if target.is_bun() {
         for ext in DEFAULT_LOADER_EXT_BUN {
-            if !loaders.contains(*ext) {
-                loaders.insert(*ext, *DEFAULT_LOADERS.get(*ext).unwrap());
-            }
+            loaders
+                .entry_ref(*ext)
+                .or_insert_with(|| *DEFAULT_LOADERS.get(*ext).unwrap());
         }
     }
 
     if target == Target::Browser {
         for ext in DEFAULT_LOADER_EXT_BROWSER {
-            if !loaders.contains(*ext) {
-                loaders.insert(*ext, *DEFAULT_LOADERS.get(*ext).unwrap());
-            }
+            loaders
+                .entry_ref(*ext)
+                .or_insert_with(|| *DEFAULT_LOADERS.get(*ext).unwrap());
         }
     }
 
@@ -1097,7 +1123,7 @@ pub struct TypeChecked<'a, 'i> {
     /// The path, the text and the loader of each JavaScript, TypeScript and JSON file of the
     /// bundle, which the type checker takes instead of reading the file again.
     pub sources: &'i mut dyn Iterator<Item = (&'a [u8], &'a [u8], Loader)>,
-    /// With `is_library`: the path of each entry point that is data, and JSON that has the type of its value.
+    /// With `is_library`: the path of each JSON, TOML, YAML or XML entry point, and JSON of the same type.
     pub values: &'i [(&'a [u8], Vec<u8>)],
     /// The `Bun.build` that this is for, which its VM may cancel during the check.
     pub completion: Option<crate::bundle_v2::dispatch::CompletionHandle<'a>>,
@@ -1253,6 +1279,7 @@ pub struct BundleOptions<'a> {
     /// captures the last expression in { value: expr } for result extraction.
     pub repl_mode: bool,
     pub css_chunking: bool,
+    pub css_target: Option<bun_css::Browsers>,
     /// Code splitting: also fold side-effect-free chunks whose source is
     /// smaller than this many bytes into a chunk more entry points load.
     /// 0 disables that; chunks with identical load conditions always fold.
@@ -1356,6 +1383,16 @@ fn clone_macro_remap(src: &MacroRemap) -> MacroRemap {
 impl<'a> BundleOptions<'a> {
     pub(crate) fn is_test(&self) -> bool {
         self.rewrite_jest_for_tests
+    }
+
+    pub(crate) fn css_targets(&self, target: Target) -> bun_css::Targets {
+        // Bake serves every style sheet to the browser, also one that the server imports.
+        let target = if self.framework.is_some() {
+            Target::Browser
+        } else {
+            target
+        };
+        bun_css::Targets::for_bundler(target, self.css_target.as_ref())
     }
 
     pub(crate) fn set_production(&mut self, value: bool) {
@@ -1480,6 +1517,7 @@ impl<'a> BundleOptions<'a> {
             dead_code_elimination: self.dead_code_elimination,
             repl_mode: self.repl_mode,
             css_chunking: self.css_chunking,
+            css_target: self.css_target,
             min_chunk_size: self.min_chunk_size,
             fold_chunks: self.fold_chunks,
             module_preload: self.module_preload,
@@ -1551,11 +1589,12 @@ impl<'a> BundleOptions<'a> {
     }
 
     /// For CSS and `--no-bundle`: no `.map` file if the output goes to stdout or into one HTML file.
+    /// The build of a framework writes none either.
     pub(crate) fn source_map_that_fits_destination(&self) -> SourceMapOption {
         let is_stdout = matches!(self.destination, Destination::Stdout);
         if !self.full_source_maps()
             || self.compile_mode.is_standalone_html()
-            || (is_stdout && self.source_map.has_external_files())
+            || ((is_stdout || self.framework.is_some()) && self.source_map.has_external_files())
         {
             return SourceMapOption::None;
         }
@@ -1709,6 +1748,7 @@ impl<'a> BundleOptions<'a> {
             transform_options: std::sync::Arc::clone(&transform),
             cli_args: None,
             css_chunking: false,
+            css_target: None,
             min_chunk_size: None,
             fold_chunks: true,
             module_preload: true,
@@ -1788,7 +1828,7 @@ impl<'a> BundleOptions<'a> {
             repl_mode: false,
             ignore_dce_annotations: false,
             emit_dce_annotations: false,
-            deprecated_namespace_object_setters: true,
+            deprecated_namespace_object_setters: false,
             bytecode: false,
             bytecode_depth: u32::MAX,
             optimize_bytecode: true,

@@ -185,6 +185,19 @@ bitflags::bitflags! {
 
         /// The source calls `require` by another name, so a path that is not found is left to run time.
         const WAS_ALIASED_REQUIRE = 1 << 26;
+
+        /// A source phase import of a bundled WebAssembly file. Where `phase` is no longer
+        /// `Source`, the source is the default export of the module that it now imports.
+        const IMPORTS_BUNDLED_SOURCE = 1 << 27;
+
+        /// Dev server: the file passes this specifier to `import.meta.hot.accept`.
+        const IS_HOT_ACCEPTED = 1 << 28;
+
+        /// A split `import()`: the target's chunk exports the namespace object as `default`.
+        const CROSS_CHUNK_IMPORT_DEFAULT = 1 << 29;
+
+        /// An `import()` of a CommonJS module that `require()` runs again after it threw.
+        const KEEPS_ERROR_OF_COMMONJS = 1 << 30;
     }
 }
 

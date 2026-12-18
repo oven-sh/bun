@@ -540,6 +540,10 @@ impl Loc {
 // Location
 // ───────────────────────────────────────────────────────────────────────────
 
+/// How many bytes of a long line are shown on each side of a location.
+const EXCERPT_BEFORE: usize = 40;
+const EXCERPT_AFTER: usize = 80;
+
 /// Owns its bytes: a diagnostic outlives the [`Source`] it describes.
 #[derive(Clone)]
 pub struct Location {
@@ -665,9 +669,9 @@ impl Location {
             let offset_in_line = clamp_error_offset(&source.contents, r.loc)
                 .saturating_sub(data.line_start)
                 .min(full_line.len());
-            if full_line.len() > 80 + offset_in_line {
-                let mut lo = offset_in_line.saturating_sub(40);
-                let mut hi = (offset_in_line + 80).min(full_line.len());
+            if full_line.len() > EXCERPT_AFTER + offset_in_line {
+                let mut lo = offset_in_line.saturating_sub(EXCERPT_BEFORE);
+                let mut hi = (offset_in_line + EXCERPT_AFTER).min(full_line.len());
                 while lo > 0 && !bun_core::strings::is_utf8_char_boundary(full_line[lo]) {
                     lo -= 1;
                 }
@@ -784,10 +788,13 @@ impl Data {
                     bun_core::strings::split(line_text, b"\n").collect();
                 let line_text = lines_before.pop().unwrap_or_default();
                 if location.column > 0 && !line_text.is_empty() {
-                    let mut line_offset_for_second_line: usize = width_before(
-                        line_text,
-                        usize::try_from(location.column - 1).expect("int cast"),
-                    );
+                    let mut column = usize::try_from(location.column - 1).expect("int cast");
+                    // The column is that of the whole line, which can be megabytes long
+                    if (EXCERPT_BEFORE + EXCERPT_AFTER..column).contains(&line_text_.len()) {
+                        column = bun_core::strings::wtf8_len_utf16(&line_text_[..EXCERPT_BEFORE])
+                            as usize;
+                    }
+                    let mut line_offset_for_second_line = width_before(line_text, column);
                     let gutter = bun_core::fmt::digit_count(location.line);
                     for (line, text) in
                         (location.line - lines_before.len() as i32..).zip(lines_before)
@@ -980,7 +987,10 @@ impl Msg {
         &self,
         to: &mut impl fmt::Write,
     ) -> fmt::Result {
-        self.write_format_to(to, ENABLE_ANSI_COLORS)
+        // `to` can be stderr without a buffer.
+        let mut text = String::new();
+        self.write_format_to(&mut text, ENABLE_ANSI_COLORS)?;
+        to.write_str(&text)
     }
 
     fn write_format_to(&self, to: &mut dyn fmt::Write, enable_ansi_colors: bool) -> fmt::Result {
@@ -1311,7 +1321,12 @@ impl Log {
     /// [`range_data`], but with the line/column computed through this log's
     /// [`LineColumnTracker`] so successive diagnostics against the same
     /// source resume the previous scan instead of restarting from byte 0.
-    fn tracked_range_data(&self, source: Option<&Source>, r: Range, text: impl IntoText) -> Data {
+    pub fn tracked_range_data(
+        &self,
+        source: Option<&Source>,
+        r: Range,
+        text: impl IntoText,
+    ) -> Data {
         let location = if source.is_some() {
             self.line_column_tracker.with_taken(|tracker| {
                 Location::init_or_null_tracked(source, r, tracker.get_or_insert_default())
@@ -2434,15 +2449,11 @@ impl<'a> Source<'a> {
     }
 
     pub fn is_web_assembly(&self) -> bool {
-        if self.contents.len() < 4 {
+        let Some(&magic) = self.contents.first_chunk::<4>() else {
             return false;
-        }
+        };
 
-        let bytes = u32::from_ne_bytes(
-            self.contents[0..4]
-                .try_into()
-                .expect("infallible: size matches"),
-        );
+        let bytes = u32::from_ne_bytes(magic);
         bytes == 0x6d73_6100 // "\0asm"
     }
 
@@ -2520,11 +2531,9 @@ impl<'a> Source<'a> {
 
         let text = &self.contents[loc.i()..];
 
-        if text.is_empty() {
+        let Some(&quote) = text.first() else {
             return Range::NONE;
-        }
-
-        let quote = text[0];
+        };
 
         if quote == b'"' || quote == b'\'' {
             let mut i: usize = 1;

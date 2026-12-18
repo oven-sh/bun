@@ -14,6 +14,7 @@ const GROUPS: &[(&str, &[&str])] = &[
             "parallel_params",
             "tuple_wants_struct",
             "some_still_unchecked",
+            "padded_option",
         ],
     ),
     (
@@ -76,6 +77,7 @@ const GROUPS: &[(&str, &[&str])] = &[
             "freed_while_borrowed",
         ],
     ),
+    ("size", &["compressible_embed", "wide_table"]),
     ("unused", &["unused_pub"]),
     ("custom", &["forbidden_reach"]),
 ];
@@ -124,8 +126,11 @@ mod tests {
                     "same_match_twice",
                     "const_param_copies_code",
                     "duplicate_body",
+                    "forgotten_field",
                     "generic_body_not_generic",
+                    "one_sided_call",
                     "reimplemented_helper",
+                    "repeated_condition",
                 ][..]
             )
         );

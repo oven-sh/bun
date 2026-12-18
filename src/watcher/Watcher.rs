@@ -507,13 +507,12 @@ impl Watcher {
         }
         let hash = Self::get_hash(file_path);
 
-        if index_of(&self.state.lock().watchlist, hash).is_some() {
-            return true;
-        }
-
         // Only open fd if we might need it
         #[cfg(any(target_os = "macos", target_os = "freebsd"))]
         let file = {
+            if index_of(&self.state.lock().watchlist, hash).is_some() {
+                return true;
+            }
             match File::open(&bun_paths::Path::from(file_path), WATCH_OPEN_FLAGS, 0) {
                 Ok(opened) => Some(opened),
                 Err(_) => return false,
@@ -618,7 +617,8 @@ fn watch_loop(this: &Watcher, thread: &mut WatcherThread) -> sys::Result<()> {
 }
 
 fn index_of(watchlist: &WatchList, hash: HashType) -> Option<usize> {
-    watchlist.items_hash().iter().position(|it| *it == hash)
+    // From the end: a file is looked up again right after it was put on the list.
+    watchlist.items_hash().iter().rposition(|it| *it == hash)
 }
 
 fn copy_path(path: &[u8]) -> Cow<'static, [u8]> {

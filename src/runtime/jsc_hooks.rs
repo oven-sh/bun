@@ -2109,6 +2109,13 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 // dispatch at runtime via the const-generic bool.
                 let return_file_only =
                     disable_transpilying || matches!(loader, L::Json | L::Binary);
+                if !disable_transpilying
+                    && virtual_source.is_none()
+                    && let Some(watcher) = watcher_for_file(jsc_vm, path)
+                {
+                    // Before the read, so that a change during it is an event too.
+                    let _ = watcher.add_file_by_path_slow(path.text);
+                }
                 let parse_result: Option<ParseResult> = if DATA_ONLY {
                     // SAFETY: JS thread; a data file runs no script.
                     let transpiler = unsafe { &mut *transpiler };
@@ -2783,19 +2790,24 @@ fn maybe_watch_file(
     path: &Fs::Path,
     hash: u32,
 ) {
-    let Some(watcher) = jsc_vm.bun_watcher.get() else {
-        return;
-    };
-    if input_file.is_none() {
-        return;
-    }
-    if is_node_override
-        || !bun_paths::is_absolute(path.text)
-        || bun_core::strings::contains(path.text, b"node_modules")
+    if !is_node_override
+        && input_file.is_some()
+        && let Some(watcher) = watcher_for_file(jsc_vm, path)
     {
-        return;
+        let _ = watcher.add_file(input_file.take(), path.text, hash);
     }
-    let _ = watcher.add_file(input_file.take(), path.text, hash);
+}
+
+/// `None` without a watcher, and for a file of an installed package.
+fn watcher_for_file<'a>(
+    jsc_vm: &'a VirtualMachine,
+    path: &Fs::Path,
+) -> Option<&'a bun_watcher::OwnedWatcher> {
+    let is_watched = || {
+        bun_paths::is_absolute(path.text)
+            && !bun_core::strings::contains(path.text, b"node_modules")
+    };
+    jsc_vm.bun_watcher.get().as_ref().filter(|_| is_watched())
 }
 
 /// Like `maybe_watch_file`, for a file the transpiler didn't open itself.

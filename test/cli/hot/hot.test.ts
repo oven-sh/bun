@@ -870,6 +870,42 @@ it.each([
   });
 });
 
+// Its text is read long before all of it is parsed.
+it.each([
+  ["import()", `(await import("./large.mjs")).version`],
+  ["require()", `require("./large.cjs").version`],
+])("loads a file again that changes while %s loads it", async (_, load) => {
+  const functions = Array.from({ length: 100_000 }, (_, i) => `function f${i}(a, b) { return a * ${i} + b; }`).join(
+    "\n",
+  );
+  const name = load.includes("import(") ? "large.mjs" : "large.cjs";
+  const source = (version: number) =>
+    `${name.endsWith("mjs") ? "export const version" : "exports.version"} = ${version};\n${functions}`;
+  using dir = tempDir("hot-change-during-load", {
+    [name]: source(1),
+    "next": source(2),
+    "main.js": `
+      globalThis.interval ??= setInterval(() => {}, 1000);
+      require("fs").writeSync(1, "loading\\n");
+      console.log("version " + ${load});
+      export {};
+    `,
+  });
+  await using runner = spawn({
+    cmd: [bunExe(), "--hot", "--no-clear-screen", "main.js"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "inherit",
+    stdin: "ignore",
+  });
+  const sees = follow(runner.stdout);
+  expect(await sees("loading\n")).toBe(true);
+  await Bun.sleep(20);
+  renameSync(join(String(dir), "next"), join(String(dir), name));
+  expect(await sees("version 2\n")).toBe(true);
+});
+
 /** Returns a function that resolves to `true` once the stream's text includes `wanted`, or to the full text at EOF. */
 function follow(stream: ReadableStream<Uint8Array>) {
   const reader = stream.getReader();

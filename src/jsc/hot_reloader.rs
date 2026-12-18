@@ -599,24 +599,21 @@ impl bun_watcher::WatcherContext for HotReloader {
                                             file_hash = Watcher::get_hash(path_string.as_bytes());
                                             for (entry_id, hash) in hashes.iter().enumerate() {
                                                 if *hash == file_hash {
-                                                    if files[entry_id].is_some() {
-                                                        if prev_entry_id != entry_id {
-                                                            self.changed_paths
-                                                                .record(path_string.as_bytes());
-                                                            changed = true;
-                                                            if self.verbose {
-                                                                Self::debug(format_args!(
-                                                                    "Removing file: {}",
-                                                                    bstr::BStr::new(
-                                                                        path_string.as_bytes()
-                                                                    )
-                                                                ));
-                                                            }
-                                                            evictions.append_assume_capacity(
-                                                                entry_id
-                                                                    as bun_watcher::WatchItemIndex,
-                                                            );
+                                                    if prev_entry_id != entry_id {
+                                                        self.changed_paths
+                                                            .record(path_string.as_bytes());
+                                                        changed = true;
+                                                        if self.verbose {
+                                                            Self::debug(format_args!(
+                                                                "Removing file: {}",
+                                                                bstr::BStr::new(
+                                                                    path_string.as_bytes()
+                                                                )
+                                                            ));
                                                         }
+                                                        evictions.append_assume_capacity(
+                                                            entry_id as bun_watcher::WatchItemIndex,
+                                                        );
                                                     }
 
                                                     prev_entry_id = entry_id;

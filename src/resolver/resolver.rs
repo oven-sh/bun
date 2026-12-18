@@ -385,6 +385,15 @@ pub fn global_folders() -> impl Iterator<Item = Vec<u8>> {
     })
 }
 
+fn has_global_paths() -> bool {
+    bun_core::node_module_flags::GLOBAL_SEARCH_PATHS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+fn node_path_folders(node_path: &[u8]) -> impl Iterator<Item = std::borrow::Cow<'_, [u8]>> {
+    strings::tokenize(node_path, if cfg!(windows) { b";" } else { b":" })
+        .map(|path| bun_sys::typed_spelling(bun_core::top_level_dir(), path, from_portable_rooted))
+}
+
 pub struct Resolver<'a> {
     pub opts: options::BundleOptions,
     pub log: &'a bun_ast::Log,
@@ -2679,15 +2688,12 @@ impl<'a> Resolver<'a> {
         let source_dir = &bun_paths::Path::resolve(&[self.fs().top_level_dir(), source_dir]);
         let source_dir = bun_paths::without_trailing_sep(source_dir);
         let Some(folder) = self.find_folder_with_package(source_dir, name) else {
-            return false;
+            return self.bust_dir_cache_of_new_global_package(name, &path, kind);
         };
         let package = bun_paths::Path::resolve(&[folder, b"node_modules", name]);
         let requested = bun_paths::Path::resolve(&[folder, b"node_modules", &path]);
         if self.finds_package_folder(source_dir, folder, package.as_bytes()) {
-            // It may have been read while it was being installed.
-            return self.bust_dir_cache_of_new_main_file(&requested)
-                | self.bust_dir_cache_of_new_file_of_package(&package, &requested)
-                | self.bust_dir_cache_if_changed(&package);
+            return self.bust_dir_cache_of_known_package(&package, &requested);
         }
         let modules = bun_paths::Path::resolve(&[folder, b"node_modules"]);
         let around = || {
@@ -2710,6 +2716,78 @@ impl<'a> Resolver<'a> {
             busted |= self.bust_dir_cache(it);
         }
         busted
+    }
+
+    /// It may have been read while it was being installed.
+    fn bust_dir_cache_of_known_package(&mut self, package: &[u8], requested: &[u8]) -> bool {
+        self.bust_dir_cache_of_new_main_file(requested)
+            | self.bust_dir_cache_of_new_file_of_package(package, requested)
+            | self.bust_dir_cache_if_changed(package)
+    }
+
+    /// [`Self::bust_dir_cache_of_new_package`] for `NODE_PATH` and the global folders.
+    fn bust_dir_cache_of_new_global_package(
+        &mut self,
+        name: &[u8],
+        path: &[u8],
+        kind: ast::ImportKind,
+    ) -> bool {
+        let cwd = bun_core::top_level_dir();
+        // `load_package` has just asked the disk for a scoped package in `NODE_PATH`.
+        let node_path = match name.starts_with(b"@") {
+            true => b"",
+            false => self.searched_node_path(),
+        };
+        let global_folders = self.searched_global_folders(kind).iter().map(Into::into);
+        let mut busted = false;
+        for folder in node_path_folders(node_path).chain(global_folders) {
+            let package = bun_paths::Path::resolve(&[cwd, &folder, name]);
+            if self.dir_cache.get(&package).is_some() {
+                // Probing for an optional file of a package stays free of system calls.
+                if path != name {
+                    break;
+                }
+                busted |= self.bust_dir_cache_of_known_package(&package, &package);
+            } else if bun_sys::directory_exists_at(FD::cwd(), &package).unwrap_or(false)
+                && self.is_dir_cache_outdated(&package)
+            {
+                let requested = bun_paths::Path::resolve(&[cwd, &folder, path]);
+                // The first folder that is known has a listing without the new one, which can be a link.
+                for it in bun_paths::ancestors(&requested) {
+                    let is_known = it.len() < package.len() && self.dir_cache.get(it).is_some();
+                    busted |= self.bust_dir_cache(it);
+                    if is_known {
+                        break;
+                    }
+                }
+            }
+        }
+        busted
+    }
+
+    fn searched_node_path(&self) -> &'a [u8] {
+        let is_node = self.is_for_runtime && bun_core::node_module_flags::pretends_to_be_node();
+        (self.env_loader())
+            .and_then(|env| env.get(b"NODE_PATH"))
+            .filter(|_| has_global_paths() || !is_node)
+            .unwrap_or(b"")
+    }
+
+    fn searched_global_folders(&self, kind: ast::ImportKind) -> &'static [Vec<u8>] {
+        // Looked for once, unlike in Node.js: they rarely exist, and every failed require() gets here.
+        static GLOBAL_FOLDERS: std::sync::LazyLock<Vec<Vec<u8>>> = std::sync::LazyLock::new(|| {
+            global_folders()
+                .filter(|path| bun_sys::exists(path))
+                .collect()
+        });
+        let is_searched = has_global_paths()
+            && self.is_for_runtime
+            && !self.skips_global_folders
+            && matches!(
+                kind,
+                ast::ImportKind::Require | ast::ImportKind::RequireResolve
+            );
+        if is_searched { &GLOBAL_FOLDERS } else { &[] }
     }
 
     /// The nearest folder around `source_dir` where the disk has the package in `node_modules`.
@@ -3028,21 +3106,12 @@ impl<'a> Resolver<'a> {
             }
         }
 
-        let is_node = this.is_for_runtime && bun_core::node_module_flags::pretends_to_be_node();
-        let has_global_paths = bun_core::node_module_flags::GLOBAL_SEARCH_PATHS
-            .load(core::sync::atomic::Ordering::Relaxed);
-
         // try resolve from `NODE_PATH`
         // https://nodejs.org/api/modules.html#loading-from-the-global-folders
-        let node_path: &[u8] = this
-            .env_loader()
-            .and_then(|env| env.get(b"NODE_PATH"))
-            .unwrap_or(b"");
-        if !node_path.is_empty() && (has_global_paths || !is_node) {
-            let delim = if cfg!(windows) { b';' } else { b':' };
-            for path in node_path.split(|&b| b == delim).filter(|s| !s.is_empty()) {
-                let cwd = bun_core::top_level_dir();
-                let path = bun_sys::typed_spelling(cwd, path, from_portable_rooted);
+        let node_path = this.searched_node_path();
+        if !node_path.is_empty() {
+            let cwd = bun_core::top_level_dir();
+            for path in node_path_folders(node_path) {
                 // The cache would go on missing a scope that the running program installs.
                 let is_missing = |name: &[u8]| {
                     if this.care_about_path_attributes || !name.starts_with(b"@") {
@@ -3083,25 +3152,9 @@ impl<'a> Resolver<'a> {
             }
         }
 
-        if has_global_paths
-            && this.is_for_runtime
-            && !this.skips_global_folders
-            && matches!(
-                kind,
-                ast::ImportKind::Require | ast::ImportKind::RequireResolve
-            )
-        {
-            // Looked for once, unlike in Node.js: they rarely exist, and every failed require() gets here.
-            static GLOBAL_FOLDERS: std::sync::LazyLock<Vec<Vec<u8>>> =
-                std::sync::LazyLock::new(|| {
-                    global_folders()
-                        .filter(|path| bun_sys::exists(path))
-                        .collect()
-                });
-            for folder in GLOBAL_FOLDERS.iter() {
-                if let Some(status) = this.try_to_resolve_package([folder, b""], &query, out) {
-                    return status;
-                }
+        for folder in this.searched_global_folders(kind) {
+            if let Some(status) = this.try_to_resolve_package([folder, b""], &query, out) {
+                return status;
             }
         }
 

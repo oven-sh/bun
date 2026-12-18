@@ -2668,6 +2668,43 @@ describe.concurrent("CommonJS as node", () => {
     expect(await proc.exited).toBe(0);
   });
 
+  test.each(["modules", "made/later", ".node_modules"])(
+    "a package installed in %s after a failed lookup",
+    async folder => {
+      using dir = tempDir("installed-later", {
+        "node_modules/.keep": "",
+        "modules/.keep": "",
+        ".node_modules/.keep": "",
+        "store/index.js": "",
+        "main.cjs": `const fs = require("fs"), path = require("path");
+        const at = file => path.join(__dirname, ${JSON.stringify(folder)}, file);
+        const find = name => { try { return require.resolve(name) } catch (e) { return e.code } };
+        for (const [name, file] of [["a", "a/index.js"], ["begun", "begun/index.js"], ["c/d/e", "c/d/e.js"], ["@f/g", "@f/g/index.js"]]) {
+          if (name === "begun") fs.mkdirSync(at(name));
+          const before = [find(name), find(name)];
+          fs.mkdirSync(path.dirname(at(file)), { recursive: true });
+          fs.writeFileSync(at(file), "");
+          console.log(name, ...before, find(name) === at(file));
+        }
+        const before = [find("link"), find("link")];
+        fs.symlinkSync(path.join(__dirname, "store"), at("link"), "junction");
+        console.log("link", ...before, find("link") === path.join(__dirname, "store", "index.js"));`,
+      });
+      const NODE_PATH = ["modules", "made/later"].join(path.delimiter);
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "main.cjs"],
+        // The global folders are only searched as node.
+        argv0: folder === ".node_modules" ? "node" : "bun",
+        cwd: String(dir),
+        env: { ...bunEnv, HOME: String(dir), USERPROFILE: String(dir), NODE_PATH },
+      });
+      expect((await proc.stdout.text()).trim().split("\n")).toEqual(
+        ["a", "begun", "c/d/e", "@f/g", "link"].map(name => `${name} MODULE_NOT_FOUND MODULE_NOT_FOUND true`),
+      );
+      expect(await proc.exited).toBe(0);
+    },
+  );
+
   test.each([
     ["node", [], true],
     ["node", ["--no-global-search-paths"], false],

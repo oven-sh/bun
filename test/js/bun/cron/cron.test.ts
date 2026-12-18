@@ -820,7 +820,7 @@ describe.concurrent.skipIf(!isLinux)("against a stub crontab (Linux)", () => {
       tempFiles: 0,
       exitCode: 0,
     });
-  }, 60_000);
+  });
 
   test.each(["tmp", ".", "./-r"])("crontab gets an absolute path when TMPDIR is %s", async TMPDIR => {
     const fixture = `require("fs").mkdirSync("-r"); await Bun.cron.remove("t");`;
@@ -1063,7 +1063,7 @@ describe.concurrent.skipIf(!isMacOS && !isWindows)("on any account (macOS, Windo
   test("an executable registers no script, and removes jobs", async () => {
     const result = await run(registerInExecutable("bun-test-in-executable"), true);
     expect(result).toEqual({ stdout: refusedInExecutable, stderr: "", exitCode: 0 });
-  }, 60_000);
+  });
 
   test.skipIf(!isMacOS)("the logs go to the temporary directory of the user, whatever TMPDIR says", async () => {
     const result = await run(`

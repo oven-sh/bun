@@ -945,6 +945,40 @@ it("another file can take the place of one that is being loaded", async () => {
   expect(readFileSync(join(String(dir), "replaced.js"), "utf8")).toBe(`console.log("next");`);
 });
 
+// Many editors save like this.
+it.each([
+  ["--hot", "main.js"],
+  ["--hot", "imported.js"],
+  ["--watch", "main.js"],
+  ["--watch", "imported.js"],
+])("%s loads %s again when another file takes its place", async (flag, name) => {
+  const files: Record<string, (version: number) => string> = {
+    "main.js": version => `
+      import { imported } from "./imported.js";
+      globalThis.interval ??= setInterval(() => {}, 1000);
+      console.log("main ${version}, imported " + imported);
+    `,
+    "imported.js": version => `export const imported = ${version};`,
+  };
+  using dir = tempDir("hot-replaced", {
+    "main.js": files["main.js"](1),
+    "imported.js": files["imported.js"](1),
+    "next": files[name](2),
+  });
+  await using runner = spawn({
+    cmd: [bunExe(), flag, "--no-clear-screen", "main.js"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "inherit",
+    stdin: "ignore",
+  });
+  const sees = follow(runner.stdout);
+  expect(await sees("main 1, imported 1\n")).toBe(true);
+  renameSync(join(String(dir), "next"), join(String(dir), name));
+  expect(await sees(name === "main.js" ? "main 2, imported 1\n" : "main 1, imported 2\n")).toBe(true);
+});
+
 /** Returns a function that resolves to `true` once the stream's text includes `wanted`, or to the full text at EOF. */
 function follow(stream: ReadableStream<Uint8Array>) {
   const reader = stream.getReader();

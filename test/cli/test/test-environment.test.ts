@@ -1276,8 +1276,10 @@ describe.concurrent("test environment", () => {
           "1.test.js": `// ${VITEST} happy-dom
             import { test } from "bun:test";
             test("environment", () => {
+              // Animation libraries look it up once, too.
+              const request = requestAnimationFrame;
               setTimeout(function loop() {
-                if (typeof requestAnimationFrame === "function") requestAnimationFrame(loop);
+                request(loop);
               }, 0);
             });`,
           "2.test.js": logEnvironment,

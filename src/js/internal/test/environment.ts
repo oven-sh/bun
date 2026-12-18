@@ -358,6 +358,14 @@ function createHappyDOM(_: NodeJS.Require, exports: any, options: any): Environm
     url: options.url || "http://localhost:3000",
     settings: { ...options.settings, disableErrorCapturing: true },
   });
+  // close() waits for frames, and a timer that the file left pending can start a loop of them meanwhile. A file can hold a
+  // reference to this function, so it is wrapped from the start.
+  let isClosing = false;
+  const { requestAnimationFrame } = win;
+  if (requestAnimationFrame) {
+    win.requestAnimationFrame = (callback: FrameRequestCallback) =>
+      isClosing ? 0 : requestAnimationFrame.$call(win, callback);
+  }
   // prettier-ignore
   const globals = windowProperties(win, [
     "Request", "Response", "MessagePort", "fetch", "Headers", "AbortController", "AbortSignal", "URL",
@@ -368,8 +376,7 @@ function createHappyDOM(_: NodeJS.Require, exports: any, options: any): Environm
     ...globals,
     async close() {
       if (win.close && win.happyDOM.abort) {
-        // abort() waits for frames, and a timer that the file left pending can start a loop of them meanwhile.
-        globals.properties.$get("requestAnimationFrame")?.set?.(() => 0);
+        isClosing = true;
         await win.happyDOM.abort();
         win.close();
       } else {

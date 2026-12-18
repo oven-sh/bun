@@ -3026,6 +3026,16 @@ void GlobalObject::finishCreation(VM& vm)
              init.set(structure);
              BUN_END_REMOVABLE_ENTRY_POINT
          } },
+        { OBJECT_OFFSETOF(GlobalObject, m_nodeSqliteRunResultStructure), [](const LazyProperty<JSGlobalObject, Structure>::Initializer& init) {
+             // { changes, lastInsertRowid }
+             Structure* structure = init.owner->structureCache().emptyObjectStructureForPrototype(init.owner, init.owner->objectPrototype(), 2);
+             PropertyOffset offset;
+             structure = Structure::addPropertyTransition(init.vm, structure, Identifier::fromString(init.vm, "changes"_s), 0, offset);
+             RELEASE_ASSERT(offset == 0);
+             structure = Structure::addPropertyTransition(init.vm, structure, Identifier::fromString(init.vm, "lastInsertRowid"_s), 0, offset);
+             RELEASE_ASSERT(offset == 1);
+             init.set(structure);
+         } },
         { OBJECT_OFFSETOF(GlobalObject, m_pendingVirtualModuleResultStructure), [](const LazyProperty<JSGlobalObject, Structure>::Initializer& init) {
              init.set(Bun::PendingVirtualModuleResult::createStructure(init.vm, init.owner, init.owner->objectPrototype()));
          } },

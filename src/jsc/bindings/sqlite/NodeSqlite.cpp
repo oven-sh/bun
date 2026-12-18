@@ -2426,21 +2426,22 @@ static EncodedJSValue statementStepRun(VM& vm, JSGlobalObject* globalObject, Thr
         throwSqliteError(globalObject, scope, db);
         return {};
     }
-    JSObject* result = constructEmptyObject(globalObject, globalObject->objectPrototype(), 2);
-    RETURN_IF_EXCEPTION(scope, {});
     sqlite3_int64 changes = sqlite3_changes64(db);
     sqlite3_int64 rowid = sqlite3_last_insert_rowid(db);
+    JSValue changesValue;
+    JSValue rowidValue;
     if (self->useBigInts()) {
-        JSValue changesValue = JSBigInt::createFrom(globalObject, static_cast<int64_t>(changes));
+        changesValue = JSBigInt::createFrom(globalObject, static_cast<int64_t>(changes));
         RETURN_IF_EXCEPTION(scope, {});
-        Bun::putDirectNamed(vm, result, "changes"_s, changesValue);
-        JSValue rowidValue = JSBigInt::createFrom(globalObject, static_cast<int64_t>(rowid));
+        rowidValue = JSBigInt::createFrom(globalObject, static_cast<int64_t>(rowid));
         RETURN_IF_EXCEPTION(scope, {});
-        Bun::putDirectNamed(vm, result, "lastInsertRowid"_s, rowidValue);
     } else {
-        Bun::putDirectNamed(vm, result, "changes"_s, jsNumber(static_cast<double>(changes)));
-        Bun::putDirectNamed(vm, result, "lastInsertRowid"_s, jsNumber(static_cast<double>(rowid)));
+        changesValue = jsNumber(static_cast<double>(changes));
+        rowidValue = jsNumber(static_cast<double>(rowid));
     }
+    JSObject* result = constructEmptyObject(vm, defaultGlobalObject(globalObject)->nodeSqliteRunResultStructure());
+    result->putDirectOffset(vm, 0, changesValue);
+    result->putDirectOffset(vm, 1, rowidValue);
     return JSValue::encode(result);
 }
 

@@ -439,7 +439,13 @@ impl RunCommand {
     /// be able to make files, unless they can replace bun.exe too. If they are, it's under `%TEMP%` too, with links to a copy of
     /// bun.exe.
     #[cfg(windows)]
-    pub fn windows_node_shim_dir() -> Option<bun_paths::OSPath> {
+    pub fn windows_node_shim_dir() -> Option<&'static bun_paths::OSPath> {
+        static DIR: std::sync::OnceLock<Option<bun_paths::OSPath>> = std::sync::OnceLock::new();
+        DIR.get_or_init(Self::choose_windows_node_shim_dir).as_ref()
+    }
+
+    #[cfg(windows)]
+    fn choose_windows_node_shim_dir() -> Option<bun_paths::OSPath> {
         use bun_sys::windows as win;
 
         const TEMP_DIR_NAME: &str = if bun_core::env::IS_DEBUG {
@@ -670,7 +676,7 @@ impl RunCommand {
             let Some(dir) = Self::windows_node_shim_dir() else {
                 return Ok(());
             };
-            let Ok(nt_dir) = bun_sys::nt_path(&dir, bun_sys::Tag::link) else {
+            let Ok(nt_dir) = bun_sys::nt_path(dir, bun_sys::Tag::link) else {
                 return Ok(());
             };
 
@@ -747,14 +753,14 @@ impl RunCommand {
                             {
                                 break;
                             }
-                            copy = TemporaryCopy::make(image_path, &dir);
+                            copy = TemporaryCopy::make(image_path, dir);
                             tried_to_copy = true;
                         }
                         _ => {
                             bun_core::run_once! {{
                                 bun_core::warn!(
                                     "failed to create <b>node<r> alias in {}, scripts that run <b>node<r> will not find it",
-                                    bun_core::fmt::fmt_os_path(&dir, Default::default()),
+                                    bun_core::fmt::fmt_os_path(dir, Default::default()),
                                 );
                             }}
                             return Ok(());
@@ -773,7 +779,7 @@ impl RunCommand {
             // The reason for the extra delim is because we are going to append the system PATH
             // later on. this is done by the caller, and explains why we are adding bun_node_dir
             // to the end of the path slice rather than the start.
-            strings::to_utf8_append_to_list(path, &dir);
+            strings::to_utf8_append_to_list(path, dir);
             path.push(bun_paths::DELIMITER);
             let _ = optional_bun_path;
             Ok(())

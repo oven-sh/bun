@@ -1838,7 +1838,7 @@ impl RunCommand {
         {
             let shim_dir = bun_install::RunCommand::windows_node_shim_dir()
                 .ok_or(crate::Error::FailedToGetTempPath)?;
-            let mut node = Path::from(&shim_dir);
+            let mut node = Path::from(shim_dir);
             node.push(b"node.exe");
             let stored: &'static [u8] = cli_arena().alloc_slice_copy(node.as_bytes_with_nul());
             Ok(ZStr::from_slice_with_nul(stored))
@@ -1917,19 +1917,13 @@ impl RunCommand {
             op.clone_from(&path);
         }
 
-        let bun_node_exe = Self::bun_node_file_utf8()?;
-        let bun_node_dir_win =
-            bun_paths::dirname(bun_node_exe.as_bytes()).ok_or(crate::Error::FailedToGetTempPath)?;
-        let found_node = env_loader.load_node_js_config(
-            bun_paths::fs::FileSystem::instance(),
-            if force_using_bun {
-                bun_node_exe.as_bytes()
-            } else {
-                b""
-            },
-        );
-
-        let mut needs_to_force_bun = force_using_bun || !found_node;
+        let fs = bun_paths::fs::FileSystem::instance();
+        let found_node = !force_using_bun && env_loader.load_node_js_config(fs, b"");
+        // Windows is asked about several folders for this one.
+        let bun_node_exe = match found_node {
+            true => None,
+            false => Some(Self::bun_node_file_utf8()?.as_bytes()),
+        };
         let mut optional_bun_self_path: &[u8] = b"";
 
         let mut new_path_len: usize = path.len() + 2;
@@ -1942,13 +1936,13 @@ impl RunCommand {
             new_path_len += dir.len() + b"/node_modules/.bin:".len();
         }
 
-        if needs_to_force_bun {
-            new_path_len += bun_node_dir_win.len() + 1;
+        if let Some(bun_node_exe) = bun_node_exe {
+            new_path_len += bun_node_exe.len() + 1;
         }
 
         let mut new_path: Vec<u8> = Vec::with_capacity(new_path_len);
 
-        if needs_to_force_bun {
+        if let Some(bun_node_exe) = bun_node_exe {
             match Self::create_fake_temporary_node_executable(
                 &mut new_path,
                 &mut optional_bun_self_path,
@@ -1961,18 +1955,14 @@ impl RunCommand {
                 ),
             }
 
-            if !force_using_bun {
-                let env_mut = &mut *env_loader;
-                env_mut.map.put(b"NODE", bun_node_exe.as_bytes());
-                env_mut
-                    .map
-                    .put(b"npm_node_execpath", bun_node_exe.as_bytes());
-                env_mut.map.put(b"npm_execpath", optional_bun_self_path);
+            if force_using_bun {
+                let _ = env_loader.load_node_js_config(fs, bun_node_exe);
+            } else {
+                env_loader.map.put(b"NODE", bun_node_exe);
+                env_loader.map.put(b"npm_node_execpath", bun_node_exe);
+                env_loader.map.put(b"npm_execpath", optional_bun_self_path);
             }
-
-            needs_to_force_bun = false;
         }
-        let _ = needs_to_force_bun;
 
         {
             if !package_json_dir.is_empty() {

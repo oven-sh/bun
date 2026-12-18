@@ -347,6 +347,12 @@ if (settings.level === "high") console.log("high");
       listed: [],
       notListed: [".env"],
     },
+    "a variable with a dot in its name that --define replaces": {
+      files: () => ({ "main.mjs": "console.log(process.env.PUBLIC_A.B);\n", ".env": "PUBLIC_A.B=name\n" }),
+      flags: ["--env=PUBLIC_*", "--define", "process.env.PUBLIC_A.B='other'"],
+      listed: [],
+      notListed: [".env"],
+    },
     "NODE_ENV of an .env file, which gives way to the mode of the build": {
       files: () => ({ "main.mjs": "console.log(process.env.NODE_ENV);\n", ".env": "NODE_ENV=development\n" }),
       flags: ["--env=inline"],
@@ -429,27 +435,70 @@ if (settings.level === "high") console.log("high");
   }
 
   test.skipIf(isWindows).each([
-    ["its real path", "real", []],
-    ["the path of the link with --preserve-symlinks", "link", ["--preserve-symlinks"]],
+    ["their real paths", "node_modules/.pnpm/kit@1.0.0/node_modules/kit", "settings/.env", []],
+    ["the paths of the links with --preserve-symlinks", "node_modules/kit", ".env", ["--preserve-symlinks"]],
   ] as const)(
-    "a file behind a link that is read and embedded has one row: %s",
-    (_, folderOfRows, flags) =>
+    "files behind links have one row each: %s",
+    (_, folderOfPackage, settings, flags) =>
       slot(async () => {
         using dir = tempDir("aot-metafile-link", {
-          "main.mjs": `import "./link/reads.mjs";\n`,
-          "real/reads.mjs": `import { readFileSync } from "node:fs";
-import file from "./data.txt" with { type: "file" };
-const code = readFileSync(import.meta.require.resolve("./data.txt"), "utf8");
-console.log(new Function(code)(), file.length > 0);
+          "main.mjs": `import { data } from "kit";
+import file from "kit/embed.mjs";
+console.log(data, file.length > 0, process.env.PUBLIC_NAME);
 `,
-          "real/data.txt": "return 1;\n",
+          "settings/.env": "PUBLIC_NAME=name\n",
+          "node_modules/.pnpm/kit@1.0.0/node_modules/kit": {
+            "package.json": kit,
+            "index.js": `const { readFileSync } = require("fs");
+exports.data = new Function(readFileSync(require("path").join(__dirname, "data.txt"), "utf8"))();
+`,
+            "embed.mjs": `import file from "./data.txt" with { type: "file" };\nexport default file;\n`,
+            "data.txt": `return "data";\n`,
+          },
         });
         const folder = realpathSync(String(dir));
-        symlinkSync("real", join(folder, "link"));
-        const build = ["build", "--compile", "--aot", "--metafile=meta.json", ...flags, "main.mjs", "--outfile", "app"];
-        built(await bun(folder, ...build));
+        symlinkSync(".pnpm/kit@1.0.0/node_modules/kit", join(folder, "node_modules", "kit"));
+        symlinkSync("settings/.env", join(folder, ".env"));
+        const build = ["build", "--compile", "--aot", "--metafile=meta.json", "--env=PUBLIC_*", ...flags];
+        built(await bun(folder, ...build, "main.mjs", "--outfile", "app"));
+        const ofPackage = ["data.txt", "embed.mjs", "index.js"].map(name => `${folderOfPackage}/${name}`);
         const rows = Object.keys(read(join(folder, "meta.json")).inputs).sort();
-        expect(rows).toEqual([`${folderOfRows}/data.txt`, `${folderOfRows}/reads.mjs`, "main.mjs"].sort());
+        expect(rows).toEqual([...ofPackage, "main.mjs", settings].sort());
+        const ran = await spawned([executable(folder, "app")], folder, env);
+        expect(ran).toMatchObject({ stdout: "data true name\n", exitCode: 0 });
+      }),
+    buildLimit,
+  );
+
+  test.each([
+    ["an .env file", "../.env", []],
+    ["a file of --env-file", "../settings/variables", ["--env-file=settings/variables"]],
+  ] as const)(
+    "%s is listed by its own path after process.chdir()",
+    (_, settings, flags) =>
+      slot(async () => {
+        const files = {
+          ".env": "PUBLIC_NAME=name\n",
+          "settings/variables": "PUBLIC_NAME=another name\n",
+          "app/main.mjs": "console.log(process.env.PUBLIC_NAME);\n",
+          "app/.env": "PUBLIC_OTHER=of no interest to the build\n",
+        };
+        using dir = tempDir("aot-metafile-chdir", {
+          ...files,
+          "build.mjs": `process.chdir("app");
+const { metafile } = await Bun.build({
+  entrypoints: ["./main.mjs"], compile: { outfile: "./app", aot: true }, env: "PUBLIC_*", metafile: true,
+});
+console.log(JSON.stringify(metafile.inputs));
+`,
+        });
+        const { stdout } = await spawned([bunExe(), ...flags, "build.mjs"], String(dir), env);
+        const inputs: Metafile["inputs"] = JSON.parse(stdout);
+        const rows = Object.entries(inputs).map(([path, { bytes }]) => [path, bytes]);
+        expect(Object.fromEntries(rows)).toEqual({
+          "main.mjs": files["app/main.mjs"].length,
+          [settings]: files[settings === "../.env" ? ".env" : "settings/variables"].length,
+        });
       }),
     buildLimit,
   );

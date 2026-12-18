@@ -719,8 +719,8 @@ impl Loader {
         zstr!(".env.test.local"),
     ];
 
-    /// The paths, from the working directory, of the env files that the value of the variable is made of: the one that has the variable,
-    /// and those of the variables that its value names.
+    /// The paths of the env files that the value of the variable is made of: the one that has the variable, and those of the variables that
+    /// its value names.
     pub fn files_of_variable(&self, name: &[u8]) -> &[Box<[u8]>] {
         let files = self.map.map.get(name).and_then(|variable| variable.files);
         let files = files.and_then(|files| self.files_of_values.get(files as usize));
@@ -971,7 +971,9 @@ impl Loader {
             return;
         }
         let this_file = self.files_of_values.len() as u32;
-        self.files_of_values.push(vec![file_path.into()]);
+        // `process.chdir()` may change the folder that a relative path starts from.
+        let file_path = Path::resolve(&[bun_core::top_level_dir(), file_path]);
+        self.files_of_values.push(vec![file_path.to_vec().into()]);
         for variable in &mut variables[count_before..] {
             variable.files = Some(this_file);
         }

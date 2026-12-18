@@ -33,11 +33,10 @@ use bun_sema_driver::Libs;
 use bun_sort::SharedSort;
 use core::ptr::NonNull;
 
-use crate::defines::names_inlined_from_env;
 pub use database_log::read_database_with_log;
 pub use metafile::{MetafileFiles, MetafileOutput, write_metafile, write_metafile_files};
 pub use options::expand_entry_points;
-use options::{OptionsInput, options_from_bundler};
+use options::{OptionsInput, options_from_bundler, real_file_path};
 pub use paths::FileIdentity;
 pub use services::FileFinder;
 pub use services::FilesForFileSystem;
@@ -127,10 +126,9 @@ fn list_settings_files(
     transpiler: &Transpiler<'_>,
     file_with_defines: Option<&[u8]>,
 ) -> Vec<(Vec<u8>, u64)> {
-    let (env, options) = (transpiler.env(), &transpiler.options.env);
-    let define = transpiler.options.transform_options.define.as_ref();
-    let inlined = names_inlined_from_env(env, options.behavior, &options.prefix, define);
-    let files = inlined.iter().flat_map(|name| env.files_of_variable(name));
+    let (env, options) = (transpiler.env(), &transpiler.options);
+    let files = options.define.inlined_variables.iter();
+    let files = files.flat_map(|name| env.files_of_variable(name));
     let mut files: Vec<&[u8]> = files.map(|file| &**file).collect();
     files.shared_sort();
     files.dedup();
@@ -139,6 +137,8 @@ fn list_settings_files(
     let working_directory = bun_paths::without_trailing_sep(working_directory);
     let files = files.iter().filter_map(|file| {
         let path = bun_paths::Path::resolve(&[working_directory, file]).to_vec();
+        let real_path = (!options.preserve_symlinks).then(|| real_file_path(&path));
+        let path = real_path.flatten().unwrap_or(path);
         let stat = bun_sys::stat(&bun_core::ZBox::from_bytes(&path)).ok()?;
         let name = bun_paths::Path::relative(working_directory, &path).into_portable();
         Some((name.to_vec(), stat.st_size as u64))

@@ -2129,6 +2129,16 @@ describe("bundler", () => {
       expect(loads).toBe(1);
     });
 
+    test("a required file without an extension is a module when onResolve names it", async () => {
+      const files = { "entry.js": `f(require("alias"))`, "node_modules/pkg/cli": `module.exports = "module"` };
+      const setup = (build: Bun.PluginBuilder, root: string) =>
+        build.onResolve({ filter: /^alias$/ }, () => ({ path: join(root, "node_modules/pkg/cli") }));
+      const { code } = await build(files, setup, { format: "iife" });
+      let value: unknown;
+      new Function("f", code!)((it: unknown) => (value = it));
+      expect(value).toBe("module");
+    });
+
     test("a file that is also imported by its path gets the pluginData of its alias", async () => {
       const files = { "entry.js": `import "alias"; import "./config.js"`, "config.js": `` };
       const { code } = await build(files, (build, root) => {

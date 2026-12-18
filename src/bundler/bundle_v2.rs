@@ -6330,7 +6330,19 @@ pub mod bv2_impl {
                 let resolve_result: _resolver::Result<'a> = 'inner: loop {
                     // The module that an onResolve callback named stands in for the resolver's answer.
                     let resolved = match &mut ctx.plugin_answer {
-                        PluginAnswer::Path(answer) => Ok(core::mem::take(&mut **answer)),
+                        PluginAnswer::Path(answer) => {
+                            let path = answer.path_pair.primary;
+                            // With a loader of its own, the file would go to its onLoad callback once more for an import.
+                            if crate::resolve_import::requires_module_without_extension(
+                                self.transpiler_for_target(target),
+                                import_record,
+                                &path,
+                            ) && !self.plugins().is_some_and(|it| it.has_load_matches(&path))
+                            {
+                                import_record.loader = Some(Loader::Js);
+                            }
+                            Ok(core::mem::take(&mut **answer))
+                        }
                         _ => crate::resolve_import::resolve_import(
                             self.transpiler_for_target(target),
                             heap,

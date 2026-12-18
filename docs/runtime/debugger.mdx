@@ -263,7 +263,7 @@ The `CallSite` object has the following methods:
 | -------------------------- | ----------------------------------------------------- |
 | `getThis`                  | `this` value of the function call                     |
 | `getTypeName`              | typeof `this`                                         |
-| `getFunction`              | function object                                       |
+| `getFunction`              | function object, or `undefined` (see below)           |
 | `getFunctionName`          | function name as a string                             |
 | `getMethodName`            | method name as a string                               |
 | `getFileName`              | file name or URL                                      |
@@ -279,6 +279,12 @@ The `CallSite` object has the following methods:
 | `isPromiseAll`             | Not implemented yet.                                  |
 | `getPromiseIndex`          | Not implemented yet.                                  |
 | `toString`                 | returns a string representation of the call site      |
+
+`getFunction` returns `undefined` for these frames:
+
+- A frame that runs strict-mode code, and every caller below it. V8 does the same. ES modules and class bodies are always strict.
+- A native or built-in function, such as `Array.prototype.forEach`.
+- A generator function, and an async function after its first `await`. Node.js returns the function for these.
 
 If the `Function` object has already been garbage collected, some of these methods return `undefined`.
 

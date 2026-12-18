@@ -1,6 +1,7 @@
 #include "root.h"
 #include "headers-handwritten.h"
 #include "NodeModuleModule.h"
+#include "NodeDiagnosticsChannel.h"
 #include "CodeGenerationFromStrings.h"
 #include "BunCompiledModules.h"
 #include "ModuleGraph.h"
@@ -805,7 +806,11 @@ static JSValue getModulePrototypeObject(VM& vm, JSObject* moduleObject)
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionLoad, (JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
-    return JSC::JSValue::encode(JSC::jsUndefined());
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    JSValue require = createOriginalRequireFunction(defaultGlobalObject(globalObject));
+    MarkedArgumentBuffer arguments;
+    arguments.append(callFrame->argument(0));
+    RELEASE_AND_RETURN(scope, JSValue::encode(JSC::call(globalObject, require, JSC::getCallData(require), callFrame->argument(1), arguments)));
 }
 
 extern "C" void Bun__VirtualMachine__setOverrideModuleRunMainPromise(void* bunVM, JSPromise* promise);

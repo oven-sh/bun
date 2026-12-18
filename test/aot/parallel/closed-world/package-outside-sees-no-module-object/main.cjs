@@ -17,7 +17,7 @@ for-in over require.cache: nothing of the program (object)
 values of require.cache: nothing of the program (object)
 Module._cache: nothing of the program (object)
 module.constructor._cache: nothing of the program (undefined)
-Module._load of a file of the program: nothing of the program (undefined)
+Module._load of a file of the program: throws Error
 require of a file of the program: throws Error
 require of it in the executable: throws Error
 Module._resolveFilename wrapped: nothing of the program (object)

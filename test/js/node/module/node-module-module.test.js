@@ -1216,6 +1216,44 @@ console.log("survived", require("./late.js"));`,
     });
   });
 
+  test("Module._load loads what require() of the parent loads", async () => {
+    using dir = tempDir("module-load", {
+      "folder/dep.cjs": `module.exports = { name: "dep" };`,
+      "folder/parent.cjs": `module.exports = module;`,
+      "main.cjs": `
+        const Module = require("node:module");
+        const path = require("node:path");
+        const parent = require("./folder/parent.cjs");
+        const file = path.join(__dirname, "folder", "dep.cjs");
+
+        const loaded = Module._load("./dep.cjs", parent);
+        console.log(loaded.name, require.cache[file].parent === parent, parent.children[0] === require.cache[file]);
+        console.log(Module._load(file) === loaded, Module._load(file, null, false) === loaded, require(file) === loaded);
+        console.log(Module._load("path", module) === path, Module._load("node:path", module) === path);
+        try {
+          Module._load("./dep.cjs", module);
+        } catch (error) {
+          console.log(error.code);
+        }
+
+        const original = Module.prototype.require;
+        const requested = [];
+        Module.prototype.require = function (name) {
+          requested.push(name);
+          return Module._load(name, this, false);
+        };
+        console.log(require("./folder/dep.cjs") === loaded, requested.join());
+        Module.prototype.require = original;
+      `,
+    });
+    expect(await bunRun(path.join(String(dir), "main.cjs"))).toEqual({
+      stdout: ["dep true true", "true true true", "true true", "MODULE_NOT_FOUND", "true ./folder/dep.cjs"].join("\n"),
+      stderr: "",
+      exitCode: 0,
+      signalCode: null,
+    });
+  });
+
   // Node's Module.prototype.require is `Module._load(id, this, false)`, so `this` is only used as the parent.
   test("Module.prototype.require accepts a `this` that isn't a module", async () => {
     using dir = tempDir("module-prototype-require-this", {

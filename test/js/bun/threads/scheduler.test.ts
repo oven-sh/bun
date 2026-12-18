@@ -733,6 +733,26 @@ describe.concurrent("what the host keeps for a Thread stays its own on a shared 
     expect(await runScript(script, { env: { BUN_JSC_jsThreadTimeSlice: "10000000" } })).toEqual(prints("a\n0\n"));
   });
 
+  test("native code calls script while another Thread waits in a lookup that may not run any", async () => {
+    const script = `
+      const error = new Error();
+      Error.appendStackTrace(error, new Error());
+      // Bun.inspect() reads "stack", and then looks up "sourceURL", which waits for the formatter.
+      const get = () => (Error.appendStackTrace(new Error(), error), go(1), until(2), void go(3));
+      Object.setPrototypeOf(error, Object.create(Error.prototype, { stack: { get } }));
+      Error.prepareStackTrace = () => (go(2), until(4), "formatted");
+      let isInspected = false;
+      const results = await all(
+        () => (Bun.inspect(error), (isInspected = true)),
+        () => (until(1), error.stack),
+        () => (until(3), [isInspected, JSON.parse("0", () => "called"), go(4)].slice(0, 2)),
+      );
+      console.log(results.join());`;
+    expect(await runScript(script, { env: { BUN_JSC_jsThreadTimeSlice: "10000000" } })).toEqual(
+      prints("true,formatted,false,called\n"),
+    );
+  });
+
   test.skipIf(isWindows).each([
     ["on the same native thread", {}],
     ["on another native thread", keptApart],

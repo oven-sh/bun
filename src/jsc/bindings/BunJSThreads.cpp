@@ -355,6 +355,8 @@ class ThreadHost final : public ThreadScheduler::Client {
     {
         SetForScope isPreparingStackTrace { BindingsOfThread::of(vm).isInsideErrorPrepareStackTraceCallback, false };
         SetForScope isResolvingImport { Zig::BunPlugin::OnResolve::isResolvingImportStatement, false };
+        // A VMInquiry can wait, as for the thread that is formatting an error's stack.
+        SetForScope disallowVMEntryCount { vm.disallowVMEntryCount, 0u };
         auto rest = [&] {
             setLoadsOfThreadAside([&] { Bun__JSThreads__setThreadAside(&function); });
         };

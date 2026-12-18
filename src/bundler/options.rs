@@ -843,6 +843,7 @@ pub(crate) fn defines_from_transform_options(
     define.allows_missing_import_meta_env = is_for_served_page;
     // A define for one variable would win over the one that a project has for its own `import.meta.env`.
     let inlines_import_meta_env = is_for_served_page
+        && framework_env.is_none_or(|env| !env.has_own_import_meta_env)
         && define.get(&[b"import", b"meta"]).is_none()
         && define.get(&[b"import", b"meta", b"env"]).is_none();
     if framework_env.is_some_and(|env| env.node_env != ForceNodeEnv::Unspecified) {
@@ -2088,6 +2089,9 @@ pub struct Env {
 
     /// `Bun.serve` builds this for a browser, so `import.meta.env` has what `process.env` has.
     pub is_for_served_page: bool,
+
+    /// The project has a define for `import.meta.env` or `import.meta`, which `load_defines` doesn't see.
+    pub has_own_import_meta_env: bool,
 }
 
 impl Default for Env {
@@ -2099,6 +2103,7 @@ impl Default for Env {
             disable_default_env_files: false,
             node_env: ForceNodeEnv::Unspecified,
             is_for_served_page: false,
+            has_own_import_meta_env: false,
         }
     }
 }

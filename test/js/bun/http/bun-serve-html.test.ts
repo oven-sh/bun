@@ -2706,6 +2706,16 @@ describe("import.meta.env in a page", () => {
     return stdout;
   }
 
+  const definesOwn = [
+    ["import.meta.env", "globalThis.ownEnv"],
+    ["import.meta", "globalThis.ownMeta"],
+  ];
+  const readsOwn = `
+    globalThis.ownEnv = { BUN_PUBLIC_NAMED: "own value" };
+    globalThis.ownMeta = { env: globalThis.ownEnv };
+    console.log(import.meta.env.BUN_PUBLIC_NAMED, import.meta.env.NOT_SET, process.env.BUN_PUBLIC_NAMED);
+  `;
+
   for (const [development, mode] of [
     ["false", "production"],
     ["{ hmr: false }", "development"],
@@ -2729,19 +2739,20 @@ describe("import.meta.env in a page", () => {
       );
     });
 
-    test.concurrent.each([
-      ["import.meta.env", "globalThis.ownEnv"],
-      ["import.meta", "globalThis.ownMeta"],
-    ])(`development: ${development}, a define for %s wins over env`, async (name, value) => {
-      const app = `
-        globalThis.ownEnv = { BUN_PUBLIC_NAMED: "own value" };
-        globalThis.ownMeta = { env: globalThis.ownEnv };
-        console.log(import.meta.env.BUN_PUBLIC_NAMED, import.meta.env.NOT_SET, process.env.BUN_PUBLIC_NAMED);
-      `;
-      const script = await read(development, "BUN_PUBLIC_*", app, `define = { "${name}" = "${value}" }`);
-      expect(await run(script)).toBe("own value undefined named value\n");
-    });
+    test.concurrent.each(definesOwn)(
+      `development: ${development}, a define for %s wins over env`,
+      async (name, value) => {
+        const script = await read(development, "BUN_PUBLIC_*", readsOwn, `define = { "${name}" = "${value}" }`);
+        expect(await run(script)).toBe("own value undefined named value\n");
+      },
+    );
   }
+
+  test.concurrent.each(definesOwn)("development: true, a define for %s wins over env", async (name, value) => {
+    const script = await read("true", "BUN_PUBLIC_*", readsOwn, `define = { "${name}" = "${value}" }`);
+    const env = name === "import.meta" ? `${value}.env` : value;
+    expect(script).toContain(`console.log(${env}.BUN_PUBLIC_NAMED, ${env}.NOT_SET, "named value")`);
+  });
 
   test.concurrent("development: true", async () => {
     const script = await read("true", "BUN_PUBLIC_*");

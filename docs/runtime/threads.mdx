@@ -653,7 +653,9 @@ Loading has these other limits. To avoid them, load the modules before you start
 - Suppose `a.js` defers `b.js`, and `b.js` imports `a.js`. If the top-level code of `a.js` blocks on a thread that uses the deferred namespace while a third thread is evaluating `b.js`, then `b.js` can run before `a.js` has finished. As in a circular import, it can see exports of `a.js` as `undefined` without an error.
 - If you define a getter on a built-in module, each thread that imports that export can call the getter, and the first result is kept. Until the getter returns, a module that it has loaded can throw a `ReferenceError` on other threads, and an ES module that fails this way stays failed. Import the export by name before you start the threads. Don't join a thread that imports the module from inside the getter, which can recurse without end.
 - In a compiled program that has started a thread, a CommonJS file from disk can get `ERR_REQUIRE_ASYNC_MODULE` when it requires a compiled module that is still being loaded.
-- A plugin's `onLoad` callback can run more than once for a module that several loads ask for at once.
+- A plugin's `onLoad` callback can run more than once for a module that several loads ask for at once. Once a thread has started, `require()` doesn't reuse the answer that an async callback gave to a pending import, so it throws.
+- On a thread, an imported CommonJS file that deletes itself from `require.cache` runs a second time if a cycle imports it again.
+- On a thread, a store that an imported CommonJS file sets with `AsyncLocalStorage`'s `enterWith()` doesn't reach the files that run after it.
 - On a thread, `import()` fetches a module's imports one at a time. If a plugin's asynchronous `onLoad` or `module` callback waits for the callback of a later import to start, the `import()` hangs without an error.
 
 ### Modules inside a bundle
@@ -900,7 +902,7 @@ When a thread ends, an idle socket that is unref'd emits `"error"` with `ECONNRE
 
 An open TLS connection is reset when its thread ends, so the peer can lose the last writes, even after their callbacks have run. That includes the responses of an unref'd server. If the data must arrive, don't unref the socket or the server, and close it when you're done.
 
-If you close a `Bun.listen()` or `Bun.connect()` socket that has both unread input and undelivered output, its thread stays alive until the peer has closed too, or the wait times out.
+If you close a `Bun.listen()` or `Bun.connect()` socket that has both unread input and undelivered output, its thread stays alive until the peer has closed too, or the wait times out. An unref'd socket doesn't keep it alive, so its peer can lose that output.
 
 A `node:quic` endpoint stays open when its thread ends. `connect()` opens one for each thread, so keep `session.endpoint` and `close()` it when the thread is done.
 

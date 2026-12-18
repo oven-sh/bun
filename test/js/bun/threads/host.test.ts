@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, compileFixture, isMacOS, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, compileFixture, isLinux, isMacOS, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 
 type Options = {
@@ -94,6 +94,32 @@ describe("the flag", () => {
 });
 
 describe("the event loop of a thread", () => {
+  test.concurrent.skipIf(isWindows)("delivers the output of a socket that it closes over unread input", async () => {
+    const source = `
+      const [port, sent, closed] = [0, 1, 2].map(() => Promise.withResolvers());
+      const thread = new Thread(() => {
+        const open = async socket => {
+          socket.pause(), listener.stop(), socket.write("a");
+          await sent.promise;
+          const written = socket.write(Buffer.alloc(1 << 20));
+          socket.close(), closed.resolve(written);
+        };
+        const listener = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { open, data() {} } });
+        port.resolve(listener.port);
+      });
+      let received = -1;
+      const data = (socket, { length }) => {
+        if (!(received += length)) socket.pause(), socket.write("unread"), sent.resolve();
+      };
+      const close = async () => console.log(received === (await closed.promise));
+      const peer = await Bun.connect({ hostname: "127.0.0.1", port: await port.promise, socket: { data, close } });
+      await closed.promise;
+      // Nothing shows that the thread waits for its peer. It would end within this time otherwise.
+      await Promise.race([thread.asyncJoin(), Bun.sleep(100)]);
+      peer.resume();`;
+    expect(await run(source)).toEqual({ stdout: ["true"], stderr: "", exitCode: 0 });
+  });
+
   prints(
     "a socket that has connected again hears of a reset",
     `const net = require("node:net");
@@ -859,6 +885,30 @@ describe("WebAssembly that waits for a promise which another thread settles", ()
 });
 
 describe("Workers", () => {
+  test.concurrent.skipIf(!isLinux).each([
+    ["Worker", `new Thread(() => {}).join(); new Worker("./spawn.js");`],
+    ["thread", `new Thread(() => require("./spawn.js")).join();`],
+  ])("the child of a %s that has ended does not keep the main thread waiting", async (_, start) => {
+    const { stdout, stderr, exitCode } = await run(`${start} await new Promise(() => {});`, {
+      files: {
+        "spawn.js": `const child = Bun.spawn(["sleep", "30"], { stdio: ["ignore", "ignore", "ignore"] });
+                     child.unref(), console.log(child.pid);`,
+      },
+      env: {
+        BUN_FEATURE_FLAG_FORCE_WAITER_THREAD: "1",
+        BUN_GARBAGE_COLLECTOR_LEVEL: "0",
+        BUN_FEATURE_FLAG_NO_ORPHANS: "0",
+      },
+    });
+    expect(stdout).toEqual([expect.stringMatching(/^[1-9]\d*$/)]);
+    // Throws if the child has ended.
+    process.kill(Number(stdout[0]));
+    expect({ stderr, exitCode }).toEqual({
+      stderr: expect.stringContaining("unsettled top-level await"),
+      exitCode: 13,
+    });
+  });
+
   const parent = `
     const worker = new (require("node:worker_threads").Worker)("./worker.js");
     worker.on("message", message => message === "terminate" ? worker.terminate() : console.log(message));

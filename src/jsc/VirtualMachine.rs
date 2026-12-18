@@ -1635,11 +1635,6 @@ impl VirtualMachine {
 
     /// Whether it would have without `refs` of its keep-alives.
     pub fn has_work_left_besides(&self, refs: u32) -> bool {
-        // Another Thread's child counts too. Read before the queues: the waiter thread posts an exit, then stops counting the child.
-        #[cfg(unix)]
-        if self.js_thread_group().is_some() && bun_spawn::process::WaiterThread::is_watching() {
-            return true;
-        }
         if self.event_loop().has_awaited_exits()
             || crate::js_threads::runner::has_queued_work_or_wakeable_thread(self)
         {

@@ -737,6 +737,25 @@ describe.concurrent("what the host keeps for a Thread stays its own on a shared 
     expect(await runScript(script, { env: { BUN_JSC_jsThreadTimeSlice: "10000000" } })).toEqual(prints("a\n0\n"));
   });
 
+  test("a frozen property stays while another Thread waits in mockRestore()", async () => {
+    const script = `
+      import { spyOn } from "bun:test";
+      let isRestored = false;
+      const results = all(
+        () => { until(1); const spy = spyOn(Bun, "main", "get"); go(2), spy.mockRestore(); return (isRestored = true); },
+        () => (until(2), [isRestored, Reflect.deleteProperty(Object.freeze({ x: 1 }), "x"), go(3)].slice(0, 2)),
+      );
+      // mockRestore() creates every property of Bun, so it waits for Bun.sql, the next one that calls Symbol().
+      Bun.$;
+      const original = Symbol;
+      Symbol = new Proxy(Symbol, { apply: (_, __, [name]) => ((Symbol = original), go(1), until(3), Symbol(name)) });
+      ({ ...Bun });
+      console.log((await results).join());`;
+    expect(await runScript(script, { env: { BUN_JSC_jsThreadTimeSlice: "10000000" } })).toEqual(
+      prints("true,false,false\n"),
+    );
+  });
+
   test("native code calls script while another Thread waits in a lookup that may not run any", async () => {
     const script = `
       const error = new Error();
@@ -1181,6 +1200,11 @@ describe.concurrent("what the host keeps for a Thread stays its own on a shared 
       const { stdout, exitCode } = await runMeanwhile(code);
       expect(stdout.match(/^(\d+ alive|returned)$/gm)?.sort()).toEqual(["50 alive", "returned"]);
       expect(exitCode).toBe(1);
+    });
+
+    test("heapStats() does not report an empty heap", async () => {
+      const result = await runMeanwhile("const it = jsc.heapStats(); console.log(it.heapSize > 0, it.objectCount > 0)");
+      expect(result).toMatchObject({ stdout: "true true\nreturned\n50 alive\n", exitCode: 1 });
     });
 
     test("a heap snapshot gives up after three seconds if that one depends on it", async () => {

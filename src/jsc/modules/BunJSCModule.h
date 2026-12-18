@@ -241,8 +241,11 @@ JSC_DEFINE_HOST_FUNCTION(functionMemoryUsageStatistics,
 
     auto& vm = JSC::getVM(globalObject);
 
+    // size() and objectCount() go by marks, and another Thread can keep the collection from happening.
+    bool isUnmarked = false;
     if (vm.heap.size() == 0) {
         vm.heap.collectNow(Sync, CollectionScope::Full);
+        isUnmarked = JSC::threadsEnabled() && vm.heap.size() == 0;
     }
 
     const auto createdSortedTypeCounts =
@@ -285,7 +288,13 @@ JSC_DEFINE_HOST_FUNCTION(functionMemoryUsageStatistics,
         return objectTypeCounts;
     };
 
-    JSValue objectTypeCounts = createdSortedTypeCounts(vm.heap.objectTypeCounts());
+    TypeCountSet typeCounts = vm.heap.objectTypeCounts();
+    JSValue objectTypeCounts = createdSortedTypeCounts(typeCounts);
+    size_t unmarkedCount = 0;
+    if (isUnmarked) {
+        for (auto& it : typeCounts)
+            unmarkedCount += it.value;
+    }
 
     // bun_jsc::Strong handles live in StrongRootBlock cells instead of the
     // HandleSet, so merge those slots into the protected counts.
@@ -312,13 +321,13 @@ JSC_DEFINE_HOST_FUNCTION(functionMemoryUsageStatistics,
         Identifier::fromString(vm, "protectedObjectTypeCounts"_s),
         protectedCounts);
     object->putDirect(vm, Identifier::fromString(vm, "heapSize"_s),
-        jsNumber(vm.heap.size()));
+        jsNumber(isUnmarked ? vm.heap.capacity() : vm.heap.size()));
     object->putDirect(vm, Identifier::fromString(vm, "heapCapacity"_s),
         jsNumber(vm.heap.capacity()));
     object->putDirect(vm, Identifier::fromString(vm, "extraMemorySize"_s),
         jsNumber(vm.heap.extraMemorySize()));
     object->putDirect(vm, Identifier::fromString(vm, "objectCount"_s),
-        jsNumber(vm.heap.objectCount()));
+        jsNumber(isUnmarked ? unmarkedCount : vm.heap.objectCount()));
     object->putDirect(vm, Identifier::fromString(vm, "protectedObjectCount"_s),
         jsNumber(vm.heap.protectedObjectCount() + strongRootCount));
     object->putDirect(vm, Identifier::fromString(vm, "globalObjectCount"_s),

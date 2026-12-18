@@ -251,6 +251,35 @@ const compiledRuns: Record<string, Record<string, string>> = {
         });
       }, 100_000);`,
   },
+  "the getters of CommonJS files run as often when their loads overlap as when they do not": {
+    ...Object.fromEntries(
+      ["alone", "first", "second"].flatMap(name => [
+        [
+          `${name}.cjs`,
+          `Object.defineProperty(exports, "value", { enumerable: true, get: () => globalThis.reads.${name}++ });
+           require("./${name}-0.mjs");
+           globalThis.hooks.${name}?.();`,
+        ],
+        ...[0, 1, 2, 3].map(i => [`${name}-${i}.mjs`, `import * as all from "./${name}.cjs"; export { all };`]),
+        [`${name}.mjs`, `import "./${name}-1.mjs"; import "./${name}-2.mjs"; export { all } from "./${name}-3.mjs";`],
+      ]),
+    ),
+    "mocked.mjs": `export default 1;`,
+    "one.test.js": `
+      import { expect, mock, test } from "bun:test";
+      mock.module("./mocked.mjs", () => ({ default: 2 }));
+      test("loads", async () => {
+        await import("./mocked.mjs");
+        const steps = new Int32Array(new SharedArrayBuffer(12));
+        const go = i => (Atomics.store(steps, i, 1), Atomics.notify(steps, i)), until = i => Atomics.wait(steps, i, 0);
+        const reads = (globalThis.reads = { alone: 0, first: 0, second: 0 });
+        globalThis.hooks = { first: () => (go(0), until(1)), second: () => (go(1), until(2)) };
+        const thread = new Thread(() => (until(0), require("./second.mjs")));
+        globalThis.loaded = [require("./alone.mjs"), require("./first.mjs"), go(2), thread.join()];
+        expect(reads.alone).toBeGreaterThan(0);
+        expect(reads).toEqual({ alone: reads.alone, first: reads.alone, second: reads.alone });
+      });`,
+  },
 };
 
 const flagsForMocks = (files: Record<string, string>) =>

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_outgoing.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 38b54d2e87eed92b921bdb242351eada764be0b81d7b1aacb055a00b6a1f8a40.
+// Written against that file with the SHA-256 42c5d9d5db76f6d13c98c7c47e9090ecf4e9e012f1526347294dc7dda78b9fc3.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_outgoing"
@@ -838,7 +838,7 @@ function processHeader(
   lenient: boolean,
 ) {
   if (validate) validateHeaderName(key);
-  // An array or another object can have changed since setHeader() checked it. Node doesn't check again.
+  // An array or another object can have changed since setHeader() checked it.
   const canChange = $isObject(value);
 
   // If key is content-disposition and there is content-length
@@ -1605,7 +1605,7 @@ function pushRenderedHeader(
   }
 }
 
-// An array or another object can have changed since setHeader() checked it. Node doesn't check again.
+// An array or another object can have changed since setHeader() checked it.
 function checkedHeaderText(message: $Node.OutgoingMessage, value: unknown): string {
   const text = String(value);
   if (!checkInvalidHeaderChar(text)) return text;
@@ -2102,7 +2102,8 @@ function write_(
 
   let len: number | undefined;
 
-  if (msg.strictContentLength) {
+  const countsBytes = msg.strictContentLength;
+  if (countsBytes) {
     len ??= typeof chunk === "string" ? Buffer.byteLength(chunk, encoding) : chunk.byteLength;
 
     const contentLength = msg._contentLength;
@@ -2112,8 +2113,6 @@ function write_(
     ) {
       throw $ERR_HTTP_CONTENT_LENGTH_MISMATCH(len! + msg[kBytesWritten], contentLength!);
     }
-
-    msg[kBytesWritten] += len!;
   }
 
   if (!msg._header) {
@@ -2123,6 +2122,7 @@ function write_(
     }
     msg._implicitHeader();
   }
+  if (countsBytes) msg[kBytesWritten] += len!;
 
   if (!msg._hasBody) {
     if (msg[kRejectNonStandardBodyWrites]) {
@@ -2225,6 +2225,11 @@ OutgoingMessage.prototype.addTrailers = function addTrailers(
   }
 };
 
+function undoEnd(msg: $Node.OutgoingMessage, corked: $Node.HttpSocket | undefined, lengthBefore: number | null) {
+  if (!msg._header && msg._contentLength !== lengthBefore) msg._contentLength = lengthBefore;
+  corked?.uncork();
+}
+
 function queueEndCallback(msg: $Node.OutgoingMessage, callback: () => void) {
   msg.once("finish", callback);
   (msg[kEndCallbacks] ??= []).push(callback);
@@ -2264,6 +2269,7 @@ OutgoingMessage.prototype.end = function end(
     encoding = null;
   }
 
+  let corked: $Node.HttpSocket | undefined;
   if (chunk) {
     if (this.finished) {
       onError(this, $ERR_STREAM_WRITE_AFTER_END(), typeof callback !== "function" ? nop : callback);
@@ -2271,10 +2277,16 @@ OutgoingMessage.prototype.end = function end(
     }
 
     if (this[kSocket]) {
-      this[kSocket].cork();
+      (corked = this[kSocket]).cork();
     }
 
-    write_(this, chunk, encoding, null, true);
+    const lengthBefore = this._contentLength;
+    try {
+      write_(this, chunk, encoding, null, true);
+    } catch (error) {
+      undoEnd(this, corked, lengthBefore);
+      throw error;
+    }
   } else if (this.finished) {
     if (typeof callback === "function") {
       if (!this.writableFinished) {
@@ -2286,17 +2298,25 @@ OutgoingMessage.prototype.end = function end(
     return this;
   } else if (!this._header) {
     if (this[kSocket]) {
-      this[kSocket].cork();
+      (corked = this[kSocket]).cork();
     }
 
+    const lengthBefore = this._contentLength;
     this._contentLength = 0;
-    this._implicitHeader();
+    try {
+      this._implicitHeader();
+    } catch (error) {
+      undoEnd(this, corked, lengthBefore);
+      throw error;
+    }
   }
 
   if (typeof callback === "function") queueEndCallback(this, callback);
 
   let contentLength;
   if (strictContentLength(this) && this[kBytesWritten] !== (contentLength = this._contentLength)) {
+    // A short body can still be completed. One that is too long stays behind the cork.
+    if (this[kBytesWritten] < contentLength) corked?.uncork();
     throw $ERR_HTTP_CONTENT_LENGTH_MISMATCH(this[kBytesWritten], contentLength);
   }
 
@@ -2448,14 +2468,20 @@ ObjectDefineProperty(OutgoingMessage.prototype, "_headers", {
         this[kOutHeaders] = null;
       } else if (typeof val === "object") {
         spillHeadersOf(this);
-        const headers = (this[kOutHeaders] = { __proto__: null } as $Node.OutgoingHttpHeaders);
+        const headers = { __proto__: null } as $Node.OutgoingHttpHeaders;
         const keys = ObjectKeys(val);
         // Retain for(;;) loop for performance reasons
         // Refs: https://github.com/nodejs/node/pull/30958
         for (let i = 0; i < keys.length; ++i) {
           const name = keys[i];
-          headers[lowercaseHeaderName(name)] = [name, val[name]];
+          const field = validatedLowercaseHeaderName(name);
+          const value = val[name];
+          if (value === undefined || checkInvalidHeaderChar(value)) {
+            validateHeaderValueLenient(name, value, this._isLenientHeaderValidation());
+          }
+          headers[field] = [name, value];
         }
+        this[kOutHeaders] = headers;
       }
     },
     "OutgoingMessage.prototype._headers is deprecated",
@@ -2526,7 +2552,10 @@ ObjectDefineProperty(OutgoingMessage.prototype, "_headerNames", {
         // Refs: https://github.com/nodejs/node/pull/30958
         for (let i = 0; i < keys.length; ++i) {
           const header = headers[keys[i]];
-          if (header) header[0] = val[keys[i]];
+          if (!header) continue;
+          const name = String(val[keys[i]] ?? "");
+          validateHeaderName(name);
+          header[0] = name;
         }
       }
     },

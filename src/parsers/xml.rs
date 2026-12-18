@@ -1372,11 +1372,7 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
                     "",
                 ));
             }
-            let latin1 = U::bytes(&self.src[self.pos..]);
-            if !strings::is_all_ascii(latin1) {
-                // The conversion reads its input twice, and the caller's buffer can change.
-                let latin1 = bun_core::handle_oom(bun_core::RacyBytes::from(latin1).try_to_vec());
-                let utf8 = strings::allocate_latin1_into_utf8_with_list(Vec::new(), 0, &latin1);
+            if let Some(utf8) = strings::to_utf8_from_latin1(U::bytes(&self.src[self.pos..])) {
                 self.src = U::from_bytes(self.bump.alloc_slice_copy(&utf8));
                 self.pos = 0;
                 self.content_start = usize::MAX;

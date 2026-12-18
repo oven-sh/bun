@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isWindows, normalizeBunSnapshot, tempDir } from "harness";
 import assert from "node:assert";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { totalmem } from "node:os";
 import * as pathNamespace from "node:path";
 import { join } from "node:path";
@@ -4244,6 +4245,135 @@ test("a module does not keep the context that imported it alive", async () => {
 test("compileFunction() throws the SyntaxError of its parsingContext", () => {
   const parsingContext = createContext({});
   expect(() => compileFunction("(", [], { parsingContext })).toThrow(runInContext("SyntaxError", parsingContext));
+});
+
+describe("a source that does not parse", () => {
+  function errorOf(fn: () => unknown): any {
+    try {
+      fn();
+    } catch (error) {
+      return error;
+    }
+  }
+
+  test.each<[string, (code: string, context: object, options: object) => unknown]>([
+    [
+      "compileFunction() with params",
+      (code, parsingContext, options) => compileFunction(code, ["a"], { ...options, parsingContext }),
+    ],
+    [
+      "compileFunction() after a return",
+      (code, parsingContext, options) => compileFunction(`return ${code}`, [], { ...options, parsingContext }),
+    ],
+  ])("is a SyntaxError of the context for %s", (_, run) => {
+    const context = createContext({});
+    for (const lineOffset of [-1, 0, 5]) {
+      const error = errorOf(() => run("1;\n  %", context, { filename: "f.js", lineOffset }));
+      expect(error).toBeInstanceOf(runInContext("SyntaxError", context));
+      expect(error.stack).toStartWith(`f.js:${2 + lineOffset}\n  %\n  ^\n`);
+    }
+  });
+
+  test.each(["});(function(){", "}, function(){", "if (a) { f(); }}", "1;\nfoo(", "1;\n  %"])(
+    "is reported the same with and without params: %j",
+    body => {
+      const [withParams, without] = [["a"], []].map(params => {
+        const { name, message, line, stack } = errorOf(() => compileFunction(body, params, { filename: "f.js" }));
+        return { name, message, line, header: stack.split("\n", 3) };
+      });
+      expect(withParams).toEqual(without);
+    },
+  );
+
+  test("points at a parameter that does not parse", () => {
+    const [, line, caret] = errorOf(() => compileFunction("return 1", ["a", "%"])).stack.split("\n");
+    expect(line[caret.indexOf("^")]).toBe("%");
+  });
+
+  test("is a SyntaxError of the caller for compileFunction() without a parsingContext", () => {
+    expect(() => compileFunction("(", ["a"])).toThrow(SyntaxError);
+  });
+});
+
+test.each([
+  ["caller", "f.caller"],
+  ["getFunction()", "new Error().stack[1].getFunction()"],
+])("%s gives a function of another runInNewContext() call with the same object", (_, expression) => {
+  const sandbox: any = {};
+  runInNewContext(
+    `Error.prepareStackTrace = (error, sites) => sites; this.f = function f() { return ${expression}; };`,
+    sandbox,
+  );
+  const code = "(function g() { return f() === g; })()";
+  expect(runInNewContext(code, sandbox)).toBe(true);
+  expect(runInNewContext(code, { f: sandbox.f })).toBe(false);
+});
+
+test("a function that a context calls has its caller", () => {
+  const context = createContext({});
+  const caller = runInContext("(function (callee) { return callee(); })", context);
+  const callee = "(function callee() { return callee.caller; })";
+  expect(caller(runInThisContext(callee))).toBe(caller);
+  expect(caller(runInContext(callee, context))).toBe(caller);
+});
+
+test.each([
+  "try { JSON.parse('1', proxy); } catch (error) { error instanceof TypeError; }",
+  "Promise.resolve().then(proxy).catch(error => error instanceof TypeError)",
+  "Promise.resolve({ then: new Proxy(proxy, { apply: (target, receiver, [resolve]) => resolve(resolve instanceof Function) }) })",
+])("instanceof works in a context that is given a revoked Proxy: %s", async code => {
+  const { proxy, revoke } = Proxy.revocable(() => {}, {});
+  revoke();
+  expect(await runInNewContext(code, { proxy })).toBe(true);
+});
+
+describe("a function of a context that is called from outside of it", () => {
+  test.each([
+    ["Error.prepareStackTrace", "Error.prepareStackTrace = record; new Error()"],
+    ["a getter", "Object.defineProperty({}, 'stack', { get: record })"],
+  ])("has no caller as %s", (_, code) => {
+    const context = createContext({});
+    const error = runInContext(`var caller; function record() { caller = record.caller; } ${code}`, context);
+    runInThisContext("(function (error) { return error.stack; })")(error);
+    expect(context.caller).toBeNull();
+  });
+
+  test.each<[string, (value: any) => Promise<unknown>]>([
+    ["await", async value => await value],
+    ["Promise.resolve()", value => Promise.resolve(value)],
+    ["Promise.all()", value => Promise.all([value])],
+    ["finally()", value => Promise.resolve().finally(() => value)],
+  ])("gets Functions of the context as the then() for %s", async (_, consume) => {
+    const thenable = runInNewContext(`({
+      then(resolve, reject) {
+        this.results = [resolve instanceof Function, reject instanceof Function];
+        resolve();
+      },
+    })`);
+    await consume(thenable);
+    expect([...thenable.results]).toEqual([true, true]);
+  });
+
+  test("resumes an await in its async context, without waiting for the context's own queue", async () => {
+    const context = createContext({}, { microtaskMode: "afterEvaluate" });
+    const thenable = runInContext("({ then(resolve) { globalThis.resolve = resolve; } })", context);
+    const storage = new AsyncLocalStorage();
+    const result = storage.run("store", async () => [await thenable, storage.getStore()]);
+    await undefined;
+    context.resolve({ then: (resolve: (value: number) => void) => resolve(1) });
+    expect(await result).toEqual([1, "store"]);
+  });
+
+  test("throws a TypeError of the context as a revoked Proxy in a promise job", () => {
+    const context = createContext({}, { microtaskMode: "afterEvaluate" });
+    runInContext(
+      `const { proxy, revoke } = Proxy.revocable(() => {}, {});
+      revoke();
+      Promise.resolve().then(proxy).catch(error => { globalThis.isTypeError = error instanceof TypeError; });`,
+      context,
+    );
+    expect(context.isTypeError).toBe(true);
+  });
 });
 
 describe("a ShadowRealm made in a context", () => {

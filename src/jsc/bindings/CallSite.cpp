@@ -46,12 +46,6 @@ static bool isUserFunction(JSC::JSCell* callee)
     return !JSC::isGeneratorOrAsyncFunctionBodyParseMode(function->jsExecutable()->parseMode());
 }
 
-// A context's call sites give only its own functions. Node hides fewer: those below the strict frames of lib/vm.js.
-static bool isOutsideOfContext(JSC::JSGlobalObject* realm, JSC::JSObject* callee)
-{
-    return callee->realm() != realm && realm->inherits<Bun::NodeVMGlobalObject>();
-}
-
 void CallSite::finishCreation(VM& vm, JSCStackFrame& stackFrame, bool encounteredStrictFrame)
 {
     Base::finishCreation(vm);
@@ -88,7 +82,8 @@ void CallSite::finishCreation(VM& vm, JSCStackFrame& stackFrame, bool encountere
         m_flags |= static_cast<unsigned int>(Flags::IsStrict);
     }
     // Hiding a callee must not set IsStrict: that cascades to the callers, and JSC shows host frames that V8 omits.
-    if (isStrictFrame || !isUserFunction(callee) || isOutsideOfContext(realm(), asObject(callee))) {
+    // A context's call sites give only its own functions. Node hides fewer: those below the strict frames of lib/vm.js.
+    if (isStrictFrame || !isUserFunction(callee) || Bun::NodeVM::isOutsideOfContext(realm(), asObject(callee))) {
         m_function.set(vm, this, JSC::jsUndefined());
     } else {
         m_function.set(vm, this, callee);

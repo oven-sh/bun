@@ -20,7 +20,7 @@ async function exchange(listener: net.Server, write: (client: net.Socket) => Pro
   }
 }
 
-test.each(["value", "name"])("a header %s that cannot become a string leaves the response unsent", async part => {
+test("a header value that cannot become a string leaves the response unsent", async () => {
   const unprintable = {
     toString() {
       throw new Error("no text");
@@ -30,8 +30,7 @@ test.each(["value", "name"])("a header %s that cannot become a string leaves the
     const values = ["a=1", "b=2"];
     res.setHeader("x-first", "1");
     res.setHeader("cookie", values);
-    if (part === "value") values.join = () => unprintable as any;
-    else (res as any)._headerNames = { cookie: unprintable };
+    values.join = () => unprintable as any;
     try {
       res.end("first");
     } catch {
@@ -46,6 +45,17 @@ test.each(["value", "name"])("a header %s that cannot become a string leaves the
   expect(wire).toStartWith("HTTP/1.1 500 ");
   expect(wire.match(/x-first/g)).toHaveLength(1);
   expect(wire).toEndWith("second");
+});
+
+test("_headerNames throws for a name that cannot become a string and keeps the old one", () => {
+  const unprintable = {
+    toString() {
+      throw new Error("no text");
+    },
+  };
+  const message: any = new http.OutgoingMessage().setHeader("Cookie", "a=1");
+  expect(() => (message._headerNames = { cookie: unprintable })).toThrow("no text");
+  expect(message.getRawHeaderNames()).toEqual(["Cookie"]);
 });
 
 type Options = { uniqueHeaders?: string[]; insecureHTTPParser?: boolean };
@@ -66,7 +76,7 @@ function wireOfResponseOnEmittedConnection(send: Send, options: Options = {}) {
   return exchange(listener, get);
 }
 
-async function wireOfRequest(send: Send, options: Options = {}) {
+async function wireOfRequest(send: Send<http.ClientRequest>, options: http.RequestOptions = {}) {
   let wire = "";
   const socket = new Duplex({
     read() {},
@@ -87,6 +97,14 @@ async function wireOfRequest(send: Send, options: Options = {}) {
 
 function valuesOf(wire: string, name: string) {
   return wire.split("\r\n").flatMap(line => (line.startsWith(name + ": ") ? line.slice(name.length + 2) : []));
+}
+
+function codeThrownBy(action: () => unknown) {
+  try {
+    action();
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code;
+  }
 }
 
 function counter(): any {
@@ -142,6 +160,45 @@ describe.each([
     expect(valuesOf(wire, "x-a")).toEqual(["a", "b", "c\x01d", "e f"]);
   });
 
+  test.each([
+    ["_headers", { "x b": "b" }, "ERR_INVALID_HTTP_TOKEN"],
+    ["_headers", { "x-b": "b\x01" }, "ERR_INVALID_CHAR"],
+    ["_headers", { "x-b": undefined }, "ERR_HTTP_INVALID_HEADER_VALUE"],
+    ["_headerNames", { "x-a": "x a" }, "ERR_INVALID_HTTP_TOKEN"],
+    ["_headerNames", { "x-a": undefined }, "ERR_INVALID_HTTP_TOKEN"],
+    ["_headerNames", { "x-a": null }, "ERR_INVALID_HTTP_TOKEN"],
+    ["_headerNames", { "x-a": ["x a"] }, "ERR_INVALID_HTTP_TOKEN"],
+  ])("%s = %j throws like setHeader() and keeps the headers", async (property, value, expected) => {
+    let code: unknown;
+    const wire = await wireOf(message => {
+      message.setHeader("x-a", "a");
+      code = codeThrownBy(() => (message[property] = value));
+      message.end();
+    });
+    expect({ code, values: valuesOf(wire, "x-a") }).toEqual({ code: expected, values: ["a"] });
+  });
+
+  test("_headers and _headerNames take what setHeader() takes", async () => {
+    const wire = await wireOf(
+      (message: any) => {
+        message._headers = { "x-a": "a\x01b" };
+        message._headerNames = { "x-a": "X-A" };
+        message.end();
+      },
+      { insecureHTTPParser: true },
+    );
+    expect(valuesOf(wire, "X-A")).toEqual(["a\x01b"]);
+  });
+
+  test("a name in _headerNames becomes a string once", async () => {
+    const wire = await wireOf((message: any) => {
+      message.setHeader("x-a", "a").setHeader("x-b", "b");
+      message._headerNames = { "x-a": new String("X-A"), "x-b": counter() };
+      message.end();
+    });
+    expect([valuesOf(wire, "X-A"), valuesOf(wire, "1")]).toEqual([["a"], ["b"]]);
+  });
+
   test("a trailer becomes a string once", async () => {
     const wire = await wireOf(message => {
       message.write("ok");
@@ -164,6 +221,87 @@ test("a header value of an informational response becomes a string once", async 
     res.end();
   });
   expect(valuesOf(wire, "x-a")).toEqual(["1"]);
+});
+
+test("a method assigned to a request is sent once it is a token", async () => {
+  let code: unknown;
+  const wire = await wireOfRequest(req => {
+    req.method = "P UT";
+    code = codeThrownBy(() => req.write("ok"));
+    req.method = "PUT";
+    req.end();
+  });
+  expect(code).toBe("ERR_INVALID_HTTP_TOKEN");
+  expect(wire).toStartWith("PUT / HTTP/1.1\r\n");
+});
+
+describe.each([undefined, "first"])("end(%p) that throws for the method leaves the request as it was", chunk => {
+  test.each([
+    ["chunked", {}, [], "4\r\nbody\r\n0\r\n\r\n"],
+    ["with a strict length", { "Content-Length": 4 }, ["4"], "body"],
+  ])("%s", async (_, headers, lengths, body) => {
+    let state: unknown;
+    const wire = await wireOfRequest(
+      req =>
+        req.on("socket", socket => {
+          (req as any).strictContentLength = true;
+          req.method = "P UT";
+          const code = codeThrownBy(() => req.end(chunk));
+          const corked = socket.writableCorked;
+          req.method = "PUT";
+          const retry = codeThrownBy(() => (req.write("body"), req.end()));
+          state = { code, corked, retry };
+          if (retry) req.destroy(new Error(retry));
+        }),
+      { headers },
+    );
+    expect(state).toEqual({ code: "ERR_INVALID_HTTP_TOKEN", corked: 0, retry: undefined });
+    expect(valuesOf(wire, "Content-Length")).toEqual(lengths);
+    expect(wire).toEndWith("\r\n\r\n" + body);
+  });
+});
+
+test.each([undefined, "first"])("end(%p) that throws for the status leaves no Content-Length behind", async chunk => {
+  let code: unknown;
+  const wire = await wireOfResponseOnEmittedConnection((res: any) => {
+    res.statusCode = 0;
+    code = codeThrownBy(() => res.end(chunk));
+    res.writeHead(500).end("body");
+  });
+  expect(code).toBe("ERR_HTTP_INVALID_STATUS_CODE");
+  expect(wire).toEndWith("\r\n\r\n4\r\nbody\r\n0\r\n\r\n");
+});
+
+test.each([
+  ["abc", 0],
+  ["abcde", 1],
+])("end(%p) against a strict Content-Length of 4 leaves %d corks", async (chunk, corked) => {
+  const socket = new Duplex({ read() {}, write: (chunk, encoding, callback) => callback() });
+  const req = http.request({ method: "POST", headers: { "Content-Length": 4 }, createConnection: () => socket });
+  try {
+    await once(req, "socket");
+    (req as any).strictContentLength = true;
+    expect(codeThrownBy(() => req.end(chunk))).toBe("ERR_HTTP_CONTENT_LENGTH_MISMATCH");
+    expect({ corked: socket.writableCorked, held: socket.writableLength > 0 }).toEqual({ corked, held: corked > 0 });
+  } finally {
+    req.on("error", () => {}).destroy();
+  }
+});
+
+test("the path of a request is checked by the text it has when it is sent", async () => {
+  let code: unknown;
+  const path = ["/a"];
+  const wire = await wireOfRequest(
+    req => {
+      path[0] = "/a b";
+      code = codeThrownBy(() => req.write("ok"));
+      path[0] = "/b";
+      req.end();
+    },
+    { path: path as any },
+  );
+  expect(code).toBe("ERR_UNESCAPED_CHARACTERS");
+  expect(wire).toStartWith("POST /b HTTP/1.1\r\n");
 });
 
 test('emit("connection"): a parse error does not write into a response that has started', async () => {

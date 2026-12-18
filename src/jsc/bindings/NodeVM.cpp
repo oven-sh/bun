@@ -194,6 +194,25 @@ RefPtr<JSC::CachedBytecode> unwrapCachedData(std::span<const uint8_t> cachedData
     return createOwnedCachedBytecode(bytecode);
 }
 
+static void throwParseError(JSGlobalObject* parsingContext, ParserError& error, const SourceCode& sourceCode, OrdinalNumber lineOffset)
+{
+    VM& vm = parsingContext->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    auto exception = error.toErrorObject(parsingContext, sourceCode, -1);
+    // Building the error materializes its stack, running a user
+    // Error.prepareStackTrace that may throw; Node throws the
+    // SyntaxError anyway. Terminations survive tryClearException.
+    if (exception)
+        (void)scope.tryClearException();
+    RETURN_IF_EXCEPTION(scope, );
+    // Node always attaches the arrow header to compile-time SyntaxErrors
+    // (node_contextify.cc DecorateErrorStack), independent of displayErrors.
+    decorateParseErrorStack(parsingContext, vm, exception, sourceCode.view(), sourceCode.provider()->sourceURL(), error, lineOffset);
+    RETURN_IF_EXCEPTION(scope, );
+    throwException(parsingContext, scope, exception);
+}
+
 JSC::JSFunction* constructAnonymousFunction(JSC::JSGlobalObject* globalObject, const ArgList& args, const SourceOrigin& sourceOrigin, CompileFunctionOptions&& options, JSC::SourceTaintedOrigin sourceTaintOrigin, JSC::JSScope* scope)
 {
     ASSERT(scope);
@@ -244,18 +263,8 @@ JSC::JSFunction* constructAnonymousFunction(JSC::JSGlobalObject* globalObject, c
             }
 
             if (actuallyValid) {
-                auto exception = error.toErrorObject(options.parsingContext, sourceCode, -1);
-                // Building the error materializes its stack, running a user
-                // Error.prepareStackTrace that may throw; Node throws the
-                // SyntaxError anyway. Terminations survive tryClearException.
-                if (exception)
-                    (void)throwScope.tryClearException();
-                RETURN_IF_EXCEPTION(throwScope, nullptr);
-                // Node always attaches the arrow header to compile-time SyntaxErrors
-                // (node_contextify.cc DecorateErrorStack), independent of displayErrors.
-                decorateParseErrorStack(globalObject, vm, exception, code, options.filename, error, options.lineOffset);
-                RETURN_IF_EXCEPTION(throwScope, nullptr);
-                throwException(globalObject, throwScope, exception);
+                throwScope.release();
+                throwParseError(options.parsingContext, error, sourceCode, options.lineOffset);
                 return nullptr;
             }
         }
@@ -294,7 +303,41 @@ JSC::JSFunction* constructAnonymousFunction(JSC::JSGlobalObject* globalObject, c
         unlinkedProgramCodeBlock = cache->getUnlinkedProgramCodeBlock(vm, programExecutable, sourceCode, {}, error);
     }
 
-    if (!unlinkedProgramCodeBlock || error.isValid()) {
+    // Reports an error at an offset of `program` as one of the body alone.
+    auto throwSyntaxErrorInBody = [&](int programOffset, String message) {
+        String body = program.substring(startOffset, program.length() - startOffset - "\n})"_s.length());
+        unsigned offset = std::max(programOffset - startOffset, 0);
+        SourceCode bodySource = makeSource(body, sourceOrigin, sourceTaintOrigin, sourceCode.provider()->sourceURL(), position);
+        if (offset > body.length() && message.startsWith("Unexpected token"_s)) {
+            message = "Unexpected end of script"_s;
+            // An extra "}" takes the place of the wrapper's.
+            if (ParserError alone; !checkSyntax(vm, bodySource, alone) && alone.token().m_type == CLOSEBRACE) {
+                offset = alone.token().m_startPosition.offset;
+                message = "Unexpected token '}'"_s;
+            }
+        }
+        offset = std::min(offset, body.length());
+
+        int line = position.m_line.oneBasedInt();
+        for (unsigned i = 0; i < offset; i++)
+            line += body[i] == '\n';
+
+        JSToken token;
+        token.m_startPosition.offset = offset;
+        ParserError bodyError(ParserError::SyntaxError, ParserError::SyntaxErrorIrrecoverable, token, message, line);
+        throwParseError(options.parsingContext, bodyError, bodySource, options.lineOffset);
+    };
+
+    if (error.isValid()) {
+        throwScope.release();
+        if (error.type() == ParserError::SyntaxError && error.token().m_startPosition.offset >= startOffset)
+            throwSyntaxErrorInBody(error.token().m_startPosition.offset, error.message());
+        else
+            throwParseError(options.parsingContext, error, sourceCode, wrappedPosition.m_line);
+        return nullptr;
+    }
+
+    if (!unlinkedProgramCodeBlock) {
         return nullptr;
     }
 
@@ -311,6 +354,13 @@ JSC::JSFunction* constructAnonymousFunction(JSC::JSGlobalObject* globalObject, c
 
     FunctionExecutable* functionExecutable = programCodeBlock->functionExpr(0);
     if (!functionExecutable) {
+        return nullptr;
+    }
+
+    // A body like "});(function() {" closes the wrapper early.
+    if (int end = functionExecutable->source().endOffset(); end != static_cast<int>(program.length() - ")"_s.length())) {
+        throwScope.release();
+        throwSyntaxErrorInBody(end - 1, "Unexpected token '}'"_s);
         return nullptr;
     }
 
@@ -961,6 +1011,16 @@ bool isContext(JSGlobalObject* globalObject, JSValue value)
     return globalObjectOfContextObject(globalObject, asObject(value));
 }
 
+bool isOutsideOfContext(JSGlobalObject* realm, JSObject* function)
+{
+    auto* context = dynamicDowncast<NodeVMGlobalObject>(realm);
+    if (!context)
+        return false;
+    // Each runInNewContext() call makes another realm for the same contextified object.
+    auto* other = dynamicDowncast<NodeVMGlobalObject>(function->realm());
+    return !other || other->contextObject() != context->contextObject();
+}
+
 bool getContextArg(JSGlobalObject* globalObject, JSValue contextArg, JSObject*& contextifiedObject)
 {
     contextifiedObject = nullptr;
@@ -1131,11 +1191,36 @@ JSC_DEFINE_HOST_FUNCTION(jsNodeVmWasmCompileDisallowed, (JSC::JSGlobalObject * g
 }
 #endif // ENABLE(WEBASSEMBLY)
 
+// JSC does not export it. It is the same function in every realm.
+static GetValueFunc defaultCallerGetter;
+
+// Node calls into a context from strict functions, which leave no `caller`. Here those calls are native and have no frame.
+JSC_DEFINE_CUSTOM_GETTER(jsNodeVmFunctionCaller, (JSGlobalObject * globalObject, EncodedJSValue thisValue, PropertyName name))
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    JSValue caller = JSValue::decode(defaultCallerGetter(globalObject, thisValue, name));
+    RETURN_IF_EXCEPTION(scope, {});
+    if (caller.isObject() && isOutsideOfContext(asObject(JSValue::decode(thisValue))->realm(), asObject(caller)))
+        return JSValue::encode(jsNull());
+    return JSValue::encode(caller);
+}
+
+static void replaceCallerGetter(VM& vm, JSObject* functionPrototype)
+{
+    PropertyOffset offset = functionPrototype->getDirectOffset(vm, vm.propertyNames->caller);
+    auto* accessor = uncheckedDowncast<CustomGetterSetter>(functionPrototype->getDirect(offset));
+    static std::once_flag once;
+    std::call_once(once, [&] { defaultCallerGetter = accessor->getter(); });
+    functionPrototype->putDirectOffset(vm, offset, CustomGetterSetter::create(vm, jsNodeVmFunctionCaller, accessor->setter()));
+}
+
 void NodeVMGlobalObject::finishCreation(JSC::VM& vm)
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
     Base::finishCreation(vm);
     RETURN_IF_EXCEPTION(scope, );
+
+    replaceCallerGetter(vm, functionPrototype());
 
     m_callSiteStructure.initLater([](LazyClassStructure::Initializer& init) {
         Zig::initCallSiteClassStructure(init);

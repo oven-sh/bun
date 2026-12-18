@@ -3423,7 +3423,7 @@ function renderNativeHeaders(res, fromEnd) {
   return flat;
 }
 
-// An array or another object can have changed since setHeader() checked it. Node doesn't check again.
+// An array or another object can have changed since setHeader() checked it.
 function checkedHeaderText(res, value) {
   const text = String(value);
   if (!checkInvalidHeaderChar(text)) return text;

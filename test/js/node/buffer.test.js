@@ -5878,6 +5878,7 @@ describe.skipIf(isWindows)("decoding bytes that change gives at most a code unit
           if (e.code !== "ERR_ENCODING_INVALID_ENCODED_DATA" && e.code !== "U_INVALID_CHAR_FOUND") throw e;
         }
         if (bytes[0] !== first) changes++;
+        if (changes === 0 && performance.now() > deadline + 2000) throw new Error("the bytes never changed");
       }
       console.log("done");
       process.exit(0);
@@ -5905,6 +5906,62 @@ describe.skipIf(isWindows)("decoding bytes that change gives at most a code unit
       console.log("done");
     `),
   );
+});
+
+// Windows has no Bun.mmap.
+describe.skipIf(isWindows)("a parser sees one version of a mapped file that changes", () => {
+  // The byte at ~ goes back and forth between the two of the third column.
+  it.concurrent.each([
+    ["Bun.YAML.parse(input)", "key: x~y\nnext: 1", "a\n"],
+    ["Bun.TOML.parse(input)", 'key = "x~y"', 'a"'],
+    ["Bun.JSON5.parse(input)", '{ key: "x~y" }', 'a"'],
+    ["Bun.XML.parse(input)", "<key>x~y</key>", "a<"],
+    ["Bun.markdown.html(input)", "x~y* z", "a*"],
+    ["Bun.markdown.ansi(input)", "x~y* z", "a*"],
+    ["Bun.markdown.render(input)", "x~y* z", "a*"],
+    ["Bun.markdown.react(input)", "x~y* z", "a*"],
+    ["Bun.password.verifySync('x', input)", "$argon2id$~=19$m=8,t=1,p=1$aGFzaGhhc2ho$aGFzaGhhc2hoYXNoaGFzaA", "v\xa9"],
+    ["[...require('node:zlib').ZipEntry.read(input)]", "~K\x05\x06".padEnd(22, "\0"), "Pa"],
+  ])("%s", async (call, text, versions) => {
+    using dir = tempDir("buffer-parse-changing", {
+      "bytes": text.replace("~", versions[0]),
+      "fixture.mjs": `
+        const bytes = Bun.mmap("bytes"), at = ${text.indexOf("~")}, versions = [${Buffer.from(versions, "latin1").join()}];
+        if (!Bun.isMainThread) {
+          postMessage("ready");
+          for (let i = 0; ; i++) Atomics.store(bytes, at, versions[i & 1]);
+        }
+        function outcome(input) {
+          try {
+            return JSON.stringify(${call});
+          } catch (error) {
+            return String(error);
+          }
+        }
+        const expected = new Set(versions.map(byte => outcome(bytes.with(at, byte)))), seen = new Set();
+        if (expected.size !== 2) throw new Error("both versions give " + [...expected]);
+        await new Promise((onmessage, onerror) => Object.assign(new Worker(import.meta.url), { onmessage, onerror }));
+        // The threads may seldom run at the same time, hence the deadline.
+        const deadline = performance.now() + 500;
+        for (let changes = 0, last; seen.size < 2 || (changes < 5000 && performance.now() < deadline); ) {
+          const current = outcome(bytes);
+          if (current !== last) changes++;
+          seen.add((last = current));
+          if (seen.size < 2 && performance.now() > deadline + 2500) throw new Error("only ever saw " + current);
+        }
+        console.log(JSON.stringify([...seen.difference(expected)]));
+        process.exit(0);
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "--no-warnings", "fixture.mjs"],
+      env: bunEnv,
+      cwd: String(dir),
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "[]\n", stderr: "", exitCode: 0 });
+  });
 });
 
 // The converter works in pieces of 2 KB to 16 KB.

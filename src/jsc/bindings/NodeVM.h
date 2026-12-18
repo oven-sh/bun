@@ -64,6 +64,8 @@ inline ASCIILiteral importPhaseName(JSC::ModulePhase phase)
     return "evaluation"_s;
 }
 bool isContext(JSC::JSGlobalObject* globalObject, JSValue);
+// Whether `realm` is a context's and `function` is not of that context.
+bool isOutsideOfContext(JSC::JSGlobalObject* realm, JSObject* function);
 // Returns false for an invalid `contextArg`. `contextifiedObject` is null for vm.constants.DONT_CONTEXTIFY.
 bool getContextArg(JSC::JSGlobalObject* globalObject, JSValue contextArg, JSObject*& contextifiedObject);
 bool isUseMainContextDefaultLoaderConstant(JSC::JSGlobalObject* globalObject, JSValue value);

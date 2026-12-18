@@ -2088,6 +2088,55 @@ describe("bundler", () => {
     onAfterBundle: api => api.expectFile("/out/entry.js").toContain("console.log(!1)"),
   });
 
+  const purePackage = { "/node_modules/pure/package.json": `{ "type": "module", "sideEffects": false }` };
+  for (const [name, options] of Object.entries({
+    NoImports: runsBeforePatch(`export const value = {}, REMOVE = [-1n, value]`),
+    PurePackage: runsBeforePatch(`export { value } from "pure"; export const unused = -1n`, {
+      ...purePackage,
+      "/node_modules/pure/index.js": `import { a } from "./a.js"; export const value = [a], REMOVE = [-1n, a]`,
+      "/node_modules/pure/a.js": `export const a = {}`,
+    }),
+  })) {
+    itBundled(`splitting/UnusedReaderIsRemovedWith${name}`, {
+      ...options,
+      onAfterBundle(api) {
+        for (const file of readdirSync(api.outdir)) api.expectFile(`/out/${file}`).not.toContain("REMOVE");
+      },
+    });
+  }
+
+  // "late.js" is in the chunk of the first import, which must not take it ahead of "patch.js".
+  for (const [name, path] of Object.entries({ Wrapper: "./wrapped.cjs", PurePackage: "pure" })) {
+    itBundled(`splitting/EvaluationOrderIsNotKeptBy${name}`, {
+      files: {
+        ...purePackage,
+        "/both.js": `import f from "${path}"; import "./patch.js"; import "./late.js"; globalThis.f = f`,
+        "/first.js": `export { default } from "${path}"; import "./late.js"`,
+        "/second.js": `import "./patch.js"`,
+        "/wrapped.cjs": `const unused = [-1n]; module.exports = () => {}`,
+        "/node_modules/pure/index.js": `const unused = [-1n]; export default () => {}`,
+        "/patch.js": `globalThis.setTimeout = function patched() {}`,
+        "/late.js": `console.log(setTimeout.name)`,
+      },
+      entryPoints: ["/both.js", "/first.js", "/second.js"],
+      splitting: true,
+      run: { file: "/out/both.js", stdout: "patched" },
+    });
+  }
+
+  // "late.js" is large enough for "natives.js" to be folded into its chunk.
+  itBundled("splitting/EvaluationOrderWithMinChunkSize", {
+    ...runsBeforePatch(`export const unused = -1n, value = 1`, {
+      "/both.js": `import { native } from "./natives.js"; import "./patch.js"; import "./late.js"; console.log(native.name)`,
+      "/first.js": `export { value } from "./natives.js"; import "./late.js"`,
+      "/third.js": `import "./late.js"`,
+      "/late.js": `console.log(setTimeout.name); globalThis.text = "${Buffer.alloc(40_000, "x")}"`,
+    }),
+    entryPoints: ["/both.js", "/first.js", "/second.js", "/third.js"],
+    minChunkSize: 1024,
+    run: { file: "/out/both.js", stdout: "patched\nsetTimeout" },
+  });
+
   itBundled("splitting/LastCallIsKeptRestructured", {
     files: { "/entry.js": `function identity(x) { return x } identity("result")` },
     splitting: true,

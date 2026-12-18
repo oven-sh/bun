@@ -910,8 +910,14 @@ describe("members of a decorated class", () => {
       @note [key(null)] = 2;
     }
     expect([new A(), new A()].map(instance => Object.entries(instance))).toEqual([
-      [["undefined", 1], ["null", 2]],
-      [["undefined", 1], ["null", 2]],
+      [
+        ["undefined", 1],
+        ["null", 2],
+      ],
+      [
+        ["undefined", 1],
+        ["null", 2],
+      ],
     ]);
     expect(keys.map(String)).toEqual(["undefined", "null"]);
     expect(count).toBe(2);

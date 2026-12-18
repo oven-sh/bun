@@ -407,6 +407,7 @@ pub mod ast {
 
     pub struct Cmd<'arena> {
         pub assigns: &'arena [Assign<'arena>],
+        /// Empty for assignments with a redirect: `A=1 2>/dev/null`.
         pub name_and_args: &'arena [Atom<'arena>],
         pub redirect: RedirectFlags,
         pub redirect_file: Option<Redirect<'arena>>,
@@ -1278,8 +1279,16 @@ impl<'bump> Parser<'bump> {
             return Ok(ast::CmdOrAssigns::Assigns(assigns.into_bump_slice()));
         }
 
-        let name = match self.parse_atom()? {
-            Some(n) => n,
+        let mut name_and_args = bun_alloc::ArenaVec::new_in(self.alloc);
+        match self.parse_atom()? {
+            Some(name) => {
+                name_and_args.push(name);
+                while let Some(arg) = self.parse_atom()? {
+                    name_and_args.push(arg);
+                }
+            }
+            // `A=1 2>/dev/null`: the command has a redirect and no name.
+            None if !assigns.is_empty() && self.peek().tag() == TokenTag::Redirect => {}
             None => {
                 if assigns.is_empty() {
                     self.add_error(format_args!(
@@ -1290,12 +1299,6 @@ impl<'bump> Parser<'bump> {
                 }
                 return Ok(ast::CmdOrAssigns::Assigns(assigns.into_bump_slice()));
             }
-        };
-
-        let mut name_and_args = bun_alloc::ArenaVec::new_in(self.alloc);
-        name_and_args.push(name);
-        while let Some(arg) = self.parse_atom()? {
-            name_and_args.push(arg);
         }
         let parsed_redirect = self.parse_redirect()?;
 
@@ -2507,12 +2510,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                             }
                             if self.in_subshell == Some(SubShellKind::Backtick) {
                                 self.break_word(AddDelimiter::AfterWord);
-                                if let Some(toktag) = self.last_tok_tag() {
-                                    if toktag != TokenTag::Delimit {
-                                        self.tokens.push(Token::Delimit);
-                                    }
-                                }
-                                self.tokens.push(Token::CmdSubstEnd);
+                                self.end_cmd_subst();
                                 return Ok(());
                             } else {
                                 self.break_word(AddDelimiter::No);
@@ -2589,23 +2587,8 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                             }
 
                             self.break_word(AddDelimiter::AfterText);
-                            // Command substitution can be put in a word so need to add delimiter
                             if self.in_subshell == Some(SubShellKind::Dollar) {
-                                if let Some(toktag) = self.last_tok_tag() {
-                                    match toktag {
-                                        TokenTag::Delimit
-                                        | TokenTag::Semicolon
-                                        | TokenTag::Eof
-                                        | TokenTag::Newline => {}
-                                        _ => {
-                                            self.tokens.push(Token::Delimit);
-                                        }
-                                    }
-                                }
-                            }
-
-                            if self.in_subshell == Some(SubShellKind::Dollar) {
-                                self.tokens.push(Token::CmdSubstEnd);
+                                self.end_cmd_subst();
                             } else if self.in_subshell == Some(SubShellKind::Normal) {
                                 self.tokens.push(Token::CloseParen);
                             }
@@ -2996,6 +2979,24 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
         } else {
             None
         }
+    }
+
+    /// A command substitution can be put in a word, so the last word of its body needs a delimiter.
+    fn end_cmd_subst(&mut self) {
+        if !matches!(
+            self.last_tok_tag(),
+            Some(
+                TokenTag::Delimit
+                    | TokenTag::Semicolon
+                    | TokenTag::Newline
+                    // The body is empty.
+                    | TokenTag::CmdSubstBegin
+                    | TokenTag::CmdSubstQuoted
+            )
+        ) {
+            self.tokens.push(Token::Delimit);
+        }
+        self.tokens.push(Token::CmdSubstEnd);
     }
 
     fn eat_subshell(&mut self, kind: SubShellKind) -> Result<(), LexerError> {

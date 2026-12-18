@@ -666,6 +666,13 @@ JSArrayBufferView* readableByteStreamControllerConvertPullIntoDescriptor(JSGloba
     RELEASE_AND_RETURN(scope, constructViewOfType(globalObject, pullIntoDescriptor->m_viewConstructor, WTF::move(buffer), pullIntoDescriptor->m_byteOffset, bytesFilled / elementSize));
 }
 
+static ALWAYS_INLINE RefPtr<JSC::ArrayBuffer> transferViewedBuffer(JSGlobalObject* globalObject, JSC::ArrayBuffer& buffer, const auto& measureView)
+{
+    if (threadsEnabled() && buffer.isResizableNonShared()) [[unlikely]]
+        return transferWithOtherThreadsStopped(globalObject, buffer, measureView);
+    return transferArrayBufferImpl(globalObject, buffer);
+}
+
 void readableByteStreamControllerEnqueue(JSGlobalObject* globalObject, JSReadableByteStreamController* controller, JSArrayBufferView* chunk)
 {
     auto& vm = getVM(globalObject);
@@ -680,7 +687,10 @@ void readableByteStreamControllerEnqueue(JSGlobalObject* globalObject, JSReadabl
         Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "Invalid state: chunk ArrayBuffer is zero-length or detached"_s);
         return;
     }
-    RefPtr<JSC::ArrayBuffer> transferredBuffer = transferArrayBufferImpl(globalObject, *buffer);
+    RefPtr<JSC::ArrayBuffer> transferredBuffer = transferViewedBuffer(globalObject, *buffer, [&] {
+        byteLength = chunk->byteLength();
+        return byteLength > 0;
+    });
     RETURN_IF_EXCEPTION(scope, void());
     if (!controller->m_pendingPullIntos.isEmpty()) {
         JSPullIntoDescriptor* firstPendingPullInto = controller->m_pendingPullIntos.first().get();
@@ -983,7 +993,10 @@ void readableByteStreamControllerPullInto(JSGlobalObject* globalObject, JSReadab
         return;
     }
     RefPtr<JSC::ArrayBuffer> viewedBuffer = view->possiblySharedBuffer();
-    RefPtr<JSC::ArrayBuffer> buffer = transferArrayBufferImpl(globalObject, *viewedBuffer);
+    RefPtr<JSC::ArrayBuffer> buffer = transferViewedBuffer(globalObject, *viewedBuffer, [&] {
+        byteLength = view->byteLength();
+        return byteLength >= minimumFill;
+    });
     if (JSC::Exception* exception = scope.exception()) [[unlikely]] {
         // Spec step 10: "If bufferResult is an abrupt completion, perform readIntoRequest's error
         // steps given bufferResult.[[Value]] and return."
@@ -1191,7 +1204,9 @@ void readableByteStreamControllerRespondWithNewView(JSGlobalObject* globalObject
         Bun::ERR::INVALID_ARG_VALUE_RangeError(scope, globalObject, "view"_s, view, "must not exceed the remaining length of the BYOB request"_s);
         return;
     }
-    RefPtr<JSC::ArrayBuffer> transferredBuffer = transferArrayBufferImpl(globalObject, *viewedBuffer);
+    RefPtr<JSC::ArrayBuffer> transferredBuffer = transferViewedBuffer(globalObject, *viewedBuffer, [&] {
+        return viewedBuffer->byteLength() == firstDescriptor->m_bufferByteLength;
+    });
     RETURN_IF_EXCEPTION(scope, void());
     firstDescriptor->m_buffer = WTF::move(transferredBuffer);
     RELEASE_AND_RETURN(scope, readableByteStreamControllerRespondInternal(globalObject, controller, viewByteLength));

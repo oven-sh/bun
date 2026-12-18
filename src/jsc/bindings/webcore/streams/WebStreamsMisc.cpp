@@ -20,6 +20,7 @@
 #include <JavaScriptCore/JSPromise.h>
 #include <JavaScriptCore/JSTypedArrays.h>
 #include <JavaScriptCore/TypedArrayType.h>
+#include <JavaScriptCore/VMGroup.h>
 #include <cmath>
 #include <wtf/StackPointer.h>
 #include <wtf/StdLibExtras.h>
@@ -189,6 +190,21 @@ bool canTransferArrayBuffer(JSC::ArrayBuffer& buffer)
     return !buffer.isDetached() && buffer.isDetachable();
 }
 
+NEVER_INLINE RefPtr<JSC::ArrayBuffer> transferWithOtherThreadsStopped(JSGlobalObject* globalObject, JSC::ArrayBuffer& buffer, const ScopedLambda<bool()>& measureView)
+{
+    auto& vm = getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    RefPtr<JSC::ArrayBuffer> result;
+    vm.group()->runWithOtherThreadsStopped(vm, [&] {
+        if (!buffer.isDetached() && measureView())
+            result = transferArrayBufferImpl(globalObject, buffer);
+    });
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    if (!result)
+        throwTypeError(globalObject, scope, "Cannot transfer an ArrayBuffer that another thread has detached or resized"_s);
+    return result;
+}
+
 // spec TransferArrayBuffer(O) = ArrayBufferCopyAndDetach(O, undefined, fixed-length):
 // resizability must NOT survive the transfer, or a later user resize() invalidates every
 // byte length the byte controller recorded. No JSArrayBuffer wrapper cell is created.
@@ -204,6 +220,8 @@ RefPtr<JSC::ArrayBuffer> transferArrayBufferImpl(JSGlobalObject* globalObject, J
     }
     RefPtr<JSC::ArrayBuffer> copy;
     if (!isDetachable || buffer.isResizableNonShared()) [[unlikely]] {
+        if (threadsEnabled() && vm.group()->hasThreads() && !vm.group()->currentThreadHasStoppedOthers())
+            RELEASE_AND_RETURN(scope, transferWithOtherThreadsStopped(globalObject, buffer, [] { return true; }));
         // Same shape as JSC's arrayBufferCopyAndDetach FixedLength slow path: copy into a
         // fixed-length block, then detach the original. One that is pinned, for example while
         // fs.write() reads it, stays attached, as in ArrayBuffer::transferTo().

@@ -108,6 +108,10 @@ function v8Column(kind: EnvOpKind, file: string, line: number, key: string | nul
   return -1;
 }
 
+const captureStack: ((extraFrames: number) => string) | undefined = USES_THREADS
+  ? $newCppFunction("FormatStackTraceForJS.cpp", "jsFunctionCaptureStack", 1)
+  : undefined;
+
 function newEnvTrace() {
   return { isPrinting: false };
 }
@@ -134,7 +138,7 @@ function printEnvTrace(kind: EnvOpKind, key: string | null): void {
       // sees `Error.stackTraceLimit` real frames.
       const limit = Error.stackTraceLimit;
       if (!USES_THREADS) Error.stackTraceLimit = limit + 3;
-      const stack = new Error().stack!.split("\n");
+      const stack = (USES_THREADS ? captureStack!(3) : new Error().stack!).split("\n");
       if (!USES_THREADS) Error.stackTraceLimit = limit;
       // stack[0] = "Error", [1] = printEnvTrace, [2] = the proxy trap.
       let corrected = false;

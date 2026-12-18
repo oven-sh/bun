@@ -81,11 +81,20 @@ const enum ESMProps {
   isAsync,
 }
 
-/** The getters that `defineStarExports` made. To read one only reads a binding of another module. */
-const starGetters = new WeakSet<() => any>();
-/** Client. The getters of `reexportGetter` that replaced themselves with their values. */
-let replacedGetters: { namespace: any; key: string; get: () => any }[] = [];
-let restoreCount = 0;
+/**
+ * The getters that `defineStarExports` made. To read one only reads a binding of another module.
+ * The value is that module, or `null` if the getter does more than read it.
+ */
+const starGetters = new WeakMap<() => any, HMRModule | null>();
+/** What a re-export reads: a value, or the getter of an export that can change without a hot update. */
+interface Binding {
+  get: (() => any) | undefined;
+  value: any;
+}
+/** Client. For each getter of `reexportGetter`, a function that finds its binding. */
+const bindingFinders = new WeakMap<() => any, () => Binding | null>();
+/** Grows when a module gets other exports. A `Binding` that was found before that is out of date. */
+let epoch = 0;
 /** The CommonJS modules that did not complete when `link` bound the imports of a module to them. */
 const unboundCommonJS = new Set<HMRModule>();
 /** The records that `link` made, until the loader starts the module. A hot update does not run them. */
@@ -380,6 +389,7 @@ function prepareModule(mod: HMRModule | undefined, id: Id, isCommonJS: boolean, 
     mod.esm = !isCommonJS;
     mod.cjs = isCommonJS ? createCJSModule(mod) : null;
     mod.exports = mod.namespace = mod.execute = null;
+    epoch++;
   }
   if (importer) {
     mod.importers.add(importer);
@@ -569,7 +579,7 @@ function instantiate(mod: HMRModule, unloaded: UnloadedESM, imports: HMRModule[]
   const { reexports } = mod;
   if (reexports !== null) {
     mod.reexports = null;
-    defineReexports(mod, reexports, imports);
+    defineReexports(namespace, reexports, imports);
   }
   if (mod.exports === null) {
     mod.exports = namespace;
@@ -579,49 +589,47 @@ function instantiate(mod: HMRModule, unloaded: UnloadedESM, imports: HMRModule[]
 }
 
 /** Defines the exports of an ES module that are bindings of an import. See `HMRModule.reexports`. */
-function defineReexports(mod: HMRModule, reexports: (string | number | null)[], imports: HMRModule[]) {
+function defineReexports(namespace: any, reexports: (string | number | null)[], imports: HMRModule[]) {
   for (let i = 0; i < reexports.length; i += 3) {
-    const key = reexports[i] as string;
     const from = imports[reexports[i + 1] as number];
     const name = reexports[i + 2] as string | null;
-    Object.defineProperty(mod.namespace, key, {
-      get: reexportGetter(mod, key, from, name),
+    Object.defineProperty(namespace, reexports[i] as string, {
+      get: reexportGetter(from, name),
       enumerable: true,
       configurable: true,
     });
   }
 }
 
-/** All re-exports share the inline cache of this getter, so it replaces itself with a value that only a hot update can change. */
-function reexportGetter(mod: HMRModule, key: string, from: HMRModule, name: string | null) {
-  const { namespace } = mod;
-  let decidedAt = -1;
-  const get = () => {
-    const exports = getEsmExports(from);
-    const value = name === null ? exports : exports?.[name];
-    if (side === "client" && decidedAt !== restoreCount && from.state === State.Loaded && mod.state === State.Loaded) {
-      decidedAt = restoreCount;
-      if (
-        from.esm &&
-        // An export that its module assigns is a getter there.
-        (name === null || "value" in (Object.getOwnPropertyDescriptor(exports, name) ?? {})) &&
-        Object.getOwnPropertyDescriptor(namespace, key)?.get === get &&
-        Reflect.defineProperty(namespace, key, { value })
-      ) {
-        replacedGetters.push({ namespace, key, get });
-      }
+/**
+ * All re-exports share the inline cache for `exports[name]` below, which makes that read slow.
+ * So in the browser the getter keeps the binding that it found, also through other re-exports.
+ */
+function reexportGetter(from: HMRModule, name: string | null) {
+  let binding: Binding;
+  let foundAt = -1;
+  const find = () => {
+    if (foundAt !== epoch) {
+      if (from.state !== State.Loaded) return null;
+      const exports = getEsmExports(from);
+      const get = name === null ? undefined : Object.getOwnPropertyDescriptor(exports, name)?.get;
+      binding = (get && bindingFinders.get(get)?.()) ?? {
+        get,
+        value: name === null ? exports : get ? undefined : exports[name],
+      };
+      foundAt = epoch;
     }
-    return value;
+    return binding;
   };
+  const get = () => {
+    if (side === "client" && (foundAt === epoch || find())) {
+      return binding.get ? binding.get() : binding.value;
+    }
+    const exports = getEsmExports(from);
+    return name === null ? exports : exports?.[name];
+  };
+  if (side === "client") bindingFinders.set(get, find);
   return get;
-}
-
-/** Those of a namespace object that the page froze stay in the list. */
-function restoreGetters() {
-  restoreCount++;
-  replacedGetters = replacedGetters.filter(
-    ({ namespace, key, get }) => !Reflect.defineProperty(namespace, key, { get }),
-  );
 }
 
 /** For an import cycle: instantiates each ES module that `root` reaches and that did not run, then binds their imports. */
@@ -779,7 +787,10 @@ function failEvaluation(mod: HMRModule, namespace: any, e: unknown): never {
     mod.failure = e;
     mod.execute = mod.bound = null;
     // Importers read the namespace of the evaluation before this one, if there is one.
-    if (mod.exports === namespace) mod.exports = mod.cjs = null;
+    if (mod.exports === namespace) {
+      mod.exports = mod.cjs = null;
+      epoch++;
+    }
   }
   throw e;
 }
@@ -844,9 +855,11 @@ function starSources(mod: HMRModule): Id[] {
 function defineStarExports(mod: HMRModule, only?: string[]) {
   const wanted = only && new Set(only);
   const getters = new Map<string, () => any>();
-  const add = (name: string, get: () => any) => {
+  const add = (name: string, get: () => any, source: HMRModule | null) => {
     const earlier = getters.get(name);
-    getters.set(name, earlier ? unlessCircular(get, earlier) : get);
+    if (earlier) get = unlessCircular(get, earlier);
+    starGetters.set(get, earlier ? null : source);
+    getters.set(name, get);
   };
   const namesOf = (exports: any) =>
     only?.filter(name => Object.prototype.propertyIsEnumerable.call(exports, name)) ?? Object.keys(exports);
@@ -855,16 +868,16 @@ function defineStarExports(mod: HMRModule, only?: string[]) {
     const definition = definitionOf(source);
     if (!source) {
       const builtin = starBuiltins.get(id);
-      if (builtin) for (const name of namesOf(builtin)) add(name, () => builtin[name]);
+      if (builtin) for (const name of namesOf(builtin)) add(name, () => builtin[name], null);
     } else if (definition) {
       for (const name of definition[ESMProps.exports]) {
-        if (!wanted || wanted.has(name)) add(name, reexportGetter(mod, name, source, name));
+        if (!wanted || wanted.has(name)) add(name, reexportGetter(source, name), source);
       }
     } else if (!source.esm || source.exports) {
       for (const name of namesOf(peekEsmExports(source))) {
         // The `name` and `length` of a function do not hide an export.
         const desc = getters.has(name) && Object.getOwnPropertyDescriptor(source.cjs?.exports ?? {}, name);
-        if (!desc || desc.enumerable) add(name, () => getEsmExports(source)[name]);
+        if (!desc || desc.enumerable) add(name, reexportGetter(source, name), source);
       }
     }
   }
@@ -875,11 +888,12 @@ function defineStarExports(mod: HMRModule, only?: string[]) {
   for (const name of only ?? Object.keys(namespace)) {
     const desc = Object.getOwnPropertyDescriptor(namespace, name);
     if (!desc) continue;
-    if (!starGetters.has(desc.get!)) getters.delete(name);
+    const source = starGetters.get(desc.get!);
+    // A getter that reads the same binding stays: to redefine it makes each read of the namespace object slow.
+    if (source === undefined || (source && source === starGetters.get(getters.get(name)!))) getters.delete(name);
     else if (!getters.has(name)) Reflect.deleteProperty(namespace, name);
   }
   for (const [name, get] of getters) {
-    starGetters.add(get);
     Reflect.defineProperty(namespace, name, { get, enumerable: true, configurable: true });
   }
   if (mod.cjs && mod.exports === namespace) forwardNames(mod.cjs, namespace, getters.keys());
@@ -904,7 +918,7 @@ function updateStarImporters(mod: HMRModule) {
   const previous = mod.lastExports;
   mod.lastExports = mod.esm ? mod.exports : mod.cjs.exports;
   const barrels = findStarImporters(mod);
-  if (previous || barrels) restoreGetters();
+  epoch++;
   if (!barrels) return;
   const only = previous
     ? [...new Set(["default", ...Object.getOwnPropertyNames(previous), ...Object.keys(peekEsmExports(mod))])]
@@ -1343,12 +1357,6 @@ export async function replaceModules(modules: Record<Id, UnloadedModule>, source
     const { selfAccept } = mod;
     if (selfAccept && selfAccept !== implicitAcceptFunction) continue;
     patchImporters(mod);
-  }
-
-  // A frozen namespace object cannot take the new value.
-  if (side === "client" && replacedGetters.some(({ namespace, key, get }) => !Object.is(namespace[key], get()))) {
-    fullReload();
-    return;
   }
 
   // Call all accept callbacks

@@ -198,16 +198,14 @@ for (const names of ["*", "{ constant, counter, increment }"]) {
     export let counter = 0;
     export function increment() { counter++; ${declaration === "let" ? "constant += '!';" : ""} }
   `;
-  devTest(`export ${names} from: a constant is read without a getter, and follows a hot update`, {
+  devTest(`export ${names} from: each read follows an assignment and a hot update`, {
     files: {
       "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
       "index.ts": `
         import * as outer from './outer';
         globalThis.read = () => {
           outer.increment();
-          const values = [outer.constant, outer.counter, outer.ns.constant];
-          const getters = Object.keys(outer).filter(key => Object.getOwnPropertyDescriptor(outer, key).get);
-          return values + ' getters: ' + getters.sort();
+          return [outer.constant, outer.counter, outer.ns.constant].join();
         };
         console.log(read());
       `,
@@ -217,38 +215,70 @@ for (const names of ["*", "{ constant, counter, increment }"]) {
     },
     async test(dev) {
       await using c = await dev.client("/");
-      await c.expectMessage("a,1,a getters: counter");
-      expect(await c.js`read()`).toBe("a,2,a getters: counter");
+      await c.expectMessage("a,1,a");
+      expect(await c.js`read()`).toBe("a,2,a");
       await dev.write("source.ts", source("b"));
-      expect(await c.js`read()`).toBe("b,1,b getters: counter");
+      expect(await c.js`read()`).toBe("b,1,b");
       await dev.write("source.ts", source("c", "let"));
-      expect(await c.js`read()`).toBe("c!,1,c! getters: constant,counter");
-      expect(await c.js`read()`).toBe("c!!,2,c!! getters: constant,counter");
+      expect(await c.js`read()`).toBe("c!,1,c!");
+      expect(await c.js`read()`).toBe("c!!,2,c!!");
       await dev.write("source.ts", source("d"));
-      expect(await c.js`read()`).toBe("d,1,d getters: counter");
+      expect(await c.js`read()`).toBe("d,1,d");
     },
   });
 }
-devTest("a re-export of a frozen namespace object reloads the page only when it changes", {
+for (const names of ["*", "{ value }"]) {
+  // A lookup by name is slow, because all re-exports share one inline cache for it. So is a namespace object whose getters change.
+  devTest(`export ${names} from: only the first read after a hot update looks the name up`, {
+    files: {
+      "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+      "index.ts": `
+        import * as outer from './outer';
+        import * as inner from './inner';
+        import * as source from './source';
+        const getters = () => [outer, inner].map(ns => Object.getOwnPropertyDescriptor(ns, 'value').get);
+        const before = getters();
+        globalThis.read = () => {
+          const { value } = outer;
+          let lookups = 0;
+          Object.defineProperty(source, 'value', { configurable: true, get() { lookups++; return value; } });
+          for (let i = 0; i < 10; i++) outer.value + inner.value;
+          return value + ' lookups: ' + lookups + ' same getters: ' + getters().every((get, i) => get === before[i]);
+        };
+        console.log(read());
+      `,
+      "outer.ts": `export { value } from './inner';`,
+      "inner.ts": `export ${names} from './source';`,
+      "source.ts": `import.meta.hot.accept(); export const value = 'a';`,
+    },
+    async test(dev) {
+      await using c = await dev.client("/");
+      await c.expectMessage("a lookups: 0 same getters: true");
+      await dev.patch("source.ts", { find: "'a'", replace: "'b'" });
+      expect(await c.js`read()`).toBe("b lookups: 0 same getters: true");
+    },
+  });
+}
+devTest("a hot update reaches a frozen namespace object, and keeps what the page defined on another", {
   files: {
     "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
     "index.ts": `
-      import './other';
-      import * as barrel from './barrel';
-      console.log(barrel.value);
-      Object.freeze(barrel);
+      import * as frozen from './frozen';
+      import * as stubbed from './stubbed';
+      globalThis.read = () => [frozen.value, stubbed.value].join();
+      console.log(read());
+      Object.freeze(frozen);
+      Object.defineProperty(stubbed, 'value', { value: 'stub' });
     `,
-    "barrel.ts": `export { value } from './source';`,
+    "frozen.ts": `export { value } from './source';`,
+    "stubbed.ts": `export { value } from './source';`,
     "source.ts": `import.meta.hot.accept(); export const value = 'a';`,
-    "other.ts": `import.meta.hot.accept(); export {};`,
   },
   async test(dev) {
     await using c = await dev.client("/");
-    await c.expectMessage("a");
-    await dev.write("other.ts", `import.meta.hot.accept(); console.log('other'); export {};`);
-    await c.expectMessage("other");
-    await c.expectReload(() => dev.patch("source.ts", { find: "'a'", replace: "'b'" }));
-    await c.expectMessage("other", "b");
+    await c.expectMessage("a,a");
+    await dev.patch("source.ts", { find: "'a'", replace: "'b'" });
+    expect(await c.js`read()`).toBe("b,stub");
   },
 });
 devTest("export star: a name that was read in an import cycle gives way to a later CommonJS module", {

@@ -2108,6 +2108,10 @@ impl PackageInstaller<'_> {
             let destination_dir = Dir::borrow(&destination_fd);
             let skip_delete =
                 matches!(self.root_contents, RootContents::Empty { .. }) && !outlived_root;
+            if !skip_delete && resolution.tag.can_enqueue_install_task() {
+                let (link, alias) = (installer.destination_path(), alias.slice(string_buf!()));
+                crate::linked_trees::warn_link_replaced(manager, &link, alias);
+            }
 
             let install_result: package_install::InstallResult = match resolution.tag {
                 resolution::Tag::Symlink | resolution::Tag::Workspace => {

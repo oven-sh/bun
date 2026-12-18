@@ -88,6 +88,12 @@ impl Skipped {
                     if link == parent(&path) && is_registered_link(manager, link, alias) {
                         self.checkouts.push(id);
                     } else if link.len() >= parent(&path).len() {
+                        let tag = lockfile.tree_owner_tag(id);
+                        if link == parent(&path)
+                            && tag.is_some_and(ResolutionTag::can_enqueue_install_task)
+                        {
+                            warn_link_replaced(manager, link, alias);
+                        }
                         remove(link);
                     } else if link.len() > above.len() {
                         remove_scope(link);
@@ -332,6 +338,28 @@ pub(crate) fn parent(path: &[u8]) -> &[u8] {
 fn real_path(dir: &[u8]) -> Option<Vec<u8>> {
     let real = sys::get_fd_path_owned(Dir::open(dir).ok()?.fd()).ok()?;
     Some(real.to_vec())
+}
+
+/// Warns if a package is about to be installed over a link to a folder of the user's.
+pub(crate) fn warn_link_replaced(manager: &PackageManager, link: &[u8], alias: &[u8]) {
+    if is_link(link)
+        && let Some(target) = real_path(link)
+        // Package managers link into a store, which is in a `node_modules`.
+        && !bun_paths::components(&target).any(|folder| folder == b"node_modules")
+        && !is_registered_link(manager, link, alias)
+        && !(manager.lockfile.workspace_paths.values().iter())
+            .any(|member| real_path(manager.lockfile.str(member)).as_ref() == Some(&target))
+    {
+        manager.log.add_warning_fmt(
+            None,
+            bun_ast::Loc::EMPTY,
+            format_args!(
+                "replacing the link {} to {} with the package from the lockfile",
+                quote(link),
+                quote(&target)
+            ),
+        );
+    }
 }
 
 pub(crate) fn warn_scope_replaced(manager: &PackageManager, path: &[u8]) {

@@ -28,7 +28,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     /// After "var exports = {}", "exports" is not "module.exports". Runs after `scan_for_hidden_module`, before `stmts` are visited.
     pub(crate) fn scan_for_rebound_exports(&mut self, stmts: &[Stmt]) {
         if self.is_redeclared(b"exports", self.exports_ref)
-            && (self.is_module_hidden || !self.var_exports_keeps_value(stmts))
+            && (self.is_module_initialized || !self.var_exports_keeps_value(stmts))
         {
             self.deoptimize_common_js_named_exports();
         }
@@ -75,6 +75,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 .count(),
             _ => 0,
         };
+        let without_value = stmts.iter().map(|it| count(it, &|_| false)).sum::<usize>();
+        self.is_module_initialized = without_value < linked + 1;
         let harmless = (stmts.iter())
             .map(|stmt| match stmt.data {
                 // "if (typeof module === 'undefined') var module = {}"

@@ -328,6 +328,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) module_exports_rewrite_count: u32,
     /// A declaration such as "var module = {}" replaces the `module` of the CommonJS wrapper.
     pub(crate) is_module_hidden: bool,
+    /// Also for "var module = module || {}", which only keeps the value while there is a wrapper.
+    pub(crate) is_module_initialized: bool,
     pub(crate) commonjs_named_exports_needs_conversion: u32,
     pub(crate) had_commonjs_named_exports_this_visit: bool,
     pub(crate) part_has_inferred_pure_call: bool,
@@ -8690,6 +8692,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             commonjs_module_exports_assigned_deoptimized: false,
             module_exports_rewrite_count: 0,
             is_module_hidden: false,
+            is_module_initialized: false,
             commonjs_named_exports_needs_conversion: u32::MAX,
             had_commonjs_named_exports_this_visit: false,
             part_has_inferred_pure_call: false,

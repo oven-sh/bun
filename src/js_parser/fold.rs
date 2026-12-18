@@ -419,7 +419,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             p.record_usage(p.require_ref);
                             return Some(p.value_for_require(name_loc));
                         } else if !p.commonjs_named_exports_deoptimized && name == b"exports" {
-                            if p.is_module_hidden {
+                            if p.is_module_initialized {
                                 p.deoptimize_common_js_named_exports();
                                 return None;
                             }

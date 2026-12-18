@@ -1775,6 +1775,21 @@ describe("bundler", () => {
       run: { stdout },
     });
   }
+  for (const [name, declaration] of [
+    ["Or", `var module = module || {}`],
+    ["If", `if (typeof module === "undefined") var module = {}`],
+  ]) {
+    itBundled(`cjs2esm/VarModuleInTypeModulePackage${name}`, {
+      files: {
+        "/entry.js": `import "./script.js"; import "./lib.cjs"`,
+        "/package.json": `{ "type": "module" }`,
+        "/script.js": `${declaration}; if (module.exports) module.exports.a = 1; console.log("script")`,
+        "/lib.cjs": `${declaration}; console.log(module.require("./dep.cjs"))`,
+        "/dep.cjs": `module.exports = "dep"`,
+      },
+      run: { stdout: "script\ndep" },
+    });
+  }
   // "var module" is the parameter of the CommonJS wrapper again, so these files need no wrapper either.
   for (const minifySyntax of [false, true]) {
     const files = {

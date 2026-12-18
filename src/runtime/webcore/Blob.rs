@@ -3655,6 +3655,13 @@ pub(crate) fn write_file_internal(
         }
 
         if let Some(readable) = ReadableStream::from_js_direct(data) {
+            if data.belongs_to_another_thread()
+                && let Err(err) = data.throw_belongs_to_another_thread(cx.global())
+            {
+                return Ok(
+                    JSPromise::rejected_promise_with_caught_exception(cx.global(), err)?.to_js(),
+                );
+            }
             if readable.is_locked(cx.global()) || readable.is_disturbed(cx.global()) {
                 return Ok(body_used_rejection(cx.global()));
             }

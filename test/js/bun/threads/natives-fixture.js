@@ -137,6 +137,29 @@ const cases = {
     });
   },
 
+  async "a file stays as it is when what is written to it is a stream of another thread"() {
+    await Bun.write("source", "new");
+    for (const write of [data => Bun.write("kept", data), data => Bun.file("kept").write(data)]) {
+      for (const makeStream of [() => streamOf("new"), () => Bun.file("source").stream()]) {
+        await write("old");
+        const stream = makeStream();
+        const response = new Response(makeStream());
+        const locked = makeStream();
+        const reader = locked.getReader();
+        await onThread(async () => {
+          assert.throws(() => write(response), refusal("Response"));
+          assert.throws(() => new Response(stream), refusal("ReadableStream"));
+          await assert.rejects(write(stream), refusal("ReadableStream"));
+          same(await Bun.file("kept").text(), "old");
+          await assert.rejects(write(locked), refusal("ReadableStream"));
+        });
+        await reader.cancel();
+        await write(stream);
+        same(await Bun.file("kept").text(), "new");
+      }
+    }
+  },
+
   async "a server and WebAssembly say that a Request or Response is of another thread"() {
     const request = new Request("http://a/", { method: "POST", body: streamOf("a") });
     const response = new Response(streamOf("a"));

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 46672cca4853e9b975318034f4143f5ff6f2fbabe3500ef9152db7c2991441cd.
+// Written against that file with the SHA-256 1f73f8e0888fa7a9af8ad363b422a7f6305ec26c4aa30bd06d8a344bf1b07aa2.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -764,8 +764,10 @@ function onWriteComplete(self: $Node.Socket, handle: SocketHandle, status) {
   self[kWriteReq] = undefined;
   let err: Error | null = null;
   if (status < 0) {
-    // https://github.com/nodejs/node/blob/v26.5.0/src/crypto/crypto_tls.cc#L1318
-    const reason = self.encrypted && status === uv().UV_ECANCELED ? "Canceled because of SSL destruction" : undefined;
+    // Only a write that still waits for the handshake: https://github.com/nodejs/node/blob/v26.5.0/src/crypto/crypto_tls.cc#L1318
+    const waitsForHandshake = self.encrypted && !self._secureEstablished;
+    const reason =
+      waitsForHandshake && status === uv().UV_ECANCELED ? "Canceled because of SSL destruction" : undefined;
     err = new ErrnoException(status, "write", reason);
   } else if (!self.destroyed) {
     self._unrefTimer();

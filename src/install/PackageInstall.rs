@@ -295,15 +295,31 @@ impl StagingLock {
     }
 }
 
-/// The sibling `.bun-tmp-<hash>` a package is linked in before it is renamed onto its real path.
+/// The sibling `.bun-tmp-of-<name>` or `.bun-tmp-<seed>-<name>` that a package is linked in before it is renamed onto its real path.
+/// A name that is too long for that is hashed.
 pub(crate) struct StagingPath<'a>(pub(crate) &'a [u8], pub(crate) Staging);
 
 impl StagingPath<'_> {
     pub(crate) const PREFIX: &'static str = ".bun-tmp-";
+    const MAX_FILE_NAME_LEN: usize = 255;
+    const MAX_NAME_LEN: usize =
+        Self::MAX_FILE_NAME_LEN - Self::PREFIX.len() - "0123456789abcdef-".len();
 }
 
 impl core::fmt::Display for StagingPath<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let name_start = strings::last_index_of_char(self.0, b'/').map_or(0, |slash| slash + 1);
+        let (scope, name) = self.0.split_at(name_start);
+        write!(f, "{}{}", bstr::BStr::new(scope), Self::PREFIX)?;
+        if name.len() <= Self::MAX_NAME_LEN
+            && let Ok(name) = core::str::from_utf8(name)
+        {
+            return match self.1 {
+                Staging::Unlocked(seed) => write!(f, "{seed:016x}-{name}"),
+                Staging::Locked | Staging::Off => write!(f, "of-{name}"),
+            };
+        }
+
         let mut hasher = SHA256::init();
         let hash_len = match self.1 {
             Staging::Unlocked(seed) => {
@@ -312,19 +328,10 @@ impl core::fmt::Display for StagingPath<'_> {
             }
             Staging::Locked | Staging::Off => 16,
         };
-        hasher.update(self.0);
+        hasher.update(name);
         let mut digest = [0; SHA256::DIGEST];
         hasher.r#final(&mut digest);
-        let name_start = strings::last_index_of_char(self.0, b'/').map_or(0, |slash| slash + 1);
-        let scope = &self.0[..name_start];
-        // Use a hash, because the name itself may already be NAME_MAX bytes long.
-        write!(
-            f,
-            "{}{}{}",
-            bstr::BStr::new(scope),
-            Self::PREFIX,
-            bun_core::fmt::hex_lower(&digest[..hash_len])
-        )
+        write!(f, "{}", bun_core::fmt::hex_lower(&digest[..hash_len]))
     }
 }
 

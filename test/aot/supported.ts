@@ -2,10 +2,12 @@
 // flag (harness/compiler.ts asks it, and says so on stderr) every test is skipped, whatever is chained to it, and `beforeAll` does
 // nothing.
 import { describe as describeAnywhere } from "bun:test";
-import { isASAN } from "harness";
+import { isASAN, isDebug } from "harness";
 import { unsupported } from "./harness/compiler";
 import {
+  atLeastWhatTheRunnerGave,
   beforeAll as beforeAllAnywhere,
+  givenToThisFile,
   raiseDefaultTimeout,
   raisingLimits,
   test as testAnywhere,
@@ -49,6 +51,12 @@ const declared = atOnce ? besideOneAnother(testAnywhere) : testAnywhere;
 const skippedTest = alwaysSkipped(testAnywhere.skip);
 const skippedDescribe = alwaysSkipped(describeAnywhere.skip);
 export const test = unsupported ? skippedTest : declared;
+/**
+ * What a case of `test` gets where it brings `milliseconds` as its limit: besideOneAnother() raises the number as for a Bun with assertions, whatever the Bun is. Where the flag of the
+ * runner says the limit instead, the runner hands its number on in TEST_CASE_TIMEOUT. Undefined: nothing says it.
+ */
+export const limitThatACaseGets = (milliseconds: number) =>
+  atLeastWhatTheRunnerGave(milliseconds, atOnce || isASAN || isDebug) ?? (givenToThisFile || undefined);
 /** `test` for a file whose cases never run beside one another. The file says why. */
 export const testOneByOne = unsupported ? skippedTest : testAnywhere;
 export const describe = unsupported ? skippedDescribe : describeAnywhere;

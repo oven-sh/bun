@@ -1244,7 +1244,7 @@ describe.concurrent("test environment", () => {
     );
 
     test.each(["--isolate", "--isolate=modules"])(
-      "%s: an animation loop that a pending timer starts while the window closes is aborted too",
+      "%s: an animation loop that a pending timer starts does not keep the window from closing",
       async flag => {
         using dir = tempDir("test-environment", {
           ...fakePackages,
@@ -1268,7 +1268,6 @@ describe.concurrent("test environment", () => {
                 this.happyDOM.abort = () => {
                   clearTimeout(frame);
                   frame = undefined;
-                  this.document.whileClosing?.();
                   check();
                   return new Promise(resolve => settle.push(resolve));
                 };
@@ -1277,12 +1276,9 @@ describe.concurrent("test environment", () => {
           "1.test.js": `// ${VITEST} happy-dom
             import { test } from "bun:test";
             test("environment", () => {
-              document.whileClosing = () => {
-                document.whileClosing = undefined;
-                setTimeout(function loop() {
-                  if (typeof requestAnimationFrame === "function") requestAnimationFrame(loop);
-                }, 0);
-              };
+              setTimeout(function loop() {
+                if (typeof requestAnimationFrame === "function") requestAnimationFrame(loop);
+              }, 0);
             });`,
           "2.test.js": logEnvironment,
         });
@@ -1292,6 +1288,52 @@ describe.concurrent("test environment", () => {
         expect(exitCode).toBe(0);
       },
     );
+
+    test("--isolate: a request that a pending timer starts while the window closes can finish", async () => {
+      using dir = tempDir("test-environment", {
+        ...fakePackages,
+        // Like the real happy-dom, abort() aborts the requests there are, and waits for later ones.
+        "node_modules/happy-dom/index.js": `${fakePackages["node_modules/happy-dom/index.js"]}
+          const { setTimeout } = globalThis;
+          const { Window } = exports;
+          exports.Window = class extends Window {
+            constructor(...args) {
+              super(...args);
+              let pending;
+              let settle = [];
+              this.fetch = () => {
+                pending = Promise.withResolvers();
+                setTimeout(() => {
+                  pending.resolve();
+                  settle.forEach(resolve => resolve());
+                }, 300);
+                return pending.promise;
+              };
+              this.happyDOM.abort = () => {
+                pending?.reject(new Error("aborted"));
+                return new Promise(resolve => {
+                  settle.push(resolve);
+                  setTimeout(() => pending || resolve(), 20);
+                });
+              };
+            }
+          };`,
+        "1.test.js": `// ${VITEST} happy-dom
+          import { test } from "bun:test";
+          test("environment", () => {
+            setTimeout(() => fetch("/").then(() => console.log("done", typeof document)), 0);
+          });`,
+        "2.test.js": logEnvironment,
+      });
+      const { stdout, stderr, exitCode } = await bunTest(String(dir), "--isolate");
+      expect(stdout.filter(line => !line.startsWith("open "))).toEqual([
+        "done object",
+        "close happy-dom#1",
+        "2.test.js node ",
+      ]);
+      expect(summary(stderr)).toEqual(["2 pass", "0 fail"]);
+      expect(exitCode).toBe(0);
+    });
 
     test.each(["happy-dom", "jsdom"])("--isolate: code that a %s window calls while it closes", async name => {
       using dir = tempDir("test-environment", {

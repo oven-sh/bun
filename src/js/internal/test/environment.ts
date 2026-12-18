@@ -19,8 +19,6 @@ const NativeBlob = Blob;
 const NativeFormData = FormData;
 const NativeRequest = Request;
 const NativeURL = URL;
-const nativeSetTimeout = setTimeout;
-const nativeClearTimeout = clearTimeout;
 
 // Test files can patch builtins before this runs, so use $-private names, index loops and null-prototype descriptors.
 type Properties = Map<string, PropertyDescriptor>;
@@ -370,17 +368,9 @@ function createHappyDOM(_: NodeJS.Require, exports: any, options: any): Environm
     ...globals,
     async close() {
       if (win.close && win.happyDOM.abort) {
-        // A timer that the file left pending can start more while this waits, such as a requestAnimationFrame() loop.
-        const abortAgain = nativeSetTimeout(async () => {
-          try {
-            await win.happyDOM.abort();
-          } catch {}
-        }, 100);
-        try {
-          await win.happyDOM.abort();
-        } finally {
-          nativeClearTimeout(abortAgain);
-        }
+        // abort() waits for frames, and a timer that the file left pending can start a loop of them meanwhile.
+        globals.properties.$get("requestAnimationFrame")?.set?.(() => 0);
+        await win.happyDOM.abort();
         win.close();
       } else {
         win.happyDOM.cancelAsync();

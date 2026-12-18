@@ -3,7 +3,7 @@
 use core::cell::Cell;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use bun_core::strings;
+use bun_core::strings::{self, CodeUnits};
 use bun_jsc::bindgen::{JsHeap, JsPayload as _, JsScope, JsWrapper, StringOrJsBytes};
 use bun_jsc::{ErrorCode, JSGlobalObject, JSValue, JsResult, MarkedArgumentBuffer, bun_string_jsc};
 use bun_md::parser::ParserError;
@@ -267,10 +267,10 @@ impl Document {
         part: Part,
     ) -> Result<(), (ParserError, usize)> {
         match chunk {
-            Some(StringOrJsBytes::String(string)) if string.is_utf16() => {
-                self.push_utf16(string.utf16())?
-            }
-            Some(StringOrJsBytes::String(string)) => self.push_utf8(&string.to_utf8())?,
+            Some(StringOrJsBytes::String(string)) => match string.to_encoded_slice().code_units() {
+                CodeUnits::U16(units) => self.push_utf16(units)?,
+                CodeUnits::U8(_) => self.push_utf8(&string.to_utf8())?,
+            },
             Some(StringOrJsBytes::Bytes(bytes)) => self.push_utf8(bytes.get(heap))?,
             None => {}
         }

@@ -31,6 +31,9 @@ test/js/bun/import-attributes/import-attributes.test.ts: suffixes of an import p
 test/js/bun/import-attributes/import-attributes.test.ts: suffixes of an import path > combined suffixes follow a fixed precedence, and look-alike queries are ignored
 test/js/bun/import-attributes/import-attributes.test.ts: suffixes of an import path > in the query of import.meta.glob
 test/js/bun/import-attributes/import-attributes.test.ts: suffixes of an import path > other kinds of files
+# A typed re-export of code is a module of its own in a compiled program.
+test/js/bun/import-attributes/import-attributes.test.ts: run > a re-export of code with its type does not run it again
+test/js/bun/import-attributes/import-attributes.test.ts: test --isolate > a re-export of code with its type does not run it again
 test/js/bun/resolve/import-query.test.ts: dynamic import of a .node addon ignores a query string suffix
 test/js/bun/resolve/import-query.test.ts: require of a .node addon with a query string reaches process.dlopen
 test/js/bun/resolve/import-query.test.ts: static import of a .node addon ignores a query string suffix
@@ -448,6 +451,9 @@ test/js/bun/resolve/resolve.test.ts: in a directory named a\b > runs from anothe
 test/js/bun/resolve/resolve.test.ts: a backslash is part of a name: createRequire()
 test/js/bun/resolve/resolve.test.ts: in a directory named a\ > resolves after process.chdir() into it and back
 test/js/bun/resolve/resolve.test.ts: in a directory named a\b > resolves after process.chdir() into it and back
+# These load code that only resolves once the program has installed a package or rewritten its "exports", so it was not compiled with the program.
+test/js/bun/resolve/resolve.test.ts: NODE_PATH test > should find a package that is installed after a failed lookup
+test/js/bun/resolve/resolve.test.ts: a self-reference has the "exports" of a package.json that was read again
 # These start a Worker from a file that the program writes.
 test/js/bun/resolve/resolve.test.ts: finds a worker in a directory that is created later and written with a separator at the end
 test/js/bun/resolve/resolve.test.ts: finds a worker that is created later and written with /./

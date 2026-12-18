@@ -152,6 +152,9 @@ bitflags::bitflags! {
 
         /// A top-level `process` in a file that uses the define value "process.env". It is minified out of the way.
         const HIDES_DEFINED_PATH = 1 << 14;
+
+        /// The `ns` of the type `ns.A` in decorator metadata, which does not count as a use of an `import * as ns`.
+        const STARTS_DOTTED_TYPE = 1 << 15;
     }
 }
 
@@ -186,6 +189,7 @@ symbol_flag_accessors! {
     calls_are_kept, set_calls_are_kept => CALLS_ARE_KEPT;
     names_its_value, set_names_its_value => NAMES_ITS_VALUE;
     hides_defined_path, set_hides_defined_path => HIDES_DEFINED_PATH;
+    starts_dotted_type, set_starts_dotted_type => STARTS_DOTTED_TYPE;
 }
 
 const _: () = assert!(core::mem::size_of::<Option<bun_alloc::AstBox<G::NamespaceAlias>>>() == 8);

@@ -4584,13 +4584,13 @@ describe.concurrent("onLoad is called once for a module that an import and a req
       console.log("main");
     `;
     const onDisk = `throw new Error("the plugin has the source");`;
-    expect(
-      await run({ "main.mjs": program, "index.mjs": onDisk, "requires.cjs": onDisk, "slow.mjs": onDisk }),
-    ).toEqual({
-      stdout: ["first", "second", "slow runs", "required 1", "index 1", "main"],
-      stderr: "",
-      exitCode: 0,
-    });
+    expect(await run({ "main.mjs": program, "index.mjs": onDisk, "requires.cjs": onDisk, "slow.mjs": onDisk })).toEqual(
+      {
+        stdout: ["first", "second", "slow runs", "required 1", "index 1", "main"],
+        stderr: "",
+        exitCode: 0,
+      },
+    );
   });
 
   it("if every callback declines after a promise", async () => {

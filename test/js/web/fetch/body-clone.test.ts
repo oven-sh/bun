@@ -2018,6 +2018,47 @@ describe("the GC counts the bytes that a Blob, a Request and a Response hold onc
       // thread reported them again for a slice that it made after the other thread made one.
       expect(result).toEqual({ collected: true, made: 256, madeInTurns: 256 });
     });
+    // A store keeps the first 63 heaps of a process in one word, and the later ones in a list.
+    test("each of two threads that a process made after 63 others reports the allocation once", async () => {
+      const made = await measure({
+        script: `const spare = URL.createObjectURL(new Blob(["postMessage(1)"], { type: "text/javascript" }));
+        await Promise.all(times(64, () => new Promise((resolve, reject) => {
+          const worker = new Worker(spare);
+          worker.onmessage = () => resolve(worker.terminate());
+          worker.onerror = event => reject(new Error(event.message));
+        })));
+        const urls = times(3, () => URL.createObjectURL(new Blob([bytes()])));
+        // Which of the two threads makes the next slice.
+        const turn = new Int32Array(new SharedArrayBuffer(4));
+        const source = URL.createObjectURL(new Blob([\`
+          const { heapStats } = require("bun:jsc");
+          const { resolveObjectURL } = require("node:buffer");
+          const live = () => heapStats().objectTypeCounts.Blob ?? 0;
+          onmessage = ({ data: { turn, mine } }) => {
+            const blobs = \${JSON.stringify(urls)}.map(url => resolveObjectURL(url));
+            Bun.gc(true);
+            const count = live();
+            for (let i = 0; i < 256; i++) {
+              while (Atomics.load(turn, 0) !== mine)
+                if (Atomics.wait(turn, 0, 1 - mine, 2000) === "timed-out") throw new Error("the other thread made no slice");
+              blobs[i % 3].slice();
+              Atomics.store(turn, 0, 1 - mine);
+              Atomics.notify(turn, 0);
+            }
+            postMessage(live() - count);
+          };
+        \`], { type: "text/javascript" }));
+        const made = await Promise.all([0, 1].map(mine => new Promise((resolve, reject) => {
+          const worker = new Worker(source);
+          worker.onmessage = event => resolve(event.data);
+          worker.onerror = event => reject(new Error(event.message));
+          worker.postMessage({ turn, mine });
+        })));
+        console.log(JSON.stringify(made));
+        process.exit(0);`,
+      });
+      expect(made).toEqual([256, 256]);
+    });
   });
 
   describe.concurrent("nothing", () => {

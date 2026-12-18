@@ -2004,6 +2004,8 @@ const SPECIAL_JS_CHAR: u8 = 8;
 const MAX_SUBSHELL_DEPTH: u32 = 128;
 pub const LEX_JS_OBJREF_PREFIX: &[u8] = b"\x08__bun_";
 pub const LEX_JS_STRING_PREFIX: &[u8] = b"\x08__bunstr_";
+/// A JS object that is only one behind `<`. The path of its file, as a string, comes right after it and counts everywhere else.
+pub const LEX_JS_INPUT_PREFIX: &[u8] = b"\x08__buninput_";
 pub const LEX_JS_REF_TERMINATOR: u8 = SPECIAL_JS_CHAR;
 
 #[derive(Clone, Copy, PartialEq, Eq, core::marker::ConstParamTy)]
@@ -2287,8 +2289,17 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                         self.handle_js_string_ref(bunstr);
                         continue;
                     }
+                } else if self.looks_like_js_input_ref() {
+                    if let Some(tok) = self.eat_js_obj_ref(LEX_JS_INPUT_PREFIX) {
+                        if self.is_behind_input_redirect() {
+                            let _ = self.eat();
+                            let _ = self.eat_js_string_ref();
+                            self.tokens.push(tok);
+                        }
+                        continue;
+                    }
                 } else if self.looks_like_js_obj_ref() {
-                    if let Some(tok) = self.eat_js_obj_ref() {
+                    if let Some(tok) = self.eat_js_obj_ref(LEX_JS_OBJREF_PREFIX) {
                         if self.chars.state == CharState::Double {
                             self.add_error(b"JS object reference not allowed in double quotes");
                             return Ok(());
@@ -3103,6 +3114,17 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
         bytes[..LEX_JS_OBJREF_PREFIX.len() - 1] == LEX_JS_OBJREF_PREFIX[1..]
     }
 
+    fn looks_like_js_input_ref(&mut self) -> bool {
+        (self.chars.src_bytes_at_cursor()).starts_with(&LEX_JS_INPUT_PREFIX[1..])
+    }
+
+    /// Nothing but blanks has come since an unquoted `<`.
+    fn is_behind_input_redirect(&self) -> bool {
+        self.chars.state == CharState::Normal
+            && self.word_start == self.j
+            && matches!(self.tokens.last(), Some(Token::Redirect(flags)) if flags.stdin())
+    }
+
     fn looks_like_js_string_ref(&mut self) -> bool {
         let bytes = self.chars.src_bytes_at_cursor();
         if LEX_JS_STRING_PREFIX.len() > bytes.len() {
@@ -3247,12 +3269,10 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
         true
     }
 
-    fn eat_js_obj_ref(&mut self) -> Option<Token> {
-        if let Some(idx) = self.eat_js_substitution_idx(
-            LEX_JS_OBJREF_PREFIX,
-            "JS object ref",
-            Self::validate_js_obj_ref_idx,
-        ) {
+    fn eat_js_obj_ref(&mut self, prefix: &'static [u8]) -> Option<Token> {
+        if let Some(idx) =
+            self.eat_js_substitution_idx(prefix, "JS object ref", Self::validate_js_obj_ref_idx)
+        {
             return Some(Token::JSObjRef(u32::try_from(idx).expect("int cast")));
         }
         None

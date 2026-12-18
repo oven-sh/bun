@@ -14,7 +14,7 @@ use crate::shell::io::{IO, OutKind as IoOutKind};
 use crate::shell::states::assigns::{AssignCtx, Assigns};
 use crate::shell::states::base::Base;
 use crate::shell::states::expansion::Expansion;
-use crate::shell::stdin_pipe::StdinPipe;
+use crate::shell::stdin_pipe::{Opened, StdinPipe};
 use crate::shell::subproc::{ShellIO, ShellSubprocess, SpawnArgs, Spawned, StdioKind};
 use crate::shell::util::{OutKind, Stdio};
 use crate::shell::yield_::Yield;
@@ -478,11 +478,16 @@ impl<'a> Cmd<'a> {
         let mut _stdin = None;
         if let Some(redirect) = js_redirect {
             match Self::init_subproc_js_redirect(interp, redirect, &mut spawn_args) {
-                Ok(None) => {}
-                Ok(Some((pipe, stdin))) => {
+                Ok(Opened::AtHand) => {}
+                Ok(Opened::Piped(pipe, stdin)) => {
                     spawn_args.stdio[STDIN_NO] = Stdio::Fd(stdin.fd());
                     _stdin = Some(stdin);
                     interp.with_mut(|interp| interp.as_cmd_mut(this).stdin_pipe = Some(pipe));
+                }
+                Ok(Opened::Unreadable(message)) => {
+                    return interp.with_mut(|interp| {
+                        Builtin::cmd_write_failing_error(interp, this, format_args!("{message}"))
+                    });
                 }
                 Err(_) => return Yield::Failed(this),
             }
@@ -631,7 +636,7 @@ impl<'a> Cmd<'a> {
         interp: &ShellInterpreter,
         (flags, val): JsRedirect,
         spawn_args: &mut SpawnArgs<'_>,
-    ) -> crate::jsc::JsResult<Option<(StdinPipe, bun_sys::File)>> {
+    ) -> crate::jsc::JsResult<Opened> {
         let stdio = &mut spawn_args.stdio;
         let (global, jsval) = interp.global_and_jsobj(val.idx)?;
 
@@ -689,8 +694,9 @@ impl<'a> Cmd<'a> {
             if flags.stdin() {
                 let body = req.get_body_value();
                 let is_file_slice = matches!(&*body, crate::webcore::body::Value::Blob(blob) if blob.is_file_slice.get());
-                if let Some(piped) = StdinPipe::open(interp, global, body, is_file_slice)? {
-                    return Ok(Some(piped));
+                match StdinPipe::open(interp, global, body, is_file_slice)? {
+                    Opened::AtHand => {}
+                    opened => return Ok(opened),
                 }
                 let b = req.get_body_value().use_as_any_blob();
                 stdio[STDIN_NO].extract_blob(global, b, STDIN_NO as i32)?;
@@ -709,7 +715,7 @@ impl<'a> Cmd<'a> {
                 jsval.fmt_string(global)
             )));
         }
-        Ok(None)
+        Ok(Opened::AtHand)
     }
 
     /// Called by `Builtin::done` / subprocess exit handler.

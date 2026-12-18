@@ -7191,10 +7191,7 @@ pub(crate) mod __gated_printer {
             self.print_whitespacer(ws!(b"(() => { try { return "));
             if self.may_be_schema(type_of.value, e.no) {
                 // class-transformer throws on a schema that has the name of its type, but type-graphql needs an enum.
-                self.print(br#"(v=>{for(var k in typeof v=="object"&&v)"#);
-                self.print(
-                    br#"if(typeof v[k]!="string"&&typeof v[k]!="number")return;return v})("#,
-                );
+                self.print(br#"(v=>typeof v=="function"?v:null)("#);
                 self.print_expr(e.no, Level::Comma, ExprFlag::none());
                 self.print(b")");
             } else {

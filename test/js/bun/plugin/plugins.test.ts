@@ -4432,6 +4432,42 @@ describe.concurrent("onLoad is called once for a module that an import and a req
     expect(result.stdout.toSorted()).toEqual(["index 1", "index answered", "main", "onLoad", "slow runs"]);
     expect({ stderr: result.stderr, exitCode: result.exitCode }).toEqual({ stderr: "", exitCode: 0 });
   });
+
+  const requires = `console.log("required", require("./slow.mjs").slow);`;
+  // The promise of the first callback gives nothing, so the import goes on with the second.
+  const afterPromise = (second: string) => `
+    Bun.plugin({ name: "two", setup(build) {
+      build.onLoad({ filter: /slow\\.mjs$/ }, async () => { console.log("first"); await 1; });
+      build.onLoad({ filter: /slow\\.mjs$/ }, ${second});
+    } });
+    await import("./index.mjs");
+    console.log("main");
+  `;
+
+  for (const [name, second] of [
+    ["at once", `() => { console.log("second"); return ${source}; }`],
+    ["by a promise", `async () => { console.log("second"); await 1; return ${source}; }`],
+  ]) {
+    it(`if a callback answers ${name} after another's promise gave nothing`, async () => {
+      expect(await run({ ...files, "main.mjs": afterPromise(second), "requires.cjs": requires })).toEqual({
+        stdout: ["first", "second", "slow runs", "required 1", "index 1", "main"],
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+  }
+
+  it("if every callback declines after a promise", async () => {
+    const slow = `console.log("slow runs"); export const slow = 2;`;
+    const second = `() => { console.log("second"); }`;
+    expect(
+      await run({ ...files, "main.mjs": afterPromise(second), "requires.cjs": requires, "slow.mjs": slow }),
+    ).toEqual({
+      stdout: ["first", "second", "slow runs", "required 2", "index 2", "main"],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
 });
 
 describe.concurrent("object loader: keeps the exports object alive as long as its source", () => {

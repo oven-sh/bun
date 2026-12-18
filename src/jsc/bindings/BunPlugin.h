@@ -202,6 +202,16 @@ public:
         };
         WTF::HashMap<String, AnswerForImport> answersForImports = {};
 
+        // An import whose kept answer is `previous` goes on with `answer`, having asked `numberAsked` more callbacks.
+        void replaceAnswerForImport(JSC::VM& vm, const String& key, JSC::JSValue previous, JSC::JSValue answer, size_t numberAsked)
+        {
+            auto found = answersForImports.find(key);
+            if (found == answersForImports.end() || found->value.answer.get() != previous)
+                return;
+            found->value.answer.set(vm, answer);
+            found->value.next += numberAsked;
+        }
+
         JSC::JSValue run(JSC::JSGlobalObject* globalObject, const String& key, Matches& matches);
         // Calls callbacks while `answer` is null or undefined. Returns an object, a pending or rejected promise, or empty if all declined.
         static JSC::JSValue ask(JSC::JSGlobalObject* globalObject, Matches& matches, JSC::JSValue answer);

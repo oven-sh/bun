@@ -263,6 +263,7 @@ static void waitForOnLoad(Zig::GlobalObject* globalObject, PendingVirtualModuleR
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     pendingModule->internalField(PendingVirtualModuleResult::OnLoadPath).set(vm, pendingModule, matches.path);
+    pendingModule->internalField(PendingVirtualModuleResult::OnLoadPromise).set(vm, pendingModule, promise);
     pendingModule->internalField(PendingVirtualModuleResult::OnLoadCallbacks).clear();
     if (matches.next < matches.callbacks.size()) {
         ArgList notAsked;
@@ -1637,8 +1638,15 @@ static JSValue didFulfillPendingVirtualModule(Zig::GlobalObject* globalObject, P
             }
         }
 
+        // A require() gets the answer that the import gets in the end. While a callback runs, and after one threw, that is the promise for the module.
+        auto& plugins = globalObject->onLoadPlugins;
+        WTF::String key = asString(pendingModule->internalField(0).get())->value(globalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+        JSValue settled = pendingModule->internalField(PendingVirtualModuleResult::OnLoadPromise).get();
+        plugins.replaceAnswerForImport(vm, key, settled, pendingModule->internalPromise(), 0);
         value = BunPlugin::OnLoad::ask(globalObject, matches, value);
         RETURN_IF_EXCEPTION(scope, {});
+        plugins.replaceAnswerForImport(vm, key, pendingModule->internalPromise(), value, matches.next);
         if (auto* promise = value ? dynamicDowncast<JSC::JSPromise>(value) : nullptr) {
             waitForOnLoad(globalObject, pendingModule, promise, matches);
             RELEASE_AND_RETURN(scope, JSValue());

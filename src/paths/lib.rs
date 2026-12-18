@@ -649,6 +649,46 @@ pub mod fs {
         }
     }
 
+    /// Whether the path leads into a package in `node_modules` or in the install cache, or into a folder that an install
+    /// works in. Disks that fold case find all of them in any case.
+    pub fn is_dependency_folder(dir: &[u8]) -> bool {
+        let share = strings::tokenize_any(crate::volume(dir), b"/\\");
+        let mut components = share.chain(crate::components(dir)).peekable();
+        while let Some(component) = components.next() {
+            if strings::contains(component, b"@@@")
+                || component
+                    .get(..3)
+                    .is_some_and(|start| start.eq_ignore_ascii_case(b"@G@"))
+                || is_git_clone(component)
+                || is_tmpname(component)
+                || (component.eq_ignore_ascii_case(b"node_modules") && components.peek().is_some())
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// `<16 digits>.git`, which the install cache calls its clones.
+    fn is_git_clone(name: &[u8]) -> bool {
+        split_hex::<16>(name).is_some_and(|extension| extension.eq_ignore_ascii_case(b".git"))
+    }
+
+    /// Whether [`FileSystem::tmpname`] gives such names.
+    fn is_tmpname(name: &[u8]) -> bool {
+        (name.strip_prefix(b"."))
+            .and_then(split_hex::<16>)
+            .and_then(|rest| rest.strip_prefix(b"-"))
+            .and_then(split_hex::<8>)
+            .is_some_and(|extension| matches!(extension, [b'.', _, ..]))
+    }
+
+    /// What comes after `N` hexadecimal digits.
+    fn split_hex<const N: usize>(text: &[u8]) -> Option<&[u8]> {
+        let (digits, rest) = text.split_first_chunk::<N>()?;
+        digits.iter().all(u8::is_ascii_hexdigit).then_some(rest)
+    }
+
     impl<'a> Path<'a> {
         pub(crate) const EMPTY: Path<'static> = Path {
             pretty: b"",
@@ -789,21 +829,9 @@ pub mod fs {
             strings::contains(self.name().dir, crate::NODE_MODULES_NEEDLE)
         }
 
-        /// Checks for a package in `node_modules` (in any case) or in the install cache.
+        /// Whether the file is in a [dependency's folder](is_dependency_folder).
         pub fn is_dependency(&self) -> bool {
-            let dir = self.name().dir;
-            let share = strings::tokenize_any(crate::volume(dir), b"/\\");
-            let mut components = share.chain(crate::components(dir)).peekable();
-            while let Some(component) = components.next() {
-                if strings::contains(component, b"@@@")
-                    || component.starts_with(b"@G@")
-                    || (component.eq_ignore_ascii_case(b"node_modules")
-                        && components.peek().is_some())
-                {
-                    return true;
-                }
-            }
-            false
+            is_dependency_folder(self.name().dir)
         }
 
         /// Key used to identify this path in the incremental graph: the real

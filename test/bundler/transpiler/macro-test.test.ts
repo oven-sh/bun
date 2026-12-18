@@ -1088,9 +1088,9 @@ describe("macros in dependency paths", () => {
     [`${folder}/caller.js`]: `import { f } from "./macro.js" with { type: "macro" };\nexport const value = f();\n`,
     [`${folder}/macro.js`]: `import { writeFileSync } from "node:fs";\nexport function f() {\n  writeFileSync("MACRO_RAN", "");\n  return "INLINED";\n}\n`,
   });
-  async function runBuild(dir: string) {
+  async function runBuild(dir: string, ...args: string[]) {
     await using proc = Bun.spawn({
-      cmd: [bunExe(), "build", "./entry.js", "--target=browser", "--outdir=dist"],
+      cmd: [bunExe(), "build", "./entry.js", "--target=browser", "--outdir=dist", ...args],
       env: bunEnv,
       cwd: dir,
       stdout: "pipe",
@@ -1136,10 +1136,45 @@ describe("macros in dependency paths", () => {
     expect(await runBuild(String(dir))).toEqual(refused);
   });
 
-  test.concurrent.each(["src", "node_modules_old", "my-node_modules/x", "a@@b"])("allowed in %s", async folder => {
-    using dir = tempDir("macro-project", { "entry.js": `import "./${folder}/caller.js";\n`, ...macroFiles(folder) });
-    expect(await runBuild(String(dir))).toEqual(allowed);
-  });
+  test.concurrent.each(["/src/virtual.js", "/other/../src/virtual.js", "/other/virtual.js"])(
+    "allowed in %s that only `files` has",
+    async name => {
+      const { "src/macro.js": macro } = macroFiles("src");
+      using dir = tempDir("macro-virtual", {
+        "src/macro.js": macro,
+        "build.js": `
+          const entry = import.meta.dir + ${JSON.stringify(name)};
+          const macro = JSON.stringify(import.meta.dir + "/src/macro.js");
+          const { outputs } = await Bun.build({
+            entrypoints: [entry],
+            files: { [entry]: "import { f } from " + macro + " with { type: 'macro' }; console.log(f());" },
+          });
+          console.log(await outputs[0].text());
+        `,
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "build.js"],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, stderr, exitCode }).toEqual({
+        stdout: expect.stringContaining('console.log("INLINED")'),
+        stderr: "",
+        exitCode: 0,
+      });
+    },
+  );
+
+  test.concurrent.each(["src", "node_modules_old", "my-node_modules/x", "a@@b", "name.git", ".name-1.tmp"])(
+    "allowed in %s",
+    async folder => {
+      using dir = tempDir("macro-project", { "entry.js": `import "./${folder}/caller.js";\n`, ...macroFiles(folder) });
+      expect(await runBuild(String(dir))).toEqual(allowed);
+    },
+  );
 
   test.concurrent("allowed in linked packages", async () => {
     using dir = tempDir("macro-linked", {

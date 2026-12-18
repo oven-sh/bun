@@ -95,7 +95,7 @@ impl FileFinder {
         options.packages = Packages::Bundle;
         options.external = ExternalModules::default();
         options.preserve_symlinks = transpiler.resolver.opts.preserve_symlinks;
-        // `bun build` adds "development" by itself. A compiled program runs the files that `bun run` runs.
+        // `bun build --development` adds "development" by itself. A compiled program runs the files that `bun run` runs.
         let mut asked_for = transpiler.options.custom_conditions.iter();
         if !asked_for.any(|condition| **condition == *b"development") {
             options.conditions.import.swap_remove(b"development");

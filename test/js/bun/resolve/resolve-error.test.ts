@@ -82,7 +82,7 @@ describe("ResolveMessage", () => {
       error: Could not resolve: "pkg/locales/missing"
       note: The module "./dist/locales/missing" that "node_modules/pkg/package.json" names was not found on the file system
       error: Could not resolve: "pkg/require"
-      note: None of the conditions for "./require" in "node_modules/pkg/package.json" match the active conditions ("import", "browser", "module", "node-addons", "default", "development")
+      note: None of the conditions for "./require" in "node_modules/pkg/package.json" match the active conditions ("import", "browser", "module", "node-addons", "default")
       error: Could not resolve: "pkg/invalid"
       note: The package target "dist/main.js" in "node_modules/pkg/package.json" is invalid
       error: Could not resolve: "pkg/locales/../x"

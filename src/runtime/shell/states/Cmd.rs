@@ -179,7 +179,13 @@ impl<'a> Cmd<'a> {
                     interp.envs[shell].cmd_local_env.clear();
                     if !n.assigns.is_empty() {
                         interp.as_cmd_mut(this).state = CmdState::ExpandingAssigns;
-                        let child = Assigns::init(interp, shell, n.assigns, this, AssignCtx::Cmd);
+                        // With no command to run, the variables are the shell's.
+                        let ctx = if n.name_and_args.is_empty() {
+                            AssignCtx::Shell
+                        } else {
+                            AssignCtx::Cmd
+                        };
+                        let child = Assigns::init(interp, shell, n.assigns, this, ctx);
                         return Assigns::start(interp, child);
                     }
                     interp.as_cmd_mut(this).state = CmdState::ExpandingRedirect { idx: 0 };
@@ -205,7 +211,12 @@ impl<'a> Cmd<'a> {
                 CmdState::ExpandingArgs { idx } => {
                     let args = n.name_and_args;
                     if (idx as usize) >= args.len() {
-                        interp.as_cmd_mut(this).state = CmdState::Exec;
+                        let me = interp.as_cmd_mut(this);
+                        if args.is_empty() {
+                            // Only the redirect is left to do.
+                            me.args.push(b"true".to_vec());
+                        }
+                        me.state = CmdState::Exec;
                         continue;
                     }
                     let assign_ctx = idx > 0

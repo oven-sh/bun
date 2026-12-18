@@ -1242,6 +1242,8 @@ impl<'bump> Parser<'bump> {
 
     fn parse_simple_cmd(&mut self) -> ParseResult<ast::CmdOrAssigns<'bump>> {
         let mut assigns = bun_alloc::ArenaVec::new_in(self.alloc);
+        // Of `A=1 2>/dev/null` and `A=1 >file cmd`.
+        let mut early_redirect: Option<ParsedRedirect<'bump>> = None;
         while match self.inside_subshell {
             None => {
                 !self.check_any_comptime(&[TokenTag::Semicolon, TokenTag::Newline, TokenTag::Eof])
@@ -1254,6 +1256,13 @@ impl<'bump> Parser<'bump> {
             ]),
         } {
             let Some((label, txt_value)) = self.peek_assign() else {
+                if early_redirect.is_none()
+                    && !assigns.is_empty()
+                    && self.peek().tag() == TokenTag::Redirect
+                {
+                    early_redirect = Some(self.parse_redirect()?);
+                    continue;
+                }
                 break;
             };
             let _ = self.expect(TokenTag::Text);
@@ -1276,31 +1285,31 @@ impl<'bump> Parser<'bump> {
                 self.add_error(format_args!("expected a command or assignment"));
                 return Err(ParseError::Expected.into());
             }
-            return Ok(ast::CmdOrAssigns::Assigns(assigns.into_bump_slice()));
-        }
-
-        let mut name_and_args = bun_alloc::ArenaVec::new_in(self.alloc);
-        match self.parse_atom()? {
-            Some(name) => {
-                name_and_args.push(name);
-                while let Some(arg) = self.parse_atom()? {
-                    name_and_args.push(arg);
-                }
-            }
-            // `A=1 2>/dev/null`: the command has a redirect and no name.
-            None if !assigns.is_empty() && self.peek().tag() == TokenTag::Redirect => {}
-            None => {
-                if assigns.is_empty() {
-                    self.add_error(format_args!(
-                        "expected a command or assignment but got: {}",
-                        bstr::BStr::new(self.peek().as_human_readable(self.strpool))
-                    ));
-                    return Err(ParseError::Expected.into());
-                }
+            if early_redirect.is_none() {
                 return Ok(ast::CmdOrAssigns::Assigns(assigns.into_bump_slice()));
             }
         }
-        let parsed_redirect = self.parse_redirect()?;
+
+        let mut name_and_args = bun_alloc::ArenaVec::new_in(self.alloc);
+        if !at_end {
+            while let Some(atom) = self.parse_atom()? {
+                name_and_args.push(atom);
+            }
+        }
+        if name_and_args.is_empty() && early_redirect.is_none() {
+            if assigns.is_empty() {
+                self.add_error(format_args!(
+                    "expected a command or assignment but got: {}",
+                    bstr::BStr::new(self.peek().as_human_readable(self.strpool))
+                ));
+                return Err(ParseError::Expected.into());
+            }
+            return Ok(ast::CmdOrAssigns::Assigns(assigns.into_bump_slice()));
+        }
+        let parsed_redirect = match early_redirect {
+            Some(redirect) => redirect,
+            None => self.parse_redirect()?,
+        };
 
         Ok(ast::CmdOrAssigns::Cmd(ast::Cmd {
             assigns: assigns.into_bump_slice(),
@@ -2599,7 +2608,9 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                                 break 'escaped;
                             }
                             let snapshot = self.make_snapshot();
-                            if let Some(redirect) = self.eat_redirect(input) {
+                            if let Some(redirect) = self.eat_redirect(input)
+                                && !self.is_in_assignment()
+                            {
                                 self.break_word(AddDelimiter::AfterText);
                                 self.tokens.push(Token::Redirect(redirect));
                                 fell_through = true;
@@ -2979,6 +2990,39 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
         } else {
             None
         }
+    }
+
+    /// Whether the word before the current character starts with `NAME=`. The digit of `A=1>file` is its value.
+    fn is_in_assignment(&self) -> bool {
+        let mut first = Token::Text(TextRange {
+            start: self.word_start,
+            end: self.j,
+        });
+        let mut depth = 0;
+        for &token in self.tokens.iter().rev() {
+            match token.tag() {
+                TokenTag::CmdSubstEnd => depth += 1,
+                TokenTag::CmdSubstBegin if depth > 0 => depth -= 1,
+                _ if depth > 0 => {}
+                TokenTag::Var
+                | TokenTag::VarArgv
+                | TokenTag::Text
+                | TokenTag::SingleQuotedText
+                | TokenTag::DoubleQuotedText
+                | TokenTag::BraceBegin
+                | TokenTag::Comma
+                | TokenTag::BraceEnd
+                | TokenTag::Asterisk
+                | TokenTag::DoubleAsterisk => {}
+                _ => break,
+            }
+            first = token;
+        }
+        let Token::Text(range) = first else {
+            return false;
+        };
+        let text = &self.strpool[range.start as usize..range.end as usize];
+        has_eq_sign(text).is_some_and(|eq| is_valid_var_name(&text[..eq as usize]))
     }
 
     /// A command substitution can be put in a word, so the last word of its body needs a delimiter.

@@ -2297,6 +2297,16 @@ describe("deno_task", () => {
         .stdout("1\n")
         .fileEquals("out.txt", "")
         .runAsTest("creates the file");
+      TestBuilder.command`A=1 > out.txt B=2 echo hi; echo [$A$B]`
+        .quiet()
+        .stdout("[]\n")
+        .fileEquals("out.txt", "hi\n")
+        .runAsTest("is the redirect of a command after it");
+      TestBuilder.command`A=1>out.txt; B=x12>>out.txt; C="q"$A${{ raw: "`echo 3`" }}2>>out.txt; echo $A $B $C`
+        .quiet()
+        .stdout("1 x12 q132\n")
+        .fileEquals("out.txt", "")
+        .runAsTest("leaves a digit in the value");
       TestBuilder.command`A=1 < missing.txt || echo $A`
         .quiet()
         .ensureTempDir()

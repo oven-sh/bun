@@ -10,7 +10,9 @@
 // The executable mapping is replaced with a copy we hold a writable alias to,
 // so the signal handler can restore an instruction without a writable+executable
 // page. Linux uses a memfd; macOS promotes the mapping to COW and remaps a
-// writable view of the same pages.
+// writable view of the same pages. An executable has as many such mappings as
+// it has stretches of code: one in bun, one per kept part in an executable bun
+// wrote with parts of itself left out (--aot, --trim).
 //
 // The record is an mmap(MAP_SHARED) window over the output file so it survives
 // whatever exit path the traced program takes. Layout: five header words then
@@ -80,7 +82,6 @@ typedef uint32_t insn_t;
 #define BREAKPOINT ((insn_t)0xd4200000) // BRK #0
 #endif
 
-#define MAX_REGIONS 8
 #define STARTS_HEADER_WORDS 3 // u64 magic, version, count
 #define TRACE_HEADER_WORDS 5  // u64 magic, version, slide, starts, count
 #define STARTS_MAGIC UINT64_C(0x4e55425354525453) // "STRTSBUN" little-endian
@@ -89,10 +90,13 @@ typedef uint32_t insn_t;
 
 typedef int (*sigaction_fn)(int, const struct sigaction *, struct sigaction *);
 
-static struct {
+// One per stretch of code. bun has one; an executable bun wrote with parts of
+// itself left out (--aot, --trim) has one per part it kept, and one for the
+// program's own code.
+static struct region {
     uintptr_t start, end;
     uint8_t *rw; // same bytes, writable
-} regions[MAX_REGIONS];
+} *regions = NULL;
 static int region_count = 0;
 
 static uintptr_t slide = 0;
@@ -313,9 +317,11 @@ static int find_image(struct dl_phdr_info *info, size_t _sz, void *_data)
     if (info->dlpi_name[0] != '\0') return 0; // the main executable has no name here
     slide = (uintptr_t)info->dlpi_addr;
     long page = sysconf(_SC_PAGESIZE);
+    regions = calloc(info->dlpi_phnum, sizeof *regions);
+    if (!regions) return 1;
     for (ElfW(Half) i = 0; i < info->dlpi_phnum; i++) {
         const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
-        if (ph->p_type != PT_LOAD || !(ph->p_flags & PF_X) || region_count == MAX_REGIONS) continue;
+        if (ph->p_type != PT_LOAD || !(ph->p_flags & PF_X)) continue;
         uintptr_t start = slide + (uintptr_t)ph->p_vaddr;
         regions[region_count].start = page_align_down(start, (uintptr_t)page);
         regions[region_count].end = page_align_up(start + (uintptr_t)ph->p_memsz, (uintptr_t)page);
@@ -351,44 +357,27 @@ static int remap_executable(void)
     return 0;
 }
 #else
-static int remap_executable(void)
+/**
+ * `__TEXT`, or `__TEXT.<n>`: an executable bun wrote with parts of itself left
+ * out (--aot, --trim) has one segment per part of __TEXT it kept, named so.
+ */
+static int is_text_segment(const struct segment_command_64 *seg)
 {
-    uintptr_t seg_start = 0, seg_end = 0; // page-aligned __TEXT, the span we remap
-    long page = sysconf(_SC_PAGESIZE);
-    uint32_t count = _dyld_image_count();
-    for (uint32_t i = 0; i < count; i++) {
-        const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(i);
-        if (!mh || mh->magic != MH_MAGIC_64 || mh->filetype != MH_EXECUTE) continue;
-        slide = (uintptr_t)_dyld_get_image_vmaddr_slide(i);
-        const uint8_t *lc = (const uint8_t *)(mh + 1);
-        for (uint32_t c = 0; c < mh->ncmds; c++) {
-            const struct load_command *cmd = (const struct load_command *)lc;
-            if (cmd->cmd == LC_SEGMENT_64) {
-                const struct segment_command_64 *seg = (const struct segment_command_64 *)cmd;
-                // The __TEXT segment holds the Mach-O header and read-only
-                // sections alongside __text; nm lists __mh_execute_header as T,
-                // and patching it replaces the magic number dyld re-reads. Only
-                // the __text section is code.
-                if (strncmp(seg->segname, SEG_TEXT, sizeof seg->segname) != 0) {
-                    lc += cmd->cmdsize;
-                    continue;
-                }
-                seg_start = page_align_down(slide + (uintptr_t)seg->vmaddr, (uintptr_t)page);
-                seg_end = page_align_up(slide + (uintptr_t)seg->vmaddr + (uintptr_t)seg->vmsize, (uintptr_t)page);
-                const struct section_64 *sect = (const struct section_64 *)(seg + 1);
-                for (uint32_t s = 0; s < seg->nsects; s++) {
-                    if (strncmp(sect[s].sectname, SECT_TEXT, sizeof sect[s].sectname) != 0) continue;
-                    regions[region_count].start = slide + (uintptr_t)sect[s].addr;
-                    regions[region_count].end = regions[region_count].start + (uintptr_t)sect[s].size;
-                    region_count++;
-                }
-            }
-            lc += cmd->cmdsize;
-        }
-        break;
-    }
-    if (!region_count) return -1;
+    size_t n = strlen(SEG_TEXT);
+    return strncmp(seg->segname, SEG_TEXT, n) == 0 && (seg->segname[n] == '\0' || seg->segname[n] == '.');
+}
 
+static int is_text_section(const struct section_64 *sect)
+{
+    return strncmp(sect->sectname, SECT_TEXT, sizeof sect->sectname) == 0;
+}
+
+/**
+ * Gives the regions `first` to `region_count`, all inside the segment at
+ * [seg_start, seg_end), a writable view of the same pages.
+ */
+static int alias_segment(uintptr_t seg_start, uintptr_t seg_end, int first)
+{
     // VM_PROT_COPY promotes the file-backed pages to anonymous COW copies we
     // can write. RWX is refused on __TEXT even with COPY (maxprot stays r-x),
     // so the segment goes RW while the alias is set up — this code is in the
@@ -410,8 +399,53 @@ static int remap_executable(void)
     if (mach_vm_protect(mach_task_self(), seg_start, n, FALSE, VM_PROT_READ | VM_PROT_EXECUTE) != KERN_SUCCESS)
         return -1;
     if (!ok) return -1;
-    for (int i = 0; i < region_count; i++) regions[i].rw = (uint8_t *)alias + (regions[i].start - seg_start);
+    for (int i = first; i < region_count; i++) regions[i].rw = (uint8_t *)alias + (regions[i].start - seg_start);
     return 0;
+}
+
+static int remap_executable(void)
+{
+    long page = sysconf(_SC_PAGESIZE);
+    uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count; i++) {
+        const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(i);
+        if (!mh || mh->magic != MH_MAGIC_64 || mh->filetype != MH_EXECUTE) continue;
+        slide = (uintptr_t)_dyld_get_image_vmaddr_slide(i);
+
+        // A region per __text section, so count them first.
+        size_t sections = 0;
+        const uint8_t *lc = (const uint8_t *)(mh + 1);
+        for (uint32_t c = 0; c < mh->ncmds; c++, lc += ((const struct load_command *)lc)->cmdsize) {
+            const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+            if (seg->cmd == LC_SEGMENT_64 && is_text_segment(seg)) sections += seg->nsects;
+        }
+        regions = calloc(sections ? sections : 1, sizeof *regions);
+        if (!regions) return -1;
+
+        lc = (const uint8_t *)(mh + 1);
+        for (uint32_t c = 0; c < mh->ncmds; c++, lc += ((const struct load_command *)lc)->cmdsize) {
+            const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+            // A __TEXT segment holds the Mach-O header and read-only sections
+            // alongside __text; nm lists __mh_execute_header as T, and patching
+            // it replaces the magic number dyld re-reads. Only the __text
+            // section is code.
+            if (seg->cmd != LC_SEGMENT_64 || !is_text_segment(seg)) continue;
+            int first = region_count;
+            const struct section_64 *sect = (const struct section_64 *)(seg + 1);
+            for (uint32_t s = 0; s < seg->nsects; s++) {
+                if (!is_text_section(&sect[s])) continue;
+                regions[region_count].start = slide + (uintptr_t)sect[s].addr;
+                regions[region_count].end = regions[region_count].start + (uintptr_t)sect[s].size;
+                region_count++;
+            }
+            if (region_count == first) continue;
+            uintptr_t seg_start = page_align_down(slide + (uintptr_t)seg->vmaddr, (uintptr_t)page);
+            uintptr_t seg_end = page_align_up(slide + (uintptr_t)seg->vmaddr + (uintptr_t)seg->vmsize, (uintptr_t)page);
+            if (alias_segment(seg_start, seg_end, first) != 0) return -1;
+        }
+        break;
+    }
+    return region_count ? 0 : -1;
 }
 #endif
 

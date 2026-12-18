@@ -15,7 +15,8 @@
  *
  * `--exe` is the application: an executable made by `bun build --compile` with
  * the bun in `--build-dir`, whose `bun-profile` supplies the symbols (a
- * compiled executable has bun's code at bun's addresses). The command after
+ * compiled executable has bun's code at bun's addresses, and with `--aot` or
+ * `--trim` the parts of it that it keeps). The command after
  * `--` is whatever drives a session; each `{}` in it is replaced by the path of
  * a launcher that starts the application under the tracer. The application may
  * re-execute itself: every process running that same executable is traced
@@ -38,9 +39,10 @@ import {
   flagValue,
   hostObjectFormat,
   KILL_GRACE_MS,
+  matchCode,
   readTextSymbols,
   readTrace,
-  sameCode,
+  startsIn,
   withScratch,
   writeStarts,
 } from "./generate.ts";
@@ -109,7 +111,8 @@ export async function traceHints(options: HintOptions): Promise<{ count: number;
   const profile = resolve(options.profile);
   const exe = resolve(options.exe);
   for (const path of [profile, exe]) if (!existsSync(path)) throw new Error(`${path} not found`);
-  if (!sameCode(profile, exe)) {
+  const match = matchCode(profile, exe);
+  if (match.kind === "different") {
     throw new Error(`${basename(exe)} was not compiled with the bun that ${profile} is the profile of`);
   }
   if (!options.command.some(arg => arg.includes("{}"))) {
@@ -120,10 +123,7 @@ export async function traceHints(options: HintOptions): Promise<{ count: number;
     const tracer = buildTracerLibrary(scratch);
     const symbols = readTextSymbols(profile);
     const starts = join(scratch, "starts.bin");
-    writeStarts(
-      starts,
-      [...symbols.keys()].sort((a, b) => a - b),
-    );
+    writeStarts(starts, startsIn(match, symbols)!);
     const traces = join(scratch, "traces");
     mkdirSync(traces);
 

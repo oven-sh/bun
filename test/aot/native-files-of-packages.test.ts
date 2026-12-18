@@ -101,6 +101,30 @@ describe.skipIf(isWindows)("native files of packages", () => {
     120_000,
   );
 
+  test.skipIf(!!without("C compiler")).each([
+    ["src/main.cjs", []],
+    ["src/main.cjs", ["--aot-allow-code-from-disk"]],
+    ["src/bin/main.cjs", []],
+    ["packages/program/src/main.cjs", []],
+  ])(
+    "an addon that another package finds lies above the folder of %s %j",
+    async (entryPoint, flags) => {
+      using dir = tempDir("aot-addon-above-entry-point", {
+        ...loaders,
+        [`app/${entryPoint}`]: `console.log(require("numbers").add(40, 2));\n`,
+        "app/node_modules/numbers/package.json": manifest("numbers"),
+        "app/node_modules/numbers/lib/index.js": `module.exports = require("finds-by-list")("numbers.node", __filename);\n`,
+      });
+      const folder = join(String(dir), "app/node_modules/numbers/build/Release");
+      mkdirSync(folder, { recursive: true });
+      await compileC(String(dir), join(folder, "numbers.node"), addonSource);
+      const { plain, compiled } = await bothWays(String(dir), `./${entryPoint}`, ...flags);
+      expect(plain).toEqual({ stdout: "42\n", stderr: "", exitCode: 0 });
+      expect(compiled).toEqual(plain);
+    },
+    120_000,
+  );
+
   test.skipIf(!!without("C compiler") || !isLinux)(
     "a library beside an addon",
     async () => {

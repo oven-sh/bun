@@ -3796,7 +3796,7 @@ fn write_string_to_file_fast<const NEEDS_OPEN: bool>(
     // if it's a file descriptor, we assume they want manual control over that behavior
     scopeguard::defer! {
         if truncate.get() {
-            let _ = bun_sys::ftruncate(file.fd(), i64::try_from(written.get()).expect("int cast"));
+            bun_sys::cut_to_written(file.fd(), written.get() as u64);
         }
     }
 
@@ -3899,7 +3899,7 @@ fn write_bytes_to_file_fast<const NEEDS_OPEN: bool>(
     }
 
     if truncate {
-        let _ = bun_sys::ftruncate(file.fd(), i64::try_from(written).expect("int cast"));
+        bun_sys::cut_to_written(file.fd(), written as u64);
     }
 
     Some(JSPromise::resolved_promise_value(

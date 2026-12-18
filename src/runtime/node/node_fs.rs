@@ -6652,9 +6652,7 @@ impl NodeFS {
         if (args.flag.as_int() & sys::O::TRUNC) != 0
             && matches!(args.file, PathOrFileDescriptor::Path(_))
         {
-            // If this errors, we silently ignore it.
-            // Not all files are seekable (and thus, not all files can be truncated).
-            let _ = sys::ftruncate(file.fd(), (written as u64 & ((1u64 << 63) - 1)) as i64);
+            sys::cut_to_written(file.fd(), written as u64);
         }
 
         if let Some(err) = write_err {
@@ -8461,7 +8459,7 @@ impl CopyDest {
 #[cfg(unix)]
 impl Drop for CopyDest {
     fn drop(&mut self) {
-        let _ = sys::ftruncate(self.file.fd(), (self.wrote & ((1u64 << 63) - 1)) as i64);
+        sys::cut_to_written(self.file.fd(), self.wrote);
         let _ = sys::fchmod(self.file.fd(), self.mode);
     }
 }

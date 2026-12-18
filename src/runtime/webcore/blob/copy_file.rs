@@ -397,7 +397,7 @@ impl CopyFile {
             read_write_loop_capped(src, dest, cap, &mut copied)?;
         }
         if self.opens_destination() {
-            let _ = bun_sys::ftruncate(dest, copied as i64);
+            bun_sys::cut_to_written(dest, copied as u64);
         }
         Ok(copied)
     }

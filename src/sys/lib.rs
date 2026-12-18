@@ -6253,6 +6253,20 @@ pub fn write_nowait(fd: Fd, buf: &[u8]) -> Maybe<Option<usize>> {
     }
 }
 
+/// For a file that was opened without `O_TRUNC` and written from its start: nothing of what it held stays behind `written`.
+///
+/// Not every file can be resized, so an error is ignored.
+pub fn cut_to_written(fd: Fd, written: u64) {
+    let size = (written & i64::MAX as u64) as i64;
+    // Most files have the size already. Resizing one that has grown keeps the caller waiting on XFS until its data is on
+    // the disk. Where nothing was written the call is made anyway: it sets the time of the change, as `O_TRUNC` does.
+    #[cfg(unix)]
+    if size > 0 && fstat(fd).is_ok_and(|stat| stat.st_size == size) {
+        return;
+    }
+    let _ = ftruncate(fd, size);
+}
+
 /// `fallocate(fd, 0, offset, len)` on Linux, result discarded; no-op elsewhere.
 pub fn preallocate_file(
     fd: FdNative,

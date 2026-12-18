@@ -251,6 +251,7 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
     }
 
     /// See `keep_unnamed`.
+    #[inline(always)]
     fn substitute_in_named_value(
         &mut self,
         value: &mut Expr,

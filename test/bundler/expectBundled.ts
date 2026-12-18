@@ -445,7 +445,7 @@ export interface BundlerTestRunOptions {
   stderr?: string;
   /** partial match stdout (toContain()) */
   partialStdout?: string;
-  /** match exact error message, example "ReferenceError: bar is not defined" */
+  /** text that the error must contain (equal, with `errorLineMatch`), example "ReferenceError: bar is not defined" */
   error?: string;
   /**
    * for extra confidence the error is correctly tested for, a regex for the line it was
@@ -620,6 +620,13 @@ function expectBundled(
   // This is a sanity check that protects against bad copy pasting.
   if (testsRan.has(id)) {
     throw new Error(`expectBundled("${id}", ...) was called twice. Check your tests for bad copy+pasting.`);
+  }
+
+  if (bundleErrors && onAfterBundle) {
+    throw new Error(`expectBundled("${id}", ...): onAfterBundle never runs with bundleErrors. Use onAfterApiBundle.`);
+  }
+  if (onAfterApiBundle && resolveBackend(opts) !== "api") {
+    throw new Error(`expectBundled("${id}", ...): onAfterApiBundle only runs with backend: "api".`);
   }
 
   // Resolve defaults for options and some related things
@@ -952,8 +959,8 @@ function expectBundled(
               reactCompiler && "--react-compiler",
               reactFastRefresh && "--react-fast-refresh",
               outbase && `--root=${outbase}`,
-              banner && `--banner="${banner}"`, // TODO: --banner-css=*
-              footer && `--footer="${footer}"`,
+              banner && `--banner=${banner}`, // TODO: --banner-css=*
+              footer && `--footer=${footer}`,
               ignoreDCEAnnotations && `--ignore-dce-annotations`,
               emitDCEAnnotations && `--emit-dce-annotations`,
               deprecatedNamespaceObjectSetters !== undefined &&
@@ -1509,7 +1516,7 @@ for (const [key, blob] of build.outputs) {
           }
 
           throw new Error("Bundle Failed\n" + [...allErrors].map(formatError).join("\n"));
-        } else if (expectedErrors && expectedErrors.length > 0) {
+        } else if (expectedErrors) {
           throw new Error("Errors were expected while bundling:\n" + expectedErrors.map(formatError).join("\n"));
         }
       } else {
@@ -1691,12 +1698,9 @@ for (const [key, blob] of build.outputs) {
 
       if (assertNotPresent) {
         for (const [key, value] of Object.entries(assertNotPresent)) {
-          const filepath = path.join(root, key);
-          if (existsSync(filepath)) {
-            const strings = Array.isArray(value) ? value : [value];
-            for (const str of strings) {
-              if (api.readFile(key).includes(str)) throw new Error(`Expected ${key} to not contain "${str}"`);
-            }
+          const strings = Array.isArray(value) ? value : [value];
+          for (const str of strings) {
+            if (api.readFile(key).includes(str)) throw new Error(`Expected ${key} to not contain "${str}"`);
           }
         }
       }
@@ -1929,6 +1933,9 @@ for (const [key, blob] of build.outputs) {
             );
           }
 
+          const withoutCodeFrames = stderr.toUnixString().replace(/^ *\d+ \|.*\n/gm, "");
+          expect(withoutCodeFrames).toContain(run.error);
+
           if (run.errorLineMatch) {
             // in order to properly analyze the error, we have to look backwards on stderr. this approach
             // most definitely can be improved but it works fine here.
@@ -1968,12 +1975,10 @@ for (const [key, blob] of build.outputs) {
               }
             }
           }
+        } else if (run.exitCode) {
+          expect(exitCode).toBe(run.exitCode);
         } else if (!success) {
-          if (run.exitCode) {
-            expect([exitCode, signalCode]).toEqual([run.exitCode, undefined]);
-          } else {
-            throw new Error(prefix + "Runtime failed\n" + stdout!.toUnixString() + "\n" + stderr!.toUnixString());
-          }
+          throw new Error(prefix + "Runtime failed\n" + stdout!.toUnixString() + "\n" + stderr!.toUnixString());
         }
 
         if (run.validate) {

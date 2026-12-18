@@ -1626,9 +1626,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     loc: stmt.loc,
                 });
                 return;
-            } else if block_stmts.len() == 1 && !statement_cares_about_scope(&block_stmts[0]) {
+            } else if let [only] = block_stmts
+                && !statement_cares_about_scope(only)
+            {
                 // Unwrap blocks containing a single statement
-                stmts.push(block_stmts[0]);
+                stmts.push(*only);
                 return;
             }
         }

@@ -271,11 +271,7 @@ mod host {
                 .len()
                 .min(Self::MAX_SHEBANG_INPUT_LENGTH)];
 
-            if contents.len() < 3 {
-                return Self::parse_from_bin_path(bin_path);
-            }
-
-            if contents[0] != b'#' || contents[1] != b'!' {
+            if !matches!(contents, [b'#', b'!', _, ..]) {
                 return Self::parse_from_bin_path(bin_path);
             }
 

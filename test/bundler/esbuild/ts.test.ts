@@ -460,6 +460,7 @@ describe("bundler", () => {
         assert.strictEqual(FooB[FooB], 'Z', 'b.ts Foo[Foo]')
       `,
     },
+    run: { file: "/test.js" },
   });
   itBundled("ts/MinifyNestedEnum", {
     files: {
@@ -476,7 +477,7 @@ describe("bundler", () => {
     },
     runtimeFiles: {
       "/test.js": /* js */ `
-        import {foo as fooA} from './out/a.edited.js'
+        import {Foo as fooA} from './out/a.edited.js'
         import {foo as fooB} from './out/b.js'
         import assert from 'assert';
         const S = Symbol('S')
@@ -484,7 +485,7 @@ describe("bundler", () => {
         const FooB = fooB(S)
         assert.strictEqual(FooA.A, 0, 'a.ts Foo.A')
         assert.strictEqual(FooA.B, 1, 'a.ts Foo.B')
-        assert.strictEqual(FooA.C, Foo, 'a.ts Foo.C')
+        assert.strictEqual(FooA.C, FooA, 'a.ts Foo.C')
         assert.strictEqual(FooA.D, S, 'a.ts Foo.D')
         assert.strictEqual(FooA[0], 'A', 'a.ts Foo[0]')
         assert.strictEqual(FooA[1], 'B', 'a.ts Foo[1]')
@@ -500,6 +501,7 @@ describe("bundler", () => {
         assert.strictEqual(FooB[S], 'W', 'b.ts Foo[S]')
       `,
     },
+    run: { file: "/test.js" },
   });
   itBundled("ts/MinifyNestedEnumNoLogicalAssignment", {
     files: {
@@ -569,6 +571,7 @@ describe("bundler", () => {
     },
     runtimeFiles: {
       "/test.js": /* js */ `
+        import assert from 'assert';
         let called = false;
         globalThis.foo = (a, b) => called = true;
         await import('./out/a.edited.js');
@@ -578,6 +581,7 @@ describe("bundler", () => {
         assert(called, 'foo should be called from b.ts');
       `,
     },
+    run: { file: "/test.js" },
   });
   itBundled("ts/MinifyNamespaceNoLogicalAssignment", {
     files: {
@@ -674,7 +678,7 @@ describe("bundler", () => {
             this.hello = 3;
           }
         };
-        const {Foo} = await import('./entry.js');
+        const {Foo} = await import('./out.js');
         import assert from 'assert';
         const instance = new Foo();
         console.log(instance.foo, instance.bar, instance.hello);
@@ -1973,6 +1977,7 @@ describe("bundler", () => {
     },
     bundling: false,
     useDefineForClassFields: true,
+    dce: true,
   });
   itBundled("ts/ImportMTS", {
     files: {
@@ -2071,9 +2076,10 @@ describe("bundler", () => {
       "/test.js": /* js */ `
         import assert from 'assert'
         const m = (await import('./out.js')).x
-        assert(m.x === m.z, "it worked")
+        assert(m.y && m.y === m.z, "it worked")
       `,
     },
+    run: { file: "/test.js" },
   });
   itBundled("ts/SiblingNamespaceFunction", {
     files: {
@@ -2088,9 +2094,10 @@ describe("bundler", () => {
       "/test.js": /* js */ `
         import assert from 'assert'
         const m = (await import('./out.js')).x
-        assert(m.x === m.z, "it worked worked")
+        assert(m.y && m.y === m.z, "it worked worked")
       `,
     },
+    run: { file: "/test.js" },
   });
   itBundled("ts/SiblingNamespaceClass", {
     files: {
@@ -2105,9 +2112,10 @@ describe("bundler", () => {
       "/test.js": /* js */ `
         import assert from 'assert'
         const m = (await import('./out.js')).x
-        assert(m.x === m.z, "it worked worked")
+        assert(m.y && m.y === m.z, "it worked worked")
       `,
     },
+    run: { file: "/test.js" },
   });
   itBundled("ts/SiblingNamespaceNamespace", {
     files: {
@@ -2122,9 +2130,10 @@ describe("bundler", () => {
       "/test.js": /* js */ `
         import assert from 'assert'
         const m = (await import('./out.js')).x
-        assert(m.x === m.z, "it worked worked")
+        assert(m.y && m.y === m.z, "it worked worked")
       `,
     },
+    run: { file: "/test.js" },
   });
   itBundled("ts/SiblingNamespaceEnum", {
     files: {
@@ -2139,10 +2148,11 @@ describe("bundler", () => {
       "/test.js": /* js */ `
         import assert from 'assert'
         const m = (await import('./out.js')).x
-        assert(m.x === m.z, "it worked.ts worked")
+        assert(m.y && m.y === m.z, "it worked.ts worked")
       `,
     },
     minifySyntax: false, // intentionally disabled. enum inlining always happens
+    run: { file: "/test.js" },
   });
   itBundled("ts/SiblingEnum", {
     files: {
@@ -2442,16 +2452,30 @@ describe("bundler", () => {
     files: {
       "/entry.ts": /* ts */ `
         import { E } from './enums'
-        console.log({ [E.Name]: 0, [E.One]: 0, [E.Negative]: 0, [E.Proto]: 0, [E.One + 1]: 0 }, class { [E.Name]() {} [E.One] = 0; [E.Hash] = 0 })
+        console.log({ [E.Name]: 0, [E.One]: 0, [E.Negative]: 0, [E.Proto]: 0, [E.One + 1]: 0 }, class { [E.Name]() {} [E.One] = 0 })
       `,
-      "/enums.ts": `export enum E { Name = 'a', One = 1, Negative = -1, Proto = '__proto__', Hash = '#constructor' }`,
+      "/enums.ts": `export enum E { Name = 'a', One = 1, Negative = -1, Proto = '__proto__' }`,
+    },
+    minifySyntax: true,
+    minifyWhitespace: true,
+    onAfterBundle(api) {
+      api.expectFile("/out.js").toBe(`console.log({a:0,1:0,[-1]:0,["__proto__"]:0,[1+1]:0},class{a(){}1=0});\n`);
+    },
+  });
+  itBundled("ts/EnumCrossModuleInliningSpecialClassKeys", {
+    files: {
+      "/entry.ts": /* ts */ `
+        import { E } from './enums'
+        console.log(class { [E.Constructor]() {} static [E.Prototype]() {} [E.Hash] = 0 })
+      `,
+      "/enums.ts": `export enum E { Constructor = 'constructor', Prototype = 'prototype', Hash = '#constructor' }`,
     },
     minifySyntax: true,
     minifyWhitespace: true,
     onAfterBundle(api) {
       api
         .expectFile("/out.js")
-        .toBe(`console.log({a:0,1:0,[-1]:0,["__proto__"]:0,[1+1]:0},class{a(){}1=0;["#constructor"]=0});\n`);
+        .toBe(`console.log(class{["constructor"](){}static["prototype"](){}["#constructor"]=0});\n`);
     },
   });
   itBundled("ts/EnumCrossModuleInliningReExport", {
@@ -2529,6 +2553,7 @@ describe("bundler", () => {
         "e.x",
       ]);
     },
+    dce: true,
   });
   itBundled("ts/EnumExportClause", {
     files: {

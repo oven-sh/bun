@@ -526,7 +526,7 @@ fn start_with_first_script(
     Some(entry_points)
 }
 
-fn real_file_path(path: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn real_file_path(path: &[u8]) -> Option<Vec<u8>> {
     let mut buffer = bun_paths::path_buffer_pool::get();
     let real_path = bun_sys::realpath(&Path::from(path), &mut buffer).ok()?;
     Some(real_path.to_vec())

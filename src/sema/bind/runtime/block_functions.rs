@@ -5,7 +5,7 @@ use super::declaration_kinds::{
 };
 use super::declarations::{Declarations, append_symbol, is_var_scope};
 use super::lookup::COMMONJS_VARIABLES;
-use super::{AnnexBFunction, Binding, BindingKind, CodeUnit};
+use super::{AnnexBFunction, Binding, BindingKind, CodeUnit, ParameterVarCopy};
 use crate::atom::known;
 use crate::bind::{
     BoundBuilder, ClassOwner, Decl, FnOwner, ScopeId, ScopeKind, SymFlags, SymbolId,
@@ -194,17 +194,34 @@ impl Declarations<'_, '_> {
         if name == known::arguments
             && let Some(owner) = self.find_owner_of_arguments(scope, symbol)
         {
-            return Some(Binding::Arguments(owner));
+            return Some(match owner {
+                CodeUnit::Function(function) if self.has_body_variables(scope) => {
+                    let variable = self.append_hoisted_variable(f, scope);
+                    let copies = &mut self.bound.runtime.declarations.parameter_var_copies;
+                    copies.push(ParameterVarCopy {
+                        function,
+                        parameter: SymbolId::NONE,
+                        variable,
+                    });
+                    Binding::Symbol(variable)
+                }
+                owner => Binding::Arguments(owner),
+            });
         }
         if let Some(symbol) = symbol {
             return (!is_wrapper_parameter && !self.blocks_annex_b_var(symbol))
                 .then(|| Binding::Symbol(self.bound.exported_value(symbol)));
         }
+        let variable = self.append_hoisted_variable(f, scope);
+        (!is_wrapper_parameter).then_some(Binding::Symbol(variable))
+    }
+
+    fn append_hoisted_variable(&mut self, f: FnId, scope: ScopeId) -> SymbolId {
         let (decl, kind) = (Decl::Fn(f), DeclarationKind::Var);
         let flags = SymFlags::FUNCTION_SCOPED_VARIABLE;
         let declaration = Declaration { decl, kind };
-        let variable = self.append_binding(scope, name, flags, BindingKind::Var, declaration);
-        (!is_wrapper_parameter).then_some(Binding::Symbol(variable))
+        let name = self.hir[f].name;
+        self.append_binding(scope, name, flags, BindingKind::Var, declaration)
     }
 
     pub(super) fn create_class_bindings(&mut self) {

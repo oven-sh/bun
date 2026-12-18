@@ -229,6 +229,15 @@ fn write_product(
         &build.files_for_file_system,
         &mut build.output_files,
     )?;
+    if let Some(modules) = &mut build.modules {
+        modules.add_files(list_sources(
+            &build.output_files,
+            // `write_executable()` puts it in on Windows alone.
+            (request.executable.windows.icon.as_deref()).filter(|_| cfg!(windows)),
+            &build.working_directory,
+            build.preserves_symlinks,
+        ));
+    }
     let mut entry_points = pair_entry_points(
         &build.entry_points,
         build.engine.entry_module_ids(),
@@ -621,6 +630,45 @@ fn build_program(
     })
 }
 
+/// The files whose bytes the executable holds, by their paths from the working directory, with their sizes.
+fn list_sources(
+    output_files: &[OutputFile],
+    icon: Option<&[u8]>,
+    working_directory: &[u8],
+    preserves_symlinks: bool,
+) -> Vec<(Vec<u8>, u64)> {
+    let describe = |path: &[u8], size: Option<usize>| {
+        let real_path = (!preserves_symlinks).then(|| real_path(path)).flatten();
+        let path = real_path.as_deref().unwrap_or(path);
+        let stat = bun_sys::stat(&ZBox::from_bytes(path));
+        let stated = stat.ok().map(|it| it.st_size as u64);
+        let size = stated.or_else(|| size.map(|it| it as u64))?;
+        let name = Path::relative(working_directory, path).into_portable();
+        Some((name.to_vec(), size))
+    };
+    let icon = icon.map(|path| Path::resolve(&[working_directory, path]).to_vec());
+    let mut sources: Vec<(Vec<u8>, u64)> = Vec::new();
+    sources.extend(icon.and_then(|path| describe(&path, None)));
+    let assets = output_files.iter();
+    let assets = assets.filter(|it| it.output_kind == options::OutputKind::Asset);
+    for file in assets {
+        if let Some(name) = &file.plugin_module {
+            sources.push((name.to_vec(), file.size as u64));
+            continue;
+        }
+        let of_module = (!file.src_path.is_empty()).then_some(&file.src_path[..]);
+        for path in file.asset_paths.iter().map(|it| &it[..]).chain(of_module) {
+            let path = Path::resolve(&[working_directory, path]).to_vec();
+            // It may be gone by now.
+            sources.extend(describe(&path, Some(file.size)));
+            if file.includes_database_log {
+                sources.extend(describe(&[&path[..], b"-wal"].concat(), None));
+            }
+        }
+    }
+    sources
+}
+
 /// Returns `CompiledProgram::assets_named_at_root` and `CompiledProgram::files_for_file_system_alone`.
 fn add_assets(
     request: &CompileRequest<'_, '_>,
@@ -889,7 +937,8 @@ fn add_data_files_under_root(
         if collect_compile_assets(core::slice::from_ref(data_file), b"", &mut files).is_err() {
             continue;
         }
-        if let Some(file) = files.pop().filter(is_read_as_by_bun_run) {
+        if let Some(mut file) = files.pop().filter(is_read_as_by_bun_run) {
+            file.asset_paths.push(data_file.clone());
             data.insert(spelled, file);
         }
     }
@@ -999,9 +1048,11 @@ fn add_data_files_under_root(
     fs_only_paths
 }
 
-/// The file of a compiled module is empty: `require()` and `import()` find the code.
+/// The file of a compiled module is empty: `require()` and `import()` find the code. An asset can be empty too, and then that is its text.
 fn has_no_text(file: &OutputFile) -> bool {
-    file.size == 0 && file.output_kind.is_file_in_standalone_mode()
+    file.size == 0
+        && file.output_kind != options::OutputKind::Asset
+        && file.output_kind.is_file_in_standalone_mode()
 }
 
 type ModulesWithoutText = std::collections::BTreeMap<Box<[u8]>, usize>;
@@ -1110,7 +1161,10 @@ fn add_assets_under_root(
             let contents = file.value.as_slice();
             if let Some(contents) = read_database_with_log(&path_on_disk, contents) {
                 file = asset_output_file(file.dest_path.into_vec(), contents);
+                file.includes_database_log = true;
             }
+            let source = Path::resolve(&[working_directory.as_bytes(), &path_on_disk]);
+            file.asset_paths.push(source.to_vec().into());
             if let Some(from_root) = &from_root {
                 let path_in_asset = file
                     .dest_path
@@ -1141,13 +1195,16 @@ fn add_assets_under_root(
                 continue;
             };
             // A native addon that a module has embedded stands at the path of its source already.
-            let is_same_file = earlier
-                .is_some_and(|index| output_files[index].value.as_slice() == file.value.as_slice());
-            if !is_same_file {
-                return Err(AssetError::Collides {
-                    asset: asset.clone(),
-                    path: file.dest_path,
-                });
+            match earlier {
+                Some(index) if output_files[index].value.as_slice() == file.value.as_slice() => {
+                    output_files[index].asset_paths.extend(file.asset_paths);
+                }
+                _ => {
+                    return Err(AssetError::Collides {
+                        asset: asset.clone(),
+                        path: file.dest_path,
+                    });
+                }
             }
         }
     }
@@ -1282,8 +1339,10 @@ fn add_assets_in_place(
     let mut real_path_buffer = bun_paths::path_buffer_pool::get();
     // What a module has embedded stands at the path of its source already.
     let mut embedded: std::collections::BTreeSet<Box<[u8]>> = Default::default();
-    let with_bytes = output_files.iter().filter(|file| file.size > 0);
-    embedded.extend(with_bytes.map(|file| file.dest_path.clone()));
+    let is_embedded =
+        |file: &&OutputFile| file.size > 0 || file.output_kind == options::OutputKind::Asset;
+    let embedded_files = output_files.iter().filter(is_embedded);
+    embedded.extend(embedded_files.map(|file| file.dest_path.clone()));
     let mut modules_without_text = modules_without_text(output_files);
     let mut added: std::collections::BTreeMap<Box<[u8]>, usize> = Default::default();
     for asset in assets {
@@ -1311,9 +1370,13 @@ fn add_assets_in_place(
             if embedded.contains(&written_dest[..]) {
                 continue;
             }
+            let source = [written_path.as_bytes(), path_in_asset].concat();
+            file.asset_paths.push(source.into());
             let at_real_path = (real_path != written_path.as_bytes()).then(|| {
                 let real_dest = graph_path(real_path, path_in_asset);
-                asset_output_file(real_dest, file.value.as_slice().to_vec())
+                let mut copy = asset_output_file(real_dest, file.value.as_slice().to_vec());
+                copy.asset_paths.clone_from(&file.asset_paths);
+                copy
             });
             file.dest_path = written_dest.into_boxed_slice();
             for file in at_real_path.into_iter().chain([file]) {

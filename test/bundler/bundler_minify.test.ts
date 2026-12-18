@@ -605,15 +605,27 @@ describe("bundler", () => {
         class B { constructor(b) {} field }
         class C { constructor(c) {} static method() {} field }
         class D { constructor(d) {} field; static seen = this.name }
-        for (const it of [A, B, C, D]) console.log(it.name, /\\((.*?)\\)/.exec(it)?.[1]);
-        console.log(D.seen, Object.keys(other).length);
+        class E { get; static seen = this.name; static constructor(x) {} ["constructor"](y) {} constructor(e) {} field }
+        class F { static instance; constructor(f) {} }
+        for (const it of [A, B, C, D, E, F]) console.log(it.name, /\\((.*?)\\)/.exec(it)?.[1]);
+        console.log(D.seen, E.seen, Object.keys(other).length);
       `,
-      "/other.js": `export class A {} export class B {} export class C {} export class D {}`,
+      "/other.js": `export class A {} export class B {} export class C {} export class D {} export class E {} export class F {}`,
     },
     keepNames: true,
     minifyWhitespace: true,
     target: "bun",
-    run: { stdout: "A undefined\nB b\nC c\nD d\nD 4" },
+    run: { stdout: "A undefined\nB b\nC c\nD d\nE x\nF f\nD E 6" },
+  });
+  itBundled("minify/KeepNamesEvaluatesComputedKeysInOrder", {
+    files: {
+      "/entry.js": /* js */ `
+        class Example { static [console.log("field")] = console.log(this.name); [console.log("method")]() {} }
+      `,
+    },
+    keepNames: true,
+    minifyIdentifiers: true,
+    run: { stdout: "field\nmethod\nExample" },
   });
   itBundled("minify/KeepNamesNoBundle", {
     files: { "/entry.js": keptNames },

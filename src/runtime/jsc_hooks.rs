@@ -2343,6 +2343,11 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 // RuntimeTranspilerCache hit: skip print.
                 if let Some(mut entry) = cache.entry.take() {
                     use bun_jsc::runtime_transpiler_cache::ModuleType as CacheModuleType;
+                    let system = if entry.metadata.module_type == CacheModuleType::Cjs {
+                        ModuleSystem::CommonJs
+                    } else {
+                        ModuleSystem::Esm
+                    };
                     // Register the cached sourcemap so error
                     // stacks remap to original positions even on a cache hit.
                     jsc_vm.source_mappings.put_mappings(
@@ -2350,6 +2355,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         bun_core::MutableString {
                             list: core::mem::take(&mut entry.sourcemap).into_vec(),
                         },
+                        system,
                     );
                     // Rebuild the cached ESM record for the
                     // isolation source-provider cache (same shape as
@@ -2363,11 +2369,6 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         )
                     } else {
                         None
-                    };
-                    let system = if entry.metadata.module_type == CacheModuleType::Cjs {
-                        ModuleSystem::CommonJs
-                    } else {
-                        ModuleSystem::Esm
                     };
                     // Node compile cache hook (transpiler-cache-hit path); must
                     // read `output_code` before it is consumed below. UTF-16
@@ -2467,7 +2468,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     });
                 printer.ctx.reset();
                 {
-                    let mapper = jsc_vm.source_map_handler(&cache);
+                    let mapper = jsc_vm.source_map_handler(&cache, system);
                     let print_result = jsc_vm.transpiler.get().print_with_source_map(
                         // The arena of the AST, not that of the VM's transpiler.
                         &arena_guard.1,
@@ -3904,6 +3905,15 @@ fn transpile_file<const DATA_ONLY: bool>(
         return ptr::null_mut();
     }
 
+    if !DATA_ONLY
+        && jsc_vm.use_isolation_source_provider_cache()
+        && lr.virtual_source.is_none()
+        && lr.loader.is_none_or(|it| it.is_java_script_like())
+    {
+        let files = &jsc_vm.module_loader.source_files;
+        files.note_load(_specifier.slice(), lr.path.text);
+    }
+
     let module_type = module_type_of(&lr.path, lr.package_json);
     let pkg_name: Option<&[u8]> = lr
         .package_json
@@ -4161,7 +4171,12 @@ pub(crate) fn transpile_as_loaded(
         flags: FetchFlags::Transpile,
         extra: &extra,
     };
-    transpile_source_code::<false>(jsc_vm, &args).ok()
+    let transpiled = transpile_source_code::<false>(jsc_vm, &args).ok()?;
+    if !transpiled.is_commonjs_module {
+        // The file has run, as compiled code.
+        jsc_vm.source_mappings.store_waiting(path);
+    }
+    Some(transpiled)
 }
 
 /// BunCompiledModules.cpp. An error of the class that `bun run` throws at the import of a file of data that its parser refuses, with the place that the parser named at the build. Empty where the build kept nothing under the path.
@@ -4474,26 +4489,17 @@ pub(crate) fn describe_unwritten_library(err: &bun_sys::Error) -> String {
         "{code}: {label}, {} '{}'. Bun writes the libraries of an executable to {} before it loads them. Set BUN_TMPDIR or TMPDIR to another folder",
         <&'static str>::from(err.syscall),
         bstr::BStr::new(&err.path),
-        name_folders_for_embedded_files(),
+        bstr::BStr::new(Fs::RealFS::tmpdir_path()),
     )
-}
-
-/// For the errors: where an executable writes what it embeds.
-fn name_folders_for_embedded_files() -> String {
-    let tmpdir = bstr::BStr::new(Fs::RealFS::tmpdir_path()).to_string();
-    #[cfg(windows)]
-    let tmpdir = match local_temporary_folder() {
-        Some(local) => format!("{tmpdir} or {}", bstr::BStr::new(local)),
-        None => tmpdir,
-    };
-    tmpdir
 }
 
 /// A process can't be started from a file in the executable: this one is written to the folder for temporary files.
 /// An error says where in `dest`. No other error of a spawn has that, and node:child_process knows it by this.
 pub(crate) fn write_embedded_program(path: &[u8]) -> bun_sys::Result<Option<bun_paths::Path>> {
     let graph = bun_standalone_graph::Graph::get_ref().filter(|_| bun_paths::is_absolute(path));
-    let Some(file) = graph.and_then(|graph| graph.find_library(path)) else {
+    let file = graph.and_then(|graph| graph.find_library(path));
+    // The code of the executable itself, as in `process.argv[1]`, is no program.
+    let Some(file) = file.filter(|file| !file.loader.is_javascript_like()) else {
         return Ok(None);
     };
     let extension = bun_paths::extension(path);
@@ -4512,7 +4518,7 @@ pub(crate) fn describe_unwritten_program(err: &bun_sys::Error) -> bun_jsc::Syste
     let message = format!(
         "{}. Bun writes the programs of an executable to {} before it starts them. Set BUN_TMPDIR or TMPDIR to another folder",
         described.message,
-        name_folders_for_embedded_files(),
+        bstr::BStr::new(Fs::RealFS::tmpdir_path()),
     );
     described.message = bun_core::String::clone_utf8(message.as_bytes());
     described
@@ -4733,55 +4739,30 @@ fn write_embedded_file(
     }
 }
 
-/// The drive or the share of the folder for temporary files may not keep who can access a folder. That of this one does.
-#[cfg(windows)]
-fn local_temporary_folder() -> Option<&'static [u8]> {
-    static FOLDER: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
-    let folder = FOLDER.get_or_init(|| {
-        let local_app_data = bun_sys::windows::query_local_app_data()?;
-        let local_app_data = bun_core::strings::to_utf8_alloc(&local_app_data);
-        let folder = bun_paths::Path::from_parts(&[&local_app_data[..], b"Temp"]).to_vec();
-        let _ = bun_sys::mkdir(&bun_core::ZBox::from_bytes(&folder), 0o700);
-        Some(folder)
-    });
-    folder.as_deref()
-}
-
 /// In the folder for temporary files, one that only this user can access. Where the usual name is taken, the process has its own.
-/// Where neither can be had, the same in the folder that Windows has for them.
 #[cfg(windows)]
 fn make_or_find_folder_for_embedded_files() -> bun_sys::Result<bun_paths::Path> {
     let tmpdir = Fs::RealFS::tmpdir_path();
-    let uid = extract_owner_uid();
-    let make_or_find_in = |parent: &[u8]| {
-        let in_parent = |name: String| {
-            bun_paths::Path::resolve(&[bun_core::top_level_dir(), parent, name.as_bytes()])
-        };
-        let folder = in_parent(format!(".bun-{uid}"));
-        // A relative one is in the working directory, where a folder of ours can have any author.
-        if bun_paths::is_absolute(parent) && make_or_find_private_folder(folder.as_bytes(), uid) {
-            return Ok(folder);
-        }
-        let folder_of_process = in_parent(format!(".bun-{uid}-{:x}", number_of_process()));
-        match make_or_find_private_folder(folder_of_process.as_bytes(), uid) {
-            true => Ok(folder_of_process),
-            false => Err(folder_of_process),
-        }
-    };
-    let in_tmpdir = Fs::FileSystem::get()
+    Fs::FileSystem::get()
         .tmpdir()
-        .map_err(|err| err.with_path(tmpdir))
-        .and_then(|_tmpdir| {
-            make_or_find_in(tmpdir).map_err(|folder_of_process| {
-                bun_sys::Error::from_code(bun_sys::E::EACCES, bun_sys::Tag::mkdir)
-                    .with_path(folder_of_process.as_bytes())
-            })
-        });
-    in_tmpdir.or_else(|err| {
-        local_temporary_folder()
-            .and_then(|local| make_or_find_in(local).ok())
-            .ok_or(err)
-    })
+        .map_err(|err| err.with_path(tmpdir))?;
+    let uid = extract_owner_uid();
+    let in_tmpdir = |name: String| {
+        bun_paths::Path::resolve(&[bun_core::top_level_dir(), tmpdir, name.as_bytes()])
+    };
+    let folder = in_tmpdir(format!(".bun-{uid}"));
+    // A relative one is in the working directory, where a folder of ours can have any author.
+    if bun_paths::is_absolute(tmpdir) && make_or_find_private_folder(folder.as_bytes(), uid) {
+        return Ok(folder);
+    }
+    let folder_of_process = in_tmpdir(format!(".bun-{uid}-{:x}", number_of_process()));
+    if make_or_find_private_folder(folder_of_process.as_bytes(), uid) {
+        return Ok(folder_of_process);
+    }
+    Err(
+        bun_sys::Error::from_code(bun_sys::E::EACCES, bun_sys::Tag::mkdir)
+            .with_path(folder_of_process.as_bytes()),
+    )
 }
 
 /// euid, not uid: `open(2)` sets the new file's owner to euid, so a
@@ -4809,7 +4790,8 @@ fn make_or_find_private_folder(path: &[u8], uid: u32) -> bool {
 
 #[cfg(windows)]
 fn make_or_find_private_folder(path: &[u8], _uid: u32) -> bool {
-    bun_sys::windows::private_folder::make_or_find(path)
+    // Where others can make folders too, only a new one is taken.
+    bun_sys::windows::private_folder::make_or_find(path, !Fs::RealFS::is_tmpdir_closed())
 }
 
 /// An addon may load libraries by a path relative to itself (`$ORIGIN/../lib`, `@loader_path/../lib`).
@@ -4828,24 +4810,20 @@ fn write_next_to_libraries(addon_path: &[u8]) -> Option<Vec<u8>> {
 
     let uid = extract_owner_uid();
     let name = format!(".bun-{uid}-{hash:x}");
-    let make_or_find_in = |parent: &[u8]| {
-        let persistent_folder = bun_paths::Path::from_parts(&[parent, name.as_bytes()]).to_vec();
-        let per_process_folder = [
-            &persistent_folder[..],
-            format!("-{:x}", number_of_process()).as_bytes(),
-        ]
-        .concat();
-        // A relative one is in the working directory, where a folder of ours can have any author.
-        let persistent_folder = bun_paths::is_absolute(parent).then_some(persistent_folder);
-        persistent_folder
-            .into_iter()
-            .chain([per_process_folder])
-            .find(|folder| make_or_find_private_folder(folder, uid))
-    };
-    let folder = make_or_find_in(Fs::RealFS::tmpdir_path());
-    #[cfg(windows)]
-    let folder = folder.or_else(|| make_or_find_in(local_temporary_folder()?));
-    let folder = folder?;
+    let tmpdir = Fs::RealFS::tmpdir_path();
+    let persistent_folder =
+        bun_paths::Path::resolve(&[bun_core::top_level_dir(), tmpdir, name.as_bytes()]).to_vec();
+    let per_process_folder = [
+        &persistent_folder[..],
+        format!("-{:x}", number_of_process()).as_bytes(),
+    ]
+    .concat();
+    // A relative one is in the working directory, where a folder of ours can have any author.
+    let persistent_folder = bun_paths::is_absolute(tmpdir).then_some(persistent_folder);
+    let folder = persistent_folder
+        .into_iter()
+        .chain([per_process_folder])
+        .find(|folder| make_or_find_private_folder(folder, uid))?;
     let written_path = |path: &[u8]| {
         let mut written = bun_paths::Path::from(&folder);
         match cfg!(windows) {
@@ -4893,7 +4871,9 @@ pub(crate) extern "C" fn Bun__resolveEmbeddedNodeFile(path: &bun_core::String) -
         return bun_core::String::DEAD;
     }
     let input_path = path.to_utf8();
-    if let Some(path) = write_next_to_libraries(input_path.slice()) {
+    let graph = bun_standalone_graph::Graph::get_ref();
+    let installed = graph.and_then(|graph| graph.find_installed_addon(input_path.slice()));
+    if let Some(path) = installed.or_else(|| write_next_to_libraries(input_path.slice())) {
         return bun_core::String::clone_utf8(&path);
     }
     match resolve_embedded_file(input_path.slice(), b"node") {

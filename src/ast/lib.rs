@@ -1321,7 +1321,12 @@ impl Log {
     /// [`range_data`], but with the line/column computed through this log's
     /// [`LineColumnTracker`] so successive diagnostics against the same
     /// source resume the previous scan instead of restarting from byte 0.
-    fn tracked_range_data(&self, source: Option<&Source>, r: Range, text: impl IntoText) -> Data {
+    pub fn tracked_range_data(
+        &self,
+        source: Option<&Source>,
+        r: Range,
+        text: impl IntoText,
+    ) -> Data {
         let location = if source.is_some() {
             self.line_column_tracker.with_taken(|tracker| {
                 Location::init_or_null_tracked(source, r, tracker.get_or_insert_default())
@@ -2444,15 +2449,11 @@ impl<'a> Source<'a> {
     }
 
     pub fn is_web_assembly(&self) -> bool {
-        if self.contents.len() < 4 {
+        let Some(&magic) = self.contents.first_chunk::<4>() else {
             return false;
-        }
+        };
 
-        let bytes = u32::from_ne_bytes(
-            self.contents[0..4]
-                .try_into()
-                .expect("infallible: size matches"),
-        );
+        let bytes = u32::from_ne_bytes(magic);
         bytes == 0x6d73_6100 // "\0asm"
     }
 
@@ -2530,11 +2531,9 @@ impl<'a> Source<'a> {
 
         let text = &self.contents[loc.i()..];
 
-        if text.is_empty() {
+        let Some(&quote) = text.first() else {
             return Range::NONE;
-        }
-
-        let quote = text[0];
+        };
 
         if quote == b'"' || quote == b'\'' {
             let mut i: usize = 1;

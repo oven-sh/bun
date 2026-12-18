@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
-import { copyFileSync, mkdirSync, readdirSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { copyFileSync, lstatSync, mkdirSync, readdirSync, statSync, symlinkSync } from "node:fs";
+import { basename, join } from "node:path";
 
 async function run(cwd: string, cmd: string[], env: Record<string, string | undefined> = bunEnv) {
   await using proc = Bun.spawn({ cmd, cwd, env, stdout: "pipe", stderr: "pipe" });
@@ -68,6 +68,25 @@ console.log(exitCode, stdout.toString().trim());
     expect((await run(String(dir), ["icacls", written.own, "/grant", "*S-1-1-0:(OI)(CI)F"])).exitCode).toBe(0);
     expect(await once.start()).toEqual(answer);
     expect(readdirSync(once.folder)).toHaveLength(2);
+
+    // An empty one makes room for a new one.
+    const name = basename(written.own);
+    const empty = temporary("empty");
+    mkdirSync(join(empty.folder, name));
+    expect((await run(empty.folder, ["icacls", name, "/grant", "*S-1-1-0:(OI)(CI)F"])).exitCode).toBe(0);
+    expect(await empty.start()).toEqual(answer);
+    expect(writtenIn(empty.folder).own).toBe(join(empty.folder, name));
+
+    // A link to a folder is left alone, and so is the folder.
+    const linked = temporary("linked");
+    const target = join(String(dir), "target");
+    const link = join(linked.folder, name);
+    mkdirSync(target);
+    symlinkSync(target, link, "junction");
+    expect(await linked.start()).toEqual(answer);
+    expect(lstatSync(link).isSymbolicLink()).toBe(true);
+    expect(readdirSync(target)).toEqual([]);
+    expect(readdirSync(linked.folder)).toHaveLength(2);
   },
   120_000,
 );

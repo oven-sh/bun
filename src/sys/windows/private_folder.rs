@@ -71,7 +71,6 @@ unsafe extern "system" {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn LocalFree(memory: *mut c_void) -> *mut c_void;
-    fn RemoveDirectoryW(path: *const u16) -> BOOL;
 }
 
 /// What the system allocated with `LocalAlloc`.
@@ -213,16 +212,35 @@ fn open(path: &WStr, user: &User) -> Option<OwnedHandle> {
         win32::FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
     )
     .ok()?;
-    let is_folder = super::GetFileInformationByHandle(handle.as_raw_handle()).is_ok_and(|found| {
+    let is_usable = is_plain_folder(&handle) && user.has_exclusive_access(handle.as_raw_handle());
+    is_usable.then_some(handle)
+}
+
+/// Whether it's a folder and not a link to one.
+fn is_plain_folder(handle: &OwnedHandle) -> bool {
+    super::GetFileInformationByHandle(handle.as_raw_handle()).is_ok_and(|found| {
         found.dwFileAttributes
             & (win32::FILE_ATTRIBUTE_DIRECTORY | win32::FILE_ATTRIBUTE_REPARSE_POINT)
             == win32::FILE_ATTRIBUTE_DIRECTORY
-    });
-    (is_folder && user.has_exclusive_access(handle.as_raw_handle())).then_some(handle)
+    })
+}
+
+/// Removes the folder at `path` if it's empty. Returns whether it did. A link to a folder stays.
+fn remove_empty_folder(path: &WStr) -> bool {
+    let Ok(handle) = super::CreateFileW(
+        path,
+        win32::FILE_LIST_DIRECTORY | win32::READ_CONTROL | win32::DELETE,
+        win32::FILE_SHARE_READ | win32::FILE_SHARE_WRITE | win32::FILE_SHARE_DELETE,
+        win32::OPEN_EXISTING,
+        win32::FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+    ) else {
+        return false;
+    };
+    is_plain_folder(&handle) && super::fs::delete_by_handle(&handle).is_ok()
 }
 
 /// Makes the folder unless there is something at `path`. An empty folder that turns out to be of no use is removed: not every
-/// drive keeps who can access one.
+/// drive keeps who can access one. Anything else is left alone.
 pub fn make_or_find(path: &[u8]) -> bool {
     static VERIFIED_FOLDERS: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
     let Ok(mut verified_folders) = VERIFIED_FOLDERS.lock() else {
@@ -245,8 +263,7 @@ pub fn make_or_find(path: &[u8]) -> bool {
         if opened.is_some() {
             break;
         }
-        // SAFETY: `wide` is NUL-terminated.
-        let is_removed = unsafe { RemoveDirectoryW(wide.as_ptr()) } != 0;
+        let is_removed = remove_empty_folder(&wide);
         // Another new one would be of no more use.
         if is_new || !is_removed {
             break;

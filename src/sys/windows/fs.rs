@@ -828,7 +828,7 @@ fn set_delete_pending(file: HANDLE) -> Result<(), NTSTATUS> {
     nt::set_file_info(file, w::FILE_DISPOSITION_INFORMATION { DeleteFile: 1 })
 }
 
-fn delete_by_handle(file: &OwnedHandle) -> Result<(), Win32Error> {
+pub(super) fn delete_by_handle(file: &OwnedHandle) -> Result<(), Win32Error> {
     let file = file.as_raw_handle();
     let disposition_ex = w::FILE_DISPOSITION_INFORMATION_EX {
         Flags: super::FILE_DISPOSITION_DELETE

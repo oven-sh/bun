@@ -1234,8 +1234,10 @@ pub(crate) fn migrate_yarn_berry_lockfile(
                 // 3. relative protocols (file:, portal:, link:) are keyed per declaring package
                 if let (None, Some(owner)) = (found, &owner_locator) {
                     let rewritten_from = range_before_rewrite(literal);
+                    let file_range = file_range_of_path(literal);
                     found = core::iter::once(literal)
                         .chain(rewritten_from.as_deref())
+                        .chain(file_range.as_deref())
                         .find_map(|range| {
                             lookup(&[name, b"@", range, b"::locator=", owner].concat())
                         });
@@ -1657,10 +1659,12 @@ fn resolution_target_entry(
     descriptor_to_entry: &StringArrayHashMap<usize>,
 ) -> Option<usize> {
     let rewritten_from = range_before_rewrite(target);
+    let file_range = file_range_of_path(target);
     let spellings = [
         Some((&b""[..], target)),
         (!has_protocol(target)).then_some((&b"npm:"[..], target)),
         rewritten_from.as_deref().map(|range| (&b""[..], range)),
+        file_range.as_deref().map(|range| (&b""[..], range)),
     ];
     spellings.into_iter().flatten().find_map(|(prefix, rest)| {
         let mut key = [name, b"@", prefix, rest].concat();
@@ -2013,6 +2017,16 @@ fn range_before_rewrite(range: &[u8]) -> Option<Vec<u8>> {
     range
         .strip_prefix(b"link:./")
         .map(|path| [b"link:".as_slice(), path].concat())
+}
+
+/// Yarn reads `./folder`, `../folder`, `/folder` and `C:\folder` as `file:` ranges.
+fn file_range_of_path(range: &[u8]) -> Option<Vec<u8>> {
+    let is_path = match range {
+        [b'/', ..] | [b'.', b'/', ..] | [b'.', b'.', b'/', ..] => true,
+        [drive, b':', b'/' | b'\\', ..] => drive.is_ascii_alphabetic(),
+        _ => false,
+    };
+    is_path.then(|| [b"file:".as_slice(), range].concat())
 }
 
 fn append_dependency(

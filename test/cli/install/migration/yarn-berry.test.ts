@@ -1001,6 +1001,83 @@ describe("yarn berry migration", () => {
     expect(again.exitCode).toBe(0);
   });
 
+  // Yarn reads `./rules` as `file:./rules`, and writes that to yarn.lock.
+  test.concurrent("a path without a protocol is migrated like a file: dependency", async () => {
+    const project = async (protocol: string) => {
+      const folder = (name: string, path: string, owner: string, ...lines: string[]) => ({
+        [`${name}@file:${path}::locator=${encodeURIComponent(owner)}`]: [
+          `resolution: "${name}@file:${path}#${path}::hash=1f2e3d&locator=${encodeURIComponent(owner)}"`,
+          ...lines,
+        ],
+      });
+      const manifest = {
+        name: "berry-paths",
+        workspaces: ["packages/*"],
+        dependencies: { rules: `${protocol}./rules` },
+        resolutions: { "a-dep": `${protocol}./vendor/a-dep` },
+      };
+      const { packageDir: dir } = await testRegistry.createTestDir({
+        bunfigOpts: { linker: "hoisted" },
+        files: {
+          "package.json": JSON.stringify(manifest),
+          "packages/a/package.json": JSON.stringify({
+            name: "a",
+            version: "1.0.0",
+            dependencies: { shared: `${protocol}../../shared` },
+          }),
+          "rules/package.json": JSON.stringify({
+            name: "rules",
+            version: "1.0.0",
+            dependencies: { "a-dep": "^1.0.0", "no-deps": "^1.0.0" },
+          }),
+          "shared/package.json": JSON.stringify({ name: "shared", version: "1.0.0" }),
+          "vendor/a-dep/package.json": JSON.stringify({ name: "a-dep", version: "9.9.9" }),
+          "yarn.lock": yarnLock({
+            ...folder("a-dep", "./vendor/a-dep", "berry-paths@workspace:."),
+            "a@workspace:packages/a": [
+              `resolution: "a@workspace:packages/a"`,
+              `dependencies:`,
+              `  shared: "${protocol}../../shared"`,
+            ],
+            "berry-paths@workspace:.": [
+              `resolution: "berry-paths@workspace:."`,
+              `dependencies:`,
+              `  rules: "${protocol}./rules"`,
+            ],
+            "no-deps@npm:^1.0.0": [`resolution: "no-deps@npm:1.0.0"`],
+            ...folder(
+              "rules",
+              "./rules",
+              "berry-paths@workspace:.",
+              `dependencies:`,
+              `  a-dep: "npm:^1.0.0"`,
+              `  no-deps: "npm:^1.0.0"`,
+            ),
+            ...folder("shared", "../../shared", "a@workspace:packages/a"),
+          }),
+        },
+      });
+      const { stderr, exitCode } = await run(dir, "install");
+      expect(stderr).toContain("migrated lockfile from yarn.lock");
+      expect(stderr).not.toContain("error:");
+      expect(exitCode).toBe(0);
+      expect(await Bun.file(join(dir, "package.json")).json()).toEqual(manifest);
+      await expectFrozenInstall(dir);
+      const bunLock = await bunLockOf(dir);
+      return { versions: lockedVersions(bunLock), packages: bunLock.slice(bunLock.indexOf(`"packages": {`)) };
+    };
+
+    const [path, file] = await Promise.all([project(""), project("file:")]);
+    expect(path.versions).toEqual([
+      "a-dep@file:vendor/a-dep",
+      "a@workspace:packages/a",
+      "no-deps@1.0.0",
+      "rules@file:rules",
+      "shared@file:shared",
+    ]);
+    expect(path).toEqual(file);
+  });
+
   // bun.lock holds the folder relative to the project, spelled as a path.
   test.concurrent("link: dependencies stay links", async () => {
     const link = (name: string, range: string, owner: string) => ({

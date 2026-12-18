@@ -258,14 +258,35 @@ test("a CONNECT tunnel carries a request to the target and closes with it", asyn
 });
 
 test("200 sockets at once each get back what they sent", async () => {
-  const server = net.createServer(socket => void socket.pipe(socket));
+  let accepted = 0;
+  let onAccepted = () => {};
+  const server = net.createServer(socket => {
+    socket.pipe(socket);
+    accepted++;
+    onAccepted();
+  });
   using _ = closing(server);
   const port = await listen(server);
-  const results = await Promise.all(
-    Array.from({ length: 200 }, async (_, i) => {
-      const sent = Buffer.alloc(1000 + i, String(i % 10)).toString();
+  const dial = async (from: number, to: number) => {
+    const all = new Promise<void>(resolve => {
+      onAccepted = () => {
+        if (accepted === to) resolve();
+      };
+    });
+    const dialed = Array.from({ length: to - from }, (_, i) => {
+      const sent = Buffer.alloc(1000 + from + i, String(i % 10)).toString();
       const client = net.connect(port, host);
-      client.end(sent);
+      client.write(sent);
+      return { client, sent };
+    });
+    await all;
+    return dialed;
+  };
+  // macOS lets 128 connections wait for a server by default, and resets the others.
+  const clients = [...(await dial(0, 100)), ...(await dial(100, 200))];
+  const results = await Promise.all(
+    clients.map(async ({ client, sent }) => {
+      client.end();
       return (await text(client)) === sent;
     }),
   );

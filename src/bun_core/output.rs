@@ -340,7 +340,8 @@ pub mod windows_stdio {
         }
     }
 
-    pub(crate) fn init() {
+    /// From here on `Fd::stdin()`, `Fd::stdout()` and `Fd::stderr()` are the standard handles, which it returns in this order.
+    pub fn cache_standard_handles() -> [w::HANDLE; 3] {
         let stdin = w::GetStdHandle(w::STD_INPUT_HANDLE).unwrap_or(w::INVALID_HANDLE_VALUE);
         let stdout = w::GetStdHandle(w::STD_OUTPUT_HANDLE).unwrap_or(w::INVALID_HANDLE_VALUE);
         let stderr = w::GetStdHandle(w::STD_ERROR_HANDLE).unwrap_or(w::INVALID_HANDLE_VALUE);
@@ -364,6 +365,11 @@ pub mod windows_stdio {
         } else {
             Fd::INVALID
         });
+        [stdin, stdout, stderr]
+    }
+
+    pub(crate) fn init() {
+        let [stdin, stdout, stderr] = cache_standard_handles();
 
         // SAFETY: BUFFERED_STDIN is a static initialized at startup before use.
         unsafe {

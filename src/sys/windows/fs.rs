@@ -1233,7 +1233,6 @@ mod tests {
 
     #[test]
     fn out_of_range_fd_fails_with_ebadf() {
-        super::super::configure_error_handling();
         for fd in [-1, 8192, i32::MAX].map(Fd::from_crt) {
             assert!(!is_disk_file(fd));
             assert_eq!(write(fd, b"a").unwrap_err().get_errno(), E::EBADF);

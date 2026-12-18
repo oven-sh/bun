@@ -10,6 +10,19 @@ fn __bun_crash_handler_dump_stack_trace(
 ) {
 }
 
+/// What these tests need of the start of Bun's `main`: a call on a closed CRT descriptor fails instead of ending the process, and
+/// `Fd::stdout()` is open. The CRT runs this initializer before `main`.
+#[cfg(windows)]
+#[used]
+#[unsafe(link_section = ".CRT$XCU")]
+static START_AS_BUN: extern "C" fn() = {
+    extern "C" fn start() {
+        crate::windows::configure_error_handling();
+        bun_core::output::windows_stdio::cache_standard_handles();
+    }
+    start
+};
+
 #[cfg(windows)]
 #[bun_core::define_linked(bun_alloc)]
 fn __bun_crash_handler_out_of_memory() -> ! {

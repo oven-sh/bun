@@ -39,7 +39,7 @@ extern "C" VectorKind JSC__JSArray__vector(JSArray* array, FfiSlice<uint64_t>& e
 
 // Null if there is no memory, or if arrays of this realm have no such storage. `fill` writes `length` elements.
 template<typename Fill>
-static JSArray* tryCreateArray(JSGlobalObject* globalObject, IndexingType type, size_t length, const Fill& fill)
+static ALWAYS_INLINE JSArray* tryCreateArray(JSGlobalObject* globalObject, IndexingType type, size_t length, const Fill& fill)
 {
     VM& vm = globalObject->vm();
     Structure* structure = globalObject->arrayStructureForIndexingTypeDuringAllocation(type);
@@ -170,7 +170,7 @@ extern "C" EncodedJSValue Bun__JSArray__tryCopyWithoutHoles(EncodedJSValue value
     }));
 }
 
-extern "C" EncodedJSValue JSC__JSArray__tryCopy(JSArray* source, JSGlobalObject* globalObject)
+static ALWAYS_INLINE EncodedJSValue tryCopyArray(JSArray* source, JSGlobalObject* globalObject)
 {
     CellLocker locker { source };
     if (hasAnyArrayStorage(source->indexingType()) || !hasIndexedProperties(source->indexingType()))
@@ -181,6 +181,11 @@ extern "C" EncodedJSValue JSC__JSArray__tryCopy(JSArray* source, JSGlobalObject*
         else
             memcpySpan(elements, std::span { std::bit_cast<const uint64_t*>(source->butterfly()->contiguous().data()), elements.size() });
     }));
+}
+
+extern "C" EncodedJSValue JSC__JSArray__tryCopy(JSArray* source, JSGlobalObject* globalObject)
+{
+    return JSC_CALL_WITH_COPY_FOR_THREADS(tryCopyArray, source, globalObject);
 }
 
 }

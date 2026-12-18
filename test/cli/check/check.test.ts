@@ -23571,6 +23571,78 @@ export { n1, n2, C };
       expect(exitCode).toBe(1);
     });
 
+    // TypeScript's binder visits the copy of the type arguments that the reparser puts into the `extends` clause, not the
+    // nodes of the comment. `checkJSDocAugmentsTagMatchesExtends` asks for the type of the comment's node: a type literal
+    // or a function type without a symbol is the empty type literal, and the type parameter of a mapped type or of `infer`
+    // is not declared. The class `Base` uses its type parameter, so the two types are compared in full.
+    test("the type in an `@extends` tag is that of the comment's own nodes, which have no symbols", async () => {
+      using dir = project({
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: {
+            allowJs: true,
+            checkJs: true,
+            noEmit: true,
+            target: "esnext",
+            module: "esnext",
+            lib: ["esnext"],
+            types: [],
+          },
+          files: ["a.js"],
+        }),
+        "a.js": `/** @template T */
+class Base {
+    /** @param {T} value */
+    constructor(value) {
+        this.value = value;
+    }
+}
+
+/** @extends {Base<{ a: number }>} */
+class D1 extends Base {}
+
+/** @extends {Base<(x: number) => void>} */
+class D2 extends Base {}
+
+/** @extends {Base<<U>(x: U) => U>} */
+class D3 extends Base {}
+
+/** @extends {Base<{ [K in "key"]: number }>} */
+class D4 extends Base {}
+
+/** @extends {Base<{ [K in "key"]: K }>} */
+class D5 extends Base {}
+
+/** @extends {Base<string extends infer U ? U : never>} */
+class D6 extends Base {}
+
+/** @extends {Base<{ [K in string]: K }>} */
+class D7 extends Base {}
+
+/** @extends {Base<{ [K in string]: number }>} */
+class D8 extends Base {}
+
+/** @extends {Base<{ [K in "a" | "b"]: number }>} */
+class D9 extends Base {}
+export { D1, D2, D3, D4, D5, D6, D7, D8, D9 };
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.js(9,15): error TS8023: JSDoc '@extends Base' does not match the 'extends Base' clause.
+        a.js(12,15): error TS8023: JSDoc '@extends Base' does not match the 'extends Base' clause.
+        a.js(15,15): error TS8023: JSDoc '@extends Base' does not match the 'extends Base' clause.
+        a.js(18,15): error TS8023: JSDoc '@extends Base' does not match the 'extends Base' clause.
+        a.js(21,15): error TS8023: JSDoc '@extends Base' does not match the 'extends Base' clause.
+        a.js(21,36): error TS2304: Cannot find name 'K'.
+        a.js(24,15): error TS8023: JSDoc '@extends Base' does not match the 'extends Base' clause.
+        a.js(24,45): error TS2304: Cannot find name 'U'.
+        a.js(27,15): error TS8023: JSDoc '@extends Base' does not match the 'extends Base' clause.
+        a.js(27,37): error TS2304: Cannot find name 'K'.
+        a.js(33,15): error TS8023: JSDoc '@extends Base' does not match the 'extends Base' clause."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     test("`export default I` uses an imported type, unless the statement is misplaced", async () => {
       using dir = project({
         "types.ts": `export interface I { a: 1 }

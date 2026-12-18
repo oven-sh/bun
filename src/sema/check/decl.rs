@@ -2265,6 +2265,10 @@ impl<'p, 's> Checker<'p, 's> {
             let mapper = self.clone_mapper(file, tp, enclosing_mapper);
             return Some(self.instantiate(constraint, mapper));
         }
+        // `getConstraintDeclaration`: `t.symbol == nil` in a JSDoc comment, which the binder never visits.
+        if self.bound(file).type_param_symbol[tp.idx()].is_none() {
+            return None;
+        }
         let (of, declaring_param, lists) =
             self.type_param_declaration_with(file, tp, |p: &TypeParam| p.constraint);
         let node = self.hir(of)[declaring_param].constraint;
@@ -3825,6 +3829,11 @@ impl<'p, 's> Checker<'p, 's> {
                     .as_ref()
                     .map(|(alias, type_arguments)| (*alias, &type_arguments[..]));
                 self.intersection_with_alias(&members, alias)
+            }
+            // `getTypeFromTypeLiteralOrFunctionOrConstructorTypeNode`: `node.Symbol() == nil` in a JSDoc comment, which
+            // the binder never visits.
+            TypeNodeKind::Fn(_) | TypeNodeKind::Object(_) if scope.is_none() => {
+                TypeId::EMPTY_TYPE_LITERAL
             }
             TypeNodeKind::Fn(func) => {
                 let mapper = self.possibly_referenced_type_params(file, scope, node);

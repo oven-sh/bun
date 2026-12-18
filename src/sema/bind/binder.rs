@@ -306,6 +306,9 @@ pub(super) struct Binder<'f, 's> {
     is_reached: bool,
     /// The nodes being bound are added to `unchecked_exprs` and `unchecked_types`.
     is_unchecked: bool,
+    /// The nodes being bound are those of a JSDoc comment itself, not the reparser's clones of them. tsgo's binder
+    /// never visits them, so they have no symbols and no locals.
+    is_unbound: bool,
     /// Until the file is finished, `start` of a label's flow node identifies its entry here.
     label_edges: Vec<Label>,
     /// An index in `label_edges` and an antecedent of that label. See `Label::indexed_edges`.
@@ -448,6 +451,7 @@ impl<'f, 's> Binder<'f, 's> {
             flow: UNREACHABLE,
             is_reached: false,
             is_unchecked: false,
+            is_unbound: false,
             label_edges: std::mem::take(&mut buffers.label_edges),
             edges_of_long_labels: Default::default(),
             private_names_of_classes: Default::default(),
@@ -4224,9 +4228,12 @@ impl<'f, 's> Binder<'f, 's> {
             self.ty(t);
         }
         self.heritage_types(c.implements);
+        // `checkJSDocAugmentsTagMatchesExtends`: `getTypeFromTypeNode(tag.ClassName())`, for a node of the comment.
+        let was_unbound = std::mem::replace(&mut self.is_unbound, true);
         for tag in self.f.augments_tags_of(id) {
             self.ty(tag.class_name);
         }
+        self.is_unbound = was_unbound;
         let was_unchecked = std::mem::replace(&mut self.is_unchecked, true);
         self.heritage_types(c.other_implements);
         self.is_unchecked = was_unchecked;
@@ -4743,6 +4750,16 @@ impl<'f, 's> Binder<'f, 's> {
 
     /// Binds `id`. If `id` is a type operator, returns its operand unbound, with `by_alias` and `scope_change_of` set for it.
     fn ty_or_operand(&mut self, id: TypeNodeId) -> Option<TypeNodeId> {
+        // `getTypeFromTypeLiteralOrFunctionOrConstructorTypeNode`: without a symbol its type is `emptyTypeLiteralType`,
+        // and nothing inside it is resolved.
+        if self.is_unbound
+            && matches!(
+                self.f[id].kind,
+                TypeNodeKind::Fn(_) | TypeNodeKind::Object(_)
+            )
+        {
+            return None;
+        }
         self.b.type_scope[id.idx()] = self.scope;
         if self.is_unchecked {
             self.b.unchecked_types.push(id);
@@ -4933,6 +4950,14 @@ impl<'f, 's> Binder<'f, 's> {
                 self.ty(no);
                 self.conditional_type_depth -= 1;
             }
+            // `getTypeFromInferTypeNode`, `getInferTypeParameters`: the type parameter has no symbol, and the
+            // conditional type has no locals.
+            TypeNodeKind::Infer(param) if self.is_unbound => {
+                let constraint = self.f[param].constraint;
+                if constraint.is_some() {
+                    self.ty(constraint);
+                }
+            }
             TypeNodeKind::Infer(param) => {
                 // It belongs to the conditional type whose `extends` type contains it, regardless
                 // of other enclosing nodes. Outside of any conditional type, only its constraint
@@ -4968,14 +4993,22 @@ impl<'f, 's> Binder<'f, 's> {
                 let mapped = &self.f[m];
                 self.note_infer(self.f[mapped.param].constraint, InferPosition::MappedKey);
                 self.push_scope(ScopeKind::TypeParams, SymbolId::NONE);
-                self.type_params(Span::new(mapped.param.0, 1), FnId::NONE);
+                // `getTypeParameterFromMappedType`: the type parameter has no symbol.
+                if self.is_unbound {
+                    let constraint = self.f[mapped.param].constraint;
+                    if constraint.is_some() {
+                        self.ty(constraint);
+                    }
+                } else {
+                    self.type_params(Span::new(mapped.param.0, 1), FnId::NONE);
+                }
                 if mapped.name_ty.is_some() {
                     self.ty(mapped.name_ty);
                 }
                 if mapped.ty.is_some() {
                     self.ty(mapped.ty);
                 }
-                if !mapped.members.is_empty() {
+                if !mapped.members.is_empty() && !self.is_unbound {
                     let was_unchecked = std::mem::replace(&mut self.is_unchecked, true);
                     self.members(mapped.members, MemberOwner::TypeLiteral(id));
                     self.is_unchecked = was_unchecked;

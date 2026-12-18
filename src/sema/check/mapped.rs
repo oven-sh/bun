@@ -2471,6 +2471,10 @@ impl<'p, 's> Checker<'p, 's> {
         {
             return Some((self.type_from_node(file, of), true));
         }
+        // `getConstraintTypeFromMappedType` is the error type if the type parameter has no symbol.
+        if self.bound(file).type_param_symbol[self.mapped_decl(file, node).param.idx()].is_none() {
+            return None;
+        }
         let declared = self.type_from_node(file, constraint);
         let declared = self.non_distributed(declared);
         match *self.data(declared) {

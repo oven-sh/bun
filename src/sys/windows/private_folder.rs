@@ -369,6 +369,61 @@ impl User {
         }
     }
 
+    /// Makes a new folder in `shared`, which others can write to as well. It takes the place of one that no process uses anymore,
+    /// so that there are no more of them than processes at once.
+    fn make_new_in(&self, shared: &Folder) -> Option<Folder> {
+        const NUMBERED: usize = 256;
+        let prefix = format!(".bun-{}-temp-", super::user_unique_id());
+        for number in 0..NUMBERED {
+            let path = join(&shared.path, &format!("{prefix}{number}"));
+            let make = || self.make_private(&path, win32::FILE_CREATE);
+            let folder = make().or_else(|| self.remove_unused(&path).then(make)?);
+            if folder.is_some() {
+                return folder;
+            }
+        }
+        let name = format!("{prefix}{:x}", bun_core::fast_random());
+        self.make_private(&join(&shared.path, &name), win32::FILE_CREATE)
+    }
+
+    /// Removes the folder at `path` if only this user can access it, and neither it nor anything in it is open.
+    fn remove_unused(&self, path: &[u8]) -> bool {
+        let Ok(nt_path) = crate::nt_path(path, Tag::rmdir) else {
+            return false;
+        };
+        let options = crate::NtCreateFileOptions {
+            access_mask: win32::FILE_LIST_DIRECTORY
+                | win32::FILE_READ_ATTRIBUTES
+                | win32::READ_CONTROL
+                | win32::DELETE
+                | win32::SYNCHRONIZE,
+            disposition: win32::FILE_OPEN,
+            options: win32::FILE_DIRECTORY_FILE
+                | win32::FILE_OPEN_REPARSE_POINT
+                | win32::FILE_SYNCHRONOUS_IO_NONALERT,
+            attributes: 0,
+            sharing_mode: SHARE_ALL_BUT_DELETION,
+        };
+        let Ok(handle) = super::NtCreateFile(None, &nt_path, options) else {
+            return false;
+        };
+        if !is_plain_folder(&handle) || !self.alone_has(ANY_RIGHT, handle.as_raw_handle()) {
+            return false;
+        }
+        if !is_content_unused(path) {
+            return false;
+        }
+        let fd = crate::Fd::from_system(handle.as_raw_handle());
+        let folder = crate::Dir::borrow(&fd);
+        let mut names = Vec::new();
+        let mut entries = crate::iterate_dir(fd);
+        while let Ok(Some(entry)) = entries.next() {
+            names.push(entry.name.slice_u8().to_vec());
+        }
+        names.iter().all(|name| folder.delete_tree(name).is_ok())
+            && super::fs::delete_by_handle(&handle).is_ok()
+    }
+
     fn alone_can_change(&self, folder: &Folder) -> bool {
         self.alone_has(RIGHTS_TO_CHANGE, folder.handle.as_raw_handle())
     }
@@ -426,6 +481,44 @@ struct Folder {
 
 fn join(parent: &[u8], name: &str) -> Vec<u8> {
     bun_paths::Path::from_parts(&[parent, name.as_bytes()]).to_vec()
+}
+
+/// Whether nothing below the folder at `path` is open, and no program from there runs.
+fn is_content_unused(path: &[u8]) -> bool {
+    let mut folders = vec![path.to_vec()];
+    while let Some(folder) = folders.pop() {
+        let Ok(dir) = crate::Dir::open(&folder) else {
+            return false;
+        };
+        let mut entries = crate::iterate_dir(dir.fd());
+        loop {
+            let name = match entries.next() {
+                Ok(Some(entry)) => entry.name.slice_u8().to_vec(),
+                Ok(None) => break,
+                Err(_) => return false,
+            };
+            let path = bun_paths::Path::from_parts(&[&folder, &name]).to_vec();
+            let options = crate::NtCreateFileOptions {
+                access_mask: win32::DELETE | win32::FILE_READ_ATTRIBUTES | win32::SYNCHRONIZE,
+                disposition: win32::FILE_OPEN,
+                options: win32::FILE_OPEN_REPARSE_POINT | win32::FILE_SYNCHRONOUS_IO_NONALERT,
+                attributes: 0,
+                // This fails if it is open already.
+                sharing_mode: 0,
+            };
+            let opened = (crate::nt_path(&path, Tag::unlink).ok())
+                .and_then(|path| super::NtCreateFile(None, &path, options).ok());
+            let Some(handle) = opened else {
+                return false;
+            };
+            if is_plain_folder(&handle) {
+                folders.push(path);
+            } else if !super::fs::can_be_deleted(&handle) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Whether it's a folder and not a link to one.
@@ -501,6 +594,46 @@ impl Folder {
     fn hold(self) -> Vec<u8> {
         let _ = self.handle.into_raw_handle();
         self.path
+    }
+
+    /// The same until the programs have ended too that this process starts, and those that they start. They can outlive it.
+    fn hold_with_children(self) -> Vec<u8> {
+        let _ = super::make_inheritable(self.handle.as_raw_handle());
+        lock_held_with_children().push(self.handle);
+        self.path
+    }
+}
+
+/// What [`Folder::hold_with_children`] holds.
+static HELD_WITH_CHILDREN: std::sync::Mutex<Vec<OwnedHandle>> = std::sync::Mutex::new(Vec::new());
+
+fn lock_held_with_children() -> std::sync::MutexGuard<'static, Vec<OwnedHandle>> {
+    let held = HELD_WITH_CHILDREN.lock();
+    held.unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// For the list of handles that a child inherits.
+pub(super) fn handles_for_children() -> Vec<HANDLE> {
+    let held = lock_held_with_children();
+    held.iter().map(OwnedHandle::as_raw_handle).collect()
+}
+
+/// For a child that inherits nothing.
+pub(super) fn duplicate_handles_for_child(child: HANDLE) {
+    for handle in handles_for_children() {
+        let mut target = null_mut();
+        // SAFETY: the handles are open; `target` is a valid out-param, for a handle of the child.
+        unsafe {
+            super::kernel32::DuplicateHandle(
+                super::GetCurrentProcess(),
+                handle,
+                child,
+                &raw mut target,
+                0,
+                1,
+                super::DUPLICATE_SAME_ACCESS,
+            )
+        };
     }
 }
 
@@ -651,14 +784,8 @@ fn find_or_make_own_folder(preferred: &[u8]) -> Option<OwnFolder> {
     }
     // An account without a profile.
     let shared = Folder::open(preferred).filter(|_| bun_paths::is_fully_qualified(preferred))?;
-    let name = format!(
-        ".bun-{}-{:x}",
-        super::user_unique_id(),
-        bun_core::fast_random()
-    );
-    let folder = user.make_private(&join(&shared.path, &name), win32::FILE_CREATE)?;
     Some(OwnFolder {
-        path: folder.hold(),
+        path: user.make_new_in(&shared)?.hold_with_children(),
         is_lasting: false,
     })
 }
@@ -733,4 +860,164 @@ fn is_token_restricted() -> bool {
     // SAFETY: the token is open.
     super::process_token()
         .is_some_and(|token| unsafe { IsTokenRestricted(token.as_raw_handle()) != 0 })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use super::super::process::{
+        self, Command, Console, Descriptor, InheritedHandles, Invocation, Options, StreamDirection,
+    };
+    use super::super::{PipeDirection, PipeMode, create_pipe_pair};
+    use super::*;
+
+    fn create_parent(name: &str) -> (PathBuf, Folder) {
+        // On the drive of this program, so that a hard link can lead to it.
+        let program = std::env::current_exe().unwrap();
+        let parent = program.with_file_name(format!("{name}-{}", std::process::id()));
+        std::fs::create_dir(&parent).unwrap();
+        let folder = Folder::open(parent.to_str().unwrap().as_bytes()).unwrap();
+        (parent, folder)
+    }
+
+    fn path_of(folder: &Folder) -> PathBuf {
+        PathBuf::from(str::from_utf8(&folder.path).unwrap())
+    }
+
+    #[test]
+    fn a_new_folder_takes_the_place_of_one_that_no_process_uses() {
+        let (parent, shared) = create_parent("numbered-folders");
+        let user = User::current().unwrap();
+        let make = || user.make_new_in(&shared).unwrap();
+        let is_empty = |path: &Path| std::fs::read_dir(path).unwrap().next().is_none();
+
+        let first = make();
+        let path = path_of(&first);
+        std::fs::write(path.join("a"), "a").unwrap();
+        std::fs::create_dir(path.join("b")).unwrap();
+        std::fs::write(path.join("b").join("c"), "c").unwrap();
+        std::fs::hard_link(std::env::current_exe().unwrap(), path.join("node.exe")).unwrap();
+        let second = make();
+        assert_ne!(path_of(&second), path);
+        assert!(path.join("b").join("c").exists());
+
+        drop(first);
+        let third = make();
+        assert_eq!(path_of(&third), path);
+        assert!(is_empty(&path));
+
+        // It stays, with all that is in it, while a file is open or a program from there runs.
+        std::fs::write(path.join("a"), "a").unwrap();
+        std::fs::write(path.join("z"), "z").unwrap();
+        let open = std::fs::File::open(path.join("z")).unwrap();
+        drop(third);
+        assert_ne!(path_of(&make()), path);
+        assert!(path.join("a").exists());
+        drop(open);
+        let tool = path.join("tool.exe");
+        let system = std::env::var_os("SystemRoot").unwrap();
+        std::fs::copy(Path::new(&system).join("System32").join("cmd.exe"), &tool).unwrap();
+        let mut program = std::process::Command::new(&tool)
+            .args(["/d", "/q", "/k", "echo ready"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut output = [0; 5];
+        std::io::Read::read_exact(program.stdout.as_mut().unwrap(), &mut output).unwrap();
+        assert_ne!(path_of(&make()), path);
+        assert!(path.join("a").exists() && path.join("z").exists());
+        program.wait().unwrap();
+        while path_of(&make()) != path {
+            std::thread::yield_now();
+        }
+        assert!(is_empty(&path));
+
+        // A folder that others can access stays.
+        std::fs::write(path.join("a"), "a").unwrap();
+        let is_shared = std::process::Command::new("icacls")
+            .args([
+                path.as_os_str(),
+                "/grant".as_ref(),
+                "*S-1-1-0:(OI)(CI)F".as_ref(),
+            ])
+            .output()
+            .unwrap();
+        assert!(is_shared.status.success());
+        assert_ne!(path_of(&make()), path);
+        assert!(path.join("a").exists());
+
+        // So does a link.
+        std::fs::remove_dir_all(&path).unwrap();
+        let target = parent.join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("a"), "a").unwrap();
+        let [target_name, link] =
+            [&target, &path].map(|it| bun_core::ZBox::from_bytes(it.to_str().unwrap().as_bytes()));
+        super::super::create_junction(&target_name, &link).unwrap();
+        assert_ne!(path_of(&make()), path);
+        assert!(path.symlink_metadata().unwrap().is_symlink());
+        assert!(target.join("a").exists());
+
+        drop((second, shared));
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::remove_dir_all(&parent).unwrap();
+    }
+
+    #[test]
+    fn a_folder_stays_while_a_program_runs_that_a_child_has_started() {
+        let (parent, shared) = create_parent("folders-of-children");
+        let user = User::current().unwrap();
+        let make = || user.make_new_in(&shared).unwrap();
+        let folder = make();
+        let path = path_of(&folder);
+        folder.hold_with_children();
+
+        let mode = PipeMode::Synchronous;
+        let stdin = create_pipe_pair(mode, mode, PipeDirection::Outbound).unwrap();
+        let stdout = create_pipe_pair(mode, mode, PipeDirection::Inbound).unwrap();
+        let encode = |text: &str| text.encode_utf16().collect::<Vec<u16>>();
+        // The second one says that it runs, and then waits for the end of its input.
+        let arguments = "cmd.exe /d /c cmd.exe /d /q /k echo ready".split(' ');
+        let command = Command::resolve(Invocation {
+            file: encode("cmd.exe"),
+            arguments: arguments.map(encode).collect(),
+            has_verbatim_arguments: false,
+            environment: std::env::vars()
+                .map(|(name, value)| encode(&format!("{name}={value}")))
+                .collect(),
+            cwd: None,
+        });
+        let options = Options {
+            descriptors: &[
+                Some(Descriptor::from_pipe(stdin.theirs).unwrap()),
+                Some(Descriptor::from_pipe(stdout.theirs).unwrap()),
+                Some(Descriptor::open_null_device(StreamDirection::Output).unwrap()),
+            ],
+            inherited_handles: InheritedHandles::Explicit(None),
+            console: Console::Hidden,
+            hide_window: true,
+            is_detached: false,
+            job: None,
+        };
+        let child = process::spawn(command.unwrap(), &options).unwrap();
+        let mut output = [0; 5];
+        let stdout = crate::File::from(stdout.ours);
+        stdout.read_all(&mut output).unwrap();
+        assert_eq!(&output, b"ready");
+
+        // As if this process had ended.
+        lock_held_with_children().clear();
+        process::kill(child.handle.as_raw_handle(), 9).unwrap();
+        assert_ne!(path_of(&make()), path);
+        assert!(path.exists());
+
+        drop(stdin.ours);
+        while path_of(&make()) != path {
+            std::thread::yield_now();
+        }
+        drop((shared, stdout));
+        std::fs::remove_dir_all(&parent).unwrap();
+    }
 }

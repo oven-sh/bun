@@ -846,12 +846,14 @@ fn set_delete_pending(file: HANDLE) -> Result<(), NTSTATUS> {
     nt::set_file_info(file, w::FILE_DISPOSITION_INFORMATION { DeleteFile: 1 })
 }
 
-fn delete_by_handle(file: &OwnedHandle) -> Result<(), Win32Error> {
+const DELETE_AT_CLOSE: u32 = super::FILE_DISPOSITION_DELETE
+    | super::FILE_DISPOSITION_POSIX_SEMANTICS
+    | super::FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE;
+
+pub(super) fn delete_by_handle(file: &OwnedHandle) -> Result<(), Win32Error> {
     let file = file.as_raw_handle();
     let disposition_ex = w::FILE_DISPOSITION_INFORMATION_EX {
-        Flags: super::FILE_DISPOSITION_DELETE
-            | super::FILE_DISPOSITION_POSIX_SEMANTICS
-            | super::FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE,
+        Flags: DELETE_AT_CLOSE,
     };
     match map_nt_error(nt::set_file_info(file, disposition_ex)) {
         // Not every file system supports `FileDispositionInformationEx`.
@@ -876,6 +878,16 @@ fn delete_by_handle(file: &OwnedHandle) -> Result<(), Win32Error> {
     map_nt_error(nt::set_file_info(reopened, new_info))?;
     map_nt_error(set_delete_pending(file))
         .inspect_err(|_| _ = nt::set_file_info(reopened, new_basic_info(old_attributes)))
+}
+
+/// What [`delete_by_handle`] would answer. Windows refuses the last link of a program that runs or a library that is loaded.
+pub(super) fn can_be_deleted(file: &OwnedHandle) -> bool {
+    let set = |flags| {
+        let disposition = w::FILE_DISPOSITION_INFORMATION_EX { Flags: flags };
+        nt::set_file_info(file.as_raw_handle(), disposition)
+    };
+    // The file goes when the handle is closed, unless this is taken back.
+    set(DELETE_AT_CLOSE).is_ok() && set(0).is_ok()
 }
 
 /// For a handle that doesn't share deletion. The path isn't looked up again.

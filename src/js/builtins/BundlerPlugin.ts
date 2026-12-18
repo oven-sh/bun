@@ -141,10 +141,9 @@ export function runOnEndCallbacks(
       const result = callback(buildResult);
 
       if (result && $isPromise(result)) {
-        $arrayPush(
-          promises,
-          Promise.all([result]).then(all => addMessages(all[0])),
-        );
+        // `await` skips a promise's own `then`, and that `then` may not return a promise.
+        const settled = new Promise<$Node.BundlerPlugin.Messages | undefined>((ok, fail) => result.then(ok, fail));
+        $arrayPush(promises, settled.then(addMessages));
       } else {
         addMessages(result);
       }
@@ -321,7 +320,8 @@ export function runSetupFunction(
     } else if ($peekPromiseStatus(ret) === 1) {
       addStartMessages($peekPromiseSettledValue(ret));
     } else {
-      const pending = Promise.all([ret]).then(all => addStartMessages(all[0]));
+      const settled = new Promise<$Node.BundlerPlugin.Messages | undefined>((ok, fail) => ret.then(ok, fail));
+      const pending = settled.then(addStartMessages);
       // Stash the deferred promise; the aggregate handler is attached later
       // (in loadAndResolvePluginsForServe via Promise.all). Mark it as
       // handled now so a rejection that lands while it's only sitting in
@@ -537,7 +537,8 @@ export function runSetupFunction(
       if (!self.requestsByFile[graph]) requests.$forEach((file, id) => indexRequest(graph, id, file));
       const list = self.requestsByFile[graph]?.$get(importer) ?? [];
       while (list.length > 0 && !requests.$has(list[list.length - 1])) list.length--;
-      if (list.length > 0) $arrayPush(ids, list[list.length - 1]);
+      const { length } = list;
+      if (length > 0) $arrayPush(ids, list[length - 1]);
     }
     if (ids.length > 0) return ids;
     if (importer) return requestsToResolveFor("");

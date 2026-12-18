@@ -39,22 +39,25 @@ struct StaticImports {
 /// What the `import` statements below an entry point load. A program can have many entry points, so only `place` has an item for
 /// each file, and `load_statically` uses it again.
 struct StaticLoad {
-    entry: u32,
-    /// A module stands behind what it imports. The entry point isn't listed.
-    order: Vec<u32>,
-    /// The index of each file in `order`. The entry point has the one behind the last.
+    /// A module stands behind what it imports. The entry point is the last.
+    modules: Vec<LoadedModule>,
+    /// The index of each file in `modules`.
     place: Vec<usize>,
-    /// For each in `order`: what it loads, and nothing loaded before, stands from here up to it.
-    subtree_start: Vec<usize>,
-    /// By place, whether the body of the module starts after an `await` or has one. What is async only as one of an import cycle
-    /// runs at once.
-    waits: Vec<bool>,
-    /// Of `order`: where something runs beside a module that waits, that one lies in front of this.
+    /// Of `modules`: where something runs beside a module that waits, that one lies in front of this.
     functions_end: usize,
-    /// By place, whether an import cycle needs the function of the module, though it doesn't wait.
-    is_awaited_for_cycle: Vec<bool>,
-    /// By place, the module that the import cycle is entered through. That one is done last.
-    last_of_cycle: Vec<u32>,
+}
+
+struct LoadedModule {
+    file: u32,
+    /// What it loads, and nothing loaded before, stands from here up to it.
+    subtree_start: usize,
+    /// Whether its body starts after an `await` or has one. What is async only as one of an import cycle runs at once. Not set for
+    /// the entry point.
+    waits: bool,
+    /// Whether an import cycle needs its function, though it doesn't wait.
+    is_awaited_for_cycle: bool,
+    /// The module that its import cycle is entered through. That one is done last.
+    last_of_cycle: u32,
 }
 
 impl StaticLoad {
@@ -64,9 +67,12 @@ impl StaticLoad {
         self.place[file as usize]
     }
 
-    /// With the entry point.
+    fn module(&self, file: u32) -> &LoadedModule {
+        &self.modules[self.place_of(file)]
+    }
+
     fn files(&self) -> impl Iterator<Item = u32> {
-        self.order.iter().copied().chain([self.entry])
+        self.modules.iter().map(|it| it.file)
     }
 }
 
@@ -108,11 +114,11 @@ impl LinkerContext<'_, '_> {
             return Vec::new();
         }
         self.load_statically(entry, imports, load);
-        let functions = (load.order.iter().copied().enumerate())
-            .filter(|&(index, _)| {
-                load.is_awaited_for_cycle[index] || load.waits[index] && index < load.functions_end
+        let functions = (load.modules.iter().enumerate())
+            .filter(|(index, it)| {
+                it.is_awaited_for_cycle || it.waits && *index < load.functions_end
             })
-            .map(|it| it.1);
+            .map(|(_, it)| it.file);
         let functions: Vec<u32> = functions.collect();
         let can_be_function = |&file: &u32| {
             self.graph.ast.items_wrapper_ref()[file as usize].is_valid()
@@ -150,11 +156,12 @@ impl LinkerContext<'_, '_> {
                 continue;
             }
             self.load_statically(entry, &static_imports, &mut load);
-            if !(load.order.iter()).any(|&file| flags[file as usize].starts_in_place) {
+            let modules = &load.modules;
+            let entry_place = modules.len() - 1;
+            if !(modules[..entry_place].iter()).any(|it| flags[it.file as usize].starts_in_place) {
                 continue;
             }
-            // The lists below are by place. The entry point is the last.
-            let entry_place = load.order.len();
+            // The lists below are parallel to `modules`.
             let mut imports: Vec<Vec<u32>> = vec![Vec::new(); entry_place + 1];
             let mut is_loaded = vec![false; entry_place + 1];
             is_loaded[entry_place] = true;
@@ -173,14 +180,15 @@ impl LinkerContext<'_, '_> {
             let mut is_called = vec![false; entry_place + 1];
             for (index, file) in load.files().enumerate() {
                 let is_function = is_async(file) && is_wrapped(file);
-                if index == entry_place || load.waits[index] || is_function {
+                if index == entry_place || modules[index].waits || is_function {
                     for &import in &imports[index] {
                         is_called[load.place_of(import)] = is_wrapped(import);
                     }
                 }
             }
             // An import cycle starts with the module that the program enters it through.
-            for (index, &last) in load.last_of_cycle[..entry_place].iter().enumerate() {
+            for (index, module) in modules[..entry_place].iter().enumerate() {
+                let last = module.last_of_cycle;
                 if is_called[index] && is_wrapped(last) && !is_async(last) {
                     is_called[load.place_of(last)] = true;
                 }
@@ -193,15 +201,19 @@ impl LinkerContext<'_, '_> {
                 if !is_called[index] {
                     continue;
                 }
-                let file = load.order.get(index).map_or(entry, |&it| it);
-                let start = load.subtree_start.get(index).map_or(0, |&it| it);
+                let LoadedModule {
+                    file,
+                    subtree_start: start,
+                    waits,
+                    ..
+                } = modules[index];
                 let graph = graph_of[file as usize];
                 let files_of_graph = &graphs[graph as usize];
                 // One that waits for nothing runs all that it loads, in the right order.
-                let runs_all = index != entry_place && !load.waits[index];
+                let runs_all = index != entry_place && !waits;
                 let first = if runs_all || index - start <= files_of_graph.len() {
                     (start..index).find(|&it| {
-                        is_called[it] && (runs_all || graph_of[load.order[it] as usize] == graph)
+                        is_called[it] && (runs_all || graph_of[modules[it].file as usize] == graph)
                     })
                 } else {
                     (files_of_graph.iter().map(|&it| load.place[it]))
@@ -211,13 +223,14 @@ impl LinkerContext<'_, '_> {
                 if let Some(first) = first {
                     // In a cycle with a module that waits, a plain one can't start alone.
                     let is_at_once = first < load.functions_end
-                        || (first..index)
-                            .any(|it| is_called[it] && !load.waits[it] && is_async(load.order[it]));
-                    let is_late = load.waits[index] && !is_at_once;
+                        || (first..index).any(|it| {
+                            is_called[it] && !modules[it].waits && is_async(modules[it].file)
+                        });
+                    let is_late = waits && !is_at_once;
                     for it in first..index {
-                        is_called[it] &= is_late && !load.waits[it];
+                        is_called[it] &= is_late && !modules[it].waits;
                     }
-                    starts_functions[index] = is_at_once || !load.waits[index];
+                    starts_functions[index] = is_at_once || !waits;
                 }
             }
 
@@ -229,7 +242,7 @@ impl LinkerContext<'_, '_> {
                 .collect();
             for (index, file) in load.files().enumerate() {
                 if !is_wrapped(file) {
-                    let is_late = index == entry_place || load.waits[index];
+                    let is_late = index == entry_place || modules[index].waits;
                     if is_late {
                         (placements.of_files).push((entry, file, Placement::Late));
                     }
@@ -243,7 +256,7 @@ impl LinkerContext<'_, '_> {
                     for &import in imports[index].iter().filter(|_| is_late) {
                         let place = load.place_of(import);
                         is_done[place] |= place < index;
-                        let last = load.last_of_cycle[place];
+                        let last = modules[place].last_of_cycle;
                         let place = load.place_of(last);
                         if place < index
                             && is_async(last)
@@ -254,7 +267,7 @@ impl LinkerContext<'_, '_> {
                         }
                     }
                 } else if is_called[index] {
-                    let is_late = load.waits[index]
+                    let is_late = modules[index].waits
                         && index >= load.functions_end
                         && !starts_functions[index];
                     is_done[index] |= is_late;
@@ -354,42 +367,37 @@ impl LinkerContext<'_, '_> {
 
     fn nothing_loaded(&self) -> StaticLoad {
         StaticLoad {
-            entry: 0,
-            order: Vec::new(),
+            modules: Vec::new(),
             place: vec![StaticLoad::NOT_LOADED; self.graph.ast.len()],
-            subtree_start: Vec::new(),
-            waits: Vec::new(),
             functions_end: 0,
-            is_awaited_for_cycle: Vec::new(),
-            last_of_cycle: Vec::new(),
         }
     }
 
     /// `load`: what another entry point has loaded.
     fn load_statically(&self, entry: u32, imports: &StaticImports, load: &mut StaticLoad) {
         const LOADING: usize = StaticLoad::NOT_LOADED - 1;
-        for &file in load.order.iter().chain([&load.entry]) {
-            load.place[file as usize] = StaticLoad::NOT_LOADED;
+        for module in load.modules.drain(..) {
+            load.place[module.file as usize] = StaticLoad::NOT_LOADED;
         }
-        load.entry = entry;
-        load.order.clear();
-        load.subtree_start.clear();
         let mut pending = vec![(entry, None)];
         while let Some((file, start)) = pending.pop() {
             let place = &mut load.place[file as usize];
-            if let Some(start) = start {
-                *place = load.order.len();
-                load.order.push(file);
-                load.subtree_start.push(start);
+            if let Some(subtree_start) = start {
+                *place = load.modules.len();
+                load.modules.push(LoadedModule {
+                    file,
+                    subtree_start,
+                    waits: false,
+                    is_awaited_for_cycle: false,
+                    last_of_cycle: u32::MAX,
+                });
             } else if *place == StaticLoad::NOT_LOADED {
                 *place = LOADING;
-                pending.push((file, Some(load.order.len())));
+                pending.push((file, Some(load.modules.len())));
                 let of_file = &imports.of_files[file as usize];
                 pending.extend(of_file.iter().rev().map(|&it| (it, None)));
             }
         }
-        load.order.pop();
-        load.subtree_start.pop();
         self.find_what_waits(imports, load);
     }
 
@@ -401,19 +409,21 @@ impl LinkerContext<'_, '_> {
             cycle_of,
             cycles,
         } = imports;
-        let entry_place = load.order.len();
+        let entry_place = load.modules.len() - 1;
         // An import cycle is done when the module is that it was entered through. That one is the last of them.
-        load.last_of_cycle.clear();
-        load.last_of_cycle.resize(entry_place + 1, u32::MAX);
         let mut entered_cycles: Vec<u32> = Vec::new();
         for index in (0..=entry_place).rev() {
-            if load.last_of_cycle[index] != u32::MAX {
+            let LoadedModule {
+                file,
+                last_of_cycle,
+                ..
+            } = load.modules[index];
+            if last_of_cycle != u32::MAX {
                 continue;
             }
-            let file = load.order.get(index).map_or(load.entry, |&it| it);
             let cycle = cycle_of[file as usize];
             for &it in &cycles[cycle as usize] {
-                load.last_of_cycle[load.place[it]] = file;
+                load.modules[load.place[it]].last_of_cycle = file;
             }
             // The entry point has no function.
             if cycles[cycle as usize].len() > 1 && index != entry_place {
@@ -424,24 +434,24 @@ impl LinkerContext<'_, '_> {
         let awaits = self.graph.ast.items_top_level_await_keyword();
         let has_await = |file: u32| !awaits[file as usize].is_empty();
         // A row for each module, with a bit for each `await` that it waits for.
-        let files_with_await = load.order.iter().filter(|&&file| has_await(file)).count();
+        let modules = &load.modules[..entry_place];
+        let files_with_await = modules.iter().filter(|it| has_await(it.file)).count();
         let row = files_with_await.div_ceil(u64::BITS as usize);
         let mut waits_for = vec![0u64; row * entry_place];
-        load.waits.clear();
-        load.waits.resize(entry_place + 1, false);
         load.functions_end = 0;
         let (mut plain_end, mut awaits_in_front) = (0, 0);
         let mut waits_for_itself: Vec<usize> = Vec::new();
-        for (index, &file) in load.order.iter().enumerate() {
+        for index in 0..entry_place {
+            let file = load.modules[index].file;
             let (in_front, of_file) = waits_for.split_at_mut(row * index);
             let of_file = &mut of_file[..row];
             for &import in &of_files[file as usize] {
                 let is_same_cycle = cycle_of[import as usize] == cycle_of[file as usize];
                 let place = match is_same_cycle {
                     true => load.place_of(import),
-                    false => load.place_of(load.last_of_cycle[load.place_of(import)]),
+                    false => load.place_of(load.module(import).last_of_cycle),
                 };
-                if place < index && load.waits[place] {
+                if place < index && load.modules[place].waits {
                     let of_import = &in_front[row * place..][..row];
                     of_file
                         .iter_mut()
@@ -450,9 +460,10 @@ impl LinkerContext<'_, '_> {
                 }
             }
             let others: usize = of_file.iter().map(|it| it.count_ones() as usize).sum();
-            load.waits[index] = others > 0 || has_await(file);
+            let waits = others > 0 || has_await(file);
+            load.modules[index].waits = waits;
             let does_anything = has_await(file) || self.does_anything(file);
-            if !load.waits[index] {
+            if !waits {
                 if does_anything {
                     plain_end = index + 1;
                 }
@@ -482,14 +493,14 @@ impl LinkerContext<'_, '_> {
         for &cycle in &entered_cycles {
             let cycle = &cycles[cycle as usize];
             let starts_early = |it: usize| {
-                !load.waits[load.place[it]]
+                !load.module(it as u32).waits
                     && flags[it].wrap != WrapKind::None
                     && self.does_anything(it as u32)
             };
-            if cycle.iter().any(|&it| load.waits[load.place[it]])
+            if cycle.iter().any(|&it| load.module(it as u32).waits)
                 && cycle.iter().any(|&it| starts_early(it))
             {
-                let last = load.last_of_cycle[load.place[cycle[0]]];
+                let last = load.module(cycle[0] as u32).last_of_cycle;
                 load.functions_end = load.functions_end.max(load.place_of(last) + 1);
             }
         }
@@ -498,21 +509,24 @@ impl LinkerContext<'_, '_> {
         // of them are functions or none is.
         let has_function = |cycle: u32| {
             (cycles[cycle as usize].iter().map(|&it| load.place[it]))
-                .any(|it| load.waits[it] && it < load.functions_end)
+                .any(|it| load.modules[it].waits && it < load.functions_end)
         };
         let mut functions_of_cycles: Vec<u32> = entered_cycles;
         functions_of_cycles.retain(|&cycle| has_function(cycle));
 
         // A function that imports a module of a cycle waits for the whole cycle. `__esmAsync()` sees to that, which needs the functions of
         // the cycle if the file doesn't import the last one itself.
-        for (index, &file) in load.order[..load.functions_end].iter().enumerate() {
-            let of_file = &of_files[file as usize];
-            for &import in of_file.iter().filter(|_| load.waits[index]) {
-                let last = load.last_of_cycle[load.place_of(import)];
+        for module in load.modules[..load.functions_end]
+            .iter()
+            .filter(|it| it.waits)
+        {
+            let of_file = &of_files[module.file as usize];
+            for &import in of_file {
+                let last = load.module(import).last_of_cycle;
                 let cycle = cycle_of[import as usize];
                 if last != import
-                    && load.waits[load.place_of(last)]
-                    && cycle != cycle_of[file as usize]
+                    && load.module(last).waits
+                    && cycle != cycle_of[module.file as usize]
                     && !of_file.contains(&last)
                 {
                     functions_of_cycles.push(cycle);
@@ -523,14 +537,12 @@ impl LinkerContext<'_, '_> {
         functions_of_cycles.dedup();
         // The functions of a cycle start together, where the last of them stands. What the cycle loads in between has to be a function
         // too, or it would run before all of them.
-        load.is_awaited_for_cycle.clear();
-        load.is_awaited_for_cycle.resize(entry_place + 1, false);
         let mut loaded_by_cycles: Vec<(usize, usize)> = Vec::new();
         for cycle in functions_of_cycles {
             let (mut first, mut last) = (entry_place, 0);
             for &it in &cycles[cycle as usize] {
                 let place = load.place[it];
-                load.is_awaited_for_cycle[place] = true;
+                load.modules[place].is_awaited_for_cycle = true;
                 (first, last) = (first.min(place), last.max(place));
             }
             loaded_by_cycles.push((first, last));
@@ -539,12 +551,12 @@ impl LinkerContext<'_, '_> {
         let wrapper_refs = self.graph.ast.items_wrapper_ref();
         let mut marked_end = 0;
         for (first, last) in loaded_by_cycles {
-            for index in first.max(marked_end).min(last)..last {
-                let file = load.order[index];
+            for module in &mut load.modules[first.max(marked_end).min(last)..last] {
+                let file = module.file;
                 let can_be_function = wrapper_refs[file as usize].is_valid()
                     && flags[file as usize].wrap != WrapKind::Cjs;
-                if can_be_function && (load.waits[index] || self.does_anything(file)) {
-                    load.is_awaited_for_cycle[index] = true;
+                if can_be_function && (module.waits || self.does_anything(file)) {
+                    module.is_awaited_for_cycle = true;
                 }
             }
             marked_end = marked_end.max(last);

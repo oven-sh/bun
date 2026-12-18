@@ -166,6 +166,7 @@ pub(crate) mod input_source_map;
 pub(crate) mod legal_comments;
 pub(crate) mod no_bundle;
 pub(crate) mod overwrite;
+pub mod plugin_data;
 pub mod prelinked_module_graph;
 mod resolve_for_plugin;
 mod resolve_import;

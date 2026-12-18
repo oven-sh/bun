@@ -212,7 +212,29 @@ test.concurrent("syncBuiltinESMExports() leaves the exports that nothing replace
   expect(await run(source)).toEqual(["", "", "event"]);
 });
 
-test.concurrent("syncBuiltinESMExports() reads no inherited properties", async () => {
+test.concurrent("syncBuiltinESMExports() updates the import of an inherited method", async () => {
+  const source = `
+    import process, { eventNames } from "node:process";
+    import * as namespace from "node:process";
+    import { syncBuiltinESMExports } from "node:module";
+    let owner = process;
+    while (!Object.hasOwn(owner, "eventNames")) owner = Object.getPrototypeOf(owner);
+    const original = owner.eventNames;
+    const { name } = eventNames;
+    owner.eventNames = function () { return this === process && "replaced"; };
+    syncBuiltinESMExports();
+    console.log(owner !== process, eventNames(), namespace.eventNames(), eventNames.name === name);
+    owner.eventNames = original;
+    syncBuiltinESMExports();
+    console.log(Array.isArray(eventNames()));
+    delete owner.eventNames;
+    syncBuiltinESMExports();
+    console.log(typeof eventNames);
+  `;
+  expect(await run(source)).toEqual(["true replaced replaced true", "true", "undefined"]);
+});
+
+test.concurrent("syncBuiltinESMExports() of an own export reads no inherited properties", async () => {
   const source = `
     import fs, { statSync } from "node:fs";
     import { syncBuiltinESMExports } from "node:module";

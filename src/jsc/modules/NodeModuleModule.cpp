@@ -916,13 +916,19 @@ static JSValue changedBuiltinExport(JSGlobalObject* globalObject, JSObject* expo
         return value;
     }
 
-    // exportObjectProperties() binds the methods that an object inherits.
     JSValue inherited = exports->get(globalObject, name);
     RETURN_IF_EXCEPTION(scope, {});
-    auto* bound = dynamicDowncast<JSBoundFunction>(current);
-    if (inherited == current || (bound && bound->boundThis() == exports && inherited == bound->targetFunction()))
+    if (inherited == current)
         return {};
-    return jsUndefined();
+    // exportObjectProperties() binds the methods that an object inherits. Other exports were the object's own.
+    auto* bound = dynamicDowncast<JSBoundFunction>(current);
+    if (!bound || bound->boundThis() != exports)
+        return jsUndefined();
+    if (inherited == bound->targetFunction())
+        return {};
+    if (!inherited.isCallable())
+        return inherited;
+    RELEASE_AND_RETURN(scope, bindInheritedMethod(globalObject, exports, name, asObject(inherited)));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionSyncBuiltinESMExports,

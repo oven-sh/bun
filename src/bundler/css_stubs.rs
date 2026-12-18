@@ -222,6 +222,11 @@ impl LinkerContext<'_, '_> {
 
     /// Removes each `(file, part)` that reads a CSS module, also through other parts such as `const a = () => styles.a`.
     pub(crate) fn remove_readers_of_css_modules(&self, parts: &mut Vec<(IndexInt, u32)>) {
+        let is_css_module =
+            |file| self.css_source_index(file).is_some() && !self.is_css_without_exports(file);
+        if !(self.graph.reachable_files.iter()).any(|it| is_css_module(it.get())) {
+            return;
+        }
         let node_of = |&(file, part): &(IndexInt, u32)| (file, DependencyTarget::Part(part));
 
         // Visit what they read once, and note who reads it.
@@ -229,7 +234,7 @@ impl LinkerContext<'_, '_> {
         let mut readers: FxHashMap<_, Vec<_>> = stack.iter().map(|&it| (it, Vec::new())).collect();
         let mut reads_css = Vec::new();
         while let Some(node @ (file, target)) = stack.pop() {
-            if self.css_source_index(file).is_some() && !self.is_css_without_exports(file) {
+            if is_css_module(file) {
                 reads_css.push(node);
                 continue;
             }

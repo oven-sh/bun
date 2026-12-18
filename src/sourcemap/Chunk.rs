@@ -10,6 +10,7 @@ use crate::{
 #[derive(Clone)]
 pub struct Chunk {
     pub buffer: MutableString,
+    /// Boxed so that a chunk without names stays small.
     pub names: Option<Box<ChunkNames>>,
 
     /// This end state will be used to rewrite the start of the following source

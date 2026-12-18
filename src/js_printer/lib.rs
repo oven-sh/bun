@@ -2739,7 +2739,8 @@ pub(crate) mod __gated_printer {
                 if let Some(name) =
                     name_to_keep.take_if(|_| keep_names::is_static_initializer(item))
                 {
-                    // Unlike in esbuild, the first parameters stay ahead of the block.
+                    // Unlike in esbuild, the first method goes ahead of the name block. Code that reads a
+                    // constructor's parameters from `toString()` takes the first "(" in the class.
                     moved_method = keep_names::method_to_move_before(properties, i);
                     if let Some(method) = moved_method {
                         self.print_semicolon_if_needed();

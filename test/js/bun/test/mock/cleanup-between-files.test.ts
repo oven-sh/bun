@@ -297,6 +297,27 @@ describe.concurrent("what a test file leaves for the next one", () => {
         `,
       },
     },
+    "a clock that a preload sets in a beforeAll() that runs for each file is off while the next file loads": {
+      args: ["--isolate=modules", "--preload", "./preload.ts"],
+      files: {
+        "preload.ts": `
+          import { beforeAll, setSystemTime } from "bun:test";
+          beforeAll(() => setSystemTime(new Date("2020-01-01")));
+        `,
+        "a.test.ts": `
+          import { expect, test } from "bun:test";
+          test("a", () => expect(new Date().getUTCFullYear()).toBe(2020));
+        `,
+        "b.test.ts": `
+          import { expect, test } from "bun:test";
+          const year = new Date().getUTCFullYear();
+          test("b", () => {
+            expect(year).not.toBe(2020);
+            expect(new Date().getUTCFullYear()).toBe(2020);
+          });
+        `,
+      },
+    },
     "fake timers that a preload turns on in beforeAll() stay on": {
       args: ["--preload", "./preload.ts"],
       files: {
@@ -396,6 +417,47 @@ test("a test file may replace many spies", async () => {
       import { expect, test } from "bun:test";
       import { object } from "./object";
       test("b", () => expect(new Set(Object.values(object).map(fn => fn()))).toEqual(new Set(["replaced"])));
+    `,
+  });
+  expect(results).toEqual(["(pass) a", "(pass) b"]);
+  expect(exitCode).toBe(0);
+});
+
+test("a Proxy trap that makes a spy each time it runs doesn't keep the file from ending", async () => {
+  const { results, exitCode } = await run({
+    "proxy.ts": `
+      import { spyOn } from "bun:test";
+      export const state = { isArmed: false, made: [] };
+      export const proxy = new Proxy({ method: () => "real" }, {
+        getOwnPropertyDescriptor(target, key) {
+          // The limit only keeps a broken build from running forever.
+          if (state.isArmed && state.made.length < 1000) {
+            const object = { method: () => "real" };
+            state.made.push(object);
+            spyOn(object, "method");
+          }
+          return Reflect.getOwnPropertyDescriptor(target, key);
+        },
+      });
+    `,
+    "a.test.ts": `
+      import { spyOn, test } from "bun:test";
+      import { proxy, state } from "./proxy";
+      test("a", () => {
+        globalThis.spy = spyOn(proxy, "method");
+        proxy.method = () => "replaced";
+        state.isArmed = true;
+      });
+    `,
+    "b.test.ts": `
+      import { expect, jest, test } from "bun:test";
+      import { proxy, state } from "./proxy";
+      test("b", () => {
+        state.isArmed = false;
+        expect(proxy.method()).toBe("replaced");
+        expect(state.made.length).toBeWithin(1, 10);
+        expect(state.made.some(object => jest.isMockFunction(object.method))).toBe(false);
+      });
     `,
   });
   expect(results).toEqual(["(pass) a", "(pass) b"]);

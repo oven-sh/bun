@@ -1317,6 +1317,7 @@ __attribute__((minsize)) void JSMockFunction::didFinishTestFile(Zig::GlobalObjec
     JSC::Exception* firstException = nullptr;
     MarkedArgumentBuffer coveredSpies;
     bool hasRestored = false;
+    size_t previouslyCovered = std::numeric_limits<size_t>::max();
     // Loop, because a Proxy trap hit while restoring one spy may install another.
     while (globalObject->mockModule.activeSpies) {
         forEachIn(globalObject, List::Spies, [&](JSMockFunction* spy) {
@@ -1354,9 +1355,12 @@ __attribute__((minsize)) void JSMockFunction::didFinishTestFile(Zig::GlobalObjec
         // Restoring a spy may have uncovered another one, or a fake timer function that was installed over one.
         if (hasRestored)
             Bun__FakeTimers__takeOffStaleFakes(globalObject);
+        // Ask the others again only while that uncovers some, because a Proxy trap may make and lose a spy each time it's asked.
+        bool askAgain = hasRestored && coveredSpies.size() < previouslyCovered;
+        previouslyCovered = coveredSpies.size();
         for (size_t i = 0; i < coveredSpies.size(); ++i) {
             auto* spy = uncheckedDowncast<JSMockFunction>(coveredSpies.at(i));
-            if (hasRestored && spy->m_spyTarget)
+            if (askAgain && spy->m_spyTarget)
                 spy->enter(List::Spies);
             else // The file has put something else on the property, which isn't the spy's to undo.
                 spy->didUninstall();

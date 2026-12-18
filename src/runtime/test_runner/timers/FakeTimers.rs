@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use crate::api::cron::CronJob;
 use crate::jsc::virtual_machine::VirtualMachine;
 use crate::jsc_hooks::timer_all;
+use crate::test_runner::module_mock::is_in_preload_that_runs_once;
 use crate::timer::{
     Clock, EventLoopTimer, EventLoopTimerState, EventLoopTimerTag, ImmediateObject, TimeoutObject,
     TimerHeap, call_catching, discard_js_timer,
@@ -26,7 +27,6 @@ unsafe extern "C" {
         value: JSValue,
         was_missing: Option<&mut bool>,
     ) -> JSValue;
-    safe fn JSMock__isInPreloadForAllTestFiles(global: &JSGlobalObject) -> bool;
 }
 
 unsafe extern "C" {
@@ -563,7 +563,7 @@ extern "C" fn Bun__FakeTimers__setSystemTime(global: &JSGlobalObject, ms: f64) {
     let this = &timer_all().fake_timers;
     let vm = global.bun_vm();
     if !this.active.get() {
-        this.from_preload.set(JSMock__isInPreloadForAllTestFiles(global));
+        this.from_preload.set(is_in_preload_that_runs_once(global));
         return;
     }
     if ms.is_nan() {
@@ -717,7 +717,7 @@ impl FakeTimers {
         self.faked.set(options.faked);
         self.fakes_abort_signal_timeout
             .set(options.fakes_abort_signal_timeout);
-        self.from_preload.set(JSMock__isInPreloadForAllTestFiles(global));
+        self.from_preload.set(is_in_preload_that_runs_once(global));
         self.installs.update(|installs| installs.wrapping_add(1));
         self.loop_limit.set(options.loop_limit);
         self.now.set(Timespec::EPOCH);

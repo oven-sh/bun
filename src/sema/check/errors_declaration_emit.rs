@@ -4571,10 +4571,16 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             },
             _ => Atom::NONE,
         };
-        let Some(first) = host.first().filter(|_| name.is_some()) else {
+        // "find the first named syntax list element and use its' name & modifiers": the variable that a class extends,
+        // which comes before the class, has no name.
+        let named = match hir[s].kind {
+            StmtKind::Class(_) => host.iter().rfind(|it| it.kind == StatementKind::Other),
+            _ => host.first(),
+        };
+        let Some(named) = named.filter(|_| name.is_some()) else {
             return host;
         };
-        let modifiers = first.modifiers.clone();
+        let modifiers = named.modifiers.clone();
         host.push(self.namespace_declaration(modifiers, self.name(name), &members));
         host
     }

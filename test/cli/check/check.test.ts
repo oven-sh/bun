@@ -4963,6 +4963,21 @@ const kind: number = Shape.kind;
         `);
       });
 
+      // The declaration file has a variable for the base before the class. The namespace with `sides` is exported as the
+      // class is, so the two merge.
+      test("keeps the expando members of a class that extends an expression", async () => {
+        using dir = monorepo({
+          "packages/lib/tsconfig.json": library["packages/lib/tsconfig.json"],
+          "packages/lib/src/esm.mjs": `export class Shape extends (class {}) {}\nShape.sides = 4;\n`,
+          "packages/app/tsconfig.json": app({ allowJs: true }),
+          "packages/app/src/index.ts": `import { Shape } from "../../lib/src/esm.mjs";\nexport const sides: string = Shape.sides;\n`,
+        });
+        const { stdout } = await check(dir);
+        expect(stdout).toMatchInlineSnapshot(
+          `"packages/app/src/index.ts(2,14): error TS2322: Type 'number' is not assignable to type 'string'."`,
+        );
+      });
+
       test("has no declaration files under noEmit", async () => {
         // The second project would resolve a `helpers.d.ts` next to `helpers.js` instead of `helpers.js`.
         const compilerOptions = {

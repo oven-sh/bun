@@ -699,10 +699,84 @@ describe("node:inspector", () => {
       expect(depth).toBeGreaterThan(260);
     });
 
-    test.if(isLinux).each([
+    test("a profile keeps the functions that only its samples refer to", async () => {
+      const names = await run(`
+        import { edenGC, fullGC } from "bun:jsc";
+        const call = (name, ms) => new Function("busy", \`(function \${name}() { busy(\${ms}); })();\`)(busy);
+        function collectAndReuse() {
+          for (const collect of [edenGC, fullGC, edenGC, () => Bun.gc(true)]) collect();
+          for (let i = 0; i < 100; i++) call("other" + i, 0);
+        }
+        let names = [];
+        for (let ms = 10; ms < 2000 && names.length < 2; ms *= 2) {
+          session.post("Profiler.start");
+          call("first", ms);
+          collectAndReuse();
+          call("last", ms);
+          collectAndReuse();
+          const { nodes } = session.post("Profiler.stop").profile;
+          names = ["first", "last"].filter(name => nodes.some(node => node.callFrame.functionName === name));
+        }
+        console.log(JSON.stringify(names));
+      `);
+      expect(names).toEqual(["first", "last"]);
+    });
+
+    test.each(["discard", "stop"])("what a session keeps its profile in takes any calls, %s() first", async first => {
+      const result = await run(`
+        const other = new Session();
+        other.connect();
+        other.post("Profiler.enable");
+        for (const each of [session, other]) each.post("Profiler.start");
+        // Bun.deepMatch() compares private fields too.
+        const found = new Set();
+        Object.defineProperty(Function.prototype, "getter", { enumerable: true, get() { found.add(this); } });
+        Bun.deepMatch(session, other);
+        for (const each of found) if (each.name === "${first}") each();
+        const running = [...found].filter(each => each.name === "isRunning").map(each => each());
+        for (const operands of [[], [3], ["text"], [{}]]) for (const each of found) each(...operands);
+        const errors = [session, other].map(each => {
+          try { each.post("Profiler.stop"); } catch (error) { return error.message; }
+        });
+        console.log(JSON.stringify({ found: [...new Set([...found].map(each => each.name))].sort(), running, errors }));
+      `);
+      const error = "Inspector error -32000: Profiler is not started";
+      expect(result).toEqual({
+        found: ["discard", "isRunning", "stop"],
+        running: [false, false],
+        errors: [error, error],
+      });
+    });
+
+    const endedByTheSession = [
       ["Profiler.stop", `session.post("Profiler.start"); during(); await stop();`],
       ["Profiler.disable", `session.post("Profiler.start"); during(); session.post("Profiler.disable");`],
       ["disconnect()", `session.post("Profiler.start"); during(); session.disconnect();`],
+    ];
+    // More than get an allocation of their own.
+    const manySessions = `
+      for (let i = 0; i < 25; i++) {
+        startedSession().post("Profiler.stop");
+        startedSession().post("Profiler.disable");
+        startedSession().disconnect();
+        startedSession(during);
+      }`;
+    test.if(isLinux).each([
+      ...endedByTheSession,
+      // A collection would end it too.
+      ...endedByTheSession.map(([name, code]) => [name + " alone", code, { ...bunEnv, BUN_JSC_useGC: "0" }]),
+      ["a session that is collected", `startedSession(during);`],
+      ["sessions that are collected, whatever became of their profiles", manySessions],
+      ["these, while the collector never rests", manySessions, { ...bunEnv, BUN_JSC_collectContinuously: "1" }],
+      [
+        "a session that only a function in its samples leads to",
+        `(() => {
+           const session = startedSession();
+           sampleTwice(function work() {
+             return busy(5), session;
+           });
+         })();`,
+      ],
       ["profile()", `profile(during);`],
       ["profile() of a function that throws", `try { profile(() => { during(); throw 0; }); } catch {}`],
       ["profile() of an async function", `await profile(async () => during());`],
@@ -716,16 +790,17 @@ describe("node:inspector", () => {
         "a promise that only a function in its samples could resolve",
         `profile(() => {
            const { promise, resolve } = Promise.withResolvers();
-           const work = () => (busy(5), resolve);
-           // With the same interval, it shares all its samples but the first.
-           const samplesOfWork = () =>
-             profile(work).stackTraces.traces.filter(trace => trace.frames.some(frame => frame.name === "work"));
-           while (samplesOfWork().length < 2);
+           sampleTwice(function work() {
+             return busy(5), resolve;
+           });
            return promise;
          });`,
       ],
-    ])("the sampler's thread ends with %s", async (_, statements) => {
-      const samplers = await run(`
+    ] as [string, string, typeof bunEnv?][])(
+      "the sampler's thread ends with %s",
+      async (_, statements, env = bunEnv) => {
+        const samplers = await run(
+          `
         import { profile } from "bun:jsc";
         import { readdirSync, readFileSync } from "node:fs";
         // What is left of "jsc.sampling-profiler.thread".
@@ -738,12 +813,29 @@ describe("node:inspector", () => {
         function during() {
           for (const end = performance.now() + 3000; !count(); ) if (performance.now() > end) process.exit(1);
         }
+        function startedSession(meanwhile) {
+          const session = new Session();
+          session.connect();
+          session.post("Profiler.enable");
+          session.post("Profiler.start");
+          meanwhile?.();
+          return session;
+        }
+        // With the same interval, a profile shares all its samples but the first.
+        function sampleTwice(work) {
+          const samples = () =>
+            profile(work).stackTraces.traces.filter(trace => trace.frames.some(frame => frame.name === "work"));
+          for (const end = performance.now() + 3000; samples().length < 2; ) if (performance.now() > end) process.exit(1);
+        }
         ${statements}
         for (const end = performance.now() + 3000; count() && performance.now() < end; Bun.gc(true)) await sleep(1);
         console.log(count());
-      `);
-      expect(samplers).toBe(0);
-    });
+      `,
+          env,
+        );
+        expect(samplers).toBe(0);
+      },
+    );
 
     // Node reports most of this as (idle), like all native code after a callback:
     // https://github.com/nodejs/node/blob/v26.12.1/src/api/callback.cc#L156

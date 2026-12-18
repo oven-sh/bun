@@ -1,7 +1,9 @@
 //! All that passes between a worker and the thread that made it.
 
-use core::cell::RefCell;
-use std::sync::OnceLock;
+use core::cell::{Cell, RefCell};
+use core::num::NonZeroU64;
+use core::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use bun_core::{SharedString, String as BunString};
 use bun_event_loop::ConcurrentTask::ConcurrentTask;
@@ -94,12 +96,12 @@ pub(super) enum Question {
         interval_microseconds: u32,
         sample_limit: u32,
     },
-    StopCpuProfile(u32),
+    StopCpuProfile(Option<NonZeroU64>),
     CpuUsage,
 }
 
 pub(super) enum Answer {
-    CpuProfileId(u32),
+    CpuProfile(Option<WorkerCpuProfile>),
     Text(BunString),
     HeapStatistics {
         size: usize,
@@ -109,11 +111,54 @@ pub(super) enum Answer {
     CpuUsage([u64; 2]),
 }
 
+/// In Node, a dropped handle samples until the worker exits: https://github.com/nodejs/node/blob/v26.12.1/lib/internal/worker.js#L142
+pub struct WorkerCpuProfile {
+    worker: VmHandle,
+    dropped: Arc<DroppedCpuProfiles>,
+    /// `None` once the worker has been asked to stop it.
+    pub(super) id: Cell<Option<NonZeroU64>>,
+}
+
+/// A task would be work, after which the worker emits `beforeExit` again.
+#[derive(Default)]
+struct DroppedCpuProfiles {
+    ids: Guarded<Vec<NonZeroU64>>,
+    /// Saves every turn of the worker's loop the lock.
+    has_ids: AtomicBool,
+}
+
+impl DroppedCpuProfiles {
+    fn push(&self, id: NonZeroU64) {
+        let mut ids = self.ids.lock();
+        ids.push(id);
+        self.has_ids.store(true, Ordering::SeqCst);
+    }
+
+    fn take(&self) -> Vec<NonZeroU64> {
+        if !self.has_ids.load(Ordering::SeqCst) {
+            return Vec::new();
+        }
+        let mut ids = self.ids.lock();
+        self.has_ids.store(false, Ordering::SeqCst);
+        core::mem::take(&mut *ids)
+    }
+}
+
+impl Drop for WorkerCpuProfile {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.get() {
+            self.dropped.push(id);
+            self.worker.wake();
+        }
+    }
+}
+
 const EMPTY_CPU_PROFILE: &str =
     r#"{"nodes":[],"startTime":0,"endTime":0,"samples":[],"timeDeltas":[]}"#;
 
 impl Question {
-    fn answer(self, vm: &crate::VM) -> Answer {
+    fn answer(self, mailbox: &Mailbox, worker: &VirtualMachine) -> Answer {
+        let vm = worker.jsc_vm();
         match self {
             Self::HeapSnapshot => Answer::Text(bun_heap_profiler::generate_heap_snapshot_v8(vm)),
             Self::HeapStatistics => Answer::HeapStatistics {
@@ -124,18 +169,23 @@ impl Question {
             Self::StartCpuProfile {
                 interval_microseconds,
                 sample_limit,
-            } => Answer::CpuProfileId(bun_cpu_profiler::start_profile_of_worker(
-                vm,
-                interval_microseconds,
-                sample_limit,
-            )),
-            Self::StopCpuProfile(id) => {
-                let profile = bun_cpu_profiler::stop_profile_of_worker(vm, id);
-                Answer::Text(match profile.is_empty() {
-                    true => BunString::static_(EMPTY_CPU_PROFILE),
-                    false => profile,
-                })
+            } => {
+                mailbox.discard_dropped_cpu_profiles(vm);
+                let id = bun_cpu_profiler::start_profile_of_worker(
+                    vm,
+                    interval_microseconds,
+                    sample_limit,
+                );
+                Answer::CpuProfile(id.map(|id| WorkerCpuProfile {
+                    worker: worker.handle(),
+                    dropped: Arc::clone(&mailbox.dropped_cpu_profiles),
+                    id: Cell::new(Some(id)),
+                }))
             }
+            Self::StopCpuProfile(id) => Answer::Text(match id {
+                Some(id) => bun_cpu_profiler::stop_profile_of_worker(vm, id),
+                None => BunString::static_(EMPTY_CPU_PROFILE),
+            }),
             Self::CpuUsage => Answer::CpuUsage(bun_sys::thread_cpu_usage().unwrap_or_default()),
         }
     }
@@ -199,6 +249,7 @@ pub(crate) struct Mailbox {
     worker: OnceLock<VmHandle>,
     to_worker: Guarded<Inbox>,
     held_requests: Guarded<Vec<Request>>,
+    dropped_cpu_profiles: Arc<DroppedCpuProfiles>,
     pub(super) to_parent: Guarded<Inbox>,
     /// `[workerData, environmentData]`
     data: Guarded<Option<Envelope>>,
@@ -212,6 +263,7 @@ impl Mailbox {
             worker: OnceLock::new(),
             to_worker: Guarded::default(),
             held_requests: Guarded::default(),
+            dropped_cpu_profiles: Arc::default(),
             to_parent: Guarded::default(),
             data: Guarded::new(Some(data)),
         }
@@ -238,6 +290,10 @@ impl Mailbox {
         };
         drop(held);
         ToWorker::Request(request).post(worker)
+    }
+
+    pub(super) fn has_delivered(&self, profile: &WorkerCpuProfile) -> bool {
+        Arc::ptr_eq(&self.dropped_cpu_profiles, &profile.dropped)
     }
 
     // ── for the worker ──
@@ -289,11 +345,17 @@ impl Mailbox {
     }
 
     fn answer(&self, vm: &VirtualMachine, request: Request) {
-        let mut answer = request.question.answer(vm.jsc_vm());
+        let mut answer = request.question.answer(self, vm);
         if let Answer::Text(text) = &mut answer {
             text.make_thread_shareable();
         }
         self.post_to_parent(ToParent::Answer(request.id, answer));
+    }
+
+    pub(crate) fn discard_dropped_cpu_profiles(&self, vm: &crate::VM) {
+        for id in self.dropped_cpu_profiles.take() {
+            bun_cpu_profiler::discard_profile_of_worker(vm, id);
+        }
     }
 
     pub(crate) fn report(&self, error: ErrorReport) {

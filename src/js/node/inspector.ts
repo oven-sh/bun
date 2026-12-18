@@ -18,7 +18,6 @@ const kProtocolError = Symbol("kProtocolError");
 
 // Native profiler functions exposed via $newCppFunction
 const startCPUProfiler = $newCppFunction("JSInspectorProfiler.cpp", "jsFunction_startCPUProfiler", 1);
-const stopCPUProfiler = $newCppFunction("JSInspectorProfiler.cpp", "jsFunction_stopCPUProfiler", 1);
 const startPreciseCoverage = $newCppFunction("JSInspectorProfiler.cpp", "jsFunction_startPreciseCoverage", 0);
 const stopPreciseCoverage = $newCppFunction("JSInspectorProfiler.cpp", "jsFunction_stopPreciseCoverage", 0);
 const collectPreciseCoverage = $newCppFunction("JSInspectorProfiler.cpp", "jsFunction_collectPreciseCoverage", 0);
@@ -431,7 +430,8 @@ class Session extends EventEmitter {
   #connected = false;
   #profilerEnabled = false;
   #samplingInterval = 0;
-  #cpuProfileId = 0;
+  // The profile ends with it. Node never collects a connected session: https://github.com/nodejs/node/blob/v26.12.1/lib/inspector.js#L66
+  #cpuProfile: { isRunning(): boolean; stop(): string; discard(): void } | undefined = undefined;
   #preciseCoverageEnabled = false;
   #preciseCoverageCallCount = false;
   #preciseCoverageDetailed = false;
@@ -459,10 +459,10 @@ class Session extends EventEmitter {
     if (!(scripts instanceof Error)) this.#rebaseCoverage(scripts);
   }
 
-  #stopCPUProfile() {
-    const id = this.#cpuProfileId;
-    this.#cpuProfileId = 0;
-    return stopCPUProfiler(id);
+  #takeCPUProfile() {
+    const profile = this.#cpuProfile;
+    this.#cpuProfile = undefined;
+    return profile;
   }
 
   connect() {
@@ -481,7 +481,7 @@ class Session extends EventEmitter {
 
   disconnect() {
     if (!this.#connected) return;
-    if (this.#cpuProfileId) this.#stopCPUProfile();
+    this.#takeCPUProfile()?.discard();
     this.#samplingInterval = 0;
     if (this.#preciseCoverageEnabled) {
       stopPreciseCoverage();
@@ -571,7 +571,7 @@ class Session extends EventEmitter {
         return {};
 
       case "Profiler.disable":
-        if (this.#cpuProfileId) this.#stopCPUProfile();
+        this.#takeCPUProfile()?.discard();
         // V8's Profiler agent stops precise coverage on disable; without this
         // the control-flow profiler keeps instrumenting newly-compiled code.
         if (this.#preciseCoverageEnabled) {
@@ -583,19 +583,21 @@ class Session extends EventEmitter {
 
       case "Profiler.start":
         if (!this.#profilerEnabled) return $ERR_INSPECTOR_COMMAND("-32000: Profiler is not enabled");
-        this.#cpuProfileId ||= startCPUProfiler(this.#samplingInterval);
+        if (!this.#cpuProfile?.isRunning()) this.#cpuProfile = startCPUProfiler(this.#samplingInterval);
         return {};
 
-      case "Profiler.stop":
-        if (!this.#cpuProfileId) return $ERR_INSPECTOR_COMMAND("-32000: Profiler is not started");
+      case "Profiler.stop": {
+        const profile = this.#takeCPUProfile();
+        if (!profile?.isRunning()) return $ERR_INSPECTOR_COMMAND("-32000: Profiler is not started");
         try {
-          return { profile: JSON.parse(this.#stopCPUProfile()) };
+          return { profile: JSON.parse(profile.stop()) };
         } catch (e) {
           return $ERR_INSPECTOR_COMMAND(`-32000: Failed to parse profile JSON: ${e}`);
         }
+      }
 
       case "Profiler.setSamplingInterval": {
-        if (this.#cpuProfileId)
+        if (this.#cpuProfile?.isRunning())
           return $ERR_INSPECTOR_COMMAND("-32000: Cannot change sampling interval while profiler is running");
         const interval = (params as any)?.interval;
         if (typeof interval !== "number" || interval <= 0)

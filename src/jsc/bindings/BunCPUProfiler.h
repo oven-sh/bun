@@ -10,6 +10,7 @@
 
 namespace JSC {
 class JSGlobalObject;
+class JSObject;
 class VM;
 }
 
@@ -20,11 +21,8 @@ static constexpr size_t maximumSimultaneousCPUProfiles = 100;
 
 static constexpr uint32_t noCPUProfileSampleLimit = std::numeric_limits<uint32_t>::max();
 
-// Returns what to pass to stopInspectorCPUProfile(). Never 0.
-uint32_t startInspectorCPUProfile(JSC::VM&, uint32_t intervalMicroseconds);
-
-// Returns JSON, or a null string if there is no such profile.
-WTF::String stopInspectorCPUProfile(JSC::VM&, uint32_t id);
+// Returns { isRunning, discard, stop }. The profile does not outlive these functions.
+JSC::JSObject* startInspectorCPUProfile(JSC::JSGlobalObject*, uint32_t intervalMicroseconds);
 
 // Those of inspector sessions, and of the calls of bun:jsc's profile() that wait for a promise.
 void stopCPUProfilesForTestIsolation(JSC::VM&);
@@ -91,6 +89,8 @@ public:
     uint32_t intervalMicroseconds() const { return m_intervalMicroseconds; }
     // How many samples to list. Like in V8, the hit counts have all of them.
     uint32_t sampleLimit() const { return m_sampleLimit; }
+    void setOwner(JSC::JSCell*);
+    bool wasShutDown(JSC::VM&) const;
     SampleTimeline stop();
 
 private:

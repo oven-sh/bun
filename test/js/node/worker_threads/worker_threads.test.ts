@@ -1163,18 +1163,197 @@ test.each([
   }
 });
 
-test("the parent cannot stop a profile that it has not started", async () => {
-  const worker: any = new globalThis.Worker(URL.createObjectURL(new Blob([workerThatProfilesItself])));
-  try {
-    const own = await worker.startCpuProfileInternal();
-    const profiles = await Promise.all(
-      [undefined, own - 1, 0xffffffff, own].map(id => worker.stopCpuProfileInternal(id)),
+// By what Linux leaves of the name "jsc.sampling-profiler.thread".
+const countSamplers = `() =>
+  readdirSync("/proc/self/task").filter(thread => {
+    try {
+      return readFileSync("/proc/self/task/" + thread + "/comm", "utf8").trim() === "thread";
+    } catch {}
+  }).length`;
+
+describe.concurrent("a profile of startCpuProfile() that nothing can stop any more", () => {
+  const patience = isDebug ? 60_000 : 8000;
+  async function run(worker: string, parent: string, env = bunEnv) {
+    using dir = tempDir("worker-dropped-cpu-profile", {
+      "common.mjs": `
+        import { heapStats } from "bun:jsc";
+        export async function until(what, isDone) {
+          for (const end = performance.now() + ${patience}; !isDone(); await Bun.sleep(1))
+            if (performance.now() > end) throw new Error("In vain: " + what);
+        }
+        export async function drop(worker, count) {
+          for (let i = 0; i < count; i++) await worker.startCpuProfile();
+        }
+        export const collectAllBut = count =>
+          until(count + " are left", () => (Bun.gc(true), (heapStats().objectTypeCounts.WorkerCpuProfile ?? 0) === count));`,
+      "worker.mjs": `
+        import { profile } from "bun:jsc";
+        import { Worker, parentPort, workerData as state } from "node:worker_threads";
+        import { collectAllBut } from "./common.mjs";
+        ${worker}`,
+      "parent.mjs": `
+        import { once } from "node:events";
+        import { readdirSync, readFileSync } from "node:fs";
+        import { Worker } from "node:worker_threads";
+        import { collectAllBut, drop, until } from "./common.mjs";
+        const state = new Int32Array(new SharedArrayBuffer(8));
+        const worker = new Worker(new URL("./worker.mjs", import.meta.url), { workerData: state });
+        ${parent}`,
+    });
+    await using proc = Bun.spawn({ cmd: [bunExe(), "parent.mjs"], env, cwd: String(dir), stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr: stderr.replace(/ after .+?:/g, " early:").replaceAll("\r\n", "\n"), exitCode };
+  }
+
+  test("is discarded, and makes room for another", async () => {
+    const result = await run(
+      `function work() {
+         for (const end = performance.now() + 5; performance.now() < end; );
+       }
+       parentPort.on("message", () => {
+         let samples = 0;
+         for (const end = performance.now() + ${patience}; samples < 20 && performance.now() < end; )
+           samples += profile(work).stackTraces.traces.length;
+         parentPort.postMessage(samples >= 20);
+       });`,
+      `await drop(worker, 50);
+       const { stop } = await worker.startCpuProfile();
+       await drop(worker, 49);
+       worker.postMessage("work");
+       const [isFull] = await once(worker, "message");
+       await collectAllBut(1);
+       const kept = [];
+       for (let i = 0; i < 99; i++) kept.push(await worker.startCpuProfile());
+       const { code } = await worker.startCpuProfile().catch(error => error);
+       console.log(isFull, kept.length, code, JSON.parse(await stop()).endTime > 0);
+       await worker.terminate();`,
+      { ...bunEnv, BUN_JSC_forceSamplingProfilerToBeFullAtSize: "5" },
     );
-    expect(profiles.map(profile => JSON.parse(profile).nodes[0]?.id)).toEqual([undefined, undefined, undefined, 1]);
+    expect(result).toEqual({
+      stdout: "true 99 ERR_CPU_PROFILE_TOO_MANY true\n",
+      // Only of the one that is stopped.
+      stderr:
+        "warn: The CPU profile ends early: there was no room for more samples\n" +
+        "note: A longer sampling interval covers more time\n",
+      exitCode: 0,
+    });
+  });
+
+  test.if(isLinux).each([
+    ["", `parentPort.on("message", () => {});`],
+    [" since beforeExit", `process.once("beforeExit", () => parentPort.on("message", () => {}));`],
+  ])("takes the sampler's thread along, in a worker that waits%s", async (_, source) => {
+    const result = await run(
+      source,
+      `const samplers = ${countSamplers};
+       globalThis.handle = await worker.startCpuProfile();
+       await until("it has started", samplers);
+       globalThis.handle = undefined;
+       await collectAllBut(0);
+       await until("it has ended", () => !samplers());
+       await worker.terminate();`,
+      // Their timers would end the wait.
+      { ...bunEnv, BUN_GC_TIMER_DISABLE: "1", BUN_JSC_sweepSynchronously: "1" },
+    );
+    expect(result).toEqual({ stdout: "", stderr: "", exitCode: 0 });
+  });
+
+  test("is no work, after which beforeExit is emitted again", async () => {
+    const result = await run(
+      `parentPort.once("message", () => {});
+       process.on("beforeExit", () => {
+         if (Atomics.add(state, 1, 1)) return;
+         Atomics.store(state, 0, 1);
+         Atomics.wait(state, 0, 1);
+       });`,
+      `globalThis.handle = await worker.startCpuProfile();
+       worker.postMessage("leave");
+       await until("it leaves", () => Atomics.load(state, 0));
+       await collectAllBut(1);
+       globalThis.handle = undefined;
+       await collectAllBut(0);
+       Atomics.store(state, 0, 2);
+       Atomics.notify(state, 0);
+       await once(worker, "exit");
+       console.log(state[1]);`,
+    );
+    expect(result).toEqual({ stdout: "1\n", stderr: "", exitCode: 0 });
+  });
+
+  test("makes room for a request that waits for the worker's turn to end", async () => {
+    const result = await run(
+      `parentPort.on("message", () => {
+         Atomics.store(state, 0, 1);
+         Atomics.wait(state, 0, 1);
+       });`,
+      `const kept = [];
+       for (let i = 0; i < 100; i++) kept.push(await worker.startCpuProfile());
+       worker.postMessage("block");
+       await until("it is blocked", () => Atomics.load(state, 0));
+       await collectAllBut(100);
+       kept.length = 0;
+       await collectAllBut(0);
+       const started = worker.startCpuProfile();
+       Atomics.store(state, 0, 2);
+       Atomics.notify(state, 0);
+       await started;
+       await worker.terminate();`,
+    );
+    expect(result).toEqual({ stdout: "", stderr: "", exitCode: 0 });
+  });
+
+  test("may be of a worker that does not listen, or is gone", async () => {
+    const result = await run(
+      `parentPort.once("message", () => {
+         for (Atomics.store(state, 0, 1); ; );
+       });`,
+      `const kept = [];
+       for (let i = 0; i < 40; i++) kept.push(await worker.startCpuProfile());
+       worker.postMessage("block");
+       await until("it is blocked", () => Atomics.load(state, 0));
+       kept.length = 20;
+       await collectAllBut(20);
+       await worker.terminate();
+       kept.length = 0;
+       await collectAllBut(0);`,
+    );
+    expect(result).toEqual({ stdout: "", stderr: "", exitCode: 0 });
+  });
+
+  test("may have been started by a worker that is terminated", async () => {
+    const result = await run(
+      `if (state) {
+         const inner = new Worker(new URL(import.meta.url));
+         globalThis.handles = await Promise.all(Array.from({ length: 20 }, () => inner.startCpuProfile()));
+         await collectAllBut(20);
+         // Their answers arrive too late.
+         for (let i = 0; i < 20; i++) inner.startCpuProfile();
+         for (Atomics.store(state, 0, 1); ; );
+       } else parentPort.on("message", () => {});`,
+      `await until("it has started them", () => Atomics.load(state, 0));
+       console.log(await worker.terminate());`,
+    );
+    expect(result).toEqual({ stdout: "1\n", stderr: "", exitCode: 0 });
+  });
+});
+
+test("the parent cannot stop a profile that it has not started", async () => {
+  const url = URL.createObjectURL(new Blob([workerThatProfilesItself]));
+  const [worker, other]: any[] = [new globalThis.Worker(url), new globalThis.Worker(url)];
+  try {
+    const [own, others] = await Promise.all([worker.startCpuProfileInternal(), other.startCpuProfileInternal()]);
+    const profiles = await Promise.all([
+      ...[undefined, 0, 1, 2, 0xffffffff, {}, others].map(profile => worker.stopCpuProfileInternal(profile)),
+      worker.stopCpuProfileInternal(own),
+      worker.stopCpuProfileInternal(own),
+      other.stopCpuProfileInternal(others),
+    ]);
+    expect(profiles.map(profile => JSON.parse(profile).nodes[0]?.id)).toEqual([...Array(7), 1, undefined, 1]);
     worker.postMessage("stop");
     expect((await once(worker, "message"))[0].data).toBe("object");
   } finally {
     worker.terminate();
+    other.terminate();
   }
 });
 
@@ -1288,12 +1467,7 @@ test.if(isLinux)("the profiles of a worker share the thread that samples it", as
        for (let i = 0; i < 20; i++) handles.push(await worker.startCpuProfile());
        worker.postMessage(0);
        await once(worker, "message");
-       // What is left of "jsc.sampling-profiler.thread".
-       const samplers = readdirSync("/proc/self/task").filter(thread => {
-         try {
-           return readFileSync("/proc/self/task/" + thread + "/comm", "utf8").trim() === "thread";
-         } catch {}
-       }).length;
+       const samplers = (${countSamplers})();
        const profiles = new Set(await Promise.all(handles.map(handle => handle.stop()))).size;
        console.log(JSON.stringify({ samplers, profiles }));
        await worker.terminate();`,
@@ -1317,13 +1491,7 @@ test.if(isLinux)("the thread that samples a worker ends with the worker and give
       `const { once } = require("events");
        const { readdirSync, readFileSync } = require("fs");
        const { Worker } = require("worker_threads");
-       // What is left of "jsc.sampling-profiler.thread".
-       const samplers = () =>
-         readdirSync("/proc/self/task").filter(thread => {
-           try {
-             return readFileSync("/proc/self/task/" + thread + "/comm", "utf8").trim() === "thread";
-           } catch {}
-         }).length;
+       const samplers = ${countSamplers};
        // The stack of a thread that was detached or joined is used again. Helper threads start when there is work.
        const stacksWithoutThread = () =>
          [...readFileSync("/proc/self/maps", "utf8").matchAll(/^(\\w+)-(\\w+) ---p .*\\n\\2-\\w+ rw-p /gm)].filter(

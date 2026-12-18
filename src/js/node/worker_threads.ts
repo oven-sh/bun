@@ -5,8 +5,8 @@ declare const self: Omit<typeof globalThis, "onmessage"> & {
 type WebWorker = InstanceType<typeof globalThis.Worker> & {
   getHeapSnapshot(options: unknown): Promise<string>;
   getHeapStatistics(): Promise<Record<string, number | boolean>>;
-  startCpuProfileInternal(intervalMicroseconds: number, sampleLimit: number): Promise<number>;
-  stopCpuProfileInternal(id: number): Promise<string>;
+  startCpuProfileInternal(intervalMicroseconds: number, sampleLimit: number): Promise<object | undefined>;
+  stopCpuProfileInternal(started: object): Promise<string>;
   cpuUsageInternal(): Promise<{ user: number; system: number }>;
 };
 
@@ -1136,10 +1136,10 @@ class Worker extends EventEmitter {
         sampleLimit = maxBufferSize >>> 0;
       }
     }
-    return this.#worker.startCpuProfileInternal(intervalMicroseconds, sampleLimit).then(id => {
-      if (!id) throw $ERR_CPU_PROFILE_TOO_MANY("There are too many CPU profiles");
+    return this.#worker.startCpuProfileInternal(intervalMicroseconds, sampleLimit).then(started => {
+      if (!started) throw $ERR_CPU_PROFILE_TOO_MANY("There are too many CPU profiles");
       let profile: Promise<string> | undefined;
-      return makeProfileHandle(() => (profile ??= this.#worker.stopCpuProfileInternal(id)));
+      return makeProfileHandle(() => (profile ??= this.#worker.stopCpuProfileInternal(started)));
     });
   }
 

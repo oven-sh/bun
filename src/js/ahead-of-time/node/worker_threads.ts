@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/worker_threads.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 efbde552f7279db86fbd5565ba4ac63ed8b28aebcab7b815133b8590601c9353.
+// Written against that file with the SHA-256 b5e5b51b19844bfaa2be10228d00490009f8468da1be150031c33f17a2fe637a.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 declare const self: EventTarget & {
@@ -1175,10 +1175,10 @@ class Worker extends EventEmitter {
         sampleLimit = maxBufferSize >>> 0;
       }
     }
-    return this.#worker.startCpuProfileInternal(intervalMicroseconds, sampleLimit).then(id => {
-      if (!id) throw $ERR_CPU_PROFILE_TOO_MANY("There are too many CPU profiles");
+    return this.#worker.startCpuProfileInternal(intervalMicroseconds, sampleLimit).then(started => {
+      if (!started) throw $ERR_CPU_PROFILE_TOO_MANY("There are too many CPU profiles");
       let profile: Promise<string> | undefined;
-      return makeProfileHandle(() => (profile ??= this.#worker.stopCpuProfileInternal(id)));
+      return makeProfileHandle(() => (profile ??= this.#worker.stopCpuProfileInternal(started)));
     });
   }
 

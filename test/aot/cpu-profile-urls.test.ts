@@ -261,6 +261,73 @@ test("so does a job or a module that starts the profile", async () => {
   }
 });
 
+test("a collection ends the profiles that nothing can stop, and no other", async () => {
+  using dir = tempDir("aot-cpu-profile-dropped", {
+    "main.mjs": `
+      import { readdirSync, readFileSync } from "node:fs";
+      import { Session } from "node:inspector";
+      import { Worker } from "node:worker_threads";
+      function startedSession() {
+        const session = new Session();
+        session.connect();
+        session.post("Profiler.enable");
+        session.post("Profiler.start");
+        return session;
+      }
+      function busy(ms) {
+        for (const end = performance.now() + ms; performance.now() < end; );
+      }
+      let hasSamples = false;
+      for (let ms = 10; ms < 2000 && !hasSamples; ms *= 2) {
+        const session = startedSession();
+        for (let i = 0; i < 20; i++) startedSession();
+        busy(ms);
+        Bun.gc(true);
+        hasSamples = session.post("Profiler.stop").profile.nodes.some(node => node.hitCount && node.callFrame.url);
+      }
+      if (${isLinux}) {
+        // By what Linux leaves of the name "jsc.sampling-profiler.thread".
+        const samplers = () =>
+          readdirSync("/proc/self/task").filter(thread => {
+            try {
+              return readFileSync("/proc/self/task/" + thread + "/comm", "utf8").trim() === "thread";
+            } catch {}
+          }).length;
+        globalThis.session = startedSession();
+        for (const end = performance.now() + 20_000; !samplers() && performance.now() < end; ) await Bun.sleep(1);
+        const started = samplers() > 0;
+        globalThis.session = undefined;
+        for (const end = performance.now() + 20_000; samplers() && performance.now() < end; Bun.gc(true)) await Bun.sleep(1);
+        console.log(started, samplers());
+      }
+
+      const worker = new Worker(new URL("./worker.mjs", import.meta.url));
+      async function drop(count) {
+        for (let i = 0; i < count; i++) await worker.startCpuProfile();
+      }
+      await drop(50);
+      const { stop } = await worker.startCpuProfile();
+      await drop(49);
+      const kept = [];
+      function unlessTooMany(error) {
+        if (error.code !== "ERR_CPU_PROFILE_TOO_MANY") throw error;
+      }
+      for (const end = performance.now() + 20_000; kept.length < 99 && performance.now() < end; Bun.gc(true))
+        for (let handle; (handle = await worker.startCpuProfile().catch(unlessTooMany)); ) kept.push(handle);
+      console.log(hasSamples, kept.length, JSON.parse(await stop()).endTime > 0);
+      await worker.terminate();`,
+    "worker.mjs": `setInterval(() => {}, 1e6);`,
+  });
+  const cwd = String(dir);
+  await buildProgram(cwd, "main.mjs", "worker.mjs");
+  const { stdout, stderr, exitCode } = await spawned([join(cwd, "program")], cwd, bunEnv);
+  expect({ stdout: stdout.replaceAll("\r\n", "\n"), stderr, exitCode }).toEqual({
+    stdout: (isLinux ? "true 0\n" : "") + "true 99 true\n",
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
 test.skipIf(!without("hardened build"))("a program file has the frames that an executable has", async () => {
   using dir = tempDir("aot-cpu-profile-program-file", {
     "main.ts": `

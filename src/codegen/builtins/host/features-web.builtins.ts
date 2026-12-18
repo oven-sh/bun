@@ -85,6 +85,7 @@ export default b.declarations(
   extendAll(
     workerFeatures,
     "Worker",
+    "%WorkerCpuProfile%",
     ...nativeBindings("Bindgen", "Worker.bind.ts", "binding", "nodeWorkerConstructor"),
   ),
   extendAll(["WorkerConstructor"], "node:worker_threads"),

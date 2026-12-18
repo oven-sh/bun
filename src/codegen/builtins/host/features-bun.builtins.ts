@@ -647,7 +647,6 @@ export default b.declarations(
       "jsFunction_collectPreciseCoverage",
       "jsFunction_startCPUProfiler",
       "jsFunction_startPreciseCoverage",
-      "jsFunction_stopCPUProfiler",
       "jsFunction_stopPreciseCoverage",
     ),
   ),

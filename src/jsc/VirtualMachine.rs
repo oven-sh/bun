@@ -1899,6 +1899,9 @@ impl VirtualMachine {
                 if !self.script_allowed() {
                     return;
                 }
+                if let Some(worker) = self.worker_ref() {
+                    worker.mailbox.discard_dropped_cpu_profiles(self.jsc_vm());
+                }
                 self.auto_tick_active();
                 dispatch = true;
             }

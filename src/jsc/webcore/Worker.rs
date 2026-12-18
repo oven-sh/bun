@@ -19,11 +19,11 @@ use super::ordered::Ordered;
 use super::transfer_list;
 use super::worker_mailbox::{
     Answer, Budget, ErrorReport, Mailbox, Question, Request, ThrownValue, ToParent, ToParentTask,
-    drain, string_or_empty,
+    WorkerCpuProfile, drain, string_or_empty,
 };
 use super::worker_options::{Requested, RequestedEnv};
 use crate::bindgen::{
-    Error, IntoError as _, JsHeap, JsLocal, JsNewTarget, JsScope, JsWrapper, Result,
+    Error, IntoError as _, JsHeap, JsLocal, JsNewTarget, JsPayload as _, JsScope, JsWrapper, Result,
 };
 use crate::generated_bindgen::event::EventName;
 use crate::generated_bindgen::worker::{ThreadCpuUsage, WorkerHeapStatistics, js_Worker as js};
@@ -146,7 +146,8 @@ fn create_not_running_error(global: &JSGlobalObject) -> JSValue {
 impl Answer {
     fn into_js<'a>(self, heap: &JsHeap<'a>) -> Result<'a, JsLocal<'a>> {
         match self {
-            Self::CpuProfileId(id) => Ok(JsLocal::number(id.into())),
+            Self::CpuProfile(Some(profile)) => Ok(profile.into_js(heap).as_value().as_value()),
+            Self::CpuProfile(None) => Ok(JsLocal::UNDEFINED),
             Self::Text(text) => Ok(heap.create_string(text)?.as_value()),
             Self::HeapStatistics {
                 size,
@@ -384,9 +385,14 @@ impl Worker {
     pub(crate) fn stop_cpu_profile_internal<'a>(
         &self,
         cx: &mut JsScope<'a>,
-        id: u32,
+        profile: Option<&WorkerCpuProfile>,
     ) -> Result<'a, JsLocal<'a>> {
-        self.ask(cx, Question::StopCpuProfile(id))
+        let is_own = |it| self.with_running_thread(|thread| thread.mailbox.has_delivered(it));
+        let profile = profile.filter(|it| is_own(it) == Some(true));
+        let id = profile.and_then(|it| it.id.get());
+        let answer = self.ask(cx, Question::StopCpuProfile(id))?;
+        profile.inspect(|it| it.id.set(None));
+        Ok(answer)
     }
 
     pub(crate) fn cpu_usage_internal<'a>(&self, cx: &mut JsScope<'a>) -> Result<'a, JsLocal<'a>> {

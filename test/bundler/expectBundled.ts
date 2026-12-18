@@ -305,6 +305,7 @@ export interface BundlerTestInput {
   plugins?: BunPlugin[] | ((builder: PluginBuilder) => void | Promise<void>);
   install?: string[];
   production?: boolean;
+  /** On with `reactFastRefresh`, which requires it. */
   development?: boolean;
 
   // pass subprocess.env
@@ -589,7 +590,7 @@ function expectBundled(
     emitDCEAnnotations,
     deprecatedNamespaceObjectSetters,
     production,
-    development,
+    development = reactFastRefresh || undefined,
     // @ts-expect-error
     _referenceFn,
     expectExactFilesize,
@@ -990,7 +991,7 @@ function expectBundled(
               jsx.factory && `--jsx-factory=${jsx.factory}`,
               jsx.fragment && `--jsx-fragment=${jsx.fragment}`,
               jsx.sideEffects && `--jsx-side-effects`,
-              env?.NODE_ENV !== "production" && `--jsx-dev`,
+              development && `--jsx-dev`,
               entryNaming &&
                 entryNaming !== "[dir]/[name].[ext]" &&
                 `--entry-names=${entryNaming.replace(/\.\[ext]$/, "")}`,

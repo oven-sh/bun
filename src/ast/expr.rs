@@ -1113,7 +1113,7 @@ impl Expr {
     // will potentially be simplified to avoid generating unnecessary extra "!"
     // operators. For example, calling this with "!!x" will return "!x" instead
     // of returning "!!!x".
-    pub(crate) fn not(&self) -> Expr {
+    pub fn not(&self) -> Expr {
         self.maybe_simplify_not().unwrap_or_else(|| {
             Expr::init(
                 E::Unary {

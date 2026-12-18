@@ -17,7 +17,7 @@ pub trait HelperContext {
 
 /// The operands of `expr`, if its operator is `op`.
 #[inline]
-pub(crate) fn operands_of(expr: Expr, op: OpCode) -> Option<(Expr, Expr)> {
+pub fn operands_of(expr: Expr, op: OpCode) -> Option<(Expr, Expr)> {
     let e = expr.data.e_binary()?;
     (e.op == op).then_some((e.left, e.right))
 }
@@ -93,6 +93,12 @@ pub fn simplify_boolean_expr(ctx: &mut impl HelperContext, expr: Expr) -> Expr {
         return expr;
     }
     let constant = |expr: Expr| {
+        // These never are, and finding that out walks all of their right side
+        if let ExprData::EBinary(e) = operand_of(expr, OpCode::UnNot).unwrap_or(expr).data
+            && matches!(e.op, OpCode::BinLogicalAnd | OpCode::BinLogicalOr)
+        {
+            return None;
+        }
         to_boolean_with_side_effects(&expr.data, stack_check).and_then(Known::without_side_effects)
     };
 
@@ -165,6 +171,10 @@ pub fn simplify_unused_expr(ctx: &mut impl HelperContext, expr: Expr) -> Option<
             // "..." triggers code evaluation via iterators. In that case, just trim
             // the holes instead and leave the array expression there.
             let is_present = |item: &Expr| !matches!(item.data, ExprData::EMissing(_));
+            // esbuild always copies, but here a copy is not freed
+            if e.items.iter().all(is_present) {
+                return Some(expr);
+            }
             let items = AstAlloc::vec_from_iter(e.items.iter().copied().filter(is_present));
             Some(Expr::init(E::Array { items, ..*e }, expr.loc))
         }
@@ -263,12 +273,17 @@ fn simplify_unused_object(ctx: &mut impl HelperContext, expr: Expr, e: &E::Objec
             || (is_computed(property)
                 && !property.key.is_some_and(|key| key.is_primitive_literal()))
     }) {
-        let properties = AstAlloc::vec_from_iter(e.properties.iter().filter_map(|&property| {
-            if property.kind == G::PropertyKind::Spread {
+        let mut is_changed = false;
+        let properties = Vec::from_iter(e.properties.iter().filter_map(|&property| {
+            if property.kind == G::PropertyKind::Spread
+                || (is_computed(&property) && property.value.is_some_and(is_zero))
+            {
                 return Some(property);
             }
             let original = property.value?;
-            match simplify_unused_expr(ctx, original) {
+            let value = simplify_unused_expr(ctx, original);
+            is_changed |= !value.is_some_and(|value| is_unchanged(original, value));
+            match value {
                 None => is_computed(&property).then(|| G::Property {
                     flags: flags::Property::IsComputed.into(),
                     key: property.key,
@@ -278,6 +293,10 @@ fn simplify_unused_object(ctx: &mut impl HelperContext, expr: Expr, e: &E::Objec
                 value => Some(G::Property { value, ..property }),
             }
         }));
+        if !is_changed {
+            return Some(expr);
+        }
+        let properties = AstAlloc::vec_from_slice(&properties);
         return Some(Expr::init(E::Object { properties, ..*e }, expr.loc));
     }
 
@@ -286,6 +305,10 @@ fn simplify_unused_object(ctx: &mut impl HelperContext, expr: Expr, e: &E::Objec
         .fold(None, |result, value| {
             join_with_comma(result, simplify_unused_expr(ctx, value))
         })
+}
+
+fn is_zero(expr: Expr) -> bool {
+    matches!(expr.data, ExprData::ENumber(number) if number.value() == 0.0)
 }
 
 /// Never true for a symbol.
@@ -318,7 +341,9 @@ fn simplify_unused_binary(ctx: &mut impl HelperContext, expr: Expr, e: &E::Binar
         }
 
         // "a == 123" => "a == 0"
-        OpCode::BinLooseEq | OpCode::BinLooseNe if matches!(e.right.data, ExprData::ENumber(_)) => {
+        OpCode::BinLooseEq | OpCode::BinLooseNe
+            if matches!(e.right.data, ExprData::ENumber(_)) && !is_zero(e.right) =>
+        {
             let right = Expr::init(E::Number::new(0.0), e.right.loc);
             Some(Expr::init(E::Binary { right, ..*e }, expr.loc))
         }

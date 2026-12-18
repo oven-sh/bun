@@ -1,7 +1,7 @@
 //! Finds the calls that can give a script its completion value.
 
 use crate::p::P;
-use bun_ast::{Expr, ExprData, OpCode, Stmt, StmtData};
+use bun_ast::{E, Expr, ExprData, OpCode, Stmt, StmtData};
 
 impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
     /// Keeps the calls that can give a script its completion value. `stmts` are not visited yet.
@@ -58,9 +58,16 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
                 {
                     pending.extend([e.left, e.right])
                 }
-                ExprData::ECall(call) => self.last_calls.push(call.close_paren_loc),
+                ExprData::ECall(call) => self
+                    .last_calls
+                    .push(call.close_paren_loc.start.cast_unsigned()),
                 _ => {}
             }
         }
+    }
+
+    pub(crate) fn is_last_call(&self, call: &E::Call) -> bool {
+        let close_paren = call.close_paren_loc.start.cast_unsigned();
+        self.last_calls.binary_search(&close_paren).is_ok()
     }
 }

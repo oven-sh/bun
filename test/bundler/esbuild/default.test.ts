@@ -558,7 +558,7 @@ describe.concurrent("bundler", () => {
     },
     external: ["react"],
     runtimeFiles: {
-      "/node_modules/react/jsx-dev-runtime.js": `export const Fragment = "F", jsxDEV = (tag, props) => tag + "(" + Object.values(props) + ")"`,
+      "/node_modules/react/jsx-runtime.js": `export const Fragment = "F", jsx = (tag, props) => tag + "(" + Object.values(props) + ")"`,
     },
     run: { stdout: "div(jsx) F(fragment2())" },
   });
@@ -578,7 +578,7 @@ describe.concurrent("bundler", () => {
     },
     external: ["react"],
     runtimeFiles: {
-      "/node_modules/react/jsx-dev-runtime.js": `export const Fragment = "F", jsxDEV = (tag, props) => tag + "(" + Object.values(props) + ")"`,
+      "/node_modules/react/jsx-runtime.js": `export const Fragment = "F", jsx = (tag, props) => tag + "(" + Object.values(props) + ")"`,
     },
     run: { stdout: "div(jsx function) F(fragment())" },
   });
@@ -5074,7 +5074,7 @@ describe.concurrent("bundler", () => {
     run: { file: "/test.js", stdout: "1 2" },
   });
   // These forms are how a program reads NODE_ENV at run time.
-  const onlyPlainDot = [`"development"`, `process.env["NODE_ENV"]`, `process.env?.NODE_ENV`];
+  const onlyPlainDot = [`"production"`, `process.env["NODE_ENV"]`, `process.env?.NODE_ENV`];
   for (const [name, options, expected] of [
     ["Browser", { target: "browser" }, onlyPlainDot],
     ["Node", { target: "node" }, onlyPlainDot],

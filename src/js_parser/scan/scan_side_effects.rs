@@ -102,6 +102,28 @@ impl SideEffects {
         }
     }
 
+    /// "for (var {a, b = c} of d)" => "for (var [a, b] of d)". esbuild prints "for (var a, b of d)", which does not parse.
+    fn should_keep_loop_variables(init: Stmt, bump: &Bump) -> bool {
+        let should_keep = Self::should_keep_stmt_in_dead_control_flow(init, bump);
+        if let StmtData::SLocal(mut local) = init.data
+            && local.decls.len() > 1
+        {
+            let items =
+                bump.alloc_slice_fill_iter(local.decls.iter().map(|decl| bun_ast::ArrayBinding {
+                    binding: decl.binding,
+                    default_value: None,
+                }));
+            let pattern = bun_ast::B::Array {
+                items: bun_ast::StoreSlice::new_mut(items),
+                has_spread: false,
+                is_single_line: true,
+            };
+            local.decls.truncate(1);
+            local.decls[0].binding = Binding::alloc(bump, pattern, init.loc);
+        }
+        should_keep
+    }
+
     /// Whether one of the statements must be kept. If so, only those that must be are left in the list.
     fn trim_stmts_in_dead_control_flow(stmts: &mut bun_ast::StoreSlice<Stmt>, bump: &Bump) -> bool {
         let list = stmts.slice();
@@ -255,12 +277,12 @@ impl SideEffects {
             }
 
             StmtData::SForIn(for_) => {
-                Self::should_keep_stmt_in_dead_control_flow(for_.init, bump)
+                Self::should_keep_loop_variables(for_.init, bump)
                     || Self::should_keep_stmt_in_dead_control_flow(for_.body, bump)
             }
 
             StmtData::SForOf(for_) => {
-                Self::should_keep_stmt_in_dead_control_flow(for_.init, bump)
+                Self::should_keep_loop_variables(for_.init, bump)
                     || Self::should_keep_stmt_in_dead_control_flow(for_.body, bump)
             }
 

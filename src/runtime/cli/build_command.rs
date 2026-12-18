@@ -27,6 +27,13 @@ pub(crate) fn has_only_html_entry_points(entry_points: &[Box<[u8]>]) -> bool {
     !entry_points.is_empty() && entry_points.iter().all(|path| path.ends_with(b".html"))
 }
 
+pub(crate) fn refuse_fast_refresh_in_production(options: &options::BundleOptions<'_>) {
+    if options.react_fast_refresh && options.production {
+        Output::err_generic("--react-fast-refresh requires --development", ());
+        Global::exit(1);
+    }
+}
+
 pub(crate) struct BuildCommand;
 
 pub(crate) struct DependenciesScanner<'s> {
@@ -617,6 +624,7 @@ impl BuildCommand {
         this_transpiler.set_node_env_of_process(ctx.bundler_options.node_env);
         this_transpiler.configure_defines()?;
         this_transpiler.configure_from_tsconfig();
+        refuse_fast_refresh_in_production(&this_transpiler.options);
 
         // After configure_defines(): downloading the target reads proxy/TLS settings from the loaded env.
         this_transpiler.options.compile_target_builtins = if ctx.bundler_options.compile
@@ -654,11 +662,8 @@ impl BuildCommand {
         this_transpiler.sync_resolver_opts();
         this_transpiler.resolver.env_loader = core::ptr::NonNull::new(this_transpiler.env);
 
-        // Allow tsconfig.json overriding, but always set it to false if --production is passed.
-        if ctx.bundler_options.node_env == options::RequestedNodeEnv::Production
-            || this_transpiler.builds_for_production()
-            || ctx.bundler_options.library
-        {
+        // Whatever tsconfig.json says: React's production build has no `jsxDEV`.
+        if this_transpiler.builds_for_production() {
             this_transpiler.options.jsx.development = false;
             this_transpiler.resolver.opts.jsx.development = false;
         }

@@ -1,5 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, normalizeBunSnapshot, tempDir } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  isASAN,
+  isDebug,
+  normalizeBunSnapshot,
+  runCommandMaxRSS,
+  tempDir,
+  withoutAsanQuarantine,
+} from "harness";
 import mangleCases from "./esbuild/mangle-cases";
 import { itBundled, type BundlerTestInput } from "./expectBundled";
 
@@ -1379,6 +1388,13 @@ describe("bundler", () => {
     minifySyntax: true,
     minifyWhitespace: true,
   });
+  itBundled("minify/InlineLongArraySpread", {
+    files: { "/entry.js": `console.log([...[${Buffer.alloc(2 * 65_000, "0,")}], 1].length)` },
+    minifySyntax: true,
+    onAfterBundle(api) {
+      expect(api.readFile("/out.js").includes("...")).toBe(false);
+    },
+  });
   itBundled("minify/ForAndWhileLoopsWithMissingBlock", {
     files: {
       "/entry.js": /* js */ `
@@ -2636,6 +2652,20 @@ describe("bundler", () => {
     },
   });
 
+  itBundled("minify/CallWithFoldedKeyKeepsReExportedNamespace", {
+    files: {
+      "/entry.ts": /* ts */ `
+        import { handlers } from "./index.js";
+        enum Action { Create = "create" }
+        console.log(handlers[Action.Create](), handlers["cre" + "ate"]\`\`);
+      `,
+      "/index.js": `export * as handlers from "./handlers.js"`,
+      "/handlers.js": `export function create() { return this.base; } export const base = "ok"`,
+    },
+    minifySyntax: true,
+    run: { stdout: "ok ok" },
+  });
+
   itBundled("minify/IndirectCallsAreNotMethodCalls", {
     files: {
       "/entry.js": /* js */ `
@@ -3060,6 +3090,21 @@ describe("bundler", () => {
     target: "bun",
     minifySyntax: true,
     dce: true,
+  });
+
+  itBundled("minify/UnaryOperatorIsFoldedAfterInlining", {
+    files: {
+      "/entry.js": /* js */ `
+        export function a(x) { let v = !!x.y; return !v; }
+        export function b() { let v = "abc"; return !v; }
+        export function c() { let v = 1; return ~v; }
+        export function d() { let v = require; return typeof v; }
+      `,
+    },
+    minifySyntax: true,
+    onAfterBundle(api) {
+      expect(api.readFile("/out.js").match(/(?<=return ).*(?=;)/g)).toEqual(["!x.y", "!1", "-2", '"function"']);
+    },
   });
 
   itBundled("minify/OptionalCallDoesNotJoinChains", {
@@ -3637,6 +3682,54 @@ test("runtime transpiler does not collapse single-return arrow bodies", async ()
   expect(noArgs).toContain("return 42");
   expect(stderr).toBe("");
   expect(exitCode).toBe(0);
+});
+
+describe.concurrent("generated code", () => {
+  const repeat = (count: number, text: string) => Buffer.alloc(count * text.length, text).toString();
+  async function timeOfBuild(code: string) {
+    using dir = tempDir("generated-code", { "entry.ts": code });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", "--minify", "entry.ts"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "ignore",
+    });
+    expect(await proc.exited).toBe(0);
+    // Windows counts in ticks of 15.6 ms.
+    return Number(proc.resourceUsage()!.cpuTime.total) + 15_600;
+  }
+
+  async function maxRSSOfBuild(code: string) {
+    using dir = tempDir("generated-code", { "entry.ts": code });
+    const { stderr, exitCode, maxRSS } = await runCommandMaxRSS({
+      cmd: [bunExe(), "build", "--minify", "entry.ts", "--outfile=out.js"],
+      cwd: String(dir),
+      env: withoutAsanQuarantine(bunEnv),
+    });
+    expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    return maxRSS;
+  }
+
+  test("an unused object is not copied for each comma around it", async () => {
+    const object = `{ ...a, ${repeat(40_000, "b: c,")} }`;
+    const nested = (depth: number) => repeat(depth, "a && (") + object + repeat(depth, ", f())");
+    const [few, many] = await Promise.all([maxRSSOfBuild(nested(1)), maxRSSOfBuild(nested(100))]);
+    // The copies would take 560 MB.
+    expect(many - few).toBeLessThan(isASAN ? 300e6 : 150e6);
+  });
+
+  test("a comma is not copied for each negation around it", async () => {
+    const nested = (op: string) => repeat(200, `x = ${repeat(300, op + "(a,")}b${repeat(300, ")")};`);
+    const [not, minus] = await Promise.all([maxRSSOfBuild(nested("!")), maxRSSOfBuild(nested("-"))]);
+    // The copies would take 420 MB.
+    expect(not - minus).toBeLessThan(isASAN ? 250e6 : 150e6);
+  });
+
+  test("many calls that can end a script take linear time", async () => {
+    const calls = repeat(isDebug ? 10_000 : 100_000, "{ (() => {})(a) }");
+    const [last, other] = await Promise.all([calls, calls + "f()"].map(timeOfBuild));
+    expect(last / other).toBeLessThan(3);
+  });
 });
 
 // `Bun.Transpiler` prints through the same path as `bun build --no-bundle`.

@@ -99,6 +99,7 @@ fn run(args: &[String]) {
             }
             let provided = bun_sema_driver::host::Provided {
                 ends_the_process: true,
+                content_mappers: bun_sema_driver::host::ContentMappers::NotAllowed,
                 ..Default::default()
             };
             let report = bun_sema_driver::check_provided_then(&request, provided, |report| {

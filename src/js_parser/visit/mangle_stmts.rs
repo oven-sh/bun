@@ -98,20 +98,22 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
                 }
 
-                StmtData::SSwitch(mut s) => self.absorb_last_expr_stmt(&mut result, &mut s.test),
+                StmtData::SSwitch(mut s) => {
+                    _ = self.absorb_last_expr_stmt(&mut result, &mut s.test)
+                }
 
-                StmtData::SIf(mut s) => self.absorb_last_expr_stmt(&mut result, &mut s.test),
+                StmtData::SIf(mut s) => _ = self.absorb_last_expr_stmt(&mut result, &mut s.test),
 
                 StmtData::SReturn(mut s) => {
-                    if let Some(value) = &mut s.value {
-                        self.absorb_last_expr_stmt(&mut result, value);
-                    }
-                    is_control_flow_dead = true;
+                    let is_merged = (s.value.as_mut())
+                        .is_some_and(|value| self.absorb_last_expr_stmt(&mut result, value));
+                    // Like esbuild, keep what follows "a(); return b": "a" can read a "let" there.
+                    is_control_flow_dead = !is_merged;
                 }
 
                 StmtData::SThrow(mut s) => {
-                    self.absorb_last_expr_stmt(&mut result, &mut s.value);
-                    is_control_flow_dead = true;
+                    let is_merged = self.absorb_last_expr_stmt(&mut result, &mut s.value);
+                    is_control_flow_dead = !is_merged;
                 }
 
                 StmtData::SBreak(_) | StmtData::SContinue(_) => is_control_flow_dead = true,
@@ -201,11 +203,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     /// "a(); return b;" => "return a(), b;"
     #[inline]
-    fn absorb_last_expr_stmt(&self, result: &mut ListManaged<'a, Stmt>, into: &mut Expr) {
-        if let Some(prev) = self.last_expr_stmt(result) {
-            *into = prev.value.join_with_comma(*into);
-            result.pop();
-        }
+    fn absorb_last_expr_stmt(&self, result: &mut ListManaged<'a, Stmt>, into: &mut Expr) -> bool {
+        let Some(prev) = self.last_expr_stmt(result) else {
+            return false;
+        };
+        *into = prev.value.join_with_comma(*into);
+        result.pop();
+        true
     }
 
     fn append_if_body_preserving_scope(&mut self, stmts: &mut ListManaged<'a, Stmt>, body: Stmt) {

@@ -43,6 +43,14 @@ LL |     let _ = Item(bits).text(&Host(0));
    |
    = help: pass the error on, or take the failure and report it
 
+warning: the error of `raise` is dropped, and `returns_ok` can return an ordinary value with the failure pending
+  --> $DIR/pending_error_dropped.rs:24:13
+   |
+LL |     let _ = host.raise(f);
+   |             ^^^^^^^^^^^^^
+   |
+   = help: pass the error on, or take the failure and report it
+
 warning: this clears the failure of `run` without a look at it
   --> $DIR/pending_error_dropped.rs:30:9
    |
@@ -92,5 +100,67 @@ LL |         checked(self, host_run(self, f, arg))
    |                       ^^^^^^^^^^^^^^^^^^^^^^
    = help: pass the error on, or take the failure and report it
 
-warning: 6 warnings emitted
+warning: the error of `text` is dropped, and `reports_three` can return an ordinary value with the failure pending
+  --> $DIR/pending_error_dropped.rs:62:5
+   |
+LL |     Item(bits).text(&Host(0)).map_or(3, |it| it.0)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: pass the error on, or take the failure and report it
+
+warning: the error of `handles_or_fails` is dropped, and outside code can run with the failure pending
+  --> $DIR/pending_error_dropped.rs:76:13
+   |
+LL |     let _ = handles_or_fails(host, f, &mut false);
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: this calls `pending_error_dropped::Host::run`
+  --> $DIR/pending_error_dropped.rs:77:5
+   |
+LL |     host.run(f, f)
+   |     ^^^^^^^^^^^^^^
+note: this calls `pending_error_dropped::host_run`
+  --> $DIR/auxiliary/host.in:28:23
+   |
+LL |         checked(self, host_run(self, f, arg))
+   |                       ^^^^^^^^^^^^^^^^^^^^^^
+   = help: pass the error on, or take the failure and report it
+
+warning: the error of `run` is dropped, and outside code can run with the failure pending
+  --> $DIR/pending_error_dropped.rs:89:13
+   |
+LL |     let _ = host.run(f, f);
+   |             ^^^^^^^^^^^^^^
+   |
+note: this calls `pending_error_dropped::Host::run`
+  --> $DIR/pending_error_dropped.rs:91:5
+   |
+LL |     host.run(f, f)
+   |     ^^^^^^^^^^^^^^
+note: this calls `pending_error_dropped::host_run`
+  --> $DIR/auxiliary/host.in:28:23
+   |
+LL |         checked(self, host_run(self, f, arg))
+   |                       ^^^^^^^^^^^^^^^^^^^^^^
+   = help: pass the error on, or take the failure and report it
+
+warning: the error of `run` is dropped, and outside code can run with the failure pending
+  --> $DIR/pending_error_dropped.rs:95:13
+   |
+LL |     let _ = host.run(f, f);
+   |             ^^^^^^^^^^^^^^
+   |
+note: this calls `pending_error_dropped::Host::run`
+  --> $DIR/pending_error_dropped.rs:97:5
+   |
+LL |     host.run(f, f)
+   |     ^^^^^^^^^^^^^^
+note: this calls `pending_error_dropped::host_run`
+  --> $DIR/auxiliary/host.in:28:23
+   |
+LL |         checked(self, host_run(self, f, arg))
+   |                       ^^^^^^^^^^^^^^^^^^^^^^
+   = help: pass the error on, or take the failure and report it
+
+warning: 11 warnings emitted
 

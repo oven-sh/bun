@@ -95,9 +95,10 @@ impl PendingConnect {
         s.mark_closed();
         let _registry_ref =
             ClientContext::get().and_then(|ctx| ClientContext::as_mut(ctx).unregister(s));
-        while !s.pending.is_empty() {
-            let client = s.pending[0].client.take();
-            s.detach(s.pending[0].as_ptr());
+        while let Some(first) = s.pending.first_mut() {
+            let client = first.client.take();
+            let stream = first.as_ptr();
+            s.detach(stream);
             if let Some(client) = client {
                 client.h3_upgrade_failed(err);
             }

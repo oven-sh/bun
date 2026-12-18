@@ -768,13 +768,15 @@ The last can also happen without `--useJSThreads`, if the helper mocks a module 
 
 Under `bun test --aot`, a thread that loads a module while the original of a mocked CommonJS package is running can get `undefined` for its exports, or crash. To avoid this, `await import()` the packages that import the mocked one before you start the threads.
 
+In such a run, a thread that loads a mocked CommonJS file or ES module package while another thread runs its original, as through `jest.requireActual()` or `importOriginal`, can get the real module. Later loads and its importers can keep it. Two threads that load a module that re-exports a mock at the same time can get different namespace objects. Load the mock, its original and their importers before you start the threads.
+
 With `--useJSThreads` and `--rerun-each`, the runs of a compiled test file share its imports. If a module loads again, a function left over from an earlier run reads the new module.
 
 Don't change a mock or reset the modules while another thread is loading a module that imports the mocked one. That module can read `undefined` from the mock, or its load can fail. Even without a mock, calling `resetModules()` while other threads load modules can hang the run, and with one it can crash. Join those threads first.
 
 ### Async module mocks
 
-Await an `import()` of a module that has an async `mock.module()` factory before other threads load it.
+Await an `import()` of a module that has an async `mock.module()` factory before other threads load it. Do the same for a CommonJS file that is mocked without a factory, or the import can reject with a false `Circular import` error.
 
 With `--aot`, don't mock or unmock a built-in module after `vi.resetModules()` while other threads use it. They can see the mock through a namespace that they imported earlier.
 

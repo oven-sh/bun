@@ -281,6 +281,49 @@ const compiledRuns: Record<string, Record<string, string>> = {
         expect(reads).toEqual({ alone: reads.alone, first: reads.alone, second: reads.alone });
       });`,
   },
+  "a module that re-exports a mock has all its names while another thread loads it too": {
+    "barrel.mjs": `export * from "./mocked.mjs";`,
+    "mocked.mjs": `export * from "./leaf.mjs"; export * from "./dynamic.cjs"; export const own = 1;`,
+    "leaf.mjs": `export const x = 1;`,
+    "dynamic.cjs": `globalThis.hook?.(); module.exports = Object.defineProperty({}, "dynamic", { enumerable: true, get: () => 1 });`,
+    "one.test.js": `
+      import { expect, mock, test } from "bun:test";
+      const steps = new Int32Array(new SharedArrayBuffer(16));
+      const go = i => (Atomics.store(steps, i, 1), Atomics.notify(steps, i)), until = (i, ms) => Atomics.wait(steps, i, 0, ms);
+      test("loads", async () => {
+        mock.module("./mocked.mjs", importOriginal => ({ own: 2 }));
+        require("./mocked.mjs");
+        // Nothing shows that the thread has begun to wait for this file.
+        globalThis.hook = () => (go(0), until(1, 300));
+        const load = () => Object.keys(require("./barrel.mjs")).join();
+        const thread = new Thread(() => (until(0), load()));
+        expect([load(), await thread.asyncJoin()]).toEqual(["dynamic,own,x", "dynamic,own,x"]);
+      });`,
+  },
+  "a factory ends before that of its import() runs, while a thread's import() waits for it": {
+    ...Object.fromEntries(["a", "b", "c"].map(name => [`${name}.mjs`, `export const value = 1;`])),
+    "one.test.js": `
+      import { expect, mock, test } from "bun:test";
+      const steps = new Int32Array(new SharedArrayBuffer(16));
+      const go = i => (Atomics.store(steps, i, 1), Atomics.notify(steps, i)), until = (i, ms) => Atomics.wait(steps, i, 0, ms);
+      test("loads", async () => {
+        const order = [];
+        let inner;
+        mock.module("./a.mjs", () => ({ value: 2 }));
+        mock.module("./b.mjs", () => {
+          // Nothing shows that the thread has begun to wait for this factory.
+          go(1), until(2), until(3, 200);
+          inner = import("./c.mjs");
+          return { value: order.push("b") };
+        });
+        mock.module("./c.mjs", () => ({ value: order.push("c") }));
+        const thread = new Thread(() => [import("./a.mjs"), go(0), until(1), go(2)][0]);
+        until(0);
+        await import("./b.mjs");
+        await Promise.all([inner, thread.asyncJoin()]);
+        expect(order).toEqual(["b", "c"]);
+      });`,
+  },
 };
 
 const flagsForMocks = (files: Record<string, string>) =>

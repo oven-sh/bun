@@ -275,4 +275,6 @@ BUN_INSPECT="ws://127.0.0.1:6499/app" ./app
 
 The console, heap snapshots and CPU profiles work. Breakpoints, stepping and `debugger` statements don't.
 
+`inspector.open()` from `node:inspector` needs the flag too. Without it, the call does nothing and `inspector.url()` stays `undefined`.
+
 Code that you run in the console can change globals and modules like `node:http`, and your compiled code sees the change. The compiler has to allow for that, so the executable is larger and slower. Leave the flag out of production builds.

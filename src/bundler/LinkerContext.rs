@@ -8,6 +8,7 @@ use bun_ast::{Data, Loc, Log, Range, Source};
 use bun_collections::{ArrayHashMap, AutoBitSet, HashMap, MultiArrayList, VecExt, index_sort};
 use bun_core::{self as bun, FeatureFlags};
 use bun_core::{string_joiner::StringJoiner, strings};
+use bun_hash::FxHashSet;
 use bun_sourcemap::{self as SourceMap, InputSourceMap, LineOffsetTable, SourceMapPieces};
 // Note: alias the *module* (not the `ThreadPool` struct) so
 // `ThreadPoolLib::Task` / `ThreadPoolLib::Batch` resolve as nested items.
@@ -834,6 +835,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             let _trace2 = bun::perf::trace("Bundler.markFileLiveForTreeShaking");
 
             let mut worklist: Vec<TreeShakeWork> = Vec::new();
+            let mut live_symbols = FxHashSet::default();
 
             // Tree shaking: Each entry point marks all files reachable from itself.
             // `import()` targets are marked live from the live part that holds
@@ -847,11 +849,11 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 {
                     continue;
                 }
-                self.mark_file_live_for_tree_shaking(&mut worklist, entry_point);
+                self.mark_file_live_for_tree_shaking(&mut worklist, &mut live_symbols, entry_point);
             }
 
             if self.module_preload() {
-                self.mark_preload_entries(&mut worklist)?;
+                self.mark_preload_entries(&mut worklist, &mut live_symbols)?;
             }
         }
 
@@ -2357,6 +2359,7 @@ impl LinkerContext<'_, '_> {
     fn mark_preload_entries(
         &mut self,
         worklist: &mut Vec<TreeShakeWork>,
+        live_symbols: &mut FxHashSet<Ref>,
     ) -> Result<(), AllocError> {
         let files_len = self.graph.ast.len();
         let mut reaches = AutoBitSet::init_empty(files_len)?;
@@ -2414,23 +2417,13 @@ impl LinkerContext<'_, '_> {
                 1,
                 Index::RUNTIME,
             );
-            if self.graph.parts_live[id].is_set(part_index as usize) {
-                for dependency in self.graph.ast.items_parts()[id].as_slice()[part_index as usize]
-                    .dependencies
-                    .iter()
-                {
-                    worklist.push(TreeShakeWork::Part {
-                        part_index: dependency.part_index,
-                        source_index: dependency.source_index.get(),
-                    });
-                }
-            } else {
-                worklist.push(TreeShakeWork::Part {
-                    part_index,
-                    source_index: entry,
-                });
-            }
-            self.drain_tree_shake_worklist(worklist);
+            // The part has a new dependency, so it is visited again.
+            self.graph.parts_live[id].unset(part_index as usize);
+            worklist.push(TreeShakeWork::Part {
+                part_index,
+                source_index: entry,
+            });
+            self.drain_tree_shake_worklist(worklist, live_symbols);
         }
         self.preload_entries = preload_entries;
         Ok(())
@@ -2439,21 +2432,26 @@ impl LinkerContext<'_, '_> {
     pub(crate) fn mark_file_live_for_tree_shaking(
         &mut self,
         worklist: &mut Vec<TreeShakeWork>,
+        live_symbols: &mut FxHashSet<Ref>,
         source_index: crate::IndexInt,
     ) {
         debug_assert!(worklist.is_empty());
         worklist.push(TreeShakeWork::File(source_index));
-        self.drain_tree_shake_worklist(worklist);
+        self.drain_tree_shake_worklist(worklist, live_symbols);
     }
 
-    fn drain_tree_shake_worklist(&mut self, worklist: &mut Vec<TreeShakeWork>) {
+    fn drain_tree_shake_worklist(
+        &mut self,
+        worklist: &mut Vec<TreeShakeWork>,
+        live_symbols: &mut FxHashSet<Ref>,
+    ) {
         while let Some(work) = worklist.pop() {
             match work {
                 TreeShakeWork::File(src) => self.mark_file_live_step(worklist, src),
                 TreeShakeWork::Part {
                     part_index,
                     source_index,
-                } => self.mark_part_live_step(worklist, part_index, source_index),
+                } => self.mark_part_live_step(worklist, live_symbols, part_index, source_index),
             }
         }
     }
@@ -2634,6 +2632,7 @@ impl LinkerContext<'_, '_> {
     fn mark_part_live_step(
         &mut self,
         worklist: &mut Vec<TreeShakeWork>,
+        live_symbols: &mut FxHashSet<Ref>,
         part_index: crate::IndexInt,
         source_index: crate::IndexInt,
     ) {
@@ -2688,12 +2687,13 @@ impl LinkerContext<'_, '_> {
 
         for dependency in part.dependencies.iter() {
             let dep_source = dependency.source_index.get();
-            let dep_part = dependency.part_index;
-            if !self.graph.parts_live[dep_source as usize].is_set(dep_part as usize) {
-                worklist.push(TreeShakeWork::Part {
-                    part_index: dep_part,
-                    source_index: dep_source,
-                });
+            for &dep_part in self.graph.unseen_parts_of(dependency, live_symbols) {
+                if !self.graph.parts_live[dep_source as usize].is_set(dep_part as usize) {
+                    worklist.push(TreeShakeWork::Part {
+                        part_index: dep_part,
+                        source_index: dep_source,
+                    });
+                }
             }
         }
 
@@ -2875,19 +2875,14 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 let common_js_parts = self.top_level_symbols_to_parts_for_runtime(cjs_runtime_ref);
 
                 // generate a dummy part that depends on the "__commonJS" symbol.
-                let dependencies: DependencyList =
-                    if self.options.output_format != Format::InternalBakeDev {
-                        let mut deps = DependencyList::init_capacity(common_js_parts.len());
-                        for &part in common_js_parts {
-                            deps.append_assume_capacity(Dependency {
-                                part_index: part,
-                                source_index: bun_ast::Index::RUNTIME,
-                            });
-                        }
-                        deps
-                    } else {
-                        DependencyList::new_in(bun_alloc::AstAlloc)
-                    };
+                let mut dependencies = DependencyList::new_in(bun_alloc::AstAlloc);
+                if self.options.output_format != Format::InternalBakeDev {
+                    dependencies.extend(Dependency::on_symbol(
+                        Index::RUNTIME.get(),
+                        cjs_runtime_ref,
+                        common_js_parts,
+                    ));
+                }
                 let mut symbol_uses = PartSymbolUseMap::default();
                 symbol_uses.put(wrapper_ref, SymbolUse::unscoped(1));
                 let exports_ref = self.graph.ast.items_exports_ref()[source_index as usize];
@@ -3000,32 +2995,33 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 };
 
                 // generate a dummy part that depends on the "__esm" and optionally "__promiseAll" symbols
-                let mut dependencies =
-                    DependencyList::init_capacity(esm_parts.len() + promise_all_parts.len());
-                for &part in esm_parts {
-                    dependencies.append_assume_capacity(Dependency {
-                        part_index: part,
-                        source_index: bun_ast::Index::RUNTIME,
-                    });
-                }
-                for &part in promise_all_parts {
-                    dependencies.append_assume_capacity(Dependency {
-                        part_index: part,
-                        source_index: bun_ast::Index::RUNTIME,
-                    });
-                }
+                let mut dependencies = DependencyList::new_in(bun_alloc::AstAlloc);
+                dependencies.extend(Dependency::on_symbol(
+                    Index::RUNTIME.get(),
+                    self.esm_runtime_ref,
+                    esm_parts,
+                ));
+                dependencies.extend(Dependency::on_symbol(
+                    Index::RUNTIME.get(),
+                    self.promise_all_runtime_ref,
+                    promise_all_parts,
+                ));
 
+                // A file whose code can all move out of the closure has no such symbol (`needs_wrapper_ref`).
                 let mut symbol_uses = PartSymbolUseMap::default();
-                symbol_uses.put(wrapper_ref, SymbolUse::unscoped(1));
+                let declared = wrapper_ref.to_nullable().map(|ref_| {
+                    symbol_uses.put(ref_, SymbolUse::unscoped(1));
+                    DeclaredSymbol {
+                        ref_,
+                        is_top_level: true,
+                    }
+                });
                 let part_index = self.graph.add_part_to_file(
                     source_index,
                     Part {
                         symbol_uses,
-                        declared_symbols: DeclaredSymbolList::from_slice(&[DeclaredSymbol {
-                            ref_: wrapper_ref,
-                            is_top_level: true,
-                        }])
-                        .expect("unreachable"),
+                        declared_symbols: DeclaredSymbolList::from_slice(declared.as_slice())
+                            .expect("unreachable"),
                         dependencies,
                         ..Default::default()
                     },
@@ -3724,13 +3720,11 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
                             prev_source_index,
                             tracker.import_ref,
                         );
-                        re_exports.reserve(deps.len());
-                        for &dep in deps {
-                            re_exports.push(Dependency {
-                                part_index: dep,
-                                source_index: bun_ast::Index::init(tracker.source_index.get()),
-                            });
-                        }
+                        re_exports.extend(Dependency::on_symbol(
+                            prev_source_index,
+                            tracker.import_ref,
+                            deps,
+                        ));
                     }
 
                     // If this is a re-export of another import, continue for another
@@ -4505,13 +4499,14 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         let ast = self.graph.ast.split_mut();
         let meta = self.graph.meta.split_mut();
         let imports_to_bind = &mut meta.imports_to_bind[id];
-        let parts_declaring = |source_index, ref_| {
-            top_level_symbol_to_parts(
+        let dependency_on = |source_index, ref_| {
+            let declaring_parts = top_level_symbol_to_parts(
                 meta.top_level_symbol_to_parts_overlay,
                 ast.top_level_symbols_to_parts,
                 source_index,
                 ref_,
-            )
+            );
+            Dependency::on_symbol(source_index, ref_, declaring_parts)
         };
 
         let mut dependencies: Vec<Dependency> = Vec::new();
@@ -4539,12 +4534,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                     bound_bases.push(base);
                     dependencies
                         .extend_from_slice(imports_to_bind.get(&base).unwrap().re_exports.slice());
-                    for &part in parts_declaring(source_index, base) {
-                        dependencies.push(Dependency {
-                            source_index: bun_ast::Index::source(id),
-                            part_index: part,
-                        });
-                    }
+                    dependencies.extend(dependency_on(source_index, base));
                 }
                 // `name` points into `resolved_exports` keys, which outlive printing.
                 self.graph
@@ -4582,12 +4572,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                         },
                     );
                 }
-                for &part in parts_declaring(resolved.source_index, resolved.r#ref) {
-                    dependencies.push(Dependency {
-                        source_index: bun_ast::Index::source(resolved.source_index as usize),
-                        part_index: part,
-                    });
-                }
+                dependencies.extend(dependency_on(resolved.source_index, resolved.r#ref));
                 dependencies.extend_from_slice(&resolved.re_exports);
             }
             if part_accesses.iter().any(|it| it.is_in_metadata)

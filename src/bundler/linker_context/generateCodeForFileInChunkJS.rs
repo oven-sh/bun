@@ -1118,6 +1118,7 @@ fn only_functions_are_declared(
 fn parts_used_early(c: &LinkerContext, id: usize) -> Vec<bool> {
     let parts = &c.graph.ast.items_parts()[id];
     let (mut used, mut pending) = (vec![false; parts.len()], Vec::new());
+    let mut seen = bun_hash::FxHashSet::default();
     let used_early = parts.iter().enumerate().map(|(index, part)| {
         if index != bun_ast::NAMESPACE_EXPORT_PART_INDEX as usize
             && c.graph.parts_live[id].is_set(index)
@@ -1129,7 +1130,8 @@ fn parts_used_early(c: &LinkerContext, id: usize) -> Vec<bool> {
             if !core::mem::replace(&mut used[next], true) {
                 let dependencies = parts[next].dependencies.iter();
                 let in_file = dependencies.filter(|it| it.source_index.get() as usize == id);
-                pending.extend(in_file.map(|it| it.part_index as usize));
+                let unseen = in_file.flat_map(|it| c.graph.unseen_parts_of(it, &mut seen));
+                pending.extend(unseen.map(|&it| it as usize));
             }
         }
         used[index]

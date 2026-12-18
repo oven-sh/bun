@@ -1,4 +1,5 @@
-import { describe } from "bun:test";
+import { describe, expect, test } from "bun:test";
+import { bunEnv, bunExe, tempDir } from "harness";
 import { dedent, itBundled } from "./expectBundled";
 
 interface TemplateStringTest {
@@ -217,5 +218,110 @@ describe("bundler", () => {
       CONST_VALUE
       true`,
     },
+  });
+
+  const values = { NAME: "Café", E: "éa", CJK: "日本", FACE: "😀", LEAD: "\ud83d", TRAIL: "\ude00", LAST: "\uffff" };
+  const define = Object.fromEntries(Object.entries(values).map(([name, value]) => [name, JSON.stringify(value)]));
+
+  itBundled("string/DefineThatIsNotAsciiIsFolded", {
+    files: {
+      "/entry.ts": /* ts */ `
+        enum Title { Text = NAME + " CLI" }
+        capture(\`\${NAME} CLI\`);
+        capture(\`\${NAME} CLI\`.length);
+        capture((NAME + CJK + FACE).length);
+        capture(NAME.length);
+        capture(Title.Text.length);
+        capture((/é/ + "").length);
+        capture(NAME.charCodeAt(2));
+        capture(E.charCodeAt(2));
+        capture(FACE < LAST);
+        capture(LEAD + TRAIL === FACE);
+      `,
+    },
+    define,
+    minifySyntax: true,
+    capture: ['"Café CLI"', "8", "8", "4", "8", "3", "102", '"éa".charCodeAt(2)', "!0", "!0"],
+  });
+
+  // Each has to give what it gives where the names are variables.
+  const expressions = [
+    "`${NAME} CLI`.length",
+    "`${CJK}${FACE}${NAME}`.length",
+    "(NAME + CJK)['length']",
+    "('' + FACE).length",
+    "(LEAD + 'x').length",
+    "(LEAD + TRAIL).length",
+    "`${LEAD}${TRAIL}`.length",
+    "(() => { const title = `${NAME}!`; return (title + title).length })()",
+    "[0, 1, 2, 3].map(i => E.charCodeAt(i)).join() === [E.charCodeAt(0), E.charCodeAt(1), E.charCodeAt(2), E.charCodeAt(3)].join()",
+    "(E + 'b').charCodeAt(2)",
+    "[E[0], E[1], E[2], NAME[2], NAME[3], NAME[4]]",
+    "[FACE < LAST, FACE <= LAST, FACE > LAST, FACE >= LAST]",
+    "[FACE < TRAIL, LEAD < FACE, FACE + 'a' < LAST + 'a', NAME < E, CJK < FACE]",
+    "[LEAD + TRAIL === FACE, LEAD + TRAIL !== '😀', `${LEAD}${TRAIL}` == FACE, TRAIL + LEAD === FACE]",
+    "'x' + LEAD + ('' + TRAIL + 'y') === 'x😀y'",
+    "(() => { const lead = `${LEAD}`; return lead + TRAIL === FACE })()",
+    "(() => { switch (LEAD + TRAIL) { case '😀': return 'face'; default: return 'other' } })()",
+    "({ '😀': 1, __proto__: null })[LEAD + TRAIL]",
+    "!!(LEAD + TRAIL) && [...(LEAD + TRAIL + TRAIL)].length",
+  ];
+  const print = `console.log(JSON.stringify([\n${expressions.join(",\n")}\n]));`;
+  const expected = JSON.stringify(
+    new Function(...Object.keys(values), `return [${expressions}]`)(...Object.values(values)),
+  );
+
+  for (const [name, options] of Object.entries({
+    Plain: {},
+    MinifySyntax: { minifySyntax: true },
+    TargetBun: { target: "bun", minifySyntax: true },
+    NoBundle: { bundling: false, minifySyntax: true },
+  } as const)) {
+    itBundled(`string/DefineThatIsNotAscii${name}`, {
+      files: { "/entry.js": print },
+      define,
+      ...options,
+      run: { stdout: expected },
+    });
+  }
+
+  itBundled("string/PathThatIsNotAscii", {
+    files: {
+      "/café/日本.js": /* js */ `
+        const { dirname, join } = require("node:path");
+        const file = join(__dirname, "日本.js");
+        console.log(
+          (import.meta.dir + "/").length - dirname(file).length,
+          \`\${import.meta.path}!\`.length - file.length,
+          (import.meta.file + "!").length,
+          (module.filename + "!").length,
+          import.meta.file.charCodeAt(6),
+          require(import.meta.dir + "/bundled.js"),
+        );
+      `,
+      "/café/bundled.js": `module.exports = "bundled";`,
+    },
+    format: "cjs",
+    target: "node",
+    outfile: "/out.cjs",
+    minifySyntax: true,
+    onAfterBundle: api => api.expectFile("/out.cjs").toContain('"bundled"'),
+    run: { stdout: "1 1 6 6 NaN bundled" },
+  });
+
+  test.concurrent.each(["--define", "bunfig.toml"])("string/DefineThatIsNotAscii in bun run with %s", async where => {
+    const entries = Object.entries(define);
+    using dir = tempDir("define-not-ascii", {
+      "entry.js": print,
+      "bunfig.toml": where === "--define" ? "" : `[define]\n${entries.map(([k, v]) => `${k} = '${v}'`).join("\n")}`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...(where === "--define" ? entries.map(([k, v]) => `--define=${k}=${v}`) : []), "entry.js"],
+      env: bunEnv,
+      cwd: String(dir),
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: expected + "\n", stderr: "", exitCode: 0 });
   });
 });

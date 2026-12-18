@@ -4,15 +4,16 @@ use core::mem::MaybeUninit;
 use bun_alloc::Arena as Bump;
 use bun_alloc::ArenaVecExt as _;
 use bun_ast::Loc;
-use bun_collections::{HashMap, VecExt};
+use bun_collections::VecExt;
 use bun_core::strings;
+use bun_hash::FxHashMap;
 use bun_sort::SharedSort;
 
 use crate::bundled_ast::{Flags as AstFlags, NamedImports};
 use bun_ast::symbol::Use as SymbolUse;
 use bun_ast::{
-    Binding, DeclaredSymbol, DeclaredSymbolList, Dependency, E, Expr, G, Part, PartSymbolUseMap,
-    Ref, S, Stmt,
+    Binding, DeclaredSymbol, DeclaredSymbolList, Dependency, DependencyTarget, E, Expr, G, Part,
+    PartSymbolUseMap, Ref, S, Stmt,
 };
 
 use crate::options::Format;
@@ -183,7 +184,7 @@ impl LinkerContext<'_, '_> {
         );
 
         // Each part tracks the other parts it depends on within this file
-        let mut local_dependencies: HashMap<u32, u32> = HashMap::default();
+        let mut local_dependencies: FxHashMap<DependencyTarget, u32> = FxHashMap::default();
 
         // Lets the inner loop skip the lookup for files with no imports (≈ all leaf modules).
         let named_imports_is_empty = named_imports.is_empty();
@@ -270,27 +271,30 @@ impl LinkerContext<'_, '_> {
             let dependencies = &mut part.dependencies;
             debug_assert!((part.symbol_uses.values().iter()).all(|it| it.count_estimate() > 0));
             for &ref_ in part.symbol_uses.keys() {
-                // Inlined `c.top_level_symbols_to_parts(id, ref_)` against the
+                // "var a; { var a }": the parts are listed under the merged symbol.
+                // The links of another file belong to the task for that file.
+                let declared = match ref_.source_index() == id {
+                    true => c.graph.symbols.follow(ref_),
+                    false => ref_,
+                };
+
+                // Inlined `c.top_level_symbols_to_parts(id, declared)` against the
                 // hoisted per-file maps so the column pointer math (and the
                 // `&LinkerContext` deref) is out of the inner loop.
-                let other_parts: &[u32] = if let Some(overlay) = tlsp_overlay.get(&ref_) {
+                let other_parts: &[u32] = if let Some(overlay) = tlsp_overlay.get(&declared) {
                     overlay.as_slice()
-                } else if let Some(list) = tlsp_ast.get(&ref_) {
+                } else if let Some(list) = tlsp_ast.get(&declared) {
                     list.as_slice()
                 } else {
                     &[]
                 };
 
-                for &other_part_index in other_parts {
-                    if local_dependencies.insert(other_part_index, part_index_u32)
+                if let Some(dependency) = Dependency::on_symbol(id, declared, other_parts)
+                    && local_dependencies.insert(dependency.target, part_index_u32)
                         != Some(part_index_u32)
-                    {
-                        // note: if we crash on append, it is due to threadlocal heaps in mimalloc
-                        dependencies.push(Dependency {
-                            source_index: bun_ast::Index::source(source_index as usize),
-                            part_index: other_part_index,
-                        });
-                    }
+                {
+                    // note: if we crash on append, it is due to threadlocal heaps in mimalloc
+                    dependencies.push(dependency);
                 }
 
                 // Also map from imports to parts that use them
@@ -505,17 +509,9 @@ impl LinkerContext<'_, '_> {
             ns_export_symbol_uses.put_assume_capacity(exp_data.import_ref, SymbolUse::unscoped(1));
 
             // Make sure the part that declares the export is included
-            let parts =
-                self.top_level_symbols_to_parts(exp_data.source_index.get(), exp_data.import_ref);
-            ns_export_dependencies.ensure_unused_capacity(parts.len());
-            for &part_id in parts {
-                // Use a non-local dependency since this is likely from a different
-                // file if it came in through an export star
-                ns_export_dependencies.append_assume_capacity(Dependency {
-                    source_index: bun_ast::Index::source(exp_data.source_index.get() as usize),
-                    part_index: part_id,
-                });
-            }
+            let (other, symbol) = (exp_data.source_index.get(), exp_data.import_ref);
+            let parts = self.top_level_symbols_to_parts(other, symbol);
+            ns_export_dependencies.extend(Dependency::on_symbol(other, symbol, parts));
         }
 
         let mut declared_symbols = DeclaredSymbolList::default();
@@ -613,13 +609,11 @@ impl LinkerContext<'_, '_> {
             ));
             // Make sure this file depends on the "__export" symbol
             let parts = self.top_level_symbols_to_parts_for_runtime(export_ref);
-            ns_export_dependencies.ensure_unused_capacity(parts.len());
-            for &part_index in parts {
-                ns_export_dependencies.append_assume_capacity(Dependency {
-                    source_index: bun_ast::Index::RUNTIME,
-                    part_index,
-                });
-            }
+            ns_export_dependencies.extend(Dependency::on_symbol(
+                Index::RUNTIME.get(),
+                export_ref,
+                parts,
+            ));
 
             // Make sure the CommonJS closure, if there is one, includes "exports"
             ast_flags.insert(AstFlags::USES_EXPORTS_REF);

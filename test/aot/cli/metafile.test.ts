@@ -351,6 +351,25 @@ if (settings.level === "high") console.log("high");
     buildLimit,
   );
 
+  test.skipIf(isWindows)(
+    "lists a pipe that --env-file names, and reads it once",
+    () =>
+      slot(async () => {
+        using dir = tempDir("aot-metafile-env-pipe", { "main.mjs": "console.log(process.env.PUBLIC_NAME);\n" });
+        const folder = realpathSync(String(dir));
+        const pipe = join(folder, "variables");
+        expect(Bun.spawnSync(["mkfifo", pipe]).exitCode).toBe(0);
+        await using writer = Bun.spawn(["sh", "-c", 'echo PUBLIC_NAME=name > "$1"', "sh", pipe]);
+        const flags = ["--metafile=meta.json", "--env=PUBLIC_*", "--env-file=variables"];
+        built(await bun(folder, "build", "--compile", "--aot", ...flags, "main.mjs", "--outfile", "app"));
+        expect(await writer.exited).toBe(0);
+        expect(Object.keys(read(join(folder, "meta.json")).inputs).sort()).toEqual(["main.mjs", "variables"]);
+        const ran = await spawned([executable(folder, "app")], folder, env);
+        expect(ran).toMatchObject({ stdout: "name\n", exitCode: 0 });
+      }),
+    buildLimit,
+  );
+
   test(
     "lists the log of an embedded SQLite database, whose contents the build adds to it",
     () =>

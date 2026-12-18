@@ -125,15 +125,15 @@ fn list_settings_files(
     transpiler: &Transpiler<'_>,
     files_with_defines: &[Box<[u8]>],
 ) -> Vec<(Vec<u8>, u64)> {
-    let env = &transpiler.options.env;
-    let mut files = transpiler.env().loaded_files();
-    files.retain(|file| {
-        let mut of_file = bun_dotenv::Loader::init();
-        of_file.quiet = true;
-        let is_loaded = of_file.load_from_cwd(core::slice::from_ref(file), true);
-        is_loaded.is_ok() && !env_to_inline(&of_file, env.behavior, &env.prefix).is_empty()
-    });
-    files.extend_from_slice(files_with_defines);
+    let (env, options) = (transpiler.env(), &transpiler.options.env);
+    let inlined = env_to_inline(env, options.behavior, &options.prefix);
+    let files = inlined.iter();
+    let mut files: Vec<&[u8]> = files
+        .filter_map(|(name, _)| env.file_of_variable(name))
+        .collect();
+    files.shared_sort();
+    files.dedup();
+    files.extend(files_with_defines.iter().map(|file| &**file));
     let working_directory = crate::bun_fs::FileSystem::get().top_level_dir();
     let working_directory = bun_paths::without_trailing_sep(working_directory);
     let files = files.iter().filter_map(|file| {

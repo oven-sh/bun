@@ -12,11 +12,10 @@ use bun_core::SensitiveBytes;
 use bun_crypto::key::{AsymmetricAlgorithm, KeyType};
 use bun_crypto::{DhPublicKeyError, ErrorQueue, dh, ec};
 use bun_jsc::bindgen::{Error, JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper, Result};
-use bun_jsc::{ErrorCode, JSArray};
+use bun_jsc::{ErrorCode, JSArray, JsCell};
 use bun_sort::SharedSort as _;
 
 use super::byte_source::ByteSource;
-use super::cell::HeapBoundCell;
 use super::crypto_job::{CallbackArgs, CryptoJob};
 use super::key_input::{KeyInputContext, PreparedAsymmetricKey, invalid_key_object_type};
 use super::key_object::KeyObject;
@@ -47,7 +46,7 @@ pub(super) fn prime_by_group_name<'a>(
 
 /// What `DiffieHellman` and `DiffieHellmanGroup` have in common.
 pub(crate) struct DiffieHellmanBase {
-    dh: HeapBoundCell<OwnedDh>,
+    dh: JsCell<OwnedDh>,
     estimated_size: u32,
     verify_error: i32,
 }
@@ -72,7 +71,7 @@ impl DiffieHellmanBase {
     fn new(dh: OwnedDh, verify_error: i32) -> Self {
         Self {
             estimated_size: dh.p().num_bytes() as u32,
-            dh: HeapBoundCell::new(dh),
+            dh: JsCell::new(dh),
             verify_error,
         }
     }
@@ -92,7 +91,7 @@ impl DiffieHellmanBase {
         getter: fn(&DH) -> Option<&BIGNUM>,
         message: &str,
     ) -> Result<'a, JsLocal<'a>> {
-        match getter(self.dh.get(&cx.heap)).and_then(BIGNUM::to_be_bytes) {
+        match getter(self.dh.get()).and_then(BIGNUM::to_be_bytes) {
             Some(bytes) => encode_output(cx, &bytes, encoding),
             None => Err(error_with_code(
                 &cx.heap,
@@ -107,7 +106,7 @@ impl DiffieHellmanBase {
         cx: &mut JsScope<'a>,
         encoding: JsLocal<'a>,
     ) -> Result<'a, JsLocal<'a>> {
-        let key = self.dh.with_mut(&cx.heap, |dh| {
+        let key = self.dh.with_mut(|dh| {
             let _clear = ClearErrorOnReturn::new();
             if !dh.generate_key() {
                 return None;
@@ -131,7 +130,7 @@ impl DiffieHellmanBase {
         let heap = &cx.heap;
         let key = bignum_from_bytes(heap, key, "secret is too big")?;
         let key = key.ok_or_else(|| invalid_value(heap, "Invalid public key"))?;
-        dh::check_public_key(self.dh.get(heap), &key).map_err(|error| {
+        dh::check_public_key(self.dh.get(), &key).map_err(|error| {
             let code = match error {
                 DhPublicKeyError::TooSmall | DhPublicKeyError::TooLarge => {
                     ErrorCode::CRYPTO_INVALID_KEYLEN
@@ -144,7 +143,7 @@ impl DiffieHellmanBase {
         })?;
         let secret = {
             let _clear = ClearErrorOnReturn::new();
-            self.dh.get(heap).compute_key(&key)
+            self.dh.get().compute_key(&key)
         };
         match secret {
             Some(secret) => encode_output(cx, &secret, output_encoding),
@@ -196,7 +195,7 @@ impl DiffieHellmanBase {
     ) -> Result<'a, ()> {
         let key = ByteSource::validate_attached(cx, key, &"key", encoding)?;
         let key = bignum_from_bytes(&cx.heap, key, "buf is too big")?;
-        if key.is_some_and(|key| self.dh.with_mut(&cx.heap, |dh| setter(dh, key))) {
+        if key.is_some_and(|key| self.dh.with_mut(|dh| setter(dh, key))) {
             return Ok(());
         }
         Err(invalid_value(&cx.heap, message))
@@ -381,7 +380,7 @@ impl DiffieHellmanBase {
 }
 
 pub(crate) struct ECDH {
-    key: HeapBoundCell<OwnedEcKey>,
+    key: JsCell<OwnedEcKey>,
     estimated_size: usize,
 }
 
@@ -414,7 +413,7 @@ impl ECDH {
         match OwnedEcKey::from_curve_nid(curve_by_short_name(heap, curve)?) {
             Some(key) => Ok(Self {
                 estimated_size: key.group().field_size(),
-                key: HeapBoundCell::new(key),
+                key: JsCell::new(key),
             }),
             None => Err(operation_failed(
                 heap,
@@ -469,7 +468,7 @@ impl ECDH {
         encoding: JsLocal<'a>,
         format: JsLocal<'a>,
     ) -> Result<'a, JsLocal<'a>> {
-        let ok = self.key.with_mut(&cx.heap, |key| {
+        let ok = self.key.with_mut(|key| {
             let _clear = ClearErrorOnReturn::new();
             key.generate_key()
         });
@@ -490,7 +489,7 @@ impl ECDH {
         let secret = {
             let heap = &cx.heap;
             let _clear = ClearErrorOnReturn::new();
-            let private_key = self.key.get(heap);
+            let private_key = self.key.get();
             if !private_key.check_key() {
                 return Err(error_with_code(
                     heap,
@@ -524,7 +523,7 @@ impl ECDH {
         let encoded = {
             let heap = &cx.heap;
             let _clear = ClearErrorOnReturn::new();
-            let key = self.key.get(heap);
+            let key = self.key.get();
             let point = (key.public_key())
                 .ok_or_else(|| operation_failed(heap, "Failed to get ECDH public key"))?;
             (key.group().encode_point(point, form))
@@ -538,7 +537,7 @@ impl ECDH {
         cx: &mut JsScope<'a>,
         encoding: JsLocal<'a>,
     ) -> Result<'a, JsLocal<'a>> {
-        let Some(key) = self.key.get(&cx.heap).private_key() else {
+        let Some(key) = self.key.get().private_key() else {
             return Err(operation_failed(&cx.heap, "Failed to get ECDH private key"));
         };
         let key = key.to_be_bytes().ok_or(AllocError)?;
@@ -557,11 +556,11 @@ impl ECDH {
         let _clear = ClearErrorOnReturn::new();
         let point = self
             .key
-            .get(heap)
+            .get()
             .group()
             .decode_point(key.read(heap)?.as_racy_bytes());
         let point = point.ok_or_else(|| operation_failed(heap, DECODE_POINT_FAILED))?;
-        if !self.key.with_mut(heap, |key| key.set_public_key(&point)) {
+        if !self.key.with_mut(|key| key.set_public_key(&point)) {
             let message = "Failed to set EC_POINT as the public key";
             return Err(operation_failed(heap, message));
         }
@@ -580,7 +579,7 @@ impl ECDH {
         let _clear = ClearErrorOnReturn::new();
         let scalar = bignum_from_bytes(heap, key, "key is too big")?
             .ok_or_else(|| operation_failed(heap, "Failed to convert Buffer to BN"))?;
-        let group = self.key.get(heap).group();
+        let group = self.key.get().group();
         if !ec::is_valid_private_key(group, &scalar) {
             let message = "Private key is not valid for specified curve.";
             return Err(error_with_code(

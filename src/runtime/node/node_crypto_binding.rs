@@ -12,8 +12,6 @@ use crate::generated_bindgen::node_crypto_binding::RandomUUIDOptions;
 
 #[path = "crypto/byte_source.rs"]
 mod byte_source;
-#[path = "crypto/cell.rs"]
-mod cell;
 #[path = "crypto/cipher.rs"]
 pub(crate) mod cipher;
 #[path = "crypto/crypto_job.rs"]

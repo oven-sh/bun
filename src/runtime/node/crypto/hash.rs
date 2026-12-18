@@ -13,10 +13,9 @@ use bun_boringssl_sys::{
 use bun_core::{EncodedSlice, SensitiveBytes, strings};
 use bun_crypto::digest;
 use bun_jsc::bindgen::{Error, JsHeap, JsLocal, JsScope, Result};
-use bun_jsc::{ErrorCode, JSArray, JSObject};
+use bun_jsc::{ErrorCode, JSArray, JSObject, JsCell};
 
 use super::byte_source::{ByteSource, Caller};
-use super::cell::{HeapBoundCell, TakeCell};
 use super::key_input::PreparedSecretKey;
 use super::util::{
     Text, create_name_list, digest_by_name, encode, encoding_by_name, error_with_code,
@@ -138,8 +137,7 @@ enum HashState {
 }
 
 pub(crate) struct Hash {
-    state: HeapBoundCell<HashState>,
-    /// GC threads read it as a hint, so relaxed ordering is enough.
+    state: JsCell<HashState>,
     estimated_size: AtomicUsize,
     output_length: u32,
     is_finalized: Cell<bool>,
@@ -168,7 +166,7 @@ impl Hash {
         };
         let supported_length = match &source {
             HashSource::Named(algorithm) => algorithm.output_length(),
-            HashSource::Original(original) => match original.state.get(&cx.heap) {
+            HashSource::Original(original) => match original.state.get() {
                 _ if original.is_finalized.get() => return Err(hash_finalized(&cx.heap)),
                 HashState::Evp(ctx) => OutputLength::Fixed(ctx.md().size()),
                 HashState::RustCrypto(hasher) => OutputLength::from_hasher(hasher),
@@ -199,7 +197,7 @@ impl Hash {
                 (HashState::RustCrypto(hasher), 0)
             }
             // An `outputLength` getter may have finalized `original`.
-            HashSource::Original(original) => match original.state.get(&cx.heap) {
+            HashSource::Original(original) => match original.state.get() {
                 HashState::Evp(it) => (HashState::Evp(it.clone()), DigestCtx::HEAP_SIZE),
                 HashState::RustCrypto(it) => (HashState::RustCrypto(it.copy()), 0),
                 HashState::InlineDigest(_) | HashState::BoxedDigest(_) => {
@@ -208,7 +206,7 @@ impl Hash {
             },
         };
         Ok(Self {
-            state: HeapBoundCell::new(state),
+            state: JsCell::new(state),
             estimated_size: AtomicUsize::new(size + output_length as usize),
             output_length,
             is_finalized: Cell::new(false),
@@ -234,7 +232,7 @@ impl Hash {
         let heap = &cx.heap;
         let mut has_failed = false;
         data.for_each_chunk(heap, |chunk| {
-            self.state.with_mut(heap, |state| match state {
+            self.state.with_mut(|state| match state {
                 HashState::Evp(ctx) => ctx.update(chunk.into()),
                 HashState::RustCrypto(hasher) => hasher.update(chunk),
                 // https://github.com/openssl/openssl/blob/openssl-3.5.0/crypto/evp/digest.c#L387-L393
@@ -259,7 +257,7 @@ impl Hash {
         }
         let encoding = parse_digest_encoding(cx, encoding)?;
         let length = self.output_length as usize;
-        self.state.with_mut(&cx.heap, |state| {
+        self.state.with_mut(|state| {
             match state {
                 HashState::Evp(_) => {
                     let previous =
@@ -284,7 +282,7 @@ impl Hash {
         if caller == Caller::Method {
             self.is_finalized.set(true);
         }
-        let digest = match self.state.get(&cx.heap) {
+        let digest = match self.state.get() {
             HashState::InlineDigest(digest) => &digest.0[..length],
             HashState::BoxedDigest(digest) => digest,
             HashState::RustCrypto(_) => &[],
@@ -381,7 +379,10 @@ pub(crate) fn get_hashes<'a>(heap: &JsHeap<'a>) -> Result<'a, JsLocal<'a, JSArra
     create_name_list(heap, digest::NAMES)
 }
 
-pub(crate) struct Hmac(TakeCell<HmacCtx>);
+pub(crate) struct Hmac {
+    ctx: JsCell<Option<HmacCtx>>,
+    estimated_size: AtomicUsize,
+}
 
 impl Hmac {
     pub(crate) fn constructor<'a>(
@@ -398,7 +399,10 @@ impl Hmac {
             Ok(HmacCtx::new(digest_by_name(heap, algorithm)?, key))
         })?;
         match ctx {
-            Some(ctx) => Ok(Self(TakeCell::new(ctx))),
+            Some(ctx) => Ok(Self {
+                ctx: JsCell::new(Some(ctx)),
+                estimated_size: AtomicUsize::new(HmacCtx::HEAP_SIZE),
+            }),
             None => Err(take_crypto_error_or(
                 cx,
                 "Failed to initialize HMAC context",
@@ -407,7 +411,7 @@ impl Hmac {
     }
 
     pub(crate) fn estimated_size(&self) -> usize {
-        self.0.estimated_size(HmacCtx::HEAP_SIZE)
+        self.estimated_size.load(Ordering::Relaxed)
     }
 
     pub(crate) fn update<'a>(
@@ -418,12 +422,12 @@ impl Hmac {
         is_from_stream: bool,
     ) -> Result<'a, bool> {
         let caller = Caller::new(is_from_stream);
-        if self.0.is_taken() {
+        if self.ctx.get().is_none() {
             return caller.fail_update(&cx.heap, hash_finalized);
         }
         let data = ByteSource::from_update_args(cx, data, encoding, caller)?;
         data.for_each_chunk(&cx.heap, |chunk| {
-            self.0.with_mut(&cx.heap, |ctx| ctx.update(chunk.into()));
+            (self.ctx).with_mut(|ctx| ctx.as_mut().map(|it| it.update(chunk.into())));
         })?;
         Ok(true)
     }
@@ -433,14 +437,15 @@ impl Hmac {
         cx: &mut JsScope<'a>,
         encoding: JsLocal<'a>,
     ) -> Result<'a, JsLocal<'a>> {
-        if self.0.is_taken() {
+        if self.ctx.get().is_none() {
             if encoding.to_boolean() && !string_equals(&cx.heap, encoding, "buffer")? {
                 return Ok(cx.heap.empty_string().as_value());
             }
             return encode(&cx.heap, &[], Encoding::Buffer);
         }
         let encoding = parse_digest_encoding(cx, encoding)?;
-        match self.0.take() {
+        self.estimated_size.store(0, Ordering::Relaxed);
+        match self.ctx.take() {
             Some(ctx) => encode(&cx.heap, &ctx.finish(), encoding),
             // The encoding's `toString()` called `digest()`.
             None => encode(&cx.heap, &[], encoding),

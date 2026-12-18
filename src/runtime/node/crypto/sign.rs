@@ -2,15 +2,16 @@
 
 #![forbid(unsafe_code)]
 
+use core::sync::atomic::{AtomicUsize, Ordering};
+
 use bun_boringssl_sys::{ClearErrorOnReturn, DigestCtx, EVP_MD, OwnedEvpPkey, SignMode};
 use bun_core::SensitiveBytes;
 use bun_crypto::sign::{self, MAX_CONTEXT_LENGTH, MessageSignOptions, RsaSignOptions};
 use bun_crypto::{ErrorQueue, SignatureError, digest};
 use bun_jsc::bindgen::{BufferSource, Error, JsHeap, JsLocal, JsScope, Result, to_js};
-use bun_jsc::{ErrorCode, JSArrayBufferView, JSObject};
+use bun_jsc::{ErrorCode, JSArrayBufferView, JSObject, JsCell};
 
 use super::byte_source::{ByteSource, Caller};
-use super::cell::TakeCell;
 use super::crypto_job::{CallbackArgs, CryptoJob};
 use super::key_input::{self, KeyInputContext, PreparedAsymmetricKey};
 use super::util::{
@@ -98,13 +99,19 @@ fn load_streaming_key<'a>(
 }
 
 /// What `Sign` and `Verify` have in common.
-pub(crate) struct SignBase(TakeCell<DigestCtx>);
+pub(crate) struct SignBase {
+    ctx: JsCell<Option<DigestCtx>>,
+    estimated_size: AtomicUsize,
+}
 
 impl SignBase {
     fn from_js<'a>(cx: &mut JsScope<'a>, algorithm: JsLocal<'a>) -> Result<'a, Self> {
         let algorithm = cx.validate_string(algorithm, &"algorithm")?;
         match algorithm.lookup(&cx.heap, digest::by_name)? {
-            Some(md) => Ok(Self(TakeCell::new(DigestCtx::new(md)))),
+            Some(md) => Ok(Self {
+                ctx: JsCell::new(Some(DigestCtx::new(md))),
+                estimated_size: AtomicUsize::new(DigestCtx::HEAP_SIZE),
+            }),
             None => {
                 let code = ErrorCode::CRYPTO_INVALID_DIGEST;
                 Err(error_with_code(&cx.heap, code, "Invalid digest"))
@@ -113,7 +120,7 @@ impl SignBase {
     }
 
     pub(crate) fn estimated_size(&self) -> usize {
-        self.0.estimated_size(DigestCtx::HEAP_SIZE)
+        self.estimated_size.load(Ordering::Relaxed)
     }
 
     pub(crate) fn update<'a>(
@@ -123,20 +130,21 @@ impl SignBase {
         encoding: JsLocal<'a>,
     ) -> Result<'a, ()> {
         let data = ByteSource::from_update_args(cx, data, encoding, Caller::Method)?;
-        if self.0.is_taken() {
+        if self.ctx.get().is_none() {
             return Err(not_initialized(&cx.heap));
         }
         let mut result = Ok(());
         data.for_each_chunk(&cx.heap, |chunk| {
             result = check_size_int32(&cx.heap, chunk.len(), "data is too long").map(|()| {
-                self.0.with_mut(&cx.heap, |ctx| ctx.update(chunk.into()));
+                (self.ctx).with_mut(|ctx| ctx.as_mut().map(|it| it.update(chunk.into())));
             });
         })?;
         result
     }
 
     fn take_md_ctx<'a>(&self, heap: &JsHeap<'a>) -> Result<'a, DigestCtx> {
-        self.0.take().ok_or_else(|| not_initialized(heap))
+        self.estimated_size.store(0, Ordering::Relaxed);
+        self.ctx.take().ok_or_else(|| not_initialized(heap))
     }
 }
 

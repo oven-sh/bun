@@ -4,6 +4,7 @@
 
 use core::cell::Cell;
 use core::mem::MaybeUninit;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use bun_boringssl_sys::{
     CipherCtx, CipherDirection, CipherInitError, ClearErrorOnReturn, EVP_CIPH_GCM_MODE,
@@ -15,10 +16,9 @@ use bun_core::RacyBytes;
 use bun_core::vec::BorrowedBuf;
 use bun_crypto::{ErrorQueue, cipher, digest};
 use bun_jsc::bindgen::{Error, JsHeap, JsLocal, JsScope, Result, to_js};
-use bun_jsc::{BuiltinName, ErrorCode, JSArray, JSObject, JSValue};
+use bun_jsc::{BuiltinName, ErrorCode, JSArray, JSObject, JSValue, JsCell};
 
 use super::byte_source::{ByteSource, Bytes, Caller};
-use super::cell::TakeCell;
 use super::key_input::{KeyInputContext, PreparedAsymmetricKey, PreparedSecretKey};
 use super::util::{
     Buffer, Text, check_size_int32, cipher_by_name, create_name_list, error_with_code, get_option,
@@ -40,7 +40,8 @@ enum AuthTagState {
 }
 
 pub(crate) struct Cipher {
-    ctx: TakeCell<CipherCtx>,
+    ctx: JsCell<Option<CipherCtx>>,
+    estimated_size: AtomicUsize,
     auth_tag_state: Cell<AuthTagState>,
     /// Neither checked nor read unless the mode has a tag.
     auth_tag_length: u8,
@@ -149,7 +150,8 @@ impl Cipher {
                 Err(take_crypto_error_or(cx, "Failed to initialize cipher"))
             }
             Ok(ctx) => Ok(Self {
-                ctx: TakeCell::new(ctx),
+                ctx: JsCell::new(Some(ctx)),
+                estimated_size: AtomicUsize::new(CipherCtx::HEAP_SIZE),
                 auth_tag_state: Cell::new(if is_gcm {
                     AuthTagState::Unknown
                 } else {
@@ -162,7 +164,7 @@ impl Cipher {
     }
 
     pub(crate) fn estimated_size(&self) -> usize {
-        self.ctx.estimated_size(CipherCtx::HEAP_SIZE)
+        self.estimated_size.load(Ordering::Relaxed)
     }
 
     fn update_bytes<'a>(
@@ -171,14 +173,14 @@ impl Cipher {
         data: RacyBytes<'_>,
     ) -> Result<'a, Option<Buffer<'a>>> {
         check_size_int32(heap, data.len(), "data is too long")?;
-        let Some(capacity) = (self.ctx.get(heap))
+        let Some(capacity) = (self.ctx.get().as_ref())
             .filter(|it| i32::try_from(data.len() + it.cipher().block_size()).is_ok())
             .map(|it| it.max_next_update(data.len()))
         else {
             return Ok(None);
         };
         heap.create_sensitive_buffer_with(capacity, |out| {
-            self.ctx.with_mut(heap, |it| it.update(data, out)) == Some(true)
+            (self.ctx).with_mut(|ctx| ctx.as_mut().is_some_and(|it| it.update(data, out)))
         })
     }
 
@@ -206,6 +208,7 @@ impl Cipher {
             let code = ErrorCode::CRYPTO_INVALID_STATE;
             return Err(error_with_code(heap, code, "Invalid state"));
         };
+        self.estimated_size.store(0, Ordering::Relaxed);
         // The last block, and one that was held back.
         let mut blocks = [MaybeUninit::uninit(); 2 * EVP_MAX_BLOCK_LENGTH];
         let mut output = BorrowedBuf::from(&mut blocks[..]);
@@ -241,7 +244,8 @@ impl Cipher {
     }
 
     pub(crate) fn set_auto_padding<'a>(&self, heap: &JsHeap<'a>, padding: bool) -> Result<'a, ()> {
-        (self.ctx.with_mut(heap, |it| it.set_padding(padding)))
+        self.ctx
+            .with_mut(|ctx| ctx.as_mut().map(|it| it.set_padding(padding)))
             .ok_or_else(|| invalid_state(heap, "setAutoPadding"))
     }
 
@@ -260,7 +264,7 @@ impl Cipher {
     ) -> Result<'a, ()> {
         let tag = ByteSource::validate_attached(cx, tag, &"buffer", encoding)?;
         let heap = &cx.heap;
-        if self.ctx.is_taken()
+        if self.ctx.get().is_none()
             || !matches!(
                 (self.auth_tag_state.get(), self.direction),
                 (AuthTagState::Unknown, CipherDirection::Decrypt)
@@ -274,11 +278,8 @@ impl Cipher {
             return Err(invalid_auth_tag_length(heap, tag.len()));
         }
         let _clear = ClearErrorOnReturn::new();
-        if self
-            .ctx
-            .with_mut(heap, |it| it.set_tag(tag.as_racy_bytes()))
-            != Some(true)
-        {
+        let tag = tag.as_racy_bytes();
+        if !(self.ctx).with_mut(|ctx| ctx.as_mut().is_some_and(|it| it.set_tag(tag))) {
             return Err(invalid_state(heap, "setAuthTag"));
         }
         self.auth_tag_state.set(AuthTagState::Set);
@@ -299,7 +300,7 @@ impl Cipher {
         aad.with_racy_bytes(heap, |aad| {
             check_size_int32(heap, aad.len(), "buffer is too big")?;
             if matches!(self.auth_tag_state.get(), AuthTagState::Absent)
-                || self.ctx.with_mut(heap, |it| it.update_aad(aad)) != Some(true)
+                || !(self.ctx).with_mut(|ctx| ctx.as_mut().is_some_and(|it| it.update_aad(aad)))
             {
                 return Err(invalid_state(heap, "setAAD"));
             }

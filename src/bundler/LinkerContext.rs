@@ -2551,7 +2551,8 @@ impl LinkerContext<'_, '_> {
                 && !self.file_has_no_side_effects(source_index)
                 && !self.graph.ast.items_import_records()[source_index as usize].is_empty()
                 && (part.dependencies.iter()).any(|it| {
-                    it.source_index.get() != source_index || it.part_index as usize != part_index
+                    it.source_index.get() != source_index
+                        || it.target != bun_ast::DependencyTarget::Part(part_index as u32)
                 })
             {
                 can_be_removed_if_unused = false;

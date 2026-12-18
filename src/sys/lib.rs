@@ -4420,6 +4420,7 @@ pub mod c {
 // `target_os` values.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod linux {
+    use bun_core::{AtomicTriState, TriState};
     use core::ffi::c_int;
     use core::sync::atomic::AtomicU32;
     pub use libc::epoll_event;
@@ -4676,14 +4677,14 @@ pub mod linux {
 
     /// `bun.linux.RWFFlagSupport` — runtime probe for `RWF_NOWAIT` (kernel ≥ 4.14).
     pub struct RWFFlagSupport;
-    static RWF_STATE: core::sync::atomic::AtomicI8 = core::sync::atomic::AtomicI8::new(0);
+    static RWF_STATE: AtomicTriState = AtomicTriState::unknown();
     impl RWFFlagSupport {
-        /// 0 = unknown, 1 = yes, -1 = no. On first call (unknown), checks for
+        /// On first call (unknown), checks for
         /// the buggy 5.9/5.10 kernels and the env-flag override before resolving.
         #[inline]
         pub fn is_maybe_supported() -> bool {
             match RWF_STATE.load(core::sync::atomic::Ordering::Relaxed) {
-                0 => {
+                TriState::Unknown => {
                     // Kernels 5.9/5.10 have a buggy
                     // RWF_NOWAIT (returns EAGAIN spuriously); disable on those.
                     let v = bun_core::linux_kernel_version();
@@ -4693,16 +4694,20 @@ pub mod linux {
                         "BUN_FEATURE_FLAG_DISABLE_RWF_NONBLOCK"
                     ))
                     .is_some();
-                    let r = if buggy || env_off { -1 } else { 1 };
+                    let r = if buggy || env_off {
+                        TriState::No
+                    } else {
+                        TriState::Yes
+                    };
                     RWF_STATE.store(r, core::sync::atomic::Ordering::Relaxed);
-                    r > 0
+                    r == TriState::Yes
                 }
-                s => s > 0,
+                s => s == TriState::Yes,
             }
         }
         #[inline]
         pub(crate) fn disable() {
-            RWF_STATE.store(-1, core::sync::atomic::Ordering::Relaxed);
+            RWF_STATE.store(TriState::No, core::sync::atomic::Ordering::Relaxed);
         }
     }
 }
@@ -4742,6 +4747,7 @@ pub mod darwin {
         pub const WRITE: i16 = libc::EVFILT_WRITE;
         pub const PROC: i16 = libc::EVFILT_PROC;
         pub const MACHPORT: i16 = libc::EVFILT_MACHPORT;
+        pub const USER: i16 = libc::EVFILT_USER;
         /// xnu-private filter used by libdispatch's `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`.
         /// Not in `<sys/event.h>` (only `<sys/event_private.h>`), so hard-code the value.
         pub const MEMORYSTATUS: i16 = -14;
@@ -4759,6 +4765,7 @@ pub mod darwin {
     /// kqueue fflags (Darwin).
     pub mod NOTE {
         pub const EXIT: u32 = libc::NOTE_EXIT;
+        pub const TRIGGER: u32 = libc::NOTE_TRIGGER;
         /// `EVFILT_MEMORYSTATUS` fflags (xnu `<sys/event_private.h>`). Values are
         /// ABI-stable; libdispatch depends on them for `DISPATCH_MEMORYPRESSURE_*`.
         pub const MEMORYSTATUS_PRESSURE_WARN: u32 = 0x00000002;
@@ -5382,7 +5389,18 @@ fn nt_clamp_prefix_len(nt: &[u16], vol_rel: &[u16]) -> Option<(usize, bool)> {
 /// `\??\C:\…`, dirfd-relative inputs resolve to absolute `\Device\…` names.
 #[cfg(windows)]
 pub fn normalize_path_windows(dir_fd: Fd, path: &[u16]) -> Maybe<bun_paths::OSPath> {
+    reject_empty_nt_name(path, Tag::open)?;
     normalize_path_windows_opts(dir_fd, path, NormalizePathWindowsOpts::default())
+}
+
+/// To NT an empty name is `RootDirectory` itself. To POSIX and Win32 it names nothing.
+#[cfg(windows)]
+#[inline]
+fn reject_empty_nt_name<C>(path: &[C], syscall: Tag) -> Maybe<()> {
+    if path.is_empty() {
+        return Err(Error::from_code(E::ENOENT, syscall));
+    }
+    Ok(())
 }
 
 /// Whether the `..` in `path` lead above where it starts. Nothing in it is a drive or a share.
@@ -5631,12 +5649,7 @@ pub(crate) fn open_dir_at_windows_nt_path(
     // NtCreateFile seems to not function on device paths. Since it is
     // absolute, it can just use CreateFileW.
     let p = path.as_slice();
-    if p.len() >= 4
-        && p[0] == b'\\' as u16
-        && p[1] == b'\\' as u16
-        && p[2] == b'.' as u16
-        && p[3] == b'\\' as u16
-    {
+    if p.starts_with(bun_core::w!("\\\\.\\")) {
         // `FILE_FLAG_OPEN_REPARSE_POINT` has the value of `FILE_OPEN_REPARSE_POINT`.
         if let Ok(fd) = open_windows_device_path(path, flags, w::OPEN_EXISTING, open_reparse) {
             let device = File::from_fd(fd);
@@ -5757,6 +5770,7 @@ pub fn long_path<C: bun_paths::PathUnit>(path: &[C], syscall: Tag) -> Maybe<bun_
 /// `path` for ntdll. A relative one stays relative.
 #[cfg(windows)]
 pub fn nt_path<C: bun_paths::PathUnit>(path: &[C], syscall: Tag) -> Maybe<bun_paths::OSPath> {
+    reject_empty_nt_name(path, syscall)?;
     os_path_with(path, syscall, bun_paths::OSPath::make_nt_path)
 }
 
@@ -5990,8 +6004,8 @@ fn nt_query_attributes_at(dir: Fd, mut path: &[u16]) -> Maybe<u32> {
     use bun_windows_sys::externs as w;
     // Trim leading `.\` — NtQueryAttributesFile expects relative paths
     // without it.
-    if path.len() > 2 && path[0] == b'.' as u16 && path[1] == b'\\' as u16 {
-        path = &path[2..];
+    if let Some(rest @ [_, ..]) = path.strip_prefix(bun_core::w!(".\\")) {
+        path = rest;
     }
     let path_len_bytes = (path.len() * 2) as u16;
     let mut nt_name = w::UNICODE_STRING {
@@ -6283,9 +6297,8 @@ pub fn kevent_wait(
 /// Cached probe of `/proc/version` for "freebsd"
 /// (linprocfs hardcodes "des@freebsd.org"). Under FreeBSD's Linuxulator
 /// `/proc/self/fd/*` doesn't readlink, but `/dev/fd/*` does.
-/// 0=unknown, 1=linux, 2=freebsd.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-static LINUX_KERNEL_CACHED: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+static LINUX_KERNEL_IS_FREEBSD: bun_core::AtomicTriState = bun_core::AtomicTriState::unknown();
 
 /// Non-probing
 /// fast-path check. Returns `true` only when a previous probe already proved
@@ -6293,33 +6306,34 @@ static LINUX_KERNEL_CACHED: core::sync::atomic::AtomicU8 = core::sync::atomic::A
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[inline]
 fn linux_kernel_cached_is_freebsd() -> bool {
-    LINUX_KERNEL_CACHED.load(core::sync::atomic::Ordering::Acquire) == 2
+    LINUX_KERNEL_IS_FREEBSD.load(core::sync::atomic::Ordering::Acquire) == bun_core::TriState::Yes
 }
 
 /// Probing variant: reads `/proc/version`
 /// once (memoized) and returns whether this is FreeBSD's Linuxulator.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn linux_kernel_is_freebsd() -> bool {
+    use bun_core::TriState;
     use core::sync::atomic::Ordering;
-    let v = LINUX_KERNEL_CACHED.load(Ordering::Acquire);
-    if v != 0 {
-        return v == 2;
+    let v = LINUX_KERNEL_IS_FREEBSD.load(Ordering::Acquire);
+    if v != TriState::Unknown {
+        return v == TriState::Yes;
     }
-    let detected: u8 = 'detect: {
+    let detected = 'detect: {
         let z = bun_core::zstr!("/proc/version");
         let Ok(file) = open(z, O::RDONLY | O::NOCTTY, 0).map(CloseOnDrop::new) else {
-            break 'detect 1;
+            break 'detect TriState::No;
         };
         let mut buf = [0u8; 512];
         let n = file.read(&mut buf).unwrap_or(0);
         if bun_core::strings::contains_case_insensitive_ascii(&buf[..n], b"freebsd") {
-            2
+            TriState::Yes
         } else {
-            1
+            TriState::No
         }
     };
-    LINUX_KERNEL_CACHED.store(detected, Ordering::Release);
-    detected == 2
+    LINUX_KERNEL_IS_FREEBSD.store(detected, Ordering::Release);
+    detected == TriState::Yes
 }
 
 /// `<prefix><fd number>`, NUL-terminated in `buf`.

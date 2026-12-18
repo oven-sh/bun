@@ -56,6 +56,7 @@ use crate::shell::states::pipeline::Pipeline;
 use crate::shell::states::script::Script;
 use crate::shell::states::stmt::Stmt;
 use crate::shell::states::subshell::Subshell;
+use crate::shell::stdin_pipe::StdinPipe;
 use crate::shell::yield_::Yield;
 use crate::shell::{EnvStr, ShellErr, ast};
 
@@ -359,9 +360,6 @@ pub(crate) struct ShellInterpreter {
     /// The JS wrapper. Strong from `run_from_js` until `finish` has settled the promise.
     pub(crate) this_value: JsRef,
     pub(crate) estimated_size_for_gc: usize,
-    /// The loader's case-insensitive lookup of `PATH`; `fill_env` compares case-sensitively. Mini event loop only.
-    #[cfg(windows)]
-    inherited_path: Cell<Option<&'static [u8]>>,
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -538,8 +536,6 @@ impl ShellInterpreter {
             exit_code: Cell::new(None),
             this_value: JsRef::empty(),
             estimated_size_for_gc: 0,
-            #[cfg(windows)]
-            inherited_path: Cell::new(None),
         };
 
         // ── optional cwd override ───────────────────────────────────────────
@@ -647,9 +643,6 @@ impl Interpreter<'_> {
             Ok(i) => Box::new(i),
             Err(e) => e.throw_mini(),
         };
-
-        #[cfg(windows)]
-        interp.inherited_path.set(env_loader.get(b"PATH"));
 
         // ── run ────────────────────────────────────────────────────────────
         if let Err(e) = interp.run() {
@@ -1026,11 +1019,6 @@ impl ShellInterpreter {
             .expect("set until drop_interp"))
     }
 
-    #[cfg(windows)]
-    pub(crate) fn inherited_path(&self) -> Option<&[u8]> {
-        self.inherited_path.get()
-    }
-
     pub(crate) fn resume(&self, f: impl FnOnce(&mut Interpreter<'_>) -> Yield) {
         self.with_mut(f).run(self);
     }
@@ -1250,20 +1238,37 @@ impl ShellInterpreter {
         if let Some(first) = self.take_failure() {
             *rejection = Some(first);
         }
-        self.with_mut(|interp| {
-            if interp.failed() {
-                for node in &interp.nodes {
-                    if let Node::Cmd(cmd) = node {
-                        cmd.kill_subprocess();
-                    }
-                }
+        let pipes: Vec<StdinPipe> = self.with_mut(|interp| {
+            if !interp.failed() {
+                return Vec::new();
             }
+            let cmds = interp.nodes.iter_mut().filter_map(|node| match node {
+                Node::Cmd(cmd) => Some(cmd),
+                _ => None,
+            });
+            cmds.filter_map(|cmd| {
+                cmd.kill_subprocess();
+                cmd.stdin_pipe.take()
+            })
+            .collect()
+        });
+        // Runs script, so outside the borrow.
+        pipes.iter().for_each(StdinPipe::cancel);
+        self.with_mut(|interp| {
             let parent = interp
                 .node(id)
                 .base()
                 .map_or(NodeId::INTERPRETER, |b| b.parent);
             interp.child_done(parent, id, 1)
         })
+    }
+
+    /// Throws if the piped body failed.
+    pub(crate) fn finish_stdin_pipe(&self, pipe: StdinPipe) -> crate::jsc::JsResult<()> {
+        match self.global_this_ref() {
+            Some(global) => pipe.finish(global),
+            None => Ok(()),
+        }
     }
 
     pub(crate) fn reject(&self, (global_this, reject, error): Rejection<'_>) {
@@ -1642,16 +1647,17 @@ impl<'a> ShellExecEnv<'a> {
         // `init()` with `in_init = true`) still exports the resolved cwd.
         if !in_init {
             let oldpwd = EnvStr::Refcounted(self.__prev_cwd.clone());
-            self.export_env.insert(EnvStr::Slice(b"OLDPWD"), oldpwd);
+            self.export_var(EnvStr::Slice(b"OLDPWD"), Some(oldpwd));
         }
         let pwd = EnvStr::Refcounted(self.__cwd.clone());
-        self.export_env.insert(EnvStr::Slice(b"PWD"), pwd);
+        self.export_var(EnvStr::Slice(b"PWD"), Some(pwd));
 
         Ok(())
     }
 
     /// Routes `label = value` into an env map depending on where the
-    /// assignment appeared (`FOO=1 cmd` → cmd-local, bare `FOO=1` → shell).
+    /// assignment appeared (`FOO=1 cmd` → cmd-local, bare `FOO=1` → shell, or
+    /// export if `FOO` is exported).
     pub(crate) fn assign_var(
         &mut self,
         label: EnvStr<'a>,
@@ -1660,7 +1666,21 @@ impl<'a> ShellExecEnv<'a> {
     ) {
         match assign_ctx {
             AssignCtx::Cmd => self.cmd_local_env.insert(label, value),
+            AssignCtx::Shell if self.export_env.is_assigned_by(&label) => {
+                self.export_env.insert(label, value)
+            }
             AssignCtx::Shell => self.shell_env.insert(label, value),
+        }
+    }
+
+    /// `export label=value`, or `export label` without a value. `shell_env` is read before `export_env`, so a name is
+    /// only in one of them.
+    pub(crate) fn export_var(&mut self, label: EnvStr<'a>, value: Option<EnvStr<'a>>) {
+        let unexported = self.shell_env.take_for_export(&label);
+        match value.or(unexported) {
+            Some(value) => self.export_env.insert(label, value),
+            None if self.export_env.contains(&label) => {}
+            None => self.export_env.insert(label, EnvStr::Slice(b"")),
         }
     }
 
@@ -1814,7 +1834,9 @@ pub(crate) fn shell_resolve_operand(
     cwd: &[u8],
     operand: &[u8],
 ) -> bun_sys::Result<bun_core::ZBox> {
-    if bun_paths::is_absolute(operand) {
+    if operand.is_empty() {
+        Err(bun_sys::Error::from_code(bun_sys::E::ENOENT, syscall))
+    } else if bun_paths::is_absolute(operand) {
         shell_join_path(syscall, &[operand])
     } else {
         shell_join_path(syscall, &[cwd, operand])
@@ -1823,9 +1845,9 @@ pub(crate) fn shell_resolve_operand(
 
 /// Windows-only: rewrite shell paths so POSIX-absolute `/foo` resolves onto
 /// `dirfd`'s drive root, `/dev/null` maps to `NUL`, and relative paths are
-/// joined against `dirfd`'s real path. Returns a NUL-terminated slice that
-/// either borrows `buf` or is `to` itself. Fails with `ENAMETOOLONG` (tagged
-/// with `syscall` and `to`) if the rewritten path is too long.
+/// joined against `dirfd`'s real path. An empty path stays empty. Returns a
+/// NUL-terminated slice that either borrows `buf` or is `to` itself. Fails with
+/// `ENAMETOOLONG` (tagged with `syscall` and `to`) if the rewritten path is too long.
 #[cfg(windows)]
 fn shell_get_path<'a>(
     dirfd: Fd,
@@ -1836,7 +1858,7 @@ fn shell_get_path<'a>(
     if to.as_bytes() == b"/dev/null" {
         return Ok(NULL_DEVICE);
     }
-    if bun_paths::is_fully_qualified(to) && !to.starts_with(b"/") {
+    if to.is_empty() || (bun_paths::is_fully_qualified(to) && !to.starts_with(b"/")) {
         return Ok(to);
     }
     let mut dir_buf = bun_paths::path_buffer_pool::get();

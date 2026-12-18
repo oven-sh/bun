@@ -279,36 +279,100 @@ extern "C" fn Bun__getDefaultLoader(
     use bun_ast::Loader;
     use bun_options_types::schema::api;
     let filename = str.to_utf8();
-    let loader =
-        match type_attribute.and_then(|attribute| Loader::from_string(&attribute.to_utf8())) {
-            Some(
-                Loader::File
-                | Loader::Wasm
-                | Loader::Napi
-                | Loader::Base64
-                | Loader::Dataurl
-                | Loader::Bunsh
-                | Loader::Sqlite
-                | Loader::SqliteEmbedded
-                | Loader::Html,
-            ) => return api::Loader::_none,
-            Some(loader) => loader,
-            None => {
-                let ext = bun_resolver::fs::PathName::init(filename.slice()).ext;
-                let loaded_as = (global.bun_vm().transpiler)
-                    .with_loaders(|loaders| loaders.get(ext).copied())
-                    .unwrap_or(Loader::File);
-                match loaded_as {
-                    Loader::File | Loader::Bunsh => Loader::Js,
-                    loader => loader,
-                }
+    let loader = match type_attribute
+        .and_then(|attribute| Loader::from_type_attribute(&attribute.to_utf8()))
+    {
+        Some(
+            Loader::File
+            | Loader::Wasm
+            | Loader::Napi
+            | Loader::Base64
+            | Loader::Dataurl
+            | Loader::Bunsh
+            | Loader::Sqlite
+            | Loader::SqliteEmbedded
+            | Loader::Html,
+        ) => return api::Loader::_none,
+        Some(loader) => loader,
+        None => {
+            let ext = bun_resolver::fs::PathName::init(filename.slice()).ext;
+            let loaded_as = (global.bun_vm().transpiler)
+                .with_loaders(|loaders| loaders.get(ext).copied())
+                .unwrap_or(Loader::File);
+            let loader = match loaded_as {
+                // As in `loader_for_path`, only the bundler copies a file.
+                Loader::Copy => Loader::from_string(ext).unwrap_or(Loader::File),
+                loader => loader,
+            };
+            match loader {
+                Loader::File | Loader::Bunsh => Loader::Js,
+                loader => loader,
             }
-        };
+        }
+    };
     match loader {
         // `to_api` would turn it into `json`.
         Loader::Jsonc => api::Loader::jsonc,
         loader => loader.to_api(),
     }
+}
+
+/// What `IsolatedModuleCache` compares to tell whether a file has changed. In BunClientData.h too.
+#[repr(C)]
+struct SourceFileState {
+    /// Nanoseconds since 1970.
+    modified_at: i64,
+    changed_at: i64,
+    size: i64,
+    /// False for the key of a module that has no file.
+    is_file: bool,
+    /// False if the file was written so shortly before that another write could leave it with the same times.
+    is_settled: bool,
+}
+
+/// C++ entry point. Returns false if the file can't be read.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__readSourceFileState(
+    key: &bun_core::String,
+    state: &mut SourceFileState,
+) -> bool {
+    const SECOND: i64 = 1_000_000_000;
+    let key = key.to_utf8();
+    let key: &[u8] = &key;
+    *state = SourceFileState {
+        modified_at: 0,
+        changed_at: 0,
+        size: 0,
+        is_file: bun_paths::is_absolute::<u8>(key),
+        is_settled: false,
+    };
+    if !state.is_file {
+        return false;
+    }
+    let stat = |path: &[u8]| bun_sys::stat(&bun_core::ZBox::from_bytes(path)).ok();
+    // `import("./file.ts?1")`
+    let without_query = || stat(&key[..bun_core::strings::index_of_char_usize(key, b'?')?]);
+    let Some(stat) = stat(key).or_else(without_query) else {
+        return false;
+    };
+    let stat = bun_sys::PosixStat::init(&stat);
+    let nanoseconds =
+        |time: bun_core::Timespec| time.sec.saturating_mul(SECOND).saturating_add(time.nsec);
+    state.modified_at = nanoseconds(stat.mtime());
+    state.changed_at = nanoseconds(stat.ctime());
+    state.size = i64::try_from(stat.size).unwrap_or(i64::MAX);
+    // The clock that the times of a file come from ticks every 10 ms on some Linux machines and every 16 ms on Windows. Some file
+    // systems store whole seconds only, and FAT every other one.
+    let has_fractions = state.modified_at % SECOND != 0 && state.changed_at % SECOND != 0;
+    let longest_tick = if has_fractions {
+        SECOND / 50
+    } else {
+        2 * SECOND
+    };
+    let last_change = state.modified_at.max(state.changed_at);
+    state.is_settled =
+        i128::from(last_change.saturating_add(longest_tick)) < bun_core::time::nano_timestamp();
+    true
 }
 
 /// C++ entry point: `IsolatedModuleCache`'s key for plugin-supplied contents and their loader. Never 0.
@@ -367,9 +431,7 @@ pub(crate) fn has_extension_or_namespace(specifier: &[u8]) -> bool {
         // '.' followed by either a letter or a non-ascii character
         // maybe there are non-ascii file extensions?
         // we mostly want to cheaply rule out "../" and ".." and "./"
-        if !ext.is_empty()
-            && (ext[0].is_ascii_lowercase() || ext[0].is_ascii_uppercase() || ext[0] > 127)
-        {
+        if matches!(ext.first(), Some(b'a'..=b'z' | b'A'..=b'Z' | 128..)) {
             return true;
         }
     }

@@ -53,6 +53,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if !opts.is_name_optional() || p.lexer.token == T::TIdentifier {
             let name_loc = p.lexer.loc();
             name_text = p.lexer.identifier;
+            p.forbid_await_or_yield_as_name(name_text, name_loc);
             p.record_await_binding(name_text);
             p.lexer.expect(T::TIdentifier)?;
             // Difference
@@ -154,6 +155,30 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         Ok(p.s(S::Function { func }, loc))
     }
 
+    /// They are evaluated with the class, so they see its names and its `await`, not the method's.
+    #[cold]
+    fn parse_parameter_decorators(
+        &mut self,
+        class_data: &FnOrArrowDataParse,
+    ) -> Result<&'a mut [Expr], Error> {
+        let method_data = core::mem::replace(&mut self.fn_or_arrow_data_parse, class_data.clone());
+        self.fn_or_arrow_data_parse.allow_yield = AwaitOrYield::ForbidAll;
+        let decorators = self.parse_outside_parameters(Self::parse_type_script_decorators);
+        self.fn_or_arrow_data_parse = method_data;
+        decorators
+    }
+
+    /// What decorators and their metadata name is looked up where the class is, not among the parameters.
+    #[cold]
+    fn parse_outside_parameters<T>(&mut self, parse: impl FnOnce(&mut Self) -> T) -> T {
+        let args_scope = self.leave_scope();
+        let result = parse(self);
+        if let Some(scope) = args_scope {
+            self.enter_scope(scope);
+        }
+        result
+    }
+
     pub(crate) fn parse_fn(
         &mut self,
         name: Option<js_ast::LocRef>,
@@ -181,7 +206,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // Await and yield are not allowed in function arguments
         // `FnOrArrowDataParse` is `Clone`, so save/restore is a clone.
         let old_fn_or_arrow_data = p.fn_or_arrow_data_parse.clone();
+        let had_await_binding = p.has_await_binding;
 
+        p.fn_or_arrow_data_parse.await_is_undecided = false;
         p.fn_or_arrow_data_parse.allow_await = if opts.allow_await == AwaitOrYield::AllowExpr {
             AwaitOrYield::ForbidAll
         } else {
@@ -197,9 +224,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // Don't suggest inserting "async" before anything if "await" is found
         p.fn_or_arrow_data_parse.needs_async_loc = bun_ast::Loc::EMPTY;
 
-        // If "super()" is allowed in the body, it's allowed in the arguments
+        // If "this" or "super()" is allowed in the body, it's allowed in the arguments
         p.fn_or_arrow_data_parse.allow_super_call = opts.allow_super_call;
         p.fn_or_arrow_data_parse.allow_super_property = opts.allow_super_property;
+        p.fn_or_arrow_data_parse.is_this_disallowed = opts.is_this_disallowed;
 
         let mut rest_arg: bool = false;
         let mut arg_has_decorators: bool = false;
@@ -221,11 +249,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
 
             let mut ts_decorators = js_ast::StoreSlice::EMPTY;
-            if opts.allow_ts_decorators {
-                ts_decorators = p.parse_type_script_decorators()?.into();
-                if !ts_decorators.is_empty() {
-                    arg_has_decorators = true;
-                }
+            if opts.allow_ts_decorators && p.lexer.token == T::TAt {
+                ts_decorators = p.parse_parameter_decorators(&old_fn_or_arrow_data)?.into();
+                arg_has_decorators = true;
             }
 
             if !func.flags.contains(Flags::Function::HasRestArg) && p.lexer.token == T::TDotDotDot {
@@ -286,7 +312,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 || opts.has_decorators
                                 || arg_has_decorators)
                         {
-                            ts_metadata = p.skip_type_script_type_with_metadata(Level::Lowest)?;
+                            ts_metadata = p.parse_outside_parameters(|p| {
+                                p.skip_type_script_type_with_metadata(Level::Lowest)
+                            })?;
                         } else {
                             p.skip_type_script_type(Level::Lowest)?;
                         }
@@ -355,6 +383,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         p.lexer.expect(T::TCloseParen)?;
         p.fn_or_arrow_data_parse = old_fn_or_arrow_data;
+        p.has_await_binding = had_await_binding;
 
         p.fn_or_arrow_data_parse.has_argument_decorators = arg_has_decorators;
 
@@ -367,7 +396,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     && opts.allow_ts_decorators
                     && (opts.has_argument_decorators || opts.has_decorators)
                 {
-                    func.return_ts_metadata = p.skip_typescript_return_type_with_metadata()?;
+                    func.return_ts_metadata = p.parse_outside_parameters(
+                        Self::skip_typescript_return_type_with_metadata,
+                    )?;
                 } else {
                     p.skip_typescript_return_type()?;
                 }
@@ -494,6 +525,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             ..Default::default()
         };
         let stmts = p.parse_stmts_up_to(T::TCloseBrace, &mut opts)?;
+        p.save_close_brace_loc(loc);
         p.lexer.next()?;
 
         if pushed_scope_for_function_body {
@@ -506,6 +538,19 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             loc,
             stmts: bun_ast::StoreSlice::new_mut(stmts.into_bump_slice_mut()),
         })
+    }
+
+    #[inline]
+    fn take_arrow_flags(&mut self) -> Flags::ArrowSet {
+        if !self.lexer.has_react_hooks_suppression_before
+            && !self.lexer.has_react_hooks_block_suppression
+        {
+            return Flags::ArrowSet::empty();
+        }
+        if self.fn_or_arrow_data_parse.is_top_level {
+            self.lexer.has_react_hooks_suppression_before = false;
+        }
+        Flags::Arrow::HasReactHooksSuppression.into()
     }
 
     pub(crate) fn parse_arrow_body(
@@ -543,15 +588,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if p.lexer.token == T::TOpenBrace {
             let body = p.parse_fn_body(data)?;
             p.after_arrow_body_loc = p.lexer.loc();
-            let has_react_hooks_suppression = p.lexer.has_react_hooks_suppression_before
-                || p.lexer.has_react_hooks_block_suppression;
-            if has_react_hooks_suppression && p.fn_or_arrow_data_parse.is_top_level {
-                p.lexer.has_react_hooks_suppression_before = false;
-            }
+            let flags = p.take_arrow_flags();
             return Ok(E::Arrow {
                 args: args_slice,
                 body,
-                has_react_hooks_suppression,
+                flags,
                 ..Default::default()
             });
         }
@@ -582,11 +623,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let stmts: &'a mut [Stmt] = p.arena.alloc_slice_copy(&[ret_stmt]);
 
         p.pop_scope();
-        let has_react_hooks_suppression =
-            p.lexer.has_react_hooks_suppression_before || p.lexer.has_react_hooks_block_suppression;
-        if has_react_hooks_suppression && p.fn_or_arrow_data_parse.is_top_level {
-            p.lexer.has_react_hooks_suppression_before = false;
-        }
+        let flags = p.take_arrow_flags();
         Ok(E::Arrow {
             args: args_slice,
             prefer_expr: true,
@@ -594,7 +631,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 loc: arrow_loc,
                 stmts: bun_ast::StoreSlice::new_mut(stmts),
             },
-            has_react_hooks_suppression,
+            flags,
             ..Default::default()
         })
     }

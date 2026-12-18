@@ -780,6 +780,22 @@ fn unrelated_items_do_not_change_which_bodies_are_grouped() {
 }
 
 #[test]
+fn a_copy_that_other_crates_can_call_is_not_the_one_to_delete() {
+    let rest = "(x: u32) -> u32 {\n    let a = x.wrapping_mul(3) ^ 1;\n    \
+                let b = a.rotate_left(5) + 1;\n    b / 7 + (a & 3)\n}\n";
+    let lib = format!("fn own{rest}pub fn one{rest}pub fn two{rest}");
+    let root = workspace("exported_copy", &[("src/lib.rs", &lib)]);
+    let stderr = stderr(&cargo_mordant(&root));
+    for (text, count) in [
+        ("as `demo::one`", 2),
+        ("delete this function", 1),
+        ("call the other function from this one", 1),
+    ] {
+        assert_eq!(stderr.matches(text).count(), count, "{stderr}");
+    }
+}
+
+#[test]
 fn list_workspace_lints_prints_one_name_on_each_line() {
     let out = Command::new(CARGO_MORDANT)
         .arg("--list-workspace-lints")
@@ -788,10 +804,17 @@ fn list_workspace_lints_prints_one_name_on_each_line() {
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         "bare_bool_args\nbool_beside_option\nbool_cluster\nbool_named_like_variant\n\
-         bool_picks_one_of_two\nbool_tags_result\nconst_param_copies_code\nderived_field\n\
-         duplicate_body\nenum_collapsed_to_bool\nfield_valid_only_when\n\
-         generic_body_not_generic\noption_bool_as_enum\noptions_as_enum\n\
-         reimplemented_helper\nunused_pub\n"
+         bool_picks_one_of_two\nbool_tags_result\nconst_param_copies_code\n\
+         derived_field\nduplicate_body\nenum_collapsed_to_bool\n\
+         error_never_returned\nerror_wrapper_escapes\nfailure_as_success\n\
+         field_valid_only_when\nforgotten_field\nfound_then_looked_up\n\
+         generic_body_not_generic\nleaked_on_exit\nnever_read\nnever_set\n\
+         null_means_absent\nnumber_as_enum\none_sided_call\noption_bool_as_enum\n\
+         options_as_enum\npending_error_dropped\npending_error_panics\n\
+         promise_abandoned\nreimplemented_helper\nrepeated_condition\n\
+         stringly_state\ntested_then_asserted\ntested_then_indexed\n\
+         tested_then_unwrapped\nunhandled_variant\nvariant_never_arrives\n\
+         unused_pub\n"
     );
     assert!(out.status.success());
 }
@@ -1794,6 +1817,26 @@ fn workspace_lints_join_what_the_members_build() {
 }
 
 #[test]
+fn never_read_counts_what_a_test_of_another_member_reads() {
+    let lib = "pub struct Options {\n    pub depth: usize,\n}\n";
+    let main = "fn main() {\n    let _ = a::Options { depth: std::env::args().len() };\n}\n";
+    let root = members("world_text", lib, main);
+    fs::write(root.join("mordant.toml"), CLOSED).expect("write the config");
+    let out = stderr(&cargo_mordant_with(&root, &LINUX, &[]));
+    assert!(out.contains("`Options.depth` is set"), "{out}");
+    // Of `b` the run builds all but this file, and of `c` nothing.
+    let test = "fn depth(it: a::Options) -> usize {\n    it.depth\n}\n";
+    for member in ["b", "c"] {
+        let tests = root.join(member).join("tests");
+        fs::create_dir(&tests).expect("create the directory");
+        fs::write(tests.join("depth.rs"), test).expect("write the test");
+        let out = stderr(&cargo_mordant_with(&root, &LINUX, &[]));
+        assert!(!out.contains("`Options.depth` is set"), "{out}");
+        fs::remove_dir_all(tests).expect("remove the test");
+    }
+}
+
+#[test]
 fn workspace_lints_leave_what_a_published_library_exports() {
     let root = flags("world_open", "");
     let out = stderr(&cargo_mordant_with(&root, &LINUX, &[]));
@@ -1922,6 +1965,74 @@ fn facts_leave_constants_that_are_costly_or_never_evaluated() {
                pub struct Never\nwhere\n    for<'a> str: Sized,\n{\n    pub a: str,\n    pub b: u8,\n}\n";
     let root = workspace("world_constants", &[("src/lib.rs", lib)]);
     stderr(&cargo_mordant(&root));
+}
+
+#[test]
+fn error_never_returned_leaves_a_module_that_a_feature_replaces() {
+    let lax = "pub fn check(n: u8) -> Result<u8, u8> { Ok(n) }\n";
+    let main = "#[cfg(not(feature = \"strict\"))]\nmod lax;\n#[cfg(feature = \"strict\")]\nmod strict;\n\
+        mod always;\n#[cfg(not(feature = \"strict\"))]\nuse lax::*;\n#[cfg(feature = \"strict\")]\nuse strict::*;\n\
+        fn main() { let _ = (check(1), inner::check(2), always::check(3)); }\n";
+    let files = [
+        (
+            "Cargo.toml",
+            &*(manifest("twins") + "[features]\nstrict = []\n"),
+        ),
+        ("src/main.rs", main),
+        ("src/lax.rs", &*format!("pub mod inner;\n{lax}")),
+        ("src/lax/inner.rs", lax),
+        ("src/always.rs", lax),
+    ];
+    let stderr = stderr(&cargo_mordant(&layout("module_twins", &files)));
+    let found = stderr.matches("`check` never returns `Err`").count();
+    assert!(found == 1 && stderr.contains("src/always.rs:1"), "{stderr}");
+}
+
+#[test]
+fn closed_sets_join_the_values_of_each_target() {
+    let main = "#[cfg(unix)]\nconst SEP: &str = \"/\";\n#[cfg(windows)]\nconst SEP: &str = \"|\";\n\
+        #[cfg(unix)]\nconst BUSY: u8 = 1;\n#[cfg(windows)]\nconst BUSY: u8 = 2;\n\
+        fn by_item(sep: &str, code: u8) -> bool { sep == \"/\" || code == 1 }\n\
+        fn by_caller(os: &str) -> bool { os == \"unix\" }\n\
+        fn on_one(mode: &str) -> bool { mode == \"a\" || mode.len() > 1 }\n\
+        fn main() {\n    by_item(SEP, BUSY);\n    #[cfg(unix)]\n    by_caller(\"unix\");\n    \
+        #[cfg(windows)]\n    let _ = (by_caller(\"nt\"), on_one(\"a\"), on_one(\"b\"));\n}\n";
+    let root = workspace("closed_sets_targets", &[("src/main.rs", main)]);
+    let both = [&LINUX[..], &["--target", "x86_64-pc-windows-msvc"]].concat();
+    let out = stderr(&cargo_mordant_with(&root, &both, &[]));
+    let found = ["sep", "code", "os", "mode"].map(|it| out.contains(&format!("`{it}` is only")));
+    assert_eq!(found, [false, false, true, true], "{out}");
+}
+
+#[test]
+fn closed_sets_leave_a_static_that_a_published_library_exports() {
+    let lib = "use std::sync::atomic::{AtomicU8, Ordering::Relaxed};\n\
+        pub static SHARED: AtomicU8 = AtomicU8::new(0);\nstatic OWN: AtomicU8 = AtomicU8::new(0);\n\
+        pub fn set() -> bool {\n    SHARED.store(1, Relaxed);\n    OWN.store(1, Relaxed);\n    \
+        SHARED.load(Relaxed) == 1 && OWN.load(Relaxed) == 1\n}\n";
+    let root = workspace("closed_sets_static", &[("src/lib.rs", lib)]);
+    let out = stderr(&cargo_mordant(&root));
+    let found = ["SHARED", "OWN"].map(|it| out.contains(&format!("`{it}` is only")));
+    assert_eq!(found, [false, true], "{out}");
+}
+
+#[test]
+fn error_never_returned_leaves_what_a_feature_picks_in_another_crate() {
+    let root = members(
+        "picked_elsewhere",
+        "pub fn lax() -> Result<u8, u8> { Ok(1) }\npub fn own() -> Result<u8, u8> { Ok(1) }\n",
+        "#[cfg(not(feature = \"strict\"))]\nuse a::lax as check;\n\
+         #[cfg(feature = \"strict\")]\nuse a::strict as check;\n\
+         fn main() { let _ = (self::check(), a::own()); }\n",
+    );
+    fs::write(
+        root.join("mordant.toml"),
+        "[mordant]\nclosed-workspace = true\n",
+    )
+    .expect("config");
+    let out = stderr(&cargo_mordant_with(&root, &LINUX, &[]));
+    let found = ["lax", "own"].map(|it| out.contains(&format!("`{it}` never returns")));
+    assert_eq!(found, [false, true], "{out}");
 }
 
 #[test]
@@ -2171,6 +2282,62 @@ fn a_stale_baseline_fails_when_asked_and_can_be_lowered() {
     assert!(out.contains("took 6 finding(s) out"), "{out}");
     let lowered = fs::read_to_string(root.join("mordant-baseline.toml")).expect("the baseline");
     assert_eq!(lowered, exact);
+    stderr(&cargo_mordant_with(&root, &[DENY_STALE], &[]));
+}
+
+#[test]
+fn a_baseline_can_be_a_directory_with_a_file_for_each_entry() {
+    let discards = |n| "    \"1\".parse::<u8>().ok();\n".repeat(n);
+    let main = |n| format!("{EITHER}fn main() {{\n    each();\n{}}}\n", discards(n));
+    let files = [
+        ("src/main.rs", &*main(2)),
+        ("mordant.toml", "[mordant]\nbaseline = \"known\"\n"),
+    ];
+    let root = workspace("baseline_directory", &files);
+    fs::create_dir(root.join("known")).expect("make the directory");
+    let write = [("MORDANT_BASELINE_WRITE", "1"), ("TMPDIR", "missing")];
+    stderr(&cargo_mordant_with(&root, &[], &write));
+    let discarded = root.join("known/discarded_error/src.main.rs.toml");
+    let options = root.join("known/options_as_enum/src.main.rs.toml");
+    let text = |n| format!("[\"demo (bin demo)\"]\n\"discarded_error:src/main.rs\" = {n}\n");
+    assert_eq!(fs::read_to_string(&discarded).ok(), Some(text(2)));
+    assert!(options.exists() && root.join("known/.keep").exists());
+    fs::write(root.join("known/README.md"), "kept").expect("write a note");
+    stderr(&cargo_mordant_with(&root, &[DENY_STALE], &[]));
+
+    // An edit of one file is seen without a change to the code.
+    fs::write(&discarded, text(1)).expect("lower the count");
+    let out = stderr_over(&cargo_mordant(&root));
+    assert!(out.contains("and the baseline allows 1"), "{out}");
+    fs::write(&discarded, text(3)).expect("raise the count");
+    let out = stderr_failed(&cargo_mordant_with(&root, &[DENY_STALE], &[]), 101);
+    assert!(
+        out.contains("--> known/discarded_error/src.main.rs.toml:2:1"),
+        "{out}"
+    );
+    stderr(&cargo_mordant_with(&root, &["--lower-baseline"], &[]));
+    assert_eq!(fs::read_to_string(&discarded).ok(), Some(text(2)));
+
+    fs::write(root.join("src/main.rs"), main(0)).expect("fix the findings");
+    let out = stderr_failed(&cargo_mordant_with(&root, &[DENY_STALE], &[]), 101);
+    assert!(out.contains("help: remove this file"), "{out}");
+    stderr(&cargo_mordant_with(&root, &["--lower-baseline"], &[]));
+    assert!(!root.join("known/discarded_error").exists());
+    assert!(options.exists() && root.join("known/README.md").exists());
+    fs::remove_file(&options).expect("remove an entry");
+    stderr_over(&cargo_mordant(&root));
+}
+
+#[test]
+fn a_baseline_file_needs_no_extension() {
+    let files = [
+        ("src/main.rs", MAIN),
+        ("mordant.toml", "[mordant]\nbaseline = \"known\"\n"),
+    ];
+    let root = workspace("baseline_without_extension", &files);
+    let write = [("MORDANT_BASELINE_WRITE", "1")];
+    stderr(&cargo_mordant_with(&root, &[], &write));
+    assert!(root.join("known").is_file());
     stderr(&cargo_mordant_with(&root, &[DENY_STALE], &[]));
 }
 
@@ -2523,4 +2690,205 @@ fn a_helper_that_borrows_a_large_constant_is_still_seen_through() {
     let (world, _) = world_of("promoted_table", main, "");
     let body = world.body(world.find("demo::set")[0]).expect("a body");
     assert!(body.promoted.is_empty());
+}
+
+#[test]
+fn compressible_embed_takes_the_level_of_each_file() {
+    let main = "#[deny(compressible_embed)]\nstatic A: &str = include_str!(\"a.txt\");\n\
+                static B: &str = include_str!(\"b.txt\");\nfn main() {\n    print!(\"{A}{B}\");\n}\n";
+    let (a, b) = ("small\n".repeat(1000), "large\n".repeat(2000));
+    let files = [("src/main.rs", main), ("src/a.txt", &a), ("src/b.txt", &b)];
+    let out = cargo_mordant(&workspace("embed_levels", &files));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("error: the 2 files"), "{stderr}");
+    assert!(stderr.contains("warning: the 2 files"), "{stderr}");
+}
+
+#[test]
+fn a_disabled_lint_is_silent_while_the_other_lint_of_its_pass_runs() {
+    let main = "static A: &str = include_str!(\"a.txt\");\n\
+                static B: [&str; 1000] = [\"b\"; 1000];\nfn main() {\n    print!(\"{A}{B:?}\");\n}\n";
+    let lints = ["compressible_embed", "wide_table"];
+    for off in lints {
+        let config = format!("[mordant]\ndisabled = [\"{off}\"]\n");
+        let text = "text\n".repeat(3000);
+        let files = [
+            ("src/main.rs", main),
+            ("src/a.txt", &text),
+            ("mordant.toml", &config),
+        ];
+        let out = stderr(&cargo_mordant(&workspace("one_of_two_disabled", &files)));
+        let found = lints.map(|it| out.contains(&format!("#[warn({it})]")));
+        assert_eq!(found, lints.map(|it| it != off), "{out}");
+    }
+}
+
+/// Without `core`, so that the other target needs nothing installed.
+const TWO_TARGETS: &str = r#"#![feature(no_core, lang_items, auto_traits)]
+#![no_core]
+#![allow(internal_features)]
+
+#[lang = "pointee_sized"]
+pub trait PointeeSized {}
+#[lang = "meta_sized"]
+pub trait MetaSized: PointeeSized {}
+#[lang = "sized"]
+pub trait Sized: MetaSized {}
+#[lang = "copy"]
+pub trait Copy {}
+#[lang = "legacy_receiver"]
+pub trait Receiver {}
+#[lang = "freeze"]
+pub unsafe auto trait Freeze {}
+#[lang = "unpin"]
+pub auto trait Unpin {}
+impl<T: PointeeSized> Receiver for &mut T {}
+
+pub struct PollReader(bool);
+pub struct PortReader(bool);
+
+impl PollReader {
+    pub fn pause(&mut self) {
+        self.0 = true;
+    }
+}
+
+impl PortReader {
+    pub fn pause(&mut self) {
+        self.0 = true;
+    }
+
+    pub fn arm(&mut self) {
+        self.0 = false;
+    }
+}
+
+pub struct Stream {
+    #[cfg(unix)]
+    reader: PollReader,
+    #[cfg(windows)]
+    reader: PortReader,
+}
+
+impl Stream {
+    pub fn on_full(&mut self) {
+        #[cfg(windows)]
+        self.reader.pause();
+    }
+
+    pub fn on_open(&mut self) {
+        #[cfg(windows)]
+        self.reader.arm();
+    }
+}
+"#;
+
+#[test]
+fn one_sided_call_compares_the_targets() {
+    let root = workspace("one_sided_call", &[("src/lib.rs", TWO_TARGETS)]);
+    let targets = [
+        "--target",
+        "x86_64-unknown-linux-gnu",
+        "--target",
+        "x86_64-pc-windows-msvc",
+    ];
+    let stderr = stderr(&cargo_mordant_with(&root, &targets, &[]));
+    assert!(
+        stderr.contains("is left out on x86_64-unknown-linux-gnu"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("reader.arm()"), "{stderr}");
+}
+
+#[test]
+fn forgotten_field_sees_a_tree_that_another_member_rebuilds() {
+    let each = |text: &str| -> String {
+        let one = |it: char| text.replace('X', &it.to_string());
+        ('A'..='J').map(one).collect()
+    };
+    let nodes = each("pub struct X { pub a: u8, pub b: u8, pub marked: bool }\n");
+    let tree = format!("{nodes}pub enum Node {{ {} }}", each("X(Box<X>), "));
+    let parse = each(
+        "pub fn oneX(n: u8) -> tree::X { tree::X { a: n, b: n, marked: n > 1 } }\n\
+         pub fn twoX(n: u8) -> tree::X { tree::X { a: n, b: 0, marked: n > 2 } }\n",
+    );
+    let swap = each(
+        "pub fn swapX(it: &tree::X) -> tree::X { tree::X { a: it.b, b: it.a, marked: it.marked } }\n",
+    );
+    let user = |name| manifest(name) + "[dependencies]\ntree = { path = \"../tree\" }\n";
+    let root = layout(
+        "rebuilt_tree",
+        &[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"tree\", \"parse\", \"swap\"]\n",
+            ),
+            ("tree/Cargo.toml", &manifest("tree")),
+            ("tree/src/lib.rs", &tree),
+            ("parse/Cargo.toml", &user("parse")),
+            ("parse/src/lib.rs", &parse),
+            ("swap/Cargo.toml", &user("swap")),
+            ("swap/src/lib.rs", &swap.replacen("it.marked", "false", 1)),
+        ],
+    );
+    let stderr = stderr(&cargo_mordant_with(&root, &["--workspace"], &[]));
+    assert!(stderr.contains("reads most of `A`"), "{stderr}");
+    assert!(!stderr.contains("reads most of `B`"), "{stderr}");
+}
+
+const LINUX_AND_WINDOWS: [&str; 4] = [
+    "--target",
+    "x86_64-unknown-linux-gnu",
+    "--target",
+    "x86_64-pc-windows-msvc",
+];
+
+#[test]
+fn never_read_asks_the_target_that_reads_new_memory() {
+    let main = "struct Arena;\nimpl Arena {\n    fn alloc(&self, len: usize) -> &mut [u8] {\n        \
+                vec![0; len].leak()\n    }\n}\nfn main() {\n    let arena = Arena;\n    \
+                let buf = arena.alloc(1);\n    buf[0] = 1;\n    #[cfg(windows)]\n    \
+                if std::env::args().len() > 1 {\n        println!(\"{}\", buf[0]);\n    }\n}\n";
+    let root = workspace("new_memory_two_targets", &[("src/main.rs", main)]);
+    let out = stderr(&cargo_mordant_with(&root, &LINUX_AND_WINDOWS, &[]));
+    assert!(!out.contains("is new memory"), "{out}");
+}
+
+#[test]
+fn never_read_does_not_depend_on_the_order_of_the_targets() {
+    for (here, there) in [("unix", "windows"), ("windows", "unix")] {
+        let main = format!(
+            "#![allow(dead_code)]\n#[cfg({here})]\nmod here {{\n    pub struct Opts {{\n        \
+             pub fd: usize,\n    }}\n    pub fn run(n: usize) {{\n        \
+             let _opts = Opts {{ fd: n }};\n    }}\n}}\n#[cfg({there})]\nmod here {{\n    \
+             pub struct Sock {{\n        pub fd: usize,\n    }}\n    pub fn run(n: usize) {{\n        \
+             let sock = Sock {{ fd: n }};\n        println!(\"{{}}\", sock.fd);\n    }}\n}}\n\
+             fn main() {{\n    here::run(std::env::args().len());\n}}\n"
+        );
+        let root = workspace(&format!("order_{here}"), &[("src/main.rs", &main)]);
+        let out = stderr(&cargo_mordant_with(&root, &LINUX_AND_WINDOWS, &[]));
+        assert!(out.contains("`Opts.fd` is set"), "{here}: {out}");
+    }
+}
+
+#[test]
+fn never_read_only_counts_the_uncompiled_files_that_git_tracks() {
+    let main = "pub struct Opts {\n    pub fd: usize,\n}\nfn run(n: usize) {\n    \
+                let _opts = Opts { fd: n };\n}\nfn main() {\n    run(std::env::args().len());\n}\n";
+    let other = "fn read(it: &Opts) -> usize {\n    it.fd\n}\n";
+    let root = workspace(
+        "untracked",
+        &[("src/main.rs", main), ("src/other.rs", other)],
+    );
+    let git = |args: &[&str]| {
+        let status = Command::new("git").args(args).current_dir(&root).status();
+        assert!(status.expect("run git").success());
+    };
+    let is_reported = || stderr(&cargo_mordant(&root)).contains("`Opts.fd` is set");
+    assert!(!is_reported(), "without git, every file counts");
+    git(&["init", "-q"]);
+    git(&["add", "Cargo.toml", "src/main.rs"]);
+    assert!(is_reported());
+    git(&["add", "src/other.rs"]);
+    assert!(!is_reported());
 }

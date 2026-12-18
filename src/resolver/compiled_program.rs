@@ -10,6 +10,9 @@ use bun_paths::{Path, SEP, is_sep};
 use crate::package_json::{Package, split_at_star};
 use crate::resolver::{Resolver, WrittenIn, path_in_node_modules};
 
+const SHARED_LIBRARY_EXTENSIONS: [&[u8]; 3] = [b".dylib", b".dll", b".so"];
+const VERSIONED_SHARED_LIBRARY_EXTENSION: &[u8] = b".so.";
+
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct ImageFile {
     /// A `HANDLE` on Windows.
@@ -124,8 +127,17 @@ impl<T> core::ops::Deref for NamesReadLater<T> {
 pub static FILE_IN_PLACE_OF_EXECUTABLE: OnceLock<FileInPlaceOfExecutable> = OnceLock::new();
 
 pub struct FileInPlaceOfExecutable {
-    pub path: Box<[u8]>,
-    pub can_be_started: bool,
+    pub path: bun_core::ZBox,
+    pub start: ProgramFileStart,
+}
+
+#[repr(u8)]
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum ProgramFileStart {
+    /// `bun --aot-program-file=<path>`
+    ByFlag = 0,
+    /// For Bun's own tests: a shell script at the head of the file passes the flag, so the file starts as an executable does.
+    ByLauncher = 1,
 }
 
 pub struct CompiledProgram {
@@ -340,6 +352,20 @@ pub(crate) fn public_path_from_root(
     let mut kept = Vec::new();
     push_segments(&mut kept, split_path(relative));
     spell_public_path(public_root, levels_above_root, &kept)
+}
+
+pub fn is_shared_library_name(name: &[u8]) -> bool {
+    let has_extension = |extension: &&[u8]| name.ends_with(extension);
+    if SHARED_LIBRARY_EXTENSIONS.iter().any(has_extension) {
+        return true;
+    }
+    let Some(at) = bun_core::strings::last_index_of(name, VERSIONED_SHARED_LIBRARY_EXTENSION)
+    else {
+        return false;
+    };
+    let version = &name[at + VERSIONED_SHARED_LIBRARY_EXTENSION.len()..];
+    let is_version_byte = |byte: &u8| byte.is_ascii_digit() || *byte == b'.';
+    !version.is_empty() && version.iter().all(is_version_byte)
 }
 
 /// The name that `bun build --compile` gives the file of a public path, behind its root: a `_.._` for each folder that the file lies above the root directory of the build.

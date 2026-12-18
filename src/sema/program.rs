@@ -27,7 +27,9 @@ use self::ambient_patterns::{AmbientPattern, PatternAugmentation};
 pub use self::ambient_patterns::{ImportAttribute, ImportAttributes, ModuleAttribute};
 pub use self::code_file::byte_range_of_node;
 pub use self::code_graph::*;
-pub use self::code_imports::{may_name_type_at_run_time, writes_out_options_without_type};
+pub use self::code_imports::{
+    has_unread_options, may_name_type_at_run_time, writes_out_options_without_type,
+};
 pub use self::code_load::CompileInputs;
 pub use self::earlier_outputs::{BuildFiles, package_around, written_by_build};
 pub use self::retire::{ModuleCell, ReadingTask, ReadingWithoutKeeping};
@@ -44,6 +46,7 @@ use crate::check::errors::{SuggestionLookup, is_close};
 use crate::check::spans::{Spans, skip_trivia, skip_trivia_back};
 use crate::components::Components;
 use crate::content_mapper::{self, DiagnosticDirective, ExternalDiagnostic, SpanMap};
+use crate::fold::slice_in;
 use crate::hir::{self, *};
 use crate::json::Json;
 use crate::resolve::{
@@ -160,14 +163,6 @@ const BYTES_PER_IDENTIFIER: u32 = 40;
 fn count_identifiers(hir: &hir::File) -> u32 {
     let tags = hir.exprs.iter().map(|it| it.kind.tag());
     tags.filter(|&tag| tag == ExprTag::Ident).count() as u32
-}
-
-/// Copies `list` into `arena`. An empty list allocates nothing.
-fn slice_in<'s, T: Copy>(list: &[T], arena: &'s Arena) -> &'s [T] {
-    if list.is_empty() {
-        return &[];
-    }
-    arena.alloc_slice_copy(list)
 }
 
 /// Calls `work(index, module)` for every module, in parallel on the host's threads. `index` doesn't
@@ -536,7 +531,7 @@ impl<'a> Mapping<'a> {
     fn new(host: &'a dyn Host, options: &'a Options) -> Option<Mapping<'a>> {
         let mappers = &options.content_mappers[..];
         let compiler_options = options.compiler_options_for_content_mappers.as_ref()?;
-        let processes = host.content_mapper_processes()?;
+        let processes = host.content_mapper_processes();
         let config_file_name = &options.config_path;
         Some(Mapping {
             project: content_mapper::Project::new(
@@ -4673,8 +4668,11 @@ fn unsupported_extension_error_of_canonical_name(
     options: &Options,
     canonical_file_name: &[u8],
 ) -> Option<u32> {
-    let is_supported = has_ts_implementation_extension(canonical_file_name)
-        || options.allow_js && is_javascript(canonical_file_name)
+    if has_ts_implementation_extension(canonical_file_name) {
+        return None;
+    }
+    let options = options.config_for_source(canonical_file_name);
+    let is_supported = options.allow_js && is_javascript(canonical_file_name)
         || options.resolve_json_module && canonical_file_name.ends_with(b".json")
         || content_mapper::has_extension_of(&options.content_mappers, canonical_file_name);
     if is_supported {
@@ -6160,7 +6158,7 @@ pub fn change_to_declaration_extension_for_source(
     source: &[u8],
     case_sensitivity: CaseSensitivity,
 ) -> Vec<u8> {
-    let extension = (options.content_mapper_file_matcher).extension_for_file_name(source);
+    let extension = options.content_mapper_extension_for_file_name(source);
     if extension.is_empty() {
         return change_to_plain_declaration_extension(output);
     }
@@ -6211,7 +6209,7 @@ fn external_output_file_name(
     common: Option<&[u8]>,
     case_sensitivity: CaseSensitivity,
 ) -> Option<Vec<u8>> {
-    let extension = (options.content_mapper_file_matcher).extension_for_file_name(path);
+    let extension = options.content_mapper_extension_for_file_name(path);
     if extension.is_empty() {
         return None;
     }
@@ -9553,6 +9551,13 @@ impl<'s> Files<'s> {
         self.program_errors
     }
 
+    /// See `Options::reports_files_outside_its_roots`.
+    pub fn has_files_outside_its_roots(&self) -> bool {
+        let included = self.include_errors.iter().map(|it| &it.3);
+        let mut problems = self.program_errors.iter().chain(included);
+        problems.any(|problem| matches!(problem.code, 6059 | 6307))
+    }
+
     /// `GetIncludeProcessorDiagnostics`: errors about the inclusion of a file in the program,
     /// reported at a reference to it in `file`. The second and the third fields are the span.
     pub fn include_problems_in(
@@ -11996,7 +12001,27 @@ impl<'s> Files<'s> {
             _ => return None,
         };
         let attributes = self.import_attributes(file, hir.attributes_of_statement(s));
-        self.module_of_specifier_with(file, spec, self.mode_of_import(file, mode), &attributes)
+        let module = self.module_of_specifier_with(
+            file,
+            spec,
+            self.mode_of_import(file, mode),
+            &attributes,
+        )?;
+        // Without a pattern, tsc has the types of what is in the file. A build must not publish them for its text.
+        let leaves_unparsed = |it: &ImportAttribute| {
+            self.atoms.bytes(it.name) == b"type"
+                && it.value.is_some_and(|value| {
+                    matches!(
+                        self.atoms.bytes(value),
+                        b"text" | b"file" | b"bytes" | b"base64" | b"dataurl"
+                    )
+                })
+        };
+        let is_untyped = self.options.build_files.publishes_types
+            && attributes.iter().any(leaves_unparsed)
+            && self.module(module.file).facts.kind != FileKind::Declaration
+            && self.attributes_of_module(module).is_empty();
+        (!is_untyped).then_some(module)
     }
 
     /// The module that the alias declaration `decl` of `file` imports from or requires.

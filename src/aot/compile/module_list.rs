@@ -3,20 +3,19 @@ use crate::engine::EngineResult;
 use crate::ir::generated::ModuleRequestKind;
 use crate::ir::{Id, LayoutId, Program};
 use crate::link::ProgramModule;
+use crate::load::host::{FilesReadByModules, UnreachedFile};
 use crate::load::module_paths::compute_display_path;
 use crate::load::sources::parsed_source;
 use crate::load::{EntryPointKind, ProgramFile, ProjectId, SourceKind, Sources, is_host_path};
-use crate::module_list::{
-    DataType, ImportTarget, ModuleFormat, ModuleImport, ModuleInput, ModuleList,
-};
+use crate::module_list::{ImportTarget, ModuleFormat, ModuleImport, ModuleInput, ModuleList};
 use crate::modules::{Candidates, ModuleGraph, ModuleKind, ModuleRef, SiteAnswer};
 use bun_ast::{ImportKind, Loader, Target};
 use bun_core::strings;
 use bun_resolve_builtins::{Alias, Cfg, Provider};
 use bun_sema::atom::{Atom, Interner};
 use bun_sema::import_sites::{ImportSite, ImportSiteKind, ImportSpecifier};
-use bun_sema::program::{FileId, Files};
-use bun_sema::util::{FxHashSet, SharedSort};
+use bun_sema::program::{CodeAnswer, ComputedTargets, FileId, Files};
+use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
 use std::borrow::Cow;
 
 pub(super) struct ListedModules {
@@ -38,6 +37,7 @@ pub(super) fn collect_module_list(
     bound: &BoundBuild,
     program: &Program,
     modules: &[ProgramModule],
+    project_root: &[u8],
     runs_tests: bool,
 ) -> ListedModules {
     let application = loaded.project(ProjectId::Application);
@@ -70,6 +70,37 @@ pub(super) fn collect_module_list(
         .map(|module| input_of_file[listed_file(module)?.idx()])
         .collect();
 
+    let files_of_program = listed_files.clone();
+    let files_read = (loaded.files_read_by_modules)();
+    let pages = bound.projects.application.page_manifests.iter();
+    let pages: FxHashSet<FileId> = pages.map(|(page, _)| *page).collect();
+    let name_of = |file: FileId| files.module(file).file_name();
+    let compiled = files.compiled_files().iter().copied();
+    let compiled: FxHashSet<&[u8]> = compiled.map(name_of).collect();
+    let mut unreached = (loaded.unreached_files)();
+    unreached.retain(|file| !compiled.contains(&file.path[..]));
+    let found = find_modules_that_chose_others(
+        files,
+        sources,
+        &files_read,
+        &files_of_program,
+        &pages,
+        &unreached,
+    );
+    let mut unreached: Vec<&UnreachedFile> = Vec::new();
+    for module in found {
+        match module {
+            ModuleNotInProgram::LeftOut(file) => {
+                input_of_file[file.idx()] = Some(listed_files.len() as u32);
+                listed_files.push(file);
+            }
+            ModuleNotInProgram::Unreached(file) => unreached.push(file),
+        }
+    }
+    let unreached = unreached.into_iter();
+    let unreached = unreached.map(|it| (it.display_path.clone(), it.byte_count as u64));
+    let unreached: Vec<(Vec<u8>, u64)> = unreached.collect();
+
     let collector = Collector {
         files,
         sources,
@@ -86,24 +117,120 @@ pub(super) fn collect_module_list(
         .map(|it| it.file);
     let described = listed_files.iter().map(|&file| collector.describe(file));
     let mut inputs: Vec<ModuleInput> = described.collect();
-    let of_types = find_files_of_expected_names(loaded, program, &listed_files);
-    inputs.extend(of_types.into_iter().map(|(file, byte_count)| ModuleInput {
+    let of_types = find_files_of_expected_names(loaded, program, &files_of_program);
+    let of_types = of_types.into_iter();
+    let of_types = of_types.filter(|(file, _)| collector.input_of_file[file.idx()].is_none());
+    inputs.extend(of_types.map(|(file, byte_count)| ModuleInput {
         path: collector.path(file),
         byte_count,
         format: None,
         imports: Vec::new(),
         code_byte_count: 0,
     }));
-    let list = ModuleList {
+    let mut list = ModuleList {
         inputs,
         entry_point: main.and_then(|file| collector.input_of_file[file.idx()]),
         exports: main.map_or_else(Vec::new, |file| collector.export_names(file)),
         inlined_strings: Vec::new(),
     };
+    let files_read = files_read.into_values().flatten();
+    let files_read =
+        files_read.map(|(path, size)| (compute_display_path(project_root, &path).into_vec(), size));
+    list.add_files(unreached);
+    list.add_files(files_read.collect());
     ListedModules {
         list,
         input_of_module,
     }
+}
+
+#[derive(Copy, Clone)]
+enum ModuleNotInProgram<'f> {
+    LeftOut(FileId),
+    Unreached(&'f UnreachedFile),
+}
+
+/// The modules that aren't in the program, but had a say in what the executable holds: the build has read a file to evaluate their code, or
+/// they alone load a file that is embedded or listed, or loaded one until a constant ruled that out. So has a module that loads one of them.
+fn find_modules_that_chose_others<'f>(
+    files: &'f Files<'_>,
+    sources: &Sources,
+    files_read: &FilesReadByModules,
+    files_of_program: &[FileId],
+    bundled_pages: &FxHashSet<FileId>,
+    unreached: &'f [UnreachedFile],
+) -> Vec<ModuleNotInProgram<'f>> {
+    let name_of = |file: FileId| files.module(file).file_name();
+    let loaded_by = |file: FileId| {
+        let answers = files.compiled(file).map_or(&[][..], |it| it.code_answers);
+        answers.iter().flat_map(|answer| match answer {
+            CodeAnswer::File(loaded) => core::slice::from_ref(loaded),
+            CodeAnswer::Computed(ComputedTargets::Modules { files: loaded, .. }) => *loaded,
+            _ => &[],
+        })
+    };
+    let compiled = || files.compiled_files().iter().copied();
+    let is_of_program: FxHashSet<FileId> = files_of_program.iter().copied().collect();
+    let loaded_by_program = files_of_program.iter().flat_map(|&file| loaded_by(file));
+    let loaded_by_program: FxHashSet<FileId> = loaded_by_program.copied().collect();
+
+    let is_held_for_others = |file: &FileId| {
+        sources.kind(*file) == SourceKind::Data
+            && !loaded_by_program.contains(file)
+            && (is_of_program.contains(file)
+                || bundled_pages.contains(file)
+                || is_embedded_when_loaded(sources.loader(*file)))
+    };
+    let mut chosen: FxHashSet<&[u8]> = compiled().filter(is_held_for_others).map(name_of).collect();
+    let data = unreached.iter().filter(|it| it.kind == SourceKind::Data);
+    let embedded = data.filter(|it| is_embedded_when_loaded(it.loader));
+    chosen.extend(embedded.map(|it| &it.path[..]));
+
+    let mut ruled_out: FxHashMap<&[u8], Vec<&[u8]>> = FxHashMap::default();
+    for file in unreached {
+        for asker in &file.asked_for_by {
+            ruled_out.entry(asker).or_default().push(&file.path);
+        }
+    }
+    let left_out = compiled()
+        .filter(|file| sources.kind(*file) == SourceKind::Program && !is_of_program.contains(file));
+    let left_out = left_out.map(|file| {
+        let loads: Vec<&[u8]> = loaded_by(file).map(|&loaded| name_of(loaded)).collect();
+        (ModuleNotInProgram::LeftOut(file), name_of(file), loads)
+    });
+    let unreached = unreached.iter().filter(|it| it.kind == SourceKind::Program);
+    let unreached = unreached.map(|file| {
+        let loads: Vec<&[u8]> = file.loads.iter().map(|path| &path[..]).collect();
+        (ModuleNotInProgram::Unreached(file), &file.path[..], loads)
+    });
+    let mut rest: Vec<(ModuleNotInProgram<'f>, &[u8], Vec<&[u8]>)> =
+        left_out.chain(unreached).collect();
+    for (_, path, loads) in &mut rest {
+        loads.extend(ruled_out.get(path).into_iter().flatten());
+    }
+
+    let mut found = Vec::new();
+    loop {
+        let (added, others): (Vec<_>, Vec<_>) = rest.into_iter().partition(|(_, path, loads)| {
+            files_read.contains_key(*path) || loads.iter().any(|loaded| chosen.contains(loaded))
+        });
+        if added.is_empty() {
+            return found;
+        }
+        for (module, path, _) in added {
+            chosen.insert(path);
+            found.push(module);
+        }
+        rest = others;
+    }
+}
+
+/// Whatever becomes of the module that loads the file. A page is bundled later, if the program still has it.
+fn is_embedded_when_loaded(loader: Loader) -> bool {
+    matches!(
+        loader,
+        Loader::File | Loader::Napi | Loader::SqliteEmbedded | Loader::Wasm
+    )
 }
 
 /// A parser makes objects with the members of the type that is written over what it returns, so their names are in the executable.
@@ -129,11 +256,11 @@ fn find_names<'n>(names: &FxHashSet<&'n [u8]>, text: &[u8]) -> Vec<&'n [u8]> {
     found
 }
 
-/// The files that are read for their types alone and have names that are in the executable and in no listed file, with their sizes.
+/// The files that have names which are in the executable and in no file of the program, with their sizes. Most are read for their types alone.
 fn find_files_of_expected_names(
     loaded: &LoadedBuild<'_, '_>,
     program: &Program,
-    listed: &[FileId],
+    files_of_program: &[FileId],
 ) -> Vec<(FileId, u64)> {
     let application = loaded.project(ProjectId::Application);
     let files = application.loaded.files();
@@ -148,7 +275,7 @@ fn find_files_of_expected_names(
     let of_bun = loaded.project(ProjectId::Runtime).loaded.files();
     let of_bun_texts = of_bun.compiled_files().iter();
     let of_bun_texts = of_bun_texts.map(|&file| Cow::Borrowed(&of_bun.hir(file).text[..]));
-    for text in of_bun_texts.chain(listed.iter().map(|&file| read(file))) {
+    for text in of_bun_texts.chain(files_of_program.iter().map(|&file| read(file))) {
         if names.is_empty() {
             return Vec::new();
         }
@@ -157,11 +284,11 @@ fn find_files_of_expected_names(
         }
     }
 
-    let listed: FxHashSet<FileId> = listed.iter().copied().collect();
+    let files_of_program: FxHashSet<FileId> = files_of_program.iter().copied().collect();
     let mut unexplained = names.clone();
     let mut found = Vec::new();
     for file in (0..files.modules.len() as u32).map(FileId) {
-        if listed.contains(&file) {
+        if files_of_program.contains(&file) {
             continue;
         }
         let module = files.module(file);
@@ -183,26 +310,6 @@ fn find_files_of_expected_names(
 }
 
 impl ListedModules {
-    pub(super) fn add_embedded_files(&mut self, paths: &[Vec<u8>], project_root: &[u8]) {
-        let inputs = &mut self.list.inputs;
-        let listed: FxHashSet<Vec<u8>> = inputs.iter().map(|it| it.path.clone()).collect();
-        for path in paths {
-            let name = compute_display_path(project_root, path).into_vec();
-            if listed.contains(&name) {
-                continue;
-            }
-            let stat = bun_sys::stat(&bun_core::ZBox::from_bytes(path));
-            let byte_count = stat.map_or(0, |stat| stat.st_size as u64);
-            inputs.push(ModuleInput {
-                path: name,
-                byte_count,
-                format: None,
-                imports: Vec::new(),
-                code_byte_count: 0,
-            });
-        }
-    }
-
     pub(super) fn finish(mut self, engine: Option<&EngineResult>) -> ModuleList {
         let Some(engine) = engine else {
             return self.list;
@@ -258,7 +365,7 @@ impl Collector<'_, '_> {
                 }
             }
             Loader::Json => Some(ModuleFormat::Json),
-            Loader::Css => Some(ModuleFormat::Css),
+            Loader::Css | Loader::LocalCss | Loader::GlobalCss => Some(ModuleFormat::Css),
             _ => None,
         }
     }
@@ -373,18 +480,13 @@ impl Collector<'_, '_> {
         };
         let loader = self.sources.loader(target);
         Some(ModuleImport {
-            target: ImportTarget::Input(self.input_of_file[target.idx()]?),
+            target: ImportTarget::Input(self.input_of_file[target.idx()]?, loader),
             kind: match loader {
                 Loader::Html => ImportKind::HtmlManifest,
                 _ => kind,
             },
             original: original.to_vec(),
-            data_type: match loader {
-                Loader::Json => Some(DataType::Json),
-                Loader::Toml => Some(DataType::Toml),
-                Loader::Text => Some(DataType::Text),
-                _ => None,
-            },
+            attributes: Vec::new(),
         })
     }
 }
@@ -394,7 +496,7 @@ fn external_import(kind: ImportKind, path: Vec<u8>, original: &[u8]) -> ModuleIm
         target: ImportTarget::External(path),
         kind,
         original: original.to_vec(),
-        data_type: None,
+        attributes: Vec::new(),
     }
 }
 

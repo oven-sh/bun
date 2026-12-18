@@ -1,6 +1,7 @@
 #include "root.h"
 
 #include "ZigGlobalObject.h"
+#include <wtf/Scope.h>
 #include "CodeGenerationFromStrings.h"
 #include "BunModuleRegistry.h"
 #include "BuiltinModuleKeys.h"
@@ -95,6 +96,9 @@
 #include "CallSite.h"
 #include "CallSitePrototype.h"
 #include "FormatStackTraceForJS.h"
+#include "AsyncStackTrace.h"
+#include "JavaScriptCore/ModuleProgramCodeBlock.h"
+#include "JavaScriptCore/ModuleProgramExecutable.h"
 #include "JSCommonJSModule.h"
 #include "JSCommonJSExtensions.h"
 #include <JavaScriptCore/ConsoleClient.h>
@@ -924,6 +928,52 @@ static bool isModuleEvaluating(JSC::AbstractModuleRecord* record)
     return cyclic && cyclic->status() == JSC::CyclicModuleRecord::Status::Evaluating;
 }
 
+// Whether a CommonJS file that is running is the module itself or below it. The loader has no record for such a file until its code has ended, so no load that needs the file ends before.
+static bool leadsToRunningCommonJSFile(Zig::GlobalObject* globalObject, JSC::JSModuleLoader* loader, const JSC::Identifier& rootKey, JSC::ScriptFetchParameters::Type rootType)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    Vector<JSC::CyclicModuleRecord*, 8> modules;
+    HashSet<JSC::CyclicModuleRecord*> visited;
+    const auto visitRecord = [&](JSC::AbstractModuleRecord* record) {
+        // A module is New until everything below it is loaded.
+        auto* module = dynamicDowncast<JSC::CyclicModuleRecord>(record);
+        if (module && module->status() == JSC::CyclicModuleRecord::Status::New && visited.add(module).isNewEntry)
+            modules.append(module);
+    };
+    const auto isRunningOrVisit = [&](const JSC::Identifier& key, JSC::ScriptFetchParameters::Type type) {
+        auto* entry = loader->getRegisteredMayBeNull(key, type);
+        if (!entry)
+            return false;
+        if (!entry->record())
+            return Bun::isRunningAsCommonJS(globalObject, loader, key);
+        visitRecord(entry->record());
+        return false;
+    };
+
+    bool isRunning = isRunningOrVisit(rootKey, rootType);
+    RETURN_IF_EXCEPTION(scope, false);
+    while (!isRunning && !modules.isEmpty()) {
+        auto* module = modules.takeLast();
+        for (const auto& request : module->requestedModules()) {
+            JSC::ModuleMapKey mapKey { request.m_specifier.impl(), request.type() };
+            if (auto loaded = module->loadedModules().find(mapKey); loaded != module->loadedModules().end()) {
+                visitRecord(loaded->value.m_module.get());
+                continue;
+            }
+            auto* resolved = module->resolvedRequests().get(mapKey);
+            if (!resolved)
+                continue;
+            isRunning = isRunningOrVisit(JSC::Identifier::fromUid(vm, resolved), request.type());
+            RETURN_IF_EXCEPTION(scope, false);
+            if (isRunning)
+                break;
+        }
+    }
+    return isRunning;
+}
+
 // No load of this entry is in flight: it evaluated (maybe with an error) or its load failed.
 static bool isModuleLoadSettled(JSC::ModuleRegistryEntry* entry)
 {
@@ -950,6 +1000,12 @@ static bool isModuleLoadSettled(JSC::ModuleRegistryEntry* entry)
     return record->moduleEnvironmentMayBeNull() != nullptr;
 }
 
+// Suspended on an `await` of its own, not on a module that it imports.
+static bool isSuspendedOnOwnAwait(JSC::CyclicModuleRecord* record)
+{
+    return record->status() == JSC::CyclicModuleRecord::Status::EvaluatingAsync && record->hasTLA() && !record->pendingAsyncDependencies().value_or(0);
+}
+
 // Lets the next importer load them again. Returns "\nnote: " lines naming the modules the others were stuck on.
 extern "C" [[ZIG_EXPORT(nothrow)]] __attribute__((minsize)) BunString Bun__evictUnfinishedModules(Zig::GlobalObject* globalObject)
 {
@@ -966,7 +1022,7 @@ extern "C" [[ZIG_EXPORT(nothrow)]] __attribute__((minsize)) BunString Bun__evict
         auto* cyclic = dynamicDowncast<JSC::CyclicModuleRecord>(entry->record());
         if (!entry->record())
             fetching.append(key.string());
-        else if (cyclic && cyclic->status() == JSC::CyclicModuleRecord::Status::EvaluatingAsync && cyclic->hasTLA() && !cyclic->pendingAsyncDependencies().value_or(0)) {
+        else if (cyclic && isSuspendedOnOwnAwait(cyclic)) {
             int64_t order = loader->asyncEvaluationOrderForKey(key);
             size_t index = awaiting.size();
             while (index && awaiting[index - 1].first > order)
@@ -1026,6 +1082,130 @@ extern "C" [[ZIG_EXPORT(nothrow)]] __attribute__((minsize)) BunString Bun__evict
     if (count > maxNotes)
         notes.append("\nnote: and "_s, count - maxNotes, " more"_s);
     return Bun::toStringRef(notes.toString()).leak();
+}
+
+static bool isAwaitKeywordAt(WTF::StringView source, unsigned offset)
+{
+    static constexpr auto keyword = "await"_s;
+    auto isIdentifierPart = [](char16_t character) {
+        return isASCIIAlphanumeric(character) || character == '_' || character == '$' || !isASCII(character);
+    };
+    if (offset + keyword.length() > source.length() || source.substring(offset, keyword.length()) != WTF::StringView(keyword))
+        return false;
+    if (offset && isIdentifierPart(source[offset - 1]))
+        return false;
+    return offset + keyword.length() == source.length() || !isIdentifierPart(source[offset + keyword.length()]);
+}
+
+// The resume point in front of `resume` in the body: where the await before this one went on.
+static unsigned resumePointBefore(JSC::CodeBlock* codeBlock, unsigned resume)
+{
+    unsigned previous = 0;
+    const auto& table = codeBlock->unlinkedSwitchJumpTable(codeBlock->numberOfUnlinkedSwitchJumpTables() - 1);
+    if (table.isList())
+        return previous;
+    for (int32_t offset : table.m_branchOffsets) {
+        if (offset > 0 && static_cast<unsigned>(offset) < resume)
+            previous = std::max(previous, static_cast<unsigned>(offset));
+    }
+    return previous;
+}
+
+// Where the `await` that `record` is suspended on stands in its source, after source maps. False when that cannot be told (a record without bytecode or without source text, an await that no rule below finds), which leaves `url` as it was.
+static bool positionOfAwait(JSC::JSGlobalObject* globalObject, JSC::CyclicModuleRecord* record, JSC::LineColumn& lineColumn, WTF::String& url)
+{
+    auto* moduleRecord = dynamicDowncast<JSC::JSModuleRecord>(record);
+    if (!moduleRecord)
+        return false;
+    // A suspended body still has the executable that it resumes in, so nothing is made here.
+    auto* executable = moduleRecord->getOrMakeExecutable(globalObject);
+    JSC::CodeBlock* codeBlock = executable ? executable->codeBlock() : nullptr;
+    if (!codeBlock)
+        return false;
+    auto resume = Bun::bytecodeIndexOfSuspension(codeBlock, moduleRecord->internalField(JSC::AbstractModuleRecord::Field::State).get());
+    if (!resume.offset() || resume.offset() >= codeBlock->instructions().size())
+        return false;
+
+    // No position is recorded for an `await`. The last expression that recorded one before the body suspended tells where the keyword is in the text that was compiled.
+    auto* provider = codeBlock->source().provider();
+    WTF::StringView source = provider->source();
+    auto expression = codeBlock->expressionInfoForBytecodeIndex(resume);
+    unsigned start = expression.divot - expression.startOffset;
+    unsigned end = expression.divot + expression.endOffset;
+    if (expression.startOffset > expression.divot || end > source.length())
+        return false;
+
+    std::optional<unsigned> keyword;
+    // The operand of this await, or a part of it: the keyword stands in front of it on its line (`await f()`, `for await (const x of f())`).
+    if (expression.instPC >= resumePointBefore(codeBlock, resume.offset())) {
+        for (unsigned i = start; i-- && source[i] != '\n';) {
+            if (isAwaitKeywordAt(source, i)) {
+                keyword = i;
+                break;
+            }
+        }
+    }
+    // An operand that records nothing (`await promise`): the keyword is what follows the expression that ran before it.
+    if (!keyword) {
+        unsigned next = end;
+        while (next < source.length() && (isASCIIWhitespace(source[next]) || source[next] == ';' || source[next] == ')' || source[next] == ','))
+            next++;
+        if (!isAwaitKeywordAt(source, next))
+            return false;
+        keyword = next;
+    }
+
+    lineColumn = { 1, 1 };
+    for (unsigned i = 0; i < *keyword; i++) {
+        if (source[i] == '\n') {
+            lineColumn.line++;
+            lineColumn.column = 1;
+        } else
+            lineColumn.column++;
+    }
+    Bun::computeLineColumnWithSourcemap(globalObject->vm(), provider, lineColumn, url);
+    return true;
+}
+
+// Whether a checkpoint has something to run: a scheduled tick, a queued microtask, or a rejection that is still to be reported.
+extern "C" [[ZIG_EXPORT(nothrow)]] bool Bun__hasJobsForCheckpoint(Zig::GlobalObject* globalObject)
+{
+    auto* nextTickQueue = globalObject->m_nextTickQueue.get();
+    return (nextTickQueue && !nextTickQueue->isEmpty()) || !globalObject->vm().defaultMicrotaskQueue().isEmpty() || globalObject->hasRejectedPromisesToReport();
+}
+
+// Calls `callback` for each module that is suspended on a top-level await, with the file and the place of the `await`: line 0 if the place is unknown.
+extern "C" __attribute__((minsize)) void Bun__forEachSuspendedTopLevelAwait(Zig::GlobalObject* globalObject, void* context, void (*callback)(void* context, const BunString* url, int32_t line, int32_t column))
+{
+    struct Suspended {
+        int64_t order;
+        String specifier;
+        JSC::CyclicModuleRecord* record;
+    };
+    Vector<Suspended> modules;
+    auto* loader = globalObject->moduleLoader();
+    Bun::forEachModuleRegistrySpecifier(loader, [&](UniquedStringImpl* specifier, JSC::ModuleRegistryEntry* entry) {
+        auto* record = dynamicDowncast<JSC::CyclicModuleRecord>(entry->record());
+        if (record && isSuspendedOnOwnAwait(record))
+            modules.append({ loader->asyncEvaluationOrderForKey(JSC::Identifier::fromUid(getVM(globalObject), specifier)), String(specifier), record });
+    });
+#if ENABLE(AOT)
+    if (Bun::hasCompiledModules()) {
+        JSC::AOT::forEachTLASuspendedModule(globalObject, [&](int64_t order, const String& specifier) {
+            if (!modules.containsIf([&](auto& module) { return module.specifier == specifier; }))
+                modules.append({ order, specifier, nullptr });
+        });
+    }
+#endif
+    std::stable_sort(modules.begin(), modules.end(), [](auto& a, auto& b) { return a.order < b.order; });
+    for (auto& module : modules) {
+        String url = module.specifier;
+        JSC::LineColumn lineColumn {};
+        if (!module.record || !positionOfAwait(globalObject, module.record, lineColumn, url))
+            lineColumn = {};
+        BunString bunURL = Bun::toString(url);
+        callback(context, &bunURL, static_cast<int32_t>(lineColumn.line), static_cast<int32_t>(lineColumn.column));
+    }
 }
 
 // The loader whose registry require.cache / require() of `requirer` (a CommonJS module, or
@@ -1204,6 +1384,77 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmRegistryEvaluatedKeys, (JSC::JSGlobalObject 
     return JSValue::encode(array);
 }
 
+// Whether evaluating the loaded graph of this module ends without waiting: no module of it awaits, none is being linked or evaluated, and no CommonJS file of it is still running.
+static bool canEvaluateGraphSynchronously(Zig::GlobalObject* globalObject, JSC::JSModuleLoader* loader, JSC::AbstractModuleRecord* root)
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    using Status = JSC::CyclicModuleRecord::Status;
+    Vector<JSC::AbstractModuleRecord*, 8> modules { root };
+    HashSet<JSC::AbstractModuleRecord*> visited;
+    while (!modules.isEmpty()) {
+        auto* record = modules.takeLast();
+        if (!visited.add(record).isNewEntry)
+            continue;
+        auto* module = dynamicDowncast<JSC::CyclicModuleRecord>(record);
+        if (!module) {
+            bool isRunning = Bun::isRunningAsCommonJS(globalObject, loader, record->moduleKey());
+            RETURN_IF_EXCEPTION(scope, false);
+            if (isRunning)
+                return false;
+            continue;
+        }
+        if (module->status() == Status::Evaluated)
+            continue;
+        if ((module->status() != Status::Unlinked && module->status() != Status::Linked) || module->hasTLA())
+            return false;
+        for (const auto& request : module->requestedModules()) {
+            if (request.m_phase != JSC::ModulePhase::Source)
+                modules.append(JSC::JSModuleLoader::getImportedModule(module, request));
+        }
+    }
+    return true;
+}
+
+// Loads, links and evaluates a module that another load has fetched but not finished. The steps of that load wait in a queue that runs only after the caller.
+// Returns null if the module cannot be evaluated now.
+static JSC::JSPromise* finishLoadOfModule(Zig::GlobalObject* globalObject, JSC::JSModuleLoader* loader, JSC::AbstractModuleRecord* record)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    using Status = JSC::CyclicModuleRecord::Status;
+    auto* module = dynamicDowncast<JSC::CyclicModuleRecord>(record);
+    if (!module || Bun::isRecordOfCompiledModule(module) || (module->status() != Status::New && module->status() != Status::Unlinked && module->status() != Status::Linked))
+        return nullptr;
+    // What stands before the module in its graph has not run yet.
+    bool leadsBack = leadsToRunningCommonJSFile(globalObject, loader, module->moduleKey(), module->moduleType());
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    if (leadsBack)
+        return nullptr;
+
+    JSC::VM::SynchronousModuleQueueScope queue(vm);
+    JSC::JSPromise* loading = loader->loadRequestedModules(globalObject, record, nullptr);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    JSC::JSModuleLoader::drainSynchronousModuleQueue(globalObject);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    if (loading->status() == JSC::JSPromise::Status::Rejected)
+        return loading;
+    if (loading->status() == JSC::JSPromise::Status::Pending)
+        return nullptr;
+    bool canEvaluate = canEvaluateGraphSynchronously(globalObject, loader, record);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    if (!canEvaluate)
+        return nullptr;
+
+    record->link(globalObject, nullptr);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    JSC::JSPromise* evaluating = record->evaluate(globalObject);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    JSC::JSModuleLoader::drainSynchronousModuleQueue(globalObject);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    return evaluating;
+}
+
 JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
 {
     Zig::GlobalObject* globalObject = uncheckedDowncast<Zig::GlobalObject>(lexicalGlobalObject);
@@ -1242,6 +1493,19 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * lexicalGlob
 
     JSPromise* promise = loader->loadModuleSync(globalObject, key, nullptr, nullptr);
     RETURN_IF_EXCEPTION(scope, {});
+
+    // Loading what is missing fetches modules again, which would call an onLoad() callback or a mock factory once more.
+    bool runsCodeToFetch = globalObject->onLoadPlugins.hasVirtualModules() || !globalObject->onLoadPlugins.isEmpty();
+    if (promise->status() == JSPromise::Status::Pending && entryBefore && !runsCodeToFetch) {
+        if (auto* entry = loader->registryEntry(key)) {
+            JSPromise* finished = finishLoadOfModule(globalObject, loader, entry->record());
+            RETURN_IF_EXCEPTION(scope, {});
+            if (finished) {
+                promise->markAsHandled();
+                promise = finished;
+            }
+        }
+    }
 
     switch (promise->status()) {
     case JSPromise::Status::Fulfilled:
@@ -1576,7 +1840,7 @@ void GlobalObject::promiseRejectionTracker(JSGlobalObject* obj, JSC::JSPromise* 
     case JSPromiseRejectionOperation::Reject:
         // Whose rejection this is (a Bun.ModuleGraph's or the global object's) is
         // decided now, in the context it is rejected in, and travels with it.
-        globalObj->m_aboutToBeNotifiedRejectedPromises.append(obj->vm(), globalObj, promise, Bun::moduleGraphRejecting(globalObj));
+        globalObj->m_aboutToBeNotifiedRejectedPromises.append(obj->vm(), globalObj, promise, Bun::moduleGraphRejecting(globalObj), globalObj->m_asyncContextData.get()->getInternalField(0));
         break;
     case JSPromiseRejectionOperation::Handle:
         // Reported as unhandled before it got this handler: queue the rejectionHandled event.
@@ -2397,17 +2661,18 @@ ALWAYS_INLINE void runBodySharedByFeatures(Body&& body)
 } // namespace
 
 #if ENABLE(AOT)
-// src/crash_handler/build_id.rs: a note of 16 bytes, then the 16 bytes of the build ID.
-extern "C" const uint8_t Bun__buildIdNote[32];
+extern "C" void Bun__buildId(uint8_t out[16]);
 
 static String buildIDAsUUID()
 {
+    uint8_t bytes[16];
+    Bun__buildId(bytes);
     std::array<Latin1Character, 36> text;
     size_t length = 0;
     for (size_t i = 0; i < 16; ++i) {
         if (i == 4 || i == 6 || i == 8 || i == 10)
             text[length++] = '-';
-        uint8_t byte = Bun__buildIdNote[16 + i];
+        uint8_t byte = bytes[i];
         text[length++] = "0123456789abcdef"[byte >> 4];
         text[length++] = "0123456789abcdef"[byte & 15];
     }
@@ -3571,6 +3836,13 @@ extern "C" [[ZIG_EXPORT(nothrow)]] double JSC__JSGlobalObject__jsDateNow(JSC::JS
 
 // ====================== end conditional builtin globals ======================
 
+void GlobalObject::dropAsyncContextAtEventLoop()
+{
+    auto& vm = this->vm();
+    if (!vm.entryScope)
+        m_asyncContextData.get()->putInternalField(vm, 0, m_moduleGraphs ? Bun::moduleGraphAsyncContextAtEventLoop(this) : jsUndefined());
+}
+
 uint8_t GlobalObject::drainMicrotasks()
 {
     auto& vm = this->vm();
@@ -3826,14 +4098,18 @@ void GlobalObject::handleRejectedPromises()
 
     JSC::VM& virtual_machine = vm();
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(virtual_machine);
+    auto* asyncContextData = m_asyncContextData.get();
+    JSValue outerAsyncContext = asyncContextData->getInternalField(0);
+    auto restoresAsyncContext = WTF::makeScopeExit([&] { asyncContextData->putInternalField(virtual_machine, 0, outerAsyncContext); });
     do {
         // Move the whole list out under one cellLock, then iterate linearly —
         // the same pattern JSC's VM::didExhaustMicrotaskQueue and WebCore's
         // RejectedPromiseTracker use.
         JSC::MarkedArgumentBuffer promises;
         JSC::MarkedArgumentBuffer rejectionOwners;
-        m_aboutToBeNotifiedRejectedPromises.drainTo(this, promises, rejectionOwners);
-        RELEASE_ASSERT(!promises.hasOverflowed() && !rejectionOwners.hasOverflowed());
+        JSC::MarkedArgumentBuffer asyncContexts;
+        m_aboutToBeNotifiedRejectedPromises.drainTo(this, promises, rejectionOwners, asyncContexts);
+        RELEASE_ASSERT(!promises.hasOverflowed() && !rejectionOwners.hasOverflowed() && !asyncContexts.hasOverflowed());
         for (size_t i = 0, size = promises.size(); i < size; ++i) {
             auto* promise = static_cast<JSC::JSPromise*>(promises.at(i).asCell());
             if (promise->isHandled())
@@ -3841,6 +4117,11 @@ void GlobalObject::handleRejectedPromises()
             // From here on a handler on this promise is late: promiseRejectionTracker(Handle) owes it 'rejectionHandled'.
             m_aboutToBeNotifiedRejectedPromises.markReported(this, promise);
 
+            // As in Node.js, 'unhandledRejection' runs in the context that the promise was rejected in.
+            JSValue asyncContext = asyncContexts.at(i);
+            if (m_moduleGraphs && !asyncContext.isUndefined()) [[unlikely]]
+                asyncContext = Bun::asyncContextWithoutModuleGraphs(this, asyncContext);
+            asyncContextData->putInternalField(virtual_machine, 0, asyncContext.isUndefined() ? outerAsyncContext : asyncContext);
             Bun__handleRejectedPromise(this, promise, JSValue::encode(rejectionOwners.at(i)));
             if (auto ex = scope.exception()) {
                 if (virtual_machine.isTerminationException(ex)) [[unlikely]]
@@ -3957,6 +4238,10 @@ extern "C" bool Bun__standaloneModuleHasModuleInfo(const Latin1Character*, size_
 extern "C" bool Bun__hasStandaloneModuleGraph();
 extern "C" int ModuleLoader__builtinAliasIndex(const Latin1Character*, size_t);
 extern "C" bool Bun__hasPlugins(Zig::GlobalObject*);
+extern "C" void Bun__willFetch(void* bunVM, const BunString* importer);
+extern "C" void Bun__didFetch(void* bunVM);
+extern "C" void Bun__didFetchImport(void* bunVM, const BunString* key);
+extern "C" void Bun__willImport(void* bunVM, const BunString* key, const BunString* importer);
 JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject,
     JSModuleLoader* loader, JSValue key,
     JSValue referrer, RefPtr<JSC::ScriptFetcher>, bool useImportMap)
@@ -3997,7 +4282,7 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
         if (moduleName->startsWith("file://"_s)) {
             auto url = WTF::URL(moduleName);
             if (url.isValid() && !url.isEmpty()) {
-                keyString = url.fileSystemPath();
+                keyString = Bun::pathAndQueryOfFileURL(url);
             } else {
                 keyString = moduleName;
             }
@@ -4072,6 +4357,11 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
             RETURN_IF_EXCEPTION(scope, {});
         }
 #endif
+    }
+    if (isImportStatement && loader == globalObject->moduleLoader()) {
+        auto keyBun = Bun::toString(resolved);
+        auto referrerBun = Bun::toString(referrerString);
+        Bun__willImport(globalObject->bunVM(), &keyBun, &referrerBun);
     }
     return resolvedKey;
 }
@@ -4156,7 +4446,22 @@ JSC::JSPromise* GlobalObject::importModuleWithLoader(Zig::GlobalObject* globalOb
     if (scope.exception()) [[unlikely]]
         return JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope);
 
-    // A compiled module is imported without the loader, and that import has no phase. Only code that the program loads uncompiled has one.
+    // The loader runs a compiled CommonJS module to make its record.
+    if (phase == JSC::ModulePhase::Source && Bun::hasCompiledModules()) [[unlikely]] {
+        if (auto module = Bun::compiledModuleForPath(key.string()); module && !JSC::AOT::isDataFile(*module)) {
+            Bun::moduleLoaderModuleSource(globalObject, loader, key, nullptr);
+            RETURN_IF_EXCEPTION(scope, JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope));
+        }
+    }
+
+    // The members of a module that the program names only here may not be compiled.
+    if (phase == JSC::ModulePhase::Defer && !Bun::moduleGraphOfLoader(globalObject, loader)) [[unlikely]] {
+        Bun::willRequire(globalObject, moduleNameValue, JSC::AOT::LoadKind::Import);
+        if (scope.exception()) [[unlikely]]
+            return JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope);
+    }
+
+    // A compiled module is imported without the loader, and that import has no phase.
     if (Bun::hasCompiledModules() && !Bun::moduleGraphOfLoader(globalObject, loader) && phase == JSC::ModulePhase::Evaluation) [[unlikely]] {
         Bun::willRequire(globalObject, moduleNameValue, JSC::AOT::LoadKind::Import);
         if (scope.exception()) [[unlikely]]
@@ -4344,6 +4649,10 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
         return unlessFetchedMeanwhile(rejectedInternalPromise(globalObject, result ? result : JSC::jsUndefined()));
     }
 
+    // JSC registers what an import statement asks for before it fetches it, and not what import() asks for.
+    auto* bunVM = static_cast<Zig::GlobalObject*>(globalObject)->bunVM();
+    auto importer = Bun::toString(referrer);
+    Bun__willFetch(bunVM, isFirstFetch ? &importer : nullptr);
     JSValue result = Bun::fetchESMSourceCodeAsync(
         static_cast<Zig::GlobalObject*>(globalObject),
         graph,
@@ -4352,6 +4661,14 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
         &moduleKeyBun,
         &source,
         typeAttributeString.isEmpty() ? nullptr : &typeAttribute);
+    if (isFirstFetch) {
+        auto* fetched = result && !graph && !Bun::hasCompiledModules() ? dynamicDowncast<JSC::JSPromise>(result) : nullptr;
+        auto* code = fetched && fetched->status() == JSC::JSPromise::Status::Fulfilled ? dynamicDowncast<JSC::JSSourceCode>(fetched->result()) : nullptr;
+        auto type = code ? code->sourceCode().provider()->sourceType() : JSC::SourceProviderSourceType::Synthetic;
+        if (type == JSC::SourceProviderSourceType::Module || type == JSC::SourceProviderSourceType::BunTranspiledModule)
+            Bun__didFetchImport(bunVM, &moduleKeyBun);
+    }
+    Bun__didFetch(bunVM);
 
     if (scope.exception()) [[unlikely]]
         return didThrow();

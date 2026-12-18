@@ -4,6 +4,22 @@ import path from "node:path";
 import { type BundlerTestBundleAPI, itBundled } from "./expectBundled";
 
 describe("bundler", () => {
+  itBundled("html/empty-and-copy-loaders", {
+    outdir: "out/",
+    files: {
+      "/index.html": `<link rel="stylesheet" href="./a.css"><script src="./b.cjs"></script>`,
+      "/a.css": `a { color: red }`,
+      "/b.cjs": `var   copied`,
+    },
+    loader: { ".css": "empty", ".cjs": "copy" },
+    assetNaming: "assets/[name].[ext]",
+    onAfterBundle(api) {
+      api.expectFile("out/index.html").not.toContain("<link");
+      api.expectFile("out/index.html").toContain(`<script src="./assets/b.cjs"></script>`);
+      api.expectFile("out/assets/b.cjs").toBe("var   copied");
+    },
+  });
+
   // Basic test for bundling HTML with JS and CSS
   itBundled("html/basic", {
     outdir: "out/",
@@ -932,7 +948,7 @@ body {
     },
   });
 
-  // Test that sourcemap comments are not included in HTML and CSS files
+  // Test that sourcemap comments are not included in HTML files
   itBundled("html/no-sourcemap-comments", {
     outdir: "out/",
     files: {
@@ -967,8 +983,9 @@ body {
       expect(cssMatch).not.toBeNull();
       const cssFile = cssMatch![1];
 
-      // Check CSS file doesn't contain sourcemap comments
-      api.expectFile("out/" + cssFile).not.toContain("sourceMappingURL");
+      // CSS has no "//" comments
+      api.expectFile("out/" + cssFile).not.toContain("//#");
+      api.expectFile("out/" + cssFile).toMatch(/\n\/\*# sourceMappingURL=\S+ \*\/\n$/);
       api.expectFile("out/" + cssFile).not.toContain("debugId");
 
       // Get the JS filename from the HTML
@@ -1016,8 +1033,9 @@ body {
       expect(cssMatch).not.toBeNull();
       const cssFile = cssMatch![1];
 
-      // Check CSS file doesn't contain sourcemap comments
-      api.expectFile("out/" + cssFile).not.toContain("sourceMappingURL");
+      // CSS has no "//" comments
+      api.expectFile("out/" + cssFile).not.toContain("//#");
+      api.expectFile("out/" + cssFile).toMatch(/\n\/\*# sourceMappingURL=\S+ \*\/\n$/);
       api.expectFile("out/" + cssFile).not.toContain("debugId");
 
       // Get the JS filename from the HTML
@@ -1415,6 +1433,27 @@ body {
       });
     }
   }
+  itBundled("html/wrapped-scripts-run-between-stylesheets", {
+    outdir: "out/",
+    files: {
+      "/index.html": `
+<!DOCTYPE html>
+<script type="module" src="./common.js"></script>
+<link rel="stylesheet" href="./linked.css">
+<script type="module" src="./entry.css"></script>
+<script type="module" src="./last.js"></script>`,
+      "/common.js": `module.exports = require("./names.module.css"); console.log("common");`,
+      "/names.module.css": `.name { top: 0 }`,
+      "/linked.css": `a { left: 0 }`,
+      "/entry.css": `b { right: 0 }`,
+      "/last.js": `import "./entry.css"; console.log("last");`,
+    },
+    entryPoints: ["/index.html", "/entry.css"],
+    outputPaths: ["/out/index.html", "/out/entry.css"],
+    format: "iife",
+    chunkNaming: "[name].[ext]",
+    run: { file: "out/index.js", stdout: "common\nlast" },
+  });
   itBundled("html/wrapped-script-with-top-level-await-runs", {
     outdir: "out/",
     files: {

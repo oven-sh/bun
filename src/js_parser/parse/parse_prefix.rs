@@ -153,7 +153,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
             }
 
-            AsyncPrefixExpression::IsAwait => match p.fn_or_arrow_data_parse.allow_await {
+            AsyncPrefixExpression::IsAwait => match p.meaning_of_await_before_token() {
                 AwaitOrYield::ForbidAll => {
                     p.log().add_range_error(
                         Some(p.source),
@@ -506,6 +506,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let loc = p.lexer.loc();
         p.lexer.next()?;
         let value = p.parse_expr(Level::Prefix)?;
+        p.note_assignment_to(&value);
         Ok(p.new_expr(
             E::Unary {
                 op: OpCode::UnPreDec,
@@ -520,6 +521,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let loc = p.lexer.loc();
         p.lexer.next()?;
         let value = p.parse_expr(Level::Prefix)?;
+        p.note_assignment_to(&value);
         Ok(p.new_expr(
             E::Unary {
                 op: OpCode::UnPreInc,
@@ -979,6 +981,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     }
 
     // Before splitting this up, this used 3 KB of stack space per call.
+    #[inline(never)]
     pub(crate) fn parse_prefix(
         &mut self,
         level: Level,
@@ -991,7 +994,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             T::TOpenBrace => Self::pfx_t_open_brace(p, errors),
             T::TLessThan => Self::pfx_t_less_than(p, level, errors, flags),
             T::TImport => Self::pfx_t_import(p, level),
-            T::TOpenParen => Self::pfx_t_open_paren(p, level, flags),
+            T::TOpenParen => {
+                if let Some(errors) = errors {
+                    errors.invalid_parens = Some(p.lexer.loc());
+                }
+                Self::pfx_t_open_paren(p, level, flags)
+            }
             T::TPrivateIdentifier => Self::pfx_t_private_identifier(p, level),
             T::TIdentifier => Self::pfx_t_identifier(p, level, flags),
             T::TFalse => Self::pfx_t_false(p),

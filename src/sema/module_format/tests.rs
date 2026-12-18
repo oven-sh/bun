@@ -448,7 +448,7 @@ fn import_statement_in_commonjs_names_evidence() {
         (&[Evidence::With], CommonJsEvidence::WITH_STATEMENT),
         (
             &[Evidence::Module, Evidence::Exports, Evidence::With],
-            CommonJsEvidence::all(),
+            CommonJsEvidence::all() - CommonJsEvidence::TOP_LEVEL_RETURN,
         ),
     ];
     for (statements, evidence) in cases {
@@ -536,19 +536,19 @@ fn top_level_await_outweighs_commonjs_evidence() {
 }
 
 #[test]
-fn top_level_return_is_no_evidence() {
+fn top_level_return_is_evidence() {
     let mut file = FileBuilder::default();
     let body = [file.stmt(StmtKind::Return(ExprId::NONE), 0)];
-    assert_eq!(analyze(file, &body).format, ModuleFormat::Esm);
+    assert_eq!(analyze(file, &body).format, ModuleFormat::CommonJs);
 }
 
 #[test]
-fn module_require_is_no_evidence() {
+fn module_require_is_weak_evidence() {
     let mut file = FileBuilder::default();
     let callee = add_member(&mut file, known::module, known::require);
     let body = [add_call(&mut file, callee)];
     let summary = analyze(file, &body);
-    assert_eq!(summary.format, ModuleFormat::Esm);
+    assert_eq!(summary.format, ModuleFormat::CommonJs);
     assert_eq!(summary.site_count, 1);
 
     let mut file = FileBuilder::default();

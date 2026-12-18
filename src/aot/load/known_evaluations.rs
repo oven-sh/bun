@@ -39,7 +39,12 @@ pub(crate) struct CodeBeside<'a> {
     pub read_file: &'a dyn Fn(&[u8]) -> Option<Vec<u8>>,
     /// Reads a file that the code names by its whole path, which may lie anywhere.
     pub read_file_at_whole_path: &'a dyn Fn(&[u8]) -> Option<Vec<u8>>,
+    /// Is told of each file that is read. What it holds may decide which texts are compiled, or that one isn't.
+    /// By its path, with its size.
+    pub note_file_read: Option<&'a dyn Fn(&[u8], usize)>,
 }
+
+type FoundText = (CallId, Vec<Rc<[u8]>>);
 
 struct EvaluatingCall {
     call: CallId,
@@ -460,7 +465,7 @@ fn append_texts<'s>(
     hir: &mut File<'s>,
     is_module: bool,
     calls: &[EvaluatingCall],
-    found: Vec<(CallId, Vec<Rc<[u8]>>)>,
+    found: Vec<FoundText>,
 ) -> TreeChange {
     let is_strict_file = hir.is_strict() || is_module;
     let classes = find_ranges_of_classes(hir);

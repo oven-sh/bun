@@ -19,7 +19,7 @@ pub struct Parser {
     opened: Vec<usize>,
     closed: Vec<usize>,
 }
-
+#[allow(error_never_returned)]
 impl Parser {
     fn advance(&mut self) -> Result<(), u8> {
         self.position += 1;

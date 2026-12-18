@@ -2291,6 +2291,20 @@ pub mod formatter {
                                     estimated_line_length: &mut self.estimated_line_length,
                                 };
                             }
+                            // What %parseInt% reads of the text, which a Number would round.
+                            PercentTag::I if let Some(text) = next_value.text_of_decimal() => {
+                                let text = text.to_utf8();
+                                let text = text.slice();
+                                let unsigned = text.strip_prefix(b"-").unwrap_or(text);
+                                let digits =
+                                    unsigned.iter().take_while(|c| c.is_ascii_digit()).count();
+                                let integer = match digits {
+                                    0 => b"NaN",
+                                    _ => &text[..text.len() - unsigned.len() + digits],
+                                };
+                                writer.add_for_new_line(integer.len());
+                                writer.write_all(integer);
+                            }
                             PercentTag::I => {
                                 // 1. If Type(current) is Symbol, let converted be NaN
                                 // 2. Otherwise, let converted be the result of
@@ -2309,7 +2323,7 @@ pub mod formatter {
                                         if !(next_value.is_number() || !next_value.is_symbol()) {
                                             break 'double_convert;
                                         }
-                                        let mut value = next_value.to_number_to_print(global)?;
+                                        let mut value = next_value.to_number(global)?;
 
                                         if !value.is_finite() {
                                             // for NaN and the string Infinity and

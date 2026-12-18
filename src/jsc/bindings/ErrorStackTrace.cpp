@@ -140,16 +140,6 @@ static bool severalEntriesResumedAsyncFunctions(JSC::VM& vm)
     return false;
 }
 
-// The frame of a strict function is gone while the function that it calls in tail position runs.
-static bool hasTailCalls(JSC::JSObject* callable)
-{
-    auto* function = dynamicDowncast<JSC::JSFunction>(callable);
-    if (!function || function->isHostFunction())
-        return false;
-    auto* codeBlock = function->jsExecutable()->codeBlockForCall();
-    return codeBlock && codeBlock->hasTailCalls();
-}
-
 void JSCStackTrace::getFramesForCaller(JSC::VM& vm, JSC::CallFrame* callFrame, JSC::JSCell* owner, JSC::JSValue caller, WTF::Vector<JSC::StackFrame>& stackTrace, size_t stackTraceLimit)
 {
     UNUSED_PARAM(callFrame);
@@ -240,9 +230,6 @@ void JSCStackTrace::getFramesForCaller(JSC::VM& vm, JSC::CallFrame* callFrame, J
         // stack, remove everything.
         if (!hasFoundCaller) {
             stackTrace.shrink(0);
-            // V8 has no tail calls, so it finds this one. Which frames belong to what it called is unknown: they all stay.
-            if (hasTailCalls(callerObject))
-                getFramesForCaller(vm, callFrame, owner, JSC::jsUndefined(), stackTrace, stackTraceLimit);
             return;
         }
 

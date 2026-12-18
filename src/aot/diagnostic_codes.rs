@@ -108,7 +108,6 @@ diagnostic_codes! {
         TextOfCodeEmbedded = 100178, Note, "The executable embeds the text of \"{0}\" ({1} bytes) because this reads it";
         RequiredTypeIsNotRead = 100177, Warning, "The build can't work out the type that these options specify, so this require() loads the file according to its extension. Write the type as a literal, as in require(\"./a.json\", { type: \"file\" })";
         FileBehindAssetSymlink = 100165, Warning, "This reads \"{0}\", but the executable has no file at that path: --asset doesn't follow symlinks inside a folder. Embed it with --asset {1}";
-        LibraryOfAddonNotEmbedded = 100170, Warning, "The addon \"{0}\" needs the library \"{1}\", which isn't in the executable, so loading the addon can fail. Embed it with --asset {1}";
     }
     Link 100200..=100299 {
         ExportNotFound = 100200, Error, "No matching export in \"{0}\" for import \"{1}\"";

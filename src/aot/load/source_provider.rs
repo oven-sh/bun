@@ -333,11 +333,6 @@ pub trait SourceProvider: Sync {
         Vec::new()
     }
 
-    /// The shared libraries that `addon` needs, and those that they need in turn, where its loader finds them by a path of the addon. Not those of the operating system.
-    fn find_libraries_of_addon(&self, _addon: &[u8]) -> Vec<Vec<u8>> {
-        Vec::new()
-    }
-
     /// The files in `folder` itself, if no `--asset` names it or a parent folder and one could.
     fn list_excluded_folder(&self, _folder: &[u8]) -> Option<Vec<Vec<u8>>> {
         None

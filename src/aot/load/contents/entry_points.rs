@@ -598,30 +598,6 @@ fn list_published_files(host: &LoadHost<'_>, package: &[u8]) -> FxHashSet<Vec<u8
     files
 }
 
-/// The folders of the installed packages that `package` names under "optionalDependencies". One per platform is how a package ships its addon.
-fn find_optional_dependencies(host: &LoadHost<'_>, package: &[u8]) -> Vec<Vec<u8>> {
-    let session = Session::new();
-    let text = host.read(&inside(package, b"package.json"));
-    let manifest = text.and_then(|it| host.parse_runtime_package_json(session.arena(), &it));
-    let fields = manifest
-        .as_ref()
-        .and_then(Json::as_object)
-        .unwrap_or_default();
-    let dependencies = fields
-        .iter()
-        .find(|it| &it.0[..] == b"optionalDependencies");
-    let dependencies = dependencies.and_then(|it| it.1.as_object());
-    let names = dependencies.unwrap_or_default().iter().map(|it| &it.0);
-    let mut folders = Vec::new();
-    for name in names.filter(|it| strings::is_npm_package_name(it)) {
-        let below = [b"node_modules/", &name[..]].concat();
-        let mut places = ancestors(package).map(|it| inside(it, &below));
-        let installed = places.find(|it| host.is_file(&inside(it, b"package.json")));
-        folders.extend(installed.map(|it| host.realpath(&it)));
-    }
-    folders
-}
-
 /// False where `EntryPointFinder::collect_mentions()` finds nothing in `file`.
 fn may_mention(code: &dyn CodeView<'_>, file: FileId) -> bool {
     let analysis = code.analysis(file);
@@ -791,27 +767,15 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
             let Some(package) = host.package_folder_of(file_name) else {
                 continue;
             };
-            let has_addon = |package: &Vec<u8>| {
-                let below = [&package[..], b"/"].concat();
-                let is_addon = |file_name: &[u8]| {
-                    file_name.ends_with(b".node") && file_name.starts_with(&below)
-                };
-                let mut files = code.compiled_files().iter();
-                files.any(|&file| is_addon(code.file_name(file)))
+            let below = [&package[..], b"/"].concat();
+            let has_addon = |&file: &FileId| {
+                let file_name = code.file_name(file);
+                file_name.ends_with(b".node") && file_name.starts_with(&below)
             };
-            if addons.contains_key(&package) || has_addon(&package) {
+            if addons.contains_key(&package) || code.compiled_files().iter().any(has_addon) {
                 continue;
             }
-            let mut of_package = host.addons_of_package(&package);
-            if of_package.is_empty() {
-                let dependencies = find_optional_dependencies(host, &package);
-                if !dependencies.iter().any(has_addon) {
-                    let of_dependencies = dependencies.iter();
-                    of_package = of_dependencies
-                        .flat_map(|it| host.addons_of_package(it))
-                        .collect();
-                }
-            }
+            let of_package = host.addons_of_package(&package);
             addons.insert(package, of_package);
         }
         addons.values().flatten().cloned().collect()

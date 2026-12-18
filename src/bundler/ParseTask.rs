@@ -1180,7 +1180,7 @@ pub mod parse_worker {
                 ));
             }
             Loader::Html => {
-                let import_records = scan_import_records(log, source)?;
+                let import_records = scan_import_records(log, source, &topts.root_dir)?;
 
                 // Reuse existing code for creating the AST
                 // because it handles the various Ref and other structs we

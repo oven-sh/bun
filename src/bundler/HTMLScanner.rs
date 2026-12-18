@@ -81,15 +81,37 @@ pub(crate) struct HTMLScanner<'a> {
     pub import_records: Cell<Vec<ImportRecord<'static>>>,
     pub log: &'a Log,
     pub source: &'a Source<'a>,
+    /// The bundler's `root`.
+    pub root_dir: &'a [u8],
 }
 
 impl<'a> HTMLScanner<'a> {
-    pub(crate) fn init(log: &'a Log, source: &'a Source<'a>) -> HTMLScanner<'a> {
+    pub(crate) fn init(
+        log: &'a Log,
+        source: &'a Source<'a>,
+        root_dir: &'a [u8],
+    ) -> HTMLScanner<'a> {
         HTMLScanner {
             import_records: Cell::default(),
             log,
             source,
+            root_dir,
         }
+    }
+
+    /// The directory that the "/" of "/favicon.png" stands for: the first one that has the file. `path` is "favicon.png".
+    fn directory_of_root_relative_url(&self, path: &[u8]) -> &[u8] {
+        let top_level_dir = fs::FileSystem::get().top_level_dir();
+        let directory_of_page = bun_paths::dirname_or_root(self.source.path.text());
+        // "//example.com/a.png" has a host.
+        if path.is_empty() || path[0] == b'/' {
+            return top_level_dir;
+        }
+        [top_level_dir, self.root_dir, directory_of_page]
+            .into_iter()
+            .filter(|&directory| bun_paths::is_absolute(directory))
+            .find(|&directory| sys::exists_z(&Path::resolve(&[directory, path])))
+            .unwrap_or(top_level_dir)
     }
 }
 
@@ -111,7 +133,8 @@ impl<'a> HTMLScanner<'a> {
         // In that case, we don't want to use the absolute filesystem path, we want to use the path relative to the project root
         let mut resolved;
         let path_to_use: &[u8] = if input_path.len() > 1 && input_path[0] == b'/' {
-            resolved = Path::resolve(&[fs::FileSystem::get().top_level_dir(), &input_path[1..]]);
+            let directory = self.directory_of_root_relative_url(&input_path[1..end.max(1)]);
+            resolved = Path::resolve(&[directory, &input_path[1..]]);
             resolved.copy_trailing_sep_from(input_path);
             &resolved
         }
@@ -198,8 +221,9 @@ impl<'a> HTMLScanner<'a> {
 pub fn scan_import_records(
     log: &Log,
     source: &Source,
+    root_dir: &[u8],
 ) -> Result<Vec<ImportRecord<'static>>, Error> {
-    let scanner = HTMLScanner::init(log, source);
+    let scanner = HTMLScanner::init(log, source, root_dir);
     scanner.scan(&source.contents)?;
     Ok(scanner.import_records.into_inner())
 }

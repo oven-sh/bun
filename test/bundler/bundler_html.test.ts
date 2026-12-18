@@ -869,6 +869,33 @@ body {
     },
   });
 
+  // https://github.com/oven-sh/bun/issues/47169
+  for (const [where, root] of [
+    ["beside-the-page", undefined],
+    ["in-the-root", "/assets"],
+  ] as const) {
+    itBundled(`html/absolute-path-${where}`, {
+      outdir: "out/",
+      root,
+      entryNaming: "[name].[ext]",
+      files: {
+        "/site/index.html": `<link rel="icon" href="/icon.png?v=1"><script type="module" src="/src/app.js"></script>`,
+        "/site/icon.png": "beside-the-page",
+        "/site/src/app.js": "console.log('beside-the-page')",
+        ...(root && {
+          "/assets/icon.png": "in-the-root",
+          "/assets/src/app.js": "console.log('in-the-root')",
+        }),
+      },
+      entryPoints: ["/site/index.html"],
+      onAfterBundle(api) {
+        const html = api.readFile("out/index.html");
+        expect(api.readFile("out/" + html.match(/href="(.*?\.png)/)![1])).toBe(where);
+        expect(api.readFile("out/" + html.match(/src="(.*\.js)"/)![1])).toContain(where);
+      },
+    });
+  }
+
   // `\\?\` starts a path only on Windows.
   (isWindows ? itBundled : itBundled.skip)("html/path-that-starts-with-two-backslashes", {
     outdir: "out/",

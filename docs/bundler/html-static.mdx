@@ -499,7 +499,7 @@ Bun automatically handles all common web assets:
 - **Media** (`<video>`, `<audio>`, `<source>`) are copied and hashed
 - Any `<link>` tag with an `href` attribute pointing to a local file is rewritten to the new path, and hashed
 
-Bun resolves all paths relative to your HTML file, so you can organize your project however you want.
+Bun resolves all paths relative to your HTML file, so you can organize your project however you want. A path that starts with `/`, such as `/favicon.png`, is looked for in the current working directory, then in `root`, then next to the HTML file.
 
 <Warning>
 **This is a work in progress**

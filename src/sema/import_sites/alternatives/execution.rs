@@ -2508,10 +2508,10 @@ impl<'f, 'i, 'a, 's> Execution<'f, 'i, 'a, 's> {
         let hir = self.follower.inputs.hir;
         let mut ways = Vec::new();
         for (mut state, passed) in self.evaluate_all(state, hir.ids(call.args))? {
-            let Some(&Value::Object(target)) = passed.first() else {
+            let Some((&Value::Object(target), sources)) = passed.split_first() else {
                 return None;
             };
-            for source in &passed[1..] {
+            for source in sources {
                 match source {
                     Value::Object(source) => {
                         for (key, value) in state.objects[*source].fields.clone() {

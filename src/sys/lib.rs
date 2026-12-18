@@ -4747,6 +4747,7 @@ pub mod darwin {
         pub const WRITE: i16 = libc::EVFILT_WRITE;
         pub const PROC: i16 = libc::EVFILT_PROC;
         pub const MACHPORT: i16 = libc::EVFILT_MACHPORT;
+        pub const USER: i16 = libc::EVFILT_USER;
         /// xnu-private filter used by libdispatch's `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`.
         /// Not in `<sys/event.h>` (only `<sys/event_private.h>`), so hard-code the value.
         pub const MEMORYSTATUS: i16 = -14;
@@ -4764,6 +4765,7 @@ pub mod darwin {
     /// kqueue fflags (Darwin).
     pub mod NOTE {
         pub const EXIT: u32 = libc::NOTE_EXIT;
+        pub const TRIGGER: u32 = libc::NOTE_TRIGGER;
         /// `EVFILT_MEMORYSTATUS` fflags (xnu `<sys/event_private.h>`). Values are
         /// ABI-stable; libdispatch depends on them for `DISPATCH_MEMORYPRESSURE_*`.
         pub const MEMORYSTATUS_PRESSURE_WARN: u32 = 0x00000002;

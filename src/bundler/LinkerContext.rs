@@ -1113,7 +1113,10 @@ impl<'l> LinkerOptions<'l> {
             ),
             module_preload: options.module_preload,
             source_maps: options.source_map,
-            css_source_maps: options.source_map_that_fits_destination(),
+            css_source_maps: match options.output.omit_css_sourcemaps {
+                true => SourceMapOption::None,
+                false => options.source_map_that_fits_destination(),
+            },
             full_source_maps: options.full_source_maps(),
             input_source_maps: options.full_source_maps() && options.output.input_sourcemaps,
             legal_comments: options.legal_comments(),

@@ -77,6 +77,12 @@ impl From<Box<[Box<[u8]>]>> for MemberList {
     }
 }
 
+impl PartialEq for MemberList {
+    fn eq(&self, other: &Self) -> bool {
+        self.iter().eq(other.iter())
+    }
+}
+
 impl MemberList {
     #[inline]
     pub(crate) fn len(&self) -> usize {
@@ -125,7 +131,7 @@ impl<'a> ExactSizeIterator for MemberListIter<'a> {}
 /// `Cow::Borrowed` keeps the default/clone path zero-alloc (borrowing
 /// `defaults::IMPORT_SOURCE_DEV`/`IMPORT_SOURCE`); `Cow::Owned` covers
 /// the `set_import_source()` override path.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportSource {
     pub development: Cow<'static, [u8]>,
     pub production: Cow<'static, [u8]>,
@@ -146,7 +152,7 @@ impl Default for ImportSource {
 /// `Clone` perform **zero** heap allocations in the common case. Hot callers
 /// — `RuntimeTranspilerStore` (per transpiled module) and `Resolver`
 /// (per resolve) — clone this struct on every operation.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Pragma {
     // these need to be arrays
     pub factory: MemberList,

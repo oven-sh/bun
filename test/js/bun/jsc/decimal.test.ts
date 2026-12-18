@@ -895,6 +895,11 @@ describe.concurrent("literals, in the front ends", () => {
     ["const a = [1m]; return -a[0];", "return-(0,1m)"],
     ["const a = { b: 1m }; return -a.b;", "return-(0,1m)"],
     ["const a = [-1m]; return a[0] ** 2m;", "return(-1m)**2m"],
+    ["const a = (g(), 1m); return -a;", "return g(),-(0,1m)"],
+    ["const a = (g(), -1m); return -a;", "return g(),-(0,-1m)"],
+    ["const a = (g(), 1m); return - -a;", "return g(),- -(0,1m)"],
+    ["const a = 1m; return void -a;", "return void-(0,1m)"],
+    ["const a = 1m; return !-a;", "return!-(0,1m)"],
   ])("a constant that is used once and the operator around it stay apart: %s", async (source, expected) => {
     const { stdout, exitCode } = await transform(`function f() { ${source} }`);
     expect(stdout).toBe(`function f(){${expected}}`);

@@ -103,9 +103,11 @@ bun_core::declare_scope!(cache, visible);
 /// Version 64: `module.require()` stays next to another variable named `require`.
 /// Version 65: A `require()` in dead code is printed as `null`.
 /// Version 66: A field or an accessor that moves into the constructor does not read the constructor's variables.
-/// Version 67: Fixes to the parser of version 61.
-/// Version 68: More fixes to the parser of version 61, among them decorators and defines read with `?.`.
-const EXPECTED_VERSION: u32 = 68;
+/// Version 67: A string from a define, a macro, a path or a regular expression is folded by its UTF-16 code units,
+/// and bytes that are not UTF-8 are printed as U+FFFD.
+/// Version 68: Fixes to the parser of version 61.
+/// Version 69: More fixes to the parser of version 61, among them decorators and defines read with `?.`.
+const EXPECTED_VERSION: u32 = 69;
 
 /// Source files smaller than this are not written to / read from the on-disk
 /// transpiler cache. Originally 50 KiB, which excluded almost every file in a

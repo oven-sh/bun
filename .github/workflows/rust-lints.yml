@@ -101,7 +101,7 @@ jobs:
         run: bun run rust:miri
 
   lolhtml:
-    # The vendored lol-html is a fork (oven-sh/lol-html, `bun` branch) carrying
+    # The vendored lol-html is a fork (oven-sh/lol-html, at the pin in scripts/build/deps/lolhtml.ts) carrying
     # content-handler suspension, and its own test suite is the only thing that
     # guards the fork's invariants: nothing in the Bun test suite reaches, for
     # example, the parser's suspension bookkeeping or `Arena::compact()`.

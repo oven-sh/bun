@@ -1401,6 +1401,34 @@ body {
     },
   });
 
+  // A self-closing <svg/> has no content, so the script after it is an HTML script and its text is not markup.
+  itBundled("html/script-text-after-self-closing-svg", {
+    outdir: "out/",
+    files: {
+      "/index.html": `<!DOCTYPE html><html><head><script src="./script.js"></script></head><body><svg/><script>var s = '<img src="./missing.png">';</script></body></html>`,
+      "/script.js": "console.log('Hello World')",
+    },
+    entryPoints: ["/index.html"],
+    onAfterBundle(api) {
+      api.expectFile("out/index.html").toContain(`<svg/><script>var s = '<img src="./missing.png">';</script>`);
+    },
+  });
+
+  // The <div> is open at </foreignObject>, so a browser ignores that end tag and the script is an HTML script.
+  itBundled("html/script-text-after-ignored-foreignobject-end-tag", {
+    outdir: "out/",
+    files: {
+      "/index.html": `<!DOCTYPE html><html><head><script src="./script.js"></script></head><body><svg><foreignObject><div>label</foreignObject><script>var s = '<img src="./missing.png">';</script></svg></body></html>`,
+      "/script.js": "console.log('Hello World')",
+    },
+    entryPoints: ["/index.html"],
+    onAfterBundle(api) {
+      api
+        .expectFile("out/index.html")
+        .toContain(`<div>label</foreignObject><script>var s = '<img src="./missing.png">';</script>`);
+    },
+  });
+
   // A script that is CommonJS, or that another script calls `require()` on, is bundled in a function. Nothing on the
   // page imports it, so the page's chunk has to call that function, ahead of the scripts that follow.
   const wrappedScripts = {

@@ -22,20 +22,23 @@ import {
 } from "../scripts/build/ci-images/spec.ts";
 import {
   getBuildMetadata,
+  getCommit,
   getCommitMessage,
   getEnv,
   getLastSuccessfulBuild,
   getPullRequestFiles,
+  getReleaseBaseCommits,
   getReleaseVersion,
   getSecret,
   isBuildkite,
   isFork,
   isMainBranch,
   isMergeQueue,
+  orderFileBaseCommitsEnv,
   startGroup,
   uploadArtifact,
 } from "../scripts/buildkite.ts";
-import { checkRelease } from "../scripts/check-release.ts";
+import { checkRelease, repository } from "../scripts/check-release.ts";
 import { type ImageState, getImageState } from "../scripts/ci-image.ts";
 
 function isBuildManual(): boolean | undefined {
@@ -57,6 +60,29 @@ function isReleaseBranch(): boolean {
 /** "New Build" on a release branch: signs what it builds and uploads it to draft releases. */
 function isReleaseBuild(): boolean {
   return isReleaseBranch() && !!isBuildManual();
+}
+
+let orderFileEnv: Record<string, string> | undefined;
+
+/**
+ * What a build of a release branch hands each build-bun step for `inheritOrderFile()` (scripts/build/ci.ts): the
+ * commits the branch was cut from, whose builds have the symbol order file that fits this source. Read from git
+ * once, here, and not in each of the build jobs. Never a failed pipeline: without them a build-bun step still
+ * looks at the earlier builds of its commit and of its branch.
+ */
+function getOrderFileEnv(): Record<string, string> {
+  if (!isReleaseBranch()) return {};
+  if (orderFileEnv) return orderFileEnv;
+  try {
+    // BUILDKITE_COMMIT can still be "HEAD" in the first job of a build.
+    const commit = getCommit(process.cwd());
+    const bases = commit ? getReleaseBaseCommits(commit, `https://github.com/${repository}`) : [];
+    orderFileEnv = bases.length ? { [orderFileBaseCommitsEnv]: bases.join(",") } : {};
+  } catch (error) {
+    console.log(`symbol order file: cannot read what this branch was cut from (${(error as Error)?.message ?? error})`);
+    orderFileEnv = {};
+  }
+  return orderFileEnv;
 }
 
 function parseBoolean(value = ""): boolean | undefined {
@@ -618,6 +644,7 @@ function getBuildBunStep(platform: Platform, options: PipelineOptions): CommandS
       // ASAN runtime settings — unrelated to build config, affects the
       // linked binary's startup during the smoke test.
       ASAN_OPTIONS: "allow_user_segv_handler=1:disable_coredump=0:detect_leaks=0",
+      ...getOrderFileEnv(),
     },
     command: [...nasmSetup, getBuildCommand(platform, options)],
   };
@@ -762,8 +789,9 @@ function getVerifyBaselineStep(platform: Platform, options: PipelineOptions): Co
  * and the test machine each is traced on. No build traces its own binary: a
  * `-trace-order` step runs after the build on a machine of the target's own
  * architecture, downloads the build's `bun-profile`, traces it, and uploads the
- * `.order` artifact that later builds' `inheritOrderFile()` picks up: every
- * build, of main or of a pull request, links against the most recent one.
+ * `.order` artifact that later builds' `inheritOrderFile()` picks up: a build
+ * of a release branch links against the one of its own history, every other
+ * build against the most recent one of main.
  *
  * The `on` platforms are entries of `testPlatforms`, so the step runs on an
  * image that exists. The windows tracer is built on the test VM for whichever
@@ -788,9 +816,11 @@ const traceOrderTargets: { os: Os; arch: Arch; on: Platform }[] = [
  * orderfile/generate.ts` (the traced binary doubles as the interpreter), and
  * uploads the result.
  *
- * Main only: every build, of any branch or pull request, inherits from main's
- * builds, so a trace anywhere else has no consumer. Soft-fail: the order file
- * is an optimization, and a broken tracer must not fail a build.
+ * Main and release branches only. A later build of a release branch inherits
+ * from the branch's own builds first: main moves on to other Rust symbol names
+ * (scripts/build/ci.ts, "Symbol ordering file"). Every other build inherits
+ * from main's builds, so a trace anywhere else has no consumer. Soft-fail: the
+ * order file is an optimization, and a broken tracer must not fail a build.
  *
  * Windows agents run commands under cmd.exe (see getVerifyBaselineStep for the
  * `|| exit /b 1` convention). The generator compiles the tracer there, which
@@ -1853,13 +1883,14 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
 
         // Trace the symbol order file later builds inherit, on the target's own
         // test fleet (see getTraceOrderStep). On main: that is where every
-        // build, of a pull request too, inherits from. Release profile only —
+        // build, of a pull request too, inherits from. On a release branch:
+        // that is where its own later builds do. Release profile only —
         // usesOrderFile() is false under a sanitizer anyway.
         const traceOn = traceOrderTargets.find(
           t =>
             t.os === target.os && t.arch === target.arch && !target.abi && (target.profile ?? "release") === "release",
         );
-        if (traceOn && isMainBranch()) {
+        if (traceOn && (isMainBranch() || isReleaseBranch())) {
           const traceDeps = getImageDependsOn(traceOn.on, baking);
           steps.push(
             ...placeBinaryCheck(

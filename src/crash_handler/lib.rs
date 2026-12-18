@@ -455,6 +455,10 @@ mod draft {
     /// `AtomicBool` static. Re-exported here for shorter call sites.
     use bun_core::output::enable_ansi_colors_stderr;
 
+    /// After an `abort()` of the C runtime the process ends with the exit code that it has when nobody handles it, 0xC0000409.
+    #[cfg(windows)]
+    static HAS_ABORTED: AtomicBool = AtomicBool::new(false);
+
     /// On POSIX this is `libc::abort()` (async-signal-safe).
     /// On Windows this is *not* MSVCRT `abort()` — it is
     /// `if (Debug) breakpoint(); kernel32.ExitProcess(3);`. UCRT `abort()` would
@@ -464,6 +468,9 @@ mod draft {
     fn abort() -> ! {
         #[cfg(windows)]
         {
+            if HAS_ABORTED.load(Ordering::Relaxed) {
+                std::process::abort()
+            }
             #[cfg(debug_assertions)]
             core::intrinsics::breakpoint();
             bun_sys::windows::kernel32::ExitProcess(3)
@@ -2259,6 +2266,7 @@ mod draft {
     /// first statement of `handle_abort_windows` the `abort()` of a second thread ends the process.
     #[cfg(windows)]
     extern "C" fn report_abort_windows() {
+        HAS_ABORTED.store(true, Ordering::Relaxed);
         bun_core::debug::with_current_context(|pc, context| {
             let context = Some(context);
             crash_handler(CrashReason::Abort, TraceSeed::Fault { pc, context })

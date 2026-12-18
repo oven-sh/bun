@@ -1686,6 +1686,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         let global_this = self.server().global_this();
 
         let (blob_offset, original_size) = crate::webcore::blob::part_of_file(&blob);
+        let is_part = crate::webcore::blob::is_slice_of_its_own(&blob);
         self.blob.set(AnyBlob::Blob(blob));
         let blob_ref = self.blob.get();
         let Some(crate::webcore::blob::store::Data::File(file)) =
@@ -1721,7 +1722,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                 .saturating_sub(sendfile.offset);
             if opened.is_some() {
                 self.flags
-                    .set_needs_content_range(sendfile.remain != stat_size);
+                    .set_needs_content_range(is_part && sendfile.remain != stat_size);
             }
         }
         self.sendfile.set(sendfile);

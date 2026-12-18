@@ -52,7 +52,8 @@ static NEVER_INLINE JSValue withAsyncContext(JSGlobalObject* globalObject, JSVal
         context);
 }
 
-JSValue AsyncContextFrame::withAsyncContextIfNeeded(JSGlobalObject* globalObject, JSValue callback)
+// Inlined into its many callers it would take 12 KB.
+NEVER_INLINE JSValue AsyncContextFrame::withAsyncContextIfNeeded(JSGlobalObject* globalObject, JSValue callback)
 {
     JSValue context = globalObject->asyncContextData()->getInternalField(0);
 

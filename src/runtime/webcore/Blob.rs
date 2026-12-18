@@ -546,7 +546,6 @@ impl BlobExt for Blob {
                     true => self.size.get(),
                     false => MAX_SIZE,
                 })?;
-                self.resolve_size();
                 file.serialize(writer)?;
             }
         }
@@ -1564,8 +1563,15 @@ impl BlobExt for Blob {
         }
     }
 
-    /// For the stream of a body, which ends there: also a slice ends where the file does now.
+    /// For the stream of a body, which ends there: also a slice ends where the file does now. The store of a `Bun.file()` that the program
+    /// keeps only knows what the file had when the first stream was made.
     fn resolve_size_for_stream(&self) {
+        if self.size.get() == MAX_SIZE
+            && let Some(store::Data::File(file)) = self.store().map(|store| &store.data)
+            && file.seekable() == Some(true)
+        {
+            resolve_file_stat(file);
+        }
         self.resolve_size();
         if self.is_file_slice.get()
             && let Some(size @ 1..) = size_on_disk(self)

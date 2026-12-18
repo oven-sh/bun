@@ -144,6 +144,47 @@ describe("a whole Bun.file() is read as it is now, whatever its size was before"
   });
 });
 
+describe("a Bun.file() that a server keeps is sent as it is now", () => {
+  const responses: Record<string, (file: Bun.BunFile) => Response> = {
+    "new Response(file)": file => new Response(file),
+    "new Response(file).body": file => new Response(new Response(file).body),
+    "new Response(response.body, response)": file => {
+      const response = new Response(file);
+      return new Response(response.body, response);
+    },
+    "file.stream()": file => new Response(file.stream()),
+    "HTMLRewriter": file => new HTMLRewriter().on("p", { element() {} }).transform(new Response(file)),
+    "after structuredClone()": file => {
+      structuredClone(file);
+      return new Response(new Response(file).body);
+    },
+    "after lastModified": file => {
+      expect(file.lastModified).toBeGreaterThan(0);
+      return new Response(new Response(file).body);
+    },
+  };
+  it.each(Object.entries(responses))("%s", async (_, respond) => {
+    using dir = tempDir("bun-file-kept", {});
+    const path = join(String(dir), "kept.txt");
+    writeFileSync(path, Buffer.alloc(100_000, "a"));
+    const file = Bun.file(path);
+    using server = Bun.serve({ port: 0, fetch: () => respond(file) });
+    const read = async () => {
+      const response = await fetch(server.url);
+      return [response.status, (await response.text()) === readFileSync(path, "utf8")];
+    };
+    const actual = [await read()];
+    appendFileSync(path, Buffer.alloc(50_000, "b"));
+    actual.push(await read(), await read());
+    renameSync(path, `${path}.old`);
+    writeFileSync(path, Buffer.alloc(200_000, "c"));
+    actual.push(await read());
+    writeFileSync(path, "short");
+    actual.push(await read());
+    expect(actual).toEqual(Array(5).fill([200, true]));
+  });
+});
+
 describe("a stream of a Bun.file() ends at the size that was asked for", () => {
   const mebibyte = 1024 * 1024;
   const streams: Record<string, (file: Blob) => ReadableStream<Uint8Array>> = {

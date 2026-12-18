@@ -432,7 +432,23 @@ build.onResolve({ filter: /^react$/ }, async ({ kind, importer, resolveDir }) =>
 });
 ```
 
-The options are the arguments of an `onResolve` callback, and `kind` is required. If an `onResolve` callback returns no `namespace`, its path is a file, whichever `namespace` you pass. If your own filter matches `path`, pass `pluginData` so that the callback can tell the nested call apart. In a build that has both server and browser files, Bun resolves for the target of the calling callback. From an event listener, pass `importer` to resolve for the target of that file.
+The options are the arguments of an `onResolve` callback, and `kind` is required. If an `onResolve` callback returns no `namespace`, its path is a file, whichever `namespace` you pass. If your own filter matches `path`, pass `pluginData` so that the callback can tell the nested call apart.
+
+In a build that has both server and browser files, Bun resolves for the target of the calling callback, which it finds through the async context. Outside of that context, as in an event listener, Bun looks at the running callbacks for `importer`, or at all of them if there are none. If their targets resolve the path differently, the result has an error.
+
+<Warning>
+  A queue can start one callback's job in the async context of another. `resolve()` then answers for the wrong target
+  without an error, which can put server code in the browser bundle. Wrap the job in `AsyncResource.bind()` inside its
+  own callback. For the same reason, do not cache results across the server and the browser.
+</Warning>
+
+```ts
+import { AsyncResource } from "node:async_hooks";
+
+build.onResolve({ filter: /^~/ }, ({ path, kind, importer, resolveDir }) =>
+  queue.add(AsyncResource.bind(() => build.resolve(path.slice(1), { kind, importer, resolveDir }))),
+);
+```
 
 ## Native plugins
 

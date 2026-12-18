@@ -493,11 +493,23 @@ impl<J: Waiter> IoThread<J> {
             for event in &events[..rc as usize] {
                 self.fire(Key(event.u64), |wait| match event.events & EPOLL::ERR {
                     0 => Ok(()),
+                    _ if read_reports_hangup(wait, event.events) => Ok(()),
                     _ => Err(pending_error(wait)),
                 });
             }
         }
     }
+}
+
+/// A terminal stays hung up, so read() neither blocks nor takes the error from anyone. The event
+/// can be about a file that had this number before.
+#[cfg(any(all(not(test), target_os = "linux"), target_os = "android"))]
+#[cold]
+fn read_reports_hangup(wait: &FdWait, events: u32) -> bool {
+    matches!(wait.interest, Interest::Readable)
+        && events & EPOLL::HUP != 0
+        && sys::fstat(wait.fd()).is_ok_and(|stat| sys::S::ISCHR(stat.st_mode as _))
+        && bun_core::is_readable(wait.fd()) == bun_core::Pollable::Hup
 }
 
 /// EPOLLERR carries no errno, and reading SO_ERROR would clear it on the caller's socket.

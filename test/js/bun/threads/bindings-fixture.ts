@@ -613,6 +613,34 @@ const cases: Record<string, () => unknown> = {
     assert.deepEqual([success, errors], [true, []]);
   },
 
+  async "threads that call resolve() outside a callback skip the answered requests together"() {
+    writeFileSync("found.js", "");
+    const text = Array.from({ length: STEPS * 2 }, (_, i) => `import "part${i}";`).join("");
+    for (let round = 0; round < 5; round++) {
+      const paths: string[] = [];
+      await buildWith(`import "held";`, build => {
+        const outsideCallback = AsyncLocalStorage.snapshot();
+        const find = () =>
+          outsideCallback(() => build.resolve("./found", { resolveDir: resolve(), kind: "import-statement" }));
+        const indexed = Promise.withResolvers<void>();
+        build.onResolve({ filter: /^(held|first|rest|part)/ }, ({ path }) => ({ path, namespace: "parts" }));
+        build.onLoad({ filter: /./, namespace: "parts" }, async ({ path, defer }) => {
+          if (path === "held") return { contents: `import "first"; import "rest";` };
+          if (path === "rest") return indexed.promise.then(() => ({ contents: text }));
+          if (path === "first") {
+            // From this call on, each request is added to a list, and stays there once it is answered.
+            await find();
+            indexed.resolve();
+            await defer();
+            await Promise.all(race(async () => paths.push((await find()).path.slice(-8))));
+          }
+          return { contents: "" };
+        });
+      });
+      assert.deepEqual(paths, Array(THREADS).fill("found.js"));
+    }
+  },
+
   async "a bundler plugin's onDispose() runs on the thread of the build"() {
     const disposed = Promise.withResolvers();
     await buildWith("", build => {

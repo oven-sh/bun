@@ -1123,7 +1123,7 @@ fn jsdoc_comment_ranges(hir: &File, host: &JSDocHost) -> Vec<(usize, usize)> {
     // `isJSDocLikeText`
     let is_jsdoc = |&(start, end): &(usize, usize)| {
         let comment = &text[start..end];
-        comment.len() >= 4 && comment[1] == b'*' && comment[2] == b'*' && comment[3] != b'/'
+        matches!(*comment, [_, b'*', b'*', next, ..] if next != b'/')
     };
     let pos = host.loc.pos as usize;
     let trailing = super::spans::get_trailing_comment_ranges(text, pos);

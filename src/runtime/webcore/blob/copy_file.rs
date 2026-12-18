@@ -140,8 +140,8 @@ impl CopyFile {
         }
         // Before the destination is truncated.
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        if self.max_length > 0 && self.syscall_for(stat.st_mode as Mode).is_none() {
-            return Err(unsupported_non_regular_file_error());
+        if self.max_length > 0 {
+            self.syscall_for(stat.st_mode as Mode)?;
         }
         let is_source = |other: Stat| {
             bun_sys::S::ISREG(stat.st_mode as u32)
@@ -289,8 +289,7 @@ impl CopyFile {
         }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
-            let syscall =
-                (self.syscall_for(mode)).ok_or_else(unsupported_non_regular_file_error)?;
+            let syscall = self.syscall_for(mode)?;
             seek_or_skip(src, self.offset)?;
             let copied = self.copy_in_kernel(syscall, src, dest, max_length)?;
             // A descriptor that is not at its start, or a file that shrinks, has less.
@@ -344,21 +343,21 @@ impl CopyFile {
         }
     }
 
-    /// `None` if a source with this mode can't be copied.
+    /// Fails if a source with this mode can't be copied.
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn syscall_for(&self, mode: Mode) -> Option<TryWith> {
+    fn syscall_for(&self, mode: Mode) -> Result<TryWith, Box<SystemError>> {
         use bun_sys::S::{ISCHR, ISFIFO, ISREG, ISSOCK};
         let dest_mode = self.destination_cached_mode;
         if ISREG(mode) && (ISREG(dest_mode) || dest_mode == 0) {
             // Bun.write(Bun.file("a"), Bun.file("b"))
-            Some(TryWith::CopyFileRange)
+            Ok(TryWith::CopyFileRange)
         } else if ISFIFO(mode) && ISFIFO(dest_mode) {
             // $ bun run foo.js | bun run bar.js
-            Some(TryWith::Splice)
+            Ok(TryWith::Splice)
         } else if ISREG(mode) || ISCHR(mode) || ISSOCK(mode) {
-            Some(TryWith::Sendfile)
+            Ok(TryWith::Sendfile)
         } else {
-            None
+            Err(unsupported_non_regular_file_error())
         }
     }
 

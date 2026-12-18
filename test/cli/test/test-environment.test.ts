@@ -1293,6 +1293,7 @@ describe.concurrent("test environment", () => {
       using dir = tempDir("test-environment", {
         ...fakePackages,
         // Like the real happy-dom, abort() aborts the requests there are, and waits for later ones.
+        // The response takes 300 ms because only a slow one shows a close that aborts again after a while.
         "node_modules/happy-dom/index.js": `${fakePackages["node_modules/happy-dom/index.js"]}
           const { setTimeout } = globalThis;
           const { Window } = exports;

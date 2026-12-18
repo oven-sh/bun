@@ -6050,7 +6050,7 @@ impl VirtualMachine {
                 && bun_paths::is_absolute(importer);
             // What an executable has looked up in itself.
             let refusal = (resolver.esm_failure.as_ref())
-                .filter(|_| jsc_vm.standalone_module_graph.is_some())
+                .filter(|_| is_a_file_path && jsc_vm.standalone_module_graph.is_some())
                 .and_then(|failure| {
                     Some(match failure.status() {
                         Status::InvalidModuleSpecifier => "ERR_INVALID_MODULE_SPECIFIER",

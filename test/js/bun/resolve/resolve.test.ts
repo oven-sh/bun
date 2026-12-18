@@ -3479,7 +3479,10 @@ describe.concurrent("after a failed lookup", () => {
     const codes: Record<string, string> = {
       "a subpath import": "PACKAGE_IMPORT_NOT_DEFINED",
       "a large package.json": "PACKAGE_PATH_NOT_EXPORTED",
-      "a package.json that is cut off": "INVALID_PACKAGE_CONFIG",
+      // test/aot/runner-suites runs this compiled, and an executable does not report a malformed package.json.
+      "a package.json that is cut off": process.env.AOT_CHILDREN_STARTED
+        ? "MODULE_NOT_FOUND"
+        : "INVALID_PACKAGE_CONFIG",
     };
     for (const [name, files, setup, lookup, runs = true] of cases) {
       test.skipIf(!runs)(name, async () => {

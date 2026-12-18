@@ -1,5 +1,6 @@
 import { afterAll, expect, test } from "bun:test";
 import { bunExe, isWindows, tempDir } from "harness";
+import { symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { commandsIn, envWithoutFalseLeak, helpers } from "./compiled-modules";
 
@@ -610,6 +611,92 @@ test.concurrent(
       const result = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
       expect([how, ...result]).toEqual([how, "thrown 1\n", "", 0]);
     }
+  },
+  120_000,
+);
+
+test.concurrent(
+  "a compiled module that a plugin evicts while a thread holds it is imported with its outcome",
+  async () => {
+    const pause = `for (let i = 0; i < 100; i++) await new Promise(setImmediate);`;
+    using own = tempDir("threads-compiled-replaced", {
+      "main.mjs": `
+        const outcome = load => load().then(it => it.value, error => error.message);
+        const onThread = load => new Thread(() => outcome(load)).asyncJoin();
+        const empty = () => ({ exports: {}, loader: "object" });
+        const addModule = (name = "other", load = empty) => Bun.plugin({ name: "plugin", setup: build => void build.module(name, load) });
+        const member = () => import("./member.mjs");
+        const root = () => import("package/root.mjs");
+        const began = Promise.withResolvers();
+        globalThis.didBegin = began.resolve;
+        async function retry(load, loadOnThread = load) {
+          addModule();
+          await outcome(load);
+          globalThis.isReady = true;
+          return [await onThread(loadOnThread), await outcome(load)];
+        }
+        async function evictWhileLoading(load) {
+          let provide = () => { throw new Error("thrown"); };
+          addModule("package/virtual", () => provide());
+          await outcome(member);
+          await onThread(root);
+          const waits = Promise.withResolvers();
+          provide = () => ((provide = empty), waits.resolve(), began.promise.then(empty));
+          const loaded = onThread(load);
+          await waits.promise;
+          addModule();
+          return [await onThread(root), await loaded];
+        }
+        const ways = {
+          rejects: () => retry(() => import("./rejects.mjs")),
+          throws: () => retry(() => import("./throws.mjs")),
+          async unlinkable() {
+            return (await retry(() => import("./unlinkable.mjs"))).map(message => message.includes("'absent'"));
+          },
+          member: () => evictWhileLoading(member),
+          alias: () => evictWhileLoading(() => import("./imports-alias.mjs")),
+          async requires() {
+            const required = async () => require("package/linked/rejects.mjs");
+            return (await retry(() => import("./rejects.mjs"), required)).map(it => String(it).slice(0, 15));
+          },
+          async importer() {
+            const importer = () => import("package/importer.mjs");
+            await outcome(member);
+            await onThread(root);
+            await onThread(importer);
+            addModule("package/virtual");
+            return Promise.all([outcome(root), began.promise.then(() => outcome(importer))]);
+          },
+        };
+        console.log(...(await ways[process.argv[2]]()));`,
+      "rejects.mjs": `import "package/fails.mjs"; export const value = 1; ${pause} if (!globalThis.never) throw new Error("late");`,
+      "throws.mjs": `import "package/fails.mjs"; export const value = 1; if (!globalThis.never) throw new Error("late");`,
+      "unlinkable.mjs": `import "package/absent.mjs"; import "package/fails.mjs"; export const value = Number("1");`,
+      "member.mjs": `import "package/virtual"; import * as root from "package/root.mjs"; export const value = 1, ofRoot = () => root.value; didBegin(); ${pause}`,
+      "imports-alias.mjs": `import { ofRoot } from "package/linked/member.mjs"; export const value = ofRoot();`,
+      "node_modules/package/root.mjs": `import "../../member.mjs"; ${pause} export const value = 2;`,
+      "node_modules/package/importer.mjs": `import { ofRoot } from "../../member.mjs"; export const value = ofRoot();`,
+      "node_modules/package/absent.mjs": `import "../../unlinkable.mjs"; import { absent } from "./fails.mjs"; export const value = absent;`,
+      "node_modules/package/fails.mjs": `import "./throws.cjs";`,
+      "node_modules/package/throws.cjs": `exports.value = 1; if (!globalThis.isReady) throw new Error("thrown");`,
+    });
+    const [main, outfile] = ["main.mjs", isWindows ? "program.exe" : "program"].map(name => join(String(own), name));
+    if (!(await compileWithPackagesOnDisk(main, outfile, "--compile-in-place"))) return;
+    symlinkSync(String(own), join(String(own), "node_modules/package/linked"), "junction");
+    const printed = {
+      rejects: "late late",
+      throws: "late late",
+      unlinkable: "true true",
+      member: "2 1",
+      alias: "2 2",
+      requires: "require() async late",
+      importer: "2 2",
+    };
+    const results = Object.keys(printed).map(async how => {
+      await using proc = Bun.spawn({ cmd: [outfile, how], cwd: String(own), env: envWithoutFalseLeak, stderr: "pipe" });
+      return await Promise.all([how, proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    });
+    expect(await Promise.all(results)).toEqual(Object.entries(printed).map(([how, line]) => [how, line + "\n", "", 0]));
   },
   120_000,
 );

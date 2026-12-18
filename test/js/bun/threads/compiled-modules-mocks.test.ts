@@ -390,9 +390,16 @@ test.concurrent(
   120_000,
 );
 
-test.concurrent(
-  "the original of a mocked package can require a cycle after a thread has started",
-  async () => {
+test.concurrent.each([
+  ["import", `import { value } from "mocked"; export const copy = value;`, `export { copy } from "library";`],
+  [
+    "export *",
+    `export * from "mocked";`,
+    `import * as all from "library"; export const copy = all.value; export { all };`,
+  ],
+])(
+  "the original of a mocked package can require a cycle after a thread has started: %s",
+  async (_, library, importer) => {
     using tests = tempDir("threads-beside-mock", {
       "main.test.mjs": `
         import { expect, test, vi } from "bun:test";
@@ -401,19 +408,19 @@ test.concurrent(
         globalThis.keep = () => import("library");
         test("require", async () => {
           const [fromDisk] = ["/generated.mjs"].map(name => import.meta.dir + name);
-          writeFileSync(fromDisk, 'export { copy } from "library";');
+          writeFileSync(fromDisk, ${JSON.stringify(importer)});
           await import("mocked");
           new Thread(() => {}).join();
-          let count;
-          globalThis.inOriginal = () => (count = require("./cycle.cjs").count);
-          expect([require(fromDisk).copy, count]).toEqual(["original", 2]);
+          let count, runs = 0;
+          globalThis.inOriginal = () => (runs++, (count = require("./cycle.cjs").count));
+          expect([require(fromDisk).copy, count, runs]).toEqual(["original", 2, 1]);
         }, 60_000);`,
       "cycle.cjs": `exports[globalThis.key ?? "one"] = 1; exports.count = require("./cycle.mjs").count;`,
       "cycle.mjs": `import * as file from "./cycle.cjs"; export const count = Object.keys(file).length;`,
       "node_modules/mocked/package.json": `{ "main": "index.cjs" }`,
       "node_modules/mocked/index.cjs": `globalThis.inOriginal?.(); exports[globalThis.key ?? "value"] = "original";`,
       "node_modules/library/package.json": `{ "main": "index.mjs", "type": "module" }`,
-      "node_modules/library/index.mjs": `import { value } from "mocked"; export const copy = value;`,
+      "node_modules/library/index.mjs": library,
     });
     expect(await run(bunExe(), "test", `--cwd=${tests}`, "--aot", "--useJSThreads")).toMatchObject(
       endOfCompiledTestRun(1),

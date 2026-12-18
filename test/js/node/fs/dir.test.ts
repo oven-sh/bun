@@ -285,9 +285,9 @@ describe("a Dir reads the directory that opendir opened", () => {
   const fixture = path.join(import.meta.dir, "dir-opened-directory-fixture.ts");
 
   /** One case of the fixture, in a process of its own. */
-  async function runCase(name: string, root: string) {
+  async function runCase(name: string, root: string, ...flags: string[]) {
     await using proc = Bun.spawn({
-      cmd: [bunExe(), fixture, name, root],
+      cmd: [bunExe(), ...flags, fixture, name, root],
       env: bunEnv,
       stdout: "pipe",
       stderr: "pipe",
@@ -468,6 +468,26 @@ describe("a Dir reads the directory that opendir opened", () => {
     // Two reads on the thread pool, then two by the caller: each kind of read follows itself and the other.
     while ((entry = seen.length % 4 < 2 ? await dir.read() : dir.readSync()) !== null) seen.push(entry.name);
     expect(seen.sort()).toEqual(Object.keys(tree).sort());
+  });
+
+  // Without a `bufferSize`, a read on the thread pool gives what one read of the operating system gave, and stops
+  // after 32 folders: a program that opens each folder as it gets one has no more than those open at once.
+  // With a `bufferSize` it gives that many entries, as in node.
+  it.skipIf(!isLinux).concurrent("asks the thread pool once for each read of the operating system", async () => {
+    const files: Record<string, string> = {};
+    const folders: Record<string, Record<string, string>> = {};
+    for (let i = 0; i < 100; i++) files[`file-${i}.txt`] = "";
+    for (let i = 0; i < 40; i++) folders[`folder-${i}`] = {};
+    using root = tempDir("dir-pool-reads", { files, folders });
+    const { result, exitCode } = await runCase("pool-reads", String(root), "--expose-internals");
+    expect(result).toEqual({
+      "files": { entries: 100, reads: 1 },
+      "folders": { entries: 40, reads: 2 },
+      // Four reads of 25, and the one that finds the end.
+      "files, bufferSize 25": { entries: 100, reads: 5 },
+      "folders, bufferSize 64": { entries: 40, reads: 1 },
+    });
+    expect(exitCode).toBe(0);
   });
 
   it.skipIf(!isLinux).concurrent("holds one descriptor from the open until the end of the directory", async () => {

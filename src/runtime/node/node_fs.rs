@@ -6184,28 +6184,47 @@ impl NodeFS {
         entries: &mut Vec<T>,
     ) -> Maybe<Listed> {
         let fd = cursor.dir();
-        let (mut room, stops_at_refill) = match limit {
-            ListLimit::None => (usize::MAX, false),
-            ListLimit::Entries(count) => (count, false),
-            ListLimit::Refill { cap } => (cap, true),
+        let (mut room, mut directories, stops_at_refill) = match limit {
+            ListLimit::None => (usize::MAX, usize::MAX, false),
+            ListLimit::Entries(count) => (count, usize::MAX, false),
+            ListLimit::Refill {
+                entries,
+                directories,
+            } => (entries, directories, true),
         };
-        let mut last_name_at = 0;
+        let mut listed_any = false;
         let mut dirent_path = BunString::DEAD;
 
         while room > 0 {
+            // A listing that stops at a refill asks the OS once more only to learn whether the directory has ended, and stops with the first entry of that read.
+            let asks_os = stops_at_refill && !cursor.has_buffered();
             let current = match cursor.next() {
                 Err(err) => return Err(err.with_path(origin.path)),
                 Ok(None) => return Ok(Listed::Ended),
                 Ok(Some(ent)) => ent,
             };
             room -= 1;
-            if stops_at_refill {
-                // The names of one read of the OS lie in one buffer, in the order they are listed.
-                let name_at = current.name.slice().as_ptr().addr();
-                if name_at <= last_name_at {
+            if asks_os && listed_any {
+                room = 0;
+            }
+            listed_any = true;
+
+            // On filesystems that return DT_UNKNOWN (e.g. FUSE, bind mounts),
+            // fall back to lstat to determine the real file kind. NTFS never returns it.
+            let kind = match current.kind() {
+                sys::FileKind::Unknown if T::IS_DIRENT => {
+                    match sys::lstatat(fd, current.name.as_zstr()) {
+                        Ok(st) => sys::kind_from_mode(st.st_mode as Mode),
+                        Err(_) => sys::FileKind::Unknown,
+                    }
+                }
+                kind => kind,
+            };
+            if kind == sys::FileKind::Directory {
+                directories -= 1;
+                if directories == 0 {
                     room = 0;
                 }
-                last_name_at = name_at;
             }
 
             // On Windows, String and Dirent results are made from the UTF-16 names.
@@ -6217,12 +6236,11 @@ impl NodeFS {
                         encoding_to_node(origin.encoding),
                     );
                 }
-                // No lstatat fallback: NTFS never returns DT_UNKNOWN.
                 T::append_entry_w(
                     entries,
                     current.name.slice(),
                     &dirent_path,
-                    current.kind(),
+                    kind,
                     origin.encoding,
                 );
                 continue;
@@ -6235,18 +6253,13 @@ impl NodeFS {
                 );
             }
 
-            let utf8_name = current.name.slice_u8();
-            // On filesystems that return DT_UNKNOWN (e.g. FUSE, bind mounts),
-            // fall back to lstat to determine the real file kind.
-            let kind = if T::IS_DIRENT && current.kind() == sys::FileKind::Unknown {
-                match sys::lstatat(fd, current.name.as_zstr()) {
-                    Ok(st) => sys::kind_from_mode(st.st_mode as Mode),
-                    Err(_) => current.kind(),
-                }
-            } else {
-                current.kind()
-            };
-            T::append_entry(entries, utf8_name, &dirent_path, kind, origin.encoding);
+            T::append_entry(
+                entries,
+                current.name.slice_u8(),
+                &dirent_path,
+                kind,
+                origin.encoding,
+            );
         }
 
         Ok(Listed::More)
@@ -6695,8 +6708,10 @@ impl NodeFS {
 
     /// What a `readSync` lists for a `Dir` without a `bufferSize`, as in node: https://github.com/nodejs/node/blob/v26.3.0/lib/internal/fs/dir.js#L56
     const DIR_ENTRIES_PER_SYNC_READ: usize = 32;
-    /// The most that a job of the pool lists for one. A job for each 32 entries would mostly ask the OS for nothing. One read of the OS can give hundreds, and a program that opens each folder as it is handed one would have that many open.
+    /// The most that a job of the pool lists for one. A job for each 32 entries would mostly ask the OS for nothing, and one read of the OS can give hundreds.
     const DIR_ENTRIES_PER_JOB: usize = 128;
+    /// The most folders among them. A program that opens each folder as it is handed one (`copy` of fs-extra) has the folders of one job open at once, and node hands out 32 entries for a job.
+    const DIR_DIRECTORIES_PER_JOB: usize = 32;
 
     /// The next entries of the directory that `opendir` opened.
     pub(crate) fn dir_read(&mut self, args: &args::DirRead, flavor: Flavor) -> Maybe<ret::DirRead> {
@@ -6743,7 +6758,8 @@ impl NodeFS {
                     (Some(count), _) => ListLimit::Entries(count),
                     (None, Flavor::Sync) => ListLimit::Entries(Self::DIR_ENTRIES_PER_SYNC_READ),
                     (None, Flavor::Async) => ListLimit::Refill {
-                        cap: Self::DIR_ENTRIES_PER_JOB,
+                        entries: Self::DIR_ENTRIES_PER_JOB,
+                        directories: Self::DIR_DIRECTORIES_PER_JOB,
                     },
                 };
                 match Self::list_entries::<T>(cursor, &origin, limit, &mut entries) {
@@ -8590,8 +8606,8 @@ pub(crate) enum ListLimit {
     None,
     /// At most this many entries.
     Entries(usize),
-    /// At most `cap` entries, and none after the first one that it can tell a further read of the OS gave.
-    Refill { cap: usize },
+    /// What one read of the OS gave and is not listed yet, or else one more read of it: at most `entries`, and nothing after the last of `directories` folders.
+    Refill { entries: usize, directories: usize },
 }
 
 /// Where one listing stopped.

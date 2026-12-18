@@ -682,6 +682,11 @@ pub mod dir_iterator {
         pub fn next(&mut self) -> Result<Option<IteratorResult<'_>>> {
             self.state.next(self.dir)
         }
+        /// Whether the last read of the OS still holds records. Without them `next` asks the OS again.
+        #[inline]
+        pub fn has_buffered(&self) -> bool {
+            self.state.index < self.state.end_index
+        }
     }
 
     pub fn iterate(dir: Fd) -> WrappedIterator {

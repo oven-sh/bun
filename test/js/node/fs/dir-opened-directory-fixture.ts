@@ -128,6 +128,30 @@ const cases: Record<string, () => Promise<unknown>> = {
     return out;
   },
 
+  // Run with --expose-internals. `root` has 100 files in `files` and 40 folders in `folders`.
+  // How many times a `for await` over each asks the thread pool for entries.
+  async "pool-reads"() {
+    const binding = require("internal/fs/binding");
+    const dirRead = binding.dirRead;
+    let reads = 0;
+    binding.dirRead = function (this: unknown, ...args: unknown[]) {
+      reads++;
+      return dirRead.apply(this, args);
+    };
+    const iterate = async (name: string, options?: fs.OpenDirOptions) => {
+      reads = 0;
+      let entries = 0;
+      for await (const _ of await fs.promises.opendir(path.join(root, name), options)) entries++;
+      return { entries, reads };
+    };
+    return {
+      "files": await iterate("files"),
+      "folders": await iterate("folders"),
+      "files, bufferSize 25": await iterate("files", { bufferSize: 25 }),
+      "folders, bufferSize 64": await iterate("folders", { bufferSize: 64 }),
+    };
+  },
+
   async "collected-while-open"() {
     const warnings: string[] = [];
     process.on("warning", warning => warnings.push(`${warning.name}: ${warning.message}`));

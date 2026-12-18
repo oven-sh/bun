@@ -100,13 +100,26 @@ fn set_range_value_masks(masks: &mut [usize], range: Range, value: bool) {
 /// This set is good for sets with a small size, but may generate
 /// inefficient code for larger sets, especially in debug mode.
 ///
-// Backed by `usize`; requires `SIZE <= usize::BITS` (misuse surfaces via
-// `FULL_MASK` saturation + debug asserts).
+/// `SIZE` must fit in one `usize`. [`ArrayBitSet`] holds more.
+///
+/// ```
+/// bun_collections::IntegerBitSet::<64>::init_empty();
+/// ```
+///
+/// ```compile_fail,E0080
+/// bun_collections::IntegerBitSet::<65>::init_empty();
+/// ```
+///
+/// The field is private, so a literal cannot skip that check:
+///
+/// ```compile_fail,E0451
+/// let _ = bun_collections::IntegerBitSet::<3> { mask: 0 };
+/// ```
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct IntegerBitSet<const SIZE: usize> {
     /// The bit mask, as a single integer
-    pub mask: usize,
+    mask: usize,
 }
 
 impl<const SIZE: usize> IntegerBitSet<SIZE> {
@@ -114,9 +127,7 @@ impl<const SIZE: usize> IntegerBitSet<SIZE> {
     pub(crate) const BIT_LENGTH: usize = SIZE;
 
     const FULL_MASK: usize = if SIZE as u32 >= usize::BITS {
-        // SIZE > usize::BITS is a caller error (use ArrayBitSet); saturating
-        // here avoids a const-eval shift-overflow at monomorphization time so
-        // the misuse surfaces as a runtime debug_assert instead.
+        // `SIZE == usize::BITS`: `1 << SIZE` overflows.
         usize::MAX
     } else {
         (1usize << (SIZE as u32)) - 1
@@ -124,6 +135,12 @@ impl<const SIZE: usize> IntegerBitSet<SIZE> {
 
     /// Creates a bit set with no elements present.
     pub const fn init_empty() -> Self {
+        const {
+            assert!(
+                SIZE <= usize::BITS as usize,
+                "IntegerBitSet: SIZE must fit in one usize (use ArrayBitSet)"
+            )
+        };
         Self { mask: 0 }
     }
 
@@ -287,12 +304,26 @@ impl ByteSet {
 /// A bit set with static size, which is backed by an array of usize.
 /// This set is good for sets with a larger size, but may use
 /// more bytes than necessary if your set is small.
+///
+/// `NUM_MASKS` must be `num_masks_for(SIZE)`:
+///
+/// ```
+/// bun_collections::bit_set::ArrayBitSet::<65, 2>::init_empty();
+/// ```
+///
+/// ```compile_fail,E0080
+/// bun_collections::bit_set::ArrayBitSet::<65, 1>::init_empty();
+/// ```
+///
+/// ```compile_fail,E0080
+/// bun_collections::bit_set::ArrayBitSet::<64, 2>::init_empty();
+/// ```
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ArrayBitSet<const SIZE: usize, const NUM_MASKS: usize> {
     /// The bit masks, ordered with lower indices first.
     /// Padding bits at the end are undefined.
-    pub(crate) masks: [usize; NUM_MASKS],
+    masks: [usize; NUM_MASKS],
 }
 
 impl<const SIZE: usize, const NUM_MASKS: usize> ArrayBitSet<SIZE, NUM_MASKS> {
@@ -307,11 +338,6 @@ impl<const SIZE: usize, const NUM_MASKS: usize> ArrayBitSet<SIZE, NUM_MASKS> {
 
     // bits in one mask
     const MASK_LEN: u32 = usize::BITS;
-    // total number of masks
-    const _ASSERT: () = assert!(
-        NUM_MASKS == num_masks_for(SIZE),
-        "ArrayBitSet: NUM_MASKS must equal num_masks_for(SIZE)"
-    );
     // padding bits in the last mask (may be 0)
     const LAST_PAD_BITS: u32 = (Self::MASK_LEN as usize * NUM_MASKS - SIZE) as u32;
     /// Mask of valid bits in the last mask.
@@ -321,6 +347,12 @@ impl<const SIZE: usize, const NUM_MASKS: usize> ArrayBitSet<SIZE, NUM_MASKS> {
 
     /// Creates a bit set with no elements present.
     pub const fn init_empty() -> Self {
+        const {
+            assert!(
+                NUM_MASKS == num_masks_for(SIZE),
+                "ArrayBitSet: NUM_MASKS must equal num_masks_for(SIZE)"
+            )
+        };
         Self {
             masks: [0usize; NUM_MASKS],
         }

@@ -1175,7 +1175,23 @@ fn fetch_impl(
                         break 'use_sendfile;
                     };
 
-                    let (blob_offset, original_size) = blob::part_of_file(body.blob());
+                    let (_, original_size) = blob::part_of_file(body.blob());
+                    let blob_offset = match blob::start_of_stream(body.blob()) {
+                        Some(offset) => offset,
+                        None => {
+                            let fd = opened_file.fd();
+                            let Ok(position) = bun_sys::lseek(fd, 0, libc::SEEK_CUR) else {
+                                break 'use_sendfile;
+                            };
+                            // sendfile() gets an offset and doesn't move the descriptor. A small body, which is read here, does.
+                            let position = position as blob::SizeType;
+                            let end = position.saturating_add(original_size).min(stat_size);
+                            if position < end && bun_sys::set_file_offset(fd, end).is_err() {
+                                break 'use_sendfile;
+                            }
+                            position
+                        }
+                    };
 
                     // `http::SendFile` fields are `usize`; blob sizes/offsets
                     // are `blob::SizeType` (u64) — hence the `as usize` casts.
@@ -1211,7 +1227,7 @@ fn fetch_impl(
             // TODO: make this async + lazy
             let (_, blob_size) = blob::part_of_file(body.blob());
             let path = PathOrFileDescriptor::Fd(opened_file.fd());
-            let res = blob::read_part(path, blob::own_place(body.blob()), blob_size);
+            let res = blob::read_part(path, blob::start_of_stream(body.blob()), blob_size);
 
             // Eagerly close before constructing the (potentially large) JS result.
             drop(opened_file);

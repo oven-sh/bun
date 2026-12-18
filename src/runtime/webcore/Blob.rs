@@ -4396,7 +4396,8 @@ pub(crate) fn own_place(blob: &Blob) -> Option<SizeType> {
     (has_place && !(is_stdin(blob) && offset == 0)).then_some(offset)
 }
 
-/// `own_place` for a stream. Every stream of a whole descriptor has the whole file, so that a server can send it again. Only stdin goes on.
+/// `own_place` for a stream or the body of a request. Each has the whole file of a whole descriptor, so that it can be sent again. Only stdin
+/// goes on.
 pub(crate) fn start_of_stream(blob: &Blob) -> Option<SizeType> {
     match is_stdin(blob) {
         true => own_place(blob),

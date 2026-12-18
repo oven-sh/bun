@@ -9,6 +9,7 @@ import {
   readdirSync,
   readFileSync,
   readlinkSync,
+  readSync,
   realpathSync,
   truncateSync,
 } from "node:fs";
@@ -364,6 +365,52 @@ describe.skipIf(!isPosix)("fetch() closes the file behind a Bun.file() body", ()
 });
 
 // On Windows the body is read through libuv, which needs a C runtime descriptor for the duplicated handle.
+// A small body is read into memory, a large one goes to sendfile().
+describe.each([100, 100_000])("a file descriptor as a body of %d bytes", size => {
+  const contents = Array.from({ length: size / 10 }, (_, i) => String(i).padStart(10)).join("");
+  const echo = () => Bun.serve({ port: 0, fetch: async req => new Response(await req.text()) });
+
+  test("is sent whole each time, and the descriptor stays where it is", async () => {
+    using dir = tempDir("fetch-file-fd-position", { "body.txt": contents });
+    await using server = echo();
+    const upload = async (body: Blob) => await (await fetch(server.url, { method: "POST", body })).text();
+    const fd = openSync(join(String(dir), "body.txt"), "r");
+    try {
+      const next = Buffer.alloc(10);
+      expect([readSync(fd, next), next.toString()]).toEqual([10, contents.slice(0, 10)]);
+      for (let i = 0; i < 2; i++) expect((await upload(Bun.file(fd))) === contents).toBe(true);
+      expect((await upload(Bun.file(fd).slice(20))) === contents.slice(20)).toBe(true);
+      expect([readSync(fd, next), next.toString()]).toEqual([10, contents.slice(10, 20)]);
+    } finally {
+      closeSync(fd);
+    }
+  });
+
+  test.each(["Bun.stdin", "Bun.file(0)"])("goes on from where stdin stands: %s", async stdin => {
+    using dir = tempDir("fetch-stdin-position", { "body.txt": contents });
+    await using server = echo();
+    const script = `
+      const upload = async () => await (await fetch(process.argv[1], { method: "POST", body: ${stdin} })).text();
+      console.log(JSON.stringify([await upload(), await upload()]));
+    `;
+    const fd = openSync(join(String(dir), "body.txt"), "r");
+    try {
+      expect(readSync(fd, Buffer.alloc(10))).toBe(10);
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "-e", script, server.url.href],
+        env: bunEnv,
+        stdin: fd,
+        stderr: "inherit",
+      });
+      const [first, second] = await proc.stdout.json();
+      expect([first === contents.slice(10), second]).toEqual([true, ""]);
+      expect(await proc.exited).toBe(0);
+    } finally {
+      closeSync(fd);
+    }
+  });
+});
+
 test("fetch() releases the descriptor it duplicates for a Bun.file(fd) body", async () => {
   using dir = tempDir("fetch-file-fd-released", { "body.txt": "hello" });
   const path = join(String(dir), "body.txt");

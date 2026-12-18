@@ -135,6 +135,8 @@ pub(crate) struct TestRunner {
     pub(crate) filter_regex: Option<&'static RegularExpression>,
 
     pub(crate) unhandled_errors_between_tests: Cell<u32>,
+    /// A worker of `--parallel` runs its event loop while it waits for the next file.
+    pub(crate) errors_of_threads_between_files: Cell<u32>,
     pub(crate) summary: Cell<Summary>,
 
     /// Set once any `node:test` registration API is called; gates `process.on('exit')` dispatch at the end of the run.
@@ -650,6 +652,10 @@ pub(crate) mod on_unhandled_rejection {
                 current_state_data,
             );
             return;
+        }
+
+        if jsc_vm.may_be_reporting_for_js_thread() && let Some(runner) = Jest::runner() {
+            runner.errors_of_threads_between_files.update(|errors| errors + 1);
         }
 
         // SAFETY: `on_unhandled_rejection_exception_list` is either None or a

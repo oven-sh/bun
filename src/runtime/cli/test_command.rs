@@ -2732,6 +2732,7 @@ impl TestCommand {
                 vi_config: Cell::default(),
                 vi_config_of_preload: Cell::default(),
                 unhandled_errors_between_tests: Cell::new(0),
+                errors_of_threads_between_files: Cell::new(0),
                 summary: Cell::default(),
                 node_test_used: Cell::new(false),
                 environment_is_left: Cell::new(false),
@@ -3661,15 +3662,15 @@ impl TestCommand {
         Ok(())
     }
 
-    pub(crate) fn swap_global(reporter: &CommandLineReporter, vm: &VirtualMachine) {
+    /// True if it has closed a server or a socket, which can make a Thread fail.
+    pub(crate) fn swap_global(reporter: &CommandLineReporter, vm: &VirtualMachine) -> bool {
         let sweep = crate::jsc_hooks::stop_active_handles_for_test_isolation(vm);
+        let has_closed_any = sweep != bun_jsc::virtual_machine::SweepResult::Idle;
         vm.swap_global_for_test_isolation();
-        // Otherwise it can have failed because its server or socket was closed just now.
-        if vm.take_late_failure_of_js_thread()
-            && matches!(sweep, bun_jsc::virtual_machine::SweepResult::Idle)
-        {
+        if vm.take_late_failure_of_js_thread() && !has_closed_any {
             (reporter.jest.unhandled_errors_between_tests).update(|errors| errors + 1);
         }
+        has_closed_any
     }
 
     fn run_event_loop_for_watch(vm: &VirtualMachine) {
@@ -4055,6 +4056,10 @@ impl TestCommand {
                 // here since such a file already failed. Opt-in; one file per process.
                 if should_drain_event_loop() {
                     vm.on_before_exit();
+                }
+                // A worker that keeps its Threads waits when it shuts down.
+                if !next_load_shares_global || (is_last && reporter.worker.get().is_none()) {
+                    vm.wait_for_turns_of_js_threads(reporter.has_failures());
                 }
                 (reporter.jest).with_snapshots(|snapshots| snapshots.remove_obsolete(&buntest));
             }

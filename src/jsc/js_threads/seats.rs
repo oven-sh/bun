@@ -34,7 +34,7 @@ unsafe extern "C" {
     fn Bun__JSThreads__ring(mailbox: NonNull<c_void>);
     safe fn Bun__JSThreads__switchContext(vm: &VM, from: u32, to: u32);
     safe fn Bun__JSThreads__trySetTimerOfVM(vm: &VM, seconds: f64) -> bool;
-    safe fn Bun__JSThreads__createEmptyTask() -> crate::cpp_task::CppTask;
+    pub(super) safe fn Bun__JSThreads__createEmptyTask() -> crate::cpp_task::CppTask;
     #[cfg(not(windows))]
     safe fn Bun__JSThreads__callWhenReadable(descriptor: i32, function: extern "C" fn(i32));
     safe fn uws_create_unopened_loop() -> &'static ThreadLoop;

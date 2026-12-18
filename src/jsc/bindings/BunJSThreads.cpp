@@ -582,6 +582,11 @@ extern "C" void Bun__JSThreads__keepTurnsOfSenders(VM* vm)
     callRemovable<RemovableFeature::Threads, RemovedFeatureStub::Abort, DeferredErrors::keepTurnsOfSenders>(*vm);
 }
 
+extern "C" uint32_t Bun__JSThreads__errorDeadline()
+{
+    return Options::jsThreadErrorDeadline();
+}
+
 extern "C" void Bun__JSThreads__reportAllFailures(VM* vm)
 {
     callRemovable<RemovableFeature::Threads, RemovedFeatureStub::Abort, ThreadScheduler::reportAllFailures>(*vm);

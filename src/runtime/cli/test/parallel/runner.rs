@@ -435,6 +435,8 @@ pub(crate) struct CoordinatorLink {
     frame: Cell<Frame>,
     /// The coordinator-assigned index of the file currently being executed.
     file_idx: Cell<u32>,
+    /// The isolation of the last file has ended its Threads, or closed what they can be using.
+    may_have_made_threads_fail: Cell<bool>,
 }
 
 impl CoordinatorLink {
@@ -445,6 +447,17 @@ impl CoordinatorLink {
             fill(frame);
             self.channel.send(frame.finish());
         });
+    }
+
+    fn emit_late_errors(&self, reporter: &CommandLineReporter) {
+        let count = reporter.jest.errors_of_threads_between_files.take();
+        if count > 0 && !self.may_have_made_threads_fail.get() {
+            Output::flush();
+            self.emit(frame::Kind::LateErrors, |wf| {
+                wf.u32(self.file_idx.get());
+                wf.u32(count);
+            });
+        }
     }
 }
 
@@ -571,6 +584,7 @@ fn run_files(
     let mut commands = Commands::default();
     let mut files_run = 0;
     while let Some(mut run) = commands.wait_for_run(&link.channel, vm) {
+        link.emit_late_errors(reporter);
         let (idx, path, first_loads) = (run.u32(), run.str(), run.str());
         let is_growth_written = run.u32() != 0;
         if files_run == 0 {
@@ -598,7 +612,9 @@ fn run_files(
             test_command::handle_top_level_test_error_before_javascript_start(&err);
         }
         if vm.test_isolation_enabled.get() {
-            TestCommand::swap_global(reporter, vm);
+            let has_closed_any = TestCommand::swap_global(reporter, vm);
+            link.may_have_made_threads_fail
+                .set(has_closed_any || !vm.test_isolation_state.shares_global.get());
             reporter
                 .jest
                 .bun_test_root
@@ -611,6 +627,7 @@ fn run_files(
         reporter.jest.default_timeout_override.set(u32::MAX);
         running.emit_done(link, reporter, vm);
     }
+    link.emit_late_errors(reporter);
     files_run
 }
 
@@ -755,6 +772,10 @@ pub(crate) fn run_as_worker(
     }
 
     worker_flush_aggregates(reporter, vm, &ctx.test_options.coverage, link);
+    if !link.may_have_made_threads_fail.get() {
+        vm.run_with_api_lock(|| vm.end_test_run_for_js_threads());
+        link.emit_late_errors(reporter);
+    }
     // Drain backpressure-buffered frames so the coordinator sees repeat_bufs / coverage_file.
     let channel = &link.channel;
     vm.run_with_api_lock(|| tick_until(vm, || !channel.has_pending_writes() || channel.done.get()));

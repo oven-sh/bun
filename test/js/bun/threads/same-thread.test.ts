@@ -1422,6 +1422,73 @@ describe.concurrent.each(["--isolate", "--parallel=2"])("when %s ends the Thread
   });
 });
 
+const testModes = ["", "--isolate", "--parallel=2", "--parallel=2 --no-isolate", "--parallel=2 --isolate=modules"];
+describe.concurrent.each(testModes)("the end of bun test %s", flags => {
+  async function runFiles(first: string, last: string, env = {}) {
+    const start = `
+      const state = { isReady: 0, hasEnded: 0 };
+      const open = key => (Atomics.store(state, key, 1), Atomics.notify(state, key));
+      const wait = key => Atomics.wait(state, key, 0);
+      const fail = () => { throw new Error("lea" + "ked"); };
+      const { promise, resolve } = Promise.withResolvers();
+      const receive = then => (new Thread(() => [promise.then(then), open("isReady")][0]), wait("isReady"));
+      afterAll(() => open("hasEnded"));
+      test("empty", () => {});`;
+    using dir = tempDir("threads-same-thread", { "a.test.js": start + first, "b.test.js": start + last });
+    const [report, ...files] = ["junit.xml", "a.test.js", "b.test.js"].map(name => join(String(dir), name));
+    const options = [...flags.split(" ").filter(Boolean), "--reporter=junit", "--reporter-outfile=" + report];
+    const result = await run([bunExe(), "test", "--useJSThreads", ...options, ...files], {
+      ...env,
+      BUN_TEST_PARALLEL_SCALE_MS: "1000000",
+    });
+    return { ...result, isInReport: (await Bun.file(report).text()).includes("<failure") };
+  }
+  // Only a socket links the turn to the test. Nothing tells a Thread that the run is ending, hence the sleep.
+  const afterAnswer = (rest: string) => `test("own", async () => {
+    new Thread(() => {
+      const socket = { data() {}, open(it) { it.write("x"), it.flush(), wait("hasEnded"), Bun.sleepSync(100); ${rest}; } };
+      state.port = Bun.listen({ hostname: "127.0.0.1", port: 0, socket }).port;
+      open("isReady");
+    });
+    wait("isReady");
+    (await new Promise(data => Bun.connect({ hostname: "127.0.0.1", port: state.port, socket: { data } }))).terminate();
+  });`;
+  const failed = { stderr: expect.stringContaining("error: leaked"), exitCode: 1, isInReport: true };
+
+  test.each(["Promise.try(fail)", "process.nextTick(fail)"])("waits for a turn that ends with %s", async rest => {
+    expect(await runFiles("", afterAnswer(rest), noDeadline)).toMatchObject(failed);
+  });
+
+  test("waits for a turn of an earlier file", async () => {
+    expect(await runFiles(afterAnswer("Promise.try(fail)"), "", noDeadline)).toMatchObject(failed);
+  });
+
+  test.each(["for (;;);", `Atomics.wait({ x: 0 }, "x", 0)`, "Promise.try(fail).catch(() => {})"])(
+    "passes after %s",
+    async rest => {
+      expect(await runFiles("", afterAnswer(rest))).toMatchObject({
+        stderr: expect.not.stringMatching(/^(warn|error):/m),
+        exitCode: 0,
+      });
+    },
+  );
+
+  // A file is slow if it waits for over 100 ms. The second sleep outlasts the end of the run, which has no signal.
+  test("waits for a callback after a slow file", async () => {
+    const slow = "receive(() => Bun.sleepSync(300)), resolve();";
+    const last = `test("own", () => (receive(() => (Bun.sleepSync(100), fail())), resolve()));`;
+    expect(await runFiles(slow, last, noDeadline)).toMatchObject(failed);
+  });
+
+  // The exit has to come after the file's end and before that of the wait, which takes 2 seconds here.
+  test.if(flags === "--isolate")("does not let that turn skip the other files", async () => {
+    const env = { BUN_JSC_jsThreadErrorDeadline: "8000" };
+    expect(
+      await runFiles(afterAnswer("Bun.sleepSync(900), process.exit(0)"), `test("next", fail);`, env),
+    ).toMatchObject(failed);
+  });
+});
+
 describe.concurrent.each(["process", "Worker"])("a %s that runs out of work reports", group => {
   test.each([
     // Nothing tells the Thread that the root has tried to end, hence the timeout.

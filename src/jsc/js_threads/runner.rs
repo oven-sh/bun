@@ -7,7 +7,7 @@
 use core::cell::Cell;
 use core::ffi::{c_int, c_void};
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -64,6 +64,7 @@ unsafe extern "C" {
     safe fn Bun__JSThreads__warnOfErrorsOfWorkers(vm: &VM) -> bool;
     safe fn Bun__JSThreads__mayBeReportingForThread(vm: &VM) -> bool;
     pub safe fn Bun__JSThreads__keepTurnsOfSenders(vm: &VM);
+    safe fn Bun__JSThreads__errorDeadline() -> u32;
     safe fn Bun__JSThreads__reportAllFailures(vm: &VM);
     safe fn Bun__JSThreads__willEndLastTestFile(vm: &VM);
     safe fn Bun__JSThreads__didEndTestFile(vm: &VM, was_slow: bool, was_last: bool);
@@ -115,6 +116,10 @@ pub struct Group {
     is_root_exiting: AtomicBool,
     errors_for_test_runner: Guarded<Vec<SharedError>>,
     is_reporting_for_thread: AtomicBool,
+    /// Only under `bun test`. Each knows its index.
+    running_loops: Guarded<Vec<Arc<RunningLoop>>>,
+    /// The Threads only still run because `bun test` waits for their errors. An exit would skip its summary or its other files.
+    holds_exits: AtomicBool,
     extra_ticks_of_root: AtomicU8,
     has_failed_with_realm: AtomicBool,
     /// The waits of dormant Threads that have something unref'd, which can still wake them.
@@ -194,6 +199,8 @@ impl Group {
             wakers_of_heirs: Arc::new(()),
             errors_for_test_runner: Guarded::default(),
             is_reporting_for_thread: AtomicBool::new(false),
+            running_loops: Guarded::default(),
+            holds_exits: AtomicBool::new(false),
             extra_ticks_of_root: AtomicU8::new(0),
             has_failed_with_realm: AtomicBool::new(false),
         }
@@ -411,6 +418,57 @@ impl VirtualMachine {
         })
     }
 
+    /// Before `bun test` ends the Threads. One that has answered a test through a socket only finds its errors at the end of that turn.
+    pub fn wait_for_turns_of_js_threads(&self, has_run_failed: bool) {
+        // `terminate_js_threads` has to find them still dormant.
+        let Some(group) = self
+            .js_thread_group()
+            .filter(|_| !Bun__JSThreads__areAllDormant(self.jsc_vm()))
+        else {
+            return;
+        };
+        self.keeping_failure_of_test_run(has_run_failed, &|| {
+            let loops: Vec<_> = (group.running_loops.lock().iter())
+                .inspect(|it| it.is_awaited.store(true, Ordering::SeqCst))
+                .cloned()
+                .collect();
+            if loops.is_empty() {
+                return false;
+            }
+            group.holds_exits.store(true, Ordering::SeqCst);
+            for it in &loops {
+                it.owner
+                    .post::<CppTask>(seats::Bun__JSThreads__createEmptyTask());
+            }
+            // Each isolated file that leaves a blocked Thread takes that long.
+            let patience = Duration::from_millis(Bun__JSThreads__errorDeadline().into()) / 4;
+            wait_until(patience, &|| {
+                !self.script_allowed()
+                    || !loops.iter().any(|it| it.is_awaited.load(Ordering::SeqCst))
+            });
+            // Failures come as tasks, but so does what the tests have abandoned.
+            if self.script_allowed() && self.may_earlier_error_of_js_thread_come() {
+                self.event_loop().tick();
+            }
+            false
+        });
+    }
+
+    /// For a worker of `bun test --parallel` that has learnt which file was its last.
+    pub fn end_test_run_for_js_threads(&self) {
+        let Some(group) = self.js_thread_group() else {
+            return;
+        };
+        group.holds_exits.store(true, Ordering::SeqCst);
+        // What a last file has left would not be waited for again.
+        Bun__JSThreads__didEndTestFile(self.jsc_vm(), false, false);
+        self.finish_reactions_of_js_threads(true, &|| false);
+        self.wait_for_turns_of_js_threads(false);
+        while_reporting_for_thread(self, &|| {
+            self.end_test_file_for_js_threads(true, false, &|| false)
+        });
+    }
+
     /// After a file's last test. On one thread, these reactions would have run as its microtasks.
     pub fn finish_reactions_of_js_threads(&self, is_last: bool, has_run_failed: &dyn Fn() -> bool) {
         if self.js_thread_group().is_none() {
@@ -549,6 +607,7 @@ impl VirtualMachine {
             Bun__JSThreads__endDormant(self.jsc_vm());
             super::alarms::cancel_all(self);
             Bun__JSThreads__terminateAndWait(self.jsc_vm());
+            group.holds_exits.store(false, Ordering::SeqCst);
             Bun__JSThreads__warnOfDeferredErrors(self.jsc_vm(), true);
             // A Thread can have ended by itself meanwhile.
             super::alarms::cancel_all(self);
@@ -688,6 +747,14 @@ fn report_at_exit(vm: &VirtualMachine, report: &dyn Fn()) {
 /// For `process.exit()`, which errors that have been put off for other threads get ahead of.
 // HOST_EXPORT(Bun__JSThreads__takeTurnToExit, c)
 pub fn take_turn_to_exit_on_request(vm: &VirtualMachine) -> bool {
+    if vm.is_js_thread()
+        && vm
+            .js_thread_group()
+            .is_some_and(|group| group.holds_exits.load(Ordering::SeqCst))
+        && wait_until(Duration::from_secs(10), &|| !vm.script_allowed())
+    {
+        return false;
+    }
     if vm.js_thread_group().is_some() && !vm.is_handling_uncaught_exception.get() {
         report_at_exit(vm, &|| vm.judge_deferred_errors());
     }
@@ -1127,9 +1194,10 @@ impl StateSetAside {
 
 // HOST_EXPORT(Bun__JSThreads__runEventLoop, c)
 pub fn run_until_thread_ends(vm: &VirtualMachine) {
+    let listed = ListedLoop::if_in_test(vm);
     vm.event_loop().entered_event_loop_count.set(0);
     loop {
-        run_event_loop(vm);
+        run_event_loop(vm, listed.as_ref());
         if threads_end_without_closing(vm) {
             // Each counts in this seat, and the teardown of the VM only has the first.
             (runtime_hooks().cancel_timers)(vm, None);
@@ -1142,7 +1210,7 @@ pub fn run_until_thread_ends(vm: &VirtualMachine) {
             loop_.inc();
             vm.auto_tick_active();
             loop_.dec();
-            run_event_loop(vm);
+            run_event_loop(vm, listed.as_ref());
             close_what_is_left(vm);
         }
         if !vm.script_allowed() {
@@ -1256,10 +1324,60 @@ fn may_take_extra_tick(taken: u8) -> bool {
     taken < MOST_EXTRA_TICKS
 }
 
-fn run_event_loop(vm: &VirtualMachine) {
+/// The event loop of a Thread, for `wait_for_turns_of_js_threads`.
+struct RunningLoop {
+    owner: Owner,
+    /// Under the lock of `running_loops`.
+    index: AtomicUsize,
+    is_awaited: AtomicBool,
+}
+
+struct ListedLoop<'a>(&'a Group, Arc<RunningLoop>);
+
+impl<'a> ListedLoop<'a> {
+    fn if_in_test(vm: &'a VirtualMachine) -> Option<Self> {
+        let group = vm.js_thread_group()?;
+        if !isBunTest.load(Ordering::Relaxed) || !group.root_is_main_thread {
+            return None;
+        }
+        let owner = Owner {
+            vm: vm.handle_ref().clone(),
+            id: seats::owner(),
+        };
+        let mut loops = group.running_loops.lock();
+        let running = Arc::new(RunningLoop {
+            owner,
+            index: loops.len().into(),
+            is_awaited: false.into(),
+        });
+        loops.push(Arc::clone(&running));
+        Some(Self(group, running))
+    }
+
+    fn did_end_turn(&self) {
+        self.1.is_awaited.store(false, Ordering::SeqCst);
+    }
+}
+
+impl Drop for ListedLoop<'_> {
+    fn drop(&mut self) {
+        let mut loops = self.0.running_loops.lock();
+        let index = self.1.index.load(Ordering::Relaxed);
+        loops.swap_remove(index);
+        if let Some(moved) = loops.get(index) {
+            moved.index.store(index, Ordering::Relaxed);
+        }
+        self.did_end_turn();
+    }
+}
+
+fn run_event_loop(vm: &VirtualMachine, listed: Option<&ListedLoop<'_>>) {
     let mut extra_ticks = 0;
     while vm.script_allowed() {
         vm.tick();
+        if let Some(listed) = listed {
+            listed.did_end_turn();
+        }
         if !vm.script_allowed() {
             break;
         }

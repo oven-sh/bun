@@ -36,6 +36,8 @@ pub(crate) enum Kind {
     CoverageFile,
     /// str line — one write to a read-only built-in that failed in a file that ran compiled, sent ahead of the file's FileDone
     RefusedChange,
+    /// u32 file_idx, u32 count — errors of Threads that the worker has printed since that file ended
+    LateErrors,
 }
 
 impl TryFrom<u8> for Kind {

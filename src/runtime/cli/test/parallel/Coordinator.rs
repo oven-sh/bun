@@ -500,6 +500,16 @@ impl<'a> Coordinator<'a> {
             frame::Kind::RefusedChange => {
                 crate::cli::run_compiled::add_refused_change(rd.str().to_vec());
             }
+            frame::Kind::LateErrors => {
+                if let Some(file) = self.test_records.get_mut(rd.u32() as usize) {
+                    file.unfinished.get_or_insert((
+                        "(unhandled error)",
+                        "a Thread had an error after this file ended",
+                    ));
+                }
+                (self.reporter.jest.unhandled_errors_between_tests)
+                    .update(|n| n.saturating_add(rd.u32()));
+            }
             frame::Kind::Run | frame::Kind::Shutdown => {}
         }
     }

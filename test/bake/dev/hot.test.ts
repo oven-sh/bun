@@ -445,6 +445,44 @@ for (const [file, code, text] of [
     });
   }
 }
+devTest("the page has only the text of a file that is also code", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import copy from "./mid";
+      console.log(copy);
+      globalThis.later = () => import("./a");
+      import.meta.hot.accept();
+    `,
+    "mid.ts": `import text from "./a.ts" with { type: "text" }; export default text + "";`,
+    "a.ts": `1`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("1");
+    await dev.write("a.ts", `2`);
+    await c.expectMessage("2");
+  },
+});
+devTest("a boundary that accepts a file with two modules doesn't run again", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import "./a";
+      import "./a.ts" with { type: "text" };
+      console.log("ran");
+      import.meta.hot.accept("./a.ts", () => console.log("accepted"));
+      import.meta.hot.accept();
+    `,
+    "a.ts": `1`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("ran");
+    await dev.write("a.ts", `2`);
+    await c.expectMessage("accepted");
+  },
+});
 for (const [accept, ...saved] of [
   [``, "other.ts", "dep.ts", "a.txt"],
   [`import.meta.hot.accept("./a.txt", () => {});`, "a.txt", "dep.ts", "copy.ts"],

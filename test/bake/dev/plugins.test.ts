@@ -549,6 +549,118 @@ devTest("a page links a data file that onLoad gives its own loader", {
     expect(await dev.fetch("/").text()).toInclude(`<link rel="manifest" href="manifest.json">`);
   },
 });
+{
+  const typed = `"./a.sfc" with { type: "text" }`;
+  const accept = `import.meta.hot.accept();`;
+  const plugin = `{
+    name: "a",
+    setup(build) {
+      build.onLoad({ filter: /a[.]sfc$/ }, async args => ({ contents: await Bun.file(args.path).text(), loader: "js" }));
+    },
+  }`;
+  for (const [name, files, saved = "a.sfc"] of [
+    ["the boundary imports both", { "index.ts": `import "./a.sfc"; import n from ${typed}; console.log(n);` }],
+    [
+      "two boundaries import each other",
+      {
+        "index.ts": `import n from "./mid"; import "./a.sfc"; console.log(n);`,
+        "mid.ts": `import "./index"; import n from ${typed}; export default +n; ${accept}`,
+      },
+    ],
+    [
+      "a boundary depends on the one that ran before it",
+      {
+        "index.ts": `import "./first"; import "./second";`,
+        "first.ts": `import n from "./typed"; globalThis.n = n; ${accept}`,
+        "second.ts": `import "./plain"; console.log(globalThis.n); ${accept}`,
+        "typed.ts": `export { default } from ${typed};`,
+        "plain.ts": `export { default } from "./a.sfc";`,
+      },
+    ],
+    [
+      "they are the boundaries of another file",
+      {
+        "index.ts": `import ${typed}; import "./dep"; import n from "./a.sfc"; console.log(n);`,
+        "a.sfc": `import n from "./dep"; export default +n; ${accept}`,
+        "dep.ts": `export default 1;`,
+      },
+      "dep.ts",
+    ],
+  ] as [string, Record<string, string>, string?][]) {
+    devTest(`onLoad makes code of two modules of a file, and ${name}`, {
+      files: {
+        "bunfig.toml": `
+          [serve.static]
+          plugins = ["./plugin.ts"]
+        `,
+        "plugin.ts": `export default ${plugin};`,
+        "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+        "a.sfc": `export default 1;`,
+        ...files,
+        "index.ts": files["index.ts"] + accept,
+      },
+      async test(dev) {
+        await using c = await dev.client("/");
+        await c.expectMessage(1);
+        await dev.write(saved, `export default 2;`);
+        await c.expectMessage(2);
+      },
+    });
+  }
+  devTest("server: a load that failed doesn't decide the order of the importers of a file", {
+    framework: minimalFramework,
+    pluginFile: `export default [${plugin}];`,
+    files: {
+      "routes/index.ts": `export { default } from "../page";`,
+      "page.ts": `import "./broken"; import "./a.sfc"; export default () => {};`,
+      "broken.ts": `import "./page"; throw new Error("broken");`,
+      "plain.ts": `export { default } from "./a.sfc";`,
+      "mid.ts": `import n from ${typed}; export default n + ""; ${accept}`,
+      "a.sfc": `export default 1;`,
+    },
+    async test(dev) {
+      expect((await dev.fetch("/")).status).toBe(500);
+      await dev.write(
+        "page.ts",
+        `import "./plain"; import n from "./mid"; const copy = n; export default () => new Response(copy); ${accept}`,
+      );
+      await dev.fetch("/").equals("1");
+      await dev.write("a.sfc", `export default 2;`);
+      await dev.fetch("/").equals("2");
+    },
+  });
+}
+devTest("onLoad gets the pluginData of each module of a file that changed", {
+  framework: minimalFramework,
+  pluginFile: `
+    const path = require("node:path").join(import.meta.dir, "a.json");
+    export default [
+      {
+        name: "a",
+        setup(build) {
+          build.onResolve({ filter: /^alias$/ }, args => ({ path, pluginData: args.with.type ?? "plain" }));
+          build.onLoad({ filter: /a[.]json$/ }, async args => ({
+            contents: args.pluginData + " " + (await Bun.file(path).text()),
+            loader: "text",
+          }));
+        },
+      },
+    ];
+  `,
+  files: {
+    "routes/index.ts": `
+      import plain from "alias";
+      import typed from "alias" with { type: "text" };
+      export default () => Response.json([plain, typed]);
+    `,
+    "a.json": `1`,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals(["plain 1", "text 1"]);
+    await dev.write("a.json", `2`);
+    await dev.fetch("/").equals(["plain 2", "text 2"]);
+  },
+});
 devTest("onResolve gets the pluginData of the module of a file that has the import", {
   framework: minimalFramework,
   pluginFile: `

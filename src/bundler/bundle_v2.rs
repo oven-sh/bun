@@ -1136,7 +1136,7 @@ pub mod bv2_impl {
                 pub(crate) import_record_index: u32,
                 pub(crate) range: bun_ast::Range,
                 pub original_target: Target,
-                /// Set for the html file of a dev server route, see `BundleV2::requested_file_loader`.
+                /// For an entry point of the dev server, see `BundleV2::requested_file_loader`.
                 pub(crate) loader: Option<Loader>,
             }
 
@@ -4993,7 +4993,7 @@ pub mod bv2_impl {
                     } else {
                         path.namespace = &result.namespace;
                     }
-                    // Pages and the modules of the dev server are known by their path alone.
+                    // Pages and the modules of the dev server are known without a suffix.
                     if !result.suffix.is_empty()
                         && !result.external
                         && this.dev_server.is_none()

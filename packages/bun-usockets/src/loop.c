@@ -695,6 +695,31 @@ extern bool Bun__JSC_onBeforeWait(void * _Nonnull jsc_vm, int * _Nonnull release
 extern void Bun__JSC_acquireHeapAccessAfterWait(void * _Nonnull jsc_vm);
 extern _Bool Bun__JSThreads__areEnabled(void);
 
+struct us_internal_wait_t {
+    long long ns;
+    uint32_t idle_sweeps;
+};
+
+/* Bun__JSC_onBeforeWait in a program with threads, where a Thread can also wait for its turn. `had_wakeups` does not matter:
+ * it also counts the wakeup that ended the last wait, so this one can still block. */
+static __attribute__((noinline)) struct us_internal_wait_t us_internal_before_wait_with_js_threads(struct us_loop_t *loop, const struct timespec *timeout, long long wait_ns, long long *wait_start_ns, int *released_heap_access) {
+    static const struct timespec no_wait = {0, 0};
+    uint32_t idle_sweeps = us_internal_idle_sweeps(loop);
+    bool has_waited = false;
+    const bool queued_task = Bun__JSC_onBeforeWait(loop->data.jsc_vm, released_heap_access, loop, wait_ns, &has_waited);
+    const uint32_t idle_sweeps_now = us_internal_idle_sweeps(loop);
+    if (!has_waited || idle_sweeps_now < idle_sweeps)
+        idle_sweeps = idle_sweeps_now;
+    if (has_waited) {
+        /* It only polls now, but the sweeps that it slept through still count: the end of the wait stays where it was. */
+        *wait_start_ns += wait_ns;
+        wait_ns = 0;
+    } else {
+        wait_ns = us_internal_next_wakeup_ns(loop, queued_task ? &no_wait : timeout, wait_start_ns);
+    }
+    return (struct us_internal_wait_t) {wait_ns, idle_sweeps};
+}
+
 void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout, uint64_t now_ns) {
     if (!us_internal_loop_has_polls(loop))
         return;
@@ -711,23 +736,21 @@ void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout
      * (timer::All::get_timeout), reused here to rate-limit the idle sweep; 0
      * if it had none to share. */
     int released_heap_access = 0;
-    bool has_waited = false;
-    uint32_t idle_sweeps = us_internal_idle_sweeps(loop);
-    /* `had_wakeups` also counts the wakeup that ended the last wait, so this one can still block. */
-    if (loop->data.jsc_vm && (will_idle_inside_event_loop || (wait_ns != 0 && Bun__JSThreads__areEnabled()))) {
-        static const struct timespec no_wait = {0, 0};
-        const bool queued_task = Bun__JSC_onBeforeWait(loop->data.jsc_vm, &released_heap_access, loop, wait_ns, &has_waited);
-        /* A finalizer can have queued a task, closed a socket or set a timeout. */
-        if (!has_waited)
+    uint32_t idle_sweeps;
+    if (wait_ns != 0 && loop->data.jsc_vm && UNLIKELY(Bun__JSThreads__areEnabled())) {
+        const struct us_internal_wait_t wait = us_internal_before_wait_with_js_threads(loop, timeout, wait_ns, &wait_start_ns, &released_heap_access);
+        wait_ns = wait.ns;
+        idle_sweeps = wait.idle_sweeps;
+    } else {
+        if (will_idle_inside_event_loop && loop->data.jsc_vm) {
+            static const struct timespec no_wait = {0, 0};
+            bool has_waited = false;
+            const bool queued_task = Bun__JSC_onBeforeWait(loop->data.jsc_vm, &released_heap_access, loop, wait_ns, &has_waited);
+            /* A finalizer can have queued a task, closed a socket or set a timeout. */
             wait_ns = us_internal_next_wakeup_ns(loop, queued_task ? &no_wait : timeout, &wait_start_ns);
-        const uint32_t idle_sweeps_now = us_internal_idle_sweeps(loop);
-        if (!has_waited || idle_sweeps_now < idle_sweeps)
-            idle_sweeps = idle_sweeps_now;
+        }
+        idle_sweeps = us_internal_idle_sweeps(loop);
     }
-    /* A Thread that has waited only polls below, but the sweeps that it slept through still count. */
-    const long long wait_end_ns = idle_sweeps ? wait_start_ns + wait_ns : 0;
-    if (has_waited)
-        wait_ns = 0;
 
     /* Must come after everything that can change a poll. */
     if (us_internal_loop_prepare_wait(loop) || wait_ns == 0)
@@ -758,7 +781,7 @@ void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout
         mi_on_thread_idle_end();
     /* Before anything can set a timeout, which counts from sweep_tick. */
     if (idle_sweeps)
-        us_internal_skip_idle_sweeps(loop, idle_sweeps, wait_end_ns);
+        us_internal_skip_idle_sweeps(loop, idle_sweeps, wait_start_ns + wait_ns);
     /* Before anything touches the JS heap again (this may run a finished collection's epilogue, i.e. destructors). */
     if (released_heap_access)
         Bun__JSC_acquireHeapAccessAfterWait(loop->data.jsc_vm);

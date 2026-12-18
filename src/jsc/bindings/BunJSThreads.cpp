@@ -594,7 +594,7 @@ extern "C" bool Bun__JSThreads__warnOfDeferredErrors(VM* vm, bool haveThreadsEnd
 
 extern "C" bool Bun__JSThreads__tryCallWhenErrorsAreJudged(JSGlobalObject* globalObject, void (*function)(JSGlobalObject*, const void*), const void* key)
 {
-    return DeferredErrors::tryCallWhenJudged(globalObject, [=] { function(globalObject, key); });
+    return callRemovable<RemovableFeature::Threads, RemovedFeatureStub::Abort, DeferredErrors::tryCallWhenJudged>(globalObject, [=] { function(globalObject, key); });
 }
 
 extern "C" void Bun__JSThreads__willWake(ThreadMailbox* mailbox)

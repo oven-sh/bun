@@ -139,6 +139,13 @@ impl Feature {
             .collect()
     }
 
+    /// What code that the build has not compiled can enter. Compiled code keeps what reads a tsconfig.json by naming `Bun.build`, `Bun.Transpiler` or `Bun.registerMacro`. The names in other code are not known.
+    pub fn all_entered_by_unseen_code() -> FeatureSet {
+        let mut features = Feature::all_entered_from(EnteredFrom::Program);
+        features.insert(Feature::PackageFiles);
+        features
+    }
+
     /// What only the command line enters, and the JIT. A program compiled ahead of time enters neither, and nothing it can name holds a pointer to their code.
     pub fn all_outside_compiled_programs() -> FeatureSet {
         let mut features = Feature::all_entered_from(EnteredFrom::CommandLine);

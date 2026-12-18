@@ -19,7 +19,7 @@ These changes are visible to programs that do not use the tier. The first three 
 - `Bun.Image` shrinks an image in its own buffer, unless the system does the resizing on macOS.
 - TLS does not parse a certificate in `ca` to validate it if it has the bytes of a bundled root.
 - Bun has the flag `--static-tier`, and `Bun.Transpiler` the undocumented option `staticTierSourceMap`.
-- The executable is larger by the runtime, and by what that calls: entries into the code for files, spawning, terminals, compression, images, the HTTP parser and the queue of ticks.
+- The executable is larger by the runtime, and by what that calls: entries into the code for files, spawning, terminals, compression, images, the HTTP parser and the queue of ticks. The runtime is the removable feature `StaticTier`, which an executable of `bun compile` only keeps if this package builds it.
 
 These add a test to a path that such programs take, and are not meant to change a result:
 
@@ -32,7 +32,7 @@ These add a test to a path that such programs take, and are not meant to change 
 | Is a static program running?                                       | The options of the engine, for the size of heap at which it first collects                                                                                                                                                                   |
 | Has the thread static frames?                                      | Formatting a stack, and parsing one to print an error                                                                                                                                                                                        |
 
-`util.inspect` and the search for buffers call `jsFunctionLikenessOf` for that, the latter for every object, so `unseen-code.builtins.ts` lists it.
+`util.inspect` and the search for buffers call `jsFunctionLikenessOf` for that, the latter for every object, so `native-functions.builtins.ts` tells AOT what it does.
 
 ## Build
 

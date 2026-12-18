@@ -38,8 +38,8 @@ static struct {
   u32 kind, lent, turn;
   struct { u32 slot, size, cell; } loans[CHECKING ? LENT_FRAMES / 2 : 1];
   B is_taken[CHECKING ? LENT_FRAMES : 1];
-  u16 visits[CHECKING ? 1 << 18 : 1];
 } dangling;
+LARGE_TABLE(u16, dangling_visits, 1 << 18);
 #define FINDS_DANGLING (CHECKING && dangling.frames)
 static B keep_piles(void);
 static V drop_piles_for_good(u64 tops), end_loan_of(R cell);

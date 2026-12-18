@@ -369,9 +369,11 @@ function embed(file: string, image: ImageBytes, hasPayload: boolean, hasOptions:
   if (at < 0) throw new Error("the executable has no static tier");
   for (let n = 0, header = executable.readUInt32LE(32); n < executable.readUInt16LE(56); n++, header += 56) {
     const end = Number(executable.readBigUInt64LE(header + 16) + executable.readBigUInt64LE(header + 40));
-    if (end <= RUNTIME.IMAGE) continue;
+    if (end <= RUNTIME.LARGE_TABLES) continue;
     rmSync(file);
-    throw new Error(`unsupported: the embedded files are ${Math.ceil((end - RUNTIME.IMAGE) / 2 ** 20)} MB too large`);
+    throw new Error(
+      `unsupported: the embedded files are ${Math.ceil((end - RUNTIME.LARGE_TABLES) / 2 ** 20)} MB too large`,
+    );
   }
   // Of the code.
   const alignment = fieldOf(image, "reads") ? HUGE_PAGE : RUNTIME.SEGMENT;
@@ -532,7 +534,7 @@ async function buildEngine(
       undefined,
       given.noFunctionSource ? dirname(home) : undefined,
       TARGET,
-      given.check ? { BUN_STATIC_IS_CHECKED: "1" } : undefined,
+      { BUN_STATIC_KEEPS_RUNTIME: "1" },
     );
   progress("starts on the engine");
   // The files above have their names already, but two assets of workers may need their hashes.

@@ -15,7 +15,7 @@ static u64 *older_bits, *ripe_bits;
 static u8* earlier_cards;
 constexpr u8 RECENT_CARD = 2, OLD_CARD = 1;
 // Of each page, the most recent age.
-static u8 card_ages[PAGE_LIMIT];
+LARGE_TABLE(u8, card_ages, PAGE_LIMIT);
 constexpr u64 MAX_CELLS = (1ul << 32) / 8, BITS_SIZE = MAX_CELLS / 8;
 #define WORDS_OF_PAGE (PAGE / GRANULE / 64)
 INLINE B has_bit(const u64* bits, u32 p) { return bits[p / GRANULE / 64] >> (p / GRANULE % 64) & 1; }
@@ -720,8 +720,8 @@ static void mark_prebuild(Marker& m) {
 // Any of the KEPT_VARIABLES is a root, but for a few large ones.
 static void mark_variables(Marker& m) {
   auto span_of = [](auto& array) { return std::pair((P)array, (P)std::end(array)); };
-  static std::pair<P, P> skipped[] = { span_of(zone_offsets), span_of(small_integers), span_of(partial), span_of(memos), span_of(dependents), span_of(buckets), span_of(json_steps), span_of(json_leaps), span_of(json_leap_numbers), span_of(yarr_entries),
-    span_of(latest_match.registers), span_of(recent_frames), span_of(recent_handlers), span_of(copy_plans), span_of(page_state), span_of(page_contents), span_of(has_views), span_of(card_ages), span_of(structs), span_of(structs_by_name), span_of(molds),
+  static std::pair<P, P> skipped[] = { span_of(zone_offsets), span_of(small_integers), span_of(partial), span_of(memos), span_of(buckets), span_of(json_steps), span_of(json_leaps), span_of(json_leap_numbers),
+    span_of(latest_match.registers), span_of(recent_frames), span_of(recent_handlers), span_of(copy_plans), span_of(structs), span_of(structs_by_name), span_of(molds),
     span_of(structs_of_declared), span_of(recent_fields), span_of(unset_variables), { KEPT(stop, bss), nullptr } };
   if (static B is_sorted; !std::exchange(is_sorted, true)) std::ranges::sort(skipped);
   for (P at = KEPT(start, bss); auto [from, to] : skipped) if (at && from >= at) m.guess_all((P)((u64)std::exchange(at, to) & -4), from);

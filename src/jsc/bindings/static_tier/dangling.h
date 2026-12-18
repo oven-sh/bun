@@ -103,7 +103,7 @@ struct DanglingSearch {
     auto span_of = [](auto& variable) { return std::pair((P)&variable, (P)(&variable + 1)); };
     // Nothing reads what these have left over, or they have no references.
     std::pair<P, P> skipped[] = { span_of(kept_piles), span_of(job_loop), span_of(latest_match.piece), span_of(json_steps), span_of(json_leaps), span_of(json_leap_numbers), span_of(copy_plans),
-      span_of(page_state), span_of(page_contents), span_of(has_views), { KEPT(stop, bss), nullptr } };
+      { KEPT(stop, bss), nullptr } };
     std::ranges::sort(skipped);
     for (P at = KEPT(start, bss); auto [from, to] : skipped) if (at && from >= at) guess(std::exchange(at, to), from);
     guess(KEPT(start, data), KEPT(stop, data));
@@ -135,7 +135,7 @@ static void search_dangling(void) {
 static void after_drops(void) {
   u32 kind = std::exchange(dangling.kind, 0);
   if (!kind) return;
-  u16& visits = dangling.visits[key_hash(kind) % std::size(dangling.visits)];
+  u16& visits = dangling_visits[key_hash(kind) % std::size(dangling_visits)];
   if (visits = visits < 8191 ? visits + 1 : 4096; std::has_single_bit(visits) && (visits > 1 ? 8 : 3) * dangling.time < sys_clock(true) + 100) search_dangling();
 }
 static void mark_dropped(P cell, u64 size) {

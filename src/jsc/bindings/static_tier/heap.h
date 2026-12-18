@@ -107,9 +107,10 @@ INLINE void vector_push(Vector* v, u32 item) {
 
 enum { CLEAN, DIRTY, USED };
 static Page no_page;
-static u8 page_state[PAGE_LIMIT + 1];
+LARGE_TABLE(u8, page_state, PAGE_LIMIT + 1);
 // Whether any word of a page looks like a reference. The marker finds out, and a card or a new cell in the page makes it forget.
-static enum Contents : u8 { UNSEARCHED, NO_REFERENCES, SOME_REFERENCES } page_contents[PAGE_LIMIT];
+enum Contents : u8 { UNSEARCHED, NO_REFERENCES, SOME_REFERENCES };
+LARGE_TABLE(Contents, page_contents, PAGE_LIMIT);
 static u32 partial[ALL_BINS];
 static u64 page_top = FIRST_PAGE, dirty_pages;
 // For 1 page and more: no room for so many starts in front of this page.
@@ -643,7 +644,7 @@ OUTLINE void array_zeroed(P a, u64 count, u64 size) {
 
 INLINE u32 clamp_byte(f64 x) { return x > 255 ? 255 : x > 0 ? nearbyint(x) : 0; }
 // The pages that dyn_detach has to search.
-static B has_views[PAGE_LIMIT];
+LARGE_TABLE(B, has_views, PAGE_LIMIT);
 INLINE void note_view(P view) {
   if (program.realm) has_views[(u64)view >> PAGE_BITS] = true;
 }

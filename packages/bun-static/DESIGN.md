@@ -296,6 +296,7 @@ Everything is in the low 4 GB, so a stored reference is 32 bits, and the image n
 
 | Address      | Contents                                                            |
 | ------------ | ------------------------------------------------------------------- |
+| `0x2fbb0000` | The runtime's large tables                                          |
 | `0x30000000` | The snapshot's heap, copied on write                                |
 | `0x38000000` | Machine code, and somewhere behind it the desk                      |
 | `0x45800000` | The cards of a program that traces                                  |
@@ -304,7 +305,7 @@ Everything is in the low 4 GB, so a stored reference is 32 bits, and the image n
 | `0x4d000000` | The heap, 2.8 GB. About 400 MB under AddressSanitizer               |
 
 The executable and its embedded files have to end below these. They are reserved before any initializer runs, since the heap of libc may start among them.
-Under AddressSanitizer the first two are 512 MB higher, and the others 392 MB. On ARM64, a call that cannot reach its callee goes through a jump in the middle (`src/parts/island.ts`).
+Under AddressSanitizer the first three are 512 MB higher, and the others 392 MB. On ARM64, a call that cannot reach its callee goes through a jump in the middle (`src/parts/island.ts`).
 
 The heap has pages of 8 KB, each with cells of one size. Anything above 8 KB takes whole pages.
 

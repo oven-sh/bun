@@ -271,7 +271,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(host_take_text, writes) X(symbol_new, writes) X(symbol_at, reads) X(dead_code, exits) X(out_of_bounds, exits) X(sys_exit, exits) X(sys_trap, exits) X(sys_broken, exits)
 
 #define SHARED_CONSTANTS(X) \
-  X(INTERFACE) X(SHADOW) X(STACK_BOTTOM) X(IMAGE) X(CODE) X(STATE) X(HEAP) X(PAGE_BITS) X(MAX_SMALL) X(BINS) X(RE_REGISTERS) X(SEGMENT) X(HEADER_OFFSET) \
+  X(INTERFACE) X(SHADOW) X(STACK_BOTTOM) X(LARGE_TABLES) X(IMAGE) X(CODE) X(STATE) X(HEAP) X(PAGE_BITS) X(MAX_SMALL) X(BINS) X(RE_REGISTERS) X(SEGMENT) X(HEADER_OFFSET) \
   X(sizeof(Page)) X(&state.functions) X(&state.stack_top) X(&state.free) X(&state.runs) X(&state.allocated) X(WIDE_UNITS) X(&state.used_pages) X(&state.arena.next) \
   X(&state.arena.end) X(&state.re_stack) X(&state.re_stack.capacity) X(&state.re_registers) \
   X(STRUCT_SHIFT) X(MAX_DECLARED) X(IS_BODILESS) X(SHAPE_BITS) X(HIDES_THIS) \
@@ -381,6 +381,22 @@ static_assert(STATE + sizeof(State) + STACK_GUARD < STACK_BOTTOM);
 #define state (*(State*)STATE)
 #define program state.header
 #define DESK (*state.desk)
+
+// Room for the runtime's largest variables. In .bss, they would take as much of the file of every executable that Bun compiles.
+struct LargeTables {
+  typedef char ByPage[(1ul << 32) / PAGE];
+  // These go from the build to each run, as KEPT_VARIABLES do, but are no roots.
+  ByPage page_state, page_contents, has_views;
+  char dependents[4 << 16], yarr_entries[24 << 16];
+  // Each process has its own.
+  ByPage card_ages;
+  char dangling_visits[2 << 18];
+};
+constexpr u64 LARGE_TABLES = IMAGE - SEGMENT - sizeof(LargeTables);
+static_assert(LARGE_TABLES % SEGMENT == 0);
+#define LARGE_TABLE(Item, name, count) \
+  static_assert(sizeof(Item[count]) <= sizeof(LargeTables::name)); \
+  static Item (&name)[count] = *(Item (*)[count])(LARGE_TABLES + offsetof(LargeTables, name))
 
 // Tells an image from one for a build with other functions or fields.
 constexpr u32 INTERFACE = [] {

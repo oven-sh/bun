@@ -6,13 +6,13 @@
 
 #include "BunStaticTierArray.h"
 #include "BunStaticTierGuard.h"
+#include "RemovableFeatures.h"
 #include "BunString.h"
 #include "ErrorCode.h"
 #include "ErrorStackTrace.h"
 #include "JS2Native.h"
 #include <bitset>
 #include <wtf/HashCountedSet.h>
-#include <JavaScriptCore/AOTRemovableFeature.h>
 #include <JavaScriptCore/AOTStaticCode.h>
 #include <JavaScriptCore/DeferTermination.h>
 #include <JavaScriptCore/DateInstance.h>
@@ -211,6 +211,10 @@ template struct CounterOfAssertNoGC<&JSC::AssertNoGC::s_scopeReentryCount>;
     _exit(70);
 }
 
+// An executable that is trimmed of "spawn" has no call that starts a process.
+static NEVER_INLINE pid_t callFork() { return fork(); }
+static pid_t fork_process() { return JSC::callRemovable<Bun::Feature::Spawn, JSC::RemovedFeatureStub::Abort, callFork>(); }
+
 #include "static_tier/chance.h"
 
 // The variables in these sections go from the build to each run, and are roots. See prebuilt.h and tracing.h.
@@ -234,13 +238,14 @@ constexpr bool CHECKING = true, CAN_STRESS = true;
 #include "static_tier/runtime.h"
 }
 #pragma clang section text = ""
-// An executable is trimmed of that copy unless it is checked, so nothing else may lead there.
-template<auto function> static NEVER_INLINE decltype(function) addressOfChecked()
+// An executable without an image is trimmed of the runtime, so nothing else may lead there.
+#define REMOVABLE(...) JSC::callRemovable<Bun::Feature::StaticTier, JSC::RemovedFeatureStub::Abort, __VA_ARGS__>
+template<auto fast, auto checked> static NEVER_INLINE decltype(fast) addressInRuntime()
 {
-    decltype(function) volatile address = function;
+    decltype(fast) volatile address = program.checking ? checked : fast;
     return address;
 }
-#define OF_RUNTIME(name) (program.checking ? JSC::callRemovable<JSC::RemovableFeature::SelfCheckOperations, JSC::RemovedFeatureStub::Abort, addressOfChecked<Checked::name>>() : Fast::name)
+#define OF_RUNTIME(name) (REMOVABLE(addressInRuntime<Fast::name, Checked::name>)())
 
 // Returns 0 or an errno.
 static int reserveAddresses()
@@ -248,11 +253,11 @@ static int reserveAddresses()
     static bool isReserved;
     if (isReserved)
         return 0;
-    constexpr u64 size = (BLANK ?: HEAP_END) + MAX_SYSTEM_PAGE - IMAGE;
-    void* base = mmap((P)IMAGE, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    constexpr u64 size = (BLANK ?: HEAP_END) + MAX_SYSTEM_PAGE - LARGE_TABLES;
+    void* base = mmap((P)LARGE_TABLES, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (base == MAP_FAILED)
         return errno;
-    isReserved = base == (P)IMAGE;
+    isReserved = base == (P)LARGE_TABLES;
     return isReserved ? 0 : (munmap(base, size), EADDRINUSE);
 }
 
@@ -272,6 +277,7 @@ static const char* runImage(const char* path, u64 offset, int argc, char** argv)
         && mmap((P)IMAGE, header.data_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, offset + SEGMENT) != MAP_FAILED
         && mmap((P)CODE, header.code_size, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, fd, offset + SEGMENT + header.data_size) != MAP_FAILED
         && (!header.notes_size || (notes = (u8*)mmap(nullptr, header.notes_size + header.prebuilt_size, PROT_READ, MAP_PRIVATE, fd, offset + SEGMENT + header.data_size + header.code_size)) != MAP_FAILED)
+        && !mprotect((P)LARGE_TABLES, sizeof(LargeTables), PROT_READ | PROT_WRITE)
         && !mprotect((P)WIDE_UNITS, CODE - WIDE_UNITS, PROT_READ | PROT_WRITE)
         && !mprotect((P)STATE, sizeof(State), PROT_READ | PROT_WRITE)
         && (!BLANK || !mprotect((P)BLANK, MAX_SYSTEM_PAGE, PROT_READ))
@@ -281,6 +287,7 @@ static const char* runImage(const char* path, u64 offset, int argc, char** argv)
     close(fd);
     if (failure)
         return failure;
+    madvise((P)LARGE_TABLES, sizeof(LargeTables), MADV_NOHUGEPAGE);
     program = header;
     choose_layout();
     if (header.reads)
@@ -472,7 +479,7 @@ extern "C" void Bun__StaticTier__runEmbedded(int argc, char** argv, bool isEntry
     if (!isEntryKnown && embedded.hasPayload && argc > 1 && !strncmp(argv[1], names.fork, sizeof names.fork - 1))
         return;
     Bun__StaticTier__denyWriteExecute();
-    if (const char* failure = runImage(names.self, embedded.offset, argc, argv)) {
+    if (const char* failure = REMOVABLE(runImage)(names.self, embedded.offset, argc, argv)) {
         fprintf(stderr, "fatal: cannot map the static program: %s\n", failure);
         _exit(70);
     }
@@ -493,14 +500,14 @@ extern "C" void Bun__StaticTier__runBeforeInitializers(int argc, char** argv)
 extern "C" void Bun__StaticTier__runCommand(int argc, char** argv, void (*initializeEngine)())
 {
     if (!strcmp(argv[0], "--describe"))
-        JSC::callRemovable<JSC::RemovableFeature::ImageCompiler, JSC::RemovedFeatureStub::Abort, describe>();
+        REMOVABLE(describe)();
     else if (!strcmp(argv[0], "--solve") && argc == 2)
-        JSC::callRemovable<JSC::RemovableFeature::ImageCompiler, JSC::RemovedFeatureStub::Abort, StaticSolver::solve>(argv[1]);
+        StaticSolver::solve(argv[1]);
     else if (!strcmp(argv[0], "--assemble")) {
         initializeEngine();
         assemble(argc < 2 || strcmp(argv[1], "--unlinked"));
     } else {
-        fprintf(stderr, "error: cannot run the static image \"%s\": %s\n", argv[0], runImage(argv[0], 0, argc, argv) ?: "it needs AOT");
+        fprintf(stderr, "error: cannot run the static image \"%s\": %s\n", argv[0], REMOVABLE(runImage)(argv[0], 0, argc, argv) ?: "it needs AOT");
         _exit(1);
     }
     _exit(fflush(stdout) || ferror(stdout));

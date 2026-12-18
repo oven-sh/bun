@@ -178,7 +178,8 @@ alignas(64) static Memo memos[MEMOS + MEMOS / 4];
 static u32 memo_masks[] = { 16 * 4095, 16 * 2047 };
 // For the keys of one hash, the sites and a list of the rows that depend on a watched shape.
 static struct { R sites; u32 rows; } buckets[BUCKETS];
-static struct { u16 row, next; } dependents[1 << 16];
+struct Dependent { u16 row, next; };
+LARGE_TABLE(Dependent, dependents, 1 << 16);
 static u32 dependent_count, free_dependent;
 static Vector retired_shapes;
 

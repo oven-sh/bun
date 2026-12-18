@@ -405,7 +405,7 @@ static int await_child(pid_t child) {
 }
 static Prebuild::Child start_child(void) {
   int ends[2];
-  pid_t id = socketpair(AF_UNIX, SOCK_STREAM, 0, ends) ? -1 : fork();
+  pid_t id = socketpair(AF_UNIX, SOCK_STREAM, 0, ends) ? -1 : fork_process();
   if (id < 0) die("cannot start a process");
   if (!id) prebuild->to_parent = ends[1];
   return close(ends[!!id]), Prebuild::Child { id, ends[0] };
@@ -631,8 +631,8 @@ static void write_changes(std::span<u64> now, const WTF::Vector<u64>& before) {
 }
 [[noreturn]] RARE void run_prebuild(void) {
   auto words = [](void* from, void* to) { return std::span((u64*)from, ((P)to - (P)from + 7) / 8); };
-  std::span<u64> areas[] = { words(KEPT(start, bss), KEPT(stop, bss)), words(KEPT(start, data), KEPT(stop, data)), words(state.free, std::end(state.first_storage)) };
-  WTF::Vector<u64> before[] = { areas[0], areas[1], areas[2] };
+  std::span<u64> areas[] = { words(KEPT(start, bss), KEPT(stop, bss)), words(KEPT(start, data), KEPT(stop, data)), words(state.free, std::end(state.first_storage)), words((P)LARGE_TABLES, (P)LARGE_TABLES + offsetof(LargeTables, card_ages)) };
+  WTF::Vector<u64> before[] = { areas[0], areas[1], areas[2], areas[3] };
   auto next = [] { u32 word = 0; return fread_unlocked(&word, 4, 1, stdin) ? word : 0; };
   auto& b = *(prebuild = new Prebuild {});
   b.lists_digests = next();
@@ -653,7 +653,7 @@ static void write_changes(std::span<u64> now, const WTF::Vector<u64>& before) {
   advise(HEAP, HEAP_END, MADV_NOHUGEPAGE), madvise(b.is_final, HEAP_END >> 5, MADV_NOHUGEPAGE);
   if (stretches.size() && !b.lists_digests && !parts.lane) (zones = new Zones)->stretches = stretches;
   // A step may have used a value before another showed that it changes.
-  while (pid_t child = fork()) if (int status = await_child(child); status || !std::exchange(b.shared->starts_over, false)) _exit(!!status);
+  while (pid_t child = fork_process()) if (int status = await_child(child); status || !std::exchange(b.shared->starts_over, false)) _exit(!!status);
 
   is_prebuilding = true, b.must_fork = !zones || !zones->are_planned();
   dprintf(2, "start\n");
@@ -669,7 +669,7 @@ static void write_changes(std::span<u64> now, const WTF::Vector<u64>& before) {
     if (b.is_trying || b.shared->starts_over) _exit(0);
     for (auto& step : b.history) if (step.has_run && UNTYPED(V, R_P(step.at)) == boolean(true)) dprintf(2, "built %u\n", step.at);
     for (u32 n = 1; n < b.modules.size(); n++) if (b.modules[n].was_run && !b.modules[n].has_code) dprintf(2, "built %u\n", n);
-    if (pid_t child = fork()) await_child(child), _exit(0);
+    if (pid_t child = fork_process()) await_child(child), _exit(0);
     signal(SIGALRM, SIG_DFL), alarm(2 * MAX_STEP_SECONDS);
     b.is_trying = b.is_guessing = true, b.guesses = plan.mutableSpan(), guess_lazy_steps();
   }

@@ -5,7 +5,7 @@
 struct YarrProgram { u32 groups, mark, serial, flags, length; };
 // No destructor tells when a pattern is gone, so only the latest ones stay compiled. Each may be used as sticky or not.
 struct YarrEntry { u32 serial; JSC::Yarr::BytecodePattern* forms[2]; };
-static YarrEntry yarr_entries[65536];
+LARGE_TABLE(YarrEntry, yarr_entries, 1 << 16);
 static u32 yarr_room = 1024, yarr_misses;
 
 static WTF::BumpPointerAllocator* yarr_allocator;

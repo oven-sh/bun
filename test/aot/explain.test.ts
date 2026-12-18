@@ -1454,6 +1454,61 @@ const made = () => new Stream();
 hand("a proxy of a stream", () => { const proxy = new Proxy(made(), {}); return proxy.size + " " + proxy.push("a") + " " + proxy.size; });
 `;
 
+// The loop reads two properties of a value of unknown shape. Nothing calls it, so the compiler does not compile it.
+const loopOverRows = `for (const row of rows as Array<{ price: number; qty: number }>) sum += row.price * row.qty;
+  return sum;`;
+const uncalled: Record<string, Files> = {
+  "an exported function": {
+    "main.ts": `export function total(rows: unknown[]): number {
+  let sum = 0;
+  ${loopOverRows}
+}
+`,
+  },
+  "a method of an exported class": {
+    "main.ts": `export class Cart {
+  total(rows: unknown[]): number {
+  let sum = 0;
+  ${loopOverRows}
+  }
+}
+`,
+  },
+  "a method of an exported object": {
+    "main.ts": `export const cart = {
+  total(rows: unknown[]): number {
+  let sum = 0;
+  ${loopOverRows}
+  },
+};
+`,
+  },
+  // The package runs when it is imported, and each of its accesses runs at full speed.
+  "an exported function beside a package": {
+    "main.ts": `import { width } from "sums-points";
+export function total(rows: unknown[]): number {
+  let sum = width;
+  ${loopOverRows}
+}
+`,
+    "node_modules/sums-points/package.json": JSON.stringify({
+      name: "sums-points",
+      version: "1.0.0",
+      type: "module",
+      main: "index.js",
+      types: "index.d.ts",
+    }),
+    "node_modules/sums-points/index.js": `class Point { constructor(x) { this.x = x; this.y = x + 1; } }
+const points = [];
+for (let i = 0; i < 4; i++) points.push(new Point(i));
+let sum = 0;
+for (const point of points) sum += point.x + point.y;
+export const width = sum;
+`,
+    "node_modules/sums-points/index.d.ts": `export declare const width: number;\n`,
+  },
+};
+
 // One entry for each set of reports that the engine can be asked for.
 const reportFlags: Record<string, string[]> = {
   nothing: [],
@@ -1538,7 +1593,10 @@ function notShown(hidden: Cause[]) {
   return parts.length > 0 ? [`Not shown: ${parts.join(", ")}. --explain=json lists everything.`] : [];
 }
 
-function nextStep(causes: Cause[]) {
+const nothingCounted =
+  "The compiler counted no property access in your code. A function that nothing calls is not compiled, so this report does not cover it.";
+
+function nextStep(causes: Cause[], numbers: Numbers) {
   const warnings = causes.filter(cause => cause.level === "warn").length;
   if (warnings > 1)
     return `${warnings} warnings: they slow down loops. Start with ${placeOf(causes[0]!)}, then run this again.`;
@@ -1546,7 +1604,7 @@ function nextStep(causes: Cause[]) {
   if (!causes.every(needsNoFix)) return "No warnings. Each note says when a fix is worth it.";
   if (causes.length > 0)
     return "Nothing to fix. The slower code runs once, reads each value once, costs little or belongs to Bun.";
-  return "Nothing to fix. The compiler found no slow code.";
+  return all(numbers.accesses) === 0 ? nothingCounted : "Nothing to fix. The compiler found no slow code.";
 }
 
 /** The headline, the place, the fix and the link of each entry. An entry ends with its link. */
@@ -1594,7 +1652,7 @@ function expectCountsToAgree({ lines, numbers, causes }: Report) {
   expect(lines.slice(lines.findLastIndex(line => line.startsWith("docs: ")) + 1)).toEqual([
     ...speedLines(numbers),
     ...notShown(causes.filter(cause => !shown.includes(cause))),
-    nextStep(causes),
+    nextStep(causes, numbers),
   ]);
 }
 
@@ -1702,6 +1760,22 @@ describe.concurrent("--explain", () => {
           expect.stringMatching(/^100% of property accesses in your code run at full speed \(\d+ of \d+\), /),
           "Nothing to fix. The compiler found no slow code.",
         ]);
+      }),
+    buildTimeout,
+  );
+
+  test.each(Object.entries(uncalled))(
+    "code that nothing calls is not counted, and the report says so: %s",
+    (_, files) =>
+      slot(async () => {
+        const { lines, numbers, causes } = await explain(files);
+        const inPackages = all(numbers.dependencyAccesses);
+        expect({ counted: all(numbers.accesses), hasCountInPackages: inPackages > 0, causes, lines }).toEqual({
+          counted: 0,
+          hasCountInPackages: "node_modules/sums-points/index.js" in files,
+          causes: [],
+          lines: [...speedLine("packages", numbers.dependencyAccesses), nothingCounted],
+        });
       }),
     buildTimeout,
   );

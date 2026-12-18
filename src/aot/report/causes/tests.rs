@@ -2486,9 +2486,9 @@ fn json_says_when_there_is_nothing_to_fix() {
 
 #[test]
 fn no_cause_sentences() {
-    let last_line = |costs_in_dependency| {
+    let last_line = |costs_in_program, costs_in_dependency| {
         let access_counts = [
-            module_counts(PROGRAM, [0, 0, 0, 7]),
+            module_counts(PROGRAM, costs_in_program),
             module_counts(DEPENDENCY, costs_in_dependency),
         ];
         let records = ResultRecords {
@@ -2500,11 +2500,17 @@ fn no_cause_sentences() {
         let closing = closing_of(&entries).to_string();
         closing.lines().last().expect("a line").to_owned()
     };
+    const ALL_FREE: [u32; 4] = [0, 0, 0, 7];
+    const NONE: [u32; 4] = [0; 4];
+    const NOTHING_COUNTED: &str = "The compiler counted no property access in your code. A function that nothing calls is not compiled, so this report does not cover it.";
     assert_eq!(
-        last_line([0, 0, 0, 2]),
+        last_line(ALL_FREE, [0, 0, 0, 2]),
         "Nothing to fix. The compiler found no slow code."
     );
-    assert!(last_line([0, 1, 0, 0]).starts_with("The compiler recorded no reason"));
+    assert!(last_line(ALL_FREE, [0, 1, 0, 0]).starts_with("The compiler recorded no reason"));
+    assert_eq!(last_line(NONE, NONE), NOTHING_COUNTED);
+    assert_eq!(last_line(NONE, [0, 0, 0, 2]), NOTHING_COUNTED);
+    assert!(last_line(NONE, [0, 1, 0, 0]).starts_with("The compiler recorded no reason"));
 }
 
 #[test]

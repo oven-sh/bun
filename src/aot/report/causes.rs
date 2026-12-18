@@ -2278,6 +2278,8 @@ fn write_next_step(
             b"Nothing to fix. The slower code runs once, reads each value once, costs little or belongs to Bun."
         } else if totals.combined().access_costs.not_free() > 0 {
             b"The compiler recorded no reason for the slower accesses. This is a bug in Bun. Report it at https://github.com/oven-sh/bun/issues"
+        } else if totals.program.access_costs.total() == 0 {
+            b"The compiler counted no property access in your code. A function that nothing calls is not compiled, so this report does not cover it."
         } else {
             b"Nothing to fix. The compiler found no slow code."
         };

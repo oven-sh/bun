@@ -197,6 +197,8 @@ export default greeting;
 };
 
 const nothingToExplain = "Nothing to fix. The compiler found no slow code.";
+const nothingCounted =
+  "The compiler counted no property access in your code. A function that nothing calls is not compiled, so this report does not cover it.";
 const summaryLine = /^[\d.]+% of property accesses in (your code|packages) run at full speed /;
 const entryLine = /^(warn|note): /;
 const placeInProgram = /^ +at (.*[\\/])?(main\.ts|stock\.ts|helper\.js):\d+:\d+$/;
@@ -245,7 +247,8 @@ describe.concurrent("typed percentage", () => {
 
         const { lines, summary } = await check(files, "--explain");
         expect(summary).toEqual(summaryOf(numbers));
-        expect(lines.includes(nothingToExplain)).toBe(!expected.hasUntyped);
+        const closing = countAccesses(numbers.accesses) === 0 ? nothingCounted : nothingToExplain;
+        expect(lines.includes(closing)).toBe(!expected.hasUntyped);
         expect({
           firstEntry: lines.find(line => entryLine.test(line))?.match(entryLine)![1],
           hasEntryInProgram: lines.some(line => placeInProgram.test(line)),

@@ -1374,6 +1374,8 @@ enum Order {
     Open(u32),
     Close(u32),
     Slot,
+    /// In a minified `class A{a}`, the type of `a` (a `Slot`) and a member after it both go before the `}`.
+    /// The type has to be first: `a?: number;abstract b(): void`.
     AfterLastMember,
 }
 

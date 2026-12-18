@@ -872,7 +872,11 @@ describe.concurrent("output files", () => {
       "styled.js": `import "./index.css";`,
       "index.css": `a{top:0}`,
     });
-    await build(String(dir), "index.ts --outdir=.");
+    // esbuild builds it without the stylesheet.
+    expect([
+      { stderr: "", exitCode: 0, changed: ["index.js"] },
+      { stderr: `error: Refusing to overwrite input file "index.css" ${hint}`, exitCode: 1, changed: [] },
+    ]).toContainEqual(await build(String(dir), "index.ts --outdir=."));
     expect(fs.readFileSync(join(String(dir), "index.css"), "utf8")).toBe(`a{top:0}`);
   });
 

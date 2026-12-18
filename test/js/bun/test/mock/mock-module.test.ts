@@ -5107,6 +5107,46 @@ describe.concurrent("a test file's module mocks are undone when it ends", () => 
       );
     });
 
+    test.each([
+      ["a getter", "get: () => real"],
+      ["a getter and a setter", "configurable: true, get: () => real, set() {}"],
+      ["a read-only value", "value: real, writable: false"],
+    ])("a CommonJS module that defines module.exports as %s", async (_, property) => {
+      const same = `
+        ${api}
+        import file from "./file.cjs";
+        test("the same exports", () => {
+          const required = require("./file.cjs");
+          expect(required.file()).toBe("real");
+          expect(required).toBe(file);
+          expect(required).toBe(require("./requirer.cjs").file);
+          expect(required).toBe(require.cache[require.resolve("./file.cjs")].exports);
+        });
+      `;
+      await expectFixturesToPass(
+        {
+          "leaf.cjs": `exports.leaf = () => "real";`,
+          "file.cjs": `
+            const { leaf } = require("./leaf.cjs");
+            const real = { file: () => leaf() };
+            Object.defineProperty(module, "exports", { ${property} });
+          `,
+          "requirer.cjs": `exports.file = require("./file.cjs");`,
+          "1.test.ts": same,
+          "2.test.ts": `
+            ${api}
+            test("mocks", () => {
+              mock.module("./leaf.cjs", () => ({ leaf: () => "mock" }));
+              expect(require("./file.cjs").file()).toBe("mock");
+            });
+          `,
+          "3.test.ts": same,
+          "4.test.ts": same,
+        },
+        4,
+      );
+    });
+
     test("with one copy of what a file that loads after the mock requires", async () => {
       const one = `
         ${api}

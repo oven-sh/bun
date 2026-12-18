@@ -4207,6 +4207,62 @@ importers:
         expect(existsSync(join(String(dir), "bun.lock"))).toBe(false);
       },
     );
+
+    // pnpm records the value of a rule as what the dependent depends on. So one-dep@1.0.0, which declares
+    // `"no-deps": "1.0.1"`, has a `file:` dependency in bun.lock, and only the rule says that its path is in the
+    // project. The project has a workspace, so the isolated linker installs it.
+    test.concurrent("the folder of a file: rule for one dependent is installed from the project", async () => {
+      const { packageDir } = await verdaccio.createTestDir({
+        bunfigOpts: {},
+        files: {
+          "package.json": JSON.stringify({ name: "overrides-folder", dependencies: { "one-dep": "1.0.0" } }),
+          "packages/member/package.json": JSON.stringify({ name: "member", version: "1.0.0" }),
+          "vendor/no-deps/package.json": JSON.stringify({ name: "no-deps", version: "9.9.9" }),
+          "pnpm-workspace.yaml": "packages:\n  - 'packages/*'\noverrides:\n  one-dep>no-deps: file:./vendor/no-deps\n",
+          "pnpm-lock.yaml": `lockfileVersion: '9.0'
+
+overrides:
+  one-dep>no-deps: file:./vendor/no-deps
+
+importers:
+
+  .:
+    dependencies:
+      one-dep:
+        specifier: 1.0.0
+        version: 1.0.0
+
+  packages/member: {}
+
+packages:
+
+  no-deps@file:vendor/no-deps:
+    resolution: {directory: vendor/no-deps, type: directory}
+
+  one-dep@1.0.0:
+    resolution: {integrity: ${ONE_DEP_1_0_0_INTEGRITY}}
+
+snapshots:
+
+  no-deps@file:vendor/no-deps: {}
+
+  one-dep@1.0.0:
+    dependencies:
+      no-deps: file:vendor/no-deps
+`,
+        },
+      });
+
+      const install = await run(packageDir, "install");
+
+      expect(install.stderr).toContain("migrated lockfile from pnpm-lock.yaml");
+      expect(install.stderr).not.toContain("error:");
+      expect(install.stdout).toContain("2 packages installed");
+      expect(install.exitCode).toBe(0);
+      expect(await bunLockOf(packageDir)).toContain(`"one-dep/no-deps": ["no-deps@file:vendor/no-deps", {}]`);
+      const seenByOneDep = join(packageDir, "node_modules", ".bun", "one-dep@1.0.0", "node_modules", "no-deps");
+      expect(await Bun.file(join(seenByOneDep, "package.json")).json()).toEqual({ name: "no-deps", version: "9.9.9" });
+    });
   });
 
   // The settings moved out of `pnpm` / pnpm-workspace.yaml are edited into package.json in memory while the

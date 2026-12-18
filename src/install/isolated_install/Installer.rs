@@ -128,7 +128,9 @@ impl<'a> Installer<'a> {
     #[inline]
     pub fn lockfile(&self) -> &'a Lockfile {
         // SAFETY: BACKREF — never null; pointee outlives `'a`. Never aliased by
-        // a *whole-struct* `&mut Lockfile` while a task runs.
+        // a *whole-struct* `&mut Lockfile` while a task runs. `Lockfile` is not `Sync`: a task
+        // only reads it, and never looks up the override of a dependency, which fills
+        // `OverrideMap`'s owner index. The main thread makes those lookups before a task starts.
         unsafe { &*self.lockfile }
     }
 
@@ -930,6 +932,9 @@ pub struct Task {
     pub(crate) scripts: Option<Box<package::scripts::List>>,
     /// The warnings that `lay_folder_links` returned. `Installer::warn_left_out_links` logs them.
     pub(crate) left_out_links: Vec<Box<[u8]>>,
+    /// The project names the folder of the entry, so `link_folder` recreates its symlinks. Set on
+    /// the main thread before the task starts, because the answer can need a dependency's rule.
+    pub(crate) lays_folder_links: bool,
 }
 
 bun_core::intrusive_field!(Task, next: bun_threading::Link<Self>);
@@ -1080,7 +1085,7 @@ impl Task {
                 Step::LinkPackage => {
                     if pkg_res.tag == ResolutionTag::Folder {
                         self.left_out_links = installer
-                            .link_folder(entry_id)
+                            .link_folder(entry_id, self.lays_folder_links)
                             .map_err(TaskError::LinkPackage)?;
                     } else {
                         made_entry = installer.link_cached_package(entry_id)?;
@@ -1502,8 +1507,8 @@ impl<'a> Installer<'a> {
     }
 
     /// Runs `Step::LinkPackage` for a folder dependency, on a task thread. Returns the warnings to
-    /// store in `Task::left_out_links`.
-    fn link_folder(&self, entry_id: StoreEntryId) -> sys::Result<Vec<Box<[u8]>>> {
+    /// store in `Task::left_out_links`. `lays_links` is `Task::lays_folder_links`.
+    fn link_folder(&self, entry_id: StoreEntryId, lays_links: bool) -> sys::Result<Vec<Box<[u8]>>> {
         let skip_dirnames: &[&paths::OSPathSlice] = &[bun_paths::os_path_literal!("node_modules")];
         let path: &[u8] = self.lockfile().str(self.resolution(entry_id).folder());
         // The folder isn't in the cache, so whether it's on another device is checked for each
@@ -1564,10 +1569,7 @@ impl<'a> Installer<'a> {
             }
         }
 
-        let pkg_id = self.store.pkg_id(entry_id);
-        if self.lockfile().is_trusted_folder_package(pkg_id)
-            && let Ok(dest) = sys::Dir::open(&copy)
-        {
+        if lays_links && let Ok(dest) = sys::Dir::open(&copy) {
             return Ok(crate::package_install::lay_folder_links(path, &dest));
         }
         Ok(Vec::new())
@@ -2016,9 +2018,10 @@ impl<'a> Installer<'a> {
 
             let dep_pkg_id = self.store.pkg_id(dep.entry_id);
             let dep_res = &pkg_resolutions[dep_pkg_id];
+            let contained = &self.store.contained_folder_rows;
             let folder_inside_this_package = match dep_res.kind() {
                 ResolutionKind::Folder(folder)
-                    if super::folder_is_inside_package(lockfile, pkg_id, dep_pkg_id) =>
+                    if super::folder_is_inside_package(lockfile, contained, pkg_id, dep_pkg_id) =>
                 {
                     Some(folder)
                 }

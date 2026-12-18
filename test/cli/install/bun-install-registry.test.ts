@@ -8796,6 +8796,36 @@ describe.concurrent("transitive file dependencies", () => {
       },
     );
 
+    // file-dep@1.0.0 declares `"files": "file:./the-files"` and ships that folder as files@1.1.1. The path of a rule is
+    // relative to the project, whichever way the rule names the package it is for.
+    test.each([
+      ["a nested object in overrides", { overrides: { "file-dep": { files: "file:./vendor" } } }, "vendor"],
+      ["parent>child in overrides", { overrides: { "file-dep>files": "file:./vendor" } }, "vendor"],
+      ["parent@range>child in overrides", { overrides: { "file-dep@1>files": "file:./vendor" } }, "vendor"],
+      ["parent/child in resolutions", { resolutions: { "file-dep/files": "file:./vendor" } }, "vendor"],
+      [
+        "a rule with the path that the package ships",
+        { overrides: { "file-dep": { files: "file:./the-files" } } },
+        "the-files",
+      ],
+    ] as const)("of a file: dependency of a registry package, for that package only: %s", async (_, rules, folder) => {
+      const { packageDir, packageJson, env } = await setupTest();
+      await Promise.all([
+        write(packageJson, JSON.stringify({ name: "foo", dependencies: { "file-dep": "1.0.0" }, ...rules })),
+        write(join(packageDir, folder, "package.json"), JSON.stringify({ name: "files", version: "9.9.9" })),
+      ]);
+
+      expect(await install(packageDir, env)).toContain("2 packages installed");
+      expect(await versionSeenThrough(packageDir, "file-dep", "files")).toBe("9.9.9");
+      const lockfile = await file(join(packageDir, "bun.lock")).text();
+      expect(lockfile).toContain(`"file-dep/files": ["files@file:${folder}", {}]`);
+      expect(await install(packageDir, env)).toContain("(no changes)");
+      await rm(join(packageDir, "node_modules"), { recursive: true, force: true });
+      expect(await install(packageDir, env, "--frozen-lockfile")).toContain("2 packages installed");
+      expect(await versionSeenThrough(packageDir, "file-dep", "files")).toBe("9.9.9");
+      expect(await file(join(packageDir, "bun.lock")).text()).toBe(lockfile);
+    });
+
     // Its path is trusted like one that a root `file:` package declares.
     test("outside the project is installed with its own file: dependency", async () => {
       const { packageDir, packageJson, env } = await setupTest();

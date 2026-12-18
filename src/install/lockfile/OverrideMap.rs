@@ -1,4 +1,4 @@
-use core::cell::RefCell;
+use core::cell::{RefCell, RefMut};
 use core::cmp::Ordering;
 
 use crate::DependencyID;
@@ -144,13 +144,36 @@ impl OwnerIndex {
     }
 }
 
+/// The `OwnerIndex` of the one thread that looks rules up. The install tasks reach the lockfile
+/// through a raw pointer, so only a debug build keeps them from it.
+struct OwnerIndexCell {
+    index: RefCell<OwnerIndex>,
+    thread: bun_core::ThreadLock,
+}
+
+impl Default for OwnerIndexCell {
+    fn default() -> Self {
+        Self {
+            index: RefCell::default(),
+            thread: bun_core::ThreadLock::init_unlocked(),
+        }
+    }
+}
+
+impl OwnerIndexCell {
+    fn borrow_mut(&self) -> RefMut<'_, OwnerIndex> {
+        self.thread.lock_or_assert();
+        self.index.borrow_mut()
+    }
+}
+
 #[derive(Default)]
 pub struct OverrideMap {
     // `ArrayHashMap` defaults to identity hashing for integer keys.
     pub(crate) map: ArrayHashMap<PackageNameHash, Dependency>,
     pub(crate) scoped: Vec<ScopedOverride>,
     scoped_names: ArrayHashMap<PackageNameHash, ()>,
-    owner_index: RefCell<OwnerIndex>,
+    owner_index: OwnerIndexCell,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

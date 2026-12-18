@@ -256,7 +256,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
     }
 
     /// `import "./register"; export { a } from "./a"` runs "./register" first. The second statement has to stay static,
-    /// and static imports run before lowered ones.
+    /// and static imports run before lowered ones. So a bare import behind a lowered one stays lowered.
     fn keep_bare_imports_before_static_ones(&self, stmts: &[Stmt], order: &mut [MockHoistOrder]) {
         let is_static = |(stmt, order): (&Stmt, &MockHoistOrder)| match stmt.data {
             StmtData::SExportFrom(_) | StmtData::SExportStar(_) => true,
@@ -273,8 +273,10 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
         for (stmt, order) in stmts[..last_static].iter().zip(order) {
             if let (StmtData::SImport(import), MockHoistOrder::LoweredImport) =
                 (&stmt.data, &*order)
-                && is_bare_import(import)
             {
+                if !is_bare_import(import) {
+                    return;
+                }
                 *order = MockHoistOrder::InPlace;
             }
         }

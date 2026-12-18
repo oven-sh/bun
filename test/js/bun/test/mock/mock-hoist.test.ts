@@ -626,6 +626,30 @@ describe.concurrent("in a file that a test imports", () => {
     ).toEqual([[true], [true]]);
   });
 
+  test("a bare import runs after a named import that stands before it", async () => {
+    expect(
+      await events({
+        ...dep,
+        "db.ts": `globalThis.db = "db"; export const db = "db";`,
+        "register.ts": `globalThis.registered = globalThis.db ?? "too early";`,
+        "from.ts": `export const from = "from";`,
+        "setup.ts": `
+          import { db } from "./db";
+          import "./register";
+          import { jest } from "bun:test";
+          ${mocksDep}
+          export { from } from "./from";
+          export const name = db;
+        `,
+        "hoist.test.ts": `
+          import { test } from "bun:test";
+          import { from, name } from "./setup";
+          test("print", () => console.log(JSON.stringify([from, name, globalThis.registered])));
+        `,
+      }),
+    ).toEqual([["from", "db", "db"]]);
+  });
+
   test("it waits for a top-level await and for an async factory", async () => {
     expect(
       await events({

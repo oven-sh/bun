@@ -447,7 +447,10 @@ pub(crate) fn plan<'s>(
                 let node = hir[import];
                 node.default == Atom::NONE && node.namespace == Atom::NONE && node.named.is_empty()
             };
-            if *place == Place::LoweredImport && import_of(*statement).is_some_and(is_bare) {
+            if *place == Place::LoweredImport {
+                if !import_of(*statement).is_some_and(is_bare) {
+                    break;
+                }
                 *place = Place::InPlace;
             }
         }

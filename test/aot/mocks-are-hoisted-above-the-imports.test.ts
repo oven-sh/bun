@@ -38,7 +38,7 @@ const differs = {
 // How many cases of each section of the specification pass.
 const sections = {
   "hoisting": 36,
-  "in a file that a test imports": 5,
+  "in a file that a test imports": 6,
   "imports that stay static": 4,
   "not hoisted": 21,
   "vi.mock(import(path))": 12,
@@ -77,6 +77,6 @@ test.each(Object.entries(sections))(
     expect(named("fail")).toEqual(differing.sort());
     expect(named("pass")).toHaveLength(passing);
     // A section that is not listed here would run in no case.
-    expect(Number(/^ *(\d+) filtered out$/m.exec(stderr)?.[1])).toBe(134 + 12 - passing - differing.length);
+    expect(Number(/^ *(\d+) filtered out$/m.exec(stderr)?.[1])).toBe(135 + 12 - passing - differing.length);
   },
 );

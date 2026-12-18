@@ -1607,6 +1607,10 @@ export class BufferSourceType extends Type {
   get parameterType(): ParameterType {
     return strictType(bufferTypes(this.#allowShared));
   }
+  /** `TypedArray` has no instances of its own: a view that a function makes is a `Uint8Array`, and any other is one that it was given. */
+  get resultType(): TypeSpec {
+    return unionType(bufferTypes(this.#allowShared), instanceType("Uint8Array"));
+  }
   get refuses() {
     return this.#allowShared ? null : sharedBuffers;
   }

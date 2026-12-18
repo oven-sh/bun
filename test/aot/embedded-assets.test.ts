@@ -533,6 +533,29 @@ busy.close();
     120_000,
   );
 
+  test("an import embeds a database in WAL mode with what its log has committed", async () => {
+    using dir = tempDir("aot-embedded-database-with-log", {
+      "app/make.mjs": `import { Database } from "bun:sqlite";
+import fs from "node:fs";
+const database = new Database("./open.sqlite");
+database.run("pragma journal_mode = wal");
+database.run("create table words (word)");
+database.run("insert into words values ('a')");
+for (const end of ["", "-wal"]) fs.copyFileSync("./open.sqlite" + end, "./words.sqlite" + end);
+database.close();
+`,
+      "app/main.mjs": `import words from "./words.sqlite" with { type: "sqlite", embed: "true" };
+console.log(words.query("select word from words").get().word);
+`,
+    });
+    const app = join(String(dir), "app");
+    expect(await run(app, [bunExe(), "run", "./make.mjs"])).toEqual({ stdout: "", stderr: "", exitCode: 0 });
+    const { plain, built, compiled } = await plainAndBeside(String(dir));
+    expect(warnings(built)).toEqual([]);
+    expect(plain).toEqual({ stdout: "a\n", stderr: "", exitCode: 0 });
+    expect(compiled).toEqual(plain);
+  }, 120_000);
+
   test("the asynchronous forms of node:fs answer as the synchronous ones", async () => {
     using dir = tempDir("aot-asynchronous-forms-of-fs", {
       "app/node_modules/store/package.json": `{ "name": "store", "version": "1.0.0", "exports": "./index.cjs" }`,
@@ -907,6 +930,93 @@ the program's manifest 7.8.9
       exitCode: 0,
     });
     expect(warnings(built)).toEqual(["warn TS100098 .env", "warn TS100098 src/data.txt"]);
+  }, 120_000);
+
+  test("a .wasm file that the program reads by a path known at build time", async () => {
+    const empty = Buffer.from("0061736d01000000", "hex");
+    using dir = tempDir("aot-web-assembly-embedded-unasked", {
+      "app/package.json": `{ "name": "app" }`,
+      "app/packages/member/package.json": `{ "name": "member" }`,
+      "app/packages/member/index.mjs": `import fs from "node:fs";
+export const read = () => fs.readFileSync(new URL("./member.wasm", import.meta.url)).length;
+`,
+      "app/packages/member/member.wasm": empty,
+      "app/server/node_modules/glue/package.json": `{ "name": "glue", "version": "1.0.0", "main": "index.cjs" }`,
+      "app/server/node_modules/glue/index.cjs": `exports.load = async file => (await WebAssembly.compileStreaming(fetch(file))) instanceof WebAssembly.Module;`,
+      "app/server/src/common.cjs": `const fs = require("node:fs"), path = require("node:path");
+exports.read = () => fs.readFileSync(path.join(__dirname, "common.wasm")).length;
+`,
+      "app/server/src/main.mjs": `import fs from "node:fs";
+import path from "node:path";
+import glue from "glue";
+import common from "./common.cjs";
+import { read } from "../../packages/member/index.mjs";
+const say = async (label, load) => console.log(label, await Promise.try(load).catch(error => error.code));
+const name = "joined";
+await say("a URL", () => fs.readFileSync(new URL("./url.wasm", import.meta.url)).length);
+await say("a folder", () => fs.readFileSync(path.join(import.meta.dirname, "wasm", "folder.wasm")).length);
+await say("a joined name", () => fs.readFileSync(new URL("./" + name + ".wasm", import.meta.url)).length);
+await say("Bun.file", async () => (await Bun.file(import.meta.dir + "/file.wasm").bytes()).length);
+await say("fetch", async () => (await WebAssembly.compileStreaming(fetch(new URL("./fetched.wasm", import.meta.url)))) instanceof WebAssembly.Module);
+await say("a package that is given the URL", () => glue.load(new URL("./given.wasm", import.meta.url)));
+await say("CommonJS", () => common.read());
+await say("a workspace package", () => read());
+await say("no WebAssembly", () => fs.readFileSync(new URL("./text.wasm", import.meta.url), "utf8"));
+// The build cannot see this name.
+await say("a name made at run time", () => fs.readFileSync(path.join(import.meta.dirname, Buffer.from("unseen.wasm").toString())).length);
+`,
+      ...Object.fromEntries(
+        ["url", "wasm/folder", "joined", "file", "fetched", "given", "common", "unseen"].map(name => [
+          `app/server/src/${name}.wasm`,
+          empty,
+        ]),
+      ),
+      "app/server/src/text.wasm": "a secret",
+    });
+    const metafile = join(String(dir), "meta.json");
+    const flags = ["--explain", "--metafile=" + metafile];
+    const { plain, built, compiled } = await bothWaysIn(String(dir), "app/server", "./src/main.mjs", ...flags);
+    const embedded = `a URL 8
+a folder 8
+a joined name 8
+Bun.file 8
+fetch true
+a package that is given the URL true
+CommonJS 8
+a workspace package 8
+`;
+    expect(plain).toEqual({
+      stdout: `${embedded}no WebAssembly a secret\na name made at run time 8\n`,
+      stderr: "",
+      exitCode: 0,
+    });
+    expect(compiled).toEqual({
+      stdout: `${embedded}no WebAssembly ENOENT\na name made at run time ENOENT\n`,
+      stderr: "",
+      exitCode: 0,
+    });
+    expect(warnings(built).filter(it => /TS100098|TS100166|TS100172/.test(it))).toEqual([
+      "note TS100166 ../packages/member/member.wasm",
+      "note TS100166 src/common.wasm",
+      "note TS100166 src/fetched.wasm",
+      "note TS100166 src/file.wasm",
+      "note TS100166 src/joined.wasm",
+      "note TS100166 src/url.wasm",
+      "note TS100166 src/wasm/folder.wasm",
+      "warn TS100098 src/text.wasm",
+    ]);
+    const inputs: Record<string, { bytes: number }> = JSON.parse(readFileSync(metafile, "utf8")).inputs;
+    const modules = Object.keys(inputs).filter(name => name.endsWith(".wasm"));
+    expect(modules.map(name => name.replaceAll("\\", "/")).sort()).toEqual([
+      "../packages/member/member.wasm",
+      "src/common.wasm",
+      "src/fetched.wasm",
+      "src/file.wasm",
+      "src/given.wasm",
+      "src/joined.wasm",
+      "src/url.wasm",
+      "src/wasm/folder.wasm",
+    ]);
   }, 120_000);
 
   test("--explain lists them", async () => {

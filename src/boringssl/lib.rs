@@ -483,14 +483,14 @@ pub mod host_check {
 /// with that suffix; `SINGLE_LABEL_SUBDOMAINS` restricts the stripped prefix to
 /// a single label.
 fn match_dot_subdomain(pattern: &[u8], host: &[u8], single_label: bool) -> bool {
-    if pattern.len() < host.len() || strings::index_of_char(pattern, 0).is_some() {
-        return false;
-    }
-    let skip = &pattern[..pattern.len() - host.len()];
+    let (skip, suffix) = match pattern.len().checked_sub(host.len()) {
+        Some(at) if strings::index_of_char(pattern, 0).is_none() => pattern.split_at(at),
+        _ => return false,
+    };
     if single_label && strings::index_of_char(skip, b'.').is_some() {
         return false;
     }
-    eq_nocase(&pattern[skip.len()..], host)
+    eq_nocase(suffix, host)
 }
 
 /// OpenSSL's `X509_check_host`. BoringSSL's ignores most of the flags, and the subject if there is a SAN extension.

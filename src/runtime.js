@@ -115,6 +115,19 @@ export var __commonJSRetry = (cb, mod) => () => {
   }
 };
 
+// For "import()" of such a module: as in Node.js, it doesn't run again after it threw there.
+export var __importOnce = load => {
+  var errors = (__importErrors ??= new WeakMap());
+  if (errors.has(load)) throw errors.get(load);
+  try {
+    return load();
+  } catch (e) {
+    throw (errors.set(load, e), e);
+  }
+};
+/*__PURE__*/
+var __importErrors;
+
 export var __name = (target, name) => {
   Object.defineProperty(target, "name", {
     value: name,
@@ -350,14 +363,23 @@ export var $$typeof = /* @__PURE__ */ Symbol.for("react.element");
 
 export var __jsonParse = /* @__PURE__ */ a => JSON.parse(a);
 
-export var __promiseAll = args => Promise.all(args);
+// Calls the functions in `args`. The first one that throws ends that, as in a module whose import throws.
+export var __promiseAll = args => {
+  var started = [];
+  try {
+    for (var it of args) started.push(typeof it === "function" ? it() : it);
+  } catch (e) {
+    started.push(Promise.reject(e));
+  }
+  return Promise.all(started);
+};
 
 export var __toBinary = base64 => {
   if (Uint8Array.fromBase64) return Uint8Array.fromBase64(base64);
   var table = new Uint8Array(128);
   for (var i = 0; i < 64; i++) table[i < 26 ? i + 65 : i < 52 ? i + 71 : i < 62 ? i - 4 : i * 4 - 205] = i;
   var n = base64.length,
-    bytes = new Uint8Array((((n - (base64[n - 1] == "=") - (base64[n - 2] == "=")) * 3) / 4) | 0);
+    bytes = new Uint8Array((((n - +(base64[n - 1] == "=") - +(base64[n - 2] == "=")) * 3) / 4) | 0);
   for (var i = 0, j = 0; i < n;) {
     var c0 = table[base64.charCodeAt(i++)],
       c1 = table[base64.charCodeAt(i++)],

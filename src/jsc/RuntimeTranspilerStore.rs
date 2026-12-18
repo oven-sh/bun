@@ -972,12 +972,6 @@ impl TranspilerJob {
                     rewrite_jest_for_tests: transpiler.options.rewrite_jest_for_tests,
                 },
             ) {
-                // As in `Linker::link()`: a file has the same text, whichever of the two loads it.
-                if replacement.tag == bun_ast::ImportRecordTag::Builtin
-                    && import_record.kind.is_common_js()
-                {
-                    continue;
-                }
                 // The `module.import` tracing channel publishes it as it is written.
                 if replacement.is_node_builtin()
                     && import_record.kind == bun_ast::ImportKind::Dynamic

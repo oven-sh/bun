@@ -4587,7 +4587,10 @@ describe.concurrent("a test file's module mocks are undone when it ends", () => 
       };
       await Promise.all([
         expectFixturesToPass({ ...files, "1.test.ts": mocks }, 1),
-        expectFixturesToPass({ ...files, "1.test.ts": loads, "2.test.ts": mocks, "3.test.ts": loads, "4.test.ts": mocks }, 4),
+        expectFixturesToPass(
+          { ...files, "1.test.ts": loads, "2.test.ts": mocks, "3.test.ts": loads, "4.test.ts": mocks },
+          4,
+        ),
       ]);
     });
 

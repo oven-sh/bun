@@ -104,6 +104,10 @@ pub(super) fn write_speed_lines(
     let accesses = &totals.dependencies.access_costs;
     write_speed_line(out, b"packages", accesses, without_fix.dependencies);
     let accesses = &totals.program.access_costs;
+    if accesses.total() == 0 {
+        out.extend_from_slice(b"The compiler counted no property accesses in your code. A function that nothing calls isn't compiled, so this report doesn't cover it.\n");
+        return;
+    }
     write_speed_line(out, b"your code", accesses, without_fix.program);
 }
 

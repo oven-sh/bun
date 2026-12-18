@@ -2279,7 +2279,7 @@ fn write_next_step(
         } else if totals.combined().access_costs.not_free() > 0 {
             b"The compiler recorded no reason for the slower accesses. This is a bug in Bun. Report it at https://github.com/oven-sh/bun/issues"
         } else if totals.program.access_costs.total() == 0 {
-            b"The compiler counted no property access in your code. A function that nothing calls is not compiled, so this report does not cover it."
+            b""
         } else {
             b"Nothing to fix. The compiler found no slow code."
         };
@@ -2321,6 +2321,10 @@ fn write_text(input: &ReportInput<'_>, causes: &[Vec<Cause>], out: &mut Vec<Repo
     write_speed_lines(&totals, accesses_without_fix(causes), &mut closing);
     write_hidden_counts(&mut closing, &listing);
     write_next_step(&mut closing, &listing, &totals, &mut positions);
+    // After the line that says nothing in the program was counted, there can be no next step.
+    if closing.last() == Some(&b'\n') {
+        closing.pop();
+    }
     out.push(ReportEntry::line(ExplainSet::TEXT, closing));
 }
 

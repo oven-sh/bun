@@ -29,6 +29,8 @@ const HEADING: &str =
     "These lines make your compiled program slower, worst first. It works the same either way.";
 const ONE_WARNING: &str = "1 warning: it slows down a loop. Fix it, then run this again.";
 const NO_WARNING: &str = "No warnings. Each note says when a fix is worth it.";
+/// Stands in place of the share of the program. A fixture without `access_counts` has it.
+const NOTHING_COUNTED: &str = "The compiler counted no property accesses in your code. A function that nothing calls isn't compiled, so this report doesn't cover it.";
 
 type Collector = fn(&ReportInput<'_>, &mut Vec<ReportEntry>);
 
@@ -2127,7 +2129,10 @@ fn operation_outside_loops_names_its_function() {
         };
         let entries = text_entries(accesses(&[record]));
         assert_eq!(entries[1].level, EntryLevel::Note);
-        assert_eq!(closing_of(&entries), NO_WARNING);
+        assert_eq!(
+            closing_of(&entries),
+            format!("{NOTHING_COUNTED}\n{NO_WARNING}")
+        );
         note_with(NoteLabel::Slow, &entries[1]).expect("a slow operation")
     };
     let work = "This read does a slow lookup";
@@ -2317,7 +2322,8 @@ fn line_has_one_entry_in_the_text_and_all_in_json() {
     assert_eq!(entries[1].position, at(PROGRAM, LINE_2_COLUMN_1));
     assert_eq!(
         closing_of(&entries),
-        concat!(
+        format!(
+            "{NOTHING_COUNTED}\n{}{}{}",
             "Not shown: 1 more warning, 1 more note, 1 place that needs no fix. ",
             "--explain=json lists everything.\n",
             "2 warnings: they slow down loops. Start with src/a.ts:2:1, then run this again.",
@@ -2389,7 +2395,10 @@ fn twenty_causes_are_shown_and_every_warning_is_counted() {
     let next_step = |count| {
         format!("{count} warnings: they slow down loops. Start with a.ts:1:1, then run this again.")
     };
-    assert_eq!(closing(20, 0), next_step(20));
+    assert_eq!(
+        closing(20, 0),
+        format!("{NOTHING_COUNTED}\n{}", next_step(20))
+    );
     let cases = [
         (21, 0, "1 more warning"),
         (19, 2, "1 more note"),
@@ -2399,7 +2408,9 @@ fn twenty_causes_are_shown_and_every_warning_is_counted() {
         let next_step = next_step(warnings);
         assert_eq!(
             closing(warnings, notes),
-            format!("Not shown: {hidden}. --explain=json lists everything.\n{next_step}")
+            format!(
+                "{NOTHING_COUNTED}\nNot shown: {hidden}. --explain=json lists everything.\n{next_step}"
+            )
         );
     }
 }
@@ -2423,9 +2434,14 @@ fn five_causes_in_packages_are_shown_and_the_others_counted() {
         closing_of(&entries)
     };
     let closing = |listed: &str| {
-        format!("Not shown: {listed}. --explain=json lists everything.\n{NO_WARNING}")
+        format!(
+            "{NOTHING_COUNTED}\nNot shown: {listed}. --explain=json lists everything.\n{NO_WARNING}"
+        )
     };
-    assert_eq!(hidden([5, 0, 0, 0, 0]), NO_WARNING);
+    assert_eq!(
+        hidden([5, 0, 0, 0, 0]),
+        format!("{NOTHING_COUNTED}\n{NO_WARNING}")
+    );
     assert_eq!(
         hidden([5, 1, 0, 0, 0]),
         closing("1 place in a package (@scope/b 1)")
@@ -2445,7 +2461,7 @@ fn what_needs_no_fix_is_only_counted() {
     assert_eq!(
         closing_of(&alone),
         format!(
-            "{hidden}\nNothing to fix. The slower code runs once, reads each value once, costs little or belongs to Bun."
+            "{NOTHING_COUNTED}\n{hidden}\nNothing to fix. The slower code runs once, reads each value once, costs little or belongs to Bun."
         )
     );
     let records = [once, warned_of(PROGRAM, LINE_2_COLUMN_14)];
@@ -2453,7 +2469,7 @@ fn what_needs_no_fix_is_only_counted() {
     assert_eq!(beside_warning.len(), 3);
     assert_eq!(
         closing_of(&beside_warning),
-        format!("{hidden}\n{ONE_WARNING}")
+        format!("{NOTHING_COUNTED}\n{hidden}\n{ONE_WARNING}")
     );
 }
 
@@ -2486,7 +2502,7 @@ fn json_says_when_there_is_nothing_to_fix() {
 
 #[test]
 fn no_cause_sentences() {
-    let last_line = |costs_in_program, costs_in_dependency| {
+    let closing = |costs_in_program, costs_in_dependency| {
         let access_counts = [
             module_counts(PROGRAM, costs_in_program),
             module_counts(DEPENDENCY, costs_in_dependency),
@@ -2497,20 +2513,32 @@ fn no_cause_sentences() {
         };
         let entries = entries_of(collect_text, records);
         assert_eq!(entries.len(), 1);
-        let closing = closing_of(&entries).to_string();
+        closing_of(&entries).to_string()
+    };
+    let last_line = |costs_in_program, costs_in_dependency| {
+        let closing = closing(costs_in_program, costs_in_dependency);
         closing.lines().last().expect("a line").to_owned()
     };
     const ALL_FREE: [u32; 4] = [0, 0, 0, 7];
     const NONE: [u32; 4] = [0; 4];
-    const NOTHING_COUNTED: &str = "The compiler counted no property access in your code. A function that nothing calls is not compiled, so this report does not cover it.";
     assert_eq!(
         last_line(ALL_FREE, [0, 0, 0, 2]),
         "Nothing to fix. The compiler found no slow code."
     );
     assert!(last_line(ALL_FREE, [0, 1, 0, 0]).starts_with("The compiler recorded no reason"));
-    assert_eq!(last_line(NONE, NONE), NOTHING_COUNTED);
-    assert_eq!(last_line(NONE, [0, 0, 0, 2]), NOTHING_COUNTED);
-    assert!(last_line(NONE, [0, 1, 0, 0]).starts_with("The compiler recorded no reason"));
+
+    assert_eq!(closing(NONE, NONE), NOTHING_COUNTED);
+    assert_eq!(
+        closing(NONE, [0, 0, 0, 2]),
+        format!(
+            "100% of property accesses in packages run at full speed (2 of 2), not counting those that need no fix.\n{NOTHING_COUNTED}"
+        )
+    );
+    let with_bug = closing(NONE, [0, 1, 0, 0]);
+    let lines: Vec<&str> = with_bug.lines().collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[1], NOTHING_COUNTED);
+    assert!(lines[2].starts_with("The compiler recorded no reason"));
 }
 
 #[test]

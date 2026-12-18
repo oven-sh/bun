@@ -10314,15 +10314,35 @@ impl<'p, 's> Checker<'p, 's> {
     #[inline(never)]
     fn resolve_array_mutation(&mut self, file: FileId, expr: ExprId) {
         let hir = self.hir(file);
+        // Nothing that's resolved in a loop is stored, and resolving `a.push(x)` asks for `a`. So each mutation would resolve
+        // all those before it again.
         match hir[expr].kind {
-            ExprKind::Call(_) if !self.is_in_flight(Query::Call(file, expr)) => {
+            ExprKind::Call(c)
+                if !(hir.ids(hir[c].args)).all(|arg| self.has_added_before(file, arg))
+                    && !self.is_in_flight(Query::Call(file, expr)) =>
+            {
                 self.resolved_signature(file, expr);
             }
-            ExprKind::Assign { value, .. } if !self.is_in_flight(Query::Expr(file, value)) => {
+            ExprKind::Assign { value, .. }
+                if !self.has_added_before(file, value)
+                    && !self.is_in_flight(Query::Expr(file, value)) =>
+            {
                 self.type_of_expr(file, value);
             }
             _ => {}
         }
+    }
+
+    /// True if `add_evolving_element` has added `value` before, and finds its type in `contextFreeTypes`.
+    fn has_added_before(&self, file: FileId, value: ExprId) -> bool {
+        let value = match self.hir(file)[value].kind {
+            ExprKind::Spread(inner) => inner,
+            _ => value,
+        };
+        (self.flow_memo.context_free_types_in_loops).contains_key(&(file, value))
+            || (self.p.context_free_expr_types)
+                .get(&self.task, &(file, value))
+                .is_some()
     }
 
     fn add_mutation(

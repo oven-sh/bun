@@ -373,6 +373,8 @@ Other threads can still see a temporary value, and it can stay for good, in thes
 
 An uncaught error that has no `stack` of its own and inherits from another error waits if a thread is running `Error.prepareStackTrace` for that one. Bun can't collect garbage during that wait, so a formatter that allocates a lot can stall or use a lot of memory.
 
+During that wait, and while a thread of a compiled executable waits for another to load a built-in such as `process.nextTick`, threads on the same native thread can't force a collection. `Bun.gc(true)` returns without one, a buffer or `WebAssembly.Memory` that only fits after one throws, and a heap snapshot waits for up to three seconds and then throws. A heap snapshot on any other thread, or the one that `--heap-prof` takes at exit, waits without a limit and can deadlock.
+
 In a `ShadowRealm` that a thread has created, other threads on the same native thread skip `Error.prepareStackTrace` while a call to it is waiting.
 
 ### Loops over a shared array
@@ -709,7 +711,7 @@ To avoid this, put what the thread needs in a module that doesn't import the ent
 A CommonJS file that calls `require()` on an ES module that imports it forms a cycle. Node.js throws `ERR_REQUIRE_CYCLE_MODULE` for most of these. Bun loads them, and the result depends on which thread enters the cycle, and where:
 
 - If the main thread loads any part of the cycle, later importers of a CommonJS file in it can silently get only the exports that it had when the cycle came back to it, and an error that it throws after that can be lost. This also happens without threads, and on any thread in the test runs described below.
-- If several threads load the cycle at once, one can silently get a member before the rest has finished, or miss its error. A load can also throw `require() async module` or a `ReferenceError`.
+- If several threads load the cycle at once, one can silently get a member before the rest has finished, or miss its error. For example, in a compiled program, if one thread's `require()` of the CommonJS file throws, an `import()` of that file that another thread started in the meantime can resolve with partial exports instead of rejecting. A load can also throw `require() async module` or a `ReferenceError`.
 - If a thread imports a CommonJS file in the cycle while the main thread is loading it, two `import()` calls for that file can give different namespace objects. To avoid this, remove the cycle, or let the main thread finish loading it before you start the threads.
 - If an import of a package fails inside such a cycle, a second import can succeed without the error.
 - A compiled CommonJS file has one set of exports for all of its importers. One that imported it inside the cycle can see them change when the file ends. If the file throws, loading such an importer later can fail with that error, or run the file again.
@@ -727,10 +729,11 @@ In such a run, a `require()` that never runs is enough to make a cycle. When sev
 - If one importer calls `join()` on another before its own import has settled, the other's import can get stuck. It rejects with the `Deadlock` error once every thread is blocked. While any other thread is running or has a timer, it hangs without an error. `asyncJoin()` avoids this. An import of a file from disk, an `import.defer()` or an `import.source()` can get stuck this way even without a cycle.
 - A `require()` can throw `require() async module`, a module can run before one that it imports has finished, a CommonJS file can get two namespace objects, and a package from disk that throws can run twice.
 - An `await import()` of a cycle of ES modules and CommonJS files can stay pending forever.
+- If a thread enters such a cycle through an ES module, the main thread's `import()` of the CommonJS file while it is still running can resolve without waiting, with only the exports assigned so far, even if the file then throws.
 - If the threads start while a test file's own imports are still loading, those can run on another thread, or the run can hang without an error, even with `asyncJoin()`.
 - Once the main thread has imported code from disk, a thread's `import()` can spin forever while the main thread has such an import pending.
 
-Even without a cycle, a `require()` in such a run can throw `require() async module` if several threads each require an ES module from disk while their `import()` of it is pending.
+Even without a cycle, a `require()` in such a run can throw `require() async module` if several threads at once require ES modules from disk that import the same file or built-in module.
 
 To avoid these faults of `bun test --aot`, import those modules before you start the threads, with an `import` statement or `await import()`. Import each module that the threads will ask for: loading only the cycle isn't enough. If the `require()` does run, remove the cycle instead, since loading it on the main thread can lose exports or an error.
 
@@ -765,13 +768,15 @@ The last can also happen without `--useJSThreads`, if the helper mocks a module 
 
 Under `bun test --aot`, a thread that loads a module while the original of a mocked CommonJS package is running can get `undefined` for its exports, or crash. To avoid this, `await import()` the packages that import the mocked one before you start the threads.
 
+In such a run, a thread that loads a mocked CommonJS file or ES module package while another thread runs its original, as through `jest.requireActual()` or `importOriginal`, can get the real module. Later loads and its importers can keep it. Two threads that load a module that re-exports a mock at the same time can get different namespace objects. Load the mock, its original and their importers before you start the threads.
+
 With `--useJSThreads` and `--rerun-each`, the runs of a compiled test file share its imports. If a module loads again, a function left over from an earlier run reads the new module.
 
 Don't change a mock or reset the modules while another thread is loading a module that imports the mocked one. That module can read `undefined` from the mock, or its load can fail. Even without a mock, calling `resetModules()` while other threads load modules can hang the run, and with one it can crash. Join those threads first.
 
 ### Async module mocks
 
-Await an `import()` of a module that has an async `mock.module()` factory before other threads load it.
+Await an `import()` of a module that has an async `mock.module()` factory before other threads load it. Do the same for a CommonJS file that is mocked without a factory, or the import can reject with a false `Circular import` error.
 
 With `--aot`, don't mock or unmock a built-in module after `vi.resetModules()` while other threads use it. They can see the mock through a namespace that they imported earlier.
 
@@ -1171,7 +1176,6 @@ io.on("connection", socket => {
 - **Scheduling.** With more than 512 threads at once, or under `ulimit -v` or `ulimit -d`, threads take turns on each native thread. One long native call, such as a regular expression match or `JSON.parse()`, then holds up the others on it. The number is lower when memory, file descriptors or native threads are scarce, and zero once Bun has run out of one of them. Threads that came to share a native thread can keep sharing it after the others have ended. Native threads stay until the process exits. With any number of threads, an operation that pauses every thread waits for such a call. While every core is busy, a thread that wakes up can wait about 2 ms for each busy thread ahead of it on its native thread.
 - **Hundreds of threads.** Bun doesn't limit running threads to the number of cores. If each computes for tens of milliseconds or more, all of them can run at once, each with its own memory. If running threads keep every core busy by starting new ones, those waiting to start can begin as slowly as 10 a second, or not at all while the process has no free file descriptor. That takes more than 512 threads, or fewer under `ulimit` limits. Bursts on an overloaded machine can also leave about 500 native threads, which stay until the process exits. To bound latency and memory, [limit how many run at once](#run-many-jobs).
 - **Work that isn't interrupted.** An endless chain of promise callbacks that are all built-in functions keeps its native thread, so the threads that share it never run. Garbage collection and other pauses wait for a run of promises that have no callbacks, for built-in `FinalizationRegistry` callbacks and for a deep recursion to return.
-- **The first `process.nextTick()`.** In a compiled executable whose threads share native threads (by default, with more than 512 at once), threads that make the program's first calls at the same time can stay paused until the others on their native thread wait or end. No garbage is collected meanwhile, and a thread that spins until one of them has run never ends. Call `process.nextTick(() => {})` once before you start the threads.
 - **Running out of memory.** A server that writes a lot of shared data can peak at 3 to 4 times its live data. 1,000 threads that each passed 20 MB to a promise callback peaked at 18 GB. On Linux, a process that is close to `vm.max_map_count` can abort during garbage collection. Limit how many threads run at once.
 - **Memory of native threads.** Each native thread keeps the buffers and caches of the APIs that its threads have used, even when it is idle. In a program that uses many APIs on short-lived threads, that can slowly grow to 5 MB or more for each. To keep it low, limit how many threads run at once.
 - **CPU affinity on Linux.** To move one of its native threads to a free core, Bun briefly narrows the affinity of that native thread and then restores it. It doesn't do this under a seccomp filter.

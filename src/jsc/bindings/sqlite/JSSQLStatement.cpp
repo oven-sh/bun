@@ -161,7 +161,7 @@ static void countHeldSqliteMutexes()
 static bool mayParkInSqlite(JSC::VM* vm)
 {
     return vm && vm->isThreadVM() && vm->entryScope && !Bun::sqliteScriptIsForbidden
-        && !vm->exceptionForInspection() && vm->heap.mutatorState() == JSC::MutatorState::Running && !vm->heap.isDeferred();
+        && !vm->exceptionForInspection() && vm->heap.mutatorState() == JSC::MutatorState::Running && !JSC::ThreadScheduler::currentThreadDefersCollections(*vm);
 }
 
 #if LAZY_LOAD_SQLITE

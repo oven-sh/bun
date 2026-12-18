@@ -183,10 +183,10 @@ pub struct RuntimeTranspilerStore {
     /// JS thread only.
     import_order: RefCell<ImportOrder>,
     /// The fetches that have begun. A plugin may begin another one.
-    fetches: RefCell<Vec<Fetch>>,
+    pub(crate) fetches: RefCell<Vec<Fetch>>,
 }
 
-struct Fetch {
+pub(crate) struct Fetch {
     graph: GraphID,
     /// The module with the `import` statement that the job of the fetch is for.
     importer: Option<String>,

@@ -222,6 +222,108 @@ const compiledRuns: Record<string, Record<string, string>> = {
         expect(Date.now()).toBe(5);
       });`,
   },
+  "Threads each require() a module from disk while their import() of it is pending": {
+    "mocked.js": "export {};",
+    "one.test.js": `
+      import "./mocked.js";
+      import { mock, test } from "bun:test";
+      import { writeFileSync } from "node:fs";
+      import { resolve } from "node:path";
+      // With a mock the threads share the loader.
+      mock.module("./mocked.js", () => ({}));
+      test("loads", async () => {
+        const state = { isDone: false };
+        // It stops them between the steps of a load.
+        const collector = new Thread(() => { while (!Atomics.load(state, "isDone")) Bun.gc(true); });
+        const load = async id => {
+          for (let i = 0; i < 20; i++) {
+            const name = id + "-" + i + ".mjs", path = resolve(name);
+            writeFileSync("imported-" + name, "export {};");
+            writeFileSync(path, 'import "./imported-' + name + '"; export default ' + i);
+            const imported = import(path);
+            for (let ticks = i % 10; ticks--; ) await 0;
+            if (require(path).default !== i || (await imported).default !== i) throw new Error(name);
+          }
+        };
+        await Promise.all(Array.from({ length: 24 }, (_, id) => new Thread(load, id).asyncJoin())).finally(() => {
+          Atomics.store(state, "isDone", true);
+          return collector.asyncJoin();
+        });
+      }, 100_000);`,
+  },
+  "the getters of CommonJS files run no more often when their loads overlap on one native thread": {
+    ...Object.fromEntries(
+      ["alone", "first", "second"].flatMap(name => [
+        [
+          `${name}.cjs`,
+          `Object.defineProperty(exports, "value", { enumerable: true, get: () => globalThis.reads.${name}++ });
+           require("./${name}-0.mjs");
+           globalThis.hooks.${name}?.();`,
+        ],
+        ...[0, 1, 2, 3].map(i => [`${name}-${i}.mjs`, `import * as all from "./${name}.cjs"; export { all };`]),
+        [`${name}.mjs`, `import "./${name}-1.mjs"; import "./${name}-2.mjs"; export { all } from "./${name}-3.mjs";`],
+      ]),
+    ),
+    "mocked.mjs": `export default 1;`,
+    "one.test.js": `
+      import { expect, mock, test } from "bun:test";
+      mock.module("./mocked.mjs", () => ({ default: 2 }));
+      test("loads", async () => {
+        await import("./mocked.mjs");
+        const steps = new Int32Array(new SharedArrayBuffer(12));
+        const go = i => (Atomics.store(steps, i, 1), Atomics.notify(steps, i)), until = i => Atomics.wait(steps, i, 0);
+        const reads = (globalThis.reads = { alone: 0, first: 0, second: 0 });
+        globalThis.hooks = { first: () => (go(0), until(1)), second: () => (go(1), until(2)) };
+        const second = new Thread(() => (until(0), require("./second.mjs")));
+        const first = new Thread(() => [require("./alone.mjs"), require("./first.mjs"), go(2)]);
+        globalThis.loaded = [first.join(), second.join()];
+        expect(reads.alone).toBeGreaterThan(0);
+        expect(reads).toEqual({ alone: reads.alone, first: reads.alone, second: reads.alone });
+      });`,
+  },
+  "a module that re-exports a mock has all its names while another thread loads it too": {
+    "barrel.mjs": `export * from "./mocked.mjs";`,
+    "mocked.mjs": `export * from "./leaf.mjs"; export * from "./dynamic.cjs"; export const own = 1;`,
+    "leaf.mjs": `export const x = 1;`,
+    "dynamic.cjs": `globalThis.hook?.(); module.exports = Object.defineProperty({}, "dynamic", { enumerable: true, get: () => 1 });`,
+    "one.test.js": `
+      import { expect, mock, test } from "bun:test";
+      const steps = new Int32Array(new SharedArrayBuffer(16));
+      const go = i => (Atomics.store(steps, i, 1), Atomics.notify(steps, i)), until = (i, ms) => Atomics.wait(steps, i, 0, ms);
+      test("loads", async () => {
+        mock.module("./mocked.mjs", importOriginal => ({ own: 2 }));
+        require("./mocked.mjs");
+        // Nothing shows that the thread has begun to wait for this file.
+        globalThis.hook = () => (go(0), until(1, 300));
+        const load = () => Object.keys(require("./barrel.mjs")).join();
+        const thread = new Thread(() => (until(0), load()));
+        expect([load(), await thread.asyncJoin()]).toEqual(["dynamic,own,x", "dynamic,own,x"]);
+      });`,
+  },
+  "a factory ends before that of its import() runs, while a thread's import() waits for it": {
+    ...Object.fromEntries(["a", "b", "c"].map(name => [`${name}.mjs`, `export const value = 1;`])),
+    "one.test.js": `
+      import { expect, mock, test } from "bun:test";
+      const steps = new Int32Array(new SharedArrayBuffer(16));
+      const go = i => (Atomics.store(steps, i, 1), Atomics.notify(steps, i)), until = (i, ms) => Atomics.wait(steps, i, 0, ms);
+      test("loads", async () => {
+        const order = [];
+        let inner;
+        mock.module("./a.mjs", () => ({ value: 2 }));
+        mock.module("./b.mjs", () => {
+          // Nothing shows that the thread has begun to wait for this factory.
+          go(1), until(2), until(3, 200);
+          inner = import("./c.mjs");
+          return { value: order.push("b") };
+        });
+        mock.module("./c.mjs", () => ({ value: order.push("c") }));
+        const thread = new Thread(() => [import("./a.mjs"), go(0), until(1), go(2)][0]);
+        until(0);
+        await import("./b.mjs");
+        await Promise.all([inner, thread.asyncJoin()]);
+        expect(order).toEqual(["b", "c"]);
+      });`,
+  },
 };
 
 const flagsForMocks = (files: Record<string, string>) =>
@@ -229,17 +331,47 @@ const flagsForMocks = (files: Record<string, string>) =>
 
 test.concurrent.each(Object.entries(compiledRuns))(
   "in a compiled run, %s",
-  async (_, files) => {
+  async (name, files) => {
     using dir = tempDir("threads-test-runner", files);
     await using proc = Bun.spawn({
       cmd: [bunExe(), "test", "--aot", ...flagsForMocks(files), "./one.test.js"],
-      env: bunEnv,
+      env: name.endsWith("on one native thread")
+        ? { ...bunEnv, BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" }
+        : bunEnv,
       cwd: String(dir),
       stdout: "ignore",
       stderr: "pipe",
     });
     const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
     expect({ stderr, exitCode }).toEqual(endOfCompiledTestRun(1));
+  },
+  120_000,
+);
+
+test.concurrent(
+  "in a compiled run, a thread does not use up the mock that a helper of an earlier test file installs",
+  async () => {
+    using dir = tempDir("threads-test-runner", {
+      "mocked.js": `export const value = "real";`,
+      "helper.js": `import { vi } from "bun:test"; vi.doMock("./mocked.js", () => ({ value: "mock" }));`,
+      "one.test.js": `import { test } from "bun:test"; test("one", () => void require("./helper.js"));`,
+      "two.test.js": `
+        import { expect, test } from "bun:test";
+        test("two", () => {
+          expect(() => new Thread(() => require("./helper.js")).join()).toThrow("Only the main thread");
+          require("./helper.js");
+          expect(require("./mocked.js").value).toBe("mock");
+        });`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "test", "--aot", "--useJSThreads", "./one.test.js", "./two.test.js"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect({ stderr, exitCode }).toEqual(endOfCompiledTestRun(2));
   },
   120_000,
 );

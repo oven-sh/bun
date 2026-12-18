@@ -12,6 +12,7 @@
 #include "headers-handwritten.h"
 #include <JavaScriptCore/AOTInstance.h>
 #include <JavaScriptCore/ErrorInstanceInlines.h>
+#include <JavaScriptCore/FrameTracers.h>
 #include <JavaScriptCore/JSNativeStdFunction.h>
 #include <JavaScriptCore/JSThread.h>
 #include <JavaScriptCore/ModuleThreads.h>
@@ -24,6 +25,9 @@
 namespace Bun {
 
 void setLoadsOfThreadAside(const ScopedLambda<void()>&); // BunCompiledModules.cpp
+bool areLoadsOfThreadAtRest(); // BunCompiledModules.cpp
+void setEntriesWithoutTrackingAside(JSC::VM&, const ScopedLambda<void()>&); // NodeAsyncHooks.cpp
+bool waitsForMicrotasksThatBeganWithoutAsyncContextTracking(); // NodeAsyncHooks.cpp
 
 using namespace JSC;
 
@@ -103,6 +107,7 @@ extern "C" void Bun__JSThreads__attachGlobal(void* bunVM, JSGlobalObject*);
 extern "C" void Bun__JSThreads__didCreateVM(void* bunVM);
 extern "C" void Bun__JSThreads__willRunThread(void* bunVM);
 extern "C" uint64_t Bun__JSThreads__stateOfEventLoop(void* bunVM);
+extern "C" void Bun__JSThreads__assertIsAtRest(void* bunVM);
 extern "C" void Bun__JSThreads__performCheckpoint(void* bunVM);
 extern "C" void Bun__JSThreads__runEventLoop(void* bunVM);
 extern "C" void* Bun__JSThreads__claimEventLoop(ThreadMailbox*, JSThread*, uint64_t threadID);
@@ -351,22 +356,58 @@ class ThreadHost final : public ThreadScheduler::Client {
             stateOfThisThread->rejectedPromises.append(vm, stateOfThisThread->ownerOfRejectedPromises, promise, owner, asyncContext);
     }
 
+    // The first Thread to unwind clears the VM's termination. The engine only fires the trap again, which a DeferTermination does not go by.
+    class TerminationSetAside {
+    public:
+        explicit TerminationSetAside(VM& vm)
+            : m_vm(vm)
+            , m_needsRequest(vm.hasPendingTerminationException() || vm.hasTerminationRequest())
+        {
+            if (vm.hasPendingTerminationException())
+                m_exception.emplace(vm);
+        }
+
+        ~TerminationSetAside()
+        {
+            if (m_needsRequest)
+                m_vm.setHasTerminationRequest();
+        }
+
+    private:
+        VM& m_vm;
+        bool m_needsRequest;
+        std::optional<SuspendExceptionScope> m_exception;
+    };
+
     // A thread-local variable or a member of the VM that is set around a call to script belongs here.
     static void setCallsAside(VM& vm, const ScopedLambda<void()>& function)
     {
         SetForScope isPreparingStackTrace { BindingsOfThread::of(vm).isInsideErrorPrepareStackTraceCallback, false };
         SetForScope isResolvingImport { Zig::BunPlugin::OnResolve::isResolvingImportStatement, false };
-        // A VMInquiry can wait, as for the thread that is formatting an error's stack.
-        SetForScope disallowVMEntryCount { vm.disallowVMEntryCount, 0u };
         auto rest = [&] {
+            TerminationSetAside termination { vm };
             setChainHandlersAside(vm, vm.aotState().instances.span(), [&] {
-                setLoadsOfThreadAside([&] { Bun__JSThreads__setThreadAside(&function); });
+                setEntriesWithoutTrackingAside(vm, [&] {
+                    setLoadsOfThreadAside([&] { Bun__JSThreads__setThreadAside(&function); });
+                });
             });
         };
         if (auto* setRunsAside = stateOfThisThread->setRunsOfNodeVMAside)
             return setRunsAside(rest);
         rest();
     }
+
+#if ASSERT_ENABLED
+    void assertIsAtRest(VM& vm) final
+    {
+        ASSERT(!BindingsOfThread::of(vm).isInsideErrorPrepareStackTraceCallback);
+        ASSERT(!Zig::BunPlugin::OnResolve::isResolvingImportStatement);
+        ASSERT(stateOfThisThread->rejectedPromises.isEmpty());
+        ASSERT(!waitsForMicrotasksThatBeganWithoutAsyncContextTracking());
+        ASSERT(areLoadsOfThreadAtRest());
+        Bun__JSThreads__assertIsAtRest(WebCore::clientData(vm)->bunVM);
+    }
+#endif
 
     // A handler in a compiled chain of then() has its closure in the Instance, and can be preempted before it has read its captures.
     static void setChainHandlersAside(VM& vm, std::span<AOT::Instance* const> instances, const ScopedLambda<void()>& function)

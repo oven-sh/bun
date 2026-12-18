@@ -45,7 +45,8 @@ const sources = {
     new ReadableStream({ type: "direct", pull: c => (n++ ? c.close() : (c.write("1"), later())) }),
   "next() in ReadableStream.from()": (later, n = 0) =>
     ReadableStream.from(iterable({ next: () => later({ done: n++ > 0, value: bytes("1") }) })),
-  "element in ReadableStream.from()": later => ReadableStream.from([later(bytes("1"))]),
+  // Made on demand: fetch() connects before it reads, and a rejection until then would be unhandled.
+  "element in ReadableStream.from()": later => ReadableStream.from(["1"].values().map(one => later(bytes(one)))),
   "next() of a body": (later, n = 0) =>
     new Response(iterable({ next: () => later(n++ ? { done: true } : { value: bytes("1") }) })).body,
   "await in a generator body": later =>

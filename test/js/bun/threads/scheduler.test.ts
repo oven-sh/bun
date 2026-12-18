@@ -737,6 +737,51 @@ describe.concurrent("what the host keeps for a Thread stays its own on a shared 
     expect(await runScript(script, { env: { BUN_JSC_jsThreadTimeSlice: "10000000" } })).toEqual(prints("a\n0\n"));
   });
 
+  test("a timeout of node:vm that has to wait for a built-in to be made", async () => {
+    const result = await runScript(`
+      import { Readable } from "node:stream";
+      import vm from "node:vm";
+      const { on } = Readable.prototype;
+      // Termination is deferred here, so nothing shows when the time is up.
+      Readable.prototype.on = function (...args) {
+        // If the timer is late, the first switch reads the clock and the second finds the time up.
+        if (Atomics.wait(state, "step", 0, 100) === "timed-out") go(1), until(2), go(3), until(4), console.log("waited");
+        return on.apply(this, args);
+      };
+      function run() {
+        let didRead = false;
+        const context = vm.createContext({ read: () => (didRead = !!process.stdin) });
+        // The time can be up before read() is called.
+        for (let tries = 0; tries < 40; tries++) {
+          try { vm.runInContext("read(); for (;;);", context, { timeout: 50 }); }
+          catch ({ code }) { if (state.step || didRead || code !== "ERR_SCRIPT_EXECUTION_TIMEOUT") return go(5), code; }
+        }
+        return go(5), "never read";
+      }
+      const answer = step => (until(step), state.step === step && go(step + 1));
+      console.log(...(await all(run, () => (answer(1), answer(3), "unharmed"))));`);
+    expect(result).toEqual(prints("waited\nERR_SCRIPT_EXECUTION_TIMEOUT unharmed\n"));
+  });
+
+  test("a frozen property stays while another Thread waits in mockRestore()", async () => {
+    const script = `
+      import { spyOn } from "bun:test";
+      let isRestored = false;
+      const results = all(
+        () => { until(1); const spy = spyOn(Bun, "main", "get"); go(2), spy.mockRestore(); return (isRestored = true); },
+        () => (until(2), [isRestored, Reflect.deleteProperty(Object.freeze({ x: 1 }), "x"), go(3)].slice(0, 2)),
+      );
+      // mockRestore() creates every property of Bun, so it waits for Bun.sql, the next one that calls Symbol().
+      Bun.$;
+      const original = Symbol;
+      Symbol = new Proxy(Symbol, { apply: (_, __, [name]) => ((Symbol = original), go(1), until(3), Symbol(name)) });
+      ({ ...Bun });
+      console.log((await results).join());`;
+    expect(await runScript(script, { env: { BUN_JSC_jsThreadTimeSlice: "10000000" } })).toEqual(
+      prints("true,false,false\n"),
+    );
+  });
+
   test("native code calls script while another Thread waits in a lookup that may not run any", async () => {
     const script = `
       const error = new Error();
@@ -1119,6 +1164,82 @@ describe.concurrent("what the host keeps for a Thread stays its own on a shared 
     expect(result).toEqual(prints(`7 ${message}\n`));
   });
 
+  test("SQLite waits for a lock while another Thread has deferred collections", async () => {
+    const script = `
+      import { Database } from "bun:sqlite";
+      // Its report defers them, and waits for the stack of its prototype.
+      const error = new Error();
+      error.stack;
+      delete error.stack;
+      Error.prepareStackTrace = () => {
+        const db = new Database("locked.db");
+        db.run("BEGIN IMMEDIATE"), go(1), until(3), db.run("COMMIT"), until(4);
+      };
+      await all(
+        () => Object.getPrototypeOf(Object.setPrototypeOf(error, new Error())).stack,
+        () => (until(1), void setTimeout(() => { go(2); throw error; })),
+        () => {
+          until(2);
+          const db = new Database("locked.db");
+          db.run("PRAGMA busy_timeout = 3000"), go(3);
+          try { db.run("BEGIN IMMEDIATE"), console.log("locked"); } catch ({ code }) { console.log(code); }
+          go(4);
+        },
+      );`;
+    const result = await runScript(script, { env: { BUN_JSC_jsThreadTimeSlice: "10000000" } });
+    expect(result).toMatchObject({ stdout: "locked\n", exitCode: 1 });
+  });
+
+  describe("while another Thread waits with collections deferred", () => {
+    // The deferral lasts until step 3.
+    const runMeanwhile = (code: string) =>
+      runScript(
+        `
+        import * as jsc from "bun:jsc";
+        process.on("exit", () => until(4));
+        const targets = Array.from({ length: 50 }, () => ({}));
+        const [references] = await all(() => targets.map(target => new WeakRef(target)));
+        const error = new Error();
+        error.stack;
+        delete error.stack;
+        Error.prepareStackTrace = () => {
+          Error.prepareStackTrace = undefined;
+          go(1), until(3), console.log(references.filter(reference => reference.deref()).length, "alive");
+        };
+        await all(
+          () => Object.getPrototypeOf(Object.setPrototypeOf(error, new Error())).stack,
+          () => (until(1), void setTimeout(() => { go(2); throw error; })),
+          () => { until(2), targets.fill(null); ${code}; console.log("returned"), go(4); },
+        );`,
+        { env: { BUN_JSC_jsThreadTimeSlice: "10000000" } },
+      );
+
+    test.each([
+      "Bun.gc(true)",
+      "jsc.fullGC()",
+      "for (let i = 0; i < 20; i++) new WebAssembly.Memory({ initial: 1 })",
+      "go(3), Bun.generateHeapSnapshot()",
+      "go(3), Bun.generateHeapSnapshot('v8')",
+      "go(3), jsc.generateHeapSnapshotForDebugging()",
+      "go(3), console.takeHeapSnapshot()",
+    ])("nothing is freed by %s", async code => {
+      const { stdout, exitCode } = await runMeanwhile(code);
+      expect(stdout.match(/^(\d+ alive|returned)$/gm)?.sort()).toEqual(["50 alive", "returned"]);
+      expect(exitCode).toBe(1);
+    });
+
+    test("heapStats() does not report an empty heap", async () => {
+      const result = await runMeanwhile("const it = jsc.heapStats(); console.log(it.heapSize > 0, it.objectCount > 0)");
+      expect(result).toMatchObject({ stdout: "true true\nreturned\n50 alive\n", exitCode: 1 });
+    });
+
+    test("a heap snapshot gives up after three seconds if that one depends on it", async () => {
+      const result = await runMeanwhile("try { Bun.generateHeapSnapshot(); } catch (e) { console.log(e.message); }");
+      const message = "Cannot take a heap snapshot while another thread keeps garbage from being collected";
+      expect(result).toMatchObject({ stdout: `${message}\nreturned\n50 alive\n`, exitCode: 1 });
+    }, 30_000);
+  });
+
   test("a callback of SQLite can wait, and on the main thread also with a shared cache", async () => {
     const result = await runScript(`
       import { DatabaseSync } from "node:sqlite";
@@ -1166,6 +1287,59 @@ describe("bun compile", () => {
   afterAll(() => dir[Symbol.dispose]());
 
   testCases(() => [executable()], !locksEnvironment);
+
+  test("a built-in can be made at the end of the stack while another Thread is set aside", async () => {
+    using dir = tempDir("threads-end-of-stack", {
+      "deep.cjs": `
+        let sum = 0;
+        function tick(i) { sum += i; }
+        const calls = [function () { for (let i = 0; i < 300; i++) process.nextTick(tick, i); }, () => {}];
+        exports.descend = function descend(which) { try { descend(which); } catch { calls[which](); } };`,
+      "main.mjs": `
+        import { descend } from "./deep.cjs";
+        const state = { waits: 0, done: 0 };
+        const set = key => (Atomics.store(state, key, 1), Atomics.notify(state, key));
+        await Promise.all([
+          () => (queueMicrotask(() => {}), set("waits"), Atomics.wait(state, "done", 0)),
+          () => (Atomics.wait(state, "waits", 0), descend(process.argv.length >> 4), set("done")),
+        ].map(run => new Thread(run).asyncJoin()));
+        process.nextTick(() => console.log("ok"));`,
+    });
+    const program = join(String(dir), isWindows ? "deep.exe" : "deep");
+    const built = await run([bunExe(), "compile", join(String(dir), "main.mjs"), "--outfile", program]);
+    expect(built).toMatchObject({ exitCode: 0 });
+    const result = await run([program], { ...oneCarrier, BUN_JSC_jsThreadTimeSlice: "10000000" });
+    expect(result).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
+  }, 120_000);
+
+  test("Threads that make the first calls of process.nextTick() are not stuck behind one that spins", async () => {
+    using dir = tempDir("threads-first-tick", {
+      // In a loop, the function is made with collections deferred.
+      "ticks.cjs": `
+        let sum = 0;
+        function tick(i) { sum += i; }
+        exports.queueTicks = function () { for (let i = 0; i < 300; i++) process.nextTick(tick, i); };`,
+      "main.mjs": `
+        import { queueTicks } from "./ticks.cjs";
+        const left = { toStart: 24, toTick: 12 };
+        const end = Date.now() + 20_000;
+        function run(id) {
+          if (Atomics.sub(left, "toStart", 1) === 1) Atomics.notify(left, "toStart");
+          for (let count; (count = Atomics.load(left, "toStart")); ) Atomics.wait(left, "toStart", count);
+          if (id % 2) return queueTicks(), Atomics.sub(left, "toTick", 1);
+          while (Atomics.load(left, "toTick")) if (Date.now() > end) process.exit(1);
+        }
+        await Promise.all(Array.from({ length: 24 }, (_, id) => new Thread(run, id).asyncJoin()));
+        console.log("ok");`,
+    });
+    const program = join(String(dir), isWindows ? "ticks.exe" : "ticks");
+    const built = await run([bunExe(), "compile", join(String(dir), "main.mjs"), "--outfile", program]);
+    expect(built).toMatchObject({ exitCode: 0 });
+    for (let i = 0; i < 10; i++) {
+      const result = await run([program], { ...oneCarrier, BUN_JSC_jsThreadCarriers: "3" });
+      expect(result).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
+    }
+  }, 120_000);
 });
 
 const canPreload = isLinux && ["cc", "clang", "gcc"].some(name => Bun.which(name));

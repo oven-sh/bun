@@ -150,6 +150,30 @@ test("new Blob stringifies non-Blob object parts in order", async () => {
   expect(await new Blob(["a", ["x", "y"], "b"]).text()).toBe("ax,yb");
 });
 
+describe("the only part of an array", () => {
+  class Parts extends Array {}
+  test.each<[string, () => any, string]>([
+    ["none", () => [], ""],
+    ["a string", () => ["a"], "a"],
+    ["an integer", () => [1], "1"],
+    ["a double", () => [1.5], "1.5"],
+    ["undefined", () => [undefined], "undefined"],
+    ["a hole that was never filled", () => [,], "undefined"],
+    ["a hole after a delete", () => (array => (delete array[0], array))(["x"]), "undefined"],
+    ["an array", () => [["a", ["b"]]], "a,b"],
+    ["a Uint8Array", () => [new Uint8Array([65, 66])], "AB"],
+    ["a Blob", () => [new Blob(["in"])], "in"],
+    ["a frozen array's", () => Object.freeze(["f"]), "f"],
+    ["none, of a subclass", () => new Parts(), ""],
+    ["a subclass's", () => Parts.from(["d"]), "d"],
+    ["a getter's", () => Object.defineProperty([], 0, { get: () => "got" }), "got"],
+  ])("%s", async (_, parts, text) => {
+    expect(await new Blob(parts()).text()).toBe(text);
+    expect(await new File(parts(), "name").text()).toBe(text);
+    expect(await new Response(parts()).text()).toBe(text);
+  });
+});
+
 test("blob: can be fetched", async () => {
   const blob = new Blob(["Bun", "Foo"]);
   const url = URL.createObjectURL(blob);

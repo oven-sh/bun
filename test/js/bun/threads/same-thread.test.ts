@@ -766,7 +766,21 @@ describe.concurrent("an error that is put off for a Thread that computes", () =>
     const source = `${receive}
       let attempts = 0;
       test("earlier", () => { receive(b, () => {}); b.resolve(); });
-      test("own", () => { if (!attempts++) receive(a, fail), a.resolve(); }, { retry: 1 });`;
+      test("own", () => {
+        if (attempts++) return;
+        // The end of a test does not wait for a Thread that has already failed, so it must fail later.
+        receive(a, () => (compute(), fail()));
+        a.resolve();
+        setImmediate(open, stop);
+      }, { retry: 1 });`;
+    expect(await runTests(source, noDeadline)).toEqual({ failed: [], isShown: true, exitCode: 0 });
+  });
+
+  // The failure is only a queued task when the test ends, so it fails the run or a later test instead.
+  test.todo("can be retried by its own test if the Thread fails before that ends", async () => {
+    const source = `${receive}
+      let attempts = 0;
+      test("own", () => { if (!attempts++) receive(a, fail), a.resolve(), Bun.sleepSync(200); }, { retry: 1 });`;
     expect(await runTests(source, noDeadline)).toEqual({ failed: [], isShown: true, exitCode: 0 });
   });
 

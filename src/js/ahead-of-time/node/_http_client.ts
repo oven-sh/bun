@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_client.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 89e3b93945d35393cd120e7d15a548fb21476a4e854a2ae515edefa5fecdff05.
+// Written against that file with the SHA-256 951029680657e3d70a5b7761d31e176887b816965b2b402886a286426d517faa.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_client"
@@ -37,6 +37,7 @@ const kOutHeaders: typeof http.kOutHeaders = http.kOutHeaders;
 const kNeedDrain: typeof http.kNeedDrain = http.kNeedDrain;
 const kProxyConfig: typeof http.kProxyConfig = http.kProxyConfig;
 const kPerRequestCheckServerIdentity: typeof http.kPerRequestCheckServerIdentity = http.kPerRequestCheckServerIdentity;
+const kError: typeof http.kError = http.kError;
 const { validateInteger, validateBoolean, validateString, validateOneOf } = require("internal/validators");
 const { getTimerDuration } = require("internal/timers");
 const { addAbortSignal } = require("internal/streams/add-abort-signal");
@@ -77,7 +78,6 @@ function onCreateConnection(this: $Node.ClientRequest, err: unknown, socket?: $N
 
 const INVALID_PATH_REGEX = /[^\u0021-\u00ff]/;
 let perRequestCheckServerIdentityIndex = 0;
-const kError = Symbol("kError");
 const kPath = Symbol("kPath");
 // Chunks queued while parser.execute() is already running on this socket
 // (undefined when no execute() is in progress).
@@ -264,7 +264,6 @@ declare global {
       setNoDelay(noDelay?: boolean): void;
       setSocketKeepAlive(enable?: boolean, initialDelay?: number): void;
       clearTimeout(callback?: () => void): void;
-      [kError]?: Error | null;
       [kPath]: string;
       [kClientAsyncContext]?: import("./async_hooks").Frame;
       [kTraceRequestActive]?: boolean;

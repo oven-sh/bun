@@ -6,6 +6,7 @@
 #include "MimallocWTFMalloc.h"
 
 #include "ZigGlobalObject.h"
+#include "JSCommonJSModule.h"
 #include "wtf/Assertions.h"
 
 #include <JavaScriptCore/Completion.h>
@@ -83,6 +84,10 @@ Ref<SourceProvider> SourceProvider::create(
 
     auto string = resolvedSource.source_code.transferToWTFString();
     auto sourceURLString = resolvedSource.source_url.transferToWTFString();
+
+    // The record of such a file is made in Bun__analyzeTranspiledModule(), see Bun::hasRunAsCommonJS().
+    if (sourceType == JSC::SourceProviderSourceType::Module && !isBuiltin && !resolvedSource.already_bundled && Bun::hasCommonJSExtension(sourceURLString))
+        sourceType = JSC::SourceProviderSourceType::BunTranspiledModule;
 
     const auto getSourceOrigin = [&]() -> SourceOrigin {
         auto originPath = resolvedSource.origin_path.transferToWTFString();

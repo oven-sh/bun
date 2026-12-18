@@ -1538,7 +1538,9 @@ impl<'a, 's> FileScan<'a, 's> {
             for &(_, read) in names_spread.into_iter().flatten() {
                 let use_of_import = self.find_use_of_import(read);
                 let interest = self.interest_in_symbol(read, None);
-                for interest in use_of_import.into_iter().chain(interest) {
+                let fill = self.units.fills_of_namespaces.get(&read).copied();
+                let fill = fill.map(Interest::Piece);
+                for interest in use_of_import.into_iter().chain(interest).chain(fill) {
                     self.add_interest(reference, interest);
                 }
             }

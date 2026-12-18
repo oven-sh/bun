@@ -354,6 +354,7 @@ console.log(one(1), two(1), third(1), read.length);
           "other/a.txt": "return n + 10;\n",
           "other/inner/empty.txt": "",
           "other/linked.txt": text,
+          "k.mjs": "export const known = true, r = 1, x = 1;\n",
         });
         const folder = realpathSync(String(dir));
         symlinkSync(join(folder, "other", "inner"), join(folder, "dir", "link"));
@@ -387,6 +388,14 @@ console.log(text("${folder}/dir/a.txt")[0] === "x" ? build("return n + 1")(1) : 
         const measured = `${start}const build = code => new Function("n", code);
 console.log(build("return n + " + text("${folder}/dir/bytes.bin").length)(1));
 `;
+        const parsedAgain = `import { readFileSync } from "node:fs";
+import * as K from "./k.mjs";
+const text = path => readFileSync(import.meta.require.resolve(path), "utf8");
+const make = (c, v) => eval("(() => K." + c + " + " + v + ")");
+if (!K.known) make(text("${folder}/dir/a.txt")[0], 1);
+if (process.argv[9]) { make("r", K.r); make("x", K.x); let K; }
+console.log(typeof make(process.argv[2], 1));
+`;
         const cases: Record<string, { source: string; listed: string[]; printed: string }> = {
           "two-spellings": {
             source: makes(`${folder}/dir/a.txt`, `/.${folder}/dir/a.txt`),
@@ -412,6 +421,7 @@ console.log(build("return n + " + text("${folder}/dir/bytes.bin").length)(1));
           "a-file-or-another-with-its-text": { source: either, listed: ["dir/a.txt"], printed: "2" },
           "a-text-that-a-file-is-compared-with": { source: compared, listed: ["dir/a.txt"], printed: "2" },
           "a-text-that-a-file-rules-out": { source: ruledOut, listed: ["dir/a.txt"], printed: "none" },
+          "a-module-that-is-parsed-again": { source: parsedAgain, listed: ["dir/a.txt", "k.mjs"], printed: "function" },
           "a-file-that-is-not-utf-8": { source: measured, listed: ["dir/bytes.bin"], printed: "5" },
           "a-folder-above-a-link": {
             source: makes(`${folder}/dir/link/../a.txt`),

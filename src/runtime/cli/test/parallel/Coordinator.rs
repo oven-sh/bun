@@ -211,22 +211,16 @@ impl<'a> Coordinator<'a> {
             if !self.has_live_workers() {
                 break;
             }
-            // Bound the wait so we wake to scale up, or to look at the workers' children, even if no I/O arrives.
+            // Bound the wait so we wake to notice a signal, to scale up, or to look at the workers' children, even if no I/O arrives.
             let longest_wait_ms = [
+                Some(crate::jsc_hooks::MS_BETWEEN_SIGNAL_CHECKS),
                 self.may_scale_up().then_some(self.scale_up_after_ms),
                 (self.children_of_workers.as_ref()).map(|_| ChildrenOfWorkers::MS_BETWEEN_LOOKS),
             ];
-            if let Some(wait_ms) = longest_wait_ms.into_iter().flatten().min() {
-                const MS_PER_S: i64 = bun_core::time::MS_PER_S as i64;
-                let ts = bun_core::Timespec {
-                    sec: wait_ms / MS_PER_S,
-                    nsec: (wait_ms % MS_PER_S) * bun_core::time::NS_PER_MS as i64,
-                };
-                let loop_ = self.spawn.vm.event_loop().uws_loop();
-                loop_.tick_with_timeout(Some(&ts), bun_uws::NOW_NS_UNKNOWN);
-            } else {
-                self.spawn.vm.event_loop().auto_tick();
-            }
+            crate::jsc_hooks::auto_tick_within(
+                self.spawn.vm,
+                longest_wait_ms.into_iter().flatten().min(),
+            );
             self.handle_worker_events();
         }
         debug_assert!(self.schedule.running().next().is_none() && !self.has_work_to_hand_out());

@@ -842,7 +842,7 @@ export const socketFaultInjection = {
   clear: $bindgen("socket_body.bind.ts", "clearSocketFaults"),
 };
 
-/** Runs the uSockets timeout sweep of this thread's loop `count` times. The loop runs one every 4 seconds. */
+/** Runs the uSockets timeout sweep of this thread's loop `count` times. Each one stands for 4 seconds. */
 export const sweepSocketTimers = $bindgen("socket_body.bind.ts", "sweepSocketTimers");
 export const fakeLibraryTimers = $bindgen("FakeTimers.bind.ts", "fakeLibraryTimers");
 

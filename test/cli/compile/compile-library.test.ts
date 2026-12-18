@@ -298,11 +298,11 @@ describe.concurrent("bun build --library", () => {
     expect(json(join(String(dir), "dist/package.json")).exports["./more0"]).toEqual(conditions("more0"));
   });
 
-  test("--dts alone still names nine entry points from the working directory", async () => {
+  test("--dts alone names nine entry points from their folder too", async () => {
     using dir = projectWith(nine, { compilerOptions: { strict: true, lib: ["esnext"] } });
     const built = await bun(String(dir), "build", "--dts", ...nine, "--outdir", "dist");
     expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
-    const written = nine.flatMap(file => Object.values(conditions(file.slice(0, -3))).map(it => it.slice(2)));
+    const written = Object.values(ofNine).flatMap(name => Object.values(conditions(name)).map(it => it.slice(2)));
     expect(filesIn(join(String(dir), "dist"))).toEqual(written.sort());
   });
 
@@ -2307,6 +2307,15 @@ export { default as json } from "./a.json" with { type: "json" };`,
     expect(stderr).toStartWith(`error: could not add "a#b.ts" to "exports" in package.json`);
     expect(existsSync(join(String(dir), "dist"))).toBe(false);
     expect(exitCode).toBe(1);
+  });
+
+  test("a file of a package is no entry point", async () => {
+    using dir = tempDir("library-of-package", { ...sources, "node_modules/pkg/a.js": `export const a = 1;\n` });
+    expect(await bun(String(dir), "build", "--library", "pkg/a.js")).toEqual({
+      stdout: "",
+      stderr: `error: could not open the root directory "pkg": ENOENT\n`,
+      exitCode: 1,
+    });
   });
 
   test("JSX that is preserved can be written to a .jsx file", async () => {

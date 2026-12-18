@@ -1203,6 +1203,8 @@ This would result in a file structure like this:
 
 The `pages` directory is the first common ancestor of the entrypoint files, so Bun treats it as the project root. As a result, the generated bundles live at the top level of the `out` directory; there is no `out/pages` directory.
 
+If that directory doesn't exist, as with the files of a package, the root is the working directory. It usually is for an executable with nine or more entrypoints too.
+
 Override this by specifying the `root` option:
 
 <Tabs>

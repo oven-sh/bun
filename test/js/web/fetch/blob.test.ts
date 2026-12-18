@@ -504,6 +504,43 @@ test("Bun.file(path, {type}).formData() frees the bytes it read", async () => {
   await expectRssDeltaBelow(["--smol", "-e", code], { release: 32, debug: 64 });
 });
 
+test("the short text of a slice does not keep the bytes of the Blob", async () => {
+  const code = /* js */ `
+    const long = Buffer.alloc(4 * 1024 * 1024, "a").toString();
+    const texts = [];
+    async function run(calls) {
+      for (let i = 0; i < calls; i++) {
+        texts.push(await new Blob([long]).slice(0, 128).text());
+        texts.push(await new Response(new Blob([long]).slice(0, 128)).text());
+      }
+      Bun.gc(true);
+      return process.memoryUsage.rss();
+    }
+    const before = await run(4);
+    const after = await run(16);
+    if (texts.some(text => text !== texts[0])) throw new Error("wrong text");
+    console.log(JSON.stringify({ deltaMiB: (after - before) / 1024 / 1024 }));
+  `;
+  // Unfixed: 128 MiB, the 32 Blobs of 4 MiB.
+  await expectRssDeltaBelow(["--smol", "-e", code], { release: 32, debug: 64 });
+});
+
+test.each([1, 127, 128, 129, 4096])("text() of %d ASCII bytes", async length => {
+  const text = Buffer.alloc(length, "abc").toString();
+  const blob = new Blob([text]);
+  expect(await blob.text()).toBe(text);
+  expect(await blob.text()).toBe(text);
+  expect(await new Blob(["\uFEFF", text]).text()).toBe(text);
+  expect(await new Blob(["xyz", text, "xyz"]).slice(3, 3 + length).text()).toBe(text);
+
+  const response = new Response(blob);
+  expect(await response.text()).toBe(text);
+  expect(response.bodyUsed).toBe(true);
+  await expect(response.text()).rejects.toThrow(TypeError);
+  expect(await new Response(blob.stream()).text()).toBe(text);
+  expect(await blob.text()).toBe(text);
+});
+
 test("reading a file-backed Blob does not free the source's content type", async () => {
   using dir = tempDir("blob-text-keeps-type", {
     "data.txt": "hello",

@@ -838,6 +838,7 @@ impl<'bump> Parser<'bump> {
                 _ => return Ok(left),
             };
             let _ = self.advance();
+            self.skip_newlines();
 
             let right = self.parse_pipeline()?;
 
@@ -861,6 +862,7 @@ impl<'bump> Parser<'bump> {
             pipeline_items.push(item);
 
             while self.r#match(TokenTag::Pipe) {
+                self.skip_newlines();
                 expr = self.parse_compound_cmd()?;
                 let item = match expr.as_pipeline_item() {
                     Some(i) => i,
@@ -3375,15 +3377,14 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
         self.chars.peek()
     }
 
+    /// Up to the newline, which ends the command in front of the comment.
     fn eat_comment(&mut self) {
-        while let Some(peeked) = self.eat() {
-            if peeked.escaped {
-                continue;
-            }
-            if peeked.char == u32::from(b'\n') {
-                break;
-            }
+        // A backslash is like any other character in it, as in single quotes.
+        let state = core::mem::replace(&mut self.chars.state, CharState::Single);
+        while (self.peek()).is_some_and(|next| next.char != u32::from(b'\n')) {
+            let _ = self.eat();
         }
+        self.chars.state = state;
     }
 }
 

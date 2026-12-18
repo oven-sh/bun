@@ -10,7 +10,9 @@ import { isatty } from "tty";
 // `bun` runs a script. What follows it in the command shares its stdout, whose reader is slow.
 async function bytesOfCommand(command: string) {
   const cmd = ["sh", "-c", `bun() { "$BUN" -e "$@"; }\n{ ${command}; } | { sleep 0.3; wc -c; }`];
-  await using proc = spawn({ cmd, env: { ...bunEnv, BUN: bunExe() }, stdout: "pipe", stderr: "pipe" });
+  // CI sets this flag with a sanitizer. It ends a detached child together with its parent.
+  const env = { ...bunEnv, BUN: bunExe(), BUN_FEATURE_FLAG_NO_ORPHANS: undefined };
+  await using proc = spawn({ cmd, env, stdout: "pipe", stderr: "pipe" });
   const [stdout, stderr] = await Promise.all([proc.stdout.text(), proc.stderr.text()]);
   return { bytes: Number(stdout), stderr: stderr.trim() };
 }

@@ -619,6 +619,10 @@
     "default": 4000,
     "asan": 5600
   },
+  "aot/imports-by-file-url.test.ts": {
+    "default": 520,
+    "asan": 1000
+  },
   "aot/resolved-urls-keep-their-queries.test.ts": {
     "default": 520,
     "asan": 1000

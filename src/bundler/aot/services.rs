@@ -2,6 +2,7 @@ use super::assets::EmbeddedFiles;
 use super::plugins::PluginRequests;
 use super::{assets, components, data_loaders, defines, native_plugins, page_bundles};
 use crate::options_impl::BundleOptions;
+use crate::resolve_import::split_file_url;
 use crate::{BundleV2, OutputFile, Transpiler, Worker};
 use bun_alloc::Arena;
 use bun_aot::load::source_provider::{
@@ -136,9 +137,10 @@ impl FileFinder {
         let mut directory =
             bun_paths::Path::from(&bun_paths::to_native(to_native(search.directory)));
         directory.push_trailing_sep();
+        let of_url = split_file_url(search.specifier);
         let result = resolver.resolve_and_auto_install(
             &directory,
-            search.specifier,
+            (of_url.as_ref()).map_or(search.specifier, |(path, _)| &path[..]),
             kind,
             GlobalCache::disable,
         );

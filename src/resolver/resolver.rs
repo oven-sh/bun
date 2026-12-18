@@ -487,15 +487,42 @@ pub struct Resolver<'a> {
 
 /// Differs once an entry was added to a folder or removed from it.
 #[derive(Copy, Clone, PartialEq, Eq)]
-struct FolderVersion {
-    device: u64,
-    inode: u64,
-    changed: (i64, i64),
+enum FolderVersion {
+    Settled {
+        device: u64,
+        inode: u64,
+        changed: (i64, i64),
+    },
+    /// Also differs once the text of the package.json does.
+    Hashed(u64),
 }
 
 impl FolderVersion {
-    /// `None` also if the folder has just changed: its next change could have the same time.
     fn read(path: &[u8]) -> Option<Self> {
+        Self::read_settled(path).or_else(|| Self::read_hashed(path))
+    }
+
+    /// What a bust throws away is never freed, so a folder whose time does not tell is compared by what it holds.
+    fn read_hashed(path: &[u8]) -> Option<Self> {
+        let dir = bun_sys::Dir::open(path).ok()?;
+        // Without `O_NONBLOCK`, opening a named pipe waits for a writer.
+        let flags = bun_sys::O::RDONLY | bun_sys::O::NONBLOCK;
+        let package_json = (dir.open_file(b"package.json", flags, 0).ok())
+            .filter(|file| matches!(file.kind(), Ok(bun_sys::EntryKind::File)))
+            .and_then(|file| file.read_to_end().ok())
+            .unwrap_or_default();
+        let mut hash = bun_hash::XxHash64::hash(0, &package_json);
+        let mut entries = bun_sys::iterate_dir(dir.fd());
+        while let Some(entry) = entries.next().ok()? {
+            let seed = (entry.ino << 8) | entry.kind() as u64;
+            // A sum, since the order of a listing can change.
+            hash = hash.wrapping_add(bun_hash::XxHash64::hash(seed, entry.name.slice_u8()));
+        }
+        Some(Self::Hashed(hash))
+    }
+
+    /// `None` also if the folder has just changed: its next change could have the same time.
+    fn read_settled(path: &[u8]) -> Option<Self> {
         /// More than the resolution of the times of any file system.
         const SETTLING_TIME: std::time::Duration = std::time::Duration::from_secs(3);
         if cfg!(windows) {
@@ -507,7 +534,7 @@ impl FolderVersion {
         let settled_at = std::time::Duration::from_secs(u64::try_from(changed.sec).ok()?)
             .saturating_add(SETTLING_TIME);
         let now = std::time::UNIX_EPOCH.elapsed().ok()?;
-        (settled_at < now).then_some(Self {
+        (settled_at < now).then_some(Self::Settled {
             device: stat.dev,
             inode: stat.ino,
             changed: (changed.sec, changed.nsec),
@@ -2448,6 +2475,8 @@ impl<'a> Resolver<'a> {
 
     /// Bust the directory cache for the given path, which may end in a separator.
     pub fn bust_dir_cache(&mut self, path: &[u8]) -> bool {
+        // The folder can go back to that version after it was read in another.
+        _ = (self.folder_versions).remove(bun_paths::without_trailing_sep(path));
         Self::bust_dir_cache_in(self.rfs(), path)
     }
 
@@ -2458,11 +2487,11 @@ impl<'a> Resolver<'a> {
         if version.is_some() && self.folder_versions.get(path) == version.as_ref() {
             return false;
         }
-        match version {
-            Some(version) => self.folder_versions.put(path, version),
-            None => _ = self.folder_versions.remove(path),
+        let busted = self.bust_dir_cache(path);
+        if let Some(version) = version {
+            self.folder_versions.put(path, version);
         }
-        self.bust_dir_cache(path)
+        busted
     }
 
     /// For a package that was not found from `source_dir`: whether it was installed after the folders around it were read.
@@ -2539,7 +2568,9 @@ impl<'a> Resolver<'a> {
 
     /// Whether the caches know `package`, which lies in the `node_modules` of `folder`, and lead there from `source_dir`.
     fn finds_package_folder(&mut self, source_dir: &[u8], folder: &[u8], package: &[u8]) -> bool {
-        let mut around = self.read_dir_info_ignore_error(source_dir);
+        // `createRequire()` takes a folder that does not exist.
+        let mut around =
+            bun_paths::ancestors(source_dir).find_map(|it| self.read_dir_info_ignore_error(it));
         while let Some(info) = around
             && bun_paths::without_trailing_sep(info.abs_path) != folder
         {

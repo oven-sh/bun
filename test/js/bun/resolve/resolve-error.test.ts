@@ -1,5 +1,13 @@
 import { describe, expect, it } from "bun:test";
-import { bunEnv, bunExe, isWindows, MAX_PATH_BYTES, normalizeBunSnapshot, tempDir } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  isWindows,
+  MAX_PATH_BYTES,
+  normalizeBunSnapshot,
+  tempDir,
+  withoutAsanQuarantine,
+} from "harness";
 import { renameSync } from "node:fs";
 import path from "node:path";
 
@@ -602,3 +610,91 @@ it.skipIf(isWindows)(
   // take well over the default 5s.
   120_000,
 );
+
+it.each(["fixture.cjs", "no/such/folder/file.cjs"])(
+  "a path that is missing from an installed package can be asked for again and again from %s",
+  async importer => {
+    const names = Array.from({ length: 1000 }, (_, i) => `./file-${i}`);
+    const targets = (name: string) => ({ import: { default: name + ".mjs" }, require: { default: name + ".js" } });
+    using dir = tempDir("resolve-error-missing-subpath", {
+      "package.json": "{}",
+      "node_modules/kit/package.json": JSON.stringify({
+        name: "kit",
+        exports: Object.fromEntries(names.map(name => [name, targets(name)])),
+      }),
+      "fixture.cjs": `
+      const fs = require("node:fs");
+      const load = require("node:module").createRequire(__dirname + "/${importer}");
+      const ask = () => {
+        // The time of the folder changes, its entries do not.
+        fs.writeFileSync("node_modules/kit/temporary", "");
+        fs.unlinkSync("node_modules/kit/temporary");
+        try {
+          return load("kit/file-1");
+        } catch (error) {
+          return error.code;
+        }
+      };
+      const rssAfter = times => {
+        for (let i = 0; i < times; i++) ask();
+        Bun.gc(true);
+        return process.memoryUsage.rss();
+      };
+      const before = rssAfter(20);
+      const megabytes = (rssAfter(300) - before) / 1024 / 1024;
+      const missing = ask();
+      fs.writeFileSync("node_modules/kit/file-1.js", "module.exports = 'found';");
+      console.log(JSON.stringify({ megabytes, missing, later: ask() }));
+    `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "fixture.cjs"],
+      env: withoutAsanQuarantine(bunEnv),
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    const { megabytes, ...answers } = JSON.parse(stdout);
+    expect(answers).toEqual({ missing: "MODULE_NOT_FOUND", later: "found" });
+    // It was hundreds when each failure parsed the package.json again.
+    expect(megabytes).toBeLessThan(50);
+    expect(exitCode).toBe(0);
+  },
+);
+
+it("a file of an installed package is found after it was moved away and back", async () => {
+  using dir = tempDir("resolve-error-moved-back", {
+    "package.json": "{}",
+    "node_modules/kit/package.json": `{ "name": "kit" }`,
+    "node_modules/kit/index.js": `exports.load = name => require(name);`,
+    "node_modules/kit/there.js": `module.exports = "found";`,
+    "fixture.cjs": `
+      const { renameSync } = require("node:fs");
+      const ask = (load, name) => {
+        try {
+          return load(name);
+        } catch (error) {
+          return error.code;
+        }
+      };
+      const { load } = require("kit");
+      const answers = [ask(require, "kit/missing")];
+      renameSync("node_modules/kit/there.js", "there.js");
+      answers.push(ask(load, "./missing"));
+      renameSync("there.js", "node_modules/kit/there.js");
+      answers.push(ask(require, "kit/there"));
+      console.log(answers.join());
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "fixture.cjs"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout).toBe("MODULE_NOT_FOUND,MODULE_NOT_FOUND,found\n");
+  expect(exitCode).toBe(0);
+});

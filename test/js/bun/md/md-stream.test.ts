@@ -516,8 +516,10 @@ describe("calls and pipes do not mix", () => {
   });
 
   test.each(["write", "end"] as const)("%s() in a callback of preview() leaves the sides alone", async method => {
+    let calls = 0;
     const stream = markdown.renderStream({
       paragraph(children) {
+        calls++;
         expect(() => stream[method]("x")).toThrow("A markdown stream cannot be used by its own callbacks");
         return children;
       },
@@ -526,8 +528,10 @@ describe("calls and pipes do not mix", () => {
     await writer.write("a");
     writer.releaseLock();
     expect(stream.preview()).toBe("a");
+    expect(calls).toBe(1);
     stream.writable.close();
     expect(await Array.fromAsync(stream.readable)).toEqual(["a"]);
+    expect(calls).toBe(2);
   });
 
   test("the calls go on working", () => {

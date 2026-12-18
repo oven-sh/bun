@@ -106,10 +106,10 @@ fn is_identifier(name: &[u8]) -> bool {
 fn read_import(text: &[u8]) -> Option<&[u8]> {
     let skip = |text| skip_spaces(text).map(|it| it.0);
     let argument = skip(skip(skip(text)?.strip_prefix(b"import")?)?.strip_prefix(b"(")?)?;
-    let length = match *argument.first()? {
-        quote @ (b'"' | b'\'') => {
+    let length = match argument.split_first()? {
+        (&quote @ (b'"' | b'\''), quoted) => {
             let is_end = |&byte: &u8| byte == quote || matches!(byte, b'\\' | b'\n' | b'\r');
-            let end = 1 + argument[1..].iter().position(is_end)?;
+            let end = 1 + quoted.iter().position(is_end)?;
             if argument[end] != quote {
                 return None;
             }

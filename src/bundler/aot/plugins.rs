@@ -547,7 +547,7 @@ unsafe fn create_record(
         source_file,
         resolve_dir,
         importer_namespace,
-        importer_suffix: b"",
+        plugin_data: None,
         specifier,
         with: request.attributes.to_vec(),
         importer_source_index: u32::MAX,

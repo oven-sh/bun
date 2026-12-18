@@ -31,8 +31,19 @@ const MIN_STORED: usize = 1 << 14;
 const MAX_HISTORY: usize = 1 << 29;
 /// What qualities 0 and 1 keep of the input so far.
 const EAGER_HISTORY: usize = 1 << 12;
+/// `Prepared::kShortest`
+const SHORTEST_PREPARED_MATCH: usize = 12;
 /// Streams of these sizes are not copied if they come in one piece.
 const BORROWED_SIZES: core::ops::Range<usize> = 1 << 16..1 << 25;
+
+/// For one position of the dictionary in three.
+fn prepared_bits(params: &Params, dictionary_size: usize) -> u32 {
+    if params.quality < 5 || dictionary_size < SHORTEST_PREPARED_MATCH {
+        return 0;
+    }
+    let usable = dictionary_size.min(params.distance.max_distance);
+    (usable / 2).bit_width().min(26)
+}
 
 /// `size` is that of the dictionary and of the stream, as far as it is known.
 fn settings(params: &Params, dictionary_size: usize, size: usize, next: &[u8]) -> Settings {
@@ -104,6 +115,7 @@ fn settings(params: &Params, dictionary_size: usize, size: usize, next: &[u8]) -
         } else {
             (bits - 4).min(13)
         },
+        prepared_bits: prepared_bits(params, dictionary_size),
         radius: is_sparse.into(),
         few_matches: if quality < 5 { 64 } else { 8 },
         repeat_gain: match quality {
@@ -180,7 +192,7 @@ impl Spare {
 
 pub(super) struct Quick {
     compressor: Compressor,
-    /// The recent input, with padding at both ends. At first, the dictionary comes before it.
+    /// The recent input, after the dictionary, with padding at both ends.
     window: Vec<u8>,
     origin: usize,
     dictionary_end: usize,
@@ -432,10 +444,16 @@ impl Quick {
         }
         self.processed = end;
         if moves {
-            let dropped = end - Self::history(params) - PADDING_BEFORE;
-            window.copy_within(dropped.., 0);
+            let kept = match prepared_bits(params, self.dictionary_size) {
+                0 => 0,
+                _ => self.dictionary_end,
+            };
+            let dropped = end - Self::history(params) - PADDING_BEFORE - kept;
+            window.copy_within(kept + dropped.., kept);
             window.truncate(window.len() - dropped);
-            (self.origin, self.dictionary_end) = (0, 0);
+            if kept == 0 {
+                (self.origin, self.dictionary_end) = (0, 0);
+            }
             self.base = self.base.wrapping_add(dropped as u64);
             self.processed -= dropped;
             self.written -= dropped;

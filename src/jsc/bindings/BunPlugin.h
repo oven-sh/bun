@@ -25,6 +25,8 @@ namespace Zig {
 
 using namespace JSC;
 
+struct ModuleMockBeingRegistered;
+
 class BunPlugin {
 public:
     using VirtualModuleMap = WTF::HashMap<String, JSC::Strong<JSC::JSObject>>;
@@ -115,8 +117,8 @@ public:
         // givenTheOriginal for compiled modules, by the specifier of the mock. They are evicted when the mock ends.
         WTF::HashMap<String, WTF::Vector<uint32_t, 2>> compiledModulesGivenOriginal = {};
         Vector<RunningModuleMock> runningModuleMocks = {};
-        // A mock that patches a loaded module is registered after its factory has been called. The innermost call is last.
-        Vector<JSC::Strong<JSC::JSObject>, 1> moduleMocksBeingRegistered = {};
+        // A mock that patches a loaded module is registered after its factory has been called. This is the innermost call.
+        const ModuleMockBeingRegistered* moduleMockBeingRegistered { nullptr };
         // Numbers the import() calls of compiled code and the factory calls, in order.
         uint32_t moduleMockSequenceNumber = 0;
 #if ENABLE(AOT)

@@ -1061,6 +1061,45 @@ describe.concurrent("the original of a mocked module", () => {
       );
     });
 
+    test("in nested factories that collect garbage", async () => {
+      const files = [1, 2, 3, 4, 5].map(round => `./${round}.test.ts`);
+      const text = `
+        import { expect, jest, mock, test, vi } from "bun:test";
+        import * as inner from "./inner.mjs";
+        import * as outer from "./outer.mjs";
+        import "./throws.mjs";
+        test("originals", async () => {
+          let imported;
+          mock.module("./outer.mjs", () => {
+            mock.module("./inner.mjs", () => ({
+              get name() {
+                Bun.gc(true);
+                const actual = [jest.requireActual("./inner.mjs"), jest.requireActual("./outer.mjs")];
+                return () => actual.map(real => real.name()).join();
+              },
+            }));
+            expect(() => mock.module("./throws.mjs", () => { throw new Error("from the factory"); })).toThrow("from the factory");
+            Bun.gc(true);
+            imported = vi.importActual("./outer.mjs");
+            const real = jest.requireActual("./outer.mjs");
+            return { name: () => "mocked " + real.name() };
+          });
+          expect([outer.name(), inner.name(), (await imported).name()]).toEqual(["mocked outer", "inner,outer", "outer"]);
+          expect(jest.requireActual("./throws.mjs")).toBe(require("./throws.mjs"));
+        });
+      `;
+      await expectFixturesToPass(
+        {
+          "outer.mjs": `export const name = () => "outer";`,
+          "inner.mjs": `export const name = () => "inner";`,
+          "throws.mjs": `export const name = () => "throws";`,
+          ...Object.fromEntries(files.map(file => [file, text])),
+        },
+        files.length,
+        files,
+      );
+    });
+
     test("a package that was the original of a mock in an earlier test file", async () => {
       await expectFixturesToPass(
         {

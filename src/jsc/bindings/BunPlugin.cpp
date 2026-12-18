@@ -512,6 +512,14 @@ void BunPlugin::OnLoad::addModuleMock(JSC::VM& vm, const String& path, JSC::JSOb
 class JSModuleMock;
 static JSModuleMock* displacedPreloadMock(Zig::GlobalObject*, const String&);
 
+struct ModuleMockBeingRegistered {
+    WTF_FORBID_HEAP_ALLOCATION;
+
+public:
+    JSModuleMock* mock;
+    const ModuleMockBeingRegistered* outer;
+};
+
 enum class ModuleMockFunction : uint8_t {
     MockModule,
     ViMock,
@@ -7344,10 +7352,8 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
     }
 #endif
 
-    globalObject->onLoadPlugins.moduleMocksBeingRegistered.append(JSC::Strong<JSC::JSObject> { vm, mock });
-    auto endsRegistration = makeScopeExit([&] {
-        globalObject->onLoadPlugins.moduleMocksBeingRegistered.removeLast();
-    });
+    const ModuleMockBeingRegistered beingRegistered { mock, globalObject->onLoadPlugins.moduleMockBeingRegistered };
+    SetForScope registration(globalObject->onLoadPlugins.moduleMockBeingRegistered, &beingRegistered);
 
     JSC::JSPromise* pendingFactory = nullptr;
 #if ENABLE(AOT)
@@ -7851,9 +7857,11 @@ static JSModuleMock* moduleMockForTest(Zig::GlobalObject* globalObject, const St
 
 static JSModuleMock* moduleMockBeingRegistered(Zig::GlobalObject* globalObject, const String& specifier)
 {
-    auto& mocks = globalObject->onLoadPlugins.moduleMocksBeingRegistered;
-    size_t index = mocks.reverseFindIf([&](auto& mock) { return uncheckedDowncast<JSModuleMock>(mock.get())->specifier->tryGetValue().data == specifier; });
-    return index == notFound ? nullptr : uncheckedDowncast<JSModuleMock>(mocks[index].get());
+    for (auto* call = globalObject->onLoadPlugins.moduleMockBeingRegistered; call; call = call->outer) {
+        if (call->mock->specifier->tryGetValue().data == specifier)
+            return call->mock;
+    }
+    return nullptr;
 }
 
 static bool canImportOriginalBeforeRegistration(Zig::GlobalObject* globalObject, const String& specifier)

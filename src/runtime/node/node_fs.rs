@@ -6685,11 +6685,10 @@ impl NodeFS {
         }
     }
 
-    /// What a `readSync` lists for a `Dir` without a `bufferSize`, as in node: https://github.com/nodejs/node/blob/v26.3.0/lib/internal/fs/dir.js#L56
-    const DIR_ENTRIES_PER_SYNC_READ: usize = 32;
-    /// A job of the pool lists what one read of the OS gave: a job for each 32 entries would mostly ask the OS for nothing.
-    /// It stops after this many folders. A program that opens each folder as it is handed one (`copy` of fs-extra) starts on the folders of one job at once, and node hands out 32 entries for a job.
-    const DIR_DIRECTORIES_PER_JOB: usize = 32;
+    /// Without a `bufferSize`, a read of a `Dir` lists what one read of the OS gave. Node lists 32 entries: https://github.com/nodejs/node/blob/v26.3.0/lib/internal/fs/dir.js#L56
+    /// A job of the pool for each 32 would mostly ask the OS for nothing.
+    /// The read stops after this many folders. A program that opens each folder as it is handed one (`copy` of fs-extra) starts on the folders of one read at once.
+    const DIR_FOLDERS_PER_READ: usize = 32;
 
     /// The next entries of the directory that `opendir` opened.
     pub(crate) fn dir_read(&mut self, args: &args::DirRead, flavor: Flavor) -> Maybe<ret::DirRead> {
@@ -6704,11 +6703,11 @@ impl NodeFS {
         flavor: Flavor,
     ) -> Maybe<ret::DirRead> {
         let written = args.dir.path();
-        let mut entries: Vec<T> = Vec::new();
         // With `recursive` the one read is the walk of `readdir`, from the directory that is open.
         if args.recursive
             && let Some(root) = args.dir.take_root()
         {
+            let mut entries: Vec<T> = Vec::new();
             Self::readdir_with_entries_recursive_sync::<T>(
                 &root,
                 written,
@@ -6723,6 +6722,7 @@ impl NodeFS {
             });
         }
 
+        let mut entries: Vec<T> = Vec::new();
         let state = &mut *args.dir.state();
         let ended = match state {
             DirState::Disk { dir, cursor } => {
@@ -6732,11 +6732,11 @@ impl NodeFS {
                     parent: written,
                     encoding: args.encoding,
                 };
-                let mut limit = match (args.buffer_size, flavor) {
-                    (Some(count), _) => DirBatch::entries(count),
-                    (None, Flavor::Sync) => DirBatch::entries(Self::DIR_ENTRIES_PER_SYNC_READ),
-                    (None, Flavor::Async) => DirBatch::one_refill(Self::DIR_DIRECTORIES_PER_JOB),
+                let mut limit = match args.buffer_size {
+                    Some(count) => DirBatch::entries(count),
+                    None => DirBatch::one_refill(Self::DIR_FOLDERS_PER_READ),
                 };
+                entries.reserve(limit.expected());
                 match Self::list_entries::<T, _>(cursor, &origin, &mut limit, &mut entries) {
                     Ok(Listed::More) => false,
                     Ok(Listed::Ended) => true,
@@ -8627,6 +8627,11 @@ impl DirBatch {
             asks_os: false,
             took_any: false,
         }
+    }
+
+    /// Room to make for the entries before the first one is listed.
+    pub(crate) fn expected(&self) -> usize {
+        self.room.min(64)
     }
 }
 

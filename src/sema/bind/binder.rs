@@ -1760,23 +1760,34 @@ impl<'f, 's> Binder<'f, 's> {
         self.b.symbols[equals.idx()].flags |= SymFlags::NAMESPACE_MODULE;
     }
 
-    /// `lookupName`: the symbol named `name` in `scope` itself, or among the exports of the
-    /// declaration whose body is `scope`.
-    fn lookup_name(&self, name: Atom, scope: ScopeId) -> Option<SymbolId> {
-        let s = &self.b.scopes[scope.idx()];
-        if let Some(&local) = self.tables[s.locals.idx()].get(name) {
-            let export_symbol = self.b.symbols[local.idx()].export_symbol;
-            return Some(if export_symbol.is_some() {
-                export_symbol
-            } else {
-                local
-            });
+    /// `lookupName`: the value or alias named `name` in `scope` or in a scope around it, up to the container, or an
+    /// export of the declaration whose body one of them is. The nearest one hides the others. A type hides nothing.
+    fn lookup_name(&self, name: Atom, mut scope: ScopeId) -> Option<SymbolId> {
+        let container = self.b.container_scope(scope);
+        let hides = SymFlags::VALUE | SymFlags::EXPORT_VALUE | SymFlags::ALIAS;
+        loop {
+            let s = &self.b.scopes[scope.idx()];
+            if let Some(&local) = self.tables[s.locals.idx()].get(name)
+                && self.b.symbols[local.idx()].flags.intersects(hides)
+            {
+                let export_symbol = self.b.symbols[local.idx()].export_symbol;
+                return Some(if export_symbol.is_some() {
+                    export_symbol
+                } else {
+                    local
+                });
+            }
+            let declared = self.symbol_of_container(scope);
+            if declared.is_some()
+                && let Some(symbol) = self.export_of(declared, name)
+            {
+                return Some(symbol);
+            }
+            if scope == container {
+                return None;
+            }
+            scope = s.parent;
         }
-        let container = self.symbol_of_container(scope);
-        if container.is_none() {
-            return None;
-        }
-        self.export_of(container, name)
     }
 
     /// `container.Symbol()` of the container whose scope is `scope`. Also `NONE` where `fn_symbol`
@@ -2039,12 +2050,8 @@ impl<'f, 's> Binder<'f, 's> {
             if name.is_none() && key.is_none() {
                 continue;
             }
-            let symbol = match self.lookup_entity(obj, scope) {
-                Some(symbol) => symbol,
-                None => match self.lookup_entity(obj, self.b.container_scope(scope)) {
-                    Some(symbol) => symbol,
-                    None => continue,
-                },
+            let Some(symbol) = self.lookup_entity(obj, scope) else {
+                continue;
             };
             let Some(owner) = self.initializer_symbol(symbol) else {
                 continue;

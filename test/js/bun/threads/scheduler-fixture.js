@@ -249,6 +249,26 @@ const cases = {
     for (const [seed, result] of results.entries()) assert.strictEqual(await result, await mixedWork(seed));
   },
 
+  async "the handlers in a chain of then() keep their captures when preempted"() {
+    const chain = own =>
+      Promise.resolve(1)
+        .then(value => value + 1)
+        .then(() => JSON.stringify([own.id]))
+        .then(text => text + JSON.stringify([own.id]))
+        .then(text => text + "!");
+    const meet = barrier(4);
+    const threads = many(4, async id => {
+      const expected = `[${id}][${id}]!`;
+      meet();
+      for (let i = 0; i < 20_000; i++) {
+        if ((await chain({ id })) !== expected) return false;
+        if (i % 5000 === 2500) Bun.gc(true);
+      }
+      return true;
+    });
+    assert.deepStrictEqual(await Promise.all(threads.map(thread => thread.asyncJoin())), [true, true, true, true]);
+  },
+
   "many blocked Threads"() {
     const meet = barrier(20_001);
     const threads = many(20_000, index => {

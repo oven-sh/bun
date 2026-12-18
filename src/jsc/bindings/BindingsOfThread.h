@@ -52,7 +52,7 @@ struct BindingsOfThread {
     // A WeakMap. The mailbox that takes a rejection to another Thread of this VM holds only the promise.
     JSC::Strong<JSC::JSObject> asyncContextsOfRejections;
     std::unique_ptr<SecureContextCache> secureContextCache;
-    bool isInsideErrorPrepareStackTraceCallback { false };
+    Vector<JSC::JSGlobalObject*> realmsInPrepareStackTrace;
 };
 
 } // namespace Bun

@@ -626,8 +626,22 @@ static JSValue computeErrorInfoToJSValueWithoutSkipping(JSC::VM& vm, Vector<Stac
     globalObject = dynamicDowncast<Zig::GlobalObject>(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    auto isInsideCallback = [&]() -> bool& {
-        return Bun::isInHeapOfAnotherVM(globalObject) ? Bun::BindingsOfThread::of(vm).isInsideErrorPrepareStackTraceCallback : globalObject->isInsideErrorPrepareStackTraceCallback;
+    auto isInsideCallback = [&] {
+        if (JSC::threadsEnabled()) [[unlikely]]
+            return Bun::BindingsOfThread::of(vm).realmsInPrepareStackTrace.contains(globalObject);
+        return globalObject->isInsideErrorPrepareStackTraceCallback;
+    };
+    auto formatWith = [&](JSObject* prepareStackTrace) {
+        auto format = [&] { return computeErrorInfoWithPrepareStackTrace(vm, globalObject, lexicalGlobalObject, stackTrace, line, column, sourceURL, errorInstance, prepareStackTrace); };
+        if (JSC::threadsEnabled()) [[unlikely]] {
+            auto& realms = Bun::BindingsOfThread::of(vm).realmsInPrepareStackTrace;
+            realms.append(globalObject);
+            JSValue result = format();
+            realms.removeLast();
+            return result;
+        }
+        SetForScope insideCallback(globalObject->isInsideErrorPrepareStackTraceCallback, true);
+        return format();
     };
 
     // Error.prepareStackTrace - https://v8.dev/docs/stack-trace-api#customizing-stack-traces
@@ -640,8 +654,7 @@ static JSValue computeErrorInfoToJSValueWithoutSkipping(JSC::VM& vm, Vector<Stac
             RETURN_IF_EXCEPTION(scope, {});
             if (prepareStackTrace) {
                 if (prepareStackTrace.isCell() && prepareStackTrace.isObject() && prepareStackTrace.isCallable()) {
-                    SetForScope insideCallback(isInsideCallback(), true);
-                    RELEASE_AND_RETURN(scope, computeErrorInfoWithPrepareStackTrace(vm, globalObject, lexicalGlobalObject, stackTrace, line, column, sourceURL, errorInstance, prepareStackTrace.getObject()));
+                    RELEASE_AND_RETURN(scope, formatWith(prepareStackTrace.getObject()));
                 }
             }
         }
@@ -649,8 +662,7 @@ static JSValue computeErrorInfoToJSValueWithoutSkipping(JSC::VM& vm, Vector<Stac
         if (JSValue prepareStackTrace = storedPrepareStackTrace(globalObject)) {
             if (prepareStackTrace) {
                 if (prepareStackTrace.isCallable()) {
-                    SetForScope insideCallback(isInsideCallback(), true);
-                    RELEASE_AND_RETURN(scope, computeErrorInfoWithPrepareStackTrace(vm, globalObject, lexicalGlobalObject, stackTrace, line, column, sourceURL, errorInstance, prepareStackTrace.getObject()));
+                    RELEASE_AND_RETURN(scope, formatWith(prepareStackTrace.getObject()));
                 }
             }
         }

@@ -10,6 +10,7 @@
 #include "ModuleGraph.h"
 #include "SharedNative.h"
 #include "headers-handwritten.h"
+#include <JavaScriptCore/AOTInstance.h>
 #include <JavaScriptCore/ErrorInstanceInlines.h>
 #include <JavaScriptCore/JSNativeStdFunction.h>
 #include <JavaScriptCore/JSThread.h>
@@ -353,16 +354,31 @@ class ThreadHost final : public ThreadScheduler::Client {
     // A thread-local variable or a member of the VM that is set around a call to script belongs here.
     static void setCallsAside(VM& vm, const ScopedLambda<void()>& function)
     {
-        SetForScope isPreparingStackTrace { BindingsOfThread::of(vm).isInsideErrorPrepareStackTraceCallback, false };
+        SetForScope preparingStackTrace { BindingsOfThread::of(vm).realmsInPrepareStackTrace, Vector<JSGlobalObject*> {} };
         SetForScope isResolvingImport { Zig::BunPlugin::OnResolve::isResolvingImportStatement, false };
         // A VMInquiry can wait, as for the thread that is formatting an error's stack.
         SetForScope disallowVMEntryCount { vm.disallowVMEntryCount, 0u };
         auto rest = [&] {
-            setLoadsOfThreadAside([&] { Bun__JSThreads__setThreadAside(&function); });
+            setChainHandlersAside(vm, vm.aotState().instances.span(), [&] {
+                setLoadsOfThreadAside([&] { Bun__JSThreads__setThreadAside(&function); });
+            });
         };
         if (auto* setRunsAside = stateOfThisThread->setRunsOfNodeVMAside)
             return setRunsAside(rest);
         rest();
+    }
+
+    // A handler in a compiled chain of then() has its closure in the Instance, and can be preempted before it has read its captures.
+    static void setChainHandlersAside(VM& vm, std::span<AOT::Instance* const> instances, const ScopedLambda<void()>& function)
+    {
+        if (instances.empty())
+            return function();
+        AOT::Instance* instance = instances[0];
+        // Not on the stack, where the captures of a finished handler would stay alive. A running one has its chain for that.
+        Vector<uint64_t> closure { std::span<const uint64_t> { instance->coroutines.handlerOfReactionChain } };
+        setChainHandlersAside(vm, instances.subspan(1), function);
+        if (vm.aotState().instances.contains(instance))
+            std::ranges::copy(closure, instance->coroutines.handlerOfReactionChain);
     }
 
     bool holdsForeignLock(VM& vm) final

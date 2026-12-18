@@ -1,4 +1,4 @@
-use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsResult};
+use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsResult, SysErrorJsc as _};
 use bun_sys::{self as sys, Fd};
 
 use crate::node::types::Flavor;
@@ -458,10 +458,18 @@ impl Stdio {
     pub(crate) fn extract_blob(
         &mut self,
         global: &JSGlobalObject,
-        blob: webcore::blob::Any,
+        mut blob: webcore::blob::Any,
         i: i32,
     ) -> JsResult<()> {
         let fd = FdStdio::from_int(i).map(FdStdio::fd);
+
+        if i == 0
+            && let webcore::blob::Any::Blob(part) = &blob
+            && let Some(bytes) = webcore::blob::read_part_of_file(part)
+        {
+            let bytes = bytes.map_err(|err| global.throw_value(err.to_js(global)))?;
+            blob = webcore::blob::Any::from_owned_slice(bytes);
+        }
 
         if blob.needs_to_read_file() {
             if let Some(store) = blob.store() {

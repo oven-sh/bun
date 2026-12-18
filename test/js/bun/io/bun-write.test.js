@@ -392,6 +392,24 @@ const IS_UV_FS_COPYFILE_DISABLED =
       await expect(missing.text()).rejects.toThrow("ENOENT");
     });
 
+    it("the .size of a slice is what the file has of it", async () => {
+      using dir = tempDir("bun-file-slice-size", { "digits": "0123456789" });
+      const digits = Bun.file(join(String(dir), "digits"));
+      const sizes = file => [[3], [0, 4], [1, 200_000], [8, 12], [10], [50, 60]].map(s => file.slice(...s).size);
+      expect(sizes(digits)).toEqual([7, 4, 9, 2, 0, 0]);
+      expect(digits.slice(2).slice(3).size).toBe(5);
+      expect(digits.slice(2, 8).slice(3).size).toBe(3);
+
+      const [slice, start] = [digits.slice(5), digits.slice(0, 15)];
+      expect([slice.size, start.size]).toEqual([5, 10]);
+      fs.appendFileSync(digits.name, "abcdefghij");
+      expect([slice.size, start.size, digits.size]).toEqual([15, 15, 20]);
+      expect([await slice.text(), await start.text()]).toEqual(["56789abcdefghij", "0123456789abcde"]);
+      expect(sizes(digits)).toEqual([17, 4, 19, 4, 10, 0]);
+
+      expect(sizes(Bun.file(join(String(dir), "none")))).toEqual([0, 0, 0, 0, 0, 0]);
+    });
+
     it("a .size that was read before the files changed limits nothing", async () => {
       using dir = tempDir("bun-write-known-size", { "source": "12345", "target": "123" });
       const [source, target, later] = ["source", "target", "later"].map(name => Bun.file(join(String(dir), name)));
@@ -927,6 +945,12 @@ const IS_UV_FS_COPYFILE_DISABLED =
   // fallback so the assertion fail-befores on every POSIX lane.
   describe("Bun.write(Bun.file(fd), Bun.file(path)) does not truncate the fd", () => {
     const fallbackEnv = { ...bunEnv, BUN_CONFIG_DISABLE_COPY_FILE_RANGE: "1" };
+    const { BUN_CONFIG_DISABLE_COPY_FILE_RANGE: _, ...kernelEnv } = bunEnv;
+    // copy_file_range() refuses a descriptor that was opened for appending.
+    const ways = [
+      ["copy_file_range", kernelEnv],
+      ["read and write", fallbackEnv],
+    ];
 
     it("preserves bytes past the slice window in an r+ fd", async () => {
       using dir = tempDir("bun-write-fd-slice", {
@@ -954,60 +978,66 @@ const IS_UV_FS_COPYFILE_DISABLED =
     });
 
     // Needs sh.
-    it.skipIf(isWindows)("preserves pre-existing bytes when stdout is redirected with >>", async () => {
-      using dir = tempDir("bun-write-stdout-append", {
-        "src.bin": Buffer.alloc(1000, "S").toString(),
-        "log.txt": "AAAAAAAAAA",
-      });
-      const src = join(String(dir), "src.bin");
-      const log = join(String(dir), "log.txt");
-      const script = `process.stderr.write(String(await Bun.write(Bun.stdout.slice(0, 100), Bun.file(${JSON.stringify(src)}))))`;
+    it.skipIf(isWindows).each(ways)(
+      "preserves pre-existing bytes when stdout is redirected with >>, %s",
+      async (_, env) => {
+        using dir = tempDir("bun-write-stdout-append", {
+          "src.bin": Buffer.alloc(1000, "S").toString(),
+          "log.txt": "AAAAAAAAAA",
+        });
+        const src = join(String(dir), "src.bin");
+        const log = join(String(dir), "log.txt");
+        const script = `process.stderr.write(String(await Bun.write(Bun.stdout.slice(0, 100), Bun.file(${JSON.stringify(src)}))))`;
 
-      await using proc = Bun.spawn({
-        cmd: ["sh", "-c", `"$BUN" -e ${JSON.stringify(script)} >> ${JSON.stringify(log)}`],
-        env: { ...fallbackEnv, BUN: bunExe() },
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        await using proc = Bun.spawn({
+          cmd: ["sh", "-c", `"$BUN" -e ${JSON.stringify(script)} >> ${JSON.stringify(log)}`],
+          env: { ...env, BUN: bunExe() },
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
 
-      expect({ stdout, resolved: stderr, content: fs.readFileSync(log, "utf8") }).toEqual({
-        stdout: "",
-        resolved: "100",
-        content: "AAAAAAAAAA" + Buffer.alloc(100, "S").toString(),
-      });
-      expect(exitCode).toBe(0);
-    });
+        expect({ stdout, resolved: stderr, content: fs.readFileSync(log, "utf8") }).toEqual({
+          stdout: "",
+          resolved: "100",
+          content: "AAAAAAAAAA" + Buffer.alloc(100, "S").toString(),
+        });
+        expect(exitCode).toBe(0);
+      },
+    );
 
-    it("does not fallocate an O_APPEND fd for a source above the preallocate threshold", async () => {
-      const size = 3_000_000;
-      using dir = tempDir("bun-write-fd-preallocate", { "dst.bin": "AAAAAAAAAA" });
-      const src = join(String(dir), "src.bin");
-      const dst = join(String(dir), "dst.bin");
-      fs.writeFileSync(src, Buffer.alloc(size, "S"));
-      const script = `
+    it.each(ways)(
+      "does not fallocate an O_APPEND fd for a source above the preallocate threshold, %s",
+      async (_, env) => {
+        const size = 3_000_000;
+        using dir = tempDir("bun-write-fd-preallocate", { "dst.bin": "AAAAAAAAAA" });
+        const src = join(String(dir), "src.bin");
+        const dst = join(String(dir), "dst.bin");
+        fs.writeFileSync(src, Buffer.alloc(size, "S"));
+        const script = `
         const fs = require("fs");
         const fd = fs.openSync(${JSON.stringify(dst)}, "a");
         try {
           process.stderr.write(String(await Bun.write(Bun.file(fd), Bun.file(${JSON.stringify(src)}))));
         } finally { fs.closeSync(fd); }
       `;
-      await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: fallbackEnv, stdout: "pipe", stderr: "pipe" });
-      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env, stdout: "pipe", stderr: "pipe" });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
 
-      expect({
-        stdout,
-        resolved: stderr,
-        head: fs.readFileSync(dst).subarray(0, 15).toString(),
-        size: fs.statSync(dst).size,
-      }).toEqual({
-        stdout: "",
-        resolved: String(size),
-        head: "AAAAAAAAAASSSSS",
-        size: 10 + size,
-      });
-      expect(exitCode).toBe(0);
-    });
+        expect({
+          stdout,
+          resolved: stderr,
+          head: fs.readFileSync(dst).subarray(0, 15).toString(),
+          size: fs.statSync(dst).size,
+        }).toEqual({
+          stdout: "",
+          resolved: String(size),
+          head: "AAAAAAAAAASSSSS",
+          size: 10 + size,
+        });
+        expect(exitCode).toBe(0);
+      },
+    );
   });
 
   // fstat on a FIFO reports st_size == 0, so the kernel-copy / bounded loop

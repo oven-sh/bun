@@ -156,7 +156,7 @@ impl CopyFile {
                     let file = File::open(path, bun_sys::O::CLOEXEC | bun_sys::O::WRONLY, 0)?;
                     // The path may lead to another file by now.
                     is_same_file = bun_sys::fstat(file.fd()).is_ok_and(is_source);
-                    opened = Some(file).filter(|_| is_same_file);
+                    opened = is_same_file.then_some(file);
                 }
                 let mode = self.new_mode.unwrap_or(node_fs::DEFAULT_PERMISSION);
                 let open = || File::open(path, OPEN_DESTINATION_FLAGS, mode);
@@ -371,8 +371,8 @@ impl CopyFile {
                 E::ENOSYS | E::EXDEV | E::ENOTSUP => supported = false,
                 // make sets O_APPEND on stdout, which sendfile() refuses: https://kylelaker.com/2018/08/31/stdout-oappend.html
                 E::EINVAL if core::mem::take(&mut may_clear_append) && clear_append(dest) => {}
-                // eCryptfs, for one, or a descriptor that the syscall does not work with.
-                E::EINVAL if copied == 0 => supported = false,
+                // eCryptfs, for one, or a descriptor that the syscall does not work with: copy_file_range() refuses O_APPEND.
+                E::EINVAL | E::EBADF if copied == 0 => supported = false,
                 errno => return Err(bun_sys::Error::from_code(errno, syscall.tag())),
             }
         }

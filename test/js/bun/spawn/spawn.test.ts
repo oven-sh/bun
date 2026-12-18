@@ -334,6 +334,40 @@ for (let [gcTick, label] of [
         expect(await readableStreamToText(stdout!)).toBe("hello there!");
       });
 
+      describe("a slice of Bun.file() works as stdin", () => {
+        const text = Array.from({ length: 60_000 }, (_, i) => String(i).padStart(6)).join("");
+        const cmd = [bunExe(), "-e", "process.stdin.pipe(process.stdout)"];
+        const slices = [[5, 15], [100], [0, 7], [-12], [300_000, 900_000], [5, 5], [900_000]];
+
+        it.each(slices.map(slice => [slice.join(), slice]))("slice(%s)", async (_, slice) => {
+          using dir = tempDir("spawn-stdin-slice", { "stdin.txt": text });
+          const part = () => Bun.file(join(String(dir), "stdin.txt")).slice(...(slice as [number, number]));
+          const expected = text.slice(...(slice as [number, number]));
+          await using proc = spawn({ cmd, env: bunEnv, stdin: part(), stdout: "pipe", stderr: "inherit" });
+          const { stdout } = spawnSync({ cmd, env: bunEnv, stdin: new Response(part()), stderr: "inherit" });
+          const shell = Bun.$`${cmd} < ${new Response(part())}`.env(bunEnv as Record<string, string>).text();
+          const read = [await proc.stdout.text(), stdout.toString(), await shell];
+          expect(read.map(text => [text.length, text === expected])).toEqual(read.map(() => [expected.length, true]));
+        });
+
+        it("of a descriptor", () => {
+          using dir = tempDir("spawn-stdin-slice", { "stdin.txt": text });
+          const fd = openSync(join(String(dir), "stdin.txt"), "r");
+          try {
+            const { stdout } = spawnSync({ cmd, env: bunEnv, stdin: Bun.file(fd).slice(6, 12), stderr: "inherit" });
+            expect(stdout.toString()).toBe("     1");
+          } finally {
+            closeSync(fd);
+          }
+        });
+
+        it("of a file that is not there", () => {
+          const missing = Bun.file(join(tmp, "not-there.txt")).slice(1, 2);
+          expect(() => spawn({ cmd, stdin: missing })).toThrow("ENOENT");
+          expect(() => spawnSync({ cmd, stdin: missing })).toThrow("ENOENT");
+        });
+      });
+
       it("Bun.file() works as stdin and stdout", async () => {
         const stdinPath = join(tmpdirSync(), "stdout.txt");
         writeFileSync(stdinPath, "hello!");

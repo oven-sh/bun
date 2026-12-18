@@ -1482,23 +1482,10 @@ impl BlobExt for Blob {
     }
 
     fn get_size(&self) -> f64 {
-        if self.size.get() == MAX_SIZE {
-            if self.is_s3() {
-                return f64::NAN;
-            }
-            self.resolve_size();
-            if self.size.get() == MAX_SIZE && self.store.get().is_some() {
-                return f64::INFINITY;
-            } else if self.size.get() == 0
-                && let Some(store) = self.store()
-                && let store::Data::File(file) = &store.data
-                && !file.seekable().unwrap_or(true)
-                && file.max_size() == MAX_SIZE
-            {
-                return f64::INFINITY;
-            }
+        match knows_size(self) {
+            true => self.size.get() as i64 as f64,
+            false => ask_for_size(self),
         }
-        self.size.get() as f64
     }
 
     fn resolve_size(&self) {
@@ -4384,6 +4371,83 @@ fn part_of_file(blob: &Blob, file: &store::File) -> (SizeType, SizeType) {
         true => (0, MAX_SIZE),
         false => (offset, size),
     }
+}
+
+/// Whether the size of `blob` is the answer: somebody has asked for it, and it's not a slice of a file, which may have changed.
+#[inline]
+fn knows_size(blob: &Blob) -> bool {
+    let size = blob.size.get();
+    size != MAX_SIZE
+        && match blob.store.get().as_ref().map(|store| &store.data) {
+            Some(store::Data::File(file)) => blob.offset.get() == 0 && size >= file.max_size(),
+            _ => true,
+        }
+}
+
+// Not inlined, so that `get_size` has no registers to save.
+#[inline(never)]
+fn ask_for_size(blob: &Blob) -> f64 {
+    if blob.size.get() == MAX_SIZE {
+        if blob.is_s3() {
+            return f64::NAN;
+        }
+        blob.resolve_size();
+        if blob.size.get() == MAX_SIZE && blob.store.get().is_some() {
+            return f64::INFINITY;
+        } else if blob.size.get() == 0
+            && let Some(store) = blob.store()
+            && let store::Data::File(file) = &store.data
+            && !file.seekable().unwrap_or(true)
+            && file.max_size() == MAX_SIZE
+        {
+            return f64::INFINITY;
+        }
+    } else if let Some(size) = size_of_part(blob) {
+        return size;
+    }
+    blob.size.get() as f64
+}
+
+/// The `size` of a part of a file, or `None` if `blob` is something else. A slice only knows what it was asked for, and the file may
+/// have changed since the last time.
+fn size_of_part(blob: &Blob) -> Option<f64> {
+    let store::Data::File(file) = &blob.store.get().as_ref()?.data else {
+        return None;
+    };
+    let (offset, size) = part_of_file(blob, file);
+    if size == MAX_SIZE {
+        return None;
+    }
+    let available = match stat_file(file) {
+        Ok(stat) => size_of_regular_file(&stat).map(|size| size.saturating_sub(offset)),
+        Err(_) => Some(0),
+    };
+    Some(match available {
+        Some(available) => size.min(available) as f64,
+        None if offset.saturating_add(size) >= MAX_SIZE => f64::INFINITY,
+        None => size as f64,
+    })
+}
+
+/// The bytes of a part of a file, or `None` if `blob` is something else. For a child process, which reads all of a file it is given.
+pub(crate) fn read_part_of_file(blob: &Blob) -> Option<bun_sys::Result<Vec<u8>>> {
+    use crate::node::fs;
+    let store::Data::File(file) = &blob.store.get().as_ref()?.data else {
+        return None;
+    };
+    let (offset, size) = part_of_file(blob, file);
+    if size == MAX_SIZE {
+        return None;
+    }
+    let args = fs::args::ReadFile {
+        encoding: crate::node::types::Encoding::Buffer,
+        path: file.pathlike.clone(),
+        offset,
+        max_size: Some(size),
+        ..Default::default()
+    };
+    let read = fs::NodeFS::default().read_file(&args, fs::Flavor::Sync);
+    Some(read.map(|bytes| bytes.slice().to_vec()))
 }
 
 /// The end that a negative index of `slice` counts from, if `blob` is a file on disk with a size.

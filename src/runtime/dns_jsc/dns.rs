@@ -1132,12 +1132,9 @@ pub(crate) mod internal {
         const DOT_LOCALHOST: &[u8] = b".localhost";
         let host = host.strip_suffix(b".").unwrap_or(host);
         strings::eql_case_insensitive_ascii(host, b"localhost", true)
-            || (host.len() >= DOT_LOCALHOST.len()
-                && strings::eql_case_insensitive_ascii(
-                    &host[host.len() - DOT_LOCALHOST.len()..],
-                    DOT_LOCALHOST,
-                    true,
-                ))
+            || (host.last_chunk::<{ DOT_LOCALHOST.len() }>()).is_some_and(|suffix| {
+                strings::eql_case_insensitive_ascii(suffix, DOT_LOCALHOST, true)
+            })
     }
 
     /// Chrome's `ServeLocalhost`: a localhost name is `[::1, 127.0.0.1]` without asking the resolver, narrowed like every other lookup by the family feature flags.

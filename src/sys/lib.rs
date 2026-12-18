@@ -5652,12 +5652,7 @@ pub(crate) fn open_dir_at_windows_nt_path(
     // NtCreateFile seems to not function on device paths. Since it is
     // absolute, it can just use CreateFileW.
     let p = path.as_slice();
-    if p.len() >= 4
-        && p[0] == b'\\' as u16
-        && p[1] == b'\\' as u16
-        && p[2] == b'.' as u16
-        && p[3] == b'\\' as u16
-    {
+    if p.starts_with(bun_core::w!("\\\\.\\")) {
         // `FILE_FLAG_OPEN_REPARSE_POINT` has the value of `FILE_OPEN_REPARSE_POINT`.
         if let Ok(fd) = open_windows_device_path(path, flags, w::OPEN_EXISTING, open_reparse) {
             let device = File::from_fd(fd);
@@ -6012,8 +6007,8 @@ fn nt_query_attributes_at(dir: Fd, mut path: &[u16]) -> Maybe<u32> {
     use bun_windows_sys::externs as w;
     // Trim leading `.\` — NtQueryAttributesFile expects relative paths
     // without it.
-    if path.len() > 2 && path[0] == b'.' as u16 && path[1] == b'\\' as u16 {
-        path = &path[2..];
+    if let Some(rest @ [_, ..]) = path.strip_prefix(bun_core::w!(".\\")) {
+        path = rest;
     }
     let path_len_bytes = (path.len() * 2) as u16;
     let mut nt_name = w::UNICODE_STRING {

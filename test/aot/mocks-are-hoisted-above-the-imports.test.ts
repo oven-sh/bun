@@ -15,9 +15,17 @@ const differs = {
   "a compiled module stays loaded for the next test file": ["jest", "vi"].flatMap(api =>
     isolations.map(flags => `errors > a ${api}.mock() ${laterConst}: ${flags}`),
   ),
-  "the transpiler's cache holds no compiled code": isolations.map(
-    flags => `modes > a file restored from the transpiler cache: ${flags}`,
-  ),
+  "the transpiler's cache holds no compiled code": [
+    ...isolations.map(flags => `modes > a file restored from the transpiler cache: ${flags}`),
+    "an export named then > is not called: from the transpiler cache",
+  ],
+  "the compile cache holds no compiled code": ["an export named then > is not called: from NODE_COMPILE_CACHE"],
+  "a JSX factory is not printed and parsed again": [
+    "an export named then > what an import statement becomes does not take the arguments of a JSX factory",
+  ],
+  "built-in objects are read-only": [
+    "an export named then > is not looked for, whatever a hoisted call does to the prototypes",
+  ],
   "the text of a function is what the file says": [
     "imports that stay static > export from, and an import that an export clause names",
   ],
@@ -36,6 +44,7 @@ const sections = {
   "a top-level variable in a factory of jest.mock": 18,
   "a top-level variable in a factory of vi.mock": 18,
   "errors": 3,
+  "an export named then": 26,
   "source locations": 4,
 };
 
@@ -67,6 +76,6 @@ test.each(Object.entries(sections))(
     expect(named("fail")).toEqual(differing.sort());
     expect(named("pass")).toHaveLength(passing);
     // A section that is not listed here would run in no case.
-    expect(Number(/^ *(\d+) filtered out$/m.exec(stderr)?.[1])).toBe(122 + 12 - passing - differing.length);
+    expect(Number(/^ *(\d+) filtered out$/m.exec(stderr)?.[1])).toBe(148 + 16 - passing - differing.length);
   },
 );

@@ -354,6 +354,7 @@ static const char* modulePhaseName(ModulePhase phase)
 {
     switch (phase) {
     case ModulePhase::Evaluation:
+    case ModulePhase::Statement:
         return "evaluation";
     case ModulePhase::Defer:
         return "defer";

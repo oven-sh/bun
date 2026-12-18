@@ -1,7 +1,7 @@
 // https://github.com/oven-sh/bun/issues/10428
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
-import { readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync, statSync, utimesSync } from "node:fs";
 import { join } from "node:path";
 
 const isolationFlags: [string[]][] = [[[]], [["--isolate"]], [["--isolate=modules"]]];
@@ -1089,6 +1089,452 @@ describe.concurrent("errors", () => {
         `,
       }),
     ).toEqual([["shared"]]);
+  });
+});
+
+describe.concurrent("an export named then", () => {
+  const unrelated = `jest.mock("./unrelated", () => ({}), { virtual: true });`;
+  const push = (...values: string[]) => `(globalThis.events ??= []).push(${values.join()});`;
+  const say = (event: string) => push(JSON.stringify(event));
+  const thenables = {
+    "silent.js": `export function then() { ${say("then was called")} }`,
+    "resolves.js": `export function then(resolve) { resolve("other"); }`,
+    "rejects.js": `export function then(_, reject) { reject(new Error("from then")); }`,
+    "throws.js": `export function then() { throw new Error("from then"); }`,
+    "star.js": `export * from "./silent.js";`,
+    "waits.js": `await 0; export function then() { ${say("then was called")} }`,
+    "common.cjs": `exports.then = () => { ${say("then was called")} };`,
+    "node_modules/pkg/package.json": `{ "name": "pkg" }`,
+    "node_modules/pkg/index.js": `exports.then = () => { ${say("then was called")} };`,
+  };
+  const specifiers = ["silent.js", "resolves.js", "rejects.js", "throws.js", "star.js", "waits.js", "common.cjs"]
+    .map(file => "./" + file)
+    .concat("./silent.js?query", "pkg");
+  const imports = `
+    ${specifiers.map((from, i) => `import "${from}"; import * as all${i} from "${from}"; import { then as then${i} } from "${from}";`).join("\n")}
+    ${push(...specifiers.map((_, i) => `typeof then${i} + " " + (all${i}.then === then${i})`))}
+  `;
+  const refused = (file: string) => `try { require("${file}"); } catch { ${say("refused")} }`;
+  const printWithCalls = `test("print", () => {
+    const rest = events.filter(it => it !== "then was called");
+    console.log(JSON.stringify([events.length - rest.length, ...rest]));
+  });`;
+  const importsSilent = `import * as silent from "./silent.js"; ${unrelated} ${push("typeof silent.then")}`;
+
+  test.each<[string, Record<string, string>, string[]]>([
+    ["a test file", { "hoist.test.ts": imports + unrelated + print }, []],
+    ["a test file of Vitest", { "hoist.test.ts": `import { test } from "vitest";` + imports + print }, []],
+    ["an imported file", { "helper.js": imports + unrelated, "hoist.test.ts": `import "./helper.js";` + print }, []],
+    ["a preload", { "helper.js": imports + unrelated, "hoist.test.ts": print }, ["--preload", "./helper.js"]],
+    ["--isolate", { "hoist.test.ts": imports + unrelated + print }, ["--isolate"]],
+    ["--isolate=modules", { "hoist.test.ts": imports + unrelated + print }, ["--isolate=modules"]],
+  ])("is not called: %s", async (_, files, flags) => {
+    expect(await events({ ...thenables, ...files }, [...flags, "hoist.test.ts"])).toEqual([
+      specifiers.map(() => "function true"),
+    ]);
+  });
+
+  test("is not called: import.meta.glob", async () => {
+    expect(
+      await events({
+        ...thenables,
+        "hoist.test.ts": `
+          ${unrelated}
+          const all = import.meta.glob(["./s*.js", "./r*.js", "./*.cjs"], { eager: true });
+          ${push(`...Object.values(all).map(it => typeof it.then)`)}
+          ${print}
+        `,
+      }),
+    ).toEqual([["function", "function", "function", "function", "function"]]);
+  });
+
+  test.each(
+    ["jest", "vi"].flatMap(api => [
+      [api, "hoist.test.ts"],
+      [api, "helper.ts"],
+    ]),
+  )("is not called: the mocks of %s.mock in %s", async (api, file) => {
+    const chainable = `() => ({ where() {}, then(resolve) { resolve(["rows"]); } })`;
+    expect(
+      await events({
+        ...thenables,
+        "__mocks__/other.ts": thenables["silent.js"],
+        "hoist.test.ts": `import "./helper"; ${print}`,
+        [file]: `
+          import * as proxy from "./side";
+          import * as file from "./mod";
+          import * as virtual from "virtual";
+          import * as builtin from "node:os";
+          import * as pkg from "pkg";
+          import * as manual from "./other";
+          import * as automatic from "./silent.js";
+          import * as common from "./common.cjs";
+          import * as waits from "./waits.js";
+          import * as partial from "./resolves.js";
+          ${api}.mock("./side", () => new Proxy({}, { get: (_, name) => () => name, has: () => true }));
+          ${api}.mock("./mod", ${chainable});
+          ${api}.mock("virtual", ${chainable}, { virtual: true });
+          ${api}.mock("node:os", ${chainable});
+          ${api}.mock("pkg", ${chainable});
+          ${api}.mock("./other");
+          ${api}.mock("./silent.js");
+          ${api}.mock("./common.cjs");
+          ${api}.mock("./waits.js");
+          ${api}.mock("./resolves.js", () => ({ ...jest.requireActual("./resolves.js") }));
+          ${push(
+            `proxy.Star()`,
+            `...[file, virtual, builtin, pkg].map(it => typeof it.where)`,
+            `...[manual, partial].map(it => typeof it.then)`,
+            `...[automatic, common, waits].map(it => it.then.mock.calls.length)`,
+          )}
+          ${file === "helper.ts" ? "" : print}
+        `,
+      }),
+    ).toEqual([["Star", "function", "function", "function", "function", "function", "function", 0, 0, 0]]);
+  });
+
+  test.each([
+    `async () => ({ other: "mocked" })`,
+    `async original => ({ ...(await original()), other: "mocked" })`,
+    `() => new Promise(resolve => setImmediate(resolve, { other: "mocked" }))`,
+  ])("is not called: above the factory %s", async factory => {
+    expect(
+      await events({
+        "above.js": `export { other } from "./other"; ${thenables["silent.js"]}`,
+        "hoist.test.ts": `
+          import * as above from "./above.js";
+          vi.mock("./other", ${factory});
+          globalThis.events = [typeof above.then, above.other, ...(globalThis.events ?? []).filter(it => it !== "load other")];
+          ${print}
+        `,
+      }),
+    ).toEqual([["function", "mocked"]]);
+  });
+
+  test("is not called: beside an import() that is under way", async () => {
+    expect(
+      await events({
+        ...thenables,
+        "hoist.test.ts": `
+          import * as statement from "./resolves.js";
+          const call = vi.hoisted(() => import("./resolves.js"));
+          ${push(`typeof statement.then`, `await call`)}
+          ${print}
+        `,
+      }),
+    ).toEqual([["function", "other"]]);
+  });
+
+  test("is not called: in a file that require() has refused", async () => {
+    expect(
+      await events({
+        ...thenables,
+        "helper.js": imports + unrelated,
+        "hoist.test.ts": `
+          ${refused("./helper.js")}
+          await import("./helper.js");
+          ${print}
+        `,
+      }),
+    ).toEqual([["refused", ...specifiers.map(() => "function true")]]);
+  });
+
+  test("is not called: in a package that gets the original of a mocked one", async () => {
+    expect(
+      await events({
+        "node_modules/mocked/package.json": `{ "name": "mocked", "type": "module" }`,
+        "node_modules/mocked/index.js": thenables["waits.js"],
+        "node_modules/hoists/package.json": `{ "name": "hoists", "type": "module" }`,
+        "node_modules/hoists/index.js": `
+          import { vi } from "vitest";
+          import * as mocked from "mocked";
+          vi.mock("node:os", () => ({}));
+          ${push(`typeof mocked.then`)}
+        `,
+        "hoist.test.ts": `
+          import { test, vi } from "vitest";
+          import "hoists";
+          vi.mock("mocked", () => ({}));
+          ${print}
+        `,
+      }),
+    ).toEqual([["function"]]);
+  });
+
+  test.each([
+    [
+      "imports the original",
+      "./waits.js",
+      `import "./waits.js";
+       vi.mock("./waits.js", async () => { ${refused("./helper.js")} await helper.promise; return {}; });`,
+    ],
+    [
+      "imports an importer of the original, beside a file that is written while the tests run",
+      "./above.js",
+      `import "./below.js";
+       vi.mock("./below.js", async () => {
+         require("fs").writeFileSync(import.meta.dir + "/written.js", "await helper.promise; export {};");
+         import(import.meta.dir + "/written.js");
+         ${refused("./helper.js")}
+         await helper.promise;
+         return {};
+       });`,
+    ],
+    [
+      "imports an importer of the original and of another mock",
+      "./above-both.js",
+      `vi.mock("./beside.js", () => new Promise(resolve => setImmediate(resolve, {})));
+       vi.mock("./below.js", async () => { await 0; await import("./helper.js"); return {}; });
+       ${refused("./refused.js")}
+       await helper.promise;`,
+    ],
+  ])("is not called: in a file that a factory loads and that %s", async (_, from, body) => {
+    expect(
+      await events({
+        ...thenables,
+        "below.js": `export {};`,
+        "beside.js": `export {};`,
+        "refused.js": `import "./below.js";`,
+        "above.js": `import "./below.js"; ${thenables["silent.js"]}`,
+        "above-both.js": `import "./below.js"; import "./beside.js"; ${thenables["silent.js"]}`,
+        "helper.js": `import * as all from "${from}"; ${unrelated} ${push(`typeof all.then`)} helper.resolve();`,
+        "hoist.test.ts": `vi.hoisted(() => { globalThis.helper = Promise.withResolvers(); }); ${body} ${print}`,
+      }),
+    ).toEqual([["refused", "function"]]);
+  });
+
+  test("is not called: in a file that is written while the tests run", async () => {
+    const underWay = `vi.hoisted(() => { ${specifiers.map(from => `import("${from}").catch(() => {});`).join("")} });`;
+    expect(
+      await events({
+        ...thenables,
+        "hoist.test.ts": `
+          export const known = () => [${specifiers.map(from => `import("${from}")`)}];
+          await Bun.write(import.meta.dir + "/written.js", ${JSON.stringify(imports + underWay)});
+          await import(import.meta.dir + "/written.js");
+          ${printWithCalls}
+        `,
+      }),
+    ).toEqual([[6, ...specifiers.map(() => "function true")]]);
+  });
+
+  test("is not called: the mock is removed while the module loads", async () => {
+    expect(
+      await events({
+        "counts.js": `export function then(resolve) { ${say("then was called")} resolve("other"); }`,
+        "hoist.test.ts": `
+          import { test, vi } from "vitest";
+          import * as statement from "./counts.js";
+          const calls = vi.hoisted(() => {
+            vi.doMock("./counts.js");
+            (async () => {
+              for (let i = 0; i < 6; i++) await 0;
+              vi.doUnmock("./counts.js");
+            })();
+            return [import("./counts.js"), import("./counts.js")];
+          });
+          ${push(`typeof statement.then`, `...(await Promise.all(calls))`)}
+          ${printWithCalls}
+        `,
+      }),
+    ).toEqual([[2, "function", "other", "other"]]);
+  });
+
+  test("is not called: the mock is replaced and required while the module loads", async () => {
+    expect(
+      await events({
+        ...thenables,
+        "hoist.test.ts": `
+          import { test, vi } from "vitest";
+          import * as statement from "./silent.js";
+          vi.hoisted(() => {
+            vi.doMock("./silent.js");
+            (async () => {
+              for (let i = 0; i < 6; i++) await 0;
+              vi.doMock("./silent.js", () => ({ then() { ${say("then was called")} }, replaced: true }));
+              require("./silent.js");
+            })();
+          });
+          ${push(`statement.replaced`)}
+          ${print}
+        `,
+      }),
+    ).toEqual([[true]]);
+  });
+
+  test("is not looked for, whatever a hoisted call does to the prototypes", async () => {
+    expect(
+      await events({
+        ...thenables,
+        "hoist.test.ts": `
+          import * as silent from "./silent.js";
+          import { other } from "./other";
+          const restore = vi.hoisted(() => {
+            const { then } = Promise.prototype;
+            Object.prototype.then = () => { ${say("Object.prototype.then")} };
+            Promise.prototype.constructor = function Other() {};
+            Promise.prototype.then = function (...args) { return then.apply(this, args); };
+            return () => {
+              delete Object.prototype.then;
+              Object.assign(Promise.prototype, { constructor: Promise, then });
+            };
+          });
+          restore();
+          ${push(`typeof silent.then`, `other`)}
+          ${print}
+        `,
+      }),
+    ).toEqual([["load other", "function", "other"]]);
+  });
+
+  test("is called by import()", async () => {
+    expect(
+      await events({
+        ...thenables,
+        "calls.js": `export const called = await import("./resolves.js");`,
+        "hoist.test.ts": `
+          import { called } from "./calls.js";
+          import * as statement from "./resolves.js";
+          import { fromFactory } from "./mod";
+          vi.mock("./mod", async () => ({ fromFactory: await import("./resolves.js") }));
+          ${push(`typeof statement.then`, `called`, `fromFactory`, `await import("./resolves.js")`)}
+          ${print}
+        `,
+      }),
+    ).toEqual([["function", "other", "other", "other"]]);
+  });
+
+  const cached = {
+    ...thenables,
+    "hoist.test.js": `${importsSilent} ${print} // ${Buffer.alloc(8192, "x").toString()}`,
+  };
+
+  test("is not called: from the transpiler cache", async () => {
+    using dir = tempDir("mock-hoist-then-cache", cached);
+    const cache = join(String(dir), "cache");
+    const env = { BUN_RUNTIME_TRANSPILER_CACHE_PATH: cache, BUN_DEBUG_ENABLE_RESTORE_FROM_TRANSPILER_CACHE: "1" };
+    const first = await runIn(String(dir), ["hoist.test.js"], env);
+    const entries = readdirSync(cache).map(name => join(cache, name));
+    expect(entries.map(entry => readFileSync(entry, "latin1").includes("import.statement("))).toEqual([true]);
+    // A run that does not restore the entry writes it anew.
+    utimesSync(entries[0], 1, 1);
+    const second = await runIn(String(dir), ["hoist.test.js"], env);
+    expect(statSync(entries[0]).mtimeMs).toBe(1000);
+    expect([first, second].map(it => [it.stdout.trim().split("\n").at(-1), it.exitCode])).toEqual([
+      [`["function"]`, 0],
+      [`["function"]`, 0],
+    ]);
+  });
+
+  test("is not called: from NODE_COMPILE_CACHE", async () => {
+    using dir = tempDir("mock-hoist-then-cache", cached);
+    const env = { NODE_COMPILE_CACHE: join(String(dir), "cache"), NODE_DEBUG_NATIVE: "COMPILE_CACHE" };
+    const results: unknown[] = [];
+    for (let i = 0; i < 2; i++) {
+      const { stdout, stderr, exitCode } = await runIn(String(dir), ["hoist.test.js"], env);
+      results.push([stdout.trim().split("\n").at(-1), stderr.includes("hoist.test.js was accepted"), exitCode]);
+    }
+    expect(results).toEqual([
+      [`["function"]`, false, 0],
+      [`["function"]`, true, 0],
+    ]);
+  });
+
+  const unknownToEngine = expect.stringContaining(
+    `SyntaxError: Unexpected identifier 'statement'. "import." can only be followed with meta`,
+  );
+
+  test("a program cannot write what an import statement becomes", async () => {
+    const text = `import.statement("node:os");`;
+    expect(
+      await events({
+        ...thenables,
+        "transpiled.js": `// @bun\n${text}`,
+        "plain.js": text,
+        "plain.cjs": text,
+        "hoist.test.ts": `
+          import { SourceTextModule } from "node:vm";
+          ${importsSilent}
+          const text = ${JSON.stringify(text)};
+          for (const attempt of [
+            () => eval(text),
+            () => new Function(text),
+            () => new SourceTextModule(text),
+            () => import("./transpiled.js"),
+            () => import("./plain.js"),
+            () => require("./plain.cjs"),
+            () => import("data:text/javascript," + text),
+          ]) {
+            try {
+              await attempt();
+              ${say("accepted")}
+            } catch (error) {
+              ${push(`String(error.errors?.[0] ?? error)`)}
+            }
+          }
+          ${print}
+        `,
+      }),
+    ).toEqual([
+      [
+        "function",
+        ...Array(3).fill(unknownToEngine),
+        ...Array(4).fill(expect.stringMatching(/^(SyntaxError|BuildMessage): .*['"]statement['"]/)),
+      ],
+    ]);
+  });
+
+  test("what an import statement becomes does not take the arguments of a JSX factory", async () => {
+    const pragma = `/** @jsxRuntime classic */\n/** @jsx import.statement */\n`;
+    const files = {
+      "awaited.jsx": pragma + `await <fs />;`,
+      "top.jsx": pragma + `export default <fs />;`,
+      "closure.jsx": pragma + `export default (a => () => (a++, (<fs />)))(1)();`,
+      "async.jsx": pragma + `export default await (async () => await (<fs />))();`,
+      "hoists.jsx": pragma + `import "./other"; ${unrelated} await <fs />;`,
+      "common.jsx": pragma + `module.exports = <fs />;`,
+    };
+    const attempts = Object.keys(files).map(name => `import("./${name}").then(() => "accepted", String)`);
+    expect(
+      await events({
+        ...thenables,
+        ...files,
+        "hoist.test.ts": `
+          ${importsSilent}
+          globalThis.events = [events[0], ...(await Promise.all([${attempts}]))];
+          ${print}
+        `,
+      }),
+    ).toEqual([
+      [
+        "function",
+        ...Array(5).fill(`SyntaxError: Unexpected token ','. import.statement expects one argument.`),
+        unknownToEngine,
+      ],
+    ]);
+  });
+
+  test("an executable that a test builds with bytecode does not have what an import statement becomes", async () => {
+    expect(
+      await events({
+        ...thenables,
+        "entry.js": `export {};`,
+        "hoist.test.ts": `
+          ${importsSilent}
+          const outfile = import.meta.dir + "/built";
+          await Bun.build({
+            entrypoints: [import.meta.dir + "/entry.js"],
+            target: "bun",
+            format: "esm",
+            bytecode: true,
+            compile: { outfile },
+            footer: 'import.statement("node:os");',
+          });
+          ${push(`Bun.spawnSync([outfile]).stderr.toString()`)}
+          ${print}
+        `,
+      }),
+    ).toEqual([["function", unknownToEngine]]);
   });
 });
 

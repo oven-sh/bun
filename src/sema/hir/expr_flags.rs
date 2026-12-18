@@ -16,6 +16,8 @@ bitflags::bitflags! {
         const REPLACED_BY_PARSER = 1 << 7;
         /// Part of the value of a `--define`. Its id can be higher than its parent's.
         const WRITTEN_FOR_DEFINE = 1 << 8;
+        /// The load of an import statement that `bun test` puts behind hoisted mocks.
+        const WRITTEN_FOR_IMPORT_STATEMENT = 1 << 9;
     }
 }
 

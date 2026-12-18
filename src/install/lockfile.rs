@@ -39,9 +39,9 @@ use crate::string_builder;
 use crate::update_request::{UpdateRequest, VersionSource};
 use crate::{
     self as Install, DependencyID, ExternalSlice, Features, OptionalPackageID, PackageID,
-    PackageManager, PackageNameAndVersionHash, PackageNameHash, TruncatedPackageNameHash,
-    dependency, dependency::Dependency, dependency::DependencyExt as _, initialize_store,
-    npm as Npm,
+    PackageManager, PackageNameAndVersionHash, PackageNameHash, Repository,
+    TruncatedPackageNameHash, dependency, dependency::Dependency, dependency::DependencyExt as _,
+    initialize_store, npm as Npm,
 };
 use bun_install_types::NodeLinker::NodeLinker;
 
@@ -1095,23 +1095,47 @@ impl Lockfile {
     /// Whether the project, and not only a package that it installs, names the tarball URL `url`.
     pub(crate) fn is_tarball_url_of_project(&self, url: &[u8]) -> bool {
         let buf = self.buffers.string_bytes.as_slice();
-        let dependencies = self.buffers.dependencies.as_slice();
-        let packages = &self.packages;
-        let names_url = |declared: &Dependency| {
+        self.package_extensions.any_specifier(|added| added == url)
+            || self.any_dependency_of_project(|declared| {
+                matches!(
+                    &declared.version.value,
+                    dependency::Value::Tarball(dependency::TarballInfo {
+                        uri: dependency::tarball::Uri::Remote(remote),
+                        ..
+                    }) if remote.slice(buf) == url
+                )
+            })
+    }
+
+    /// Whether the project, and not only a package that it installs, names the git repository
+    /// `url`. With a `committish`, the project has to name that too.
+    fn is_repository_of_project(&self, url: &[u8], committish: Option<&[u8]>) -> bool {
+        let buf = self.buffers.string_bytes.as_slice();
+        let is_same = |named_url: &[u8], named_committish: &[u8]| {
+            named_url == url && committish.is_none_or(|committish| named_committish == committish)
+        };
+        self.package_extensions.any_specifier(|added| {
+            let (named_url, named_committish) = crate::repository_real::split_git_specifier(added);
+            is_same(named_url, named_committish)
+        }) || self.any_dependency_of_project(|declared| {
             matches!(
                 &declared.version.value,
-                dependency::Value::Tarball(dependency::TarballInfo {
-                    uri: dependency::tarball::Uri::Remote(remote),
-                    ..
-                }) if remote.slice(buf) == url
+                dependency::Value::Git(named)
+                    if is_same(named.repo.slice(buf), named.committish.slice(buf))
             )
-        };
-        (self.overrides.values().chain(self.catalogs.values())).any(names_url)
-            || self.package_extensions.has_specifier(url)
+        })
+    }
+
+    /// Does `matches` accept an override, a catalog entry, or a dependency of the root, a workspace
+    /// or a `file:` folder that one of them depends on?
+    fn any_dependency_of_project(&self, matches: impl Fn(&Dependency) -> bool) -> bool {
+        let dependencies = self.buffers.dependencies.as_slice();
+        let packages = &self.packages;
+        (self.overrides.values().chain(self.catalogs.values())).any(&matches)
             || (packages.items_resolution().iter_enumerated())
                 .zip(packages.items_dependencies())
                 .any(|((id, resolution), declared)| {
-                    declared.get(dependencies).iter().any(names_url)
+                    declared.get(dependencies).iter().any(&matches)
                         && match resolution.tag {
                             ResolutionTag::Root | ResolutionTag::Workspace => true,
                             // One that only an override selects may be resolved too late.
@@ -1119,6 +1143,35 @@ impl Lockfile {
                             _ => false,
                         }
                 })
+    }
+
+    /// May package `declarer` depend on `repository`, a `git+file:` one? The root, the workspaces and
+    /// the `file:` folders and `git+file:` repositories that the project names may. Any other package
+    /// may if the project names the same repository and committish.
+    pub(crate) fn may_name_local_repository(
+        &self,
+        declarer: PackageID,
+        repository: &Repository,
+    ) -> bool {
+        let buf = self.buffers.string_bytes.as_slice();
+        let is_of_project = match self.packages.items_resolution()[declarer].kind() {
+            ResolutionKind::Root | ResolutionKind::Workspace(_) => true,
+            ResolutionKind::Folder(_) => {
+                self.is_workspace_declared_path(declarer)
+                    || self.is_override_selected_package(declarer)
+            }
+            ResolutionKind::Git(from) => {
+                let url = from.repo.slice(buf);
+                crate::repository_real::is_local_repository(url)
+                    && self.is_repository_of_project(url, None)
+            }
+            _ => false,
+        };
+        is_of_project
+            || self.is_repository_of_project(
+                repository.repo.slice(buf),
+                Some(repository.committish.slice(buf)),
+            )
     }
 
     /// See `is_dependency_of_local_package`.

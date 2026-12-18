@@ -227,7 +227,7 @@ impl<SemverInt: VersionInt> ResolutionType<SemverInt> {
                 Repository::parse_append_github(res_str, string_buf)?,
             ))),
             dependency::VersionTag::Tarball => {
-                if dependency::is_remote_tarball(res_str) {
+                if dependency::is_http_url(res_str) {
                     return Ok(Self::init(TaggedValue::RemoteTarball(
                         string_buf.append(res_str),
                     )));
@@ -347,7 +347,7 @@ impl<SemverInt: VersionInt> ResolutionType<SemverInt> {
                 Repository::parse_append_github(res_str, string_buf)?,
             ))),
             dependency::VersionTag::Tarball => {
-                if dependency::is_remote_tarball(res_str) {
+                if dependency::is_http_url(res_str) {
                     return Ok(Resolution::init(TaggedValue::RemoteTarball(
                         string_buf.append(res_str),
                     )));

@@ -969,6 +969,24 @@ fn may_name_local_tarball(
         || lockfile.packages.items_resolution()[declarer].tag == ResolutionTag::LocalTarball
 }
 
+/// Returns the package that declares dependency `id`, if it may not name `repository`
+/// (`Lockfile::may_name_local_repository`).
+fn declarer_of_refused_repository(
+    lockfile: &Lockfile::Lockfile,
+    id: DependencyID,
+    asked: &Asked<'_>,
+    repository: &Repository,
+) -> Option<PackageID> {
+    if asked.version_was_replaced
+        || !crate::repository_real::is_local_repository(lockfile.str(&repository.repo))
+    {
+        return None;
+    }
+    lockfile
+        .get_parent_pkg_of_dependency(id)
+        .filter(|&declarer| !lockfile.may_name_local_repository(declarer, repository))
+}
+
 /// Returns false for a dependency that never `refreshes_in_place`, whatever bun.lock has for it.
 #[inline]
 pub(crate) fn may_refresh_in_place(dependency: &Dependency) -> bool {
@@ -1010,7 +1028,8 @@ pub(crate) fn refreshes_in_place(
                 locked_res.kind(),
                 ResolutionKind::Git(locked)
                     if locked.repo.slice(buf) == recorded.as_deref().unwrap_or(asks)
-            )
+            ) && (!crate::repository_real::is_local_repository(asks)
+                || lockfile.may_name_local_repository(declarer, git))
         }
         dependency::Value::Tarball(tarball) => match &tarball.uri {
             dependency::tarball::Uri::Remote(url) => matches!(
@@ -1325,6 +1344,10 @@ fn request_remote_package_ahead(
                         && !(this.lockfile).is_tarball_url_of_project(this.lockfile.str(url))
                 }
             },
+            // A local package that is resolved before this dependency may still name the repository.
+            dependency::Value::Git(repository) => {
+                declarer_of_refused_repository(&this.lockfile, id, &asked, repository).is_some()
+            }
             _ => false,
         }
     {
@@ -2184,6 +2207,19 @@ fn bind_row_without_manifest(
         &dependency::Value::Git(dep) => {
             let res = Resolution::init(ResolutionTagged::Git(dep));
 
+            if let Some(declarer) = declarer_of_refused_repository(&this.lockfile, id, &asked, &dep)
+            {
+                if dependency.behavior.is_required() {
+                    reject_local_source_of_remote_package(
+                        this,
+                        declarer,
+                        dependency,
+                        "git+file: repositories",
+                    );
+                }
+                return Ok(());
+            }
+
             // First: see if we already loaded the git package in-memory
             if let Some(pkg_id) = this
                 .lockfile
@@ -2395,7 +2431,12 @@ fn bind_row_without_manifest(
                 && !may_name_local_tarball(&this.lockfile, declarer, dependency)
             {
                 if dependency.behavior.is_required() {
-                    reject_local_tarball_of_remote_package(this, declarer, dependency);
+                    reject_local_source_of_remote_package(
+                        this,
+                        declarer,
+                        dependency,
+                        "local tarballs",
+                    );
                 }
                 return Ok(());
             }
@@ -2666,13 +2707,15 @@ fn warn_unmet_peer_dependency(
     }
 }
 
-/// `enqueue_local_tarball` would read the path relative to the project, not to the declarer.
+/// `sources` says what `dependency` names. For a tarball, `enqueue_local_tarball` would read the path
+/// relative to the project, not to the declarer.
 #[cold]
 #[inline(never)]
-fn reject_local_tarball_of_remote_package(
+fn reject_local_source_of_remote_package(
     this: &PackageManager,
     declarer: PackageID,
     dependency: &Dependency,
+    sources: &str,
 ) {
     let buf = this.lockfile.buffers.string_bytes.as_slice();
     let packages = &this.lockfile.packages;
@@ -2697,7 +2740,7 @@ fn reject_local_tarball_of_remote_package(
         bun_ast::Range::NONE,
         notes,
         format_args!(
-            "refusing to resolve \"{name}@{literal}\" declared by {declarer_name}@{}: local tarballs are only allowed in this project's package.json files",
+            "refusing to resolve \"{name}@{literal}\" declared by {declarer_name}@{}: {sources} are only allowed in this project's package.json files",
             bun_fmt::for_terminal(
                 packages.items_resolution()[declarer].fmt(buf, bun_fmt::PathSep::Posix)
             ),

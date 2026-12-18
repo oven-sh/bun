@@ -1,10 +1,9 @@
 import { file, write } from "bun";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { readFileSync } from "fs";
-import { bunEnv, bunExe, nodeModulesPackages, normalizeBunSnapshot, tempDir } from "harness";
+import { bunEnv, bunExe, gitInsteadOf, nodeModulesPackages, normalizeBunSnapshot, tempDir } from "harness";
 import { join } from "path";
 import { parsePackageName, TestRegistry } from "registry";
-import { pathToFileURL } from "url";
 
 // Fixtures from ./registry/packages used below:
 //   no-deps        1.0.0, 1.0.1, 1.1.0 and 2.0.0 (latest), the package the overrides target
@@ -32,13 +31,21 @@ async function project(packageJson: Record<string, unknown>, files: Record<strin
 // Printed only by installs that had registry work to do; the bracketed task count is not what these tests check.
 const progressLine = /^Resolv(?:ing dependencies|ed, downloaded and extracted \[\d+\])\r?\n?/gm;
 
+// Set once the repository of `git-pkg` exists.
+let insteadOf: Record<string, string> = {};
+
 async function bun(dir: string, ...args: string[]) {
   await using proc = Bun.spawn({
     cmd: [bunExe(), ...args],
     cwd: dir,
     // CI exports BUN_INSTALL_CACHE_DIR, which overrides the bunfig's per-test `cache`; concurrent tests sharing one cache race on Windows.
     // BUN_FEATURE_FLAG_NO_ORPHANS: see `runBun` in bun-install-git-deps.test.ts.
-    env: { ...bunEnv, BUN_INSTALL_CACHE_DIR: join(dir, ".bun-cache"), BUN_FEATURE_FLAG_NO_ORPHANS: undefined },
+    env: {
+      ...bunEnv,
+      ...insteadOf,
+      BUN_INSTALL_CACHE_DIR: join(dir, ".bun-cache"),
+      BUN_FEATURE_FLAG_NO_ORPHANS: undefined,
+    },
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
@@ -961,15 +968,16 @@ describe("an entry is resolved again after other packages of the same install", 
 
   // One commit with the branches `main` and `other`.
   let gitDir: ReturnType<typeof tempDir> | undefined;
-  let repository = "";
   let commit = "";
-  const gitPkg = (ref: string) => `git+${pathToFileURL(repository)}#${ref}`;
+  const repositoryUrl = "https://git.example.com/git-pkg.git";
+  const gitPkg = (ref: string) => `git+${repositoryUrl}#${ref}`;
 
   beforeAll(async () => {
     gitDir = tempDir("overrides-git-", {
       "git-pkg/package.json": JSON.stringify({ name: "git-pkg", version: "1.0.0" }),
     });
-    repository = join(String(gitDir), "git-pkg");
+    const repository = join(String(gitDir), "git-pkg");
+    insteadOf = gitInsteadOf({ [repositoryUrl]: repository });
     const git = new Bun.$.Shell().cwd(repository).env({
       ...bunEnv,
       GIT_CONFIG_NOSYSTEM: "1",

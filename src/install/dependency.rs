@@ -75,7 +75,6 @@ pub trait DependencyExt {
     ) -> Result<Dependency, crate::Error>;
     fn realname(&self) -> String;
     fn eql(&self, b: &Dependency, lhs_buf: &[u8], rhs_buf: &[u8]) -> bool;
-    fn is_remote_tarball(dep: &[u8]) -> bool;
     fn parse<'a, 'b>(
         alias: String,
         alias_hash: impl Into<Option<PackageNameHash>>,
@@ -198,11 +197,6 @@ impl DependencyExt for Dependency {
             && self.name.len() == b.name.len()
             && self.version.eql(&b.version, lhs_buf, rhs_buf)
     }
-    #[inline]
-    fn is_remote_tarball(dep: &[u8]) -> bool {
-        is_remote_tarball(dep)
-    }
-
     /// Compat: dependents call `Dependency::parse` as an associated fn;
     /// the actual implementation is a free fn. Delegate so downstream callers
     /// (`bun_install_jsc`) keep type-checking.
@@ -367,10 +361,9 @@ fn has_suffix_ignore_ascii_case(s: &[u8], suffix: &[u8]) -> bool {
     s.len() >= suffix.len() && s[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
 }
 
-/// the input is assumed to be either a remote or local tarball
 #[inline]
-pub(crate) fn is_remote_tarball(dependency: &[u8]) -> bool {
-    dependency.starts_with(b"https://") || dependency.starts_with(b"http://")
+pub(crate) fn is_http_url(url: &[u8]) -> bool {
+    url.starts_with(b"https://") || url.starts_with(b"http://")
 }
 
 /// Matches `2x`, `1beta` and `v2x`. Like in npm-package-arg, a word that only starts like a version
@@ -406,9 +399,8 @@ fn is_dist_tag_with_leading_digit(dependency: &[u8]) -> bool {
 
 // ──────────────────────────────────────────────────────────────────────────
 // Compat aliases: dependents reference `dependency::version::Tag`,
-// `dependency::VersionTag`, `Dependency::is_remote_tarball`, and a `tarball`
-// submodule. `Tag` lives at top level here — keep both paths so dependents
-// type-check.
+// `dependency::VersionTag`, and a `tarball` submodule. `Tag` lives at top level
+// here — keep both paths so dependents type-check.
 // ──────────────────────────────────────────────────────────────────────────
 pub use Tag as VersionTag;
 pub mod version {
@@ -1310,7 +1302,7 @@ pub(crate) fn parse_with_tag(
             })
         }
         Tag::Tarball => {
-            if is_remote_tarball(dependency) {
+            if is_http_url(dependency) {
                 return Some(Version {
                     literal: sliced.value(),
                     value: Value::Tarball(TarballInfo {

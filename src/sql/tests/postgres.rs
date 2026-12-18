@@ -283,7 +283,7 @@ mod handshake {
 
 mod requests {
     use super::*;
-    use ErrorKind::{Canceled, Other, StaleStatement};
+    use ErrorKind::{Canceled, LostStatement, Other, StaleStatement, Transient};
     use Read::*;
     use Wrote::*;
     use pipeline::Turn;
@@ -295,7 +295,9 @@ mod requests {
     enum Read {
         ParseComplete,
         Parameters,
+        OtherParameters,
         Columns,
+        OtherColumns,
         NoData,
         BindComplete,
         CommandComplete,
@@ -308,7 +310,8 @@ mod requests {
         Parse,
         ParseBind,
         CloseParse,
-        CloseParseBind,
+        RenameParse,
+        RenameParseBind,
         /// It is rejected in the place of being written.
         Never,
     }
@@ -336,15 +339,23 @@ mod requests {
         let mut wire = Vec::new();
         while let Some((next, step)) = pipeline.next(0) {
             let (name, request) = (next.request, next.turn());
+            let renamed = next.statement.needs_new_name();
+            if renamed {
+                next.statement.rename(Box::from(*b"P1"));
+            }
             let wrote = match step {
                 None => Never,
                 Some(Step::Query) => Query,
                 Some(Step::Bind) => Bind,
-                Some(Step::Parse { close, bind }) => match (close, bind) {
+                Some(Step::Parse { close: true, bind }) => {
+                    assert!(!renamed && !bind);
+                    CloseParse
+                }
+                Some(Step::Parse { close: false, bind }) => match (renamed, bind) {
                     (false, false) => Parse,
                     (false, true) => ParseBind,
-                    (true, false) => CloseParse,
-                    (true, true) => CloseParseBind,
+                    (true, false) => RenameParse,
+                    (true, true) => RenameParseBind,
                 },
             };
             wire.push((name, wrote));
@@ -361,8 +372,11 @@ mod requests {
             match message {
                 ParseComplete => pipeline.on_parse_complete(),
                 Parameters => pipeline.on_parameter_description([25].into()),
-                Columns => pipeline.on_row_description(),
-                NoData | BindComplete => pipeline.on_bind_complete(),
+                OtherParameters => pipeline.on_parameter_description([23].into()),
+                Columns => pipeline.on_row_description(b"a").map(drop),
+                OtherColumns => pipeline.on_row_description(b"b").map(drop),
+                NoData => pipeline.on_row_description(b"").map(drop),
+                BindComplete => pipeline.on_bind_complete(),
                 CommandComplete => pipeline.on_result().map(drop),
             }
             .unwrap();
@@ -455,7 +469,8 @@ mod requests {
         for (before, kind, expected) in [
             (&[][..], Canceled, (Keep, ParseBind)),
             (&[], Other, (Forget, Never)),
-            (&[ParseComplete], Canceled, (Keep, CloseParseBind)),
+            (&[], Transient, (Forget, Never)),
+            (&[ParseComplete], Canceled, (Keep, RenameParseBind)),
             (&[ParseComplete, Parameters], Other, (Close, Never)),
             (&[ParseComplete, Parameters, Columns], Other, (Keep, Bind)),
             (&[ParseComplete, Parameters, NoData], Canceled, (Keep, Bind)),
@@ -469,9 +484,9 @@ mod requests {
         use Cached::{Close, Keep};
         for (before, kind, expected) in [
             (&[][..], Canceled, (Keep, Parse)),
-            (&[ParseComplete], Canceled, (Keep, CloseParse)),
+            (&[ParseComplete], Canceled, (Keep, RenameParse)),
             (&[ParseComplete], Other, (Close, Never)),
-            (&[ParseComplete, Parameters], Canceled, (Keep, CloseParse)),
+            (&[ParseComplete, Parameters], Canceled, (Keep, RenameParse)),
             (
                 &[ParseComplete, Parameters, Columns],
                 Canceled,
@@ -505,6 +520,90 @@ mod requests {
         advance(&mut pipeline);
         let outcome = error(&mut pipeline, StaleStatement);
         assert!(matches!(outcome, OnError::Fail { .. }));
+    }
+
+    /// `a` has found the statement lost, and its Parse is written.
+    fn parsed_again() -> (Pipeline, Statement) {
+        let (mut pipeline, statement) = prepared(true);
+        let _ = push(&mut pipeline, 'a', &statement);
+        advance(&mut pipeline);
+        let outcome = error(&mut pipeline, LostStatement);
+        assert!(matches!(outcome, OnError::Retry { cancelled: false }));
+        assert_eq!(ready(&mut pipeline), None);
+        assert_eq!(advance(&mut pipeline), [('a', CloseParse)]);
+        (pipeline, statement)
+    }
+
+    #[test]
+    fn a_lost_statement_keeps_its_name_and_is_bound_once_it_is_compared() {
+        let (mut pipeline, statement) = parsed_again();
+        for message in DESCRIBED {
+            read(&mut pipeline, &[*message]);
+            assert_eq!(advance(&mut pipeline), []);
+        }
+        assert_eq!(ready(&mut pipeline), None);
+        assert_eq!(advance(&mut pipeline), [('a', Bind)]);
+        assert_eq!(statement.name(), b"P0");
+        let outcome = error(&mut pipeline, LostStatement);
+        assert!(matches!(outcome, OnError::Fail { .. }), "retried once");
+    }
+
+    #[test]
+    fn a_lost_statement_that_is_described_differently_gets_a_new_name() {
+        for described in [
+            [ParseComplete, OtherParameters, Columns],
+            [ParseComplete, Parameters, OtherColumns],
+            [ParseComplete, Parameters, NoData],
+        ] {
+            let (mut pipeline, statement) = parsed_again();
+            read(&mut pipeline, &described);
+            assert_eq!(advance(&mut pipeline), []);
+            assert_eq!(ready(&mut pipeline), None);
+            assert_eq!(advance(&mut pipeline), [('a', RenameParseBind)]);
+            assert_eq!(statement.name(), b"P1");
+            read(&mut pipeline, &described);
+            read(&mut pipeline, EXECUTED);
+            assert_eq!(ready(&mut pipeline), Some('a'));
+        }
+    }
+
+    #[test]
+    fn what_an_error_makes_of_a_statement_that_is_parsed_again() {
+        for (before, kind, expected) in [
+            (&[][..], Canceled, (Cached::Keep, CloseParse)),
+            (&[], Transient, (Cached::Keep, CloseParse)),
+            (&[ParseComplete], Canceled, (Cached::Keep, CloseParse)),
+            (&[], Other, (Cached::Close, Never)),
+        ] {
+            let (mut pipeline, statement) = parsed_again();
+            read(&mut pipeline, before);
+            let OnError::Fail { cached, .. } = error(&mut pipeline, kind) else {
+                panic!("retried");
+            };
+            let _ = push(&mut pipeline, 'b', &statement);
+            assert_eq!(ready(&mut pipeline), Some('a'));
+            assert_eq!((cached, advance(&mut pipeline).remove(0).1), expected);
+        }
+    }
+
+    #[test]
+    fn the_last_of_the_requests_that_find_a_statement_lost_is_retried() {
+        let (mut pipeline, statement) = prepared(true);
+        for name in ['a', 'b', 'c'] {
+            let _ = push(&mut pipeline, name, &statement);
+        }
+        advance(&mut pipeline);
+        for name in ['a', 'b'] {
+            let outcome = error(&mut pipeline, LostStatement);
+            let kept = Cached::Keep;
+            assert!(matches!(outcome, OnError::Fail { cached, .. } if cached == kept));
+            assert_eq!(ready(&mut pipeline), Some(name));
+            assert_eq!(advance(&mut pipeline), []);
+        }
+        let outcome = error(&mut pipeline, LostStatement);
+        assert!(matches!(outcome, OnError::Retry { .. }));
+        assert_eq!(ready(&mut pipeline), None);
+        assert_eq!(advance(&mut pipeline), [('c', CloseParse)]);
     }
 
     #[test]

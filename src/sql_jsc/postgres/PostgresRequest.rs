@@ -169,7 +169,7 @@ pub(crate) fn bind_and_execute(
     formats: types::ResultFormats,
 ) -> Result<(), AnyPostgresError> {
     let len = statement.parameter_types().len();
-    let name = &statement.name;
+    let name = statement.name();
     bun_core::scoped_log!(Postgres, "Bind: {} ({} args)", bun_fmt::quote(name), len);
 
     let (length, format_codes) = connection.encode_more(|out| {

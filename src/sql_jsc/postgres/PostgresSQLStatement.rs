@@ -91,6 +91,8 @@ pub(crate) struct StatementCache {
     cache: crate::shared::StatementCache<PostgresSQLStatement>,
     /// Out of `cache` for good, and the server still has them.
     discarded: Vec<RefPtr<PostgresSQLStatement>>,
+    /// The old names of renamed statements, which the server can still have.
+    old_names: Vec<Box<[u8]>>,
     next_id: u64,
     /// Random, and part of every name, which makes the names unique to the connection.
     session: u64,
@@ -106,6 +108,7 @@ impl StatementCache {
         StatementCache {
             cache: Default::default(),
             discarded: Vec::new(),
+            old_names: Vec::new(),
             next_id: 0,
             session: u64::from_ne_bytes(session),
         }
@@ -144,6 +147,12 @@ impl StatementCache {
         self.discarded.extend(self.cache.remove(statement));
     }
 
+    pub(crate) fn rename(&mut self, statement: &PostgresSQLStatement) {
+        statement.columns.take();
+        let old_name = statement.rename(self.next_name());
+        self.old_names.push(old_name);
+    }
+
     /// A statement that the request that found `stale` parses itself.
     pub(crate) fn replace(
         &mut self,
@@ -165,16 +174,20 @@ impl StatementCache {
         self.add(query, stale.declared.clone())
     }
 
-    /// Never one that a request holds.
-    pub(crate) fn evict(&mut self) -> Option<RefPtr<PostgresSQLStatement>> {
+    /// The name of one to close on the server, never one that a request holds.
+    pub(crate) fn evict(&mut self) -> Option<Box<[u8]>> {
+        if let Some(old_name) = self.old_names.pop() {
+            return Some(old_name);
+        }
         if let Some(i) = self
             .discarded
             .iter()
             .position(|statement| statement.ref_count().get() == 1)
         {
-            return Some(self.discarded.swap_remove(i));
+            return Some(self.discarded.swap_remove(i).name().into());
         }
-        self.cache.evict(Self::MAX_STATEMENTS)
+        let evicted = self.cache.evict(Self::MAX_STATEMENTS)?;
+        Some(evicted.name().into())
     }
 }
 

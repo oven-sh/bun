@@ -1255,9 +1255,12 @@ impl PostgresSQLConnection {
         }
 
         if let Step::Parse { .. } = step {
+            if statement.needs_new_name() {
+                self.statements.with_mut(|cache| cache.rename(&statement));
+            }
             // The Sync that follows the Parse covers the Close.
-            while let Some(evicted) = self.statements.with_mut(StatementCache::evict) {
-                let _ = self.write(|out| frontend::close_statement(out, &evicted.name));
+            while let Some(name) = self.statements.with_mut(StatementCache::evict) {
+                let _ = self.write(|out| frontend::close_statement(out, &name));
             }
         }
         let start = self.write(|out| out.len());
@@ -1289,12 +1292,12 @@ impl PostgresSQLConnection {
     ) -> Result<(), AnyPostgresError> {
         debug!(
             "write {}: {}",
-            bstr::BStr::new(&statement.name),
+            bstr::BStr::new(statement.name()),
             request.query
         );
         let parse = |out: &mut Vec<u8>| {
             let query = request.query.to_utf8();
-            frontend::parse(out, &statement.name, query.slice(), &statement.declared)
+            frontend::parse(out, statement.name(), query.slice(), &statement.declared)
         };
         let formats = match step {
             // Alone: a Sync elicits a second ReadyForQuery, a Flush stops the server's idle timers.
@@ -1304,10 +1307,10 @@ impl PostgresSQLConnection {
             Step::Parse { close, bind } => {
                 self.write(|out| {
                     if close {
-                        frontend::close_statement(out, &statement.name)?;
+                        frontend::close_statement(out, statement.name())?;
                     }
                     parse(out)?;
-                    frontend::describe_statement(out, &statement.name)
+                    frontend::describe_statement(out, statement.name())
                 })?;
                 if !bind {
                     self.write(|out| out.extend_from_slice(&frontend::SYNC));
@@ -1410,7 +1413,7 @@ impl PostgresSQLConnection {
             }
             b'n' => {
                 reader.eat_message(&protocol::NO_DATA)?;
-                self.pipeline.with_mut(Pipeline::on_bind_complete)?;
+                self.pipeline.with_mut(|it| it.on_row_description(b""))?;
             }
             b'3' => reader.eat_message(&protocol::CLOSE_COMPLETE)?,
             b't' => {
@@ -1563,8 +1566,12 @@ impl PostgresSQLConnection {
 
     fn on_row_description(&self, reader: &protocol::NewReader<'_>) -> Result<(), AnyPostgresError> {
         use crate::shared::cached_structure::{column_name_to_js, transform_name};
+        let message = reader.peek();
         let mut fields = protocol::RowDescription::decode_internal(reader)?.fields;
-        self.pipeline.with_mut(Pipeline::on_row_description)?;
+        let body = &message[4..message.len() - reader.peek().len()];
+        if !self.pipeline.with_mut(|it| it.on_row_description(body))? {
+            return Ok(());
+        }
         let head = self.pipeline.get().head()?;
         // The transform threw at an earlier result of this simple query.
         if head.statement.failure().is_some() {

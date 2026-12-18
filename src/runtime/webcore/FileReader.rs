@@ -793,8 +793,8 @@ impl FileReader {
     }
 
     /// Raw fd as a JS-visible number, `-1` when closed or not fd-backed (all
-    /// Windows pipes, like Node's `StreamBase::GetFD`). Before `start` the fd
-    /// lives in the `BufferedReader`, not `self.fd`.
+    /// Windows pipes, like Node's `StreamBase::GetFD`). The `BufferedReader`
+    /// holds the fd from `ReadableStream::from_pipe` on, before `start`.
     pub(crate) fn get_fd(&self) -> i32 {
         #[cfg(windows)]
         {
@@ -802,15 +802,11 @@ impl FileReader {
         }
         #[cfg(not(windows))]
         {
-            // `self.fd` is a cache that `on_start` fills and nothing clears,
-            // so gate on reader liveness or a closed fd leaks a stale number.
-            if self.done.get() || self.reader().is_done() {
+            // Gate on reader liveness so a closed fd never leaks a stale number.
+            if self.done.get() || self.reader.is_done() {
                 return -1;
             }
-            let mut fd = self.fd.get();
-            if fd == Fd::INVALID {
-                fd = self.reader().get_fd();
-            }
+            let fd = self.reader.get_fd();
             if fd == Fd::INVALID { -1 } else { fd.native() }
         }
     }

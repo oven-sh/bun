@@ -521,7 +521,7 @@ function getTestAgent(platform: Platform): Agent {
   }
 
   // musl: same vCPU as glibc but 2× RAM (m-family). The alpine images now bake
-  // ~14 GB of build prefetch + ~6 GB of pre-pulled docker test images, and
+  // ~6 GB of pre-pulled docker test images, and
   // the docker test containers (mysql/postgres on tmpfs) run alongside the
   // tests — c-family's 8 GB was the wrong side of tight.
   const musl = platform.abi === "musl";

@@ -83,8 +83,8 @@ test("scripts/agent.ts: a Mac's nightly empties the symbol cache of coresymbolic
 test("the Node-API tests build against the headers of the Node.js the CI images install, with their clang", () => {
   const harness = readFileSync(join(root, "test/napi/node-napi-tests/harness.ts"), "utf8");
   expect(harness).toContain(`const NODE_HEADERS_VERSION = "${pins.nodejs.version}";`);
-  const major = pins.llvm.version.split(".")[0];
-  expect(harness).toContain(`? "${locations.llvm}/bin/clang" : "/usr/lib/llvm${major}/bin/clang";`);
+  // An Alpine image has the clang of its own release, which apk puts in /usr/bin.
+  expect(harness).toContain(`? "${locations.llvm}/bin/clang" : "/usr/bin/clang";`);
 });
 
 test.concurrent.each(images.filter(image => image.os === "windows"))(

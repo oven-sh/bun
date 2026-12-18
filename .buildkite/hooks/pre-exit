@@ -14,8 +14,9 @@
 #
 # The marker is build meta-data, which is server-side and so remains visible
 # here even when the reporter ran inside an ephemeral VM (the darwin tart
-# agents forward the Job API socket into the guest). Repository hooks run on
-# every posix agent, and on Windows via Git Bash. Never exits non-zero.
+# guests). Repository hooks run on posix agents, and on Windows via Git Bash. A
+# tart host that is in a fleet (scripts/darwin-ci) runs the copy it was
+# provisioned with instead. Never exits non-zero.
 
 set -uo pipefail
 

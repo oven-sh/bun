@@ -5,6 +5,7 @@
 # exits 23 when .git/gc.pid or .git/gc.log.lock goes away under the copy: the
 # job ends with status 1 before a test has run, and nothing retries it. So the
 # packing is waited for here, five minutes at most. Never exits non-zero.
+# Only needed by tart hosts provisioned before scripts/darwin-ci had fleets.
 
 git_directory="${BUILDKITE_BUILD_CHECKOUT_PATH:-.}/.git"
 for _ in $(seq 1 300); do

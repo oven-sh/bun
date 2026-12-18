@@ -4,13 +4,14 @@
 // upload-release.ts draft: replaces the draft releases of a release branch.
 
 import { spawnSync } from "node:child_process";
-import { createHash, createSign } from "node:crypto";
-import { chmodSync, createReadStream, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs";
+import { createSign } from "node:crypto";
+import { chmodSync, mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { type Command, getArch, request, requireCommand, run, which } from "../../scripts/agent.ts";
 import { getEnv, isMainBranch, readSecret, reportAnnotationToBuildkite } from "../../scripts/buildkite.ts";
 import { checkRelease, repository, updaterRepository } from "../../scripts/check-release.ts";
+import { downloadArtifact, getDigest } from "./download-artifact.ts";
 
 export const artifacts = [
   "darwin-aarch64",
@@ -30,6 +31,15 @@ export const artifacts = [
 /** x64 ships one binary. Older `bun upgrade` clients still ask for it by its `-baseline` name. */
 export function getBaselineAlias(artifact: string): string | undefined {
   return artifact.includes("-x64") ? artifact.replace(/(-profile)?\.zip$/, "-baseline$1.zip") : undefined;
+}
+
+export function getBuildStep(artifact: string): string {
+  return artifact.replace(/^bun-(.+?)(?:-profile)?\.zip$/, "$1-build-bun");
+}
+
+/** A signed zip has the name of the unsigned one that build-bun uploaded. */
+export function getDraftStep(artifact: string): string {
+  return /^bun-(windows|darwin)-/.exec(artifact)?.[1]?.concat("-sign") ?? getBuildStep(artifact);
 }
 
 async function trace(command: Command, options?: { cwd?: string }): Promise<void> {
@@ -166,20 +176,12 @@ async function rezip(source: string, destination: string): Promise<void> {
 }
 
 /** Puts the files of a release in the current directory. */
-async function downloadFiles(getStep: (artifact: string) => string | undefined): Promise<string[]> {
+async function downloadFiles(getStep: (artifact: string) => string): Promise<string[]> {
   for (const command of ["buildkite-agent", "unzip", "cmake"]) {
     requireCommand(command);
   }
 
-  const downloads = await Promise.allSettled(
-    artifacts.map(async artifact => {
-      const step = getStep(artifact);
-      await trace(["buildkite-agent", "artifact", "download", artifact, ".", ...(step ? ["--step", step] : [])]);
-      if (!existsSync(artifact)) {
-        throw new Error(`Cannot find the artifact ${artifact}`);
-      }
-    }),
-  );
+  const downloads = await Promise.allSettled(artifacts.map(artifact => downloadArtifact(artifact, getStep(artifact))));
   const errors = downloads.flatMap(download => (download.status === "rejected" ? [download.reason as Error] : []));
   if (errors.length) {
     throw new Error(errors.map(({ message }) => message).join("\n"));
@@ -236,7 +238,7 @@ async function uploadCanary(): Promise<void> {
   await installCommand("sentry-cli");
   exportSecrets("SENTRY_AUTH_TOKEN", "SENTRY_ORG", "SENTRY_PROJECT");
 
-  const files = await downloadFiles(() => undefined);
+  const files = await downloadFiles(getBuildStep);
 
   // In one command, because uploads of single files raced on the release.
   await trace(["gh", "release", "upload", "canary", ...files, "--clobber", "--repo", repository]);
@@ -314,7 +316,7 @@ curl -fsSL https://bun.com/install | bash
 
 Windows:
 \`\`\`bash
-powershell -c "irm bun.com/install.ps1|iex"
+powershell -c "irm https://bun.com/install.ps1|iex"
 \`\`\`
 
 To upgrade to Bun v${version}:
@@ -346,14 +348,6 @@ async function listDrafts(repo: string, tag: string): Promise<number[]> {
   return releases.filter(({ draft, tag_name }) => draft && tag_name === tag).map(({ id }) => id);
 }
 
-async function getDigest(file: string): Promise<string> {
-  const hash = createHash("sha256");
-  for await (const chunk of createReadStream(file)) {
-    hash.update(chunk as Buffer);
-  }
-  return `sha256:${hash.digest("hex")}`;
-}
-
 /** The id of the draft, once it is known to hold exactly the files that `digests` names. */
 async function verifyDraft(repo: string, tag: string, digests: Map<string, string>): Promise<number> {
   const [id, ...others] = await listDrafts(repo, tag);
@@ -374,8 +368,7 @@ async function uploadDrafts(): Promise<void> {
   // GitHub shows the account that created the draft as the author of the release, whoever publishes it.
   const authorToken = readSecret("RELEASE_DRAFT_GITHUB_TOKEN");
 
-  // A signed zip has the name of the unsigned one that build-bun uploaded.
-  const files = await downloadFiles(artifact => /^bun-(windows|darwin)-/.exec(artifact)?.[1]?.concat("-sign"));
+  const files = await downloadFiles(getDraftStep);
   await signInToGithub();
 
   // Checked when the build started, but the branch and the tags can have moved since.

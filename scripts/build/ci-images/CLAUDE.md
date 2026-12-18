@@ -63,7 +63,7 @@ The name covers everything `spec.ts` decides; the record adds what is only decid
 
 A pin has to name something its publisher keeps: a bake that asks for a version that is gone fails, for whoever next touches a bake input. What is left is what has no such source. The image's record says what each bake got.
 
-- **The distro's own packages** (`aptPackages`, `apkPackages`, and on Alpine also LLVM, CMake, Docker, Tailscale and the musl sysroot's packages). An Alpine repository has only the newest build of a package. Debian's changes with point releases and security updates; Ubuntu 25.04's is past its end of life and no longer changes.
+- **The distro's own packages** (`aptPackages`, `apkPackages`, and on Alpine also LLVM, CMake, Docker, Tailscale and the musl sysroot's packages). An Alpine repository has only the newest build of a package; the sysroot's, and the `apk.static` that installs them, have to be signed with `pins.muslSysroot.keys`. Debian's changes with point releases and security updates; Ubuntu 25.04's is past its end of life and no longer changes.
 - **Chrome.** Google serves the current release at one URL and takes a version's own file away some releases later. Chrome for Testing has lasting URLs, but it is a zip without the setuid sandbox, at a path Ubuntu's AppArmor profile for Chrome does not cover, and most of the WebView tests run Chrome with its sandbox.
 - **What Cygwin's setup installs.** Scoop's manifest pins the setup program, which then takes the newest packages from a mirror.
 - **macOS**: Homebrew has no versions to ask for.

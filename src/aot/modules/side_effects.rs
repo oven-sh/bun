@@ -1,5 +1,5 @@
 use bun_core::strings;
-use bun_sema::resolve::{DeclaredSideEffects, join_unrooted, normalize_slashes};
+use bun_sema::resolve::{DeclaredSideEffects, join_unrooted, normalize_slashes, parent_directory};
 
 pub(super) fn is_declared_free_of_side_effects(
     declared: DeclaredSideEffects<'_>,
@@ -32,24 +32,30 @@ pub(crate) fn names(directory: &[u8], entry: &[u8], path: &[u8]) -> bool {
         };
     }
     match is_pattern(entry) {
-        true => {
-            // Hides the escapes from the join, which reads `\` as `/`.
-            const ESCAPE: u8 = 1;
-            // Only the entry is a pattern: in `/[client]/pkg`, the brackets are part of a name.
-            let mut literal_directory = Vec::with_capacity(directory.len());
-            for &byte in directory {
-                if matches!(byte, b'*' | b'?' | b'[' | b']' | b'{' | b'}' | b'(' | b')') {
-                    literal_directory.push(ESCAPE);
-                }
-                literal_directory.push(byte);
-            }
-            let entry = strings::replace_char(entry, b'\\', ESCAPE);
-            let mut named = join_unrooted(&literal_directory, &entry);
-            strings::replace_char_in_place(&mut named, ESCAPE, b'\\');
-            bun_glob::Prepared::new(&named[..]).r#match(path).matches()
-        }
+        true => matches_pattern(directory, entry, path),
         false => join_unrooted(directory, &normalize_slashes(entry)) == path,
     }
+}
+
+/// The glob sees only the path inside `directory`: in `/[client]/pkg`, the brackets are no pattern.
+fn matches_pattern(mut directory: &[u8], entry: &[u8], path: &[u8]) -> bool {
+    // Not `join_unrooted`, which reads the escapes of `./\[id\].js` as separators.
+    let mut segments = Vec::new();
+    for segment in strings::split(entry, b"/") {
+        match segment {
+            b"" | b"." => {}
+            b".." if segments.is_empty() => directory = parent_directory(directory),
+            b".." => _ = segments.pop(),
+            _ => segments.push(segment),
+        }
+    }
+    let pattern = [b"/", &segments.join(&b'/')[..]].concat();
+    path.strip_prefix(strings::trim_right(directory, b"/"))
+        .is_some_and(|inside| {
+            bun_glob::Prepared::new(&pattern[..])
+                .r#match(inside)
+                .matches()
+        })
 }
 
 #[cfg(test)]
@@ -104,6 +110,15 @@ mod tests {
     fn name_is_found_in_a_directory_with_brackets() {
         assert!(names(b"/[p]", b"a.js", b"/[p]/lib/a.js"));
         assert!(!names(b"/[p]", b"a.js", b"/[p]/lib/ba.js"));
+    }
+
+    #[test]
+    fn pattern_is_relative_to_the_directory() {
+        assert!(names(b"/[p]", b"./lib/*.js", b"/[p]/lib/a.js"));
+        assert!(!names(b"/[p]", b"./lib/*.js", b"/p/lib/a.js"));
+        assert!(!names(b"/p", b"*.js", b"/pq/a.js"));
+        assert!(names(b"/p", b"../p/src/../lib/*.js", b"/p/lib/a.js"));
+        assert!(names(b"/", b"./*.js", b"/a.js"));
     }
 
     #[test]

@@ -365,6 +365,8 @@ struct SourceFile {
     /// `None`: the module's key is the path. It isn't for `import("./file.ts?1")`.
     path: Option<Box<[u8]>>,
     before_read: Option<SourceFileState>,
+    /// How many threads read it.
+    loads_on_threads: u32,
 }
 
 /// The files of the modules in `IsolatedModuleCache`, by the module's key. Only `bun test --isolate` fills it.
@@ -372,8 +374,8 @@ struct SourceFile {
 pub struct SourceFiles(jsc::JsCell<StringHashMap<SourceFile>>);
 
 impl SourceFiles {
-    /// Call before the file is read. The state from before its first load stays, so it's older than every text that has been
-    /// read, also if several loads overlap. A file that has changed since then is read again after each reset.
+    /// Call before the file is read. The state from before its first load stays until `forget_changed`, so it's older than every
+    /// text that has been read, also if several loads overlap.
     pub fn note_load(&self, key: &[u8], path: &[u8]) {
         if !bun_paths::is_absolute::<u8>(path) {
             return;
@@ -382,7 +384,37 @@ impl SourceFiles {
             files.entry_ref(key).or_insert_with(|| SourceFile {
                 path: (key != path).then(|| Box::from(path)),
                 before_read: SourceFileState::read(path),
+                loads_on_threads: 0,
             });
+        });
+    }
+
+    /// A thread is to read the file. If this gives true, `did_load_on_thread` has to follow once the text is in the cache.
+    pub(crate) fn will_load_on_thread(&self, key: &[u8]) -> bool {
+        self.0.with_mut(|files| {
+            let file = files.get_mut(key);
+            file.map(|file| file.loads_on_threads += 1).is_some()
+        })
+    }
+
+    pub(crate) fn did_load_on_thread(&self, key: &[u8]) {
+        self.0.with_mut(|files| {
+            if let Some(file) = files.get_mut(key) {
+                file.loads_on_threads -= 1;
+            }
+        });
+    }
+
+    /// The next load notes the state anew, and the file is read again only once for each change. While a thread reads it, the
+    /// state stays: the text from before the change can still get into the cache.
+    fn forget_changed(&self, key: &[u8]) {
+        self.0.with_mut(|files| {
+            if files
+                .get(key)
+                .is_some_and(|file| file.loads_on_threads == 0)
+            {
+                files.remove(key);
+            }
         });
     }
 
@@ -404,7 +436,12 @@ impl SourceFiles {
 /// C++ entry point. See `IsolatedModuleCache::didUnloadModule`.
 #[unsafe(no_mangle)]
 extern "C" fn Bun__VM__isSourceFileUnchanged(vm: &VirtualMachine, key: &bun_core::String) -> bool {
-    vm.module_loader.source_files.is_unchanged(&key.to_utf8())
+    let (files, key) = (&vm.module_loader.source_files, key.to_utf8());
+    let is_unchanged = files.is_unchanged(&key);
+    if !is_unchanged {
+        files.forget_changed(&key);
+    }
+    is_unchanged
 }
 
 /// C++ entry point: `IsolatedModuleCache`'s key for plugin-supplied contents and their loader. Never 0.

@@ -352,6 +352,8 @@ impl RuntimeTranspilerStore {
         // The job reads it on another thread, which must not be the one to make it.
         let _ = vm.transpiler.get();
 
+        let is_counted_load = vm.use_isolation_source_provider_cache()
+            && (vm.module_loader.source_files).will_load_on_thread(&input_specifier.to_utf8());
         let importer = self.take_importer();
         let import = module_loader.is_empty().then(|| {
             let mut import_order = self.import_order.borrow_mut();
@@ -401,6 +403,7 @@ impl RuntimeTranspilerStore {
                 },
                 _keep_alive: JsKeepAlive::active(),
                 import,
+                is_counted_load,
                 resolved_source,
                 generation_number: self.generation_number.load(Ordering::SeqCst),
                 parse_error: None,
@@ -460,6 +463,8 @@ pub struct TranspilerJob {
     _keep_alive: JsKeepAlive,
     /// None in a `Bun.ModuleGraph`.
     pub(crate) import: Option<JobNumber>,
+    /// See `SourceFiles::will_load_on_thread`.
+    is_counted_load: bool,
     pub(crate) generation_number: u32,
     pub(crate) log: bun_ast::Log,
     pub(crate) parse_error: Option<crate::CrateError>,
@@ -629,6 +634,8 @@ impl TranspilerJob {
         let promise = self.promise.swap();
         let module_loader = self.module_loader.swap();
         let global_this = self.global_this;
+        let key_of_counted_load =
+            (self.is_counted_load).then(|| self.non_threadsafe_input_specifier.clone());
 
         let referrer = core::mem::take(&mut self.non_threadsafe_referrer);
         let mut log = core::mem::replace(&mut self.log, bun_ast::Log::init());
@@ -651,7 +658,7 @@ impl TranspilerJob {
 
         vm.transpiler_store.put(self);
 
-        fulfill(
+        let fulfilled = fulfill(
             &global_this,
             promise,
             module_loader,
@@ -659,7 +666,11 @@ impl TranspilerJob {
             &specifier,
             &referrer,
             &mut log,
-        )
+        );
+        if let Some(key) = key_of_counted_load {
+            (vm.module_loader.source_files).did_load_on_thread(&key.to_utf8());
+        }
+        fulfilled
     }
 
     fn schedule(mut self: Unique<Self>, vm: &VirtualMachine) {

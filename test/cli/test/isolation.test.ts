@@ -3206,6 +3206,17 @@ describe.concurrent("a file that was written again after its module was unloaded
       ``,
       ["two"],
     ],
+    [
+      // The first one to end sees the change while the other one, with the first text, is still to come.
+      "it was written between the ends of two loads of it",
+      `${write("one")} Bun.sleepSync(100);
+       const first = import(path).then(async () => {
+         ${write("two")} Bun.sleepSync(100); vi.resetModules(); await import(path);
+       });
+       await Promise.all([first, import(path)]); vi.resetModules(); values.push(${imports});`,
+      `values.push(${imports});`,
+      ["two", "two"],
+    ],
   ];
   const testFile = (body: string) => `
     import { test, vi } from "bun:test";
@@ -3228,6 +3239,54 @@ describe.concurrent("a file that was written again after its module was unloaded
       expect(exitCode).toBe(0);
     });
   }
+});
+
+describe.concurrent("a file that was written again is read again once, and not after every later vi.resetModules()", () => {
+  const cases: [name: string, body: string, isReadAgain: boolean][] = [
+    ["it has not changed", `write("one"); pause(); await load();`, false],
+    ["it has changed once", `write("one"); pause(); await load(); write("two"); pause();`, true],
+    ["it has changed twice", `write("one"); pause(); await load(); write("two"); pause(); reset(); await load(); write("three"); pause();`, true],
+  ];
+  const testFile = (body: string) => `
+    import { test, vi } from "bun:test";
+    import { isolatedModuleCacheSourceType } from "bun:internal-for-testing";
+    import fs from "node:fs";
+    import { join } from "node:path";
+    const paths = ["1.ts", "2.ts", "3.ts"].map(name => join(import.meta.dir, name));
+    const write = (value: string) => paths.forEach(path => fs.writeFileSync(path, "export const value = " + JSON.stringify(value) + ";"));
+    const pause = () => Bun.sleepSync(100);
+    const load = () => Promise.all(paths.map(path => import(path)));
+    const reset = () => (vi.resetModules(), paths.filter(path => isolatedModuleCacheSourceType(path) === null).length);
+    test("writes and imports", async () => {
+      ${body}
+      const readAgain: number[] = [];
+      for (let i = 0; i < 4; i++) {
+        readAgain.push(reset());
+        await load();
+      }
+      console.log("read again: " + readAgain.join());
+    });
+  `;
+  for (const flag of [...isolateFlags, "--parallel=1"]) {
+    test.each(cases)(`${flag}: %s`, async (_name, body, isReadAgain) => {
+      using dir = tempDir("isolate-read-again", { "a.test.ts": testFile(body), "b.test.ts": testFile("") });
+      const { stdout, stderr, exitCode } = await runTests(String(dir), [flag], ["./a.test.ts", "./b.test.ts"]);
+      const counts = [...(stdout + stderr).matchAll(/read again: (\S+)/g)].map(([, counts]) => counts);
+      expect(counts).toEqual([isReadAgain ? "3,0,0,0" : "0,0,0,0", "0,0,0,0"]);
+      expect(stderr).toContain(" 2 pass\n 0 fail\n");
+      expect(exitCode).toBe(0);
+    });
+  }
+
+  // Its state isn't settled when it's read for the first time.
+  test.each([...isolateFlags, "--parallel=1"])("%s: it was written just before it was first imported", async flag => {
+    const body = `write("one"); await load(); pause(); reset(); await load();`;
+    using dir = tempDir("isolate-read-again", { "a.test.ts": testFile(body) });
+    const { stdout, stderr, exitCode } = await runTests(String(dir), [flag], ["./a.test.ts"]);
+    expect(stdout + stderr).toContain("read again: 0,0,0,0");
+    expect(stderr).toContain(" 1 pass\n 0 fail\n");
+    expect(exitCode).toBe(0);
+  });
 });
 
 describe.concurrent("the SourceProvider cache tells a test file that is the entry point from an import of it", () => {

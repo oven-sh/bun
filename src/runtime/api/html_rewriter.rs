@@ -4,6 +4,7 @@ use core::cell::Cell;
 use core::ptr::NonNull;
 use std::borrow::Cow;
 
+use bun_jsc::js_threads::OwnerId;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{
     self as jsc, CommonAbortReason, CommonAbortReasonExt as _, GlobalRef, JSGlobalObject,
@@ -407,6 +408,7 @@ pub struct RewriterPipe {
     ref_count: Cell<u32>,
     /// The JS-pump controller's ref, until it detaches.
     pump_ref: Cell<Option<PipePin>>,
+    pub(crate) owner: OwnerId,
 }
 
 impl RewriterPipe {
@@ -575,6 +577,7 @@ impl RewriterPipe {
             pending_flush: WritablePending::default(),
             ref_count: Cell::new(1),
             pump_ref: Cell::new(None),
+            owner: OwnerId::of_current_thread(),
         });
         let this = BackRef::new(&*pipe);
         this.state.set(State::Idle(rewriter.lol_rewriter(this)));

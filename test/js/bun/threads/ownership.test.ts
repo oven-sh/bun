@@ -33,6 +33,8 @@ const cases = [
   "an HTTP server takes the connections of any thread while it does not listen",
   "a read of a body whose owner joins the reader is rejected",
   "a rewrite goes on as its Thread after that has ended",
+  "a rewrite fails when the promise that it waits for is collected",
+  "an upload is aborted when its writer is collected",
   "a download is aborted when its Thread ends",
   "the listener of a Thread that has ended waits for a stack",
   "Threads that have used a signal leave nothing behind",

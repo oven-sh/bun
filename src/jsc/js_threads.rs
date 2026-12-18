@@ -8,7 +8,7 @@ use core::sync::atomic::AtomicU8;
 use bun_core::output::Destination;
 
 pub use bun_core::js_threads::{Blocking, enabled};
-pub use owners::Owner;
+pub use owners::{Owner, OwnerId};
 pub use runner::{Group, PostedFunction, post, post_to_owner, post_to_root};
 pub use shared_cell::SharedCell;
 

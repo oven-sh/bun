@@ -54,6 +54,14 @@ async function besideBlockedThread(run) {
   thread.join();
 }
 
+// Until `promise` settles. The Thread that had the VM last may sweep for the others, and may never look at its event loop.
+async function collectFor(promise) {
+  let isOver = false;
+  promise.finally(() => (isOver = true)).catch(ignore);
+  while (!isOver) (Bun.gc(true), await Bun.sleep(10));
+  return promise;
+}
+
 async function besideAnyThreads(run) {
   await run();
   await besideBusyThreads(run);
@@ -567,6 +575,57 @@ const cases = {
         ready.resolve();
         assert.strictEqual(await text, "<a>b</a><a>b</a>");
       });
+    }
+  },
+
+  async "a rewrite fails when the promise that it waits for is collected"() {
+    const state = { isSuspended: false };
+    const element = () => ((state.isSuspended = true), new Promise(ignore));
+    const rewrite = async () => {
+      const keepAlive = setTimeout(ignore, 1e8);
+      const text = new HTMLRewriter().on("a", { element }).transform(new Response("<a></a>")).text();
+      await assert.rejects(text, { message: "HTMLRewriter content handler returned a Promise that will never settle" });
+      clearTimeout(keepAlive);
+    };
+    for (const beside of [run => run(), besideBusyThreads, besideBlockedThread]) {
+      state.isSuspended = false;
+      const thread = onThread(rewrite);
+      while (!state.isSuspended) await Bun.sleep(1);
+      await beside(() => collectFor(thread));
+    }
+  },
+
+  async "an upload is aborted when its writer is collected"() {
+    let aborted;
+    using server = Bun.serve({
+      port: 0,
+      async fetch({ method }) {
+        if (method === "POST")
+          return new Response("<InitiateMultipartUploadResult><UploadId>a</UploadId></InitiateMultipartUploadResult>");
+        if (method === "DELETE") aborted.resolve();
+        return new Response(null, { headers: { etag: "a" } });
+      },
+    });
+    const options = {
+      accessKeyId: "a",
+      secretAccessKey: "a",
+      bucket: "a",
+      endpoint: server.url.href,
+      partSize: 5 << 20,
+    };
+    const upload = async () => {
+      const writer = new Bun.S3Client(options).file("a").writer();
+      writer.write(new Uint8Array(6 << 20));
+      await writer.flush();
+    };
+    for (const beside of [run => run(), besideBusyThreads, besideBlockedThread]) {
+      aborted = Promise.withResolvers();
+      const state = { hasSent: 0 };
+      // The upload keeps it alive.
+      const thread = onThread(() => void upload().then(() => Atomics.store(state, "hasSent", 1)));
+      while (!Atomics.load(state, "hasSent")) await Bun.sleep(1);
+      await beside(() => collectFor(aborted.promise));
+      await thread;
     }
   },
 

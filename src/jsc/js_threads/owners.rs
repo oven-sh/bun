@@ -96,6 +96,28 @@ impl Owner {
     }
 }
 
+/// Names the Thread that made an object, for the tasks of its finalizer. Default: any Thread of the VM.
+#[derive(Clone, Copy, Default)]
+pub struct OwnerId(u64);
+
+impl OwnerId {
+    #[inline]
+    pub fn of_current_thread() -> Self {
+        if !super::enabled() {
+            return Self::default();
+        }
+        super::runner::will_use_event_loop();
+        Self(seats::owner())
+    }
+
+    pub(crate) fn in_vm(self, vm: &VirtualMachine) -> Owner {
+        Owner {
+            vm: vm.handle_ref().clone(),
+            id: self.0,
+        }
+    }
+}
+
 impl PostToJs for Owner {
     fn post(&self, task: OwnedConcurrentTask) -> Posted {
         if self.id == 0 {

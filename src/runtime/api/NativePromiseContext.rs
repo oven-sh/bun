@@ -20,7 +20,8 @@
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
-use bun_event_loop::{Task, TaskTag, Taskable, task_tag};
+use bun_event_loop::{TaskTag, Taskable, task_tag};
+use bun_jsc::js_threads::OwnerId;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{JSGlobalObject, JSValue};
 use bun_ptr::{AnyRefCounted, RefPtr};
@@ -82,6 +83,8 @@ impl Tag {
 /// mapping via a trait impl per type.
 pub(crate) trait NativePromiseContextType: AnyRefCounted {
     const TAG: Tag;
+    /// Who lets go of it if the cell is collected.
+    fn owner(&self) -> OwnerId;
 }
 
 const fn npc_tag_for(ssl: bool, mux: bool) -> Tag {
@@ -96,15 +99,28 @@ impl<const SSL: bool, const MUX: bool> NativePromiseContextType
     for server::NewRequestContext<SSL, MUX>
 {
     const TAG: Tag = npc_tag_for(SSL, MUX);
+    fn owner(&self) -> OwnerId {
+        self.server().owner
+    }
 }
 impl NativePromiseContextType for html_rewriter::RewriterPipe {
     const TAG: Tag = Tag::HTMLRewriterSuspension;
+    fn owner(&self) -> OwnerId {
+        self.owner
+    }
 }
 impl NativePromiseContextType for NetworkSink {
     const TAG: Tag = Tag::S3UploadStream;
+    fn owner(&self) -> OwnerId {
+        self.owner
+    }
 }
 impl NativePromiseContextType for ParkedBuild {
     const TAG: Tag = Tag::ParkedBuild;
+    /// Its claim is dropped at once.
+    fn owner(&self) -> OwnerId {
+        OwnerId::default()
+    }
 }
 
 // `&JSGlobalObject` is ABI-identical to a non-null pointer. `ctx` is stored
@@ -174,7 +190,7 @@ unsafe extern "C" fn Bun__NativePromiseContext__destroy(ctx: *mut c_void, tag: u
         Claim::ParkedBuild(parked) => drop(parked),
         claim => {
             claim.clear_remembered_cell();
-            // The task would go to whichever Thread is sweeping, which may never run its event loop.
+            // The task would start a Thread if the owner has ended.
             if VirtualMachine::get().is_js_thread() && claim.can_drop_during_sweep() {
                 return drop(claim);
             }
@@ -207,6 +223,13 @@ macro_rules! claims {
                 match self {
                     $(Self::$Request(ctx) => (ctx.into_raw().cast(), Tag::$Request),)*
                     $(Self::$Tag(ctx) => (ctx.into_raw().cast(), Tag::$Tag),)*
+                }
+            }
+
+            fn owner(&self) -> OwnerId {
+                match self {
+                    $(Self::$Request(ctx) => ctx.owner(),)*
+                    $(Self::$Tag(ctx) => ctx.owner(),)*
                 }
             }
 
@@ -282,9 +305,11 @@ impl DeferredDerefTask {
             return;
         }
 
+        let owner = claim.owner();
         let (ctx, tag) = claim.into_raw();
         let task = Self(ctx.map_addr(|addr| addr | tag as usize));
-        vm.event_loop().enqueue_task(Task::new::<Self>(task));
+        vm.event_loop()
+            .enqueue_task_of_finalizer::<Self>(owner, task);
     }
 
     pub(crate) fn run_from_js_thread(self) {

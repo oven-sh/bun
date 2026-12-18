@@ -10,6 +10,7 @@ use bun_ast::{
     S, symbol,
 };
 use bun_collections::VecExt;
+use bun_core::strings;
 
 impl<'a> P<'a, '_> {
     #[inline]
@@ -159,7 +160,9 @@ impl<'a> P<'a, '_> {
             self.dirname_ref,
         ];
         // A define can put a path in the place of a name: "config.level".
-        !own.contains(&ref_) && !matches!(name, b"arguments" | b"eval") && !name.contains(&b'.')
+        !own.contains(&ref_)
+            && !matches!(name, b"arguments" | b"eval")
+            && !strings::contains_char(name, b'.')
     }
 
     fn declare_implicit_global(&mut self, loc: Loc, ref_: Ref, name: &'a [u8]) -> Expr {

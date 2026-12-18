@@ -48,13 +48,11 @@ function readSmall(path) {
       return withFile(path, 0, "open", readAll);
   } catch {}
 }
-const reader = (isForText, convertAll) =>
+const reader = (isForText, convert) =>
   function read() {
     if (($runtimeOnly(), $is(this, "host") || !$is(this, "object"))) return forward(read, this);
     const file = this.$$file ?? badReceiver();
     const [promise, bytes] = [newPromise(), typeof file === "string" ? readSmall(file) : undefined];
-    const most = numberOnly(this.$$fileSize);
-    const convert = all => convertAll($is(all, "typed") && all.length > most ? resized(all, most) : all);
     const inEngine = () =>
       followInEngine(promise, hostOnly(onBytes(readBytes, this)), x => convert(ownBytes(x, isForText)), false);
     if (typeof file === "string" && !bytes && (!isPlainPath(file) || $c_sys_status(-1, file, 1) !== ENOENT))

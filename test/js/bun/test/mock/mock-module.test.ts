@@ -5051,7 +5051,7 @@ describe.concurrent("a test file's module mocks are undone when it ends", () => 
 
     test.each([
       [
-        "is deleted from require.cache and loaded again",
+        "is deleted from require.cache and loaded again under a mock",
         `
           mock.module("./leaf.cjs", () => ({ leaf: () => "mock" }));
           await import("./file.cjs");
@@ -5060,7 +5060,7 @@ describe.concurrent("a test file's module mocks are undone when it ends", () => 
         `,
       ],
       [
-        "is loaded with vi.importActual() and then mocked",
+        "is loaded with vi.importActual() and then mocked under a mock",
         `
           mock.module("./leaf.cjs", () => ({ leaf: () => "mock" }));
           await vi.importActual("./file.cjs");
@@ -5069,14 +5069,21 @@ describe.concurrent("a test file's module mocks are undone when it ends", () => 
         `,
       ],
       [
-        "is mocked and deleted from require.cache",
+        "is mocked and deleted from require.cache under a mock",
         `
           mock.module("./file.cjs", () => ({ file: () => "mock", set: 0 }));
           require("./file.cjs");
           delete require.cache[require.resolve("./file.cjs")];
         `,
       ],
-    ])("with one copy of a CommonJS module that %s under a mock", async (_, mocks) => {
+      [
+        "is mocked by mock.module() and then by vi.doMock()",
+        `
+          mock.module("./file.cjs", () => ({ file: () => "mock", set: 0 }));
+          vi.doMock("./file.cjs", () => ({ file: () => "mock", set: 0 }));
+        `,
+      ],
+    ])("with one copy of a CommonJS module that %s", async (_, mocks) => {
       const one = `
         ${api}
         test("one copy", async () => {

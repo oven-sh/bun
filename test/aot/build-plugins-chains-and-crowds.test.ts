@@ -67,16 +67,26 @@ build.onLoad({ filter: /b\\.ts$/ }, (args: any) => { tell("second onLoad", args)
   },
   "onResolve is asked about all imports with attributes before it has to answer one": {
     files: {
-      "main.ts": `import a from "./a.json" with { type: "json" }; import b from "./b.json" with { type: "json" }; console.log(a + b);`,
+      "main.ts": `import a from "./a.json" with { type: "json" };
+import b from "./b.json" with { type: "json" };
+import c from "./c.json";
+import d from "./d.json";
+console.log(a + b + c + d);`,
       "a.json": `"a"`,
       "b.json": `"b"`,
+      "c.json": `"c"`,
+      "d.json": `"d"`,
     },
     plugins: [
-      `const second = Promise.withResolvers<undefined>();
-build.onResolve({ filter: /^\\.\\/a\\.json$/ }, () => second.promise);
-build.onResolve({ filter: /^\\.\\/b\\.json$/ }, () => second.resolve(undefined));`,
+      `const unanswered: string[] = [];
+const last = Promise.withResolvers<undefined>();
+build.onResolve({ filter: /^\\.\\/[abc]\\.json$/ }, ({ path }: any) => { unanswered.push(path); return last.promise; });
+build.onResolve({ filter: /^\\.\\/d\\.json$/ }, () => {
+  last.resolve(undefined);
+  if (unanswered.join() !== "./a.json,./b.json,./c.json") throw new Error("asked only about " + unanswered);
+});`,
     ],
-    prints: "ab\n",
+    prints: "abcd\n",
   },
   "two hundred files through onResolve and onLoad": {
     files: {

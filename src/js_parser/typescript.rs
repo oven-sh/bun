@@ -1,6 +1,21 @@
 use crate::js_lexer::T;
 use crate::p::P;
 
+/// What only TypeScript enters, for `--trim`. The features are those that parse files. The text of a function, which
+/// `Interpreter` parses, is JavaScript.
+macro_rules! typescript_only {
+    ($function:path) => {
+        typescript_only!(
+            $function;
+            RuntimeTranspiler Bundler Test AotCompiler TestCommand BuildCommand Install Create Repl LintModuleLoading
+        )
+    };
+    ($function:path; $($feature:ident)*) => {
+        $(bun_removable_features::removable_definition!($feature, $function);)*
+    };
+}
+pub(crate) use typescript_only;
+
 // The `Metadata::*` methods that need `p.load_name_from_ref` take a closure to
 // avoid the impl-on-foreign-type problem.
 
@@ -42,6 +57,7 @@ impl<'a> P<'a, '_> {
 
 impl<'a> P<'a, '_> {
     pub(crate) fn is_ts_arrow_fn_jsx(&mut self) -> crate::CrateResult<bool> {
+        typescript_only!(Self::is_ts_arrow_fn_jsx);
         let p = self;
         let old_lexer = p.lexer.snapshot();
 

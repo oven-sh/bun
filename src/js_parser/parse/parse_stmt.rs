@@ -5,6 +5,7 @@ use bun_core;
 
 use crate::lexer as js_lexer;
 use crate::p::P;
+use crate::typescript::typescript_only;
 use bun_ast as js_ast;
 
 use js_ast::op::Level;
@@ -1906,6 +1907,7 @@ impl<'a> P<'a, '_> {
         loc: bun_ast::Loc,
         ts_stmt: js_lexer::TypescriptStmtKeyword,
     ) -> Result<Option<Stmt>> {
+        typescript_only!(Self::parse_stmt_fallthrough_ts_keyword);
         match ts_stmt {
             js_lexer::TypescriptStmtKeyword::TsStmtType => {
                 if p.lexer.token == T::TIdentifier && !p.lexer.has_newline_before {

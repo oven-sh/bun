@@ -7,6 +7,7 @@ use crate::p::P;
 use crate::parser::{
     Export, FnOrArrowDataParse, ParseStatementOptions, Ref, StatementScope, TypeArgumentsIn,
 };
+use crate::typescript::typescript_only;
 use bun_alloc::{ArenaVec as BumpVec, ArenaVecExt as _};
 use bun_ast::expr::EFlags;
 use bun_ast::flags;
@@ -213,6 +214,7 @@ impl<'a> P<'a, '_> {
         loc: bun_ast::Loc,
         opts: &mut ParseStatementOptions,
     ) -> Result<Stmt, Error> {
+        typescript_only!(Self::parse_type_script_namespace_stmt);
         let p = self;
         // "namespace foo {}";
         let name_loc = p.lexer.loc();
@@ -484,6 +486,7 @@ impl<'a> P<'a, '_> {
         default_name_loc: bun_ast::Loc,
         default_name: &'a [u8],
     ) -> Result<Stmt, Error> {
+        typescript_only!(Self::parse_type_script_import_equals_stmt);
         let p = self;
         p.lexer.expect(T::TEquals)?;
 
@@ -576,6 +579,7 @@ impl<'a> P<'a, '_> {
         loc: bun_ast::Loc,
         opts: &mut ParseStatementOptions,
     ) -> Result<Stmt, Error> {
+        typescript_only!(Self::parse_typescript_enum_stmt);
         let p = self;
         p.lexer.expect(T::TEnum)?;
         let name_loc = p.lexer.loc();

@@ -9,6 +9,7 @@ use crate::parser::{
 use crate::typescript;
 use crate::typescript::SkipTypeOptions;
 use crate::typescript::identifier::{Kind as TsIdentKind, kind_for_identifier};
+use crate::typescript::typescript_only;
 use bun_alloc::ArenaVec as BumpVec;
 use bun_ast::op::Level;
 use bun_ast::ts::Metadata;
@@ -60,6 +61,7 @@ impl<'a> P<'a, '_> {
     }
 
     pub(crate) fn skip_type_script_binding(&mut self) -> Result<(), Error> {
+        typescript_only!(Self::skip_type_script_binding);
         self.mark_type_script_only();
         // Nested destructuring patterns in skipped type positions recurse through
         // this function; bound it like `parse_binding` does.
@@ -157,6 +159,7 @@ impl<'a> P<'a, '_> {
     }
 
     pub(crate) fn skip_typescript_fn_args(&mut self) -> Result<(), Error> {
+        typescript_only!(Self::skip_typescript_fn_args);
         self.mark_type_script_only();
 
         self.lexer.expect(T::TOpenParen)?;
@@ -215,6 +218,7 @@ impl<'a> P<'a, '_> {
         &mut self,
         result: Option<&mut Metadata>,
     ) -> Result<(), Error> {
+        typescript_only!(Self::skip_type_script_paren_or_fn_type::<GET_METADATA>);
         self.mark_type_script_only();
 
         if self.try_skip_type_script_arrow_args_with_backtracking()? {
@@ -243,6 +247,7 @@ impl<'a> P<'a, '_> {
         opts: SkipTypeOptionsBitset,
         mut result: Option<&mut Metadata>,
     ) -> Result<(), Error> {
+        typescript_only!(Self::skip_type_script_type_with_opts::<GET_METADATA>);
         self.mark_type_script_only();
 
         // Deeply nested types ("[[[[...", "A<A<A<...", ...) recurse through this
@@ -944,6 +949,7 @@ impl<'a> P<'a, '_> {
     }
 
     pub(crate) fn skip_type_script_object_type(&mut self) -> Result<(), Error> {
+        typescript_only!(Self::skip_type_script_object_type);
         self.mark_type_script_only();
 
         self.lexer.expect(T::TOpenBrace)?;
@@ -1068,6 +1074,7 @@ impl<'a> P<'a, '_> {
         &mut self,
         flags: TypeParameterFlag,
     ) -> Result<SkipTypeParameterResult, Error> {
+        typescript_only!(Self::skip_type_script_type_parameters);
         self.mark_type_script_only();
 
         if self.lexer.token != T::TLessThan {
@@ -1216,6 +1223,7 @@ impl<'a> P<'a, '_> {
         &mut self,
         opts: &mut ParseStatementOptions,
     ) -> Result<(), Error> {
+        typescript_only!(Self::skip_type_script_type_stmt);
         if opts.is_export() {
             match self.lexer.token {
                 T::TOpenBrace => {
@@ -1522,6 +1530,7 @@ impl<'a> P<'a, '_> {
         &mut self,
         arrow_data: &FnOrArrowDataParse,
     ) -> Result<bool, Error> {
+        typescript_only!(Self::is_type_script_arrow_return_type_after_question_and_before_colon);
         self.mark_type_script_only();
         let memo_key = self.lexer.start;
         if let Ok(i) = self
@@ -1573,6 +1582,9 @@ impl<'a> P<'a, '_> {
     pub(crate) fn try_skip_type_script_type_parameters_then_open_paren_with_backtracking(
         &mut self,
     ) -> Result<SkipTypeParameterResult, Error> {
+        typescript_only!(
+            Self::try_skip_type_script_type_parameters_then_open_paren_with_backtracking
+        );
         self.lexer_backtracker_result(
             Self::skip_type_script_type_parameters_then_open_paren_with_backtracking,
         )
@@ -1581,12 +1593,14 @@ impl<'a> P<'a, '_> {
     pub(crate) fn try_skip_type_script_type_arguments_with_backtracking(
         &mut self,
     ) -> Result<bool, Error> {
+        typescript_only!(Self::try_skip_type_script_type_arguments_with_backtracking);
         self.lexer_backtracker_bool(Self::skip_type_script_type_arguments_with_backtracking)
     }
 
     pub(crate) fn try_skip_type_script_arrow_return_type_with_backtracking(
         &mut self,
     ) -> Result<bool, Error> {
+        typescript_only!(Self::try_skip_type_script_arrow_return_type_with_backtracking);
         self.lexer_backtracker_bool(Self::skip_type_script_arrow_return_type_with_backtracking)
     }
 
@@ -1600,6 +1614,7 @@ impl<'a> P<'a, '_> {
         &mut self,
         flags: SkipTypeOptionsBitset,
     ) -> Result<bool, Error> {
+        typescript_only!(Self::try_skip_type_script_constraint_of_infer_type_with_backtracking);
         // The outcome of this attempt depends only on the position of the `extends`
         // token and on whether conditional types are allowed, so an attempt that
         // already backtracked here can be skipped. Each backtracked constraint gets

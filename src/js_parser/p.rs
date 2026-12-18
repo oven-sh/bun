@@ -22,6 +22,7 @@ use crate::lower::hoist_test_mocks::{MockApi, is_test_module};
 use crate::parse::parse_entry::Options as ParserOptions;
 use crate::parser::prefill;
 use crate::renamer;
+use crate::typescript::typescript_only;
 use crate::{
     ARGUMENTS_STR as arguments_str, Consumer, DeferredArrowArgErrors, DeferredErrors,
     DeferredImportNamespace, EXPORTS_STRING_NAME as exports_string_name, ExprBindingTuple,
@@ -4059,6 +4060,7 @@ impl<'a> P<'a, '_> {
         exported_members: &mut js_ast::TSNamespaceMemberMap,
         binding: Binding,
     ) {
+        typescript_only!(Self::define_exported_namespace_binding);
         match binding.data {
             js_ast::b::B::BMissing(_) => {}
             js_ast::b::B::BIdentifier(id) => {
@@ -4170,6 +4172,7 @@ impl<'a> P<'a, '_> {
         name: &[u8],
         is_export: bool,
     ) -> js_ast::StoreRef<js_ast::TSNamespaceMemberMap> {
+        typescript_only!(Self::get_or_create_exported_namespace_members);
         // Merge with a sibling namespace from the same scope
         if let Some(existing_member) = self.current_scope.members.get(name) {
             if let Some(member_data) = self.ref_to_ts_namespace_member.get(&existing_member.ref_) {

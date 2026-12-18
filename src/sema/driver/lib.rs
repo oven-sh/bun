@@ -5113,9 +5113,8 @@ fn text_may_declare_a_global(
     options: ParseOptions,
     imports: &dyn Fn(&[u8]),
 ) -> bool {
-    let has = |word: &[u8]| strings::contains(text, word);
     // `/// <reference lib="webworker" />`
-    if has(b"<reference ") {
+    if may_have_reference(text) {
         return true;
     }
     // `declare global`, and `declare module "x"`, which in a module adds to the module x.
@@ -5139,6 +5138,22 @@ fn text_may_declare_a_global(
         }
     }
     options.module_detection != ModuleDetection::Force && is_script(host, path, text, options)
+}
+
+/// True if `text` may have a `/// <reference`. Its name is in any case, and any white space follows it.
+fn may_have_reference(text: &[u8]) -> bool {
+    const NAME: &[u8] = b"<reference";
+    let mut rest = text;
+    while let Some(at) = strings::index_of(rest, b"///") {
+        rest = &rest[at + 3..];
+        if let Some((name, [after, ..])) = rest.trim_ascii_start().split_at_checked(NAME.len())
+            && name.eq_ignore_ascii_case(NAME)
+            && after.is_ascii_whitespace()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// True if neither an `import` nor an `export` makes the file a module, nor a `require` if it's JavaScript.

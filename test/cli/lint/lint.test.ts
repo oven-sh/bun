@@ -285,6 +285,27 @@ describe.concurrent("bun lint", () => {
       );
     });
 
+    test("globals behind a `/// <reference`, with a tab or in capitals", async () => {
+      const { stdout } = await lint(
+        {
+          "tsconfig.json": JSON.stringify({
+            compilerOptions: { lib: ["es2022"], types: [], checkJs: true, noEmit: true },
+            include: ["src"],
+          }),
+          "lib/space.d.ts": "declare var space: number;\n",
+          "lib/tab.d.ts": "declare var tab: number;\n",
+          "lib/capitals.d.ts": "declare var capitals: number;\n",
+          "src/declares.d.ts": "declare var declared: number;\n",
+          "src/space.ts": `/// <reference path="../lib/space.d.ts" />\nexport {};\n`,
+          "src/tab.ts": `/// <reference\tpath="../lib/tab.d.ts" />\nexport {};\n`,
+          "src/capitals.ts": `/// <Reference path="../lib/capitals.d.ts" />\nexport {};\n`,
+          "src/uses.js": "export const all = [declared, space, tab, capitals, nothing];\n",
+        },
+        ["-f", "unix", "--infer-globals", "src/uses.js"],
+      );
+      expect(reports(stdout)).toEqual(["src/uses.js:1:53 nothing no-undef"]);
+    });
+
     // TypeScript defines these three in JavaScript files without a declaration.
     test("`require`, `module` and `exports` are defined in a JavaScript file that isn't an ES module", async () => {
       const { stdout } = await lint(

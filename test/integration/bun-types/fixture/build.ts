@@ -138,7 +138,18 @@ builder.resolve("a", { kind: "entry-point" }).then(({ errors }) => errors.map(er
 
 declare const resolveResult: Bun.OnResolveResult;
 resolveResult satisfies { path?: string; errors?: { text?: string }[]; warnings?: { text?: string }[] };
-const resolveWithWarning: Bun.OnResolveCallback = ({ path }) => ({ path, warnings: ["a"] });
-builder.onResolve({ filter: /a/ }, resolveWithWarning).onResolve({ filter: /b/ }, () => ({ warnings: ["a"] }));
+resolveResult.errors?.map(error => error.notes?.map(note => note.text));
+resolveResult.errors?.map((error): string | undefined => error.message);
+interface ResolvedAndLoaded extends Bun.OnResolveResult, Bun.OnLoadResultSourceCode {
+  id: string;
+}
+
+declare const messages: { errors: unknown[]; warnings: readonly string[] };
+builder
+  .onStart(() => messages)
+  .onResolve({ filter: /a/ }, ({ path }) => ({ path, ...messages }))
+  .onLoad({ filter: /a/ }, async () => ({ contents: "", loader: "js", ...messages }))
+  .onLoad({ filter: /b/ }, () => messages)
+  .onEnd(() => messages);
 // @ts-expect-error
-builder.onResolve({ filter: /a/ }, () => ({ errors: [{ text: 1 }] }));
+builder.onResolve({ filter: /a/ }, () => ({ errors: { text: "a" } }));

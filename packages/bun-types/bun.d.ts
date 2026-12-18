@@ -7310,7 +7310,7 @@ declare module "bun" {
     /**
      * Used when it is a string and there is no `text`, as in an `Error`
      */
-    message?: unknown;
+    message?: any;
     location?: PluginMessageLocation | null;
     notes?: { text?: string; location?: PluginMessageLocation | null }[];
   }
@@ -7322,9 +7322,17 @@ declare module "bun" {
     /**
      * Any error fails the build
      */
-    errors?: (PluginMessage | string)[];
-    warnings?: (PluginMessage | string)[];
+    errors?: PluginMessage[];
+    warnings?: PluginMessage[];
   }
+
+  /**
+   * A result as a callback can return it. A message is a {@link PluginMessage},
+   * a string or an `Error`. Any other value is logged without text.
+   */
+  type PluginCallbackResult<Result> = Omit<Result, keyof PluginMessages> & {
+    [Key in keyof PluginMessages]: readonly PluginMessage[] | readonly unknown[] | undefined;
+  };
 
   interface OnLoadResultSourceCode extends PluginMessages {
     /**
@@ -7463,9 +7471,6 @@ declare module "bun" {
   }
 
   interface OnResolveResult extends PluginMessages {
-    // `any` accepts strings and is still assignable to the messages of esbuild, which does not.
-    errors?: any[];
-    warnings?: any[];
     /**
      * The destination of the import
      *
@@ -7511,11 +7516,6 @@ declare module "bun" {
     kind: ImportKind | "entry-point";
   }
 
-  interface PluginResolveResult extends Required<OnResolveResult> {
-    errors: PluginMessage[];
-    warnings: PluginMessage[];
-  }
-
   type OnResolveCallback<Result = OnResolveResult> = (
     args: OnResolveArgs,
   ) => Result | Promise<Result | undefined | null> | undefined | null;
@@ -7548,7 +7548,7 @@ declare module "bun" {
      *
      * @returns `this` for method chaining
      */
-    onStart(callback: OnStartCallback<PluginMessages | void>): this;
+    onStart(callback: OnStartCallback<PluginCallbackResult<PluginMessages> | void>): this;
     /**
      * Register a callback that runs when bundling ends, after all modules
      * have been bundled and the build is complete.
@@ -7567,7 +7567,7 @@ declare module "bun" {
      *
      * @returns `this` for method chaining
      */
-    onEnd(callback: OnEndCallback<PluginMessages | void>): this;
+    onEnd(callback: OnEndCallback<PluginCallbackResult<PluginMessages> | void>): this;
     /**
      * Register a callback that runs once the build is over and every
      * {@link onEnd} callback has finished, whether or not the build succeeded.
@@ -7594,7 +7594,12 @@ declare module "bun" {
      *
      * @returns `this` for method chaining
      */
-    onLoad(constraints: PluginConstraints, callback: OnLoadCallback<OnLoadResult | OnLoadMessages>): this;
+    onLoad(
+      constraints: PluginConstraints,
+      callback: OnLoadCallback<
+        OnLoadResult | PluginCallbackResult<OnLoadResultSourceCode> | PluginCallbackResult<OnLoadMessages>
+      >,
+    ): this;
     /**
      * Register a callback to resolve imports matching a filter and/or namespace
      * @param constraints The constraints to apply the plugin to
@@ -7614,7 +7619,7 @@ declare module "bun" {
      */
     onResolve(
       constraints: PluginConstraints,
-      callback: OnResolveCallback<Partial<Omit<OnResolveResult, keyof PluginMessages>> & PluginMessages>,
+      callback: OnResolveCallback<Partial<OnResolveResult> | PluginCallbackResult<Partial<OnResolveResult>>>,
     ): this;
     /**
      * Resolve a path as the build would: with the `onResolve` callbacks, then
@@ -7631,7 +7636,7 @@ declare module "bun" {
      * );
      * ```
      */
-    resolve(path: string, options: PluginResolveOptions): Promise<PluginResolveResult>;
+    resolve(path: string, options: PluginResolveOptions): Promise<Required<OnResolveResult>>;
     /**
      * The config object passed to `Bun.build` as is. Can be mutated.
      */

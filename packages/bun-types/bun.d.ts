@@ -7415,8 +7415,7 @@ declare module "bun" {
    * if no plugin had matched it.
    */
   type OnLoadResult = OnLoadResultSourceCode | OnLoadResultObject | undefined | null | void;
-  type OnLoadMessages = PluginMessages &
-    ({ errors: PluginMessage[] } | { warnings: PluginMessage[] }) & { contents?: undefined; loader?: undefined };
+  type OnLoadMessages = PluginMessages & { contents?: undefined; loader?: undefined };
   type OnLoadCallback<Result = OnLoadResult> = (args: OnLoadArgs) => Result | Promise<Result>;
   type OnStartCallback<Result = void> = () => Result | Promise<Result>;
   type OnEndCallback<Result = void> = (result: BuildOutput) => Result | Promise<Result>;

@@ -12,4 +12,11 @@ function other(n: number) {
   return n + 1;
 }
 console.log(labeled.toString().includes("dropped"), other.toString().includes("comment"));
+declare const Q: unknown;
+// prettier-ignore
+const live = [
+  () => { kept: true && Q },
+  (value: unknown) => { if (value) return value; else true && Q },
+];
+console.log(live.map(it => it.toString().includes("Q")).join());
 export {};

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { bunEnv, bunExe, isLinux, isWindows, tempDir } from "harness";
 import { mkfifo } from "mkfifo";
-import { appendFileSync, closeSync, openSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, openSync, readFileSync, readSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer, request } from "node:http";
 import { join } from "node:path";
 
@@ -318,6 +318,91 @@ describe("a stream of a Bun.file() ends at the size that was asked for", () => {
         }
       }
       expect(actual).toEqual(expected);
+    });
+
+    it.each(["a path", "Bun.file().write()", "S3"])("Bun.write() of a stream to %s", async target => {
+      using dir = tempDir("bun-file-stream-copied", {});
+      const [source, path] = ["source", "target"].map(name => join(String(dir), name));
+      let received = 0;
+      await using server = Bun.serve({
+        port: 0,
+        async fetch(request) {
+          received = (await request.bytes()).length;
+          return new Response(null, { headers: { ETag: '"etag"' } });
+        },
+      });
+      const options = { accessKeyId: "key", secretAccessKey: "secret", bucket: "bucket", endpoint: server.url.href };
+      const write = async (stream: any) => {
+        if (target === "S3") {
+          await Bun.write(new Bun.S3Client(options).file("target"), stream);
+          return received;
+        }
+        const written = target === "a path" ? await Bun.write(path, stream) : await Bun.file(path).write(stream);
+        expect(await Bun.file(path).bytes()).toHaveLength(written);
+        return written;
+      };
+      const makers: Record<string, (file: Bun.BunFile) => ReadableStream> = {
+        "file.stream()": file => file.stream(),
+        "Response.body": file => new Response(file).body!,
+        "file.slice(10).stream()": file => file.slice(10).stream(),
+        "file.slice(0, 3000).stream()": file => file.slice(0, 3000).stream(),
+      };
+      const lengths: Record<string, number[]> = {};
+      for (const [name, make] of Object.entries(makers)) {
+        lengths[name] = [];
+        for (const grows of ["never", "before the stream is made", "after that"]) {
+          writeFileSync(source, Buffer.alloc(3000, "a"));
+          const file = Bun.file(source);
+          expect(file.size).toBe(3000);
+          if (grows === "before the stream is made") appendFileSync(source, Buffer.alloc(3000, "b"));
+          const stream = make(file);
+          if (grows === "after that") appendFileSync(source, Buffer.alloc(3000, "b"));
+          lengths[name].push(await write(stream));
+        }
+      }
+      expect(lengths).toEqual({
+        "file.stream()": [3000, 6000, 6000],
+        "Response.body": [3000, 6000, 6000],
+        "file.slice(10).stream()": [2990, 2990, 2990],
+        "file.slice(0, 3000).stream()": [3000, 3000, 3000],
+      });
+    });
+
+    it("Bun.write() of a stream of a descriptor", async () => {
+      using dir = tempDir("bun-file-descriptor-copied", {});
+      const [source, path] = ["source", "target"].map(name => join(String(dir), name));
+      writeFileSync(source, Buffer.alloc(3000, "0123456789abc"));
+      const fd = openSync(source, "r");
+      try {
+        readSync(fd, Buffer.alloc(10));
+        const file = Bun.file(fd);
+        expect(file.size).toBe(3000);
+        appendFileSync(source, Buffer.alloc(3000, "b"));
+        expect(await Bun.write(path, file.stream() as any)).toBe(6000);
+        expect(readFileSync(path).equals(readFileSync(source))).toBe(true);
+        const next = Buffer.alloc(3);
+        readSync(fd, next);
+        expect(next.toString()).toBe("abc");
+      } finally {
+        closeSync(fd);
+      }
+    });
+
+    it("a Bun.Archive", async () => {
+      using dir = tempDir("bun-file-archived", {});
+      const path = join(String(dir), "source");
+      writeFileSync(path, Buffer.alloc(3000, "a"));
+      const file = Bun.file(path);
+      expect(file.size).toBe(3000);
+      appendFileSync(path, Buffer.alloc(3000, "b"));
+      const entries = {
+        file,
+        stream: await new Response(file.stream()).blob(),
+        slice: file.slice(10),
+      };
+      const files = await new Bun.Archive(await new Bun.Archive(entries).bytes()).files();
+      const lengths = Object.keys(entries).map(name => files.get(name)!.size);
+      expect(lengths).toEqual([6000, 6000, 2990]);
     });
 
     it("also a file onto itself", async () => {

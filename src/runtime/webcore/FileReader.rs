@@ -36,8 +36,8 @@ pub struct FileReader {
     pub(crate) pending_value: Strong,
     /// Read-only after construction (set via struct literal in `from_blob_*`).
     pub(crate) start_offset: Option<usize>,
-    /// `blob::part_of_stream`: how much is read from `start_offset`; the reader is limited to it when it is started and ends the stream there. Read-only after init.
-    pub(crate) max_size: Option<usize>,
+    /// `blob::part_of_stream`: how much is read from `start_offset`; the reader is limited to it when it is started and ends the stream there.
+    pub(crate) max_size: Cell<Option<usize>>,
     /// `blob::part_of_pipe`: takes the place of `max_size` when the file is found to be a pipe. Read-only after init.
     pub(crate) max_size_of_pipe: Option<usize>,
     /// `blob::is_slice_of_its_own` of the blob that this reads.
@@ -69,7 +69,7 @@ impl Default for FileReader {
             pending: streams::Pending::default(),
             pending_value: Strong::empty(),
             start_offset: None,
-            max_size: None,
+            max_size: Cell::new(None),
             max_size_of_pipe: None,
             is_file_slice: false,
             bytes_to_skip: Cell::new(0),
@@ -373,7 +373,7 @@ impl FileReader {
             }
             let limit = match pollable {
                 true => self.max_size_of_pipe,
-                false => self.max_size,
+                false => self.max_size.get(),
             };
             self.reader
                 .set_limit(limit.map(|limit| limit.saturating_add(self.bytes_to_skip.get())));

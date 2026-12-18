@@ -494,6 +494,46 @@ test.each(["utf8", "buffer"])(
   },
 );
 
+test.each(["utf8", "buffer"])(
+  "Utf8Stream.flushSync() doesn't write to a file that destroy() closed in retryEAGAIN(), contentMode: %p",
+  async contentMode => {
+    using dir = tempDir("utf8-stream-flush-sync-retry-closed", {});
+    const busy = Object.assign(new Error("try again"), { code: "EAGAIN" });
+    const calls: string[] = [];
+    const stream = new Utf8Stream({
+      dest: join(String(dir), "file"),
+      sync: false,
+      minLength: 10,
+      contentMode,
+      retryEAGAIN() {
+        stream.destroy();
+        return true;
+      },
+      fs: {
+        writeSync(_fd: number, data: string | Uint8Array) {
+          calls.push("writeSync");
+          if (calls.length === 1) throw busy;
+          return Buffer.byteLength(data);
+        },
+        fsync(_fd: number, callback: () => void) {
+          calls.push("fsync");
+          callback();
+        },
+        close(fd: number, callback: (err: Error | null) => void) {
+          calls.push("close");
+          fs.close(fd, callback);
+        },
+      },
+    });
+    await once(stream, "ready");
+    const close = new Promise(resolve => stream.once("close", resolve));
+    stream.write(contentMode === "buffer" ? Buffer.from("text") : "text");
+    expect(() => stream.flushSync()).toThrow(busy);
+    await close;
+    expect(calls).toEqual(["writeSync", "fsync", "close"]);
+  },
+);
+
 test("Utf8Stream calls the callback of flush() if destroy() follows flushSync()", async () => {
   using dir = tempDir("utf8-stream-flush-sync-destroy", {});
   const dest = join(String(dir), "file");

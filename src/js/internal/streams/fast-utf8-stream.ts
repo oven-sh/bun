@@ -112,6 +112,7 @@ class Utf8Stream extends EventEmitter {
   // How many calls of #writeDone() are running. A listener that they call can come before the rest of a partial write.
   #writesBeingDone = 0;
   #closeAfterWrite = false;
+  #closed = false;
   #minLength = 0;
   #maxLength = 0;
   #maxWrite = kMaxWrite;
@@ -774,6 +775,7 @@ class Utf8Stream extends EventEmitter {
     const closeWrapped = () => {
       // We skip errors in fsync
       if (this.#fd !== 1 && this.#fd !== 2) {
+        this.#closed = true;
         this.#fs.close(this.#fd, done);
       } else {
         done();
@@ -912,6 +914,8 @@ class Utf8Stream extends EventEmitter {
           if (!shouldRetry || retriesExhausted || !this.#retryEAGAIN(err, buf.length, this.#len - buf.length)) {
             throw err;
           }
+          // destroy() closes the file at once if options.fs.fsync() calls back at once.
+          if (this.#closed) throw err;
 
           sleep(BUSY_WRITE_TIMEOUT);
         }
@@ -971,6 +975,7 @@ class Utf8Stream extends EventEmitter {
         if (!shouldRetry || retriesExhausted || !this.#retryEAGAIN(err, buf.length, this.#len - buf.length)) {
           throw err;
         }
+        if (this.#closed) throw err;
         if (this.#destroyed) {
           // destroy() drops what is buffered, but not the text being written.
           this.#bufs = [buf];

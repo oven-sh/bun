@@ -2,6 +2,7 @@
 
 use super::incremental_graph::AnyFileIndex;
 use super::*;
+use bun_ast::ImportKind;
 use bun_paths::{Path, dirname_or_root};
 
 /// `DevServer.DirectoryWatchStore` — sparse map of directories under watch
@@ -73,6 +74,9 @@ pub(crate) struct Dep {
     pub(crate) source_file: AnyFileIndex,
     /// The specifier that failed. Allocated memory.
     pub(crate) specifier: Box<[u8]>,
+    /// Where it was looked up. What does not resolve in one graph, or for `require()`, can resolve in another, or for `import`.
+    pub(crate) resolved_in: Graph,
+    pub(crate) kind: ImportKind,
 }
 
 impl DevServer {
@@ -82,6 +86,8 @@ impl DevServer {
         &mut self,
         importer_key: &[u8],
         specifier: &[u8],
+        kind: ImportKind,
+        resolved_in: Graph,
         renderer: Graph,
         loader: bun_ast::Loader,
     ) {
@@ -97,7 +103,13 @@ impl DevServer {
         match loader {
             Loader::Tsx | Loader::Ts | Loader::Jsx | Loader::Js => {
                 if bun_resolver::is_package_path(specifier) {
-                    return self.track_missing_package(importer_key, specifier, renderer);
+                    return self.track_missing_package(
+                        importer_key,
+                        specifier,
+                        kind,
+                        resolved_in,
+                        renderer,
+                    );
                 }
                 if !(specifier.starts_with(b"./")
                     || specifier.starts_with(b"../")
@@ -127,11 +139,20 @@ impl DevServer {
             [b"./", specifier].concat().into_boxed_slice()
         };
 
-        self.insert_directory_watch(dir, source_file, specifier);
+        // Like an import statement, but it takes a path.
+        let kind = ImportKind::EntryPointBuild;
+        self.insert_directory_watch(dir, source_file, specifier, resolved_in, kind);
     }
 
     /// Installing the package changes package.json or a lockfile beside it, and the `node_modules` there.
-    fn track_missing_package(&mut self, importer_key: &[u8], specifier: &[u8], renderer: Graph) {
+    fn track_missing_package(
+        &mut self,
+        importer_key: &[u8],
+        specifier: &[u8],
+        kind: ImportKind,
+        resolved_in: Graph,
+        renderer: Graph,
+    ) {
         let _g = self.graph_safety_lock.guard();
         let source_file = self.file_with_failed_import(importer_key, renderer);
         for folder in bun_paths::ancestors(dirname_or_root(importer_key)) {
@@ -139,10 +160,22 @@ impl DevServer {
             let modules = Path::resolve(&[folder, b"node_modules"]);
             let has_modules = sys::exists(&modules);
             if has_modules || sys::exists(&Path::resolve(&[folder, b"package.json"])) {
-                self.insert_directory_watch(folder, source_file, specifier.into());
+                self.insert_directory_watch(
+                    folder,
+                    source_file,
+                    specifier.into(),
+                    resolved_in,
+                    kind,
+                );
             }
             if has_modules {
-                self.insert_directory_watch(&modules, source_file, specifier.into());
+                self.insert_directory_watch(
+                    &modules,
+                    source_file,
+                    specifier.into(),
+                    resolved_in,
+                    kind,
+                );
                 return;
             }
         }
@@ -164,6 +197,8 @@ impl DevServer {
         dir_name_to_watch: &[u8],
         source_file: AnyFileIndex,
         specifier: Box<[u8]>,
+        resolved_in: Graph,
+        kind: ImportKind,
     ) {
         debug_assert!(!specifier.is_empty());
         // TODO: watch the parent dir too.
@@ -193,7 +228,11 @@ impl DevServer {
             let mut it = prev_first;
             while let Some(index) = it {
                 let dep = &store.dependencies[index as usize];
-                if dep.source_file == source_file && dep.specifier == specifier {
+                if dep.source_file == source_file
+                    && dep.specifier == specifier
+                    && dep.resolved_in == resolved_in
+                    && dep.kind == kind
+                {
                     return;
                 }
                 it = dep.next;
@@ -202,6 +241,8 @@ impl DevServer {
                 next: prev_first,
                 source_file,
                 specifier,
+                resolved_in,
+                kind,
             });
             store.watches.values_mut()[gop_index].first_dep = dep;
             return;
@@ -220,6 +261,8 @@ impl DevServer {
             next: None,
             source_file,
             specifier,
+            resolved_in,
+            kind,
         });
         store.watches.values_mut()[gop_index] = Entry {
             first_dep: dep,

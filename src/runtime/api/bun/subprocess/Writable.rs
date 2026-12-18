@@ -89,7 +89,7 @@ impl Writable {
 
         match stdio {
             Stdio::Dup2(_) => panic!("TODO dup2 stdio"),
-            Stdio::Pipe | Stdio::ReadableStream(_) => {
+            Stdio::Pipe | Stdio::ReadableStream(_) | Stdio::FileSlice(_) => {
                 let pipe = result.unwrap();
                 if matches!(stdio, Stdio::Pipe) {
                     let _ = bun_sys::set_nonblocking(pipe.fd());
@@ -97,7 +97,7 @@ impl Writable {
                 let pipe_ref = match FileSink::create_with_pipe(evtloop, pipe) {
                     Ok(pipe_ref) => pipe_ref,
                     Err(err) => {
-                        if let Stdio::ReadableStream(rs) = &mut stdio {
+                        if let Stdio::ReadableStream(rs) | Stdio::FileSlice(rs) = &mut stdio {
                             rs.cancel(global)?;
                         }
                         return Err(global.throw_value(err.to_js(global)));
@@ -106,7 +106,7 @@ impl Writable {
 
                 subprocess.update_flags(|f| f.remove(Flags::HAS_STDIN_DESTRUCTOR_CALLED));
 
-                if let Stdio::ReadableStream(rs) = &mut stdio {
+                if let Stdio::ReadableStream(rs) | Stdio::FileSlice(rs) = &mut stdio {
                     *promise_for_stream = pipe_ref.assign_to_stream(rs, global)?;
                 }
 
@@ -118,7 +118,7 @@ impl Writable {
             Stdio::Memfd(_file) => Ok(Writable::Memfd { _file }),
             Stdio::Fd(fd) => Ok(Writable::Fd(fd)),
             Stdio::Inherit => Ok(Writable::Inherit),
-            Stdio::Path(_) | Stdio::Ignore => Ok(Writable::Ignore),
+            Stdio::Path(_) | Stdio::OwnedFd(_) | Stdio::Ignore => Ok(Writable::Ignore),
             Stdio::Ipc | Stdio::Capture => Ok(Writable::Ignore),
             // Rejected at i < 3 in Stdio::extract(); stdin never sees this.
             Stdio::SocketFd => unreachable!("SocketFd at stdin"),

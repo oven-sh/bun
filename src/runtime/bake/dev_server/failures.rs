@@ -371,6 +371,8 @@ impl DevServer {
             self.track_resolution_failure(
                 module_key,
                 paths::basename(module_key),
+                bun_ast::ImportKind::EntryPointBuild,
+                bake::Graph::Client,
                 bake::Graph::Client,
                 Loader::Html,
             );

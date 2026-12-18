@@ -28,6 +28,7 @@ use crate::network_task::{ForTarballError, add_error_or_warning, stored_string};
 use crate::package_manager_real::directories::{
     try_get_cache_directory, try_get_temporary_directory, try_global_link_dir,
 };
+use crate::package_manager_real::install_with_manager::exit_with_frozen_change;
 use crate::package_manager_real::options::{Do, OfflineMode};
 use crate::package_manager_real::process_dependency_list::ListedDependencies;
 use crate::package_manager_real::{
@@ -1012,38 +1013,17 @@ pub(crate) fn refreshes_in_place(
     let Some(locked_res) = lockfile.packages.items_resolution().get(locked) else {
         return false;
     };
-    let buf = lockfile.buffers.string_bytes.as_slice();
     // An older bun.lock binds a dependency that never resolved to any package of its name.
-    let is_from_source = match &dependency.version.value {
-        dependency::Value::Github(asks) => matches!(
-            locked_res.kind(),
-            ResolutionKind::Github(locked)
-                if locked.owner.eql(asks.owner, buf, buf) && locked.repo.eql(asks.repo, buf, buf)
-        ),
-        dependency::Value::Git(git) => {
-            let asks = git.repo.slice(buf);
-            // bun.lock has `host:path` as a URL.
-            let recorded = crate::repository_real::locked_scp_like(asks);
-            matches!(
-                locked_res.kind(),
-                ResolutionKind::Git(locked)
-                    if locked.repo.slice(buf) == recorded.as_deref().unwrap_or(asks)
-            ) && (!crate::repository_real::is_local_repository(asks)
-                || lockfile.may_name_local_repository(declarer, git))
-        }
-        dependency::Value::Tarball(tarball) => match &tarball.uri {
-            dependency::tarball::Uri::Remote(url) => matches!(
-                locked_res.kind(),
-                ResolutionKind::RemoteTarball(locked) if locked.eql(*url, buf, buf)
-            ),
-            dependency::tarball::Uri::Local(path) => matches!(
-                locked_res.kind(),
-                ResolutionKind::LocalTarball(locked) if locked.eql(*path, buf, buf)
-                    && may_name_local_tarball(lockfile, declarer, dependency)
-            ),
-        },
-        _ => return false,
-    };
+    let is_from_source = is_from_source(lockfile, locked_res, &dependency.version)
+        && (locked_res.tag != ResolutionTag::LocalTarball
+            || may_name_local_tarball(lockfile, declarer, dependency))
+        && match &dependency.version.value {
+            dependency::Value::Git(git) => {
+                !crate::repository_real::is_local_repository(lockfile.str(&git.repo))
+                    || lockfile.may_name_local_repository(declarer, git)
+            }
+            _ => true,
+        };
     let has_rule = |name_hash: PackageNameHash| {
         lockfile.overrides.has_rule_for_name(name_hash)
             || this
@@ -1057,6 +1037,85 @@ pub(crate) fn refreshes_in_place(
         && !has_rule(dependency.name_hash)
         && !has_rule(lockfile.packages.items_name_hash()[locked])
         && unsafe_alias(lockfile, dependency).is_none()
+}
+
+/// Returns true if `locked` came from the repository or the tarball that `version` names, whatever
+/// commit either of them has.
+fn is_from_source(
+    lockfile: &Lockfile::Lockfile,
+    locked: &Resolution,
+    version: &dependency::Version,
+) -> bool {
+    let buf = lockfile.buffers.string_bytes.as_slice();
+    match &version.value {
+        dependency::Value::Github(asks) => matches!(
+            locked.kind(),
+            ResolutionKind::Github(locked)
+                if locked.owner.eql(asks.owner, buf, buf) && locked.repo.eql(asks.repo, buf, buf)
+        ),
+        dependency::Value::Git(git) => {
+            let asks = git.repo.slice(buf);
+            // bun.lock has `host:path` as a URL.
+            let recorded = crate::repository_real::locked_scp_like(asks);
+            matches!(
+                locked.kind(),
+                ResolutionKind::Git(locked)
+                    if locked.repo.slice(buf) == recorded.as_deref().unwrap_or(asks)
+            )
+        }
+        dependency::Value::Tarball(tarball) => match &tarball.uri {
+            dependency::tarball::Uri::Remote(url) => matches!(
+                locked.kind(),
+                ResolutionKind::RemoteTarball(locked) if locked.eql(*url, buf, buf)
+            ),
+            dependency::tarball::Uri::Local(path) => matches!(
+                locked.kind(),
+                ResolutionKind::LocalTarball(locked) if locked.eql(*path, buf, buf)
+            ),
+        },
+        _ => false,
+    }
+}
+
+/// Returns true if the install may download the repository or the tarball that `version` names. A
+/// frozen install only downloads what its lockfile has a package from.
+fn may_download_source(
+    this: &mut PackageManager,
+    dependency: &Dependency,
+    version: &dependency::Version,
+) -> bool {
+    if this.frozen_lockfile.is_none() {
+        return true;
+    }
+    let lockfile = &*this.lockfile;
+    (lockfile.packages.items_resolution().iter_enumerated())
+        .take_while(|&(id, _)| id < lockfile.loaded_package_count)
+        .any(|(_, locked)| is_from_source(lockfile, locked, version))
+        || may_add_package(this, dependency)
+}
+
+/// Returns true if the install may add a package to the lockfile for `dependency`. A frozen install
+/// exits, unless the lockfile lists that optional dependency without a package. Then it stays
+/// without one.
+fn may_add_package(this: &mut PackageManager, dependency: &Dependency) -> bool {
+    let Some(frozen) = this.frozen_lockfile else {
+        return true;
+    };
+    let buffers = &this.lockfile.buffers;
+    let buf = buffers.string_bytes.as_slice();
+    let is_listed_without_package = dependency.behavior.is_optional()
+        && (buffers.dependencies.iter_enumerated())
+            .take_while(|&(row, _)| row < frozen.dependencies_end)
+            .any(|(row, listed)| {
+                buffers.resolutions[row].is_none()
+                    && listed.behavior.is_optional()
+                    && listed.name.eql(dependency.name, buf, buf)
+                    && (listed.version.literal).eql(dependency.version.literal, buf, buf)
+            });
+    if !is_listed_without_package {
+        exit_with_frozen_change(this, None);
+    }
+    false
 }
 
 /// Returns the `npm:` alias that the project declares for `name`, if any. A dependency of the root
@@ -2248,6 +2307,13 @@ fn bind_row_without_manifest(
                 return Ok(());
             }
 
+            // A deferred peer doesn't download anything.
+            if (install_peer || !dependency.behavior.is_peer())
+                && !may_download_source(this, dependency, version)
+            {
+                return Ok(());
+            }
+
             let alias = dependency.name;
             let url = this.lockfile.str(&dep.repo);
             let clone_id = Task::Id::for_git_clone(url);
@@ -2448,6 +2514,12 @@ fn bind_row_without_manifest(
                 .or_else(|| locked_repository(this, dependency, &res))
             {
                 success_fn(this, id, pkg_id);
+                return Ok(());
+            }
+
+            if (install_peer || !dependency.behavior.is_peer())
+                && !may_download_source(this, dependency, version)
+            {
                 return Ok(());
             }
 
@@ -3320,6 +3392,9 @@ fn get_or_put_resolved_package_with_find_result(
             return Ok(None);
         }
         return Err(crate::Error::PackageFailedToParse);
+    }
+    if !may_add_package(this, dependency) {
+        return Ok(Some(ResolvedPackageResult::default()));
     }
     let log = this.log;
     let package = Package::from_npm(

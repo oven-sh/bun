@@ -294,6 +294,14 @@ pub type AsyncNetworkTaskQueue = UnboundedQueue<Unique<NetworkTask>>;
 
 pub(crate) type SuccessFn = fn(&mut PackageManager, DependencyID, PackageID);
 
+/// The lockfile of a frozen install. Its packages are the only ones that the install may use.
+#[derive(Clone, Copy)]
+pub(crate) struct FrozenLockfile {
+    pub(crate) name: &'static str,
+    /// Where the dependencies that are not from the lockfile start.
+    pub(crate) dependencies_end: DependencyID,
+}
+
 /// What a message in `PackageManager::held_messages` is about. Only "the registry has no such
 /// package" and "no such version" are held. A request that failed is reported right away.
 #[derive(Clone, Copy)]
@@ -657,6 +665,8 @@ pub struct PackageManager {
     // dependency that dedupe may still drop is kept here until `log_held` decides whether to log
     // it.
     pub(crate) held_messages: Option<Vec<(HeldAbout, Vec<bun_ast::Msg>)>>,
+    /// `Some` in an install with `--frozen-lockfile` that found a lockfile.
+    pub(crate) frozen_lockfile: Option<FrozenLockfile>,
     pub(crate) manifest_failures:
         HashMap<Task::Id, ManifestFailure, bun_collections::IdentityContext<Task::Id>>,
     pub(crate) look_ahead: LookAhead,
@@ -1537,6 +1547,7 @@ fn allocate_package_manager(
         wr!(kept_patched, Vec::new());
         wr!(kept_patched_text, Vec::new());
         wr!(held_messages, None);
+        wr!(frozen_lockfile, None);
         wr!(manifest_failures, HashMap::default());
         wr!(look_ahead, LookAhead::default());
         wr!(remote_packages, RemotePackages::default());

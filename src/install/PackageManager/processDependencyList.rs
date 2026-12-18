@@ -10,6 +10,7 @@ use crate::bun_json::Expr;
 use crate::dependency::{TagExt as _, VersionTag};
 use crate::lockfile_real::package::{Diff, Package, PackageColumns, PackageKind, ResolverContext};
 use crate::lockfile_real::{DependencySlice, Lockfile, QueuedRows, ResolutionSlice, StringBuilder};
+use crate::package_manager_real::install_with_manager::exit_with_frozen_change;
 use crate::package_manager_real::options::LogLevel;
 use crate::package_manager_real::{ArrivedPackage, PackageManager, RemoteTurn, enqueue, run_tasks};
 use crate::package_manager_task as Task;
@@ -584,6 +585,9 @@ impl PackageManager {
         else {
             return true;
         };
+        if self.frozen_lockfile.is_some() && package.meta.id >= self.lockfile.loaded_package_count {
+            exit_with_frozen_change(self, None);
+        }
         let install_peer = self.look_ahead.in_peer_pass;
         if let Err(err) =
             run_tasks::resolve_waiters_of_appended_package(self, task_id, &package, install_peer)

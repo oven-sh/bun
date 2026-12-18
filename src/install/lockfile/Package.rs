@@ -1070,6 +1070,7 @@ impl Diff {
                 let to_dep = &to_deps[to_i];
                 from_dep.name_hash == to_dep.name_hash
                     && from_dep.behavior.difference(Behavior::BUNDLED) == to_dep.behavior
+                    && from_dep.name.eql(to_dep.name, from_buf!(), to_buf!())
             });
 
             let Some(cur_to_i) = found else {

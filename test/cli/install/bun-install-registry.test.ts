@@ -1642,7 +1642,6 @@ describe.concurrent("frozen lockfile", () => {
     ({ err, exitCode } = await runInstall({ packageDir, env }, []));
     expect(normalizeBunSnapshot(err, packageDir)).toMatchInlineSnapshot(`
       "Resolving dependencies
-      Resolved, downloaded and extracted [4]
       error: lockfile had changes, but lockfile is frozen
       note: dependencies in package.json changed since bun.lock was saved: basic-1 was added
       note: try re-running without --frozen-lockfile and commit the updated lockfile"

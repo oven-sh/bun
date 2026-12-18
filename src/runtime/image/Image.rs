@@ -120,7 +120,7 @@ pub(crate) enum Source {
 
 // Image-specific (pins typed-array storage for the off-thread pipeline); no `bun_jsc` wrapper.
 unsafe extern "C" {
-    /// 0 = detached/null, 1 = FastTypedArray (≤~1 KB, GC-movable — dupe),
+    /// 0 = detached/null, 1 = small, or a view of a `WebAssembly.Memory` — dupe,
     /// 2 = pinned (caller must unpin).
     safe fn JSC__JSValue__borrowBytesForOffThread(
         v: JSValue,
@@ -700,7 +700,8 @@ impl Image {
                     0 => Err(PinError::Detached),
                     // FastTypedArray (≤ fastSizeLimit elements, GC-movable): tiny
                     // by definition — dupe instead of forcing JSC to copy via
-                    // tryCreate(span()) + allocate a butterfly.
+                    // tryCreate(span()) + allocate a butterfly. Or a view of a
+                    // WebAssembly.Memory.
                     1 => {
                         if len == 0 {
                             Err(PinError::Detached)

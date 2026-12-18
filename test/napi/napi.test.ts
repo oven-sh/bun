@@ -395,6 +395,91 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
         "resolved to undefined",
       ]);
     });
+    it.each([
+      ["the current env", false],
+      ["the env of the exited worker", true],
+    ])("napi_delete_reference deletes a reference of an exited worker through %s", async (_, usePreviousEnv) => {
+      const addon = JSON.stringify(join(__dirname, "napi-app/build/Debug/test_delete_ref_after_worker_exit.node"));
+      const worker = `console.log(require(${addon}).replaceRefs(${usePreviousEnv}));`;
+      const code = `
+        const { Worker } = require("worker_threads");
+        const start = () => new Worker(${JSON.stringify(worker)}, { eval: true });
+        start().on("exit", start);
+      `;
+      await using proc = spawn({ cmd: [bunExe(), "-e", code], env: bunEnv, stdout: "pipe", stderr: "pipe" });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, stderr, exitCode }).toEqual({ stdout: "0\n3\n", stderr: "", exitCode: 0 });
+    });
+
+    it.each([
+      ["describeStrongRef", "get=0,NULL ref=0,0 unref=0,0 unref=0,0"],
+      ["describeWeakRef", "get=0,NULL ref=0,0 unref=9,99 unref=9,99"],
+    ])("a reference of an exited worker is empty and has a count of 0, like Node (%s)", async (method, stdout) => {
+      const addon = JSON.stringify(join(__dirname, "napi-app/build/Debug/test_delete_ref_after_worker_exit.node"));
+      const code = `
+        const { Worker } = require("worker_threads");
+        const addon = require(${addon});
+        new Worker(${JSON.stringify(`require(${addon}).replaceRefs(false);`)}, { eval: true })
+          .on("exit", () => console.log(addon.${method}()));
+      `;
+      const run = async (exe: string) => {
+        await using proc = spawn({ cmd: [exe, "-e", code], env: bunEnv, stdout: "pipe", stderr: "pipe" });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        return { stdout: stdout.trim(), stderr, exitCode };
+      };
+      const expected = { stdout, stderr: "", exitCode: 0 };
+      expect(await Promise.all([run(bunExe()), run(await nodeExeMatchingAbi())])).toEqual([expected, expected]);
+    });
+
+    // Elsewhere, static destructors do not run at exit.
+    it.skipIf(!isWindows && !isMacOS && !isASAN)(
+      "a static destructor deletes a reference after the main VM is destroyed",
+      async () => {
+        const addon = JSON.stringify(join(__dirname, "napi-app/build/Debug/test_delete_ref_in_static_destructor.node"));
+        await using proc = spawn({
+          cmd: [bunExe(), "-e", `require(${addon}).keepRef();`],
+          env: { ...bunEnv, BUN_DESTRUCT_VM_ON_EXIT: "1" },
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({
+          stdout: "napi_delete_reference: 0",
+          stderr: "",
+          exitCode: 0,
+        });
+      },
+    );
+
+    // Only Windows ends the other threads first, wherever they are.
+    it.skipIf(!isWindows)("a static destructor deletes a reference of a worker that the exit has ended", async () => {
+      const addon = JSON.stringify(join(__dirname, "napi-app/build/Debug/test_delete_ref_in_static_destructor.node"));
+      const worker = `
+        const addon = require(${addon});
+        addon.keepRef();
+        require("worker_threads").parentPort.postMessage(0);
+        addon.createAndDeleteRefsForever();
+      `;
+      const code = `
+        const { Worker } = require("worker_threads");
+        new Worker(${JSON.stringify(worker)}, { eval: true }).on("message", () => process.exit(7));
+      `;
+      const run = async () => {
+        await using proc = spawn({
+          cmd: [bunExe(), "-e", code],
+          // Destroying the VM would wait for the worker.
+          env: { ...bunEnv, BUN_DESTRUCT_VM_ON_EXIT: "0" },
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        return { stdout: stdout.trim(), stderr, exitCode };
+      };
+      expect(await Promise.all(Array.from({ length: 16 }, run))).toEqual(
+        Array(16).fill({ stdout: "napi_delete_reference: 0", stderr: "", exitCode: 7 }),
+      );
+    });
+
     it("prevents underflow when unref called on zero refcount", async () => {
       // This tests the fix for napi_reference_unref underflow protection
       await checkSameOutput("test_ref_unref_underflow", []);
@@ -435,6 +520,80 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
       expect(output).toContain("ext_string_latin1(NULL,0): status=0 pending=0");
       expect(output).toContain("ext_string_latin1(ptr,INT_MAX+1): status=1 pending=0");
       expect(output).toContain("ext_string_utf16(ptr,INT_MAX+1): status=1 pending=0");
+    });
+  });
+
+  describe("UTF-8 names", () => {
+    it.each([
+      [2 ** 29 - 23, 9],
+      [2 ** 31 - 1, 9],
+      [2 ** 31, 1],
+    ])("rejects a length of %d without reading the name", async (length, status) => {
+      const output = await checkSameOutput("test_napi_names_too_long", [length]);
+      expect(output.split(/\r?\n/)).toEqual([
+        `napi_create_function: status=${status} pending=0`,
+        `napi_define_class: status=${status} pending=0`,
+        `node_api_symbol_for: status=${status} pending=0`,
+      ]);
+    });
+
+    const limit = 1024 * 1024;
+    it.each([
+      [limit, "status=0 pending=0", "status=0 pending=1"],
+      [limit + 1, "status=9 pending=0", "status=9 pending=0"],
+    ])("checks a C string of %d bytes against the maximum string length", async (length, result, throwResult) => {
+      const output = await runOn(bunExe(), "test_napi_names_with_length", [length], {
+        BUN_FEATURE_FLAG_SYNTHETIC_MEMORY_LIMIT: String(limit),
+      });
+      expect(output.match(/^[\w()]+: status=.*\d/gm)).toEqual([
+        `napi_create_function: ${result}`,
+        `napi_define_class: ${result}`,
+        `node_api_symbol_for: ${result}`,
+        `napi_set_named_property: ${result}`,
+        `napi_has_named_property: ${result}`,
+        `napi_get_named_property: ${result}`,
+        `napi_define_properties: ${result}`,
+        `napi_throw_error(message): ${throwResult}`,
+        `napi_throw_error(code): ${throwResult}`,
+      ]);
+    });
+
+    // The name fits in one allocation, and the string made from it does not.
+    const maxAllocation = 8 * 1024 * 1024;
+    it.skipIf(!isASAN).each([
+      ["ASCII", "test_napi_names_with_length", [maxAllocation - 8], 9],
+      ["valid", "test_napi_names_with_length", [maxAllocation / 2, 0xc3, 0xa9], 9],
+      ["invalid", "test_napi_names_with_length", [maxAllocation / 2 + 1, 0xff], 9],
+      ["invalid and fits in the decoder's buffer", "test_napi_names_with_length", [maxAllocation / 2, 0xff], 9],
+      ["the name of an accessor's function", "test_napi_accessors_with_longest_name", [maxAllocation - 8], 2],
+    ])("returns napi_generic_failure when the allocation fails (%s)", async (_, test, args, calls) => {
+      await using proc = spawn({
+        cmd: [bunExe(), join(__dirname, "napi-app/main.js"), test, JSON.stringify(args)],
+        env: {
+          ...bunEnv,
+          // Makes WTF allocate with malloc, which is what ASAN limits.
+          Malloc: "1",
+          ASAN_OPTIONS: `${bunEnv.ASAN_OPTIONS}:allocator_may_return_null=1:max_allocation_size_mb=8:detect_leaks=0`,
+        },
+        stdout: "pipe",
+        // ASAN warns about each allocation that fails.
+        stderr: "ignore",
+      });
+      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      expect(stdout.match(/status=.*\d/g)).toEqual(Array(calls).fill("status=9 pending=0"));
+      expect(exitCode).toBe(0);
+    });
+
+    describe.each([1, 64 * 1024])("repeated %d times", count => {
+      it.each([
+        ["ASCII", "61", "a"],
+        ["sequences of 2, 3 and 4 bytes", "c3a9e4b896f09f9880", "é世😀"],
+        ["an invalid sequence as U+FFFD", "61ff62", "a\uFFFDb"],
+      ])("decodes %s", async (_, hex, text) => {
+        const output = await checkSameOutput("test_napi_names_from_bytes", [hex, count]);
+        const name = Buffer.alloc(count * Buffer.byteLength(text), text).toString();
+        expect(JSON.parse(output)).toEqual([name, name, name, { [name]: 42 }, true, 42, name, name]);
+      });
     });
   });
 
@@ -1862,7 +2021,8 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
           `wrap finalizer: call_function=${status} pending=0`,
           `wrap finalizer: ${gated}`,
           "wrap finalizer: create_error=0 typeof=0 is_object=1 get_instance_data=0 data=ours pending=0",
-          "instance data finalizer: data=ours",
+          "instance data finalizer: data=ours get_instance_data=NULL",
+          "instance data finalizer: escape_handle=0",
           `instance data finalizer: call_function=${status} pending=0`,
         ],
         stderr: "",
@@ -2668,6 +2828,12 @@ describe.skipIf(!canBuildNodeAddons())("cleanup hooks", () => {
       expect(output).toContain("napi_is_date(NULL) -> 1");
       expect(output).toContain("napi_get_array_length(NULL) -> 1");
       expect(output).toContain("napi_get_dataview_info(NULL) -> 1");
+      expect(output).toContain("napi_resolve_deferred(NULL) -> 1");
+      expect(output).toContain("napi_reject_deferred(NULL) -> 1");
+      expect(output).toContain("napi_resolve_deferred(undefined) -> 0");
+      expect(output).toContain("napi_resolve_deferred(NULL deferred, pending exception) -> 10");
+      expect(output).toContain("napi_set_named_property(undefined, NULL) -> 2");
+      expect(output).toContain("napi_has_named_property(undefined, NULL) -> 2");
     });
 
     it("returns napi_invalid_arg for NULL env / NULL out-param instead of crashing", async () => {

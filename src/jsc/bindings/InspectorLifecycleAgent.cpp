@@ -21,6 +21,7 @@
 #include <JavaScriptCore/IterationKind.h>
 #include <JavaScriptCore/TopExceptionScope.h>
 #include "BunProcess.h"
+#include "StringSizeLimit.h"
 #include "headers.h"
 
 namespace Inspector {
@@ -46,7 +47,6 @@ InspectorLifecycleAgent::InspectorLifecycleAgent(JSC::JSGlobalObject& globalObje
     : InspectorAgentBase("LifecycleReporter"_s)
     , m_globalObject(globalObject)
     , m_backendDispatcher(LifecycleReporterBackendDispatcher::create(m_globalObject.inspectorController().backendDispatcher(), this))
-    , m_frontendDispatcher(makeUnique<LifecycleReporterFrontendDispatcher>(const_cast<FrontendRouter&>(m_globalObject.inspectorController().frontendRouter())))
 {
 }
 
@@ -86,31 +86,52 @@ Protocol::ErrorStringOr<void> InspectorLifecycleAgent::disable()
     return {};
 }
 
-void InspectorLifecycleAgent::reportError(ZigException& exception)
+// LifecycleReporterFrontendDispatcher::error() sends the same event, but aborts if it does not fit in a string.
+static String tryCreateErrorEvent(ZigException& exception, unsigned maxStringLength)
 {
-    if (!m_enabled)
-        return;
-
-    String message = exception.message.toWTFString();
-    String name = exception.name.toWTFString();
-
     Ref<JSON::ArrayOf<String>> urls = JSON::ArrayOf<String>::create();
     Ref<JSON::ArrayOf<int>> lineColumns = JSON::ArrayOf<int>::create();
     Ref<JSON::ArrayOf<String>> sourceLines = JSON::ArrayOf<String>::create();
 
     for (size_t i = 0; i < exception.stack.source_lines_len; i++) {
-        sourceLines->addItem(exception.stack.source_lines_ptr[i].toWTFString());
+        sourceLines->addItem(exception.stack.source_lines_ptr[i].toWTFString().left(maxStringLength));
     }
 
     for (size_t i = 0; i < exception.stack.frames_len; i++) {
         ZigStackFrame* frame = &exception.stack.frames_ptr[i];
         lineColumns->addItem(frame->position.line_zero_based + 1);
         lineColumns->addItem(frame->position.column_zero_based + 1);
-        urls->addItem(frame->source_url.toWTFString());
+        urls->addItem(frame->source_url.toWTFString().left(maxStringLength));
     }
 
-    // error(const String& message, const String& name, Ref<JSON::ArrayOf<String>>&& urls, Ref<JSON::ArrayOf<int>>&& lineColumns, Ref<JSON::ArrayOf<String>>&& sourceLines);
-    m_frontendDispatcher->error(WTF::move(message), WTF::move(name), WTF::move(urls), WTF::move(lineColumns), WTF::move(sourceLines));
+    auto params = JSON::Object::create();
+    params->setString("message"_s, exception.message.toWTFString().left(maxStringLength));
+    params->setString("name"_s, exception.name.toWTFString().left(maxStringLength));
+    params->setArray("urls"_s, WTF::move(urls));
+    params->setArray("lineColumns"_s, WTF::move(lineColumns));
+    params->setArray("sourceLines"_s, WTF::move(sourceLines));
+
+    auto event = JSON::Object::create();
+    event->setString("method"_s, "LifecycleReporter.error"_s);
+    event->setObject("params"_s, WTF::move(params));
+
+    StringBuilder builder { OverflowPolicy::RecordOverflow };
+    event->writeJSON(builder);
+    if (builder.hasOverflowed() || Bun::exceedsStringLimit(builder.length()))
+        return {};
+    return builder.toString();
+}
+
+void InspectorLifecycleAgent::reportError(ZigException& exception)
+{
+    if (!m_enabled)
+        return;
+
+    String event = tryCreateErrorEvent(exception, String::MaxLength);
+    if (event.isNull())
+        event = tryCreateErrorEvent(exception, 64 * 1024);
+    if (!event.isNull())
+        m_globalObject.inspectorController().frontendRouter().sendEvent(event);
 }
 
 Protocol::ErrorStringOr<void> InspectorLifecycleAgent::preventExit()

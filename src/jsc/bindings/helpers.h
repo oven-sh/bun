@@ -73,17 +73,14 @@ static void free_global_string(void* str, void* ptr, unsigned len)
 }
 
 static WTF::String tryConvertValidUTF8ToString(std::span<const unsigned char> bytes);
+// String::fromUTF8ReplacingInvalidSequences, but null where that crashes: the input is too long or an allocation fails.
+WTF::String tryFromUTF8ReplacingInvalidSequences(std::span<const unsigned char> bytes);
 
 static WTF::String convertUTF8ToString(std::span<const unsigned char> bytes)
 {
     if (!bytes.empty() && simdutf::validate_utf8(reinterpret_cast<const char*>(bytes.data()), bytes.size())) [[likely]]
         return tryConvertValidUTF8ToString(bytes);
-
-    // fromUTF8ReplacingInvalidSequences CRASH()es past a ~2^30-byte input
-    // (it sizes an intermediate Vector<char16_t> by byte count).
-    if (!WTF::isValidCapacityForVector<char16_t>(bytes.size())) [[unlikely]]
-        return {};
-    return WTF::String::fromUTF8ReplacingInvalidSequences(bytes);
+    return tryFromUTF8ReplacingInvalidSequences(bytes);
 }
 
 // `bytes` must be valid UTF-8. Returns null if the allocation fails or the result exceeds the max string length.

@@ -2,6 +2,7 @@
 #include "headers.h"
 #include "BunClientData.h"
 #include "BunString.h"
+#include "StringSizeLimit.h"
 #include "node_api.h"
 #include "root.h"
 #include "JavaScriptCore/ConstructData.h"
@@ -167,6 +168,12 @@ extern "C" void NapiUngatedScope__destruct(void* storage)
             return napi_set_last_error(_env, code);       \
         }                                                 \
     } while (0)
+
+// Node's CHECK_NEW_FROM_UTF8_LEN. Declares `_result` in the enclosing scope.
+#define NAPI_CHECK_NEW_FROM_UTF8_LEN(_env, _result, _utf8, _length)                                            \
+    NAPI_RETURN_EARLY_IF_FALSE(_env, (_length) == NAPI_AUTO_LENGTH || (_length) <= INT_MAX, napi_invalid_arg); \
+    WTF::String _result = stringFromUtf8(_utf8, _length);                                                      \
+    NAPI_RETURN_EARLY_IF_FALSE(_env, !_result.isNull(), napi_generic_failure)
 
 // Node's CHECK_TO_OBJECT: ToObject coerces primitives and throws on
 // null/undefined; on failure the TypeError is left pending and the call
@@ -339,6 +346,63 @@ void NAPICallFrame::extract(size_t* argc, napi_value* argv, napi_value* this_arg
     }
 }
 
+// WTF's functions are faster for short strings, and they crash if the allocation fails.
+static constexpr size_t minFallibleLength = 64 * 1024;
+
+static bool isTooLongForString(size_t length)
+{
+    // https://github.com/nodejs/node/blob/v26.12.1/deps/v8/include/v8-primitive.h#L126
+    constexpr size_t v8MaxLength = (1 << 29) - 24;
+    return length > v8MaxLength || Bun::exceedsStringLimit(length);
+}
+
+static NEVER_INLINE WTF::String stringFromUtf8Slow(const char* utf8, size_t length)
+{
+    if (isTooLongForString(length))
+        return {};
+    return Zig::tryFromUTF8ReplacingInvalidSequences({ reinterpret_cast<const unsigned char*>(utf8), length });
+}
+
+// Null if the string is too long.
+static WTF::String stringFromUtf8(const char* utf8, size_t length = NAPI_AUTO_LENGTH)
+{
+    if (length == NAPI_AUTO_LENGTH)
+        length = strlen(utf8);
+    if (length < minFallibleLength) [[likely]] {
+        if (auto valid = WTF::String::fromUTF8({ utf8, length }); !valid.isNull()) [[likely]]
+            return valid;
+    }
+    return stringFromUtf8Slow(utf8, length);
+}
+
+static NEVER_INLINE JSC::Identifier identifierFromAsciiSlow(JSC::VM& vm, std::span<const Latin1Character> characters)
+{
+    if (isTooLongForString(characters.size()))
+        return {};
+    Ref borrowed = WTF::StringImpl::createWithoutCopying(characters);
+    if (RefPtr atom = WTF::AtomStringImpl::lookUp(borrowed.ptr()))
+        return JSC::Identifier::fromString(vm, atom.releaseNonNull());
+    WTF::String copy = WTF::StringImpl::tryCreate(characters, borrowed->hash());
+    return copy.isNull() ? JSC::Identifier() : JSC::Identifier::fromString(vm, copy);
+}
+
+// For ASCII input (the common case), avoids UTF-8 decoding overhead by going
+// directly through Identifier::fromString(VM&, span<Latin1>), which uses the
+// span for a hash lookup in the atom string table without creating an
+// intermediate WTF::String. If the atom already exists, no copy occurs at all.
+// If the atom does not exist and gets inserted into the table, the characters
+// are cloned because we cannot guarantee the lifetime of the input span.
+// Null if the name is too long.
+static JSC::Identifier identifierFromUtf8(JSC::VM& vm, const char* utf8Name)
+{
+    size_t utf8Len = strlen(utf8Name);
+    std::span<const Latin1Character> utf8Span { reinterpret_cast<const Latin1Character*>(utf8Name), utf8Len };
+    if (WTF::charactersAreAllASCII(utf8Span))
+        return utf8Len < minFallibleLength ? JSC::Identifier::fromString(vm, utf8Span) : identifierFromAsciiSlow(vm, utf8Span);
+    auto name = stringFromUtf8(utf8Name, utf8Len);
+    return name.isNull() ? JSC::Identifier() : JSC::Identifier::fromString(vm, name);
+}
+
 napi_status Napi::defineProperty(napi_env env, JSC::JSObject* to, const napi_property_descriptor& property, JSC::ExceptionScope& scope)
 {
     Zig::GlobalObject* globalObject = env->globalObject();
@@ -347,8 +411,10 @@ napi_status Napi::defineProperty(napi_env env, JSC::JSObject* to, const napi_pro
 
     JSC::Identifier propertyName;
     if (property.utf8name != nullptr) {
-        auto span = std::span { reinterpret_cast<const Latin1Character*>(property.utf8name), strlen(property.utf8name) };
-        propertyName = JSC::Identifier::fromString(vm, WTF::String::fromUTF8ReplacingInvalidSequences(span).isolatedCopy());
+        propertyName = identifierFromUtf8(vm, property.utf8name);
+        if (propertyName.isNull()) {
+            return napi_generic_failure;
+        }
     } else {
         if (!property.name) {
             return napi_name_expected;
@@ -371,13 +437,19 @@ napi_status Napi::defineProperty(napi_env env, JSC::JSObject* to, const napi_pro
 
     if (property.getter != nullptr || property.setter != nullptr) {
         if (property.getter) {
-            auto name = makeString("get "_s, propertyName.isSymbol() ? String() : propertyName.string());
+            auto name = tryMakeString("get "_s, propertyName.isSymbol() ? String() : propertyName.string());
+            if (name.isNull()) {
+                return napi_generic_failure;
+            }
             auto* getter = NapiClass::create(vm, env, name, property.getter, dataPtr, 0, nullptr);
             RETURN_IF_EXCEPTION(scope, napi_pending_exception);
             descriptor.setGetter(getter);
         }
         if (property.setter) {
-            auto name = makeString("set "_s, propertyName.isSymbol() ? String() : propertyName.string());
+            auto name = tryMakeString("set "_s, propertyName.isSymbol() ? String() : propertyName.string());
+            if (name.isNull()) {
+                return napi_generic_failure;
+            }
             auto* setter = NapiClass::create(vm, env, name, property.setter, dataPtr, 0, nullptr);
             RETURN_IF_EXCEPTION(scope, napi_pending_exception);
             descriptor.setSetter(setter);
@@ -598,39 +670,25 @@ extern "C" napi_status napi_has_own_property(napi_env env, napi_value object,
     NAPI_RETURN_SUCCESS(env);
 }
 
-// For ASCII input (the common case), avoids UTF-8 decoding overhead by going
-// directly through Identifier::fromString(VM&, span<Latin1>), which uses the
-// span for a hash lookup in the atom string table without creating an
-// intermediate WTF::String. If the atom already exists, no copy occurs at all.
-// If the atom does not exist and gets inserted into the table, the characters
-// are cloned because we cannot guarantee the lifetime of the input span.
-JSC::Identifier identifierFromUtf8(JSC::VM& vm, const char* utf8Name)
-{
-    size_t utf8Len = strlen(utf8Name);
-    std::span<const Latin1Character> utf8Span { reinterpret_cast<const Latin1Character*>(utf8Name), utf8Len };
-    return WTF::charactersAreAllASCII(utf8Span)
-        ? JSC::Identifier::fromString(vm, utf8Span)
-        : JSC::Identifier::fromString(vm, WTF::String::fromUTF8(utf8Span));
-}
-
 extern "C" napi_status napi_set_named_property(napi_env env, napi_value object,
     const char* utf8name,
     napi_value value)
 {
     NAPI_PREAMBLE(env);
     NAPI_CHECK_ARG(env, object);
-    NAPI_CHECK_ARG(env, utf8name);
     NAPI_CHECK_ARG(env, value);
 
     auto globalObject = toJS(env);
     auto& vm = JSC::getVM(globalObject);
     NAPI_CHECK_TO_OBJECT(env, globalObject, target, toJS(object));
+    NAPI_CHECK_ARG(env, utf8name);
 
     JSValue jsValue = toJS(value);
     JSC::EnsureStillAliveScope ensureAlive(jsValue);
     JSC::EnsureStillAliveScope ensureAlive2(target);
 
     auto name = identifierFromUtf8(vm, utf8name);
+    NAPI_RETURN_EARLY_IF_FALSE(env, !name.isNull(), napi_generic_failure);
     PutPropertySlot slot(target, false);
 
     target->putInline(globalObject, name, jsValue, slot);
@@ -693,15 +751,16 @@ extern "C" napi_status napi_has_named_property(napi_env env, napi_value object,
 {
     NAPI_PREAMBLE(env);
     NAPI_CHECK_ARG(env, object);
-    NAPI_CHECK_ARG(env, utf8Name);
     NAPI_CHECK_ARG(env, result);
 
     auto globalObject = toJS(env);
     auto& vm = JSC::getVM(globalObject);
 
     NAPI_CHECK_TO_OBJECT(env, globalObject, target, toJS(object));
+    NAPI_CHECK_ARG(env, utf8Name);
 
     JSC::Identifier propertyName = identifierFromUtf8(vm, utf8Name);
+    NAPI_RETURN_EARLY_IF_FALSE(env, !propertyName.isNull(), napi_generic_failure);
 
     PropertySlot slot(target, PropertySlot::InternalMethodType::HasProperty);
     bool has_property = target->getPropertySlot(globalObject, propertyName, slot);
@@ -724,6 +783,7 @@ extern "C" napi_status napi_get_named_property(napi_env env, napi_value object,
     NAPI_CHECK_TO_OBJECT(env, globalObject, target, toJS(object));
 
     JSC::Identifier propertyName = identifierFromUtf8(vm, utf8Name);
+    NAPI_RETURN_EARLY_IF_FALSE(env, !propertyName.isNull(), napi_generic_failure);
 
     JSValue got = target->get(globalObject, propertyName);
     NAPI_RETURN_IF_EXCEPTION(env);
@@ -953,7 +1013,8 @@ extern "C" napi_status napi_create_function(napi_env env, const char* utf8name,
     auto name = WTF::String();
 
     if (utf8name != nullptr) {
-        name = WTF::String::fromUTF8({ utf8name, length == NAPI_AUTO_LENGTH ? strlen(utf8name) : length });
+        NAPI_CHECK_NEW_FROM_UTF8_LEN(env, decodedName, utf8name, length);
+        name = WTF::move(decodedName);
     }
 
     auto function = NapiClass::create(vm, env, name, cb, data, 0, nullptr);
@@ -1033,8 +1094,9 @@ static napi_status throwErrorWithCStrings(napi_env env, const char* code_utf8, c
         return napi_set_last_error(env, napi_invalid_arg);
     }
 
-    WTF::String code = code_utf8 ? WTF::String::fromUTF8(code_utf8) : WTF::String();
-    WTF::String message = WTF::String::fromUTF8(msg_utf8);
+    NAPI_CHECK_NEW_FROM_UTF8_LEN(env, message, msg_utf8, NAPI_AUTO_LENGTH);
+    WTF::String code = code_utf8 ? stringFromUtf8(code_utf8) : WTF::String();
+    NAPI_RETURN_EARLY_IF_FALSE(env, !code_utf8 || !code.isNull(), napi_generic_failure);
 
     JSC::ErrorInstance* error = createErrorWithCode(vm, globalObject, code, message, type);
     env->scheduleException(error);
@@ -1128,7 +1190,7 @@ extern "C" void napi_set_ref(NapiRef* ref, JSC::EncodedJSValue val_)
     NAPI_LOG_CURRENT_FUNCTION;
     JSC::JSValue val = JSC::JSValue::decode(val_);
     if (val) {
-        ref->strongRef.set(JSC::getVM(&*ref->globalObject), val);
+        ref->strongRef.set(ref->env->vm(), val);
     } else {
         ref->strongRef.clear();
     }
@@ -1179,6 +1241,14 @@ extern "C" JS_EXPORT napi_status node_api_post_finalizer(napi_env env,
     return napi_set_last_error(env, napi_ok);
 }
 
+static ALWAYS_INLINE NapiRef* refForUseInLiveEnv(napi_env env, napi_ref ref)
+{
+    NapiRef* napiRef = toJS(ref);
+    if (napiRef->env.ptr() != env) [[unlikely]]
+        napiRef->emptyIfVMIsDestroyed();
+    return napiRef;
+}
+
 extern "C" napi_status napi_reference_unref(napi_env env, napi_ref ref,
     uint32_t* result)
 {
@@ -1186,13 +1256,14 @@ extern "C" napi_status napi_reference_unref(napi_env env, napi_ref ref,
     NAPI_CHECK_ENV_NOT_IN_GC(env);
     NAPI_CHECK_ARG(env, ref);
 
-    NapiRef* napiRef = toJS(ref);
+    NapiRef* napiRef = refForUseInLiveEnv(env, ref);
 
-    if (napiRef->refCount == 0) {
+    if (napiRef->refCount > 0) {
+        napiRef->unref();
+    } else if (!napiRef->wasStrongAtTeardown) {
         return napi_set_last_error(env, napi_generic_failure);
     }
 
-    napiRef->unref();
     if (result) [[likely]] {
         *result = napiRef->refCount;
     }
@@ -1209,7 +1280,7 @@ extern "C" napi_status napi_get_reference_value(napi_env env, napi_ref ref,
     NAPI_CHECK_ENV_NOT_IN_GC(env);
     NAPI_CHECK_ARG(env, ref);
     NAPI_CHECK_ARG(env, result);
-    NapiRef* napiRef = toJS(ref);
+    NapiRef* napiRef = refForUseInLiveEnv(env, ref);
     *result = toNapi(napiRef->value(), toJS(env));
 
     NAPI_RETURN_SUCCESS(env);
@@ -1221,7 +1292,7 @@ extern "C" napi_status napi_reference_ref(napi_env env, napi_ref ref,
     NAPI_PREAMBLE_NO_PENDING_CHECK(env);
     NAPI_CHECK_ENV_NOT_IN_GC(env);
     NAPI_CHECK_ARG(env, ref);
-    NapiRef* napiRef = toJS(ref);
+    NapiRef* napiRef = refForUseInLiveEnv(env, ref);
     napiRef->ref();
     if (result) [[likely]] {
         *result = napiRef->refCount;
@@ -1240,9 +1311,10 @@ extern "C" napi_status napi_delete_reference(napi_env env, napi_ref ref)
     // not use NAPI_CHECK_ENV_NOT_IN_GC or the throw-scope preamble here.
     NAPI_PREAMBLE_NO_THROW_SCOPE(env);
     NAPI_CHECK_ARG(env, ref);
-    NapiRef* napiRef = toJS(ref);
-    delete napiRef;
-    return napi_clear_last_error(env);
+    // The ref can be the last owner of `env`.
+    napi_status status = napi_clear_last_error(env);
+    delete toJS(ref);
+    return status;
 }
 
 extern "C" napi_status napi_is_detached_arraybuffer(napi_env env,
@@ -1404,7 +1476,7 @@ extern "C" napi_status node_api_symbol_for(napi_env env,
         }
     }
 
-    auto description = WTF::String::fromUTF8({ utf8description, length == NAPI_AUTO_LENGTH ? strlen(utf8description) : length });
+    NAPI_CHECK_NEW_FROM_UTF8_LEN(env, description, utf8description, length);
     *result = toNapi(JSC::Symbol::create(vm, vm.symbolRegistry().symbolForKey(description)), globalObject);
 
     NAPI_RETURN_SUCCESS(env);
@@ -2164,11 +2236,7 @@ extern "C" napi_status napi_define_class(napi_env env,
 
     Zig::GlobalObject* globalObject = toJS(env);
     JSC::VM& vm = JSC::getVM(globalObject);
-    size_t len = length;
-    if (len == NAPI_AUTO_LENGTH) {
-        len = strlen(utf8name);
-    }
-    auto name = WTF::String::fromUTF8(std::span { utf8name, len }).isolatedCopy();
+    NAPI_CHECK_NEW_FROM_UTF8_LEN(env, name, utf8name, length);
     napi_status propertyStatus = napi_ok;
     NapiClass* napiClass = NapiClass::create(vm, env, name, constructor, data, property_count, properties, &propertyStatus);
     JSValue value = JSValue(napiClass);

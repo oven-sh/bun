@@ -182,6 +182,7 @@ public:
         , m_napiModule(napiModule)
         , m_vm(JSC::getVM(globalObject))
         , m_vmHandle(*WebCore::clientData(JSC::getVM(globalObject))->vmHandle)
+        , m_isVMDestroyed(WebCore::clientData(JSC::getVM(globalObject))->isVMDestroyed)
     {
         Bun__napi_register_cleanup_zig(this);
     }
@@ -195,6 +196,9 @@ public:
     // (a finalizer fired off the JS thread) posts work to the VM. Lives as long
     // as the env, which can outlive the JSC VM's client data.
     const ::BunVmHandleRef* vmHandle() const { return m_vmHandle.ptr(); }
+
+    // Relaxed: whoever may use what the VM left behind has already synchronized with its exit.
+    bool isVMDestroyed() const { return m_isVMDestroyed->load(std::memory_order_relaxed); }
 
     const Box<HashCountedSet<const void*>> charactersOfAddons;
 
@@ -281,7 +285,10 @@ public:
     void runFinalizers()
     {
         runBoundFinalizers();
-        instanceDataFinalizer.call(this, instanceData, true);
+        if (instanceDataFinalizer.callback()) {
+            Bun::NapiHandleScope handle_scope(m_globalObject);
+            instanceDataFinalizer.call(this, std::exchange(instanceData, nullptr), true);
+        }
         instanceDataFinalizer.clear();
         // napi_get_instance_data is ungated: never hand out the finalized pointer.
         instanceData = nullptr;
@@ -674,6 +681,7 @@ private:
     WTF::HashSet<void*> m_threadSafeFunctions WTF_GUARDED_BY_LOCK(m_threadSafeFunctionsLock);
     bool m_threadSafeFunctionsTornDown WTF_GUARDED_BY_LOCK(m_threadSafeFunctionsLock) = false;
     std::atomic<unsigned> m_asyncWorkOnThreadPool { 0 };
+    const Box<std::atomic<bool>> m_isVMDestroyed;
 
     // Drop any pending exception -- VM-scope or env-scope -- between
     // finalizers run from cleanup(). Used by cleanup() only. Defined
@@ -787,11 +795,17 @@ public:
     void unref();
 
     NapiRef(Ref<NapiEnv>&& env, uint32_t count, Bun::NapiFinalizer finalizer)
-        : env(env)
-        , globalObject(JSC::Weak<JSC::JSGlobalObject>(env->globalObject()))
+        : env(WTF::move(env))
         , finalizer(WTF::move(finalizer))
         , refCount(count)
     {
+    }
+
+    // An addon can keep a ref for longer than its VM lives, e.g. in a static.
+    void emptyIfVMIsDestroyed()
+    {
+        if (env->isVMDestroyed()) [[unlikely]]
+            abandonHandles();
     }
 
     JSC::JSValue value() const
@@ -806,7 +820,7 @@ public:
     void setValueInitial(JSC::JSValue value, bool can_be_weak)
     {
         if (refCount > 0) {
-            strongRef.set(globalObject->vm(), value);
+            strongRef.set(env->vm(), value);
         }
 
         // Like Node's Reference::SetWeak(), a value that cannot be held weakly is released once the count reaches zero.
@@ -822,7 +836,7 @@ public:
                 // even if garbage collection happens while the ref count is 0.
                 m_isEternal = true;
                 if (refCount == 0) {
-                    strongRef.set(globalObject->vm(), symbol);
+                    strongRef.set(env->vm(), symbol);
                 }
             }
         }
@@ -844,6 +858,7 @@ public:
     ~NapiRef()
     {
         NAPI_LOG("destruct napi ref %p", this);
+        emptyIfVMIsDestroyed();
         env->dequeueRefFinalizer(this);
         if (boundCleanup) {
             boundCleanup->deactivate(env);
@@ -851,7 +866,6 @@ public:
     }
 
     WTF::Ref<NapiEnv> env;
-    JSC::Weak<JSC::JSGlobalObject> globalObject;
     JSC::Weak<JSCell> weakValueRef;
     JSC::Strong<JSC::Unknown> strongRef;
     Bun::NapiFinalizer finalizer;
@@ -859,8 +873,13 @@ public:
     void* nativeObject = nullptr;
     uint32_t refCount = 0;
     bool releaseOnWeaken = false;
+    // Node keeps the count of an emptied reference, so napi_reference_unref goes on succeeding.
+    // https://github.com/nodejs/node/blob/v26.12.1/src/js_native_api_v8.cc#L702-L707
+    bool wasStrongAtTeardown = false;
 
 private:
+    void abandonHandles();
+
     bool m_isEternal = false;
 };
 

@@ -1,7 +1,7 @@
 import { Subprocess, spawn } from "bun";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import fs from "fs";
-import { bunEnv, bunExe, isPosix, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isPosix, tempDir } from "harness";
 import { once } from "node:events";
 import net from "node:net";
 import { join } from "node:path";
@@ -864,6 +864,72 @@ test("LifecycleReporter.getModuleGraph reports an empty argv when process.argv i
 
   expect(child.exitCode).toBe(null);
   webSocket.close();
+});
+
+test.concurrent.each(
+  [
+    ["sends long strings in full", {}, 2 * 1024 * 1024],
+    [
+      "truncates strings that do not fit in the event",
+      { BUN_FEATURE_FLAG_SYNTHETIC_MEMORY_LIMIT: String(3 * 1024 * 1024) },
+      64 * 1024,
+    ],
+    [
+      "truncates strings if the event cannot be allocated",
+      // `Malloc` makes WTF allocate with malloc, which is what ASAN limits.
+      isASAN && {
+        Malloc: "1",
+        ASAN_OPTIONS: `${bunEnv.ASAN_OPTIONS}:allocator_may_return_null=1:max_allocation_size_mb=10:detect_leaks=0`,
+      },
+      64 * 1024,
+    ],
+  ].filter(([, env]) => env) as [string, object, number][],
+)("LifecycleReporter.error %s", async (_, env, length) => {
+  await using child = spawn({
+    cmd: [
+      bunExe(),
+      "--inspect-wait=ws://127.0.0.1:0/",
+      "-e",
+      `process.on("exit", () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0));
+       const text = Buffer.alloc(2 * 1024 * 1024, "a").toString();
+       reportError(Object.assign(new Error(text), { name: text }));`,
+    ],
+    env: { ...bunEnv, ...env },
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+
+  const url = Promise.withResolvers<string>();
+  const drained = (async () => {
+    let stderr = "";
+    const decoder = new TextDecoder();
+    for await (const chunk of child.stderr as ReadableStream) {
+      if (stderr.length < 1024) stderr += decoder.decode(chunk);
+      const match = stderr.match(/(ws:\/\/\S+)\s/);
+      if (match) url.resolve(match[1]);
+    }
+    url.reject(new Error(`Unable to find the inspector URL in:\n${stderr}`));
+  })();
+
+  const reported = Promise.withResolvers<{ message: string; name: string }>();
+  const webSocket = new WebSocket(await url.promise);
+  webSocket.addEventListener("open", () => {
+    webSocket.send(JSON.stringify({ id: 1, method: "LifecycleReporter.enable" }));
+    webSocket.send(JSON.stringify({ id: 2, method: "Inspector.initialized" }));
+  });
+  webSocket.addEventListener("close", () => reported.reject(new Error("the inspector closed the socket")));
+  webSocket.addEventListener("error", () => reported.reject(new Error("the inspector socket failed")));
+  webSocket.addEventListener("message", ({ data }) => {
+    const { method, params } = JSON.parse(data.toString());
+    if (method === "LifecycleReporter.error") reported.resolve(params);
+  });
+
+  const { message, name } = await reported.promise;
+  expect({ message: message.length, name: name.length }).toEqual({ message: length, name: length });
+
+  webSocket.close();
+  child.kill();
+  await drained;
 });
 
 test("--hot --inspect-wait runs the entry point with what was saved before the client was ready", async () => {

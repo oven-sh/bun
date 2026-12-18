@@ -551,14 +551,16 @@ pub(crate) fn is_external_dynamic_import(
     record: &bun_ast::ImportRecord,
     source_index: u32,
 ) -> bool {
-    if !code_splitting || record.source_index.get() == source_index {
+    if !code_splitting {
         return false;
     }
     let crosses_chunk = match record.kind {
+        // Also of the file itself: nothing wraps it for that.
         ImportKind::Dynamic => true,
-        ImportKind::Require => record
-            .flags
-            .contains(bun_ast::ImportRecordFlags::CROSS_CHUNK_REQUIRE),
+        ImportKind::Require => {
+            record.source_index.get() != source_index
+                && (record.flags).contains(bun_ast::ImportRecordFlags::CROSS_CHUNK_REQUIRE)
+        }
         _ => false,
     };
     crosses_chunk && entry_point_kinds[record.source_index.get() as usize].is_entry_point()

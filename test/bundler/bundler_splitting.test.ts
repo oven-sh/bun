@@ -27,6 +27,35 @@ describe("bundler", () => {
     format: "esm",
     run: { file: "/out/entry.js", stdout: "a\nc\nb\nd\nentry" },
   });
+  itBundled("splitting/DynamicImportOfTheFileItself", {
+    files: {
+      "/entry.js": `
+        import { value, again } from "./module";
+        export const name = "entry";
+        console.log("entry", value);
+        again
+          .then(module => console.log("module again", module.value))
+          .then(() => import("./entry"))
+          .then(entry => console.log("entry again", entry.name));
+      `,
+      "/module.js": `
+        console.log("module");
+        export const value = 1;
+        export const again = import("./module");
+      `,
+    },
+    entryPoints: ["/entry.js"],
+    splitting: true,
+    outdir: "/out",
+    target: "bun",
+    format: "esm",
+    run: {
+      file: "/out/entry.js",
+      env,
+      stdout: "module\nentry 1\nmodule again 1\nentry again entry",
+    },
+  });
+
   itBundled("splitting/DynamicImportCSSFile", {
     files: {
       "/client.tsx": `import('./test')`,

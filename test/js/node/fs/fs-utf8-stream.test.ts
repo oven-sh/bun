@@ -229,6 +229,93 @@ test("Utf8Stream makes no attempt after retryEAGAIN() has called destroy()", asy
   expect(attempts).toBe(1);
 });
 
+// `failures` counts the calls of open() that fail.
+const reopenings: Record<string, (stream: any, failures: { left: number }) => unknown> = {
+  "destroy() while it opens": stream => {
+    stream.reopen();
+    stream.destroy();
+  },
+  "destroy() after it has opened": async stream => {
+    stream.reopen();
+    await once(stream, "ready");
+    stream.destroy();
+  },
+  "two calls, destroy() while the first opens": stream => {
+    stream.reopen();
+    stream.reopen();
+    stream.destroy();
+  },
+  "two calls, destroy() after the first": async stream => {
+    stream.reopen();
+    stream.reopen();
+    await once(stream, "ready");
+    stream.destroy();
+  },
+  "two calls, destroy() after both": async stream => {
+    stream.reopen();
+    stream.reopen();
+    await once(stream, "ready");
+    await once(stream, "ready");
+    stream.destroy();
+  },
+  "destroy() while one opens that fails": (stream, failures) => {
+    stream.on("error", () => {});
+    failures.left = 1;
+    stream.reopen();
+    stream.destroy();
+  },
+  "one that fails and one that doesn't": async (stream, failures) => {
+    const failed = once(stream, "error");
+    failures.left = 1;
+    stream.reopen();
+    await failed;
+    stream.reopen();
+    await once(stream, "ready");
+    stream.end();
+  },
+};
+
+describe.each(["open", "fsync"])("Utf8Stream closes each file that reopen() opens once, with a slow %s()", slow => {
+  test.each(Object.keys(reopenings))("%s", async name => {
+    using dir = tempDir("utf8-stream-reopen", {});
+    const failures = { left: 0 };
+    const opened: number[] = [];
+    const closed: number[] = [];
+    const later = (is: string, callback: (...args: any[]) => void, ...args: any[]) =>
+      setTimeout(callback, slow === is ? 5 : 0, ...args);
+    const stream = new Utf8Stream({
+      dest: join(String(dir), "file"),
+      sync: false,
+      fs: {
+        open(path: string, flags: string, mode: number, callback: (error: Error | null, fd?: number) => void) {
+          if (failures.left > 0) {
+            failures.left--;
+            return later("open", callback, new Error("no such file"));
+          }
+          fs.open(path, flags, mode, (error, fd) => {
+            opened.push(fd);
+            later("open", callback, error, fd);
+          });
+        },
+        // The files stay open until the end, so that no number comes twice.
+        close(fd: number, callback: (error?: Error | null) => void) {
+          closed.push(fd);
+          setImmediate(callback, null);
+        },
+        fsync: (_: number, callback: () => void) => later("fsync", callback),
+      },
+    });
+    await once(stream, "ready");
+    const close = new Promise(resolve => stream.once("close", resolve));
+    await reopenings[name](stream, failures);
+    await close;
+    // A second close() of a file would come with the next 'ready'.
+    await Bun.sleep(20);
+    for (const fd of opened) fs.closeSync(fd);
+    expect(closed.toSorted()).toEqual(opened.toSorted());
+  });
+});
+
 test.skipIf(isWindows)("Utf8Stream.destroy() gives up a write that waits for a full pipe", async () => {
   using dir = tempDir("utf8-stream-pipe", {});
   const path = join(String(dir), "pipe");

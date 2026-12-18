@@ -320,17 +320,6 @@ class Utf8Stream extends EventEmitter {
       return;
     }
 
-    const fd = this.#fd;
-    this.once("ready", () => {
-      if (fd !== this.#fd) {
-        this.#fs.close(fd, err => {
-          if (err) {
-            return this.emit("error", err);
-          }
-        });
-      }
-    });
-
     this.#openFile(this.#file);
   }
 
@@ -567,6 +556,12 @@ class Utf8Stream extends EventEmitter {
         this.#writing = false;
         this.#opening = false;
 
+        // destroy() was called in the meantime. The file from before is still open.
+        if (this.#destroyed && this.#fd !== -1) {
+          this.#destroyed = false;
+          this.#actualClose();
+        }
+
         if (this.#sync) {
           process.nextTick(() => {
             if (this.listenerCount("error") > 0) {
@@ -580,12 +575,20 @@ class Utf8Stream extends EventEmitter {
       }
 
       const reopening = this.#reopening;
+      const previousFd = this.#fd;
 
       this.#fd = fd;
       this.#file = file;
       this.#reopening = false;
       this.#opening = false;
       this.#writing = false;
+
+      // Here and not in a 'ready' listener, so that it happens once for each file that was opened.
+      if (previousFd !== -1) {
+        this.#fs.close(previousFd, err => {
+          if (err) this.emit("error", err);
+        });
+      }
 
       if (this.#sync) {
         process.nextTick(() => this.emit("ready"));
@@ -675,7 +678,8 @@ class Utf8Stream extends EventEmitter {
   #actualClose() {
     if (this.#destroyed) return;
 
-    if (this.#fd === -1) {
+    // While reopen() opens a file, #fd is still the one before.
+    if (this.#opening || this.#fd === -1) {
       this.#destroyed = true;
       this.once("ready", () => {
         this.#destroyed = false;

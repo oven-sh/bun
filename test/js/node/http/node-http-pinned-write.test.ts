@@ -124,7 +124,9 @@ describe.concurrent("node:http large Buffer writes are sent zero-copy", () => {
     });
     await once(server.listen(0, "127.0.0.1"), "listening");
     const body = await (await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}`)).bytes();
-    expect([payload.length, others.length, sha1(body)]).toEqual([CHUNK_SIZE, 4, expectedHash]);
+    expect([others.length, sha1(body)]).toEqual([4, expectedHash]);
+    // Windows can take the whole payload at once, and then nothing is pinned.
+    expect(payload.length).toBeOneOf(isWindows ? [0, CHUNK_SIZE] : [CHUNK_SIZE]);
   });
 
   // A plain Buffer has no ArrayBuffer until `.buffer` is touched, and the

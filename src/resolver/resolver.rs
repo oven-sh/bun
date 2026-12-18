@@ -2583,6 +2583,9 @@ impl<'a> Resolver<'a> {
     /// For a file that was not found at `path`: whether the folders that lead there from `source_dir` can have changed since they were
     /// read. Then they are busted. Both paths are absolute and normalized.
     pub fn bust_dir_cache_of_new_file(&mut self, source_dir: &[u8], path: &[u8]) -> bool {
+        if strings::contains_char(path, 0) {
+            return false;
+        }
         // `./hello` can be `./hello/index.js`.
         let is_folder = bun_sys::directory_exists_at(FD::cwd(), &bun_core::ZBox::from_bytes(path));
         let mut busted = self.bust_dir_cache_of_new_main_file(path);
@@ -2604,6 +2607,9 @@ impl<'a> Resolver<'a> {
 
     /// The same for a file of an installed package, whose configuration files are read only once while its folder stays the same.
     fn bust_dir_cache_of_new_file_of_package(&mut self, package: &[u8], path: &[u8]) -> bool {
+        if strings::contains_char(path, 0) {
+            return false;
+        }
         let is_folder = bun_sys::directory_exists_at(FD::cwd(), &bun_core::ZBox::from_bytes(path));
         let mut busted = is_folder.unwrap_or(false) && self.bust_dir_cache_if_changed(path);
         for folder in bun_paths::ancestors(path).skip(1) {

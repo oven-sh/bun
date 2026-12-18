@@ -1391,7 +1391,7 @@ pub fn compute_initial_reserved_names(
     for keyword in StrictModeReservedWords.iter() {
         names.put_static_key(keyword, 1);
     }
-    // A module reserves `await` too. A script that binds it means the same with another name.
+    // A module reserves `await` too. Another name means the same, but for a binding that a direct eval pins.
     names.put_static_key(b"await", 1);
 
     // Node contains code that scans CommonJS modules in an attempt to statically

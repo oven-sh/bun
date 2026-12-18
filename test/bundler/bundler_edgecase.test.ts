@@ -4981,7 +4981,7 @@ describe("bundler", () => {
     },
   });
   // A module cannot bind `await`, and another name means the same. So the
-  // renamer gives every binding named `await` another name, as for a keyword,
+  // renamer gives a binding named `await` another name, as for a keyword,
   // also when the parser makes the binding.
   itBundled("edgecase/SloppyAwaitBindingESMOutput", {
     files: {
@@ -5024,6 +5024,22 @@ describe("bundler", () => {
     external: ["await"],
     format: "esm",
     run: { stdout: "1 2" },
+  });
+  // A direct eval reads a binding by its name. Such a binding keeps the name
+  // `await`, which only sloppy output can hold.
+  itBundled("edgecase/SloppyAwaitBindingThatADirectEvalReads", {
+    files: {
+      "/entry.js": `console.log(JSON.stringify(require("./sloppy.cjs")));`,
+      "/sloppy.cjs": /* js */ `
+        var await = 3;
+        function parameter(await) {
+          return eval("await + 1");
+        }
+        module.exports = [eval("await"), parameter(1)];
+      `,
+    },
+    format: "cjs",
+    run: { runtime: "node", stdout: "[3,2]" },
   });
 
   for (const minify of [false, true]) {

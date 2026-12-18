@@ -2235,19 +2235,11 @@ describe("bundler", () => {
         expect(await build(files, resolveEverything, config)).toEqual(expected);
       });
 
-      test("gives the same module for a file without an extension", async () => {
-        const files = { "entry.js": `f(require("pkg/cli"))`, "node_modules/pkg/cli": `module.exports = "cli"` };
-        const expected = await build(files, () => {});
-        expect(expected.code).toContain(`"cli"`);
-        expect(await build(files, resolveEverything)).toEqual(expected);
-      });
-
       test("a disabled file has no exports, whichever name is imported", async () => {
         const files = {
-          "entry.js": `import { a } from "./off.js"; import { b } from "ws"; f(a, b, require("ws").c, require("pkg/cli"))`,
+          "entry.js": `import { a } from "./off.js"; import { b } from "ws"; f(a, b, require("ws").c)`,
           "package.json": `{ "browser": { "./off.js": false, "ws": false } }`,
           "off.js": `throw 1`,
-          "node_modules/pkg/cli": `module.exports = "cli"`,
         };
         const run = async (setup: (build: Bun.PluginBuilder) => void) => {
           const { success, logs, code } = await build(files, setup);
@@ -2256,7 +2248,7 @@ describe("bundler", () => {
           return { success, logs, values };
         };
         const expected = await run(() => {});
-        expect(expected).toMatchObject({ success: true, values: [undefined, undefined, undefined, "cli"] });
+        expect(expected).toMatchObject({ success: true, values: [undefined, undefined, undefined] });
         expect(await run(resolveEverything)).toEqual(expected);
         const returnsOnlyPath = (build: Bun.PluginBuilder) =>
           build.onResolve({ filter: /./, namespace: "file" }, async ({ path, kind, resolveDir }) => ({

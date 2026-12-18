@@ -67,6 +67,38 @@ test.serial(
   120_000,
 );
 
+test.serial(
+  "an import() of a CommonJS file that is running stays pending when a thread finishes another load",
+  async () => {
+    using tests = tempDir("threads-compiled-running-file", {
+      "helpers.cjs": helpers,
+      "running.cjs": `require("./imports-running.mjs"); globalThis.whileRunning(); exports.late = 2;`,
+      "imports-running.mjs": `globalThis.pending = import("./running.cjs"); export {};`,
+      "mocked.mjs": `export const value = 0;`,
+      "other.mjs": `import { value } from "./mocked.mjs"; import "./other.cjs"; export const seen = value;`,
+      "other.cjs": `exports.ran = true; if (process.env.NEVER) require("./other.mjs");`,
+      "a.test.js": `
+        import { expect, test, vi } from "bun:test";
+        import { signal, until } from "./helpers.cjs";
+        test("imports", async () => {
+          vi.doMock("./mocked.mjs", () => ({ value: 1 }));
+          let thread, status;
+          globalThis.whileRunning = () => {
+            thread = new Thread(() => import("./other.mjs").finally(() => setImmediate(signal, "loaded")));
+            until("loaded");
+            status = Bun.peek.status(globalThis.pending);
+          };
+          await import("./running.cjs");
+          expect([status, (await globalThis.pending).late, (await thread.asyncJoin()).seen]).toEqual(["pending", 2, 1]);
+        });`,
+    });
+    expect(await run(bunExe(), "test", `--cwd=${tests}`, "--aot", "--useJSThreads", "--isolate")).toMatchObject(
+      endOfCompiledTestRun(1),
+    );
+  },
+  120_000,
+);
+
 test.serial.each(["without", "after"])(
   "threads import the same modules in a compiled test run, %s a mock",
   async when => {

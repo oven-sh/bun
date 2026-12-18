@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { randomFill } from "node:crypto";
 import { once } from "node:events";
 import { openSync, read as readInto, readv, writeFileSync } from "node:fs";
+import { open } from "node:fs/promises";
 import { Worker } from "node:worker_threads";
 
 function inParallel<T>(count: number, fn: (index: number) => T): T[] {
@@ -66,6 +67,24 @@ export const cases: Record<string, () => unknown> = {
         });
       }
     }
+  },
+
+  async "a pending fs.read() pins a view whose ArrayBuffer another thread makes"() {
+    writeFileSync("contents", "abcd");
+    await using file = await open("contents");
+    async function readAndTransfer() {
+      const view = new Uint8Array(1 << 16);
+      const read = new Promise(resolve => readInto(file.fd, view, 0, 4, 0, resolve));
+      new Thread(() => view.buffer.transfer()).join();
+      assert.equal(view.buffer.detached, false);
+      assert.ifError(await read);
+      assert.equal(Buffer.from(view.buffer, 0, 4).toString(), "abcd");
+      await new Promise(resolve => setImmediate(resolve));
+      view.buffer.transfer();
+      assert.equal(view.buffer.detached, true);
+    }
+    await readAndTransfer();
+    await new Thread(readAndTransfer).asyncJoin();
   },
 
   "one structuredClone wins a transfer"() {

@@ -23,8 +23,6 @@ const moduleLoaders = [
   "%PrivateGlobals%.createInternalModuleById",
   "Bun.ModuleGraph",
   "Bun.plugin",
-  "bun:test/vitest.assert",
-  "bun:test/vitest.should",
   "native:NewCppFunction:BunModuleSource.cpp:jsFunctionImportDeferredByName",
   "node:module._extensions",
   "node:module._load",

@@ -33,7 +33,7 @@ use crate::load::sources::{
     may_evaluate_text, parsed_source,
 };
 use crate::load::{PerProject, ProjectId, Sources};
-use crate::modules::{asks_for_original_beside_mock, loads_chai};
+use crate::modules::asks_for_original_beside_mock;
 use crate::statistics::{Stage, StepClock};
 use bun_builtin_sources::{Archive, Manifest, VIRTUAL_ROOT};
 use bun_options_types::aot_options::DependencyTypeErrors;
@@ -44,8 +44,7 @@ use bun_sema::check::aot::FileOrigin;
 use bun_sema::fold::{Constant, FoldInputs, FoldedValue};
 use bun_sema::hir::{ExprId, ExprKind, ImportPhase, MemberKey};
 use bun_sema::import_sites::{
-    ImportSite, ImportSiteKind, ImportSpecifier, find_made_requires_that_go_out_of_sight,
-    is_load_found_late,
+    ImportSiteKind, ImportSpecifier, find_made_requires_that_go_out_of_sight, is_load_found_late,
 };
 use bun_sema::node::NodeData;
 use bun_sema::program::Run;
@@ -641,33 +640,15 @@ fn may_run_code_outside_image(files: &Files<'_>, file: FileId) -> bool {
     let (Some(source), Some(compiled)) = (parsed_source(files, file), files.compiled(file)) else {
         return true;
     };
-    let host_module = |site: usize| match compiled.code_answers.get(site) {
-        Some(&CodeAnswer::HostModule(id)) => RuntimeModule::from_registry_id(id.0),
-        _ => None,
-    };
-    let is_test_runner = |site: usize| host_module(site) == Some(RuntimeModule::BunTest);
-    let hir = files.hir(file);
-    let names_export_of_chai = |(site, it): (usize, &ImportSite)| {
-        let Some(module) = host_module(site) else {
-            return false;
-        };
-        let loads_chai = |name: Atom| loads_chai(module, files.atoms.bytes(name));
-        match it.kind {
-            ImportSiteKind::Import(it) => {
-                (hir[it].named.iter()).any(|it| loads_chai(hir[it].imported))
-            }
-            ImportSiteKind::ExportFrom(it) => {
-                (hir[it].items.iter()).any(|it| loads_chai(hir[it].local))
-            }
-            _ => false,
-        }
+    let is_test_runner = |site: usize| {
+        matches!(compiled.code_answers.get(site), Some(&CodeAnswer::HostModule(id))
+            if RuntimeModule::from_registry_id(id.0) == Some(RuntimeModule::BunTest))
     };
     let builtins = &source.builtins;
     builtins.mentions_evaluator()
-        || (compiled.analysis.import_sites.iter().enumerate()).any(names_export_of_chai)
         || gets_at_module_loader(files, file, builtins)
         || asks_for_original_beside_mock(
-            hir,
+            files.hir(file),
             files.bound(file),
             &compiled.analysis,
             builtins,
@@ -1686,6 +1667,8 @@ mod tests {
             (r#"export { expect } from "vitest";"#, PLAIN, true),
             (r#"export { assert } from "vitest";"#, PLAIN, false),
             (r#"export { should as must } from "vitest";"#, PLAIN, false),
+            (r#"typeof (await import("vitest")).expect;"#, PLAIN, true),
+            (r#"typeof (await import("vitest")).assert;"#, PLAIN, false),
         ];
         let mut wrong = Vec::new();
         for (head, (helper, text), stays) in runs {

@@ -2,15 +2,24 @@ use crate::builtins::id::BuiltinId;
 use crate::builtins::{ResolvedBuiltins, RuntimeModule};
 use crate::load::Sources;
 use crate::load::sources::parsed_source;
+use crate::load::test_runner_names::NAMES_OF_CHAI;
 use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{Binding, BindingInitializer, Bound, SymbolId};
 use bun_sema::hir::{self, ExprId, ExprKind, PropId, PropKey, PropKind, Span, StmtKind};
 use bun_sema::program::Files;
 use bun_sema::util::SharedSort;
 
-#[derive(Default)]
 pub struct DeferredExports {
     names: Vec<(u32, Box<[u8]>)>,
+}
+
+impl Default for DeferredExports {
+    /// The getters of "vitest" are native, so no source shows them.
+    fn default() -> DeferredExports {
+        let vitest = RuntimeModule::BunTestVitest.registry_id();
+        let names = NAMES_OF_CHAI.map(|name| (vitest, name.into())).into();
+        DeferredExports { names }
+    }
 }
 
 const MODULES_THAT_MIRROR_AN_OBJECT: [RuntimeModule; 3] = [
@@ -23,11 +32,6 @@ pub(super) fn mirrors_an_object(module: RuntimeModule) -> bool {
     MODULES_THAT_MIRROR_AN_OBJECT.contains(&module)
 }
 
-/// See generateNativeModule_BunTestVitest().
-pub(crate) fn loads_chai(module: RuntimeModule, name: &[u8]) -> bool {
-    module == RuntimeModule::BunTestVitest && matches!(name, b"assert" | b"should")
-}
-
 struct LibraryModule<'a, 's> {
     hir: &'a hir::File<'s>,
     bound: &'a Bound<'s>,
@@ -36,7 +40,7 @@ struct LibraryModule<'a, 's> {
 
 impl DeferredExports {
     pub fn collect(runtime_files: &Files<'_>, runtime_sources: &Sources) -> DeferredExports {
-        let mut names = Vec::new();
+        let mut names = DeferredExports::default().names;
         for &(module, file) in runtime_sources.runtime_module_files() {
             let library_module = LibraryModule {
                 hir: runtime_files.hir(file),
@@ -53,7 +57,7 @@ impl DeferredExports {
     }
 
     pub fn contains(&self, module: RuntimeModule, name: &[u8]) -> bool {
-        if mirrors_an_object(module) || loads_chai(module, name) {
+        if mirrors_an_object(module) {
             return true;
         }
         let key = (module.registry_id(), name);

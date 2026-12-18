@@ -4633,22 +4633,6 @@ impl VirtualMachine {
         Ok(())
     }
 
-    fn resolve_installed(
-        &self,
-        source_dir: &[u8],
-        specifier: &'static [u8],
-        kind: bun_ast::ImportKind,
-    ) -> Option<bun_resolver::Result<'static>> {
-        use bun_resolver::{GlobalCache, ResultUnion};
-        match (self.transpiler).with_mut(|t| {
-            t.resolver
-                .resolve_and_auto_install(source_dir, specifier, kind, GlobalCache::disable)
-        }) {
-            ResultUnion::Success(found) => Some(found),
-            _ => None,
-        }
-    }
-
     /// `import { assert } from "vitest"` imports "chai". pnpm links it next to vitest, not into the project's node_modules.
     fn resolve_chai_next_to_vitest(
         &self,
@@ -4656,28 +4640,51 @@ impl VirtualMachine {
         source_dir: &[u8],
         kind: bun_ast::ImportKind,
     ) -> Option<bun_resolver::Result<'static>> {
+        use bun_resolver::{GlobalCache, ResultUnion};
         if specifier != b"chai" || !self.transpiler.get().options.rewrite_jest_for_tests {
             return None;
         }
-        let vitest = self.resolve_installed(source_dir, b"vitest/package.json", kind)?;
+        let resolve = |dir, name| {
+            let global_cache = GlobalCache::disable;
+            match (self.transpiler).with_mut(|t| {
+                t.resolver
+                    .resolve_and_auto_install(dir, name, kind, global_cache)
+            }) {
+                ResultUnion::Success(found) => Some(found),
+                _ => None,
+            }
+        };
+        let vitest = resolve(source_dir, b"vitest/package.json")?;
         let vitest_dir =
             bun_resolver::fs::PathName::init(vitest.path_const()?.text).dir_with_trailing_slash();
-        self.resolve_installed(vitest_dir, b"chai", kind)
+        resolve(vitest_dir, b"chai")
     }
 
-    /// The file that `import "chai"` finds from the running test file, or an empty string.
-    /// Unlike `_resolve`, a miss leaves the directory cache alone.
-    #[unsafe(export_name = "Bun__VM__pathOfChai")]
-    pub extern "C" fn path_of_chai(&self) -> bun_core::String {
-        let _log = self.log.set_for_scope(bun_ast::Log::default());
+    /// The running test file if chai is installed for it, or an empty string.
+    /// Every import of "vitest" asks, so it lists no `node_modules` and reads no package.json.
+    #[unsafe(export_name = "Bun__VM__fileThatFindsChai")]
+    pub extern "C" fn file_that_finds_chai(&self) -> bun_core::String {
+        use bun_paths::Path;
+        if !self.transpiler.get().options.rewrite_jest_for_tests {
+            return bun_core::String::EMPTY;
+        }
         let find = || {
-            let dir = bun_resolver::fs::PathName::init(self.main()?).dir_with_trailing_slash();
-            let kind = bun_ast::ImportKind::Stmt;
-            let chai = (self.resolve_installed(dir, b"chai", kind))
-                .or_else(|| self.resolve_chai_next_to_vitest(b"chai", dir, kind))?;
-            Some(bun_core::String::clone_utf8(chai.path_const()?.text))
+            let main = self.main()?;
+            let dir = bun_paths::dirname(main)?;
+            let folder_with = |name| {
+                (self.transpiler).with_mut(|t| t.resolver.find_folder_with_package(dir, name))
+            };
+            if folder_with(b"chai").is_some() {
+                return Some(main);
+            }
+            let vitest = Path::from_parts(&[folder_with(b"vitest")?, b"node_modules", b"vitest"]);
+            let mut real = bun_paths::path_buffer_pool::get();
+            bun_paths::ancestors(bun_sys::realpath(&vitest, &mut real).ok()?)
+                .map(|it| Path::from_parts(&[it, b"node_modules", b"chai"]))
+                .any(|it| bun_sys::directory_exists_at(bun_sys::Fd::cwd(), &it).unwrap_or(false))
+                .then_some(main)
         };
-        find().unwrap_or(bun_core::String::EMPTY)
+        find().map_or(bun_core::String::EMPTY, bun_core::String::clone_utf8)
     }
 
     /// Whether the importing module at `source` is a file that the executable loaded from disk.

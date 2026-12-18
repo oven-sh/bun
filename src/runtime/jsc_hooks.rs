@@ -3904,6 +3904,15 @@ fn transpile_file<const DATA_ONLY: bool>(
         return ptr::null_mut();
     }
 
+    if !DATA_ONLY
+        && jsc_vm.use_isolation_source_provider_cache()
+        && lr.virtual_source.is_none()
+        && lr.loader.is_none_or(|it| it.is_java_script_like())
+    {
+        let files = &jsc_vm.module_loader.source_files;
+        files.note_load(_specifier.slice(), lr.path.text);
+    }
+
     let module_type = module_type_of(&lr.path, lr.package_json);
     let pkg_name: Option<&[u8]> = lr
         .package_json

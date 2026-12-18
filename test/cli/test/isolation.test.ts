@@ -3132,7 +3132,7 @@ describe.concurrent("a file that was written again after its module was unloaded
   const imports = `(await import(path)).value`;
   const write = (value: string, file = "path") => `fs.writeFileSync(${file}, 'export const value = "${value}";');`;
   const writeUser = `fs.writeFileSync(user, 'export { value } from "./generated.ts"; export { other } from "./other.ts";'); fs.writeFileSync(other, "export const other = 1;");`;
-  const cases: [name: string, first: string, second: string][] = [
+  const cases: [name: string, first: string, second: string, expected?: string[]][] = [
     [
       "vi.resetModules() in an earlier file",
       `${write("one")} values.push(${imports}); vi.resetModules();`,
@@ -3196,6 +3196,15 @@ describe.concurrent("a file that was written again after its module was unloaded
       "it was written some time before it was first imported",
       `${write("one")} await Bun.sleep(100); values.push(${imports}); vi.resetModules(); values.push(${imports}); vi.resetModules();`,
       `${write("two")} values.push(${imports});`,
+      ["one", "one", "two"],
+    ],
+    [
+      // With the pauses the first text has been read before the second write, and the file's times count as settled when its load ends.
+      "it was written while it was being loaded",
+      `${write("one")} Bun.sleepSync(100); const loading = import(path); Bun.sleepSync(100);
+       ${write("two")} Bun.sleepSync(100); await loading; vi.resetModules(); values.push(${imports});`,
+      ``,
+      ["two"],
     ],
   ];
   const testFile = (body: string) => `
@@ -3210,11 +3219,11 @@ describe.concurrent("a file that was written again after its module was unloaded
     });
   `;
   for (const flag of [...isolateFlags, "--parallel=1"]) {
-    test.each(cases)(`${flag}: %s`, async (name, first, second) => {
+    test.each(cases)(`${flag}: %s`, async (_name, first, second, expected = ["one", "two"]) => {
       using dir = tempDir("isolate-written-again", { "a.test.ts": testFile(first), "b.test.ts": testFile(second) });
       const { stdout, stderr, exitCode } = await runTests(String(dir), [flag], ["./a.test.ts", "./b.test.ts"]);
       const values = [...(stdout + stderr).matchAll(/values: (\S+)/g)].flatMap(([, values]) => values.split(","));
-      expect(values).toEqual(name.startsWith("it was written") ? ["one", "one", "two"] : ["one", "two"]);
+      expect(values).toEqual(expected);
       expect(stderr).toContain(" 2 pass\n 0 fail\n");
       expect(exitCode).toBe(0);
     });

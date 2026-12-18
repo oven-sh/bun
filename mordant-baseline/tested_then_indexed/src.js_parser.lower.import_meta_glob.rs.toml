@@ -1,2 +1,0 @@
-[bun_js_parser]
-"tested_then_indexed:src/js_parser/lower/import_meta_glob.rs" = 1

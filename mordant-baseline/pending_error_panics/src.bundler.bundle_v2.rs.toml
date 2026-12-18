@@ -1,0 +1,2 @@
+[bun_bundler]
+"pending_error_panics:src/bundler/bundle_v2.rs" = 1

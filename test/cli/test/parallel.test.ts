@@ -1926,17 +1926,20 @@ test("--parallel: SIGTERM on coordinator kills workers and their grandchildren",
   expect(outstanding).toEqual([]);
 }, 15000);
 
+const noGC = { BUN_GC_TIMER_DISABLE: "1", BUN_JSC_useGC: "0" };
 test.skipIf(isWindows).each([
-  ["SIGTERM", 143],
-  ["SIGINT", 130],
-] as const)("--parallel: %s on the coordinator exits with %d", async (signal, code) => {
+  ["SIGTERM", 143, "", 2, {}],
+  ["SIGINT", 130, "", 2, {}],
+  ["SIGINT", 130, " when no GC timer wakes it", 2, noGC],
+  ["SIGINT", 130, " while it waits to scale up", 1, noGC],
+] as const)("--parallel: %s on the coordinator exits with %d%s", async (signal, code, _, workers, env) => {
   const fixture = `
     import { test } from "bun:test";
     import { appendFileSync } from "fs";
     test("slow", async () => {
       appendFileSync(process.env.PIDS, "started\\n");
       await Bun.sleep(60000);
-    });
+    }, 60000);
   `;
   using dir = tempDir("parallel-signal-code", {
     "a.test.ts": fixture,
@@ -1945,8 +1948,8 @@ test.skipIf(isWindows).each([
   const pids = String(dir) + "/pids.txt";
 
   await using proc = Bun.spawn({
-    cmd: [bunExe(), "test", "--parallel=2", "--parallel-delay=0"],
-    env: { ...bunEnv, PIDS: pids },
+    cmd: [bunExe(), "test", "--parallel=2", `--parallel-delay=${workers === 2 ? 0 : 1_000_000}`],
+    env: { ...bunEnv, PIDS: pids, ...env },
     cwd: String(dir),
     stdout: "ignore",
     stderr: "pipe",
@@ -1956,7 +1959,7 @@ test.skipIf(isWindows).each([
     const text = await Bun.file(pids)
       .text()
       .catch(() => "");
-    if ([...text.matchAll(/^started$/gm)].length >= 2) break;
+    if ([...text.matchAll(/^started$/gm)].length >= workers) break;
     await Bun.sleep(25);
   }
 

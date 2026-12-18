@@ -298,7 +298,7 @@ impl Object {
         let is_index = !key.is_empty()
             && key.len() < 10
             && key.iter().all(u8::is_ascii_digit)
-            && (key.len() == 1 || key[0] != b'0');
+            && !matches!(key, [b'0', _, ..]);
         let digits = std::str::from_utf8(key).ok().filter(|_| is_index)?;
         digits.parse().ok()
     }

@@ -533,6 +533,12 @@ impl ScopeFunctions {
             }
         }
 
+        let mut base = self.cfg;
+        options.modifiers.apply(&mut base, options.inherited.fails.filter(|_| self.mode == Mode::Test));
+        if base.self_only {
+            error_in_ci(global, b".only")?;
+        }
+
         // handle test reporter agent for debugger
         let vm = global.bun_vm();
         let mut test_id_for_debugger: i32 = 0;
@@ -551,8 +557,6 @@ impl ScopeFunctions {
             }
         }
 
-        let mut base = self.cfg;
-        options.modifiers.apply(global, &mut base, options.inherited.fails.filter(|_| self.mode == Mode::Test))?;
         if callback.is_none() && matches!(base.self_mode, SelfMode::Normal | SelfMode::Failing | SelfMode::Fails) {
             base.self_mode = SelfMode::Todo;
         }
@@ -693,9 +697,6 @@ impl ScopeFunctions {
         if matches!(cfg.self_mode, SelfMode::Failing | SelfMode::Fails) && self.mode == Mode::Describe {
             return Err(global.throw(format_args!("Cannot {} on {}", bstr::BStr::new(name), self)));
         }
-        if cfg.self_only {
-            error_in_ci(global, b".only")?;
-        }
         // As in Jest and Vitest, modifiers form a set. Repeating one is a no-op, and skip beats todo beats failing.
         let (mut base, mut added) = (self.cfg, cfg);
         base.self_only &= !added.self_only;
@@ -767,15 +768,12 @@ pub(crate) struct ModifierOptions {
 }
 
 impl ModifierOptions {
-    fn apply(self, global: &JSGlobalObject, cfg: &mut BaseScopeCfg, fails: Option<bool>) -> JsResult<()> {
+    fn apply(self, cfg: &mut BaseScopeCfg, fails: Option<bool>) {
         if let Some(concurrent) = self.concurrent {
             cfg.self_concurrent = if concurrent { SelfConcurrent::Yes } else { SelfConcurrent::No };
         }
         if self.only.or(self.skip).or(self.todo).or(fails).is_none() {
-            return Ok(());
-        }
-        if self.only == Some(true) {
-            error_in_ci(global, b".only")?;
+            return;
         }
         cfg.self_only = self.only.unwrap_or(cfg.self_only);
         let has = |option: Option<bool>, mode: SelfMode| option.unwrap_or(cfg.self_mode == mode);
@@ -790,7 +788,6 @@ impl ModifierOptions {
         } else {
             SelfMode::Normal
         };
-        Ok(())
     }
 }
 

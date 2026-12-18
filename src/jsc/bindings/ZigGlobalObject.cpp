@@ -4457,6 +4457,7 @@ JSC::JSPromise* GlobalObject::importModuleWithLoader(Zig::GlobalObject* globalOb
 
     auto sourceURL = sourceOrigin.url();
     String sourceOriginStringHolder;
+    String caller;
     int64_t referrerAsyncOrder = -1;
     if (sourceURL.isEmpty()) {
         sourceOriginStringHolder = String("."_s);
@@ -4467,6 +4468,7 @@ JSC::JSPromise* GlobalObject::importModuleWithLoader(Zig::GlobalObject* globalOb
             ? JSC::Identifier::fromString(vm, sourceOriginStringHolder)
             : JSC::Identifier::fromString(vm, makeString(sourceOriginStringHolder, query));
         referrerAsyncOrder = loader->asyncEvaluationOrderForKey(referrerKey);
+        caller = referrerKey.string();
     } else if (sourceURL.protocol() == "builtin"_s) {
         ASSERT(sourceURL.string().startsWith("builtin://"_s));
         sourceOriginStringHolder = sourceURL.string().substringSharingImpl(10 /* builtin:// */);
@@ -4481,6 +4483,8 @@ JSC::JSPromise* GlobalObject::importModuleWithLoader(Zig::GlobalObject* globalOb
     globalObject->onResolvePlugins.isResolvingImportCall = false;
     if (scope.exception()) [[unlikely]]
         return JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope);
+    if (isBunTest && !caller.isNull()) [[unlikely]]
+        Bun::noteImportCall(globalObject, loader, caller, key.string());
 
     // The loader runs a compiled CommonJS module to make its record.
     if (phase == JSC::ModulePhase::Source && Bun::hasCompiledModules()) [[unlikely]] {

@@ -3957,6 +3957,8 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
     Vector<std::pair<JSC::AbstractModuleRecord*, JSC::JSPromise*>> asking;
     HashSet<JSC::AbstractModuleRecord*> asks;
     HashSet<JSC::AbstractModuleRecord*> recordsWithLiveExports;
+    // What called import() for a module that failed got nothing from it to keep.
+    HashSet<String> failed;
     if (evict.isEndOfTestFile && !evict.all) {
         for (auto& entry : loader->moduleMap().values()) {
             if (auto* record = entry->record(); record && record->hasLiveExports())
@@ -3977,8 +3979,10 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
         // It may have failed because of a mock, and JSC forgets a failed module's requests, so it's never found as an importer.
         auto* cyclic = dynamicDowncast<JSC::CyclicModuleRecord>(record);
         bool isEvictedWithAll = evict.all && !(evict.exceptPackages && isExternalizedByVitest(globalObject, key));
-        if (isEvictedWithAll || entry->status() >= JSC::ModuleRegistryEntry::Status::FetchFailed || (cyclic && cyclic->evaluationError()))
+        if (isEvictedWithAll || entry->status() >= JSC::ModuleRegistryEntry::Status::FetchFailed || (cyclic && cyclic->evaluationError())) {
             keys.append(key);
+            failed.add(key);
+        }
         if (!record || !evict.isEndOfTestFile || evict.all || !plugins.testFileOfModule.get(key))
             continue;
         for (auto& loaded : record->loadedModules().values()) {
@@ -4085,6 +4089,13 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
     }
 #endif
 
+    if (evict.isEndOfTestFile) {
+        for (auto& caller : std::exchange(plugins.importCallersToEvict, {})) {
+            if (plugins.testFileOfModule.get(caller))
+                keys.append(caller);
+        }
+    }
+
     // A load stuck behind an abandoned fetch never finishes, so the entries waiting on it don't have to stay.
     Vector<String> neverLoads;
     for (auto& key : evict.abandonedModules) {
@@ -4121,7 +4132,14 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
         if (entry && entry->record() && entry->record()->hasLiveExports() && JSC::AOT::releaseAbsentModuleImporters(globalObject, key, stays && evict.onlyImportersFromEarlierTestFiles))
             evictReleased();
 #endif
-        for (auto& importer : importersOf(key)) {
+        Vector<String> importers = importersOf(key);
+        if (auto callers = failed.contains(key) ? plugins.importCallers.end() : plugins.importCallers.find(key); callers != plugins.importCallers.end()) {
+            if (evict.isEndOfTestFile)
+                importers.appendRange(callers->value.begin(), callers->value.end());
+            else if (!evict.all && !stays)
+                plugins.importCallersToEvict.addAll(callers->value);
+        }
+        for (auto& importer : importers) {
             unsigned testFile = plugins.testFileOfModule.get(importer);
             // It imports the real package whether or not vi.mock() mocks it.
             if (isExternalizedByVitest(globalObject, importer) && (evict.packagesToRestore.contains(key) || evict.packagesToStash.contains(key)))
@@ -4301,6 +4319,10 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
     for (JSC::AOT::ModuleID file : mocksOfOriginals)
         JSC::AOT::releaseMockImporters(globalObject, file);
 #endif
+    plugins.importCallers.removeIf([&](auto& callers) {
+        callers.value.removeIf([&](const String& caller) { return evicted.contains(caller) && !stay.contains(caller) && !staysInRegistry.contains(caller) && !staysInRequireCache.contains(caller); });
+        return callers.value.isEmpty();
+    });
     plugins.modulesToEvictOnceLoaded = WTF::move(stay);
 
     // This function runs again each time one of these loads settles. A second reaction on the ones still pending would double the runs per load.
@@ -10025,6 +10047,18 @@ bool isModuleMockInUse(Zig::GlobalObject* globalObject, JSC::JSObject* moduleMoc
     String key = mock->specifier->value(globalObject);
     RETURN_IF_EXCEPTION(scope, true);
     return Zig::registeredModuleMock(globalObject, key) == mock;
+}
+
+void noteImportCall(Zig::GlobalObject* globalObject, JSC::JSModuleLoader* loader, const String& caller, const String& key)
+{
+    // The engine keeps the importers of compiled modules.
+    if (caller == key || globalObject->vm().hasCompiledCode() || loader != testFileModuleLoader(globalObject))
+        return;
+    // The test file itself isn't evaluated again.
+    BunString callerString = Bun::toString(caller);
+    if (Bun__VM__isMainModule(globalObject->bunVM(), &callerString))
+        return;
+    globalObject->onLoadPlugins.importCallers.ensure(key, [] { return WTF::HashSet<String>(); }).iterator->value.add(caller);
 }
 
 void evictModulesThatHaveLoaded(Zig::GlobalObject* globalObject)

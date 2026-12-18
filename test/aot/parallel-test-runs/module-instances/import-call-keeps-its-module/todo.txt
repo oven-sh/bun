@@ -1,0 +1,5 @@
+"am,am 1" | "am,am undefined": a compiled run keeps a module that called import() for a mock, so the next test files see the mock of the first through it
+"am,am 2" | "am,am undefined": a compiled run keeps a module that called import() for a mock, so the next test files see the mock of the first through it
+"real1,real1 1" | "am,am undefined": a compiled run keeps a module that called import() for a mock, so the next test files see the mock of the first through it
+"real1,real1 2" | "am,am undefined": a compiled run keeps a module that called import() for a mock, so the next test files see the mock of the first through it
+"real2,real2 2" | "am,am undefined": a compiled run keeps a module that called import() for a mock, so the next test files see the mock of the first through it

@@ -4296,6 +4296,113 @@ describe.concurrent("a test file's module mocks are undone when it ends", () => 
     expect(exitCode).toBe(1);
   });
 
+  describe("a module that keeps the result of import()", () => {
+    const shared = {
+      "api.js": "export const user = () => 'real';",
+      "page.js": "import { user } from './api.js'; export const render = () => user();",
+      // As React.lazy() does.
+      "app.js":
+        "let page; export const load = () => (page ??= import('./page.js')); export const show = async () => (await load()).render();",
+      "above.js": "export { show } from './app.js';",
+    };
+    const shows = (value: string, before = "") => `
+      import { expect, jest, mock, test, vi } from "bun:test";
+      import { load } from "./app.js";
+      import { show } from "./above.js";
+      ${before}
+      test("shows ${value}", async () => expect(await show()).toBe("${value}"));
+    `;
+    const mocks = (value: string) => `mock.module("./api.js", () => ({ user: () => "${value}" }));`;
+
+    test.each<[string, Record<string, string>]>([
+      ["of an importer of the mock", {}],
+      [
+        "of the mock",
+        {
+          "app.js":
+            "let api; export const show = async () => (api ??= await import('./api.js')).user(); export const load = show;",
+        },
+      ],
+      [
+        "in a CommonJS module",
+        {
+          "app.js":
+            "let page; exports.load = () => (page ??= import('./page.js')); exports.show = async () => (await exports.load()).render();",
+        },
+      ],
+    ])("%s", async (_, files) => {
+      await expectFixturesToPass(
+        {
+          ...shared,
+          ...files,
+          "1.test.js": shows("one", mocks("one")),
+          "2.test.js": shows("two", mocks("two")),
+          "3.test.js": shows("real"),
+          "4.test.js": shows("four", mocks("four").replace("mock.module", "vi.mock")),
+          "5.test.js": shows("real"),
+        },
+        5,
+      );
+    });
+
+    test("when the test file has removed the mock itself", async () => {
+      await expectFixturesToPass(
+        {
+          ...shared,
+          "1.test.js": shows("one", mocks("one")) + `test("unmocks", () => void vi.doUnmock("./api.js"));`,
+          "2.test.js": shows("real"),
+        },
+        3,
+      );
+    });
+
+    test("when the factory is still running as the file ends", async () => {
+      await expectFixturesToPass(
+        {
+          ...shared,
+          "1.test.js": `
+            import { test, vi } from "bun:test";
+            import { load } from "./app.js";
+            test("leaves a pending import()", async () => {
+              const called = Promise.withResolvers();
+              vi.doMock("./api.js", () => (called.resolve(), new Promise(() => {})));
+              void load();
+              await called.promise;
+            });
+          `,
+          "2.test.js": shows("real"),
+        },
+        2,
+      );
+    });
+
+    test("stays loaded when no mock has reached it", async () => {
+      const uses = `
+        import { expect, mock, test } from "bun:test";
+        import { failed, id, load, show } from "./app.js";
+        mock.module("./other.js", () => ({ other: "mock" }));
+        test("uses", async () => {
+          expect([await show(), await failed()]).toEqual(["real", "fallback"]);
+          expect(id).toBe((globalThis.id ??= id));
+        });
+      `;
+      await expectFixturesToPass(
+        {
+          ...shared,
+          "other.js": "export const other = 'real';",
+          "throws.js": "throw new Error('fails by itself');",
+          "app.js":
+            shared["app.js"] +
+            "export const id = {}; export const failed = () => import('./throws.js').then(() => 'loaded', () => 'fallback');",
+          "1.test.js": uses,
+          "2.test.js": uses,
+          "3.test.js": uses,
+        },
+        3,
+      );
+    });
+  });
+
   test("a preload's mocks are kept", async () => {
     await expectFixturesToPass(
       {

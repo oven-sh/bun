@@ -10070,6 +10070,7 @@ declare module "bun" {
      * Controls input processing behavior like ICRNL, IXON, etc.
      * Returns 0 if the terminal is closed.
      * Setting returns true on success, false on failure.
+     * A negative value is read as `value >>> 0`, so the result of a bitwise operator is valid when bit 31 is set.
      */
     inputFlags: number;
 
@@ -10078,6 +10079,7 @@ declare module "bun" {
      * Controls output processing behavior like OPOST, ONLCR, etc.
      * Returns 0 if the terminal is closed.
      * Setting returns true on success, false on failure.
+     * A negative value is read as `value >>> 0`, so the result of a bitwise operator is valid when bit 31 is set.
      */
     outputFlags: number;
 
@@ -10086,6 +10088,7 @@ declare module "bun" {
      * Controls local processing like ICANON, ECHO, ISIG, etc.
      * Returns 0 if the terminal is closed.
      * Setting returns true on success, false on failure.
+     * A negative value is read as `value >>> 0`, so the result of a bitwise operator is valid when bit 31 is set.
      */
     localFlags: number;
 
@@ -10094,6 +10097,7 @@ declare module "bun" {
      * Controls hardware characteristics like CSIZE, PARENB, etc.
      * Returns 0 if the terminal is closed.
      * Setting returns true on success, false on failure.
+     * A negative value is read as `value >>> 0`, so the result of a bitwise operator is valid when bit 31 is set.
      */
     controlFlags: number;
   }

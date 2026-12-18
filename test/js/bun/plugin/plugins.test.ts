@@ -2200,7 +2200,8 @@ describe.concurrent("a module graph loads the same way as without plugins", () =
       await using proc = Bun.spawn({
         cmd: [bunExe(), ...args],
         cwd: String(dir),
-        env: bunEnv,
+        // With a compile cache every file is loaded on the main thread, with and without a plugin.
+        env: { ...bunEnv, NODE_COMPILE_CACHE: undefined },
         stdout: "pipe",
         stderr: "pipe",
       });

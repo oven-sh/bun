@@ -518,24 +518,23 @@ impl<'a, T: Buffer> Writer<'a, T> {
     }
 
     pub(super) fn write(&mut self, text: &[u8]) {
-        if text.is_empty() {
-            return;
-        }
-        if std::mem::take(&mut self.is_at_start_of_line) {
-            self.text.write(&b"    ".repeat(self.indent));
-        }
-        self.text.write(text);
+        self.write_with(text.is_empty(), |to| to.write(text));
     }
 
     /// `write`, for what the writer writes to.
     fn write_text(&mut self, text: &T) {
-        if text.is_empty() {
+        self.write_with(text.is_empty(), |to| to.append(text));
+    }
+
+    /// `add` writes text that isn't empty. It follows the indentation if it starts a line.
+    fn write_with(&mut self, is_empty: bool, add: impl FnOnce(&mut T)) {
+        if is_empty {
             return;
         }
         if std::mem::take(&mut self.is_at_start_of_line) {
             self.text.write(&b"    ".repeat(self.indent));
         }
-        self.text.append(text);
+        add(&mut self.text);
     }
 
     pub(super) fn write_line(&mut self) {
@@ -689,15 +688,9 @@ impl<'a, T: Buffer> Writer<'a, T> {
 }
 
 impl Writer<'_, Text> {
-    /// `write`, for a piece of text that can have marks.
+    /// `write`, for a [`Piece`].
     fn write_piece(&mut self, piece: Piece<'_>) {
-        if piece.len() == 0 {
-            return;
-        }
-        if std::mem::take(&mut self.is_at_start_of_line) {
-            self.text.extend_from_slice(&b"    ".repeat(self.indent));
-        }
-        self.text.add(piece);
+        self.write_with(piece.len() == 0, |to| to.add(piece));
     }
 }
 

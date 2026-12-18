@@ -544,7 +544,13 @@ pub struct TemporaryFolder {
     preferred: Vec<u8>,
     /// `preferred` without links, if it belongs to this user.
     found: Option<Vec<u8>>,
-    own: std::sync::OnceLock<Option<Vec<u8>>>,
+    own: std::sync::OnceLock<Option<OwnFolder>>,
+}
+
+struct OwnFolder {
+    path: Vec<u8>,
+    /// Whether later processes of this user find the same one.
+    is_lasting: bool,
 }
 
 impl TemporaryFolder {
@@ -570,13 +576,25 @@ impl TemporaryFolder {
         self.found.as_deref()
     }
 
-    /// `preferred()`, or else the one that Windows has for this user, whatever the environment says.
+    /// The one that Windows has for this user, whatever the environment says.
+    fn own(&self) -> Option<&OwnFolder> {
+        self.own
+            .get_or_init(|| find_or_make_own_folder(&self.preferred))
+            .as_ref()
+    }
+
+    /// `preferred()`, or else the user's own.
     fn of_user(&self) -> Option<&[u8]> {
-        let own = || {
-            self.own
-                .get_or_init(|| find_or_make_own_folder(&self.preferred))
-        };
-        self.preferred().or_else(|| own().as_deref())
+        self.preferred()
+            .or_else(|| self.own().map(|own| &own.path[..]))
+    }
+
+    /// `path()`, if no other user can put anything in it and later processes of this user find it again.
+    pub fn lasting_path(&self) -> Option<&[u8]> {
+        self.preferred().or_else(|| {
+            let own = self.own().filter(|own| own.is_lasting)?;
+            Some(&own.path[..])
+        })
     }
 
     /// Whether no other user can put anything in `path()`.
@@ -617,7 +635,7 @@ fn find_preferred_folder(preferred: &[u8]) -> Option<Vec<u8>> {
     })
 }
 
-fn find_or_make_own_folder(preferred: &[u8]) -> Option<Vec<u8>> {
+fn find_or_make_own_folder(preferred: &[u8]) -> Option<OwnFolder> {
     let user = User::current()?;
     let own = match &user.container {
         Some(_) => find_folder_of_container(&user),
@@ -625,8 +643,11 @@ fn find_or_make_own_folder(preferred: &[u8]) -> Option<Vec<u8>> {
         None if is_token_restricted() => return None,
         None => find_own_folder(&user),
     };
-    if own.is_some() {
-        return own;
+    if let Some(path) = own {
+        return Some(OwnFolder {
+            path,
+            is_lasting: true,
+        });
     }
     // An account without a profile.
     let shared = Folder::open(preferred).filter(|_| bun_paths::is_fully_qualified(preferred))?;
@@ -636,7 +657,10 @@ fn find_or_make_own_folder(preferred: &[u8]) -> Option<Vec<u8>> {
         bun_core::fast_random()
     );
     let folder = user.make_private(&join(&shared.path, &name), win32::FILE_CREATE)?;
-    Some(folder.hold())
+    Some(OwnFolder {
+        path: folder.hold(),
+        is_lasting: false,
+    })
 }
 
 /// Windows makes it along with the container, and sets `TEMP` to it: `AppData\Local\Packages\<container>\AC\Temp` in the profile.

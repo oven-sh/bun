@@ -1,8 +1,18 @@
 import { $ } from "bun";
 import { describe, expect, it } from "bun:test";
-import { chmodSync, copyFileSync, existsSync, linkSync } from "fs";
-import { bunEnv as bunEnv_, bunExe, forEachLine, isWindows, substDrive, tempDir, tempDirWithFiles } from "harness";
-import { basename, join } from "path";
+import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, readdirSync, statSync } from "fs";
+import {
+  bunEnv as bunEnv_,
+  bunExe,
+  canHideFdPaths,
+  dirWithoutFdPaths,
+  forEachLine,
+  isWindows,
+  substDrive,
+  tempDir,
+  tempDirWithFiles,
+} from "harness";
+import { basename, dirname, join } from "path";
 
 const bunEnv: typeof bunEnv_ = {
   ...bunEnv_,
@@ -1568,6 +1578,76 @@ describe.concurrent("bun run", () => {
     expect(blocked.stderr).toContain("command not found: node");
     expect(blocked).toMatchObject({ stdout: "", exitCode: 1 });
   });
+
+  // The folder of bun.exe has the access list that a new drive of a Windows Server gives it. Then the directory
+  // of `node.exe` is under %TEMP%, and bun.exe is copied into it because no hard link gets there.
+  it.if(isWindows && canHideFdPaths())(
+    "scripts find node when bun.exe is on another volume than %TEMP%, on a Windows Server",
+    async () => {
+      using volume = dirWithoutFdPaths();
+      using dir = tempDir("bun-run-node-copy", {
+        "package.json": JSON.stringify({
+          name: "copy",
+          scripts: { v: `node -e "console.log(process.execPath)"` },
+        }),
+        "temp/.keep": "",
+      });
+      const bin = join(volume.dir, "bin");
+      mkdirSync(bin);
+      const rights = ["*S-1-5-32-544:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-545:(CI)(AD)"];
+      const icacls = Bun.spawnSync({ cmd: ["icacls", bin, "/inheritance:r", "/grant:r", ...rights], env: bunEnv });
+      expect(icacls.exitCode).toBe(0);
+      const bun = join(bin, "bun.exe");
+      copyFileSync(bunExe(), bun);
+
+      const env = Object.fromEntries(
+        Object.entries(bunEnv).filter(
+          ([k]) => !["PATH", "NODE", "NPM_NODE_EXECPATH", "TMPDIR", "TEMP", "TMP"].includes(k.toUpperCase()),
+        ),
+      );
+      env.PATH = (process.env.PATH ?? "")
+        .split(";")
+        .filter(p => p && !existsSync(join(p, "node.exe")) && !existsSync(join(p, "node.cmd")))
+        .join(";");
+      const run = async (temp: string, ...args: string[]) => {
+        await using proc = Bun.spawn({
+          cmd: [bun, ...args, "run", "v"],
+          cwd: String(dir),
+          env: { ...env, TEMP: temp, TMP: temp },
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        return { stdout: stdout.trim(), stderr, exitCode };
+      };
+      const found = {
+        stdout: expect.stringMatching(/[\\/]bun-node[^\\/]*[\\/]node\.exe$/i),
+        stderr: '$ node -e "console.log(process.execPath)"\n',
+        exitCode: 0,
+      };
+
+      const temp = join(String(dir), "temp");
+      const first = await run(temp);
+      expect(first).toEqual(found);
+      const folder = dirname(first.stdout);
+      expect(dirname(folder).toLowerCase()).toBe(temp.toLowerCase());
+      const files = () =>
+        readdirSync(folder)
+          .sort()
+          .map(name => [name, statSync(join(folder, name), { bigint: true }).ino]);
+      const made = files();
+      expect(made.map(([name]) => name)).toEqual(["bun.exe", "node.exe"]);
+      // The two are one file, and the next run uses it again.
+      expect(made[0][1]).toBe(made[1][1]);
+      expect(await run(temp, "--bun")).toEqual(found);
+      expect(files()).toEqual(made);
+
+      // This drive is missing. The user's own folder for temporary files takes its place, not the folder of bun.exe.
+      expect(await run(`${String(dir)[0].toUpperCase() === "Q" ? "R" : "Q"}:\\Temp`)).toEqual(found);
+      expect(readdirSync(bin)).toEqual(["bun.exe"]);
+    },
+    60_000, // diskpart creates, formats and mounts a volume
+  );
 
   // Windows runs a .cmd or .bat file through cmd.exe, which reads the arguments a second time: it
   // replaces `%NAME%` with the value of the environment variable, even inside quotes.

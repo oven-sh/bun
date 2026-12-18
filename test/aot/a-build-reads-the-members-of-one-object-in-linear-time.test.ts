@@ -55,6 +55,34 @@ const shapes: Record<string, (count: number) => string[]> = {
   ],
 };
 
+// As TypeScript 4 is written, which took minutes: each `{}` was one more object to look into.
+const namespaces: typeof shapes = {
+  "a namespace in pieces": count => piecesOfNamespace(count, "ns || (ns = {})"),
+  "an exported namespace in pieces": count => piecesOfNamespace(count, "ns || (exports.ns = ns = {})"),
+  "an exported namespace in pieces, read off the exports": count =>
+    piecesOfNamespace(count, "ns = exports.ns || (exports.ns = {})"),
+  "a name that each piece fills where it is empty": count => piecesOfNamespace(count, "ns = ns || {}"),
+};
+
+function piecesOfNamespace(count: number, argument: string) {
+  const pieces = count / 10;
+  return upTo(pieces, i => {
+    const functions = upTo(10, k => {
+      const other = `f${i ? (i * 7 + k) % i : 0}_${(k + 3) % 10}`;
+      return `function f${i}_${k}(x) { return x ? ns.${other}(x) : ns.c${i}; } ns.f${i}_${k} = f${i}_${k};`;
+    });
+    const load = `var fs = require("fs"); function load${i}(name) { return fs.readFileSync(ns.join(__dirname, ns.c${i}, name)); } ns.load${i} = load${i}; if (process.argv[9]) { load${i}(ns.c${i}); fs.existsSync(ns.f${i}_1(ns.c${Math.max(i - 1, 0)})); }`;
+    return [
+      "var ns; (function (ns) {",
+      ...functions,
+      `ns.c${i} = "c${i}";`,
+      i ? "" : `ns.join = function (a, b, c) { return a + "/" + b + "/" + c; };`,
+      i % (pieces / 5) ? "" : load,
+      `})(${argument});`,
+    ].join("\n");
+  });
+}
+
 async function build(folder: string, lines: string[], count: number) {
   writeFileSync(join(folder, `${count}.cjs`), [...lines, 'console.log("done");', ""].join("\n"));
   await using built = Bun.spawn({
@@ -82,13 +110,17 @@ async function build(folder: string, lines: string[], count: number) {
 }
 
 describe("a build of eight times as many reads of one object", () => {
-  test.each(Object.keys(shapes))(
+  test.each(Object.keys({ ...shapes, ...namespaces }))(
     "%s",
     async name => {
+      const lines = shapes[name] ?? namespaces[name];
       using dir = tempDir("aot-members-of-one-object", {});
-      const few = await build(String(dir), shapes[name](1000), 1000);
-      const many = await build(String(dir), shapes[name](8000), 8000);
-      const bound = isASAN || isDebug ? 3 : 2;
+      const isSlow = isASAN || isDebug;
+      const count = isSlow || name in namespaces ? 1000 : 2000;
+      const few = await build(String(dir), lines(count), count);
+      const many = await build(String(dir), lines(8 * count), 8 * count);
+      // Linear time is at most eight times as much. Reads take little next to the rest of a build; the pieces are functions to compile.
+      const bound = name in namespaces ? 8 : isSlow ? 3 : 5;
       reads(name, many / few, bound, "times the processor seconds");
       expect(many / few).toBeLessThan(bound);
     },

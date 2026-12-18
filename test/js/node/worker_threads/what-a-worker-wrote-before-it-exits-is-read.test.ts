@@ -75,13 +75,13 @@ describe("node:worker_threads: the worker writes to its stdout and stderr and ca
       process.on("exit", () => {
         Atomics.store(workerData, 0, 1);
         Atomics.notify(workerData, 0);
-        Atomics.wait(workerData, 1, 0);
+        Atomics.wait(workerData, 1, 0, 3000);
       });
       process.exit(3);`,
       { eval: true, workerData: state },
     );
-    const exit = new Promise(resolve => worker.on("exit", resolve));
-    await Atomics.waitAsync(state, 0, 0).value;
+    const exit = new Promise((resolve, reject) => worker.on("exit", resolve).on("error", reject));
+    await Promise.race([Atomics.waitAsync(state, 0, 0).value, exit]);
     expect([await worker.terminate(), await exit]).toEqual([1, 1]);
   });
 

@@ -3649,20 +3649,6 @@ fn normalize_specifier_for_resolution<'a>(
     }
 }
 
-/// C++ entry point: adds a file that a plugin's `onLoad()` loads to the file watcher when watch mode is enabled. The
-/// transpiler adds the files that it opens itself.
-#[unsafe(no_mangle)]
-extern "C" fn Bun__watchFileOfPlugin(global: &JSGlobalObject, key: &bun_core::String) {
-    let Some(watcher) = global.bun_vm().watcher() else {
-        return;
-    };
-    let key = key.to_utf8();
-    let path = normalize_specifier_for_resolution(&key, &mut &b""[..]);
-    if bun_paths::is_absolute(path) && !bun_core::strings::contains(path, b"node_modules") {
-        watcher.add_file_by_path_slow(path);
-    }
-}
-
 fn normalize_source(source: &[u8]) -> &[u8] {
     if let Some(rest) = source.strip_prefix(b"file://") {
         return rest;

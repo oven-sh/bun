@@ -703,6 +703,8 @@ public:
     WriteBarrier<Unknown> originalCommonJSExports;
     // What require() returns in place of a plain object. Shared with the mocks that replace this one.
     WriteBarrier<JSLiveMockExports> liveCommonJSExports;
+    // What liveCommonJSExports reads from while this is the module's mock.
+    WriteBarrier<JSObject> liveCommonJSExportsTarget;
     WriteBarrier<Unknown> commonJSExportsOfOriginal;
     WriteBarrier<JSC::JSObject> esmExportsOfOriginal;
     WriteBarrier<JSObject> originalNamespace;
@@ -3502,18 +3504,19 @@ static JSValue commonJSExportsOfModuleMock(Zig::GlobalObject* globalObject, JSMo
         return exports;
 
     auto* live = mock->liveCommonJSExports.get();
-    // The factory may return what require() gave it: `() => require("./db")`.
-    if (object == live)
-        return live;
-    // Who holds `live` keeps the last plain object.
-    if (!isPlainObject(globalObject, object))
+    if (!isPlainObject(globalObject, object)) {
+        // Who holds `live` keeps the last plain object. The factory may also return `live` itself: `() => require("./db")`.
+        if (live)
+            live->setTarget(vm, mock->liveCommonJSExportsTarget.get());
         return exports;
+    }
+    if (!live && isOfCommonJSModule)
+        return exports;
+    mock->liveCommonJSExportsTarget.set(vm, mock, object);
     if (live) {
         live->setTarget(vm, object);
         return isOfCommonJSModule ? exports : live;
     }
-    if (isOfCommonJSModule)
-        return exports;
     live = JSLiveMockExports::create(vm, globalObject, object);
     mock->liveCommonJSExports.set(vm, mock, live);
     return live;
@@ -7255,7 +7258,10 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
         mock->patchOrder = previous->patchOrder;
         if (JSValue exports = previous->originalCommonJSExports.get())
             mock->originalCommonJSExports.set(vm, mock, exports);
-        mock->liveCommonJSExports.setMayBeNull(vm, mock, previous->liveCommonJSExports.get());
+        if (auto* live = previous->liveCommonJSExports.get()) {
+            mock->liveCommonJSExports.set(vm, mock, live);
+            mock->liveCommonJSExportsTarget.set(vm, mock, live->target.get());
+        }
 #if ENABLE(AOT)
         mock->unevaluatedCompiledModule = previous->unevaluatedCompiledModule;
         mock->lostCommonJSExportsToReset = previous->lostCommonJSExportsToReset;
@@ -8845,11 +8851,8 @@ extern "C" [[ZIG_EXPORT(nothrow)]] __attribute__((minsize)) void JSMock__undoMod
         }
 #endif
         // What a preload required stays loaded, so it goes back from the test file's mock to the preload's.
-        if (mock->state == JSModuleMock::State::Settled && mock->liveCommonJSExports) {
-            commonJSExportsOfModuleMock(globalObject, mock);
-            if (scope.exception()) [[unlikely]]
-                (void)scope.tryClearException();
-        }
+        if (auto* live = mock->liveCommonJSExports.get())
+            live->setTarget(vm, mock->liveCommonJSExportsTarget.get());
         if (!mock->originalExports && !mock->originalCommonJSExports) {
 #if ENABLE(AOT)
             // From here on the key is empty: the next test file that requests it reloads the preload mock and owns it.
@@ -9324,6 +9327,7 @@ void JSModuleMock::visitChildrenImpl(JSCell* cell, Visitor& visitor)
     visitor.append(mock->originalExports);
     visitor.append(mock->originalCommonJSExports);
     visitor.append(mock->liveCommonJSExports);
+    visitor.append(mock->liveCommonJSExportsTarget);
     visitor.append(mock->commonJSExportsOfOriginal);
     visitor.append(mock->esmExportsOfOriginal);
     visitor.append(mock->originalNamespace);

@@ -1054,6 +1054,14 @@ int bsd_has_undelivered_output(LIBUS_SOCKET_DESCRIPTOR fd) {
     getsockopt(fd, SOL_SOCKET, SO_NWRITE, &bytes, &length);
 #elif defined(__FreeBSD__)
     ioctl(fd, FIONWRITE, &bytes);
+#elif defined(_WIN32)
+    /* Windows doesn't say how much it has queued. Nothing is in flight while the peer's window is closed, and that is when the rest waits. */
+    DWORD version = 0;
+    DWORD length = 0;
+    TCP_INFO_v0 info;
+    if (WSAIoctl(fd, SIO_TCP_INFO, &version, sizeof(version), &info, sizeof(info), &length, NULL, NULL) == 0) {
+        bytes = info.BytesInFlight > 0 || info.SndWnd < info.Mss;
+    }
 #endif
     return bytes > 0;
 }

@@ -4,7 +4,6 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tls as certs, isMacOS, isWindows, tempDir } from "harness";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { closeSync, openSync, readSync, writeSync } from "node:fs";
 import https from "node:https";
 import net, { type AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -510,46 +509,49 @@ describe.skipIf(isWindows)("a TLS socket closed behind a write that the peer doe
 
 // The client's request is in the server's receive buffer before the server writes and closes. The server does not get back
 // to its loop before the client has read all that there is, so a close that has to wait finds the request unread too.
-test.skipIf(isWindows).each(["TLSv1.2", "TLSv1.3"] as const)(
+test.each(["TLSv1.2", "TLSv1.3"] as const)(
   "close() behind a write sends all of it and a FIN, also over an unread request (%s)",
   async version => {
     using dir = tempDir("tls-close-unread", {
       "client.js": `
-        const { createReadStream, openSync, writeSync } = require("node:fs");
-        const toServer = openSync("to server", "w");
-        const tell = step => writeSync(toServer, step);
         const [port, version] = process.argv.slice(2);
         const options = { port, host: "127.0.0.1", rejectUnauthorized: false, minVersion: version, maxVersion: version };
         const client = require("node:tls").connect(options);
         let received = 0, quiet, error = null;
         client.pause();
-        client.on("secureConnect", () => process.send("paused"));
-        createReadStream("to client").on("data", steps => {
-          for (const step of String(steps)) {
-            if (step === "b") client.write("late", () => tell("w"));
+        client.on("secureConnect", () => steps.listen(0, "127.0.0.1", () => process.send(steps.address().port)));
+        // Each step of the server is a connection, which is answered when the step is done.
+        let tell;
+        const steps = require("node:net").createServer(socket => {
+          socket.once("data", step => {
+            tell = () => socket.end("done");
+            if (String(step) === "write") client.write("late", tell);
             else client.resume();
-          }
+          });
         });
         client.on("data", chunk => {
           received += chunk.length;
           clearTimeout(quiet);
           // What the server still holds comes only once it is back at its loop, so no event says that this was all for now.
-          quiet = setTimeout(tell, 100, "r");
+          quiet = setTimeout(tell, 100);
         });
         client.on("error", ({ code }) => (error = code));
         client.on("close", () => {
           clearTimeout(quiet);
-          tell("r");
+          tell();
           process.send({ received, error }, () => process.exit());
         });
       `,
+      "step.js": `
+        const [port, step] = process.argv.slice(2);
+        let answer = "";
+        const socket = require("node:net").connect(port, "127.0.0.1", () => socket.write(step));
+        socket.on("data", chunk => (answer += chunk));
+        socket.on("close", () => process.exit(answer === "done" ? 0 : 1));
+      `,
     });
-    const pipes = ["to server", "to client"].map(name => join(String(dir), name));
-    expect(Bun.spawnSync({ cmd: ["mkfifo", ...pipes] }).exitCode).toBe(0);
-    // Opened for both, a pipe waits for no other side.
-    const [held, toClient] = pipes.map(path => openSync(path, "r+"));
     const opened = Promise.withResolvers<Socket>();
-    const paused = Promise.withResolvers<void>();
+    const paused = Promise.withResolvers<number>();
     const result = Promise.withResolvers<{ received: number; error: string | null }>();
     using server = Bun.listen({
       hostname: "127.0.0.1",
@@ -562,25 +564,18 @@ test.skipIf(isWindows).each(["TLSv1.2", "TLSv1.3"] as const)(
       cwd: String(dir),
       env: bunEnv,
       stderr: "inherit",
-      ipc: message => (message === "paused" ? paused.resolve() : result.resolve(message)),
+      ipc: message => (typeof message === "number" ? paused.resolve(message) : result.resolve(message)),
       onExit: () => result.reject(new Error("the client exited without a result")),
     });
-    const [socket] = await Promise.all([opened.promise, paused.promise]);
-    // The client is the one writer from here on, so a read ends when it exits.
-    const fromClient = openSync(pipes[0], "r");
-    closeSync(held);
-    const step = Buffer.alloc(1);
-    // Blocks, which keeps the server away from its loop.
-    const nextStep = () => step.toString("latin1", 0, readSync(fromClient, step));
-    writeSync(toClient, "b");
-    expect(nextStep()).toBe("w");
+    const [socket, stepsPort] = await Promise.all([opened.promise, paused.promise]);
+    // Blocks, which keeps the server away from its loop until the client is done.
+    const step = (name: string) =>
+      Bun.spawnSync({ cmd: [bunExe(), "step.js", String(stepsPort), name], cwd: String(dir), env: bunEnv }).exitCode;
+    expect(step("write")).toBe(0);
     const written = socket.write(Buffer.alloc(16 * 1024 * 1024, "x"));
     socket.close();
-    writeSync(toClient, "c");
-    expect(nextStep()).toBe("r");
+    expect(step("read")).toBe(0);
     expect(await result.promise).toEqual({ received: written, error: null });
-    closeSync(fromClient);
-    closeSync(toClient);
   },
 );
 

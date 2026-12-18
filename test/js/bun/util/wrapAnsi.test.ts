@@ -103,9 +103,7 @@ describe("Bun.wrapAnsi", () => {
 
       test("family emoji hard-wrapped at columns=1 keeps every ZWJ", () => {
         const fam = "\u{1F469}\u200D\u{1F469}\u200D\u{1F467}\u200D\u{1F466}";
-        expect(Bun.wrapAnsi(fam, 1, { hard: true })).toBe(
-          "\n\u{1F469}\n\u200D\n\u{1F469}\n\u200D\n\u{1F467}\n\u200D\n\u{1F466}",
-        );
+        expect(Bun.wrapAnsi(fam, 1, { hard: true })).toBe(fam);
       });
     });
 
@@ -416,6 +414,234 @@ describe("Bun.wrapAnsi", () => {
       const input = "hello 👋 world";
       const result = Bun.wrapAnsi(input, 20);
       expect(result).toContain("👋");
+    });
+  });
+
+  // A hard wrap places whole grapheme clusters, as wrap-ansi 10 does. A cluster is as wide as Bun.stringWidth says.
+  describe("hard wrap by grapheme cluster", () => {
+    const heart = "\u2764\uFE0F"; // variation selector 16
+    const keycap = "1\uFE0F\u20E3";
+    const family = "\u{1F468}\u200D\u{1F469}\u200D\u{1F467}"; // ZWJ sequence
+    const flag = "\u{1F1FA}\u{1F1F8}"; // two regional indicators
+    const thumb = "\u{1F44D}\u{1F3FD}"; // skin tone modifier
+    const accented = "e\u0301"; // combining mark
+    const conjunct = "\u0915\u094D\u0937"; // Devanagari consonant, virama, consonant
+    const syllable = "\u1100\u1100\u1161"; // Hangul jamo: two leading consonants and a vowel
+    const thai = "\u0E01\u0E33"; // consonant and a spacing vowel sign
+    const red = (text: string) => `\x1b[31m${text}\x1b[39m`;
+    // `count` clusters, `perRow` in each row.
+    const rows = (cluster: string, count: number, perRow: number) =>
+      Array.from({ length: Math.ceil(count / perRow) }, (_, row) =>
+        cluster.repeat(Math.min(perRow, count - row * perRow)),
+      ).join("\n");
+
+    const kinds: [kind: string, cluster: string, width: number][] = [
+      ["an emoji with a variation selector", heart, 2],
+      ["a keycap", keycap, 2],
+      ["a ZWJ sequence", family, 2],
+      ["a flag", flag, 2],
+      ["an emoji with a skin tone", thumb, 2],
+      ["a letter with a combining mark", accented, 1],
+      ["a Devanagari conjunct", conjunct, 2],
+      ["a Hangul syllable of three jamo", syllable, 4],
+      ["a Thai consonant with a vowel sign", thai, 2],
+    ];
+
+    test.each(kinds)("%s is one cluster", (_, cluster, width) => {
+      expect(Bun.stringWidth(cluster)).toBe(width);
+      for (const options of [{ hard: true }, { wordWrap: false }, { hard: true, trim: false }]) {
+        // A row holds as many whole clusters as fit. One column to spare is not room for a part of a cluster.
+        expect(Bun.wrapAnsi(cluster.repeat(7), 2 * width, options)).toBe(rows(cluster, 7, 2));
+        expect(Bun.wrapAnsi(cluster.repeat(7), 2 * width + 1, options)).toBe(rows(cluster, 7, width === 1 ? 3 : 2));
+        // A cluster that is wider than a row has a row of its own.
+        expect(Bun.wrapAnsi(cluster.repeat(3), 1, options)).toBe(rows(cluster, 3, 1));
+        // Other text fills the row up to the cluster that does not fit.
+        expect(Bun.wrapAnsi(`ab${cluster}cd`, width + 2, options)).toBe(`ab${cluster}\ncd`);
+        expect(Bun.wrapAnsi(`abc${cluster}d`, width + 2, options)).toBe(`abc\n${cluster}d`);
+      }
+    });
+
+    test("no row is wider than columns", () => {
+      expect(Bun.wrapAnsi(heart.repeat(50), 20, { hard: true })).toBe(rows(heart, 50, 10));
+      expect(Bun.wrapAnsi(keycap.repeat(6), 3, { hard: true })).toBe(rows(keycap, 6, 1));
+      expect(Bun.wrapAnsi(family.repeat(4), 3, { hard: true })).toBe(rows(family, 4, 1));
+      expect(Bun.wrapAnsi(thumb.repeat(5), 3, { hard: true })).toBe(rows(thumb, 5, 1));
+      expect(Bun.wrapAnsi(flag.repeat(5), 3, { hard: true })).toBe(rows(flag, 5, 1));
+      expect(Bun.wrapAnsi(heart.repeat(2), 2, { hard: true })).toBe(rows(heart, 2, 1));
+      expect(Bun.wrapAnsi(`a${thumb}`, 2, { hard: true })).toBe(`a\n${thumb}`);
+      expect(Bun.wrapAnsi(`ab ${heart.repeat(3)}`, 3, { wordWrap: false })).toBe(`ab\n${rows(heart, 3, 1)}`);
+      expect(Bun.wrapAnsi(`hello ${heart.repeat(4)} world`, 5, { hard: true })).toBe(
+        `hello\n${rows(heart, 4, 2)}\nworld`,
+      );
+    });
+
+    test("ambiguousIsNarrow: false makes a cluster with an ambiguous letter 2 columns wide", () => {
+      const alpha = "\u03B1\u0301";
+      expect(Bun.wrapAnsi(alpha.repeat(5), 4, { hard: true })).toBe(rows(alpha, 5, 4));
+      expect(Bun.wrapAnsi(alpha.repeat(5), 4, { hard: true, ambiguousIsNarrow: false })).toBe(rows(alpha, 5, 2));
+      expect(Bun.wrapAnsi(alpha.repeat(2), 1, { hard: true, ambiguousIsNarrow: false })).toBe(rows(alpha, 2, 1));
+      // A letter alone, in a 16-bit string and in a Latin-1 string.
+      expect(Bun.wrapAnsi("\u03B1\u03B1\u03B1\u03B1", 2, { hard: true, ambiguousIsNarrow: false })).toBe(
+        "\u03B1\n\u03B1\n\u03B1\n\u03B1",
+      );
+      expect(Bun.wrapAnsi("\xA7\xA7\xA7\xA7", 2, { hard: true, ambiguousIsNarrow: false })).toBe(
+        "\xA7\n\xA7\n\xA7\n\xA7",
+      );
+      expect(Bun.wrapAnsi("\xA7\xA7\xA7\xA7", 2, { hard: true })).toBe("\xA7\xA7\n\xA7\xA7");
+    });
+
+    test("a cluster that is wider than columns does not leave an empty row", () => {
+      expect(Bun.wrapAnsi("安安", 1, { hard: true })).toBe("安\n安");
+      expect(Bun.wrapAnsi("a安b", 1, { hard: true })).toBe("a\n安\nb");
+      expect(Bun.wrapAnsi("ab 安安", 1, { hard: true })).toBe("a\nb\n安\n安");
+      expect(Bun.wrapAnsi(`x${heart}y${heart}z`, 1, { hard: true })).toBe(`x\n${heart}\ny\n${heart}\nz`);
+      expect(Bun.wrapAnsi(`${red(family)}${family}`, 1, { hard: true })).toBe(`${red(family)}\n${family}`);
+      // What has no width stays in the row of a cluster that is wider than columns.
+      expect(Bun.wrapAnsi("安\u200B安\u200B", 1, { hard: true })).toBe("安\u200B\n安\u200B");
+    });
+
+    test("an escape sequence inside a cluster moves with the cluster", () => {
+      const bold = "\x1b[1m";
+      const heartInParts = `\u2764${bold}\uFE0F`;
+      expect(Bun.stringWidth(heartInParts)).toBe(2);
+      expect(Bun.wrapAnsi(heartInParts.repeat(3), 2, { hard: true })).toBe(
+        [heartInParts, bold + heartInParts, bold + heartInParts].join("\x1b[22m\n"),
+      );
+      const familyInParts = `\u{1F468}\u200D\x1b]8;;https://bun.com\x07\u{1F469}\x1b]8;;\x07\u200D\u{1F467}`;
+      expect(Bun.wrapAnsi(`ab${familyInParts}cd`, 3, { hard: true })).toBe(`ab\n${familyInParts}c\nd`);
+    });
+
+    test("an escape sequence between two clusters is not in either of them", () => {
+      expect(Bun.wrapAnsi(red(heart.repeat(5)), 4, { hard: true })).toBe(
+        [red(heart.repeat(2)), red(heart.repeat(2)), red(heart)].join("\n"),
+      );
+      // The color is open when the second row ends, so the third row opens it again before it closes it.
+      expect(Bun.wrapAnsi(`${flag}\x1b[31m${flag}\x1b[39m${flag}`, 2, { hard: true })).toBe(
+        `${flag}\n${red(flag)}\n${red("")}${flag}`,
+      );
+    });
+
+    test.each([true, false])("a cluster is the same for ambiguousIsNarrow: %p", ambiguousIsNarrow => {
+      const options = { hard: true, ambiguousIsNarrow };
+      // U+0600 is a Prepend: it leads the cluster of the character after it.
+      const prepended = "\u0600\u5B89";
+      expect(Bun.stringWidth(prepended, { ambiguousIsNarrow })).toBe(2);
+      expect(Bun.wrapAnsi(`ab${prepended}`, 3, options)).toBe(`ab\n${prepended}`);
+      expect(Bun.wrapAnsi(prepended.repeat(3), 1, options)).toBe(rows(prepended, 3, 1));
+      expect(Bun.wrapAnsi("\u0600\u{1F44D}".repeat(3), 3, options)).toBe(rows("\u0600\u{1F44D}", 3, 1));
+      expect(Bun.wrapAnsi("\u0600a\uFE0F".repeat(10), 4, options)).toBe(rows("\u0600a\uFE0F", 10, 4));
+      // A Hangul leading consonant and the syllable after it are one cluster, 4 columns wide.
+      const syllableAfterConsonant = "\u1100\uAC00";
+      expect(Bun.stringWidth(syllableAfterConsonant, { ambiguousIsNarrow })).toBe(4);
+      expect(Bun.wrapAnsi(syllableAfterConsonant.repeat(3), 2, options)).toBe(rows(syllableAfterConsonant, 3, 1));
+      expect(Bun.wrapAnsi(syllableAfterConsonant.repeat(3), 8, options)).toBe(rows(syllableAfterConsonant, 3, 2));
+    });
+
+    test("a lone surrogate has no width and stays in its row", () => {
+      const heartAroundSurrogate = "\u2764\uD83D\uFE0F";
+      expect(Bun.stringWidth(heartAroundSurrogate)).toBe(2);
+      expect(Bun.wrapAnsi(heartAroundSurrogate.repeat(3), 2, { hard: true })).toBe(rows(heartAroundSurrogate, 3, 1));
+      expect(Bun.wrapAnsi("安\uDE00安\uDE00", 2, { hard: true })).toBe("安\uDE00\n安\uDE00");
+      expect(Bun.wrapAnsi("\uDE00abc", 2, { hard: true })).toBe("\uDE00ab\nc");
+      // "ESC (" takes one more code unit, here the first half of the emoji. The row does not end between the halves.
+      const afterCharsetEscape = "ab \x1b(\u{1F600}安安a";
+      expect(Bun.wrapAnsi(afterCharsetEscape, 4, { wordWrap: false })).toBe("ab\x1b(\u{1F600}\n安安\na");
+      expect(Bun.wrapAnsi(afterCharsetEscape, 4, { hard: true })).toBe("ab\x1b(\u{1F600}\n安安\na");
+      expect(Bun.wrapAnsi(afterCharsetEscape, 4, { hard: true, trim: false })).toBe("ab \x1b(\u{1F600}\n安安\na");
+    });
+
+    test("a cluster of more than 1023 columns has all of its columns", () => {
+      // Bun.stringWidth counts at most 1023 columns for one cluster. These 600 consonants are one cluster of 1200.
+      const consonants = Buffer.alloc(600 * 3, "\u1100").toString();
+      const wrapped = Bun.wrapAnsi(consonants + Buffer.alloc(2000, "a").toString(), 2000, { hard: true });
+      expect(wrapped.split("\n").map(row => row.length)).toEqual([600 + 800, 1200]);
+    });
+
+    test("a long word after an emoji with a variation selector fills the row to columns", () => {
+      // The arrow is 2 columns wide, so 47 letters fit beside it.
+      const arrow = "\u27A1\uFE0F";
+      expect(Bun.wrapAnsi(arrow + Buffer.alloc(60, "A").toString(), 49, { hard: true, trim: false })).toBe(
+        `${arrow}${Buffer.alloc(47, "A").toString()}\n${Buffer.alloc(13, "A").toString()}`,
+      );
+    });
+
+    // wrapWord measures one-codepoint clusters 64 at a time: the cluster goes through every place in a batch.
+    test.each([
+      ["a", accented, 1],
+      ["a", heart, 1],
+      ["\u{1F600}", thumb, 2],
+      ["安", "か\u3099", 2],
+    ])("after 1 to 130 times %p, the cluster %p is whole", (single, cluster, columns) => {
+      const wrong: object[] = [];
+      for (const options of [{ hard: true }, { wordWrap: false }]) {
+        for (let count = 1; count <= 130; count++) {
+          const wrapped = Bun.wrapAnsi(single.repeat(count) + cluster + single, columns, options);
+          if (wrapped !== [...Array(count).fill(single), cluster, single].join("\n"))
+            wrong.push({ count, options, wrapped });
+        }
+      }
+      expect(wrong).toEqual([]);
+    });
+
+    // Words of clusters that are at most 2 columns wide, with colors around and inside clusters.
+    test("each row takes the whole clusters that fit, for words of mixed clusters", () => {
+      const prepended = "\u0600安";
+      const units = [
+        "a",
+        "b",
+        "安",
+        "\u{1F600}",
+        heart,
+        keycap,
+        family,
+        flag,
+        thumb,
+        accented,
+        conjunct,
+        thai,
+        prepended,
+      ];
+      let seed = 0x2764;
+      const random = (below: number) => {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        return Math.floor((seed / 2 ** 32) * below);
+      };
+      const optionSets = [{ hard: true }, { wordWrap: false }, { hard: true, trim: false }];
+      const wrong: object[] = [];
+      for (let i = 0; i < 2000; i++) {
+        const picked = Array.from({ length: 1 + random(14) }, () => units[random(units.length)]);
+        const colored = picked.map(unit => {
+          const kind = random(8);
+          if (kind === 0) return red(unit);
+          // Between the first codepoint of the cluster and the rest of it.
+          const first = String.fromCodePoint(unit.codePointAt(0)!);
+          if (kind === 1 && unit.length > first.length) return `${first}\x1b[1m${unit.slice(first.length)}`;
+          return unit;
+        });
+        const word = colored.join("");
+        const columns = 2 + random(7);
+        const options = optionSets[random(optionSets.length)];
+        // The text of each row: a cluster that does not fit starts the next row.
+        const expected = [""];
+        let rowWidth = 0;
+        for (const unit of picked) {
+          const width = Bun.stringWidth(unit);
+          if (rowWidth + width > columns) {
+            expected.push("");
+            rowWidth = 0;
+          }
+          expected[expected.length - 1] += unit;
+          rowWidth += width;
+        }
+        const wrapped = Bun.wrapAnsi(word, columns, options).split("\n");
+        const text = wrapped.map(row => Bun.stripANSI(row));
+        const total = wrapped.reduce((sum, row) => sum + Bun.stringWidth(row), 0);
+        const isWellFormed = wrapped.every(row => row.isWellFormed());
+        if (!Bun.deepEquals(text, expected) || total !== Bun.stringWidth(word) || !isWellFormed) {
+          wrong.push({ word, columns, options, wrapped, expected });
+        }
+      }
+      expect(wrong).toEqual([]);
     });
   });
 
@@ -991,6 +1217,10 @@ describe("Bun.wrapAnsi", () => {
         // The other two callers of wrapWord().
         wordNoWordWrap: ["a".repeat(3000), 1, { wordWrap: false }],
         wordNoWordWrapAfterText: ["a " + "b".repeat(7000), 3, { wordWrap: false }],
+        // wrapWord(), for a grapheme cluster of two codepoints: it does not fit in the row.
+        clusterHardWord: ["\u2764\uFE0F".repeat(3000), 3, { hard: true }],
+        // wrapWord(), for the same cluster: the row is full and the word goes on.
+        clustersFillRows: ["\u2764\uFE0F".repeat(3000), 2, { hard: true }],
       }`);
       expect(result).toEqual({
         stdout: {
@@ -1004,6 +1234,8 @@ describe("Bun.wrapAnsi", () => {
           wideHardWord: outOfMemory,
           wordNoWordWrap: outOfMemory,
           wordNoWordWrapAfterText: outOfMemory,
+          clusterHardWord: outOfMemory,
+          clustersFillRows: outOfMemory,
         },
         stderr: "",
         exitCode: 0,
@@ -1023,12 +1255,21 @@ describe("Bun.wrapAnsi", () => {
         // In each case below a different statement of wrapAnsi.cpp adds the text that does not fit.
         // placeWord(): a word after other words.
         words: ["ab ".repeat(30000), 100000],
-        // wrapWord(): one character of a hard-wrapped word.
+        // wrapWord(): the text of a row that is full.
         hardWord: ["a".repeat(70000), 69999, { hard: true }],
-        // wrapWord(): an escape sequence in a hard-wrapped word.
         escapesInHardWord: ["\\x1b[31m".repeat(14000) + "a".repeat(11), 10, { hard: true }],
+        // wrapWord(): the text of a row before a character that does not fit.
+        wideCharacterInHardWord: ["\xA7".repeat(70000), 139999, { hard: true, ambiguousIsNarrow: false }],
+        // wrapWord(): the text of the last row.
+        lastRowOfHardWord: ["aa" + "\\x1b[31m".repeat(14000) + "a", 2, { hard: true }],
         // wrapWord(): a last row of only escape sequences goes back into the row before it.
         trailingEscapeFoldedBack: ["a".repeat(2 * 65534) + "\\x1b[39m", 65534, { hard: true }],
+        // The same four statements of wrapWord() for a 16-bit word of grapheme clusters of two codepoints.
+        clustersFillRow: ["\u2764\uFE0F".repeat(17000), 33998, { hard: true }],
+        escapesInClusterWord: ["\\x1b[31m".repeat(7000) + "\u2764\uFE0F".repeat(6), 10, { hard: true }],
+        clusterInHardWord: ["\u2764\uFE0F".repeat(17000), 33999, { hard: true }],
+        lastRowOfClusterWord: ["\u2764\uFE0F" + "\\x1b[31m".repeat(7000) + "\u2764\uFE0F", 2, { hard: true }],
+        trailingEscapeAfterClusters: ["\u2764\uFE0F".repeat(2 * 16383) + "\\x1b[39m", 32766, { hard: true }],
       }`);
       expect(result).toEqual({
         stdout: {
@@ -1041,7 +1282,14 @@ describe("Bun.wrapAnsi", () => {
           words: outOfMemory,
           hardWord: outOfMemory,
           escapesInHardWord: outOfMemory,
+          wideCharacterInHardWord: outOfMemory,
+          lastRowOfHardWord: outOfMemory,
           trailingEscapeFoldedBack: outOfMemory,
+          clustersFillRow: outOfMemory,
+          escapesInClusterWord: outOfMemory,
+          clusterInHardWord: outOfMemory,
+          lastRowOfClusterWord: outOfMemory,
+          trailingEscapeAfterClusters: outOfMemory,
         },
         stderr: "",
         exitCode: 0,
@@ -1085,6 +1333,31 @@ describe("Bun.wrapAnsi", () => {
             `const input = Buffer.alloc(100000 * 6, "\\x1b[31mX").toString();`,
             `const result = Bun.wrapAnsi(input, 80);`,
             `console.log(result === input ? "match" : "mismatch:" + result.length);`,
+          ].join("\n"),
+        ],
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect(stdout).toBe("match\n");
+      expect(exitCode).toBe(0);
+    });
+
+    // A hard wrap walks each grapheme cluster on its own: the time stays linear in the length of the word.
+    test("hard-wraps a long word of emoji between the emoji", async () => {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          [
+            `const count = 100000;`,
+            `const heart = "\\u2764\\uFE0F";`,
+            `const input = Buffer.alloc(count * 6, heart).toString();`,
+            `const expected = Buffer.alloc(count * 6 + count / 10, heart.repeat(10) + "\\n").toString().slice(0, -1);`,
+            `const result = Bun.wrapAnsi(input, 20, { hard: true });`,
+            `console.log(result === expected ? "match" : "mismatch:" + result.length);`,
           ].join("\n"),
         ],
         env: bunEnv,

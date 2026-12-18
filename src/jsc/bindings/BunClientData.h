@@ -504,9 +504,3 @@ inline void* bunVM(JSC::VM& vm)
 {
     return WebCore::clientData(vm)->bunVM;
 }
-
-namespace WebCore {
-using JSVMClientData = WebCore::JSVMClientData;
-using JSHeapData = WebCore::JSHeapData;
-
-}

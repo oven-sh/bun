@@ -4549,6 +4549,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         self.has_top_level_function_merged_with_var = true;
                         self.symbols[symbol_idx].set_is_function_and_var(true);
                     }
+                    // Each declaration gets a new symbol, and `append_part` reads the flag from the last one.
+                    // So pass it on, also to the second "var" of "function f() {} if (a) var f; if (b) var f".
                     if self.symbols[symbol_idx].is_function_and_var() {
                         self.symbols[ref_.inner_index() as usize].set_is_function_and_var(true);
                     }
@@ -4904,7 +4906,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 let Some(ref_) = local.ref_.to_nullable() else {
                     continue;
                 };
-                // "function f() {} var f" is a syntax error in an ES module
+                // "function f() {} { var f = 2 }" => "function f() {} { f = 2 }". The function already declares "f",
+                // and a top-level "var f" next to it is a syntax error in an ES module.
+                // "label: function f() {}" is turned into a variable itself, so it still needs the "var f".
                 if self.options.bundle
                     && self.symbols[ref_.inner_index() as usize].is_function_and_var()
                     && !(self.labeled_functions.iter())

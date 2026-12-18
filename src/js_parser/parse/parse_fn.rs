@@ -332,6 +332,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if !func.flags.contains(Flags::Function::HasRestArg) && p.lexer.token == T::TEquals {
                 // p.markSyntaxFeature
                 p.lexer.next()?;
+                // The "in" operator is off in the initializer of a "for", where it would start a for-in loop.
+                // It is allowed again in a default value: "for (var f = function (a = 'x' in o) {}; ; )".
                 let old_allow_in = core::mem::replace(&mut p.allow_in, true);
                 default_value = Some(p.parse_expr(Level::Comma)?);
                 p.allow_in = old_allow_in;

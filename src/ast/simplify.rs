@@ -1010,7 +1010,8 @@ pub fn inline_spreads_of_array_literals(values: &[Expr]) -> Option<ExprNodeList>
 }
 
 pub fn inline_spreads_in_arguments(args: &[Expr]) -> Option<ExprNodeList> {
-    // In V8, an argument that is written out takes twice the stack of one that is spread
+    // "f(...[a, b])" => "f(a, b)", but not for a long list. V8 needs more stack for arguments that are written out:
+    // Node.js overflows at about 62,000 of them, and can spread that many. The limit only has to be far below that.
     inline_spreads_of_array_literals(args).filter(|args| args.len() < 1_000)
 }
 

@@ -129,7 +129,8 @@ bitflags::bitflags! {
         /// An import item (`ns.name`) or a lifted export that a use calls as a method.
         const CALLED_AS_METHOD = 1 << 6;
 
-        /// Declared by both a top-level function and a `var`. Never a generated symbol, so it shares that bit.
+        /// Declared by both a top-level function and a `var`, as in `function f() {} { var f }`.
+        /// Shares its bit with `CALLED_AS_METHOD`, which is never set on such a symbol.
         const IS_FUNCTION_AND_VAR = 1 << 6;
 
         /// A call of this function declaration or lifted export ignores `this`.

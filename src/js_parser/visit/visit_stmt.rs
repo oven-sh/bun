@@ -1752,13 +1752,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         let effects = SideEffects::to_boolean(p, &data.test.data);
 
-        // As the body of the "if" a "var" would become an assignment, which tree shaking keeps
+        // "if (true) var a = 1; else b()" => "var a = 1", which tree shaking can remove.
+        // Visited as the body of the "if", it would become "a = 1; var a", and an assignment is always kept.
         let can_unwrap = effects.is_some()
             && p.options.bundle
             && p.is_in_module_scope()
             && p.should_remove_dead_statements()
             && p.can_skip_evaluating(&data.test);
         let mut visit_live_branch = |p: &mut Self, mut branch: Stmt| match branch.data {
+            // Moves the branch in front of the "if" and leaves an empty one in its place.
+            // A nested "if" can hold such a "var" too: "else if (true) var a = 1".
             StmtData::SLocal(_) | StmtData::SIf(_) if can_unwrap => {
                 p.visit_and_append_stmt(stmts, &mut branch);
                 p.s(S::Empty {}, branch.loc)

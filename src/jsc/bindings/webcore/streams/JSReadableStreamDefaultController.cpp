@@ -43,14 +43,9 @@ static JSC::JSPromise* performDefaultControllerPullAlgorithm(JSC::VM& vm, JSC::J
         JSC::JSObject* pullMethod = controller->m_algorithms.method1.get();
         if (!pullMethod)
             return nullptr;
-        JSC::MarkedArgumentBuffer args;
-        args.append(controller);
-        if (args.hasOverflowed()) [[unlikely]] {
-            JSC::throwOutOfMemoryError(globalObject, scope);
-            return nullptr;
-        }
+        JSC::EncodedJSValue args[] = { JSC::JSValue::encode(controller) };
         StreamAsyncContextScope asyncContextScope(globalObject, controller->m_stream.get());
-        RELEASE_AND_RETURN(scope, invokeCallbackReturningPromiseFast(globalObject, pullMethod, controller->m_algorithms.underlyingObject.get(), args));
+        RELEASE_AND_RETURN(scope, invokeCallbackReturningPromiseFast(globalObject, pullMethod, controller->m_algorithms.underlyingObject.get(), JSC::ArgList(args, std::size(args))));
     }
     case SourceKind::Nothing:
         return nullptr;

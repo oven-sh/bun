@@ -124,8 +124,10 @@ test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an ear
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > a hoisted mock calls the original: jest.mock("./consumer", () => ({ ...jest.requireActual("./consumer") }));
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > a hoisted mock calls the original: vi.mock("./consumer", async importOriginal => ({ ...(await importOriginal()) }));
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > a hoisted mock calls the original: vi.mock("./consumer", { spy: true });
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > a module graph looks in its own require.cache between the mocks
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > a module that only this file loads imports the importer: ""
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > a module that the file imports first makes the mocks
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > a package that an earlier file loaded as the original of a mock
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > a second jest.doMock() at the top reaches what the file imports
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > a second mock.module() at the top reaches what the file imports
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > an automock is in place when the call returns
@@ -167,6 +169,8 @@ test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an ear
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the file has the original of the importer that it mocked: mock.module("./consumer", () => ({ ...require("./consumer") })); const { run } = await import("./consumer");
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the file has the original of the importer that it mocked: mock.module("./consumer", () => ({})); jest.dontMock("./consumer"); const { run } = await import("./consumer");
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the file itself was evicted before
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the file undoes the mock of a preload before that of a module that re-exports it: "", "mockBarrel(); mock.module(\"./dep\", () => ({ dep: () => \"mock-dep\" })); mockBarrel();"
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the file undoes the mock of a preload before that of a module that re-exports it: "vi.doMock(\"./leaf\", () => ({}));", "mock.module(\"./dep\", () => ({ dep: () => \"mock-dep\" })); mockBarrel();"
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the file undoes the mock that the hook of a preload made in the file before
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the first mock evicts ES modules that require() each other
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the first mock evicts the only way to the modules of the next two: import "./consumer"; import { other } from "./other"; export const run = () => other();
@@ -180,9 +184,12 @@ test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an ear
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the first mock is vi.doMock()
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the first mock is vi.doMock() of a package
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the first mock is vi.mock() of a package
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the hook of a preload mocked a part of the importer in the file that loaded it
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the hook of a preload mocks barrel
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the importer is mocked before its import: mock.module("./utils", () => ({ util: () => "first" })); mock.module("./dep", () => ({ dep: () => "mock-dep" })); mock.module("./utils", () => ({ util: () => "mock-util" }));
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the importer is mocked before its import: mock.module("./utils", async () => (await null, { util: () => "mock-util" })); mock.module("./dep", () => ({ dep: () => "mock-dep" }));
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the importers of ./leaf stay loaded if the mock passes its variable on
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the importers of node:os stay loaded if the mock passes its variable on
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the module keeps its state if it was mocked before its import: "" > (0)
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the module keeps its state if it was mocked before its import: "jest.dontMock(\"./utils\");" > (0)
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the module that declares such a variable stays in require.cache
@@ -226,6 +233,8 @@ test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an ear
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the second mock reaches the old import and a new one: mock.module("./utils", () => ({ atLoad: "first" })); mock.module("./utils", () => ({ util: () => "mock-util" }));
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the second mock reaches the old import and a new one: mock.module("./utils", () => ({ util: () => "first" })); await import("./consumer"); mock.module("./utils", () => ({ util: () => "mock-util" }));
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the second mock reaches the old import and a new one: mock.module("./utils", () => ({ util: () => "mock-util" })); jest.dontMock("./utils"); mock.module("./utils", () => ({ util: () => "mock-util" }));
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the second mock reaches what vi.importActual() returned: "", mock.module
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the second mock reaches what vi.importActual() returned: "import \"./utils\";", vi.mock
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > undoing the second mock runs a getter that makes more mocks
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > vi.doUnmock() brings back what vi.doMock() set aside: expect(() => mock.module("./utils", () => { throw new Error("fails"); })).toThrow("fails");
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > vi.doUnmock() undoes the second mock

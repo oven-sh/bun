@@ -53,6 +53,7 @@ test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an ear
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > such a variable is of ./leaf, which the preload or the file mocks: "import \"./leaf\"; mock.module(\"./leaf\", () => ({ leaf: \"preload\" }));", ""
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the factory of a module that the file hasn't loaded waits for the first import: "jest.mock(\"./manual\");"
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the factory requires the original of a module that has yet to run
+test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the factory waits after vi.doMock() of a module with two import types
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the first mock is async
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the module keeps its state if it was mocked before its import: "" > (0)
 test/js/bun/test/mock/mock-module.test.ts: a test file mocks modules that an earlier test file loaded > the module keeps its state if it was mocked before its import: "jest.dontMock(\"./utils\");" > (0)

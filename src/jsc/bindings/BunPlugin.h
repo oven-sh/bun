@@ -190,6 +190,7 @@ public:
             // For each patch in place, the object that has what it overwrote, and under which name.
             Vector<std::pair<JSC::Strong<JSC::JSObject>, JSC::Identifier>, 1> savedIn;
             bool wasPatchedThroughEvictedModule { false };
+            bool wasChangedThroughEvictedModule { false };
         };
         // By environment and offset.
         WTF::HashMap<std::pair<JSC::JSCell*, unsigned>, PatchedVariable> patchedVariables = {};

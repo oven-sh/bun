@@ -4404,9 +4404,7 @@ static void deferRejectionsOfKind(GlobalObject* globalObject, Bun::RejectedPromi
         globalObject->asyncContextData()->putInternalField(scope.vm(), 0, outerAsyncContext);
     };
     auto report = [judge = WTF::move(judge), isOfReaction = DeferredErrors::isInReaction(globalObject->vm())] {
-        if (!isOfReaction)
-            return judge();
-        [](const ScopedLambda<void()>& function) { Bun__JSThreads__reportForReaction(&function); }([&] { judge(); });
+        [&](const ScopedLambda<void()>& function) { Bun__JSThreads__reportDeferred(&function, isOfReaction); }([&] { judge(); });
     };
     DeferredErrors::defer(globalObject, WTF::move(promises), WTF::move(report), otherCells, hasOwner);
 }

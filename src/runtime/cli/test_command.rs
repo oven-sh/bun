@@ -4024,11 +4024,7 @@ impl TestCommand {
                         }
                         continue;
                     }
-                    if bun_jsc::js_threads::enabled() && buntest.execution.holds_timers(&buntest) {
-                        vm.wait_for_task_of_js_thread();
-                    } else {
-                        vm.event_loop().auto_tick_asleep();
-                    }
+                    vm.event_loop().auto_tick_asleep();
                     vm.event_loop().tick();
 
                     while prev_unhandled_count < vm.unhandled_error_counter.get() {

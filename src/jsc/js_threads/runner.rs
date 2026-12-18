@@ -62,6 +62,8 @@ unsafe extern "C" {
         add_to_queue: extern "C" fn(&JSGlobalObject, JSValue) -> bool,
     );
     safe fn Bun__JSThreads__warnOfErrorsOfWorkers(vm: &VM) -> bool;
+    safe fn Bun__JSThreads__mayBeReportingForThread(vm: &VM) -> bool;
+    pub safe fn Bun__JSThreads__keepTurnsOfSenders(vm: &VM);
     safe fn Bun__JSThreads__reportAllFailures(vm: &VM);
     safe fn Bun__JSThreads__willEndLastTestFile(vm: &VM);
     safe fn Bun__JSThreads__didEndTestFile(vm: &VM, was_slow: bool, was_last: bool);
@@ -112,6 +114,7 @@ pub struct Group {
     is_exit_requested: AtomicBool,
     is_root_exiting: AtomicBool,
     errors_for_test_runner: Guarded<Vec<SharedError>>,
+    is_reporting_for_thread: AtomicBool,
     extra_ticks_of_root: AtomicU8,
     has_failed_with_realm: AtomicBool,
     /// The waits of dormant Threads that have something unref'd, which can still wake them.
@@ -190,6 +193,7 @@ impl Group {
             unrefd_waits_ended: AtomicU64::new(0),
             wakers_of_heirs: Arc::new(()),
             errors_for_test_runner: Guarded::default(),
+            is_reporting_for_thread: AtomicBool::new(false),
             extra_ticks_of_root: AtomicU8::new(0),
             has_failed_with_realm: AtomicBool::new(false),
         }
@@ -361,14 +365,17 @@ impl VirtualMachine {
         self.run_error_handler(error, None);
     }
 
+    /// True if a test run has to fail.
+    fn warn_of_errors_of_workers(&self) -> bool {
+        HAS_ANY_ERROR_BEEN_PUT_OFF.load(Ordering::Acquire)
+            && self.is_main_thread()
+            && Bun__JSThreads__warnOfErrorsOfWorkers(self.jsc_vm())
+    }
+
     /// The root is exiting and its `exit` listeners have run.
     pub(crate) fn terminate_js_threads(&self) {
         // The process does not wait for its Workers.
-        if HAS_ANY_ERROR_BEEN_PUT_OFF.load(Ordering::Acquire)
-            && self.is_main_thread()
-            && Bun__JSThreads__warnOfErrorsOfWorkers(self.jsc_vm())
-            && isBunTest.load(Ordering::Relaxed)
-        {
+        if self.warn_of_errors_of_workers() {
             self.exit_handler.exit_code.set_if_zero(1);
         }
         if let Some(group) = self.js_thread_group() {
@@ -430,12 +437,26 @@ impl VirtualMachine {
         ends_realm: bool,
         has_run_failed: &dyn Fn() -> bool,
     ) {
-        if super::enabled() && HAS_WORKER_DROPPED_ERROR.swap(false, Ordering::Acquire) {
+        if !super::enabled() {
+            return;
+        }
+        self.end_test_file_for_own_group(is_last, ends_realm, has_run_failed);
+        if HAS_WORKER_DROPPED_ERROR.swap(false, Ordering::Acquire)
+            | (is_last && self.warn_of_errors_of_workers())
+        {
             let error = self.global().create_error_instance(format_args!(
-                "A Worker was terminated before it could report the unhandled error above"
+                "A Worker could not report the unhandled error above"
             ));
             let _ = self.uncaught_exception(self.global(), error, ErrorOrigin::UncaughtException);
         }
+    }
+
+    fn end_test_file_for_own_group(
+        &self,
+        is_last: bool,
+        ends_realm: bool,
+        has_run_failed: &dyn Fn() -> bool,
+    ) {
         let Some(group) = self.js_thread_group().filter(|_| self.script_allowed()) else {
             return;
         };
@@ -452,7 +473,10 @@ impl VirtualMachine {
         }
         if ends_realm {
             // `end_js_threads_of_realm` is too late for the reporters, and skips the last file.
-            Bun__JSThreads__reportAllFailures(self.jsc_vm());
+            self.keeping_failure_of_test_run(has_run_failed(), &|| {
+                Bun__JSThreads__reportAllFailures(self.jsc_vm());
+                false
+            });
         }
         let text = Bun__JSThreads__takeOverdueErrors(self.global(), false);
         if !text.is_undefined() {
@@ -467,15 +491,12 @@ impl VirtualMachine {
         self.js_thread_group().is_some() && Bun__JSThreads__mayEarlierErrorCome(self.global())
     }
 
-    /// In place of a poll, which would run timers. Only for a wait that the engine ends with a task.
-    pub fn wait_for_task_of_js_thread(&self) {
-        let tasks = self.event_loop();
-        if !self.has_turn_to_end()
-            && !tasks.has_pending_tasks()
-            && !crate::cpp::Bun__hasJobsForCheckpoint(self.global())
-        {
-            wait_until(Duration::from_millis(10), &|| tasks.has_concurrent_tasks());
-        }
+    /// False if the error that is being reported has had nothing to do with another thread.
+    pub fn may_be_reporting_for_js_thread(&self) -> bool {
+        self.js_thread_group().is_some_and(|group| {
+            group.is_reporting_for_thread.load(Ordering::Relaxed)
+                || Bun__JSThreads__mayBeReportingForThread(self.jsc_vm())
+        })
     }
 
     /// While this is set, an exit does not end with 0.
@@ -494,10 +515,10 @@ impl VirtualMachine {
     #[cold]
     fn is_revived_by_jobs(&self) -> bool {
         while let Some(group) = self.js_thread_group()
-            && group.extra_ticks_of_root.load(Ordering::Relaxed) < MOST_EXTRA_TICKS
             && self.script_allowed()
             && self.unhandled_error_counter.get() == 0
             && crate::cpp::Bun__hasJobsForCheckpoint(self.global())
+            && may_take_extra_tick(group.extra_ticks_of_root.load(Ordering::Relaxed))
         {
             group.extra_ticks_of_root.fetch_add(1, Ordering::Relaxed);
             self.tick();
@@ -628,7 +649,7 @@ const NO_THREAD: u64 = u64::MAX;
 
 static HAS_ANY_ERROR_BEEN_PUT_OFF: AtomicBool = AtomicBool::new(false);
 
-/// For `bun test`. It was terminated while a fatal error was put off.
+/// For `bun test`. It has ended after the warning of an error.
 static HAS_WORKER_DROPPED_ERROR: AtomicBool = AtomicBool::new(false);
 
 fn wait_until(patience: Duration, is_done: &dyn Fn() -> bool) -> bool {
@@ -684,21 +705,21 @@ pub fn take_turn_to_exit_on_request(vm: &VirtualMachine) -> bool {
     did_take
 }
 
-/// The other threads have gone on meanwhile, and a listener can have waited for one.
+/// The other threads have gone on meanwhile, and this one's waiting callbacks might have handled their errors.
 // HOST_EXPORT(Bun__JSThreads__didRunExitListeners, c)
 pub fn did_run_exit_listeners(vm: &VirtualMachine) {
-    let may_succeed = || vm.script_allowed() && vm.exit_handler.exit_code.get() == 0;
-    if let Some(group) = vm.js_thread_group()
-        && may_succeed()
-        && !vm.is_handling_uncaught_exception.get()
-        && Bun__JSThreads__isAnyErrorStillToJudge(vm.jsc_vm())
-    {
-        report_at_exit(vm, &|| {
-            _ = Bun__JSThreads__judgeDeferredErrors(vm.jsc_vm(), false)
-        });
-        if may_succeed() {
-            fail_for_overdue_errors(vm, group);
-        }
+    if vm.js_thread_group().is_some() {
+        warn_before_exit(vm);
+    }
+}
+
+fn warn_before_exit(vm: &VirtualMachine) {
+    let fails_tests = Bun__JSThreads__warnOfDeferredErrors(vm.jsc_vm(), false);
+    if fails_tests && vm.worker_ref().is_some() {
+        HAS_WORKER_DROPPED_ERROR.store(true, Ordering::Release);
+    } else if fails_tests {
+        vm.set_failure_of_test_run(true);
+        vm.keep_failure();
     }
 }
 
@@ -729,11 +750,7 @@ fn take_turn_to_exit_and(vm: &VirtualMachine, then: &mut dyn FnMut(&Group)) -> b
     if vm.script_allowed() {
         then(group);
     }
-    if Bun__JSThreads__warnOfDeferredErrors(vm.jsc_vm(), false)
-        && vm.worker_ref().is_some_and(|it| it.stopped_by_parent())
-    {
-        HAS_WORKER_DROPPED_ERROR.store(true, Ordering::Release);
-    }
+    warn_before_exit(vm);
     (vm.exit_handler.exit_code).set_if_zero(group.failure_of_test_run.load(Ordering::SeqCst));
     if vm.is_js_thread() && vm.script_allowed() {
         fence(Ordering::SeqCst);
@@ -1226,6 +1243,19 @@ pub(crate) unsafe fn did_post_task(vm: *const VirtualMachine) {
 /// Unref'd work or a listener can keep rejecting.
 const MOST_EXTRA_TICKS: u8 = 16;
 
+#[cold]
+fn may_take_extra_tick(taken: u8) -> bool {
+    static HAS_WARNED: AtomicBool = AtomicBool::new(false);
+
+    if taken >= MOST_EXTRA_TICKS && !HAS_WARNED.swap(true, Ordering::Relaxed) {
+        bun_core::pretty_errorln!(
+            "<r><yellow>warn<r><d>:<r> A thread that only unhandled rejections keep running is ending. What their listeners have started may not finish"
+        );
+        bun_core::Output::flush();
+    }
+    taken < MOST_EXTRA_TICKS
+}
+
 fn run_event_loop(vm: &VirtualMachine) {
     let mut extra_ticks = 0;
     while vm.script_allowed() {
@@ -1236,8 +1266,8 @@ fn run_event_loop(vm: &VirtualMachine) {
         if !vm.is_event_loop_alive_despite_errors() && !seats::has_news() {
             if Bun__JSThreads__isStillAwaiting(vm.jsc_vm()) {
                 wait_while_dormant(vm);
-            } else if extra_ticks < MOST_EXTRA_TICKS
-                && crate::cpp::Bun__hasJobsForCheckpoint(vm.global())
+            } else if crate::cpp::Bun__hasJobsForCheckpoint(vm.global())
+                && may_take_extra_tick(extra_ticks)
             {
                 extra_ticks += 1;
             } else if !seats::has_news() {
@@ -1441,18 +1471,31 @@ fn report_as_thread(vm: &VirtualMachine, report: &dyn Fn()) {
     }
 }
 
-/// For rejections in a turn that ran what a Thread has settled. A top-level `await` can be waiting for that code.
+/// For rejections that were put off. `is_of_reaction` if their turn ran what a Thread has settled: a top-level `await` can be waiting for that code.
 ///
 /// # Safety
 /// `function` is a `ScopedLambda<void()>`.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn Bun__JSThreads__reportForReaction(function: *const c_void) {
+unsafe extern "C" fn Bun__JSThreads__reportDeferred(function: *const c_void, is_of_reaction: bool) {
     // SAFETY: fn contract.
     let report = || unsafe { Bun__JSThreads__call(function) };
     match VirtualMachine::get() {
-        vm if vm.is_js_thread() || !puts_off_exit(vm) => report(),
-        vm => report_as_thread(vm, &report),
+        vm if vm.is_js_thread() => report(),
+        vm => while_reporting_for_thread(vm, &|| {
+            if is_of_reaction && puts_off_exit(vm) {
+                report_as_thread(vm, &report)
+            } else {
+                report()
+            }
+        }),
     }
+}
+
+fn while_reporting_for_thread(root: &VirtualMachine, report: &dyn Fn()) {
+    let group = root.js_thread_group().expect("it has started a thread");
+    let was = group.is_reporting_for_thread.swap(true, Ordering::Relaxed);
+    report();
+    group.is_reporting_for_thread.store(was, Ordering::Relaxed);
 }
 
 /// Its main thread blocks at the prompt, and outlives its errors.
@@ -1562,13 +1605,15 @@ pub(crate) fn report_rejection(
 #[inline(never)]
 pub fn report_errors_to_test_runner(global: &JSGlobalObject) {
     let vm = global.bun_vm();
-    let Some(errors) = vm.js_thread_group().map(|it| &it.errors_for_test_runner) else {
+    let Some(group) = vm.js_thread_group() else {
         return;
     };
-    let errors = core::mem::take(&mut *errors.lock());
+    let errors = core::mem::take(&mut *group.errors_for_test_runner.lock());
     for error in errors {
         let value = JSValue::from_encoded(error.encoded);
-        let _ = vm.uncaught_exception(global, value, ErrorOrigin::UncaughtException);
+        while_reporting_for_thread(vm, &|| {
+            let _ = vm.uncaught_exception(global, value, ErrorOrigin::UncaughtException);
+        });
     }
 }
 

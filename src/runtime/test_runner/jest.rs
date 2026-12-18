@@ -625,6 +625,7 @@ pub(crate) mod on_unhandled_rejection {
                         // An expected failure has to come from the test's own callback, not from a stray rejection.
                         || matches!(mode, ScopeMode::Failing | ScopeMode::Fails)
                         || (sequence.may_hide_earlier_error.get()
+                            && jsc_vm.may_be_reporting_for_js_thread()
                             && rejection.to_error().unwrap_or(rejection).encoded() != sequence.error_of_skip.get())
                     {
                         // mark errors in hooks as 'unhandled error between tests'

@@ -1,6 +1,6 @@
 use bun_aot::diagnostic_codes::Code;
 use bun_aot::diagnostics::log_diagnostic;
-use bun_aot::load::source_provider::{Failed, SourceFile};
+use bun_aot::load::source_provider::{FILE_NAMESPACE, Failed, SourceFile};
 use bun_aot::module_list::ModuleInput;
 use bun_ast::{Loader, Log, Target};
 use bun_core::strings;
@@ -121,7 +121,7 @@ fn create_embedded_file(
             &spell_folders_above_root(&dest_path),
         ),
     };
-    let output = OutputFile::init(Options {
+    let mut output = OutputFile::init(Options {
         data: OptionsData::Buffer {
             data: file.contents.into(),
         },
@@ -135,6 +135,11 @@ fn create_embedded_file(
         side: Some(Side::Client),
         ..Default::default()
     });
+    output.includes_database_log = with_log.is_some();
+    if file.namespace != FILE_NAMESPACE {
+        let name = [file.namespace, b":", file.path].concat();
+        output.plugin_module = Some(name.into());
+    }
     Ok((output, path))
 }
 
@@ -214,7 +219,7 @@ fn name_under_root(
 }
 
 /// With `_.._` for each `..` at the start: code that normalizes the path of an embedded file would leave the executable by a `..`.
-fn spell_folders_above_root(path: &[u8]) -> Vec<u8> {
+pub(super) fn spell_folders_above_root(path: &[u8]) -> Vec<u8> {
     let folders = strings::split(path, b"/");
     let levels = folders.take_while(|&folder| folder == b"..").count();
     let below = &path[path.len().min(3 * levels)..];
@@ -370,6 +375,7 @@ mod tests {
     fn name_of(path: &[u8], configure: impl FnOnce(&mut BundleOptions<'_>)) -> Vec<u8> {
         with_test_context(configure, |context| {
             let file = SourceFile {
+                namespace: FILE_NAMESPACE,
                 path,
                 contents: b"image",
                 loader: Loader::File,
@@ -396,6 +402,7 @@ mod tests {
             };
             with_test_context(configure, |context| {
                 let file = SourceFile {
+                    namespace: FILE_NAMESPACE,
                     path,
                     contents: b"addon",
                     loader: Loader::Napi,
@@ -476,6 +483,7 @@ mod tests {
         };
         with_test_context(configure, |context| {
             let file = |path: &'static [u8], contents: &'static [u8]| SourceFile {
+                namespace: FILE_NAMESPACE,
                 path,
                 contents,
                 loader: Loader::File,
@@ -571,6 +579,7 @@ mod tests {
                 let embedded = EmbeddedFiles::default();
                 let mut log = Log::init();
                 let image = SourceFile {
+                    namespace: FILE_NAMESPACE,
                     path: b"/project/m.png",
                     contents: b"m",
                     loader: Loader::File,
@@ -681,6 +690,7 @@ mod tests {
                     .iter()
                     .map(|&loader| {
                         let file = SourceFile {
+                            namespace: FILE_NAMESPACE,
                             path: b"/project/x.db",
                             contents: b"bytes",
                             loader,
@@ -721,6 +731,7 @@ mod tests {
             |context| {
                 let path = [&b"/project/"[..], &[b'a'; bun_paths::MAX_PATH_BYTES]].concat();
                 let file = SourceFile {
+                    namespace: FILE_NAMESPACE,
                     path: &path,
                     contents: b"bytes",
                     loader: Loader::File,
@@ -805,21 +816,25 @@ mod tests {
     fn push_order_does_not_change_list() {
         let mut sources = [
             SourceFile {
+                namespace: FILE_NAMESPACE,
                 path: b"/project/b.png",
                 contents: b"b",
                 loader: Loader::File,
             },
             SourceFile {
+                namespace: FILE_NAMESPACE,
                 path: b"/project/a.wasm",
                 contents: b"a",
                 loader: Loader::Wasm,
             },
             SourceFile {
+                namespace: FILE_NAMESPACE,
                 path: b"/project/x.db",
                 contents: b"x",
                 loader: Loader::File,
             },
             SourceFile {
+                namespace: FILE_NAMESPACE,
                 path: b"/project/x.db",
                 contents: b"x",
                 loader: Loader::SqliteEmbedded,

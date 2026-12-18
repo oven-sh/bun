@@ -319,7 +319,7 @@ impl RuntimeTranspilerStore {
             if fulfilled.is_err_and(|err| report_error_or_terminate(global, err).is_err())
                 || ((jobs.len() > 0 || self.has_held()) && drain().is_err())
             {
-                return jobs.for_each(|job| self.queue.push(job));
+                return jobs.for_each(|job| _ = self.queue.push(job));
             }
             if jobs.len() > 0 || self.has_held() {
                 self.finish_fetched();

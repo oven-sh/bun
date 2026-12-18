@@ -1,6 +1,6 @@
 import { dlopen, ptr } from "bun:ffi";
 import { describe, expect, test } from "bun:test";
-import { closeSync, existsSync, openSync, readSync, renameSync, writeSync } from "fs";
+import { closeSync, existsSync, constants as fsConstants, openSync, readSync, renameSync, writeSync } from "fs";
 import { bunEnv, bunExe, isLinux, isMacOS, isWindows, libcPathForDlopen, tempDir } from "harness";
 import { constants } from "os";
 import { join } from "path";
@@ -190,6 +190,53 @@ describe.skipIf(!isLinux)("EPOLLERR while Bun.file(fd).text() waits for a socket
     (await accepted.promise).terminate();
     await expect(text).rejects.toMatchObject({ syscall: "epoll_ctl" });
     expect(() => readSync(socket.fd, Buffer.alloc(1))).toThrow(expect.objectContaining({ code: "ECONNRESET" }));
+  });
+});
+
+describe.skipIf(!isLinux || !existsSync("/dev/pts/ptmx"))("a terminal that hangs up", () => {
+  const libc = () =>
+    dlopen(libcPathForDlopen(), {
+      unlockpt: { args: ["i32"], returns: "i32" },
+      ptsname: { args: ["i32"], returns: "cstring" },
+      dup: { args: ["i32"], returns: "i32" },
+      dup2: { args: ["i32", "i32"], returns: "i32" },
+    }).symbols;
+
+  function openTerminal() {
+    const flags = fsConstants.O_RDWR | fsConstants.O_NOCTTY;
+    const master = openSync("/dev/ptmx", flags);
+    expect(libc().unlockpt(master)).toBe(0);
+    const fd = openSync(String(libc().ptsname(master)), flags);
+    return { fd, master, [Symbol.dispose]: () => closeSync(fd) };
+  }
+
+  test("ends the read that waits", async () => {
+    const results = new Set<string>();
+    for (let i = 0; i < 20; i++) {
+      using terminal = openTerminal();
+      writeSync(terminal.master, "typed\n");
+      const text = Bun.file(terminal.fd).text();
+      await untilWatched(terminal.fd);
+      closeSync(terminal.master);
+      results.add(await text.catch(error => `rejected: ${error.code}`));
+    }
+    // What read() returns in the moment between close() and the hangup.
+    results.delete("rejected: EIO");
+    expect([...results]).toEqual(["typed\n"]);
+  });
+
+  test("does not start a read of the file that has taken its number", async () => {
+    using terminal = openTerminal();
+    writeSync(terminal.master, "typed\n");
+    const text = Bun.file(terminal.fd).text();
+    await untilWatched(terminal.fd);
+    const [duplicate, other] = [libc().dup(terminal.fd), openSync("/dev/null", "r")];
+    expect(libc().dup2(other, terminal.fd)).toBe(terminal.fd);
+    closeSync(terminal.master);
+    const result = await text.catch(error => `rejected: ${error.syscall}`);
+    closeSync(duplicate);
+    closeSync(other);
+    expect(result).toBe("rejected: epoll_ctl");
   });
 });
 

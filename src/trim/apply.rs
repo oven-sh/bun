@@ -55,7 +55,8 @@ pub fn apply_to_template(
         });
     }
     let mut editor = ImageEditor::open(executable)?;
-    if has_code {
+    // An executable that keeps the compiler is the template of what it compiles.
+    if has_code || !plan.removed().contains(Feature::AotCompiler) {
         editor.keep_room_for_code();
     }
     let format = editor.format();

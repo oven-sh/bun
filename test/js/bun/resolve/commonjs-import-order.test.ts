@@ -100,6 +100,89 @@ const programs: [title: string, files: Record<string, string>, printed: string][
     "a b",
   ],
   [
+    "one that two import() calls lead to",
+    {
+      "main.mjs": `await Promise.all([import("./first.mjs"), import("./second.mjs")]);`,
+      "first.mjs": `import "./slow.cjs"; import "./polyfill.cjs";`,
+      "second.mjs": `import "./polyfill.cjs"; import "./library.cjs";\n` + long,
+      "slow.cjs": says("slow") + long + long,
+      "polyfill.cjs": says("polyfill"),
+      "library.cjs": says("library"),
+    },
+    "slow polyfill library",
+  ],
+  [
+    "one that two import() calls lead to through an ES module",
+    {
+      "main.mjs": `await Promise.all([import("./first.mjs"), import("./second.mjs")]);`,
+      "first.mjs": `import "./slow.cjs"; import "./module.mjs";`,
+      "second.mjs": `import "./module.mjs"; import "./requires.cjs";\n` + long,
+      "module.mjs": `import "./polyfill.cjs";`,
+      "slow.cjs": says("slow") + long + long,
+      "polyfill.cjs": says("polyfill"),
+      "requires.cjs": `require("./library.cjs"); exports.value = 1;`,
+      "library.cjs": says("library"),
+    },
+    "slow polyfill library",
+  ],
+  [
+    "one that the second import() leads to without what the first has before it",
+    {
+      "main.mjs": `await Promise.all([import("./first.mjs"), import("./second.mjs")]);`,
+      "first.mjs": `import "./polyfill.cjs"; import "./library.cjs";`,
+      "second.mjs": `import "./library.cjs"; import "./last.cjs";\n` + long,
+      "polyfill.cjs": says("polyfill") + long + long,
+      "library.cjs": says("library"),
+      "last.cjs": says("last"),
+    },
+    "polyfill library last",
+  ],
+  [
+    "one that a CommonJS file import()s while the files behind it are transpiled",
+    {
+      "main.mjs": `import "./a.cjs"; import "./setup.cjs"; import "./b.cjs";`,
+      "a.cjs": says("a") + `import("./lazy.mjs");`,
+      "setup.cjs": says("setup") + long,
+      "b.cjs": says("b"),
+      "lazy.mjs": `import "./b.cjs";`,
+    },
+    "a setup b",
+  ],
+  [
+    "one that import() in a timer, nextTick() and then() leads to",
+    {
+      "main.mjs": `import "./a.cjs"; import "./setup.cjs"; import "./b.cjs";`,
+      "a.cjs":
+        says("a") +
+        `setTimeout(() => import("./lazy1.mjs")); process.nextTick(() => import("./lazy2.mjs")); Promise.resolve().then(() => import("./lazy3.mjs"));`,
+      "setup.cjs": says("setup") + long + long,
+      "b.cjs": says("b"),
+      "lazy1.mjs": `import "./b.cjs";`,
+      "lazy2.mjs": `import "./b.cjs";`,
+      "lazy3.mjs": `import "./b.cjs";`,
+    },
+    "a setup b",
+  ],
+  [
+    "behind an import() that fails",
+    {
+      "main.mjs": `await Promise.all([import("./first.mjs").catch(() => {}), import("./missing.mjs").catch(() => {}), import("./second.mjs")]);`,
+      "first.mjs": `import "./broken.mjs"; import "./polyfill.cjs"; import "./last.cjs";`,
+      "missing.mjs": `import "./not-there.cjs"; import "./polyfill.cjs";`,
+      "second.mjs":
+        `import "./polyfill.cjs"; import "./library.cjs";
+` + long,
+      "broken.mjs":
+        long +
+        `
+let let = ;`,
+      "polyfill.cjs": says("polyfill"),
+      "library.cjs": says("library"),
+      "last.cjs": `exports.value = 1;`,
+    },
+    "polyfill library",
+  ],
+  [
     "that require() others",
     {
       "main.mjs": `import "./a.cjs"; import "./b.cjs";`,

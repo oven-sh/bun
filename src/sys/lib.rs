@@ -6288,9 +6288,10 @@ pub fn write_nowait(fd: Fd, buf: &[u8]) -> Maybe<Option<usize>> {
 pub fn cut_to_written(fd: Fd, written: u64) {
     let size = (written & i64::MAX as u64) as i64;
     // Most files have the size already. Resizing one that has grown keeps the caller waiting on XFS until its data is on
-    // the disk. Where nothing was written the call is made anyway: it sets the time of the change, as `O_TRUNC` does.
+    // the disk. Where nothing was written the call is made anyway: it sets the time of the change, as `O_TRUNC` does. A file that is
+    // shorter was cut by somebody else since, and would get zeros at its end.
     #[cfg(unix)]
-    if size > 0 && fstat(fd).is_ok_and(|stat| stat.st_size == size) {
+    if size > 0 && fstat(fd).is_ok_and(|stat| stat.st_size <= size) {
         return;
     }
     let _ = ftruncate(fd, size);

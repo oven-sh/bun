@@ -8552,7 +8552,7 @@ impl Drop for CopyDest {
             return;
         };
         // As `sys::cut_to_written` does, which would ask for the size again.
-        if self.wrote == 0 || size != self.wrote {
+        if self.wrote == 0 || size > self.wrote {
             let _ = sys::ftruncate(dest, (self.wrote & i64::MAX as u64) as i64);
         }
         let _ = sys::fchmod(dest, self.mode);

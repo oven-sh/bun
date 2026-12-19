@@ -655,11 +655,11 @@ impl Transfer {
         }
     }
 
-    /// After the copy or its failure: the file can be longer than what was copied.
+    /// After a copy that ended early, the file can be longer than what was copied. After a whole one it isn't, and a cut could take
+    /// away what somebody else is writing.
     fn cut_destination(&self) {
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        if self.is_cut_afterwards
-            || (self.is_preallocated && self.remain > 0)
+        if ((self.is_cut_afterwards || self.is_preallocated) && self.remain > 0)
             || (self.opens_destination && self.syscall.is_none())
         {
             bun_sys::cut_to_written(self.destination.fd(), self.copied);

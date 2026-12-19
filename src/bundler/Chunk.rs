@@ -989,6 +989,8 @@ pub struct JavaScriptChunk {
     pub(crate) imports_from_other_chunks: ImportsFromOtherChunks,
     pub(crate) cross_chunk_prefix_stmts: Vec<Stmt>,
     pub(crate) cross_chunk_suffix_stmts: Vec<Stmt>,
+    /// See `find_early_wrapper_calls`: the wrapped files to run ahead of a range, by its file and first part.
+    pub(crate) early_wrapper_calls: bun_hash::FxHashMap<(IndexInt, u32), Vec<IndexInt>>,
 
     /// Indexes to CSS chunks. Currently this will only ever be zero or one
     /// items long, but smarter css chunking will allow multiple js entry points

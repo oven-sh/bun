@@ -63,6 +63,7 @@ pub use crate::linker_context::metafile_builder as MetafileBuilder;
 // do_step5 / create_exports_for_file are inherent methods on LinkerContext (see
 // `linker_context/doStep5.rs`), not free functions — no item re-export.
 pub(crate) use crate::linker_context::compute_cross_chunk_dependencies::compute_cross_chunk_dependencies;
+use crate::linker_context::find_early_wrapper_calls::find_early_wrapper_calls;
 pub(crate) use crate::linker_context::generate_chunks_in_parallel::generate_chunks_in_parallel;
 pub(crate) use crate::linker_context::rename_symbols_in_chunk::rename_symbols_in_chunk;
 
@@ -738,6 +739,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         }
 
         compute_cross_chunk_dependencies(self, &mut chunks)?;
+        find_early_wrapper_calls(self, &mut chunks)?;
 
         if FeatureFlags::HELP_CATCH_MEMORY_ISSUES {
             self.check_for_memory_corruption();

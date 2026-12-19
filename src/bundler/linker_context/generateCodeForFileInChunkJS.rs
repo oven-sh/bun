@@ -14,7 +14,7 @@ use crate::options::{Format as OutputFormat, Loader};
 use crate::{Chunk, Index, LinkerContext, Part, PartRange, WrapKind};
 
 use bun_ast::StoreRef;
-use bun_ast::{B, Binding, E, Expr, G, ImportRecord, Loc, Ref, S, Stmt};
+use bun_ast::{B, Binding, E, Expr, G, Loc, Ref, S, Stmt};
 
 use super::convert_stmts_for_chunk::convert_stmts_for_chunk;
 use super::convert_stmts_for_chunk_for_dev_server::{
@@ -22,25 +22,24 @@ use super::convert_stmts_for_chunk_for_dev_server::{
 };
 use super::find_all_imported_parts_in_js_order::LoadEffect;
 
-/// `require_foo();`, `init_foo();` or `await init_foo();` for a `wrapped_script`. Nothing else on its page calls it.
-fn call_of_wrapped_script(c: &LinkerContext, script: &ImportRecord) -> Option<Stmt> {
-    let script = c.wrapped_script(script)? as usize;
+/// `require_foo();`, `init_foo();` or `await init_foo();`
+fn call_of_wrapper(c: &LinkerContext, file: u32) -> Stmt {
     let loc = Loc::EMPTY;
     let call = E::Call {
-        target: Expr::init_identifier(c.graph.ast.items_wrapper_ref()[script], loc),
+        target: Expr::init_identifier(c.graph.ast.items_wrapper_ref()[file as usize], loc),
         ..Default::default()
     };
     let mut value = Expr::init(call, loc);
-    if c.graph.meta.items_flags()[script].is_async_or_has_async_dependency {
+    if c.graph.meta.items_flags()[file as usize].is_async_or_has_async_dependency {
         value = Expr::init(E::Await { value }, loc);
     }
-    Some(Stmt::alloc(
+    Stmt::alloc(
         S::SExpr {
             value,
             ..Default::default()
         },
         loc,
-    ))
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -388,6 +387,19 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
         stmts.inside_wrapper_suffix.clear();
     }
 
+    let range_start = (source_index as u32, part_range.part_index_begin);
+    if let Some(files) = chunk
+        .content
+        .javascript()
+        .early_wrapper_calls
+        .get(&range_start)
+    {
+        for &file in files {
+            let call = call_of_wrapper(c, file);
+            stmts.inside_wrapper_prefix.append_non_dependency(call);
+        }
+    }
+
     // Add all other parts in this chunk
     for (index_, part) in parts.iter().enumerate() {
         let index = part_range.part_index_begin + (index_ as u32);
@@ -409,9 +421,9 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
 
         if is_page {
             for &record_index in part.import_record_indices.slice() {
-                if let Some(call) =
-                    call_of_wrapped_script(c, &ast.import_records[record_index as usize])
-                {
+                // Nothing else on its page calls it.
+                if let Some(script) = c.wrapped_script(&ast.import_records[record_index as usize]) {
+                    let call = call_of_wrapper(c, script);
                     stmts.inside_wrapper_prefix.append_non_dependency(call);
                 }
             }

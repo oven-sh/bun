@@ -752,6 +752,12 @@ The renamed symbols are then used during final code generation to produce output
 - Handles dynamic imports across chunks
 - Manages chunk metadata for dependency resolution
 
+#### `findEarlyWrapperCalls.rs`
+
+**Purpose**: Makes a shared chunk call a wrapper that it holds (`require_foo()`, `init_foo()`) ahead of its unwrapped files, where every entry point that loads the chunk runs the wrapped file next.
+
+A wrapped file runs where its importer calls it, but an unwrapped file of a shared chunk runs when that chunk loads, ahead of the importer. The added call overtakes nothing that the source runs before it, and changes no chunk's files or imports.
+
 #### `findAllImportedPartsInJSOrder.rs`
 
 **Purpose**: Determines the order of parts within JavaScript chunks.

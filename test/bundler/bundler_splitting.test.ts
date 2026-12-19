@@ -156,6 +156,137 @@ describe("bundler", () => {
     },
   });
 
+  describe("a wrapped file in a shared chunk", () => {
+    const both = `import "./polyfill.cjs"; import "./lib.js";`;
+    /** `stdout`: what each entry point prints. */
+    function runs(
+      name: string,
+      files: Record<string, string>,
+      stdout: Record<string, string>,
+      options: Partial<BundlerTestInput> = {},
+    ) {
+      itBundled(`splitting/SharedWrapper${name}`, {
+        files: {
+          ...files,
+          "/polyfill.cjs": `console.log("polyfill"); module.exports = {};`,
+          "/other.cjs": `console.log("other"); module.exports = {};`,
+          "/lib.js": `console.log("lib");`,
+          "/own.js": `console.log("own");`,
+        },
+        entryPoints: Object.keys(stdout).map(entry => `/${entry}.js`),
+        splitting: true,
+        outdir: "/out",
+        run: Object.entries(stdout).map(([entry, words]) => ({
+          file: `/out/${entry}.js`,
+          stdout: words.replaceAll(" ", "\n"),
+        })),
+        ...options,
+      });
+    }
+
+    runs("RunsFirstWithLazyFile", { "/a.js": `${both} import("./b.js");`, "/b.js": both }, { a: "polyfill lib" });
+    runs(
+      "RunsFirstWithTwoEntryPoints",
+      { "/a.js": `import "./other.cjs"; ${both}`, "/b.js": `import "./other.cjs"; ${both}` },
+      { a: "other polyfill lib", b: "other polyfill lib" },
+      { minifyIdentifiers: true, minifySyntax: true },
+    );
+    runs(
+      "RunsBetweenSharedFiles",
+      { "/a.js": `import "./own.js"; ${both}`, "/b.js": `import "./own.js"; ${both}` },
+      { a: "own polyfill lib", b: "own polyfill lib" },
+    );
+    runs(
+      "OfESModuleRunsFirst",
+      {
+        "/a.js": `import "./setup.js"; import "./lib.js"; globalThis.load = () => require("./setup.js");`,
+        "/b.js": `import "./setup.js"; import "./lib.js";`,
+        "/setup.js": `console.log("setup"); export {};`,
+      },
+      { a: "setup lib", b: "setup lib" },
+    );
+    runs(
+      "IgnoresOrderOfLaterLoad",
+      { "/a.js": `${both} import("./b.js");`, "/b.js": `import "./lib.js"; import "./polyfill.cjs";` },
+      { a: "polyfill lib" },
+    );
+    runs(
+      "RunsFirstInLazyRoutes",
+      {
+        "/a.js": `import "./other.cjs"; import("./b.js").then(() => import("./c.js"));`,
+        "/b.js": `import "./other.cjs"; ${both}`,
+        "/c.js": `import "./other.cjs"; ${both}`,
+      },
+      { a: "other polyfill lib" },
+    );
+    runs(
+      "StaysLazyForOneEntryPoint",
+      {
+        "/a.js": both,
+        "/b.js": `import "./lib.js"; globalThis.load = () => require("./polyfill.cjs");`,
+      },
+      { b: "lib" },
+      { entryPoints: ["/a.js", "/b.js"] },
+    );
+    runs(
+      "RunsFirstBehindJSON",
+      {
+        "/a.js": `import data from "./data.json"; ${both} globalThis.data = data;`,
+        "/b.js": both,
+        "/data.json": `{ "a": [{}] }`,
+      },
+      { a: "polyfill lib", b: "polyfill lib" },
+    );
+
+    // These say nothing about where the shared file runs: https://github.com/oven-sh/bun/issues/50184
+    const quiet = `import "./polyfill.cjs"; import "./quiet.js";`;
+    const shared = { "/b.js": quiet, "/quiet.js": `globalThis.quiet = 1;` };
+    runs(
+      "StaysBehindOwnFile",
+      { "/a.js": `import "./own.js"; ${quiet}`, ...shared },
+      { a: "own polyfill", b: "polyfill" },
+    );
+    runs(
+      "StaysBehindExternalModule",
+      { "/a.js": `import "ext"; ${quiet}`, ...shared },
+      { a: "ext polyfill", b: "polyfill" },
+      {
+        external: ["ext"],
+        runtimeFiles: { "/node_modules/ext/index.js": `console.log("ext"); export {};` },
+      },
+    );
+    runs(
+      "StaysBehindChunkThatAwaits",
+      {
+        "/a.js": `import "./wait.js"; import "./own.js"; ${quiet}`,
+        "/c.js": `import "./wait.js"; import "./own.js";`,
+        "/wait.js": `await 0;`,
+        ...shared,
+      },
+      { a: "own polyfill", b: "polyfill", c: "own" },
+    );
+    runs(
+      "WithSplitRequireRunsAfterItsChunk",
+      {
+        "/a.js": `import "./loader.cjs"; import "./quiet.js";`,
+        "/b.js": `import "./loader.cjs"; import "./quiet.js";`,
+        "/quiet.js": shared["/quiet.js"],
+        "/loader.cjs": `console.log(require("./value.js").value); module.exports = {};`,
+        "/value.js": `export const value = "value";`,
+      },
+      { a: "value", b: "value" },
+      {
+        target: "bun",
+        onAfterBundle(api) {
+          const callers = readdirSync(api.outdir).filter(file =>
+            api.readFile(`/out/${file}`).includes("require_loader()"),
+          );
+          expect(callers.sort()).toEqual(["a.js", "b.js"]);
+        },
+      },
+    );
+  });
+
   itBundled("splitting/DynamicImportChainWithCSS", {
     files: {
       "/entry.js": `

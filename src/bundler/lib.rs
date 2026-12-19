@@ -211,6 +211,9 @@ pub mod linker_context {
     #[path = "computeCrossChunkDependencies.rs"]
     pub mod compute_cross_chunk_dependencies;
 
+    #[path = "findEarlyWrapperCalls.rs"]
+    pub(crate) mod find_early_wrapper_calls;
+
     #[path = "convertStmtsForChunk.rs"]
     pub(crate) mod convert_stmts_for_chunk;
 

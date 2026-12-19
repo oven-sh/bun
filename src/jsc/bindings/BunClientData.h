@@ -20,7 +20,7 @@ namespace Bun {
 // A TerminationException that has unwound past the outermost script frame (!vm.isEntered()) is the VM's stop arriving
 // at native code that keeps running: take it off the VM, reset JSC's request flag as an entry-scope exit would, forbid
 // execution (WebCore's forbidExecution() at the same point). Beneath script it stays pending for JSC to unwind. True if
-// taken. bindings.cpp.
+// taken. Where `testEnvironmentCloseLimit` requested it, only the turn of the event loop ends. bindings.cpp.
 bool takeTerminationOutsideScript(JSC::VM&, JSC::TopExceptionScope&);
 }
 extern "C" bool Bun__VM__takeTerminationOutsideScript(JSC::JSGlobalObject*);
@@ -72,6 +72,7 @@ class DOMWrapperWorld;
 #include <wtf/RefPtr.h>
 #include <wtf/UniqueRef.h>
 #include <JavaScriptCore/IsoHeapCellType.h>
+#include <JavaScriptCore/TerminationDeadline.h>
 #include <JavaScriptCore/WeakInlines.h>
 #include <wtf/StdLibExtras.h>
 #include <wtf/WeakHashSet.h>
@@ -257,6 +258,9 @@ public:
 
     // `bun test --isolate` loads DOM packages into this global, which outlives the test files. gcProtect'ed for the VM's life.
     JSC::JSGlobalObject* testEnvironmentRealm { nullptr };
+    // While `bun test` waits for a window to close. TestEnvironment.cpp.
+    RefPtr<JSC::TerminationDeadline> testEnvironmentCloseLimit;
+    bool didTestEnvironmentCloseLimitEndTurn { false };
 
     // Idle full collections GarbageCollectionController requested that have not finished (see
     // Bun__JSC_onBeforeWait). Counted up on the JS thread, down at the end of each one's end phase, on either thread.

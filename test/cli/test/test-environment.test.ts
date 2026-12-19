@@ -1578,8 +1578,22 @@ describe.concurrent("test environment", () => {
         import { test } from "bun:test";
         test("jsdom", () => console.log(typeof document), 60_000);`,
       "2.test.js": `
-        import { test } from "bun:test";
-        test("node", () => console.log(typeof document), 60_000);`,
+        import { expect, test } from "bun:test";
+        test("node", () => console.log(typeof document), 60_000);
+        test("the event loop", async () => {
+          const order = [];
+          await new Promise(resolve => {
+            setImmediate(() => {
+              order.push("immediate");
+              Promise.resolve().then(() => order.push("microtask"));
+            });
+            setImmediate(() => {
+              order.push("next immediate");
+              resolve();
+            });
+          });
+          expect(order).toEqual(["immediate", "microtask", "next immediate"]);
+        }, 60_000);`,
     });
 
     test.each([
@@ -1598,11 +1612,106 @@ describe.concurrent("test environment", () => {
         ["--timeout=50"],
         ["error: The test environment did not finish closing within 50ms"],
       ],
+      [
+        "after --timeout while promises start each other again",
+        `() => {
+          const again = () => Promise.resolve().then(again);
+          again();
+          return new Promise(resolve => setTimeout(resolve, 1));
+        }`,
+        ["--timeout=50"],
+        ["error: The test environment did not finish closing within 50ms"],
+      ],
+      [
+        "after --timeout while promises start each other again in an immediate",
+        `() => {
+          const again = () => Promise.resolve().then(again);
+          setImmediate(again);
+          return new Promise(resolve => setTimeout(resolve, 1));
+        }`,
+        ["--timeout=50"],
+        ["error: The test environment did not finish closing within 50ms"],
+      ],
+      [
+        "after --timeout, without the finally block of an async function that never ends",
+        `() => {
+          (async () => {
+            try {
+              for (;;) await null;
+            } finally {
+              console.log("finally");
+            }
+          })();
+          return new Promise(resolve => setTimeout(resolve, 1));
+        }`,
+        ["--timeout=50"],
+        ["error: The test environment did not finish closing within 50ms"],
+      ],
     ])("%s", async (_, close, flags, error) => {
       using dir = tempDir("test-environment", files(close));
       const { stdout, stderr, exitCode } = await bunTest(String(dir), "--isolate", ...flags);
       expect(stderr).toContain(errorBetweenTests(...error));
       expect(stdout.filter(line => !line.startsWith("open "))).toEqual(["object", "undefined"]);
+      expect(summary(stderr)).toEqual(["3 pass", "0 fail", "1 error"]);
+      expect(exitCode).toBe(1);
+    });
+  });
+
+  test("a window that closes a little after the time limit is no error if nothing happened before", async () => {
+    using dir = tempDir("test-environment", {
+      ...fakePackages,
+      "node_modules/jsdom/index.js": `${fakePackages["node_modules/jsdom/index.js"]}
+        const { JSDOM } = exports;
+        exports.JSDOM = class extends JSDOM {
+          constructor(...args) {
+            super(...args);
+            this.window.close = () => new Promise(resolve => setTimeout(resolve, 100));
+          }
+        };`,
+      "1.test.js": `// ${VITEST} jsdom
+        import { test } from "bun:test";
+        test("jsdom", () => {}, 60_000);`,
+    });
+    const { stderr, exitCode } = await bunTest(String(dir), "--isolate", "--timeout=50");
+    expect(summary(stderr)).toEqual(["1 pass", "0 fail"]);
+    expect(exitCode).toBe(0);
+  });
+
+  describe.each(["--isolate", "--isolate=modules", "--parallel=2"])("%s, after the time limit for closing", flag => {
+    test.each([
+      ["ticks and promises", `const again = () => process.nextTick(() => Promise.resolve().then(again)); again();`],
+      ["several immediates", `for (let i = 0; i < 3; i++) setImmediate(() => { for (;;); });`],
+    ])("the next file runs without what the last one left: %s", async (_, leftBehind) => {
+      using dir = tempDir("test-environment", {
+        ...fakePackages,
+        "node_modules/jsdom/index.js": `${fakePackages["node_modules/jsdom/index.js"]}
+          const { JSDOM } = exports;
+          exports.JSDOM = class extends JSDOM {
+            constructor(...args) {
+              super(...args);
+              const { document } = this.window;
+              this.window.close = () => {
+                document.leftBehind();
+                return new Promise(resolve => setTimeout(resolve, 1));
+              };
+            }
+          };`,
+        "1.test.js": `// ${VITEST} jsdom
+          import { test } from "bun:test";
+          test("jsdom", () => {
+            document.leftBehind = () => { ${leftBehind} };
+          }, 60_000);`,
+        "2.test.js": `
+          import { expect, test } from "bun:test";
+          test("node", async () => {
+            expect(typeof document).toBe("undefined");
+            await new Promise(resolve => process.nextTick(resolve));
+            await new Promise(resolve => setImmediate(resolve));
+            await Bun.sleep(1);
+          }, 60_000);`,
+      });
+      const { stderr, exitCode } = await bunTest(String(dir), flag, "--timeout=50");
+      expect(stderr).toContain("error: The test environment did not finish closing within 50ms");
       expect(summary(stderr)).toEqual(["2 pass", "0 fail", "1 error"]);
       expect(exitCode).toBe(1);
     });

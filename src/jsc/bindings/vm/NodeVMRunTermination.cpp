@@ -79,8 +79,9 @@ void NodeVMRunTermination::finish(ThrowScope& scope)
 
     // A run this one is nested in may have been cut short as well by now (its own deadline); its request went
     // with ours, so make it again — after building the error above, which a pending trap would have cut short.
-    // That error is then just what the enclosing script sees while it unwinds.
-    if (enclosingRunCutShort())
+    // That error is then just what the enclosing script sees while it unwinds. The same goes for `bun test`'s limit for closing a window.
+    auto& closeLimit = WebCore::clientData(vm)->testEnvironmentCloseLimit;
+    if (enclosingRunCutShort() || (closeLimit && closeLimit->didFire()))
         vm.notifyNeedTermination();
 }
 

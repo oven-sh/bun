@@ -289,21 +289,33 @@ fn teardown(vm: &VirtualMachine, function: &Strong) {
             };
             let _protected = result.protected();
             promise.set_handled(global.vm());
-            // Same time limit as a hook. No timer is armed for it, so it's only checked when the event loop wakes up.
+            // Same time limit as a hook. No timer is armed for it, so it's only checked when the event loop wakes up, or
+            // when it has ended a turn that would never end. Not under a debugger, which can pause the turn. A window that
+            // closes a little later than the limit, with nothing to wake the loop up before, is closed in time.
             let timeout = Jest::runner().map_or(0, |runner| runner.default_timeout_ms);
             let deadline = Timespec::ms_from_now(TimespecMockMode::ForceRealTime, timeout.into());
+            let ends_turn = timeout != 0 && !vm.is_inspector_enabled();
+            if ends_turn {
+                const GRACE_MS: u32 = 1000;
+                bun_jsc::cpp::Bun__TestEnvironment__startCloseLimit(
+                    global,
+                    timeout.saturating_add(GRACE_MS),
+                );
+            }
             let waited = vm.event_loop().wait_at_top_level(|| {
                 promise.status() != js_promise::Status::Pending
                     || (timeout != 0
                         && Timespec::now(TimespecMockMode::ForceRealTime).greater(&deadline))
             });
-            if let Err(nothing_left @ TopLevelWaitError::NothingLeft) = waited {
-                global.create_error_instance(format_args!(
-                    "The test environment never finished closing\nnote: {nothing_left}"
-                ))
-            } else if waited.is_ok() && promise.status() == js_promise::Status::Pending {
+            let has_ended_turn =
+                ends_turn && bun_jsc::cpp::Bun__TestEnvironment__endCloseLimit(global);
+            if has_ended_turn || waited.is_ok() && promise.status() == js_promise::Status::Pending {
                 global.create_error_instance(format_args!(
                     "The test environment did not finish closing within {timeout}ms"
+                ))
+            } else if let Err(nothing_left @ TopLevelWaitError::NothingLeft) = waited {
+                global.create_error_instance(format_args!(
+                    "The test environment never finished closing\nnote: {nothing_left}"
                 ))
             } else if promise.status() == js_promise::Status::Rejected {
                 promise.result(global.vm())

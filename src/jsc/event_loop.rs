@@ -437,9 +437,9 @@ impl EventLoop {
             Ok(())
         };
 
-        // On the error path, `entered_event_loop_count` is intentionally NOT
-        // decremented.
-        if result.is_ok() {
+        // `entered_event_loop_count` is intentionally NOT decremented when the VM stops. The time limit for closing a
+        // window in `bun test` ends only this turn.
+        if result.is_ok() || self.vm_ref().script_allowed() {
             self.entered_event_loop_count.update(|count| count - 1);
         }
         result

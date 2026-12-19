@@ -212,6 +212,31 @@ fn is_instance_field(prop: &Property) -> bool {
         && (prop.flags).is_disjoint(Flags::Property::IsMethod | Flags::Property::IsStatic)
 }
 
+/// With `useDefineForClassFields: false`, `static x: T` only declares a type.
+pub(crate) fn remove_static_fields_without_value(class: &mut G::Class) {
+    let properties = class.properties.slice_mut();
+    let mut end = 0;
+    for i in 0..properties.len() {
+        let prop = &properties[i];
+        let is_removed = prop.kind == PropertyKind::Normal
+            && prop.flags.contains(Flags::Property::IsStatic)
+            && !prop.flags.contains(Flags::Property::IsMethod)
+            && prop.initializer.is_none()
+            && prop.ts_decorators.is_empty()
+            && prop.key.is_some_and(|key| {
+                matches!(
+                    key.data,
+                    ExprData::EString(_) | ExprData::ENumber(_) | ExprData::EBigInt(_)
+                )
+            });
+        if !is_removed {
+            properties.swap(end, i);
+            end += 1;
+        }
+    }
+    class.properties.truncate(end);
+}
+
 fn has_computed_instance_field(class: &G::Class) -> bool {
     let is_literal = |key: Expr| matches!(key.data, ExprData::EString(_) | ExprData::ENumber(_));
     class.properties.iter().any(|prop| {

@@ -4071,6 +4071,17 @@ impl<'a> Transfer<'_, 'a, '_> {
                             ]
                             .concat(),
                         );
+                    } else if member.kind == MemberKind::Property
+                        && !output_members.contains_key(&(index as u32, syntax.member_key(member)))
+                        && member.flags.contains(Flags::STATIC)
+                        && member.key.name().is_some()
+                        && member.init.is_none()
+                        && !(member.modifiers.iter())
+                            .any(|it| matches!(file[it].kind, ModifierKind::Decorator(_)))
+                    {
+                        let text = module.text(member.start, member.loc.end);
+                        let text = text.strip_suffix(b";").unwrap_or(&text);
+                        add(place, &[&b"declare "[..], text, b";"].concat());
                     }
                     let Some(constructor) = member
                         .func

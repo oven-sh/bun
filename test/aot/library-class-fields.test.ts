@@ -103,3 +103,26 @@ describe.concurrent("the classes of a library", () => {
     expect(await spawned(app, join(app, isWindows ? "app.exe" : "app"))).toEqual(said);
   });
 });
+
+test.concurrent("a static field without a value keeps its declaration in a library", async () => {
+  using dir = tempDir("aot-library-static-fields", {
+    "package.json": files["library/package.json"],
+    "tsconfig.json": JSON.stringify({
+      compilerOptions: { ...compilerOptions, strict: false, useDefineForClassFields: false },
+    }),
+    "src/index.ts": `export class Single {
+  static instance;
+  static count: number;
+  static get(): unknown {
+    return [Single.instance, Single.count];
+  }
+}
+`,
+  });
+  expect(await spawned(String(dir), bunExe(), "build", "--library", "src/index.ts")).toMatchObject({
+    stderr: "",
+    exitCode: 0,
+  });
+  const typed = readFileSync(join(String(dir), "dist/index.aot.ts"), "utf8");
+  expect(typed.match(/declare static .*/g)).toEqual(["declare static instance;", "declare static count: number;"]);
+});

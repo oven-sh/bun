@@ -247,6 +247,20 @@ describe("tsconfig compilerOptions.useDefineForClassFields", () => {
   `;
   test.concurrent.each([
     [
+      "a static field without a value is not created",
+      `class Parent { static table = "inherited"; }
+       class A extends Parent { static table: string; static name: string; static "b"?: 1; static 0; static ["c"]; static d = undefined; }
+       class B { @(() => {}) method() {} static a; }
+       log.push(Object.keys(A), A.table, A.name, Object.keys(B), Object.keys(class { static a; }));`,
+      [["d"], "inherited", "A", [], []],
+    ],
+    [
+      "a static field without a value keeps its private name, its accessor, its decorator and its computed key",
+      `class A { static #a; static accessor b; @(() => () => 1) static c; static [key("d")]; static has = #a in this; }
+       log.push(A.has, "b" in A, A.c);`,
+      ["key d", true, true, 1],
+    ],
+    [
       "a static field names its function",
       `class A extends Base { static arrow = () => {}; static NotFound = class extends Error {}; static [key("b")] = function () {}; }
        log.push(A.arrow.name, A.NotFound.name, A.b.name);`,
@@ -410,7 +424,7 @@ describe("tsconfig compilerOptions.useDefineForClassFields", () => {
         export {};
       `,
     });
-    const stdout = JSON.stringify(["set 1", {}, ["a", "b"], "[object Tagged]", { a: 3 }, { a: 4 }]) + "\n";
+    const stdout = JSON.stringify(["set 1", {}, ["a"], "[object Tagged]", { a: 3 }, { a: 4 }]) + "\n";
     expect(await run(String(dir))).toEqual({ stdout, stderr: "", exitCode: 0 });
   });
 

@@ -1160,6 +1160,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         self.visit_ts_decorators(class.ts_decorators);
 
+        if TYPESCRIPT && !self.options.use_define_for_class_fields {
+            lower_class::remove_static_fields_without_value(class);
+        }
         let mut lowering = LowerClassContext::new(
             self,
             class,

@@ -357,6 +357,25 @@ fn plan_elements(
     }
 }
 
+/// Follows `remove_static_fields_without_value` of the transpiler.
+fn remove_static_fields_without_value(hir: &hir::File<'_>, plan: &mut ClassPlan) {
+    let has_literal_key = |member: MemberId| match hir.runtime_member_key(member) {
+        PropKey::Name(_) => true,
+        PropKey::Computed(key) => matches!(
+            hir[hir.skip_type_assertions(key)].kind,
+            ExprKind::String(_) | ExprKind::Number(_) | ExprKind::BigInt(_)
+        ),
+        PropKey::None | PropKey::Private(_) => false,
+    };
+    plan.static_elements.retain(|element| match *element {
+        ClassElement::Field {
+            member,
+            value: FieldValue::Undefined,
+        } => !has_literal_key(member),
+        _ => true,
+    });
+}
+
 fn plan_initializer_call(plan: &mut ClassPlan) {
     let has_defined_field = plan.instance_elements.iter().any(|element| {
         matches!(
@@ -411,8 +430,9 @@ pub(super) fn plan_class(
     class: ClassId,
 ) -> ClassPlan {
     let transform = compute_class_transform(hir, bound, class);
-    let is_asked_to_assign = hir.has_typescript_semantics()
-        && compiled.settings.use_define_for_class_fields == Some(false)
+    let is_define_turned_off = hir.has_typescript_semantics()
+        && compiled.settings.use_define_for_class_fields == Some(false);
+    let is_asked_to_assign = is_define_turned_off
         && transform != ClassTransform::Standard
         && (hir.legacy_decorators
             || !runtime_members(hir, class)
@@ -463,6 +483,9 @@ pub(super) fn plan_class(
             let lists = decorators::plan_decorations(hir, class, &mut plan);
             plan_elements(hir, bound, class, &lists, declares, &mut plan);
         }
+    }
+    if is_define_turned_off {
+        remove_static_fields_without_value(hir, &mut plan);
     }
     plan_initializer_call(&mut plan);
     plan

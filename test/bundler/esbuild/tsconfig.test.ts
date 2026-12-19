@@ -1704,6 +1704,17 @@ describe("bundler", () => {
     });
   }
 
+  for (const useDefineForClassFields of [false, true]) {
+    itBundled(`tsconfig/StaticFieldWithoutValue${useDefineForClassFields ? "Define" : "Assign"}`, {
+      files: {
+        "/entry.ts": `import { B } from "./b.js"; class A { static y }; console.log("y" in A, "y" in B)`,
+        "/b.js": `export class B { static y }`,
+        "/tsconfig.json": JSON.stringify(options({ useDefineForClassFields })),
+      },
+      run: { stdout: `${useDefineForClassFields} true` },
+    });
+  }
+
   for (const [name, compilerOptions, isStrict] of [
     ["AlwaysStrictFalse", { alwaysStrict: false }, false],
     ["AlwaysStrictTrue", { alwaysStrict: true }, true],

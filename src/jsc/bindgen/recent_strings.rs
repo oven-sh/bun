@@ -26,6 +26,9 @@ pub(crate) struct RecentStrings {
 }
 
 impl RecentStrings {
+    /// The strings of a longer list displace each other before they are read again.
+    pub(crate) const MAX_USEFUL_PAIRS: usize = CAPACITY / 8;
+
     #[cold]
     fn new() -> Box<Self> {
         Box::new(Self {
@@ -80,6 +83,14 @@ pub(crate) struct StringReuse<'h, 'a> {
 
 impl<'a> JsHeap<'a> {
     #[inline]
+    pub(crate) fn adopt_compact_string(&self, string: CompactString) -> JsLocal<'a, JSString> {
+        match string.into_allocated() {
+            Ok(string) => self.adopt_string(string),
+            Err(inline) => self.create_latin1_string(inline.latin1()),
+        }
+    }
+
+    #[inline]
     pub(crate) fn recent_strings(&self) -> StringReuse<'_, 'a> {
         let recent = &self.global_object().bun_vm().rare_data().recent_strings;
         let recent = recent.get_or_init(RecentStrings::new);
@@ -105,9 +116,15 @@ impl<'a> StringReuse<'_, 'a> {
         string: &CompactString,
         role: StringRole,
     ) -> Result<JsLocal<'a, JSString>, usize> {
+        // A string that is used as a property key takes the storage of an equal key, of either width.
+        let is_8bit =
+            |it: &JsLocal<'a, JSString>| it.resolved(self.heap).is_some_and(|it| it.is_8bit());
         let string: &WTFStringImplStruct = match string.get() {
             CompactRef::Inline(inline) => {
-                return self.get(inline.bits()).ok_or_else(|| inline.bits());
+                return self
+                    .get(inline.bits())
+                    .filter(is_8bit)
+                    .ok_or_else(|| inline.bits());
             }
             CompactRef::Allocated(string) => string,
         };
@@ -122,15 +139,15 @@ impl<'a> StringReuse<'_, 'a> {
         let theirs = found.resolved(self.heap).ok_or(key)?;
         // A substring from another list would keep what it is a part of.
         let is_same = core::ptr::eq(&raw const *theirs, string)
-            || (hash.is_some() && found.owns_its_characters() && theirs.eq_code_units(string));
+            || (hash.is_some()
+                && is_8bit(&found)
+                && found.owns_its_characters()
+                && theirs.eq_code_units(string));
         if is_same { Ok(found) } else { Err(key) }
     }
 
     fn create(self, key: usize, string: CompactString) -> JsLocal<'a, JSString> {
-        let created = match string.into_allocated() {
-            Ok(string) => self.heap.adopt_string(string),
-            Err(inline) => self.heap.create_latin1_string(inline.latin1()),
-        };
+        let created = self.heap.adopt_compact_string(string);
         self.recent.entry(key).set((key, created.0));
         created
     }
@@ -152,6 +169,7 @@ impl<'a> StringReuse<'_, 'a> {
         }
     }
 
+    #[inline]
     pub(crate) fn adopt(self, string: CompactString) -> JsLocal<'a, JSString> {
         (self.find(&string, StringRole::Value)).unwrap_or_else(|key| self.create(key, string))
     }

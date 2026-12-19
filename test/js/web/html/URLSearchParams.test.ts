@@ -640,13 +640,29 @@ describe("parsed names and values", () => {
   });
 
   it.each([edenGC, fullGC])("can be read again after a collection: %p", collect => {
-    const query = Array.from({ length: 100 }, (_, i) => `k${i}=v${i}&long_name_${i}=long_value_${i}`).join("&");
+    const query = Array.from({ length: 30 }, (_, i) => `k${i}=v${i}&long_name_${i}=long_value_${i}`).join("&");
     const params = new URLSearchParams(query);
     for (let round = 0; round < 4; round++) {
       expect(Array.from(params, pair => pair.join("=")).join("&")).toBe(query);
       collect();
       // These take the cells of the dead strings.
       for (let i = 0; i < 1000; i++) letters.toUpperCase();
+    }
+  });
+
+  it.each([64, 65])("are found after each way to read %i of them", length => {
+    const pairs = Array.from({ length }, (_, i): [string, string] => [`k${i}`, `${i}`]);
+    for (const read of [
+      (params: URLSearchParams) => [...params],
+      (params: URLSearchParams) => Object.entries(params.toJSON()),
+      (params: URLSearchParams) => Array.from(params.keys(), name => [name, ...params.getAll(name)]),
+      (params: URLSearchParams) => Array.from(params.values(), value => [`k${value}`, value]),
+    ]) {
+      const parsed = new URLSearchParams(pairs.map(pair => pair.join("=")).join("&"));
+      for (const params of [new URLSearchParams(parsed), parsed]) {
+        expect(read(params)).toEqual(pairs);
+        expect(pairs.filter(pair => !params.has(...pair))).toEqual([]);
+      }
     }
   });
 

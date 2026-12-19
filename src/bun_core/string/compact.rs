@@ -148,6 +148,30 @@ impl CompactString {
         (self.into_allocated()).or_else(|it| WTFString::try_from_latin1(it.latin1()))
     }
 
+    /// So that each JS string that is made of it has the same characters. A VM has the shortest already.
+    #[inline]
+    pub fn allocate(&mut self) {
+        if let CompactRef::Inline(inline) = self.get()
+            && inline.latin1().len() > 1
+            && let Ok(string) = WTFString::try_from_latin1(inline.latin1())
+        {
+            *self = string.into();
+        }
+    }
+
+    /// It takes no ref on a string that a VM has already.
+    #[inline]
+    pub fn clone_for_js(&self) -> Self {
+        if let CompactRef::Allocated(string) = self.get()
+            && string.length() <= 1
+            && string.is_8bit()
+            && let Some(inline) = InlineString::from_latin1(string.latin1_slice())
+        {
+            return inline.into();
+        }
+        self.clone()
+    }
+
     #[inline]
     pub fn to_encoded_slice(&self) -> EncodedSlice<'_> {
         match self.get() {

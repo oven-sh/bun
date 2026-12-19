@@ -318,6 +318,13 @@ fn output_for_chunk<'c>(
             .iter()
             .map(|alias| &**alias)
             .collect();
+        if LinkerContext::chunk_default_export_is_namespace(
+            c.graph.meta.items_flags()[source_index as usize],
+            c.graph.ast.items_flags()[source_index as usize],
+        ) && !output.exports.contains(&&b"default"[..])
+        {
+            output.exports.push(b"default");
+        }
         output.entry_point = input_path(c, source_index);
     }
     if let ChunkContent::Javascript(js) = &chunk.content {

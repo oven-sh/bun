@@ -85,6 +85,17 @@ describe.concurrent("bun build --library with JavaScript sources", () => {
     });
   });
 
+  test("--format=esm: a CommonJS entry point exports only the names that its types declare", async () => {
+    using dir = tempDir("library-commonjs-to-esm", {
+      "package.json": JSON.stringify({ name: "one", version: "1.0.0", main: "index.js" }),
+      "index.js": `exports.one = 1;`,
+    });
+    const built = await bun(String(dir), "build", "--library", "--format=esm");
+    expect(built.stderr).toBe("");
+    expect(built.exitCode).toBe(0);
+    expect({ ...(await import(join(String(dir), "dist/index.js"))) }).toEqual({ one: 1 });
+  });
+
   test("--format=cjs: CommonJS sources stay CommonJS", async () => {
     using dir = tempDir("library-commonjs", {
       "library/package.json": JSON.stringify({ name: "twice", version: "1.0.0", main: "index.js" }),

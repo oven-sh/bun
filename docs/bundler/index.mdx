@@ -430,6 +430,15 @@ The default format. Supports ES Module syntax, including top-level await and `im
 
 To use ES Module syntax in browsers, set `format` to `"esm"` and load the bundle with a `<script type="module">` tag.
 
+The default export of a CommonJS entrypoint is its `module.exports`. When Bun can turn the entrypoint's `exports.x = ...` assignments into ES module exports, the bundle exports those names, and the default export is an object that reads and assigns them. Bun doesn't add that object for an entrypoint that:
+
+- assigns `exports.default`, which becomes the default export
+- assigns `exports.fetch` or `exports.app`, because running the bundle with `bun` would [start a server](/runtime/http/server#export-default-syntax)
+- also uses ES module syntax
+- is built with [`dts`](#dts) or `--library`
+
+With `splitting`, an `import()` of the entrypoint can still add it.
+
 #### format: "cjs" - CommonJS
 
 To build a CommonJS module, set `format` to `"cjs"`. When you choose `"cjs"`, the default target changes from `"browser"` (esm) to `"node"` (cjs). CommonJS modules transpiled with `format: "cjs"`, `target: "node"` run in both Bun and Node.js (assuming both support the APIs in use).

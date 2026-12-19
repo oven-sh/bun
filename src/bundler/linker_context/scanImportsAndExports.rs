@@ -395,6 +395,21 @@ pub(crate) fn scan_imports_and_exports(
                 }
             }
 
+            // The default export of a CommonJS entry point is `module.exports`, lifted or not.
+            let exports = &ast.named_exports[id];
+            if entry_point_kinds[id] == EntryPoint::Kind::UserSpecified
+                && ast.flags[id].contains(AstFlags::COMMONJS_LIFTED_TO_ESM)
+                && exports.count() > 0
+                && !exports.contains(b"default")
+                // Bun would pass it to `Bun.serve()` (`isServerConfig` in entry_points.rs).
+                && !exports.contains(b"fetch")
+                && !exports.contains(b"app")
+                // A library exports what its types declare, and its users tree-shake it.
+                && !this.options.is_library
+            {
+                meta.flags[id].needs_synthetic_default_export = true;
+            }
+
             let kind = ast.exports_kind[id];
 
             // If the output format doesn't have an implicit CommonJS wrapper, any file

@@ -774,6 +774,64 @@ describe("bundler", () => {
     minifyIdentifiers: true,
     target: "bun",
   });
+  for (const minify of [false, true]) {
+    itBundled(`cjs2esm/EntryPointHasDefaultExport${minify ? "Minified" : ""}`, {
+      files: {
+        "/entry.cjs": `exports.b = 1; module.exports.a = () => exports.b;`,
+      },
+      runtimeFiles: {
+        "/test.js": /* js */ `
+          import out, { a, b } from "./out.js";
+          console.log(Object.keys(out).join(), out.a === a, out.b, b);
+          out.b = 2;
+          console.log(a());
+        `,
+      },
+      minifySyntax: minify,
+      minifyIdentifiers: minify,
+      cjs2esm: true,
+      metafile: true,
+      onAfterBundle(api) {
+        const { outputs } = JSON.parse(api.readFile("/metafile.json"));
+        expect(Object.values(outputs)).toMatchObject([{ exports: ["b", "a", "default"] }]);
+      },
+      run: { file: "/test.js", stdout: "b,a true 1 1\n2" },
+    });
+  }
+  itBundled("cjs2esm/EntryPointHasDefaultExportInSharedChunk", {
+    files: {
+      "/a.js": `import b from "./b.js"; export const read = () => b.value;`,
+      "/b.js": `exports.value = 1;`,
+    },
+    runtimeFiles: {
+      "/test.js": /* js */ `
+        import { read } from "./out/a.js";
+        import b from "./out/b.js";
+        b.value++;
+        console.log(read());
+      `,
+    },
+    entryPoints: ["/a.js", "/b.js"],
+    outdir: "/out",
+    splitting: true,
+    run: { file: "/test.js", stdout: "2" },
+  });
+  for (const [name, file, source, stdout] of [
+    ["EsModuleFlag", "/entry.js", `exports.__esModule = true; exports.a = 1`, `{"__esModule":true,"a":1}`],
+    ["OwnDefault", "/entry.js", `exports.default = "own"; exports.a = 1`, `"own"`],
+    ["App", "/entry.js", `exports.app = {}`, `undefined`],
+    ["UnwrappedPackage", "/node_modules/react/index.js", `exports.a = 1`, `{"a":1}`],
+    ["UnwrappedPackageScript", "/node_modules/react/index.js", `globalThis.a = 1`, `undefined`],
+  ]) {
+    itBundled(`cjs2esm/EntryPointDefaultExportOf${name}`, {
+      files: { [file]: source },
+      runtimeFiles: {
+        "/test.js": `import * as out from "./out.js"; console.log(JSON.stringify(out.default))`,
+      },
+      cjs2esm: true,
+      run: { file: "/test.js", stdout },
+    });
+  }
   // Bun would start a server for a default export with a `fetch`.
   itBundled("cjs2esm/EntryPointHasOnlyNamedExports", {
     files: {

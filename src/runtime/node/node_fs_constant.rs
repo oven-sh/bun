@@ -11,15 +11,7 @@ impl Copyfile {
     }
 
     const EXCLUSIVE: i32 = 1;
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    const CLONE: i32 = 2;
     const FORCE: i32 = 4;
-
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    #[inline]
-    pub(crate) fn asks_for_clone(self) -> bool {
-        (self.0 & Self::CLONE) != 0
-    }
 
     #[inline]
     pub(crate) fn is_force_clone(self) -> bool {

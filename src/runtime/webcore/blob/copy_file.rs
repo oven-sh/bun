@@ -25,6 +25,9 @@ pub(crate) struct CopyFile {
     destination_cached_mode: Mode,
     #[cfg(any(target_os = "linux", target_os = "android"))]
     destination_is_atty: bool,
+    /// Chosen before the destination is truncated. `None` if nothing is to be copied.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    syscall: Option<TryWith>,
     /// In the source.
     offset: SizeType,
     /// `MAX_SIZE` for a whole file.
@@ -79,6 +82,8 @@ impl CopyFile {
             destination_cached_mode: destination.data.as_file().mode(),
             #[cfg(any(target_os = "linux", target_os = "android"))]
             destination_is_atty: destination.data.as_file().is_atty(),
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            syscall: None,
             destination,
             source,
             offset,
@@ -138,10 +143,9 @@ impl CopyFile {
         if bun_sys::S::ISDIR(stat.st_mode as u32) {
             return Err(unsupported_directory_error());
         }
-        // Before the destination is truncated.
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if self.max_length > 0 {
-            self.syscall_for(&stat)?;
+            self.syscall = Some(self.syscall_for(stat.st_mode as Mode)?);
         }
         let is_source = |other: Stat| {
             bun_sys::S::ISREG(stat.st_mode as u32)
@@ -289,7 +293,9 @@ impl CopyFile {
         }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
-            let syscall = self.syscall_for(stat)?;
+            let Some(syscall) = self.syscall else {
+                return Ok(0);
+            };
             let mut copied = 0;
             let result = self.start_of_slice(src, stat).and_then(|start| {
                 self.copy_in_kernel(syscall, src, dest, max_length, start, &mut copied)?;
@@ -365,17 +371,12 @@ impl CopyFile {
         }
     }
 
-    /// Fails if a source like this can't be copied.
+    /// Fails if a source with this mode can't be copied.
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn syscall_for(&self, stat: &Stat) -> Result<TryWith, Box<SystemError>> {
+    fn syscall_for(&self, mode: Mode) -> Result<TryWith, Box<SystemError>> {
         use bun_sys::S::{ISCHR, ISFIFO, ISREG, ISSOCK};
-        let mode = stat.st_mode as Mode;
         let dest_mode = self.destination_cached_mode;
-        if ISREG(mode)
-            && (ISREG(dest_mode) || dest_mode == 0)
-            && self.offset == 0
-            && bun_sys::copy_file::is_worth_cloning(stat)
-        {
+        if ISREG(mode) && (ISREG(dest_mode) || dest_mode == 0) && self.offset == 0 {
             // Bun.write(Bun.file("a"), Bun.file("b"))
             Ok(TryWith::CopyFileRange)
         } else if ISFIFO(mode) && ISFIFO(dest_mode) {

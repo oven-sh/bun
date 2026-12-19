@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, linkSync, mkdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "fs";
+import { existsSync, linkSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "fs";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { basename, join } from "path";
 import { unsupported } from "../../aot/harness/commands";
@@ -318,6 +318,72 @@ module.exports = { pack };
     expect(stdout).not.toContain("note: package.json");
     expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
     expect((await bun(String(dir), "--help")).stdout).toMatch(/^  compile +\.\/cli\.ts +Compile /m);
+  });
+});
+
+describe.concurrent("bun compile asks the bundler plugins", () => {
+  // Without a plugin the entry point is no program. The plugin appends what onEnd is told to told.txt beside it.
+  const plugin = `import { appendFileSync } from "fs";
+export default {
+  name: "foo",
+  setup(build) {
+    build.onLoad({ filter: /\\.foo$/ }, async () => ({ contents: 'console.log("from plugin");', loader: "ts" }));
+    build.onEnd(result => appendFileSync(import.meta.dir + "/told.txt", "onEnd " + result.success + "\\n"));
+  },
+};\n`;
+  const files = { "x.foo": "anything goes here\n", "foo-plugin.ts": plugin };
+  const listed = { ...files, "bunfig.toml": `[serve.static]\nplugins = ["./foo-plugin.ts"]\n` };
+  const told = (dir: string) => (existsSync(join(dir, "told.txt")) ? readFileSync(join(dir, "told.txt"), "utf8") : "");
+  // A Bun without the compiler builds with --no-aot alone.
+  const rows = (
+    [
+      [["compile"], listed],
+      [["compile", "--no-script"], listed],
+      [["compile", "--no-aot"], listed],
+      [["compile", "--plugin", "./foo-plugin.ts"], files],
+      [["compile", "--plugin=./foo-plugin.ts"], files],
+    ] as [command: string[], files: Record<string, string>][]
+  ).filter(([command]) => !unsupported || command.includes("--no-aot"));
+
+  test.each(rows)("bun %j, and onEnd is called", async (command, files) => {
+    using dir = tempDir("compile-plugins", files);
+    const built = await bun(String(dir), ...command, ...withoutDebugInformation, "x.foo", "--outfile", "out");
+    expect(built.stderr).not.toContain("error");
+    expect(told(String(dir))).toBe("onEnd true\n");
+    expect(built.exitCode).toBe(0);
+    expect(await run(String(dir), [executable(String(dir), "out")])).toEqual({
+      stdout: "from plugin\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("onEnd is told of a build that failed", async () => {
+    using dir = tempDir("compile-plugins-failed", { ...listed, "app.ts": `import "./missing-module";` });
+    const built = await compile(String(dir), ...withoutCompiler, "app.ts", "--outfile", "out");
+    expect(built.stderr).toContain("missing-module");
+    expect(told(String(dir))).toBe("onEnd false\n");
+    expect(built.exitCode).toBe(1);
+    expect(existsSync(executable(String(dir), "out"))).toBe(false);
+  });
+
+  test.each([
+    ["a plugin that is not there", {}, "broken-plugin"],
+    [
+      "a plugin whose setup throws",
+      { "broken-plugin.ts": `export default { name: "throws", setup() { throw new Error("thrown by setup"); } };` },
+      "thrown by setup",
+    ],
+  ])("%s ends the build before it writes", async (_, more, message) => {
+    using dir = tempDir("compile-plugin-fails", {
+      "app.ts": `console.log("app");`,
+      "bunfig.toml": `[serve.static]\nplugins = ["./broken-plugin.ts"]\n`,
+      ...more,
+    });
+    const built = await compile(String(dir), ...withoutCompiler, "app.ts", "--outfile", "out");
+    expect(built.stderr).toContain(message);
+    expect(built.exitCode).toBe(1);
+    expect(existsSync(executable(String(dir), "out"))).toBe(false);
   });
 });
 

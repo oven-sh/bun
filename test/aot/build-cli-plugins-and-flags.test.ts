@@ -1,5 +1,5 @@
-// `bun build --compile` on the command line, without `--aot` and with it: the plugins that a bunfig.toml names, preloads that call
-// Bun.plugin. Both builds succeed, the plugins are told the same, and both
+// `bun build --compile` on the command line, without `--aot` and with it: the plugins that a bunfig.toml or `--plugin` names, preloads
+// that call Bun.plugin. Both builds succeed, the plugins are told the same, and both
 // executables print the same. A plugin tells by appending a line to the file that TOLD names.
 import { expect } from "bun:test";
 import { existsSync, readFileSync, rmSync } from "fs";
@@ -12,6 +12,8 @@ type Case = {
   files: Record<string, string>;
   flags?: string[];
   prints?: string;
+  // A part of each line that the plugins are told, in the order of the sorted lines.
+  told?: string[];
   interprets?: true;
   env?: Record<string, string>;
   // For the executables alone.
@@ -52,7 +54,7 @@ server.stop(true);`,
 };
 
 const cases: Record<string, Case> = {
-  "[serve.static] plugins of bunfig.toml are for a server that bundles when it runs: a build does not ask them": {
+  "[serve.static] plugins of bunfig.toml: a build asks them for the files of a page": {
     files: {
       ...page,
       "bunfig.toml": `[serve.static]\nplugins = ["./plugin.ts"]\n`,
@@ -60,7 +62,8 @@ const cases: Record<string, Case> = {
   build.onLoad({ filter: /client\\.ts$/ }, (args: any) => { tell("onLoad", args); return { contents: 'console.log("client from the plugin");', loader: "ts" }; });
 } };`,
     },
-    prints: "false true\n",
+    prints: "true false\n",
+    told: ["client.ts"],
   },
   "[serve.static] plugins of bunfig.toml and the files of the server": {
     files: {
@@ -73,6 +76,37 @@ const cases: Record<string, Case> = {
   build.onLoad({ filter: /word\\.ts$/ }, () => ({ contents: 'export const word: string = "word from the plugin";', loader: "ts" }));
 } };`,
     },
+    prints: "word from the plugin\nfalse true\n",
+    told: ["client.ts", "main.ts", "word.ts"],
+  },
+  "--plugin names a plugin as the list of bunfig.toml does": {
+    files: {
+      ...page,
+      "plugin.ts": `${tell}export default { name: "named", setup(build: any) {
+  build.onLoad({ filter: /client\\.ts$/ }, (args: any) => { tell("onLoad", args); return { contents: 'console.log("client from the plugin");', loader: "ts" }; });
+} };`,
+    },
+    flags: ["--plugin", "./plugin.ts"],
+    prints: "true false\n",
+    told: ["client.ts"],
+  },
+  "an asynchronous setup and onStart are awaited before the first file, and onEnd follows the last": {
+    files: {
+      "main.ts": `import { word } from "./word"; console.log(word);`,
+      "word.ts": `export const word: string = "word on the disk";`,
+      "bunfig.toml": `[serve.static]\nplugins = ["./plugin.ts"]\n`,
+      "plugin.ts": `${tell}const turn = () => new Promise(resolve => setImmediate(resolve));
+let step = 0;
+export default { name: "around", async setup(build: any) {
+  await turn();
+  tell(++step + " setup", {});
+  build.onStart(async () => { await turn(); tell(++step + " onStart", {}); });
+  build.onLoad({ filter: /word\\.ts$/ }, () => void tell(++step + " onLoad", {}));
+  build.onEnd((result: any) => tell(++step + " onEnd", { success: result.success }));
+} };`,
+    },
+    prints: "word on the disk\n",
+    told: ["1 setup", "2 onStart", "3 onLoad", "4 onEnd success=true"],
   },
   // Neither build reads it. The executable without --aot runs it when it starts, where its plugin is too late for what is compiled.
   // The one with --aot ignores it.
@@ -151,6 +185,7 @@ describe.concurrent("compile/aot/plugins and flags of bun build on the command l
             exitCode: 0,
             signal: null,
             ...(it.prints === undefined ? {} : { stdout: it.prints }),
+            ...(it.told === undefined ? {} : { told: it.told.map(part => expect.stringContaining(part)) }),
           });
           if (it.refusedAtStart === undefined) expect(aot).toEqual(plain);
           else
@@ -166,3 +201,38 @@ describe.concurrent("compile/aot/plugins and flags of bun build on the command l
     );
   }
 });
+
+// Each of these compiles the program as a build with --aot does. None writes an executable, and none reads the list.
+test(
+  "bun check --aot, bun run --aot and bun test --aot load no plugin of bunfig.toml, and a build loads it",
+  () =>
+    slot(async () => {
+      using dir = tempDir("aot-build-cli-loads", {
+        "tsconfig.json": tsconfig,
+        "main.ts": `console.log("ran");`,
+        "main.test.ts": `import { test } from "bun:test";\ntest("passes", () => {});`,
+        "bunfig.toml": `[serve.static]\nplugins = ["./plugin.ts"]\n`,
+        "plugin.ts": `${tell}tell("loaded", {});\nexport default { name: "loaded", setup() {} };`,
+      });
+      const folder = String(dir);
+      const told = join(folder, "told.txt");
+      const loads = async (...command: string[]) => {
+        rmSync(told, { force: true });
+        const ran = await spawned([bunExe(), ...command], folder, { ...bunEnv, TOLD: told });
+        return {
+          command,
+          loaded: existsSync(told),
+          stderr: ran.exitCode === 0 ? "" : ran.stderr,
+          exitCode: ran.exitCode,
+        };
+      };
+      for (const [isLoaded, ...command] of [
+        [true, "build", "./main.ts", "--outdir", "out"],
+        [false, "check", "--aot", "./main.ts"],
+        [false, "run", "--aot", "./main.ts"],
+        [false, "test", "--aot", "./main.test.ts"],
+      ] as const)
+        expect(await loads(...command)).toEqual({ command, loaded: isLoaded, stderr: "", exitCode: 0 });
+    }),
+  600_000,
+);

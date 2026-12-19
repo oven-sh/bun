@@ -1792,7 +1792,7 @@ static void leaveQueryOutOfDirname(Zig::GlobalObject* globalObject, JSCommonJSMo
         return;
     WTF::String path = filename->value(globalObject);
     RETURN_IF_EXCEPTION(scope, void());
-    size_t index = url.reverseFind(PLATFORM_SEP);
+    size_t index = lastPathSeparatorIndex(url);
     if (index == WTF::notFound || !path.startsWith(url) || path.find(PLATFORM_SEP, url.length()) == WTF::notFound)
         return;
     JSString* dirname = JSC::jsSubstring(globalObject, filename, 0, index);
@@ -1910,7 +1910,7 @@ static JSCommonJSModule* createModuleObjectForImport(Zig::GlobalObject* globalOb
     // Behind the path, `filename` can have a query with a separator in it.
     if (const WTF::String& url = sourceProvider->sourceURL(); !url.isEmpty() && path.startsWith(url))
         path = url;
-    size_t index = path.reverseFind(PLATFORM_SEP, path.length());
+    size_t index = lastPathSeparatorIndex(path);
     JSString* dirname = jsEmptyString(vm);
     if (index != WTF::notFound) {
         dirname = JSC::jsSubstring(globalObject, filename, 0, index);

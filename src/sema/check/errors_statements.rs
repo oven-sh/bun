@@ -841,7 +841,11 @@ impl Checker<'_, '_> {
             )
             && after_await(&hir.text, start) != AfterAwait::Operand
         {
-            return false;
+            let is_refused = self.awaits_in_arrow_parameters(file, node);
+            if is_refused {
+                self.early_error_at((file, start, end(self)), 2524, &[]);
+            }
+            return is_refused;
         }
         let codes = match form {
             AwaitForm::Expression => [18037, 1375, 1378, 1308],
@@ -865,6 +869,13 @@ impl Checker<'_, '_> {
         };
         if form == AwaitForm::Expression
             && hir.is_in_parameter_initializer_before_containing_function(node)
+        {
+            self.early_error_at((file, start, end(self)), 2524, &[]);
+            has_error = true;
+        }
+        if form == AwaitForm::Expression
+            && !has_error
+            && self.awaits_in_arrow_parameters(file, node)
         {
             self.early_error_at((file, start, end(self)), 2524, &[]);
             has_error = true;

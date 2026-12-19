@@ -441,12 +441,12 @@ static OnLoadResult handleOnLoadResult(Zig::GlobalObject* globalObject, JSC::JSV
 }
 
 // Returns empty when require() should return the module namespace object instead.
-static JSValue commonJSExportsOfObjectModule(Zig::GlobalObject* globalObject, JSC::JSObject* object, bool wasModuleMock)
+static JSValue commonJSExportsOfObjectModule(Zig::GlobalObject* globalObject, JSC::JSObject* object, JSC::JSObject* moduleMock)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    if (auto* mockedCommonJSModule = wasModuleMock ? dynamicDowncast<JSCommonJSModule>(object) : nullptr)
+    if (auto* mockedCommonJSModule = moduleMock ? dynamicDowncast<JSCommonJSModule>(object) : nullptr)
         RELEASE_AND_RETURN(scope, mockedCommonJSModule->exportsObject());
 
     auto esModuleValue = object->getIfPropertyExists(globalObject, vm.propertyNames->__esModule);
@@ -454,10 +454,14 @@ static JSValue commonJSExportsOfObjectModule(Zig::GlobalObject* globalObject, JS
     if (esModuleValue && esModuleValue.toBoolean(globalObject)) {
         auto defaultValue = object->getIfPropertyExists(globalObject, vm.propertyNames->defaultKeyword);
         RETURN_IF_EXCEPTION(scope, {});
-        if (defaultValue && !defaultValue.isUndefined())
-            return defaultValue;
+        if (defaultValue && !defaultValue.isUndefined()) {
+            bool isOfOriginal = moduleMock && Bun::hasDefaultOfOriginal(globalObject, moduleMock, defaultValue);
+            RETURN_IF_EXCEPTION(scope, {});
+            if (!isOfOriginal)
+                return defaultValue;
+        }
     }
-    return wasModuleMock ? object : JSValue();
+    return moduleMock ? object : JSValue();
 }
 
 template<bool allowPromise>
@@ -541,7 +545,7 @@ static JSValue handleVirtualModuleResult(
         JSC::JSObject* object = onLoadResult.value.object.getObject();
         JSC::JSObject* exportsObject = wasModuleMock ? Bun::resultOfModuleMock(object) : object;
         if (commonJSModule && exportsObject) {
-            JSValue exports = commonJSExportsOfObjectModule(globalObject, exportsObject, wasModuleMock);
+            JSValue exports = commonJSExportsOfObjectModule(globalObject, exportsObject, wasModuleMock ? object : nullptr);
             if (scope.exception()) [[unlikely]] {
                 return rejectOrResolve({});
             }
@@ -687,7 +691,7 @@ BuiltinModule fetchBuiltinModuleWithoutResolution(
                 JSC::throwException(globalObject, scope, createAsyncModuleRequiredError(globalObject, specifier->toWTFString(BunString::ZeroCopy)));
                 return {};
             }
-            JSValue exports = commonJSExportsOfObjectModule(globalObject, result, true);
+            JSValue exports = commonJSExportsOfObjectModule(globalObject, result, moduleMock.getObject());
             RETURN_IF_EXCEPTION(scope, {});
             return { Kind::Exports, exports };
         }
@@ -734,6 +738,18 @@ BuiltinModule fetchBuiltinModuleWithoutResolution(
         }
     }
     return {};
+}
+
+JSValue loadedBuiltinModule(Zig::GlobalObject* globalObject, const BunString& specifier)
+{
+    ErrorableResolvedSource res;
+    if (!Bun__resolveAndFetchBuiltinModule(&specifier, &res))
+        return {};
+    auto tag = res.result.value.tag;
+    if (!(tag & SyntheticModuleType::InternalModuleRegistryFlag))
+        return {};
+    constexpr auto mask = (SyntheticModuleType::InternalModuleRegistryFlag - 1);
+    return globalObject->internalModuleRegistry()->internalField(static_cast<InternalModuleRegistry::Field>(tag & mask)).get();
 }
 
 JSValue resolveAndFetchBuiltinModule(

@@ -2190,9 +2190,17 @@ describe("a slice of a file as stdin of the shell, or in another directory", () 
     const file = path.join(String(dir), "src.txt");
     chmodSync(file, 0);
     const stdin = Bun.file(file).slice(1, 3);
-    const eacces = expect.objectContaining({ code: "EACCES" });
-    expect(() => spawn({ cmd: cat, env: bunEnv, stdin })).toThrow(eacces);
-    expect(() => spawnSync({ cmd: cat, env: bunEnv, stdin })).toThrow(eacces);
+    expect(() => spawnSync({ cmd: cat, env: bunEnv, stdin })).toThrow(expect.objectContaining({ code: "EACCES" }));
+  });
+
+  it.concurrent("fails the command of the shell for a folder", async () => {
+    using dir = tempDir("spawn-stdin-slice-folder", {});
+    const { exitCode, stdout, stderr } = await Bun.$`${cat} < ${Bun.file(String(dir)).slice(1, 3)}`
+      .env(bunEnv)
+      .nothrow()
+      .quiet();
+    expect(stderr.toString()).toBe(`bun: Is a directory: ${dir}`);
+    expect([exitCode, stdout.toString()]).toEqual([1, ""]);
   });
 
   it.concurrent("is sent whole when it does not fit in a pipe", async () => {
@@ -3300,4 +3308,32 @@ it.concurrent.skipIf(!isWindows)("large output is read in 128 KiB chunks", async
   expect(Buffer.concat(chunks).equals(new Uint8Array(createSequence().buffer))).toBe(true);
   expect(chunks.map(chunk => chunk.length)).toContain(128 * 1024);
   expect(await proc.exited).toBe(0);
+});
+
+// The child would start with an empty stdin and end without an error.
+it("throws for a slice of something that can't be read as stdin", async () => {
+  using dir = tempDir("spawn-stdin-unreadable-slice", { "folder/file.txt": "text", "secret.txt": "text" });
+  const codeOf = async (path: string) => {
+    try {
+      const proc = spawn({
+        cmd: [bunExe(), "--version"],
+        env: bunEnv,
+        stdin: Bun.file(path).slice(0, 2),
+        stdout: "ignore",
+      });
+      proc.kill();
+      await proc.exited;
+      return "none";
+    } catch (error: any) {
+      return error.code;
+    }
+  };
+  expect(await codeOf(join(String(dir), "folder"))).toBe("EISDIR");
+  const secret = join(String(dir), "secret.txt");
+  expect(await codeOf(secret)).toBe("none");
+  // Windows has no such mode, and root reads every file.
+  if (!isWindows && !isRoot) {
+    chmodSync(secret, 0);
+    expect(await codeOf(secret)).toBe("EACCES");
+  }
 });

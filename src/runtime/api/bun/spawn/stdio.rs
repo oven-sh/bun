@@ -497,6 +497,7 @@ impl Stdio {
             }
             PartForChild::Pipe(pipe) => *self = Stdio::OwnedFd(pipe),
             PartForChild::Stream => {
+                webcore::blob::read_to_its_end(slice);
                 let stream = webcore::ReadableStream::from_blob_copy_ref(cx, slice, 0)?;
                 *self = match webcore::ReadableStream::from_js(stream, global)? {
                     Some(stream) => Stdio::FileSlice(stream),

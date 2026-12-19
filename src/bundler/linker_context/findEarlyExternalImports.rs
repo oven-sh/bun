@@ -2,7 +2,7 @@ use crate::mal_prelude::*;
 use bun_ast::import_record::ImportPhase;
 use bun_ast::{ImportKind, ImportRecord, ImportRecordFlags, ImportRecordTag};
 use bun_collections::AutoBitSet;
-use bun_hash::{FxHashMap, FxHashSet};
+use bun_hash::FxHashMap;
 use bun_sort::SortByNumber;
 
 use crate::options::{Format, Loader};
@@ -66,9 +66,10 @@ pub(crate) fn find_early_external_imports(
         return Ok(Box::default());
     }
 
+    /// The flag: a `require()` leads here.
     enum Frame {
-        File(IndexInt),
-        External(usize),
+        File(IndexInt, bool),
+        External(usize, bool),
         Lazy(IndexInt),
     }
     let mut roots: Vec<IndexInt> = Vec::new();
@@ -78,19 +79,31 @@ pub(crate) fn find_early_external_imports(
         roots.extend_from_slice(chunk.files_with_parts_in_chunk.keys());
         roots.sort_by_number(|&file| entered[file as usize]);
     }
-    let mut roots = std::collections::VecDeque::from(roots);
+    roots.reverse();
 
     // Positions in `printed`, in the order the source runs them.
     let mut order: Vec<usize> = Vec::new();
+    let mut is_placed = vec![false; printed.len()];
     let mut visited = AutoBitSet::init_empty(c.graph.files.len())?;
     let mut stack: Vec<Frame> = Vec::new();
     let mut calls: Vec<Frame> = Vec::new();
-    while let Some(frame) = stack.pop().or_else(|| roots.pop_front().map(Frame::File)) {
+    let mut lazy: Vec<IndexInt> = Vec::new();
+    while let Some(frame) = stack.pop().or_else(|| {
+        roots.extend(lazy.drain(..).rev());
+        Some(Frame::File(roots.pop()?, false))
+    }) {
         match frame {
-            Frame::External(position) => order.push(position),
-            Frame::Lazy(file) => roots.push_back(file),
-            Frame::File(file) if visited.is_set(file as usize) => {}
-            Frame::File(file) => {
+            Frame::External(position, _) if is_placed[position] => {}
+            Frame::External(position, is_required) => {
+                // A `require()` can run at load or much later, so it overtakes nothing that prints ahead of it.
+                let first = if is_required { 0 } else { position };
+                order.extend(
+                    (first..=position).filter(|&it| !core::mem::replace(&mut is_placed[it], true)),
+                );
+            }
+            Frame::Lazy(file) => lazy.push(file),
+            Frame::File(file, _) if visited.is_set(file as usize) => {}
+            Frame::File(file, is_required) => {
                 let id = file as usize;
                 visited.set(id);
                 let mark = stack.len();
@@ -100,7 +113,7 @@ pub(crate) fn find_early_external_imports(
                         let other = record.source_index;
                         if runs_external_module(record) {
                             let position = position_of_path.get(record.path.text);
-                            stack.extend(position.copied().map(Frame::External));
+                            stack.extend(position.map(|&it| Frame::External(it, is_required)));
                         } else if other.is_valid()
                             && !c.is_external_dynamic_import(record, file)
                             && (record.kind == ImportKind::Stmt
@@ -108,9 +121,10 @@ pub(crate) fn find_early_external_imports(
                                     && c.graph.parts_live[id].is_set(part_index))
                         {
                             match record.kind {
-                                ImportKind::Stmt => stack.push(Frame::File(other.get())),
-                                // Even in a function, it can run at load.
-                                ImportKind::Require => calls.push(Frame::File(other.get())),
+                                ImportKind::Stmt => {
+                                    stack.push(Frame::File(other.get(), is_required))
+                                }
+                                ImportKind::Require => calls.push(Frame::File(other.get(), true)),
                                 ImportKind::Dynamic => calls.push(Frame::Lazy(other.get())),
                                 _ => {}
                             }
@@ -122,9 +136,7 @@ pub(crate) fn find_early_external_imports(
             }
         }
     }
-    order.extend(0..printed.len());
-    let mut seen = FxHashSet::default();
-    order.retain(|&position| seen.insert(position));
+    order.extend((0..printed.len()).filter(|&it| !is_placed[it]));
 
     // The rest print in the right order.
     let count = (1..order.len()).rfind(|&i| order[i - 1] > order[i]);

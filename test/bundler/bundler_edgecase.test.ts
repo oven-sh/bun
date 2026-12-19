@@ -4570,17 +4570,32 @@ describe("bundler", () => {
     },
     RequireResolve: {
       files: {
-        "/entry.js": `import "./paths.js"; import "./setup.cjs"; import "db";`,
+        "/entry.js": `import "./paths.js"; import "env"; import "db";`,
         "/paths.js": `globalThis.find = () => require.resolve("./worker.js");`,
         "/worker.js": `import "db";`,
-        "/setup.cjs": `require("./env.js");`,
-        "/env.js": `import "env";`,
       },
       target: "bun",
     },
     RequireAboveImport: {
       files: { "/entry.js": `require("./model.js"); import "env";`, "/model.js": `import "db";` },
       treeShaking: false,
+    },
+    UncalledRequireBelowLazyFile: {
+      files: {
+        "/entry.js": `import("./lazy.js"); export function load() { require("./model.js"); }`,
+        "/lazy.js": `import "env";`,
+        "/model.js": `import "db";`,
+      },
+      imports: ["env", "db"],
+    },
+    NestedLazyFile: {
+      files: {
+        "/entry.js": `await import("./setup.js"); await import("./model.js");`,
+        "/setup.js": `await import("./env.js");`,
+        "/env.js": `import "env";`,
+        "/model.js": `import "db";`,
+      },
+      imports: ["env", "db"],
     },
     Builtin: {
       files: {

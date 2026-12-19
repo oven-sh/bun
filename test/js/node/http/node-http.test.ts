@@ -52,10 +52,11 @@ import { run as runHTTPProxyTest } from "./node-http-proxy.js";
 const { describe, expect, it, beforeAll, afterAll, createDoneDotAll, mock, test } = createTest(import.meta.path);
 
 describe.each([
+  ["net", createNetServer],
   ["http", createServer],
   ["https", createHttpsServer],
 ])("%s listen()", (_name, create) => {
-  it.each([65536, -1, 1.5, NaN, "65536", "1.5", ""])("throws ERR_SOCKET_BAD_PORT for port %p", async port => {
+  it.each([65536, -1, 1.5, NaN, "65536", "1.5", "", "\u3000"])("throws ERR_SOCKET_BAD_PORT for port %p", async port => {
     for (const args of [[port], [port, "127.0.0.1"], [{ port }], [{ port, path: "unused.sock" }]]) {
       const server = create();
       const onError = mock();

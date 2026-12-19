@@ -290,7 +290,7 @@ A large program interprets most of its patterns, so some builds get a small `BUN
 - A copy in chunks writes up to 16 bytes too many, and an escape up to `ESCAPE_SLACK`. Whoever asks for the room adds those.
 - A string of a pile has to pass `unowned` before anything keeps it. The room of a request is used again only once it has been sent.
 
-Known cliffs: `\p{RGI_Emoji}` takes 0.3 µs for each emoji (3 µs for each character in a class or with a lookbehind), an interpreted pattern for the end of a text may scan all of it, a sum copies a long slice of a much longer text and any operand of a few KB, a repeated group keeps up to 100 bytes for each round, and a loop that keeps and reads every version of a growing string has a copy of each.
+Known cliffs: `\p{RGI_Emoji}` takes 0.3 µs for each emoji (3 µs for each character in a class or with a lookbehind), an interpreted pattern for the end of a text may scan all of it, each search of a pattern that backtracks badly spends a new budget for the whole text, a sum copies a long slice of a much longer text and any operand of a few KB, a repeated group keeps up to 100 bytes for each round, and a loop that keeps and reads every version of a growing string has a copy of each.
 
 ### Inspection
 

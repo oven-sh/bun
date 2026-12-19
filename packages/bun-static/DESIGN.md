@@ -931,6 +931,7 @@ Each side keeps what it has sent in a table. An exposed object is released when 
 A handle is released when only the table still has it. In a closed program, a cycle through both heaps is never freed.
 In an open one, the forced collection first asks which static objects only the tables hold (`dyn_trace`), and copies the edges among them into the engine's heap. Its collector then decides for both.
 Edges that lead to nothing else of the tables are left out (`prune_edges`).
+A wrapper that an addon has tied something to stays as long as its object (`anchor_wrapper`), so a closed program frees neither.
 With `node:vm`, a wrapper may hold a whole context, so the growth of the heap of the engine forces a collection too.
 
 Static code runs its own jobs, ticks and timers until the first request that is more than an `ask`. From then on the engine runs the event loop, with an entry of its own for each static job, tick and immediate. Timeouts stay in the static heap, and the engine only knows when the first is due.

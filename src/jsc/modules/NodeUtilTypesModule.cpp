@@ -132,13 +132,14 @@ static bool partialSequenceContains(std::span<const T> actual, std::span<const T
 {
     if (expected.size() > actual.size())
         return false;
-    size_t skipsLeft = actual.size() - expected.size();
     size_t pos = 0;
-    for (T element : expected) {
-        while (!equal(actual[pos++], element)) {
-            if (!skipsLeft--)
-                return false;
-        }
+    for (size_t i = 0; i < expected.size(); i++) {
+        const size_t lastCandidate = actual.size() - expected.size() + i;
+        while (pos <= lastCandidate && !equal(actual[pos], expected[i]))
+            pos++;
+        if (pos > lastCandidate)
+            return false;
+        pos++;
     }
     return true;
 }

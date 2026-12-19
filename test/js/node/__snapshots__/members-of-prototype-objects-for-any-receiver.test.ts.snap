@@ -4979,7 +4979,23 @@ node:fs.Utf8Stream.prototype [Symbol.dispose]("a", 1)
 `;
 
 exports[`members of the prototype objects of node:child_process 1`] = `
-"node:child_process.ChildProcess.prototype connected, read
+"node:child_process.ChildProcess.prototype stdin, read
+  throws TypeError: Cannot access invalid private field <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:child_process.ChildProcess.prototype stdout, read
+  throws TypeError: Cannot access invalid private field <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:child_process.ChildProcess.prototype stderr, read
+  throws TypeError: Cannot access invalid private field <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:child_process.ChildProcess.prototype stdio, read
+  throws TypeError: Cannot access invalid private field <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
+node:child_process.ChildProcess.prototype connected, read
   throws TypeError: Cannot access invalid private field <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null

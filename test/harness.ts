@@ -1836,23 +1836,19 @@ class WriteBlockedError extends Error {
 function failTestsOnBlockingWriteCall() {
   const prop = Object.getOwnPropertyDescriptor(child_process.ChildProcess.prototype, "stdin");
   const didAttachSymbol = Symbol("kDidAttach");
-  function measure(actual) {
-    if (actual?.write && !actual.__proto__[didAttachSymbol]) {
-      actual.__proto__[didAttachSymbol] = true;
-      attachWriteMeasurement(actual);
-    }
-    return actual;
+  if (prop) {
+    Object.defineProperty(child_process.ChildProcess.prototype, "stdin", {
+      ...prop,
+      get() {
+        const actual = prop.get!.call(this);
+        if (actual?.write && !actual.__proto__[didAttachSymbol]) {
+          actual.__proto__[didAttachSymbol] = true;
+          attachWriteMeasurement(actual);
+        }
+        return actual;
+      },
+    });
   }
-  // spawn() assigns `stdin`. Older versions of Bun have a getter instead.
-  Object.defineProperty(child_process.ChildProcess.prototype, "stdin", {
-    configurable: true,
-    get() {
-      return measure(prop?.get?.call(this));
-    },
-    set(value) {
-      Object.defineProperty(this, "stdin", { value: measure(value), writable: true, enumerable: true, configurable: true });
-    },
-  });
 
   function attachWriteMeasurement(stream) {
     const prop = Object.getOwnPropertyDescriptor(stream.__proto__, "write");

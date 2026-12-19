@@ -59,8 +59,6 @@ var Uint8ArrayPrototypeIncludes = Uint8Array.prototype.includes;
 // Not the globals, which user code can replace: https://github.com/nodejs/node/blob/v26.12.1/lib/child_process.js#L76
 const setTimeout: typeof globalThis.setTimeout = $newCppFunction("node/NodeTimers.cpp", "functionSetTimeout", 1);
 const clearTimeout: typeof globalThis.clearTimeout = $newCppFunction("node/NodeTimers.cpp", "functionClearTimeout", 1);
-const setImmediate = $newCppFunction("node/NodeTimers.cpp", "functionSetImmediate", 1);
-const setNativeImmediate = $newCppFunction("node/NodeTimers.cpp", "functionSetNativeImmediate", 1);
 
 const isRunningImmediates = $bindgen("ipc_host.bind.ts", "isRunningImmediates");
 
@@ -1190,37 +1188,6 @@ function exposeEnvPairs(options) {
 //------------------------------------------------------------------------------
 type StdioStream = $Node.Readable | $Node.Writable | $Node.Socket;
 
-function defineLazily(child: ChildProcess, name: string, create: () => unknown) {
-  function set(this: object, value: unknown) {
-    const descriptor = { __proto__: null, value, writable: true, enumerable: true, configurable: true };
-    Reflect.defineProperty(this, name, descriptor);
-    return value;
-  }
-  Object.defineProperty(child, name, {
-    __proto__: null,
-    get: () => set.$call(child, create()),
-    set,
-    enumerable: true,
-    configurable: true,
-  });
-}
-
-let isPollingFailedSpawn = false;
-
-function noop() {}
-
-function isCloseAwaited(stream: StdioStream | null | undefined) {
-  return stream?.destroyed && stream.listenerCount("close") > 0;
-}
-
-function brokenPipeError() {
-  return new ErrnoException(process.binding("uv").UV_EPIPE, "write");
-}
-
-function writeToBrokenPipe(_chunk: unknown, _encoding: string, callback: (error: Error) => void) {
-  callback(brokenPipeError());
-}
-
 class ChildProcess extends EventEmitter {
   #handle: $Bindgen.Subprocess | null | undefined;
   #processWrap: any;
@@ -1330,14 +1297,13 @@ class ChildProcess extends EventEmitter {
   #getBunSpawnIo(i: 0, autoResume?: boolean): $Node.Writable | null | undefined;
   #getBunSpawnIo(i: 1 | 2, autoResume?: boolean): $Node.Readable | null | undefined;
   #getBunSpawnIo(i: number, autoResume?: boolean): StdioStream | null | undefined;
-  #getBunSpawnIo(i: number, autoResume = false): StdioStream | null | undefined {
+  #getBunSpawnIo(i: number, autoResume = false) {
     if ($debug && this.#handle === null) {
       $debug("ChildProcess: getBunSpawnIo: this.#handle is null. This means the subprocess already exited");
     }
 
     const handle = this.#handle;
     const io = this.#stdioOptions[i];
-    if (!handle && io === "pipe" && this.#createBrokenPipe) return this.#createBrokenPipe(i);
     switch (i) {
       case 0: {
         switch (io) {
@@ -1375,6 +1341,8 @@ class ChildProcess extends EventEmitter {
             stream.destroy();
             return stream;
           }
+          case "undefined":
+            return undefined;
           default:
             return null;
         }
@@ -1419,6 +1387,8 @@ class ChildProcess extends EventEmitter {
             stream.destroy();
             return stream;
           }
+          case "undefined":
+            return undefined;
           default:
             return null;
         }
@@ -1445,18 +1415,11 @@ class ChildProcess extends EventEmitter {
     }
   }
 
-  declare stdin: $Node.Writable | null | undefined;
-  declare stdout: $Node.Readable | null | undefined;
-  declare stderr: $Node.Readable | null | undefined;
-  declare stdio: (StdioStream | null | undefined)[] | undefined;
   #stdin: $Node.Writable | null | undefined;
   #stdout: $Node.Readable | null | undefined;
   #stderr: $Node.Readable | null | undefined;
   #stdioObject: (StdioStream | null | undefined)[] | undefined;
   #stdioOptions;
-  // For a process that did not start. The second is set until its channel disconnects.
-  #createBrokenPipe: ((i: number) => StdioStream) | undefined;
-  #serializationOfBrokenChannel: string | undefined;
 
   #createStdioObject() {
     const opts = this.#stdioOptions;
@@ -1465,19 +1428,22 @@ class ChildProcess extends EventEmitter {
     for (let i = 0; i < length; i++) {
       const element = opts[i];
 
+      if (element === "undefined") {
+        return undefined;
+      }
       if (element !== "pipe" && element !== "socket-fd") {
         result[i] = null;
         continue;
       }
       switch (i) {
         case 0:
-          result[i] = this.#getStdin();
+          result[i] = this.stdin;
           continue;
         case 1:
-          result[i] = this.#getStdout();
+          result[i] = this.stdout;
           continue;
         case 2:
-          result[i] = this.#getStderr();
+          result[i] = this.stderr;
           continue;
         default:
           result[i] = this.#getBunSpawnIo(i, false);
@@ -1487,31 +1453,24 @@ class ChildProcess extends EventEmitter {
     return result;
   }
 
-  #getStdin() {
+  get stdin() {
     return (this.#stdin ??= this.#getBunSpawnIo(0, false));
   }
 
-  #getStdout() {
+  get stdout() {
     return (this.#stdout ??= this.#getBunSpawnIo(1, false));
   }
 
-  #getStderr() {
+  get stderr() {
     return (this.#stderr ??= this.#getBunSpawnIo(2, false));
   }
 
-  #getStdio() {
+  get stdio() {
     return (this.#stdioObject ??= this.#createStdioObject());
   }
 
-  #defineStdioLazily() {
-    defineLazily(this, "stdin", () => this.#getStdin());
-    defineLazily(this, "stdout", () => this.#getStdout());
-    defineLazily(this, "stderr", () => this.#getStderr());
-    defineLazily(this, "stdio", () => this.#getStdio());
-  }
-
   get connected(): boolean {
-    return this.#handle?.connected ?? this.#serializationOfBrokenChannel !== undefined;
+    return this.#handle?.connected ?? false;
   }
 
   get [kHandle]() {
@@ -1589,7 +1548,6 @@ class ChildProcess extends EventEmitter {
     // child without a handle, as after a failed spawn, but with no 'error' and no 'close'.
     if (require("internal/shared").isStoppedModuleGraphRunning()) {
       this.#handle = null;
-      this.#defineStdioLazily();
       // (fork() always gives its child a channel: this one sends nothing.)
       if (has_ipc) {
         this.send = () => false;
@@ -1627,7 +1585,7 @@ class ChildProcess extends EventEmitter {
 
             if (hasSocketsToEagerlyLoad) {
               process.nextTick(() => {
-                this.#getStdio();
+                void this.stdio;
                 $debug("ChildProcess: onExit", exitCode, signalCode, err, this.pid);
               });
             }
@@ -1664,7 +1622,7 @@ class ChildProcess extends EventEmitter {
       if (hooks !== undefined) {
         hooks.initHandle(this.#handle, "PROCESSWRAP");
         for (let i = 0; i < 3; i++) {
-          if (this.#stdioOptions[i] === "pipe") hooks.initPipe(this.#getStdio()![i]);
+          if (this.#stdioOptions[i] === "pipe") hooks.initPipe(this.stdio![i]);
         }
       }
 
@@ -1702,16 +1660,9 @@ class ChildProcess extends EventEmitter {
       }
 
       if (hasSocketsToEagerlyLoad) {
-        const streams = this.#getStdio()!;
-        this.stdin = this.#getStdin();
-        this.stdout = this.#getStdout();
-        this.stderr = this.#getStderr();
-        this.stdio = streams;
-        for (let item of streams) {
+        for (let item of this.stdio!) {
           item?.ref?.();
         }
-      } else {
-        this.#defineStdioLazily();
       }
     } catch (ex) {
       const publishes = spawnErrorChannel.hasSubscribers && this.#handle === undefined;
@@ -1730,21 +1681,16 @@ class ChildProcess extends EventEmitter {
         this.#handle = null;
         (ex as SystemError).syscall = "spawn " + this.spawnfile;
         (ex as SystemError).spawnargs = Array.prototype.slice.$call(this.spawnargs, 1);
-        // emfile/enfile error; in this case node does not initialize stdio streams.
-        if (exCode !== "EMFILE" && exCode !== "ENFILE") {
-          this.#defineStdioLazily();
-          this.#openPipesOfFailedSpawn(has_ipc ? serialization : undefined);
+        if (exCode === "EMFILE" || exCode === "ENFILE") {
+          // emfile/enfile error; in this case node does not initialize stdio streams.
+          this.#stdioOptions[0] = "undefined";
+          this.#stdioOptions[1] = "undefined";
+          this.#stdioOptions[2] = "undefined";
         }
         if (publishes) spawnErrorChannel.publish({ process: this, error: ex });
         process.nextTick(() => {
-          this.exitCode = (ex as SystemError).errno ?? -1;
-          this.#stdin?.destroy();
           this.emit("error", ex);
-          process.nextTick(() => {
-            if (this.#stdout?.readable) this.#stdout.resume();
-            if (this.#stderr?.readable) this.#stderr.resume();
-          });
-          this.#maybeClose();
+          this.emit("close", (ex as SystemError).errno ?? -1);
         });
       } else {
         if (exCode !== undefined && exCode !== "ERR_ACCESS_DENIED") {
@@ -1756,96 +1702,6 @@ class ChildProcess extends EventEmitter {
         throw ex;
       }
     }
-  }
-
-  // Node keeps the pipes, whose other ends are closed: the next poll reads EOF, and they close after the immediates.
-  // https://github.com/nodejs/node/blob/v26.12.1/lib/internal/child_process.js#L448-L546
-  #openPipesOfFailedSpawn(serialization: string | undefined) {
-    const hasStdout = this.#stdioOptions[1] === "pipe";
-    const hasStderr = this.#stdioOptions[2] === "pipe";
-    if (!hasStdout && !hasStderr && !serialization) return;
-    if (hasStdout || hasStderr) this.#closesNeeded++;
-    if (serialization) {
-      this.send = this.#send;
-      this.disconnect = this.#disconnect;
-      this.channel = new Control();
-      this.#serializationOfBrokenChannel = serialization;
-      this.#closesNeeded++;
-    }
-
-    const streams: any[] = [];
-    let lastAtEOF = 0;
-    let haveClosed = false;
-    this.#createBrokenPipe = i => {
-      let stream;
-      if (i === 0) {
-        const Writable = require("internal/streams/writable");
-        stream = new Writable({ emitClose: haveClosed, write: writeToBrokenPipe, final: noop });
-        if (this.exitCode !== null) stream.destroy();
-      } else {
-        const Readable = require("internal/streams/readable");
-        stream = new Readable({ emitClose: haveClosed, read: noop });
-        if (i <= lastAtEOF) {
-          stream._readableState.ended = stream._readableState.endEmitted = true;
-          stream.destroy();
-        } else if (this.exitCode !== null) {
-          stream.resume();
-        }
-      }
-      $arrayPush(streams, stream);
-      return stream;
-    };
-
-    const { hooks } = asyncWrap;
-    const resource = hooks?.initHandle({}, "PIPEWRAP");
-    // A native immediate runs ahead of the immediates, or behind them all if one of them set it.
-    const schedule = (callback: () => void) => setNativeImmediate(hooks?.bindCallback(resource!, callback) ?? callback);
-
-    const readEOF = (i: 1 | 2) => {
-      lastAtEOF = i;
-      const stream = i === 1 ? this.#stdout : this.#stderr;
-      if (!stream || stream.destroyed) return;
-      stream.push(null);
-      stream.read(0);
-    };
-    const close = () => {
-      haveClosed = true;
-      for (let i = 0; i < streams.length; i++) {
-        const stream = streams[i];
-        schedule(() => {
-          if (stream.destroyed) stream.emit("close", !!stream.errored);
-          else stream._readableState.emitClose = true;
-        });
-      }
-      if (hooks) setNativeImmediate(() => hooks.destroyResource(resource));
-      if (hasStdout || hasStderr) this.#maybeClose();
-    };
-    const isFromImmediate = isRunningImmediates();
-    const poll = () => {
-      // After an immediate, Node closes what is destroyed before it polls.
-      const closesNow =
-        isFromImmediate &&
-        (((!hasStdout || this.#stdout?.destroyed) && (!hasStderr || this.#stderr?.destroyed)) ||
-          isCloseAwaited(this.#stdin) ||
-          isCloseAwaited(this.#stdout) ||
-          isCloseAwaited(this.#stderr));
-
-      setNativeImmediate(() => (isPollingFailedSpawn = true));
-      schedule(() => readEOF(1));
-      schedule(() => readEOF(2));
-      if (serialization) {
-        schedule(() => {
-          if (this.connected) this.#disconnect();
-          this.#maybeClose();
-        });
-      }
-      setNativeImmediate(() => (isPollingFailedSpawn = false));
-      if (closesNow) schedule(close);
-      else setImmediate(schedule, close);
-    };
-    // A listener that tries again at EOF must let the event loop turn.
-    if (isPollingFailedSpawn) setImmediate(schedule, poll);
-    else schedule(poll);
   }
 
   #emitIpcMessage(message, _, handle) {
@@ -1897,6 +1753,15 @@ class ChildProcess extends EventEmitter {
       }
     }
 
+    if (!this.#handle) {
+      if (callback) {
+        process.nextTick(callback, new TypeError("Process was closed while trying to send message"));
+      } else {
+        this.emit("error", new TypeError("Process was closed while trying to send message"));
+      }
+      return false;
+    }
+
     if (!this.connected) {
       const ex = $ERR_IPC_CHANNEL_CLOSED();
       if (callback) {
@@ -1907,7 +1772,10 @@ class ChildProcess extends EventEmitter {
       return false;
     }
 
-    const onSent = err => {
+    if (handle && handle instanceof require("node:net").Socket) require("internal/socket_list").willSend(this, handle);
+
+    // We still need this send function because
+    return this.#handle.send(message, handle, options, err => {
       // node does process.nextTick() to emit or call the callback
       // we don't need to because the native IPC layer calls the send callback on nextTick
       if (callback) {
@@ -1916,24 +1784,7 @@ class ChildProcess extends EventEmitter {
         // Unlike node, no 'error' that nobody listens for when the peer never took a message: it would end a program that only lost one.
         this.emit("error", err);
       }
-    };
-    const isSocket = handle && handle instanceof require("node:net").Socket;
-
-    if (!this.#handle) {
-      if (message === undefined) throw $ERR_MISSING_ARGS("message");
-      if (typeof message === "function" || typeof message === "symbol" || typeof message === "bigint") {
-        throw $ERR_INVALID_ARG_TYPE("message", ["string", "object", "number", "boolean"], message);
-      }
-      if (handle && !isSocket && typeof handle.close !== "function") throw $ERR_INVALID_HANDLE_TYPE();
-      // For what it throws.
-      if (this.#serializationOfBrokenChannel === "json") JSON.stringify(message);
-      if (isSocket && !options?.keepOpen) handle.destroy();
-      process.nextTick(onSent, brokenPipeError());
-      return true;
-    }
-
-    if (isSocket) require("internal/socket_list").willSend(this, handle);
-    return this.#handle.send(message, handle, options, onSent);
+    });
   }
 
   #onDisconnect(firstTime: boolean) {
@@ -1952,12 +1803,7 @@ class ChildProcess extends EventEmitter {
       this.emit("error", $ERR_IPC_DISCONNECTED());
       return;
     }
-    if (this.#handle) {
-      this.#handle.disconnect();
-    } else {
-      this.#serializationOfBrokenChannel = undefined;
-      process.nextTick(() => this.emit("disconnect"));
-    }
+    this.#handle!.disconnect();
     this.channel = null;
   }
 
@@ -2012,6 +1858,61 @@ class ChildProcess extends EventEmitter {
     if (this.#processWrap) this.#processWrap.unref();
     else this.#setRefs(false, this.#channelHasRef);
     activeResources?.setHasRef(this, false);
+  }
+
+  // Static initializer to make stdio properties enumerable on the prototype
+  // This fixes libraries like tinyspawn that use Object.assign(promise, childProcess)
+  static {
+    Object.defineProperties(this.prototype, {
+      stdin: {
+        __proto__: null,
+        get: function (this: ChildProcess) {
+          if (this.#handle === undefined) return undefined;
+          const value = (this.#stdin ??= this.#getBunSpawnIo(0, false));
+          // Define as own enumerable property on first access
+          $putByValDirect(this, "stdin", value);
+          return value;
+        },
+        enumerable: true,
+        configurable: true,
+      },
+      stdout: {
+        __proto__: null,
+        get: function (this: ChildProcess) {
+          if (this.#handle === undefined) return undefined;
+          const value = (this.#stdout ??= this.#getBunSpawnIo(1, false));
+          // Define as own enumerable property on first access
+          $putByValDirect(this, "stdout", value);
+          return value;
+        },
+        enumerable: true,
+        configurable: true,
+      },
+      stderr: {
+        __proto__: null,
+        get: function (this: ChildProcess) {
+          if (this.#handle === undefined) return undefined;
+          const value = (this.#stderr ??= this.#getBunSpawnIo(2, false));
+          // Define as own enumerable property on first access
+          $putByValDirect(this, "stderr", value);
+          return value;
+        },
+        enumerable: true,
+        configurable: true,
+      },
+      stdio: {
+        __proto__: null,
+        get: function (this: ChildProcess) {
+          if (this.#handle === undefined) return undefined;
+          const value = (this.#stdioObject ??= this.#createStdioObject());
+          // Define as own enumerable property on first access
+          $putByValDirect(this, "stdio", value);
+          return value;
+        },
+        enumerable: true,
+        configurable: true,
+      },
+    });
   }
 }
 

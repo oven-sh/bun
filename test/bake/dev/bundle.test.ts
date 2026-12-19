@@ -1777,6 +1777,20 @@ const separateSSRGraph = { ...minimalFramework.serverComponents!, separateSSRGra
     "index.ts": `${script}\nimport.meta.hot.accept();`,
     ...files,
   });
+  devTest("a file is imported with two types and without a plain import", {
+    files: page(
+      `import text from "./a.data" with { type: "text" };
+       import toml from "./a.data" with { type: "toml" };
+       console.log([text, toml]);`,
+      { "a.data": `n = 1` },
+    ),
+    async test(dev) {
+      await using c = await dev.client("/");
+      await c.expectMessage(["n = 1", { n: 1 }]);
+      await dev.write("a.data", `n = 2`);
+      await c.expectMessage(["n = 2", { n: 2 }]);
+    },
+  });
   devTest("a module with a type fails and is fixed", {
     files: page(
       `import text from "./a.txt"; import json from "./a.txt" with { type: "json" }; console.log(text + json);`,

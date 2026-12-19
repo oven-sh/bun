@@ -1229,7 +1229,7 @@ function findBoundaries(modules: Record<Id, UnloadedModule>, sourceMapId: Source
       reached.push(mod);
 
       // Modules that mutate data are implied to handle updates via reusing their `data` property
-      if (!mod.selfAccept && Object.keys(mod.data).length > 0) mod.selfAccept = implicitAcceptFunction;
+      if (!mod.selfAccept && Object.keys(mod.data ?? {}).length > 0) mod.selfAccept = implicitAcceptFunction;
 
       // All importers will be visited
       if (!mod.selfAccept && mod.importers.size === 0) {

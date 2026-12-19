@@ -482,6 +482,38 @@ devTest("a boundary can set import.meta.hot.data to null", {
     await c.expectMessage(2);
   },
 });
+for (const value of ["null", "undefined"]) {
+  const dep = `export default 1; import.meta.hot.data = ${value};`;
+  devTest(`a module below a boundary can set import.meta.hot.data to ${value}`, {
+    files: {
+      "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+      "index.ts": `
+        import n from "./dep";
+        console.log(n);
+        import.meta.hot.accept();
+      `,
+      "dep.ts": dep,
+    },
+    async test(dev) {
+      await using c = await dev.client("/");
+      await c.expectMessage(1);
+      await dev.write("dep.ts", `export default 2;`);
+      await c.expectMessage(2);
+    },
+  });
+  devTest(`server: a module can set import.meta.hot.data to ${value}`, {
+    framework: minimalFramework,
+    files: {
+      "routes/index.ts": `import n from "../dep"; export default () => new Response(n);`,
+      "dep.ts": dep,
+    },
+    async test(dev) {
+      await dev.fetch("/").equals("1");
+      await dev.write("dep.ts", `export default 2;`);
+      await dev.fetch("/").equals("2");
+    },
+  });
+}
 devTest("an import of the text of a file doesn't move a boundary ahead when the code of the file is affected", {
   files: {
     "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),

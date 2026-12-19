@@ -2263,7 +2263,6 @@ dependencies = [
  "bun_core",
  "bun_errno",
  "bun_paths",
- "bun_sema_standalone",
  "bun_sys",
  "bun_threading",
  "bun_wyhash",

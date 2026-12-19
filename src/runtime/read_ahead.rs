@@ -614,6 +614,7 @@ fn transpile(
     let transpiler = &mut *tools.transpiler;
     let log = transpiler.log();
     log.replace(bun_ast::Log::init());
+    let mut file = None;
     let mut data_url_body = Vec::new();
     let options = &transpiler.options;
     let parse_options = ParseOptions {
@@ -623,6 +624,7 @@ fn transpile(
         loader,
         dirname_fd: bun_sys::Fd::INVALID,
         file_descriptor: None,
+        opened_file: Some(&mut file),
         macro_remappings: Default::default(),
         macro_last_argument: None,
         jsx: options.jsx.clone(),

@@ -43,9 +43,7 @@ fn watch_event_from_kevent(kevent: &libc::kevent) -> WatchEvent {
     if (kevent.fflags & libc::NOTE_ATTRIB) > 0 {
         op |= Op::METADATA;
     }
-    // `NOTE_LINK` also comes with `NOTE_WRITE`, when a folder was created in this one or removed from it.
-    let is_unlinked = op.contains(Op::DELETE) && (kevent.fflags & libc::NOTE_LINK) > 0;
-    if (kevent.fflags & libc::NOTE_RENAME) > 0 || is_unlinked {
+    if (kevent.fflags & (libc::NOTE_RENAME | libc::NOTE_LINK)) > 0 {
         op |= Op::RENAME;
     }
     if (kevent.fflags & libc::NOTE_WRITE) > 0 {
@@ -96,11 +94,6 @@ pub(crate) fn watch_loop_cycle(this: &Watcher, thread: &mut WatcherThread) -> bu
         }
     }
 
-    // The watch of a deleted file or folder has ended.
-    let ended: Vec<_> = (thread.watch_events[..out_len].iter())
-        .filter(|it| it.op.contains(Op::DELETE))
-        .map(|it| it.index)
-        .collect();
-    this.dispatch_file_updates(thread, out_len, &[], &ended);
+    this.dispatch_file_updates(thread, out_len, &[]);
     Ok(())
 }

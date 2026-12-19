@@ -80,7 +80,6 @@ const crates = [
   "bun_text_diff",
   "bun_trim",
   "bun_valkey",
-  "bun_watcher",
   "bun_webp",
   "bun_websocket",
   "bun_wyhash",

@@ -727,6 +727,7 @@ impl TransformTask {
             replace_exports: Some(&self.replace_exports),
             ts_config: tsconfig.map(TSConfigJSON::settings).unwrap_or_default(),
             macro_last_argument: None,
+            opened_file: None,
             test_role: bun_ast::runtime::TestRunRole::None,
             set_breakpoint_on_first_line: false,
             remove_cjs_module_wrapper: false,
@@ -1040,6 +1041,7 @@ impl JSTranspiler {
             ts_config: (config.tsconfig.as_deref())
                 .map(TSConfigJSON::settings)
                 .unwrap_or_default(),
+            opened_file: None,
             test_role: bun_ast::runtime::TestRunRole::None,
             set_breakpoint_on_first_line: false,
             remove_cjs_module_wrapper: false,

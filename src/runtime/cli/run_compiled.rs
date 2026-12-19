@@ -439,18 +439,6 @@ struct WatchedFiles {
 
 struct RestartOnChange;
 
-impl RestartOnChange {
-    fn restart() {
-        Output::flush();
-        bun_removable_features::removable_body!(HotReload, Abort, {
-            bun_core::reload_process(
-                CLEARS_TERMINAL.load(Ordering::Relaxed),
-                bun_core::OnReloadFailure::Exit,
-            );
-        });
-    }
-}
-
 impl WatcherContext for RestartOnChange {
     fn on_file_update(
         &mut self,
@@ -459,13 +447,16 @@ impl WatcherContext for RestartOnChange {
         _: &WatchList,
         _: &mut Evictions,
     ) {
-        if !events.is_empty() {
-            Self::restart();
+        if events.is_empty() {
+            return;
         }
-    }
-
-    fn on_files_moved_or_created(&mut self, _: &[Vec<u8>]) {
-        Self::restart();
+        Output::flush();
+        bun_removable_features::removable_body!(HotReload, Abort, {
+            bun_core::reload_process(
+                CLEARS_TERMINAL.load(Ordering::Relaxed),
+                bun_core::OnReloadFailure::Exit,
+            );
+        });
     }
 
     fn on_error(&mut self, error: bun_sys::Error) {

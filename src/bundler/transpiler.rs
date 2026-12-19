@@ -311,13 +311,7 @@ impl<'a> Transpiler<'a> {
                 // Bust directory cache and try again
                 let top_level_dir = Fs::FileSystem::get().top_level_dir();
                 let buster_name = bun_paths::Path::resolve(&[top_level_dir, entry_point, b".."]);
-                let path = bun_paths::Path::resolve(&[top_level_dir, entry_point]);
-                let mut busted = (self.resolver).watch_missing_file(
-                    top_level_dir,
-                    &path,
-                    bun_ast::ImportKind::EntryPointBuild,
-                );
-                busted |= self.resolver.bust_dir_cache(&buster_name);
+                let mut busted = self.resolver.bust_dir_cache(&buster_name);
                 // `load_as_file` caches the listing under the entry point's own spelling.
                 if bun_paths::is_absolute(entry_point) {
                     let as_spelled = bun_paths::dirname_or_root(entry_point);
@@ -804,6 +798,9 @@ pub struct ParseOptions<'a, 'b> {
     pub dirname_fd: FD,
     pub file_descriptor: Option<FD>,
 
+    /// On exception, we might still want to watch the file.
+    pub opened_file: Option<&'b mut Option<bun_sys::File>>,
+
     pub path: bun_paths::fs::Path<'a>,
     pub loader: options::Loader,
     /// `BundleOptions.jsx` — the file-backed `options_impl::jsx::Pragma`, NOT
@@ -1207,6 +1204,13 @@ impl<'a> Transpiler<'a> {
                     return None;
                 }
             };
+            // Windows may refuse to put another file in the place of one that is open, and watches by path.
+            if !cfg!(windows)
+                && let Some(opened_file) = this_parse.opened_file
+                && let Some(bun_sys::MaybeOwnedFile::Owned(file)) = entry.file
+            {
+                *opened_file = Some(file);
+            }
             bun_ast::Source {
                 path: bun_paths::fs::Path {
                     namespace: b"file",
@@ -2541,6 +2545,7 @@ impl<'a> Transpiler<'a> {
                     loader,
                     dirname_fd,
                     file_descriptor: None,
+                    opened_file: None,
                     macro_remappings,
                     macro_last_argument: None,
                     jsx,

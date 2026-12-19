@@ -42,11 +42,11 @@ impl DevServer {
     /// Expects dependency list to be already freed.
     pub(crate) fn free_directory_watch(&mut self, entry_index: usize) {
         let store = &mut self.directory_watchers;
-        let path = &store.watches.keys()[entry_index];
+        let entry = store.watches.values()[entry_index];
 
         bun_core::scoped_log!(DevServer, "DirectoryWatchStore.freeEntry({})", entry_index);
 
-        self.bun_watcher.remove(Watcher::get_hash(path));
+        self.bun_watcher.remove_at_index(entry.watch_index);
 
         // The Box key drops on swap_remove_at.
         let _ = store.watches.swap_remove_at(entry_index);
@@ -64,6 +64,8 @@ impl DevServer {
 pub(crate) struct Entry {
     /// `Dep.Index` — head of the singly-linked dep chain for this dir.
     pub(crate) first_dep: u32,
+    /// To pass to `Watcher::remove_at_index`.
+    pub(crate) watch_index: bun_watcher::WatchItemIndex,
 }
 /// `DirectoryWatchStore.Dep` — one resolution-failure to retry on dir change.
 pub(crate) struct Dep {
@@ -259,12 +261,14 @@ impl DevServer {
             return;
         }
 
-        let hash = Watcher::get_hash(dir_name_to_watch);
-        if (self.bun_watcher.add_directory(dir_name_to_watch, hash)).is_err() {
+        let Ok(watch_index) = self
+            .bun_watcher
+            .add_directory(dir_name_to_watch, Watcher::get_hash(dir_name_to_watch))
+        else {
             // TODO: watch the parent of a directory that does not exist yet (BUN-10968).
             let _ = store.watches.swap_remove_at(gop_index);
             return; // ignoring watch errors.
-        }
+        };
 
         let dep = store.append_dep_assume_capacity(Dep {
             next: None,
@@ -273,7 +277,10 @@ impl DevServer {
             resolved_in,
             kind,
         });
-        store.watches.values_mut()[gop_index] = Entry { first_dep: dep };
+        store.watches.values_mut()[gop_index] = Entry {
+            first_dep: dep,
+            watch_index,
+        };
     }
 }
 

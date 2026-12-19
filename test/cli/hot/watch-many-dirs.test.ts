@@ -150,15 +150,39 @@ if (globalThis.reloaded++ >= ${maxCount}) process.exit(0);
       };
 
       await waitForReload(0);
-      for (let i = 1; i <= 17; i++) {
+      // Warm up so both files reach their steady state in the watchlist (the
+      // entrypoint is added fd-less before its first transpile; dep's stored
+      // fd settles on its first edited reload).
+      for (let i = 1; i <= 2; i++) {
         saveDep(String(dir), i);
         await waitForReload(i);
       }
-      // inotify watches by path. A reload that is still under way can have a
-      // file open for a moment; a leak per reload is far more than that.
-      const { entry, dep } = countFileFds();
-      expect(entry).toBeLessThanOrEqual(1);
-      expect(dep).toBeLessThanOrEqual(1);
+      const before = countFileFds();
+      // Guard against a vacuous pass: the entrypoint's stored descriptor must
+      // be visible in the baseline. (dep's can be transiently closed by a
+      // directory-event eviction, so it gets no such guard.)
+      expect(before.entry).toBeGreaterThan(0);
+
+      const reloads = 15;
+      for (let i = 3; i <= reloads + 2; i++) {
+        saveDep(String(dir), i);
+        await waitForReload(i);
+      }
+      const after = countFileFds();
+
+      // One handle's transient presence between samples is not a leak; a
+      // per-reload leak shows up as +reloads.
+      expect({
+        before,
+        after,
+        entryDelta: Math.min(after.entry - before.entry, 1),
+        depDelta: Math.min(after.dep - before.dep, 1),
+      }).toEqual({
+        before,
+        after,
+        entryDelta: after.entry - before.entry,
+        depDelta: after.dep - before.dep,
+      });
     },
     60000,
   );

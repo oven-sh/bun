@@ -2015,6 +2015,8 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 _ => ModuleType::Unknown,
             };
 
+            let mut input_file = None;
+
             // ── Node-fallback virtual source ────────────────────────────────
             let fallback_source: bun_ast::Source;
             let mut virtual_source = args.virtual_source;
@@ -2061,6 +2063,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     loader,
                     dirname_fd: bun_sys::Fd::INVALID,
                     file_descriptor: None,
+                    opened_file: Some(&mut input_file),
                     macro_remappings,
                     jsx: options.jsx.clone(),
                     ts_config: options.ts_config,
@@ -2106,13 +2109,6 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 // dispatch at runtime via the const-generic bool.
                 let return_file_only =
                     disable_transpilying || matches!(loader, L::Json | L::Binary);
-                if !disable_transpilying
-                    && virtual_source.is_none()
-                    && let Some(watcher) = watcher_for_file(jsc_vm, path.text)
-                {
-                    // Before the read, so that a change during it is an event too.
-                    let _ = watcher.add_file_by_path_slow(path.text);
-                }
                 let parse_result: Option<ParseResult> = if DATA_ONLY {
                     // SAFETY: JS thread; a data file runs no script.
                     let transpiler = unsafe { &mut *transpiler };
@@ -2135,6 +2131,10 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
 
                 // The block moves the whole `Option`, so its borrow of `data_url_body` ends with the print.
                 let Some(mut parse_result) = ({ parse_result }) else {
+                    // Register with watcher even on parse failure.
+                    if !disable_transpilying {
+                        maybe_watch_file(jsc_vm, &mut input_file, is_node_override, path, hash);
+                    }
                     arena_guard.2.set(false); // give_back_arena = false
                     // Node compile cache: record the failed module so exit-time
                     // persist logs the "was not initialized" skip (Node parity).
@@ -2167,6 +2167,11 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                             extra: &wasm_extra,
                         },
                     );
+                }
+
+                // Register with watcher on success too.
+                if !disable_transpilying {
+                    maybe_watch_file(jsc_vm, &mut input_file, is_node_override, path, hash);
                 }
 
                 if args.log.has_errors() {
@@ -2767,20 +2772,53 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
     }
 }
 
-/// `None` without a watcher, and for a file of an installed package.
-fn watcher_for_file<'a>(
-    jsc_vm: &'a VirtualMachine,
-    path: &[u8],
-) -> Option<&'a bun_watcher::OwnedWatcher> {
-    let is_watched =
-        || bun_paths::is_absolute(path) && !bun_core::strings::contains(path, b"node_modules");
-    jsc_vm.bun_watcher.get().as_ref().filter(|_| is_watched())
+/// Register the just-opened file
+/// with the dev-server watcher (if enabled, absolute, and not in
+/// `node_modules`). Factored out of the two call sites.
+#[inline]
+fn maybe_watch_file(
+    jsc_vm: &VirtualMachine,
+    input_file: &mut Option<bun_sys::File>,
+    is_node_override: bool,
+    path: &Fs::Path,
+    hash: u32,
+) {
+    let Some(watcher) = jsc_vm.bun_watcher.get() else {
+        return;
+    };
+    if input_file.is_none() {
+        return;
+    }
+    if is_node_override
+        || !bun_paths::is_absolute(path.text)
+        || bun_core::strings::contains(path.text, b"node_modules")
+    {
+        return;
+    }
+    let _ = watcher.add_file(input_file.take(), path.text, hash);
 }
 
-fn auto_watch_file(jsc_vm: &VirtualMachine, path: &[u8]) {
-    if let Some(watcher) = watcher_for_file(jsc_vm, path) {
-        let _ = watcher.add_file_by_path_slow(path);
+/// Like `maybe_watch_file`, for a file the transpiler didn't open itself.
+fn auto_watch_file(jsc_vm: &VirtualMachine, path_text: &[u8]) {
+    let Some(watcher) = jsc_vm.bun_watcher.get() else {
+        return;
+    };
+    if !bun_paths::is_absolute(path_text) || bun_core::strings::contains(path_text, b"node_modules")
+    {
+        return;
     }
+    // kqueue watchers need a file descriptor to receive event notifications on it; inotify/win32 watch by path.
+    let file = if bun_watcher::REQUIRES_FILE_DESCRIPTORS {
+        let path = bun_paths::Path::from(path_text);
+        match bun_sys::File::open(&path, bun_watcher::WATCH_OPEN_FLAGS, 0) {
+            Ok(file) => Some(file),
+            Err(_) => return,
+        }
+    } else {
+        None
+    };
+    let hash = bun_watcher::Watcher::get_hash(path_text);
+    let _ = watcher.add_file(file, path_text, hash);
 }
 
 struct CssModuleHost<'a>(&'a VirtualMachine);

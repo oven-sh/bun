@@ -4760,8 +4760,25 @@ pub mod bv2_impl {
                             // TODO: support explicit watchFiles array. this is not done
                             // right now because DevServer requires a table to map
                             // watched files and dirs to their respective dependants.
+                            let file = if bun_watcher::REQUIRES_FILE_DESCRIPTORS {
+                                match bun_sys::File::open(
+                                    &bun_paths::Path::from(path.text),
+                                    bun_watcher::WATCH_OPEN_FLAGS,
+                                    0,
+                                ) {
+                                    bun_sys::Result::Ok(file) => Some(file),
+                                    bun_sys::Result::Err(_) => break 'add_watchers,
+                                }
+                            } else {
+                                None
+                            };
+
                             // Failures to watch are intentionally ignored.
-                            let _ = bun_watcher.add_file_by_path_slow(path.text);
+                            let _ = bun_watcher.add_file(
+                                file,
+                                path.text,
+                                bun_wyhash::hash(path.text) as u32,
+                            );
                         }
                     }
                 }
@@ -5275,7 +5292,7 @@ pub mod bv2_impl {
             namespace == b"file" && bun_paths::is_absolute(path) && self.should_add_watcher(path)
         }
 
-        pub(crate) fn should_add_watcher(&self, path: &[u8]) -> bool {
+        fn should_add_watcher(&self, path: &[u8]) -> bool {
             if self.dev_server.is_some() {
                 strings::index_of(path, b"/node_modules/").is_none()
                     && !(cfg!(windows) && strings::contains(path, bun_paths::NODE_MODULES_NEEDLE))
@@ -6425,15 +6442,8 @@ pub mod bv2_impl {
                                             bstr::BStr::new(&source.path.text),
                                             bstr::BStr::new(&import_record.path.text)
                                         );
-                                        let has_dev_server = self.dev_server.is_some();
                                         let resolver =
                                             &mut self.transpiler_for_target(target).resolver;
-                                        let is_watched = !has_dev_server
-                                            && resolver.watch_missing_file(
-                                                source_dir,
-                                                path_on_disk,
-                                                import_record.kind,
-                                            );
                                         let busted = resolver.bust_dir_cache_from_specifier(
                                             source.path.text,
                                             path_on_disk,
@@ -6446,7 +6456,7 @@ pub mod bv2_impl {
                                                 import_record.kind,
                                             );
                                         // Only re-query if we previously had something cached.
-                                        if busted || has_new_package || is_watched {
+                                        if busted || has_new_package {
                                             had_busted_dir_cache = true;
                                             continue 'inner;
                                         }
@@ -7426,15 +7436,31 @@ pub mod bv2_impl {
                 }
             }
 
-            // The task has added each file that it read. A native plugin can give the text without a read.
-            if parse_result.is_on_disk
-                && let Some(bun_watcher) = &this.bun_watcher
-            {
-                let source_index = parse_result.value.source_index();
-                let sources = this.graph.input_files.items_source();
-                let source_path = sources[source_index as usize].path.text;
-                if this.should_add_watcher(source_path) {
-                    let _ = bun_watcher.add_file_by_path_slow(source_path);
+            // To minimize contention, watchers are appended on the bundle thread.
+            if let Some(bun_watcher) = &this.bun_watcher {
+                if let Some(file) = parse_result.file_to_watch.take() {
+                    let source_index = parse_result.value.source_index();
+                    // borrowck — read the source path before
+                    // `should_add_watcher(&self)` so the column borrow is released.
+                    let source_path = this.graph.input_files.items_source()[source_index as usize]
+                        .path
+                        .text;
+                    if this.should_add_watcher(source_path) {
+                        match file {
+                            bun_sys::MaybeOwnedFile::Borrowed(_) => {
+                                let _ = bun_watcher.add_file_by_path_slow(source_path);
+                            }
+                            bun_sys::MaybeOwnedFile::Owned(file) => {
+                                let hash = bun_wyhash::hash(source_path) as u32;
+                                let _ = match Fs::as_interned_path(source_path) {
+                                    Some(path) if !cfg!(windows) => {
+                                        bun_watcher.add_file_static(Some(file), path, hash)
+                                    }
+                                    _ => bun_watcher.add_file(Some(file), source_path, hash),
+                                };
+                            }
+                        }
+                    }
                 }
             }
 

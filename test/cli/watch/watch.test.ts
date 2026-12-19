@@ -818,7 +818,7 @@ const watchCloexecFiles = {
 // The numbered fds of `pid` under `cwd`, keyed by the path relative to it
 // ("/" is the directory itself). The watcher thread registers the entrypoint,
 // its import and their directory after the script starts, so this polls until
-// all three are open. Linux watches by path and keeps no file open.
+// all three are open.
 async function watchedFds(pid: number, cwd: string): Promise<Map<string, string[]>> {
   for (;;) {
     const watched = new Map<string, string[]>();
@@ -828,7 +828,7 @@ async function watchedFds(pid: number, cwd: string): Promise<Map<string, string[
       const rel = path.slice(cwd.length) || "/";
       watched.set(rel, [...(watched.get(rel) ?? []), fd]);
     }
-    if (isLinux || watched.size >= 3) return watched;
+    if (watched.size >= 3) return watched;
     await Bun.sleep(10);
   }
 }
@@ -850,25 +850,24 @@ it.skipIf(isWindows || (isMacOS && !Bun.which("lsof")))(
     });
     const out = stdoutWaiter(watchee);
     await out.waitFor("started 1");
-    const countFds = async () => (await watchedFds(watchee.pid, cwd)).get("/")?.length ?? 0;
-    const before = await countFds();
+    const before = (await watchedFds(watchee.pid, cwd)).get("/")!.length;
 
     for (let i = 2; i <= 3; i++) {
       save(join(cwd, "dep.ts"), `export const x = ${i};`);
       await out.waitFor(`started ${i}`);
     }
-    const after = await countFds();
+    const after = (await watchedFds(watchee.pid, cwd)).get("/")!.length;
     out.release();
 
-    if (!isLinux) expect(before).toBe(1);
+    expect(before).toBe(1);
     expect(after).toBe(before);
   },
 );
 
-// inotify reports that a file was deleted only when nobody has it open.
-// Linux hides a leak behind its close_range() sweep, so this reads O_CLOEXEC
-// from /proc instead of counting fds across reloads.
-it.skipIf(!isLinux)("watcher keeps no file open and opens inotify with O_CLOEXEC", async () => {
+// The flag itself. Linux hides the leak behind its close_range() sweep, so
+// this reads O_CLOEXEC from /proc for every fd the watcher holds instead of
+// counting fds across reloads.
+it.skipIf(!isLinux)("watcher opens the watched directory and files with O_CLOEXEC", async () => {
   using dir = tempDir("watch-cloexec", watchCloexecFiles);
   const cwd = realpathSync(String(dir));
   watchee = spawn({
@@ -882,7 +881,6 @@ it.skipIf(!isLinux)("watcher keeps no file open and opens inotify with O_CLOEXEC
   const out = stdoutWaiter(watchee);
   await out.waitFor("started 1");
   const watched = await watchedFds(watchee.pid, cwd);
-  const inotify = openFds(watchee.pid).filter(({ path }) => path === "anon_inode:inotify");
   out.release();
 
   const O_CLOEXEC = 0o2000000;
@@ -891,42 +889,9 @@ it.skipIf(!isLinux)("watcher keeps no file open and opens inotify with O_CLOEXEC
       const fdinfo = readFileSync(`/proc/${watchee.pid}/fdinfo/${fd}`, "utf8");
       return parseInt(/flags:\s*(\d+)/.exec(fdinfo)![1], 8) & O_CLOEXEC;
     });
-  expect([...watched.keys()].filter(path => path !== "/")).toEqual([]);
-  expect(flagsOf(inotify.map(({ fd }) => fd))).toEqual([O_CLOEXEC]);
-});
-
-// The macro changes the file after the build read it, and before the build is done with it.
-// Windows may refuse to put another file in the place of one that is open.
-it.each(["written", "replaced"])("bun build --watch builds again when a file is %s while it is parsed", async how => {
-  using dir = tempDir("watch-build-change-during-parse", {
-    "entry.js": `
-        import { change } from "./change.js" with { type: "macro" };
-        console.log("version " + change());
-      `,
-    "next.js": `console.log("version 2");`,
-    "change.js": `
-        import { readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
-        import { join } from "node:path";
-        export function change() {
-          const [path, next] = ["entry.js", "next.js"].map(name => join(import.meta.dir, name));
-          if (${how === "replaced"}) renameSync(next, path);
-          else writeFileSync(path, readFileSync(next, "utf8").padEnd(statSync(path).size), { flag: "r+" });
-          return "1";
-        }
-      `,
+  expect(Object.fromEntries([...watched].sort().map(([rel, fds]) => [rel, flagsOf(fds)]))).toEqual({
+    "/": [O_CLOEXEC],
+    "/dep.ts": [O_CLOEXEC],
+    "/main.ts": [O_CLOEXEC],
   });
-  watchee = spawn({
-    cwd: String(dir),
-    cmd: [bunExe(), "build", "--watch", "--no-clear-screen", "entry.js"],
-    env: bunEnv,
-    stdout: "pipe",
-    stderr: "inherit",
-    stdin: "ignore",
-  });
-  const stdout = stdoutWaiter(watchee as Subprocess<"ignore", "pipe", any>);
-  await stdout.waitFor("version 2");
-  expect(stdout.output()).toContain("version 2");
-  // Windows keeps a folder that a process runs in.
-  watchee.kill("SIGKILL");
-  await watchee.exited;
 });

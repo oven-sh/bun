@@ -1003,16 +1003,30 @@ pub(crate) fn find_script_arg<'a>(args: &[&'a [u8]]) -> Option<&'a [u8]> {
     args.get(parsed.consumed).copied()
 }
 
-/// Whether V8 takes the flag, which is then not a mistake.
 // Read while a program starts, where `embed_compressed!` must not be used.
 #[cfg_attr(mordant, allow(compressible_embed))]
+fn v8_flags() -> impl Iterator<Item = &'static [u8]> {
+    strings::split(include_bytes!("v8_flags.txt"), b"\n").filter(|flag| !flag.is_empty())
+}
+
+/// `node --v8-options`. The `v8flags` package reads the names that follow "\nOptions:".
+#[cold]
+pub(crate) fn print_v8_options() {
+    Output::print(format_args!(
+        "Bun accepts these V8 options. Most have no effect on JavaScriptCore.\n\nOptions:\n"
+    ));
+    for flag in v8_flags() {
+        Output::print(format_args!("  --{}\n", BStr::new(flag)));
+    }
+}
+
+/// Whether V8 takes the flag, which is then not a mistake.
 fn is_v8_flag(arg: &[u8]) -> bool {
     let name = arg.strip_prefix(b"-").unwrap_or(arg);
     let name = without_value(name.strip_prefix(b"-").unwrap_or(name));
     let name = &normalize(&[b"--", name].concat())[2..];
     let positive = (name.strip_prefix(b"no-")).or_else(|| name.strip_prefix(b"no"));
-    strings::split(include_bytes!("v8_flags.txt"), b"\n")
-        .any(|flag| !flag.is_empty() && (flag == name || Some(flag) == positive))
+    v8_flags().any(|flag| flag == name || Some(flag) == positive)
 }
 
 pub(crate) struct NodeCommandLine {

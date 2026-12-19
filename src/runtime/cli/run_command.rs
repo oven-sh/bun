@@ -3103,6 +3103,10 @@ impl RunCommand {
             Output::println(format_args!("{}", cli::node_options::bash_completion()));
             Global::exit(0);
         }
+        if options.flag("--v8-options") {
+            cli::node_options::print_v8_options();
+            Global::exit(0);
+        }
 
         let first = ctx.positionals.first().map_or(&b""[..], |it| it);
         let has_file_arg = !first.is_empty() && first != b"-";

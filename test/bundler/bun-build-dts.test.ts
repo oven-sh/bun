@@ -203,14 +203,15 @@ export async function readUser(response: Response): Promise<User> {
     flags?: string[];
     warning?: RegExp;
   };
-  const build = async ({ files, compilerOptions, stated, flags = [] }: Row) => {
-    const dir = tempDir("build-dts-bun-types", {
+  const packageOf = ({ files, compilerOptions, stated }: Row) =>
+    tempDir("build-dts-bun-types", {
       ...files,
       "tsconfig.json": JSON.stringify({ compilerOptions }),
       "package.json": JSON.stringify({ name: "timers", version: "1.0.0", compilerOptions: stated }),
     });
-    const built = await bun(String(dir), "build", "./src/index.ts", "--outdir", "out", "--dts", ...flags);
-    return { dir, built, written: readdirSync(join(String(dir), "out")).sort() };
+  const build = async (dir: string, { flags = [] }: Row) => {
+    const built = await bun(dir, "build", "./src/index.ts", "--outdir", "out", "--dts", ...flags);
+    return { built, written: readdirSync(join(dir, "out")).sort() };
   };
 
   test.each<[string, Row]>([
@@ -272,8 +273,8 @@ export class Bus extends EventEmitter {
       },
     ],
   ])("the .aot.ts files are type checked with Bun's types: %s", async (_, row) => {
-    const { dir, built, written } = await build(row);
-    using _dir = dir;
+    using dir = packageOf(row);
+    const { built, written } = await build(String(dir), row);
     expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
     expect(written).toEqual(["index.aot.ts", "index.d.ts", "index.js"]);
   });
@@ -320,15 +321,15 @@ export class Bus extends EventEmitter {
       },
     ],
   ])("the .aot.ts files with a type error under Bun's types are left out: %s", async (_, row) => {
-    const { dir, built, written } = await build(row);
-    using _dir = dir;
+    using dir = packageOf(row);
+    const { built, written } = await build(String(dir), row);
     expect(built.stderr).toMatch(row.warning!);
     expect(built.exitCode).toBe(0);
     expect(written).toEqual(["index.d.ts", "index.js"]);
   });
 
   test("a callback that Node.js types gets no annotation in the .aot.ts file", async () => {
-    const { dir, built } = await build({
+    const row = {
       files: {
         ...typesOfNode,
         "src/index.ts": `import { readFile } from "node:fs";
@@ -339,8 +340,9 @@ export function size(path: string, done: (size: number) => void): void {
       },
       compilerOptions: nodeNext,
       flags: ["--target=node"],
-    });
-    using _dir = dir;
+    };
+    using dir = packageOf(row);
+    const { built } = await build(String(dir), row);
     expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
     expect(readFileSync(join(String(dir), "out/index.aot.ts"), "utf8")).toContain("(error, data) =>");
   });

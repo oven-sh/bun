@@ -1,5 +1,5 @@
 import { describe, expect } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 import { canTrim, model } from "../bundler/compile-trim-features";
 import { built, spawned, unsupported, withoutDebugInformation } from "./harness/commands";
@@ -154,7 +154,7 @@ function programOf(runsUnseenCode: string | undefined) {
       });
       const folder = String(dir);
       built(await trimmedIn(folder));
-      const removed = readRemovedFeatures(join(folder, "trimmed")) ?? [];
+      const removed = readRemovedFeatures(join(folder, isWindows ? "trimmed.exe" : "trimmed")) ?? [];
       const has = (name: string) => !removed.includes(model.features.find(feature => feature.name === name)!.index);
       const ran = await spawned([join(folder, "trimmed")], folder, env);
       expect({

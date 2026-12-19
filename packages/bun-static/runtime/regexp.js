@@ -5,8 +5,8 @@
 //   LOOK size expected body MATCH
 // POINT is a RUN of one code point. A lookbehind matches each character between two STEPs, which move back by one.
 // PEEK is a FORK in front of a CHAR, which it tests before it pushes anything.
-// A JUMP back counts towards the limit on backtracking. So does a TICK, which does nothing else.
-// Yarr takes over at that limit, so such a program has its source behind the last MATCH. See `re_hand_over`.
+// A JUMP back and a RUN without a bound spend the budget of a search. So does a TICK, which does nothing else.
+// Yarr takes over when that is gone, so such a program has its source behind the last MATCH. See `re_hand_over`.
 
 const [
   MATCH,
@@ -31,6 +31,8 @@ const [
 const UNBOUNDED = 536870912;
 /** Repetitions and lookbehinds are compiled by copying, up to so many words. */
 const MOST_COPIED = 16777216;
+/** The engine refuses most sources that are longer. Compiling one first could fill the heap. */
+const MAY_BE_TOO_LARGE = 1048576;
 const [REGISTERS, FOLDS_POINTS] = [4096, 8192];
 const DIGITS = [48, 57];
 const WORD = [48, 57, 65, 90, 95, 95, 97, 122];
@@ -478,6 +480,7 @@ class PatternCompiler {
     }
     if (asserts) this.invalid();
     const fork = this.eat("?") ? FORK_LAZY : FORK;
+    if (max === UNBOUNDED) this.isLimited = true;
     if (atom.length === 2 && atom[0] === CHAR) atom = runOf(pair(atom[1], atom[1]));
     if (fork === FORK && atom[0] === RUN && atom[1] === atom.length && atom[2] === 1 && atom[3] === 1) {
       atom[2] = min;
@@ -491,7 +494,6 @@ class PatternCompiler {
     for (let n = 2 * firstGroup; n < 2 * this.groups; n++) pair(UNSET, n, body);
     extend(body, atom);
     if (min + optional > 2 && hasManyWays(atom, min + optional)) (pair(TICK, 0, body), (this.isLimited = true));
-    if (max === UNBOUNDED) this.isLimited = true;
     const out = newList();
     for (let n = 0; n < min; n++) extend(out, body);
     const consumes = firstCharacters(pair(MATCH, 0, atom), 0, newList(), new Uint8Array(atom.length));
@@ -614,6 +616,7 @@ function knownPattern(source, flags) {
   return knownPatterns.get(key);
 }
 function newPattern(source, flags) {
+  if (source.length > MAY_BE_TOO_LARGE) checkPattern(source, flags);
   const pattern = new Pattern(source, flags);
   $c_re_adopt(pattern.code);
   if (pattern.error) checkPattern(source, flags);

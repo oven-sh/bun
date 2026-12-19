@@ -962,8 +962,9 @@ INLINE B re_rejects(const i32* pc, i32 c) {
   while (1 << *pc & (1 << RE_SAVE | 1 << RE_UNSET | 1 << RE_BOUNDARY | 1 << RE_START)) pc += 2;
   return *pc == RE_CHAR ? pc[1] != c : *pc == RE_RUN ? pc[2] && (c < 0 || !in_set(pc, c)) : *pc == RE_END && !pc[1] && c >= 0;
 }
-// How often groups may still repeat in this attempt, before Yarr takes over.
-static i64 re_rounds;
+// What this search may still spend before Yarr takes over. Each character that a run could give back costs 1.
+static i64 re_budget;
+constexpr i64 RE_ROUND_COST = 4;
 template<typename Unit> __attribute__((aligned(64))) static i64 re_run(const i32* code, const i32* pc, P s, i64 at) {
   u64 bottom = state.re_stack.length;
   const Unit* units = (Unit*)DATA(s);
@@ -978,6 +979,8 @@ template<typename Unit> __attribute__((aligned(64))) static i64 re_run(const i32
       while (at < limit && in_set(pc, units[at])) at++;
       if (!(ok = at >= lowest)) break;
       pc += pc[1];
+      if (at == lowest) continue;
+      if (UNLIKELY((re_budget -= at - lowest) < 0)) return state.re_stack.length = bottom, -1;
       if (*pc == RE_CHAR) while (at > lowest && next() != pc[1]) at--;
       if (at > lowest) re_push(pc - code, at - 1, lowest);
       continue;
@@ -996,11 +999,11 @@ template<typename Unit> __attribute__((aligned(64))) static i64 re_run(const i32
       re_push(pc + 2 - code, at, at);
       [[fallthrough]];
     case RE_JUMP:
-      if (pc[1] < 0 && UNLIKELY(--re_rounds < 0)) return state.re_stack.length = bottom, -1;
+      if (pc[1] < 0 && UNLIKELY((re_budget -= RE_ROUND_COST) < 0)) return state.re_stack.length = bottom, -1;
       pc += pc[1];
       continue;
     case RE_TICK:
-      if (UNLIKELY(--re_rounds < 0)) return state.re_stack.length = bottom, -1;
+      if (UNLIKELY((re_budget -= RE_ROUND_COST) < 0)) return state.re_stack.length = bottom, -1;
       break;
     case RE_SAVE:
     case RE_UNSET:
@@ -1097,18 +1100,18 @@ INLINE i64 re_find_start(const i32* first, P s, i64 from, i64 last) {
   return from == last ? from + 1 : IS_WIDE(s) ? re_find_member(first, (u16*)DATA(s), from, last + 1) : re_find_member(first, (u8*)DATA(s), from, last + 1);
 }
 
-// A pattern is often made again with another flag. `compiled` has the length and the address of each program that has machine code.
+// Where the instructions end.
+INLINE u64 re_end(const i32* code, u64 size) { return size - 1 - (code[size - 3] ? (code[size - 3] + 5) / 2 : 0); }
+// A pattern is often made again with another flag or spelling. `compiled` has the end, the address and the last index of each program that has machine code.
 static void re_adopt(P pattern, const u32* compiled) {
-  for (u64 last = 4ul * (LEN(pattern) - 1); *compiled; compiled += 2)
-    if (*compiled == LEN(pattern) && !memcmp(DATA(pattern), R_P(compiled[1]), last - 4)) UNTYPED(u32, DATA(pattern) + last) = UNTYPED(u32, R_P(compiled[1]) + last);
+  for (u64 end = re_end((i32*)DATA(pattern), LEN(pattern)); *compiled; compiled += 3)
+    if (*compiled == end && !memcmp(DATA(pattern), R_P(compiled[1]), 4 * end)) UNTYPED(u32, DATA(pattern) + 4ul * (LEN(pattern) - 1)) = UNTYPED(u32, R_P(compiled[1]) + 4ul * compiled[2]);
 }
 
 constexpr i32 YARR_MARK = 255;
 static i64 yarr_search(P code, P s, i64 from, B sticky);
 INLINE void note_search(P pattern, P s);
 RARE i64 re_hand_over(const i32* code, u64 size_and_width, P data, u64 length, i64 from, i64 last);
-// Where the instructions end.
-INLINE u64 re_end(const i32* code, u64 size) { return size - 1 - (code[size - 3] ? (code[size - 3] + 5) / 2 : 0); }
 // What src/patterns.ts knows of a compiled pattern. It is only worth finding out once a search has taken a while.
 struct Shortcuts {
   // If the pattern fails behind this first repetition, it does from anywhere in it.
@@ -1193,9 +1196,7 @@ OUTLINE i64 re_require(const i32* code, P s, i64 from) {
   return at | (at - from < 64 ? found + 1024 + 8 * best : found) << 32;
 }
 INLINE B re_attempt(const i32* code, P s, i64 from) {
-  // Yarr starts over, and is several times slower where it cannot remember what has failed.
-  re_rounds = (1 << 26) + 64l * LEN(s);
-  return (state.re_registers[1] = (IS_WIDE(s) ? re_run<u16> : re_run<u8>)(code, code + 1 + code[2], s, from)) >= 0 && re_rounds >= 0;
+  return (state.re_registers[1] = (IS_WIDE(s) ? re_run<u16> : re_run<u8>)(code, code + 1 + code[2], s, from)) >= 0 && re_budget >= 0;
 }
 // `from` is not the start of the text.
 OUTLINE i64 re_search_far(const i32* code, u64 size, P s, i64 from, i64 last) {
@@ -1207,7 +1208,7 @@ OUTLINE i64 re_search_far(const i32* code, u64 size, P s, i64 from, i64 last) {
     if (known.has_prefix && known.suits_wide && IS_WIDE(s)) from = re_seek_wide(known.prefix, DATA(s), from, LEN(s) - 2l);
     if ((from = re_find_start(code + 1, s, from, last)) > last) break;
     if (re_attempt(code, s, from)) return state.re_registers[0] = from;
-    if (re_rounds < 0) return re_hand_over(code, 2 * size + IS_WIDE(s), DATA(s), LEN(s), from, last);
+    if (re_budget < 0) return re_hand_over(code, 2 * size + IS_WIDE(s), DATA(s), LEN(s), from, last);
     if (!known.lead) continue;
     if (*known.lead == RE_RUN) while (from + 1 < LEN(s) && in_set(known.lead, str_code(s, from))) from++;
     else if (at_boundary(s, from, 2)) for (i64 to; (to = match_point(known.lead, s, from)) >= 0 && to < LEN(s);) from = to;
@@ -1225,13 +1226,15 @@ OUTLINE i64 re_search(P pattern, P s, i64 from, B sticky) {
   i64 last = LEN(s) - (i64)first[2];
   if (sticky || (*start == RE_START && !start[1])) last = i64_min(last, from);
   from = i64_max(from, 0);
+  // More than it takes Yarr to compile the source, and to fill its table for the whole text.
+  re_budget = code[LEN(pattern) - 3] ? 256 * (512l + LEN(pattern) + LEN(s)) : INT64_MAX;
   auto starts_with_anything = [&] { return *start == RE_RUN && start[3] >= MAX_LENGTH && in_set(start, ' ') && in_set(start, 'a'); };
   for (i64 cost = 256 + 2 * LEN(pattern), patience = from + cost; from <= last; from++) {
     if (UNLIKELY(from > patience) && from + (starts_with_anything() ? 48 : cost) < last && LEN(pattern) < 1 << 16) return re_search_far(code, LEN(pattern), s, from, last);
     i64 before = std::exchange(from, re_find_start(first, s, from, last));
     if (patience += (from - before) * 7 / 8; from > last) break;
     if (re_attempt(code, s, from)) return state.re_registers[0] = from;
-    if (re_rounds < 0) return re_hand_over(code, 2 * LEN(pattern) + IS_WIDE(s), DATA(s), LEN(s), from, last);
+    if (re_budget < 0) return re_hand_over(code, 2 * LEN(pattern) + IS_WIDE(s), DATA(s), LEN(s), from, last);
     patience -= starts_with_anything() ? 200 : 16;
   }
   return -1;

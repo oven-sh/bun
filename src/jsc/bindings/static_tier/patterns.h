@@ -136,7 +136,7 @@ static i64 yarr_search(P code, P s, i64 from, B sticky) {
   if (UNLIKELY(marks)) record_yarr_search((YarrProgram*)DATA(code));
   return yarr_run((YarrProgram*)DATA(code), s, from, sticky);
 }
-// The rest of a search that takes far too long. Yarr remembers what has failed, and gives up only where the engine does.
+// The rest of a search that has spent its budget. Yarr remembers what has failed, and gives up only where the engine does.
 RARE i64 re_hand_over(const i32* code, u64 size_and_width, P data, u64 length, i64 from, i64 last) {
   u32 size = size_and_width / 2, count = code[size - 3];
   // See "withSharedSets" of src/patterns.ts.
@@ -148,6 +148,7 @@ RARE i64 re_hand_over(const i32* code, u64 size_and_width, P data, u64 length, i
   for (u32 n = 0; n < count; n++) ((u16*)(p + 1))[n] = source ? str_code(source, n) : UNTYPED(u16, (P)(code + re_end(code, size)) + 2 * n);
   Sequence text { { IMMORTAL | STRING_TAG }, length, P_R(data), size_and_width & WIDE };
   i64 at = yarr_run(p, (P)&text, from, from == last);
+  if (p->serial) for (auto* form : std::exchange(yarr_entries[p->serial & (yarr_room - 1)], {}).forms) delete form;
   return fastFree(p), at;
 }
 // Why a pattern is invalid.

@@ -123,11 +123,17 @@ const NEWLINES = [10, 10, 13, 13, 0x2028, 0x2029];
 const WORD = [48, 57, 65, 90, 95, 95, 97, 122];
 /** So many characters are tested one by one before `re_skip` takes over. */
 const SHORT_RUN = 6;
+/** Before Yarr takes over, a search may go 2^8 rounds for each character, each instruction and 512 more. As `re_search`. */
+const [BUDGET_SHIFT, BUDGET_BASE] = [8, 512];
+/** Going back into a run takes about as long as eight rounds of a group, and one round as long as 2^3 characters of a run. */
+const [RETRY_COST, RUN_SHIFT] = [8, 3];
+/** A run of up to so many characters costs nothing. */
+const FREE_RUN = 32;
 
 const PARAMETERS = ["s", "first", "sticky"].map(name => parameter(name));
 const [s, first, sticky] = PARAMETERS;
-const [from, last, at, top, data, length, lowest, limit, entry, tried, rounds, patience] =
-  "from last at top data length lowest limit entry tried rounds patience".split(" ").map(name => variable(name));
+const [from, last, at, top, data, length, lowest, limit, entry, tried, budget, patience] =
+  "from last at top data length lowest limit entry tried budget patience".split(" ").map(name => variable(name));
 const advance = set(at, add(at, 1));
 const findEntry = set(entry, add(load(state("re_stack")), shl(top, 2)));
 const word = (n: number) => place("i32", entry, 4 * n, "backtracking");
@@ -313,7 +319,8 @@ export class Patterns {
 
   /** For `re_adopt`. */
   list() {
-    return this.#table([...this.names.keys().flatMap(code => [code.length, this.image.dataOf(code)]), 0], "array");
+    const entries = this.names.keys().flatMap(code => [endOf(code), this.image.dataOf(code), code.length - 1]);
+    return this.#table([...entries, 0], "array");
   }
 
   #table(values: number[], how: "bytes" | "array" = "bytes") {
@@ -343,6 +350,9 @@ export class Patterns {
       );
     };
     const comes = (next?: Next) => (next ? choose(lt(at, length), isIn(next.ranges), +next.ends) : YES);
+    /** A run of a set with so many characters of Latin-1 is read in chunks. */
+    const minChunked = wide ? 200 : 40;
+    const isChunked = (run: number[]) => [...Array(256).keys()].filter(c => has(run, c)).length >= minChunked;
     /** Advances while the characters are in the set, or else while they are not. */
     const skip = (ranges: number[], inside: boolean, end: Node, mayBeLong: boolean): Code => {
       const holds = inside ? isIn(ranges) : not(isIn(ranges));
@@ -354,7 +364,7 @@ export class Patterns {
       for (let c = 0; c < 256; c++)
         if (has(run, c) === +inside && (c < 255 || passesRest))
           ((rows[(c & 15) + 16 * (c >> 7)] |= 1 << ((c >> 4) & 7)), count++);
-      if (!mayBeLong || count < (wide ? 200 : 40)) return [set(limit, end), loop(and(lt(at, limit), holds), advance)];
+      if (!mayBeLong || count < minChunked) return [set(limit, end), loop(and(lt(at, limit), holds), advance)];
       if (wide) {
         const isWorthIt = and(lt(add(at, 16), limit), passesRest ? YES : below(unit(at), 255));
         const leap = set(at, native("re_skip_wide", this.#table(rows), data, at, limit));
@@ -382,8 +392,14 @@ export class Patterns {
     const lead = positions.find(pc => code[pc] !== SAVE && (code[pc] !== BOUNDARY || code[pc + 1] !== 2))!;
     const skipsLead =
       !program.refersBack && (code[lead] === RUN ? code[lead + 3] >= 2 ** 29 : program.repeatsSet(lead));
-    const ticks: Code[][] = [];
-    const tick = () => (ticks.push([]), ticks.at(-1));
+    const start = program.next(positions[0], true);
+    const isAnchored = start && !start.ends && !start.ranges.length;
+    const spend = (cost: Operand) => [set(budget, sub(budget, cost)), when(unlikely(lt(budget, 0)), goto("limit"))];
+    const spendSince = (begin: Node) =>
+      when(unlikely(gt(sub(at, begin), FREE_RUN)), spend(shr(sub(at, begin), RUN_SHIFT)));
+    /** These are only filled in if an attempt can go back. */
+    const ticks = new Map<Code[], Code>();
+    const tick = (payment: Code = spend(1), place: Code[] = []) => (ticks.set(place, payment), place);
 
     const instruction = (pc: number): Code => {
       const [op, x, least, most] = code.subarray(pc, pc + 4);
@@ -416,6 +432,10 @@ export class Patterns {
           if (op !== RUN || (least === 1 && most === 1)) return [expect(comes({ ranges, ends: false })), advance];
           const after = program.next(pc + x);
           const retries = least < most && (after ? overlap(after.ranges, ranges) : !program.cannotFail(pc + x));
+          const mayRescan =
+            most >= 2 ** 29 &&
+            (isAnchored ? resumed.size > 0 : pc !== lead || !skipsLead) &&
+            (looks.length > 0 || !program.cannotFail(pc + x));
           return [
             set(lowest, add(at, least)),
             most === 1
@@ -423,6 +443,8 @@ export class Patterns {
               : skip(ranges, true, most >= 2 ** 29 ? length : min(length, add(at, most)), most >= 2 ** 29),
             pc === lead && set(tried, at),
             least > 0 && expect(ge(at, lowest)),
+            // Chunks are too cheap to leave this code for. Such a run only pays for its retries.
+            mayRescan && (isChunked(runOf(ranges)) ? retries && tick([]) : tick(spendSince(lowest))),
             retries && [
               label(`R${pc}`),
               after &&
@@ -501,14 +523,12 @@ export class Patterns {
     };
 
     const body = positions.map(pc => [label(`L${pc}`), instruction(pc)]);
-    const isLimited = ticks.length > 0 && resumed.size > 0;
-    for (const place of isLimited ? ticks : [])
-      place.push(set(rounds, sub(rounds, 1)), when(unlikely(lt(rounds, 0)), goto("limit")));
+    const hasSource = code.at(-3) !== 0;
+    const isLimited = hasSource && ticks.size > 0 && (resumed.size > 0 || !isAnchored);
+    if (isLimited && resumed.size > 0) for (const [place, payment] of ticks) place.push(payment);
     // As in `(a){0}`.
     for (let n = 2; n < 2 * code[0]; n++)
       if (!positions.some(pc => code[pc] === SAVE && code[pc + 1] === n)) stale.add(n);
-    const start = program.next(positions[0], true);
-    const isAnchored = start && !start.ends && !start.ranges.length;
     const [shortest, farthest] = program.lengths();
     const prefix = !isAnchored && shortest >= 3 && program.prefix(3, wide)?.map(runOf);
     const nibbles = (run: number[]) => {
@@ -532,11 +552,12 @@ export class Patterns {
       (!seek || wide) &&
       positions.some(pc => pc > repeats && code[pc] === CHAR && !program.conditional.has(pc));
     const saved = { ...register(0), base: add(shl(bitXor(load(word(0)), -1), 2), RUNTIME.STATE) };
+    const backIntoRun = () => [set(lowest, load(word(2))), isLimited && spend(RETRY_COST)];
     const retry = [
       set(at, load(word(1))),
       select(
         low(load(word(0))),
-        [...resumed].map((name, n) => [[name[0] === "R" && set(lowest, load(word(2))), goto(name)], [n]]),
+        [...resumed].map((name, n) => [[name[0] === "R" && backIntoRun(), goto(name)], [n]]),
         OOPS,
       ),
     ];
@@ -550,6 +571,7 @@ export class Patterns {
       isAnchored ? set(last, min(last, int(0))) : when(ne(sticky, 0), set(last, min(last, at))),
       farthest < 2 ** 29 && !isAnchored && set(at, max(at, sub(length, farthest))),
       requires && set(patience, add(at, 128)),
+      isLimited && set(budget, shl(add(length, BUDGET_BASE + positions.length), BUDGET_SHIFT)),
       label("search"),
       requires &&
         when(unlikely(and(gt(at, patience), lt(add(at, 128), last))), [
@@ -567,8 +589,6 @@ export class Patterns {
       when(gt(at, last), ret(int(-1))),
       // Every failure seems to lead into each lookaround.
       positions.map(pc => code[pc] === LOOK && set(variable(`look${pc}`), 0)),
-      // As `re_attempt`.
-      isLimited && set(rounds, add(shl(length, 6), 2 ** 26)),
       skipsLead && wide && code[positions[0]] === BOUNDARY && set(tried, at),
       [set(from, at), set(top, 0), [...stale].map(n => store(register(n), -1))],
       body,
@@ -580,6 +600,8 @@ export class Patterns {
           findEntry,
           when(stale.size ? lt(load(word(0)), 0) : NO, store(saved, load(word(1))), retry),
         ),
+      // An attempt that never goes back only pays once it has failed.
+      isLimited && resumed.size === 0 && spendSince(from),
       isAnchored ? ret(int(-1)) : [set(at, skipsLead ? max(tried, add(from, 1)) : add(from, 1)), goto("search")],
       isLimited && [
         label("limit"),

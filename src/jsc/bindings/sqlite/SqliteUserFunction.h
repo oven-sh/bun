@@ -3,6 +3,7 @@
 // It calls SQLite, so include it after the SQLite header of the module (lazy_sqlite3.h on macOS).
 
 #include "root.h"
+#include "headers-handwritten.h"
 #include "OutPtr.h"
 #include "SqliteColumnNames.h"
 #include "SqlitePtr.h"
@@ -19,6 +20,13 @@
 // JSSQLStatement.cpp: the one-time sqlite3_config() calls of the process.
 extern "C" void Bun__initializeSQLite();
 
+enum class EmbeddedSQLiteExtension : uint8_t {
+    IsNotEmbedded,
+    WasGivenToSQLite,
+    CouldNotBeWritten,
+};
+extern "C" EmbeddedSQLiteExtension Bun__loadEmbeddedSQLiteExtension(const char* path, const char* entryPoint, void (*load)(void* context, const char* path, const char* entryPoint), void* context, Bun::OwnedString* unwritten);
+
 namespace Bun {
 
 // Before the first sqlite3_open_v2() of a call. False with an exception pending.
@@ -33,6 +41,37 @@ inline bool loadSQLite(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope
 #endif
     Bun__initializeSQLite();
     return true;
+}
+
+// sqlite3_load_extension(), which can also load a file of an executable: the loader of the system only sees a copy of it on the disk.
+inline int loadSQLiteExtension(sqlite3* db, const char* path, const char* entryPoint, char** error)
+{
+    struct Load {
+        sqlite3* db;
+        char** error;
+        int result;
+    } load { db, error, SQLITE_OK };
+    OwnedString unwritten;
+    switch (Bun__loadEmbeddedSQLiteExtension(
+        path, entryPoint, [](void* context, const char* writtenPath, const char* entryPointOfPath) {
+            auto& load = *static_cast<Load*>(context);
+            load.result = sqlite3_load_extension(load.db, writtenPath, entryPointOfPath, load.error);
+        },
+        &load, &unwritten)) {
+    case EmbeddedSQLiteExtension::IsNotEmbedded:
+        return sqlite3_load_extension(db, path, entryPoint, error);
+    case EmbeddedSQLiteExtension::WasGivenToSQLite:
+        return load.result;
+    case EmbeddedSQLiteExtension::CouldNotBeWritten: {
+        auto message = makeUTF8CString(unwritten.transferToWTFString());
+        size_t size = strlen(message.legacyCStringPointer()) + 1;
+        *error = static_cast<char*>(sqlite3_malloc64(size));
+        if (*error)
+            memcpy(*error, message.legacyCStringPointer(), size);
+        return SQLITE_CANTOPEN;
+    }
+    }
+    RELEASE_ASSERT_NOT_REACHED();
 }
 
 // SQLite TEXT / column names / errmsg can carry non-UTF-8 bytes (a Latin-1

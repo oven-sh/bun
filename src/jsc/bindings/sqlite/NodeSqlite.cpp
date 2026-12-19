@@ -1131,7 +1131,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncLoadExtension, (JSGlobalObject * globalOb
     }
 
     SqlitePtr<char> errmsg;
-    int r = sqlite3_load_extension(self->connection(), pathUtf8.legacyCStringPointer(), entryPtr, outPtr(errmsg));
+    int r = Bun::loadSQLiteExtension(self->connection(), pathUtf8.legacyCStringPointer(), entryPtr, outPtr(errmsg));
     if (r != SQLITE_OK) {
         WTF::String message = errmsg ? sqliteText(errmsg.get()) : WTF::String::fromUTF8(sqlite3_errstr(r));
         CHECK_UDF_EXCEPTION(scope);

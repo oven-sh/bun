@@ -84,6 +84,15 @@ A program that you start is the exception. `spawn()` and `execFile()` of an embe
 spawn(path.join(import.meta.dir, "bin/tool"), ["--version"]);
 ```
 
+A library that you load is another one. `dlopen()` from `bun:ffi` and `loadExtension()` from `bun:sqlite` and `node:sqlite` write an embedded library to the folder for temporary files and load it there:
+
+```ts
+// bun compile ./app.ts --asset ./extensions/vec0.so
+db.loadExtension(path.join(import.meta.dir, "extensions/vec0.so"));
+```
+
+SQLite finds the entry point of an extension by the name of its file: `sqlite3_vec_init` for `vec0.so`. A file that you import with `{ type: "file" }` has a hash in its name, so pass the entry point too: `db.loadExtension(file, "sqlite3_vec_init")`.
+
 ### Files that packages read
 
 When a package in `node_modules` reads one of its own files, such as a font or its `package.json`, the build embeds the file if it can see the read. `--explain` lists these files. The same goes for its native addons, the shared libraries beside them, and the programs that it starts. Workspace packages, linked packages, dotfiles, lockfiles and symlinks always need `--asset`.

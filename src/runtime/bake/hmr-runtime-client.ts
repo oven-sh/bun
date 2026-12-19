@@ -10,6 +10,7 @@ import {
   configureSourceMapGCSize,
   derefMapping,
   getKnownSourceMaps,
+  onSourceMapDropped,
   SourceMapURL,
 } from "./client/stack-trace";
 import { initWebSocket } from "./client/websocket";
@@ -248,6 +249,11 @@ const ws = initWebSocket(handlers, {
   onStatusChange(connected) {
     emitEvent(connected ? "bun:ws:connect" : "bun:ws:disconnect", null);
   },
+});
+
+onSourceMapDropped(id => {
+  const bytes = id.match(/../g)!.map(byte => parseInt(byte, 16));
+  ws.send(new Uint8Array(["u".charCodeAt(0), ...bytes]).buffer);
 });
 
 function onHmrLoadError(event: Event | string, source?: string, lineno?: number, colno?: number, error?: Error) {

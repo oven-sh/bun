@@ -3008,3 +3008,79 @@ test("an error in a hot update is reported with its file and source", async () =
   ]);
   expect(exitCode).toBe(0);
 });
+
+// Runs the script of the page itself, with as much of a browser as it needs to load updates.
+test("an open page gives the source maps of old updates back", async () => {
+  using dir = tempDir("dev-server-old-updates", {
+    "index.html": `<script type="module" src="./index.js"></script>`,
+    "index.js": `import { version } from "./names.js"; globalThis.version = version; import.meta.hot.accept();`,
+    "names.js": "export const version = 0;",
+    "serve.js": `
+      import index from "./index.html";
+      import { writeFileSync } from "node:fs";
+      const server = Bun.serve({ port: 0, development: { hmr: true }, routes: { "/": index } });
+      const origin = server.url.origin;
+      const html = await (await fetch(origin)).text();
+      const script = await (await fetch(origin + html.match(/src="([^"]+)"/)[1])).text();
+
+      const ids = [];
+      const blobs = new Map();
+      let updated;
+      globalThis.window = globalThis;
+      globalThis.location = { origin, href: origin + "/", host: server.url.host, pathname: "/", reload() { throw new Error("reload"); } };
+      globalThis.addEventListener = () => {};
+      globalThis.sessionStorage = undefined;
+      globalThis.History = class { pushState() {} replaceState() {} };
+      globalThis.HTMLElement = class {};
+      globalThis.MutationObserver = class { observe() {} disconnect() {} };
+      globalThis.document = {
+        hasFocus: () => true,
+        addEventListener() {},
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        createElement: () => ({ remove() {}, style: {} }),
+        head: { appendChild: async ({ src }) => { (0, eval)(await blobs.get(src).text()); updated(); } },
+      };
+      const { createObjectURL } = URL;
+      URL.createObjectURL = blob => {
+        const url = createObjectURL(blob);
+        blobs.set(url, blob);
+        return url;
+      };
+      globalThis.WebSocket = class extends WebSocket {
+        constructor(url) {
+          super(url);
+          this.addEventListener("message", ({ data }) => {
+            const id = Buffer.from(data).toString().match(/"([0-9a-f]{16})"\\)/)?.[1];
+            if (id) ids.push(id);
+          });
+          this.addEventListener("open", () => setTimeout(() => connected(), 100));
+        }
+      };
+      const { promise: connection, resolve: connected } = Promise.withResolvers();
+      (0, eval)(script);
+      await connection;
+
+      const filler = "// " + Buffer.alloc(200_000, "x") + "\\n";
+      for (let version = 1; version <= 40; version++) {
+        const { promise, resolve } = Promise.withResolvers();
+        updated = resolve;
+        writeFileSync(import.meta.dir + "/names.js", filler + "\\n".repeat(version) + "export const version = " + version + ";\\n");
+        await promise;
+      }
+      const status = async id => (await fetch(origin + "/_bun/client/" + id + ".js.map")).status;
+      console.log("RESULT", globalThis.version, ids.length, await status(ids[0]), await status(ids.at(-1)));
+      process.exit(0);
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "serve.js"],
+    cwd: String(dir),
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout).toContain("RESULT 40 40 404 200");
+  expect(exitCode).toBe(0);
+});

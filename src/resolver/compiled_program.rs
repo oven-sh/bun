@@ -172,6 +172,8 @@ pub struct CompiledProgram {
     further_package_names: NamesReadLater<CompiledFurtherPackageName>,
     /// Built with `--aot-allow-code-from-disk`. Whether the program itself loads such code is the image's to say.
     pub allows_code_from_disk: bool,
+    /// Built with `--aot-allow-executable-memory`: the process does not deny itself writable and executable memory.
+    pub allows_executable_memory: bool,
     pub names_plugin: bool,
     /// The last folders of the root directory where the program writes a path that goes up out of them and comes back.
     root_folders_spelled: &'static [u8],
@@ -713,6 +715,7 @@ impl CompiledProgram {
             loaders_given_to_build: b"",
             further_package_names: NamesReadLater::from(Box::default()),
             allows_code_from_disk: false,
+            allows_executable_memory: false,
             names_plugin: false,
             root_folders_spelled: b"",
             levels_above_root: 0,
@@ -763,6 +766,11 @@ impl CompiledProgram {
 
     pub fn with_code_from_disk(mut self, allows_code_from_disk: bool) -> CompiledProgram {
         self.allows_code_from_disk = allows_code_from_disk;
+        self
+    }
+
+    pub fn with_executable_memory(mut self, allows_executable_memory: bool) -> CompiledProgram {
+        self.allows_executable_memory = allows_executable_memory;
         self
     }
 

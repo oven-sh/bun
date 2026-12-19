@@ -812,6 +812,7 @@ _bun_compile_completion() {
         '--explain[List the code that compiled to a slow path]' \
         '--aot-huge-heap[Remove the 32 GB heap limit per thread]' \
         '--aot-allow-code-from-disk[Let import() and require() load code from disk at run time]' \
+        '--aot-allow-executable-memory[Let a native library generate machine code on Linux]' \
         '--aot-harden[Make a bug in the compiler harder to turn into a memory bug]:aot-harden' \
         '--aot-order[Lay the executable out by order files that runs of it wrote]:aot-order:_files' \
         '--aot-record-order[Build an executable that writes an order file when it runs]' \

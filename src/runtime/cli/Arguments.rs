@@ -760,6 +760,9 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
             "--aot-allow-code-from-disk       With --aot: let import(), require() and new Worker() load code that isn't in the executable from disk at run time. Makes it larger and slower"
         ),
         parse_param!(
+            "--aot-allow-executable-memory    With --aot: on Linux, don't deny the executable writable and executable memory when it starts, so a native library loaded with bun:ffi or as an addon can generate machine code"
+        ),
+        parse_param!(
             "--aot-harden <STR>...            With --aot: make a bug in the compiler harder to turn into a memory bug. Takes proof-checks, bounds-checks. Runs slower"
         ),
         parse_param!(

@@ -100,6 +100,8 @@ pub struct AotOptions {
     pub warns_of_rejections: bool,
     /// `--aot-allow-code-from-disk`: a path that is known only at run time may name a file with code that the build has not seen. Bun interprets it.
     pub loads_code_from_disk: bool,
+    /// `--aot-allow-executable-memory`: on Linux the executable does not deny itself writable and executable memory, so a native library can generate machine code in it.
+    pub allows_executable_memory: bool,
     /// `--aot-testing=IsolatedCodeFromDisk`, with `loads_code_from_disk`: such a file finds no file of the program. What it names lies on disk.
     pub isolates_code_from_disk: bool,
     /// `bun test --aot` without `--aot-allow-code-from-disk`: `loads_code_from_disk` holds for the files of the tests. A file that an executable would hold too finds what it finds there.
@@ -211,6 +213,7 @@ impl Default for AotOptions {
             features_of_embedded_options: Vec::new(),
             warns_of_rejections: false,
             loads_code_from_disk: false,
+            allows_executable_memory: false,
             isolates_code_from_disk: false,
             only_tests_load_code_from_disk: false,
             ir_output_path: None,
@@ -282,6 +285,7 @@ mod tests {
             features_of_embedded_options,
             warns_of_rejections,
             loads_code_from_disk,
+            allows_executable_memory,
             isolates_code_from_disk,
             only_tests_load_code_from_disk,
             ir_output_path,
@@ -344,6 +348,7 @@ mod tests {
         assert!(features_of_embedded_options.is_empty());
         assert!(!warns_of_rejections);
         assert!(!loads_code_from_disk);
+        assert!(!allows_executable_memory);
         assert!(!isolates_code_from_disk);
         assert!(!only_tests_load_code_from_disk);
         assert!(ir_output_path.is_none());

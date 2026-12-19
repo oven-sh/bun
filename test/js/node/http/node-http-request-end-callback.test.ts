@@ -182,8 +182,8 @@ it("the callback of end() gets no error when the server has reset the connection
 });
 
 it.each([
-  ["its last write fails", ["late"], ["finish", "ECONNRESET", "pipeline: ECONNRESET"]],
-  ["an earlier write has failed", ["late", "later"], ["ECONNRESET", "pipeline: ECONNRESET"]],
+  ["its last write fails", ["late"], ["finish", "error", "pipeline"]],
+  ["an earlier write has failed", ["late", "later"], ["error", "pipeline"]],
 ])("events of an upload from pipeline() over a connection that was reset, when %s", async (_, chunks, expected) => {
   const { promise: accepted, resolve: onAccepted } = Promise.withResolvers<Socket>();
   const server = createServer(onAccepted);
@@ -193,15 +193,25 @@ it.each([
     request.flushHeaders();
     const [socket] = await Promise.all([accepted, once(request, "socket").then(([it]) => once(it, "connect"))]);
     socket.on("error", () => {});
-    const events: unknown[] = [];
+    const events: string[] = [];
+    const errors: unknown[] = [];
     request.on("finish", () => events.push("finish"));
-    request.on("error", (error: NodeJS.ErrnoException) => events.push(error.code));
+    request.on("error", error => {
+      events.push("error");
+      errors.push(error);
+    });
     const closed = failed(request);
     socket.resetAndDestroy();
     Bun.sleepSync(20);
-    pipeline(Readable.from(chunks), request, error => void events.push(`pipeline: ${error?.code}`));
+    pipeline(Readable.from(chunks), request, error => {
+      events.push("pipeline");
+      errors.push(error);
+    });
     await closed;
     expect(events).toEqual(expected);
+    // BSD kernels report a send() after a received reset as EPIPE, the others as ECONNRESET.
+    expect(errors[0]).toMatchObject({ syscall: "write", code: expect.stringMatching(/^(ECONNRESET|EPIPE)$/) });
+    expect(errors[1]).toBe(errors[0]);
   } finally {
     server.close();
   }

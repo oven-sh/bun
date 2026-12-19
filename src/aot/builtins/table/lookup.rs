@@ -410,3 +410,8 @@ pub fn is_name_of_parser(name: BuiltinName) -> bool {
 pub fn answers_query(builtin: BuiltinId) -> bool {
     QUERY_FUNCTIONS.binary_search(&builtin).is_ok()
 }
+
+/// `loader`: the name under which the engine reports a load of machine code.
+pub fn loads_code_without_js_access(loader: BuiltinId) -> bool {
+    LOADERS_WITHOUT_JS_ACCESS.binary_search(&loader).is_ok()
+}

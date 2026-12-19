@@ -100,6 +100,7 @@ pub(crate) fn compile_to_executable(
     used.starts_workers_from_unseen_code = build.starts_workers_from_unseen_code
         && options.code_generation_from_strings != CodeGenerationFromStrings::Strict;
     used.can_reach_test_runner |= options.runs_tests || options.loads_code_from_disk;
+    used.take_loaded_libraries_for_allowed_addons(&options.trim);
     let trimming = trimming::decide_trimming(request, &used)?;
     let untrimmed_outfile = bun_core::env_var::BUN_DEBUG_TEST_UNTRIMMED_OUTFILE
         .get_not_empty()

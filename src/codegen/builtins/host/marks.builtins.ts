@@ -173,6 +173,9 @@ export default b.declarations(
     "Bun.FFI.cfunction",
     "Bun.FFI.dlopen",
     "Bun.FFI.linkSymbols",
+    "native:Bindgen:ffi.bind.ts:linkLibrary",
+    "native:Bindgen:ffi.bind.ts:makeFunction",
+    "native:Bindgen:ffi.bind.ts:openLibrary",
   ]),
   marked("MayTerminateProcess", [
     "process._kill",

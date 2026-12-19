@@ -60,6 +60,11 @@ export function machineCode(use: string): string {
   return `native-code: the program loads a native addon or a shared library (${use})`;
 }
 
+/** The same for a built-in of bun:ffi that loads machine code and hands it no napi_env and no napi_value. */
+export function sharedLibrary(use: string): string {
+  return `shared-library: the program loads a shared library with bun:ffi (${use})`;
+}
+
 /** `name`: as in src/trim/features, for example `HtmlRewriter`. */
 export function retainsFeature(lines: string[], name: string): boolean {
   const line = "kept " + featureNamed(model, name).text;

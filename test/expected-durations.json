@@ -16,6 +16,10 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/ffi-libraries.test.ts": {
+    "default": 4000,
+    "asan": 16000
+  },
   "aot/an-import-call-below-a-refused-require-settles.test.ts": {
     "default": 3800,
     "asan": 49400

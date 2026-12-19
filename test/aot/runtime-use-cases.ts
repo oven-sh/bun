@@ -9,6 +9,7 @@ import {
   machineCode,
   open,
   retainsFeature,
+  sharedLibrary,
   type Use,
 } from "./runtime-use-expectations";
 import { declared, of, runtimeUse } from "./runtime-use-harness";
@@ -226,27 +227,78 @@ group("Bun, process and other holders", () => {
 });
 
 group("parts of Bun that run code the compiler does not see", () => {
+  // Only cc takes napi_env and napi_value. What the others load is handed nothing of JavaScript, and --trim keeps less for it.
   test.each([
     [
       "CFunction of bun:ffi",
       `import { CFunction } from "bun:ffi";\nconsole.log(CFunction({ ptr: 0 as any }));`,
-      "bun:ffi.CFunction",
+      sharedLibrary("bun:ffi.CFunction"),
     ],
-    ["dlopen of bun:ffi", `import { dlopen } from "bun:ffi";\nconsole.log(dlopen("made-up", {}));`, "bun:ffi.dlopen"],
+    [
+      "dlopen of bun:ffi",
+      `import { dlopen } from "bun:ffi";\nconsole.log(dlopen("made-up", {}));`,
+      sharedLibrary("bun:ffi.dlopen"),
+    ],
     [
       "linkSymbols of bun:ffi",
       `import { linkSymbols } from "bun:ffi";\nconsole.log(linkSymbols({}));`,
-      "bun:ffi.linkSymbols",
+      sharedLibrary("bun:ffi.linkSymbols"),
     ],
     [
       "cc of bun:ffi",
       `import { cc } from "bun:ffi";\nconsole.log(cc({ source: "made-up.c", symbols: {} }));`,
-      "bun:ffi.cc",
+      machineCode("bun:ffi.cc"),
     ],
-  ])("the report is open with %s, and names that alone", async (_, text, builtin) => {
+  ])("the report is open with %s, and names that alone", async (_, text, why) => {
     const { whyOpen, ...rest } = completeness(await of(text));
-    expect({ whyOpen, ...rest }).toEqual(open(machineCode(builtin)));
-    expect(whyOpen.filter(why => why.endsWith(")"))).toEqual([machineCode(builtin)]);
+    expect({ whyOpen, ...rest }).toEqual(open(why));
+    expect(whyOpen.filter(why => why.endsWith(")"))).toEqual([why]);
+  });
+
+  // The smaller set is for a loader that the program takes from the module by name. Where a call is made on the object of the module, every loader counts as called,
+  // cc among them, and beside cc the others are no longer told apart from it.
+  const onTheObjectOfTheModule: [string, string][] = [
+    ["a namespace import", `import * as ffi from "bun:ffi";\nconsole.log(ffi.dlopen("made-up", {}));`],
+    ["a default import", `import ffi from "bun:ffi";\nconsole.log(ffi.dlopen("made-up", {}));`],
+    ["what require answers", `const ffi = require("bun:ffi");\nconsole.log(ffi.dlopen("made-up", {}));`],
+    [
+      "what import() answers",
+      `const ffi = await import("bun:ffi");\nconsole.log(ffi.dlopen("made-up", {}));\nexport {};`,
+    ],
+  ];
+  const namedLoaders = (use: Use) =>
+    completeness(use)
+      .whyOpen.filter(why => why.endsWith(")"))
+      .sort();
+  test.failing.each(onTheObjectOfTheModule)(
+    "dlopen of bun:ffi, called on %s, names dlopen alone (not yet: CFunction, cc and linkSymbols count as called too)",
+    async (_, text) => {
+      expect(namedLoaders(await of(text))).toEqual([sharedLibrary("bun:ffi.dlopen")]);
+    },
+  );
+  test.each(onTheObjectOfTheModule)("dlopen of bun:ffi, called on %s: what the report says today", async (_, text) => {
+    expect(namedLoaders(await of(text))).toEqual([
+      machineCode("bun:ffi.CFunction"),
+      machineCode("bun:ffi.cc"),
+      machineCode("bun:ffi.dlopen"),
+      machineCode("bun:ffi.linkSymbols"),
+    ]);
+  });
+  // Code that the compiler has not seen could come to every loader, so the engine lists them in a program that names none. They stay what they were: a program without bun:ffi loads no library with it.
+  test.each([
+    ["Bun.plugin", `Bun.plugin({ name: "made up", setup() {} });`],
+    [
+      "a dlopen beside an eval",
+      `import { dlopen } from "bun:ffi";\nconsole.log(dlopen("made-up", {}), eval(process.argv[2]));`,
+    ],
+  ])("beside code that the compiler does not see, no load is told apart: %s", async (_, text) => {
+    const why = completeness(await of(text)).whyOpen;
+    expect(why.filter(line => line.startsWith("shared-library"))).toEqual([]);
+    expect(why).toContain(machineCode("bun:ffi.dlopen"));
+  });
+  test("dlopen of bun:ffi, taken out of what require answers, names dlopen alone", async () => {
+    const text = `const { dlopen } = require("bun:ffi");\nconsole.log(dlopen("made-up", {}));`;
+    expect(namedLoaders(await of(text))).toEqual([sharedLibrary("bun:ffi.dlopen")]);
   });
 
   test.each([

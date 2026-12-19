@@ -268,6 +268,86 @@ fn every_engine_cause_maps() {
 }
 
 #[test]
+fn load_of_machine_code_is_narrowed_by_its_loader() {
+    let loaded_by = |cause: EngineCause, builtin: u32| UnseenCodeRecord {
+        builtin,
+        ..unseen_code(cause)
+    };
+    let cause_of_load = |builtin: u32| {
+        let records = [loaded_by(EngineCause::RunsMachineCode, builtin)];
+        from_records(&[], &records, &[], &text_of).causes[0].cause
+    };
+    for loader in [
+        BuiltinId::BunFfiDlopen,
+        BuiltinId::BunFfiLinkSymbols,
+        BuiltinId::BunFfiCFunction,
+    ] {
+        assert_eq!(
+            cause_of_load(loader.to_wire()),
+            UnseenCodeCause::LoadsCodeWithoutJSAccess,
+            "{loader:?}"
+        );
+    }
+    for loader in [
+        BuiltinId::BunFfiCc.to_wire(),
+        BuiltinId::ProcessDlopen.to_wire(),
+        BuiltinId::ConsoleLog.to_wire(),
+        ABSENT_WORD,
+    ] {
+        assert_eq!(
+            cause_of_load(loader),
+            UnseenCodeCause::RunsMachineCode,
+            "{loader}"
+        );
+    }
+    // The loader narrows no other cause.
+    for cause in EngineCause::ALL {
+        if cause == EngineCause::RunsMachineCode {
+            continue;
+        }
+        let records = [loaded_by(cause, BuiltinId::BunFfiDlopen.to_wire())];
+        let found = from_records(&[], &records, &[], &text_of);
+        assert_eq!(found.causes[0].cause, cause_of(cause), "{cause:?}");
+    }
+}
+
+#[test]
+fn load_of_machine_code_is_narrowed_only_where_nothing_else_brings_code() {
+    let dlopen = || UnseenCodeRecord {
+        builtin: BuiltinId::BunFfiDlopen.to_wire(),
+        ..unseen_code(EngineCause::RunsMachineCode)
+    };
+    let cause_of_dlopen_beside = |other: UnseenCodeRecord| {
+        let found = from_records(&[], &[other, dlopen()], &[], &text_of);
+        found.causes[1].cause
+    };
+    let narrow = UnseenCodeCause::LoadsCodeWithoutJSAccess;
+    let wide = UnseenCodeCause::RunsMachineCode;
+    assert_eq!(cause_of_dlopen_beside(dlopen()), narrow);
+    assert_eq!(
+        cause_of_dlopen_beside(unseen_code(EngineCause::LoadsModuleByName)),
+        narrow
+    );
+    let cc = UnseenCodeRecord {
+        builtin: BuiltinId::BunFfiCc.to_wire(),
+        ..unseen_code(EngineCause::RunsMachineCode)
+    };
+    assert_eq!(cause_of_dlopen_beside(cc), wide);
+    // A load of machine code without a loader of bun:ffi is an addon's.
+    for cause in EngineCause::ALL {
+        let expected = match cause {
+            EngineCause::LoadsModuleByName => narrow,
+            _ => wide,
+        };
+        assert_eq!(
+            cause_of_dlopen_beside(unseen_code(cause)),
+            expected,
+            "{cause:?}"
+        );
+    }
+}
+
+#[test]
 fn causes_follow_section() {
     let records = [
         unseen_code(EngineCause::FlowResultDisabled),
@@ -357,6 +437,11 @@ fn test_runner_is_reached_by_any_use_and_by_unseen_code() {
         let unseen = [unseen_code(cause)];
         assert!(from_records(&[], &unseen, &[], &text_of).can_reach_test_runner);
     }
+    let library = UnseenCodeRecord {
+        builtin: BuiltinId::BunFfiDlopen.to_wire(),
+        ..unseen_code(EngineCause::RunsMachineCode)
+    };
+    assert!(from_records(&[], &[library], &[], &text_of).can_reach_test_runner);
 }
 
 #[test]

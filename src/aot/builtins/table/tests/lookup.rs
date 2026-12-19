@@ -799,3 +799,19 @@ fn entry_point_default_export_is_served() {
     assert!(plugin_reads.all(|read| read.context == HostReadContext::Plugin));
     assert!(host_reads(HostReadContext::Plugin).all(|read| read.read_use != served));
 }
+
+/// `--trim` keeps less for these than for a native addon (`cause_of_record` in src/aot/engine/used_features.rs). `cc` of bun:ffi takes napi_env and napi_value, and an addon is handed both.
+#[test]
+fn loaders_without_js_access_are_those_of_bun_ffi_that_compile_nothing() {
+    let loaders: Vec<BuiltinId> = all_ids()
+        .filter(|&id| loads_code_without_js_access(id))
+        .collect();
+    assert_eq!(
+        loaders,
+        [
+            BuiltinId::BunFfiCFunction,
+            BuiltinId::BunFfiDlopen,
+            BuiltinId::BunFfiLinkSymbols,
+        ]
+    );
+}

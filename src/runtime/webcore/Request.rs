@@ -1059,7 +1059,8 @@ impl Request {
         let body = body.unwrap_or(BodyValue::Null);
         let mut headers = headers.flatten();
         if implies_text {
-            node_mode::put_type_of_string_body(&mut headers, global)?;
+            let headers = headers.get_or_insert_with(HeadersRef::create_empty);
+            node_mode::put_type_of_string_body(headers, global)?;
         } else if let Some(headers) = &mut headers {
             body.put_content_type_default(headers, global)?;
         }

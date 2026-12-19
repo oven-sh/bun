@@ -16,10 +16,9 @@ const TYPE_OF_STRING_BODY: &[u8] = b"text/plain;charset=UTF-8";
 /// For `new Request()` and `new Response()`: <https://fetch.spec.whatwg.org/#concept-bodyinit-extract>
 #[inline(never)]
 pub(crate) fn put_type_of_string_body(
-    headers: &mut Option<HeadersRef>,
+    headers: &HeadersRef,
     global: &JSGlobalObject,
 ) -> JsResult<()> {
-    let headers = headers.get_or_insert_with(HeadersRef::create_empty);
     let value = StringView::ascii(TYPE_OF_STRING_BODY);
     headers.put_default(HTTPHeaderName::ContentType, &value, global)
 }

@@ -924,15 +924,16 @@ impl Response {
                 }
             }
         }
-        if implies_text {
-            node_mode::put_type_of_string_body(&mut init.headers, global_this)?;
-        }
 
         let response = RefPtr::new(Response {
             body,
             init: JsCell::new(init),
             ..Default::default()
         });
+        if implies_text {
+            let headers = response.get_or_create_headers(global_this)?;
+            node_mode::put_type_of_string_body(headers, global_this)?;
+        }
         response.calculate_estimated_byte_size();
         Ok(response)
     }

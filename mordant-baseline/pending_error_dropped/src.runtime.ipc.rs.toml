@@ -1,0 +1,2 @@
+[bun_runtime]
+"pending_error_dropped:src/runtime/ipc.rs" = 2

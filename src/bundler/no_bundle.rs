@@ -54,6 +54,7 @@ impl FileInfo {
         options: &BundleOptions,
         log: &Log,
         source: &Source,
+        loader: Loader,
         import_records: &[ImportRecord],
         source_map_comment: Option<Range>,
     ) -> Self {
@@ -65,7 +66,9 @@ impl FileInfo {
             let imports = import_records.iter().filter_map(Import::external);
             info.imports = imports.map(|it| (it.path.into(), it.kind)).collect();
         }
-        if options.source_map_that_fits_destination() != SourceMapOption::None {
+        if options.source_map_that_fits_destination() != SourceMapOption::None
+            && (loader.can_have_source_map() || loader.is_css())
+        {
             let mut quoted = MutableString::init_empty();
             bun_core::handle_oom(bun_js_printer::quote_for_json(
                 &source.contents,
@@ -84,7 +87,13 @@ impl FileInfo {
         info
     }
 
-    pub(crate) fn for_js(options: &BundleOptions, log: &Log, source: &Source, ast: &Ast) -> Self {
+    pub(crate) fn for_js(
+        options: &BundleOptions,
+        log: &Log,
+        source: &Source,
+        loader: Loader,
+        ast: &Ast,
+    ) -> Self {
         let mut list = LegalCommentList::default();
         list.add(&source.path, ast.trivia.legal_comments.iter().copied());
         let exports = ast.named_exports.keys().iter().filter(|_| options.metafile);
@@ -96,6 +105,7 @@ impl FileInfo {
                 options,
                 log,
                 source,
+                loader,
                 &ast.import_records,
                 ast.trivia.source_map_comment,
             )
@@ -119,6 +129,7 @@ impl FileInfo {
             options,
             log,
             source,
+            Loader::Css,
             import_records,
             comments.source_map_comment,
         );
@@ -140,17 +151,19 @@ pub(crate) struct OtherOutputs {
     pub(crate) metafile: UnbundledMetafile,
 }
 
+fn end_line(code: &mut Vec<u8>) {
+    if code.last().is_some_and(|&last| last != b'\n') {
+        code.push(b'\n');
+    }
+}
+
 fn append_lines(code: &mut Vec<u8>, lines: &[u8]) {
     if lines.is_empty() {
         return;
     }
-    code.extend(
-        code.last()
-            .is_some_and(|&last| last != b'\n')
-            .then_some(b'\n'),
-    );
+    end_line(code);
     code.extend_from_slice(lines);
-    code.extend((!lines.ends_with(b"\n")).then_some(b'\n'));
+    end_line(code);
 }
 
 /// Adds everything that goes around the printed code of `file`, and gives it its path.
@@ -186,13 +199,18 @@ pub(crate) fn post_process(
     file.dest_path = dest_path_for(file, &code);
 
     let mut comments = Vec::new();
-    let link = SidecarLink::new(&options.public_path, &file.dest_path);
+    let link = || SidecarLink::new(&options.public_path, &file.dest_path);
     let external = core::mem::take(&mut info.legal_comments.external);
-    legal_comments::append_link(&mut comments, options.legal_comments(), &external, &link);
+    if !external.is_empty() {
+        legal_comments::append_link(&mut comments, options.legal_comments(), &external, &link());
+    }
     if let Some(mut legal_file) = legal_comments::output_file(&file.dest_path, external) {
         legal_file.src_path.clone_from(&file.src_path);
         others.files.push(legal_file);
     }
+
+    let hashed_len = code.len();
+    append_lines(&mut code, &comments);
 
     let option = options.source_map_that_fits_destination();
     if option != SourceMapOption::None {
@@ -201,8 +219,8 @@ pub(crate) fn post_process(
         results.push(&mut offset, printed, chunk.as_ref(), 0);
 
         let path = bun_paths::fs::Path::init(&file.src_path);
-        let debug_id =
-            (FeatureFlags::SOURCE_MAP_DEBUG_ID && is_js).then(|| crate::ContentHasher::run(&code));
+        let debug_id = (FeatureFlags::SOURCE_MAP_DEBUG_ID && is_js)
+            .then(|| crate::ContentHasher::run(&code[..hashed_len]));
         let chunk_abs_dir = options
             .destination_dir(false)
             .map(|dir| Path::from_parts(&[dir, bun_paths::dirname_or_root(&file.dest_path)]));
@@ -225,8 +243,11 @@ pub(crate) fn post_process(
             true => CommentSyntax::Css,
             false => CommentSyntax::Js,
         };
+        if debug_id.is_some() || option != SourceMapOption::External {
+            end_line(&mut code);
+        }
         if let Some(data) =
-            link_source_map(&mut comments, source_map, option, &link, debug_id, syntax)
+            link_source_map(&mut code, source_map, option, &link(), debug_id, syntax)
         {
             others.files.push(OutputFile::init(OutputFileInit {
                 input_path: Box::from(&*file.src_path),
@@ -239,7 +260,6 @@ pub(crate) fn post_process(
             }));
         }
     }
-    append_lines(&mut code, &comments);
 
     file.size = code.len();
     add_to_metafile(options, file, &info, printed.len(), others)?;

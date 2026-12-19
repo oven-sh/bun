@@ -224,6 +224,8 @@ pub struct ThreadPool {
     run_queue: node::Queue,
     threads: AtomicPtr<Thread>,
     stats: PoolStats,
+    #[cfg(any(test, feature = "test_support"))]
+    before_wait: fn(),
 }
 
 /// Configuration options for the thread pool.
@@ -265,7 +267,16 @@ impl ThreadPool {
                 last_dump_ns: AtomicU64::new(if stats_enabled() { now_ns() } else { 0 }),
                 ..PoolStats::default()
             },
+            #[cfg(any(test, feature = "test_support"))]
+            before_wait: || {},
         }
+    }
+
+    /// The same pool, whose threads call `pause` when they have found no task and don't count as idle yet.
+    #[cfg(any(test, feature = "test_support"))]
+    pub fn with_pause_before_wait(mut self, pause: fn()) -> ThreadPool {
+        self.before_wait = pause;
+        self
     }
 
     /// The same pool, whose threads are called `name` and a number. Before any is started.
@@ -1056,6 +1067,9 @@ impl ThreadPool {
 
     #[inline(never)]
     fn wait(&self, worker: &Thread, is_waking: bool) -> Result<Woken, WaitError> {
+        #[cfg(any(test, feature = "test_support"))]
+        (self.before_wait)();
+
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum Waiter {
             Waking,
@@ -1417,6 +1431,7 @@ impl Thread {
         loop {
             let wait_start = if stats { now_ns() } else { 0 };
             let mut own = first_task.take();
+            let mut took_notification = own.is_none();
             let woken = match own {
                 Some(_) => Ok(Woken::Notified { is_waking: false }),
                 None => pool.wait(&self_, is_waking),
@@ -1425,6 +1440,7 @@ impl Thread {
                 Ok(Woken::Notified { is_waking }) => is_waking,
                 Ok(Woken::Summoned) => {
                     own = pool.run_queue.pop_one();
+                    took_notification = false;
                     false
                 }
                 Err(_) => {
@@ -1451,10 +1467,12 @@ impl Thread {
                 pushed: false,
             };
             while let Some(result) = own.take().map(not_stolen).or_else(|| self_.pop(pool)) {
-                if result.pushed || is_waking {
+                // The notification may have been for several tasks, and this thread takes only one of them.
+                if result.pushed || is_waking || (took_notification && pool.has_waiting_task()) {
                     pool.notify(is_waking);
                 }
                 is_waking = false;
+                took_notification = false;
 
                 let task = Task::from_node(result.node.as_ptr());
                 let task_start = if stats { now_ns() } else { 0 };

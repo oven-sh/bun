@@ -11,7 +11,6 @@ use self::inline_star::{InlineStar, InlineStarInput, find_inline_stars, read_lis
 use self::summary::{ExportsSummary, StoredName, summarize_file, summarize_inner_modules};
 use super::bindings::SyntheticExportId;
 use super::exports::{ExportTables, Resolution};
-use super::graph::find;
 use super::imports::{FileImports, PendingBinding};
 use super::interop::{ModuleKind, SyntheticExportRule};
 use super::module_set::ModuleSet;
@@ -51,7 +50,7 @@ use bun_sema::hir::{
 use bun_sema::import_sites::ImportSiteKind;
 use bun_sema::module_format::ThisPositions;
 use bun_sema::program::{FileId, Sym};
-use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
+use bun_sema::util::{FxHashMap, FxHashSet, SharedSort, find_by_key};
 use bun_sort::SortByNumber;
 use smallvec::{SmallVec, smallvec};
 use std::cell::OnceCell;
@@ -1151,6 +1150,57 @@ fn reaches_module_objects(text: &Text<'_, '_>, commonjs_file_may_be_main: bool) 
                 | ModuleObjectUse::HolderEscaped
         ),
     }) || text.bind.runs_tests && text.builtins.reaches_module_cache()
+}
+
+fn changes_exports_of_other_modules(bind: &BindInput<'_, '_>, file: FileId) -> bool {
+    let Some(source) = parsed_source(bind.files, file) else {
+        return false;
+    };
+    let mut mentions = source.builtins.module_object_mentions().iter();
+    let reaches_other_modules = mentions.any(|mention| {
+        matches!(
+            mention.object_use,
+            ModuleObjectUse::Parent | ModuleObjectUse::Children | ModuleObjectUse::Escaped
+        ) || mention.owner != ModuleObjectOwner::OwnFile
+            && mention.object_use == ModuleObjectUse::Object
+    });
+    if !reaches_other_modules {
+        return false;
+    }
+    let (hir, bound) = (bind.files.hir(file), bind.files.bound(file));
+    let decisions = &bind.files.analysis(file).decisions;
+    let is_own_module = |object: ExprId| {
+        let object = hir.skip_type_assertions(object);
+        matches!(hir[object].kind, ExprKind::Ident(_))
+            && bound.binding(object) == Binding::CommonJs(CommonJsVariable::Module)
+    };
+    let names_exports = |argument: ExprId| match hir[hir.skip_type_assertions(argument)].kind {
+        ExprKind::String(text) => text == known::exports,
+        ExprKind::Object(members) => members
+            .iter()
+            .any(|member| hir[member].key == PropKey::Name(known::exports)),
+        _ => false,
+    };
+    (0..hir.exprs.len() as u32).map(ExprId).any(|expression| {
+        let changes_exports = match hir[expression].kind {
+            ExprKind::Unary {
+                op: UnOp::Delete,
+                operand,
+            } => hir
+                .member_key(hir.skip_type_assertions(operand))
+                .is_some_and(|(object, key)| {
+                    key == MemberKey::Name(known::exports) && !is_own_module(object)
+                }),
+            ExprKind::Call(call) => {
+                let arguments = hir.ids::<ExprId>(hir[call].args);
+                let mut further = arguments.clone();
+                let is_of_own_module = further.next().is_some_and(is_own_module);
+                !is_of_own_module && arguments.into_iter().any(names_exports)
+            }
+            _ => false,
+        };
+        changes_exports && !decisions.is_dead_expr(expression)
+    })
 }
 
 fn find_taken_objects(
@@ -2406,6 +2456,34 @@ impl Scan<'_, '_, '_> {
         }
     }
 
+    /// `module` in `typeof module === "object" && module && module.exports`
+    fn is_condition(&self, expression: ExprId) -> bool {
+        let (text, hir) = (self.text, self.text.hir);
+        let mut node = expression;
+        loop {
+            let (outermost, parent) = text.parent(node);
+            let user = match parent {
+                Parent::Expr(user) if user.is_some() => user,
+                Parent::Stmt(user) => return matches!(hir[user].kind, StmtKind::If { .. }),
+                _ => return false,
+            };
+            match hir[user].kind {
+                ExprKind::Binary {
+                    op: BinOp::And,
+                    left,
+                    ..
+                } if left == outermost => return true,
+                ExprKind::Binary {
+                    op: BinOp::And | BinOp::Or,
+                    ..
+                } => node = user,
+                ExprKind::Cond { test, .. } => return test == outermost,
+                ExprKind::Unary { op: UnOp::Not, .. } => return true,
+                _ => return false,
+            }
+        }
+    }
+
     fn look_at_module_name(&mut self, name: ExprId) {
         let text = self.text;
         if let (outermost, Parent::Expr(user)) = text.parent(name)
@@ -2423,7 +2501,7 @@ impl Scan<'_, '_, '_> {
                 None => {}
             }
         }
-        if !self.is_compared_or_tested(name) {
+        if !self.is_compared_or_tested(name) && !self.is_condition(name) {
             self.found.uses_module_object = true;
             self.found.has_names = false;
         }
@@ -3148,7 +3226,7 @@ impl ModuleIndex {
                 (number != u32::MAX).then_some(number as usize)
             }
             ModuleRef::Inner { file, callback } => {
-                find(&self.inner_modules, (file, callback)).map(|number| number as usize)
+                find_by_key(&self.inner_modules, (file, callback)).map(|number| number as usize)
             }
             _ => None,
         }
@@ -3177,6 +3255,11 @@ pub(super) fn scan_commonjs_modules(input: &CommonJsInput<'_, '_, '_>) -> Common
             parsed_source(files, file)
                 .is_some_and(|source| source.builtins.may_store_path_of_main_module())
         });
+    let exports_are_changed_from_outside = modules.compiled_files.iter().any(|&file| {
+        sources.kind(file) == SourceKind::Program
+            && !is_library[file.idx()]
+            && changes_exports_of_other_modules(bind, file)
+    });
     let is_any_module_object_reached = AtomicBool::new(false);
     let compiled_files = modules.compiled_files.iter();
     let mut scanned: Vec<(FileId, Vec<ModuleText>)> =
@@ -3223,7 +3306,10 @@ pub(super) fn scan_commonjs_modules(input: &CommonJsInput<'_, '_, '_>) -> Common
             *found = inner_texts;
             return;
         }
-        let summary = summarize_file(input, file);
+        let summary = match exports_are_changed_from_outside {
+            true => ExportsSummary::of_unknown_text(),
+            false => summarize_file(input, file),
+        };
         let is_half = (input.half)(module);
         let own_text = scan_own_text(
             &text,
@@ -4456,7 +4542,7 @@ impl CommonJsExports {
         let of_inner_modules = &self.accesses_of_inner_modules;
         let inner_module = match of_inner_modules.is_empty() {
             true => None,
-            false => find(of_inner_modules, (file, access)),
+            false => find_by_key(of_inner_modules, (file, access)),
         };
         match inner_module {
             Some(number) => Some(number as usize),
@@ -4532,7 +4618,7 @@ impl CommonJsExports {
         let stars = &self.stars_of_inner_modules;
         let of_inner_module = match stars.is_empty() {
             true => None,
-            false => find(stars, (file, call)).map(|number| number as usize),
+            false => find_by_key(stars, (file, call)).map(|number| number as usize),
         };
         let number = of_inner_module.or_else(|| self.number_of(ModuleRef::File(file)))?;
         let text = &self.modules[number];
@@ -4600,7 +4686,7 @@ impl CommonJsExports {
     #[inline]
     pub fn erased(&self, file: FileId, statement: StmtId) -> bool {
         if !self.statements_of_inner_modules.is_empty()
-            && let Some(number) = find(&self.statements_of_inner_modules, (file, statement))
+            && let Some(number) = find_by_key(&self.statements_of_inner_modules, (file, statement))
         {
             return self.is_erased_in(number as usize, statement);
         }
@@ -4618,7 +4704,7 @@ impl CommonJsExports {
 
     #[inline]
     pub fn is_evaluated_at_store(&self, file: FileId, statement: StmtId) -> bool {
-        let inner = find(&self.statements_of_inner_modules, (file, statement));
+        let inner = find_by_key(&self.statements_of_inner_modules, (file, statement));
         let number = match inner {
             Some(number) => Some(number as usize),
             None => self.number_of(ModuleRef::File(file)),
@@ -4631,7 +4717,7 @@ impl CommonJsExports {
     pub fn is_exported_binding(&self, file: FileId, symbol: SymbolId) -> bool {
         let binding = Sym { file, id: symbol };
         self.exported_bindings.binary_search(&binding).is_ok()
-            || find(&self.holders_in_getters, binding)
+            || find_by_key(&self.holders_in_getters, binding)
                 .is_some_and(|number| !self.keeps_names(number as usize))
     }
 

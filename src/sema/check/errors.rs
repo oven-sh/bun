@@ -746,6 +746,40 @@ impl Checker<'_, '_> {
         }
     }
 
+    /// The checker keeps or uses the type of `e`, which was computed from what a loop in progress had so far. Which type that
+    /// is depends on where the walk of the loop started, so the first check in program order that gets there decides. If that
+    /// isn't the check of `file`, an incremental check has to check the two together.
+    #[cold]
+    pub(super) fn note_type_of_unfinished_loop(&self, file: FileId, e: ExprId) {
+        if self.is_behind_return_type(file, e) || self.discard_if_ahead() {
+            return;
+        }
+        let other = self.task.file.filter(|&current| current != file);
+        self.task.discard_unless_first(|| other.is_none());
+        if let Some(other) = other
+            && !self.task.was_discarded()
+        {
+            self.p.files_that_share_errors.lock().extend([other, file]);
+        }
+    }
+
+    /// True if `e` is in the body of a function with a return type annotation. Only the check of `file` itself asks for types
+    /// there: the others read the annotation. They can ask about the default of a parameter, which is in front of it.
+    fn is_behind_return_type(&self, file: FileId, e: ExprId) -> bool {
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        // In JavaScript the return type is in a comment.
+        let mut function = (!hir.is_js())
+            .then(|| self.enclosing_fn_of_expr(file, e))
+            .flatten();
+        while let Some(f) = function {
+            if (hir[f].ret.some()).is_some_and(|ret| hir[ret].pos < hir[e].pos) {
+                return true;
+            }
+            function = bound.fns[f.idx()].enclosing.some();
+        }
+        false
+    }
+
     /// The first file that asks whether a disputed module has a default decides for the rest. An incremental check has to check
     /// them together.
     pub(super) fn note_disputed_synthetic_default(&self) {

@@ -75,6 +75,31 @@ test.each([
       "outside/adds.d.ts": "declare var declaredElsewhere: number;\n",
     },
   ],
+  ...[`// not from "metronome"`, `/* not from "metronome" */`, `const origin = 'from "metronome"';`].map(
+    (rest): [string, Record<string, string>] => [
+      `a package that the line \`${rest}\` behind an import names`,
+      {
+        "a.ts": `import { play } from "./play"; ${rest}\nplay();\n`,
+        "band.ts": `import { start } from "metronome";\nstart();\n`,
+        "play.ts": "export function play() {}\n",
+        "node_modules/metronome/index.d.ts":
+          "declare global { var declaredElsewhere: number; }\nexport declare function start(): void;\n",
+      },
+    ],
+  ),
+  ...[
+    `import { play } from "./play"; import { start } from "metronome";`,
+    `/* a comment */ import { start } from "metronome";`,
+    `import { start /* a comment */ } from "metronome";`,
+  ].map((line): [string, Record<string, string>] => [
+    `a package that only \`${line}\` imports`,
+    {
+      "a.ts": `${line}\nexport {};\n`,
+      "play.ts": "export function play() {}\n",
+      "node_modules/metronome/index.d.ts":
+        "declare global { var declaredElsewhere: number; }\nexport declare function start(): void;\n",
+    },
+  ]),
 ])("a named file sees a global declared by %s", async (_, files) => {
   expect(await check({ "main.ts": usesGlobal, ...files }, "main.ts")).toEqual({ errors: [], exitCode: 0 });
 });
@@ -207,6 +232,352 @@ test.concurrent("a named file sees what a script adds to a type, to a namespace,
     "main.ts": `[1].last().toFixed();\nvar box: Shapes.Box = { width: 1 };\nvar twice: string;\n`,
   };
   expect(await check(files, "main.ts")).toEqual({ errors: ["error TS2403"], exitCode: 1 });
+});
+
+// Errors about where source files and outputs are (TS5011, TS5056, TS6059, TS6307) are the same when only some files are named.
+describe.concurrent("a project with rootDir, outDir or composite", () => {
+  const places: Record<string, object> = {
+    "rootDir": { noEmit: true, rootDir: "." },
+    "rootDir and outDir": { rootDir: ".", outDir: "out" },
+    "composite": { composite: true, outDir: "out" },
+  };
+
+  async function run(options: object, files: Record<string, string>, ...args: string[]) {
+    using dir = tempDir("check-named-files-places", {
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: { strict: true, types: [], ...options },
+        include: ["*.ts", "*.tsx"],
+      }),
+      ...files,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "check", "--no-pretty", ...args],
+      cwd: String(dir),
+      env: { ...bunEnv, NO_COLOR: "1" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, , exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const folder = String(dir).replaceAll("\\", "/");
+    return { stdout: stdout.replaceAll("\\", "/").replaceAll(folder, "<folder>"), exitCode };
+  }
+
+  test.each(Object.keys(places))("%s: a file that no named file imports is read too", async name => {
+    const files = {
+      "main.ts": `import { used } from "./used";\nexport const n: number = used;\n`,
+      "used.ts": "export const used = 1;\n",
+      "unreached.ts": `import { used } from "./used";\nexport const other = used;\n`,
+    };
+    const { stdout, exitCode } = await run(places[name], files, "--listFiles", "main.ts");
+    expect(stdout).toContain("/used.ts");
+    expect(stdout).toContain("/unreached.ts");
+    expect(exitCode).toBe(0);
+  });
+
+  const adds = "export {};\ndeclare global { var declaredElsewhere: number; }\n";
+  const rows: Record<string, [options: object, files: Record<string, string>]> = {
+    "a file beyond rootDir that two files import": [
+      { noEmit: true, rootDir: "src" },
+      {
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { strict: true, types: [], noEmit: true, rootDir: "src" },
+          include: ["src"],
+        }),
+        "src/main.ts": `import { a } from "./a";\nconsole.log(a);\n`,
+        "src/a.ts": `import "../lib/beyond";\nexport const a = 1;\n`,
+        "src/b.ts": `import "../lib/beyond";\nexport const b = 1;\n`,
+        "src/c.ts": `export * from "./b";\n`,
+        "lib/beyond.ts": adds,
+      },
+    ],
+    "two files that are compiled to one": [
+      places["rootDir and outDir"],
+      { "main.ts": "export const fine = 1;\n", "a.ts": "export const a = 1;\n", "a.tsx": "export const a = 2;\n" },
+    ],
+    "a directory in common": [
+      { outDir: "out" },
+      {
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { strict: true, types: [], outDir: "out" },
+          include: ["src"],
+        }),
+        "src/main/main.ts": "export const fine = 1;\n",
+        "src/other/other.ts": "export const other = 1;\n",
+      },
+    ],
+  };
+  // An error about a file that "main.ts" doesn't import is only reported by a check of the whole project.
+  const saidByWholeCheck: Record<string, [code: string, options: object, files: Record<string, string>]> = {
+    "a file beyond rootDir that only a file that nothing reaches imports": [
+      "TS6059",
+      {},
+      {
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { strict: true, types: [], noEmit: true, rootDir: "src" },
+          include: ["src"],
+        }),
+        "src/main.ts": "export const fine: number = declaredElsewhere;\n",
+        "src/b.ts": `export { b } from "../lib/between";\n`,
+        "lib/between.ts": `import "./beyond";\nexport const b = 1;\n`,
+        "lib/beyond.ts": adds,
+      },
+    ],
+    "a file that a composite project doesn't list": [
+      "TS6307",
+      places["composite"],
+      {
+        "main.ts": "export const fine = 1;\n",
+        "a.ts": `export { b } from "./lib/b";\n`,
+        "z.ts": `import { b } from "./lib/b";\nexport const z: number = b;\n`,
+        "lib/b.ts": "export const b = 1;\n",
+      },
+    ],
+  };
+  for (const [name, options] of Object.entries({ "noEmit alone": { noEmit: true }, ...places })) {
+    if (name === "composite") continue;
+    rows[`${name}: a global that a declaration file behind two imports declares`] = [
+      options,
+      {
+        "main.ts": "export const n: number = declaredElsewhere;\n",
+        "a.ts": `export * from "./outside/b";\n`,
+        "outside/b.ts": `import "./c";\nexport const b = 1;\n`,
+        "outside/c.d.ts": adds,
+      },
+    ];
+    rows[`${name}: an interface that another file adds to`] = [
+      options,
+      {
+        "main.ts": `import { type Box } from "./box";\nexport const weigh = (box: Box): number => box.weight;\n`,
+        "box.ts": "export interface Box {}\n",
+        "adds.ts": `declare module "./box" {\n  interface Box {\n    weight: number;\n  }\n}\nexport {};\n`,
+      },
+    ];
+    rows[`${name}: a global of a package that a comment names first`] = [
+      options,
+      {
+        "main.ts": "export const n: number = declaredElsewhere;\n",
+        "a.ts": `// import "made-up"\nexport const a = 1;\n`,
+        "b.ts": `/*\nimport "made-up";\n*/\nexport const b = \`\nimport "made-up";\n\`;\n`,
+        "names.ts": `import "made-up";\n`,
+        "node_modules/made-up/package.json": `{ "name": "made-up", "version": "1.0.0", "types": "./index.d.ts" }\n`,
+        "node_modules/made-up/index.d.ts": adds,
+      },
+    ];
+    rows[`${name}: a global of a package that another file names`] = [
+      options,
+      {
+        "main.ts": "export const n: number = declaredElsewhere;\n",
+        "names.ts": `export { b } from "./outside/between";\n`,
+        "outside/between.ts": `import "made-up";\nexport const b = 1;\n`,
+        "node_modules/made-up/package.json": `{ "name": "made-up", "version": "1.0.0", "types": "./index.d.ts" }\n`,
+        "node_modules/made-up/index.d.ts": adds,
+      },
+    ];
+  }
+  test.each(Object.entries(saidByWholeCheck))("%s", async (_, [code, options, files]) => {
+    const main = Object.keys(files).find(path => path.endsWith("main.ts"))!;
+    expect(await run(options, files, main)).toEqual({ stdout: "", exitCode: 0 });
+    const whole = await run(options, files);
+    expect(whole.stdout).toContain(code);
+    expect(whole.exitCode).toBe(1);
+  });
+
+  test.each(Object.entries(rows))("%s", async (_, [options, files]) => {
+    const main = Object.keys(files).find(path => path.endsWith("main.ts"))!;
+    expect(await run(options, files, main)).toEqual(await run(options, files));
+  });
+});
+
+// What a file declares counts for every file of its project, named or not.
+describe.concurrent("a named file uses a member that another file of the project adds to a type", () => {
+  const options = { strict: true, noEmit: true, target: "esnext", module: "esnext", moduleResolution: "bundler" };
+  const base = { ...options, lib: ["esnext"], types: [], skipLibCheck: true };
+  const adds = "export {};\ndeclare global { interface Array<T> { second(): T } }\n";
+  const uses = "export const two: number = [1, 2].second();\n";
+  const starts = "export declare function start(): void;\n";
+  const imports = `import { start } from "metronome";\nstart();\n`;
+  const manifest = (name: string, more: object = { types: "./index.d.ts" }) =>
+    JSON.stringify({ name, version: "1.0.0", ...more });
+  const metronome = (folder: string, text: string, version = "1.0.0") => ({
+    [`${folder}node_modules/metronome/package.json`]: manifest("metronome", { types: "./index.d.ts", version }),
+    [`${folder}node_modules/metronome/index.d.ts`]: text,
+  });
+  const twoForms = {
+    "node_modules/metronome/package.json": manifest("metronome", {
+      exports: { import: { types: "./index.d.mts" }, require: { types: "./index.d.cts" } },
+    }),
+    "node_modules/metronome/index.d.mts": adds + starts,
+    "node_modules/metronome/index.d.cts": starts,
+  };
+  const runtime = (name: string) => ({
+    [`node_modules/${name}/package.json`]: manifest(name),
+    [`node_modules/${name}/index.d.ts`]: adds,
+    ...Object.fromEntries(
+      ["jsx-runtime", "jsx-dev-runtime"].map(file => [
+        `node_modules/${name}/${file}.d.ts`,
+        `import "./";\nexport namespace JSX { interface IntrinsicElements { p: {} } interface Element {} }\nexport declare const jsx: any, jsxs: any, jsxDEV: any, Fragment: any;\n`,
+      ]),
+    ),
+  });
+  const view = "export const view = <p />;\n";
+  const box = "export interface Box { weight: number }\n";
+  const addsTo = (name: string) =>
+    `declare module "${name}" {\n  interface Box { half: Box["weight"] }\n}\nexport {};\n`;
+
+  const projects: Record<
+    string,
+    { files: Record<string, string>; options?: object; exclude?: string[]; main?: string }
+  > = {
+    "a package that another folder doesn't have": {
+      files: {
+        "src/a.ts": `// @ts-ignore\n${imports}`,
+        "src/inner/z.ts": imports,
+        ...metronome("src/inner/", adds + starts),
+      },
+    },
+    "a package that another folder has an older copy of": {
+      files: {
+        "src/a.ts": imports,
+        "src/inner/z.ts": imports,
+        ...metronome("", starts, "0.9.0"),
+        ...metronome("src/inner/", adds + starts),
+      },
+    },
+    "a package that another file requires": {
+      options: { module: "nodenext", moduleResolution: "nodenext" },
+      main: "src/main.mts",
+      files: {
+        "src/a.cts": `import metronome = require("metronome");\nmetronome.start();\n`,
+        "src/b.mts": imports,
+        ...twoForms,
+      },
+    },
+    "a package that another file imports with resolution-mode": {
+      options: { module: "nodenext", moduleResolution: "nodenext" },
+      main: "src/main.mts",
+      files: {
+        "src/a.mts": `import type { start } from "metronome" with { "resolution-mode": "require" };\nexport type Start = typeof start;\n`,
+        "src/b.mts": imports,
+        ...twoForms,
+      },
+    },
+    "the package of react-jsx": {
+      options: { jsx: "react-jsx" },
+      files: { "src/view.tsx": view, ...runtime("react") },
+    },
+    "the package of react-jsxdev": {
+      options: { jsx: "react-jsxdev" },
+      files: { "src/view.tsx": view, ...runtime("react") },
+    },
+    "the package of jsxImportSource": {
+      options: { jsx: "react-jsx", jsxImportSource: "paint" },
+      files: { "src/view.tsx": view, ...runtime("paint") },
+    },
+    "the package of a comment with @jsxImportSource": {
+      options: { jsx: "react-jsx" },
+      files: { "src/view.tsx": `/** @jsxImportSource paint */\n${view}`, ...runtime("paint") },
+    },
+    "a file with a suffix": {
+      options: { moduleSuffixes: [".ios", ""] },
+      exclude: ["src/adds.ios.ts"],
+      files: { "src/a.ts": `import "./adds";\n`, "src/adds.ts": "export {};\n", "src/adds.ios.ts": adds },
+    },
+    "an excluded file beside a JavaScript file": {
+      options: { allowJs: true },
+      exclude: ["src/adds.ts"],
+      files: { "src/a.ts": `import "./adds.js";\n`, "src/adds.js": "export {};\n", "src/adds.ts": adds },
+    },
+    "an excluded file beside a folder": {
+      exclude: ["src/adds.ts"],
+      files: { "src/a.ts": `import "./adds";\n`, "src/adds/index.ts": "export {};\n", "src/adds.ts": adds },
+    },
+    "a reference with a tab": {
+      files: {
+        "src/a.ts": `/// <reference\tpath="../lib/adds.d.ts" />\nexport const a = 1;\n`,
+        "lib/adds.d.ts": "interface Array<T> { second(): T }\n",
+      },
+    },
+    "a reference in capitals": {
+      files: {
+        "src/a.ts": `/// <Reference path="../lib/adds.d.ts" />\nexport const a = 1;\n`,
+        "lib/adds.d.ts": "interface Array<T> { second(): T }\n",
+      },
+    },
+    "a file that the named one adds to by a name from paths": {
+      options: { paths: { "@/*": ["./src/*"] } },
+      files: { "src/box.ts": box, "src/main.ts": addsTo("@/box") },
+    },
+    "a file that the named one adds to by a name from imports": {
+      options: { allowImportingTsExtensions: true },
+      files: {
+        "package.json": manifest("me", { imports: { "#box": "./src/box.ts" } }),
+        "src/box.ts": box,
+        "src/main.ts": addsTo("#box"),
+      },
+    },
+    "a file that the named one adds to by the name of its package": {
+      options: { allowImportingTsExtensions: true },
+      files: {
+        "package.json": manifest("me", { exports: { "./box": "./src/box.ts" } }),
+        "src/box.ts": box,
+        "src/main.ts": addsTo("me/box"),
+      },
+    },
+  };
+
+  async function run(files: Record<string, string>, ...named: string[]) {
+    using dir = tempDir("check-named-files-adds", files);
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "check", "--no-pretty", ...named],
+      cwd: String(dir),
+      env: { ...bunEnv, NO_COLOR: "1" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, , exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, exitCode };
+  }
+
+  test.each(Object.entries(projects))("%s", async (_, { files, options, exclude, main = "src/main.ts" }) => {
+    const tsconfig = JSON.stringify({ compilerOptions: { ...base, ...options }, include: ["src"], exclude });
+    const project = { "tsconfig.json": tsconfig, [main]: uses, ...files };
+    const clean = { stdout: "", exitCode: 0 };
+    expect(await Promise.all([run(project), run(project, main)])).toEqual([clean, clean]);
+  });
+
+  // The overload that's loaded last wins, and a file is loaded when the first one that imports it is.
+  const pick = (member: string) =>
+    `export {};\ndeclare global { interface Array<T> { pick(name: string): { ${member}: number } } }\n`;
+  const overloads: Record<string, { files: Record<string, string>; options?: object; missing: string }> = {
+    "a file imports one of them": {
+      files: { "src/a.ts": `import "./z";\nexport const a = 1;\n`, "src/z.ts": pick("zed") },
+      missing: "zed",
+    },
+    "a file leads to one of them through another": {
+      files: {
+        "src/a.ts": `export * from "./b";\n`,
+        "src/b.ts": `import "./z";\nexport const b = 1;\n`,
+        "src/z.ts": pick("zed"),
+      },
+      missing: "zed",
+    },
+    "the package of react-jsx adds one of them": {
+      options: { jsx: "react-jsx" },
+      files: { "src/view.tsx": view, ...runtime("react"), "node_modules/react/index.d.ts": pick("zed") },
+      missing: "cee",
+    },
+  };
+  test.each(Object.entries(overloads))("the first of two overloads is the same one if %s", async (_, project) => {
+    const files = {
+      "tsconfig.json": JSON.stringify({ compilerOptions: { ...base, ...project.options }, include: ["src"] }),
+      "src/c.ts": pick("cee"),
+      "src/main.ts": `export const one = [1].pick("a").cee;\nexport const two = [1].pick("a").zed;\n`,
+      ...project.files,
+    };
+    const [whole, named] = await Promise.all([run(files), run(files, "src/main.ts")]);
+    expect(whole.stdout).toContain(`error TS2339: Property '${project.missing}' does not exist`);
+    expect(named).toEqual(whole);
+  });
 });
 
 describe.concurrent("--no-follow-imports", () => {

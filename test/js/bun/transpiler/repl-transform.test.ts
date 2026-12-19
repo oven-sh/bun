@@ -377,6 +377,8 @@ describe("Bun.Transpiler replMode", () => {
       ["const and nested blocks", ["const f = 1; { { function f() {} } } f", "f"], [1, 1]],
       ["const and a loop", ["const f = 1; for (const it of [1]) { function f() {} } f", "f"], [1, 1]],
       ["const and try", ["const f = 1; try { function f() {} } catch {} f", "f"], [1, 1]],
+      ["const, switch and await", ["const f = 1; switch (1) { case 1: function f() {} } await 0; f", "f"], [1, 1]],
+      ["await", [";{ function f() {} } await 0; typeof f", "typeof f"], ["function", "function"]],
       ["const and switch", ["const f = 1; switch (1) { case 1: function f() {} } f", "f"], [1, 1]],
       [
         "const and a call in the block",
@@ -391,6 +393,12 @@ describe("Bun.Transpiler replMode", () => {
       ],
       ["nothing", [";{ function f() {} } typeof f", "typeof f"], ["function", "function"]],
       ["nothing, read in front", ["typeof f; { function f() {} }", "typeof f"], [undefined, "function"]],
+      [
+        "nothing, read from outside before the declaration",
+        ["const g = () => typeof f; let r; { r = g(); function f() {} } r", "typeof f"],
+        ["undefined", "function"],
+      ],
+      ["eval", [';{ function f() {} eval("") } typeof f', "typeof f"], ["function", "function"]],
       [
         "nothing, in a switch",
         ["switch (1) { case 1: function f() {} } typeof f", "typeof f"],

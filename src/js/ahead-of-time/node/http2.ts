@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 03c8fb54a4492207d3325134952a1c7e84b01d1e79efb577825789ec93eb5d9a.
+// Written against that file with the SHA-256 c9860785fca619945e2cd9a5f283ff84abfd194d5d86033b6de026af4a527dbc.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -37,6 +37,7 @@ const {
   enqueueNodeEntry,
   PerformanceNodeEntry,
   builtinChannel,
+  loaded,
 } = require("internal/shared");
 const { STATUS_CODES, utcDate } = require("internal/http");
 const timers = require("internal/timers");
@@ -2265,6 +2266,8 @@ enum StreamState {
   EndedBeforeHeaders = 1 << 11,
   // One 'close' listener is not the program's: it lets go of the request's AbortSignal.
   HasSignal = 1 << 12,
+  // Its own END_STREAM closed it, which can happen inside end(). Node closes it on a later turn.
+  ClosedByEnd = 1 << 13,
 }
 // native.writeStream() return-value flag (mirrors WRITE_FLUSHED_WITHOUT_CALLBACK in
 // h2_frame_parser.rs): the chunk was handed to the socket without queueing and the engine did
@@ -5340,6 +5343,7 @@ function destroySelfIfErrored(this: Http2Stream) {
 }
 // The native side fully closed the stream and freed it: streamEnd(7), or RST_STREAM(NO_ERROR) from the peer.
 function destroyClosedStream(session: Http2Session, stream: Http2Stream, isResetByPeer = false) {
+  if (!isResetByPeer && !stream.writableFinished) stream[bunHTTP2StreamStatus] |= StreamState.ClosedByEnd;
   if (stream.readable && !stream.rstCode && !session.destroyed) {
     // Like node's onStreamClose, wait for 'end' so a reader that attaches late still gets the buffered data.
     stream.once("end", isResetByPeer ? destroySelfOnEnd : destroySelfOnEndAndFinish);
@@ -5363,6 +5367,14 @@ function destroyClosedStream(session: Http2Session, stream: Http2Stream, isReset
     stream.destroy();
   }
 }
+// An async iterator listens for 'readable' before it calls finished(). Without a reader, 'end' would never come.
+loaded.isReadAfterClose = function (stream: any) {
+  return (
+    (stream[bunHTTP2StreamStatus] & StreamState.ClosedByEnd) !== 0 &&
+    stream.readable &&
+    stream.listenerCount("readable") > 0
+  );
+};
 function keepUntilClose(this: ClientHttp2Stream, event: string | symbol) {
   const session = this[bunHTTP2Session] as ClientHttp2Session | null;
   if (event === "close" && session && !session.destroyed) (session[kAwaitedUnreadStreams] ??= new SafeSet()).add(this);

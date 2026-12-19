@@ -3,7 +3,7 @@
 
 "use strict";
 
-const { kEmptyObject, once } = require("internal/shared");
+const { kEmptyObject, loaded, once } = require("internal/shared");
 const { validateAbortSignal, validateFunction, validateObject, validateBoolean } = require("internal/validators");
 const {
   isClosed,
@@ -128,7 +128,7 @@ function eos(stream, options, callback?) {
    * Error: an error occurred
    */
   let immediateResult;
-  if (isClosed(stream)) {
+  if (isClosed(stream) && (writable || !loaded.isReadAfterClose?.(stream))) {
     immediateResult = getEosOnCloseError(stream, readable, readableFinished, writable, writableFinished);
   } else if (wState?.errorEmitted || rState?.errorEmitted) {
     if (!willEmitClose) {

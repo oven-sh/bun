@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/end-of-stream.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 935807a8cf2c6d98c6c942e03e8fee07710673f8e3b3789c147ce4343555cb76.
+// Written against that file with the SHA-256 d658c8d2b51ba3fadb2b517d23a4ea350286f05920db1fb25fa787a143569c2f.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Ported from https://github.com/mafintosh/end-of-stream with
@@ -7,7 +7,7 @@
 
 "use strict";
 
-const { kEmptyObject, once } = require("internal/shared");
+const { kEmptyObject, loaded, once } = require("internal/shared");
 const { validateAbortSignal, validateFunction, validateObject, validateBoolean } = require("internal/validators");
 const {
   isClosed,
@@ -259,8 +259,8 @@ function eos(stream: $Node.AnyStream | ReadableStream | WritableStream, options,
     IS_COMPILED_AHEAD_OF_TIME && sides !== Sides.Unknown
       ? isPlainStreamClosed
       : own !== Own.Unknown
-        ? isNodeStreamClosed(stream)
-        : isClosed(stream)
+        ? isNodeStreamClosed(stream) && (writable || !loaded.isReadAfterClose?.(stream))
+        : isClosed(stream) && (writable || !loaded.isReadAfterClose?.(stream))
   ) {
     immediateResult = getEosOnCloseError(stream, readable, readableFinished, writable, writableFinished);
   } else if (

@@ -549,6 +549,8 @@ const loaded = { __proto__: null } as unknown as {
   fsWrite?: unknown;
   /** Set by the file streams. Not a property of the stream, which can be a Proxy. */
   refusesBatch?(stream: object): boolean;
+  /** Set by node:http2, whose streams can be `closed` with all of their data still to be read. */
+  isReadAfterClose?(stream: object): boolean;
 };
 
 /** A thread has one CPU profiler. */

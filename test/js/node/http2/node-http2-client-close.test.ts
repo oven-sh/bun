@@ -2180,3 +2180,56 @@ if (typeof Bun !== "undefined") {
     });
   });
 }
+
+for (const side of ["client", "server"]) {
+  describe(`a ${side} stream that its own end() closes`, () => {
+    async function withHalfClosedStream(use: (stream: http2.Http2Stream) => Promise<void>) {
+      const server = http2.createServer().listen(0, "127.0.0.1");
+      await once(server, "listening");
+      const client = http2.connect(`http://127.0.0.1:${(server.address() as net.AddressInfo).port}`);
+      try {
+        const req = client.request({ ":method": "POST" });
+        const [res] = await once(server, "stream");
+        res.respond();
+        const [stream, peer] = side === "client" ? [req, res] : [res, req];
+        stream.write("a");
+        await once(peer.resume().end("hello"), "finish");
+        // The peer's END_STREAM arrives ahead of its ping.
+        await new Promise(resolve => peer.session.ping(resolve));
+        await use(stream);
+      } finally {
+        client.destroy();
+        server.close();
+      }
+    }
+
+    for (const last of ["b", undefined]) {
+      test(`can be iterated right after end(${last})`, () =>
+        withHalfClosedStream(async stream => {
+          assert.strictEqual(await text(stream.end(last)), "hello");
+        }));
+    }
+
+    const ping = stream => new Promise(resolve => stream.session.ping(resolve));
+    for (const [name, act, options] of [
+      ["a later turn", stream => ping(stream).then(() => ping(stream)), {}],
+      ["a later turn, for the readable side", stream => ping(stream).then(() => ping(stream)), { writable: false }],
+      ["close(CANCEL)", stream => stream.close(http2.constants.NGHTTP2_CANCEL), {}],
+    ] as const) {
+      test(`does not keep finished() waiting for a reader after ${name}`, () =>
+        withHalfClosedStream(async stream => {
+          await act(stream.pause().end("b"));
+          const error = await new Promise<any>(resolve => finished(stream, options, resolve));
+          assert.strictEqual(error?.code, "ERR_STREAM_PREMATURE_CLOSE");
+        }));
+    }
+
+    test("tells finished() of a write() after that end()", () =>
+      withHalfClosedStream(async stream => {
+        await once(stream.on("error", () => {}).resume(), "end");
+        stream.end("b").write("c");
+        const error = await new Promise<any>(resolve => finished(stream, { error: false }, resolve));
+        assert.strictEqual(error?.code, "ERR_STREAM_WRITE_AFTER_END");
+      }));
+  });
+}

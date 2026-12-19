@@ -33,6 +33,7 @@ const {
   enqueueNodeEntry,
   PerformanceNodeEntry,
   builtinChannel,
+  loaded,
 } = require("internal/shared");
 const { STATUS_CODES, utcDate } = require("internal/http");
 const { kTimeout, getTimerDuration } = require("internal/timers");
@@ -2184,6 +2185,8 @@ enum StreamState {
   EndedBeforeHeaders = 1 << 11,
   // One 'close' listener is not the program's: it lets go of the request's AbortSignal.
   HasSignal = 1 << 12,
+  // Its own END_STREAM closed it, which can happen inside end(). Node closes it on a later turn.
+  ClosedByEnd = 1 << 13,
 }
 // native.writeStream() return-value flag (mirrors WRITE_FLUSHED_WITHOUT_CALLBACK in
 // h2_frame_parser.rs): the chunk was handed to the socket without queueing and the engine did
@@ -5222,6 +5225,7 @@ function destroySelfIfErrored(this: Http2Stream) {
 }
 // The native side fully closed the stream and freed it: streamEnd(7), or RST_STREAM(NO_ERROR) from the peer.
 function destroyClosedStream(session: Http2Session, stream: Http2Stream, isResetByPeer = false) {
+  if (!isResetByPeer && !stream.writableFinished) stream[bunHTTP2StreamStatus] |= StreamState.ClosedByEnd;
   if (stream.readable && !stream.rstCode && !session.destroyed) {
     // Like node's onStreamClose, wait for 'end' so a reader that attaches late still gets the buffered data.
     stream.once("end", isResetByPeer ? destroySelfOnEnd : destroySelfOnEndAndFinish);
@@ -5245,6 +5249,14 @@ function destroyClosedStream(session: Http2Session, stream: Http2Stream, isReset
     stream.destroy();
   }
 }
+// An async iterator listens for 'readable' before it calls finished(). Without a reader, 'end' would never come.
+loaded.isReadAfterClose = function (stream: any) {
+  return (
+    (stream[bunHTTP2StreamStatus] & StreamState.ClosedByEnd) !== 0 &&
+    stream.readable &&
+    stream.listenerCount("readable") > 0
+  );
+};
 function keepUntilClose(this: ClientHttp2Stream, event: string | symbol) {
   const session = this[bunHTTP2Session] as ClientHttp2Session | null;
   if (event === "close" && session && !session.destroyed) (session[kAwaitedUnreadStreams] ??= new SafeSet()).add(this);

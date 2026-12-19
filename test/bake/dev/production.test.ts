@@ -576,7 +576,7 @@ export default function () {
       "routes/index.ts": `
         import * as ns from "../shim.cjs";
         import { Link } from "../boundary.cjs";
-        export default () => Reflect.get(ns, "a") + " " + Boolean(Link);
+        export default () => ns.a + " " + Boolean(Link);
       `,
       "shim.cjs": `module.exports = require("./esm.mjs");`,
       "esm.mjs": `export const a = 1;`,

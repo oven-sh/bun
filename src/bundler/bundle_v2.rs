@@ -1913,6 +1913,9 @@ pub mod bv2_impl {
         }
     }
 
+    /// Source indices, each with the index of one of its import records.
+    type ImportSet = std::collections::BTreeSet<(usize, usize)>;
+
     pub(crate) struct ReachableFileVisitor<'a, 'bump> {
         pub(crate) reachable: Vec<Index>,
         pub(crate) visited: DynamicBitSet,
@@ -1922,7 +1925,7 @@ pub mod bv2_impl {
         pub(crate) all_urls_for_css: &'a [&'a [u8]],
         pub(crate) redirects: &'a [u32],
         /// See `BundleV2::imports_that_stop_at_redirects`.
-        pub(crate) stops_at_redirect: &'a [(usize, usize)],
+        pub(crate) stops_at_redirect: &'a ImportSet,
         pub(crate) dynamic_import_entry_points: &'a mut ArrayHashMap<IndexInt, ()>,
         pub(crate) split_require: bool,
         pub(crate) all_exports_kinds: &'a [ExportsKind],
@@ -2052,9 +2055,8 @@ pub mod bv2_impl {
                             let mut redirect_count: usize = 0;
                             while let Some(redirect_id) =
                                 get_redirect_id(self.redirects[other_source.get() as usize])
-                                && (self.stops_at_redirect)
-                                    .binary_search(&(source_index.get() as usize, ir_idx))
-                                    .is_err()
+                                && !(self.stops_at_redirect)
+                                    .contains(&(source_index.get() as usize, ir_idx))
                             {
                                 let (other_src_idx, other_path) = {
                                     let other_import_records = self.all_import_records
@@ -2158,109 +2160,37 @@ pub mod bv2_impl {
     }
 
     impl<'a> BundleV2<'a> {
-        /// Whether `record` imports a redirect whose `default` is not that of the file it leads to:
-        /// `require()` of an ES module returns the namespace.
-        fn redirect_has_own_default(&self, importer: usize, record: &ImportRecord) -> bool {
-            let (ast, sources) = (&self.graph.ast, self.graph.input_files.items_source());
-            let exports_kinds = ast.items_exports_kind();
-            let mut file = record.source_index.get() as usize;
-            if exports_kinds.get(file) != Some(&ExportsKind::Cjs) {
-                return false;
-            }
-
-            // The "browser" and "module" settings of a package can put an ES module in place of CommonJS.
-            let is_module_field = !self.graph.input_files.items_secondary_path()[file].is_empty();
-            let mut may_replace_commonjs = is_module_field;
-            let redirects = ast.items_redirect_import_record_index();
-            for next in redirect_chain(redirects, ast.items_import_records(), record.source_index) {
-                // An unwrapped `require()` is an import already.
-                if next.kind != ImportKind::Require || !next.source_index.is_valid() {
-                    return false;
-                }
-                let folder = sources[file].path.name().dir;
-                file = next.source_index.get() as usize;
-                may_replace_commonjs |= ast.items_target()[importer] == Target::Browser
-                    && bun_paths::Path::resolve(&[folder, next.original_path]).as_bytes()
-                        != sources[file].path.text;
-            }
-            if exports_kinds[file] != ExportsKind::Esm
-                || ast.items_flags()[file]
-                    .contains(crate::bundled_ast::Flags::COMMONJS_LIFTED_TO_ESM)
-            {
-                return false;
-            }
-
-            // For any other import, `__toESM` finds the `default` of the ES module.
-            let is_node_import = match ast.items_module_type()[importer] {
-                options::ModuleType::Esm => true,
-                options::ModuleType::Cjs => record.kind == ImportKind::Dynamic,
-                options::ModuleType::Unknown => false,
-            };
-            let exports = &ast.items_named_exports()[file];
-            !exports.contains(b"default")
-                || (!may_replace_commonjs
-                    && (is_node_import || exports.contains(b"module.exports")))
-        }
-
-        /// The imports (file, import record) that can read such a `default`, sorted. All others lead past the redirect.
-        fn imports_that_stop_at_redirects(&self) -> Vec<(usize, usize)> {
-            let mut stops = Vec::new();
+        /// The imports of `default` from a redirect to an ES module that has none. That `default` is what
+        /// `require()` returns, so these link to the redirect itself. All other imports lead past it.
+        fn imports_that_stop_at_redirects(&self) -> ImportSet {
+            let mut stops = ImportSet::new();
             // An app build can `require()` neither a chunk nor a client reference.
             if self.framework.is_some() {
                 return stops;
             }
             let ast = &self.graph.ast;
-            let is_default = |alias: &bun_ast::StoreStr| alias.slice() == b"default";
-            for (importer, records) in ast.items_import_records().iter().enumerate() {
-                let has_own_default = |it| self.redirect_has_own_default(importer, it);
-                if !records.iter().any(has_own_default) {
-                    continue;
-                }
-                let mut imports_default = vec![false; records.len()];
-                for (name, import) in ast.items_named_imports()[importer].iter() {
-                    let symbol = &ast.items_symbols()[importer][name.inner_index() as usize];
-                    imports_default[import.import_record_index as usize] |= if import.alias_is_star
-                    {
-                        import.is_exported || symbol.use_count_estimate > 0
-                    } else {
-                        import.alias.as_ref().is_some_and(is_default)
-                    };
-                }
-                for part in ast.items_parts()[importer].iter() {
-                    if part.tag == bun_ast::PartTag::ImportToConvertFromRequire {
-                        for &i in part.import_record_indices.iter() {
-                            imports_default[i as usize] = false;
-                        }
-                    }
-                }
+            let redirects = ast.items_redirect_import_record_index();
+            let import_records = ast.items_import_records();
+            let leads_to_no_default = |record: &ImportRecord| {
+                let last = redirect_chain(redirects, import_records, record.source_index).last();
+                last.is_some_and(|last| {
+                    let target = last.source_index.get() as usize;
+                    ast.items_exports_kind().get(target) == Some(&ExportsKind::Esm)
+                        && !ast.items_flags()[target]
+                            .contains(crate::bundled_ast::Flags::FORCE_CJS_TO_ESM)
+                        && !ast.items_named_exports()[target].contains(b"default")
+                })
+            };
+            for (importer, records) in import_records.iter().enumerate() {
                 for (i, record) in records.iter().enumerate() {
-                    let can_read_default = match record.kind {
-                        ImportKind::Stmt => imports_default[i],
-                        ImportKind::Dynamic => ast.items_dynamic_import_aliases()[importer]
-                            .get(&(i as u32))
-                            .is_none_or(|it| it.aliases.iter().any(is_default)),
-                        _ => false,
-                    };
-                    if can_read_default && has_own_default(record) {
-                        stops.push((importer, i));
+                    if (record.flags).contains(bun_ast::ImportRecordFlags::CONTAINS_DEFAULT_ALIAS)
+                        && leads_to_no_default(record)
+                    {
+                        stops.insert((importer, i));
                     }
                 }
             }
             stops
-        }
-
-        /// A redirect only runs the file it leads to, so the "sideEffects" of that file decide if it is needed.
-        fn copy_side_effects_to_redirects(&mut self, stops: &[(usize, usize)]) {
-            let redirects = self.graph.ast.items_redirect_import_record_index();
-            let import_records = self.graph.ast.items_import_records();
-            let side_effects = self.graph.input_files.items_side_effects_mut();
-            for &(importer, i) in stops {
-                let file = import_records[importer][i].source_index;
-                if let Some(last) = redirect_chain(redirects, import_records, file).last() {
-                    side_effects[file.get() as usize] =
-                        side_effects[last.source_index.get() as usize];
-                }
-            }
         }
 
         /// Chooses what each `require.resolve()` of a bundled file prints: the path that it resolved
@@ -2350,7 +2280,6 @@ pub mod bv2_impl {
 
             self.choose_require_resolve_specifiers()?;
             let stops_at_redirect = self.imports_that_stop_at_redirects();
-            self.copy_side_effects_to_redirects(&stops_at_redirect);
 
             // Create a quick index for server-component boundaries.
             // We need to mark the generated files as reachable, or else many files will appear missing.
@@ -2710,15 +2639,16 @@ pub mod bv2_impl {
                         else {
                             continue;
                         };
-                        // "main" can be a redirect, even to "module".
-                        let secondary_source_index = redirect_chain(
+                        // "main" only redirects to "module", so there is one copy of the package.
+                        if redirect_chain(
                             ast.redirect_import_record_index,
                             ast_import_records,
                             Index::init(secondary_source_index),
                         )
-                        .filter(|it| it.source_index.is_valid())
-                        .last()
-                        .map_or(secondary_source_index, |it| it.source_index.get());
+                        .any(|it| it.source_index.get() == source_index)
+                        {
+                            continue;
+                        }
                         let import_record = &mut ast_import_records[importer][i];
                         import_record.source_index = Index::init(secondary_source_index);
                         // Keep path in sync for determinism, diagnostics, and dev tooling.

@@ -3257,20 +3257,12 @@ fn parse_build_command_options(
             Global::crash();
         };
 
-        match format {
-            options::Format::InternalBakeDev => {
-                bun_core::warn!(
-                    "--format={} is for debugging only, and may experience breaking changes at any moment",
-                    BStr::new(format_str)
-                );
-                Output::flush();
-            }
-            options::Format::Cjs => {
-                if ctx.args.target.is_none() {
-                    ctx.args.target = Some(api::Target::Node);
-                }
-            }
-            _ => {}
+        if format == options::Format::InternalBakeDev {
+            bun_core::warn!(
+                "--format={} is for debugging only, and may experience breaking changes at any moment",
+                BStr::new(format_str)
+            );
+            Output::flush();
         }
 
         ctx.bundler_options.output_format = format;

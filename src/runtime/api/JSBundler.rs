@@ -102,6 +102,7 @@ pub(crate) mod js_bundler {
 
     pub(crate) struct Config {
         pub(crate) target: Target,
+        pub(crate) target_is_default: bool,
         pub(crate) entry_points: StringSet,
         pub(crate) react_fast_refresh: bool,
         pub(crate) react_compiler: bun_ast::runtime::ReactCompilerMode,
@@ -229,6 +230,7 @@ pub(crate) mod js_bundler {
                 metafile_markdown_path: OwnedString::default(),
                 css_chunking: false,
                 css_target: None,
+                target_is_default: false,
                 min_chunk_size: None,
                 fold_chunks: true,
                 module_preload: true,
@@ -1067,7 +1069,7 @@ pub(crate) mod js_bundler {
             plugins: Option<&Plugin>,
         ) -> JsResult<Config> {
             let mut this = Config::for_target(global_this, target)?;
-            let did_set_target = !target.is_undefined_or_null();
+            this.target_is_default = target.is_undefined_or_null();
 
             if let Some(macros_flag) = config.get_boolean_loose(global_this, "macros")? {
                 this.no_macros = !macros_flag;
@@ -1079,7 +1081,7 @@ pub(crate) mod js_bundler {
                 if bytecode {
                     // Default to CJS for bytecode, since esm doesn't really work yet.
                     this.format = options::Format::Cjs;
-                    if did_set_target && this.target != Target::Bun && this.bytecode {
+                    if !this.target_is_default && this.target != Target::Bun && this.bytecode {
                         return Err(global_this.throw_invalid_arguments(format_args!(
                             "target must be 'bun' when bytecode is true"
                         )));

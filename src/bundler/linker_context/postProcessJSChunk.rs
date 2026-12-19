@@ -1341,7 +1341,7 @@ pub(crate) fn generate_entry_point_tail_js(
                 stmts.push(Stmt::allocate_expr(temp_arena, value));
             }
 
-            if (c.options.target.is_node() || c.options.is_library)
+            if (c.options.target.is_node() || c.options.target_is_default || c.options.is_library)
                 && !has_bun_pragma(c, source_index)
             {
                 appended = cjs_export_names_annotation(c, source_index, &ast);

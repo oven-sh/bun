@@ -961,6 +961,7 @@ impl JSBundleCompletionTask {
         transpiler.options.minify_syntax = config.minify.syntax;
         transpiler.options.minify_restructure = config.minify.restructure;
         transpiler.options.is_library = config.dts;
+        transpiler.options.target_is_default = config.target_is_default;
         transpiler.options.minify_whitespace = config.minify.whitespace;
         transpiler.options.minify_identifiers = config.minify.identifiers;
         transpiler.options.keep_names = config.minify.keep_names;

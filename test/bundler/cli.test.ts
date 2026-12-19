@@ -1928,3 +1928,45 @@ test.concurrent.skipIf(!isLinux || !cc)("bun build works without getrandom() and
     exitCode: 0,
   });
 });
+
+describe.each(["cli", "api"])("the list of CommonJS exports for Node.js (%s)", backend => {
+  test.concurrent.each<[Partial<Bun.BuildConfig>, string, boolean]>([
+    [{ format: "cjs" }, "browser", true],
+    [{ format: "cjs", target: "node" }, "node", true],
+    [{ format: "cjs", target: "browser" }, "browser", false],
+    [{ format: "cjs", target: "bun" }, "bun", false],
+    [{ bytecode: true }, "bun", false],
+  ])("%j", async (options, target, hasList) => {
+    using dir = tempDir("build-cjs-export-names", {
+      "index.js": `import "#target"; export const a = 1;`,
+      "package.json": JSON.stringify({
+        imports: { "#target": { bun: "./bun.js", node: "./node.js", browser: "./browser.js" } },
+      }),
+      "bun.js": `console.log("for bun");`,
+      "node.js": `console.log("for node");`,
+      "browser.js": `console.log("for browser");`,
+    });
+    const [entryPoint, outdir] = [join(String(dir), "index.js"), join(String(dir), "out")];
+    if (backend === "api") {
+      await Bun.build({ entrypoints: [entryPoint], outdir, ...options });
+    } else {
+      const flags = Object.entries(options).map(([name, value]) =>
+        value === true ? `--${name}` : `--${name}=${value}`,
+      );
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "build", entryPoint, "--outdir", outdir, ...flags],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "ignore",
+        stderr: "pipe",
+      });
+      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+      expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    }
+    const output = await Bun.file(join(outdir, "index.js")).text();
+    expect({
+      target: output.match(/"for (\w+)"/)?.[1],
+      hasList: output.includes("0 && (module.exports = { a: null });"),
+    }).toEqual({ target, hasList });
+  });
+});

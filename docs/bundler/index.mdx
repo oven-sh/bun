@@ -432,7 +432,7 @@ To use ES Module syntax in browsers, set `format` to `"esm"` and load the bundle
 
 #### format: "cjs" - CommonJS
 
-To build a CommonJS module, set `format` to `"cjs"`. When you choose `"cjs"`, the default target changes from `"browser"` (esm) to `"node"` (cjs). CommonJS modules transpiled with `format: "cjs"`, `target: "node"` run in both Bun and Node.js (assuming both support the APIs in use).
+To build a CommonJS module, set `format` to `"cjs"`. The default target is still `"browser"`, so set `target` to `"node"` to use the built-in modules of Node.js. CommonJS modules transpiled with `format: "cjs"`, `target: "node"` run in both Bun and Node.js (assuming both support the APIs in use).
 
 <Tabs>
   <Tab title="JavaScript">
@@ -451,7 +451,7 @@ To build a CommonJS module, set `format` to `"cjs"`. When you choose `"cjs"`, th
   </Tab>
 </Tabs>
 
-If you set `target` to `"node"`, the bundle ends with a line that lists its exports. The line never runs. Node.js reads it, so `import { add } from "./out/index.js"` works.
+If you set `target` to `"node"` or leave it out, the bundle ends with a line that lists its exports. The line never runs. Node.js reads it, so `import { add } from "./out/index.js"` works.
 
 ```js title="out/index.js" icon="/icons/javascript.svg"
 // Annotate the CommonJS export names for ESM import in node:

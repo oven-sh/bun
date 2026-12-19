@@ -1271,6 +1271,8 @@ pub struct BundleOptions<'a> {
     pub minify_restructure: bool,
     /// See `Features::is_library` of the parser.
     pub is_library: bool,
+    /// The user did not name a target.
+    pub target_is_default: bool,
     pub minify_identifiers: bool,
     pub keep_names: bool,
     pub dead_code_elimination: bool,
@@ -1512,6 +1514,7 @@ impl<'a> BundleOptions<'a> {
             minify_syntax: self.minify_syntax,
             minify_restructure: self.minify_restructure,
             is_library: self.is_library,
+            target_is_default: self.target_is_default,
             minify_identifiers: self.minify_identifiers,
             keep_names: self.keep_names,
             dead_code_elimination: self.dead_code_elimination,
@@ -1822,6 +1825,7 @@ impl<'a> BundleOptions<'a> {
             minify_syntax: false,
             minify_restructure: false,
             is_library: false,
+            target_is_default: transform.target.is_none(),
             minify_identifiers: false,
             keep_names: false,
             dead_code_elimination: true,

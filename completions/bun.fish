@@ -233,6 +233,7 @@ complete -c bun -n "__fish_seen_subcommand_from compile" -l "define" -r -d "Subs
 complete -c bun -n "__fish_seen_subcommand_from compile" -l "env" -r -d "Inline environment variables: inline, disable or a prefix*"
 complete -c bun -n "__fish_seen_subcommand_from compile" -l "asset" -r -F -d "Embed a file or directory into the executable"
 complete -c bun -n "__fish_seen_subcommand_from compile" -l "external" -r -d "Exclude a module from the executable"
+complete -c bun -n "__fish_seen_subcommand_from build compile" -l "plugin" -r -F -d "Load a bundler plugin from a module that default-exports it. Can be repeated"
 complete -c bun -n "__fish_seen_subcommand_from build compile" -l "development" -d "Set NODE_ENV=development. The default is production"
 complete -c bun -n "__fish_seen_subcommand_from compile" -l "minify" -d "Minify syntax, whitespace and identifiers"
 complete -c bun -n "__fish_seen_subcommand_from compile" -l "sourcemap" -r -d "Build with sourcemaps"

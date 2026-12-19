@@ -604,6 +604,7 @@ _bun_build_completion() {
         '--runExternalCode[With --check: run the programs from node_modules that contentMappers in tsconfig.json lists]' \
         '--dts[Write declaration files (.d.ts), and each output file with its types kept (.aot.ts), to --outdir]' \
         '--library[Build a package to publish\: JavaScript, .d.ts files and a package.json]' \
+        '--plugin[Load a bundler plugin from a module that default-exports it. Can be repeated]:plugin:_files' \
         '--format[Specifies the module format to be used in the generated bundles]: :->format' &&
         ret=0
 
@@ -803,6 +804,7 @@ _bun_compile_completion() {
         '--env[Inline environment variables\: inline, disable or a prefix*]:env' \
         '--asset[Embed a file or directory into the executable]:asset:_files' \
         '--external[Exclude a module from the executable]:external' \
+        '--plugin[Load a bundler plugin from a module that default-exports it. Can be repeated]:plugin:_files' \
         '--development[Set NODE_ENV=development. The default is production]' \
         '--minify[Minify syntax, whitespace and identifiers]' \
         '--sourcemap[Build with sourcemaps]:sourcemap' \

@@ -289,7 +289,8 @@ const hasSlotsOfBuiltin = x =>
 /** Returns `copies` itself if it meets anything but plain data. It runs none of the program's code. */
 function cloneOf(x, copies, depth) {
   "use shared";
-  if (!__inParts && typeof x === "string") return $c_str_excerpt(x, 0, x.length);
+  // Each mention of it gets a copy, so a long one stays shared.
+  if (!__inParts && typeof x === "string" && x.length <= 256) return $c_str_excerpt(x, 0, x.length);
   if (!$is(x, "object")) return typeof x === "symbol" ? copies : x;
   const known = $call(MAP_GET, copies, x);
   if (known) return known;

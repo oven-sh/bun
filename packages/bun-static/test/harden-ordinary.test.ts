@@ -158,6 +158,12 @@ for (const [name, field] of Object.entries({
     [],
     "true true\n",
   );
+check(
+  "a clone does not copy a long slice for each mention",
+  `const text = Buffer.alloc(3e6 + zero, 97).toString().slice(5, 1e6);
+  console.log(structuredClone(Array.from({ length: 4000 }, () => ({ text }))).at(-1).text === text);`,
+  [],
+);
 
 /** Builds with inference. The script runs in its directory, and has the executable as $0. */
 async function inShell(source: string, script: string, ...flags: string[]) {

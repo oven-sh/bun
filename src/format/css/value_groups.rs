@@ -357,10 +357,10 @@ impl<'a> Printer<'a, '_> {
             })
     }
 
-    /// What is between two values of a list, `at` and after it in the group `list`. In oxfmt, what is next to a group
-    /// in parentheses that has each of its items on a line of its own stays on that group's lines: `(⏎  a: b,⏎) c`.
+    /// What oxfmt has between two values of a list, `at` and after it in the group `list`. What is next to a group in
+    /// parentheses that has each of its items on a line of its own stays on that group's lines: `(⏎  a: b,⏎) c`.
     /// Prettier breaks the line there.
-    fn separator_of_values(
+    fn separator_of_values_in_oxfmt(
         &mut self,
         statement: Statement<'_, 'a>,
         list: ValueId,
@@ -368,9 +368,6 @@ impl<'a> Printer<'a, '_> {
         value: ValueRef<'_>,
         next: ValueRef<'_>,
     ) -> Separator {
-        if self.flavor != Flavor::Oxfmt {
-            return Separator::Line;
-        }
         let mut has_a_line_for_each_item = |index: usize, group: ValueRef<'_>| {
             paren_group_open(group).is_some() && {
                 self.value_stack.push(list);
@@ -941,7 +938,7 @@ impl<'a> Printer<'a, '_> {
                     }) {
                     true => {
                         let separator =
-                            self.separator_of_values(statement, id, i, i_node, next_node);
+                            self.separator_of_values_in_oxfmt(statement, id, i, i_node, next_node);
                         self.sink.fill_separator(separator);
                     }
                     false => self.sink.token(" "),
@@ -1001,7 +998,12 @@ impl<'a> Printer<'a, '_> {
                 self.sink.fill_separator(Separator::DedentedLine);
                 continue;
             }
-            let separator = self.separator_of_values(statement, id, i, i_node, next_node);
+            let separator = match self.flavor {
+                Flavor::Oxfmt => {
+                    self.separator_of_values_in_oxfmt(statement, id, i, i_node, next_node)
+                }
+                Flavor::Prettier => Separator::Line,
+            };
             self.sink.fill_separator(separator);
         }
 
@@ -1197,6 +1199,7 @@ impl<'a> Printer<'a, '_> {
 
     /// How to lay out `node`, a group in parentheses whose ancestors are in `self.value_stack`. `hint` is where the
     /// caller thinks that it is in its parent.
+    #[inline]
     fn paren_layout(
         &self,
         statement: Statement<'_, 'a>,

@@ -548,6 +548,7 @@ Bun accepts the [command-line options of Node.js](https://nodejs.org/api/cli.htm
 - `--tls-min-v1.3`, `--tls-max-v1.2` and `--tls-cipher-list` also apply to `fetch()`, `WebSocket`, `Bun.connect()` and `Bun.serve()`.
 - Where Bun has an option of the same name, such as `--check`, `-c` or `-i`, `bun` keeps its own meaning.
 - `bun` ignores `--watch` and `--watch-path` in `NODE_OPTIONS`. So does the `node` that `--bun` or a Docker image of Bun puts on the `PATH`. Pass them on the command line.
+- On the command line, both also ignore some options that turned on a feature in earlier versions of Node.js, such as `--experimental-transform-types` and `--experimental-default-type=module` (written with `=`). This does not cover adding one to the `execArgv` of a `Worker`, and an `enum` in `node -e` is still an error.
 
 ## Permission model
 

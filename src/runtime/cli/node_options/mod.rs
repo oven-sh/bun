@@ -1050,6 +1050,33 @@ fn is_v8_flag(arg: &[u8]) -> bool {
     v8_flags().any(|flag| flag == name || Some(flag) == positive)
 }
 
+/// Earlier versions of Node have these, and the scripts that `--bun` runs are often written for one.
+#[cold]
+fn is_removed_feature_flag(arg: &[u8]) -> bool {
+    let arg = normalize(arg);
+    // Node ignores the value of its booleans. V8 refuses one.
+    matches!(
+        without_value(&arg),
+        b"--experimental-async-context-frame"
+            | b"--experimental-network-imports"
+            | b"--experimental-transform-types"
+            | b"--trace-atomics-wait"
+    ) || matches!(
+        &*arg,
+        b"--experimental-default-type=commonjs"
+            | b"--experimental-default-type=module"
+            | b"--experimental-wasm-bigint"
+            | b"--experimental-wasm-imported-strings"
+            | b"--experimental-wasm-jspi"
+            | b"--experimental-wasm-simd"
+            | b"--experimental-wasm-stack-switching"
+            | b"--experimental-wasm-threads"
+            | b"--harmony-import-assertions"
+            | b"--harmony-top-level-await"
+            | b"--huge-max-old-generation-size"
+    )
+}
+
 pub(crate) struct NodeCommandLine {
     /// Those of [`load`] and those of the command line, for Bun's own parser.
     pub flags: &'static [&'static [u8]],
@@ -1079,7 +1106,10 @@ pub(crate) fn load_as_node() -> NodeCommandLine {
     let bun_options_args = &args[..bun_core::bun_options_argc().min(args.len())];
     let is_known = |arg: &[u8]| {
         let name = without_value(arg);
-        is_v8_flag(arg) || find(&normalize(name)).is_some() || bun_options_args.contains(&arg)
+        is_v8_flag(arg)
+            || find(&normalize(name)).is_some()
+            || bun_options_args.contains(&arg)
+            || is_removed_feature_flag(arg) && is_bun_or_node_shim()
     };
     let mut bad = (parsed.unhandled.iter())
         .filter(|arg| !is_known(arg))

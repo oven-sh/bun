@@ -13,6 +13,49 @@ describe("fake node cli", () => {
     });
     expect(fakeNodeRun(temp, join(String(temp), "index.ts")).stdout).toBe(Bun.version);
   });
+  test.each([
+    [["--experimental-default-type", "module"]],
+    [["--experimental-default-type=nope"]],
+    [["--experimental-wasm-nope"]],
+    [["--harmony-nope"]],
+    [["--experimental-wasm-jspi=false"]],
+    [["--huge-max-old-generation-size=1"]],
+  ])("%j is a bad option", args => {
+    using temp = tempDir("fake-node", { "index.js": "" });
+    expect(() => fakeNodeRun(temp, [...args, "index.js"])).toThrow(`bad option: ${args[0]}`);
+  });
+  test("ignores the feature flags of earlier versions of Node.js", () => {
+    const flags = [
+      "--experimental-async-context-frame",
+      "--experimental-default-type=commonjs",
+      "--experimental-default-type=module",
+      "--experimental-network-imports",
+      "--experimental-transform-types",
+      "--experimental-transform-types=true",
+      "--experimental-wasm-bigint",
+      "--experimental-wasm-imported-strings",
+      "--experimental-wasm-jspi",
+      "--experimental-wasm-simd",
+      "--experimental-wasm-stack-switching",
+      "--experimental-wasm-threads",
+      "--harmony-import-assertions",
+      "--harmony_top_level_await",
+      "--huge-max-old-generation-size",
+      "--trace-atomics-wait",
+    ];
+    using temp = tempDir("fake-node", {
+      "index.ts": `require("child_process").fork("child.ts");`,
+      "child.ts": "enum A { B = 1 } console.log(A.B, ...process.execArgv);",
+    });
+    expect(fakeNodeRun(temp, [...flags, "index.ts"])).toEqual({ stdout: `1 ${flags.join(" ")}`, stderr: "" });
+  });
+  test.each(["--experimental-nope", "--experimental-permission", "--experimental-policy=a.json"])(
+    "refuses %s",
+    flag => {
+      using temp = tempDir("fake-node", { "index.js": "" });
+      expect(() => fakeNodeRun(temp, [flag, "index.js"])).toThrow(`bad option: ${flag}`);
+    },
+  );
   test("doesnt resolve bins", () => {
     using temp = tempDir("fake-node", {
       "vite.js": "console.log('pass')",
@@ -800,6 +843,7 @@ describe.concurrent("started as node", () => {
 
   test.each([
     [["--nope"], "<node>: bad option: --nope\n"],
+    [["--experimental-transform-types"], "<node>: bad option: --experimental-transform-types\n"],
     [["--env-file=nope", "-p", "1"], "<node>: nope: not found\n"],
   ])("refuses node %j", async (args, stderr) => {
     expect(await node({}, args)).toEqual({ stdout: "", stderr, exitCode: 9 });

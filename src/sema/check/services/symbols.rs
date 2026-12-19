@@ -10,8 +10,9 @@ pub(super) enum Key<'p> {
     Symbol(Sym),
     /// The copy `instantiateSymbol` makes of this member for this type's member table.
     Instantiated(Sym, TypeId),
-    /// A property without a binder symbol, as read with this mapper.
-    Property(&'p PropSource<'p>, Atom, MapperId),
+    /// A property without a binder symbol, as read with this mapper. A source that is only a type doesn't say which
+    /// type the property belongs to: the `0` of `[string]` and of `readonly [string]` differ in their flags alone.
+    Property(&'p PropSource<'p>, Atom, MapperId, PropFlags),
     /// `IndexInfo.indexSymbol` of this type's index signature.
     Index(TypeId, (FileId, MemberId)),
     /// `signature.thisParameter` of this function.
@@ -128,7 +129,8 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
             }
             ref source => {
                 let own = self.c.mapper_of_prop(prop);
-                Key::Property(source, prop.name, self.c.compose(own, mapper))
+                let flags = prop.flags - PropFlags::OF_INHERITANCE;
+                Key::Property(source, prop.name, self.c.compose(own, mapper), flags)
             }
         };
         self.intern_symbol(key, Some((prop, mapper)))
@@ -170,7 +172,17 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
             prop_flags |= PropFlags::ACCESSOR;
         }
         let declared = match self.c.value_declaration_of_property(sym) {
-            Some((file, Decl::Member(member))) => self.c.hir(file)[member].flags,
+            Some((file, Decl::Member(member))) => {
+                // As in the declaring type's own property: a getter without a setter is readonly, and the modifier
+                // only counts on a property (`isReadonlySymbol`).
+                let members = self.c.members_of_symbol(sym);
+                let of_type = match members.is_empty() {
+                    true => PropFlags::empty(),
+                    false => self.c.flags_of_declarations(&members, flags),
+                };
+                prop_flags |= of_type & PropFlags::READONLY;
+                self.c.hir(file)[member].flags - Flags::READONLY
+            }
             Some((file, Decl::ParameterProperty(parameter))) => self.c.hir(file)[parameter].flags,
             _ => Flags::empty(),
         };
@@ -299,7 +311,7 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
                     }
                 }
             }
-            Key::Property(source, name, _) => {
+            Key::Property(source, name, ..) => {
                 info.name = match name {
                     Atom::NONE => b"__computed",
                     name => self.typescript_symbol_name(name),
@@ -757,6 +769,25 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
 
     pub fn is_unknown_symbol(&mut self, symbol: SymbolRef) -> bool {
         self.sym_of(symbol) == Some(self.c.files().unknown_symbol)
+    }
+
+    /// `checker.isReadonlySymbol(symbol)` for a property of a type or a member of a class, an interface or a type
+    /// literal. False for any other symbol.
+    pub fn is_readonly_symbol(&mut self, symbol: SymbolRef) -> bool {
+        match self.prop_of(symbol) {
+            Some((prop, _)) => self.c.is_readonly_symbol(prop),
+            None => false,
+        }
+    }
+
+    /// typescript-go's `symbol.Name` of a property: the name that a type has it under. Unlike `SymbolInfo::name`, the
+    /// name of a `#x` includes the class that declares it, and a property keyed by a symbol isn't named like any
+    /// property keyed by a string.
+    pub fn name_of_property(&mut self, symbol: SymbolRef) -> &'c [u8] {
+        match self.entry(symbol) {
+            Some((_, Some((prop, _)))) if prop.name.is_some() => self.c.atoms().bytes(prop.name),
+            _ => self.symbol_info(symbol).name,
+        }
     }
 
     // ───────────────────────────── members of types ─────────────────────────────

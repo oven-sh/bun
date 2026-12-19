@@ -155,6 +155,14 @@ impl<'a> TsSymbol<'a> {
         self.name()
     }
 
+    /// typescript-go's `symbol.Name` of a property: the name that a type has it under, which no other property of that
+    /// type has. [`name`](Self::name) is the same for the `#x` of a class and the `#x` of its base class, and for a
+    /// property keyed by `Symbol.iterator` and one keyed by `"__@iterator"`. This isn't. Only compare it with another
+    /// symbol's.
+    pub fn name_in_type(self) -> &'a [u8] {
+        self.file.query(|q| q.name_of_property(self.id))
+    }
+
     /// `symbol.flags`, `symbol.getFlags()`
     pub fn flags(self) -> SymbolFlags {
         self.file.query(|q| q.symbol_info(self.id)).flags
@@ -255,6 +263,12 @@ impl<'a> TsSymbol<'a> {
     /// `checker.isUnknownSymbol(symbol)`
     pub fn is_unknown(self) -> bool {
         self.file.query(|q| q.is_unknown_symbol(self.id))
+    }
+
+    /// `checker.isReadonlySymbol(symbol)` for a property of a type, as [`Type::get_properties`] and
+    /// [`Type::get_property`] return it, or a member from [`members`](Self::members). False for any other symbol.
+    pub fn is_readonly(self) -> bool {
+        self.file.query(|q| q.is_readonly_symbol(self.id))
     }
 
     /// `symbol.getJsDocTags(checker).find(tag => tag.name === 'deprecated')`, as `ts.displayPartsToString(tag.text)`:

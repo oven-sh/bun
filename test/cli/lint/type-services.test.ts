@@ -1,9 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
+import { join } from "node:path";
 
 const env = { ...bunEnv, AGENT: "0", CLAUDECODE: undefined, GITHUB_ACTIONS: undefined, NO_COLOR: "1" };
 
-async function lint(files: Record<string, string>, args: string[]) {
+/** `reads` names the files to read after the command has run. */
+async function lint(files: Record<string, string>, args: string[], reads: string[] = []) {
   using dir = tempDir("bun-lint-type-services", files);
   await using proc = Bun.spawn({
     cmd: [bunExe(), "lint", "-f", "unix", ...args],
@@ -14,7 +16,8 @@ async function lint(files: Record<string, string>, args: string[]) {
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   const errors = [...stdout.matchAll(/^.*?:(\d+:\d+): (.*) \[Error\/.*\]$/gm)].map(it => `${it[1]} ${it[2]}`);
-  return { errors, stderr, exitCode };
+  const texts = await Promise.all(reads.map(name => Bun.file(join(String(dir), name)).text()));
+  return { errors, stderr, exitCode, files: Object.fromEntries(reads.map((name, index) => [name, texts[index]])) };
 }
 
 const rule = (...names: string[]) => names.flatMap(name => ["--rule", `@typescript-eslint/${name}: error`]);
@@ -116,6 +119,72 @@ test.concurrent("the inner part of a dotted namespace is a namespace whatever it
   expect(errors).toEqual([]);
   expect(exitCode).toBe(0);
 });
+
+// With an oxlint config: same as oxlint 1.96.0 with tsgolint 7.1.2000, which asks the type checker whether each
+// property is readonly. With an ESLint config: same as typescript-eslint 8.76.0, for which a `readonly` in any
+// constituent of an intersection counts, so that it reports every assertion here.
+test.concurrent(
+  "an assertion that makes a readonly property writable is necessary, except to typescript-eslint",
+  async () => {
+    const writable = "(A | B) & { v: { t: string } }";
+    const lines = [
+      `interface A { readonly kind: "a"; readonly v: { readonly t: string } }`,
+      `interface B { readonly kind: "b"; readonly v: { readonly t: string } }`,
+      `type Mutable<T> = { -readonly [K in keyof T]: T[K] };`,
+      `declare const u: A | B, ay: A & { y: 2 };`,
+      `export const c1 = u as ${writable};`,
+      `c1.v = { t: "" };`,
+      `export const c2 = <${writable}>u;`,
+      `export const c3 = u as unknown as ${writable};`,
+      `export const c4 = u as (A | B) & { readonly v: { readonly t: string } };`,
+      // tsgolint 7.0.2003 reports these two. For the type checker of TypeScript 7.0, `v` is readonly here.
+      `export const c5 = u as (A | B) & Mutable<A | B>;`,
+      `export const c6 = ay as A & { y: 2 } & Mutable<A>;`,
+    ];
+    const files = {
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: { ...options, strict: true, module: "esnext", noEmit: true },
+      }),
+      "a.ts": lines.join("\n") + "\n",
+    };
+    const name = "no-unnecessary-type-assertion";
+    const withOxlintrc = { ...files, ".oxlintrc.json": oxlintrc(name) };
+    const withESLintConfig = {
+      ...files,
+      "eslint.config.js": `export default [{
+      files: ["**/*.ts"],
+      plugins: { "@typescript-eslint": { meta: { name: "@typescript-eslint/eslint-plugin" } } },
+      languageOptions: { parser: { meta: { name: "typescript-eslint/parser" } }, parserOptions: { projectService: true } },
+      rules: { "@typescript-eslint/${name}": "error" },
+    }];`,
+    };
+    const withoutConfig = [...rule(name), "--tsconfig", "tsconfig.json"];
+    const [oxlint, oxlintFixed, none, noneFixed, eslint] = await Promise.all([
+      lint(withOxlintrc, ["--type-aware", "a.ts"]),
+      lint(withOxlintrc, ["--type-aware", "--fix", "a.ts"], ["a.ts"]),
+      lint(files, [...withoutConfig, "a.ts"]),
+      lint(files, [...withoutConfig, "--fix", "a.ts"], ["a.ts"]),
+      lint(withESLintConfig, ["a.ts"]),
+    ]);
+    const unnecessary = "This assertion is unnecessary since it does not change the type of the expression.";
+    // Only `c4` changes nothing. Whether `--fix` removes it is another matter.
+    const c4 = lines.findIndex(it => it.includes("c4"));
+    const others = (text: string) => text.split("\n").toSpliced(c4, 1);
+    expect({
+      oxlint: oxlint.errors,
+      oxlintFixed: others(oxlintFixed.files["a.ts"]),
+      none: none.errors,
+      noneFixed: others(noneFixed.files["a.ts"]),
+    }).toEqual({
+      oxlint: [`9:19 ${unnecessary}`],
+      oxlintFixed: others(files["a.ts"]),
+      none: [`9:19 ${unnecessary}`],
+      noneFixed: others(files["a.ts"]),
+    });
+    expect(eslint.errors).toEqual(["5:19", "7:19", "8:19", "9:19", "10:19", "11:19"].map(at => `${at} ${unnecessary}`));
+    expect([oxlint.exitCode, none.exitCode, eslint.exitCode]).toEqual([1, 1, 1]);
+  },
+);
 
 describe("`export *` from a package that the file also requires, and that has other types for `require`", () => {
   const names = Array.from({ length: 12 }, (_, i) => `dual-${i + 1}`);

@@ -2899,7 +2899,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// The flags of one property, computed from its declarations `list`, which are in source order,
     /// and from `symbol.Flags`.
-    fn flags_of_declarations(
+    pub(super) fn flags_of_declarations(
         &self,
         list: &[(FileId, MemberId)],
         symbol_flags: SymFlags,
@@ -7588,9 +7588,10 @@ impl<'p, 's> Checker<'p, 's> {
         let Some((writable, mapper)) = self.prop_ref(apparent, known::writable) else {
             return true;
         };
-        // The type of the property is `boolean`. Its initializer distinguishes `false` from `true`.
-        let writable = match writable.source {
-            PropSource::Literal(of, p) if self.hir(of)[p].kind == PropKind::Init => {
+        // The type of the property is `boolean`. Its initializer distinguishes `false` from `true`. A descriptor
+        // that spreads another object has the property of that object, with its `ValueDeclaration`.
+        let writable = match self.value_declaration_of_prop(writable) {
+            Some((of, Decl::Property(p))) if self.hir(of)[p].kind == PropKind::Init => {
                 self.type_of_expr(of, self.hir(of)[p].value)
             }
             _ => self.type_of_prop(writable, mapper),

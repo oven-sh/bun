@@ -9,7 +9,7 @@ use bun_lint::types::utils::{
     get_constrained_type_at_location, get_constraint_of_type_parameter, get_contextual_type,
     get_declaration, is_nullable_type, is_type_flag_set,
 };
-use bun_lint::types::{IdSet, Signature, SyntaxKind, TsNode, Type, TypeFlags};
+use bun_lint::types::{IdSet, Signature, SyntaxKind, TsNode, TsSymbol, Type, TypeFlags};
 use bun_lint::utils::ast_utils::{
     TokenOrText, UNARY_PRECEDENCE, can_tokens_be_adjacent, get_binary_operator_precedence, get_precedence,
     is_member_expression, is_start_of_expression_statement, needs_preceding_semicolon, semicolon_in_place_of_type,
@@ -19,7 +19,7 @@ use bun_lint::utils::ts_utils::{
     is_start_of_arrow_function_body_needing_parentheses,
     is_start_of_expression_statement_needing_parentheses,
 };
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 /// Disallow type assertions that do not change the type of an expression.
@@ -239,10 +239,10 @@ fn is_type_unchanged<'a>(
                 Tool::Eslint => !is_nullable_type(constraint),
             });
     }
-    // The properties come last, because each one is looked up in every constituent of a union.
+    // The properties come last, because with an ESLint config each one is looked up in every constituent of a union.
     have_same_type_arguments(uncast, cast)
         && are_mutually_assignable(uncast, cast)
-        && has_same_properties(uncast, cast)
+        && has_same_properties(uncast, cast, expression.file().language())
 }
 
 fn is_type_literal(ty: Type) -> bool {
@@ -354,10 +354,20 @@ fn generics_mismatch<'a>(uncast: Type<'a>, contextual: Type<'a>) -> bool {
     })
 }
 
-fn has_same_properties<'a>(uncast: Type<'a>, cast: Type<'a>) -> bool {
+fn has_same_properties<'a>(uncast: Type<'a>, cast: Type<'a>, language: &LanguageOptions) -> bool {
     let (uncast_props, cast_props) = (uncast.get_properties(), cast.get_properties());
     if uncast_props.len() != cast_props.len() {
         return false;
+    }
+    // tsgolint compares the checker's `isReadonlySymbol` of the two symbols with each name, for which a property of
+    // an intersection is readonly only if every constituent that has it says so. For ts-api-utils a `readonly` in any
+    // constituent counts, so typescript-eslint reports an assertion that makes a property writable.
+    if language.is_oxlint() || language.has_no_foreign_config() {
+        let cast_props: FxHashMap<&[u8], TsSymbol<'a>> = cast_props.iter().map(|p| (p.name_in_type(), p)).collect();
+        return uncast_props.iter().all(|prop| {
+            let cast_prop = cast_props.get(prop.name_in_type());
+            cast_prop.is_some_and(|cast_prop| prop.is_readonly() == cast_prop.is_readonly())
+        });
     }
     let cast_prop_names: FxHashSet<&[u8]> = cast_props.iter().map(|p| p.escaped_name()).collect();
     uncast_props.iter().all(|prop| {

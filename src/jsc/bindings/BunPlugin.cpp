@@ -10135,13 +10135,10 @@ bool requireReturnsPatchedESModule(Zig::GlobalObject* globalObject, JSC::JSModul
     // Until its own patch lands, a mock has the namespace object that the mock before it patched.
     if (!mock->patchedNamespace || mock->hasPendingPatch)
         return false;
-    // Without a mock, require() of a builtin doesn't return its namespace object.
-    if (Zig::isBuiltinModuleKey(key))
-        return false;
-    auto* record = mock->patchedNamespace->moduleRecord();
+    // Null for a builtin and for a file of data such as JSON, whose records are of another kind: require() gets what the factory returned.
+    auto* record = dynamicDowncast<JSC::JSModuleRecord>(mock->patchedNamespace->moduleRecord());
     // require() would run the body of any other record ahead of its turn and over the patch, or throw again what it threw.
-    auto* cyclic = dynamicDowncast<JSC::CyclicModuleRecord>(record);
-    if (cyclic && (cyclic->status() != JSC::CyclicModuleRecord::Status::Evaluated || cyclic->evaluationError()))
+    if (!record || record->status() != JSC::CyclicModuleRecord::Status::Evaluated || record->evaluationError())
         return false;
     // An entry of another type is what an import with that type, such as "text", has made of the file.
     auto* entry = loader->registryEntry(JSC::Identifier::fromString(vm, key));

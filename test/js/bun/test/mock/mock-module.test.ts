@@ -3869,13 +3869,11 @@ describe.concurrent("require() of an ES module that mock.module() has patched in
     );
   });
 
-  test.each(isolationFlags)(
-    "returns it after an async factory, after an unmock, and for a file of data %j",
-    async args => {
-      await expectFixturesToPass(
-        {
-          ...files,
-          "async.test.ts": `
+  test.each(isolationFlags)("returns it after an async factory and after an unmock %j", async args => {
+    await expectFixturesToPass(
+      {
+        ...files,
+        "async.test.ts": `
           import { expect, mock, test } from "bun:test";
           import * as dep from "./dep";
           test("an async factory", async () => {
@@ -3884,7 +3882,7 @@ describe.concurrent("require() of an ES module that mock.module() has patched in
             expect([dep.a, dep.b]).toEqual(["mocked-a", "real-b"]);
           });
         `,
-          "unmock.test.ts": `
+        "unmock.test.ts": `
           import { expect, mock, test, vi } from "bun:test";
           import * as dep from "./dep";
           test("vi.doUnmock()", () => {
@@ -3895,22 +3893,11 @@ describe.concurrent("require() of an ES module that mock.module() has patched in
             expect([required.a, required.b]).toEqual(["real-a", "real-b"]);
           });
         `,
-          "data.json": `{ "a": "real-a", "b": "real-b" }`,
-          "data.test.ts": `
-          import { expect, mock, test } from "bun:test";
-          import * as data from "./data.json";
-          test("a file of data", () => {
-            mock.module("./data.json", () => ({ a: "mocked-a" }));
-            expect(require("./data.json")).toBe(data);
-            expect([data.a, data.b]).toEqual(["mocked-a", "real-b"]);
-          });
-        `,
-        },
-        3,
-        args,
-      );
-    },
-  );
+      },
+      2,
+      args,
+    );
+  });
 
   test.each(isolationFlags)("returns what the factory returned in every other case %j", async args => {
     await expectFixturesToPass(
@@ -4017,6 +4004,17 @@ describe.concurrent("require() of an ES module that mock.module() has patched in
             expect((await import("./part.mjs")).kind).toBe("mocked");
           });
         `,
+        "data.json": `{ "a": "real-a", "b": "real-b" }`,
+        "data.test.ts": `
+          import { expect, mock, test } from "bun:test";
+          import * as data from "./data.json";
+          test("of a file of data", () => {
+            const exports = { a: "mocked-a" };
+            mock.module("./data.json", () => exports);
+            expect([data.a, data.b]).toEqual(["mocked-a", "real-b"]);
+            expect(require("./data.json")).toBe(exports);
+          });
+        `,
         "module-exports.mjs": `export function a() { return "real-a"; } const api = { a }; export { api as "module.exports" };`,
         "module-exports.test.ts": `
           import { expect, mock, test } from "bun:test";
@@ -4092,7 +4090,7 @@ describe.concurrent("require() of an ES module that mock.module() has patched in
           });
         `,
       },
-      17,
+      18,
       args,
     );
   });

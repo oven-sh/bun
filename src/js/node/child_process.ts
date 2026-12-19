@@ -1423,6 +1423,7 @@ class ChildProcess extends EventEmitter {
   #stdout: $Node.Readable | null | undefined;
   #stderr: $Node.Readable | null | undefined;
   #stdioObject: (StdioStream | null | undefined)[] | undefined;
+  #hasStdioFromBeforeSpawn = false;
   #stdioOptions;
   // The process did not start, and its channel has yet to read EOF.
   #hasBrokenChannel = false;
@@ -1565,6 +1566,14 @@ class ChildProcess extends EventEmitter {
     if (spawnStartChannel.hasSubscribers) {
       exposeEnvPairs(options);
       spawnStartChannel.publish({ process: this, options });
+    }
+
+    if (this.#hasStdioFromBeforeSpawn) {
+      const self = this as any;
+      delete self.stdin;
+      delete self.stdout;
+      delete self.stderr;
+      delete self.stdio;
     }
 
     // normalizeSpawnargs has already prepended argv0 to the spawnargs array
@@ -1908,6 +1917,23 @@ class ChildProcess extends EventEmitter {
   // Static initializer to make stdio properties enumerable on the prototype
   // This fixes libraries like tinyspawn that use Object.assign(promise, childProcess)
   static {
+    function ownPropertySetter(name: string) {
+      return function (this: ChildProcess, value: unknown) {
+        // Not on a prototype or through a proxy: spawn() could not take the value away again.
+        if (!$isObject(this) || !(#handle in this) || !Object.isExtensible(this)) return;
+        if (this.#handle === undefined) this.#hasStdioFromBeforeSpawn = true;
+        // `stdio` keeps the streams of the process.
+        else this.#stdioObject ??= this.#createStdioObject();
+        Object.defineProperty(this, name, {
+          __proto__: null,
+          value,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      };
+    }
+
     Object.defineProperties(this.prototype, {
       stdin: {
         __proto__: null,
@@ -1918,6 +1944,7 @@ class ChildProcess extends EventEmitter {
           $putByValDirect(this, "stdin", value);
           return value;
         },
+        set: ownPropertySetter("stdin"),
         enumerable: true,
         configurable: true,
       },
@@ -1930,6 +1957,7 @@ class ChildProcess extends EventEmitter {
           $putByValDirect(this, "stdout", value);
           return value;
         },
+        set: ownPropertySetter("stdout"),
         enumerable: true,
         configurable: true,
       },
@@ -1942,6 +1970,7 @@ class ChildProcess extends EventEmitter {
           $putByValDirect(this, "stderr", value);
           return value;
         },
+        set: ownPropertySetter("stderr"),
         enumerable: true,
         configurable: true,
       },
@@ -1954,6 +1983,7 @@ class ChildProcess extends EventEmitter {
           $putByValDirect(this, "stdio", value);
           return value;
         },
+        set: ownPropertySetter("stdio"),
         enumerable: true,
         configurable: true,
       },

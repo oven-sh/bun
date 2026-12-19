@@ -2879,11 +2879,27 @@ describe.concurrent("bun fmt", () => {
       [["less"], `${call} -@b 0`, `${broken}\n    -@b 0`],
       [["less"], `${call} -(1) 0`, `${broken}\n    -(1) 0`],
       [["scss"], `${call} -#{$b} 0`, `${broken}\n    -#{$b} 0`],
+      [["css", "scss", "less"], `${call} -_a 0`, `${broken}\n    -_a 0`],
+      [["css", "scss", "less"], `${call} -\\61 0`, `${broken}\n    -\\61 0`],
+      [["css", "scss", "less"], `${call} -é 0`, `${broken}\n    -é 0`],
+      [["css", "scss", "less"], `${call} -_f(1) 0`, `${broken}\n    -_f(1) 0`],
+      [["css", "scss", "less"], "f( -2px, +2px )", "f(-2px, +2px)"],
+      [["less"], `${call} -$b 0`, `${broken}\n    -$b 0`],
+      [["less"], `${call} -@@b 0`, `${broken}\n    -@@b 0`],
+      // Less does arithmetic in a math function, so this is a subtraction.
+      [["less"], `max(${call} -@b 0)`, `max(\n    ${expression} -@b\n      0\n  )`],
       // In SCSS these are an addition and a subtraction, which is one item of the list.
       [["scss"], `${call} +2px 0`, `${expression} +2px\n    0`],
       [["scss"], `${call} -$b 0`, `${expression} -$b\n    0`],
+      [["scss"], `${call} *2 0`, `${expression} *\n      2\n    0`],
       [["scss"], "a +2px", "a +2px"],
       [["scss"], "$a +$b", "$a +$b"],
+      [["scss"], "a +(1) b", "a +(1) b"],
+      // But not in a math function.
+      [["scss"], `min(${call} -$b 0)`, `min(\n    ${expression} -$b\n      0\n  )`],
+      // A sign, whether whitespace that isn't printed comes before it or not.
+      [["scss"], "h( +c ) ( +c ) [ +c ] f( +$b, c)", "h(+c) (+c) [+c] f(+$b, c)"],
+      [["scss"], "h(+c) (+c) [+c] f(+$b, c) (k: +b)", "h(+c) (+c) [+c] f(+$b, c) (k: +b)"],
     ])("in %j: %j", async (languages, before, after) => {
       const written = `a {\n  margin: ${after};\n}\n`;
       const files = Object.fromEntries(

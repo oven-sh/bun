@@ -472,6 +472,11 @@ impl<'v> ValueRef<'v> {
             .count()
     }
 
+    /// Returns the byte after its `value` in the text.
+    pub(crate) fn byte_after(self) -> Option<u8> {
+        self.values.text.get(self.node().value.1 as usize).copied()
+    }
+
     /// True if anything other than whitespace follows its `value` in the text.
     pub(crate) fn has_more_after(self) -> bool {
         let rest = self.values.text.get(self.node().value.1 as usize..);
@@ -574,27 +579,21 @@ struct ValuesParser<'t> {
     line: (u32, usize),
 }
 
-/// What oxfmt's tokenizer makes of a sign and the word that touches it.
-#[derive(Copy, Clone, PartialEq, Eq)]
-enum Signed {
-    Number,
-    /// Or the name of a function.
-    Identifier,
-}
-
-/// How oxfmt reads `sign` and the `word` that touches it when whitespace comes before the sign. One value: `a -1px`,
-/// `a -b`, `a -f()`. Or `None`, an operator and an operand: in SCSS, `a +1` is an addition and `a -$b` a subtraction.
-fn signed_value_in_oxfmt(syntax: Syntax, sign: u8, word: &[u8]) -> Option<Signed> {
+/// True if oxfmt reads `sign` and the `word` that touches it as one value when whitespace comes before the sign:
+/// `a -1px`, `a -b`, `a -f()`. Otherwise they are an operator and an operand: in SCSS, `a +1` is an addition and
+/// `a -$b` a subtraction.
+///
+/// This is `Tokenizer::next` of oxc-css-parser 0.0.16, which makes a number of a sign and a digit and an identifier of
+/// `-` and what `is_start_of_ident` accepts, and `parse_sass_bin_expr_with_min_precedence`, for which a number with a
+/// `+` is always an operand of an addition.
+fn is_signed_value_in_oxfmt(syntax: Syntax, sign: u8, word: &[u8]) -> bool {
     let is_number = matches!(word, [b'0'..=b'9', ..] | [b'.', b'0'..=b'9', ..]);
     let starts_identifier =
         |byte: &u8| byte.is_ascii_alphabetic() || matches!(byte, b'_' | b'\\') || !byte.is_ascii();
     match (sign, syntax) {
-        (b'+', Syntax::Scss) => None,
-        _ if is_number => Some(Signed::Number),
-        (b'+', _) => None,
-        // A property reference.
-        (_, Syntax::Less) if word.starts_with(b"$") => Some(Signed::Identifier),
-        _ => (word.first().is_some_and(starts_identifier)).then_some(Signed::Identifier),
+        (b'+', Syntax::Scss) => false,
+        (b'+', _) => is_number,
+        _ => is_number || word.first().is_some_and(starts_identifier),
     }
 }
 
@@ -762,6 +761,19 @@ impl ValuesParser<'_> {
         Ok(())
     }
 
+    /// True if the last node is a `(`, `[` or `{`. The printer takes away the whitespace after it, so what comes next
+    /// has to be read the same way with and without that whitespace.
+    fn is_after_opening_bracket(&self) -> bool {
+        self.last_of_current().is_some_and(|last| {
+            let last = &self.values.nodes[last as usize];
+            match last.kind {
+                ValueKind::Paren => last.first_byte == b'(',
+                ValueKind::Word => matches!(self.values.text(last.value), b"[" | b"{"),
+                _ => false,
+            }
+        })
+    }
+
     fn operator(&mut self, token: Token) -> Result<(), ParseError> {
         if let &[sign @ (b'+' | b'-')] = self.text_of(token) {
             let is_sign = match self.last_of_current() {
@@ -774,20 +786,25 @@ impl ValuesParser<'_> {
             }
             if self.spaces
                 && let Some(syntax) = self.values.signs_of_oxfmt
+                && !self.is_after_opening_bracket()
                 && let Some(word) = self.token(self.position + 1)
                 && word.kind == TokenKind::Word
-                && let Some(signed) = signed_value_in_oxfmt(syntax, sign, self.text_of(word))
+                && is_signed_value_in_oxfmt(syntax, sign, self.text_of(word))
             {
-                // A word of several tokens is where its last token is, and `fix_value_word_loc` moves one that starts
-                // with `-` back. A number and the name of a function stay there, so they become one token.
-                let is_function_name = (self.token(self.position + 2))
-                    .is_some_and(|after| after.kind == TokenKind::OpenParen);
-                if signed == Signed::Number || is_function_name {
-                    self.position += 1;
-                    let word = &mut self.values.tokens[self.position];
-                    (word.pos, word.line, word.column) = (token.pos, token.line, token.column);
-                }
+                let node = self.values.nodes.len();
                 self.split_word();
+                // The word is where its tokens are. postcss-value-parser says that it is where its last token is,
+                // which Prettier corrects for some words (`fix_value_word_loc`).
+                if self.values.nodes.len() == node + 1
+                    && let Some(last) = self.token(self.position - 1)
+                {
+                    let root_offset = self.root_offset;
+                    let loc = &mut self.node(node as ValueId).loc;
+                    loc.source_index = token.pos;
+                    loc.start_line = token.line;
+                    loc.start_offset = root_offset + token.pos;
+                    loc.end_offset = root_offset + last.end;
+                }
                 return Ok(());
             }
         }

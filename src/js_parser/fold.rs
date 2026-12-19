@@ -404,7 +404,7 @@ impl<'a> P<'a, '_> {
                         // This also makes correctness a little easier.
                         if used_as == UsedAs::CallTarget
                             && name == b"require"
-                            && !p.is_module_hidden
+                            && !p.is_module_require_hidden(name_loc)
                             && !(p.is_module_initialized
                                 && p.reassignments.may_assign(b"module", p.define))
                         {

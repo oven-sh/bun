@@ -186,6 +186,14 @@ export const startWrite = b.fn({
 /** Takes the write back if no thread has begun it, or waits for it. Returns how many bytes it wrote. Its callback is not called any more. */
 export const settleWrite = b.fn({ args: { write: b.u32 }, returns: b.f64, capability: "js" });
 
+/** For a path under which the system finds no file: the bytes that the executable holds, or the path on disk that the program means. */
+export const findEmbeddedFile = b.fn({
+  args: { path: b.string.utf8 },
+  returns: b.any.returning("Buffer", "string", "undefined"),
+  capability: "js",
+  throws: true,
+});
+
 /** `fs.createReadStream` / `fs.createWriteStream`'s `windowsHandle`. Windows only. */
 export const windowsHandleToFd = b.fn({ args: { handle: b.any }, returns: b.i32, capability: "js", throws: true });
 

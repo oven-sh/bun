@@ -244,7 +244,7 @@ pub struct P<'a, 'log> {
     pub(crate) metadata_use_counts: HashMap<Ref, u32>,
     pub(crate) exports_ref: Ref,
     pub(crate) require_ref: Ref,
-    /// `require_ref` is a `var require` that nothing assigns, so its declaration is left out.
+    /// `require_ref` is a `var require` that nothing gives another value, so its declaration is left out.
     pub(crate) leaves_out_var_require: bool,
     /// A `var require` that the file assigns.
     pub(crate) assigned_var_require: Ref,
@@ -334,6 +334,8 @@ pub struct P<'a, 'log> {
     pub(crate) is_module_hidden: bool,
     /// Also for "var module = module || {}", which only keeps the value while there is a wrapper.
     pub(crate) is_module_initialized: bool,
+    /// In a bundle, where `is_module_hidden` begins to hold for `module.require`.
+    pub(crate) module_require_hidden_from: bun_ast::Loc,
     pub(crate) commonjs_named_exports_needs_conversion: u32,
     pub(crate) had_commonjs_named_exports_this_visit: bool,
     pub(crate) part_has_inferred_pure_call: bool,
@@ -1612,6 +1614,11 @@ impl<'a> P<'a, '_> {
         )
     }
 
+    /// After "var require = require || fn", a path can be one that only `fn` knows. Left to run time if it is not found.
+    fn may_require_own_path(&self) -> bool {
+        self.leaves_out_var_require && self.reassignments.has_var_require_with_fallback
+    }
+
     #[inline]
     pub(crate) fn transpose_require_resolve_known_string(
         &mut self,
@@ -1627,7 +1634,9 @@ impl<'a> P<'a, '_> {
             return self.new_expr(E::Null {}, arg.loc);
         }
 
-        let is_for_run_time = self.is_inlined_path(&arg, loc);
+        let handles_import_errors = self.fn_or_arrow_data_visit.try_body_count != 0
+            || self.may_require_own_path()
+            || self.is_inlined_path(&arg, loc);
         let import_record_index = self.add_import_record(
             ImportKind::RequireResolve,
             arg.loc,
@@ -1640,7 +1649,7 @@ impl<'a> P<'a, '_> {
             .flags
             .set(
                 bun_ast::ImportRecordFlags::HANDLES_IMPORT_ERRORS,
-                self.fn_or_arrow_data_visit.try_body_count != 0 || is_for_run_time,
+                handles_import_errors,
             );
         self.import_records_for_current_part
             .push(import_record_index);
@@ -1678,8 +1687,9 @@ impl<'a> P<'a, '_> {
                 let pathname = str_.string(self.arena);
                 let path = fs::Path::init(pathname);
 
+                let was_aliased_require = state.was_aliased_require || self.may_require_own_path();
                 let handles_import_errors =
-                    self.fn_or_arrow_data_visit.try_body_count != 0 || state.was_aliased_require;
+                    self.fn_or_arrow_data_visit.try_body_count != 0 || was_aliased_require;
 
                 // For unwrapping CommonJS into ESM to fully work
                 // we must also unwrap requires into imports.
@@ -1759,8 +1769,7 @@ impl<'a> P<'a, '_> {
                     );
                 }
 
-                let is_for_run_time =
-                    state.was_aliased_require || self.is_inlined_path(&arg, state.loc);
+                let is_for_run_time = was_aliased_require || self.is_inlined_path(&arg, state.loc);
                 let import_record_index = self.add_import_record_by_range_and_path(
                     ImportKind::Require,
                     self.source.range_of_string(arg.loc),
@@ -2850,7 +2859,10 @@ impl<'a> P<'a, '_> {
         self.hoist_symbols(&mut module_scope, &mut BumpVec::new_in(self.arena));
         *self.current_scope = module_scope;
         let var_require = self.find_var_of_module(b"require");
-        let assigns_require = var_require.is_some() && self.reassignments.assigns_require();
+        let assigns_require = var_require.is_some()
+            && (self.reassignments.assigns_require()
+                || (self.reassignments.has_var_require_with_fallback
+                    && self.options.is_without_commonjs_wrapper));
         let [var_dirname, var_filename] = [b"__dirname".as_slice(), b"__filename"].map(|name| {
             (self.find_var_of_module(name)).filter(|_| !self.overwrites_parameter(name, stmts))
         });
@@ -8707,6 +8719,7 @@ impl<'a, 'log> P<'a, 'log> {
             module_exports_rewrite_count: 0,
             is_module_hidden: false,
             is_module_initialized: false,
+            module_require_hidden_from: bun_ast::Loc::EMPTY,
             commonjs_named_exports_needs_conversion: u32::MAX,
             had_commonjs_named_exports_this_visit: false,
             part_has_inferred_pure_call: false,

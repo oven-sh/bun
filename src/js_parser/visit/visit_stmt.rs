@@ -1107,9 +1107,8 @@ impl<'a> P<'a, '_> {
             let decls = data.decls.slice_mut();
             let mut kept = 0;
             for at in 0..decls.len() {
-                let is_var_require = decls[at].value.is_none()
-                    && matches!(decls[at].binding.data, js_ast::binding::Data::BIdentifier(id)
-                        if p.is_var_require(id.r#ref));
+                let is_var_require = matches!(decls[at].binding.data, js_ast::binding::Data::BIdentifier(id)
+                    if p.is_var_require(id.r#ref));
                 if !is_var_require {
                     decls.swap(kept, at);
                     kept += 1;
@@ -2033,7 +2032,7 @@ impl<'a> P<'a, '_> {
         was_dead
     }
 
-    fn enter_dead_clause(&mut self) {
+    pub(super) fn enter_dead_clause(&mut self) {
         self.is_in_dead_clause |= !self.is_control_flow_dead;
         self.is_control_flow_dead = true;
     }

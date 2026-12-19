@@ -454,3 +454,5 @@ test/js/bun/resolve/resolve.test.ts: a self-reference has the "exports" of a pac
 test/js/bun/resolve/resolve.test.ts: finds a worker in a directory that is created later and written with a separator at the end
 test/js/bun/resolve/resolve.test.ts: finds a worker that is created later and written with /./
 test/js/bun/resolve/resolve.test.ts: finds a worker that is created later and written with //
+# These import files that the program writes while it runs.
+test/js/bun/resolve/resolve.test.ts: workers import the files that each of them has just written to the same folder

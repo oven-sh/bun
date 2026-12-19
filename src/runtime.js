@@ -430,4 +430,6 @@ export var __exportCjs = /* @__PURE__ */ (target, getters, setters) => {
       enumerable: true,
       configurable: true,
     });
+  // The linker binds `ns.default` to `module.exports`. Code that gets the namespace as a value reads it here.
+  if (!getters.default) __defProp(target, "default", { value: target, writable: true, configurable: true });
 };

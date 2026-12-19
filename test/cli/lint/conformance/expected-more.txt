@@ -25,10 +25,12 @@ FAIL more/reviews/typescript-eslint/consistent-indexed-object-style#81 messages 
 FAIL more/reviews/typescript-eslint/consistent-indexed-object-style#92 messages differ
 FAIL more/reviews/typescript-eslint/consistent-type-definitions#53 messages differ
 FAIL more/reviews/typescript-eslint/no-unused-vars#2174 messages differ
+FAIL more/reviews/typescript-eslint/prefer-optional-chain#174 messages differ
+FAIL more/reviews/typescript-eslint/prefer-optional-chain#184 messages differ
 
 0 cases have their messages in another order
 
 70 cases have a fix that --fix holds back
 
-632 rules, 625 without failures, 0 not implemented
-76529 cases passed, 27 failed, 258 skipped
+632 rules, 624 without failures, 0 not implemented
+76527 cases passed, 29 failed, 258 skipped

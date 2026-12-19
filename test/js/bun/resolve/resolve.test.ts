@@ -3268,6 +3268,47 @@ test("workers concurrently resolve the same files through a symlinked directory"
   expect(await bunRun(join(String(dir), "entry.cjs"))).toSpawn(String((symlinkCount * fileCount) / 2));
 });
 
+test("workers import the files that each of them has just written to the same folder", async () => {
+  // The listing of a small folder is read quickly, so the lookups of the workers overlap more often.
+  const folderCount = isDebug || isASAN ? 2 : 20;
+  const fileCount = 100;
+  using dir = tempDir("resolve-workers-write", {
+    "entry.cjs": `
+      const { Worker, isMainThread, workerData, threadId } = require("node:worker_threads");
+      const { mkdirSync, writeFileSync } = require("node:fs");
+      const { join } = require("node:path");
+      const workerCount = 4;
+      if (isMainThread) {
+        const counts = new SharedArrayBuffer(12);
+        for (let i = 0; i < workerCount; i++) new Worker(__filename, { workerData: counts });
+        process.on("exit", () => {
+          const [, imported, rejected] = new Int32Array(counts);
+          console.log("imported:", imported, "rejected:", rejected);
+        });
+      } else {
+        const counts = new Int32Array(workerData);
+        const writeAndImport = async () => {
+          for (let folder = 0; folder < ${folderCount}; folder++) {
+            mkdirSync(join(__dirname, "" + folder), { recursive: true });
+            for (let file = 0; file < ${fileCount}; file++) {
+              const path = join(__dirname, "" + folder, threadId + "-" + file + ".mjs");
+              writeFileSync(path, "export default 1;");
+              await import(path).then(
+                () => Atomics.add(counts, 1, 1),
+                () => Atomics.add(counts, 2, 1),
+              );
+            }
+          }
+        };
+        if (Atomics.add(counts, 0, 1) + 1 === workerCount) Atomics.notify(counts, 0);
+        for (let started; (started = Atomics.load(counts, 0)) < workerCount; ) Atomics.wait(counts, 0, started);
+        writeAndImport();
+      }
+    `,
+  });
+  expect(await bunRun(join(String(dir), "entry.cjs"))).toSpawn(`imported: ${4 * folderCount * fileCount} rejected: 0`);
+});
+
 test("each of several tsconfig.json files of one size has its warning on its own line", async () => {
   const lines = [1, 2, 3, 4];
   const tsconfig = (line: number) =>

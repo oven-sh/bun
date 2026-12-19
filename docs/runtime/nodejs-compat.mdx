@@ -588,6 +588,7 @@ With [`--bun`](/runtime#bun), or through a link named `node`, Bun follows Node.j
 - `console` formats values like Node's. Stack frames are named like V8's, there are no proper tail calls, and the common error messages of the engine have V8's text. The others keep JavaScriptCore's.
 - Importing a `.wasm` file instantiates it.
 - Workers are stopped and joined at exit.
+- The global `postMessage` is `undefined` on the main thread.
 - A file without module syntax is CommonJS. `require()` refuses an ES module graph with top-level `await`.
 - `fetch()` sends Node's default headers and follows the dispatchers of `undici`. It reads `HTTP_PROXY` and `HTTPS_PROXY` as it does in `bun`.
 - `--inspect` listens on port `9229`, and `SIGUSR1` starts the inspector.

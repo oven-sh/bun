@@ -210,6 +210,10 @@ extern "C" [[ZIG_EXPORT(nothrow)]] NEVER_INLINE void Bun__applyNodeGlobalEnumera
     for (auto name : { "self"_s, "onmessage"_s, "onerror"_s })
         makeNonEnumerable(Identifier::fromString(vm, name));
 
+    // It has nowhere to send to, and workerpool takes a process that has it for a Web Worker. Deleting it would reify every global.
+    if (globalObject->scriptExecutionContext()->isMainThread())
+        globalObject->putDirect(vm, Identifier::fromString(vm, "postMessage"_s), jsUndefined(), static_cast<unsigned>(PropertyAttribute::DontEnum));
+
     if (auto name = Identifier::fromString(vm, "crypto"_s); !globalObject->getDirect(vm, name) && !globalObject->staticPropertiesReified())
         globalObject->putDirectCustomAccessor(vm, name, CustomGetterSetter::create(vm, getNodeCrypto, nullptr), PropertyAttribute::CustomAccessor | PropertyAttribute::ReadOnly);
 

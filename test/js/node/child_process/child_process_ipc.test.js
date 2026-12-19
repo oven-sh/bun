@@ -173,6 +173,29 @@ test.concurrent("the error of process.send() goes to errorMonitor listeners firs
   expect(exitCode).toBe(0);
 });
 
+// Ends the processes of a test that hangs. Their own children exit when the channel closes.
+const deadline = 60_000;
+
+async function run(args, env) {
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), ...args],
+    env: { ...bunEnv, ...env },
+    stderr: "pipe",
+    timeout: deadline,
+  });
+  return await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+}
+
+function unlessClosed(child, promise) {
+  return Promise.race([promise, once(child, "close").then(status => Promise.reject(new Error(`closed: ${status}`)))]);
+}
+
+// Code that waits without a turn of the event loop.
+const blockUntil = condition => `
+  for (const end = Date.now() + ${deadline}; !(${condition}); Bun.sleepSync(1)) {
+    if (Date.now() > end) throw new Error("timed out");
+  }`;
+
 describe.each(["json", "advanced"])("%s messages wait for a 'message' listener", serialization => {
   // An internal message does not wait, so it tells that those before it have arrived.
   const marker = { cmd: "NODE_MARKER" };
@@ -183,8 +206,8 @@ describe.each(["json", "advanced"])("%s messages wait for a 'message' listener",
         for (const message of [1, 2, ${JSON.stringify(marker)}]) process.send(message);
         process.once("message", message => process.send(message));`,
     });
-    const child = fork(`${dir}/child.cjs`, { env: bunEnv, serialization });
-    await once(child, "internalMessage");
+    using child = fork(`${dir}/child.cjs`, { env: bunEnv, timeout: deadline, serialization });
+    await unlessClosed(child, once(child, "internalMessage"));
     const messages = [];
     child.on("message", message => messages.push(message)).send(3);
     const [exitCode] = await once(child, "close");
@@ -210,7 +233,7 @@ describe.each(["json", "advanced"])("%s messages wait for a 'message' listener",
         });
         process.send("ready");`,
     });
-    const child = fork(`${dir}/${file}`, { env: bunEnv, serialization });
+    using child = fork(`${dir}/${file}`, { env: bunEnv, timeout: deadline, serialization });
     let messages;
     child.on("message", message => {
       if (message === "ready") for (const early of [1, 2, marker]) child.send(early);
@@ -232,7 +255,7 @@ describe.each(["json", "advanced"])("%s messages wait for a 'message' listener",
         process.on("disconnect", () => process.on("message", take));
         process.send("ready");`,
     });
-    const child = fork(`${dir}/child.cjs`, { env: bunEnv, serialization });
+    using child = fork(`${dir}/child.cjs`, { env: bunEnv, timeout: deadline, serialization });
     child.on("message", message => {
       if (message === "ready") for (const early of [7, marker]) child.send(early);
       else child.send(8, () => child.disconnect());
@@ -251,11 +274,12 @@ describe.each(["json", "advanced"])("%s messages wait for a 'message' listener",
         });
         process.send("ready");`,
     });
-    const child = fork(`${dir}/${file}`, { env: bunEnv, serialization });
+    using child = fork(`${dir}/${file}`, { env: bunEnv, timeout: deadline, serialization });
     const server = net.createServer().listen(0, "127.0.0.1");
+    const client = new net.Socket();
     try {
-      await Promise.all([once(child, "message"), once(server, "listening")]);
-      const client = net.connect(server.address().port, "127.0.0.1");
+      await unlessClosed(child, Promise.all([once(child, "message"), once(server, "listening")]));
+      client.connect(server.address().port, "127.0.0.1");
       const [socket] = await once(server, "connection");
       await new Promise(resolve => child.send("socket", socket, resolve));
       expect(await new Promise(resolve => server.getConnections((error, count) => resolve(error ?? count)))).toBe(1);
@@ -266,9 +290,9 @@ describe.each(["json", "advanced"])("%s messages wait for a 'message' listener",
       child
         .on("message", message => (message === "listening" ? child.send("later", () => {}) : resolve(message)))
         .send(marker);
-      expect(await promise).toEqual(["socket", true]);
+      expect(await unlessClosed(child, promise)).toEqual(["socket", true]);
     } finally {
-      child.kill();
+      client.destroy();
       server.close();
     }
   });
@@ -322,8 +346,7 @@ describe.each([
         else if (process.argv[2] === "receiver") receive(process);
         else ${start};`,
     });
-    await using proc = Bun.spawn({ cmd: [bunExe(), `${dir}/main.cjs`], env: bunEnv, stderr: "pipe" });
-    expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual([expected + "\n", "", 0]);
+    expect(await run([`${dir}/main.cjs`])).toEqual([expected + "\n", "", 0]);
   });
 });
 
@@ -338,7 +361,7 @@ test.concurrent.skipIf(isWindows).each(["parent", "child"])(
         const peer = side === "child" ? process : require("child_process").fork(__filename, ["child"]);
         if (side === "${receiver}") {
           process.channel?.ref();
-          while (!fs.existsSync(__dirname + "/sent"));
+          ${blockUntil(`fs.existsSync(__dirname + "/sent")`)}
           setImmediate(() => peer.once("message", message => (console.log(message), peer.send("more"))));
           peer.once("internalMessage", () => {
             peer.once("message", message => (console.log(message), setImmediate(() => peer.disconnect())));
@@ -349,12 +372,7 @@ test.concurrent.skipIf(isWindows).each(["parent", "child"])(
           peer.on("message", () => (peer.send("waiting"), peer.send({ cmd: "NODE_MARKER" })));
         }`,
     });
-    await using proc = Bun.spawn({ cmd: [bunExe(), `${dir}/main.cjs`], env: bunEnv, stderr: "pipe" });
-    expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual([
-      "first\nwaiting\n",
-      "",
-      0,
-    ]);
+    expect(await run([`${dir}/main.cjs`])).toEqual(["first\nwaiting\n", "", 0]);
   },
 );
 
@@ -373,8 +391,7 @@ test.concurrent("no message waits in a cluster worker that never loads node:clus
       });
       process.send(["unheard", { cmd: "NODE_MARKER" }]);`,
   });
-  await using proc = Bun.spawn({ cmd: [bunExe(), `${dir}/primary.cjs`], env: bunEnv, stderr: "pipe" });
-  expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual(["heard\n", "", 0]);
+  expect(await run([`${dir}/primary.cjs`])).toEqual(["heard\n", "", 0]);
 });
 
 test.concurrent.each([
@@ -390,8 +407,7 @@ test.concurrent.each([
       console.log(message);
       child.channel.${unref}();
     });`;
-  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "pipe" });
-  expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual(["hello\n", "", 0]);
+  expect(await run(["-e", script])).toEqual(["hello\n", "", 0]);
 });
 
 test.concurrent("process.channel.refCounted() and unrefCounted() count together with the listeners", async () => {
@@ -405,7 +421,7 @@ test.concurrent("process.channel.refCounted() and unrefCounted() count together 
       process.channel.refCounted();
       process.send("ready");`,
   });
-  const child = fork(`${dir}/child.cjs`, { env: bunEnv });
+  using child = fork(`${dir}/child.cjs`, { env: bunEnv, timeout: deadline });
   child.on("message", () => child.send(7));
   expect(await once(child, "exit")).toEqual([7, null]);
 });
@@ -413,14 +429,14 @@ test.concurrent("process.channel.refCounted() and unrefCounted() count together 
 test.concurrent("a listener gets messages after process.channel.unrefCounted()", async () => {
   using dir = tempDir("ipc-channel-ref", {
     "child.cjs": `
-      const keepAlive = setTimeout(() => {}, 60_000);
+      const keepAlive = setTimeout(() => {}, ${deadline});
       process.channel.unrefCounted();
       process.on("message", code => {
         process.exitCode = code;
         clearTimeout(keepAlive);
       });`,
   });
-  const child = fork(`${dir}/child.cjs`, { env: bunEnv });
+  using child = fork(`${dir}/child.cjs`, { env: bunEnv, timeout: deadline });
   child.send(7);
   expect(await once(child, "exit")).toEqual([7, null]);
 });
@@ -441,6 +457,5 @@ test.concurrent.each(["", `require("cluster");`])("a cluster worker starts with 
       process.channel.unrefCounted();
       process.send(1);`,
   });
-  await using proc = Bun.spawn({ cmd: [bunExe(), `${dir}/primary.cjs`], env: bunEnv, stderr: "pipe" });
-  expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual(["1\n2\n", "", 0]);
+  expect(await run([`${dir}/primary.cjs`])).toEqual(["1\n2\n", "", 0]);
 });

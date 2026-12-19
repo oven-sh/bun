@@ -997,7 +997,8 @@ impl Request {
             {
                 return Err(global.throw_type_error(format_args!("keepalive")));
             }
-            BodyValue::extract(global, value).map(Some)
+            let extracted = ExtractedType::of(value);
+            Ok(Some((BodyValue::from_js(global, value)?, extracted)))
         })?;
 
         if url.is_empty() {

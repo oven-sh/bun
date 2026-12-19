@@ -932,12 +932,14 @@ impl Response {
         mut init: Init,
         init_value: JSValue,
     ) -> JsResult<RefPtr<Response>> {
-        let (body, extracted) = if body.is_undefined_or_null() {
-            (BodyValue::Null, ExtractedType::None)
-        } else {
-            BodyValue::extract(global_this, body)?
+        let extracted = ExtractedType::of(body);
+        let body: Body = 'brk: {
+            if body.is_undefined_or_null() {
+                break 'brk Body::new(BodyValue::Null);
+            }
+            // `Body::extract` is a free fn re-exported as `body::extract`.
+            super::body::extract(global_this, body)?
         };
-        let body = Body::new(body);
 
         // A type that the header list of `init` is still to take comes before the type of this body.
         if init.owed_content_type == ExtractedType::None {

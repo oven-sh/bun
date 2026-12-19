@@ -908,20 +908,7 @@ impl Value {
         Ok(readable.value())
     }
 
-    /// Fetch's ["extract a body"](https://fetch.spec.whatwg.org/#concept-bodyinit-extract): the body, and the type that it does not hold itself.
-    pub(crate) fn extract(
-        global_this: &JSGlobalObject,
-        value: JSValue,
-    ) -> JsResult<(Value, ExtractedType)> {
-        let extracted = if value.js_type().is_string_like() {
-            ExtractedType::Text
-        } else {
-            ExtractedType::None
-        };
-        Ok((Self::from_js(global_this, value)?, extracted))
-    }
-
-    /// [`Self::extract`] for an owner without a header list.
+    /// The body of Fetch's ["extract a body"](https://fetch.spec.whatwg.org/#concept-bodyinit-extract). [`ExtractedType::of`] is its type.
     pub fn from_js(global_this: &JSGlobalObject, value: JSValue) -> JsResult<Value> {
         value.ensure_still_alive();
 
@@ -1312,6 +1299,16 @@ pub(crate) enum ExtractedType {
 impl ExtractedType {
     /// <https://fetch.spec.whatwg.org/#concept-bodyinit-extract> spells it so. `Blob.type` and `Bun.serve` have `MimeType::TEXT`.
     pub(crate) const TEXT: &'static [u8] = b"text/plain;charset=UTF-8";
+
+    /// What "extract a body" gives for `value` beside the body that [`Value::from_js`] makes of it.
+    #[inline]
+    pub(crate) fn of(value: JSValue) -> Self {
+        if value.js_type().is_string_like() {
+            Self::Text
+        } else {
+            Self::None
+        }
+    }
 
     #[inline]
     pub(crate) fn header_value(self) -> Option<&'static [u8]> {

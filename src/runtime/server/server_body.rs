@@ -1664,9 +1664,7 @@ impl<const SSL: bool> NewServer<SSL> {
                 }
 
                 if let Some(body__) = init.fast_get(global, jsc::BuiltinName::Body)? {
-                    if body__.js_type().is_string_like() {
-                        headers.owed_content_type = ExtractedType::Text;
-                    }
+                    headers.owed_content_type = ExtractedType::of(body__);
                     match Blob::get::<true, false>(global, body__) {
                         Ok(new_blob) => body = BodyValue::Blob(new_blob),
                         Err(err) => {

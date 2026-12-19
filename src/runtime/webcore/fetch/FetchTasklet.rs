@@ -328,7 +328,7 @@ impl HTTPRequestBody {
         None
     }
 
-    /// As [`BodyValue::extract`].
+    /// The body, and the type that [`ExtractedType::of`] gives for `value`.
     pub(crate) fn extract(
         cx: &bun_jsc::JsThread<'_>,
         value: JSValue,
@@ -351,7 +351,8 @@ impl HTTPRequestBody {
             };
         }
         // It threw if `value` is a stream that is disturbed or locked.
-        let (mut body_value, extracted) = BodyValue::extract(cx.global(), value)?;
+        let extracted = ExtractedType::of(value);
+        let mut body_value = BodyValue::from_js(cx.global(), value)?;
         body_value.to_blob_if_in_memory();
         if let BodyValue::Locked(stream) = &mut body_value {
             let stream = core::mem::take(&mut stream.readable);

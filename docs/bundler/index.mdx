@@ -1563,6 +1563,10 @@ Point `"types"` in your `package.json` at `index.d.ts`, and the `"aot"` conditio
 - **An import that has no types stays as you wrote it,** like with `tsc`, and your users get `any`. Bun warns if it bundles the code and it's not in `dependencies`. To accept that, put `/** @ts-ignore */` above the import.
 - **A JavaScript entry point gets a `.d.ts` file only.** Bun copies the one that you wrote: the one beside it, or the one that `"types"` names in `package.json`. If there is none, Bun infers it from the code and its JSDoc comments.
 - **A JSON, TOML, YAML or XML entry point gets the type of its value.** To write the types of `data.yaml` yourself, put them in `data.d.yaml.ts` or `data.yaml.d.ts`. A date in TOML is `{}`. With `--no-bundle`, these entry points get no types.
+- **With `--no-bundle`, the JavaScript keeps each import as you wrote it.** If you import `./area.ts` with its extension, set `"rewriteRelativeImportExtensions": true` in `tsconfig.json`. Bun then writes a relative import of a `.ts` or `.tsx` file as `.js`, in `import`, `export ... from` and `import("./area.ts")`. `Bun.Transpiler` does the same. The JavaScript of a bundle and `bun run` keep the import.
+  - Bun only changes the text. It does not yet follow an `--entry-naming` that renames the output, or a file outside `root`.
+  - These stay as they are: `.d.ts`, `.mts` and `.cts` imports, `require()`, `import area = require("./area.ts")`, and an `import()` of a computed name.
+  - Bun reads the option from the `tsconfig.json` nearest the file. For this and the other options of the JavaScript output, `extends` only follows an exact path, such as `"./base.json"`.
 - **Some options leave out `index.aot.ts`.** With `--minify-identifiers` (which `--minify` includes), `--no-bundle`, `--sourcemap=inline` or a `--format` other than `esm`, Bun writes the `.d.ts` files and warns about the rest.
 
 ```txt

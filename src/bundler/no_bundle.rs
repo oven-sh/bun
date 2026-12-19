@@ -2,6 +2,7 @@
 
 use core::cell::Cell;
 
+use bun_alloc::Arena;
 use bun_ast::{Ast, ImportKind, ImportRecord, Log, Range, Source};
 use bun_core::{FeatureFlags, MutableString, strings};
 use bun_paths::Path;
@@ -142,6 +143,69 @@ impl FileInfo {
         });
         info.imports.splice(..0, import_rules);
         info
+    }
+}
+
+/// `./a.ts` and `../a.tsx` without the extension. `None` for every other specifier. tsc and the
+/// `.d.ts` files of `--dts` keep the name of a declaration file, and `--no-bundle` does not name
+/// the output of `.mts` and `.cts` `.mjs` and `.cjs`.
+fn relative_typescript_stem(specifier: &[u8]) -> Option<&[u8]> {
+    if !specifier.starts_with(b"./") && !specifier.starts_with(b"../") {
+        return None;
+    }
+    specifier.strip_suffix(b".tsx").or_else(|| {
+        let stem = specifier.strip_suffix(b".ts")?;
+        (!bun_sema::resolve::is_declaration_file_name(specifier)).then_some(stem)
+    })
+}
+
+/// `rewriteRelativeImportExtensions` of tsconfig.json for a file that is not bundled: `import`,
+/// `export from` and `import()` of `./a.ts` or `./a.tsx` ask for `./a.js`. Nothing is resolved.
+#[cold]
+#[inline(never)]
+pub(crate) fn rewrite_relative_import_extensions<'a>(
+    arena: &'a Arena,
+    records: &mut [ImportRecord<'a>],
+) {
+    for record in records {
+        if matches!(record.kind, ImportKind::Stmt | ImportKind::Dynamic)
+            && let Some(stem) = relative_typescript_stem(record.path.text)
+        {
+            let end = stem.len() + b".js".len();
+            let text = &mut arena.alloc_slice_copy(record.path.text)[..end];
+            text[stem.len()..].copy_from_slice(b".js");
+            record.path.text = text;
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn only_relative_ts_and_tsx_specifiers_have_a_stem() {
+    let stems: [(&[u8], Option<&[u8]>); 20] = [
+        (b"./a.ts", Some(b"./a")),
+        (b"../a.ts", Some(b"../a")),
+        (b"./a.tsx", Some(b"./a")),
+        (b"./.ts", Some(b"./")),
+        (b"./a.b.ts", Some(b"./a.b")),
+        (b"./a.d.tsx", Some(b"./a.d")),
+        (b"./a.d/b.ts", Some(b"./a.d/b")),
+        (b"./a.d.ts", None),
+        (b"./a.d.css.ts", None),
+        (b"./a.mts", None),
+        (b"./a.cts", None),
+        (b"./a.js", None),
+        (b"./a.TS", None),
+        (b"./a.ts?raw", None),
+        (b"./a.ts/", None),
+        (b"a.ts", None),
+        (b".a.ts", None),
+        (b"/a.ts", None),
+        (b"#a.ts", None),
+        (b"file:///a.ts", None),
+    ];
+    for (specifier, stem) in stems {
+        assert_eq!(relative_typescript_stem(specifier), stem);
     }
 }
 

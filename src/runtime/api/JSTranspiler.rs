@@ -692,6 +692,7 @@ impl TransformTask {
             None => transpiler.options.jsx.clone(),
         };
 
+        let ts_config = tsconfig.map(TSConfigJSON::settings).unwrap_or_default();
         let parse_options = ParseOptions {
             arena: &arena,
             log,
@@ -704,7 +705,7 @@ impl TransformTask {
             virtual_source: Some(source),
             data_url_body: None,
             replace_exports: Some(&self.replace_exports),
-            ts_config: tsconfig.map(TSConfigJSON::settings).unwrap_or_default(),
+            ts_config,
             macro_last_argument: None,
             opened_file: None,
             test_role: bun_ast::runtime::TestRunRole::None,
@@ -740,6 +741,7 @@ impl TransformTask {
         let printed = match transpiler.print(
             &arena,
             parse_result,
+            ts_config,
             &mut printer,
             Transpiler::transpiler::PrintFormat::EsmAscii,
         ) {
@@ -1191,9 +1193,13 @@ impl JSTranspiler {
         buffer_writer.reset();
         let mut printer = JSPrinter::BufferPrinter::init(buffer_writer);
         // Same per-call `arena` that `parse()` used.
+        let ts_config = (self.config.tsconfig.as_deref())
+            .map(TSConfigJSON::settings)
+            .unwrap_or_default();
         if let Err(err) = self.transpiler.get().print(
             &arena,
             parse_result,
+            ts_config,
             &mut printer,
             Transpiler::transpiler::PrintFormat::EsmAscii,
         ) {

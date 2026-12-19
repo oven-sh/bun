@@ -5215,6 +5215,50 @@ console.log(foo, array);
     });
   });
 
+  // https://github.com/oven-sh/bun/issues/51165
+  describe("rewriteRelativeImportExtensions in tsconfig", () => {
+    const code = `
+      import a from "./a.ts";
+      export * from "../b.tsx";
+      export const c = import("./c.ts");
+      import d from "./d.mts";
+      import e from "./e.d.ts";
+      import f from "f/f.ts";
+      console.log(a, d, e, f);
+    `;
+    const written = ["./a.ts", "../b.tsx", "./c.ts", "./d.mts", "./e.d.ts", "f/f.ts"];
+    const rewritten = ["./a.js", "../b.js", "./c.js", "./d.mts", "./e.d.ts", "f/f.ts"];
+    const specifiers = output => output.match(/"[^"]+"/g).map(text => JSON.parse(text));
+    const on = { compilerOptions: { rewriteRelativeImportExtensions: true } };
+    const off = { compilerOptions: { rewriteRelativeImportExtensions: false } };
+
+    it.each([
+      ["as an object", on, rewritten],
+      ["as a string", JSON.stringify(on), rewritten],
+      ["that turns it off", off, written],
+      ["left out", undefined, written],
+    ])("with a tsconfig %s", async (_, tsconfig, expected) => {
+      for (const loader of ["ts", "js"]) {
+        const transpiler = new Bun.Transpiler({ loader, tsconfig });
+        const outputs = [transpiler.transformSync(code), await transpiler.transform(code)];
+        expect(outputs.map(specifiers)).toEqual([expected, expected]);
+      }
+    });
+
+    it("scan and scanImports report an import as written", () => {
+      const transpiler = new Bun.Transpiler({ loader: "ts", tsconfig: on });
+      const paths = imports => imports.map(it => it.path).sort();
+      expect(paths(transpiler.scan(code).imports)).toEqual(written.toSorted());
+      expect(paths(transpiler.scanImports(code))).toEqual(written.toSorted());
+    });
+
+    it("replMode keeps the files that the code is about to load", () => {
+      const transpiler = new Bun.Transpiler({ loader: "ts", tsconfig: on, replMode: true });
+      const output = transpiler.transformSync(`import a from "./a.ts"; export * from "../b.tsx"; a;`);
+      expect(specifiers(output)).toEqual(["./a.ts", "../b.tsx"]);
+    });
+  });
+
   describe("transform", () => {
     // Async transform doesn't work in the test runner. Skipping for now.
     // This might be caused by incorrectly using shared memory between the two files.

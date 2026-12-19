@@ -183,7 +183,7 @@ bitflags::bitflags! {
         /// An import statement that an eager `import.meta.glob()` became.
         const IS_FROM_GLOB = 1 << 25;
 
-        /// The source calls `require` by another name, so a path that is not found is left to run time.
+        /// The source calls `require` by another name, or one that can be its own, so a path that is not found is left to run time.
         const WAS_ALIASED_REQUIRE = 1 << 26;
 
         /// A source phase import of a bundled WebAssembly file. Where `phase` is no longer

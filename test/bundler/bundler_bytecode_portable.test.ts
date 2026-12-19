@@ -347,7 +347,7 @@ async function bundle(
   const label = `\`bun build --bytecode ${[...args, entry].join(" ")}\``;
   await using proc = Bun.spawn({
     // Relative entry + fixed cwd: the unminified output names each module by its path relative to cwd.
-    cmd: [bunExe(), "build", "--bytecode", "--target=bun", ...args, "--outdir", outdir, entry],
+    cmd: [bunExe(), "build", "--bytecode", "--development", "--target=bun", ...args, "--outdir", outdir, entry],
     cwd: corpusDir,
     env,
     stdout: "pipe",
@@ -520,10 +520,10 @@ describe("bytecode cache portability", () => {
           },
         },
         "bun build --bytecode libraries.js": {
-          "js": "57b5c6129f3972f3e168b1109ad20dbd154ca76d0e31278c53949d83eee72775",
+          "js": "0253a5c6257de3564f8385864fe2f3bcd664bd186fb9d545b493c3ead2294295",
           "jsc": {
             "bytes": 20932488,
-            "sha256": "407454524d2cdeb774c7a70625aa3dcb2494b67086f15295203f801f1cdf9032",
+            "sha256": "3db63ea89c1c41cef036b919a55b5acb0406a9ca013903d793d7d924d8dd4717",
           },
         },
         "bun build --bytecode lodash/lodash.js": {
@@ -626,7 +626,7 @@ describe("bytecode cache portability", () => {
         script.runInNewContext({ console: { log() {} } }); // the corpus itself, parsed and run in this VM first
         mkdirSync(outdir, { recursive: true });
         writeFileSync(outdir + "/vm.cached", script.createCachedData()); // produced after running it
-        const result = await Bun.build({ entrypoints: [entry], outdir, target: "bun", format: "cjs", bytecode: true });
+        const result = await Bun.build({ entrypoints: [entry], outdir, target: "bun", format: "cjs", bytecode: true, development: true });
         if (!result.success) throw new AggregateError(result.logs);
         const mask = b => { b = new Uint8Array(b); b.fill(0, 0, 4); return b; }; // as fingerprint() does
         const sha = b => new Bun.CryptoHasher("sha256").update(b).digest("hex");

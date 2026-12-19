@@ -927,10 +927,15 @@ pub(crate) fn scan_imports_and_exports(
                             import_source_index,
                             import_ref,
                         );
+                        let dependency = Dependency::on_symbol(
+                            import_source_index,
+                            import_ref,
+                            parts_declaring_symbol,
+                        );
                         for &part_index in named_import.local_parts_with_uses.slice() {
                             // An inlined import does not keep its declaration. Unlike in esbuild it
                             // keeps the files, so that minifying does not change which ones run.
-                            let mut parts_declaring_symbol = parts_declaring_symbol;
+                            let mut dependency = dependency;
                             let symbol_uses = &uses.parts[id][part_index as usize].symbol_uses;
                             if this.options.minify_syntax && !symbol_uses.contains(&r#ref) {
                                 let parts = &mut uses.parts[import_source_index as usize];
@@ -942,25 +947,19 @@ pub(crate) fn scan_imports_and_exports(
                                         });
                                         parts.len() as u32 - 1
                                     });
-                                parts_declaring_symbol = core::slice::from_ref(empty_part);
+                                dependency = Some(Dependency::on_part(
+                                    import.data.source_index,
+                                    *empty_part,
+                                ));
                             }
 
                             let part: &mut Part =
                                 &mut uses.parts[id].as_mut_slice()[part_index as usize];
-                            let total_len = parts_declaring_symbol.len()
-                                + re_exports.len()
-                                + part.dependencies.len() as usize;
-                            part.dependencies.ensure_total_capacity(total_len);
+                            part.dependencies
+                                .ensure_unused_capacity(1 + re_exports.len());
 
                             // Depend on the file containing the imported symbol
-                            for &resolved_part_index in parts_declaring_symbol {
-                                part.dependencies.append_assume_capacity(Dependency {
-                                    source_index: bun_ast::Index::source(
-                                        import_source_index as usize,
-                                    ),
-                                    part_index: resolved_part_index,
-                                });
-                            }
+                            part.dependencies.extend(dependency);
 
                             // Also depend on any files that re-exported this symbol in between the
                             // file containing the import and the file containing the imported symbol
@@ -1009,35 +1008,29 @@ pub(crate) fn scan_imports_and_exports(
                         target_source_index.get(),
                         target_ref,
                     );
-                    dependencies.reserve(top_to_parts.len());
-                    for part_index in top_to_parts {
-                        dependencies.push(Dependency {
-                            // `crate::Index` ↔ `bun_ast::Index` are both
-                            // `#[repr(transparent)] u32` newtypes;
-                            // bridge by `.value` until B-3
-                            // collapses them to a single re-export.
-                            source_index: bun_ast::Index(target_source_index.get()),
-                            part_index: *part_index,
-                        });
-                    }
+                    dependencies.extend(Dependency::on_symbol(
+                        target_source_index.get(),
+                        target_ref,
+                        top_to_parts,
+                    ));
                 }
 
                 dependencies.reserve(extra_count);
 
                 // Ensure "exports" is included if the current output format needs it
                 if include_namespace {
-                    dependencies.push(Dependency {
-                        source_index: bun_ast::Index::source(source_index as usize),
-                        part_index: bun_ast::NAMESPACE_EXPORT_PART_INDEX,
-                    });
+                    dependencies.push(Dependency::on_part(
+                        *source_index_,
+                        bun_ast::NAMESPACE_EXPORT_PART_INDEX,
+                    ));
                 }
 
                 // Include the wrapper if present
                 if add_wrapper {
-                    dependencies.push(Dependency {
-                        source_index: bun_ast::Index::source(source_index as usize),
-                        part_index: meta.wrapper_part_index[id].get(),
-                    });
+                    dependencies.push(Dependency::on_part(
+                        *source_index_,
+                        meta.wrapper_part_index[id].get(),
+                    ));
                 }
 
                 // Represent these constraints with a dummy part
@@ -1178,15 +1171,17 @@ pub(crate) fn scan_imports_and_exports(
                                     .insert(ImportRecordFlags::CROSS_CHUNK_REQUIRE_DEFAULT);
                             }
                             if is_external_dyn && meta.flags[other_id].default_export_is_namespace {
-                                let flag = match kind {
-                                    ImportKind::Require => {
-                                        ImportRecordFlags::CROSS_CHUNK_REQUIRE_DEFAULT
-                                    }
-                                    _ => ImportRecordFlags::CROSS_CHUNK_IMPORT_DEFAULT,
-                                };
-                                ast.import_records[id].as_mut_slice()[import_record_index as usize]
-                                    .flags
-                                    .insert(flag);
+                                let flags = &mut ast.import_records[id].as_mut_slice()
+                                    [import_record_index as usize]
+                                    .flags;
+                                if kind != ImportKind::Require {
+                                    flags.insert(ImportRecordFlags::CROSS_CHUNK_IMPORT_DEFAULT);
+                                } else if !meta.resolved_exports[other_id]
+                                    .contains(b"module.exports")
+                                {
+                                    flags.insert(ImportRecordFlags::WRAP_WITH_TO_COMMONJS);
+                                    to_common_js_uses += 1;
+                                }
                             }
 
                             // If this wasn't originally a "require()" call, then we may need
@@ -1412,7 +1407,9 @@ pub(crate) fn scan_imports_and_exports(
                     }
 
                     let mut happens_at_runtime = rec_source_index.is_invalid()
-                        && (flag.is_imported || !output_format.keep_es6_import_export_syntax());
+                        && (flag.is_imported
+                            || flag.default_export_is_namespace
+                            || !output_format.keep_es6_import_export_syntax());
                     if rec_source_index.is_valid() {
                         let other_source_index = rec_source_index.get();
                         let other_id = other_source_index as usize;
@@ -1837,10 +1834,7 @@ impl ExportStarContext {
                     initialized_by = (nth..parts.len())
                         .chain(0..nth.min(parts.len()))
                         .find(|&it| parts[it].import_record_indices.contains(&import_id))
-                        .map(|part_index| Dependency {
-                            source_index: bun_ast::Index::init(source_index),
-                            part_index: part_index as u32,
-                        });
+                        .map(|it| Dependency::on_part(Index::init(source_index), it as u32));
                 }
             }
 

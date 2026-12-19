@@ -10,6 +10,7 @@
 //! - What runs for an instance goes in the constructor or, with standard decorators, in the
 //!   initializer of the next field that stays a field.
 
+use core::iter::once;
 use core::mem::{replace, take};
 
 use bun_alloc::{Arena, ArenaVecExt as _};
@@ -96,6 +97,15 @@ pub(crate) struct SuperCtor {
     is_called: bool,
 }
 
+/// The constructor that the class has in the source.
+struct WrittenCtor<'a> {
+    function: StoreRef<E::Function>,
+    /// The index of its scope in the scope of the class body, once it is visited.
+    scope: usize,
+    /// The names that what moves into the constructor uses from outside of it.
+    names_used_by_fields: Vec<&'a [u8]>,
+}
+
 pub(crate) struct LowerClassContext<'a, const TYPESCRIPT: bool> {
     info: ClassLoweringInfo,
     class_loc: Loc,
@@ -106,7 +116,7 @@ pub(crate) struct LowerClassContext<'a, const TYPESCRIPT: bool> {
     /// What the name of a class with standard class decorators means inside the class.
     pub(crate) inner_class_name_ref: Option<Ref>,
     super_ctor: Option<SuperCtor>,
-    ctor: Option<StoreRef<E::Function>>,
+    ctor: Option<WrittenCtor<'a>>,
     extends_ref: Option<Ref>,
     auto_accessor_count: u32,
     temps_place: TempsPlace,
@@ -124,6 +134,8 @@ struct GeneratedCode<'a> {
     properties: BumpVec<'a, Property>,
     computed_property_chain: Expr,
     instance_members: BumpVec<'a, Expr>,
+    /// `this.x = x` for each `constructor(public x)`
+    parameter_fields: BumpVec<'a, Expr>,
     /// A static block in front of the members that were written.
     static_prologue: BumpVec<'a, Expr>,
     prefix: BumpVec<'a, Stmt>,
@@ -141,6 +153,7 @@ impl<'a> GeneratedCode<'a> {
             properties: BumpVec::new_in(arena),
             computed_property_chain: Expr::EMPTY,
             instance_members: BumpVec::new_in(arena),
+            parameter_fields: BumpVec::new_in(arena),
             static_prologue: BumpVec::new_in(arena),
             prefix: BumpVec::new_in(arena),
             suffix: BumpVec::new_in(arena),
@@ -372,7 +385,11 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             default_name,
             inner_class_name_ref,
             super_ctor,
-            ctor,
+            ctor: ctor.map(|function| WrittenCtor {
+                function,
+                scope: usize::MAX,
+                names_used_by_fields: Vec::new(),
+            }),
             extends_ref: None,
             auto_accessor_count: 0,
             temps_place: TempsPlace::Statement,
@@ -482,14 +499,46 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             && self.info.analyze_property(prop).is_moved_field()
     }
 
-    pub(crate) fn visit_constructor(&mut self, p: &mut P<'a, '_, TYPESCRIPT>, ctor: &mut Expr) {
+    pub(crate) fn visit_constructor(&mut self, p: &mut P<'a, '_, TYPESCRIPT>, value: &mut Expr) {
         p.super_ctor = self.super_ctor;
-        p.visit_expr(ctor);
+        p.visit_expr(value);
         self.super_ctor = p.super_ctor;
+        if let Some(ctor) = &mut self.ctor {
+            ctor.scope = (p.current_scope.next_child as usize).wrapping_sub(1);
+        }
+    }
+
+    fn ctor_args(&self) -> StoreSlice<G::Arg> {
+        (self.ctor.as_ref()).map_or(StoreSlice::EMPTY, |ctor| ctor.function.func.args)
+    }
+
+    pub(crate) fn visit_key_behind_class(
+        &mut self,
+        p: &mut P<'a, '_, TYPESCRIPT>,
+        prop: &Property,
+        key: &mut Expr,
+    ) {
+        // The field is assigned in the constructor, and evaluates its key there.
+        self.visit_moved(p, self.info.analyze_property(prop), key);
+    }
+
+    /// Visits what may move into the constructor.
+    fn visit_moved(
+        &mut self,
+        p: &mut P<'a, '_, TYPESCRIPT>,
+        analysis: PropertyAnalysis,
+        expr: &mut Expr,
+    ) {
+        match &mut self.ctor {
+            Some(ctor) if !p.will_use_renamer() && analysis.may_move_initializer_into_ctor() => {
+                (ctor.names_used_by_fields).extend(Self::visit_and_find_free_names(p, expr));
+            }
+            _ => p.visit_expr(expr),
+        }
     }
 
     pub(crate) fn visit_initializer(
-        &self,
+        &mut self,
         p: &mut P<'a, '_, TYPESCRIPT>,
         prop: &Property,
         value: &mut Expr,
@@ -503,7 +552,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         {
             p.name_to_keep = None;
         }
-        p.visit_expr(value);
+        self.visit_moved(p, analysis, value);
     }
 
     /// Returns the names that `expr` uses and does not declare.
@@ -513,6 +562,9 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         p.visit_expr(expr);
         let mut found = replace(&mut p.found_symbols, outer).unwrap_or_default();
         found.retain(|&ref_| {
+            if Self::namespace_of(p, ref_).is_some() {
+                return true;
+            }
             let name = p.load_name_from_ref(ref_);
             (p.open_scopes().find_map(|scope| scope.members.get(name)))
                 .is_some_and(|member| member.ref_ == ref_)
@@ -522,8 +574,16 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         }
         found
             .iter()
-            .map(|&ref_| p.load_name_from_ref(ref_))
+            .flat_map(|&ref_| once(ref_).chain(Self::namespace_of(p, ref_)))
+            .map(|ref_| p.load_name_from_ref(ref_))
             .collect()
+    }
+
+    /// `N` if `ref_` is printed as `N.x`.
+    fn namespace_of(p: &P<'a, '_, TYPESCRIPT>, ref_: Ref) -> Option<Ref> {
+        let alias = &p.symbols[ref_.inner_index() as usize].namespace_alias;
+        (alias.as_ref().map(|alias| alias.namespace_ref))
+            .or_else(|| p.is_exported_inside_namespace.get(&ref_).copied())
     }
 
     /// Rewrites the visited `class` in place. Its body must be the current scope.
@@ -535,7 +595,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             self.temps_place = self.find_temps_place(p, class);
         }
         let mut elements = BumpVec::with_capacity_in(class.properties.len(), p.arena);
-        let parameter_fields = self.lower_parameter_fields(p, &mut elements);
+        self.out.parameter_fields = self.lower_parameter_fields(p, &mut elements);
         self.info.use_define_for_class_fields |= has_computed_instance_field(class);
         for prop in class.properties.iter() {
             // The parser only keeps these for their decorators.
@@ -571,7 +631,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             }
         }
 
-        if self.info.decorators == Decorators::Standard
+        if self.info.decorators != Decorators::None
             || class.has_auto_accessor
             || !self.out.computed_property_chain.is_missing()
         {
@@ -583,18 +643,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             let run = self.run_extra_initializers(p, INSTANCE_METHOD_EXTRA_INITIALIZERS, this(loc));
             self.out.instance_members.push(run);
         }
-        // Fields are defined before the constructor assigns anything.
-        if self.info.use_define_for_class_fields {
-            self.process_properties(p, class, &elements);
-            self.out
-                .instance_members
-                .extend_from_slice(&parameter_fields);
-        } else {
-            self.out
-                .instance_members
-                .extend_from_slice(&parameter_fields);
-            self.process_properties(p, class, &elements);
-        }
+        self.process_properties(p, class, &elements);
 
         match self.info.decorators {
             Decorators::None => {}
@@ -604,6 +653,9 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         if call_static_method_extra_initializers {
             let run = self.run_extra_initializers(p, STATIC_METHOD_EXTRA_INITIALIZERS, this(loc));
             self.out.static_prologue.push(run);
+        }
+        if !self.out.instance_members.is_empty() && self.ctor_shadows_names_of_members(p) {
+            self.move_instance_members_into_method(p);
         }
         if !self.out.static_prologue.is_empty() {
             let block = static_block(p.arena, &self.out.static_prologue, loc);
@@ -657,7 +709,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         elements: &mut BumpVec<'a, Element>,
     ) -> BumpVec<'a, Expr> {
         let mut assignments = BumpVec::new_in(p.arena);
-        let args = self.ctor.map_or(StoreSlice::EMPTY, |ctor| ctor.func.args);
+        let args = self.ctor_args();
         for arg in args.iter().filter(|arg| arg.is_typescript_ctor_field) {
             let js_ast::b::B::BIdentifier(id) = arg.binding.data else {
                 continue;
@@ -709,8 +761,11 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
 
             let is_computed = prop.flags.contains(Flags::Property::IsComputed)
                 && !key.unwrap_inlined().is_primitive_literal();
-            // Unlike in tsc, an experimental decorator evaluates the key again behind the class, so `[Foo.KEY]` works.
+            // Unlike in tsc, the key of a field with an experimental decorator is evaluated behind the class, so `[Foo.KEY]` works.
             let needs_value_of_key = analysis.decorators == Decorators::Standard
+                || (analysis.decorators == Decorators::Experimental
+                    && !analysis.is_moved_field()
+                    && !Self::is_constant_key(p, key))
                 || analysis.kind == ElementKind::AutoAccessor
                 // `keep_field` may have to name the function.
                 || (self.info.decorators == Decorators::Standard
@@ -719,7 +774,13 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
 
             let is_captured = is_computed && needs_value_of_key;
             if is_captured {
-                let (ref_, assign) = self.capture_key(p, key);
+                // As tsc does, an experimental decorator is told the value that was written, such as a number.
+                let (ref_, assign) = match analysis.decorators {
+                    Decorators::Experimental if analysis.kind != ElementKind::AutoAccessor => {
+                        self.capture(p, b"_computedKey", key)
+                    }
+                    _ => self.capture_key(p, key),
+                };
                 self.append_to_computed_property_chain(assign);
                 element.key_no_side_effects = Self::use_ref(p, ref_, key.loc);
             }
@@ -788,6 +849,25 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         self.capture(p, b"_computedKey", member(keys, number(0, loc)))
     }
 
+    /// Whether evaluating the key again gives the same value.
+    fn is_constant_key(p: &P<'a, '_, TYPESCRIPT>, key: Expr) -> bool {
+        let is_constant =
+            |ref_: Ref| p.symbols[ref_.inner_index() as usize].kind == SymbolKind::Constant;
+        matches!(key.data, ExprData::EIdentifier(id) if is_constant(id.ref_))
+            || p.is_symbol_instance(&key)
+    }
+
+    /// `(_computedKey ??= [key])[0]`: an instance can be made before the decorators of the class run, and the key can be
+    /// null or undefined.
+    fn evaluate_once(p: &mut P<'a, '_, TYPESCRIPT>, ref_: Ref, key: Expr) -> Expr {
+        let assignment = E::Binary {
+            op: js_ast::OpCode::BinNullishCoalescingAssign,
+            left: Self::use_ref(p, ref_, key.loc),
+            right: array(&[key], key.loc),
+        };
+        member(Expr::init(assignment, key.loc), number(0, key.loc))
+    }
+
     fn append_to_computed_property_chain(&mut self, expr: Expr) {
         self.out.computed_property_chain = self.out.computed_property_chain.join_with_comma(expr);
     }
@@ -816,8 +896,20 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
                 ..element.prop
             };
 
+            let mut key = key;
             if analysis.decorators == Decorators::Experimental {
-                self.lower_experimental_decorators(p, class, element);
+                let mut decorator_key = key;
+                if analysis.is_moved_field()
+                    && !analysis.should_omit_field_initializer
+                    && prop.flags.contains(Flags::Property::IsComputed)
+                    && !key.unwrap_inlined().is_primitive_literal()
+                    && !Self::is_constant_key(p, key)
+                {
+                    let ref_ = self.generate_temp_ref(p, b"_computedKey");
+                    decorator_key = Self::evaluate_once(p, ref_, key);
+                    key = Self::evaluate_once(p, ref_, key);
+                }
+                self.lower_experimental_decorators(p, class, element, decorator_key);
             }
 
             match (element.decorators_ref, analysis.kind) {
@@ -1018,8 +1110,9 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         p: &mut P<'a, '_, TYPESCRIPT>,
         class: &mut G::Class,
         element: &Element,
+        key: Expr,
     ) {
-        let (prop, key) = (&element.prop, element.key_no_side_effects);
+        let prop = &element.prop;
         let loc = key.loc;
 
         let mut values = Self::merge_parameter_decorators(p, prop.ts_decorators, args_of(prop));
@@ -1084,7 +1177,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         (self.out.suffix).extend_from_slice(&self.out.instance_experimental_decorators);
         (self.out.suffix).extend_from_slice(&self.out.static_experimental_decorators);
 
-        let args = self.ctor.map_or(StoreSlice::EMPTY, |ctor| ctor.func.args);
+        let args = self.ctor_args();
         let mut values = Self::merge_parameter_decorators(p, take(&mut class.ts_decorators), args);
         if values.is_empty() {
             return;
@@ -1355,14 +1448,25 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         p: &mut P<'a, '_, TYPESCRIPT>,
         class: &G::Class,
     ) {
-        if self.out.instance_members.is_empty() && self.super_ctor.is_none() {
+        let has_members = !self.out.instance_members.is_empty();
+        if !has_members && self.out.parameter_fields.is_empty() && self.super_ctor.is_none() {
             return;
         }
-        let mut stmts = BumpVec::with_capacity_in(self.out.instance_members.len() + 2, p.arena);
-        stmts.extend(self.out.instance_members.iter().copied().map(expr_stmt));
+        let mut stmts = BumpVec::with_capacity_in(
+            self.out.instance_members.len() + self.out.parameter_fields.len() + 2,
+            p.arena,
+        );
+        let (members, parameters) = (&self.out.instance_members, &self.out.parameter_fields);
+        // Fields are defined before the constructor assigns anything.
+        let (first, last) = match self.info.use_define_for_class_fields {
+            true => (members, parameters),
+            false => (parameters, members),
+        };
+        stmts.extend(first.iter().chain(last.iter()).copied().map(expr_stmt));
 
-        if let Some(mut ctor) = self.ctor {
-            return self.insert_stmts_after_super_call(p, &mut ctor.func.body, stmts);
+        if let Some(ctor) = &self.ctor {
+            let mut function = ctor.function;
+            return self.insert_stmts_after_super_call(p, &mut function.func.body, stmts);
         }
 
         let loc = self.class_loc;
@@ -1378,6 +1482,57 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             ..Default::default()
         };
         self.out.properties.insert(0, ctor);
+    }
+
+    /// Whether what moves into the constructor could read a variable of the constructor instead of
+    /// the outer one.
+    #[optimize(size)]
+    fn ctor_shadows_names_of_members(&self, p: &P<'a, '_, TYPESCRIPT>) -> bool {
+        // A renamer tells the two apart.
+        let Some(ctor) = self.ctor.as_ref().filter(|_| !p.will_use_renamer()) else {
+            return false;
+        };
+        let Some(Some(args)) = p.current_scope.children.get(ctor.scope) else {
+            return false;
+        };
+        (args.children())
+            .filter(|scope| scope.kind == js_ast::scope::Kind::FunctionBody)
+            .chain(once(&**args))
+            .any(|scope| {
+                (ctor.names_used_by_fields.iter())
+                    // Only a computed key can use `arguments`, and a method has its own too.
+                    .filter(|&&name| name != ARGUMENTS_STR)
+                    .any(|&name| scope.members.get(name).is_some())
+            })
+    }
+
+    /// `constructor(a) {} @dec accessor x = a` =>
+    ///
+    ///   static { _init_fn = this.prototype["@init"]; delete this.prototype["@init"] }
+    ///   constructor(a) { _init_fn.call(this) }
+    ///   "@init"() { __privateAdd(this, _x, a) }
+    ///
+    /// The method has the `this` and the `super` of the constructor, and none of its variables. It is
+    /// not a `#private` one, which an object that `super()` returns again cannot get twice.
+    #[cold]
+    fn move_instance_members_into_method(&mut self, p: &mut P<'a, '_, TYPESCRIPT>) {
+        let (arena, loc) = (p.arena, self.class_loc);
+        let name = || string(arena, b"@init", loc);
+        let mut stmts = BumpVec::with_capacity_in(self.out.instance_members.len(), arena);
+        stmts.extend(self.out.instance_members.drain(..).map(expr_stmt));
+        self.out.properties.push(Property {
+            key: Some(name()),
+            value: Some(Self::function(p, &[], &stmts, loc)),
+            flags: Flags::Property::IsMethod.into(),
+            ..Default::default()
+        });
+        let method = || member(dot(this(loc), b"prototype", loc), name());
+        let (method_ref, assign) = self.capture(p, b"_init_fn", method());
+        // A class decorator can already create an instance.
+        self.out.static_prologue.insert(0, assign);
+        self.out.static_prologue.insert(1, delete(method()));
+        let call = call_on_this(Self::use_ref(p, method_ref, loc), None);
+        self.out.instance_members.push(call);
     }
 
     /// There is no `this` until `super()` returns.

@@ -768,10 +768,10 @@ fn resolve_latin1<'a, const STYLE: Style, const FLAT_ONLY: bool>(
             return Ok(None);
         };
         let part = text.characters();
-        if part.is_empty() {
+        let Some(&first) = part.first() else {
             continue;
-        }
-        let is_absolute = part[0] == CHAR_FORWARD_SLASH;
+        };
+        let is_absolute = first == CHAR_FORWARD_SLASH;
         if is_absolute && joined.start == SHORT && is_resolved_ascii_posix(part) {
             return Ok(Some(path));
         }

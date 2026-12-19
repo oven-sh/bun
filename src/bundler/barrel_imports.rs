@@ -772,10 +772,16 @@ pub(crate) fn schedule_barrel_deferred_imports(
                 let irs = &this.graph.ast.items_import_records()[barrel_idx as usize];
                 let named_exports = &this.graph.ast.items_named_exports()[barrel_idx as usize];
                 let named_imports = &this.graph.ast.items_named_imports()[barrel_idx as usize];
-                for entry in named_exports.values() {
+                let path = this.graph.input_files.items_source()[barrel_idx as usize]
+                    .path
+                    .text;
+                for (alias, entry) in named_exports.iter() {
                     let Some(imp) = named_imports.get(&entry.ref_) else {
                         continue;
                     };
+                    if let Some(dev) = &dev_handle {
+                        persist_barrel_export(dev, path, alias);
+                    }
                     if imp.import_record_index as usize >= irs.len() {
                         continue;
                     }
@@ -865,6 +871,11 @@ pub(crate) fn schedule_barrel_deferred_imports(
             continue;
         };
 
+        if let Some(dev) = &dev_handle {
+            let source = &this.graph.input_files.items_source()[barrel_idx as usize];
+            persist_barrel_export(dev, source.path.text, alias);
+        }
+
         let barrel_ir = &mut this.graph.ast.items_import_records_mut()[barrel_idx as usize];
         let record_idx = resolution.import_record_index as usize;
         let mut un_deferred: Vec<u32> = Vec::new();
@@ -949,10 +960,9 @@ pub(crate) fn schedule_barrel_deferred_imports(
     Ok(newly_scheduled)
 }
 
-/// Persist an export name for a barrel file on the DevServer. Called during
-/// seeding so that exports requested in previous builds are not lost when the
-/// barrel is re-parsed in an incremental build where the requesting file is
-/// not stale.
+/// Persist an export name for a barrel file on the DevServer, so that exports
+/// requested in previous builds are not lost when the barrel is re-parsed in an
+/// incremental build where the requesting file is not stale.
 fn persist_barrel_export(dev: &crate::dispatch::DevServerHandle, barrel_path: &[u8], alias: &[u8]) {
     dev.register_barrel_export(barrel_path, alias)
 }

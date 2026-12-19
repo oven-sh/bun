@@ -2481,6 +2481,32 @@ devTest("barrel optimization: multi-file imports preserved across rebuilds", {
   },
 });
 
+// The second route reads every export of the barrel. The barrel keeps them when only the first one is saved.
+for (const [form, other] of Object.entries({
+  "import *": `import * as all from 'barrel-lib'; export default () => Response.json(Object.values(all));`,
+  "export *": `import * as all from '../all'; export default () => Response.json(Object.values(all));`,
+  "require()": `export default () => Response.json(Object.values(require('barrel-lib')));`,
+  "import()": `export default async () => Response.json(Object.values(await import('barrel-lib')));`,
+})) {
+  devTest(`barrel optimization: server: what ${form} reads is there after a save of a file that imports one name`, {
+    framework: minimalFramework,
+    files: {
+      "all.ts": `export * from 'barrel-lib';`,
+      "routes/index.ts": `import { Alpha } from 'barrel-lib'; export default () => new Response(Alpha);`,
+      "routes/other.ts": other,
+      ...barrelLib,
+    },
+    async test(dev) {
+      const all = JSON.stringify(["ALPHA", "BETA", "GAMMA"]);
+      await dev.fetch("/").equals("ALPHA");
+      await dev.fetch("/other").equals(all);
+      await dev.patch("routes/index.ts", { find: "Response(", replace: `Response("2" + ` });
+      await dev.fetch("/").equals("2ALPHA");
+      await dev.fetch("/other").equals(all);
+    },
+  });
+}
+
 devTest("barrel optimization: export star target not deferred (#27521)", {
   files: {
     "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),

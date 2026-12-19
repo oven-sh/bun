@@ -945,6 +945,36 @@ describe("bundler", () => {
       minifySyntax: minify,
       run: { stdout: "2\n1\nkey" },
     });
+    itBundled(`ts/ExperimentalDecoratorsReplaceClassInItsBody${minify ? "Minified" : ""}`, {
+      files: {
+        "/entry.ts": /* ts */ `
+          import { wrap } from './wrap'
+          import Default from './default'
+          @wrap class Foo { static make() { return new Foo() } }
+          const { Foo: Lazy } = await import('./lazy')
+          console.log([Foo, Default, Lazy].map(Class => Class.make() instanceof Class).join())
+        `,
+        "/default.ts": `import { wrap } from './wrap'; @wrap export default class Foo { static make = () => new Foo() }`,
+        "/lazy.ts": `import { wrap } from './wrap'; @wrap export class Foo { static make = () => new Foo() }`,
+        "/wrap.ts": `export const wrap = (Class: any): any => class extends Class {}`,
+        "/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true } }`,
+      },
+      minifyIdentifiers: minify,
+      minifySyntax: minify,
+      run: { stdout: "true,true,true" },
+    });
+    itBundled(`ts/ExperimentalDecoratorsDirectEval${minify ? "Minified" : ""}`, {
+      files: {
+        "/entry.ts": /* ts */ `
+          const dec = (Class: any) => {}
+          @dec export class Foo { static x = 1; read() { return eval('Foo.x') + Foo.x } }
+          console.log(new Foo().read())
+        `,
+        "/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true } }`,
+      },
+      minifyIdentifiers: minify,
+      run: { stdout: "2" },
+    });
     itBundled(`ts/ClassLoweringNameCollisions${minify ? "Minified" : ""}`, {
       files: {
         "/entry.ts": /* ts */ `// @ts-nocheck

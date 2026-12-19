@@ -110,7 +110,10 @@ impl<'s> Walker<'_, 's> {
         }
         self.push_task(slot_initialization(scope, ClassSlot::ClassObject), context);
         self.push_members(class, &function_of_field, &slots, context);
-        self.push_initialization(inner_name, context);
+        let is_name_stored_again = bound.is_replaced_by_legacy_decorators(hir, inner_name);
+        if !is_name_stored_again {
+            self.push_initialization(inner_name, context);
+        }
         if let Some(own) = bound.own_binding_of_decorated_class(inner_name) {
             self.push_initialization(own, context);
         }
@@ -150,6 +153,9 @@ impl<'s> Walker<'_, 's> {
                 | MemberKind::ConstructSignature
                 | MemberKind::IndexSignature => {}
             }
+        }
+        if is_name_stored_again {
+            self.push_initialization(inner_name, context);
         }
         if is_decorated {
             self.push_task(Task::EndDecoratedClass { first_store }, context);

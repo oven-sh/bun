@@ -1189,7 +1189,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // Use "const" for this symbol to match JavaScript run-time semantics. You
         // are not allowed to assign to this symbol (it throws a TypeError).
         //
-        // With standard class decorators the body reads the class through
+        // With class decorators the body reads the class through
         // `inner_class_name_ref`, which is set to what the decorators return.
         if let Some(name) = class.class_name {
             if let Some(inner_ref) = inner_class_name_ref {

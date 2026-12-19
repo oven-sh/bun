@@ -72,6 +72,14 @@ struct PropertyAnalysis {
     should_omit_field_initializer: bool,
 }
 
+#[derive(Clone, Copy)]
+enum ClassName {
+    /// `inner_class_name_ref`
+    Inner,
+    /// The declared name, for code that is printed behind the class.
+    Outer,
+}
+
 /// Where the temporaries of a class are declared.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TempsPlace {
@@ -113,7 +121,7 @@ pub(crate) struct LowerClassContext<'a, const TYPESCRIPT: bool> {
     /// Empty if a computed key names the class.
     name_to_keep: Option<E::EString>,
     default_name: Ref,
-    /// What the name of a class with standard class decorators means inside the class.
+    /// What the name of a class with class decorators means inside the class.
     pub(crate) inner_class_name_ref: Option<Ref>,
     super_ctor: Option<SuperCtor>,
     ctor: Option<WrittenCtor<'a>>,
@@ -201,6 +209,12 @@ fn function_of(prop: &Property) -> Option<StoreRef<E::Function>> {
 
 pub(crate) fn args_of(prop: &Property) -> StoreSlice<G::Arg> {
     function_of(prop).map_or(StoreSlice::EMPTY, |function| function.func.args)
+}
+
+fn has_static_private_name(prop: &Property) -> bool {
+    prop.flags.contains(Flags::Property::IsStatic)
+        && (prop.kind == PropertyKind::AutoAccessor
+            || (prop.key).is_some_and(|key| matches!(key.data, ExprData::EPrivateIdentifier(_))))
 }
 
 fn has_parameter_fields(prop: &Property) -> bool {
@@ -347,9 +361,13 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             None => Some(E::EString::init(js_ast::ClauseItem::DEFAULT_ALIAS)),
         };
 
-        // With experimental decorators, unlike in tsc, the name is the class as written: programs rely on `Foo.#x` and `Foo.name`.
-        let has_inner_name =
-            info.decorators == Decorators::Standard && !class.ts_decorators.is_empty();
+        let has_inner_name = !class.ts_decorators.is_empty()
+            && match info.decorators {
+                Decorators::None => false,
+                Decorators::Standard => true,
+                // `Foo.#x` only works on the class as written.
+                Decorators::Experimental => !class.properties.iter().any(has_static_private_name),
+            };
         let inner_class_name_ref = class.class_name.filter(|_| has_inner_name).map(|name| {
             let name = p.load_name_from_ref(name.ref_);
             let name = p.temp_var_name(concat(arena, &[b"_", name]));
@@ -469,6 +487,24 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         }
     }
 
+    /// With experimental class decorators, says what the name of the class means from here on.
+    fn bind_class_name(&self, p: &mut P<'a, '_, TYPESCRIPT>, to: ClassName) {
+        if self.info.decorators == Decorators::Experimental
+            && let Some(&(inner, outer)) = p.decorated_class_names.last()
+            && self.inner_class_name_ref == Some(inner)
+            && let name = p.load_name_from_ref(outer)
+            && let Some(scope) =
+                (p.open_scopes_mut()).find(|it| it.kind == js_ast::scope::Kind::ClassName)
+            && let Some(&member) = scope.members.get(name)
+        {
+            let ref_ = match to {
+                ClassName::Inner => inner,
+                ClassName::Outer => outer,
+            };
+            (scope.members).put(name, js_ast::scope::Member { ref_, ..member });
+        }
+    }
+
     /// Experimental decorators are evaluated after the class, where its `#private` names are out
     /// of scope. One that uses them becomes a call of a closure made inside the class.
     pub(crate) fn visit_decorators(
@@ -476,12 +512,15 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         p: &mut P<'a, '_, TYPESCRIPT>,
         decorators: StoreSlice<Expr>,
     ) {
-        if self.info.decorators != Decorators::Experimental
-            || p.current_scope.members.values().next().is_none()
-        {
+        if self.info.decorators != Decorators::Experimental || decorators.is_empty() {
             return p.visit_ts_decorators(decorators);
         }
+        self.bind_class_name(p, ClassName::Outer);
         for decorator in decorators.slice_mut() {
+            if p.current_scope.members.values().next().is_none() {
+                p.visit_expr(decorator);
+                continue;
+            }
             let names = Self::visit_and_find_free_names(p, decorator);
             if (names.iter()).any(|name| p.current_scope.members.get(name).is_some()) {
                 let loc = decorator.loc;
@@ -491,6 +530,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
                 *decorator = call(Self::use_ref(p, ref_, loc), &[], loc);
             }
         }
+        self.bind_class_name(p, ClassName::Inner);
     }
 
     pub(crate) fn evaluates_key_behind_class(&self, prop: &Property) -> bool {
@@ -532,6 +572,11 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         match &mut self.ctor {
             Some(ctor) if !p.will_use_renamer() && analysis.may_move_initializer_into_ctor() => {
                 (ctor.names_used_by_fields).extend(Self::visit_and_find_free_names(p, expr));
+            }
+            _ if analysis.side == ClassSide::Static && analysis.is_moved_field() => {
+                self.bind_class_name(p, ClassName::Outer);
+                p.visit_expr(expr);
+                self.bind_class_name(p, ClassName::Inner);
             }
             _ => p.visit_expr(expr),
         }
@@ -591,6 +636,8 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     #[optimize(size)]
     pub(crate) fn lower_class(&mut self, p: &mut P<'a, '_, TYPESCRIPT>, class: &mut G::Class) {
         let loc = self.class_loc;
+        // For decorator metadata, and so that a direct `eval` keeps this name from being renamed.
+        self.bind_class_name(p, ClassName::Outer);
         if self.form == Form::Expression {
             self.temps_place = self.find_temps_place(p, class);
         }
@@ -1187,7 +1234,16 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         }
 
         let args = [array(&values, loc), self.outer_class_name(p, class)];
-        let value = Self::call_runtime(p, loc, b"__legacyDecorateClassTS", &args);
+        let mut value = Self::call_runtime(p, loc, b"__legacyDecorateClassTS", &args);
+
+        // `class Foo { static { _Foo = this } } Foo = _Foo = __legacyDecorateClassTS([dec], Foo)`
+        if let Some(ref_) = self.inner_class_name_ref
+            && p.ts_use_counts[ref_.inner_index() as usize] != 0
+        {
+            self.declare_temp_ref(p, ref_);
+            (self.out.static_prologue).push(Expr::assign(Self::use_ref(p, ref_, loc), this(loc)));
+            value = Expr::assign(Self::use_ref(p, ref_, loc), value);
+        }
         let name = self.outer_class_name(p, class);
         self.out.suffix.push(Expr::assign(name, value));
     }

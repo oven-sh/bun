@@ -829,7 +829,43 @@ describe("members of a decorated class", () => {
     expect([Object.keys(new A()), Object.keys(A)]).toEqual([[], []]);
   });
 
-  test("the class name is the class as written", () => {
+  // https://github.com/oven-sh/bun/issues/50720
+  test("the class name is the class that the decorators return, once they have run", () => {
+    const classes = [];
+    for (let i = 0; i < 2; i++) {
+      @replace
+      class A {
+        static early = A;
+        static late = () => A;
+        field = A;
+        @dec decorated = A;
+        static make() {
+          return new A();
+        }
+        method() {
+          return A;
+        }
+      }
+      classes.push(A);
+    }
+    for (const A of classes) {
+      const made = A.make();
+      const seen = [A.late(), made.constructor, made.field, made.decorated, made.method()];
+      expect(seen.map(it => it === A)).toEqual([true, true, true, true, true]);
+      expect(A.early).toBe(Object.getPrototypeOf(A));
+    }
+  });
+
+  test("beside a static accessor, the class name is the class as written", () => {
+    @replace
+    class A {
+      static accessor count = 1;
+      value = A.count;
+    }
+    expect(new A().value).toBe(1);
+  });
+
+  test("beside a static #private member, the class name is the class as written", () => {
     @replace
     class A {
       @dec static field = 1;
@@ -839,10 +875,12 @@ describe("members of a decorated class", () => {
     expect(new A().values).toEqual(["A", 1]);
   });
 
-  test("the text of the class names nothing outside of it", () => {
+  test("the text of a class that does not name itself names nothing outside of it", () => {
     @dec
     class A {
-      static self = () => A;
+      static self = () => this;
+      #hidden = 1;
+      @(() => void A) method(other: A) {}
     }
     class B {
       @dec static field = 1;

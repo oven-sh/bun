@@ -309,10 +309,16 @@ fn body_of_class_with_class_decorators_reads_and_stores_two_bindings() {
     });
     let legacy = Source {
         experimental_decorators: true,
-        ..Source::new("a.ts", "declare const d: any; @d class C { static a = C; }")
+        ..Source::new(
+            "a.ts",
+            "declare const d: any; @d class C { static a = C; } @d class P { static #a = P; }",
+        )
     };
     analyzed_source(&legacy, |s| {
         let inner = s.bound.inner_class_symbol(s.class("C"));
+        assert!(s.bound.is_replaced_by_legacy_decorators(&s.hir, inner));
+        assert_eq!(s.bound.initial_state(inner), InitialState::Undefined);
+        let inner = s.bound.inner_class_symbol(s.class("P"));
         assert_eq!(s.bound.own_binding_of_decorated_class(inner), None);
         assert_eq!(s.bound.initial_state(inner), InitialState::Uninitialized);
     });

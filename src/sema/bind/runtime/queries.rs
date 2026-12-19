@@ -92,6 +92,13 @@ impl<S: Storage> BoundIn<S> {
         find_symbol(own_bindings, inner)
     }
 
+    /// `inner` holds the class as written first, and what its decorators return after that.
+    pub fn is_replaced_by_legacy_decorators(&self, hir: &File<'_>, inner: SymbolId) -> bool {
+        hir.has_typescript_semantics()
+            && hir.legacy_decorators
+            && self.own_binding_of_decorated_class(inner).is_some()
+    }
+
     pub fn function_flags(&self, function: FnId) -> FunctionFlags {
         let flags = self.runtime.function_flags.get(function.idx());
         flags.copied().unwrap_or_default()

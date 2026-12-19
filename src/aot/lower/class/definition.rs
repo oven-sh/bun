@@ -130,11 +130,12 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.set_position(node.start);
         let class_object = self.builder.finish_class(head.value, head.layout);
         let own = inner.and_then(|inner| bound.own_binding_of_decorated_class(inner));
-        debug_assert!(inner.is_none() || own.is_some() == has_class_decorators);
+        let is_legacy = plan.transform == ClassTransform::Legacy;
+        debug_assert!(inner.is_none() || is_legacy || own.is_some() == has_class_decorators);
         if let Some(own) = own.or(inner) {
             scope::initialize_binding(self, Binding::Symbol(own), node.name, class_object);
         }
-        let inner = inner.map(Binding::Symbol);
+        let inner = own.and(inner).map(Binding::Symbol);
 
         let static_name = self.file.find_static_name(name);
         let evaluation = ClassEvaluation {
@@ -153,7 +154,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             ClassTransform::None | ClassTransform::Legacy => StandardDecorationResult::default(),
         };
         self.set_position(node.start);
-        if let (Some(inner), true) = (inner, has_class_decorators) {
+        if let Some(inner) = inner {
             let decorated = decoration.decorated_class.unwrap_or(class_object);
             scope::initialize_binding(self, inner, node.name, decorated);
         }
@@ -164,6 +165,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             self.set_position(node.start);
         }
         let value = self.emit_class_result(&plan, &evaluation, decoration, outer);
+        if let (Some(inner), true) = (inner, is_legacy) {
+            scope::initialize_binding(self, inner, node.name, value);
+        }
 
         self.leave_class_scopes(scopes);
         value

@@ -250,7 +250,18 @@ impl Declarations<'_, '_> {
             let has_legacy_decorators = hir.has_typescript_semantics() && hir.legacy_decorators;
             let is_decorator =
                 |modifier: ModifierId| matches!(hir[modifier].kind, ModifierKind::Decorator(_));
-            if has_legacy_decorators || !class.modifiers.iter().any(is_decorator) {
+            // Follows `has_static_private_name` of the transpiler.
+            let has_static_private_name = |member: MemberId| {
+                let node = hir[member];
+                node.flags.contains(Flags::STATIC)
+                    && !node.flags.contains(Flags::AMBIENT)
+                    && (node.flags.contains(Flags::ACCESSOR)
+                        || matches!(node.key, PropKey::Private(_)))
+            };
+            let keeps_own_name = has_legacy_decorators
+                && (matches!(self.bound.class_owner[index], ClassOwner::Expr(_))
+                    || class.members.iter().any(has_static_private_name));
+            if keeps_own_name || !class.modifiers.iter().any(is_decorator) {
                 continue;
             }
             let scope = declarations.symbol_scopes[inner.idx()];

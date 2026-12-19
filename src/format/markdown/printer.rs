@@ -707,14 +707,18 @@ impl<'a> Printer<'a, '_> {
             return false;
         }
         let text = self.source(node).trim_ascii_end();
-        // Only a character that isn't ASCII is no columns wide.
-        if text.last().is_none_or(u8::is_ascii) {
+        let width = |text: &[u8]| crate::ir::width::string_width_as(text, self.options.flavor);
+        // The last character says no for every line that ends with a letter, before the line is measured.
+        let Some((_, len)) = last_char(text).filter(|(last, _)| !last.is_ascii()) else {
+            return false;
+        };
+        if width(&text[text.len() - len..]) != 0 {
             return false;
         }
         let line = bun_core::strings::last_index_of_char(text, b'\n')
             .map_or(text, |at| &text[at + 1..])
             .trim_ascii_start();
-        crate::ir::width::string_width_as(line, self.options.flavor) == 0
+        width(line) == 0
     }
 
     /// After a line that is no columns wide, the empty line before the next block is one line break in oxfmt. That is
@@ -726,6 +730,7 @@ impl<'a> Printer<'a, '_> {
             && match node.kind {
                 Kind::Heading => !self.is_setext_heading(node),
                 Kind::Blockquote => true,
+                // Only a list that starts with 1 ends a paragraph, and none whose first item is empty.
                 Kind::List => {
                     let first = node.first_child;
                     (self.node(first)).is_some_and(|item| item.first_child != NONE)

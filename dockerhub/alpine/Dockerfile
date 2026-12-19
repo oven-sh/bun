@@ -26,6 +26,8 @@ RUN apk --no-cache add ca-certificates curl gpg gpg-agent unzip \
       -fsSLO \
       --compressed \
       --connect-timeout 10 \
+      --speed-limit 1 \
+      --speed-time 30 \
       --retry 5 \
       || (echo "error: failed to download: $tag" && exit 1) \
     && printf '%s\n' \
@@ -47,6 +49,8 @@ RUN apk --no-cache add ca-certificates curl gpg gpg-agent unzip \
       -fsSLO \
       --compressed \
       --connect-timeout 10 \
+      --speed-limit 1 \
+      --speed-time 30 \
       --retry 5 \
       --retry-all-errors \
     && gpg --batch --assert-signer F3DCC08A8572C0749B3E18888EAB4D40A7B22B59 \

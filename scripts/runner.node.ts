@@ -1474,12 +1474,6 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
           // (test-child-process-*-detached.js), which this flag defeats.
           env.BUN_FEATURE_FLAG_NO_ORPHANS = "1";
         }
-        if (!isWindows && title.includes("-docker-")) {
-          // A file that is ended at its time limit would leave its `docker build` running, and the next try begins
-          // seconds later. BuildKit gives a build the steps that another build of the same Dockerfile is still
-          // running, with --no-cache too. So every try would wait for the one download that stalled in the first.
-          env.BUN_FEATURE_FLAG_NO_ORPHANS = "1";
-        }
         if ((basename(execPath).includes("asan") || !isCI) && shouldValidateExceptions(testPath)) {
           env.BUN_JSC_validateExceptionChecks = "1";
           // On Linux too: without it the first stream of test-fs-read-stream-pos.js ends just ahead of the timer of the second, which finds nothing to read.

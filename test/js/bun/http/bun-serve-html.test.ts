@@ -2606,18 +2606,19 @@ describe.each(["true", "{ hmr: false }", "false"])(
           const pages = await serve({
             first(build) {
               initial = build.config.define;
-              build.config.define = { ...build.config.define, __MY_FLAG__: "false", EMPTY: "", "": '"no name"', café: '"ü日本"' };
+              build.config.define = { ...build.config.define, __MY_FLAG__: "false", EMPTY: "", "": '"no name"', café: '"ü日本"', TWICE: '{"a":1,"a":2}' };
             },
           });
           // Every name in the script is a define. JSON leaves out an undefined "initial".
           console.log(JSON.stringify({ initial, values: [pages.index, pages.other].map(text => (0, eval)(text.slice('"values:",'.length))) }));
         `,
-        `__MY_FLAG__, EMPTY, café`,
+        `__MY_FLAG__, EMPTY, café, TWICE.a`,
         [],
       );
       const { stdout, stderr, exitCode } = await runServeFixture(dir);
 
-      const values = [false, "", "ü日本"];
+      // The key that TWICE has twice is a warning, as it is for Bun.build.
+      const values = [false, "", "ü日本", 2];
       expect({ stdout: stdout && JSON.parse(stdout.split("\n").at(-1)!), exitCode }, stderr).toEqual({
         stdout: { values: [values, values] },
         exitCode: 0,

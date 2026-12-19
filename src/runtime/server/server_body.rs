@@ -605,14 +605,18 @@ impl ServePlugins {
                 }
             }
             // could jump to any branch if synchronously resolved
-            if let Err(err) = this_ref.load_and_resolve_plugins(global) {
+            if let Err(err) = this_ref.load_and_resolve_plugins(global, server) {
                 this.handle_on_reject(global, global.take_exception(err));
             }
         }
     }
 
     /// After an `Err` the state is `Pending`.
-    fn load_and_resolve_plugins(self: &RefPtr<Self>, global: &JSGlobalObject) -> JsResult<()> {
+    fn load_and_resolve_plugins(
+        self: &RefPtr<Self>,
+        global: &JSGlobalObject,
+        server: super::AnyServer,
+    ) -> JsResult<()> {
         let unqueued = self.state.replace(ServePluginsState::Pending {
             promise: jsc::JSPromiseStrong::init(global),
             plugin: None,
@@ -645,10 +649,13 @@ impl ServePlugins {
             }
         }
         let bunfig_folder_bunstr = bun_string_jsc::create_utf8_for_js(global, bunfig_folder)?;
-        // The plugins see `[serve.static] define` as the initial `build.config.define`.
+        // The plugins see `[serve.static] define` as the initial `build.config.define`, if the
+        // builds of `server` have it: an HTML route does, and so does every dev server but that of an `app`.
         let cli_args = global.bun_vm().transpiler.get().options.cli_args();
+        let has_serve_static_define = (server.config().bake.as_ref())
+            .is_none_or(|bake| bake.has_serve_static_define);
         let initial_config = match &cli_args.serve_define {
-            Some(define) if !define.keys.is_empty() => {
+            Some(define) if has_serve_static_define && !define.keys.is_empty() => {
                 let define_js = JSValue::create_empty_object_with_null_prototype(global);
                 for (key, value) in define.keys.iter().zip(&define.values) {
                     define_js.put_may_be_index(
@@ -848,7 +855,11 @@ fn read_plugin_define(global: &JSGlobalObject, entries: JSValue) -> JsResult<Plu
             Err(_) if log.has_errors() => {}
             Err(err) => log.add_error_fmt(None, bun_ast::Loc::EMPTY, format_args!("{err}")),
         }
+        // A warning, such as for a key that an object has twice, does not fail a build either.
         for msg in log.msgs.take() {
+            if msg.kind != bun_ast::Kind::Err {
+                continue;
+            }
             let _ = write!(
                 errors,
                 "{}build.config.define[{}] = {}: {}",

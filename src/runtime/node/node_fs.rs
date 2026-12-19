@@ -5068,6 +5068,7 @@ impl NodeFS {
                 flags |= sys::O::EXCL;
             }
 
+            let replaces_file = args.mode.is_force_clone() && sys::exists(dest.as_bytes());
             let dest_file = sys::File::from_fd(sys::open(dest, flags, stat_.st_mode as Mode)?);
             let dest_fd = dest_file.fd();
 
@@ -5076,15 +5077,20 @@ impl NodeFS {
 
             // https://manpages.debian.org/testing/manpages-dev/ioctl_ficlone.2.en.html
             if args.mode.is_force_clone() {
-                cut_to_source(dest_fd, stat_.st_size)?;
+                let replaced = sys::fstat(dest_fd)?;
+                if (replaced.st_dev, replaced.st_ino) == (stat_.st_dev, stat_.st_ino) {
+                    return Ok(());
+                }
                 if let Some(err) = Maybe::<ret::CopyFile>::errno_sys_p(
-                    sys::linux::ioctl_ficlone(dest_fd, src_fd),
+                    clone_over(dest_fd, src_fd, replaced.st_size, stat_.st_size)?,
                     sys::Tag::ioctl_ficlone,
                     dest,
                 ) {
                     drop(dest_file);
-                    // This is racey, but it's the best we can do
-                    let _ = sys::unlink(dest);
+                    if !replaces_file {
+                        // This is racey, but it's the best we can do
+                        let _ = sys::unlink(dest);
+                    }
                     return err;
                 }
                 let _ = sys::fchmod(dest_fd, stat_.st_mode as u32);
@@ -8493,6 +8499,21 @@ fn cut_to_source(dest: FD, source_size: i64) -> Maybe<()> {
         sys::ftruncate(dest, source_size)?;
     }
     Ok(())
+}
+
+/// `FICLONE` without another way to copy. A longer destination is cut only where its length is in the way, so it stays as it was on a
+/// file system that can't clone. Returns what the system call does.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn clone_over(dest: FD, src: FD, dest_size: i64, source_size: i64) -> Maybe<isize> {
+    let result = sys::linux::ioctl_ficlone(dest, src);
+    if dest_size <= source_size || !matches!(sys::get_errno(result), E::SUCCESS | E::EINVAL) {
+        return Ok(result);
+    }
+    sys::ftruncate(dest, source_size)?;
+    match result {
+        0 => Ok(0),
+        _ => Ok(sys::linux::ioctl_ficlone(dest, src)),
+    }
 }
 
 /// Most file systems have no `FICLONE`, and are asked once. `EINVAL` is about the two files, for example when they are the

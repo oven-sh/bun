@@ -1,6 +1,17 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isLinux, libcPathForDlopen, tempDir } from "harness";
-import { constants, copyFileSync, cpSync, linkSync, promises, readFileSync, statSync, writeFileSync } from "node:fs";
+import {
+  constants,
+  copyFileSync,
+  cpSync,
+  linkSync,
+  promises,
+  readdirSync,
+  readFileSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 
 // XFS and btrfs copy a file by cloning its blocks, which leaves a longer target's end in place. Elsewhere these copies go
@@ -76,6 +87,35 @@ test.skipIf(!clones).each(lengths)("COPYFILE_FICLONE_FORCE over %d bytes with %d
   copyFileSync(source, target, constants.COPYFILE_FICLONE_FORCE);
   expect(statSync(target).size).toBe(after);
   expect(readFileSync(target).equals(readFileSync(source))).toBe(true);
+});
+
+const forced: Record<string, (source: string, target: string) => unknown> = {
+  "fs.copyFileSync()": (source, target) => copyFileSync(source, target, constants.COPYFILE_FICLONE_FORCE),
+  "fs.promises.copyFile()": (source, target) => promises.copyFile(source, target, constants.COPYFILE_FICLONE_FORCE),
+};
+
+describe.skipIf(!isLinux).each(Object.keys(forced))("%s with COPYFILE_FICLONE_FORCE", way => {
+  test.each(["itself", "a hard link of it", "a symbolic link to it"])("keeps a file copied onto %s", async to => {
+    using dir = tempDir("copy-force-onto-itself", {});
+    const [source] = write(String(dir), 0, block + 100);
+    const link = join(String(dir), "link");
+    if (to === "a hard link of it") linkSync(source, link);
+    if (to === "a symbolic link to it") symlinkSync(source, link);
+    await forced[way](source, to === "itself" ? source : link);
+    expect(readFileSync(source).equals(Buffer.alloc(block + 100, "new"))).toBe(true);
+    const names = to === "itself" ? ["source", "target"] : ["link", "source", "target"];
+    expect(readdirSync(String(dir)).sort()).toEqual(names);
+  });
+
+  test.skipIf(clones).each([0, 100, 2 * block])("leaves a file of %d bytes as it was if it fails", async before => {
+    using dir = tempDir("copy-force-fails", {});
+    const [source, target] = write(String(dir), before, block);
+    const copy = async (to: string) => await forced[way](source, to);
+    await expect(copy(target)).rejects.toThrow();
+    expect(readFileSync(target).equals(Buffer.alloc(before, "old"))).toBe(true);
+    await expect(copy(join(String(dir), "missing"))).rejects.toThrow();
+    expect(readdirSync(String(dir)).sort()).toEqual(["source", "target"]);
+  });
 });
 
 test.each(["fs.copyFileSync()", "fs.promises.copyFile()", "Bun.write()"])(

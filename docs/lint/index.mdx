@@ -62,7 +62,9 @@ Many rules can fix what they report. `--fix` applies those fixes and writes the 
 bun lint --fix
 ```
 
-`--fix` is for changes that keep what your program does and keep your comments. Where a rule's fix is known to alter behavior or drop a comment, the problem is still reported, but only `--fix-suggestions` or `--fix-dangerously` applies the fix, even if ESLint or oxlint apply it with `--fix`. Each rule's page says which flag it needs.
+As with ESLint, a few of these fixes can change what your program does, so review the changes. For example, `no-var` turns `var` into `let` even if a callback assigns the variable before the line that declares it, and then that assignment throws.
+
+Some other fixes that can alter behavior or drop a comment aren't applied by `--fix`, even if ESLint or oxlint do so. The problem is still reported, but only `--fix-suggestions` or `--fix-dangerously` applies the fix. Each rule's page says which flag it needs.
 
 ## Default rules
 

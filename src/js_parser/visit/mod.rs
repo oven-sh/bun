@@ -1476,6 +1476,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     || p.has_typescript_commonjs_syntax
                                     // The "let" that keeps it from being hoisted is removed
                                     || (hoisted_ref.is_none() && p.is_control_flow_dead)
+                                    || p.would_block_level_fn_replace_enum(name.ref_)
                                     || p.is_in_block_of_repl()
                                 {
                                     if kind == StmtsKind::SwitchStmt && !p.is_control_flow_dead {
@@ -1522,6 +1523,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
                 if let Some(name) = function_in_switch
                     && ((p.is_in_block_of_repl() && !p.will_use_renamer())
+                        || p.would_block_level_fn_replace_enum(name.ref_)
                         || (p.has_typescript_commonjs_syntax && !p.is_strict_mode()))
                 {
                     p.functions_kept_in_switch.push(name);
@@ -1589,7 +1591,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 continue;
                             }
 
-                            data.func.name = None;
+                            // Inside a named function expression, the name is a constant.
+                            if !p.would_block_level_fn_replace_enum(name.ref_)
+                                || p.symbols[name.ref_.inner_index() as usize]
+                                    .has_been_assigned_to()
+                            {
+                                data.func.name = None;
+                            }
                             let mut value = p.new_expr(E::Function { func: data.func }, stmt.loc);
                             // The "var" takes the name, and the printer cannot restore it next to "with" or "eval".
                             if p.options.features.minify_keep_names

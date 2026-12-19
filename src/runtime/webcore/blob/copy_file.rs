@@ -138,11 +138,16 @@ impl CopyFile {
         if bun_sys::S::ISDIR(stat.st_mode as u32) {
             return Err(unsupported_directory_error());
         }
+        // Before the destination is truncated.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if self.max_length > 0 {
+            self.syscall_for(stat.st_mode as Mode)?;
+        }
         let is_source = |other: Stat| {
             bun_sys::S::ISREG(stat.st_mode as u32)
                 && (other.st_dev, other.st_ino) == (stat.st_dev, stat.st_ino)
         };
-        let mut is_same_file = false;
+        let is_same_file;
         let destination = match destination_file {
             PathOrFileDescriptor::Fd(fd) => {
                 is_same_file = bun_sys::fstat(*fd).is_ok_and(is_source);
@@ -150,25 +155,26 @@ impl CopyFile {
             }
             PathOrFileDescriptor::Path(path) => {
                 let path = &Path::from(path.slice());
-                let mut opened = None;
-                // The source is not to be truncated before it is read.
-                if bun_sys::stat(path).is_ok_and(is_source) {
-                    let file = File::open(path, bun_sys::O::CLOEXEC | bun_sys::O::WRONLY, 0)?;
-                    // The path may lead to another file by now.
-                    is_same_file = bun_sys::fstat(file.fd()).is_ok_and(is_source);
-                    opened = is_same_file.then_some(file);
-                }
                 let mode = self.new_mode.unwrap_or(node_fs::DEFAULT_PERMISSION);
-                let open = || File::open(path, OPEN_DESTINATION_FLAGS, mode);
-                let file = match opened {
-                    Some(file) => file,
-                    None => creating_parents(&mut self.mkdirp, path.as_bytes(), open)?,
+                // `new/../source` leads to the source once `new` has been made, so each attempt looks again.
+                let open = || {
+                    // The source is not to be truncated before it is read.
+                    if bun_sys::stat(path).is_ok_and(is_source) {
+                        let file = File::open(path, bun_sys::O::CLOEXEC | bun_sys::O::WRONLY, 0)?;
+                        // The path may lead to another file by now.
+                        if bun_sys::fstat(file.fd()).is_ok_and(is_source) {
+                            return Ok((file, true));
+                        }
+                    }
+                    Ok((File::open(path, OPEN_DESTINATION_FLAGS, mode)?, false))
                 };
+                let (file, is_source_file) =
+                    creating_parents(&mut self.mkdirp, path.as_bytes(), open)?;
                 // Opening /dev/stdout gives the descriptor of the program, and stat() of that path has another st_dev.
                 #[cfg(any(target_os = "macos", target_os = "freebsd"))]
-                {
-                    is_same_file = is_same_file || bun_sys::fstat(file.fd()).is_ok_and(is_source);
-                }
+                let is_source_file =
+                    is_source_file || bun_sys::fstat(file.fd()).is_ok_and(is_source);
+                is_same_file = is_source_file;
                 file.into()
             }
         };
@@ -264,6 +270,8 @@ impl CopyFile {
         if max_length == 0 {
             return Ok(0);
         }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let mut is_preallocated = false;
         // BSD fstat on a pipe reports bytes currently buffered in st_size;
         // only a regular-file st_size is a length.
         if stat.st_size > 0 && bun_sys::S::ISREG(mode) {
@@ -276,25 +284,20 @@ impl CopyFile {
             if self.opens_destination() && max_length > PREALLOCATE_LENGTH && max_length != MAX_SIZE
             {
                 let _ = bun_sys::preallocate_file(dest.native(), 0, max_length as i64);
+                is_preallocated = true;
             }
         }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
-            use bun_sys::S::{ISCHR, ISFIFO, ISREG, ISSOCK};
-            let dest_mode = self.destination_cached_mode;
-            let syscall = if ISREG(mode) && (ISREG(dest_mode) || dest_mode == 0) {
-                // Bun.write(Bun.file("a"), Bun.file("b"))
-                TryWith::CopyFileRange
-            } else if ISFIFO(mode) && ISFIFO(dest_mode) {
-                // $ bun run foo.js | bun run bar.js
-                TryWith::Splice
-            } else if ISREG(mode) || ISCHR(mode) || ISSOCK(mode) {
-                TryWith::Sendfile
-            } else {
-                return Err(unsupported_non_regular_file_error());
-            };
+            let syscall = self.syscall_for(mode)?;
             seek_or_skip(src, self.offset)?;
-            Ok(self.copy_in_kernel(syscall, src, dest, max_length)?)
+            let copied = self.copy_in_kernel(syscall, src, dest, max_length)?;
+            // A descriptor that is not at its start, or a file that shrinks, has less.
+            if is_preallocated && copied < max_length {
+                // Fails for a pipe or a device, where nothing was allocated.
+                let _ = bun_sys::ftruncate(dest, copied as i64);
+            }
+            Ok(copied)
         }
 
         #[cfg(any(target_os = "macos", target_os = "freebsd"))]
@@ -315,7 +318,12 @@ impl CopyFile {
 
             #[cfg(target_os = "macos")]
             {
-                let size = size_of_file(stat);
+                // It copies from where the source stands. A path has just been opened.
+                let start = match self.source.data.as_file().pathlike.is_fd() {
+                    true => bun_sys::lseek(src, 0, libc::SEEK_CUR).unwrap_or(0) as SizeType,
+                    false => 0,
+                };
+                let size = size_of_file(stat).saturating_sub(start);
                 let data = bun_sys::darwin::COPYFILE {
                     data: true,
                     ..Default::default()
@@ -332,6 +340,24 @@ impl CopyFile {
             #[cfg(target_os = "freebsd")]
             read_write_loop(src, dest, 0, &mut copied)?;
             Ok(copied)
+        }
+    }
+
+    /// Fails if a source with this mode can't be copied.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn syscall_for(&self, mode: Mode) -> Result<TryWith, Box<SystemError>> {
+        use bun_sys::S::{ISCHR, ISFIFO, ISREG, ISSOCK};
+        let dest_mode = self.destination_cached_mode;
+        if ISREG(mode) && (ISREG(dest_mode) || dest_mode == 0) {
+            // Bun.write(Bun.file("a"), Bun.file("b"))
+            Ok(TryWith::CopyFileRange)
+        } else if ISFIFO(mode) && ISFIFO(dest_mode) {
+            // $ bun run foo.js | bun run bar.js
+            Ok(TryWith::Splice)
+        } else if ISREG(mode) || ISCHR(mode) || ISSOCK(mode) {
+            Ok(TryWith::Sendfile)
+        } else {
+            Err(unsupported_non_regular_file_error())
         }
     }
 

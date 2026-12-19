@@ -113,6 +113,13 @@ const CASES = {
     const url = await answering(() => "HTTP/1.1 200 OK\r\nno field\r\n");
     log(await outcome(() => fetch(url, { signal: AbortSignal.timeout(20e3) })));
   },
+  async paddedStatus() {
+    for (const end of ["", "a  b ", "\x7f"]) {
+      const url = await answering(() => `HTTP/1.1 200${Buffer.alloc(1e6, " ")}${end}\r\n${EMPTY}`);
+      const start = process.cpuUsage();
+      log(await outcome(async () => (await fetch(url)).statusText), process.cpuUsage(start).user < 5e6);
+    }
+  },
   async nonsenseForChunk() {
     const url = await answering(() => "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nxyz");
     log(await outcome(async () => (await fetch(url, { signal: AbortSignal.timeout(20e3) })).text()));

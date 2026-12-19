@@ -495,7 +495,7 @@ class Exchange {
     if (!end) return to;
     const [first, ...lines] = text.slice(0, from + end.index + 1).split(/\r?\n/);
     const [, minor, status, statusText = ""] =
-      /^HTTP\/1\.(\d) +([1-9]\d\d)(?: +([^\0-\x08\n-\x1f\x7f]*))?$/.exec(first) ?? [];
+      /^HTTP\/1\.(\d) +([1-9]\d\d)(?: +(?! )([^\0-\x08\n-\x1f\x7f]*))?$/.exec(first) ?? [];
     if (!status) throw this.error("Malformed_HTTP_Response");
     if ((lines.pop(), lines.length > MAX_FIELDS)) throw this.error("ResponseHeadersTooLarge");
     const fields = new Fields();

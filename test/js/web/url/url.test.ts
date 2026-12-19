@@ -476,6 +476,24 @@ describe("url", () => {
       });
     });
 
+    it.each([
+      ["https://example.com", true],
+      ["http://user:pass@example.com:80", true],
+      ["http://a\\b c", true],
+      ["http://a\u6771", true],
+      ["http:///example.com", true],
+      ["http://\t/example.com", true],
+      ["http://example.com ", false],
+      ["http://example.com:65536", false],
+      ["http://user@", false],
+      ["http://1.2.3.256", false],
+      ["http://a\uff0f", false],
+    ])("%j followed by text that is not ASCII", (start, expected) => {
+      for (const rest of ["/\u6771", "?\u6771@b", "#\ud800"]) {
+        expect([URL.canParse(start + rest), URL.parse(start + rest) !== null]).toEqual([expected, expected]);
+      }
+    });
+
     it("URL.canParse.length should be 1", () => {
       expect(URL.canParse.length).toBe(1);
     });

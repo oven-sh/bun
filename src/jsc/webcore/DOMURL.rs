@@ -61,6 +61,29 @@ fn parse_alone(input: &WTFStringImplStruct) -> Option<Parsed> {
     url.is_valid().then_some(url)
 }
 
+/// An HTTP URL up to the end of its authority, if the rest is not ASCII. A path, query or fragment is never invalid.
+#[inline(never)]
+fn without_what_needs_encoding(url: EncodedSlice<'_>) -> Option<WTFString> {
+    /// Far below the length at which the encoded URL does not fit in a string.
+    const MAX_LENGTH: usize = 1 << 20;
+    let start = match url.len {
+        MAX_LENGTH.. => return None,
+        _ if url.starts_with_ascii(b"https://") => "https://".len(),
+        _ if url.starts_with_ascii(b"http://") => "http://".len(),
+        _ => return None,
+    };
+    // The parser skips further slashes, also after a tab or a newline.
+    if start == url.len || !is_ascii_and(u8::is_ascii_alphanumeric)(url.char_at(start)) {
+        return None;
+    }
+    // With the delimiter, or spaces in front of it would be trimmed.
+    let end = start + url.substring(start).position(is_one_of(b"/?#"))? + 1;
+    if url.substring(end).is_ascii() {
+        return None;
+    }
+    WTFString::try_concat([url.trunc(end)]).ok()
+}
+
 /// It is not valid if `base` is not.
 fn parse_against(
     heap: &JsHeap<'_>,
@@ -381,7 +404,16 @@ impl DOMURL {
         url: Text<'a>,
         base: Option<Text<'a>>,
     ) -> JsResult<bool> {
-        Ok(parse(heap, url, base, drop)?.is_some())
+        if base.is_some() {
+            return Ok(parse(heap, url, base, drop)?.is_some());
+        }
+        let url = url.resolve(heap)?;
+        if !url.is_8bit()
+            && let Some(start) = without_what_needs_encoding(url.to_encoded_slice())
+        {
+            return Ok(Parsed::from_wtf(&start, None).is_valid());
+        }
+        Ok(Parsed::from_wtf(&url, None).is_valid())
     }
 
     /// `new URL(href)`

@@ -486,6 +486,7 @@ describe.skipIf(isWindows)("a TLS socket closed behind a write that the peer doe
       const server = tls.createServer(options, socket => {
         const record = (event: string) => void (events.push(event) === 2 && socket.end(() => done.resolve()));
         socket.on("error", done.reject);
+        socket.on("close", () => events.length < 2 && done.reject(new Error(`closed after [${events}]`)));
         socket.on("data", chunk => record(String(chunk)));
         const written = () => record("written");
         socket.write(big, how === "a callback" ? written : undefined);

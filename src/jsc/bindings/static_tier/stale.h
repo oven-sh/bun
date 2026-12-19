@@ -26,26 +26,26 @@ struct LiveWords {
 // The outer frames are those that last.
 constexpr u32 MOST_FRAMES = 256;
 
+// Each takes only as many of its "halves" as it needs.
+LARGE_TABLE(u8, live_rows, (MOST_FRAMES + 32) * sizeof(LiveWords));
 // A function is decoded from its start, and most frames are still there at the next collection.
 static struct {
   // With no row if the table has none.
   struct { u32 pc, row_plus_one; } calls[1024];
   u32 count, used;
-  // Each takes only as many of its "halves" as it needs.
-  alignas(LiveWords) u8 rows[(MOST_FRAMES + 32) * sizeof(LiveWords)];
 
   void forget(void) { memset(calls, 0, sizeof calls), count = used = 0; }
   // The result lasts until the next call.
   const LiveWords* find(u64 pc, i64& work) {
     if (pc <= CODE || pc > CODE + program.code_size) return nullptr;
-    if (count == std::size(calls) * 3 / 4 || used + sizeof(LiveWords) > sizeof rows) forget();
+    if (count == std::size(calls) * 3 / 4 || used + sizeof(LiveWords) > sizeof live_rows) forget();
     u32 n = (u32)pc * 0x9e3779b1 >> 22;
     while (calls[n].pc && calls[n].pc != pc) n = (n + 1) % std::size(calls);
     if (!calls[n].pc) {
       calls[n].pc = pc, count++;
-      if (auto* row = (LiveWords*)(rows + used); row->find(pc, work)) calls[n].row_plus_one = used + 1, used += offsetof(LiveWords, halves) + ((row->size + 4) & -4);
+      if (auto* row = (LiveWords*)(live_rows + used); row->find(pc, work)) calls[n].row_plus_one = used + 1, used += offsetof(LiveWords, halves) + ((row->size + 4) & -4);
     }
-    return calls[n].row_plus_one ? (LiveWords*)(rows + calls[n].row_plus_one - 1) : nullptr;
+    return calls[n].row_plus_one ? (LiveWords*)(live_rows + calls[n].row_plus_one - 1) : nullptr;
   }
 } known_calls;
 

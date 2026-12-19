@@ -404,7 +404,7 @@ struct LargeTables {
   char dependents[4 << 16], yarr_entries[24 << 16];
   // Each process has its own.
   ByPage card_ages;
-  char dangling_visits[2 << 18];
+  char dangling_visits[2 << 18], live_rows[5 << 16];
 };
 constexpr u64 LARGE_TABLES = IMAGE - SEGMENT - sizeof(LargeTables);
 static_assert(LARGE_TABLES % SEGMENT == 0);

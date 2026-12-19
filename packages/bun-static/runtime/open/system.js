@@ -69,7 +69,7 @@ function knownModule(name) {
 }
 __native(__module, name => {
   "use generic";
-  return $fold(builtinModule, name) ?? knownModule(name) ?? engine("load", name);
+  return $fold(builtinModule, name) ?? knownModule(name) ?? loadInEngine(name);
 });
 const importModule = (name, options) =>
   typeof name === "string" && knownModule(name) ? Promise.resolve(namespaceOf(name)) : engine("import", name, options);

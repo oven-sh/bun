@@ -19,7 +19,7 @@ function keepImport(o, key) {
 const imported = (o, key) => (o.$$imports && key in o.$$imports ? o.$$imports : o)[key];
 __native(__module, name => {
   "use generic";
-  return $fold(builtinModule, name) ?? MODULES[name] ?? engine("load", name);
+  return $fold(builtinModule, name) ?? MODULES[name] ?? loadInEngine(name);
 });
 /** The linker's code of a pattern is a copy of this. */
 const NO_CODE = new Int32Array(0);

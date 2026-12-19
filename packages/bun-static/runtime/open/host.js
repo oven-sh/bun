@@ -644,9 +644,18 @@ const modulesByName = () =>
     null,
   ));
 const spelledModule = name => $fold(modulesByName)[textOnly(name)];
+/** That package adds its exports to the engine's class, which this tier does not look at. */
+const loadInEngine = __spells(/["'`]abort-controller["'`]/)
+  ? name => {
+      const module = engine("load", name);
+      if (name === "abort-controller" && !module.default)
+        Object.assign(module, { AbortSignal, AbortController: module, default: module });
+      return module;
+    }
+  : name => engine("load", name);
 __native(__module, name => {
   "use generic";
-  return $fold(builtinModule, name) ?? spelledModule(name) ?? engine("load", name);
+  return $fold(builtinModule, name) ?? spelledModule(name) ?? loadInEngine(name);
 });
 for (const key of ["resolve", "cache", "main", "extensions"])
   __native(Object.getOwnPropertyDescriptor(__module, key).get, () => engine("require")[key]);

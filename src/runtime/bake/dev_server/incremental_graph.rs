@@ -110,8 +110,10 @@ impl Content {
 
 #[derive(Copy, Clone, Eq, PartialEq)]
 enum BuildState {
-    /// The next bundle that reaches the file must build it.
+    /// The next bundle that reaches the file must build it. Output that is the same stays out of the hot update.
     Stale,
+    /// Stale because the watcher reported the file. Its output goes into the hot update also when it is the same.
+    SourceChanged,
     /// Stale, and the failure can be looked up in `Graphs::bundling_failures`.
     Failed,
     Built,
@@ -443,6 +445,13 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
         let file = &mut self.bundled_files.values_mut()[index];
         if !file.is_stale() {
             file.state = BuildState::Stale;
+        }
+    }
+
+    fn mark_source_changed(&mut self, index: usize) {
+        let file = &mut self.bundled_files.values_mut()[index];
+        if !file.failed() {
+            file.state = BuildState::SourceChanged;
         }
     }
 
@@ -799,12 +808,12 @@ impl DevServer {
         if let ReceiveChunkContent::Js { code, .. } = &content {
             file.set_code(code);
         }
-        let existing = &*file;
-        // Bundled again only because an importer was, with the same output. A stale file always goes in.
-        if !existing.is_stale()
-            && existing.is_hmr_root == ctx.server_to_client_bitset.is_set(index.get() as usize)
-            && js_content_is_unchanged(existing, ctx, index, &content)
+        // Bundled again with the same output, and not because the watcher reported it or it had failed.
+        if matches!(file.state, BuildState::Built | BuildState::Stale)
+            && file.is_hmr_root == ctx.server_to_client_bitset.is_set(index.get() as usize)
+            && js_content_is_unchanged(file, ctx, index, &content)
         {
+            file.state = BuildState::Built;
             graph.unchanged_files.push(file_index);
             graph.push_chunk_part(ctx, file_index);
             return;
@@ -817,7 +826,7 @@ impl DevServer {
             html_route_bundle_index,
             is_special_framework_file,
             ..
-        } = *existing;
+        } = *file;
 
         if state == BuildState::Failed {
             let owner = serialized_failure::OwnerPacked::new(Side::Client, file_index.get());
@@ -1823,7 +1832,7 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
             let Some(index) = self.bundled_files.get_index(path) else {
                 continue;
             };
-            self.mark_stale(index);
+            self.mark_source_changed(index);
             // Store the graph-owned key, not the incoming `path` (which may be
             // freed before `entry_points` is consumed).
             let owned_path = &self.bundled_files.keys()[index];
@@ -1845,7 +1854,7 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
                                 self.bundled_files.values()[dep.get() as usize].content,
                                 Content::CssRoot(_),
                             ) {
-                                self.mark_stale(dep.get() as usize);
+                                self.mark_source_changed(dep.get() as usize);
                                 let k = &self.bundled_files.keys()[dep.get() as usize];
                                 entry_points.append_css(k);
                             }
@@ -1861,7 +1870,7 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
                                 continue;
                             }
                             let dep = entry.dependency;
-                            self.mark_stale(dep.get() as usize);
+                            self.mark_source_changed(dep.get() as usize);
                             let k = &self.bundled_files.keys()[dep.get() as usize];
                             if matches!(
                                 self.bundled_files.values()[dep.get() as usize].content,

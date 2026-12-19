@@ -1228,6 +1228,123 @@ const separateSSRGraph = { ...minimalFramework.serverComponents!, separateSSRGra
     },
   });
 }
+// A request for a page whose build failed builds every file of the page again. A module with the same
+// output stays out of the hot update.
+// https://github.com/oven-sh/bun/issues/51235
+{
+  const page = (n: number) => `
+    console.log("page ${n}");
+    import.meta.hot.accept();
+  `;
+  const broken = `export const version = ;`;
+  const error = "page.ts:1:24: error: Unexpected ;";
+  const files = {
+    "bunfig.toml": `
+      [serve.static]
+      plugins = ["./plugin.ts"]
+    `,
+    // Records each load of a.ts in a file outside the watched directory.
+    "plugin.ts": `
+      import { appendFileSync } from "node:fs";
+      export default {
+        name: "record-loads",
+        setup(build) {
+          build.onLoad({ filter: /[\\\\/]a[.]ts$/ }, () => {
+            appendFileSync(import.meta.dir + ".loads", "a");
+          });
+        },
+      };
+    `,
+    "index.html": emptyHtmlFile({ scripts: ["entry.ts"] }),
+    "entry.ts": `
+      import "./a";
+      import "./b";
+      import "./page";
+    `,
+    "a.ts": `console.log("a");`,
+    "b.ts": `console.log("b");`,
+    "page.ts": page(1),
+  };
+  const loadsOfA = (dev: Dev) => fs.readFileSync(dev.rootDir + ".loads", "utf8").length;
+  /** The modules of each hot update that `c` gets from now on. */
+  function hotUpdates(c: Client) {
+    const updates: string[][] = [];
+    c.on("hmr-chunk", (chunk: string) => {
+      updates.push(Array.from(chunk.matchAll(/^  "(.+?)"(?:: \[|\()/gm), match => match[1]));
+    });
+    return updates;
+  }
+
+  devTest("a request for a page whose build failed sends no unchanged module to the open pages", {
+    files,
+    async test(dev) {
+      fs.rmSync(dev.rootDir + ".loads", { force: true });
+      await using c = await dev.client("/", { storeHotChunks: true });
+      await c.expectMessage("a", "b", "page 1");
+      const updates = hotUpdates(c);
+      await dev.write("page.ts", broken, { errors: [error] });
+      expect(loadsOfA(dev)).toBe(1);
+
+      // Each request builds the page again.
+      for (let requests = 1; requests <= 3; requests++) {
+        expect((await dev.fetch("/")).status).toBe(500);
+        expect(loadsOfA(dev)).toBe(1 + requests);
+      }
+
+      // The open page handles its messages in order: an update for a request would run "a" and "b" before "page 2".
+      await dev.write("page.ts", page(2));
+      await c.expectMessage("page 2");
+      expect(updates).toEqual([["page.ts"]]);
+
+      // The requests left no file to build again.
+      await dev.write("page.ts", page(3));
+      await c.expectMessage("page 3");
+      expect(updates).toEqual([["page.ts"], ["page.ts"]]);
+      expect(loadsOfA(dev)).toBe(4);
+    },
+  });
+
+  // The client of the harness cannot take this update: it has the page itself, for which a browser loads again.
+  devTest("a saved module is in the update of the build that a request for a failed page starts", {
+    files,
+    async test(dev) {
+      expect((await dev.fetch("/")).status).toBe(200);
+      await dev.write("page.ts", broken, { errors: null });
+
+      const socket = new WebSocket(dev.baseUrl + "/_bun/hmr");
+      socket.binaryType = "arraybuffer";
+      const subscribed = Promise.withResolvers<void>();
+      const updates: string[][] = [];
+      let onUpdate = () => {};
+      socket.onmessage = ({ data }) => {
+        const text = new TextDecoder().decode(data);
+        if (text[0] === "V") {
+          socket.send("she");
+          subscribed.resolve();
+        }
+        if (text[0] !== "u") return;
+        updates.push(Array.from(text.matchAll(/^  "(.+?)"(?:: \[|\()/gm), match => match[1]));
+        onUpdate();
+      };
+      await subscribed.promise;
+      try {
+        // The batch holds the build for the watcher back, so that a request builds the page first. Each build sends
+        // one update.
+        await using _batch = await dev.batchChanges({ errors: null });
+        await dev.writeNoChanges("a.ts");
+        let update: string[];
+        do {
+          expect((await dev.fetch("/")).status).toBe(500);
+          if (updates.length === 0) await new Promise<void>(resolve => (onUpdate = resolve));
+          update = updates.shift()!;
+          expect(update).not.toContain("b.ts");
+        } while (!update.includes("a.ts")); // until the watcher has reported a.ts
+      } finally {
+        socket.close();
+      }
+    },
+  });
+}
 // An edit to a server file bundles its stylesheets again, for the server graph.
 {
   const framework = {

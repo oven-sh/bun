@@ -539,6 +539,9 @@ pub(crate) struct DevServer {
     pub(crate) emit_memory_visualizer_events: u32,
     pub(crate) memory_visualizer_timer: OwnedTimer,
 
+    /// When false, a request for a route whose build failed builds again every file that the route reaches:
+    /// a bug in the watcher or in the incremental build could keep the error of a file that is fixed.
+    /// False in release builds, true in debug builds. `BUN_ASSUME_PERFECT_INCREMENTAL` sets it.
     pub(crate) assume_perfect_incremental_bundling: bool,
 
     /// If true, console logs from the browser will be echoed to the server console.

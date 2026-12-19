@@ -921,8 +921,8 @@ declare module "bun" {
       /**
        * Called when an error is thrown during request handling
        *
-       * Not called for a response body that fails after the status line was
-       * sent. See {@link onBodyError}.
+       * Not called for a streamed response body that fails after the status
+       * and headers are committed. See {@link onBodyError}.
        * @param error The error that was thrown
        * @returns A response to send to the client
        *
@@ -936,20 +936,21 @@ declare module "bun" {
       error?: (this: Server<WebSocketData>, error: ErrorLike) => Response | Promise<Response> | void | Promise<void>;
 
       /**
-       * Called when a response body fails after the status line was sent, for
-       * example when a `ReadableStream` body errors or the upstream of a
-       * proxied `fetch()` body closes early.
+       * Called when a streamed response body fails after Bun has committed
+       * the status and headers, for example when a `ReadableStream` body
+       * errors or the upstream of a proxied `fetch()` body closes early.
        *
-       * The response can no longer change. Bun closes the connection without
-       * completing the body, and {@link error} is not called.
+       * The response can no longer change. Bun closes the connection (or
+       * resets the HTTP/2 or HTTP/3 stream) without completing the body, and
+       * {@link error} is not called.
        *
        * Without this handler, Bun prints the error to stderr. With it, Bun
        * prints nothing and the handler owns the report. The return value is
        * ignored. If the handler throws, or returns a promise that rejects, Bun
-       * prints that error.
+       * prints that error and then the body error.
        *
-       * Not called when the client aborts the request, or when the body fails
-       * with `undefined` or `null`.
+       * Not called when the client aborts the request, when the body fails
+       * with `undefined` or `null`, or for a `Bun.file()` body.
        * @param error The error that the body failed with
        *
        * @example
@@ -959,7 +960,7 @@ declare module "bun" {
        * }
        * ```
        */
-      onBodyError?: (this: Server<WebSocketData>, error: ErrorLike) => void | Promise<void>;
+      onBodyError?: ((this: Server<WebSocketData>, error: ErrorLike) => void | Promise<void>) | undefined;
 
       /**
        * Uniquely identify a server instance with an ID

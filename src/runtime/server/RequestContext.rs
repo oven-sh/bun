@@ -2677,6 +2677,8 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                     server_js,
                     hook,
                     err,
+                    // The error page below prints `err` whatever the hook does.
+                    if error_page { JSValue::UNDEFINED } else { err },
                 )
             });
         if !error_page {
@@ -2686,12 +2688,9 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             return false;
         }
 
+        // The printer is what lists the exceptions for the page, so this arm prints with a hook too.
         let mut exception_list: jsc::ExceptionList = Vec::new();
-        if taken {
-            list_exceptions_without_printing(vm, err, &mut exception_list);
-        } else {
-            vm.run_error_handler(err, Some(&mut exception_list));
-        }
+        vm.run_error_handler(err, Some(&mut exception_list));
         if self.is_aborted_or_ended() {
             return false;
         }
@@ -3917,7 +3916,10 @@ enum CommittedResponse {
 
 /// Calls the server's `onBodyError` with `err`. `false`: the hook failed (it
 /// threw, or returned a rejected promise), that failure is printed, and the
-/// caller still has to report `err`.
+/// caller still has to report `err`. A hook that returns a pending promise has
+/// taken `err`; if the promise rejects, the reaction prints the reason and
+/// then `unreported` (`err`, or `undefined` when the caller prints `err`
+/// regardless).
 ///
 /// No microtask checkpoint on the way out: a proxied `fetch()` body arrives
 /// here under `FetchTasklet`'s progress lock, and the task that holds it
@@ -3931,6 +3933,7 @@ fn offer_body_error(
     server_js: JSValue,
     hook: JSValue,
     err: JSValue,
+    unreported: JSValue,
 ) -> bool {
     if global.has_exception() {
         return false;
@@ -3964,43 +3967,27 @@ fn offer_body_error(
                 Bun__HTTPRequestContext__onBodyErrorHookFulfilled as ON_FULFILLED,
                 Bun__HTTPRequestContext__onBodyErrorHookRejected as ON_REJECTED,
             };
-            result.then2(global, JSValue::UNDEFINED, ON_FULFILLED, ON_REJECTED);
+            result.then2(global, unreported, ON_FULFILLED, ON_REJECTED);
             true
         }
     }
 }
 
-pub(crate) fn on_body_error_hook_fulfilled(_: &mut JsScope<'_>, _: JsLocal<'_>) {}
+pub(crate) fn on_body_error_hook_fulfilled(_: &mut JsScope<'_>, _: JsLocal<'_>, _: JsLocal<'_>) {}
 
-/// An `onBodyError` that fails after it returned is printed like one that throws. Left alone, the
-/// rejection would be an `unhandledRejection`, which by default ends the process.
-pub(crate) fn on_body_error_hook_rejected(cx: &mut JsScope<'_>, reason: JsLocal<'_>) {
-    cx.global().bun_vm().run_error_handler(reason.to_js(), None);
-}
-
-/// What `run_error_handler` adds to `list` for `err`, with nothing printed.
-#[cold]
-#[inline(never)] // Once, not once for each kind of `RequestContext`.
-fn list_exceptions_without_printing(
-    vm: &jsc::VirtualMachine,
-    err: JSValue,
-    list: &mut jsc::ExceptionList,
+/// An `onBodyError` that fails after it returned is reported like one that throws: its error is
+/// printed, then the body error it had taken. Left alone, the rejection would be an
+/// `unhandledRejection`, which by default ends the process.
+pub(crate) fn on_body_error_hook_rejected(
+    cx: &mut JsScope<'_>,
+    reason: JsLocal<'_>,
+    unreported: JsLocal<'_>,
 ) {
-    let global = vm.global();
-    let mut discard = bun_io::DiscardingWriter::new();
-    let mut formatter = jsc::console_object::Formatter::new(global);
-    vm.print_errorlike_object(
-        err,
-        None,
-        Some(list),
-        &mut formatter,
-        &mut discard,
-        false,
-        false,
-    );
-    // Without side effects the printer leaves what a getter of `err` threw.
-    if global.has_exception() {
-        global.clear_exception();
+    let vm = cx.global().bun_vm();
+    vm.run_error_handler(reason.to_js(), None);
+    let unreported = unreported.to_js();
+    if !unreported.is_empty_or_undefined_or_null() {
+        vm.run_error_handler(unreported, None);
     }
 }
 

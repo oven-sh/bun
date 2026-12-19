@@ -60,9 +60,9 @@ Bun.serve({
 
 ### Errors after the response starts
 
-A streamed response body can fail after Bun sent the status line and headers. Examples are a `ReadableStream` that errors, an async iterable that throws, and a proxied `fetch()` body whose upstream closes early. The response can no longer change, so Bun does not call `error`. Bun closes the connection without completing the body, and the client sees a cut response.
+A streamed response body can fail after Bun has committed the status and headers of the response. The response can no longer change, so Bun does not call `error`. Bun closes the connection without completing the body. On HTTP/2 and HTTP/3, Bun resets only the stream of that request. If the body fails before Bun flushed anything, the client receives no response at all.
 
-By default, Bun prints the error to stderr in both modes. To log it yourself, implement `onBodyError`. Bun then prints nothing.
+By default, Bun prints the error to stderr in both modes. To report it yourself, implement `onBodyError`. Bun then prints nothing.
 
 ```ts
 Bun.serve({
@@ -82,8 +82,20 @@ Bun.serve({
 });
 ```
 
+Bun calls `onBodyError` for these bodies:
+
+- a `ReadableStream`, including a `type: "direct"` stream and a stream that went through `pipeThrough()` or `tee()`
+- an async iterable
+- the body of a `fetch()` response
+- the output of `HTMLRewriter`
+- an S3 file stream
+
+`onBodyError` has these limits:
+
 - The return value is ignored. `onBodyError` cannot send a response.
-- If `onBodyError` throws, or returns a promise that rejects, Bun prints that error. When it fails before it returns, Bun also prints the body error.
+- If `onBodyError` throws, or returns a promise that rejects, Bun prints that error and then the body error.
 - Bun does not call `onBodyError` when the client aborts the request, or when the body fails with `undefined` or `null`.
+- A `Bun.file()` body that fails while Bun sends it is not reported, with or without `onBodyError`.
+- When the development server appends its error page to the response, Bun also prints the error.
 
 <Info>[Learn more about debugging in Bun](/runtime/debugger)</Info>

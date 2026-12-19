@@ -25,6 +25,7 @@ mod fs_full;
 mod import_meta_glob;
 pub mod node_fallbacks;
 pub mod package_json;
+mod tsconfig_extends;
 pub mod tsconfig_json;
 
 pub use error::Error;

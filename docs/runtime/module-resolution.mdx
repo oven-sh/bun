@@ -331,6 +331,14 @@ Bun supports import path re-mapping through TypeScript's [`compilerOptions.paths
 }
 ```
 
+A `tsconfig.json` inherits `paths` and its other options through [`extends`](https://www.typescriptlang.org/tsconfig#extends), which takes a path, a package, or an array of them. If a base config is missing, Bun continues without it.
+
+A base that you name by a package, in an array, or without `.json` differs from `tsc` in these ways:
+
+- Its `baseUrl` only says where `paths` start, except your own that begin with `./` or `../`. It doesn't resolve other imports, and neither does a `"*"` in its `paths`.
+- Its `emitDecoratorMetadata` doesn't apply if you set `experimentalDecorators` yourself. Set both or neither.
+- Its `"jsx": "react"` doesn't apply.
+
 Your `paths` also apply to the imports of a dependency that has no `tsconfig.json` of its own. There, an installed package goes before one of your files that only `baseUrl` or the `"*"` pattern matches.
 
 Bun also supports [Node.js-style subpath imports](https://nodejs.org/api/packages.html#subpath-imports) in `package.json`, where mapped paths must start with `#`. TypeScript and editors resolve these too, and you can use both mechanisms together.

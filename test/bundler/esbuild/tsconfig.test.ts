@@ -1219,6 +1219,71 @@ describe("bundler", () => {
   });
 
   describe.concurrent("tsconfig/Extends", () => {
+    const shared = options({
+      experimentalDecorators: true,
+      useDefineForClassFields: false,
+      jsxImportSource: "preact",
+      paths: { "@/*": ["${configDir}/src/*"] },
+    });
+    const other = options({ experimentalDecorators: false, jsxImportSource: "react", paths: {} });
+    // prettier-ignore
+    test.each([
+      ["a path without .json", "./base", { "base.json": shared, "base/tsconfig.json": other }],
+      ["a path without ./", "config/base.json", { "config/base.json": shared }],
+      ["an array, where the last wins", ["./other.json", "./missing", 1, "./base.json"], { "base.json": shared, "other.json": other }],
+      ["an array with a common base", ["./a", "./b"], { "a.json": { extends: "./base", ...other }, "b.json": { extends: "./base" }, "base.json": shared }],
+      ["the same base many times", Array(100).fill("./base"), { "base.json": shared }],
+      ["a cycle", "./base", { "base.json": { extends: [".", "./base"], ...shared } }],
+      ["a package", "pkg", { "node_modules/pkg/tsconfig.json": shared }],
+      ["a file of a package", "@repo/pkg/base.json", { "node_modules/@repo/pkg/base.json": shared }],
+      ["a file of a package that extends another", "pkg/app", { "node_modules/pkg/app.json": { extends: "./base" }, "node_modules/pkg/base.json": shared }],
+      [`the "tsconfig" of a package`, "pkg", { "node_modules/pkg/package.json": { tsconfig: "base.json" }, "node_modules/pkg/base.json": shared, "node_modules/pkg/tsconfig.json": other }],
+      [`the "exports" of a package`, "pkg/base", { "node_modules/pkg/package.json": { exports: { "./*": { import: "./*.json", require: "./src/*.json" } } }, "node_modules/pkg/src/base.json": shared, "node_modules/pkg/base.json": other }],
+      [`its own "exports"`, "self/base", { "package.json": { name: "self", exports: { "./base": "./base.json" } }, "base.json": shared }],
+      [`its own "imports"`, "#base", { "package.json": { imports: { "#base": "./base.json" } }, "base.json": shared }],
+      ["a dependency of a linked package", "pkg", { "node_modules/pkg": { linkTo: "../store/node_modules/pkg" }, "store/node_modules/pkg/tsconfig.json": { extends: "dep" }, "store/node_modules/dep/tsconfig.json": shared }],
+    ])("follows %s", async (_, name, others) => {
+      const files = { "entry.ts": `import "@/a";`, "src/a.tsx": printsSettings, "tsconfig.json": { extends: name } };
+      expect(await expectOutput({ ...files, ...others, ...jsxPackages }, ["experimental assign preact"])).toEqual([]);
+    });
+
+    test.each([
+      [{ paths: { "@/*": ["./lib/*"] } }, {}, "src/lib"],
+      [{}, { paths: { "@/*": ["lib/*"] } }, "src/lib"],
+      [{}, { paths: { "@/*": ["./lib/*"] } }, "lib"],
+      [{ paths: { "@/*": ["lib/*"] } }, { baseUrl: "." }, "lib"],
+    ])("a shared base with a baseUrl and %j, then %j", async (base, derived, expected) => {
+      const files = {
+        "entry.ts": `import "@/a";`,
+        "tsconfig.json": { extends: "./base", ...options(derived) },
+        "base.json": options({ baseUrl: "src", ...base }),
+        "src/lib/a.ts": `console.log("src/lib");`,
+        "lib/a.ts": `console.log("lib");`,
+      };
+      expect(await expectOutput(files, [expected])).toEqual([]);
+    });
+
+    test("an option that is null is not inherited", async () => {
+      const files = {
+        "entry.tsx": printsSettings,
+        "tsconfig.json": { extends: "./base", ...options({ experimentalDecorators: null, jsxImportSource: null }) },
+        "base.json": shared,
+      };
+      await expectOutput({ ...files, ...jsxPackages }, ["standard assign react"]);
+    });
+
+    test("a shared base loses to Bun.build in a module from memory", async () => {
+      using dir = createProject({ "override.json": { extends: "./base" }, "base.json": shared });
+      const build = await Bun.build({
+        entrypoints: ["/entry.tsx"],
+        files: { "/entry.tsx": `console.log(<a />);` },
+        tsconfig: join(String(dir), "override.json"),
+        jsx: { importSource: "mine" },
+        packages: "external",
+      });
+      expect(await build.outputs[0].text()).toContain(`from "mine/jsx-`);
+    });
+
     test.each([
       [["./base.json"], { baseUrl: "." }],
       ["./base", { baseUrl: "." }],
@@ -1340,10 +1405,10 @@ describe("bundler", () => {
     });
 
     test.each([
-      ["shared", {}, "standard"],
-      ["./base", {}, "standard"],
-      [["./decorators.json", "./metadata.json"], {}, "standard"],
-      [["./metadata.json", "./decorators.json"], {}, "standard"],
+      ["shared", {}, "metadata"],
+      ["./base", {}, "metadata"],
+      [["./decorators.json", "./metadata.json"], {}, "metadata"],
+      [["./metadata.json", "./decorators.json"], {}, "metadata"],
       ["./metadata", { experimentalDecorators: true }, "experimental"],
       ["./middle.json", { experimentalDecorators: true }, "experimental"],
       ["./array.json", { experimentalDecorators: true }, "experimental"],

@@ -135,7 +135,8 @@ use crate::esm_failure::EsmFailure;
 use crate::fs as Fs;
 use crate::node_fallbacks as NodeFallbackModules;
 use crate::package_json::{ESModule, Package, PackageJSON};
-use crate::tsconfig_json::{StatedJsx, TSConfigFile, TSConfigJSON};
+use crate::tsconfig_extends;
+use crate::tsconfig_json::{JsxFieldSet, StatedJsx, TSConfigFile, TSConfigJSON};
 
 pub use crate::data_url::DataURL;
 pub use crate::dir_info as DirInfo;
@@ -3924,15 +3925,20 @@ impl<'a> Resolver<'a> {
         // Since tsconfig.json is cached permanently, in our DirEntries cache
         // we must use the global allocator
         let contents = crate::cache::Fs::read_file_and_close(file, dirname_fd)?;
-        Ok(self.parse_tsconfig_contents(file, contents))
+        Ok(self.parse_tsconfig_contents(file, contents, &[]))
     }
 
-    fn parse_tsconfig_contents(&mut self, file: &[u8], contents: Vec<u8>) -> Option<TSConfigFile> {
+    fn parse_tsconfig_contents(
+        &mut self,
+        file: &[u8],
+        contents: Vec<u8>,
+        overriding: &[TSConfigFile],
+    ) -> Option<TSConfigFile> {
         // `TSConfigJSON` owns copies of every field, so the bytes drop with `source`.
         let source = bun_ast::Source::init_path_string_owned(file, contents);
         let file_dir = source.path.source_dir();
 
-        let result = TSConfigJSON::parse(self.log, &source, &mut self.caches.json);
+        let result = TSConfigJSON::parse(self.log, &source, overriding, &mut self.caches.json);
         // It tells sources apart by their addresses, which the next one can have.
         self.log.line_column_tracker.set(None);
         let mut parsed = result?;
@@ -5728,41 +5734,98 @@ impl<'a> Resolver<'a> {
         self.follow_tsconfig_extends(parsed_tsconfig)
     }
 
+    /// Appends `file` and its bases, each before those that it overrides. A file counts once.
+    fn push_tsconfig_with_bases(
+        &mut self,
+        mut file: TSConfigFile,
+        files: &mut Vec<TSConfigFile>,
+    ) -> crate::CrateResult<()> {
+        const MAX_EXTENDED_CONFIGS: usize = 64;
+        let index = files.len();
+        if index == MAX_EXTENDED_CONFIGS {
+            return Err(bun_core::bounded_array::OverflowError::Overflow.into());
+        }
+        let extends = core::mem::take(&mut file.extends);
+        files.push(file);
+        for name in extends.iter().rev() {
+            if let Some(base) = self.parse_base_tsconfig(&files[index], name, files)
+                && !(files.iter()).any(|it| it.config.abs_path == base.config.abs_path)
+            {
+                self.push_tsconfig_with_bases(base, files)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_base_tsconfig(
+        &mut self,
+        derived: &TSConfigFile,
+        name: &[u8],
+        overriding: &[TSConfigFile],
+    ) -> Option<TSConfigFile> {
+        let file_dir = bun_paths::dirname(&derived.config.abs_path)?;
+        let mut is_shared =
+            derived.is_shared || derived.extends_array || derived.config.is_inside_node_modules();
+        let mut path = resolve_keeping_sep(&[file_dir, name]);
+        if !tsconfig_extends::is_file(&path)
+            && let Some(found) = tsconfig_extends::find_base_config(file_dir, name)
+        {
+            (path, is_shared) = (found, true);
+        }
+        let contents = match crate::cache::Fs::read_file_and_close(&path, FD::INVALID) {
+            Ok(contents) => contents,
+            Err(err) => {
+                let _ = self.log.add_debug_fmt(
+                    None,
+                    bun_ast::Loc::EMPTY,
+                    format_args!(
+                        "{} loading tsconfig.json extends {}",
+                        bstr::BStr::new(err.name()),
+                        bun_core::fmt::quote(&path)
+                    ),
+                );
+                return None;
+            }
+        };
+        let _ignored = is_shared.then(|| self.log.set_for_scope(bun_ast::Log::init()));
+        let mut base = self.parse_tsconfig_contents(&path, contents, overriding)?;
+        base.is_shared = is_shared;
+        Some(base)
+    }
+
     fn follow_tsconfig_extends(
         &mut self,
         parsed_tsconfig: Option<TSConfigFile>,
     ) -> crate::CrateResult<Option<Box<TSConfigJSON>>> {
-        if let Some(mut current) = parsed_tsconfig {
-            // With `current`, a chain of up to 64 configs.
-            let mut parent_configs: BoundedArray<TSConfigFile, 63> = BoundedArray::default();
-            let mut has_base_url = current.states_base_url;
-            while !current.config.extends.is_empty() {
-                let config = &current.config;
-                let extended = resolve_keeping_sep(&[&config.abs_path, b"..", &config.extends]);
-                let parent_config_maybe = match self.parse_tsconfig(&extended, FD::INVALID) {
-                    Ok(v) => v,
-                    Err(err) => {
-                        let _ = self.log.add_debug_fmt(
-                            None,
-                            bun_ast::Loc::EMPTY,
-                            format_args!(
-                                "{} loading tsconfig.json extends {}",
-                                bstr::BStr::new(err.name()),
-                                bun_core::fmt::quote(&extended)
-                            ),
-                        );
-                        break;
-                    }
-                };
-                if let Some(parent_config) = parent_config_maybe {
-                    has_base_url |= parent_config.states_base_url;
-                    parent_configs.append(core::mem::replace(&mut current, parent_config))?;
-                } else {
-                    break;
+        if let Some(mut root) = parsed_tsconfig {
+            if root.config.is_inside_node_modules() {
+                root.extends.clear();
+            }
+            let mut parent_configs = Vec::new();
+            self.push_tsconfig_with_bases(root, &mut parent_configs)?;
+
+            if let Some(file) = parent_configs.iter().find(|it| it.config.has_base_url())
+                && file.is_shared
+            {
+                let base_url = file.config.base_url.clone();
+                for file in &mut parent_configs {
+                    file.start_paths_at(&base_url);
                 }
             }
+            let first_shared = parent_configs.partition_point(|it| !it.is_shared);
+            let (project, shared) = parent_configs.split_at_mut(first_shared);
+            for base in shared.iter_mut() {
+                base.give_way_to(project);
+            }
+            let jsx_flags_of = |files: &[TSConfigFile]| -> JsxFieldSet {
+                files.iter().flat_map(|it| it.config.jsx_flags).collect()
+            };
+            let shared_jsx_flags = jsx_flags_of(shared) - jsx_flags_of(project);
 
-            let mut merged_config = current.into_config(self.log, has_base_url);
+            let has_base_url = parent_configs.iter().any(|it| it.states_base_url);
+            let last = parent_configs.pop().expect("the root is in the list");
+            let mut merged_config = last.into_config(self.log, has_base_url);
+            merged_config.shared_jsx_flags = shared_jsx_flags;
             merged_config.jsx_files =
                 vec![(merged_config.abs_path.clone(), merged_config.jsx_flags)];
             // starting from the base config (end of the list)
@@ -5839,7 +5902,7 @@ impl<'a> Resolver<'a> {
         if let Some(raw) = &self.opts.tsconfig_raw {
             let path =
                 bun_paths::Path::from_parts(&[bun_core::top_level_dir(), b"<tsconfig.json>"]);
-            let parsed = self.parse_tsconfig_contents(&path, raw.to_vec());
+            let parsed = self.parse_tsconfig_contents(&path, raw.to_vec(), &[]);
             return self.follow_tsconfig_extends(parsed).ok().flatten();
         }
         let mut path = bun_paths::Path::from(self.opts.tsconfig_override.as_deref()?);

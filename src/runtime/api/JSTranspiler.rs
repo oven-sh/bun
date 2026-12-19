@@ -286,6 +286,7 @@ impl Config {
                             b"tsconfig.json",
                             &self.tsconfig_buf[..],
                         ),
+                        &[],
                         &mut t.resolver.caches.json,
                     )
                 });

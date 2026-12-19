@@ -3067,7 +3067,7 @@ declare module "bun" {
    * tsconfig.json options supported by Bun
    */
   interface TSConfig {
-    extends?: string;
+    extends?: string | string[];
     compilerOptions?: {
       paths?: Record<string, string[]>;
       baseUrl?: string;

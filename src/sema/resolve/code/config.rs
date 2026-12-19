@@ -2,6 +2,7 @@ use super::computed::{is_inside, split_after_last_slash};
 use super::search::{is_in_node_modules, join_unrooted};
 use super::*;
 use crate::atom::{Atom, Interner};
+use crate::config::extends_config_path;
 use crate::hir::{JsxPragmas, JsxRuntimePragma};
 use crate::resolve::{MemoKind, basename, parent_directory};
 use bun_core::identifier::is_identifier;
@@ -241,9 +242,33 @@ impl JsxFields {
     }
 }
 
+struct ConfigFile {
+    path: Vec<u8>,
+    config: ParsedConfig,
+    /// See `TSConfigFile::is_shared` of `bun_resolver`.
+    is_shared: bool,
+}
+
+impl ConfigFile {
+    /// Follows `TSConfigFile::start_paths_at` of `bun_resolver`.
+    fn start_paths_at(&mut self, base_url: &[u8]) {
+        for path in self
+            .config
+            .paths
+            .iter_mut()
+            .flatten()
+            .flat_map(|it| &mut it.1)
+        {
+            if self.is_shared || !is_relative_or_rooted(path) {
+                *path = join(base_url, path);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct ParsedConfig {
-    extends: Option<Vec<u8>>,
+    extends: Option<Json>,
     base_url: Option<Vec<u8>>,
     states_base_url: bool,
     paths: Option<Paths>,
@@ -252,43 +277,54 @@ struct ParsedConfig {
     emits_decorator_metadata: Option<bool>,
     experimental_decorators: Option<bool>,
     use_define_for_class_fields: Option<bool>,
+    cleared_options: Vec<Vec<u8>>,
     has_compiler_options: bool,
 }
 
 impl ParsedConfig {
-    fn parse(path: &[u8], json: &Json) -> ParsedConfig {
-        let config_dir = parent_directory(path);
-        let extends = string_entry(json, b"extends")
-            .filter(|text| !text.is_empty() && !is_in_node_modules(config_dir))
-            .map(|text| join(config_dir, text));
+    /// `overriding`: the files that go before this one in an "extends" chain, from the one that starts it.
+    fn parse(path: &[u8], json: &Json, overriding: &[ConfigFile]) -> ParsedConfig {
+        let config_dir = parent_directory(overriding.first().map_or(path, |root| &root.path));
+        let file_dir = parent_directory(path);
+        let extends = get_first(json, b"extends").cloned();
         let Some(options) = get_first(json, b"compilerOptions") else {
             return ParsedConfig {
                 extends,
                 ..ParsedConfig::default()
             };
         };
+        let is_cleared = |key: &Vec<u8>| {
+            overriding
+                .iter()
+                .any(|it| it.config.cleared_options.contains(key))
+        };
+        let entries = options.as_object().unwrap_or_default().iter();
+        let (cleared, stated): (Vec<_>, Vec<_>) =
+            (entries.filter(|it| !is_cleared(&it.0)).cloned())
+                .partition(|it| matches!(it.1, Json::Null));
+        let options = &Json::Object(stated);
         let written_base_url = string_entry(options, b"baseUrl");
         let base_url = written_base_url
             .map(|text| replace_config_dir(text, config_dir))
             .filter(|text| !text.is_empty())
-            .map(|text| join(config_dir, &text));
+            .map(|text| join(file_dir, &text));
         let paths = get_first(options, b"paths").and_then(Json::as_object);
         ParsedConfig {
             extends,
             paths: paths.map(|entries| parse_paths(entries, config_dir)),
-            paths_directory: config_dir.to_vec(),
+            paths_directory: file_dir.to_vec(),
             base_url,
             states_base_url: written_base_url.is_some(),
             jsx: JsxFields::parse(options),
             emits_decorator_metadata: bool_entry(options, b"emitDecoratorMetadata"),
             experimental_decorators: bool_entry(options, b"experimentalDecorators"),
             use_define_for_class_fields: bool_entry(options, b"useDefineForClassFields"),
+            cleared_options: cleared.into_iter().map(|it| it.0).collect(),
             has_compiler_options: true,
         }
     }
 
     fn inherit(&mut self, parent: ParsedConfig) {
-        self.extends = parent.extends;
         self.base_url = self.base_url.take().or(parent.base_url);
         self.states_base_url |= parent.states_base_url;
         if self.paths.is_none() {
@@ -304,6 +340,18 @@ impl ParsedConfig {
             .or(parent.experimental_decorators);
         let use_define = parent.use_define_for_class_fields;
         self.use_define_for_class_fields = self.use_define_for_class_fields.or(use_define);
+    }
+
+    /// Follows `TSConfigFile::give_way_to` of `bun_resolver`.
+    fn give_way_to(&mut self, project: &ParsedConfig) {
+        self.base_url = None;
+        if let Some(paths) = &mut self.paths {
+            paths.retain(|it| it.0 != b"*");
+        }
+        if project.experimental_decorators.is_some() {
+            self.emits_decorator_metadata = None;
+        }
+        self.jsx.runtime.take_if(|it| *it == JsxRuntime::Classic);
     }
 
     fn apply_base_url_to_paths(&mut self) {
@@ -404,7 +452,10 @@ impl<'h> Resolver<'h> {
             .take_while(|&ancestor| basename(ancestor) != b"node_modules")
             .map(|ancestor| inside(ancestor, b"package.json"))
             .filter(|path| self.is_file(path))
-            .find_map(|path| self.read_config(&path).filter(|it| it.has_compiler_options));
+            .find_map(|path| {
+                self.read_config(&path, &[])
+                    .filter(|it| it.has_compiler_options)
+            });
         let stated = stated.unwrap_or_default();
         let options = self.code_options();
         let is_development = (options.forced_jsx_development)
@@ -488,46 +539,95 @@ impl<'h> Resolver<'h> {
             if options.jsx_stated == JsxStated::default() || options.tsconfig_override.is_some() {
                 return Vec::new();
             }
-            let mut files = Vec::new();
-            let mut next =
+            let root =
                 ancestors(&options.working_directory).find_map(|it| self.find_config_file(it));
-            while let Some(path) = next.take().filter(|_| files.len() < MAX_EXTENDED_CONFIGS) {
-                next = self.read_config(&path).and_then(|it| it.extends);
-                files.push(path);
-            }
-            files
+            let files = root
+                .and_then(|root| self.read_with_bases(&root))
+                .unwrap_or_default();
+            files.into_iter().map(|it| it.path).collect()
         })
     }
 
     fn load_merged(&self, path: &[u8]) -> Option<ParsedConfig> {
-        let mut merged = self.read_to_merge(path)?;
-        let mut config_count = 1;
-        while let Some(parent) = merged.extends.take().and_then(|it| self.read_to_merge(&it)) {
-            if config_count == MAX_EXTENDED_CONFIGS {
-                return None;
+        let (mut merged, mut shared) = (ParsedConfig::default(), ParsedConfig::default());
+        let files = self.read_with_bases(path)?;
+        let shared_base_url = (files.iter().find(|it| it.config.base_url.is_some()))
+            .filter(|it| it.is_shared)
+            .and_then(|it| it.config.base_url.clone());
+        for mut file in files {
+            if let Some(base_url) = &shared_base_url {
+                file.start_paths_at(base_url);
             }
-            config_count += 1;
-            merged.inherit(parent);
+            // These are read as if they did not state what the program states.
+            if file.is_shared || self.project_config_files().contains(&file.path) {
+                let stated = self.code_options().jsx_stated;
+                stated.leave_out_of(&mut file.config.jsx);
+            }
+            if file.is_shared {
+                file.config.give_way_to(&merged);
+                shared.inherit(file.config);
+            } else {
+                merged.inherit(file.config);
+            }
         }
+        merged.inherit(shared);
         merged.apply_base_url_to_paths();
         Some(merged)
     }
 
-    /// `read_config`, where a file of the project is read as if it did not state what the program states.
-    fn read_to_merge(&self, path: &[u8]) -> Option<ParsedConfig> {
-        let mut config = self.read_config(path)?;
-        if self.project_config_files().iter().any(|it| it == path) {
-            let stated = self.code_options().jsx_stated;
-            stated.leave_out_of(&mut config.jsx);
+    fn read_with_bases(&self, path: &[u8]) -> Option<Vec<ConfigFile>> {
+        let mut config = self.read_config(path, &[])?;
+        if is_in_node_modules(parent_directory(path)) {
+            config.extends = None;
         }
-        Some(config)
+        let root = ConfigFile {
+            path: path.to_vec(),
+            config,
+            is_shared: false,
+        };
+        let mut files = Vec::new();
+        self.push_with_bases(root, &mut files)?;
+        Some(files)
     }
 
-    fn read_config(&self, path: &[u8]) -> Option<ParsedConfig> {
+    /// Follows `push_tsconfig_with_bases` of `bun_resolver`.
+    fn push_with_bases(&self, mut file: ConfigFile, files: &mut Vec<ConfigFile>) -> Option<()> {
+        if files.len() == MAX_EXTENDED_CONFIGS {
+            return None;
+        }
+        let extends = file.config.extends.take();
+        let array = extends.as_ref().and_then(Json::as_array);
+        let file_dir = parent_directory(&file.path).to_vec();
+        let are_shared = file.is_shared || array.is_some() || is_in_node_modules(&file_dir);
+        files.push(file);
+        for name in (array.unwrap_or(extends.as_slice()).iter().rev()).filter_map(Json::as_str) {
+            let exact = Some(join(&file_dir, name)).filter(|it| self.host.is_file(it));
+            let is_shared = are_shared || exact.is_none();
+            let find = || {
+                extends_config_path(self.host, &Session::new(), name, &file_dir, &mut Vec::new())
+            };
+            if let Some(path) = exact.or_else(find)
+                && !files.iter().any(|it| it.path == path)
+                && let Some(config) = self.read_config(&path, files)
+            {
+                self.push_with_bases(
+                    ConfigFile {
+                        path,
+                        config,
+                        is_shared,
+                    },
+                    files,
+                )?;
+            }
+        }
+        Some(())
+    }
+
+    fn read_config(&self, path: &[u8], overriding: &[ConfigFile]) -> Option<ParsedConfig> {
         let text = self.host.read(path)?;
         let arena = self.session.arena();
         let json = self.code_host().parse_runtime_tsconfig(arena, &text)?;
-        Some(ParsedConfig::parse(path, &json))
+        Some(ParsedConfig::parse(path, &json, overriding))
     }
 
     fn create_settings(&self, config: &ParsedConfig) -> &'h TranspileSettings {

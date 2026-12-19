@@ -1038,7 +1038,7 @@ impl PendingConfig {
 }
 
 /// `getExtendsConfigPath`
-fn extends_config_path(
+pub(crate) fn extends_config_path(
     host: &dyn Host,
     session: &Session,
     extended: &[u8],

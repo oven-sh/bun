@@ -175,7 +175,6 @@ pub struct TSConfigJSON {
     /// More info: https://github.com/microsoft/TypeScript/issues/31869
     pub(crate) base_url_for_paths: Box<[u8]>,
 
-    pub(crate) extends: Box<[u8]>,
     /// The verbatim values of "compilerOptions.paths". The keys are patterns to
     /// match and the values are arrays of fallback paths to search. Each key and
     /// each fallback path can optionally have a single "*" wildcard character.
@@ -187,6 +186,8 @@ pub struct TSConfigJSON {
 
     pub jsx: options::jsx::Pragma,
     pub(crate) jsx_flags: JsxFieldSet,
+    /// Those of `jsx_flags` that come from a file that is `TSConfigFile::is_shared`.
+    pub(crate) shared_jsx_flags: JsxFieldSet,
     /// This file and those it extends, each with the fields of `jsx_flags` that come from it.
     pub(crate) jsx_files: Vec<(Box<[u8]>, JsxFieldSet)>,
 
@@ -202,11 +203,48 @@ pub struct TSConfigJSON {
 /// One file of an "extends" chain. Its "paths" can rely on the "baseUrl" of another.
 pub struct TSConfigFile {
     pub(crate) config: Box<TSConfigJSON>,
+    pub(crate) extends: Vec<Box<[u8]>>,
+    pub(crate) extends_array: bool,
+    /// Reached through a package, an array or a path without ".json". Bun 1.5 ignores such a file.
+    pub(crate) is_shared: bool,
+    /// The options that are `null`, which are not inherited.
+    cleared_options: Vec<Box<[u8]>>,
     pub(crate) states_base_url: bool,
     warnings_without_base_url: bun_ast::Log,
 }
 
 impl TSConfigFile {
+    /// Takes out of a shared base what would break a `project` that runs without it.
+    pub(crate) fn give_way_to(&mut self, project: &[TSConfigFile]) {
+        let base = &mut *self.config;
+        // A catch-all hides packages: `"baseUrl": "."` leads "react" to the "react.json" beside the base.
+        base.base_url = Box::default();
+        base.paths.retain(|key, _| **key != *b"*");
+        // It would turn imports of types into real ones.
+        if project
+            .iter()
+            .any(|it| it.config.experimental_decorators.is_some())
+        {
+            base.emit_decorator_metadata = None;
+        }
+        // It would need an import of the factory in every file, also in dependencies.
+        if base.jsx.runtime == options::jsx::Runtime::Classic {
+            base.jsx_flags -= JsxField::Runtime;
+            base.jsx.runtime = options::jsx::Runtime::Automatic;
+        }
+    }
+
+    /// For the "baseUrl" of a shared base. It does not move the project's relative "paths", which work without it.
+    pub(crate) fn start_paths_at(&mut self, base_url: &[u8]) {
+        for path in self.config.paths.values_mut().iter_mut().flatten() {
+            if self.is_shared || !TSConfigJSON::is_relative_or_rooted(path) {
+                *path = crate::resolve_keeping_sep(&[base_url, path])
+                    .as_bytes()
+                    .into();
+            }
+        }
+    }
+
     /// For a file that is not merged with any other.
     pub fn alone(self, log: &bun_ast::Log) -> Box<TSConfigJSON> {
         let has_base_url = self.states_base_url;
@@ -219,7 +257,9 @@ impl TSConfigFile {
         chain_has_base_url: bool,
     ) -> Box<TSConfigJSON> {
         if !chain_has_base_url {
-            self.warnings_without_base_url.append_to(log);
+            if !self.is_shared {
+                self.warnings_without_base_url.append_to(log);
+            }
             self.config.paths.retain(|_, substitutions| {
                 substitutions.retain(|it| TSConfigJSON::is_relative_or_rooted(it));
                 !substitutions.is_empty()
@@ -241,10 +281,10 @@ impl Default for TSConfigJSON {
             abs_path: Box::default(),
             base_url: Box::default(),
             base_url_for_paths: Box::default(),
-            extends: Box::default(),
             paths: PathsMap::default(),
             jsx: options::jsx::Pragma::default(),
             jsx_flags: JsxFieldSet::empty(),
+            shared_jsx_flags: JsxFieldSet::empty(),
             jsx_files: Vec::new(),
             preserve_imports_not_used_as_values: Some(false),
             emit_decorator_metadata: None,
@@ -261,10 +301,10 @@ impl PartialEq for TSConfigJSON {
             abs_path,
             base_url,
             base_url_for_paths,
-            extends,
             paths,
             jsx,
             jsx_flags,
+            shared_jsx_flags,
             jsx_files,
             preserve_imports_not_used_as_values,
             emit_decorator_metadata,
@@ -275,11 +315,11 @@ impl PartialEq for TSConfigJSON {
         *abs_path == other.abs_path
             && *base_url == other.base_url
             && *base_url_for_paths == other.base_url_for_paths
-            && *extends == other.extends
             && paths.keys() == other.paths.keys()
             && paths.values() == other.paths.values()
             && *jsx == other.jsx
             && *jsx_flags == other.jsx_flags
+            && *shared_jsx_flags == other.shared_jsx_flags
             && *jsx_files == other.jsx_files
             && *preserve_imports_not_used_as_values == other.preserve_imports_not_used_as_values
             && *emit_decorator_metadata == other.emit_decorator_metadata
@@ -407,13 +447,13 @@ impl TSConfigJSON {
         self.merge_jsx_fields(current, self.jsx_flags)
     }
 
-    /// `merge_jsx`, where what a file of the project states gives way to `user`.
+    /// `merge_jsx`, where what a file of the project or a shared base states gives way to `user`.
     pub fn merge_jsx_under(
         &self,
         user: &StatedJsx,
         current: options::jsx::Pragma,
     ) -> options::jsx::Pragma {
-        let mut fields = self.jsx_flags;
+        let mut fields = self.jsx_flags - (self.shared_jsx_flags & user.fields);
         if let Some(project) = user.project
             && !fields.is_disjoint(user.fields)
         {
@@ -469,7 +509,7 @@ impl TSConfigJSON {
     // "${configDir}" with "./" and then convert it to an absolute path sometimes.
     // We convert it to an absolute path during module resolution, so we shouldn't need to do that here.
     // https://github.com/microsoft/TypeScript/blob/ef802b1e4ddaf8d6e61d6005614dd796520448f8/src/compiler/commandLineParser.ts#L3243-L3245
-    fn str_replacing_templates(input: Box<[u8]>, source: &bun_ast::Source) -> Box<[u8]> {
+    fn str_replacing_templates(input: Box<[u8]>, config_dir: &[u8]) -> Box<[u8]> {
         const TEMPLATE: &[u8] = b"${configDir}";
         let mut remaining: &[u8] = &input;
         let mut string_builder = bun_core::StringBuilder {
@@ -477,7 +517,6 @@ impl TSConfigJSON {
             cap: 0,
             ptr: None,
         };
-        let config_dir = source.path.source_dir();
 
         // There's only one template variable we support, so we can keep this simple for now.
         while let Some(index) = strings::index_of(remaining, TEMPLATE) {
@@ -509,10 +548,12 @@ impl TSConfigJSON {
         Box::from(&written[..len])
     }
 
+    /// `overriding`: the files that go before this one in an "extends" chain, from the one that starts it.
     #[inline(never)]
     pub fn parse(
         log: &bun_ast::Log,
         source: &bun_ast::Source,
+        overriding: &[TSConfigFile],
         json_cache: &mut JsonCache,
     ) -> Option<TSConfigFile> {
         bun_removable_features::removable_definition!(PackageFiles, Self::parse);
@@ -527,6 +568,10 @@ impl TSConfigJSON {
 
         let parsed = json_cache.parse_tsconfig(log, source)?;
         let json: bun_ast::Expr = parsed.root;
+        let config_dir = match overriding.first() {
+            Some(root) => crate::fs::Path::init(&root.config.abs_path).source_dir(),
+            None => source.path.source_dir(),
+        };
 
         bun_analytics::features::tsconfig.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
 
@@ -559,13 +604,19 @@ impl TSConfigJSON {
             }
         }
 
+        let mut extends = Vec::new();
         if let Some(extends_value) = extends_value {
-            if !source.path.is_node_module() {
-                if let Some(str) = extends_value.as_str() {
-                    result.extends = converted_spelling(str, from_portable_rooted).into();
-                }
-            }
+            let items = match extends_value.as_array() {
+                Some(array) => array.items(),
+                None => core::slice::from_ref(extends_value),
+            };
+            extends.extend(
+                (items.iter().filter_map(|it| it.as_str()))
+                    .filter(|it| !it.is_empty())
+                    .map(|it| converted_spelling(it, from_portable_rooted).into()),
+            );
         }
+        let mut cleared_options = Vec::new();
         let mut has_base_url = false;
         let warnings_without_base_url = bun_ast::Log::init();
         warnings_without_base_url.level.set(log.level.get());
@@ -592,6 +643,11 @@ impl TSConfigJSON {
                     let value = &property.value;
                     let loc = property.key_loc;
                     match property.key.slice() {
+                        key if (overriding.iter().flat_map(|it| &it.cleared_options))
+                            .any(|it| **it == *key) => {}
+                        key if matches!(value, bun_ast::E::JsonValue::Null) => {
+                            cleared_options.push(Box::from(key))
+                        }
                         b"baseUrl" if base_url_v.is_none() => base_url_v = Some(value),
                         b"emitDecoratorMetadata" if emit_decorator_metadata_v.is_none() => {
                             emit_decorator_metadata_v = Some(value)
@@ -628,7 +684,8 @@ impl TSConfigJSON {
             if let Some(base_url_prop) = base_url_v {
                 if let Some(base_url) = base_url_prop.as_str() {
                     let base_url = converted_spelling(base_url, from_portable_rooted);
-                    result.base_url = Self::str_replacing_templates(Box::from(base_url), source);
+                    result.base_url =
+                        Self::str_replacing_templates(Box::from(base_url), config_dir);
                     has_base_url = true;
                 }
             }
@@ -820,7 +877,7 @@ impl TSConfigJSON {
                                                 converted_spelling(str_, from_portable_rooted);
                                             let str = Self::str_replacing_templates(
                                                 Box::from(str_),
-                                                source,
+                                                config_dir,
                                             );
                                             // errdefer allocator.free(str) — handled by Drop.
                                             if Self::is_valid_tsconfig_path_pattern(
@@ -872,6 +929,10 @@ impl TSConfigJSON {
 
         Some(TSConfigFile {
             config: TSConfigJSON::new(result),
+            extends,
+            extends_array: extends_value.is_some_and(|it| it.as_array().is_some()),
+            is_shared: false,
+            cleared_options,
             states_base_url: has_base_url,
             warnings_without_base_url,
         })
@@ -1009,14 +1070,14 @@ mod tests {
 
     #[test]
     fn each_field_tells_two_configs_apart() {
-        let changes: [fn(&mut TSConfigJSON); 13] = [
+        let changes: [fn(&mut TSConfigJSON); _] = [
             |it| it.abs_path = Box::from(*b"a"),
             |it| it.base_url = Box::from(*b"a"),
             |it| it.base_url_for_paths = Box::from(*b"a"),
-            |it| it.extends = Box::from(*b"a"),
             |it| it.paths.put(Box::from(*b"a"), Vec::new()),
             |it| it.jsx.factory = vec![Box::from(*b"h")].into_boxed_slice().into(),
             |it| it.jsx_flags = JsxField::Factory.into(),
+            |it| it.shared_jsx_flags = JsxField::Factory.into(),
             |it| it.jsx_files.push(Default::default()),
             |it| it.preserve_imports_not_used_as_values = None,
             |it| it.emit_decorator_metadata = Some(true),

@@ -162,6 +162,9 @@ fn extends_inherits_unset_options() {
         /missing.json {"extends": "./none.json", "compilerOptions": {"paths": {"b": ["./b"]}}}
         /no-ending.json {"extends": "./base"}
         /list.json {"extends": ["./base.json"]}
+        /last-wins.json {"extends": ["./base.json", "./missing.json"]}
+        /package.config.json {"extends": "pkg/inherits"}
+        /null.json {"extends": "./base", "compilerOptions": {"paths": null}}
         /cycle.json {"extends": "./cycle-back.json"}
         /cycle-back.json {"extends": "./cycle.json"}
         /node_modules/pkg/inherits.json {"extends": "../../base.json"}
@@ -173,14 +176,43 @@ fn extends_inherits_unset_options() {
         ["/ignores.json", "@/*"],
         ["/rebases.json", "@/*"],
         ["/missing.json", "b"],
-        ["/no-ending.json", ""],
-        ["/list.json", ""],
-        ["/cycle.json", NO_CONFIG],
+        ["/no-ending.json", "@/*"],
+        ["/list.json", "@/*"],
+        ["/last-wins.json", "b"],
+        ["/package.config.json", "@/*"],
+        ["/null.json", ""],
+        ["/cycle.json", ""],
         ["/node_modules/pkg/inherits.json", ""],
     ];
     for [config, expected] in cases {
         assert_keys_of_paths(&host, &with_override(config), &[["/app", expected]]);
     }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn shared_base_gives_way_to_the_project() {
+    let host = create_host(
+        r#"
+        /node_modules/base/tsconfig.json {"compilerOptions": {"baseUrl": ".", "paths": {"*": ["./*"], "a": ["./a"]}, "emitDecoratorMetadata": true, "jsx": "react", "jsxImportSource": "preact"}}
+        /plain/tsconfig.json {"extends": "base"}
+        /own/tsconfig.json {"extends": "base", "compilerOptions": {"baseUrl": ".", "experimentalDecorators": true}}
+        /paths/tsconfig.json {"extends": "base", "compilerOptions": {"paths": {"b": ["./b", "b"]}}}
+        "#,
+    );
+    let plain = settings(&host, "/plain/a.tsx");
+    assert!(plain.emits_decorator_metadata);
+    assert_eq!(plain.jsx.runtime, JsxRuntime::Automatic);
+    assert_eq!(plain.jsx.import_source, b"preact");
+    assert!(!settings(&host, "/own/a.tsx").emits_decorator_metadata);
+    assert_keys_of_paths(&host, &bun_run(), &[["/plain", "a"], ["/own", "a"]]);
+    with_resolver(&host, &bun_run(), |resolver| {
+        let paths = resolver.enclosing_code_config(b"/paths").unwrap().paths;
+        assert_eq!(
+            text(&bstr::join(" ", paths[0].1)),
+            "/paths/b /node_modules/base/b"
+        );
+    });
 }
 
 #[test]

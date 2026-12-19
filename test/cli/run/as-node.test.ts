@@ -822,6 +822,33 @@ describe.concurrent("started as node", () => {
     expect(await node({}, ["-p", "-", "a"], "process.argv[2]")).toEqual({ stdout: "a\n", stderr: "", exitCode: 0 });
   });
 
+  const compileNote = `note: use "bun build --compile" to build a single-file executable\n`;
+  test.each([
+    [["--build-sea", "a.json"], "--build-sea", compileNote],
+    [["--experimental-sea-config=a.json"], "--experimental-sea-config", compileNote],
+    [["--build-snapshot"], "--build-snapshot", ""],
+    [["--build-snapshot-config", "a.json"], "--build-snapshot-config", ""],
+    [["--prof-process"], "--prof-process", ""],
+  ])("node %j fails and does not read stdin", async (args, name, note) => {
+    expect(await node({}, args, "process.exit(3)")).toEqual({
+      stdout: "",
+      stderr: `error: Bun does not support ${name}\n${note}`,
+      exitCode: 1,
+    });
+  });
+
+  test.each([
+    [["--snapshot-blob", "a.blob"], ""],
+    [["--build-snapshot", "a.js"], ""],
+    [["--build-snapshot", "-"], ""],
+    [["--build-snapshot", "-i"], ""],
+    [["--build-snapshot", "--no-build-snapshot"], ""],
+    [[], "--snapshot-blob=a.blob"],
+  ])("node %j with NODE_OPTIONS=%j runs the program", async (args, NODE_OPTIONS) => {
+    const source = "process.exit(3)\n";
+    expect(await node({ "a.js": source }, args, source, { NODE_OPTIONS })).toMatchObject({ stderr: "", exitCode: 3 });
+  });
+
   test("--v8-options lists the options and does not read stdin", async () => {
     const { stdout, ...rest } = await node({}, ["--v8-options"], "process.exit(3)");
     // As the v8flags package reads it.

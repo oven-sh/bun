@@ -1020,6 +1020,27 @@ pub(crate) fn print_v8_options() {
     }
 }
 
+/// With one of these, Node never runs a program from stdin or starts the REPL.
+#[cold]
+pub(crate) fn reject_unsupported_modes() {
+    for (name, builds_executable) in [
+        ("--build-sea", true),
+        ("--experimental-sea-config", true),
+        // Before the flag that it implies.
+        ("--build-snapshot-config", false),
+        ("--build-snapshot", false),
+        ("--prof-process", false),
+    ] {
+        if is_on_command_line(name) {
+            Output::err_generic("Bun does not support {}", (name,));
+            if builds_executable {
+                bun_core::note!("use \"bun build --compile\" to build a single-file executable");
+            }
+            Global::exit(1);
+        }
+    }
+}
+
 /// Whether V8 takes the flag, which is then not a mistake.
 fn is_v8_flag(arg: &[u8]) -> bool {
     let name = arg.strip_prefix(b"-").unwrap_or(arg);

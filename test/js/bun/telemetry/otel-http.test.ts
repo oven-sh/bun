@@ -2164,6 +2164,57 @@ test.each(["a channel of no interest", "undici:request:error"])(
   },
 );
 
+describe("fetch: the span has ended by the time the caller is rid of the body", () => {
+  const timeout = new DOMException("too slow", "TimeoutError");
+  type LetGo = (response: Response, controller: AbortController, more: () => void) => Promise<unknown>;
+  test.each<[string, LetGo, number, string | undefined]>([
+    ["body.cancel()", r => r.body!.cancel(), 0, undefined],
+    [
+      "break",
+      async r => {
+        for await (const _ of r.body!) break;
+      },
+      0,
+      undefined,
+    ],
+    ["abort()", (r, c) => [r.text(), c.abort()][0]!.catch(() => {}), 0, undefined],
+    ["abort() of a body that nobody reads", async (_, c) => c.abort(), 0, undefined],
+    ["a timeout", (r, c) => [r.text(), c.abort(timeout)][0]!.catch(() => {}), 2, "TimeoutError"],
+    [
+      "a timeout while a chunk is delivered",
+      (r, c, more) => {
+        const { promise, resolve } = Promise.withResolvers<void>();
+        const rewriter = new HTMLRewriter().on("b", { element: () => resolve(c.abort(timeout)) });
+        rewriter
+          .transform(r)
+          .text()
+          .catch(() => {});
+        more();
+        return promise;
+      },
+      2,
+      "TimeoutError",
+    ],
+  ])("%s", async (_, letGo, code, type) => {
+    let body!: ReadableStreamDefaultController;
+    using server = Bun.serve({
+      port: 0,
+      fetch: () => new Response(new ReadableStream({ start: c => (body = c).enqueue("<a>") })),
+    });
+    const controller = new AbortController();
+    const response = await fetch(server.url, { signal: controller.signal });
+    await letGo(response, controller, () => body.enqueue("<b>"));
+    await Bun.otel.forceFlush();
+    const ended = byName(spans, "bun.http.client");
+    await server.stop(true);
+    // The last update ends nothing twice.
+    expect(byName(await collect(2), "bun.http.client")).toEqual(ended);
+    expect(
+      ended.map(s => [s.attributes["http.response.status_code"], s.status.code, s.attributes["error.type"]]),
+    ).toEqual([[200, code, type]]);
+  });
+});
+
 test.each([undefined, "own=1"])(
   "fetch: a traceparent that a subscriber adds is not sent beside the one of the span (tracestate %p)",
   async tracestate => {

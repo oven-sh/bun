@@ -44,7 +44,7 @@ import type { Socket, SocketHandler, SocketListener } from "bun";
 import type { Server as NetServer, Socket as NetSocket, ServerOpts } from "node:net";
 const { kTimeout, getTimerDuration } = require("internal/timers");
 const { validateFunction, validateNumber, validatePort, validateBoolean, validateInt32, validateString, validateStringWithoutNullBytes } = require("internal/validators"); // prettier-ignore
-const { isIPv4, isIPv6, isIP } = require("internal/net/isIP");
+const { isIPv4, isIPv6, isIP, withoutZone, lacksZone } = require("internal/net/isIP");
 const {
   kAcceptedTLS,
   kArmHandshakeTimeout,
@@ -299,6 +299,8 @@ const usePsk = $bindgen("socket_body.bind.ts", "usePsk");
 const isNamedPipeSocket = $bindgen("socket_body.bind.ts", "isNamedPipeSocket");
 const httpConnectionOf = $bindgen("node_http_binding.bind.ts", "httpConnectionOf");
 const getBytesRead = $bindgen("socket_body.bind.ts", "getBytesRead");
+const getSockName = $bindgen("socket_body.bind.ts", "getSockName");
+const getPeerName = $bindgen("socket_body.bind.ts", "getPeerName");
 
 const bunTlsSymbol = Symbol.for("::buntls::");
 const bunSocketServerOptions = Symbol.for("::bunnetserveroptions::");
@@ -2468,6 +2470,11 @@ Socket.prototype._reset = function _reset() {
   return this.destroy();
 };
 
+// Node.js prints a link-local address of a socket with its zone. The getters of the handle print none, so `read` asks the kernel again.
+function withZone(address, read, handle) {
+  return lacksZone(address) ? (read(handle)?.address ?? address) : address;
+}
+
 Socket.prototype._getpeername = function () {
   if (!this._handle || this.connecting) {
     return this._peername || {};
@@ -2476,7 +2483,7 @@ Socket.prototype._getpeername = function () {
     if (!family) return {};
     this._peername = {
       family,
-      address: this._handle.remoteAddress,
+      address: withZone(this._handle.remoteAddress, getPeerName, this._handle),
       port: this._handle.remotePort,
     };
   }
@@ -2491,7 +2498,7 @@ Socket.prototype._getsockname = function () {
     if (!family) return {};
     this._sockname = {
       family,
-      address: this._handle.localAddress,
+      address: withZone(this._handle.localAddress, getSockName, this._handle),
       port: this._handle.localPort,
     };
   }
@@ -3546,6 +3553,8 @@ Server.prototype.address = function address() {
     const out = {};
     const err = this._handle.getsockname(out);
     if (err) throw new ErrnoException(err, "address");
+    // Node.js prints a link-local address with its zone, and the listener prints it so only when it is asked to.
+    if (lacksZone(out.address)) this._handle.getsockname(out, true);
     return out;
   }
   return null;
@@ -4084,7 +4093,8 @@ function onClusterConnection(err, clientHandle) {
   }
   const blockList = self.blockList;
   if (blockList) {
-    const remote = socket.remoteAddress;
+    // A rule names an address, and the zone of a link-local peer is no part of it.
+    const remote = withoutZone(socket.remoteAddress);
     const t = isIP(remote);
     if (t && blockList.check(remote, `ipv${t}`)) {
       // node's onconnection closes a blocked peer silently; 'drop' is for maxConnections only.

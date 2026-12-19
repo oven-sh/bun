@@ -57,7 +57,7 @@ const {
   validateUint32,
 } = require("internal/validators");
 
-const { isIP } = require("internal/net/isIP");
+const { isIP, lacksZone } = require("internal/net/isIP");
 
 const EventEmitter = require("node:events");
 
@@ -163,6 +163,14 @@ const getSockNameFn: (fd: number) => { address: string; port: number; family: st
   "udp_socket.bind.ts",
   "dgramGetSockNameFd",
 );
+type AddressInfo = { address: string; port: number; family: string };
+type ReadsName = (socket: $Node.UDPSocketHandle) => AddressInfo | undefined;
+const getZonedSockName = $bindgen("udp_socket.bind.ts", "getSockName") as ReadsName;
+const getZonedPeerName = $bindgen("udp_socket.bind.ts", "getPeerName") as ReadsName;
+// Node.js prints a link-local address with its zone. The getters of Bun.udpSocket print none, so `read` asks the kernel again.
+function withZone(name: AddressInfo, read: ReadsName, socket: $Node.UDPSocketHandle) {
+  return lacksZone(name?.address) ? (read(socket) ?? name) : name;
+}
 
 let BlockList: $Node.BlockListConstructor | undefined;
 function isBlockList(value: unknown): value is $Node.BlockList {
@@ -1379,7 +1387,7 @@ Socket.prototype.address = function (this: $Node.DgramSocket) {
   if (process.platform === "win32") {
     // No fd registry on Windows (fd adoption isn't supported there anyway),
     // so the cached value is never stale.
-    return socket.address;
+    return withZone(socket.address, getZonedSockName, socket);
   }
   // Fresh getsockname each call, like Node — the cached `.address` can be
   // stale if an adopted-but-unbound fd auto-bound on the first sendto().
@@ -1398,7 +1406,7 @@ Socket.prototype.remoteAddress = function (this: $Node.DgramSocket) {
 
   if (!socket.remoteAddress) throw $ERR_SOCKET_DGRAM_NOT_CONNECTED();
 
-  return socket.remoteAddress;
+  return withZone(socket.remoteAddress, getZonedPeerName, socket);
 };
 
 Socket.prototype.setBroadcast = function (this: $Node.DgramSocket, arg: boolean) {

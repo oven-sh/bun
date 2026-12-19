@@ -1121,6 +1121,9 @@ JSC_DEFINE_HOST_FUNCTION(functionJSCommonJSModule_compile, (JSGlobalObject * glo
         }
         break;
     }
+    // Behind the wrapper, a hashbang is a syntax error.
+    if (sourceString.startsWith("#!"_s)) [[unlikely]]
+        sourceString = makeString("//"_s, StringView(sourceString).substring(2));
     if (zigGlobalObject->hasOverriddenModuleWrapper) [[unlikely]] {
         wrappedString = makeString(
             zigGlobalObject->m_moduleWrapperStart,

@@ -1324,6 +1324,17 @@ console.log("survived", require("./late.js"));`,
     expect(module.exports).toBe("/a");
   });
 
+  test.each([
+    ["#!/usr/bin/env node\nmodule.exports = /b\\.js:(\\d+)/.exec(new Error().stack)[1];", "2"],
+    ["#!/usr/bin/env nöde ☃\r\n'use strict'; module.exports = (function () { return typeof this; })();", "undefined"],
+    ["#!", {}],
+  ])("Module.prototype._compile passes over the hashbang of %j", (source, expected) => {
+    const module = new Module("id");
+    module._compile(source, "/a/b.js");
+    expect(module.exports).toEqual(expected);
+    expect(() => module._compile(" " + source, "/a/b.js")).toThrow(SyntaxError);
+  });
+
   test("Module._extensions", () => {
     expect(".js" in Module._extensions).toBeTrue();
     expect(".json" in Module._extensions).toBeTrue();

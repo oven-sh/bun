@@ -2,7 +2,7 @@
 // Where it is not, on the machine that the executable is shipped to, what the executable holds answers under those paths: its modules, and what --asset embedded.
 import { Database } from "bun:sqlite";
 import { expect } from "bun:test";
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "fs";
+import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "fs";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "path";
 import { built, spawned, withoutDebugInformation } from "./harness/commands";
@@ -67,14 +67,16 @@ console.log("listed and required:", fs.readdirSync(folder).sort().map(file => re
 `;
 
 const reader = `const { Database } = require("bun:sqlite"), path = require("node:path");
-const db = new Database(path.join(__dirname, "data", "names.db"), { readonly: true });
+const db = new Database(path.join(__dirname, "data", process.argv[2] ?? "names.db"), { readonly: true });
 console.log(db.query("select name from names").get().name);
 `;
-const writeDatabase = (folder: string, name: string) => {
+const writeDatabase = (folder: string, name: string, file = "names.db") => {
   mkdirSync(join(folder, "data"), { recursive: true });
-  using db = new Database(join(folder, "data", "names.db"));
+  using db = new Database(join(folder, "data", file));
+  if (file === "write-ahead.db") db.run("pragma journal_mode = wal");
   db.run("create table names (name)");
   db.run("insert into names values (?)", [name]);
+  if (file === "write-ahead.db") db.run("pragma wal_checkpoint(truncate)");
 };
 
 describe("compile/aot/an executable finds what lay beside its source", () => {
@@ -99,6 +101,7 @@ describe("compile/aot/an executable finds what lay beside its source", () => {
     writeFileSync(join(source, "bin", "tool.cjs"), tool);
     writeFileSync(join(source, "reader.cjs"), reader);
     writeDatabase(source, "embedded");
+    writeDatabase(source, "embedded too", "write-ahead.db");
     const files = ["./server.cjs", "--asset", "./public"];
     const builds = [
       [bunExe(), ...compileCommand, ...withoutDebugInformation(), ...files, "--outfile", executable("compiled")],
@@ -112,8 +115,8 @@ describe("compile/aot/an executable finds what lay beside its source", () => {
     for (const build of await Promise.all(builds.map(build => spawned(build, source, bunEnv)))) built(build);
   }, 300_000);
 
-  const linesOf = async (name: string) => {
-    const run = await spawned([executable(name)], elsewhere, bunEnv);
+  const linesOf = async (name: string, ...args: string[]) => {
+    const run = await spawned([executable(name), ...args], elsewhere, bunEnv);
     expect({ stderr: run.stderr, exitCode: run.exitCode }).toEqual({ stderr: "", exitCode: 0 });
     return run.stdout.trim().split("\n");
   };
@@ -161,8 +164,34 @@ describe("compile/aot/an executable finds what lay beside its source", () => {
     renameSync(source, away);
     try {
       expect(await linesOf("reader")).toEqual(["embedded"]);
+      expect(await linesOf("reader", "write-ahead.db")).toEqual(["embedded too"]);
       writeDatabase(source, "on disk");
       expect(await linesOf("reader")).toEqual(["on disk"]);
+    } finally {
+      rmSync(source, { recursive: true, force: true });
+      renameSync(away, source);
+    }
+  });
+
+  // Root can read every folder.
+  test.skipIf(isWindows || process.getuid?.() === 0)(
+    "where the user cannot read the folder of the build it opens the database that it holds",
+    async () => {
+      chmodSync(source, 0);
+      try {
+        expect(await linesOf("reader")).toEqual(["embedded"]);
+      } finally {
+        chmodSync(source, 0o755);
+      }
+    },
+  );
+
+  test.skipIf(isWindows)("where a link on disk leads nowhere it opens the database that it holds", async () => {
+    renameSync(source, away);
+    try {
+      mkdirSync(join(source, "data"), { recursive: true });
+      symlinkSync("none.db", join(source, "data", "names.db"));
+      expect(await linesOf("reader")).toEqual(["embedded"]);
     } finally {
       rmSync(source, { recursive: true, force: true });
       renameSync(away, source);

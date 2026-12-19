@@ -348,18 +348,6 @@ const cachedCount = Symbol.for("Bun.Database.cache.count");
 
 const readEmbeddedFile: (path: string) => Buffer | undefined = $bindgen("node_fs_binding.bind.ts", "readEmbeddedFile");
 
-// SQLite opens paths of the disk alone.
-function readEmbeddedDatabase(filename: string) {
-  const bytes = readEmbeddedFile(filename);
-  if (bytes === undefined) return;
-  // A database in write-ahead mode needs a file beside it. Its last checkpoint is a database of the older mode.
-  if (bytes.length > 19) {
-    if (bytes[18] === 2) bytes[18] = 1;
-    if (bytes[19] === 2) bytes[19] = 1;
-  }
-  return bytes;
-}
-
 class Database implements SqliteTypes.Database {
   declare exec: Database["run"];
 
@@ -433,7 +421,8 @@ class Database implements SqliteTypes.Database {
     } catch (error) {
       const isReadOnly = (flags & constants.SQLITE_OPEN_READONLY) !== 0;
       const mayBeEmbedded = isReadOnly && (error as { code?: string }).code === "SQLITE_CANTOPEN";
-      const bytes = mayBeEmbedded ? readEmbeddedDatabase(filename) : undefined;
+      // SQLite opens paths of the disk alone.
+      const bytes = mayBeEmbedded ? readEmbeddedFile(filename) : undefined;
       if (bytes === undefined) throw error;
       this.#handle = SQL.deserialize(bytes, constants.SQLITE_DESERIALIZE_READONLY);
     }

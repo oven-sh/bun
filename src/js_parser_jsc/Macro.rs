@@ -276,15 +276,21 @@ fn start_thread(mut env: DotEnvLoader, cli_args: TransformOptions) -> crate::Res
     has_started.recv().expect("sent above")
 }
 
-fn init_vm(
-    log: &'static Log,
-    env: &mut DotEnvLoader,
-    mut transform_options: TransformOptions,
-) -> crate::Result<&'static VirtualMachine> {
-    // Build-only flags about the output bundle. The macro module's own
+/// The options of a build, for a VM that runs code for that build: a macro, or a bundler plugin of the command line.
+pub fn options_of_build_vm(mut transform_options: TransformOptions) -> TransformOptions {
+    // Build-only flags about the output bundle. The module's own
     // imports must still resolve.
     transform_options.external = Vec::new();
     transform_options.packages = None;
+    transform_options
+}
+
+fn init_vm(
+    log: &'static Log,
+    env: &mut DotEnvLoader,
+    transform_options: TransformOptions,
+) -> crate::Result<&'static VirtualMachine> {
+    let mut transform_options = options_of_build_vm(transform_options);
     // A program has loaded the ones that it may load into `env`.
     transform_options.disable_default_env_files |= VirtualMachine::get_main_thread_vm().is_some();
 

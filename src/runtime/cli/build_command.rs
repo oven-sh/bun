@@ -1,6 +1,6 @@
 use std::io::Write as _;
 
-use crate::cli::build_plugins::{BuildOutcome, BuildPlugins, Written};
+use crate::cli::build_plugins::BuildPlugins;
 use crate::cli::check_command::check_and_emit_declarations_for_build_command;
 use crate::cli::command::{Context, HotReload};
 use bun_bundler::bundle_v2::{self, BundleV2};
@@ -719,8 +719,9 @@ impl BuildCommand {
 
         let _watcher;
         let is_watch = ctx.debug.hot_reload == HotReload::Watch;
+        // `bun create` and `bun update` bundle a file to read it, and `--no-bundle` makes no bundle.
         let plugins = if fetcher.is_none() && !ctx.bundler_options.transform_only {
-            BuildPlugins::start(ctx, this_transpiler, outfile, Default::default())
+            BuildPlugins::start(ctx, this_transpiler, Default::default())
         } else {
             None
         };
@@ -779,9 +780,6 @@ impl BuildCommand {
                     }
 
                     Output::flush();
-                    if let Some(host) = &plugins {
-                        host.finish(log, BuildOutcome::Failed);
-                    }
                     exit_or_watch(1, ctx.debug.hot_reload == HotReload::Watch);
                 }
             };
@@ -852,8 +850,6 @@ impl BuildCommand {
         let bundled_end = bun_core::time::nano_timestamp();
 
         let mut had_err = false;
-        let mut written = Written::Nowhere;
-        let mut outfile_owned: Vec<u8>;
         'dump: {
             // Output::flush() runs at end of this block; see explicit calls below
             let mut writer = Output::writer_buffered();
@@ -897,7 +893,6 @@ impl BuildCommand {
                 }
             }
 
-            written = Written::Folder(root_path);
             let root_dir = if root_path.is_empty() || root_path == b"." {
                 bun_sys::Dir::cwd()
             } else {
@@ -941,6 +936,7 @@ impl BuildCommand {
 
                 outfile = compile_outfile(outfile);
 
+                let mut outfile_owned: Vec<u8>;
                 if compile_target.os == OperatingSystem::Windows
                     && !strings::has_suffix_comptime(outfile, b".exe")
                 {
@@ -1162,10 +1158,6 @@ impl BuildCommand {
                     Output::print_errorln(format_args!("{}", bstr::BStr::new(&line)));
                 }
                 Output::flush();
-                written = Written::Executable {
-                    path: outfile,
-                    maps: opt_source_map == options::SourceMapOption::External,
-                };
                 break 'dump;
             }
 
@@ -1304,19 +1296,8 @@ impl BuildCommand {
         }
 
         log.print(Output::error_writer())?;
-        let plugins_exit_code = match &plugins {
-            Some(host) if had_err => host.finish(log, BuildOutcome::Failed),
-            Some(host) => host.finish(
-                log,
-                BuildOutcome::Built {
-                    files: output_files,
-                    written,
-                },
-            ),
-            None => 0,
-        };
         exit_or_watch(
-            if had_err { 1 } else { plugins_exit_code },
+            if had_err { 1 } else { 0 },
             ctx.debug.hot_reload == HotReload::Watch,
         );
     }

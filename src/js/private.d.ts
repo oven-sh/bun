@@ -772,8 +772,6 @@ declare namespace $Node {
     $onEndCallbacks: BundlerPlugin.OnEndCallback[] | undefined;
     /** Runs the `onDispose` callbacks once `running` have settled: by default, the `onStart` callbacks. */
     dispose: ((running?: PromiseLike<unknown>[]) => void) | undefined;
-    /** Set for `bun build`: `runOnEndCallbacks` calls it one timer after the last `onDispose` callback. */
-    disposed: (() => void) | undefined;
     /** By module. The dev server loads a changed file again without an import. */
     lastAttributes: Map<string, Record<string, string>> | undefined;
     /** The latest `pluginData` by module, for a load that no import brings any to, as after a save. */

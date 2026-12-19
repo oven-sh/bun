@@ -381,22 +381,6 @@ if (settings.level === "high") console.log("high");
       files: () => ({ "main.mjs": "console.log(NAME);\n", "bunfig.toml": `[define]\nNAME = "'name'"\n` }),
       listed: ["bunfig.toml"],
     },
-    "a plugin module that [serve.static] plugins of bunfig.toml names": {
-      files: () => ({
-        "main.mjs": "console.log(1);\n",
-        "bunfig.toml": `[serve.static]\nplugins = ["./plugins/nothing.mjs"]\n`,
-        "plugins/nothing.mjs": `export default { name: "nothing", setup() {} };\n`,
-      }),
-      listed: ["plugins/nothing.mjs"],
-    },
-    "a plugin module that --plugin names": {
-      files: () => ({
-        "main.mjs": "console.log(1);\n",
-        "plugins/nothing.mjs": `export default { name: "nothing", setup() {} };\n`,
-      }),
-      flags: ["--plugin=./plugins/nothing.mjs"],
-      listed: ["plugins/nothing.mjs"],
-    },
     "a variable of an .env file that has another value in the environment": {
       files: () => ({ "main.mjs": "console.log(process.env.NO_COLOR);\n", ".env": "NO_COLOR=2\n" }),
       flags: ["--env=NO_*"],

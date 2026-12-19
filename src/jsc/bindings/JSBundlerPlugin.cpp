@@ -603,7 +603,7 @@ void JSBundlerPlugin::finishCreation(JSC::VM& vm)
     this->putDirect(vm, Identifier::fromString(vm, String("onResolve"_s)), jsUndefined(), 0);
     this->putDirect(vm, Identifier::fromString(vm, String("onEndCallbacks"_s)), jsUndefined(), 0);
     this->putDirect(vm, Identifier::fromString(vm, String("promises"_s)), jsUndefined(), 0);
-    for (auto name : { "startMessages"_s, "dispose"_s, "disposed"_s, "lastAttributes"_s, "pendingRequests"_s, "requestsByFile"_s, "runRequest"_s, "runOnResolveCallbacks"_s, "bindings"_s, "pluginData"_s, "dataForOnLoad"_s, "loadPluginData"_s, "storePluginData"_s })
+    for (auto name : { "startMessages"_s, "dispose"_s, "lastAttributes"_s, "pendingRequests"_s, "requestsByFile"_s, "runRequest"_s, "runOnResolveCallbacks"_s, "bindings"_s, "pluginData"_s, "dataForOnLoad"_s, "loadPluginData"_s, "storePluginData"_s })
         this->putDirect(vm, Identifier::fromString(vm, name), jsUndefined(), 0);
     Bun::reifyStaticPropertyTable(vm, JSBundlerPlugin::info(), JSBundlerPluginHashTable, *this);
 }
@@ -702,7 +702,7 @@ extern "C" Bun::JSBundlerPlugin* JSBundlerPlugin__create(Zig::GlobalObject* glob
         target);
 }
 
-extern "C" JSC::EncodedJSValue JSBundlerPlugin__loadAndResolvePluginsForServe(Bun::JSBundlerPlugin* plugin, JSC::EncodedJSValue encodedPlugins, JSC::EncodedJSValue encodedBunfigFolder, JSC::EncodedJSValue encodedConfig)
+extern "C" JSC::EncodedJSValue JSBundlerPlugin__loadAndResolvePluginsForServe(Bun::JSBundlerPlugin* plugin, JSC::EncodedJSValue encodedPlugins, JSC::EncodedJSValue encodedBunfigFolder, JSC::EncodedJSValue encodedInitialConfig)
 {
     auto& vm = plugin->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -719,7 +719,7 @@ extern "C" JSC::EncodedJSValue JSBundlerPlugin__loadAndResolvePluginsForServe(Bu
     arguments.append(JSValue::decode(encodedPlugins));
     arguments.append(JSValue::decode(encodedBunfigFolder));
     arguments.append(runSetupFn);
-    arguments.append(JSValue::decode(encodedConfig));
+    arguments.append(JSValue::decode(encodedInitialConfig));
 
     RELEASE_AND_RETURN(scope, JSC::JSValue::encode(JSC::profiledCall(plugin->globalObject(), ProfilingReason::API, loadAndResolvePluginsForServeBuiltinFn, callData, plugin, arguments)));
 }

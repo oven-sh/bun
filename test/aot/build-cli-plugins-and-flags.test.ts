@@ -1,10 +1,10 @@
 // `bun build --compile` on the command line, without `--aot` and with it: the plugins that a bunfig.toml or `--plugin` names, preloads
 // that call Bun.plugin. Both builds succeed, the plugins are told the same, and both
 // executables print the same. A plugin tells by appending a line to the file that TOLD names.
-import { expect } from "bun:test";
+import { afterAll, beforeAll, expect } from "bun:test";
 import { existsSync, readFileSync, rmSync } from "fs";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
-import { join } from "path";
+import { join, resolve } from "path";
 import { slot, spawned } from "./harness/commands";
 import { describe, test } from "./supported";
 
@@ -90,7 +90,7 @@ const cases: Record<string, Case> = {
     prints: "true false\n",
     told: ["client.ts"],
   },
-  "an asynchronous setup and onStart are awaited before the first file, and onEnd follows the last": {
+  "an asynchronous setup and onStart are awaited before the first file": {
     files: {
       "main.ts": `import { word } from "./word"; console.log(word);`,
       "word.ts": `export const word: string = "word on the disk";`,
@@ -102,11 +102,10 @@ export default { name: "around", async setup(build: any) {
   tell(++step + " setup", {});
   build.onStart(async () => { await turn(); tell(++step + " onStart", {}); });
   build.onLoad({ filter: /word\\.ts$/ }, () => void tell(++step + " onLoad", {}));
-  build.onEnd((result: any) => tell(++step + " onEnd", { success: result.success }));
 } };`,
     },
     prints: "word on the disk\n",
-    told: ["1 setup", "2 onStart", "3 onLoad", "4 onEnd success=true"],
+    told: ["1 setup", "2 onStart", "3 onLoad"],
   },
   // Neither build reads it. The executable without --aot runs it when it starts, where its plugin is too late for what is compiled.
   // The one with --aot ignores it.
@@ -135,6 +134,47 @@ export default { name: "around", async setup(build: any) {
     refusedAtStart: "can't be used with this executable because it only runs code that was compiled into it",
   },
 };
+
+// ./build-plugins-native/shout.c, built as build-plugins-native.test.ts builds it.
+const systemCC = isWindows ? null : process.env.CC || Bun.which("cc") || Bun.which("gcc") || Bun.which("clang");
+if (systemCC) {
+  const folder = String(tempDir("aot-build-cli-native", {}));
+  const addon = join(folder, "shout.node");
+  afterAll(() => rmSync(folder, { recursive: true, force: true }));
+  beforeAll(async () => {
+    const compile = await spawned(
+      [
+        systemCC,
+        "-shared",
+        "-fPIC",
+        ...(process.platform === "darwin" ? ["-undefined", "dynamic_lookup"] : []),
+        "-I" + resolve(import.meta.dir, "../../src/runtime/napi"),
+        "-I" + resolve(import.meta.dir, "../../packages/bun-native-bundler-plugin-api"),
+        join(import.meta.dir, "build-plugins-native", "shout.c"),
+        "-o",
+        addon,
+      ],
+      folder,
+      bunEnv,
+    );
+    expect({ stderr: compile.stderr, exitCode: compile.exitCode }).toEqual({
+      stderr: expect.not.stringContaining("error"),
+      exitCode: 0,
+    });
+  });
+  cases["a native plugin of --plugin: onBeforeParse changes the text of the files that match"] = {
+    files: {
+      "main.ts": `import { a } from "./a"; console.log("quiet main", a);`,
+      "a.ts": `export const a: string = "quiet a";`,
+      "plugin.ts": `declare const require: any, process: any;
+const napiModule = require(process.env.SHOUT_ADDON);
+export default { name: "shout", setup(build: any) { build.onBeforeParse({ filter: /a\\.ts$/ }, { napiModule, symbol: "shout" }); } };`,
+    },
+    flags: ["--plugin", "./plugin.ts"],
+    env: { SHOUT_ADDON: addon },
+    prints: "quiet main LOUD! a\n",
+  };
+}
 
 describe.concurrent("compile/aot/plugins and flags of bun build on the command line", () => {
   for (const [name, it] of Object.entries(cases)) {

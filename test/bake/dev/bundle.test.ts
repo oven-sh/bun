@@ -1258,6 +1258,7 @@ const separateSSRGraph = { ...minimalFramework.serverComponents!, separateSSRGra
       import "./a";
       import "./b";
       import "./page";
+      import.meta.hot.accept();
     `,
     "a.ts": `console.log("a");`,
     "b.ts": `console.log("b");`,
@@ -1271,6 +1272,7 @@ const separateSSRGraph = { ...minimalFramework.serverComponents!, separateSSRGra
     socket.binaryType = "arraybuffer";
     const subscribed = Promise.withResolvers<void>();
     const updates: string[] = [];
+    let closed: Error | undefined;
     let onUpdate = () => {};
     socket.onmessage = ({ data }) => {
       const text = new TextDecoder().decode(data);
@@ -1282,10 +1284,18 @@ const separateSSRGraph = { ...minimalFramework.serverComponents!, separateSSRGra
       updates.push(text);
       onUpdate();
     };
+    socket.onclose = socket.onerror = event => {
+      closed ??= new Error(`The HMR socket got "${event.type}"`);
+      subscribed.reject(closed);
+      onUpdate();
+    };
     await subscribed.promise;
     return {
       async next() {
-        while (updates.length === 0) await new Promise<void>(resolve => (onUpdate = resolve));
+        while (updates.length === 0) {
+          if (closed) throw closed;
+          await new Promise<void>(resolve => (onUpdate = resolve));
+        }
         return updates.shift()!;
       },
       /** The modules of each update, up to the first update that has `marker` in its code. */
@@ -1327,10 +1337,12 @@ const separateSSRGraph = { ...minimalFramework.serverComponents!, separateSSRGra
         await c.expectMessage("page 2");
         expect(updates).toEqual([["page.ts"]]);
 
-        // The requests left no file to build again.
         await dev.write("page.ts", page(3));
         await c.expectMessage("page 3");
         expect(updates).toEqual([["page.ts"], ["page.ts"]]);
+
+        // The requests left a.ts built: a build of its importer takes it from the cache.
+        await dev.writeNoChanges("entry.ts");
         expect(loadsOfA(dev)).toBe(4);
       },
     });
@@ -1355,9 +1367,9 @@ const separateSSRGraph = { ...minimalFramework.serverComponents!, separateSSRGra
       await dev.writeNoChanges("a.ts");
       await reported.promise;
       expect((await dev.fetch("/")).status).toBe(500);
+      // entry.ts and index.html have the same output. They stay in, because they import a module of the update.
       const update = modulesOf(await socket.next());
-      expect(update).toContain("a.ts");
-      expect(update).not.toContain("b.ts");
+      expect(update.sort()).toEqual(["a.ts", "entry.ts", "index.html"]);
     },
   });
 

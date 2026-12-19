@@ -712,6 +712,12 @@ impl H2FrameParser {
         update(&self.engine.send_window, |w| w.consume(payload_size));
     }
 
+    fn can_flush_queue(&self, stream: &Stream) -> bool {
+        stream.takes_data()
+            && (stream.queue.get().front())
+                .is_some_and(|frame| frame.buffer.is_empty() || self.sendable_data_size(stream) > 0)
+    }
+
     /// Sends the first queued frame of `stream`, or as much of it as the send windows allow.
     fn flush_queue(&self, stream: &Stream, written: &mut usize) -> FlushState {
         if !stream.takes_data() {
@@ -1486,7 +1492,8 @@ impl H2FrameParser {
         // try to send as much as we can until we reach backpressure or until we can't flush anymore
         while self.outbound_queue_size.get() > 0 && something_was_flushed {
             something_was_flushed = false;
-            for stream in self.engine.streams.snapshot() {
+            let streams = &self.engine.streams;
+            for stream in streams.snapshot_where(|stream| self.can_flush_queue(stream)) {
                 // The cork hides a refused write from flush_queue() until a write callback flushes it.
                 if self.has_backpressure() {
                     return written;

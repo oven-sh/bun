@@ -587,7 +587,7 @@ pub(crate) mod js_bundler {
                 )?
                 .is_some_and(JSValue::to_boolean),
                 allows_executable_memory: compile
-                    .get_boolean_loose(global_this, "aotAllowExecutableMemory")?
+                    .get_boolean_strict(global_this, "aotAllowExecutableMemory")?
                     .unwrap_or(false),
                 autoload_dotenv: compile.get_boolean_loose(global_this, "autoloadDotenv")?,
                 autoload_bunfig: compile.get_boolean_loose(global_this, "autoloadBunfig")?,

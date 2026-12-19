@@ -1,11 +1,14 @@
 import { expect } from "bun:test";
 import { bunEnv, bunExe, isLinux, libcPathForDlopen, tempDir } from "harness";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { isHardened } from "./hardened";
 import { spawned, withoutCoreDump } from "./harness/commands";
 import { run as runCommand } from "./harness/run";
 import { test } from "./supported";
 
+// mmap answers -1 where it fails. The program asks for "> 0n": in a Bun with assertions, compiled code that negates a BigInt, as
+// "!== -1n" does, stops at "ASSERTION FAILED: vm.isInitializingObject()" in operationAOTValueNegate.
 const program = `import { cc, dlopen, FFIType } from "bun:ffi";
 const libc = dlopen(${JSON.stringify(isLinux ? libcPathForDlopen() : "")}, {
   prctl: { args: [FFIType.i32, FFIType.u64, FFIType.u64, FFIType.u64, FFIType.u64], returns: FFIType.i32 },
@@ -31,6 +34,17 @@ async function run(cmd: string[]) {
   const { stdout, stderr, exitCode } = await runCommand(cmd);
   return { stdout, stderr, exitCode };
 }
+
+// Under Rosetta, FEX or QEMU the kernel names another architecture than the executable's, and the executable leaves the request out.
+const isEmulated = (() => {
+  if (!isLinux || process.arch !== "x64") return false;
+  try {
+    const kernel = readFileSync("/proc/sys/kernel/arch", "utf8");
+    return kernel !== "" && !kernel.startsWith("x86_64");
+  } catch {
+    return false;
+  }
+})();
 
 // The process that it starts dies of SIGSYS at prctl(PR_SET_MDWE), on any kernel.
 const launcher = `import { dlopen, FFIType, ptr } from "bun:ffi";
@@ -131,8 +145,8 @@ test.skipIf(!isLinux || isHardened)(
     const byFlag = await build(directory, "hello", "--aot-allow-executable-memory");
     expect(await runCommand([bunExe(), "build.ts"], directory)).toMatchObject({ stdout: "true\n", exitCode: 0 });
 
-    const asked = { stdout: "", signal: "SIGSYS" };
     const notAsked = { stdout: "hello\n", stderr: "", exitCode: 0, signal: null };
+    const asked = isEmulated ? notAsked : { stdout: "", signal: "SIGSYS" };
     expect(await whereTheRequestKills(byDefault)).toMatchObject(asked);
     for (const executable of [byFlag, join(directory, "by-option")])
       expect(await whereTheRequestKills(executable)).toEqual(notAsked);
@@ -178,6 +192,14 @@ test("--aot-allow-executable-memory requires --aot", async () => {
   console.log((error as Error).message);
 }
 `,
+    // A string from the environment, such as "false", is no answer to a question of security.
+    "not-a-boolean.ts": `try {
+  await Bun.build({ entrypoints: ["./hello.ts"], compile: { aot: true, aotAllowExecutableMemory: "false" as any, outfile: "./hello" } });
+  console.log("built");
+} catch (error) {
+  console.log((error as { code?: string }).code, (error as Error).message);
+}
+`,
   });
   const directory = String(dir);
   const env = { ...bunEnv, NO_COLOR: "1" };
@@ -189,6 +211,10 @@ test("--aot-allow-executable-memory requires --aot", async () => {
   });
   expect(await runCommand([bunExe(), "build.ts"], directory, env)).toMatchObject({
     stdout: "compile.aotAllowExecutableMemory requires compile.aot: true\n",
+    exitCode: 0,
+  });
+  expect(await runCommand([bunExe(), "not-a-boolean.ts"], directory, env)).toMatchObject({
+    stdout: expect.stringMatching(/^ERR_INVALID_ARG_TYPE .*aotAllowExecutableMemory.* boolean/),
     exitCode: 0,
   });
 });

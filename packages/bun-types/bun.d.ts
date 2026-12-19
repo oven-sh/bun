@@ -4300,7 +4300,8 @@ declare module "bun" {
      * This option leaves that call out, so the executable gives up that protection.
      *
      * It doesn't lift a denial that the process inherits, such as one from systemd's
-     * `MemoryDenyWriteExecute=yes`. It changes nothing on macOS and Windows.
+     * `MemoryDenyWriteExecute=yes`. It changes nothing on macOS and Windows. A value that is not
+     * a boolean throws.
      *
      * Equivalent CLI flag: `--aot-allow-executable-memory`
      *

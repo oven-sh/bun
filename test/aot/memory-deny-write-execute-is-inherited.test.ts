@@ -21,6 +21,7 @@ libc.symbols.execv(path, list);
 throw new Error("execv failed");
 `;
 
+// "> 0n" and not "!== -1n": memory-deny-write-execute.test.ts says why.
 const state = `import { cc, dlopen, FFIType } from "bun:ffi";
 const libc = dlopen(${libc}, {
   ${prctl},

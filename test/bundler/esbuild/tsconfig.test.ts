@@ -1793,12 +1793,61 @@ describe("bundler", () => {
     bundleWarnings: {},
     run: { stdout: "123n" },
   });
+  describe.concurrent("tsconfig/Target", () => {
+    const printsFields = `class A { field?: number }; console.log("field" in new A() ? "define" : "assign");`;
+    async function runBundle(files: Files, ...flags: string[]) {
+      using dir = createProject({ "entry.ts": printsFields, ...files });
+      expect(await bun(dir, "build", "./entry.ts", "--outdir=out", ...flags)).toMatchObject({
+        stderr: "",
+        exitCode: 0,
+      });
+      return (await bun(dir, "./out/entry.js")).stdout;
+    }
+
+    test.each([
+      [{}, { target: "ES2021" }, [], "assign"],
+      [{}, { target: "ES2021" }, ["--no-bundle"], "assign"],
+      [{ target: "es5" }, {}, [], "assign"],
+      [{ target: "es2020" }, { target: "es2022" }, [], "define"],
+      [{ target: "esnext" }, { target: "es6" }, [], "assign"],
+      [{ useDefineForClassFields: true }, { target: "es2020" }, [], "define"],
+      [{ useDefineForClassFields: false }, { target: "esnext" }, [], "assign"],
+    ])("%j then %j %j", async (base, derived, flags, expected) => {
+      const files = { "base.json": options(base), "tsconfig.json": { extends: "./base", ...options(derived) } };
+      expect(await runBundle(files, ...flags)).toBe(expected + "\n");
+    });
+
+    test("does not apply to an installed package or to another project", async () => {
+      const files = {
+        "entry.ts": `import "pkg"; import "./other"; ${printsFields}`,
+        "tsconfig.json": options({ target: "es2020" }),
+        "node_modules/pkg/index.ts": printsFields,
+        "other/index.ts": printsFields,
+        "other/tsconfig.json": {},
+      };
+      expect(await runBundle(files)).toBe("define\ndefine\nassign\n");
+    });
+
+    test("does not cost a library its typed files", async () => {
+      const files = {
+        "entry.ts": `export class Counter { count = 0 }; ${printsFields}`,
+        "package.json": { name: "library" },
+        "tsconfig.json": options({ target: "es2020", strict: true, skipLibCheck: true }),
+      };
+      expect(await runBundle(files, "--dts")).toBe("define\n");
+
+      using dir = createProject(files);
+      expect(await bun(dir, "build", "./entry.ts", "--outdir=out", "--dts", "--no-bundle")).toMatchObject({
+        exitCode: 0,
+      });
+      expect((await bun(dir, "./out/entry.js")).stdout).toBe("define\n");
+    });
+  });
   for (const [target, usesDefine] of [
     ["ES2020", false],
     ["ESNext", true],
   ] as const) {
     itBundled(`tsconfig/UseDefineForClassFields${target}`, {
-      todo: !usesDefine, // "target" is not read.
       files: {
         "/entry.ts": `console.log("field" in new (class { field })())`,
         "/tsconfig.json": JSON.stringify(options({ target })),

@@ -1921,6 +1921,8 @@ impl<'a> Resolver<'a> {
                         .or(settings.use_define_for_class_fields);
                     result.ts_config = settings;
                 }
+                result.ts_config.is_target_before_es2022 =
+                    tsconfig.is_target_before_es2022_for(path);
             }
         }
 
@@ -5841,6 +5843,9 @@ impl<'a> Resolver<'a> {
                 }
                 if let Some(v) = parent_config.use_define_for_class_fields {
                     mc.use_define_for_class_fields = Some(v);
+                }
+                if let Some(v) = parent_config.is_target_before_es2022 {
+                    mc.is_target_before_es2022 = Some(v);
                 }
                 if !parent_config.base_url.is_empty() {
                     mc.base_url = core::mem::take(&mut parent_config.base_url);

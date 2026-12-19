@@ -195,8 +195,9 @@ pub struct TSConfigJSON {
 
     pub emit_decorator_metadata: Option<bool>,
     pub experimental_decorators: Option<bool>,
-    /// `None` = unset (keeps native [[Define]] class-field semantics).
+    /// `None` = unset ([[Define]] class-field semantics, unless a build has an old "target").
     pub use_define_for_class_fields: Option<bool>,
+    pub(crate) is_target_before_es2022: Option<bool>,
     pub(crate) has_compiler_options: bool,
 }
 
@@ -290,6 +291,7 @@ impl Default for TSConfigJSON {
             emit_decorator_metadata: None,
             experimental_decorators: None,
             use_define_for_class_fields: None,
+            is_target_before_es2022: None,
             has_compiler_options: false,
         }
     }
@@ -310,6 +312,7 @@ impl PartialEq for TSConfigJSON {
             emit_decorator_metadata,
             experimental_decorators,
             use_define_for_class_fields,
+            is_target_before_es2022,
             has_compiler_options,
         } = self;
         *abs_path == other.abs_path
@@ -325,6 +328,7 @@ impl PartialEq for TSConfigJSON {
             && *emit_decorator_metadata == other.emit_decorator_metadata
             && *experimental_decorators == other.experimental_decorators
             && *use_define_for_class_fields == other.use_define_for_class_fields
+            && *is_target_before_es2022 == other.is_target_before_es2022
             && *has_compiler_options == other.has_compiler_options
     }
 }
@@ -344,6 +348,11 @@ bun_core::comptime_string_map! {
         b"remove" => ImportsNotUsedAsValue::Remove,
     };
 }
+
+const TARGETS_BEFORE_ES2022: [&[u8]; 10] = [
+    b"es3", b"es5", b"es6", b"es2015", b"es2016", b"es2017", b"es2018", b"es2019", b"es2020",
+    b"es2021",
+];
 
 // Hidden by default, enabled via `BUN_DEBUG_alloc=1`. Tests count `new(TSConfigJSON)` /
 // `destroy(TSConfigJSON)` lines to assert the extends-chain merge frees intermediates.
@@ -435,8 +444,15 @@ impl TSConfigJSON {
         crate::fs::Path::init(&self.abs_path).is_node_module()
     }
 
+    /// An installed package is not written for the project's "target".
+    pub fn is_target_before_es2022_for(&self, path: &crate::fs::Path<'_>) -> Option<bool> {
+        self.is_target_before_es2022
+            .filter(|_| !path.is_node_module())
+    }
+
     pub fn settings(&self) -> TSConfig {
         TSConfig {
+            is_target_before_es2022: None,
             emit_decorator_metadata: Some(self.emit_decorator_metadata == Some(true)),
             experimental_decorators: self.experimental_decorators,
             use_define_for_class_fields: self.use_define_for_class_fields,
@@ -630,6 +646,7 @@ impl TSConfigJSON {
             let mut emit_decorator_metadata_v: Option<&bun_ast::E::JsonValue> = None;
             let mut experimental_decorators_v: Option<&bun_ast::E::JsonValue> = None;
             let mut use_define_for_class_fields_v: Option<&bun_ast::E::JsonValue> = None;
+            let mut target_v: Option<&bun_ast::E::JsonValue> = None;
             let mut jsx_factory_v: Option<(&bun_ast::E::JsonValue, bun_ast::Loc)> = None;
             let mut jsx_fragment_factory_v: Option<(&bun_ast::E::JsonValue, bun_ast::Loc)> = None;
             let mut jsx_v: Option<&bun_ast::E::JsonValue> = None;
@@ -658,6 +675,7 @@ impl TSConfigJSON {
                         b"useDefineForClassFields" if use_define_for_class_fields_v.is_none() => {
                             use_define_for_class_fields_v = Some(value)
                         }
+                        b"target" if target_v.is_none() => target_v = Some(value),
                         b"jsxFactory" if jsx_factory_v.is_none() => {
                             jsx_factory_v = Some((value, loc))
                         }
@@ -703,6 +721,15 @@ impl TSConfigJSON {
             // Parse "useDefineForClassFields"
             if let Some(&bun_ast::E::JsonValue::Boolean(val)) = use_define_for_class_fields_v {
                 result.use_define_for_class_fields = Some(val);
+            }
+
+            // Parse "target"
+            if let Some(target) = target_v.and_then(|it| it.as_str()) {
+                result.is_target_before_es2022 = Some(
+                    TARGETS_BEFORE_ES2022
+                        .iter()
+                        .any(|it| it.eq_ignore_ascii_case(target)),
+                );
             }
 
             // Parse "jsxFactory"
@@ -1083,6 +1110,7 @@ mod tests {
             |it| it.emit_decorator_metadata = Some(true),
             |it| it.experimental_decorators = Some(true),
             |it| it.use_define_for_class_fields = Some(true),
+            |it| it.is_target_before_es2022 = Some(true),
             |it| it.has_compiler_options = true,
         ];
         for change in changes {

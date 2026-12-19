@@ -309,7 +309,12 @@ impl Options<'_, '_> {
     }
 
     pub fn apply_ts_config(&mut self, config: bun_options_types::tsconfig::TSConfig) {
-        self.use_define_for_class_fields = config.use_define_for_class_fields != Some(false);
+        // The typed files of a library cannot declare an assigned field that has no type annotation.
+        let target_assigns =
+            config.is_target_before_es2022 == Some(true) && !self.features.is_library;
+        self.use_define_for_class_fields = config
+            .use_define_for_class_fields
+            .unwrap_or(!target_assigns);
         self.features.emit_decorator_metadata = config.emit_decorator_metadata == Some(true);
         // "emitDecoratorMetadata" is only for experimental decorators, so it implies them.
         self.features.standard_decorators = !self.ts

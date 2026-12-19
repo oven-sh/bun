@@ -3078,6 +3078,8 @@ declare module "bun" {
       jsxImportSource?: string;
       experimentalDecorators?: boolean;
       emitDecoratorMetadata?: boolean;
+      /** Below `"ES2022"`, `useDefineForClassFields` defaults to `false` in `Bun.build`. No other syntax is converted. */
+      target?: string;
       useDefineForClassFields?: boolean;
       importsNotUsedAsValues?: "remove" | "preserve" | "error";
       /** moduleSuffixes is not supported yet */

@@ -602,6 +602,8 @@ impl<'a> Transpiler<'a> {
             result.jsx = tsconfig
                 .merge_jsx_under(&self.resolver.stated_jsx, core::mem::take(&mut result.jsx));
             result.ts_config = tsconfig.settings();
+            result.ts_config.is_target_before_es2022 =
+                tsconfig.is_target_before_es2022_for(&result.path_pair.primary);
         }
         result.jsx.development = self.options.forced_jsx_development();
     }
@@ -2530,7 +2532,10 @@ impl<'a> Transpiler<'a> {
                 jsx.development &= self.options.forced_jsx_development()
                     && self.options.env.node_env != options::ForceNodeEnv::Production;
                 let dirname_fd = resolve_result.dirname_fd;
-                let ts_config = resolve_result.ts_config;
+                let mut ts_config = resolve_result.ts_config;
+                if self.options.is_library {
+                    ts_config.is_target_before_es2022 = None;
+                }
                 // `MacroRemap` (StringArrayHashMap of StringArrayHashMap) has
                 // no nested `Clone` impl. Rebuild the outer map, deep-cloning
                 // each inner map, matching the build-command conversion.

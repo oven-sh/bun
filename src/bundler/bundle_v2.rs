@@ -6080,6 +6080,9 @@ pub mod bv2_impl {
                     continue;
                 }
 
+                // Read before `resolve_import`, which gives some records without a `type` a loader.
+                let typed = for_dev_server && import_record.loader.is_some();
+
                 // The dev server does not call `validate_imports`, and takes any message in this log for a failure.
                 if for_dev_server
                     && import_record.phase == bun_ast::ImportPhase::Defer
@@ -6111,9 +6114,6 @@ pub mod bv2_impl {
                                     bun_ast::ImportRecordFlags::IS_EXTERNAL_WITHOUT_SIDE_EFFECTS,
                                 );
                                 import_record.source_index = Index::INVALID;
-                // Read before `resolve_import`, which gives some records without a `type` a loader.
-                let typed = for_dev_server && import_record.loader.is_some();
-
                             } else {
                                 if is_server {
                                     self.graph.kit_referenced_server_data = true;
@@ -6594,6 +6594,22 @@ pub mod bv2_impl {
                     continue;
                 }
 
+                // A disabled module is empty under any `type`: it stays one module.
+                let typed = typed && path.namespace != crate::resolve_import::DISABLED_NAMESPACE;
+                // The path's loader and the key of a record with a written `type`. A record that the
+                // dev server's cache answers below leaves with its loader and `KEYED_BY_LOADER` set.
+                let typed_key = if typed {
+                    let path_loader = path
+                        .loader(&self.transpiler_for_target(target).options.loaders)
+                        .unwrap_or(Loader::File);
+                    import_record.loader = Some(path_loader.overridden_by(import_record.loader));
+                    let key_loader =
+                        super::import_record_key_loader(import_record, path_loader, target, false);
+                    Some((path_loader, key_loader))
+                } else {
+                    None
+                };
+
                 let mut html_import = HtmlImport::No;
                 if let Some(dev_server) = self.dev_server_handle() {
                     'brk: {
@@ -6625,22 +6641,6 @@ pub mod bv2_impl {
                         if loader.is_css() {
                             // Do not use cached files for CSS.
                             break 'brk;
-                // A disabled module is empty under any `type`: it stays one module.
-                let typed = typed && path.namespace != crate::resolve_import::DISABLED_NAMESPACE;
-                // The path's loader and the key of a record with a written `type`. A record that the
-                // dev server's cache answers below leaves with its loader and `KEYED_BY_LOADER` set.
-                let typed_key = if typed {
-                    let path_loader = path
-                        .loader(&self.transpiler_for_target(target).options.loaders)
-                        .unwrap_or(Loader::File);
-                    import_record.loader = Some(path_loader.overridden_by(import_record.loader));
-                    let key_loader =
-                        super::import_record_key_loader(import_record, path_loader, target, false);
-                    Some((path_loader, key_loader))
-                } else {
-                    None
-                };
-
                         }
 
                         import_record.source_index = Index::INVALID;

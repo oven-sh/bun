@@ -38,40 +38,37 @@ function hasHandle(owner: { _handle?: unknown }) {
   return owner._handle != null;
 }
 
-interface ActiveHandle {
-  owner: object;
-  name: string;
-  order: number;
-}
-
-// A radix sort: metrics libraries list the handles of servers that have thousands.
-function sortByOrder(list: ActiveHandle[]) {
+// A radix sort of indices into `entries`: metrics libraries list the handles of servers that have thousands.
+function sortByOrder(indices: number[], entries: Handle[]) {
   const radix = 64;
-  const length = list.length;
-  if (length < radix) return list.sort((a, b) => a.order - b.order);
+  const length = indices.length;
+  if (length < radix / 2) return indices.sort((a, b) => entries[a].order - entries[b].order);
   const ends = $newArrayWithSize<number>(radix);
-  for (let unit = 1; unit < nextHandleOrder; unit *= radix) {
+  let sorted = $newArrayWithSize<number>(length);
+  for (let scale = 1; nextHandleOrder * scale > 1; scale /= radix) {
     for (let digit = 0; digit < radix; digit++) $putByValDirect(ends, digit, 0);
-    for (let i = 0; i < length; i++) ends[(list[i].order / unit) & (radix - 1)]++;
+    for (let i = 0; i < length; i++) ends[(entries[indices[i]].order * scale) & (radix - 1)]++;
     for (let digit = 1; digit < radix; digit++) ends[digit] += ends[digit - 1];
-    const sorted = $newArrayWithSize<ActiveHandle>(length);
     for (let i = length - 1; i >= 0; i--) {
-      $putByValDirect(sorted, --ends[(list[i].order / unit) & (radix - 1)], list[i]);
+      $putByValDirect(sorted, --ends[(entries[indices[i]].order * scale) & (radix - 1)], indices[i]);
     }
-    list = sorted;
+    const spare = indices;
+    indices = sorted;
+    sorted = spare;
   }
-  return list;
+  return indices;
 }
 
-function activeHandles() {
+function listActiveHandles<T>(list: T[], describe: (owner: object, handle: Handle) => T) {
   const entries: any[] = getWeakMapEntries(handles);
-  const active: ActiveHandle[] = [];
-  for (let i = 0; i < entries.length; i += 2) {
-    const handle: Handle = entries[i + 1];
-    const owner = entries[i];
-    if (handle.hasRef && handle.isOpen(owner)) $arrayPush(active, { owner, name: handle.name, order: handle.order });
+  const active: number[] = [];
+  for (let i = 1; i < entries.length; i += 2) {
+    const handle: Handle = entries[i];
+    if (handle.hasRef && handle.isOpen(entries[i - 1])) $arrayPush(active, i);
   }
-  return sortByOrder(active);
+  const sorted = sortByOrder(active, entries);
+  for (let i = 0; i < sorted.length; i++) $arrayPush(list, describe(entries[sorted[i] - 1], entries[sorted[i]]));
+  return list;
 }
 
 function repeat<T>(list: T[], counted: CountedResource, make: () => T) {
@@ -89,14 +86,14 @@ function getActiveRequests() {
 }
 
 function getActiveHandles() {
-  return activeHandles().map(entry => entry.owner);
+  return listActiveHandles([], owner => owner);
 }
 
 function getActiveResourcesInfo() {
   const names: string[] = [];
   repeat(names, CountedResource.FSReqCallback, () => "FSReqCallback");
   repeat(names, CountedResource.FSReqPromise, () => "FSReqPromise");
-  for (const entry of activeHandles()) $arrayPush(names, entry.name);
+  listActiveHandles(names, (_owner, handle) => handle.name);
   repeat(names, CountedResource.Timeout, () => "Timeout");
   const immediates =
     countActiveResources(CountedResource.Immediate) - require("internal/handle_wrap").countPendingCloses();

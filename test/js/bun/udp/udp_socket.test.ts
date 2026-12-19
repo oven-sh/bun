@@ -965,7 +965,16 @@ test.skipIf(!isLinux || !Bun.which("cc"))("udpSocket() closes a socket that refu
       bunExe(),
       "-e",
       /* js */ `
-        const open = () => require("fs").readdirSync("/proc/self/fd").length;
+        const { readdirSync, readlinkSync } = require("fs");
+        // Not what another thread has open for a moment: libc asks /sys or /proc/stat how many processors there are.
+        const lasts = fd => {
+          try {
+            return !/^\\/(sys|proc)\\//.test(readlinkSync("/proc/self/fd/" + fd));
+          } catch {
+            return false;
+          }
+        };
+        const open = () => readdirSync("/proc/self/fd").filter(lasts).length;
         const before = open();
         const codes = new Set();
         for (let i = 0; i < 10; i++) {

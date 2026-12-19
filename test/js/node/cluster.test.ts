@@ -1061,12 +1061,21 @@ import tls from "node:tls";
 const keys = { cert: process.env.CERT, key: process.env.KEY };
 cluster.schedulingPolicy = cluster[process.env.POLICY];
 
+// Another thread can have one open for a moment: libc asks /sys or /proc/stat how many processors there are.
+function isFileOfKernel(fd) {
+  try {
+    return /^\\/(sys|proc)\\//.test(fs.readlinkSync("/proc/self/fd/" + fd));
+  } catch {
+    return false;
+  }
+}
+
 function openFds() {
   let count = 0;
   for (let fd = 0; fd < 256; fd++) {
     try {
       fs.fstatSync(fd);
-      count++;
+      if (!isFileOfKernel(fd)) count++;
     } catch {}
   }
   return count;

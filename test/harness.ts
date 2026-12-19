@@ -1516,11 +1516,11 @@ export function toBeWorkspaceLink(actual: any, expectedLinkPath: string) {
 
 function listFDs(): string[] {
   if (isMacOS) return fs.readdirSync("/dev/fd");
-  // Not what another thread has open for a moment: libc asks /sys how many processors there are.
+  // Not what another thread has open for a moment: libc asks /sys or /proc/stat how many processors there are.
   const open = new Set(
     fs.readdirSync("/proc/self/fd").filter(fd => {
       try {
-        return !fs.readlinkSync(`/proc/self/fd/${fd}`).startsWith("/sys/");
+        return !/^\/(sys|proc)\//.test(fs.readlinkSync(`/proc/self/fd/${fd}`));
       } catch {
         return false;
       }

@@ -1053,7 +1053,7 @@ static JSC::JSPromise* importModuleFrom(Zig::GlobalObject* globalObject, const S
     return promise;
 }
 
-static JSValue importModuleKeySync(Zig::GlobalObject* globalObject, const String& key, const String& requester)
+__attribute__((minsize)) static JSValue importModuleKeySync(Zig::GlobalObject* globalObject, const String& key, const String& requester)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -1243,7 +1243,7 @@ static bool canPatch(const BunPlugin::OnLoad::EvictedModule& evicted)
     return !evicted.wasReset && (!cyclic || (cyclic->status() >= JSC::CyclicModuleRecord::Status::Linked && !cyclic->evaluationError()));
 }
 
-static BunPlugin::OnLoad::EvictedModule* evictedHeldOriginal(Zig::GlobalObject* globalObject, const String& key)
+__attribute__((minsize)) static BunPlugin::OnLoad::EvictedModule* evictedHeldOriginal(Zig::GlobalObject* globalObject, const String& key)
 {
     for (auto& evicted : evictedHeldModules(globalObject, key)) {
         auto* record = dynamicDowncast<JSC::CyclicModuleRecord>(evicted.record.get());
@@ -1253,7 +1253,7 @@ static BunPlugin::OnLoad::EvictedModule* evictedHeldOriginal(Zig::GlobalObject* 
     return nullptr;
 }
 
-static void willGiveOriginal(Zig::GlobalObject* globalObject, JSModuleMock* mock)
+__attribute__((minsize)) static void willGiveOriginal(Zig::GlobalObject* globalObject, JSModuleMock* mock)
 {
     if (std::exchange(mock->hidesModuleOfEarlierTestFile, false))
         Bun::holdModuleForTestFile(globalObject, mock->specifier->tryGetValue().data, String());
@@ -2011,7 +2011,7 @@ static bool isRequirerOfOwnOriginal(Zig::GlobalObject* globalObject, const Strin
 }
 #endif
 
-static JSValue requireOriginalModule(Zig::GlobalObject* globalObject, JSModuleMock* mock)
+__attribute__((minsize)) static JSValue requireOriginalModule(Zig::GlobalObject* globalObject, JSModuleMock* mock)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -3402,7 +3402,7 @@ bool JSModuleMock::defineOwnProperty(JSObject* object, JSC::JSGlobalObject* glob
     return exports && exports->methodTable()->defineOwnProperty(exports, globalObject, propertyName, descriptor, shouldThrow);
 }
 
-static void saveModuleExports(Zig::GlobalObject* globalObject, [[maybe_unused]] const LoadedModule& loaded, JSC::JSModuleNamespaceObject* moduleNamespaceObject, JSObject* overwritten, const Vector<JSC::Identifier, 4>& names, bool isEvicted)
+__attribute__((minsize)) static void saveModuleExports(Zig::GlobalObject* globalObject, [[maybe_unused]] const LoadedModule& loaded, JSC::JSModuleNamespaceObject* moduleNamespaceObject, JSObject* overwritten, const Vector<JSC::Identifier, 4>& names, bool isEvicted)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -3942,7 +3942,7 @@ RegisteredImporters::RegisteredImporters(JSC::VM& vm, JSC::JSModuleLoader* loade
 }
 
 // Whether the body of `importer` has run, or would have got past the import if an earlier test file hadn't run the module already.
-static bool hasImportStatementRun(Zig::GlobalObject* globalObject, const String& importer, const String& imported)
+__attribute__((minsize)) static bool hasImportStatementRun(Zig::GlobalObject* globalObject, const String& importer, const String& imported)
 {
     auto recordOf = [&](const String& key) {
         auto* entry = key.isNull() ? nullptr : Bun::testFileModuleLoader(globalObject)->registryEntry(JSC::Identifier::fromString(JSC::getVM(globalObject), key));
@@ -3969,7 +3969,7 @@ static bool hasImportStatementRun(Zig::GlobalObject* globalObject, const String&
 }
 
 // `importsOf` has the modules that are about to be evicted. Returns the ones that the test file holds, directly or through another, and whether it has run them.
-static HashMap<String, bool> findHeldModules(Zig::GlobalObject* globalObject, HashMap<String, Vector<String>>&& importsOf)
+__attribute__((minsize)) static HashMap<String, bool> findHeldModules(Zig::GlobalObject* globalObject, HashMap<String, Vector<String>>&& importsOf)
 {
     auto& vm = JSC::getVM(globalObject);
     auto& plugins = globalObject->onLoadPlugins;
@@ -4021,7 +4021,7 @@ static HashMap<String, bool> findHeldModules(Zig::GlobalObject* globalObject, Ha
 }
 
 // Once it is evicted, no later pass finds it among the importers of what it imports.
-static void keepHeldModule(Zig::GlobalObject* globalObject, const String& key, bool hasRun, JSC::AbstractModuleRecord* record, Bun::JSCommonJSModule* commonJSModule)
+__attribute__((minsize)) static void keepHeldModule(Zig::GlobalObject* globalObject, const String& key, bool hasRun, JSC::AbstractModuleRecord* record, Bun::JSCommonJSModule* commonJSModule)
 {
     auto& vm = JSC::getVM(globalObject);
     auto& plugins = globalObject->onLoadPlugins;
@@ -4052,7 +4052,7 @@ static void keepHeldModule(Zig::GlobalObject* globalObject, const String& key, b
     kept.last().hasRunForTestFile = hasRun;
 }
 
-static void resetEvictedImportersOf(Zig::GlobalObject* globalObject, Vector<String>&& pending)
+__attribute__((minsize)) static void resetEvictedImportersOf(Zig::GlobalObject* globalObject, Vector<String>&& pending)
 {
     auto& plugins = globalObject->onLoadPlugins;
     if (pending.isEmpty() || plugins.evictedHeldModules.isEmpty())
@@ -4078,7 +4078,7 @@ static void resetEvictedImportersOf(Zig::GlobalObject* globalObject, Vector<Stri
 }
 
 // What an import or a require() of `key` gets now, or once the modules that a mock evicted are back.
-static JSC::JSCell* instanceWithKeptModules(Zig::GlobalObject* globalObject, const String& key)
+__attribute__((minsize)) static JSC::JSCell* instanceWithKeptModules(Zig::GlobalObject* globalObject, const String& key)
 {
     auto& plugins = globalObject->onLoadPlugins;
     if (auto* kept = plugins.evictedPreloadModules.get(key).get())
@@ -4096,7 +4096,7 @@ static JSC::JSCell* instanceWithKeptModules(Zig::GlobalObject* globalObject, con
 
 using EvictedInstances = HashMap<String, JSC::Strong<JSC::JSCell>>;
 
-static void noteKeptModule(Zig::GlobalObject* globalObject, const String& key, unsigned testFile, const EvictedInstances& evictedInstances)
+__attribute__((minsize)) static void noteKeptModule(Zig::GlobalObject* globalObject, const String& key, unsigned testFile, const EvictedInstances& evictedInstances)
 {
     auto& plugins = globalObject->onLoadPlugins;
     if (!plugins.testFileOfKeptModules.add(key, testFile).isNewEntry)
@@ -4115,7 +4115,7 @@ static void noteKeptModule(Zig::GlobalObject* globalObject, const String& key, u
     plugins.requiresOfKeptModules.set(key, WTF::move(requires_));
 }
 
-static void dropKeptModule(Zig::GlobalObject* globalObject, const String& key)
+__attribute__((minsize)) static void dropKeptModule(Zig::GlobalObject* globalObject, const String& key)
 {
     auto& plugins = globalObject->onLoadPlugins;
     plugins.testFileOfKeptModules.remove(key);
@@ -4125,7 +4125,7 @@ static void dropKeptModule(Zig::GlobalObject* globalObject, const String& key)
 }
 
 // If something that a kept module uses was replaced meanwhile, as after jest.resetModules(), the next test file would get two copies of it.
-static void dropKeptModulesOfReplacedModules(Zig::GlobalObject* globalObject)
+__attribute__((minsize)) static void dropKeptModulesOfReplacedModules(Zig::GlobalObject* globalObject)
 {
     auto& plugins = globalObject->onLoadPlugins;
     auto isCurrent = [&](const String& key, JSC::JSCell* instance) {
@@ -4170,7 +4170,7 @@ static bool hasRun(JSC::ModuleRegistryEntry* entry)
 }
 
 // Who has require()d what, from the modules in the require cache.
-static void collectRequirers(Zig::GlobalObject* globalObject, ModuleImporters& requirersOf, RequireKeys& requireKeys)
+__attribute__((minsize)) static void collectRequirers(Zig::GlobalObject* globalObject, ModuleImporters& requirersOf, RequireKeys& requireKeys)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -4219,7 +4219,7 @@ static void collectRequirers(Zig::GlobalObject* globalObject, ModuleImporters& r
 }
 
 #if ENABLE(AOT)
-static Vector<JSC::AOT::ModuleID> compiledModulesMockedByTestFile(const BunPlugin::OnLoad& plugins)
+__attribute__((minsize)) static Vector<JSC::AOT::ModuleID> compiledModulesMockedByTestFile(const BunPlugin::OnLoad& plugins)
 {
     Vector<JSC::AOT::ModuleID> mocked;
     if (!plugins.virtualModules)
@@ -4243,7 +4243,7 @@ static Vector<JSC::AOT::ModuleID> compiledModulesMockedByTestFile(const BunPlugi
 #endif
 
 // The running test file is about to mock a module.
-static void noteModulesFromBeforeMock(Zig::GlobalObject* globalObject)
+__attribute__((minsize)) static void noteModulesFromBeforeMock(Zig::GlobalObject* globalObject)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -4673,9 +4673,14 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
     bool keepsModulesFromBeforeMocks = (evict.keepsModulesFromBeforeMocks || evict.onlyImportersFromEarlierTestFiles || evict.resetsEvictedImporters) && !evict.all && !vm.hasCompiledCode();
     // When the mocks of a test file end, the next one has its number already.
     unsigned runningTestFile = evict.keepsModulesFromBeforeMocks ? plugins.testFile - 1 : plugins.testFile;
+    // After vi.doUnmock() in the test file, the next one gets the mock of the preload again.
+    auto isReplacedByMockOfPreload = [&](const String& key) {
+        auto* mock = evict.keepsModulesFromBeforeMocks && plugins.modulesWithoutMockOfPreload.contains(key) ? registeredModuleMock(globalObject, key) : nullptr;
+        return mock && mock->isFromPreload && !mock->originalExports && !mock->originalCommonJSExports;
+    };
     auto isKept = [&](const String& key) {
         unsigned testFile = plugins.testFileOfModule.get(key);
-        return !testFile || (keepsModulesFromBeforeMocks && (testFile < runningTestFile || plugins.modulesFromBeforeMocks.contains(key)) && !plugins.mockingModules.contains(key) && !gotWhatRanUnderMock.contains(key));
+        return !testFile || (keepsModulesFromBeforeMocks && !isReplacedByMockOfPreload(key) && (testFile < runningTestFile || plugins.modulesFromBeforeMocks.contains(key)) && !plugins.mockingModules.contains(key) && !gotWhatRanUnderMock.contains(key));
     };
     auto importCallersOf = [&](const String& key) -> HashSet<String> {
         auto callers = evict.all ? plugins.importCallersUnderMocks.end() : plugins.importCallersUnderMocks.find(key);
@@ -4979,7 +4984,7 @@ static void keepInFlightModuleMock(Zig::GlobalObject* globalObject, JSModuleMock
         globalObject->onLoadPlugins.moduleMocksBeingLoaded.add(specifier, JSC::Strong<JSC::JSObject> { globalObject->vm(), mock });
 }
 
-static void restoreOverwrittenExports(Zig::GlobalObject* globalObject, JSC::JSModuleNamespaceObject* moduleNamespace, JSObject* overwritten)
+__attribute__((minsize)) static void restoreOverwrittenExports(Zig::GlobalObject* globalObject, JSC::JSModuleNamespaceObject* moduleNamespace, JSObject* overwritten)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -5036,7 +5041,7 @@ static void restoreOverwrittenExports(Zig::GlobalObject* globalObject, JSC::JSMo
     }
 }
 
-static void unregisterEvictedHeldOriginal(Zig::GlobalObject* globalObject, const String& specifier, ModulesToEvict& evict)
+__attribute__((minsize)) static void unregisterEvictedHeldOriginal(Zig::GlobalObject* globalObject, const String& specifier, ModulesToEvict& evict)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -5053,7 +5058,7 @@ static void unregisterEvictedHeldOriginal(Zig::GlobalObject* globalObject, const
     }
 }
 
-static void restoreEvictedHeldModules(Zig::GlobalObject* globalObject, const String& key, ModulesToEvict& evict)
+__attribute__((minsize)) static void restoreEvictedHeldModules(Zig::GlobalObject* globalObject, const String& key, ModulesToEvict& evict)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -5444,7 +5449,7 @@ static void noteRestoredOriginal(Zig::GlobalObject* globalObject, JSModuleMock* 
 }
 #endif
 
-static void unmockModule(Zig::GlobalObject* globalObject, JSModuleMock* mock, const String& specifier, JSModuleMock* laterMock = nullptr, bool alsoEndsInPlainRun = true)
+__attribute__((minsize)) static void unmockModule(Zig::GlobalObject* globalObject, JSModuleMock* mock, const String& specifier, JSModuleMock* laterMock = nullptr, bool alsoEndsInPlainRun = true)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -5726,7 +5731,7 @@ static bool mentionsOriginalModule(Zig::GlobalObject* globalObject, JSC::CallFra
 static void restoreStashedFactories(Zig::GlobalObject*, JSModuleMock*);
 
 // In `bun test` vi.doUnmock() and the handle's dispose restore what vi.doMock() stashed, see stashLoadedModule(). Over a preload mock that is its module.
-static void didEndMockOverPreload(Zig::GlobalObject* globalObject, JSModuleMock* ended, const String& specifier)
+__attribute__((minsize)) static void didEndMockOverPreload(Zig::GlobalObject* globalObject, JSModuleMock* ended, const String& specifier)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -5875,7 +5880,7 @@ static std::optional<JSC::AOT::ModuleID> findFileToPatchBesideVariant(Zig::Globa
     return isVariantOfPatchedFile(globalObject, specifier, JSC::AOT::ModuleID(*mock->unevaluatedCompiledModule), *file) ? file : std::nullopt;
 }
 
-static void patchFileBesideVariant(Zig::GlobalObject* globalObject, JSModuleMock* mock, LoadedModule loaded, JSC::AOT::ModuleID file)
+__attribute__((minsize)) static void patchFileBesideVariant(Zig::GlobalObject* globalObject, JSModuleMock* mock, LoadedModule loaded, JSC::AOT::ModuleID file)
 {
     loaded.compiledModule = file;
     auto variant = std::exchange(mock->unevaluatedCompiledModule, std::nullopt);
@@ -5885,7 +5890,7 @@ static void patchFileBesideVariant(Zig::GlobalObject* globalObject, JSModuleMock
 #endif
 
 // A factory that imports its own module gets what is under the key of the original.
-static void registerEvictedHeldOriginal(Zig::GlobalObject* globalObject, const String& specifier)
+__attribute__((minsize)) static void registerEvictedHeldOriginal(Zig::GlobalObject* globalObject, const String& specifier)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -5909,7 +5914,7 @@ static void registerEvictedHeldOriginal(Zig::GlobalObject* globalObject, const S
 }
 
 // Nothing is loaded under the key of `mock`, which has replaced `previous`. Returns the promise of its factory if that is pending.
-static JSC::JSPromise* patchEvictedHeldModules(Zig::GlobalObject* globalObject, JSModuleMock* mock, JSModuleMock* previous, const String& specifier)
+__attribute__((minsize)) static JSC::JSPromise* patchEvictedHeldModules(Zig::GlobalObject* globalObject, JSModuleMock* mock, JSModuleMock* previous, const String& specifier)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -6251,7 +6256,7 @@ static bool endMockBehindRegisteredMock(Zig::GlobalObject* globalObject, JSModul
     return true;
 }
 
-bool runCompiledMock(Zig::GlobalObject* globalObject, JSC::AOT::ModuleID module)
+__attribute__((minsize)) bool runCompiledMock(Zig::GlobalObject* globalObject, JSC::AOT::ModuleID module)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -6601,7 +6606,7 @@ static bool reachesOriginal(Zig::GlobalObject* globalObject, const BunPlugin::On
     return true;
 }
 
-static bool waitsForMockOf(Zig::GlobalObject* globalObject, JSModuleMock* running, const Vector<JSObject*, 2>& callers, std::optional<JSC::AOT::CurrentImportCall> import, WaitsOfCallers& waits)
+__attribute__((minsize)) static bool waitsForMockOf(Zig::GlobalObject* globalObject, JSModuleMock* running, const Vector<JSObject*, 2>& callers, std::optional<JSC::AOT::CurrentImportCall> import, WaitsOfCallers& waits)
 {
     // Importers that do not see a mock do not wait for it.
     if (import && running->unevaluatedCompiledModule == import->importTarget.index() && !JSC::AOT::isMockedForImportCall(globalObject, import->importTarget, import->callerModule))
@@ -6818,7 +6823,7 @@ bool isInCompiledFactoryChain(Zig::GlobalObject* globalObject, JSC::AOT::ModuleI
 
 // `state` is an array: the calling factories (as an array), then the promises of the factories that the caller started and has not waited for. `source` is the importing file. In the loader's first request the array begins with the key of its fetch.
 // Whether the factory may wait for the module that the loader fetches under this key, directly or by way of another factory.
-static bool mayFactoryAwaitFetch(Zig::GlobalObject* globalObject, JSModuleMock* factory, const String& key)
+__attribute__((minsize)) static bool mayFactoryAwaitFetch(Zig::GlobalObject* globalObject, JSModuleMock* factory, const String& key)
 {
     auto module = JSC::AOT::findModule(key, key.hash());
     Vector<JSObject*, 4> waiting { factory };
@@ -6859,7 +6864,7 @@ static JSC::JSPromise* waitForPatch(Zig::GlobalObject* globalObject, JSC::JSProm
     return settled;
 }
 
-JSC::JSPromise* nextPendingCompiledFactory(Zig::GlobalObject* globalObject, const WTF::ScopedLambda<bool(JSC::AOT::ModuleID)>& isInGraph, JSC::AOT::PendingFactoryRequester requester, JSC::JSValue& state)
+__attribute__((minsize)) JSC::JSPromise* nextPendingCompiledFactory(Zig::GlobalObject* globalObject, const WTF::ScopedLambda<bool(JSC::AOT::ModuleID)>& isInGraph, JSC::AOT::PendingFactoryRequester requester, JSC::JSValue& state)
 {
     auto& factories = globalObject->onLoadPlugins.compiledMockFactories;
     auto& patches = globalObject->onLoadPlugins.patchesOfRequiredMocks;
@@ -7137,7 +7142,7 @@ static WTF::BitVector unfinishedModulesOfLoad(Zig::GlobalObject* globalObject, J
 }
 
 // An import may reach the package by a statement, so each import of an ES module counts.
-static void runMocksOverPatches(Zig::GlobalObject* globalObject, JSC::AOT::ModuleID requested)
+__attribute__((minsize)) static void runMocksOverPatches(Zig::GlobalObject* globalObject, JSC::AOT::ModuleID requested)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
@@ -8650,7 +8655,7 @@ static std::optional<JSC::AOT::ModuleID> commonJSFileOfPreloadSetAside(Zig::Glob
 }
 #endif
 
-static JSC::EncodedJSValue unmock(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callframe, JSValue returned)
+__attribute__((minsize)) static JSC::EncodedJSValue unmock(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callframe, JSValue returned)
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -8665,9 +8670,14 @@ static JSC::EncodedJSValue unmock(JSC::JSGlobalObject* lexicalGlobalObject, JSC:
         if (mock->wasRestoredByTestMock)
             return JSValue::encode(returned);
 #endif
-        if (mock->isFromPreload && !JSMock__isInPreload(globalObject))
+        if (mock->isFromPreload && !JSMock__isInPreload(globalObject)) {
             globalObject->onLoadPlugins.displacedPreloadModuleMocks.append(JSC::Strong<JSC::JSObject> { vm, mock });
+            globalObject->onLoadPlugins.modulesWithoutMockOfPreload.add(specifier.key);
+        }
 #if ENABLE(AOT)
+        // The next test file gets this mock again, so nothing that is linked to the original goes back to it.
+        if (auto file = mock->isFromPreload && vm.hasCompiledCode() && !JSMock__isInPreload(globalObject) ? Bun::findMockedModule(specifier.key) : std::nullopt)
+            JSC::AOT::noteMockOfTestFile(globalObject, *file);
         if (auto file = vm.hasCompiledCode() && Bun::isBunTest ? Bun::compiledModuleForPath(specifier.key) : std::nullopt)
             JSC::AOT::tellIfMockedBelowImport(globalObject, *file, Bun::compiledModuleForPath(callerPath(vm, callframe)));
         // In `bun test` a require() beside an async factory runs the file again.
@@ -9250,7 +9260,7 @@ extern "C" [[ZIG_EXPORT(nothrow)]] void JSMock__didBeginTestFile(Zig::GlobalObje
 }
 
 // The mocks of the test file have ended. What they wrote through an evicted module may be in a variable of a module that stays. Collects those modules.
-static void endPatchesOfVariables(Zig::GlobalObject* globalObject, HashSet<JSC::AbstractModuleRecord*>& declaringModules)
+__attribute__((minsize)) static void endPatchesOfVariables(Zig::GlobalObject* globalObject, HashSet<JSC::AbstractModuleRecord*>& declaringModules, MarkedArgumentBuffer& roots)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -9281,18 +9291,23 @@ static void endPatchesOfVariables(Zig::GlobalObject* globalObject, HashSet<JSC::
                 saved->putDirectMayBeIndex(globalObject, name, original);
                 RETURN_IF_EXCEPTION(scope, );
             }
-            if (auto* mock = mocksThatGoOn.get(saved.get()); !overwrittenMocks.containsIf([&](auto& each) { return each.get() == mock; }))
-                overwrittenMocks.append({ vm, mock });
+            auto* mock = mocksThatGoOn.get(saved.get());
+            if (overwrittenMocks.containsIf([&](auto& each) { return each.get() == mock; }))
+                continue;
+            size_t index = overwrittenMocks.size();
+            while (index && overwrittenMocks[index - 1]->patchOrder > mock->patchOrder)
+                --index;
+            overwrittenMocks.insert(index, JSC::Strong<JSModuleMock> { vm, mock });
         }
         if (!std::exchange(patched.wasChangedThroughEvictedModule, false))
             continue;
         auto* record = findExportVariable(globalObject, moduleNamespace, patched.exportName).record;
         RETURN_IF_EXCEPTION(scope, );
         declaringModules.add(record);
+        roots.append(record);
     }
     plugins.patchedVariables.removeIf([](auto& each) { return each.value.savedIn.isEmpty(); });
 
-    std::ranges::sort(overwrittenMocks, {}, [](auto& mock) { return mock->patchOrder; });
     for (auto& mock : overwrittenMocks) {
         if (mock->state != JSModuleMock::State::Settled)
             continue;
@@ -9514,9 +9529,11 @@ extern "C" [[ZIG_EXPORT(nothrow)]] __attribute__((minsize)) void JSMock__undoMod
     }
     plugins.evictedHeldModules.clear();
     HashSet<JSC::AbstractModuleRecord*> declaringModules;
-    endPatchesOfVariables(globalObject, declaringModules);
+    MarkedArgumentBuffer rootsOfDeclaringModules;
+    endPatchesOfVariables(globalObject, declaringModules, rootsOfDeclaringModules);
     if (scope.exception()) [[unlikely]]
         (void)scope.tryClearException();
+    RELEASE_ASSERT(!rootsOfDeclaringModules.hasOverflowed());
 
     // If a function has requested something under the mocks, the eviction below finds out what may keep it, and what has to run again with that.
     giveBackPreloadModules(globalObject, !plugins.importCallersUnderMocks.isEmpty());
@@ -9672,6 +9689,7 @@ extern "C" [[ZIG_EXPORT(nothrow)]] __attribute__((minsize)) void JSMock__undoMod
     if (scope.exception()) [[unlikely]]
         (void)scope.tryClearException();
     plugins.modulesFromBeforeMocks.clear();
+    plugins.modulesWithoutMockOfPreload.clear();
     plugins.importCallersUnderMocks.clear();
     plugins.callersThatMayKeepMocks.clear();
     plugins.testFileHasMocked = false;
@@ -10994,7 +11012,7 @@ void noteImportCall(Zig::GlobalObject* globalObject, JSC::JSModuleLoader* loader
     globalObject->onLoadPlugins.importCallersUnderMocks.ensure(key, [] { return WTF::HashSet<String>(); }).iterator->value.add(caller);
 }
 
-JSC::JSPromise* importModuleGivenBack(Zig::GlobalObject* globalObject, JSC::JSModuleLoader* loader, const JSC::Identifier& key)
+__attribute__((minsize)) JSC::JSPromise* importModuleGivenBack(Zig::GlobalObject* globalObject, JSC::JSModuleLoader* loader, const JSC::Identifier& key)
 {
     if (!globalObject->onLoadPlugins.modulesGivenBack.contains(key.string()) || loader != testFileModuleLoader(globalObject))
         return nullptr;
@@ -11024,7 +11042,7 @@ void evictModuleThatNothingFetches(Zig::GlobalObject* globalObject, const JSC::I
 }
 
 // The test file holds the module already, so whoever asks for it now gets that one and not another copy.
-static void registerEvictedHeldModule(Zig::GlobalObject* globalObject, const String& key)
+__attribute__((minsize)) static void registerEvictedHeldModule(Zig::GlobalObject* globalObject, const String& key)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -11053,7 +11071,7 @@ static void registerEvictedHeldModule(Zig::GlobalObject* globalObject, const Str
     RETURN_IF_EXCEPTION(scope, );
 }
 
-void holdModuleForTestFile(Zig::GlobalObject* globalObject, const String& key, const String& requester, bool isImportStatement)
+__attribute__((minsize)) void holdModuleForTestFile(Zig::GlobalObject* globalObject, const String& key, const String& requester, bool isImportStatement)
 {
     BUN_BEGIN_REMOVABLE_ENTRY_POINT(Test, ReturnDefault, void)
     auto& plugins = globalObject->onLoadPlugins;
@@ -11093,7 +11111,7 @@ void holdModuleForTestFile(Zig::GlobalObject* globalObject, const String& key, c
     BUN_END_REMOVABLE_ENTRY_POINT
 }
 
-static void resetEvictedHeldModules(Zig::GlobalObject* globalObject, const String& key)
+__attribute__((minsize)) static void resetEvictedHeldModules(Zig::GlobalObject* globalObject, const String& key)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -11110,14 +11128,14 @@ static void resetEvictedHeldModules(Zig::GlobalObject* globalObject, const Strin
         evicted.wasReset = true;
 }
 
-void didRemoveModuleInTest(Zig::GlobalObject* globalObject, const String& key)
+__attribute__((minsize)) void didRemoveModuleInTest(Zig::GlobalObject* globalObject, const String& key)
 {
     BUN_BEGIN_REMOVABLE_ENTRY_POINT(Test, ReturnDefault, void)
     resetEvictedHeldModules(globalObject, key);
     BUN_END_REMOVABLE_ENTRY_POINT
 }
 
-static bool isBodyOfModuleRunning(Zig::GlobalObject* globalObject, const String& key)
+__attribute__((minsize)) static bool isBodyOfModuleRunning(Zig::GlobalObject* globalObject, const String& key)
 {
     auto& vm = JSC::getVM(globalObject);
     auto* loader = testFileModuleLoader(globalObject);

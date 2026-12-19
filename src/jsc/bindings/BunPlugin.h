@@ -168,6 +168,8 @@ public:
         WTF::HashSet<String> modulesGivenBack = {};
         // What the running test file has loaded and run, except under one of its own mocks.
         WTF::HashSet<String> modulesFromBeforeMocks = {};
+        // What the running test file has unmocked although a preload mocks it. The next test file gets the mock again.
+        WTF::HashSet<String> modulesWithoutMockOfPreload = {};
         // Who has called import() for a module while a mock of the running test file was in place. The loader keeps no such edge.
         WTF::HashMap<String, WTF::HashSet<String>> importCallersUnderMocks = {};
         // Those of a module that the test file has mocked, or that was evicted since.
@@ -367,6 +369,7 @@ public:
             clearKeepingBodyMocks();
             requiresOfModules.clear();
             modulesFromBeforeMocks.clear();
+            modulesWithoutMockOfPreload.clear();
             importCallersUnderMocks.clear();
             callersThatMayKeepMocks.clear();
             evictedPreloadModules.clear();

@@ -1286,7 +1286,7 @@ bool willUnmockCompiledFile(Zig::GlobalObject* globalObject, const String& key, 
     return runsAtNextLoad;
 }
 
-void didUnmockCompiledFile(Zig::GlobalObject* globalObject, const String& key, bool runsAtNextLoad, bool restoresOriginal, bool factoryIsPending)
+__attribute__((minsize)) void didUnmockCompiledFile(Zig::GlobalObject* globalObject, const String& key, bool runsAtNextLoad, bool restoresOriginal, bool factoryIsPending)
 {
     // Nothing is under the file's own key, so the next load evaluates the file. If the build has not seen that the file may leave the program, its compiled body runs again,
     // and the evaluation under the key of the original is kept for the next mock. Not if this end restored a preload mock, or while the factory of the ended mock is pending.

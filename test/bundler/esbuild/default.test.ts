@@ -6031,6 +6031,30 @@ describe.concurrent("bundler", () => {
       run: { stdout: cases.map(() => "1 2").join("\n") },
     });
   }
+  for (const [name, code] of Object.entries({
+    If: `export let a = 1; if (a) { exports.b = 2 }`,
+    ModuleExports: `export let a = 1; if (a) { module.exports.b = 2 }`,
+    CalledFunction: `export let a = 1; function store() { exports.b = 2 } store()`,
+    StoreAndRead: `export let a = 1; if (a) { exports.c = 3; exports.b = exports.c - a }`,
+    TopLevelAwait: `let one = await 1; if (one) { exports.a = one; exports.b = 2 }`,
+    BesideTopLevel: `export let a = 1; exports.c = 3; if (a) { exports.b = exports.c - a }`,
+  })) {
+    itBundled(`default/CommonJSExportsNestedInESM-${name}`, {
+      files: {
+        "/entry.js": `import * as ns from 'mixed'; console.log(ns.a, ns.b)`,
+        "/node_modules/mixed/index.js": code,
+      },
+      run: { stdout: "1 2" },
+    });
+  }
+  itBundled("default/CommonJSExportsNestedInESM-NamedImport", {
+    files: {
+      "/entry.js": `import { a, b } from 'mixed'; console.log(a, b)`,
+      "/node_modules/mixed/index.js": `export let a = 1; if (a) { exports.b = 2 }`,
+    },
+    bundleWarnings: {},
+    run: { stdout: "1 2" },
+  });
   itBundled("default/CommonJSModuleMixedIntoESM", {
     files: {
       "/entry.js": /* js */ `

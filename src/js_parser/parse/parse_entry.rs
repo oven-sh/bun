@@ -970,6 +970,157 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             };
         }
     }
+
+    /// The names that an `export` statement of the file exports. `ImportScanner` records them later.
+    fn for_each_exported_name(&self, stmt: &Stmt, each: &mut dyn FnMut(&[u8])) {
+        let name_of = |r#ref: js_ast::Ref| self.symbols[r#ref.inner_index() as usize].original_name;
+        match stmt.data {
+            js_ast::StmtData::SFunction(function)
+                if (function.func.flags).contains(bun_ast::flags::Function::IsExport) =>
+            {
+                if let Some(name) = function.func.name {
+                    each(name_of(name.ref_));
+                }
+            }
+            js_ast::StmtData::SClass(class) if class.is_export => {
+                if let Some(name) = class.class.class_name {
+                    each(name_of(name.ref_));
+                }
+            }
+            js_ast::StmtData::SLocal(local) if local.is_export => {
+                let mut pending: Vec<js_ast::Binding> =
+                    local.decls.iter().map(|decl| decl.binding).collect();
+                while let Some(binding) = pending.pop() {
+                    match binding.data {
+                        js_ast::b::B::BMissing(_) => {}
+                        js_ast::b::B::BIdentifier(name) => each(name_of(name.r#ref)),
+                        js_ast::b::B::BArray(array) => {
+                            pending.extend(array.items.slice().iter().map(|item| item.binding));
+                        }
+                        js_ast::b::B::BObject(object) => {
+                            pending.extend(object.properties.slice().iter().map(|it| it.value));
+                        }
+                    }
+                }
+            }
+            js_ast::StmtData::SExportDefault(_) => each(b"default"),
+            js_ast::StmtData::SExportClause(clause) => {
+                for item in clause.items.slice() {
+                    each(item.alias.slice());
+                }
+            }
+            js_ast::StmtData::SExportFrom(from) => {
+                for item in from.items.slice() {
+                    each(item.alias.slice());
+                }
+            }
+            js_ast::StmtData::SExportStar(star) => {
+                if let Some(alias) = &star.alias {
+                    each(alias.original_name.slice());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// In an ES module, `exports.name` that no top-level statement declared gets
+    /// `var $name` and `export { $name as name }`, in a part of its own in `before`.
+    /// A name that the file exports itself, and every name once `exports` is assigned,
+    /// stays a property of the namespace object, which each part that prints it then uses.
+    fn declare_commonjs_exports_of_es_module(
+        &mut self,
+        before: &mut BumpVec<'a, js_ast::Part>,
+        others: [&mut [js_ast::Part]; 3],
+    ) {
+        let is_replaced = self.commonjs_module_exports_assigned_deoptimized;
+        let mut is_property = vec![is_replaced; self.commonjs_named_exports.count()];
+        if !is_replaced {
+            let named = &self.commonjs_named_exports;
+            let parts = (before.iter()).chain(others.iter().flat_map(|parts| parts.iter()));
+            for stmt in parts.flat_map(|part| part.stmts.iter()) {
+                self.for_each_exported_name(stmt, &mut |name| {
+                    if let Some(index) = named.get_index(name) {
+                        is_property[index] = true;
+                    }
+                });
+            }
+        }
+
+        let mut properties: bun_collections::HashMap<js_ast::Ref, ()> = Default::default();
+        for (index, is_property) in is_property.into_iter().enumerate() {
+            let export = &mut self.commonjs_named_exports.values_mut()[index];
+            if !export.needs_decl {
+                continue;
+            }
+            let (ref_, loc) = (export.loc_ref.ref_, export.loc_ref.loc);
+            if is_property {
+                properties.insert(ref_, ());
+                continue;
+            }
+            export.needs_decl = false;
+
+            let alias = js_ast::StoreStr::new(&self.commonjs_named_exports.keys()[index][..]);
+            let binding = self.b(B::Identifier { r#ref: ref_ }, loc);
+            let local = self.s(
+                S::Local {
+                    kind: S::Kind::KVar,
+                    is_export: false,
+                    origin: S::LocalOrigin::CommonJsExport,
+                    decls: G::DeclList::init_one(G::Decl {
+                        binding,
+                        value: None,
+                    }),
+                },
+                loc,
+            );
+            let items = core::slice::from_mut(self.arena.alloc(js_ast::ClauseItem {
+                alias,
+                alias_loc: loc,
+                name: js_ast::LocRef { ref_, loc },
+                ..Default::default()
+            }));
+            let export = self.s(
+                S::ExportClause {
+                    items: bun_ast::StoreSlice::new_mut(items),
+                    is_single_line: true,
+                },
+                loc,
+            );
+            let mut declared_symbols =
+                bun_ast::DeclaredSymbolList::init_capacity(1).expect("unreachable");
+            declared_symbols.append_assume_capacity(DeclaredSymbol {
+                ref_,
+                is_top_level: true,
+            });
+            before.push(js_ast::Part {
+                stmts: self.arena.alloc_slice_copy(&[local, export]).into(),
+                declared_symbols,
+                can_be_removed_if_unused: true,
+                ..Default::default()
+            });
+        }
+        if properties.is_empty() {
+            return;
+        }
+
+        let mut printed: u32 = 0;
+        for part in (before.iter_mut()).chain(others.into_iter().flatten()) {
+            let count = (part.symbol_uses.iter())
+                .filter(|(ref_, _)| properties.contains_key(*ref_))
+                .fold(0u32, |count, (_, uses)| {
+                    count.saturating_add(uses.count_estimate())
+                });
+            if count > 0 {
+                part.symbol_uses
+                    .get_or_put_value(self.exports_ref, Default::default())
+                    .value_ptr
+                    .merge(js_ast::symbol::Use::unscoped(count));
+                printed = printed.saturating_add(count);
+            }
+        }
+        let exports = &mut self.symbols[self.exports_ref.inner_index() as usize];
+        exports.use_count_estimate = exports.use_count_estimate.saturating_add(printed);
+    }
 }
 
 impl<'a, 'log> Parser<'a, 'log> {
@@ -1766,6 +1917,31 @@ impl<'a, 'log> Parser<'a, 'log> {
                         for export_ref in p.commonjs_named_exports.values().iter() {
                             needs_decl_count += export_ref.needs_decl as usize;
                         }
+                        let uses_arguments = p
+                            .module_scope()
+                            .members
+                            .get(b"arguments".as_slice())
+                            .is_some();
+                        let needs_wrapper = p.has_top_level_function_merged_with_var
+                            || p.has_top_level_return
+                            || uses_arguments;
+                        // "export" or a top-level "await" makes the file an ES module, which keeps
+                        // its own exports: a name that only a nested statement uses is declared too.
+                        if needs_decl_count > 0
+                            && p.why_es_module().is_some()
+                            && (needs_decl_count == export_names_len || !needs_wrapper)
+                        {
+                            p.declare_commonjs_exports_of_es_module(
+                                &mut before,
+                                [
+                                    parts.as_mut_slice(),
+                                    hoisted_mocks.as_mut_slice(),
+                                    imports_after_hoisted_mocks.as_mut_slice(),
+                                ],
+                            );
+                            force_esm = true;
+                            break 'break_optimize;
+                        }
                         // This is a workaround for packages which have broken ESM checks
                         // If they never actually assign to exports.foo, only check for it
                         // and the package specifies type "module"
@@ -1781,18 +1957,7 @@ impl<'a, 'log> Parser<'a, 'log> {
                             }
                         }
 
-                        let uses_arguments = p
-                            .module_scope()
-                            .members
-                            .get(b"arguments".as_slice())
-                            .is_some();
-                        if needs_decl_count > 0
-                            || p.has_top_level_function_merged_with_var
-                            // These need the wrapper
-                            || p.has_top_level_return
-                            || uses_arguments
-                            || module_escapes
-                        {
+                        if needs_decl_count > 0 || needs_wrapper || module_escapes {
                             p.deoptimize_commonjs_named_exports();
                         }
                     }

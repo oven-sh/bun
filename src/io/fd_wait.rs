@@ -20,7 +20,7 @@ use crate::fifo_watch::{FifoWatch, is_fifo, is_fifo_readable};
 
 bun_core::define_scoped_log!(log, FdWait, hidden);
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Interest {
     Readable,
     Writable,
@@ -93,6 +93,13 @@ impl FdWait {
     #[inline]
     pub fn fd(&self) -> Fd {
         self.fd.get()
+    }
+
+    /// For a job that has more than one descriptor. It owns `fd` itself.
+    pub fn change(&mut self, interest: Interest, fd: Fd) {
+        if (self.interest, self.fd()) != (interest, fd) {
+            *self = Self::new(interest, JobFd::Borrowed(fd));
+        }
     }
 }
 

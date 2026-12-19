@@ -88,9 +88,11 @@ pub(crate) fn write_embedded_template_expression<'a>(
 /// break there for a comment and for type arguments that break. After any other line break, like the one in
 /// ``css⏎`a` ``, it keeps the template the next time, so only those count here.
 ///
-/// Type arguments that are wider than a line break wherever they are, so oxfmt moves the template the second time it
-/// formats them, and what is printed here is that, the first time. Those that fit on a line, but not behind what is
-/// before them, are not known to break before they are printed: they take two runs here too.
+/// Type arguments that don't fit on a line break wherever they are, so oxfmt moves the template the second time it
+/// formats them, and what is printed here is that, the first time. Where they start on their line is known only of a
+/// tag that can't break, `css` or `styled.div`: it is measured with them. Behind any other tag, the arguments of a call
+/// for one, the printer decides, so type arguments that fit on a line of their own aren't known to break before they
+/// are printed: they take two runs here too.
 pub(crate) fn line_break_after_tag_forbids_hug<'a>(e: Expr<'a>, f: &mut Formatter<'a>) -> bool {
     if !f.options().flavor.is_oxfmt()
         || !matches!(
@@ -125,10 +127,17 @@ pub(crate) fn line_break_after_tag_forbids_hug<'a>(e: Expr<'a>, f: &mut Formatte
         return false;
     };
     let type_arguments = type_arguments(call.type_args(), Node::Expr(e));
-    // A tag that takes several lines says nothing: the type arguments are behind its last line.
+    // `a` and `a.b`: see `should_inline` in member_expression.rs.
+    let tag_on_their_line = match tag.kind() {
+        ExprKind::Ident(_) => Some(tag),
+        ExprKind::Dot { obj, .. } if matches!(obj.kind(), ExprKind::Ident(_)) => Some(tag),
+        _ => None,
+    };
     f.speculate_will_break(&WithSpan(type_arguments, span))
-        || f.speculate_flat_width_of_last_line(&format_args!(tag, type_arguments, "`"))
-            > f.options().line_width.value()
+        || f.speculate_flat_width_of_last_line(&format_args!(
+            tag_on_their_line,
+            type_arguments, "`"
+        )) > f.options().line_width.value()
 }
 
 /// `` tag`a${b}c` ``. Prettier's `printTaggedTemplateExpression`.

@@ -1772,6 +1772,13 @@ describe.concurrent("bun fmt", () => {
         "const f = (x) => styled.div.attrs((props) => {\n  return props;\n})<{ p: number }>`\n  color: red;\n`;\nfoo(styled.div.attrs((props) => {\n  return props;\n})<P>`\n  color: red;\n`);\nconst f = (x) => styled.div.attrs({\n  // c\n  a: 1,\n})<P>`\n  color: red;\n`;\nconst f = (x) =>\n  css.with(`\n  a\n`)<P>`color: red;`;\n",
       ],
       [
+        "a tag with a call in it, which breaks before its type arguments do",
+        "o.ts",
+        'const f = (x) => styled(ButtonBase).attrs({ type: "button", role: "presentation" })<{ active: boolean }>`color: red;`;\nconst f = (x) => styled(ButtonBase).attrs({ type: "button", role: "presentation" })<Active | Inactive>`color: red;`;\nfoo(styled(ButtonBase).attrs({ type: "button", role: "presentation", name: "aaaaaaa" })<{ active: boolean }>`color: red;`);\nconst f = (x) => styled.div.withConfig({ shouldForwardProp: (p) => p !== "active" })<{ active: boolean }>`color: red;`;\n',
+        'const f = (x) => styled(ButtonBase).attrs({\n  type: "button",\n  role: "presentation",\n})<{ active: boolean }>`\n  color: red;\n`;\nconst f = (x) => styled(ButtonBase).attrs({\n  type: "button",\n  role: "presentation",\n})<Active | Inactive>`\n  color: red;\n`;\nfoo(styled(ButtonBase).attrs({\n  type: "button",\n  role: "presentation",\n  name: "aaaaaaa",\n})<{ active: boolean }>`\n  color: red;\n`);\nconst f = (x) => styled.div.withConfig({\n  shouldForwardProp: (p) => p !== "active",\n})<{ active: boolean }>`\n  color: red;\n`;\n',
+        'const f = (x) => styled(ButtonBase).attrs({\n  type: "button",\n  role: "presentation",\n})<{ active: boolean }>`\n  color: red;\n`;\nconst f = (x) => styled(ButtonBase).attrs({\n  type: "button",\n  role: "presentation",\n})<Active | Inactive>`\n  color: red;\n`;\nfoo(styled(ButtonBase).attrs({\n  type: "button",\n  role: "presentation",\n  name: "aaaaaaa",\n})<{ active: boolean }>`\n  color: red;\n`);\nconst f = (x) => styled.div.withConfig({\n  shouldForwardProp: (p) => p !== "active",\n})<{ active: boolean }>`\n  color: red;\n`;\n',
+      ],
+      [
         "a `${}` that breaks in a media query",
         "d.tsx",
         "const Text = styled.div`\n  @media (min-width: ${FIRST_BREAKPOINT}px) and (max-width: ${\n    SECOND_BREAKPOINT - 1\n  }px) {\n    max-width: 380px;\n  }\n`;\n",
@@ -1845,9 +1852,9 @@ describe.concurrent("bun fmt", () => {
     });
 
     // oxfmt keeps a template behind a `=>` or a `(` unless the text has a line break between the tag and the backtick.
-    // Type arguments that are wider than a line break wherever they are, so oxfmt moves the template the second time
-    // it formats the text. That is printed the first time. Each row is the text, and what oxfmt 0.72.0 prints for it
-    // the first time and from then on.
+    // Type arguments that don't fit on a line, alone or behind a tag that can't break, break wherever they are, so
+    // oxfmt moves the template the second time it formats the text. That is printed the first time. Each row is the
+    // text, and what oxfmt 0.72.0 prints for it the first time and from then on.
     test.each([
       [
         "const f = (x) => styled(x)<{ aaaaaaaaaaaaaaa: number; bbbbbbbbbbbbbbbbbb: string; ccccccccccccccc: boolean }>`color: red;`;\n",
@@ -1874,7 +1881,12 @@ describe.concurrent("bun fmt", () => {
         "const i = (x) => styled.div.attrs((props) => {\n  return props;\n})<{\n  aaaaaaaaaaaaaaa: number;\n  bbbbbbbbbbbbbbbbbb: string;\n  ccccccccccccccc: boolean;\n}>`\n  color: red;\n`;\n",
         "const i = (x) =>\n  styled.div.attrs((props) => {\n    return props;\n  })<{\n    aaaaaaaaaaaaaaa: number;\n    bbbbbbbbbbbbbbbbbb: string;\n    ccccccccccccccc: boolean;\n  }>`\n    color: red;\n  `;\n",
       ],
-    ])("type arguments of a tag that are wider than a line: %j", async (text, first, then) => {
+      [
+        "const f = (x) => styled.button<{ aaaaaaaaaaaaaaa: number; bbbbbbbbbbbbbbbbbb: string; cccccccccc: boolean }>`color: red;`;\n",
+        "const f = (x) => styled.button<{\n  aaaaaaaaaaaaaaa: number;\n  bbbbbbbbbbbbbbbbbb: string;\n  cccccccccc: boolean;\n}>`\n  color: red;\n`;\n",
+        "const f = (x) =>\n  styled.button<{\n    aaaaaaaaaaaaaaa: number;\n    bbbbbbbbbbbbbbbbbb: string;\n    cccccccccc: boolean;\n  }>`\n    color: red;\n  `;\n",
+      ],
+    ])("type arguments of a tag that don't fit on a line: %j", async (text, first, then) => {
       expect(first).not.toBe(then);
       const files = { ...oxfmt(), "a.ts": text, "b.ts": first, "c.ts": then };
       const result = await format(files, [], { reads: ["a.ts", "b.ts", "c.ts"] });

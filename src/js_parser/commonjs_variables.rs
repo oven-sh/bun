@@ -28,7 +28,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     /// After "var exports = {}", "exports" is not "module.exports". Runs after `scan_for_hidden_module`, before `stmts` are visited.
     pub(crate) fn scan_for_rebound_exports(&mut self, stmts: &[Stmt]) {
         if self.is_redeclared(b"exports", self.exports_ref)
-            && (self.is_module_hidden || !self.var_exports_keeps_value(stmts))
+            && (self.is_module_initialized || !self.var_exports_keeps_value(stmts))
         {
             self.deoptimize_common_js_named_exports();
         }
@@ -66,20 +66,73 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let linked = (self.symbols.iter())
             .filter(|symbol| symbol.has_link() && is_module(symbol.link.get()))
             .count();
-        let without_value = (stmts.iter())
-            .filter_map(|stmt| match stmt.data {
-                StmtData::SLocal(local) => Some(local),
-                _ => None,
-            })
-            .map(|local| {
-                let is_bare = |decl: &&Decl| {
-                    decl.value.is_none()
-                        && matches!(decl.binding.data, BData::BIdentifier(id) if is_module(id.r#ref))
-                };
-                local.decls.iter().filter(is_bare).count()
+        let count = |stmt: &Stmt, is_harmless: &dyn Fn(Expr) -> bool| match stmt.data {
+            StmtData::SLocal(local) => (local.decls.iter())
+                .filter(
+                    |it| matches!(it.binding.data, BData::BIdentifier(id) if is_module(id.r#ref)),
+                )
+                .filter(|it| it.value.is_none_or(is_harmless))
+                .count(),
+            _ => 0,
+        };
+        let without_value = stmts.iter().map(|it| count(it, &|_| false)).sum::<usize>();
+        self.is_module_initialized = without_value < linked + 1;
+        let harmless = (stmts.iter())
+            .map(|stmt| match stmt.data {
+                // "if (typeof module === 'undefined') var module = {}"
+                StmtData::SIf(s) if self.result_of_module_check(s.test) == Some(false) => {
+                    match s.yes.data {
+                        StmtData::SBlock(block) => {
+                            block.stmts.iter().map(|it| count(it, &|_| true)).sum()
+                        }
+                        _ => count(&s.yes, &|_| true),
+                    }
+                }
+                _ => count(stmt, &|value| self.evaluates_to_module(value)),
             })
             .sum::<usize>();
-        self.is_module_hidden = without_value < linked + 1;
+        self.is_module_hidden = harmless < linked + 1;
+    }
+
+    fn is_named_module(&self, expr: Expr) -> bool {
+        matches!(expr.data, ExprData::EIdentifier(id) if self.load_name_from_ref(id.ref_) == b"module")
+    }
+
+    /// "module || {}" or "typeof module === 'object' ? module : {}"
+    fn evaluates_to_module(&self, expr: Expr) -> bool {
+        match expr.data {
+            ExprData::EBinary(e)
+                if matches!(e.op, OpCode::BinLogicalOr | OpCode::BinNullishCoalescing) =>
+            {
+                self.is_named_module(e.left)
+            }
+            ExprData::EIf(e) => (self.result_of_module_check(e.test))
+                .is_some_and(|is_true| self.is_named_module(if is_true { e.yes } else { e.no })),
+            _ => self.is_named_module(expr),
+        }
+    }
+
+    /// Of "module", "!module" or "typeof module === 'undefined'", in the CommonJS wrapper.
+    fn result_of_module_check(&self, test: Expr) -> Option<bool> {
+        let is_object = |type_of, name: Expr| {
+            bun_ast::simplify::operand_of(type_of, OpCode::UnTypeof)
+                .filter(|&it| self.is_named_module(it))?;
+            Some(name.data.e_string()?.eql_comptime(b"object"))
+        };
+        match test.data {
+            ExprData::EUnary(e) if e.op == OpCode::UnNot => {
+                self.is_named_module(e.value).then_some(false)
+            }
+            ExprData::EBinary(e) => {
+                let is_equal = is_object(e.left, e.right).or_else(|| is_object(e.right, e.left))?;
+                match e.op {
+                    OpCode::BinLooseEq | OpCode::BinStrictEq => Some(is_equal),
+                    OpCode::BinLooseNe | OpCode::BinStrictNe => Some(!is_equal),
+                    _ => None,
+                }
+            }
+            _ => self.is_named_module(test).then_some(true),
+        }
     }
 
     /// Node retries a file of no declared type as an ES module if it does not compile in the CommonJS wrapper.

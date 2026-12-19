@@ -49,6 +49,23 @@ function headersOf(incoming) {
   for (let n = 0; n < raw.length; n += 2) headers[raw[n].toLowerCase()] ??= raw[n + 1];
   return headers;
 }
+const R_OK = 4;
+const FILE_STATUSES = { __proto__: null, ENOENT: 404, ENOTDIR: 404, ENAMETOOLONG: 404, EACCES: 403, EPERM: 403 };
+/** The status for a file that cannot be read. */
+function failureOfFile(path) {
+  const { binding } = require("./files");
+  try {
+    return (binding.accessSync(path, R_OK), binding.statSync(path).isDirectory() ? 404 : undefined);
+  } catch ({ code }) {
+    return FILE_STATUSES[code];
+  }
+}
+/** Whether the client has the start of this version of the file. */
+const isSameVersion = (known, headers) =>
+  !known ||
+  (/^(W\/)?"/.test(known)
+    ? known[0] === '"' && [known, known.slice(1, -1)].includes(headers.get("etag"))
+    : known.endsWith("GMT") && Date.parse(known) === Date.parse(headers.get("last-modified")));
 /** The status, the fields and the bytes of the answer with a regular file. */
 async function partOfFile(response, file, incoming) {
   const [{ method }, headers] = [incoming, headersOf(incoming)];
@@ -56,7 +73,11 @@ async function partOfFile(response, file, incoming) {
   const [stats, { status }] = [path && !response.bodyUsed && (await file.stat()), response];
   if (!stats || !stats.isFile() || !stats.size) return;
   const { size } = stats;
-  const mayBePart = status === 200 && method === "GET" && !response.headers.has("content-range");
+  const mayBePart =
+    status === 200 &&
+    method === "GET" &&
+    !response.headers.has("content-range") &&
+    isSameVersion(headers["if-range"], response.headers);
   const [, first, last] = (mayBePart && /^bytes=(\d*)-(\d*)$/i.exec(headers.range)) || [];
   if ((!first && !last) || (first && last && +last < +first))
     return [status, ["content-length", size], file.slice(0, size)];
@@ -83,12 +104,23 @@ function pulledOnce(stream) {
 }
 async function send(response, outgoing) {
   const body = !$prelude.crossed(response) && stateOfResponse(response)?.body;
-  const [{ headers }, file] = [response, fileIn(response)];
+  const [{ headers }, given] = [response, fileIn(response)];
+  // Bun does not open a file that it will not send.
+  const file = given && [204, 205, 304].includes(response.status) ? undefined : given;
+  const path = file && require("./bunfile").pathOfWhole(file);
+  const failure = path && failureOfFile(path);
+  if (failure) return send(new Response("", { status: failure }), outgoing);
   const [status, more, part] = (file && (await partOfFile(response, file, outgoing.req))) ?? [response.status, []];
   const pairs = body ? body.describedBy([...headers]) : [...headers];
   const hasContent = body?.content !== undefined;
   const content =
-    status === 205 ? "" : body && !body.stream && body.isUsable ? body.take() : part || response.body ? undefined : "";
+    status === 205 || file !== given
+      ? ""
+      : body && !body.stream && body.isUsable
+        ? body.take()
+        : part || response.body
+          ? undefined
+          : "";
   const known = content ?? body?.content;
   const reader = content === undefined && (part?.stream() ?? pulledOnce(response.body)).getReader();
   // No trailers follow, and node:http refuses to announce them without chunks.

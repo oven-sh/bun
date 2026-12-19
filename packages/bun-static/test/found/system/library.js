@@ -307,5 +307,23 @@ const CASES = {
       (secure.write("secret"), log(await text(secure), heard));
     }
   },
+  async servedFile() {
+    await Bun.write("a", "abcd");
+    const headers = { "etag": '"new"', "last-modified": new Date(1e12).toUTCString() };
+    const answer = ({ url }) => new Response(Bun.file("." + new URL(url).pathname), { headers });
+    using server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: answer });
+    const show = async response => log(response.status, response.headers.get("etag"), await response.text());
+    for (const known of ['"old"', 'W/"new"', "", new Date(0).toUTCString(), ...Object.values(headers)])
+      await show(await fetch(server.url + "a", { headers: { "range": "bytes=2-", "if-range": known } }));
+    for (const path of ["missing", "a/b", ""]) await show(await fetch(server.url + path));
+    headers.etag = "bare";
+    for (const known of ['"bare"', "bare", new Date(1e12).toISOString()])
+      await show(await fetch(server.url + "a", { headers: { "range": "bytes=2-", "if-range": known } }));
+    for (const status of [204, 205, 304])
+      for (const path of ["a", "missing", "."]) {
+        server.reload({ fetch: () => new Response(Bun.file(path), { status }) });
+        await show(await fetch(server.url));
+      }
+  },
 };
 process.argv[2] ? CASES[process.argv[2]]() : console.log(Object.keys(CASES).join());

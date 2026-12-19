@@ -356,7 +356,7 @@ fn parse_and_print<'o>(
         memo,
         is_memoizable: false,
     };
-    printer.print_root(&tree, &mut parse::Parsed::default());
+    printer.print_root(&tree, &mut parse::Parsed::new(options.flavor));
     if printer.context.stack.ran_out() {
         return Err(FormatError::NestedTooDeeply);
     }

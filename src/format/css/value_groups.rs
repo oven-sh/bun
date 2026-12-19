@@ -236,6 +236,50 @@ impl<'a> Printer<'a, '_> {
         }
     }
 
+    /// True if oxfmt reads `sign`, which has whitespace before it and none after it, as part of the value that
+    /// `operand` starts, and not as an operator. Where that value is a word, the parser has made one node of the two
+    /// (`is_signed_value_in_oxfmt`). This is about the rest: in Less `-@a` and `-(1)`, in SCSS `-#{$a}`, and in CSS
+    /// whatever isn't CSS.
+    fn is_sign_of_value_in_oxfmt(&self, sign: ValueRef<'_>, operand: ValueRef<'_>) -> bool {
+        self.flavor == Flavor::Oxfmt
+            && (is_subtraction(sign) || is_addition(sign))
+            && !has_empty_raw_before(sign)
+            && match self.syntax() {
+                Syntax::Css => has_empty_raw_before(operand),
+                Syntax::Less => {
+                    is_subtraction(sign)
+                        && match operand.kind() {
+                            ValueKind::AtWord => has_empty_raw_before(operand),
+                            _ => paren_group_open(operand).is_some_and(has_empty_raw_before),
+                        }
+                }
+                Syntax::Scss => {
+                    is_subtraction(sign)
+                        && is_the_word(operand, b"#")
+                        && has_empty_raw_before(operand)
+                }
+            }
+    }
+
+    /// True if oxfmt prints nothing between `sign` and `operand`: in SCSS, `a +b` is an addition whose operator stays
+    /// where it is written. Prettier prints `a + b`, and so does oxfmt for the params of the at-rules below, outside of
+    /// parentheses.
+    fn is_glued_addition_in_oxfmt(
+        &self,
+        statement: Statement<'_, 'a>,
+        sign: ValueRef<'_>,
+        operand: ValueRef<'_>,
+    ) -> bool {
+        self.flavor == Flavor::Oxfmt
+            && self.syntax() == Syntax::Scss
+            && is_addition(sign)
+            && !has_empty_raw_before(sign)
+            && has_empty_raw_before(operand)
+            && !(statement.inside_at_rule(&[b"import", b"define-mixin", b"add-mixin"])
+                && (self.value_ancestor(statement, 0))
+                    .is_none_or(|parent| paren_group_open(parent).is_none()))
+    }
+
     pub(crate) fn print_comma_separated_value_group(
         &mut self,
         statement: Statement<'_, 'a>,
@@ -327,12 +371,13 @@ impl<'a> Printer<'a, '_> {
                 continue;
             }
 
-            // `a -1px` is two values.
+            // `a -#{$b}` is two values. So is `a -1px`, whose sign the parser has made part of the number.
             let is_operator_at = |at: usize| {
                 node.group(at).is_some_and(|it| {
                     is_expression_operator(it)
-                        && (has_empty_raw_before(it)
-                            || !node.group(at + 1).is_some_and(has_empty_raw_before))
+                        && !node
+                            .group(at + 1)
+                            .is_some_and(|operand| self.is_sign_of_value_in_oxfmt(it, operand))
                 })
             };
             let is_before_operator = has_expressions
@@ -677,6 +722,10 @@ impl<'a> Printer<'a, '_> {
             let require_space_after_operator =
                 is_func_or_word(next_node) || prev_node.is_some_and(is_func_or_word);
 
+            if is_math && self.is_glued_addition_in_oxfmt(statement, i_node, next_node) {
+                continue;
+            }
+
             // `/`, `+`, `-`
             if !(is_multiplication(next_node) || is_multiplication(i_node))
                 && !inside_calc
@@ -770,19 +819,16 @@ impl<'a> Printer<'a, '_> {
             if self.flavor == Flavor::Oxfmt && next_node.value() == Some(b";") {
                 continue;
             }
-            // oxfmt treats `-600px` after whitespace as one word, and the line can break before it.
-            if self.flavor == Flavor::Oxfmt
-                && self.syntax() == Syntax::Css
-                && !inside_calc
-                && (is_addition(next_node) || is_subtraction(next_node))
-                && !has_empty_raw_before(next_node)
-                && next_next_node.is_some_and(has_empty_raw_before)
-            {
-                self.sink.fill_separator(Separator::Line);
-                continue;
-            }
             if is_next_math {
-                self.sink.token(" ");
+                // The line can break before a value's sign, not before an operator.
+                match !inside_calc
+                    && !is_math
+                    && next_next_node
+                        .is_some_and(|operand| self.is_sign_of_value_in_oxfmt(next_node, operand))
+                {
+                    true => self.sink.fill_separator(Separator::Line),
+                    false => self.sink.token(" "),
+                }
                 continue;
             }
             // `function(returns-list($list)...)`
@@ -996,7 +1042,15 @@ impl<'a> Printer<'a, '_> {
         }
         // `$map: (key: (value other-value other-other-value))`
         if is_in_pair {
-            return !parent.is_some_and(|it| it.groups().any(is_math_operator));
+            return match self.flavor {
+                // In oxfmt it has to be all of the pair's value.
+                Flavor::Oxfmt => parent.is_some_and(|it| {
+                    let mut after_key = it.groups().rev();
+                    after_key.next().is_some_and(|last| last.id == node.id)
+                        && after_key.next().is_some_and(is_colon)
+                }),
+                Flavor::Prettier => !parent.is_some_and(|it| it.groups().any(is_math_operator)),
+            };
         }
         // `func((key: value, other-key: other-value))`
         grandparent.is_some_and(is_func)

@@ -3075,10 +3075,10 @@ fn __bun_fetch_builtin_module(
     // `files.get` (no virtual-root prefix check), not `find_ref`.
     // The loader of its extension reads an asset of a compiled program: `Graph::find_at_source_path`, `Graph::find_asset_under_root`.
     // Of an entry point of a compiled program the graph holds the name and no text. The engine answers for it, and leaves it to this loader once a test has taken it out of `require.cache`: then it is read from disk.
-    // A WebAssembly file is no module of the graph (`is_module_of_graph`): the loader of its path reads it from the executable (`contents_in_executable`).
+    // Any other file of the graph is no module of it (`is_module_of_graph`): the loader of its path reads it from the executable (`contents_in_executable`).
     if let Some(file) = bun_standalone_graph::Graph::get_ref()
         .and_then(|graph| graph_file_of_key(graph, spec))
-        .filter(|file| is_module_of_graph(file, configured_loaders(jsc_vm)))
+        .filter(|file| is_module_of_graph(file))
     {
         use bun_standalone_graph::StandaloneModuleGraph::ModuleFormat;
 
@@ -3291,37 +3291,19 @@ fn graph_file_of_key(
         .filter(|_| !bun_jsc::compiled_program::is_entry_point_beside_thread(key))
 }
 
-/// Whether `__bun_fetch_builtin_module` serves a file of the executable's graph. The loader of a WebAssembly file reads it, as it reads a file on disk.
-fn is_module_of_graph(
-    file: &bun_standalone_graph::File,
-    loaders: Option<&bun_ast::LoaderHashTable>,
-) -> bool {
-    match file.loader {
-        Loader::Wasm => false,
-        // What `type: "file"` or `--asset` embedded is a WebAssembly file by its name.
-        Loader::File => {
-            let path = Fs::Path::init(file.name);
-            let loader = match loaders {
-                Some(loaders) => loader_for_path(&path, loaders),
-                None => Loader::from_string(path.name().ext),
-            };
-            loader != Some(Loader::Wasm)
-        }
-        _ => true,
-    }
-}
-
-/// `None` when nothing has needed the transpiler yet: reading them doesn't make it.
-fn configured_loaders(jsc_vm: &VirtualMachine) -> Option<&bun_ast::LoaderHashTable> {
-    let transpiler = jsc_vm.transpiler.get_if_made()?;
-    Some(&transpiler.options.loaders)
+/// Whether `__bun_fetch_builtin_module` serves a file of the executable's graph: a JS chunk, an SQLite database or a text
+/// module. The loader of any other file's path reads it, as it reads a file on disk: what `type: "file"` or `--asset`
+/// embedded (a `.json`, a `.wasm`) is read by its extension's loader, never parsed as JavaScript (#44095).
+fn is_module_of_graph(file: &bun_standalone_graph::File) -> bool {
+    matches!(file.loader, Loader::Sqlite | Loader::SqliteEmbedded)
+        || file.is_text_module()
+        || file.loader.is_java_script_like()
 }
 
 /// The contents of the file at `path` where the executable holds them, for `loader` to read. `None`: the file is on disk.
 fn contents_in_executable(
     path: &[u8],
     loader: Option<Loader>,
-    loaders: Option<&bun_ast::LoaderHashTable>,
 ) -> Option<(std::borrow::Cow<'static, [u8]>, Contents)> {
     let written = match loader {
         Some(
@@ -3355,7 +3337,7 @@ fn contents_in_executable(
         let contents = std::borrow::Cow::Borrowed(file.utf8_contents());
         return Some((contents, Contents::OfFile));
     }
-    let file = graph_file_of_key(graph, path).filter(|file| !is_module_of_graph(file, loaders))?;
+    let file = graph_file_of_key(graph, path).filter(|file| !is_module_of_graph(file))?;
     Some((
         std::borrow::Cow::Borrowed(file.utf8_contents()),
         Contents::OfGraphFile,
@@ -3444,7 +3426,6 @@ fn get_loader_and_virtual_source<'a>(
             attribute_loader
                 .or_else(|| suffix.map(options::ImportSuffix::loader))
                 .or(loader),
-            Some(&jsc_vm.transpiler.get().options.loaders),
         )
     {
         *virtual_source_to_use = Some(bun_ast::Source {
@@ -4325,7 +4306,7 @@ fn compile_web_assembly_module_source(
             }
         }
         Some(ModuleSourceBytes::InFile) => {
-            match contents_in_executable(path, Some(Loader::Wasm), configured_loaders(vm)) {
+            match contents_in_executable(path, Some(Loader::Wasm)) {
                 Some((contents, _)) => contents,
                 None => match bun_sys::File::read_from(bun_sys::Fd::cwd(), path) {
                     Ok(contents) => Cow::Owned(contents),

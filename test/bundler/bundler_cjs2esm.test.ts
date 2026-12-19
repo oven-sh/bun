@@ -529,7 +529,7 @@ describe("bundler", () => {
     cjs2esm: true,
     minifySyntax: true,
     run: {
-      stdout: "side effect\nrendered rendered 19.0.0 object",
+      stdout: "side effect\nrendered rendered 19.0.0 undefined",
     },
   });
   itBundled("cjs2esm/ReactSpecificUnwrappingSideEffectNamespaceImport", {
@@ -1240,21 +1240,62 @@ describe("bundler", () => {
       stdout: "id 5",
     },
   });
-  itBundled("cjs2esm/DefaultImportDotDefaultIsNamespace", {
+  itBundled("cjs2esm/DefaultImportDotDefaultIsUndefined", {
     files: {
       "/entry.js": /* js */ `
         import React from "react";
         import * as R from "react";
-        console.log(React.default.useState === React.useState, R.default.useState === React.useState);
+        console.log(React.default, R.default.useState === React.useState);
       `,
       ...liftedReact,
     },
     cjs2esm: true,
     run: {
-      // the module has no `default` export, so `.default` is `module.exports`
-      // through both import forms
-      stdout: "true true",
+      // only the namespace has a `default`, which is `module.exports`
+      stdout: "undefined true",
     },
+  });
+  for (const minifySyntax of [false, true]) {
+    itBundled(`cjs2esm/DotDefaultOfModuleExports${minifySyntax ? "MinifySyntax" : ""}`, {
+      files: {
+        "/entry.mjs": /* js */ `
+          import x, { default as y } from "./x.cjs";
+          import * as ns from "./x.cjs";
+          console.log(x.default, x["default"], y.default, ns.default.default, x.default?.a);
+          console.log(x.default ? x.default() : x.a);
+        `,
+        "/x.cjs": `exports.a = 1;`,
+      },
+      minifySyntax,
+      cjs2esm: true,
+      run: { stdout: "undefined undefined undefined undefined undefined\n1" },
+    });
+  }
+  itBundled("cjs2esm/DotDefaultOfNamespaceExportedAsDefault", {
+    files: {
+      "/entry.mjs": /* js */ `
+        import ns from "./mid.mjs";
+        import x from "./x.cjs";
+        console.log(ns.default.a, x.default);
+      `,
+      "/mid.mjs": `export * as default from "./x.cjs";`,
+      "/x.cjs": `exports.a = 1;`,
+    },
+    cjs2esm: true,
+    run: { stdout: "1 undefined" },
+  });
+  itBundled("cjs2esm/DefaultImportAssignDotDefault", {
+    files: {
+      "/entry.mjs": /* js */ `
+        import x from "./x.cjs";
+        import "./patch.mjs";
+        console.log(x.default);
+      `,
+      "/patch.mjs": `import x from "./x.cjs"; x.default = "patched";`,
+      "/x.cjs": `exports.a = 1;`,
+    },
+    cjs2esm: true,
+    run: { stdout: "patched" },
   });
   itBundled("cjs2esm/DefaultImportDotDefaultOfExportsDefault", {
     files: {
@@ -1350,13 +1391,13 @@ describe("bundler", () => {
     files: {
       "/entry.js": /* js */ `
         import lib, * as ns from "./lib.js";
-        console.log(lib.default === ns, lib.__esModule, lib.foo);
+        console.log(lib.default, ns.default === ns, lib.__esModule, lib.foo);
       `,
       ...esModuleNoDefault,
     },
     cjs2esm: true,
     run: {
-      stdout: "true true 1",
+      stdout: "undefined true true 1",
     },
   });
   itBundled("cjs2esm/DotDefaultWithEsModuleNoDefaultFromEsmImporter", {

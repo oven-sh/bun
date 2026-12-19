@@ -4019,6 +4019,19 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
         false
     }
 
+    /// A lifted module's default import is `module.exports`, which has no implicit `default`.
+    fn is_lifted_module_exports(&self, source_index: crate::IndexInt, import_ref: Ref) -> bool {
+        let id = source_index as usize;
+        let Some(import) = self.ast.items_named_imports()[id].get(&import_ref) else {
+            return false;
+        };
+        let record = &self.ast.items_import_records()[id][import.import_record_index as usize];
+        import.alias.is_some_and(|it| it.slice() == b"default")
+            && (self.ast.items_flags())
+                .get(record.source_index.get() as usize)
+                .is_some_and(|flags| flags.contains(AstFlags::COMMONJS_LIFTED_TO_ESM))
+    }
+
     /// The accesses for `bind_import_property_accesses`, and which of them have to stay as written.
     fn resolve_import_property_accesses(
         &mut self,
@@ -4069,6 +4082,7 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
                     let name = if let Some(index) = resolved_exports.get_index(name) {
                         bun_ast::StoreStr::new(&resolved_exports.keys()[index])
                     } else if name == b"default"
+                        && !self.is_lifted_module_exports(source_index, *base)
                         && self.ast.items_flags()[target_source as usize]
                             .contains(AstFlags::COMMONJS_LIFTED_TO_ESM)
                         && !LinkerContext::lifted_default_import_needs_wrapper(

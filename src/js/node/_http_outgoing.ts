@@ -9,6 +9,7 @@ const { getDefaultHighWaterMark } = require("internal/streams/state");
 const {
   kOutHeaders,
   kNeedDrain,
+  kError,
   kFailHeldWrites,
   kFinishesWithoutLastWrite,
   utcDate,
@@ -1114,17 +1115,21 @@ function queueEndCallback(msg, callback) {
   (msg[kEndCallbacks] ??= []).push(callback);
 }
 
-// When the last write fails there's no 'finish', and end() callbacks get the error like a Writable's.
+// When the last write of a response fails there's no 'finish', and end() callbacks get the error like a Writable's.
+// A request does what it does in Node 26.3: it emits 'finish' unless its socket has reported an error or it was destroyed
+// with one, and end() callbacks never get one. HTTP clients like got end a request from a stream's final(callback),
+// where an error would end that stream, and they couldn't try again.
 function onFinish(outmsg, err?) {
   const callbacks = outmsg[kEndCallbacks];
   if (callbacks) outmsg[kEndCallbacks] = undefined;
-  if (
-    (outmsg[kFinishesWithoutLastWrite] && outmsg[kSocket] && !outmsg._closed) ||
-    (!err && !outmsg.socket?._hadError)
-  ) {
+  const finishes = outmsg[kFinishesWithoutLastWrite];
+  const isRequest = finishes === undefined;
+  // The socket reports the error later than it fails the write, over TLS.
+  const isComplete = !err || (isRequest && !outmsg[kError]);
+  if ((finishes && outmsg[kSocket] && !outmsg._closed) || (isComplete && !outmsg.socket?._hadError)) {
     return void outmsg.emit("finish");
   }
-  if (!callbacks) return;
+  if (!callbacks || isRequest) return;
   err ??= outmsg[kErrored] ?? outmsg[kSocket]?.errored ?? $ERR_STREAM_DESTROYED("end");
   for (let i = 0; i < callbacks.length; i++) callbacks[i](err);
 }

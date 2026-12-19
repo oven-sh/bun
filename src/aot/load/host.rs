@@ -21,12 +21,12 @@ use bun_sema::hir_from_data::{DataValue, FOLDER_OF_DATABASE, HostValue};
 use bun_sema::module_format::ModuleFormat;
 use bun_sema::program::{HostLoader, HostModuleId};
 use bun_sema::resolve::{
-    CaseSensitivity, CodeHost, CodeImportForm, CodeImportKind, CodeParseRequest, CodeRead,
-    CodeRequest, CodeResolution, ComputedCodeRequest, EarlyTransformRequest, ExternalKind,
-    FileSearch, FileStamp, FinishedFile, FoundCode, Host, HostPayload, HostResolution,
-    LoaderRequest, MacroRequest, ModuleDetection, ParsedCode, PhaseRequest, ScriptKind,
-    TransformRequest, TreeChange, is_declaration_file_name, join, parent_directory, to_path,
-    to_path_in,
+    CaseSensitivity, CodeHost, CodeImport, CodeImportForm, CodeImportKind, CodeParseRequest,
+    CodeRead, CodeRequest, CodeResolution, ComputedCodeRequest, EarlyTransformRequest,
+    ExternalKind, FileSearch, FileStamp, FinishedFile, FoundCode, Host, HostPayload,
+    HostResolution, LoaderRequest, MacroRequest, ModuleDetection, ParsedCode, PhaseRequest,
+    ScriptKind, TransformRequest, TreeChange, is_declaration_file_name, join, parent_directory,
+    to_path, to_path_in,
 };
 use bun_sema::session::{Arena, Session};
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
@@ -1449,19 +1449,20 @@ impl CodeHost for LoadHost<'_> {
     fn prepare_to_resolve<'n>(
         &self,
         importer: &'n [u8],
-        imports: &mut dyn Iterator<Item = (&'n [u8], CodeImportKind, CodeImportForm)>,
+        imports: &mut dyn Iterator<Item = CodeImport<'n>>,
     ) {
         if !self.input.provider.has_resolve_plugins() {
             return;
         }
         let resolve_dir = self.resolve_dir_of(importer).unwrap_or_default();
-        let requests = imports.map(|(specifier, kind, form)| CodeRequest {
-            specifier,
+        let imports: Vec<CodeImport<'_>> = imports.collect();
+        let requests = imports.iter().map(|import| CodeRequest {
+            specifier: import.specifier,
             importer,
             directory: &resolve_dir,
-            kind,
-            form,
-            attributes: &[],
+            kind: import.kind,
+            form: import.form,
+            attributes: &import.attributes,
         });
         // As `resolve_code()` asks them.
         let is_asked_of_plugins = |request: &CodeRequest<'_>| {
@@ -1929,16 +1930,17 @@ impl CodeHost for LoadHost<'_> {
         script_kind_of(self.requested_loader(loader, path)).is_some()
     }
 
-    fn is_ignored_by_re_export(&self, type_attribute: &[u8], specifier: &[u8]) -> bool {
-        let own = loader_by_path(
-            &self.input.options.load.loaders,
-            specifier,
-            CodeImportKind::Import,
-        );
+    fn is_ignored_by_re_export(&self, type_attribute: &[u8], path: &[u8]) -> bool {
+        let options = self.input.options;
+        let file = self.modules_with_queries.file_behind(path);
         Loader::from_type_attribute(type_attribute) == Some(Loader::Json)
-            && (Loader::Json.is_ignored_by_re_export_of(specifier)
-                || own.is_data()
-                || own.is_javascript_like())
+            && loader_named_by_path(&options.load.loaders, file).is_some_and(|own| match own {
+                // In `bun run`, a typed re-export of `a.json` is the module of `import "./a.json"`.
+                // In an executable, as in Node.js, it is that of `import "./a.json" with { type: "json" }`.
+                Loader::Json => options.aot.runs_in_place,
+                // A package.json stays JSONC, so unlike in Node.js it is not the module of an import with the type.
+                _ => own.is_data() || own.is_javascript_like(),
+            })
     }
 
     fn is_implied_by_extension(&self, path: &[u8], loader: HostLoader) -> bool {

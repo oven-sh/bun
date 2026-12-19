@@ -145,7 +145,9 @@ impl<'f> Printer<'f, '_, '_, '_, '_> {
         let end = hir[branch].loc.end - 1;
         let start = match hir[branch].kind {
             StmtKind::Block(_) => hir[branch].start + 1,
-            _ => hir[branch].start,
+            _ if hir.text.get(end as usize) == Some(&b';') => hir[branch].start,
+            // In `else true && g`, all but the last byte is left out too, and the branch is live.
+            _ => return None,
         };
         if !self.is_left_out(start, end) {
             return None;
@@ -768,6 +770,11 @@ impl Printer<'_, '_, '_, '_, '_> {
         let hir = self.file.hir;
         let written = hir[statement];
         if let Some(text) = self.find_replaced_text(written.start, written.loc.end) {
+            // A dropped label is a block, without what is replaced in its body: `LEVEL` in `DEV: f(LEVEL)`.
+            if let StmtKind::Labeled { body, .. } = written.kind {
+                self.skip_replaced_texts(hir[body].start, hir[body].loc.end);
+                return self.print(text);
+            }
             // A statement that the bundler leaves out.
             if text != b";" {
                 self.gaps += 1;

@@ -2494,6 +2494,27 @@ describe("bundler", () => {
         expect(code).toBe("dep();");
       });
 
+      test("the text of a message that is an Error", async () => {
+        let result: unknown;
+        await build({ "entry.js": "" }, build => {
+          build.onResolve({ filter: /^name$/ }, () => ({ errors: [new Error("a")], warnings: [{ message: "b" }] }));
+          build.onLoad({ filter: /./ }, async () => void (result = await build.resolve("name", { kind })));
+        });
+        expect(result).toMatchObject({ errors: [{ text: "a" }], warnings: [{ text: "b" }] });
+      });
+
+      test("the text of a message whose message is not a string", async () => {
+        let text: unknown;
+        await build({ "entry.js": "" }, build => {
+          build.onResolve({ filter: /^name$/ }, () => ({ errors: [{ message: { id: 1 } }] }));
+          build.onLoad(
+            { filter: /./ },
+            async () => void (text = (await build.resolve("name", { kind })).errors[0].text),
+          );
+        });
+        expect(text).toBe("");
+      });
+
       test("results", async () => {
         let results: unknown, expected: unknown;
         const thrown = new Error("thrown");

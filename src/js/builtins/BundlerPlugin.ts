@@ -597,10 +597,11 @@ export function runSetupFunction(
       resolved = result.resolved;
     }
 
+    const asText = (value: unknown) => (typeof value === "string" ? value : "");
     const complete = (message: string | object) => ({
       id: "",
       pluginName: "",
-      text: "",
+      text: asText((message as Partial<Error> | null)?.message),
       location: null,
       notes: [],
       detail: undefined,

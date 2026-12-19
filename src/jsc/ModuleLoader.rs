@@ -281,9 +281,8 @@ extern "C" fn Bun__getDefaultLoader(
     use bun_ast::Loader;
     use bun_options_types::schema::api;
     let filename = str.to_utf8();
-    let loader = match type_attribute
-        .and_then(|attribute| Loader::from_type_attribute(&attribute.to_utf8()))
-    {
+    // Not `from_type_attribute`: a plugin that implements `type: "bytes"` returns code.
+    let loader = match type_attribute.and_then(|it| Loader::from_string(&it.to_utf8())) {
         Some(
             Loader::File
             | Loader::Wasm

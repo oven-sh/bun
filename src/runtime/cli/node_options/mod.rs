@@ -1020,18 +1020,22 @@ pub(crate) fn print_v8_options() {
     }
 }
 
-/// Given no script, Node does other work for these than running stdin or the REPL.
+/// With one of these, Node never runs a program from stdin or starts the REPL.
 #[cold]
 pub(crate) fn reject_unsupported_modes() {
-    for name in [
-        "--build-sea",
-        "--build-snapshot",
-        "--experimental-sea-config",
-        "--prof-process",
-        "--snapshot-blob",
+    for (name, builds_executable) in [
+        ("--build-sea", true),
+        ("--experimental-sea-config", true),
+        // Before the flag that it implies.
+        ("--build-snapshot-config", false),
+        ("--build-snapshot", false),
+        ("--prof-process", false),
     ] {
         if is_on_command_line(name) {
             Output::err_generic("Bun does not support {}", (name,));
+            if builds_executable {
+                bun_core::note!("use \"bun build --compile\" to build a single-file executable");
+            }
             Global::exit(1);
         }
     }
@@ -1048,17 +1052,29 @@ fn is_v8_flag(arg: &[u8]) -> bool {
 
 /// Earlier versions of Node have these, and the scripts that `--bun` runs are often written for one.
 #[cold]
-fn is_removed_feature_flag(name: &[u8]) -> bool {
+fn is_removed_feature_flag(arg: &[u8]) -> bool {
+    let arg = normalize(arg);
+    // Node ignores the value of its booleans. V8 refuses one.
     matches!(
-        name,
+        without_value(&arg),
         b"--experimental-async-context-frame"
-            | b"--experimental-default-type"
             | b"--experimental-network-imports"
             | b"--experimental-transform-types"
-            | b"--huge-max-old-generation-size"
             | b"--trace-atomics-wait"
-    ) || name.starts_with(b"--experimental-wasm-")
-        || name.starts_with(b"--harmony-")
+    ) || matches!(
+        &*arg,
+        b"--experimental-default-type=commonjs"
+            | b"--experimental-default-type=module"
+            | b"--experimental-wasm-bigint"
+            | b"--experimental-wasm-imported-strings"
+            | b"--experimental-wasm-jspi"
+            | b"--experimental-wasm-simd"
+            | b"--experimental-wasm-stack-switching"
+            | b"--experimental-wasm-threads"
+            | b"--harmony-import-assertions"
+            | b"--harmony-top-level-await"
+            | b"--huge-max-old-generation-size"
+    )
 }
 
 pub(crate) struct NodeCommandLine {
@@ -1089,11 +1105,11 @@ pub(crate) fn load_as_node() -> NodeCommandLine {
     check_command_line();
     let bun_options_args = &args[..bun_core::bun_options_argc().min(args.len())];
     let is_known = |arg: &[u8]| {
-        let name = normalize(without_value(arg));
+        let name = without_value(arg);
         is_v8_flag(arg)
-            || find(&name).is_some()
+            || find(&normalize(name)).is_some()
             || bun_options_args.contains(&arg)
-            || is_removed_feature_flag(&name) && is_bun_or_node_shim()
+            || is_removed_feature_flag(arg) && is_bun_or_node_shim()
     };
     let mut bad = (parsed.unhandled.iter())
         .filter(|arg| !is_known(arg))
@@ -1102,8 +1118,14 @@ pub(crate) fn load_as_node() -> NodeCommandLine {
         bad.for_each(|arg| print_error(&[b"bad option: ", &**arg].concat()));
         Global::exit(9);
     }
-    if parsed.bun_args.iter().any(|arg| **arg == *b"--revision") {
-        super::print_revision_and_exit();
+    let mut bun_args = parsed.bun_args.iter();
+    while let Some(arg) = bun_args.next() {
+        if **arg == *b"--revision" {
+            super::print_revision_and_exit();
+        }
+        if bun_param_takes_next_arg(arg) == Some(true) {
+            bun_args.next();
+        }
     }
 
     let mut flags = preset.to_vec();

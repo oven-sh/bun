@@ -13,13 +13,32 @@ describe("fake node cli", () => {
     });
     expect(fakeNodeRun(temp, join(String(temp), "index.ts")).stdout).toBe(Bun.version);
   });
+  test.each([
+    [["--experimental-default-type", "module"]],
+    [["--experimental-default-type=nope"]],
+    [["--experimental-wasm-nope"]],
+    [["--harmony-nope"]],
+    [["--experimental-wasm-jspi=false"]],
+    [["--huge-max-old-generation-size=1"]],
+  ])("%j is a bad option", args => {
+    using temp = tempDir("fake-node", { "index.js": "" });
+    expect(() => fakeNodeRun(temp, [...args, "index.js"])).toThrow(`bad option: ${args[0]}`);
+  });
   test("ignores the feature flags of earlier versions of Node.js", () => {
     const flags = [
       "--experimental-async-context-frame",
+      "--experimental-default-type=commonjs",
       "--experimental-default-type=module",
       "--experimental-network-imports",
       "--experimental-transform-types",
+      "--experimental-transform-types=true",
+      "--experimental-wasm-bigint",
+      "--experimental-wasm-imported-strings",
       "--experimental-wasm-jspi",
+      "--experimental-wasm-simd",
+      "--experimental-wasm-stack-switching",
+      "--experimental-wasm-threads",
+      "--harmony-import-assertions",
       "--harmony_top_level_await",
       "--huge-max-old-generation-size",
       "--trace-atomics-wait",
@@ -847,25 +866,26 @@ describe.concurrent("started as node", () => {
     expect(await node({}, ["-p", "-", "a"], "process.argv[2]")).toEqual({ stdout: "a\n", stderr: "", exitCode: 0 });
   });
 
+  const compileNote = `note: use "bun build --compile" to build a single-file executable\n`;
   test.each([
-    [["--build-sea", "a.json"], "--build-sea"],
-    [["--experimental-sea-config=a.json"], "--experimental-sea-config"],
-    [["--build-snapshot"], "--build-snapshot"],
-    [["--build-snapshot-config", "a.json"], "--build-snapshot"],
-    [["--snapshot-blob", "a.blob"], "--snapshot-blob"],
-    [["--prof-process"], "--prof-process"],
-  ])("node %j fails and does not read stdin", async (args, name) => {
+    [["--build-sea", "a.json"], "--build-sea", compileNote],
+    [["--experimental-sea-config=a.json"], "--experimental-sea-config", compileNote],
+    [["--build-snapshot"], "--build-snapshot", ""],
+    [["--build-snapshot-config", "a.json"], "--build-snapshot-config", ""],
+    [["--prof-process"], "--prof-process", ""],
+  ])("node %j fails and does not read stdin", async (args, name, note) => {
     expect(await node({}, args, "process.exit(3)")).toEqual({
       stdout: "",
-      stderr: `error: Bun does not support ${name}\n`,
+      stderr: `error: Bun does not support ${name}\n${note}`,
       exitCode: 1,
     });
   });
 
   test.each([
-    [["--snapshot-blob=a.blob", "a.js"], ""],
-    [["--snapshot-blob=a.blob", "-"], ""],
-    [["--snapshot-blob=a.blob", "-i"], ""],
+    [["--snapshot-blob", "a.blob"], ""],
+    [["--build-snapshot", "a.js"], ""],
+    [["--build-snapshot", "-"], ""],
+    [["--build-snapshot", "-i"], ""],
     [["--build-snapshot", "--no-build-snapshot"], ""],
     [[], "--snapshot-blob=a.blob"],
   ])("node %j with NODE_OPTIONS=%j runs the program", async (args, NODE_OPTIONS) => {
@@ -2407,6 +2427,14 @@ throw error;`,
         stderr: "",
         exitCode: 0,
       });
+    });
+
+    test.each([
+      [["--user-agent", "--revision"], 3],
+      [["--user-agent", "a", "--revision"], 0],
+      [["--user-agent=a", "--revision"], 0],
+    ])("tells --revision from the value of another flag in %j", async (args, exitCode) => {
+      expect(await node({ "a.js": "process.exit(3)" }, [...args, "a.js"])).toMatchObject({ stderr: "", exitCode });
     });
 
     test.each(["install.js", "install/index.js", "install"])("prefers the file %s to a command", async name => {

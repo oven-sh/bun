@@ -10,6 +10,7 @@ import {
   rmSync,
   statSync,
   unlinkSync,
+  utimesSync,
   writeFileSync,
 } from "fs";
 import { bunEnv, bunExe, bunRun, fakeNodeRun, isWindows, MAX_PATH_BYTES, tempDir, tmpdirSync } from "harness";
@@ -77,24 +78,27 @@ describe("transpiler cache", () => {
     expect(await bunRun(join(temp_dir, "a.js"), env)).toSpawn("a");
     expect(newCacheCount()).toBe(0);
   });
-  test.each([
-    ["bun", "node"],
-    ["bun", "a worker of node"],
-    ["node", "a worker of node"],
-  ] as const)("the entry of %s is not overwritten by %s", async (first, second) => {
+  test("bun, node and a worker of node each keep an entry", async () => {
     writeFileSync(join(temp_dir, "a.js"), dummyFile(50 * 1024, "1", "a"));
     writeFileSync(join(temp_dir, "b.js"), `new Worker("./a.js");`);
-    const run = {
-      "bun": () => bunRun(join(temp_dir, "a.js"), env),
-      "node": () => fakeNodeRun(temp_dir, "a.js", env),
-      "a worker of node": () => fakeNodeRun(temp_dir, "b.js", env),
-    };
-    expect((await run[first]()).stdout).toBe("a");
-    expect(newCacheCount()).toBe(1);
-    const entry = join(cache_dir, readdirSync(cache_dir)[0]);
-    const contents = readFileSync(entry);
-    expect((await run[second]()).stdout).toBe("a");
-    expect(readFileSync(entry)).toEqual(contents);
+    const modes = [
+      () => bunRun(join(temp_dir, "a.js"), env),
+      () => fakeNodeRun(temp_dir, "a.js", env),
+      () => fakeNodeRun(temp_dir, "b.js", env),
+    ];
+    for (const run of modes) {
+      expect((await run()).stdout).toBe("a");
+      expect(newCacheCount()).toBe(1);
+    }
+
+    const entries = readdirSync(cache_dir).map(name => join(cache_dir, name));
+    const past = new Date("2020-01-01");
+    for (const entry of entries) utimesSync(entry, past, past);
+    for (const run of modes) {
+      expect((await run()).stdout).toBe("a");
+      expect(newCacheCount()).toBe(0);
+      expect(entries.map(entry => statSync(entry).mtime)).toEqual([past, past, past]);
+    }
   });
   test("works with empty files", async () => {
     writeFileSync(join(temp_dir, "a.js"), "//" + "a".repeat(50 * 1024 * 1.5));

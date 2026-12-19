@@ -58,6 +58,7 @@
 #include "JSBufferEncodingType.h"
 #include "BunProcess.h"
 #include "ErrorCode.h"
+#include "FormatStackTraceForJS.h"
 #include <JavaScriptCore/StackVisitor.h>
 #include "NodeValidator.h"
 #include "wtf/Assertions.h"
@@ -4329,8 +4330,7 @@ static NEVER_INLINE void warnIfUserCodeCallsConstructor(Zig::GlobalObject* globa
             shouldWarn = true;
             return IterationStatus::Done;
         }
-        auto url = visitor->sourceURL();
-        shouldWarn = !(url.contains("/node_modules/"_s) || url.contains("\\node_modules\\"_s) || url.contains("/node_modules\\"_s) || url.contains("\\node_modules/"_s));
+        shouldWarn = !Bun::isPathInsideNodeModules(visitor->sourceURL());
         return IterationStatus::Done;
     });
     if (!shouldWarn)

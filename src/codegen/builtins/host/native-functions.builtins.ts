@@ -516,6 +516,17 @@ export default b.declarations(
     writes: externalState,
     implementation: b.hostCall,
   }),
+  // It walks the stack, as a function that makes an error does.
+  b.static(cpp("FormatStackTraceForJS.cpp", "jsFunctionIsInsideNodeModules"), {
+    args: { frameLimit: b.any.optional },
+    returns: b.bool,
+    capability: "heap",
+    throws: true,
+    uses: { frameLimit: b.inspected },
+    reads: externalState,
+    writes: externalState,
+    implementation: b.hostCall,
+  }),
   b.static(cpp("NodeAsyncHooks.cpp", "jsSetAsyncHooksEnabled"), {
     args: { enabled: b.any },
     returns: b.undefined,

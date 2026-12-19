@@ -1,3 +1,4 @@
+import { bunEnv, bunExe, tempDir } from "harness";
 import { parse, urlToHttpOptions } from "url";
 
 describe("Url.prototype.parse", () => {
@@ -100,4 +101,54 @@ it("#16705", () => {
   expect(Bun.fileURLToPath("file://C:/firebase-gen-%7B%7B%20firebase.gen%20%7D%7D")).toEqual(
     process.platform === "win32" ? "C:\\firebase-gen-{{ firebase.gen }}" : "/C:/firebase-gen-{{ firebase.gen }}",
   );
+});
+
+describe.concurrent("the deprecation warning of url.parse()", () => {
+  const files = (main: string) => ({
+    "node_modules/p/index.js": `
+      const { parse } = require("node:url");
+      exports.direct = () => void parse("/a");
+      exports.throughBuiltin = () => void ["/a"].map(parse);
+      exports.throughEmitter = () => void new (require("node:events"))().on("a", parse).emit("a", "/a");
+      exports.throughVM = () => void require("node:vm").compileFunction("parse('/a');", ["parse"])(parse);
+      exports.punycode = () => void require("node:punycode");
+      exports.call = callback => void callback();`,
+    "main.cjs": `
+      const p = require("p");
+      process.emitWarning = (message, type, code) => console.log(code);
+      ${main}
+      console.log("own");
+      p.call(() => void require("node:url").parse("/a"));
+      require("node:url").parse("/a");`,
+  });
+  async function run(cwd: string, ...cmd: string[]) {
+    await using proc = Bun.spawn({ cmd, cwd, env: bunEnv, stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  }
+  const onlyForOwnCode = { stdout: "own\nDEP0169\n", stderr: "", exitCode: 0 };
+
+  it.each([
+    "p.direct(); p.throughBuiltin(); p.throughEmitter();",
+    "Error.stackTraceLimit = 0; p.direct();",
+    "p.throughVM();",
+    "Object.freeze(Error); p.direct();",
+    "Error.prepareStackTrace = p.direct; globalThis.stack = new Error().stack;",
+  ])("is left out for a package: %s", async main => {
+    using dir = tempDir("url-parse-warning", files(main));
+    expect(await run(String(dir), bunExe(), "main.cjs")).toEqual(onlyForOwnCode);
+  });
+
+  it("is left out for a package in a bundle with a source map", async () => {
+    using dir = tempDir("url-parse-warning", files("p.direct();"));
+    await Bun.build({ entrypoints: [`${dir}/main.cjs`], outdir: `${dir}/out`, target: "bun", sourcemap: "linked" });
+    expect(await run(String(dir), bunExe(), "out/main.js")).toEqual(onlyForOwnCode);
+  });
+
+  it("is left out for a package in an executable with a source map", async () => {
+    using dir = tempDir("url-parse-warning", files("p.direct(); p.punycode();"));
+    const build = await run(String(dir), bunExe(), "build", "--compile", "--sourcemap", "main.cjs", "--outfile=a.exe");
+    expect(build).toMatchObject({ exitCode: 0 });
+    expect(await run(String(dir), `${dir}/a.exe`)).toEqual(onlyForOwnCode);
+  }, 60_000);
 });

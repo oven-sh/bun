@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_outgoing.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 5c1ad4519a2f628199ee68082d7c17d94b3af99cb8a14e8c26831acea3afd779.
+// Written against that file with the SHA-256 837ff781f6f035fe568f65100a3ab5a5d9dbc4ed6aa74cee2362b7befafdbe01.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_outgoing"
@@ -2277,6 +2277,19 @@ function queueEndCallback(msg: $Node.OutgoingMessage, callback: $Node.HttpWriteC
 function onFinish(outmsg: $Node.OutgoingMessage, err?: Error | null | false) {
   const socket = outmsg[kSocket];
   err ||= outmsg[kErrored] || socket?.errored || (socket?._hadError && $ERR_STREAM_DESTROYED("end"));
+  // A request on a net.Socket does what it does in Node 26.3 and Bun 1.4: it emits 'finish' unless its socket has reported
+  // an error, and waiting end() callbacks get none. HTTP clients like got end a request from a stream's final(callback),
+  // where an error would end that stream, and they couldn't try again.
+  // On any other stream they get the error, as test-http-outgoing-writableFinished.js requires.
+  if (err && "reusedSocket" in outmsg && (!socket || "connecting" in socket)) {
+    const callbacks = outmsg[kEndCallbacks];
+    outmsg[kEndCallbacks] = null;
+    if (!socket?._hadError) {
+      outmsg[kFlushError] = err;
+      err = null;
+      if (callbacks) for (let i = 0; i < callbacks.length; i++) outmsg.once("finish", callbacks[i]);
+    }
+  }
   try {
     flushEndCallbacks(outmsg, err || null);
   } finally {

@@ -29,6 +29,7 @@ const Agent = require("node:_http_agent");
 const { isURL, urlToHttpOptions } = require("internal/url");
 const {
   kOutHeaders,
+  kFlushError,
   kNeedDrain,
   kProxyConfig,
   checkShouldUseProxy,
@@ -1056,6 +1057,8 @@ function parserOnIncomingClient(res, shouldKeepAlive) {
 
 // client
 function responseKeepAlive(req) {
+  // After a failed write the socket still needs its 'error' listener.
+  if (req[kFlushError]) return;
   const socket = req.socket;
 
   $debug("AGENT socket keep-alive");

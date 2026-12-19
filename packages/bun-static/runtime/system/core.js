@@ -13,6 +13,12 @@ $provideLazily("node:util/types", () => require("node:util").types);
 $provide("process.getBuiltinModule", function getBuiltinModule(name) {
   return (typeof name === "string" && $prelude.knownModule(name)) || $prelude.engine("module", name);
 });
+$provide("node:module.createRequire", function createRequire(path) {
+  const real = $prelude.original("node:module.createRequire")(path);
+  const load = (...args) => (typeof args[0] === "string" && $prelude.knownModule(args[0])) || real(...args);
+  Object.defineProperties(load, Object.getOwnPropertyDescriptors(real));
+  return Object.setPrototypeOf(load, Object.getPrototypeOf(real));
+});
 $provideLazily("node:util.promisify", () => {
   const { promisify: ours } = require("internal/promisify");
   const promisify = f =>

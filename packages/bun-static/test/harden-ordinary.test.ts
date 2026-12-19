@@ -78,6 +78,19 @@ test.concurrent.skipIf(!hasTier).each(Object.entries(MODES))(
   900_000,
 );
 
+const REQUIRES = `import fs from "node:fs"; import https from "node:https"; import { createRequire } from "node:module";
+  console.log(createRequire(process.cwd() + "/")("fs") === fs);
+  console.log(createRequire(process.cwd() + "/")("node:https").globalAgent === https.globalAgent);`;
+check("createRequire gives the modules that are imported", REQUIRES);
+check(
+  "createRequire does in a finished bundle, and is otherwise Bun's",
+  `${REQUIRES}
+  const load = createRequire(import.meta.url);
+  console.log(load("fs") === fs, load.name, load.length, Object.keys(load).join(), load.resolve("node:fs"), typeof load.cache);
+  try { load("./missing.js"); } catch (error) { console.log(error.code); }`,
+  ["--sealed", "--no-bundle"],
+);
+
 const cases = PLACES.flatMap((place, k) => [
   ...OWNERS.map((owner, n) => programOf(owner, [], CALLERS[(n + k) % CALLERS.length], place)),
   ...DETOURS.map((detour, n) => programOf(OWNERS[(n + k) % 6], [detour], CALLERS[n % CALLERS.length], place)),

@@ -208,6 +208,8 @@ impl StaticRoute {
             // the `text/plain` a string body carried. Record it on the response's own
             // headers so re-registering the same `Response` serves the same type.
             if was_string {
+                // A route sends `MimeType::TEXT` for a string. The header list takes that spelling.
+                response.drop_owed_content_type();
                 let text_mime = bun_http_types::MimeType::TEXT;
                 response.get_or_create_headers(global_this)?.put_default(
                     HTTPHeaderName::ContentType,

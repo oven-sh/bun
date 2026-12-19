@@ -551,7 +551,7 @@ impl RewriterPipe {
         sync_return_type: Option<SyncReturnType>,
     ) -> JsResult<JSValue> {
         // https://github.com/oven-sh/bun/issues/3334
-        let headers = original.clone_init_headers();
+        let headers = original.clone_headers();
 
         let result = RefPtr::new(Response::default());
         let pipe = RefPtr::new(RewriterPipe {
@@ -593,7 +593,7 @@ impl RewriterPipe {
             original.get_init_status_text().clone(),
         );
 
-        result.set_init_headers(headers);
+        result.set_headers(headers);
 
         let result = result.wrap(&this.global);
         let response_js_value = result.to_js();

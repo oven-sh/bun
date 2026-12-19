@@ -66,8 +66,7 @@ use crate::node;
 use crate::node::types::PathLikeExt as _;
 use crate::node::types::{Encoding, PathOrFileDescriptor};
 use crate::webcore::blob::{BlobContentType, BlobExt as _};
-use crate::webcore::body::{BodyMixin, InternalBlob, Value as BodyValue};
-use crate::webcore::headers_ref::any_blob_content_type_opt;
+use crate::webcore::body::{BodyMixin, ExtractedType, InternalBlob, Value as BodyValue};
 use crate::webcore::response::HeadersRef;
 use crate::webcore::s3::client as s3;
 use crate::webcore::{Blob, Body, ObjectURLRegistry, ReadableStream, Request, Response};
@@ -797,10 +796,10 @@ fn fetch_impl(
     //
     // body: BodyInit | null | undefined;
     //
-    let mut body = sources
+    let (mut body, extracted) = sources
         .member(
             |object| match object.fast_get(global_this, jsc::BuiltinName::Body)? {
-                Some(body) => HTTPRequestBody::from_js(&ctx.js_thread(context), body).map(Some),
+                Some(body) => HTTPRequestBody::extract(&ctx.js_thread(context), body).map(Some),
                 None => Ok(None),
             },
             |req| {
@@ -814,13 +813,14 @@ fn fetch_impl(
                 }
 
                 BodyMixin::copy_content_type_to_headers(req, global_this)?;
+                // Its type is with the header list of the Request.
+                let extracted = ExtractedType::None;
                 let body_value = req.get_body_value();
                 body_value.to_blob_if_in_memory();
                 if matches!(*body_value, BodyValue::Locked(_)) {
                     if let Some(readable) = req.get_body_readable_stream() {
-                        return Ok(Some(HTTPRequestBody::ReadableStream(
-                            readable_stream::Strong::init(readable, global_this),
-                        )));
+                        let stream = readable_stream::Strong::init(readable, global_this);
+                        return Ok(Some((HTTPRequestBody::ReadableStream(stream), extracted)));
                     }
                     let body_value = req.get_body_value();
                     let readable =
@@ -829,16 +829,14 @@ fn fetch_impl(
                         if let BodyValue::Locked(locked) = body_value
                             && let Some(readable) = locked.readable.get()
                         {
-                            return Ok(Some(HTTPRequestBody::ReadableStream(
-                                readable_stream::Strong::init(readable, global_this),
-                            )));
+                            let stream = readable_stream::Strong::init(readable, global_this);
+                            return Ok(Some((HTTPRequestBody::ReadableStream(stream), extracted)));
                         }
                     }
                 }
 
-                Ok(Some(HTTPRequestBody::AnyBlob(
-                    req.get_body_value().use_as_any_blob(),
-                )))
+                let body = req.get_body_value().use_as_any_blob();
+                Ok(Some((HTTPRequestBody::AnyBlob(body), extracted)))
             },
         )?
         .unwrap_or_default();
@@ -847,13 +845,25 @@ fn fetch_impl(
     let headers_value =
         sources.object_member(|object| object.fast_get(global_this, jsc::BuiltinName::Headers))?;
     let mut headers_init = None;
+    // What the header list is still to take: see `Request::construct_into`.
+    let mut owed_content_type = ExtractedType::None;
     let fetch_headers = match headers_value {
         Some(headers) => {
             headers_init = HeadersInit::from_js(global_this, headers)?;
             headers_init.as_ref().map(HeadersInit::get)
         }
-        None => request.and_then(Request::get_fetch_headers_unless_empty),
+        None => {
+            owed_content_type = request.map_or_default(Request::owed_content_type);
+            request.and_then(Request::get_fetch_headers_unless_empty)
+        }
     };
+    if owed_content_type == ExtractedType::None {
+        owed_content_type = extracted;
+    }
+    // `fetch()` takes an empty body with a method that has none. It is sent as no body, so it has no type.
+    if method.known().is_some_and(|verb| !verb.has_request_body()) && !body.has_body() {
+        owed_content_type = ExtractedType::None;
+    }
     let mut headers: Option<Headers> = match fetch_headers {
         Some(fetch_headers) => {
             if url.is_s3() {
@@ -871,7 +881,7 @@ fn fetch_impl(
             Some(from_fetch_headers(
                 global_this,
                 Some(fetch_headers),
-                any_blob_content_type_opt(body.get_any_blob().map(|b| &*b)),
+                body.content_type_for_headers(owed_content_type),
             )?)
         }
         None => None,
@@ -1073,11 +1083,13 @@ fn fetch_impl(
         }
     }
 
-    if headers.is_none() && body.has_content_type_from_user() {
+    if headers.is_none()
+        && (owed_content_type != ExtractedType::None || body.has_content_type_from_user())
+    {
         headers = Some(from_fetch_headers(
             global_this,
             None,
-            any_blob_content_type_opt(body.get_any_blob().map(|b| &*b)),
+            body.content_type_for_headers(owed_content_type),
         )?);
     }
 

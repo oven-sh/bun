@@ -12,7 +12,9 @@ use crate::webcore::jsc::{
 use bun_core::{String as BunString, StringView, Utf8Bytes};
 use bun_http_types::Method::Method;
 
-use super::body::{Body, BodyMixin, Value as BodyValue, ValueError as BodyValueError};
+use super::body::{
+    Body, BodyMixin, ExtractedType, HeadersCopy, Value as BodyValue, ValueError as BodyValueError,
+};
 use super::request::Pristine;
 use super::{FetchHeaders, ReadableStream};
 
@@ -237,10 +239,30 @@ impl Response {
         init.headers.get_or_insert_with(HeadersRef::create_empty)
     }
 
-    /// Deep-copy this response's init headers (if any) into a fresh `HeadersRef`.
+    /// A copy of the header list for another owner.
     #[inline]
-    pub(crate) fn clone_init_headers(&self) -> Option<HeadersRef> {
-        self.get_init_headers().map(FetchHeaders::clone_this)
+    pub(crate) fn clone_headers(&self) -> HeadersCopy {
+        let init = self.init.get();
+        HeadersCopy {
+            list: init.headers.as_deref().map(FetchHeaders::clone_this),
+            owed_content_type: init.owed_content_type,
+        }
+    }
+
+    /// Replaces the header list with one that another owner had.
+    #[inline]
+    pub(crate) fn set_headers(&self, headers: HeadersCopy) {
+        self.init.with_mut(|init| {
+            init.headers = headers.list;
+            init.owed_content_type = headers.owed_content_type;
+        });
+    }
+
+    /// For a sender that writes its own `Content-Type` for the body: the header list does not take the one it was still to take.
+    #[inline]
+    pub(crate) fn drop_owed_content_type(&self) {
+        self.init
+            .with_mut(|init| init.owed_content_type = ExtractedType::None);
     }
 
     #[inline]
@@ -449,11 +471,20 @@ impl Response {
         &self,
         global_this: &JSGlobalObject,
     ) -> JsResult<&HeadersRef> {
-        if self.get_init_headers().is_none() {
+        let mut owed = self.init.get().owed_content_type;
+        if owed != ExtractedType::None {
+            self.drop_owed_content_type();
+        }
+        if let Some(headers) = self.get_init_headers() {
+            ExtractedType::settle(&mut owed, headers, global_this)?;
+        } else {
             let headers = HeadersRef::create_empty();
-            let result = self
-                .get_body_value()
-                .put_content_type_default(&headers, global_this);
+            let mut result = ExtractedType::settle(&mut owed, &headers, global_this);
+            if result.is_ok() {
+                result = self
+                    .get_body_value()
+                    .put_content_type_default(&headers, global_this);
+            }
             self.set_init_headers(Some(headers));
             result?;
         }
@@ -473,6 +504,9 @@ impl Response {
             }
         }
 
+        if let Some(content_type) = self.init.get().owed_content_type.header_value() {
+            return Some(Utf8Bytes::Borrowed(content_type));
+        }
         let content_type = self.body.value.get().content_type().as_slice();
         (!content_type.is_empty()).then_some(Utf8Bytes::Borrowed(content_type))
     }
@@ -898,28 +932,31 @@ impl Response {
         mut init: Init,
         init_value: JSValue,
     ) -> JsResult<RefPtr<Response>> {
-        let body: Body = 'brk: {
-            if body.is_undefined_or_null() {
-                break 'brk Body::new(BodyValue::Null);
-            }
-            // `Body::extract` is a free fn re-exported as `body::extract`.
-            super::body::extract(global_this, body)?
+        let (body, extracted) = if body.is_undefined_or_null() {
+            (BodyValue::Null, ExtractedType::None)
+        } else {
+            BodyValue::extract(global_this, body)?
         };
+        let body = Body::new(body);
 
-        if let Some(headers) = init.headers.as_deref() {
-            body.value
-                .get()
-                .put_content_type_default(headers, global_this)?;
-        } else if let Some(source) = BodyValue::from_request_or_response(init_value) {
-            // SAFETY: `init_value` is an argument of this call, so the Request or Response it wraps is live.
-            let source = unsafe { &*source };
-            // It has no header list either, so the type its body implies is the one header to copy.
-            if body.value.get().content_type().is_empty() && !source.content_type().is_empty() {
-                if let BodyValue::Locked(stream) = body.value_mut() {
-                    stream.set_content_type(source.content_type().clone());
-                } else {
-                    let headers = init.headers.insert(HeadersRef::create_empty());
-                    source.put_content_type_default(headers, global_this)?;
+        // A type that the header list of `init` is still to take comes before the type of this body.
+        if init.owed_content_type == ExtractedType::None {
+            init.owed_content_type = extracted;
+            if let Some(headers) = init.headers.as_deref() {
+                body.value
+                    .get()
+                    .put_content_type_default(headers, global_this)?;
+            } else if let Some(source) = BodyValue::from_request_or_response(init_value) {
+                // SAFETY: `init_value` is an argument of this call, so the Request or Response it wraps is live.
+                let source = unsafe { &*source };
+                // It has no header list either, so the type its body implies is the one header to copy.
+                if body.value.get().content_type().is_empty() && !source.content_type().is_empty() {
+                    if let BodyValue::Locked(stream) = body.value_mut() {
+                        stream.set_content_type(source.content_type().clone());
+                    } else {
+                        let headers = init.headers.insert(HeadersRef::create_empty());
+                        source.put_content_type_default(headers, global_this)?;
+                    }
                 }
             }
         }
@@ -1004,6 +1041,8 @@ pub(crate) struct Init {
     pub(crate) status_code: u16,
     pub(crate) status_text: BunString,
     pub method: Method,
+    /// What `headers` is still to take. It fills padding.
+    pub(crate) owed_content_type: ExtractedType,
 }
 
 impl Default for Init {
@@ -1013,6 +1052,7 @@ impl Default for Init {
             status_code: 0,
             status_text: BunString::EMPTY,
             method: Method::GET,
+            owed_content_type: ExtractedType::None,
         }
     }
 }
@@ -1024,6 +1064,7 @@ impl Clone for Init {
             status_code: self.status_code,
             status_text: self.status_text.clone(),
             method: self.method,
+            owed_content_type: self.owed_content_type,
         }
     }
 }
@@ -1097,8 +1138,9 @@ impl Init {
 
         match Pristine::of(&response_init) {
             Pristine::Request(req) => {
-                result.headers =
-                    (req.get_fetch_headers_unless_empty()).map(FetchHeaders::clone_this);
+                let headers = req.clone_headers();
+                result.headers = headers.list;
+                result.owed_content_type = headers.owed_content_type;
 
                 result.method = req.method.known().unwrap_or(Method::GET);
                 return Ok(Some(result));

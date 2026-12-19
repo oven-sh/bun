@@ -30,9 +30,12 @@ use crate::generated_bindgen::fetch_tasklet::{
 };
 use crate::webcore::blob::BodyFacts;
 use crate::webcore::blob::{Any as AnyBlob, Blob, SizeType as BlobSizeType, Store as BlobStore};
-use crate::webcore::body::{self, Body, Value as BodyValue, ValueError as BodyValueError};
+use crate::webcore::body::{
+    self, Body, ExtractedType, Value as BodyValue, ValueError as BodyValueError,
+};
 use crate::webcore::fetch::fetch_request_body_sink::FetchRequestBodySink;
 use crate::webcore::fetch::fetch_trace::{self, FetchTrace};
+use crate::webcore::headers_ref::any_blob_content_type;
 use crate::webcore::readable_stream::{NativeRef, ReadableStream, Strong as ReadableStreamStrong};
 use crate::webcore::response::HeadersRef;
 use crate::webcore::sink::ReadableSinkController;
@@ -325,31 +328,39 @@ impl HTTPRequestBody {
         None
     }
 
-    pub(crate) fn from_js(cx: &bun_jsc::JsThread<'_>, value: JSValue) -> JsResult<HTTPRequestBody> {
+    /// As [`BodyValue::extract`].
+    pub(crate) fn extract(
+        cx: &bun_jsc::JsThread<'_>,
+        value: JSValue,
+    ) -> JsResult<(HTTPRequestBody, ExtractedType)> {
         if let Some(string) = value.as_string()
             && let Some(bytes) = string.rope_to_utf8(cx.global())
         {
-            return Ok(HTTPRequestBody::AnyBlob(AnyBlob::InternalBlob(
-                InternalBlob::from_string_bytes(bytes),
-            )));
+            let body = AnyBlob::InternalBlob(InternalBlob::from_string_bytes(bytes));
+            return Ok((HTTPRequestBody::AnyBlob(body), ExtractedType::Text));
         }
         if let Some(form_data) = value.as_class_ref::<crate::webcore::DOMFormData>() {
             return match Blob::from_dom_form_data(cx.global(), &form_data) {
-                Ok(blob) => Ok(HTTPRequestBody::AnyBlob(AnyBlob::Blob(blob))),
+                Ok(blob) => Ok((
+                    HTTPRequestBody::AnyBlob(AnyBlob::Blob(blob)),
+                    ExtractedType::None,
+                )),
                 Err(err) => Err(cx
                     .global()
                     .throw_value(super::system_type_error(&err, cx.global()))),
             };
         }
         // It threw if `value` is a stream that is disturbed or locked.
-        let mut body_value = BodyValue::from_js(cx.global(), value)?;
+        let (mut body_value, extracted) = BodyValue::extract(cx.global(), value)?;
         body_value.to_blob_if_in_memory();
         if let BodyValue::Locked(stream) = &mut body_value {
-            return Ok(HTTPRequestBody::ReadableStream(core::mem::take(
-                &mut stream.readable,
-            )));
+            let stream = core::mem::take(&mut stream.readable);
+            return Ok((HTTPRequestBody::ReadableStream(stream), extracted));
         }
-        Ok(HTTPRequestBody::AnyBlob(body_value.use_as_any_blob()))
+        Ok((
+            HTTPRequestBody::AnyBlob(body_value.use_as_any_blob()),
+            extracted,
+        ))
     }
 
     pub(crate) fn is_s3(&self) -> bool {
@@ -366,11 +377,12 @@ impl HTTPRequestBody {
         }
     }
 
-    pub(crate) fn get_any_blob(&mut self) -> Option<&mut AnyBlob> {
-        match self {
-            HTTPRequestBody::AnyBlob(blob) => Some(blob),
+    /// The `Content-Type` to send if the header list has none: `owed`, which the list was still to take, or else the body's own.
+    pub(crate) fn content_type_for_headers(&self, owed: ExtractedType) -> Option<&[u8]> {
+        owed.header_value().or_else(|| match self {
+            HTTPRequestBody::AnyBlob(blob) => any_blob_content_type(blob),
             _ => None,
-        }
+        })
     }
 
     pub(crate) fn has_body(&mut self) -> bool {

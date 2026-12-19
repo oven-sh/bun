@@ -17,6 +17,7 @@ import {
   isLinux,
   isMusl,
   isPosix,
+  isRoot,
   isWindows,
   libcPathForDlopen,
   MAX_PATH_BYTES,
@@ -3294,8 +3295,51 @@ it.each(["hello", "héllo"])("sends text/plain for the string body %j after .bod
     expected[shape] = { type: "text/plain;charset=utf-8", text: body };
   }
   expect(actual).toEqual(expected);
-  expect(shapes.checked(new Response(body)).headers.get("content-type")).toBeNull();
-  expect(shapes.rewrapped(new Response(body)).headers.get("content-type")).toBeNull();
+  // The header list has the spelling of https://fetch.spec.whatwg.org/#concept-bodyinit-extract
+  expect(shapes.checked(new Response(body)).headers.get("content-type")).toBe("text/plain;charset=UTF-8");
+  expect(shapes.rewrapped(new Response(body)).headers.get("content-type")).toBe("text/plain;charset=UTF-8");
+});
+
+it("sends the Content-Type of the header list once a handler has read the headers of a string body", async () => {
+  const shapes: Record<string, () => Response> = {
+    "unread": () => new Response("hello"),
+    "unread, with headers": () => new Response("hello", { headers: { "x-a": "1" } }),
+    "unread, empty": () => new Response(""),
+    "read": () => {
+      const res = new Response("hello");
+      res.headers.get("content-type");
+      return res;
+    },
+    "read, with headers": () => {
+      const res = new Response("hello", { headers: { "x-a": "1" } });
+      res.headers.set("x-b", "2");
+      return res;
+    },
+    "read, empty": () => {
+      const res = new Response("");
+      res.headers.get("content-type");
+      return res;
+    },
+  };
+  using server = Bun.serve({
+    port: 0,
+    routes: { "/static": new Response("hello"), "/static-read": shapes.read() },
+    fetch: req => shapes[decodeURIComponent(new URL(req.url).pathname.slice(1))](),
+  });
+  const actual: Record<string, unknown> = {};
+  for (const shape of [...Object.keys(shapes), "static", "static-read"]) {
+    actual[shape] = (await fetch(new URL(encodeURIComponent(shape), server.url))).headers.get("content-type");
+  }
+  expect(actual).toEqual({
+    "unread": "text/plain;charset=utf-8",
+    "unread, with headers": "text/plain;charset=utf-8",
+    "unread, empty": null,
+    "read": "text/plain;charset=UTF-8",
+    "read, with headers": "text/plain;charset=UTF-8",
+    "read, empty": "text/plain;charset=UTF-8",
+    "static": "text/plain;charset=utf-8",
+    "static-read": "text/plain;charset=UTF-8",
+  });
 });
 
 it("unix socket connection in Bun.serve", async () => {
@@ -3612,7 +3656,8 @@ describe.each([false, true])("error() without a Response (development: %p)", dev
   });
 });
 
-if (process.platform === "linux")
+// Root can bind a port below 1024.
+if (isLinux && !isRoot)
   it("should use correct error when using a root range port(#7187)", () => {
     expect(() => {
       using server = Bun.serve({

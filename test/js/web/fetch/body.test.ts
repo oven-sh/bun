@@ -1431,7 +1431,8 @@ test("blob() of a stream body frees its copy of the Content-Type with the Respon
   // A leak adds 40 x 2 MB per block.
   expect(Number(m![2])).toBeLessThan(40);
   expect(exitCode).toBe(0);
-});
+  // A debug build with ASAN takes more than 5 seconds for the 130 headers of 2 MB.
+}, 30_000);
 
 // https://github.com/oven-sh/bun/issues/6860
 describe("constructing a body from an unusable ReadableStream", () => {
@@ -2338,5 +2339,290 @@ describe("the body's Content-Type stays in the headers after the body is read", 
       wire: await (await fetch(sent)).text(),
       headers: sent.headers.get("content-type"),
     }).toEqual({ wire: type, headers: type });
+  });
+});
+
+// https://github.com/oven-sh/bun/issues/51310
+// https://fetch.spec.whatwg.org/#concept-bodyinit-extract
+describe("a string body has the Content-Type text/plain;charset=UTF-8", () => {
+  const text = "text/plain;charset=UTF-8";
+  const type = (owner: Request | Response) => owner.headers.get("content-type");
+  const request = (body: Bun.BodyInit = "Hello", init?: RequestInit) =>
+    new Request("http://example.com/", { method: "POST", body, ...init });
+  const response = (body: Bun.BodyInit = "Hello", init?: ResponseInit) => new Response(body, init);
+  const blob = () => new Blob(["x"], { type: "a/b" });
+
+  describe.each([
+    ["Request", request],
+    ["Response", response],
+  ] as const)("%s", (_, make) => {
+    test("in its header list", () => {
+      const callers = new Headers({ "x-a": "1" });
+      expect({
+        "no headers": type(make()),
+        "headers: {}": type(make("Hello", { headers: {} })),
+        "headers: a record": type(make("Hello", { headers: { "x-a": "1" } })),
+        "headers: pairs": type(make("Hello", { headers: [["x-a", "1"]] })),
+        "headers: Headers": type(make("Hello", { headers: callers })),
+        "the caller's Headers": callers.get("content-type"),
+        "a type of its own": type(make("{}", { headers: { "content-type": "application/json" } })),
+        "not ASCII": type(make("héllo ☃")),
+        "empty": type(make("")),
+        "empty, with headers": type(make("", { headers: { "x-a": "1" } })),
+        "new String()": type(make(new String("x") as string)),
+        "has()": make().headers.has("content-type"),
+        "entries()": [...make().headers],
+      }).toEqual({
+        "no headers": text,
+        "headers: {}": text,
+        "headers: a record": text,
+        "headers: pairs": text,
+        "headers: Headers": text,
+        "the caller's Headers": null,
+        "a type of its own": "application/json",
+        "not ASCII": text,
+        "empty": text,
+        "empty, with headers": text,
+        "new String()": text,
+        "has()": true,
+        "entries()": [["content-type", text]],
+      });
+    });
+
+    test("only a string has it", () => {
+      expect({
+        "Uint8Array": type(make(new Uint8Array(3))),
+        "empty Uint8Array": type(make(new Uint8Array(0))),
+        "ArrayBuffer": type(make(new ArrayBuffer(3))),
+        "Blob": type(make(blob())),
+        "the stream of a string body": type(make(make().body!, { duplex: "half" } as object)),
+      }).toEqual({
+        "Uint8Array": null,
+        "empty Uint8Array": null,
+        "ArrayBuffer": null,
+        "Blob": "a/b",
+        "the stream of a string body": null,
+      });
+    });
+
+    test("whenever the headers are first read", async () => {
+      const after: Record<string, (owner: Request | Response) => unknown> = {
+        "text()": owner => owner.text(),
+        "arrayBuffer()": owner => owner.arrayBuffer(),
+        "bytes()": owner => owner.bytes(),
+        "blob()": owner => owner.blob(),
+        ".body": owner => owner.body,
+        "a reader read it": async owner => {
+          for await (const _ of owner.body!);
+        },
+        "clone()": owner => owner.clone(),
+        "Bun.inspect()": owner => Bun.inspect(owner),
+      };
+      const seen: Record<string, unknown> = {};
+      for (const [name, read] of Object.entries(after)) {
+        for (const init of [undefined, { headers: { "x-a": "1" } }]) {
+          const owner = make("Hello", init);
+          await read(owner);
+          seen[`${name}${init ? ", with headers" : ""}`] = type(owner);
+        }
+      }
+      expect(seen).toEqual(Object.fromEntries(Object.keys(seen).map(name => [name, text])));
+    });
+
+    test("blob() has the type, in lower case", async () => {
+      expect([(await make().blob()).type, (await make("").blob()).type]).toEqual([
+        "text/plain;charset=utf-8",
+        "text/plain;charset=utf-8",
+      ]);
+    });
+
+    test("a clone has it", () => {
+      const unread = make();
+      const cloneOfUnread = unread.clone();
+      const read = make();
+      type(read);
+      const withHeaders = make("Hello", { headers: { "x-a": "1" } }).clone();
+      expect({
+        "clone before the headers are read": [type(cloneOfUnread), type(unread)],
+        "clone after": type(read.clone()),
+        "clone of a clone": type(make().clone().clone()),
+        "clone with other headers": [type(withHeaders), withHeaders.headers.get("x-a")],
+      }).toEqual({
+        "clone before the headers are read": [text, text],
+        "clone after": text,
+        "clone of a clone": text,
+        "clone with other headers": [text, "1"],
+      });
+    });
+
+    test("a header that script deletes or replaces stays so", async () => {
+      const deleted = (init?: object) => {
+        const owner = make("Hello", init);
+        owner.headers.delete("content-type");
+        return owner;
+      };
+      const replaced = make();
+      replaced.headers.set("content-type", "a/b");
+      const readAfterDelete = deleted();
+      await readAfterDelete.text();
+      expect({
+        "deleted": type(deleted()),
+        "deleted, then clone()": type(deleted().clone()),
+        "deleted, then text()": type(readAfterDelete),
+        "deleted, with other headers": type(deleted({ headers: { "x-a": "1" } }).clone()),
+        "replaced": [type(replaced), type(replaced.clone())],
+      }).toEqual({
+        "deleted": null,
+        "deleted, then clone()": null,
+        "deleted, then text()": null,
+        "deleted, with other headers": null,
+        "replaced": ["a/b", "a/b"],
+      });
+    });
+  });
+
+  test("a Request made from a Request copies its header list", () => {
+    const deleted = request();
+    deleted.headers.delete("content-type");
+    const read = request();
+    type(read);
+    expect({
+      "new Request(request)": type(new Request(request())),
+      "after the headers are read": type(new Request(read)),
+      "after the header is deleted": type(new Request(deleted)),
+      "init.method": type(new Request(request(), { method: "PUT" })),
+      "init.headers replaces the list": type(new Request(request(), { headers: {} })),
+      "init.headers with fields": type(new Request(request(), { headers: { "x-a": "1" } })),
+      "init.headers and a string init.body": type(new Request(request(), { headers: {}, body: "y" })),
+      "a string init.body": type(new Request(request(), { body: "y" })),
+      "init.body of bytes keeps the copied type": type(new Request(request(), { body: new Uint8Array(2) })),
+      "init.body of a Blob keeps the copied type": [
+        type(new Request(request(), { body: blob() })),
+        type(new Request(request("Hello", { headers: { "x-a": "1" } }), { body: blob() })),
+      ],
+    }).toEqual({
+      "new Request(request)": text,
+      "after the headers are read": text,
+      "after the header is deleted": null,
+      "init.method": text,
+      "init.headers replaces the list": null,
+      "init.headers with fields": null,
+      "init.headers and a string init.body": text,
+      "a string init.body": text,
+      "init.body of bytes keeps the copied type": text,
+      "init.body of a Blob keeps the copied type": [text, text],
+    });
+  });
+
+  test("a Response made with a Response as its init copies its header list", () => {
+    const deleted = () => {
+      const owner = response();
+      owner.headers.delete("content-type");
+      return owner;
+    };
+    const rewrapped = response();
+    expect({
+      "new Response('y', response)": type(new Response("y", response())),
+      "new Response(null, response)": type(new Response(null, response())),
+      "new Response(response.body, response)": type(new Response(rewrapped.body, rewrapped)),
+      "new Response(bytes, response)": type(new Response(new Uint8Array(2), response())),
+      "new Response(blob, response)": type(new Response(blob(), response())),
+      "new Response('y', { headers: response.headers })": type(new Response("y", { headers: response().headers })),
+      "new Response('y', a Response with a Blob)": type(new Response("y", response(blob()))),
+      "new Response('y', a Request)": type(new Response("y", request())),
+      "new Response(null, a Request)": type(new Response(null, request())),
+      "new Response('y', response) after the header is deleted": type(new Response("y", deleted())),
+      "new Response(null, response) after the header is deleted": type(new Response(null, deleted())),
+      "new Response('y', { status })": type(new Response("y", { status: 201 })),
+    }).toEqual({
+      "new Response('y', response)": text,
+      "new Response(null, response)": text,
+      "new Response(response.body, response)": text,
+      "new Response(bytes, response)": text,
+      "new Response(blob, response)": text,
+      "new Response('y', { headers: response.headers })": text,
+      "new Response('y', a Response with a Blob)": "a/b",
+      "new Response('y', a Request)": text,
+      "new Response(null, a Request)": text,
+      "new Response('y', response) after the header is deleted": text,
+      "new Response(null, response) after the header is deleted": null,
+      "new Response('y', { status })": text,
+    });
+  });
+
+  test("HTMLRewriter.transform() copies it", () => {
+    expect([
+      type(new HTMLRewriter().transform(response("<p></p>"))),
+      type(new HTMLRewriter().transform(response("<p></p>", { headers: { "x-a": "1" } }))),
+    ]).toEqual([text, text]);
+  });
+
+  test("fetch() sends it", async () => {
+    using server = Bun.serve({
+      port: 0,
+      fetch: async req => Response.json([req.headers.get("content-type"), await req.text()]),
+    });
+    const url = server.url.href;
+    const post = (body: Bun.BodyInit = "Hello", init?: RequestInit) =>
+      new Request(url, { method: "POST", body, ...init });
+    const sent = async (input: string | Request, init?: RequestInit) => (await fetch(input, init)).json();
+    const read = post();
+    type(read);
+    const deleted = post();
+    deleted.headers.delete("content-type");
+    const unread = post();
+
+    expect({
+      "fetch(url, { body })": await sent(url, { method: "POST", body: "Hello" }),
+      "not ASCII": await sent(url, { method: "POST", body: "héllo" }),
+      "empty": await sent(url, { method: "POST", body: "" }),
+      "headers: {}": await sent(url, { method: "POST", body: "Hello", headers: {} }),
+      "headers: a record": await sent(url, { method: "POST", body: "Hello", headers: { "x-a": "1" } }),
+      "a type of its own": await sent(url, { method: "POST", body: "{}", headers: { "content-type": "a/b" } }),
+      "bytes": await sent(url, { method: "POST", body: new Uint8Array([72, 105]) }),
+      "fetch(request)": await sent(unread),
+      "fetch(request) leaves it in request.headers": type(unread),
+      "fetch(request) after the headers are read": await sent(read),
+      "fetch(request) after the header is deleted": await sent(deleted),
+      "fetch(request) with headers": await sent(post("Hello", { headers: { "x-a": "1" } })),
+      "fetch(request) with an empty body": await sent(post("")),
+      "fetch(request.clone())": await sent(post().clone()),
+      "fetch(new Request(request))": await sent(new Request(post())),
+      "fetch(url, request)": await sent(url, post()),
+      "fetch(request, { method })": await sent(post(), { method: "PUT" }),
+      "fetch(request, { headers: {} })": await sent(post(), { headers: {} }),
+      "fetch(request, { headers })": await sent(post(), { headers: { "x-a": "1" } }),
+      "fetch(request, { body })": await sent(post(), { body: "y" }),
+      "fetch(request, { body: bytes })": await sent(post(), { body: new Uint8Array([72, 105]) }),
+      "server.fetch(url, { body })": await (await server.fetch(url, { method: "POST", body: "Hello" })).json(),
+    }).toEqual({
+      "fetch(url, { body })": [text, "Hello"],
+      "not ASCII": [text, "héllo"],
+      "empty": [text, ""],
+      "headers: {}": [text, "Hello"],
+      "headers: a record": [text, "Hello"],
+      "a type of its own": ["a/b", "{}"],
+      "bytes": [null, "Hi"],
+      "fetch(request)": [text, "Hello"],
+      "fetch(request) leaves it in request.headers": text,
+      "fetch(request) after the headers are read": [text, "Hello"],
+      "fetch(request) after the header is deleted": [null, "Hello"],
+      "fetch(request) with headers": [text, "Hello"],
+      "fetch(request) with an empty body": [text, ""],
+      "fetch(request.clone())": [text, "Hello"],
+      "fetch(new Request(request))": [text, "Hello"],
+      "fetch(url, request)": [text, "Hello"],
+      "fetch(request, { method })": [text, "Hello"],
+      "fetch(request, { headers: {} })": [null, "Hello"],
+      "fetch(request, { headers })": [null, "Hello"],
+      "fetch(request, { body })": [text, "y"],
+      "fetch(request, { body: bytes })": [text, "Hi"],
+      "server.fetch(url, { body })": [text, "Hello"],
+    });
+  });
+
+  test("fetch() sends none for an empty body with GET", async () => {
+    using server = Bun.serve({ port: 0, fetch: req => Response.json(req.headers.get("content-type")) });
+    expect(await (await fetch(server.url, { body: "" })).json()).toBeNull();
   });
 });

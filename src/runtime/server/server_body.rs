@@ -14,7 +14,7 @@ use crate::generated_bindgen::server_body::{
 use crate::node::types::PathLikeExt as _;
 use crate::socket::listener::Connections;
 use crate::webcore::BlobExt;
-use crate::webcore::body::Value as BodyValue;
+use crate::webcore::body::{ExtractedType, HeadersCopy, Value as BodyValue};
 use crate::webcore::fetch as Fetch;
 use crate::webcore::fetch::request_init::HeadersInit;
 use crate::webcore::response::HeadersRef;
@@ -1603,7 +1603,7 @@ impl<const SSL: bool> NewServer<SSL> {
             .to_js());
         }
 
-        let mut headers: Option<HeadersRef> = None;
+        let mut headers = HeadersCopy::default();
         let mut method = OwnedMethod::from(Method::GET);
 
         let input = input.to_js();
@@ -1660,10 +1660,13 @@ impl<const SSL: bool> NewServer<SSL> {
                 }
 
                 if let Some(headers_) = init.fast_get(global, jsc::BuiltinName::Headers)? {
-                    headers = HeadersInit::copy_from_js(global, headers_)?;
+                    headers.list = HeadersInit::copy_from_js(global, headers_)?;
                 }
 
                 if let Some(body__) = init.fast_get(global, jsc::BuiltinName::Body)? {
+                    if body__.js_type().is_string_like() {
+                        headers.owed_content_type = ExtractedType::Text;
+                    }
                     match Blob::get::<true, false>(global, body__) {
                         Ok(new_blob) => body = BodyValue::Blob(new_blob),
                         Err(err) => {

@@ -267,7 +267,8 @@ async function request(
     mode: "cors",
     method,
     headers: inputHeaders || kEmptyObject,
-    body: inputBody,
+    // undici sends a string without the Content-Type that fetch() gives it.
+    body: typeof inputBody === "string" ? Buffer.from(inputBody) : inputBody,
     redirect: followRedirects ? "follow" : "manual",
     maxRedirects: followRedirects ? maxRedirections : undefined,
     keepalive: !reset,

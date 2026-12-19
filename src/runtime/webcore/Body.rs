@@ -908,6 +908,20 @@ impl Value {
         Ok(readable.value())
     }
 
+    /// Fetch's ["extract a body"](https://fetch.spec.whatwg.org/#concept-bodyinit-extract): the body, and the type that it does not hold itself.
+    pub(crate) fn extract(
+        global_this: &JSGlobalObject,
+        value: JSValue,
+    ) -> JsResult<(Value, ExtractedType)> {
+        let extracted = if value.js_type().is_string_like() {
+            ExtractedType::Text
+        } else {
+            ExtractedType::None
+        };
+        Ok((Self::from_js(global_this, value)?, extracted))
+    }
+
+    /// [`Self::extract`] for an owner without a header list.
     pub fn from_js(global_this: &JSGlobalObject, value: JSValue) -> JsResult<Value> {
         value.ensure_still_alive();
 
@@ -1281,6 +1295,65 @@ impl Value {
 pub(crate) fn extract(global_this: &JSGlobalObject, value: JSValue) -> JsResult<Body> {
     let body_value = Value::from_js(global_this, value)?;
     Ok(Body::new(body_value))
+}
+
+/// The type that ["extract a body"](https://fetch.spec.whatwg.org/#concept-bodyinit-extract) gives for a body which
+/// does not hold it: see [`Value::content_type`] for one that does. The owner of the body keeps it until script can see
+/// the header list, which takes it once. A header that script deletes afterwards stays deleted.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum ExtractedType {
+    #[default]
+    None,
+    /// Of a string.
+    Text,
+}
+
+impl ExtractedType {
+    /// <https://fetch.spec.whatwg.org/#concept-bodyinit-extract> spells it so. `Blob.type` and `Bun.serve` have `MimeType::TEXT`.
+    pub(crate) const TEXT: &'static [u8] = b"text/plain;charset=UTF-8";
+
+    #[inline]
+    pub(crate) fn header_value(self) -> Option<&'static [u8]> {
+        match self {
+            Self::None => None,
+            Self::Text => Some(Self::TEXT),
+        }
+    }
+
+    /// Moves the type out of `owed` into `headers`, unless they have a `Content-Type`.
+    #[inline]
+    pub(crate) fn settle(
+        owed: &mut Self,
+        headers: &FetchHeaders,
+        global_this: &JSGlobalObject,
+    ) -> JsResult<()> {
+        match core::mem::take(owed).header_value() {
+            None => Ok(()),
+            Some(value) => headers.put_default(
+                HTTPHeaderName::ContentType,
+                &StringView::ascii(value),
+                global_this,
+            ),
+        }
+    }
+}
+
+/// The header list of a Request or a Response as another owner takes it. The list is made late, so the type that it
+/// is still to take goes with it.
+#[derive(Default)]
+pub(crate) struct HeadersCopy {
+    pub(crate) list: Option<webcore::response::HeadersRef>,
+    pub(crate) owed_content_type: ExtractedType,
+}
+
+impl From<Option<webcore::response::HeadersRef>> for HeadersCopy {
+    fn from(list: Option<webcore::response::HeadersRef>) -> Self {
+        Self {
+            list,
+            owed_content_type: ExtractedType::None,
+        }
+    }
 }
 
 // ────────────────────────────────────────────────────────────────────────────

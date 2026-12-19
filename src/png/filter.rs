@@ -5,6 +5,9 @@
 use crate::error::{Error, Result};
 
 const NONE: u8 = 0;
+const SUB: u8 = 1;
+const UP: u8 = 2;
+const AVERAGE: u8 = 3;
 const PAETH: u8 = 4;
 
 /// What is above the first row.
@@ -31,6 +34,32 @@ pub(crate) fn unfilter(
     }
     if filter_type != NONE {
         bun_highway::png_unfilter(filter_type, bytes_per_pixel, row, above);
+    }
+    Ok(())
+}
+
+/// As `unfilter()`, for the first row of an image or pass. That row can be all of it, so nothing is allocated here.
+pub(crate) fn unfilter_first(
+    filter_type: u8,
+    bytes_per_pixel: usize,
+    row: &mut [u8],
+) -> Result<()> {
+    // With zeros above, Up adds nothing, and for Paeth the pixel to the left is the nearest.
+    let shift = match filter_type {
+        NONE | UP => return Ok(()),
+        SUB | PAETH => 0,
+        AVERAGE => 1,
+        _ => return Err(Error::InvalidFilterType),
+    };
+    if !matches!(bytes_per_pixel, 1 | 2 | 4 | 6 | 8) {
+        return Err(Error::Internal);
+    }
+    let mut left = [0u8; 8];
+    for pixel in row.chunks_exact_mut(bytes_per_pixel) {
+        for (byte, left) in pixel.iter_mut().zip(&mut left) {
+            *byte = byte.wrapping_add(*left >> shift);
+            *left = *byte;
+        }
     }
     Ok(())
 }

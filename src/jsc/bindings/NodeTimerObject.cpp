@@ -14,9 +14,27 @@
 #include <JavaScriptCore/ObjectConstructor.h>
 #include "JavaScriptCore/JSCJSValue.h"
 #include "AsyncContextFrame.h"
+#include "TryEnterCode.h"
 
 namespace Bun {
 using namespace JSC;
+
+static ALWAYS_INLINE void callFunction(JSGlobalObject* globalObject, JSObject* function, const CallData& callData, JSValue timerObject, const MarkedArgumentBuffer& args)
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    std::optional<JSValue> returned;
+    // tryEnterCode() checks this only after it has entered the VM, which is not cheap from the event loop.
+    auto* codeBlock = callData.type == CallData::Type::JS ? callData.js.functionExecutable->codeBlockForCall() : nullptr;
+    if (codeBlock && codeBlock->numParameters() <= 1 + args.size()) {
+        if (args.isEmpty())
+            returned = WebCore::tryEnterCode<vmEntryToJavaScriptWith0Arguments>(globalObject, scope, function, callData, JSValue::encode(timerObject));
+        else if (args.size() == 1)
+            returned = WebCore::tryEnterCode<vmEntryToJavaScriptWith1Arguments>(globalObject, scope, function, callData, JSValue::encode(timerObject), JSValue::encode(args.at(0)));
+    }
+    scope.release();
+    if (!returned)
+        JSC::profiledCall(globalObject, ProfilingReason::API, function, callData, timerObject, args);
+}
 
 static bool call(JSGlobalObject* globalObject, JSValue timerObject, JSValue callbackValue, JSValue argumentsValue, EncodedJSValue* thrown)
 {
@@ -37,7 +55,7 @@ static bool call(JSGlobalObject* globalObject, JSValue timerObject, JSValue call
         // This was a Bun.sleep() call
         promise->fulfill(vm, jsUndefined());
     } else {
-        auto callData = JSC::getCallData(callbackValue);
+        auto callData = JSC::getCallDataInline(callbackValue);
         if (callData.type == CallData::Type::None) {
             auto notAFunction = JSValue::encode(createNotAFunctionError(globalObject, callbackValue));
             if (thrown)
@@ -61,7 +79,7 @@ static bool call(JSGlobalObject* globalObject, JSValue timerObject, JSValue call
             args.append(argumentsValue);
         }
 
-        JSC::profiledCall(globalObject, ProfilingReason::API, callbackValue, callData, timerObject, args);
+        callFunction(globalObject, asObject(callbackValue), callData, timerObject, args);
     }
 
     bool hadException = false;

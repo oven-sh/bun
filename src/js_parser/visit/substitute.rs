@@ -489,7 +489,7 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
     }
 
     #[inline(never)]
-    fn fold_after_substitution(&mut self, expr: Expr) -> Option<Expr> {
+    pub(super) fn fold_after_substitution(&mut self, expr: Expr) -> Option<Expr> {
         let loc = expr.loc;
         match expr.data {
             ExprData::ETemplate(mut e)

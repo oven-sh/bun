@@ -2298,6 +2298,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                 let mut visited = enum_value;
                 p.visit_expr(&mut visited);
+                if p.evaluates_constants()
+                    && !visited.is_primitive_literal()
+                    && let Some(constant) = p.evaluate_constant(visited)
+                    && constant.is_primitive_literal()
+                {
+                    visited = constant;
+                }
 
                 // "See through" any wrapped comments
                 let underlying_value = if let js_ast::ExprData::EInlinedEnum(ie) = visited.data {

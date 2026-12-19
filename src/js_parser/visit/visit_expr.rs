@@ -1832,6 +1832,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if p.react_compiler.is_some() && p.react_compiler_candidate_expr(&expr) == Some(true) {
                 p.react_compiler_in_react_hoc = true;
             }
+            let evaluates_args =
+                is_macro_ref && p.evaluates_constants() && !p.options.features.is_macro_runtime;
+            // The arguments are not printed. Folding them on the way skips a macro in a dead branch.
+            let old_minify_syntax = p.options.features.minify_syntax;
+            p.options.features.minify_syntax |= evaluates_args;
             let was_in_macro_args = p.is_in_macro_args;
             p.is_in_macro_args |= is_macro_ref;
             for arg in &mut e_.args.slice_mut()[visited_args..] {
@@ -1840,9 +1845,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 p.react_compiler_candidate_name = None;
                 p.react_compiler_in_react_hoc = false;
             }
+            if evaluates_args {
+                for arg in e_.args.slice_mut() {
+                    *arg = p.evaluate_constant(*arg).unwrap_or(*arg);
+                }
+            }
 
             // Restore saved state.
             p.is_in_macro_args = was_in_macro_args;
+            p.options.features.minify_syntax = old_minify_syntax;
             p.options.ignore_dce_annotations = old_ce;
             p.should_fold_typescript_constant_expressions =
                 old_should_fold_typescript_constant_expressions;

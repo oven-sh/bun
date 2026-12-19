@@ -13,6 +13,66 @@ describe("fake node cli", () => {
     });
     expect(fakeNodeRun(temp, join(String(temp), "index.ts")).stdout).toBe(Bun.version);
   });
+  describe.each([
+    ["the entry point", "index.ts", undefined],
+    ["a worker", "worker.cjs", undefined],
+    ["a run with coverage", "index.ts", { NODE_V8_COVERAGE: "coverage" }],
+  ])("constants in %s", (_, entry, env) => {
+    const from = `from "./macro.ts" with { type: "macro" };`;
+    test.each<[string, string, unknown]>([
+      [
+        "arguments of a macro",
+        `import { list } ${from}
+        print(list("abc".length + 1, [1, 2][0], ({ a: 2 })["a"], [...[5]], { a: -"a".length }, "".length ? print : (0, 6), "".length || 7));`,
+        [4, 1, 2, [5], { a: -1 }, 6, 7],
+      ],
+      [
+        "constants that a macro is given",
+        `import { list } ${from}
+        const n = "abcd".length, text = \`n=\${n * 2}\`, [{ a }] = list([{ a: 1 }])[0];
+        const rope = "a" + "b" + "c"[0];
+        print([list(n, text, list(a)), rope]);`,
+        [[4, "n=8", [1]], "abc"],
+      ],
+      ["a macro call above its import", `print(list("ab"?.length)); import { list } ${from}`, [2]],
+      ["a deferred import of a macro", `import defer * as m ${from} print(m.list("abc".length));`, [3]],
+      [
+        "enum initializers",
+        `const n = "ab".length;
+        let calls = 0;
+        (() => {
+          enum E { A = "abc".length, B, C = [1, 7][1], D, F = n * 5, G, H = [calls++, 20][1] }
+          print([E.B, E.D, E.G, E.H, calls]);
+        })();`,
+        [4, 8, 11, 20, 1],
+      ],
+    ])("%s", (_, source, expected) => {
+      using temp = tempDir("fake-node", {
+        "macro.ts": `export const list = (...args) => args;`,
+        "index.ts": `${source}\nfunction print(value) { console.log(JSON.stringify(value)); }`,
+        "worker.cjs": `new (require("worker_threads").Worker)("./index.ts");`,
+      });
+      // A debug build logs each call of a macro.
+      expect(fakeNodeRun(temp, entry, env).stdout.split("\n").at(-1)).toBe(JSON.stringify(expected));
+    });
+  });
+  test("a macro in a dead branch of a macro argument is not called", () => {
+    using temp = tempDir("fake-node", {
+      "macro.ts": `export const id = value => value, fail = () => { throw new Error("called"); };`,
+      "index.mjs": `import { id, fail } from "./macro.ts" with { type: "macro" };
+        console.log(id("a".length === 2 ? fail() : "ok"));`,
+    });
+    expect(fakeNodeRun(temp, "index.mjs").stdout.split("\n").at(-1)).toBe("ok");
+  });
+  test("a macro leaves the code around it as it is written", () => {
+    const code = (value: string) => `() => { const n = "abc".length; return [${value}, n, new Error("a"), [n][0]]; }`;
+    using temp = tempDir("fake-node", {
+      "macro.ts": `export const id = value => value;`,
+      "index.mjs": `import { id } from "./macro.ts" with { type: "macro" };
+        console.log(String(${code("id(n)")}).replace(/\\s+/g, " "));`,
+    });
+    expect(fakeNodeRun(temp, "index.mjs").stdout.split("\n").at(-1)).toBe(code("3"));
+  });
   test.each([
     [["--experimental-default-type", "module"]],
     [["--experimental-default-type=nope"]],

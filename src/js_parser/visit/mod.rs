@@ -2,6 +2,7 @@
 //! AST visitor pass: visits statements, expressions, bindings, function bodies,
 //! classes, and declarations. This is the second pass after parsing.
 
+mod evaluate;
 mod mangle_expr;
 mod mangle_stmts;
 pub(crate) mod substitute;
@@ -633,6 +634,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         },
                     },
                 );
+                if self.evaluates_constants()
+                    && was_const
+                    && (TYPESCRIPT || !self.macro_.refs.is_empty())
+                    && (!is_after || prev_macro_call_count != self.macro_call_count)
+                    && let Some(value) = decl.value
+                {
+                    self.remember_constant(decl.binding, value);
+                }
             } else if can_replace_exports {
                 if let BData::BIdentifier(id) = decl.binding.data {
                     let id_ref = id.r#ref;

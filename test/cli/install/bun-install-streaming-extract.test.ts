@@ -1787,14 +1787,25 @@ describe.concurrent("gzip trailer", () => {
   const withName = (gz: Buffer, name: string) =>
     Buffer.concat([gz.subarray(0, 3), Buffer.from([8]), gz.subarray(4, 10), Buffer.from(`${name}\0`), gz.subarray(10)]);
   const twice: [string, Buffer][] = [
-    ["", gzipSync(good)],
-    [" and a name there", gzipSync(withName(good, "stream-pkg.tar"))],
+    ["", gzipSync(good, { level: 0 })],
+    [" and a name there", gzipSync(withName(good, "stream-pkg.tar"), { level: 0 })],
   ];
   test.each(twice.flatMap(([what, tgz]) => ([...paths, "buffered"] as const).map(path => [what, path, tgz] as const)))(
     "a tarball with a second gzip layer%s fails the install (%s)",
     async (_, path, tgz) => {
-      const [result] = await installStreamPkg(path, tgz);
-      expect(result).toMatchObject({ error: expect.any(String), installed: false, cached: 0, exitCode: 1 });
+      expect(await installStreamPkg(path, tgz)).toEqual([
+        {
+          error:
+            path === "streaming"
+              ? expect.stringMatching(/^error: Fail extracting tarball for "stream-pkg": Unrecognized archive format/)
+              : "error: Fail extracting tarball from stream-pkg",
+          streamed: false,
+          installed: false,
+          cached: 0,
+          tmp: [".keep"],
+          exitCode: 1,
+        },
+      ]);
     },
   );
 

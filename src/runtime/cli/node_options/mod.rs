@@ -1020,6 +1020,23 @@ pub(crate) fn print_v8_options() {
     }
 }
 
+/// Given no script, Node does other work for these than running stdin or the REPL.
+#[cold]
+pub(crate) fn reject_unsupported_modes() {
+    for name in [
+        "--build-sea",
+        "--build-snapshot",
+        "--experimental-sea-config",
+        "--prof-process",
+        "--snapshot-blob",
+    ] {
+        if is_on_command_line(name) {
+            Output::err_generic("Bun does not support {}", (name,));
+            Global::exit(1);
+        }
+    }
+}
+
 /// Whether V8 takes the flag, which is then not a mistake.
 fn is_v8_flag(arg: &[u8]) -> bool {
     let name = arg.strip_prefix(b"-").unwrap_or(arg);

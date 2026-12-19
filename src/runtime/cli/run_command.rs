@@ -3142,6 +3142,9 @@ impl RunCommand {
             return Self::exec_vfs_load(ctx, source);
         }
         if !has_file_arg {
+            if first.is_empty() && !interactive {
+                cli::node_options::reject_unsupported_modes();
+            }
             if interactive || Output::is_stdin_tty() {
                 ctx.passthrough.splice(..0, ctx.positionals.drain(..));
                 return Self::exec_node_repl(ctx);

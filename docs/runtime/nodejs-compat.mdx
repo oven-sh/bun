@@ -543,6 +543,7 @@ Bun accepts the [command-line options of Node.js](https://nodejs.org/api/cli.htm
 
 - `--max-old-space-size`, `--max-old-space-size-percentage` and `--max-heap-size` limit JavaScriptCore's heap. Without them, the heap has no limit.
 - Most other V8 options are accepted and have no effect. So are `--build-snapshot`, `--snapshot-blob`, `--experimental-sea-config`, `--openssl-config`, `--icu-data-dir` and `--use-strict`. `--secure-heap` has no effect and prints a warning.
+- When Bun is started as `node` without a script, `--build-sea`, `--experimental-sea-config`, `--build-snapshot`, `--build-snapshot-config`, `--snapshot-blob` and `--prof-process` end the process with an error.
 - `--enable-fips`, `--force-fips`, `--experimental-permission`, `--experimental-policy` and `--policy-integrity` end the process with an error. In `NODE_OPTIONS`, they do so when Bun is started as `node`.
 - `--tls-min-v1.3`, `--tls-max-v1.2` and `--tls-cipher-list` also apply to `fetch()`, `WebSocket`, `Bun.connect()` and `Bun.serve()`.
 - Where Bun has an option of the same name, such as `--check`, `-c` or `-i`, `bun` keeps its own meaning.

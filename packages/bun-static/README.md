@@ -662,4 +662,5 @@ Known bugs:
 - Base64 of a large buffer, and hashing a large buffer of the engine, take about twice as long as in AOT.
 - **`process.env.NODE_ENV` is `"production"` unless it is set at run time.** `bun compile` ignores such a value. In both, the variable itself stays unset for children, for code from disk and for other ways to read it. Unlike there, it also does in a worker and in another module that is forked. With `--no-bundle`, the bundler has already chosen.
 - The image is read from `/proc/self/exe`, or else from the path that was executed. So an executable that cannot read itself does not run, nor one that the `ld.so` of a glibc before 2.36 starts.
+- In a closed program, an `Object.assign` that throws may have copied indices and symbols in the order of their insertion.
 - Needless refusals: copying into `process.env`.

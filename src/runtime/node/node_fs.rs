@@ -1015,6 +1015,8 @@ fn cp_name_too_long(path: &[u8]) -> sys::Error {
 // the thread-pool wrappers that back every `fs.promises.*` call (and the shell
 // `cp` builtin).
 mod _async_tasks {
+    use bun_telemetry_jsc::{NativeSpan, fs as traced_fs};
+
     use super::*;
     use crate::shell::builtins::cp::ShellCpTask;
     use bun_jsc::job::{OwnedJob, Running};
@@ -1152,6 +1154,21 @@ mod _async_tasks {
         fn blocking_fd(&self) -> Option<FD> {
             None
         }
+        #[inline(always)]
+        fn begin_span(&self, global: &JSGlobalObject, operation: &str, suffix: &str) -> NativeSpan {
+            begin_span_at(global, operation, suffix, self.paths()[0])
+        }
+    }
+
+    /// Not generic, so that all the calls share what runs while tracing is on.
+    #[inline(always)]
+    fn begin_span_at(
+        global: &JSGlobalObject,
+        operation: &str,
+        suffix: &str,
+        path: Option<&PathLike<'static>>,
+    ) -> NativeSpan {
+        traced_fs::begin(global, operation, suffix, || path.map(PathLike::slice))
     }
 
     fn path_of<'a>(file: &'a PathOrFileDescriptor<'static>) -> Option<&'a PathLike<'static>> {
@@ -1431,6 +1448,7 @@ mod _async_tasks {
     pub(crate) struct AsyncFSTask<R, A, const F: NodeFSFunctionEnum> {
         pub(crate) result: Maybe<R>,
         pub args: ThreadIsolated<A>,
+        span: NativeSpan,
     }
 
     /// How an async fs operation reports its result: a promise, or the `node:fs` callback, called from the completion.
@@ -1571,6 +1589,7 @@ mod _async_tasks {
                 vm: None,
             };
             this.result = NodeFS::dispatch::<R, A, F>(&mut node_fs, &this.args, Flavor::Async);
+            this.span.stop_clock();
             // The buffer never shrinks, so one that grew for a path too long to open is not kept.
             if let Ok(path) = node_fs.sync_error_buf.check_len() {
                 POOL_PATH_BUF.set(path);
@@ -1584,9 +1603,12 @@ mod _async_tasks {
 
         fn then(this: Self, js: AsyncFSJs, cx: &bun_jsc::JsThread<'_>) -> bun_jsc::JsResult<()> {
             let Self {
-                result, mut args, ..
+                result,
+                mut args,
+                span,
             } = this;
             let global_object = cx.global();
+            span.settle(result.as_ref().err());
             let _dispatch = js.tracker.dispatch(global_object);
 
             move_waiting_descriptors();
@@ -1653,6 +1675,7 @@ mod _async_tasks {
             bun_jsc::Job::<Self>::schedule(
                 cx,
                 Self {
+                    span: args.begin_span(cx.global(), F.into(), ""),
                     args,
                     // Sentinel — overwritten by `run` before any read. `Maybe<R>`
                     // may be niche-optimised; never construct an all-zero `Result`.
@@ -8859,7 +8882,8 @@ fn zig_delete_tree_min_stack_size_with_kind_hint(
 // ──────────────────────────────────────────────────────────────────────────
 // NodeFSFunctionEnum — one variant per NodeFS method
 // ──────────────────────────────────────────────────────────────────────────
-#[derive(Copy, Clone, PartialEq, Eq, core::marker::ConstParamTy)]
+#[derive(Copy, Clone, PartialEq, Eq, core::marker::ConstParamTy, strum::IntoStaticStr)]
+#[strum(serialize_all = "camelCase")]
 pub(crate) enum NodeFSFunctionEnum {
     Access,
     AppendFile,
@@ -8889,6 +8913,7 @@ pub(crate) enum NodeFSFunctionEnum {
     Readlink,
     Readv,
     Realpath,
+    #[strum(serialize = "realpath")]
     RealpathNonNative,
     Rename,
     Rm,

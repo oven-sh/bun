@@ -284,6 +284,7 @@
     "aot/run-time-checks-accept-programs-that-are-right.test.ts",
     "aot/lists-and-helpers-changed-by-other-files.test.ts",
     "aot/mock-commonjs-sites.test.ts",
+    "aot/opentelemetry-in-an-executable.test.ts",
     "aot/plain-bun.test.ts",
     "bundler/bundler_compile_aot.test.ts",
     "bundler/compile-aot-heap-snapshot.test.ts",

@@ -542,6 +542,20 @@ fn compute_cross_chunk_dependencies_with_chunk_metas(
             match c.options.output_format {
                 OutputFormat::Esm => {
                     c.sorted_cross_chunk_export_items(&chunk_meta.exports, &mut stable_ref_list);
+                    // These items join the entry point's own `export {}` clause,
+                    // and nothing renames one that repeats an export name there.
+                    debug_assert!(
+                        stable_ref_list.is_empty()
+                            || !chunk.entry_point.is_entry_point()
+                            || c.graph.meta.items_flags()
+                                [chunk.entry_point.source_index() as usize]
+                                .wrap
+                                == WrapKind::Cjs
+                            || c.graph.meta.items_sorted_and_filtered_export_aliases()
+                                [chunk.entry_point.source_index() as usize]
+                                .is_empty(),
+                        "the chunk of an entry point that has exports declares a binding another chunk imports",
+                    );
                     let mut clause_items =
                         bun_alloc::ArenaVec::<bun_ast::ClauseItem>::with_capacity_in(
                             stable_ref_list.len(),

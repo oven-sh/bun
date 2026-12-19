@@ -356,6 +356,10 @@ describe("bundler", () => {
       .filter(f => f.endsWith(".js"))
       .sort();
 
+  // Every `import {}` / `export {}` clause of every output file.
+  const clausesIn = (api: BundlerTestBundleAPI) =>
+    jsFilesIn(api).flatMap(f => api.readFile("/out/" + f).match(/(?:import|export)\s*\{[^}]*\}/g) ?? []);
+
   // The non-entry chunk whose code contains `marker`.
   const chunkContaining = (api: BundlerTestBundleAPI, marker: string) => {
     const chunk = jsFilesIn(api).find(f => api.readFile("/out/" + f).includes(marker));
@@ -761,6 +765,148 @@ describe("bundler", () => {
     run: [
       { file: "/out/a.js", stdout: `321 ${80 * 4 + (79 * 80) / 2}` },
       { file: "/out/b.js", stdout: "321" },
+    ],
+  });
+
+  // An entry point's export names are not bindings. A binding shared across
+  // chunks keeps its name when an entry point exports something under that
+  // name: the same binding (index.js) or one of its own (other.js).
+  itBundled("splitting/CrossChunkNameMatchesEntryExportName", {
+    files: {
+      "/index.js": /* js */ `
+        export { ValidationError } from './errors.js'
+      `,
+      "/cli.js": /* js */ `
+        import { ValidationError, helper } from './errors.js'
+        console.log(new ValidationError('x').constructor.name, helper.name, helper())
+      `,
+      "/other.js": /* js */ `
+        export function helper() { return 'own' }
+      `,
+      "/errors.js": /* js */ `
+        export class ValidationError extends Error {}
+        export function helper() { return 'shared' }
+      `,
+      "/run.js": /* js */ `
+        const index = await import('./out/index.js')
+        const other = await import('./out/other.js')
+        console.log(Object.keys(index).join(), index.ValidationError.name)
+        console.log(Object.keys(other).join(), other.helper.name, other.helper())
+      `,
+    },
+    entryPoints: ["/index.js", "/cli.js", "/other.js"],
+    splitting: true,
+    outdir: "/out",
+    format: "esm",
+    onAfterBundle(api) {
+      const shared = api.readFile(
+        "/out/" + jsFilesIn(api).find(f => api.readFile("/out/" + f).includes("extends Error"))!,
+      );
+      expect(shared).toContain("class ValidationError extends Error");
+      expect(shared).toContain("function helper()");
+      expect(clausesIn(api).filter(clause => clause.includes(" as "))).toEqual([]);
+    },
+    run: [
+      { file: "/out/cli.js", stdout: "ValidationError helper shared" },
+      { file: "/run.js", stdout: "ValidationError ValidationError\nhelper helper own" },
+    ],
+  });
+
+  // The export names of an import() target are not bindings either.
+  itBundled("splitting/CrossChunkNameMatchesDynamicEntryExportName", {
+    files: {
+      "/entry.js": /* js */ `
+        import { helper } from './shared.js'
+        const lazy = await import('./lazy.js')
+        console.log(helper.name, helper(), lazy.helper.name, lazy.helper())
+      `,
+      "/second.js": /* js */ `
+        import { helper } from './shared.js'
+        console.log(helper.name, helper())
+      `,
+      "/lazy.js": /* js */ `
+        export function helper() { return 'lazy' }
+      `,
+      "/shared.js": /* js */ `
+        export function helper() { return 'shared' }
+      `,
+    },
+    entryPoints: ["/entry.js", "/second.js"],
+    splitting: true,
+    outdir: "/out",
+    format: "esm",
+    onAfterBundle(api) {
+      expect(clausesIn(api).filter(clause => clause.includes(" as "))).toEqual([]);
+    },
+    run: [
+      { file: "/out/entry.js", stdout: "helper shared helper lazy" },
+      { file: "/out/second.js", stdout: "helper shared" },
+    ],
+  });
+
+  // An entry point that another entry point imports is in a shared chunk. Its
+  // own chunk re-exports the bindings under the names they already have.
+  itBundled("splitting/CrossChunkNameOfEntryImportedByEntry", {
+    files: {
+      "/lib.js": /* js */ `
+        export function helper() { return 'lib' }
+        export class Thing {}
+      `,
+      "/cli.js": /* js */ `
+        import { helper, Thing } from './lib.js'
+        console.log(helper.name, helper(), Thing.name)
+      `,
+      "/run.js": /* js */ `
+        const lib = await import('./out/lib.js')
+        console.log(Object.keys(lib).join(), lib.helper.name, lib.Thing.name)
+      `,
+    },
+    entryPoints: ["/lib.js", "/cli.js"],
+    splitting: true,
+    outdir: "/out",
+    format: "esm",
+    onAfterBundle(api) {
+      expect(clausesIn(api).filter(clause => clause.includes(" as "))).toEqual([]);
+    },
+    run: [
+      { file: "/out/cli.js", stdout: "helper lib Thing" },
+      { file: "/run.js", stdout: "Thing,helper helper Thing" },
+    ],
+  });
+
+  // Same under --minify-identifiers. index.js exports every one-letter name
+  // (listed in module namespace key order); the two shared bindings still get
+  // one-letter names, and each export of index.js is the function it names.
+  const oneLetterNames = [..."$ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz"];
+  itBundled("splitting/CrossChunkNameMatchesEntryExportNameMinified", {
+    files: {
+      "/index.js": `export { ${oneLetterNames.map((name, i) => `${i % 2 ? "second" : "first"} as ${name}`).join(", ")} } from './lib.js'`,
+      "/cli.js": /* js */ `
+        import { first, second } from './lib.js'
+        console.log(first(), second())
+      `,
+      "/lib.js": /* js */ `
+        export function first() { return 'first' }
+        export function second() { return 'second' }
+      `,
+      "/run.js": /* js */ `
+        const index = await import('./out/index.js')
+        console.log(Object.keys(index).join(''))
+        console.log(Object.values(index).map(fn => fn()[0]).join(''))
+      `,
+    },
+    entryPoints: ["/index.js", "/cli.js"],
+    splitting: true,
+    minifyIdentifiers: true,
+    outdir: "/out",
+    format: "esm",
+    onAfterBundle(api) {
+      const shared = jsFilesIn(api).find(f => api.readFile("/out/" + f).includes('"first"'))!;
+      api.expectFile("/out/" + shared).toMatch(/export\s*\{\s*[\w$],\s*[\w$]\s*\}/);
+    },
+    run: [
+      { file: "/out/cli.js", stdout: "first second" },
+      { file: "/run.js", stdout: oneLetterNames.join("") + "\n" + oneLetterNames.map((_, i) => "fs"[i % 2]).join("") },
     ],
   });
 

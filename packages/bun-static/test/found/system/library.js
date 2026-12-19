@@ -269,5 +269,10 @@ const CASES = {
     for (const copy of [response.clone(), response.clone()]) log(copy.url === response.url, await copy.text());
     log(await outcome(() => Bun.write("a", response)), response.bodyUsed, await outcome(() => response.clone()));
   },
+  async boundaryOfBlob() {
+    const form = '--Ab\r\nContent-Disposition: form-data; name="a"\r\n\r\n1\r\n--Ab--\r\n';
+    const blob = await new Response(form, { headers: { "content-type": "multipart/form-data; boundary=Ab" } }).blob();
+    log(new Response(blob).headers.get("content-type"), await outcome(async () => [...(await blob.formData())]));
+  },
 };
 process.argv[2] ? CASES[process.argv[2]]() : console.log(Object.keys(CASES).join());

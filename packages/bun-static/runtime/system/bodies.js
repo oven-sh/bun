@@ -43,9 +43,15 @@ function bytesOfParts(parts = []) {
   }
   return joinBytes(chunks);
 }
-const typeOf = (given = "") => (/[^ -~]/.test(given) ? "" : given.toLowerCase());
+const printable = (given = "") => (/[^ -~]/.test(given) ? "" : given);
+const typeOf = given => printable(given).toLowerCase();
 function makeRealBlob() {
-  return constructInEngine(Blob, Blob, [[bytesInBlob(this)], { type: this.type }]);
+  const [bytes, type] = [bytesInBlob(this), printable(this.type)];
+  if (type === type.toLowerCase()) return constructInEngine(Blob, Blob, [[bytes], { type }]);
+  // Only a type from a header keeps its case, as the boundary of a form has to.
+  return $inEngine("Bun.peek")(
+    constructInEngine(Response, Response, [bytes, { headers: { "content-type": type } }]).blob(),
+  );
 }
 let bytesInBlob, blobOf;
 class Blob {
@@ -167,7 +173,7 @@ function bodyFrom(x) {
   if (x == null) return new Body();
   if (!$isObject(x)) return new Body(`${x}`.toWellFormed());
   if (viewOf(x)) return new Body(joinBytes([x]));
-  if (bytesInBlob(x)) return new Body(bytesInBlob(x), headerOfType(typeOf(x.type)));
+  if (bytesInBlob(x)) return new Body(bytesInBlob(x), headerOfType(printable(x.type)));
   if (x instanceof URLSearchParams) return new Body(`${x}`, "application/x-www-form-urlencoded;charset=UTF-8");
   const isIterable = !isOfEngine(x) && typeof x[Symbol.asyncIterator] === "function" && x._readableState;
   const body = new Body(undefined, undefined, isIterable ? streamOfNodeStream(x) : $readableStateOf?.(x) && x);

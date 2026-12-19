@@ -119,7 +119,8 @@ export function staticExportNames(id: Id): string[] | null {
 }
 
 interface HotAccept {
-  modules: string[];
+  /** For each specifier of the call: the module that it names in the importer, or the modules. */
+  modules: readonly (Id | readonly Id[])[];
   cb: HotAcceptFunction;
   single: boolean;
 }
@@ -279,14 +280,25 @@ export class HMRModule {
     }
   }
 
-  acceptSpecifiers(specifiers: string | readonly string[], cb?: HotAcceptFunction | HotArrayAcceptFunction) {
+  /**
+   * A specifier is printed as the id of the module that it names, or as the array of ids when this module
+   * imports it with more than one `type`. `oneSpecifier` is `true` when `specifiers` is such an array.
+   */
+  acceptSpecifiers(
+    specifiers: Id | readonly (Id | readonly Id[])[],
+    cb?: HotAcceptFunction | HotArrayAcceptFunction,
+    oneSpecifier?: boolean,
+  ) {
     this.depAccepts ??= {};
-    const isArray = Array.isArray(specifiers);
-    // A specifier is printed as the id of one module that it names. It names every module of that file.
-    const modules: string[] = isArray ? specifiers.map(fileOfId) : [fileOfId(specifiers as string)];
-    const accept: HotAccept = { modules, cb: cb as HotAcceptFunction, single: !isArray };
-    for (const file of modules) {
-      this.depAccepts[file] = accept;
+    const single = oneSpecifier === true || !Array.isArray(specifiers);
+    const modules = single ? [specifiers as Id | readonly Id[]] : (specifiers as readonly (Id | readonly Id[])[]);
+    const accept: HotAccept = { modules, cb: cb as HotAcceptFunction, single };
+    for (const ids of modules) {
+      if (typeof ids === "string") {
+        this.depAccepts[ids] = accept;
+      } else {
+        for (const id of ids) this.depAccepts[id] = accept;
+      }
     }
   }
 
@@ -1065,9 +1077,9 @@ interface HotUpdate {
   failures: Set<Id> | null;
 }
 
-/** `import.meta.hot.accept` names every module of a file, and its source, by that file. */
+/** `import.meta.hot.accept` names the source of a module by that module. */
 function acceptedIdOf(id: Id): Id {
-  return fileOfId(id.startsWith(sourceIdPrefix) ? id.slice(sourceIdPrefix.length) : id);
+  return id.startsWith(sourceIdPrefix) ? id.slice(sourceIdPrefix.length) : id;
 }
 
 /** A module with a key loader has ` with { type: '<loader>' }` in its id, before the ignored `?query` or `#hash`. */
@@ -1364,17 +1376,17 @@ function patchImporters(mod: HMRModule) {
   }
 }
 
-function createAcceptArray(modules: string[], key: Id) {
+function createAcceptArray(modules: HotAccept["modules"], key: Id) {
   const arr = new Array(modules.length);
   arr.fill(undefined);
   const exports = getEsmExports(registry.get(key)!);
-  const file = acceptedIdOf(key);
-  let i = modules.indexOf(file);
-  DEBUG.ASSERT(i !== -1);
+  const id = acceptedIdOf(key);
   // Two specifiers of one accept call can name the module.
-  for (; i !== -1; i = modules.indexOf(file, i + 1)) {
-    arr[i] = exports;
+  for (let i = 0; i < modules.length; i++) {
+    const ids = modules[i];
+    if (typeof ids === "string" ? ids === id : ids.includes(id)) arr[i] = exports;
   }
+  DEBUG.ASSERT(arr.includes(exports));
   return arr;
 }
 

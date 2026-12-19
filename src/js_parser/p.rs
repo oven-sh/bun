@@ -7397,7 +7397,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     /// specifiers that were imported. We enforce that they line up exactly
     /// with ones that were imported, so that it can share an import record.
     ///
-    /// This function replaces all specifier strings with `e_special.resolved_specifier_string`
+    /// This function replaces all specifier strings with `e_special.resolved_specifier_string`.
+    /// A specifier that this file imports with more than one `type` names a module for each:
+    /// it becomes an array of them, and `accept(string, Function)` gets `true` as a third
+    /// argument, which tells that array from the one of `accept(string[], Function)`.
     pub(crate) fn handle_import_meta_hot_accept_call(&mut self, call: &mut E::Call) {
         if call.args.len_u32() == 0 {
             return;
@@ -7413,6 +7416,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     return;
                 };
                 call.args.mut_(0).data = d;
+                if matches!(d, js_ast::ExprData::EArray(_)) {
+                    if call.args.len() < 2 {
+                        call.args.push(self.new_expr(E::Undefined {}, loc));
+                    }
+                    call.args
+                        .insert(2, self.new_expr(E::Boolean { value: true }, loc));
+                }
             }
             js_ast::ExprData::EArray(mut arr) => {
                 for item in arr.items.slice_mut() {
@@ -7446,28 +7456,64 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let specifier = str_.data;
 
         // With two `type` attributes, one specifier can name two modules. It names each.
+        // Import statements of one specifier and `type` are one module, so one record of each `type` is printed.
         let is_accepted = !self.is_control_flow_dead;
-        let mut first_match: Option<usize> = None;
+        let mut first_match: Option<(usize, Option<js_ast::Loader>)> = None;
+        let mut other_types: Vec<(usize, Option<js_ast::Loader>)> = Vec::new();
         for (i, import_record) in self.import_records.items_mut().iter_mut().enumerate() {
             if strings::eql(&specifier, import_record.path.text) {
-                first_match.get_or_insert(i);
                 if is_accepted {
                     import_record.flags |= bun_ast::ImportRecordFlags::IS_HOT_ACCEPTED;
                 }
+                let loader = import_record.loader;
+                match first_match {
+                    None => first_match = Some((i, loader)),
+                    Some((_, first_loader)) => {
+                        if loader != first_loader && !other_types.iter().any(|&(_, l)| l == loader)
+                        {
+                            other_types.push((i, loader));
+                        }
+                    }
+                }
             }
         }
-        let Some(import_record_index) = first_match else {
+        let Some((import_record_index, _)) = first_match else {
             let _ = self
                 .log()
                 .add_error(Some(self.source), loc, Self::IMPORT_META_HOT_ACCEPT_ERR);
             return None;
         };
 
-        Some(js_ast::ExprData::ESpecial(
-            E::Special::ResolvedSpecifierString(
-                u32::try_from(import_record_index).expect("int cast"),
-            ),
-        ))
+        let resolved = |index: usize| {
+            js_ast::ExprData::ESpecial(E::Special::ResolvedSpecifierString(
+                u32::try_from(index).expect("int cast"),
+            ))
+        };
+        if other_types.is_empty() {
+            return Some(resolved(import_record_index));
+        }
+        let mut items = ExprNodeList::init_capacity(1 + other_types.len());
+        items.push(Expr {
+            data: resolved(import_record_index),
+            loc,
+        });
+        for &(index, _) in &other_types {
+            items.push(Expr {
+                data: resolved(index),
+                loc,
+            });
+        }
+        Some(
+            self.new_expr(
+                E::Array {
+                    items,
+                    is_single_line: true,
+                    ..Default::default()
+                },
+                loc,
+            )
+            .data,
+        )
     }
 
     /// Like react-refresh's Babel plugin: a function, or a call such as `memo()` or `forwardRef()` whose first

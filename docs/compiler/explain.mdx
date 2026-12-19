@@ -231,6 +231,17 @@ The compiler can't tell which function a call reaches, so the call is indirect. 
 
 The module comes from an `import()` or a `require()` that the compiler can't follow, so it can't tell what the module exports. If you know the path, use a static `import`.
 
+### builtin-import
+
+The value is a named import of a module like `node:buffer`, and the compiler can't rule out that something replaces that export. That's the case when your program or one of its packages assigns to the module or to a global that it exports, passes the module or the global object on, uses `eval`, `bun:test`, `bun:ffi` or a native addon, or loads a module by a path that isn't a constant.
+
+If nothing is meant to replace the export and the same value is also a global, use the global.
+
+```ts
+import { Buffer } from "node:buffer"; // [!code --]
+const output = Buffer.alloc(288);
+```
+
 ### lost-track
 
 An operator such as `+`, `<` or `===` runs on a value whose type the compiler doesn't know. Check it with `typeof`, or convert it once, where you get it. For a `Date`, use `getTime()`. This is always a note: 32-bit integers are fast already, and a conversion takes time too.

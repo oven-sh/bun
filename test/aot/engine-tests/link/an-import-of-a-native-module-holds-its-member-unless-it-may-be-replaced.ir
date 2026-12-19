@@ -1,0 +1,22 @@
+# import { Buffer, isUtf8, kMaxLength } from "node:buffer"; import { isDate } from "node:util/types"; require("node:util/types").isMap = undefined;
+# An import holds the member that the table lists: not one that is replaceable, one that is no object, or one of a module that the program stores on.
+# OPTIONS: exclude=CodeOutsideImage
+# RUN: link variables
+# CHECK: imported-builtin g0 node:buffer.Buffer
+# CHECK-NOT: imported-builtin
+
+module m0 path="/main.mjs" displayPath="main.mjs" body=f0 requests=[{target=m1 completes=true}, {target=m2 completes=true}]
+module m1 path="node:buffer" displayPath="node:buffer" kind=Runtime flags=[RejectsRequireCacheOverride] exportRule=RuntimeModule requireResult=DefaultExport runtimeModule=NodeBuffer syntheticExports=[{name="Buffer" variable=g0 isKnownMember=true}, {name="isUtf8" variable=g1 isKnownMember=true isReplaceable=true}, {name="kMaxLength" variable=g2 isKnownMember=true}]
+module m2 path="node:util/types" displayPath="node:util/types" kind=Runtime flags=[RejectsRequireCacheOverride] exportRule=RuntimeModule requireResult=DefaultExport runtimeModule=NodeUtilTypes syntheticExports=[{name="isDate" variable=g3 isKnownMember=true}]
+entry module=m0
+variable g0 name="Buffer" module=m1 declared={type=anything}
+variable g1 name="isUtf8" module=m1 declared={type=anything} flags=[IsReplaceable]
+variable g2 name="kMaxLength" module=m1 declared={type=anything}
+variable g3 name="isDate" module=m2 declared={type=anything}
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = RequireModule module=m2 referrer=m0 specifier="node:util/types"
+    v1 = Undefined
+    PropSet v0, v1 key="isMap"
+    Return v1
+}

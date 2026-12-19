@@ -2944,3 +2944,14 @@ it.skipIf(isWindows).each([false, true])(
     expect(bytes).toBe(size);
   },
 );
+
+it.each(["stdout", "stderr"] as const)("%s of a process that did not start ends", async name => {
+  const events: unknown[] = [];
+  const child = spawn("no-such-program-anywhere").on("error", (error: any) => events.push(error.code));
+  child[name].on("end", () => events.push("end")).unshift("unread");
+  await new Promise(resolve => child.on("close", resolve));
+  expect(events).toEqual(["ENOENT", "end"]);
+
+  const input = spawn("no-such-program-anywhere").on("error", () => {})[name];
+  expect(await Array.fromAsync(createInterface({ input }))).toEqual([]);
+});

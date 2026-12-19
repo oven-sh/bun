@@ -1346,12 +1346,15 @@ class ChildProcess extends EventEmitter {
         switch (io) {
           case "pipe": {
             const value = handle?.[fdToStdioName(i as 1 | 2)!];
-            // This can happen if the process was already killed.
+            // The process did not start.
             if (!value) {
               const Readable = require("internal/streams/readable");
               const stream = new Readable({ read() {} });
-              // Mark as destroyed to indicate it's not usable
-              stream.destroy();
+              // Like a pipe that nobody wrote to, it ends even if it has no reader.
+              process.nextTick(() => {
+                stream.push(null);
+                stream.resume().read(0);
+              });
               return stream;
             }
 
@@ -1678,7 +1681,7 @@ class ChildProcess extends EventEmitter {
         if (publishes) spawnErrorChannel.publish({ process: this, error: ex });
         process.nextTick(() => {
           this.emit("error", ex);
-          this.emit("close", (ex as SystemError).errno ?? -1);
+          this.#closeAfterFailedSpawn((ex as SystemError).errno ?? -1);
         });
       } else {
         if (exCode !== undefined && exCode !== "ERR_ACCESS_DENIED") {
@@ -1825,6 +1828,12 @@ class ChildProcess extends EventEmitter {
     }
 
     return false;
+  }
+
+  #closeAfterFailedSpawn(errno: number) {
+    const output = this.#stdout?.closed === false ? this.#stdout : this.#stderr;
+    if (output?.closed === false) output.once("close", () => this.#closeAfterFailedSpawn(errno));
+    else this.emit("close", errno);
   }
 
   #maybeClose() {

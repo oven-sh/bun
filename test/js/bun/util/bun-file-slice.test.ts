@@ -978,6 +978,35 @@ describe("a size of 0 that is still right is no end", () => {
   });
 });
 
+describe("what HTMLRewriter makes of a file is appended to that file", () => {
+  const line = `<p>${Buffer.alloc(56, "x")}</p>\n`;
+  const rewriter = () => new HTMLRewriter().on("p", { element: p => void p.setAttribute("a", "1") });
+
+  it.each<[string, (file: Bun.BunFile) => Blob]>([
+    ["the file", file => file],
+    ["a slice without an end", file => file.slice(line.length)],
+    ["a slice with an end behind that of the file", file => file.slice(line.length, 2 ** 40)],
+    ["a slice from the end", file => file.slice(-(2 ** 20))],
+  ])("%s", async (_, input) => {
+    // More than one read, so that some of it is there before the last one.
+    const lines = 32 * 1024;
+    using dir = tempDir("appended-to-its-file", { "page.html": Buffer.alloc(lines * line.length, line).toString() });
+    const path = join(String(dir), "page.html");
+    const before = readFileSync(path, "utf8");
+    const part = input(Bun.file(path));
+    const expected = (await part.text()).replaceAll("<p>", `<p a="1">`);
+    let written = 0;
+    for await (const chunk of rewriter().transform(new Response(part)).body!) {
+      appendFileSync(path, chunk);
+      written += chunk.length;
+      // Without an end it would fill the disk.
+      if (written > expected.length) break;
+    }
+    expect(written).toBe(expected.length);
+    expect(readFileSync(path, "utf8") === before + expected).toBe(true);
+  });
+});
+
 describe("HTMLRewriter rewrites a file in place", () => {
   const image = `<img src="a.png">${Buffer.alloc(47, " ")}`;
   const alt = Buffer.alloc(200, "x").toString();

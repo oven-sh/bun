@@ -246,7 +246,7 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) metadata_use_counts: HashMap<Ref, u32>,
     pub(crate) exports_ref: Ref,
     pub(crate) require_ref: Ref,
-    /// `require_ref` is a `var require` that nothing assigns, so its declaration is left out.
+    /// `require_ref` is a `var require` that nothing gives another value, so its declaration is left out.
     pub(crate) leaves_out_var_require: bool,
     /// A `var require` that the file assigns.
     pub(crate) assigned_var_require: Ref,
@@ -458,6 +458,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) react_compiler_outlined_from_nested: Vec<Stmt>,
     pub(crate) block_functions_of_repl: Vec<LocRef>,
     pub(crate) functions_kept_in_switch: Vec<LocRef>,
+    /// By the address of a function's scope and the name: the first function in a `case` there. The others link to it.
+    pub(crate) functions_in_cases: HashMap<(usize, &'a [u8]), Ref>,
 
     /// only applicable when `.options.features.server_components` is
     /// configured to wrap exports. populated before visit pass starts.
@@ -1608,6 +1610,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         )
     }
 
+    /// After "var require = require || fn", a path can be one that only `fn` knows. Left to run time if it is not found.
+    fn may_require_own_path(&self) -> bool {
+        self.leaves_out_var_require && self.reassignments.has_var_require_with_fallback
+    }
+
     #[inline]
     pub(crate) fn transpose_require_resolve_known_string(
         &mut self,
@@ -1623,6 +1630,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             return self.new_expr(E::Null {}, arg.loc);
         }
 
+        let handles_import_errors =
+            self.fn_or_arrow_data_visit.try_body_count != 0 || self.may_require_own_path();
         let import_record_index = self.add_import_record(
             ImportKind::RequireResolve,
             arg.loc,
@@ -1635,7 +1644,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             .flags
             .set(
                 bun_ast::ImportRecordFlags::HANDLES_IMPORT_ERRORS,
-                self.fn_or_arrow_data_visit.try_body_count != 0,
+                handles_import_errors,
             );
         self.import_records_for_current_part
             .push(import_record_index);
@@ -1673,8 +1682,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 let pathname = str_.string(self.arena);
                 let path = fs::Path::init(pathname);
 
+                let was_aliased_require = state.was_aliased_require || self.may_require_own_path();
                 let handles_import_errors =
-                    self.fn_or_arrow_data_visit.try_body_count != 0 || state.was_aliased_require;
+                    self.fn_or_arrow_data_visit.try_body_count != 0 || was_aliased_require;
 
                 // For unwrapping CommonJS into ESM to fully work
                 // we must also unwrap requires into imports.
@@ -1769,7 +1779,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     .flags
                     .set(
                         bun_ast::ImportRecordFlags::WAS_ALIASED_REQUIRE,
-                        state.was_aliased_require,
+                        was_aliased_require,
                     );
                 self.import_records_for_current_part
                     .push(import_record_index);
@@ -1871,11 +1881,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         spans.push(file(self.exports_ref.inner_index()));
         spans.push(file(self.module_ref.inner_index()));
         // The parser may print a temporary or helper it generated in a deeper
-        // scope than it referenced it in; not so its generated import items.
+        // scope than it referenced it in; not so its generated import items
+        // and a function in a `case`, which the source declares.
         fn generated(symbols: &[Symbol], scope: &Scope, spans: &mut Vec<ScopeUseSpan>) {
             scope.prefetch_later_scopes();
             for ref_ in scope.generated.slice() {
-                if symbols[ref_.inner_index() as usize].kind != js_ast::symbol::Kind::Import {
+                use js_ast::symbol::Kind::{HoistedFunction, Import};
+                let kind = symbols[ref_.inner_index() as usize].kind;
+                if !matches!(kind, Import | HoistedFunction) {
                     spans.push(ScopeUseSpan::whole_file(ref_.inner_index()));
                 }
             }
@@ -2841,7 +2854,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.hoist_symbols(&mut module_scope, &mut BumpVec::new_in(self.arena));
         *self.current_scope = module_scope;
         let var_require = self.find_var_of_module(b"require");
-        let assigns_require = var_require.is_some() && self.reassignments.assigns_require();
+        let assigns_require = var_require.is_some()
+            && (self.reassignments.assigns_require()
+                || (self.reassignments.has_var_require_with_fallback
+                    && self.options.is_without_commonjs_wrapper));
         let [var_dirname, var_filename] = [b"__dirname".as_slice(), b"__filename"].map(|name| {
             (self.find_var_of_module(name)).filter(|_| !self.overwrites_parameter(name, stmts))
         });
@@ -7974,6 +7990,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     // The eval'd code may reference any top-level symbol.
                     part.can_be_removed_if_unused = false;
                 }
+                if !result.removed_names.is_empty() {
+                    let mut removed = result.removed_names.iter().peekable();
+                    (part.declared_symbols)
+                        .retain(|name| removed.next_if(|&&it| it == name).is_none());
+                }
                 if part.declared_symbols.len() == 0 {
                     part.declared_symbols = self.declared_symbols.clone().expect("unreachable");
                 } else {
@@ -8726,6 +8747,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             react_compiler_outlined_from_nested: Vec::new(),
             block_functions_of_repl: Vec::new(),
             functions_kept_in_switch: Vec::new(),
+            functions_in_cases: Default::default(),
             server_components_wrap_ref: Ref::NONE,
             jest: Jest::default(),
             imported_mock_apis: Default::default(),

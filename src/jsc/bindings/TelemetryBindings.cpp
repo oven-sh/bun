@@ -76,17 +76,17 @@ public:
         return frame ? read(frame, FrameStorage) : JSValue();
     }
 
-    JSValue valueBeside(JSValue head, JSValue binding) const
+    JSValue valueBesideBinding(JSValue head) const
     {
         JSObject* frame = findBinding(head);
-        return frame && read(frame, FrameStorage) == binding ? read(frame, FrameValue) : jsUndefined();
+        return frame ? read(frame, FrameValue) : jsUndefined();
     }
 
     // Not in a copy that async_hooks.ts has made, whose fields compiled code takes for its own.
-    void setValueBeside(JSValue head, JSValue binding, JSValue value) const
+    void setValueBesideBinding(JSValue head, JSValue value) const
     {
         JSObject* frame = findBinding(head);
-        if (frame && frame->structureID() == m_nativeStructure && read(frame, FrameStorage) == binding)
+        if (frame && frame->structureID() == m_nativeStructure)
             frame->putDirectOffset(m_vm, FrameValue, value);
     }
 
@@ -208,16 +208,16 @@ extern "C" void Bun__Telemetry__setSecondOfPair(JSGlobalObject* globalObject, En
     uncheckedDowncast<InternalFieldTuple>(JSValue::decode(pair))->putInternalField(getVM(globalObject), 1, JSValue::decode(second));
 }
 
-extern "C" EncodedJSValue Bun__Telemetry__contextKeptFor(JSGlobalObject* lexicalGlobalObject, EncodedJSValue span)
+extern "C" EncodedJSValue Bun__Telemetry__keptContext(JSGlobalObject* lexicalGlobalObject)
 {
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
-    return JSValue::encode(Frames(globalObject).valueBeside(currentFrame(globalObject), JSValue::decode(span)));
+    return JSValue::encode(Frames(globalObject).valueBesideBinding(currentFrame(globalObject)));
 }
 
-extern "C" void Bun__Telemetry__keepContextFor(JSGlobalObject* lexicalGlobalObject, EncodedJSValue span, EncodedJSValue context)
+extern "C" void Bun__Telemetry__keepContext(JSGlobalObject* lexicalGlobalObject, EncodedJSValue context)
 {
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
-    Frames(globalObject).setValueBeside(currentFrame(globalObject), JSValue::decode(span), JSValue::decode(context));
+    Frames(globalObject).setValueBesideBinding(currentFrame(globalObject), JSValue::decode(context));
 }
 
 // As the two halves of AsyncLocalStorage.prototype.run().

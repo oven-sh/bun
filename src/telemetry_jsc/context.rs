@@ -179,20 +179,21 @@ impl Context {
 
     /// `context.active()`
     pub(crate) fn active(global: &JSGlobalObject) -> JsResult<JSValue> {
-        let Some(in_place) = active_in_place(global) else {
+        let Some(binding) = active_binding(global) else {
             return match VmState::get(global) {
                 Some(state) => state.root_context(global),
                 None => Ok(Context::create_root(global)),
             };
         };
-        let binding = Entering::unwrap(in_place);
         match binding.as_class_ref::<Context>() {
             Some(context) if context.is_stand_in => {
                 Ok(js::foreign_get_cached(binding).expect("what it stands in for"))
             }
             Some(_) => Ok(binding),
             None => {
-                if let Some(context) = engine::context_kept_for(global, in_place) {
+                if let Some(context) = engine::kept_context(global)
+                    && js::native_span_get_cached(context) == Some(binding)
+                {
                     return Ok(context);
                 }
                 Span::hand_to_script(binding);
@@ -202,7 +203,7 @@ impl Context {
                     ..Fields::default()
                 };
                 let context = Context::default().create(global, fields);
-                engine::keep_context_for(global, in_place, context);
+                engine::keep_context(global, context);
                 Ok(context)
             }
         }
@@ -381,7 +382,7 @@ pub(crate) fn active_in_place(global: &JSGlobalObject) -> Option<JSValue> {
 }
 
 /// What a frame holds for a span that entered itself: its binding, and what that displaced (`null` for nothing). The
-/// span knows it until it exits or ends. Frames that were captured meanwhile hold it for longer.
+/// span knows its last one until it exits or ends. Frames that were captured meanwhile hold it for longer.
 #[derive(Clone, Copy)]
 pub(crate) struct Entering(Pair);
 
@@ -414,7 +415,8 @@ impl Entering {
         displaced
     }
 
-    /// What `span`, which has ended, displaced in the frame that runs.
+    /// The last of `span` in the frame that runs.
+    #[inline]
     pub(crate) fn find(global: &JSGlobalObject, span: JSValue) -> Option<Entering> {
         let first = engine::binding_in_place(global).and_then(Entering::of);
         core::iter::successors(first, |it| Entering::of(it.0.second)).find(|it| it.span() == span)
@@ -438,7 +440,7 @@ impl Entering {
     }
 
     #[inline]
-    fn is_left(self) -> bool {
+    pub(crate) fn is_left(self) -> bool {
         Span::entering(self.span()) != Some(self.0.cell())
     }
 

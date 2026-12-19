@@ -28,12 +28,8 @@ unsafe extern "C" {
     ) -> JSValue;
     safe fn Bun__Telemetry__readPair(value: JSValue, second: &mut JSValue) -> JSValue;
     fn Bun__Telemetry__setSecondOfPair(global: &JSGlobalObject, pair: JSValue, second: JSValue);
-    safe fn Bun__Telemetry__contextKeptFor(global: &JSGlobalObject, span: JSValue) -> JSValue;
-    safe fn Bun__Telemetry__keepContextFor(
-        global: &JSGlobalObject,
-        span: JSValue,
-        context: JSValue,
-    );
+    safe fn Bun__Telemetry__keptContext(global: &JSGlobalObject) -> JSValue;
+    safe fn Bun__Telemetry__keepContext(global: &JSGlobalObject, context: JSValue);
     safe fn Bun__Telemetry__enter(
         global: &JSGlobalObject,
         binding: JSValue,
@@ -144,13 +140,13 @@ impl Pair {
     }
 }
 
-/// What [`keep_context_for`] has left in the frame that binds `span`.
-pub(crate) fn context_kept_for(global: &JSGlobalObject, span: JSValue) -> Option<JSValue> {
-    Some(Bun__Telemetry__contextKeptFor(global, span)).filter(|context| context.is_cell())
+/// What [`keep_context`] has left in the frame of the binding.
+pub(crate) fn kept_context(global: &JSGlobalObject) -> Option<JSValue> {
+    Some(Bun__Telemetry__keptContext(global)).filter(|context| context.is_cell())
 }
 
-pub(crate) fn keep_context_for(global: &JSGlobalObject, span: JSValue, context: JSValue) {
-    Bun__Telemetry__keepContextFor(global, span, context);
+pub(crate) fn keep_context(global: &JSGlobalObject, context: JSValue) {
+    Bun__Telemetry__keepContext(global, context);
 }
 
 /// Keeps a span active until it drops. It lives on the stack, where the GC finds what it puts back.

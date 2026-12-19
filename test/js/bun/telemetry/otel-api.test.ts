@@ -221,6 +221,70 @@ describe("Bun.otel", () => {
     await collect();
   });
 
+  test("enter() and exit() go by what is active where they are called", async () => {
+    const active = () => Bun.otel.activeSpan()?.name;
+    const session = Bun.otel.span("request", () => tracer.startActiveSpan("session"));
+    const seen = {
+      "after the scope it entered in": [active(), session.enter() && active(), session.exit() && active()],
+      "exit() where it has not entered": Bun.otel.span("mine", () => {
+        Bun.otel.span("other", () => void session.enter());
+        return session.exit() && active();
+      }),
+      "dispose where it has not entered": Bun.otel.span("mine", () => {
+        Bun.otel.span("other", () => Bun.otel.span("kept"))[Symbol.dispose]();
+        return active();
+      }),
+      "in two places at once": await Promise.all(
+        ["a", "b"].map(name =>
+          Bun.otel.span(name, async () => {
+            session.enter();
+            await 0;
+            return [active(), session.exit() && active()];
+          }),
+        ),
+      ),
+      "over one that displaced it": Bun.otel.span("mine", () => {
+        const other = tracer.startSpan("other");
+        return [session, other, session]
+          .map(span => span.enter() && active())
+          .concat([session, other, session, session].map(span => span.exit() && active()));
+      }),
+    };
+    session.end();
+    expect(seen).toEqual({
+      "after the scope it entered in": [undefined, "session", undefined],
+      "exit() where it has not entered": "mine",
+      "dispose where it has not entered": "mine",
+      "in two places at once": [
+        ["session", "a"],
+        ["session", "b"],
+      ],
+      "over one that displaced it": ["session", "other", "session", "other", "session", "mine", "mine"],
+    });
+    await collect();
+  });
+
+  test("context.active() is one object also after a span that entered itself has ended", async () => {
+    Bun.otel.span("outer", outer => {
+      const inner = Bun.otel.span("inner");
+      const ofInner = context.active();
+      inner.end();
+      const ofOuter = context.active();
+      expect(context.active()).toBe(ofOuter);
+      expect([ofInner, ofOuter].map(c => context.with(c, () => Bun.otel.activeSpan()))).toEqual([inner, outer]);
+    });
+    await collect();
+  });
+
+  test("spans that take turns to enter, and never exit, pile nothing up", () =>
+    scoped(async () => {
+      const turns = ["a", "b", "c"].map(name => tracer.startSpan(name));
+      for (let i = 0; i < 3000; i++) turns[i % 3].enter();
+      await expectMaxObjectTypeCount(expect, "InternalFieldTuple", 500);
+      for (const span of turns) span.end();
+      await collect();
+    }));
+
   test("disposing of a span that has ended puts back what it displaced", async () => {
     const seen = Bun.otel.span("request", () => {
       let forgotten;
@@ -241,6 +305,7 @@ describe("Bun.otel", () => {
     "span[Symbol.dispose]()",
     "span.end()",
     "span.exit()",
+    "Bun.otel.with(undefined, () => span.exit())",
     "span.exit(), setImmediate(() => setImmediate(() => span.end()))",
   ])("spans that enter one over the other for good do not keep each other alive: %s", async leave => {
     const { stdout, exitCode } = await run(`

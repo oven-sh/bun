@@ -16,7 +16,7 @@ use crate::state::VmState;
 use crate::trace_state::TraceState;
 use crate::values::{self, EntryAttributes};
 
-/// The fields of the object: `name`, unless the record has it, its [`Entering`] until it exits or ends, and the
+/// The fields of the object: `name`, unless the record has it, its last [`Entering`] until it exits or ends, and the
 /// `context` that `spanContext()` returns.
 pub struct Span(JsCell<SpanData>);
 
@@ -170,11 +170,7 @@ impl Span {
         if self.get_ended() {
             return;
         }
-        if Span::entering(this_value).is_some()
-            && let Some(entering) = Span::take_entering(global, this_value)
-        {
-            entering.leave(global);
-        }
+        Span::forget_entering(global, this_value);
         if !self.is_recording() {
             return self.0.with_mut(SpanData::discard);
         }
@@ -214,18 +210,21 @@ impl Span {
     }
 
     #[inline]
-    fn take_entering(global: &JSGlobalObject, span: JSValue) -> Option<Entering> {
-        Entering::of(js::entering_take_cached(span, global)?)
+    fn forget_entering(global: &JSGlobalObject, span: JSValue) {
+        if let Some(entering) = Span::entering(span).and_then(Entering::of) {
+            js::entering_set_cached(span, global, JSValue::ZERO);
+            entering.leave(global);
+        }
     }
 
-    fn leave(&self, global: &JSGlobalObject, span: JSValue) {
-        let entering = match self.get_ended() {
-            true => Entering::find(global, span),
-            false => Span::take_entering(global, span),
+    fn leave(global: &JSGlobalObject, span: JSValue) {
+        let Some(entering) = Entering::find(global, span) else {
+            return Span::forget_entering(global, span);
         };
-        if let Some(entering) = entering {
-            engine::set_active_binding(global, entering.leave(global));
+        if !entering.is_left() {
+            js::entering_set_cached(span, global, JSValue::ZERO);
         }
+        engine::set_active_binding(global, entering.leave(global));
     }
 }
 
@@ -431,23 +430,21 @@ impl Span {
 
     pub(crate) fn enter<'a>(&self, this_value: This<'a>, heap: &JsHeap<'a>) -> This<'a> {
         let (global, span) = (global_of(heap), this_value.to_js());
-        if self.get_ended()
-            || Span::entering(span).is_some()
-            || Binding::of(&context::active_binding(global)).span() == Some(span)
-        {
+        if self.get_ended() || Binding::of(&context::active_binding(global)).span() == Some(span) {
             return this_value;
         }
+        Span::forget_entering(global, span);
         Span::enter_under(global, span, None);
         this_value
     }
 
     pub(crate) fn exit<'a>(&self, this_value: This<'a>, heap: &JsHeap<'a>) -> This<'a> {
-        self.leave(global_of(heap), this_value.to_js());
+        Span::leave(global_of(heap), this_value.to_js());
         this_value
     }
 
     pub(crate) fn dispose<'a>(&self, this_value: This<'a>, heap: &JsHeap<'a>) {
-        self.leave(global_of(heap), this_value.to_js());
+        Span::leave(global_of(heap), this_value.to_js());
         self.end(this_value, heap, None);
     }
 

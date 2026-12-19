@@ -431,6 +431,23 @@ impl BorderShorthand {
         self.color = Some(border.color.deep_clone(arena));
     }
 
+    /// Whether what is set here has to stay in front of `border`, as the fallback for a browser that doesn't know one of its values.
+    fn is_fallback_for<S, const P: u8>(
+        &self,
+        border: &GenericBorder<S, P>,
+        targets: &Targets,
+    ) -> bool {
+        let Some(browsers) = &targets.browsers else {
+            return false;
+        };
+        if border.width.is_compatible(browsers) && border.color.is_compatible(browsers) {
+            return false;
+        }
+        (self.width.is_some() || self.style.is_some() || self.color.is_some())
+            && (self.width.as_ref() != Some(&border.width)
+                || self.color.as_ref() != Some(&border.color))
+    }
+
     fn reset(&mut self, _arena: &Bump) {
         self.width = None;
         self.style = None;
@@ -1291,7 +1308,9 @@ mod border_handler_body {
 
             macro_rules! set_border_helper {
                 ($key:ident, $val:expr, $category:expr) => {{
-                    if $category != self.category {
+                    if $category != self.category
+                        || self.$key.is_fallback_for($val, &context.targets)
+                    {
                         self.flush(dest, context);
                     }
 
@@ -1453,6 +1472,23 @@ mod border_handler_body {
                     self.has_any = true;
                 }
                 Property::Border(val) => {
+                    let sides = [
+                        &self.border_top,
+                        &self.border_bottom,
+                        &self.border_left,
+                        &self.border_right,
+                        &self.border_block_start,
+                        &self.border_block_end,
+                        &self.border_inline_start,
+                        &self.border_inline_end,
+                    ];
+                    if sides
+                        .iter()
+                        .any(|side| side.is_fallback_for(val, &context.targets))
+                    {
+                        self.flush(dest, context);
+                    }
+
                     self.border_top.set_border(arena, val);
                     self.border_bottom.set_border(arena, val);
                     self.border_left.set_border(arena, val);

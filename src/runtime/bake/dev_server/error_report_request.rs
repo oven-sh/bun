@@ -178,7 +178,15 @@ impl ErrorReportRequest {
                     frame.source_url = StringOrView::from_bytes(abs_path);
                     let mut relative_path_buf = bun_paths::Path::new();
                     let rel_path = dev.relative_path(&mut relative_path_buf, abs_path);
-                    if strings::eql(frame.function_name.byte_slice(), rel_path) {
+                    // A module with a key loader is named by its path and `BundleV2::pretty_path_ending`.
+                    if frame
+                        .function_name
+                        .byte_slice()
+                        .strip_prefix(rel_path)
+                        .is_some_and(|ending| {
+                            ending.is_empty() || ending.starts_with(b" with { type: '")
+                        })
+                    {
                         frame.function_name = StringOrView::EMPTY;
                     }
                     frame.remapped = true;

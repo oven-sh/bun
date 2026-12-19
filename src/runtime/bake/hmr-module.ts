@@ -240,7 +240,7 @@ export class HMRModule {
 
   get importMeta() {
     const importMeta = {
-      url: `${location.origin}/${this.id}`,
+      url: `${location.origin}/${fileOfId(this.id)}`,
       main: false,
       require: this.require.bind(this),
       // transpiler rewrites `import.meta.hot.*` to access `HMRModule.*`
@@ -1071,6 +1071,15 @@ interface HotUpdate {
 /** `import.meta.hot.accept` names the source of a file by that file. */
 function acceptedIdOf(id: Id): Id {
   return id.startsWith(sourceIdPrefix) ? id.slice(sourceIdPrefix.length) : id;
+}
+
+/** A module with a key loader has ` with { type: '<loader>' }` in its id, before the ignored `?query` or `#hash`. */
+function fileOfId(id: Id): Id {
+  const start = id.lastIndexOf(" with { type: '");
+  if (start === -1) return id;
+  const end = id.indexOf("' }", start) + 3;
+  if (end === 2 || (end !== id.length && id[end] !== "?" && id[end] !== "#")) return id;
+  return id.slice(0, start) + id.slice(end);
 }
 
 /** Also moves the source map of each updated module to `sourceMapId`, and lets modules that have `data` accept. */

@@ -728,6 +728,11 @@ impl RewriterPipe {
         );
     }
 
+    /// `None` once the input has ended.
+    pub(crate) fn input_source(&self) -> SourceHandle {
+        self.input_source.get()
+    }
+
     pub(crate) fn on_start_buffering(&self) {
         self.output.set(Output::Buffering);
         self.resume();

@@ -132,7 +132,7 @@ fn get_body_stream_or_bytes_for_wasm_streaming(
         // (using any_blob.slice() would return a bogus empty slice)
 
         // Logic from JSC.WebCore.Body.Value.toReadableStream
-        blob.resolve_size();
+        blob.resolve_size_for_stream();
         let size = blob.size.get();
         return ReadableStream::from_blob_copy_ref(&this.js_thread(context), blob, size);
     }

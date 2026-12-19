@@ -172,6 +172,8 @@ const nextLineDirectives = [
   "// type-coverage:ignore-next-line",
   "// trunk-ignore(eslint)",
   "// deno-coverage-ignore",
+  "// skipcq: JS-0002",
+  "// deepcode ignore SomeRule: a reason",
   "/* why\n   @ts-expect-error */",
 ];
 
@@ -200,6 +202,26 @@ const cases: Case[] = [
     "keeps JetBrains's directive for the file above the imports",
     `// noinspection JSUnusedGlobalSymbols\n${unsorted}`,
     `// noinspection JSUnusedGlobalSymbols\n${sorted}`,
+  ],
+  [
+    "keeps Snyk's directive for the file above the imports",
+    `// file deepcode ignore SomeRule: a reason\n${unsorted}`,
+    `// file deepcode ignore SomeRule: a reason\n${sorted}`,
+  ],
+  [
+    "keeps Datadog's directive above the imports on the first line, where it's for the file",
+    `// no-dd-sa\n${unsorted}`,
+    `// no-dd-sa\n${sorted}`,
+  ],
+  [
+    "moves Datadog's directive with the first import below the first line",
+    `// The header.\n// no-dd-sa:javascript-code-style/no-default-export\n${unsorted}`,
+    `// The header.\nimport a from "a";\n// no-dd-sa:javascript-code-style/no-default-export\nimport z from "z";\n`,
+  ],
+  [
+    "doesn't split a header at a line that only reads like a directive",
+    `// Helpers for the stream.\n// Values ignored next to the cursor are dropped.\n// Case-ignore matching of keys.\n// The end.\n${unsorted}`,
+    `// Helpers for the stream.\n// Values ignored next to the cursor are dropped.\n// Case-ignore matching of keys.\n// The end.\n${sorted}`,
   ],
   [
     "keeps a directive for the file above the imports, whatever its name ends in",
@@ -316,6 +338,16 @@ const cases: Case[] = [
     "merges the first import into a later one in a file with CRLF line endings",
     `// The header.\r\nimport { b1 } from "./b";\r\n// about b2\r\nimport { b2 } from "./b";\r\nimport { a } from "./a";\r\n`,
     `// The header.\nimport { a } from "./a";\n// about b2\nimport { b1, b2 } from "./b";\n`,
+  ],
+  [
+    "keeps a comment about the file at the top when the first import is merged into the import below it",
+    `import { b1 } from "./b";\n/* eslint-disable */\nimport { b2 } from "./b";\nimport { a } from "./a";\n`,
+    `/* eslint-disable */\nimport { a } from "./a";\nimport { b1, b2 } from "./b";\n`,
+  ],
+  [
+    "keeps a comment about the file below the header at the top when the first import is merged into the import below it",
+    `// The header.\nimport { b1 } from "./b";\n// about b2\n// oxlint-disable\nimport { b2 } from "./b";\nimport { a } from "./a";\n`,
+    `// The header.\n// about b2\n// oxlint-disable\nimport { a } from "./a";\nimport { b1, b2 } from "./b";\n`,
   ],
   [
     "doesn't take a later import's comment for the header when the first import is merged into it",
@@ -1171,6 +1203,21 @@ describe.concurrent("sortImports sources", () => {
     expect(readFileSync(join(String(dir), "a.ts"), "utf8")).toBe(
       `${header}// about q2\nimport { q1, q2, } from "q";\nimport { p } from "p";\n\n` +
         `const y = "12345";\nconst x = 1;\n\nimport a from "a";\n// @ts-ignore\nimport z from "z";\n`,
+    );
+    expect(exitCode).toBe(0);
+  });
+
+  test("a range from the top of a file has the file's header", async () => {
+    // The first import is merged into the second, whose comment is not the header's.
+    const imports = `import { b1 } from "./b";\n// about b2\nimport { b2 } from "./b";\nimport { a } from "./a";\n`;
+    const above = `"use client";\n// The header.\n${imports}`;
+    const below = `\nconst first = 1;\nconst second = 2;\nconst third = 3;\nconst fourth = 4;\n`;
+    using dir = tempDir("bun-format-sort-imports-range", { "a.ts": above + below });
+    const end = String(above.length);
+    const { stderr, exitCode } = await run(String(dir), ["--sort-imports", "--range-end", end, "a.ts"]);
+    expect(stderr).toBe("");
+    expect(readFileSync(join(String(dir), "a.ts"), "utf8")).toStartWith(
+      `"use client";\n// The header.\nimport { a } from "./a";\n// about b2\nimport { b1, b2 } from "./b";\n\nconst first = 1;\n`,
     );
     expect(exitCode).toBe(0);
   });

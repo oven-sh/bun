@@ -77,6 +77,12 @@ pub fn format_with_cursor<'a>(
         let cursor_in_slice = cursor
             .filter(|&cursor| start < cursor && cursor <= end)
             .map(|cursor| cursor - start);
+        // The file's header is above its first statement. A range that starts further down has none.
+        let first_statement = file.body().first().map(|it| it.span().start as usize);
+        let header_end = match first_statement.is_none_or(|it| it >= start) {
+            true => (options.header_end).map(|end| end.saturating_sub(start as u32)),
+            false => Some(0),
+        };
         let slice_options = FormatOptions {
             range_start: None,
             range_end: None,
@@ -84,7 +90,7 @@ pub fn format_with_cursor<'a>(
                 bun_core::strings::wtf8_len_utf16(slice.get(..cursor).unwrap_or(slice))
             }),
             line_ending: LineEnding::Lf,
-            header_end: None,
+            header_end,
             ..options.clone()
         };
         let mut result = Err(FormatError::SyntaxError);

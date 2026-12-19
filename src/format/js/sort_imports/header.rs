@@ -7,6 +7,7 @@
 //! header far more often than a note about that import. No empty line is added after the header, so the comments of the
 //! import that comes first are part of it the next time.
 
+use super::SortImports;
 use crate::pragma::{has_ignore_pragma, has_pragma};
 use bun_core::strings;
 use bun_lint::ast::comments::Comment;
@@ -49,18 +50,25 @@ fn end_about_the_file_until<'a>(
     end
 }
 
-/// [`end_about_the_file_until`] a directive for the next line that `--fix` knows.
+/// [`end_about_the_file_until`] a directive for the next line: one that `--fix` knows, or with `sortImports` from
+/// bunfig.toml, whatever [`is_for_next_line`].
 pub(super) fn end_about_the_file<'a>(
     comments: impl Iterator<Item = Comment<'a>>,
     file: &File<'a>,
+    how: &SortImports,
 ) -> u32 {
-    end_about_the_file_until(comments, file, |it| starts_next_line_directive(it.text()))
+    let is_for_next_line: fn(Comment<'a>) -> bool = match how.keeps_comments_above_first_import() {
+        true => is_for_next_line,
+        false => |it| starts_next_line_directive(it.text()),
+    };
+    end_about_the_file_until(comments, file, is_for_next_line)
 }
 
 /// True if `comment` is a directive for the line or the statement after it, so it goes where that goes. Beyond the
 /// directives that [`starts_next_line_directive`] lists, this goes by how tools name them, in any case:
 /// `// cSpell:disable-next-line`, `// Stryker disable next-line all`, `// trunk-ignore(eslint)`. A comment that's taken
-/// for one by mistake moves with its import, as every comment did before there was a header.
+/// for one by mistake moves with its import, as every comment did before there was a header, and so do the comments
+/// below it. A directive that isn't known stays at the top.
 fn is_for_next_line(comment: Comment<'_>) -> bool {
     let text = comment.text();
     if starts_next_line_directive(text) {
@@ -86,25 +94,35 @@ fn is_for_next_line(comment: Comment<'_>) -> bool {
         .iter()
         .any(|part| contains(word, part))
     };
-    // `// trunk-ignore(eslint)`, `// deno-coverage-ignore`, but not `// deno-coverage-ignore-file`
+    let is_word = |word: &[u8], name: &[u8]| strings::eql_case_insensitive_ascii(word, name, true);
+    // `// trunk-ignore(eslint)`, and `// deno-coverage-ignore` if that's all of the comment: not
+    // `// deno-coverage-ignore-file`, and not `// Case-ignore matching of keys.`
     let tool = first
         .iter()
         .take_while(|byte| !matches!(byte, b'(' | b'[' | b':'));
     let tool = first.get(..tool.count()).unwrap_or_default();
     let suffix = tool.len().checked_sub("-ignore".len());
-    let ends_in_ignore = suffix
-        .filter(|start| *start > 0)
-        .and_then(|start| tool.get(start..))
-        .is_some_and(|end| strings::eql_case_insensitive_ascii(end, b"-ignore", true));
+    let ends_in_ignore = (tool.len() < first.len() || second.is_empty())
+        && suffix
+            .filter(|start| *start > 0)
+            .and_then(|start| tool.get(start..))
+            .is_some_and(|end| is_word(end, b"-ignore"));
+    // Datadog's `// no-dd-sa:rule` is for the whole file on the file's first line.
+    let is_first_in_file = comment.id() == 0 && comment.prev_token_end() == 0;
     names_next_line(first)
         || ends_in_ignore
         // `// spell-checker: disable-next-line`
         || (first.ends_with(b":") && names_next_line(second))
         // `// Stryker disable next-line all`
-        || ((contains(second, b"disable") || contains(second, b"ignore")) && starts_with(third, b"next"))
-        // Deno's. Semgrep's applies to the next line if it's on a line of its own, which it is above an import.
+        || ((is_word(second, b"disable") || is_word(second, b"ignore")) && starts_with(third, b"next"))
+        // Deno's. Semgrep's and DeepSource's (`// skipcq: JS-0002`) apply to the next line if they're on a line of
+        // their own, which they are above an import.
         || first.starts_with(b"@ts-types")
         || starts_with(first, b"nosem")
+        || starts_with(first, b"skipcq")
+        || (starts_with(first, b"no-dd-sa") && !is_first_in_file)
+        // Snyk's `// deepcode ignore Rule: why`. `// file deepcode ignore ..` is for the file.
+        || (is_word(first, b"deepcode") && is_word(second, b"ignore"))
         // TypeScript also reads a directive on the last line of a block comment.
         || (comment.is_multiline_block() && {
             let last_line = strings::split(comment.content(), b"\n").last().unwrap_or_default();

@@ -2181,7 +2181,6 @@ pub mod parse_worker {
         // targeting Bun there is no need to lower them.
         opts.features.lower_using = !target.is_bun();
         opts.features.lower_import_source = target == options::Target::Browser;
-        opts.features.ascii_only = target.is_bun();
         opts.features.inline_script = topts.compile_mode.is_standalone_html();
         opts.features.hot_module_reloading =
             output_format == options::Format::InternalBakeDev && !task.source_index.is_runtime();

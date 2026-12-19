@@ -36,7 +36,7 @@ impl bun_js_printer::OnSourceMapChunk for FileInfo {
         &self,
         chunk: bun_sourcemap::Chunk,
         _: &Source,
-        _: &mut MutableString,
+        _: &mut bun_js_printer::BufferWriter,
         _: Option<&crate::analyze_transpiled_module::ModuleInfo>,
     ) -> bun_js_printer::Result<()> {
         self.source_map_chunk

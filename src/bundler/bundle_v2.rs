@@ -7829,10 +7829,7 @@ pub mod bv2_impl {
 
         pub fn code(&self) -> &[u8] {
             match self {
-                CompileResult::Javascript { result, .. } => match result {
-                    bun_js_printer::PrintResult::Result(r) => &r.code,
-                    bun_js_printer::PrintResult::Err(_) => b"",
-                },
+                CompileResult::Javascript { result, .. } => result.code(),
                 CompileResult::Css { result, .. } => match result {
                     Ok(css) => &css.code,
                     Err(_) => b"",

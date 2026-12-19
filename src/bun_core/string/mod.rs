@@ -241,6 +241,16 @@ impl String {
         // SAFETY: s.as_ptr()/len describe a valid byte slice.
         unsafe { BunString__fromBytes(s.as_ptr(), s.len()) }
     }
+    /// Of JavaScript that Bun has printed for itself.
+    pub fn clone_printed_code(code: &[u8], is_utf8: bool) -> Self {
+        let Some(first) = is_utf8.then(|| strings::first_non_ascii(code)).flatten() else {
+            return Self::clone_latin1(code);
+        };
+        match strings::utf8_to_latin1(code, first as usize) {
+            Some(latin1) => Self::clone_latin1(&latin1),
+            None => Self::clone_utf8(code),
+        }
+    }
     pub fn clone_latin1(s: &[u8]) -> Self {
         if s.is_empty() {
             return Self::EMPTY;
@@ -1686,6 +1696,60 @@ pub use string_builder::StringBuilder;
 // [`identifier`] two-stage Unicode tables (moved down from `bun_js_parser`).
 // ──────────────────────────────────────────────────────────────────────────
 pub mod lexer {
+    /// `// @bun` of a file in UTF-8. A Bun that reads such files as Latin-1 takes this for a comment, and transpiles the file.
+    pub const UTF8_BUN_PRAGMA: &[u8] = b"// @utf8 @bun";
+
+    /// The comment that says that Bun has printed a file for itself.
+    #[derive(Copy, Clone)]
+    pub struct BunPragma {
+        pub is_commonjs: bool,
+        pub has_bytecode: bool,
+        /// Else the file is in Latin-1.
+        pub is_utf8: bool,
+    }
+
+    impl BunPragma {
+        /// With its line, which is the first one, or the one after the hashbang.
+        pub fn find(code: &[u8]) -> Option<(core::ops::Range<usize>, Self)> {
+            let end_of_line = |start: usize| {
+                Some(start + crate::strings::index_of_char_usize(&code[start..], b'\n')? + 1)
+            };
+            let ends_word = |rest: &[u8]| rest.first().is_none_or(u8::is_ascii_whitespace);
+            let start = match code.starts_with(b"#!") {
+                true => end_of_line(0)?,
+                false => 0,
+            };
+            let is_utf8 = (code[start..].strip_prefix(UTF8_BUN_PRAGMA)).is_some_and(ends_word);
+            let first_words = if is_utf8 { UTF8_BUN_PRAGMA } else { b"// @bun" };
+            if !code[start..].starts_with(first_words) {
+                return None;
+            }
+            let line = start..end_of_line(start).unwrap_or(code.len());
+            let mut pragma = Self {
+                is_commonjs: false,
+                has_bytecode: false,
+                is_utf8,
+            };
+            let mut rest = &code[start + first_words.len()..line.end];
+            while let Some(at) = crate::strings::index_of_char_usize(rest, b'@') {
+                let word = &rest[at + 1..];
+                let passed = if word.starts_with(b"bun-cjs") {
+                    pragma.is_commonjs = true;
+                    b"bun-cjs".len() + 1
+                } else if word.starts_with(b"bytecode") {
+                    pragma.has_bytecode = true;
+                    b"bytecode".len() + 1
+                } else {
+                    pragma.is_utf8 |= code[line.end - word.len() - b" @".len()] == b' '
+                        && word.strip_prefix(b"utf8").is_some_and(ends_word);
+                    1
+                };
+                rest = word.get(passed..).unwrap_or_default();
+            }
+            Some((line, pragma))
+        }
+    }
+
     #[inline]
     pub fn is_identifier_start(c: u32) -> bool {
         crate::string::identifier::is_identifier_start(c as i32)

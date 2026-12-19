@@ -7221,6 +7221,7 @@ declare module "bun" {
      *
      * All bundles generated with `target: "bun"` are marked with a special `// @bun` pragma, which
      * tells the Bun runtime that there's no need to re-transpile the file before execution.
+     * It has the word `@utf8` if the bundle cannot be written in ASCII, like `// @utf8 @bun`.
      */
     | "bun"
     /**

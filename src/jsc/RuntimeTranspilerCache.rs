@@ -110,7 +110,8 @@ bun_core::declare_scope!(cache, visible);
 /// `var arguments` is printed in a function with a block function of that name beside parameters that are not simple.
 /// Version 70: A block-level function stays in its block next to an enum or an unreachable `let` of its name.
 /// Version 71: Of an unreachable `let` that stays for that, only the name is printed.
-const EXPECTED_VERSION: u32 = 71;
+/// Version 72: A tagged template that is not ASCII is printed as it is written, and the output is stored as UTF-8.
+const EXPECTED_VERSION: u32 = 72;
 
 /// Source files smaller than this are not written to / read from the on-disk
 /// transpiler cache. Originally 50 KiB, which excluded almost every file in a
@@ -461,7 +462,7 @@ impl Entry {
                     } else {
                         // Rare path: real multi-byte UTF-8. Transcode into a
                         // fresh WTF string; the Latin-1 scratch drops.
-                        BunString::clone_utf8(bytes)
+                        BunString::clone_printed_code(bytes, true)
                     }
                 }
                 Encoding::LATIN1 => {
@@ -766,7 +767,7 @@ impl RuntimeTranspilerCache {
 
     pub fn put(
         &self,
-        output_code: &[u8],
+        output: &bun_js_printer::BufferWriter,
         sourcemap: &[u8],
         module_info: Option<&ModuleInfo>,
     ) -> bun_js_printer::Result<()> {
@@ -797,7 +798,10 @@ impl RuntimeTranspilerCache {
             },
             sourcemap,
             &esm_record,
-            &StringView::ascii(output_code),
+            &*match output.is_utf8 {
+                true => StringView::borrow_utf8(output.get_written()),
+                false => StringView::ascii(output.get_written()),
+            },
             parsed.exports_kind,
         );
         if let Err(err) = result {

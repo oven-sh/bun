@@ -155,10 +155,10 @@ process, the clock, a file or a variable that something assigns, or changes a bu
 **The rule:** a declaration must not depend on a change that was made at run time to an object of an earlier declaration.
 
 ```js
-export const settings = new Map(); // Loader keeps it in a field, and fills it
-export const load = () => new Loader(settings).run();
+export const store = new Store(); // Its method returns a Map that it keeps in a field
+export const load = () => store.settings().set("color", process.env.COLOR);
 // In a module that is imported after a call of that:
-const color = settings.get("color"); // undefined, since the build has not called load()
+const color = store.settings().get("color"); // undefined, since the build has not called load()
 ```
 
 A top-level statement that is left makes its changes at run time too. A declaration that uses such an object is left as well, unless it always runs first.
@@ -166,8 +166,10 @@ The build finds an assignment, `delete`, `Object.assign`, `push`, `set` and the 
 from `this` or from a captured variable. It follows other variables, patterns, loops, literals, `require` and `import()`, the results of top-level functions, and
 the parameters of functions and methods, by their names. The receiver and the arguments of a call that is the statement count too.
 What a method or a callback stores to may change at any time, so only its own module uses that during the build, up to the next statement that is left.
-This is no proof. It misses an object that is stored in another at run time (as above), passed inside of a literal, returned by a method, a getter or a proxy, or given to a function by another name or by `Reflect.apply`,
-a function or class under a computed key that is read through another variable, and what other built-in methods change (`on`, `setTime`). A declaration that makes a closure over such an object, or keeps such a function, is taken not to have looked into it.
+Data on a path from a top-level variable also counts as changed by code that passes it on, stores it or returns it, unless it is frozen. `--without caution` drops that, and so evaluates more.
+Functions, instances of the program's classes and objects that mostly have functions are no data. The search below such data ends after about 400,000 objects in all.
+This is no proof. Of those, and of what code has from `this` (as above), from a closure or from a namespace, it misses an object that is stored in another at run time, passed inside of a literal, returned by a method or a getter, or given to a function by another name.
+It misses a store through a proxy or a bound method that the build has made, and a function or class under a computed key that is read through another variable. A declaration that makes a closure over such an object, or keeps such a function, is taken not to have looked into it.
 It also misses a store to a member of a function that, around a cycle, precedes the function's own module.
 And a declaration that changes nothing during the build is not run again: `const done = settings.clear()` does not undo `load()`. As a statement, it does.
 A store to a member of a top-level variable, as in `theme.color = settings.get("color")`, counts as a declaration, but is made again if it has changed nothing.

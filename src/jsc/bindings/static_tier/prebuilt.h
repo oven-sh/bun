@@ -194,7 +194,7 @@ static void watch_own_objects(R at, V value) {
 // Nothing finds out what a step changes once it is left, so this comes after they have run.
 class StaleSteps {
   Prebuild& b = *prebuild;
-  static constexpr u32 NEVER = -1, ANYONE = 1, ANY_KEY = 1, RECEIVERS = 2, IF_RECORD = 3, ANY_ROW = 4, BELOW = 5;
+  static constexpr u32 NEVER = -1, ANYONE = 1, ANY_KEY = 1, RECEIVERS = 2, IF_RECORD = 3, ANY_ROW = 4, BELOW = 5, LOOSE = 6;
   // The first statement that is left and leads there. Its module is NO_MODULE if those of several do.
   struct Cause { u32 module, time; B operator==(const Cause&) const = default; };
   HashMap<u32, Cause> causes;
@@ -206,7 +206,8 @@ class StaleSteps {
   // By their descriptions.
   HashMap<R, WTF::Vector<R>> closures;
   // How many more objects the paths may lead to by a key or from a root that stands for many.
-  i64 allowance = 4 << 20;
+  // Loose paths have their own, or they would leave none for the stores that are known.
+  i64 allowance = 4 << 20, other_allowance = allowance;
   // By module: the time of the last step that is left here, whether one holds it up, and the time of the last one that is left at all.
   struct Progress { u32 dropped; B is_held_up; u32 left; };
   WTF::Vector<Progress> progress;
@@ -227,6 +228,11 @@ class StaleSteps {
   }
   // Whether the keys from "n" on may lead to an object of the build. Only a doubtful path has to get to its end for that.
   B follow(const Prebuild::Path& path, V o, u64 n, HashMap<u64, B>& seen) {
+    if (path.keys.size() && path.keys.back() == LOOSE) {
+      std::swap(allowance, other_allowance);
+      B leads = follow_loose(path, o, n, seen);
+      return std::swap(allowance, other_allowance), leads;
+    }
     if (!has_contents(o)) return o - IMAGE < program.data_size && is_object(o);
     if (auto entry = seen.add(o | n << 32, false); !entry.isNewEntry) return entry.iterator->value;
     B leads = n == path.keys.size() || (path.is_doubtful && path.keys[n] == BELOW);
@@ -235,6 +241,26 @@ class StaleSteps {
     if (!leads && (depth > 64 || !look_into(o, path.keys[n], n, path.keys.size(), go_on) || (!path.is_doubtful && path.keys[n] != IF_RECORD))) leads = true;
     if (leads && (n == path.keys.size() || path.keys[n] != RECEIVERS)) b.edges.append({ path.target, o }), seen.set(o | n << 32, true);
     return leads;
+  }
+  // Nothing is known of what happens to the data at the end of this path, so all of it that can change is taken to.
+  B follow_loose(const Prebuild::Path& path, V o, u64 n, HashMap<u64, B>& seen) {
+    if (!has_contents(o) || n >= path.keys.size() || depth > 64 || !seen.add(o | n << 32, false).isNewEntry) return false;
+    B is_there = path.keys[n] == LOOSE, leads = false;
+    if (is_there && !is_data(o)) return false;
+    SetForScope deeper(depth, depth + 1);
+    look_into(o, is_there ? BELOW : path.keys[n], n, path.keys.size(), [&](V inner, u64 next) { return leads |= follow_loose(path, inner, next, seen); });
+    if (!is_there || (is_object(o) && shape_of(V_P(o))->flags & READ_ONLY)) return leads;
+    return b.edges.append({ path.target, o }), true;
+  }
+  // The methods of an instance say what changes in it. An object that mostly has functions and getters is taken for a namespace.
+  static B is_data(V o) {
+    if (!is_object(o) || is_list(V_P(o)) || is_tagged(o, I8_TAG, BYTES_TAG)) return true;
+    Body* body = body_of(V_P(o));
+    if (is_function(o) || has_shape(o, shapes.regexp) || has_contents(body->proto)) return false;
+    u32 count = body->room ? std::min<u32>(SHAPE(body)->count, 64) : 0, code = 0;
+    for (u32 n = 0; n < count; n++)
+      if (auto [key, flags] = PROPERTIES(SHAPE(body))[n]; key) code += flags & (+LAZY | ACCESSOR) || is_function(SLOT(body, n));
+    return 2 * code <= count;
   }
   // Returns false if the key may lead elsewhere too.
   B look_into(V o, Key key, u64 n, u64 end, auto go_on) {

@@ -1,0 +1,65 @@
+const o = {}; | o.v = P | o.v
+const o = new Map(); class L { constructor(m) { this.m = m; } run() { this.m.set("v", P); } } | new L(o).run() | o.get("v")
+const o = {}; class L { #m; constructor(m) { this.#m = m; } run() { this.#m.v = P; } } | new L(o).run() | o.v
+const o = {}; class L { field = o; run() { this.field.v = P; } } | new L().run() | o.v
+const o = {}; class B { constructor(m) { this.inherited = m; } run() { this.inherited.v = P; } } class L extends B { constructor(m) { super(m); } } | new L(o).run() | o.v
+const o = {}; class B { constructor(m) { m.v = P; } } class L extends B {} | new L(o) | o.v
+const o = {}; function L(m) { this.old = m; } L.prototype.run = function () { this.old.v = P; }; | new L(o).run() | o.v
+const o = {}; class L { constructor({ given }) { this.kept = given; } run() { this.kept.v = P; } } | new L({ given: o }).run() | o.v
+const o = {}; class L { constructor(all) { this.all = all; } run() { this.all.inner.v = P; } } | new L({ inner: o }).run() | o.v
+const o = {}; function f({ to }) { to.v = P; } | f({ to: o }) | o.v
+const o = {}; function f(options) { options.to.v = P; } | const options = { to: o }; f(options) | o.v
+const o = {}; function f(list) { for (const x of list) x.v = P; } | f([o]) | o.v
+const o = {}; function f(...list) { list[1].v = P; } | f(0, o) | o.v
+const o = {}; function f() { arguments[0].v = P; } | f(o) | o.v
+const o = {}; function f(x) { x.v = P; } | f(...[o]) | o.v
+const o = {}; function f(x) { x.v = P; } | f.apply(null, [o]) | o.v
+const o = {}; function f(x) { x.v = P; } | Reflect.apply(f, null, [o]) | o.v
+const o = {}; function f(x) { x.v = P; } | f.bind(null, o)() | o.v
+const o = {}; function f(x) { x.v = P; } const g = f; | g(o) | o.v
+const o = {}; function f(x) { x.v = P; } const api = { renamed: f }; | api.renamed(o) | o.v
+const o = {}; function f(x) { x.v = P; } | [o].forEach(f) | o.v
+const o = {}, plugins = [x => (x.v = P)]; | for (const plugin of plugins) plugin(o) | o.v
+const o = {}, table = { a(x) { x.v = P; } }; | for (const key in table) table[key](o) | o.v
+const o = {}; function update(change) { change(o); } | update(x => (x.v = P)) | o.v
+const o = {}, make = () => x => { x.v = P; }, f = make(); | f(o) | o.v
+const o = {}, holder = {}; | holder.held = o; holder.held.v = P | o.v
+const o = {}; | const context = {}; context.local = o; context.local.v = P | o.v
+const o = {}, all = []; | all.push(o); all[0].v = P | o.v
+const o = {}, all = new Map(); | all.set(1, o); all.get(1).v = P | o.v
+const o = {}; | globalThis.shared = o; globalThis.shared.v = P | o.v
+const o = {}, api = { current() { return o; } }; | api.current().v = P | o.v
+const o = {}, api = { get now() { return o; } }; | api.now.v = P | o.v
+const o = {}, api = { get: () => o }; | api.get().v = P | o.v
+class S { #data = {}; get data() { return this.#data; } } const o = new S(); | o.data.v = P | o.data.v
+class o { static one = {}; static instance() { return o.one; } } | o.instance().v = P | o.one.v
+const o = {}; | const local = () => o; local().v = P | o.v
+const o = {}, same = x => x; | same(o).v = P | o.v
+const o = { a: {} }; function section(x, key) { return x[key]; } | section(o, "a").v = P | o.a.v
+const o = { a: {} }; function put(x, keys) { for (const key of keys) x = x[key]; x.v = P; } | put(o, ["a"]) | o.a.v
+const o = { a: {} }; | ["a"].reduce((x, key) => x[key], o).v = P | o.a.v
+const o = {}; | ["v"].reduce((x, key) => ((x[key] = P), x), o) | o.v
+const o = { a: {} }; | Object.assign({}, o).a.v = P | o.a.v
+const o = { a: {} }; | const { ...rest } = o; rest.a.v = P | o.a.v
+const o = [{}]; | Array.from(o)[0].v = P | o[0].v
+const o = [{}]; | o.concat().toSorted()[0].v = P | o[0].v
+const o = [{ a: {} }]; | o.map(x => x.a)[0].v = P | o[0].a.v
+const o = { a: {} }; | Reflect.get(o, "a").v = P | o.a.v
+const o = {}; let cached; | (cached ??= o).v = P | o.v
+const o = {}; | new Proxy(o, {}).v = P | o.v
+const o = {}; function* all() { yield o; } | for (const x of all()) x.v = P | o.v
+const o = {}; | (await Promise.resolve(o)).v = P | o.v
+const o = {}, { assign } = Object; | assign(o, { v: P }) | o.v
+const o = {}, lib = { set(x, key, v) { x[key] = v; } }; | lib.set(o, "v", P) | o.v
+const o = {}, lib = { apply(x) { x.v = P; } }; | lib.apply(o) | o.v
+const o = new Date(0); | o.setTime(P) | o.getTime()
+const o = new URL("http://a/"); | o.searchParams.append("v", P) | o.href
+const o = new DataView(new ArrayBuffer(1)); | o.setUint8(0, P) | o.getUint8(0)
+const o = Buffer.alloc(1); | o.write(P) | o[0]
+const o = new Uint8Array(1); | o.subarray(0)[0] = P | o[0]
+const o = new Uint8Array(1); | new Uint8Array(o.buffer)[0] = P | o[0]
+const o = { buffer: { a: {} } }; | Reflect.apply(x => (x.v = P), null, [o.buffer.a]) | o.buffer.a.v
+const o = new Uint8Array(32); | crypto.getRandomValues(o) | o.some(Boolean)
+import { randomFillSync } from "node:crypto"; const o = new Uint8Array(32); | randomFillSync(o) | o.some(Boolean)
+const o = new Uint8Array(1); | Buffer.from(P).copy(o) | o[0]
+import { EventEmitter } from "node:events"; const o = new EventEmitter(); | o.on(P, () => {}) | o.eventNames().length

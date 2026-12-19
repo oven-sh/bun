@@ -39,6 +39,7 @@ async function left(directory: string) {
   return Object.fromEntries(text.matchAll(/^(\S+) (.*)/gm).map(match => match.slice(1)));
 }
 const SEALED = ["--sealed", "--without", "linker"];
+const CARELESS = ["--sealed", "--without", "linker,caution"];
 
 // An executable that is not at a fixed address keeps nothing from the build.
 describe.concurrent.skipIf(!hasTier || isASAN)("declarations that the build evaluates", () => {
@@ -213,6 +214,71 @@ describe.concurrent.skipIf(!hasTier || isASAN)("declarations that the build eval
     expect(reasons).not.toContainAnyKeys(["own", "before", "beside", "checked"]);
   });
 
+  // Each line has declarations, a change to their "o" at run time, and what a later module reads of it.
+  test("what uses data that a function has let go of is left", async () => {
+    const text = await Bun.file(join(import.meta.dir, "found/changed-settings.txt")).text();
+    const cases = text.trim().split("\n");
+    const files = cases.flatMap((line, n) => {
+      const [declarations, change, read] = line.replace(/\bP\b/g, "String(process.argv.length)").split(" | ");
+      return [
+        [`owner${n}.js`, `${declarations} export { o }; export async function load() { ${change} }`],
+        [`reader${n}.js`, `import { o } from "./owner${n}.js"; export const value = ${read};`],
+      ];
+    });
+    const steps = cases.map(
+      (_, n) => `await require("./owner${n}.js").load(); console.log(${n + 1}, require("./reader${n}.js").value);`,
+    );
+    using directory = tempDir("bun-static-prebuilt", {
+      ...Object.fromEntries(files),
+      "main.js": `(async () => { ${steps.join("\n")} })();`,
+    });
+    for (const flags of [SEALED, [...SEALED, "--with", "records"]]) {
+      await build(directory, ...flags);
+      await agrees(directory);
+    }
+  });
+
+  test("much data that is let go of hides no store", async () => {
+    const names = Array.from({ length: 200 }, (_, n) => "table" + n);
+    using directory = tempDir("bun-static-prebuilt", {
+      "main.js": `
+        import { api } from "./tables.js";
+        import { load } from "./owner.js";
+        api.use(() => process.argv.length);
+        load();
+        console.log(require("./reader.js").value);`,
+      "tables.js": `
+        const rows = Array.from({ length: 3000 }, (_, n) => ({ n })), ${names.map(name => name + " = { rows }")};
+        export const api = { use(f) { f(${names}); } };`,
+      "owner.js": `
+        export const inner = {}, all = Array.of(inner);
+        export function load() { for (const x of all) x.color = process.env.COLOR; }`,
+      "reader.js": `import { inner } from "./owner.js"; export const value = inner.color;`,
+    });
+    await build(directory, ...SEALED);
+    await agrees(directory);
+  });
+
+  test("data that is only read, or cannot change, holds nothing up", async () => {
+    using directory = tempDir("bun-static-prebuilt", {
+      "main.js": `require("./owner.js").use(x => x); console.log({ ...require("./reader.js") });`,
+      "owner.js": `
+        export const names = ["a"], limits = { size: 1 }, frozen = Object.freeze({ a: 1 }), tools = { f() {} }, given = {};
+        export function use(f) {
+          for (const name of names) f(name, names.includes(name), names.map(f), Object.keys(limits), { ...limits });
+          f(limits.size, frozen, tools, given);
+        }`,
+      "reader.js": `
+        import * as o from "./owner.js";
+        export const a = [...o.names], b = { ...o.limits }, c = { ...o.frozen }, d = Object.keys(o.tools), e = { ...o.given };`,
+    });
+    await build(directory, ...SEALED);
+    await agrees(directory);
+    const reasons = await left(directory);
+    expect(reasons.e).toStartWith("uses given");
+    expect(reasons).not.toContainAnyKeys(["a", "b", "c", "d"]);
+  });
+
   test("it waits for a store wherever a run enters their cycle", async () => {
     using directory = tempDir("bun-static-prebuilt", {
       "main.js": `console.log(require("./reader.js").copy);`,
@@ -237,9 +303,9 @@ describe.concurrent.skipIf(!hasTier || isASAN)("declarations that the build eval
         export const size = names.join();
         export const read = (list => () => list.length)(names);`,
     });
-    await build(directory, ...SEALED);
+    await build(directory, ...CARELESS);
     expect(await run([join(`${directory}`, "main")])).toMatchObject({ exitCode: 0 });
-    await build(directory, ...SEALED, "--verify-prebuilt");
+    await build(directory, ...CARELESS, "--verify-prebuilt");
     expect(await run([join(`${directory}`, "main")])).toMatchObject({
       stderr: "fatal: size had another value during the build\n",
       exitCode: 70,
@@ -392,7 +458,7 @@ describe.concurrent.skipIf(!hasTier || isASAN)("declarations that the build eval
         export function load() { if (process.env.COLOR) Reflect.apply(settings.set, settings, ["color", process.env.COLOR]); }`,
       "late.js": `import { settings } from "./settings.js"; export const label = settings.get("color") ?? "none";`,
     });
-    await build(directory, ...SEALED, "--verify-prebuilt");
+    await build(directory, ...CARELESS, "--verify-prebuilt");
     expect(await run([join(`${directory}`, "main")])).toEqual({ stdout: "none\n", stderr: "", exitCode: 0 });
     expect(await run([join(`${directory}`, "main")], { COLOR: "red" })).toEqual({
       stdout: "",
@@ -407,7 +473,7 @@ describe.concurrent.skipIf(!hasTier || isASAN)("declarations that the build eval
       ["--profile", profile, "--save-profile", saved],
       ["--profile", saved],
     ]) {
-      await build(directory, ...SEALED, ...flags);
+      await build(directory, ...CARELESS, ...flags);
       await agrees(directory);
     }
     expect(await left(directory)).toMatchObject({

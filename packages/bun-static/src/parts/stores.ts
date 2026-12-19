@@ -26,6 +26,8 @@ const [ANY_KEY, RECEIVERS, IF_RECORD] = [1, 2, 3];
 const ANY_ROW = 4;
 /** Ends a path that is cut short, and leads to all data below. */
 const BELOW = ".5";
+/** Ends the path of a value that code has let go of. It leads to the data there and below, if there is any. */
+const LOOSE = ".6";
 const NOWHERE = 2;
 /** Ends a path that may be that of another function of the same name. Like one from a closure, it only counts if the object has those keys. */
 const DOUBTFUL = "~";
@@ -35,6 +37,14 @@ const [MAX_KEYS, MAX_EFFECTS, MAX_PATHS, MAX_NESTING, MAX_DERIVED] = [5, 64, 16,
 const CHANGES_RECEIVER =
   /^(push|pop|shift|unshift|splice|sort|reverse|fill|copyWithin|set|add|delete|clear|getOrInsert(Computed)?)$/;
 const CHANGES_ARGUMENT = /^(assign|(define|delete)Property|defineProperties|set|setPrototypeOf)$/;
+/** Of dates, views, buffers, emitters and lists of parameters. */
+const MAY_CHANGE_RECEIVER =
+  /^(set(UTC)?(Time|FullYear|Month|Date|Hours|Minutes|Seconds|Milliseconds)|(set|write)(Big)?(U?[Ii]nt|Float|Double)\w*|write|subarray|append|on|once|off|(add|prepend|remove)\w*Listeners?)$/;
+const GIVES_ELEMENTS =
+  /^(get|at|values|keys|entries|slice|concat|flat|with|reduce(Right)?|to(Sorted|Reversed|Spliced))$/;
+const READS_ARGUMENT =
+  /^(console\.\w+|Math\.\w+|JSON\.stringify|Array\.isArray|Object\.(keys|is\w*|hasOwn|getOwnPropertyNames)|String|Number|Boolean|structuredClone)$/;
+const COPIES_ARGUMENT = /^(Object\.(values|entries|assign)|Array\.from|Set|Map)$/;
 /** A method of one of these names is taken for the built-in one. */
 const BUILT_IN = new Set(
   [Array, Function, Map, Object, Promise, RegExp, Set, String].flatMap(c => Object.getOwnPropertyNames(c.prototype)),
@@ -77,13 +87,37 @@ function labelOf(n?: Node): string | undefined {
 function bounded(path: string) {
   let at = -1;
   for (let n = 0; n <= MAX_KEYS; n++) if ((at = path.indexOf(".", at + 1)) < 0) return path;
-  return path.slice(0, at) + (path.endsWith(DOUBTFUL) ? DOUBTFUL : BELOW);
+  return path.slice(0, at) + (path.endsWith(DOUBTFUL) ? DOUBTFUL : path.endsWith(LOOSE) ? LOOSE : BELOW);
+}
+
+/** The path of what may end up anywhere, if that expression has the value at this one. Only the uses that surely keep nothing are listed. */
+function looseIn(n: Node, path: string): string | undefined {
+  for (let p = n.parent, steps = 0; p && steps < MAX_NESTING; n = p, p = p.parent, steps++) {
+    if (p.test === n || p.id === n || p.callee === n || p.property === n || isTarget(n)) return;
+    if (/^(Binary|Unary|Switch|ForIn|ExpressionStatement|Export|Class)/.test(p.type)) return;
+    if (p.type === "TemplateLiteral" && !p.parent.tag) return;
+    if (p.operator === "&&" ? p.left === n : p.type === "SequenceExpression" && p.expressions.at(-1) !== n) return;
+    if (/^(Logical|Conditional|Sequence|Await|Chain)/.test(p.type)) continue;
+    if (/^(Spread|ForOf)/.test(p.type) || /^(Object|Array)Pattern/.test((p.id ?? p.left)?.type)) return path + ".*";
+    if (p.object === n) {
+      const key = keyOf(p);
+      if (p.parent.callee === p) return GIVES_ELEMENTS.test(key) || WALKS.includes(key) ? path + ".*" : undefined;
+      path += "." + key;
+      continue;
+    }
+    const { object = p.callee } = p.callee ?? {};
+    const name = object && !object.v ? object.name + (object === p.callee ? "" : "." + keyOf(p.callee)) : "";
+    if (READS_ARGUMENT.test(name) || /^__(export|reExport|to(CommonJS|ESM))\d*$/.test(object?.name)) return;
+    if (p.body === n && /^__export/.test(p.parent.parent?.parent?.callee?.name)) return;
+    return COPIES_ARGUMENT.test(name) ? path + ".*" : path;
+  }
+  return n.parent && path;
 }
 
 type Out = (effect: string) => unknown;
 export function storesOf(
   main: Fn,
-  { statements, outline, functions, captures, watched }: Part,
+  { statements, outline, functions, captures, watched, without }: Part,
   hasRecords: boolean,
 ): Stores {
   const found = new Map<Statement | string, Set<string>>();
@@ -168,6 +202,7 @@ export function storesOf(
   function callMethod(call: Node, fn: Fn, key: string, path: string, out: Out): unknown {
     const first = call.arguments[0]?.params?.[0];
     if (CHANGES_RECEIVER.test(key)) return out(path);
+    if (MAY_CHANGE_RECEIVER.test(key) && (key === "subarray" || isStatement(call))) out(path);
     if (WALKS.includes(key)) bind(first, path + ".*", out);
     if (/^(get|at|find|findLast)$/.test(key)) return follow(call, fn, path + ".*", out);
     if (/^(values|entries|filter|slice)$/.test(key))
@@ -264,11 +299,17 @@ export function storesOf(
     if (made >= 0 && !holders.has(made) && holders.add(made))
       for (const effect of contents.get(made)!) if (effect[0] === "=") note(undefined, "{" + made + effect);
   }
+  function noteLoose(node: Node, fn: Fn, root: string) {
+    const path = !without.includes("caution") && looseIn(node, root);
+    // The buffer of a view has the same bytes.
+    for (const to of path ? [path, path.replace(/\.buffer$/, "")] : []) note(ownerOf(node, fn), bounded(to + LOOSE));
+  }
   for (const { name, refs } of main.scope.vars.values()) {
     if (outline.variables.get(name)?.kind === "constant") continue;
     for (const { node, fn } of refs) {
       let owner: ReturnType<typeof ownerOf>;
       follow(node, fn, name, effect => note((owner ??= ownerOf(node, fn)), effect));
+      noteLoose(node, fn, name);
       const p = node.parent;
       const isMember = p?.object === node && !/^(call|apply|bind)$/.test(keyOf(p));
       if (p && p.callee !== node && p.id !== node && p.left !== node && !isMember) add(ANYONE, name + "(");
@@ -299,7 +340,8 @@ export function storesOf(
         for (let f = fn, at; (at = captures.get(f)?.indexOf(v.record ?? v)!) >= 0; f = f.parent!)
           add(ANYONE, "@i" + idOf(f) + "." + (CAPTURES + 8 * at) + effect);
       };
-      if (isTarget(node) && !watched.has(v)) out("");
+      if (watched.has(v)) noteLoose(node, fn, "@" + watched.get(v)!.replaceAll(" ", ","));
+      else if (isTarget(node)) out("");
       follow(node, fn, watched.has(v) ? "" : inCell, out);
     }
   return Array.from(found, ([owner, effects]) => [owner, [...effects].join(" ")]);
@@ -349,6 +391,8 @@ export function resolveStores(texts: string[], embeds: boolean) {
   /** The other paths that may lead to the same object. */
   function derive(start: string, target: string) {
     if (!effects.has("=" + start)) return [];
+    // What has let the value get there has let go of it already.
+    if (target.endsWith(LOOSE) && !start.includes(".")) return [];
     if (target !== start && (derived.get(start)! > MAX_DERIVED || allowance < 0)) return [start];
     const sources = effects.get("=" + start)!.split(" ");
     derived.set(start, (derived.get(start) ?? 0) + sources.length);

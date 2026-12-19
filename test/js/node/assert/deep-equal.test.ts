@@ -1399,6 +1399,43 @@ describe("detached ArrayBuffer", () => {
     expect(() => assert.deepStrictEqual(detachedView(), detachedView())).not.toThrow();
     expect(() => assert.deepStrictEqual(detachedView(), new Uint8Array(0))).not.toThrow();
   });
+
+  test.each([Uint8Array, Float64Array])("partialDeepStrictEqual takes a detached %p as zero-length", View => {
+    function detachedView() {
+      const view = new View(1);
+      view.buffer.transfer();
+      return view;
+    }
+    assert.partialDeepStrictEqual(detachedView(), detachedView());
+    assert.partialDeepStrictEqual(detachedView(), new View(0));
+    assert.partialDeepStrictEqual(new View(0), detachedView());
+    for (const expected of [new View(1), new Int8Array(0), withExtraProperty(new View(0))]) {
+      assert.throws(() => assert.partialDeepStrictEqual(detachedView(), expected), { code: "ERR_ASSERTION" });
+    }
+    assert.throws(() => assert.partialDeepStrictEqual(new View(1), detachedView()), {
+      name: "TypeError",
+      message: "Cannot perform Construct on a detached ArrayBuffer",
+    });
+  });
+
+  test.each([
+    ["partialDeepStrictEqual", "transfer"],
+    ["partialDeepStrictEqual", "resize"],
+    ["deepStrictEqual", "resize"],
+  ] as const)("%s throws Node's DataView TypeError after %s()", (compare, shrink) => {
+    const buffer = new ArrayBuffer(16, { maxByteLength: 16 });
+    const view = new DataView(buffer, 8, 1);
+    buffer[shrink](4);
+    const error = {
+      name: "TypeError",
+      message: "Cannot perform get DataView.prototype.byteLength on a detached or out-of-bounds ArrayBuffer",
+    };
+    for (const length of [0, 8]) {
+      const other = new DataView(new ArrayBuffer(length));
+      assert.throws(() => assert[compare](view, other), error);
+      assert.throws(() => assert[compare](other, view), error);
+    }
+  });
 });
 
 describe("AssertionError", () => {

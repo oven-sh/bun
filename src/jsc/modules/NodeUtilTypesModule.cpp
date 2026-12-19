@@ -779,7 +779,14 @@ static bool compareBranch(JSC::JSGlobalObject* globalObject, JSC::MarkedArgument
     if (actualIsView || expectedIsView) {
         if (actualIsView != expectedIsView || actualType != expectedType)
             return false;
-        bool contents = partialBufferContentsEquiv(globalObject, scope, actual, expected);
+        auto* actualView = uncheckedDowncast<JSC::JSArrayBufferView>(actual.asCell());
+        auto* expectedView = uncheckedDowncast<JSC::JSArrayBufferView>(expected.asCell());
+        // node reads byteLength first, which throws for such a DataView and is 0 for such a typed array.
+        if (actualType == JSC::DataViewType && (actualView->isOutOfBounds() || expectedView->isOutOfBounds())) [[unlikely]] {
+            throwTypeError(globalObject, scope, "Cannot perform get DataView.prototype.byteLength on a detached or out-of-bounds ArrayBuffer"_s);
+            return false;
+        }
+        bool contents = actualView->length() ? partialBufferContentsEquiv(globalObject, scope, actual, expected) : !expectedView->length();
         RETURN_IF_EXCEPTION(scope, false);
         if (!contents)
             return false;

@@ -2140,8 +2140,8 @@ static std::optional<bool> specialObjectsDequalSlow(const DeepEqualsMode& mode, 
         // offset), then falls through to own enumerable properties.
         JSC::JSDataView* left = uncheckedDowncast<JSC::JSDataView>(c1);
         JSC::JSDataView* right = uncheckedDowncast<JSC::JSDataView>(c2);
-        if (left->isDetached() || right->isDetached()) [[unlikely]] {
-            // The C++ byteLength() accessor silently reports 0 for a detached
+        if (left->isOutOfBounds() || right->isOutOfBounds()) [[unlikely]] {
+            // The C++ byteLength() accessor silently reports 0 for such a
             // view; node reads the JS accessor, which throws. Keep node's
             // exact error contract.
             throwTypeError(globalObject, scope, "Cannot perform get DataView.prototype.byteLength on a detached or out-of-bounds ArrayBuffer"_s);

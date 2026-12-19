@@ -1153,6 +1153,7 @@ impl Lockfile {
         (self.packages.items_resolution().get(target))
             .is_some_and(|resolution| resolution.tag == ResolutionTag::Folder)
             && !self.is_trusted_folder_dependency(id)
+            && !self.is_overridden_dependency(id)
     }
 
     /// Returns true if `is_trusted_folder_dependency` holds for any dependency that resolves to
@@ -1160,6 +1161,13 @@ impl Lockfile {
     pub(crate) fn is_trusted_folder_package(&self, id: PackageID) -> bool {
         (self.buffers.resolutions.iter_enumerated())
             .any(|(dep_id, &target)| target == id && self.is_trusted_folder_dependency(dep_id))
+    }
+
+    /// Returns true if the project names the folder `id`: a dependency that resolves to it is not
+    /// `is_folder_inside_declarer`.
+    pub(crate) fn is_project_folder_package(&self, id: PackageID) -> bool {
+        (self.buffers.resolutions.iter_enumerated())
+            .any(|(dep_id, &target)| target == id && !self.is_folder_inside_declarer(dep_id))
     }
 
     /// Does this tree id belong to a workspace (including workspace root)?

@@ -8796,6 +8796,128 @@ describe.concurrent("transitive file dependencies", () => {
       },
     );
 
+    // file-dep@1.0.0 declares `"files": "file:./the-files"` and ships that folder as files@1.1.1. The path of a rule is
+    // relative to the project, whichever way the rule names the package it is for.
+    test.each([
+      ["a nested object in overrides", { overrides: { "file-dep": { files: "file:./vendor" } } }, "vendor"],
+      ["parent>child in overrides", { overrides: { "file-dep>files": "file:./vendor" } }, "vendor"],
+      ["parent@range>child in overrides", { overrides: { "file-dep@1>files": "file:./vendor" } }, "vendor"],
+      ["parent/child in resolutions", { resolutions: { "file-dep/files": "file:./vendor" } }, "vendor"],
+      [
+        "a rule with the path that the package ships",
+        { overrides: { "file-dep": { files: "file:./the-files" } } },
+        "the-files",
+      ],
+    ] as const)("of a file: dependency of a registry package, for that package only: %s", async (_, rules, folder) => {
+      const { packageDir, packageJson, env } = await setupTest();
+      await Promise.all([
+        write(packageJson, JSON.stringify({ name: "foo", dependencies: { "file-dep": "1.0.0" }, ...rules })),
+        write(join(packageDir, folder, "package.json"), JSON.stringify({ name: "files", version: "9.9.9" })),
+      ]);
+
+      expect(await install(packageDir, env)).toContain("2 packages installed");
+      expect(await versionSeenThrough(packageDir, "file-dep", "files")).toBe("9.9.9");
+      const lockfile = await file(join(packageDir, "bun.lock")).text();
+      expect(lockfile).toContain(`"file-dep/files": ["files@file:${folder}", {}]`);
+      expect(await install(packageDir, env)).toContain("(no changes)");
+      await rm(join(packageDir, "node_modules"), { recursive: true, force: true });
+      expect(await install(packageDir, env, "--frozen-lockfile")).toContain("2 packages installed");
+      expect(await versionSeenThrough(packageDir, "file-dep", "files")).toBe("9.9.9");
+      expect(await file(join(packageDir, "bun.lock")).text()).toBe(lockfile);
+    });
+
+    // The package.json of a tarball is read from the disk, and so is that of each `file:` folder that it declares.
+    // `host` declares `"x": "file:./x"`. `shipped` has the package.json of each folder of its tarball.
+    async function setupHostTarball(overrides: object, shipped: Record<string, object> = {}) {
+      const { packageDir, packageJson, env } = await setupTest();
+      const host = { name: "host", version: "1.0.0", dependencies: { x: "file:./x" } };
+      const files: Record<string, string> = { "package/package.json": JSON.stringify(host) };
+      for (const [folder, json] of Object.entries(shipped)) {
+        files[`package/${folder}/package.json`] = JSON.stringify(json);
+      }
+      await Promise.all([
+        write(packageJson, JSON.stringify({ name: "foo", dependencies: { host: "file:./host.tgz" }, overrides })),
+        write(join(packageDir, "host.tgz"), await new Bun.Archive(files, { compress: "gzip" }).bytes()),
+        write(join(packageDir, "vendor", "package.json"), JSON.stringify({ name: "x", version: "9.9.9" })),
+      ]);
+      return { packageDir, packageJson, env };
+    }
+
+    describe("of a file: dependency that a tarball does not ship", () => {
+      test.each([
+        ["every package", { x: "file:./vendor" }],
+        ["that package only", { host: { x: "file:./vendor" } }],
+      ])("installs the folder of a rule for %s", async (_, overrides) => {
+        const { packageDir, env } = await setupHostTarball(overrides);
+
+        expect(await install(packageDir, env)).toContain("2 packages installed");
+        expect(await versionSeenThrough(packageDir, "host", "x")).toBe("9.9.9");
+        expect(await file(join(packageDir, "bun.lock")).text()).toContain(`"host/x": ["x@file:vendor", {}]`);
+        await rm(join(packageDir, "node_modules"), { recursive: true, force: true });
+        expect(await install(packageDir, env, "--frozen-lockfile")).toContain("2 packages installed");
+        expect(await versionSeenThrough(packageDir, "host", "x")).toBe("9.9.9");
+      });
+
+      test("is still an error with a rule for another package", async () => {
+        const { packageDir, env } = await setupHostTarball({ other: { x: "file:./vendor" } });
+        await using proc = spawn({
+          cmd: [bunExe(), "install", "--linker", linker],
+          cwd: packageDir,
+          stdout: "pipe",
+          stderr: "pipe",
+          env,
+        });
+        const [, err, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+        expect(err).toContain('error: failed to read package.json of "x@file:./x" declared by host@./host.tgz: ENOENT');
+        expect(await exists(join(packageDir, "bun.lock"))).toBe(false);
+        expect(exitCode).toBe(1);
+      });
+    });
+
+    // `host` gets the dependencies of the folder that it ships when its tarball is resolved, and only then. A rule for
+    // every package makes the resolver skip that folder. A rule for one package does not.
+    describe("of a file: dependency that a tarball ships with a dependency of its own", () => {
+      const x = { name: "x", version: "1.1.1", dependencies: { y: "file:./y" } };
+      const y = { name: "y", version: "1.0.0" };
+
+      async function removeTheRule(overrides: object) {
+        const shipped = { x, "x/y": y };
+        const { packageDir, packageJson, env } = await setupHostTarball(overrides, shipped);
+        await install(packageDir, env);
+        expect(await versionSeenThrough(packageDir, "host", "x")).toBe("9.9.9");
+
+        await write(packageJson, JSON.stringify({ name: "foo", dependencies: { host: "file:./host.tgz" } }));
+        await rm(join(packageDir, "node_modules"), { recursive: true, force: true });
+        await install(packageDir, env);
+        expect(await versionSeenThrough(packageDir, "host", "x")).toBe("1.1.1");
+        expect(await versionSeenThrough(packageDir, "host", "x", "y")).toBe("1.0.0");
+      }
+      test("is installed with that dependency once a rule for that package only is removed", async () => {
+        await removeTheRule({ host: { x: "file:./vendor" } });
+      });
+      // The last line throws `y is not installed`, until bun.lock is deleted.
+      test.todo("is installed with that dependency once a rule for every package is removed", async () => {
+        await removeTheRule({ x: "file:./vendor" });
+      });
+
+      async function installWithoutY(overrides: object) {
+        const { packageDir, env } = await setupHostTarball(overrides, { x });
+        expect(await install(packageDir, env)).toContain("2 packages installed");
+        expect(await versionSeenThrough(packageDir, "host", "x")).toBe("9.9.9");
+      }
+      test("installs the folder of a rule for every package if the tarball does not ship that dependency", async () => {
+        await installWithoutY({ x: "file:./vendor" });
+      });
+      // `error: failed to read package.json of "y@file:x/y" declared by host@./host.tgz: ENOENT`, and the exit code is 1.
+      test.todo(
+        "installs the folder of a rule for that package only if the tarball does not ship that dependency",
+        async () => {
+          await installWithoutY({ host: { x: "file:./vendor" } });
+        },
+      );
+    });
+
     // Its path is trusted like one that a root `file:` package declares.
     test("outside the project is installed with its own file: dependency", async () => {
       const { packageDir, packageJson, env } = await setupTest();

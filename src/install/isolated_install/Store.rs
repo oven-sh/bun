@@ -3,7 +3,7 @@ use core::fmt;
 
 use bstr::BStr;
 
-use bun_collections::{ArrayHashMap, IdSlice, MultiArrayList};
+use bun_collections::{ArrayHashMap, IdSet, IdSlice, MultiArrayList};
 use bun_semver::String as SemverString;
 use bun_wyhash::Wyhash;
 
@@ -26,6 +26,9 @@ pub struct Store {
     pub(crate) nodes: node::List,
     /// `node_modules/.bun/node_modules` names other than that of the entry's `node_id`.
     pub(crate) hidden_hoist_keys: Vec<entry::DependenciesItem>,
+    /// The `file:` dependencies whose path is inside the package that declares them. The tasks
+    /// read it, because the rule of a dependency is only looked up on the main thread.
+    pub(crate) contained_folder_rows: IdSet<DependencyID>,
 }
 
 impl Drop for Store {

@@ -64,6 +64,10 @@ Changes to this package need no rebuild. Changes to C++ do.
 
 ## Test
 
+`bun test/run.ts` runs every `*.test.ts`, or those that it is given, as in `bun test/run.ts static system`. CI runs them all on x64 and ARM64 for a pull request that changes the tier, or has `[static tests]` in its commit's subject. `main` runs five of them on x64, which fail no build.
+
+Unset `BUN_OPTIONS` before any other test, or a measurement. With an option, a program starts by another path.
+
 All but the first compare with plain Bun only. Times are for 16 cores.
 
 | Command                                                                | Covers                                                                          | Time                   |
@@ -394,7 +398,7 @@ Initialization stops for many reasons: looking for colors, `util.deprecate`, `pr
 
 ### 4. Integration
 
-`bun compile` does not call the tier, and the compiler depends on acorn and `node:vm`. There is no support for macOS, Windows, musl or hardened builds, and no CI.
+`bun compile` does not call the tier, and the compiler depends on acorn and `node:vm`. There is no support for macOS, Windows, musl or hardened builds.
 
 ### Questions to settle first
 

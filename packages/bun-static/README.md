@@ -58,7 +58,7 @@ Where the tiers meet:
 - Each tier has its own `process.argv`, and static code does not see what evaluated code stores in `process.env`. A stream of bytes does not detach the static buffer that it is given to enqueue or to read into.
 - In the engine, a built-in method such as `Map.prototype.get.call` refuses a static collection. C++ code that is given an array
   which the engine has kept may see the length that the engine last saw.
-- Each tier has its own memory of the size of a `Bun.file`.
+- Each tier has its own memory of the size of a `Bun.file`. The stream of one that has grown since may go on to its new end.
 - In a closed program, a built-in object other than a function is another key of a `Map` once it has come back from the engine.
 - The build finds changes to built-ins in moved code by their spelling, and can miss one. Static code then does not see it.
 - The engine sees the fields of an `EventTarget` or an `Event` as they were when it first got it.

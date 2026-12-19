@@ -1298,6 +1298,7 @@ jsdoc/type-that-is-not-ascii.js
 0 144 L FunctionDeclaration 145 161 -
 163 262 L FunctionDeclaration 263 279 -
 281 470 L FunctionDeclaration 471 487 -
+489 678 L FunctionDeclaration 679 695 -
 jsx/comment-after-the-slash-of-a-tag.jsx
 21 25 T JSXAttribute 13 18 -
 51 58 T JSXAttribute 43 48 -

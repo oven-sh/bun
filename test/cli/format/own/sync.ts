@@ -14,6 +14,16 @@ if (!prettierRoot || !oxfmtRoot) {
 }
 const prettier = await import(resolve(prettierRoot, "node_modules/prettier/index.mjs"));
 const oxfmt = resolve(oxfmtRoot, "node_modules/.bin/oxfmt");
+// `bun fmt` prints what oxfmt 0.72.0 prints. In these it follows a later version, see README.md. A `.snap` is only
+// written by the version that it is of.
+const laterOxfmt: Record<string, string> = {
+  "cases/calls/short-name-that-is-not-ascii.ts": "0.75.0",
+  "cases/calls/short-regular-expression-that-is-not-ascii.ts": "0.75.0",
+  "cases/jsdoc/type-that-is-not-ascii.js": "0.75.0",
+  "cases/names/short-argument-that-is-wide.ts": "0.75.0",
+};
+const oxfmtVersion = /\d+\.\d+\.\d+/.exec(Bun.spawnSync([oxfmt, "--version"]).stdout.toString())?.[0];
+const skipped: string[] = [];
 const files = new Map<string, Uint8Array>();
 collect(import.meta.dir, "cases", files, name => name.endsWith(".snap") || name.endsWith(".todo"));
 
@@ -36,5 +46,9 @@ for (const [path, bytes] of files) {
   writeFileSync(join(import.meta.dir, `${name}.prettier.snap`), render(asPrettier));
   // `.todo` means `bun fmt` doesn't print that yet, so it isn't compared.
   const snapshot = join(import.meta.dir, `${name}.snap`);
-  if (asOxfmt.length > 0) writeFileSync(existsSync(`${snapshot}.todo`) ? `${snapshot}.todo` : snapshot, render(asOxfmt));
+  if (asOxfmt.length === 0) continue;
+  const wanted = laterOxfmt[name] ?? "0.72.0";
+  if (oxfmtVersion !== wanted) skipped.push(`${name}.snap (oxfmt ${wanted})`);
+  else writeFileSync(existsSync(`${snapshot}.todo`) ? `${snapshot}.todo` : snapshot, render(asOxfmt));
 }
+if (skipped.length > 0) console.log(`Not written by oxfmt ${oxfmtVersion}:\n${skipped.join("\n")}`);

@@ -26,6 +26,77 @@ someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing(
 someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing(
   !漢字漢字漢字漢字漢字漢字漢字,
 );
+someVeryLongVariableNameForTheAssignmentTarget.someProperty =
+  translateTheThing(漢漢漢漢漢漢漢漢漢漢);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty =
+  translateTheThing(/漢漢漢漢漢漢漢漢漢漢/);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty =
+  translateTheThing(`漢漢漢漢漢漢漢漢漢漢`);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing(
+  a漢漢漢漢漢漢漢漢漢漢,
+);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing(
+  /a漢漢漢漢漢漢漢漢漢漢/,
+);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing(
+  `a漢漢漢漢漢漢漢漢漢漢`,
+);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing(
+  a漢漢漢漢漢漢漢漢漢漢漢漢,
+);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing(
+  /a漢漢漢漢漢漢漢漢漢漢漢漢/,
+);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing(
+  `a漢漢漢漢漢漢漢漢漢漢漢漢`,
+);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing(
+  漢漢漢漢漢漢漢漢漢漢漢漢漢,
+);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing(
+  /漢漢漢漢漢漢漢漢漢漢漢漢漢/,
+);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing(
+  `漢漢漢漢漢漢漢漢漢漢漢漢漢`,
+);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty =
+  translateTheThing(漢漢漢漢漢漢漢漢漢());
+someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing(
+  a漢漢漢漢漢漢漢漢漢(),
+);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing(
+  a漢漢漢漢漢漢漢漢漢漢漢(),
+);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing(
+  漢漢漢漢漢漢漢漢漢漢漢漢(),
+);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty =
+  translateTheThing(éééééééééééééééééééé);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing(
+  ééééééééééééééééééééé,
+);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing(
+  ééééééééééééééééééééééééé,
+);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing(
+  éééééééééééééééééééééééééé,
+);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty =
+  translateTheThing("aaaaaaaaaaaaaaaaaa​​");
+someVeryLongVariableNameForTheAssignmentTarget.someProperty =
+  translateTheThing("aaaaaaaaaaaaaaaaaa­­");
+someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing(
+  "aaaaaaaaaaaaaaaaaaa​",
+);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty =
+  translateTheThing("กักักักักักักักักั");
+someVeryLongVariableNameForTheAssignmentTarget.someProperty =
+  translateTheThing("กักักักักักักักักักั");
+someVeryLongVariableNameForTheAssignmentTarget.someProperty =
+  translateTheThing("aaaaaaaaaaaaaaaaa");
+someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing(
+  "aaaaaaaaaaaaaaaaaaa",
+);
 
 -------------------
 { printWidth: 100 }
@@ -50,5 +121,62 @@ someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing(
 someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing(
   !漢字漢字漢字漢字漢字漢字漢字,
 );
+someVeryLongVariableNameForTheAssignmentTarget.someProperty =
+  translateTheThing(漢漢漢漢漢漢漢漢漢漢);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty =
+  translateTheThing(/漢漢漢漢漢漢漢漢漢漢/);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty =
+  translateTheThing(`漢漢漢漢漢漢漢漢漢漢`);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty =
+  translateTheThing(a漢漢漢漢漢漢漢漢漢漢);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty =
+  translateTheThing(/a漢漢漢漢漢漢漢漢漢漢/);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty =
+  translateTheThing(`a漢漢漢漢漢漢漢漢漢漢`);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty =
+  translateTheThing(a漢漢漢漢漢漢漢漢漢漢漢漢);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty =
+  translateTheThing(/a漢漢漢漢漢漢漢漢漢漢漢漢/);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty =
+  translateTheThing(`a漢漢漢漢漢漢漢漢漢漢漢漢`);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing(
+  漢漢漢漢漢漢漢漢漢漢漢漢漢,
+);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing(
+  /漢漢漢漢漢漢漢漢漢漢漢漢漢/,
+);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing(
+  `漢漢漢漢漢漢漢漢漢漢漢漢漢`,
+);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty =
+  translateTheThing(漢漢漢漢漢漢漢漢漢());
+someVeryLongVariableNameForTheAssignmentTarget.someProperty =
+  translateTheThing(a漢漢漢漢漢漢漢漢漢());
+someVeryLongVariableNameForTheAssignmentTarget.someProperty =
+  translateTheThing(a漢漢漢漢漢漢漢漢漢漢漢());
+someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing(
+  漢漢漢漢漢漢漢漢漢漢漢漢(),
+);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty =
+  translateTheThing(éééééééééééééééééééé);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty =
+  translateTheThing(ééééééééééééééééééééé);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty =
+  translateTheThing(ééééééééééééééééééééééééé);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing(
+  éééééééééééééééééééééééééé,
+);
+someVeryLongVariableNameForTheAssignmentTarget.someProperty =
+  translateTheThing("aaaaaaaaaaaaaaaaaa​​");
+someVeryLongVariableNameForTheAssignmentTarget.someProperty =
+  translateTheThing("aaaaaaaaaaaaaaaaaa­­");
+someVeryLongVariableNameForTheAssignmentTarget.someProperty =
+  translateTheThing("aaaaaaaaaaaaaaaaaaa​");
+someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing("กักักักักักักักักั");
+someVeryLongVariableNameForTheAssignmentTarget.someProperty = translateTheThing("กักักักักักักักักักั");
+someVeryLongVariableNameForTheAssignmentTarget.someProperty =
+  translateTheThing("aaaaaaaaaaaaaaaaa");
+someVeryLongVariableNameForTheAssignmentTarget.someProperty =
+  translateTheThing("aaaaaaaaaaaaaaaaaaa");
 
 ===================== End =====================

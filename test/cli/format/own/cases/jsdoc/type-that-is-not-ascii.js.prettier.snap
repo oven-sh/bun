@@ -22,6 +22,13 @@ function g(a) {}
  */
 function h(a) {}
 
+/**
+ * @param {"ééééééééééééééé"
+ *   | "ééééééééééééééé"
+ *   | "ééééééééééééééé"} a the thing
+ */
+function i(a) {}
+
 --------------------------------
 { jsdoc: true, printWidth: 100 }
 --------------------------------
@@ -45,5 +52,12 @@ function g(a) {}
  *   | "漢漢漢漢漢漢漢漢漢漢漢漢漢漢漢"} a the thing
  */
 function h(a) {}
+
+/**
+ * @param {"ééééééééééééééé"
+ *   | "ééééééééééééééé"
+ *   | "ééééééééééééééé"} a the thing
+ */
+function i(a) {}
 
 ===================== End =====================

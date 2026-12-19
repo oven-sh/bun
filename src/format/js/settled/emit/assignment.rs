@@ -533,9 +533,6 @@ impl<'t> Emitter<'_, 't> {
                 let end = strings::last_index_of_char(text, b'/').unwrap_or(0);
                 is_short(text.get(1..end).unwrap_or_default(), threshold)
             }
-            K::Str if self.flavor == Flavor::Oxfmt => {
-                crate::ir::width::string_width(text) as usize <= threshold
-            }
             K::Str => is_short(text, threshold),
             K::Template => {
                 let raw = text.get(1..text.len().saturating_sub(1));

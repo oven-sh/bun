@@ -275,7 +275,8 @@ impl JsdocFormatter<'_> {
                 let input_has_line_break = strings::contains_char(&formatter_input, b'\n');
                 let type_options = embedded_options(self.format_options, self.wrap_width);
                 match format_type_via_formatter(&formatter_input, &type_options) {
-                    // It's on one line now, and that line is too long.
+                    // It's on one line now, and that line is too long. In UTF-16 units, not columns, as oxfmt counts
+                    // here since 0.75.
                     Some(formatted)
                         if was_multiline
                             && input_has_line_break

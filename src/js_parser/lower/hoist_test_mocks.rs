@@ -1,5 +1,5 @@
-//! `bun test` hoists top-level `vi.mock()`, `jest.mock()` and `vi.hoisted()` above imports, which become `await import()`.
-//! A Vitest test file's imports become `await import()` even without such a call, because one import may mock what the next loads.
+//! `bun test` hoists top-level `vi.mock()`, `jest.mock()` and `vi.hoisted()` above imports, which become `await import.statement()`.
+//! A Vitest test file's imports become that even without such a call, because one import may mock what the next loads.
 
 use bun_alloc::{ArenaVec as BumpVec, ArenaVecExt as _};
 use bun_ast::expr::Data as ExprData;
@@ -322,7 +322,8 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
 
     #[optimize(size)]
     pub(crate) fn lower_import_to_dynamic(&mut self, import: &S::Import, loc: js_ast::Loc) -> Stmt {
-        let record = &self.import_records.items()[import.import_record_index as usize];
+        let record = &mut self.import_records.items_mut()[import.import_record_index as usize];
+        record.flags |= js_ast::ImportRecordFlags::WAS_ORIGINALLY_STATEMENT;
         let (path, path_loc) = (record.path.text, record.range.loc);
         let path = self.new_expr(E::String::init(path), path_loc);
         let namespace = self.new_expr(

@@ -141,6 +141,9 @@ bitflags::bitflags! {
         const WRAP_WITH_TO_ESM = 1 << 12;
         const WRAP_WITH_TO_COMMONJS = 1 << 13;
 
+        /// An import statement that loads behind hoisted mocks. It prints as `import.statement()`.
+        const WAS_ORIGINALLY_STATEMENT = 1 << 14;
+
         /// The linker pointed `path` at another output chunk (a split
         /// `import()` / `require()`): `text` is its path, `pretty` its id; `source_index` is cleared.
         const IMPORTS_CHUNK = 1 << 15;

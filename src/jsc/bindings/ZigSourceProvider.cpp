@@ -4,6 +4,7 @@
 
 #include "ZigSourceProvider.h"
 #include "MimallocWTFMalloc.h"
+#include "ModuleLoader.h"
 
 #include "ZigGlobalObject.h"
 #include "JSCommonJSModule.h"
@@ -165,6 +166,8 @@ Ref<SourceProvider> SourceProvider::create(
     };
 
     auto provider = getProvider();
+    if (Bun::isBunTest && !provider->m_alreadyBundled)
+        provider->setModuleMayCallImportStatement();
 
     provider->m_mayNeverRun = mayNeverRun;
     if (shouldGenerateCodeCoverage && !mayNeverRun)
@@ -273,9 +276,11 @@ extern "C" uint32_t Bun__EncoderStringTable__slotForUTF16(JSC::EncoderStringTabl
 
 // Parses `inputSourceCode` and generates the unlinked code of all of it (nested functions down to `depth`). Null on a
 // parse error. The caller holds the bytecode VM's lock.
-static JSC::UnlinkedCodeBlock* generateUnlinkedCodeForBytecodeCache(JSC::VM& vm, const BunString* sourceProviderURL, const BunString* inputSourceCode, bool isModule, uint32_t depth, bool optimize, JSC::SourceCode& sourceCode, JSC::SourceCodeKey& key)
+static JSC::UnlinkedCodeBlock* generateUnlinkedCodeForBytecodeCache(JSC::VM& vm, const BunString* sourceProviderURL, const BunString* inputSourceCode, bool isModule, uint32_t depth, bool optimize, bool isForThisProcess, JSC::SourceCode& sourceCode, JSC::SourceCodeKey& key)
 {
     sourceCode = JSC::makeSource(inputSourceCode->toWTFString(), toSourceOrigin(sourceProviderURL->toWTFString(), false), JSC::SourceTaintedOrigin::Untainted);
+    if (Bun::isBunTest && isForThisProcess)
+        sourceCode.provider()->setModuleMayCallImportStatement();
     EvalContextType evalContextType = EvalContextType::None;
     JSC::OptimizeBytecode optimizeBytecode = optimize ? JSC::OptimizeBytecode::Yes : JSC::OptimizeBytecode::No;
     ParserError parserError;
@@ -289,13 +294,13 @@ static JSC::UnlinkedCodeBlock* generateUnlinkedCodeForBytecodeCache(JSC::VM& vm,
     return unlinkedCodeBlock;
 }
 
-static bool generateCachedByteCodeFromSourceCode(const BunString* sourceProviderURL, const BunString* inputSourceCode, bool isModule, uint32_t depth, bool optimize, const uint8_t** outputByteCode, size_t* outputByteCodeSize, JSC::CachedBytecode** cachedBytecodePtr, JSC::EncoderStringTable* externalStrings)
+static bool generateCachedByteCodeFromSourceCode(const BunString* sourceProviderURL, const BunString* inputSourceCode, bool isModule, uint32_t depth, bool optimize, bool isForThisProcess, const uint8_t** outputByteCode, size_t* outputByteCodeSize, JSC::CachedBytecode** cachedBytecodePtr, JSC::EncoderStringTable* externalStrings)
 {
     JSC::VM& vm = vmForBytecodeCache();
     JSC::JSLockHolder locker(vm);
     JSC::SourceCode sourceCode;
     JSC::SourceCodeKey key;
-    JSC::UnlinkedCodeBlock* unlinkedCodeBlock = generateUnlinkedCodeForBytecodeCache(vm, sourceProviderURL, inputSourceCode, isModule, depth, optimize, sourceCode, key);
+    JSC::UnlinkedCodeBlock* unlinkedCodeBlock = generateUnlinkedCodeForBytecodeCache(vm, sourceProviderURL, inputSourceCode, isModule, depth, optimize, isForThisProcess, sourceCode, key);
     if (!unlinkedCodeBlock)
         return false;
     if (!externalStrings && Bun::hasStringTooLongForBytecodeCache(vm, sourceCode))
@@ -312,14 +317,14 @@ static bool generateCachedByteCodeFromSourceCode(const BunString* sourceProvider
     return true;
 }
 
-extern "C" bool generateCachedModuleByteCodeFromSourceCode(const BunString* sourceProviderURL, const BunString* inputSourceCode, uint32_t depth, bool optimize, const uint8_t** outputByteCode, size_t* outputByteCodeSize, JSC::CachedBytecode** cachedBytecodePtr, JSC::EncoderStringTable* externalStrings)
+extern "C" bool generateCachedModuleByteCodeFromSourceCode(const BunString* sourceProviderURL, const BunString* inputSourceCode, uint32_t depth, bool optimize, bool isForThisProcess, const uint8_t** outputByteCode, size_t* outputByteCodeSize, JSC::CachedBytecode** cachedBytecodePtr, JSC::EncoderStringTable* externalStrings)
 {
-    return generateCachedByteCodeFromSourceCode(sourceProviderURL, inputSourceCode, true, depth, optimize, outputByteCode, outputByteCodeSize, cachedBytecodePtr, externalStrings);
+    return generateCachedByteCodeFromSourceCode(sourceProviderURL, inputSourceCode, true, depth, optimize, isForThisProcess, outputByteCode, outputByteCodeSize, cachedBytecodePtr, externalStrings);
 }
 
-extern "C" bool generateCachedCommonJSProgramByteCodeFromSourceCode(const BunString* sourceProviderURL, const BunString* inputSourceCode, uint32_t depth, bool optimize, const uint8_t** outputByteCode, size_t* outputByteCodeSize, JSC::CachedBytecode** cachedBytecodePtr, JSC::EncoderStringTable* externalStrings)
+extern "C" bool generateCachedCommonJSProgramByteCodeFromSourceCode(const BunString* sourceProviderURL, const BunString* inputSourceCode, uint32_t depth, bool optimize, bool isForThisProcess, const uint8_t** outputByteCode, size_t* outputByteCodeSize, JSC::CachedBytecode** cachedBytecodePtr, JSC::EncoderStringTable* externalStrings)
 {
-    return generateCachedByteCodeFromSourceCode(sourceProviderURL, inputSourceCode, false, depth, optimize, outputByteCode, outputByteCodeSize, cachedBytecodePtr, externalStrings);
+    return generateCachedByteCodeFromSourceCode(sourceProviderURL, inputSourceCode, false, depth, optimize, isForThisProcess, outputByteCode, outputByteCodeSize, cachedBytecodePtr, externalStrings);
 }
 
 // `bun build --compile --bytecode` with a payload order file (--bytecode-order): one payload for the whole link.
@@ -356,7 +361,7 @@ extern "C" bool Bun__BytecodeLinkEncoder__addModule(JSC::BytecodeLinkEncoder* en
     JSC::JSLockHolder locker(vm);
     JSC::SourceCode sourceCode;
     JSC::SourceCodeKey key;
-    JSC::UnlinkedCodeBlock* unlinkedCodeBlock = generateUnlinkedCodeForBytecodeCache(vm, sourceProviderURL, inputSourceCode, isModule, depth, optimize, sourceCode, key);
+    JSC::UnlinkedCodeBlock* unlinkedCodeBlock = generateUnlinkedCodeForBytecodeCache(vm, sourceProviderURL, inputSourceCode, isModule, depth, optimize, false, sourceCode, key);
     if (!unlinkedCodeBlock)
         return false;
     encoder->addModule(key, unlinkedCodeBlock, sourceCode, names.view());

@@ -96,6 +96,7 @@ unsafe extern "C" {
         input_code: &BunString,
         depth: u32,
         optimize: bool,
+        is_for_this_process: bool,
         output_byte_code: *mut Option<NonNull<u8>>,
         output_byte_code_size: *mut usize,
         cached_bytecode: *mut Option<NonNull<CachedBytecode>>,
@@ -107,6 +108,7 @@ unsafe extern "C" {
         input_code: &BunString,
         depth: u32,
         optimize: bool,
+        is_for_this_process: bool,
         output_byte_code: *mut Option<NonNull<u8>>,
         output_byte_code_size: *mut usize,
         cached_bytecode: *mut Option<NonNull<CachedBytecode>>,
@@ -187,6 +189,12 @@ impl Drop for Generated {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum RunsIn {
+    ThisProcess,
+    BuildOutput,
+}
+
 impl Generated {
     /// `generate` passes the out-params on to C++, which fills them in if it returns true.
     fn new(
@@ -213,6 +221,7 @@ impl Generated {
         source_provider_url: &BunString,
         depth: u32,
         optimize: bool,
+        runs_in: RunsIn,
         external_strings: Option<NonNull<EncoderStringTable>>,
     ) -> Option<Self> {
         let f = match format {
@@ -234,6 +243,7 @@ impl Generated {
                 &source,
                 depth,
                 optimize,
+                runs_in == RunsIn::ThisProcess,
                 bytes,
                 size,
                 handle,
@@ -268,6 +278,7 @@ pub(crate) fn __bun_jsc_generate_cached_bytecode(
         source_provider_url,
         depth,
         optimize,
+        RunsIn::BuildOutput,
         external_strings,
     )?;
     Some(Box::from(&*bytecode))
@@ -275,7 +286,10 @@ pub(crate) fn __bun_jsc_generate_cached_bytecode(
 
 /// For a VM of this process. `depth`: of the functions that are compiled.
 pub fn generate(format: Format, source: &[u8], url: &BunString, depth: u32) -> Option<Box<[u8]>> {
-    __bun_jsc_generate_cached_bytecode(format, source, url, depth, false, None)
+    crate::initialize(crate::InitializeOptions::default());
+    let bytecode =
+        Generated::from_source(format, source, url, depth, false, RunsIn::ThisProcess, None)?;
+    Some(Box::from(&*bytecode))
 }
 
 /// A `JSC::BytecodeLinkEncoder` on the calling thread's bytecode VM; every later call must come from the same thread.

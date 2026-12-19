@@ -4,8 +4,8 @@ use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{Binding, BindingInitializer, Bound, CommonJsVariable, Decl};
 use bun_sema::fold::{Constant, Decisions, FoldedValue};
 use bun_sema::hir::{
-    self, BinOp, Branches, CallId, Chain, ExprId, ExprKind, IdList, ImportEqualsId, ImportPhase,
-    OtherValues,
+    self, BinOp, Branches, CallId, Chain, ExprFlags, ExprId, ExprKind, IdList, ImportEqualsId,
+    ImportPhase, OtherValues,
 };
 use bun_sema::import_sites::{
     ImportSite, ImportSiteKind, ImportSpecifier, JsxImport, OwnRequire, RequireCallForm,
@@ -347,13 +347,17 @@ pub(crate) fn lower_import_call(
     call: ExprId,
     args: IdList<ExprId>,
 ) -> ValueId {
+    let flags = lowering.file.hir.expr_flags(call);
+    lowering.is_import_of_statement = flags.contains(ExprFlags::WRITTEN_FOR_IMPORT_STATEMENT);
     let replaced = lowering.file.hir.replaced_evaluation(call);
-    match replaced.filter(|_| lowering.file.inputs.may_replace_evaluators) {
+    let promise = match replaced.filter(|_| lowering.file.inputs.may_replace_evaluators) {
         Some(replaced) => lowering.lower_in_place_of_evaluation(replaced, &mut |lowering| {
             lower_written_import(lowering, call, args)
         }),
         None => lower_written_import(lowering, call, args),
-    }
+    };
+    lowering.is_import_of_statement = false;
+    promise
 }
 
 /// What `await import("bun")` gives. Nobody but the await takes the promise, so the object is in no promise.
@@ -494,7 +498,8 @@ fn lower_written_import(
                 return lowering.emit_computed_load(load, referrer, name, specifier, candidates);
             }
             lowering.emit_behind_test_of_name(load, name, specifier, &mut |this, is_path_alone| {
-                (this.builder).import_dynamic(specifier, options, referrer, false, is_path_alone)
+                let builder = &mut this.builder;
+                builder.import_dynamic(specifier, options, referrer, false, is_path_alone, false)
             })
         }
         SiteAnswer::Erased => {
@@ -554,10 +559,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             let specifier = to_native(self.file.queries.atom_bytes(specifier)).to_vec();
             let specifier = self.file.intern_bytes(&specifier);
             let specifier = self.builder.string(specifier);
-            let referrer = self.file.module_id();
-            return self
-                .builder
-                .import_dynamic(specifier, options, referrer, false, false);
+            return self.emit_import_by_name(specifier, options, None, KnownOfName::default());
         }
         self.emit_import_through_facade(module, options)
     }
@@ -580,6 +582,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                     referrer,
                     known.all_names_are_known,
                     known.names_no_library_module,
+                    self.is_import_of_statement,
                 );
             }
         };
@@ -602,7 +605,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let module = modules.facade(module).unwrap_or(module);
         let module = self.file.fragment.declare_module(module);
         let referrer = self.file.module_id();
-        self.builder.import_module(module, options, referrer)
+        (self.builder).import_module(module, options, referrer, self.is_import_of_statement)
     }
 
     #[inline]

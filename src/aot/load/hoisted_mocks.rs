@@ -537,6 +537,7 @@ fn write_load(file: &mut FileBuilder, statement: StmtId, import: ImportId, local
     let args = file.list(&[path]);
     let phase = ImportPhase::Evaluation;
     let load = file.expr(ExprKind::ImportCall { args, phase }, start, loc.end);
+    file.add_flags(load, ExprFlags::WRITTEN_FOR_IMPORT_STATEMENT);
     let loaded = file.expr(ExprKind::Await(load), start, loc.end);
     let kind = if local == Atom::NONE {
         StmtKind::Expr(loaded)

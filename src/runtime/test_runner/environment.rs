@@ -273,6 +273,9 @@ fn setup(
         .then(|| Strong::create(teardown, global)))
 }
 
+/// How much longer than the time limit a turn may take while a window closes.
+const CLOSE_GRACE_MS: u32 = 1000;
+
 #[optimize(size)]
 fn teardown(vm: &VirtualMachine, function: &Strong) {
     let global = vm.global();
@@ -293,24 +296,31 @@ fn teardown(vm: &VirtualMachine, function: &Strong) {
             // when it has ended a turn that would never end. Not under a debugger, which can pause the turn. A window that
             // closes a little later than the limit, with nothing to wake the loop up before, is closed in time.
             let timeout = Jest::runner().map_or(0, |runner| runner.default_timeout_ms);
-            let deadline = Timespec::ms_from_now(TimespecMockMode::ForceRealTime, timeout.into());
             let ends_turn = timeout != 0 && !vm.is_inspector_enabled();
+            let timeout_with_grace = timeout.saturating_add(CLOSE_GRACE_MS);
+            // Before the limit starts, so that this time is over whenever the limit has ended a turn.
+            let deadline_with_grace =
+                Timespec::ms_from_now(TimespecMockMode::ForceRealTime, timeout_with_grace.into());
             if ends_turn {
-                const GRACE_MS: u32 = 1000;
-                bun_jsc::cpp::Bun__TestEnvironment__startCloseLimit(
-                    global,
-                    timeout.saturating_add(GRACE_MS),
-                );
+                bun_jsc::cpp::Bun__TestEnvironment__startCloseLimit(global, timeout_with_grace);
             }
-            // The first turn runs even if the time is over before it. The limit ends what the file left behind there, which
-            // would go on in the next file otherwise.
-            let mut has_run_turn = false;
+            // After the limit has started, which can take longer than a short time limit on a busy machine.
+            let deadline = Timespec::ms_from_now(TimespecMockMode::ForceRealTime, timeout.into());
+            // The first turn always runs, and may take as long as the limit lets it. The limit ends what the file left
+            // behind there, which would go on in the next file otherwise.
+            let mut turns = 0u32;
             let waited = vm.event_loop().wait_at_top_level(|| {
-                let is_before_first_turn = !core::mem::replace(&mut has_run_turn, true);
+                let end = match turns {
+                    0 => None,
+                    1 => Some(&deadline_with_grace),
+                    _ => Some(&deadline),
+                };
+                turns = turns.saturating_add(1);
                 promise.status() != js_promise::Status::Pending
                     || (timeout != 0
-                        && !is_before_first_turn
-                        && Timespec::now(TimespecMockMode::ForceRealTime).greater(&deadline))
+                        && end.is_some_and(|end| {
+                            Timespec::now(TimespecMockMode::ForceRealTime).greater(end)
+                        }))
             });
             let has_ended_turn =
                 ends_turn && bun_jsc::cpp::Bun__TestEnvironment__endCloseLimit(global);

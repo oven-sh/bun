@@ -1,0 +1,330 @@
+// Host APIs that packages use while they initialize, or once for each character. Each would otherwise start the engine.
+
+const warnedCodes = new Set();
+/** The engine's modules warn under Node's codes too, and only the first warning counts. */
+const claimsCode = code =>
+  !code.startsWith("DEP0") || (engineLeads ? engine("claimWarning", code) : (tellEngine("claimWarning", code), true));
+Object.assign(HOST["node:util"], {
+  deprecate: function deprecate(f, message, code) {
+    if (typeof f !== "function" || (code !== undefined && typeof code !== "string"))
+      return ($runtimeOnly(), forward(deprecate, undefined, f, message, code));
+    let hasWarned = false;
+    const deprecated = function (...args) {
+      if (!hasWarned && !process.noDeprecation) {
+        hasWarned = true;
+        if (code === undefined || (!warnedCodes.has(code) && claimsCode(code)))
+          $any(process).emitWarning(message, "DeprecationWarning", code);
+        warnedCodes.add(code);
+      }
+      return new.target ? Reflect.construct(f, args, new.target) : callWith(f, this, ...args);
+    };
+    Object.setPrototypeOf(
+      Object.defineProperties(deprecated, { name: { value: "deprecated" }, length: { value: f.length } }),
+      f,
+    );
+    return f.prototype
+      ? Object.defineProperty(deprecated, "prototype", { value: f.prototype, writable: true })
+      : deprecated;
+  },
+  debuglog: function debuglog(section) {
+    let log;
+    return (...args) => (
+      $runtimeOnly(),
+      (log ??= !!process.env.NODE_DEBUG && forward(debuglog, undefined, section)) ? log(...args) : undefined
+    );
+  },
+});
+
+const PROMISIFIED = Symbol.for("nodejs.util.promisify.custom");
+const isFromHost = f => __isStandIn(f);
+__native(isFromHost, f => isBuiltin(f) || $is(f, "host"));
+HOST["node:util.promisify"] = function promisify(original) {
+  // One of the host has a private symbol for its results, which a wrapper may inherit.
+  let base = original;
+  while (typeof base === "function" && !isFromHost(base)) base = Object.getPrototypeOf(base);
+  const isOurs =
+    typeof original === "function" &&
+    (typeof base !== "function" || base === Function.prototype || !!base.$$takesCallback);
+  const custom = isOurs && original[PROMISIFIED];
+  if (typeof (custom || original) !== "function" || (!isOurs && engineLeads))
+    return ($runtimeOnly(), forward(promisify, undefined, original));
+  let real;
+  const f =
+    custom ||
+    // A method, since a prototype would lead a context of node:vm to this realm.
+    {
+      fn(...args) {
+        if (!isOurs) return ($runtimeOnly(), $call((real ??= forward(promisify, undefined, original)), this, ...args));
+        return new Promise(
+          (resolve, reject) =>
+            void $call(original, this, ...args, (error, value) => (error ? reject(error) : resolve(value))),
+        );
+      },
+    }.fn;
+  Object.defineProperty(f, PROMISIFIED, { value: f, configurable: true });
+  if (custom) return f;
+  if (!isOurs)
+    return Object.defineProperties(f, { name: { value: original.name }, length: { value: original.length } });
+  return Object.defineProperties(
+    Object.setPrototypeOf(f, Object.getPrototypeOf(original)),
+    Object.getOwnPropertyDescriptors(original),
+  );
+};
+HOST["node:util.promisify"].custom = PROMISIFIED;
+
+const makeSlot = (o, makeReal) => Object.defineProperty(o, "$$makeReal", { value: makeReal });
+__native(makeSlot, (o, makeReal) => ((o.$$makeReal = makeReal), o));
+
+// What runtime/modules.cjs needs.
+const twins = [];
+const markTwin = (o, module, path) =>
+  __watch(Object.defineProperties(o, { $$twinIn: { value: module }, $$twinAt: { value: path } }));
+__native(
+  markTwin,
+  (o, module, path) => void ((o.$$twinIn = `${module}`), (o.$$twinAt = `${path}`), $c_dyn_watch(objectOnly(o))),
+);
+Object.assign(__annotations, {
+  twin: (o, module, path) => void (markTwin(o, module, path), twins.push(o)),
+  realm: () => globalThis,
+  symbol: symbolOfModule,
+  engineModule: name => ($runtimeOnly(), engine("module", name)),
+  engineCall: (...args) => ($runtimeOnly(), engine("callMember", ...args)),
+  engineError: (...args) => ($runtimeOnly(), engine("makeError", ...args)),
+  hasContext: () => __mentions.context && engineLeads && inCurrentContext(markTwin) !== markTwin,
+  isStandardOutput: x => x === process.stdout || x === process.stderr || !!x._isStdio,
+});
+
+// A hash that may be used as a stream keeps its first input, so that the engine can take it over.
+
+const MAX_KEPT_INPUT = 1 << 16;
+function prepareForEngine(hash, create, name, key) {
+  if (!__sharesHashes) return hash;
+  const secret = key && resized(key, key.length);
+  hash.$$input = "";
+  return makeSlot(hash, function () {
+    const real = forward(create, undefined, name, secret).update(this.$$input, "latin1");
+    if (this.$$finished) real.digest();
+    for (const type of $hasOwn(this, "_events") ? EventEmitter.prototype.eventNames.call(this) : [])
+      for (const f of this.rawListeners(type)) real.on(type, f);
+    for (const key of ["_events", "_eventsCount"]) delete this[key];
+    return ($c_dyn_set_prototype(objectOnly(this), real), real);
+  });
+}
+function hasMovedToEngine(hash, bytes) {
+  if (!__sharesHashes || hash.$$real || !bytes) return !!hash.$$real;
+  if (textOnly(hash.$$input).length + bytes.length > MAX_KEPT_INPUT) return true;
+  return ((hash.$$input += $c_bytes_text(bytes, 0, bytes.length, 0)), false);
+}
+const keepsInputOfHashes = () => __sharesHashes;
+
+// AsyncLocalStorage. The engine has the contexts, and only `disable` changes one, so the handle of each remembers its stores.
+
+let disablings = 0;
+HOST["node:async_hooks.AsyncLocalStorage"] = function Storage(options) {
+  if (new.target === Storage && options === undefined) return makeSlot(this, () => engine("new", Storage));
+  return ($runtimeOnly(), new.target ? engine("construct", new.target, Storage, options) : forward(Storage, undefined));
+};
+addUnlisted("node:async_hooks.AsyncLocalStorage.prototype", "getStore", function getStore() {
+  if (($runtimeOnly(), !$is(this, "object") || !$hasOwn(this, "$$makeReal"))) return forward(getStore, this);
+  const id = this.$$real ? $c_host_context() : 0;
+  if (!id) return;
+  const context = handleFor(id, false);
+  if (context.$$disablings !== disablings) [context.$$disablings, context.$$stores] = [disablings, $any([])];
+  const stores = listOnly(context.$$stores);
+  for (let i = 0; i < stores.length; i += 2) if (stores[i] === this) return stores[i + 1];
+  const store = forward(getStore, this);
+  if (stores.length < 64) ($push(stores, this), $push(stores, store));
+  return store;
+});
+addUnlisted("node:async_hooks.AsyncLocalStorage.prototype", "disable", function disable() {
+  ($runtimeOnly(), disablings++, $c_dyn_disabled_storage(), forward(disable, this));
+});
+
+const currentContext = () => ($c_host_context() ? handleFor($c_host_context(), false) : undefined);
+const enterContext = context => $c_host_enter(context ? context.$$id | 0 : 0);
+const { getStore } = HOST["node:async_hooks.AsyncLocalStorage.prototype"];
+// The callback and its result stay on this side.
+addUnlisted("node:async_hooks.AsyncLocalStorage.prototype", "run", function run(store, f, ...args) {
+  if (($runtimeOnly(), disablings || typeof f !== "function" || !$is(this, "object") || !$hasOwn(this, "$$makeReal")))
+    return forward(run, this, store, f, ...args);
+  const [outer, before] = [currentContext(), $call(getStore, this)];
+  if (Object.is(before, store)) return f(...args);
+  engine("enterWith", this, store);
+  const [inner, stores] = [currentContext(), $any([this, store])];
+  for (let known = listOnly(outer?.$$stores ?? []), i = 0; i < known.length; i += 2)
+    if (known[i] !== this) stores.push(known[i], known[i + 1]);
+  [inner.$$disablings, inner.$$stores] = [0, stores];
+  try {
+    return f(...args);
+  } finally {
+    currentContext() === inner && !disablings ? enterContext(outer) : engine("enterWith", this, before);
+  }
+});
+addUnlisted("node:async_hooks.AsyncResource", "bind", function bind(f, type, self) {
+  if (($runtimeOnly(), typeof f !== "function" || type !== undefined || self !== undefined))
+    return forward(bind, this, f, type, self);
+  const context = currentContext();
+  const bound = function (...args) {
+    const outer = currentContext();
+    try {
+      return (enterContext(context), $call(f, this, ...args));
+    } finally {
+      enterContext(outer);
+    }
+  };
+  $c_dyn_put(bound, "length", f.length, UNLISTED | READ_ONLY);
+  return ($c_dyn_put(bound, "name", "bound", UNLISTED | READ_ONLY), bound);
+});
+
+// Questions that the engine would copy a whole graph of objects for.
+
+/** Undefined if it meets anything but plain data. It runs none of the program's code. */
+function isSameData(a, b, depth) {
+  "use shared";
+  if (Object.is(a, b)) return true;
+  if (!$is(a, "object") || !$is(b, "object")) return false;
+  if (depth > 40 || !isLiteral(a) || !isLiteral(b)) return;
+  if ($is(a, "array") !== $is(b, "array") || ($is(a, "array") && a.length !== b.length)) return false;
+  const keys = $c_dyn_keys(a, WITH_NAMES | WITH_SYMBOLS);
+  if (keys.length !== $c_dyn_keys(b, WITH_NAMES | WITH_SYMBOLS).length) return false;
+  if (["constructor", Symbol.toStringTag].some(key => $hasOwn(a, key) || $hasOwn(b, key))) return;
+  for (const key of keys) {
+    const flags = $c_dyn_flags(a, key) | $c_dyn_flags(b, key);
+    const isSame = flags & UNLISTED ? false : flags & ACCESSOR ? undefined : isSameData(a[key], b[key], depth + 1);
+    if (!isSame) return isSame;
+  }
+  return true;
+}
+HOST["node:util.isDeepStrictEqual"] = function isDeepStrictEqual(a, b, options) {
+  $runtimeOnly();
+  return (
+    (options ? undefined : isSameData($any(a), $any(b), 0)) ?? !!forward(isDeepStrictEqual, undefined, a, b, options)
+  );
+};
+HOST["node:util.types"].isProxy = function test(x) {
+  return (
+    $runtimeOnly(),
+    $is(x, "host") ? !!forward(test, undefined, x) : isProxy(x) && x !== environment && !$hasOwn(x, "$$primitive")
+  );
+};
+function isLiteral(x) {
+  "use shared";
+  if (typeof x !== "object" || !isOrdinaryData(x)) return false;
+  if ($is(x, "indexed")) return $is(x, "array") && $prototypeOf(x) === Array.prototype;
+  return (
+    $prototypeOf(x) === Object.prototype &&
+    (x.$$time ?? x.$$pattern ?? x.$$error ?? x.$$primitive ?? x.$$handled ?? x.$$bytes ?? x.$$view) === undefined &&
+    !isMap(x) &&
+    !isSet(x)
+  );
+}
+for (const kind of "RegExp Date Promise NativeError BoxedPrimitive StringObject NumberObject BooleanObject BigIntObject SymbolObject ArrayBuffer AnyArrayBuffer SharedArrayBuffer ArrayBufferView DataView WeakMap WeakSet".split(
+  " ",
+))
+  HOST["node:util.types"][`is${kind}`] ??= function test(x) {
+    return ($runtimeOnly(), $is(x, "object") && !isLiteral(x) && !!forward(test, undefined, x));
+  };
+for (const [value, test] of Object.entries(HOST["node:util.types"])) Object.defineProperty(test, "name", { value });
+
+// Intl
+
+HOST["Intl.Segmenter"] = function Segmenter(locales, options) {
+  return segmentsGraphemes(locales, options)
+    ? makeSlot(this, () => engine("new", Segmenter, locales))
+    : ($runtimeOnly(), engine("construct", this.constructor, Segmenter, locales, options));
+};
+class Segments {
+  #items;
+  #more;
+  constructor(input) {
+    const items = (this.#items = newSegments());
+    this.#more = fillGraphemes(items, input);
+  }
+  containing(at) {
+    return segmentAt(this.#items, this.#more, at);
+  }
+  [Symbol.iterator]() {
+    return this.#more ? new SegmentSteps(this.#items, this.#more) : this.#items.values();
+  }
+}
+delete Segments.prototype.constructor;
+let hasGraphemes = false;
+HOST["Intl.Segmenter.prototype"] = {
+  segment: function segment(given) {
+    const input = ($runtimeOnly(), `${given}`);
+    // The engine has to do it without ICU's data.
+    if (!hasGraphemes && $c_str_is_wide(input) && !(hasGraphemes = !!$c_str_graphemes(input, 0, 1)))
+      return forward(segment, this, input);
+    return new Segments(input);
+  },
+};
+HOST["Intl.Collator"] = function Collator(locale, options) {
+  const how = collation(locale, options);
+  if (!new.target) return new Collator(locale, options);
+  if (how === undefined) return ($runtimeOnly(), engine("construct", new.target, Collator, locale, options));
+  const kept = { numeric: options?.numeric, sensitivity: options?.sensitivity };
+  setComparer(this, (a, b) => collate(`${a}`, `${b}`, how));
+  makeSlot(this, () => engine("new", Collator, locale, kept));
+};
+const setComparer = (o, f) => Object.defineProperty(o, "$$comparer", { value: f });
+__native(setComparer, (o, f) => void (o.$$comparer = f));
+addMembers("Intl.Collator.prototype", {
+  get compare() {
+    return this.$$comparer ?? badReceiver();
+  },
+});
+
+// structuredClone
+
+const [{ get: MAP_GET, set: MAP_SET, forEach: MAP_WALK }, { forEach: SET_WALK }] = [
+  FIRST_METHODS.Map,
+  FIRST_METHODS.Set,
+];
+const hasSlotsOfBuiltin = x =>
+  $hasOwn(x, "$$keys") ||
+  $hasOwn(x, "$$error") ||
+  $hasOwn(x, "$$pattern") ||
+  $hasOwn(x, "$$bytes") ||
+  $hasOwn(x, "$$time");
+/** Returns `copies` itself if it meets anything but plain data. It runs none of the program's code. */
+function cloneOf(x, copies, depth) {
+  "use shared";
+  if (!$is(x, "object")) return typeof x === "symbol" ? copies : x;
+  const known = $call(MAP_GET, copies, x);
+  if (known) return known;
+  // Bun refuses what is a little deeper.
+  if (typeof x === "function" || !isOrdinaryData(x) || depth > 39990) return copies;
+  let base = $prototypeOf(x);
+  while (base && base !== Object.prototype && isOrdinaryData(base) && !$hasOwn(base, Symbol.toStringTag))
+    base = $prototypeOf(base);
+  const isCollection =
+    (base === Map.prototype || base === Set.prototype) &&
+    $prototypeOf(x) === base &&
+    (isMap(x) || isSet(x)) &&
+    $c_dyn_first_key(x) === undefined;
+  const isRecord =
+    $is(x, "array") || (!$is(x, "indexed") && (base ? base === Object.prototype : !hasSlotsOfBuiltin(x)));
+  if (!isCollection && !isRecord && !$hasOwn(x, "$$time")) return copies;
+  const out = $any(
+    isRecord ? ($is(x, "array") ? [] : {}) : !isCollection ? new Date(+x.$$time) : isMap(x) ? new Map() : new Set(),
+  );
+  let isPlain = !!$call(MAP_SET, copies, x, out);
+  const inner = value => {
+    const copy = isPlain && cloneOf(value, copies, depth + 1);
+    return copy === copies ? (isPlain = false) : copy;
+  };
+  if (isCollection)
+    isMap(x)
+      ? $call(MAP_WALK, x, (value, key) => $call(MAP_SET, out, inner(key), inner(value)))
+      : $call(SET_WALK, x, value => $call(SET_ADD, out, inner(value)));
+  if (isRecord)
+    for (const key of listOnly($c_dyn_keys(x, WITH_NAMES)))
+      $c_dyn_flags(x, key) & ACCESSOR ? (isPlain = false) : $define(out, key, inner(x[key]));
+  if ($is(x, "array")) out.length = x.length;
+  return isPlain ? out : copies;
+}
+HOST.structuredClone = (...args) => {
+  const copies = $any(new Map());
+  const copy = args.length === 1 ? cloneOf($any(args[0]), copies, 0) : copies;
+  return copy === copies ? forward(structuredClone, undefined, ...args) : copy;
+};

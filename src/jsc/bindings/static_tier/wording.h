@@ -1,0 +1,149 @@
+// clang-format off
+// The messages of errors, as JavaScriptCore words them.
+
+// Not makeString, since the first use of Bun's allocator takes a third more memory than a small program has.
+static P joined_views(std::initializer_list<StringView> parts) {
+  u64 length = 0, at = 0;
+  B is_wide = false;
+  for (auto part : parts) length += part.length(), is_wide |= !part.is8Bit() && !WTF::charactersAreAllLatin1(part.span16());
+  P out = str_new(length, is_wide);
+  for (auto part : parts)
+    if (!is_wide && part.is8Bit()) copy_bytes(DATA(out) + at, (P)part.span8().data(), part.length()), at += part.length();
+    else for (char16_t c : part.codeUnits()) is_wide ? ((u16*)DATA(out))[at++] = c : DATA(out)[at++] = c;
+  return out;
+}
+template<typename... Parts> INLINE P joined(Parts... parts) { return joined_views({ StringView(parts)... }); }
+
+// As in src/wording.ts: what a quoted expression is, and the last character of a message, which says how to add that.
+enum { SITE_PLAIN, SITE_CALL, SITE_TAIL_CALL, SITE_NEW, SITE_SPREAD, SITE_KEY, SITE_UPDATE, SITE_IMPLIED_SUPER };
+enum { QUOTES_ACCESS = 1, QUOTES_CALLEE, QUOTES_CALLER, QUOTES_CALLBACK, QUOTES_IN, QUOTES_ITERABLE, QUOTES_CLASS, QUOTES_APPLIED, QUOTES_NOTHING };
+struct Quote { StringView text; u32 site; };
+struct QuoteRow { u32 key, from, site : 3, length : 29; };
+static StringView noted_view(const u8* text, u32 from, u32 length, B is_wide) {
+  return is_wide ? StringView(std::span((const char16_t*)text + from, length)) : StringView(std::span((const Latin1Character*)text + from, length));
+}
+// What the innermost frame of the program is evaluating. In the engine, one that has made a tail call is gone.
+static Quote current_quote(B is_in_callee) {
+  const u32* table = (const u32*)(notes + program.quotes);
+  std::span rows { (const QuoteRow*)(table + 2), table[0] };
+  std::optional<Quote> found;
+  auto offer = [&](Quote quote) { if (!found && !(is_in_callee && quote.site == SITE_TAIL_CALL)) found = quote; };
+  each_return(32, [&](u32 pc, u64) {
+    if (found) return;
+    static struct { u32 pc, first, count; } recent[32];
+    auto& known = recent[pc * 0x9e3779b1 >> 27];
+    if (known.pc != pc) if (auto same = std::ranges::equal_range(rows, pc, {}, &QuoteRow::key); true) known = { pc, same.begin() - rows.begin(), same.size() };
+    if (!program.parts) for (auto& row : rows.subspan(known.first, known.count)) offer({ noted_view((const u8*)(rows.data() + rows.size()), row.from, row.length, table[1]), row.site });
+    else if (is_in_part(pc) && parts.source) {
+      // A note is found by reading all that come before it in its function.
+      static struct { u32 pc, from, length, site; } last;
+      if (last.pc != pc) if (CallNote note(pc); true) use_note(pc), last = { pc, note.from, note.length, note.site };
+      offer({ noted_view(notes + parts.source, last.from, last.length, parts.is_source_wide), last.site });
+    }
+  });
+  return found.value_or(Quote {});
+}
+static P quoted_text(void) { return as_written(str_of(current_quote(false).text)); }
+// Or null. Like the engine, this counts parentheses in strings too.
+static StringView callee_in(StringView call) {
+  if (!call.endsWith(')')) return {};
+  for (u32 at = call.length(), depth = 0; --at;)
+    if (!(depth += (call[at] == ')') - (call[at] == '('))) return call.left(at - 2 * call.left(at).endsWith("?."_s));
+  return {};
+}
+static P worded(StringView form, StringView value, B is_instance, B quotes) {
+  u32 how = form[form.length() - 1];
+  auto [text, site] = current_quote(how != QUOTES_ACCESS && how != QUOTES_CALLEE && how != QUOTES_APPLIED);
+  StringView start = form[0] ? ""_s : value, rest = form.left(form.length() - 1).substring(!form[0]), callee;
+  if ((site == SITE_CALL || site == SITE_TAIL_CALL) && how != QUOTES_CALLER) callee = callee_in(text);
+  if (site == SITE_IMPLIED_SUPER) text = "super(...args)"_s;
+  if (rest == " is not an object"_s) {
+    if (site == SITE_SPREAD) return joined("Spread syntax requires ...iterable not be null or undefined"_s);
+    if (site == SITE_UPDATE) return joined("Cannot access property of undefined or null"_s);
+    if (site == SITE_KEY) return text.isEmpty() ? joined("Cannot destructure null or undefined value"_s) : joined("Cannot destructure property '"_s, text, "' from null or undefined value"_s);
+  }
+  if (how == QUOTES_ITERABLE) return joined(site == SITE_SPREAD ? "Spread syntax requires ...iterable[Symbol.iterator] to be a function"_s : site == SITE_NEW ? "Type error"_s : rest);
+  B is_applied = how == QUOTES_APPLIED && (callee.endsWith(".call"_s) || callee.endsWith(".apply"_s)) && !callee.startsWith("Function.prototype."_s);
+  quotes = quotes || rest == " is not a function"_s || rest.endsWith(" is not a constructor"_s);
+  if (!quotes || how == QUOTES_NOTHING || text.isEmpty() || (how == QUOTES_CALLBACK && site != SITE_PLAIN) || (how == QUOTES_APPLIED && !is_applied)) return joined(start, rest);
+  if (how == QUOTES_CALLEE || how == QUOTES_CALLBACK || (is_applied && !form[0])) {
+    if (!(callee = callee_in(text))) return joined(start, rest, " (near '..."_s, text, "...')"_s);
+    return joined(callee, " is not a function. (In '"_s, text, "', '"_s, callee, "' is "_s, is_instance ? "an instance of "_s : ""_s, !is_instance && value.startsWith("Symbol("_s) ? "a Symbol"_s : value, ")"_s);
+  }
+  if (how == QUOTES_IN || how == QUOTES_CLASS) {
+    StringView word = how == QUOTES_IN ? "in"_s : "instanceof"_s;
+    if (size_t at = text.find(word); at != notFound && at == text.reverseFind(word))
+      return joined(text.substring(at + word.length() + 1), how == QUOTES_IN ? rest : rest.substring(1), how == QUOTES_IN ? ""_s : "."_s, " (evaluating '"_s, text, "')"_s);
+  }
+  return joined(start, rest, " (evaluating '"_s, how == QUOTES_ACCESS && callee ? callee : text, "')"_s);
+}
+// A NUL at the start of `form` stands for `value`.
+static P word_error(P form, P value, u64 is_instance, u64 quotes) {
+  return !LEN(form) || str_code(form, LEN(form) - 1) > QUOTES_NOTHING ? (form) : as_written(worded(view_of(form), view_of(value), is_instance, quotes));
+}
+
+// Why a text is no JSON. This follows LiteralParser, which cannot run without a VM.
+struct JSONChecker {
+  enum { FAILED = -1, END = -2, STRING = -3, VALUE = -4, NAME = -5 };
+  StringView text;
+  u32 at = 0, start = 0;
+  P problem = 0;
+  i32 peek() { return at < text.length() ? text[at] : END; }
+  B eat(std::string_view any) { return peek() > 0 && peek() < 128 && any.contains((char)peek()) && ++at; }
+  B digits() { u32 from = at; while (eat("0123456789")) {} return at > from; }
+  template<typename... Parts> i32 fail(Parts... parts) { return problem = problem ?: joined("JSON Parse error: "_s, parts...), FAILED; }
+  i32 string() {
+    while (!eat("\"")) {
+      if (peek() < 32) return fail("Unterminated string"_s);
+      if (text[at++] != '\\' || eat("\"\\/bfnrt")) continue;
+      if (peek() == END) return fail("Unterminated string"_s);
+      if (!eat("u")) return fail("Invalid escape character "_s, text.substring(at, 1));
+      if (text.length() - at < 4) return fail("\\u must be followed by 4 hex digits"_s);
+      for (u32 n = 0; n < 4; n++) if (!isASCIIHexDigit(text[at + n])) return fail("\"\\"_s, text.substring(at - 1, 5), "\" is not a valid unicode escape"_s);
+    }
+    return STRING;
+  }
+  i32 number() {
+    if (eat("-"), !eat("0") && !digits()) return fail("Invalid number"_s);
+    if (eat(".") && !digits()) return fail("Invalid digits after decimal point"_s);
+    u32 end = at;
+    return at = !eat("eE") || (eat("+-"), digits()) ? at : end, VALUE;
+  }
+  i32 next() {
+    while (eat(" \t\r\n")) {}
+    i32 c = (start = at, peek());
+    if (c == END || eat("[]{}(),:.=;")) return c;
+    if (eat("\"")) return string();
+    if (c == '-' || isASCIIDigit(c)) return number();
+    for (StringView word : { "true"_s, "false"_s, "null"_s }) if (text.substring(at).startsWith(word)) return at += word.length(), VALUE;
+    while (isASCIIAlphanumeric(peek()) || peek() == '_' || peek() == '$' || (at > start && peek() >> 1 == 0x1006)) at++;
+    return at > start ? NAME : c == '\'' ? fail("Single quotes (') are not allowed in JSON"_s) : fail("Unrecognized token '"_s, text.substring(at, 1), "'"_s);
+  }
+  i32 check() {
+    WTF::Vector<char, 256> ends;
+    for (i32 token = next();;) {
+      if (token == '[' || token == '{') {
+        ends.append(token + 2);
+        if ((token = next()) != ends.last() && ends.last() == ']') continue;
+        if (token != ends.last() && token != STRING) return fail("Expected '}'"_s);
+        if (token == STRING) goto member;
+        ends.removeLast();
+      } else if (token == NAME) return fail("Unexpected identifier \""_s, text.substring(start, std::min(at - start, 200u)), at - start > 200 ? "...\""_s : "\""_s);
+      else if (token != STRING && token != VALUE) return token == END ? fail("Unexpected EOF"_s) : fail("Unexpected token '"_s, text.substring(start, 1), "'"_s);
+      for (; token = next(), token != ',' || ends.isEmpty(); ends.removeLast()) {
+        if (ends.isEmpty()) return fail("Unable to parse JSON string"_s);
+        if (token != ends.last()) return fail(ends.last() == ']' ? "Expected ']'"_s : "Expected '}'"_s);
+      }
+      if ((token = next()) == ']' && ends.last() == ']') return fail("Unexpected comma at the end of array expression"_s);
+      if (ends.last() == ']') continue;
+      if (token != STRING) return fail("Property name must be a string literal"_s);
+    member:
+      if (next() != ':') return fail("Expected ':' before value in object property definition"_s);
+      token = next();
+    }
+  }
+};
+static P json_problem(P text) {
+  JSONChecker checker { view_of(text) };
+  return checker.check(), checker.problem;
+}

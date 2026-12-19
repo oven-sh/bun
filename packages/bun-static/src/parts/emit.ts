@@ -1,0 +1,3523 @@
+// Register code to the lines that AOTStaticCode.cpp reads. Most code runs rarely, and is a call of static_tier/parts.h for each operation.
+
+import { STRING_TAG } from "../image";
+import { IDLE_SLOTS, isKeep, type Reg } from "../lower";
+import { EXOTIC, INFO, IRREGULAR, KIND, nameAfter, TAG } from "../open/image";
+import { FUNCTIONS, RUNTIME, sanitized, SHORTCUTS } from "../runtime";
+import { HIDDEN, type Node } from "../scope";
+import { reversePostorder, type RegInstr } from "../ssa";
+import { BITWISE, TYPEOF } from "../types";
+import {
+  annotations,
+  fieldAt,
+  headerOf,
+  isWithin,
+  structIn,
+  structsById,
+  structsByKey,
+  typeOfStruct,
+  usableField,
+  type Field,
+  type Struct,
+} from "./annotations";
+import { findAppends, type Appends } from "./appends";
+import { Claims } from "./audit";
+import { CENSUS, Census } from "./census";
+import { FICKLE, isChaotic } from "./chaos";
+import { DOUBTS, type Doubt } from "./doubts";
+import { Ledger, type Copy } from "./drops";
+import { calls, isOnlyUsed, isReturnedAtOnce, readsEmptyList, readsList, readsObject, type Use } from "./escape";
+import { KINDS as KINDS_OF_FACTS, MAY, mayOfType, UNKNOWN, type Known } from "./facts";
+import {
+  ANY,
+  BIGINT,
+  BOOL,
+  INT,
+  INTEGER,
+  isUnary,
+  NUMBER,
+  OBJECT,
+  OTHER,
+  STRING,
+  typeOf,
+  within,
+  WORD,
+  type Block,
+  type Flow,
+} from "./flow";
+import {
+  FOR_SINKS,
+  IS_UNSEALED,
+  isAwaitedAtOnce,
+  isAwaitedMethod,
+  isDelegatedTo,
+  isIteratedAtOnce,
+  TAKES_ITEM,
+  variantOf,
+} from "./futures";
+import { NOT_TAKEN, SELDOM, UNUSED } from "./groups";
+import { replacesWith, spreadOf, testOf } from "./idioms";
+import { costOf, isFormula, isLoopHead, type Cost } from "./inlining";
+import type { IrInstr } from "./ir";
+import { flagsOf, IS_ASYNC, IS_ROOT } from "./ir";
+import type { Scan } from "./loops";
+import { CAPTURES, HOLE, idOf, Link } from "./lower";
+import { CARDS, CONTENTS, LAYOUTS, optimize, RECHECK } from "./optimize";
+import { FIRST_FUNCTION, FOR_CALLER, INITIALIZER, RESUME, type Callee } from "./outline";
+import { boxesOf, FINDS_DANGLING, NO_PLAN, ownedStub, type Depth, type Plan, type Site } from "./owned";
+import { guessed, guessedAs, guessedWith, guessedWithKeys, isWholeLiteral, mayBePacked } from "./packing";
+import {
+  FINDS_CLOSURE,
+  HAS_MOVED,
+  IS_ABSENT,
+  IS_ELSEWHERE,
+  IS_OWN,
+  IS_PACKED,
+  OF_ARRAY,
+  OF_LIST,
+  OF_OBJECT,
+  OF_OTHER,
+  OF_STRING,
+  RUNS_CODE,
+  type Facts,
+  type Profile,
+} from "./profile";
+import {
+  factOf,
+  isPlainList,
+  NULLISH,
+  onlyFunction,
+  provenKinds,
+  provenTags,
+  runsNoCode,
+  SMALL as SPECIAL,
+} from "./proven";
+import { fieldsOf, findScalars, isCopy, isLiteral, keyReadBy, keysOf, returnsLiteral, type Key } from "./scalars";
+import { claimOf } from "./shapes";
+import { MAX_FRAME, MAX_FRAMED, Storage, WHOLE } from "./storage";
+
+import { commonKinds, SEEN } from "./seen";
+
+import { WALKS } from "./sealed";
+
+/** The number of a line. */
+type Line = number;
+/** Any value, a boolean, an integer or a double. */
+type Rep = "V" | "B" | "I" | "D";
+/** Without a line, it is the constant. */
+interface Value {
+  type: number;
+  rep: Rep;
+  line?: Line;
+  constant?: any;
+  /** What the profile expects of this operand, as bits of SEEN. */
+  seen?: number;
+  /** What is proven of it. */
+  known?: Known;
+  /** The function of a closure that is on the stack. */
+  lent?: number;
+  /** That of any closure which has just been made. */
+  closes?: number;
+  /** Its line is room in the frame, which is only filled where that is needed. */
+  unmade?: { parts: Value[]; keys?: string[]; struct?: Struct; fill(): void };
+}
+/** The variables that may stand for an object. See scalars.ts. */
+interface Scalars {
+  flag: number;
+  variables: Map<Key, number>;
+  isUsed: boolean;
+}
+type Need = (condition: Line) => void;
+type Operand = Value | Line | "-";
+export interface Surroundings {
+  /** How a line spells the address of a Link. */
+  link(name: string, group: number): string;
+  /** An id is too long for the back end. */
+  numberOf(id: number): number;
+  profile?: Profile;
+  /** If it is short. */
+  otherFunction(id: number): Flow | undefined;
+  sourceOf(id: number): { callee?: Callee; ignoresSelf: boolean; makesCalls: boolean; classNode: boolean } | undefined;
+  planOf(id: number, depth: Depth): Plan;
+  /** The id of a copy that makes its result in the region, or the same one. */
+  variantOf(id: number, depth: Depth): number;
+  /** Without a profile, whether all of it is taken to be hot. */
+  isHot: boolean;
+  /** Count how often each block runs. */
+  records: boolean;
+  /** Whether node:vm may have to stop this code, which it does through the limit of the stack. */
+  stops: boolean;
+  /** The system library is not stopped, but its handlers let the exception pass too. */
+  passesStops: boolean;
+  checks: boolean;
+  without: string[];
+}
+/** The function whose instructions are being emitted, which may be inlined in another. */
+interface Body {
+  flow: Flow;
+  /** How often each block ran here, in the run that it ran most in. */
+  counts?: number[];
+  totals?: ArrayLike<number>;
+  groups?: number[];
+  labels: Map<Block, number>;
+  variables: Map<Reg, number>;
+  /** What the current block has set or loaded, and what the first one has set for good. */
+  values: Map<Reg, Value>;
+  fixed?: Map<Reg, Value>;
+  unmade?: Map<Reg, Value>;
+  scalars?: Map<Reg, Scalars>;
+  /** Those for the result of the current call. */
+  result?: Scalars;
+  slots?: Map<Reg, number>;
+  storage?: Storage;
+  copy?: Copy;
+  /** What is left to do for the instructions of idioms. */
+  fused?: Map<RegInstr, () => Value | undefined>;
+  /** With where the frame has the string of each variable. */
+  appends?: Appends & { slots: Map<Reg, Line> };
+  /** The call whose result this is inlined for, if that is owned, and whether it may use the region. */
+  owner?: { site: Site; takes: boolean };
+
+  /** By the register of the method. Unless its read `isLeft` to the call, that has a hole for a standard receiver. */
+  methods: Map<Reg, { code: string; key: Value; isLeft: boolean; receiver?: Known }>;
+  /** The operands are the callee, "this" and the arguments. The rest are labels and a variable. */
+  call?: { outer: Body; operands: Value[]; handler?: number; done: number; result: number; rep: Rep; taker: Taker };
+}
+/** What gets the result of an inlined function. */
+interface Taker {
+  /** Whether it only uses that in this way. */
+  accepts(use: Use): boolean;
+  /** Of flatMap: its array, and the label of its next round. */
+  out?: Line;
+  step?: number;
+  scalars?: Scalars;
+}
+
+/** The name of a function, by which a fuzzer sees that its checkers are alive. */
+const PLANTED = process.env.BUN_STATIC_PLANT_FAULTS;
+/** From these counts of a profile on, a block has the fast paths that are short, all of them, and larger functions inlined. */
+
+const [WARM, HOT, VERY_HOT] = [12, 200, 1000];
+/** What a recording notes the callee of a call under. */
+export const [MADE, CALLEE] = [62, 63];
+const keyOfOperand = (b: Block, { op, args }: RegInstr, r: Reg) =>
+  64 + ((16 * b.id + 2 * op.length + args.indexOf(r)) % 127);
+/** What is read of a recording is saved. A later build may need what this one does not, as when it proves less. */
+export function readAllFacts({ blocks, constants }: Flow, totals: Uint32Array, profile: Profile) {
+  for (const b of blocks)
+    for (const i of totals[b.id] ? b.instrs : []) {
+      if (!i.node?.quote) continue;
+      const names = i.args.map(r => constants[r]?.x).filter(x => typeof x === "string");
+      if (i.op === "fields") names.push(...i.x.keys.slice(0, 1).flat());
+      for (const key of ["", MADE, CALLEE, ...names, ...i.args.map(r => keyOfOperand(b, i, r))])
+        profile.factsOf(i, key);
+    }
+}
+/** In operations: what any call, a warm and a very hot one inlines, and the most in one function. */
+const [TINY, SMALL, MEDIUM, MAX_INLINED] = [3, 12, 24, 600];
+/** A copy that is not tiny only takes room in the caches, unless it gets this share of the calls. */
+const MAIN_CALLER = 0.3;
+/** From this count on, a read of many shapes has a column. That is more memory to write to. */
+const COLUMNED = 50;
+/** In instructions: what optimize.ts may copy to spare one check, in a warm and in a hot function. */
+const BUDGETS = [12, 60];
+
+/** A function that makes a stack trace has to be in it, and so does its caller. */
+const makesTrace = (i: RegInstr) =>
+  /Error$|^captureStackTrace$/.test(i.node.callee?.name ?? i.node.callee?.property?.name);
+const makesCalls = (blocks: Block[]) => blocks.some(b => b.instrs.some(i => i.op === "call" || i.op === "new"));
+/** The operations whose operands a recording looks at. */
+const WATCHED = new Set("br not is seq leq binary lt le gt ge tonumber tostring next".split(" "));
+/** Whether the profile or the type says that it is one of these. */
+const seems = (v: Value, kinds: number) => {
+  const seen = v.seen || (within(v.type, NUMBER) ? SEEN.number : v.type === STRING ? SEEN.string : 0);
+  return !!seen && within(seen, kinds);
+};
+/** The methods that become loops. */
+const LOOPS = [...WALKS, "reduce"];
+/** As in builtins.h. */
+const REDUCE_FRAME = 10;
+const AUDITS = !!process.env.BUN_STATIC_AUDIT && !sanitized;
+const KINDS = { V: "i", B: "w", I: "i", D: "d" };
+const SPECIALS: unknown[] = [undefined, null, false, true, HOLE];
+const table = (text: string) => new Map(text.split(", ").map(row => [row.split(" ")[0], row.split(" ").slice(1)]));
+/** The runtime's function, the back end's operation, and the function for one operand. */
+const OPERATORS = table(
+  "+ add Add increment, - sub Sub decrement, * mul Mul negate, / div Div, % mod, ** pow, & and BitAnd, | or BitOr, ^ xor BitXor invert, " +
+    "<< shl Shl, >> sar SShr, >>> shr ZShr, lt lt LessThan, le le LessEqual, gt gt GreaterThan, ge ge GreaterEqual, leq leq Equal",
+);
+/** By the tags of dynamic.h. */
+const INTEGER_ARRAYS = table(
+  "23 Load8Z 0 ZExt32, 26 Load16Z 1 ZExt32, 27 Load 2 SExt32, 28 Load 2 ZExt32, 31 Load8Z 0 ZExt32",
+);
+const BUFFER = 31;
+/** A use of a key tests for so many declared structs. */
+const MAX_HEADERS = 4;
+export const NEVER_THROWS =
+  /^(object|array|closure|make|row|add_row|rest|many)\d*$|^(packed|pack|noting_made|get_rare|put_rare|final|roomy_object|list|escaped|cell|record|arguments|store|push|listed|argument_at|truthy|kind|typeof|seq|catch|create|member|drop_framed|drop_region|lend_frame|in_use|catch_up|forget|frame|box|drop_boxes|drop_frame|offer_frame|sink|own_generator|guard)$/;
+const STUBS = new Map(
+  [...FUNCTIONS].map(([name, { index }]) => [
+    name.replace(/^part_/, ""),
+    { id: index + 1, throws: !NEVER_THROWS.test(name.slice(5).replace(/^(owned|framed)_/, "")) },
+  ]),
+);
+const {
+  ABSENT,
+  CLAIMS_WRITES,
+  CLAIMS_INSIDE,
+  CLAIMS_METHOD,
+  CLAIMS_GETTER,
+  CLAIMS_NOTHING_ABOVE,
+  CLAIMS_ABOVE,
+  CLAIMS_ORIGIN,
+  CLAIMS_ANSWER,
+} = RUNTIME;
+
+/** The links of built-ins that have no Symbol.hasInstance of their own. */
+const PLAIN_CLASS =
+  /^p(String|Number|Boolean|Date|Map|Set|Promise|RegExp|Error|DataView|ArrayBuffer|((Int|Uint|Float)(8|32|64))?Array)$/;
+const KEEP_LAYOUTS = new Set(
+  [...STUBS].flatMap(([name, { id }]) =>
+    /^(owned_|framed_)?((object|array|closure)\d*|cell|record|store|truthy|kind|typeof|seq|catch_up|guard)$/.test(name)
+      ? id
+      : [],
+  ),
+);
+const stubsLike = (pattern: RegExp) => new Set([...STUBS].flatMap(([name, { id }]) => (pattern.test(name) ? id : [])));
+/** They check the stack before they run code of the program. */
+const CHECKING_STUBS = stubsLike(
+  /^((call|invoke)\d|overflow|check_stack|walk_item|(all_)?(owned_)?sealed_(?!.*(sort|replace|each|reduce|computed)).*)$/i,
+);
+/** Only these also stop it for node:vm, or run none. */
+const STOPPING_STUBS = stubsLike(/^(overflow|check_stack|walk_item)$/);
+const GETTING_STUBS = stubsLike(/^get_accessor/);
+/** Their fast paths check nothing but what the profile has recorded. */
+const CHECKS_AS_SEEN = new Set("br not is binary lt le gt ge next runtime tostring tonumber get set".split(" "));
+const costs = new WeakMap<Flow, Cost | undefined>();
+/** Where the values of each begin. */
+const FRAMED: Record<string, number> = { object: 20, array: 32, closure: CAPTURES, cell: 8, record: 8, make: 8 };
+/** The built-ins that each function of the runtime is the shortcut of. */
+export const BUILTINS = Map.groupBy(SHORTCUTS.keys(), code => STUBS.get(SHORTCUTS.get(code)!)!.id);
+const TYPES: Record<string, number> = { boolean: BOOL, number: NUMBER, string: STRING, bigint: BIGINT };
+const TAGS: Record<string, [number, number]> = {
+  "string": [STRING_TAG, STRING_TAG],
+  "function": [TAG.function, TAG.function + 1],
+  "%object": [TAG.object, TAG.bytes],
+  "%record": [TAG.object, TAG.object],
+  "%array": [TAG.array, TAG.array],
+  "%list": [TAG.array, TAG.arguments],
+  "%indexed": [TAG.array, TAG.bytes],
+};
+/** The one tag that the profile expects. */
+const tagsOf = (v: Value) =>
+  seems(v, SEEN.string)
+    ? TAGS.string
+    : seems(v, SEEN.record)
+      ? TAGS["%record"]
+      : seems(v, SEEN.list)
+        ? TAGS["%array"]
+        : undefined;
+/** A bit for each tag whose "typeof" is "object". The tags from 32 on share the lowest bits, which no other has. */
+const OBJECT_TAGS =
+  Array.from({ length: TAG.bytes + 1 - TAG.object }, (_, n) => TAG.object + n).reduce(
+    (bits, tag) => bits | (1 << tag),
+    0,
+  ) & ~(3 << TAG.function);
+const DOUBLES = new Float64Array(1);
+const BITS = new BigInt64Array(DOUBLES.buffer);
+const bitsOf = (x: number) => ((DOUBLES[0] = x), BITS[0]);
+const constantOf = (x: unknown): Value => ({ type: typeOf(x), rep: "V", constant: x });
+/** Those that can be left out if they run no code, and their result is proven. */
+const PURE = new Set("is seq not param argument load".split(" "));
+const UNDEFINED: Value = { type: OTHER, rep: "V", constant: undefined };
+const padded = (args: Value[], length = 4) => Array.from({ length }, (_, n) => args[n] ?? UNDEFINED);
+/** The last name in the object of a read, which mostly stands for one shape throughout a function. */
+function receiverOf({ node }: RegInstr): string | undefined {
+  const { object } = node.callee ?? node;
+  return (object?.property ?? object)?.name?.replace(/\W/g, "");
+}
+const nameIn = (v: Value): string | undefined =>
+  typeof v.constant === "string" && !/^(-?\d|NaN|-?Infinity)/.test(v.constant) ? v.constant : undefined;
+/** As the bits of an annotation, or 0. */
+const typeOfConstant = (x: unknown) =>
+  typeof x === "number"
+    ? Object.is(x, x | 0)
+      ? MAY.int
+      : MAY.double
+    : SPECIALS.includes(x)
+      ? 1 << SPECIALS.indexOf(x)
+      : 0;
+const linkOf = (x: string | Link) => (typeof x !== "string" ? x.name : (x.startsWith(HIDDEN) ? "h" : "s") + x);
+
+export class PartEmitter {
+  lines: string[] = [];
+  /** It may end the program with its own name. */
+  hasTrap = false;
+  /** What each call is a part of, for the message of its error. */
+  notes: (Node | undefined)[] = [undefined];
+  /** For each note, a function and a place in it, and so on for what is inlined there. */
+  frames: number[][] = [[]];
+  #outerFrames: number[] = [];
+  /** That of the walk whose callback is being called. */
+  #builtinFrame: number[] = [];
+  /** As in a `Procedure`. */
+  calls = [0];
+  claims = AUDITS ? new Claims() : undefined;
+  ledger = new Ledger();
+  #census?: Census;
+  #nextBlock = 1;
+  #nextVariable = 6;
+  #body: Body;
+  #id: string;
+  #inlined = 0;
+  /** The last read, if it went through the cell of a built-in. */
+  #builtin?: { read: RegInstr; path: string[] };
+  #block!: Block;
+  #instr!: RegInstr;
+  #isHot = false;
+  #hasHot: boolean;
+  /** Whether split.ts will put the blocks in order. */
+  #isWeighed: boolean;
+  #checksStack = false;
+  /** Whether one of its calls may close a cycle in which no other function checks the stack. */
+  #mayRecurse = false;
+  #holder?: { read: RegInstr; key: string };
+  #rarely = 0;
+  #rareChecks = 0;
+  #entries = 0;
+  #notTaken = 0;
+  /** The last instruction that fills a cache, or whose check the profile has seen fail. */
+  #mayFail?: RegInstr;
+  /** No run has repeated any of it. Only such a function has leads: what a busy one has not done yet, it may do very often for another input. */
+  #runsSeldom = false;
+  #scratch = 0;
+  #framedBytes = 0;
+  /** How many lines are worth optimizing. Hot ones count for more. */
+  #warmLines = 0;
+  #parameters: Line[];
+  /** A read of a method that is left to its call. */
+  #method?: RegInstr;
+
+  constructor(
+    flow: Flow,
+    entry: Block,
+    public around: Surroundings,
+    depth: Depth = 0,
+  ) {
+    const blocks = reversePostorder(entry) as Block[];
+    this.#body = { ...this.#bodyOf(flow), slots: entry === flow.resume ? flow.slots : undefined };
+    this.#id = `${idOf(flow.lowering.fn)}.${entry.id}`;
+    this.#hasHot = blocks.some(b => this.#heat(b));
+    this.#isWeighed = !!this.#body.counts?.[entry.id];
+    const repeats = ({ id, instrs }: Block) =>
+      this.#body.counts?.[id]! > 1 || instrs.some(i => i.op === "call" && i.x.known?.id === flow.code.id);
+    this.#runsSeldom = !!around.profile && !around.without.includes("leads") && !blocks.some(repeats);
+    this.lines.push("Block 0", "Parameters i i i i i i", "Const i 0");
+    this.#parameters = [0, 1, 2, 3, 4, 5].map(n => this.#line(`Get i ${n}`));
+    [this.#block, this.#instr] = [entry, entry.instrs[0]];
+    if (entry.isRemoved) return (this.#trap(), this);
+    this.#weigh(1);
+    // The loop around an iterator may be that of a built-in.
+    if (
+      (this.#checksStack =
+        (makesCalls(blocks) && (around.stops || !flow.proofs?.of.cannotRecurse)) ||
+        (this.around.stops && flow.lowering.fn.name === "next"))
+    )
+      this.#runsSeldom && !this.#hasHot ? this.#stub("check_stack") : this.#refuse(this.#isStackLow(), "overflow");
+    const check = this.lines.indexOf("Frame");
+    this.#entries = this.#count;
+    // Some check in any case, so that no chain without a check is long.
+    this.#mayRecurse =
+      this.flow.lowering.part.isSystem ||
+      this.#count < WARM ||
+      !!flow.resume ||
+      flow.lowering.fn.name === "next" ||
+      flow.code.id % 31 === 0 ||
+      around.without.includes("recursion");
+    this.#planStorage(blocks, depth);
+    this.#planAppends();
+    this.#planScalars(blocks);
+    if (flow.lowering.fn.name === PLANTED) this.#plantFaults();
+    this.#line(`Jump ${this.#label(entry)}`);
+    if (CENSUS) {
+      const mark = (id: number) => this.#invoke(STUBS.get("census")!.id, [this.#int(id)], false);
+      this.#census = new Census(mark, !!this.#body.counts || !around.profile);
+    }
+    for (const b of blocks) this.#emitBlock(b);
+    this.#endStorage();
+    this.#census?.write();
+    if (check >= 0 && !this.#mayRecurse)
+      for (let n = check; !this.lines[n].startsWith("Branch"); n++) this.lines[n] = "Const w 0";
+    if (this.#scratch) this.lines[2] = `Slot ${8 * this.#scratch}`;
+    if (RECHECK) (this.frames.push(this.frames[0]), this.calls.push(2 * this.#group), this.notes.push(undefined));
+  }
+  /** One for the audit, and one for BUN_STATIC_RECHECK. Neither does any harm if the first argument is an object. */
+  #plantFaults() {
+    const slot = this.#line("Slot 8");
+    this.#load(this.#parameters[2], 8, "w");
+    for (const n of [1, 2]) (this.#store(this.#int(n), slot, 0, CONTENTS), this.#load(slot, 0, "w", LAYOUTS));
+    this.#warmLines = Infinity;
+  }
+  /** The lines for the back end. */
+  finish() {
+    const pays = 4 * this.#warmLines > this.lines.length && !this.around.without.includes("versions");
+    const comparer = RECHECK ? `Invoke i ${STUBS.get("doubt_same")!.id} ${this.notes.length - 1}` : undefined;
+    return pays ? optimize(this.lines, KEEP_LAYOUTS, BUDGETS[+this.#hasHot], comparer) : this.lines;
+  }
+  get flow() {
+    return this.#body.flow;
+  }
+  get #count() {
+    return this.#body.counts?.[this.#block.id] ?? 0;
+  }
+  get #group() {
+    return this.#body.groups?.[this.#block.id] ?? UNUSED;
+  }
+  get #isWarm() {
+    return this.#isHot || this.#count >= WARM;
+  }
+  get #handler() {
+    return this.#block.handler ? this.#label(this.#block.handler) : this.#body.call?.handler;
+  }
+  #bodyOf(flow: Flow, calls?: number): Body {
+    const countsOf = (kind: "peaks" | "totals" | "groups") =>
+      this.around.profile?.countsOf(idOf(flow.lowering.fn), flow.blocks.length, kind);
+    const totals = countsOf("totals");
+    const [peaks, groups] = [totals && countsOf("peaks"), totals && countsOf("groups")];
+    const measured = !!totals?.[0] && {
+      totals,
+      counts: calls ? Array.from(totals, (n, id) => Math.min((n * calls) / totals[0], peaks![id])) : [...peaks!],
+      groups: Array.from(groups!, group => (calls ? Math.max(group, this.#group) : group)),
+    };
+    return {
+      flow,
+      ...measured,
+      labels: new Map(),
+      variables: new Map(),
+      values: new Map(),
+
+      methods: new Map(),
+    };
+  }
+  #heat(b: Block, isTight = b.isTight) {
+    const [isHot, records, counts] = [this.around.isHot, this.around.records, this.#body.counts];
+    if (isTight && !records && !this.around.without.includes("loops")) return true;
+    // A loop may run far longer on another input.
+    return (
+      !records &&
+      (counts
+        ? counts[b.id] >= Math.min(HOT, Math.max(2 * WARM, 3 * counts[0]))
+        : (isHot || !!b.inShortLoop) && !this.#fails(b))
+    );
+  }
+  #fails(b: Block) {
+    const { op } = b.instrs.at(-1)!;
+    return op === "throw" || op === "unreachable";
+  }
+  #emitBlock(b: Block) {
+    const { call, labels } = this.#body;
+    if (call && !labels.has(b.scan?.blocks[0] ?? b)) return;
+    const [scan, first] = [b.scan, this.lines.length];
+    const isVersioned = !!scan && !this.around.records && !this.around.without.includes("loops");
+    if (!isVersioned && call && !labels.has(b)) return;
+    if (!isVersioned || scan.blocks[0].isRemoved) this.#emitInstructions(b, this.#heat(b));
+    else if (b === scan.blocks[0]) this.#emitScan(scan);
+    if (!this.#body.call && (this.#count >= WARM || b.isTight || this.around.isHot))
+      this.#warmLines += (this.lines.length - first) * (this.#heat(b) ? 4 : 1);
+  }
+  /** Once for counters that start as integers, and once as any other loop. */
+  #emitScan({ blocks, counters, types }: Scan) {
+    const [outer, { flow }, [head]] = [this.#body, this, blocks];
+    const regs = new Set(blocks.flatMap(b => b.instrs.map(i => i.dst)));
+    const changed = [...regs].filter(
+      r => flow.crossesBlocks[r] && this.#repIn(r, types) !== this.#repIn(r) && !outer.slots?.has(r),
+    );
+    for (const b of blocks)
+      for (const i of b.instrs) for (const r of [i.dst, ...i.args]) if (flow.crossesBlocks[r]) this.#variable(r);
+    const inner: Body = {
+      ...outer,
+      labels: new Map(),
+      variables: new Map(outer.variables),
+      methods: new Map(outer.methods),
+    };
+    for (const r of changed) inner.variables.delete(r);
+
+    this.#begin(head, true);
+    const other = this.#nextBlock++;
+    const integers = counters.map(r => {
+      const v = this.#value(r);
+      const n: Value = { type: INT, rep: "I", line: this.#op("SExt32", this.#op("Trunc", this.#as(v, "I"))) };
+      const isSame = this.#op("Equal", this.#as(n, "V"), this.#as(v, "V"));
+      return (this.lines.push(`Branch ${isSame} ${this.#nextBlock} ${-other}`, `Block ${this.#nextBlock++}`), n);
+    });
+    this.#body = inner;
+    flow.assuming(types, () => {
+      counters.forEach((r, n) => this.#define(r, integers[n]));
+      this.#line(`Jump ${this.#label(head)}`);
+      for (const b of blocks) this.#emitInstructions(b, this.#heat(b));
+    });
+    this.#body = outer;
+    for (const [exit, label] of inner.labels) {
+      if (blocks.includes(exit)) continue;
+      this.#line(`Block ${label}`);
+      for (const r of changed) {
+        const rep = this.#repIn(r, types);
+        const line = this.#line(`Get ${KINDS[rep]} ${inner.variables.get(r)}`);
+        // The solver may know more than the copy assumes.
+        const known = rep === "V" && flow.proofs?.known[r];
+        if (known) this.claims?.known.push({ line, known, from: this.lines.length });
+        this.#define(r, { type: types[r], rep, line }, exit.instrs[0].op === "catch");
+      }
+      this.#line(`Jump ${this.#label(exit)}`);
+    }
+
+    [this.#block, this.#isHot] = [head, false];
+    this.#line(`Block ${other}`);
+    this.#weigh(0);
+    outer.labels.delete(head);
+    this.#line(`Jump ${this.#label(head)}`);
+    this.#body = { ...outer, groups: undefined };
+    for (const b of blocks) this.#emitInstructions(b, this.#heat(b, false));
+    [this.#body, this.#block] = [outer, head];
+  }
+  /** node:vm stops code by making the limit of the stack negative. */
+  #poll() {
+    const limit = this.#load(this.#state("stack_limit"), 0, "i", this.lines.length);
+    this.#refuse(this.#op("LessThan", limit, this.#int(0)), "overflow");
+  }
+  #begin(b: Block, isHot: boolean) {
+    [this.#block, this.#isHot] = [b, isHot];
+    this.#body.values.clear();
+    this.#line(`Block ${this.#label(b)}`);
+  }
+  #trap() {
+    [this.hasTrap, this.#method, this.#holder] = [true, undefined, undefined];
+    this.#invoke(STUBS.get("removed")!.id, [], false);
+    this.#line("Oops");
+  }
+  #countRun({ id, instrs }: Block) {
+    const [{ code, lowering }, returns] = [this.flow, instrs.at(-1)!.op === "ret"];
+    const isRoot = lowering.part.sealed && code.flags & IS_ROOT;
+    if (isRoot && (returns || instrs.some(i => i.op === "runtime" && /^(end_)?step$/.test(i.x))))
+      this.#invoke(STUBS.get("between_steps")!.id, [], false);
+    const counters = this.#address(`n${idOf(lowering.fn)}`);
+    // In line, this makes the code of a large program too long for ARM64.
+    this.#invoke(
+      STUBS.get(id ? "count_block" : "count_call")!.id,
+      [counters, id ? this.#int(id) : this.#address("N")],
+      false,
+    );
+  }
+  #emitInstructions(b: Block, isHot: boolean) {
+    this.#begin(b, isHot);
+    if (b.isRemoved) return this.#trap();
+    if (this.around.records && (!b.id || b.instrs.at(-1)!.op !== "unreachable")) this.#countRun(b);
+    const { storage } = this.#body;
+    // The test below may throw.
+    if (storage?.opens.has(b)) this.#noteTop(WHOLE);
+    if (this.around.stops && isLoopHead(b)) ((this.#instr = b.instrs[0]), this.#poll());
+    if (storage?.loops.has(b)) this.#putBack(b.id);
+    for (let n = 0; n < b.instrs.length; n++) {
+      const i = b.instrs[n];
+      if (i.fact?.isReached === false) return void this.#line("Oops");
+      if (i.guards?.isUnreached) return this.#trap();
+      if (this.#body.appends) this.#share(this.#body.appends.shares.get(i));
+      this.#body.copy!.steps?.push([this.lines.length, i]);
+      if (storage && n === b.instrs.length - 1) this.#leave(storage, i);
+      this.#instr = i;
+      const result = this.#census ? this.#counted(i, n) : this.#result(i, n);
+      if (i.type && result?.line && result.rep === "V")
+        this.claims?.known.push({ line: result.line, known: i.fact!.result, from: this.lines.length });
+      this.#body.copy!.steps?.push([this.lines.length]);
+      if (result && i.guards?.result) this.#guardResult(result, i.guards.result, i.dst);
+      if (result) this.#define(i.dst, result);
+    }
+    if (this.#added.length) throw new Error("a store to a struct is still waiting");
+  }
+  #result(i: RegInstr, position: number) {
+    if (isKeep(i)) return;
+    return this.#body.scalars ? this.#withScalars(i, () => this.#whole(i, position)) : this.#whole(i, position);
+  }
+  #whole(i: RegInstr, position: number) {
+    const fused = this.#fused(i, position);
+    if (fused) return fused();
+    return this.#ofCoroutine(i, position) ?? (i.fact && this.#provenResult(i)) ?? this.#operation(i, position);
+  }
+  #counted(i: RegInstr, position: number) {
+    const isFirst = !position && (!this.#block.id || this.#block === this.flow.resume);
+    return this.#census!.site(i, this.flow.lowering.fn, isFirst, () => this.#result(i, position));
+  }
+
+  // Objects in variables
+
+  #planScalars(blocks: Block[]) {
+    const [{ flow, counts, call }, { profile, without, otherFunction }] = [this.#body, this.around];
+    if (!counts || !flow.lowering.part.sealed || DOUBTS || without.includes("scalars")) return;
+    const returned = call?.taker.scalars;
+    const isSource = (i: RegInstr) => {
+      if (i.op === "argument") return !!call?.operands[i.x + 2]?.unmade?.keys;
+      // One that has only constants is made once anyway.
+      if (i.op !== "call") return !!returned || i.args.some(r => !flow.constants[r]);
+      if (i.node.callee?.property?.name === "filter") return true;
+      const id = i.x.known?.id ?? profile!.factsOf(i, CALLEE)?.callee;
+      const callee = id >= FIRST_FUNCTION && otherFunction(id);
+      return !!callee && !callee.resume && returnsLiteral(callee);
+    };
+    const warm = blocks.filter(b => counts[b.id] >= WARM);
+    for (const [r, keys] of findScalars(flow, warm, isSource, returned && [...returned.variables.keys()]))
+      (this.#body.scalars ??= new Map()).set(r, this.#newScalars(keys));
+  }
+  #newScalars(keys: Iterable<Key>): Scalars {
+    const variables = new Map(Array.from(keys, key => [key, this.#nextVariable++]));
+    return { flag: this.#nextVariable++, variables, isUsed: false };
+  }
+  /** Without a source, the value is real. */
+  #setScalars(to: Scalars, from?: Scalars | Map<Key, Value>) {
+    const other = from instanceof Map ? undefined : from;
+    for (const [key, variable] of to.variables) {
+      const v = from instanceof Map ? from.get(key)! : UNDEFINED;
+      this.#line(`Set ${other ? this.#line(`Get i ${other.variables.get(key)}`) : this.#as(v, "V")} ${variable}`);
+    }
+    this.#line(`Set ${other ? this.#line(`Get w ${other.flag}`) : this.#word(+!!from)} ${to.flag}`);
+    to.isUsed ||= !!from;
+  }
+  get #standIn(): Value {
+    return { type: OBJECT, rep: "V", line: this.#address("pObject.prototype") };
+  }
+  #withScalars(i: RegInstr, usual: () => Value | undefined): Value | undefined {
+    const [body, { flow }] = [this.#body, this];
+    const [to, from] = [i.dst, i.args[0]].map(r => body.scalars!.get(r));
+    if (from && i.op === "ret") this.#setScalars(body.call!.taker.scalars!, from);
+    if (to && isLiteral(i) && !this.#owned?.box) {
+      const fields = fieldsOf(
+        [...to.variables.keys()],
+        keysOf(i),
+        this.#operands(i),
+        constantOf,
+        i.op === "packed" ? annotations!.structs[i.x.room] : undefined,
+      );
+      if (fields) return (this.#setScalars(to, fields), this.#standIn);
+    }
+    // The register keeps what it has if the call throws.
+    const result = (body.result = to && i.op === "call" ? this.#newScalars(to.variables.keys()) : undefined);
+    if (result) this.#setScalars(result);
+    let v: Value | undefined;
+    if (from && (i.op === "get" || i.op === "field" || i.op === "runtime" || i.op === "cast")) {
+      const variable = from.variables.get(keyReadBy(i, flow)!);
+      const quickly = () => (variable ? this.#line(`Get i ${variable}`) : this.#standIn.line);
+      v = this.#made(this.#choose("i", this.#line(`Get w ${from.flag}`), quickly, () => this.#as(usual()!, "V"), 0.9));
+    } else v = usual();
+    body.result = undefined;
+    if (!to) return v;
+    const fields =
+      v?.unmade?.keys && fieldsOf([...to.variables.keys()], v.unmade.keys, v.unmade.parts, constantOf, v.unmade.struct);
+    const source = fields ?? (result?.isUsed ? result : isCopy(i) ? from : undefined);
+    if (source || flow.sets[i.dst] > 1 || this.#block.scan) this.#setScalars(to, source);
+    else body.scalars!.delete(i.dst);
+    return fields ? this.#standIn : v;
+  }
+
+  // Owned objects
+
+  #planStorage(blocks: Block[], depth: Depth) {
+    const { flow, counts, owner, call } = this.#body;
+    const plan = DOUBTS || this.around.records ? NO_PLAN : this.around.planOf(idOf(flow.lowering.fn), depth);
+    const { sites } = plan;
+    this.ledger.hasSlots ||= !!flow.slots.size;
+    this.#body.copy = this.ledger.open(idOf(flow.lowering.fn), this.lines.length, plan, call?.outer.copy);
+    if (!sites.size || this.around.without.includes("ownership")) return;
+    const storage = (this.#body.storage = new Storage(blocks, sites));
+    for (const site of this.around.checks ? sites.values() : [])
+      if (site.home === "frame")
+        (storage.framed.set(site, this.#nextVariable), this.#line(`Set ${this.#int(0)} ${this.#nextVariable++}`));
+    storage.place((i, site, b) => {
+      if (site.home === "coroutine" || (site.home === "caller" && owner && !owner.takes)) return false;
+      if (i.op === "call" || i.op === "new") return !!counts?.[b.id] || this.#heat(b);
+      return !((i.op === "runtime" ? i.x : i.op) in FRAMED && this.#fitsFrame(site, b));
+    });
+  }
+  #planAppends() {
+    const { flow, counts } = this.#body;
+    if (this.around.records || this.around.without.includes("appends")) return;
+    const found = findAppends(flow, b => !!b.inShortLoop || counts?.[b.id]! >= WARM);
+    if (!found) return;
+    const slots = new Map([...new Set(found.sites.values())].map(r => [r, this.#line("Slot 8")]));
+    this.#body.appends = { ...found, slots };
+    this.#share([...slots.keys()]);
+  }
+  #share(variables: Reg[] = []) {
+    for (const r of variables) this.#store(this.#int(4), this.#body.appends!.slots.get(r)!, 0, CONTENTS);
+  }
+  #endStorage() {
+    const { storage, copy } = this.#body;
+    copy!.end = this.lines.length;
+    if (storage && !storage.isUsed) for (const n of storage.lines) this.lines[n] = "Const i 0";
+  }
+  get #owned() {
+    return this.#body.storage?.siteOf(this.#instr);
+  }
+  #fitsFrame(site: Site, b: Block) {
+    const { storage, owner } = this.#body;
+    if (site.needsRegion) return false;
+    return site.home === "frame" || (site.home === "caller" && owner?.site.home === "frame" && !storage!.isRepeated(b));
+  }
+  /** Whether the current instruction may allocate in the region, which it is then taken to do. */
+  #takesRegion() {
+    if (!this.#body.storage?.takers.has(this.#instr)) return false;
+    for (let body = this.#body; (body.storage!.isUsed = true) && body.owner?.takes && !body.storage!.closes.size;)
+      body = body.call!.outer;
+    return true;
+  }
+  #withTop(scope: number, emit: (variable: number, top: Line) => void) {
+    const [{ variables, lines }, first] = [this.#body.storage!, this.lines.length];
+    emit(
+      variables.getOrInsertComputed(scope, () => this.#nextVariable++),
+      this.#state("region"),
+    );
+    for (let n = first; n < this.lines.length; n++) lines.push(n);
+  }
+  #noteTop(scope: number) {
+    this.#withTop(scope, (variable, top) => this.#line(`Set ${this.#load(top, 0)} ${variable}`));
+  }
+  #putBack(scope: number) {
+    if (this.around.checks)
+      return this.#withTop(scope, variable => this.#stub("drop_region", this.#line(`Get i ${variable}`)));
+    this.#withTop(scope, (variable, top) => this.#store(this.#line(`Get i ${variable}`), top, 0, CONTENTS));
+  }
+  #leave({ closes, loops, framed }: Storage, { op }: RegInstr) {
+    if (op === "ret" || op === "suspend")
+      for (const n of framed.values()) this.#stub("drop_framed", this.#line(`Get i ${n}`));
+    const b = this.#block;
+    if (closes.has(b) && (op === "ret" || op === "suspend" || (op === "throw" && !b.handler))) this.#putBack(WHOLE);
+    for (const to of b.succs) if (loops.get(to)?.has(b) === false) this.#noteTop(to.id);
+  }
+  /** Makes the result of the current instruction in the frame, if it may. `first` is the shape or the description. */
+  #inFrame(
+    name: string,
+    values: Value[],
+    first?: Line,
+    least = values.length,
+    later = (fill: () => void) => fill(),
+  ): Line | undefined {
+    const site = this.#owned;
+    const box = this.#body.slots && site?.box;
+    if (!site || !(name in FRAMED) || !(box || this.#fitsFrame(site, this.#block))) return;
+    const usual = values.length || (name === "array" ? RUNTIME.OWNED_ROOM : name === "object" ? 4 : 0);
+    const spare = site.grows && this.#isWarm && /object|array/.test(name) ? 8 : 0;
+    const room = Math.max(usual, least + spare);
+    // Only a drop would look at the header of a record.
+    const isBare = name === "make" && !box && !this.#body.storage!.framed.has(site);
+    const size = isBare ? 8 * room : (FRAMED[name] + 8 * room + 7) & -8;
+    if (size > MAX_FRAMED || this.#framedBytes + size > MAX_FRAME) return;
+    if (!box) this.#framedBytes += size;
+    if (site.grows) {
+      const slowly = () => this.#stub("catch_up");
+      if (!this.#isWarm) slowly();
+      else this.#either("v", need => need(this.#is(this.#load(this.#state("is_overdue"), 0), 0)), slowly);
+    }
+    let at = box ? this.#stub("box", this.#ownerOfBox(box.slot), this.#int(size)) : this.#line(`Slot ${size}`);
+    if (FINDS_DANGLING && !box && !isBare) at = this.#stub("lend_frame", at, this.#int(size));
+    const isCell = FRAMED[name] === 8;
+    const tag = isCell ? TAG.cell : name === "closure" ? TAG.function : TAG[name as "object" | "array"];
+    this.ledger.made.set(at, name);
+    if (isBare) {
+      values.forEach((v, n) => this.#store(this.#as(v, "V"), at, 8 * n));
+      const start = this.#op("Add", at, this.#int(-8));
+      return (this.#bare.add(start), this.#headless(start).line);
+    }
+    this.claims?.framed.set(at, tag);
+    const noted = this.#body.storage!.framed.get(site);
+    if (noted) this.#line(`Set ${this.#op("Add", at, this.#int(size * 2 ** 32))} ${noted}`);
+    const fill = () => this.#fillFrame(at, name, tag, values, first, room, usual, !!box);
+    return (box ? fill() : later(fill), at);
+  }
+  #fillFrame(
+    at: Line,
+    name: string,
+    tag: number,
+    values: Value[],
+    first: Line | undefined,
+    room: number,
+    usual: number,
+    isBox: boolean,
+  ) {
+    const [given, isCell] = [first ? [first] : [], FRAMED[name] === 8];
+    const isInLine = isCell || (this.#isHot && !isBox);
+    if (!isInLine && values.length <= 4 && room === usual)
+      return (this.#stub(`framed_${name}${values.length}`, at, ...given, ...values), at);
+    values.forEach((v, n) => this.#store(this.#as(v, "V"), at, FRAMED[name] + 8 * n, CONTENTS));
+    const sizes = name === "array" ? [room, values.length] : name === "object" ? [room] : [];
+    if (!isInLine) return (this.#stub(`framed_${name}`, at, ...given, ...sizes.map(n => this.#int(n))), at);
+    const put = (offset: number, line: Line) => this.#store(line, at, offset, CONTENTS);
+    const inside = () => this.#op("Trunc", this.#op("Add", at, this.#int(FRAMED[name])));
+    put(0, this.#word(tag));
+    if (isCell || name === "array") put(4, this.#word(values.length));
+    if (name === "array") {
+      (put(8, inside()), put(12, this.#word(room << 2)));
+      (put(16, this.#op("Trunc", this.#address("o[]"))),
+        put(20, this.#op("Trunc", this.#address("pArray.prototype"))),
+        put(24, this.#int(0)));
+    } else if (name === "object") {
+      (put(4, this.#op("Trunc", first!)), put(8, this.#op("Trunc", this.#address("pObject.prototype"))));
+      (put(12, inside()), put(16, this.#word(room << 1)));
+    } else if (!isCell) {
+      const kind = this.#field(first!, INFO.kind);
+      (put(4, this.#load(kind, KIND.shape)),
+        put(12, this.#field(kind, KIND.slots)),
+        put(20, this.#op("Trunc", first!)));
+    }
+    return at;
+  }
+  /** What the current instruction owns of the result of a function that it calls. The callback of a walk has another. */
+  #depthOf(id: number): Depth {
+    const [site, { op, args }] = [this.#owned, this.#instr];
+    return site?.callee === id && site.maker === (this.#body.methods.get(args[0])?.code ?? op) ? site.result! : 0;
+  }
+  /** The copy of a function that the current instruction calls. */
+  #variantOf(id: number) {
+    const depth = this.#isWarm && this.#depthOf(id);
+    const other = depth ? this.around.variantOf(id, depth) : id;
+    return other !== id && this.#takesRegion() ? other : id;
+  }
+  /** Only for a function of the runtime whose result is that of the current instruction. */
+  #maker(name: string) {
+    const other = this.#owned && ownedStub(this.#owned, name);
+    return other && this.#takesRegion() ? other : name;
+  }
+  #make(name: string, ...args: Operand[]) {
+    return this.#stub(this.#maker(name), ...args);
+  }
+  /** For what outlives the instruction's own result. */
+  #onHeap<T>(make: () => T) {
+    const body = this.#body;
+    this.#body = { ...body, storage: undefined };
+    const made = make();
+    return ((this.#body = body), made);
+  }
+
+  // Lines
+
+  #line(text: string): Line {
+    if (sanitized && /^(Load|Store)/.test(text)) {
+      const words = text.split(" ");
+      const [base, offset] = words.slice(-3);
+      if (!this.lines[+base].startsWith("Const"))
+        text = words
+          .with(-3, String(sanitized(+base, offset, (...all) => this.lines.push(all.join(" ")) - 1)))
+          .join(" ");
+    }
+    return this.lines.push(text) - 1;
+  }
+  #op(name: string, a: Line, b?: Line) {
+    return this.#line(b === undefined ? `${name} ${a}` : `${name} ${a} ${b}`);
+  }
+  #int(n: number | bigint | string) {
+    return this.#line(`Const i ${n}`);
+  }
+  #word(n: number) {
+    return this.#line(`Const w ${n}`);
+  }
+  #link(name: string) {
+    return this.around.link(name, this.#group);
+  }
+  #address(name: string) {
+    if ("cBKT".includes(name[0])) this.#mayFail = this.#instr;
+    return this.#int(this.#link(name));
+  }
+  #load(base: Line, offset: number, kind = "i", heap = 0) {
+    return this.#line(`Load ${kind} ${base} ${offset} ${heap}`);
+  }
+  #tag(o: Line) {
+    return this.#line(`Load8Z ${o} 0 ${LAYOUTS}`);
+  }
+  #field(base: Line, offset: number, heap = 0) {
+    return this.#op("ZExt32", this.#load(base, offset, "w", heap));
+  }
+  #isRegular(list: Line) {
+    const flags = this.#load(this.#field(list, 16), 0, "w");
+    return this.#op("Equal", this.#op("BitAnd", flags, this.#word(IRREGULAR)), this.#word(0));
+  }
+  #store(value: Line, base: Line, offset: number, heap = 0) {
+    this.#line(`Store ${value} ${base} ${offset} ${heap}`);
+  }
+  #state(name: string) {
+    return this.#int(RUNTIME[`&state.${name}`]);
+  }
+  #label(b: Block) {
+    return this.#body.labels.get(b) ?? (this.#body.labels.set(b, this.#nextBlock), this.#nextBlock++);
+  }
+  /** Begins the less likely way of a branch, which is taken in this share of the runs of the current block. */
+  #weigh(share: number) {
+    if (!this.#isWeighed || !this.#count) return;
+    const weight = Math.min(Math.ceil(8 * Math.log2(1 + share * this.#count)), 254);
+    this.#line(`Mark ${weight}`);
+  }
+  /** Code that runs a few times has no history in the processor, which then expects it to fall through. */
+  #branch(condition: Line, targets: number[], shares: number[], rare = 0) {
+    const side = +(shares[1] <= shares[0]);
+    const labels = targets.with(side, shares[side] <= rare ? -this.#nextBlock : this.#nextBlock);
+    this.lines.push(`Branch ${condition} ${labels.join(" ")}`, `Block ${this.#nextBlock++}`);
+    this.#weigh(shares[side]);
+    this.#line(`Jump ${targets[side]}`);
+  }
+  /** How often the current block goes to each of its two successors, for each time that it runs. */
+  #shares() {
+    const [block, totals] = [this.#block, this.#body.totals!];
+    const known = ({ id, succs }: Block, to: Block) => {
+      if (succs.length === 1 || !totals[id] || !totals[to.id]) return Math.min(totals[id], totals[to.id]);
+      const other = succs[+(succs[0] === to)];
+      return to.preds.length === 1 ? totals[to.id] : other?.preds.length === 1 ? totals[id] - totals[other.id] : 0;
+    };
+    const [yes, no] = block.succs.map(to => {
+      const most = to.preds.reduce((n, from) => (from === block ? n : n - known(from, to)), totals[to.id]);
+      return Math.min(Math.max(most / totals[block.id], 0), 1);
+    });
+    const share =
+      block.succs[0].preds.length === 1 ? yes : block.succs[1].preds.length === 1 ? 1 - no : (yes + 1 - no) / 2;
+    return [share, 1 - share];
+  }
+  /** How often the result of the current instruction is true, if the block ends by testing that. */
+  #shareOfResult() {
+    const { op, args } = this.#block.instrs.at(-1)!;
+    const last = this.#block.instrs.at(-2);
+    if (op !== "br" || last?.dst !== args[0] || !this.#body.totals?.[this.#block.id]) return 0.5;
+    return last === this.#instr
+      ? this.#shares()[0]
+      : last.op === "not" && last.args[0] === this.#instr.dst
+        ? this.#shares()[1]
+        : 0.5;
+  }
+  #shareOfEnd() {
+    return this.#body.totals?.[this.#block.id] && this.#block.succs.length === 2
+      ? Math.min(this.#shares()[0], 0.9)
+      : 0.5;
+  }
+  /** `first` may give up with `need`, and `second` then has the result. */
+  #either(
+    kind: string,
+    first: (need: (condition: Line) => void) => Line | void,
+    second: () => Line | void,
+    isRare = true,
+    isFickle = FICKLE && isRare && !!this.#count,
+  ): Line {
+    let other = 0;
+    const need = (condition: Line) => {
+      const to = (other ||= this.#nextBlock++);
+      if (isFickle) condition = this.#and(condition, () => this.#test("holds"));
+      isFickle = false;
+      this.lines.push(`Branch ${condition} ${this.#nextBlock} ${isRare ? -to : to}`, `Block ${this.#nextBlock++}`);
+    };
+    const usual = first(need);
+    if (!other) return usual ?? 0;
+    const [done, result] = [this.#nextBlock++, this.#nextVariable++];
+    const finish = (value: Line | void, next: number) =>
+      this.lines.push(...(kind === "v" ? [] : [`Set ${value} ${result}`]), `Jump ${done}`, `Block ${next}`);
+    finish(usual, other);
+    if (isRare) this.#weigh(0);
+    const isSure = isRare && this.#hasAlwaysHeld;
+    this.#notTaken += +isSure;
+    this.#rarely += +isRare;
+    finish(second(), done);
+    this.#rarely -= +isRare;
+    this.#notTaken -= +isSure;
+    return kind === "v" ? 0 : this.#line(`Get ${kind} ${result}`);
+  }
+  /** A guess, which only decides where the slow path goes. */
+  get #hasAlwaysHeld() {
+    const i = this.#instr;
+    return this.#mayFail !== i && (CHECKS_AS_SEEN.has(i.op) || (i.op === "seq" && !!this.#rarely));
+  }
+  /** The same, if the second way counts on the check having failed. */
+  #cases(kind: string, first: (need: Need) => Line | void, second: () => Line, isRare = true) {
+    return this.#either(kind, first, second, isRare, false);
+  }
+  #choose(kind: string, condition: Line, yes: () => Line | void, no: () => Line | void, share = 0.5) {
+    const way = (share: number, run: () => Line | void) => (share < 0.5 && this.#weigh(Math.max(share, 0.01)), run());
+    return this.#either(
+      kind,
+      need => (need(condition), way(share, yes)),
+      () => way(1 - share, no),
+      false,
+    );
+  }
+  #and(condition: Line, rest: () => Line) {
+    return this.#choose("w", condition, rest, () => this.#word(0));
+  }
+  #or(condition: Line, rest: () => Line) {
+    return this.#choose("w", condition, () => this.#word(1), rest);
+  }
+  #not(condition: Line) {
+    return this.#op("Equal", condition, this.#word(0));
+  }
+  #is(line: Line, n: number) {
+    return this.#op("Equal", line, this.#int(n));
+  }
+  #below(line: Line, n: number) {
+    return this.#op("Below", line, this.#int(n));
+  }
+  #isStackLow() {
+    // x64.ts shortens the check at the entry, which it has to tell from the others.
+    const frame = this.#nextBlock === 1 ? this.#line("Frame") : this.#op("Add", this.#line("Frame"), this.#int(8));
+    // With a heap of its own, no earlier load stands for this one.
+    const limit = this.around.stops
+      ? this.#line(`Load i ${this.#state("stack_limit")} 0 ${this.lines.length}`)
+      : this.#int(RUNTIME.STACK_BOTTOM + (8 << 20));
+    return this.#op("Below", frame, limit);
+  }
+  #refuse(condition: Line, name: string, ...args: Operand[]) {
+    const [failure, next] = [this.#nextBlock++, this.#nextBlock++];
+    this.lines.push(`Branch ${condition} ${-failure} ${next}`, `Block ${failure}`);
+    this.#weigh(0);
+    this.#stub(name, ...args);
+    this.calls[this.calls.length - 1] |= 2 * UNUSED;
+    this.lines.push("Oops", `Block ${next}`);
+  }
+  get #frames() {
+    const own = [this.#body.flow.code.id, this.#instr.site];
+    return this.#outerFrames.length + this.#builtinFrame.length
+      ? this.#outerFrames.concat(own, this.#builtinFrame)
+      : own;
+  }
+  #invoke(id: number, args: Operand[], throws = true): Line {
+    let operands = args.length ? "" : " ";
+    for (const a of args) operands += " " + (typeof a === "object" ? this.#as(a, "V") : a);
+    this.#census?.calls(id);
+    if (throws && this.#checksStack && !this.#mayRecurse && this.#mayCloseCycle(id)) {
+      const isRare = this.#rarely || 16 * this.#count < this.#entries;
+      isRare && this.#rareChecks++ < 12 ? this.#stub("check_stack") : (this.#mayRecurse = true);
+    }
+    const handler = throws && this.#handler;
+    const next = handler ? this.#nextBlock++ : 0;
+    this.frames.push(throws ? this.#frames : this.frames[0]);
+    const isSeldom = this.#runsSeldom && !this.#isHot && !this.#block.inShortLoop;
+    this.calls.push(2 * (this.#group + (this.#notTaken && NOT_TAKEN) + (isSeldom ? SELDOM : 0)) + +throws);
+    const result = this.#line(
+      `Invoke i ${this.around.numberOf(id)} ${this.notes.push(throws ? this.#instr.node : undefined) - 1} ${next} ${handler ? -handler : 0}${operands}`,
+    );
+    this.ledger.call(result, id);
+    if (handler) this.#line(`Block ${next}`);
+    return result;
+  }
+  /** Each cycle has a call of a function that is no earlier in the source. One that is not warm checks for itself. */
+  #mayCloseCycle(id: number) {
+    const { op } = this.#instr;
+    const { stops } = this.around;
+    if (id >= FIRST_FUNCTION && FOR_CALLER.includes(id % 8)) id -= id % 8;
+    if (!id || (stops && GETTING_STUBS.has(id))) return true;
+    if (id < FIRST_FUNCTION)
+      return (op === "call" || op === "new") && !(stops ? STOPPING_STUBS : CHECKING_STUBS).has(id);
+    if (op === "lazy" || id < parseInt(this.#id) - 8) return false;
+    const callee = this.around.sourceOf(id);
+    return !callee || (callee.makesCalls && this.around.profile!.countsOf(id, 1, "peaks")?.[0]! >= WARM);
+  }
+  #stub(name: string, ...args: Operand[]): Line {
+    const { id, throws } = (this.around.records && STUBS.get(`noting_${name}`)) || STUBS.get(name)!;
+
+    return this.#invoke(id, args, throws);
+  }
+  #test(name: string, ...args: Operand[]): Line {
+    return this.#op("Trunc", this.#stub(name, ...args));
+  }
+  /** The address of the values, which stay there for one call. */
+  #list(values: Value[]): Line {
+    if (!values.length) return this.#int(0);
+    if (values.every(v => v.line === undefined)) {
+      const words = values.map(({ constant: x }) =>
+        typeof x === "number" ? [`${bitsOf(x)}`] : SPECIALS.includes(x) ? SPECIALS.indexOf(x) : linkOf(x),
+      );
+      for (const word of words) if (typeof word === "string") this.#link(word);
+      return this.#address(`v${JSON.stringify(words)}`);
+    }
+    this.#scratch = Math.max(this.#scratch, values.length);
+    values.forEach((v, n) => this.#store(this.#as(v, "V"), 2, 8 * n));
+    return 2;
+  }
+
+  // Values
+
+  #repOf(type: number): Rep {
+    return !type
+      ? "V"
+      : type === BOOL
+        ? "B"
+        : within(type, INTEGER)
+          ? "I"
+          : this.#hasHot && within(type, NUMBER)
+            ? "D"
+            : "V";
+  }
+  /** Each use that needs the object fills it again, so there should only be one. */
+  #mayStayUnmade() {
+    const { flow } = this;
+    if (!this.#isWarm || this.around.without.includes("scalars")) return false;
+    const users = flow.usersOf(this.#instr.dst).flatMap(use => (use.op === "mov" ? flow.usersOf(use.dst) : use));
+    return users.filter(({ op, args }) => op !== "nonnull" && (op !== "get" || !flow.constants[args[1]])).length <= 1;
+  }
+  #isOnlyRead() {
+    return this.#mayStayUnmade() && isOnlyUsed(this.flow, this.#instr.dst, readsObject, this.around.otherFunction);
+  }
+  #partOf({ unmade }: Value, index: Value) {
+    const key = unmade?.keys && nameIn(index);
+    if (!key || key.startsWith(HIDDEN)) return;
+    const lacks = !(key in Object.prototype);
+    return unmade.parts[unmade.keys!.lastIndexOf(key)] ?? (lacks ? UNDEFINED : undefined);
+  }
+  #filled(v: Value): Value {
+    return v.unmade ? (v.unmade.fill(), { ...v, unmade: undefined }) : v;
+  }
+  #repIn(r: Reg, types = this.flow.types): Rep {
+    return this.flow.proofs?.isBoxed[r] ? "V" : this.#repOf(types[r]);
+  }
+  #made(line: Line, rep: Rep = "V"): Value {
+    if (rep === "V") this.claims?.types.set(line, this.flow.resultOf(this.#instr) || ANY);
+    if (this.#instr.type) this.claims?.solved.add(line);
+    return { line, rep, type: this.flow.resultOf(this.#instr) || ANY };
+  }
+  #constant({ op, x }: RegInstr): Value {
+    return { type: op === "word" ? WORD : typeOf(x), rep: "V", constant: x };
+  }
+  #variable(r: Reg) {
+    return this.#body.variables.get(r) ?? (this.#body.variables.set(r, this.#nextVariable), this.#nextVariable++);
+  }
+  #value(r: Reg): Value {
+    const v = this.#contents(r);
+    if (FINDS_DANGLING && v.rep === "V" && v.line && v.type & (STRING | OBJECT) && !this.around.records)
+      this.#stub("in_use", v.line);
+    const { op, args, fact } = this.#instr;
+    let known = fact && v.line !== undefined && v.type !== WORD && this.flow.proofs!.known[r];
+    if (!known || this.#body.methods.has(r)) return v;
+    const isSubject = r === args[+(op === "call")] && op !== "new" && known !== UNKNOWN;
+    if (isSubject && fact!.subject.may && within(fact!.subject.may, known.may)) known = fact!.subject;
+    if (v.rep === "V") this.claims?.known.push({ line: v.line!, known, from: this.lines.length });
+    // The caller of an inlined function may know better.
+    if (!known.may || (v.known && within(v.known.may, known.may) && !known.kind)) return v;
+    const type = v.rep === "V" && v.type & (known.type | (known.type & NUMBER && NUMBER));
+    return { ...v, known, type: type || v.type };
+  }
+  #contents(r: Reg): Value {
+    const { constants, types, lowering } = this.flow;
+    if (constants[r]) return this.#constant(constants[r]);
+    const [type, slot] = [types[r] || ANY, this.#body.slots?.get(r)];
+    if (r <= lowering.sentValue) return { type, rep: "V", line: this.#parameters[r && r + 1] };
+    const rep = slot ? "V" : this.#repIn(r);
+    return (
+      this.#body.values.get(r) ??
+      this.#body.unmade?.get(r) ??
+      this.#body.fixed?.get(r) ?? {
+        type,
+        rep,
+        line: slot
+          ? this.#inSlot(type, this.#load(this.#parameters[0], slot))
+          : this.#line(`Get ${KINDS[rep]} ${this.#variable(r)}`),
+      }
+    );
+  }
+  #forget(first: number, bits: number) {
+    const [frame, offsets] = [this.#parameters[0], [] as number[]];
+    for (let rest = bits; rest; rest &= rest - 1) offsets.push(first + 8 * (31 - Math.clz32(rest & -rest)));
+    if (offsets.length > (this.#isWarm ? 6 : 2))
+      this.#stub("forget", this.#op("Add", frame, this.#int(first)), this.#int(bits));
+    else for (const offset of offsets) this.#store(this.#int(0), frame, offset, CONTENTS);
+  }
+  /** A frame has the counter of a loop inverted, or a long loop would reach the addresses of the heap. */
+  #inSlot(type: number, line: Line) {
+    this.claims?.types.set(line, type);
+    return type === WORD ? this.#op("BitXor", line, this.#int(-1)) : line;
+  }
+  /** The value of an operand, with the kinds that it has had. */
+  #watched(r: Reg): Value {
+    const [v, key] = [this.#value(r), keyOfOperand(this.#block, this.#instr, r)];
+    if (v.line === undefined || v.type === STRING || v.type === WORD || within(v.type, NUMBER | BOOL)) return v;
+    if (this.around.records) this.#stub("noting_value", v, this.#int(key));
+    const facts = this.#count && this.around.profile!.factsOf(this.#instr, key);
+    if (!facts || commonKinds(facts.kinds) !== commonKinds(facts.kinds, 16)) this.#mayFail = this.#instr;
+    const possible = v.known ? provenKinds(v.known) : 255;
+    const seen = (facts ? commonKinds(facts.kinds) & possible : 0) || (possible === 255 ? 0 : possible);
+    return seen ? { ...v, seen } : v;
+  }
+  #operands(i: RegInstr) {
+    const { types } = this.flow;
+    const isPlain =
+      i.op === "is"
+        ? !(i.x in TAGS) && i.x !== "object"
+        : i.op === "seq" &&
+          i.args.some(r => (this.flow.constants[r] && types[r] !== STRING) || within(types[r], OTHER | BOOL | OBJECT));
+    const watches = (WATCHED.has(i.op) && !isPlain) || (i.op === "runtime" && /^(iterate|taken?|close)$/.test(i.x));
+    const values: Value[] = [];
+    for (let n = 0; n < i.args.length; n++) values.push(watches ? this.#watched(i.args[n]) : this.#value(i.args[n]));
+    return values;
+  }
+  /** In chaos, every other function tests what has been proven of a value. The calls could hide a fault of the rest. */
+  #expect(v: Value, type = v.type) {
+    const id = idOf(this.flow.lowering.fn);
+    if (this.#count && isChaotic(id) && id & 8 && v.line !== undefined && !v.lent)
+      this.#invoke(STUBS.get("expect")!.id, [v, this.#int(type)], false);
+  }
+  #define(r: Reg, v: Value, isThrowing = false) {
+    if (v.unmade && this.flow.sets[r] === 1 && !this.#block.scan && !this.flow.slots.has(r))
+      return void (this.#body.unmade ??= new Map()).set(r, v);
+    v = this.#filled(v);
+    // A direct call leaves out the parameters that are not used.
+    if (!isThrowing && !this.#body.methods.has(r) && (this.#instr.op !== "param" || this.flow.uses[r]))
+      this.#expect(v, v.type & (this.flow.types[r] || ANY));
+    this.#body.values.set(r, v);
+    const slot = this.#body.slots?.get(r);
+    if (slot && v.type === WORD) v = { ...v, line: this.#inSlot(WORD, this.#as(v, "V")) };
+    if (slot) this.#store(this.#as(v, "V"), this.#parameters[0], slot, CONTENTS);
+    else if (this.flow.crossesBlocks[r]) this.#line(`Set ${this.#as(v, this.#repIn(r))} ${this.#variable(r)}`);
+  }
+  /** What is no number becomes a NaN that must not be boxed again. */
+  #as(v: Value, rep: Rep): Line {
+    v.unmade?.fill();
+    const { line, constant: x } = v;
+    if (line === undefined) {
+      if (rep === "B") return this.#word(+x);
+      if (rep === "D") return this.#line(`Const d ${bitsOf(typeof x === "number" ? x : NaN)}`);
+      // As for DToI, the caller has to test whether that is the same number.
+      if (typeof x === "number" && rep === "I" && !(Number.isInteger(x) && Math.abs(x) < 2 ** 63)) return this.#int(0);
+      if (typeof x === "number") return this.#int(rep === "I" || v.type === WORD ? x : bitsOf(x) + 2n ** 32n);
+      return SPECIALS.includes(x) ? this.#int(SPECIALS.indexOf(x)) : this.#address(linkOf(x));
+    }
+    if (v.rep === rep) return line;
+    if (rep === "B") return this.#op("BitAnd", this.#op("Trunc", line), this.#word(1));
+    if (rep === "I") return this.#op("DToI", this.#as(v, "D"));
+    if (rep === "D")
+      return v.rep === "I"
+        ? this.#op("IToD", line)
+        : this.#op("BitwiseCast", this.#op("Sub", this.#as(v, "V"), this.#int(2 ** 32)));
+    if (v.rep === "B") return this.#op("ZExt32", this.#op("Add", line, this.#word(2)));
+    return this.#op("Add", this.#op("BitwiseCast", this.#as(v, "D")), this.#int(2 ** 32));
+  }
+  #isNumber(v: Value) {
+    if (within(v.type, NUMBER) || !(v.type & NUMBER)) return this.#word(+!!(v.type & NUMBER));
+    return this.#op("NotEqual", this.#op("ZShr", this.#as(v, "V"), this.#word(32)), this.#int(0));
+  }
+  #isReference(v: Value) {
+    if (within(v.type, STRING | OBJECT | BIGINT)) return this.#word(1);
+    if (!(v.type & NUMBER)) return this.#not(this.#below(this.#as(v, "V"), SPECIALS.length));
+    return this.#isFrom(this.#as(v, "V"), 1 << 28, 28);
+  }
+  /** Whether it is an address from this one on. A long constant would be loaded from behind the code. */
+  #isFrom(line: Line, first: number, shift: number) {
+    const high = this.#op("ZShr", line, this.#word(shift));
+    return this.#below(this.#op("Sub", high, this.#int(first >>> shift)), -first >>> shift);
+  }
+  /** Shorter, for a fast path that goes on to check a tag or a shape. The least numbers pass, and point at BLANK. */
+  #needReference(v: Value, need: (condition: Line) => void, tags?: [number, number]) {
+    const line = this.#as(v, "V");
+    if (!within(v.type, STRING | OBJECT | BIGINT))
+      need(
+        RUNTIME.BLANK && v.type & NUMBER
+          ? this.#is(this.#op("ZShr", this.#op("Sub", line, this.#int(SPECIALS.length)), this.#word(32)), 0)
+          : this.#isReference(v),
+      );
+    if (tags) this.#needTag(v, need, tags);
+  }
+  #needTag(v: Value, need: Need, tags: [number, number]) {
+    const proven = v.type & NUMBER ? undefined : v.type === STRING ? TAGS.string : provenTags(v.known);
+    if (!proven || proven[0] < tags[0] || proven[1] > tags[1]) need(this.#hasTag(this.#as(v, "V"), tags));
+  }
+  #isOnHeap(line: Line) {
+    return this.#isFrom(line, RUNTIME.HEAP, 24);
+  }
+  #hasTag(line: Line, [first, last]: [number, number]) {
+    const tag = this.#tag(line);
+    return first === last
+      ? this.#op("Equal", tag, this.#word(first))
+      : this.#op("Below", this.#op("Sub", tag, this.#word(first)), this.#word(last - first + 1));
+  }
+  #isKind(v: Value, kind: string): Line {
+    const possible =
+      TYPES[kind] ??
+      (kind === "undefined" || kind === "%nullish" ? OTHER : kind === "object" ? OTHER | OBJECT : OBJECT);
+    if (!(v.type & possible) || (kind in TYPES && within(v.type, possible))) return this.#word(+!!(v.type & possible));
+    const line = this.#as(v, "V");
+    if (kind === "undefined" || kind === "%nullish")
+      return kind === "undefined" ? this.#is(line, 0) : this.#below(line, 2);
+    if (kind === "number") return this.#isNumber(v);
+    if (kind === "boolean") return this.#is(this.#op("BitOr", line, this.#int(1)), 3);
+    const [proven, wanted] = [provenTags(v.known), TAGS[kind]];
+    if (proven && wanted && wanted[0] <= proven[0] && proven[1] <= wanted[1]) return this.#isReference(v);
+    const slowly = () => this.#op("Equal", this.#test("kind", line), this.#word(TYPEOF.indexOf(kind)));
+    if (kind[0] !== "%" && !(this.#isWarm && (kind in TAGS || kind === "object"))) return slowly();
+    const ofReference = () =>
+      kind === "object"
+        ? this.#op("BitAnd", this.#op("ZShr", this.#word(OBJECT_TAGS), this.#tag(line)), this.#word(1))
+        : this.#hasTag(line, TAGS[kind]);
+    const ofOther = () => (kind === "object" ? this.#is(line, 1) : this.#word(0));
+    const anyhow = () => (kind[0] === "%" ? this.#and(this.#isReference(v), ofReference) : slowly());
+    const tags = this.#isWarm && (tagsOf(v) ?? (kind === "function" && seems(v, SEEN.other) && TAGS.function));
+    if (tags) {
+      const answer = kind === "object" ? tags !== TAGS.string : TAGS[kind][0] <= tags[0] && tags[1] <= TAGS[kind][1];
+      return this.#either("w", need => (this.#needReference(v, need, tags), this.#word(+answer)), anyhow);
+    }
+    if (this.#isWarm && seems(v, SEEN.small))
+      return this.#either("w", need => (need(this.#below(line, 4)), ofOther()), anyhow);
+    if (seems(v, ~SEEN.reference))
+      return this.#cases("w", need => (need(this.#not(this.#isReference(v))), ofOther()), ofReference);
+    return this.#cases("w", need => (need(this.#isReference(v)), ofReference()), ofOther, seems(v, SEEN.reference));
+  }
+  /** "share" is how often it has been true. */
+  #truthy(v: Value, share = 0.5): Line {
+    if (v.line === undefined && v.type !== BIGINT) return this.#word(+!!v.constant);
+    if (v.type === OBJECT) return this.#word(1);
+    if (v.type === BOOL) return this.#as(v, "B");
+    if (v.rep === "I") return this.#not(this.#is(v.line!, 0));
+    const isNonzero = () => {
+      const [x, zero] = [this.#as(v, "D"), this.#line("Const d 0")];
+      return this.#or(this.#op("GreaterThan", x, zero), () => this.#op("LessThan", x, zero));
+    };
+    if (v.rep === "D") return isNonzero();
+    const line = this.#as(v, "V");
+    if (within(v.type, OTHER | BOOL | OBJECT)) return this.#not(this.#below(line, 3));
+    const expected = (need: Need, kinds = v.seen! & ~SEEN.nullish): Line => {
+      if (within(kinds, SEEN.boolean)) return (need(this.#is(line, 3)), this.#word(1));
+      if (kinds === SEEN.number) return (need(this.#isNumber(v)), isNonzero());
+      if (within(kinds, SEEN.object))
+        return (this.#needReference(v, need, tagsOf({ ...v, seen: kinds }) ?? TAGS["%object"]), this.#word(1));
+      if (kinds & SEEN.boolean) return this.#or(this.#is(line, 3), () => expected(need, kinds & ~SEEN.boolean));
+      if (!within(kinds, SEEN.string)) return this.#test("truthy", line);
+      return (this.#needReference(v, need, TAGS.string), this.#op("NotEqual", this.#load(line, 4, "w"), this.#word(0)));
+    };
+    if (v.seen && (this.#isWarm || seems(v, SEEN.small))) {
+      const slowly = () => this.#test("truthy", line);
+      if (share % 1 && (share < 0.02 || share > 0.98)) this.#mayFail = this.#instr;
+      if (seems(v, SEEN.nullish) || (share < 0.02 && seems(v, SEEN.small)))
+        return this.#either("w", need => (need(this.#below(line, 3)), this.#word(0)), slowly);
+      if (seems(v, SEEN.small) && share <= 0.98)
+        return this.#either("w", need => (need(this.#below(line, 4)), this.#is(line, 3)), slowly);
+      const rest = () => this.#either("w", expected, slowly);
+      if (share > 0.98 || !(v.seen & SEEN.small)) return rest();
+      return this.#choose("w", this.#below(line, 3), () => this.#word(0), rest, 1 - share);
+    }
+    if (!this.#isWarm) return this.#test("truthy", line);
+    if (!this.#isHot)
+      return this.#and(this.#not(this.#below(line, 3)), () =>
+        this.#or(this.#is(line, 3), () => this.#test("truthy", line)),
+      );
+    const ofReference = () =>
+      this.#either(
+        "w",
+        need => (need(this.#hasTag(line, TAGS["%object"])), this.#word(1)),
+        () => this.#test("truthy", line),
+      );
+    const ofOther = () => this.#choose("w", this.#isNumber(v), isNonzero, ofReference);
+    return v.type & (OTHER | BOOL)
+      ? this.#choose("w", this.#below(line, 16), () => this.#is(line, 3), ofOther)
+      : ofOther();
+  }
+  #equals(a: Value, b: Value): Line {
+    if (a.line === undefined) [a, b] = [b, a];
+    const same = (rep: Rep) => this.#op("Equal", this.#as(a, rep), this.#as(b, rep));
+    const either = (bits: number) => within(a.type, bits) || within(b.type, bits);
+    if (either(OTHER | BOOL | OBJECT) || (a.rep === "V" && typeof b.constant === "number" && b.constant))
+      return same("V");
+    if (either(NUMBER)) return same(within(a.type | b.type, INTEGER) ? "I" : "D");
+    const slowly = () => this.#test("seq", a, b);
+    // That needs no look at either.
+    if (this.#isWarm && b.line !== undefined && this.#shareOfResult() > 0.9 && seems(a, ~(SEEN.number | SEEN.text)))
+      return this.#either("w", need => (need(same("V")), need(this.#not(this.#isNumber(a))), this.#word(1)), slowly);
+    const expected = this.#isWarm && b.line !== undefined && this.#equalsAsSeen(a, b);
+    if (expected) return this.#either("w", expected, slowly);
+    if (!this.#isHot && !(typeof b.constant === "string" && this.#count >= WARM)) return slowly();
+    const x = this.#as(a, "V");
+    const unless = (differs: Line) => this.#either("w", need => (need(differs), this.#word(0)), slowly);
+    if (b.constant === "" && seems(a, SEEN.string))
+      return this.#either(
+        "w",
+        need => (this.#needReference(a, need, TAGS.string), this.#not(this.#load(x, 4, "w"))),
+        slowly,
+      );
+    // Two strings of the image are equal only if they are the same.
+    if (
+      typeof b.constant === "string" &&
+      a.seen! & SEEN.text &&
+      seems(a, SEEN.string) &&
+      this.#shareOfResult() > 0.02
+    ) {
+      const quickly = (need: Need) => {
+        this.#needReference(a, need);
+        const isAsLong = this.#op("Equal", this.#load(x, 4, "w"), this.#word(b.constant.length));
+        return this.#choose("w", isAsLong, slowly, () => this.#word(0), this.#shareOfResult() - 0.01);
+      };
+      return this.#either("w", quickly, slowly);
+    }
+    if (typeof b.constant === "string" && a.seen! & SEEN.text && seems(a, SEEN.string))
+      return this.#either(
+        "w",
+        need => (
+          this.#needReference(a, need),
+          need(this.#op("NotEqual", this.#load(x, 4, "w"), this.#word(b.constant.length))),
+          this.#word(0)
+        ),
+        () => this.#or(same("V"), slowly),
+      );
+    if (typeof b.constant === "string")
+      return this.#cases(
+        "w",
+        need => (need(this.#below(x, RUNTIME.HEAP)), same("V")),
+        () =>
+          this.#and(this.#not(this.#isNumber(a)), () =>
+            unless(this.#op("NotEqual", this.#load(x, 4, "w"), this.#word(b.constant.length))),
+          ),
+      );
+    return this.#choose(
+      "w",
+      this.#isNumber(a),
+      () => same("D"),
+      () =>
+        this.#or(same("V"), () =>
+          this.#and(this.#not(this.#below(x, 16)), () => unless(this.#hasTag(x, TAGS["%object"]))),
+        ),
+    );
+  }
+  #equalsAsSeen(a: Value, b: Value): ((need: Need) => Line) | undefined {
+    const [x, y] = [this.#as(a, "V"), this.#as(b, "V")];
+    const same = () => this.#op("Equal", x, y);
+    const [small, object, number, unique] = [SEEN.small, SEEN.object, SEEN.number, SEEN.small | SEEN.object].map(
+      kinds => [a, b].find(v => seems(v, kinds)),
+    );
+    const isSmall = (v: Value) => this.#below(this.#as(v, "V"), 16);
+    const needUnique = (v: Value, need: Need) => this.#needReference(v, need, [TAG.object, TAG.bytes + 1]);
+    if (small) return need => (need(isSmall(small)), same());
+    if (object) return need => (needUnique(object, need), same());
+    if (number) return need => (need(this.#isNumber(number)), this.#op("Equal", this.#as(a, "D"), this.#as(b, "D")));
+    if ([a, b].every(v => seems(v, SEEN.small | SEEN.atom)))
+      return need => (need(this.#below(x, RUNTIME.HEAP)), need(this.#below(y, RUNTIME.HEAP)), same());
+    if (unique)
+      return need => (
+        this.#choose(
+          "v",
+          this.#not(isSmall(unique)),
+          () => needUnique(unique, need),
+          () => {},
+        ),
+        same()
+      );
+    if ([a, b].every(v => seems(v, SEEN.string)))
+      return need => {
+        this.#needReference(a, need, TAGS.string);
+        this.#needReference(b, need);
+        const areAsLong = this.#op("Equal", this.#load(x, 4, "w"), this.#load(y, 4, "w"));
+        return this.#and(areAsLong, () => this.#or(same(), () => this.#test("seq", x, y)));
+      };
+    if (seems(a, ~SEEN.number))
+      return need => (need(this.#not(this.#isNumber(a))), this.#or(same(), () => this.#test("seq", x, y)));
+  }
+  /** As a word, if it is an integer of 31 bits and not -0. */
+  #natural(v: Value, need: Need) {
+    const isInteger = within(v.type, INTEGER);
+    const n = isInteger ? this.#as(v, "I") : this.#op("DToI", this.#as(v, "D"));
+    need(this.#op("Below", n, this.#int(2 ** 31 - 1)));
+    if (!isInteger) need(this.#op("Equal", this.#as({ type: INT, rep: "I", line: n }, "V"), this.#as(v, "V")));
+    return this.#op("Trunc", n);
+  }
+  /** The low 32 of a number. */
+  #bitsOf(v: Value, need: Need) {
+    if (within(v.type, INTEGER)) return this.#op("Trunc", this.#as(v, "I"));
+    // What does not fit becomes an extreme, and so does NaN on x64.
+    const n = this.#op("DToI", this.#as(v, "D"));
+    need(this.#op("GreaterEqual", this.#op("BitXor", n, this.#op("Add", n, n)), this.#int(0)));
+    return this.#op("Trunc", n);
+  }
+  #arithmetic(i: RegInstr, a: Value, b: Value): Value {
+    const [binary, operation, unary] = OPERATORS.get(i.x ?? i.op)!;
+    const [isTest, isBitwise, type] = [i.op !== "binary", BITWISE.has(i.x), this.flow.resultOf(i) || ANY];
+    const slowly = () =>
+      isTest
+        ? this.#made(this.#test(binary, a, b), "B")
+        : this.#made(isUnary(i) ? this.#stub(unary, a) : this.#make(binary, a, b));
+    const { sites, slots } = this.#body.appends ?? {};
+    if (sites?.has(i)) return this.#made(this.#stub("extend_text", a, b, slots!.get(sites.get(i)!)!));
+    const areIntegers = within(a.type | b.type, INTEGER);
+    const pays = this.#isHot
+      ? !seems(a, ~SEEN.number) && !seems(b, ~SEEN.number)
+      : this.#isWarm && seems(a, SEEN.number) && seems(b, SEEN.number);
+    if (i.x === "%" && pays && a.type & NUMBER && b.type & NUMBER) {
+      const quickly = (need: Need) => {
+        const [x, y] = [a, b].map(v => this.#natural(v, need));
+        need(y);
+        return this.#as({ type: INT, rep: "I", line: this.#op("ZExt32", this.#op("Mod", x, y)) }, rep);
+      };
+      const rep = this.#repOf(type);
+      return this.#made(
+        this.#either(KINDS[rep], quickly, () => this.#as(slowly(), rep)),
+        rep,
+      );
+    }
+    if (!operation || !(a.type & NUMBER && b.type & NUMBER) || !(pays || areIntegers)) return slowly();
+    const quickly = (need: (condition: Line) => void): Value => {
+      for (const v of [a, b])
+        if (!within(v.type, NUMBER) && !(isBitwise && process.arch === "x64")) need(this.#isNumber(v));
+      const rep = areIntegers && (isTest || within(type, INTEGER)) ? "I" : "D";
+      if (!isBitwise) return this.#made(this.#op(operation, this.#as(a, rep), this.#as(b, rep)), isTest ? "B" : rep);
+      const [x, y] = [a, b].map(v => this.#bitsOf(v, need));
+      return this.#made(this.#op(i.x === ">>>" ? "ZExt32" : "SExt32", this.#op(operation, x, y)), "I");
+    };
+    if (areIntegers || (!isBitwise && within(a.type | b.type, NUMBER))) return quickly(() => {});
+    const rep = this.#repOf(type);
+    return this.#made(
+      this.#either(
+        KINDS[rep],
+        need => this.#as(quickly(need), rep),
+        () => this.#as(slowly(), rep),
+      ),
+      rep,
+    );
+  }
+
+  // Objects
+
+  #replace(base: Line, offset: number, v: Value) {
+    const isPlain = v.line === undefined || !(v.type & (STRING | OBJECT | BIGINT));
+    if (!isPlain && !this.#isWarm) return void this.#stub("store", this.#op("Add", base, this.#int(offset)), v);
+    this.#store(this.#as(v, "V"), base, offset, CONTENTS);
+    const note = () => this.#setCard(this.#op("Add", base, this.#int(offset)));
+    if (isPlain || this.lines[base].startsWith("Slot") || this.#bare.has(base)) return;
+    within(v.type, NUMBER | BIGINT) && v.type & NUMBER
+      ? this.#either("v", need => need(this.#isNumber(v)), note)
+      : note();
+  }
+  #setCard(address: Line) {
+    const card = this.#op("ZShr", address, this.#word(Math.log2(RUNTIME.CARD)));
+    this.#line(`Store8 ${this.#word(255)} ${card} ${RUNTIME.CARDS} ${CARDS}`);
+  }
+  /** Reads of one key in one shape share a site. Nothing in it tells a value from an accessor. */
+  #site(key: string, facts?: Facts, isOfAccessor = false) {
+    this.#link(linkOf(key));
+    const id = facts?.shape
+      ? `${facts.shape}:${facts.callee ?? 0}`
+      : `${this.flow.code.id}.${(facts && receiverOf(this.#instr)) ?? (this.#instr as IrInstr).index}`;
+    return this.#address(`c${+isOfAccessor}${id} ${key}`);
+  }
+  #hasWord(base: Line, offset: number, address: Line) {
+    return this.#op("Equal", this.#load(base, offset, "w", LAYOUTS), this.#op("Trunc", address));
+  }
+  /** All claims about a shape stand or fall together, so one check does for them. */
+  #shape(name: number, position: number, kind: number, key: string, callee = 0) {
+    this.#link(claimOf(name, position, kind, key, callee));
+    this.claims?.slots.add(`S${name} ${position} ${!!(kind & CLAIMS_WRITES)}`);
+    if (kind & CLAIMS_INSIDE) this.claims?.slots.add(`S${name}`);
+    return this.#address(`S${name}`);
+  }
+  /** The method or the getter of a struct, or undefined for a key that it lacks. */
+  #inherited(object: Value, key: string, { shape, claims, callee = 0, kinds }: Facts, need: Need): Value {
+    const kind = claims! & CLAIMS_ABOVE;
+    const id = kind !== CLAIMS_NOTHING_ABOVE && callee >= FIRST_FUNCTION && !(kinds & FINDS_CLOSURE) ? callee : 0;
+    this.#needShape(object, this.#shape(shape, ABSENT, kind, key, id), need);
+    if (kind === CLAIMS_NOTHING_ABOVE) return UNDEFINED;
+    if (id) return (this.#link(`f${id}`), { type: OBJECT, rep: "V", constant: new Link(`f${id}`) });
+    const line = this.#load(this.#address(claimOf(shape, ABSENT, kind | CLAIMS_ANSWER, key)), 0);
+    return (this.claims?.framed.set(line, TAG.function), { type: OBJECT, rep: "V", line });
+  }
+  #callInherited(f: Value, { callee = 0 }: Facts, self: Value, args: Value[], need: Need) {
+    const id = callee >= FIRST_FUNCTION ? callee : 0;
+    if (id && f.line) need(this.#hasWord(f.line, 20, this.#address(`i${id}`)));
+    const flow = id && this.#inlinable(id);
+    if (!this.#checksStack && (!flow || makesCalls(flow.blocks))) need(this.#not(this.#isStackLow()));
+    return flow ? this.#as(this.#inline(flow, [f, self, ...args]), "V") : this.#enter(id, f, self, args);
+  }
+  #mayAdd(key: string, { claims }: Facts) {
+    return claims === (CLAIMS_INSIDE | CLAIMS_NOTHING_ABOVE) && !key.startsWith(HIDDEN) && key !== "lastIndex";
+  }
+  /** The stores that wait for the last one of their run. */
+  #added: { i: RegInstr; facts: Facts; args: Value[]; verb: string }[] = [];
+  /** A run of stores that add keys to a struct has one check. */
+  #add(i: RegInstr, facts: Facts, args: Value[], verb: string) {
+    const { instrs, handler } = this.#block;
+    this.#added.push({ i, facts, args, verb });
+    let n = instrs.indexOf(i) + 1;
+    while (/^(mov|array|object|closure)$/.test(instrs[n].op) && instrs[n].dst !== i.args[0]) n++;
+    const next = instrs[n];
+    const goesOn =
+      !handler &&
+      !this.#body.appends &&
+      next.op === "set" &&
+      next.args[0] === i.args[0] &&
+      next.fact?.slot === undefined &&
+      next.fact?.isReached !== false &&
+      !next.guards?.isUnreached;
+    const key = goesOn && this.flow.constants[next.args[1]] && nameIn(this.#contents(next.args[1]));
+    const then = key && this.around.profile!.factsOf(next, key);
+    if (
+      then &&
+      then.shape === nameAfter(facts.shape, [args[1].constant, 0]) &&
+      then.slot === facts.slot + 1 &&
+      this.#mayAdd(key, then)
+    )
+      return;
+    const run = this.#added.splice(0);
+    const keys = run.map(({ i, args }) => [args[1].constant, i.x ? 0 : CLAIMS_NOTHING_ABOVE] as [string, number]);
+    this.#fill(
+      args[0],
+      run[0].facts,
+      keys,
+      run.map(({ args }) => args[2]),
+      () => run.forEach(({ i, verb, args }) => ((this.#instr = i), this.#stub(verb, ...args))),
+    );
+  }
+  #fill(
+    object: Value,
+    { shape, slot }: Facts,
+    keys: [key: string, claims: number][],
+    values: Value[],
+    slowly: () => void,
+  ) {
+    const [o, first, name] = [
+      this.#as(object, "V"),
+      slot - ABSENT,
+      keys.reduce((name, [key]) => nameAfter(name, [key, 0]), shape),
+    ];
+    const quickly = (need: Need) => {
+      const [after] = keys.map(([key, claims], n) =>
+        this.#shape(name, first + n, CLAIMS_WRITES | CLAIMS_INSIDE | claims, key),
+      );
+      this.#needShape(
+        object,
+        this.#field(this.#address(claimOf(name, first, CLAIMS_ORIGIN | CLAIMS_ANSWER, keys.at(-1)![0])), 0),
+        need,
+      );
+      const offsets: number[] = [];
+      values.forEach((v, n) => {
+        this.#store(this.#as(v, "V"), o, 20 + 8 * (first + n), CONTENTS);
+        if (v.line !== undefined && v.type & (STRING | OBJECT | BIGINT)) offsets.push(20 + 8 * (first + n));
+      });
+      this.#store(this.#op("Trunc", after), o, 4, LAYOUTS);
+      for (let at = offsets[0]; at < offsets.at(-1)! + RUNTIME.CARD; at += RUNTIME.CARD)
+        this.#setCard(this.#op("Add", o, this.#int(Math.min(at, offsets.at(-1)!))));
+    };
+    this.#either("v", quickly, slowly);
+  }
+  #needShape(v: Value, shape: Line, need: Need) {
+    this.#needReference(v, need);
+    need(this.#op("Equal", this.#load(this.#as(v, "V"), 4, "w", LAYOUTS), this.#op("Trunc", shape)));
+  }
+  /** If they are inside the object, a value need not wait for their address. */
+  #slots(o: Line, facts: Facts, need: Need) {
+    if (facts.claims! & CLAIMS_INSIDE) return this.#op("Add", o, this.#int(20));
+    if (facts.whereabouts & HAS_MOVED || this.#count < HOT) return this.#field(o, 12, LAYOUTS);
+    const inside = this.#op("Add", o, this.#int(20));
+    return (need(this.#hasWord(o, 12, inside)), inside);
+  }
+  /** A read that needs no cache, or one for all reads of the key. */
+  #getByLayout(
+    object: Value,
+    index: Value,
+    facts: Facts,
+    verb: "get" | "has" = "get",
+    triesPacked = true,
+  ): Line | undefined {
+    const asks = verb === "has";
+    const [key, o, { slot }] = [index.constant as string, this.#as(object, "V"), facts];
+    const whereabouts = facts.whereabouts & (IS_OWN | IS_ABSENT);
+    const mayLack = this.flow.lowering.part.sealed && !(key in Object.prototype) && !key.startsWith(HIDDEN);
+    const isPlain = () => this.#hasWord(o, 8, this.#address("pObject.prototype"));
+    const lacks = slot === RUNTIME.ABSENT;
+    // The header of a packed literal tells all of its keys, and its prototype.
+    const struct = triesPacked && this.#count >= WARM ? (structsById.get(facts.shape) ?? guessedAs(facts)) : undefined;
+    if (struct?.isBodiless && (struct.names.includes(key) ? asks : mayLack)) {
+      const quickly = (need: Need) => {
+        (this.#needReference(object, need), need(this.#hasHeader(o, struct)));
+        return this.#int(+struct.names.includes(key));
+      };
+      const ordinarily = () => this.#getByLayout(object, index, facts, verb, false) ?? this.#stub(verb, o, index);
+      return this.#either("i", quickly, ordinarily);
+    }
+    if (facts.claims! & CLAIMS_ABOVE) {
+      if (
+        this.#count < WARM ||
+        key.startsWith(HIDDEN) ||
+        (asks && (facts.claims! & CLAIMS_ABOVE) !== CLAIMS_NOTHING_ABOVE)
+      )
+        return;
+      const quickly = (need: Need) => {
+        const f = this.#inherited(object, key, facts, need);
+        return (facts.claims! & CLAIMS_ABOVE) === CLAIMS_GETTER
+          ? this.#callInherited(f, facts, object, [], need)
+          : this.#as(f, "V");
+      };
+      return this.#either("i", quickly, () => this.#stub(verb, o, index));
+    }
+    if (slot < 0 || !whereabouts || (lacks && !mayLack)) return;
+    if (facts.shape) {
+      const shape = this.#shape(facts.shape, slot, facts.claims!, key);
+      if (this.#count < WARM)
+        return lacks
+          ? this.#stub("get_absent", o, index, shape)
+          : this.#stub("get_slot", o, index, shape, this.#int(slot));
+      const quickly = (need: (condition: Line) => void) => {
+        this.#needShape(object, shape, need);
+        return lacks
+          ? (facts.claims || need(isPlain()), this.#int(0))
+          : asks
+            ? this.#int(1)
+            : this.#load(this.#slots(o, facts, need), 8 * slot);
+      };
+      return this.#either("i", quickly, () => this.#stub(verb, o, index));
+    }
+    if (this.#count < COLUMNED) return;
+    const column = this.#address(`K${key}`);
+    const quickly = (need: Need) => {
+      const position = this.#positionIn(column, object, need);
+      const isOwn = () => this.#op("Below", position, this.#word(RUNTIME.COLUMN_ABSENT));
+      const isAbsent = () => this.#op("Equal", position, this.#word(RUNTIME.COLUMN_ABSENT));
+      const offset = () => this.#op("Shl", this.#op("ZExt32", position), this.#word(3));
+      const own = () => (
+        need(isOwn()),
+        asks ? this.#int(1) : this.#load(this.#op("Add", this.#field(o, 12), offset()), 0)
+      );
+      const isBare = () => this.#not(this.#load(o, 8, "w", LAYOUTS));
+      const inheritsNone = () =>
+        facts.whereabouts & IS_ELSEWHERE ? this.#op("BitOr", isPlain(), isBare()) : isPlain();
+      const absent = () => (need(isAbsent()), need(inheritsNone()), this.#int(0));
+      if (!mayLack) return own();
+      const share = whereabouts === (IS_OWN | IS_ABSENT) ? 0.8 : 0.99;
+      return lacks ? this.#choose("i", isAbsent(), absent, own, share) : this.#choose("i", isOwn(), own, absent, share);
+    };
+    return this.#either("i", quickly, () => this.#stub(`${verb}_column`, o, index, column));
+  }
+  #positionIn(column: Line, object: Value, need: Need) {
+    const shape = (this.#needReference(object, need), this.#load(this.#as(object, "V"), 4, "w", LAYOUTS));
+    const row = this.#op("ZExt32", this.#op("BitAnd", shape, this.#word(4 * RUNTIME.COLUMN - 4)));
+    return this.#op("BitXor", this.#load(this.#op("Add", row, column), 0, "w"), shape);
+  }
+  /** Returns whether the profile knows the shape. */
+  #setByLayout(i: RegInstr, object: Value, index: Value, v: Value, verb: string) {
+    const key: string = index.constant;
+    const facts = this.#count ? this.around.profile?.factsOf(i, key) : undefined;
+    if (facts?.changes! > 1 || facts?.slot! >= ABSENT) this.#mayFail = i;
+    // Closures share the slots of these.
+    if (
+      !facts?.shape ||
+      facts.slot < 0 ||
+      !key ||
+      (!(facts.claims! & CLAIMS_INSIDE) && /^(length|name|prototype)$/.test(key))
+    )
+      return false;
+    const [o, { slot }] = [this.#as(object, "V"), facts];
+    if (slot >= RUNTIME.ABSENT) {
+      if (facts.claims! & CLAIMS_INSIDE && this.#isWarm && (i.x || this.#mayAdd(key, facts)))
+        return (this.#add(i, facts, [object, index, v], verb), true);
+      if (verb !== "define") return false;
+      const next = this.#shape(nameAfter(facts.shape, [key, 0]), slot - ABSENT, CLAIMS_WRITES, key);
+      return (this.#stub("extend", o, index, v, next, this.#int(slot - RUNTIME.ABSENT)), true);
+    }
+    const shape = this.#shape(facts.shape, slot, CLAIMS_WRITES | (facts.claims! & CLAIMS_INSIDE), key);
+    if (!this.#isWarm && verb === "set") return (this.#stub("set_slot", o, index, v, shape, this.#int(slot)), true);
+    const quickly = (need: (condition: Line) => void) => {
+      this.#needShape(object, shape, need);
+      facts.claims! & CLAIMS_INSIDE
+        ? this.#replace(o, 20 + 8 * slot, v)
+        : this.#replace(this.#field(o, 12, LAYOUTS), 8 * slot, v);
+    };
+    return (this.#either("v", quickly, () => this.#stub(verb, o, index, v)), true);
+  }
+  #index(list: Line, index: Value, need: (condition: Line) => void) {
+    const isInteger = within(index.type, INTEGER);
+    const n = isInteger ? this.#as(index, "I") : this.#op("DToI", this.#as(index, "D"));
+    if (!isInteger) need(this.#op("Equal", this.#op("IToD", n), this.#as(index, "D")));
+    return (need(this.#op("Below", n, this.#field(list, 4))), n);
+  }
+  #element(list: Line, index: Line, need: (condition: Line) => void) {
+    const found = this.#load(this.#op("Add", this.#field(list, 8), this.#op("Shl", index, this.#word(3))), 0);
+    return (need(this.#not(this.#is(found, 4))), found);
+  }
+  /** The object of the prelude and the keys that a read follows. Nothing may come between one step and the next. */
+  #pathOf(i: RegInstr, object: Value, key: string) {
+    const [{ read, path } = {} as never, { instrs }] = [this.#builtin, this.#block];
+    if (object.constant?.name === "pglobalThis") return ["globalThis", key];
+    if (read?.dst === i.args[0] && path.length === 2 && instrs[instrs.indexOf(i) - 1] === read) return [...path, key];
+  }
+  /** The cell of a member is only filled while that of its holder is, so the first of the two reads is left to the slow path. */
+  #getMemberOfGlobal(i: RegInstr, object: Value, key: Value, position: number): Value | undefined {
+    const [holder, next] = [this.#holder, this.#block.instrs[position + 1]];
+    if (holder) {
+      const path = ["globalThis", holder.key, key.constant];
+      const [first, second] = [2, 3].map(
+        n => (this.#link(linkOf(path[n - 1])), this.#address(`B${JSON.stringify(path.slice(0, n))}`)),
+      );
+      const found = this.#load(second, 0);
+      const slowly = () => {
+        this.#instr = holder.read;
+        const global = this.#stub("get_builtin", this.#address("pglobalThis"), first);
+        return ((this.#instr = i), this.#stub("get_builtin", global, second));
+      };
+      this.#holder = undefined;
+      return this.#made(this.#either("i", need => (need(this.#not(this.#is(found, 4))), found), slowly));
+    }
+    if (object.constant?.name !== "pglobalThis" || this.#count < WARM || next.op !== "get" || next.args[0] !== i.dst)
+      return;
+    const name = this.flow.constants[next.args[1]]?.x;
+    if (i.guards?.result || next.guards?.subject) return;
+    if (this.flow.uses[i.dst] !== 1 || !nameIn(key) || !/^(env|platform)$/.test(name)) return;
+    return ((this.#holder = { read: i, key: key.constant }), object);
+  }
+  #getBuiltin(o: Line, path: string[], check?: (need: (condition: Line) => void) => void) {
+    this.#link(linkOf(path.at(-1)!));
+    const cell = this.#address(`B${JSON.stringify(path)}`);
+    const quickly = (need: (condition: Line) => void) => {
+      const found = (check?.(need), this.#load(cell, 0));
+      return (need(this.#not(this.#is(found, 4))), found);
+    };
+    return this.#either("i", quickly, () => this.#stub("get_builtin", o, cell));
+  }
+  #varies(facts: Facts) {
+    const counts = this.around.profile!.countsOf(idOf(this.flow.lowering.fn), this.flow.blocks.length);
+    return facts.changes > (counts?.[this.#block.id] ?? 0) / 20;
+  }
+  #bySite(object: Value, site: Line, body: number, need: (condition: Line) => void) {
+    const o = this.#as(object, "V");
+    this.#needReference(object, need, body === 16 ? TAGS["%indexed"] : undefined);
+    need(this.#op("Equal", this.#load(o, body), this.#load(site, 0)));
+    const slots = this.#op("BitAnd", this.#load(o, body + 8, "w"), this.#load(site, 8, "w"));
+    return this.#load(this.#op("ZExt32", this.#op("Add", slots, this.#load(site, 12, "w"))), 0);
+  }
+  #getByAccessor(object: Value, index: Value, facts: Facts): Line {
+    if (!this.#isWarm || facts.kinds & (OF_LIST | OF_STRING | OF_OTHER) || this.#varies(facts))
+      return this.#stub("get_accessor", object, index);
+    const [site, id] = [this.#site(index.constant, facts, true), facts.callee! >= FIRST_FUNCTION ? facts.callee! : 0];
+    const quickly = (need: (condition: Line) => void) => {
+      const getter = this.#load(this.#field(this.#bySite(object, site, 4, need), 8), 0);
+      const [builtin] = BUILTINS.get(facts.callee!) ?? [];
+      if (builtin) {
+        need(this.#op("Equal", getter, this.#address(`p${builtin}`)));
+        return this.#enter(facts.callee!, { type: OBJECT, rep: "V", line: getter }, object, []);
+      }
+      const isConstant = id && !(facts.kinds & FINDS_CLOSURE);
+      need(isConstant ? this.#op("Equal", getter, this.#address(`f${id}`)) : this.#not(this.#is(getter, 0)));
+      if (id && !isConstant) need(this.#op("Equal", this.#field(getter, 20), this.#address(`i${id}`)));
+      if (id) this.claims?.guesses.push([this.lines.length, getter, id]);
+      const flow = id && this.#inlinable(id);
+      // A function that calls none does not check the stack.
+      if (!this.#checksStack && (!flow || makesCalls(flow.blocks))) need(this.#not(this.#isStackLow()));
+      if (flow) this.ledger.getters.add(id);
+      if (flow) return this.#as(this.#inline(flow, [{ type: OBJECT, rep: "V", line: getter }, object]), "V");
+      return this.#enter(id, { type: OBJECT, rep: "V", line: getter }, object, []);
+    };
+    return this.#either("i", quickly, () => this.#stub("get_accessor_at", object, site));
+  }
+  /** A Buffer is like a Uint8Array, and their tags differ in one bit. */
+  #isLike(o: Line, tag: number) {
+    if ((tag | 8) !== BUFFER) return this.#hasTag(o, [tag, tag]);
+    return this.#op("Equal", this.#op("BitOr", this.#tag(o), this.#word(8)), this.#word(BUFFER));
+  }
+  #setComputed(i: RegInstr, object: Value, index: Value, v: Value, verb: string) {
+    const slowly = () => this.#stub(`${verb}_computed`, object, index, v);
+    const tag =
+      this.#isWarm &&
+      index.type & NUMBER &&
+      (this.around.profile?.factsOf(i, "")?.position ?? (this.#block.isTight && BUFFER));
+    const [load, shift] = INTEGER_ARRAYS.get(`${tag}`) ?? [];
+    if (!tag || (tag !== TAG.array && !(load && v.type & NUMBER))) return slowly();
+    if (this.around.profile?.factsOf(i, "")?.kinds) this.#mayFail = i;
+    const quickly = (need: (condition: Line) => void) => {
+      const o = this.#as(object, "V");
+      this.#needReference(object, need);
+      need(this.#isLike(o, tag));
+      const offset = this.#op("Shl", this.#index(o, index, need), this.#word(load ? +shift : 3));
+      const at = this.#op("Add", this.#field(o, 8), offset);
+      if (!load) need(this.#not(this.#load(this.#state("list_flags"), 0, "w")));
+      if (!load) return (need(this.#not(this.#load(this.#field(o, 16), 0, "w"))), this.#replace(at, 0, v));
+      const isInteger = within(v.type, INTEGER);
+      const n = this.#op("Trunc", isInteger ? this.#as(v, "I") : this.#op("DToI", this.#as(v, "D")));
+      if (!isInteger) need(this.#op("Equal", this.#op("IToD", this.#op("SExt32", n)), this.#as(v, "D")));
+      this.#line(`${["Store8", "Store16", "Store"][+shift]} ${n} ${at} 0 0`);
+    };
+    this.#either("v", quickly, slowly);
+  }
+
+  // Facts that are not trusted. See guards.ts.
+
+  #guardResult(v: Value, known: Known, r: Reg) {
+    // What stands in for an object in variables is of no kind, and is only read.
+    this.#guard(v, this.#body.scalars?.has(r) ? { ...known, kind: undefined } : known);
+  }
+  /** Ends the program unless the value is as the solver says. */
+  #guard(v: Value, { may, kind, isPlain, functions }: Known) {
+    const found = (v.line === undefined && typeOfConstant(v.constant)) || mayOfType(v.type);
+    if (!(v.type & OBJECT) && within(found, may)) return;
+    if (functions?.includes(v.lent ?? v.closes ?? (v.constant?.name?.[0] === "f" ? +v.constant.name.slice(1) : 0)))
+      return;
+    const [line, rest] = [this.#as(v, "V"), may & ~SPECIAL];
+    this.hasTrap = true;
+    const slowly = () => {
+      const ids = this.#list(functions ? [...functions, undefined].map(constantOf) : []);
+      this.#stub("guard", line, this.#int(may | (KINDS_OF_FACTS.indexOf(kind) << 16) | (+isPlain << 21)), ids);
+    };
+    if (!this.#isWarm) return slowly();
+    const [first, last] = [31 - Math.clz32(may & -may), 31 - Math.clz32(may)];
+    const isOneOf = (n: number): Line =>
+      n === last
+        ? this.#is(line, n)
+        : (may >> n) & 1
+          ? this.#or(this.#is(line, n), () => isOneOf(n + 1))
+          : isOneOf(n + 1);
+    const quickly = (need: Need) => {
+      if (rest === MAY.string) this.#needReference(v, need, TAGS.string);
+      else if (rest === (MAY.int | MAY.double)) need(this.#isNumber(v));
+      else if (rest === MAY.object && kind === "array") this.#needPlainList(v, need);
+      else if (rest === MAY.function && functions?.length === 1 && this.around.sourceOf(+functions[0]))
+        this.#needCallee(v, { callee: functions[0], kinds: FINDS_CLOSURE } as Facts, need);
+      else if (rest || !may) slowly();
+      else if (may === (MAY.false | MAY.true)) need(this.#is(this.#op("BitOr", line, this.#int(1)), 3));
+      else need(may & (may + 1) ? isOneOf(first) : this.#below(line, last + 1));
+    };
+    this.#either("v", quickly, slowly);
+  }
+
+  // What is proven needs no check.
+
+  #provenResult(i: RegInstr): Value | undefined {
+    const { may } = i.fact!.result;
+    if (may & (may - 1) || !(may & SPECIAL) || !PURE.has(i.op) || this.around.records) return;
+    return constantOf(SPECIALS[31 - Math.clz32(may)]);
+  }
+  /** Returns false if a call of the runtime is shorter, in code that no profile has seen. */
+  #refuseNullish(object: Value, verb: string, ...rest: Value[]) {
+    if (!(object.type & OTHER)) return true;
+    if (!this.#count && !this.#isHot) return false;
+    return (this.#refuse(this.#below(this.#as(object, "V"), 2), verb, object, ...rest), true);
+  }
+  #provenSlot(object: Value, { slot, isInline } = this.#instr.fact!): [Line, number] {
+    const o = this.#as(object, "V");
+    this.claims?.known.push({ line: o, known: UNKNOWN, slot, isInline, from: this.lines.length });
+    return isInline ? [o, 20 + 8 * slot!] : [this.#field(o, 12), 8 * slot!];
+  }
+  // Declared structs. See "Annotations" in DESIGN.md.
+
+  /** Throws unless the value has that type. */
+  #cast(v: Value, known: Known | undefined, type: number, rule: string) {
+    const given = v.line === undefined && typeOfConstant(v.constant);
+    const may = given || mayOfType(v.type) & (known?.may ?? -1);
+    // What the solver calls an int may be unsigned.
+    const found = (may & MAY.int && !given ? may | MAY.double : may) | ((known?.struct ?? 0) << RUNTIME.STRUCT_SHIFT);
+    if (isWithin(found, type)) return;
+    const slowly = () => this.#stub("cast", v, constantOf(rule), this.#int(type));
+    if (!this.#count && !this.#isHot) return void slowly();
+    const [likely, struct, tests] = [found & type, structIn(type), [] as (() => Line)[]];
+    const ifReference = (test: (o: Line) => Line) => () =>
+      this.#and(this.#isReference(v), () => test(this.#as(v, "V")));
+    const ifTagged = (from: number, to = from) => tests.push(ifReference(o => this.#hasTag(o, [from, to])));
+    if (isWithin(found & ~(MAY.int | MAY.double), type) && !(likely & (MAY.int | MAY.double)))
+      tests.push(() => this.#not(this.#isNumber(v)));
+    else {
+      if (likely & MAY.double) tests.push(() => this.#isNumber(v));
+      else if (likely & MAY.int) tests.push(() => this.#isInt32(v));
+      for (let n = 0; n < 4; n++) if ((likely >> n) & 1) tests.push(() => this.#is(this.#as(v, "V"), n));
+      if (likely & MAY.string) ifTagged(STRING_TAG);
+      if (likely & MAY.function) ifTagged(TAG.function, TAG.function + 1);
+      if (likely & MAY.object && struct) tests.push(ifReference(o => this.#hasHeader(o, struct)));
+      else if (likely & MAY.object) (ifTagged(TAG.object), ifTagged(TAG.array, TAG.bytes));
+    }
+    const any = (n: number): Line => (n + 1 < tests.length ? this.#or(tests[n](), () => any(n + 1)) : tests[n]());
+    tests.length ? this.#either("v", need => need(any(0)), slowly) : slowly();
+  }
+  #isInt32(v: Value) {
+    const line = this.#op("SExt32", this.#op("Trunc", this.#as(v, "I")));
+    const rep = v.rep === "I" ? "I" : "V";
+    return this.#op("Equal", this.#as({ type: INT, rep: "I", line }, rep), this.#as(v, rep));
+  }
+  #hasHeader(o: Line, struct: Struct) {
+    // What the build has made has the highest bit too.
+    const header = this.#op("BitAnd", this.#load(o, 0, "w", LAYOUTS), this.#word(2 ** 31 - 1));
+    return this.#op("Equal", header, this.#word(headerOf(struct)));
+  }
+  #trustStruct(line: Line, { number }: Struct) {
+    return (this.claims?.known.push({ line, known: { ...UNKNOWN, struct: number }, from: this.lines.length }), line);
+  }
+  #loadField(o: Line, { offset, size, type }: Field): Value {
+    if (size === 4 && type === MAY.int)
+      return { type: INT, rep: "I", line: this.#op("SExt32", this.#load(o, offset, "w")) };
+    if (size === 1) return this.#made(this.#op("ZExt32", this.#line(`Load8Z ${o} ${offset} 0`)));
+    if (size === 8) return this.#made(this.#load(o, offset));
+    const half = this.#field(o, offset);
+    return (this.claims?.halves.add(half), this.#made(half));
+  }
+  /** The value has to have the type of the field. */
+  #storeField(o: Line, { offset, size, type }: Field, v: Value, isNew = false) {
+    if (!size)
+      return isNew && v.line === undefined && v.constant === undefined
+        ? 0
+        : this.#stub("put_rare", o, this.#int(offset), v);
+    if (size === 8) return isNew ? this.#store(this.#as(v, "V"), o, offset, CONTENTS) : this.#replace(o, offset, v);
+    const isInt = type === MAY.int;
+    const half =
+      isInt && v.line === undefined
+        ? this.#word(v.type & NUMBER ? v.constant | 0 : 0)
+        : this.#op("Trunc", this.#as(v, isInt ? "I" : "V"));
+    this.#line(`Store${size === 1 ? 8 : ""} ${half} ${o} ${offset} ${CONTENTS}`);
+    if (!isNew && !isInt && size === 4 && v.line !== undefined && v.type & (STRING | OBJECT | BIGINT))
+      this.#setCard(this.#op("Add", o, this.#int(offset)));
+  }
+  /** Reads a field, or stores "value" there, if the solver or the profile knows the struct. */
+  #useField(i: RegInstr, verb: string, object: Value, key: Value, value?: Value): Value | undefined {
+    if (!annotations || this.around.records || nameIn(key) === undefined) return;
+    const { struct: number, may } = factOf(i).subject;
+    const guess = () => structsById.get(this.#count && this.around.profile?.factsOf(i, key.constant)?.shape);
+    const struct = annotations.structs[number] ?? guess();
+    const [field, operands] = [usableField(struct, key.constant, !!value), value ? [key, value] : [key]];
+    if (!field) return;
+    if (number && (may & ~NULLISH) === MAY.object && this.#refuseNullish(object, verb, ...operands))
+      return this.#accessField(this.#trustStruct(this.#as(object, "V"), struct), struct, field, value);
+    // Other values have their own stubs for these keys.
+    if ((!this.#count && !this.#isHot) || /^(length|lastIndex)$/.test(field.key)) return;
+    return this.#byHeader([struct], object, field.key, value, () => this.#stub(verb, object, ...operands), true);
+  }
+  /** The same where any of the structs with that key may come, or an ordinary object. */
+  #useAnyField(verb: string, object: Value, index: Value, value: Value | undefined, otherwise: () => Line) {
+    const [{ profile, records }, key] = [this.around, index.constant];
+    const all = structsByKey.get(key);
+    if (!all || records || (profile && !(this.#count && profile.factsOf(this.#instr, key)?.whereabouts! & IS_PACKED)))
+      return;
+    const [o, slowly] = [this.#as(object, "V"), () => this.#stub(verb + "_declared", o, index, value ?? "-")];
+    if (!this.#isHot) return this.#made(slowly());
+    const few = all.length > MAX_HEADERS ? [] : all.filter(struct => usableField(struct, key, !!value));
+    if (few.length) return this.#byHeader(few, object, key, value, otherwise, false);
+    const number = () =>
+      this.#op("BitAnd", this.#load(o, 0, "w", LAYOUTS), this.#word(2 ** 31 - 2 ** RUNTIME.STRUCT_SHIFT));
+    return this.#made(
+      value ? slowly() : this.#choose("i", this.#and(this.#isReference(object), number), slowly, otherwise),
+    );
+  }
+  #byHeader(
+    all: Struct[],
+    object: Value,
+    key: string,
+    value: Value | undefined,
+    otherwise: () => Line,
+    isRare: boolean,
+  ) {
+    const [o, kind] = [this.#as(object, "V"), value ? "v" : "i"];
+    const from = (n: number, need: Need): Line => {
+      const [isIt, use] = [
+        this.#hasHeader(o, all[n]),
+        () => this.#as(this.#accessField(o, all[n], fieldAt(all[n], key)!, value, need), "V"),
+      ];
+      return n + 1 < all.length ? this.#choose(kind, isIt, use, () => from(n + 1, need)) : (need(isIt), use());
+    };
+    const result = this.#either(kind, need => (this.#needReference(object, need), from(0, need)), otherwise, isRare);
+    return value ? UNDEFINED : this.#made(result);
+  }
+  #packed(struct: Struct, values: Value[]): Value {
+    const declaration = () => this.#address(`D${struct.number}`);
+    const store = (o: Line) => {
+      if (struct.rare) this.#storeField(o, struct.rare, UNDEFINED, true);
+      // A rare field may allocate.
+      for (const isRare of [false, true])
+        struct.fields.forEach((field, n) => !field.size === isRare && this.#storeField(o, field, values[n], true));
+      return o;
+    };
+    const at =
+      this.#isWarm && !this.#owned?.box && this.#inFrame("object", [], undefined, (struct.size - 13) >> 3, () => {});
+    if (!at) return this.#made(store(this.#trustStruct(this.#make("packed", declaration()), struct)));
+    const body = () => [
+      this.#op("Trunc", this.#address("pObject.prototype")),
+      this.#load(this.#address("pREFUSALS"), 8, "w"),
+      this.#word(0),
+    ];
+    const head = () => [
+      this.#word(headerOf(struct)),
+      this.#load(declaration(), 0, "w"),
+      ...(struct.isBodiless ? [] : body()),
+    ];
+    const fill = () => void (head().forEach((word, n) => this.#store(word, at, 4 * n, CONTENTS)), store(at));
+    const made = {
+      ...this.#made(this.#trustStruct(at, struct)),
+      unmade: { parts: values, fill, keys: this.#instr.x.keys, struct },
+    };
+    return !struct.owned.length && this.#isOnlyRead() ? made : this.#filled(made);
+  }
+  #accessField(o: Line, { rare, isGuessed }: Struct, field: Field, value?: Value, need?: Need) {
+    if (!value && field.isRare) {
+      const unset = (need: Need) => (need(this.#not(this.#load(o, rare!.offset, "w"))), this.#int(0));
+      return this.#made(this.#either("i", unset, () => this.#stub("get_rare", o, this.#int(field.offset))));
+    }
+    if (!value) return this.#loadField(o, field);
+    if (isGuessed) this.#needFit(value, field, need!);
+    else this.#cast(value, value.known ?? this.flow.proofs?.known[this.#instr.args[2]], field.type, field.rule);
+    return (this.#storeField(o, field, value), UNDEFINED);
+  }
+
+  // Guessed structs. See "Packing" in DESIGN.md.
+
+  #needFit(v: Value, { type, size }: Field, need: Need) {
+    if (size === 8 || (v.line === undefined && typeOfConstant(v.constant) & type)) return;
+    if (type === MAY.int) need(v.type & NUMBER ? this.#isInt32(v) : this.#word(0));
+    else if (size === 1) v.rep === "B" || need(this.#op("Below", this.#as(v, "V"), this.#int(4)));
+    else if (v.type & NUMBER) need(this.#not(this.#isNumber(v)));
+  }
+  #useGuess(verb: string, object: Value, index: Value, value: Value | undefined, ordinarily: () => Line) {
+    if (!guessed.length) return;
+    const facts = this.#count ? this.around.profile!.factsOf(this.#instr, index.constant) : undefined;
+    const all = facts?.shape && facts.slot >= ABSENT ? [] : guessedWith(index.constant, facts);
+    if (!all.length || (!facts && this.#isWarm)) return;
+    if (!this.#isWarm) return this.#made(this.#stub(verb + "_declared", object, index, value ?? "-"));
+    return this.#byHeader(all.slice(0, MAX_HEADERS), object, index.constant, value, ordinarily, !!facts!.shape);
+  }
+  get #mayPack() {
+    const { part } = this.flow.lowering;
+    const isOnHeap = !this.#owned && !this.#body.storage?.takers.has(this.#instr);
+    return part.sealed && !part.isSystem && (this.around.records || (guessed.length && this.#count && isOnHeap));
+  }
+  #packLiteral(i: RegInstr, values: Value[], make: () => Value): Value {
+    if (!this.#mayPack || !isWholeLiteral(i)) return make();
+    const struct = guessedWithKeys(i.x.keys);
+    if (!struct) {
+      const made = make();
+      return (this.around.records && this.#stub("noting_made", this.#filled(made)), made);
+    }
+    const pack = (need: Need) => {
+      struct.fields.forEach((field, n) => this.#needFit(values[n], field, need));
+      const o = this.#stub("packed", this.#address(`D${struct.number}`));
+      this.claims?.packed.set(o, struct);
+      return (struct.fields.forEach((field, n) => this.#storeField(o, field, values[n], true)), o);
+    };
+    return this.#made(this.#either("i", pack, () => make().line));
+  }
+  #packInstance(i: RegInstr, made: Value): Value {
+    if (!this.#mayPack || i.x.hasTarget || this.flow.constants[i.args[0]]?.x?.name?.[0] === "p") return made;
+    const f = () => this.#value(i.args[0]);
+    if (this.around.records) return (this.#stub("noting_instance_made", made, f(), this.#int(MADE)), made);
+    const struct = guessedAs(this.around.profile!.factsOf(i, MADE));
+    return struct ? this.#made(this.#stub("pack", made, f(), this.#address(`D${struct.number}`))) : made;
+  }
+
+  #getProven(i: RegInstr, object: Value, key: Value): Value | undefined {
+    const { slot, isAbsent, subject, result } = i.fact!;
+    if (nameIn(key) === undefined || !runsNoCode(i) || this.around.records || mayBePacked(key.constant, slot)) return;
+    const may = subject.may & ~NULLISH;
+    const id = result.may === MAY.function && onlyFunction(result);
+    const isOnlyCalled = (use: RegInstr) => calls(use, 0, this.flow) && !use.args.includes(i.dst, 1);
+    const isIdle =
+      typeof id === "number" &&
+      this.flow.sets[i.dst] === 1 &&
+      this.around.sourceOf(id)?.ignoresSelf &&
+      this.flow.usersOf(i.dst).every(isOnlyCalled);
+    const isLength = key.constant === "length" && may === MAY.string;
+    if (!(isIdle || isAbsent || isLength || (slot !== undefined && may === MAY.object))) return;
+    if (!this.#refuseNullish(object, "get", key)) return;
+    if (isIdle || isAbsent) return UNDEFINED;
+    if (isLength) return { type: INT, rep: "I", line: this.#field(this.#as(object, "V"), 4) };
+    return this.#made(this.#load(...this.#provenSlot(object)));
+  }
+  #getComputed(i: RegInstr, object: Value, index: Value): Line {
+    const o = this.#as(object, "V");
+    const slowly = () => this.#stub("get_computed", o, index);
+    if (!this.#isWarm || !(index.type & NUMBER)) return slowly();
+    const facts = this.around.profile?.factsOf(i, "");
+    const tag = facts?.position;
+    if (facts?.kinds) this.#mayFail = i;
+    const ofIntegers = (tag: number, need: Need) => {
+      const [load, shift, extend] = INTEGER_ARRAYS.get(`${tag}`)!;
+      const offset = this.#op("Shl", this.#index(o, index, need), this.#word(+shift));
+      const at = this.#op("Add", this.#field(o, 8), offset);
+      const line = this.#op(extend, load === "Load" ? this.#load(at, 0, "w") : this.#line(`${load} ${at} 0 0`));
+      return this.#as({ type: INT, rep: "I", line }, "V");
+    };
+    const ofList = (need: Need) => this.#element(o, this.#index(o, index, need), need);
+
+    const ofString = (need: Need) => {
+      const code = this.#intrinsic("String.prototype.charCodeAt", object, index, need)!.line!;
+      // The image begins with the strings of one Latin-1 character.
+      return (
+        need(this.#below(code, 256)),
+        this.#op("Add", this.#op("Mul", code, this.#int(20)), this.#int(RUNTIME.IMAGE))
+      );
+    };
+    const isList = tag === TAG.array || tag === TAG.arguments;
+    if (tag === STRING_TAG) return this.#either("i", ofString, slowly);
+    if (tag !== undefined && !isList && !INTEGER_ARRAYS.has(`${tag}`)) return slowly();
+    const quickly = (need: Need) => {
+      this.#needReference(object, need);
+      if (tag === undefined) {
+        const ofOther = () =>
+          this.#choose(
+            "i",
+            this.#hasTag(o, TAGS["%list"]),
+            () => ofList(need),
+            () => ofString(need),
+          );
+        if (this.#block.isTight)
+          return this.#choose("i", this.#isLike(o, BUFFER), () => ofIntegers(BUFFER, need), ofOther);
+        return (need(this.#hasTag(o, TAGS["%list"])), ofList(need));
+      }
+      if (isList) return (this.#needTag(object, need, [tag, tag]), ofList(need));
+      return (need(this.#isLike(o, tag)), ofIntegers(tag, need));
+    };
+    return this.#either("i", quickly, slowly);
+  }
+  #get(i: RegInstr, object: Value, index: Value, triesPacked = true): Line {
+    const [key, o] = [nameIn(index), this.#as(object, "V")];
+    if (key === undefined) return this.#getComputed(i, object, index);
+    const isNamed = key !== "length";
+    const facts = key && this.#count ? this.around.profile?.factsOf(i, key) : undefined;
+    if (!facts || (isNamed ? facts.changes > 1 : facts.kinds & OF_OTHER)) this.#mayFail = i;
+    if (key === "lastIndex") return this.#stub("last_index", o, index);
+    const inherited = isNamed && facts?.claims! & CLAIMS_ABOVE && this.#getByLayout(object, index, facts!);
+    if (inherited) return inherited;
+    if (isNamed && facts && facts.kinds & RUNS_CODE && (facts.slot < 0 || facts.whereabouts === IS_ELSEWHERE))
+      return this.#getByAccessor(object, index, facts);
+
+    const path = isNamed && this.#isWarm && this.#pathOf(i, object, key);
+    if (path) return ((this.#builtin = { read: i, path }), this.#getBuiltin(o, path));
+    const ordinarily = () => this.#get(i, object, index, false);
+    const field =
+      isNamed &&
+      triesPacked &&
+      (this.#useAnyField("get", object, index, undefined, ordinarily) ??
+        this.#useGuess("get", object, index, undefined, ordinarily));
+    if (field) return field.line!;
+    const found = isNamed && facts?.whereabouts && this.#getByLayout(object, index, facts);
+    if (found) return found;
+    const slowly = () =>
+      key === "length"
+        ? this.#stub("length", o)
+        : facts?.position !== undefined
+          ? this.#stub("get_field", o, index, this.#int(facts.position))
+          : this.#stub("get", o, index);
+    if (!this.#isHot && !(facts && this.#isWarm)) return slowly();
+    if (key === "length")
+      return this.#either(
+        "i",
+        need => {
+          this.#needReference(object, need);
+          const isList = () => this.#hasTag(o, TAGS["%indexed"]);
+          const ofList = () => (need(this.#isRegular(o)), this.#field(o, 4));
+          const ofString = () => (need(this.#hasTag(o, TAGS.string)), this.#field(o, 4));
+          const line =
+            facts?.kinds === OF_STRING
+              ? ofString()
+              : facts?.kinds === OF_LIST
+                ? (need(isList()), ofList())
+                : facts?.kinds === OF_ARRAY
+                  ? (this.#needTag(object, need, TAGS["%array"]), ofList())
+                  : this.#choose("i", isList(), ofList, ofString);
+          return this.#as({ type: INT, rep: "I", line }, "V");
+        },
+        slowly,
+      );
+    const isMethodOf = (C: Function) =>
+      i.node.type === "CallExpression" && key !== "toString" && Object.hasOwn(C.prototype, key);
+    const kinds = facts
+      ? facts.kinds & ~FINDS_CLOSURE
+      : isMethodOf(String)
+        ? OF_STRING
+        : isMethodOf(Array)
+          ? OF_LIST
+          : OF_OBJECT;
+    if (kinds === OF_STRING)
+      return this.#getBuiltin(o, ["String.prototype", key], need => this.#needReference(object, need, TAGS.string));
+    const varies = !!facts && this.#varies(facts);
+    const position = facts?.position;
+    // Objects of many shapes often have a key in the same place.
+    const byPosition = (need: (condition: Line) => void) => {
+      this.#needReference(object, need, [TAG.object, TAG.object]);
+      const shape = this.#field(o, 4);
+      need(this.#op("Below", this.#word(position!), this.#load(shape, 4, "w")));
+      // The upper half is the attributes.
+      need(this.#op("Equal", this.#load(this.#field(shape, 12), 8 * position!), this.#as(index, "V")));
+      return this.#load(this.#field(o, 12), 8 * position!);
+    };
+    if (varies || (kinds !== OF_OBJECT && kinds !== OF_LIST))
+      return position === undefined ? slowly() : this.#either("i", byPosition, slowly);
+    const [site, body] = [this.#site(key, facts), kinds === OF_LIST ? 16 : 4];
+    const byShape = (need: (condition: Line) => void) => this.#bySite(object, site, body, need);
+    return this.#either("i", byShape, () => this.#stub("get_at", o, site));
+  }
+  /** Whether a call of the result follows, with nothing before it that could tell when the method is read. */
+  #isInvoked(read: RegInstr, position: number) {
+    if (this.around.records || this.flow.uses[read.dst] !== 1) return false;
+    if (this.#body.slots && (this.#count || !this.around.profile) && isAwaitedMethod(this.flow, this.#block, read))
+      return false;
+    if (this.#count && typeof onlyFunction(factOf(read).result) === "number") return false;
+    const facts = this.#count ? this.around.profile?.factsOf(read, this.#value(read.args[1]).constant) : undefined;
+    if ((facts?.claims! & CLAIMS_ABOVE) === CLAIMS_METHOD && !BUILTINS.has(facts!.callee!))
+      return this.#isCalledAtOnce(read, position);
+    if (this.#isHot) return false;
+    if (facts && ((this.#isWarm && (facts.callee || facts.shape)) || (facts.shape && facts.slot >= 0))) return false;
+    return this.#isCalledAtOnce(read, position);
+  }
+  #isCalledAtOnce(read: RegInstr, position: number) {
+    for (;;) {
+      const { op, args, x, dst } = this.#block.instrs[++position];
+      if (op === "call") return args[0] === read.dst && args[1] === read.args[0] && args.length <= 6 && !x.spread;
+      if (this.#block.handler && this.flow.crossesBlocks[dst]) return false;
+      if (
+        op !== "mov" &&
+        op !== "closure" &&
+        op !== "object" &&
+        op !== "array" &&
+        !(op === "index" || (op === "runtime" && x === "pattern")) &&
+        !(op === "load" && args[0] === this.flow.lowering.self)
+      )
+        return false;
+    }
+  }
+
+  // Sealed built-ins
+
+  /** The built-in that a read is expected to find, if it is only called and the runtime has an entry for that. */
+  #sealedMethod(read: RegInstr, key: string) {
+    const proven = !this.around.records && (read.guards?.found ?? onlyFunction(factOf(read).result));
+    if (!this.flow.lowering.part.sealed || !(this.#count || proven) || read.node.type !== "CallExpression") return;
+    // Both copies of a loop have to agree with what comes behind it.
+    if (this.#block.scan && this.flow.crossesBlocks[read.dst]) return;
+    const codes = proven ? [`${proven}`] : BUILTINS.get(this.around.profile!.factsOf(read, key)?.callee!);
+    const code = codes?.find(code => code.endsWith(`.prototype.${key}`));
+    const [call, other] = code ? this.flow.usersOf(read.dst) : [];
+    if (other || call?.op !== "call" || call.x.spread || call.x.isCounted || this.flow.slots.has(read.dst)) return;
+    const isMethod = call.args[0] === read.dst && call.args[1] === read.args[0];
+    return isMethod && STUBS.has(`sealed_${SHORTCUTS.get(code!)}${call.args.length - 2}`) ? code : undefined;
+  }
+  #getSealed(object: Value, key: Value, code: string) {
+    const [o, [holder]] = [this.#as(object, "V"), code.split(".")];
+    const quickly = (need: Need) => {
+      // Where an array has its prototype, another object has a slot, which may be left from an array.
+      const tag = holder === "String" ? STRING_TAG : holder === "Array" ? TAG.array : undefined;
+      this.#needReference(object, need, tag === undefined ? tag : [tag, tag]);
+      if (holder !== "String") {
+        const proto = this.#op("Trunc", this.#address(`p${holder}.prototype`));
+        need(this.#op("Equal", this.#load(o, holder === "Array" ? 20 : 8, "w"), proto));
+      }
+      return this.#int(4);
+    };
+    return this.#either("i", quickly, () => this.#stub("get", o, key));
+  }
+  #callSealed(i: RegInstr, self: Value, args: Value[]): Line {
+    const { code, key, isLeft, receiver } = this.#body.methods.get(i.args[0])!;
+    // The runtime reads the method again, and the arguments may have changed it.
+    if (receiver?.isPlain && !isLeft) this.#guard(self, receiver);
+    const shortly = () => this.#make(`sealed_${SHORTCUTS.get(code)}${args.length}`, key, self, ...args);
+    const standard = () => {
+      if (this.#isWarm && SHORTCUTS.get(code) === "code_at")
+        return this.#either("i", need => this.#as(this.#intrinsic(code, self, args[0], need)!, "V"), shortly);
+      if (this.#isHot && code === "Array.prototype.push" && this.#fuses)
+        return this.#either(
+          "i",
+          need => (this.#needPlainList(self, need), this.#pushInLine(this.#as(self, "V"), args[0], need)),
+          shortly,
+        );
+      const affix = this.#isWarm && /sWith$/.test(code) && args.length === 1 && args[0].constant;
+      if (typeof affix === "string" && /^[\0-~]{1,8}$/.test(affix) && this.#fuses)
+        return this.#either("i", need => this.#hasAffix(self, affix, key.constant === "endsWith", need), shortly);
+      const name: string | undefined = args[0]?.constant?.name;
+      const id = args[0]?.closes ?? (name?.[0] === "f" && +name.slice(1));
+      if (!id || !this.#count || !LOOPS.includes(key.constant)) return shortly();
+      const peak = args[0].closes && this.around.profile!.countsOf(id, 1, "peaks")?.[0];
+      if (!this.#isWarm && !(peak! >= HOT)) return shortly();
+      const walk = (need: Need) => this.#walk(key.constant, self, args, id, need);
+      // No plan has thought of a result that goes on to the next round.
+      return this.#either("i", args[1] ? need => this.#onHeap(() => walk(need)) : walk, shortly);
+    };
+    if (isLeft) return standard();
+    const f = this.#value(i.args[0]);
+    return this.#cases(
+      "i",
+      need => (need(this.#is(this.#as(f, "V"), 4)), standard()),
+      () => this.#stub(`call${args.length}`, f, self, ...args.map(v => (v.lent ? this.#stub("escaped", v) : v))),
+    );
+  }
+  /** One of LOOPS. */
+  #walk(name: string, self: Value, [f, initial]: Value[], id: number, need: Need): Line {
+    this.#needPlainList(self, need);
+    const [list, finds, isReversed] = [this.#as(self, "V"), name.startsWith("find"), name.includes("Last")];
+    const total = this.around.profile!.countsOf(id, 1)?.[0] ?? 0;
+    const rounds = Math.min(total / (this.#body.totals![this.#block.id] || 1), f.closes ? Infinity : 4);
+    const flow = this.#inlinable(id, this.#count * rounds, f.closes ? 2 * MEDIUM : undefined, 0);
+    if (!flow) f = this.#filled(f);
+    const [head, step, end, done] = [0, 1, 2, 3].map(() => this.#nextBlock++);
+    const [counter, result, length] = [this.#nextVariable++, this.#nextVariable++, this.#field(list, 4)];
+    const counted = name === "filter" && `${[...(this.#body.result?.variables.keys() ?? [])]}` === "length";
+    const out = counted
+      ? 0
+      : name === "map"
+        ? this.#make("list", length)
+        : /^(filter|flatMap)$/.test(name)
+          ? this.#make("array0")
+          : 0;
+    if (out) this.claims?.framed.set(out, TAG.array);
+    const sum = this.#nextVariable++;
+    if (counted || initial) this.#line(`Set ${initial ? this.#as(initial, "V") : this.#int(0)} ${sum}`);
+    const soFar = (): Value => ({
+      type: counted ? INT : ANY,
+      rep: counted ? "I" : "V",
+      line: this.#line(`Get i ${sum}`),
+    });
+    const push = (v: Value) => {
+      const slowly = () => this.#stub("push", out, v);
+      if (!this.#isWarm || this.#count * rounds < HOT) return slowly();
+      this.#either("v", need => this.#pushInLine(out, v, need), slowly);
+    };
+    const finish = (v: Value) => this.lines.push(`Set ${this.#as(v, "V")} ${result}`, `Jump ${done}`);
+    const constant = (x: unknown): Value => ({ type: typeOf(x), rep: "V", constant: x });
+    const goOn = (n: Line, share: number) => {
+      this.#line(`Set ${n} ${counter}`);
+      this.#branch(this.#op("Below", n, length), [head, end], [share, 1 - share], -1);
+    };
+    goOn(isReversed ? this.#op("Sub", length, this.#int(1)) : this.#int(0), Math.min(rounds, 0.9));
+    this.#line(`Block ${head}`);
+    const n = this.#line(`Get i ${counter}`);
+    const absent = () => {
+      const found = this.#stub("walk_item", list, n, this.#int(+finds));
+      const [skip, next] = [this.#nextBlock++, this.#nextBlock++];
+      this.lines.push(`Branch ${this.#is(found, 4)} ${skip} ${next}`, `Block ${skip}`);
+      if (name === "map") this.#stub("push", out, found);
+      return (this.lines.push(`Jump ${step}`, `Block ${next}`), found);
+    };
+    const present = (need: Need) => (need(this.#op("Below", n, this.#field(list, 4))), this.#element(list, n, need));
+    const item: Value = { type: ANY, rep: "V", line: this.#cases("i", present, absent) };
+    const index: Value = { type: INT, rep: "I", line: n };
+    const operands = [f, UNDEFINED, ...(initial ? [soFar()] : []), item, index, self];
+
+    this.#builtinFrame = name === "flatMap" ? [] : [initial ? REDUCE_FRAME : WALKS.indexOf(name) + 1, 0];
+
+    const taker: Taker =
+      name === "flatMap" ? { accepts: use => use === readsEmptyList, out, step } : { accepts: () => false };
+    const answer = flow
+      ? this.#inline(flow, operands, this.#count * rounds, taker)
+      : ({ type: ANY, rep: "V", line: this.#enter(id, f, UNDEFINED, operands.slice(2)) } as Value);
+    this.#builtinFrame = [];
+
+    if (initial) this.#line(`Set ${this.#as(answer, "V")} ${sum}`);
+    else if (name === "map") push(answer);
+    else if (name === "flatMap") {
+      const isEmpty = (need: Need) => (
+        this.#needPlainList(answer, need),
+        need(this.#is(this.#field(this.#as(answer, "V"), 4), 0))
+      );
+      this.#either("v", isEmpty, () => this.#stub("flatten", out, answer), false);
+    } else if (name !== "forEach") {
+      const [isTrue, hit] = [this.#truthy({ ...answer, seen: SEEN.boolean }), this.#nextBlock++];
+      const share = name === "filter" ? 0.6 : 0.3;
+      this.#branch(name === "every" ? this.#not(isTrue) : isTrue, [hit, step], [share, 1 - share]);
+      this.#line(`Block ${hit}`);
+      if (counted) this.#line(`Set ${this.#op("Add", soFar().line!, this.#int(1))} ${sum}`);
+      else if (name === "filter") push(item);
+      else finish(!finds ? constant(name === "some") : name.endsWith("Index") ? index : item);
+    }
+    if (out || counted || initial || name === "forEach") this.#line(`Jump ${step}`);
+    this.#line(`Block ${step}`);
+    goOn(this.#op("Add", n, this.#int(isReversed ? -1 : 1)), 0.4);
+    this.#line(`Block ${end}`);
+    if (counted) this.#setScalars(this.#body.result!, new Map([["length", soFar()]]));
+    finish(
+      counted
+        ? this.#standIn
+        : initial
+          ? soFar()
+          : out
+            ? this.#made(out)
+            : constant(name.endsWith("Index") ? -1 : /some|every/.test(name) ? name === "every" : undefined),
+    );
+    this.#line(`Block ${done}`);
+    return this.#line(`Get i ${result}`);
+  }
+  /** On the stack, unless something may keep it. */
+  #closure(i: RegInstr, captures: Value[], next: RegInstr): Value {
+    const { flow } = this;
+    const method = next.op === "call" && next.args[2] === i.dst && this.#body.methods.get(next.args[0]);
+    const isWalked = method && flow.uses[i.dst] === 1 && LOOPS.includes(method.key.constant);
+    const stays =
+      this.#isWarm || isWalked
+        ? flow.lowering.modestClosures.has(i.dst) &&
+          (isWalked || isOnlyUsed(flow, i.dst, calls, this.around.otherFunction))
+        : false;
+    if (!stays || captures.length > 12) {
+      const made = this.#construct("closure", captures, [this.#address(`i${i.x}`)]);
+      return isWalked && this.#count && this.around.sourceOf(i.x)?.classNode === false
+        ? { ...made, closes: i.x }
+        : made;
+    }
+    const slot = this.#line(`Slot ${CAPTURES + 8 * captures.length}`);
+    const fill = () => {
+      this.#store(this.#word((1 << 31) | TAG.function), slot, 0);
+      this.#store(this.#op("Trunc", this.#address(`i${i.x}`)), slot, 20);
+      captures.forEach((v, n) => this.#store(this.#as(v, "V"), slot, CAPTURES + 8 * n));
+    };
+    const made = { ...this.#made(slot), lent: i.x, closes: i.x, unmade: { parts: captures, fill } };
+    return this.#mayStayUnmade() ? made : this.#filled(made);
+  }
+
+  /** One object does for all evaluations of a literal that has only constants and is only read. */
+  #literal(i: RegInstr, values: Value[], make: () => Value): Value {
+    const [{ flow }, { out, step }] = [this, this.#body.call?.taker ?? ({} as Taker)];
+    if (out && i.op === "array" && values.every(v => v.constant !== HOLE) && isReturnedAtOnce(this.#block, i)) {
+      for (const v of values) this.#stub("push", out, v);
+      if (this.#body.storage?.closes.has(this.#block)) this.#putBack(WHOLE);
+      this.lines.push(`Jump ${step}`, `Block ${this.#nextBlock++}`);
+      return UNDEFINED;
+    }
+    const use = i.op === "object" ? readsObject : values.length ? readsList : readsEmptyList;
+    const isConstant = this.#count >= WARM && flow.lowering.part.sealed && i.args.every(r => flow.constants[r]);
+    if (!isConstant || !this.#taker.accepts(use)) return make();
+    const cell = this.#address(values.length ? `g%literal ${idOf(flow.lowering.fn)} ${i.dst}` : `g%${i.op}`);
+    const found = this.#load(cell, 0);
+    const first = (made = this.#onHeap(make)) => (this.#stub("store", cell, made), made.line!);
+    return this.#made(this.#cases("i", need => (need(this.#not(this.#is(found, 0))), found), first));
+  }
+  /** The same for a pattern that a method of a string gets, and leaves as it was. */
+  get #fuses() {
+    return this.flow.lowering.part.sealed && !DOUBTS && !this.around.records && !this.around.without.includes("idioms");
+  }
+  /** See idioms.ts. */
+  #fused(i: RegInstr, position: number) {
+    const left = this.#body.fused?.get(i);
+    if (left || !(i.op === "runtime" || i.op === "call" || i.op === "new") || !this.#fuses) return left;
+    return this.#fusionAt(i, position);
+  }
+  #fusionAt(i: RegInstr, position: number): (() => Value | undefined) | undefined {
+    const [body, flow] = [this.#body, this.flow];
+    const [next, nothing] = [this.#block.instrs[position + 1], () => undefined];
+    const leave = (other: RegInstr, emit: () => Value | undefined) => (body.fused ??= new Map()).set(other, emit);
+    const values = (...all: Reg[]) => all.map(r => this.#value(r));
+    const test = i.x === "shared_pattern" && testOf(flow, i);
+    if (test) {
+      for (const other of test.needless) leave(other, nothing);
+      leave(test.call, () => ({
+        type: BOOL,
+        rep: "V",
+        line: this.#stub("test_literal", ...values(test.key, i.args[1], test.call.args[2], i.args[0])),
+      }));
+      return nothing;
+    }
+    if (!this.#isWarm || this.#block.scan) return;
+    const method = body.methods.get((i.op === "runtime" ? next : i).args[0]);
+    const code = method?.isLeft ? method.code : undefined;
+    if (i.x === "pattern" && next.op === "call" && replacesWith(flow, i, next, code)) {
+      leave(next, () => {
+        const [self, text] = values(next.args[1], next.args[3]);
+        const unchanged = (need: Need) => (
+          need(this.#stub("misses", this.#value(i.args[1]), self)),
+          this.#as(self, "V")
+        );
+        const changed = () =>
+          this.#callSealed(next, self, [
+            { type: OBJECT, rep: "V", line: this.#pattern(i, values(...i.args), next) },
+            text,
+          ]);
+        return this.#made(this.#either("i", unchanged, changed, false));
+      });
+      return nothing;
+    }
+    const spread = i.op !== "runtime" && spreadOf(flow, i, next, code);
+    if (!spread) return;
+    leave(next, () => this.#value(next.args[0]));
+    const [list, source] = values(next.args[0], spread[1]);
+    return () =>
+      void this.#cases(
+        "v",
+        need => need(this.#stub(spread[0], list, source)),
+        () =>
+          this.#stub(
+            "append",
+            list,
+            this.#onHeap(() => this.#call(i)),
+          ),
+      );
+  }
+  /** A rope has none. */
+  #characters(text: Line, need: Need) {
+    const start = this.#load(text, 8, "w");
+    return (need(start), this.#op("ZExt32", start));
+  }
+  /** This may read a little past the end of the string. */
+  #hasAffix(s: Value, affix: string, isAtEnd: boolean, need: Need) {
+    this.#needReference(s, need, TAGS.string);
+    const text = this.#as(s, "V");
+    need(this.#not(this.#op("BitAnd", this.#load(text, 12, "w"), this.#word(1))));
+    const length = this.#field(text, 4);
+    need(this.#not(this.#below(length, affix.length)));
+    const start = this.#characters(text, need);
+    const at = isAtEnd ? this.#op("Add", start, length) : start;
+    const differences = affix.match(/.{1,4}/gs)!.map((piece, n) => {
+      const word = this.#load(at, 4 * n - (isAtEnd ? affix.length : 0), "w");
+      const wanted = this.#word(Buffer.from(piece).readUIntLE(0, piece.length));
+      return this.#op("Shl", this.#op("BitXor", word, wanted), this.#word(32 - 8 * piece.length));
+    });
+    return this.#as(
+      { type: BOOL, rep: "B", line: this.#not(differences.reduce((a, b) => this.#op("BitOr", a, b))) },
+      "V",
+    );
+  }
+  #pushInLine(at: Line, v: Value, need: Need) {
+    const length = this.#load(at, 4, "w");
+    need(this.#op("Below", length, this.#op("ZShr", this.#load(at, 12, "w"), this.#word(2))));
+    this.#replace(
+      this.#op("Add", this.#field(at, 8), this.#op("Shl", this.#op("ZExt32", length), this.#word(3))),
+      0,
+      v,
+    );
+    const more = this.#op("Add", length, this.#word(1));
+    this.#store(more, at, 4, CONTENTS);
+    return this.#as({ type: INT, rep: "I", line: this.#op("ZExt32", more) }, "V");
+  }
+  #pattern(i: RegInstr, args: Value[], next: RegInstr): Line {
+    const slowly = () => this.#stub(i.x, ...args);
+    const { code } = (next.op === "call" && next.args[2] === i.dst && this.#body.methods.get(next.args[0])) || {};
+    const isLent =
+      /^String.prototype.(replace|replaceAll|match|split)$/.test(code!) &&
+      this.flow.uses[i.dst] === 1 &&
+      i.node.regex?.flags.includes("y") === false &&
+      next.args.slice(3).every(r => this.flow.types[r] === STRING);
+    if (!this.#isWarm || !isLent) return slowly();
+    const quickly = (need: Need) => (
+      this.#needReference(this.#value(next.args[1]), need, TAGS.string),
+      this.#stub("shared_pattern", ...args)
+    );
+    return this.#either("i", quickly, slowly);
+  }
+
+  // Calls
+
+  #costOf(flow: Flow, depth = 0): Cost | undefined {
+    if (costs.has(flow) || depth > 8) return costs.get(flow);
+    costs.set(flow, undefined);
+    const cost = costOf(flow, this.around.profile!.countsOf(flow.code.id, flow.blocks.length), ({ x }) => {
+      const callee = x.known && !x.spread && this.around.otherFunction(x.known.id);
+      const inner = callee && !callee.resume && this.#costOf(callee, depth + 1);
+      return inner && inner.size <= MEDIUM && inner.runs <= TINY ? inner : undefined;
+    });
+    return (costs.set(flow, cost), cost);
+  }
+  #inlinable(id: number, count = this.#count, limit = count >= VERY_HOT ? MEDIUM : SMALL, leastShare = MAIN_CALLER) {
+    if (count < WARM || this.#inlined >= MAX_INLINED || DOUBTS) return;
+    const share = count / (this.around.profile!.countsOf(id, 1, "peaks")?.[0] || Infinity);
+    const flow = this.around.otherFunction(id);
+    if (!flow || flow.resume || flow.lowering.runsOnce(flow.lowering.fn)) return;
+    for (let body: Body | undefined = this.#body, depth = 0; body; body = body.call?.outer)
+      if (idOf(body.flow.lowering.fn) === id || ++depth > 6) return;
+    const instrs = flow.blocks.flatMap(b => b.instrs);
+    const cost = this.#costOf(flow)!;
+    const { size } = cost;
+    const callsTracer = (i: RegInstr) =>
+      i.op === "call" &&
+      i.x.known &&
+      this.around.otherFunction(i.x.known.id)?.blocks.some(b => b.instrs.some(makesTrace));
+    const totals = this.around.profile?.countsOf(id, flow.blocks.length);
+    const isShort = size <= MEDIUM && (cost.runs <= TINY || (this.#isHot && isFormula(flow)));
+    const isMostlyEmpty = (b: Block) =>
+      2 * totals![b.id] > totals![0] &&
+      b.instrs.some(i => i.op === "array" && !i.args.length && isReturnedAtOnce(b, i));
+    const spares = () =>
+      totals &&
+      count >= HOT &&
+      size <= 2 * MEDIUM &&
+      ((this.#body.result && returnsLiteral(flow)) ||
+        (flow.blocks.some(isMostlyEmpty) && this.#taker.accepts(readsEmptyList)));
+    if (
+      (isShort || (size <= limit && share > leastShare) || spares()) &&
+      !instrs.some(i => /^(rest|many|count|target)$/.test(i.op) || makesTrace(i) || callsTracer(i)) &&
+      instrs.some(i => i.op === "ret")
+    )
+      return ((this.#inlined += size), flow);
+  }
+  /** That of the result of the current instruction. */
+  get #taker(): Taker {
+    const [{ flow, call }, { dst }] = [this.#body, this.#instr];
+    return {
+      accepts: use => isOnlyUsed(flow, dst, use, this.around.otherFunction, call?.taker.accepts),
+      scalars: this.#body.result,
+    };
+  }
+  #inline(flow: Flow, operands: Value[], count = this.#count, taker = this.#taker): Value {
+    const saved = [this.#body, this.#block, this.#instr, this.#isHot, this.#outerFrames, this.#builtinFrame] as const;
+    const type = flow.blocks
+      .map(b => b.instrs.at(-1)!)
+      .reduce((all, i) => (i.op === "ret" ? all | (flow.types[i.args[0]] || ANY) : all), 0);
+    const call = {
+      outer: this.#body,
+      operands,
+      handler: this.#handler,
+      done: this.#nextBlock++,
+      result: this.#nextVariable++,
+      rep: this.#repOf(type),
+      taker,
+    };
+    [this.#outerFrames, this.#builtinFrame] = [this.#frames, []];
+    const [site, depth] = [this.#owned!, this.#depthOf(idOf(flow.lowering.fn))];
+    const owner: Body["owner"] = depth
+      ? {
+          // A callback runs many times.
+          site: site.maker === this.#instr.op && this.#fitsFrame(site, this.#block) ? { ...site, home: "frame" } : site,
+          takes: this.#body.storage!.takers.has(this.#instr),
+        }
+      : undefined;
+    const body: Body = (this.#body = { ...this.#bodyOf(flow, count), call, owner });
+    this.#planStorage(flow.blocks, depth);
+    this.#planAppends();
+    this.#planScalars(flow.blocks);
+    this.#line(`Jump ${this.#label(flow.blocks[0])}`);
+    for (const b of flow.blocks) {
+      this.#emitBlock(b);
+      body.fixed ??= new Map([...body.values].filter(([r]) => !b.handler && flow.sets[r] === 1));
+    }
+    this.#endStorage();
+    [this.#body, this.#block, this.#instr, this.#isHot, this.#outerFrames, this.#builtinFrame] = saved;
+    this.#line(`Block ${call.done}`);
+    return { type, rep: call.rep, line: this.#line(`Get ${KINDS[call.rep]} ${call.result}`) };
+  }
+  #announce(args: Value[], target?: Value) {
+    if (args.length > 4) this.#store(this.#list(args), this.#state("arguments"), 0, CONTENTS);
+    const count = this.#int(args.length);
+    const call = target ? this.#op("Add", this.#op("Shl", this.#as(target, "V"), this.#word(32)), count) : count;
+    this.#store(call, this.#state("call"), 0, CONTENTS);
+  }
+  /** Calls a function with no more than it looks at. Without an id, it may be any. */
+  #enter(id: number, f: Value, self: Value, args: Value[], known?: Callee) {
+    if (id >= FIRST_FUNCTION && this.#isWarm) known ??= this.around.sourceOf(id)?.callee;
+    const address = id ? [] : [this.#field(this.#field(this.#as(f, "V"), 20), INFO.direct)];
+    const given = known && known.params >= 0 ? padded(args, known.params) : (this.#announce(args), padded(args));
+    return this.#invoke(id >= FIRST_FUNCTION ? this.#variantOf(id) : id, [
+      ...address,
+      known && f.line === undefined ? "-" : f,
+      !known || known.usesThis ? self : "-",
+      ...given,
+    ]);
+  }
+  #call(i: RegInstr): Value {
+    const [self, ...args] = i.args.slice(1).map(r => this.#value(r));
+    if (this.#body.methods.has(i.args[0])) return this.#made(this.#callSealed(i, self, args));
+    if (this.#method) {
+      const key = this.#value(this.#method.args[1]);
+      const facts = this.#count >= WARM && this.around.profile!.factsOf(this.#method, key.constant);
+      this.#method = undefined;
+      const slowly = () => this.#stub(`invoke${args.length}`, key, self, ...args);
+      if (!facts || (facts.claims! & CLAIMS_ABOVE) !== CLAIMS_METHOD) return this.#made(slowly());
+      const quickly = (need: Need) =>
+        this.#callInherited(this.#inherited(self, key.constant, facts, need), facts, self, args, need);
+      return this.#made(this.#either("i", quickly, slowly));
+    }
+    const f = this.#value(i.args[0]);
+    const second = i.op === "new" && !i.x.hasTarget ? f : self;
+    if (i.x.spread) return this.#made(this.#stub("apply", f, second, args[0], this.#int(+(i.op === "new"))));
+    if (i.x.isCounted) {
+      this.#store(this.#op("Add", this.#as(args[4], "I"), this.#int(i.x.more)), this.#state("call"), 0);
+      return this.#made(this.#stub("call", f, self, ...args.slice(0, 4)));
+    }
+    const directly = (name?: string) => this.#enter(name ? STUBS.get(this.#maker(name))!.id : 0, f, self, args);
+    const slowly = () =>
+      this.#stub(args.length > 4 ? (this.#announce(args), i.op) : i.op + args.length, f, second, ...args.slice(0, 4));
+    const callee = f.known ?? this.flow.proofs?.known[i.args[0]];
+    const only = !i.x.known && !f.lent && !this.around.records && onlyFunction(callee);
+    const source = typeof only === "number" && this.around.sourceOf(only);
+    if (
+      source &&
+      (i.op === "new" ? source.classNode : source.callee) &&
+      (this.#count || callee!.may === MAY.function)
+    ) {
+      if (callee!.may !== MAY.function) this.#refuse(this.#not(this.#isReference(f)), i.op + 0, f);
+      if (i.op === "new")
+        return (
+          this.#announce(args, second),
+          this.#made(this.#invoke(this.#variantOf(only), [f, UNDEFINED, ...padded(args)]))
+        );
+      const flow = this.#inlinable(only);
+      return flow
+        ? this.#inline(flow, [f, self, ...args])
+        : this.#made(this.#enter(only, f, self, args, source.callee));
+    }
+    const known: number | undefined =
+      i.x.known?.id ??
+      f.lent ??
+      (i.op === "call" &&
+      f.constant?.name?.[0] === "f" &&
+      this.#isWarm &&
+      !this.around.sourceOf(+f.constant.name.slice(1))?.classNode
+        ? +f.constant.name.slice(1)
+        : undefined);
+    if (known) {
+      // A copy needs no closure for its callback, and no object for its options.
+      const flow =
+        this.#count >= HOT && [f, ...args].some(v => v.unmade)
+          ? this.#inlinable(known, this.#count, 2 * MEDIUM, 0.05)
+          : this.#inlinable(known);
+      return flow ? this.#inline(flow, [f, self, ...args]) : this.#made(this.#enter(known, f, self, args, i.x.known));
+    }
+    const code = f.constant?.name?.[0] === "p" && f.constant.name.slice(1);
+    const helper = SHORTCUTS.get(code);
+    if (code === "Boolean" && i.op === "call" && args.length)
+      return { type: BOOL, rep: "B", line: this.#truthy(args[0]) };
+    if (helper === "is_array" && i.op === "call" && args.length === 1) {
+      const subject = this.#watched(i.args[2]);
+      const quickly = (need: Need) => this.#intrinsic(code, self, subject, need)!.line;
+      const otherwise = () => this.#is(slowly(), 3);
+      return { type: BOOL, rep: "B", line: this.#isWarm ? this.#either("w", quickly, otherwise) : otherwise() };
+    }
+    if (this.#isWarm && i.op === "new" && second === f && helper?.endsWith("_new") && args.length < 2) {
+      return (this.#announce(args, f), this.#made(this.#make(helper, f, UNDEFINED, ...padded(args))));
+    }
+    if (this.around.records && !code) this.#stub("noting_callee", f, this.#int(CALLEE));
+    const facts = this.#count && !code ? this.around.profile!.factsOf(i, CALLEE) : undefined;
+    if (!this.#isWarm) return this.#made(slowly());
+    if (i.op === "new") {
+      if (!(facts?.callee! >= FIRST_FUNCTION && this.around.sourceOf(facts!.callee!)?.classNode))
+        return this.#made(slowly());
+      const quickly = (need: Need) => {
+        this.#needCallee(f, facts!, need);
+        this.claims?.guesses.push([this.lines.length, this.#as(f, "V"), facts!.callee!]);
+        return (
+          this.#announce(args, second),
+          this.#invoke(this.#variantOf(facts!.callee!), [f, UNDEFINED, ...padded(args)])
+        );
+      };
+      return this.#made(this.#either("i", quickly, slowly));
+    }
+    if (helper) {
+      const lends =
+        helper === "keys" &&
+        this.flow.lowering.part.sealed &&
+        isOnlyUsed(this.flow, i.dst, readsList, this.around.otherFunction);
+      const shortly = () => directly(lends ? "lend_keys" : helper);
+      const quickly = this.#shortcut(helper, args);
+      return this.#made(quickly ? this.#either("i", quickly, shortly) : shortly());
+    }
+    const name = i.node.callee?.property?.name;
+    const id = facts?.callee ?? (/^(charCodeAt|codePointAt)$/.test(name) ? STUBS.get("code_at")!.id : 0);
+    const builtin = BUILTINS.get(id)?.find(code => code.endsWith(`.${name}`)) ?? BUILTINS.get(id)?.[0];
+    if (!builtin && id < FIRST_FUNCTION) {
+      if (!this.#isHot) return this.#made(slowly());
+      return this.#made(
+        this.#either("i", need => (this.#needReference(f, need, [TAG.function, TAG.function]), directly()), slowly),
+      );
+    }
+
+    const guessed = (need: Need) => {
+      if (!builtin) {
+        const [callee, flow] = [this.#needCallee(f, facts!, need), this.#inlinable(id)];
+        this.claims?.guesses.push([this.lines.length, this.#as(f, "V"), id]);
+        return flow ? this.#as(this.#inline(flow, [callee, self, ...args]), "V") : this.#enter(id, callee, self, args);
+      }
+      need(this.#op("Equal", this.#as(f, "V"), this.#address(`p${builtin}`)));
+      const quickly = this.#shortcut(SHORTCUTS.get(builtin)!, args);
+      if (quickly) return this.#either("i", quickly, () => directly(SHORTCUTS.get(builtin)));
+      const result = this.#isHot && args.length === 1 && this.#intrinsic(builtin, self, args[0], need);
+
+      return result ? this.#as(result, "V") : directly(SHORTCUTS.get(builtin));
+    };
+    return this.#made(this.#either("i", guessed, slowly));
+  }
+  /** Returns the value as it is then known. */
+  #needCallee(f: Value, { callee, kinds }: Facts, need: Need): Value {
+    if (kinds & FINDS_CLOSURE) {
+      this.#needReference(f, need, [TAG.function, TAG.function]);
+      return (need(this.#hasWord(this.#as(f, "V"), 20, this.#address(`i${callee}`))), f);
+    }
+    need(this.#op("Equal", this.#as(f, "V"), this.#address(`f${callee}`)));
+    return { type: OBJECT, rep: "V", constant: new Link(`f${callee}`) };
+  }
+  /** The common case of a function that has no receiver. */
+  #shortcut(name: string, args: Value[]): ((need: Need) => Line) | undefined {
+    const [a, b] = args;
+    const same = () => this.#op("Equal", this.#as(a, "V"), this.#as(b, "V"));
+    if (name === "to_object" && args.length === 1)
+      return need => (this.#needReference(a, need, TAGS["%object"]), this.#as(a, "V"));
+    if (args.length === (name === "clz32" ? 1 : name === "imul" ? 2 : -1) && args.every(v => v.type & NUMBER))
+      return need => {
+        for (const v of args) if (!within(v.type, NUMBER)) need(this.#isNumber(v));
+        const bits = this.#op(b ? "Mul" : "Clz", this.#bitsOf(a, need), b && this.#bitsOf(b, need));
+        return this.#as({ type: INT, rep: "I", line: this.#op("SExt32", bits) }, "V");
+      };
+    if (name === "same_value" && args.length === 2) return need => (need(same()), this.#int(3));
+    if ((name !== "max" && name !== "min") || args.length !== 2 || !(a.type & NUMBER && b.type & NUMBER)) return;
+    return need => {
+      const [x, y] = args.map(v => this.#as(v, "D"));
+      const wins = (p: Line, q: Line) => this.#op(name === "max" ? "GreaterThan" : "LessThan", p, q);
+      // That leaves two different zeros, and what is no number.
+      const second = () => (
+        need(this.#or(wins(y, x), () => this.#and(same(), () => this.#isNumber(a)))),
+        this.#as(b, "V")
+      );
+      return this.#choose("i", wins(x, y), () => this.#as(a, "V"), second);
+    };
+  }
+  #intrinsic(builtin: string, self: Value, a: Value, need: (condition: Line) => void): Value | undefined {
+    if (builtin === "Array.isArray") {
+      const o = this.#as(a, "V");
+      const known = (line: Line): Value => ({ type: BOOL, rep: "B", line });
+      if (seems(a, SEEN.list)) return (this.#needReference(a, need, [TAG.array, TAG.array]), known(this.#word(1)));
+      if (seems(a, ~SEEN.reference)) return (need(this.#not(this.#isReference(a))), known(this.#word(0)));
+      const isNoProxy = () => this.#not(this.#op("BitAnd", this.#load(this.#field(o, 4), 0, "w"), this.#word(EXOTIC)));
+      const ofOther = () => {
+        const isRecord = this.#hasTag(o, [TAG.object, TAG.object + 1]);
+        if (seems(a, ~SEEN.record)) need(this.#not(isRecord));
+        else
+          this.#choose(
+            "v",
+            isRecord,
+            () => need(isNoProxy()),
+            () => {},
+          );
+        return this.#word(0);
+      };
+      return known(this.#and(this.#isReference(a), () => this.#or(this.#hasTag(o, [TAG.array, TAG.array]), ofOther)));
+    }
+    if (SHORTCUTS.get(builtin) !== "code_at") return;
+    this.#needReference(self, need, TAGS.string);
+    const text = this.#as(self, "V");
+    const n = this.#index(text, a, need);
+    const at = this.#op("Add", n, this.#characters(text, need));
+    const isWide = this.#op("BitAnd", this.#load(text, 12, "w"), this.#word(1));
+    const code = this.#choose(
+      "w",
+      this.#not(isWide),
+      () => this.#line(`Load8Z ${at} 0 0`),
+      () => this.#line(`Load16Z ${this.#op("Add", at, n)} 0 0`),
+      0.8,
+    );
+    if (builtin.endsWith("codePointAt")) need(this.#op("Below", code, this.#word(0xd800)));
+    return { type: INT, rep: "I", line: this.#op("ZExt32", code) };
+  }
+  #needPlainList(v: Value, need: Need) {
+    this.#needReference(v, need, [TAG.array, TAG.array]);
+    need(this.#op("Equal", this.#load(this.#as(v, "V"), 16), this.#load(this.#state("plain_layout"), 0)));
+  }
+  #runtime(name: string, args: Value[]): Line {
+    const framed =
+      /^(cell|record)$/.test(name) && this.#inFrame(name, name === "cell" ? args : padded([], args[0].constant));
+    if (framed) return framed;
+    const stub = (name === "append" || name === "iterate") && this.#fuses ? "sealed_" + name : name;
+    const [[a, b], slowly] = [args, () => this.#make(stub, ...args)];
+    if (isPlainList(a?.known) && (name === "iterate" || name === "close")) return this.#as(a, "V");
+    if (!this.#isWarm || !/^(iterate|taken?|close)$/.test(name) || !seems(a, SEEN.list)) return slowly();
+    const quickly = (need: Need) => {
+      const list = this.#as(a, "V");
+      if (name === "iterate" || name === "take") return (this.#needPlainList(a, need), list);
+      need(this.#hasTag(list, [TAG.array, TAG.array]));
+      if (name === "close") return list;
+      need(this.#op("Below", this.#as(b, "V"), this.#field(list, 4)));
+      return this.#element(list, this.#as(b, "V"), need);
+    };
+    return this.#either("i", quickly, slowly);
+  }
+  #construct(name: string, values: Value[], first: Operand[] = [], room = values.length): Value {
+    const { op, x } = this.#instr;
+    const waits =
+      op === "object" &&
+      this.#owned &&
+      this.flow.lowering.part.sealed &&
+      x.keys.every((key: unknown) => typeof key === "string") &&
+      this.#isOnlyRead();
+    let unmade: Value["unmade"];
+    const framed = this.#inFrame(name, values, first[0] as Line, room, fill =>
+      waits ? (unmade = { parts: values, fill, keys: x.keys }) : fill(),
+    );
+    if (framed) return { ...this.#made(framed), unmade };
+    if (values.length <= 4 && room <= (values.length || 4))
+      return this.#made(this.#make(name + values.length, ...first, ...values));
+    const isOnHeap = !this.#body.storage?.takers.has(this.#instr);
+    if (this.#count && isOnHeap && values.length <= 4)
+      return this.#made(this.#stub("roomy_object", ...first, this.#int(Math.max(room, 4)), ...values));
+    if (this.#isWarm && isOnHeap && room === values.length && STUBS.has(name + room)) {
+      const rest = room > 5 ? this.#list(values.slice(4)) : values[4];
+      return this.#made(this.#stub(name + room, ...first, ...values.slice(0, 4), rest));
+    }
+    return this.#made(
+      this.#make(
+        name,
+        ...first,
+        this.#int(values.length),
+        this.#list(values),
+        name === "object" ? this.#int(room) : "-",
+      ),
+    );
+  }
+
+  /** The last target has all the states from its own on. */
+  #dispatch(state: Line, targets: Block[], first: number): undefined {
+    if (targets.length === 1) return void this.#line(`Jump ${this.#label(targets[0])}`);
+    const [low, high] = [this.#nextBlock++, this.#nextBlock++];
+    // Each side gets half of what the profile has counted.
+    let all = 0;
+    const sums = targets.map(b => (all += (this.#body.totals?.[b.id] ?? 0) + 1 / 64));
+    let half = 1;
+    while (half + 1 < targets.length && sums[half] + sums[half - 1] < all) half++;
+    const [isLow, share] = [this.#op("Below", state, this.#word(first + half)), sums[half - 1] / all];
+
+    this.#branch(
+      isLow,
+      [low, high],
+      [share, 1 - share].map(part => Math.max(part, 0.01)),
+    );
+    this.#line(`Block ${low}`);
+    this.#dispatch(state, targets.slice(0, half), first);
+    this.#line(`Block ${high}`);
+    this.#dispatch(state, targets.slice(half), first + half);
+  }
+
+  // Records. See records/index.ts.
+
+  #addresses = new Map<Line, Line>();
+  /** Those of the records in the frame. */
+  #bare = new Set<Line>();
+  /** A record without a header passes for a number. The search of the stack sees the low half. */
+  #headless(address: Line) {
+    const line = this.#op("Add", address, this.#int(2 ** 32));
+    return (this.#addresses.set(line, address), this.#made(line));
+  }
+  #addressOfRecord(v: Value) {
+    const line = this.#as(v, "V");
+    const address = this.#addresses.get(line) ?? this.#op("ZExt32", this.#op("Trunc", line));
+    return (this.claims?.records.add(address), address);
+  }
+  #record(values: Value[]): Value {
+    const framed = this.#inFrame("make", values);
+    if (framed) return this.#made(framed);
+    if (values.length <= 6) return this.#made(this.#make("make" + values.length, ...values));
+    return this.#made(this.#make("make", this.#int(values.length), this.#list(values)));
+  }
+  /** An array that has the fields of one record after those of another. "x" is their number. */
+  #ofTable({ op, x }: RegInstr, table: Value, end: Value): Value {
+    const list = this.#as(table, "V");
+    this.claims?.framed.set(list, TAG.array);
+    if (op === "extent") return this.#made(this.#field(list, 4), "I");
+    if (op === "add_row") return this.#made(this.#stub(op, list, this.#int(x)), "I");
+    const behind = this.#op(
+      "Add",
+      this.#field(list, 8),
+      this.#op("Shl", this.#as({ ...end, type: INT }, "I"), this.#word(3)),
+    );
+    return this.#made(this.#op("Add", behind, this.#int(2 ** 32 - 8 * x - 8)));
+  }
+  /** The first operand is a count of elements, and "x" is that of one row. */
+  #ofRows({ op, x }: RegInstr, given: Value, key: Value): Value {
+    const length = this.#as({ ...given, type: INT }, "I");
+    if (op === "next_row") return this.#made(this.#op("Add", length, this.#int(x)), "I");
+    // This is exact for a multiple.
+    if (op === "rows")
+      return this.#made(
+        this.#op("ZShr", this.#op("Mul", length, this.#int(Math.ceil(2 ** 32 / x))), this.#word(32)),
+        "I",
+      );
+    if (op === "has_row")
+      return this.#made(this.#op("Mul", this.#op("ZExt32", this.#op("Below", this.#int(0), length)), this.#int(3)));
+    const slowly = () => this.#stub("row", length, key, this.#int(x));
+    if (!this.#isWarm || !(key.type & NUMBER)) return this.#made(slowly(), "I");
+    const quickly = (need: (condition: Line) => void) => {
+      if (!within(key.type, NUMBER)) need(this.#isNumber(key));
+      const isInteger = within(key.type, INTEGER);
+      const n = isInteger ? this.#as(key, "I") : this.#op("DToI", this.#as(key, "D"));
+      if (!isInteger) need(this.#op("Equal", this.#op("IToD", n), this.#as(key, "D")));
+      const start = this.#op("Mul", n, this.#int(x));
+      for (const line of [n, start]) need(this.#op("Below", line, length));
+      return this.#op("Add", start, this.#int(x));
+    };
+    return this.#made(this.#either("i", quickly, slowly), "I");
+  }
+
+  /** What lowering knows of the first operand. */
+  #claim({ op, x }: RegInstr, line: Line) {
+    if (/^(load|store|poke|lazy)$/.test(op)) this.claims!.records.add(line);
+    else if (/^(next|listed|taken|close)$/.test(op === "runtime" ? x : op)) this.claims!.iterators.add(line);
+  }
+  #frameBytes() {
+    return this.#int(
+      CAPTURES + 8 * (this.flow.frameSize + boxesOf(this.around.planOf(idOf(this.flow.lowering.fn), 0))),
+    );
+  }
+  #ownerOfBox(slot: number) {
+    return this.#op("Add", this.#parameters[0], this.#int(CAPTURES + 8 * (this.flow.frameSize + slot)));
+  }
+  /** A path that has never run leaves them to the collector if it ends the frame. */
+  #dropBoxes({ op }: RegInstr) {
+    const bits = this.#body.storage?.drops.get(this.#block.id);
+    if (bits && (op === "suspend" || this.#count || !this.around.profile))
+      this.#stub("drop_boxes", this.#ownerOfBox(0), this.#int(bits));
+  }
+  /** Returns nothing if the instruction is still to be emitted as usual. */
+  #ofCoroutine(i: RegInstr, position: number): Value | undefined {
+    const [flow, instrs, frame] = [this.flow, this.#block.instrs, this.#parameters[0]];
+    if (this.#body.slots && (i.op === "ret" || i.op === "suspend")) this.#dropBoxes(i);
+    if (i.op === "ret" && this.#body.slots && flagsOf(idOf(flow.lowering.fn)) & IS_ASYNC)
+      this.#stub("drop_frame", frame, this.#frameBytes());
+    if (i.op !== "call" && (i.op !== "runtime" || i.x !== "iterate")) return;
+    const [before, next] = [position ? instrs[position - 1] : undefined, instrs[position + 1]];
+    const stub = i.op === "call" && FOR_SINKS.get(flow.constants[i.args[0]]?.x?.name);
+    if (stub) return this.#made(this.#stub(stub, ...i.args.slice(2).map(r => this.#value(r))));
+    if (before?.op === "frame" && i.args[0] === before.dst)
+      return this.#made(this.#invoke(idOf(flow.lowering.fn) + RESUME, [this.#value(before.dst)]));
+    // Doubts know an object by its address.
+    if (this.around.without.includes("futures") || DOUBTS) return;
+    if (i.op !== "call")
+      return isIteratedAtOnce(flow, before, i)
+        ? this.#made(this.#stub("iterate_own", this.#value(i.args[0])))
+        : undefined;
+    if (!this.#body.slots) return;
+    if (isDelegatedTo(flow, i, next, instrs[position + 2])) {
+      const generator = this.#operation(i, position)!;
+      return (this.#stub("own_generator", generator), generator);
+    }
+    // These have no callee yet, or may throw before they reach it.
+    if (this.#method || this.#body.methods.has(i.args[0]) || i.x.spread || !isAwaitedAtOnce(flow, i, next)) return;
+    const [variant, { sealed }] = [variantOf(i), flow.lowering.part];
+    const bits = (next.x === "await_step" ? TAKES_ITEM : 0) | (sealed ? 0 : IS_UNSEALED);
+    // Any other callee may turn out to be no function, which would leave the offer standing.
+    if (variant === IS_ASYNC && sealed && i.x.known) this.#store(frame, this.#state("waiter"), 0, CONTENTS);
+    else if (variant === IS_ASYNC || variant === undefined)
+      this.#stub("offer_frame", this.#value(i.args[0]), this.#op("Add", frame, this.#int(bits)));
+  }
+  #operation(i: RegInstr, position: number): Value | undefined {
+    if (i.op === "call") return this.#call(i);
+    if (i.op === "new") return this.#packInstance(i, this.#call(i));
+    const args = this.#operands(i);
+    let [a, b, c] = [args[0], args[1], args[2]];
+    if (this.claims && a?.line) this.#claim(i, a.line);
+    const { succs, instrs, id } = this.#block;
+    const [parameters, call, counts] = [this.#parameters, this.#body.call, this.#body.totals];
+    switch (i.op) {
+      case "const":
+      case "word":
+        return this.#constant(i);
+      case "mov": {
+        const [from, other] = this.#block.preds;
+        const test = !position && a.type === BOOL && !other ? from?.instrs.at(-1) : undefined;
+        const isTested = test && test.op === "br" && test.args[0] === i.args[0] && from.succs.includes(this.#block);
+        return isTested ? constantOf(from.succs[0] === this.#block) : a;
+      }
+      case "doubt": {
+        const [name, ...rest] = i.x as Doubt;
+        const more = rest.map(x =>
+          Array.isArray(x) ? this.#list(x.map(constant => ({ ...UNDEFINED, constant }))) : this.#int(x),
+        );
+        return void this.#invoke(STUBS.get(name)!.id, [...args, ...more], false);
+      }
+      case "advance":
+        return this.#made(this.#op("Add", this.#as(a, "V"), this.#int(1)));
+      case "param":
+        return call ? (call.operands[i.x] ?? UNDEFINED) : this.#made(parameters[i.x]);
+      case "argument": {
+        if (call) return call.operands[i.x + 2] ?? UNDEFINED;
+        if (i.x < 4) return this.#made(parameters[i.x + 2]);
+        const isGiven = this.#op("Below", this.#word(i.x), this.#load(this.#state("call"), 0, "w"));
+        return this.#made(
+          this.#choose(
+            "i",
+            isGiven,
+            () => this.#load(this.#load(this.#state("arguments"), 0), 8 * i.x),
+            () => this.#int(0),
+          ),
+        );
+      }
+      case "count":
+        return this.#made(this.#field(this.#state("call"), 0), "I");
+      case "many":
+        if (!i.x) return this.#made(this.#stub("many0"));
+      case "rest":
+        if (!i.x) return this.#made(this.#make("rest0", "-", "-", ...parameters.slice(2)));
+        return this.#made(this.#make(i.op, this.#int(i.x), "-", ...parameters.slice(2)));
+      case "undisturbed":
+        return this.#made(this.#not(this.#load(this.#state("list_flags"), 0, "w")), "B");
+      case "target":
+        return this.#made(this.#field(this.#state("call"), 4));
+
+      case "jmp":
+        return void this.#line(`Jump ${this.#label(succs[0])}`);
+      case "br": {
+        if (typeof a.constant === "boolean") return void this.#line(`Jump ${this.#label(succs[+!a.constant])}`);
+        const dead = succs.findIndex(to => to.instrs[0].fact?.isReached === false);
+        if (dead >= 0) return void this.#line(`Jump ${this.#label(succs[1 - dead])}`);
+        if (counts?.[id]) {
+          const [shares, rare] = [this.#shares(), Math.min(1, counts[0] / counts[id]) / 8];
+          const targets = succs.map(to => this.#label(to));
+          return void this.#branch(this.#truthy(a, shares[0]), targets, shares, rare);
+        }
+        const [yes, no] = succs.map(to => this.#fails(to));
+        return void this.#line(
+          `Branch ${this.#truthy(a)} ${yes && !no ? "-" : ""}${this.#label(succs[0])} ${no && !yes ? "-" : ""}${this.#label(succs[1])}`,
+        );
+      }
+      case "ret":
+        if (this.around.records && this.flow.code.id % 8 === INITIALIZER)
+          this.#invoke(STUBS.get("initialized")!.id, [this.#address(`G${this.flow.code.id}`)], false);
+        if (call) return void this.lines.push(`Set ${this.#as(a, call.rep)} ${call.result}`, `Jump ${call.done}`);
+        return void this.#op("Return", this.#as(a, "V"));
+      case "throw":
+        this.#stub("throw", a);
+      case "unreachable":
+        return void this.#line("Oops");
+      case "frame": {
+        const saved = Array.from(this.flow.saved.slice(3), r => (r === undefined ? UNDEFINED : this.#value(r)));
+        const info = this.#address(`i${idOf(this.flow.lowering.fn) + RESUME}`);
+        const frame = this.#stub("frame", info, this.#frameBytes(), ...padded(saved, 3));
+        this.claims?.records.add(frame);
+        for (const [n, v] of saved.entries())
+          if (n >= 3 && v !== UNDEFINED) this.#store(this.#as(v, "V"), frame, CAPTURES + 8 * (3 + n), CONTENTS);
+        return this.#made(frame);
+      }
+      case "resume": {
+        const state = this.#load(parameters[0], CAPTURES, "w");
+        this.#store(this.#word(succs.length), parameters[0], CAPTURES);
+        this.#setCard(parameters[0]);
+        // split.ts cannot move the targets of a table.
+        if (counts) return this.#dispatch(state, [...succs.slice(1), succs[0]], 0);
+        return void this.#line(
+          `Switch ${state} ${succs.map((to, n) => (n ? `${n - 1} ` : "") + this.#label(to)).join(" ")}`,
+        );
+      }
+      case "forget":
+        if (this.#isWarm && i.x.toString(2).replaceAll("0", "").length <= 4) {
+          for (let [bits, at] = [i.x, CAPTURES]; bits; bits >>= 1n, at += 8)
+            if (bits & 1n) this.#replace(parameters[0], at, UNDEFINED);
+          return;
+        }
+        for (let [bits, at] = [i.x, CAPTURES]; bits; bits >>= 32n, at += 8 * 32)
+          this.#forget(at, Number(bits & 0xffffffffn));
+        return;
+      case "suspend":
+        if (i.idle) this.#store(this.#word(i.idle), parameters[0], IDLE_SLOTS);
+        this.#store(this.#word(i.x), parameters[0], CAPTURES);
+        return void this.#op("Return", this.#int(3));
+
+      case "load": {
+        if (a.unmade) return a.unmade.parts[(i.x - CAPTURES) / 8];
+        const isCapture = i.args[0] === this.flow.lowering.self && !this.flow.resume;
+        return this.#made(this.#load(this.#as(a, "V"), i.x, "i", isCapture ? LAYOUTS : 0));
+      }
+      case "store":
+        return void this.#replace(this.#as(a, "V"), i.x, b);
+      case "make":
+        return this.#record(args);
+      case "field":
+        return this.#made(this.#load(this.#addressOfRecord(a), b.constant));
+      case "put":
+        return void this.#replace(this.#addressOfRecord(a), args[2].constant, b);
+      case "inner":
+        return this.#headless(this.#op("Add", this.#addressOfRecord(a), this.#int(i.x)));
+      case "extent":
+      case "add_row":
+      case "elements":
+        return this.#ofTable(i, a, b);
+      case "row":
+      case "next_row":
+      case "rows":
+      case "has_row":
+        return this.#ofRows(i, a, b);
+      case "poke":
+        return void this.#store(this.#as(b, "V"), this.#as(a, "V"), i.x);
+      case "reach":
+        return void this.#store(this.#word(i.x), this.#as(a, "V"), 0);
+      case "reached":
+        return this.#made(this.#op("Below", this.#word(i.x - 1), this.#line(`Load16Z ${this.#as(a, "V")} 0 0`)), "B");
+      case "lazy": {
+        const slowly = () => (typeof i.x === "string" ? this.#stub(i.x, a) : this.#invoke(i.x, []));
+        if (!this.#isWarm) return this.#made(slowly());
+        const value = this.#load(this.#as(a, "V"), 0);
+        return this.#made(this.#either("i", need => (need(this.#not(this.#is(value, 4))), value), slowly));
+      }
+      case "nonnull": {
+        const next = instrs[position + 1];
+        if (!(a.type & OTHER) || (!i.x && (next.op === "get" || next.op === "set") && next.args[0] === i.args[0]))
+          return;
+        return void this.#refuse(this.#isKind(a, "%nullish"), i.x ?? "nonnull", a);
+      }
+      case "get": {
+        if (i.guards?.subject) this.#guard(a, i.guards.subject);
+        const member = this.#partOf(a, b) ?? this.#getMemberOfGlobal(i, a, b, position);
+        if (member) return member;
+        a = this.#filled(a);
+        const proven = (i.fact && this.#getProven(i, a, b)) ?? this.#useField(i, "get", a, b);
+        if (proven) return proven;
+        if (i.guards?.result) return this.#made(this.#get(i, a, b));
+        const code = nameIn(b) && this.#sealedMethod(i, b.constant);
+        const isSure =
+          !!code && onlyFunction(factOf(i).result) === code && i.type === OBJECT && runsNoCode(i) && !(a.type & OTHER);
+        const isLeft = !!code && (isSure || this.#isCalledAtOnce(i, position));
+        if (code && (isLeft || this.#isWarm)) {
+          this.#body.methods.set(i.dst, { code, key: b, isLeft, receiver: i.guards?.subject });
+          return isLeft ? undefined : this.#made(this.#getSealed(a, b, code));
+        }
+        if ((nameIn(b) ?? "length") !== "length" && this.#isInvoked(i, position)) return void (this.#method = i);
+        return this.#made(this.#get(i, a, b));
+      }
+      case "set": {
+        const [verb, key] = [i.x ? "define" : this.flow.lowering.fn.isSloppy ? "offer" : "set", nameIn(b)];
+        if (key === undefined)
+          return void (i.x ? this.#stub("define_computed", a, b, c) : this.#setComputed(i, a, b, c, verb));
+        if (!i.x && this.#useField(i, verb, a, b, c)) return;
+        if (key === "lastIndex" && !i.x) return void this.#stub(`${verb}_last_index`, a, b, c);
+        if (
+          i.fact?.slot !== undefined &&
+          !mayBePacked(key, i.fact.slot) &&
+          !i.x &&
+          !this.around.records &&
+          (i.fact.subject.may & ~NULLISH) === MAY.object
+        )
+          if (this.#refuseNullish(a, verb, b, c)) return void this.#replace(...this.#provenSlot(a), c);
+        const ordinarily = () => (this.#setByLayout(i, a, b, c, verb) ? 0 : this.#stub(verb, a, b, c));
+        if (!i.x && this.#useGuess(verb, a, b, c, ordinarily)) return;
+        if (this.#setByLayout(i, a, b, c, verb)) return;
+        if (!i.x && this.#useAnyField(verb, a, b, c, () => this.#stub(verb, a, b, c))) return;
+        if (!this.#isHot) return void this.#stub(verb, a, b, c);
+        const [o, site] = [this.#as(a, "V"), this.#site(key)];
+        const slowly = () => this.#stub(`${verb}_at`, o, site, c);
+        // A constructor mostly adds keys.
+        if (i.x || this.#count < VERY_HOT || /^[A-Z]/.test(this.flow.lowering.fn.name)) return void slowly();
+        const quickly = (need: (condition: Line) => void) => {
+          this.#needReference(a, need, [TAG.object, TAG.object]);
+          need(this.#op("Equal", this.#load(o, 4), this.#load(site, 0)));
+          need(this.#not(this.#load(site, 8, "w")));
+          this.#replace(this.#op("Add", this.#field(o, 12), this.#field(site, 12)), 0, c);
+        };
+        return void this.#either("v", quickly, slowly);
+      }
+      case "cast": {
+        if (a.unmade?.struct && isWithin(typeOfStruct(a.unmade.struct), i.x)) return a;
+        a = this.#filled(a);
+        const type = this.flow.resultOf(i) || ANY;
+        this.#cast(a, i.fact?.subject, i.x, b.constant);
+        if (within(a.type, type)) return a;
+        // It only has that type from here on.
+        const line = this.#as(a, "V");
+        this.claims?.known.push({ line, known: { ...UNKNOWN, may: mayOfType(type) }, from: this.lines.length });
+        return { line, rep: "V", type };
+      }
+      case "packed":
+        return this.#packed(annotations!.structs[i.x.room], args);
+      case "construct":
+        return this.#made(this.#make("packed_instance", this.#address(`D${i.x}`), a, b, c));
+      case "init": {
+        const struct = annotations!.structs[i.x];
+        return void this.#storeField(this.#trustStruct(this.#as(a, "V"), struct), fieldAt(struct, b.constant)!, c);
+      }
+      case "native":
+        return this.#made(this.#stub("native_with", this.#int(i.x), this.#int(args.length), this.#list(args)));
+      case "member":
+        return void this.#stub("member", a, b, c, this.#int(args[3].constant | (args[4].constant << 2)));
+      case "listed":
+        return this.#made(this.#hasTag(this.#as(a, "V"), TAGS["%array"]), "B");
+      case "inside":
+        return this.#made(this.#op("Below", this.#word(i.x), this.#load(this.#as(a, "V"), 4, "w")), "B");
+      case "element": {
+        const found = this.#load(this.#field(this.#as(a, "V"), 8), 8 * i.x);
+        const present = (need: Need) => (need(this.#not(this.#is(found, 4))), found);
+        return this.#made(this.#cases("i", present, () => this.#int(0)));
+      }
+      case "next": {
+        const slowly = () => this.#stub(i.x, a, b);
+        const isList = seems(a, SEEN.list);
+        if (isList ? !this.#isWarm : !this.#isHot || seems(a, ~SEEN.list)) return this.#made(slowly());
+        const [list, n] = args.map(v => this.#as(v, "V"));
+        const quickly = (need: (condition: Line) => void) => {
+          this.#needTag(a, need, [TAG.array, TAG.array]);
+          return this.#choose(
+            "i",
+            this.#op("Below", n, this.#field(list, 4)),
+            () => this.#element(list, n, need),
+            () => (need(this.#isRegular(list)), this.#int(4)),
+            1 - this.#shareOfEnd(),
+          );
+        };
+        return this.#made(this.#either("i", quickly, slowly, isList));
+      }
+      case "object":
+        for (const key of i.x.keys.flat()) this.#link(linkOf(key));
+        return this.#literal(i, args, () =>
+          this.#packLiteral(i, args, () =>
+            this.#construct(
+              "object",
+              args,
+              [this.#address(`o${JSON.stringify(i.x.keys)}`)],
+              Math.min(i.x.room ?? args.length, 96),
+            ),
+          ),
+        );
+      case "fields": {
+        for (const key of i.x.keys.flat()) this.#link(linkOf(key));
+        const [shape, values] = [this.#address(`o${JSON.stringify(i.x.keys)}`), args.slice(1)];
+        const slowly = () =>
+          void this.#stub("define_all", a, shape, this.#int(values.length), this.#list(values), this.#int(i.x.spare));
+        const [first] = i.x.keys;
+        if (!this.flow.lowering.fn.classNode || i.x.keys.some(Array.isArray)) return slowly();
+        if (this.around.records) this.#stub("noting_fields", a, this.#address(linkOf(first)), shape);
+        const facts = this.#isWarm && this.around.profile?.factsOf(i, first);
+        if (!facts || !facts.claims || facts.slot < ABSENT) return slowly();
+        return void this.#fill(
+          a,
+          facts,
+          i.x.keys.map((key: string) => [key, 0]),
+          values,
+          slowly,
+        );
+      }
+      case "array":
+        return i.x
+          ? this.#made(this.#stub("arguments", this.#construct("array", args)))
+          : this.#literal(i, args, () => this.#construct("array", args));
+      case "closure":
+        return this.#closure(i, args, instrs[position + 1]);
+      case "concat":
+        return this.#construct("concat", args);
+
+      case "not":
+        return this.#made(this.#not(this.#truthy(a, 1 - this.#shareOfResult())), "B");
+      case "is":
+        if (i.x === "number" && within(a.type, NUMBER)) return { type: BOOL, rep: "V", constant: true };
+        return this.#made(this.#isKind(a, i.x), "B");
+      case "seq":
+        return this.#made(this.#equals(a, b), "B");
+      case "binary":
+      case "lt":
+      case "le":
+      case "gt":
+      case "ge":
+      case "leq":
+        return this.#arithmetic(i, a, b);
+      case "tonumber": {
+        if (within(a.type, NUMBER)) return a;
+        if (a.type === BOOL) return this.#made(this.#op("ZExt32", this.#as(a, "B")), "I");
+        const slowly = () => this.#stub(i.node.type === "UpdateExpression" ? "tonumeric" : "tonumber", a);
+        const itself = (line = this.#as(a, "V")) => (this.ledger.numbers.add(this.lines.length), line);
+        return this.#made(
+          this.#isWarm ? this.#either("i", need => (need(this.#isNumber(a)), itself()), slowly) : slowly(),
+        );
+      }
+      case "tostring":
+        if (a.type === STRING) return a;
+        if (!this.#isWarm || !seems(a, SEEN.string)) return this.#made(this.#stub(i.op, a));
+        return this.#made(
+          this.#either(
+            "i",
+            need => {
+              const line = (this.#needReference(a, need, TAGS.string), this.#as(a, "V"));
+              return (this.ledger.strings.add(this.lines.length), line);
+            },
+            () => this.#stub(i.op, a),
+          ),
+        );
+      case "has": {
+        const key = !i.x && this.#count >= WARM && nameIn(b);
+        const facts = key && key !== "length" && key !== "lastIndex" && this.around.profile!.factsOf(i, key);
+        const found = facts && facts.whereabouts && this.#getByLayout(a, b, facts, "has");
+        if (found) return this.#made(this.#op("Trunc", found), "B");
+      }
+      case "instanceof":
+        if (
+          i.op === "instanceof" &&
+          this.#count &&
+          this.flow.lowering.part.sealed &&
+          PLAIN_CLASS.test(b.constant?.name ?? "")
+        )
+          return this.#made(
+            this.#test(
+              "instanceof_builtin",
+              a,
+              b,
+              this.#address("B" + JSON.stringify([b.constant.name.slice(1), "prototype"])),
+            ),
+            "B",
+          );
+      case "test":
+        return this.#made(this.#test(i.x ?? i.op, ...args), "B");
+      case "runtime":
+        return this.#made(i.x === "pattern" ? this.#pattern(i, args, instrs[position + 1]) : this.#runtime(i.x, args));
+      case "catch":
+        return this.#made(
+          this.around.passesStops ? this.#stub("catch_unless_stopped", UNDEFINED) : this.#stub("catch"),
+        );
+      case "typeof":
+      case "delete":
+      case "push":
+        return this.#made(this.#stub(i.x ?? i.op, ...args));
+    }
+    throw new Error(`cannot emit ${i.op}`);
+  }
+}

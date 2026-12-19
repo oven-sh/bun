@@ -219,7 +219,7 @@ mod _impl {
     }
 
     impl Context {
-        fn new(mode: NodeMode) -> Self {
+        pub(crate) fn new(mode: NodeMode) -> Self {
             Self {
                 codec: if mode == NodeMode::BROTLI_ENCODE {
                     Codec::Encoder {
@@ -241,7 +241,7 @@ mod _impl {
             }
         }
 
-        fn init(&mut self, dictionary: &[u8]) -> Result<(), Error> {
+        pub(crate) fn init(&mut self, dictionary: &[u8]) -> Result<(), Error> {
             // Mirrors node's Init(): free the previous instance and dictionary
             // before building new ones. `init` is JS-reachable twice on one
             // handle, and ResetStream() lands here with no dictionary.
@@ -264,7 +264,7 @@ mod _impl {
             Ok(())
         }
 
-        fn set_params(&mut self, key: c_uint, value: u32) -> bool {
+        pub(crate) fn set_params(&mut self, key: c_uint, value: u32) -> bool {
             const BROTLI_PARAM_QUALITY: c_uint = 1;
             if key == BROTLI_PARAM_QUALITY {
                 self.quality = value;

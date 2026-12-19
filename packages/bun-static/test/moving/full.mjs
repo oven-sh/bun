@@ -1,0 +1,140 @@
+// Each case runs in a process of its own. Without an argument, this lists them.
+import assert from "node:assert";
+import { StringDecoder } from "node:string_decoder";
+import vm from "node:vm";
+
+const MB = 2 ** 20;
+const zero = +(process.argv.length > 99);
+const nextJob = () => new Promise(resolve => setImmediate(resolve));
+const ballast = [];
+/** Fills the heap with pages that are never touched. */
+function leave(megabytes) {
+  try {
+    while (ballast.length < 256) ballast.push(new Uint8Array(16 * MB));
+  } catch {}
+  ballast.fill(null, -megabytes / 16);
+}
+const textOf = (n, length) => (n + (n % 2 ? "é\n" : "字\n")).padEnd(16, ".").repeat(length / 16);
+function refuses(...actions) {
+  for (const action of actions) {
+    let error;
+    try {
+      ballast.push(action());
+    } catch (caught) {
+      error = caught;
+    }
+    assert.equal(error?.name, "RangeError", "action " + actions.indexOf(action));
+  }
+}
+
+const cases = {
+  async "more text than fits"() {
+    leave(256);
+    const kept = [];
+    for (let n = 0; n < 24; n++) (kept.push(textOf(n, 17 * MB).slice(n % 3)), await nextJob());
+    for (let n = 0; n < 48; n++) {
+      assert(kept[n % 24].indexOf("\n") < 9 && kept[n % 24] === textOf(n % 24, 17 * MB).slice(n % 3));
+      await nextJob();
+    }
+  },
+  "more JSON than fits, in one job"() {
+    leave(128);
+    const kept = Array.from({ length: 200 }, (_, n) => JSON.parse(JSON.stringify({ text: textOf(n, MB) })));
+    for (let n = 0; n < 200; n++) assert(kept[n].text === textOf(n, MB));
+  },
+  "sums with one long operand"() {
+    leave(512);
+    const [name, kept] = [textOf(1, 8000), []];
+    for (let n = 0; n < 300000; n++) kept.push(n % 2 ? name + "." + n : `${n}:${name}`);
+    assert(kept.at(-1) === [name, 299999].join(".") && kept.at(-2) === [299998, name].join(":"));
+  },
+  doubling() {
+    leave(256);
+    for (let text of ["abc", "字".repeat(15)])
+      refuses(() => {
+        for (;;) text += text;
+      });
+  },
+  "long lengths of arrays"() {
+    leave(128);
+    const lists = [[], [1, 2]];
+    for (const list of lists) ((list.length = 1e8), (list[5] = "five"), list.push("last"));
+    assert.equal(
+      lists.map(list => [list.length, list[1], list[5], list.pop()]).join(),
+      "100000001,,five,last,100000001,2,five,last",
+    );
+  },
+  "results that are too long"() {
+    let text = "a".repeat(MB + zero);
+    for (let n = 0; n < 8; n++) text += text;
+    const bytes = Buffer.alloc(420 * MB);
+    refuses(
+      () => `${text}-${text}`,
+      () => `${text}-${text}`.indexOf("b"),
+      () => `${text}1${text}2${text}3${text}4${text}5${text}6${text}7${text}8${text}9${text}`,
+      () => text + text.slice(0, -2) + (12345 + zero),
+      () => Array(600).fill("a").join("b".repeat(MB)),
+      () => bytes.toString("hex"),
+      () => bytes.toString("base64"),
+      () => bytes.toBase64(),
+      () => new StringDecoder("hex").write(bytes),
+    );
+  },
+  "results without room"() {
+    const [wide, narrow, bytes] = ["字 ".repeat(32 * MB), "A ".repeat(48 * MB), Buffer.alloc(128 * MB)];
+    const [list, ligatures] = [Array(MB).fill("b".repeat(128)), "\ufdfa".repeat(4 * MB)];
+    const address = Buffer.from("http://a/".padEnd(16 * MB, "é")).toString();
+    leave(48);
+    assert(URL.canParse(address));
+    refuses(
+      () => new URL(address),
+      () => URL.parse(address),
+      () => new Float64Array(16 * MB),
+      () => new ArrayBuffer(128 * MB),
+      () => Buffer.alloc(128 * MB),
+      () => Buffer.from(wide),
+      () => Buffer.from(narrow, "utf16le"),
+      () => new TextEncoder().encode(wide),
+      () => new TextDecoder().decode(bytes),
+      () => bytes.toString(),
+      () => "a".repeat(128 * MB),
+      () => "a".padEnd(128 * MB),
+      () => list.join(),
+      () => JSON.stringify(list, null, 1),
+      () => narrow.toLowerCase(),
+      () => encodeURIComponent(narrow),
+      () => ligatures.normalize("NFKD"),
+    );
+    ballast.fill(null);
+    assert.equal(Buffer.from(wide).length + narrow.toLowerCase().length + bytes.toString().length, 352 * MB);
+  },
+  "stores to a buffer of the engine"() {
+    const values = [0, -0, 1.5, 2.5, -1, 255.5, 70000, 2 ** 31, -(2 ** 40) - 3, 1e300, NaN, "7", true];
+    const huge = new Uint8Array(600 * MB);
+    for (const View of [
+      Int8Array,
+      Uint8Array,
+      Uint8ClampedArray,
+      Int16Array,
+      Uint32Array,
+      Float32Array,
+      Float64Array,
+    ]) {
+      const view = new View(huge.buffer);
+      values.forEach((value, n) => (view[n] = view[-1] = view[view.length] = value));
+      assert.deepStrictEqual(
+        values.map((_, n) => view[n]),
+        [...View.from(values)],
+      );
+      assert.equal(vm.runInThisContext("view => view[6]")(view), view[6]);
+    }
+    const timeOf = action => {
+      const start = process.cpuUsage().user;
+      for (let n = 0; n < 4e6; n++) action(n);
+      return process.cpuUsage().user - start;
+    };
+    assert(timeOf(n => (huge[n] = n)) < 8 * timeOf(n => huge[n]));
+  },
+};
+if (process.argv[2]) setTimeout(async () => (await cases[process.argv[2]](), console.log("done")));
+else console.log(Object.keys(cases).join("\n"));

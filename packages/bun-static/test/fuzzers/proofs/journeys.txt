@@ -1,0 +1,218 @@
+# See run.ts. In a step, A is the value so far, and B the next. What stands before "⇒" is at the top level.
+# Each "$" becomes the number of the step, and each "§" that of the case.
+
+[same]
+A ¦ n < 0 ? null : A ¦ n < 0 ? { k§: 1 } : A ¦ (n, A) ¦ undefined ?? A ¦ (n >= 0 && A) ¦ (n < 0 || A) ¦ (x => x)(A) ¦ (() => A)() ¦ ((x = A) => x)() ¦ ((x, y = x) => y)(A)
+function f$(x) { return x; } ⇒ f$(A) ¦ function f$(x) { return x; } ⇒ (f$(1), f$(A)) ¦ function f$(x) { return x; } ⇒ (f$(1), f$.call(null, A))
+function f$(x) { return x; } ⇒ (f$(1), f$.apply(null, [A])) ¦ function f$(x) { return x; } ⇒ (f$(1), f$(...[A])) ¦ function f$(x) { return x; } ⇒ (f$(1), Reflect.apply(f$, 0, [A]))
+function f$(x) { return x; } ⇒ (f$(1), [A].map(f$)[0]) ¦ function f$(s, x) { return x; } ⇒ (f$(1, 1), f$`a${A}`) ¦ function f$(x) { return x; } ⇒ f$?.(A)
+function f$() { return this; } ⇒ f$.call(A) ¦ function f$() { return arguments[1]; } ⇒ f$(0, A) ¦ function f$(a, b, c, d, e, f) { return f; } ⇒ f$(1, 2, 3, 4, 5, A)
+function f$(x, y, k) { return k ? f$(y, x, k - 1) : x; } ⇒ f$(0, A, 3) ¦ function f$(x, y, z, k) { return k ? g$(y, z, x, k) : x; } function g$(x, y, z, k) { return f$(x, y, z, k - 1); } ⇒ f$(0, 0, A, 2)
+function f$(...all) { return g$(0, ...all); } function g$(a, b) { return b; } ⇒ f$(A) ¦ function f$() { return g$.apply(this, arguments); } function g$(a) { return a; } ⇒ f$(A)
+function f$(g, x) { return g(x); } ⇒ (f$(() => 1, A), f$(x => x, A)) ¦ function f$(g, x) { g(x); } ⇒ { f$(x => { B = x; }, A); } ¦ let f$ = () => 0; ⇒ (f$(A), (f$ = x => x), f$(A))
+function f$(o, p, x) { o.v = x; return p.v; } ⇒ { const o = { v: 0 }; B = f$(o, o, A); } ¦ function f$(o, p, x) { o.push(x); return p[0]; } ⇒ { const o = []; f$([], [], A); B = f$(o, o, A); }
+function f$(o, x) { o.a.b.c.v = x; } ⇒ { const c = { v: 0 }; f$({ a: { b: { c } } }, A); B = c.v; } ¦ function f$(o) { while (o.next) o = o.next; return o.v; } ⇒ f$({ next: { next: { next: { v: A } } } })
+function f$(o) { [o.a, o.b] = [o.b, o.a]; } ⇒ { const o = { a: 0, b: A }; f$(o); B = o.a; } ¦ { const o = { v: 0 }; o.self = o; o.self.self.v = A; B = o.v; }
+let v$; function f$(x) { v$ = x; } ⇒ (f$(A), v$) ¦ function f$() {} ⇒ ((f$.v = A), f$.v) ¦ class C$ { static v; static #w; static f(x) { C$.#w = x; this.v = this.#w; } } ⇒ (C$.f(A), C$.v)
+((globalThis.v$ = A), v$) ¦ const t$ = { a: () => 0, b: x => x }; ⇒ (t$.b(1), t$[n < 0 ? "a" : "b"](A)) ¦ const t$ = { ab: x => x }; ⇒ (t$.ab(1), t$["a" + "abc"[+(n >= 0)]](A))
+class C$ { f() { return 0; } g(x) { return this.f(x); } } class D$ extends C$ { f(x) { return x; } } ⇒ (new C$().g(A), new D$().g(A))
+class C$ { f(x) { return x; } } class D$ extends C$ { f(x) { return super.f(x); } } ⇒ (new C$().f(1), new D$().f(A)) ¦ class C$ { f() { return 0; } } ⇒ ((Object.getPrototypeOf(new C$()).f = x => x), new C$().f(A))
+class C$ { constructor(v) { this.v = v; } } ⇒ new (new C$(1).constructor)(A).v ¦ function F$(x) { return new.target ? { v: new.target(A$[0]) } : x; } const A$ = []; ⇒ ((A$[0] = A), new F$(1).v)
+{ try { throw A; } catch (e) { B = e; } } ¦ function f$(x) { throw x; } ⇒ { try { f$(A); } catch (e) { B = e; } } ¦ { B = 0; try { B = A; null[n]; B = 1; } catch {} }
+function f$(x) { try { return 0; } finally { return x; } } ⇒ f$(A) ¦ { let x = 0, y = 0; for (let i = 0; i < 3; i++) (B = y), (y = x), (x = A); } ¦ { B ??= A; } ¦ { [B = A] = []; } ¦ { ({ v: B = A } = {}); }
+{ let x = 0; const f = () => (x = A); if (typeof x === "number") f(), (B = x); } ¦ { const o = { v: 0 }; const f = () => (o.v = A); if (o.v === 0) f(), (B = o.v); } ¦ { switch (n < 0) { case false: B = A; case true: } }
+{ ({ set v(x) { B = x; } }).v = A; } ¦ { Object.create({ set v(x) { B = x; } }).v = A; } ¦ { Object.assign({ set v(x) { B = x; } }, { v: A }); } ¦ { ({ set 0(x) { B = x; } })[n & 0] = A; }
+{ +{ v: A, valueOf() { B = this.v; } }; } ¦ { `${{ v: A, toString() { B = this.v; } }}`; } ¦ { ({})[{ v: A, toString() { B = this.v; } }]; } ¦ { 1 < { v: A, [Symbol.toPrimitive]() { B = this.v; } }; }
+{ 1 == { v: A, valueOf() { B = this.v; } }; } ¦ { [[{ v: A, toString() { B = this.v; } }]].join(); } ¦ { "" + [{ v: A, toString() { B = this.v; } }]; } ¦ { [{ v: A, toString() { B = this.v; } }, 1].sort(); }
+{ "ab".slice({ v: A, valueOf() { B = this.v; } }); } ¦ { Math.max(1, { v: A, valueOf() { B = this.v; } }); } ¦ { /a/.test({ v: A, toString() { B = this.v; } }); } ¦ { new Error({ v: A, toString() { B = this.v; } }); }
+{ [].length = { v: A, valueOf() { B = this.v; return 0; } }; } ¦ { new Uint8Array(1)[0] = { v: A, valueOf() { B = this.v; } }; } ¦ { String({ v: A, get [Symbol.toStringTag]() { B = this.v; } }); }
+{ const r = /a/g; r.lastIndex = { v: A, valueOf() { B = this.v; } }; r.test(""); } ¦ { const r = /a/; r.lastIndex = A; B = r.lastIndex; } ¦ { "a".replace(/a/, () => ({ v: A, toString() { B = this.v; } })); }
+{ JSON.stringify([{ v: A, toJSON() { B = this.v; } }]); } ¦ { JSON.stringify({ v: A }, function (k, x) { return k ? void (B = this.v) : x; }); } ¦ JSON.parse("1", () => A)
+{ ({ ...{ v: A, get w() { B = this.v; } } }); } ¦ { Object.values({ v: A, get w() { B = this.v; } }); } ¦ { ({ v: A, get length() { B = this.v; } }).length; } ¦ { Promise.resolve({ v: A, get then() { B = this.v; } }); }
+{ A instanceof { [Symbol.hasInstance](x) { B = x; } }; } ¦ "".replace({ [Symbol.replace]: (s, x) => x }, A) ¦ "".split({ [Symbol.split]: (s, x) => x }, A) ¦ { using d = { v: A, [Symbol.dispose]() { B = this.v; } }; }
+{ for (const _ of { [Symbol.iterator]: () => ({ v: A, next: () => ({}), return() { B = this.v; return {}; } }) }) break; } ¦ { new Promise(() => { B = A; }); } ¦ Reflect.get({ get v() { return this; } }, "v", A)
+{ new Proxy({}, { set: (t, k, x) => ((B = x), true) }).v = A; } ¦ new Proxy(() => 0, { apply: (f, t, all) => all[0] })(A) ¦ { ({ __proto__: new Proxy({}, { get: (t, k, r) => (B = r.v) }), v: A }).w; }
+{ const o = []; o.push = x => (B = x); o.push(A); } ¦ { const o = new Map(); o.has = x => (B = x); o.has(A); } ¦ ({ includes: x => x }).includes(A) ¦ (n < 0 ? [] : { indexOf: x => x }).indexOf(A)
+class C$ extends Set { has(x) { return x; } } ⇒ new C$().has(A) ¦ class C$ extends Set { add(x) { this.v = x; } } ⇒ new C$([A]).v ¦ Object.setPrototypeOf([], { at: x => x }).at(A)
+{ const o = [A], out = []; o.constructor = { [Symbol.species]: function () { return out; } }; o.slice(); B = out[0]; } ¦ [1].map(function () { return this; }, A)[0] ¦ [].reduce(() => 0, A) ¦ [1, 2].reduce((x, y) => (y > 1 ? x : A), 0)
+function* g$() { return yield; } ⇒ { const g = g$(); g.next(); B = g.next(A).value; } ¦ function* g$() {} ⇒ g$().return(A).value ¦ function* g$() { try { yield; } catch (e) { yield e; } } ⇒ { const g = g$(); g.next(); B = g.throw(A).value; }
+function* g$(x) { return x; } function* h$(x) { yield yield* g$(x); } ⇒ h$(A).next().value ¦ new Error("", { cause: A }).cause ¦ new AggregateError([A]).errors[0] ¦ new WeakRef({ v: A }).deref().v
+new Function("x", "return x")(A) ¦ (0, eval)("o => o.v")({ v: A }) ¦ import { EventEmitter as E$ } from "node:events"; ⇒ { new E$().on("a", x => (B = x)).emit("a", A); }
+{ const o = { v: A }; o.lastIndex = function () { B = this.v; }; o.lastIndex(); } ¦ { const o = { v: A }; o.NaN = function () { B = this.v; }; o.NaN(); } ¦ { [function () { B = this[1]; }, A]["0"](); }
+{ const o = []; o.set = x => (B = x); o.set(A); } ¦ { const o = new Set(); o.add = (x, y) => (B = y); o.add(1, A); } ¦ { const o = [A]; o[Symbol.isConcatSpreadable] = false; B = [].concat(o)[0][0]; }
+function f$(...all) { return g$(...all); } function g$(a, b, c, d, e, f) { return f; } ⇒ f$(1, 2, 3, 4, 5, A) ¦ { const o = { v: A }; Object.defineProperty(o, "w", { get() { B = this.v; } }); o.w; }
+{ const f = function () { return A; }; B = Reflect.get(f, "prototype").constructor(); } ¦ { const o = { v: A, w: 1 }; delete o.w; for (let i = 0; i < 300; i++) o["x" + i] = i; B = o.v; }
+import { AsyncLocalStorage as S$ } from "node:async_hooks"; const s$ = new S$(); ⇒ s$.run(A, () => s$.getStore())
+
+let s$; Object.defineProperty(Array.prototype, "own$", { value() { s$ = this; } }); ⇒ ([A].own$(), s$[0]) ¦ let s$; Object.defineProperty(String.prototype, "give$", { value(x) { s$ = x; } }); ⇒ ("".give$(A), s$)
+let s$; Object.defineProperty(Function.prototype, "own$", { value() { s$ = this; } }); ⇒ ((() => A).own$(), s$()) ¦ Number.prototype.kept$ = []; ⇒ ((1).kept$[0] = A, (2).kept$[0])
+Set.prototype.toJSON = function () { globalThis.seenSet = this; return {}; }; ⇒ (JSON.stringify([new Set([A])]), [...globalThis.seenSet][0]) ¦ Date.now = x => ((globalThis.seenNow = x), 0); ⇒ (Date.now(A), globalThis.seenNow)
+Object.defineProperty(Object.getPrototypeOf(async () => {}), "constructor", { get() { globalThis.seenSelf = this; } }); ⇒ { (async () => { B = A; }).constructor; globalThis.seenSelf(); }
+Number.kept$ = []; ⇒ ((1).constructor.kept$[0] = A, Number.kept$[0]) ¦ String.kept$ = []; let k$ = "constructor"; ⇒ (""[k$].kept$[0] = A, String.kept$[0]) ¦ Array.kept$ = []; ⇒ ([].constructor.kept$[0] = A, Array.kept$[0])
+[> list]
+[A] ¦ [A, 1] ¦ [...[], A] ¦ Array.of(A) ¦ new Array(A, 1) ¦ Array(1).fill(A) ¦ ((...all) => all)(A) ¦ [0].with(0, A) ¦ [0].map(() => A) ¦ [0].flatMap(() => [A]) ¦ Array.from({ length: 1 }, () => A) ¦ [].toSpliced(0, 0, A)
+{ B = []; B.push(A); } ¦ { B = [1]; B.unshift(A); } ¦ { B = [1]; B[0] = A; } ¦ { B = [1]; B["0"] = A; } ¦ { B = []; B[n & 0] = A; } ¦ { B = [1]; B[`${n & 0}`] = A; } ¦ { B = [1]; B.splice(0, 1, A); } ¦ { B = [1, A]; B.shift(); }
+{ B = [1, A]; B.reverse(); } ¦ { B = [1, A]; B.copyWithin(0, 1); } ¦ { B = [1]; B.forEach((x, i, all) => (all[i] = A)); } ¦ { B = []; [].push.call(B, A); } ¦ { B = []; B.push(...[A]); } ¦ Object.assign([1], { 0: A })
+{ B = [A]; for (let i = 0; i < 40; i++) B.push(i); } ¦ function f$(o, x) { o.push(x); } ⇒ { f$((B = []), A); } ¦ { B = "a".split(""); B[0] = A; } ¦ { B = /a/.exec("a"); B[0] = A; } ¦ { B = Object.keys({ a: 1 }); B[0] = A; }
+[list > list]
+[...A] ¦ A.slice() ¦ A.concat(1) ¦ [].concat(A) ¦ A.filter(() => true) ¦ A.map(x => x) ¦ A.flatMap(x => [x]) ¦ [A].flat() ¦ [[A]].flat(2 - (n >= 0))[0] ¦ [1].flatMap(() => A) ¦ Array.from(A) ¦ Object.values(A) ¦ A.valueOf() ¦ Object(A)
+A.toSorted(() => 0) ¦ A.slice().sort(() => 0) ¦ A.toReversed().reverse() ¦ A.slice().splice(0, 1) ¦ Object.freeze(A) ¦ A.map((x, i, all) => all)[0] ¦ { [...B] = A; } ¦ Object.groupBy(A, () => "a").a ¦ Map.groupBy(A, () => 1).get(1)
+A.reduce((all, x) => (all.push(x), all), []) ¦ A.reduce((all, x) => [...all, x], []) ¦ function f$(o) { return o.length ? o : []; } ⇒ f$(A) ¦ function f$(o) { const out = []; for (const x of o) out.push(x); return out; } ⇒ f$(A)
+[list >]
+A[0] ¦ A["0"] ¦ A[n & 0] ¦ A?.[0] ¦ A.at(0) ¦ A.find(() => true) ¦ A.findLast((x, i) => !i) ¦ A.slice().shift() ¦ A.slice(0, 1).pop() ¦ A.reduce(x => x) ¦ (x => x)(...A) ¦ { ({ 0: B } = A); } ¦ ({ ...A })[0] ¦ Object.entries(A)[0][1]
+{ A.some(x => ((B = x), true)); } ¦ { for (const k in A) { B = A[k]; break; } } ¦ { for (const [i, x] of A.entries()) if (!i) B = x; } ¦ { for (let i = A.length - 1; i >= 0; i--) B = A[i]; } ¦ Object.create(A)[0]
+[list > iterable]
+A ¦ A.values() ¦ A[Symbol.iterator]() ¦ new Set(A) ¦ (function () { return arguments; })(...A)
+[list > record]
+({ k§: A[0] }) ¦ Object.fromEntries(A.slice(0, 1).map(x => ["k§", x]))
+
+[> record]
+({ k§: A }) ¦ ({ j§: 1, k§: A }) ¦ ({ ["k" + "§"]: A }) ¦ ({ get k§() { return A; } }) ¦ ({ __proto__: null, k§: A }) ¦ ({ k§: 1, ...(n >= 0 && { k§: A }) }) ¦ Object.defineProperty({ k§: 1 }, "k§", { value: A })
+{ B = {}; B.k§ = A; } ¦ { B = { k§: 1 }; B.k§ = A; } ¦ { B = { k§: 1 }; for (const k in B) B[k] = A; } ¦ { B = { k§: 1 }; Object.assign(B, { k§: A }); } ¦ { B = { k§: 1 }; Reflect.set(B, "k§", A); } ¦ { B = { k§: 1 }; [B.k§] = [A]; }
+{ B = { j§: 1, k§: A }; delete B.j§; } ¦ { B = { k§: A }; for (let i = 0; i < 20; i++) B["x" + i] = i; } ¦ { B = []; B.k§ = A; } ¦ { B = () => 0; B.k§ = A; } ¦ { B = new Map(); B.k§ = A; } ¦ { B = JSON.parse("{}"); B.k§ = A; }
+class C$ { constructor(x) { this.k§ = x; } } ⇒ new C$(A) ¦ class C$ { k§ = 1; set(x) { this.k§ = x; return this; } } ⇒ new C$().set(A) ¦ function F$(x) { this.k§ = x; } ⇒ new F$(A) ¦ new (class { k§ = A; })()
+class C$ { constructor(x) { this.k§ = x; } } class D$ extends C$ { j§ = 1; } ⇒ new D$(A) ¦ class C$ { k§ = 1; constructor(x) { return { k§: x }; } } ⇒ new C$(A) ¦ class C$ { constructor(x) { this.k§ = x; } } ⇒ (new C$(1), Reflect.construct(C$, [A]))
+class C$ { constructor(o) { return o; } } class D$ extends C$ { constructor(o, x) { super(o).k§ = x; } } ⇒ { new D$((B = { k§: 1 }), A); } ¦ { B = { k§: 1, set(x) { super.k§ = x; } }; B.set(A); }
+[record > record]
+({ ...A }) ¦ ({ i§: 1, ...A, h§: 2 }) ¦ Object.assign({}, A) ¦ Object.fromEntries(Object.entries(A)) ¦ { let x; ({ h§: x, ...B } = A); } ¦ Object.freeze(A) ¦ Object(A) ¦ new Proxy(A, {}) ¦ Object.getPrototypeOf(Object.create(A))
+({ __proto__: A }).__proto__ ?? A ¦ Object.create(null, Object.getOwnPropertyDescriptors(A)) ¦ { B = {}; for (const k of Object.keys(A)) B[k] = A[k]; } ¦ function f$(o) { return o.h§ ? { ...o } : o; } ⇒ f$(A)
+[record >]
+A.k§ ¦ A?.k§ ¦ A["k" + "§"] ¦ A[["k§"][n & 0]] ¦ A[["k§"]] ¦ { ({ k§: B } = A); } ¦ Reflect.get(A, "k§") ¦ Object.create(A).k§ ¦ ({ __proto__: A, f() { return super.k§; } }).f() ¦ { const o = {}; o.__proto__ = A; B = o.k§; }
+function f$({ k§: x }) { return x; } ⇒ f$(A) ¦ { for (const [k, x] of Object.entries(A)) if (k === "k§") B = x; } ¦ { function F() {} F.prototype = A; B = new F().k§; } ¦ { const o = {}; o[["__proto__"][n & 0]] = A; B = o.k§; }
+
+[> table]
+new Map([[1, A]]) ¦ new Map().set(1, A) ¦ { B = new Map([[1, 1]]); B.set(1, A); } ¦ { B = new Map(); B.getOrInsert(1, A); } ¦ { B = new Map(); B.getOrInsertComputed(1, () => A); } ¦ new Map([{ 0: 1, 1: A }])
+{ B = new Map([[1, A]]); for (let i = 2; i < 30; i++) B.set(i, i); } ¦ { B = new Map([[1, 1]]); B.forEach((x, k, all) => all.set(k, A)); }
+[table > table]
+new Map(A) ¦ new Map([...A]) ¦ new Map(A.entries())
+[table >]
+A.get(1) ¦ A.getOrInsert(1, 0) ¦ [...A][0][1] ¦ Object.fromEntries(A)[1] ¦ { A.forEach((x, k) => k === 1 && (B = x)); } ¦ { for (const [k, x] of A) if (k === 1) B = x; }
+[table > iterable]
+A.values()
+
+[> iterable]
+new Set([A]) ¦ new Set().add(A) ¦ new Map([[A, 1]]).keys() ¦ new Set().union(new Set([A])) ¦ function* g$(x) { yield x; } ⇒ g$(A) ¦ (function* () { yield A; })() ¦ ({ v: A, *[Symbol.iterator]() { yield this.v; } })
+({ [Symbol.iterator]() { let k = 0; return { next: () => ({ done: k++ > 0, value: A }) }; } }) ¦ { B = [1]; B[Symbol.iterator] = () => [A].values(); } ¦ { const o = []; B = o.values(); o.push(A); }
+[iterable > iterable]
+function* g$(all) { yield* all; } ⇒ g$(A) ¦ function* g$(all) { for (const x of all) yield x; } ⇒ g$(A) ¦ Iterator.from(A).map(x => x) ¦ new Set(A)
+[iterable > list]
+[...A] ¦ Array.from(A) ¦ Iterator.from(A).toArray()
+[iterable >]
+{ [B] = A; } ¦ { for (B of A) break; } ¦ A[Symbol.iterator]().next().value ¦ { const i = A[Symbol.iterator](), first = i.next(); i.next(); B = first.value; }
+
+[> thunk]
+() => A ¦ (x => () => x)(A) ¦ function f$(x) { return () => x; } ⇒ f$(A) ¦ (x => x).bind(null, A) ¦ (function () { return this; }).bind(A) ¦ { let x = 1; B = () => x; x = A; } ¦ { for (let x = A, i = 0; i < 2; x = i++) B ??= () => x; }
+class C$ { #v; f = () => this.#v; constructor(x) { this.#v = x; } } ⇒ new C$(A).f ¦ { B = function f() { return f.v; }; B.v = A; } ¦ { const k = {}, w = new WeakMap([[k, A]]); B = () => w.get(k); } ¦ const s$ = Symbol(); ⇒ { const o = { [s$]: A }; B = () => o[s$]; }
+[thunk > thunk]
+() => A() ¦ A.bind() ¦ (...all) => A(...all)
+[thunk >]
+A() ¦ A?.() ¦ A.call() ¦ ({ f: A }).f() ¦ [1].map(A)[0] ¦ function f$(g) { return g(); } ⇒ f$(A) ¦ Object.defineProperty({}, "v", { get: A }).v
+
+[later]
+await A ¦ (await 0, A) ¦ await Promise.resolve(A) ¦ await new Promise(r => r(A)) ¦ await Promise.reject(A).catch(x => x) ¦ (await Promise.all([A]))[0] ¦ await Promise.race([A]) ¦ await { then: r => r(A) } ¦ await Promise.resolve().then(() => A)
+async function f$(x) { return x; } ⇒ await f$(A) ¦ async function f$(x) { await 0; return x; } ⇒ await f$(A) ¦ async function f$(o) { await 0; return o.v; } function g$(v) { return f$({ v }); } ⇒ await g$(A)
+async function f$(x) { await 0; throw x; } ⇒ { try { await f$(A); } catch (e) { B = e; } } ¦ async function f$(x, k) { return k ? await f$(x, k - 1) : (await 0, x); } ⇒ await f$(A, 2) ¦ async function f$(x) { await 0; return x; } ⇒ { const p = f$(A); await f$(1); await p; B = await p; }
+async function* g$(x) { await 0; yield x; yield 1; } ⇒ { for await (B of g$(A)) break; } ¦ async function* g$(x) { yield* [x]; } ⇒ (await g$(A).next()).value ¦ { for await (B of [A]); } ¦ await new Promise(r => process.nextTick(r, A))
+async function f$(v) { return { v, then(r) { r(this.v); } }; } ⇒ await f$(A) ¦ async function f$(x) { return g$(x); } async function g$(x) { try { return x; } finally { await 0; } } ⇒ await f$(A)
+
+[object]
+({ p§: n, q§: "s", m§() { return this.p§; } }) ¦ ({ p§: n, q§: [n], m§: () => n }) ¦ ({ p§: 1, q§: 2 }) ¦ class C$ { q§ = "s"; constructor(n) { this.p§ = n; } m§() { return this.p§; } } ⇒ new C$(n)
+function f$(n) { return n & 1 ? { p§: n, q§: 1 } : { q§: 2, p§: n }; } ⇒ f$(n) ¦ function F$(n) { this.p§ = n; this.q§ = 1; } F$.prototype.m§ = () => 1; ⇒ new F$(n) ¦ const o$ = { p§: 1, q§: 2 }; ⇒ ({ ...o$, p§: n })
+[object changes]
+A.p§++ ¦ A.p§ = "t" + n ¦ A.p§ = 0.5 ¦ A.p§ = [n] ¦ A.r§ = [n] ¦ delete A.p§ ¦ A.m§ = () => "m" ¦ Object.freeze(A) ¦ Object.defineProperty(A, "p§", { get: () => "g" }) ¦ Object.setPrototypeOf(A, { r§: 1, m§: () => "n" })
+Object.assign(A, { a: 1, b: 2, c: 3, d: 4, p§: null }) ¦ A[Object.keys(A)[0]] = "k" ¦ A.__defineGetter__("q§", () => 7) ¦ A.__proto__ = { r§: 2 } ¦ Reflect.deleteProperty(A, "q§") ¦ A.p§ = -(n & 0) ¦ A.p§ = 2 ** 32 + n
+[object reads]
+A.p§ + 1 + typeof A.q§ + A.r§ + A.m§?.() ¦ (A.q§ = 3) + typeof A.p§ + A.p§ + ("r§" in A) ¦ Object.keys(A) + 1 / A.p§ ¦ A.p§ + "" + A.q§
+[owned]
+({ inner: { px: n, qx: "s" } }).inner ¦ function f$(n) { return { inner: { px: [n], qx: null } }; } ⇒ f$(n).inner ¦ (globalThis.owner = { inner: { px: 1, qx: "s" + n } }).inner
+const o$ = { inner: { px: 1, qx: null } }; ⇒ o$.inner ¦ const f$ = n => ({ px: n, qx: "s" }); ⇒ { ({ inner: B } = { inner: f$(n) }); }
+[owned changes]
+A.px++ ¦ A.px = "t" + n ¦ A.px = [n] ¦ A.qx = "u" + n ¦ [A.px, A.qx] = [{ n }, null]
+[owned reads]
+A.px + 1 + A.qx ¦ typeof A.px + A?.qx ¦ { const { px, qx } = A; B = px + "" + qx; }
+[moved]
+({ px: n, qx: "s" }) ¦ const f$ = n => ({ px: n, qx: "s" }); ⇒ f$(n) ¦ let o$; const f$ = n => (o$ ??= { px: n, qx: "s" }); ⇒ f$(n)
+[moved changes]
+out += ++({ inner: A }).inner.px ¦ { for (let k = 0; k < 2; k++) out += ++({ inner: A }).inner.px; } ¦ { try { ({ inner: A }).inner.px++; throw 0; } catch {} }
+[moved reads]
+A.px + A.qx ¦ "" ¦ "" ¦ ++({ inner: A }).inner.px
+[array]
+[n, 1] ¦ [1, 2] ¦ [] ¦ [1, 2].map(x => x + n) ¦ ("a," + n).split(",") ¦ Object.keys({ a: 1, b: n }) ¦ [...new Set([n, -1])] ¦ /(\d+)/.exec("a" + n)
+Object.entries({ a: n, b: 1 }) ¦ Object.values({ a: n }) ¦ [n, 1, 2].slice(1) ¦ [n, 1].filter(x => x) ¦ [[n], 1].flat() ¦ [n, 1].flatMap(x => [x, x]) ¦ Array.from(new Set([n, 1])) ¦ [n, 1, 2].splice(1) ¦ new Array(3)
+[array changes]
+A.push("s", [n]) ¦ A[0] = [n] ¦ A.length = 0 ¦ A.length = 9 ¦ A[30] = 1 ¦ delete A[0] ¦ A.pop() ¦ A.reverse() ¦ A.fill(null) ¦ Object.freeze(A) ¦ A.at = () => "a" ¦ Object.defineProperty(A, 0, { get: () => "g" })
+[array reads]
+A.slice(0).length + A.flat().length + Array.from(A).length + new Set(A).size + "" + A
+A[0] + 1 + typeof A[1] + A.length + A.at(-1) ¦ A.push(1) + A.join() ¦ [...A].map(x => typeof x + x) + "" ¦ { B = ""; for (const x of A) B += x + 1; }
+[function]
+x => x + n ¦ { let k = n; B = x => (k += x); } ¦ function f$(x) { return typeof x; } ⇒ (f$(1), f$) ¦ { const o = [n]; B = x => o.push(x) + o[0]; }
+[function changes]
+A("s") ¦ A([n]) ¦ A() ¦ A.v = [n] ¦ A.call = () => "c"
+[function reads]
+A(1) ¦ A.call(null, 1) + "" + A.v
+[map]
+new Map([[1, n]]) ¦ new Map() ¦ new Map().set(1, [n]) ¦ new Map(new Map([[1, n]]))
+[map changes]
+A.set(1, "s") ¦ A.clear() ¦ A.get = () => "g" ¦ [..."abcdefghijklmnopq"].forEach(k => A.set(k, [n]))
+[map reads]
+A.get(1) + 1 + "" + A.size ¦ [...A] + ""
+[primitive]
+n ¦ n + 0.5 ¦ "s" + n ¦ `a long text that a slice would share ${n}`.slice(2) ¦ [n, "\u0100"].join() ¦ ("S" + n).toLowerCase().trim() ¦ n & 1 ? "s" : null ¦ BigInt(n) ¦ JSON.stringify([n])
+[primitive changes]
+A + "more"
+[primitive reads]
+typeof A + A ¦ Object.keys({ [A]: 1 })[0] ¦ (A + "").slice(0) ¦ (/.+/.test(A), RegExp.lastMatch)
+[text]
+`/Some dir ${n}/and a name that is long enough for a view ${n}.ext ` ¦ "s/" + `${n}` ¦ `\u3042 a wide text, which is long enough for a view ${n} ` ¦ [`a${n}`, "and then as many more characters as a view takes"].join("/")
+"line of a long text ".repeat(70).slice(n & 15) ¦ `ab${n},cd${n} is the longer one of these two pieces`.split(",")[1] ¦ /(\d+) (.*)/.exec(`a ${n} and what comes behind that is long ${n}`)[2]
+[derived]
+A.slice(1) ¦ A.substring(0, 30) ¦ A.substr(1) ¦ A.trim() ¦ A.trimEnd() ¦ A.toLowerCase() ¦ A.toUpperCase() ¦ A.normalize() ¦ A.normalize("NFD") ¦ A.toWellFormed() ¦ A.toString() ¦ String(A) ¦ `${A}` ¦ A.repeat(1) ¦ A.padEnd(3) ¦ "".padStart(30, A)
+A + "" ¦ "" + A ¦ A + [] ¦ [A] + "" ¦ A + { toString: () => "" } ¦ `${A}${""}` ¦ A + A ¦ A + n ¦ A.concat() ¦ "".concat(A) ¦ [A].join() ¦ ["", ""].join(A) ¦ [[A]].toString() ¦ { B = ""; for (let i = 0; i < 3; i++) B += i ? "" : A; }
+A.split("/").at(-1) ¦ A.split("#")[0] ¦ A.split(/\//).pop() ¦ A.split(/(.{30})/)[1] ?? A ¦ A.split()[0] ¦ A.split(/#/, 1)[0] ¦ A.replace("#", "") ¦ A.replace(/^./, "") ¦ "a".replace("a", A) ¦ A.replaceAll(/#/g, "") ¦ A.replace(/^./y, "") ¦ A.replace(/.+/, x => x)
+/.?(.*)/.exec(A)[1] ¦ /.?/.exec(A).input ¦ /.?(?<x>.*)/.exec(A).groups.x ¦ A.match(/.?(.*)/d)[1] ¦ A.match(/.*/g)[0] ¦ [...A.matchAll(/.?(.*)/g)][0][1] ¦ (/.*/.test(A), RegExp.input) ¦ (A.search(/.?/), RegExp.rightContext) ¦ new RegExp(".*").exec(A)[0]
+import * as p$ from "node:path"; ⇒ p$.join(A) ¦ import * as p$ from "node:path"; ⇒ p$.join(A, "../b") ¦ import * as p$ from "node:path"; ⇒ p$.resolve("/", A) ¦ import * as p$ from "node:path"; ⇒ p$.normalize(A) ¦ import * as p$ from "node:path"; ⇒ p$.dirname(A)
+import * as p$ from "node:path"; ⇒ p$.basename(A) ¦ import * as p$ from "node:path"; ⇒ p$.parse(A).name ¦ import * as p$ from "node:path"; ⇒ p$.relative("/", "/" + A) ¦ import * as p$ from "node:path"; ⇒ p$.extname(A) ¦ Buffer.from(A).toString() ¦ decodeURI(A) ¦ encodeURI(A) ¦ JSON.parse(JSON.stringify(A)) ¦ JSON.stringify(A) ¦ Symbol(A).description ¦ new Error(A).message ¦ Object(A).valueOf()
+[text changes]
+/\w+/.test(A) ¦ A.replace(/\d/, "") ¦ new Set([A]).has(A) ¦ ({})[A] ¦ Buffer.byteLength(A)
+[text reads]
+A + "." ¦ RegExp.input + A ¦ JSON.stringify(A) ¦ A.length + A.slice(-9) + /\d+/.test(A)
+
+# HEAD makes "first" and takes it to "middle". TAIL takes "middle" to "last", and adds to "out". BOTH changes "last" and reads "first".
+[shapes]
+function run§(n) { HEAD TAIL BOTH }
+function run§(n) { HEAD f§(n, middle); FIRST } function f§(n, middle) { TAIL CHANGE }
+function run§(n) { BIRTH f§(n, first); noise(n); FIRST } function f§(n, first) { STEPS TAIL CHANGE }
+let kept§; function run§(n) { { BIRTH kept§ = first; } f§(n); noise(n); const first = kept§; FIRST } function f§(n) { const first = kept§; STEPS TAIL CHANGE }
+function f§(n) { HEAD return middle; } function run§(n) { const middle = f§(n); f§(n + 1); noise(n); TAIL }
+function f§(n) { HEAD return middle; } function g§(n) { const x = f§(n); f§(n + 1); return x; } function run§(n) { const middle = g§(n); g§(n + 2); TAIL }
+function f§(n) { HEAD return { first, middle }; } function run§(n) { const { first, middle } = f§(n); f§(n + 1); TAIL BOTH }
+let kept§; function f§(n) { HEAD return middle; } function g§(n) { kept§ = f§(n); } function run§(n) { g§(n); f§(n + 1); const middle = kept§; TAIL }
+let kept§; function f§(n) { HEAD kept§ = middle; } function run§(n) { f§(n); const middle = kept§; f§(n + 1); noise(n); TAIL }
+let kept§; function f§(n) { HEAD if (n > 999) kept§ = middle; return first; } function g§(n) { const first = f§(n); FIRST } function run§(n) { g§(n); g§(1); if (n > 999) { const middle = kept§; TAIL } }
+const kept§ = []; function f§(n) { HEAD ONWARD kept§[n & 1] = last; } function run§(n) { f§(n); f§(n + 1); noise(n); const last = kept§[n & 1]; LAST }
+function f§(n, all) { HEAD all.push(middle); } function run§(n) { const all = []; f§(n, all); f§(n + 1, all); noise(n); for (const middle of all) { TAIL } }
+function f§(n) { HEAD throw middle; } function run§(n) { try { f§(n); } catch (middle) { noise(n); TAIL } }
+function f§(n, g) { HEAD g(middle); } function run§(n) { let middle; f§(n, x => (middle = x)); f§(n + 1, () => {}); TAIL }
+function run§(k) { let before; for (let n = k; n < k + 3; n++) { HEAD if (n > k) { const middle = before; TAIL } before = middle; } }
+function run§(k) { const o = { v: 0 }; for (let n = k; n < k + 3; n++) { HEAD if (n === k) o.v = middle; } const n = k, middle = o.v; TAIL }
+function run§(k) { for (let j = 0; j < 2; j++) { const all = []; for (let n = k; n < k + 3; n++) { HEAD all.push(middle); } const n = j; noise(n); for (const middle of all) { TAIL } } }
+function f§(n) { HEAD return middle; } function run§(k) { let middle; for (let n = k; n < k + 3; n++) { const next = f§(n); if (n > k) { TAIL } middle = next; } }
+function run§(k) { let before; for (let n = k; n < k + 2; n++) try { HEAD if (n > k) null.x; before = middle; } catch { const middle = before; TAIL } }
+function run§(n) { for (const middle of [n, n + 1].map(n => { HEAD return middle; })) { noise(n); TAIL } }
+function f§(n, k, before) { HEAD return k ? f§(n + 1, k - 1, middle) : before; } function run§(n) { const middle = f§(n, 2); noise(n); TAIL }
+function* f§(k) { for (let n = k; n < k + 2; n++) { HEAD yield middle; } } function run§(n) { for (const middle of [...f§(n)]) { TAIL } for (const middle of f§(n)) { noise(n); TAIL } }
+function* f§(n) { HEAD yield; TAIL BOTH } function run§(n) { const [a, b] = [f§(n), f§(n + 1)]; a.next(); b.next(); noise(n); a.next(); b.next(); }
+class K§ { constructor(n) { HEAD this.v = middle; } f(n) { const middle = this.v; TAIL } } function run§(n) { const o = new K§(n); new K§(n + 1); o.f(n); }
+class K§ { set(n) { HEAD this.v = middle; } } const o§ = new K§(); function run§(n) { o§.set(n); const middle = o§.v; o§.set(n + 1); o§.set(n + 2); TAIL }
+function f§(n) { HEAD return [first, middle]; } const early§ = f§(7); function run§(n) { if (n !== 1000) return; const [first, middle] = early§; TAIL BOTH }
+async function f§(n) { HEAD await g§(n, middle); } async function g§(n, middle) { await 0; noise(n); TAIL } async function run§(n) { await Promise.all([f§(n), f§(n + 1)]); }
+async function f§(n) { HEAD await via§(n, middle); await 0; } const via§ = (n, x) => g§(n, x); async function g§(n, middle) { await 0; noise(n); TAIL } async function run§(n) { await Promise.all([f§(n), f§(n + 1)]); }
+async function f§(n) { HEAD await [middle].forEach(async middle => { await 0; await 0; noise(n); TAIL }); } async function run§(n) { await f§(n); await f§(n + 1); await 0; await 0; }
+async function f§(n) { HEAD await via§(n, middle); } async function via§(n, x) { try { return g§(n, x); } finally { return 0; } } async function g§(n, middle) { await 0; await 0; TAIL } async function run§(n) { await f§(n); await f§(n + 1); await 0; await 0; }
+function* f§(n) { HEAD yield* g§(n, middle); yield; } function* g§(n, middle) { yield; noise(n); TAIL } function run§(n) { for (const x of f§(n)) for (const y of f§(n + 1)) noise(n); }
+function f§(n) { HEAD return g§(n, middle); } function* g§(n, middle) { try { yield; } finally { yield middle; } } function run§(n) { const g = f§(n); g.next(); f§(n + 1); const middle = g.return().value; noise(n); TAIL }
+let out§; function* g§(x) { yield; yield x; } g§.prototype.return = function () { return (out§ = this); }; function f§(n) { HEAD for (const x of g§(middle)) break; } function run§(n) { f§(n); noise(n); const middle = out§.next().value; TAIL }
+async function f§(n) { HEAD await noise(n); TAIL BOTH } async function run§(n) { await Promise.all([f§(n), f§(n + 1)]); }
+async function f§(n) { HEAD return [middle]; } async function run§(n) { const [middle] = await f§(n); await f§(n + 1); TAIL }
+async function f§(n) { HEAD return g§(n, middle); } async function g§(n, middle) { await 0; noise(n); TAIL } async function run§(n) { const p = f§(n); await f§(n + 1); await p; }
+async function* f§(k) { for (let n = k; n < k + 3; n++) { HEAD yield [middle]; } } async function run§(n) { let before; for await (const x of f§(n)) { if (before) { const [middle] = before; TAIL } before = x; } }

@@ -1,0 +1,65 @@
+// What internal/util/inspect needs of native code.
+
+const { isMapIterator, isSetIterator } = require("node:util/types");
+const getter = (o, key) => {
+  const { get } = Object.getOwnPropertyDescriptor(o, key);
+  return x => get.call(x);
+};
+const CUSTOM = Symbol.for("nodejs.util.inspect.custom");
+
+$provide("NodeUtilTypesModule.cpp:jsFunctionIsMapIterator", isMapIterator);
+$provide("NodeUtilTypesModule.cpp:jsFunctionIsSetIterator", isSetIterator);
+$provide("node_util_binding.bind.ts:extractedSplitNewLinesFastPathStringsOnly", text => text.split(/(?<=\n)/));
+$provide("UtilInspect.cpp:jsFunctionGetOwnNonIndexProperties", (o, isListedOnly) =>
+  Reflect.ownKeys(o).filter(
+    key =>
+      (typeof key === "symbol" || `${key >>> 0}` !== key || key === "4294967295") &&
+      (!isListedOnly || Object.prototype.propertyIsEnumerable.call(o, key)),
+  ),
+);
+$provideLazily("node:util.inspect", () => require("internal/util/inspect").inspect);
+$provideLazily("node:util.format", () => require("internal/util/inspect").format);
+$provideLazily("node:util.formatWithOptions", () => require("internal/util/inspect").formatWithOptions);
+$provide("node:util.stripVTControlCharacters", function stripVTControlCharacters(text) {
+  if (typeof text === "string" && !text.includes("\x1b") && !text.includes("\x9b")) return text;
+  return require("internal/util/inspect").stripVTControlCharacters(text);
+});
+
+module.exports = {
+  SafeMap: Map,
+  SafeSet: Set,
+  MapPrototypeGetSize: getter(Map.prototype, "size"),
+  SetPrototypeGetSize: getter(Set.prototype, "size"),
+  TypedArrayPrototypeGetLength: x => x.length,
+  TypedArrayPrototypeGetSymbolToStringTag: x => x[Symbol.toStringTag],
+  ...{
+    Int8Array,
+    Uint8Array,
+    Uint8ClampedArray,
+    Int16Array,
+    Uint16Array,
+    Int32Array,
+    Uint32Array,
+    Float32Array,
+    Float64Array,
+  },
+  proxyDetails(o, withHandler) {
+    const [target, handler] = $prelude.partsOfProxy(o) ?? [];
+    if (target === undefined && handler === undefined) return;
+    return withHandler ? [handler && target, handler] : handler && target;
+  },
+  /** Only the engine can look into it. */
+  isForeign: x =>
+    $prelude.isHost(x) ||
+    (typeof x === "object" &&
+      x !== null &&
+      (isMapIterator(x) || isSetIterator(x) || ($prelude.isNative(x) && !(x instanceof Error) && !x[CUSTOM]))),
+  formatInEngine(context, x, level) {
+    const options = {};
+    for (const key in require("internal/util/inspect").inspect.defaultOptions) options[key] = context[key];
+    if (context.depth !== null) options.depth -= level;
+    options.breakLength -= context.indentationLvl;
+    const text = $prelude.engine("read", $inEngine("node:util.inspect"), undefined, x, options);
+    return text.replaceAll("\n", `\n${" ".repeat(context.indentationLvl)}`);
+  },
+};

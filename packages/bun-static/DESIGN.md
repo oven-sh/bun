@@ -1,0 +1,1059 @@
+# Design of the static tier
+
+This is how the tier works and why. [README.md](README.md) has its usage, results and known limits.
+[DEVELOPING.md](DEVELOPING.md) has how to build, test and measure it, and the open work.
+
+Paths are relative to this directory. `static_tier/` and `BunStaticTier*` are in `src/jsc/bindings` of the repository.
+
+1. [Goals](#1-goals)
+2. [Overview](#2-overview)
+3. [The snapshot](#3-the-snapshot)
+4. [Type inference](#4-type-inference)
+5. [Memory management](#5-memory-management)
+6. [Representation](#6-representation)
+7. [Code generation](#7-code-generation)
+8. [The standard library](#8-the-standard-library)
+9. [Open programs and the engine](#9-open-programs-and-the-engine)
+10. [Annotations and signatures](#10-annotations-and-signatures)
+11. [Invariants](#11-invariants)
+12. [Decisions, and what was rejected](#12-decisions-and-what-was-rejected)
+13. [Weaknesses of the design](#13-weaknesses-of-the-design)
+
+## 1. Goals
+
+AOT (`bun compile`) removes the JIT, but its programs still start JavaScriptCore and keep their objects in its garbage-collected
+heap. The static tier decides types, layouts and lifetimes during the build, as a Rust compiler does, so that a program needs neither.
+
+| Requirement                                                                                                   | State                                                                           |
+| ------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| Compile unmodified JavaScript and TypeScript. Annotations may help, and need not be pleasant to write by hand | Met for a subset                                                                |
+| Make machine code with the existing x64 and ARM64 back end, with no C compiler                                | Met, on Linux with glibc                                                        |
+| Fall back from static code to AOT to the interpreter. `--strict` makes that a build error                     | Met, but `--strict` aborts where the need depends on the input                  |
+| Fall back for one operation or function, never for the whole program                                          | Met for the main thread, but **open programs are slower than AOT**              |
+| Keep static objects out of the collected heap, and wrap them when the engine needs one                        | Met with a `Proxy`. Only arrays have a cell of their own                        |
+| Never abort on, or change the result of, a program that Bun runs                                              | **Not met.** The README lists the cases                                         |
+| Match the first prototype: 0.59 of AOT's CPU time and 1/17 of its memory on 28 packages                       | CPU is met on the packages for development, at 0.55. **Memory is not, at 1/11** |
+| Be part of `bun compile`                                                                                      | **Not started.** `cli.ts` is the only entry                                     |
+
+### Terms
+
+| Term           | Meaning                                                                                                   |
+| -------------- | --------------------------------------------------------------------------------------------------------- |
+| engine         | JavaScriptCore and the rest of Bun, running code that AOT compiled                                        |
+| host object    | An object of the engine. Static code has a handle to it                                                   |
+| class          | A set of objects that inference does not tell apart, with one layout. Not a JavaScript `class`            |
+| instance       | One specialization of a function. Not an object                                                           |
+| slot           | Somewhere that has one inferred type: a field of a class, its elements, a parameter, a result or a global |
+| arm            | What an instruction does for one part of its operand's type                                               |
+| closed         | A program in which every class has a layout of its own. Sections 3 to 8 describe those                    |
+| open           | A program in which some objects are dynamic (section 9)                                                   |
+| dynamic object | An object of the static heap that carries its keys and its prototype with it                              |
+| record         | Values at fixed offsets, with no keys: the variables of a large scope, or a [proven object](#records)     |
+| packed object  | A dynamic object with typed fields, by an [annotation](#annotations-in-parts) or a [guess](#packing)      |
+| image          | The heap that the build left behind, and the machine code                                                 |
+| prelude        | The standard library in `runtime/`, which is compiled with the program                                    |
+| stand-in       | A build-time object with the member names of a host API, and next to none of its data                     |
+| unit           | A function or top-level statement that was moved to the engine                                            |
+| exposed, shown | Given to the engine to do anything with, or only to read during one call                                  |
+
+## 2. Overview
+
+The compiler is TypeScript that runs in Bun. `src/compile.ts` drives it.
+
+```
+entry
+  │ bundle into one module                                       compile.ts
+  ▼
+Snapshot     run the initialization  ◄────────────────────┐      snapshot.ts, postpone.ts
+  ▼                                                       │
+Inference    types and callees, on SSA made on demand     │      infer.ts, lower.ts, ssa.ts
+  ▼                                                       │
+Plan         layouts, values, regions                     │      plan.ts
+  ▼                                                       │
+cannot be closed? ── once more, as an open program ───────┘      engine.ts, open/
+  ▼
+Ownership    borrows, moves, stack allocation                    ownership.ts
+  ▼
+Emit         low-level IR, and the heap as bytes                 emit.ts, image.ts
+  ▼
+Linearize    inlining, one operation per line                    linearize.ts
+  ▼
+Assemble     machine code                                        `bun --static-tier --assemble`
+```
+
+The output is an ordinary Bun executable with the image appended, so it is as large as Bun. If anything can reach the engine,
+that executable comes from `bun compile` of the bridge and the units.
+
+At run time:
+
+1. Bun checks for an image before its C++ initializers run (`Bun__StaticTier__runBeforeInitializers`), so **the runtime must not depend on one**. With `BUN_BE_BUN` set, and under AddressSanitizer, `main` does that (`src/runtime/cli/static_tier.rs` of the repository).
+2. `BunStaticTier.cpp` maps the image at a fixed address and runs it on a stack of its own.
+3. If the program never needs the engine, the process exits there.
+4. Otherwise the program is suspended and the call of step 1 **returns**. Bun starts as usual and runs `runtime/engine.js`, which takes the pending request.
+5. From then on the two stacks take turns on one thread.
+
+### Modules
+
+A program becomes one script in one of two ways. Bun's bundler always runs first, and its script is taken unless the program's own files could tell it from Bun's loader:
+by a cycle, a module on demand, an import of CommonJS, a computed name or a look at a module object, for example (`src/modules/signs.ts`). The tier's own **linker** then makes the script, with the packages in it.
+Above 1 MB only the strong signs count, because the outline of parts knows the bundler's modules. A bundle above 16 MB stays, and so does one with something that only the bundler has, such as an addon, a macro or CSS.
+
+| File                | Does                                                                                                                                          |
+| ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `bundle.ts`         | Bundles again until it has nothing more to learn. What only fails when it is loaded, such as a missing optional dependency, becomes a `throw` |
+| `computed.ts`       | Finds workers and the data to embed. In a bundle or a package, it gives a computed name a table of the files that it may mean                 |
+| `loader.ts`         | Edits a bundle: its helpers, `let`, `const` and each file's `import.meta`. This depends on how the bundler spells its output                  |
+| `sloppy.ts`         | Marks sloppy files with `"use sloppy"`, which lowering goes by, and rewrites `with`                                                           |
+| `modules/`          | The linker. It transpiles each file alone, resolves the exports as the specification does, and joins the source maps                          |
+| `runtime/loader.js` | What is left of loading, linking and evaluating. It is part of the program, so the snapshot runs it too                                       |
+
+The linker is meant to cost inference nothing:
+
+- **All ES modules share one scope**, and an import is the variable that it leads to. What the bundler has shaken out stays out, unless something turns out to use it.
+- **A module whose turn is known is flat.** Its statements are the program's, so the snapshot can stop between them. So is an entry that is CommonJS.
+- **Any other has its body in a function**, and its functions and simple classes outside, where the build makes them. A use that may be too early tests how far the body has come.
+- **Where an imported CommonJS file requires a module, the loader takes the steps of JavaScriptCore's** (`NESTS`), with a queue for each `require`. Other programs load level by level.
+- **The loader knows modules by number**, and only sees their values under a computed name. Module objects, the cache, hooks and exotic namespaces are there if the source asks for them.
+  So are the paths of the build. Data of which statements only import members has no other members, unless AOT says that a computed name may find it.
+
+**AOT decides which files a computed name brings into the executable**: the build runs `bun compile` for its list of inputs (`contentsByAOT`). A path that the program merely spells is not enough, since it may be that of a secret.
+For a pattern in a package, for a bundle above 2 MB, and for a program that AOT refuses, the rule is the one that AOT documents: code that fits the constant parts of the name, and JSON if the name ends in `.json`.
+
+### An example
+
+```js
+const n = process.argv.length; // Run time starts here.
+class P {
+  constructor(x, y) {
+    this.x = x;
+    this.y = y;
+  }
+}
+class L {
+  constructor(v, next) {
+    this.v = v;
+    this.next = next;
+  }
+}
+class D {
+  constructor() {
+    this.peer = null;
+  }
+}
+
+let l = null;
+for (let i = 0; i < n; i++) l = new L(new P(i, i / 2), l);
+const a = new D(),
+  b = new D();
+a.peer = b;
+b.peer = a;
+console.log(l.v.x + l.v.y, a.peer.peer === a);
+```
+
+`--explain` says, among other things:
+
+```
+value P, 12 bytes
+  .x [i32] 0..536870912
+  .y [f64] f64
+unique L, 20 bytes
+  .v [S11] P
+  .next [R] null | L
+traced D, 8 bytes
+  gets a second owner in <top level>: `a.peer = b`
+```
+
+`P` never changes and is never compared, so it is stored inside `L`. `l` is moved into the new node, so nothing takes a second reference
+to an `L`, and its owner frees it. Only `D` needs the collector.
+
+## 3. The snapshot
+
+Most of what makes JavaScript hard to analyze happens while modules initialize: prototypes are assembled, mixins applied and
+tables built. The compiler runs that code instead of analyzing it.
+
+The prelude and then the program run in a fresh `node:vm` realm, one top-level statement at a time. Host APIs are stand-ins, and
+using one stops the run. So do calling an async function or a generator, an exception, a time limit, and about 50 MB of data. The statement that stopped has
+half changed the heap, so the statements before it run again in another realm. They are `done`, and the `rest` is the program's `main`.
+Later declarations of functions and simple classes are moved up into `done`.
+
+The source is instrumented so that each closure registers its syntax node and an `eval` in its scope. That is how the compiler reads captured variables.
+
+The resulting objects are immortal, but not immutable. A field or variable that no run-time code assigns is a constant, which is what turns
+method lookups into direct calls.
+
+**Where the snapshot stops decides how well a program compiles.** Most classes and prototypes that are made at run time are dynamic,
+and the whole of a CommonJS dependency is inside one top-level statement. Two things push the stop later:
+
+- `--assume-env` takes each variable that is read to be unset. The executable refuses to start if one is set.
+- `src/postpone.ts` rewrites the offending statement of a dependency to run when the program starts. It has to set variables only, not run under a `try`, and see nothing
+  that can change later. A statement that uses those variables stops the run in turn, and is postponed too if it can be.
+
+The realm is no sandbox. Compiling a program runs its code.
+
+## 4. Type inference
+
+Inference is an abstract interpretation of the whole program. It starts from "nothing runs", and types only grow until none changes.
+The call graph is a result, so unreached code is never compiled. TypeScript's types are ignored, because they may be false and generated code does not check them.
+
+### Types
+
+A type (`src/types.ts`) is a union of:
+
+- bits for `undefined`, `null`, each boolean, a hole, `NaN`, `-0`, integer, double, string of the image, and any string;
+- a range for the integers, which is widened to fixed thresholds once it keeps growing;
+- the set of strings, while they are few and known, so that a computed key is often a set of names;
+- a set of classes, and the very object if there is only one.
+
+A closed program has no "any". The worst type is a long list of classes.
+
+### Classes
+
+| Object                                | One class for each                                                        |
+| ------------------------------------- | ------------------------------------------------------------------------- |
+| `new F`                               | Prototype. For most built-ins and a `generic` constructor, also call site |
+| Literal with keys                     | List of keys, as a rule                                                   |
+| `{}`, array, closure                  | Place in the source, and context                                          |
+| Function or prototype of the snapshot | Object                                                                    |
+| Typed array                           | Kind                                                                      |
+
+Each field has one type for the whole run. Local values are more precise: a branch narrows them through `pi` instructions.
+A class also collects facts, such as `reflected`, `enumerated`, `deletes` and `attributed`. Each turns on a dynamic feature for that class only.
+
+Constructors are tracked to find the keys that an object has before anything else can see it. Those need no check for presence, and their stores count as initialization, which
+section 5 depends on.
+
+### The fixed point
+
+Reading a slot subscribes the instruction to it. A write that widens the slot queues its readers again. Each access or call is resolved to one arm
+per class of its operand, and **the later stages read the arms instead of resolving anything again**.
+
+An operation that needs a conversion, a run-time accessor or the engine is rewritten to call a helper of the prelude. One that cannot be compiled records an error
+and has no result, so the code behind it stays unreached until the error is gone.
+
+### Specialization
+
+Functions of the prelude, small functions and base constructors get an instance per call site. Other functions are shared between callers, and split by the class of `this`
+and, if they are variadic, by the number of arguments. Copying stops where the context is deep or an operand has many classes (`#call` in `src/infer.ts`).
+
+Past `MAX_INSTANCES`, inference starts once more, and calls of a built-in on mixed operands then share their instances.
+Past it again, past `MAX_WORK`, or when an error has outlasted much work, inference gives up and the program is compiled as an open one. The two usual causes are a shared helper, such as a deep clone, that mixes unrelated types,
+and a value from the engine (section 9).
+
+## 5. Memory management
+
+No reference is counted. The compiler frees what it proves an owner for, and the [collector](#tracing) takes the rest. A failed proof costs time, not correctness.
+This section has the proofs of inferred programs.
+
+| Strategy | Decided for each | In             | Condition                                                                                                                      |
+| -------- | ---------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| value    | class            | `plan.ts`      | Small, never written after construction, identity never observed, and in no union except with `null`, `undefined` or a boolean |
+| region   | class            | `plan.ts`      | Made inside `region()`, and not returned, thrown, or stored in anything that outlives it                                       |
+| stack    | allocation       | `ownership.ts` | Not stored, captured, returned or merged with another value, here or in a callee                                               |
+| unique   | class            | `emit.ts`      | No generated code takes a second reference                                                                                     |
+| traced   | class            |                | The default, and all strings and dynamic objects                                                                               |
+
+### Borrowing
+
+Rust can borrow because it forbids changing what is aliased. JavaScript allows that, but the compiler knows every store in the program.
+
+1. Each slot that can hold an object of an inferred class gets a bit.
+2. Each instance gets the set of slots that it or its callees may overwrite.
+3. A loaded value starts as a **loan**. Its `path` is the slots that it was loaded through, and its `owners` are the owned values at the start of that path.
+4. Using a loan keeps its owners alive.
+5. If anything may overwrite a slot on the path while the loan is live, the value becomes a second owner, and its class is traced. This repeats until every loan holds.
+
+```js
+const c = node.child; // A loan from `node`, through the slot `child`.
+visit(c); // It stays a loan, unless `visit` may store to `child` of some object of that class.
+```
+
+A parameter is borrowed unless the callee stores it, in which case the caller passes ownership. An owned value is moved or dropped at its last use.
+A function that only returns loans from its arguments or from globals lends its result.
+
+The check is by slot and not by object. A linked structure that is rewired is therefore traced.
+
+### Drops
+
+Each unique class has a destructor, which drops what the object owns and puts its cell on a list for the next allocation. Such a program reuses the same few cells, and never has to collect.
+Unique objects are in the same heap as traced ones, so **a drop may always be left out**. That is what happens to those that a traced object owns, to those in side tables, and past a fixed depth.
+
+The collector finds the references of an inferred class in its `Outline`. A store has no barrier if its type has no reference, or if it initializes an object.
+
+A weak collection is a Map whose keys and values a full collection treats as pairs (`static_tier/weak.h`). It overwrites the dead ones, and the Map takes those out when it is full.
+
+### Appends
+
+`s += x` on a local variable writes to the string itself (`src/builders.ts`). The results of appends and their phis form a web, with a hidden variable for the last string that an append made.
+Any use that could keep the string clears that variable, and an append only qualifies if no other value of its web is live after it. `--without appends` leaves this out.
+
+In parts, a JSON text of more than 128 KB that is written out at once has a margin behind it, so adding a line end does not copy it.
+
+## 6. Representation
+
+### Address space
+
+Everything is in the low 4 GB, so a stored reference is 32 bits, and the image needs no relocation (`static_tier/layout.h`).
+
+| Address      | Contents                                                            |
+| ------------ | ------------------------------------------------------------------- |
+| `0x2fbb0000` | The runtime's large tables                                          |
+| `0x30000000` | The snapshot's heap, copied on write                                |
+| `0x38000000` | Machine code, and somewhere behind it the desk                      |
+| `0x45800000` | The cards of a program that traces                                  |
+| `0x47800000` | Allocator state, and the table of runtime functions                 |
+| `0x49000000` | The program's stack, 64 MB. Objects on it need 32-bit addresses too |
+| `0x4d000000` | The heap, 2.8 GB. About 400 MB under AddressSanitizer               |
+
+The executable and its embedded files have to end below these. They are reserved before any initializer runs, since the heap of libc may start among them.
+Under AddressSanitizer the first three are 512 MB higher, and the others 392 MB. On ARM64, a call that cannot reach its callee goes through a jump in the middle (`src/parts/island.ts`).
+
+The heap has pages of 8 KB, each with cells of one size. Anything above 8 KB takes whole pages.
+
+### Mitigations
+
+These make a bug of memory a little harder to use, and cost a few system calls (`static_tier/chance.h`). They are no substitute for ASLR.
+
+- The top of the stack is lower by up to 4 MB (18 bits), and the heap starts behind a gap of up to 512 MB.
+  That is made of huge pages, so that time and memory do not depend on it. It has only 8 bits, but what counts against input is its width: a guess hits at best 1 run in 256, or 1 in 512 for each MB that the input and its copies take.
+  A store to either gap faults. A heap that has passed half of its addresses takes its gap back, but only cells that fit into it can use it.
+- The runtime's buffers for text, JSON, paths and reads from pipes are on the _desk_, at any page that the code has left. Put new ones there (`Desk` in `layout.h`).
+- The table of runtime functions is read-only. No page is both writable and executable, and as in AOT, `PR_SET_MDWE` keeps it so from the start (Linux 6.7; children do not inherit it).
+- **Still fixed:** the code, the snapshot, the prebuilt heap, the cards and the allocator's state. All but the code are writable, and hold addresses of code or of the heap.
+  So one read at a chosen address reveals the rest, and so much data that it spans the gap needs no address. Nor does what a program writes to a buffer from the build.
+  Bun's own code and variables are fixed too, and in reach of a 32-bit reference. So the code is not put at a random base.
+- Hashes are in the image, and so have no seed. After 64 neighbors, a search in an index goes on in steps that depend on the key and a secret of the process (`Probe` in `object.h`).
+  So keys that were chosen to collide cost a constant factor. That covers properties, and `Map` and `Set` in parts. An index from the build gets it once it has grown.
+
+### Values
+
+Each value gets the narrowest representation of its type.
+
+| In a register    | Stored                    | Holds                                                                    |
+| ---------------- | ------------------------- | ------------------------------------------------------------------------ |
+| `B`              | 1 byte                    | A boolean                                                                |
+| `i64`            | `i32` if the range allows | An integer                                                               |
+| `f64`            | `f64`                     | A double                                                                 |
+| `N`              | `N32` if the range allows | An integer, or a special value such as `undefined` or `NaN`              |
+| `P`              | `R`, 4 bytes              | A pointer, or 0 to 4 for `undefined`, `null`, `false`, `true` and a hole |
+| `V`              | 8 bytes                   | Anything: a `P`, or the bits of a double plus 2^32                       |
+| `S<id>`, `O<id>` | In place                  | A value class, and its optional form                                     |
+
+A field that always has the same value takes no space. `V` has no tag for integers, so an integer among doubles or references is converted on each access.
+
+### Objects
+
+```
+header    [immortal:1][struct:14][flag:1][tag:16]              32 bits
+object    header │ attributes? │ side table? │ fields
+array     header │ length │ data │ capacity, flags │ as an object from here
+string    header │ length │ data │ hash, flags     │ characters, or the owner of a view
+```
+
+The tag is the class. Dispatch is a switch on it. Only parts use the bits above it: for the struct of a packed object, and to mark one without a `Body` or a string of the region.
+
+- **Dynamic properties** are in a side table in insertion order. Every name that the program mentions is interned in the image and compares by address. Classes that are
+  enumerated or accessed by computed key have a `Description` for `static_tier/object.h`.
+- **Arrays** have one representation of elements per class. Keys that are no index go to the side table. So do elements far past the end, in a class that gets a store under something other than a counter.
+  They come back when there are enough of them, or for a built-in whose result is as long anyway. The others say `"use sparse"`. Gaps of up to 2^17 elements are filled with holes, until the program has made two million that way.
+- **Symbols** are behind the image. When there are many, a conservative scan of the heap, the image and the stack finds those that can be used again (`static_tier/symbols.h`). A shared shape would keep one for good, so all but the first few thousand get none for their first eight objects. One that a ninth asks for doubles that allowance.
+  So C++ must not hold the only reference to one.
+- **Strings** are in Latin-1 or UTF-16, and flat unless they are ropes. A long slice is a view. A string that keeps growing is a view of a buffer with room at its ends. `a + b + c` is one operation. One that can keep growing checks the length (`measuredOperands`). `s[i]` is never allocated, and compares by address.
+- **Ropes** (`ropes.h`, `--without ropes`) are the sums of more than 8 KB that cannot be written in place, for example since a dead sum has taken the room. Reading one makes it a view, along with the earlier states that it was built from, and grows their buffer as the sums would have. That never collects, so it can happen anywhere. The first few short reads do without it, as does taking back the last characters. A sum flattens its operand by chance, which bounds the nodes and gets a growing string back into a buffer. A rope has a null address of characters: the runtime reads strings with `CHARS`, `--check` ends a program in which `DATA` meets a rope, and `parts/audit.ts` wants a test of it in generated code. `join` makes none, since that keeps pieces which would have died young. A long source finds the pattern that a profile has for it while it stays a rope (`re_recorded`).
+- **A long result of `JSON.stringify`** is a rope too, in parts (`drafts.h`): the text without its long strings, and a list of those. It is measured at once. `Buffer.from`, `byteLength`, hashes and `toWellFormed` take a rope as it is, as do a few short slices and searches near its end, so the body of a request only ever exists as its bytes. If `fetch` deflates it, that goes piece by piece, on the main thread for up to 256 KB in each turn. After one has been read, the next few of its size are written out at once.
+- **Closures** are objects whose fields are copies of their variables. A variable that may change after its capture is in a shared cell.
+- **Generators and async functions** become a closure whose fields are the values that live across a suspension. An async function that never awaits is an ordinary one.
+  An `await` in a loop does not suspend if its value is ready, a job has resumed the function, and no other job waits (`goesOn` in `runtime/loop.js`).
+  A call that such an `await` makes takes the callee's second entry (`awaitedEntries`), and so do the calls that the callee awaits. It borrows the job, makes its frame and promise only if it has to wait, and otherwise returns the value. `for await` lends its job to a generator.
+  A stack trace, `enterWith` or `withScope` could tell, so there is no borrowing in a program that spells one of those two, or that is open and spells `.stack`. Parts always support both, and have [futures](#futures) instead.
+
+## 7. Code generation
+
+`src/emit.ts` turns SSA, arms and loans into the trees of `src/lir.ts`. `src/linearize.ts` inlines and splits stack slots, since the back end does neither, and prints text.
+`compileStaticCode` in WebKit's `aot/image/AOTStaticCode.cpp` hands that to AOT's back end, `aot/machine`, and links the result for the fixed address.
+It knows nothing of JavaScript, and uses neither B3 nor AOT's own IR. The back end expects optimized SSA, so `AOTStaticFunction.cpp` places the phis and simplifies the branches first.
+Loads are reused along the dominator tree, but nothing is hoisted out of a loop. `t_followsCConvention` frees the registers that AOT pins.
+
+Functions use the C calling convention. They call the C++ runtime through a table that is filled at startup. The compiler learns that table, with signatures and effects, from
+`bun --static-tier --describe`, so **it only works under the Bun that it compiles for**.
+
+- **Exceptions** set a global flag and return. Only calls that can throw, below some handler, test the flag. Elsewhere a throw goes straight to the report of an uncaught error.
+  Only [code in parts](#large-programs) has unwind tables.
+- **The message of an error** is put together when it is thrown (`static_tier/wording.h`). Code only has its form, and the source that it quotes is found by return address (`src/wording.ts`).
+  The build asks the real built-in how it refuses a receiver.
+- **Stack overflow** is checked at one call on each cycle of the call graph.
+- **A tail call** is an ordinary one until 8 MB of stack are in use. From then on, one on a ring of tail calls returns to a loop that makes it (`src/tails.ts`). Code in parts has no such loop.
+- **Integers that could not be proven** are guessed in loops (`src/integers.ts`). The function is emitted twice, and a failed guess jumps to the same point of the general copy. An open program guesses in the same way that the operands of arithmetic are numbers.
+- **A literal of constants** that is only looked into is made once, during the build (`src/tables.ts`).
+- **Regular expressions** are compiled to instructions by `runtime/regexp.js`. Those that the build knows become machine code (`src/patterns.ts`), once for Latin-1 and once for UTF-16, which a pattern made at run time with the same instructions uses too. `static_tier/text.h` interprets the rest. An attempt that goes about 2^26 rounds hands its search to Yarr (`re_hand_over`), so the tier never gives up where the engine finds a match.
+  A search that goes on for long skips to a text that every match has (`re_require`).
+
+The runtime is in Bun twice, the second time for `--check`. That copy does not reuse what is dropped, and tests the [rules of the collector](#tracing).
+
+### Stack traces
+
+An error keeps the return addresses that the frame pointers lead to. A table, which is mapped apart, is only read when the trace is looked at (`src/frames.ts`, `static_tier/frames.h`).
+It has the inlined frames of each call, and what each is doing, so that those the engine would not have, such as tail calls and the inside of built-ins, are left out then.
+
+- **Positions** follow JavaScriptCore (`src/places.ts`). No stage that edits the bundle keeps a source map: `src/origins.ts` compares the final text with the bundler's, and uses that one's map. It also undoes the bundler's renaming.
+- **Jobs** in parts run from a loop in `steps.h`, which also follows plain promises and gathers them for `Promise.all` and `race`. A `yield` goes on at once if its job would be the next.
+- **Async frames** in parts are found by following the running job's promise to the frames that await it. Elsewhere those have no known layout, so an open program that spells `.stack` links a small record to each promise.
+- **A shortcut that calls back**, such as `map` in parts, has an instruction that does nothing behind that call. The walk of the stack finds the frame's key in it.
+- **An error of the engine** gets the return addresses when it crosses the bridge. When Bun formats its stack, they replace the bridge's frames, and Bun prints errors from that text.
+  A static error gets the engine's frames that led to the latest request, in parts and in an open program that spells `.stack`.
+- **An error of the build** has its text mended. If the program takes traces apart, reading one ends the snapshot.
+
+## 8. The standard library
+
+Built-ins are JavaScript, so they are inferred, specialized and borrow-checked with the program. Each `new Map` gets its own key and value types, like a Rust generic.
+
+| File                                                               | Has                                                                                                |
+| ------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------- |
+| `runtime/prelude.js`, `library.js`, `regexp.js`                    | The language's built-ins, and the core of `process` and `console`                                  |
+| `runtime/bigint.js`, `collections.js`                              | BigInt, iterator helpers, and the newer methods of `Map` and `Set`                                 |
+| `runtime/node.js`                                                  | The common parts of `Buffer`, `node:path` and `EventEmitter`                                       |
+| `runtime/loop.js`                                                  | Promise jobs, `process.nextTick` and timers                                                        |
+| `runtime/process.js`, `files.js`, `crypto.js`, `text.js`, `url.js` | The common parts of `process`, `console`, `node:fs`, hashes, decoders, collation and `URL`         |
+| `runtime/host.js`                                                  | The static half of the bridge, symbols and `Date`                                                  |
+| `runtime/spelled/`                                                 | Rarer built-ins and host APIs. A program gets a file if its source matches the pattern at the top  |
+| `runtime/open/`                                                    | What an open program has instead or besides. A declaration there replaces the one of the same name |
+| `runtime/engine.js`, `protocol.js`                                 | The engine's half, and what the two share                                                          |
+
+`__native(real, ours)` leaves the real built-in in place during the build, and compiles `ours` for run time. The top of `prelude.js` explains the notation.
+
+Work on many elements at once, such as the default sort and conversions between typed arrays, is in `static_tier/elements.h`.
+
+A branch of the prelude that the types rule out costs nothing. **One that they do not rule out affects the program's types even if it never runs.**
+`SPELLINGS` in `src/snapshot.ts` switches some rare features off unless the source text mentions them. That is a heuristic, and a computed name defeats it.
+
+A closed program's built-ins skip the steps that only an unusual object can see, such as a pattern with its own `exec`. `src/unusual.ts` makes a program with such an object open,
+and `patterns.js`, `iterators.js`, `proxies.js` and `json.js` of `runtime/open` follow the specification. In parts, the first change to `RegExp.prototype` turns the shortcuts for patterns off.
+
+### Host APIs
+
+A static host API takes the usual arguments, and passes the rest to the engine, which also words most errors. It is made in one of four ways:
+
+| Way                                                                               | Used for                                                                                        | Why                                                                                  |
+| --------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| Prelude code over `static_tier/system.h`                                          | `URL`, collation, graphemes, hashes, files                                                      | Bun's parser, ICU and BoringSSL work without the engine, so the results are the same |
+| Prelude code over `static_tier/natives`, through `callNative`                     | `Intl`, `node:zlib`, more of `node:fs` and `node:os`                                            | The system library has them already. Arguments and results are copies                |
+| Prelude code alone                                                                | Timers, `EventTarget`, `AbortController`, `structuredClone`                                     | Bun's versions are made of the engine's objects                                      |
+| Bun's own source in `src/js`, which `src/library.ts` puts in front of the program | `node:stream`, `node:url`, `node:querystring`, and `node:zlib` if the source uses its internals | Packages depend on their internals                                                   |
+
+The last way, `EventTarget`, `AbortController`, `structuredClone` and `util.promisify` need an open program. All but `node:url` and `node:querystring` make a program open.
+
+The engine keeps its own streams, for files and sockets. The two sets of classes are **twins**: one crosses the bridge as the other, and their private symbols are paired,
+so each side's code works on the other's streams. A change to a compiled class is repeated on its twin, as one to a host API is on the real one. Those made during the build are found by comparison, and wait for the engine to start. With `--without modules`, the program uses the engine's streams.
+
+## 9. Open programs and the engine
+
+No build ends in plain `bun compile`. What cannot be decided during the build goes to the first of these that can do it:
+
+| Tier        | What                                                                              | How                                                                          |
+| ----------- | --------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| Static      | Classes that inference can describe                                               | Fixed layouts and direct calls                                               |
+| Static      | All other objects                                                                 | Shapes and inline caches, in the same heap and the same machine code         |
+| AOT         | A host API, or a built-in that the prelude lacks                                  | One request to the engine                                                    |
+| AOT         | A function that an `aot` rule names, or that has one of the few unsupported forms | A unit                                                                       |
+| AOT         | A worker thread                                                                   | The engine runs its modules, since static code has one thread                |
+| AOT         | Another module that `fork()` starts                                               | The image has one entry, so that process never maps it (`forks.ts`)          |
+| Interpreter | `eval` and `new Function`                                                         | [An evaluator over static objects](#code-from-strings), or else the engine's |
+
+The second row is why the fallback could go. Moving hard code to the engine does not scale: its objects cross the bridge at a tenth of a microsecond or more
+for each access, and they make more code hard. A dynamic object costs a few nanoseconds, and the engine does not start.
+
+The compiler tries a closed program first, because closed inference keeps long lists of classes apart and gives the fastest code. `obstacles` in `src/engine.ts` says when that
+will not do. The second attempt uses the subclasses in `src/open`, and shares everything else. If the snapshot has something that the image cannot hold, such as a changed built-in,
+a third attempt runs all of the initialization at run time. An error after that fails the build.
+
+### Escaping
+
+There are 17 dynamic classes: object, function, array, arguments, two for handles, and the typed arrays. So "any value" is a short type like the others, and the later stages need no new kind of type.
+
+Other classes start out as in a closed program. One **escapes**, and is replaced with a dynamic class everywhere, when:
+
+- an instruction has no arm for it, such as `Object.setPrototypeOf` or a key that is not known;
+- it meets a dynamic class in a type, which includes being stored in a dynamic object, passed to a dynamic function, thrown or sent to the engine;
+- more than `MAX_CLASSES` classes meet in a type;
+- its prototype escapes, or a class that holds it in a visible property.
+
+Types are therefore bounded and a class escapes once, so inference ends without giving up. `--explain` says what escaped and why. Past `FINE_WORK` or `FINE_SOURCE` inference turns **coarse**: the program's
+literals and closures start out dynamic, nothing is copied for a call site, and fast paths outside short loops are calls.
+
+Most of the prelude is only linked in case a computed key or the engine asks for it. `src/open/heat.ts` guesses which, and that code is compact too and placed last.
+
+Internal slots, private names and captured variables keep their inferred types inside dynamic objects, since no computed key can reach them. A promise or a generator starts as a copy of one of the prelude's `MODELS`, so a test of its shape finds its slots without a cache.
+A scope with many captured variables has them in shared records, so that its closures stay small. One surviving closure keeps a whole record. Copying up to 160 variables avoids that, but made some closures 25 times as slow to make.
+A private field is a hidden key that is never inherited, and a private method is a constant behind a brand (`PrivateName` in `src/scope.ts`).
+Evaluations of one class differ in their keys if the build made them or the class is derived, and otherwise in the value of the brand.
+
+A list has the target of each `WeakRef`. Between jobs, `dyn_drop_unheld` finds the targets that nothing else leads to (`runtime/open/weak.js`).
+The system library puts a weak table of its collector in the place of that list.
+
+A variable that is used as only a string or a number would be gets a copy of the statements behind it for that case (`src/open/guess.ts`).
+
+### Dynamic objects
+
+```
+object    header │ shape │ prototype │ slots │ room │ slots in place
+function  header │ shape │ prototype │ slots │ room │ info │ captures
+array     header │ length │ data │ capacity │ shape │ prototype │ slots │ room
+```
+
+They are traced. `static_tier/dynamic.h` has the common operations, and calls `HOOKS` of `runtime/open/objects.js` for proxies, handles and refusals.
+
+- **A shape** is a list of keys and attributes. It does not include the prototype, so classes that are made at run time make no new shapes. Dictionaries and prototypes have one of their own. A shape shares its list with its first successor, and a spread of many keys makes no shapes for the steps between.
+- **A cache** is data, not code: a shape, a prototype and where the value is. Behind each site's one entry is a global table. Changing the keys of a prototype clears the caches of those keys only.
+- **A function** has an entry that takes a callee, `this`, a count, the arguments and `new.target`. The entry calls an ordinary instance, which callers that know their callee call directly.
+- **An array is regular** if its storage says everything about it, which is all that the fast paths handle. One flag of its shape says that it is sparse, has elements with attributes, may inherit some,
+  or has a `constructor`, an iterator or a `length` of its own. `runtime/open/arrays.js` then follows the specification. The prototypes above regular arrays are guarded: an element there, or a change to a member in `GUARDS`,
+  makes **all** arrays irregular for the rest of the run. Where inference sees that coming, the program's arrays escape. In the prelude, `length` is that of the storage, and `lengthOfAny` is the property.
+- **A read** is a loan until any code runs. What a getter returned is parked in the runtime for that long.
+- **A member of a built-in** is a constant, unless inference sees something that may change it. If it misses a change, that change throws a `TypeError` at run time. Besides the types, it goes by what the abandoned snapshot has changed, and by how polyfills spell their way to a built-in (`src/open/roads.ts`). The prelude goes on with the originals, except under `"use visible"`.
+
+### Code from strings
+
+Such code mostly works on the program's objects, so in the engine it would make a request for each access. It goes to the first of these that can take it:
+
+| Text                                                                         | Becomes                                                                            | In                                             |
+| ---------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- | ---------------------------------------------- |
+| What `Function` is given during the build                                    | Part of the source. The initialization runs again, and the program can stay closed | `src/made.ts`                                  |
+| Ordinary functions, statements and expressions                               | Instructions for an interpreter whose values are dynamic objects                   | `runtime/evaluator`, `static_tier/evaluator.h` |
+| Classes, generators, async functions, accessors, and whatever may be invalid | A request. So the engine words every syntax error                                  |                                                |
+
+The evaluator is only linked if the source seems to evaluate something (`evaluates` in `src/library.ts`). A direct `eval` gets accessors for the variables around it (`src/open/eval.ts`).
+With `--disallow-code-generation-from-strings`, all text goes to the engine, which refuses it.
+
+A WebAssembly module whose bytes are in the source is compiled with the program if it imports nothing, only computes with integers and does not grow its memory itself (`src/wasm.ts`). Each access to memory is checked.
+
+### Large programs
+
+Inference needs the whole program in one thread's memory. So an open program of more than 1.5 MB is compiled **in parts** (`src/parts`, `static_tier/parts.h`).
+Only the prelude goes through inference. Unless the program is sealed, its own objects are all dynamic, and none of its code runs during the build.
+
+| Step    | What it does                                                                                              | Where                                         |
+| ------- | --------------------------------------------------------------------------------------------------------- | --------------------------------------------- |
+| Outline | Workers scan (`scan.ts`) for what each top-level variable is: a constant, a function, lazy, or a variable | `outline.ts`                                  |
+| Lower   | Workers take about 128 KB of statements each, and make text in which a `Link` stands for each address     | `worker.ts`, `lower.ts`, `flow.ts`, `emit.ts` |
+| Link    | The links get addresses in the prelude's image, the workers assemble, and the code is laid out            | `link.ts`, `assemble.ts`                      |
+
+- **Every build starts from nothing.** `skim.ts` cuts the text without parsing it. The prelude is compiled meanwhile in a process of its own, from the words of the text, and again if the parts turn out to need more.
+- **Each function is lowered once, and any thread emits it.** To save memory, between the phases (`phases.ts`) it only exists as shared words: `ir.ts` has what analyses read, and `shelf.ts` the rest.
+- **The solver and the planner have one thread each, so the others work ahead.** With a profile, functions that have never run are emitted without facts, and linked once the solver has said what to [remove](#removal). Those that have hardly run do not wait for plans. Drafts of the others tell the linker what data they need. If the real ones need more of the prelude, the build starts again `--without overlap`. No proof may rely on how another function is emitted.
+- **The compiler of a large bundle is itself compiled by AOT** (`bootstrap.ts`), in each build, since with a JIT each thread warms up alone. The compiler therefore finds its files and Bun through `home.ts`, never through `import.meta` or `process.execPath`.
+  The prelude mirrors its host, which is then the same as the engine: it has no `ShadowRealm`, and two classes of `node:crypto` have no number in their names.
+- **A saved profile** knows a place by its declaration and the text of its line (`chunks.ts`, `anchors.ts`). Everything that it says is tested at run time.
+- **Exceptions unwind by tables**, since such a frame has nothing to release. The unwinder stops at a handler or at inferred code, which tests the flag as before.
+  The same notes give the names of functions and the text in error messages. They are mapped apart, with the source.
+- **A call** passes the callee, `this` and four arguments in registers. `FunctionInfo` has the entry for that, and a shared `FunctionKind` has the one for inferred code.
+- **Code that runs once**, such as a module's body, has its captured variables and its closures in the image.
+- **Cold code is one call for each operation.** Hot code has fast paths in line. A profile says which blocks are hot, by the most that one run has counted.
+- **What the same runs have needed is laid out together** (`groups.ts`): code, strings, caches, notes and the prelude's procedures.
+  Within such a group, functions are in the order of their last calls.
+  What has only run for declarations that the build evaluates is behind all of those, and so is a function whose calls are all inlined.
+  That code is with what has never run, in the order of the source. Data is in four zones: for most runs, for some, for a few and for none.
+  The lowest bit of a counter marks such a run. The codes and tables of matchers are in the order of their use, and many columns overlap.
+  Patterns share their long classes, and the strings that no run has looked up have a table of their own behind a Bloom filter.
+  What many runs need is read from the disk ahead, the code into huge pages, and other data only page by page (`pages.h`), so it does not take the page cache either.
+  A run from the disk cuts its other code into mappings of 32 KB, past which the kernel does not read. In the rarer zones, the kinds of data that one function needs are mixed.
+  If the file is cached in large folios, the mappings are cut so that none fits in one. That changes what is counted, not what is used, and so does `--map-by-page`.
+  A _rehearsal_ (`rehearse.ts`) watches the page tables of the finished executable, and lists what its starts touch, in order: at a terminal, elsewhere, and for the engine. A thread (`ahead.h`) reads that if the file is not cached, maps it, and only then does the above. It then stays 512 KB ahead of the heap, for up to 300 ms.
+  `--without pages` turns off all of these, the overlap and the move of inlined functions.
+  `split.ts` also cuts the machine code of a function into pieces. The calls in a block say which runs it belongs to, and each piece has a note of its own. A function with an instruction that `x64.ts` or `arm64.ts` does not know stays whole. The weight of a block is in a `Mark`, an instruction that does nothing.
+  Short branches that no run has taken, and the slow paths of checks that have always held, form a _spare_ piece. Those are laid out together, in the order of their functions. So it is in the prelude.
+  `split.ts` puts the blocks in order too, so that the likely way falls through. The weights pass through the back end as stores, which it removes.
+- **Calls share the moves in front of them** (`leads.ts`, `--without leads`), outside of loops in functions of which no run has repeated anything. Such a call goes to a _lead_, which has the moves and jumps to the callee.
+  That makes such code smaller, and slower if it turns out to be hot. A lead never touches the stack pointer, the frame pointer or the return address, so it is in no trace, and the unwinder and the collector do not know of it.
+- **The profile gives the kinds of operands** (`seen.ts`), so a test, a comparison or a loop has only the path that it has needed, behind a guard.
+- **The profile picks the patterns that get machine code** (`matchers.ts`). The shortest of the others fill what is left of the budget.
+- **Sealed built-ins are not looked up** (`sealed.ts`, `sealed.h`). A call checks that its receiver is standard, and `some`, `map` and the like become loops around their callback.
+- **Some literals need no allocation** (`escape.ts`). A closure that is only called is on the stack. With sealed built-ins, a constant array or object that is only read is made once, and so is such a list from `Object.keys`, for each shape. That follows the result of an inlined function into its caller, and an inlined callback of `flatMap` appends the elements of the literal that it returns. `for (const [k, v] of …)` over a table or `entries()` makes no pairs, and `f(a, ...rest)` no list for up to four arguments.
+  The variables that get closures stay out of the record of a large scope, which would be a cycle.
+- **The profile gives the layouts.** For each read it has the position of the key, how often the shape changed, and the function or getter that was found. Generated code checks each guess.
+  Small functions are inlined from any part, whose statement the worker parses again. So a `Link` must not depend on the part.
+- **A shape that the profile has seen has a fixed address** (`shapes.ts`), so an access that meets one shape is a comparison with a constant and a load or a store. The profile knows a shape by a hash,
+  which is never trusted: a shape gets the address only if it has each key where code expects it. A hot read that meets many shapes uses its key's _column_, a table of positions by the address of the shape.
+  In a sealed program, both also answer for a key that a plain object lacks.
+- **A class declares a struct** (`structs.h`, `--without structs`), with no annotation, and with ordinary slots. Its instances start from a shape of their own, which also fixes the prototype and keeps the slots inside the object. So does the shape of a literal.
+  One comparison then gives the offsets, the methods, the getters and the missing keys, and a run of stores in a constructor has one check. What code expects is checked once, when the shape is made.
+  An object that stops fitting gets a plain shape. Changing a key of a prototype that code relies on _revokes_ the struct by a walk of the cells of the heap, and the eighth walk ends all structs.
+  The facts of a struct hold only behind the comparison, and a declared shape may be given to another object only if `may_have_shape` says so.
+- **An object is made only on the ways that use it** (`delay.ts`, `--without delays`). A closure, a cell, a short literal or an empty table moves down to the last block that all its uses come after, but not into a loop or a `try`, nor past a suspension.
+- **A variable needs no cell if nothing assigns to it once a closure has it** (`settled.ts`, `--without settling`). That goes by positions in the source.
+- **Keys are defined many at a time** while nothing can see the object (`literals.ts`). That covers fields of classes, getters, and what follows a spread. `...(c && { x })` makes no second object.
+- **Built-ins have shortcuts** (`builtins.h`, `json.h`, `paths.h`, `tables.h`, `steps.h`). One takes the common case or leaves the whole call to the prelude.
+  They know the order of the prelude's internal slots. Only a pointer into an object itself keeps it, so `keep` one whose shape or elements are read across an allocation.
+- **JSON is written twice.** A draft in Latin-1 has references in place of long and wide strings, so the result gets its width and size at once. The parser follows shapes as it reads keys, and hashes only those that are new there.
+- **Parsed strings are shared.** A weak table of 2,048 entries, by a hash of three samples, has those that were lately read (`shared_text`). A hit is compared in full. `Bun.JSONL` parses the bytes of a line as they are, with no text in between. A key that has lately followed the same shape takes one comparison, with its quote and its colon (`json_leaps`).
+- **Long texts go to simdutf and Highway** (`is_bulk` in `vectors.h`), and short ones stay in 16-byte chunks. UTF-8 goes there 4 KB at a time (`decoding.h`). Only the escapes of JSON have versions of their own for AVX-512. `test/parts/data.js` takes a seed, and compares all of these with Bun.
+- **A loop that only copies elements** (`copies.ts`) is one move if both sides are typed arrays of one kind, and runs as written otherwise.
+- **Modules are a table.** A statement that `pure.ts` accepts runs at the first use of its variable, provided that its module has got that far.
+- **A weak entry holds its value only while its key is held.** `rest.h` gives free pages back to the system while the program waits, and those of `malloc` whenever the heap has grown by an eighth, or up to five times a second while it works. The engine of a static program collects after 2 MB instead of 8.
+
+### Tracing
+
+What has no proven owner is freed by a generational collector that marks (`static_tier/tracing.h`). No cell moves while code of the program is on the stack.
+
+- **Garbage costs nothing.** Marks are bits beside the heap, and allocation takes the unmarked cells in the order of their addresses, without reading them.
+- **A mark stays** until the next full collection once a cell is old. In parts, that takes the ends of two _epochs_, since most of what survives a collection was only in use just then. An epoch has the more collections the dearer a full one is. In a heap that only grows, one collection is enough, unless the survivors take no time to mark, like long strings. However young they are, a full collection comes once they have used most of the headroom, or half of the pages that were left.
+- **A launch marks a survivor once or twice** (`pace_launch`), if the build has left a heap of over 2 MB. There is no second full collection until 10 MB are old, 24 collections have run, or the program rests. At worst, as with a linked queue, all 10 MB are garbage.
+- **A store sets a bit for its 16 bytes**, without a branch, and the other collections start from the old cells with such a bit. Generated code sets all eight of a _card_, which is shorter. In parts, a card counts for two epochs.
+- **Pages have 8 KB** and one size of cell. In parts, text, objects and storage each have their own. What is larger takes the lowest run of pages that fits. Bulky cells have a budget of their own, so the text of one request is collected just before the next is made, and gives that its place. If the next does not fit there, the holes are given back before the peak grows.
+- **A key is answered first.** Input from a terminal, or a change of its size, puts the next collection off by 1 MB, or by up to 3 MB of free pages that are resident anyway, until the loop waits again (`sys_hurry`). One that is due then follows the answer, while the person reads it.
+- **Roots are guessed, and the heap is exact.** Any word of the stack, of the runtime's `KEPT_VARIABLES` or of a card of the image may be a reference. The stack may point into a cell, or at an object that is not filled yet.
+- **What the build has allocated is never written to for the collector**, and is only traced once the heap has grown large.
+- **The heap may outgrow what is live** by what marking costs: little for strings and buffers, and about as much again for small objects. The program stops for the whole of a collection.
+- **In parts, the clock has a say too.** A program that mostly waits gets half of that room, for at most 0.5% of the elapsed time. One that mostly collects a small heap gets a few megabytes more.
+- **Numbers are read once.** A page of long arrays in which no word looks like a reference is skipped, until it has a card or a new cell.
+- **The bridge and `WeakRef` ask questions of a collection.** `settle` notes what it has reached only once, and `ask` marks without certain arrays first (`static_tier/weak.h`).
+
+The runtime has to keep to these rules:
+
+1. **A reference is stored with a barrier**: `STORED`, `SLOT`, `ELEMENT`, `CAPTURE` or `part_store`, or `note_stores` after a copy. So is a pointer to new storage. Only filling a new cell needs none.
+2. **Only the roots keep anything alive.** A reference in memory from `malloc`, or in one of the `PROCESS_VARIABLES`, has to be marked in `mark_roots`. An address that is not marked is used again.
+3. **A collection may start wherever an object, a string or much storage is allocated**, but not in `alloc`. Storage from that lives while its object does, or by `make_permanent`.
+4. **Whatever has a tag and is no string is in a page for objects**, as from `part_alloc`.
+5. **An address that outlasts a job is one that the marker sees**, even if something else keeps its cell alive. So a cache in the image needs the barrier too. See "Moving".
+
+`--check` tests these. It collects at random allocations, pins random cells as stale words would, overwrites what is free, and stops if a marked object points at an unmarked one.
+
+Each live cell is read by exactly one of two paths: a pinned one word by word in each collection, and any other by its tag when it is first marked or has a card. So the set of pinned cells must not change once the cards are sorted out.
+
+Only the page says whether a cell can go unread, since numbers can spell any header. A stale word on the stack keeps garbage alive, and from a linked queue all that has been added since. That matters where single strings take a good part of the heap, so a `catch` clears the stack below it once the heap is large, and a loop that carries references is not inlined into the top level or around a `try`.
+
+### Moving
+
+A few survivors on each page would keep all of the pages. So in parts, a full collection between two jobs may end by moving cells (`static_tier/moving.h`, `--without moving`). That happens when the program rests (`rest.h`), which also drops the cards and the ages. A busy program fills the holes anyway, so it only moves each time that much more is alive.
+
+- **Staying is the default.** The marker lists the places where it knows a reference exactly: slots, elements, captures and the pointers to storage. To be marked in any other way, or to be hit by a guess, pins a cell. That covers the stack, the image, the runtime's variables, the bridge, what threads work on, prototypes and the keys of shapes.
+- **Only a few kinds move:** plain objects, functions, arrays, cells, strings, and their storage. Typed arrays and their bytes do not, since native code holds those, and neither do large cells.
+- **Only the loop of the prelude is on the stack,** so no compiled code or built-in has a hash or anything else that it has derived from an address. There is no cost between two moves.
+- **A table with an object as a key is indexed again.** Any other use of an address as a hash turns moving off for good.
+- **Strings have no identity.** Equal ones become one, spare room is cut off, and slices get their own characters if they are all that is left of a long text.
+- **A move is bounded.** Only some megabytes of short strings and slices take part at a time, a large heap takes several rests, and a busy program spends 2% of its time on moves at most, unless its heap doubles.
+- It compresses [cold strings](#cold-strings).
+- **A large program's heap starts in small pages**, since the last huge page would be half empty. Those of the first 32 MB are joined with `MADV_COLLAPSE` once they fill one (`join_small_pages`). Before Linux 6.1, that is left to the kernel's background thread. While large cells that stay are filling the heap, it gets huge pages at once (`reach_huge_page`). Any that a rest or trimming has split is joined too, once it is full again. Joining gets 4% of the time at most.
+
+A busy program also _trims_ its heap (`pacing.h`, `--without trimming`):
+
+- **A move makes room first,** or its lists and new pages would be the peak. It gives back as many free pages, after a young collection if there are too few. A program that mostly waits also gives back what the move has freed.
+- **Pages that stay free are given back,** the highest first. That takes 16 collections that end in a full one, and a hundred times as long as it would take to get them again. A huge page that this splits is closed to the kernel, which would fill it again.
+- **A rest is due by the pages that have been taken,** and not only by growth. A trimmed heap may keep its size while most of it dies.
+- **Old garbage waits a third as long** once the program has started up, while old cells do die and full collections take under 3% of the time.
+
+What is left between the peak and the rest is mostly room for new cells.
+
+A program that reads keys from a terminal has somebody waiting for it, and is there to stay:
+
+- **It collects less often while it loads** (`pace_spurt`). If a fifth of what it makes early on adds to its peak, it gets up to 6 MB between two collections, and does not move cells until two seconds later. That trades memory for time until the next rest.
+- **It rests after a second** if its heap is a quarter larger than before any earlier rest, and under 96 MB. Other rests wait until work or time has paid for them.
+- **It does not rest within a second of a key,** unless it has waited for half a minute. The early rest is an exception if keys take under 2% of the time: it begins 20 ms after one, so that it is usually over before the next.
+
+With `--check`, nearly all that can move does so between any two jobs, and the old cell is overwritten.
+
+Not built: compressing the pages of objects at rest. Reading one again would need a handler for `SIGSEGV`.
+
+### Cold strings
+
+The mover compresses old strings of 768 bytes to 2 MB (`cold.h`, `--without compression`). Each becomes a rope, so nothing may take a string for flat because it was so in an earlier job.
+
+- **When.** At rest, and whenever such text has grown by 384 KB and a 32nd of the heap, or by 1.5 MB more in the first second. One move compresses 16 MB at most. At work it is 8 MB and 2% of the time, and nothing while such text takes more than 32 MB.
+- **How.** In blocks of 32 K characters, with zstd. Base64 is decoded instead. The rope keeps its hash and its sizes in UTF-8 and in JSON.
+- **Most reads leave it compressed**: `JSON.stringify`, encoding, hashing, searching for a short text, and a few slices or characters. They unpack one block at a time into the same room, at about a microsecond for each KB.
+- **Those get 0.5% of the elapsed time**, which may be 5% of the CPU time of a program that mostly waits. Beyond that, the strings that save least for their cost are expanded first. So text that is read every few seconds stays compressed, and text that is read all the time is flat. Any other read expands it too, and every fourth move tries again.
+
+With `--without cold`, only a rest compresses, and every read expands.
+
+### A full heap
+
+In parts, long strings can leave the heap for memory from `malloc` (`shelf.h`). `--without` `compression`, `moving` or `ropes` turns that off.
+
+- **Shelving** makes ropes of the strings in large cells, and copies nothing. It takes a full collection between two jobs, once such text has a third of the heap, or less beside other data. When a quarter of the heap is in use, `JSON.parse` shelves its long strings at once.
+- **Eviction** copies them out when an allocation finds no room. That needs no collection, since only the rope has the address. Comparisons and the reads of a cold string leave it outside. Any other read brings it back until the next shelving.
+- **A result of more than 1 MB asks first** (`has_room`), and throws a `RangeError` if it does not fit after all that. This covers new buffers, encodings, `join`, `repeat` and `JSON.stringify`. Other allocations cannot unwind, so flattening, an append, a growing array or a new object still aborts.
+- **Sums** with one operand of 512 characters or more become ropes while a heap above 128 MB grows with them. So does a sum that makes a huge string half as long again. A `length` without room makes the array sparse.
+
+### Turns
+
+A closed or open program has a small heap, so it is paced differently (`static_tier/pacing.h`). The heap grows in steps of an eighth, and memory that has been touched anyway is used before the next collection. While little is alive, each collection is a full one, and no card of the heap is read.
+
+Much of what one turn of an outer loop builds is dead when the next begins. `src/turns.ts` finds the loops that may allocate much in a turn. Each compares the bytes allocated at its head, and the program collects there if another such turn would not fit. A loop where a full collection frees little asks for one less and less often. When a loop first starts, the cells that were dropped last are set aside, since the frames around it may still point at them. `--without turns` leaves this out.
+
+A loop whose turns leave most of what they make does not collect early. A large heap that is replaced bit by bit, like a cache, only gets full collections. It takes about half as much again, and marking it is up to half of the time. From 16 MB on, small cells are in huge pages, unless large ones lie among them.
+
+### Proofs
+
+A sealed build in parts hands the register code of all functions (`src/parts/ir.ts`) to a solver (`bun --static-tier --solve`, in `static_tier/solver`). That finds which primitives and
+objects each value may be, and `src/parts/facts.ts` reads the answers: types, kinds, callees, slots, absent keys, and code that is never reached. `--without solver` turns it off.
+
+- **Functions are reduced on all threads** (`bodies.h`) to operations on single assignments. Tests narrow the uses that they dominate, and a branch waits until its test can hold. The heap has no order,
+  except that the keys which an object gets before anything sees it are certain, and in their slots.
+- **Unknown is a local answer.** An object that gets to unknown code _escapes_: its properties may then be anything, its contents and prototypes escape, and a function has any caller. It keeps its identity, its kind and its private
+  fields, and all its properties if it was frozen as a literal. The engine, proxies, exceptions and each operation without a rule count as unknown code.
+- **Limits keep the time near linear** (`graph.h`). A set has at most 256 objects, and any more escape. So do the built-ins that one site reaches through other built-ins, getters or protocols, beyond a budget. Each use of a set hears of each member once. What is read from an object, or what iterating or awaiting it gives, is found once for the object.
+- **A thread watches over it**, and ends the process when that takes more memory than it may, or the compiler has gone. A solver that does not answer fails the build, so a fuzzer notices.
+- **Small generic functions are copied** for each caller or receiver (`contexts.h`), up to the size of the program. A fact holds in all copies.
+- **Built-ins** come from a fresh realm and `models.txt` (`world.ts`). `builtins.h` has those that take keys or move arguments, promises, and the helpers of the bundler.
+  Whatever a model says, an operand escapes if it may have or inherit an accessor under `constructor` or a well-known symbol other than its tag (`consult`). One under an index or a computed key is taken to run, and the operand escapes if that may return an object. So does a collection or generator that inherits more than ordinary names and a few listed hooks (`plain_heir`).
+- **A profile only directs effort:** which callers get copies, and which functions get facts. All code is analyzed.
+
+`BUN_STATIC_EXPLAIN=<file>` writes the first cause of each unknown (`explain.h`).
+
+### Guards
+
+`--without trust` keeps the solver for ownership and removal, but no code takes a fact for granted (`src/parts/guards.ts`). A wrong fact then does no harm, or ends the program with the name of a function.
+
+- **The emitter gets no types, slots, callees or absent keys,** and checks as it does without the solver. Testing a type once where a value is fetched was tried, and ran more instructions.
+- **A proof of ownership notes the facts that it rests on**, and the program tests those. It does without those that cannot be tested, such as which getters a read may run.
+- **What is never reached is a trap.**
+- **The solver is wary** (`is_wary`). It treats these as unknown: frozen literals, descriptors, `apply`, `bind`, changed prototypes, heirs of collections, generators, typed arrays, symbols, `arguments`, conversions, keys that a constructor assigns, and private fields of foreign objects.
+- **It still trusts** the rules of ownership, the models of `lending.ts`, the seal, the types within a function, and `optimize.ts`. An argument of a built-in is not tested for being plain, since each slow path releases the region.
+
+### Removal
+
+A function or a block that the solver never reaches is a call of `part_removed`, which names the function and ends the process. The strings, shapes, patterns, caches, descriptions and frames that only it needs
+are left out, and the build does not evaluate it. `--keep` lists it in `removed.txt`, and `--without removal` turns this off.
+
+- **It rests on the proof alone.** A profile has no say. What gets to the engine, to `eval` or to any other unknown code has escaped, and so is reached. Workers have their own code in the engine.
+- **The function stays a value,** with its name, its length and its source.
+- **Functions that never ran are emitted before the proof is there.** Those with dead code are then withdrawn and emitted again. The linker counts who needs each link, and gives no address before that.
+- **A wrong proof cannot go on into other code.** Such a function gets no other facts, so its tests stay in front of the trap. `BUN_STATIC_PLANT_REMOVAL=<name>` plants one.
+
+### Sealed built-ins
+
+`src/parts/models.txt` says for each built-in what it reads, converts, calls, keeps and returns. A built-in without a model is unknown code. The proofs of ownership trust only those of `lending.ts`.
+
+- **The seal keeps the models true.** What a program spells out, such as `Array.prototype.last = f`, stays allowed and is unknown to all proofs (`unsealedIn`).
+- **A model is of this runtime, not of the language.** Some built-ins leave the whole call to the engine when an operand is the engine's (`sends`), so their other operands cannot be owned.
+  A string crosses the bridge by value. An object that is about to cross releases the region, and ends the program if it is in a frame. An inherited accessor may be the engine's too, so no pattern is owned.
+- **A shortcut has a variant for each home of its result** (`MAKER`).
+- **Some pairs of operations need nothing between them** (`idioms.ts`): a literal pattern and its `test` or `replace`, or an iterator and its spread.
+- **`s += x` appends in place** where only that variable has the string (`appends.ts`).
+
+`test/models.test.ts` holds the models against the built-ins, and `test/fuzzers/proofs/strangers.ts` does so with proxies and objects of the engine. `models.ts` beside it does so for the solver, which ignores the models that `IGNORED` of `world.ts` lists.
+Copying an owned string where it may escape was tried. It made proofs depend on how a function is emitted.
+
+### Ownership
+
+In a sealed build in parts, a site whose objects provably die with a call does not use the collector. `--explain` says who owns the objects of each site or what is in the way,
+and `--without ownership` turns it off.
+
+- **One object is followed at a time** (`borrows.ts`). Its kind is known even where that of a variable is not: whenever a variable has this array, its `push` is the built-in. The new objects that hold it are followed
+  with it, from where they are made. Any use without a rule ends the proof.
+- **A summary is the inferred signature** of a function for one operand: it only borrows that, returns it, stores it into another operand, or needs it until its promise is settled. Built-ins have theirs in `models.txt`.
+- **What a function returns or stores into an operand moves to its callers** (`plans.ts`), which follow it in turn. A function has up to two more variants for callers that own some of it.
+- **Any other object may have been changed.** It only counts as a plain array or Map if the solver says so, or if it was made just before.
+- **The profile is no evidence.** It picks the sites, and the callee for which a result is proven. Any other callee leaves its result on the heap.
+- **The work is linear**, since each site and each function has a budget. A first pass runs beside the solver, and the second only repeats what its facts may help.
+
+| Home      | Each object is dead                        | Storage                                                                |
+| --------- | ------------------------------------------ | ---------------------------------------------------------------------- |
+| frame     | before the site runs again                 | the stack, or registers                                                |
+| region    | when the function returns, or a loop turns | young cells in piles by size, whose tops are one word that is put back |
+| caller    | as the call's own site says                | the caller's frame or region                                           |
+| coroutine | at a known suspension or exit              | a box that is dropped there                                            |
+
+A home is a permission, so whatever does not fit goes to the heap.
+
+- **The region can be released** (`region.h`). Its objects are ordinary cells, which the next ones overwrite after a drop. The piles are no roots, so a dead object keeps nothing. Forgetting a cell leaves it to the
+  collector. Each collection does that, and so does each slow path of the runtime or of a shortcut. A built-in without a shortcut gets no owned object. So neither the prelude nor the engine sees what will be dropped, whatever a model says.
+- **A frame cannot be released**, and is a root. So it gets no object that is converted, is given a reference, is what a loop moves on from, or goes to a built-in other than a few (`TRUSTED`).
+- **One table says what can be made for an owner** (`ownedStub`). The planner only follows those makers, and the emitter only asks for the result of the instruction that has the site.
+- **Each build checks the emitted lines** (`drops.ts`) against the plans, and follows each owned value to its drop within the function. One that fails is emitted again without owners, or ends a build with `--check`. It ignores conditions, so it never ends one where the object is meant to fail a test, such as that in front of an inlined getter.
+
+`--check` overwrites what has been dropped, `BUN_STATIC_DOUBT=1` tests the proofs without using them, and `test/fuzzers/proofs` and `test/parts/lender.ts` look for wrong ones.
+
+These proofs leave what is stored into lasting state to the collector. A field with a single owner takes a [record](#records) or an [annotation](#annotations-in-parts).
+
+Proofs that let an object escape on a rare way, behind a release of the region, were tried and removed.
+
+### Records
+
+In a sealed build `--with records`, an object of which one part has every use becomes a **record**: its values at fixed offsets, with no shape, prototype or keys. A read is one load, and a method is a plain function. A record with a single
+owner is **embedded** in that, and then has no header, no pointer and no allocation. `src/parts/records` rewrites the code between lowering and all else, and needs neither the profile nor the solver. `--explain` says what
+became of each literal and class, and `--without embedding` leaves each record apart. Without that flag, only `types.ts` runs, and only on the parts that have owned fields.
+
+- **Types come from unification** (`types.ts`), through variables, calls, closures, classes without `extends` or static members, arrays and maps. An instruction without a rule opens all that it touches. A private field, a captured variable and
+  a top-level name that no other part mentions stay in sight even if their holder escapes.
+- **An array literal is a tuple**, and so a record, while it is only taken apart or indexed by constants. Literals with different keys share one layout, which has a flag for each key that `in` asks for. A type that anything stores or captures is only a record if that is smaller than each of its objects.
+- **A place owns its record** (`owners.ts`) if every store there is a move, every load a borrow, and no borrower can tell when it is overwritten. Nor may a borrower be all that keeps the owner alive across an `await` or a `yield`. A borrower of a record that never changes gets a copy instead.
+- **A record in a frame has no header either.** One that is only used in place is some registers. One on the heap or in the region is a cell, with a header of 8 bytes where an object has 20.
+
+| Owner                                                    | Where the fields are                           | A callee gets                                 |
+| -------------------------------------------------------- | ---------------------------------------------- | --------------------------------------------- |
+| A field of a record                                      | In that record                                 | Their address                                 |
+| A captured variable                                      | In the closure, or in the cell of the variable | Their address, or a copy if they never change |
+| A private field of any object                            | Under private keys of that object              | A copy, if they never change                  |
+| An array that is only pushed to, indexed and looped over | In its elements, row by row                    | A copy, if they never change                  |
+
+These have to hold:
+
+1. **No code outside the part sees a record**, except the few methods of arrays and maps in `BUILTINS`, which only move it or hand it to their callback. If the program adds to any built-in prototype, no array or map has records.
+   Promises, generators, weak maps and many more methods once had models. Two of them were memory errors.
+2. **A register with the type of a record has one of that layout, or nothing.** A test precedes each access, unless no `undefined`, `null` or hole can get there.
+3. **An address inside an owner is only in registers and on the stack**, where it keeps that owner alive and in its place. It has the bits of a number, and never gets into a coroutine.
+4. **An array of rows only grows**, so a row needs no second test. Its address is computed anew for each access.
+
+With `--check`, each record starts with a stamp of its type and its identity. Every access tests it, a move clears it, and a borrow remembers it.
+
+### Packing
+
+Objects that escape have 8-byte slots, even where those never hold a number. With `--sealed` and a profile, such objects get the packed form of a [declared struct](#annotations-in-parts) without a declaration (`src/parts/packing.ts`, `packing.h`).
+A recording notes for the shape of each finished literal or instance the types of its keys, how many were alive at once, and how often one was changed or used by other means than a name. The build guesses a struct for each that pays.
+
+- **A guess refuses nothing.** A value that does not fit makes an ordinary object, or unpacks the packed one, as does any other change, or being a prototype. It keeps its address, and gets a `Body` of its own with slots outside. So what changes a `Body` has to get it from `own_body`.
+- **So its header is no lasting proof.** Each use compares it, and the comparison only holds until a call that may change a layout. The audit checks that.
+- **The solver knows nothing of it.** What that proves of values still holds. What it proves of a slot is ignored if some guessed struct has that key at that position.
+- **Only a finished object is packed.** A literal is made so. An instance is copied after `new`, if the constructor does no more with `this` than to store, and no store can have run a setter.
+
+`BUN_STATIC_PACK_ALL=1` packs whatever the recording has seen, and a higher number also lies about types.
+
+### Optimizing parts
+
+- **Proofs replace checks** (`proven.ts`): types, slots, absent keys, callees and dead branches. A value from memory stays boxed until it is computed with.
+- **A check is made once** (`optimize.ts`). It numbers values, keeps their ranges, and copies short blocks so that a slow path rejoins only behind the last use of what was checked.
+- **A loop that counts is emitted twice** (`loops.ts`), first for counters that start as integers.
+- **A closure or a literal in the frame is filled where its address is needed**, if nothing writes to it. Inlined code reads its parts from registers.
+- **A literal that is only taken apart is never made** (`scalars.ts`), also as the result of an inlined function or of `filter` before `length`. Its fields are variables, and a flag says whether the register has a real value instead.
+- **The profile orders the blocks of the prelude too** (`leanings.ts`, `--without leanings`). A branch that the processor has forgotten is expected to fall through. The prelude's calls to the runtime have to stay indirect: a sealed build shuts out the world through that table.
+- **Only some functions check the stack** (`--without recursion`). Each cycle of calls has one that goes forward in the source or through the runtime, and only those need it. The back end can then leave out the frame.
+
+### Futures
+
+In parts, what a coroutine needs has one owner, who drops it (`src/parts/futures.ts`, `static_tier/boxes.h` and `steps.h`). Jobs run in the same order and number as with promises.
+
+- **A frame is a box.** It belongs to what it waits for, to the queue or to its generator, and is dropped when its function ends. The next one of its size takes its place. So it is with the reactions of `then`, `all` and `race`.
+  A frame is not nested in its caller's, since that would then be as large as its rarest path. It sets its card once when it resumes, so its stores have no barrier.
+- **A call that is awaited at once has no promise.** The caller offers its frame, and the callee takes that as its _sink_: it stores its result there and queues the frame. So does `next` of an async generator, which gives a loop the value without a result object.
+  If the callee is not known, the offer depends on its description. An error or a thenable turns the sink into the promise that it stood for.
+- **A generator that is iterated at once** is dropped with its frame, unless the program has given it a method that would see it.
+
+Borrows cross a suspension (`coroutines.ts`). A generator holds its operands as an iterator holds its list, and an async function may keep one if each caller up to the owner awaits it at once.
+What a coroutine makes and needs across a suspension is a box in a slot of its frame, and is dropped at the first suspension or exit that does not need it.
+
+`--without futures` leaves the promises and the generators to the collector. `test/system/jobs.js` and `futures.js` compare the order of jobs with Bun's, and `--check` overwrites what is dropped.
+
+### Idle parameters
+
+JavaScriptCore keeps the parameters of a function that waits, and programs count on that to keep the target of a `WeakRef`. So in a program that spells `WeakRef` or `FinalizationRegistry`, lowering puts a use of each behind every `await`.
+A parameter that no other use can follow is _idle_ (`src/parts/idle.ts`, `splitCoroutine`). Only a weak reference can tell what it holds.
+
+- **The compiler drops one that leads to no weak target or key**, by the solver's facts or the inferred types. Any object that has escaped may be one. A wrong answer can only clear a `WeakRef` early, since nothing reads the slot. Nothing can test it, so a build without trust does not ask.
+- **The collector _sifts_ the others** (`static_tier/idle.h`). A frame has a bit for each idle slot, and the marker leaves those for last. The keys of weak tables behind them stay. Nothing can see or change the other dead objects,
+  so the slot gets a list of the live ones that they lead to, which keeps the same targets as long as the function waits, also those of later.
+- **Sifting has to pay for itself.** A young collection looks at 64 frames and a full one at two more for each page, and at more as long as that frees much. Walks that were in vain may take a sixteenth of the marker's work.
+
+What is left is a walk over each dead object, and some memory that JavaScriptCore keeps too: all that a weak key holds, copies of lists of live objects, the arguments of frames beyond that limit, and in open programs a parameter that is assigned to.
+
+### Prebuilt declarations
+
+A sealed build runs the finished executable once (`src/parts/prebuilt.ts`, `static_tier/prebuilt.h`), so there is no second
+evaluator to agree with. Each top-level statement is a step, with a variable that says whether the build has run it.
+
+- **Finding what is left.** A child process tries steps until one calls the outside, makes an error, queues a job, or uses a variable
+  that has no value yet or is assigned elsewhere. It then exits, which no `catch` can see. Its parent repeats the steps before,
+  skips that one and forks again.
+- **Changes.** Between steps, top-level variables hold holes, so the slow path of a read sees who uses them. A digest of a value
+  before and after a step shows whether another module has changed it. All its users are then left, which may mean starting over.
+  Named imports and top-level functions count as variables. An object is _final_ once its module has ended or has left a statement,
+  and one pass at the end finds those that have changed all the same, through an alias or by a later declaration.
+  A statement that stores to a final object and changes nothing is run by the build and again by each run. Leaving it would hold up its module.
+- **Stores that are left** cannot be tried. `stores.ts` lists the paths that each statement may store to, as data for the build. After a pass, `StaleSteps` resolves those to objects, and
+  leaves the steps that have used a variable which leads to one. It knows what they have declared and changed, so one more pass is enough.
+  A parameter has a bounded summary of the paths that are stored to. Methods and closures are found in the build's heap, and what they store to is "exposed" to every statement that is left.
+- **What is kept.** The image's data replaces the original. The heap is mapped from the file, takes no new objects, and is left out of
+  collections but for its weak tables. The changed words of `State` and of the runtime's variables are copied. Those are in
+  sections of their own, and `malloc` uses the heap during the build. A word that points at other memory fails the build.
+- **Zones.** With a profile, a last pass puts the cells that its runs can reach in front of the others (`static_tier/zones.h`), unless `--without pages`.
+- **Limits.** The executable has to be at a fixed address, or nothing is kept. The bodies of CommonJS modules are left. The trial is no
+  sandbox for hostile code.
+
+### The system library
+
+A large program nearly always uses files, processes or the network, and its first request costs it the whole engine. So a program in parts gets `runtime/system`,
+which `src/system.ts` puts in front of it. That is ordinary JavaScript, compiled in parts too, and each file runs when something that it provides is first used.
+
+| Layer                    | Has                                                                                                                                                              |
+| ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Bun's own `src/js`       | `fs`, `child_process`, `net`, `tls`, `http`, `zlib`, `tty`, `readline`, `async_hooks`, streams and `util.inspect`. A `*.build.ts` lists and patches them         |
+| `runtime/system`         | What those get from native code. Also second versions of what Bun makes of the engine's objects: `fetch`, web streams, `process`, `Bun.spawn` and some of `Intl` |
+| `static_tier/natives`    | Functions of numbers, strings and bytes. They call Bun's own code for files, spawning, compression, images, keys, the verification of certificates and text      |
+| `runtime/open/system.js` | The event loop, the asynchronous context, and the accessors that load the library                                                                                |
+
+- **The engine can still start at any time.** What the library lacks, and most invalid arguments, go there. Descriptors stay in the library's `epoll`, which the engine's loop watches as one of its own (`Natives::Guest`).
+  So an open socket or a child goes on as it was, and later ones are static too.
+- **The asynchronous context is a static value.** The engine gets a frame that stands for it, and a callback from the engine finds it by that frame. What such a callback enters holds for the static caller too.
+- **An asynchronous call on a local file runs at once, and answers in a later turn.** That is several times cheaper than a thread, but a slow disk blocks the loop.
+  `fsync`, large or recursive work, pipes, devices and other kinds of mounts go to a thread. If the machine has such a mount, each path is first followed through the kernel's cache of names, and from there only within one local mount.
+- **`fetch` is a second HTTP/1.1 client** (`exchange.js`), on the main thread.
+- **A server of `node:http` takes Bun's own path through its module.** `connections.js` and `responses.js` stand for uWS and the native handles, over the same parser of requests. So they have to follow changes to those.
+  The parser lists the events of one request at a time, and never calls back. `serve.js` is on top of that server.
+- **`websocket.js` is a second client,** for the loopback and for `wss:` with the connections of `fetch` (`--without wss`). It leaves proxies, credentials in the URL, `checkServerIdentity` and any connection that would not be verified to the engine, and all of `wss:` once that leads.
+- **`files.h` answers `stat`, `lstat`, `readlink` and `realpath`** of an ASCII path with the system call and nothing else (`--without paths`). No answer is kept.
+  Opening a path without following links would confirm it as its own real one in half the time of asking `/proc`, but would miss its spelling in a directory that ignores case.
+- **A signature that does not verify is tried again in the engine**, which knows the errors. Whatever Bun refuses beyond BoringSSL, `keyVerify` has to refuse too.
+- **Patterns that the build could not compile go to Yarr's interpreter**, which needs no VM (`static_tier/patterns.h`).
+- Such a program starts after Bun has set up the process and parsed its options, not before the initializers. So an option that native code reads holds without the engine. With no options, it starts before Bun reads its payload.
+
+### Units
+
+A unit's function object and the variables around it stay static, and the engine reaches them through requests. The compiler does not know which code is hot, so it moves nothing for speed.
+The `aot` rule is for a dependency that mostly talks to the engine. A program that has such a rule uses the engine's modules.
+
+A profile also orders what AOT compiles: the half of the bridge, built-in modules and workers (`parts/orders.ts`, `--without order`).
+
+### The bridge
+
+A message is a flat list of numbers and strings, followed by a switch of stacks. Each side serves requests while it waits for its reply, so calls nest in both directions.
+`static_tier/bridge.h` converts the values, keeps the tables, and does reads, stores and calls itself. `runtime/engine.js` has the other requests. An element, a data property that was read before, and the value of a fulfilled promise need no request (`services.h`).
+Neither do `readUInt32LE`, `getUint32` and their kin. On an array of more than eight elements, static code runs `map`, `forEach` and six others itself (`walkHost`), and a stack trace lacks their frame.
+
+| Value                                                    | Crosses as                                                                                                     |
+| -------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| Primitive                                                | A copy. Symbols keep their identity                                                                            |
+| Host object                                              | A handle. Each access is a request                                                                             |
+| New result of `.json()`, `.bytes()`, a query or a parser | A static copy, if the source spells such a call. `GIVERS` lists the functions that keep no reference to theirs |
+| Static object                                            | A `Proxy` whose traps are requests. Its state stays static                                                     |
+| Static array                                             | A `StaticTierArray` in front of such a proxy, since native code does not take a proxy for an array             |
+| Static error                                             | Likewise a `StaticTierError`                                                                                   |
+| Static typed array                                       | A real one over the same bytes                                                                                 |
+| Static date, pattern, promise, URL or timer              | A real one, made from its state. In an open program it also gets the prototype and the properties              |
+| Static event, event target, signal or hash               | A real one, which has the state from then on (`realOf`)                                                        |
+| Built-in                                                 | The path by which the engine finds its own                                                                     |
+
+Bun's printers, its deep equality and its serializer read an object's internals, so they ask for a wrapper's **likeness** (`BunStaticTierLikeness.h`): a shallow copy of the right class, which keeps its identity and crosses back as the original.
+That of a plain object takes one request (`literalSender` in `runtime/host.js`). Its size counts towards the next collection.
+
+A global variable of the program is told to the engine at each store. One that is set often becomes an accessor there, and one that evaluated text seems to set moves there.
+
+Each side keeps what it has sent in a table. An exposed object is released when its wrapper is collected, and the bridge forces a collection when the tables or the static heap have grown.
+A handle is released when only the table still has it. In a closed program, a cycle through both heaps is never freed.
+In an open one, the forced collection first asks which static objects only the tables hold (`dyn_trace`), and copies the edges among them into the engine's heap. Its collector then decides for both.
+Edges that lead to nothing else of the tables are left out (`prune_edges`).
+With `node:vm`, a wrapper may hold a whole context, so the growth of the heap of the engine forces a collection too.
+
+Static code runs its own jobs, ticks and timers until the first request that is more than an `ask`. From then on the engine runs the event loop, with an entry of its own for each static job, tick and immediate. Timeouts stay in the static heap, and the engine only knows when the first is due.
+While it has no other microtasks, static jobs run one after another without a switch.
+
+Once an open program uses `node:vm`, which native code reports before it makes a context or sets a time limit, three things change. A wrapper lives as long as its object, since a context is found by it. A timeout unwinds the static frames above it by failing their requests.
+In the parts of a program that names `node:vm`, the limit of the stack is a variable, which loops check too. The engine raises it while it wants to terminate (`setStaticStackLimit`), and the program's handlers then pass the exception on.
+And `BunStaticTierGuard.h` does a script's reads and stores in the script's own realm, so that the traps hand it nothing of the main one.
+It hands out the usual trap only for an object that is known to inherit from the main realm's `Object.prototype`, which takes one request for each new wrapper.
+Plain objects and arrays say so as they cross, and that holds until any exposed object changes its prototype.
+For the same reason, a copy or a likeness has no prototype of the main realm where its object has none.
+
+### What a request costs inference
+
+In an open program, whatever crosses escapes, and that is all. The rest of this section is about closed ones.
+
+The static half is ordinary prelude code, so inference sees what the engine can do. There are three ways to call it. **Use the first that is enough.**
+
+| Call                | Arguments               | Result                                           | Effect on types                         |
+| ------------------- | ----------------------- | ------------------------------------------------ | --------------------------------------- |
+| `ask`               | Primitives              | A string                                         | None on the program's objects           |
+| `showTo`            | Read during the call    | Anything, unless the caller narrows it           | The arguments' classes become reflected |
+| `forward`, `engine` | Kept, changed or called | Any primitive, host object or **exposed object** | Each exposed slot may hold any of those |
+
+The last feeds on itself. A result flows into generic code, a call on it exposes more arguments, and soon most classes are in most types.
+One such call on a path that never runs can exhaust inference.
+So a static API narrows what the engine answers for unusual input, and `followInEngine` does that for a promise.
+
+## 10. Annotations and signatures
+
+The README has their syntax. They follow one rule: **a false annotation must not break memory safety.**
+
+Those of `index.ts` are checked during the build or at run time. A type in a signature file becomes a run-time check that narrows the value, which keeps types from mixing in a
+dependency without editing it.
+
+The intended author is a tool or a model that reads `--explain` or `--propose`. The files in `bench/signatures` were written for the benchmarks.
+
+### Annotations in parts
+
+Once an object escapes, the solver has to assume that anything is stored in it. A declared struct moves that question to the stores: **the object itself refuses what its declaration lacks**, whoever asks.
+
+| File                            | Does                                                           |
+| ------------------------------- | -------------------------------------------------------------- |
+| `src/parts/annotations.ts`      | Reads directives and signatures, and lays out the fields       |
+| `src/parts/declared.ts`         | Lowers to `cast`, `packed`, `construct` and `init`             |
+| `src/parts/records/declared.ts` | Checks `owned`, and turns its uses into those of hidden fields |
+| `static_tier/declared.h`        | Enforces the rest, or notes what would hold                    |
+| `src/parts/proposals.ts`        | Picks what to observe, and prints it                           |
+| `src/parts/loans.ts`            | Checks `borrowed` with the prover of [ownership](#ownership)   |
+
+1. **The header names the struct, for good.** The fields follow the `Body` or its decoy, whatever becomes of that, so one comparison proves their offsets and types. Only an executable that observes unpacks a declared object, and it has no such code.
+2. **Code that does not know of packing cannot reach a field.** The shape lists each as an accessor, and the slots are a shared list of accessors that throw. So a shortcut that has been overlooked is an exception and not a wild store.
+3. **Each store into a field follows a check of the type**, unless the solver has proven it: `#cast` in the emitter, and `write_field` for all else. The collector takes a half for a reference on that ground.
+4. **Nothing sees an instance before it has all fields.** Until then they are zero, which their types may lack. `Prologue` proves that from the syntax.
+5. **A `DECLARED` shape changes by private names and by sealing alone.** That covers instances and prototypes, and lets the solver treat both as frozen.
+6. **A reference to an owned struct is its owner**, whose hidden fields it has become. So nothing points into a cell, and a borrow cannot dangle. The unification of [records](#records) proves that no code can tell, for which such a file is a part of its own.
+7. **The runtime keeps no packed object, and no value, that it refuses.** So the prover of ownership takes `packed`, `construct`, `init` and `cast` for their ordinary forms, and such an object may be in registers, a frame or the region. Not so with `rare` fields, whose cell is in the heap.
+8. **The objects of a struct share one `Body`**, which `body_of` finds, so they refuse private names and sealing too. In place of a shape they have a `DECOY`: it has no keys, no cache has it, and C++ takes it for exotic and unique.
+   **Code that skips `body_of` must not use the prototype or the slots unless it has tested that word, or has ruled out accessors or `DECLARED`**, because fields are there.
+
+The solver keeps an object for each site, as usual. A `cast` of an unknown value gives the instances that have escaped, and a read of their field is a `cast` again. A private field has a hidden key, so what it holds need not escape with the instance.
+Without a proof, code compares the header that the profile has seen, or those of the few structs that have the key, or else calls the runtime.
+
+## 11. Invariants
+
+Generated code trusts the analyses, so a mistake in one is memory corruption. There is no formal proof. The code of parts has a verifier for its
+loads and stores (`src/parts/audit.ts`) and one for its owners (`drops.ts`), and the runtime has one for reentry (`test/reentry.ts`). Inferred code, which includes the prelude, only has testing under `--check`.
+
+1. **A type covers every value that can arrive.** That includes values that C++ stores or returns, and a key with two spellings, such as `undefined` and `"undefined"`.
+2. **Whatever depends on a fact subscribes to it** with `#read`. Otherwise the result depends on the order of evaluation.
+3. **`written` in `src/plan.ts` names every slot that an instruction may store to.** Borrows and value classes rest on it.
+4. **A loan's path names the slot that the value really came from.** If that is unclear, the load has to be owned.
+5. **`arm.safe` is about storage.** The `length` of a sparse array proves nothing.
+6. **`mayThrow` covers whatever can set the exception flag.**
+7. **An in-place change comes after every check that can refuse it.**
+8. **A double from raw bytes is purified** before it becomes a `V`. A `NaN` with another payload would be a pointer.
+9. **A `$c_` function trusts its arguments.** Generated code only checks that a string or a typed array is one. The prelude checks the rest, after any conversion that can run the program's code.
+   Its own arrays may be dynamic, and then have the program's methods, so what makes instructions for the runtime uses `addTo`.
+   The analyses take it to keep and overwrite no reference. One that does needs a case in `Emitter.shared`, as `host_bytes` has, or in `written`.
+10. **String routines may read 16 bytes at a time past a string's end**, so the heap and the image end in padding.
+11. **A message is never left half written.** `"use reserve"` gives the bridge more stack than its callers have, and all of the prelude has that during a message.
+12. **No type has both a dynamic class and another class of objects.** A visible property of a dynamic object, and an argument of an entry, is never of another class.
+13. **An instruction that may reach a hook, an accessor or an entry is marked `"runs"`.** It ends every loan that a store could end, and may throw.
+14. **A cache keeps its prototype alive, and a watched shape is not reused** until every cache has been cleared.
+15. **No JavaScript of the engine runs while a message to the program is being written**, and nothing allocates in its heap on the program's stack.
+
+## 12. Decisions, and what was rejected
+
+| Decision                                                                    | Reason                                                           | Price                                    |
+| --------------------------------------------------------------------------- | ---------------------------------------------------------------- | ---------------------------------------- |
+| Inferred owners and a collector, not a borrow checker that rejects programs | Existing packages alias and mutate freely                        | Most classes of a package are traced     |
+| Start the engine lazily                                                     | An empty AOT program takes about 30 MB, several times the target | A second implementation of the built-ins |
+| Layouts of its own, not `JSObject`                                          | Four-byte headers and references, and values in place            | Sharing an object needs a wrapper        |
+| Fixed addresses                                                             | 32-bit references, and no relocation                             | Little ASLR, one thread, 2.8 GB          |
+
+| Tried                                                                                         | Outcome                                                                                                                                             |
+| --------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Generating C for clang                                                                        | The first prototype. It needed a C compiler and had no engine. B3's code took 13% more CPU at the switch, and being inside Bun adds a few MB        |
+| Inlined copies that call the function again when a check fails                                | Removed. A missed store makes an effect happen twice                                                                                                |
+| Restarting the program in AOT on an unsupported path                                          | Removed. It cannot work after the first output                                                                                                      |
+| Plain `bun compile` for a program that could not be closed                                    | Removed. It was always right and as fast as AOT, but no large program was static at all                                                             |
+| Moving each function with something unsupported to the engine                                 | Replaced with dynamic objects                                                                                                                       |
+| Copying arrays for a list of native APIs                                                      | Each new API broke. `StaticTierArray` replaced it                                                                                                   |
+| Splitting whenever it is possible                                                             | `long` ran 27 times slower than AOT, because its loop calls WebAssembly                                                                             |
+| Compiling a small program in parts, for the system library                                    | Scripts that mostly do input and output took a third of the time and memory, but loops took 3.8x of AOT, and packages gained nothing                |
+| Full sparse arrays by default                                                                 | Code with `new Array(n)` ran up to 20 times slower. Counters need the `sparse` rule                                                                 |
+| B3 and Air                                                                                    | Replaced by AOT's back end, which needs a quarter of the CPU time. On 46 closed benchmarks on x64, its code is 14% smaller and takes 4% more cycles |
+| B3's loop versioning and unrolling, more register allocator options, a doubled inlining limit | No gain on the benchmarks                                                                                                                           |
+| In parts: a moving nursery                                                                    | Not built. Most collections come amid a job, where the prelude and the runtime rely on fixed addresses                                              |
+| Cheaper overflow checks on loop counters                                                      | No gain on crypto or navier-stokes                                                                                                                  |
+| Limiting copies by the number of callees along a context                                      | Inference gave up as before                                                                                                                         |
+| Loans that outlast dynamic reads, a larger `MAX_CLASSES`                                      | Under 1% on 14 open programs                                                                                                                        |
+
+## 13. Weaknesses of the design
+
+More fixes of the present kind will not remove these.
+
+- **A dead sum keeps the room behind its left operand.** A loop that reads all of `s + a` and then appends something else to `s` copies it each time, as in the engine.
+- **In a small program, most of the memory saved is the engine that did not start.** It is lost at the first request. The benefit of the layouts shows in programs with large heaps, such as those of `bench/programs`.
+- **Ownership is a small part of the CPU gain.** Values, stack allocation and drops together save 8% on `bench/`.
+- **Falling back finely and being fast conflict.** A request takes 0.1 to 0.3 microseconds, and the compiler does not know which code is hot. A split program can lose to AOT in both time and memory.
+- **Dynamic code is slower than AOT.** It has no tag for integers, and does not inline through a dynamic call. Escaping spreads, so in an open program most objects are dynamic.
+- **Precision is global.** One line in a dependency can make the program open. A large program gets only the solver's proofs, and only if it is sealed. Nothing is incremental.
+- **Proofs rest on models that are written by hand.** A mistake in one is a memory error, or removes code that is needed. `drops.ts` checks one function at a time, and trusts the summaries of the others.
+- **The system library has to follow Bun.** A patch that no longer applies fails the build, but only tests notice a change to a native binding or to `fetch`.
+- **Fidelity rests on a second standard library and a list of known differences.** Each review and each new set of tests has found more.
+- **The checks miss bugs, most of all the compiler's.** In a blind trial, the fuzzers of `test/harden` found 20 of 26 planted bugs, but only 2 of the 5 in the solver and the optimizer. Each review has found memory errors that the fuzzers missed.
+- **It is barely hardened.** The code and the data of the build are at fixed addresses, the [mitigations](#mitigations) are modest, and data alone can fill the heap or take quadratic time. Do not give it hostile input.

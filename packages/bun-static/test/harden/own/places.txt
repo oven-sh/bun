@@ -1,0 +1,81 @@
+# Where the steps of a case happen, and how it ends. cases.ts explains the notation.
+
+%loop = «for (let _k = 0; _k < 3; _k++)¦for (let _k = 0; _k < «2¦%many»; _k++)¦for (const _k of [0, 1, 2])¦for (let _k = -1; ++_k < 3;)¦for (const _k of new Set([0, 1, 2]))»
+%busy = «¦if (late) keep(new Error("e"));¦churn(1);¦peek([tick, 1].slice());¦peek(t + s);¦peek(Object.entries({ z: tick }));¦try { peek([tick].map(x => null.a)); } catch {}»
+
+[call]
+>: function _f(_x) { %busy <<f _x _y>> %busy return _y; } @ «_f(X)¦_f(X)¦(keep(_f(X)), _f(X))¦(peek(_f(X)), _f(X))¦[_f(X), _f(X)][0]¦_f.call(0, X)¦_f(...[X])»
+>: function _f(_x) { <<f _x _y>> return _y; } function _g(_x) { <<f _x _z>> return «keep(_z), ¦»_z; } @ (late ? _g : _f)(X)
+>: function _f(_x) { <<f _x _y>> return { a: _y, b: [tick], c: s + t }; } @ «keep(_f(X).b);¦keep(_f(X).a);¦keep(_f(X).c);¦» «peek(_f(X));¦keep(_f(X).b);¦» const { a: Y } = _f(X);
+>: function _f(_x, out) { <<f _x _y>> «out.push(_y)¦out[0] = _y»; %busy } @ const _l = «[]¦[]¦late ? p : []»; «_f(X, _l);¦%loop _f(X, _l);» const Y = _l[0];
+>: function _f(_x, out) { <<f _x _y>> out.a = _y; if (yes) throw 1; } @ const _o = { a: 0 }; try { _f(X, _o); } catch { %busy } const Y = _o.a;
+>: function _f(_x, k) { <<f _x _y>> if (!k) return _y; const _z = _f(_x, k - 1); «peek(_z); return _y¦peek(_y); return _z¦keep(_z); return _y»; } @ _f(X, «1¦3»)
+>: function _f(_x, k, last) { <<f _x _y>> return k ? _f(_x, k - 1, _y) : last; } @ _f(X, «1¦3»)
+>: function _f(_x) { <<f _x _y>> return _g(_y«¦, 1, 2, 3, 4, 5, 6»); } function _g(x) { %busy return peek(x), «x¦0»; } @ _f(X)
+>: function _f(_x) { %loop { <<f _x _y>> if (_k) return _y; } } @ _f(X)
+>: function _f(_x) { try { <<f _x _y>> return _y; } finally { %busy } } @ _f(X)
+>: let _c; function _f(_x) { if (_c && i & 3) return _c; <<f _x _y>> return _c = _y; } @ _f(X)
+>: const _f = () => { <<f X _y>> return _y; }; const Y = _f(); «¦peek(_f());»
+>: let Y; const _f = () => { <<f X _y>> Y «=¦??=» _y; }; «_f();¦_f(), _f();¦[1, 2].%walk(_f);¦%loop _f();¦new Promise(_f);¦"aa".replace(/a/g, _f);¦[2, 1].sort(_f);¦({ toString: _f }) + "";»
+>: class _C { «¦static» m(_x) { <<f _x _y>> return _y; } } @ (_C.m ? _C : new _C()).m(X)
+>: class _C { constructor(x) { this.b = x; } get a() { const _x = this.b; <<f _x _y>> return _y; } } @ new _C(X).a
+> O: class _C { constructor(_x) { <<f _x _y>> this.a = _y; } } class _D extends _C {} @ new «_C¦_C¦_D»(X)
+> F: () => { <<f X _y>> return _y; }
+> A: [1, 2].«map¦map¦flatMap»(() => { <<f X _y>> return _y; })
+> A: const _old = [1, 2], _odd = «SubArray.of(1)¦{ map: f => (keep(f()), [0]) }¦Object.assign([1], { constructor: { [Symbol.species]: Species } })¦proxy([1])¦[, 1]»; @ (late ? «_odd¦p» : _old).map(() => { <<f X _y>> return _y; })
+A > A: X.map(_x => { <<f _x _y>> return _y; })
+A > A: function _f(_x) { <<f _x _y>> return [_y]; } @ X.flatMap(_f)
+ATG > A: Array.from(X, _x => { <<f _x _y>> return _y; })
+A >: X.reduce((_a, _x) => { <<f _x _y>> return _a ?? _y; }, null)
+ATG > A: const Y = []; X.forEach(_x => { <<f _x _y>> Y.push(_y); });
+
+[loop]
+>: let Y, _last; %loop { %busy <<X _y>> Y = _last; _last = _y; }
+>: let Y; %loop { %busy <<X _y>> «Y = _y;¦Y ??= _y;¦if (_k === 1) { Y = _y; break; }¦peek(Y); Y = _y;¦if (_k) continue; Y = _y;» }
+>: let Y; %loop { peek(Y); %busy <<X _y>> Y = _y; }
+>: %loop { <<X _y>> %busy peek(_y); if (!_k) var Y = _y; }
+>: let Y; %loop { try { <<X _y>> if (_k) null.a; Y = _y; } catch { peek(Y); } «¦finally { %busy }» }
+>: let Y; %loop { try { %busy Y = _k ? null.a : 0; <<X _y>> Y = _y; } catch { peek(Y); } }
+>: let Y; _out: %loop { <<X _y>> for (let _j = 0; _j < 3; _j++) { %busy peek(_y); if (_j) { Y «=¦??=» _y; «continue _out¦break _out¦break»; } } }
+>: let Y; %loop { %busy for (let _j = 0; ; _j++) { <<X _y>> if (_j) { Y «=¦??=» _y; break; } } %busy }
+>: let Y, _k = 0; do { switch (_k) { case 0: case 2: { <<X _y>> peek(Y); Y = _y; } default: %busy } } while (++_k < 4);
+> A: const Y = []; %loop { <<X _y>> Y.push(_y); %busy }
+> O: const Y = { a: null, b: null }; %loop { <<X _y>> Y.a = Y.b; Y.b = _y; }
+> F: let Y; %loop { <<X _y>> Y ??= () => _y; }
+ATG > A: const Y = []; for (const _x of X) { <<_x _y>> Y.push(_y); }
+>: let Y; if (%test) { <<X _y>> Y = _y; } else { %busy } %busy
+>: let Y; try { <<X _y>> Y = _y; if (late) throw 1; } catch { %busy }
+>: <<X _y>> let Y; %loop { %busy Y = _y; peek(Y); }
+
+[coroutine]
+> G: function* _g(_x) { «¦%loop» { <<g _x _y>> yield _y; «¦peek(_y);» } } @ _g(X)
+>: function* _g(_x) { «¦%loop» { <<g _x _y>> «yield 1;¦try { yield 1; } finally { peek(_y); }» peek(_y); «¦if (yes) return _y;» } } @ const _it = _g(X); let _e; for (let _n = 0; _n < 9 && !(_e = _it.next()).done; _n++) { %busy «¦¦if (late) _it.return();¦if (late) _it.throw(1);» } const Y = _e.value;
+> P: async function _f(_x) { <<a _x _y>> return _y; } @ _f(X)
+> P: (async () => { <<a X _y>> «¦await 0;» return _y; })()
+> P: «Promise.resolve(X)¦new Promise(r => r(X))¦Promise.resolve().then(() => X)»
+P > P: X.then(_x => { <<f _x _y>> return _y; })
+
+[yield]
+>: «yield 0¦yield* [0]¦if (yes) yield 0¦peek(yield 0)¦try { yield 0; } catch { peek(X); }»; const Y = X;
+
+%wait = await «0¦0¦Promise.resolve()¦(async () => { await 0; churn(1); })()¦{ then(r) { r(churn(1)); } }»;
+%later = «%wait peek(x);¦peek(x); %wait¦%wait %wait peek(x); return x;¦if (yes) return 1; %wait peek(x);¦%wait if (late) throw 1; peek(x);¦try { %wait return 1; } finally { %wait peek(x); }¦%wait keep(x);¦return _g(x);¦return await _g(x);¦_g(x);¦await _g([x]);¦%wait return () => x;»
+[await]
+>: «%wait¦%wait¦if (%test) %wait¦%loop %wait¦try { await Promise.reject(1); } catch { peek(X); }¦for await (const _k of [1, 2]) peek(X);» const Y = X;
+>: «await X¦[X, await 0][0]¦(await [X])[0]¦(await { a: X }).a¦(await Promise.all([X]))[0]»
+P >: await X
+P >: await Promise.«race([X])¦resolve(X)»
+>: async function _f(_x) { <<a _x _y>> «¦%wait» return _y; } @ await _f(X)
+>: async function _f(x) { %later } async function _g(x) { %wait %wait peek(x); } @ «await _f(X)¦await _f(X)¦_f(X)¦await Promise.«all¦race»([_f(X), «0¦Promise.reject(1)»])¦await (_f(X), 0)¦await [X].map(_f)¦await (x => _f(x))(X)¦await (yes ? _f(X) : _g(X))¦await (_f(X) && 0)¦await _f.call(0, X)»
+>: async function _f(x) { %later } async function _g(x) { %wait peek(x); } @ const _p = _f(X); «¦if (late) return;¦if (late) null.a;¦%wait¦await _p;¦_p.then(keep, keep);» const Y = await _p;
+>: async function _f(x) { %later } async function _g(x) { %wait peek(x); } @ if (yes) return _f(X); const Y = X;
+>: async function* _g(_x) { %loop { <<a _x _y>> yield «_y¦0»; peek(_y); } } @ let Y; for await (const _e of _g(X)) { Y ??= _e; «¦if (late) break;» }
+>: async function _f(x, out) { «¦%wait» out.a = x; } @ const _o = { a: 0 }; await _f(X, _o); «¦%wait» const Y = _o.a;
+
+[escape]
+>: «¦¦¦if (late) ¦if (i === 9) »«keep(X)¦keep(X)¦kept.push(X)¦return X¦return X¦throw X»;
+>: let _c; @ peek(_c); «¦if (late)» _c = X;
+>: const _o = { a: null }; @ peek(_o.a); _o.a = X;
+>: const _l = []; @ peek(_l.pop()); _l.«push¦unshift»(X);
+>: const _l = new Map(); @ peek(_l.get(1)); _l.set(«1, X¦X, 1»);
+>: «given¦p»«.a = X¦.push(X)¦[0] = X¦.set(1, X)¦.add(X)¦(X)¦.a.push(X)»;

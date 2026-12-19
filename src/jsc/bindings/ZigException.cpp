@@ -53,6 +53,8 @@ static WTF::StringView StringView_slice(WTF::StringView sv, unsigned start, unsi
 {
     return sv.substring(start, end - start);
 }
+#include "BunStaticTierFrames.h"
+#include "BunStaticTierLikeness.h"
 
 using namespace JSC;
 using namespace WebCore;
@@ -344,7 +346,7 @@ public:
             }
 
             // The code of a module or a script has no name, and so no parentheses around its location.
-            if (!endsWithLineAndColumn(line)) {
+            if (!endsWithLineAndColumn(line) && !(line.contains(':') && Bun__StaticTier__hasFrames())) {
                 offset = stack.length();
                 return false;
             }
@@ -657,6 +659,14 @@ __attribute__((minsize)) static void fromErrorInstance(ZigException& except, JSC
     bool getFromSourceURL = false;
     if (hasFrames) {
         // The caller has populated the stack.
+    } else if (Bun__StaticTier__hasFrames()) [[unlikely]] {
+        getFromSourceURL = true;
+        JSC::JSValue likeness = Bun::likenessOf(global, err);
+        if (!scope.clearExceptionExceptTermination())
+            return;
+        if (auto* copy = likeness ? dynamicDowncast<JSC::ErrorInstance>(likeness) : nullptr)
+            obj = err = copy;
+
     } else if (stackTrace != nullptr && stackTrace->size() > 0) {
         populateStackTrace(vm, *stackTrace, except.stack, flags);
         RETURN_IF_EXCEPTION(scope, );
@@ -788,6 +798,9 @@ __attribute__((minsize)) static void fromErrorInstance(ZigException& except, JSC
                     except.stack.frames_len = 0;
 
                     iterator.forEachFrame([&](const V8StackTraceIterator::StackFrame& frame, bool& stop) -> void {
+                        // As populateStackTrace would.
+                        if (Bun__StaticTier__hasFrames() && (frame.sourceURL.isEmpty() || frame.sourceURL == "unknown"_s))
+                            return;
                         ASSERT(except.stack.frames_len < frame_count);
                         auto& current = except.stack.frames_ptr[except.stack.frames_len];
                         current = {};
@@ -1040,7 +1053,8 @@ static void toZigException(JSC::JSValue value, JSC::JSGlobalObject* global, ZigE
             const auto& thrown = jscException->stackForReporting(vm);
             bool hasFrames = false;
             bool isThrownElsewhere = false;
-            {
+            // The frames of the static tier are only in the text of the stack.
+            if (!Bun__StaticTier__hasFrames()) [[likely]] {
                 // The frames of an error go away when one of its properties is read, or in a collection.
                 JSC::DeferGC deferGC(vm);
                 const auto* frames = framesOfException(vm, global, jscException, error);

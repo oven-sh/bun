@@ -45,6 +45,9 @@ size_t visibleUTF8WidthExcludeANSI(std::span<const uint8_t> input);
 // splits a multi-byte codepoint.
 size_t utf8IndexAtWidthExcludeANSI(std::span<const uint8_t> input, size_t maxWidth);
 
+// As `Bun.stringWidth` with `perCodePoint`.
+size_t perCodePointWidth(WTF::StringView, bool excludeAnsiColors, bool ambiguousAsWide);
+
 } // namespace StringWidth
 
 } // namespace Bun

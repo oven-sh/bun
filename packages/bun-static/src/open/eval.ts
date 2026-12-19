@@ -1,0 +1,198 @@
+// Code from a string runs in runtime/evaluator, or in the engine's interpreter. A direct `eval` gets at the variables around it through accessors.
+
+import { loaderDeclarations } from "../modules/output";
+import { parse, statementsOf } from "../parse";
+import { awaits, children, contains, isClass, privateMembers, resolve, type Node, type Scope } from "../scope";
+import { accessorsOf, applyEdits, lookFirstIn, NAMES_IN_TEXT, type Edit } from "../sloppy";
+
+/** The function or the member of a class that `this` belongs to. */
+function ownerOf(n: Node): Node {
+  const p = n.parent;
+  return !p || /^(Function|StaticBlock)/.test(p.type) || (p.type === "PropertyDefinition" && p.value === n)
+    ? p
+    : ownerOf(p);
+}
+const mentions = (n: Node, test: (n: Node) => boolean): boolean =>
+  test(n) || (!/^Function/.test(n.type) && children(n).some(c => mentions(c, test)));
+
+/** No accessor can stand for a private name, `super` or `new.target`. So a constant text with one takes the place of its call. */
+function inlined(call: Node, code: string) {
+  const owner = ownerOf(call);
+  const isMember = !!owner && !/^Function/.test(owner.type);
+  if (!/#|\bsuper\b|\bnew\.target\b/.test(code) && !(isMember && /\barguments\b/.test(code))) return;
+  const names = new Set<string>();
+  for (let p = call; p; p = p.parent)
+    if (p.type === "ClassBody") for (const m of privateMembers(p.parent)) names.add(`#${m.key.name};`);
+  const isDerived = !!owner?.fn?.classNode?.superClass;
+  const isMethod = isMember || owner?.parent.method || /^(method|[gs]et|constructor)$/.test(owner?.parent.kind);
+  const head = `(class extends null { ${[...names].join("")} ${isDerived ? "constructor" : "m"}() {`;
+  let body: Node;
+  try {
+    ({ body } = parse(`${head}${code}\n}})`).body[0].expression.body.body.at(-1).value);
+  } catch {
+    return;
+  }
+  if (isMember && mentions(body, n => n.name === "arguments"))
+    return `(() => { throw new SyntaxError("Unexpected identifier 'arguments'. Cannot reference 'arguments' in class field initializer."); })()`;
+  const isNeeded = (n: Node) => n.type === "PrivateIdentifier" || n.type === "Super" || n.meta?.name === "new";
+  const isRefused = (n: Node) => n.meta?.name === "import" || (n.meta && !owner) || (n.type === "Super" && !isMethod);
+  const last: Node = body.body.at(-1);
+  if (body.start !== head.length - 1 || body.end !== head.length + code.length + 2 || awaits(body)) return;
+  if (!contains(body, isNeeded) || mentions(body, isRefused) || !/^Expression|Declaration$/.test(last.type)) return;
+  const at = last.start - head.length;
+  return `(() => { ${code.slice(0, at)}${last.type === "ExpressionStatement" ? ";return " : ""}${code.slice(at)}\n})()`;
+}
+
+/** The variables that sloppy text declares are in an object, in which its function looks for the names that it does not have itself. */
+const declaredIn = (body: Node) => `__declared${body.start}`;
+function isAround(scope: Scope, body: Node) {
+  for (let fn = body.parent?.fn.parent; fn; fn = fn.parent) if (fn === scope.fn) return true;
+  return false;
+}
+/** Text rarely hides a variable, so the usual ways to use one only test a flag. */
+function lookIfHidden(object: string, id: Node): Edit[] {
+  const { name, parent: p } = id;
+  const isHidden = `${object}.__hides && "${name}" in ${object}`;
+  const choose = (use = (place: string) => place) => `(${isHidden} ? ${use(`${object}.${name}`)} : ${use(name)})`;
+  if (p.type === "UpdateExpression")
+    return [[p.start, p.end, choose(x => (p.prefix ? p.operator + x : x + p.operator))]];
+  if (!id.written && p.operator !== "delete" && !id.v.isUndeclared)
+    return [[id.start, id.end, (p.shorthand ? `${name}: ` : "") + choose()]];
+  if (
+    p.type !== "AssignmentExpression" ||
+    p.left !== id ||
+    /&&|\|\||\?/.test(p.operator) ||
+    contains(p.right, n => n.name === "eval")
+  )
+    return lookFirstIn([object], id);
+  const edits: Edit[] = [
+    [id.start, id.end, p.operator === "=" ? "(__stored" : `(__stored = ${choose()}, __stored`],
+    [p.end, p.end, `, ${choose(place => `${place} = __stored`)})`],
+  ];
+  const { right } = p;
+  if (right.fn || isClass(right))
+    edits.push([right.start, right.start, `{ ${name}: `], [right.end, right.end, ` }.${name}`]);
+  return edits;
+}
+function shareDeclared(bodies: Set<Node>, program: Node) {
+  const edits: Edit[] = [];
+  function visit(n: Node, objects: string[], body?: Node) {
+    if (bodies.has(n)) {
+      const { start } = n.body.find((s: Node) => !s.directive);
+      edits.push([
+        start,
+        start,
+        `var __stored, ${declaredIn(n)} = { __proto__: ${objects[0] ?? "null, __hides: false"} };`,
+      ]);
+      [objects, body] = [[declaredIn(n)], n];
+    }
+    if (
+      objects.length &&
+      n.isUse &&
+      n.name &&
+      (n.v ? isAround(n.v.scope, body!) : !(n.name in globalThis)) &&
+      !/^(__|require(_|$)|init_|arguments$)/.test(n.name)
+    )
+      edits.push(...(n.v ? lookIfHidden(objects[0], n) : lookFirstIn(objects, n)));
+    for (const child of n.shorthand ? [n.value] : children(n)) visit(child, objects, body);
+  }
+  if (bodies.size) visit(program, []);
+  // Of those that end at the same place, the inner one closes first.
+  return edits.reverse();
+}
+
+/** Text cannot declare a `var` under the name of such a variable. */
+const isLexical = (kind: string, { node, fn }: Scope) =>
+  node === fn.node ? /^(let|const)$|using/.test(kind) : node.param?.type !== "Identifier";
+
+/** The linker gives a call this last argument, with accessors for the variables and imports that have other names now. */
+export const RENAMED = "__renamed";
+export const renamedFor = (call: Node): Node[] | undefined =>
+  call.arguments.at(-1).properties?.[0]?.key?.name === RENAMED ? call.arguments.at(-1).properties.slice(1) : undefined;
+
+export function mayName(text: string) {
+  const words = new Set(text.match(/(?<![\w$#]|[^.]\.)[\p{ID_Continue}$]+/gu));
+  return (name: string) => words.has(name) || words.has("eval");
+}
+
+/** A constant, which needs no accessors. */
+const WITH_OBJECT = /^__with\d+$/;
+
+function editFor(call: Node, bodies: Set<Node>, source: string): Edit {
+  const { callee, arguments: args } = call;
+  const known = args[0].expressions?.length === 0 ? args[0].quasis[0].value.cooked : args[0].value;
+  const whole = typeof known === "string" && args.length === (renamedFor(call) ? 2 : 1) && inlined(call, known);
+  if (whole) return [call.start, call.end, whole];
+  const mayUse = (name: string) => typeof known !== "string" || known.includes(name) || /\beval\b|\\u/.test(known);
+
+  const names = new Set(["require"]);
+  const [outer, lexical, local]: string[][] = [[], [], []];
+  let [around, isInClass] = [call.parent, false];
+  for (; !(around.scope ?? around.fn); around = around.parent)
+    if (isClass(around) && (isInClass = true) && around.id) names.add(around.id.name);
+  const first: Scope = around.scope ?? around.fn.scope;
+  for (let scope: Scope | null = first; scope; scope = scope.parent)
+    for (const { name, kind, ready } of scope.vars.values())
+      if (kind !== "this" && !/^(%.*|arguments|eval|__(commonJS|esm|require|stored))$/.test(name)) {
+        if (WITH_OBJECT.test(name) && call.start < ready) continue;
+        if (scope.vars.has("__addModule") && loaderDeclarations().has(name)) continue;
+        if (scope.fn !== first.fn && !names.has(name) && mayUse(name)) outer.push(name);
+        if (scope.fn === first.fn && mayUse(name) && isLexical(kind, scope)) lexical.push(name);
+        if (scope.node.type !== "Program") local.push(name);
+        names.add(name);
+      }
+  const isSloppy = first.fn.isSloppy && !isInClass;
+  const isReserved = (name: string) =>
+    !isSloppy && /^(implements|interface|let|package|private|protected|public|static)$/.test(name);
+  const renamed = renamedFor(call)?.filter(({ key }) => !local.includes(key.name)) ?? [];
+  for (const { key } of renamed) names.delete(key.name);
+  const members = [...names]
+    .filter(name => mayUse(name) && !isReserved(name))
+    .map(name => (WITH_OBJECT.test(name) ? name : accessorsOf(name)));
+  for (const { start, end } of renamed) members.push(source.slice(start, end));
+  const owner = ownerOf(call);
+  if (/^Function/.test(owner?.type) && mayUse("arguments")) members.push("arguments");
+  const self = !mayUse("this")
+    ? "undefined"
+    : owner?.fn?.classNode?.superClass
+      ? "(() => { try { return this; } catch {} })()"
+      : "this";
+  const body = first.fn.parent ? first.fn.node.body : first.fn.node;
+  const declares =
+    isSloppy &&
+    /^(BlockStatement|Program)$/.test(body.type) &&
+    body.start < call.start &&
+    (mayUse("var") || mayUse("function"));
+  if (declares) bodies.add(body);
+  const shared = [...bodies].findLast(({ start, end }) => start < call.start && call.end < end);
+  const context = isSloppy
+    ? `, { isSloppy: true, declares: ${declares}, outer: "${declares || shared ? outer : ""}", lexical: "${declares ? [...new Set(lexical)] : ""}" }`
+    : "";
+  return [
+    callee.start,
+    callee.end,
+    `__evalIn({ __proto__: ${declares || shared ? declaredIn(declares ? body : shared) : null}, ${members} }, ${self}${context})`,
+  ];
+}
+
+export function captureScopesForEval(source: string): string {
+  const CALL = /(?<![.\w$])eval\(/;
+  if (!CALL.test(source)) return source;
+  const calls: Node[] = [];
+  const find = (n: Node) => {
+    if (n.type === "CallExpression" && n.callee.name === "eval" && !n.optional && n.arguments.length) calls.push(n);
+    children(n).forEach(find);
+  };
+  for (const s of statementsOf(source)) if (CALL.test(source.slice(s.start, s.end))) find(s);
+  if (!calls.splice(0).length) return source;
+  const program: Node = parse(source);
+  find(program);
+  resolve(program, false);
+  const bodies = new Set<Node>();
+  const edits = calls.filter(call => !call.callee.v).map(call => editFor(call, bodies, source));
+  for (const { arguments: args } of calls.filter(renamedFor)) edits.push([args.at(-1).start, args.at(-1).end, ""]);
+  edits.push(...shareDeclared(bodies, program));
+  const edited = applyEdits(source, edits);
+  if (edits.some(edit => CALL.test(edit[2]))) return captureScopesForEval(edited);
+  return edited.replaceAll(NAMES_IN_TEXT, scan => `__evalIn.namesIn(__text, __text => ${scan})`);
+}

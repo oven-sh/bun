@@ -3543,6 +3543,18 @@ pub(crate) mod args {
             }
         }
     }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    impl<'a> Write<'a> {
+        /// Writes all of `bytes`.
+        pub(crate) fn of_bytes(fd: FD, bytes: &'a [u8], position: Option<ReadPosition>) -> Self {
+            Self {
+                fd,
+                buffer: StringOrBuffer::borrowed(bytes),
+                position,
+                ..Default::default()
+            }
+        }
+    }
     impl Write<'static> {
         pub(crate) fn from_js(
             ctx: &JSGlobalObject,

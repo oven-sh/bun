@@ -1,0 +1,620 @@
+import {
+  appendFileSync,
+  chmodSync,
+  closeSync,
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+  writeSync,
+} from "node:fs";
+import { basename, dirname, extname, join, relative, resolve } from "node:path";
+import { OPTIONS } from "../runtime/system/options.build";
+import { adopt, EMBEDDED, flatten, withNamespaces, workerName, type Bundle } from "./bundle";
+import { asksForThread } from "./computed";
+import { Emitter, ENTRIES } from "./emit";
+import {
+  caveats,
+  engineSource,
+  exposesHash,
+  moveByRule,
+  moveToEngine,
+  obstacles,
+  onlyPassesFiles,
+  runningInWorkers,
+} from "./engine";
+import { CODE_FILE, forkedBy, otherSpellings } from "./forks";
+import { FrameTable, linkProcedures, ownerOf } from "./frames";
+import { TARGET } from "./home";
+import { Inference } from "./infer";
+import { withCompiledModules } from "./library";
+import { virtualPath } from "./loader";
+import { define } from "./modules/file";
+import { OpenEmitter } from "./open/emit";
+import { captureScopesForEval } from "./open/eval";
+import { OpenInference } from "./open/infer";
+import type { Origins } from "./origins";
+import { Ownership } from "./ownership";
+import { showPositions } from "./parts/annotations";
+import { Front, type PartOptions } from "./parts/front";
+import { Linker } from "./parts/link";
+import { prebuild } from "./parts/prebuilt";
+import { placeAt } from "./places";
+import { Plan } from "./plan";
+import { brokenNoHeapContracts, leftToCollector, locate, summaryOf } from "./report";
+import { RUNTIME } from "./runtime";
+import { BrokenRule, namesForEngine, rulesOf } from "./signatures";
+import { NeedsRunTime, SHARES_HASHES, Snapshot, type Changes } from "./snapshot";
+import type { Instr } from "./ssa";
+import { systemLibrary, withSystemLibrary, type SystemLibrary } from "./system";
+import {
+  assembleUnlinked,
+  fieldOf,
+  HUGE_PAGE,
+  imageOf,
+  progress,
+  runBun,
+  ToolFailure,
+  TooWide,
+  writeSymbols,
+  type ImageBytes,
+} from "./tools";
+import { QuoteTable } from "./wording";
+
+export interface CompileOptions extends PartOptions {
+  outfile: string;
+  /** Workers and addons. As with `bun compile`, a worker is embedded under its path from `root`, and an addon under its name. */
+  otherEntries?: string[];
+  /** By default, the directory that all entries have in common. */
+  root?: string;
+  assetNaming?: string;
+  /** Let the engine import files that are not in the executable. */
+  allowCodeFromDisk?: boolean;
+  /** Fail instead of using dynamic objects or the engine. */
+  strict?: boolean;
+  /** Write only the static program, as a script that this Bun runs. Implies `strict`. */
+  image?: boolean;
+  /** Collect all along, verify the barriers, and check for uses of what has been freed. */
+  check?: boolean;
+  /** Fail if an object of the program is left to the collector. Strings always are. Implies `strict`. */
+  noCollector?: boolean;
+  /** Prints who owns the objects of a program in parts. */
+  explain?: boolean;
+  /** Compile what is unsupported to a trap instead of failing. */
+  allowTraps?: boolean;
+  /** Let module initialization read `process.env` during the build, as if it were empty. */
+  assumeEnv?: boolean;
+  /** Files and directories that the program reads relative to `import.meta`. */
+  assets?: string[];
+  /** Options of Bun to build in, one word each. Only for a program with the system library. */
+  execArgv?: string[];
+  /** See static_tier/pages.h. */
+  mapByPage?: boolean;
+  /** The path of a signature file. */
+  signatures?: string;
+  without?: string[];
+  /** Keep the low-level IR and the symbols in this directory. */
+  keep?: string;
+  /** Of the bundle, once there is one. */
+  origins?: Origins;
+  /** What the entry is called at run time. */
+  script?: string;
+  /** Starts the build of the engine's program while the rest is being compiled. */
+  /** For the fuzzers, which may stop the build here. */
+  beforeOpening?(reason: string): void;
+  takeEngine?(bundle: Bundle, program: string, order?: string): void;
+}
+
+const ASKS_IF_ENTRY = /\b(require\.main|mainModule|module\.parent|export (async )?(function|const|let) then)\b/;
+const HANDS_ON_PATH = /\((?<!(Require|ToPath|URL|name)\()(new URL\()?import\.meta\.(url|path|filename)\b/;
+const STARTS_GIVEN_FILE = /\bWorker\((?![^,)]*(import\.meta|__filename|["']))/;
+const MAX_CLOSED_SOURCE = 2e6;
+const MAX_INFERRED_SOURCE = 1.5e6;
+
+const padded = (bytes: Buffer, to: number) => Buffer.concat([bytes], Math.ceil(bytes.length / to) * to);
+
+function planOf(inference: Inference, options: CompileOptions) {
+  const { snapshot, instances } = inference;
+  progress(`ran ${snapshot.done.length} statements, ${snapshot.rest.length} are left`);
+  inference.run();
+  progress(`inferred ${instances.size} instances in ${snapshot.work} steps`);
+  return new Plan(inference, { without: options.without ?? [] });
+}
+
+/** Every object has a layout of its own, or there are errors. */
+function planClosed(
+  flat: string,
+  signatures: string,
+  options: CompileOptions,
+  learned: { sharesHashes?: boolean; sharesCopies?: boolean; leavesBytes?: boolean } = {},
+): Plan {
+  const { sharesHashes = false, sharesCopies = false, leavesBytes = false } = learned;
+  const retry = (more: typeof learned) => planClosed(flat, signatures, options, { ...learned, ...more });
+  if (flat.length > MAX_CLOSED_SOURCE && !options.strict && !signatures) throw new Error("a program this large");
+  const snapshot = Snapshot.withMadeFunctions(flat, {
+    assumeEnv: !!options.assumeEnv,
+    signatures,
+    mixed: !options.strict,
+    origins: options.origins,
+    sharesHashes,
+    leavesBytes,
+    script: EMBEDDED + options.script,
+  });
+  const inference = Object.assign(new Inference(snapshot), { sharesCopies });
+  let plan: Plan;
+  try {
+    plan = planOf(inference, options);
+  } catch (error) {
+    if (sharesCopies || !inference.hasTooManyCopies) throw error;
+    return retry({ sharesCopies: true });
+  }
+  if (!sharesHashes && exposesHash(plan)) return retry({ sharesHashes: true });
+  if (options.strict) return plan;
+  plan.errors = obstacles(plan);
+  if (plan.errors.length) return leavesBytes ? retry({ leavesBytes: false }) : plan;
+  return !("leavesBytes" in learned) && onlyPassesFiles(plan) ? retry({ leavesBytes: true }) : plan;
+}
+const openOptions = (flat: string, options: CompileOptions) => ({
+  mixed: true,
+  open: true,
+  origins: options.origins,
+  sharesHashes: SHARES_HASHES.test(flat),
+  script: EMBEDDED + options.script,
+});
+/** The program's own objects are all dynamic, and none of it runs during the build. */
+async function compileInParts(bundle: Bundle, program: string, options: CompileOptions, system?: SystemLibrary) {
+  const again = () =>
+    tryInParts(bundle, program, { ...options, without: [...(options.without ?? []), "overlap"] }, system);
+  return (await tryInParts(bundle, program, options, system)) ?? (await again())!;
+}
+async function tryInParts(bundle: Bundle, program: string, options: CompileOptions, system?: SystemLibrary) {
+  const source = system ? withSystemLibrary(program, system, bundle.cuts) : program;
+  const takeEngine = (engine: string): void => options.takeEngine!(bundle, engine, front.profile?.engineOrder);
+  using front = new Front(source, EMBEDDED + options.script, options, takeEngine, system);
+  if (options.keep) await Bun.write(join(options.keep, "program.js"), source);
+  const linker = new Linker(front);
+  let find: ReturnType<Bundle["origins"]["finder"]> | undefined;
+  function shown(at: number) {
+    const from = (find ??= bundle.origins.finder(source, system?.source.length))(at);
+    return from ? `${from.file}:${from.line}:${from.column}` : "the library";
+  }
+  function withPositions(error: Error): never {
+    throw error.message?.includes("\0") ? new BrokenRule(showPositions(error.message, shown)) : error;
+  }
+  if (!(await linker.collect(bundle.cuts).catch(withPositions)))
+    return void progress("starts again, since the prelude lacks something");
+  const { sealed, record, without } = front.options;
+  const prebuilds = !!sealed && !without?.includes("snapshot");
+  const image = await linker.link(bundle.origins, prebuilds).catch(withPositions);
+  const [engine, { caveats, summary }] = [await front.prelude.result("engine"), await front.prelude.result("code")];
+  for (const line of front.explanation ?? [])
+    console.log(line.map(x => (typeof x === "number" ? shown(x) : x)).join(""));
+  const toPrebuild = prebuilds ? await linker.plan() : undefined;
+  return {
+    ...bundle,
+    image,
+    engine,
+    caveats,
+    summary,
+    toPrebuild,
+    emitter: undefined,
+    inParts: linker.descriptions.size,
+  };
+}
+/** Some objects are dynamic. */
+function planOpen(
+  flat: string,
+  signatures: string,
+  options: CompileOptions,
+  runsNothing = false,
+  changed?: Changes,
+): Plan {
+  try {
+    const snapshot = Snapshot.withMadeFunctions(flat, {
+      assumeEnv: !!options.assumeEnv,
+      signatures,
+      runsNothing,
+      ...openOptions(flat, options),
+    });
+    moveByRule(snapshot, namesForEngine(signatures));
+    // Code behind an error is not reached until that error is gone.
+    for (;;) {
+      const plan = planOf(new OpenInference(snapshot, options.without?.includes("layouts"), changed), options);
+      if (!moveToEngine(plan)) return plan;
+    }
+  } catch (error) {
+    // A long chain of build-time objects overflows the stack.
+    if (runsNothing || !(error instanceof NeedsRunTime || error instanceof RangeError)) throw error;
+    return planOpen(flat, signatures, options, true, (error as NeedsRunTime).changed);
+  }
+}
+function hidePaths({ origins }: Bundle, entry: string, script: string) {
+  const real = realpathSync(entry);
+  origins.show(file => (resolve(file) === real ? script : virtualPath(resolve(file), real)));
+}
+/** For --no-bundle. */
+export async function compileBundle(entry: string, signatures: string, options: CompileOptions) {
+  if (options.strict || namesForEngine(signatures).length)
+    throw new Error("a build in parts can be neither strict nor have aot rules");
+  if (options.without?.some(name => name === "modules" || name === "system"))
+    throw new Error("--no-bundle needs the system library");
+  const bundle = await adopt(entry, { ...options, script: options.script! }, options.prepared?.cuts);
+  if (options.noFunctionSource) hidePaths(bundle, entry, EMBEDDED + options.script);
+  progress(`read ${bundle.source.length} characters`);
+  const system = options.prepared?.system ?? systemLibrary();
+  return { ...(await compileInParts(bundle, bundle.source, options, system)), reason: "it was asked for" };
+}
+export async function compileProgram(entry: string, signatures: string, options: CompileOptions) {
+  let reason = "it was asked for";
+  const [made, script] = [{}, EMBEDDED + options.script];
+  const movesCode = namesForEngine(signatures).length > 0;
+  const wantsParts = options.record || options.profile || options.sealed || options.without?.includes("inference");
+  if (wantsParts && (options.strict || movesCode))
+    throw new Error("a build in parts can be neither strict nor have aot rules");
+  if (options.strict || !(options.without?.includes("closed") || movesCode || wantsParts))
+    try {
+      const bundle = await flatten(entry, false, { ...options, script }, made);
+      options.origins = bundle.origins;
+      return {
+        ...bundle,
+        ...(await compileImage(planClosed(bundle.source, signatures, options), options)),
+        reason: undefined,
+      };
+    } catch (error: any) {
+      if (options.strict || error instanceof BrokenRule || error instanceof ToolFailure) throw error;
+      if (rulesOf(signatures).includes("closed")) throw new BrokenRule(`closed: ${error?.message ?? error}`);
+      reason = String(error?.message ?? error)
+        .replace(/^unsupported: /, "")
+        .split("\n")
+        .slice(0, 2)
+        .join("\n");
+    }
+  options.beforeOpening?.(reason);
+  const bundle = await flatten(entry, true, { ...options, script }, made);
+  options.origins = bundle.origins;
+  if (options.noFunctionSource) hidePaths(bundle, entry, script);
+  // A function that a rule moves to the engine is better off with the engine's modules.
+  const hasModules = !options.without?.includes("modules") && !movesCode;
+  const isLarge = bundle.source.length > MAX_INFERRED_SOURCE && !movesCode && !options.without?.includes("parts");
+  const hasSystem = (wantsParts || isLarge) && hasModules && !options.without?.includes("system");
+  const flat = captureScopesForEval(
+    hasSystem ? withNamespaces(bundle.source) : hasModules ? withCompiledModules(bundle.source) : bundle.source,
+  );
+  progress(`bundled ${flat.length} characters`);
+  if (wantsParts || isLarge)
+    return { ...(await compileInParts(bundle, flat, options, hasSystem ? systemLibrary() : undefined)), reason };
+  const attempt = (runsNothing?: boolean) => compileImage(planOpen(flat, signatures, options, runsNothing), options);
+  try {
+    const image = await attempt(options.without?.includes("snapshot")).catch(error =>
+      error instanceof NeedsRunTime ? attempt(true) : Promise.reject(error),
+    );
+    return { ...bundle, ...image, reason };
+  } catch (error) {
+    if (!(error instanceof TooWide) || movesCode || options.without?.includes("parts")) throw error;
+    return { ...(await compileInParts(bundle, flat, options, undefined)), reason: error.message };
+  }
+}
+
+async function compileImage(plan: Plan, options: CompileOptions) {
+  const { source, open } = plan.inference.snapshot;
+  const check = (errors: [Instr, string][], Failure: new (message: string) => Error = Error) => {
+    const shown = options.strict || open ? errors : errors.slice(0, 1);
+    if (errors.length)
+      throw new Failure([...new Set(shown.map(([i, text]) => `${text}\n  in ${locate(plan, source, i)}`))].join("\n"));
+  };
+  if (!options.allowTraps || !(options.strict || open))
+    check(plan.errors.map(([i, what]) => [i, `unsupported: ${what}`]));
+  progress(`planned ${plan.tags.size} classes`);
+  const ownership = new Ownership(plan);
+  progress("inferred ownership");
+  check(brokenNoHeapContracts(ownership), BrokenRule);
+
+  const emitter = new (open ? OpenEmitter : Emitter)(ownership);
+  emitter.checking = !!options.check;
+  const { text, names, order, data, notes: chains, ...fields } = emitter.program();
+  if (options.noCollector) check(leftToCollector(emitter));
+  progress(`emitted ${names.length} procedures and ${data.length} bytes of data`);
+  if (options.keep) await Bun.write(join(options.keep, "program.ir"), text);
+  const assembling = assembleUnlinked(text);
+  const frames = new FrameTable(source, options.origins!);
+  for (const [position, fn] of [...plan.inference.snapshot.awaits].sort(([a], [b]) => a - b))
+    frames.add(position, [[ownerOf(fn), placeAt(position)]]);
+  const quotes = new QuoteTable();
+  const { code: inferred, starts } = linkProcedures([await assembling], order, (address, note) => {
+    frames.add(
+      address,
+      chains[note].map(n => emitter.frames[n]),
+    );
+    quotes.add(
+      address,
+      chains[note].map(n => emitter.quoted[n]),
+    );
+  });
+  const code = padded(inferred, RUNTIME.SEGMENT);
+  if (options.keep)
+    await writeSymbols(
+      options.keep,
+      order.map(n => [starts[n], names[n]]),
+      code.length,
+    );
+  const positions = new Map(names.map((name, n) => [name, n]));
+  for (const [at, name] of emitter.fixups()) emitter.image.words(at, starts[positions.get(name)!]);
+  const image = imageOf(
+    { ...fields, ...Object.fromEntries(ENTRIES.map((name, n) => [name, starts[n]])) },
+    {
+      data,
+      code,
+      notes: Buffer.alloc(0),
+      quotes: quotes.finish(plan.inference.snapshot.shownSource),
+      frames: frames.finish(),
+    },
+  );
+  const [engine, summary] = [engineSource(plan), summaryOf(emitter)];
+  return { emitter, source, image, engine, summary, caveats: caveats(plan), inParts: undefined };
+}
+
+/** Appends the image to an executable of this Bun, and fills in `embedded` of BunStaticTier.cpp. What it returns does the rest of that. */
+function embed(file: string, image: ImageBytes, hasPayload: boolean, hasOptions: boolean, mapsByPage = false) {
+  if (!hasPayload) copyFileSync(TARGET, file);
+  chmodSync(file, 0o777 & ~process.umask());
+  const executable = readFileSync(file);
+  const name = "bun static tier image:\0\0";
+  const at = executable.indexOf(name);
+  if (at < 0) throw new Error("the executable has no static tier");
+  for (let n = 0, header = executable.readUInt32LE(32); n < executable.readUInt16LE(56); n++, header += 56) {
+    const end = Number(executable.readBigUInt64LE(header + 16) + executable.readBigUInt64LE(header + 40));
+    if (end <= RUNTIME.LARGE_TABLES) continue;
+    rmSync(file);
+    throw new Error(
+      `unsupported: the embedded files are ${Math.ceil((end - RUNTIME.LARGE_TABLES) / 2 ** 20)} MB too large`,
+    );
+  }
+  // Of the code.
+  const alignment = fieldOf(image, "reads") ? HUGE_PAGE : RUNTIME.SEGMENT;
+  const padding = Buffer.alloc(-(executable.length + image[0].length + image[1].length) & (alignment - 1));
+  executable.writeBigUInt64LE(BigInt(executable.length + padding.length), at + name.length);
+  executable[at + name.length + 8] = +hasPayload;
+  executable[at + name.length + 16] = fieldOf(image, "has_system") + +hasOptions;
+  function write(plansReads: number) {
+    const fd = openSync(file, "r+");
+    executable[at + name.length + 24] = plansReads;
+    writeSync(fd, executable.fill(0, at + name.length + 32, at + name.length + 40), at, name.length + 40, at);
+    closeSync(fd);
+  }
+  // Planned reads take hundreds of mappings, and the evaluation of declarations would copy those for each of its processes.
+  write(0);
+  for (const bytes of [padding, ...image]) appendFileSync(file, bytes);
+  return fieldOf(image, "reads") ? () => write(1 + +mapsByPage) : undefined;
+}
+
+/** The path of each of the other entries, by its name in the executable. */
+function embeddedEntries(entry: string, { otherEntries = [], root }: CompileOptions) {
+  const outside = (directory: string) => otherEntries.find(path => relative(directory, path).startsWith("../"));
+  if (root === undefined) for (root = dirname(resolve(entry)); outside(root);) root = dirname(root);
+  if (outside(root)) throw new Error(`"${outside(root)}" is not inside the root`);
+  const nameOf = (path: string) =>
+    path.endsWith(".node") ? basename(path) : relative(root, path).replace(/\.\w+$/, ".js");
+  return new Map(otherEntries.map(path => [nameOf(path), realpathSync(path)]));
+}
+
+function runsAsWorker(entry: string, { origins, cuts }: Bundle) {
+  const text = cuts ? origins.text : readFileSync(entry, "utf8");
+  const { sources, sourcesContent } = origins.map;
+  return asksForThread(text)
+    ? /\bBun\.main\b|\bmeta\.(url|path|filename)\b|\bargv\[1\]/.test(text)
+    : !cuts &&
+        HANDS_ON_PATH.test(text) &&
+        sources.some((path, n) => {
+          const other = (!path.includes("node_modules/") && sourcesContent?.[n]) || "";
+          return STARTS_GIVEN_FILE.test(other) && asksForThread(other);
+        });
+}
+/** Makes "file" an executable of AOT with the engine's program, the workers and the assets. */
+async function buildEngine(
+  file: string,
+  entry: string,
+  bundle: Bundle,
+  program: string,
+  given: CompileOptions & { order?: string; forked?: string[] },
+) {
+  const [{ execArgv = [], script = "" }, others] = [given, embeddedEntries(entry, given)];
+  // Both tiers have to see the same environment, and the static one reads neither file.
+  const environment = [
+    "--no-compile-autoload-dotenv",
+    "--no-compile-autoload-bunfig",
+    "--env=disable",
+    ...(execArgv.length ? [`--compile-exec-argv=${execArgv.join(" ")}`] : []),
+    ...Object.keys(define).map(name => `--define=${name}=${name}`),
+  ];
+  const startsItself = runsAsWorker(entry, bundle);
+  if (startsItself) program = runningInWorkers(program, realpathSync(entry));
+  // frames.h knows the frames of the bridge by this name.
+  const home = resolve(realpathSync(given.keep ?? dirname(file)), `${basename(file)}-static-engine`);
+  const write = async (name: string, contents: string | Blob) => {
+    const path = resolve(home, name);
+    mkdirSync(dirname(path), { recursive: true });
+    return (typeof contents === "string" ? writeFileSync(path, contents) : await Bun.write(path, contents), path);
+  };
+  const files = new Map<string, Blob>(bundle.assets.map(asset => [join(asset.path), asset]));
+  const [workers, names, unwrapped] = [new Map<string, string>(), [] as string[][], [] as string[]];
+  function pathsOf(path: string) {
+    // Only a program that has paths of the build can ask by one.
+    const near = [realpathSync(entry), path, dirname(path)].map(dirname).filter(place => place !== "/");
+    const knowsPath = near.some(place => bundle.source.includes(`"${place}`));
+    return [virtualPath(path, realpathSync(entry)), ...(knowsPath ? [path] : [])];
+  }
+  for (const [n, path] of bundle.workers.entries()) {
+    // Most are imported by a file that has their name.
+    const code = readFileSync(path, "utf8");
+    const isEntry = ASKS_IF_ENTRY.test(code);
+    isEntry ? unwrapped.push(path) : workers.set(workerName(n), path);
+    const name = EMBEDDED + workerName(n);
+    const keys = [name, ...pathsOf(path)];
+    for (const [name, asset] of files)
+      if (extname(name) === extname(path) && (await asset.text()) === code) keys.push(EMBEDDED + name);
+    for (const key of keys) names.push([key, isEntry ? relative(home, path) : name]);
+  }
+  for (const [name, path] of others) name.endsWith(".node") ? files.set(name, Bun.file(path)) : workers.set(name, path);
+  let assets = `const __addons = new Map(), __workers = new Map(${JSON.stringify(names)});\n`;
+  const forks = new Map<string, string>();
+  if (given.forked) {
+    for (const key of pathsOf(realpathSync(entry))) forks.set(key, EMBEDDED + script);
+    // Each has to be the main module of its process.
+    for (const path of [...given.forked, ...others.values().filter(path => CODE_FILE.test(path))]) {
+      if (!unwrapped.includes(path)) unwrapped.push(path);
+      const fromEntry = join(EMBEDDED, relative(dirname(realpathSync(entry)), path));
+      for (const key of [...pathsOf(path), fromEntry]) forks.getOrInsert(key, virtualPath(path, join(home, script)));
+    }
+    for (const [key, name] of [...forks]) for (const other of otherSpellings(key)) forks.getOrInsert(other, name);
+  }
+  assets += `const __forks = new Map(${JSON.stringify([...forks])}), __processes = ${forks.size && 'require("node:child_process")'};\n`;
+  // The entry brings them along under the same names.
+  if ((startsItself || bundle.workers.includes(realpathSync(entry))) && given.assetNaming === "[name].[ext]")
+    for (const name of files.keys()) if (!name.endsWith(".node")) files.delete(name);
+  const [imports, copies]: string[][] = [[], []];
+  // All at once, since this thread may be too busy for many turns.
+  const paths = await Promise.all(Array.from(files, ([name, contents]) => write(name, contents)));
+  for (const [n, name] of [...files.keys()].entries()) {
+    const path = paths[n];
+    if (name.endsWith(".node"))
+      assets += `__addons.set(${JSON.stringify(EMBEDDED + name)}, () => require(${JSON.stringify(path)}));\n`;
+    else {
+      imports.push(`import asset${n} from ${JSON.stringify(path)} with { type: "file" };\nBun.file(asset${n});\n`);
+      copies.push(`--asset=${path}`);
+    }
+  }
+  // Static code has one thread, so the engine runs the workers.
+  const entries = await Promise.all([
+    write(script, `// @ts-nocheck\n${assets}${imports.join("")}${program}`),
+    ...[...workers].map(([name, path]) => write(name, `import ${JSON.stringify(path)};`)),
+  ]);
+  const data = new Map(bundle.data);
+  for (const path of given.assets?.map(path => realpathSync(path)) ?? [])
+    for (const name of statSync(path).isFile() ? [""] : new Bun.Glob("**").scanSync(path))
+      data.set(join(path, name), true);
+  const roots = new Set<string>();
+  for (const [path, hasContents] of data) {
+    const name = virtualPath(path, realpathSync(entry)).slice(EMBEDDED.length);
+    if (name === script) continue;
+    await write(name, hasContents ? Bun.file(path) : "");
+    roots.add(`--asset=${join(home, name.split("/")[0])}`);
+  }
+  // A worker may also start from an asset.
+  const hasOtherCode =
+    workers.size || unwrapped.length || startsItself || files.keys().some(name => extname(name) === extname(script));
+  const ordering: string[] = [];
+  if (!given.without?.includes("order")) {
+    if (given.record) ordering.push("--aot-record-order");
+    else if (given.order) ordering.push(`--aot-order=${await write("static-engine.order", given.order)}`);
+  }
+  const build = (...naming: string[]) =>
+    runBun(
+      [
+        "compile",
+        "--no-script",
+        ...(unwrapped.length ? [`--root=${home}`] : []),
+        ...(hasOtherCode ? [] : [`--loader=${extname(script)}:js`]),
+        ...environment,
+        ...(given.noFunctionSource ? ["--no-compile-function-source"] : []),
+        ...(given.allowCodeFromDisk ? ["--aot-allow-code-from-disk"] : []),
+        ...ordering,
+        ...naming,
+        ...roots,
+        ...entries,
+        ...unwrapped,
+        "--outfile",
+        file,
+      ],
+      undefined,
+      given.noFunctionSource ? dirname(home) : undefined,
+      TARGET,
+      { BUN_STATIC_KEEPS_RUNTIME: "1" },
+    );
+  progress("starts on the engine");
+  // The files above have their names already, but two assets of workers may need their hashes.
+  await build("--asset-naming=[name].[ext]").catch(async error => {
+    if (!error.message.includes("TS100054")) throw error;
+    await write(script, `// @ts-nocheck\n${assets}${program}`);
+    await build(...copies, ...(given.assetNaming ? [`--asset-naming=${given.assetNaming}`] : []));
+  });
+  progress("has the engine");
+  return startsItself;
+}
+
+export const compile = (entry: string, options: CompileOptions) =>
+  makeExecutable(entry, options, options.noBundle ? compileBundle : compileProgram);
+export async function makeExecutable(entry: string, given: CompileOptions, makeImage: typeof compileProgram) {
+  const outfile = resolve(given.outfile);
+  if (resolve(entry) === outfile) throw new Error(`the output would overwrite "${entry}"`);
+  if (statSync(outfile, { throwIfNoEntry: false })?.isFile() === false)
+    throw new Error(`"${outfile}" is not a regular file`);
+  const others = embeddedEntries(entry, given);
+  const { execArgv = [] } = given;
+  for (const word of execArgv)
+    if (/\s/.test(word) || !OPTIONS.includes(word.split("=")[0])) throw new Error(`static code would ignore ${word}`);
+  const imageOnly = given.image;
+  const strict = !!(given.strict || imageOnly || given.noCollector);
+  const signatures = given.signatures === undefined ? "" : await Bun.file(given.signatures).text();
+  // As in AOT, unless the engine's program cannot have that name.
+  const own = basename(realpathSync(entry));
+  const isFree = /\.[cm]?[jt]sx?$/.test(own) && !others.has(own.replace(/\w+$/, "js"));
+  const script = isFree ? own : `${basename(outfile)}.mjs`;
+  // The previous output may be running, and has its file mapped.
+  mkdirSync(dirname(outfile), { recursive: true });
+  const directory = mkdtempSync(`${outfile}.`);
+  const file = join(directory, basename(outfile));
+  /** The latest build. An early guess at the program may have been wrong. */
+  let engine: { program: string; order?: string; done: Promise<boolean> } | undefined;
+  let forked: string[] | undefined;
+  function takeEngine(bundle: Bundle, program: string, order = engine?.order) {
+    if (program === engine?.program) return;
+    const done = Promise.allSettled([engine?.done]).then(async () => {
+      if (!given.noBundle) forked ??= await forkedBy(realpathSync(entry), bundle);
+      return buildEngine(file, entry, bundle, program, { ...given, script, order, forked });
+    });
+    (engine = { program, order, done }).done.catch(() => {});
+  }
+  try {
+    const result = await makeImage(resolve(entry), signatures, {
+      ...given,
+      strict,
+      script,
+      takeEngine,
+      rules: signatures,
+    });
+    if (execArgv.length && !fieldOf(result.image, "has_system"))
+      throw new Error("--exec-argv needs the system library, which --without inference gives");
+    if (given.noFunctionSource && result.inParts === undefined)
+      throw new Error("--no-function-source needs a build in parts, which --without inference gives");
+    if (result.engine) takeEngine(result, result.engine);
+    const startsItself = await engine?.done;
+    let finish;
+    if (imageOnly) {
+      result.image[0].write(`#!/bin/sh\nexec '${TARGET.replaceAll("'", "'\\''")}' --static-tier "$0" "$@"\n`);
+      writeFileSync(file, Buffer.concat(result.image), { mode: 0o777 });
+    } else finish = embed(file, result.image, !!result.engine, execArgv.length > 0, given.mapByPage);
+    if ("toPrebuild" in result && result.toPrebuild) {
+      progress("wrote the executable");
+      await prebuild(
+        file,
+        result.image.reduce((size, bytes) => size + bytes.length, 0),
+        result.toPrebuild,
+        { ...given, verify: given.verify || !!given.record },
+      );
+      progress("evaluated the declarations");
+    }
+    finish?.();
+    renameSync(file, outfile);
+    const workers = startsItself ? [...new Set([...result.workers, realpathSync(entry)])] : result.workers;
+    return { ...result, workers, forked: forked?.filter(path => !workers.includes(path)) ?? [] };
+  } finally {
+    await Promise.allSettled([engine?.done]);
+    rmSync(directory, { recursive: true, force: true });
+  }
+}

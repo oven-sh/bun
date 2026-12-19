@@ -1,0 +1,141 @@
+// Differences from Bun that ordinary programs could run into.
+
+import { describe, expect, test } from "bun:test";
+import { join } from "node:path";
+import { CALLERS, DETOURS, OWNERS, PLACES, programOf } from "./fuzzers/modules/detours";
+import { together } from "./fuzzers/modules/states";
+import { run, scratch } from "./fuzzers/parts/batch";
+import { hasTier } from "./tier";
+
+const SEALED = ["--without", "inference", "--sealed"];
+const MODES = { inferred: [], sealed: SEALED };
+
+/** In little time, with Bun or with "out". The first file is the entry. */
+async function agrees(given: string | Record<string, unknown>, flags = SEALED, out?: string) {
+  using directory = scratch();
+  const files =
+    typeof given === "string" ? { "main.mjs": "const zero = Math.min(process.argv.length, 0);\n" + given } : given;
+  for (const [name, text] of Object.entries(files)) await Bun.write(directory.file(name), String(text));
+  let [source, exe] = [Object.keys(files)[0], "exe"].map(directory.file);
+  if (flags.includes("--no-bundle")) {
+    const { outputs } = await Bun.build({ entrypoints: [source], target: "bun" });
+    await Bun.write((source = directory.file("bundle.js")), outputs[0]);
+  }
+  const expected = out ? { out, errors: "", code: 0 } : await run([process.execPath, source], {}, 60);
+  expect(expected).toMatchObject({ code: 0 });
+  expect(
+    await run([process.execPath, join(import.meta.dir, "../cli.ts"), source, "-o", exe, ...flags], {}, 600),
+  ).toMatchObject({ code: 0 });
+  expect(await run([exe], {}, 10)).toEqual(expected);
+}
+const check = (name: string, ...args: Parameters<typeof agrees>) =>
+  test.concurrent.skipIf(!hasTier)(name, () => agrees(...args), 900_000);
+
+const cases = PLACES.flatMap((place, k) => [
+  ...OWNERS.map((owner, n) => programOf(owner, [], CALLERS[(n + k) % CALLERS.length], place)),
+  ...DETOURS.map((detour, n) => programOf(OWNERS[(n + k) % 6], [detour], CALLERS[n % CALLERS.length], place)),
+]);
+for (const records of ["--with", "--without"])
+  check("a declaration waits for a store by a detour, " + records + " records", together(cases).join!(cases), [
+    "--sealed",
+    "--no-bundle",
+    records,
+    "records",
+  ]);
+check("it does in a single file", programOf(OWNERS[1], [DETOURS[12]], CALLERS[2], "alone"));
+
+check(
+  "it does if an earlier module calls the same function",
+  {
+    "main.mjs": `async function main() { const { load, seen } = await import("./late.mjs"); load(); console.log(seen); } main();`,
+    "late.mjs": `const all = []; export function load() { all.push(process.argv.length); } export const done = load(), seen = all.join();`,
+  },
+  ["--sealed", "--no-bundle"],
+);
+
+check("a CommonJS file that has thrown starts afresh", {
+  "main.cjs": `
+    globalThis.readers = [];
+    for (let n = 0; n < 2 + process.argv.length; n++) try { console.log(require("./late.cjs").round); } catch (error) { console.log(error.message); }
+    console.log(readers.map(read => read()), new Set(readers).size);`,
+  "late.cjs": `
+    const round = readers.push(read);
+    function read() { return round; }
+    Object.defineProperty(read, "round", { value: round });
+    if (round < 3) throw new Error("not yet");
+    module.exports = read;`,
+});
+
+check(
+  "a sealed program has resources at its top level",
+  `const open = name => (console.log("open", name), { name, [Symbol.dispose]: () => console.log("close", name) });
+  const before = ["kept"].concat();
+  using first = open("first" + zero);
+  before.push(first.name);
+  await using second = open(later());
+  function later() { return before.join(); }
+  console.log(second.name);`,
+);
+
+describe.each(Object.entries(MODES))("%s", (_, flags) => {
+  check(
+    "an import that nothing uses still decides when the first tick runs",
+    {
+      "main.mjs": `import { readFileSync } from "node:fs";
+        import { log } from "./log.mjs";
+        setTimeout(async () => { await 0; Promise.resolve("job").then(log); process.nextTick(log, "tick"); }, 1);`,
+      "log.mjs": "export const log = text => console.log(text);",
+    },
+    flags,
+  );
+  check(
+    "await using takes as many ticks as in Bun",
+    `let tick = zero, log;
+    const note = fails => { log.push(tick); if (fails) throw 1; };
+    const [sync, failing] = [0, 1].map(fails => ({ [Symbol.dispose]: () => note(fails) }));
+    const all = [null, sync, failing, ...[0, 1].flatMap(fails => [() => note(fails), async () => note(fails)]).map(f => ({ [Symbol.asyncDispose]: f }))];
+    for (const f of [
+      async (a, b, fails) => { await using x = a; note(fails); },
+      async (a, b, fails) => { await using x = a, y = b; return note(fails); },
+      async (a, b, fails) => { await using x = a; using y = sync; await using z = b; note(fails); },
+      async (a, b, fails) => { using w = failing; await using x = a; if (fails) return; await using y = null, z = b; },
+      async (a, b, fails) => { await using x = a; { await using y = b; note(fails); }},
+      async (a, b, fails) => { for (await using x of [a, b]) { await using y = b, z = null; if (fails) break; } },
+      async (a, b, fails) => { for (const r of [a, b]) { await using x = r, y = r; if (fails) continue; } },
+    ])
+      for (const a of all) for (const b of all) for (const fails of [0, 1]) {
+        log = [];
+        f(a, b, fails).then(() => note(), () => log.push(-tick));
+        for (tick = 0; tick < 12; tick++) await 0;
+        console.log(log.join());
+      }`,
+    flags,
+  );
+  check(
+    "splice near the front of a long array takes constant time",
+    `const many = length => Array.from({ length: length + zero }, (_, n) => ({ n }));
+    let wrong = 0;
+    for (const [at, count] of [[0, 1], [2, 3]]) {
+      const queue = many(3e6);
+      for (let n = at; queue.length > at; n += count) wrong += queue.splice(at, count)[0].n !== n;
+      console.log(queue.map(item => item.n).join());
+    }
+    for (const length of [2 ** 20 - 1, 2 ** 20]) {
+      const queue = many(length);
+      for (let n = 0; n < 3e6; n++) (wrong += queue.splice(0, 1)[0].n !== n), queue.push({ n: length + n });
+    }
+    console.log(wrong);`,
+    flags,
+    "\n0,1\n0\n",
+  );
+  check(
+    "replace uses up a text from either end in linear time",
+    String.raw`for (const line of ["some word\n", "some w€rd\n"]) for (const target of [/^.*\n/, line, /some w.rd\n$/]) {
+      let count = 0;
+      for (let s = line.repeat(4e5 + zero); s; count++) s = s.replace(target, "");
+      console.log(count);
+    }`,
+    flags,
+    "400000\n".repeat(6),
+  );
+});

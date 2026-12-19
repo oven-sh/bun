@@ -132,6 +132,11 @@ extern "C" bool Bun__ANSI__next(BunANSIIterator* it)
     it->cursor = slice_end - it->input;
     return true;
 }
+std::optional<WTF::String> stripANSIFrom(WTF::StringView text)
+{
+    return text.is8Bit() ? stripANSI<Latin1Character>(text.span8()) : stripANSI<UChar>(text.span16());
+}
+
 JSC_DEFINE_HOST_FUNCTION(jsFunctionBunStripANSI, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
     auto& vm = globalObject->vm();

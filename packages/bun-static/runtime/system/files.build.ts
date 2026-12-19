@@ -1,0 +1,44 @@
+import { getSystemErrorMap } from "node:util";
+import type { Area } from "../../src/system";
+
+const constants = (process as any).binding("constants");
+const errors = getSystemErrorMap();
+
+export const data: Area["data"] = {
+  systemErrors: `\n${[...errors].map(([errno, words]) => `${errno} ${words.join(" ")}\n`).join("")}`,
+  otherErrors: Object.fromEntries(
+    Object.entries<number>(constants.os.errno).flatMap(([name, n]) => (errors.has(-n) ? [] : [[n, name]])),
+  ),
+  constantsOfSystem: constants.os,
+  fileConstants: constants.fs,
+  /** With these or O_PATH, opening a pipe does not wait. */
+  promptFlags: constants.fs.O_NONBLOCK | constants.fs.O_DIRECTORY | 0o10000000,
+  zlibConstants: constants.zlib,
+};
+
+export const compiles = ["node:fs", "node:fs/promises", "node:zlib"];
+
+export const patches: Area["patches"] = {
+  "node:fs": [
+    [/(fs\.\w+Sync)\.bind\(fs\)/g, "$1"],
+    [/^setName\(\w+(?<!Sync), .*/gm, ""],
+    [/\$ERR_DIR_CLOSED\(\)/g, `require("./errors").codedError(Error, "ERR_DIR_CLOSED", "Directory handle was closed")`],
+  ],
+  "node:fs/promises": [
+    ["$createFIFO()", "[]"],
+    [/new FinalizationRegistry/g, `new (require("./files").HandleRegistry)`],
+    ["Bun.file(fd).writer()", `require("./files").appenderTo(fd)`],
+    [/\$data: private_symbols\s*\};/, `};\nObject.defineProperty(exports, "$$data", { value: private_symbols });`],
+  ],
+  "internal/fs/cp-sync": [[/\$(ERR_FS_\w+)\(/g, `require("./errors").codedError(Error, "$1", `]],
+  "node:zlib": [
+    [/\$requireMap.*\?\? /, ""],
+    [/require\("internal\/zip"\)/g, `$$inEngine("node:zlib")`],
+    ["Buffer.copyBytesFrom(buffer, offset, have)", "Buffer.from(buffer.subarray(offset, offset + have))"],
+    [
+      /\$ERR_BUFFER_TOO_LARGE\((\w+)\)/g,
+      `require("./errors").codedError(RangeError, "ERR_BUFFER_TOO_LARGE", "Cannot create a Buffer larger than " + $1 + " bytes")`,
+    ],
+    ["!input.buffer.resizable && ", ""],
+  ],
+};

@@ -2780,7 +2780,7 @@ impl Drop for NodeHTTPResponse {
 
 bitflags! {
     /// DISPATCH_* in src/js/node/_http_server.ts.
-    struct Dispatch: u32 {
+    pub(crate) struct Dispatch: u32 {
         const CONNECTION_CLOSE      = 1 << 0;
         const CONNECTION_UPGRADE    = 1 << 1;
         const HAS_UPGRADE           = 1 << 2;
@@ -2813,7 +2813,9 @@ fn expects_continue(value: &[u8]) -> bool {
 }
 
 /// The bytes for `raw_request_headers`, and what the dispatcher asks of them.
-fn capture_headers(request: &bun_http1::request::Request<'_>) -> (CapturedHeaders, Dispatch) {
+pub(crate) fn capture_headers(
+    request: &bun_http1::request::Request<'_>,
+) -> (CapturedHeaders, Dispatch) {
     let mut bits = Dispatch::empty();
     if request.asks_to_close() || request.ends_connection() {
         bits |= Dispatch::CONNECTION_CLOSE;

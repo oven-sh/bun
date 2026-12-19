@@ -3354,6 +3354,7 @@ pub mod formatter {
             // `Proxy { target: ..., handlers: ... }` — this is default off so
             // it is not used.
             loop {
+                target = target.likeness(self.global_this)?;
                 let tag = Tag::get(target, self.global_this)?;
                 if !matches!(tag.tag.tag(), Tag::Proxy) {
                     return self.format::<C>(tag, writer_, target, self.global_this);
@@ -5368,11 +5369,17 @@ pub mod formatter {
             value: JSValue,
             global_this: &'a JSGlobalObject,
         ) -> JsResult<()> {
+            let likeness = value.likeness(global_this)?;
+            let result = if likeness == value {
+                result
+            } else {
+                Tag::get(likeness, global_this)?
+            };
             if let TagPayload::CustomFormattedObject(obj) = result.tag {
                 self.custom_formatted_object = obj;
             }
             SetForScope::new(self, |f| &mut f.global_this, global_this)
-                .print_as::<ENABLE_ANSI_COLORS>(result.tag.tag(), writer, value, result.cell)
+                .print_as::<ENABLE_ANSI_COLORS>(result.tag.tag(), writer, likeness, result.cell)
         }
 
         /// Format a single value into `writer`, propagating a JS exception

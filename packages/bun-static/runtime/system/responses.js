@@ -1,0 +1,374 @@
+// The handle that a request and its response share. It follows NodeHTTPResponse.rs, NodeHTTP.cpp and HttpResponse.h of bun-uws.
+
+const [CLOSED, COMPLETED, ENDED, IN_LISTENER, CURRENT, HOLDS, THREW] = [1, 2, 4, 8, 16, 64, 256];
+const DONE = CLOSED | COMPLETED | ENDED;
+const [NO_BODY, BODY_PENDING, BODY_DONE, BODY_ABORTED] = [0, 2, 4, 8];
+const [PLAIN, READ_PARSED] = [0, 3];
+/** The AUTO_HEADER bits of the module, and the framing above them. */
+const [DATE, KEEP_ALIVE, CLOSE, TIMEOUT, ENCODING] = [1, 2, 4, 8, 16];
+const [UNDECIDED, CHUNKED, UNTIL_CLOSE, NOTHING, COUNTED] = [0, 1, 2, 3, 4];
+/** A chunk of up to this many bytes is kept as a string in Latin-1. */
+const MAX_SHORT = 16 * 1024;
+const STATUS_TEXTS = { ...$data.statusTexts, 101: "Switching protocols", 306: "Switch Proxy", 509: "" };
+
+/** As native code calls back. Returns false if that has thrown. */
+function guarded(context, f, a, b, c) {
+  const outer = $sys.context();
+  try {
+    return ($sys.setContext(context), f(a, b, c), true);
+  } catch (error) {
+    return ($prelude.report(error), false);
+  } finally {
+    $sys.setContext(outer);
+  }
+}
+const inContext = f => f && { f, context: $sys.context() };
+const codedError = (code, message, Class = Error) => Object.assign(new Class(message), { code });
+/** The low byte of another character may be a line feed. */
+const narrowed = text => (/[^\0-\xff]/.test(text) ? text.replace(/[^\0-\xff]/g, "?") : text);
+
+const [Time, { toUTCString }] = [Date, Date.prototype];
+let [dateSecond, dateLine] = [0, ""];
+function currentDateLine() {
+  const second = Math.floor($prelude.clock(0) / 1000);
+  if (second !== dateSecond)
+    [dateSecond, dateLine] = [second, `Date: ${toUTCString.call(new Time(second * 1000))}\r\n`];
+  return dateLine;
+}
+
+function dataOf(chunk, encoding) {
+  if (chunk == null) return "";
+  if (typeof chunk !== "string" && !ArrayBuffer.isView(chunk)) {
+    const { isAnyArrayBuffer, isStringObject } = require("node:util/types");
+    if (isStringObject(chunk)) chunk = `${chunk}`;
+    else if (isAnyArrayBuffer(chunk)) chunk = new Uint8Array(chunk);
+    else throw $ERR_INVALID_ARG_TYPE("chunk", ["string", "Buffer", "Uint8Array"], chunk);
+  }
+  if (!encoding || encoding === "buffer") encoding = "utf8";
+  else if (!Buffer.isEncoding(encoding)) throw $ERR_UNKNOWN_ENCODING(encoding);
+  const isText = typeof chunk === "string";
+  if (isText && encoding === "utf8" && chunk.length <= MAX_SHORT && Buffer.byteLength(chunk) === chunk.length)
+    return chunk;
+  const bytes = isText ? Buffer.from(chunk, encoding) : chunk.byteLength ? require("./contexts").ownBytes(chunk) : "";
+  return bytes.length > MAX_SHORT || bytes === "" ? bytes : Buffer.prototype.toString.call(bytes, "latin1");
+}
+
+class NodeHTTPResponse {
+  #connection;
+  #flags;
+  #isAncient;
+  #isLast;
+  #fields;
+  #requestTrailers;
+  #body;
+  #ondata;
+  /** What has got the last bytes of a body also gets its end. */
+  #onend;
+  #onwritable;
+  #onabort;
+  #awaitsDrain = false;
+  #isAwaited = false;
+
+  #hasHead = false;
+  /** The head, until the body decides its last lines. */
+  #head = "";
+  #framing = UNDECIDED;
+  #hasEncoding = false;
+  #trailers = "";
+  #written = 0;
+  /** The output of one that waits for those before it. */
+  #held;
+  #heldSize = 0;
+
+  constructor(connection, fields, hasBody, isAncient, isLast, waits) {
+    [this.#connection, this.#fields, this.#isAncient, this.#isLast] = [connection, fields, isAncient, isLast];
+    [this.#flags, this.#body] = [waits ? HOLDS : CURRENT, hasBody ? BODY_PENDING : NO_BODY];
+  }
+
+  // For the connection
+
+  /** As on_node_http_request. The listener returns this in the place of a promise, and calls "settle". */
+  dispatch(context, listener) {
+    this.#flags |= IN_LISTENER;
+    const returned = guarded(context, () => (this.#isAwaited = !!listener()));
+    this.#flags &= ~IN_LISTENER;
+    if (!returned) this.#afterThrow();
+    if (!this.#isAwaited) this.#stopUnreadBody();
+    $prelude.runJobs();
+  }
+  #afterThrow() {
+    if (!(this.#flags & CURRENT)) return void (this.#flags |= THREW);
+    if (this.#flags & ENDED) return;
+    if (!(this.flags & DONE)) {
+      const framing = this.#isAncient ? "" : "Transfer-Encoding: chunked\r\n";
+      if (!this.#hasHead && !this.#connection.unsent)
+        this.#put(
+          `HTTP/1.1 200 OK\r\n${currentDateLine()}${framing}Connection: close\r\n\r\n`,
+          "",
+          framing && "0\r\n\r\n",
+        );
+      this.#connection.finishResponse(true);
+    }
+    this.#complete(ENDED);
+  }
+  /** The response has emitted "close". */
+  settle() {
+    if ((this.#stopUnreadBody(), this.flags & (CLOSED | COMPLETED))) return;
+    queueMicrotask(() => {
+      if (this.flags & (CLOSED | COMPLETED)) return;
+      if (this.#flags & CURRENT) this.#leaveBody(BODY_DONE);
+      if ((this.#flags & (CURRENT | ENDED)) === CURRENT) {
+        if (!this.#hasHead) this.#put(`HTTP/1.1 200 OK\r\n${currentDateLine()}\r\n`, "", "");
+        // Unlike in Bun, no other response follows one without an end.
+        this.#connection.finishResponse(true);
+      }
+      this.#complete(0);
+    });
+  }
+  #complete(flags) {
+    this.#flags |= flags | COMPLETED;
+    [this.#awaitsDrain, this.#held, this.#onabort] = [false, undefined, undefined];
+    this.#connection?.updateHold();
+  }
+  #stopUnreadBody() {
+    if (this.#flags & ENDED && !this.#ondata) this.#leaveBody(BODY_DONE);
+  }
+  #leaveBody(state) {
+    if (this.#body !== BODY_PENDING) return;
+    this.#body = state;
+    if (!this.#onend) (this.#connection?.setReader(this, false), this.#connection?.updateHold());
+  }
+  onBody(bytes, isLast) {
+    const callback = this.#ondata;
+    if (isLast) this.#onend = callback;
+    if (callback) (guarded(callback.context, callback.f, bytes, false, PLAIN), $prelude.runJobs());
+  }
+  onBodyEnd(trailers) {
+    const callback = this.#onend ?? this.#ondata;
+    if (trailers?.length) this.#requestTrailers = trailers;
+    if (this.#body === BODY_PENDING) this.#body = BODY_DONE;
+    if (callback) guarded(callback.context, callback.f, undefined, true, PLAIN);
+    this.#onend = this.#ondata = undefined;
+  }
+  onReadParsed() {
+    const callback = !(this.#flags & CLOSED) && this.#ondata;
+    if (callback) (guarded(callback.context, callback.f, undefined, false, READ_PARSED), $prelude.runJobs());
+  }
+  get awaitsDrain() {
+    return this.#awaitsDrain;
+  }
+  onDrain() {
+    if (!this.#awaitsDrain || this.#flags & CLOSED) return;
+    const callback = this.#onwritable;
+    [this.#awaitsDrain, this.#onwritable] = [false, undefined];
+    if (this.#flags & ENDED) this.#complete(0);
+    if (callback) (guarded(callback.context, callback.f, 0), $prelude.runJobs());
+  }
+  onClosed() {
+    this.#flags |= CLOSED;
+    this.#leaveBody(BODY_ABORTED);
+  }
+  /** Whatever it writes from now on would be part of another response. */
+  release() {
+    if (!(this.#flags & COMPLETED)) this.onClosed();
+    if (this.#flags & ENDED) this.#complete(0);
+    this.#flags &= ~CURRENT;
+    this.#connection = this.#held = this.#ondata = this.#onwritable = this.#onabort = undefined;
+  }
+
+  // The request
+
+  get hasBody() {
+    return this.#body;
+  }
+  get ondata() {
+    return this.#ondata?.f;
+  }
+  set ondata(f) {
+    this.#ondata = this.#body === BODY_PENDING ? inContext(f) : undefined;
+    this.#ondata ? this.#connection?.setReader(this, true) : this.#leaveBody(BODY_DONE);
+  }
+  /** The module does nothing when it is called. */
+  get onabort() {
+    return this.#onabort;
+  }
+  set onabort(f) {
+    this.#onabort = f;
+  }
+  pause() {
+    if (!(this.#flags & DONE) || this.#body === BODY_PENDING) this.#connection?.pauseBody(true);
+  }
+  resume() {
+    this.#connection?.pauseBody(false);
+  }
+  notifyWhenReadParsed() {
+    return !!this.#connection?.notifyWhenReadParsed();
+  }
+  takeRawHeaders() {
+    const fields = this.#fields;
+    return ((this.#fields = undefined), fields);
+  }
+  /** The module joins fields of the same name itself. */
+  headersObject() {
+    const [fields, headers] = [this.#fields, {}];
+    if (!fields?.length) return;
+    for (let n = 0; n < fields.length; n += 2) {
+      const name = fields[n].toLowerCase();
+      if (name in headers || name === "set-cookie") return;
+      headers[name] = fields[n + 1];
+    }
+    return headers;
+  }
+  takeRequestTrailers() {
+    const fields = this.#requestTrailers;
+    return ((this.#requestTrailers = undefined), fields);
+  }
+
+  // The response
+
+  get flags() {
+    return this.#flags & DONE || !this.#connection?.isClosing ? this.#flags : this.#flags | CLOSED;
+  }
+  get finished() {
+    return !!(this.#flags & COMPLETED);
+  }
+  get bufferedAmount() {
+    return this.#flags & (CLOSED | COMPLETED) ? 0 : this.#flags & HOLDS ? this.#heldSize : this.#connection.unsent;
+  }
+  get onwritable() {
+    return this.#flags & DONE ? undefined : this.#onwritable?.f;
+  }
+  set onwritable(f) {
+    this.#onwritable = this.#flags & (CLOSED | COMPLETED) ? undefined : inContext(f);
+    if (this.#onwritable && this.#flags & CURRENT && this.#connection.unsent) this.#awaitsDrain = true;
+  }
+  #put(before, data, after) {
+    if (this.#flags & CURRENT) return this.#connection.send(before, data, after);
+    (this.#held ??= []).push([before, typeof data === "string" ? data : Buffer.from(data), after]);
+    this.#heldSize += data.length;
+  }
+  writeContinue() {
+    this.writeInformational("HTTP/1.1 100 Continue\r\n\r\n");
+  }
+  writeInformational(chunk, encoding) {
+    const data = dataOf(chunk, Buffer.isEncoding(encoding) && encoding);
+    if (!(this.flags & DONE)) (this.#put("", data, ""), this.#connection.uncork());
+  }
+  setTrailers(text) {
+    if (!(this.flags & DONE)) this.#heldSize += (this.#trailers = narrowed(`${text}`)).length;
+  }
+  writeHead(code = 200, message, fields, bits, seconds) {
+    [code, message] = [code & 65535, message == null ? "" : narrowed(`${message}`)];
+    let [lines, hasLength, hasEncoding] = ["", false, false];
+    for (let n = 0; n + 1 < fields.length; n += 2) {
+      const name = `${fields[n]}`;
+      hasLength ||= name.length === 14 && name.toLowerCase() === "content-length";
+      hasEncoding ||= name.length === 17 && name.toLowerCase() === "transfer-encoding";
+      lines += `${name}: ${fields[n + 1]}\r\n`;
+    }
+    if (this.#flags & (COMPLETED | ENDED)) throw codedError("ERR_STREAM_ALREADY_FINISHED", "Stream is already ended");
+    if (this.flags & CLOSED) return;
+    if (this.#hasHead) throw codedError("ERR_HTTP_HEADERS_SENT", "Stream already started");
+    if (/[\0-\b\n-\x1f\x7f]/.test(message))
+      throw codedError("ERR_INVALID_CHAR", "Invalid character in statusMessage", TypeError);
+
+    let head = `HTTP/1.1 ${code} ${message || STATUS_TEXTS[code] || "HM"}\r\n${narrowed(lines)}`;
+    if (bits & DATE) head += currentDateLine();
+    if (bits & (KEEP_ALIVE | CLOSE)) head += bits & KEEP_ALIVE ? "Connection: keep-alive\r\n" : "Connection: close\r\n";
+    if (bits & TIMEOUT) head += `Keep-Alive: timeout=${seconds}\r\n`;
+    if (bits & ENCODING) head += "Transfer-Encoding: chunked\r\n";
+    this.#framing = (bits >> 5) & 3 || (code < 200 || code === 204 ? NOTHING : hasLength ? COUNTED : UNDECIDED);
+    [this.#hasHead, this.#head, this.#hasEncoding] = [true, head, hasEncoding];
+    this.#heldSize += head.length;
+  }
+  /** As terminateHeaders. The length is that of the whole body, or -1. */
+  #takeHead(length) {
+    if (!this.#hasHead) this.writeHead(200, "", [], DATE | (this.#isLast ? CLOSE : 0));
+    const head = this.#head;
+    this.#head = "";
+    if (!head || this.#framing !== UNDECIDED) return head && `${head}\r\n`;
+    if (length >= 0 && !this.#hasEncoding && (this.#isAncient || !this.#trailers))
+      return ((this.#framing = COUNTED), `${head}Content-Length: ${length}\r\n\r\n`);
+    this.#framing = this.#isAncient ? UNTIL_CLOSE : CHUNKED;
+    return this.#isAncient || this.#hasEncoding ? `${head}\r\n` : `${head}Transfer-Encoding: chunked\r\n\r\n`;
+  }
+  flushHeaders() {
+    if (!(this.flags & DONE)) (this.#put(this.#takeHead(-1), "", ""), this.#connection.uncork());
+  }
+  #checkLength({ length }, strictLength, isEnd) {
+    if (strictLength === undefined) return;
+    const [actual, expected] = [this.#written + length, Math.max(Math.trunc(strictLength) || 0, 0)];
+    if (isEnd ? actual !== expected : actual > expected)
+      throw codedError(
+        "ERR_HTTP_CONTENT_LENGTH_MISMATCH",
+        `Response body's content-length of ${actual} byte(s) does not match the content-length of ${expected} byte(s) set in header`,
+      );
+  }
+  /** Returns the number of bytes, or less than 0 if they wait. */
+  #send(data, strictLength, isEnd) {
+    if (this.#flags & (COMPLETED | ENDED)) throw codedError("ERR_STREAM_WRITE_AFTER_END", "Stream already ended");
+    if (this.flags & CLOSED) return isEnd ? undefined : 0;
+    this.#checkLength(data, strictLength, isEnd);
+    const { length } = data;
+    const head = this.#takeHead(isEnd ? length : -1);
+    const last = isEnd && this.#framing === CHUNKED ? `0\r\n${this.#trailers}\r\n` : "";
+    if (length && this.#framing === CHUNKED) this.#put(`${head}${length.toString(16)}\r\n`, data, `\r\n${last}`);
+    else this.#put(head, isEnd && this.#framing === NOTHING ? "" : data, last);
+    this.#written += length;
+    if (isEnd) this.#flags |= ENDED;
+    if (this.#flags & HOLDS) return -length - 1;
+    this.#connection.countWritten(length);
+    if (isEnd) return this.#finish() ? length : -length - 1;
+    this.#connection.uncorkSoon(!!head);
+    return this.#connection.unsent ? -(length || 1) : length;
+  }
+  /** Returns whether everything has been sent. */
+  #finish() {
+    const connection = this.#connection;
+    (connection.pauseBody(false), connection.finishResponse(this.#framing === UNTIL_CLOSE));
+    if ((this.#awaitsDrain = connection.unsent > 0)) return false;
+    return (this.#complete(0), true);
+  }
+  write(chunk, encoding, _, strictLength) {
+    return this.#send(dataOf(chunk, encoding), strictLength, false);
+  }
+  end(chunk, encoding, _, strictLength) {
+    return this.#send(dataOf(chunk, encoding), strictLength, true);
+  }
+  #sendFirst(code, message, fields, chunk, encoding, strictLength, bits, seconds, isEnd) {
+    [code, message] = [code === undefined ? 200 : +code, message == null ? "" : `${message}`];
+    const data = dataOf(chunk, encoding);
+    if (this.#flags & (CLOSED | COMPLETED)) throw codedError("ERR_STREAM_ALREADY_FINISHED", "Stream is already ended");
+    (this.#checkLength(data, strictLength, isEnd), this.writeHead(code, message, fields, bits, seconds));
+    return this.#send(data, undefined, isEnd);
+  }
+  writeHeadAndWrite(code, message, fields, chunk, encoding, _, strictLength, bits, seconds) {
+    return this.#sendFirst(code, message, fields, chunk, encoding, strictLength, bits, seconds, false);
+  }
+  writeHeadAndEnd(code, message, fields, chunk, encoding, strictLength, bits, seconds) {
+    return this.#sendFirst(code, message, fields, chunk, encoding, strictLength, bits, seconds, true);
+  }
+  /** Its turn has come. */
+  start() {
+    const [flags, connection, held] = [this.#flags, this.#connection, this.#held];
+    if ((flags & (HOLDS | CLOSED | COMPLETED)) !== HOLDS || (flags & (THREW | ENDED)) === THREW) return false;
+    if (!connection.startResponse(this, this.#isLast)) return false;
+    [this.#flags, this.#held] = [(flags & ~HOLDS) | CURRENT, undefined];
+    if (!held) return true;
+    for (const [before, data, after] of held) connection.send(before, data, after);
+    (connection.countWritten(this.#written), connection.uncork());
+    if (flags & ENDED ? !this.#finish() : (this.#awaitsDrain = connection.unsent > 0)) return true;
+    const callback = this.#onwritable;
+    this.#onwritable = undefined;
+    return (callback && guarded(callback.context, callback.f, 0), true);
+  }
+  abort() {
+    const connection = this.#connection;
+    if (this.#flags & DONE || !(this.#flags & CURRENT)) return;
+    if (connection.closeAfterMessage(this.#flags & IN_LISTENER) || !this.#hasHead) return;
+    connection.dropCorked();
+    (connection.pauseBody(false), this.onClosed(), connection.finishResponse(true), this.#complete(0));
+  }
+}
+
+module.exports = { NodeHTTPResponse, guarded };

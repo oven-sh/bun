@@ -1,0 +1,768 @@
+// Decides which functions run in the engine, and writes the program that AOT compiles.
+import { readFileSync } from "node:fs";
+import { builtinModules, isBuiltin } from "node:module";
+import { ownFile } from "./home";
+import { keyOf, type Arm, type Class, type Instance } from "./infer";
+import { admits, keysOf, type Keys } from "./keys";
+import { giversOfBun, isProvided, PACKAGES } from "./library";
+import { targets, type Plan } from "./plan";
+import { locate } from "./report";
+import { children, HIDDEN, isClass, isFunction, type Fn, type Node, type Var } from "./scope";
+import { BrokenRule } from "./signatures";
+import { isHidden, type Key, type Snapshot } from "./snapshot";
+import { base, type Instr } from "./ssa";
+import { constantOf, instanceOf, isNever, NUMBER, STR } from "./types";
+import { unusualUse } from "./unusual";
+
+/** The body of a function, or a statement or initializer of the top level. The function object itself stays static. */
+export interface Unit {
+  id: number;
+  name: string;
+  reason: string;
+  /** The variables around it that it uses, which stay static too. */
+  variables: Var[];
+  written: Set<Var>;
+  text: string;
+}
+/** A wrapper can be collected while its static object lives on. */
+const OBSERVES_COLLECTION = /^(WeakRef|FinalizationRegistry)$/;
+/** Calls that engine.js may have to adapt to wrappers. */
+const ADAPTED =
+  /^(console\.\w+|Object\.freeze|Error\.isError|performance\.now|\w+\.(inspect|format|serialize|postMessage|\w*[dD]eep\w+))$/;
+const CHANGES_ARGUMENTS = /\.argv(\.(push|pop|splice|(un)?shift)\(|(\[.*\]|\.length) = )/;
+/** A loader that is given something other than a literal, or is passed on. */
+const COMPUTES_MODULES =
+  /\b(import|\w*[rR]equire\d*|getBuiltinModule)\((?!"[^"]*"[,)])|(?<!require = )import\.meta\.require\b(?!\()|[(,=:] ?_*require[,;)]|\beval\b/;
+const contains = (outer: Node, inner: Node) => outer.start <= inner.start && inner.end <= outer.end;
+const isCallee = (n: Node) => (n.parent.type === "CallExpression" && n.parent.callee === n) || n.parent.tag === n;
+const dotted = (n: Node) =>
+  n.object?.type === "Identifier" && n.property.type === "Identifier" && !n.computed && !n.optional
+    ? `${n.object.name}.${n.property.name}`
+    : "";
+const rootOf = (n: Node): Node => (n?.type === "MemberExpression" ? rootOf(n.object) : n);
+
+/** A closed program has no async frames and no call sites. That is let pass where the trace is only handed on or reported. */
+function examinesStack(n: Node) {
+  if (n?.property?.name !== "stack" || n.computed) return false;
+  let p = n.parent;
+  while (/^(TemplateLiteral|(Logical|Conditional|Chain)Expression)$/.test(p.type) || p.operator === "+") p = p.parent;
+  const isStored = p.type === "AssignmentExpression" && p.left.property?.name === "stack";
+  return !isStored && !(p.callee?.object?.name === "console" && p.callee.property.name !== "log");
+}
+
+/** The variable of a `for...in` around it. */
+function isEnumerated(key: Node) {
+  for (let p = key?.v && key.parent; p; p = p.parent)
+    if (p.type === "ForInStatement" && (p.left.declarations?.[0].id ?? p.left).v === key.v) return true;
+  return false;
+}
+
+function sentClasses({ inference: { objects, snapshot } }: Plan, table: string) {
+  return (
+    objects.get(snapshot.properties(snapshot.prelude(table)).get(HIDDEN + "values")!.value)?.elements.type.cls ?? []
+  );
+}
+/** Whether `i` redefines the name or the length of a closure that something else takes to be as it was written. */
+function misreadsRedefined(plan: Plan, i: Instr) {
+  if (i.op !== "set" || !i.x) return false;
+  return i.arms.some(({ field }) => {
+    if (!field?.cls.code || field.cls.singleton || (field.key !== "name" && field.key !== "length")) return false;
+    const c = field.cls;
+    if (c.frozen || c.deletes) return true;
+    if (["exposed", "shown"].some(table => sentClasses(plan, table).includes(c))) return true;
+    // A bound function asks its target at each read, where it should have asked once.
+    if (plan.instances.some(f => f.fn.prelude && f.fn.name === "bind" && f.params[1]?.type.cls.includes(c)))
+      return true;
+    return plan.owner
+      .keys()
+      .some(({ op, x, args }) => op === "set" && x && !constantOf(args[1].type) && args[0].type.cls.includes(c));
+  });
+}
+export const exposesHash = (plan: Plan) => sentClasses(plan, "exposed").some(c => c.fields.has(HIDDEN + "algorithm"));
+
+/** Whether the program reads the bytes of a file, and only measures, hashes or writes whatever bytes it has. */
+export function onlyPassesFiles({ instances, owner, inference }: Plan) {
+  if (!instances.some(f => f.fn.prelude && f.fn.name === "leavesBytes")) return false;
+  const { prototype } = inference.snapshot.realm.ArrayBuffer;
+  // What comes from the engine may be anything already.
+  const isBytes = ({ type: { cls, bits } }: Instr) =>
+    cls.some(c => c.kind === "typed" || c.proto === prototype) && !(bits & NUMBER && cls.some(c => c.host));
+  return owner.entries().every(([{ op, args, node }, { fn }]) => {
+    if (fn.prelude || !node || !args.some(isBytes)) return true;
+    if (op === "get" || op === "set") return !isBytes(args[0]) || ["length", "byteLength"].includes(args[1].x);
+    if (op !== "call" && op !== "new")
+      return /^(nonnull|pi|phi|keep|ret|br|not|seq|gset|store|cell|closure|object)$/.test(op);
+    if (args[0].type.cls.every(c => c.code && !c.code.fn.prelude)) return true;
+    return node.callee
+      ? /^(update|hash|write|(write|append)File(Sync)?)\d*$/.test((node.callee.property ?? node.callee).name)
+      : /Await|Return|Function/.test(node.type);
+  });
+}
+
+/** Obfuscated code gets each name from a call. An unknown key in a variable is mostly that of a static member. */
+const mayReplacePrototype = ({ node, args: [f, key, value] }: Instr, constructed: Set<Class>) =>
+  (key.type.atoms?.includes("prototype") ?? (!!(key.type.bits & STR) && !!node.left?.property?.callee)) &&
+  value.type.cls.some(c => c.kind === "object" && !(c.proto && c.proto === f.type.only?.prototype)) &&
+  f.type.cls.length > 0 &&
+  f.type.cls.every(c => c.code && !c.code.fn.classNode && constructed.has(c));
+
+/** Inference resolves a store by the properties that the build has left, and this finds those that may give way to another kind. */
+function unsettledStores({ inference: { objects, snapshot }, owner }: Plan) {
+  const [deleted, defined] = [new Map<Class, Keys[]>(), new Map<Class, Keys[]>()];
+  const keysIn = (i: Instr, arm: Arm): Keys => (arm.field ? { names: [arm.field.key] } : keysOf(i.args[1].type));
+  for (const i of owner.keys())
+    for (const arm of i.op === "delete" || (i.op === "set" && i.x) ? i.arms : [])
+      // An unknown key of an object that may be nearly anything says little.
+      if (arm.field || (arm.how === "computed" && i.args[0].type.cls.length <= 8))
+        (i.x ? defined : deleted).getOrInsert(arm.type.cls[0], []).push(keysIn(i, arm));
+  const isUnsettled = (start: Class, key: Key) => {
+    let mayBeHidden = false;
+    for (
+      let c: Class | undefined = start, o = c.singleton;
+      c || o;
+      c = objects.get((o = c ? c.proto : Object.getPrototypeOf(o)))
+    ) {
+      if (snapshot.paths.has(o) || (snapshot.closure(c?.accessors.get(key)?.get)?.fn.prelude && c!.singleton)) break;
+      const d = c?.accessors.get(key) ?? (o && snapshot.properties(o).get(key));
+      const among = (changes: typeof deleted) => !!changes.get(c!)?.some(keys => admits(keys, key));
+      const mayGo = d?.configurable && among(deleted);
+      if (d && !d.writable) return mayBeHidden || mayGo || (d.configurable && among(defined));
+      if (d && !mayGo) break;
+      // Transpiled fields are defined under computed keys, and hardly hide anything.
+      mayBeHidden ||= mayGo || !!c?.fields.get(key)?.defined;
+    }
+  };
+  return owner.keys().filter(
+    i =>
+      i.op === "set" &&
+      !i.x &&
+      i.arms.some(arm => {
+        const [c, key] = [
+          arm.type.cls[0],
+          arm.field?.key ?? arm.key ?? keyOf(i.args[1]) ?? i.args[1].type.atoms?.at(-1),
+        ];
+        // Few programs that may delete any key of a function mean these.
+        const isOfFunction = c?.code && (key === "name" || key === "length") && !i.args[0].type.only;
+        return c && key !== undefined && arm.how !== "computed" && !isOfFunction && isUnsettled(c, key);
+      }),
+  );
+}
+
+/** What the two tiers together would get wrong without stopping. */
+function unfaithful(plan: Plan): [Instr, string][] {
+  const { inference } = plan;
+  const { realm, library } = inference.snapshot;
+  const out: [Instr, string][] = [];
+  for (const i of unsettledStores(plan)) out.push([i, "a store to a property whose kind changes at run time"]);
+  const added = (o: unknown) =>
+    Reflect.ownKeys(o as object).some(key => !(key in library.get(o)) && key !== "random" && key !== "now");
+  const isExtended = library.keys().some(o => o !== realm && added(o));
+  const { snapshot } = inference;
+  const namesOf = snapshot.prelude("namesOf");
+  const enumerable = [...library]
+    .filter(([o, known]) => o !== realm && Object.keys(o as object).some(key => !(key in known)))
+    .map(([o]) => o);
+  const classesIn = (table: string) => sentClasses(plan, table);
+  const exposes = classesIn("exposed").some(c => c.kind !== "typed" && !inference.inherits(c, realm.Error.prototype));
+  // The engine makes its own object for one of these, from the internal slots alone.
+  const rebuilt = [realm.Date, realm.Promise, realm.RegExp, realm.DataView, realm.ArrayBuffer, realm.String].map(
+    C => C.prototype,
+  );
+  // A store to a value from the engine is inferred to reach every exposed class, so it says nothing.
+  const stored = new Set(
+    plan.owner
+      .keys()
+      .filter(i => i.op === "set" && !i.args[0].type.cls.some(c => c.host))
+      .flatMap(i => i.arms.map(arm => arm.field)),
+  );
+  const losesProperties = [...classesIn("exposed"), ...classesIn("shown").filter(c => c.kind !== "typed")].some(c => {
+    const base = c.kind === "typed" ? c.proto : rebuilt.find(prototype => inference.inherits(c, prototype));
+    return (
+      base &&
+      (c.proto !== base ||
+        c.fields
+          .values()
+          .some(
+            f =>
+              !isHidden(f.key) &&
+              !(base === realm.String.prototype && /^(length|\d+)$/.test(String(f.key))) &&
+              (stored.has(f) || c.statics.some(o => snapshot.properties(o).has(f.key))),
+          ))
+    );
+  });
+  const iterators = ["Steps", "AsyncGenerator"].map(name => snapshot.prelude(name).prototype);
+  const environment = snapshot.prelude("ENVIRONMENT");
+  const changesEnvironment =
+    /\bassign\(process\.env,|\bloadEnvFile\b/.test(snapshot.source) ||
+    plan.owner
+      .entries()
+      .some(
+        ([i, { fn }]) =>
+          !fn.prelude &&
+          (i.op === "set" || i.op === "delete") &&
+          i.args[0].type.cls.some(c => c.proto === environment) &&
+          !i.args[0].type.cls.some(c => c.host),
+      );
+  const ofGlobals = [...plan.owner]
+    .filter(([i, { fn }]) => !fn.prelude && i.args[0]?.type.only === realm)
+    .map(([i]) => i);
+  const hidesGlobals =
+    (added(realm) || ofGlobals.some(i => i.op === "set")) &&
+    ofGlobals.some(i => (i.op === "get" || i.op === "has") && i.args[1].op !== "const");
+  const constructed = new Set(
+    plan.owner.keys().flatMap(i => (i.op === "new" || (i.op === "call" && i.x.super) ? i.args[0].type.cls : [])),
+  );
+  const everywhere =
+    (hidesGlobals && "computes the name of a global variable") ||
+    (/\bnew Worker\(|"(node:)?worker_threads"/.test(snapshot.source) && "starts a worker") ||
+    (/\btransfer: \[|"byob"|postMessage\(.*, \[/.test(snapshot.source) && "transfers a buffer") ||
+    (realm.__mentions.matchesPrivately && "compares objects with private fields") ||
+    (/"bun:test"|\bBun\.jest\b/.test(snapshot.source) && "uses the test runner") ||
+    (exposes && /"(node:)?vm"/.test(snapshot.source) && "makes other realms") ||
+    (/getBuiltinModule\([^"]/.test(snapshot.source) && "computes the name of a module") ||
+    (changesEnvironment && "changes process.env") ||
+    (isExtended && "adds to built-in objects") ||
+    (snapshot.changedHosts.values().some(o => o !== realm.console) && "changes a host API") ||
+    (realm.__mentions.parseArgs && CHANGES_ARGUMENTS.test(snapshot.source) && "changes its arguments") ||
+    (losesProperties && "adds to a date, a promise, a pattern or a buffer") ||
+    // Static jobs do not carry the context that they were queued in.
+    (/"(node:)?async_hooks"|"node:domain"/.test(snapshot.source) && "uses asynchronous context");
+  for (const [i, { fn }] of plan.owner) {
+    if (
+      !fn.prelude &&
+      i.op === "get" &&
+      i.args[1].x === "stack" &&
+      (i.node.type !== "MemberExpression" || examinesStack(i.node)) &&
+      i.args[0].type.cls.some(c => c.host || inference.inherits(c, realm.Error.prototype))
+    )
+      out.push([i, "examining error.stack"]);
+    // Where it may find an accessor, that read has become a call.
+    if (
+      !fn.prelude &&
+      i.op === "call" &&
+      examinesStack(i.node) &&
+      i.args[2]?.type.cls.some(c => inference.inherits(c, realm.Error.prototype))
+    )
+      out.push([i, "examining error.stack"]);
+    const evaluates =
+      (i.op === "call" || i.op === "new") &&
+      i.args[0].type.cls.some(
+        c => c.singleton === realm.eval || (c.singleton === realm.Function && i.args[0].type.only),
+      );
+    if (
+      i.op === "call" &&
+      i.args[0].type.only === namesOf &&
+      !fn.prelude &&
+      enumerable.some(prototype => i.args[2].type.cls.some(c => inference.inherits(c, prototype)))
+    )
+      out.push([i, "for...in over what was added to a built-in"]);
+    if (
+      /^(get|has|keys)$/.test(i.op) &&
+      i.args[+(i.op === "keys")].type.cls.some(c => Array.isArray(c.proto) && c.proto.length)
+    )
+      out.push([i, "an object that inherits elements"]);
+    if (evaluates) out.push([i, "code from a string"]);
+    const callee = i.op === "call" || i.op === "new" ? `${inference.snapshot.paths.get(i.args[0].type.only)}` : "";
+    // These are right, but take a trip to the engine that an open program does without.
+    if (
+      !fn.prelude &&
+      /^(Proxy|Reflect,value,set|node:querystring,.*|node:url,value,(parse|format|resolve|Url)|node:stream,value,(is|getD)\w+|.*,__(define|lookup)[GS]etter__)$/.test(
+        callee,
+      )
+    )
+      out.push([i, callee.replace(",value,", ".")]);
+    const isModule = (c: Class) => c.standIn && /^node:/.test(snapshot.paths.get(c.singleton)![0] as string);
+    const subject = fn.prelude && fn.name === "keysOf" && i.op === "is" ? i.args[0].type : undefined;
+    if (subject?.cls.length && !subject.bits && subject.cls.every(isModule))
+      out.push([i, "copying the members of a module"]);
+    if (/^node:events(,value,EventEmitter)?$/.test(callee) && snapshot.stubs.has(i.args[0].type.only))
+      out.push([i, "the settings of node:events"]);
+    if (
+      callee === "Reflect,value,get" &&
+      i.args[3]?.type.bits & STR &&
+      i.args[2].type.cls.length &&
+      i.args[2].type.cls.every(c => c.indexed || inference.isOpaque(c))
+    )
+      out.push([i, "a member of a built-in under a computed key"]);
+
+    if (
+      callee.endsWith(",getPrototypeOf") &&
+      !fn.prelude &&
+      i.args[2]?.type.cls.length &&
+      i.args[2].type.cls.every(c => !c.singleton && (c.code?.fn.node.async || c.code?.fn.node.generator))
+    )
+      out.push([i, "the prototype of an async function or a generator"]);
+    if (
+      i.op === "instanceof" &&
+      /^node:(stream|events)/.test(`${snapshot.paths.get(i.args[1].type.only)}`) &&
+      !fn.prelude &&
+      i.args[0].type.cls.some(c => snapshot.hosts.has(c.singleton))
+    )
+      out.push([i, "the class of a standard stream"]);
+    if (
+      callee === "Promise,value,resolve" &&
+      /^[=!]=/.test(i.node.parent?.operator) &&
+      i.args[2]?.type.cls.some(c => c.host)
+    )
+      out.push([i, "the identity of a promise of the engine"]);
+    if (/(^|,)Worker$/.test(callee)) out.push([i, "a worker"]);
+    if (exposes && OBSERVES_COLLECTION.test(callee)) out.push([i, "observing the collection of an object"]);
+    if (
+      i.op === "call" &&
+      i.args[0].type.cls.some(c => /^ArrayBuffer,.*,transfer/.test(`${snapshot.paths.get(c.singleton)}`))
+    )
+      out.push([i, "transferring a buffer"]);
+    if (
+      i.args.some(
+        a =>
+          fn.prelude &&
+          a.op === "param" &&
+          a.type.cls.some(
+            c =>
+              inference.inherits(c, realm.RegExp.prototype) &&
+              c.proto !== realm.RegExp.prototype &&
+              Reflect.ownKeys(c.proto).some(key => key === "exec" || typeof key === "symbol"),
+          ),
+      )
+    )
+      out.push([i, "a pattern with a protocol of its own"]);
+    const operand = i.args[0]?.type.cls ?? [];
+    if (!fn.prelude && i.op === "set" && mayReplacePrototype(i, constructed))
+      out.push([i, "a computed key that may replace the prototype of a constructor"]);
+    if (fn.prelude && misreadsRedefined(plan, i))
+      out.push([i, "this use of a function whose name or length is redefined"]);
+    const unusual = !fn.prelude && unusualUse(plan, i, callee);
+    if (unusual) out.push([i, unusual]);
+    if (
+      i.op === "get" &&
+      i.args[1].x === "compile" &&
+      operand.length &&
+      operand.every(c => inference.inherits(c, realm.RegExp.prototype))
+    )
+      out.push([i, "compiling a pattern again"]);
+    if (
+      !fn.prelude &&
+      i.op === "set" &&
+      operand.length &&
+      operand.every(c => c.fields.has(HIDDEN + "primitive") && classesIn("exposed").includes(c))
+    )
+      out.push([i, "adding to a wrapper object that reaches the engine"]);
+    if (
+      callee === "Reflect,value,defineProperty" &&
+      i.args[2]?.type.cls.every(c => c.kind === "array") &&
+      i.args[3]?.type.bits & NUMBER
+    )
+      out.push([i, "an array element with attributes"]);
+    if (
+      !fn.prelude &&
+      i.op === "get" &&
+      i.args[1].x === "constructor" &&
+      !operand.some(c => c.host) &&
+      operand.some(c => snapshot.isPrototypeForClosures(c.singleton))
+    )
+      out.push([i, "the prototype of a run-time function"]);
+    const reparented = callee.endsWith(",setPrototypeOf")
+      ? i.args[2]
+      : (i.op === "get" && i.args[1].x === "setPrototypeOf") || (i.op === "set" && i.args[1].x === "__proto__")
+        ? i.args[0]
+        : undefined;
+    if (exposes && (!fn.prelude || i.op === "get") && reparented?.type.cls.some(c => c.host))
+      out.push([i, "changing a prototype at run time"]);
+    if (!fn.prelude && /,definePropert(y|ies)$/.test(callee) && i.args[2]?.type.only === realm.process)
+      out.push([i, "changing a built-in object at run time"]);
+    // This one is right, but the engine always starts, and each use of the object is a trip there.
+    if (
+      i.op === "gset" &&
+      i.x.v.postponed &&
+      rootOf(i.node.right)?.type === "NewExpression" &&
+      operand.some(c => c.host)
+    )
+      out.push([i, "a dependency that keeps an object of the engine"]);
+    if (changesEnvironment && fn.prelude && /^(zoneOffset|parseDate|timeOf)$/.test(fn.name))
+      out.push([i, "a date, in a program that changes process.env"]);
+    if (
+      /^node:(events|stream).*,setMaxListeners$/.test(callee) &&
+      snapshot.stubs.has(i.args[0].type.only) &&
+      !callee.includes("prototype") &&
+      i.args.length < 4
+    )
+      out.push([i, "changing the default limit of listeners"]);
+    if (i.op === "freeze" && operand.length && operand.every(c => snapshot.builtins.has(c.singleton)))
+      out.push([i, "changing a built-in object at run time"]);
+    if (!fn.prelude && i.op === "get" && i.args[1].x === "prototype" && operand.some(c => c.code?.fn.node.generator))
+      out.push([i, "the prototype of a generator"]);
+    if (i.op === "get" && i.args[1].x === "callee" && operand.some(c => c.isArguments) && !operand.some(c => c.host))
+      out.push([i, "the callee of an arguments object"]);
+    if (
+      (i.op === "new" || i.op === "instanceof") &&
+      i.args[+(i.op !== "new")].type.cls.some(
+        c =>
+          c.singleton &&
+          c.code?.fn.prelude === false &&
+          Object.hasOwn(c.singleton, "prototype") &&
+          Object(c.singleton.prototype) !== c.singleton.prototype,
+      )
+    )
+      out.push([i, "a constructor whose prototype is no object"]);
+    // Code that binds each method of an instance also meets those of its built-in base.
+    if (
+      !fn.prelude &&
+      i.op === "get" &&
+      i.args[1].x === "bind" &&
+      realm.__mentions.listsHidden &&
+      operand.some(c => c.name === "a built-in method")
+    ) {
+      const { op, args } = base(i.args[0]);
+      if (op === "get" && args[0].type.cls.every(c => c.kind === "object" && !c.host))
+        out.push([i, "a member of a built-in under a computed key"]);
+    }
+    // Only what stands for a member of a built-in can have this key.
+    if (!fn.prelude && i.op === "get" && operand.length && operand.every(c => c.inherited || c.kind !== "function")) {
+      const key = i.args[1].x;
+      const isCall = /^(call|apply|bind)$/.test(String(key));
+      const isOfOthers = operand.some(c => c.name === "a built-in method");
+      const isWanted = isCall
+        ? isOfOthers
+        : !isOfOthers && typeof key === "string" && key in Object && !(key in Function.prototype);
+      // Code that looks up data, and calls it only if it is a function, does not mean a built-in.
+      if (isWanted && (isCall ? base(i.args[0]).type.cls : operand).every(c => c.inherited || c.shared))
+        if (operand.some(c => c.inherited)) out.push([i, "a member of a built-in under a computed key"]);
+    }
+    if (!fn.prelude && i.op === "instanceof" && i.args[1].type.cls.some(c => c.code?.fn.node.generator))
+      out.push([i, "the prototype of a generator"]);
+    if (
+      !fn.prelude &&
+      i.type.cls.length &&
+      i.type.cls.every(c => c.singleton && iterators.some(p => c.singleton === p || inference.inherits(c, p)))
+    )
+      out.push([i, "the prototype of a built-in iterator"]);
+    if (
+      /^Reflect,value,(set|defineProperty|deleteProperty)$|__define[GS]etter__$/.test(callee) &&
+      i.args[callee[0] === "R" ? 2 : 1]?.type.cls.some(c => c.shared)
+    )
+      out.push([i, "changing a built-in object at run time"]);
+    if (everywhere && i.x === "host_switch" && fn.name === "awaitEngine")
+      out.push([i, `the engine, in a program that ${everywhere}`]);
+  }
+  return out;
+}
+
+/** Undefined if the code depends on its surroundings in a way that cannot be passed on. */
+function extract(snapshot: Snapshot, node: Node, running: Set<Fn>) {
+  const { source, main } = snapshot;
+  const variables: Var[] = [];
+  const written = new Set<Var>();
+  const helpers = new Set<Var>();
+  if (node.fn?.classNode) return;
+  let movable = true;
+  let stores = false;
+  let aliasesBuiltin = false;
+
+  // A function that is only called gets a copy, so that a loop in the engine does not cross over on every turn.
+  function isVisible(v: Var) {
+    let scope = node.fn?.scope.parent.parent ?? main.scope;
+    while (scope && !scope.vars.has(v.name)) scope = scope.parent;
+    return scope === v.scope && (scope === main.scope || !running.has(v.fn));
+  }
+  const canCopy = (v: Var) =>
+    v.value &&
+    !v.reassigned &&
+    isVisible(v) &&
+    [...v.value.fn.free].every(isVisible) &&
+    !v.value.fn.self?.refs.some((r: Var["refs"][0]) => !isCallee(r.node));
+
+  function print(n: Node, top: Node, self: string): string {
+    const within = (test: (n: Node) => boolean) => {
+      for (let p = n; p !== top.parent; p = p.parent) if (test(p)) return true;
+    };
+    if (n.type === "Super") movable &&= !!within(p => isClass(p) || (p.method && p.type === "Property"));
+    if (n.slot) movable &&= !!within(p => p.type === "ClassBody" && p.body.some((m: Node) => m.key?.slot === n.slot));
+    if (n.meta?.name === "new") movable &&= !!within(p => p !== top && (isClass(p) || /^Function/.test(p.type)));
+    if (n.type === "AwaitExpression" || n.await || n.kind === "var" || n.kind === "await using")
+      movable &&= !!within(isFunction);
+    if (n.callee?.name === "eval" && !n.callee.v) movable = false;
+    // Static code would not see a change to a built-in.
+    const changed = rootOf(
+      n.type === "AssignmentExpression"
+        ? n.left
+        : n.operator === "delete"
+          ? n.argument
+          : /^(define|setPrototypeOf|assign)/.test(n.callee?.property?.name) && n.arguments[0],
+    );
+    if (changed?.type === "Identifier" && !changed.v && changed.name in snapshot.realm && changed.name !== "process")
+      movable = false;
+
+    const global: string =
+      n.type === "Identifier" && !n.v && n.parent.property !== n && (n.parent.key !== n || n.parent.shorthand)
+        ? n.name
+        : "";
+    if (snapshot.missingGlobals.has(global) || OBSERVES_COLLECTION.test(global)) movable = false;
+    if (/^(Math\.random|Date\.now)$/.test(dotted(n)) && source.includes(`${dotted(n)} = `)) movable = false;
+    stores ||= n.type === "AssignmentExpression" && n.left.type === "MemberExpression";
+    if (n.parent.object !== n && n.parent.operator !== "typeof" && n.parent.type !== "BinaryExpression")
+      aliasesBuiltin ||=
+        /^(globalThis|global|self)$/.test(global) ||
+        (n.parent.init === n && dotted(n).endsWith(".prototype") && !n.object.v);
+    if (
+      n.v?.scope === main.scope &&
+      n.parent.object === n &&
+      n.parent.parent.left === n.parent &&
+      n.parent.parent.type === "AssignmentExpression"
+    )
+      aliasesBuiltin ||= snapshot.library.has(snapshot.global(n.v, snapshot.env).value);
+    if (n.regex && snapshot.realm.__mentions.lastMatch) movable = false;
+
+    const v: Var | undefined = n.type === "Super" ? undefined : n.v;
+    if (v && v === top.fn?.self) return self;
+    if (
+      v?.scope === main.scope &&
+      n.parent.operator !== "typeof" &&
+      source.includes(`var ${v.name} = import.meta.require;`)
+    ) {
+      // The engine's program is not next to the entry's files, and these modules look through a proxy.
+      const name = isCallee(n) && n.parent.arguments?.[0]?.value;
+      if (typeof name === "string" && isBuiltin(name) && !/^(node:)?(assert|util|sys|v8)/.test(name)) return "require";
+    }
+    if (v && (v.scope === main.scope || !contains(top, v.scope.node)) && !(isClass(top) && v === top.id?.v)) {
+      if (isCallee(n) && canCopy(v)) return (helpers.add(v), `__copy${v.id}`);
+      if (!variables.includes(v)) variables.push(v);
+      if (n.written) written.add(v);
+      const index = variables.indexOf(v);
+      return !v.reassigned
+        ? `(__v${index} ?? (__goesStale((__found = __variable(${index}))) ? __found : (__v${index} = __found)))`
+        : isCallee(n)
+          ? `(0, __outer.v${index})`
+          : `__outer.v${index}`;
+    }
+    const inner = (c: Node) => print(c, top, self);
+    if (n.shorthand)
+      return `[${JSON.stringify(n.key.name)}]: ${inner(n.value)}`.replace(/^\[("(?!__proto__").*?")\]/, "$1");
+    if (
+      n.type === "CallExpression" &&
+      !n.optional &&
+      (ADAPTED.test(dotted(n.callee)) ||
+        (n.callee.object?.type === "CallExpression" &&
+          !n.callee.computed &&
+          ADAPTED.test(`module.${n.callee.property.name}`)) ||
+        source.slice(n.callee.start, n.callee.end) === "Object.prototype.toString.call")
+    )
+      return `__invoke(${inner(n.callee.object)}, "${n.callee.property.name}", ${n.arguments.map((c: Node) => (c.type === "SequenceExpression" ? `(${inner(c)})` : inner(c)))})`;
+    if (ADAPTED.test(dotted(n)) && n.parent.arguments?.includes(n))
+      return `__adapt(${inner(n.object)}.${n.property.name})`;
+    if (
+      global === "structuredClone" ||
+      (/^Weak(Map|Set)$/.test(global) && (n.parent.callee ?? n.parent.superClass) === n)
+    )
+      return `(__adapt(${global}))`;
+    let text = "";
+    let at = n.start;
+    for (const c of children(n).sort((a, b) => a.start - b.start)) {
+      text += source.slice(at, c.start) + (n === top && isFunction(n) && c === n.id ? c.name : inner(c));
+      at = c.end;
+    }
+    text += source.slice(at, n.end);
+    // The variable that would name it may have become a property.
+    const name =
+      n !== top && (isFunction(n) || isClass(n)) && !n.id && /^Assignment/.test(n.parent.type) && n.parent.left.name;
+    return name ? `({ ${name}: ${text} }).${name}` : text;
+  }
+  let code = print(node, node, "__callee");
+  const { parent } = node;
+  if (/Statement$/.test(node.type)) code = `() => { ${code} }`;
+  else if (!isFunction(node)) code = `() => ({ ${parent.id?.name ?? "_"}: (${code}) }).${parent.id?.name ?? "_"}`;
+  else if (parent.type === "MethodDefinition" || parent.method || parent.kind === "get" || parent.kind === "set")
+    code = `${node.async ? "async " : ""}function${node.generator ? "*" : ""} ${code}`;
+  let declarations = "";
+  for (const v of helpers) declarations += `const __copy${v.id} = ${print(v.value, v.value, `__copy${v.id}`)};\n`;
+  const accessors = variables.flatMap((v, n) =>
+    v.reassigned ? `get v${n}() { return __variable(${n}); }, set v${n}(value) { __variable(${n}, value); }` : [],
+  );
+  const text = `(__variable, __callee, __invoke, __adapt, __goesStale) => {\nlet __found, __outer = { ${accessors} }${variables.map((_, n) => `, __v${n}`).join("")};\n${declarations}return ${code};\n}`;
+  return movable && !(stores && aliasesBuiltin) ? { variables, written, text } : undefined;
+}
+
+export function moveByRule(snapshot: Snapshot, names: string[]) {
+  for (const name of names)
+    if (!snapshot.forEngine.some(([found]) => found === name)) throw new BrokenRule(`aot ${name}: it matches nothing`);
+  for (const [name, fn] of snapshot.forEngine) {
+    const around = new Set<Fn>();
+    for (let outer = fn.parent; outer; outer = outer.parent) around.add(outer);
+    const unit = extract(snapshot, fn.node, around);
+    if (!unit) throw new BrokenRule(`aot ${name}: it depends on its surroundings, or changes a built-in`);
+    snapshot.units.set(fn.node, { id: snapshot.units.size, name, reason: "a rule says so", ...unit });
+  }
+}
+
+/** What an open program is known to do differently from Bun without stopping. */
+export function caveats(plan: Plan): string[] {
+  const { open, text, parts, isSigned, forEngine } = plan.inference.snapshot;
+  if (!open) return [];
+  return [
+    parts && !parts.hasSystem && "there is no system library",
+    text.has(/\bnew [\w.]*Worker\d*\((?!"\/\$bunfs)/) &&
+      "a worker whose file the build cannot name is not in the executable",
+    text.own.has(/\bdelete _*require\.cache\[(?!key\], __strangers)/) &&
+      "deleting from require.cache does not make a compiled module run again",
+    isSigned && !forEngine.length && "rules about types and ownership do not apply to a program with dynamic objects",
+  ].filter(text => typeof text === "string");
+}
+
+/** Moves the functions that have errors. Returns whether any could be moved. */
+export function moveToEngine(plan: Plan): boolean {
+  const { snapshot } = plan.inference;
+  const running = new Set(plan.instances.map(f => f.fn));
+  const before = new Set(snapshot.units.keys());
+  function move(i: Instr, reason: string): boolean {
+    const { fn } = plan.owner.get(i)!;
+    let node = fn.parent ? fn.node : snapshot.rest.find(s => contains(s, i.node));
+    if (node?.declarations)
+      node = node.declarations.find((d: Node) => d.init && contains(d.init, i.node) && !isFunction(d.init))?.init;
+    if (!node || snapshot.units.has(node)) return !!node && !before.has(node);
+    const unit = extract(snapshot, node, running);
+    if (!unit) return false;
+    for (const v of unit.variables) v.captured = true;
+    const name = fn.parent
+      ? fn.name || "<anonymous>"
+      : `\`${snapshot.source.slice(node.start, node.end).replace(/\s+/g, " ").slice(0, 50)}\``;
+    snapshot.units.set(node, { id: snapshot.units.size, name, reason, ...unit });
+    return true;
+  }
+  return plan.errors.map(([i, reason]) => move(i, reason)).includes(true);
+}
+
+/** Why a program that may use the engine cannot be a closed one. */
+export function obstacles(plan: Plan): [Instr, string][] {
+  const { snapshot } = plan.inference;
+  const all = [...plan.owner.keys()];
+  const callers = Map.groupBy(
+    all.flatMap(i => targets(i).map(target => ({ i, target }))),
+    call => call.target,
+  );
+  /** The instructions of the program that lead to this one through built-ins alone. */
+  function blamed(i: Instr, seen = new Set<Instance>()): Instr[] {
+    const f = plan.owner.get(i)!;
+    if (!f.fn.prelude) return [i];
+    return seen.has(f) || f.fn.name === "awaitEngine"
+      ? []
+      : (callers.get(f) ?? []).flatMap(call => blamed(call.i, seen.add(f)));
+  }
+  const wrong = unfaithful(plan);
+  if (wrong.length && !snapshot.signatures.closed)
+    throw new Error(`unsupported: ${wrong[0][1]}\n  in ${locate(plan, snapshot.source, wrong[0][0])}`);
+  // A method of a run-time class finds its variables through its receiver, so it must not be taken off it.
+  const detached = new Set(
+    all
+      .flatMap(i =>
+        i.op === "get" && !plan.owner.get(i)!.fn.prelude && i.node.type !== "CallExpression" ? i.type.cls : [],
+      )
+      .flatMap(c => (c.code?.sharesCaptures ? c.code.fn.node.parent.parent.parent : [])),
+  );
+  const callsLeftOut = plan.instances.some(f => f.fn.prelude && f.fn.name === "throwLeftOut");
+  // Where nothing but a member of a built-in can be meant, something that only stands for it will not do.
+  const members = all.filter(
+    i =>
+      i.op === "get" &&
+      !plan.owner.get(i)!.fn.prelude &&
+      i.arms.some(arm => arm.inherits) &&
+      !(i.args[1].type.bits & NUMBER) &&
+      !isEnumerated(i.node.property) &&
+      (callsLeftOut || !seemsElement(i)) &&
+      i.args[0].type.cls.every(c =>
+        c.indexed || plan.inference.isOpaque(c)
+          ? isNever(c.computed.type) ||
+            (i.node.type === "CallExpression" && !i.args[1].type.cls.length && !i.args[0].type.bits)
+          : ![null, snapshot.realm.Object.prototype].includes(plan.inference.builtinAbove(instanceOf(c))) &&
+            !c.singleton &&
+            !c.fields.keys().some(key => !isHidden(key)) &&
+            isNever(c.computed.type),
+      ),
+  );
+  const classes = all.filter(i => i.op === "closure" && i.args.length && detached.has(i.x.code.fn.classNode));
+  const inexact = [
+    ...members.map((i): [Instr, string] => [i, "a member of a built-in under a computed key"]),
+    ...classes.map((i): [Instr, string] => [i, "a detached method of a class created at run time"]),
+  ];
+  if (snapshot.signatures.closed) {
+    for (const [i, what] of [...wrong, ...inexact]) i.error = `${what}, in a closed program`;
+    return [];
+  }
+  // What only a wrapper can be asked for is found out at run time.
+  return [...plan.errors, ...inexact].filter(([i]) => i.op === "prototypeOf" || blamed(i).length);
+}
+
+/** What the engine's half of the bridge needs for an open program. */
+function openSource(snapshot: Snapshot) {
+  // These have to keep their identity even if the engine is the first to send them.
+  const isNamed = (path: any[]): boolean =>
+    path.length === 1 ||
+    (path.at(-1)[1] === "prototype"
+      ? isNamed(path.slice(0, -1))
+      : path.at(-1)[0] === "prototype" || (path.at(-1)[0] === "value" && /^[A-Z]/.test(path.at(-1)[1])));
+  const paths = Array.from(snapshot.prelude("BUILTINS"), o => snapshot.paths.get(o)!);
+  // The engine loads those modules when it starts, and a few warn of that.
+  const warns = /^node:(_stream_wrap|_tls_\w+|quic|\w+\/iter)$/;
+  const named = paths.flatMap((path, n) =>
+    isNamed(path) && !warns.test(`${path[0]}`) ? [[n, JSON.stringify(path)]] : [],
+  );
+  const optional = {
+    "import.meta": "meta: () => import.meta",
+    "meta.__askPlugins": 'offerPlugins: value => Object.defineProperty(import.meta, "__askPlugins", { value })',
+    "import(": "import: (name, options) => import(name, options)",
+    "require": "require: () => import.meta.require",
+  };
+  const used = Object.entries(optional).flatMap(([spelling, code]) =>
+    snapshot.text.has(spelling) || (spelling === "require" && snapshot.words.has("__module")) ? code : [],
+  );
+  // AOT only keeps the modules that it sees by name.
+  const imported = snapshot.text.all(/\bimport\("([\w:/]+)"\)/g).filter(isBuiltin);
+  // The system library leaves some members of its modules to the engine.
+  if (snapshot.parts?.hasSystem) imported.push(...snapshot.text.all(/["`](node:[\w/]+)/g).filter(isBuiltin));
+  used.push(`imports: () => [${imported.map(name => `import("${name}")`)}]`);
+  return `{ named: ${JSON.stringify(named)}, postMessage: [${snapshot.words.has("Worker") ? "Worker.prototype.postMessage," : ""}${!snapshot.parts && snapshot.words.has("byob") ? "ReadableStreamBYOBReader.prototype.read" : ""}], operations: { ${used} } }`;
+}
+
+/** In a string or as a key. */
+const NAMES_MODULE = [
+  `["'\`](node:[\\w/]+|${builtinModules.join("|")}|${PACKAGES})(?=\\\\?["'\`])`,
+  `\\b(${builtinModules.filter(name => !/\W/.test(name)).join("|")}|vercel_fetch): `,
+].map(pattern => new RegExp(pattern, "g"));
+/** As the script of a worker, the engine's program then runs `entry`. */
+export const runningInWorkers = (program: string, entry: string) =>
+  program.replace("\nconst __running = ", head => `${head}!Bun.isMainThread ? import(${JSON.stringify(entry)}) : `);
+/** The program for AOT, or undefined if nothing can start the engine. */
+export function engineSource(plan: Plan): string | undefined {
+  const { snapshot, objects } = plan.inference;
+  if (!plan.owner.keys().some(i => i.op === "native" && i.x === "host_switch")) return;
+  const names = new Set([...objects.keys()].flatMap(o => (snapshot.paths.get(o)?.[0] as string) ?? []));
+  // Bun also has two modules that take no prefix.
+  const spelled = (name: string) => name.replace(/^node:(?=(ws|undici)$)/, "");
+  const roots = [...names].map(
+    name =>
+      `[${JSON.stringify(name)}, () => ${name.includes(":") ? `require(${JSON.stringify(spelled(name))})` : name}]`,
+  );
+  const runtime = ["protocol.js", "engine.js"].map(f => readFileSync(ownFile("../runtime", f), "utf8"));
+  const units = [...snapshot.units.values()].map(unit => unit.text);
+  // AOT only keeps the modules that it sees by name.
+  const program = snapshot.text.own;
+  const words = program.has(COMPUTES_MODULES)
+    ? NAMES_MODULE.flatMap(pattern => program.all(pattern))
+    : program.all(
+        /"(node:[\w/]+)(?=")(?<!(?:__module|require)\(".{0,40})|(?:__module|require|import)\("(\w*[-@][\w/-]+)"\)/g,
+      );
+  if (
+    program.has(/(\bBun|"bun"\))\.plugin\b|\bplugin\b[^{};]*\} = (globalThis\.)?Bun\b/) ||
+    (program.has(/\bplugin\b/) && program.has(/\("bun"\)/))
+  )
+    roots.push(`["", () => Bun.plugin]`);
+  for (const name of new Set(words)) if (isProvided(name)) roots.push(`["", () => require("${name}")]`);
+  const givers = snapshot.realm.__mentions.gifts && `[${snapshot.parts?.hasSystem ? "" : giversOfBun(program)}]`;
+  return `const __givers = ${givers};\nconst __later = f => f();\nconst __module = name => process.getBuiltinModule(name);\nconst __running = (() => {\n${runtime.join("\n")}\nreturn bridge;\n})()(new Map([${roots}]), [${units.join(",\n")}], ${snapshot.open ? openSource(snapshot) : "undefined"});\nif (__running) await __running;\nexport {};\n`;
+}
+
+/** An index of an array may come as text, from a match for one. The name of a method is mostly spelled. */
+const seemsElement = ({ node, args: [list, key] }: Instr) =>
+  !key.type.atoms &&
+  !key.type.cls.length &&
+  node.type === "MemberExpression" &&
+  list.type.cls.length > 0 &&
+  list.type.cls.every(c => c.kind === "array" && !isNever(c.elements.type));

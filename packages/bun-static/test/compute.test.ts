@@ -1,0 +1,83 @@
+import { describe, expect, test } from "bun:test";
+import { join } from "node:path";
+import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+import wasm from "./compute/wasm";
+
+const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
+
+async function run(...cmd: string[]) {
+  if (isASAN) cmd.unshift("setarch", "-R");
+  await using proc = Bun.spawn({ cmd, stderr: "pipe", env: { ...bunEnv, BUN_STATIC_STATS: "1" } });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return { stdout, stderr, exitCode };
+}
+const MODES = {
+  default: ["--check"],
+  unchecked: [],
+  open: ["--check", "--without", "closed,layouts"],
+  parts: ["--check", "--without", "inference"],
+};
+
+/** A program only needs the engine if it is given an argument. */
+describe.concurrent.skipIf(!hasTier).each([
+  ["evaluator", ["default", "parts"]],
+  ["scaling", ["unchecked", "open"]],
+  ["dynamic", ["open"]],
+  ["made", ["default", "open"]],
+  ["wasm", ["default", "parts"]],
+  ["searches", ["default", "parts"]],
+  ["jobs", ["default", "open", "parts"]],
+  ["handles", ["default", "open", "parts"]],
+  ["shortcuts", ["default", "unchecked", "open", "parts"]],
+  ["keys", ["default", "unchecked", "open", "parts"]],
+  ["forwards", ["default", "unchecked", "open", "parts"]],
+  ["lists", ["default", "unchecked", "open", "parts"]],
+  ["disturbed", ["parts"]],
+  ["names", ["unchecked"]],
+  ["inherited", ["default"]],
+  ["watches", ["unchecked"]],
+] as const)("%s", (name, modes) => {
+  test.each([...modes])("%s", async mode => {
+    const source = name === "wasm" ? wasm : await Bun.file(join(import.meta.dir, "compute", `${name}.js`)).text();
+    using directory = tempDir("bun-static-compute", { "main.mjs": source });
+    const [entry, exe] = [`${directory}/main.mjs`, `${directory}/main`];
+    expect(await run(bunExe(), join(import.meta.dir, "../cli.ts"), entry, "-o", exe, ...MODES[mode])).toMatchObject({
+      exitCode: 0,
+    });
+    for (const args of [[], ["more"]]) {
+      const [actual, expected] = await Promise.all([run(exe, ...args), run(bunExe(), entry, ...args)]);
+      expect(actual.stdout).toBe(expected.stdout);
+      if (!args.length) expect(actual.stderr).not.toContain("starting the engine");
+      expect([actual.exitCode, expected.exitCode]).toEqual([0, 0]);
+    }
+  });
+});
+
+test.concurrent.skipIf(!hasTier || isASAN)("frees what the engine has serialized", async () => {
+  using directory = tempDir("bun-static-compute", {
+    "main.mjs": `let [first, most] = [0, 0];
+      for (let round = 0; round < 500 * process.argv.length; round++) {
+        Bun.inspect(Array.from({ length: 500 }, (_, id) => ({ id, name: "name " + id, tags: [round], at: { id } })));
+        [first, most] = [first || process.memoryUsage.rss(), Math.max(most, process.memoryUsage.rss())];
+      }
+      console.log(most - first);`,
+  });
+  const exe = `${directory}/main`;
+  await run(bunExe(), join(import.meta.dir, "../cli.ts"), `${exe}.mjs`, "-o", exe);
+  expect(parseInt((await run(exe)).stdout)).toBeLessThan(50e6);
+});
+
+const DISALLOW = "--disallow-code-generation-from-strings";
+test.concurrent.skipIf(!hasTier).each([
+  ["in the environment", [], ["env", `BUN_OPTIONS=${DISALLOW}`]],
+  ["built in", ["--without", "inference", `--exec-argv=${DISALLOW}`], []],
+])("evaluates nothing if that is disallowed %s", async (_, flags, launcher) => {
+  using directory = tempDir("bun-static-compute", {
+    "main.mjs": `const text = String(process.argv.length);
+      for (const f of [() => eval(text), () => (0, eval)(text), () => new Function(text)()])
+        try { console.log(f()); } catch (error) { console.log(error.name); }`,
+  });
+  const exe = `${directory}/main`;
+  await run(bunExe(), join(import.meta.dir, "../cli.ts"), `${exe}.mjs`, "-o", exe, ...flags);
+  expect(await run(...launcher, exe)).toMatchObject({ stdout: "EvalError\n".repeat(3), exitCode: 0 });
+});

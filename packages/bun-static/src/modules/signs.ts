@@ -1,0 +1,103 @@
+// Whether a program could tell its bundle from what Bun's loader does. Packages are written to be bundled, so only its own files count.
+
+import { existsSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import type { Bundle, Lessons } from "../bundle";
+import { contentsOf, type Contents } from "../computed";
+import { nearest } from "../loader";
+import { mentions, statementsOf } from "../parse";
+import { awaits } from "../scope";
+import { RESERVED } from "./bindings";
+import { isMistakenForScript } from "./file";
+import { PLUGIN, reach } from "./graph";
+
+/** A larger program may be compiled in parts, whose outline knows the bundler's modules. Linked, it takes a tenth more memory, so only the strong signs count. */
+const MAX_SMALL_BUNDLE = 1_000_000;
+const MAX_LINKED_BUNDLE = 16_000_000;
+/** In a large program, a larger file is taken for a bundle, which spells everything. */
+const MAX_WRITTEN_FILE = 300_000;
+
+const LOOKS_AT_LOADER =
+  /\bmodule(\??\.(?!exports\b)[a-z]|\[| *[,;)\]}])|\b(mainModule|_extensions|_resolveFilename|Module\._cache)\b|\brequire\.main\b(?! *[=!]=)/;
+const HIDES_REQUESTS =
+  /\bcreateRequire\b|\bimport\.meta\b(?!\.(url|dir|dirname|path|file|filename|main|env)\b)|\brequire\b(?!\(["'][^"']*["']\)|\.main)|\bimport\((?!["'][^"']*["']\))|\b(eval|with) ?\(/;
+/** What a bundle gets wrong even if it has one file. */
+const LOOKS_AT_ITSELF = /\b(require\.main|mainModule)\.require\b|\brequire\.cache\[__filename|^require = /m;
+const CHANGES_LOADER =
+  /\b(require\.(cache|extensions)|Module\.(_cache|_extensions|_resolveFilename|prototype\.require))\b|\bimport\(.\.[\w./-]+\?/;
+const SETS_GLOBALS = /(^|;) ?(import ?["'][^.]|(process\.env|global(This)?)\.\w+ ?(\?\?|\|\|)?=(?!=))/m;
+const DISPOSES = /^(await )?using \w+ ?[=:]/m;
+const NAMES_FILE = /["'`]\.\.?\//;
+const NAMES_ENTRY = /^(?=[^]*\bimport\((?!["']))(?=[^]*\bexport\b)[^]*(\bBun\.main\b|import\.meta\.(path|url))/;
+
+function awaitsBeforeEntry(source: string) {
+  const [end, mayAwait] = [source.lastIndexOf("\n// "), mentions(source, /\bawait\b/g)];
+  return mayAwait({ start: 0, end }) && statementsOf(source, 0, end).some(s => mayAwait(s) && awaits(s));
+}
+
+function importOrder(path: string, contents: Contents, seen = new Set([path]), order: string[] = []) {
+  for (const { file, kind } of contents.get(path) ?? [])
+    if (kind === "import-statement" && !seen.has(file)) importOrder(file, contents, seen.add(file), order);
+  return (order.push(path), order);
+}
+
+/** The linker renames such a variable. */
+export const declaresReserved = (source: string) =>
+  source.length <= MAX_SMALL_BUNDLE &&
+  source
+    .matchAll(/^(?:export )?(?:var|let|const|class|(?:async )?function\*?) (__\w+)/gm)
+    .some(([, name]) => RESERVED.test(name));
+
+export function showsLoader({ source, metafile }: Bundle, lessons: Lessons) {
+  if (source.length > MAX_LINKED_BUNDLE) return false;
+  const contents = contentsOf(metafile!);
+  const formats = new Map(Object.entries(metafile!.inputs).map(([name, { format }]) => [resolve(name), format]));
+  const own = [...contents.keys().filter(path => !path.includes("/node_modules/"))];
+  const texts = own
+    .filter(path => /\.[cm]?[jt]sx?$/.test(path) && existsSync(path))
+    .map(path => readFileSync(path, "utf8").replace(/^[ \t]*(\/\/|\/?\*+ ).*/gm, ""));
+  const isLarge = source.length > MAX_SMALL_BUNDLE;
+  if (isLarge && texts.some(text => text.length > MAX_WRITTEN_FILE)) return false;
+  const spells = (pattern: RegExp) => texts.some(text => pattern.test(text));
+  if (Object.values(metafile!.outputs)[0].exports.includes("then") || spells(NAMES_ENTRY)) return true;
+  const isMistaken = (path: string) =>
+    formats.get(path) === "cjs" && existsSync(path) && isMistakenForScript(path, readFileSync(path, "utf8"));
+  if (source.includes('"module.exports": () =>') && source.includes("__toCommonJS(")) return true;
+  if (spells(LOOKS_AT_ITSELF) || own.some(isMistaken)) return true;
+  if (isLarge) return spells(CHANGES_LOADER) || (own.length > 1 && (spells(DISPOSES) || awaitsBeforeEntry(source)));
+  if (spells(PLUGIN)) return true;
+  if (declaresReserved(source)) return true;
+  // Bun runs a package of CommonJS before the modules that are imported ahead of it.
+  const order = importOrder(lessons.entries[0], contents);
+  const firstOwn = order.findIndex(path => formats.get(path) === "esm" && !path.includes("/node_modules/"));
+  if (firstOwn >= 0 && firstOwn < order.findLastIndex(path => formats.get(path) === "cjs") && spells(SETS_GLOBALS))
+    return true;
+
+  const requests = own
+    .flatMap(path => contents.get(path)!)
+    .filter(({ name, file }) => name[0] === "." || own.includes(file));
+  const hasOthers = contents.size > 1 || (lessons.contents?.size ?? 0) > 1 || spells(NAMES_FILE);
+  if (hasOthers && (spells(LOOKS_AT_LOADER) || spells(HIDES_REQUESTS))) return true;
+  const isOrdinary = ({ name, file, kind, type }: (typeof requests)[0]) =>
+    !name.includes("?") &&
+    (!type || requests.every(other => other.file !== file || other.type === type)) &&
+    (kind === "import-statement"
+      ? !/\.c[jt]s$/.test(file) && formats.get(file) !== "cjs"
+      : kind === "require-call" && /cjs|json/.test(formats.get(file)!));
+  const next = (path: string) => contents.get(path)?.map(({ file }) => file) ?? [];
+  const isDropped = (name: string) => !requests.some(request => request.name === name && contents.has(request.file));
+  const isUnusual = (path: string) =>
+    lessons.failing.has(path) ||
+    /"sideEffects":/.test(nearest("package.json", path)) ||
+    (formats.get(path) === "esm" && reach(next(path), next).has(path));
+  return (
+    (requests.length > 0 || spells(/\b(from|import) ["']\./)) &&
+    (!requests.every(isOrdinary) ||
+      own.some(isUnusual) ||
+      texts.flatMap(text => text.match(/(?<=^import ["'])\.[^"']+/gm) ?? []).some(isDropped) ||
+      spells(/\bexport ?\*|\bwith ?\{ ?type:/) ||
+      spells(DISPOSES) ||
+      (source.includes("__export(") && spells(/\* as \w+ from ["']\./)) ||
+      awaitsBeforeEntry(source))
+  );
+}

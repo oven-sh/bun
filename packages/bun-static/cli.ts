@@ -1,0 +1,128 @@
+import { statSync } from "node:fs";
+import { parseArgs } from "node:util";
+import { bootstrap, GIVEN_COMPILER } from "./src/bootstrap";
+import type { compile } from "./src/compile";
+
+const { values, positionals } = parseArgs({
+  allowPositionals: true,
+  options: {
+    "outfile": { type: "string", short: "o" },
+    "allow-code-from-disk": { type: "boolean" },
+    "root": { type: "string" },
+    "asset-naming": { type: "string" },
+    "strict": { type: "boolean" },
+    "image": { type: "boolean" },
+    "explain": { type: "boolean" },
+    "check": { type: "boolean" },
+    "no-collector": { type: "boolean" },
+    "allow-traps": { type: "boolean" },
+    "assume-env": { type: "boolean" },
+    "verify-prebuilt": { type: "boolean" },
+    "sealed": { type: "boolean" },
+    "no-bundle": { type: "boolean" },
+    "map-by-page": { type: "boolean" },
+    "no-function-source": { type: "boolean" },
+    "exec-argv": { type: "string", multiple: true },
+    "signatures": { type: "string" },
+    "asset": { type: "string", multiple: true },
+    "with": { type: "string" },
+    "without": { type: "string" },
+    "keep": { type: "string" },
+    "record": { type: "string" },
+    "observe": { type: "string" },
+    "propose": { type: "string" },
+    "rehearse": { type: "string" },
+    "profile": { type: "string" },
+    "save-profile": { type: "string" },
+  },
+});
+const without = values.without?.split(",") ?? [];
+if (values.propose) {
+  await Bun.write(Bun.stdout, (await import("./src/parts/proposals")).propose(values.propose));
+  process.exit(0);
+}
+if (values.rehearse && positionals.length) {
+  const { rehearse } = await import("./src/rehearse");
+  const fail = (error: Error) => (console.error(`error: ${error.message}`), process.exit(1));
+  console.log(await rehearse(values.rehearse, positionals).catch(fail));
+  process.exit(0);
+}
+if (
+  !positionals.length ||
+  !values.outfile ||
+  (values.with !== undefined && (values.with !== "records" || !values.sealed)) ||
+  without.some(
+    name =>
+      !/^(values|stack|borrow|drops|turns|regions|integers|versions|loops|patterns|closed|layouts|structs|snapshot|inference|parts|solver|annotations|decoys|rare|ownership|proofs|trust|scalars|records|embedding|packing|recursion|leanings|order|modules|system|idioms|delays|settling|appends|ropes|moving|compression|cold|trimming|bundler|paths|steps|futures|pieces|wss|linker|overlap|removal|pages|leads|bootstrap)$/.test(
+        name,
+      ),
+  )
+) {
+  console.error(`usage: bun cli.ts <entry> -o <outfile> [--strict] [--image] [--explain] [--check] [--no-collector] [--allow-traps]
+  [<worker or addon>...] [--root <directory>] [--asset-naming <pattern>] [--allow-code-from-disk] [--exec-argv=<option>]... [--no-function-source] [--sealed [--verify-prebuilt] [--with records]]
+  [--signatures <file>] [--assume-env] [--without values,stack,borrow,drops,turns,regions,integers,versions,loops,patterns,closed,layouts,structs,snapshot,inference,parts,solver,annotations,decoys,rare,ownership,proofs,trust,scalars,records,embedding,packing,recursion,leanings,order,modules,system,idioms,delays,settling,appends,ropes,moving,compression,cold,trimming,bundler,paths,steps,futures,pieces,wss,linker,overlap,removal,pages,leads,bootstrap]
+  [--record <profile>] [--profile <profile> [--save-profile <file>] [--map-by-page]] [--observe <file>] [--no-bundle] [--keep <directory>] [--asset <path>]...
+   or: bun cli.ts --rehearse <executable> -- <command that starts it>`);
+  process.exit(2);
+}
+
+/** A smaller bundle is done before that pays. */
+const BOOTSTRAPS_FROM = 4e6;
+
+try {
+  const isLarge = values["no-bundle"] && (GIVEN_COMPILER || statSync(positionals[0]).size >= BOOTSTRAPS_FROM);
+  const build: typeof compile =
+    isLarge && !without.includes("bootstrap") ? bootstrap : (await import("./src/compile")).compile;
+  const result = await build(positionals[0], {
+    outfile: values.outfile,
+    otherEntries: positionals.slice(1),
+    allowCodeFromDisk: values["allow-code-from-disk"],
+    root: values.root,
+    assetNaming: values["asset-naming"],
+    strict: values.strict,
+    image: values.image,
+    check: values.check,
+    noCollector: values["no-collector"],
+    explain: values.explain,
+    allowTraps: values["allow-traps"],
+    assumeEnv: values["assume-env"],
+    sealed: values.sealed,
+    withRecords: values.with === "records",
+    verify: values["verify-prebuilt"],
+    noFunctionSource: values["no-function-source"],
+    execArgv: values["exec-argv"],
+    signatures: values.signatures,
+    assets: values.asset,
+    without,
+    noBundle: values["no-bundle"],
+    mapByPage: values["map-by-page"],
+    keep: values.keep,
+    record: values.record,
+    observe: values.observe,
+    profile: values.profile,
+    saveProfile: values["save-profile"],
+  });
+  const { emitter, source } = result;
+  if (result.inParts !== undefined)
+    console.log(`${result.inParts} functions are compiled in parts, with dynamic objects: ${result.reason}`);
+  else if (result.reason) console.log(`some objects are dynamic: ${result.reason}`);
+  for (const { name, reason } of emitter?.plan.inference.snapshot.units.values() ?? [])
+    console.log(`${name} runs in AOT: ${reason}`);
+  for (const path of result.workers) console.log(`the worker ${path} runs in AOT`);
+  for (const path of result.forked) console.log(`the forked module ${path} runs in AOT`);
+  for (const caveat of result.caveats) console.error(`warning: ${caveat}`);
+  if (values.explain && emitter) console.log((await import("./src/report")).explain(emitter, source));
+  console.log(result.summary);
+} catch (error) {
+  // Each pass recurses, and generated code may nest thousands deep.
+  if (
+    /Maximum call stack size|Not enough stack space/.test(`${error}`) &&
+    !process.env.BUN_JSC_maxPerThreadStackUsage
+  ) {
+    const cmd = ["/bin/sh", "-c", 'ulimit -s 262144; exec "$@"', "sh", ...process.argv];
+    const env = { ...process.env, BUN_JSC_maxPerThreadStackUsage: "250000000" };
+    process.exit(Bun.spawnSync({ cmd, env, stdio: ["inherit", "inherit", "inherit"] }).exitCode ?? 1);
+  }
+  console.error((error as Error).name === "Error" ? `error: ${(error as Error).message}` : error);
+  process.exit(1);
+}

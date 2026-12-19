@@ -1,0 +1,78 @@
+// Runs the tests as CI does: each file in a process of its own.
+// bun test/run.ts [--shard 1/4] [static system ...]
+
+import { readdirSync } from "node:fs";
+import { availableParallelism } from "node:os";
+import { join } from "node:path";
+import { parseArgs } from "node:util";
+import * as ci from "../../../scripts/buildkite.ts";
+import { hasTier } from "./tier";
+
+const { values, positionals } = parseArgs({
+  options: { shard: { type: "string", default: "1/1" } },
+  allowPositionals: true,
+});
+const [shard, shards] = values.shard.split("/").map(Number);
+const all = positionals.length
+  ? positionals.map(name => `${name}.test.ts`)
+  : readdirSync(import.meta.dir).filter(name => name.endsWith(".test.ts"));
+// On 16 processors. The others take under a minute on average.
+// prettier-ignore
+const MINUTES: Record<string, number> = {
+  parts: 8, ropes: 7, checkers: 4, annotations: 3, language: 3, system: 3, static: 2.5, peaks: 2.5, modules: 2,
+  "found-memory": 2, "harden-own": 2, "harden-types": 2, ownership: 2, records: 1.5, solver: 1.5, pages: 1.5,
+};
+const minutesOf = (file: string) => MINUTES[file.split(".")[0]] ?? 0.6;
+// The longest that is left goes to the shard that has the least.
+const loads = new Array<number>(shards).fill(0);
+const files: string[] = [];
+for (const file of all.sort().sort((a, b) => minutesOf(b) - minutesOf(a))) {
+  const least = loads.indexOf(Math.min(...loads));
+  loads[least] += minutesOf(file);
+  if (least === shard - 1) files.push(file);
+}
+if (!files.length) throw new Error(`there are no tests in shard ${values.shard}`);
+if (!hasTier) throw new Error("this Bun has no static tier, so its tests would all be skipped");
+
+// A build has threads of its own, and some tests measure time.
+const concurrency = Math.min(Math.ceil(availableParallelism() / 2), 20);
+
+/** The output, if it fails. */
+async function failureOf(file: string) {
+  ci.startGroup(file);
+  await using child = Bun.spawn({
+    cmd: [process.execPath, "test", "--timeout=900000", `--max-concurrency=${concurrency}`, `./test/${file}`],
+    cwd: join(import.meta.dir, ".."),
+    // With any option, a program starts by another path.
+    env: { ...process.env, BUN_OPTIONS: undefined, BUN_ENABLE_CRASH_REPORTING: "0" },
+    stdio: ["ignore", "inherit", "pipe"],
+  });
+  let output = "";
+  for await (const text of child.stderr.pipeThrough(new TextDecoderStream())) {
+    process.stderr.write(text);
+    output += text;
+  }
+  return (await child.exited) ? ci.stripAnsi(output).replace(/^(\(pass\)|✓) .*\n/gm, "") : undefined;
+}
+
+const failed: string[] = [];
+for (const file of files) {
+  const output = await failureOf(file);
+  if (output === undefined) continue;
+  failed.push(file);
+  const path = `packages/bun-static/test/${file}`;
+  const first = ci.escapeHtml(/^(?:\(fail\)|✗) (.*)/m.exec(output)?.[1] ?? "failed");
+  ci.reportAnnotationToBuildkite({
+    label: path,
+    style: process.env.STATIC_TIER_SOFT_FAIL ? "warning" : "error",
+    content: [
+      `<details><summary><a href="${ci.getFileUrl(path)}"><code>${path}</code></a> - ${first} on <a href="${ci.getBuildUrl()}">${ci.getBuildLabel()}</a></summary>`,
+      "```terminal\n" + ci.escapeCodeBlock(output.slice(-20_000)) + "\n```",
+      "</details>\n\n",
+    ].join("\n\n"),
+  });
+}
+ci.markBuildkiteStepReported();
+console.log(`${files.length - failed.length} of ${files.length} files pass.`);
+for (const file of failed) console.log(`Failed: ${file}`);
+process.exitCode = failed.length ? 1 : 0;

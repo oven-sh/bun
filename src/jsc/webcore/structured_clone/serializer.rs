@@ -1176,6 +1176,9 @@ impl<'a> Serializer<'_, 'a> {
         self.world.heap().check_termination()?;
         match value {
             Kind::CompiledObject(object) => return self.compiled_object(object),
+            Kind::OtherObject(object) if object.to_js().is_static_tier_wrapper() => {
+                return self.static_tier_object(object);
+            }
             Kind::OtherObject(object) => return self.other_object(object),
             Kind::Map(map) => {
                 if self.open(map.upcast(), tag::MAP)? {
@@ -2018,6 +2021,15 @@ impl<'a> Serializer<'_, 'a> {
     }
 
     // ── everything else ──
+
+    #[cold]
+    fn static_tier_object(&mut self, object: JsLocal<'a, JSObject>) -> Result<()> {
+        let likeness = object.to_js().likeness(self.world.script()?.global())?;
+        match Kind::of(JsLocal::new(self.world.heap(), likeness)) {
+            Kind::OtherObject(likeness) => self.other_object(likeness),
+            likeness => self.value(likeness),
+        }
+    }
 
     fn other_object(&mut self, object: JsLocal<'a, JSObject>) -> Result<()> {
         let class = Class::of(object);

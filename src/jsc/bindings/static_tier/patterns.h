@@ -1,0 +1,157 @@
+// clang-format off
+// The patterns that a program with the system library makes at run time. Yarr compiles and matches them, which needs no VM.
+
+// The program of one. Its source is behind this, in UTF-16.
+struct YarrProgram { u32 groups, mark, serial, flags, length; };
+// No destructor tells when a pattern is gone, so only the latest ones stay compiled. Each may be used as sticky or not.
+struct YarrEntry { u32 serial; JSC::Yarr::BytecodePattern* forms[2]; };
+LARGE_TABLE(YarrEntry, yarr_entries, 1 << 16);
+static u32 yarr_room = 1024, yarr_misses;
+
+static WTF::BumpPointerAllocator* yarr_allocator;
+// They are compiled again when they are next used.
+static void forget_yarr(void) { memset(yarr_entries, 0, yarr_room * sizeof *yarr_entries), yarr_allocator = nullptr; }
+
+// Yarr checks the thread's own stack, and reads a few options.
+template<typename Run> INLINE void in_yarr(Run run) {
+  auto& options = g_jscConfig.options;
+  B is_early = !options.isFinalized;
+  if (is_early) options.allowUnfinalizedAccess = options.useRegExpAlternationFactoring = true, options.maxRegExpStackSize = 192 * MB;
+  Natives::onThreadStack(run);
+  if (is_early) options.allowUnfinalizedAccess = false;
+}
+static JSC::Yarr::BytecodePattern* yarr_form(YarrProgram* p, B sticky) {
+  using namespace JSC::Yarr;
+  static u32 serials;
+  if (!yarr_allocator) yarr_allocator = new BumpPointerAllocator;
+  YarrEntry* entry = yarr_entries + (p->serial & (yarr_room - 1));
+  if (!p->serial || entry->serial != p->serial) {
+    // More patterns are in use than there is room for.
+    if (p->serial && ++yarr_misses > yarr_room && yarr_room < std::size(yarr_entries)) yarr_room *= 2, yarr_misses = 0;
+    entry = yarr_entries + ((p->serial = ++serials) & (yarr_room - 1));
+    for (auto* form : std::exchange(*entry, { p->serial, {} }).forms) delete form;
+  }
+  if (entry->forms[sticky]) return entry->forms[sticky];
+  auto flags = OptionSet<Flags>::fromRaw(p->flags);
+  auto error = JSC::Yarr::ErrorCode::NoError;
+  flags.set(Flags::Sticky, sticky);
+  String source = StringImpl::create8BitIfPossible(std::span((const char16_t*)(p + 1), p->length));
+  YarrPattern pattern(source, flags, error, ExecutionMode::IncludeSubpatterns, PatternAnalysis::Performed);
+  if (hasError(error) || pattern.offsetsSize() > RE_REGISTERS) return 0;
+  p->groups = pattern.m_numSubpatterns + 1;
+  return entry->forms[sticky] = byteCompile(pattern, yarr_allocator, error, nullptr, source).release();
+}
+// A longer source is looked up by its length, and may stay a rope. link.ts and open/utilities.js have the same number.
+constexpr u64 LONG_SOURCE = 8192;
+// Of two strings of the same length. The second is flat.
+static B is_same_source(P s, P known) {
+  if (!is_sum(s) || IS_WIDE(s) > IS_WIDE(known) || !is_seldom_read(s, 1)) return s == known || str_matches(s, known, 0);
+  u16 piece[4096];
+  for (u64 at = 0, wide = IS_WIDE(known), count; (count = std::min(LEN(s) - at, std::size(piece))); at += count)
+    if (copy_range((P)piece, wide, s, at, count); memcmp(piece, DATA(known) + (at << wide), count << wide)) return false;
+  return true;
+}
+// What the build has compiled of a pattern that the profile has, or undefined.
+static V re_recorded(P source, P flags) {
+  if (!program.recorded_patterns) return 0;
+  const u32 *table = (u32*)R_P(program.recorded_patterns), count = *table++;
+  for (const u32& hash : std::ranges::equal_range(std::span(table, count), LEN(source) > LONG_SOURCE ? LEN(source) : (u32)str_hash(source))) {
+    P list = R_P((&hash)[count]), own = V_P(ELEMENT(list, 1));
+    B is_same = LEN(own) == LEN(flags) && LEN(ELEMENT(list, 0)) == LEN(source);
+    for (u32 n = 0; n < LEN(own); n++) is_same &= view_of(flags).contains((char16_t)str_code(own, n));
+    if (is_same && is_same_source(source, V_P(ELEMENT(list, 0)))) return P_V(list);
+  }
+  return 0;
+}
+// A line of JSON in a file beside the profile.
+RARE void add_to_profile(const char* suffix, StringBuilder& line) {
+  u64 length;
+  P bytes = str_encode(str_of(line.toString()), &length);
+  int fd = open((std::string(R_P(parts.profile)) + suffix).c_str(), O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0666);
+  if (fd < 0 || write(fd, bytes, length) < 0 || close(fd)) die("cannot write to the profile");
+  dealloc(bytes);
+}
+RARE void record_pattern(P source, P flags) {
+  StringBuilder line;
+  line.appendQuotedJSONString(makeString(view_of(flags), '/', view_of(source))), line.append('\n');
+  add_to_profile(".patterns", line);
+}
+// A long source takes memory and time even if its pattern is never used.
+static void re_note_new(P source, P flags) {
+  if (marks && LEN(source) > LONG_SOURCE) record_pattern(source, flags);
+}
+INLINE u32 add_to_crc(u32 crc, u8 byte) {
+  for (int n = (crc ^= byte, 0); n < 8; n++) crc = crc >> 1 ^ (crc & 1) * 0xedb88320;
+  return crc;
+}
+// A pattern that keeps the interpreter busy gets the mark that its matcher would have set, and any other the next one. See "marksOfMatchers".
+RARE void record_search(P pattern, P s) {
+  static auto* costs = new HashMap<u64, u64>;
+  u64& cost = costs->add(P_V(pattern) << 32 | 2 * LEN(pattern) | IS_WIDE(s), 0).iterator->value;
+  constexpr u64 BUSY = 512;
+  B is_first = !cost;
+  if (state.counting.cause || cost >= BUSY || ((cost += LEN(s) + 16) < BUSY && !is_first)) return;
+  u32 crc = ~0u;
+  for (u64 at = 0, end = 4 * re_end((i32*)DATA(pattern), LEN(pattern)); at < end + 4; at++) crc = add_to_crc(crc, at < end ? DATA(pattern)[at] : 0);
+  note_use(~crc + (cost < BUSY)), note_use((IS_WIDE(s) ? crc : ~crc) + (cost < BUSY));
+}
+INLINE void note_search(P pattern, P s) {
+  if (UNLIKELY(marks)) record_search(pattern, s);
+}
+// Fills in a program that has room for the source and for a last word of 0. Returns whether it compiles.
+static B re_compile(P code, P source, P flags) {
+  auto* p = (YarrProgram*)DATA(code);
+  auto parsed = JSC::Yarr::parseFlags(view_of(flags));
+  if (!parsed || 4ul * LEN(code) < sizeof *p + 2ul * LEN(source) + 4) return false;
+  *p = { 0, YARR_MARK, 0, parsed->toRaw(), LEN(source) };
+  for (u32 n = 0; n < LEN(source); n++) ((char16_t*)(p + 1))[n] = str_code(source, n);
+  if (marks) record_pattern(source, flags);
+  B compiles;
+  return in_yarr([&] { compiles = yarr_form(p, parsed->contains(JSC::Yarr::Flags::Sticky)); }), compiles;
+}
+INLINE i64 yarr_run(YarrProgram* p, P s, i64 from, B sticky) {
+  i32 at = -1;
+  if ((from = i64_max(from, 0)) > LEN(s)) return -1;
+  in_yarr([&] {
+    auto* form = yarr_form(p, sticky);
+    auto splits_pair = [&](i64 n) { return form->eitherUnicode() && n > 0 && n < LEN(s) && U16_IS_LEAD(str_code(s, n - 1)) && U16_IS_TRAIL(str_code(s, n)); };
+    if (!form || (sticky && splits_pair(from))) return;
+    do at = JSC::Yarr::interpret(form, view_of(s), from + splits_pair(from), (u32*)state.re_registers);
+    while (splits_pair(from = at));
+  });
+  if (at < 0) return -1;
+  for (u32 n = 2; n < 2 * p->groups; n += 2)
+    if (i32* range = state.re_registers + n; range[0] < 0 || range[1] < range[0]) range[0] = range[1] = -1;
+  return at;
+}
+// One that keeps Yarr busy is known by its source.
+RARE void record_yarr_search(YarrProgram* p) {
+  static auto* counts = new HashMap<YarrProgram*, u8>;
+  if (++counts->add(p, 0).iterator->value) return;
+  u32 crc = ~0u;
+  for (u8 byte : std::span((u8*)(p + 1), 2 * p->length)) crc = add_to_crc(crc, byte);
+  note_use(~crc);
+}
+static i64 yarr_search(P code, P s, i64 from, B sticky) {
+  if (UNLIKELY(marks)) record_yarr_search((YarrProgram*)DATA(code));
+  return yarr_run((YarrProgram*)DATA(code), s, from, sticky);
+}
+// The rest of a search that takes far too long. Yarr remembers what has failed, and gives up only where the engine does.
+RARE i64 re_hand_over(const i32* code, u64 size_and_width, P data, u64 length, i64 from, i64 last) {
+  u32 size = size_and_width / 2, count = code[size - 3];
+  // See "withSharedSets" of src/patterns.ts.
+  P source = code[size - 2] < 0 ? R_P(code[size - 4]) : 0;
+  if (source) count = LEN(source);
+  StringBuilder flags;
+  for (char flag : { 'i', 'm', 's', 'u', 'v' }) if (code[size - 2] >> (flag - 'a') & 1) flags.append(flag);
+  auto* p = new (fastMalloc(sizeof(YarrProgram) + 2 * count)) YarrProgram { 0, YARR_MARK, 0, JSC::Yarr::parseFlags(flags.toString())->toRaw(), count };
+  for (u32 n = 0; n < count; n++) ((u16*)(p + 1))[n] = source ? str_code(source, n) : UNTYPED(u16, (P)(code + re_end(code, size)) + 2 * n);
+  Sequence text { { IMMORTAL | STRING_TAG }, length, P_R(data), size_and_width & WIDE };
+  i64 at = yarr_run(p, (P)&text, from, from == last);
+  return fastFree(p), at;
+}
+// Why a pattern is invalid.
+static P re_problem(P source, P flags) {
+  if (!JSC::Yarr::parseFlags(view_of(flags))) return str_ascii("Invalid flags supplied to RegExp constructor.");
+  return str_of(JSC::Yarr::errorMessage(JSC::Yarr::checkSyntax(view_of(source), view_of(flags))));
+}

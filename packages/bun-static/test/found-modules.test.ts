@@ -1,0 +1,240 @@
+// What test/fuzzers/modules has found. Each program has to print what it prints in Bun.
+
+import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+import { hasInCode } from "../src/skim";
+
+const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
+
+async function spawn(cwd: string, ...cmd: string[]) {
+  await using proc = Bun.spawn(cmd, { cwd, env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return { stdout, stderr, exitCode };
+}
+/** The first file is the entry. */
+function agrees(name: string, files: Record<string, string>, ...flags: string[]) {
+  test.concurrent(
+    [name, ...flags].join(" "),
+    async () => {
+      using directory = tempDir("static-found", files);
+      const [cwd, entry] = [String(directory), Object.keys(files)[0]];
+      const built = await spawn(
+        cwd,
+        bunExe(),
+        join(import.meta.dir, "../cli.ts"),
+        entry,
+        "-o",
+        "program",
+        // A build that checks evaluates no declarations.
+        ...(flags.includes("--sealed") ? [] : ["--check"]),
+        ...flags,
+      );
+      expect(built).toMatchObject({ stderr: "", exitCode: 0 });
+      const { stdout } = await spawn(cwd, bunExe(), entry);
+      expect(await spawn(cwd, ...(isASAN ? ["setarch", "-R"] : []), "./program")).toEqual({
+        stdout,
+        stderr: "",
+        exitCode: 0,
+      });
+    },
+    600_000,
+  );
+}
+const found = (name: string) => ({ [name]: readFileSync(join(import.meta.dir, "found/modules", name), "utf8") });
+const [OPEN, PARTS] = [
+  ["--without", "closed"],
+  ["--without", "inference"],
+];
+const ATTEMPT = "function attempt(f) { try { console.log(f()); } catch (error) { console.log(error.name); } }";
+
+describe.skipIf(!hasTier)("found in modules and scopes", () => {
+  let finalizers = "if (n === 99) throw 0;";
+  for (let depth = 0; depth < 30; depth++)
+    finalizers = `for (const k of [1, 2]) { try { if (n === ${depth}) return [n]; if (n % 2) break; } finally { steps++; ${finalizers} } break; }`;
+  for (const flags of [[], OPEN, PARTS]) {
+    agrees("scopes", found("scopes.cjs"), ...flags);
+    agrees(
+      "nested finalizers",
+      {
+        "main.mjs": `let steps = 0; function f(n) { ${finalizers} } for (const n of [0, 9, 40]) console.log(f(n + process.argv.length), steps);`,
+      },
+      ...flags,
+    );
+  }
+  test("a pattern as the default export is skipped", () => {
+    expect(hasInCode("export default /'/;\nmark;", /mark/g)).toBe(true);
+  });
+  agrees("the prelude's names at the top level", {
+    "main.mjs": `import { join } from "path"; const __module = [1]; function __outside() {} function* g() { yield 1; }
+      const all = [...g()]; console.log(__module, join("a"), all, __outside.name);`,
+  });
+  agrees("another name for Symbol", {
+    "main.mjs": `const S = Symbol; console.log("a".match({ [S.match]: () => process.argv.length }));`,
+  });
+  agrees("a sum of 15000 terms", {
+    "main.mjs": `const f = x => x${' + "a" + x'.repeat(7500)}; console.log(f(process.argv.length).length);`,
+  });
+  agrees(
+    "a store of the first value to an object of another module",
+    {
+      "main.mjs": `setTimeout(() => { const { state, bytes, change } = require("./a.mjs"); change(); require("./b.mjs"), require("./c.mjs"); console.log(state.n, bytes[0]); }); export {};`,
+      "a.mjs": `export const state = { n: 1 }, bytes = new Uint8Array([1]); export function change() { state.n = bytes[0] = 2; }`,
+      "b.mjs": `import { state } from "./a.mjs"; state.n = 1; export {};`,
+      "c.mjs": `import { bytes } from "./a.mjs"; bytes[0] = 1; export {};`,
+    },
+    "--sealed",
+    "--without",
+    "linker",
+  );
+  agrees(
+    "stores of modules, and the declarations behind them",
+    {
+      "main.mjs": `setTimeout(() => {
+        const a = require("./a.mjs");
+        console.log(a.tagged.tag), a.change();
+        require("./alias.mjs"), require("./value.mjs"), require("./symbol.mjs"), require("./builtin.mjs");
+        console.log(a.first, a.second, Error.stackTraceLimit, require("./own.mjs").own, require("./reader.mjs").seen());
+      }); export {};`,
+      "a.mjs": `export const first = { n: 1 }, second = { n: 1 }, changed = { n: 1 }, pending = {}, tagged = { tag: Symbol("a") };
+        export function change() { first.n = second.n = [Error][0].stackTraceLimit = 2; }`,
+      "builtin.mjs": `export const E = Error; E.stackTraceLimit = 10;`,
+      "alias.mjs": `import { first } from "./a.mjs"; export const mine = { first }; mine.first.n = 1;`,
+      "value.mjs": `import { second } from "./a.mjs"; export const usual = { n: 1 }; second.n = usual.n;`,
+      "symbol.mjs": `import { tagged } from "./a.mjs"; export const n = [0].map(() => (tagged.tag = Symbol("b")));`,
+      "own.mjs": `export const own = { n: 0 }, given = Object.assign(own, { n: process.argv.length }); own.n = 0;`,
+      "writer.mjs": `import { changed, pending } from "./a.mjs";
+        changed.n = 5; pending.n = process.argv.length;
+        export function f() {} f.n = process.argv.length;`,
+      "reader.mjs": `import { changed, pending } from "./a.mjs"; import { f } from "./writer.mjs";
+        const w = Object.values(changed), y = pending.n, z = f.n;
+        export const seen = () => [w, y, z];`,
+    },
+    "--sealed",
+    "--without",
+    "linker",
+  );
+  agrees(
+    "declarations behind a store that changes nothing, or that is left",
+    {
+      "main.mjs": `setTimeout(() => console.log(require("./reader.mjs").seen())); export {};`,
+      "a.mjs": `export const options = { strict: true, n: 1, m: 1 }, registry = {}, pattern = /a/g, parser = { stack: [], size: 3 };
+        export function reset() { parser.stack = []; }`,
+      "same.mjs": `import { options, pattern } from "./a.mjs";
+        options.strict = true;
+        export function Shape() {} Shape.prototype.kind = "shape";
+        export const later = { m: 1 }; options.m = later.m; later.m = 2;
+        export const added = []; options.n = added.push(1);
+        export const count = (pattern.lastIndex = 0, added.push(2)), all = [...added];`,
+      "plugin.mjs": `import { reset } from "./a.mjs"; export function plugin() {} reset(); plugin.id = "one";`,
+      "register.mjs": `import { registry } from "./a.mjs"; import { plugin } from "./plugin.mjs"; registry[plugin.id] = plugin;`,
+      "reader.mjs": `import { options, parser, registry } from "./a.mjs"; import { Shape, added, all } from "./same.mjs"; import "./register.mjs";
+        const sizes = [], n = sizes.push(parser.size), copy = [...sizes], kind = new Shape().kind, ids = Object.keys(registry);
+        export const seen = () => [n, copy, kind, ids, options, added, all];`,
+    },
+    "--sealed",
+    "--without",
+    "linker",
+  );
+  agrees("an eval that spells the name of a helper of the bundler", {
+    "main.mjs": `import bundled from "bundled"; console.log(bundled(process.argv.length));`,
+    "node_modules/bundled/index.js": `"use strict"; var __toESM = x => x; module.exports = n => eval("__toESM(" + n + ")");`,
+  });
+  agrees("a strict eval inside of a variable whose name it cannot spell", {
+    "main.cjs": `var package = [1]; class A { f(text) { return eval(text); } } console.log(package, new A().f(process.argv.length + ""));`,
+  });
+  agrees("createRequire as a member", {
+    "main.mjs": `import { createRequire } from "module"; const tools = { createRequire };
+      console.log(tools.createRequire(import.meta.url)("./other.cjs"));`,
+    "other.cjs": `module.exports = 5;`,
+  });
+  agrees("eval beside an import under another name", {
+    "main.mjs": `import { list as t } from "./other.mjs";
+      const early = eval(["t", 2].join("+"));
+      class A { #x = t.length; f() { return eval("this.#x"); } }
+      console.log(process.argv.length, early, new A().f(), eval(...process.argv.slice(9)));`,
+    "other.mjs": `export const list = [1];`,
+  });
+  agrees("a top-level await that looks like a call", {
+    "main.js": `function f() { return Array.from(arguments); } console.log(await (async () => f(process.argv.length))());`,
+  });
+  agrees("a package with eval and the names of the bundler's helpers", {
+    "main.mjs": `import bundled from "bundled"; import sloppy from "sloppy"; console.log(bundled(), sloppy());`,
+    "node_modules/bundled/index.js": `var __commonJS = 1, __toESM = 2; module.exports = () => [{ __commonJS }, __toESM, eval("3")];`,
+    "node_modules/sloppy/index.js": `module.exports = function (x) { return [delete x, (count = process.argv.length)]; };`,
+  });
+  test.concurrent(
+    "evaluated text that needs no engine",
+    async () => {
+      using directory = tempDir("static-found", {
+        "main.cjs": `const hide = text => text + " ".repeat(process.argv.length); let count = 0;
+        console.log(eval(hide("let x = 5; x; const y = x++ + count++;")), count);
+        with ({ other: 1 }) console.log(eval(hide("count + 1")), eval("({ other: 'other' }).other"));`,
+      });
+      await spawn(String(directory), bunExe(), join(import.meta.dir, "../cli.ts"), "main.cjs", "-o", "program");
+      const { stdout, stderr } = await spawn(
+        String(directory),
+        "env",
+        "BUN_STATIC_STATS=1",
+        ...(isASAN ? ["setarch", "-R"] : []),
+        "./program",
+      );
+      expect(stdout).toBe("5 1\n2 other\n");
+      expect(stderr).not.toContain("starting the engine");
+    },
+    600_000,
+  );
+  agrees("a variable named Math beside the loader", {
+    "main.cjs": `var Math = 0; console.log(Math, "./a.js", typeof module.path, module.children);`,
+  });
+  agrees("direct eval", found("texts.cjs"));
+  agrees("a sloppy entry", {
+    "main.cjs": `"use strict".length;
+      function twice() {} var twice, local = 1;
+      const counter = ((__value, __code) => () => __value++ + __code)(1, 2);
+      (function await() { "use strict"; })();
+      console.log(process.argv.length, typeof twice, delete local, counter(), counter(), (function () { return typeof this; })());`,
+  });
+  agrees("a strict entry that reads its exports", {
+    "main.cjs": `"use strict"; exports.x = 1; module.exports; console.log(module.exports);`,
+  });
+  agrees("the compiler's spellings in strings", {
+    "main.mjs": `console.log(${JSON.stringify('(()=>{throw new Error("Cannot require module "+"a");})()')});`,
+  });
+  agrees("linked modules", {
+    "main.cjs": `const early = require("./strict.mjs").f();
+      require("./with.mjs"), require("./early.mjs"), require("./eval.mjs");
+      const maker = { createRequire: x => x };
+      console.log(early, maker.createRequire(1), require("./nameless.mjs").default.kind);
+      if (process.argv[9]) require("waits");`,
+    "strict.mjs": `export const x = "other"; function g(a = 1) { return typeof this; } export const f = () => g();`,
+    "with.mjs": `console.log("\\nwith (", (function () { return typeof this; })());`,
+    "early.mjs": `${ATTEMPT} attempt(() => typeof K); attempt(() => ([y] = [1])); export class K {} let y = 0;`,
+    "eval.mjs": `import { x as y } from "./strict.mjs"; const x = "own", Map = 1; console.log(eval("[x, y, Map]"));`,
+    "nameless.mjs": `export default class { static kind = typeof import.meta.url; }`,
+    "node_modules/waits/index.js": `await 0; export {};`,
+  });
+  agrees("a module of a package with eval and no exports", {
+    "main.mjs": `import "pkg";`,
+    "node_modules/pkg/index.js": `import "./other.js";\nconsole.log(eval("1"), (function () { return typeof this; })());`,
+    "node_modules/pkg/other.js": `console.log("other"); export {};`,
+  });
+  agrees("files of a package that name the loader's variables", {
+    "main.mjs": `import "pkg/script.js"; import "pkg/module.mjs";`,
+    "node_modules/pkg/script.js": `"use strict"; exports.v = 1; console.log(module.exports);`,
+    "node_modules/pkg/module.mjs": `const load = name => require("./lib/" + name); export { load as require }; console.log(load("a.js"));`,
+    "node_modules/pkg/lib/a.js": `module.exports = 5;`,
+  });
+  agrees("import.meta in CommonJS", {
+    "main.cjs": `require(process.argv[9] ?? "./other.js");`,
+    "other.js": `const meta = import.meta; __dirname = 1; console.log(typeof meta.url);`,
+  });
+  const fields = Array.from({ length: 2100 }, (_, n) => `f${n} = [n];`).join("\n");
+  agrees("a class with thousands of fields", {
+    "main.mjs": `const n = process.argv.length; class A { ${fields} } console.log(Object.values([new A(), new A()][n & 1]).length);`,
+  });
+  agrees("a symbol of patterns that is destructured", {
+    "main.mjs": `const { replace } = Symbol; console.log("a".replace({ [replace]: () => process.argv.length }, ""));`,
+  });
+});

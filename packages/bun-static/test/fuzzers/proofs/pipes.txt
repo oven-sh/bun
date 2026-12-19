@@ -1,0 +1,113 @@
+# The forms of pipes.ts. A heading is a type, with its operator in front:
+# i, d, s and b are integers, doubles, strings and booleans, and X, Y and Z any types. LX is a list, OX may be undefined, MX is a map,
+# DX a dictionary, TX a set, GX an iterable for one use HX an asynchronous one and AX a promise.
+# RXY is a record, CXY an instance of K, PXY a pair and FXY a function.
+# «X» is a value, and «X y=Y» one that may use $y. «?X $x» is a string with all that $x holds. The first form of a type needs only smaller ones.
+# A form with braces around it is the body of a function.
+
+[X]
+(«b» ? «X» : «X») ¦ «RXY».a ¦ «RYX».b ¦ «PXY»[0] ¦ «FYX»(«Y») ¦ («OX» ?? «X») ¦ «CXY».a ¦ «CXY».first() ¦ «CYX».second ¦ «CYZ».visit(($y, $z) => «X y=Y z=Z»)
+«LY».reduce(($x, $y) => «X x=X y=Y», «X») ¦ (late ? «X» : «X») ¦ «FYX».call(null, «Y») ¦ same(«X») ¦ apply($y => «X y=Y», «Y») ¦ guard(() => «X») ¦ last(«X», «X», «X») ¦ last(«X», ...«LX»)
+{ const $y = «Y»; return «X y=Y»; } ¦ { const $y = «Y», $z = «Y y=Y»; return «X y=Y z=Y»; } ¦ { const { a: $y, b: $z } = «RYZ»; return «X y=Y z=Z»; } ¦ { const [$y, $z] = «PYZ»; return «X y=Y z=Z»; }
+{ const [$y = «Y», ...$r] = «LY»; return «X y=Y r=LY»; } ¦ { const { a: $y = «Y» } = «ROYZ»; return «X y=Y»; } ¦ { const $y = «OY»; if ($y === undefined) return «X»; return «X y=Y»; }
+{ let $x = «X»; for (const $y of «GY») $x = «X x=X y=Y»; return $x; } ¦ { let $x = «X»; for (let $k = 0; $k < 3; $k++) if («b k=i») $x = «X k=i»; return $x; }
+{ let $x = «X», $w = $x; for (let $k = 0; $k < 3; $k++) { $w = $x; $x = «X k=i»; } return $w; } ¦ { for (const $y of «GY») if («b y=Y») return «X y=Y»; return «X»; }
+{ let $x = «X»; «LY».forEach($y => { if («b y=Y») $x = «X y=Y»; }); return $x; } ¦ { let $x = «X»; const $f = () => $x; $x = «X»; return $f(); }
+{ const $x = «X»; noise(n); return $x; } ¦ { const $x = «X»; try { return «X»; } catch { return $x; } } ¦ { try { const $y = «Y»; fail(«b»); return «X y=Y»; } catch { return «X»; } }
+{ let $x = «X»; try { $x = «X»; fail(«b»); $x = «X»; } catch {} return $x; } ¦ { try { return «X»; } finally { «Y»; } } ¦ { switch («i» % 3) { case 0: return «X»; case 1: «Y»; } return «X»; }
+{ const $r = «RXY», $x = $r.a; $r.a = «X»; return $x; } ¦ { const $f = $y => «X y=Y», $x = $f(«Y»); $f(«Y»); return $x; } ¦ { const $f = ($k, $x) => ($k ? $f($k - 1, «X k=i x=X») : $x); return $f(2, «X»); }
+{ let $x = «X»; outer: for (const $y of «LY») for (const $z of «GZ y=Y») { if («b z=Z») continue outer; $x = «X y=Y z=Z»; if («b») break outer; } return $x; }
+option({ a: «X», b: «X» }) ¦ option({ b: «X» }) ¦ (count++, «X») ¦ keep(«X»)
+(«e».k++, «X») ¦ («e».k += «i», «X») ¦ { const $e = «e»; $e.k++; return «X»; } ¦ { const $e = { k: 0 }, $x = «X e=e»; count += $e.k; return $x; }
+{ const $y = «Y»; let $c = 0; const $f = $y => ($c++, «X y=Y»), $x = $f($y); count += $c; return $x; } ¦ { const $y = «Y», $r = [0], $x = (($r, $y) => ($r[0]++, «X y=Y»))($r, $y); count += $r[0]; return $x; }
+{ const $y = «RXY», $e = { k: 0 }, $x = tally($e, $y); count += $e.k; return $x; } ¦ { let $c = 0; const $r = «LY».map($y => ($c++, «X y=Y»)); count += $c; return $r[0] ?? «X»; }
+
+# A counter, which shows whether something has run twice.
+[e]
+{k: 0}
+[i]
+n ¦ 1 ¦ («i» + «i») ¦ («i» * 3 + 1) ¦ («i» % 7) ¦ («d» | 0) ¦ «LX».length ¦ «s».length ¦ «MX».size ¦ «TX».size ¦ «LX».findIndex($x => «b x=X») ¦ «LX».indexOf(«X») ¦ Math.max(0, ...«Li») ¦ ++count ¦ «s».indexOf(«s»)
+Object.keys(«DX»).length ¦ { const $s = «s»; let $h = 0; for (let $k = 0; $k < $s.length; $k++) $h = ($h * 31 + $s.charCodeAt($k)) | 0; return $h; }
+[d]
+(«i» / 4) ¦ («d» + «i») ¦ («d» * «d») ¦ -«i» ¦ Math.min(«d», «i») ¦ «i» ¦ Number(«s») ¦ (late ? «i» * 1e9 : «i») ¦ (late ? "" + «i» : «d»)
+[b]
+(«i» % 3 !== 0) ¦ !«b» ¦ («b» && «b») ¦ («b» || «b») ¦ («X» === «X») ¦ («OX» != null) ¦ !!«OX» ¦ («d» < «d») ¦ («s» < «s») ¦ «LX».some($x => «b x=X») ¦ «LX».every($x => «b x=X») ¦ «LX».includes(«X») ¦ «TX».has(«X»)
+«MX».has(«s») ¦ («s» in «DX») ¦ /[1-4]$/.test(«s») ¦ «s».endsWith(«s») ¦ Array.isArray(«OX») ¦ (typeof «OX» === "object") ¦ (late && «b») ¦ Boolean(«OX») ¦ («OCXY» instanceof K)
+«s».startsWith("a") ¦ «s».endsWith("1") ¦ /[a1]/g.test(«s») ¦ /^\d/.test(«s»)
+[s]
+("k" + «i») ¦ "text" ¦ "" ¦ `${«s»}:${«d»}` ¦ `a text that is long enough for a view/${«i»} ` ¦ («s» + «s») ¦ «s».slice(1) ¦ «s».trim() ¦ «s».toUpperCase() ¦ «Ls».join("/") ¦ String(«d») ¦ «s».padStart(8) ¦ (typeof «OX»)
+«s».replace(/9/g, "_") ¦ «s».replace(/\d/, $m => «s m=s») ¦ JSON.stringify([«X»]) ¦ («s» || «s») ¦ { let $s = ""; for (const $x of «GX») $s += «s x=X»; return $s; } ¦ { const $x = «X»; return «?X $x»; } ¦ («s» + "\u00e9\u2713")
+[OX]
+(«b» ? «X» : undefined) ¦ «X» ¦ undefined ¦ «LX»[0] ¦ «LX».at(-1) ¦ «LX».find($x => «b x=X») ¦ «LX».findLast($x => «b x=X») ¦ «LX».pop() ¦ «LX».shift() ¦ «MX».get(«s») ¦ «DX»["_" + «i» % 2] ¦ «ORXY»?.a ¦ «OFYX»?.(«Y»)
+«MX».values().next().value ¦ { const [, $x] = «GX»; return $x; } ¦ (late ? undefined : «X»)
+[Os]
+/(\d)(\w+)?/.exec(«s»)?.[2] ¦ «s».match(/(?<w>\w+)/)?.groups.w
+[LX]
+[«X», «X»] ¦ [«X»] ¦ («b» ? [«X»] : []) ¦ [...«GX»] ¦ [«X», ...«LX», «X»] ¦ «LY».map($y => «X y=Y») ¦ «LY».map(($y, $k) => «X y=Y k=i») ¦ «LY».map(«FYX») ¦ «LY».flatMap($y => «LX y=Y») ¦ «LX».filter($x => «b x=X»)
+[n, n + 1].map($k => «X k=i») ¦ «LOX».filter(Boolean) ¦ «LX».slice(1) ¦ «LX».concat(«LX») ¦ «LLX».flat() ¦ «LX».toReversed() ¦ «LX».reverse() ¦ «LX».splice(1) ¦ Array.from(«GX») ¦ Array.from(«GY», $y => «X y=Y»)
+Array.from({ length: 3 }, (_, $k) => «X k=i») ¦ Object.values(«DX») ¦ [...«MX».values()] ¦ [...new Set(«LX»)] ¦ all(«X», «X») ¦ all(...«LX») ¦ mapped(«LY», $y => «X y=Y») ¦ «LPiX».sort((a, b) => b[0] - a[0]).map(p => p[1])
+«LY».filter($y => «b y=Y»).map($z => «X z=Y») ¦ Object.entries(«DY»).map(([$s, $y]) => «X s=s y=Y») ¦ «LY».reduce(($r, $y) => ($r.push(«X y=Y»), $r), [])
+{ const $r = []; for (const $y of «GY») $r.push(«X y=Y»); return $r; } ¦ { const $r = []; for (let $k = 0; $k < 3; $k++) $r[$k] = «X k=i»; return $r; } ¦ { const $r = []; for (const $y of «LY») $r.push(...«LX y=Y»); return $r; }
+{ const $r = []; «LY».forEach($y => $r.unshift(«X y=Y»)); return $r; } ¦ { const $r = «LX»; if ($r.length < 5) $r.push(«X»); return $r; } ¦ { const $r = []; add($r, «X»); add($r, «X»); return $r; }
+{ const $r = [], $x = «X»; for (let $k = 0; $k < (late ? 70 : 9); $k++) $r.push($x); $r.push(«X»); return $r.slice(-2); } ¦ { const $r = [], $o = «DY»; for (const $s in $o) $r.push(«X s=s»); return $r; }
+{ const $r = «LX»; if (late) $r.f = 1; return $r; }
+[Ls]
+«s».split("/", 3) ¦ Object.keys(«DX») ¦ [...«MX».keys()] ¦ («s».match(/\d+/g) ?? []).slice(0, 3)
+[LPsX]
+Object.entries(«DX») ¦ [...«MX»] ¦ [...«MX».entries()]
+[RXY]
+{a: «X», b: «Y»} ¦ {b: «Y», a: «X»} ¦ {...«RXZ», b: «Y»} ¦ {a: «X», b: «Y», ...(«b» && «RXY»)} ¦ {c: «Z», d: 1, a: «X», e: n, b: «Y»} ¦ Object.assign({}, «RXZ», { b: «Y» }) ¦ record(«X», «Y») ¦ «CXY»
+{ const $r = {}; $r.a = «X»; if («b») $r.c = 1; $r.b = «Y»; return $r; } ¦ { const $r = «RXY»; $r.b = «Y»; return $r; } ¦ { const { c, ...$r } = «RXY»; return $r; } ¦ { const $r = «RXY»; for (const $z of «LZ») $r.a = «X z=Z»; return $r; }
+# Shapes and types that the profile has not seen.
+reshaped(«RXY») ¦ (late ? { c: 1, b: «Y», a: «X» } : «RXY») ¦ (late ? Object.create(«RXY») : «RXY») ¦ { const $r = «RXY»; if (late) $r.f = 1; return $r; }
+[RLXY]
+{ const $r = { a: [], b: «Y» }; for (const $z of «LZ») $r.a.push(«X z=Z»); return $r; }
+[CXY]
+new K(«X», «Y») ¦ «CXY».with(«X») ¦ «CXY».copy() ¦ new K.Sub(«X», «Y»)
+[PXY]
+[«X», «Y»] ¦ all(«X», «Y») ¦ [...«PXY»] ¦ «PYX».toReversed()
+[MX]
+new Map().set(«s», «X») ¦ new Map(«LPsX») ¦ new Map(«MX») ¦ «MX».set("text", «X») ¦ { const $r = new Map(); for (const $y of «GY») $r.set(«s y=Y», «X y=Y»); return $r; }
+[MLX]
+Map.groupBy(«LX», $x => «s x=X») ¦ { const $r = new Map(); for (const $x of «GX») { const $s = «s x=X»; if (!$r.has($s)) $r.set($s, []); $r.get($s).push($x); } return $r; }
+[DX]
+{_0: «X», _1: «X»} ¦ {["_" + «s»]: «X»} ¦ {...«DX», ...«DX»} ¦ Object.fromEntries(«LPsX») ¦ { const $r = {}; for (const $y of «GY») $r["_" + «i y=Y» % 3] ??= «X y=Y»; return $r; } ¦ { const $r = «DX»; delete $r._0; return $r; }
+[TX]
+new Set().add(«X») ¦ new Set(«GX») ¦ { const $r = new Set(); for (const $y of «LY») $r.add(«X y=Y»); return $r; }
+[FXY]
+$x => «Y x=X» ¦ () => «Y» ¦ always(«Y») ¦ compose(«FXZ», «FZY») ¦ (($z, $x) => «Y z=Z x=X»).bind(null, «Z») ¦ { let $y; return $x => ($y ??= «Y x=X»); } ¦ { let $k = 0; return $x => ($k++, «Y k=i x=X»); }
+[GX]
+«LX» ¦ «LX» ¦ «TX» ¦ «MX».values() ¦ «LX».values() ¦ *{ yield «X»; yield «X»; } ¦ *{ for (const $y of «GY») yield «X y=Y»; } ¦ *{ const $y = «Y»; yield* «GX»; yield «X y=Y»; } ¦ *{ const $x = «X»; try { yield «X»; yield $x; } finally { count++; } }
+[GPiX]
+«LX».entries()
+[GPsX]
+«MX»
+[AX]
+async { return «X»; } ¦ Promise.resolve(«X») ¦ «AY».then($y => «X y=Y») ¦ async { const $y = await «AY»; return «X y=Y»; } ¦ async { const $y = «Y»; await 0; return «X y=Y»; } ¦ async { const $y = «Y»; return await «AX y=Y»; }
+async { const $y = «Y»; return «AX y=Y»; } ¦ { const $y = «Y»; return «AX y=Y»; } ¦ async { const $y = «Y», $p = «AX y=Y»; await «AZ»; return $p; } ¦ new Promise($r => queueMicrotask(() => $r(«X»))) ¦ Promise.race([«AX», «AX»])
+async { let $x = «X»; for (const $y of «GY») $x = await «AX x=X y=Y»; return $x; } ¦ async { const $y = «Y»; try { await «AZ y=Y»; fail(«b»); return «X»; } catch { return «X y=Y»; } } ¦ «AX».finally(() => «Y»)
+async { const $y = «Y»; const $z = await «AZ y=Y»; noise(n); return «X y=Y z=Z»; } ¦ async { const [$y, $z] = await Promise.all([«AY», «AZ»]); return «X y=Y z=Z»; }
+async { let $x = «X»; for await (const $y of «HY») { $x = «X x=X y=Y»; if («b») break; } return $x; }
+[ALX]
+Promise.all(«LY».map($y => «AX y=Y»)) ¦ async { return [«X», await «AX», ...«LX»]; } ¦ async { const $r = []; for await (const $x of «HX») $r.push($x); return $r; }
+[HX]
+async *{ yield «X»; yield «X»; } ¦ async *{ for await (const $y of «HY») yield «X y=Y»; } ¦ async *{ const $y = «Y»; yield* «HX y=Y»; yield await «AX y=Y»; } ¦ «GX»
+
+[?OX]
+(@ === undefined ? "u" : «?X @»)
+[?LX]
+{ let $s = "["; for (const $x of @) $s += «?X $x»; return $s; } ¦ { let $s = "["; for (let $k = 0; $k < @.length; $k++) $s += «?X @[$k]»; return $s; } ¦ @.map($x => «?X $x»).join() ¦ @.reduce(($s, $x) => $s + «?X $x», "[")
+[?TX]
+{ let $s = "<"; for (const $x of @) $s += «?X $x»; return $s; }
+[?MX]
+{ let $s = "<"; for (const [$k, $x] of @) $s += $k + «?X $x»; return $s; } ¦ { let $s = "<"; @.forEach(($x, $k) => { $s += $k + «?X $x»; }); return $s; }
+[?DX]
+{ let $s = "{"; for (const [$k, $x] of Object.entries(@)) $s += $k + «?X $x»; return $s; } ¦ { let $s = "{"; for (const $k of Object.keys(@)) $s += $k + «?X @[$k]»; return $s; }
+[?RXY]
+(«?X @.a» + «?Y @.b»)
+[?CXY]
+(«?X @.a» + «?Y @.b») ¦ («?X @.first()» + «?Y @.second»)
+[?PXY]
+(«?X @[0]» + «?Y @[1]»)
+[?FXY]
+{ const $y = @(«X»); return «?Y $y»; }

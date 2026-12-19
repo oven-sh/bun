@@ -1,0 +1,142 @@
+key: chosen
+0 "a" ¦ "a" ¦ "b" ¦ "c" ¦ "d" ¦ "z" ¦ %small ¦ "1" ¦ S1 ¦ ("k" + (bits & 3)) ¦ ("k" + (bits >> 4 & 63)) ¦ (bits >> 5 & 63)
+1 "length" ¦ "name" ¦ "message" ¦ "" ¦ -1 ¦ 1.5 ¦ "01" ¦ 4294967295 ¦ undefined ¦ null ¦ true ¦ S2 ¦ 1n ¦ "sum" ¦ [2] ¦ "lastIndex" ¦ "cause"
+2 %tricky
+object:
+0 ({ a: %item, b: %item }) ¦ ({}) ¦ ({ b: %item, 2: %item, a: %item, 1: %item }) ¦ ({ [%key]: %item, a: %item }) ¦ ({ a: %item, [S1]: %item }) ¦ Object.create(null) ¦ new Point(%item, %item) ¦ (Deep.name && Point.name && new Deep(%item, %item)) ¦ ({ ...@object, c: %item }) ¦ Object.create(@object) ¦ ({ get a() { return (hit("get"), %item); }, set a(v) { note(v); }, b: %item }) ¦ JSON.parse('{"b":1,"a":[2],"0":null}' + " ".repeat(bits & 1)) ¦ Object.fromEntries(Array.from({ length: %size }, (_, i) => ["k" + i, %nth])) ¦ Object.freeze(%object)
+1 Object.%closer(%object) ¦ %literal ¦ (() => 1) ¦ new Map([[1, 2]]) ¦ new String("ab") ¦ Object(%primitive) ¦ new Date(0) ¦ /a/g ¦ new Uint8Array(2) ¦ (function () { "use strict"; return arguments; })(%items) ¦ ({ __proto__: @object, a: %item }) ¦ Object.create(@object, { a: %descriptor }) ¦ (class { static a = %item; }) ¦ Object.defineProperty(%object, %key, %descriptor) ¦ %primitive ¦ (bits & 1 ? %object : %object) ¦ ({ get a() { return (hit("get") && delete this.b, this.z = 1); }, b: %item, c: %item })
+2 spy(%object) ¦ spy(@object) ¦ new Proxy(@object, {}) ¦ new Proxy(@object, { %trap }) ¦ new Proxy(@object, { %trap, %trap }) ¦ ({ get a() { return (hit("get") && %act, %item); }, set a(v) { hit("set") && %act; }, b: %item, c: %item }) ¦ (r => (r.revoke(), r.proxy))(Proxy.revocable(%object, {})) ¦ (() => { const r = Proxy.revocable(%object, new Proxy({}, { get() { once() && r.revoke(); } })); return r.proxy; })()
+trap:
+0 get: (t, k) => typeof k === "symbol" ? undefined : (hit("get") && %does, %item) ¦ set: (t, k, v) => (hit("set") && %does, %primitive) ¦ has: () => (hit("has") && %does, %primitive) ¦ deleteProperty: () => (hit("delete") && %does, %bool) ¦ defineProperty: (t, k, d) => (note(d), %bool) ¦ getOwnPropertyDescriptor: () => (hit("describe") && %does, %descriptor) ¦ ownKeys: () => (hit("keys") && %does, [%key, "b"]) ¦ ownKeys: t => Reflect.ownKeys(t).reverse() ¦ ownKeys: () => %like ¦ getPrototypeOf: () => %odd ¦ setPrototypeOf: () => %bool ¦ isExtensible: () => %bool ¦ preventExtensions: () => %bool ¦ get: %odd
+objectEffect:
+0 (@object.a = %item) ¦ (@object.z = %item) ¦ delete @object.a ¦ delete @object.b ¦ (@object[%key] = %item) ¦ delete @object[%key] ¦ Object.%closer(@object) ¦ Object.defineProperty(@object, %key, %descriptor) ¦ Object.assign(@object, @object) ¦ (() => { for (let i = 0; i < %size; i++) @object["k" + i] = %nth; })() ¦ (() => { for (let i = 0; i < %size; i++) delete @object["k" + i]; })()
+1 Object.setPrototypeOf(@object, { a: %item, z: 1 }) ¦ Reflect.setPrototypeOf(@object, %odd) ¦ (@object.a = @object)
+objectStep:
+0 Object.%stepper(@object) ¦ Object.%stepper(@object) ¦ Object.keys(@object).length ¦ Reflect.ownKeys(@object) ¦ Object.getOwnPropertyNames(@object) ¦ Object.getOwnPropertySymbols(@object) ¦ Object.getOwnPropertyDescriptor(@object, %key) ¦ Object.getOwnPropertyDescriptors(@object) ¦ Object.defineProperties(@object, { a: %descriptor, [%key]: %descriptor }) ¦ Reflect.defineProperty(@object, %key, %descriptor) ¦ Reflect.deleteProperty(@object, %key) ¦ Reflect.get(@object, %key) ¦ Reflect.set(@object, %key, %item) ¦ Reflect.has(@object, %key) ¦ @object[%key] ¦ @object.a ¦ (%key in @object) ¦ Object.hasOwn(@object, %key) ¦ ({}).hasOwnProperty.call(@object, %key) ¦ ({}).propertyIsEnumerable.call(@object, %key) ¦ ({}).isPrototypeOf.call(@object, @object) ¦ ({}).toString.call(@object) ¦ [Object.isFrozen(@object), Object.isSealed(@object), Object.isExtensible(@object)] ¦ Object.assign({}, @object, @object) ¦ Object.assign(@object, %object, %primitive) ¦ Object.getOwnPropertyDescriptors({ ...@object }) ¦ ({ a: 0, ...@object, ...@object }) ¦ (({ a, ...r }) => [a, r, r[S1]])(@object) ¦ (({ [%key]: a, ...r }) => [a, r])(@object) ¦ (() => { for (const k in @object) { note(k); once() && %does; } })() ¦ (() => { for (const k in @object) return k; })() ¦ (() => { for (const [k, v] of Object.entries(@object)) { note(v); once() && %act; } })() ¦ JSON.stringify(@object) ¦ structuredClone(@object) ¦ Object.fromEntries([[%key, %item], [%key, %item]]) ¦ Object.fromEntries(%iterable) ¦ Object.getPrototypeOf(@object) === Object.prototype ¦ @object instanceof Point ¦ @object instanceof Object ¦ (@object[%key] ??= %item)
+1 Reflect.get(@object, %key, @object) ¦ Reflect.set(@object, %key, %item, @object) ¦ Reflect.preventExtensions(@object) ¦ Object.defineProperties({}, @object) ¦ Object.create(null, Object.getOwnPropertyDescriptors(@object)) ¦ ({}).__lookupGetter__.call(@object, %key) ¦ ({}).__defineGetter__.call(@object, %key, () => %item) ¦ @object == %primitive ¦ +@object ¦ Array.isArray(@object) ¦ Reflect.getOwnPropertyDescriptor(@object, %key) ¦ ({}).toString.call(Object.assign(@object, { [Symbol.toStringTag]: %primitive }))
+
+map:
+0 new Map([[%item, %item], [%item, %item]]) ¦ new Map() ¦ new Map(Array.from({ length: %size }, (_, i) => [%nth, i])) ¦ new Map(@map) ¦ new Map(@set.entries()) ¦ Map.groupBy(%iterable, %callback)
+1 new Map(%iterable) ¦ new Table(@map) ¦ Object.freeze(%map) ¦ structuredClone(@map)
+2 new (class extends Map { set(k, v) { hit("set") && %act; return super.set(k, v); } })(@map) ¦ new Proxy(@map, {}) ¦ Object.create(@map) ¦ Object.assign(%map, { [Symbol.iterator]: () => %byHand })
+set:
+0 new Set(%literal) ¦ new Set() ¦ new Set(%iterable) ¦ new Set(@set) ¦ new Set(@map.keys()) ¦ @set.union(@set)
+1 new Bag(@set) ¦ Object.freeze(%set) ¦ structuredClone(@set)
+2 Object.assign(%set, { has: () => (hit("has") && %act, %bool) }) ¦ Object.create(Set.prototype) ¦ Object.assign(%set, { keys: () => %byHand })
+weakMap:
+0 new WeakMap() ¦ new WeakMap([[O1, %item]])
+1 new WeakMap(%iterable)
+weakSet:
+0 new WeakSet() ¦ new WeakSet([O1, O2])
+1 new WeakSet(%iterable)
+weakKey: chosen
+0 O1 ¦ O2 ¦ %item
+1 S1 ¦ Symbol.for("r") ¦ Symbol.iterator ¦ %primitive
+table:
+0 @map ¦ @set
+entry:
+0 %table.%stepper()
+setLike:
+0 @set ¦ %set ¦ @map
+1 { size: %number, has: x => (note(x), once() && %does, %primitive), keys: () => %byHand } ¦ %odd ¦ { size: %small, has: () => (hit("has") && %act, %bool), keys: () => (hit("keys") && %act, @set.values()) }
+algebra:
+0 union ¦ intersection ¦ difference ¦ symmetricDifference ¦ isSubsetOf ¦ isSupersetOf ¦ isDisjointFrom
+collectionEffect:
+0 @map.set(%item, %item) ¦ @set.add(%item) ¦ %table.delete(%item) ¦ %table.clear() ¦ (t => t.delete(t.keys().next().value))(%table) ¦ (() => { for (let i = 0; i < %size; i++) @map.set(%nth, %nth); })() ¦ (() => { for (let i = 0; i < %size; i++) @set.add(%nth); })() ¦ (() => { for (let i = %small; i < %size; i++) %table.delete(%nth); })() ¦ (t => { let n = 0; for (const k of t.keys()) n++ % 9 !== %small && t.delete(k); })(%table) ¦ @entry.next()
+collectionStep:
+0 @map.get(%item) ¦ %table.has(%item) ¦ %table.has(%primitive) ¦ %table.size ¦ %table.forEach(%callback) ¦ [...%table.%stepper()] ¦ @entry.next() ¦ [...@entry] ¦ (() => { for (const x of %table) { once() && %act; once() && %act; note(x); } })() ¦ (() => { for (const [k, v] of @map) { once() && %act; note(k); note(v); } })() ¦ @set.%algebra(%setLike) ¦ @set.%algebra(%setLike) ¦ @map.getOrInsert(%item, %item) ¦ @map.getOrInsertComputed(%item, %callback) ¦ Object.fromEntries(@map) ¦ Array.from(%table, %callback) ¦ structuredClone([%table, %table]) ¦ @weakMap.set(%weakKey, %item).get(%weakKey) ¦ [@weakMap.delete(%weakKey), @weakMap.has(%weakKey)] ¦ @weakSet.add(%weakKey).has(%weakKey) ¦ @weakSet.delete(%weakKey) ¦ "" + @entry
+1 Map.prototype.has.call(%table, %item) ¦ Set.prototype.add.call(%object, %item) ¦ WeakMap.prototype.get.call(%table, O1) ¦ Map.prototype.get.call(@weakMap, O1) ¦ @weakMap.getOrInsertComputed(%weakKey, %callback) ¦ new WeakRef(%weakKey).deref() ¦ @entry.next.call(@entry) ¦ Map() ¦ Set.call(@set) ¦ (%table.size = 1) ¦ new FinalizationRegistry(() => {}).register(%weakKey, %weakKey, %weakKey)
+
+iterator:
+0 %literal.values() ¦ %generator ¦ %generator ¦ new Set(%literal).%stepper() ¦ %string[Symbol.iterator]() ¦ @iterator.map(%callback) ¦ @iterator.filter(%callback) ¦ @iterator.take(%at) ¦ @iterator.drop(%at) ¦ @iterator.flatMap(x => (%iterable)) ¦ Iterator.from(%byHand) ¦ Iterator.from(%iterable) ¦ (function* () { return yield* @iterator; })()
+1 Object.assign(Object.create(Iterator.prototype), %byHand) ¦ Object.assign(new (class extends Iterator {})(), %byHand) ¦ Iterator.prototype.map.call(%byHand, %callback) ¦ Iterator.concat(%iterable, @iterator) ¦ "a1b2".matchAll(/\d/g) ¦ (() => { const g = (function* () { yield g.%resumer(); })(); return g; })()
+2 Object.assign(%iterator, { %ending }) ¦ Object.assign(%iterator, %byHand) ¦ Object.create(@iterator)
+resumer:
+0 next ¦ return ¦ throw
+consumer:
+0 forEach ¦ some ¦ every ¦ find
+iteratorEffect:
+0 @iterator.next() ¦ @iterator.next(%item) ¦ @iterator.return(%item) ¦ @iterator.throw(%item)
+iteratorStep:
+0 [...@iterator] ¦ @iterator.next() ¦ @iterator.toArray() ¦ @iterator.%consumer(%callback) ¦ @iterator.reduce(%reducer) ¦ (([a, , b = %does]) => [a, b])(@iterator) ¦ (([]) => 0)(@iterator) ¦ (([a, ...r]) => r)(@iterator) ¦ (() => { for (const x of @iterator) { note(x); once() && %does; if (%bool) break; } })() ¦ Array.from(@iterator, %callback) ¦ new Map(@iterator) ¦ Object.fromEntries(@iterator) ¦ Object.groupBy(@iterator, %callback) ¦ "" + @iterator ¦ @iterator instanceof Iterator ¦ Reflect.ownKeys(@iterator) ¦ typeof @iterator.%resumer
+1 @iterator.next.call(@iterator) ¦ @iterator.next.call(%odd) ¦ @iterator[Symbol.dispose]() ¦ new Uint8Array(@iterator)
+
+promise:
+0 Promise.resolve(%item) ¦ Promise.resolve(%outcome) ¦ Promise.reject(%item) ¦ new Promise((yes, no) => { %settle; %settle; }) ¦ new Promise((yes, no) => queueMicrotask(() => %settle)) ¦ @promise.then(%handler) ¦ @promise.then(%handler, %handler) ¦ @promise.catch(%handler) ¦ @promise.finally(%handler) ¦ Promise.%gatherer([%outcome, %outcome]) ¦ Promise.%gatherer([@promise, %outcome, @promise]) ¦ Promise.%gatherer(%iterable) ¦ (async () => %outcome)() ¦ (async () => { for (let i = 0; i < 3; i++) note(await %outcome); return %outcome; })() ¦ (async () => { for await (const x of %stream) { note(x); if (%bool) break; } })() ¦ @source.%resumer(%outcome) ¦ @source.next() ¦ (({ promise, resolve: yes, reject: no }) => (@promise.then(() => %settle, no), promise))(Promise.withResolvers()) ¦ Promise.try(%handler, %item) ¦ Array.fromAsync(%stream) ¦ Array.fromAsync(%stream, %handler)
+1 Later.resolve(%outcome) ¦ Later.%gatherer([%outcome]) ¦ new Later((yes, no) => %settle) ¦ new Promise(%odd) ¦ new Promise((yes, no) => { %settle; fail(); }) ¦ (() => { const p = @promise.then(() => p); return p; })() ¦ Object.freeze(%promise) ¦ Array.fromAsync(%like)
+2 Object.assign(@promise, { then(a, b) { hit("then"); return Promise.prototype.then.call(this, a, b); } }) ¦ Object.assign(@promise, { constructor: undefined }) ¦ (class extends Promise { constructor(f) { hit("new"); super(f); } static resolve(x) { hit("resolve"); return super.resolve(x); } }).%gatherer([%outcome]) ¦ Promise.resolve.call(%odd, 1) ¦ Promise.prototype.then.call(%odd)
+settle:
+0 yes(%outcome) ¦ no(%item) ¦ 0
+outcome:
+0 %item ¦ @promise ¦ @promise ¦ Promise.resolve(%item) ¦ ({ then(yes, no) { hit("then"); %settle; %settle; } })
+1 ({ then: %odd }) ¦ ({ then(yes, no) { %settle; fail(); } })
+2 ({ get then() { hit("get then") && %does; return (yes, no) => %settle; } }) ¦ spy({})
+handler:
+0 x => (note(x), %outcome) ¦ (...r) => note(r) ¦ fail ¦ async x => (note(x), await %outcome) ¦ undefined
+1 %odd
+gatherer:
+0 all ¦ allSettled ¦ race ¦ any
+source:
+0 (async function* () { try { note(yield %outcome); yield await %outcome; return %outcome; } finally { hit("finally"); } })() ¦ (async function* () { note(yield* %stream); })() ¦ (async function* () { try { yield %item; } catch (e) { yield e; } finally { await %outcome; yield 5; } })()
+stream:
+0 [%outcome, %outcome] ¦ @source ¦ %generator ¦ ({ [Symbol.asyncIterator]: () => %byHand })
+1 %iterable ¦ ({ [Symbol.asyncIterator]: () => ({ n: 0, async next() { return { value: %outcome, done: this.n++ > 1 }; }, async return() { hit("return"); return %odd; } }) })
+promiseEffect:
+0 queueMicrotask(() => hit("job")) ¦ void @promise
+promiseStep:
+0 void [@promise, @promise] ¦ watch("w", %promise) ¦ watch("v", %promise) ¦ (p => (watch("r", p), p === @promise))(Promise.resolve(@promise))
+
+function:
+0 (function f(a, b) { "use strict"; note(this); note(a); return arguments.length; }) ¦ ((a, b = 2, ...r) => [a, b, r]) ¦ Point ¦ (function F(a) { "use strict"; note(typeof new.target); if (new.target) this.a = a; return %item; }) ¦ @function.bind(%items) ¦ @function.bind(%items) ¦ ({ m(a) { "use strict"; return [this, a]; } }).m ¦ Math.max ¦ (class K { constructor(...r) { this.r = r; } }) ¦ (function* g(a) {})
+1 (class extends @function {}) ¦ Array.of ¦ String ¦ Object ¦ Map ¦ TypeError ¦ Function.prototype.call.bind(@function) ¦ Function.prototype.apply.bind(@function) ¦ [].concat ¦ %odd ¦ (class { static [Symbol.hasInstance](x) { return x; } })
+2 spy(@function) ¦ new Proxy(@function, { apply: (t, s, a) => [s, a], construct: () => %item })
+trait:
+0 "name" ¦ "length" ¦ "a"
+functionEffect:
+0 @function(%items)
+ownFunction:
+0 (function f(a, b) { "use strict"; }) ¦ (a => a) ¦ @function.bind(%items) ¦ (class K {})
+functionStep:
+0 @function.call(%items) ¦ @function.apply(%item, %like) ¦ Reflect.apply(@function, %item, %like) ¦ new @function(%items) ¦ Reflect.construct(@function, %like) ¦ new @function(%items) instanceof @function ¦ %item instanceof @function ¦ [@function.name, @function.length] ¦ %literal.map(@function) ¦ Object.getOwnPropertyDescriptor(@ownFunction, %trait) ¦ Object.defineProperty(@ownFunction, %trait, %descriptor)[%trait] ¦ (b => [b.name, b.length])(@ownFunction.bind(%items)) ¦ (@ownFunction[%trait] = %item) ¦ typeof @function.prototype ¦ ({}).toString.call(@function)
+1 Reflect.construct(@function, %literal, @function) instanceof @function ¦ [delete @ownFunction[%trait], @ownFunction[%trait]] ¦ Object.getOwnPropertyNames(@ownFunction).sort() ¦ Object.getOwnPropertyDescriptor(@ownFunction, "prototype") ¦ @function.call.call(@function, %items) ¦ Object.isFrozen(Object.%closer(@ownFunction)) ¦ (f => (f.prototype = %item, new f() instanceof f))(@ownFunction) ¦ Function.prototype[Symbol.hasInstance].call(@function, %item)
+
+errorClass: sticky
+0 Error ¦ TypeError ¦ RangeError ¦ Failure ¦ SyntaxError
+error:
+0 new %errorClass(%string) ¦ new %errorClass() ¦ %errorClass(%item) ¦ new %errorClass(%item, { cause: %item }) ¦ new %errorClass("m", { cause: @error }) ¦ new AggregateError(%iterable, %item) ¦ structuredClone(@error)
+1 new %errorClass(%odd, %odd) ¦ Object.create(%errorClass.prototype) ¦ new SuppressedError(%items) ¦ Object.create(@error) ¦ new DOMException(%string, "AbortError") ¦ Error.call(@error, "again")
+2 new %errorClass(%tricky, spy({ cause: 1 })) ¦ new %errorClass(%tricky, { get cause() { return hit("cause"); } })
+errorKey: chosen
+0 "message" ¦ "name" ¦ "cause" ¦ "code" ¦ "errors"
+symbol:
+0 Symbol(%primitive) ¦ Symbol.for(%item) ¦ Symbol() ¦ Symbol.iterator ¦ S1 ¦ Symbol(%item)
+1 Object(@symbol) ¦ %odd
+errorEffect:
+0 (@error.message = %item) ¦ (@error[%errorKey] = %item) ¦ delete @error[%errorKey] ¦ Object.defineProperty(@error, %errorKey, %descriptor) ¦ Object.%closer(@error) ¦ Object.assign(@error, { [%errorKey]: %item })
+errorStep:
+0 "" + @error ¦ (e => [e.name, e.message, e.cause, e.errors, e.code])(@error) ¦ Object.%stepper(@error) ¦ JSON.stringify(@error) ¦ ({ ...@error }) ¦ Object.getOwnPropertyDescriptor(@error, %errorKey) ¦ (%errorKey in @error) ¦ Object.hasOwn(@error, %errorKey) ¦ Error.isError(@error) ¦ ({}).toString.call(@error) ¦ Error.prototype.toString.call({ name: %item, message: %item }) ¦ @error.constructor.name ¦ @symbol.description ¦ Symbol.keyFor(@symbol) ¦ String(@symbol) ¦ @symbol == @symbol ¦ Reflect.ownKeys({ [@symbol]: 1, [@symbol]: 2 }) ¦ ({ [@symbol]() {} })[@symbol].name ¦ @symbol + "" ¦ new Set([@symbol, @symbol]).size
+
+graph:
+0 %object ¦ %array ¦ %typed ¦ %map ¦ %set ¦ %error ¦ %buffer ¦ %data ¦ [@graph, @graph] ¦ ({ a: @graph, b: @graph }) ¦ new Map([[@graph, @graph]]) ¦ (o => (o.a = o))({ a: 0, b: @graph }) ¦ %iterator ¦ %like
+mixedEffect:
+0 %arrayEffect ¦ %objectEffect ¦ %collectionEffect ¦ %typedEffect
+mixedStep:
+0 structuredClone(@graph) ¦ (([a, b]) => [a === b, a.buffer === b.buffer, ({}).toString.call(a)])(structuredClone([@graph, @graph])) ¦ @graph.%arrayCall ¦ (bits & 1 ? @array : @typed).%arrayCall ¦ (bits & 1 ? @array : %string).%arrayCall ¦ (bits & 1 ? @array : %table).forEach(%callback) ¦ [...@graph] ¦ Object.entries(@graph) ¦ %arrayStep ¦ %objectStep ¦ %collectionStep ¦ %typedStep
+
+pollutant: sticky
+0 "a" ¦ "z" ¦ 0 ¦ 1 ¦ 3 ¦ "value" ¦ "get" ¦ "set" ¦ "writable" ¦ "enumerable" ¦ "done" ¦ "length" ¦ "size" ¦ "cause" ¦ "next" ¦ "return" ¦ "keys" ¦ "other" ¦ "has" ¦ "prototype" ¦ "maxByteLength" ¦ -1
+polluted: sticky
+0 Object.prototype ¦ Object.prototype ¦ Array.prototype
+pollution:
+0 value: 1, writable: true ¦ value: "ab", writable: true, enumerable: true ¦ value: () => ({}), writable: true
+1 value: 2 ¦ get: () => 2, set(v) {}
+2 get: () => (once() && %act, 2), set(v) { once() && %act; }
+replaced:
+0 Array.prototype, "push" ¦ Array.prototype, "includes" ¦ Array.prototype, "slice" ¦ Array.prototype, "splice" ¦ Array.prototype, "reduce" ¦ Array.prototype, "map" ¦ Array.prototype, "join" ¦ Array.prototype, Symbol.iterator ¦ Map.prototype, "set" ¦ Map.prototype, "get" ¦ Map.prototype, "has" ¦ Map.prototype, "forEach" ¦ Set.prototype, "add" ¦ Set.prototype, "has" ¦ Function.prototype, "bind" ¦ Math, "trunc" ¦ Object, "is" ¦ Array, "from" ¦ Uint8Array.prototype, "set"
+patchEffect:
+0 %arrayEffect ¦ %objectEffect
+patchInner:
+0 %arrayStep ¦ %arrayStep ¦ %arrayEffect ¦ %objectStep ¦ %objectEffect ¦ %collectionStep ¦ %typedStep ¦ %iteratorStep ¦ %functionStep ¦ %likeStep ¦ %errorStep
+patchStep:
+0 patched(%polluted, %pollutant, { %pollution }, () => %patchInner)
+1 patched(%replaced, { value: () => %odd, writable: true }, () => %patchInner)

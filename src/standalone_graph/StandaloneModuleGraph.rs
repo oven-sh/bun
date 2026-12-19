@@ -3419,6 +3419,10 @@ pub fn to_executable(
 impl StandaloneModuleGraph {
     /// Loads the embedded graph and sets it globally. `Option` is outermost so that plain `bun` tests one tag.
     pub fn from_executable() -> Option<crate::Result<&'static StandaloneModuleGraph>> {
+        // The static tier may have read an embedded file.
+        if let Some(graph) = INSTANCE.get() {
+            return Some(Ok(graph));
+        }
         #[cfg(target_os = "macos")]
         let data = macho::get_data();
         #[cfg(windows)]

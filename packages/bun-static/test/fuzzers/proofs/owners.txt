@@ -1,0 +1,2 @@
+struct Inner { px, qx: string | null }
+struct Outer { owned inner: Inner }

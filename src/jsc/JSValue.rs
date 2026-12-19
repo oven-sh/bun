@@ -328,7 +328,11 @@ impl JSValue {
     /// `is_callable()`.
     #[inline]
     pub fn is_function(self) -> bool {
-        self.is_cell() && self.js_type().is_function()
+        self.is_cell()
+            && match self.js_type() {
+                JSType::ProxyObject => self.is_static_tier_wrapper() && self.is_callable(),
+                other => other.is_function(),
+            }
     }
     /// `JSValue.isAnyError()` — Error, Exception, or has `[Symbol.error]`.
     #[inline]
@@ -2299,6 +2303,30 @@ impl JSValue {
             safe fn JSC__JSValue__isPlaceholderForOmittedBuiltin(this: JSValue) -> bool;
         }
         JSC__JSValue__isPlaceholderForOmittedBuiltin(self)
+    }
+    /// Whether it stands for an object of the static tier.
+    #[inline]
+    pub fn is_static_tier_wrapper(self) -> bool {
+        unsafe extern "C" {
+            safe fn Bun__StaticTier__isWrapper(this: JSValue) -> bool;
+        }
+        !self.is_empty()
+            && self.is_cell()
+            && matches!(
+                self.js_type(),
+                JSType::ProxyObject | JSType::DerivedArray | JSType::ErrorInstance
+            )
+            && Bun__StaticTier__isWrapper(self)
+    }
+    /// For code that reads an object's internals: a shallow copy of an object of the static tier, and any other value itself.
+    pub fn likeness(self, global: &JSGlobalObject) -> JsResult<JSValue> {
+        unsafe extern "C" {
+            safe fn Bun__StaticTier__likenessOf(global: &JSGlobalObject, this: JSValue) -> JSValue;
+        }
+        if !self.is_static_tier_wrapper() {
+            return Ok(self);
+        }
+        host_fn::from_js_host_call(global, || Bun__StaticTier__likenessOf(global, self))
     }
     /// `JSValue.isClass` — true if the callable is a class constructor.
     pub fn is_class(self, global: &JSGlobalObject) -> bool {

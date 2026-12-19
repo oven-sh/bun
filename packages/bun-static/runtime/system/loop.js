@@ -1,0 +1,85 @@
+// Waiting for descriptors and for threads. It goes on working when the engine takes over the event loop.
+
+const [READABLE, WRITABLE, FAILED, HUNG_UP] = [1, 4, 8, 16];
+const watches = [];
+
+/** Calls back with the events of a descriptor for as long as it has them, in the context that made it. */
+class Watch {
+  #events = 0;
+  #isHeld = true;
+  #isSource = true;
+  context = $sys.context();
+  round;
+  turns = 0;
+  constructor(fd, callback) {
+    this.fd = fd;
+    this.callback = callback;
+  }
+  #change(events, isHeld) {
+    const difference = (events && isHeld ? 1 : 0) - (this.#events && this.#isHeld ? 1 : 0);
+    if (this.#isSource && !events !== !this.#events) $prelude.expectEvents(events ? 1 : -1);
+    [this.#events, this.#isHeld] = [events, isHeld];
+    if (difference) $prelude.hold(difference);
+  }
+  /** Returns an errno, which is -EPERM for a regular file. It has to want nothing before its descriptor is closed. */
+  want(events) {
+    if (events === this.#events) return 0;
+    const error = $sys.changeWatch(this.fd, this.#events, events);
+    if (error && events) return error;
+    while (watches.length <= this.fd) watches.push(undefined);
+    watches[this.fd] = events ? this : undefined;
+    return (this.#change(events, this.#isHeld), 0);
+  }
+  /** Not even a top-level await waits for it then. This has to come before it wants anything. */
+  inBackground() {
+    return ((this.#isSource = false), this.hold(false));
+  }
+  /** Whether it keeps the process alive while it wants something. */
+  hold(isHeld) {
+    return (isHeld === this.#isHeld || this.#change(this.#events, isHeld), this);
+  }
+}
+/** Enough to empty the pipe of a child and to see its end. Descriptors take turns, so the others have had as many. */
+const MAX_TURNS = 6;
+/** The answer to what a turn has sent over a socket comes after its immediates. */
+let hasSent = false;
+const noteSent = () => void (hasSent = true);
+function serve(event, round) {
+  const watch = event >= 0 && watches[Math.floor(event / 65536)];
+  if (!watch) return event >= 0;
+  [watch.turns, watch.round] = [round && round === watch.round && watch !== jobWatch ? watch.turns + 1 : 1, round];
+  ($sys.setContext(watch.context), watch.callback(event % 65536));
+  return watch.turns < MAX_TURNS;
+}
+$prelude.hooks.pollBatch = () => serve($sys.nextEvent(0, true));
+$prelude.pollWith((timeout, round, hasImmediates) => {
+  if (!round) hasSent = false;
+  return serve($sys.nextEvent(timeout, hasSent && hasImmediates), round);
+});
+
+const jobs = new Map();
+let [jobCount, jobWatch] = [0];
+/** Returns whether any had finished. */
+function takeJobs() {
+  const before = jobs.size;
+  for (let done; jobs.size && (done = $sys.takeJob());) {
+    const { callback, context } = jobs.get(done[0]);
+    ($sys.setContext(context), $prelude.soon(callback, done[1]), jobs.delete(done[0]), $prelude.hold(-1));
+  }
+  return ($sys.setContext(undefined), jobs.size < before);
+}
+$prelude.hooks.takeJobs = takeJobs;
+/** As in "inThread(result => {}, $sys.sync, fd)". The function must not touch a Handles. */
+function inThread(callback, native, ...args) {
+  if (!jobWatch) {
+    const fd = $sys.jobSignal();
+    const watch = new Watch(fd, takeJobs).inBackground();
+    if (fd < 0 || watch.want(READABLE)) return void setImmediate(callback, -24);
+    (jobWatch = watch).context = undefined;
+  }
+  jobs.set(++jobCount, { callback, args, context: $sys.context() });
+  $prelude.hold(1);
+  $sys.startJob(jobCount, native, ...args);
+}
+
+module.exports = { READABLE, WRITABLE, FAILED, HUNG_UP, Watch, inThread, noteSent };

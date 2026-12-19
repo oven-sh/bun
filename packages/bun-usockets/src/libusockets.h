@@ -613,6 +613,12 @@ void *us_loop_ext(us_loop_r loop) nonnull_fn_decl;
  * This is the only fully thread-safe function and serves as the basis for thread safety */
 void us_wakeup_loop(us_loop_r loop) nonnull_fn_decl;
 
+/* With epoll, one loop of the process can have a guest: another event loop on its thread.
+ * before_wait takes and returns the nanoseconds to wait, or -1 for no limit. */
+void us_loop_set_guest(struct us_loop_t *loop, void (*on_readable)(void), long long (*before_wait)(long long limit));
+/* Starts to watch the descriptor of the guest. That does not keep the loop alive. Returns 0 if successful. */
+int us_loop_watch_guest(int fd);
+
 /* Public interfaces for polls */
 
 struct us_poll_t *us_create_poll(us_loop_r loop, unsigned int ext_size);

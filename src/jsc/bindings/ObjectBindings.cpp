@@ -1,11 +1,13 @@
 #include "ObjectBindings.h"
 #include "BunClientData.h"
+#include "BunStaticTierLikeness.h"
 #include "JSEnvironmentVariableMap.h"
 #include "helpers.h"
 #include "napi.h"
 #include <JavaScriptCore/AOTHost.h>
 #include <JavaScriptCore/BigIntObject.h>
 #include <JavaScriptCore/BooleanObject.h>
+#include <JavaScriptCore/IdentifierInlines.h>
 #include <JavaScriptCore/IteratorOperations.h>
 #include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/JSONCacheInlines.h>
@@ -41,6 +43,14 @@ static bool getNonIndexPropertySlotPrototypePollutionMitigation(JSC::VM& vm, JSO
             auto has = object->getOwnNonIndexPropertySlot(vm, structure, propertyName, slot);
             RETURN_IF_EXCEPTION(scope, false);
             if (has) return true;
+        } else if (object->type() == ProxyObjectType && !propertyName.isPrivateName() && Bun__StaticTier__isWrapper(JSValue::encode(object))) [[unlikely]] {
+            // As a proxy, an object of the static tier would seem to have every property.
+            JSValue key = identifierToSafePublicJSValue(vm, Identifier::fromUid(vm, propertyName.uid()));
+            JSValue value = JSValue::decode(Bun__StaticTier__optionOf(object, JSValue::encode(key), JSValue::encode(slot.thisValue())));
+            RETURN_IF_EXCEPTION(scope, false);
+            if (value)
+                slot.setValue(object, 0, value);
+            return !!value;
         } else {
             bool hasSlot = structure->classInfoForCells()->methodTable.getOwnPropertySlot(object, globalObject, propertyName, slot);
             RETURN_IF_EXCEPTION(scope, false);
@@ -71,6 +81,11 @@ static bool getNonIndexPropertySlotPrototypePollutionMitigation(JSC::VM& vm, JSO
     }
 
     return false;
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsFunctionLikenessOf, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    return JSValue::encode(likenessOf(globalObject, callFrame->argument(0)));
 }
 
 // Returns empty for exception, returns deleted if not found.

@@ -1,0 +1,68 @@
+import { describe, expect, test } from "bun:test";
+import { join } from "node:path";
+import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+
+const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
+
+async function run(cwd: string, cmd: string[], env = {}) {
+  await using proc = Bun.spawn({ cmd, cwd: String(cwd), stderr: "pipe", env: { ...bunEnv, ...env } });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stderr, exitCode }).toMatchObject({ exitCode: 0 });
+  return stdout;
+}
+const build = (cwd: string, name: string, ...flags: string[]) =>
+  run(cwd, [bunExe(), join(import.meta.dir, "../cli.ts"), pathOf(name), "-o", "main", ...flags]);
+const pathOf = (name: string) => join(import.meta.dir, "moving", name);
+// Four letters of any variable of the machine may spell a stale address.
+const WITHOUT_OTHERS = Object.fromEntries(
+  Object.keys(process.env)
+    .filter(name => !/^(BUN_|ASAN_|PATH$|TZ$|NO_COLOR$)/.test(name))
+    .map(name => [name, undefined]),
+);
+
+describe.concurrent.skipIf(!hasTier)("the collector", () => {
+  for (const flags of [["--without", "inference"], ["--sealed"], ["--sealed", "--profile", "profile"]])
+    test("moves cells unnoticed, with " + flags.join(" "), async () => {
+      using cwd = tempDir("bun-static-moving", {});
+      if (flags.includes("--profile")) {
+        await build(cwd, "holders.mjs", "--sealed", "--record", "profile");
+        await run(cwd, ["./main"]);
+      }
+      await build(cwd, "holders.mjs", "--check", ...flags);
+      for (const args of [[], ["engine"]]) {
+        const expected = await run(cwd, [bunExe(), pathOf("holders.mjs"), ...args]);
+        const stale = join(cwd, "stale" + args);
+        for (const seed of ["1", "2", "3"]) {
+          const env = { ...WITHOUT_OTHERS, BUN_STATIC_STRESS: seed, BUN_STATIC_STALE: stale };
+          expect(await run(cwd, ["./main", ...args], env)).toBe(expected);
+        }
+        const lines = new Set((await Bun.file(stale).text()).split("\n"));
+        const places = Map.groupBy(lines, line => line.split(" = ")[0]);
+        expect([...places.values()].filter(values => values.length > 1)).toEqual([]);
+      }
+    });
+
+  test("shelves and evicts strings unnoticed", async () => {
+    using cwd = tempDir("bun-static-moving", {});
+    await build(cwd, "shelved.mjs", "--check", "--sealed", "--without", "inference");
+    for (const seed of ["3", "5", "7"])
+      expect(await run(cwd, ["./main", seed, "600"], { BUN_STATIC_STRESS: seed })).toBe(
+        await run(cwd, [bunExe(), pathOf("shelved.mjs"), seed, "600"]),
+      );
+  });
+
+  test.skipIf(isASAN)("survives a full heap", async () => {
+    using cwd = tempDir("bun-static-moving", {});
+    await build(cwd, "full.mjs", "--sealed", "--without", "inference");
+    for (const name of (await run(cwd, ["./main"])).trim().split("\n"))
+      expect(name + ": " + (await run(cwd, ["./main", name]))).toBe(name + ": done\n");
+  });
+
+  test.skipIf(isASAN)("keeps little more than what is alive", async () => {
+    using cwd = tempDir("bun-static-moving", {});
+    await build(cwd, "sizes.mjs", "--sealed");
+    const names = (await run(cwd, ["./main"])).trim().split(",");
+    const results = await Promise.all(names.map(async name => name + ": " + (await run(cwd, ["./main", name]))));
+    expect(results).toEqual(names.map(name => name + ": small\n"));
+  });
+});

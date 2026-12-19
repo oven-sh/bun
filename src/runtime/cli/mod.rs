@@ -134,6 +134,11 @@ pub(crate) mod repl_command;
 #[path = "run_compiled.rs"]
 pub(crate) mod run_compiled;
 pub(crate) mod startup_options;
+pub(crate) mod static_tier;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod static_tier_spawn;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod static_tier_utilities;
 #[path = "upgrade_command.rs"]
 pub(crate) mod upgrade_command;
 // MOVE_UP: `--analyze` branch of
@@ -987,6 +992,7 @@ pub(crate) mod command {
 
         // bun build --compile entry point
         if !bun_core::env_var::feature_flag::BUN_BE_BUN::get().unwrap_or(false) {
+            super::static_tier::run_without_options();
             if let Some(graph) = bun_standalone_graph::Graph::from_executable() {
                 // Never taken for a plain `bun` binary; ~2 KB of argv-splice
                 // and ctx-setup code lives behind this cold call.
@@ -1088,6 +1094,7 @@ pub(crate) mod command {
             }
         }
 
+        call_removable!(Tools, Abort, super::static_tier::run_command);
         let tag = call_removable!(Tools, Abort, which);
 
         // NOTE: an earlier shim used to scan all of `argv` here for
@@ -1258,8 +1265,12 @@ pub(crate) mod command {
             .map(|a| a.to_vec().into_boxed_slice())
             .collect();
 
-        let entry_name = take_forked_module(graph, &mut ctx.passthrough)
-            .unwrap_or_else(|| graph.main_module_path().into());
+        let forked = take_forked_module(graph, &mut ctx.passthrough);
+        let is_forked = forked.is_some();
+        let entry_name = forked.unwrap_or_else(|| graph.main_module_path().into());
+        if *entry_name == *graph.main_module_path() {
+            super::static_tier::run_with_options(is_forked);
+        }
         super::run_command::RunCommand::boot_standalone(ctx, entry_name, graph)?;
         Ok(())
     }

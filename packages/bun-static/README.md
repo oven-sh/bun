@@ -1,0 +1,652 @@
+# bun-static
+
+An experimental tier above AOT, in which types, layouts and lifetimes are decided at compile time.
+It runs before JavaScriptCore starts. `bun compile` does not call it yet.
+
+[DESIGN.md](DESIGN.md) explains how it works. [DEVELOPING.md](DEVELOPING.md) has how to build, test and measure it, and the open work.
+
+It needs Linux with glibc, and a Bun built from this checkout. `bun` below is that build.
+
+```sh
+bun run build:release   # in the repository's root
+bun install
+bun cli.ts app.ts -o app --explain
+```
+
+**The build runs the program's top-level code**, up to the first statement that touches the outside world.
+As with a build script, only compile code that you would run.
+With `--assume-env`, reading `process.env` does not count as touching it: the variables read are taken to be unset,
+and the executable refuses to start if one is set. An alias of `process.env` made during the build cannot be read at run time.
+
+A file that the program reads relative to `import.meta` needs `--asset <file or directory>`, and reading it starts the engine. The build embeds the data of a package, and a `package.json`, where it sees the path. A path from `__dirname` is one of the build's machine. If the build sees that it leads to an embedded file, it falls back to that file where the disk has none. That happens where the path is read or handed on, so a write in the same source file goes to the disk, and one by the code that was handed the path fails. A source file that writes only hands a path on as an argument. Removing an embedded file does not hide it. Links, dotfiles and lockfiles of packages are left out.
+
+## Tiers
+
+Static code runs on a stack of its own. The engine starts the first time that it is needed, and the two then take turns.
+
+No program goes to AOT whole. One in which every object has a fixed layout is **closed**. Any other is **open**, and the build prints why.
+
+| What has no fixed layout or direct call                                                                        | Where it runs                     |
+| -------------------------------------------------------------------------------------------------------------- | --------------------------------- |
+| Classes and prototypes made at run time, `Proxy`, changed built-ins, and code that is too large or polymorphic | Static code, with dynamic objects |
+| An operation: a host API or a built-in that `runtime/` lacks                                                   | That call, in the engine          |
+| A function that an `aot` rule names, and a worker with all that it imports                                     | AOT. The build prints which       |
+| `eval` and `new Function`                                                                                      | An evaluator, or else the engine  |
+| One of the aborts under [Limits](#limits)                                                                      | **Nowhere: exit code 70**         |
+
+`--strict` allows only a closed program without the engine, so the first four are build errors, or aborts where they depend on the input.
+`--allow-traps` turns most of those errors into aborts. `BUN_STATIC_STATS=1` prints when the engine starts, and the stages of a build. `BUN_STATIC_STATS=requests` prints each trip to the engine.
+Neither tier loads `.env` or `bunfig.toml`.
+
+An object of the engine is a handle in static code (`runtime/host.js`). A static object is a `Proxy` in the engine
+(`runtime/engine.js`), behind a cell of its own if it is an array or an error (`BunStaticTierArray.h`). A typed array shares its bytes. Whatever may reach the engine is inferred to be changed in any way,
+**which slows it down even on runs that never start the engine**, and can make the program open. Printing only counts as reading.
+
+A trip to the engine costs 0.1 to 0.3 microseconds, so **a loop that makes one on every turn can be tens of times slower than AOT**. These need none for their usual arguments:
+
+- Timers, `process.nextTick`, BigInt, dates, `URL`, `Buffer`, the common decoders, the common formats of `Intl`, assertions that hold, `util.inspect`, `util.format`, `util.parseArgs`, hashes, random bytes, `EventEmitter`, `node:path`, the one-step functions of `node:zlib`, the common functions of `node:fs`, reading all of a `Bun.file` or `Bun.stdin`, `Bun.write`, and printing plain data.
+- In an open program: `node:stream`, `node:url`, `node:querystring`, `EventTarget`, `AbortController`, `structuredClone`, `util.promisify` and secret keys.
+
+Until the engine runs the event loop, the asynchronous ones of those **block**, and only answer later. After that most of them, the start of each timer, and printing objects go to the engine.
+
+What `.json()`, `.bytes()`, `.arrayBuffer()`, `bun:sqlite` and Bun's parsers return arrives as static data. The chunks of the engine's streams do not, so each call of a method on one is a trip.
+A script that mostly uses file streams, `node:readline`, sockets or child processes is faster and smaller with `--without inference`, which gives it the system library.
+
+Where the tiers meet:
+
+- The engine gets a copy of a date, a pattern or a URL. Its changes come back only in an open program, and only at the end of the call that it got the copy in. Properties that it adds to those, to a promise or to a buffer are lost.
+- Each tier has its own `process.argv`, and static code does not see what evaluated code stores in `process.env`. A stream of bytes does not detach the static buffer that it is given to enqueue or to read into.
+- In the engine, a built-in method such as `Map.prototype.get.call` refuses a static collection. C++ code that is given an array
+  which the engine has kept may see the length that the engine last saw.
+- Each tier has its own memory of the size of a `Bun.file`. The stream of one that has grown since may go on to its new end.
+- In a closed program, a built-in object other than a function is another key of a `Map` once it has come back from the engine.
+- The build finds changes to built-ins in moved code by their spelling, and can miss one. Static code then does not see it.
+- The engine sees the fields of an `EventTarget` or an `Event` as they were when it first got it.
+- A static object that the engine holds only as a weak key is lost there after the turn, unless an open program passed it to the weak collection or to `util.aborted` itself.
+- `instanceof` takes the engine's streams for instances of the compiled classes, but `isPrototypeOf` does not. `url.parse` prints no deprecation warning.
+- The engine hears one job late that a pending static promise has settled. In a closed program, `Promise.resolve` wraps a promise of the engine, and the text of a refusal does not name a function or the class of an object.
+- A host API has the keys that it has in `bun run` once everything is loaded, in another order. Without the system library, `import * as` gives the module itself.
+- A stack trace may lack the engine's frames between static ones.
+- In a closed program, a cycle through both heaps is never freed. Neither, in any, is a static key of a `WeakMap` that moved code makes.
+
+## Large programs
+
+An open program of more than 1.5 MB is [compiled in parts](DESIGN.md#large-programs), unless it has an `aot` rule. `--without inference` and `--without parts` choose for any size.
+A profile makes it faster and smaller:
+
+```sh
+bun cli.ts app.ts -o app --record app.profile
+./app # Each run adds to the profile.
+bun cli.ts app.ts -o app --profile app.profile
+```
+
+- `--profile app.profile --save-profile app.saved` also writes a small profile, which `--profile` takes too. That one outlasts edits of the program and new versions of the compiler, so it can be checked in. What it gets wrong only costs speed, and a damaged file is refused.
+- `bun cli.ts --rehearse app -- <command>` makes a large program start sooner, most of all from the disk. It runs the command, watches each start of `app` in it, and appends the pages that those have touched. A thread then fetches them ahead, and ends with the start. The command should start it as users do, at a terminal too. It is the last step of each build, ahead of any signing, and its result varies with timing. Any run then copies up to 4 MB that the rehearsed ones have written. If it is killed outright, the executable starts slowly until it is rehearsed again. Without what `--map-by-page` needs, the list is coarser.
+- The resident size of a large program counts the cached pages around those that it uses. With a profile, `--map-by-page` maps only the latter. That frees no memory, costs a few milliseconds, and keeps an idle userfaultfd open, which security tools may report. It does nothing under seccomp or before Linux 6.7.
+- `--no-bundle` takes a finished bundle as it is, which is much faster. It must be one file from `bun build --target=bun --format=esm`, without `--minify-whitespace`, a direct `eval` or a default export.
+  Stack traces then have the lines and names of the bundle. The build looks for no other files: workers and addons have to be given as entries, and data with `--asset`.
+  A top-level variable named `__module` throws, `typeof require` is `"function"`, and raw text beyond ASCII is read as UTF-8.
+  For 4 MB or more, the command first compiles the compiler, unless it gets `--without bootstrap`. No build uses anything that an earlier one has compiled.
+- The static image is the same in each build, unless a prebuilt declaration is near its limit of two seconds. The engine's part has the name of a temporary directory, except with `--no-function-source` or `--keep`.
+- A recording only fits the bundle and the runtime that it was made with. It keeps up to 128 runs apart, and their order does not matter.
+- After 2 to 30 seconds of mostly waiting, a program whose heap has grown collects, moves its objects together, compresses its long strings and gives free memory back. It also compresses old long strings while it works, and expands those that it reads much. A job that expands many at once holds both forms until the next full collection, so its peak is higher by their compressed size (at most 32 MB, unless the program has rested).
+- A constant of a module, such as a literal, a `Set` or a pattern, may be made at its first use. It then sees a constructor that reflection has replaced, and a bad pattern that is put together from constants throws there.
+- A stack trace does not show a name that a closure is given at run time, and lacks a few built-ins, such as a generator's `next`. A tail call uses stack, so a few hundred thousand to a few million in a row throw a `RangeError`, depending on the size of the frames.
+- The error for a method of `undefined` or `null` may have the place of the call, not that of the receiver.
+- The `BigIntStats` of a synchronous call has another constructor than that of an asynchronous one.
+- A getter that runs before the program's first call sees top-level constants that are not yet declared.
+- The members of the namespace of a built-in module are accessors until they are read.
+- A named import of a built-in accessor is read at its first use, so it sees a store through a computed key.
+- A replaced `RegExp.prototype.test` or `exec` may get the same object from each evaluation of a literal. What inherits from a frozen pattern can get its own `lastIndex`.
+- The system library and `with` call a replaced iterator of arrays, and `with` a replaced `call`.
+- `delete globalThis.Map` has no effect. With `--without system`, the namespace of `path` lacks a key.
+- `instanceof` may use the own `prototype` of a bound function, and a spread misses a key that one of its getters makes enumerable.
+- With `--sealed`, a dead object in the frame of a running call keeps what it refers to. A tail call keeps the arguments of its caller.
+- The limits are 128 MB of data and 216 MB of machine code. A build that records has more code.
+
+Such a program has [the system library](DESIGN.md#the-system-library), so files, child processes, signals, terminals, sockets, TLS clients, `node:http`, `fetch`, web streams, compression, `Bun.Image`, `Bun.Terminal`, the usual signatures and `AsyncLocalStorage` need no engine.
+`--without system` leaves it out.
+
+`--exec-argv=<option>` builds in one of Bun's options, as `--compile-exec-argv` does. `runtime/system/options.build.ts` lists those that hold for static code, and the build refuses the rest.
+One of the rest in `BUN_OPTIONS` starts the engine at once and gives it `fetch`, but the library may still ignore it.
+With `--disallow-code-generation-from-strings`, `Function("return this")` and what `Function` has made during the build still work, and `Bun.inspect` throws on a static function.
+
+`--no-function-source` leaves the source out of the executable, which then loads no code from the disk. Every function and class prints as a native function, and errors quote no expression. Names are not obfuscated. Static frames name their files below `/$bunfs/root`, as `import.meta` does, and not from the directory of the build. Those of workers stay as AOT has them.
+
+An entry that reads `isMainThread` and its own path may be its own worker, so the executable also has all of it in AOT, and the build says so. Further entries are workers and addons, as with `bun compile`, and `--root` and `--asset-naming` decide the names in the executable. `--allow-code-from-disk` lets the engine import other files.
+
+These still start the engine: evaluated text with classes, generators or async functions, `node:vm`, most WebAssembly, workers, TLS servers, HTTP/2, `Bun.serve` and `ws:` beyond their plain use on the loopback, `wss:` through a proxy, `FormData`, byte streams, IPC, ciphers and most of `crypto.subtle`, `node:assert`,
+most members of `Bun`, and most invalid arguments. The library differs from Bun in these ways:
+
+- It uses the methods and iterators of arrays as the program has left them.
+- Most asynchronous calls on local files block. `fetch` makes no progress while the program is busy, and resumes no TLS session.
+- A change to `http.STATUS_CODES` or to the prototype of `Request`, `Response`, `Headers` or `ReadableStream` does not reach the engine's servers. One to that of `IncomingMessage` does not reach a client.
+- `http.createServer` makes a static server unless the program has read a class such as `http.ServerResponse` before. Those classes then do not fit the requests of `node:https`, and `listen({ tls })` fails.
+  A static `Bun.serve` closes on `CONNECT`. A response that emits `close` before its end closes the connection, where Bun goes on to the next request.
+  Once the engine runs, a client in the same process may see a connection close before the server's listeners do.
+- A response copies what it cannot send at once, where Bun keeps a large buffer from being detached. `fetch` keeps the connection of a complete body that it cannot decompress.
+- A static `Bun.serve` gives no default `Content-Type` to the stream of a `Blob`, or to a `Response` that the engine has seen.
+- A static `Bun.serve` sends a fetched body in chunks, and keeps the 206 of one that `fetch` has decoded. It refuses an empty `Transfer-Encoding`, and skips empty lines before a request.
+- `node:http2` and Bun's own `ws` are the engine's. They use a function that the program stores in `dns.lookup`, `net.connect`, `tls.connect` or `tls.createSecureContext`.
+  **No other change to those modules reaches them**, such as to `net.Socket.prototype.connect`, and none to `https.request`. So a restriction that is made in that way does not hold for them.
+- `crypto.sign` and `crypto.verify` ignore an option such as `padding` if it is not enumerable, or is stored on a `KeyObject` itself.
+- `WebSocket` has no `handshake` event, and `ws:` offers no compression on the loopback. `Bun.serve` has no error page there, and an error in its handler leaves the exit code alone.
+- There are no entries for `PerformanceObserver`, no trace events and no domains for sockets. A socket or a server cannot be sent to a child. The test runner's fake timers reach `setTimeout` and `setInterval`, but no clock.
+- In a stack trace, the library's functions may have other names than Bun's native ones.
+- Code that the engine evaluates has its own `https.globalAgent`, and its `tls.setDefaultCACertificates` does not reach static code.
+- `beforeExit` comes twice if its listener starts the engine. Once the engine has one of its signals, the listeners of `AbortSignal.any` come before those of its source.
+- **A `WeakRef` may be cleared sooner than in Bun.** An async function keeps its parameters while it waits, and `this` if it mentions that, provided the program spells `WeakRef` or `FinalizationRegistry`. Of an argument that is not used again, collections mostly free what no weak reference needs. Captured variables, and the parameters of a plain generator, may go after their last use. An `AbortController` that only those hold can then miss an abort.
+- Only a collection clears a `WeakRef`. A `FinalizationRegistry` calls back when the number of registered targets has doubled, or after `Bun.gc(true)`.
+- A getter or a `toJSON` may run twice if a call goes to the engine after all.
+- As in Node.js, a rejection is reported in its own turn, nothing runs after an error that nothing handles, and a paused socket does not notice a reset.
+- What has arrived of a body can be read after its connection has failed. A static `Bun.serve` refuses the requests that `node:http` does, and drops a `Trailer` field.
+- [test/fuzzers/system/known.ts](test/fuzzers/system/known.ts) has smaller differences.
+
+### Starting from the build's memory
+
+With `--sealed`, the build evaluates the declarations at the top level of modules, and each run starts with their values. With a
+profile, that is the modules that it has seen run. A statement is left to run time if it is no declaration, or if it reads the
+process, the clock, a file or a variable that something assigns, or changes a built-in or a value of another module. `--keep` lists those in
+`left.txt`, with the reasons. `--without snapshot` leaves all.
+
+**The rule:** a declaration must not depend on a change that was made at run time to an object of an earlier declaration.
+
+```js
+export const settings = new Map(); // Loader keeps it in a field, and fills it
+export const load = () => new Loader(settings).run();
+// In a module that is imported after a call of that:
+const color = settings.get("color"); // undefined, since the build has not called load()
+```
+
+A top-level statement that is left makes its changes at run time too. A declaration that uses such an object is left as well, unless it always runs first.
+The build finds an assignment, `delete`, `Object.assign`, `push`, `set` and the like on a path from a top-level variable (`cfg.db.port = process.env.P`),
+from `this` or from a captured variable. It follows other variables, patterns, loops, literals, `require` and `import()`, the results of top-level functions, and
+the parameters of functions and methods, by their names. The receiver and the arguments of a call that is the statement count too.
+What a method or a callback stores to may change at any time, so only its own module uses that during the build, up to the next statement that is left.
+This is no proof. It misses an object that is stored in another at run time (as above), passed inside of a literal, returned by a method, a getter or a proxy, or given to a function by another name or by `Reflect.apply`,
+a function or class under a computed key that is read through another variable, and what other built-in methods change (`on`, `setTime`). A declaration that makes a closure over such an object, or keeps such a function, is taken not to have looked into it.
+It also misses a store to a member of a function that, around a cycle, precedes the function's own module.
+And a declaration that changes nothing during the build is not run again: `const done = settings.clear()` does not undo `load()`. As a statement, it does.
+A store to a member of a top-level variable, as in `theme.color = settings.get("color")`, counts as a declaration, but is made again if it has changed nothing.
+A call that replaces an object by an equal one does not count as a change.
+
+The same goes for built-ins. A declaration is left if it uses a built-in module other than by a named import, a member with
+settings (`inspect`), or a global that the program assigns by name (`Date.now = f`).
+It does not see other changes, such as one to a prototype, nor an asynchronous context.
+
+A few differences give no error in any build:
+
+- A variable has its value from the start, also for code that reads it too early.
+- `RegExp.$1` and the like start with the last match of the build.
+- A few changes take effect even if their module is never loaded: to the `name` or `length` of a function, to the prototype of a built-in
+  iterator, by `setPrototypeOf` of an array or `compile` of a pattern, and to a top-level function that only the body of another passes on, as in `() => Object.assign(f, members)`.
+
+The modules of a cycle of imports may be evaluated in another order, so their declarations must not depend on that either.
+
+Breaking the rule gives a wrong value and no error. A build with `--verify-prebuilt` evaluates everything at run time, and exits with 70 at
+a declaration whose value differs from that of the build, or appends to the file that `BUN_STATIC_MISMATCHES` names. Run the tests
+against one. It does not compare prototypes, symbols, or what a declaration stores in the object of an earlier one. `assumed.txt` lists the objects that declarations of other modules have used. A function that says `"use run time"`
+leaves each declaration that calls it to run time.
+
+A sealed build with `--record` compares in the same way, and a build with its profile leaves the declarations that differed to run time.
+That only covers what the recorded runs do.
+
+A profile also has the patterns that its runs made with `new RegExp` and used, as well as all those of more than 8,192 characters, and the build compiles those like literals. That
+needs no `--sealed`. Their text ends up in the executable, and in a saved profile, so do not record with private input.
+
+### Sealed built-ins
+
+With `--sealed`, a program cannot replace or delete `Object`, `Array`, `String`, `Number`, `Boolean`, `Symbol`, `Math`, `JSON`,
+`Reflect`, `Map`, `Set`, `WeakMap`, `WeakSet`, `RegExp`, `Date`, `Promise`, `BigInt`, the common typed arrays or global functions such as `parseInt`,
+nor a member that they, their prototypes or those of functions, iterators and generators have. It cannot give these other prototypes, nor add to
+the prototypes or their methods, nor replace `Error`, `TypeError`, `RangeError` or `globalThis`. That throws a TypeError, in dependencies too, or fails the build if a statement at the top level of the bundle plainly does it. [A lint rule](#lint-rules) finds the direct cases, also in a bundle.
+A constructor or a namespace can get a value under a new name, once. A program can also set `Date.now`, and give a prototype other than that of `Object` a new
+method, if it spells that out, as in `BigInt.prototype.toJSON = f`. It can replace the `constructor` of the prototypes of functions, to hide that from guests. It cannot add an accessor, or a name that built-ins call on any object, such as `then`. Subclasses work, and so does a method of the instance itself, though an array, a collection or
+a pattern may have that read after the arguments of its call. So may any other object with the prototype of a collection or a pattern.
+The generators of an inner function that is only ever called share a prototype, which is sealed too.
+A promise that has been reported as an unhandled rejection cannot hide what it inherits, or get another prototype.
+The seal is that of static code. Code that runs in the engine, as that of `node:vm` does, may get no error for such a change, and
+static code goes on with the original. The gain needs a profile.
+
+A sealed build also leaves out checks and [unreachable code](DESIGN.md#removal), and frees objects, by [proofs](DESIGN.md#proofs). **A wrong proof is a memory error, and each review so far has found some.** `--without solver,ownership` turns them off.
+`--without trust` keeps both, but [tests the facts](DESIGN.md#guards) of the solver or does without them, so that a wrong one at worst ends the program. With a profile, that costs packages 4% of their CPU time on average, and a tight loop over objects up to 2.6 times its time.
+
+The solver may take 2 GB and 32 times the size of its input, or as many megabytes as `BUN_STATIC_SOLVER_MB` says. The build fails if it needs more, crashes or is killed. Under `ulimit -v` its tables are smaller, and a large program may find no room in them. Only `--without solver` builds a sealed program without it.
+
+`--with records` also gives fixed layouts to the objects that one part has every use of, and [stores them inside their owners](DESIGN.md#records). Without it, a sealed program that is mostly small objects, such as points, vectors or trees, can take three to six times as long and over twice the memory. It is off by default, since it has had several memory errors. Record a profile with the same flag. Declared structs and owned fields do not need it.
+
+### Lint rules
+
+`lint/index.js` is a plugin for `bun lint`. The compiler does not rely on it.
+
+```toml
+[lint]
+plugins = ["./bun-static/lint/index.js"]
+
+[lint.rules]
+"static/no-changed-builtins" = "error"
+```
+
+- `no-changed-builtins` finds changes that would throw under `--sealed`. It does not follow aliases.
+
+## Annotations
+
+[`index.ts`](index.ts) has `region`, `noHeap`, `i32` and `must`. None is trusted, and all run under plain Bun.
+`--no-collector` fails the build if an object that the program makes is left to the collector. Strings always are. `--explain` names the store or escape that is in the way.
+With `--sealed`, it lists the busiest allocations, each with its owner or with the place where the proof ends.
+
+### Declared structs
+
+A program that is built with `--sealed` can declare the state that inference loses track of. An annotation is a directive, which any other engine ignores, or a line of the [signatures](#signatures) without the `use`.
+
+```js
+class Tree {
+  constructor(key) {
+    "use class Tree { readonly key: int, private left: Tree | null }";
+    this.key = key;
+    this.left = null;
+  }
+}
+function push(list, value) {
+  "use struct Link { value, next: Link | null }";
+  "use let list: Link | null";
+  return { value, next: list };
+}
+```
+
+| Annotation                      | Applies to                                                                                                       | Gives                                                                             |
+| ------------------------------- | ---------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| `struct <Name> { <fields> }`    | Literals with just those keys, in that order                                                                     | A packed object. A read of a field is one load, whose type is known               |
+| `class <Name> { <fields> }`     | A class without a superclass, or a constructor function. The fields are in the order in which it first sets them | The same, a prototype that cannot change, and direct calls of its methods         |
+| `struct <Name>`, `class <Name>` | More places of one that is declared elsewhere                                                                    |                                                                                   |
+| `let <name>: <type>`            | The value that a parameter or a variable starts with                                                             | One check, and none where it is used                                              |
+| `borrowed <name>: <kind>`       | A parameter, if it is a `function`, `array`, `object`, `map`, `set` or `string`                                  | The build fails unless the function provably does not keep it. It changes no code |
+
+A type joins `undefined`, `null`, `true`, `false`, `boolean`, `int` (32 bits, not `-0`), `number`, `string`, `symbol`, `bigint`, `function`, and either `object` or one declared name, with `|`. The default is `any`.
+A field takes 8 bytes if it may be a number, but 4 as an `int` or without numbers, and 1 with only the first four types. It may be `readonly`, and in a class `private`, which only `this.name` in its members can use.
+The header takes 8 bytes in a struct and 20 in a class. All `rare` fields of an object take 4 bytes together while they are `undefined`, and from then on 8 each, and a call for each use.
+A field `#` in front stands for the private methods. `Name@2` is another class of the same name, which is needed where both have `#` members. A directive applies to its function and all that is inside. Names have to survive bundling, apart from a number at the end.
+
+**No annotation is trusted.** What the source shows to be false fails the build, as does one that matches nothing. Anything else throws a `TypeError` that says "breaks the annotation" or "breaks its annotation", also in sloppy code and from `Reflect`:
+a value of another type, a new or deleted key, other attributes, `Object.freeze`, a subclass, a method on another `this`, a change of the prototype, a listing of private values, or for a struct `Object.seal`, `Object.preventExtensions` or a private name. The program can catch that, and then behaves unlike under Bun.
+
+A field `owned <name>: <struct>` has that struct **inside its owner, with no header, pointer or allocation**, also where the owner escapes. The name is then private to the file: there, each `.name` has to be of that owner, and elsewhere it throws.
+The build fails, with both places, unless the struct is a new one of that file which nothing else keeps, the field is never assigned to, and what is read from it is only used for its fields. That may be passed to the file's own functions, compared, and kept in
+their variables, closures, and arrays and maps with [a few methods](DESIGN.md#records), where it keeps the owner alive. It must not meet any other object, not even the same struct of another field. An owned struct owns nothing itself. `--without embedding` takes `owned` for `readonly`.
+
+Declare what lives long. A packed object takes about a quarter longer to make, copy, list or serialize, and up to 70% longer to use by a computed key or in code that has no profile. Reading a key that a struct lacks takes a call, unless the solver or the profile knows that one struct.
+`--without decoys` gives a struct the header of a class, and `--without rare` ignores that word.
+
+To have the compiler propose annotations, build with `--observe <file>`, best with a `--profile`, run the executable, and print them with `bun cli.ts --propose <file>`. It does not propose `owned` or `borrowed`. With `--signatures`, it observes those instead of enforcing them.
+**A proposal only holds for the runs that were seen**, so check each against the source.
+
+## Signatures
+
+`--signatures <file>` gives types to code that stays unmodified. [`bench/signatures`](bench/signatures) has examples.
+
+| Rule                        | Meaning                                                                                              | If it is false                                 |
+| --------------------------- | ---------------------------------------------------------------------------------------------------- | ---------------------------------------------- |
+| `<expression>: <type>`      | Every read or call of this form has the type. `_` matches anything                                   | The program aborts there                       |
+| `generic <function>...`     | One copy for each call site                                                                          | It cannot be                                   |
+| `closed`                    | Nothing that runs needs a dynamic object or an operation of the engine, so the program is closed     | The program aborts there, or the build fails   |
+| `sparse`                    | Any store may make an array sparse, also one under a counter. That is slower                         | It cannot be                                   |
+| `aot <function>...`         | It runs in the engine. The bundler's `require_name` stands for a module. This makes the program open | It cannot be                                   |
+| `build Date.now`            | Initialization may read the clock during the build                                                   | **Not checked:** it sees the time of the build |
+| `in <path or *> [function]` | Limits the expression and `generic` rules that follow                                                |                                                |
+| `type <Name> = <type>`      | An alias                                                                                             |                                                |
+
+A type is a primitive, `object`, `plain`, `array`, `typed`, `function`, a class name, `{key,key}` for literals with
+those keys, or `@function` for the arrays, closures and empty objects made in it, combined with `!`, `&` and `|`.
+`unreached` says that an expression is never evaluated.
+
+- **Only `aot` and `build` apply to an open program**, and [declared structs](#declared-structs) to a sealed one.
+- Unlike `--strict --allow-traps`, `closed` keeps dates, BigInt and accessors. **A run only shows that it holds for that input**, and error paths often break it, as by reading `error.stack`.
+  It may abort early: at a read that only might be of an error's stack, at a class whose method is detached elsewhere, at a function that is renamed and bound or printed elsewhere, or at a date in a program that may change `process.env`.
+  Printing an object still starts the engine where it would, as on a terminal with colors. **After that, `process.exit`, `process.stdout.write` and an error in a callback abort.**
+- Rules see the bundled code, in which a variable that is used once may be gone. `key` also matches `key2`, which the bundler
+  may have renamed it to. Only a bundle has paths. Code that runs during the build is not checked.
+- `{key}` does not see the keys after a spread. `@function` does not see build-time objects, or those of a shared built-in.
+
+`--explain`, and the error when inference gives up, list where types first mix.
+
+## Results
+
+Against `bun compile` of the same build, on x64 without LTO, signatures or `--assume-env`. **Open programs are slower than AOT, and save memory only if the engine does not start.**
+
+From an earlier version that counted references to one that traces, with all else that changed between them. These are geometric means of the least CPU time of three runs.
+
+| Programs                                                                  | CPU against AOT | Peak memory against before |
+| ------------------------------------------------------------------------- | --------------- | -------------------------- |
+| 56 packages that the collector was tuned on                               | 0.67x → 0.53x   | 1.04x                      |
+| The other 59 for development                                              | 0.71x → 0.57x   | 1.00x                      |
+| 54 of `bench/`, which it was also tuned on                                | 0.72x → 0.69x   | 1.05x                      |
+| 22 of those with their signatures, of which `weak` and `acyclic` are gone | 0.65x → 0.63x   | 1.19x                      |
+
+**A large heap that turns over steadily has lost.** Against a version that counted references, splay now takes 2.0x the time and 42 → 69 MB, and cache 1.3x and 52 → 75 MB. That is 0.65x and 0.56x of the time of AOT.
+A loop that only makes symbols and uses them as keys takes 3.6x its earlier time when closed, 2.0x when open and 1.2x in parts, with a quarter to half of the memory. These are medians of three runs.
+`--without drops` changes the mean of `bench/` by less than 1%, and `--without drops,stack,values` costs 8%. `--without turns` takes 1.2x the memory.
+
+With tracing, the 54 held-out packages all agree with AOT, with 0.58x its CPU time (0.72x before) and 1/11.3 of its memory (1/11.5 before). 46 are faster than AOT, and the slowest takes 4.4x.
+
+In a later version, on another machine, they all agree, with 0.57x its CPU time (0.57x before) and 1/10.8 of its memory (1/11.5 before).
+On the packages for development, that growth is pages of Bun's own code, which is linked without an order. The test for a rope in `str_code` costs `fastest-levenshtein` 27%.
+
+**What follows was measured with reference counts.**
+
+These are the 54 packages of `test/libraries.ts later`, which nothing was developed against. All give the right result, with 0.69x the CPU time and 42 → 3.9 MB. 40 are faster than AOT, and the slowest takes 4.6x.
+Those are single runs, and **the ratios depend on the machine**: an earlier version gave 0.71x on this one and 0.75x on another.
+
+| How it runs                 | Packages | CPU   | Peak MB  |
+| --------------------------- | -------- | ----- | -------- |
+| Closed                      | 42       | 0.62x | 42 → 3.2 |
+| Open                        | 11       | 1.05x | 44 → 6.1 |
+| Open, and starts the engine | 1        | 0.77x | 47 → 55  |
+
+With the `closed` rule and `--assume-env`, three of the 12 open ones still run, and the 54 take 0.68x. [DEVELOPING.md](DEVELOPING.md#3-speed) says why the rest stay open.
+
+The 115 packages for development take 0.68x. 88 are closed, none starts the engine, and the slowest takes 2.3x.
+With their signatures, the 32 packages of `bench/` take 0.63x and 62 → 5.6 MB. Its other 22 programs take 0.97x, and `ml`, whose inner loops come from `eval`, 10x. In an earlier version, those two sets took 0.63x and 0.95x here, and 0.58x and 0.87x on the other machine.
+Loops that do nothing else still meet cliffs, mostly where AOT removes or vectorizes the work. In nanoseconds, on one machine, and without a profile in parts:
+
+| Operation                                           | AOT        | Closed     | Open   | In parts |
+| --------------------------------------------------- | ---------- | ---------- | ------ | -------- |
+| Slicing `arguments` and applying a function to that | 12         | 19         | 20     | 33       |
+| A call that loops over three rest arguments         | 0.3        | 3.6        | 3.7    | 19       |
+| One element of a typed array, in a loop or `map`    | 0.1 to 0.6 | 0.6 to 1.3 | 4 to 8 | 8 to 11  |
+| `await` of a function that awaits, if that suspends | 8          | 33         | 77     | 82       |
+| A literal of 200 numbers that is kept               | 2.3        | 25         | 25     | 88       |
+| A caught `TypeError`                                | 48         | 67         | 140    | 180      |
+| A store to an object of the engine                  | 0.6        | 95         | 125    | 160      |
+
+In a loop, while no other job waits, that `await` does not suspend, and takes 0.5x of AOT's time when closed and 0.7x when open. It always suspends in parts, and in an open program that spells `.stack`.
+`await new Promise(...)` takes 2.4x, 9x and 15x, and a step of an async generator 1.9x, 5x and 6x.
+
+Where an open program's arrays are dynamic, its lists cost about what they do in parts. A generator that AOT inlines into its loop takes 14x when closed, and up to 60x otherwise.
+
+A program that only prints a number takes 2.6 MB, or 4.6 MB while its executable is still in the page cache from being written. So 1/17 of 42 MB is out of reach inside Bun's executable.
+
+These programs abort, differ or do not build. All but the first row were set aside, and leave out nine regressions that were fixed on purpose. Two failures were new: one was fixed afterwards, and Bun's own output varies for the other.
+
+| Programs                                      | Run    | Earlier version | Later version |
+| --------------------------------------------- | ------ | --------------- | ------------- |
+| `test/aot/parallel`, for development          | 16,437 | 555             | 497           |
+| Single files                                  | 1,718  | 43              | 42            |
+| Single files, in parts                        | 857    | 29              | 25            |
+| CommonJS files, and programs of several files | 1,925  | 158             | 139           |
+| test262                                       | 2,121  | 9               | 9             |
+
+The first row is now at 458, which `test/known-failures.txt` lists. **Most are just not fixed**, and the others are by design. More fail only in parts.
+Of 5,627 programs that were set aside, 256 fail, as each did before. One more was a regression in the order of loads, and was fixed on purpose.
+After fuzzing, 704 of all 22,064 fail, against 731 before, and none is new. All of them were used to look for regressions, and five were fixed on purpose.
+
+On another machine and earlier, the native bridge and the static host APIs did **much less for these than for the packages that they were developed on**. Three of the 54 got slower by more than a tenth, by up to 1.66x.
+
+| Before → after      | Start the engine | CPU of those that did | CPU of all    |
+| ------------------- | ---------------- | --------------------- | ------------- |
+| 115 for development | 23 → 6           | 4.0x → 1.4x           | 1.36x → 1.10x |
+| 54 set aside        | 11 → 9           | 6.6x → 3.1x           | 1.51x → 1.30x |
+
+Of 600 programs of `test/aot/parallel` that use host APIs and were set aside, 519 were right before that work and 518 after it. 245 and then 287 needed no engine. The rest of this section is older.
+
+The TypeScript compiler, 9 MB of source, is compiled in parts in about 15 seconds, and starts the engine. It checks and emits this package with 1.3x the CPU time and 0.85x the memory, or 1.0x and 0.8x with the profile of a smaller input.
+Those numbers are from before the system library. With it, 782 of a sample of 901 files of `test/aot/parallel` are right. Four of the others reach into an HTTP server, and were right while that ran in the engine.
+
+With AOT's back end in place of B3, the 32 npm packages of the next section take 0.67x the CPU time and 62 → 7.2 MB, on x64 without LTO.
+
+Of 887 programs of `test/aot/parallel` that were set aside for this work, 195 went to AOT whole. Of those, 141 were right at the first attempt, **47 gave another result, 5 aborted** and 2 did not build, which has been fixed.
+Two of the 662 that were right before now word an error differently. Forced to be open, 548 of a sample of 572 tests of test262 pass.
+
+## Results before there were open programs
+
+Against `bun compile` of the same build (release, LTO), with `--assume-env` and the signatures of `bench/signatures`.
+Geometric means of medians of 7 runs. The compiler was tuned on all of these programs. The ARM64 host was shared and busy.
+On x64 each executable was dropped from the page cache and run once first. One that has just been written counts about 2 MB more. ARM64 was measured without that step.
+
+| Programs                                      | x64 CPU | x64 peak MB | ARM64 CPU | ARM64 peak MB |
+| --------------------------------------------- | ------- | ----------- | --------- | ------------- |
+| 32 npm packages, of which 1 starts the engine | 0.63x   | 62 → 7.6    | 0.61x     | 86 → 9.8      |
+| 10 from JetStream and acorn                   | 1.00x   | 58 → 7.0    | 1.00x     | 78 → 9.2      |
+| 8 of `bench/programs`                         | 0.46x   | 180 → 16.5  | 0.49x     | 206 → 19.6    |
+
+On x64, four of the 32 are slower than AOT, lodash by 1.8x. json, crypto and navier-stokes are 2.0x to 2.8x slower.
+
+Of 860 programs of `test/aot/parallel` that import a module or need more than `--strict` had, measured before the bridge was developed on them,
+396 are right, 412 go to AOT whole, **8 abort and 39 give another result**. Five do not build in two minutes.
+That was at `1ce14266b`. With fixes made for those same programs, 400 are right, 423 go to AOT whole, 4 abort and 33 differ.
+
+**On packages that it was not tuned on, the tier saves memory but little CPU.** These are the 59 of `test/libraries.ts odd`, with no
+signatures or `--assume-env`, on x64 without LTO. Each repeats one small call, and the time includes making its input. None gave a wrong result.
+
+| How it runs       | Packages | CPU   | Peak MB  |
+| ----------------- | -------- | ----- | -------- |
+| Static throughout | 33       | 0.92x | 42 → 4.8 |
+| Starts the engine | 4        | 2.3x  | 45 → 39  |
+| In AOT whole      | 22       |       |          |
+
+Of those, 14 had been correctness tests in `test/packages.ts`. Of the other 45, 26 are static throughout, at 0.97x and 42 → 4.8 MB, 4 start the engine and 15 go to AOT whole.
+Some programs also make a short string that they do not use, which counts against the static tier.
+
+## Results of the C prototype, with signatures
+
+This section and the next measured an earlier back end, which generated C and linked no Bun.
+
+Measured at `4c4fb36eb`, in the same way as below. The signatures were written for these programs, so none is held out.
+28 of the 32 packages run, 22 of them without a collector (26 and 13 without signatures). Over the 28, CPU is 0.59 of Bun AOT's
+and peak RSS 0.059. Removing the collector from 9 packages left their CPU time as it was (0.99) and cut their RSS to 0.72.
+
+Ten signature files were also tried on held-out inputs (`test/inputs.ts`), and all 1,233 runs agreed with Bun. That is no proof:
+js-yaml's `acyclic` passes, and is false for `&a [*a]`. The other twelve have only seen their benchmark's input.
+
+| Program         | Bun AOT      | Inferred    | With signatures | Collector |
+| --------------- | ------------ | ----------- | --------------- | --------- |
+| acorn           | 1.64 / 91.9  | 1.05 / 7.7  | 1.06 / 6.5      | no        |
+| async           | 1.76 / 76.8  | 0.48 / 7.5  | 0.49 / 7.3      | no        |
+| babel-parser    | 1.20 / 124.0 | 0.37 / 15.0 | 0.35 / 9.2      | no        |
+| babylon         | 0.66 / 62.0  | 0.71 / 4.4  | 0.69 / 4.2      | no        |
+| cache           | 3.50 / 401.4 | 1.90 / 47.2 | 2.03 / 47.9     | no        |
+| cdjs            | 0.46 / 57.1  | 0.43 / 4.7  | 0.44 / 2.6      | no        |
+| diff            | 0.77 / 64.1  | 0.24 / 3.2  | 0.24 / 3.1      | no        |
+| fast-xml-parser | 0.58 / 60.7  | 0.56 / 3.9  | 0.56 / 3.9      | no        |
+| graphql         | 0.79 / 84.0  | 0.60 / 11.4 | 0.60 / 6.0      | no        |
+| hash-map        | 0.62 / 95.9  | 0.29 / 4.3  | 0.28 / 4.3      | no        |
+| js-yaml         | 0.57 / 58.2  | 0.47 / 3.5  | 0.46 / 3.4      | no        |
+| json            | 0.20 / 57.4  | 0.43 / 3.0  | 0.43 / 2.8      | no        |
+| layout          | 1.87 / 62.3  | 1.52 / 4.4  | 1.31 / 2.8      | no        |
+| lodash          | 0.81 / 67.0  | gives up    | 1.29 / 3.8      | yes       |
+| micromark       | 0.75 / 76.7  | 0.55 / 24.0 | 0.46 / 20.6     | yes       |
+| pako            | 2.10 / 55.0  | 1.34 / 4.0  | 1.34 / 3.9      | no        |
+| parse5          | 0.76 / 63.1  | 0.37 / 7.0  | 0.38 / 3.8      | no        |
+| picomatch       | 1.48 / 61.4  | 0.72 / 4.4  | 0.74 / 2.6      | no        |
+| richards        | 0.45 / 39.7  | 0.54 / 4.3  | 0.58 / 2.0      | no        |
+| splay           | 4.79 / 257.3 | 2.18 / 37.8 | 2.17 / 37.8     | no        |
+| yaml            | 1.07 / 83.3  | gives up    | 0.58 / 18.9     | yes       |
+| zod             | 1.00 / 62.0  | 0.77 / 4.8  | 0.75 / 2.6      | no        |
+
+## Results of the C prototype, without signatures
+
+Measured at `9f68cca0d` against Bun `b05d24ecf`, built with LTO and a local WebKit. An empty program has an RSS of 30 MB there
+and 2 MB here. Ratios are geometric means against Bun AOT, without annotations, **over the programs that run**.
+
+| Group   | Tuned on | Run      | CPU  | Wall | Peak RSS |
+| ------- | -------- | -------- | ---- | ---- | -------- |
+| npm-b   | no       | 10 of 16 | 0.54 | 0.58 | 0.061    |
+| npm-a   | yes      | 15 of 16 | 0.60 | 0.64 | 0.059    |
+| classic | yes      | 10 of 14 | 0.90 | 1.06 | 0.075    |
+| own     | yes      | 8 of 8   | 0.45 | 0.60 | 0.073    |
+
+- npm-b was first compiled at that commit, so it cannot serve as a held-out set again. Its CPU ratio is 0.61 without js-sha3,
+  0.60 on one core, and 0.72 against the better of AOT and JIT. AOT's CPU time varies by up to 25% between runs.
+- The ratios compare two whole implementations, not a collector with its absence. Value classes, stack allocation and borrows
+  together account for 0.89 in CPU on npm-b, and for nothing in memory.
+- lodash, micromark and yaml do not build in 15 minutes. magic-string, jsbn, highlight.js and noble-hashes abort as unsupported.
+  air, basic, ml and earley-boyer are refused.
+- The packages and acorn are built with `--allow-traps --assume-env`, and each is checked on one input.
+- The Rust versions were written for this comparison and not tuned. trees and symbolic use `Box` and `Rc`, not an arena.
+
+CPU seconds over all threads / peak RSS in MB, median of 7 interleaved runs on 16 EPYC cores:
+
+| Program                | Group   | Bun JIT     | Bun AOT    | Inferred  | Annotated | Rust       | Rust, mimalloc |
+| ---------------------- | ------- | ----------- | ---------- | --------- | --------- | ---------- | -------------- |
+| adobe-css-tools        | npm-b   | 1.71 / 85   | 0.61 / 61  | 0.40 / 7  |           |            |                |
+| csstools-css-tokenizer | npm-b   | 2.18 / 138  | 1.63 / 182 | 0.76 / 7  |           |            |                |
+| fast-xml-parser        | npm-b   | 1.14 / 79   | 0.54 / 60  | 0.57 / 4  |           |            |                |
+| immutable              | npm-b   | 1.68 / 84   | 0.82 / 61  | 0.40 / 3  |           |            |                |
+| js-sha3                | npm-b   | 0.99 / 46   | 6.25 / 39  | 1.18 / 2  |           |            |                |
+| js-yaml                | npm-b   | 0.82 / 88   | 0.57 / 58  | 0.46 / 3  |           |            |                |
+| lz-string              | npm-b   | 0.99 / 72   | 1.11 / 70  | 0.47 / 3  |           |            |                |
+| pako                   | npm-b   | 1.14 / 84   | 2.10 / 54  | 1.35 / 4  |           |            |                |
+| picomatch              | npm-b   | 1.16 / 72   | 1.48 / 61  | 0.88 / 4  |           |            |                |
+| semver                 | npm-b   | 0.94 / 80   | 0.61 / 52  | 0.35 / 2  |           |            |                |
+| babel-parser           | npm-a   | 2.41 / 168  | 1.21 / 131 | 0.37 / 15 |           |            |                |
+| decimal.js             | npm-a   | 1.45 / 79   | 0.90 / 52  | 0.51 / 2  |           |            |                |
+| diff                   | npm-a   | 1.09 / 84   | 0.76 / 64  | 0.24 / 3  |           |            |                |
+| entities               | npm-a   | 2.72 / 121  | 0.34 / 63  | 0.21 / 3  |           |            |                |
+| graphql                | npm-a   | 1.50 / 96   | 0.77 / 82  | 0.62 / 11 |           |            |                |
+| ipaddr.js              | npm-a   | 1.10 / 73   | 0.84 / 53  | 0.89 / 2  |           |            |                |
+| markdown-table         | npm-a   | 1.41 / 75   | 0.74 / 60  | 0.48 / 3  |           |            |                |
+| parse5                 | npm-a   | 1.41 / 122  | 0.73 / 63  | 0.37 / 7  |           |            |                |
+| rxjs                   | npm-a   | 1.16 / 84   | 1.26 / 63  | 0.60 / 3  |           |            |                |
+| saxes                  | npm-a   | 1.07 / 82   | 0.98 / 63  | 0.41 / 3  |           |            |                |
+| source-map-js          | npm-a   | 1.39 / 97   | 0.21 / 58  | 0.15 / 3  |           |            |                |
+| three                  | npm-a   | 1.14 / 77   | 1.32 / 60  | 0.54 / 3  |           |            |                |
+| tinycolor2             | npm-a   | 1.09 / 75   | 0.79 / 56  | 0.95 / 2  |           |            |                |
+| uri-js                 | npm-a   | 1.00 / 78   | 0.71 / 64  | 0.65 / 3  |           |            |                |
+| zod                    | npm-a   | 1.43 / 87   | 1.01 / 63  | 0.78 / 5  |           |            |                |
+| acorn                  | classic | 2.15 / 144  | 1.66 / 90  | 1.04 / 8  | 1.01 / 7  |            |                |
+| babylon                | classic | 1.43 / 114  | 0.66 / 62  | 0.69 / 4  |           |            |                |
+| cdjs                   | classic | 0.90 / 78   | 0.46 / 57  | 0.42 / 5  |           |            |                |
+| crypto                 | classic | 0.50 / 57   | 0.39 / 41  | 0.81 / 2  | 0.88 / 2  |            |                |
+| deltablue              | classic | 1.04 / 75   | 1.42 / 51  | 0.53 / 4  | 0.42 / 2  |            |                |
+| hash-map               | classic | 0.95 / 113  | 0.65 / 108 | 0.29 / 4  |           |            |                |
+| navier-stokes          | classic | 0.81 / 43   | 0.28 / 32  | 0.79 / 3  |           |            |                |
+| raytrace               | classic | 0.93 / 74   | 0.37 / 42  | 0.40 / 2  |           |            |                |
+| richards               | classic | 0.66 / 50   | 0.46 / 40  | 0.54 / 4  |           |            |                |
+| splay                  | classic | 5.45 / 1321 | 4.73 / 258 | 2.23 / 38 |           |            |                |
+| async                  | own     | 3.08 / 118  | 1.68 / 78  | 0.47 / 7  |           |            |                |
+| cache                  | own     | 6.70 / 835  | 3.54 / 405 | 1.90 / 47 |           | 2.46 / 63  | 1.87 / 64      |
+| json                   | own     | 0.30 / 66   | 0.20 / 57  | 0.44 / 3  |           |            |                |
+| layout                 | own     | 7.37 / 70   | 1.99 / 63  | 1.53 / 4  | 0.64 / 3  | 0.99 / 2   | 0.82 / 12      |
+| logs                   | own     | 3.55 / 170  | 1.60 / 85  | 0.83 / 7  |           | 0.56 / 5   | 0.58 / 22      |
+| particles              | own     | 5.41 / 479  | 4.72 / 464 | 0.46 / 29 |           | 0.35 / 25  | 0.36 / 28      |
+| symbolic               | own     | 4.11 / 488  | 4.39 / 635 | 1.17 / 29 | 0.99 / 44 | 3.93 / 108 | 3.50 / 130     |
+| trees                  | own     | 3.99 / 557  | 2.37 / 534 | 1.07 / 50 | 0.62 / 50 | 2.77 / 130 | 1.74 / 98      |
+
+## Limits
+
+- **Refused by `--strict`:** Bun, Node and Web APIs other than those in `HOST` of `runtime/`. `eval`, `Proxy`, `BigInt`,
+  `Date` objects, `error.stack`, extending `Array`, replacing a built-in, and classes and accessor descriptors made at run time. A run-time prototype other than one plain object. `--allow-traps` turns most of these into aborts.
+- A module that calls the host while it initializes, `Math.random()` included, moves all later initialization to run time,
+  which mostly makes the program open. In a dependency, a statement that only sets variables is postponed alone (`src/postpone.ts`).
+- **Aborts when reached:** [a full heap](DESIGN.md#a-full-heap), outside parts a string that passes 2^29 characters by an encoding or by a short addition outside a `try`, and `JSON.stringify` of an array with a fixed layout that is longer than 2^29. The engine extending a static class, changing the
+  prototype of a static object or giving attributes to one element, where the build has not seen it coming. The other `sys_trap` messages of the runtime.
+- **Throws a `TypeError` where Bun does not:** setting the prototype of an array or a function through the computed key `"__proto__"`, and keeping a built-in
+  method that a computed key has found to call it in another function, unless it is one of `Object.prototype`. Both only in a closed program.
+- **In a closed program, an object inherits nothing from what a computed `"__proto__"` gives it,** as when untrusted JSON is copied. No list of keys has it, and only on a plain object does the computed key read it back. `Object.getPrototypeOf` does not change. `--without closed` is exact.
+- **Throws a `RangeError` where Bun does not:** a buffer above 512 MB whose size is no constant, unless the program is in parts or is seen to read bytes from a file or a stream. A closed one then holds a file of up to 2 GB, or 1 GB from a pipe, in a heap of 2.8 GB. In the others, a `Buffer` above 512 MB stays in the engine, where a loop over them is slow. With the system library, `ArrayBuffer.isView` is false for them, so a few of its functions refuse them. Giving the engine a `Float64Array` of that size throws too. A string of 2^29 characters. In parts, a large buffer or text for which the heap has no room.
+- Some features are only compiled in if the source spells them, such as `RegExp.$1`. See `SPELLINGS` in `src/snapshot.ts`.
+- `JSON.parse` of a text that is nested a million deep, and a match of a pattern with more than 2,048 groups, throw a `RangeError`.
+- The segments of `Intl.Segmenter` are the same objects each time they are iterated, so a change to one stays.
+- Tail calls in a function that can never return use stack, so about a million in a row throw a `RangeError`.
+- **Stack traces** have the original files, lines and names. Taking one apart makes a program open, and a closed one has no async frames. An error is printed without an excerpt of its source.
+  Frames of some built-ins are missing, and the column may differ in a report, or for an implicit operation such as a conversion.
+- **The text of a function** is as the bundler prints it, with the original names of its variables.
+- An error message quotes the source as the bundler has printed it. One that the engine makes may quote the bridge.
+- **Differs silently:** the order of the keys of a built-in, patched iteration
+  protocols that the source does not spell, `return()` through a `yield*` whose source yields again, and other corners. `test/corpus.ts` lists the programs that differ.
+- A weak collection keeps a key that is a symbol. Unless the program is in parts, one that has never had more than eight entries keeps them.
+- A dead symbol keeps its description until its place is used again. Millions with computed descriptions take hundreds of MB.
+- Unless the program is in parts, a finished generator keeps its last value.
+- **Modules are linked during the build.** As in AOT, plugins only see names that are computed or that the build has not found. Code from strings does not reach the modules, and a hook gets no source text. An ES module runs once, whatever happens to `require.cache`. One in a package may see the `exports` of a CommonJS entry.
+  `require` of a module that awaits throws where Bun would finish it, if its name is computed, it has `for await` or `await using`, the entry imports it too and it has yet to finish, or the program has the bundler's semantics. `__dirname` is the directory of the build. Where Bun's order of loads depends on its threads, this takes one of them. An `import()` that starts while other files load, and a cycle of `import` and `require`, may still end in another order.
+  A namespace has getters, unless the file that passes it on also asks for descriptors. Packages have neither the program's hooks nor its cache, and may lack dead zones at the top level.
+  In parts, a CommonJS file that has thrown and is required again shares its top-level variables, functions and classes with the failed run, unless it has a `throw` outside of its functions and a `try` block requires it.
+- **An executable has paths of the build** if the program spells `__dirname`, `__filename` or `require.resolve`, as in AOT. Unlike there, also if it has a worker or may be one, reads the path of a module object, or both loads by computed name and resolves paths.
+  A JSON file with a default import may be embedded whole, where AOT drops the keys that nothing reads.
+- **A program above 16 MB, one above 1 MB that is a bundle already, or one with an addon, a macro, CSS, `?worker` or `import defer`, has the bundler's semantics.** CommonJS files run in the order of the imports, a module that awaits holds up all later ones, `using` at the top level lasts until the entry has run, and dead zones, hooks and `require.cache` are missing. From 1 MB on, only an await or a `using` at the top of a module, a query, a hook or `require.cache` brings in the linker.
+- A JSON file that is required by a relative path or from `__dirname` has the contents that it had during the build. A package that calls `require` under another name, as moment does for locales, only gets a file if the program's own code spells its name or that of its directory. In a package, `module.require` only works where it is spelled so, or in a helper that is called like `dynamicRequire(module, name)`.
+- An `arguments` object that is only indexed, spread, or passed to something named like `apply` or `slice.call` is an array. A method of the program's own by such a name can tell, and its changes to that list or to a rest parameter may be lost. A computed name finds the methods of an array in it, and no `callee`. In parts, a function that is called where it is written shares its variables between calls if it gets at its `callee` other than as `arguments.callee`. A function that replaces the iterator of arrays may still spread its own rest parameter by index.
+- Behind its end, `arguments` may miss an element of `Object.prototype`, or, unless the program is in parts, find one of `Array.prototype`. So may a missing parameter of a function that has defaults and uses `arguments`. `Array.from`, and a loop that is not in parts, go by its elements even if they change its `length`.
+  Unless the program is in parts, a recursion that adds an argument at each level may take 2 GB before it throws, or run out of memory if it goes through several functions.
+- `Array(-1).fill(f())` calls `f` before it throws.
+- Inside `with`, `void 0` finds a property named `undefined`. The `filter` of a typed array does not throw if its callback gives it the prototype of an array. A store to a long string's wrapper asks a proxy among its prototypes with `has`.
+- `concat` may ask a proxy among the prototypes of an item with `has`. `for in` over a typed array lists the elements of its prototypes.
+- In sloppy code, `delete a?.b` is true even if it fails, `f.caller` is null, and an `arguments` object from the build no longer follows its parameters. A name that it assigns without a declaration may be missing from the global object's keys, and strict code can assign to it too.
+- A `finally` block is compiled once for each way out, so dozens of them inside each other do not build.
+- Strings of up to 8 KB that extend the same string share none of it, so half a million can fill the heap. [Other loops](DEVELOPING.md#fences) take quadratic time or memory, such as a queue by `splice(0, 1)`.
+- A string that keeps doubling is copied each time, and takes up to 1.8 GB before it throws. An array whose `length` is set to as much as 2^27 takes 8 bytes for each hole. Either can fill the heap where Bun needs next to nothing.
+- Generic code that mixes the types of unrelated objects can keep the closed attempt running for a minute. `--without closed` skips it.
+- One thread. The heap has at most 2.8 GB, and very large buffers can only count on 2.3 GB. Embedded files may take about 570 MB. A program does not start under a `ulimit -v` of 4 GB. The code and the data from the build are at fixed addresses, and the stack and the heap have [far less ASLR](DESIGN.md#mitigations) than usual. Unless the program is in parts, keys that were chosen to collide make a `Map`, a `Set` or `Object.groupBy` take quadratic time.
+  There is room for a few million live symbols. One that has reached the engine stays live.
+
+In an open program:
+
+- `AsyncLocalStorage.prototype.run` calls `enterWith`, and `disable` also reaches a continuation from before a nested `run`.
+- `isDeepStrictEqual` takes a date or an error whose prototype is `Object.prototype` for a plain object.
+- **With `node:vm`,** a timeout stops the program's code, but not a single long call of a built-in. To a script's built-ins, a static `Map`, `Set` or iterator is a proxy. A promise takes more jobs to cross. The guard of contexts adds about 30% to a script's first reads of an instance, and 70% to an accessor of an object without a prototype.
+  A string above the limit throws as it crosses.
+  **`node:vm` is not a security boundary, and the bridge has had no human review as one.** Do not run untrusted code in it.
+- **Differs silently:** the generators of inner functions that are only called share a prototype.
+  Without the system library, a `WeakRef` keeps a symbol or an object of the engine. Most built-ins, and the engine, go on with the original of a replaced built-in of the language.
+- **Throws a `TypeError` where Bun does not:** changing a member of a built-in in a way that the build did not foresee, if the program also reads it by name. A program in parts may change any.
+  So may an asynchronous generator with a prototype of another kind, unless the program is in parts and that came by `setPrototypeOf`.
+- An array with a fixed layout, or a typed array of a known kind, only sees those changes to its prototypes or its `length` that the build has foreseen. None sees a replaced `length` of a built-in prototype.
+- **Does not build:** more than 216 MB of machine code.
+  With `--without parts`, a build needs about 1.6 GB of memory and makes about 3 MB of code for each MB of source.
+- Evaluated text has no frames in a stack trace, and some of its errors are worded differently. So are the traps of WebAssembly that the build has compiled.
+- A computed `require` or `import()` finds the files that `bun compile` would include, so pass others as further entries. So does a worker, in which a type error fails the build. An imported class named `Worker` may be taken for the host's, so that the file which it is given is embedded and gets another name. Above 1 MB, a package only finds another one that the program loads, or that the asking file spells. Above 16 MB, both are only found by their usual spellings. What is missed fails at run time.
+- `fork()` of the program itself starts static code again. Another module runs in AOT, as a worker does, and its `import.meta` has the path from the output to its source. Pass it as a further entry if the program also imports it, is above 16 MB or is built with `--no-bundle`. In the last two cases, it is not `import.meta.main`.
+- The warning about an unsettled top-level `await` names the entry, even if an import is what waits. Timers of the runtime, such as that for a collection at rest, can delay it. `--no-warnings` only hides it with the system library or once the engine runs.
+
+Known bugs:
+
+- Unless the program is in parts, `arguments` at the top of a module does not throw.
+- An endless recursion whose calls each hold several KB fills the heap before the stack, and so aborts where Bun throws a `RangeError`. In parts, lists of arguments are an exception.
+- Once a read may find an accessor that is defined at run time, most checks that would make the program open miss it, and so does the `closed` rule.
+- Static code sees the engine's store to a global variable that both have only if the evaluated text spells that store.
+- A direct `eval` sees the top level of the bundle, in which a variable or an import of a package may have another name. It only has private names, `super` and `new.target` if its text is a constant. What it declares does not hide a built-in global, is only seen by the functions around once the text has ended, and is lost in a default or in an arrow without braces. An `eval` inside the text cannot hide an outer variable. A declaration whose name has a Unicode escape is lost, and a constant text that declares the name of an unused `let` may not throw. The text gets a copy of `arguments` without `callee`, and a function that it calls by name may get an object for `this`. `import()` of a relative path fails in the text of `new Function`, unless that is all it does.
+- In a closed program that sets a prototype as transpiled subclasses of `Error` do, `Error.call(this) || this` initializes `this`, even in a class that does not. An accessor named `lastIndex` in a subclass of `RegExp` hides the pattern's own, and so does such a field in a closed program.
+- In a closed program, the methods of arrays may take what only may be a typed array for an array. `yield*` of a finished generator gives its result again.
+  Shortening a sealed array over holes throws, as does deleting or defining the `length` of a typed array. Shortening `arguments` drops its elements. `reverse` moves the holes of a sealed array. `from` of a typed array calls its function while it still iterates. Methods of an array that is billions long may throw, not throw, or try each position.
+- A built-in may see or miss what a conversion, getter, trap or comparator does to its subject meanwhile. Awaiting a thenable that gives a promise takes one job more than in Bun. An heir of a date, a buffer or a `DataView` may pass for one. `slice` of a typed array of BigInts may ignore its own `constructor`.
+  `structuredClone` may run a getter twice, and takes a built-in with a plain prototype for a plain object. A pattern with such a prototype may seem to lack `lastIndex`, and an assignment may give it a second one. The system library sees built-ins that the program has replaced. `__defineGetter__` sees the fields of a descriptor in `Object.prototype`.
+  [test/fuzzers/builtins/known.ts](test/fuzzers/builtins/known.ts) has the other corners in which built-ins differ.
+- `test/test262.ts` lists the tests that give a wrong answer.
+- A closed program ignores a store to a constructor's `prototype` under a key in a variable that the build does not know.
+- The build refuses a function that keeps more than about 1,000 values across a suspension, or captures that many from the head of a loop.
+- Bun's bundler takes exponential time for modules that all `export *` from each other, and with sixteen the build does not end.
+- Without the linker, a top-level `let` may lack its dead zone if it is declared beside another, by a pattern or without a value, and so may a class. The checks would double the time of a loop over such variables. A function in a sloppy block is hoisted as Bun's bundler does it, and one that the bundler has renamed may keep its number.
+- In evaluated text, the constructor of a class that extends a static one cannot use `super.name`. Until `super()` has returned, `this` in a direct `eval` is `undefined` instead of a `ReferenceError`. A static block that reaches its class by the outer name gets no `ReferenceError`.
+- As in any bundle of Bun, a function that is imported from a CommonJS package is called with an object for `this`. The namespace of `stream` or `assert` may be a function, and `new.target` at the top of a CommonJS file fails the build.
+- Names such as `__module`, `__later` and `__outside` inside a function or in a program above 1 MB, those that begin with `__build_` or `__slot_`, and the directive `"use sloppy"` are the compiler's. `for (using in o)` does not parse, and `using` at the top level may fail a sealed build.
+- In `with`, a strict `eval` does not see the object, a sloppy one may miss an inherited `toString` or the like and runs a constant text as a block if a variable in it is named like a member, a method is read after its arguments, one named like `require_x` or `__name` is not called, and a store does not ask again whether the object has the name. A sloppy parameter stays tied to an element of `arguments` that is frozen, defined again or shifted away. The keys and the base of a class are as sloppy as the code around it.
+- A closed program ignores the deletion or definition of a run-time function's `name` or `length` under a computed key, and the deletion if it freezes the function later.
+- In a closed program, a symbol on the left of an operator throws before the right operand is converted, and a typed array loses the attributes of a property named `null`, `undefined`, `true` or `false`. `Array.prototype` is no array where it is mixed with other values. A spread copies a key that one of its getters has just hidden, `process.env` takes a symbol as a key, and a setter without a getter is printed as `[Getter/Setter]`.
+- In a closed program, a store goes to an inherited accessor or read-only property even if `defineProperty` has hidden that under a key that the build does not know. A callback that is passed on before `super()` can use `this` too early without an error.
+- Adjacent top-level `const` declarations of a single file become one statement. If one needs run time, so do the others, which can make a program open.
+- Outside of parts, an array pattern that has passed the end of its source goes on if a function that a target's key calls lengthens that.
+- In a closed program, a computed read of `arguments` may find a method of arrays. At the top of a CommonJS file, `arguments` is not what Bun passes. `RegExp.$1` may show a match of the library to a script of `node:vm`.
+- `copy` of `Buffer` accepts another typed array that was given its prototype.
+- In a closed program, `Object.assign` does not wrap a target that only may be a primitive, or any with `--strict`, and `arguments.length` only takes what an array's does.
+- An error has a `stack` for `in` even after `delete`, and lists one that `Reflect.set` gives it as only the receiver. In an open program, a `join` that its own separator enters again overflows the stack.
+- In the engine, `Reflect.set` of a name with a static array as only the receiver is refused.
+- A date, pattern, URL or promise reaches the engine as a copy, and so do the properties of a view. Changes follow each time it crosses and when that call ends, so a copy that a script keeps or passes to a callback goes stale. What a script does to the properties of a copy stays in the engine. Unless the program has given it properties or another prototype, its copy is not frozen with it. Properties that are added later to an event target, a `Request`, a `Headers` or a `Blob` that has crossed stay on their side, and in parts a script does not see the methods of a subclass of the last three or of `Response`. Some built-ins overflow the stack on a proxy whose prototypes never end. Once a view is cut off from the main realm, so is its buffer, for all of the engine.
+  There are smaller differences too.
+- **Hardening the main realm does not reach the engine.** It keeps the real `constructor` of functions. So while the program has replaced that, making a context and most other uses of `node:vm` throw a `TypeError`, as does text with `with` that the engine has to evaluate. After such a use, replacing it throws. Other evaluated text may find the real one. A frozen prototype of the host stays extensible there.
+- `RegExp.$1` and its like miss the matches of a pattern that the engine has made, as with `structuredClone`. Where the engine formats a date, it gets a copy without the program's `valueOf`.
+- `JSON.stringify` may call a replacer for up to two more rounds of a cycle before it throws. `new URLSearchParams(object)` skips symbol keys where Bun throws, keeps a key that a getter deletes, and keeps both of two keys that differ only in lone surrogates.
+- Methods of `Buffer` may convert objects among their arguments in another order, or where Bun does not. `Buffer.from` ignores the `valueOf` of an array-like, of a boxed primitive and of the result of `toJSON`. In a closed program, `JSON.parse` still writes to an object that the reviver has sealed and skips the holes of an array that the reviver puts in, and `Buffer.from` only takes a string or bytes from `valueOf`. A setter of `URL`, or its copy in the engine, may turn the path of `file:./C|` into `/C:`, and an empty one before a relative query into `/`. It leaves an opaque path alone where Bun changes one that a relative fragment was resolved against. `buffer.toString(null)` decodes UTF-8 where Bun throws. `url.parse` encodes an international host with a control character differently.
+- `search` and `hash` scan all of a URL. Outside of parts, words and sentences are segmented by the engine. BigInts above 131,072 bits may start the engine to be multiplied or divided by each other, or converted to or from decimal.
+- Unless the program is closed, an object that is a computed key of a literal may be converted after the value is evaluated.
+- In a closed program, an arrow function under a symbol in a literal is printed as anonymous. Outside of parts, `replaceAll` converts the replacement before it refuses a pattern that is not global.
+- A pattern may find a match after backtracking for so long that Bun gives up.
+- Local time comes from the system's zone files where they exist, which may be of another age than the engine's. Setting `TZ` to an invalid zone may bring back the first one that the program has set. `Etc/GMT` has another long name.
+- As in Node.js, an unhandled rejection is reported in its own turn and nothing runs after a fatal error, where Bun may go on for a turn. Timeouts that are due as the engine starts are a millisecond late, and an interval that is refreshed in its callback may fire behind a timeout made there. A timeout loses its number once its callback returns without refreshing it. Pipes of web streams take a job more than Bun's.
+- If the engine takes an `EventTarget`, a signal, a `Headers` or the stream of a body while it is in use, listeners may be missed or reordered, an iterator may miss a change, and a used body may seem fresh. The global `captureRejections` misses an emitter whose constructor has not run.
+- A reader of an unfinished response that is dropped with its lock keeps the connection until that is idle or has much unread, and so does a dropped response until the program rests or calls `Bun.gc`. A paused socket does not notice a reset. `Bun.serve` on the loopback closes a connection for `CONNECT`. Entries of `perf_hooks` for `node:http` are missing.
+  [test/fuzzers/system/known.ts](test/fuzzers/system/known.ts) has smaller differences: types of blobs, fields of errors, options of a wrong type, and which fault of a broken message is reported.
+- `fetch` compresses a body of less than about 500 KB to other bytes than Bun, which decode to the same. It compresses a large body at a high level of zstd on the main thread, and refuses one of 300 MB at level 0 of gzip.
+- A literal pattern that is nested tens of thousands deep may fail the build, and in parts so may a chain of more than 8,000 operators.
+- Bun runs a program's first `process.nextTick` before pending promise jobs unless streams were loaded earlier. The tier differs if the same job first uses a standard stream, or if only dead TypeScript code uses an import that loads them.
+- Base64 of a large buffer, and hashing a large buffer of the engine, take about twice as long as in AOT.
+- The image is read from `/proc/self/exe`, so an executable that cannot read itself, or that `ld.so` starts, does not run.
+- Needless refusals: copying into `process.env`.

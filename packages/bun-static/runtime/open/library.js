@@ -1,0 +1,406 @@
+// The built-ins that differ in an open program, where they can be extended and given any object.
+
+/** The program can get at these, but must not call their constructors. */
+const UNNAMED_PROTOTYPES = [
+  Steps,
+  ProtocolSteps,
+  IndexSteps,
+  TextSteps,
+  SegmentSteps,
+  MatchSteps,
+  EntrySteps,
+  PairSteps,
+  HelperSteps,
+  Taker,
+  Generator,
+  AsyncGenerator,
+].map(C => C.prototype);
+for (const proto of UNNAMED_PROTOTYPES) delete proto.constructor;
+UNNAMED_PROTOTYPES.push(ARGUMENTS);
+Object.setPrototypeOf(AsyncGenerator.prototype, Object.getPrototypeOf(FUNCTION_PROTOTYPES[3].prototype));
+
+/** Called by the compiler. */
+const isNativeIterator = o =>
+  /Iterator\b/.test(Object.getOwnPropertyDescriptor(Object.getPrototypeOf(o) ?? o, Symbol.toStringTag)?.value) &&
+  (!Reflect.ownKeys(o).length || NATIVE_ITERATORS.includes(Object.getPrototypeOf(o)));
+const NATIVE_ITERATORS = [
+  [].keys(),
+  ""[Symbol.iterator](),
+  new Map().keys(),
+  new Set().keys(),
+  "".matchAll(""),
+  [].keys().take(0),
+].map(Object.getPrototypeOf);
+
+// Errors
+
+function newError(prototype, message, options) {
+  "use shared";
+  const error = $create(prototype);
+  error.$$error = true;
+  noteFrames(error, traceLimit(), undefined);
+  if (message !== undefined) $c_dyn_put(error, "message", `${message}`, UNLISTED);
+  if ($is(options, "object") && "cause" in options) $c_dyn_put(error, "cause", options.cause, UNLISTED);
+  return error;
+}
+for (const E of [Error, TypeError, RangeError, SyntaxError, ReferenceError, EvalError, URIError])
+  __native(E, function (message, options) {
+    "use factory";
+    return newError(E.prototype, message, options);
+  });
+__native(AggregateError, function (errors, message, options) {
+  "use factory";
+  const error = newError(AggregateError.prototype, message, options);
+  return ($c_dyn_put(error, "errors", spreadInto([], errors), UNLISTED), error);
+});
+__native(SuppressedError, function (error, suppressed, message) {
+  "use factory";
+  const both = newError(SuppressedError.prototype, message, undefined);
+  $c_dyn_put(both, "error", error, UNLISTED);
+  return ($c_dyn_put(both, "suppressed", suppressed, UNLISTED), both);
+});
+implement(Error, {
+  isError: x => ($is(x, "host") ? !!forward(Error.isError, undefined, x) : $is(x, "object") && $hasOwn(x, "$$error")),
+});
+/** "await using" has looked by itself, and has found no function. */
+function disposerOf(resource, found, isAsync) {
+  "use shared";
+  if (resource == null) return Function.prototype;
+  if (!$is(resource, "object")) return throwTypeError("Disposable value must be an object, null, or undefined");
+  const method = isAsync ? found : resource[Symbol.dispose];
+  return typeof method === "function"
+    ? method
+    : throwTypeError(`@@dispose must ${method == null ? "not be undefined or null" : "be callable"}`);
+}
+const suppress = (error, suppressed) => new SuppressedError(error, suppressed);
+
+// Iteration and arrays
+
+const iteratesPlainly = list =>
+  $is(list, "typed")
+    ? $isRegular($any(Array.prototype)) && list[Symbol.iterator] === TypedArray.prototype.values
+    : $isRegular(list) && list[Symbol.iterator] === Array.prototype.values;
+const spreadsByIndex = list => $isUntouched(list);
+/** For a pattern whose defaults may have made the list sparse. */
+const lateTail = (list, from) =>
+  !$is(list, "array") || $isRegular(list) ? tail(list, from) : tail(listOf(list), from);
+const END_OF_STEPS = Symbol();
+/** For an iterator of the engine, with one request a step, or for its array, whose `next` is an index. */
+class HostSteps extends ProtocolSteps {
+  $$step() {
+    const [source, next] = [this.$$hostList ?? this.$$iterator, this.$$next];
+    if (!this.$$hostList || typeof next !== "number")
+      return (this.$$last = engine("step", source, next, END_OF_STEPS)) !== END_OF_STEPS;
+    this.$$next = next < source.length ? next + 1 : Infinity;
+    return this.$$next !== Infinity && ((this.$$last = source[next]), true);
+  }
+  $$current() {
+    return this.$$last;
+  }
+}
+UNNAMED_PROTOTYPES.push(HostSteps.prototype);
+function hostSteps(iterator, list) {
+  "use shared";
+  "use rare";
+  const steps = new HostSteps($any(iterator ?? { next: 0 }));
+  return ((steps.$$hostList = list), steps);
+}
+function iterate(source, refusal) {
+  "use visible";
+  const method = $is(source, "host") ? engine("iteratorOf", source) : source[Symbol.iterator];
+  if ($is(source, "host") && method === source) return hostSteps(undefined, source);
+  if (typeof method !== "function") return throwNotIterable(source, refusal);
+  const iterator = $call(method, source);
+  return $is(iterator, "host") ? hostSteps(iterator, undefined) : stepsOf(iterator);
+}
+const stepsFrom = iterator => ($is(iterator, "host") ? hostSteps(iterator, undefined) : stepsOf(iterator));
+function delegateStep(iterator, next, mode, sent) {
+  const method = !mode ? next : mode === 1 ? iterator.return : iterator.throw;
+  if (!mode || method != null) return iteratorResult($call(method, iterator, sent));
+  if (mode === 1) return { value: sent, done: true };
+  closeIfPossible(iterator);
+  return throwTypeError("The iterator, to which yield* delegated iteration, does not have a 'throw' method.");
+}
+function isArray(x) {
+  return $is(x, "array") || (isExotic(x) && isExoticArray(x));
+}
+function isExoticArray(x) {
+  "use shared";
+  return $is(x, "host")
+    ? !!forward(Array.isArray, undefined, x)
+    : isArray(
+        x.$$handler ? x.$$target : throwTypeError("Array.isArray cannot be called on a Proxy that has been revoked"),
+      );
+}
+const local = (x, wanted) => ((isExotic(x) || !$isRegular(x)) && wanted && isArray(x) ? listOf(x) : x);
+for (const C of [Array, Map, Set, RegExp, ArrayBuffer, TypedArray])
+  implement(C, {
+    get [Symbol.species]() {
+      return this;
+    },
+  });
+implement(TypedArray.prototype, {
+  get [Symbol.toStringTag]() {
+    if ($is(this, "typed")) return this.$$kindOfArray;
+  },
+});
+for (const name of "Int8 Uint8 Uint8Clamped Int16 Uint16 Int32 Uint32 Float32 Float64".split(" "))
+  Object.defineProperty(globalThis[`${name}Array`].prototype, "$$kindOfArray", { value: `${name}Array` });
+__native(ArrayBuffer, function (length, options) {
+  "use factory";
+  "use new";
+  if (options?.maxByteLength !== undefined) return engine("new", ArrayBuffer, length, options);
+  const size = Math.trunc(length) || 0;
+  if (!(size >= 0 && size <= 2 ** 29))
+    return $fold(isTooLarge, size) ? engine("new", ArrayBuffer, size) : unusualView(ArrayBuffer, size);
+  if (__inParts && size > HUGE) needRoom(size);
+  const buffer = $create(ArrayBuffer.prototype);
+  return ((buffer.$$bytes = $typed("Bytes", size >>> 0)), buffer);
+});
+const detach = buffer => void ($c_dyn_detach(buffer.$$bytes), (buffer.$$detached = true));
+for (const name of ["transfer", "transferToFixedLength"])
+  implement(ArrayBuffer.prototype, {
+    [name](length) {
+      const moved = new ArrayBuffer(length === undefined ? this.$$bytes.length : length);
+      if (this.$$detached) throwTypeError("Receiver is detached");
+      if ($is(moved, "host"))
+        engine("new", Uint8Array, moved).set(attach($typed("Uint8Array", 0), this, 0, this.$$bytes.length).slice());
+      else $c_bytes_move(moved.$$bytes, 0, this.$$bytes, 0, this.$$bytes.length);
+      // Native code may be using the bytes, and then they are only copied.
+      if (!exposedIds.has(this) || engine("detach", this)) detach(this);
+      return moved;
+    },
+    get detached() {
+      return !!this.$$detached;
+    },
+  });
+const hashOf = key => $hash(typeof key === "bigint" ? key.$$value : key);
+/** From the build. */
+const isKeptArguments = x => __mentions.keptArguments && x.$$arguments && $hasOwn(x, "$$arguments");
+/** Asking for its tag may have revoked it. */
+function wasArray(x) {
+  "use shared";
+  while (isProxy(x) && !x.$$handler) x = x.$$target;
+  return isArray(x);
+}
+function taggedTextOfObject(x) {
+  if ($is(x, "list")) return $is(x, "array") ? "[object Array]" : "[object Arguments]";
+  if (isExotic(x) && wasArray(x)) return "[object Array]";
+  return x.$$error && $hasOwn(x, "$$error")
+    ? "[object Error]"
+    : x.$$pattern && $hasOwn(x, "$$pattern")
+      ? "[object RegExp]"
+      : x.$$time !== undefined && $hasOwn(x, "$$time")
+        ? "[object Date]"
+        : isKeptArguments(x)
+          ? "[object Arguments]"
+          : "[object Object]";
+}
+
+// Promises
+
+const isPromise = x => x instanceof Promise && $hasOwn(x, "$$state");
+function toPromise(given) {
+  const value = ownPromise(given);
+  if (isPromise(value) && value.constructor === Promise) return value;
+  const promise = newPromise();
+  return (resolvePromise(promise, value), promise);
+}
+function newPromise() {
+  "use shared";
+  return $c_dyn_like(Promise.prototype, NEW_PROMISE);
+}
+/** The slots are where steps.h expects them. */
+const NEW_PROMISE = { $$state: PENDING, $$handled: false, $$first: undefined, $$value: undefined };
+if (hasWaiters()) NEW_PROMISE.$$waiter = undefined;
+function hasWaiters() {
+  return __mentions.stack;
+}
+const NEW_GENERATOR = { $$frame: undefined, $$ended: false, $$running: false };
+/** What is made from one of these has its shape, by which generated code knows where the slots are. */
+const MODELS = [NEW_PROMISE, NEW_GENERATOR];
+const noteLateHandler = promise => {};
+function subscribe(promise, given) {
+  "use shared";
+  const reaction = inCurrentContext(given);
+  // Only the engine has subscribed so far.
+  if (promise.$$handled === 1 && promise.$$state === REJECTED) engine("handle", promise);
+  if (promise.$$state === REJECTED && !promise.$$handled) noteLateHandler(promise);
+  promise.$$handled = true;
+  if (promise.$$state !== PENDING) {
+    if (promise.$$state === REJECTED) while (rejections.at(-1)?.$$handled) rejections.pop();
+    $push(jobs, reaction);
+  } else if (promise.$$first === undefined) promise.$$first = reaction;
+  else $push((promise.$$others ??= []), reaction);
+}
+function resolvePromise(promise, given) {
+  "use shared";
+  const value = ownPromise(given);
+  if (value === promise) return rejectPromise(promise, new TypeError("Cannot resolve a promise with itself"));
+  let then;
+  try {
+    if ($is(value, "object")) then = value.then;
+  } catch (error) {
+    return rejectPromise(promise, error);
+  }
+  const method = then;
+  if (typeof method !== "function") fulfill(promise, value);
+  else if (
+    method === Promise.prototype.then &&
+    isPromise(value) &&
+    $prototypeOf(value) === Promise.prototype &&
+    !$hasOwn(value, "constructor")
+  )
+    $push(jobs, () => subscribe(value, () => follow(promise, value)));
+  else
+    $push(
+      jobs,
+      inCurrentContext(() => execute(promise, (resolve, reject) => $call(method, value, resolve, reject))),
+    );
+}
+function capabilityOf(C) {
+  "use shared";
+  let resolve, reject;
+  if (!$c_dyn_is_constructor(C)) throwTypeError("argument is not a constructor");
+  const promise = new C((a, b) => {
+    if (resolve !== undefined || reject !== undefined)
+      throwTypeError(`${resolve === undefined ? "reject" : "resolve"} function is already set`);
+    [resolve, reject] = [a, b];
+  });
+  $callable(resolve, "executor did not take a resolve function");
+  $callable(reject, "executor did not take a reject function");
+  return { promise, resolve, reject };
+}
+const promiseOf = (C, value) => {
+  if (C === Promise) return toPromise(value);
+  if (isPromise(value) && value.constructor === C) return value;
+  const { promise, resolve } = capabilityOf(C);
+  return (resolve(value), promise);
+};
+const promiseClass = C => ($is(C, "object") ? C : throwTypeError("|this| is not an object"));
+const gatherPlainly = (C, items, isRace) => {};
+function combine(C, items, kind) {
+  "use shared";
+  "use visible";
+  const { promise, resolve, reject } = capabilityOf(promiseClass(C));
+  const results = [];
+  let waiting = 1;
+  const arrive = () =>
+    void (--waiting || kind === "race" || (kind === "any" ? reject(new AggregateError(results)) : resolve(results)));
+  try {
+    const { resolve: wrap } = C;
+    $callable(wrap, "Promise resolve is not a function");
+    for (const item of items) {
+      const at = results.length;
+      let isDone = false;
+      const keep = (0, result => void (isDone || ((isDone = true), (results[at] = result), arrive())));
+      $push(results, undefined);
+      waiting++;
+      const next = ownPromise($call(wrap, C, item));
+      if (__mentions.stack && C === Promise) noteFollower(next, promise);
+      if (kind === "allSettled")
+        next.then(
+          value => keep({ status: "fulfilled", value }),
+          reason => keep({ status: "rejected", reason }),
+        );
+      else next.then(kind === "all" ? keep : resolve, kind === "any" ? keep : reject);
+    }
+    arrive();
+  } catch (error) {
+    reject(error);
+  }
+  return promise;
+}
+class Promise {
+  constructor(executor) {
+    $runtimeOnly();
+    if (typeof executor !== "function") throwTypeError("Promise constructor takes a function argument");
+    $c_dyn_stamp(this, NEW_PROMISE);
+    execute(this, executor);
+  }
+  then(onValue, onError) {
+    "use shared";
+    if (!isPromise(this) && !hasSlot(this, "$$handled")) return throwTypeError("|this| is not a Promise");
+    const { constructor } = this;
+    const C = constructor === Promise && !speciesChanged ? Promise : speciesOfClass(constructor, Promise);
+    const other = C === Promise ? undefined : capabilityOf(C);
+    const next = other ? other.promise : newPromise();
+    subscribe(this, () => {
+      try {
+        const f = this.$$state === FULFILLED ? onValue : onError;
+        const value =
+          typeof f !== "function" ? settledValue(this) : f(this.$$state === FULFILLED ? this.$$value : this.$$reason);
+        other ? $call(other.resolve, undefined, value) : resolvePromise(next, value);
+      } catch (error) {
+        other ? $call(other.reject, undefined, error) : rejectPromise(next, error);
+      }
+    });
+    return next;
+  }
+  catch(onError) {
+    "use visible";
+    return this.then(undefined, onError);
+  }
+  finally(f) {
+    const { constructor } = promiseClass(this);
+    const C = speciesOfClass(constructor, Promise);
+    if (typeof f !== "function") return this.then(f, f);
+    if (
+      C === Promise &&
+      constructor === C &&
+      isPromise(this) &&
+      $prototypeOf(this) === Promise.prototype &&
+      !$hasOwn(this, "then") &&
+      this.then === Promise.prototype.then
+    )
+      return afterEither(this, f);
+    return this.then(
+      value => promiseOf(C, f()).then(() => value),
+      reason =>
+        promiseOf(C, f()).then(() => {
+          throw reason;
+        }),
+    );
+  }
+  static get [Symbol.species]() {
+    return this;
+  }
+  static resolve(value) {
+    if (($runtimeOnly(), this === Promise && $is(value, "host") && $c_host_is_promise(value.$$id | 0))) return value;
+    return promiseOf(promiseClass(this), value);
+  }
+  static reject(reason) {
+    const { promise, reject } = capabilityOf(promiseClass(this));
+    return (reject(reason), promise);
+  }
+  static withResolvers() {
+    return capabilityOf(this);
+  }
+  static try(f, ...args) {
+    const C = ($runtimeOnly(), promiseClass(this));
+    let value;
+    try {
+      value = f(...args);
+    } catch (error) {
+      const { promise, reject } = capabilityOf(C);
+      return (reject(error), promise);
+    }
+    return promiseOf(C, value);
+  }
+  static all(items) {
+    return gatherPlainly(this, items, 0) ?? combine(this, items, "all");
+  }
+  static allSettled(items) {
+    return combine(this, items, "allSettled");
+  }
+  static any(items) {
+    return combine(this, items, "any");
+  }
+  static race(items) {
+    return gatherPlainly(this, items, 1) ?? combine(this, items, "race");
+  }
+}
+globalThis.queueMicrotask = function queueMicrotask(job) {
+  $runtimeOnly();
+  typeof job === "function" ? $push(jobs, inCurrentContext(job)) : forward(queueMicrotask, undefined, job);
+};

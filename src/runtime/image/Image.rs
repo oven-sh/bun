@@ -32,6 +32,10 @@ use super::codecs;
 use super::exif;
 use super::thumbhash;
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[path = "static_tier.rs"]
+mod static_tier;
+
 /// Lowercase JS-visible name for a `codecs::Format`. Local until `Format`
 /// derives `IntoStaticStr` (variant casing differs from JS).
 #[inline]
@@ -1811,10 +1815,7 @@ impl PipelineTask {
                 return Err(codecs::Error::TooManyPixels);
             }
             if t.0 != d.width || t.1 != d.height {
-                let next = codecs::resize(&d.rgba, d.width, d.height, t.0, t.1, r.filter)?;
-                d.rgba = next;
-                d.width = t.0;
-                d.height = t.1;
+                codecs::resize_decoded(d, t.0, t.1, r.filter)?;
             }
         }
         if let Some(m) = p.modulate {

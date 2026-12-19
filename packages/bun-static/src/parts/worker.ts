@@ -1,0 +1,588 @@
+// Scans and compiles parts. A compiled one names what it needs, and gets the addresses of those later.
+
+import { edenGC, fullGC } from "bun:jsc";
+import { appendFileSync, writeFileSync } from "node:fs";
+import { ownerOf, type FrameOwner } from "../frames";
+import { forgetSites } from "../lower";
+import { isConstructor, isMethod } from "../open/lower";
+import { lastUpTo } from "../origins";
+import { statementsOf } from "../parse";
+import { awaits, functions, isClass, resolve, useNames, type Fn, type Node } from "../scope";
+import { OWN_BODY, SYSTEM_BODY, SYSTEM_PREFIX } from "../system";
+import { giveWay, textOfError } from "../tools";
+import { annotations, TYPES, useAnnotations } from "./annotations";
+import {
+  assemble,
+  countLeads,
+  packFrames,
+  spellingOf,
+  translate,
+  withAddresses,
+  type Procedure,
+  type Translated,
+} from "./assemble";
+import { audit } from "./audit";
+import { chaotic } from "./chaos";
+import { useChunks } from "./chunks";
+import { DeclaredLowering, type Sighting } from "./declared";
+import { doubt, DOUBTS } from "./doubts";
+import { checkDrops, UNDECIDED } from "./drops";
+import { PartEmitter, readAllFacts } from "./emit";
+import { unreachedBlocksOf, useFacts } from "./facts";
+import { Flow, type Block } from "./flow";
+import { UNUSED } from "./groups";
+import { forgetTexts, useParts } from "./ir";
+import { Leads } from "./leads";
+import { checkLoans } from "./loans";
+import { idOf, PartLowering, standInFor, type Part } from "./lower";
+import { compilePattern, lowerMatchers } from "./matchers";
+import { FIRST_FUNCTION, FOR_CALLER, INITIALIZER, MAIN, RESUME, TREATMENTS, type SharedOutline } from "./outline";
+import { boxesOf, type Depth } from "./owned";
+import { explainPlans, finishPlans, MIN_RUNS, planOf, startPlans, usePlans, type Hints, type Plans } from "./ownership";
+import { useGuesses, type Guess } from "./packing";
+import { applyFacts, exportPart } from "./phases";
+import { readProfile, Recording, SavedProfile, type Profile, type Summary } from "./profile";
+import { candidatesIn } from "./proposals";
+import { settleIdle } from "./proven";
+import { hasOwnedFields, makeRecords } from "./records";
+import { scan, stepsOf } from "./scan";
+import { unseal } from "./sealed";
+import { settleVariables } from "./settled";
+import { structOf } from "./shapes";
+import { flowOf, labelOf, newShelf, shelvedCounts, useShelves, type Label } from "./shelf";
+import { resolveStores, storesOf } from "./stores";
+import { readerOf, type Table } from "./table";
+
+export interface Setup {
+  outline: SharedOutline;
+  script: string;
+  names: Map<string, string>;
+  records: boolean;
+  sealed: boolean;
+  infersRecords: boolean;
+  unsealed: string[];
+  /** There is room for fast paths everywhere. */
+  isSmall: boolean;
+  savesProfile: boolean;
+  provesAll: boolean;
+  hasTimeLimits: boolean;
+  showsPrivate: boolean;
+  seesDeaths: boolean;
+  guesses: Guess[];
+  explains: boolean;
+  checks: boolean;
+  /** Whether a note says where its call is in the source. */
+  quotes: boolean;
+  without: string[];
+}
+/** For a `PartInfo` of parts.h. */
+export interface Description {
+  id: number;
+  captures: number;
+  constructs: number;
+  hasPrototype: boolean;
+  /** See `structOf`. */
+  struct: number;
+  from: number;
+  to: number;
+  length: number;
+  /** An index of FUNCTION_PROTOTYPES. */
+  variant: number;
+  blocks: number;
+  owner: FrameOwner;
+  group: number;
+  turn: number;
+  /** That of the runs that have asked for its name. */
+  named: number;
+  /** The blocks that are proven not to run. 0 stands for all. */
+  removed?: number[];
+}
+/** It has to survive JSON. */
+export interface Lowered {
+  links: string[];
+  /** For each link, the first group that needs it. */
+  groups: number[];
+
+  /** One of each for each procedure. */
+  descriptions: Description[];
+  names: string[];
+  /** The functions that its code has numbers for, from FIRST_FUNCTION on. */
+  ids: number[];
+}
+
+const MAX_INLINED_SOURCE = 800;
+const MAX_COST = 2 ** 16;
+/** In milliseconds and in bytes. */
+const [TIDY_EVERY, MAX_GARBAGE] = [40, 40e6];
+
+declare const self: Worker;
+let source: string;
+let setup: Setup;
+let summary: Summary | undefined;
+let profile: Profile | undefined;
+let readOutline: (key: string) => string;
+/** With the function that it is of, the links that it needs, and the length of its text. */
+type Emitted = Procedure & { id: number; links: Uint32Array; size: number };
+const pending = new Map<number, { procedures: Emitted[]; text: Buffer; ids: number[] }>();
+const translated = new Map<number, [Translated, Leads?]>();
+
+const facts = new Map<string, any>();
+const readFact = (name: string) => JSON.parse(readOutline(name) || "null") ?? undefined;
+const factOf = (name: string) => facts.getOrInsertComputed(name, readFact);
+
+/** Puts each initializer that can wait in a function, and returns the functions that exist before any code runs. */
+function arrange(program: Node): Node[] {
+  const { treatments, variables } = setup.outline;
+  const roots: Node[] = [];
+  const at = ({ start, end }: Node, type: string, rest: object) => ({ type, start, end, ...rest });
+  const assign = (n: Node, id: Node, right: Node) =>
+    at(n, "AssignmentExpression", { operator: "=", left: { ...id }, right });
+  function initializer(n: Node) {
+    if (n.id) return assign(n, n.id, isClass(n) ? { ...n, type: "ClassExpression" } : n.init);
+    const [first] = n.expression.arguments;
+    if (first.body) return first.body.body[0].expression;
+    // The helper lists its keys with for...in.
+    const [key, value] = [at(n, "Identifier", { name: "__proto__" }), at(n, "Literal", { value: null })];
+    n.expression.arguments[1].properties.unshift(at(n, "Property", { kind: "init", key, value }));
+    const empty = at(n, "ObjectExpression", { properties: [] });
+    return at(n, "SequenceExpression", { expressions: [assign(n, first, empty), n.expression, { ...first }] });
+  }
+  function lazily(n: Node, body: Node, after?: unknown) {
+    const facts = { params: [], body, expression: true, isLazy: true, after, runsOnce: true, role: INITIALIZER };
+    return roots[roots.push(at(n, "ArrowFunctionExpression", facts)) - 1];
+  }
+  function takeApart({
+    id,
+    init: {
+      arguments: [wrapped],
+    },
+  }: Node) {
+    const [{ imports, hasCode, number }, first] = [variables.get(id.name) as any, roots.length];
+    let reached = 2;
+    wrapped.body.body = stepsOf(wrapped)
+      .slice(imports)
+      .flatMap(s => {
+        if (!treatments.has(s.start)) return s;
+        const { after } = variables.get(s.expression.left.name) as any;
+        lazily(s, s.expression, after);
+        return reached < (reached = after[1]) ? at(s, "Progress", { after }) : [];
+      });
+    if (hasCode) roots.push(Object.assign(wrapped, { runsOnce: true, shownName: id.name, module: number }));
+    return roots.slice(first);
+  }
+  const statements: Node[] = program.body.flatMap(
+    (s: Node) => s.declarations?.map((d: Node) => ({ ...s, declarations: [d] })) ?? s,
+  );
+  const run: Node[] = [];
+  program.body = statements.flatMap(s => {
+    const n = s.declarations?.[0] ?? s;
+    const treatment = treatments.get(n.start);
+    if (treatment === "dropped" || (s.kind === "var" && !n.init)) return [];
+    if (treatment === "lazy") return lazily(n, initializer(n));
+    if (treatment === "module") return takeApart(n);
+    if (treatment || s.type === "FunctionDeclaration") roots.push(n.init ?? s);
+    else run.push(s);
+    return s;
+  });
+  Object.defineProperty(program, "run", { value: run }).async = run.some(awaits);
+  return roots;
+}
+
+/** What is in runtime/system has no source, unlike the modules of src/js. */
+const standsForNative = (fn?: Fn | null): boolean =>
+  !!fn && (fn.name.startsWith(OWN_BODY) || standsForNative(fn.parent));
+/** Bun's own functions have no prototype, unless they are classes. One would lead a context of node:vm to the main realm. */
+function isHelperOfSystem(fn: Fn) {
+  let top = fn.parent;
+  while (top && !top.name.startsWith(SYSTEM_BODY)) top = top.parent;
+  const isMember = fn.node.parent?.left?.object || !standsForNative(fn);
+  return !!top && (/^_?[a-z]/.test(fn.name) || (!/^[\w$]/.test(fn.name) && isMember));
+}
+function describe(flow: Flow) {
+  const { fn } = flow.lowering;
+  const { params = [], async, generator, parent } = fn.node;
+  const isMember = !fn.classNode && isMethod(fn.node);
+  const { start, end } = fn.classNode ?? (isMember ? parent : fn.node);
+  const description: Description = {
+    id: idOf(fn),
+    captures: flow.lowering.captured.length,
+    // A declared function makes its own instance, as a class does.
+    constructs: fn.classNode ? 1 : flow.lowering.struct ? 3 : 2 * +isConstructor(fn),
+    struct: setup.without.includes("structs") || !(fn.classNode || isConstructor(fn)) ? 0 : structOf(fn),
+    hasPrototype: (!!generator || (!fn.classNode && isConstructor(fn))) && !isHelperOfSystem(fn),
+    from: standsForNative(fn) && !fn.classNode ? end : start + (isMember && parent.static ? "static ".length : 0),
+    to: end,
+    length: params.slice(0, params.findIndex((p: Node) => /^(Assignment|Rest)/.test(p.type)) >>> 0).length,
+    variant: +!!async + 2 * +!!generator,
+    blocks: flow.blocks.length,
+    owner: ownerOf(fn),
+    group: profile?.groupOf(idOf(fn)) ?? UNUSED,
+    turn: profile?.turnOf(idOf(fn)) ?? 0,
+    named: profile?.namedGroupOf(idOf(fn)) ?? UNUSED,
+  };
+  const prefix = (isMember && /^[gs]et$/.test(parent.kind) ? `${parent.kind} ` : "") + (parent?.key?.slot ? "#" : "");
+  return { description, name: fn.node.shownName ?? prefix + fn.name };
+}
+
+function load(start: number, end: number) {
+  const { outline, script, sealed } = setup;
+  const program: Node = { type: "Program", start, end, role: MAIN, body: [...statementsOf(source, start, end)] };
+  program.sloppyFrom = outline.sloppyFrom;
+  const roots = arrange(program);
+  functions.length = 0;
+  const isSystem = start < outline.systemEnd;
+  useNames(isSystem ? new Map() : setup.names);
+  if (isSystem) for (const n of roots) if (n.id?.name.startsWith(SYSTEM_BODY)) n.runsOnce = true;
+  const has = (name: string) => outline.variables.has(name) && (isSystem ? name.startsWith(SYSTEM_PREFIX) : true);
+  const main = resolve(program, false, true, { has });
+  if (!setup.without.includes("settling")) settleVariables(functions);
+  const snapshot = standInFor(script);
+  const own = new Set<number>();
+  for (const name of main.scope.vars.keys()) {
+    const top = outline.variables.get(name);
+    if (top?.onlyIn === undefined) continue;
+    if (top.onlyIn <= start || top.onlyIn > end) throw new Error(`scan.ts has missed a mention of ${name}`);
+    if (top.kind === "function") own.add(top.callee.id);
+  }
+  const part: Part = {
+    outline,
+    isSystem,
+    without: setup.without,
+    sealed,
+    snapshot,
+    functions: new Set(roots.map(n => n.fn)),
+    statements: new Map(),
+    captures: new Map(),
+    watched: new Map(),
+    exposed: new Set([main, ...roots.flatMap(n => (own.has(idOf(n.fn)) ? [] : n.fn))]),
+    hidden: new Set(),
+    showsPrivate: setup.showsPrivate,
+    seesDeaths: setup.seesDeaths,
+    loans: [],
+    applied: new Set(),
+    branded: [],
+  };
+  return { program, main, part };
+}
+/** Some functions of a part. The cost says about how long they take to emit. */
+export type Batch = { key: number; ids: number[]; cost: number };
+function lower(from: number, to: number) {
+  for (const known of [facts, profile]) known?.clear();
+  forgetSites();
+  const { program, main, part } = load(from, to);
+  const start = program.run.length ? (part.functions.add(main), idOf(main)) : undefined;
+  const shelf = newShelf();
+  const sightings: Sighting[] = [];
+  // The early ones do not wait for the facts, and only the last wait for the plans.
+  const [early, late, last]: Batch[][] = [[], [], []];
+  let lowerings: Iterable<PartLowering> = part.functions.values().map(fn => {
+    const lowering = new (annotations && !part.isSystem ? DeclaredLowering : PartLowering)(part, fn);
+    return (lowering.lower(), lowering);
+  });
+  const hasRecords = part.sealed && (setup.infersRecords || hasOwnedFields(from, to));
+  const records = hasRecords ? makeRecords(part, (lowerings = [...lowerings]), from, to, setup) : [];
+  const flows = Iterator.from(lowerings).map(lowering => {
+    const [flow, { fn }] = [new Flow(lowering), lowering];
+    const counts = profile?.meet(flow);
+    for (const [row, type, isWritten] of (lowering as DeclaredLowering).sightings ?? [])
+      sightings.push([row, type === TYPES.any && (!profile || counts?.totals) ? 0 : type, isWritten]);
+    shelf.add(flow, describe(flow), counts);
+    const batches = waitsForPlans(counts) ? last : counts?.totals ? late : early;
+    const cost = lowering.nextReg * (counts?.totals ? 4 : 1);
+    if (!batches.length || batches.at(-1)!.cost + cost > MAX_COST) batches.push({ key: idOf(fn), ids: [], cost: 0 });
+    batches.at(-1)!.ids.push(idOf(fn));
+    batches.at(-1)!.cost += cost;
+    return flow;
+  });
+  const exported = exportPart(flows, profile);
+  const hasStores = part.sealed && !part.isSystem;
+  const stores = hasStores ? storesOf(main, part, hasRecords) : undefined;
+  const applied = [...part.applied];
+  return {
+    exported,
+    applied,
+    branded: part.branded,
+    loans: part.loans,
+    sightings,
+    shelf: shelf.finish(),
+    early,
+    late,
+    last,
+    start,
+    records,
+    stores: stores && JSON.stringify(stores),
+  };
+}
+
+function waitsForPlans(counts?: { peaks?: Uint32Array }) {
+  // The plans tell which facts need guards.
+  const always = setup.isSmall || setup.without.includes("trust");
+  return setup.provesAll || counts?.peaks?.some(n => always || n >= MIN_RUNS);
+}
+function takeFlow(id: number) {
+  const flow = flowOf(id, setup.sealed);
+  const totals = setup.savesProfile && profile!.countsOf(id, flow.blocks.length);
+  if (totals) readAllFacts(flow, totals, profile!);
+  settleIdle(flow);
+  if (DOUBTS)
+    doubt(flow, [planOf(id, 0), planOf(id, 1), planOf(id, 2)], setup.isSmall || !profile || !!shelvedCounts(id));
+  else applyFacts(flow, setup.without);
+  return flow;
+}
+/** Functions of any part, for inlining. */
+const others = new Map<
+  number,
+  | { fn: Pick<Label, "callee" | "size" | "ignoresSelf" | "makesCalls"> & { classNode: boolean }; flow?: Flow }
+  | undefined
+>();
+function consult(id: number) {
+  return others.getOrInsertComputed(id, () => {
+    const label = labelOf(id);
+    return (
+      label && {
+        fn: {
+          callee: label.callee,
+          ignoresSelf: label.ignoresSelf,
+          makesCalls: label.makesCalls,
+          size: label.size,
+          classNode: label.description.constructs === 1,
+        },
+      }
+    );
+  });
+}
+function otherFunction(id: number) {
+  const found = consult(id);
+  if (found && found.fn.size < MAX_INLINED_SOURCE) return (found.flow ??= takeFlow(id));
+}
+
+/** As if each block had its group, but were cold. */
+const WITHOUT_HEAT = {
+  countsOf: (id, blocks, kind) => (kind === "peaks" ? new Uint32Array(blocks) : profile!.countsOf(id, blocks, kind)),
+  factsOf: (_i, _key) => undefined,
+} as Profile;
+/** Returns the JSON of a `Lowered`. A draft has no code. It only tells the linker early what the real thing is going to need. */
+function emit(key: number, order: string, isDraft: boolean) {
+  const [{ records }, ids] = [setup, JSON.parse(order)];
+  others.clear();
+  const result: Lowered = { links: [], groups: [], descriptions: [], names: [], ids: [] };
+  const [known, numbers, spellings] = [new Map<string, number>(), new Map<number, number>(), [] as string[]];
+  const needed = new Set<number>();
+  function link(name: string, group: number) {
+    if (isDraft && name[0] === "c") return spellingOf(0);
+    const n = known.getOrInsert(name, known.size);
+    if (n === spellings.length) (spellings.push(spellingOf(n)), result.links.push(name), result.groups.push(UNUSED));
+    if (group < result.groups[n]) result.groups[n] = group;
+    needed.add(n);
+    return spellings[n];
+  }
+  const numberOf = (id: number) => (id < FIRST_FUNCTION ? id : numbers.getOrInsert(id, FIRST_FUNCTION + numbers.size));
+  const [procedures, texts]: [Emitted[], string[]] = [[], []];
+  const variants = new Map<number, number>();
+  const variantOf = (id: number, depth: Depth) =>
+    variants.getOrInsertComputed(id + FOR_CALLER[depth], variant => {
+      const { isCopied, sites } = planOf(id, depth);
+      const isPlain =
+        isCopied && !DOUBTS && !(id % 8) && labelOf(id)?.description.variant === 0 && waitsForPlans(shelvedCounts(id));
+      return isPlain && sites.values().some(site => site.home === "caller") ? variant : id;
+    });
+  const queue = (ids as number[]).flatMap(id =>
+    ([0, 1, 2] as const)
+      .filter(depth => !depth || (!(id % 8) && variantOf(id, depth) !== id))
+      .map(depth => [id, depth] as const),
+  );
+  for (const [id, depth] of queue) {
+    const flow = takeFlow(id);
+    const [{ fn, part }, { description, name }] = [flow.lowering, labelOf(id)!];
+    if (flow.blocks.some(b => b.isRemoved)) description.removed = [...unreachedBlocksOf(id)];
+    const refuse = (fault: string) => {
+      const [text, log] = [
+        `unsafe code for ${source.slice(fn.node.start, fn.node.start + 160)}\n${fault}`,
+        process.env.BUN_STATIC_AUDIT,
+      ];
+      if (!log || log === "1") throw new Error(text);
+      appendFileSync(log, text + "\n\n");
+    };
+    const add = (entry: Block, facts: Description, without = setup.without): void => {
+      needed.clear();
+      const emitter = new PartEmitter(
+        flow,
+        entry,
+        {
+          link,
+          numberOf,
+          profile: isDraft ? WITHOUT_HEAT : profile,
+          otherFunction,
+          sourceOf: id => consult(id)?.fn,
+          planOf,
+          variantOf,
+          records,
+          stops: setup.hasTimeLimits && !part.isSystem,
+          passesStops: setup.hasTimeLimits,
+          checks: setup.checks,
+          without,
+          isHot: setup.isSmall && !part.isSystem && !profile && !flow.lowering.runsOnce(fn),
+        },
+        depth,
+      );
+      const misuse = checkDrops(emitter.lines, emitter.ledger, depth, planOf, at => result.links[+at.slice(1)]);
+      if (misuse) {
+        if (without !== setup.without) throw new Error(`unsafe code for ${fn.name}: ${misuse}`);
+        if (misuse !== UNDECIDED && (setup.checks || process.env.BUN_STATIC_AUDIT)) refuse(misuse);
+        return add(entry, facts, [...without, "ownership"]);
+      }
+      result.descriptions.push(facts);
+      if (isDraft) return;
+      const { lines, notes, frames, calls, claims } = emitter;
+      const fault = claims && audit({ lines, calls, claims }, facts.captures, at => result.links[+at.slice(1)]);
+      if (fault) refuse(fault);
+      const spans = setup.quotes ? new Uint32Array(3 * notes.length) : undefined;
+      if (spans) notes.forEach((node, n) => node && ([spans[3 * n], spans[3 * n + 1], spans[3 * n + 2]] = node.quote));
+      texts.push(emitter.finish().join("\n") + "\n\n");
+      procedures.push({
+        id,
+        links: Uint32Array.from(needed),
+        size: texts.at(-1)!.length,
+        name,
+        hasTrap: emitter.hasTrap,
+        group: facts.group,
+        spans,
+        frames: packFrames(frames, numberOf),
+        calls: new Uint32Array(calls),
+      });
+      result.names.push(name);
+    };
+    add(flow.blocks[0], depth ? { ...description, id: id + FOR_CALLER[depth], blocks: 0, named: UNUSED } : description);
+    if (flow.resume)
+      add(flow.resume, {
+        ...description,
+        id: description.id + RESUME,
+        captures: flow.frameSize + boxesOf(planOf(description.id, 0)),
+        variant: 0,
+        blocks: 0,
+        named: UNUSED,
+      });
+  }
+  result.ids = [...numbers.keys()];
+  if (!isDraft) pending.set(key, { procedures, text: Buffer.from(texts.join(""), "latin1"), ids: result.ids });
+  return JSON.stringify(result);
+}
+
+/** Of a batch: the functions that have left it, and the positions of the procedures and links that stay. */
+export type Withdrawal = Batch & { procedures: number[]; links: Set<number> };
+/** Takes back the functions that were emitted before the solver found code in them that is never reached. */
+function withdraw() {
+  const all: Withdrawal[] = [];
+  for (const [key, part] of setup.without.includes("removal") ? [] : pending) {
+    const gone = new Set(part.procedures.flatMap(({ id }) => (unreachedBlocksOf(id).length ? id : [])));
+    if (!gone.size) continue;
+    const [procedures, links] = [[] as number[], new Set<number>()];
+    let [from, to] = [0, 0];
+    part.procedures = part.procedures.filter((p, n) => {
+      if (((from += p.size), gone.has(p.id))) return false;
+      to += part.text.copy(part.text, to, from - p.size, from);
+      for (const link of p.links) links.add(link);
+      return procedures.push(n);
+    });
+    part.text = part.text.subarray(0, to);
+    all.push({ key, ids: [...gone], cost: (from - to) >> 6, procedures, links });
+  }
+  return all;
+}
+
+let [tidied, kept] = [0, 0];
+/** Between two items hardly anything is alive. The engine would collect later, as it counts all shared memory for each thread. */
+function tidyUp() {
+  if (performance.now() < tidied + TIDY_EVERY) return;
+  for (const known of [facts, profile, others]) known?.clear();
+  (forgetSites(), forgetTexts(), (functions.length = 0));
+  if (edenGC() > kept + MAX_GARBAGE) kept = fullGC();
+  tidied = performance.now();
+}
+
+export const REQUESTS = {
+  share(name: string, items: unknown[][], taken: Int32Array) {
+    for (let item; (item = Atomics.add(taken, 0, 1)) < items.length; tidyUp())
+      postMessage({ item, value: (REQUESTS as any)[name](...items[item]) });
+  },
+  useChunks,
+  useAnnotations,
+  candidates(from: number, to: number) {
+    const { main, part } = (profile?.clear(), load(from, to));
+    const candidates = (part.isSystem ? [] : part.functions.add(main)).values().flatMap(fn => {
+      const lowering = new PartLowering(part, fn);
+      const flow = (lowering.lower(), new Flow(lowering));
+      const counts = profile?.meet(flow);
+      return !profile || counts?.totals ? candidatesIn(flow, counts?.totals) : [];
+    });
+    return [...candidates];
+  },
+  /** The JSON of a `Scanned`, or "" if the cuts may be wrong. */
+  scan: (from: number, to: number, impostors: string[]) => JSON.stringify(scan(source, from, to, impostors)) ?? "",
+  readProfile: (path: string) => readProfile(path, source),
+  /** "treatments" has in ascending order four times each position, plus an index of TREATMENTS. */
+  prepare(given: Setup, variables: Table, treatments: Uint32Array, counts?: Summary) {
+    unseal(given.unsealed);
+    useGuesses(given.guesses, given.without);
+    [setup, readOutline, summary] = [given, readerOf(variables), counts];
+    const treatmentAt = (position: number) =>
+      TREATMENTS[treatments[lastUpTo(treatments, 4 * position + 3)] - 4 * position];
+    setup.outline.variables = { get: factOf, has: name => !!factOf(name) };
+    setup.outline.treatments = { get: treatmentAt, has: position => !!treatmentAt(position) };
+    profile = counts && new (chaotic(counts.saved ? SavedProfile : Recording))(counts, source);
+    if (profile instanceof Recording && given.savesProfile) profile.entries = new Map();
+  },
+  lower,
+  useCode: (parts: Int32Array[], shelves: Uint32Array[]) => (useParts(parts), useShelves(shelves)),
+  /** Only this thread, and the processes that it starts. */
+  giveWay: () => giveWay(0),
+  useFacts,
+  useHints: (unsealed: string[], hints: Hints[], trusts: boolean) => (unseal(unsealed), startPlans(hints, trusts)),
+  plan: finishPlans,
+  explainPlans,
+  checkLoans,
+  usePlans(plans: Plans) {
+    for (const key of plans.keys())
+      if (key % 4 === 3 && !waitsForPlans(shelvedCounts((key - 3) / 4))) throw new Error("a function lacks its guards");
+    usePlans(plans);
+  },
+  emit,
+  withdraw,
+  entries: () => (profile as Recording).entries!,
+  patterns: (names: string[]) => names.map(compilePattern),
+  lowerMatchers,
+  translate(orders: { key: number; addresses: Int32Array; keep?: string }[], counters?: Uint8Array) {
+    const parts = orders.map(({ key, addresses, keep }) => {
+      const part = pending.get(key)!;
+      pending.delete(key);
+      withAddresses(part.text, addresses);
+      if (keep) writeFileSync(keep, part.text);
+      return part;
+    });
+    translate(parts).forEach((functions, n) => {
+      const { ids } = parts[n];
+      const leads = counters && new Leads(counters, id => (id < FIRST_FUNCTION ? id : ids[id - FIRST_FUNCTION]));
+      if (leads) (countLeads(functions, leads), tidyUp());
+      translated.set(orders[n].key, [functions, leads]);
+    });
+  },
+  resolveStores: (texts: string[]) => resolveStores(texts, setup.infersRecords),
+  assemble: (keys: number[]) =>
+    keys.map(key => {
+      const [functions, leads] = translated.get(key)!;
+      return (translated.delete(key), tidyUp(), assemble(functions, summary?.runs, leads));
+    }),
+};
+self.onmessage = ({ data }) => {
+  if (typeof data === "string") return void (source = data);
+  try {
+    const [name, ...args] = data;
+    const value = (REQUESTS as any)[name](...args);
+    postMessage(
+      { value },
+      name === "assemble" ? value.flatMap(Object.values).flatMap((list: any) => list.buffer ?? []) : [],
+    );
+  } catch (error) {
+    postMessage({ error: textOfError(error) });
+  }
+};

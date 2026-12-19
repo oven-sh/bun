@@ -984,8 +984,9 @@ fn timers_left() -> TimersLeft {
         return TimersLeft::default();
     };
     TimersLeft {
-        armed: all.timers.has_program_timer(),
+        armed: all.timers.has_program_timer() || crate::timer::Bun__StaticTier__hasWorkLeft(),
         holds_loop_ref: all.active_timer_count.get() > 0,
+        has_static_poll: crate::timer::Bun__StaticTier__hasPoll(),
     }
 }
 

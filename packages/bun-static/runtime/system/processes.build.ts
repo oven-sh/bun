@@ -1,0 +1,57 @@
+import { constants } from "node:os";
+import type { Area } from "../../src/system";
+
+export const compiles = ["node:child_process", "node:readline", "node:readline/promises", "node:tty"];
+
+export const data = {
+  signalNumbers: constants.signals,
+  processFeatures: process.features,
+  processVersions: process.versions,
+  processRevision: process.revision,
+};
+
+export const patches: Area["patches"] = {
+  "builtins/ProcessObjectInternals": [
+    [/^module\.exports\.(?!getStdioWriteStream|getStdinStream|createOnWarning)[^]*?^\}\n/gm, ""],
+    ["Bun.stdin.stream()", `require("./stdio").input()`],
+    [/^ *const onConsoleError[^]*?\n    \}\n/m, ""],
+    [/\$bindgen\("node_path.bind.ts", "basenamePosix"\)/, `require("node:path").basename`],
+  ],
+  "internal/fs/streams": [
+    ["Bun.file(fd).writer()", `require("./pipes").sinkOf(fd)`],
+    [/\$peekPromiseStatus\(maybePromise\)/, "$$prelude.stateOfPromise(maybePromise)[0]"],
+    [/\$peekPromiseSettledValue\(maybePromise\)/, "$$prelude.stateOfPromise(maybePromise)[1]"],
+    [/\$pokePromiseAsHandled\(maybePromise\)/, "maybePromise.catch(() => {})"],
+  ],
+  "node:child_process": [
+    [/\bBun\.(?=spawn)/g, `require("./spawn").`],
+    ["handle?.[fdToStdioName(i)]", `handle && require("./spawn").outputOf(handle, i)`],
+    [`require("internal/streams/native-readable").constructNativeReadable`, `require("./pipes").readableOf`],
+    [`require("internal/util/inspect")`, `require("node:util")`],
+    [/\$bindgen\(.*"etimedoutErrorCode"\)/, "() => -110"],
+    [/\$bindgen\(.*"enobufsErrorCode"\)/, "() => -105"],
+    [/\$ERR_CHILD_PROCESS_STDIO_MAXBUFFER/g, `require("./spawn").overflowError`],
+  ],
+  // Only a function of the engine's own can have an accessor for its prototype.
+  "node:tty": [
+    [`Object.defineProperty(ReadStream, "prototype", prototypeOfReadStream)`, "prototypeOfReadStream.get()"],
+    [/^Object\.defineProperty\(WriteStream, "prototype", /m, "const prototypeOfWriteStream = ("],
+    [
+      /^  WriteStream,$/m,
+      `get WriteStream() { return prototypeOfWriteStream.get(), tty.WriteStream = WriteStream; },
+      set WriteStream(value) { Reflect.defineProperty(tty, "WriteStream", { value, writable: true }); },`,
+    ],
+  ],
+  "node:readline": [[`require("internal/util/inspect")`, "nodeInspect"]],
+  "internal/repl/node-inspect": [
+    [`require("internal/util/inspect")`, `require("node:util")`],
+    ["= Bun.stripANSI", "= text => Bun.stripANSI(text)"],
+    [/\$newCppFunction\(.*\)/, "text => Bun.stringWidth(text)"],
+  ],
+  "internal/repl/node-primordials": [
+    [
+      `require("internal/primordials")`,
+      "{ SafeSet: Set, SafeStringIterator: iteratorOf, SafeArrayIterator: iteratorOf };\nfunction iteratorOf(x) { return x[Symbol.iterator](); }",
+    ],
+  ],
+};

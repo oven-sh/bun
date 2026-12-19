@@ -11,6 +11,7 @@
 #include <JavaScriptCore/SourceProvider.h>
 
 #include "BunClientData.h"
+#include "BunStaticTierLikeness.h"
 #include "NodeVM.h"
 #include "RemovableFeatures.h"
 #include "CodeGenerationFromStrings.h"
@@ -1243,6 +1244,9 @@ static bool isSafeToForwardToContextifiedObject(JSGlobalObject* globalObject, Th
     return false;
 }
 
+// Such a Proxy stands for an ordinary object.
+extern "C" bool Bun__StaticTier__isWrapper(JSC::EncodedJSValue);
+
 bool NodeVMGlobalObject::put(JSCell* cell, JSGlobalObject* globalObject, PropertyName propertyName, JSValue value, PutPropertySlot& slot)
 {
     auto* thisObject = uncheckedDowncast<NodeVMGlobalObject>(cell);
@@ -1268,7 +1272,7 @@ bool NodeVMGlobalObject::put(JSCell* cell, JSGlobalObject* globalObject, Propert
         isContextualStore = false;
     }
     bool isDeclaredOnGlobalObject = slot.type() == JSC::PutPropertySlot::NewProperty;
-    PropertySlot getter(sandbox, PropertySlot::InternalMethodType::Get, nullptr);
+    PropertySlot getter(sandbox, Bun__StaticTier__isWrapper(JSValue::encode(sandbox)) ? PropertySlot::InternalMethodType::GetOwnProperty : PropertySlot::InternalMethodType::Get, nullptr);
     bool isDeclaredOnSandbox = sandbox->getPropertySlot(globalObject, propertyName, getter);
     RETURN_IF_EXCEPTION(scope, false);
 
@@ -1313,6 +1317,12 @@ static bool getPropertySlotOfContextifiedObject(JSGlobalObject* globalObject, JS
 
     while (true) {
         if (auto* proxy = dynamicDowncast<ProxyObject>(object); proxy && !proxy->isRevoked() && !propertyName.isPrivateName()) {
+            if (Bun__StaticTier__isWrapper(JSValue::encode(proxy))) {
+                bool isPresent = proxy->hasProperty(globalObject, propertyName);
+                RETURN_IF_EXCEPTION(scope, false);
+                if (!isPresent)
+                    return false;
+            }
             JSObject* target = proxy->target();
             JSObject* handler = asObject(proxy->handler());
             CallData callData;
@@ -1617,6 +1627,8 @@ JSC_DEFINE_HOST_FUNCTION(vmModule_createContext, (JSGlobalObject * globalObject,
 
     auto* zigGlobalObject = defaultGlobalObject(globalObject);
 
+    Bun__StaticTier__expectRealms();
+    RETURN_IF_EXCEPTION(scope, {});
     auto* targetContext = NodeVMGlobalObject::create(vm, contextOptions, importer, sandbox);
 
     RETURN_IF_EXCEPTION(scope, {});
@@ -1655,7 +1667,7 @@ bool NodeVMGlobalObject::deleteProperty(JSCell* cell, JSGlobalObject* globalObje
 
     auto* sandbox = thisObject->m_sandbox.get();
     // Objects and functions of compiled code have properties that only their own method table finds. All other objects, including Proxies, take the same path as in bun run.
-    bool isCompiled = sandbox->type() == CompiledObjectType || sandbox->type() == SlimClosureType;
+    bool isCompiled = sandbox->type() == CompiledObjectType || sandbox->type() == SlimClosureType || Bun__StaticTier__isWrapper(JSValue::encode(sandbox));
     bool deleted = isCompiled ? sandbox->methodTable()->deleteProperty(sandbox, globalObject, propertyName, slot) : sandbox->deleteProperty(sandbox, globalObject, propertyName, slot);
     RETURN_IF_EXCEPTION(scope, false);
     if (!deleted) {

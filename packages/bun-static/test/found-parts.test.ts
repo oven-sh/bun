@@ -1,0 +1,52 @@
+// What test/fuzzers/parts has found. Each program has to print what it does with Bun.
+
+import { expect, test } from "bun:test";
+import { join } from "node:path";
+import { run, scratch } from "./fuzzers/parts/batch";
+import { hasTier } from "./tier";
+
+const PARTS = ["--without", "inference"];
+const BUILDS: [name: string, flags: string[], profiles?: boolean][] = [
+  ["main.js", [...PARTS, "--check"]],
+  ["main.js", ["--sealed"], true],
+  ["lowering.js", ["--without", "closed"]],
+  ["disturbed.js", PARTS, true],
+  ["recursion.js", PARTS],
+  ["recursion.js", []],
+  ["recursion.js", ["--without", "closed"]],
+  ["long-loop.js", PARTS],
+  ["modules/main.js", [...PARTS, "--without", "linker"]],
+  ["modules/main.js", ["--sealed", "--without", "linker"]],
+];
+for (const [name, flags, profiles] of BUILDS)
+  test.concurrent.skipIf(!hasTier)(
+    `${name} ${flags.join(" ")}`,
+    async () => {
+      using directory = scratch();
+      const [source, exe, profile] = [
+        join(import.meta.dir, "found/parts", name),
+        ...["exe", "profile"].map(directory.file),
+      ];
+      const build = async (...more: string[]) => {
+        const cli = [process.execPath, join(import.meta.dir, "../cli.ts"), source, "-o", exe];
+        expect(await run([...cli, ...flags, ...more], {}, 600)).toMatchObject({ code: 0 });
+      };
+      if (profiles) (await build("--record", profile), await run([exe, "train"]));
+      await build(...(profiles ? ["--profile", profile] : []));
+      const [actual, expected] = await Promise.all([run([exe], {}, 600), run([process.execPath, source], {}, 600)]);
+      expect(actual).toEqual({ ...expected, code: 0 });
+    },
+    900_000,
+  );
+
+test.concurrent.skipIf(!hasTier)(
+  "an await at the top level does not compile the prelude twice",
+  async () => {
+    using directory = scratch();
+    await Bun.write(directory.file("main.js"), "const count = await process.argv.length; console.log(count);");
+    const cli = [process.execPath, join(import.meta.dir, "../cli.ts"), directory.file("main.js")];
+    const { code, errors } = await run([...cli, "-o", directory.file("exe"), ...PARTS], { BUN_STATIC_STATS: "1" }, 600);
+    expect([errors.match(/ran the prelude|starts again.*/g), code]).toEqual([["ran the prelude"], 0]);
+  },
+  900_000,
+);

@@ -1,0 +1,36 @@
+// What test/fuzzers/system has found. Each program names its cases, and runs one at a time.
+import { describe, expect, test } from "bun:test";
+import { join } from "node:path";
+import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+
+const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
+async function run(...cmd: string[]) {
+  using cwd = tempDir("bun-static-found", {});
+  await using proc = Bun.spawn({
+    cmd: isASAN ? ["setarch", "-R", ...cmd] : cmd,
+    stderr: "pipe",
+    env: bunEnv,
+    cwd: `${cwd}`,
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return { stdout, stderr, exitCode };
+}
+
+describe.concurrent.skipIf(!hasTier)("found in the system library", () => {
+  test.each([
+    ["library.js", ["--without", "inference", "--check"]],
+    ["prelude.js", ["--without", "inference"]],
+    ["prelude.js", []],
+  ])("%s %j", async (file, flags) => {
+    using directory = tempDir("bun-static-found", {});
+    const [source, output] = [join(import.meta.dir, "found/system", file), `${directory}/main`];
+    expect(await run(bunExe(), join(import.meta.dir, "../cli.ts"), source, "-o", output, ...flags)).toMatchObject({
+      exitCode: 0,
+    });
+    for (const name of (await run(bunExe(), source)).stdout.trim().split(",")) {
+      const expected = await run(bunExe(), source, name);
+      expect({ name, ...expected }).toEqual({ name, stdout: expect.stringMatching(/./), stderr: "", exitCode: 0 });
+      expect({ name, ...(await run(output, name)) }).toEqual({ name, ...expected });
+    }
+  });
+});

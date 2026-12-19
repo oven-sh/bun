@@ -1,0 +1,70 @@
+// What test/fuzzers/builtins has found. Each program has to print what it does in plain Bun.
+
+import { $ } from "bun";
+import { afterAll, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { hasTier } from "./tier";
+
+const directory = mkdtempSync(join(tmpdir(), "bun-static-found-"));
+afterAll(() => rmSync(directory, { recursive: true }));
+const pathOf = (name: string) => join(import.meta.dir, "found/builtins", name);
+let count = 0;
+async function agrees(file: string, flags: string[]) {
+  const exe = join(directory, `program${count++}`);
+  const report = await $`${process.execPath} ${import.meta.dir}/../cli.ts ${file} -o ${exe} ${flags}`.text();
+  expect(await $`${exe}`.text()).toBe(await $`${process.execPath} ${file}`.text());
+  return (rmSync(exe), report);
+}
+
+test.concurrent.skipIf(!hasTier)(
+  "a closed program",
+  async () => {
+    expect(await agrees(pathOf("closed.js"), ["--check"])).not.toContain("dynamic");
+  },
+  600_000,
+);
+for (const flags of ["--check", "--without layouts", "--without inference --check", "--sealed"])
+  test.concurrent.skipIf(!hasTier)(
+    `an open program with ${flags}`,
+    async () => void (await agrees(pathOf("open.js"), flags.split(" "))),
+    600_000,
+  );
+test.concurrent.skipIf(!hasTier)(
+  "what was right as a closed program stays closed",
+  async () => {
+    expect(await agrees(pathOf("stays-closed.js"), ["--check"])).not.toContain("dynamic");
+  },
+  600_000,
+);
+for (const flags of ["--check", "--without inference"])
+  test.concurrent.skipIf(!hasTier)(
+    `jobs with ${flags}`,
+    async () => void (await agrees(pathOf("jobs.js"), flags.split(" "))),
+    600_000,
+  );
+test.concurrent.skipIf(!hasTier)(
+  "cloning a pattern leaves the layout of the others",
+  async () => {
+    const report =
+      await $`${process.execPath} ${import.meta.dir}/../cli.ts ${pathOf("clone.js")} -o ${directory}/clone --explain`.text();
+    expect(report).toContain("RegExp is dynamic");
+    expect(report).not.toMatch(/\bPattern is dynamic/);
+  },
+  600_000,
+);
+// Each of these needs a program of its own, since it may be what makes that open.
+for (const [n, line] of readFileSync(pathOf("unusual.txt"), "utf8").trim().split("\n").entries())
+  test.concurrent.skipIf(!hasTier)(
+    line,
+    async () => {
+      const file = join(directory, `unusual${n}.js`);
+      await Bun.write(
+        file,
+        `import { attempt, check, one, step, text } from ${JSON.stringify(pathOf("support.js"))}; check("", () => { ${line} });`,
+      );
+      await agrees(file, ["--check"]);
+    },
+    600_000,
+  );

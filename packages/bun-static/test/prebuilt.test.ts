@@ -1,0 +1,439 @@
+import { describe, expect, test } from "bun:test";
+import { join } from "node:path";
+import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+
+const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
+
+async function run(cmd: string[], env = {}) {
+  await using proc = Bun.spawn({
+    cmd: isASAN ? ["setarch", "-R", ...cmd] : cmd,
+    stderr: "pipe",
+    env: { ...bunEnv, ...env },
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return { stdout, stderr, exitCode };
+}
+async function build(directory: string, ...flags: string[]) {
+  const paths = [
+    join(`${directory}`, "main.js"),
+    "-o",
+    join(`${directory}`, "main"),
+    "--keep",
+    join(`${directory}`, "kept"),
+  ];
+  expect(
+    await run([bunExe(), join(import.meta.dir, "../cli.ts"), ...paths, ...flags], { COLOR: "of the build" }),
+  ).toMatchObject({ exitCode: 0 });
+}
+/** With Bun, in two environments. */
+async function agrees(directory: string) {
+  for (const env of [{ COLOR: "red", TZ: "Asia/Tokyo" }, { TZ: "America/Lima" }]) {
+    const expected = await run([bunExe(), join(`${directory}`, "main.js")], env);
+    expect(expected).toMatchObject({ stderr: "", exitCode: 0 });
+    expect(await run([join(`${directory}`, "main")], env)).toEqual(expected);
+  }
+}
+/** Why each statement was left to run time. */
+async function left(directory: string) {
+  const text = await Bun.file(join(`${directory}`, "kept/left.txt")).text();
+  return Object.fromEntries(text.matchAll(/^(\S+) (.*)/gm).map(match => match.slice(1)));
+}
+const SEALED = ["--sealed", "--without", "linker"];
+
+// An executable that is not at a fixed address keeps nothing from the build.
+describe.concurrent.skipIf(!hasTier || isASAN)("declarations that the build evaluates", () => {
+  test("modules run in Bun's order from any root, around cycles and after a failure", async () => {
+    let seed = 7;
+    const below = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
+    const files = Array.from({ length: 200 }, (_, n) => {
+      const imports = Array.from({ length: below(4) }, () => (below(9) ? below(n + 1) : below(200)));
+      const effect = below(4) ? "" : `console.log(${n});`;
+      return [
+        `m${n}.js`,
+        `${imports.map(m => `import "./m${m}.js";`).join("")} export const x = [${n}].concat(1); ${effect}`,
+      ];
+    });
+    using directory = tempDir("bun-static-prebuilt", {
+      ...Object.fromEntries(files),
+      "fails.js": `import "./m150.js"; throw new Error("once " + process.env.COLOR);`,
+      "first.js": `import "./fails.js"; console.log("never");`,
+      "second.js": `import "./fails.js"; console.log("never");`,
+      "main.js": `
+        const all = [${["first", "second", ...files.map(() => `m${below(200)}`)].map(name => `() => import("./${name}.js")`)}];
+        for (const load of process.env.COLOR ? all : all.reverse()) console.log(await load().then(m => m.x, error => error.message));`,
+    });
+    await build(directory, ...SEALED);
+    await agrees(directory);
+  });
+
+  test("first reads, first stores and copies of dictionaries", async () => {
+    using directory = tempDir("bun-static-prebuilt", {
+      "main.js": `
+        let seed = process.env.COLOR ? 1 : 2, log = [];
+        const below = n => (seed = (seed * 48271) % 2147483647) % n, pick = list => list[below(list.length)];
+        const NAMES = ["qa", "qb", "qc", "qd", "toString", "constructor", "length", "lastIndex", "7", Symbol("s")];
+        const key = () => (below(3) ? pick(NAMES) : "q" + String.fromCharCode(97 + below(12)));
+        const show = x => (typeof x === "function" ? "f" : String(x));
+        const list = o => Reflect.ownKeys(o).filter(k => /^(q|7|Symbol)/.test(String(k))).map(k => String(k) + show(o[k]));
+        class Point { #hidden = 1; qa = 2; qd() {} static peek(o) { return o.#hidden++; } }
+        const trap = new Proxy({}, { get: (_, k) => (k === "qb" ? "trapped" : undefined) });
+        const MAKERS = [() => ({}), () => ({ qa: 1, qb: 2 }), () => new Point(), () => Object.create(null), () => Object.create(trap), () => ({ ["q" + seed]: 0 })];
+        const pool = MAKERS.map(make => make()), keep = o => list((pool[below(pool.length)] = o));
+        const OPS = [
+          o => [o.qa, o.qb, o.qc, o.qd, o.toString].map(show),
+          (o, k) => show(o[k]) + (k in o),
+          (o, k) => { for (let n = 0; n < 150; n++) o[k]; },
+          (o, k) => (o[k] = seed), (o, k) => (o[k] = seed), o => (o.qc = seed), (o, k) => delete o[k],
+          (o, k) => !Object.defineProperty(o, k, { enumerable: !below(2), configurable: true, ...pick([{ value: seed }, { get: () => "got" }]) }),
+          o => keep({ ...o }), o => list({ qc: 0, ...o, qa: 1 }), ({ qa, 7: _, ...rest }) => list(rest),
+          o => { const seen = []; for (const k in (o = { ...o })) seen.push(k), delete o[key()]; return seen; },
+          o => keep(below(2) ? Object.create(o) : pick(MAKERS)()),
+          o => below(4) || !Object.setPrototypeOf(o, pick([null, trap, Object.prototype])),
+          o => below(9) || !Object.freeze(o), Point.peek,
+          (o, k) => { if (/^q/.test(String(k))) below(2) ? (process.env[k] = "" + seed) : delete process.env[k]; },
+          (o, k) => show(process.env[k]) + process.env.qa + list({ ...process.env }).sort(),
+        ];
+        for (let n = 1; n <= 60000; n++) {
+          try { log.push(pick(OPS)(pick(pool), key())); } catch (error) { log.push(error.name); }
+          if (n % 10 === 0) console.log(log.splice(0).join(" "));
+        }
+        export {};`,
+    });
+    await build(directory, ...SEALED);
+    await agrees(directory);
+  });
+
+  test("what depends on the process is left", async () => {
+    using directory = tempDir("bun-static-prebuilt", {
+      "main.js": `
+        globalThis.late = "set by main";
+        globalThis.fetch = function guarded() {};
+        require("./state.js").bump();
+        const { random, uuid, now, ...rest } = require("./values.js");
+        if (process.argv[2]) console.log(JSON.stringify([random, uuid, now]));
+        else console.log(rest, await rest.promise, rest.pattern.exec("x4y")[0], new rest.Derived().size, rest.keyed[rest.symbol]);
+        try { require("./throws.js"); } catch (error) { process.argv[2] || console.log(error.message); }
+        if (process.argv[9]) require("./unused.js");`,
+      "state.js": `
+        export let count = 0;
+        export const bump = () => ++count;
+        export const registry = new Set();
+        export const register = name => registry.add(name).size;`,
+      "unused.js": `import { register } from "./state.js"; export const other = register("unused"); console.log("never");`,
+      "throws.js": `export const broken = JSON.parse("[1]").map(n => { throw new Error("thrown " + n); });`,
+      "values.js": `
+        import { existsSync } from "node:fs";
+        import { homedir } from "node:os";
+        import { resolve } from "node:path";
+        import { env } from "node:process";
+        import { count, register, registry } from "./state.js";
+        export const squares = Array.from({ length: 5 }, (_, n) => n * n);
+        export const pattern = new RegExp(squares.join("|"));
+        export const matched = pattern.test("9");
+        export const symbol = Symbol(squares.join());
+        export const keyed = { [symbol]: 2n ** BigInt(squares[4] * 5), bytes: Uint8Array.from(squares) };
+        export const Derived = (Base => class extends Base {})(Map);
+        export const color = process.env.COLOR;
+        export const imported = env.COLOR;
+        export const ofBun = Bun.env.COLOR;
+        export const caught = (() => { try { return process.env.COLOR; } catch { return "caught"; } })();
+        export const derived = [squares[1], color].join();
+        export const hour = new Date(0).getHours();
+        export const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+        export const places = [existsSync("/proc"), homedir(), resolve("x")];
+        export const random = Math.random(), uuid = crypto.randomUUID(), now = Date.now();
+        export const fromGlobal = [globalThis.late].join(), fromName = typeof late;
+        export const captured = [fetch].map(f => f.name);
+        export const counted = [count].join();
+        export const sizeBefore = [...registry].length, id = register("values"), sizeAfter = [...registry].length;
+        export const promise = Promise.resolve(1).then(n => n + 1);
+        export const marked = (() => { "use run time"; return squares.slice(1); })();
+        export const filled = squares.slice(0, 1);
+        filled.push(color);
+        export const copy = filled.slice();`,
+    });
+    await build(directory, ...SEALED);
+    await agrees(directory);
+    const reasons = await left(directory);
+    expect(reasons).toMatchObject({
+      color: "uses process, which is set at run time",
+      derived: "uses color, which is set at run time",
+      counted: "uses count, which is set at run time",
+      promise: "queues a job",
+      marked: "uses <directive>, which is set at run time",
+      copy: "follows a statement that is left",
+    });
+    expect(["squares", "pattern", "matched", "symbol", "keyed", "Derived"].filter(name => reasons[name])).toEqual([]);
+    const [first, second] = [
+      await run([join(`${directory}`, "main"), "1"]),
+      await run([join(`${directory}`, "main"), "1"]),
+    ];
+    expect(new Set([first, second].flatMap(({ stdout }) => JSON.parse(stdout))).size).toBe(6);
+  });
+
+  test("what uses the object of a store that is left waits for it", async () => {
+    using directory = tempDir("bun-static-prebuilt", {
+      "main.js": `
+        import { ofMain } from "./owner.js";
+        ofMain.color = process.env.COLOR;
+        if (process.argv[9]) require("./unrelated.js");
+        console.log({ ...require("./reader.js") }, { ...require("./unrelated.js") }, { ...require("./early.js") });`,
+      "owner.js": `
+        export const ofMain = {}, cfg = { port: 1 }, inner = {}, outer = { inner, other: {} }, { other } = outer;
+        export const list = [], given = {}, returned = {}, tools = { check() {} }, own = { ...cfg };
+        export const add = name => list.push(name), fill = o => (o.color = process.env.COLOR), get = () => returned;`,
+      "early.js": `import { cfg } from "./owner.js"; export const before = { ...cfg };`,
+      "writer.js": `
+        import "./early.js";
+        import { add, cfg, fill, get, given, outer, tools } from "./owner.js";
+        export class A { options = A.defaults; }
+        export const added = add(process.env.COLOR);
+        tools.check();
+        A.defaults = {};
+        if (process.env.COLOR) cfg.port = 2;
+        Object.assign(outer.inner, { color: process.env.COLOR });
+        fill(given);
+        get().color = process.env.COLOR;`,
+      "unrelated.js": `import { cfg } from "./owner.js"; export const late = { ...cfg };`,
+      "reader.js": `
+        import * as o from "./owner.js";
+        import { A } from "./writer.js";
+        export const a = { ...o.ofMain }, b = { ...o.cfg }, c = { ...o.inner }, d = [...o.list], e = new A().options;
+        export const f = { ...o.given }, g = { ...o.returned }, beside = { ...o.other }, checked = Object.keys(o.tools);
+        const ports = [], append = (to, x) => to.push(x);
+        export const count = append(ports, b.port), all = [...ports], { own } = { own: o.own };`,
+    });
+    await build(directory, ...SEALED, "--with", "records");
+    await agrees(directory);
+    // A store through one field of a record counts for all of them.
+    await build(directory, ...SEALED);
+    await agrees(directory);
+    const reasons = await left(directory);
+    expect(reasons).toMatchObject({ b: "uses cfg, which a statement that is left may change" });
+    expect(reasons).not.toContainAnyKeys(["own", "before", "beside", "checked"]);
+  });
+
+  test("it waits for a store wherever a run enters their cycle", async () => {
+    using directory = tempDir("bun-static-prebuilt", {
+      "main.js": `console.log(require("./reader.js").copy);`,
+      "owner.js": `export const cfg = {};`,
+      "writer.js": `import { cfg } from "./owner.js"; import "./reader.js"; cfg.color = process.env.COLOR;`,
+      "reader.js": `import { cfg } from "./owner.js"; import "./writer.js"; export const copy = { ...cfg };`,
+    });
+    await build(directory, ...SEALED);
+    await agrees(directory);
+  });
+
+  test("verifying finds a change by a declaration that is left", async () => {
+    using directory = tempDir("bun-static-prebuilt", {
+      "main.js": `console.log({ ...require("./user.js") });`,
+      "user.js": `
+        import { names, size, read } from "./names.js";
+        export const copy = [...names], both = [size, read()].join();`,
+      "names.js": `
+        export const names = "a b".split(" ");
+        const add = (list, name) => Reflect.apply(list.push, list, [name]);
+        export const added = add(names, process.env.COLOR);
+        export const size = names.join();
+        export const read = (list => () => list.length)(names);`,
+    });
+    await build(directory, ...SEALED);
+    expect(await run([join(`${directory}`, "main")])).toMatchObject({ exitCode: 0 });
+    await build(directory, ...SEALED, "--verify-prebuilt");
+    expect(await run([join(`${directory}`, "main")])).toMatchObject({
+      stderr: "fatal: size had another value during the build\n",
+      exitCode: 70,
+    });
+  });
+
+  test("a module that is not loaded changes no built-in", async () => {
+    using directory = tempDir("bun-static-prebuilt", {
+      "main.js": `
+        import fs from "node:fs";
+        import children from "node:child_process";
+        import Emitter from "node:events";
+        if (process.env.COLOR) require("./patches.js");
+        console.log(Error.stackTraceLimit, fs.existsSync.name, children.spawn.name, Bun.extra, globalThis.extra, new Emitter().extra);`,
+      "patches.js": `
+        import fs from "node:fs";
+        import children from "node:child_process";
+        import Emitter from "node:events";
+        const put = (o, key, value) => void (o[key] = value);
+        export const limit = put(Error, "stackTraceLimit", 7);
+        export const ofFiles = put(fs, "existsSync", put), ofChildren = put(children, "spawn", put);
+        export const ofBun = put(Bun, "extra", 1), ofAll = put(Function("return this")(), "extra", 2);
+        export const inherited = put(Emitter.prototype, "extra", 3);`,
+    });
+    await build(directory, ...SEALED);
+    await agrees(directory);
+    expect(await left(directory)).toMatchObject({ limit: "changes a built-in" });
+  });
+
+  test("a module that is not loaded changes nothing else", async () => {
+    using directory = tempDir("bun-static-prebuilt", {
+      "main.js": `
+        import Emitter from "node:events";
+        import fs from "node:fs";
+        import util from "node:util";
+        if (process.env.COLOR) (require("./changes.js"), require("./members.js"));
+        if (process.argv[9]) require("./queues.js");
+        const v = require("./values.js");
+        console.log(performance.getEntriesByName("mark").length);
+        console.log(Object.isFrozen(v.frozen), "valueOf" in v.orphan, Object.keys(v.hidden), v.renamed, v.pattern.lastIndex, v.heir.x);
+        console.log(new Uint8Array(v.buffer), v.aliased, v.count(), new v.Old().x, new v.Modern().x, v.storage.getStore(), require("./plain.js").plain.x);
+        console.log(util.inspect.defaultOptions.depth, fs.constants.x, Response.prototype.x, Object.isFrozen(Promise), WeakRef.x, Emitter.defaultMaxListeners);`,
+      "plain.js": `export function plain() {}`,
+      "members.js": `import { plain } from "./plain.js"; plain.x = 1;`,
+      "values.js": `
+        import { AsyncLocalStorage } from "node:async_hooks";
+        export const frozen = { a: 1 }, orphan = {}, hidden = { a: 1 }, renamed = { a: 1 }, pattern = /a/g, aliased = {};
+        export const heir = Object.create({}), buffer = new ArrayBuffer(1), storage = new AsyncLocalStorage();
+        export function count() { return (count.calls = (count.calls ?? 0) + 1); }
+        export function Old() {}
+        export class Modern {}`,
+      "queues.js": `
+        import { setImmediate } from "node:timers";
+        import { storage } from "./values.js";
+        export const rejected = Promise.reject(1), soon = setImmediate(() => console.log("soon")), entered = storage.enterWith(1);`,
+      "changes.js": `
+        import { setMaxListeners } from "node:events";
+        import { constants } from "node:fs";
+        import { inspect } from "node:util";
+        import * as v from "./values.js";
+        const put = (o, key = "x") => void (o[key] = 1);
+        export const a = Object.freeze(v.frozen), b = Object.setPrototypeOf(v.orphan, null);
+        export const c = Object.defineProperty(v.hidden, "a", { enumerable: false }), d = (delete v.renamed.a, put(v.renamed));
+        export const e = v.pattern.test("a"), f = put(Object.getPrototypeOf(v.heir)), g = new Uint8Array(v.buffer).fill(1);
+        export const alias = [v.aliased].at(0), h = put(alias), i = v.count(), j = put(v.Old.prototype), k = put(v.Modern.prototype);
+        export const l = put(inspect.defaultOptions, "depth"), m = put(constants), n = put(Response.prototype);
+        export const o = Object.freeze(Promise), p = Object.setPrototypeOf(WeakRef, { x: 1 }), q = setMaxListeners(3);
+        export const r = performance.mark("mark", { startTime: 1 });`,
+    });
+    await build(directory, ...SEALED);
+    await agrees(directory);
+  });
+
+  test("they see built-ins as they are, and keep their order", async () => {
+    using directory = tempDir("bun-static-prebuilt", {
+      "main.js": `
+        import children from "node:child_process";
+        import Emitter from "node:events";
+        import fs from "node:fs";
+        function wrapper() {}
+        fs.readFile = fs.promises.stat = children.exec = ArrayBuffer.isView = globalThis.Headers = wrapper;
+        console.log({ ...require("./values.js") }, Emitter.defaultMaxListeners);`,
+      "values.js": `
+        import { EventEmitter } from "node:events";
+        import fs, { promises } from "node:fs";
+        import { join } from "node:path";
+        export const limit = new EventEmitter().getMaxListeners(), joined = join("a", "b");
+        export const a = fs.readFile.name, b = promises.stat.name, c = require("node:child_process").exec.name;
+        export const d = ArrayBuffer.isView.name, e = Headers.name;
+        const list = "a".split(""), lazy = [];
+        export const before = [process.env.COLOR, list.length, lazy.length].join();
+        export const pushed = list.push(1), pushedToo = lazy.push(1);`,
+    });
+    await build(directory, ...SEALED);
+    await agrees(directory);
+    expect(await left(directory)).not.toContainAnyKeys(["limit", "joined"]);
+  });
+
+  test("verifying compares keys", async () => {
+    using directory = tempDir("bun-static-prebuilt", {
+      "main.js": `Reflect.get(require("./names.js"), "names")[0] = "b"; console.log(require("./late.js").keyed);`,
+      "names.js": `export const names = "a".split("");`,
+      "late.js": `import { names } from "./names.js"; export const keyed = { [names[0]]: 1 };`,
+    });
+    await build(directory, ...SEALED, "--verify-prebuilt");
+    expect(await run([join(`${directory}`, "main")])).toMatchObject({
+      stderr: "fatal: keyed had another value during the build\n",
+      exitCode: 70,
+    });
+  });
+
+  test("their objects change, grow and die", async () => {
+    using directory = tempDir("bun-static-prebuilt", {
+      "main.js": `
+        const { box, weak } = require("./data.js");
+        let sum = 0;
+        for (let round = 0; round < 40; round++) {
+          for (let n = 0; n < 20000; n++) {
+            const cycle = { n, old: box.items[n % box.items.length] };
+            weak.set((cycle.self = cycle), [cycle]);
+            if (n % 500 === 0) ((cycle.old["k" + round] = cycle), box.map.set(round + " " + n, cycle), box.numbers.push(n));
+          }
+          sum += box.items.splice(0, 400).reduce((a, item) => a + weak.get(item) + (item.k0?.self.n ?? 0), 0);
+          box.text += round;
+          box.bytes = new Uint8Array(box.bytes.length);
+          sum += box.bytes.indexOf(7);
+          Bun.gc(true);
+        }
+        console.log(sum, box.map.size, box.numbers.length, box.text.length, new Response("x").status);`,
+      "data.js": `
+        export const box = {
+          items: Array.from({ length: 20000 }, (_, n) => ({ n, name: "item " + n })),
+          numbers: Array(30000).fill(1),
+          map: new Map("abc".split("").entries()),
+          text: "x".repeat(100000),
+          bytes: new Uint8Array(200000).fill(7),
+        };
+        export const weak = new WeakMap(box.items.map(item => [item, item.n]));`,
+    });
+    await build(directory, ...SEALED);
+    await agrees(directory);
+    expect(Object.keys(await left(directory))).not.toContain("weak");
+  });
+
+  test("verifying finds a declaration that reads what a function has changed", async () => {
+    using directory = tempDir("bun-static-prebuilt", {
+      "main.js": `require("./settings.js").load(); console.log(require("./late.js").label);`,
+      "settings.js": `
+        export const settings = new Map("a".split("").entries());
+        export function load() { if (process.env.COLOR) Reflect.apply(settings.set, settings, ["color", process.env.COLOR]); }`,
+      "late.js": `import { settings } from "./settings.js"; export const label = settings.get("color") ?? "none";`,
+    });
+    await build(directory, ...SEALED, "--verify-prebuilt");
+    expect(await run([join(`${directory}`, "main")])).toEqual({ stdout: "none\n", stderr: "", exitCode: 0 });
+    expect(await run([join(`${directory}`, "main")], { COLOR: "red" })).toEqual({
+      stdout: "",
+      stderr: "fatal: label had another value during the build\n",
+      exitCode: 70,
+    });
+
+    // A recording verifies too, and a build with its profile leaves that declaration.
+    const [profile, saved] = [`${directory}/profile`, `${directory}/saved`];
+    for (const flags of [
+      ["--record", profile],
+      ["--profile", profile, "--save-profile", saved],
+      ["--profile", saved],
+    ]) {
+      await build(directory, ...SEALED, ...flags);
+      await agrees(directory);
+    }
+    expect(await left(directory)).toMatchObject({
+      label: "sets label, which had another value in a run of the profile",
+    });
+  });
+});
+
+test.concurrent.skipIf(!hasTier)("patterns that the profile has seen being made", async () => {
+  using directory = tempDir("bun-static-prebuilt", {
+    "main.js": String.raw`
+      const texts = ["a/b A/B a\nb", "\u212ak ss\u017f \u{10400}\u{10428} \u00df\u1e9e i\u0130", "x".repeat(300)];
+      const sources = ["a/b", "a/c", "a\nb", "(?<first>\\S)\\k<first>", "(?=(\\S+))\\1 ", "(x)".repeat(200) + "\\200", "(?:(x)?)*".repeat(40), "", "("];
+      for (const source of sources)
+        for (const flags of ["g", "ig", "ugi", "gg", ...(process.env.COLOR ? ["gi", "gm", "dg"] : [])])
+          try {
+            const pattern = new RegExp(source, flags);
+            console.log(JSON.stringify([pattern.source, pattern.flags, texts.map(text => [...text.matchAll(pattern)].map(m => [m.index, ...m, m.groups]))]));
+          } catch (error) {
+            console.log(error.name);
+          }`,
+  });
+  const profile = join(`${directory}`, "profile");
+  await build(directory, "--record", profile);
+  await run([join(`${directory}`, "main")]);
+  expect(await Bun.file(profile + ".patterns").text()).toContain('"gi/a/b"\n');
+  await build(directory, "--profile", profile, "--check");
+  await agrees(directory);
+});

@@ -1159,6 +1159,9 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             crate::cli::startup_options::reject_unusable_bunfig_settings(ctx, None);
         }
 
+        if let Some(directory) = super::static_tier::working_directory() {
+            ctx.args.absolute_working_dir = Some(directory.into());
+        }
         let options = bun_jsc::virtual_machine::Options {
             args: ctx.args.clone(),
             argv: std::mem::take(&mut ctx.passthrough).leak(),

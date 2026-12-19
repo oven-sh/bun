@@ -1,0 +1,168 @@
+// The lines of a function as blocks, for optimize.ts.
+
+import { reversePostorder } from "../ssa";
+import type { Known, Version } from "./optimize";
+import { Value } from "./values";
+
+/** A variable, or the result of a line, which needs one too once that has been copied. */
+export class Cell {
+  kind = "";
+  known?: Known = undefined;
+  /** The last block that reads it. For a line, its own does not count. */
+  lastUse = -1;
+  sets = 0;
+  /** In the output, once something there reads it. */
+  variable = -1;
+  visit = 0;
+}
+export class Line extends Cell {
+  args: Line[] = [];
+  /** The words before and after its operands. */
+  head = "";
+  tail = "";
+  /** A heap, a callee or a weight. */
+  number = 0;
+  cell?: Cell = undefined;
+  /** In the latest copy of its block. */
+  value?: Value = undefined;
+  since?: Version = undefined;
+  constructor(
+    public op: string,
+    public block: Block,
+  ) {
+    super();
+  }
+}
+export class Block {
+  order = -1;
+  /** Without constants. */
+  lines: Line[] = [];
+  succs: Block[] = [];
+  preds: Block[] = [];
+  /** The successor that is rare, or -1. */
+  rare = -1;
+  weight = -1;
+  /** Roughly in instructions. */
+  size = 0;
+  isPure = true;
+  /** Of the head of a loop: what that sets. A coroutine also enters loops in the middle. */
+  loop?: { cells: Set<Cell>; hasOneEntry: boolean; head?: Version } = undefined;
+  arrivals: Version[] = [];
+  /** Whether the likely ways get a copy of it for themselves. */
+  isSplit = false;
+  visit = -1;
+}
+
+const SIZE_OF_CALL = 6;
+
+/** In reverse postorder. */
+export function blocksOf(texts: string[], constant: (kind: string, text: string) => Value) {
+  const [lines, labels, cells]: [Line[], Block[], Cell[]] = [[], [], []];
+  let [block, text, at] = [undefined as never as Block, "", 0];
+  function word() {
+    const from = at;
+    at = text.indexOf(" ", at) + 1 || text.length + 1;
+    return text.slice(from, at - 1);
+  }
+  /** A dash alone is -0. */
+  function number() {
+    let n = 0;
+    const isNegative = text.charCodeAt(at) === 45 && ++at;
+    for (let code; at++ < text.length && (code = text.charCodeAt(at - 1)) !== 32;) n = 10 * n + code - 48;
+    return isNegative ? -n : n;
+  }
+  function successor() {
+    const label = number();
+    if (label < 0) block.rare = block.succs.length;
+    if (label) block.succs.push((labels[Math.abs(label)] ??= new Block()));
+  }
+  // Line 0 has no value, and stands for an operand that is left out.
+  function operands(line: Line, count = Infinity) {
+    while (count-- && at < text.length) line.args.push(lines[number()]);
+  }
+  for (text of texts) {
+    at = 0;
+    const line = new Line(word(), block);
+    lines.push(line);
+    switch (line.op) {
+      case "Block":
+        block = labels[number()] ??= new Block();
+        continue;
+      case "Parameters":
+        for (let n = 0; word(); n++) (cells[n] = new Cell()).variable = n;
+        Object.assign(lines[0], { op: "Const", value: new Value("-", "") });
+        continue;
+      case "Const":
+        line.value = constant(word(), word());
+        continue;
+      case "Mark":
+        block.weight = number();
+        continue;
+      case "Get":
+        line.kind = word();
+        (line.cell = cells[number()] ??= new Cell()).kind = line.kind;
+        break;
+      case "Set":
+        operands(line, 1);
+        (line.cell = cells[number()] ??= new Cell()).sets++;
+        break;
+      case "Slot":
+      case "Frame":
+        [line.kind, line.head, block.isPure] = ["i", text, false];
+        break;
+      case "Invoke":
+        [line.kind, line.number, block.isPure] = [word(), number(), false];
+        line.head = (number(), text.slice(0, at - 1));
+        (successor(), successor(), operands(line));
+        block.size += SIZE_OF_CALL;
+        break;
+      case "Jump":
+        successor();
+        break;
+      case "Branch":
+        (operands(line, 1), successor(), successor(), block.size++);
+        break;
+      case "Switch":
+        for (operands(line, 1), successor(); at < text.length; successor()) line.tail += " " + word();
+        block.isPure = false;
+        break;
+      default: {
+        const stores = line.op.startsWith("Store");
+        block.size++;
+        if (!stores && !line.op.startsWith("Load")) operands(line);
+        else {
+          line.kind = line.op === "Load" ? word() : "w";
+          [line.op, line.head, block.isPure] = [stores ? "Store" : "Load", text.slice(0, at - 1), false];
+          operands(line, stores ? 2 : 1);
+          line.tail = text.slice(at - 1);
+          line.number = (number(), number());
+        }
+      }
+    }
+    block.lines.push(line);
+  }
+
+  const blocks = reversePostorder(labels[0] as never) as never as Block[];
+  blocks.forEach((b, order) => {
+    b.order = order;
+    for (const to of b.succs) to.preds.push(b);
+    for (const { op, cell, args } of b.lines) {
+      if (op === "Get") cell!.lastUse = order;
+      for (const operand of args) if (operand.block !== b) operand.lastUse = order;
+    }
+  });
+  for (const head of blocks) if (head.preds.some(b => b.order >= head.order)) findLoop(head);
+  return blocks;
+}
+
+function findLoop(head: Block) {
+  const loop = (head.loop = { cells: new Set<Cell>(), hasOneEntry: true as boolean });
+  const pending = head.preds.filter(b => b.order >= head.order);
+  for (let b; (b = pending.pop());) {
+    if (b.order < head.order) return void (loop.hasOneEntry = false);
+    if (b.visit === head.order) continue;
+    b.visit = head.order;
+    for (const { op, cell } of b.lines) if (op === "Set") loop.cells.add(cell!);
+    if (b !== head) for (const from of b.preds) pending.push(from);
+  }
+}

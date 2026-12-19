@@ -42,6 +42,8 @@ export const TranspilerOptions = b.dictionary(
     replMode: flag,
     minify: TranspilerMinify.emptyStringAsNull,
     sourcemap: TranspilerSourcemap.nullable,
+    // Internal, for packages/bun-static: `transformSync` ends its output with a source map.
+    staticTierSourceMap: flag,
     packages: b.string.utf8.nullable,
     treeShaking: flag,
     trimUnusedImports: flag,

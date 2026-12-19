@@ -2625,6 +2625,38 @@ test.concurrent("keeps dependencies bundled inside a file: dependency", async ()
   expect(existsSync(inner)).toBeTrue();
 });
 
+// The registry does not have `unpublished-bundled`. The copy in the folder is the only one.
+test.concurrent.each(linkers)("%s: keeps a bundled dependency that the registry does not have", async linker => {
+  const { packageDir: dir, packageJson } = await registry.createTestDir({ bunfigOpts: { linker } });
+  await Promise.all([
+    write(packageJson, JSON.stringify({ name: "foo", dependencies: { local: "file:./local" } })),
+    write(
+      join(dir, "local", "package.json"),
+      JSON.stringify({
+        name: "local",
+        version: "1.0.0",
+        dependencies: { "unpublished-bundled": "1.0.0" },
+        bundleDependencies: ["unpublished-bundled"],
+      }),
+    ),
+    write(
+      join(dir, "local", "node_modules", "unpublished-bundled", "package.json"),
+      JSON.stringify({ name: "unpublished-bundled", version: "1.0.0" }),
+    ),
+  ]);
+  await runBunInstall(installEnv(dir), dir);
+  const local = linker === "hoisted" ? "node_modules/local" : "node_modules/.bun/local@file+local";
+  const inner = join(dir, local, "node_modules", "unpublished-bundled", "package.json");
+  expect(await file(inner).json()).toEqual({ name: "unpublished-bundled", version: "1.0.0" });
+  const junk = plant(dir, "node_modules/junk");
+
+  const { stdout, exitCode } = await prune(dir);
+  expect(out(stdout)).toContain("- junk\n1 package removed");
+  expect(exitCode).toBe(0);
+  expect(existsSync(junk)).toBeFalse();
+  expect(await file(inner).json()).toEqual({ name: "unpublished-bundled", version: "1.0.0" });
+});
+
 // pnpm#13676
 test.concurrent(
   "hoisted: a nested copy is kept while the root copy is still the old version and removed once bun install replaced it",

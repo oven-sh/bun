@@ -290,7 +290,7 @@ impl Config {
                     )
                 });
                 if let Some(parsed_tsconfig) = parsed {
-                    self.tsconfig = Some(parsed_tsconfig);
+                    self.tsconfig = Some(parsed_tsconfig.alone(&self.log));
                 }
             }
         }

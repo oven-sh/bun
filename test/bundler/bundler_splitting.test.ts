@@ -910,6 +910,90 @@ describe("bundler", () => {
     ],
   });
 
+  // Nothing renames a cross-chunk binding that an entry chunk would export
+  // beside an export name of its entry point, so such a chunk must not exist.
+  // b.js reads `foo` off the exports object of d.js: that object must be in a
+  // shared chunk, not in the chunk of a.js (where #18008 put it), and a.js
+  // exports its own names only.
+  for (const minifyIdentifiers of [false, true]) {
+    const suffix = minifyIdentifiers ? "Minified" : "";
+    const barrel = {
+      "/pkg/d.js": `export * from './c.cjs'`,
+      "/pkg/c.cjs": `module.exports['f' + 'oo'] = 123`,
+      "/pkg/package.json": `{ "name": "pkg", "sideEffects": false }`,
+    };
+    const expectExportsObjectInSharedChunk = (api: BundlerTestBundleAPI) => {
+      if (minifyIdentifiers) return;
+      api.expectFile("/out/a.js").not.toContain("var exports_d");
+      expect(jsFilesIn(api).filter(f => api.readFile("/out/" + f).includes("var exports_d = {}"))).toHaveLength(1);
+    };
+
+    itBundled(`splitting/EntryExportNamesAreNotJoinedByCrossChunkExports${suffix}`, {
+      files: {
+        "/a.js": /* js */ `
+          import * as ns from './pkg/d.js'
+          const own = ns
+          export { own as exports_d, own as helper, ${oneLetterNames.map(name => `own as ${name}`).join(", ")} }
+        `,
+        "/b.js": /* js */ `
+          import { foo } from './pkg/d.js'
+          import { helper } from './shared.js'
+          console.log(foo, helper()${minifyIdentifiers ? "" : ", helper.name"})
+        `,
+        "/c.js": /* js */ `
+          import { helper } from './shared.js'
+          console.log(helper())
+        `,
+        "/shared.js": `export function helper() { return 'shared' }`,
+        ...barrel,
+        "/run.js": /* js */ `
+          const a = await import('./out/a.js')
+          console.log(Object.keys(a).join(), a.exports_d.foo, a.helper.foo, a.s.foo, a.$.foo)
+        `,
+      },
+      entryPoints: ["/a.js", "/b.js", "/c.js"],
+      splitting: true,
+      minifyIdentifiers,
+      outdir: "/out",
+      format: "esm",
+      onAfterBundle: expectExportsObjectInSharedChunk,
+      run: [
+        { file: "/out/b.js", stdout: minifyIdentifiers ? "123 shared" : "123 shared helper" },
+        { file: "/out/c.js", stdout: "shared" },
+        { file: "/run.js", stdout: [...oneLetterNames, "exports_d", "helper"].sort().join() + " 123 123 123 123" },
+      ],
+    });
+
+    // The same, but every export of a.js is the exports object itself.
+    itBundled(`splitting/EntryExportOfBindingAnotherChunkImports${suffix}`, {
+      files: {
+        "/a.js": /* js */ `
+          import * as ns from './pkg/d.js'
+          export { ns as exports_d, ${oneLetterNames.map(name => `ns as ${name}`).join(", ")} }
+        `,
+        "/b.js": /* js */ `
+          import { foo } from './pkg/d.js'
+          console.log(foo)
+        `,
+        ...barrel,
+        "/run.js": /* js */ `
+          const a = await import('./out/a.js')
+          console.log(Object.keys(a).join(), a.exports_d.foo, a.s.foo)
+        `,
+      },
+      entryPoints: ["/a.js", "/b.js"],
+      splitting: true,
+      minifyIdentifiers,
+      outdir: "/out",
+      format: "esm",
+      onAfterBundle: expectExportsObjectInSharedChunk,
+      run: [
+        { file: "/out/b.js", stdout: "123" },
+        { file: "/run.js", stdout: [...oneLetterNames, "exports_d"].sort().join() + " 123 123" },
+      ],
+    });
+  }
+
   // Direct eval keeps every name in its scope chain as written — including a
   // CommonJS-wrapped file's top level — so the bundle-wide namer must route
   // around those names, and the shared bindings such a file declares fall

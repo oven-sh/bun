@@ -1431,6 +1431,84 @@ console.log("survived", require("./late.js"));`,
       delete require.cache["util/types"];
     }
   });
+  describe("a CommonJS file requires a built-in module by the name that it spells", () => {
+    const main = load => `
+      const Module = require("node:module");
+      const show = (name, value) => console.log(name, JSON.stringify(value));
+      async function run() {
+        const seen = [];
+        const { require: originalRequire } = Module.prototype;
+        Module.prototype.require = function (id) {
+          if (this.filename.endsWith("file.cjs")) seen.push("require " + id);
+          return originalRequire.apply(this, arguments);
+        };
+        const { _resolveFilename: originalResolve } = Module;
+        Module._resolveFilename = function (id, parent) {
+          if (parent?.filename?.endsWith("file.cjs")) seen.push("resolve " + id);
+          return originalResolve.apply(this, arguments);
+        };
+        const file = ${load};
+        file.load();
+        Module.prototype.require = originalRequire;
+        Module._resolveFilename = originalResolve;
+        show("hooks:", [...new Set(seen)]);
+        show("require.resolve:", file.resolve());
+        show("text:", file.load.toString().match(/require\\((.*?)\\)/)[1]);
+        require.cache["fs"] = { exports: "stored", loaded: true };
+        show("require.cache:", [file.load(), file.loadWithPrefix() === "stored"]);
+      }
+      run();
+    `;
+    const files = {
+      "require.cjs": main(`require("./file.cjs")`),
+      "import.cjs": main(`(await import("./file.cjs")).default`),
+      "file.cjs": `
+        exports.load = () => require("fs");
+        exports.loadWithPrefix = () => require("node:fs");
+        exports.resolve = () => [require.resolve("fs"), require.resolve("node:fs")];
+        // ${Buffer.alloc(64 * 1024, "x")}
+      `,
+    };
+    const expected = [
+      `hooks: ["require fs","resolve fs"]`,
+      `require.resolve: ["fs","node:fs"]`,
+      `text: "\\"fs\\""`,
+      `require.cache: ["stored",false]`,
+      "",
+    ].join("\n");
+
+    async function runFile(dir, file, cache) {
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), file],
+        cwd: String(dir),
+        env: {
+          ...bunEnv,
+          BUN_RUNTIME_TRANSPILER_CACHE_PATH: cache ? path.join(String(dir), "cache") : "0",
+          BUN_DEBUG_ENABLE_RESTORE_FROM_TRANSPILER_CACHE: "1",
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { stdout, stderr, exitCode };
+    }
+
+    test.each(["require.cjs", "import.cjs"])("%s", async file => {
+      using dir = tempDir("spelling-of-a-built-in-module", files);
+      expect(await runFile(dir, file, false)).toEqual({ stdout: expected, stderr: "", exitCode: 0 });
+    });
+
+    test.each([
+      ["require.cjs", "import.cjs"],
+      ["import.cjs", "require.cjs"],
+    ])("%s, then %s from the transpiler's cache", async (first, second) => {
+      using dir = tempDir("cached-spelling-of-a-built-in-module", files);
+      expect(await runFile(dir, first, true)).toEqual({ stdout: expected, stderr: "", exitCode: 0 });
+      expect(fs.readdirSync(path.join(String(dir), "cache"))).toHaveLength(1);
+      expect(await runFile(dir, second, true)).toEqual({ stdout: expected, stderr: "", exitCode: 0 });
+    });
+  });
+
   // https://github.com/oven-sh/bun/issues/40551
   test("require.cache does not expose builtins from the ESM registry", () => {
     // `fs` and `bun:sqlite` are ESM-imported at the top of this file, so the

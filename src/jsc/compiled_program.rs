@@ -31,7 +31,6 @@ struct Bytes {
 
 type PathCallback<'a> = dyn FnMut(&[u8]) -> bool + 'a;
 type CountedFileCallback<'a> = dyn FnMut(&[u8], &[u64]) + 'a;
-type FirstLoadCallback<'a> = dyn FnMut(&[u8], bool) + 'a;
 
 #[repr(C)]
 struct ImageFileArgument {
@@ -76,17 +75,6 @@ unsafe extern "C" {
         vm: &crate::VM,
         context: &mut &mut CountedFileCallback<'_>,
         each: extern "C" fn(&mut &mut CountedFileCallback<'_>, FfiSlice<'_>, FfiSlice<'_, u64>),
-    );
-    #[expect(improper_ctypes, reason = "C++ only passes `context` back to `each`")]
-    fn Bun__AOT__forEachFirstLoad(
-        vm: &crate::VM,
-        context: &mut &mut FirstLoadCallback<'_>,
-        each: extern "C" fn(&mut &mut FirstLoadCallback<'_>, FfiSlice<'_>, bool),
-    );
-    safe fn Bun__AOT__noteFirstLoadInEarlierProcess(
-        global: &JSGlobalObject,
-        path: FfiSlice<'_>,
-        was_synchronous: bool,
     );
     safe fn Bun__AOT__errorIfCodeOutsideImageIsRefused(
         global: &JSGlobalObject,
@@ -518,35 +506,6 @@ pub fn for_each_counted_file(global: &JSGlobalObject, mut each: &mut CountedFile
     }
     // SAFETY: the VM is that of this thread, and the call does not store `each`.
     unsafe { Bun__AOT__forEachCountedFile(global.vm(), &mut each, call) };
-}
-
-/// `Bun__AOT__isLoadedSynchronously`: the first load of a CommonJS file decides for every realm of the process, as the text that
-/// `bun test --isolate` keeps does. The files that have been asked about, in this process or in one that handed them on.
-pub fn for_each_first_load(global: &JSGlobalObject, mut each: &mut FirstLoadCallback<'_>) {
-    extern "C" fn call(
-        each: &mut &mut FirstLoadCallback<'_>,
-        path: FfiSlice<'_>,
-        was_synchronous: bool,
-    ) {
-        each(path.as_slice(), was_synchronous)
-    }
-    if compiled_program().is_none() {
-        return;
-    }
-    // SAFETY: the VM is that of this thread, and the call does not store `each`.
-    unsafe { Bun__AOT__forEachFirstLoad(global.vm(), &mut each, call) };
-}
-
-/// What `for_each_first_load` named in the process that ran the test files before those of this one.
-pub fn note_first_load_in_earlier_process(
-    global: &JSGlobalObject,
-    path: &[u8],
-    was_synchronous: bool,
-) {
-    if compiled_program().is_none() {
-        return;
-    }
-    Bun__AOT__noteFirstLoadInEarlierProcess(global, FfiSlice::new(path), was_synchronous);
 }
 
 /// `path` names JavaScript, TypeScript, WebAssembly or a native addon that is not compiled into the executable.

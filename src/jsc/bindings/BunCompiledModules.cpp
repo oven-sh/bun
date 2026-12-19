@@ -2782,20 +2782,6 @@ extern "C" void Bun__AOT__forEachCountedFile(JSC::VM* vm, void* context, void (*
     });
 }
 
-// For `bun test --aot` over several programs, on the thread of the VM.
-extern "C" void Bun__AOT__forEachFirstLoad(JSC::VM* vm, void* context, void (*each)(void* context, BunAOTBytes path, bool wasSynchronous))
-{
-    JSC::AOT::forEachFirstLoad(*vm, [&](const String& path, bool wasSynchronous) {
-        CString bytes = makeUTF8CString(path);
-        each(context, BunAOTBytes { byteCast<uint8_t>(bytes.span().data()), bytes.length() }, wasSynchronous);
-    });
-}
-
-extern "C" void Bun__AOT__noteFirstLoadInEarlierProcess(JSC::JSGlobalObject* globalObject, BunAOTBytes path, bool wasSynchronous)
-{
-    JSC::AOT::recordFirstLoadFromEarlierProcess(globalObject->vm(), String::fromUTF8(std::span<const uint8_t> { path.ptr, path.len }), wasSynchronous);
-}
-
 extern "C" JSC::EncodedJSValue Bun__AOT__errorIfCodeOutsideImageIsRefused(JSC::JSGlobalObject* globalObject, Bun::ErrorCode code, const BunString* path)
 {
     return JSC::JSValue::encode(Bun::errorIfCodeOutsideImageIsRefused(globalObject, code, path->toWTFString(BunString::ZeroCopy)));

@@ -988,6 +988,12 @@ impl TranspilerJob {
                     rewrite_jest_for_tests: transpiler.options.rewrite_jest_for_tests,
                 },
             ) {
+                // As in `Linker::link`, because both fill the transpiler's cache.
+                if replacement.tag == bun_ast::ImportRecordTag::Builtin
+                    && import_record.kind.is_common_js()
+                {
+                    continue;
+                }
                 // The `module.import` tracing channel publishes it as it is written.
                 if replacement.is_node_builtin()
                     && import_record.kind == bun_ast::ImportKind::Dynamic

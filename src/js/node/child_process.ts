@@ -1424,6 +1424,8 @@ class ChildProcess extends EventEmitter {
   #stderr: $Node.Readable | null | undefined;
   #stdioObject: (StdioStream | null | undefined)[] | undefined;
   #stdioOptions;
+  // The process did not start, and its channel has yet to read EOF.
+  #hasBrokenChannel = false;
 
   #createStdioObject() {
     const opts = this.#stdioOptions;
@@ -1474,7 +1476,7 @@ class ChildProcess extends EventEmitter {
   }
 
   get connected(): boolean {
-    return this.#handle?.connected ?? false;
+    return this.#handle?.connected ?? this.#hasBrokenChannel;
   }
 
   get [kHandle]() {
@@ -1685,7 +1687,7 @@ class ChildProcess extends EventEmitter {
           this.#stdioOptions[1] = "undefined";
           this.#stdioOptions[2] = "undefined";
         } else {
-          this.#openPipesOfFailedSpawn();
+          this.#openPipesOfFailedSpawn(has_ipc);
         }
         if (publishes) spawnErrorChannel.publish({ process: this, error: ex });
         process.nextTick(() => {
@@ -1712,7 +1714,7 @@ class ChildProcess extends EventEmitter {
 
   // Node keeps the pipes, whose other ends are closed: the next poll reads EOF, and they close after the immediates.
   // https://github.com/nodejs/node/blob/v26.12.1/lib/internal/child_process.js#L448-L546
-  #openPipesOfFailedSpawn() {
+  #openPipesOfFailedSpawn(hasIpc: boolean) {
     const reads: (() => void)[] = [];
     let closes: (() => void)[] | undefined = [];
 
@@ -1741,6 +1743,17 @@ class ChildProcess extends EventEmitter {
         if (stream.destroyed) return;
         stream.push(null);
         stream.read(0);
+      });
+    }
+    if (hasIpc) {
+      this.send = this.#send;
+      this.disconnect = this.#disconnect;
+      this.channel = new Control();
+      this.#hasBrokenChannel = true;
+      this.#closesNeeded++;
+      $arrayPush(reads, () => {
+        if (this.#hasBrokenChannel) this.#disconnect();
+        this.#maybeClose();
       });
     }
     if (reads.length === 0 && !this.#stdin) return;
@@ -1788,15 +1801,6 @@ class ChildProcess extends EventEmitter {
       }
     }
 
-    if (!this.#handle) {
-      if (callback) {
-        process.nextTick(callback, new TypeError("Process was closed while trying to send message"));
-      } else {
-        this.emit("error", new TypeError("Process was closed while trying to send message"));
-      }
-      return false;
-    }
-
     if (!this.connected) {
       const ex = $ERR_IPC_CHANNEL_CLOSED();
       if (callback) {
@@ -1807,10 +1811,7 @@ class ChildProcess extends EventEmitter {
       return false;
     }
 
-    if (handle && handle instanceof require("node:net").Socket) require("internal/socket_list").willSend(this, handle);
-
-    // We still need this send function because
-    return this.#handle.send(message, handle, options, err => {
+    const onSent = err => {
       // node does process.nextTick() to emit or call the callback
       // we don't need to because the native IPC layer calls the send callback on nextTick
       if (callback) {
@@ -1819,7 +1820,21 @@ class ChildProcess extends EventEmitter {
         // Unlike node, no 'error' that nobody listens for when the peer never took a message: it would end a program that only lost one.
         this.emit("error", err);
       }
-    });
+    };
+    const isSocket = handle && handle instanceof require("node:net").Socket;
+
+    if (!this.#handle) {
+      if (message === undefined) throw $ERR_MISSING_ARGS("message");
+      if (typeof message === "function" || typeof message === "symbol" || typeof message === "bigint") {
+        throw $ERR_INVALID_ARG_TYPE("message", ["string", "object", "number", "boolean"], message);
+      }
+      if (isSocket && !options?.keepOpen) handle.destroy();
+      process.nextTick(onSent, brokenPipeError());
+      return true;
+    }
+
+    if (isSocket) require("internal/socket_list").willSend(this, handle);
+    return this.#handle.send(message, handle, options, onSent);
   }
 
   #onDisconnect(firstTime: boolean) {
@@ -1836,7 +1851,12 @@ class ChildProcess extends EventEmitter {
       this.emit("error", $ERR_IPC_DISCONNECTED());
       return;
     }
-    this.#handle!.disconnect();
+    if (this.#handle) {
+      this.#handle.disconnect();
+    } else {
+      this.#hasBrokenChannel = false;
+      process.nextTick(() => this.emit("disconnect"));
+    }
     this.channel = null;
   }
 

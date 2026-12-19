@@ -2994,3 +2994,42 @@ describe("a process that did not start", () => {
     expect(await outputOfScript(script)).toEqual(["fired\n", "", 0]);
   });
 });
+
+describe("a fork that did not start", () => {
+  const options = { execPath: "no-such-program-anywhere", silent: true };
+
+  it("is connected until a later turn of the event loop", async () => {
+    const child = fork("child.js", options);
+    const send = () => new Promise(resolve => child.send("hello", (error: any) => resolve(error?.code)));
+    expect(() => child.send(undefined as any)).toThrow(expect.objectContaining({ code: "ERR_MISSING_ARGS" }));
+    const [[error], code] = await Promise.all([once(child, "error"), send()]);
+    expect([error.code, code, child.connected]).toEqual(["ENOENT", "EPIPE", true]);
+    await once(child, "disconnect");
+    expect([child.connected, child.channel, await send()]).toEqual([false, null, "ERR_IPC_CHANNEL_CLOSED"]);
+    await once(child, "close");
+  });
+
+  it("can be disconnected", async () => {
+    const child = fork("child.js", options);
+    const events: string[] = [];
+    for (const event of ["error", "disconnect"]) child.on(event, () => events.push(event));
+    child.disconnect();
+    await new Promise(resolve => child.on("close", resolve));
+    expect(events).toEqual(["error", "disconnect"]);
+  });
+
+  it.each([false, true])("closes a socket sent to it unless keepOpen (%p)", async keepOpen => {
+    await using server = net.createServer().listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const client = net.connect((server.address() as net.AddressInfo).port, "127.0.0.1");
+    const [socket] = await once(server, "connection");
+    try {
+      const child = fork("child.js", options).on("error", () => {});
+      await new Promise(resolve => child.send("socket", socket, { keepOpen }, resolve));
+      if (keepOpen) socket.end("open");
+      expect((await client.toArray()).join("")).toBe(keepOpen ? "open" : "");
+    } finally {
+      socket.destroy();
+    }
+  });
+});

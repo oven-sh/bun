@@ -1970,7 +1970,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     /// file is CommonJS, also inside a dead clause. Returns what to restore.
     pub(super) fn enter_dead_branch(&mut self) -> (bool, bool) {
         let was_dead = (self.is_control_flow_dead, self.is_in_dead_clause);
-        (self.is_control_flow_dead, self.is_in_dead_clause) = (true, false);
+        // A value that `Define::insert_in_specifiers` inlines can change, so no branch on it is dead
+        self.is_control_flow_dead |= !self.uses_specifier_defines;
+        self.is_in_dead_clause = false;
         was_dead
     }
 

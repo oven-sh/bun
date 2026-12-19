@@ -80,8 +80,8 @@ impl ReadSide {
         }
         let is_read_only = access == libc::O_RDONLY;
         let mut is_non_blocking = status & libc::O_NONBLOCK != 0;
-        // A blocking write that the pipe has no room for would wait for the reader, which is this thread. Where the loop cannot wait for room, the write has to block to complete. A read end keeps its mode: the reader asks `poll(2)` before each read of a blocking one.
-        if WAITS_UNTIL_WRITABLE && !is_read_only && !is_non_blocking {
+        // Like `uv_pipe_open`: a blocking read waits for good if another reader took the bytes first, and a blocking write that the pipe has no room for waits for the reader, which is this thread. Where the loop cannot wait for room, the write has to block to complete.
+        if !is_non_blocking && (is_read_only || WAITS_UNTIL_WRITABLE) {
             sys::set_nonblocking(fd).map_err(sys::SystemErrno::from)?;
             is_non_blocking = true;
         }

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 32634614b153502b3074818532281f22e5a1e6acf55be5d0cc68cff21972fdbf.
+// Written against that file with the SHA-256 675cf6c1124ad057a383273e7f64f172dc39a04b72f9bbcd3c46b975ca704bb0.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -3259,6 +3259,8 @@ function createConnection(...args: unknown[]) {
   const normalized = normalizeArgs(args);
   const options = normalized[0];
   const socket: $Node.Socket = new Socket(options);
+  // The constructor found a descriptor that cannot be read, and has closed it. The socket reports that.
+  if (socket.destroyed) return socket;
 
   const optionsTimeout = options.timeout;
   if (optionsTimeout) {

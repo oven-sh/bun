@@ -2822,6 +2822,8 @@ function createConnection(...args) {
   const normalized = normalizeArgs(args);
   const options = normalized[0];
   const socket = new Socket(options);
+  // The constructor found a descriptor that cannot be read, and has closed it. The socket reports that.
+  if (socket.destroyed) return socket;
 
   const optionsTimeout = options.timeout;
   if (optionsTimeout) {

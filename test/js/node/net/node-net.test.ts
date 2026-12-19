@@ -2385,12 +2385,14 @@ describe("Socket fd adoption", () => {
 
     // Node destroys the socket in the constructor, so not even a write in the same tick reaches the pipe.
     it.each([
-      ["a bare { fd }", {}],
-      ["writable: true", { writable: true }],
-      ["readable: true, writable: true", { readable: true, writable: true }],
-    ])("%s over the write end fails with ENOTCONN, like node", async (_, options) => {
+      ["a bare { fd }", {}, undefined],
+      ["writable: true", { writable: true }, undefined],
+      ["readable: true, writable: true", { readable: true, writable: true }, undefined],
+      // Node has no net.connect({ fd }). Here it gives the socket of the constructor.
+      ["net.connect({ fd })", {}, (options: import("node:net").SocketConstructorOpts) => connect(options as any)],
+    ])("%s over the write end fails with ENOTCONN, like node", async (_, options, make) => {
       using pipe = fifo("read-write-end.fifo");
-      const socket = pipe.adopt(pipe.wfd, options);
+      const socket = pipe.adopt(pipe.wfd, options, make);
       const events = record(socket, pipe.wfd);
       socket.write("lost", (err: any) => events.push(`write:${err?.code}`));
       await closed(socket);
@@ -2524,8 +2526,54 @@ describe("Socket fd adoption", () => {
     });
   });
 
-  // `cat |` gives the child a pipe(2) on fd 0, which a shell redirect duplicates on fd 3. It is in blocking
-  // mode, and only the socket holds the child's event loop: the child has to stay until the pipe ends.
+  // Both sockets hear of the bytes and one of them gets there first. A blocking read by the other would wait
+  // for the next write, with the whole event loop. libuv makes the descriptor non-blocking for that.
+  it.skipIf(isWindows)("a second reader of a pipe(2) that finds it empty does not block the event loop", async () => {
+    const script = `
+      const net = require("node:net");
+      let received = "";
+      let open = 2;
+      for (const fd of [3, 4]) {
+        const socket = new net.Socket({ fd });
+        socket.once("data", () => setImmediate(() => console.log("both sockets looked")));
+        socket.on("data", chunk => (received += chunk));
+        socket.on("close", () => --open === 0 && console.log(JSON.stringify({ received })));
+      }
+    `;
+    await using proc = Bun.spawn({
+      cmd: ["sh", "-c", 'cat | "$0" -e "$1" 3<&0 4<&0', bunExe(), script],
+      env: bunEnv,
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    proc.stdin.write("ping");
+    await proc.stdin.flush();
+    const stdout = proc.stdout.getReader();
+    const decoder = new TextDecoder();
+    let output = "";
+    // The pipe stays open, with nothing more in it, until the child's event loop has turned.
+    while (!output.includes("\n")) {
+      const { value, done } = await stdout.read();
+      if (done) break;
+      output += decoder.decode(value, { stream: true });
+    }
+    await proc.stdin.end();
+    for (;;) {
+      const { value, done } = await stdout.read();
+      if (done) break;
+      output += decoder.decode(value, { stream: true });
+    }
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect({ output, stderr }).toEqual({
+      output: 'both sockets looked\n{"received":"ping"}\n',
+      stderr: "",
+    });
+    expect(exitCode).toBe(0);
+  });
+
+  // `cat |` gives the child a pipe(2) on fd 0 in blocking mode, which a shell redirect duplicates on fd 3.
+  // Only the socket holds the child's event loop: the child has to stay until the pipe ends.
   it.skipIf(isWindows).each([
     ["new net.Socket({ fd: 3 })", "EBADF"],
     ["new net.Socket({ fd: 3, readable: true, highWaterMark: 1024 })", "EBADF"],

@@ -173,11 +173,7 @@ fn init_vm(
 }
 
 /// The thread of the plugins, from the VM to the end of the program. It holds the lock of the VM.
-fn serve(
-    vm: &'static VirtualMachine,
-    inputs: &Inputs,
-    started: &SyncSender<Option<Started>>,
-) -> ! {
+fn serve(vm: &'static VirtualMachine, inputs: &Inputs, started: &SyncSender<Option<Started>>) -> ! {
     let plugin = OwnedPlugin::new(vm.global(), inputs.target);
     if let Err(error) = load(vm, &plugin, inputs) {
         print_which_list(inputs);

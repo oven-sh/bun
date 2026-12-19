@@ -142,6 +142,8 @@ pub(crate) mod upgrade_command;
 pub(crate) mod add_command;
 #[path = "audit_command.rs"]
 pub(crate) mod audit_command;
+#[path = "build_plugins.rs"]
+pub(crate) mod build_plugins;
 #[path = "check_command.rs"]
 pub(crate) mod check_command;
 #[path = "content_mapper_process.rs"]
@@ -160,8 +162,6 @@ pub(crate) mod link_command;
 pub(crate) mod lint_command;
 #[path = "lint_js.rs"]
 pub(crate) mod lint_js;
-#[path = "build_plugins.rs"]
-pub(crate) mod build_plugins;
 #[path = "multi_run.rs"]
 pub(crate) mod multi_run;
 #[path = "outdated_command.rs"]

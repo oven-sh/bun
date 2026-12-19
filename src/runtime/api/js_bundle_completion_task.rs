@@ -1244,6 +1244,7 @@ impl JSBundleCompletionTask {
                     plugins,
                     context: self.context,
                     completion,
+                    modules: &[],
                 }),
                 file_map,
             };

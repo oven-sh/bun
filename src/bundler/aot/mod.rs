@@ -46,6 +46,8 @@ pub struct PluginSetup<'a> {
     pub plugins: NonNull<JSBundlerPlugin>,
     pub context: bun_event_loop::ContextId,
     pub completion: dispatch::CompletionHandle<'a>,
+    /// The files that the plugins were loaded from. Empty for `Bun.build`, which takes plugin objects.
+    pub modules: &'a [Box<[u8]>],
 }
 
 pub struct AotBuildRequest<'r, 'a> {
@@ -120,11 +122,12 @@ pub struct AotBuildFailure {
     pub statistics: Statistics,
 }
 
-/// The bunfig.toml file whose `define` is in effect, and the `.env` files that the value of a variable which the build replaces is made of. By
+/// The bunfig.toml file whose `define` is in effect, the plugin modules, and the `.env` files that the value of a variable which the build replaces is made of. By
 /// their paths from the working directory, with their sizes.
 fn list_settings_files(
     transpiler: &Transpiler<'_>,
     file_with_defines: Option<&[u8]>,
+    plugin_modules: &[Box<[u8]>],
 ) -> Vec<(Vec<u8>, u64)> {
     let (env, options) = (transpiler.env(), &transpiler.options);
     let files = options.define.inlined_variables.iter();
@@ -133,6 +136,7 @@ fn list_settings_files(
     files.shared_sort();
     files.dedup();
     files.extend(file_with_defines);
+    files.extend(plugin_modules.iter().map(|module| &**module));
     let working_directory = crate::bun_fs::FileSystem::get().top_level_dir();
     let working_directory = bun_paths::without_trailing_sep(working_directory);
     let files = files.iter().filter_map(|file| {
@@ -166,7 +170,14 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
     } = request;
     let log = transpiler.log();
     let settings_files = match transpiler.options.metafile {
-        true => list_settings_files(transpiler, aot.file_with_defines.as_deref()),
+        true => list_settings_files(
+            transpiler,
+            aot.file_with_defines.as_deref(),
+            plugins
+                .as_ref()
+                .map(|setup| setup.modules)
+                .unwrap_or_default(),
+        ),
         false => Vec::new(),
     };
 

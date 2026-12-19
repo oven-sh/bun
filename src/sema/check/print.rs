@@ -6129,7 +6129,16 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         if let Some((this, declared_by)) = self.c.sig_this_parameter(signature) {
             let node = self.serialize_type_of_this_parameter(declared_by, this);
             self.approximate_length += b"this".len() + 3;
-            parameters.insert(0, cat!(b"this: ", node.text));
+            // `isOptionalParameter(parameterDeclaration)`
+            let is_optional = match self.c.sig_decl(declared_by) {
+                Some((file, func, _)) => {
+                    let declaration = self.c.hir(file)[func].this_param;
+                    declaration.is_some() && self.c.is_optional_parameter(file, declaration)
+                }
+                None => false,
+            };
+            let question: &[u8] = if is_optional { b"?" } else { b"" };
+            parameters.insert(0, cat!(b"this", question, b": ", node.text));
         }
         let returned = self.return_type_node(signature, true);
         self.leave_scope(&outer_scope);

@@ -73,9 +73,17 @@ impl<'p> Printer<'_, 'p, '_> {
         if let Some((file, func, _)) = self.c.sig_decl(declared_by)
             && self.reuses_nodes()
         {
-            let this_type_node = self.c.hir(file)[func].this_ty(self.c.hir(file));
-            if this_type_node.is_some() && self.c.type_from_node(file, this_type_node) == this {
-                return self.reuse_type_node(file, this_type_node);
+            let hir = self.c.hir(file);
+            let this_type_node = hir[func].this_ty(hir);
+            if this_type_node.is_some() {
+                let mut annotated = self.c.type_from_node(file, this_type_node);
+                // `pseudoTypeEquivalentToType` with `isOptionalAnnotated`: the `undefined` of the `?` doesn't count.
+                if hir[hir[func].this_param].flags.contains(Flags::OPTIONAL) {
+                    annotated = self.c.optional(annotated);
+                }
+                if annotated == this {
+                    return self.reuse_type_node(file, this_type_node);
+                }
             }
         }
         self.type_to_node(this)
@@ -1818,8 +1826,13 @@ impl<'p> Printer<'_, 'p, '_> {
         let mut parameters = Vec::with_capacity(function.params.len() + 1);
         if let Some(this) = function.this_param.some() {
             let hir = self.c.hir(file);
+            // The `?` that the reparser makes for a `@param` tag named `this`.
+            let question: &[u8] = match hir[this].flags.contains(Flags::OPTIONAL) {
+                true => b"?",
+                false => b"",
+            };
             let this = self.ensure_type(file, hir.node(this), hir[this].ty)?;
-            parameters.push(cat!(b"this: ", this.text));
+            parameters.push(cat!(b"this", question, b": ", this.text));
         }
         let has_this = !parameters.is_empty();
         for p in function.params.iter() {

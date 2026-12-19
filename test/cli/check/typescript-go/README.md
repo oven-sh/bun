@@ -1,6 +1,6 @@
 # TypeScript's tests, with TypeScript's results
 
-`bun check` reports what [TypeScript](https://github.com/microsoft/TypeScript) 7.1 reports. `bundle.zst` holds the tests
+`bun check` reports what [TypeScript](https://github.com/microsoft/TypeScript) 7.2 reports. `bundle.zst` holds the tests
 that TypeScript runs on itself and what it expects of them, unchanged, one file after the other, compressed with zstd.
 `sync.ts` writes it, and `version.json` says from which commit. The paths in it are those of a checkout:
 
@@ -58,8 +58,9 @@ The baselines of every order but `default` are those of one schedule, so `--last
 
 A test has one configuration for each combination of the values that its options list, named after them:
 `deleteExpressionMustBeOptional(checkorder=default,strict=true)`. TypeScript's runner neither writes nor reads a
-baseline with another name, so a baseline that no configuration has is not run here either. TypeScript 7.1.2 has 25
-of them. They are left from the time before `// @checkOrder: default, typesfirst` was added to their tests:
+baseline with another name, so a baseline that no configuration has is not run here either. TypeScript
+7.2.0-dev.20261217.1 has 25 of them. They are left from the time before `// @checkOrder: default, typesfirst` was added
+to their tests:
 `deleteExpressionMustBeOptional(strict=true)` and `(strict=false)`, and the baselines without a configuration in their
 name of `bigintArbirtraryIdentifier`, `checkIndexConstraintOfJavascriptClassExpression`, `circularAccessorAnnotations`,
 `circularInlineMappedGenericTupleTypeNoCrash`, `contextualOuterTypeParameters`, `contextualReturnArrayPatternCallback`,
@@ -77,8 +78,8 @@ bun bd test test/cli/check/conformance
 ONLY=arrowFunctionErrorSpan bun bd test test/cli/check/conformance
 # The test and what is expected of it, as files
 bun test/cli/check/typescript-go/sync.ts --extract arrowFunctionErrorSpan
-# Another version of TypeScript
-bun test/cli/check/typescript-go/sync.ts v7.1.2
+# Another version of TypeScript: a tag, a branch, or the commit of a nightly build
+bun test/cli/check/typescript-go/sync.ts b7dbe4cb744bcc727f304952257b598c750c3970
 ```
 
 Some tests are about byte order marks, line endings and malformed text, so every file in the bundle is preceded by its

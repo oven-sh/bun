@@ -9,7 +9,7 @@
 use crate::Rejection;
 use crate::names::{Names, Text};
 use crate::token::T;
-use bun_core::lexer::{is_identifier_part, is_identifier_start, is_white_space_like};
+use bun_core::lexer::{is_identifier_part, is_identifier_start};
 use bun_core::strings::{
     self, CodepointIterator, Cursor, is_js_line_terminator, push_codepoint_wtf8_joined, push_wtf8,
 };
@@ -94,6 +94,9 @@ pub(crate) struct Lexer<'a> {
     pub(crate) decodes_ill_formed_text: bool,
     /// `Dialect::family`
     pub(crate) family: ParserFamily,
+    /// U+0085 and U+200B are white space, as for TypeScript until 7.1 and for oxc: `family` is another parser's, or
+    /// `Options::is_before_typescript_7_1`. Never for text that is read as `bun run` reads it.
+    pub(crate) skips_irregular_white_space: bool,
     /// Records `<!--` positions in `html_opens`. The caller may reparse a text that has one as a script.
     pub(crate) records_html_opens: bool,
     /// While scanning the comments between two tokens: true if a line break was seen since the last comment, or since
@@ -302,6 +305,7 @@ impl<'a> Lexer<'a> {
             is_script: false,
             decodes_ill_formed_text: false,
             family: ParserFamily::Tsc,
+            skips_irregular_white_space: false,
             records_html_opens: false,
             html_opens: HtmlOpens::default(),
             private_names: Vec::new(),
@@ -893,7 +897,7 @@ impl<'a> Lexer<'a> {
         if c == 0x2028 || c == 0x2029 {
             self.newline_before = true;
             self.newline_since_comment = true;
-        } else if !self.is_white_space_between_tokens(c as i32) {
+        } else if !(self.white_space_single_line())(c as i32) {
             self.name_slow(pos, pos);
             return None;
         }
@@ -2329,7 +2333,7 @@ impl<'a> Lexer<'a> {
         // "Whitespaces and semicolons at the end are not likely to be part of the regex"
         while end > start + 1 {
             match decode_last(src.get(..end).unwrap_or_default()) {
-                Some((c, len)) if is_white_space_like(c as i32) || c == u32::from(b';') => {
+                Some((c, len)) if self.is_white_space_like(c as i32) || c == u32::from(b';') => {
                     end -= len
                 }
                 _ => break,
@@ -2474,7 +2478,7 @@ impl Lexer<'_> {
     fn is_javascript_string(&mut self, before: usize, start: usize) -> bool {
         let mut pos = before;
         while let Some((c, len)) = decode(self.src.get(pos..start).unwrap_or_default())
-            && is_white_space_like(c as i32)
+            && self.is_white_space_like(c as i32)
         {
             pos += len;
         }

@@ -830,7 +830,12 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
         if self.f[param].flags.contains(Flags::OPTIONAL) || !Self::is_optional(property) {
             return;
         }
-        self.f[param].flags |= Flags::OPTIONAL | Flags::REPARSED;
+        // On a `this` parameter `Flags::REPARSED` says that a tag made the parameter, not its `?`.
+        let is_this = param == self.f[func].this_param;
+        self.f[param].flags |= match is_this {
+            true => Flags::OPTIONAL,
+            false => Flags::OPTIONAL | Flags::REPARSED,
+        };
         // `checkGrammarParameterList`, `checkGrammarAccessor`: the `?` is positioned at the tag.
         let Func {
             kind,
@@ -843,7 +848,8 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
             self.flag(DiagnosticKind::Grammar, 1047, (tag.pos, tag.end), &[]);
         } else if kind == FnKind::Setter
             && type_params.is_empty()
-            && params.len() == 1
+            // `GetSetAccessorValueParameter`: `this` is the value parameter if it's the only parameter.
+            && params.len() == usize::from(!is_this)
             && ret.is_none()
         {
             self.flag(DiagnosticKind::Grammar, 1051, (tag.pos, tag.end), &[]);
@@ -1146,12 +1152,23 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
             [name] => Some((self.name_atom(name), name.is_missing())),
             _ => None,
         };
+        // `fun.Parameters()` starts with the `this` parameter. Its name is the identifier `this`, also if an `@this`
+        // tag made it.
+        let this = self.f[func].this_param;
+        if this.is_some()
+            && tag_name.is_some_and(|(tag_name, is_missing)| {
+                tag_name == known::this || tag_index == Some(0) && is_missing
+            })
+        {
+            return Some(this);
+        }
+        let first = usize::from(this.is_some());
         let mut params = self.f[func].params.iter().enumerate();
         let matching = params.find(|&(index, param)| match self.f[self.f[param].pat].kind {
             PatKind::Ident(name) => tag_name.is_some_and(|(tag_name, is_missing)| {
-                name == tag_name || Some(index) == tag_index && is_missing
+                name == tag_name || Some(index + first) == tag_index && is_missing
             }),
-            _ => Some(index) == tag_index,
+            _ => Some(index + first) == tag_index,
         });
         matching.map(|(_, param)| param)
     }
@@ -1192,6 +1209,11 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
         }
         let mut names = Vec::new();
         let mut is_pattern = Vec::new();
+        // `node.Parameters()` starts with the `this` parameter. An `@this` tag of this comment has made it by now.
+        if self.f[func].this_param.is_some() {
+            names.push(known::this);
+            is_pattern.push(false);
+        }
         for param in self.f[func].params.iter() {
             match self.f[self.f[param].pat].kind {
                 PatKind::Ident(name) => {

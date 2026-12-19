@@ -1,4 +1,4 @@
-//! TypeScript 7.1's grammarchecks.go, for signatures, members, object literals and variables. The
+//! TypeScript 7.2's grammarchecks.go, for signatures, members, object literals and variables. The
 //! walk (check_source_file.rs) and `checkObjectLiteral` call these where checker.go does. Each
 //! returns whether it reported, and the caller continues or stops as checker.go does.
 //!
@@ -243,7 +243,10 @@ impl Checker<'_, '_> {
         let f = &hir[func];
         // `is_erased_syntax`, for the errors on a token.
         let is_erased = !has_body_node(f);
-        let mut seen_optional_parameter = false;
+        // `parameters.Nodes` starts with the `this` parameter, which a `@param` tag can make optional.
+        let this = hir.params.get(f.this_param.idx());
+        let mut seen_optional_parameter =
+            this.is_some_and(|this| this.flags.contains(Flags::OPTIONAL));
         for (i, p) in f.params.iter().enumerate() {
             let parameter = &hir[p];
             let is_optional = parameter.flags.contains(Flags::OPTIONAL);

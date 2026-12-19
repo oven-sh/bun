@@ -2265,6 +2265,10 @@ impl<'p, 's> Checker<'p, 's> {
             let mapper = self.clone_mapper(file, tp, enclosing_mapper);
             return Some(self.instantiate(constraint, mapper));
         }
+        // `getConstraintDeclaration`: `t.symbol == nil` in a JSDoc comment, which the binder never visits.
+        if self.bound(file).type_param_symbol[tp.idx()].is_none() {
+            return None;
+        }
         let (of, declaring_param, lists) =
             self.type_param_declaration_with(file, tp, |p: &TypeParam| p.constraint);
         let node = self.hir(of)[declaring_param].constraint;
@@ -2432,11 +2436,13 @@ impl<'p, 's> Checker<'p, 's> {
         let (hir, list) = (self.hir(file), self.type_params_declared_with(file, tp));
         let mapping = self.types().mapping(enclosing_mapper);
         // The entries of a renamed clone: its new name, and the serial that distinguishes its
-        // clones (`renamed_type_param`, `unique_type_params`).
+        // clones (`renamed_type_param`, `unique_type_params`). The entry for the function that a
+        // contextual signature's type parameters were cloned for isn't one of them: its key isn't
+        // fresh, and the siblings have it too (`with_type_parameters_cloned_for`).
         let is_new_name = |pair: &(TypeId, TypeId)| {
             matches!(
                 self.data(pair.0),
-                TypeData::StringLit { .. } | TypeData::NumberLit { .. }
+                TypeData::StringLit { .. } | TypeData::NumberLit { fresh: true, .. }
             )
         };
         let before_renaming = if mapping.iter().any(is_new_name) {
@@ -3825,6 +3831,11 @@ impl<'p, 's> Checker<'p, 's> {
                     .as_ref()
                     .map(|(alias, type_arguments)| (*alias, &type_arguments[..]));
                 self.intersection_with_alias(&members, alias)
+            }
+            // `getTypeFromTypeLiteralOrFunctionOrConstructorTypeNode`: `node.Symbol() == nil` in a JSDoc comment, which
+            // the binder never visits.
+            TypeNodeKind::Fn(_) | TypeNodeKind::Object(_) if scope.is_none() => {
+                TypeId::EMPTY_TYPE_LITERAL
             }
             TypeNodeKind::Fn(func) => {
                 let mapper = self.possibly_referenced_type_params(file, scope, node);

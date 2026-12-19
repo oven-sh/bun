@@ -66,6 +66,10 @@ enum Inspected {
     /// Also whether string literal types match pattern literal types. That depends only on the two types, so the same
     /// types give the same result for any caller.
     Patterns,
+    /// Also whether a string literal type is assignable to an object type that tags a placeholder of a pattern literal
+    /// type (`compares_string_literals_with_tags`). That resolves the members of the object type, and a class or an
+    /// interface has other members while its base types are resolved.
+    Tags,
     /// Also the constraints of type variables.
     Constraints,
 }
@@ -585,7 +589,7 @@ impl<'p, 's> Checker<'p, 's> {
                 return (known, false);
             }
             let (union, inspected) = self.create_union(types, merge_constrained);
-            if inspected != Inspected::Constraints {
+            if !matches!(inspected, Inspected::Constraints | Inspected::Tags) {
                 self.recent_unions.put(a.0, b.0, union.0);
                 if is_large {
                     self.unions_of_large_unions.insert((a, b), union);
@@ -854,6 +858,9 @@ impl<'p, 's> Checker<'p, 's> {
                 if has_pattern || has_constrained {
                     inspected = match has_constrained {
                         true => Inspected::Constraints,
+                        false if self.compares_string_literals_with_tags(&members) => {
+                            Inspected::Tags
+                        }
                         false => Inspected::Patterns,
                     };
                     // Both evaluate something for each member, and evaluation order determines the
@@ -1065,6 +1072,43 @@ impl<'p, 's> Checker<'p, 's> {
             if !matched {
                 members.push(m);
             }
+        }
+    }
+
+    /// True if `removeStringLiteralsMatchedByTemplateLiterals` compares a string literal type among `members` with an
+    /// object type: `isValidTypeForTemplateLiteralPlaceholder` for a placeholder `string & Tag` of a pattern literal type
+    /// among them.
+    pub(super) fn compares_string_literals_with_tags(&self, members: &[TypeId]) -> bool {
+        let is_string_literal = |&member: &TypeId| {
+            matches!(
+                self.data(member),
+                TypeData::StringLit { .. }
+                    | TypeData::EnumLit {
+                        value: EnumValue::String(_),
+                        ..
+                    }
+            )
+        };
+        let is_tagged = |&member: &TypeId| {
+            self.is_pattern_literal(member) && self.has_tagged_placeholder(member)
+        };
+        members.iter().any(is_tagged) && members.iter().any(is_string_literal)
+    }
+
+    /// True if a placeholder of the pattern literal type `ty`, or of one in it, is an intersection with an object type
+    /// other than `{}`.
+    fn has_tagged_placeholder(&self, ty: TypeId) -> bool {
+        let is_tagged = |&placeholder: &TypeId| match self.data(placeholder) {
+            TypeData::Intersection(parts) => parts.iter().any(|&part| {
+                part != TypeId::EMPTY_TYPE_LITERAL && self.flags(part) & tf::OBJECT != 0
+                    || self.has_tagged_placeholder(part)
+            }),
+            _ => self.has_tagged_placeholder(placeholder),
+        };
+        match self.data(ty) {
+            TypeData::Template { types, .. } => types.iter().any(is_tagged),
+            TypeData::StringMapping { ty, .. } => is_tagged(ty),
+            _ => false,
         }
     }
 

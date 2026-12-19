@@ -178,10 +178,17 @@ fn may_have_deprecated_tag(comment: &[u8]) -> bool {
 }
 
 /// `jsDoc.tags` of the comment at `start..end` in `text`. Tags nested in another tag aren't included.
-fn parse_tags(text: &[u8], start: usize, end: usize, is_stack_low: &dyn Fn() -> bool) -> Tags {
+fn parse_tags(
+    text: &[u8],
+    skips_irregular_white_space: bool,
+    start: usize,
+    end: usize,
+    is_stack_low: &dyn Fn() -> bool,
+) -> Tags {
     let mut tags = Tags::default();
     let comment_end = end;
-    let rows = super::super::jsdoc::tags(text, start, end, is_stack_low);
+    let white_space = skips_irregular_white_space;
+    let rows = super::super::jsdoc::tags(text, white_space, start, end, is_stack_low);
     for row in rows.iter().filter(|row| row.depth == 0) {
         let (at, name_end, end) = (row.at as usize, row.name_end as usize, row.end as usize);
         tags.set |= TagSet::ANY;
@@ -225,9 +232,14 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
 
     fn tags_attached_to(&self, file: FileId, node: Node, text: &[u8]) -> Option<Tags> {
         let comment = self.comment_attached_to(file, node, text)?;
-        Some(parse_tags(text, comment.start, comment.end, &|| {
-            self.c.is_stack_low()
-        }))
+        let white_space = self.c.hir(file).skips_irregular_white_space;
+        Some(parse_tags(
+            text,
+            white_space,
+            comment.start,
+            comment.end,
+            &|| self.c.is_stack_low(),
+        ))
     }
 
     /// `last(node.jsDoc)`

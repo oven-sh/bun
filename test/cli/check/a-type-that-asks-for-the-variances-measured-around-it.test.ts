@@ -88,7 +88,6 @@ test.each([
       "main.ts(4,14): error TS2322",
       "main.ts(5,14): error TS2322",
       "main.ts(6,14): error TS2322",
-      "main.ts(7,14): error TS2741",
       "main.ts(8,71): error TS2322",
       "main.ts(8,71): error TS5114",
       "main.ts(9,71): error TS2322",

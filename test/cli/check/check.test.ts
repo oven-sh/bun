@@ -4963,6 +4963,21 @@ const kind: number = Shape.kind;
         `);
       });
 
+      // The declaration file has a variable for the base before the class. The namespace with `sides` is exported as the
+      // class is, so the two merge.
+      test("keeps the expando members of a class that extends an expression", async () => {
+        using dir = monorepo({
+          "packages/lib/tsconfig.json": library["packages/lib/tsconfig.json"],
+          "packages/lib/src/esm.mjs": `export class Shape extends (class {}) {}\nShape.sides = 4;\n`,
+          "packages/app/tsconfig.json": app({ allowJs: true }),
+          "packages/app/src/index.ts": `import { Shape } from "../../lib/src/esm.mjs";\nexport const sides: string = Shape.sides;\n`,
+        });
+        const { stdout } = await check(dir);
+        expect(stdout).toMatchInlineSnapshot(
+          `"packages/app/src/index.ts(2,14): error TS2322: Type 'number' is not assignable to type 'string'."`,
+        );
+      });
+
       test("has no declaration files under noEmit", async () => {
         // The second project would resolve a `helpers.d.ts` next to `helpers.js` instead of `helpers.js`.
         const compilerOptions = {
@@ -8306,7 +8321,9 @@ let g1: G<"b", 1> = gs;`;
         });
       }
 
-      // What's left in the cache by measuring B decides what C gets.
+      // Until TypeScript 7.1, what measuring B left in the cache decided what C got, and this was TS2322. Since
+      // microsoft/TypeScript#65754 a comparison with the `sub` marker, which has a constraint, has the key of its two types
+      // alone.
       test("the variances of a type that refers to itself are measured in order", async () => {
         using dir = project({
           "a.ts": `
@@ -8315,10 +8332,43 @@ const p7: G<"a", "a", "a"> = null! as G<"a", "a", string>;
 `,
         });
         const { stdout } = await check(dir);
-        expect(stdout).toMatchInlineSnapshot(`
-          "a.ts(3,7): error TS2322: Type 'G<"a", "a", string>' is not assignable to type 'G<"a", "a", "a">'.
-            Type 'string' is not assignable to type '"a"'."
-        `);
+        expect(stdout).toBe("");
+      });
+
+      // The `super` marker and the other marker have no constraint. Each is a type parameter of the key like any other,
+      // so what one measurement leaves in the cache is found by the next. TypeScript 7.2 reports the first two and not the
+      // third.
+      test.each([
+        [
+          "the members moved one type parameter to the left",
+          `interface G<A, B, C> { f1: (x: A) => void; m2(x: B): void; next: (x: G<B, C, A>) => void }
+export const p7: G<"a", "a", "a"> = null! as G<"a", "a", 1>;
+`,
+          `a.ts(2,14): error TS2322: Type 'G<"a", "a", 1>' is not assignable to type 'G<"a", "a", "a">'.
+  Type '1' is not assignable to type '"a"'.`,
+        ],
+        [
+          "a property for the first type parameter",
+          `interface G<A, B, C> { p0: A; m1(x: B): void; next: (x: G<B, C, A>) => void }
+export const c2: G<1, 1, number> = null! as G<1, 1, string>;
+`,
+          `a.ts(2,14): error TS2322: Type 'G<1, 1, string>' is not assignable to type 'G<1, 1, number>'.
+  Type 'string' is not assignable to type 'number'.`,
+        ],
+        [
+          "four interfaces in a cycle",
+          `interface T2<H, P> { e0: T0<P, H>; }
+interface T3<H, P> { e4?: (x: T4<P, H>) => object | undefined; }
+interface T4<H, P> { h(x: H): void; e0?: (x: T0<P, H>) => object | undefined; }
+interface T0<H, P> { e3(x: T3<P, H>): void; }
+export const t21: T2<1, string> = null! as T2<1, number>;
+`,
+          "",
+        ],
+      ])("the marker types of a measurement are type parameters of a key: %s", async (_, text, expected) => {
+        using dir = project({ "a.ts": text });
+        const { stdout } = await check(dir);
+        expect(stdout).toBe(expected);
       });
 
       // `Wrapper` doesn't refer to itself, and the comparison only needs the variance of B. But measuring A is what reads the
@@ -8416,10 +8466,11 @@ interface Self<T> { t: T; f(x: (this: Self<1>) => void): Self<(this: Self<T>) =>
         expect(stdout).toBe("");
       });
 
-      // No type here refers to itself. While B is measured, `Inner<A, super>` and `Inner<A, sub>` have the same key in the cache
-      // as two marker types of `Inner`. Measuring A has compared those, so the result is found there, without the mark
-      // "unreliable" that reading the variance of `Inner` would add. So B allows no structural comparison, which would succeed.
-      test("a comparison that finds the result of an earlier measurement under its own key", async () => {
+      // No type here refers to itself. Until TypeScript 7.1, while B was measured, `Inner<A, super>` and `Inner<A, sub>` had the
+      // same key in the cache as two marker types of `Inner`. Measuring A had compared those, so the result was found there,
+      // without the mark "unreliable" that reading the variance of `Inner` adds, and B allowed no structural comparison: TS2322.
+      // Since microsoft/TypeScript#65754 the `sub` marker has a constraint and so no generic key, and the comparison succeeds.
+      test("a comparison that finds no result of an earlier measurement under its own key", async () => {
         using dir = project({
           "a.ts": `
 interface Inner<A, B> { b: B; x: { [K in keyof B]: A } }
@@ -8429,10 +8480,7 @@ export let t: Outer<1, "b", string> = s;
 `,
         });
         const { stdout } = await check(dir);
-        expect(stdout).toMatchInlineSnapshot(`
-          "a.ts(5,12): error TS2322: Type 'Outer<1, "a", any>' is not assignable to type 'Outer<1, "b", string>'.
-            Type '"a"' is not assignable to type '"b"'."
-        `);
+        expect(stdout).toBe("");
       });
 
       // The other way around. The first comparison only needs the variance of B, but measuring A measures `Mid`, and there
@@ -8555,9 +8603,11 @@ export {};
     });
 
     // The restart from T3 caches that `T0<sub, X>` is assignable to `T0<super, X>`. The suspended measurement of T0 then finds that
-    // it isn't, and that result has to replace the cached one before T2 is measured.
+    // it isn't. TypeScript 7.1 reported TS2322 for the assignment: the later result replaced the cached one before T2 was
+    // measured. TypeScript 7.2.0-dev.20261217.1 reports nothing: since microsoft/TypeScript#65754 the two comparisons no
+    // longer have one key.
     test.each([1, 8])(
-      "reports a wrong assignment to a type that points into a cycle of generic types, on %d threads",
+      "a wrong assignment to a type that points into a cycle of generic types is what tsc says it is, on %d threads",
       async threads => {
         using dir = project({
           "a.ts": `
@@ -8571,10 +8621,7 @@ export {};
 `,
         });
         const { stdout } = await check(dir, ["--threads", String(threads)]);
-        expect(stdout).toMatchInlineSnapshot(`
-        "a.ts(7,1): error TS2322: Type 'T2<1, number>' is not assignable to type 'T2<1, string>'.
-          Type 'number' is not assignable to type 'string'."
-      `);
+        expect(stdout).toBe("");
       },
     );
 
@@ -23106,6 +23153,669 @@ for (const key in {}) @dec abstract class {}
         a.ts(5,4): error TS1211: A class declaration without the 'default' modifier must have a name.
         a.ts(6,23): error TS1156: 'class' declarations can only be declared inside a block.
         a.ts(6,23): error TS1211: A class declaration without the 'default' modifier must have a name."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
+    // Until TypeScript 7.1 the scanner skipped both (microsoft/TypeScript#65764). U+00A0 is white space.
+    test("U+0085 and U+200B are invalid characters, not white space", async () => {
+      using tokens = project({
+        "a.ts": "export const c = 1 +\u00852;\nexport const d = 1 +\u200B2;\nexport const e = 1 +\u00A02;\n",
+      });
+      const betweenTokens = await check(tokens);
+      expect(betweenTokens.stdout).toMatchInlineSnapshot(`
+        "a.ts(1,21): error TS1127: Invalid character.
+        a.ts(1,22): error TS1134: Variable declaration expected.
+        a.ts(2,21): error TS1127: Invalid character.
+        a.ts(2,22): error TS1134: Variable declaration expected."
+      `);
+      expect(betweenTokens.exitCode).toBe(1);
+
+      // `isValidBigIntString` scans the text. A line separator before the digits is skipped, U+0085 no longer is. `check`
+      // prints each backslash of the output as a slash.
+      using strings = project({
+        "a.ts": `type Big = \`\${bigint}\`;
+export const a: Big = "\\u008512";
+export const b: Big = "\\u202812";
+export const c: Big = "-\\u008512";
+`,
+      });
+      const inBigIntStrings = await check(strings);
+      expect(inBigIntStrings.stdout).toMatchInlineSnapshot(`
+        "a.ts(2,14): error TS2322: Type '"/u008512"' is not assignable to type '\`\${bigint}\`'.
+        a.ts(4,14): error TS2322: Type '"-/u008512"' is not assignable to type '\`\${bigint}\`'."
+      `);
+      expect(inBigIntStrings.exitCode).toBe(1);
+
+      // The same scanner reads tsconfig.json.
+      using config = project({
+        "tsconfig.json": `{\n  "compilerOptions": { "strict": t\u200Brue, "noEmit": true, "types": [] },\n  "files": ["a.ts"]\n}\n`,
+        "a.ts": "export const a = 1;\n",
+      });
+      const inConfig = await check(config);
+      expect(inConfig.stdout).toMatchInlineSnapshot(`
+        "tsconfig.json(2,33): error TS5024: Compiler option 'strict' requires a value of type boolean.
+        tsconfig.json(2,34): error TS1328: Property value can only be string literal, numeric literal, 'true', 'false', 'null', object literal or array literal.
+        tsconfig.json(2,35): error TS1127: Invalid character.
+        tsconfig.json(2,36): error TS1136: Property assignment expected."
+      `);
+      expect(inConfig.exitCode).toBe(1);
+
+      // In a JSDoc comment, a tag starts after white space. Only the third comment has one.
+      using comments = project({
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, allowJs: true, checkJs: true },
+          files: ["a.js"],
+        }),
+        "a.js": `/** Old.\u200B@type {number} */
+export let x = "s";
+/** Old.\u0085@type {number} */
+export let y = "s";
+/** Old. @type {number} */
+export let z = "s";
+`,
+      });
+      const inComments = await check(comments);
+      expect(inComments.stdout).toMatchInlineSnapshot(
+        `"a.js(6,12): error TS2322: Type 'string' is not assignable to type 'number'."`,
+      );
+      expect(inComments.exitCode).toBe(1);
+    });
+
+    // Since microsoft/TypeScript#65834 a property with `declare` that an ancestor declares can be read before its
+    // declaration. `isPropertyDeclaredInAncestorClass` asks the symbol that the binder gave the class, which has the
+    // declarations of its own file: the interface in the other file gives `Other` no ancestor, the one in the same file
+    // gives `Same` one.
+    test("a property redeclared with `declare` has an ancestor only through the declarations in its own file", async () => {
+      using dir = project({
+        "a.ts": `interface Base {
+  x: number;
+}
+interface Other extends Base {}
+`,
+        "b.ts": `class Other {
+  y = this.x;
+  declare x: number;
+}
+interface Same extends Base {}
+class Same {
+  y = this.x;
+  declare x: number;
+}
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(
+        `"b.ts(2,12): error TS2729: Property 'x' is used before its initialization."`,
+      );
+      expect(exitCode).toBe(1);
+
+      // Without `useDefineForClassFields` the same question is asked for every property.
+      using withoutDefine = project({
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, useDefineForClassFields: false },
+        }),
+        "a.ts": "interface Base {\n  x: number;\n}\ninterface Other extends Base {}\n",
+        "b.ts": "class Other {\n  y = this.x;\n  x = 1;\n}\n",
+      });
+      const assigned = await check(withoutDefine);
+      expect(assigned.stdout).toMatchInlineSnapshot(
+        `"b.ts(2,12): error TS2729: Property 'x' is used before its initialization."`,
+      );
+      expect(assigned.exitCode).toBe(1);
+    });
+
+    // TypeScript tests `isAssignmentToReadonlyEntity` before it asks for the type of the property. Before that, only
+    // `checkPropertyNotUsedBeforeDeclaration` asks for it, and only for a property of the class whose initializer has the
+    // access. So `Direct` gets TS7022 and the others do not.
+    test("an assignment to a read-only property does not ask for the type of the property", async () => {
+      using dir = project({
+        "a.ts": `class Nested {
+  static self: typeof Nested = Nested;
+  static value = (Nested.self.later = 1);
+  static readonly later = Nested.value;
+}
+class Direct {
+  static value = (Direct.later = 1);
+  static readonly later = Direct.value;
+}
+class Instance {
+  value = (this.later = 1);
+  readonly later = this.value;
+}
+const x = (o.later = 1);
+declare const o: { readonly later: typeof x };
+export { Nested, Direct, Instance, x };
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(3,31): error TS2540: Cannot assign to 'later' because it is a read-only property.
+        a.ts(7,10): error TS7022: 'value' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.
+        a.ts(7,26): error TS2540: Cannot assign to 'later' because it is a read-only property.
+        a.ts(7,26): error TS2729: Property 'later' is used before its initialization.
+        a.ts(8,19): error TS7022: 'later' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.
+        a.ts(11,17): error TS2540: Cannot assign to 'later' because it is a read-only property.
+        a.ts(11,17): error TS2729: Property 'later' is used before its initialization.
+        a.ts(14,14): error TS2540: Cannot assign to 'later' because it is a read-only property."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
+    // `typeHasProtectedAccessibleBase` compares the symbol that the binder gave the class with the symbols of the base types.
+    // `mergeSymbol` clones the symbol of a class that another file declares again, so no type has the binder's symbol.
+    test("a subclass cannot call the protected constructor of a class that another file merges with", async () => {
+      using dir = project({
+        "a.ts": `class A { protected constructor() {} }
+class P { protected constructor() {} }
+`,
+        "b.ts": `interface A { x: number }
+`,
+        "c.ts": `class B extends A { f() { return new A(); } }
+class Q extends P { f() { return new P(); } }
+`,
+        "m.ts": `export class M { protected constructor() {} }
+export class N extends M { f() { return new M(); } }
+`,
+        "n.ts": `import { M } from "./m";
+declare module "./m" { interface M { x: number } }
+export class O extends M { f() { return new M(); } }
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "c.ts(1,34): error TS2674: Constructor of class 'A' is protected and only accessible within the class declaration.
+        m.ts(2,41): error TS2674: Constructor of class 'M' is protected and only accessible within the class declaration.
+        n.ts(3,41): error TS2674: Constructor of class 'M' is protected and only accessible within the class declaration."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
+    // In Go a root path ends in its separator, so the file of the root `C:` would be `C:/.d.ts`, and the name can only be a
+    // directory. A directory called `C:` cannot exist on Windows.
+    test.skipIf(isWindows)(
+      "a type reference directive that names a drive root is looked up in that directory",
+      async () => {
+        using dir = project({
+          "tsconfig.json": JSON.stringify({
+            compilerOptions: { typeRoots: ["./types"], noEmit: true },
+            files: ["a.ts"],
+          }),
+          "a.ts": `/// <reference types="C:" />
+export const x: string = fromDriveRoot;
+`,
+          "C:/.d.ts": "declare const fromDriveRoot: number;\n",
+          "types/README.md": "The type root.\n",
+        });
+        const { stdout, exitCode } = await check(dir, ["--traceResolution"]);
+        const lines = stdout.replaceAll(realpathSync(String(dir)).replaceAll("\\", "/"), "<dir>").split("\n");
+        expect(lines.map(line => line.replaceAll("<dir>", ""))).toEqual([
+          "======== Resolving type reference directive 'C:', containing file '/a.ts', root directory '/types'. ========",
+          "Resolving with primary search path '/types'.",
+          "File 'C:/.d.ts' exists - use it as a name resolution result.",
+          "Resolving real path for 'C:/.d.ts', result '/C:/.d.ts'.",
+          "======== Type reference directive 'C:' was successfully resolved to '/C:/.d.ts', primary: true. ========",
+          "a.ts(2,14): error TS2322: Type 'number' is not assignable to type 'string'.",
+        ]);
+        expect(exitCode).toBe(1);
+      },
+    );
+
+    // Since microsoft/TypeScript#65914 the map from a discriminant value to a member of the union has the literal type of the
+    // value as the key of an enum literal. A value that two members have maps to no member.
+    test("an enum literal and a literal with the same value are one key of a discriminated union", async () => {
+      using dir = project({
+        "a.ts": `enum A { X = 1 }
+enum B { Y = 1, Z = 2 }
+enum S { P = "p" }
+// Ten members. The key of the first one is an enum literal with the value 1.
+type U =
+    | { kind: A.X; a: "ax" } | { kind: 2; a: "2" } | { kind: 3; a: "3" } | { kind: 4; a: "4" } | { kind: 5; a: "5" }
+    | { kind: 6; a: "6" } | { kind: 7; a: "7" } | { kind: 8; a: "8" } | { kind: 9; a: "9" } | { kind: 10; a: "10" };
+// Eleven members. Two of them have the value "p", so the map has no member for it.
+type D =
+    | { kind: S.P; a: "sp" } | { kind: "p"; a: "p" } | { kind: "c"; a: "c" } | { kind: "d"; a: "d" }
+    | { kind: "e"; a: "e" } | { kind: "f"; a: "f" } | { kind: "g"; a: "g" } | { kind: "h"; a: "h" }
+    | { kind: "i"; a: "i" } | { kind: "j"; a: "j" } | { kind: "k"; a: "k" };
+export function literal(u: U) {
+    if (u.kind === 1) {
+        const n: never = u;
+    } else {
+        const n: never = u.a;
+    }
+}
+export function otherEnum(u: U, y: B.Y) {
+    switch (u.kind) {
+        case y: {
+            const n: never = u;
+            break;
+        }
+        case B.Z: {
+            const n: never = u;
+            break;
+        }
+        default: {
+            const n: never = u.a;
+        }
+    }
+}
+export function duplicate(d: D) {
+    if (d.kind === "p") {
+        const n: never = d.a;
+    }
+}
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(15,15): error TS2322: Type '{ kind: A; a: "ax"; }' is not assignable to type 'never'.
+        a.ts(17,15): error TS2322: Type '"10" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"' is not assignable to type 'never'.
+          Type '"10"' is not assignable to type 'never'.
+        a.ts(22,14): error TS2678: Type 'B.Y' is not comparable to type '2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | A'.
+        a.ts(23,19): error TS2322: Type '{ kind: A; a: "ax"; }' is not assignable to type 'never'.
+        a.ts(27,19): error TS2322: Type '{ kind: 2; a: "2"; }' is not assignable to type 'never'.
+        a.ts(31,19): error TS2322: Type '"10" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "ax"' is not assignable to type 'never'.
+          Type '"10"' is not assignable to type 'never'.
+        a.ts(37,15): error TS2322: Type '"p" | "sp"' is not assignable to type 'never'.
+          Type '"p"' is not assignable to type 'never'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
+    // Since microsoft/TypeScript#65409 the false branch of `a ?? b` has a path on which `a` is falsy and not nullish, and `b`
+    // is not evaluated. A logical left operand takes that path with any falsy outcome.
+    test("a left operand of `??` that is falsy but not nullish ends the expression as falsy", async () => {
+      using dir = project({
+        "a.ts": `declare function c(): boolean;
+declare function u(x: undefined): boolean;
+function f14(x: boolean, z: 0 | undefined) {
+    let y: 0 | 1 | undefined;
+    (x || (y = z)) ?? (y = 1);
+    const p: never = y;
+}
+function f14b(x: boolean, z: 0 | undefined) {
+    let y: 0 | 1 | 2 | undefined = 2;
+    (x || (y = z)) ?? (y = 1);
+    const p: never = y;
+}
+function f13(a: "" | undefined, b: "" | undefined) {
+    if (a ?? b ?? u(a)) {
+        const p: never = a;
+    }
+    else {
+        const p: never = a;
+        const q: never = b;
+    }
+}
+function f15(a: "" | undefined, b: true, d: boolean) {
+    if ((a ?? b) || d) {}
+    else {
+        const p: never = a;
+    }
+}
+export {};
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(6,11): error TS2322: Type '0 | 1 | undefined' is not assignable to type 'never'.
+          Type 'undefined' is not assignable to type 'never'.
+        a.ts(11,11): error TS2322: Type '0 | 1 | 2 | undefined' is not assignable to type 'never'.
+          Type 'undefined' is not assignable to type 'never'.
+        a.ts(15,15): error TS2322: Type '"" | undefined' is not assignable to type 'never'.
+          Type 'undefined' is not assignable to type 'never'.
+        a.ts(18,15): error TS2322: Type '"" | undefined' is not assignable to type 'never'.
+          Type 'undefined' is not assignable to type 'never'.
+        a.ts(19,15): error TS2322: Type '"" | undefined' is not assignable to type 'never'.
+          Type 'undefined' is not assignable to type 'never'.
+        a.ts(25,15): error TS2322: Type '"" | undefined' is not assignable to type 'never'.
+          Type 'undefined' is not assignable to type 'never'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
+    // Since microsoft/TypeScript#65754 a reference without type parameters has a generic key too, which an array literal and the
+    // array it is a clone of share, and the constraint of each type parameter of the source is read for the key.
+    test("the key of a comparison of type references is that of TypeScript 7.2", async () => {
+      using dir = project({
+        "a.ts": `// An array literal and the array that \`slice()\` returns have one key with a reference to a generic interface.
+interface Sliced<X> { slice(): Sliced<X>; length: string }
+export const generic: Sliced<0> = [];
+// An interface without type parameters and without \`this\` is no type reference: two keys.
+interface Plain { slice(): Plain; length: string }
+export const plain: Plain = [];
+`,
+        "b.ts": `// The constraint of \`T\` is read for the key of \`G<T>\` and any other type, which closes a cycle here.
+export {}
+interface G<X> { g: X }
+declare const c: boolean;
+function f<T extends ReturnType<typeof f>>(a: G<T>, b: { h: T }) {
+  return c ? a : b;
+}
+const probe: never = f(null!, null!);
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(3,14): error TS2322: Type 'never[]' is not assignable to type 'Sliced<0>'.
+          Types of property 'length' are incompatible.
+            Type 'number' is not assignable to type 'string'.
+        a.ts(6,14): error TS2322: Type 'never[]' is not assignable to type 'Plain'.
+          The types returned by 'slice(...).length' are incompatible between these types.
+            Type 'number' is not assignable to type 'string'.
+        b.ts(5,10): error TS7023: 'f' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.
+        b.ts(5,22): error TS2313: Type parameter 'T' has a circular constraint.
+        b.ts(8,7): error TS2322: Type 'any' is not assignable to type 'never'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
+    // In TypeScript the `this` parameter is the first parameter of a function, also one that an `@this` tag makes. So a
+    // `@param` tag can name it and make it optional, and it counts for the tags that are matched by position.
+    test("a JSDoc `@param` tag named `this` is about the `this` parameter", async () => {
+      using dir = project({
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: {
+            allowJs: true,
+            checkJs: true,
+            strict: true,
+            noEmit: true,
+            target: "esnext",
+            module: "esnext",
+            lib: ["esnext"],
+            types: [],
+          },
+          files: ["a.js"],
+        }),
+        "a.js": `/**
+ * @this {string}
+ * @param {number} [this]
+ * @param {number} [a]
+ */
+function optional(a) { return this; }
+/** @type {never} */
+const n1 = optional;
+/**
+ * @param {{a: number}} x
+ * @param {string} y
+ * @this {string}
+ */
+function patterns({a}, b) {}
+/** @type {never} */
+const n2 = patterns;
+class C {
+  /**
+   * @this {C}
+   * @param {C} [this]
+   */
+  set x() {}
+  /**
+   * @this {C}
+   * @param {C} [this]
+   */
+  m(...args) { return args.length; }
+}
+export { n1, n2, C };
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.js(8,7): error TS2322: Type '(this?: string | undefined, a?: number | undefined) => string | undefined' is not assignable to type 'never'.
+        a.js(10,25): error TS8024: JSDoc '@param' tag has name 'x', but there is no parameter with that name.
+        a.js(14,24): error TS7006: Parameter 'b' implicitly has an 'any' type.
+        a.js(16,7): error TS2322: Type '(this: string, { a }: { a: number; }, b: any) => void' is not assignable to type 'never'.
+        a.js(19,7): error TS2784: 'get' and 'set' accessors cannot declare 'this' parameters.
+        a.js(20,6): error TS1051: A 'set' accessor cannot have an optional parameter.
+        a.js(27,5): error TS7019: Rest parameter 'args' implicitly has an 'any[]' type."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
+    // TypeScript's binder visits the copy of the type arguments that the reparser puts into the `extends` clause, not the
+    // nodes of the comment. `checkJSDocAugmentsTagMatchesExtends` asks for the type of the comment's node: a type literal
+    // or a function type without a symbol is the empty type literal, and the type parameter of a mapped type or of `infer`
+    // is not declared. The class `Base` uses its type parameter, so the two types are compared in full.
+    test("the type in an `@extends` tag is that of the comment's own nodes, which have no symbols", async () => {
+      using dir = project({
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: {
+            allowJs: true,
+            checkJs: true,
+            noEmit: true,
+            target: "esnext",
+            module: "esnext",
+            lib: ["esnext"],
+            types: [],
+          },
+          files: ["a.js"],
+        }),
+        "a.js": `/** @template T */
+class Base {
+    /** @param {T} value */
+    constructor(value) {
+        this.value = value;
+    }
+}
+
+/** @extends {Base<{ a: number }>} */
+class D1 extends Base {}
+
+/** @extends {Base<(x: number) => void>} */
+class D2 extends Base {}
+
+/** @extends {Base<<U>(x: U) => U>} */
+class D3 extends Base {}
+
+/** @extends {Base<{ [K in "key"]: number }>} */
+class D4 extends Base {}
+
+/** @extends {Base<{ [K in "key"]: K }>} */
+class D5 extends Base {}
+
+/** @extends {Base<string extends infer U ? U : never>} */
+class D6 extends Base {}
+
+/** @extends {Base<{ [K in string]: K }>} */
+class D7 extends Base {}
+
+/** @extends {Base<{ [K in string]: number }>} */
+class D8 extends Base {}
+
+/** @extends {Base<{ [K in "a" | "b"]: number }>} */
+class D9 extends Base {}
+export { D1, D2, D3, D4, D5, D6, D7, D8, D9 };
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.js(9,15): error TS8023: JSDoc '@extends Base' does not match the 'extends Base' clause.
+        a.js(12,15): error TS8023: JSDoc '@extends Base' does not match the 'extends Base' clause.
+        a.js(15,15): error TS8023: JSDoc '@extends Base' does not match the 'extends Base' clause.
+        a.js(18,15): error TS8023: JSDoc '@extends Base' does not match the 'extends Base' clause.
+        a.js(21,15): error TS8023: JSDoc '@extends Base' does not match the 'extends Base' clause.
+        a.js(21,36): error TS2304: Cannot find name 'K'.
+        a.js(24,15): error TS8023: JSDoc '@extends Base' does not match the 'extends Base' clause.
+        a.js(24,45): error TS2304: Cannot find name 'U'.
+        a.js(27,15): error TS8023: JSDoc '@extends Base' does not match the 'extends Base' clause.
+        a.js(27,37): error TS2304: Cannot find name 'K'.
+        a.js(33,15): error TS8023: JSDoc '@extends Base' does not match the 'extends Base' clause."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
+    // `getSyntheticElementAccess` makes the access `obj[0]` a child of the element it is assigned to. A property access as
+    // the parent puts it in a constraint position, and `x!` as the parent is no declared type to keep.
+    test("the value of an array destructuring element is narrowed as a child of that element", async () => {
+      using dir = project({
+        "a.ts": `function f1(obj: (string | undefined)[], x: string) {
+    obj[0] = undefined;
+    [x!] = obj;
+}
+function f2(obj: (string | undefined)[], x: string) {
+    obj[0] = undefined;
+    [x] = obj;
+}
+function f3(obj: (string | undefined)[], x: string) {
+    obj[0] = undefined;
+    [(x!)] = obj;
+}
+function f4(obj: { p: string | undefined }, x: string) {
+    obj.p = undefined;
+    ({ p: x! } = obj);
+}
+function generic<T extends string | number>(obj: (string | number | boolean)[], t: T, a: { b: string | number }) {
+    obj[0] = t as T;
+    [a.b] = obj;
+    ({ 0: a.b } = obj);
+}
+export { f1, f2, f3, f4, generic };
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(3,6): error TS2322: Type 'string | undefined' is not assignable to type 'string'.
+          Type 'undefined' is not assignable to type 'string'.
+        a.ts(7,6): error TS2322: Type 'undefined' is not assignable to type 'string'.
+        a.ts(11,6): error TS2322: Type 'undefined' is not assignable to type 'string'.
+        a.ts(15,11): error TS2322: Type 'undefined' is not assignable to type 'string'.
+        a.ts(20,11): error TS2322: Type 'string | number | boolean' is not assignable to type 'string | number'.
+          Type 'boolean' is not assignable to type 'string | number'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
+    // With a second file, the order in which TypeScript created two types is an estimate. `Seq<K, any>`, which the erased
+    // signature of `filter` returns, is newer than `Seq<K, M>` with the clone of `M`, so the third `Seq` on the stack ends
+    // the comparison as deeply nested, and `size` is what fails.
+    test("a reference with a clone of a type parameter is not newer than the reference that an erased signature returns", async () => {
+      using dir = project({
+        "a.ts": `interface Collection<K, V> {
+    map<M extends object>(mapper: (value: V, key: K, iter: this) => M, context?: any): Collection<K, M>;
+    filter<F extends V>(predicate: (value: V, key: K, iter: this) => value is F, context?: any): Collection<K, F>;
+    readonly size: number;
+}
+interface Seq<K, V> extends Collection<K, V> {
+    readonly size: number | undefined;
+    map<M extends object>(mapper: (value: V, key: K, iter: this) => M, context?: any): Seq<K, M>;
+    filter<F extends V>(predicate: (value: V, key: K, iter: this) => value is F, context?: any): Seq<K, F>;
+    filter(predicate: (value: V, key: K, iter: this) => any, context?: any): this;
+}
+`,
+        "second.ts": `export {};
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(6,11): error TS2430: Interface 'Seq<K, V>' incorrectly extends interface 'Collection<K, V>'.
+          The types returned by 'map(...).size' are incompatible between these types.
+            Type 'number | undefined' is not assignable to type 'number'.
+              Type 'undefined' is not assignable to type 'number'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
+    // TypeScript clones the type parameters of a generic contextual signature each time it instantiates the signature for a
+    // function expression. So they are other types than those in the parameter type of the call.
+    test("a function expression has clones of the type parameters of its contextual signature of its own", async () => {
+      using dir = project({
+        "a.ts": `// The arrow function has clones of T of its own. The parameter \`cb\` of the call has other clones.
+declare function constrained<I>(i: I, cb: <T extends { a: I }>(x: T) => (y: T) => T): void;
+constrained(1, x => y => x);
+declare function tuple<I>(i: I, cb: <T>(x: T, y: I) => [T, string]): void;
+tuple(1, (x, y) => [x, y]);
+// The type of \`bind\` is not instantiated, and the arrow function still has clones of A and B.
+interface Monad<A> { Array: A[] }
+declare const setBind: <I>(identifier: I, bind: <A, B>(g: (a: A) => Monad<B>["Array"]) => (fa: Monad<A>["Array"]) => Monad<B>["Array"]) => void;
+setBind("Array", g => fa => fa.flatMap(g));
+export {};
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(3,26): error TS2719: Type 'T' is not assignable to type 'T'. Two different types with this name exist, but they are unrelated.
+          'T' is assignable to the constraint of type 'T', but 'T' could be instantiated with a different subtype of constraint '{ a: number; }'.
+        a.ts(5,21): error TS2719: Type 'T' is not assignable to type 'T'. Two different types with this name exist, but they are unrelated.
+          'T' could be instantiated with an arbitrary type which could be unrelated to 'T'.
+        a.ts(5,24): error TS2322: Type 'number' is not assignable to type 'string'.
+        a.ts(9,40): error TS2345: Argument of type '(a: A) => B[]' is not assignable to parameter of type '(this: undefined, value: A, index: number, array: A[]) => B | readonly B[]'.
+          Types of parameters 'a' and 'value' are incompatible.
+            Type 'A' is not assignable to type 'A'. Two different types with this name exist, but they are unrelated.
+              'A' could be instantiated with an arbitrary type which could be unrelated to 'A'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
+    // Since microsoft/TypeScript#65776, two generic signatures are compared without their return types if the parameters
+    // infer every type argument. So the return type of `viaArray` is not asked for while it is inferred (TS7023), and
+    // that of `Source<1000>.viaArray` is never instantiated (TS2589). `direct` infers `T` at the top level, where the
+    // return type decides whether it is widened, and nothing infers `W`.
+    test("no inference from the return type once the parameters infer every type argument", async () => {
+      using inProgress = project({
+        "a.ts": `declare function take(callback: <U>(values: U[]) => void): number;
+declare function takeDirect(callback: <U>(value: U) => void): number;
+declare function takeTwo(callback: <U, V>(values: U[]) => void): number;
+function viaArray<T>(values: T[]) {
+  return take(viaArray);
+}
+function direct<T>(value: T) {
+  return takeDirect(direct);
+}
+function extra<T, W>(values: T[]) {
+  return takeTwo(extra);
+}
+console.log(viaArray([1]), direct(1), extra([1]));
+`,
+      });
+      const whileInferred = await check(inProgress);
+      expect(whileInferred.stdout).toMatchInlineSnapshot(`
+        "a.ts(7,10): error TS7023: 'direct' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.
+        a.ts(10,10): error TS7023: 'extra' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions."
+      `);
+      expect(whileInferred.exitCode).toBe(1);
+
+      using deep = project({
+        "a.ts": `type Run<T, Stop extends number, Count extends 0[] = []> =
+    Stop extends Count["length"] ? T : Run<T, Stop, [...Count, 0]>;
+interface Source<Stop extends number> { viaArray<T>(values: T[]): Run<T, Stop>; direct<T>(value: T): Run<T, Stop> }
+interface ViaArray { viaArray<U>(values: U[]): void }
+interface Direct { direct<U>(value: U): void }
+declare const source: Source<1000>;
+export const viaArray: ViaArray = source;
+export const direct: Direct = source;
+`,
+      });
+      const instantiated = await check(deep);
+      expect(instantiated.stdout).toMatchInlineSnapshot(
+        `"a.ts(8,14): error TS2589: Type instantiation is excessively deep and possibly infinite."`,
+      );
+      expect(instantiated.exitCode).toBe(1);
+    });
+
+    // TypeScript makes the union `U<B>` again each time the base type of `B` is instantiated, and compares "a" with
+    // `${string & B}` for that, which asks for the members of `B` and instantiates the base type again. After 100 levels
+    // it reports TS5115.
+    test("a union with an alias and a template literal over the interface that extends it has no end", async () => {
+      using dir = project({
+        "a.ts": `type U<T> = "a" | \`\${string & T}\`;
+interface Box<T> { v: T }
+// The members of B are asked for while its base type is instantiated, 50 times over.
+export interface B extends Box<U<B>> { x: number }
+// Without a member of its own, "a" is assignable to B and the union is reduced at once.
+export interface Empty extends Box<U<Empty>> {}
+// A union without an alias is not made again.
+export interface Inline extends Box<"a" | \`\${string & Inline}\`> { x: number }
+class Holder<T> { v!: T }
+export class C extends Holder<U<C>> { x = 1 }
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(4,18): error TS2310: Type 'B' recursively references itself as a base type.
+        a.ts(4,18): error TS5115: Instantiations of the following types appear infinitely circular: 'Box', 'U'.
+        a.ts(6,18): error TS2310: Type 'Empty' recursively references itself as a base type.
+        a.ts(8,18): error TS2310: Type 'Inline' recursively references itself as a base type.
+        a.ts(10,14): error TS2310: Type 'C' recursively references itself as a base type.
+        a.ts(10,31): error TS5115: Instantiations of the following types appear infinitely circular: 'Holder', 'U'."
       `);
       expect(exitCode).toBe(1);
     });

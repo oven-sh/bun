@@ -71,7 +71,7 @@ use std::cell::OnceCell;
 /// children, where whitespace and `//` are text.
 #[inline]
 pub fn skip_trivia(text: &[u8], at: u32) -> u32 {
-    spans::skip_trivia(text, at as usize) as u32
+    spans::skip_trivia_or_irregular(text, at as usize) as u32
 }
 
 /// Skips whitespace and comments backward from `at`. Returns the end of the previous token, or 0.
@@ -82,7 +82,7 @@ pub fn skip_trivia(text: &[u8], at: u32) -> u32 {
 /// expression (`/\/\//`), or in a template that started on an earlier line. `file.token_before(..)` is always right.
 #[inline]
 pub fn skip_trivia_back(text: &[u8], at: u32) -> u32 {
-    spans::skip_trivia_back(text, at as usize) as u32
+    spans::skip_trivia_back_or_irregular(text, at as usize) as u32
 }
 
 /// Returns the length of the token at the start of `text`. It's 0 only if `text` is empty.
@@ -452,7 +452,7 @@ fn is_whitespace(text: &[u8]) -> bool {
         at += match bun_core::lexer::char_and_size(text, at) {
             _ if byte <= b' ' => 1,
             (0x2028 | 0x2029, size) => size,
-            (c @ 0x80.., size) if bun_core::lexer::is_white_space_single_line(c) => size,
+            (c @ 0x80.., size) if bun_core::lexer::is_white_space_or_irregular(c) => size,
             _ => return false,
         };
     }

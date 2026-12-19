@@ -306,6 +306,9 @@ pub(super) struct Binder<'f, 's> {
     is_reached: bool,
     /// The nodes being bound are added to `unchecked_exprs` and `unchecked_types`.
     is_unchecked: bool,
+    /// The nodes being bound are those of a JSDoc comment itself, not the reparser's clones of them. tsgo's binder
+    /// never visits them, so they have no symbols and no locals.
+    is_unbound: bool,
     /// Until the file is finished, `start` of a label's flow node identifies its entry here.
     label_edges: Vec<Label>,
     /// An index in `label_edges` and an antecedent of that label. See `Label::indexed_edges`.
@@ -331,6 +334,12 @@ pub(super) struct Binder<'f, 's> {
     in_assignment_pattern: bool,
     true_target: FlowId,
     false_target: FlowId,
+    /// `currentNullishTarget`: where a nullish left operand goes, for the `??` or `??=` whose left
+    /// operand is being bound.
+    nullish_target: FlowId,
+    /// `currentFalsyTarget`: where a left operand of that `??` or `??=` goes that is falsy but not
+    /// nullish.
+    falsy_target: FlowId,
     pre_switch: FlowId,
     /// The name, the targets of `break` and `continue` with that label, and whether either has been
     /// seen.
@@ -442,6 +451,7 @@ impl<'f, 's> Binder<'f, 's> {
             flow: UNREACHABLE,
             is_reached: false,
             is_unchecked: false,
+            is_unbound: false,
             label_edges: std::mem::take(&mut buffers.label_edges),
             edges_of_long_labels: Default::default(),
             private_names_of_classes: Default::default(),
@@ -458,6 +468,8 @@ impl<'f, 's> Binder<'f, 's> {
             in_assignment_pattern: false,
             true_target: FlowId::NONE,
             false_target: FlowId::NONE,
+            nullish_target: FlowId::NONE,
+            falsy_target: FlowId::NONE,
             pre_switch: UNREACHABLE,
             labels: Vec::new(),
             cur_fn: FnId::NONE,
@@ -1465,24 +1477,30 @@ impl<'f, 's> Binder<'f, 's> {
 
     fn flow_conditions(&mut self, expr: ExprId, on_true: FlowId, on_false: FlowId) {
         let mut is_narrowing = None;
-        let t = self.flow_condition(true, self.flow, expr, &mut is_narrowing);
+        let t = self.flow_condition(ConditionKind::True, self.flow, expr, &mut is_narrowing);
         self.add_edge(on_true, t);
-        let f = self.flow_condition(false, self.flow, expr, &mut is_narrowing);
+        let f = self.flow_condition(ConditionKind::False, self.flow, expr, &mut is_narrowing);
         self.add_edge(on_false, f);
     }
 
     fn flow_condition(
         &mut self,
-        sense: bool,
+        kind: ConditionKind,
         before: FlowId,
         expr: ExprId,
         is_narrowing: &mut Option<bool>,
     ) -> FlowId {
+        let sense = kind == ConditionKind::True;
+        let non_nullish = kind == ConditionKind::FalsyNonNullish;
         if before == UNREACHABLE {
             return before;
         }
         if expr.is_none() {
             return if sense { before } else { UNREACHABLE };
+        }
+        // `true` is never falsy and `null` is always nullish, in parentheses too.
+        if non_nullish && matches!(self.f[expr].kind, ExprKind::True | ExprKind::Null) {
+            return UNREACHABLE;
         }
         // `createFlowCondition`: the keyword determines the branch taken, unless it is
         // parenthesized, an operand of `??`, or the expression before a `?.`.
@@ -1500,11 +1518,7 @@ impl<'f, 's> Binder<'f, 's> {
             return before;
         }
         self.set_flow_node_referenced(before);
-        self.new_flow(Flow::Cond {
-            before,
-            expr,
-            sense,
-        })
+        self.new_flow(Flow::Cond { before, expr, kind })
     }
 
     fn flow_mutation(&mut self, node: Flow) {
@@ -1760,23 +1774,34 @@ impl<'f, 's> Binder<'f, 's> {
         self.b.symbols[equals.idx()].flags |= SymFlags::NAMESPACE_MODULE;
     }
 
-    /// `lookupName`: the symbol named `name` in `scope` itself, or among the exports of the
-    /// declaration whose body is `scope`.
-    fn lookup_name(&self, name: Atom, scope: ScopeId) -> Option<SymbolId> {
-        let s = &self.b.scopes[scope.idx()];
-        if let Some(&local) = self.tables[s.locals.idx()].get(name) {
-            let export_symbol = self.b.symbols[local.idx()].export_symbol;
-            return Some(if export_symbol.is_some() {
-                export_symbol
-            } else {
-                local
-            });
+    /// `lookupName`: the value or alias named `name` in `scope` or in a scope around it, up to the container, or an
+    /// export of the declaration whose body one of them is. The nearest one hides the others. A type hides nothing.
+    fn lookup_name(&self, name: Atom, mut scope: ScopeId) -> Option<SymbolId> {
+        let container = self.b.container_scope(scope);
+        let hides = SymFlags::VALUE | SymFlags::EXPORT_VALUE | SymFlags::ALIAS;
+        loop {
+            let s = &self.b.scopes[scope.idx()];
+            if let Some(&local) = self.tables[s.locals.idx()].get(name)
+                && self.b.symbols[local.idx()].flags.intersects(hides)
+            {
+                let export_symbol = self.b.symbols[local.idx()].export_symbol;
+                return Some(if export_symbol.is_some() {
+                    export_symbol
+                } else {
+                    local
+                });
+            }
+            let declared = self.symbol_of_container(scope);
+            if declared.is_some()
+                && let Some(symbol) = self.export_of(declared, name)
+            {
+                return Some(symbol);
+            }
+            if scope == container {
+                return None;
+            }
+            scope = s.parent;
         }
-        let container = self.symbol_of_container(scope);
-        if container.is_none() {
-            return None;
-        }
-        self.export_of(container, name)
     }
 
     /// `container.Symbol()` of the container whose scope is `scope`. Also `NONE` where `fn_symbol`
@@ -2039,12 +2064,8 @@ impl<'f, 's> Binder<'f, 's> {
             if name.is_none() && key.is_none() {
                 continue;
             }
-            let symbol = match self.lookup_entity(obj, scope) {
-                Some(symbol) => symbol,
-                None => match self.lookup_entity(obj, self.b.container_scope(scope)) {
-                    Some(symbol) => symbol,
-                    None => continue,
-                },
+            let Some(symbol) = self.lookup_entity(obj, scope) else {
+                continue;
             };
             let Some(owner) = self.initializer_symbol(symbol) else {
                 continue;
@@ -4207,9 +4228,12 @@ impl<'f, 's> Binder<'f, 's> {
             self.ty(t);
         }
         self.heritage_types(c.implements);
+        // `checkJSDocAugmentsTagMatchesExtends`: `getTypeFromTypeNode(tag.ClassName())`, for a node of the comment.
+        let was_unbound = std::mem::replace(&mut self.is_unbound, true);
         for tag in self.f.augments_tags_of(id) {
             self.ty(tag.class_name);
         }
+        self.is_unbound = was_unbound;
         let was_unchecked = std::mem::replace(&mut self.is_unchecked, true);
         self.heritage_types(c.other_implements);
         self.is_unchecked = was_unchecked;
@@ -4726,6 +4750,16 @@ impl<'f, 's> Binder<'f, 's> {
 
     /// Binds `id`. If `id` is a type operator, returns its operand unbound, with `by_alias` and `scope_change_of` set for it.
     fn ty_or_operand(&mut self, id: TypeNodeId) -> Option<TypeNodeId> {
+        // `getTypeFromTypeLiteralOrFunctionOrConstructorTypeNode`: without a symbol its type is `emptyTypeLiteralType`,
+        // and nothing inside it is resolved.
+        if self.is_unbound
+            && matches!(
+                self.f[id].kind,
+                TypeNodeKind::Fn(_) | TypeNodeKind::Object(_)
+            )
+        {
+            return None;
+        }
         self.b.type_scope[id.idx()] = self.scope;
         if self.is_unchecked {
             self.b.unchecked_types.push(id);
@@ -4916,6 +4950,14 @@ impl<'f, 's> Binder<'f, 's> {
                 self.ty(no);
                 self.conditional_type_depth -= 1;
             }
+            // `getTypeFromInferTypeNode`, `getInferTypeParameters`: the type parameter has no symbol, and the
+            // conditional type has no locals.
+            TypeNodeKind::Infer(param) if self.is_unbound => {
+                let constraint = self.f[param].constraint;
+                if constraint.is_some() {
+                    self.ty(constraint);
+                }
+            }
             TypeNodeKind::Infer(param) => {
                 // It belongs to the conditional type whose `extends` type contains it, regardless
                 // of other enclosing nodes. Outside of any conditional type, only its constraint
@@ -4951,14 +4993,22 @@ impl<'f, 's> Binder<'f, 's> {
                 let mapped = &self.f[m];
                 self.note_infer(self.f[mapped.param].constraint, InferPosition::MappedKey);
                 self.push_scope(ScopeKind::TypeParams, SymbolId::NONE);
-                self.type_params(Span::new(mapped.param.0, 1), FnId::NONE);
+                // `getTypeParameterFromMappedType`: the type parameter has no symbol.
+                if self.is_unbound {
+                    let constraint = self.f[mapped.param].constraint;
+                    if constraint.is_some() {
+                        self.ty(constraint);
+                    }
+                } else {
+                    self.type_params(Span::new(mapped.param.0, 1), FnId::NONE);
+                }
                 if mapped.name_ty.is_some() {
                     self.ty(mapped.name_ty);
                 }
                 if mapped.ty.is_some() {
                     self.ty(mapped.ty);
                 }
-                if !mapped.members.is_empty() {
+                if !mapped.members.is_empty() && !self.is_unbound {
                     let was_unchecked = std::mem::replace(&mut self.is_unchecked, true);
                     self.members(mapped.members, MemberOwner::TypeLiteral(id));
                     self.is_unchecked = was_unchecked;
@@ -5805,14 +5855,47 @@ impl<'f, 's> Binder<'f, 's> {
         // On the way down, do what `expr` and this function do before the left operand, for each
         // logical operator on the spine. Each entry has the operator, its right operand, its
         // targets, the label before its right operand, and the value `scope_change_of` had outside
-        // it.
-        let mut spine: SmallVec<[(ExprId, ExprId, (FlowId, FlowId), FlowId, FnId); 4]> =
+        // it. The entry of a `??` or `??=` also has its left operand, the target of a left operand
+        // that is falsy but not nullish, and the values `nullish_target` and `falsy_target` had
+        // outside it.
+        type Falsy = Option<(ExprId, FlowId, (FlowId, FlowId))>;
+        let mut spine: SmallVec<[(ExprId, ExprId, (FlowId, FlowId), FlowId, FnId, Falsy); 4]> =
             SmallVec::new();
         let (mut node, mut operands, mut on) = (id, (left, right), (on_true, on_false));
         let mut scope_change_of = self.scope_change_of;
         loop {
             let pre_right = self.branch_label();
-            spine.push((node, operands.1, on, pre_right, scope_change_of));
+            // `bindNullishCoalescingLeft`, up to the left operand.
+            let is_nullish = matches!(
+                self.f[node].kind,
+                ExprKind::Binary {
+                    op: BinOp::Nullish,
+                    ..
+                } | ExprKind::Assign {
+                    op: Some(BinOp::Nullish),
+                    ..
+                }
+            );
+            let falsy = if is_nullish {
+                let is_before_chain = matches!(self.b.parent_of_expr(node), Parent::Expr(parent)
+                    if self.chain_of(parent) == Some((node, ChainLink::Start)));
+                let target = if is_before_chain {
+                    // "In (a ?? b)?.c, a falsy, non-nullish a continues the chain"
+                    on.0
+                } else if on.1 == self.nullish_target {
+                    // "In (a ?? b) ?? c, a falsy, non-nullish a makes the left operand of the
+                    // outer ?? falsy and non-nullish"
+                    self.falsy_target
+                } else {
+                    on.1
+                };
+                let outer = (self.nullish_target, self.falsy_target);
+                (self.nullish_target, self.falsy_target) = (pre_right, target);
+                Some((operands.0, target, outer))
+            } else {
+                None
+            };
+            spine.push((node, operands.1, on, pre_right, scope_change_of, falsy));
             let is_and = matches!(
                 self.f[node].kind,
                 ExprKind::Binary { op: BinOp::And, .. }
@@ -5849,8 +5932,24 @@ impl<'f, 's> Binder<'f, 's> {
             (node, operands) = (operands.0, (left, right));
         }
         // On the way up, bind the right operands, innermost first.
-        while let Some((node, right, on, pre_right, scope_change_of)) = spine.pop() {
+        while let Some((node, right, on, pre_right, scope_change_of, falsy)) = spine.pop() {
             let me = Parent::Expr(node);
+            // `bindNullishCoalescingLeft`, after the left operand.
+            if let Some((operand, target, outer)) = falsy {
+                (self.nullish_target, self.falsy_target) = outer;
+                if self.is_logical(operand) {
+                    // "Conservatively assume that any falsy outcome of a logical left operand may
+                    // be non-nullish"
+                    let nullish = self.finish_label(pre_right);
+                    self.add_edge(target, nullish);
+                } else if target != on.0 {
+                    // "When the targets are the same, the true condition of a non-nullish left
+                    // operand already applies"
+                    let kind = ConditionKind::FalsyNonNullish;
+                    let non_nullish = self.flow_condition(kind, self.flow, operand, &mut None);
+                    self.add_edge(target, non_nullish);
+                }
+            }
             self.flow = self.finish_label(pre_right);
             if is_assignment && node == id {
                 self.true_target = FlowId::NONE;

@@ -1704,8 +1704,8 @@ impl<'p, 's> Checker<'p, 's> {
         self.conditional_type_cached(file, node, mapper, request)
     }
 
-    /// The call for a member neither reads nor writes `root.instantiations`. FOR SPEED: it still shares the
-    /// entries that it would only recompute, see `Program::conditionals`.
+    /// The call for a member neither reads nor writes `root.instantiations`: tsgo makes it for every union that has
+    /// the member, and each time it adds what it instantiates to `instantiationCount`.
     fn conditional_type_cached(
         &mut self,
         file: FileId,
@@ -1718,10 +1718,9 @@ impl<'p, 's> Checker<'p, 's> {
             ConditionalRequest::Member => None,
         };
         let q = Query::Cond(file, node, mapper);
-        if alias.is_none()
+        if let ConditionalRequest::Instantiation(None) = request
             && let Some((known, is_repeatable)) =
                 (self.p.conditionals).get(&self.task, &(file, node, mapper))
-            && (is_repeatable || matches!(request, ConditionalRequest::Instantiation(_)))
         {
             // The call in progress will overwrite the entry.
             if !is_repeatable && self.is_in_flight(q) {
@@ -1744,17 +1743,6 @@ impl<'p, 's> Checker<'p, 's> {
         // A call that ends at `tailCount == 1000` reports that every time.
         let is_repeatable = self.non_cacheable_mark() == mark && !self.is_error_type(ty);
         match (self.leave(q), request) {
-            (Ok(stored), ConditionalRequest::Member) => {
-                if is_repeatable {
-                    (self.p.conditionals).insert(
-                        &self.task,
-                        (file, node, mapper),
-                        (ty, true),
-                        stored,
-                    );
-                }
-                ty
-            }
             // If the query was in progress several times, the outermost one stores last.
             (Ok(stored), ConditionalRequest::Instantiation(None)) => {
                 let entry = (ty, is_repeatable);
@@ -1770,7 +1758,8 @@ impl<'p, 's> Checker<'p, 's> {
                 self.cache_provisionally(q, u64::from(ty.0), open);
                 ty
             }
-            (_, ConditionalRequest::Instantiation(Some(_))) => ty,
+            (Ok(_), ConditionalRequest::Member)
+            | (_, ConditionalRequest::Instantiation(Some(_))) => ty,
         }
     }
 
@@ -1834,7 +1823,7 @@ impl<'p, 's> Checker<'p, 's> {
                             None,
                         );
                     }
-                    // FOR SPEED: a cached `getConditionalType`. `part` isn't a union, and without a
+                    // `getConditionalType`, as a query of its own. `part` isn't a union, and without a
                     // type variable nothing is deferred, so no type ends up with the merged mapper.
                     let has_type_variables = (c.types().mapper_flags(one))
                         .contains(ObjectFlags::COULD_CONTAIN_TYPE_VARIABLES);
@@ -2470,6 +2459,10 @@ impl<'p, 's> Checker<'p, 's> {
                 .is_none()
         {
             return Some((self.type_from_node(file, of), true));
+        }
+        // `getConstraintTypeFromMappedType` is the error type if the type parameter has no symbol.
+        if self.bound(file).type_param_symbol[self.mapped_decl(file, node).param.idx()].is_none() {
+            return None;
         }
         let declared = self.type_from_node(file, constraint);
         let declared = self.non_distributed(declared);

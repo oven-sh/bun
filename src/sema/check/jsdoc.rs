@@ -183,26 +183,45 @@ pub(super) struct Link<'a> {
 /// `parseJSDocComment` for the comment at `start..end` in `source`. Returns each `{@link a.b}`,
 /// `{@linkcode a.b}` and `{@linkplain a.b}` that has a name.
 pub(super) fn links<'a>(
-    source: &'a [u8],
+    hir: &'a crate::hir::File<'_>,
     start: usize,
     end: usize,
     is_stack_low: &'a dyn Fn() -> bool,
 ) -> Vec<Link<'a>> {
-    let mut reader = Reader::new(source, start, end, Flavor::TypeScript, true, is_stack_low);
+    let mut reader = Reader::new(
+        &hir.text,
+        start,
+        end,
+        Flavor::TypeScript,
+        true,
+        is_stack_low,
+    );
+    reader.is_white_space = white_space_single_line(hir.skips_irregular_white_space);
     reader.parse_jsdoc_comment_worker(start);
     reader.links
 }
 
-/// Returns the tags of the comment at `start..end` in `source`, by TypeScript's rules.
+/// Returns the tags of the comment at `start..end` in `source`, by TypeScript's rules. `skips_irregular_white_space` is
+/// that of the file: the text of a default library file is not in its `hir::File`.
 pub(super) fn tags(
     source: &[u8],
+    skips_irregular_white_space: bool,
     start: usize,
     end: usize,
     is_stack_low: &dyn Fn() -> bool,
 ) -> SmallVec<[Tag; 8]> {
     let mut reader = Reader::new(source, start, end, Flavor::TypeScript, false, is_stack_low);
+    reader.is_white_space = white_space_single_line(skips_irregular_white_space);
     reader.parse_jsdoc_comment_worker(start);
     reader.tags
+}
+
+/// `IsWhiteSpaceSingleLine` of the parser that read a file (`hir::FileIn::skips_irregular_white_space`).
+fn white_space_single_line(skips_irregular_white_space: bool) -> fn(i32) -> bool {
+    match skips_irregular_white_space {
+        true => lexer::is_white_space_or_irregular,
+        false => lexer::is_whitespace,
+    }
 }
 
 /// Returns the position of the closing bracket that matches the brackets around `from`, or the end
@@ -563,6 +582,9 @@ fn is_array_type(type_expression: Option<TypeExpr>) -> bool {
 /// lists, and no types except `Object`.
 struct Reader<'a, 's> {
     flavor: Flavor,
+    /// `IsWhiteSpaceSingleLine`. TypeScript 7.2 takes ECMAScript's WhiteSpace. `syntax::read` sets what the parser of the
+    /// file takes, which for `bun lint` is what TypeScript took until 7.1.
+    is_white_space: fn(i32) -> bool,
     /// If set, `links` is filled and `tags` isn't. Otherwise, without `syntax`, it's the other way
     /// around.
     collects_links: bool,
@@ -609,6 +631,10 @@ impl<'a, 's> Reader<'a, 's> {
     ) -> Self {
         Reader {
             flavor,
+            is_white_space: match flavor {
+                Flavor::TypeScript => lexer::is_whitespace,
+                Flavor::Oxc => lexer::is_white_space_or_irregular,
+            },
             collects_links,
             is_stack_low,
             syntax: None,
@@ -685,7 +711,7 @@ impl<'a, 's> Reader<'a, 's> {
                 JSDocToken::EndOfFile
             }
             Some(b'\t' | 0x0B | 0x0C | b' ') => {
-                pos = lexer::end_of_run(text, pos, lexer::is_white_space_single_line);
+                pos = lexer::end_of_run(text, pos, self.is_white_space);
                 JSDocToken::WhitespaceTrivia
             }
             Some(b'@') => JSDocToken::At,
@@ -769,7 +795,7 @@ impl<'a, 's> Reader<'a, 's> {
                 // "@ doesn't start a new tag inside ``, and elsewhere, only after whitespace and
                 // before identifier"
                 if ch == b'@'
-                    && lexer::is_white_space_single_line(lexer::last_char(&text[..pos]).0)
+                    && (self.is_white_space)(lexer::last_char(&text[..pos]).0)
                     && lexer::is_identifier_start(lexer::char_and_size(text, pos + 1).0 as u32)
                 {
                     break;
@@ -798,7 +824,7 @@ impl<'a, 's> Reader<'a, 's> {
         let rest = self.text.get(self.scanner.pos..).unwrap_or_default();
         size == 0
             || lexer::is_identifier_start(ch as u32)
-            || lexer::is_white_space_single_line(ch)
+            || (self.is_white_space)(ch)
             || lexer::starts_with_line_break(rest)
     }
 
@@ -2123,7 +2149,7 @@ impl<'a, 's> Reader<'a, 's> {
                 margin.get_or_insert(indent);
                 indent += token_len;
                 // `removeTrailingWhitespace`
-                let is_white_space = lexer::is_white_space_single_line;
+                let is_white_space = self.is_white_space;
                 has_comment |= lexer::end_of_run(self.text, self.scanner.start, is_white_space)
                     < self.scanner.pos;
                 self.save_comment_text(self.scanner.start, self.scanner.pos);
@@ -2264,6 +2290,9 @@ pub mod syntax {
     /// position state is kept between two calls. After a call the file's lists are unchanged,
     /// except for the parser's errors (`mark`).
     pub trait Syntax {
+        /// `IsWhiteSpaceSingleLine` of the scanner that reads the file.
+        fn white_space_single_line(&self) -> fn(i32) -> bool;
+
         /// `nextToken`. Returns the token `Scan` finds starting at `from`, which is the current
         /// token's `TokenEnd`.
         fn next_token(&mut self, from: usize) -> JSDocScannerState;
@@ -2317,6 +2346,7 @@ pub mod syntax {
     ) -> JsDoc<'a> {
         let flavor = super::Flavor::TypeScript;
         let mut reader = super::Reader::new(source, start, end, flavor, false, is_stack_low);
+        reader.is_white_space = syntax.white_space_single_line();
         reader.syntax = Some(syntax);
         JsDoc {
             start: start as u32,

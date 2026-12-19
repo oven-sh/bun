@@ -765,6 +765,7 @@ impl Stretch {
             script_for_project: _,
             runs_beside_loader: _,
             legacy_decorators: _,
+            skips_irregular_white_space: _,
             source_len: _,
             text: _,
             body: _,

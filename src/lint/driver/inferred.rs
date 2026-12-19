@@ -262,6 +262,7 @@ impl<'e> Inferred<'e> {
                 skips_file_diagnostics: true,
                 shares_every_file: true,
                 prefers_project_typescript_libs: true,
+                parses_as_before_typescript_7_1: true,
                 ..Default::default()
             },
             stops_like_tsc: false,

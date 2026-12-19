@@ -2,7 +2,7 @@
 //! 1240, 1241, 1270, 1271.
 //!
 //! Mirrors `getLegacyDecoratorCallSignature`, `getESDecoratorCallSignature`, `resolveDecorator`, `checkDecorator` and
-//! `checkGrammarDecorator` in TypeScript 7.1's checker.go and grammarchecks.go.
+//! `checkGrammarDecorator` in TypeScript 7.2's checker.go and grammarchecks.go.
 
 use super::call::{CallLike, CallOutcome, ExpectsReturn, ResolvedCall};
 use super::errors_statements::is_binder_diagnostic;

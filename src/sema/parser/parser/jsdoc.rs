@@ -342,6 +342,10 @@ fn is_jsdoc_only_token(at: JSDocScannerState) -> bool {
 // ───────────────────────────── calls from jsdoc.go into parser.go ─────────────────────────────
 
 impl<const GENERAL: bool> Syntax for Parser<'_, GENERAL> {
+    fn white_space_single_line(&self) -> fn(i32) -> bool {
+        self.lx.white_space_single_line()
+    }
+
     fn next_token(&mut self, from: usize) -> JSDocScannerState {
         if self.has_failed() {
             return self.rejected_state();

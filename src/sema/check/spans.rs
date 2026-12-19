@@ -21,11 +21,13 @@ use std::hint::cold_path;
 // ───────────────────────────── the text ─────────────────────────────
 
 /// `IsWhiteSpaceLike` for a non-ASCII character. Returns its length in bytes, or 0 if there's none
-/// at `at`.
-fn white_space_len(text: &[u8], at: usize) -> usize {
+/// at `at`. With `IRREGULAR`, U+0085 and U+200B are white space too, as for the parsers that skip them.
+fn white_space_len<const IRREGULAR: bool>(text: &[u8], at: usize) -> usize {
     match lexer::char_and_size(text, at) {
         (0x2028 | 0x2029, size) => size,
-        (c @ 0x80.., size) if lexer::is_white_space_single_line(c) => {
+        (c @ 0x80.., size)
+            if lexer::is_whitespace(c) || IRREGULAR && matches!(c, 0x85 | 0x200B) =>
+        {
             cold_path();
             size
         }
@@ -120,7 +122,7 @@ fn trim_white_space_left(mut line: &[u8]) -> &[u8] {
     loop {
         let len = match line.first() {
             Some(b' ' | b'\t' | 0x0B | 0x0C | b'\n' | b'\r') => 1,
-            _ => white_space_len(line, 0),
+            _ => white_space_len::<false>(line, 0),
         };
         match len {
             0 => return line,
@@ -179,8 +181,22 @@ pub fn skip_trivia(text: &[u8], at: usize) -> usize {
     skip_trivia_ex(text, at, false)
 }
 
+/// `skip_trivia` for the text of a file that was read by a parser for which U+0085 and U+200B are white space: oxc,
+/// and TypeScript until 7.1. `bun lint` and `bun fmt` read files so.
+pub fn skip_trivia_or_irregular(text: &[u8], at: usize) -> usize {
+    skip_trivia_in::<true>(text, at, false)
+}
+
 /// `SkipTriviaEx`. `stop_after_line_break` is `StopAfterLineBreak`.
-pub(super) fn skip_trivia_ex(text: &[u8], mut at: usize, stop_after_line_break: bool) -> usize {
+pub(super) fn skip_trivia_ex(text: &[u8], at: usize, stop_after_line_break: bool) -> usize {
+    skip_trivia_in::<false>(text, at, stop_after_line_break)
+}
+
+fn skip_trivia_in<const IRREGULAR: bool>(
+    text: &[u8],
+    mut at: usize,
+    stop_after_line_break: bool,
+) -> usize {
     loop {
         match text.get(at) {
             Some(&line_break @ (b'\n' | b'\r')) => {
@@ -204,7 +220,7 @@ pub(super) fn skip_trivia_ex(text: &[u8], mut at: usize, stop_after_line_break: 
             },
             // `isShebangTrivia`, `scanShebangTrivia`
             Some(b'#') if at == 0 && text.starts_with(b"#!") => at = line_end(text, 2),
-            Some(&b) if b >= 0x80 => match white_space_len(text, at) {
+            Some(&b) if b >= 0x80 => match white_space_len::<IRREGULAR>(text, at) {
                 0 => return at,
                 len => at += len,
             },
@@ -269,7 +285,7 @@ fn iterate_comment_ranges(text: &[u8], mut pos: usize, side: CommentSide) -> Vec
                     ranges.push((start, pos));
                 }
             }
-            _ => match white_space_len(text, pos) {
+            _ => match white_space_len::<false>(text, pos) {
                 0 => break,
                 len => pos += len,
             },
@@ -307,6 +323,15 @@ fn line_comment_start(line: &[u8]) -> Option<usize> {
 /// Returns the end of the token before `pos` by scanning back over whitespace and comments. A
 /// missing node is positioned there (`createMissingNode`).
 pub fn skip_trivia_back(text: &[u8], pos: usize) -> usize {
+    skip_trivia_back_in::<false>(text, pos)
+}
+
+/// `skip_trivia_back` for the text that `skip_trivia_or_irregular` is for.
+pub fn skip_trivia_back_or_irregular(text: &[u8], pos: usize) -> usize {
+    skip_trivia_back_in::<true>(text, pos)
+}
+
+fn skip_trivia_back_in<const IRREGULAR: bool>(text: &[u8], pos: usize) -> usize {
     let mut at = pos.min(text.len());
     loop {
         let before = at;
@@ -323,9 +348,9 @@ pub fn skip_trivia_back(text: &[u8], pos: usize) -> usize {
                 at -= 1;
             } else if b < 0x80 {
                 break;
-            } else if at >= 2 && white_space_len(text, at - 2) == 2 {
+            } else if at >= 2 && white_space_len::<IRREGULAR>(text, at - 2) == 2 {
                 at -= 2;
-            } else if at >= 3 && white_space_len(text, at - 3) == 3 {
+            } else if at >= 3 && white_space_len::<IRREGULAR>(text, at - 3) == 3 {
                 at -= 3;
             } else {
                 break;
@@ -627,9 +652,9 @@ fn regex_end(text: &[u8], start: usize) -> usize {
     while at > body {
         if matches!(text[at - 1], b' ' | b'\t' | 0x0B | 0x0C | b';') {
             at -= 1;
-        } else if at >= body + 2 && white_space_len(text, at - 2) == 2 {
+        } else if at >= body + 2 && white_space_len::<false>(text, at - 2) == 2 {
             at -= 2;
-        } else if at >= body + 3 && white_space_len(text, at - 3) == 3 {
+        } else if at >= body + 3 && white_space_len::<false>(text, at - 3) == 3 {
             at -= 3;
         } else {
             break;
@@ -1040,7 +1065,7 @@ impl<'a, 's> Spans<'a, 's> {
     }
 
     fn skip_trivia(self, at: usize) -> usize {
-        skip_trivia(self.text, at)
+        self.hir.skip_trivia(at)
     }
 
     /// Returns the position past `token` if it's the next token after `at`, otherwise `at`.
@@ -1189,7 +1214,7 @@ impl<'a, 's> Spans<'a, 's> {
         let mut at = pos;
         std::iter::from_fn(move || {
             loop {
-                let end = skip_trivia_back(self.text, at);
+                let end = self.hir.skip_trivia_back(at);
                 if end == 0 || end <= floor {
                     return None;
                 }
@@ -1768,7 +1793,7 @@ impl<'s> Checker<'_, 's> {
     /// Returns the end of the token before `pos` by scanning back over whitespace and comments.
     /// This is the position of a missing node, and `node.Pos()` of the node that starts at `pos`.
     pub(super) fn end_of_token_before(&self, file: FileId, pos: u32) -> u32 {
-        skip_trivia_back(&self.hir(file).text, pos as usize) as u32
+        self.hir(file).skip_trivia_back(pos as usize) as u32
     }
 }
 

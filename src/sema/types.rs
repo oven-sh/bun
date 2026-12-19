@@ -1817,7 +1817,9 @@ pub struct Provenance<'s> {
     /// of the one type is that type. Also for a union or an intersection with a constituent that has
     /// `ObjectFlags::HAS_OTHER_INSTANTIATION`, if `alias` has no type arguments and isn't declared at
     /// the top level of a file (`isNonGenericTopLevelType`). Also for a type below the type arguments
-    /// of an import type that references none of the type parameters in scope.
+    /// of an import type that references none of the type parameters in scope. Also for a union with an
+    /// alias whose string literal types `getUnionTypeEx` compares with an object type
+    /// (`Checker::compares_string_literals_with_tags`).
     pub has_other_instantiation: bool,
 }
 
@@ -4817,7 +4819,13 @@ impl<'p, 's> Types<'p, 's> {
     /// only about half of them. The caller orders two types with the same height.
     #[inline]
     pub fn nesting_order(&self, a: TypeId, b: TypeId) -> std::cmp::Ordering {
-        self.rank(a).height.cmp(&self.rank(b).height)
+        self.height(a).cmp(&self.height(b))
+    }
+
+    /// The height that `nesting_order` compares: one more than that of the highest type that the key of `id` mentions.
+    #[inline]
+    pub fn height(&self, id: TypeId) -> u32 {
+        self.rank(id).height
     }
 
     /// True if the key of `whole` mentions `part`, directly or through the types in it. tsgo creates a type after every

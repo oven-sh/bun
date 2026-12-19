@@ -910,7 +910,7 @@ impl<'l> Loader<'l> {
             let line = [
                 b"typescript ",
                 &installed[..],
-                b" is installed, but bun lint checks types like TypeScript 7.1",
+                b" is installed, but bun lint checks types like TypeScript 7.2",
             ];
             self.advise(line.concat());
         }

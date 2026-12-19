@@ -4460,7 +4460,7 @@ fn is_open_ended(slice: &Blob) -> bool {
 
 /// Prepares a slice of a file for a command that runs in `dir`, where a relative path starts.
 pub(crate) fn locate_file_slice(blob: &Blob, dir: &[u8]) {
-    if !blob.is_file_slice.get() {
+    if !is_slice_of_its_own(blob) {
         return;
     }
     let Some(store::Data::File(file)) = blob.store().map(|store| &store.data) else {

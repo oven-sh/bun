@@ -9,7 +9,7 @@ use crate::node::PathOrFileDescriptor;
 use crate::shell::builtin::Builtin;
 use crate::shell::interpreter::{NodeId, ShellInterpreter};
 use crate::shell::states::cmd::JsRedirect;
-use crate::webcore::blob::{check_file_opens, locate_file_slice};
+use crate::webcore::blob::{check_file_opens, is_slice_of_its_own, locate_file_slice};
 use crate::webcore::file_sink::FileSink;
 use crate::webcore::{ReadableStream, body};
 
@@ -40,7 +40,7 @@ impl StdinPipe {
         let body::Value::Blob(blob) = body else {
             return Ok(None);
         };
-        if !blob.is_file_slice.get() {
+        if !is_slice_of_its_own(blob) {
             return Ok(None);
         }
         let Some(written) = blob.store().cloned() else {

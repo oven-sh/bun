@@ -2095,6 +2095,37 @@ describe("a slice of a file as stdin of the shell, or in another directory", () 
     expect(await proc.exited).toBe(0);
   });
 
+  it.concurrent("a stream of a file that has grown is the whole file of the same directory", async () => {
+    using dir = tempDir("spawn-stdin-grown-stream", { "src.txt": "parent", sub: { "src.txt": "child" } });
+    const script = `
+      const fs = require("fs");
+      const cmd = ${JSON.stringify(cat)};
+      const results = [];
+      for (const spawn of [
+        async stdin => await Bun.spawn({ cmd, cwd: "sub", stdin }).stdout.text(),
+        async stdin => Bun.spawnSync({ cmd, cwd: "sub", stdin }).stdout.toString(),
+      ]) {
+        const file = Bun.file("src.txt");
+        file.size;
+        const stream = file.stream();
+        fs.appendFileSync("src.txt", "+");
+        results.push(await spawn(stream));
+      }
+      console.log(JSON.stringify(results));
+    `;
+    await using proc = spawn({
+      cmd: [bunExe(), "-e", script],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    expect(JSON.parse(await proc.stdout.text())).toEqual(
+      isMacOS || isWindows ? ["parent+", "parent++"] : ["child", "child"],
+    );
+    expect(await proc.exited).toBe(0);
+  });
+
   it.concurrent("counts from the end of the file in the shell's directory", async () => {
     using dir = tempDir("spawn-stdin-slice-end", { sub: { "only-in-sub.txt": content } });
     const script = `

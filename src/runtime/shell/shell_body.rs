@@ -333,7 +333,7 @@ pub(crate) fn handle_template_value(
 
         if let Some(blob) = template_value.as_class_ref::<crate::webcore::Blob>() {
             // A path would be the whole file, so this is `< ${new Response(slice)}`.
-            if is_stdin && blob.is_file_slice.get() {
+            if is_stdin && crate::webcore::blob::is_slice_of_its_own(&blob) {
                 let body = Body::new(body::Value::Blob(blob.dupe()));
                 let response = Response::init(Default::default(), body, BunString::EMPTY, false);
                 return handle_template_value(

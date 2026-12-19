@@ -685,20 +685,34 @@ export class OpenLowering extends Lowering {
 
   // Expressions
 
+  /** And its receiver. */
+  #methodOfChain(chain: Node): [Reg, Reg] {
+    const last = chain.expression;
+    if (last.type !== "MemberExpression") return [this.expr(chain), this.const(undefined)];
+    const [method, self, outer, done] = [this.nextReg++, this.nextReg++, this.chainExit, this.newBlock()];
+    for (const r of [method, self]) this.emit("const", [], undefined, r);
+    this.chainExit = done;
+    this.move(self, this.optional(last, this.expr(last.object)));
+    this.move(method, this.member(last, self));
+    this.chainExit = outer;
+    this.fallInto(done);
+    return [method, self];
+  }
   override callExpression(n: Node): Reg {
     const { callee } = n;
     if (callee.type === "Super") return this.#superCall(n);
     if (callee.type === "ChainExpression") {
       const call = () => this.callExpression({ ...n, callee: callee.expression });
       if (n.optional) return call();
+      // The arguments are copied below, which must not go on doubling.
+      if (n.arguments.some((a: Node) => contains(a, e => e.callee?.type === "ChainExpression")))
+        return this.call(...this.#methodOfChain(callee), this.args(n.arguments));
       const [outer, exit, done] = [this.chainExit, this.newBlock(), this.newBlock()];
       this.chainExit = exit;
       const result = call();
       this.jump(done);
       [this.block, this.chainExit] = [exit, outer];
-      // This is a second copy of the arguments, which must not go on doubling.
-      const nests = n.arguments.some((a: Node) => contains(a, e => e.callee?.type === "ChainExpression"));
-      this.call(this.const(undefined), this.const(undefined), nests ? listed() : this.args(n.arguments));
+      this.call(this.const(undefined), this.const(undefined), this.args(n.arguments));
       this.end("throw", [this.const(undefined)]);
       this.fallInto(done);
       return result;

@@ -12,12 +12,19 @@ First, install `@testing-library/svelte`, `svelte`, and `happy-dom`.
 bun add @testing-library/svelte svelte@4 happy-dom
 ```
 
-Then, save this plugin in your project.
+Then, save this plugin in your project. The file also runs Testing Library's `cleanup` after each test.
 
 ```ts svelte-loader.ts icon="/icons/typescript.svg"
 import { plugin } from "bun";
 import { compile } from "svelte/compiler";
 import { readFileSync } from "fs";
+import { afterEach } from "bun:test";
+import { cleanup } from "@testing-library/svelte";
+
+// Unmounts what `render` mounted during the test
+afterEach(() => {
+  cleanup();
+});
 
 plugin({
   name: "svelte loader",
@@ -43,6 +50,8 @@ plugin({
   },
 });
 ```
+
+Testing Library registers its own cleanup once, when a test file first imports it. By default, test files share one module registry, so only the first test file gets that cleanup. The `afterEach` in the preload script runs in every test file.
 
 ---
 

@@ -730,18 +730,20 @@ Builds are for production by default. Pass `development` for a development build
   </Tab>
 </Tabs>
 
-|                                  | Default           | `development: true` |
-| -------------------------------- | ----------------- | ------------------- |
-| `process.env.NODE_ENV`           | `"production"`    | `"development"`     |
-| JSX                              | `jsx`             | `jsxDEV`            |
-| `.env` file for [`--env`](#env)  | `.env.production` | `.env.development`  |
-| `"development"` export condition | Off               | On, unless `--aot`  |
+|                                  | Default            | `development: true` |
+| -------------------------------- | ------------------ | ------------------- |
+| `process.env.NODE_ENV`           | `"production"`     | `"development"`     |
+| JSX                              | `jsx`              | `jsxDEV`            |
+| `.env` file for [`--env`](#env)  | `.env.production`  | `.env.development`  |
+| `"development"` export condition | Off                | On, unless `--aot`  |
+| `"production"` export condition  | On, unless `--aot` | Off                 |
 
 - Setting `NODE_ENV` or passing `--watch` doesn't change the mode. To inline another file, like `.env.test`, pass `--env-file`.
 - If you pass no mode, a [`define`](#define) of `process.env.NODE_ENV` as `"development"` makes a development build. Another value, like `"staging"`, only replaces that expression.
 - [`minify`](#minify) and [`sourcemap`](#sourcemap) are off in both modes until you turn them on.
 - [`external`](#external) packages read `NODE_ENV` when the bundle runs. Set it to `production` there, or React's packages don't match.
 - Passing `--env=disable` to the CLI leaves `process.env.NODE_ENV` in the bundle. Bun and Node.js read it at runtime, and a browser throws.
+- The `"production"` condition is also off with `--conditions=development` or `--app`, and when `process.env.NODE_ENV` stays in the bundle. The type checker behind `--dts` and `--check` uses neither condition by itself. If a package has other types for production, pass `--conditions=production`.
 - In `Bun.build()`, the `NODE_ENV` that your script starts with still picks the `.env` file. For `.env.production`, run the script with `NODE_ENV=production`.
 
 ### env

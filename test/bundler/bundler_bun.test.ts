@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { describe, expect } from "bun:test";
 import { isWindows } from "harness";
-import { itBundled } from "./expectBundled";
+import { type BundlerTestInput, itBundled } from "./expectBundled";
 
 const nestedFunctions = /* js */ `
   export function outer() {
@@ -423,6 +423,54 @@ error: Hello World`,
         stdout: "SUCCESS",
       },
     });
+    for (const [name, options, stdout] of [
+      ["ByDefault", {}, "production"],
+      ["WithAnotherNodeEnv", { define: { "process.env.NODE_ENV": '"staging"' } }, "production"],
+      ["WithNodeEnvReadAtRunTime", { define: { "process.env.NODE_ENV": "globalThis.mode" } }, "default"],
+      ["InDevelopment", { development: true }, "development"],
+      ["WithDevelopmentCondition", { conditions: ["development"] }, "development"],
+      // Only the CLI leaves process.env.NODE_ENV in the bundle.
+      ["WithEnvDisabled", { dotenv: "disable" }, backend === "cli" ? "default" : "production"],
+    ] satisfies [string, Partial<BundlerTestInput>, string][]) {
+      itBundled("bun/ExportsConditionsProduction" + name + backend.toUpperCase(), {
+        files: {
+          "src/entry.js": `import 'pkg1'; require('pkg1')`,
+          "node_modules/pkg1/package.json": JSON.stringify({
+            exports: { production: "./production.js", development: "./development.js", default: "./default.js" },
+          }),
+          "node_modules/pkg1/production.js": `console.log('production')`,
+          "node_modules/pkg1/development.js": `console.log('development')`,
+          "node_modules/pkg1/default.js": `console.log('default')`,
+        },
+        backend,
+        ...options,
+        run: { stdout },
+      });
+    }
+    for (const [name, development, picked] of [
+      ["ProductionInImportedHTML", false, "production"],
+      ["NoProductionInImportedHTML", true, "default"],
+    ] as const) {
+      itBundled("bun/ExportsConditions" + name + backend.toUpperCase(), {
+        files: {
+          "server.js": `import "pkg1"; export { default as page } from "./index.html"`,
+          "index.html": `<script type="module" src="./client.js"></script>`,
+          "client.js": `import "pkg1"`,
+          "node_modules/pkg1/package.json": `{ "exports": { "production": "./production.js", "default": "./default.js" } }`,
+          "node_modules/pkg1/production.js": `console.log('production')`,
+          "node_modules/pkg1/default.js": `console.log('default')`,
+        },
+        backend,
+        development,
+        target: "bun",
+        outdir: "/out",
+        onAfterBundle(api) {
+          const [, script] = api.readFile("/out/index.html").match(/src="(.+?)"/)!;
+          api.expectFile("/out/" + script).toContain(`console.log("${picked}")`);
+          api.expectFile("/out/server.js").toContain(`console.log("${picked}")`);
+        },
+      });
+    }
     itBundled("bun/ExportsConditionsDevelopmentInProduction" + backend.toUpperCase(), {
       files: {
         "src/entry.js": `import 'pkg1'`,

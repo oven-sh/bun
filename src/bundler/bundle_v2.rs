@@ -1849,6 +1849,9 @@ pub mod bv2_impl {
                 .collect();
             ct.options.conditions =
                 options::ESMConditions::init(Target::Browser.default_conditions(), false, &[]);
+            if (this_transpiler.options.conditions.import).contains_key(b"production") {
+                ct.options.conditions.append_slice(&[b"production"]);
+            }
 
             // We need to make sure it has [hash] in the names so we don't get conflicts.
             if this_compile {

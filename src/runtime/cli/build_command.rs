@@ -655,6 +655,11 @@ impl BuildCommand {
                 .options
                 .conditions
                 .append_slice(&[b"development" as &[u8]]);
+        } else if this_transpiler.implies_production_condition() {
+            this_transpiler
+                .options
+                .conditions
+                .append_slice(&[b"production"]);
         }
 
         // Note: `resolver.opts` is the canonical

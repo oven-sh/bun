@@ -1967,8 +1967,12 @@ function formatError(err, constructor: string | null, tag: string, ctx: Context,
   }
 
   // Print errors aggregated into AggregateError
-  if ($isArray(err.errors) && (keys.length === 0 || !ArrayPrototypeIncludes.$call(keys, "errors"))) {
-    ArrayPrototypePush.$call(keys, "errors");
+  try {
+    if ($isArray(err.errors) && (keys.length === 0 || !ArrayPrototypeIncludes.$call(keys, "errors"))) {
+      ArrayPrototypePush.$call(keys, "errors");
+    }
+  } catch {
+    // Node.js also passes over a revoked proxy, and a getter that throws.
   }
 
   stack = improveStack(stack, constructor, name, tag);

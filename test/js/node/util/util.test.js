@@ -938,3 +938,12 @@ it("takes for an array whatever Array.isArray does", () => {
   expect(util.inspect(Array.prototype)).toBe("Object(0) []");
   expect(util.inspect(Object.assign(new AggregateError([]), { errors: proxied([1]) }))).toContain("[errors]:");
 });
+
+it("inspects an error whose errors cannot be read", () => {
+  const { proxy, revoke } = Proxy.revocable([], {});
+  revoke();
+  for (const descriptor of [{ value: proxy }, { get: () => proxy.length }]) {
+    const error = Object.assign(new Error("a"), { stack: "Error: a" });
+    expect(util.inspect(Object.defineProperty(error, "errors", descriptor))).toBe("[Error: a]");
+  }
+});

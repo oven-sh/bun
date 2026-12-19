@@ -58,6 +58,24 @@ export async function untilWatched(fd: number) {
   throw new Error(`nothing waits for fd ${fd}`);
 }
 
+/** Linux: resolves when a thread of this process sleeps in read(fd). */
+export async function untilReading(fd: number) {
+  // The number of the system call, then its arguments.
+  const call = `${process.arch === "x64" ? 0 : 63} 0x${fd.toString(16)} `;
+  const deadline = Date.now() + 30_000;
+  while (Date.now() < deadline) {
+    for (const thread of fs.readdirSync("/proc/self/task")) {
+      let syscall = "";
+      try {
+        syscall = fs.readFileSync(`/proc/self/task/${thread}/syscall`, "utf8");
+      } catch {}
+      if (syscall.startsWith(call)) return;
+    }
+    await Bun.sleep(1);
+  }
+  throw new Error(`no thread reads fd ${fd}`);
+}
+
 /** macOS: resolves when a kqueue of this process has `count` entries. */
 export async function untilKqueueHas(count: number) {
   // Private to xnu. Without a buffer the call returns the number of entries.

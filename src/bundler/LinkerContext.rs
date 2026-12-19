@@ -3404,14 +3404,15 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
         init_tracker: ImportTracker,
         re_exports: &mut bun_alloc::AstVec<Dependency>,
     ) -> MatchImport {
-        self.match_import_with_export_inner(init_tracker, None, re_exports)
+        self.match_import_with_export_inner(init_tracker, None, MatchImport::default(), re_exports)
     }
 
-    /// `first_hop`: see `advance_import_tracker`.
+    /// `first_hop`: see `advance_import_tracker`. `result`: what the chain has matched ahead of `init_tracker`.
     fn match_import_with_export_inner(
         &mut self,
         init_tracker: ImportTracker,
         mut first_hop: Option<(crate::IndexInt, bun_ast::StoreStr)>,
+        mut result: MatchImport,
         re_exports: &mut bun_alloc::AstVec<Dependency>,
     ) -> MatchImport {
         let cycle_detector_top = self.cycle_detector.len();
@@ -3421,8 +3422,7 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
         // truncate covers every path.
 
         let mut tracker = init_tracker;
-        let mut ambiguous_results: Vec<MatchImport> = Vec::new();
-        let mut result: MatchImport = MatchImport::default();
+        let mut ambiguous_results: Vec<(MatchImport, &[Dependency])> = Vec::new();
         // `export default X` with `X` an import: keep following `X`, but only
         // keep that answer if it ends at a module namespace (whose identity is
         // fixed, so the default's snapshot of it is the live value). Otherwise
@@ -3707,6 +3707,13 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
                     // If there are multiple ambiguous results due to use of "export * from"
                     // statements, trace them all to see if they point to different things.
                     for ambiguous_tracker in potentially_ambiguous_export_star_refs.iter() {
+                        let mut ambig = MatchImport {
+                            kind: MatchImportKind::Normal,
+                            source_index: ambiguous_tracker.data.source_index.get(),
+                            r#ref: ambiguous_tracker.data.import_ref,
+                            name_loc: ambiguous_tracker.data.name_loc,
+                            ..Default::default()
+                        };
                         // If this is a re-export of another import, follow the import
                         if self.ast.items_named_imports()
                             [ambiguous_tracker.data.source_index.get() as usize]
@@ -3717,17 +3724,16 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
                                 .files_of_source_bindings
                                 .contains(&ambiguous_tracker.data.import_ref)
                         {
-                            let ambig =
-                                self.match_import_with_export(ambiguous_tracker.data, re_exports);
-                            ambiguous_results.push(ambig);
-                        } else {
-                            ambiguous_results.push(MatchImport {
-                                kind: MatchImportKind::Normal,
-                                source_index: ambiguous_tracker.data.source_index.get(),
-                                r#ref: ambiguous_tracker.data.import_ref,
-                                name_loc: ambiguous_tracker.data.name_loc,
-                                ..Default::default()
-                            });
+                            ambig = self.match_import_with_export_inner(
+                                ambiguous_tracker.data,
+                                None,
+                                ambig,
+                                re_exports,
+                            );
+                        }
+                        // An "export *" that leads back here provides nothing: https://tc39.es/ecma262/#sec-resolveexport
+                        if ambig.kind != MatchImportKind::Cycle {
+                            ambiguous_results.push((ambig, ambiguous_tracker.re_exports.slice()));
                         }
                     }
 
@@ -3801,8 +3807,16 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
             ambiguous_results.truncate(ambiguous_len);
         }
 
+        // The first "export *" led back here, so another one provides the name
+        if result.kind == MatchImportKind::Cycle
+            && let Some((other, initialized_by)) = ambiguous_results.first()
+        {
+            result = other.clone();
+            re_exports.extend_from_slice(initialized_by);
+        }
+
         // If there is a potential ambiguity, all results must be the same
-        for ambig in &ambiguous_results {
+        for (ambig, _) in &ambiguous_results {
             if *ambig != result && !self.bundle.bind_the_same_source(ambig.r#ref, result.r#ref) {
                 if result.kind == ambig.kind
                     && ambig.kind == MatchImportKind::Normal
@@ -4121,6 +4135,7 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
                     ..Default::default()
                 },
                 Some(key),
+                MatchImport::default(),
                 &mut re_exports,
             );
             let resolved = match result.kind {

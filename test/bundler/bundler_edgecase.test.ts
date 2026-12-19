@@ -4487,7 +4487,7 @@ describe("bundler", () => {
     },
     120_000,
   );
-  // esbuild reports the same error for both cycles.
+  // An `export *` that leads back to its own file provides nothing. esbuild reports an ambiguous import.
   itBundled("edgecase/ExportStarAmbiguityCycleIntoBarrel", {
     files: {
       "/entry.js": `import { x } from "./barrel.js"; console.log(x);`,
@@ -4496,9 +4496,7 @@ describe("bundler", () => {
       "/b.js": `export { x } from "./barrel.js";`,
     },
     backend: "cli",
-    bundleErrors: {
-      "/b.js": ['Ambiguous import "x" has multiple matching exports'],
-    },
+    run: { stdout: "1" },
   });
   itBundled("edgecase/ExportStarAmbiguityCycleAcrossBarrels", {
     files: {
@@ -4510,9 +4508,58 @@ describe("bundler", () => {
       "/b2.js": `export { x } from "./barrel1.js";`,
     },
     backend: "cli",
-    bundleErrors: {
-      "/b2.js": ['Ambiguous import "x" has multiple matching exports'],
+    run: { stdout: "1" },
+  });
+  for (const [kind, source] of Object.entries({
+    Declaration: `export const x = String("/");`,
+    CommonJS: `export { x } from "./c.cjs";`,
+    External: `export { sep as x } from "node:path/posix";`,
+  })) {
+    itBundled(`edgecase/ExportStarCycleAheadOf${kind}`, {
+      files: {
+        "/entry.js": `
+          import { x } from "./barrel.js";
+          import * as barrel from "./barrel.js";
+          import * as b from "./b.js";
+          console.log(x, JSON.stringify([barrel, b]));
+        `,
+        "/barrel.js": `export * from "./b.js"; export * from "./a.js";`,
+        "/a.js": source,
+        "/b.js": `export { x } from "./barrel.js";`,
+        "/c.cjs": `module.exports = { x: "/" };`,
+      },
+      target: "bun",
+      run: { stdout: '/ [{"x":"/"},{"x":"/"}]' },
+    });
+  }
+  itBundled("edgecase/ExportStarCycleAheadOfWrappedFile", {
+    files: {
+      "/entry.js": `import { x } from "pkg"; console.log(x); globalThis.load = () => import("pkg/a.js");`,
+      "/node_modules/pkg/package.json": `{ "name": "pkg", "sideEffects": false }`,
+      "/node_modules/pkg/index.js": `export * from "./b.js"; export * from "./a.js";`,
+      "/node_modules/pkg/a.js": `export const x = Math.abs(-1);`,
+      "/node_modules/pkg/b.js": `export { x } from "./index.js";`,
     },
+    run: { stdout: "1" },
+  });
+  itBundled("edgecase/ExportStarCycleBesideRealAmbiguity", {
+    files: {
+      "/entry.js": `import { x } from "./barrel.js"; console.log(x);`,
+      "/barrel.js": `export * from "./b.js"; export * from "./a.js"; export * from "./c.js";`,
+      "/a.js": `export const x = 1;`,
+      "/b.js": `export { x } from "./barrel.js";`,
+      "/c.js": `export const x = 2;`,
+    },
+    bundleErrors: { "/b.js": ['Ambiguous import "x" has multiple matching exports'] },
+  });
+  itBundled("edgecase/ExportStarCycleWithoutDeclaration", {
+    files: {
+      "/entry.js": `import { x } from "./barrel.js"; console.log(x);`,
+      "/barrel.js": `export * from "./a.js"; export * from "./b.js";`,
+      "/a.js": `export { x } from "./barrel.js";`,
+      "/b.js": `export { x } from "./barrel.js";`,
+    },
+    bundleErrors: { "/a.js": ['Detected cycle while resolving import "x"'] },
   });
   // Two candidates that resolve through the same re-export aren't a cycle.
   itBundled("edgecase/ExportStarAmbiguityAlternativesShareReExport", {

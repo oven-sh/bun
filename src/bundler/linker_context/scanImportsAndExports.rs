@@ -1889,7 +1889,7 @@ impl ExportStarContext {
                                 import_ref: name.ref_,
                                 name_loc: name.alias_loc,
                             },
-                            ..Default::default()
+                            re_exports: bun_alloc::AstAlloc::vec_from_iter(initialized_by),
                         });
                 }
             }

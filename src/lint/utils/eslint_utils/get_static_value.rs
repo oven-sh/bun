@@ -30,6 +30,23 @@ use std::borrow::Cow;
 /// Upstream's `optional`, which marks the value as the `undefined` of a `?.` that short-circuited, is only used
 /// internally. No rule reads it.
 pub fn get_static_value<'a>(expr: Expr<'a>, scope: Option<Scope<'a>>) -> Option<StaticValue<'a>> {
+    evaluate(expr, scope.map(|_| Names::Constant))
+}
+
+/// [`get_static_value`] with a scope, but it may assume that no variable is modified, which doesn't need the file's
+/// references. Where that has a value, this has the same.
+pub fn get_static_value_if_unmodified(expr: Expr<'_>) -> Option<StaticValue<'_>> {
+    evaluate(expr, Some(Names::Initialized))
+}
+
+/// Which identifiers have a value.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Names {
+    Constant,
+    Initialized,
+}
+
+fn evaluate(expr: Expr<'_>, names: Option<Names>) -> Option<StaticValue<'_>> {
     match expr.tag() {
         // ESTree has a pattern there, which has no value.
         ExprTag::Array | ExprTag::Object | ExprTag::Assign if is_assignment_target(expr) => {
@@ -47,15 +64,32 @@ pub fn get_static_value<'a>(expr: Expr<'a>, scope: Option<Scope<'a>>) -> Option<
         _ => {}
     }
     let mut evaluator = Evaluator {
-        resolves: scope.is_some(),
+        resolver: names.map(|names| Resolver {
+            names,
+            lookups: 0,
+            bytes: 0,
+        }),
         symbols: SmallVec::new(),
     };
     evaluator.eval(expr).ok()
 }
 
+/// `b = a + a, c = b + b, ..` takes exponential time. Upstream has no limit.
+const MAX_LOOKUPS: u32 = 1 << 14;
+/// Each lookup evaluates the whole initializer again.
+const MAX_BYTES: usize = 1 << 24;
+
+struct Resolver {
+    names: Names,
+    /// How many times the initializer of a variable was evaluated.
+    lookups: u32,
+    /// The total length of these initializers, and of the strings that calls like `padEnd()` returned.
+    bytes: usize,
+}
+
 struct Evaluator<'a> {
-    /// True if identifiers are resolved.
-    resolves: bool,
+    /// `None` if identifiers aren't resolved.
+    resolver: Option<Resolver>,
     /// The variables currently being evaluated.
     symbols: SmallVec<[Symbol<'a>; 4]>,
 }
@@ -196,9 +230,8 @@ impl<'a> Evaluator<'a> {
     }
 
     fn identifier(&mut self, e: Expr<'a>) -> Eval<StaticValue<'a>> {
-        if !self.resolves {
-            return Err(Stop::NotStatic);
-        }
+        let resolver = self.resolver.as_mut().ok_or(Stop::NotStatic)?;
+        let names = resolver.names;
         let Some(symbol) = find_variable_of(e) else {
             let name = e.as_ident().map_or(&b""[..], |name| name.bytes());
             return match global_value(name) {
@@ -216,11 +249,18 @@ impl<'a> Evaluator<'a> {
         if !matches!(
             declaration.parent().as_stmt().map(Stmt::kind),
             Some(StmtKind::Var(_))
-        ) || (declaration.var_kind() != VarKind::Const && !is_effectively_const(symbol))
+        ) || (names == Names::Constant
+            && declaration.var_kind() != VarKind::Const
+            && !is_effectively_const(symbol))
         {
             return Err(Stop::NotStatic);
         }
         let init = declaration.init().ok_or(Stop::NotStatic)?;
+        resolver.lookups += 1;
+        if resolver.lookups > MAX_LOOKUPS || resolver.bytes > MAX_BYTES {
+            return Err(Stop::Abort);
+        }
+        resolver.bytes += init.text().len();
         // Upstream recurses until the stack overflows, and catches that.
         if self.symbols.contains(&symbol) {
             return Err(Stop::Abort);
@@ -229,6 +269,7 @@ impl<'a> Evaluator<'a> {
         let result = self.eval(init).and_then(|value| {
             match value.is_object()
                 && !value.is_callable()
+                && names == Names::Constant
                 && self.has_mutation_in_property(symbol)?
             {
                 true => Err(Stop::NotStatic),
@@ -360,7 +401,13 @@ impl<'a> Evaluator<'a> {
             return Err(Stop::NotStatic);
         };
         match function.member() {
-            Member::Call => Ok(Link::Value(call(function, &this, &args)?)),
+            Member::Call => {
+                let value = call(function, &this, &args)?;
+                if let (Some(resolver), Some(text)) = (&mut self.resolver, value.as_str()) {
+                    resolver.bytes += text.len();
+                }
+                Ok(Link::Value(value))
+            }
             Member::PassThrough => Ok(Link::Value(
                 args.into_iter().next().unwrap_or(StaticValue::Undefined),
             )),

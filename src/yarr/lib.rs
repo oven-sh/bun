@@ -96,11 +96,66 @@ unsafe extern "C" {
     ) -> OwnedRegularExpression;
     safe fn Yarr__RegularExpression__isValid(this: &RegularExpression) -> bool;
     safe fn Yarr__RegularExpression__matches(this: &RegularExpression, string: &BunString) -> i32;
+    fn Yarr__CharacterClass__ranges(
+        characters: *const c_void,
+        length: u32,
+        is_8_bit: bool,
+        flags: u16,
+        is_inverted: &mut bool,
+        context: *mut c_void,
+        add: unsafe extern "C" fn(context: *mut c_void, first: u32, last: u32),
+    ) -> bool;
 }
 
 bun_core::declare_linked! {
     /// Starts JavaScriptCore if nothing has: a match reads its options. Defined in `bun_jsc`, which is above this crate.
     pub fn __bun_yarr_initialize();
+}
+
+/// What has to come before Yarr parses a pattern with the [`flags`] `bits`.
+fn prepare(bits: u16) -> Result<(), Error> {
+    static START: std::sync::Once = std::sync::Once::new();
+    START.call_once(__bun_yarr_initialize);
+    let both = flags::UNICODE | flags::UNICODE_SETS;
+    if bits >> 8 != 0 || bits & both == both {
+        return Err(Error::Syntax);
+    }
+    Ok(())
+}
+
+/// The characters of a class, with Unicode properties, set operations and case folding resolved.
+#[derive(Default)]
+pub struct CharacterClass {
+    /// The first and the last character of each range, in no order.
+    pub ranges: Vec<(u32, u32)>,
+    /// It matches the other characters.
+    pub is_inverted: bool,
+}
+
+impl CharacterClass {
+    /// `bits`: of [`flags`]. `None` unless `pattern` is one class of single characters.
+    pub fn new(pattern: Text<'_>, bits: u16) -> Option<CharacterClass> {
+        unsafe extern "C" fn add(context: *mut c_void, first: u32, last: u32) {
+            // SAFETY: it is the `ranges` below, which nothing else uses during the call.
+            unsafe { &mut *context.cast::<Vec<(u32, u32)>>() }.push((first, last));
+        }
+        prepare(bits).ok()?;
+        let (characters, length, is_8_bit) = pattern.parts()?;
+        let mut class = CharacterClass::default();
+        // SAFETY: `characters` is a slice of `length` characters, and C++ keeps none of the pointers.
+        let is_class = unsafe {
+            Yarr__CharacterClass__ranges(
+                characters,
+                length,
+                is_8_bit,
+                bits,
+                &mut class.is_inverted,
+                (&raw mut class.ranges).cast(),
+                add,
+            )
+        };
+        is_class.then_some(class)
+    }
 }
 
 bun_opaque::opaque_handle! {
@@ -228,12 +283,7 @@ pub struct Compiled {
 impl Compiled {
     /// `bits`: of [`flags`].
     pub fn new(pattern: Text<'_>, bits: u16) -> Result<Compiled, Error> {
-        static START: std::sync::Once = std::sync::Once::new();
-        START.call_once(__bun_yarr_initialize);
-        let both = flags::UNICODE | flags::UNICODE_SETS;
-        if bits >> 8 != 0 || bits & both == both {
-            return Err(Error::Syntax);
-        }
+        prepare(bits)?;
         let (instance, offsets_len) = OwnedRegularExpression::new(pattern, bits)?;
         Ok(Compiled {
             pattern: match pattern {

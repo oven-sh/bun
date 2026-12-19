@@ -67,6 +67,8 @@ Changes to this package need no rebuild. Changes to C++ do.
 
 `bun test/run.ts` runs every `*.test.ts`, or those that it is given, as in `bun test/run.ts static system`. CI runs them all on x64 and ARM64 for a pull request that changes the tier, or has `[static tests]` in its commit's subject. `main` runs five of them on x64, which fail no build.
 
+After a change to `src/js` or to the bundler's helpers, `bun test/links.ts` says within seconds which names, bindings and helpers this package no longer finds. `system.test.ts` runs it.
+
 Unset `BUN_OPTIONS` before any other test, or a measurement. With an option, a program starts by another path.
 
 All but the first compare with plain Bun only. Times are for 16 cores.

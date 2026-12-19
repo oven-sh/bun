@@ -46,7 +46,7 @@ export interface Scanned {
   assumed: string[];
 }
 
-const HELPERS: [RegExp, RegExp][] = [
+export const HELPERS: [RegExp, RegExp][] = [
   [
     /^__esm\d*$/,
     /^\(fn,res,err\)=>\(\)=>\{if\(fn\)try\{res=fn\(fn=0\);\}catch\(e\)\{err=\[e\];\}if\(err\)throwerr\[0\];returnres;\}$/,

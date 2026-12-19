@@ -15,6 +15,10 @@ async function run(cmd: string[], variables = {}) {
   return { stdout, stderr: stderr.replace(/^collections.*\n/gm, ""), exitCode };
 }
 
+test.concurrent.skipIf(!hasTier)("the compiler finds what it takes from Bun", async () => {
+  expect(await run([bunExe(), join(import.meta.dir, "links.ts")])).toEqual({ stdout: "", stderr: "", exitCode: 0 });
+});
+
 describe.concurrent.skipIf(!hasTier)("the system library", () => {
   test.each(readdirSync(PROGRAMS).filter(name => /(?<!^common)\.js$/.test(name)))("%s", async name => {
     using directory = tempDir("bun-static-system", {});

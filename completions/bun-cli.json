@@ -4753,6 +4753,13 @@
           "multiple": false
         },
         {
+          "name": "no-dts-aot",
+          "description": "With --dts: do not write the .aot.ts files",
+          "hasValue": false,
+          "required": false,
+          "multiple": false
+        },
+        {
           "name": "library",
           "description": "Build a package to publish: JavaScript, .d.ts files and a package.json, in --outdir (default: \"dist\")",
           "hasValue": false,

@@ -1,5 +1,6 @@
 use bun_ast::{Loader, Log};
-use bun_bundler::options::{OutputFile, OutputFileValue, OutputKind};
+use bun_bundler::options::{Library, OutputFile, OutputFileValue, OutputKind, SourceMapOption};
+use bun_options_types::context::Dts;
 use bun_paths::Path;
 use bun_sema_driver::declaration_imports::declares_globals;
 use bun_sema_driver::typed_files::javascript_path_beside;
@@ -7,8 +8,74 @@ use bun_sema_driver::typed_files::javascript_path_beside;
 use super::declarations::name_source;
 use crate::cli::check_command::{
     CompilerOptions, TypedFilesRequest, WrittenJavaScript, take_module_types,
-    typed_files_for_build, warn_unless_package_states,
+    typed_files_for_build, warn_about_skipped_typed_files, warn_unless_package_states,
 };
+
+/// Whether a build that writes declaration files also writes the `.aot.ts` files. `bun build --dts` and
+/// `Bun.build({ dts })` both decide it here, before the bundle, and act on it here after it.
+#[derive(Clone, Copy)]
+pub(crate) enum TypedFilesPlan {
+    NoTypeScriptEntryPoint,
+    /// `--no-dts-aot`, or `dts: { aot: false }`.
+    OptedOut,
+    /// An option of the build that they do not support, as the caller spells it.
+    SkippedFor(&'static str),
+    Written,
+}
+
+impl TypedFilesPlan {
+    /// `None`: the build writes no declaration files. `unsupported` has the options that the caller knows of.
+    pub(crate) fn of<'a>(
+        dts: Dts,
+        mut entry_points: impl Iterator<Item = &'a [u8]>,
+        unsupported: &[(bool, &'static str)],
+    ) -> Option<TypedFilesPlan> {
+        match dts {
+            Dts::Off => return None,
+            Dts::Only => return Some(TypedFilesPlan::OptedOut),
+            Dts::WithTypedFiles => {}
+        }
+        // The .aot.ts file is the bundle with the types of its sources put back, by way of its source map.
+        let is_typescript = |path: &[u8]| {
+            !matches!(
+                bun_paths::extension(path),
+                b".js" | b".mjs" | b".cjs" | b".jsx"
+            )
+        };
+        Some(if !entry_points.any(is_typescript) {
+            TypedFilesPlan::NoTypeScriptEntryPoint
+        } else if let Some(&(_, option)) = unsupported.iter().find(|it| it.0) {
+            TypedFilesPlan::SkippedFor(option)
+        } else {
+            TypedFilesPlan::Written
+        })
+    }
+
+    /// `BundleOptions::library` for the build.
+    pub(crate) fn library(plan: Option<TypedFilesPlan>) -> Library {
+        match plan {
+            None => Library::No,
+            Some(TypedFilesPlan::Written) => Library::TypedFiles,
+            Some(_) => Library::Declarations,
+        }
+    }
+
+    /// After the build has added its declaration files: adds the `.aot.ts` files, or warns that an option left them
+    /// out. Returns the compiler options that the `.aot.ts` files are checked under.
+    pub(crate) fn finish(
+        self,
+        request: &TypedOutputs<'_>,
+        log: &Log,
+        output_files: &mut Vec<OutputFile>,
+    ) -> CompilerOptions {
+        match self {
+            TypedFilesPlan::Written => return add_typed_files(request, log, output_files),
+            TypedFilesPlan::SkippedFor(option) => warn_about_skipped_typed_files(option, log),
+            TypedFilesPlan::NoTypeScriptEntryPoint | TypedFilesPlan::OptedOut => {}
+        }
+        CompilerOptions::new()
+    }
+}
 
 pub(crate) struct TypedOutputs<'a> {
     pub(crate) working_directory: &'a [u8],
@@ -17,16 +84,18 @@ pub(crate) struct TypedOutputs<'a> {
     pub(crate) tsconfig: Option<&'a [u8]>,
     pub(crate) conditions: &'a [Box<[u8]>],
     pub(crate) loaders: &'a bun_ast::LoaderHashTable,
-    /// The build only made source maps for this. They are not part of its output.
-    pub(crate) drops_source_maps: bool,
+    /// The one that was asked for. Without one, the build only made source maps for the `.aot.ts` files: they are
+    /// not part of its output.
+    pub(crate) source_map: SourceMapOption,
     pub(crate) writes_package_json: bool,
 }
 
-pub(crate) fn add_typed_files(
+fn add_typed_files(
     request: &TypedOutputs<'_>,
     log: &Log,
     output_files: &mut Vec<OutputFile>,
 ) -> CompilerOptions {
+    let drops_source_maps = request.source_map == SourceMapOption::None;
     let mut outdir = Path::resolve(&[request.working_directory, request.outdir]);
     // Makes `from_native` convert the last name as a directory, like in the paths below it.
     outdir.push_trailing_sep();
@@ -60,7 +129,7 @@ pub(crate) fn add_typed_files(
             continue;
         };
         if let Some(length) = without_debug_id(&text).map(<[u8]>::len)
-            && request.drops_source_maps
+            && drops_source_maps
         {
             text.truncate(length);
         }
@@ -107,7 +176,7 @@ pub(crate) fn add_typed_files(
     }
     drop(javascript);
     drop(written);
-    if request.drops_source_maps {
+    if drops_source_maps {
         drop_source_maps(&outdir, output_files);
     }
     if !request.writes_package_json && !typed_files.files.is_empty() {

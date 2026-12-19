@@ -846,6 +846,167 @@ export declare const removed: Removed;
     );
   });
 
+  test.each([
+    ["--minify-identifiers", "--minify-identifiers", ["index.d.ts", "index.js", "join.d.ts"]],
+    ["--format=cjs", "--format other than esm", ["index.d.ts", "index.js", "join.d.ts"]],
+    ["--no-bundle", "--no-bundle", ["index.d.ts", "index.js"]],
+    ["--sourcemap=inline", "--sourcemap=inline", ["index.d.ts", "index.js", "join.d.ts"]],
+  ])("%s: the declaration files, and a warning about the rest", async (flag, named, written) => {
+    using dir = tempDir("build-dts-left-out", project);
+    const built = await bun(String(dir), "build", "./src/index.ts", "--outdir", "out", "--dts", flag);
+    expect(built.stderr).toBe(noTypedFiles.replace("--minify-identifiers", named));
+    expect(readdirSync(join(String(dir), "out")).sort()).toEqual(written);
+    expect(built.exitCode).toBe(0);
+  });
+
+  test.each(["external", "linked"])("--sourcemap=%s: the source map is kept", async kind => {
+    using dir = tempDir("build-dts-sourcemap", project);
+    const flags = ["--outdir", "out", "--dts", `--sourcemap=${kind}`];
+    const built = await bun(String(dir), "build", "./src/index.ts", ...flags);
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    expect(readdirSync(join(String(dir), "out")).sort()).toEqual([
+      "index.aot.ts",
+      "index.d.ts",
+      "index.js",
+      "index.js.map",
+      "join.d.ts",
+    ]);
+    expect(readFileSync(join(String(dir), "out/index.js"), "utf8")).toContain("//# debugId=");
+  });
+
+  describe("--no-dts-aot", () => {
+    const filesOf = (out: string) =>
+      Object.fromEntries(readdirSync(out).map(name => [name, readFileSync(join(out, name), "utf8")]));
+
+    test.each([
+      [[], ["index.d.ts", "index.js", "join.d.ts"]],
+      [["--minify"], ["index.d.ts", "index.js", "join.d.ts"]],
+      [["--format=cjs"], ["index.d.ts", "index.js", "join.d.ts"]],
+      [["--no-bundle"], ["index.d.ts", "index.js"]],
+      [["--sourcemap=inline"], ["index.d.ts", "index.js", "join.d.ts"]],
+    ])("%j: the bundle and its declaration files, and no warning", async (flags, written) => {
+      using dir = tempDir("build-dts-only", project);
+      const args = ["build", "./src/index.ts", "--dts", ...flags];
+      const built = await bun(String(dir), ...args, "--outdir", "out", "--no-dts-aot");
+      expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+      const only = filesOf(join(String(dir), "out"));
+      expect(Object.keys(only).sort()).toEqual(written);
+
+      // Every file is the one that --dts alone writes.
+      expect((await bun(String(dir), ...args, "--outdir", "all")).exitCode).toBe(0);
+      const all = filesOf(join(String(dir), "all"));
+      expect(only).toEqual(Object.fromEntries(written.map(name => [name, all[name]])));
+    });
+
+    test.each(["external", "linked"])("--sourcemap=%s: the source map is for other tools", async sourcemap => {
+      using dir = tempDir("build-dts-only-sourcemap", withSourceMaps);
+      const root = String(dir);
+      const flags = ["--dts", "--no-dts-aot", `--sourcemap=${sourcemap}`, "--input-sourcemaps"];
+      const built = await bun(root, "build", "./src/index.ts", "./src/pa#ge.css", "--outdir", "out", ...flags);
+      expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+      expect(filesIn(root, "out")).toEqual(
+        ["a.d.ts", "b.d.ts", "index.d.ts", "index.js", "index.js.map", "pa#ge.css", "pa#ge.css.map"].sort(),
+      );
+      const map = JSON.parse(readFileSync(join(root, "out/index.js.map"), "utf8"));
+      expect({ names: map.names, followsInputSourceMap: map.sources.includes("../src/dep.source.js") }).toEqual({
+        names: ["helper"],
+        followsInputSourceMap: true,
+      });
+    });
+
+    test("--no-bundle --sourcemap=external writes the source maps that it writes without --dts", async () => {
+      using dir = tempDir("build-dts-only-no-bundle-sourcemap", withSourceMaps);
+      const root = String(dir);
+      const args = ["build", "./src/index.ts", "./src/pa#ge.css", "--no-bundle", "--sourcemap=external"];
+      const [plain, built] = await Promise.all([
+        bun(root, ...args, "--outdir", "plain"),
+        bun(root, ...args, "--outdir", "out", "--dts", "--no-dts-aot"),
+      ]);
+      expect(built.stderr).toBe("");
+      const written = ["index.js", "index.js.map", "pa#ge.css", "pa#ge.css.map"];
+      expect(filesIn(root, "out")).toEqual(["index.d.ts", ...written]);
+      const read = (folder: string, name: string) => readFileSync(join(root, folder, name), "utf8");
+      expect(Object.fromEntries(written.map(name => [name, read("out", name)]))).toEqual(
+        Object.fromEntries(written.map(name => [name, read("plain", name)])),
+      );
+      expect({ plain: plain.exitCode, built: built.exitCode }).toEqual({ plain: 0, built: 0 });
+    });
+
+    test("no warning about the compilerOptions that only the .aot.ts files are checked under", async () => {
+      using dir = tempDir("build-dts-only-options", {
+        ...project,
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { strictNullChecks: false, noUncheckedIndexedAccess: true, types: [] },
+        }),
+      });
+      const built = await bun(String(dir), "build", "./src/index.ts", "--outdir", "out", "--dts", "--no-dts-aot");
+      expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+      expect(readdirSync(join(String(dir), "out")).sort()).toEqual(["index.d.ts", "index.js", "join.d.ts"]);
+    });
+
+    test("a type error fails the build", async () => {
+      using dir = tempDir("build-dts-only-error", {
+        ...project,
+        "src/join.ts": project["src/join.ts"].replace("): string", "): number"),
+      });
+      const args = ["build", "./src/index.ts", "--outdir", "out", "--dts"];
+      const built = await bun(String(dir), ...args, "--no-dts-aot");
+      expect(built.stderr).toContain("TS2322");
+      expect(built.stderr).toBe((await bun(String(dir), ...args)).stderr);
+      expect(built.exitCode).toBe(1);
+    });
+
+    test("needs --dts", async () => {
+      using dir = tempDir("build-dts-only-refused", project);
+      expect(await bun(String(dir), "build", "./src/index.ts", "--outdir", "out", "--no-dts-aot")).toEqual({
+        stdout: "",
+        stderr: "error: --no-dts-aot requires --dts\n",
+        exitCode: 1,
+      });
+      expect(readdirSync(String(dir)).sort()).toEqual(["package.json", "src", "tsconfig.json"]);
+    });
+
+    test("--library writes a package without the aot condition", async () => {
+      using dir = tempDir("build-dts-only-library", project);
+      const built = await bun(String(dir), "build", "--library", "./src/index.ts", "--no-dts-aot");
+      expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+      const dist = join(String(dir), "dist");
+      expect(readdirSync(dist).sort()).toEqual(["index.d.ts", "index.js", "join.d.ts", "package.json"]);
+      expect(JSON.parse(readFileSync(join(dist, "package.json"), "utf8")).exports["."]).toEqual({
+        types: "./index.d.ts",
+        default: "./index.js",
+      });
+    });
+  });
+
+  // The checker does not check these files. What it writes for them must not depend on the .aot.ts files.
+  describe.each([
+    ["// @ts-nocheck", {}],
+    ["tsconfig noCheck", { noCheck: true }],
+  ])("a file with %s", (kind, compilerOptions) => {
+    const unchecked = {
+      "package.json": project["package.json"],
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: { ...JSON.parse(project["tsconfig.json"]).compilerOptions, ...compilerOptions },
+      }),
+      "src/index.ts": `${kind.startsWith("//") ? kind + "\n" : ""}export function node() {
+  return { next: node, self: node() };
+}
+`,
+    };
+    test.each([[[]], [["--no-dts-aot"]], [["--format=cjs"]], [["--minify-identifiers"]], [["--no-bundle"]]])(
+      "--dts %j writes the types that tsc writes",
+      async flags => {
+        using dir = tempDir("build-dts-unchecked", unchecked);
+        const built = await bun(String(dir), "build", "./src/index.ts", "--outdir", "out", "--dts", ...flags);
+        expect(readFileSync(join(String(dir), "out/index.d.ts"), "utf8")).toBe(
+          "export declare function node(): any;\n",
+        );
+        expect(built.exitCode).toBe(0);
+      },
+    );
+  });
+
   test("a statement that never runs is left out", async () => {
     using dir = tempDir("build-dts-dead", {
       ...project,

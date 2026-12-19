@@ -1346,7 +1346,7 @@ fn check_runtime_conflicts(ctx: &Context<'_>, compiles: bool) {
 pub(crate) fn check_build_conflicts(ctx: &Context<'_>, origin: RequestOrigin) {
     let error = if ctx.debug.hot_reload != HotReload::None {
         OptionError::Watch
-    } else if ctx.bundler_options.dts {
+    } else if ctx.bundler_options.dts.is_on() {
         OptionError::Declarations
     } else if ctx.bundler_options.bake {
         OptionError::App

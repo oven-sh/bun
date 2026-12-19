@@ -28,6 +28,11 @@ Bun.build({ entrypoints: ["hey"], check: { runExternalCode: true } });
 // @ts-expect-error
 Bun.build({ entrypoints: ["hey"], check: { runExternalCode: "yes" } });
 
+Bun.build({ entrypoints: ["hey"], dts: true });
+Bun.build({ entrypoints: ["hey"], dts: { aot: false } });
+// @ts-expect-error
+Bun.build({ entrypoints: ["hey"], dts: { aot: "no" } });
+
 Bun.build({
   entrypoints: ["hey"],
   compile: { aot: true, explain: ["guards", "guards-json"] },

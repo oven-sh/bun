@@ -2,6 +2,7 @@ use std::io::Write as _;
 
 use crate::cli::check_command::check_and_emit_declarations_for_build_command;
 use crate::cli::command::{Context, HotReload};
+use crate::cli::compile_command::TypedFilesPlan;
 use bun_bundler::bundle_v2::{self, BundleV2};
 use bun_bundler::linker_context::metafile_builder as MetafileBuilder;
 use bun_bundler::options;
@@ -157,7 +158,7 @@ impl BuildCommand {
             this_transpiler.options.ignore_module_resolution_errors = true;
         }
 
-        if ctx.bundler_options.dts
+        if ctx.bundler_options.dts.is_on()
             && (ctx.bundler_options.outdir.is_empty() || ctx.bundler_options.compile)
         {
             Output::err_generic(
@@ -200,15 +201,7 @@ impl BuildCommand {
             .first()
             .cloned()
             .unwrap_or_default();
-        // The .aot.ts file is the bundle with the types of its sources put back, by way of its source map.
-        let has_typescript_entry_point =
-            (this_transpiler.options.entry_points.iter()).any(|path| {
-                !matches!(
-                    bun_paths::extension(path),
-                    b".js" | b".mjs" | b".cjs" | b".jsx"
-                )
-            });
-        let skips_typed_files_for = {
+        let typed_files = {
             let options = &ctx.bundler_options;
             let unsupported = [
                 (options.minify_identifiers, "--minify-identifiers"),
@@ -222,16 +215,12 @@ impl BuildCommand {
                     "--sourcemap=inline",
                 ),
             ];
-            let is_asked_for = options.dts && has_typescript_entry_point;
-            let mut unsupported = unsupported.iter().filter(|it| it.0 && is_asked_for);
-            unsupported.next().map(|it| it.1)
+            let entry_points = this_transpiler.options.entry_points.iter();
+            TypedFilesPlan::of(options.dts, entry_points.map(|path| &**path), &unsupported)
         };
-        let writes_typed_files = ctx.bundler_options.dts
-            && has_typescript_entry_point
-            && skips_typed_files_for.is_none();
         let type_check: Option<options::TypeCheck> = if ctx.bundler_options.library {
             Some(|checked, log| check_and_emit_declarations_for_build_command(checked, log, true))
-        } else if ctx.bundler_options.dts {
+        } else if ctx.bundler_options.dts.is_on() {
             Some(|checked, log| check_and_emit_declarations_for_build_command(checked, log, false))
         } else if ctx.bundler_options.check {
             Some(crate::cli::check_command::check_for_build_command)
@@ -292,8 +281,7 @@ impl BuildCommand {
                 _ => {}
             }
         }
-        let drops_source_maps = writes_typed_files
-            && this_transpiler.options.source_map == options::SourceMapOption::None;
+        let source_map = this_transpiler.options.source_map;
 
         this_transpiler.options.compile_mode = if ctx.bundler_options.compile {
             options::CompileMode::Executable
@@ -354,8 +342,7 @@ impl BuildCommand {
         this_transpiler.options.split_require = ctx.bundler_options.split_require;
         this_transpiler.options.minify_syntax = ctx.bundler_options.minify_syntax;
         this_transpiler.options.minify_restructure = ctx.bundler_options.minify_restructure;
-        this_transpiler.options.library =
-            options::Library::new(ctx.bundler_options.dts, writes_typed_files);
+        this_transpiler.options.library = TypedFilesPlan::library(typed_files);
         this_transpiler.options.minify_whitespace = ctx.bundler_options.minify_whitespace;
         this_transpiler.options.minify_identifiers = ctx.bundler_options.minify_identifiers;
         this_transpiler.options.keep_names = ctx.bundler_options.keep_names;
@@ -794,7 +781,8 @@ impl BuildCommand {
         }
 
         let mut already_in_outdir = Vec::new();
-        if ctx.bundler_options.dts {
+        let mut compiler_options = Vec::new();
+        if let Some(typed_files) = typed_files {
             already_in_outdir = super::compile_command::add_declaration_files(
                 crate::cli::check_command::take_declaration_files(),
                 src_root_dir,
@@ -804,13 +792,6 @@ impl BuildCommand {
                 log,
                 &mut output_files,
             );
-            if let Some(option) = skips_typed_files_for {
-                crate::cli::check_command::warn_about_skipped_typed_files(option, log);
-            }
-        }
-
-        let mut compiler_options = Vec::new();
-        if writes_typed_files {
             let request = super::compile_command::TypedOutputs {
                 working_directory: bun_resolver::fs::FileSystem::get().top_level_dir(),
                 outdir: &ctx.bundler_options.outdir,
@@ -818,11 +799,10 @@ impl BuildCommand {
                 tsconfig: ctx.args.tsconfig_override.as_deref(),
                 conditions: &ctx.args.conditions,
                 loaders: &opt_loaders,
-                drops_source_maps,
+                source_map,
                 writes_package_json: ctx.bundler_options.library,
             };
-            compiler_options =
-                super::compile_command::add_typed_files(&request, log, &mut output_files);
+            compiler_options = typed_files.finish(&request, log, &mut output_files);
         }
 
         if ctx.bundler_options.library {

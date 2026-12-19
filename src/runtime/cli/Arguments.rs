@@ -19,7 +19,7 @@ use bun_jsc::RegularExpression;
 use bun_jsc::regular_expression::Flags as RegexFlags;
 use bun_options_types::code_coverage_options::Reporters as CoverageReporters;
 use bun_options_types::context::{
-    Debugger, DebuggerEnable, HotReload, MacroOptions, Shard, TestEnvironment, TestGlobals,
+    Debugger, DebuggerEnable, Dts, HotReload, MacroOptions, Shard, TestEnvironment, TestGlobals,
 };
 use bun_options_types::schema::api;
 use bun_paths::portable::from_portable_rooted;
@@ -892,6 +892,7 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
         parse_param!(
             "--dts                            Write declaration files (.d.ts), and each output file with its types kept (.aot.ts), to --outdir. Implies --check"
         ),
+        parse_param!("--no-dts-aot                     With --dts: do not write the .aot.ts files"),
         parse_param!(
             "--library                        Build a package to publish: JavaScript, .d.ts files and a package.json, in --outdir (default: \"dist\")"
         ),
@@ -2660,7 +2661,15 @@ fn parse_build_command_options(
         compile_options::reject_unknown_compile_flags(cmd, unknown_long_flags);
     }
     ctx.bundler_options.library = library;
-    ctx.bundler_options.dts = library || args.flag(b"--dts");
+    ctx.bundler_options.dts = match (library || args.flag(b"--dts"), args.flag(b"--no-dts-aot")) {
+        (true, false) => Dts::WithTypedFiles,
+        (true, true) => Dts::Only,
+        (false, false) => Dts::Off,
+        (false, true) => {
+            Output::err_generic("--no-dts-aot requires --dts", ());
+            Global::exit(1);
+        }
+    };
     ctx.bundler_options.bytecode = args.flag(b"--bytecode");
     if let Some(depth) = args.option(b"--bytecode-depth") {
         ctx.bundler_options.bytecode_depth = match strings::parse_int::<u32>(depth, 10) {

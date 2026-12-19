@@ -20,6 +20,7 @@ use bun_jsc::bun_string_jsc;
 use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsError, JsResult, StringJsc as _};
 use bun_options_types::aot_options::{AotOptions, CompiledOutput};
 use bun_options_types::compile_target::CompileTarget;
+use bun_options_types::context::Dts;
 use bun_options_types::schema::api; // bun.schema.api
 use bun_options_types::trim::TrimRequest;
 use bun_standalone_graph::StandaloneModuleGraph;
@@ -156,7 +157,8 @@ pub(crate) mod js_bundler {
         pub(crate) check: Option<options::TypeCheck>,
         /// `check: { runExternalCode: true }`
         pub(crate) runs_external_code: bool,
-        pub(crate) dts: bool,
+        /// `dts`, or `dts: { aot: false }` for the declaration files alone.
+        pub(crate) dts: Dts,
         pub(crate) drop: StringSet,
         pub(crate) drop_labels: StringSet,
         pub(crate) features: StringSet,
@@ -234,7 +236,7 @@ pub(crate) mod js_bundler {
                 module_preload: true,
                 check: None,
                 runs_external_code: false,
-                dts: false,
+                dts: Dts::Off,
                 drop: StringSet::default(),
                 drop_labels: StringSet::default(),
                 features: StringSet::default(),
@@ -1384,11 +1386,17 @@ pub(crate) mod js_bundler {
                     ensure_type_checker(global_this, "check")?;
                 }
             }
-            if let Some(dts) = config.get_boolean_loose(global_this, "dts")? {
-                if dts {
+            if let Some(dts) = config.get(global_this, "dts")? {
+                let writes_typed_files =
+                    !dts.is_object() || dts.get_boolean_strict(global_this, "aot")? != Some(false);
+                this.dts = match (dts.to_boolean(), writes_typed_files) {
+                    (false, _) => Dts::Off,
+                    (true, false) => Dts::Only,
+                    (true, true) => Dts::WithTypedFiles,
+                };
+                if this.dts.is_on() {
                     ensure_type_checker(global_this, "dts")?;
                 }
-                this.dts = dts;
             }
             if bun_jsc::module_loader::is_allowed_to_use_internal_testing_apis()
                 && let Some(fold_chunks) =
@@ -2001,7 +2009,7 @@ pub(crate) mod js_bundler {
                 return Err(global_this.throw(format_args!("{message}")));
             }
 
-            if this.dts && this.compile.is_some() {
+            if this.dts.is_on() && this.compile.is_some() {
                 return Err(global_this
                     .throw_invalid_arguments(format_args!("dts cannot be used with compile")));
             }

@@ -96,6 +96,21 @@ impl ContextData {
 // (`bun_runtime::cli::command::create_context_data`), which depends on this
 // crate — a delegating fn here would invert the dependency.
 
+/// `--dts`, or `dts` of `Bun.build`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Dts {
+    Off,
+    /// `--dts --no-dts-aot`, or `dts: { aot: false }`: the declaration files, without the `.aot.ts` files.
+    Only,
+    WithTypedFiles,
+}
+
+impl Dts {
+    pub fn is_on(self) -> bool {
+        self != Dts::Off
+    }
+}
+
 pub struct BundlerOptions {
     pub outdir: Box<[u8]>,
     pub outfile: Box<[u8]>,
@@ -111,7 +126,7 @@ pub struct BundlerOptions {
     pub react_fast_refresh: bool,
     /// `--check`: type check the entry points and what they import, and do not bundle if there are errors.
     pub check: bool,
-    pub dts: bool,
+    pub dts: Dts,
     pub library: bool,
     /// `bun compile`: the executable never takes the place of an entry point.
     pub keeps_entry_points: bool,
@@ -191,7 +206,7 @@ impl Default for BundlerOptions {
             jsx_preserve: false,
             react_fast_refresh: false,
             check: false,
-            dts: false,
+            dts: Dts::Off,
             library: false,
             keeps_entry_points: false,
             react_compiler: false,

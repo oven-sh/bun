@@ -35,7 +35,7 @@ use crate::api::js_bundler::js_bundler::{
     CompileOptions, Config as JSBundlerConfig, OwnedPlugin, Plugin, PluginJscExt,
 };
 use crate::api::output_file_jsc::OutputFileJsc as _;
-use crate::cli::compile_command::BundlerInputs;
+use crate::cli::compile_command::{BundlerInputs, TypedFilesPlan};
 use crate::cli::content_mapper_process::KillSwitch;
 use crate::node::fs::{self as node_fs, NodeFS, args as fs_args};
 use crate::node::types::{FileSystemFlags, PathLike, PathOrFileDescriptor, StringOrBuffer};
@@ -99,14 +99,7 @@ enum Delivery {
 
 struct DeclarationOutputs {
     loaders: bun_ast::LoaderHashTable,
-    typed_files: TypedFiles,
-}
-
-#[derive(Clone, Copy)]
-enum TypedFiles {
-    NoTypeScriptEntryPoint,
-    SkippedFor(&'static str),
-    Written { drops_source_maps: bool },
+    typed_files: TypedFilesPlan,
 }
 
 /// The build's tie to the script that called `Bun.build`. When that script's context stops (its
@@ -324,23 +317,19 @@ impl JSBundleCompletionTask {
                 &self.log,
                 output_files,
             );
-            if let TypedFiles::SkippedFor(option) = declarations.typed_files {
-                check_command::warn_about_skipped_typed_files(option, &self.log);
-            }
-            if let TypedFiles::Written { drops_source_maps } = declarations.typed_files {
-                let tsconfig = &config.tsconfig_override.list;
-                let request = compile_command::TypedOutputs {
-                    working_directory,
-                    outdir: &outdir,
-                    writes_to_outdir: !config.outdir.list.is_empty(),
-                    tsconfig: (!tsconfig.is_empty()).then_some(&tsconfig[..]),
-                    conditions: config.conditions.keys(),
-                    loaders: &declarations.loaders,
-                    drops_source_maps,
-                    writes_package_json: false,
-                };
-                compile_command::add_typed_files(&request, &self.log, output_files);
-            } else {
+            let tsconfig = &config.tsconfig_override.list;
+            let request = compile_command::TypedOutputs {
+                working_directory,
+                outdir: &outdir,
+                writes_to_outdir: !config.outdir.list.is_empty(),
+                tsconfig: (!tsconfig.is_empty()).then_some(&tsconfig[..]),
+                conditions: config.conditions.keys(),
+                loaders: &declarations.loaders,
+                source_map: config.source_map,
+                writes_package_json: false,
+            };
+            (declarations.typed_files).finish(&request, &self.log, output_files);
+            if !matches!(declarations.typed_files, TypedFilesPlan::Written) {
                 drop(check_command::take_module_types());
             }
             if config.outdir.is_empty() {
@@ -988,36 +977,27 @@ impl JSBundleCompletionTask {
         transpiler.options.min_chunk_size = config.min_chunk_size;
         transpiler.options.fold_chunks = config.fold_chunks;
         transpiler.options.module_preload = config.module_preload;
-        transpiler.options.type_check = match (config.dts, config.runs_external_code) {
-            (true, true) => Some(check_types_and_emit_declarations_with_external_code),
-            (true, false) => Some(check_types_and_emit_declarations as options::TypeCheck),
-            (false, _) => config.check,
+        let unsupported = [
+            (config.minify.identifiers, "minify.identifiers"),
+            (
+                config.format != options::Format::Esm,
+                "a format other than esm",
+            ),
+            (
+                config.source_map == options::SourceMapOption::Inline,
+                "an inline source map",
+            ),
+        ];
+        let entry_points = config.entry_points.keys().iter();
+        let typed_files =
+            TypedFilesPlan::of(config.dts, entry_points.map(|path| &**path), &unsupported);
+        transpiler.options.library = TypedFilesPlan::library(typed_files);
+        transpiler.options.type_check = match (typed_files, config.runs_external_code) {
+            (Some(_), true) => Some(check_types_and_emit_declarations_with_external_code),
+            (Some(_), false) => Some(check_types_and_emit_declarations as options::TypeCheck),
+            (None, _) => config.check,
         };
-        if config.dts {
-            let unsupported = [
-                (config.minify.identifiers, "minify.identifiers"),
-                (
-                    config.format != options::Format::Esm,
-                    "a format other than esm",
-                ),
-                (
-                    config.source_map == options::SourceMapOption::Inline,
-                    "an inline source map",
-                ),
-            ];
-            let has_typescript_entry_point = (config.entry_points.keys().iter()).any(|path| {
-                !matches!(paths::extension(path), b".js" | b".mjs" | b".cjs" | b".jsx")
-            });
-            let typed_files = if !has_typescript_entry_point {
-                TypedFiles::NoTypeScriptEntryPoint
-            } else if let Some(&(_, option)) = unsupported.iter().find(|it| it.0) {
-                TypedFiles::SkippedFor(option)
-            } else {
-                let drops_source_maps = config.source_map == options::SourceMapOption::None;
-                TypedFiles::Written { drops_source_maps }
-            };
-            let writes_typed_files = matches!(typed_files, TypedFiles::Written { .. });
-            transpiler.options.library = options::Library::new(true, writes_typed_files);
+        if let Some(typed_files) = typed_files {
             *declarations = Some(DeclarationOutputs {
                 loaders: transpiler.options.loaders.clone(),
                 typed_files,

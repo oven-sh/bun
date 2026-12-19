@@ -1,6 +1,6 @@
 import { expect } from "bun:test";
 import { bunEnv, bunExe, isASAN, isLinux, tempDir } from "harness";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, readSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { canTrim, model } from "../bundler/compile-trim-features";
 import { isHardened } from "./hardened";
@@ -85,13 +85,62 @@ async function record(directory: string, name: string, flags: string[] = []) {
   return { stdout, order: readFileSync(join(directory, name), "utf8") };
 }
 
-// With sha256: of the 1.8 GB that a debug build writes for an executable it takes a second, and Bun.hash takes six.
-const bytesOf = (path: string) => new Bun.CryptoHasher("sha256").update(readFileSync(path)).digest("hex");
+// An executable is as large as Bun. A debug build takes three seconds to make room for 1.8 GB and eight more to hash them with Bun.hash,
+// and a fifth of a second to read them a piece at a time. Two executables that differ have the same sum once in four billion times.
+function bytesOf(path: string) {
+  const file = openSync(path, "r");
+  try {
+    const piece = Buffer.allocUnsafe(4 * 1024 * 1024);
+    let size = 0;
+    let sum = 0;
+    for (let read; (read = readSync(file, piece, 0, piece.length, null)) > 0; size += read)
+      sum = Bun.hash.crc32(piece.subarray(0, read), sum);
+    return `${size} bytes, CRC-32 ${sum.toString(16)}`;
+  } finally {
+    closeSync(file);
+  }
+}
+
+/** The section `.bun` of an executable for Linux. It holds the compiled program, and nothing else of the file is read. */
+function sectionOfProgram(path: string) {
+  const file = openSync(path, "r");
+  try {
+    const read = (at: bigint | number, length: bigint | number) => {
+      const bytes = Buffer.alloc(Number(length));
+      if (readSync(file, bytes, 0, bytes.length, at) !== bytes.length)
+        throw new Error(`${path} ends before its sections do`);
+      return bytes;
+    };
+    // The header of an ELF file of 64 bits says where the table of its sections lies, and which of them holds their names.
+    const header = read(0, 64);
+    if (header.toString("latin1", 0, 4) !== "\x7fELF") throw new Error(`${path} is no executable for Linux`);
+    const [sizeOfEntry, count, holdsNames] = [0x3a, 0x3c, 0x3e].map(at => header.readUInt16LE(at));
+    const table = read(header.readBigUInt64LE(0x28), sizeOfEntry * count);
+    const sections = Array.from({ length: count }, (_, index) => {
+      const entry = table.subarray(index * sizeOfEntry);
+      return { name: entry.readUInt32LE(0), at: entry.readBigUInt64LE(0x18), size: entry.readBigUInt64LE(0x20) };
+    });
+    const names = read(sections[holdsNames].at, sections[holdsNames].size);
+    const section = sections.find(({ name }) => names.toString("latin1", name, names.indexOf(0, name)) === ".bun");
+    if (!section) throw new Error(`${path} has no section .bun`);
+    return read(section.at, section.size);
+  } finally {
+    closeSync(file);
+  }
+}
 
 function codeOfStart(path: string) {
-  const file = readFileSync(path);
-  const image = file.lastIndexOf("BUNAOT01");
-  return { size: file.readUInt32LE(image + 76), executableSize: Number(file.readBigUInt64LE(image + 64)) };
+  const section = sectionOfProgram(path);
+  const image = section.lastIndexOf("BUNAOT01");
+  if (image < 0) throw new Error(`${path} holds no compiled program`);
+  return { size: section.readUInt32LE(image + 76), executableSize: Number(section.readBigUInt64LE(image + 64)) };
+}
+
+/** How much code a build places for the start by these order files, of which it has nothing to say. */
+async function sizeOfStart(directory: string, order?: string, flags?: string[]) {
+  const { executable, warnings } = await build(directory, "program", order, flags);
+  expect({ order, flags, warnings }).toEqual({ order, flags, warnings: [] });
+  return codeOfStart(executable).size;
 }
 
 // The bytes of an executable hold the paths of its files from the working directory. A build that is started in the folder of the program
@@ -128,7 +177,7 @@ const recorderOfProgram = once(async () => {
   folderOfRecorder = dir;
   const sources = String(dir);
   const { executable } = await build(sources, "recorder", undefined, ["--aot-record-order"]);
-  // Read now, from memory. The one case that compares the bytes comes late, when the system may have let go of the file.
+  // Read now, while the system holds the file in memory. The one case that compares the bytes comes late.
   return { sources, executable, bytes: bytesOf(executable) };
 });
 const recordingOfProgram = once(async () => {
@@ -196,7 +245,7 @@ test.skipIf(!isSupported)(
     };
     for (const [name, text] of Object.entries(files)) writeFileSync(join(String(dir), name + ".order"), text, "latin1");
     const notAnOrderFile = (name: string) =>
-      `warn: --aot-order: ${join(String(dir), name)} is not an order file. Nothing is placed by it`;
+      `warn: --aot-order: ${join(String(dir), name)} is not an order file, so it has no effect`;
     // What a build says of its files: nothing where one of them names a function of the program. Each build that places nothing follows one that places something.
     const said: Record<string, string[]> = {
       "torn.order": [],
@@ -217,8 +266,9 @@ test.skipIf(!isSupported)(
       });
     }
     const missing = await run(buildCommand(String(dir), "missing", "torn.order,no-such-file.order"));
-    const cannotBeRead = `error: --aot-order: ${join(String(dir), "no-such-file.order")} cannot be read: `;
-    expect(missing).toEqual({ stdout: "", stderr: expect.stringContaining(cannotBeRead), exitCode: 1 });
+    const noSuchFile = join(String(dir), "no-such-file.order");
+    const cannotBeRead = `error: --aot-order: ${noSuchFile} cannot be read: ENOENT: ${noSuchFile}: No such file or directory (open())\n`;
+    expect(missing).toEqual({ stdout: "", stderr: cannotBeRead, exitCode: 1 });
     expect(existsSync(join(String(dir), "missing"))).toBe(false);
   },
   600_000,
@@ -270,7 +320,8 @@ if (process.argv[2] === "stay") setInterval(() => {}, 1000);
     expect({ stdout, signalCode: stays.signalCode }).toEqual({ stdout: "8\n", signalCode: "SIGKILL" });
     expect(readFileSync(written, "utf8")).toContain(" first\n");
     const missing = await run([executable], { BUN_AOT_ORDER_OUT: join(String(dir), "missing", "file") });
-    expect(missing).toEqual({ stdout: "8\n", stderr: expect.stringContaining("nothing is recorded"), exitCode: 0 });
+    const nothingIsRecorded = "error: BUN_AOT_ORDER_OUT: nothing is recorded: the file cannot be written\n";
+    expect(missing).toEqual({ stdout: "8\n", stderr: nothingIsRecorded, exitCode: 0 });
   },
   240_000,
 );
@@ -397,12 +448,12 @@ console.log(sum);
     const recordedBefore = await record(String(dir), "recorded");
     writeFileSync(join(String(changed), "before"), recordedBefore.order);
     const recordedAfter = await record(String(changed), "after");
-    // Both call the same forty functions with the same numbers.
-    expect(recordedBefore.stdout).toMatch(/^\d+\n$/);
+    // Both call the same forty functions with 2 to 41, and this is the sum of what they return.
+    expect(recordedBefore.stdout).toBe("15955588\n");
     expect(recordedAfter.stdout).toBe(recordedBefore.stdout);
     const names = new Set(recordedAfter.order.split("\n").map(line => line.split(" ").at(-1)!));
-    const before = codeOfStart((await build(String(changed), "program", "before")).executable).size;
-    const after = codeOfStart((await build(String(changed), "program", "after")).executable).size;
+    const before = await sizeOfStart(String(changed), "before");
+    const after = await sizeOfStart(String(changed), "after");
     const found = Object.keys(places).map(name => [name, [...names].filter(each => each.slice(0, -1) === name).length]);
     expect({ found, before }).toEqual({ found: Object.keys(places).map(name => [name, 8]), before: after });
     expect(after).toBeGreaterThan(0);
@@ -457,12 +508,10 @@ test.skipIf(!isSupported)(
     const never = await run([executable, "never"], { BUN_AOT_ORDER_OUT: join(String(dir), "b.order") });
     expect(never).toEqual({ ...printed, stdout: "never\n" + printed.stdout });
     expect(readFileSync(join(String(dir), "b.order"), "utf8")).toContain(" unused\n");
-    const start = async (order: string) => codeOfStart((await buildProgram(String(dir), order)).executable).size;
-    const joined = await start("a.order,b.order");
-    expect(await start("b.order,a.order")).toBe(joined);
+    const joined = await sizeOfStart(String(dir), "a.order,b.order");
+    expect(await sizeOfStart(String(dir), "b.order,a.order")).toBe(joined);
     const repeated = ["a.order", "b.order"].map(name => `--aot-order=${join(String(dir), name)}`);
-    const twice = await buildProgram(String(dir), undefined, repeated);
-    expect(codeOfStart(twice.executable).size).toBe(joined);
+    expect(await sizeOfStart(String(dir), undefined, repeated)).toBe(joined);
     // a.order holds what the shared build is ordered by, so that build is the build by a.order alone.
     const alone = await orderedProgram();
     expect(alone.start.size).toBeGreaterThan(0);
@@ -481,8 +530,8 @@ test.skipIf(!isSupported)(
     expect((await record(String(dir), "first")).stdout).toBe(printed.stdout);
     writeFileSync(join(String(dir), "program.ts"), stamped("c4b07d3158"));
     expect((await record(String(dir), "second")).stdout).toBe(printed.stdout);
-    const placedByFirst = codeOfStart((await build(String(dir), "program", "first")).executable).size;
-    const placedBySecond = codeOfStart((await build(String(dir), "program", "second")).executable).size;
+    const placedByFirst = await sizeOfStart(String(dir), "first");
+    const placedBySecond = await sizeOfStart(String(dir), "second");
     expect(placedBySecond).toBeGreaterThan(0);
     expect(placedByFirst).toBe(placedBySecond);
     const linesOf = (name: string) =>
@@ -512,20 +561,24 @@ test.skipIf(!isSupported)(
   "what a build with --minify recorded places what a build without it recorded, with --obfuscate too",
   async () => {
     using dir = tempDir("aot-order-file-minified", { "program.ts": program, "helper.ts": helper });
-    await record(String(dir), "plain");
-    await record(String(dir), "minified", ["--minify"]);
+    const plain = await recordingOfProgram();
+    writeFileSync(join(String(dir), "plain"), plain);
+    const minified = await record(String(dir), "minified", ["--minify"]);
+    expect(minified.stdout).toBe(printed.stdout);
     const namesIn = (order: string) =>
-      readFileSync(join(String(dir), order), "utf8")
+      order
         .split("\n")
         .filter(line => line.startsWith("F "))
         .map(line => line.split(" ").at(-1));
-    expect(namesIn("plain")).toContain("work");
-    expect(namesIn("minified")).not.toContain("work");
+    expect(namesIn(plain)).toContain("work");
+    expect(namesIn(minified.order)).not.toContain("work");
     for (const flags of [["--minify"], ["--minify", "--obfuscate"]]) {
-      const start = async (order: string) =>
-        codeOfStart((await build(String(dir), "program", order, flags)).executable).size;
-      const plain = await start("plain");
-      expect({ flags, minified: await start("minified") }).toEqual({ flags, minified: plain });
+      const placedByPlain = await sizeOfStart(String(dir), "plain", flags);
+      expect({ flags, placesSomething: placedByPlain > 0 }).toEqual({ flags, placesSomething: true });
+      expect({ flags, minified: await sizeOfStart(String(dir), "minified", flags) }).toEqual({
+        flags,
+        minified: placedByPlain,
+      });
     }
   },
   limitOfManyBuilds,
@@ -550,11 +603,13 @@ class Second {
 console.log(new First().run(), new Second().run());
 `,
     });
-    await record(String(dir), "plain");
-    await record(String(dir), "obfuscated", ["--obfuscate"]);
-    const start = async (order: string) =>
-      codeOfStart((await build(String(dir), "program", order, ["--obfuscate"])).executable).size;
-    expect(await start("plain")).toBe(await start("obfuscated"));
+    // The name of a compiled program is "bun", and a row of SQLite is an object.
+    const said = `[ "BUN[OBJECT OBJECT]", "],t,c,e,j,b,O, ,t,c,e,j,b,o,[,n,u,b" ] [ "bbbbbbbun" ]\n`;
+    expect((await record(String(dir), "plain")).stdout).toBe(said);
+    expect((await record(String(dir), "obfuscated", ["--obfuscate"])).stdout).toBe(said);
+    const placedByPlain = await sizeOfStart(String(dir), "plain", ["--obfuscate"]);
+    expect(placedByPlain).toBeGreaterThan(0);
+    expect(await sizeOfStart(String(dir), "obfuscated", ["--obfuscate"])).toBe(placedByPlain);
   },
   limitOfManyBuilds,
 );
@@ -581,17 +636,19 @@ if (!success) process.exit(1);
   limitOfManyBuilds,
 );
 
+// What the last two cases build, and what it prints.
+const small = { "program.ts": "console.log([3, 1, 2].sort().join());\n" };
+const sorted = { stdout: "1,2,3\n", stderr: "", exitCode: 0 };
+
 test.skipIf(!isSupported)(
   "an executable without --aot-record-order never enters the recorder",
   async () => {
-    using dir = tempDir("aot-order-file-no-recorder", { "program.ts": "console.log([3, 1, 2].sort().join());\n" });
+    using dir = tempDir("aot-order-file-no-recorder", small);
+    const order = join(String(dir), "recorded");
     const { executable } = await build(String(dir), "program");
     sayFeaturesAreRemoved(executable, [recorder]);
-    expect(await run([executable], { BUN_AOT_ORDER_OUT: join(String(dir), "recorded") })).toEqual({
-      stdout: "1,2,3\n",
-      stderr: "",
-      exitCode: 0,
-    });
+    expect(await run([executable], { BUN_AOT_ORDER_OUT: order })).toEqual(sorted);
+    expect(existsSync(order)).toBe(false);
   },
   120_000,
 );
@@ -599,11 +656,10 @@ test.skipIf(!isSupported)(
 test.skipIf(!isSupported || !canTrim)(
   "a trimmed executable without --aot-record-order has no recorder",
   async () => {
-    using dir = tempDir("aot-order-file-trimmed", { "program.ts": "console.log([3, 1, 2].sort().join());\n" });
+    using dir = tempDir("aot-order-file-trimmed", small);
     const order = join(String(dir), "recorded");
     const plain = await build(String(dir), "plain", undefined, ["--trim"]);
     const recording = await build(String(dir), "recording", undefined, ["--trim", "--aot-record-order"]);
-    const sorted = { stdout: "1,2,3\n", stderr: "", exitCode: 0 };
     expect(await run([plain.executable], { BUN_AOT_ORDER_OUT: order })).toEqual(sorted);
     expect(existsSync(order)).toBe(false);
     expect(await run([recording.executable], { BUN_AOT_ORDER_OUT: order })).toEqual(sorted);

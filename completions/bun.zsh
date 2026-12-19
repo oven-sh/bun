@@ -603,6 +603,7 @@ _bun_build_completion() {
         '--check[Type check the entry points and what they import. Nothing is bundled if there are type errors]' \
         '--runExternalCode[With --check: run the programs from node_modules that contentMappers in tsconfig.json lists]' \
         '--dts[Write declaration files (.d.ts), and each output file with its types kept (.aot.ts), to --outdir]' \
+        '--no-dts-aot[With --dts\: do not write the .aot.ts files]' \
         '--library[Build a package to publish\: JavaScript, .d.ts files and a package.json]' \
         '--format[Specifies the module format to be used in the generated bundles]: :->format' &&
         ret=0

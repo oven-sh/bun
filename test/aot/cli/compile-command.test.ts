@@ -137,6 +137,7 @@ const publicFlags: Record<string, string[]> = {
     "--aot-order",
     "--aot-program-file",
     "--aot-record-order",
+    "--no-dts-aot",
   ],
   compile: [
     "--aot",
@@ -147,6 +148,7 @@ const publicFlags: Record<string, string[]> = {
     "--aot-order",
     "--aot-program-file",
     "--aot-record-order",
+    "--no-dts-aot",
   ],
 };
 

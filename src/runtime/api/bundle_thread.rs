@@ -57,7 +57,7 @@ impl Claims {
         let is_aot = (config.compile.as_ref()).is_some_and(|compile| compile.aot.is_some());
         Self {
             plugins_addr: (task.plugins).map(|plugins| plugins.as_non_null().addr().get()),
-            uses_checker: is_aot || config.check.is_some() || config.dts,
+            uses_checker: is_aot || config.check.is_some() || config.dts.is_on(),
             waits_in_checker: is_aot && task.plugins.is_some(),
         }
     }

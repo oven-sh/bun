@@ -1569,6 +1569,12 @@ Point `"types"` in your `package.json` at `index.d.ts`, and the `"aot"` conditio
 warn: the .aot.ts files that --aot compiles a package from are left out: they do not support --minify-identifiers yet
 ```
 
+- **To write the `.d.ts` files without `index.aot.ts`, pass `--no-dts-aot`,** or `dts: { aot: false }` to `Bun.build()`. Bun skips the step that writes the `.aot.ts` files, and prints none of its warnings. The `.d.ts` files are the ones that `--dts` writes. A source map is the one that you asked for. Bun does not remove an `index.aot.ts` that an earlier build wrote to `outdir`. With [`bun build --library`](/compiler/libraries), the `package.json` then has no `"aot"` condition.
+
+```bash terminal icon="terminal"
+bun build ./src/index.ts --outdir ./dist --dts --no-dts-aot
+```
+
 - **The bundle isn't byte for byte what you get without `dts`.** A `const` stays a `const`, dead code is removed, and `--minify-syntax` skips a few rewrites, so that `index.aot.ts` type checks like your sources.
 
 ### features
@@ -2242,9 +2248,12 @@ interface BuildConfig {
    * output file once more with its types kept (`.aot.ts`), for `bun compile`.
    * Implies `check`. Equivalent to `--dts` in the CLI.
    *
+   * `{ aot: false }` leaves out the `.aot.ts` files.
+   * Equivalent to `--dts --no-dts-aot` in the CLI.
+   *
    * @default false
    */
-  dts?: boolean;
+  dts?: boolean | { aot?: boolean };
 
   /**
    * Custom tsconfig.json file path to use for path resolution.

@@ -3928,7 +3928,21 @@ declare module "bun" {
      * // dist/index.js, dist/index.d.ts, dist/index.aot.ts
      * ```
      */
-    dts?: boolean;
+    dts?:
+      | boolean
+      | {
+          /**
+           * Set to `false` to write the declaration files without the `.aot.ts`
+           * files. Equivalent to `--dts --no-dts-aot` in the CLI.
+           *
+           * Bun then skips the step that writes the `.aot.ts` files, and the
+           * warnings of that step. The `.d.ts` files are the same as with
+           * `dts: true`. A source map is the one that you asked for.
+           *
+           * @default true
+           */
+          aot?: boolean | undefined;
+        };
 
     /**
      * - When set to `true`, the returned promise rejects with an AggregateError when a build failure happens.

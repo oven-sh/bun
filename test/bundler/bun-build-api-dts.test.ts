@@ -332,6 +332,86 @@ export const b = () => helper();
     expect(filesIn(join(root, "out"))).toEqual(["index.d.ts", "index.js", "join.d.ts"]);
   });
 
+  describe("dts: { aot: false }", () => {
+    const build = (root: string, options: Partial<Bun.BuildConfig>) =>
+      Bun.build({
+        entrypoints: [join(root, "src/index.ts")],
+        tsconfig: join(root, "tsconfig.json"),
+        ...options,
+      });
+    const texts = (root: string, outputs: Bun.BuildArtifact[]) =>
+      Promise.all(outputs.map(async output => [output.path.replace(root, ""), await output.text()]));
+
+    test("writes the bundle and its declaration files to outdir", async () => {
+      using dir = tempDir("build-api-dts-only", project);
+      const root = String(dir);
+      const built = await build(root, { outdir: join(root, "out"), dts: { aot: false } });
+      expect(built.logs).toEqual([]);
+      expect(filesIn(join(root, "out"))).toEqual(["index.d.ts", "index.js", "join.d.ts"]);
+      expect(described(root, built.outputs)).toEqual([
+        ["/out/index.d.ts", "declaration", "ts"],
+        ["/out/index.js", "entry-point", "ts"],
+        ["/out/join.d.ts", "declaration", "ts"],
+      ]);
+
+      // Every file is the one that `dts: true` writes.
+      const all = await build(root, { outdir: join(root, "all"), dts: true });
+      const withoutTyped = all.outputs.filter(output => output.kind !== "aot-source");
+      expect(await texts(join(root, "out"), built.outputs)).toEqual(await texts(join(root, "all"), withoutTyped));
+    });
+
+    test("without outdir, the files are in outputs and nothing is written", async () => {
+      using dir = tempDir("build-api-dts-only-memory", project);
+      const root = String(dir);
+      const before = filesIn(root);
+      const built = await build(root, { dts: { aot: false } });
+      expect(built.logs).toEqual([]);
+      expect(described(root, built.outputs)).toEqual([
+        ["index.d.ts", "declaration", "ts"],
+        ["index.js", "entry-point", "ts"],
+        ["join.d.ts", "declaration", "ts"],
+      ]);
+      expect(filesIn(root)).toEqual(before);
+    });
+
+    test.each([
+      [{ minify: true }, ["index.d.ts", "index.js", "join.d.ts"]],
+      [{ format: "cjs" }, ["index.d.ts", "index.js", "join.d.ts"]],
+      [{ sourcemap: "inline" }, ["index.d.ts", "index.js", "join.d.ts"]],
+      [{ sourcemap: "external" }, ["index.d.ts", "index.js", "index.js.map", "join.d.ts"]],
+    ] as const)("%j: no warning, and a source map that was asked for is kept", async (options, written) => {
+      using dir = tempDir("build-api-dts-only-options", project);
+      const root = String(dir);
+      const built = await build(root, { outdir: join(root, "out"), ...options, dts: { aot: false } });
+      expect(built.logs).toEqual([]);
+      expect(filesIn(join(root, "out"))).toEqual([...written]);
+    });
+
+    test.each([{ aot: true }, { aot: undefined }, {}])("dts: %j writes every file", async dts => {
+      using dir = tempDir("build-api-dts-object", project);
+      const root = String(dir);
+      const built = await build(root, { outdir: join(root, "out"), dts });
+      expect(built.logs).toEqual([]);
+      expect(filesIn(join(root, "out"))).toEqual(WRITTEN);
+    });
+
+    test("a build with the .aot.ts files after one without them writes the same files as alone", async () => {
+      using dir = tempDir("build-api-dts-only-then-all", project);
+      const root = String(dir);
+      const alone = await build(root, { outdir: join(root, "alone"), dts: true });
+      await build(root, { outdir: join(root, "only"), dts: { aot: false } });
+      const after = await build(root, { outdir: join(root, "after"), dts: true });
+      expect(after.logs).toEqual([]);
+      expect(filesIn(join(root, "after"))).toEqual(WRITTEN);
+      expect(await texts(join(root, "after"), after.outputs)).toEqual(await texts(join(root, "alone"), alone.outputs));
+    });
+
+    test("aot must be a boolean", () => {
+      // @ts-expect-error
+      expect(() => Bun.build({ entrypoints: ["./index.ts"], dts: { aot: 1 } })).toThrow(/aot/);
+    });
+  });
+
   test("two builds at once keep their files apart", async () => {
     using dir = tempDir("build-api-dts-twice", {
       ...Object.fromEntries(Object.entries(project).map(([path, text]) => ["a/" + path, text])),

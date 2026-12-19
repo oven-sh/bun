@@ -873,7 +873,7 @@ pub(crate) fn defines_from_transform_options(
         if is_for_served_page {
             let import_meta_keys = env_keys(IMPORT_META_ENV, name);
             if !(process_keys.iter().chain(&import_meta_keys)).any(is_in_project_define) {
-                define.insert(&import_meta_keys[0], data.clone());
+                define.insert(&import_meta_keys[1], data.clone());
             }
         }
         define.insert(&process_keys[1], data);

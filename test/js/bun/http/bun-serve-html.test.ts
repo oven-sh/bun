@@ -2761,7 +2761,7 @@ describe("import.meta.env in a page", () => {
       import "./other";
       console.log(import.meta.env.BUN_PUBLIC_HIDDEN, import.meta.env?.BUN_PUBLIC_HIDDEN);
       console.log(import.meta.env["BUN_PUBLIC_HIDDEN"], import.meta["env"].BUN_PUBLIC_HIDDEN);
-      console.log(import.meta.env["BUN_PUBLIC_HIDDEN.WITH_DOT"]);
+      console.log(import.meta.env["BUN_PUBLIC_HIDDEN.WITH_DOT"], () => import.meta.env.BUN_PUBLIC_HIDDEN.WITH_DOT);
       console.log(import.meta.env);
     `;
     const other = `
@@ -2803,7 +2803,7 @@ describe("import.meta.env in a page", () => {
           ...bunEnv,
           NODE_ENV: undefined,
           BUN_PUBLIC_HIDDEN: hidden,
-          "BUN_PUBLIC_HIDDEN.WITH_DOT": hidden,
+          "BUN_PUBLIC_HIDDEN.WITH_DOT": hidden + " with a dot",
           BUN_PUBLIC_NAMED: "named value",
         },
         cwd: String(dir),
@@ -2849,12 +2849,23 @@ describe("import.meta.env in a page", () => {
       });
 
       test.concurrent("a variable with a dot in its name", async () => {
-        const app = `console.log(import.meta.env["BUN_PUBLIC_HIDDEN.WITH_DOT"], process.env.BUN_PUBLIC_HIDDEN.WITH_DOT);`;
+        const app = `console.log(import.meta.env.BUN_PUBLIC_HIDDEN.WITH_DOT, process.env.BUN_PUBLIC_HIDDEN.WITH_DOT);`;
         const keys = ["process.env.BUN_PUBLIC_HIDDEN.WITH_DOT", 'process.env["BUN_PUBLIC_HIDDEN.WITH_DOT"]'];
         const texts = keys.map(key =>
           textOfPage(development, "inline", { [key]: '"of the project"', "process.env.BUN_PUBLIC_HIDDEN": "0" }, app),
         );
         for (const text of await Promise.all(texts)) expect(text).not.toContain(hidden);
+      });
+
+      test.concurrent("a variable with a dot in its name, without a define", async () => {
+        const app = `
+          console.log("dot", import.meta.env.BUN_PUBLIC_HIDDEN.WITH_DOT, process.env.BUN_PUBLIC_HIDDEN.WITH_DOT);
+          console.log("start", import.meta.env.BUN_PUBLIC_HIDDEN, process.env.BUN_PUBLIC_HIDDEN);
+        `;
+        const define = { "process.env.BUN_PUBLIC_NAMED": '"of the project"' };
+        const text = await textOfPage(development, "inline", define, app);
+        expect(text).toMatch(/"dot", ?"value of the server with a dot", ?"value of the server with a dot"/);
+        expect(text).toMatch(/"start", ?"value of the server", ?"value of the server"/);
       });
 
       test.concurrent("one for each name", async () => {

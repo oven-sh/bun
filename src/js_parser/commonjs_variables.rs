@@ -82,8 +82,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 .map(|stmt| match stmt.data {
                     // "if (typeof module === 'undefined') var module = {}"
                     StmtData::SIf(s) => {
-                        let no = s.no.filter(|_| is_lenient);
-                        let dead = self.choose_by_module(s.test, no, Some(s.yes));
+                        let checked = s.no.filter(|_| is_lenient);
+                        let dead = self.choose_by_module(s.test, checked, Some(s.yes));
                         dead.flatten().map_or(0, |dead| match dead.data {
                             StmtData::SBlock(block) => {
                                 block.stmts.iter().map(|it| count(it, &|_| true)).sum()

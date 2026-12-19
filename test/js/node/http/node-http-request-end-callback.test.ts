@@ -105,6 +105,9 @@ it("the callback of end() is called without an error when the request is destroy
     request.on("error", (error: NodeJS.ErrnoException) => events.push(error.code));
     await once(request, "socket");
     await once(request.socket!, "connect");
+    // Winsock takes a write of any size whole until the socket is full.
+    const filler = Buffer.alloc(1 << 20);
+    while (request.socket!.write(filler)) {}
     // The peer doesn't read, so this stays in the socket.
     request.write(Buffer.alloc(32 << 20));
     request.end((...args: unknown[]) => events.push(args));

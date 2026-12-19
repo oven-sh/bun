@@ -2747,6 +2747,23 @@ describe.concurrent("--isolate: collects globals pinned by leaked handles", () =
     expect(await maxLiveGlobals(String(dir))).toBeLessThanOrEqual(4);
   });
 
+  test.each(["js", "cjs"])("a .%s module that a mock evicted before the file ended", async extension => {
+    using dir = tempDir("isolate-leak-mock-kept", {
+      ...makeLeakFixture(`
+        import { mock, vi } from "bun:test";
+        import { value } from "./importer.${extension}";
+        mock.module("./mocked-dep.${extension}", () => ({ value: 1 }));
+        vi.doUnmock("./mocked-dep.${extension}");
+        globalThis.kept = value;
+      `),
+      "mocked-dep.js": "export const value = 0;",
+      "importer.js": `export { value } from "./mocked-dep.js";`,
+      "mocked-dep.cjs": "exports.value = 0;",
+      "importer.cjs": `exports.value = require("./mocked-dep.cjs").value;`,
+    });
+    expect(await maxLiveGlobals(String(dir))).toBeLessThanOrEqual(4);
+  });
+
   test("Bun.plugin left registered", async () => {
     using dir = tempDir(
       "isolate-leak-plugin",

@@ -369,6 +369,10 @@ public:
             modulesFromBeforeMocks.clear();
             importCallersUnderMocks.clear();
             callersThatMayKeepMocks.clear();
+            evictedPreloadModules.clear();
+            evictedPreloadCommonJSModules.clear();
+            testFileOfKeptModules.clear();
+            requiresOfKeptModules.clear();
             modulesGivenBack.clear();
             evictedHeldModules.clear();
             patchedVariables.clear();

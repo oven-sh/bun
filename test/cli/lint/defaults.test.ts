@@ -2784,6 +2784,24 @@ test.concurrent("--fix with no-useless-rename keeps the type of an import or exp
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: "user user one  id    \n", stderr: "", exitCode: 0 });
 });
 
+test.concurrent("no-unnecessary-type-assertion follows a curried function to its result", async () => {
+  const curry = `type Curry<Args extends unknown[], Result> = Args extends [infer First, ...infer Rest]
+  ? (argument: First) => Curry<Rest, Result>
+  : Result;
+`;
+  const { reports } = await lint(
+    {
+      "tsconfig.json": `{ "compilerOptions": { "strict": true, "target": "esnext", "module": "esnext", "types": [] } }`,
+      "bunfig.toml": `[lint.rules]\n"typescript/no-unnecessary-type-assertion" = "error"\n"typescript/no-explicit-any" = "off"\n`,
+      "string.ts": `${curry}declare const f: Curry<[1, 2, 3, 4, 5], string>;\nexport const value: unknown = f as unknown;\n`,
+      // An assertion on a type that contains `any` isn't reported.
+      "any.ts": `${curry}declare const f: Curry<[1, 2, 3, 4, 5], any>;\nexport const value: unknown = f as unknown;\n`,
+    },
+    [],
+  );
+  expect(reports).toEqual(["string.ts:5:31 error @typescript-eslint/no-unnecessary-type-assertion"]);
+});
+
 // Each rule's original linter applies all of these fixes with --fix.
 describe.concurrent("--fix preserves behavior and comments", () => {
   type Case = {

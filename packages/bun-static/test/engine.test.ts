@@ -31,6 +31,8 @@ describe.concurrent.skipIf(!hasTier)("parts and the engine", () => {
     ["lifetimes", "--check"],
     ["lifetimes", "--without closed --check"],
     ["lifetimes", "--without inference"],
+    ["prototypes", "--check"],
+    ["prototypes", "--without inference"],
   ])("an addon and %s %s", async (name, flags) => {
     using cwd = tempDir("bun-static-engine", {});
     const at = (path: string) => join(import.meta.dir, path);

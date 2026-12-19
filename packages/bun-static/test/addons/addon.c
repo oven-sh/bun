@@ -53,6 +53,13 @@ static napi_value targetAt(napi_env env, napi_value index)
     return result;
 }
 
+static napi_value prototypeOf(napi_env env, napi_value o)
+{
+    napi_value result = 0;
+    napi_get_prototype(env, o, &result);
+    return result;
+}
+
 static napi_value call(napi_env env, napi_callback_info info)
 {
     size_t count = 1;
@@ -75,6 +82,7 @@ NAPI_MODULE_INIT()
         METHOD(refer),
         METHOD(referAndRelease),
         METHOD(targetAt),
+        METHOD(prototypeOf),
     };
     napi_define_properties(env, exports, sizeof methods / sizeof *methods, methods);
     return exports;

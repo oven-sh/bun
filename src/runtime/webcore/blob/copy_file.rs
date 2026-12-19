@@ -167,8 +167,12 @@ impl CopyFile {
         }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if self.max_length > 0 {
-            self.syscall = Some(self.syscall_for(stat.st_mode as Mode)?);
+            self.syscall = Some(self.syscall_for(&stat)?);
         }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let is_cut_afterwards = self.is_cut_afterwards(&stat);
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let is_cut_afterwards = false;
         let is_source = |other: Stat| {
             bun_sys::S::ISREG(stat.st_mode as u32)
                 && (other.st_dev, other.st_ino) == (stat.st_dev, stat.st_ino)
@@ -185,14 +189,22 @@ impl CopyFile {
                 // `new/../source` leads to the source once `new` has been made, so each attempt looks again.
                 let open = || {
                     // The source is not to be truncated before it is read.
-                    if bun_sys::stat(path).is_ok_and(is_source) {
+                    let replaced = bun_sys::stat(path).ok();
+                    if replaced.is_some_and(is_source) {
                         let file = File::open(path, bun_sys::O::CLOEXEC | bun_sys::O::WRONLY, 0)?;
                         // The path may lead to another file by now.
                         if bun_sys::fstat(file.fd()).is_ok_and(is_source) {
                             return Ok((file, true));
                         }
                     }
-                    Ok((File::open(path, OPEN_DESTINATION_FLAGS, mode)?, false))
+                    // The end of a longer file would be left behind what is copied if the process dies.
+                    let flags = match replaced {
+                        Some(it) if is_cut_afterwards && it.st_size <= stat.st_size => {
+                            OPEN_DESTINATION_FLAGS & !bun_sys::O::TRUNC
+                        }
+                        _ => OPEN_DESTINATION_FLAGS,
+                    };
+                    Ok((File::open(path, flags, mode)?, false))
                 };
                 let (file, is_source_file) =
                     creating_parents(&mut self.mkdirp, path.as_bytes(), open)?;
@@ -384,6 +396,8 @@ impl CopyFile {
             #[cfg(any(target_os = "linux", target_os = "android"))]
             is_preallocated,
             #[cfg(any(target_os = "linux", target_os = "android"))]
+            is_cut_afterwards: self.opens_destination() && self.is_cut_afterwards(stat),
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             opens_destination: self.opens_destination(),
             #[cfg(any(target_os = "linux", target_os = "android"))]
             is_whole_file: is_regular && self.offset == 0 && self.max_length == MAX_SIZE,
@@ -414,12 +428,27 @@ impl CopyFile {
             && bun_sys::fstat(dest).is_ok_and(|stat| stat.st_size == 0)
     }
 
-    /// Fails if a source with this mode can't be copied.
+    /// Whether a path is opened without `O_TRUNC` if the file there is not longer: on XFS that flag keeps open() waiting until what was
+    /// written to the file just before is on the disk. A clone writes nothing, and a large copy could be left half old.
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn syscall_for(&self, mode: Mode) -> Result<TryWith, Box<SystemError>> {
+    fn is_cut_afterwards(&self, stat: &Stat) -> bool {
+        matches!(self.syscall, Some(TryWith::Sendfile))
+            && self.offset == 0
+            && bun_sys::S::ISREG(stat.st_mode as Mode)
+            && (1..=bun_sys::copy_file::MOST_IN_ONE_BLOCK).contains(&size_of_file(stat))
+    }
+
+    /// Fails if a source like this can't be copied.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn syscall_for(&self, stat: &Stat) -> Result<TryWith, Box<SystemError>> {
         use bun_sys::S::{ISCHR, ISFIFO, ISREG, ISSOCK};
+        let mode = stat.st_mode as Mode;
         let dest_mode = self.destination_cached_mode;
-        if ISREG(mode) && (ISREG(dest_mode) || dest_mode == 0) && self.offset == 0 {
+        if ISREG(mode)
+            && (ISREG(dest_mode) || dest_mode == 0)
+            && self.offset == 0
+            && bun_sys::copy_file::is_worth_cloning(stat)
+        {
             // Bun.write(Bun.file("a"), Bun.file("b"))
             Ok(TryWith::CopyFileRange)
         } else if ISFIFO(mode) && ISFIFO(dest_mode) {
@@ -449,6 +478,9 @@ struct Transfer {
     may_clear_append: bool,
     #[cfg(any(target_os = "linux", target_os = "android"))]
     is_preallocated: bool,
+    /// The destination can have been opened without `O_TRUNC`.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    is_cut_afterwards: bool,
     /// Whether the source can be a while without bytes.
     could_block: bool,
     /// Where the source is read next. `None`: at the position of its descriptor.
@@ -623,10 +655,11 @@ impl Transfer {
         }
     }
 
-    /// After the copy or its failure: preallocating has made the file longer.
+    /// After the copy or its failure: the file can be longer than what was copied.
     fn cut_destination(&self) {
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        if (self.is_preallocated && self.remain > 0)
+        if self.is_cut_afterwards
+            || (self.is_preallocated && self.remain > 0)
             || (self.opens_destination && self.syscall.is_none())
         {
             bun_sys::cut_to_written(self.destination.fd(), self.copied);

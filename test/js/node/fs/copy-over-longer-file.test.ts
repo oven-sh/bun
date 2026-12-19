@@ -45,6 +45,7 @@ describe.each(lengths)("a file of %d bytes is replaced by one of %d", (before, a
   });
 });
 
+// A small file is cloned only if it hasn't changed for a minute. This one is as old as the checkout.
 describe.each([0, 100, 2 * block])("a file of %d bytes is replaced by a small one that is old", before => {
   test.each(Object.keys(ways))("%s", async way => {
     using dir = tempDir("copy-old-file", {});

@@ -117,6 +117,57 @@ describe.skipIf(!canFillDisk).concurrent("a copy that fills the disk leaves only
   });
 });
 
+describe.skipIf(!isLinux).concurrent("a copy that fails halfway leaves only what it has copied", () => {
+  test.each(copies)("%s", async way => {
+    using dir = tempDir("copy-fails-halfway", {
+      small: Buffer.alloc(4096, "new"),
+      large: Buffer.alloc(1_000_000, "new"),
+      "over-small": Buffer.alloc(10_000, "old"),
+      "over-large": Buffer.alloc(2_000_000, "old"),
+      "copy.mjs": `
+        import { copyFileSync, cpSync, promises, readFileSync } from "node:fs";
+        for (const name of ["small", "large"]) {
+          const source = readFileSync(name);
+          for (const path of ["new-" + name, "over-" + name]) {
+            let code;
+            try {
+              await (${ways[way]})(path, "", name);
+            } catch (error) {
+              code = error.code;
+            }
+            const target = readFileSync(path);
+            console.log(code, target.length > 0, target.length < source.length, target.equals(source.subarray(0, target.length)));
+          }
+        }
+      `,
+    });
+    await using proc = Bun.spawn({
+      // Files can't get longer than 1 or 2 KB, depending on the shell.
+      cmd: ["sh", "-c", 'ulimit -f 2 && exec "$0" "$@"', bunExe(), "copy.mjs"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: "EFBIG true true true\n".repeat(4),
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+});
+
+test.skipIf(isWindows)("Bun.write() of a small new file to a named pipe and a device", async () => {
+  using dir = tempDir("small-copy-to-pipe", { source: "new" });
+  const [source, pipe] = ["source", "pipe"].map(name => join(String(dir), name));
+  expect(Bun.spawnSync({ cmd: ["mkfifo", pipe] }).success).toBe(true);
+  const [written, text] = await Promise.all([Bun.write(pipe, Bun.file(source)), Bun.file(pipe).text()]);
+  expect({ written, text }).toEqual({ written: 3, text: "new" });
+  expect(await Bun.write("/dev/null", Bun.file(source))).toBe(3);
+  expect(statSync("/dev/null").isCharacterDevice()).toBe(true);
+});
+
 test.skipIf(isWindows)("Bun.write() of a file that gets shorter meanwhile leaves only what it has copied", async () => {
   using dir = tempDir("copy-of-shorter-file", {});
   const [source, target] = ["source", "target"].map(name => join(String(dir), name));

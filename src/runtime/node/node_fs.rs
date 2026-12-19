@@ -5072,6 +5072,7 @@ impl NodeFS {
             let dest_fd = dest_file.fd();
 
             let mut size: usize = stat_.st_size.max(0) as usize;
+            let may_clone = args.mode.asks_for_clone() || sys::copy_file::is_worth_cloning(&stat_);
 
             // https://manpages.debian.org/testing/manpages-dev/ioctl_ficlone.2.en.html
             if args.mode.is_force_clone() {
@@ -5091,7 +5092,10 @@ impl NodeFS {
             }
 
             // If we know it's a regular file and ioctl_ficlone is available, attempt to use it.
-            if sys::S::ISREG(stat_.st_mode as u32) && sys::copy_file::can_use_ioctl_ficlone() {
+            if sys::S::ISREG(stat_.st_mode as u32)
+                && may_clone
+                && sys::copy_file::can_use_ioctl_ficlone()
+            {
                 cut_to_source(dest_fd, stat_.st_size)?;
                 let rc = sys::linux::ioctl_ficlone(dest_fd, src_fd);
                 if rc == 0 {
@@ -5105,7 +5109,7 @@ impl NodeFS {
 
             let mut offsets = sys::linux::CopyOffsets::default();
 
-            if !sys::copy_file::can_use_copy_file_range_syscall() {
+            if !may_clone || !sys::copy_file::can_use_copy_file_range_syscall() {
                 return Self::copy_file_using_sendfile_on_linux_with_read_write_fallback(
                     src,
                     dest,
@@ -7675,8 +7679,12 @@ impl NodeFS {
             let dest_fd = dest_file.fd();
 
             let mut size: usize = stat_.st_size.max(0) as usize;
+            let may_clone = mode.asks_for_clone() || sys::copy_file::is_worth_cloning(&stat_);
 
-            if sys::S::ISREG(stat_.st_mode as u32) && sys::copy_file::can_use_ioctl_ficlone() {
+            if sys::S::ISREG(stat_.st_mode as u32)
+                && may_clone
+                && sys::copy_file::can_use_ioctl_ficlone()
+            {
                 cut_to_source(dest_fd, stat_.st_size)?;
                 let rc = sys::linux::ioctl_ficlone(dest_fd, src_fd);
                 if rc == 0 {
@@ -7690,7 +7698,7 @@ impl NodeFS {
 
             let mut offsets = sys::linux::CopyOffsets::default();
 
-            if !sys::copy_file::can_use_copy_file_range_syscall() {
+            if !may_clone || !sys::copy_file::can_use_copy_file_range_syscall() {
                 return Self::copy_file_using_sendfile_on_linux_with_read_write_fallback(
                     src,
                     dest,

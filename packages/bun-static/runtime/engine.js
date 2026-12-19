@@ -893,7 +893,7 @@ function bridge(roots, units, open) {
   const goesStale = o => times.has(o) || (isWrapper(o) && Array.isArray(o));
   /** Native code tells an async generator function by its class. */
   const asBody = f =>
-    isWrapper(f) && typeof f === "function" && /^async (function ?)?\*/.test(request(Op.SOURCE, f))
+    isWrapper(f) && typeof f === "function" && FLAVORS[request(Op.KIND, f)] === "async function*"
       ? async function* (...args) {
           return yield* f(...args);
         }

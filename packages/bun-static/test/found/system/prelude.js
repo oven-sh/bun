@@ -50,5 +50,14 @@ const CASES = {
       log(error.code);
     }
   },
+  async methodAsBody() {
+    const init = {
+      method: "POST",
+      async *body() {
+        yield "streamed";
+      },
+    };
+    log(await new Response(init.body).text(), await new Request("http://a.test/", init).text());
+  },
 };
 process.argv[2] ? CASES[process.argv[2]]() : console.log(Object.keys(CASES).join());

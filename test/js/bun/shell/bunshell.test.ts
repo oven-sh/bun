@@ -1843,6 +1843,11 @@ describe("deno_task", () => {
       .runAsTest("conditional with subshell2");
   });
 
+  describe(":", () => {
+    TestBuilder.command`: a b && echo next`.stdout("next\n").runAsTest("ignores its arguments");
+    TestBuilder.command`: > out.txt`.file("out.txt", "old").fileEquals("out.txt", "").runAsTest("does its redirect");
+  });
+
   describe("command substitution", async () => {
     TestBuilder.command`echo $(echo 1)`.stdout("1\n").runAsTest("nested echo cmd subst");
     TestBuilder.command`echo $(echo 1 && echo 2)`.stdout("1 2\n").runAsTest("nested echo cmd subst with conditional");
@@ -1885,6 +1890,54 @@ describe("deno_task", () => {
     TestBuilder.command`VAR=$(echo a && echo b) && echo "$VAR"`
       .stdout("a\nb\n")
       .runAsTest("assignment keeps command substitution newlines");
+
+    // With no command name, the status is that of the last command substitution (POSIX 2.9.1).
+    describe("exit code of an assignment", () => {
+      test.each([
+        ["V=$(exit 3)", 3, ""],
+        ["V=$(exit 3) && echo next", 3, ""],
+        ["V=$(exit 3) || echo next", 0, "next\n"],
+        ["V=$(exit 3); echo next", 0, "next\n"],
+        ["V=$(echo out && exit 3); echo $V", 0, "out\n"],
+        ["if V=$(exit 3); then echo yes; else echo no; fi", 0, "no\n"],
+        ["(V=$(exit 3)) && echo next", 3, ""],
+        ["V=$(W=$(exit 3))", 3, ""],
+        ['V="a$(exit 3)b"', 3, ""],
+        ["V={a,b}$(exit 3)", 3, ""],
+        ["V=$(true)$(exit 3)", 3, ""],
+        ["V=$(exit 3)$(true)", 0, ""],
+        ["A=$(exit 3) B=1", 3, ""],
+        ["A=$(exit 3) B=$(true)", 0, ""],
+        ["V=$(exit 3); V=1", 0, ""],
+        ["V=$(exit 3) echo cmd", 0, "cmd\n"],
+        ["V=$(true) false", 1, ""],
+        ["export V=$(exit 3)", 0, ""],
+        ["V=$(false || :) && echo next", 0, "next\n"],
+      ])("%s", async (script, exitCode, stdout) => {
+        const result = await $`${{ raw: script }}`.nothrow().quiet();
+        expect({
+          stdout: result.stdout.toString(),
+          stderr: result.stderr.toString(),
+          exitCode: result.exitCode,
+        }).toEqual({
+          stdout,
+          stderr: "",
+          exitCode,
+        });
+      });
+
+      test("rejects with it", async () => {
+        const error = await $`V=$(exit 3)`
+          .throws(true)
+          .quiet()
+          .then(
+            () => null,
+            e => e,
+          );
+        expect(error).toBeInstanceOf($.ShellError);
+        expect(error.exitCode).toBe(3);
+      });
+    });
   });
 
   describe("env variables", async () => {

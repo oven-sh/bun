@@ -358,12 +358,16 @@ JSC_DEFINE_CUSTOM_GETTER(jsLintSourceCodeParserServices, (JSGlobalObject*, Encod
     auto scope = DECLARE_THROW_SCOPE(vm);
     LintHost* host = LintHost::from(globalObject);
     LintSourceCodeState& state = host->sourceCode;
-    // It depends on the rule that asks.
-    if (host->hasTypes()) {
+    // It depends on the rule that asks, unless every rule gets the types: then each gets what the first one got.
+    bool isForAll = host->handsOutTypesToAll();
+    if (host->handsOutTypes() && !(isForAll && state.parserServices)) {
         JSValue typed = callHook(globalObject, state.typedServices);
         RETURN_IF_EXCEPTION(scope, {});
-        if (typed.isObject())
+        if (typed.isObject()) {
+            if (isForAll)
+                state.parserServices.set(vm, host, asObject(typed));
             return JSValue::encode(typed);
+        }
     }
     if (JSObject* services = state.parserServices.get())
         return JSValue::encode(services);

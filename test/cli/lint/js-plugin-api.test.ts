@@ -5,6 +5,7 @@ import { basename, join } from "node:path";
 import { endChildren, spawn } from "../children";
 import { env, lint, noFoo, oxlintrc, timeout } from "./js-plugins";
 import { cases as callCases } from "./oracle/jsplugins/calls/cases.mjs";
+import { cases as contextualCases, linted as contextualFiles } from "./oracle/jsplugins/contextual/cases.mjs";
 import { cases as codePathCases, fileOf, isTypeScript } from "./oracle/jsplugins/code-paths/cases.mjs";
 import { cases as oxlintCases } from "./oracle/jsplugins/oxlint/cases.mjs";
 import {
@@ -44,8 +45,15 @@ describe.concurrent("bun lint with JavaScript plugins", () => {
         const optional = context => ({
           Program(node) {
             const { program, svelteParseContext } = context.sourceCode.parserServices;
-            context.report({ node, message: program + " " + svelteParseContext });
+            context.report({ node, message: (program === null ? "null" : typeof program) + " " + svelteParseContext });
           },
+        });
+        const keeps = context => {
+          const checker = context.sourceCode.parserServices.program?.getTypeChecker();
+          return { Program(node) { if (checker === null) context.report({ node, message: "no checker" }); } };
+        };
+        const maps = context => ({
+          Program(node) { context.sourceCode.parserServices.esTreeNodeToTSNodeMap.get(node); },
         });
         const ask = () => services({ sourceCode: { parserServices: {} } });
         // Asks the second time it runs on a file, and only then.
@@ -56,7 +64,10 @@ describe.concurrent("bun lint with JavaScript plugins", () => {
           return {};
         };
         export default {
-          rules: { title: { create }, optional: { create: optional }, second: { create: second }, always: { create: ask } },
+          rules: {
+            title: { create }, optional: { create: optional }, second: { create: second }, always: { create: ask },
+            keeps: { create: keeps }, maps: { create: maps },
+          },
         };`,
       "eslint.config.mjs": `
         import demo from "./plugin.mjs";
@@ -433,16 +444,30 @@ declare const either: Shape | Store;
       timeout,
     );
 
+    // With ESLint every rule gets a `program` in such a file. That the rule reads it is no reason to check the types.
     test.concurrent(
-      "a rule that hasn't asked for types gets the same as without them",
+      "a rule that hasn't asked for types gets a `program` too, and none where the config doesn't turn on type information",
       async () => {
         const files = {
           ...typed(facts, `"demo/optional": "error"`),
           "a.ts": `declare function it(title: unknown): void;\nit(it);\n`,
         };
-        const { raw, exitCode } = await lint(files, ["-f", "json", "a.ts"]);
-        expect(messagesOf(raw)).toEqual(["null undefined", "1048576 1048576 1 0"]);
-        expect(exitCode).toBe(1);
+        const untyped = typed(facts, `"demo/title": "off", "demo/optional": "error"`);
+        const [on, off] = await Promise.all([
+          lint(files, ["-f", "json", "a.ts"]),
+          lint(
+            {
+              ...untyped,
+              "eslint.config.mjs": untyped["eslint.config.mjs"].replace("{ projectService: true }", "{}"),
+              "a.ts": files["a.ts"],
+            },
+            ["-f", "json", "a.ts"],
+          ),
+        ]);
+        expect(messagesOf(on.raw)).toEqual(["object undefined", "1048576 1048576 1 0"]);
+        expect(on.exitCode).toBe(1);
+        expect(messagesOf(off.raw)).toEqual(["null undefined"]);
+        expect(off.exitCode).toBe(1);
       },
       timeout,
     );
@@ -463,11 +488,17 @@ declare const either: Shape | Store;
             "--timing",
             ".",
           ]),
-          lint({ ...typed(facts, `"demo/title": "off", "demo/optional": "warn"`), ...twenty }, [
-            "--quiet",
-            "--timing",
-            ".",
-          ]),
+          // None of these calls anything that needs a type.
+          lint(
+            {
+              ...typed(
+                facts,
+                `"demo/title": "off", "demo/optional": "warn", "demo/keeps": "warn", "demo/maps": "warn"`,
+              ),
+              ...twenty,
+            },
+            ["--quiet", "--timing", "."],
+          ),
         ]);
         expect({
           files: withTypes(usable.stderr),
@@ -482,6 +513,432 @@ declare const either: Shape | Store;
         expect(unusable.stderr).toContain("demo/title (Program.getCompilerOptions)");
         expect({ files: withTypes(unusable.stderr), exitCode: unusable.exitCode }).toEqual({ files: 0, exitCode: 2 });
         expect({ files: withTypes(never.stderr), exitCode: never.exitCode }).toEqual({ files: 0, exitCode: 0 });
+      },
+      timeout,
+    );
+
+    // Rules that use types only if `parserServices.program` is there, like `no-literal-string` of eslint-plugin-i18next. With
+    // ESLint it is there for every rule of a file whose config turns on type information. `rules`: the `create` of each, in the
+    // order in which they run. `demo/runs` says how often the rules have run on the file.
+    const optionally = (rules: Record<string, string>, parserOptions = "{ projectService: true }", more = "") => ({
+      "tsconfig.json": `{ "compilerOptions": { "strict": true, "target": "es2022", "jsx": "preserve", "types": [] } }`,
+      "node_modules/typescript/package.json": `{ "name": "typescript", "version": "6.0.3" }`,
+      "plugin.mjs": `
+        const runs = new Map();
+        const kept = new WeakMap();
+        let checker;
+        // This is what \`getParserServices\` in @typescript-eslint/utils does.
+        function services(context) {
+          const services = context.sourceCode.parserServices;
+          if (services?.esTreeNodeToTSNodeMap == null || services.tsNodeToESTreeNodeMap == null || services.program == null) {
+            throw new Error("You have used a rule which requires type information, but don't have parserOptions set to generate type information for this file. See https://tseslint.com/typed-linting for enabling linting with type information.\\nParser: (unknown)");
+          }
+          return services;
+        }
+        const count = context => {
+          runs.set(context.filename, (runs.get(context.filename) ?? 0) + 1);
+          return { Program: node => context.report({ node, message: "runs: " + runs.get(context.filename) }) };
+        };
+        export default { rules: { runs: { create: count }, ${Object.entries(rules)
+          .map(([name, create]) => `${JSON.stringify(name)}: { meta: { fixable: "code" }, create: ${create} }`)
+          .join(", ")} } };`,
+      "eslint.config.mjs": `
+        import demo from "./plugin.mjs";
+        export default [{
+          files: ["**/*.ts", "**/*.tsx"],
+          plugins: { demo, "@typescript-eslint": { meta: { name: "@typescript-eslint/eslint-plugin" } } },
+          languageOptions: { parser: { meta: { name: "typescript-eslint/parser" } }, parserOptions: ${parserOptions} },
+          rules: { ${Object.keys(rules)
+            .map(name => `"demo/${name}": "error"`)
+            .join(", ")}, ${more} },
+        }];`,
+    });
+    type Result = {
+      filePath: string;
+      output?: string;
+      messages: { ruleId: string; line: number; column: number; message: string }[];
+    };
+    // Each report of each file, in the order in which it is printed.
+    const reportsOf = (raw: string) =>
+      (JSON.parse(raw) as Result[]).map(it => [
+        basename(it.filePath),
+        ...it.messages.map(it => `${it.ruleId} ${it.line}:${it.column} ${it.message}`),
+      ]);
+    const jsx = `declare global { namespace JSX { interface IntrinsicElements { p: { title?: string; children?: unknown } } interface Element { e: 1 } } }\n`;
+    // What `no-literal-string` reads.
+    const noLiteralString = `context => {
+      const { esTreeNodeToTSNodeMap, program } = context.sourceCode.parserServices;
+      let checker;
+      if (program && esTreeNodeToTSNodeMap) checker = program.getTypeChecker();
+      const check = node => {
+        if (checker) {
+          const type = checker.getContextualType(esTreeNodeToTSNodeMap.get(node));
+          if (type) {
+            if (type.isStringLiteral()) return;
+            if (type.isUnion() && type.types.some(it => it.isStringLiteral() && it.value === node.value)) return;
+          }
+        }
+        context.report({ node, message: "literal: " + node.value.trim() });
+      };
+      const isInJSX = node => context.sourceCode.getAncestors(node).some(it => it.type === "JSXElement");
+      return {
+        Literal(node) { if (typeof node.value === "string" && isInJSX(node)) check(node); },
+        JSXText(node) { if (node.value.trim()) check(node); },
+      };
+    }`;
+    const app = {
+      "App.tsx": `${jsx}type Key = "home.title" | "home.body";
+const translate = (key: Key): string => key;
+export function App() {
+  return <p title={translate("home.title")}>{translate("home.body")}</p>;
+}
+`,
+      "Control.tsx": `${jsx}declare const translate: (key: string) => string;
+export function Control() {
+  return <p title={translate("loose")}>{"hello"} text</p>;
+}
+`,
+      "plain.ts": `export const plain = "no elements";\n`,
+    };
+    const inControl = [
+      "demo/literal 4:30 literal: loose",
+      "demo/literal 4:41 literal: hello",
+      "demo/literal 4:49 literal: text",
+    ];
+
+    // The reports are those of ESLint 10.17.0 with @typescript-eslint/parser 8.76.0 and TypeScript 6.0.3.
+    test.concurrent.each([
+      // A file in which the rule asks about no node isn't type checked.
+      ["", 2],
+      // Every file is linted with types from the start.
+      [`"@typescript-eslint/no-floating-promises": "error"`, 3],
+    ])(
+      "a rule that uses types only if there are any uses the contextual type of a string: %s",
+      async (more, files) => {
+        const { raw, stderr, exitCode } = await lint(
+          { ...optionally({ literal: noLiteralString }, undefined, more), ...app },
+          ["-f", "json", "--timing", ...Object.keys(app)],
+        );
+        expect(reportsOf(raw)).toEqual([["App.tsx"], ["Control.tsx", ...inControl], ["plain.ts"]]);
+        expect(stderr).not.toContain(" did not run ");
+        expect({ files: withTypes(stderr), exitCode }).toEqual({ files, exitCode: 1 });
+      },
+      timeout,
+    );
+
+    // With ESLint `program` is `null` there. `--type-aware` is for the rules that need types.
+    test.concurrent(
+      "no rule gets a `program` where only `--type-aware` turns on type information",
+      async () => {
+        const { raw, stderr, exitCode } = await lint({ ...optionally({ literal: noLiteralString }, "{}"), ...app }, [
+          "--type-aware",
+          "-f",
+          "json",
+          "--timing",
+          ...Object.keys(app),
+        ]);
+        expect(reportsOf(raw)).toEqual([
+          ["App.tsx", "demo/literal 5:30 literal: home.title", "demo/literal 5:56 literal: home.body"],
+          ["Control.tsx", ...inControl],
+          ["plain.ts"],
+        ]);
+        expect({ files: withTypes(stderr), exitCode }).toEqual({ files: 0, exitCode: 1 });
+      },
+      timeout,
+    );
+
+    // Recorded with ESLint 10.17.0, @typescript-eslint/parser 8.76.0 and TypeScript 6.0.3 by record.mjs in that directory.
+    test.concurrent(
+      "a rule gets the contextual type of a string wherever one can be",
+      async () => {
+        const oracle = join(import.meta.dir, "oracle", "jsplugins", "contextual");
+        const expected = readFileSync(join(oracle, "expected.txt"), "utf8").trim().split("\n");
+        const files = {
+          ...contextualCases,
+          "node_modules/typescript/package.json": `{ "name": "typescript", "version": "6.0.3" }`,
+          "ask.cjs": readFileSync(join(oracle, "ask.cjs"), "utf8"),
+          "eslint.config.cjs": `module.exports = [{
+            files: ["**/*.ts", "**/*.tsx"],
+            plugins: { ask: require("./ask.cjs") },
+            languageOptions: { parser: { meta: { name: "typescript-eslint/parser" } }, parserOptions: { projectService: true } },
+            rules: { "ask/all": "error" },
+          }];`,
+        };
+        const { raw, stderr, exitCode } = await lint(files, ["-f", "json", ...contextualFiles]);
+        type Message = { line: number; column: number; endLine: number; endColumn: number; message: string };
+        const results: { filePath: string; messages: Message[] }[] = JSON.parse(raw);
+        const said = results.flatMap(({ filePath, messages }) =>
+          messages.map(
+            it => `${basename(filePath)} ${it.line}:${it.column}-${it.endLine}:${it.endColumn} ${it.message}`,
+          ),
+        );
+        expect(said).toEqual(expected);
+        expect(stderr).not.toContain(" did not run ");
+        expect(exitCode).toBe(1);
+      },
+      timeout,
+    );
+
+    // A rule that throws without a `program`, as those of typescript-eslint do, gets it from `parserServices` too.
+    test.concurrent(
+      "a rule that asks for types gets the contextual type of a string",
+      async () => {
+        const reads = `(services, node) => {
+          const type = services.getContextualType(node);
+          return type === undefined ? "none" : type.isUnion() ? type.types.map(it => it.value).sort().join("|") : String(type.value);
+        }`;
+        const files = {
+          ...typed(reads),
+          "a.ts": `declare function it(title: "a" | "b" | 1): void;\nit("a");\n`,
+        };
+        const { raw, stderr, exitCode } = await lint(files, ["-f", "json", "a.ts"]);
+        expect(messagesOf(raw)).toEqual(["1|a|b"]);
+        expect(stderr).not.toContain(" did not run ");
+        expect(exitCode).toBe(1);
+      },
+      timeout,
+    );
+
+    // Each of these reads from the types what isn't known here. It then runs on the file as it does where the config doesn't turn
+    // on type information: with `program: null`. `demo/same` reports where it does, and `demo/marks` has what it marks as used.
+    const readsTooMuch = (reads: string) => `context => ({ Identifier(node) {
+      const { program, esTreeNodeToTSNodeMap: map } = context.sourceCode.parserServices;
+      if (!program) return context.report({ node, message: "without types", fix: fixer => fixer.insertTextAfter(node, "_") });
+      const checker = program.getTypeChecker();
+      context.sourceCode.markVariableAsUsed("unused", node);
+      ${reads}
+      context.report({ node, message: "with types" });
+    } })`;
+    const same = `context => ({ Identifier(node) {
+      context.report({ node, message: "same place", fix: fixer => fixer.insertTextAfter(node, "$") });
+    } })`;
+    test.concurrent.each([
+      ["another member of the checker", readsTooMuch(`checker.getSymbolAtLocation(map.get(node));`)],
+      // Only the rules that have asked for types get it: each call makes a new object for the type.
+      [
+        "the type of a node",
+        readsTooMuch(
+          `if (checker.getTypeAtLocation(map.get(node)) !== checker.getTypeAtLocation(map.get(node))) return;`,
+        ),
+      ],
+      ["the contextual type of what isn't a string", readsTooMuch(`checker.getContextualType(map.get(node));`)],
+      [
+        "and catches what that throws",
+        readsTooMuch(`try { checker.getSymbolAtLocation(map.get(node)); } catch { return; }`),
+      ],
+      [
+        "and throws something else",
+        readsTooMuch(
+          `try { checker.getSymbolAtLocation(map.get(node)); } catch (cause) { throw new Error("failed", { cause }); }`,
+        ),
+      ],
+      [
+        "in `create`",
+        `context => {
+          const { program } = context.sourceCode.parserServices;
+          const options = program?.getCompilerOptions();
+          return { Identifier(node) { context.report({ node, message: options ? "with types" : "without types" }); } };
+        }`,
+      ],
+      [
+        "at the start of a code path",
+        `context => ({ onCodePathStart(_, node) {
+          const { program } = context.sourceCode.parserServices;
+          context.report({ node, message: program ? String(program.getCompilerOptions()) : "without types" });
+        } })`,
+      ],
+      [
+        "from what another rule keeps for the file",
+        `context => ({ Identifier(node) {
+          const { program } = context.sourceCode.parserServices;
+          if (!kept.has(context.sourceCode.ast)) kept.set(context.sourceCode.ast, program?.getTypeChecker());
+          const checker = kept.get(context.sourceCode.ast);
+          context.report({ node, message: checker ? typeof checker.getSymbolAtLocation(node) : "without types" });
+        } })`,
+      ],
+    ])(
+      "a rule that uses types only if there are any and reads anything else runs without them: %s",
+      async (_, create) => {
+        const text = `const unused = 1;\nexport const answer = 42;\n`;
+        // The rule that reads too much, before and after the others.
+        for (const rules of [
+          { first: create, same, second: create },
+          { same, second: create, first: create },
+        ]) {
+          const more = `"no-unused-vars": "error", "demo/runs": "off"`;
+          const run = (parserOptions?: string) =>
+            lint({ ...optionally(rules, parserOptions, more), "a.ts": text }, [
+              "-f",
+              "json",
+              "--timing",
+              "--fix-dry-run",
+              "a.ts",
+            ]);
+          const [on, off] = await Promise.all([run(), run("{}")]);
+          expect(reportsOf(on.raw)).toEqual(reportsOf(off.raw));
+          expect(reportsOf(on.raw)[0].filter(it => /^demo\/first .* without types$/.test(it))).not.toEqual([]);
+          expect((JSON.parse(on.raw) as Result[])[0].output).toBe((JSON.parse(off.raw) as Result[])[0].output);
+          expect(on.stderr).not.toContain(" did not run ");
+          // The rule read that from what stood in for a type, so the file wasn't type checked to find out.
+          expect({ files: withTypes(on.stderr), exitCode: on.exitCode }).toEqual({ files: 0, exitCode: off.exitCode });
+        }
+      },
+      timeout,
+    );
+
+    test.concurrent(
+      "the rules run once more for the rules that read anything else, not once more for each",
+      async () => {
+        const create = readsTooMuch(`checker.getSymbolAtLocation(map.get(node));`);
+        const rules = Object.fromEntries(Array.from({ length: 6 }, (_, i) => [`reads${i}`, create]));
+        const files = {
+          ...optionally(rules, undefined, `"demo/runs": "error"`),
+          "a.ts": `export const a = 1;\n`,
+          "b.ts": `export const b = 2;\n`,
+        };
+        const { raw, exitCode } = await lint(files, ["--threads", "1", "-f", "json", "a.ts", "b.ts"]);
+        const counts = reportsOf(raw).map(it => Number(/runs: (\d+)/.exec(it[1])?.[1]));
+        // In the first file each of them ends a run with what it throws. From then on that's known: one run in which each of
+        // them shows that it reads too much, and one in which they get no types.
+        expect(counts.sort((a, b) => a - b)).toEqual([2, 7]);
+        expect(exitCode).toBe(1);
+      },
+      timeout,
+    );
+
+    // A rule that a plugin makes of several keeps the checker in a variable. A file without type information has none for it.
+    test.concurrent(
+      "a rule that keeps the checker of one file finds no types in a file whose config doesn't turn them on",
+      async () => {
+        const keeps = `context => ({ Literal(node) {
+          const { program, esTreeNodeToTSNodeMap } = context.sourceCode.parserServices;
+          checker ??= program?.getTypeChecker();
+          const type = checker?.getContextualType(esTreeNodeToTSNodeMap.get(node));
+          context.report({ node, message: String(type?.isStringLiteral()) });
+        } })`;
+        const base = optionally({ keeps });
+        const files = {
+          ...base,
+          "eslint.config.mjs": base["eslint.config.mjs"].replace(
+            /\}\];$/,
+            `}, { files: ["off/**"], languageOptions: { parserOptions: { projectService: false } } }];`,
+          ),
+          "on.ts": `export const on: "a" = "a";\n`,
+          "off/off.ts": `export const off: "a" = "a";\n`,
+        };
+        for (const order of [
+          ["on.ts", "off/off.ts"],
+          ["off/off.ts", "on.ts"],
+        ]) {
+          const { raw, stderr, exitCode } = await lint(files, ["--threads", "1", "-f", "json", ...order]);
+          expect(reportsOf(raw).sort()).toEqual([
+            ["off.ts", "demo/keeps 1:19 undefined", "demo/keeps 1:25 undefined"],
+            ["on.ts", "demo/keeps 1:18 undefined", "demo/keeps 1:24 true"],
+          ]);
+          expect(stderr).not.toContain(" did not run ");
+          expect(exitCode).toBe(1);
+        }
+      },
+      timeout,
+    );
+
+    // `kept` uses what is known, `refused` doesn't. `asked` and `loud` throw without a `program`, as the rules of typescript-eslint
+    // do: `loud` reads what isn't known, so it doesn't run, and the run says so.
+    test.concurrent.each([["refused", "kept"] as const, ["kept", "refused"] as const])(
+      "in one file a rule keeps its types, one loses them and one doesn't run: %s before %s",
+      async (...order) => {
+        const ofString = (then: string) => `context => ({ Literal(node) {
+          if (typeof node.value !== "string") return;
+          ${then}
+        } })`;
+        const optional = {
+          kept: ofString(`
+            const { program, esTreeNodeToTSNodeMap } = context.sourceCode.parserServices;
+            const type = program?.getTypeChecker().getContextualType(esTreeNodeToTSNodeMap.get(node));
+            if (!type?.isUnion()) context.report({ node, message: "literal: " + node.value });`),
+          refused: ofString(`
+            const { program, esTreeNodeToTSNodeMap } = context.sourceCode.parserServices;
+            context.report({ node, message: program ? typeof program.getTypeChecker().getSymbolAtLocation(esTreeNodeToTSNodeMap.get(node)) : "without types" });`),
+        };
+        const rules = {
+          [order[0]]: optional[order[0]],
+          asked: ofString(
+            `context.report({ node, message: "flags: " + services(context).getTypeAtLocation(node).flags });`,
+          ),
+          [order[1]]: optional[order[1]],
+          loud: ofString(`services(context).getSymbolAtLocation(node);`),
+        };
+        const files = {
+          ...optionally(rules),
+          "a.ts": `declare const key: (key: keyof { a: 1; b: 2 }) => string;\nkey("a");\nexport const free = "b";\n`,
+        };
+        const { raw, stderr, exitCode } = await lint(files, ["-f", "json", "--timing", "a.ts"]);
+        // At one place, in the order of the rules.
+        const inOrder = (reports: string[]) => {
+          const rule = (it: string) => Object.keys(rules).indexOf(it.slice(5, it.indexOf(" ")));
+          return reports.sort((a, b) => rule(a) - rule(b));
+        };
+        expect(reportsOf(raw)).toEqual([
+          [
+            "a.ts",
+            ...inOrder(["demo/refused 2:5 without types", "demo/asked 2:5 flags: 1024"]),
+            ...inOrder(["demo/kept 3:21 literal: b", "demo/refused 3:21 without types", "demo/asked 3:21 flags: 1024"]),
+          ],
+        ]);
+        expect(stderr).toContain(
+          "1 rule did not run in 1 file because rules that run in JavaScript cannot read this from a type: demo/loud (getSymbolAtLocation(Literal))",
+        );
+        expect({ files: withTypes(stderr), exitCode }).toEqual({ files: 1, exitCode: 2 });
+      },
+      timeout,
+    );
+
+    // Which rules get a `program` in a file doesn't depend on what they did in another one, or on which thread lints it.
+    test.concurrent(
+      "the rules that get types in a file are the same whichever file is linted first",
+      async () => {
+        const odd = (word: string) => `context => ({ Literal(node) {
+          const { program, esTreeNodeToTSNodeMap } = context.sourceCode.parserServices;
+          if (!program) return context.report({ node, message: "without types" });
+          const checker = program.getTypeChecker();
+          if (node.value === "${word}") checker.getSymbolAtLocation(esTreeNodeToTSNodeMap.get(node));
+          context.report({ node, message: String(checker.getContextualType(esTreeNodeToTSNodeMap.get(node))?.isStringLiteral()) });
+        } })`;
+        const base = optionally({ odd: odd("odd"), even: odd("even"), literal: noLiteralString });
+        const names = Array.from({ length: 12 }, (_, i) => `${i}.ts`);
+        const wordOf = (name: string) => ["odd", "even", "none"][parseInt(name) % 3];
+        // The files in which a rule reads too much are of every size.
+        const text = (name: string) =>
+          `declare function take(word: string): void;\ntake("${wordOf(name)}");\n${"//\n".repeat(parseInt(name) * 7)}`;
+        const files = {
+          ...base,
+          // In a JavaScript file no rule gets types.
+          "eslint.config.mjs": base["eslint.config.mjs"].replace(
+            /\}\];$/,
+            `}, { files: ["**/*.js"], plugins: { demo }, rules: { "demo/odd": "error" } }];`,
+          ),
+          "plain.js": `take("even");\n`,
+          ...Object.fromEntries(names.map(name => [name, text(name)])),
+        };
+        const saidBy = (rule: string, name: string) =>
+          `demo/${rule} 2:6 ${wordOf(name) === rule ? "without types" : "false"}`;
+        const expected = [
+          ...names.map(name => [name, saidBy("odd", name), saidBy("even", name)]),
+          ["plain.js", "demo/odd 1:6 without types"],
+        ].sort();
+        for (const threads of ["1", "4", "16"]) {
+          const { raw, stderr, exitCode } = await lint(files, [
+            "--threads",
+            threads,
+            "-f",
+            "json",
+            ...names,
+            "plain.js",
+          ]);
+          expect(reportsOf(raw).sort()).toEqual(expected);
+          expect(stderr).not.toContain(" did not run ");
+          expect(exitCode).toBe(1);
+        }
       },
       timeout,
     );
@@ -766,9 +1223,10 @@ declare const either: Shape | Store;
           ["--threads", "1", "-f", "json", "a.ts", "b.ts"],
         );
         const counts = JSON.parse(raw).map((it: { messages: { message: string }[] }) => Number(it.messages[0].message));
-        // In the first file, each rule asks for types in one run and is refused in the next. From then on: one run in which
-        // all of them are refused, and one without them.
-        expect(counts.sort()).toEqual([2, 9]);
+        // In the first file, each rule reads it from the `program` that every rule gets in one run, asks for types in the next,
+        // in which it gets none, and is refused in a third. From then on: one run in which all of them are refused, and one
+        // without them.
+        expect(counts.sort((a, b) => a - b)).toEqual([2, 13]);
         expect(stderr).toContain(
           "4 rules did not run in 2 files because rules that run in JavaScript cannot read this from a type: " +
             "demo/a (Program.a), demo/b (Program.b), demo/c (Program.c), demo/d (Program.d)",

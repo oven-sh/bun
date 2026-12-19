@@ -131,6 +131,14 @@ pub(crate) enum TypeAtLocation<'a> {
     Unknown,
 }
 
+/// [`VNode::contextual_type`]
+pub(crate) enum ContextualType<'a> {
+    /// What TypeScript answers: `None` where it has none.
+    Known(Option<Type<'a>>),
+    /// Not known here. A rule that asks is refused.
+    Unknown,
+}
+
 /// A node without children that's made from a token.
 #[derive(Copy, Clone)]
 pub(super) enum Leaf<'a> {
@@ -292,6 +300,70 @@ impl<'a> VNode<'a> {
                 | Part::Optional
                 | Part::ConstType,
             ) => of_base(),
+            _ => Unknown,
+        }
+    }
+
+    /// `checker.getContextualType(node)` with the node that typescript-estree made this one from, which is a `Literal`
+    /// whose parent is of the type `parent`.
+    pub(crate) fn contextual_type(self, parent: NodeType) -> ContextualType<'a> {
+        use ContextualType::{Known, Unknown};
+        match (self.base, self.part) {
+            (Node::Expr(e), Part::Main) => {
+                let is_literal = matches!(e.kind(), ExprKind::String(_))
+                    && !e.is_jsx_text()
+                    && !e.is_jsx_tag_name();
+                // TypeScript has one for the value of an import attribute, from a global type. The attribute isn't a
+                // node here, so in an import type the value's parent is the type.
+                let is_attribute =
+                    parent == NodeType::ImportAttribute || matches!(e.parent(), Node::Type(_));
+                match is_literal && !is_attribute {
+                    true => Known(e.ts_node().get_contextual_type()),
+                    false => Unknown,
+                }
+            }
+            (Node::Prop(prop), Part::Key) if !prop.is_import_attribute() => {
+                match (prop.kind(), prop.key().map(Key::kind)) {
+                    // TypeScript asks the property, for its name as for its value.
+                    (PropKind::Init, Some(KeyKind::String(_))) => match prop.value() {
+                        Some(value) => Known(value.ts_node().get_contextual_type()),
+                        None => Unknown,
+                    },
+                    (PropKind::Init, Some(KeyKind::ComputedString(_)))
+                    | (
+                        PropKind::Method | PropKind::Getter | PropKind::Setter,
+                        Some(KeyKind::String(_) | KeyKind::ComputedString(_)),
+                    ) => Known(None),
+                    _ => Unknown,
+                }
+            }
+            // The name of a property in a binding pattern has none.
+            (Node::PatProp(_), Part::Key) => Known(None),
+            // Nor does the source of an import or an export, a name, or a literal type.
+            _ if matches!(
+                parent,
+                NodeType::ImportDeclaration
+                    | NodeType::ExportNamedDeclaration
+                    | NodeType::ExportAllDeclaration
+                    | NodeType::ImportSpecifier
+                    | NodeType::ExportSpecifier
+                    | NodeType::TSExternalModuleReference
+                    | NodeType::TSModuleDeclaration
+                    | NodeType::TSLiteralType
+                    | NodeType::TSImportType
+                    | NodeType::TSEnumMember
+                    | NodeType::MethodDefinition
+                    | NodeType::PropertyDefinition
+                    | NodeType::AccessorProperty
+                    | NodeType::TSAbstractMethodDefinition
+                    | NodeType::TSAbstractPropertyDefinition
+                    | NodeType::TSAbstractAccessorProperty
+                    | NodeType::TSPropertySignature
+                    | NodeType::TSMethodSignature
+            ) =>
+            {
+                Known(None)
+            }
             _ => Unknown,
         }
     }

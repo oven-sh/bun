@@ -2,7 +2,7 @@
 
 use super::engine::{Engine, Vm, Work};
 use super::rules::{About, Configured, FileSettings, Plugin, Rule, Schema};
-use super::types::{NodeKind, Types};
+use super::types::{NodeKind, Types, Wanted};
 use super::wire::{self, ask, call, result};
 use super::{ast, calls, directives, layouts, reports, schema, scopes, tokens};
 use crate::ast::File;
@@ -142,18 +142,73 @@ struct State {
     refusals: Vec<Refusal>,
     /// The paths of the files on which a rule [was refused](Host::refuse).
     files_with_refusals: FxHashSet<Box<[u8]>>,
-    /// The kinds of node that rules have wanted the type of. It's sorted.
-    kinds_with_types: Vec<NodeKind>,
+    /// The kinds of node that rules have wanted a type of.
+    wanted_types: Wanted,
+    /// The rules that have wanted one. Only a file on which one of them runs, or one that
+    /// [has asked for types](Host::has_asked_for_types), gets the types of these kinds up front.
+    use_types: Vec<Arc<Rule>>,
 }
 
 impl State {
-    fn want_types_of(&mut self, kinds: &[NodeKind]) {
-        for kind in kinds {
-            if let Err(at) = self.kinds_with_types.binary_search(kind) {
-                self.kinds_with_types.insert(at, *kind);
+    /// Rules among `enabled` have wanted these.
+    fn want_types(&mut self, wanted: &[WantedType], enabled: &[&Configured]) {
+        for it in wanted {
+            self.wanted_types.add(it.kind, it.is_contextual);
+            let rule = enabled.get(it.rule as usize).map(|it| &it.rule);
+            if let Some(rule) = rule.filter(|rule| !self.uses_types(rule)) {
+                self.use_types.push(Arc::clone(rule));
             }
         }
     }
+
+    fn uses_types(&self, rule: &Arc<Rule>) -> bool {
+        self.use_types.iter().any(|it| Arc::ptr_eq(it, rule))
+    }
+
+    fn has_asked_for_types(&self, rule: &Arc<Rule>) -> bool {
+        (self.asked_for_types.iter()).any(|it| Arc::ptr_eq(&it.rule, rule))
+    }
+}
+
+/// [`ask::WANTED_TYPE`]
+struct WantedType {
+    kind: NodeKind,
+    is_contextual: bool,
+    /// The position of the rule.
+    rule: u32,
+}
+
+/// What the notifications of a run say.
+#[derive(Default)]
+struct Notes {
+    wanted: Vec<WantedType>,
+    /// [`ask::TRIAL_REFUSED`]: the positions of the rules.
+    refused: Vec<u32>,
+}
+
+/// The numbers in `details`, which are in decimal with a space between. 0 for one that's missing.
+fn decimals<const N: usize>(details: &[u8]) -> [u32; N] {
+    let mut numbers = [0u32; N];
+    let mut at = 0;
+    for byte in details {
+        match (byte, numbers.get_mut(at)) {
+            (b' ', _) => at += 1,
+            (digit, Some(number)) => {
+                *number =
+                    (number.wrapping_mul(10)).wrapping_add(u32::from(digit.wrapping_sub(b'0')));
+            }
+            (_, None) => {}
+        }
+    }
+    numbers
+}
+
+/// What [`Host::run_on_block`] returns.
+pub enum Ran {
+    Reports(Vec<Report>),
+    /// A rule that [got types on trial](Host::types_for) wants a type, and the file has none. What the rules did
+    /// doesn't count.
+    NeedsTypes,
 }
 
 /// A rule that [has asked for types](Host::has_asked_for_types).
@@ -270,8 +325,7 @@ struct RunOptions<'h> {
     wants_fixes: bool,
     physical_path_len: Option<usize>,
     types: Option<&'h Types>,
-    /// What [`ask::WANTED_TYPE`] says is added to it.
-    kinds_without_types: &'h Guarded<Vec<NodeKind>>,
+    notes: &'h Guarded<Notes>,
 }
 
 const PLUGIN_PROTOCOL_ERROR: &[u8] =
@@ -437,7 +491,7 @@ impl<'e> Host<'e> {
     /// True if `rule` has asked for types. From then on it only runs on files that have types or can get them.
     pub fn has_asked_for_types(&self, rule: &Arc<Rule>) -> bool {
         self.has_been_asked_for_types.load(Ordering::Relaxed)
-            && (self.state.lock().asked_for_types.iter()).any(|it| Arc::ptr_eq(&it.rule, rule))
+            && self.state.lock().has_asked_for_types(rule)
     }
 
     /// True if a rule gets types from `file`'s `parserServices`, provided the file is linted with types.
@@ -452,7 +506,7 @@ impl<'e> Host<'e> {
             return false;
         }
         let mut state = self.state.lock();
-        if !(state.asked_for_types.iter()).any(|it| Arc::ptr_eq(&it.rule, rule)) {
+        if !state.has_asked_for_types(rule) {
             state.asked_for_types.push(AskedForTypes {
                 rule: Arc::clone(rule),
                 was_skipped: false,
@@ -524,8 +578,16 @@ impl<'e> Host<'e> {
         }
     }
 
-    /// The answer to [`ask::TYPES`]: how many of `enabled` have asked for types, how much there is, these rules'
-    /// positions, and what they can learn about the types in `file`. `None` if none of them has asked.
+    /// The start of the answer to [`ask::TYPES`], which says which of the rules `enabled` get `parserServices` with
+    /// types. `None` if none does.
+    ///
+    /// A rule that [has asked for types](Host::has_asked_for_types) gets them. With `offers`, so does every other rule,
+    /// on trial: one that uses types only if there are any then uses them, as it does in ESLint. A rule on trial that
+    /// reads what isn't known is `withdrawn` in the next run: it gets `parserServices` without types, as it does
+    /// without `offers`. See [`Host::run_on_block`].
+    ///
+    /// It is [`Types::HEADER`] words, then positions: how many rules have asked, how much there is, 1 with `offers`,
+    /// how many rules are withdrawn, then the positions of the rules that have asked and of those that are withdrawn.
     ///
     /// How much there is: 0 if `file` has no types, 1 for the kinds of node that rules have wanted the type of so far, 2
     /// for `all_kinds`.
@@ -537,32 +599,63 @@ impl<'e> Host<'e> {
         file: &'a File<'a>,
         enabled: &[&Configured],
         all_kinds: AllKinds,
-    ) -> Option<Types> {
+        offers: bool,
+        withdrawn: &[u32],
+    ) -> Option<Vec<u32>> {
         if !Self::hands_out_types(file) {
             return None;
         }
         let positions = (0..).zip(enabled);
-        let asked = positions.filter(|it| self.has_asked_for_types(&it.1.rule));
+        let mut asked = positions
+            .filter(|it| self.has_asked_for_types(&it.1.rule))
+            .map(|it| it.0)
+            .peekable();
+        if !offers && asked.peek().is_none() {
+            return None;
+        }
         let extent = match (file.types.is_some(), all_kinds) {
             (false, _) => 0,
             (true, AllKinds::No) => 1,
             (true, AllKinds::Yes) => 2,
         };
-        let mut words = vec![0, extent];
-        words.extend(asked.map(|it| it.0));
-        words[0] = words.len() as u32 - 2;
-        if words[0] == 0 {
-            return None;
-        }
-        let mut types = Types {
-            words,
-            ..Types::default()
+        let mut words = vec![0, extent, u32::from(offers), 0];
+        words.extend(asked);
+        let asked = words.len();
+        // Only with `offers` is a rule that hasn't asked anything but withdrawn. One that another thread has seen ask
+        // since it was withdrawn isn't withdrawn anymore.
+        let withdrawn = withdrawn.iter().filter(|_| offers);
+        let withdrawn = withdrawn.filter(|it| !words[Types::HEADER..asked].contains(it));
+        let withdrawn: Vec<u32> = withdrawn.copied().collect();
+        words.extend(&withdrawn);
+        words[0] = (asked - Types::HEADER) as u32;
+        words[3] = withdrawn.len() as u32;
+        Some(words)
+    }
+
+    /// Adds to `types` what the rules `enabled` can learn about the types in `file`, which has some: of all kinds of
+    /// node, or of those that rules have wanted a type of before, if one of these rules is such a rule or has asked
+    /// for types. If another one wants a type, the rules run again.
+    fn add_types<'a>(
+        &self,
+        types: &mut Types,
+        file: &'a File<'a>,
+        enabled: &[&Configured],
+        all_kinds: AllKinds,
+    ) {
+        let wanted = match all_kinds {
+            AllKinds::Yes => None,
+            AllKinds::No => {
+                let state = self.state.lock();
+                let wants = |it: &&Configured| {
+                    state.uses_types(&it.rule) || state.has_asked_for_types(&it.rule)
+                };
+                match !state.wanted_types.is_empty() && enabled.iter().any(wants) {
+                    true => Some(state.wanted_types.clone()),
+                    false => return,
+                }
+            }
         };
-        if extent != 0 {
-            let kinds = (extent == 1).then(|| self.state.lock().kinds_with_types.clone());
-            types.add_nodes(file, kinds.as_deref());
-        }
-        Some(types)
+        types.add_nodes(file, wanted.as_ref());
     }
 
     /// The known plugins, each with its location: the `[directory, specifier, alias]` of [`Host::load`], or the
@@ -803,6 +896,16 @@ impl<'e> Host<'e> {
     /// ESLint's `physicalFilename`, if that isn't the whole path. `wants_fixes: false` is ESLint's `disableFixes`. It
     /// doesn't depend on whether anyone reads the fixes, because being asked for a fix is part of what a rule does.
     /// `parse_again` is used if the calling thread has no realm: the thread that has one then parses the text itself.
+    /// `offers_types`: see [`Host::types_for`]. The caller can lint the file with types if it has none.
+    ///
+    /// The rules can run several times. Only the last run counts, in which every rule did what it does with the
+    /// `parserServices` that it got from the start:
+    ///
+    /// - A rule on trial read what isn't known: all run again, that one without types.
+    /// - A rule that is withdrawn got to the types by way of another rule, as where rules share what they keep about
+    ///   a file: all run again, and none is on trial.
+    /// - A rule wanted the type of a new kind of node and got a stand-in: all run again with the types of such nodes,
+    ///   or the caller lints the file with types.
     pub fn run_on_block<'a>(
         &self,
         file: &'a File<'a>,
@@ -811,17 +914,17 @@ impl<'e> Host<'e> {
         wants_fixes: bool,
         physical_path_len: Option<usize>,
         parse_again: Option<&ParseAgain>,
-    ) -> Result<Vec<Report>, Failure> {
-        let kinds_without_types = Guarded::new(Vec::new());
-        let run = |all_kinds: AllKinds| {
-            let types = self.types_for(file, enabled, all_kinds);
+        offers_types: bool,
+    ) -> Result<Ran, Failure> {
+        let notes = Guarded::new(Notes::default());
+        let run = |types: Option<&Types>| {
             let run_options = RunOptions {
                 settings,
                 enabled,
                 wants_fixes,
                 physical_path_len,
-                types: types.as_ref(),
-                kinds_without_types: &kinds_without_types,
+                types,
+                notes: &notes,
             };
             let size = file.text().len();
             let mut outcome = Err(Failure::from(PLUGIN_PROTOCOL_ERROR.to_vec()));
@@ -836,20 +939,65 @@ impl<'e> Host<'e> {
             }
             outcome
         };
-        let mut outcome = Err(Failure::from(PLUGIN_PROTOCOL_ERROR.to_vec()));
-        // A rule that wants the type of a new kind of node gets a stand-in, and what the rules did doesn't count: they
-        // run again. With all kinds there are no new ones.
-        for all_kinds in [AllKinds::No, AllKinds::No, AllKinds::Yes] {
-            outcome = run(all_kinds);
-            let new = std::mem::take(&mut *kinds_without_types.lock());
-            if new.is_empty() {
-                break;
+        let mut offers = offers_types;
+        let mut withdrawn: Vec<u32> = Vec::new();
+        let mut types = Types::default();
+        // What the rules can learn is found once for the kinds of node that they have wanted a type of.
+        let mut has_nodes = false;
+        // With all kinds there are no new ones.
+        let mut runs_with_new_kinds = 0;
+        let outcome = loop {
+            let all_kinds = match runs_with_new_kinds {
+                0 | 1 => AllKinds::No,
+                _ => AllKinds::Yes,
+            };
+            let header = self.types_for(file, enabled, all_kinds, offers, &withdrawn);
+            let gets_types = header.is_some();
+            types.header = header.unwrap_or_default();
+            if gets_types && file.types.is_some() && !has_nodes {
+                self.add_types(&mut types, file, enabled, all_kinds);
+                has_nodes = true;
             }
-            self.state.lock().want_types_of(&new);
-        }
+            let outcome = run(gets_types.then_some(&types));
+            let Notes {
+                mut wanted,
+                refused,
+            } = std::mem::take(&mut *notes.lock());
+            let known = withdrawn.len();
+            if offers {
+                let is_withdrawn = |at: &u32| withdrawn.contains(at);
+                let of_withdrawn = refused.iter().any(is_withdrawn)
+                    || wanted.iter().any(|it| is_withdrawn(&it.rule));
+                if of_withdrawn {
+                    offers = false;
+                    continue;
+                }
+                for position in refused {
+                    if !withdrawn.contains(&position) {
+                        withdrawn.push(position);
+                    }
+                }
+            }
+            // What a rule wanted before it was withdrawn doesn't count.
+            wanted.retain(|it| !withdrawn.contains(&it.rule));
+            if !wanted.is_empty() && runs_with_new_kinds < 2 {
+                self.state.lock().want_types(&wanted, enabled);
+                // Only a rule on trial wants a type where there are none: one that has asked throws.
+                if offers && file.types.is_none() {
+                    return Ok(Ran::NeedsTypes);
+                }
+                runs_with_new_kinds += 1;
+                types.clear_nodes();
+                has_nodes = false;
+                continue;
+            }
+            if withdrawn.len() == known {
+                break outcome;
+            }
+        };
         let (reports, used) = outcome?;
         scopes::mark_used(file, used.into_iter());
-        Ok(reports)
+        Ok(Ran::Reports(reports))
     }
 
     /// Returns the reports and the indices of the variables that rules marked as used.
@@ -865,7 +1013,7 @@ impl<'e> Host<'e> {
             wants_fixes,
             physical_path_len,
             types,
-            kinds_without_types,
+            notes,
         } = *run_options;
         let text = file.text();
         let offsets = Utf16OffsetTable::without_bom(text);
@@ -882,9 +1030,10 @@ impl<'e> Host<'e> {
             | (u32::from(file.language().is_oxlint()) << 4)
             | (source_type_for_oxlint(file) << 5)
             | (u32::from(ast::shortens_nodes(file)) << 8)
-            | (u32::from(types.is_some()) << 9)
+            | (u32::from(types.is_some_and(Types::names_rules)) << 9)
             | (u32::from(file.language().eslint_major < 10) << 10)
-            | (u32::from(crate::estree::has_start_end(file)) << 11);
+            | (u32::from(crate::estree::has_start_end(file)) << 11)
+            | (u32::from(types.is_some_and(Types::offers)) << 12);
         wire::words(
             &mut message,
             &[
@@ -934,23 +1083,24 @@ impl<'e> Host<'e> {
             }
             ask::REPORTS => reports::read(details, &offsets, &mut reported.borrow_mut()),
             ask::CONFIG_COMMENTS => directives::write(file, &offsets, out),
-            ask::TYPES => wire::words(out, types.map_or(&[][..], |it| &it.words)),
-            ask::TYPE_NAMES => out.extend_from_slice(types.map_or(&[][..], |it| &it.names)),
-            ask::WANTED_TYPE => {
-                let mut kind: NodeKind = [0; 2];
-                let mut at = 0;
-                for byte in details {
-                    match byte {
-                        b' ' => at = 1,
-                        digit => {
-                            kind[at] = kind[at]
-                                .wrapping_mul(10)
-                                .wrapping_add(digit.wrapping_sub(b'0'));
-                        }
-                    }
+            ask::TYPES => {
+                if let Some(types) = types {
+                    wire::words(out, &types.header);
+                    wire::words(out, &types.rows);
                 }
-                kinds_without_types.lock().push(kind);
             }
+            ask::TYPE_NAMES => out.extend_from_slice(types.map_or(&[][..], |it| &it.names)),
+            ask::CONTEXTUAL_TYPES => wire::words(out, types.map_or(&[][..], |it| &it.contextual)),
+            ask::TYPE_VALUES => out.extend_from_slice(types.map_or(&[][..], |it| &it.values)),
+            ask::WANTED_TYPE => {
+                let [node, parent, is_contextual, rule] = decimals(details);
+                notes.lock().wanted.push(WantedType {
+                    kind: [node as u8, parent as u8],
+                    is_contextual: is_contextual != 0,
+                    rule,
+                });
+            }
+            ask::TRIAL_REFUSED => notes.lock().refused.push(decimals::<1>(details)[0]),
             ask::TOKENS => tokens::write(file, &offsets, out),
             ask::COMMENTS => tokens::write_comments(file, &offsets, out),
             ask::SCOPES => {

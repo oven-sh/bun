@@ -75,8 +75,10 @@ public:
     bool isOxlint() const { return m_flags & 16; }
     // See `shortens_nodes` in src/lint/js_plugin/ast.rs.
     bool shortensNodes() const { return m_flags & 256; }
-    // See src/lint/js_plugin/types.rs.
-    bool hasTypes() const { return m_flags & 512; }
+    // Rules get `parserServices` with types: `types_for` in src/lint/js_plugin/host.rs. Which of them do is in the answer to
+    // `TYPES` (512), or all do (4096 alone).
+    bool handsOutTypes() const { return m_flags & (512 | 4096); }
+    bool handsOutTypesToAll() const { return (m_flags & (512 | 4096)) == 4096; }
     bool isBeforeESLint10() const { return m_flags & 1024; }
     // Every node, token and comment has `start` and `end`: `has_start_end` in src/lint/estree/mod.rs.
     bool hasStartEnd() const { return m_flags & 2048; }

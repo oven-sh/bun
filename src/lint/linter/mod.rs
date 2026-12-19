@@ -838,8 +838,11 @@ impl<S: RuleSet> Linter<S> {
                     !options.disables_fixes,
                     options.physical_path_len,
                     options.parse_again,
+                    // Only where ESLint has a `program`: the file's own config turns on type information.
+                    can_have_types && config.language.wants_types,
                 ) {
-                    Ok(reports) => {
+                    Ok(js_plugin::Ran::NeedsTypes) => return needs_types(),
+                    Ok(js_plugin::Ran::Reports(reports)) => {
                         problems.reserve(reports.len());
                         for report in reports {
                             if let Some(rule) = running_js.get(report.rule as usize) {
@@ -1146,13 +1149,19 @@ impl<S: RuleSet> Linter<S> {
                         !options.disables_fixes,
                         options.physical_path_len,
                         options.parse_again,
+                        // The file isn't linted again from here, so only with the types that it has.
+                        js_plugin::Host::hands_out_types(file)
+                            && file.types.is_some()
+                            && config.language.wants_types,
                     )
                 }
                 // There's no host to run JavaScript.
-                _ => Ok(Vec::new()),
+                _ => Ok(js_plugin::Ran::Reports(Vec::new())),
             };
             match reports {
-                Ok(reports) => {
+                // Without types no rule gets them on trial.
+                Ok(js_plugin::Ran::NeedsTypes) => {}
+                Ok(js_plugin::Ran::Reports(reports)) => {
                     let message_for_report = |it: js_plugin::Report| {
                         let (rule, id) = back.get(it.rule as usize)?;
                         Some(LintMessage {

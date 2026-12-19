@@ -81,9 +81,17 @@ pub(super) mod ask {
     pub(crate) const TYPES: u32 = 20;
     /// The names that the answer to [`TYPES`] refers to, each followed by a NUL.
     pub(crate) const TYPE_NAMES: u32 = 21;
-    /// A notification, not a request. Takes the type of a node and that of its parent, in decimal with a space between:
-    /// a rule wants the type of such a node, and the answer to [`TYPES`] doesn't include those.
+    /// A notification, not a request. Takes four numbers in decimal with a space between: the type of a node, that of
+    /// its parent, 1 for the node's contextual type and 0 for its type, and the position of a rule. The rule wants that
+    /// of such a node, and the answer to [`TYPES`] or to [`CONTEXTUAL_TYPES`] doesn't include those.
     pub(crate) const WANTED_TYPE: u32 = 22;
+    /// A notification, not a request. Takes the position of a rule in decimal. The rule read what isn't known from the
+    /// types without having asked for types: see `Host::run_on_block`.
+    pub(crate) const TRIAL_REFUSED: u32 = 23;
+    /// See `Types::add_nodes`.
+    pub(crate) const CONTEXTUAL_TYPES: u32 = 24;
+    /// The JSON array of the `value`s that the answer to [`CONTEXTUAL_TYPES`] refers to.
+    pub(crate) const TYPE_VALUES: u32 = 25;
 }
 
 /// Appends `list` to `lists`, prefixed with its length, and returns its offset. The empty list is at offset 0, so

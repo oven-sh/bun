@@ -42,7 +42,7 @@ pub use engine::{
 };
 pub use eslint::{Configuration, EslintFailure, Linted, Text};
 pub use host::{
-    Failure, Host, Loading, ParseAgain, Refusals, Refused, Report, Suggested, ThrownAt,
+    Failure, Host, Loading, ParseAgain, Ran, Refusals, Refused, Report, Suggested, ThrownAt,
 };
 pub use prettier::Unformatted;
 pub use processor::{Block, Processor, Route, read_messages, write_messages};

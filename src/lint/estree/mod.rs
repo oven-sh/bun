@@ -21,7 +21,7 @@ pub(crate) use schema::{FieldEntry, NodeType, Role};
 pub(crate) use value::Sink;
 pub(crate) use value::{Nodes, Object, Value};
 pub(crate) use views::is_typescript_estree;
-pub(crate) use vnode::{TypeAtLocation, VNode};
+pub(crate) use vnode::{ContextualType, TypeAtLocation, VNode};
 
 use crate::ast::File;
 

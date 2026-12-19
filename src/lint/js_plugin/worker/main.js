@@ -102,6 +102,9 @@ const PRINTED = 19;
 const TYPES = 20;
 const TYPE_NAMES = 21;
 const WANTED_TYPE = 22;
+const TRIAL_REFUSED = 23;
+const CONTEXTUAL_TYPES = 24;
+const TYPE_VALUES = 25;
 
 // What `evaluate-eslint.js` has written for a `RegExp`, and `write_option` for `NaN`.
 const revive = (_, value) =>
@@ -366,11 +369,59 @@ async function loadPlugin([location, position, firstRule]) {
 
 // ------------- types -------------
 
+// What a rule gets from `parserServices` in the file: `entry.types`.
+// No `program`.
+const NO_TYPES = 0;
+// It has asked for types before, by throwing. If it reads what isn't known, it doesn't run on the file, and the run ends with an
+// error that says so.
+const HAS_ASKED = 1;
+// It gets types as every rule does where the file offers them: see `types_for` in `host.rs`. If it reads what isn't known, the
+// rules run again, this one with `NO_TYPES`.
+const ON_TRIAL = 2;
+
 // What a rule reads from the types and isn't known here. The other side knows this text: `UNKNOWN_TYPE_INFORMATION` in `host.rs`.
 class Refusal extends Error {}
+// Of a rule that hasn't asked for types. The other side is told, not by this text. It's made without a stack: a file can have one
+// for each of its rules.
+class TrialRefusal extends Refusal {}
 function refuse(what) {
-  throw new Refusal(`You have used a rule which requires type information that bun lint does not have: ${what}`);
+  const entry = currentRule;
+  const types = entry === null ? NO_TYPES : entry.types;
+  if (types === HAS_ASKED) {
+    throw new Refusal(`You have used a rule which requires type information that bun lint does not have: ${what}`);
+  }
+  // No rule has a `program` from this file unless it has asked. This one has kept what it got in another file.
+  if ((fileFlags & 4096) === 0) throw new TypeError(`${what} is not available: this file has no type information`);
+  // With `NO_TYPES` it got here by way of another rule. The other side then has the rules run again, none of them on trial.
+  if (!hasToldOf.has(entry)) {
+    hasToldOf.add(entry);
+    native.askWords(TRIAL_REFUSED, String(entry?.position ?? 0xffffffff), 0);
+  }
+  if (entry !== null) entry.stopsOnTrial = true;
+  endRun(entry);
+  const message = `bun lint does not have this type information: ${what}`;
+  throw Object.create(TrialRefusal.prototype, { message: { value: message, writable: true, configurable: true } });
 }
+// The rules that the other side has been told of, in this run.
+let hasToldOf = new Set();
+
+// True if what the rules do in this run doesn't count: the other side has them run again, or lints the file with types.
+let isOver = false;
+// The rules that continue in such a run, until one throws and doesn't catch it. They are on trial, and the other side learns in
+// this run, not in one more run each, whether they read what isn't known: those that did so in another file, whose listeners are
+// `guarded`, and those that have wanted a type in this one. `null` says that all continue: none of the file's rules did so in
+// another file, so that isn't known of any yet.
+let continues = null;
+const isContinuing = entry =>
+  entry.types === ON_TRIAL && (continues === null || entry.stopsOnTrial || continues.has(entry));
+
+// What the rules do from here on doesn't count. Only the rules that continue are still called, and not `stopped`.
+function endRun(stopped) {
+  if (stopped !== null) stopped.types = NO_TYPES;
+  isOver = true;
+  for (const group of groups) for (const it of group) if (!isContinuing(it.entry)) it.listener = ignore;
+}
+function ignore() {}
 
 // What `refuse` threw on the file and the rule didn't catch, by the position of the rule. Such a rule is not called again, and the
 // others continue only to show which of them are refused too: the file is linted again without all of these.
@@ -379,6 +430,7 @@ let refusals = new Map();
 // Adds `error`, which `entry` threw, to the `refusals` if it is one. False if the run ends with it: it is none, or no rule is left
 // that can be refused.
 function continuesAfter(entry, error) {
+  if (isOver) return true;
   if (!(error instanceof Refusal)) return false;
   refusals.set(entry.position, fileSettings.freezes ? saidByOxlint(error) : error.message);
   return refusals.size < (typed?.asked.size ?? 0);
@@ -402,14 +454,18 @@ function lookAlike(name, members) {
   });
 }
 
-// Of the file: `{ asked, services }`. `null` until a rule reads `parserServices`.
+// The first word of the message that is being handled.
+let fileFlags = 0;
+// Of the file: what `types_for` in `host.rs` says about the rules, the `services` that they get, and the `answers` that are made
+// when a rule asks about a node. `null` until a rule reads `parserServices`, or from the start if the answer names rules.
 let typed = null;
 
-// What typescript-eslint's parser gives with type information, as far as `types.rs` knows it. Only for a rule that has asked for
-// types before, by throwing. `null` for any other: a rule that uses types if there are any continues without them.
+// What typescript-eslint's parser gives with type information, as far as `types.rs` knows it. `null` for a rule that gets no
+// types, which continues without them. If every rule gets types, this is called once for the file.
 function typedServices() {
+  if (currentRule === null || currentRule.types === NO_TYPES) return null;
   typed ??= readTypes();
-  return typed.asked.has(currentRule?.position) ? typed.services : null;
+  return typed.services;
 }
 
 // The major version of the package `name` that the parser of the file would load, or of the parser. `null` if there is none. By the
@@ -434,11 +490,86 @@ function installedMajor(name) {
   return installedMajors.get(key);
 }
 
+// How many words of the answer to `TYPES` come before the positions of rules.
+const TYPES_HEADER = 4;
+const NO_RULES = new Set();
+
 function readTypes() {
   const { emitDecoratorMetadata, experimentalDecorators, isolatedDeclarations } =
     fileSettings.languageOptions.parserOptions;
-  const words = native.askWords(TYPES, "", 0xffffffff);
-  const first = 2 + words[0];
+  // Without the flag the answer names no rule. Then nothing is requested before a rule asks about a node.
+  const words = (fileFlags & 512) !== 0 ? native.askWords(TYPES, "", 0xffffffff) : null;
+  const { 0: asked, 3: withdrawn } = words ?? [0, 0, 0, 0];
+  const positions = (from, count) => (count === 0 ? NO_RULES : new Set(words.subarray(from, from + count)));
+  const services = {
+    emitDecoratorMetadata: emitDecoratorMetadata === true,
+    experimentalDecorators: experimentalDecorators === true,
+    isolatedDeclarations: isolatedDeclarations === true,
+    program: typedProgram,
+    esTreeNodeToTSNodeMap,
+    tsNodeToESTreeNodeMap,
+    getContextualType,
+    getResolvedSignature,
+    getSymbolAtLocation,
+    getTypeAtLocation,
+    getTypeFromTypeNode,
+    getTypeOfSymbolAtLocation,
+  };
+  return {
+    asked: positions(TYPES_HEADER, asked),
+    withdrawn: positions(TYPES_HEADER + asked, withdrawn),
+    words,
+    answers: null,
+    services,
+  };
+}
+
+// `entry.types` of the rule at `position` in the file, which is being made.
+function typesOf(position) {
+  if ((fileFlags & 512) === 0) return (fileFlags & 4096) !== 0 ? ON_TRIAL : NO_TYPES;
+  typed ??= readTypes();
+  if (typed.asked.has(position)) return HAS_ASKED;
+  return (fileFlags & 4096) !== 0 && !typed.withdrawn.has(position) ? ON_TRIAL : NO_TYPES;
+}
+
+// The program, its type checker, the maps and the functions of `parserServices` are the same objects for every file, as a program
+// is in ESLint: a plugin can keep them. What they answer is about the file that is being linted, for the rule that is running.
+function typeAnswers() {
+  typed ??= readTypes();
+  return (typed.answers ??= readAnswers(typed.words));
+}
+const getTypeAtLocation = node => typeAnswers().getTypeAtLocation(node);
+const getContextualType = node => typeAnswers().getContextualType(node);
+const getResolvedSignature = node => refuse(`getResolvedSignature(${node.type})`);
+const getSymbolAtLocation = node => refuse(`getSymbolAtLocation(${node.type})`);
+const getTypeFromTypeNode = node => refuse(`getTypeFromTypeNode(${node.type})`);
+const getTypeOfSymbolAtLocation = (_, node) => refuse(`getTypeOfSymbolAtLocation(${node.type})`);
+// True if the rule that is running has no `program` from this file, nor has any other rule unless it has asked for types. It has
+// kept the checker of another file, which finds nothing here.
+const hasNoProgram = () => (fileFlags & 4096) === 0 && (currentRule === null || currentRule.types === NO_TYPES);
+const typeChecker = lookAlike("TypeChecker", {
+  getTypeAtLocation: node => getTypeAtLocation(typeAnswers().toESTree(node, "getTypeAtLocation")),
+  getContextualType: node =>
+    hasNoProgram() ? undefined : getContextualType(typeAnswers().toESTree(node, "getContextualType")),
+});
+const typedProgram = lookAlike("Program", { getTypeChecker: () => typeChecker });
+const esTreeNodeToTSNodeMap = lookAlike("esTreeNodeToTSNodeMap", { get: node => typeAnswers().toTypeScript(node) });
+const tsNodeToESTreeNodeMap = lookAlike("tsNodeToESTreeNodeMap", {});
+
+// What a rule can learn about the nodes of the file: `{ getTypeAtLocation, getContextualType }`, which take a node of the tree
+// that the rules get, and `{ toTypeScript, toESTree }`, which change it to one of TypeScript's tree and back.
+function readAnswers(known) {
+  let words = known ?? native.askWords(TYPES, "", 0xffffffff);
+  // It's empty for a file that has no types and in which no rule gets `parserServices` with them.
+  if (words.length < TYPES_HEADER) words = new Uint32Array(TYPES_HEADER);
+  const first = TYPES_HEADER + words[0] + words[3];
+  // `HAS_ASKED` or `ON_TRIAL`, if the rule that is running can be answered from the types of the file.
+  const typesOfRule = () => {
+    const types = currentRule === null ? NO_TYPES : currentRule.types;
+    // It gets them when the file is linted again, with types.
+    if (types === HAS_ASKED && words[1] === 0) throw new Error("You have used a rule which requires type information.");
+    return types;
+  };
   // Where the row of a node begins. The rows are sorted.
   const find = (start, end, type) => {
     let low = 0;
@@ -453,6 +584,18 @@ function readTypes() {
     }
     return -1;
   };
+  // The answer has nothing about `node`. Returns if a placeholder stands in for what `what` gives, and this run doesn't count.
+  const lacks = (node, what, isContextual) => {
+    const kind = [node, node.parent ?? node].map(it => native.typeId(it.type));
+    if (words[1] === 2 || kind.includes(undefined)) refuse(`${what}(${node.type})`);
+    // The rules run again, with the types of such nodes. For a rule on trial in a file without types, that's after a type check.
+    native.askWords(WANTED_TYPE, `${kind.join(" ")} ${isContextual} ${currentRule.position}`, 0);
+    // In a file without types the other side lints the file again, with types.
+    if (words[1] === 0) {
+      (continues ??= new Set()).add(currentRule);
+      endRun(null);
+    }
+  };
   const signatures = count => Array.from({ length: count }, () => lookAlike("Signature", {}));
   let names = null;
   const symbol = number => {
@@ -461,58 +604,113 @@ function readTypes() {
     const name = names[number - 1];
     return lookAlike("Symbol", { name, getName: () => name });
   };
-  const getTypeAtLocation = node => {
-    // The file is linted again, with types.
-    if (words[1] === 0) throw new Error("You have used a rule which requires type information.");
-    const kind = [node, node.parent ?? node].map(it => native.typeId(it.type));
-    const at = find(node.range[0], node.range[1], kind[0]);
-    if (at === -1) {
-      if (words[1] !== 1 || kind.includes(undefined)) refuse(`getTypeAtLocation(${node.type})`);
-      // The rules run again, with the types of such nodes. Until then this is a placeholder for the type.
-      native.askWords(WANTED_TYPE, kind.join(" "), 0);
-    }
-    const word = offset => (at === -1 ? 0 : words[at + offset]);
+  // What every type has. `word` gives one of the `facts` in `types.rs`.
+  const membersOfType = word => {
     // TypeScript 6 has renumbered `ts.TypeFlags`.
-    const getFlags = () => word((installedMajor("typescript") ?? refuse("Type.flags without typescript")) < 6 ? 4 : 3);
-    return lookAlike("Type", {
+    const getFlags = () => word((installedMajor("typescript") ?? refuse("Type.flags without typescript")) < 6 ? 1 : 0);
+    return {
       get flags() {
         return getFlags();
       },
       getFlags,
-      getCallSignatures: () => signatures(word(5)),
-      getConstructSignatures: () => signatures(word(6)),
+      getCallSignatures: () => signatures(word(2)),
+      getConstructSignatures: () => signatures(word(3)),
       get symbol() {
-        return symbol(word(7));
+        return symbol(word(4));
       },
-      getSymbol: () => symbol(word(7)),
+      getSymbol: () => symbol(word(4)),
+    };
+  };
+  // Only for a rule that has asked for types: each call makes a new object for the type, which TypeScript doesn't, and a rule
+  // that compares two of them would take the same type for two.
+  const getTypeAtLocation = node => {
+    if (typesOfRule() !== HAS_ASKED) refuse("getTypeAtLocation without having asked for types");
+    const at = find(node.range[0], node.range[1], native.typeId(node.type));
+    if (at === -1) lacks(node, "getTypeAtLocation", 0);
+    return lookAlike(
+      "Type",
+      membersOfType(offset => (at === -1 ? 0 : words[at + 3 + offset])),
+    );
+  };
+  // The answer to `CONTEXTUAL_TYPES`, and where its parts begin.
+  let contextual = null;
+  const readContextual = () => {
+    const words = native.askWords(CONTEXTUAL_TYPES, "", 0xffffffff);
+    const { 0: nodes, 1: types } = words.length < 2 ? [0, 0] : words;
+    return { words, nodes, records: 2 + 3 * nodes, lists: 2 + 3 * nodes + 8 * types, made: [], values: null };
+  };
+  // The type with this number, which is the same object each time, as in TypeScript. 0: a placeholder.
+  const contextualType = number => {
+    const { words, records, lists, made } = contextual;
+    if (made[number] !== undefined) return made[number];
+    const at = records + 8 * (number - 1);
+    const word = offset => (number === 0 ? 0 : words[at + offset]);
+    const members = membersOfType(word);
+    members.isStringLiteral = () => (word(5) & 1) !== 0;
+    members.isUnion = () => (word(5) & 2) !== 0;
+    let types = null;
+    Object.defineProperties(members, {
+      // Of a union or an intersection.
+      types: {
+        get() {
+          if (word(7) === 0) return undefined;
+          const list = lists + word(7);
+          return (types ??= Array.from(words.subarray(list + 1, list + 1 + words[list]), contextualType));
+        },
+      },
+      // Of a literal type.
+      value: {
+        get() {
+          if ((word(5) & 4) !== 0) refuse("Type.value of a bigint");
+          if (word(6) === 0) return undefined;
+          contextual.values ??= JSON.parse(native.askText(TYPE_VALUES));
+          return contextual.values[word(6) - 1];
+        },
+      },
     });
+    const type = lookAlike("Type", members);
+    if (number !== 0) made[number] = type;
+    return type;
+  };
+  const getContextualType = node => {
+    // Text between elements has none.
+    if (node.type === "JSXText" || hasNoProgram()) return undefined;
+    if (node.type !== "Literal" || typeof node.value !== "string") refuse(`getContextualType(${node.type})`);
+    if (typesOfRule() === NO_TYPES) refuse("getContextualType without types");
+    contextual ??= readContextual();
+    const { words, nodes } = contextual;
+    const { 0: start, 1: end } = node.range;
+    let low = 0;
+    let high = nodes;
+    while (low < high) {
+      const middle = (low + high) >> 1;
+      const at = 2 + middle * 3;
+      const order = words[at] - start || words[at + 1] - end;
+      if (order === 0) {
+        const type = words[at + 2];
+        // `NOT_KNOWN` in `types.rs`
+        if (type === 0xffffffff) refuse(`getContextualType(${node.type} in ${node.parent?.type})`);
+        return type === 0 ? undefined : contextualType(type);
+      }
+      if (order < 0) low = middle + 1;
+      else high = middle;
+    }
+    lacks(node, "getContextualType", 1);
+    return contextualType(0);
   };
   // A node of TypeScript's tree is only good for asking about it.
   const nodes = new WeakMap();
-  const toTypeScript = new WeakMap();
-  const checker = lookAlike("TypeChecker", {
-    getTypeAtLocation: node => getTypeAtLocation(nodes.get(node) ?? refuse("TypeChecker.getTypeAtLocation(?)")),
-  });
-  const services = {
-    emitDecoratorMetadata: emitDecoratorMetadata === true,
-    experimentalDecorators: experimentalDecorators === true,
-    isolatedDeclarations: isolatedDeclarations === true,
-    program: lookAlike("Program", { getTypeChecker: () => checker }),
-    esTreeNodeToTSNodeMap: lookAlike("esTreeNodeToTSNodeMap", {
-      get(node) {
-        let known = toTypeScript.get(node);
-        if (known === undefined) {
-          toTypeScript.set(node, (known = lookAlike("Node", {})));
-          nodes.set(known, node);
-        }
-        return known;
-      },
-    }),
-    tsNodeToESTreeNodeMap: lookAlike("tsNodeToESTreeNodeMap", {}),
-    getSymbolAtLocation: node => refuse(`getSymbolAtLocation(${node.type})`),
-    getTypeAtLocation,
+  const typeScriptNodes = new WeakMap();
+  const toTypeScript = node => {
+    let known = typeScriptNodes.get(node);
+    if (known === undefined) {
+      typeScriptNodes.set(node, (known = lookAlike("Node", {})));
+      nodes.set(known, node);
+    }
+    return known;
   };
-  return { asked: new Set(words.subarray(2, first)), services };
+  const toESTree = (node, name) => nodes.get(node) ?? refuse(`TypeChecker.${name}(?)`);
+  return { getTypeAtLocation, getContextualType, toTypeScript, toESTree };
 }
 
 // ------------- ESLint's `context` -------------
@@ -980,7 +1178,18 @@ function configure(id, position) {
   const rule = typeof found === "function" ? { create: found } : found;
   // `once`: what oxlint's `createOnce` has returned, which is called the first time the rule runs.
   // `reporter`: `{ position, meta, report }`, where `report` is `context.report`. See src/jsc/bindings/LintReport.cpp.
-  const entry = { rule, ruleId, own: null, position: 0, once: null, reporter: native.reporter(rule.meta) };
+  // `types`: one of `NO_TYPES`, `HAS_ASKED` and `ON_TRIAL`, for the file. `stopsOnTrial`: it has read what isn't known from the
+  // types while it was `ON_TRIAL`, in any file.
+  const entry = {
+    rule,
+    ruleId,
+    own: null,
+    position: 0,
+    once: null,
+    types: NO_TYPES,
+    stopsOnTrial: false,
+    reporter: native.reporter(rule.meta),
+  };
   entry.own = {
     id: ruleId,
     // ESLint leaves them as they are, and rules add to them.
@@ -1288,6 +1497,10 @@ function reset() {
   groupByKey = new Map();
   groups = [];
   currentRule = currentNode = typed = null;
+  fileFlags = 0;
+  isOver = false;
+  continues = null;
+  hasToldOf = new Set();
   refusals = new Map();
   isCreating = false;
   // Some are left if another rule's `create` or `before` threw. They aren't for the next file.
@@ -1322,12 +1535,16 @@ function lint() {
     physicalLength === pathLength ? filename : nativePath(messageText(pathStart, pathStart + physicalLength), nodePath);
   text = messageText(pathStart + pathLength);
   native.beginFile(text, flags);
+  fileFlags = flags;
   const fileContext = fileSettings.freezes ? oxlintFileContext : new FileContext();
-  // Only a rule that gets types can read too much from them.
-  const asked = (flags & 512) !== 0 ? (typed ??= readTypes()).asked : null;
   for (let position = 0; position < count; position++) {
     const entry = entries[position];
     entry.position = entry.reporter.position = position;
+    entry.types = typesOf(position);
+    if (continues === null && entry.types === ON_TRIAL && entry.stopsOnTrial) continues = new Set();
+  }
+  for (const entry of entries) {
+    if (isOver && !isContinuing(entry)) continue;
     currentRule = entry;
     // A new context for each file, and a new `sourceCode`, as in ESLint: plugins keep what they know about a file in a `WeakMap`
     // under one of them.
@@ -1348,7 +1565,10 @@ function lint() {
     if (listeners === undefined || listeners === null) {
       throw new Error(`The create() function for rule '${entry.ruleId}' did not return an object.`);
     }
-    addListeners(entry, listeners, asked !== null && asked.has(position));
+    // Only a rule that gets types can read too much from them. One that does so on trial ends the run with what it throws then,
+    // unless it's known to do so.
+    const canBeRefused = entry.types === HAS_ASKED || (entry.types === ON_TRIAL && entry.stopsOnTrial);
+    if (!isOver || isContinuing(entry)) addListeners(entry, listeners, canBeRefused);
   }
   try {
     if (groups.length > 0) traverse();
@@ -1387,7 +1607,7 @@ function runAfterHooks() {
       thrown ??= { error };
     }
   }
-  if (thrown !== null) throw thrown.error;
+  if (thrown !== null && !isOver) throw thrown.error;
 }
 
 let hasStarted = false;
@@ -1496,11 +1716,13 @@ function respond(kind) {
     if (missing === NEEDS_MODULES) return importAll(toImport.splice(0)).then(() => respond(kind));
     if (missing === NEEDS_SETTINGS) return `${NEEDS_SETTINGS}[]`;
     if (missing !== null) return NEEDS_PLUGINS + JSON.stringify(missing);
+    if (isOver) return DONE;
     if (refusals.size > 0) return FAILED + JSON.stringify(Array.from(refusals, it => [it[0], it[1], null]).flat());
     const used = usedVariables();
     native.sendReports();
     return used.length === 0 ? DONE : DONE + JSON.stringify(used);
   } catch (error) {
+    if (isOver) return DONE;
     // Without these rules, it's thrown again.
     if (refusals.size > 0) return FAILED + JSON.stringify(Array.from(refusals, it => [it[0], it[1], null]).flat());
     // The node is the plugin's to change.

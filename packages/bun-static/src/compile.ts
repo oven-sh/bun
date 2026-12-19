@@ -3,6 +3,7 @@ import {
   chmodSync,
   closeSync,
   copyFileSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   openSync,
@@ -35,7 +36,7 @@ import { FrameTable, linkProcedures, ownerOf } from "./frames";
 import { TARGET } from "./home";
 import { Inference } from "./infer";
 import { withCompiledModules } from "./library";
-import { virtualPath } from "./loader";
+import { homeOf, virtualPath } from "./loader";
 import { define } from "./modules/file";
 import { OpenEmitter } from "./open/emit";
 import { captureScopesForEval } from "./open/eval";
@@ -517,6 +518,8 @@ function runsAsWorker(entry: string, { origins, cuts }: Bundle) {
           return STARTS_GIVEN_FILE.test(other) && asksForThread(other);
         });
 }
+/** The bundler's module for one: its path, and its name in the executable. */
+const ADDON = /^\/\/ (.+\.node)\n.*\n.*require\("\/\$bunfs\/root\/(.+\.node)"\)/gm;
 /** Makes "file" an executable of AOT with the engine's program, the workers and the assets. With nothing to copy, that has started when the call returns. */
 async function buildEngine(
   file: string,
@@ -569,6 +572,18 @@ async function buildEngine(
   }
   for (const [name, path] of others) name.endsWith(".node") ? files.set(name, Bun.file(path)) : workers.set(name, path);
   let assets = `const __addons = new Map(), __workers = new Map(${JSON.stringify(names)});\n`;
+  const { addons = [], libraries = [] } = bundle;
+  const spell = (path: string) => JSON.stringify("./" + relative(dirname(resolve(home, script)), path));
+  const mentions = libraries.map(path => `try { require.resolve(${spell(path)}) } catch {} `).join("");
+  const addAddon = (name: string, path: string) =>
+    (assets += `__addons.set(${JSON.stringify(name)}, () => { ${mentions}return require(${spell(path)}) });\n`);
+  for (const path of addons) {
+    addAddon(virtualPath(path, realpathSync(entry)), path);
+    if (bundle.source.includes('"' + homeOf(path)!.slice(0, -1))) addAddon(path, path);
+  }
+  // An addon finds its libraries by relative paths, so AOT has to take all of them from where they are.
+  for (const [, path, name] of libraries.length ? bundle.source.matchAll(ADDON) : [])
+    if (!others.has(name) && existsSync(path) && files.delete(name)) addAddon(EMBEDDED + name, resolve(path));
   const forks = new Map<string, string>();
   if (given.forked) {
     for (const key of pathsOf(realpathSync(entry))) forks.set(key, EMBEDDED + script);
@@ -590,8 +605,7 @@ async function buildEngine(
   if (copying.length) await Promise.all(copying.splice(0));
   for (const [n, name] of [...files.keys()].entries()) {
     const path = paths[n];
-    if (name.endsWith(".node"))
-      assets += `__addons.set(${JSON.stringify(EMBEDDED + name)}, () => require(${JSON.stringify(path)}));\n`;
+    if (name.endsWith(".node")) addAddon(EMBEDDED + name, path);
     else {
       imports.push(`import asset${n} from ${JSON.stringify(path)} with { type: "file" };\nBun.file(asset${n});\n`);
       copies.push(`--asset=${path}`);
@@ -603,6 +617,8 @@ async function buildEngine(
     ...[...workers].map(([name, path]) => write(name, `import ${JSON.stringify(path)};`)),
   ];
   const data = new Map(bundle.data);
+  // These go past `__addons`, so the name of an addon is not enough.
+  if (addons.length && /\b(dlopen|createRequire)/.test(bundle.source)) for (const path of addons) data.set(path, true);
   for (const path of given.assets?.map(path => realpathSync(path)) ?? [])
     for (const name of statSync(path).isFile() ? [""] : new Bun.Glob("**").scanSync(path))
       data.set(join(path, name), true);
@@ -646,12 +662,16 @@ async function buildEngine(
       KEEPS_RUNTIME,
     );
   progress("starts on the engine");
-  // The files above have their names already, but two assets of workers may need their hashes.
-  await build("--asset-naming=[name].[ext]").catch(async error => {
-    if (!error.message.includes("TS100054")) throw error;
+  async function buildWithUsualNames() {
     write(script, `// @ts-nocheck\n${assets}${program}`);
     await build(...copies, ...(given.assetNaming ? [`--asset-naming=${given.assetNaming}`] : []));
-  });
+  }
+  // The files above have their names already, but libraries need their paths, and two assets of workers may need their hashes.
+  if (libraries.length) await buildWithUsualNames();
+  else
+    await build("--asset-naming=[name].[ext]").catch(error =>
+      error.message.includes("TS100054") ? buildWithUsualNames() : Promise.reject(error),
+    );
   progress("has the engine");
   return startsItself;
 }

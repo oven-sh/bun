@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync }
 import { isBuiltin } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, normalize, resolve } from "node:path";
-import { exportsOf, metaOf, packageOf, virtualPath } from "./loader";
+import { exportsOf, homeOf, metaOf, packageOf, virtualPath } from "./loader";
 import { resolveName } from "./modules/graph";
 import { mentions, statementsOf } from "./parse";
 import { boundNames, children, type Node } from "./scope";
@@ -66,6 +66,13 @@ function nameOfCall({ callee }: Node): string {
 
 const pathsIn = (source: string) =>
   source.match(/(?<=(?<!from ?|import ?|(?:Sync|[fF]ile|Stream)\()["'`])\.\.?\/[\w./@-]+(?=["'`])/g) ?? [];
+
+/** The scripts that it names from its own directory. */
+const scriptsBeside = (source: string) =>
+  Array.from(
+    source.matchAll(/\b__dirname(?: ?\+ ?["']\/|\}\/|, ?["'])([\w./-]+\.[cm]?[jt]s)["'`]/g),
+    ([, name]) => "./" + name,
+  );
 
 const isText = (n?: Node): boolean =>
   typeof n?.value === "string" || (n?.operator === "+" && isText(n.left) && isText(n.right));
@@ -158,15 +165,16 @@ export interface Guesses {
   found: string[];
   /** Those of `--asset`. */
   assets: string[];
+  /** The addons that its package looks for when it runs. */
+  addons: string[];
+  /** Whether AOT has found that addon for a call of this file. */
+  admitsAddon(file: string): boolean;
   /** Of a compiled file, only the name is needed. */
   embed(file: string, hasContents: boolean): void;
 }
 
-export function revealComputed(
-  path: string,
-  source: string,
-  { entry, isLinked, admits, admitsData, addWorker, named, drivers, isSpelled, found, assets, embed: addData }: Guesses,
-) {
+export function revealComputed(path: string, source: string, guesses: Guesses) {
+  const { entry, isLinked, admits, admitsData, addWorker, named, drivers, isSpelled, found, assets, addons } = guesses;
   if (!COMPUTES.test(source)) return source;
   const [real, virtual] = [dirname(path), dirname(virtualPath(path, entry))];
   const text = (n: Node) => source.slice(n.start, n.end);
@@ -228,12 +236,12 @@ export function revealComputed(
           if (!file.endsWith(".json")) passed.push(file);
     }
   }
-  const home = /^.*\/node_modules\/(@[^/]+\/)?[^/]+\//.exec(path)?.[0];
+  const home = homeOf(path);
   const hasMeta = /\bmeta\.(url|dir)/.test(source);
   const isOnDisk = /\b(__dirname|require\.resolve)\b/.test(source) && !/\b__dirname\s*=(?!=)/.test(source);
   const reads = hasMeta ? READS.test(source) : isOnDisk && (home ? READS : /readdir/).test(source);
-  const embedded = [...assets];
-  const embed = (file: string, hasContents: boolean) => (embedded.push(file), addData(file, hasContents));
+  const embedded = [...assets, ...addons];
+  const embed = (file: string, hasContents: boolean) => (embedded.push(file), guesses.embed(file, hasContents));
   /** The expressions that make a path from `__dirname`, by their ranges. */
   const paths = new Map<string, string>();
   const rangeOf = (n: Node) => `${n.start} ${n.end}`;
@@ -302,6 +310,9 @@ export function revealComputed(
     }
     if (isOnDisk && n.name === "__dirname" && /^readdir/.test((p.callee?.property ?? p.callee)?.name))
       paths.set(rangeOf(n), `${BESIDE}/*`);
+    // What gets a directory of the package may search it for an addon.
+    if (addons.length && isOnDisk && p?.arguments?.[0] === n && /^\.\/\.(\/\.\.)*\/?$/.test(pattern(n)))
+      if (!ON_PATHS.test(nameOfCall(p))) paths.set(rangeOf(n), pattern(n) + "/*");
     // AOT also makes this test true of the entry.
     if (/^[=!]==?$/.test(n.operator) && `${[n.left, n.right].map(text).sort()}` === "__filename,process.argv[1]")
       if (!/\b__filename\s*=(?!=)/.test(source))
@@ -412,8 +423,9 @@ export function revealComputed(
     const cases = new Set<string>();
     const type = typed.has(kind) && (kind === "import" ? "options?.with?.type" : "options?.type");
     const given = driven[kind as "import"] ?? new Set(kind === "resolve" ? driven.require : []);
+    const others = kind === "worker" ? scriptsBeside(source) : given;
     for (const wanted of new Set(list.map(use => use.wanted)))
-      for (const name of [...namesFor(wanted, kind in driven), ...(/^(?!\.).*\*/.test(wanted) ? given : [])]) {
+      for (const name of [...namesFor(wanted, kind in driven), ...(/^(?!\.).*\*/.test(wanted) ? others : [])]) {
         const file = fileOf(name);
         if (!file || (kind === "worker" && !/^[./]/.test(name))) continue;
         const fits =
@@ -423,7 +435,9 @@ export function revealComputed(
         const isData = DATA.test(file) && kind !== "worker" && (fits || (!type && found.includes(file)));
         // This has AOT asked, so that the next attempt knows.
         if (!CODE.test(file) && DATA.test(file) && !isData) named();
-        if (kind !== "resolve" && !isBuiltin(file) && !((CODE.test(file) || isData) && admits(file, fits))) continue;
+        const isLoadable =
+          CODE.test(file) || isData || (kind === "require" && file.endsWith(".node") && guesses.admitsAddon(file));
+        if (kind !== "resolve" && !isBuiltin(file) && !(isLoadable && admits(file, fits))) continue;
         if (reads && kind !== "resolve" && wanted[0] === "." && wanted.includes("*"))
           embed(file, DATA.test(file) && (hasMeta || !COMMENTED.test(file)));
         const value = JSON.stringify(kind === "worker" ? addWorker(file) : kind === "resolve" ? file : name);

@@ -23,6 +23,8 @@ export const virtualPath = (path: string, entry: string) =>
   "/$bunfs/root/" + relative(dirname(entry), path).replace(/^(\.\.\/)*/, up => up.replaceAll("..", "_.._"));
 
 export const packageOf = (path: string) => /^.*\/node_modules\/((@[^/]+\/)?[^/]+)\//.exec(path)?.[1];
+/** The directory of its package, with a slash at the end. */
+export const homeOf = (path: string) => /^.*\/node_modules\/(@[^/]+\/)?[^/]+\//.exec(path)?.[0];
 
 export function metaOf(path: string) {
   const [url, dir] = [`file://${encodeURI(path)}`, dirname(path)];

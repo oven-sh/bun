@@ -1,7 +1,7 @@
 // Programs in parts that have to start the engine.
 import { describe, expect, test } from "bun:test";
-import { readdirSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
 
 const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
@@ -45,6 +45,102 @@ describe.concurrent.skipIf(!hasTier)("parts and the engine", () => {
     expect(built).toMatchObject({ exitCode: 0 });
     expect(await run(`${cwd}`, `${cwd}/main`, ...args)).toEqual(expected);
   });
+
+  const platform = `${process.platform}-${process.arch}`;
+  /** The text of a package, and the place of its addon in node_modules. */
+  const PACKAGES: Record<string, string[]> = {
+    "an addon in a package for the platform": [
+      `let name = "native-" + process.platform + "-" + process.arch;
+      name += process.env.IS_MUSL ? "-musl" : "-gnu";
+      try { module.exports = require(name) } catch { module.exports = require("./build/native.node") }`,
+      `native-${platform}-gnu/native.node`,
+    ],
+    "an addon that another package searches for": [
+      'module.exports = require("search")(__dirname);',
+      `native/prebuilds/${platform}/native.node`,
+    ],
+    "an addon that needs a library": [
+      'try { require.resolve("./lib/libanswer.so.1") } catch {} module.exports = require("./native.node");',
+      "native/native.node",
+      "native/lib/libanswer.so.1",
+    ],
+    "a library that only its addon names": [
+      'module.exports = require("./native.node");',
+      "native/native.node",
+      "native/libanswer.so.1",
+    ],
+    "an addon that it opens if it is there": [
+      `const path = require("path").join(__dirname, "prebuilds", process.platform + "-" + process.arch, "native.node");
+      const addon = { exports: {} };
+      if (require("fs").existsSync(path)) process.dlopen(addon, path);
+      module.exports = addon.exports;`,
+      `native/prebuilds/${platform}/native.node`,
+    ],
+    "a library that it also reads": [
+      'if (require("fs").readFileSync(__dirname + "/lib/libanswer.so.1").length) module.exports = require("./native.node");',
+      "native/native.node",
+      "native/lib/libanswer.so.1",
+    ],
+    "a worker that a function names": [
+      `const threads = require("worker_threads");
+      function usual() { return __dirname + "/job.js" }
+      class Pool {
+        constructor(script) { this.script = script || usual() }
+        start() { return new threads.Worker(this.script) }
+      }
+      exports.job = require("./lazy");
+      exports.answer = new Promise(resolve => new Pool().start().on("message", resolve));`,
+    ],
+  };
+  test.skipIf(!cc).each(Object.keys(PACKAGES).flatMap(name => ["closed", "inference"].map(mode => [name, mode])))(
+    "a package with %s, without %s",
+    async (name, mode) => {
+      const [text, addon, library] = PACKAGES[name];
+      using cwd = tempDir("bun-static-engine", {
+        "src/main.mjs": 'import native from "native"; console.log(await native.answer);',
+        "node_modules/native/index.js": text,
+        "node_modules/native/lazy.js": 'module.exports = () => require("./job");',
+        "node_modules/native/job.js": 'require("worker_threads").parentPort?.postMessage(42);',
+        "node_modules/native/package.json": `{ "name": "native", "optionalDependencies": { "native-${platform}-gnu": "1" } }`,
+        [`node_modules/native-${platform}-gnu/package.json`]: '{ "main": "native.node" }',
+        "node_modules/search/index.js": `const load = require, { join } = require("path");
+          module.exports = home => {
+            const directory = join(home, "prebuilds", process.platform + "-" + process.arch);
+            return load(join(directory, require("fs").readdirSync(directory).find(name => /[.]node$/.test(name))));
+          };`,
+        "answer.c": "int answer(void) { return 42; }",
+        "addon.c": `#include <node_api.h>
+          int answer(void);
+          NAPI_MODULE_INIT() {
+            napi_value value;
+            napi_create_int32(env, answer(), &value);
+            napi_set_named_property(env, exports, "answer", value);
+            return exports;
+          }`,
+      });
+      async function link(name: string, ...args: string[]) {
+        const [file, headers] = [
+          join(String(cwd), "node_modules", name),
+          join(import.meta.dir, "../../../src/runtime/napi"),
+        ];
+        mkdirSync(dirname(file), { recursive: true });
+        const linked = await run(String(cwd), cc!, "-shared", "-fPIC", "-I" + headers, ...args, "-o", file);
+        expect(linked).toMatchObject({ stderr: "", exitCode: 0 });
+        return file;
+      }
+      const inputs = library
+        ? [await link(library, "answer.c", "-Wl,-soname,libanswer.so.1"), "-Wl,-rpath,$ORIGIN:$ORIGIN/lib"]
+        : ["answer.c"];
+      if (addon) await link(addon, "addon.c", ...inputs);
+      expect(await build(String(cwd), "src/main.mjs", "--without", mode)).toMatchObject({ exitCode: 0 });
+      if (!/__dirname|resolve/.test(text))
+        expect(readFileSync(cwd + "/main").includes(cwd + "/node_modules")).toBe(false);
+      const expected = { stdout: "42\n", stderr: "", exitCode: 0 };
+      expect(await run(String(cwd), cwd + "/main")).toEqual(expected);
+      rmSync(cwd + "/node_modules", { recursive: true });
+      expect(await run(String(cwd), cwd + "/main")).toEqual(expected);
+    },
+  );
 
   test("an import of a member that may be replaced, without the system library", async () => {
     using cwd = tempDir("bun-static-engine", {

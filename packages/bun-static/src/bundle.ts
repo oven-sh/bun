@@ -2,13 +2,14 @@
 
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { createRequire, isBuiltin } from "node:module";
-import { dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { COMPUTES, contentsByAOT, contentsOf, READS, revealComputed, startsThread, type Contents } from "./computed";
 import { isProvided, replaceInCode } from "./library";
 import {
   COMMON_JS_ENTRY,
   emulateLoader,
   exportsOf,
+  homeOf,
   isInModulePackage,
   LINK,
   nearest,
@@ -53,6 +54,10 @@ export interface Bundle {
   assets: (Blob & { path: string })[];
   /** Files that the program reads, and whether it needs more than their names. */
   data?: Map<string, boolean>;
+  /** Those that no file names. They are loaded by their paths. */
+  addons?: string[];
+  /** The shared libraries that addons may need. */
+  libraries?: string[];
   origins: Origins;
   metafile?: Bun.BuildMetafile;
   /** As `cutsOf` gives them, if they are known. */
@@ -209,6 +214,8 @@ export class Lessons {
   workers: string[] = [];
   /** Likewise, the files that packages read. */
   data: string[] = [];
+  /** Likewise, the addons that packages search their directories for. */
+  addons: string[] = [];
   /** The packages that another one may be told to load, such as the driver of a database. */
   drivers?: string[];
   /** The files that the program has without those. */
@@ -255,10 +262,20 @@ function namesPackage(path: string, source: string) {
     );
 }
 
+/** Whether a file of a package may choose among addons: its own, or those of a package for each platform. */
+function choosesAddon(path: string, source: string) {
+  const home = homeOf(path);
+  if (!home) return false;
+  if (source.includes("__dirname") && ["prebuilds", "build/Release"].some(name => existsSync(home + name))) return true;
+  return /\.node["'`]/.test(source) && /"optionalDependencies":[^}]*linux-/.test(nearest("package.json", home + "_"));
+}
+
 /** Edits the files that hide what they load or read, and collects that. */
 class Revealer {
   workers: string[] = [];
   data = new Map<string, boolean>();
+  /** Those of the data that a file is seen to read. */
+  read = new Set<string>();
   guessed = new Set<string>();
   /** What only AOT can say may be in the executable, and whether that was assumed. */
   doubts = new Map<string, boolean>();
@@ -277,6 +294,7 @@ class Revealer {
   ) {
     this.workers.push(...lessons.workers);
     for (const file of lessons.data) this.data.set(file, true);
+    for (const file of lessons.addons) this.data.set(file, false);
   }
 
   #admits = (file: string, fits: boolean) => {
@@ -304,13 +322,16 @@ class Revealer {
     this.hasHints ||= !packageOf(path) && source.includes("require.resolve(");
     this.needsNames ||=
       !!packageOf(path) && /\bmeta\.(dir|url(?<!Require\)?\(import\.meta\.url))/.test(source) && READS.test(source);
+    this.needsNames ||= choosesAddon(path, source);
     return revealComputed(path, revealImports(path, source, workers, entry, isLinked), {
       entry,
       isLinked,
       assets: [...this.lessons.assets, ...this.lessons.data.filter(file => packageOf(file) === packageOf(path))],
+      addons: this.lessons.addons.filter(file => homeOf(file) === homeOf(path)),
       admits: this.#admits,
+      admitsAddon: file => ((this.needsNames = true), !!this.lessons.contents?.get(path)?.some(i => i.file === file)),
       addWorker: this.addWorker,
-      embed: (file, hasContents) => data.set(file, data.get(file) || hasContents),
+      embed: (file, hasContents) => (this.read.add(file), data.set(file, data.get(file) || hasContents)),
       named: () => this.#named(path),
       admitsData: (file, isLikely) => {
         this.hasData = true;
@@ -456,7 +477,11 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
     let findsMore = false;
     const hidesWorkers = source.length < MAX_ASKED_SOURCE && NAMES_WORKER.test(source) && HIDES_WORKERS.test(source);
     const isCheap = source.length < MAX_CHEAP_SOURCE;
-    revealer.needsNames ||= isCheap && revealer.hasData;
+    const linked = inputs
+      .flatMap(([name]) => (name.endsWith(".node") && existsSync(name) ? [readFileSync(name)] : []))
+      .filter(addon => addon.includes("$ORIGIN"));
+    const hasLibraries = linked.length > 0;
+    revealer.needsNames ||= hasLibraries || (isCheap && revealer.hasData);
     revealer.needsNames ||=
       revealer.askers.size > 0 &&
       (revealer.hasHints || isCheap) &&
@@ -468,7 +493,8 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
       if (hidesWorkers || (adds && source.length < MAX_ASKED_SOURCE))
         lessons.contents = await contentsByAOT(lessons.entries);
       for (const path of lessons.contents ? unloadedIn(lessons.contents, lessons.entries) : [])
-        if (lessons.contents!.data!.has(path)) packageOf(path) && !path.endsWith(".node") && lessons.data.push(path);
+        if (lessons.contents!.data!.has(path))
+          packageOf(path) && (path.endsWith(".node") ? lessons.addons : lessons.data).push(path);
         else if (hidesWorkers && /\.[cm]?[jt]sx?$/.test(path)) lessons.workers.push(path);
       // The copy of an asset would not find its imports.
       for (const [, name, variable] of hidesWorkers ? source.matchAll(CODE_ASSET) : [])
@@ -515,7 +541,11 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
     const map = outputs.find(o => o.path === `${outputs[0].path}.map`)!;
     const origins = Object.assign(new Origins(source, await map.json()), { earlier });
     for (const [name, { format }] of inputs) if (format === "cjs") origins.commonJS.add(shownPath(name));
-    return { source, workers, assets: outputs.filter(o => o.kind === "asset"), data, origins, metafile };
+    const assets = outputs.filter(o => o.kind === "asset");
+    const libraries = [...(lessons.contents?.data ?? [])].filter(path => hasLibraries && /\.so[.\d]*$/.test(path));
+    for (const path of libraries)
+      if (!revealer.read.has(path) && linked.some(addon => addon.includes(basename(path)))) data.delete(path);
+    return { source, workers, assets, data, addons: lessons.addons, libraries, origins, metafile };
   }
   const failure = new AggregateError(logs, logs.map(log => log.message).join("\n"));
   const count = () =>
@@ -689,7 +719,14 @@ async function link(
     },
   });
   useNames(names);
-  return withLinks({ source: origins.text, workers: revealer.workers, data: revealer.data, assets, origins });
+  return withLinks({
+    source: origins.text,
+    workers: revealer.workers,
+    data: revealer.data,
+    addons: lessons.addons,
+    assets,
+    origins,
+  });
 }
 /** The bundler puts the first value of a member of an enum where that is read, even if it is assigned. So a use that remains counts as a store. */
 function assignsToEnum(source: string) {

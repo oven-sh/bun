@@ -2072,6 +2072,8 @@ impl RendererImpl for Builder<'_> {
             }
             // The whitespace before it isn't part of the text.
             TextType::Softbr => {
+                // The range starts at the spaces that the parser dropped. A text node starts after them.
+                self.inline_range.0 = self.inline_range.1.saturating_sub(1);
                 let so_far = match self.text_range {
                     Some((start, end)) if self.text_matches_source => {
                         &self.text[start as usize..end as usize]

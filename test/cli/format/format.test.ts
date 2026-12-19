@@ -2474,6 +2474,8 @@ describe.concurrent("bun fmt", () => {
         ["text\n     ___\n", "text ___\n", "text\n___\n"],
         ["text\n     <div>\nmore\n", "text <div>\nmore\n", "text\n<div>\nmore\n"],
         ["text\n     <!-- c -->\nmore\n", "text <!-- c -->\nmore\n", "text\n<!-- c -->\nmore\n"],
+        // With a space at the end of the line above, there is still one space between the two.
+        ["text \n     <div>\nmore\n", "text <div>\nmore\n", "text\n<div>\nmore\n"],
         [
           "| a | b |\n     | - | - |\n| c | d |\n",
           "| a | b | | - | - |\n| c | d |\n",

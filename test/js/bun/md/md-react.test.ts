@@ -143,6 +143,13 @@ describe("Bun.markdown.react", () => {
     expect(hr.props).toEqual({});
   });
 
+  test("the spaces before a soft line break are not in the text", () => {
+    expect(children("foo \nbar\n")[0].props.children).toEqual(["foo", "\n", "bar"]);
+    const [em, ...rest] = children("*foo* \nbar\n")[0].props.children;
+    expect(em.props.children).toEqual(["foo"]);
+    expect(rest).toEqual(["\n", "bar"]);
+  });
+
   test("br produces React element", () => {
     const pChildren = children("line1  \nline2\n")[0].props.children;
     const br = pChildren.find((c: any) => typeof c === "object" && c?.type === "br");

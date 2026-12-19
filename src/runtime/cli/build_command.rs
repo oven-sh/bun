@@ -250,7 +250,6 @@ impl BuildCommand {
                 cwd: bun_resolver::fs::FileSystem::get().top_level_dir(),
                 tsconfig: ctx.args.tsconfig_override.as_deref(),
                 conditions: &ctx.args.conditions,
-                bundled_conditions: None,
                 loaders: &this_transpiler.options.loaders,
                 entry_points: &mut entry_points.map(|path| &**path),
                 sources: &mut core::iter::empty(),

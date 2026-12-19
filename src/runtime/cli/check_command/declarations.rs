@@ -165,7 +165,6 @@ fn emit_declarations(
         cwd,
         tsconfig,
         conditions,
-        bundled_conditions,
         loaders,
         entry_points,
         sources,
@@ -279,7 +278,6 @@ fn emit_declarations(
             script_kinds: &script_kinds,
             script_kinds_by_extension: &by_extension,
             conditions,
-            bundled_conditions: bundled_conditions.as_ref(),
         });
         let request = Request {
             plan_options: PlanOptions {

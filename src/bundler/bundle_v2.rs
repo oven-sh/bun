@@ -2536,33 +2536,10 @@ pub mod bv2_impl {
                     options::is_marked_external(external, specifier).then_some(Linkage::External)
                 }
             };
-            let adds_production =
-                (self.transpiler.options.conditions.import).contains_key(b"production");
-            let bundled_conditions = adds_production.then(|| {
-                let linkages: std::collections::BTreeMap<Box<[u8]>, Linkage> = (linkages.iter())
-                    .map(|(&specifier, &linkage)| (Box::from(specifier), linkage))
-                    .collect();
-                let external = external.clone();
-                let are_packages_external =
-                    self.transpiler.options.packages == options::PackagesOption::External;
-                bun_sema::resolve::BundledConditions {
-                    conditions: vec![b"production".to_vec()],
-                    is_external: std::sync::Arc::new(move |specifier| {
-                        match linkages.get(specifier) {
-                            Some(&linkage) => linkage == Linkage::External,
-                            None => {
-                                are_packages_external
-                                    || options::is_marked_external(&external, specifier)
-                            }
-                        }
-                    }),
-                }
-            });
             let checked = options::TypeChecked {
                 cwd: Fs::FileSystem::get().top_level_dir(),
                 tsconfig: self.transpiler.options.tsconfig_override.as_deref(),
                 conditions: &self.transpiler.options.custom_conditions,
-                bundled_conditions,
                 loaders: &self.transpiler.options.loaders,
                 entry_points: &mut entry_points,
                 sources: &mut sources,

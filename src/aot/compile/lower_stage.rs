@@ -884,7 +884,6 @@ impl Build<'_> {
             script_kinds: &script_kinds,
             script_kinds_by_extension: &[],
             conditions: &conditions,
-            bundled_conditions: None,
             compiler_options: &[],
             threads: self.threads.get(),
             libs: self.options.typescript_libs,

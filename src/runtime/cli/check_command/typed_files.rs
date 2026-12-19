@@ -288,7 +288,6 @@ pub(crate) fn typed_files_for_build(
             script_kinds: &[],
             script_kinds_by_extension: &by_extension,
             conditions,
-            bundled_conditions: None,
         });
         let request = request(cwd, tsconfig, &entries, &[], 0, None);
         let mut rounds = 0;
@@ -326,7 +325,6 @@ pub(crate) fn typed_files_for_build(
             script_kinds: &[],
             script_kinds_by_extension: &by_extension,
             conditions,
-            bundled_conditions: None,
         });
         let libs = match sources_tsconfig {
             Some(_) => &[][..],

@@ -2524,6 +2524,58 @@ describe.concurrent("import/no-duplicates and modules that share a declaration f
   });
 });
 
+// ESLint's own fix leaves out the `type`, and then the program doesn't start.
+test.concurrent("--fix with no-useless-rename keeps the type of an import or export", async () => {
+  const renamed = {
+    "import.ts": [
+      'import { type User as User, id as id } from "./types";\nexport const user: User = { id };\n',
+      'import { type User, id } from "./types";\nexport const user: User = { id };\n',
+    ],
+    "import-string.ts": [
+      'import { type "User" as User } from "./types";\nexport const user: User = { id: 1 };\n',
+      'import { type User } from "./types";\nexport const user: User = { id: 1 };\n',
+    ],
+    "import-as.ts": [
+      'import { type as as as } from "./types";\nexport const one: as = 1;\n',
+      'import { type as } from "./types";\nexport const one: as = 1;\n',
+    ],
+    "export.ts": [
+      'import type { User } from "./types";\nexport { type User as User };\n',
+      'import type { User } from "./types";\nexport { type User };\n',
+    ],
+    "export-from.ts": [
+      'export { type User as User, id as id } from "./types";\n',
+      'export { type User, id } from "./types";\n',
+    ],
+    "export-string.ts": [
+      'export { type "User" as User } from "./types";\n',
+      'export { type "User" } from "./types";\n',
+    ],
+    "export-as.ts": ['export { type as as as } from "./types";\n', 'export { type as } from "./types";\n'],
+    "export-type.ts": ['export type { User as User } from "./types";\n', 'export type { User } from "./types";\n'],
+    "comment.ts": [
+      'export { type /* a */ User as User } from "./types";\n',
+      'export { type /* a */ User as User } from "./types";\n',
+    ],
+  };
+  const before = Object.fromEntries(Object.entries(renamed).map(([name, [text]]) => [name, text]));
+  const after = Object.fromEntries(Object.entries(renamed).map(([name, [, text]]) => [name, text]));
+  const files = {
+    "bunfig.toml": `[lint.rules]\n"no-useless-rename" = "error"\n`,
+    "types.ts": "export type User = { id: number };\ntype One = 1;\nexport type { One as as };\nexport const id = 1;\n",
+    "main.ts": `${Object.keys(renamed)
+      .map((name, i) => `import * as m${i} from "./${name}";`)
+      .join("\n")}\nconsole.log(${Object.keys(renamed).map((_, i) => `Object.keys(m${i}).join()`)});\n`,
+  };
+  const { texts } = await lint({ ...files, ...before }, ["--fix", ...Object.keys(renamed)]);
+  expect(texts).toEqual({ ...files, ...after });
+
+  using dir = tempDir("bun-lint-no-useless-rename", texts);
+  await using proc = spawn({ cmd: [bunExe(), "main.ts"], env, cwd: String(dir), stdout: "pipe", stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "user user one  id    \n", stderr: "", exitCode: 0 });
+});
+
 // Each rule's original linter applies all of these fixes with --fix.
 describe.concurrent("--fix preserves behavior and comments", () => {
   type Case = {

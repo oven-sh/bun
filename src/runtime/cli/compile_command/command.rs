@@ -73,7 +73,12 @@ fn run(ctx: Context<'_>, origin: RequestOrigin, named_by: NamedBy) -> Result<(),
     }
 
     let configuration = configuration::configure(&mut *ctx, named_by)?;
-    let plugins = BuildPlugins::start(ctx, configuration.transpiler, jsc_options());
+    let transpiler = &*configuration.transpiler;
+    let builds_pages = has_only_html_entry_points(&transpiler.options.entry_points);
+    let Ok(plugins) = BuildPlugins::start(ctx, transpiler, jsc_options(), builds_pages, &mut None)
+    else {
+        Global::exit(1);
+    };
     let output = (ctx.bundler_options.aot.as_ref()).map_or_default(|aot| aot.output);
     let location = configuration::output_location(
         &configuration.outfile,
@@ -101,7 +106,13 @@ fn run(ctx: Context<'_>, origin: RequestOrigin, named_by: NamedBy) -> Result<(),
     let finished = bun_core::time::nano_timestamp();
     let log = request.log;
     match result {
-        Ok(outcome) => print_outcome(log, outcome, &location.outfile, output, finished),
+        Ok(outcome) => {
+            let has_failed = plugins
+                .as_ref()
+                .is_some_and(BuildPlugins::has_uncaught_error);
+            let exit_code = u8::from(has_failed);
+            print_outcome(log, outcome, &location.outfile, output, finished, exit_code)
+        }
         Err(failure) => exit_with_failure(log, request.origin, request.executable.target, &failure),
     }
 }

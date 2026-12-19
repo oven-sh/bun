@@ -513,19 +513,8 @@ afterAll(() => {
         start: "NODE_ENV=production bun src/index.ts",
       });
       fs.appendFileSync(path.join(temp, "src/index.ts"), "export { server };\n");
-      // `bun build` loads the plugins that bunfig.toml lists, and the registry of this file has no bun-plugin-tailwind.
-      const plugin = path.join(String(temp), "node_modules/bun-plugin-tailwind");
-      fs.mkdirSync(plugin, { recursive: true });
-      fs.writeFileSync(path.join(plugin, "package.json"), `{ "name": "bun-plugin-tailwind", "main": "index.js" }`);
-      fs.writeFileSync(
-        path.join(plugin, "index.js"),
-        `require("fs").writeFileSync(__dirname + "/loaded", "");\nmodule.exports = { name: "tailwind", setup() {} };`,
-      );
       const build = ["build", "--target=bun", "--production", "--external=*.html", "--outfile=src/built.js"];
       expect(await run(undefined, ...build, "src/index.ts")).toMatchObject({ exitCode: 0 });
-      expect(fs.existsSync(path.join(plugin, "loaded"))).toBe(
-        fs.readFileSync(path.join(temp, "bunfig.toml"), "utf8").includes(`plugins = ["bun-plugin-tailwind"]`),
-      );
       // --hot and --watch keep the process after an error.
       const mode = `console.log(await import(process.argv[2]).then(it => it.server.development, String));`;
       fs.writeFileSync(path.join(temp, "mode.ts"), mode + "process.exit(0);");

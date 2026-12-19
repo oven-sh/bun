@@ -718,13 +718,8 @@ impl BuildCommand {
         let env_ptr = this_transpiler.env;
 
         let _watcher;
+        let mut plugins = None;
         let is_watch = ctx.debug.hot_reload == HotReload::Watch;
-        // `bun create` and `bun update` bundle a file to read it, and `--no-bundle` makes no bundle.
-        let plugins = if fetcher.is_none() && !ctx.bundler_options.transform_only {
-            BuildPlugins::start(ctx, this_transpiler, Default::default())
-        } else {
-            None
-        };
         let mut output_files: Vec<options::OutputFile> = 'brk: {
             if ctx.bundler_options.transform_only {
                 this_transpiler.options.import_path_format = options::ImportPathFormat::Relative;
@@ -750,10 +745,19 @@ impl BuildCommand {
             // drop at scope exit; the arena bulk-free skips Drop.
             let event_loop = bun_event_loop::AnyEventLoop::init();
 
-            if ctx.debug.hot_reload == HotReload::Watch {
-                _watcher =
-                    bun_jsc::hot_reloader::enable_hot_module_reloading_for_bundler(this_transpiler);
+            let mut watcher = is_watch.then(|| {
+                bun_jsc::hot_reloader::enable_hot_module_reloading_for_bundler(this_transpiler)
+            });
+            // `bun create` and `bun update` bundle a file to read it.
+            if fetcher.is_none() {
+                let builds_pages =
+                    has_only_html_entry_points(&this_transpiler.options.entry_points);
+                let jsc = Default::default();
+                plugins =
+                    BuildPlugins::start(ctx, this_transpiler, jsc, builds_pages, &mut watcher)
+                        .unwrap_or_else(|_| exit_or_watch(1, is_watch));
             }
+            _watcher = watcher;
 
             let analyze = fetcher.map(|it| {
                 let ctx = &mut *ctx;
@@ -1296,6 +1300,9 @@ impl BuildCommand {
         }
 
         log.print(Output::error_writer())?;
+        had_err |= plugins
+            .as_ref()
+            .is_some_and(BuildPlugins::has_uncaught_error);
         exit_or_watch(
             if had_err { 1 } else { 0 },
             ctx.debug.hot_reload == HotReload::Watch,

@@ -429,11 +429,12 @@ describe.concurrent("bun test --changed", () => {
     expect(exitCode).toBe(0);
   });
 
-  test("loads no [serve.static] plugin of bunfig.toml, and bun build loads it", async () => {
+  test("loads no [serve.static] plugin of bunfig.toml, and bun build of a page loads it", async () => {
     using dir = tempDir("test-changed-serve-plugins", {
       ...fixture,
       "bunfig.toml": `[serve.static]\nplugins = ["./plugin.ts"]\n`,
       "plugin.ts": `import { writeFileSync } from "node:fs";\nwriteFileSync(import.meta.dir + "/loaded.txt", "");\nexport default { name: "loaded", setup() {} };\n`,
+      "index.html": `<!doctype html><html><head></head><body></body></html>`,
     });
     initRepo(String(dir));
     const loaded = join(String(dir), "loaded.txt");
@@ -446,7 +447,7 @@ describe.concurrent("bun test --changed", () => {
     expect(exitCode).toBe(0);
 
     await using build = Bun.spawn({
-      cmd: [bunExe(), "build", "./src/other.ts", "--outdir", "out"],
+      cmd: [bunExe(), "build", "./index.html", "--outdir", "out"],
       cwd: String(dir),
       env: bunEnv,
       stdout: "ignore",

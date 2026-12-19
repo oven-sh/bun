@@ -243,59 +243,81 @@ enum Failure {
     Message(String),
 }
 
-fn start_thread(mut env: DotEnvLoader, cli_args: TransformOptions) -> crate::Result<VmHandle> {
+fn start_thread(env: DotEnvLoader, cli_args: TransformOptions) -> crate::Result<VmHandle> {
     let (started, has_started) = sync_channel(1);
+    let options = jsc::InitializeOptions::default();
+    let prepare = |vm: &VirtualMachine| vm.become_macro_vm();
+    spawn_build_vm(
+        bun_core::zstr!("Bun Macros"),
+        env,
+        cli_args,
+        options,
+        prepare,
+        move |vm| {
+            let _ = started.send(vm.map(VirtualMachine::handle));
+            if let Ok(vm) = vm {
+                vm.run_with_api_lock(|| {
+                    loop {
+                        vm.tick();
+                        vm.event_loop().auto_tick_asleep();
+                    }
+                })
+            }
+        },
+    )?;
+    has_started.recv().expect("sent above")
+}
+
+/// Starts a thread with a VM of its own, for code that a build runs: the macros, or the bundler plugins of the
+/// command line. `prepare` is called before the defines of the VM are made. `serve` gets the VM and keeps the thread.
+/// An error that it gets is printed already.
+pub fn spawn_build_vm(
+    name: &'static bun_core::ZStr,
+    mut env: DotEnvLoader,
+    cli_args: TransformOptions,
+    jsc_options: jsc::InitializeOptions,
+    prepare: impl FnOnce(&VirtualMachine) + Send + 'static,
+    serve: impl FnOnce(crate::Result<&'static VirtualMachine>) + Send + 'static,
+) -> crate::Result<()> {
     let thread = std::thread::Builder::new()
         .stack_size(bun_threading::thread_pool::DEFAULT_THREAD_STACK_SIZE as usize)
         .spawn(move || {
             // LSan does not scan the JS heap, and this VM is alive when the program exits.
             bun_core::asan::disable_leak_checks_on_current_thread();
-            Output::Source::configure_named_thread(bun_core::zstr!("Bun Macros"));
-            Log::init().with_static(|log| match init_vm(log, &mut env, cli_args) {
-                Ok(vm) => {
-                    let _ = started.send(Ok(vm.handle()));
-                    vm.run_with_api_lock(|| {
-                        loop {
-                            vm.tick();
-                            vm.event_loop().auto_tick_asleep();
-                        }
-                    })
-                }
-                Err(err) => {
+            Output::Source::configure_named_thread(name);
+            Log::init().with_static(|log| {
+                let vm = init_vm(log, &mut env, cli_args, jsc_options, prepare);
+                if vm.is_err() {
                     let _ = log.print(Output::error_writer());
                     Output::flush();
-                    let _ = started.send(Err(err));
-                    // A VM that failed to configure still points to `log` and `env`.
-                    loop {
-                        std::thread::park();
-                    }
+                }
+                serve(vm);
+                // A VM that failed to configure still points to `log` and `env`.
+                loop {
+                    std::thread::park();
                 }
             })
         });
     drop(thread.map_err(|_| Error::MacroLoadError)?);
-    has_started.recv().expect("sent above")
-}
-
-/// The options of a build, for a VM that runs code for that build: a macro, or a bundler plugin of the command line.
-pub fn options_of_build_vm(mut transform_options: TransformOptions) -> TransformOptions {
-    // Build-only flags about the output bundle. The module's own
-    // imports must still resolve.
-    transform_options.external = Vec::new();
-    transform_options.packages = None;
-    transform_options
+    Ok(())
 }
 
 fn init_vm(
     log: &'static Log,
     env: &mut DotEnvLoader,
-    transform_options: TransformOptions,
+    mut transform_options: TransformOptions,
+    jsc_options: jsc::InitializeOptions,
+    prepare: impl FnOnce(&VirtualMachine),
 ) -> crate::Result<&'static VirtualMachine> {
-    let mut transform_options = options_of_build_vm(transform_options);
+    // Build-only flags about the output bundle. The module's own
+    // imports must still resolve.
+    transform_options.external = Vec::new();
+    transform_options.packages = None;
     // A program has loaded the ones that it may load into `env`.
     transform_options.disable_default_env_files |= VirtualMachine::get_main_thread_vm().is_some();
 
     // JSC needs to be initialized if building from CLI
-    jsc::initialize(jsc::InitializeOptions::default());
+    jsc::initialize(jsc_options);
 
     let options = VirtualMachineInitOptions {
         transform_options,
@@ -304,7 +326,13 @@ fn init_vm(
         ..Default::default()
     };
     let vm = VirtualMachine::init(log, options)?;
-    vm.become_macro_vm();
+    // It has no entry point: it loads each module as a VM does after its entry point.
+    vm.has_loaded.set(true);
+    vm.transpiler
+        .with_mut(|t| t.resolver.env_loader = NonNull::new(t.env));
+    // The threads of the pool can all be waiting for this VM.
+    vm.transpiler_store.enabled.set(false);
+    prepare(vm);
     vm.transpiler.with_mut(|t| t.configure_defines())?;
     vm.load_extra_env();
     Ok(vm)

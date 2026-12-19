@@ -1,24 +1,25 @@
 //! The bundler plugins of `bun build` and `bun compile`. They run on a thread of their own, in a VM of their own.
 
-use core::ptr::NonNull;
 use core::sync::atomic::AtomicBool;
-use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
-use bun_ast::{Log, Target};
+use bun_ast::Target;
 use bun_bundler::aot::PluginSetup;
 use bun_bundler::bundle_v2::dispatch;
 use bun_bundler::transpiler::Transpiler;
-use bun_core::{Global, Output, StringView};
-use bun_dotenv::Loader as DotEnvLoader;
-use bun_js_parser_jsc::Macro::options_of_build_vm;
+use bun_core::{Output, StringView};
+use bun_js_parser_jsc::Macro::spawn_build_vm;
 use bun_jsc::js_promise::Status;
-use bun_jsc::virtual_machine::{ResolveMode, VirtualMachine, VmThread};
+use bun_jsc::virtual_machine::{ResolveMode, VirtualMachine};
 use bun_jsc::{
-    ContextId, InitializeOptions, JSValue, JsPtr, JsResult, StringJsc as _,
-    VirtualMachineInitOptions, VmHandle, bun_string_jsc,
+    ContextId, InitializeOptions, JSValue, JsPtr, JsResult, StringJsc as _, VmHandle,
+    bun_string_jsc,
 };
+use bun_options_types::compile_target::CompileTarget;
 use bun_options_types::schema::api::TransformOptions;
 use bun_resolver::fs::FileSystem;
+use bun_watcher::OwnedWatcher;
 
 use crate::api::bun_object::do_resolve_with_args;
 use crate::api::bundler_plugin::next_build_id;
@@ -33,7 +34,12 @@ pub(crate) struct BuildPlugins {
     /// Never set: the VM of the plugins lasts until the program exits.
     cancelled: AtomicBool,
     build_id: u32,
+    asks: SyncSender<()>,
+    answers: Receiver<bool>,
 }
+
+/// The plugins did not load. Their thread has printed why.
+pub(crate) struct NotLoaded;
 
 /// The command line runs one build, so it has no turn to give up while it waits.
 struct NoTurn;
@@ -63,17 +69,24 @@ struct Started {
 }
 
 impl BuildPlugins {
-    /// `None`: neither bunfig.toml nor `--plugin` names a plugin, and nothing was started.
+    /// `None`: no plugin is named, and nothing was started. `--plugin` names plugins for every build. The
+    /// `[serve.static] plugins` of bunfig.toml are those of pages, and count if `builds_pages`.
+    /// The VM of the plugins takes `watcher`, and adds the modules that it loads to it.
     #[cold]
     pub(crate) fn start(
         ctx: &ContextData,
         transpiler: &Transpiler<'_>,
         jsc: InitializeOptions,
-    ) -> Option<BuildPlugins> {
-        let from_bunfig = ctx.args.serve_plugins.as_deref().unwrap_or_default();
+        builds_pages: bool,
+        watcher: &mut Option<OwnedWatcher>,
+    ) -> Result<Option<BuildPlugins>, NotLoaded> {
+        let from_bunfig = match builds_pages {
+            true => ctx.args.serve_plugins.as_deref().unwrap_or_default(),
+            false => &[],
+        };
         let from_flag = ctx.bundler_options.plugins.as_slice();
         if from_bunfig.is_empty() && from_flag.is_empty() {
-            return None;
+            return Ok(None);
         }
 
         let inputs = Inputs {
@@ -86,51 +99,61 @@ impl BuildPlugins {
             from_bunfig: from_bunfig.into(),
             from_flag: from_flag.into(),
         };
-        let transform_options = options_of_build_vm(ctx.args.clone());
-        let mut env = transpiler.env().clone_loaded();
+        let mut cli_args = ctx.args.clone();
+        remove_target_defines(&mut cli_args, &ctx.bundler_options.compile_target);
+        let env = transpiler.env().clone_loaded();
         let (started, has_started) = sync_channel(1);
+        let (asks, has_ask) = sync_channel(1);
+        let (answers, has_answer) = sync_channel(1);
 
         Output::flush();
-        let thread = std::thread::Builder::new()
-            .stack_size(bun_threading::thread_pool::DEFAULT_THREAD_STACK_SIZE as usize)
-            .spawn(move || {
-                // LSan does not scan the JS heap, and this VM is alive when the program exits.
-                bun_core::asan::disable_leak_checks_on_current_thread();
-                Output::Source::configure_named_thread(bun_core::zstr!("Bun Plugins"));
-                Log::init().with_static(|log| {
-                    bun_jsc::initialize(jsc);
-                    match init_vm(log, &mut env, transform_options) {
-                        Ok(vm) => vm.run_with_api_lock(|| serve(vm, &inputs, &started)),
-                        Err(name) => {
-                            let _ = log.print(Output::error_writer());
-                            Output::err_generic(
-                                "Could not start JavaScript for the bundler plugins: {}",
-                                (name,),
-                            );
-                            Output::flush();
-                            let _ = started.send(None);
-                            // A VM that failed to configure still points to `log` and `env`.
-                            sleep_forever()
-                        }
+        let name = bun_core::zstr!("Bun Plugins");
+        let watcher = watcher.take();
+        let thread = spawn_build_vm(
+            name,
+            env,
+            cli_args,
+            jsc,
+            |_| {},
+            move |vm| match vm {
+                Ok(vm) => vm.run_with_api_lock(|| {
+                    if let Some(watcher) = watcher {
+                        vm.transpiler
+                            .with_mut(|t| t.resolver.watcher = Some(Arc::clone(&watcher)));
+                        vm.bun_watcher.set(Some(watcher));
                     }
-                })
-            });
+                    serve(vm, &inputs, &started, &has_ask, &answers)
+                }),
+                Err(error) => {
+                    Output::err_generic(
+                        "Could not start JavaScript for the bundler plugins: {}",
+                        (error,),
+                    );
+                    Output::flush();
+                    let _ = started.send(None);
+                    // `watcher` stops when it is dropped, and `bun build --watch` waits for it.
+                    let _watcher = watcher;
+                    sleep_forever()
+                }
+            },
+        );
         if thread.is_err() {
             Output::err_generic("Could not start a thread for the bundler plugins", ());
-            Global::exit(1);
+            return Err(NotLoaded);
         }
 
         let Ok(Some(started)) = has_started.recv() else {
-            // The thread of the plugins has printed why.
-            Global::exit(1);
+            return Err(NotLoaded);
         };
-        Some(BuildPlugins {
+        Ok(Some(BuildPlugins {
             plugin: started.plugin,
             context: started.context,
             vm: started.vm,
             cancelled: AtomicBool::new(false),
             build_id: next_build_id(),
-        })
+            asks,
+            answers: has_answer,
+        }))
     }
 
     pub(crate) fn setup(&self) -> PluginSetup<'_> {
@@ -145,6 +168,29 @@ impl BuildPlugins {
             },
         }
     }
+
+    /// Whether a plugin threw an error that nothing caught, or left a rejection unhandled. Its VM has printed each.
+    pub(crate) fn has_uncaught_error(&self) -> bool {
+        let _ = self.asks.send(());
+        self.vm.wake();
+        self.answers.recv().unwrap_or(true)
+    }
+}
+
+/// `--compile` puts the platform of its target first in the defines. The plugins run on this machine.
+fn remove_target_defines(cli_args: &mut TransformOptions, target: &CompileTarget) {
+    let Some(define) = &mut cli_args.define else {
+        return;
+    };
+    let (keys, values) = (target.define_keys(), target.define_values());
+    let count = keys.len();
+    let starts_with = |list: &[Box<[u8]>], of_target: &[&[u8]]| {
+        list.len() >= count && list.iter().zip(of_target).all(|(a, b)| **a == **b)
+    };
+    if starts_with(&define.keys, &keys) && starts_with(&define.values, &values) {
+        define.keys.drain(..count);
+        define.values.drain(..count);
+    }
 }
 
 fn sleep_forever() -> ! {
@@ -153,27 +199,14 @@ fn sleep_forever() -> ! {
     }
 }
 
-fn init_vm(
-    log: &'static Log,
-    env: &mut DotEnvLoader,
-    transform_options: TransformOptions,
-) -> Result<&'static VirtualMachine, &'static str> {
-    let options = VirtualMachineInitOptions {
-        transform_options,
-        env_loader: Some(NonNull::from(env)),
-        thread: VmThread::Auxiliary,
-        ..Default::default()
-    };
-    let vm = VirtualMachine::init(log, options).map_err(|error| error.name())?;
-    vm.transpiler
-        .with_mut(|transpiler| transpiler.configure_defines())
-        .map_err(|error| error.name())?;
-    vm.load_extra_env();
-    Ok(vm)
-}
-
 /// The thread of the plugins, from the VM to the end of the program. It holds the lock of the VM.
-fn serve(vm: &'static VirtualMachine, inputs: &Inputs, started: &SyncSender<Option<Started>>) -> ! {
+fn serve(
+    vm: &'static VirtualMachine,
+    inputs: &Inputs,
+    started: &SyncSender<Option<Started>>,
+    asks: &Receiver<()>,
+    answers: &SyncSender<bool>,
+) -> ! {
     let plugin = OwnedPlugin::new(vm.global(), inputs.target);
     if let Err(error) = load(vm, &plugin, inputs) {
         print_which_list(inputs);
@@ -190,9 +223,12 @@ fn serve(vm: &'static VirtualMachine, inputs: &Inputs, started: &SyncSender<Opti
         context: vm.root_context().id(),
         vm: vm.handle(),
     }));
-    // The bundle posts its requests to this VM.
+    // The bundle posts its requests to this VM. `has_uncaught_error` asks on the channel and wakes the loop.
     loop {
         vm.tick();
+        if asks.try_recv().is_ok() {
+            let _ = answers.send(vm.unhandled_error_counter.get() > 0);
+        }
         vm.event_loop().auto_tick_asleep();
     }
 }

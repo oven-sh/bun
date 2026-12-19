@@ -1,7 +1,7 @@
 // `bun build --compile` on the command line, without `--aot` and with it: the plugins that a bunfig.toml or `--plugin` names, preloads
 // that call Bun.plugin. Both builds succeed, the plugins are told the same, and both
 // executables print the same. A plugin tells by appending a line to the file that TOLD names.
-import { afterAll, beforeAll, expect } from "bun:test";
+import { expect } from "bun:test";
 import { existsSync, readFileSync, rmSync } from "fs";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join, resolve } from "path";
@@ -14,6 +14,8 @@ type Case = {
   prints?: string;
   // A part of each line that the plugins are told, in the order of the sorted lines.
   told?: string[];
+  // A C file, built to shout.node in the folder before the builds.
+  addon?: string;
   interprets?: true;
   env?: Record<string, string>;
   // For the executables alone.
@@ -54,7 +56,7 @@ server.stop(true);`,
 };
 
 const cases: Record<string, Case> = {
-  "[serve.static] plugins of bunfig.toml: a build asks them for the files of a page": {
+  "[serve.static] plugins of bunfig.toml are for a server that bundles when it runs: a build does not ask them": {
     files: {
       ...page,
       "bunfig.toml": `[serve.static]\nplugins = ["./plugin.ts"]\n`,
@@ -62,8 +64,7 @@ const cases: Record<string, Case> = {
   build.onLoad({ filter: /client\\.ts$/ }, (args: any) => { tell("onLoad", args); return { contents: 'console.log("client from the plugin");', loader: "ts" }; });
 } };`,
     },
-    prints: "true false\n",
-    told: ["client.ts"],
+    prints: "false true\n",
   },
   "[serve.static] plugins of bunfig.toml and the files of the server": {
     files: {
@@ -76,10 +77,8 @@ const cases: Record<string, Case> = {
   build.onLoad({ filter: /word\\.ts$/ }, () => ({ contents: 'export const word: string = "word from the plugin";', loader: "ts" }));
 } };`,
     },
-    prints: "word from the plugin\nfalse true\n",
-    told: ["client.ts", "main.ts", "word.ts"],
   },
-  "--plugin names a plugin as the list of bunfig.toml does": {
+  "--plugin names a plugin, and both builds ask it for the files of a page": {
     files: {
       ...page,
       "plugin.ts": `${tell}export default { name: "named", setup(build: any) {
@@ -94,7 +93,6 @@ const cases: Record<string, Case> = {
     files: {
       "main.ts": `import { word } from "./word"; console.log(word);`,
       "word.ts": `export const word: string = "word on the disk";`,
-      "bunfig.toml": `[serve.static]\nplugins = ["./plugin.ts"]\n`,
       "plugin.ts": `${tell}const turn = () => new Promise(resolve => setImmediate(resolve));
 let step = 0;
 export default { name: "around", async setup(build: any) {
@@ -104,6 +102,7 @@ export default { name: "around", async setup(build: any) {
   build.onLoad({ filter: /word\\.ts$/ }, () => void tell(++step + " onLoad", {}));
 } };`,
     },
+    flags: ["--plugin", "./plugin.ts"],
     prints: "word on the disk\n",
     told: ["1 setup", "2 onStart", "3 onLoad"],
   },
@@ -137,44 +136,19 @@ export default { name: "around", async setup(build: any) {
 
 // ./build-plugins-native/shout.c, built as build-plugins-native.test.ts builds it.
 const systemCC = isWindows ? null : process.env.CC || Bun.which("cc") || Bun.which("gcc") || Bun.which("clang");
-if (systemCC) {
-  const folder = String(tempDir("aot-build-cli-native", {}));
-  const addon = join(folder, "shout.node");
-  afterAll(() => rmSync(folder, { recursive: true, force: true }));
-  beforeAll(async () => {
-    const compile = await spawned(
-      [
-        systemCC,
-        "-shared",
-        "-fPIC",
-        ...(process.platform === "darwin" ? ["-undefined", "dynamic_lookup"] : []),
-        "-I" + resolve(import.meta.dir, "../../src/runtime/napi"),
-        "-I" + resolve(import.meta.dir, "../../packages/bun-native-bundler-plugin-api"),
-        join(import.meta.dir, "build-plugins-native", "shout.c"),
-        "-o",
-        addon,
-      ],
-      folder,
-      bunEnv,
-    );
-    expect({ stderr: compile.stderr, exitCode: compile.exitCode }).toEqual({
-      stderr: expect.not.stringContaining("error"),
-      exitCode: 0,
-    });
-  });
+if (systemCC)
   cases["a native plugin of --plugin: onBeforeParse changes the text of the files that match"] = {
     files: {
       "main.ts": `import { a } from "./a"; console.log("quiet main", a);`,
       "a.ts": `export const a: string = "quiet a";`,
-      "plugin.ts": `declare const require: any, process: any;
-const napiModule = require(process.env.SHOUT_ADDON);
+      "plugin.ts": `declare const require: any;
+const napiModule = require(import.meta.dir + "/shout.node");
 export default { name: "shout", setup(build: any) { build.onBeforeParse({ filter: /a\\.ts$/ }, { napiModule, symbol: "shout" }); } };`,
     },
+    addon: join(import.meta.dir, "build-plugins-native", "shout.c"),
     flags: ["--plugin", "./plugin.ts"],
-    env: { SHOUT_ADDON: addon },
     prints: "quiet main LOUD! a\n",
   };
-}
 
 describe.concurrent("compile/aot/plugins and flags of bun build on the command line", () => {
   for (const [name, it] of Object.entries(cases)) {
@@ -184,6 +158,26 @@ describe.concurrent("compile/aot/plugins and flags of bun build on the command l
         slot(async () => {
           using dir = tempDir("aot-build-cli", { "tsconfig.json": tsconfig, ...it.files });
           const folder = String(dir);
+          if (it.addon) {
+            const undefinedSymbols = process.platform === "darwin" ? ["-undefined", "dynamic_lookup"] : [];
+            const headers = ["../../src/runtime/napi", "../../packages/bun-native-bundler-plugin-api"];
+            const includes = headers.map(header => "-I" + resolve(import.meta.dir, header));
+            const command = [
+              systemCC!,
+              "-shared",
+              "-fPIC",
+              ...undefinedSymbols,
+              ...includes,
+              it.addon,
+              "-o",
+              "shout.node",
+            ];
+            const compiled = await spawned(command, folder, bunEnv);
+            expect({ stderr: compiled.stderr, exitCode: compiled.exitCode }).toEqual({
+              stderr: expect.not.stringContaining("error"),
+              exitCode: 0,
+            });
+          }
           const results = [];
           for (const how of ["plain", "aot"]) {
             const told = join(folder, "told.txt");
@@ -244,13 +238,14 @@ describe.concurrent("compile/aot/plugins and flags of bun build on the command l
 
 // Each of these compiles the program as a build with --aot does. None writes an executable, and none reads the list.
 test(
-  "bun check --aot, bun run --aot and bun test --aot load no plugin of bunfig.toml, and a build loads it",
+  "bun check --aot, bun run --aot and bun test --aot load no plugin of bunfig.toml, and a build of a page loads it",
   () =>
     slot(async () => {
       using dir = tempDir("aot-build-cli-loads", {
         "tsconfig.json": tsconfig,
         "main.ts": `console.log("ran");`,
         "main.test.ts": `import { test } from "bun:test";\ntest("passes", () => {});`,
+        "index.html": `<!doctype html><html><head></head><body></body></html>`,
         "bunfig.toml": `[serve.static]\nplugins = ["./plugin.ts"]\n`,
         "plugin.ts": `${tell}tell("loaded", {});\nexport default { name: "loaded", setup() {} };`,
       });
@@ -267,7 +262,8 @@ test(
         };
       };
       for (const [isLoaded, ...command] of [
-        [true, "build", "./main.ts", "--outdir", "out"],
+        [true, "build", "./index.html", "--outdir", "out"],
+        [false, "build", "./main.ts", "--outdir", "out"],
         [false, "check", "--aot", "./main.ts"],
         [false, "run", "--aot", "./main.ts"],
         [false, "test", "--aot", "./main.test.ts"],

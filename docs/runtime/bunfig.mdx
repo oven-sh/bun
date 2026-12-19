@@ -176,7 +176,7 @@ port = 3000
 
 ### `serve.static.plugins`
 
-The [bundler plugins](/bundler/plugins) that `Bun.serve` uses to bundle [HTML routes](/bundler/fullstack#plugins). `bun build` and `bun compile` load the same list. See [plugins on the command line](/bundler/plugins#command-line).
+The [bundler plugins](/bundler/plugins) that `Bun.serve` uses to bundle [HTML routes](/bundler/fullstack#plugins). `bun build` loads the same list when every entry point is an HTML file. See [plugins on the command line](/bundler/plugins#command-line).
 
 Each entry is a path, relative to `bunfig.toml`, or a package name. The default export of the module is the plugin.
 

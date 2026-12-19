@@ -1669,6 +1669,9 @@ const tell = (line: string) => appendFileSync(import.meta.dir + "/told.txt", lin
     return { stdout, stderr, exitCode };
   }
   const build = (cwd: string, ...args: string[]) => run(cwd, bunExe(), "build", ...args);
+  const named = "--plugin=./plugin.ts";
+  // The page loads entry.ts. The plugins of bunfig.toml are for a build of pages.
+  const page = `<!doctype html><html><head><script type="module" src="./entry.ts"></script></head><body></body></html>`;
   function written(dir: string, outdir = "out"): Record<string, string> {
     const folder = join(dir, outdir);
     if (!fs.existsSync(folder)) return {};
@@ -1680,18 +1683,18 @@ const tell = (line: string) => appendFileSync(import.meta.dir + "/told.txt", lin
     return fs.existsSync(file) ? fs.readFileSync(file, "utf8").split("\n").filter(Boolean) : [];
   }
 
-  test("onLoad of a plugin that bunfig.toml names, with --outdir", async () => {
-    using dir = tempDir("build-cli-plugins", { ...project, "bunfig.toml": bunfig("./plugin.ts") });
-    const { stderr, exitCode } = await build(String(dir), "entry.ts", "--outdir", "out");
+  test("onLoad of a plugin, with --outdir", async () => {
+    using dir = tempDir("build-cli-plugins", project);
+    const { stderr, exitCode } = await build(String(dir), named, "entry.ts", "--outdir", "out");
     expect(stderr).toBe("");
     // Without the plugin data.myext is an asset: a second file, and only its path in entry.js.
     expect(written(String(dir))).toEqual({ "entry.js": expect.stringContaining('"hello from loader"') });
     expect(exitCode).toBe(0);
   });
 
-  test("onLoad of a plugin that bunfig.toml names, to stdout", async () => {
-    using dir = tempDir("build-cli-plugins", { ...project, "bunfig.toml": bunfig("./plugin.ts") });
-    const { stdout, stderr, exitCode } = await build(String(dir), "entry.ts");
+  test("onLoad of a plugin, to stdout", async () => {
+    using dir = tempDir("build-cli-plugins", project);
+    const { stdout, stderr, exitCode } = await build(String(dir), named, "entry.ts");
     expect(stderr).toBe("");
     expect(normalizeBunSnapshot(stdout, dir)).toMatchInlineSnapshot(`
       "// data.myext
@@ -1703,13 +1706,12 @@ const tell = (line: string) => appendFileSync(import.meta.dir + "/told.txt", lin
     expect(exitCode).toBe(0);
   });
 
-  test("onResolve of a plugin that bunfig.toml names", async () => {
+  test("onResolve of a plugin", async () => {
     using dir = tempDir("build-cli-plugins", {
-      "bunfig.toml": bunfig("./plugin.ts"),
       "plugin.ts": plugin,
       "entry.ts": `import msg from "virtual:hello";\nconsole.log(msg);`,
     });
-    expect(await build(String(dir), "entry.ts")).toEqual({
+    expect(await build(String(dir), named, "entry.ts")).toEqual({
       stdout: expect.stringContaining('"RESOLVED"'),
       stderr: "",
       exitCode: 0,
@@ -1723,7 +1725,6 @@ const tell = (line: string) => appendFileSync(import.meta.dir + "/told.txt", lin
     [[], "browser"],
   ])("build.config.target with %j is %s", async (flags, target) => {
     using dir = tempDir("build-cli-plugins", {
-      "bunfig.toml": bunfig("./plugin.ts"),
       "plugin.ts": `export default {
   name: "target",
   setup(build) {
@@ -1736,7 +1737,7 @@ const tell = (line: string) => appendFileSync(import.meta.dir + "/told.txt", lin
       "data.myext": "",
       "entry.ts": `import target from "./data.myext";\nconsole.log(target);`,
     });
-    expect(await build(String(dir), "entry.ts", ...flags)).toEqual({
+    expect(await build(String(dir), named, "entry.ts", ...flags)).toEqual({
       stdout: expect.stringContaining(`"target is ${target}"`),
       stderr: "",
       exitCode: 0,
@@ -1745,11 +1746,11 @@ const tell = (line: string) => appendFileSync(import.meta.dir + "/told.txt", lin
 
   test("build.config is the one that Bun.serve gives the plugins, with the target of the build", async () => {
     using dir = tempDir("build-cli-plugins", {
-      "bunfig.toml": bunfig("./plugin.ts"),
       "plugin.ts": `${tell}export default { name: "config", setup(build) { tell(JSON.stringify(build.config)); } };`,
       "entry.ts": `console.log(1);`,
     });
-    const { stderr, exitCode } = await build(String(dir), "entry.ts", "--outdir=out", "--target=bun", "--minify");
+    const flags = [named, "--outdir=out", "--target=bun", "--minify"];
+    const { stderr, exitCode } = await build(String(dir), "entry.ts", ...flags);
     expect(stderr).toBe("");
     expect(told(String(dir)).map(line => JSON.parse(line))).toEqual([
       { experimentalCss: true, experimentalHtml: true, target: "bun", root: fs.realpathSync(String(dir)) },
@@ -1757,15 +1758,10 @@ const tell = (line: string) => appendFileSync(import.meta.dir + "/told.txt", lin
     expect(exitCode).toBe(0);
   });
 
-  test.each([
-    ["[serve.static] of bunfig.toml", (url: string) => ({ "bunfig.toml": bunfig(url) }), []],
-    ["--plugin", () => ({}), ["--plugin"]],
-  ])("a file: URL in %s names a plugin", async (_, files, flag) => {
+  test("a file: URL names a plugin", async () => {
     using dir = tempDir("build-cli-plugins", project);
     const url = Bun.pathToFileURL(join(String(dir), "plugin.ts")).href;
-    for (const [name, text] of Object.entries(files(url))) fs.writeFileSync(join(String(dir), name), text);
-    const args = flag.length ? [...flag, url] : [];
-    expect(await build(String(dir), ...args, "entry.ts")).toEqual({
+    expect(await build(String(dir), "--plugin", url, "entry.ts")).toEqual({
       stdout: expect.stringContaining('"hello from loader"'),
       stderr: "",
       exitCode: 0,
@@ -1781,10 +1777,7 @@ const tell = (line: string) => appendFileSync(import.meta.dir + "/told.txt", lin
     });
   });
 
-  test("a page: the plugin loads the stylesheet and the script, and the target is the browser", async () => {
-    using dir = tempDir("build-cli-plugins", {
-      "bunfig.toml": bunfig("./plugin.ts"),
-      "plugin.ts": `export default {
+  const pagePlugin = `export default {
   name: "page",
   setup(build) {
     build.onLoad({ filter: /\\.css$/ }, () => ({ contents: "body::after { content: 'css from the plugin' }", loader: "css" }));
@@ -1793,12 +1786,23 @@ const tell = (line: string) => appendFileSync(import.meta.dir + "/told.txt", lin
       loader: "ts",
     }));
   },
-};`,
-      "index.html": `<!doctype html><html><head><link rel="stylesheet" href="./style.css"><script type="module" src="./client.ts"></script></head><body></body></html>`,
-      "style.css": `body { color: red }`,
-      "client.ts": `console.log("client on the disk");`,
-    });
-    const { stderr, exitCode } = await build(String(dir), "index.html", "--outdir", "out");
+};`;
+  const site = {
+    "plugin.ts": pagePlugin,
+    "index.html": `<!doctype html><html><head><link rel="stylesheet" href="./style.css"><script type="module" src="./client.ts"></script></head><body></body></html>`,
+    "style.css": `body { color: red }`,
+    "client.ts": `console.log("client on the disk");`,
+  };
+
+  test.each([
+    ["a path in [serve.static] plugins of bunfig.toml", (_: string) => [bunfig("./plugin.ts")]],
+    ["a file: URL in [serve.static] plugins of bunfig.toml", (url: string) => [bunfig(url)]],
+    ["--plugin", (_: string) => ["", named]],
+  ])("a page with %s: the plugin loads the stylesheet and the script for the browser", async (_, how) => {
+    using dir = tempDir("build-cli-plugins", site);
+    const [list, ...flags] = how(Bun.pathToFileURL(join(String(dir), "plugin.ts")).href);
+    if (list) fs.writeFileSync(join(String(dir), "bunfig.toml"), list);
+    const { stderr, exitCode } = await build(String(dir), ...flags, "index.html", "--outdir", "out");
     expect(stderr).toBe("");
     const files = written(String(dir));
     const ending = (end: string) => Object.entries(files).find(([name]) => name.endsWith(end))?.[1];
@@ -1874,14 +1878,12 @@ export default {
       "d.ts": ordered,
       "c.ts": ordered,
       "x.order": "",
+      "index.html": page,
       "entry.ts": `import order from "./x.order";\nconsole.log(order);`,
     });
-    const args = ["--config=conf/bunfig.toml", "--plugin", "./d.ts", "entry.ts", "--plugin=./c.ts"];
-    expect(await build(String(dir), ...args)).toEqual({
-      stdout: expect.stringContaining('"loaded by b.ts after b.ts a.ts d.ts c.ts"'),
-      stderr: "",
-      exitCode: 0,
-    });
+    const args = ["--config=conf/bunfig.toml", "--plugin", "./d.ts", "index.html", "--plugin=./c.ts", "--outdir=out"];
+    expect(await build(String(dir), ...args)).toMatchObject({ stderr: "", exitCode: 0 });
+    expect(Object.values(written(String(dir))).join("\n")).toContain('"loaded by b.ts after b.ts a.ts d.ts c.ts"');
   });
 
   test.each(["--no-bundle", "--app"])("--plugin is refused with %s", async flag => {
@@ -1914,12 +1916,11 @@ export default {
 
   test("an async setup() and an async onStart are awaited before the first onLoad", async () => {
     using dir = tempDir("build-cli-plugins", {
-      "bunfig.toml": bunfig("./plugin.ts"),
       "plugin.ts": hooks,
       "data.myext": "",
       "entry.ts": `import "./data.myext";`,
     });
-    const { stderr, exitCode } = await build(String(dir), "entry.ts", "--outdir", "out");
+    const { stderr, exitCode } = await build(String(dir), named, "entry.ts", "--outdir", "out");
     expect(stderr).toBe("");
     expect(told(String(dir))).toEqual(["setup", "setup after a turn", "onStart", "onStart after two turns", "onLoad"]);
     expect(exitCode).toBe(0);
@@ -1927,7 +1928,6 @@ export default {
 
   test("defer() in onLoad waits for the other files to load", async () => {
     using dir = tempDir("build-cli-plugins", {
-      "bunfig.toml": bunfig("./plugin.ts"),
       "plugin.ts": `import { basename } from "node:path";
 const seen: string[] = [];
 export default {
@@ -1945,7 +1945,7 @@ export default {
       "a.ts": `import "./b";`,
       "b.ts": `console.log("b");`,
     });
-    expect(await build(String(dir), "entry.ts")).toEqual({
+    expect(await build(String(dir), named, "entry.ts")).toEqual({
       stdout: expect.stringContaining('"seen a.ts b.ts entry.ts"'),
       stderr: "",
       exitCode: 0,
@@ -1954,11 +1954,10 @@ export default {
 
   test("Bun.isMainThread is false in a plugin", async () => {
     using dir = tempDir("build-cli-plugins", {
-      "bunfig.toml": bunfig("./plugin.ts"),
       "plugin.ts": `${tell}export default { name: "thread", setup() { tell("isMainThread " + Bun.isMainThread); } };`,
       "entry.ts": `console.log(1);`,
     });
-    expect(await build(String(dir), "entry.ts", "--outdir", "out")).toMatchObject({ stderr: "", exitCode: 0 });
+    expect(await build(String(dir), named, "entry.ts", "--outdir", "out")).toMatchObject({ stderr: "", exitCode: 0 });
     expect(told(String(dir))).toEqual(["isMainThread false"]);
   });
 
@@ -1978,6 +1977,7 @@ export default {
   ])("%s fails the build before anything is written", async (_, list, flags, header, message) => {
     using dir = tempDir("build-cli-plugins", {
       ...project,
+      "index.html": page,
       ...(list.length ? { "bunfig.toml": bunfig(...list) } : {}),
       "throws.ts": `throw new Error("plugin load failed");`,
       "setup-throws.ts": `export default { name: "throws", setup() { throw new Error("plugin setup failed"); } };`,
@@ -1985,7 +1985,8 @@ export default {
       "start-rejects.ts": `${turn}export default { name: "start", setup(build) { build.onStart(async () => { await turn(); throw new Error("plugin onStart rejected"); }); } };`,
       "no-default.ts": `export const plugin = { name: "named", setup() {} };`,
     });
-    const { stdout, stderr, exitCode } = await build(String(dir), ...flags, "entry.ts", "--outdir", "out");
+    const entry = list.length ? "index.html" : "entry.ts";
+    const { stdout, stderr, exitCode } = await build(String(dir), ...flags, entry, "--outdir", "out");
     expect(stdout).toBe("");
     expect(stderr).toStartWith(header);
     expect(stderr).toContain(message);
@@ -1999,16 +2000,84 @@ export default {
   ])("process.exit() in %s of a plugin ends the build with that code", async (_, inSetup, inLoad) => {
     using dir = tempDir("build-cli-plugins", {
       ...project,
-      "bunfig.toml": bunfig("./plugin.ts"),
       "plugin.ts": `export default { name: "exits", setup(build) { ${inSetup} build.onLoad({ filter: /\\.myext$/ }, () => { ${inLoad} }); } };`,
     });
-    expect(await build(String(dir), "entry.ts", "--outdir", "out")).toEqual({ stdout: "", stderr: "", exitCode: 3 });
+    expect(await build(String(dir), named, "entry.ts", "--outdir", "out")).toEqual({
+      stdout: "",
+      stderr: "",
+      exitCode: 3,
+    });
     expect(written(String(dir))).toEqual({});
   });
 
+  test.each([
+    ["a rejection that nothing handles", `Promise.reject(new Error("not awaited"));`, "not awaited"],
+    ["an error that a microtask throws", `queueMicrotask(() => { throw new Error("thrown later"); });`, "thrown later"],
+  ])("%s in a plugin fails the build", async (_, statement, message) => {
+    using dir = tempDir("build-cli-plugins", {
+      ...project,
+      "plugin.ts": `export default {
+  name: "uncaught",
+  setup(build) {
+    build.onLoad({ filter: /\\.myext$/ }, () => {
+      ${statement}
+      return { contents: "export default 1", loader: "js" };
+    });
+  },
+};`,
+    });
+    const { stderr, exitCode } = await build(String(dir), named, "entry.ts", "--outdir", "out");
+    expect(stderr).toContain("error: " + message);
+    expect(exitCode).toBe(1);
+  });
+
+  test("a plugin module imports a file that has no loader, and a package of NODE_PATH", async () => {
+    using dir = tempDir("build-cli-plugins", {
+      "plugin.ts": `import icon from "./icon.svg";
+import { word } from "only-in-node-path";
+export default {
+  name: "imports",
+  setup(build) {
+    build.onLoad({ filter: /\\.myext$/ }, () => ({
+      contents: "export default " + JSON.stringify([typeof icon, icon.endsWith("icon.svg"), word].join(" ")),
+      loader: "js",
+    }));
+  },
+};`,
+      "icon.svg": `<svg xmlns="http://www.w3.org/2000/svg"/>`,
+      "elsewhere/only-in-node-path/package.json": JSON.stringify({ name: "only-in-node-path", main: "index.js" }),
+      "elsewhere/only-in-node-path/index.js": `exports.word = "found";`,
+      "data.myext": "",
+      "entry.ts": project["entry.ts"],
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", named, "entry.ts"],
+      env: { ...bunEnv, NODE_PATH: join(String(dir), "elsewhere") },
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    expect(stdout).toContain('"string true found"');
+    expect(exitCode).toBe(0);
+  });
+
+  test("--compile for another platform: a plugin module sees the platform that it runs on", async () => {
+    const other = process.platform === "win32" ? "bun-linux-x64" : "bun-windows-x64";
+    using dir = tempDir("build-cli-plugins", {
+      ...project,
+      // It ends the build before the executable of the other platform is fetched.
+      "plugin.ts": `${tell}export default { name: "platform", setup() { tell(process.platform + " " + process.arch); process.exit(0); } };`,
+    });
+    const flags = ["--compile", "--target=" + other, named, "--outfile", "compiled"];
+    expect(await build(String(dir), ...flags, "entry.ts")).toEqual({ stdout: "", stderr: "", exitCode: 0 });
+    expect(told(String(dir))).toEqual([process.platform + " " + process.arch]);
+  });
+
   test("--bytecode", async () => {
-    using dir = tempDir("build-cli-plugins", { ...project, "bunfig.toml": bunfig("./plugin.ts") });
-    const built = await build(String(dir), "--bytecode", "--target=bun", "entry.ts", "--outdir", "out");
+    using dir = tempDir("build-cli-plugins", project);
+    const built = await build(String(dir), named, "--bytecode", "--target=bun", "entry.ts", "--outdir", "out");
     expect(built.stderr).toBe("");
     expect(Object.keys(written(String(dir)))).toEqual(["entry.js", "entry.js.jsc"]);
     expect(await run(String(dir), bunExe(), join("out", "entry.js"))).toEqual({
@@ -2020,48 +2089,61 @@ export default {
   });
 
   test("--compile", async () => {
-    using dir = tempDir("build-cli-plugins", { ...project, "bunfig.toml": bunfig("./plugin.ts") });
+    using dir = tempDir("build-cli-plugins", project);
     const executable = join(String(dir), isWindows ? "compiled.exe" : "compiled");
-    const built = await build(String(dir), "--compile", "entry.ts", "--outfile", executable);
+    const built = await build(String(dir), named, "--compile", "entry.ts", "--outfile", executable);
     expect(built.stderr).toBe("");
     expect(await run(String(dir), executable)).toEqual({ stdout: "hello from loader\n", stderr: "", exitCode: 0 });
     expect(built.exitCode).toBe(0);
-  }, 60_000);
+  });
 
-  test("the first build of --watch", async () => {
-    using dir = tempDir("build-cli-plugins", { ...project, "bunfig.toml": bunfig("./plugin.ts") });
+  test("--watch: a plugin that does not load is waited for, and a change to a plugin module builds again", async () => {
+    const text = (word: string) => plugin.replace('" + JSON.stringify(', `" + JSON.stringify("${word} " + `);
+    using dir = tempDir("build-cli-plugins", { ...project, "plugin.ts": `throw new Error("plugin load failed");` });
     await using proc = Bun.spawn({
-      cmd: [bunExe(), "build", "--watch", "entry.ts", "--outdir", "out"],
+      cmd: [bunExe(), "build", "--watch", "--no-clear-screen", named, "entry.ts", "--outdir", "out"],
       env: bunEnv,
       cwd: String(dir),
       stdout: "pipe",
       stderr: "pipe",
     });
-    // The line that names an output is printed once all of them are written. A build that fails prints to stderr.
-    const summary = (async () => {
-      for await (const line of forEachLine(proc.stdout)) if (line.includes("entry.js")) return line;
-    })();
-    const error = forEachLine(proc.stderr)
-      .next()
-      .then(line => line.value);
-    expect(await Promise.race([summary, error])).toContain("entry.js");
-    expect(written(String(dir))).toEqual({ "entry.js": expect.stringContaining('"hello from loader"') });
+    const errors = forEachLine(proc.stderr);
+    const summaries = forEachLine(proc.stdout);
+    async function until(lines: AsyncIterator<string>, part: string) {
+      for (let line = await lines.next(); !line.done; line = await lines.next()) if (line.value.includes(part)) return;
+      throw new Error(`the build ended before it printed "${part}"`);
+    }
+    const output = () => written(String(dir))["entry.js"];
+
+    await until(errors, "plugin load failed");
+    expect(written(String(dir))).toEqual({});
+    // The line that names an output is printed once all of them are written.
+    fs.writeFileSync(join(String(dir), "plugin.ts"), text("first"));
+    await until(summaries, "entry.js");
+    expect(output()).toContain('"first hello from loader"');
+    fs.writeFileSync(join(String(dir), "plugin.ts"), text("second"));
+    await until(summaries, "entry.js");
+    expect(output()).toContain('"second hello from loader"');
   });
 
-  // The plugin says when it is imported. A build that bundles on the command line is what imports it.
-  const imported = { ...project, "plugin.ts": `${tell}tell("imported");\n${plugin}` };
+  // The plugin says when it is imported.
+  const imported = { ...project, "index.html": page, "plugin.ts": `${tell}tell("imported");\n${plugin}` };
 
-  test("an empty list builds what no list builds", async () => {
-    async function built(files: Record<string, string>) {
+  test("[serve.static] plugins of bunfig.toml are for pages: a build of other files is the same with the list and without", async () => {
+    async function built(files: Record<string, string>, ...entries: string[]) {
       using dir = tempDir("build-cli-plugins", { ...imported, ...files });
-      const { stdout, stderr, exitCode } = await build(String(dir), "entry.ts", "--outdir", "out");
+      const { stdout, stderr, exitCode } = await build(String(dir), ...entries, "--outdir", "out");
       const summary = stdout.replace(/ in \S+/, "");
       return { summary, stderr, exitCode, written: Object.keys(written(String(dir))), told: told(String(dir)) };
     }
-    const [none, empty, listed] = await Promise.all([
-      built({}),
-      built({ "bunfig.toml": bunfig() }),
-      built({ "bunfig.toml": bunfig("./plugin.ts") }),
+    const listed = { "bunfig.toml": bunfig("./plugin.ts") };
+    const [none, empty, script, mixed, mixedWithout, pages] = await Promise.all([
+      built({}, "entry.ts"),
+      built({ "bunfig.toml": bunfig() }, "entry.ts"),
+      built(listed, "entry.ts"),
+      built(listed, "index.html", "entry.ts"),
+      built({}, "index.html", "entry.ts"),
+      built(listed, "index.html"),
     ]);
     expect(none).toMatchObject({
       stderr: "",
@@ -2070,16 +2152,19 @@ export default {
       told: [],
     });
     expect(empty).toEqual(none);
-    expect(listed).toMatchObject({ stderr: "", exitCode: 0, written: ["entry.js"], told: ["imported"] });
+    expect(script).toEqual(none);
+    expect(mixed).toEqual(mixedWithout);
+    expect(pages).toMatchObject({ stderr: "", exitCode: 0, told: ["imported"] });
+    expect(pages.written.filter(name => name.endsWith(".myext"))).toEqual([]);
   });
 
-  test("only a build that bundles on the command line reads the list of bunfig.toml", async () => {
+  test("Bun.build, bun create and bun build --no-bundle do not read the list of bunfig.toml", async () => {
     async function reads(...args: string[]) {
       using dir = tempDir("build-cli-plugins", {
         ...imported,
         "bunfig.toml": bunfig("./plugin.ts"),
         "entry.tsx": imported["entry.ts"],
-        "api.ts": `const { outputs } = await Bun.build({ entrypoints: ["./entry.ts"] });\nconsole.log(outputs.map(output => output.kind).sort().join(" "));`,
+        "api.ts": `const { outputs } = await Bun.build({ entrypoints: ["./index.html"] });\nconsole.log(outputs.some(output => output.path.endsWith(".myext")));`,
       });
       const { stdout, stderr } = await run(String(dir), bunExe(), ...args);
       return { stdout, stderr, told: told(String(dir)) };
@@ -2089,12 +2174,12 @@ export default {
       reads("api.ts"),
       reads("create", "./entry.tsx"),
       reads("build", "--no-bundle", "entry.ts"),
-      reads("build", "entry.ts"),
+      reads("build", "index.html", "--outdir", "out"),
     ]);
-    expect(api).toEqual({ stdout: "asset entry-point\n", stderr: "", told: [] });
+    expect(api).toEqual({ stdout: "true\n", stderr: "", told: [] });
     expect(create).toEqual({ stdout: "", stderr: expect.stringContaining("No component export found"), told: [] });
     expect(transpiled).toEqual({ stdout: expect.stringContaining("./data.myext"), stderr: "", told: [] });
-    expect(bundled).toEqual({ stdout: expect.stringContaining('"hello from loader"'), stderr: "", told: ["imported"] });
+    expect(bundled).toMatchObject({ stderr: "", told: ["imported"] });
   });
 });
 

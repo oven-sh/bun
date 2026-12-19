@@ -553,8 +553,8 @@ export default myPlugin;
 Bun lazily resolves and loads each plugin and uses them to bundle your routes.
 
 <Note>
-  `bun build` and `bun compile` load the same `[serve.static].plugins` list. On the command line,
-  [`--plugin`](/bundler/plugins#command-line) adds more plugins.
+  `bun build` loads the same `[serve.static].plugins` list when every entry point is an HTML file. For any other build,
+  pass the plugins with [`--plugin`](/bundler/plugins#command-line).
 </Note>
 
 ## Inline Environment Variables

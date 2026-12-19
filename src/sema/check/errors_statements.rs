@@ -148,6 +148,14 @@ enum AwaitContext {
 // `nodeLinks.hasReportedStatementInAmbientContext`, next to those of errors_collisions.rs
 const HAS_REPORTED_STATEMENT_IN_AMBIENT_CONTEXT: u8 = 4;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AwaitForm {
+    /// The declaration list of an `await using`.
+    Using,
+    /// An `await` expression.
+    Expression,
+}
+
 impl Checker<'_, '_> {
     // ───────────────────────────── statements ─────────────────────────────
 
@@ -647,7 +655,13 @@ impl Checker<'_, '_> {
             };
         }
         is_await
-            && self.check_grammar_await_or_await_using(file, hir.node(s), start, |_| at.2, false)
+            && self.check_grammar_await_or_await_using(
+                file,
+                hir.node(s),
+                start,
+                &|_| at.2,
+                AwaitForm::Using,
+            )
     }
 
     /// `checkVariableStatement`, before the declarations.
@@ -778,7 +792,13 @@ impl Checker<'_, '_> {
         let start = hir[e].pos;
         if is_word_at(&hir.text, start as usize, b"await") {
             let end = |c: &Self| c.end_inside_parentheses(file, e);
-            self.check_grammar_await_or_await_using(file, hir.node(e), start, end, true);
+            self.check_grammar_await_or_await_using(
+                file,
+                hir.node(e),
+                start,
+                &end,
+                AwaitForm::Expression,
+            );
         }
     }
 
@@ -808,13 +828,13 @@ impl Checker<'_, '_> {
         file: FileId,
         node: Node,
         start: u32,
-        end: impl Fn(&Self) -> u32,
-        is_await_expression: bool,
+        end: &dyn Fn(&Self) -> u32,
+        form: AwaitForm,
     ) -> bool {
         let hir = self.hir(file);
         let node_context = self.await_context_of(file, node);
         // Where `await` isn't a keyword, `await (x)` is a call of an identifier with that name.
-        if is_await_expression
+        if form == AwaitForm::Expression
             && !matches!(
                 node_context,
                 AwaitContext::Allowed | AwaitContext::StaticBlock
@@ -823,10 +843,9 @@ impl Checker<'_, '_> {
         {
             return false;
         }
-        let codes = if is_await_expression {
-            [18037, 1375, 1378, 1308]
-        } else {
-            [18054, 2853, 2854, 2852]
+        let codes = match form {
+            AwaitForm::Expression => [18037, 1375, 1378, 1308],
+            AwaitForm::Using => [18054, 2853, 2854, 2852],
         };
         let mut has_error = match node_context {
             AwaitContext::Allowed => false,
@@ -844,11 +863,13 @@ impl Checker<'_, '_> {
                 true
             }
         };
-        if is_await_expression && hir.is_in_parameter_initializer_before_containing_function(node) {
+        if form == AwaitForm::Expression
+            && hir.is_in_parameter_initializer_before_containing_function(node)
+        {
             self.early_error_at((file, start, end(self)), 2524, &[]);
             has_error = true;
         }
-        if is_await_expression && !has_error && self.is_await_refused_at(file, node) {
+        if form == AwaitForm::Expression && !has_error && self.is_await_refused_at(file, node) {
             self.early_error_at((file, start, 0), 1308, &[]);
             has_error = true;
         }

@@ -29,7 +29,7 @@ impl Checker<'_, '_> {
     }
 
     pub(super) fn check_import_redeclaration_early_errors(&mut self, file: FileId) {
-        if self.hir(file).is_js {
+        if self.hir(file).is_js() {
             return;
         }
         let (files, hir, bound) = (self.files(), self.hir(file), self.bound(file));
@@ -78,12 +78,23 @@ impl Checker<'_, '_> {
         }
     }
 
+    /// JavaScript of a package, where a store that always throws stops no build: it throws where it runs.
+    fn is_javascript_of_package(&self, file: FileId) -> bool {
+        self.hir(file).is_js() && self.files().module(file).is_from_external_library
+    }
+
     pub(super) fn check_constant_assignment_early_errors(&mut self, file: FileId) {
         let (hir, bound) = (self.hir(file), self.bound(file));
-        let is_bundled = self.p.files.options.builds_executable && !self.is_left_to_loader(file);
+        let is_bundled = self.p.files.options.builds_executable
+            && !self.is_left_to_loader(file)
+            && !self.is_javascript_of_package(file);
         let is_in_text = |decl: &Decl| match *decl {
             Decl::Var(pat) | Decl::Require(pat) => hir[pat].pos != hir[pat].end,
             _ => true,
+        };
+        let is_property = |symbol| {
+            let container = bound.symbol(symbol).parent;
+            container.is_some() && container != bound.file_symbol
         };
         for store in bound.runtime.stores() {
             let ExprKind::Ident(name) = hir[store.target].kind else {
@@ -96,6 +107,7 @@ impl Checker<'_, '_> {
                 BindingKind::Const if !bound.symbol(store.symbol).decls.iter().any(is_in_text) => {
                     continue;
                 }
+                BindingKind::Const if !is_bundled && !is_property(store.symbol) => continue,
                 BindingKind::Const => 2588,
                 BindingKind::Import if !is_bundled => continue,
                 BindingKind::Import => 2632,
@@ -110,6 +122,7 @@ impl Checker<'_, '_> {
         let (hir, bound) = (self.hir(file), self.bound(file));
         if self.p.files.options.allows_es_module_mark
             || self.is_left_to_loader(file)
+            || self.is_javascript_of_package(file)
             || !hir.imports.iter().any(|import| import.namespace.is_some())
         {
             return;
@@ -177,7 +190,7 @@ impl Checker<'_, '_> {
     pub(super) fn check_export_early_errors(&mut self, file: FileId) {
         self.check_local_export_names(file);
         let (hir, bound) = (self.hir(file), self.bound(file));
-        if !hir.is_js {
+        if !hir.is_js() {
             return;
         }
         for export in hir.exports.iter() {

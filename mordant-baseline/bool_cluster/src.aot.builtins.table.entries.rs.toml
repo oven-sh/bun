@@ -1,0 +1,2 @@
+[bun_aot_builtins]
+"bool_cluster:src/aot/builtins/table/entries.rs" = 1

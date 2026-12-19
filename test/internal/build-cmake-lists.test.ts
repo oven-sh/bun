@@ -6,7 +6,7 @@ import { describe, expect, test } from "bun:test";
 import { tempDir } from "harness";
 import { join } from "node:path";
 
-import { evaluateCMake, parseCMake } from "../../scripts/build/cmake.ts";
+import { evaluateCMake, evaluateGeneratorExpressions, parseCMake } from "../../scripts/build/cmake.ts";
 
 const parse = (src: string) => parseCMake(src, "test.cmake");
 const texts = (src: string) => parse(src).map(i => [i.name, ...i.args.map(a => `${a.kind[0]}:${a.text}`)]);
@@ -165,5 +165,42 @@ describe("evaluateCMake", () => {
     expect(() => listOf("if (A)\nset(L a)")).toThrow(/if\(\) without endif\(\)/);
     expect(() => listOf("endif ()")).toThrow(/stray endif/);
     expect(() => listOf("foreach (x a)\n")).toThrow(/foreach\(\) without endforeach\(\)/);
+  });
+});
+
+describe("evaluateGeneratorExpressions", () => {
+  const forCAndCxx = (item: string) => evaluateGeneratorExpressions(item, ["C", "CXX"]);
+
+  test("an item without an expression is itself", () => {
+    expect(forCAndCxx("/src/WTF/wtf/dtoa")).toBe("/src/WTF/wtf/dtoa");
+    expect(forCAndCxx("")).toBe("");
+  });
+
+  test("a value that only the compiles of another language lose", () => {
+    // Source/WTF/wtf/CMakeLists.txt, WTF_PRIVATE_INCLUDE_DIRECTORIES.
+    expect(forCAndCxx("$<$<NOT:$<COMPILE_LANGUAGE:Swift>>:/src/WTF>")).toBe("/src/WTF");
+    expect(forCAndCxx("$<$<NOT:$<COMPILE_LANGUAGE:Swift>>:/src/WTF/wtf>")).toBe("/src/WTF/wtf");
+    expect(evaluateGeneratorExpressions("$<$<NOT:$<COMPILE_LANGUAGE:Swift>>:/src/WTF>", ["Swift"])).toBe("");
+  });
+
+  test("a value that only the compiles of these languages get", () => {
+    expect(forCAndCxx("$<$<COMPILE_LANGUAGE:C,CXX>:-fno-rtti>")).toBe("-fno-rtti");
+    expect(forCAndCxx("$<$<COMPILE_LANGUAGE:Swift>:-parse-as-library>")).toBe("");
+    expect(forCAndCxx("-I$<1:/a>/b$<0:/c>")).toBe("-I/a/b");
+  });
+
+  test("a value that differs between the languages is an error", () => {
+    expect(() => forCAndCxx("$<$<COMPILE_LANGUAGE:CXX>:-std=c++23>")).toThrow(
+      /\$<COMPILE_LANGUAGE:CXX> is not the same for C and CXX/,
+    );
+  });
+
+  test("an expression it does not implement is an error", () => {
+    expect(() => forCAndCxx("$<TARGET_OBJECTS:mimalloc-obj>")).toThrow(
+      /cannot evaluate the generator expression in '\$<TARGET_OBJECTS:mimalloc-obj>': \$<TARGET_OBJECTS:...>/,
+    );
+    expect(() => forCAndCxx("$<$<CONFIG:Debug>:-O3>")).toThrow(/\$<CONFIG:...>/);
+    expect(() => forCAndCxx("$<NOT:maybe>")).toThrow(/\$<NOT:maybe>/);
+    expect(() => forCAndCxx("$<1:unterminated")).toThrow(/no closing '>'/);
   });
 });

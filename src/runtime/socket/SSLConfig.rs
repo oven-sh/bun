@@ -15,6 +15,7 @@ use crate::webcore::blob::store::Data as StoreData;
 
 use bun_http::ssl_config::CertificateList;
 pub(crate) use bun_http::ssl_config::SSLConfig;
+use bun_uws::TlsRole;
 
 // ──────────────────────────────────────────────────────────────────────────
 // ReadFromBlobError
@@ -126,7 +127,7 @@ impl ParsedTls {
     /// For a client, where `tls: {}` means `tls: true`.
     pub(crate) fn or_defaults(self, vm: &VirtualMachine) -> SSLConfig {
         self.0
-            .unwrap_or_else(|| vm.tls_config(Default::default(), false))
+            .unwrap_or_else(|| vm.tls_config(Default::default(), TlsRole::Client))
     }
 
     /// For an API where `tls: {}` means no `tls`.
@@ -138,27 +139,27 @@ impl ParsedTls {
         vm: &VirtualMachine,
         global: &JSGlobalObject,
         value: JSValue,
-        is_server: bool,
+        role: TlsRole,
     ) -> JsResult<Self> {
         let generated = generated::TLSOptions::from_js(global, value)?;
-        Self::from_generated(vm, global, &generated, is_server)
+        Self::from_generated(vm, global, &generated, role)
     }
 
     pub(crate) fn from_generated(
         vm: &VirtualMachine,
         global: &JSGlobalObject,
         generated: &generated::TLSOptions,
-        is_server: bool,
+        role: TlsRole,
     ) -> JsResult<Self> {
-        let given = Self::given(global, generated, is_server)?;
-        Ok(Self(given.map(|given| vm.tls_config(given, is_server))))
+        let given = Self::given(global, generated, role)?;
+        Ok(Self(given.map(|given| vm.tls_config(given, role))))
     }
 
     /// The options without the defaults, for an owner that outlives a change of them.
     pub(crate) fn given(
         global: &JSGlobalObject,
         generated: &generated::TLSOptions,
-        is_server: bool,
+        role: TlsRole,
     ) -> JsResult<Option<bun_http::ssl_config::Builder>> {
         let path = |field, path: &Option<bun_core::String>| {
             (path.as_ref())
@@ -243,7 +244,7 @@ impl ParsedTls {
 
         // `ca: []` trusts nothing. By itself it doesn't turn a server's TLS on.
         if matches!(&generated.ca, generated::TLSOptionsFile::Array(list) if list.is_empty())
-            && (any || !is_server)
+            && (any || role == TlsRole::Client)
         {
             result.ca = Some(CertificateList::new(core::iter::empty()));
             result.requires_custom_request_ctx = true;
@@ -265,8 +266,9 @@ pub(crate) fn http_client_defaults(vm: &VirtualMachine) -> Option<bun_http::ssl_
     {
         return Some(config);
     }
-    let config =
-        bun_http::ssl_config::global_registry::intern(vm.tls_config(Default::default(), false));
+    let config = bun_http::ssl_config::global_registry::intern(
+        vm.tls_config(Default::default(), TlsRole::Client),
+    );
     vm.rare_data()
         .http_client_tls_defaults
         .set(Some(config.clone()));
@@ -278,11 +280,13 @@ pub(crate) fn http_client_defaults(vm: &VirtualMachine) -> Option<bun_http::ssl_
 pub(crate) fn resolve_reject_unauthorized(
     vm: &VirtualMachine,
     cfg: Option<&SSLConfig>,
-    is_server: bool,
+    role: TlsRole,
 ) -> bool {
     match cfg {
-        Some(cfg) => (!is_server || cfg.request_cert != 0) && cfg.reject_unauthorized != 0,
-        None => !is_server && vm.get_tls_reject_unauthorized(),
+        Some(cfg) => {
+            (role == TlsRole::Client || cfg.request_cert != 0) && cfg.reject_unauthorized != 0
+        }
+        None => role == TlsRole::Client && vm.get_tls_reject_unauthorized(),
     }
 }
 

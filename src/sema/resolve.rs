@@ -3,6 +3,7 @@
 
 use crate::hir::ResolutionMode;
 use crate::json::Json;
+use crate::module_format::ModuleFormat;
 use crate::session::{Arena, Session};
 use crate::util::SharedSort;
 use crate::util::{AppendVec, FxHashMap, FxHashSet, ShardedMap};
@@ -88,6 +89,14 @@ impl FileStamp {
     };
 }
 
+/// How the file system compares file names.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CaseSensitivity {
+    #[default]
+    Insensitive,
+    Sensitive,
+}
+
 /// The file system and the parser. The bundler has its own implementation of both.
 pub trait Host: Sync {
     /// Returns the file's contents. As in `bun_ast::Source`, a host that already holds them (the
@@ -139,8 +148,8 @@ pub trait Host: Sync {
         (files, directories)
     }
     /// `UseCaseSensitiveFileNames`
-    fn is_case_sensitive(&self) -> bool {
-        true
+    fn case_sensitivity(&self) -> CaseSensitivity {
+        CaseSensitivity::Sensitive
     }
     /// The language of a file whose name doesn't determine it. Such a file is a source file
     /// whatever it's called. typescript-go's language server gets an open file's language from the
@@ -203,6 +212,12 @@ pub trait Host: Sync {
     /// configuration file says. Only the command line of the person who runs the check can turn this on.
     fn content_mapper_processes(&self) -> Option<&crate::content_mapper::Processes> {
         None
+    }
+    /// True if the extensions of `contentMappers` are registered, as they always are in `tsc`. Without
+    /// `content_mapper_processes` a mapped file is then loaded as an empty file. False for a caller that can't be
+    /// given `--runExternalCode`, like `bun lint`: a `.vue` file keeps the types of `declare module "*.vue"`.
+    fn registers_content_mappers(&self) -> bool {
+        false
     }
     /// `ExtendedConfigCache`, for a host that reads many configuration files. Returns what
     /// `cache_extended_config` stored for the file at `path`.
@@ -274,6 +289,35 @@ pub trait Host: Sync {
     fn io_pool(&self) -> Option<&bun_threading::ThreadPool> {
         None
     }
+}
+
+/// `ModuleResolutionKind`: the values that `GetModuleResolutionKind` returns.
+#[derive(Default, Copy, Clone, PartialEq, Eq, Debug)]
+pub enum ModuleResolutionKind {
+    /// It doesn't support `#/` in the `imports` of a `package.json` (`NodeResolutionFeaturesImportsPatternRoot`).
+    Node16,
+    NodeNext,
+    #[default]
+    Bundler,
+}
+
+impl ModuleResolutionKind {
+    /// `ModuleResolutionKind.String`
+    pub(crate) fn name(self) -> &'static [u8] {
+        match self {
+            ModuleResolutionKind::Node16 => b"Node16",
+            ModuleResolutionKind::NodeNext => b"NodeNext",
+            ModuleResolutionKind::Bundler => b"Bundler",
+        }
+    }
+}
+
+/// The values of `moduleResolution` that TypeScript 7 removed.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum RemovedModuleResolution {
+    Classic,
+    /// `bundler` without `exports`, `imports` and `NodeResolutionFeatures.SelfName`.
+    Node10,
 }
 
 #[derive(Default, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -452,6 +496,27 @@ impl Options {
         self.referenced_source(path).is_some()
     }
 
+    /// `getContentMapperConfigForSource`: the options of the referenced project that has the file at `path` as a source,
+    /// or else these.
+    pub(crate) fn config_for_source(&self, path: &[u8]) -> &Options {
+        self.referenced_source(path).map_or(self, |file| {
+            &self.referenced_options[self.referenced_projects[&file.project] as usize]
+        })
+    }
+
+    /// `isMappedProjectReferenceSource`: true if a content mapper of any referenced project that has the file called
+    /// `name` as a source reads it.
+    fn is_mapped_source_of_referenced_project(&self, name: &[u8]) -> bool {
+        let files = self.project_files.as_ref();
+        let per_project = files.and_then(|it| self.with_path(name, |path| it.sources.get(path)));
+        per_project.into_iter().flatten().any(|file| {
+            let project = self.referenced_projects.get(&file.project);
+            project.is_some_and(|&at| {
+                self.referenced_options[at as usize].is_content_mapped(&file.source)
+            })
+        })
+    }
+
     /// `GetProjectReferenceFromOutputDts(path).Resolved.CompilerOptions()`
     pub fn project_reference_from_output_dts(&self, path: &[u8]) -> Option<&Options> {
         let project = self.referenced_projects[&self.referenced_output_dts(path)?.project];
@@ -473,8 +538,7 @@ impl Options {
             // `sourceToProjectReference`, so the entry is looked up through its source.
             let sources = sources.filter_map(|source| {
                 let file = self.last_referenced(files.sources.get(source)?)?;
-                (to_path(&file.output_dts, self.use_case_sensitive_file_names) == path)
-                    .then_some(file)
+                (to_path(&file.output_dts, self.case_sensitivity) == path).then_some(file)
             });
             sources.max_by_key(|file| self.referenced_projects[&file.project])
         })
@@ -491,10 +555,14 @@ impl Options {
 
     /// Calls `find` with the `tspath.Path` of the file called `name`.
     fn with_path<T>(&self, name: &[u8], find: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
-        if self.use_case_sensitive_file_names {
+        if self.case_sensitivity == CaseSensitivity::Sensitive {
             return find(name);
         }
-        find(&to_path_in(name, false, &mut path_buffer_pool::get()[..]))
+        find(&to_path_in(
+            name,
+            CaseSensitivity::Insensitive,
+            &mut path_buffer_pool::get()[..],
+        ))
     }
 }
 
@@ -517,6 +585,19 @@ pub struct ProjectFiles {
     pub sources: FxHashMap<Vec<u8>, Vec<ProjectFile>>,
     /// By the `tspath.Path` of `OutputDts`: the keys of `sources`.
     pub outputs: FxHashMap<Vec<u8>, Vec<Vec<u8>>>,
+}
+
+impl ProjectFiles {
+    /// What `ParseInputOutputNames` does for each file.
+    pub fn add(&mut self, file: ProjectFile, case_sensitivity: CaseSensitivity) {
+        let path = to_path(&file.source, case_sensitivity).into_owned();
+        if !file.output_dts.is_empty() {
+            let output_path = to_path(&file.output_dts, case_sensitivity).into_owned();
+            let sources = self.outputs.entry(output_path).or_default();
+            sources.push(path.clone());
+        }
+        self.sources.entry(path).or_default().push(file);
+    }
 }
 
 /// `core.ScriptKind`, of source code.
@@ -562,50 +643,90 @@ impl ScriptKind {
     }
 }
 
-/// Which parser's behavior to follow where parsers disagree about the syntax. The default is
-/// `tsc`'s, for a file of a program.
+/// The per-file parser settings of `bun_sema_parser::summarize_as`.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct Dialect {
-    /// Follows TypeScript 5's parser, which typescript-estree runs on, where the native one differs.
-    /// The syntax that TypeScript 7.1 added is still accepted in a TypeScript file.
-    pub typescript_5: bool,
-    /// Parses JavaScript per ECMAScript, with Annex B and JSX, the way acorn and Babel do, where TypeScript's parser
-    /// rejects valid code or parses it differently. Doesn't affect TypeScript files.
-    pub ecmascript: bool,
-    /// Accepts what only Babel accepts, with the plugins that Prettier enables, in JavaScript and in TypeScript.
-    pub babel: bool,
-    /// The file is a script. With `ecmascript`, a JavaScript file is one no matter what's in it.
-    /// Otherwise a file is one unless it has module syntax, whatever its extension.
-    pub script: bool,
-    /// JavaScript can have Flow's types and declarations, parsed the way `flow-parser` does.
-    pub flow: bool,
-    /// Accepts what oxc accepts and ESLint's parsers don't, in JavaScript and in TypeScript:
+pub struct SummaryOptions {
+    pub dialect: Dialect,
+    /// The language, if it differs from what the file name implies.
+    pub script_kind: Option<ScriptKind>,
+    pub experimental_decorators: bool,
+    pub every_file_is_a_module: bool,
+}
+
+/// What the parser does with JSDoc comments.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum JsDocComments {
+    Read,
+    #[default]
+    Ignored,
+}
+
+/// The parser that a [`Dialect`] follows in JavaScript and in TypeScript.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum ParserFamily {
+    #[default]
+    Tsc,
+    /// ESLint's parsers and `flow-parser`.
+    Estree,
+    /// Accepts what only Babel accepts, with the plugins that Prettier enables.
+    Babel,
+    /// Accepts what oxc accepts and ESLint's parsers don't:
     /// `import source x from "a"`, `import.source("a")`, a `\u` escape in a JSX name, and (in
     /// TypeScript too) something between the `<` and the `/` of a closing tag. A file that fails to
     /// parse as a module is parsed as a script if nothing in it makes it a module. There `await` is
     /// a name, and `<!--` and `-->` start comments, even in TypeScript. An expression in a type,
     /// like a computed key, is in the await and yield context of the code around the type.
-    pub oxc: bool,
-    /// With `oxc`: the parser reports whether a name may be declared twice in a scope (`rare::MAY_REDECLARE`). For a
-    /// caller that would otherwise build the file's scopes just for that.
-    pub oxc_names: bool,
+    Oxc {
+        /// The parser reports whether a name may be declared twice in a scope (`rare::MAY_REDECLARE`). For a
+        /// caller that would otherwise build the file's scopes just for that.
+        tracks_names: bool,
+    },
+}
+
+/// Which parser's behavior to follow where parsers disagree about the syntax. The default is
+/// `tsc`'s, for a file of a program.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Dialect {
+    pub family: ParserFamily,
+    /// Parses JavaScript per ECMAScript, with Annex B and JSX, the way acorn and Babel do, where TypeScript's parser
+    /// rejects valid code or parses it differently. Doesn't affect TypeScript files.
+    pub ecmascript: bool,
+    /// The file is a script. With `ecmascript`, a JavaScript file is one no matter what's in it.
+    /// Otherwise a file is one unless it has module syntax, whatever its extension.
+    pub script: bool,
+    /// JavaScript can have Flow's types and declarations, parsed the way `flow-parser` does.
+    pub flow: bool,
     /// Nothing outside the file says whether it's a module or a script, so its syntax decides. It's read as a module. If that
     /// fails or the text has a `<!--`, and the file has no `import`, `export` or `import.meta`, it's read again as a script,
-    /// where `await` is a name and `<!--` starts a comment. Not with `script` or `oxc`.
+    /// where `await` is a name and `<!--` starts a comment. Not with `script` or for oxc.
     pub module_or_script: bool,
 }
 
 impl Dialect {
+    /// Follows TypeScript 5's parser, which typescript-estree runs on, where the native one differs.
+    /// The syntax that TypeScript 7.1 added is still accepted in a TypeScript file.
+    #[inline(always)]
+    pub fn is_typescript_5(self) -> bool {
+        !matches!(self.family, ParserFamily::Tsc)
+    }
+
+    #[inline(always)]
+    pub fn is_babel(self) -> bool {
+        matches!(self.family, ParserFamily::Babel)
+    }
+
+    #[inline(always)]
+    pub fn is_oxc(self) -> bool {
+        matches!(self.family, ParserFamily::Oxc { .. })
+    }
+
     /// `@typescript-eslint/parser`, and Prettier's `typescript`.
     pub const fn typescript_estree(script: bool) -> Dialect {
         Dialect {
-            typescript_5: true,
+            family: ParserFamily::Estree,
             ecmascript: false,
-            babel: false,
             script,
             flow: false,
-            oxc: false,
-            oxc_names: false,
             module_or_script: false,
         }
     }
@@ -621,7 +742,7 @@ impl Dialect {
     /// Prettier's `babel` and `babel-ts`.
     pub const fn babel(script: bool) -> Dialect {
         Dialect {
-            babel: true,
+            family: ParserFamily::Babel,
             ..Dialect::espree(script)
         }
     }
@@ -637,7 +758,7 @@ impl Dialect {
     /// Prettier's `flow`: `flow-parser` itself.
     pub const fn flow_parser(script: bool) -> Dialect {
         Dialect {
-            babel: false,
+            family: ParserFamily::Estree,
             ..Dialect::flow(script)
         }
     }
@@ -834,7 +955,7 @@ pub struct Options {
     /// index in `referenced_options`.
     pub referenced_projects: FxHashMap<u32, u32>,
     /// `UseCaseSensitiveFileNames` of the host that the project was read from.
-    pub use_case_sensitive_file_names: bool,
+    pub case_sensitivity: CaseSensitivity,
     /// The options of the referenced projects.
     pub referenced_options: Vec<Options>,
     /// A later project of a `tsc -b` run reads this one's declaration files, so they're returned in
@@ -884,25 +1005,17 @@ pub struct Options {
     pub target: ScriptTarget,
     /// The effective `module`, specified or defaulted.
     pub module: ModuleKind,
-    /// The effective `moduleResolution` is `node16` or `nodenext`, specified or defaulted.
-    /// Otherwise it is `bundler`.
-    pub resolves_like_node: bool,
+    /// The effective `moduleResolution`, specified or defaulted.
+    pub module_resolution: ModuleResolutionKind,
     /// What an `import` names is found as `bun run` finds it, which adds an extension and takes the index file of a directory under every `moduleResolution`.
     pub imports_need_no_extension: bool,
-    /// The effective `moduleResolution` is `node16`, which doesn't support `#/` in the `imports`
-    /// of a `package.json` (`NodeResolutionFeaturesImportsPatternRoot`). `nodenext` and `bundler`
-    /// do.
-    pub resolves_like_node16: bool,
     /// `ModuleResolution` is `GetModuleResolutionKind()`: it is specified, and still supported.
     pub specifies_module_resolution: bool,
     /// `baseUrl`, only with `INSTALLED_VERSION` below 7. A non-relative name is looked up there
     /// first, and `paths` are relative to it. Empty if unspecified.
     pub base_url: Vec<u8>,
-    /// `moduleResolution` is `classic`, only with `INSTALLED_VERSION` below 7.
-    pub is_classic: bool,
-    /// `moduleResolution` is `node10`, only with `INSTALLED_VERSION` below 7: no
-    /// `NodeResolutionFeatures.SelfName`.
-    pub forbids_self_name_references: bool,
+    /// Only with `INSTALLED_VERSION` below 7.
+    pub removed_module_resolution: Option<RemovedModuleResolution>,
     /// `allowSyntheticDefaultImports` is off, only with `INSTALLED_VERSION` below 7.
     pub forbids_synthetic_default_imports: bool,
     /// `GetEmitModuleDetectionKind`: the effective `moduleDetection`, specified or defaulted.
@@ -975,8 +1088,8 @@ pub struct Options {
     pub jsx_factory: Vec<u8>,
     pub jsx_fragment_factory: Vec<u8>,
     pub react_namespace: Vec<u8>,
-    /// `ParsedOptions.ContentMappers`: the entries of `contentMappers` that are in use. Empty unless the host allows
-    /// content mappers to run.
+    /// `ParsedOptions.ContentMappers`: the entries of `contentMappers` that are in use. Empty unless
+    /// `Host::registers_content_mappers`.
     pub content_mappers: Vec<crate::content_mapper::Mapper>,
     /// `ContentMapperExtensionRewrites`
     pub content_mapper_extension_rewrites: Vec<crate::content_mapper::ExtensionRewrite>,
@@ -1025,20 +1138,26 @@ impl Options {
             .collect()
     }
 
+    /// The effective `moduleResolution` is `node16` or `nodenext`.
+    #[inline]
+    pub fn resolves_like_node(&self) -> bool {
+        self.module_resolution != ModuleResolutionKind::Bundler
+    }
+
     /// `NodeResolutionFeaturesExports` in `newResolutionState`: the `exports` of a `package.json`
     /// are honored. Only bundler resolution consults the option (`getNodeResolutionFeatures`).
     fn has_exports_feature(&self) -> bool {
-        self.resolves_like_node || self.resolve_package_json_exports
+        self.resolves_like_node() || self.resolve_package_json_exports
     }
 
     /// `NodeResolutionFeaturesImports`, likewise.
     fn has_imports_feature(&self) -> bool {
-        self.resolves_like_node || self.resolve_package_json_imports
+        self.resolves_like_node() || self.resolve_package_json_imports
     }
 
     /// `importSyntaxAffectsModuleResolution`
     pub fn import_syntax_affects_module_resolution(&self) -> bool {
-        self.resolves_like_node
+        self.resolves_like_node()
             || self.resolve_package_json_exports
             || self.resolve_package_json_imports
     }
@@ -1258,46 +1377,38 @@ impl Options {
         // `GetModuleResolutionKind`: an unspecified value, or a value that is no longer supported,
         // is derived from `module`.
         let resolution = lower(b"moduleresolution").or_else(|| lower(b"moduleResolution"));
-        options.resolves_like_node = match resolution.as_deref() {
-            Some(b"node16" | b"nodenext") => true,
-            Some(b"bundler") => false,
-            _ => options.module.is_node(),
-        };
-        options.resolves_like_node16 = match resolution.as_deref() {
-            Some(b"node16") => true,
-            Some(b"nodenext" | b"bundler") => false,
-            _ => matches!(
-                options.module,
-                ModuleKind::Node16 | ModuleKind::Node18 | ModuleKind::Node20
-            ),
+        options.module_resolution = match resolution.as_deref() {
+            Some(b"node16") => ModuleResolutionKind::Node16,
+            Some(b"nodenext") => ModuleResolutionKind::NodeNext,
+            Some(b"bundler") => ModuleResolutionKind::Bundler,
+            _ if options.module == ModuleKind::NodeNext => ModuleResolutionKind::NodeNext,
+            _ if options.module.is_node() => ModuleResolutionKind::Node16,
+            _ => ModuleResolutionKind::Bundler,
         };
         options.specifies_module_resolution = matches!(
             resolution.as_deref(),
             Some(b"node16" | b"nodenext" | b"bundler")
         );
-        let like_node = options.resolves_like_node;
-        // `getEmitModuleResolutionKind` of TypeScript 5 and 6. `Some` if it's one of the two kinds
-        // that 7 removed: true for `classic`, false for `node10`. `node10` is `bundler` without
-        // `exports` and `imports`.
+        let like_node = options.resolves_like_node();
+        // `getEmitModuleResolutionKind` of TypeScript 5 and 6.
         let old = match resolution.as_deref() {
             _ if !before_7 => None,
             Some(b"node16" | b"nodenext" | b"bundler") => None,
-            Some(b"node" | b"node10") => Some(false),
-            Some(b"classic") => Some(true),
+            Some(b"node" | b"node10") => Some(RemovedModuleResolution::Node10),
+            Some(b"classic") => Some(RemovedModuleResolution::Classic),
             _ if matches!(
                 options.module,
                 ModuleKind::Amd | ModuleKind::Umd | ModuleKind::System
             ) =>
             {
-                Some(true)
+                Some(RemovedModuleResolution::Classic)
             }
             _ if !before_6 => None,
-            _ if options.module == ModuleKind::CommonJs => Some(false),
+            _ if options.module == ModuleKind::CommonJs => Some(RemovedModuleResolution::Node10),
             _ if like_node || options.module == ModuleKind::Preserve => None,
-            _ => Some(true),
+            _ => Some(RemovedModuleResolution::Classic),
         };
-        options.is_classic = old == Some(true);
-        options.forbids_self_name_references = old == Some(false);
+        options.removed_module_resolution = old;
         // `IsTrueOrUnknown`
         let is_not_off = |name: &[u8]| specified(name) != Some(false) && old.is_none();
         options.resolve_package_json_exports = is_not_off(b"resolvePackageJsonExports");
@@ -1478,20 +1589,20 @@ pub(crate) fn path_is_relative(path: &[u8]) -> bool {
 
 /// `tspath.ToPath` of an absolute, normalized file name (`GetCanonicalFileName`). It identifies the
 /// file however its name is spelled.
-pub fn to_path(file_name: &[u8], is_case_sensitive: bool) -> Cow<'_, [u8]> {
-    match is_case_sensitive {
-        true => Cow::Borrowed(file_name),
-        false => Cow::Owned(to_file_name_lower_case(file_name)),
+pub fn to_path(file_name: &[u8], case_sensitivity: CaseSensitivity) -> Cow<'_, [u8]> {
+    match case_sensitivity {
+        CaseSensitivity::Sensitive => Cow::Borrowed(file_name),
+        CaseSensitivity::Insensitive => Cow::Owned(to_file_name_lower_case(file_name)),
     }
 }
 
 /// `to_path`, written to `buffer` if it fits.
 pub fn to_path_in<'a>(
     file_name: &'a [u8],
-    is_case_sensitive: bool,
+    case_sensitivity: CaseSensitivity,
     buffer: &'a mut [u8],
 ) -> Cow<'a, [u8]> {
-    if is_case_sensitive {
+    if case_sensitivity == CaseSensitivity::Sensitive {
         Cow::Borrowed(file_name)
     } else if file_name.is_ascii() && file_name.len() <= buffer.len() {
         Cow::Borrowed(strings::copy_lowercase_if_needed(file_name, buffer))
@@ -1502,12 +1613,16 @@ pub fn to_path_in<'a>(
 
 /// The `Path` of the file called `file_name`. `text` is its `tspath.Path`, which identifies it and
 /// is the key in file tables. `pretty` is `FileName()`, the name as it's spelled.
-pub fn file_path<'s>(file_name: &'s [u8], is_case_sensitive: bool, arena: &'s Arena) -> Path<'s> {
-    if is_case_sensitive {
+pub fn file_path<'s>(
+    file_name: &'s [u8],
+    case_sensitivity: CaseSensitivity,
+    arena: &'s Arena,
+) -> Path<'s> {
+    if case_sensitivity == CaseSensitivity::Sensitive {
         return Path::init(file_name);
     }
     let mut buffer = path_buffer_pool::get();
-    let text = to_path_in(file_name, false, &mut buffer[..]);
+    let text = to_path_in(file_name, CaseSensitivity::Insensitive, &mut buffer[..]);
     match std::ptr::eq(text.as_ptr(), file_name.as_ptr()) {
         true => Path::init(file_name),
         false => Path::init_with_pretty(arena.alloc_slice_copy(&text), file_name),
@@ -1516,9 +1631,9 @@ pub fn file_path<'s>(file_name: &'s [u8], is_case_sensitive: bool, arena: &'s Ar
 
 /// True if two file names have the same `tspath.Path`.
 #[inline(never)]
-pub fn is_same_path(a: &[u8], b: &[u8], is_case_sensitive: bool) -> bool {
+pub fn is_same_path(a: &[u8], b: &[u8], case_sensitivity: CaseSensitivity) -> bool {
     a == b
-        || !is_case_sensitive
+        || case_sensitivity == CaseSensitivity::Insensitive
             && match a.is_ascii() && b.is_ascii() {
                 true => strings::eql_case_insensitive_ascii_check_length(a, b),
                 false => to_file_name_lower_case(a) == to_file_name_lower_case(b),
@@ -1566,16 +1681,25 @@ pub struct AsRequire<'a> {
     pub module_directories: &'a [&'a [u8]],
     /// Absolute directories to search for a package after those.
     pub paths: &'a [&'a [u8]],
-    /// Like eslint-import-resolver-typescript: `compilerOptions.paths` are tried before any of
-    /// these, and a package's `exports` are honored.
-    pub through_paths: bool,
-    /// Like oxc-resolver under oxlint: the condition `import` matches and `types` doesn't, `a.js` also finds `a.ts`,
-    /// `a/` is a directory, and a package's entry is its `module` or its `main`, or its `index` if those resolve to
-    /// nothing. If a package has `exports`, nothing else is tried, in that package or in one further up. `imports` and
-    /// the name of the file's own package are honored.
-    pub as_import: bool,
-    /// `baseUrl`, absolute: where oxc-resolver looks after `paths`, before any package.
-    pub base_url: Option<&'a [u8]>,
+    pub like: LinterResolver<'a>,
+}
+
+/// The resolver that [`Resolver::resolve_as_require`] follows.
+#[derive(Copy, Clone)]
+pub enum LinterResolver<'a> {
+    /// eslint-import-resolver-node
+    EslintNode,
+    /// eslint-import-resolver-typescript: `compilerOptions.paths` are tried before any directory, and a package's
+    /// `exports` are honored.
+    EslintTypeScript,
+    /// oxc-resolver under oxlint: as `EslintTypeScript`, but the condition `import` matches and `types` doesn't, `a.js`
+    /// also finds `a.ts`, `a/` is a directory, and a package's entry is its `module` or its `main`, or its `index` if
+    /// those resolve to nothing. If a package has `exports`, nothing else is tried, in that package or in one further
+    /// up. `imports` and the name of the file's own package are honored.
+    Oxc {
+        /// `baseUrl`, absolute: where it looks after `paths`, before any package.
+        base_url: Option<&'a [u8]>,
+    },
 }
 
 /// `ForEachAncestorDirectory`: `dir`, then each of its ancestor directories up to the root.
@@ -2000,6 +2124,14 @@ struct Package<'h> {
     peer_dependencies: std::sync::OnceLock<&'h [u8]>,
 }
 
+/// The `package.json` that applies to a directory.
+#[derive(Copy, Clone)]
+enum PackageOf<'a, 'h> {
+    Directory(&'a Package<'h>),
+    /// Only its `typesVersions` apply.
+    Enclosing(&'a Package<'h>),
+}
+
 /// `InferredTypesContainingFile`: the name of the file that the entries of `compilerOptions.types`
 /// are resolved from, in the directory of the project.
 pub const INFERRED_TYPES_CONTAINING_FILE: &[u8] = b"__inferred type names__.ts";
@@ -2063,10 +2195,10 @@ struct Outcome<'a> {
     found_package: Cell<bool>,
     /// `IsExternalLibraryImport`
     is_external: Cell<bool>,
-    /// With [`Look::as_require`]: a package's `main` resolves to nothing. `resolve` throws in that
+    /// For [`Resolver::resolve_as_require`]: a package's `main` resolves to nothing. `resolve` throws in that
     /// case, so the search ends.
     is_blocked: Cell<bool>,
-    /// With [`Look::as_require`]: the extensions to try appending to a name.
+    /// For [`Resolver::resolve_as_require`]: the extensions to try appending to a name.
     require_extensions: &'a [&'a [u8]],
     /// `resolved.packageId`, stored as `getPackageId`'s inputs: the `packageInfo`'s
     /// `PackageDirectory` and `resolved.path`, both before symlinks are resolved. `None`: it's
@@ -2082,15 +2214,40 @@ struct Outcome<'a> {
     unclaimed_candidate: RefCell<Option<Vec<u8>>>,
 }
 
+/// The first of the conditions that `GetConditions` returns.
+#[derive(Copy, Clone)]
+enum ModeCondition {
+    Import,
+    Require,
+}
+
+impl ModeCondition {
+    fn name(self) -> &'static [u8] {
+        match self {
+            ModeCondition::Import => b"import",
+            ModeCondition::Require => b"require",
+        }
+    }
+}
+
+/// Whose rules a lookup follows.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Rules {
+    TypeScript,
+    /// The `resolve` 2.0 package under eslint-import-resolver-node: see [`Resolver::resolve_as_require`].
+    Resolve,
+    /// [`LinterResolver::Oxc`]
+    Oxc,
+}
+
 /// `resolutionState`: the parameters of a lookup.
 #[derive(Copy, Clone)]
 struct Look<'a> {
     tracer: Option<&'a Tracer>,
-    /// `esmMode`: Node's rules for `import`. No extension is added, and a directory doesn't
+    /// `esmMode`. `Esm`: Node's rules for `import`. No extension is added, and a directory doesn't
     /// resolve.
-    esm: bool,
-    /// The condition `import` matches. Otherwise `require` matches.
-    import: bool,
+    mode: ModuleFormat,
+    condition: ModeCondition,
     /// `extensionsTypeScript`: `.ts`, `.tsx`, `.mts` and `.cts` files that aren't declaration files.
     typescript: bool,
     /// `extensionsDeclaration`: `.d.ts`, `.d.mts`, `.d.cts` and `.d.*.ts` files.
@@ -2119,11 +2276,7 @@ struct Look<'a> {
     /// `shouldResolveSymlink`, as far as the name that's being resolved decides it: symlinks are followed, and the name
     /// isn't a path. A file that such a name resolves to in a `node_modules` is loaded under its real path.
     resolves_symlinks: bool,
-    /// Follows the rules of the `resolve` 2.0 package under eslint-import-resolver-node instead of
-    /// TypeScript's: see [`Resolver::resolve_as_require`].
-    as_require: bool,
-    /// [`AsRequire::as_import`]
-    as_import: bool,
+    rules: Rules,
 }
 
 impl Look<'_> {
@@ -2231,8 +2384,16 @@ enum IsPattern {
     Yes,
 }
 
+/// What kind of name is resolved.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum RequestedName {
+    /// The name in a `/// <reference types>`, which only resolves to declaration files.
+    TypeReference,
+    ModuleSpecifier,
+}
+
 /// `isImports`: a target is from the `imports` of a `package.json`, not from its `exports`.
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum IsImports {
     No,
     Yes,
@@ -2300,14 +2461,21 @@ struct SmallMemo<K, V> {
     values: AppendVec<V>,
 }
 
+/// Which `Memo` to make.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MemoKind {
+    Sharded,
+    Small,
+}
+
 impl<K: std::hash::Hash + Eq, V> Memo<K, V> {
-    fn new(is_small: bool) -> Memo<K, V> {
-        match is_small {
-            true => Memo::Small(Box::new(SmallMemo {
+    fn new(kind: MemoKind) -> Memo<K, V> {
+        match kind {
+            MemoKind::Small => Memo::Small(Box::new(SmallMemo {
                 index_by_key: Default::default(),
                 values: AppendVec::new(),
             })),
-            false => Memo::Sharded(ShardedMap::default()),
+            MemoKind::Sharded => Memo::Sharded(ShardedMap::default()),
         }
     }
 
@@ -2375,13 +2543,13 @@ struct Caches<'h> {
 }
 
 impl Caches<'_> {
-    fn new(are_small: bool) -> Self {
+    fn new(memo_kind: MemoKind) -> Self {
         Caches {
-            packages: Memo::new(are_small),
-            dirs: Memo::new(are_small),
-            files: Memo::new(are_small),
-            resolved: Memo::new(are_small),
-            linked_packages: Memo::new(are_small),
+            packages: Memo::new(memo_kind),
+            dirs: Memo::new(memo_kind),
+            files: Memo::new(memo_kind),
+            resolved: Memo::new(memo_kind),
+            linked_packages: Memo::new(memo_kind),
             manifest_texts: None,
         }
     }
@@ -2396,9 +2564,8 @@ pub struct Resolver<'h> {
     /// Shared with its `redirected` resolvers if they see the same files on disk. The empty maps
     /// are five times 256 shards, and a project in a monorepo references hundreds of projects.
     caches: std::sync::Arc<Caches<'h>>,
-    /// `resolutionState.diagnostics` of all lookups, each as (true if it's about `imports`, the
-    /// entry, the `package.json`).
-    ambiguous_roots: bun_threading::Guarded<Vec<(bool, &'h [u8], &'h [u8]), &'h Session>>,
+    /// `resolutionState.diagnostics` of all lookups, each with the entry and the `package.json`.
+    ambiguous_roots: bun_threading::Guarded<Vec<(IsImports, &'h [u8], &'h [u8]), &'h Session>>,
     /// `OriginalPath` and `ResolvedFileName` of each file found through a symlink. Only recorded
     /// when declaration files are emitted.
     links: bun_threading::Guarded<Vec<(&'h [u8], &'h [u8]), &'h Session>>,
@@ -2410,6 +2577,38 @@ pub struct Resolver<'h> {
     redirect: u32,
     /// `Some` in a compile build: what the code question needs. See `code.rs`.
     code: Option<Box<CodeState<'h>>>,
+    /// The same in a resolver and its `redirected` resolvers.
+    content_mappers: ContentMapperResolution<'h>,
+}
+
+/// `module.ContentMapperResolution`
+#[derive(Clone)]
+struct ContentMapperResolution<'h> {
+    /// The options of the program, which have its `ProjectReferenceSources`.
+    program: &'h Options,
+    /// `allContentMapperExtensions`
+    all_extensions: Vec<&'h [u8]>,
+}
+
+impl<'h> ContentMapperResolution<'h> {
+    fn new(program: &'h Options) -> Self {
+        let mut all_extensions = Vec::new();
+        for extension in program.all_content_mapper_extensions() {
+            if !all_extensions.contains(&extension) {
+                all_extensions.push(extension);
+            }
+        }
+        ContentMapperResolution {
+            program,
+            all_extensions,
+        }
+    }
+
+    /// The longest of `all_extensions` that `path` ends with. Empty if there's none.
+    fn longest_extension<'p>(&self, path: &'p [u8]) -> &'p [u8] {
+        let extensions = self.all_extensions.iter().copied();
+        crate::content_mapper::longest_extension(path, extensions, CaseSensitivity::Sensitive)
+    }
 }
 
 /// `guessDirectorySymlinkFromFilePaths`: the real path of the symlinked directory and the path of the symlink,
@@ -2417,21 +2616,21 @@ pub struct Resolver<'h> {
 fn guess_directory_link(
     real: &[u8],
     link: &[u8],
-    is_case_sensitive: bool,
+    case_sensitivity: CaseSensitivity,
 ) -> Option<(Vec<u8>, Vec<u8>)> {
     let mut a: Vec<&[u8]> = strings::split(real, b"/").collect();
     let mut b: Vec<&[u8]> = strings::split(link, b"/").collect();
     // `isNodeModulesOrScopedPackageDirectory`: the symlink is an entry of such a directory, not the
     // directory itself.
     let is_node_modules_or_scope = |name: &[u8]| {
-        is_same_path(name, b"node_modules", is_case_sensitive) || name.starts_with(b"@")
+        is_same_path(name, b"node_modules", case_sensitivity) || name.starts_with(b"@")
     };
     let mut is_directory = false;
     while a.len() >= 2
         && b.len() >= 2
         && !is_node_modules_or_scope(a[a.len() - 2])
         && !is_node_modules_or_scope(b[b.len() - 2])
-        && is_same_path(a[a.len() - 1], b[b.len() - 1], is_case_sensitive)
+        && is_same_path(a[a.len() - 1], b[b.len() - 1], case_sensitivity)
     {
         a.pop();
         b.pop();
@@ -2446,24 +2645,24 @@ struct KnownSymlinks {
     directories: FxHashSet<Vec<u8>>,
     /// `directoriesByRealpath`: `Real` of each directory, with a symlink to it.
     directories_by_realpath: Vec<(Vec<u8>, Vec<u8>)>,
-    is_case_sensitive: bool,
+    case_sensitivity: CaseSensitivity,
 }
 
 impl KnownSymlinks {
     /// `HasDirectory`
     fn has_directory(&self, symlink: &[u8]) -> bool {
         self.directories
-            .contains(&*to_path(symlink, self.is_case_sensitive))
+            .contains(&*to_path(symlink, self.case_sensitivity))
     }
 
     /// `ProcessResolution`, `SetDirectory`. Both paths are absolute and normalized.
     fn process_resolution(&mut self, original_path: &[u8], resolved_file_name: &[u8]) {
-        let is_case_sensitive = self.is_case_sensitive;
-        let Some(pair) = guess_directory_link(resolved_file_name, original_path, is_case_sensitive)
+        let case_sensitivity = self.case_sensitivity;
+        let Some(pair) = guess_directory_link(resolved_file_name, original_path, case_sensitivity)
         else {
             return;
         };
-        let symlink_path = to_path(&pair.1, is_case_sensitive).into_owned();
+        let symlink_path = to_path(&pair.1, case_sensitivity).into_owned();
         // `ContainsIgnoredPath`
         let is_ignored = [b"/node_modules/.".as_slice(), b"/.git", b".#"]
             .iter()
@@ -2479,7 +2678,7 @@ impl KnownSymlinks {
 pub fn get_relative_path_from_directory(
     from_directory: &[u8],
     to: &[u8],
-    is_case_sensitive: bool,
+    case_sensitivity: CaseSensitivity,
 ) -> Vec<u8> {
     let (from_directory, to) = (displayed_path(from_directory), displayed_path(to));
     // `GetPathComponentsRelativeTo`
@@ -2488,7 +2687,8 @@ pub fn get_relative_path_from_directory(
     let start = (from_components.iter().zip(&to_components).enumerate())
         .take_while(|&(at, (from, to))| {
             from == to
-                || (at == 0 || !is_case_sensitive) && equate_string_case_insensitive(from, to)
+                || (at == 0 || case_sensitivity == CaseSensitivity::Insensitive)
+                    && equate_string_case_insensitive(from, to)
         })
         .count();
     if start == 0 {
@@ -2504,7 +2704,7 @@ pub fn get_relative_path_from_directory(
 /// `UseCaseSensitiveFileNames`. `None`: the file is emitted next to the source.
 pub fn output_declaration_file_name(
     source: &[u8],
-    output: Option<(&[u8], &[u8], bool)>,
+    output: Option<(&[u8], &[u8], CaseSensitivity)>,
 ) -> Option<Vec<u8>> {
     if is_declaration_file_name(source) {
         return None;
@@ -2520,9 +2720,9 @@ pub fn output_declaration_file_name(
     match output {
         None => Some([stem, extension].concat()),
         // `getOutputPathWithoutChangingExtension`
-        Some((output_dir, common_source_directory, is_case_sensitive)) => {
+        Some((output_dir, common_source_directory, case_sensitivity)) => {
             let relative =
-                get_relative_path_from_directory(common_source_directory, stem, is_case_sensitive);
+                get_relative_path_from_directory(common_source_directory, stem, case_sensitivity);
             let mut path = join(output_dir, &relative);
             path.extend_from_slice(extension);
             Some(path)
@@ -2765,14 +2965,14 @@ pub fn is_javascript(path: &[u8]) -> bool {
 
 impl<'h> Resolver<'h> {
     pub fn new(session: &'h Session, host: &'h dyn Host, options: &'h Options) -> Self {
-        Self::with_tables(session, host, options, false)
+        Self::with_tables(session, host, options, MemoKind::Sharded)
     }
 
     fn with_tables(
         session: &'h Session,
         host: &'h dyn Host,
         options: &'h Options,
-        are_small: bool,
+        memo_kind: MemoKind,
     ) -> Self {
         let redirected = options
             .referenced_options
@@ -2782,13 +2982,14 @@ impl<'h> Resolver<'h> {
             session,
             host,
             options,
-            caches: std::sync::Arc::new(Caches::new(are_small)),
+            caches: std::sync::Arc::new(Caches::new(memo_kind)),
             ambiguous_roots: bun_threading::Guarded::new(Vec::new_in(session)),
             links: bun_threading::Guarded::new(Vec::new_in(session)),
             // Not in an arena, so a resolver that stores nothing never creates one.
             redirected: redirected.collect(),
             redirect: 0,
             code: None,
+            content_mappers: ContentMapperResolution::new(options),
         }
     }
 
@@ -2837,13 +3038,14 @@ impl<'h> Resolver<'h> {
             // See `is_dir`.
             caches: match self.options.referenced_outputs.is_empty() {
                 true => std::sync::Arc::clone(&self.caches),
-                false => std::sync::Arc::new(Caches::new(false)),
+                false => std::sync::Arc::new(Caches::new(MemoKind::Sharded)),
             },
             ambiguous_roots: bun_threading::Guarded::new(Vec::new_in(self.session)),
             links: bun_threading::Guarded::new(Vec::new_in(self.session)),
             redirected: Vec::new(),
             redirect: 1 + project as u32,
             code: None,
+            content_mappers: self.content_mappers.clone(),
         });
         (redirected, source)
     }
@@ -2860,7 +3062,7 @@ impl<'h> Resolver<'h> {
         let real = self.real_path(file_name, look);
         // `ComparePaths`. A real path that differs only in case doesn't count: the name stays as
         // written, which the program reports.
-        let is_real = is_same_path(&real, file_name, self.host.is_case_sensitive());
+        let is_real = is_same_path(&real, file_name, self.host.case_sensitivity());
         (!is_real).then_some(real)
     }
 
@@ -2883,7 +3085,11 @@ impl<'h> Resolver<'h> {
         let outcome = Outcome::default();
         let look = Look {
             resolve_package_directory_only: true,
-            ..self.look(ResolutionMode::Require, true, &outcome)
+            ..self.look(
+                ResolutionMode::Require,
+                RequestedName::ModuleSpecifier,
+                &outcome,
+            )
         };
         // A name that is a path names the directory itself, which is never searched for in `node_modules`.
         if is_relative(module_name) {
@@ -2921,7 +3127,7 @@ impl<'h> Resolver<'h> {
         let mut known_symlinks = KnownSymlinks {
             directories: FxHashSet::default(),
             directories_by_realpath: Vec::new(),
-            is_case_sensitive: self.host.is_case_sensitive(),
+            case_sensitivity: self.host.case_sensitivity(),
         };
         // The imports of a file of a referenced project are resolved by the resolver of that project.
         let mut links: Vec<(&[u8], &[u8])> = self.links.lock().to_vec();
@@ -3134,16 +3340,12 @@ impl<'h> Resolver<'h> {
         tracer: Option<&Tracer>,
         outcome: &Outcome,
     ) -> Option<ResolvedModule<'h>> {
-        let look = self.look(mode, true, outcome);
+        let look = self.look(mode, RequestedName::ModuleSpecifier, outcome);
         let look = Look { tracer, ..look };
         look.trace(6086, &[Arg::Bytes(spec), Arg::Path(from)]);
         self.trace_resolution_using_project_reference(look);
         let options = self.options;
-        let kind: &[u8] = match (options.resolves_like_node, options.resolves_like_node16) {
-            (false, _) => b"Bundler",
-            (true, true) => b"Node16",
-            (true, false) => b"NodeNext",
-        };
+        let kind = options.module_resolution.name();
         let is_specified = options.specifies_module_resolution;
         look.trace(if is_specified { 6087 } else { 6088 }, &[Arg::Bytes(kind)]);
         let found = self.resolve_node_like(spec, from, look);
@@ -3248,15 +3450,17 @@ impl<'h> Resolver<'h> {
     ) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
         if look.tracer.is_some() {
             // `GetConditions`
-            let by_mode: &[u8] = if look.import { b"import" } else { b"require" };
-            let mut conditions: Vec<&[u8]> = vec![by_mode, b"types"];
-            if self.options.resolves_like_node || look.all_features {
+            let mut conditions: Vec<&[u8]> = vec![look.condition.name(), b"types"];
+            if self.options.resolves_like_node() || look.all_features {
                 conditions.push(b"node");
             }
             conditions.extend(self.options.custom_conditions.iter().map(Vec::as_slice));
             let quoted = conditions.iter().map(|it| [b"'", *it, b"'"].concat());
             let quoted: Vec<Vec<u8>> = quoted.collect();
-            let mode: &[u8] = if look.esm { b"ESM" } else { b"CJS" };
+            let mode: &[u8] = match look.mode {
+                ModuleFormat::Esm => b"ESM",
+                ModuleFormat::CommonJs => b"CJS",
+            };
             let conditions = quoted.join(&b", "[..]);
             look.trace(6402, &[Arg::Bytes(mode), Arg::Bytes(&conditions)]);
         }
@@ -3295,37 +3499,46 @@ impl<'h> Resolver<'h> {
         Some((path, types.filter(|_| outcome.is_external.get())))
     }
 
-    /// `newResolutionState`. `is_module`: the name is a module specifier. Otherwise it's the name
-    /// in a `/// <reference types>`, which only resolves to declaration files.
+    /// `newResolutionState`
     fn look<'a>(
         &self,
         mode: ResolutionMode,
-        is_module: bool,
+        requested: RequestedName,
         outcome: &'a Outcome<'a>,
     ) -> Look<'a> {
-        let like_node = self.options.resolves_like_node;
+        let like_node = self.options.resolves_like_node();
         Look {
             tracer: None,
-            esm: like_node
-                && mode == ResolutionMode::Import
-                && !self.options.imports_need_no_extension,
+            mode: match mode {
+                ResolutionMode::Import if like_node && !self.options.imports_need_no_extension => {
+                    ModuleFormat::Esm
+                }
+                ResolutionMode::Import | ResolutionMode::Require | ResolutionMode::None => {
+                    ModuleFormat::CommonJs
+                }
+            },
             // `GetConditions`: under bundler resolution, a mode that isn't explicitly `require` is
             // `import`.
-            import: mode == ResolutionMode::Import || mode == ResolutionMode::None && !like_node,
-            typescript: is_module,
+            condition: match mode {
+                ResolutionMode::None if !like_node => ModeCondition::Import,
+                ResolutionMode::Import => ModeCondition::Import,
+                ResolutionMode::None | ResolutionMode::Require => ModeCondition::Require,
+            },
+            typescript: requested == RequestedName::ModuleSpecifier,
             declarations: true,
-            js: is_module,
-            json: is_module && self.options.resolve_json_module,
-            resolves_typescript: is_module,
+            js: requested == RequestedName::ModuleSpecifier,
+            json: requested == RequestedName::ModuleSpecifier && self.options.resolve_json_module,
+            resolves_typescript: requested == RequestedName::ModuleSpecifier,
             is_config_lookup: false,
             ending_from_config: false,
             outcome,
             ignores_exports: false,
-            all_features: self.options.forbids_self_name_references && mode != ResolutionMode::None,
+            all_features: self.options.removed_module_resolution
+                == Some(RemovedModuleResolution::Node10)
+                && mode != ResolutionMode::None,
             resolve_package_directory_only: false,
             resolves_symlinks: false,
-            as_require: false,
-            as_import: false,
+            rules: Rules::TypeScript,
         }
     }
 
@@ -3348,17 +3561,27 @@ impl<'h> Resolver<'h> {
             require_extensions: how.extensions,
             ..Outcome::default()
         };
+        let (rules, condition) = match how.like {
+            LinterResolver::EslintNode | LinterResolver::EslintTypeScript => {
+                (Rules::Resolve, ModeCondition::Require)
+            }
+            LinterResolver::Oxc { .. } => (Rules::Oxc, ModeCondition::Import),
+        };
+        let through_paths = !matches!(how.like, LinterResolver::EslintNode);
         let look = Look {
-            esm: false,
-            import: how.as_import,
+            mode: ModuleFormat::CommonJs,
+            condition,
             // This also skips the lookup in `@types`.
             typescript: false,
             declarations: false,
-            ignores_exports: !how.through_paths,
+            ignores_exports: !through_paths,
             all_features: false,
-            as_require: true,
-            as_import: how.as_import,
-            ..self.look(ResolutionMode::Require, true, &outcome)
+            rules,
+            ..self.look(
+                ResolutionMode::Require,
+                RequestedName::ModuleSpecifier,
+                &outcome,
+            )
         };
         let from_dir = parent_directory(from);
         match is_relative(spec) {
@@ -3374,17 +3597,15 @@ impl<'h> Resolver<'h> {
             // `node:fs`
             false if strings::contains_char(spec, b':') => None,
             false => {
-                if how.through_paths
-                    && let Some(found) = self.through_paths(spec, look)
-                {
+                if through_paths && let Some(found) = self.through_paths(spec, look) {
                     return Some((found, None));
                 }
-                if let Some(base_url) = how.base_url
-                    && let Some(found) = self.file_or_directory(&join(base_url, spec), look)
-                {
-                    return Some((found, None));
-                }
-                if how.as_import {
+                if let LinterResolver::Oxc { base_url } = how.like {
+                    if let Some(base_url) = base_url
+                        && let Some(found) = self.file_or_directory(&join(base_url, spec), look)
+                    {
+                        return Some((found, None));
+                    }
                     let own = match spec.starts_with(b"#") {
                         true => self.package_imports(spec, from_dir, look),
                         false => Found::No,
@@ -3440,15 +3661,17 @@ impl<'h> Resolver<'h> {
         // `tryLoadModuleUsingBaseUrl`
         if !self.options.base_url.is_empty() && !is_relative(spec) {
             let candidate = resolve_path(&self.options.base_url, spec);
-            let found = match self.options.is_classic {
-                true => self.file(&candidate, look),
-                false => self.file_or_directory(&candidate, look),
+            let found = match self.options.removed_module_resolution {
+                Some(RemovedModuleResolution::Classic) => self.file(&candidate, look),
+                Some(RemovedModuleResolution::Node10) | None => {
+                    self.file_or_directory(&candidate, look)
+                }
             };
             if let Some(found) = found {
                 return Some(real(found));
             }
         }
-        if self.options.is_classic {
+        if self.options.removed_module_resolution == Some(RemovedModuleResolution::Classic) {
             return self.classic(spec, from_dir, look).map(real);
         }
         if is_relative(spec) {
@@ -3463,7 +3686,8 @@ impl<'h> Resolver<'h> {
             found = self.package_imports(spec, from_dir, look);
         }
         if let Found::No = found
-            && (look.all_features || !self.options.forbids_self_name_references)
+            && (look.all_features
+                || self.options.removed_module_resolution != Some(RemovedModuleResolution::Node10))
         {
             found = self.self_name(spec, from_dir, look);
         }
@@ -3570,7 +3794,7 @@ impl<'h> Resolver<'h> {
     /// (`PackageJsonDirectory`), if it exists and yields no `PackageJsonType`.
     pub fn package_json_without_type(&self, path: &[u8]) -> Option<Vec<u8>> {
         let (dir, package) = self.package_scope(parent_directory(path))?;
-        let is_requested = self.options.resolves_like_node
+        let is_requested = self.options.resolves_like_node()
             && format_by_extension(path) == ResolutionMode::None
             || strings::contains(path, b"/node_modules/");
         let has_type_field = is_requested
@@ -3675,7 +3899,7 @@ impl<'h> Resolver<'h> {
         let from_dir = parent_directory(from);
         // `ResolvedTypeReferenceDirective` has no `ResolvedUsingTsExtension`.
         let outcome = Outcome::default();
-        let look = self.look(mode, false, &outcome);
+        let look = self.look(mode, RequestedName::TypeReference, &outcome);
         let look = Look {
             tracer,
             resolves_symlinks: !self.options.preserve_symlinks && !is_relative(name),
@@ -3972,15 +4196,15 @@ impl<'h> Resolver<'h> {
             }
         }
         // Under Node's rules for `import` a directory doesn't resolve, whether it exists or not.
-        if (is_traced || !look.esm) && !self.is_dir(path) {
+        if (is_traced || look.mode == ModuleFormat::CommonJs) && !self.is_dir(path) {
             look.trace(6148, &[Arg::Path(candidate)]);
             return None;
         }
-        if look.esm {
+        if look.mode == ModuleFormat::Esm {
             return None;
         }
         if !consider_package_json {
-            return self.directory_entry(path, None, true, look);
+            return self.directory_entry(path, None, look);
         }
         self.package_entry(path, look)
     }
@@ -3997,9 +4221,12 @@ impl<'h> Resolver<'h> {
             let exists =
                 self.is_file(path) || self.source_of_project_reference_redirect(path).is_some();
             if exists && let Some(unclaimed) = self.unclaimed_content_mapper_file(path, look) {
-                look.trace(18140, &[Arg::Path(&unclaimed)]);
-                let mut first = look.outcome.unclaimed_candidate.borrow_mut();
-                first.get_or_insert(unclaimed);
+                // Otherwise only another project registers the extension.
+                if (self.options.content_mapper_file_matcher).has_registered_extension(&unclaimed) {
+                    look.trace(18140, &[Arg::Path(&unclaimed)]);
+                    let mut first = look.outcome.unclaimed_candidate.borrow_mut();
+                    first.get_or_insert(unclaimed);
+                }
                 return false;
             }
             look.trace(if exists { 6097 } else { 6096 }, &[Arg::Path(path)]);
@@ -4008,8 +4235,7 @@ impl<'h> Resolver<'h> {
         let found = if self.options.module_suffixes.is_empty() {
             lookup(path).then(|| path.to_vec())
         } else {
-            let mut extra = crate::content_mapper::extensions_of(&self.options.content_mappers);
-            let extension = match extra.any(|it| it == extension) {
+            let extension = match self.content_mappers.all_extensions.contains(&extension) {
                 true => extension,
                 false => known_extension(path),
             };
@@ -4027,18 +4253,54 @@ impl<'h> Resolver<'h> {
     }
 
     /// `unclaimedContentMapperFile`: returns the name that the existing file at `path` would be loaded with, if it has
-    /// a content mapper's extension and no mapper reads it. An `include` matches the name a file is loaded with, which
-    /// is the real path of a file that a package name resolves to.
+    /// a content mapper's extension and no mapper of the importing project or of a referenced project reads it.
     fn unclaimed_content_mapper_file(&self, path: &[u8], look: Look) -> Option<Vec<u8>> {
-        let mapper_files = &self.options.content_mapper_file_matcher;
-        if !mapper_files.has_registered_extension(path) {
+        if self.content_mappers.longest_extension(path).is_empty() {
             return None;
         }
-        let loaded = match look.resolves_symlinks && strings::contains(path, b"/node_modules/") {
+        let loaded = self.loaded_path(path, look);
+        let is_claimed = self.options.is_content_mapped(&loaded)
+            || (self.content_mappers.program).is_mapped_source_of_referenced_project(&loaded);
+        (!is_claimed).then_some(loaded)
+    }
+
+    /// `loadedPath`: the name that the file at `path` is loaded with, which is the real path of a file that a package
+    /// name resolves to. A mapper's `include` and the sources of referenced projects match that name.
+    fn loaded_path(&self, path: &[u8], look: Look) -> Vec<u8> {
+        match look.resolves_symlinks && strings::contains(path, b"/node_modules/") {
             true => self.real_path(path, look),
             false => path.to_vec(),
+        }
+    }
+
+    /// `tryMappedProjectReferenceSource`, if only a referenced project registers the extension of `path`. Only its mapped
+    /// sources resolve with that extension. Other files resolve as if it weren't registered.
+    fn try_mapped_project_reference_source(&self, path: &[u8], look: Look) -> Option<Vec<u8>> {
+        let extension = self.content_mappers.longest_extension(path);
+        let mut own = crate::content_mapper::extensions_of(&self.options.content_mappers);
+        if extension.is_empty() || !look.resolves_typescript || own.any(|it| it == extension) {
+            return None;
+        }
+        let stem = &path[..path.len() - extension.len()];
+        let suffixes = match self.options.module_suffixes.as_slice() {
+            [] => &[Vec::new()],
+            suffixes => suffixes,
         };
-        mapper_files.is_unclaimed(&loaded).then_some(loaded)
+        let mut candidates = suffixes.iter().map(|it| [stem, it, extension].concat());
+        let found = candidates.find(|path| {
+            if !self.is_file(path) {
+                look.trace(6096, &[Arg::Path(path)]);
+                return false;
+            }
+            let loaded = self.loaded_path(path, look);
+            (self.content_mappers.program).is_mapped_source_of_referenced_project(&loaded)
+        })?;
+        look.trace(6097, &[Arg::Path(&found)]);
+        // As in `try_file`.
+        look.outcome.package_id.replace(None);
+        look.outcome.has_original_path.set(false);
+        look.outcome.using_extra_extension.set(true);
+        Some(found)
     }
 
     /// `projectReferenceDtsFakingVfs.FileExists`: the source file from which a referenced project
@@ -4062,12 +4324,12 @@ impl<'h> Resolver<'h> {
         // `getRedirectFromOutput(toPath(file))` compares by `tspath.Path`. A real path spells
         // drives and directories the way the system does, while `output_dir` spells them the way
         // the working directory and the configuration files do.
-        let is_case_sensitive = self.host.is_case_sensitive();
+        let case_sensitivity = self.host.case_sensitivity();
         for (output_dir, root_dir) in &self.options.referenced_outputs {
-            if !contains_path(output_dir, path, is_case_sensitive) {
+            if !contains_path(output_dir, path, case_sensitivity) {
                 continue;
             }
-            let relative = get_relative_path_from_directory(output_dir, path, is_case_sensitive);
+            let relative = get_relative_path_from_directory(output_dir, path, case_sensitivity);
             let extension = known_extension(&relative);
             let sources: &[&[u8]] = match extension {
                 b".d.ts" => &[b".ts", b".tsx"],
@@ -4090,13 +4352,13 @@ impl<'h> Resolver<'h> {
     /// `directoryExistsIfProjectReferenceDeclDir`: the output directory of a referenced project, an
     /// ancestor of it or a directory inside it.
     fn directory_exists_if_project_reference_decl_dir(&self, path: &[u8]) -> bool {
-        let is_case_sensitive = self.host.is_case_sensitive();
+        let case_sensitivity = self.host.case_sensitivity();
         self.options
             .referenced_outputs
             .iter()
             .any(|(output_dir, _)| {
-                contains_path(path, output_dir, is_case_sensitive)
-                    || contains_path(output_dir, path, is_case_sensitive)
+                contains_path(path, output_dir, case_sensitivity)
+                    || contains_path(output_dir, path, case_sensitivity)
             })
     }
 
@@ -4136,13 +4398,13 @@ impl<'h> Resolver<'h> {
     /// with an extension added. A separator at its end only shows in the log.
     fn file(&self, candidate: &[u8], look: Look) -> Option<Vec<u8>> {
         let path = strings::without_trailing_slash(candidate);
-        if look.as_require {
+        if look.rules != Rules::TypeScript {
             let named = |path: Vec<u8>| self.is_file(&path).then_some(path);
             let extensions = look.outcome.require_extensions.iter();
             let mut extended = extensions.map(|it| [path, *it].concat());
             let aliases: [(&[u8], &[u8]); 3] =
                 [(b".js", b".ts"), (b".mjs", b".mts"), (b".cjs", b".cts")];
-            let mut aliased = (aliases.iter().filter(|_| look.as_import))
+            let mut aliased = (aliases.iter().filter(|_| look.rules == Rules::Oxc))
                 .filter_map(|it| Some([path.strip_suffix(it.0)?, it.1].concat()));
             return named(path.to_vec())
                 .or_else(|| aliased.find_map(named))
@@ -4152,7 +4414,7 @@ impl<'h> Resolver<'h> {
             return Some(found);
         }
         // Under Node's rules for `import` no extension is added.
-        if look.esm {
+        if look.mode == ModuleFormat::Esm {
             return None;
         }
         self.with_extensions(path, b"", look)
@@ -4168,6 +4430,9 @@ impl<'h> Resolver<'h> {
         let path = strings::without_trailing_slash(candidate);
         let base = strings::last_index_of_char(path, b'/').map_or(0, |i| i + 1);
         let dot = base + strings::last_index_of_char(&path[base..], b'.')?;
+        if let Some(found) = self.try_mapped_project_reference_source(path, look) {
+            return Some(found);
+        }
         // `SplitExtension`. `RemoveFileExtension` removes `.d.ts` as a whole.
         let extra_extension = || {
             let extra = crate::content_mapper::extensions_of(&self.options.content_mappers);
@@ -4240,8 +4505,11 @@ impl<'h> Resolver<'h> {
                         }
                         let extra =
                             crate::content_mapper::extensions_of(&self.options.content_mappers);
-                        extension =
-                            crate::content_mapper::longest_extension(&extension[1..], extra, true);
+                        extension = crate::content_mapper::longest_extension(
+                            &extension[1..],
+                            extra,
+                            CaseSensitivity::Sensitive,
+                        );
                     }
                     return None;
                 }
@@ -4292,7 +4560,7 @@ impl<'h> Resolver<'h> {
     /// none is added. `package_json_value` is the raw value in the `package.json`, before a `*` in
     /// it is substituted.
     fn named_file(&self, path: &[u8], package_json_value: &[u8], look: Look) -> Option<Vec<u8>> {
-        if look.as_require {
+        if look.rules != Rules::TypeScript {
             return self.file_or_directory(path, look);
         }
         if path.ends_with(b"/") {
@@ -4324,29 +4592,29 @@ impl<'h> Resolver<'h> {
     /// `package.json`.
     fn package_entry(&self, dir: &[u8], look: Look) -> Option<Vec<u8>> {
         let package = self.get_package_json_info(dir, look);
-        self.directory_entry(dir, package, true, look)
+        self.directory_entry(dir, package.map(PackageOf::Directory), look)
     }
 
     /// `loadNodeModuleFromDirectoryWorker`: the file the directory `candidate` resolves to, which
     /// is the file its `package.json` names or else its `index`.
-    /// `package` is the `package.json` of `candidate` if `is_package_dir`. Otherwise it's that of
-    /// the package enclosing `candidate`, and only its `typesVersions` apply.
     fn directory_entry(
         &self,
         candidate: &[u8],
-        package: Option<&Package>,
-        is_package_dir: bool,
+        package: Option<PackageOf>,
         look: Look,
     ) -> Option<Vec<u8>> {
-        if look.as_require {
-            let json = package.filter(|_| is_package_dir).map(|it| &*it.json);
+        if look.rules != Rules::TypeScript {
+            let json = match package {
+                Some(PackageOf::Directory(package)) => Some(&*package.json),
+                Some(PackageOf::Enclosing(_)) | None => None,
+            };
             let named = |field: &[u8]| {
                 let entry = get_package_json_path_field(json?, field, candidate, look)?;
                 let entry = strings::without_trailing_slash(&entry);
                 self.node_load_module_by_relative_name(entry, ConsiderPackageJson::No, look)
             };
             let index = || self.file(&inside(candidate, b"index"), look);
-            if look.as_import {
+            if look.rules == Rules::Oxc {
                 // A `package.json` that can't be parsed ends the search.
                 look.outcome.is_blocked.set(json == Some(&Json::Null));
                 return match look.outcome.is_blocked.get() {
@@ -4373,14 +4641,15 @@ impl<'h> Resolver<'h> {
         } else {
             b"index"
         };
-        if let Some(package) = package {
+        if let Some(of @ (PackageOf::Directory(package) | PackageOf::Enclosing(package))) = package
+        {
             let version_paths = get_version_paths(&package.json, look.tracer);
             // `getPackageFile`: only the first of these fields that has a value.
-            let fields: &[&[u8]] = match (is_package_dir, look.declarations) {
-                (false, _) => &[],
-                (true, _) if look.is_config_lookup => &[b"tsconfig"],
-                (true, true) => &[b"typings", b"types", b"main"],
-                (true, false) => &[b"main"],
+            let fields: &[&[u8]] = match of {
+                PackageOf::Enclosing(_) => &[],
+                PackageOf::Directory(_) if look.is_config_lookup => &[b"tsconfig"],
+                PackageOf::Directory(_) if look.declarations => &[b"typings", b"types", b"main"],
+                PackageOf::Directory(_) => &[b"main"],
             };
             let entry = (fields.iter()).find_map(|field| {
                 get_package_json_path_field(&package.json, field, candidate, look)
@@ -4389,8 +4658,14 @@ impl<'h> Resolver<'h> {
             let inner = Look {
                 // An entry named by a package that is not `"type": "module"` may omit its
                 // extension, for any importer.
-                esm: look.esm
-                    && package.json.get(b"type").and_then(Json::as_str) == Some(b"module"),
+                mode: match look.mode {
+                    ModuleFormat::Esm
+                        if package.json.get(b"type").and_then(Json::as_str) == Some(b"module") =>
+                    {
+                        ModuleFormat::Esm
+                    }
+                    ModuleFormat::Esm | ModuleFormat::CommonJs => ModuleFormat::CommonJs,
+                },
                 // `expandedExtensions`: `types` may name a `.ts` file even when only declaration
                 // files are requested.
                 typescript: look.typescript || look.declarations && !look.js,
@@ -4410,7 +4685,9 @@ impl<'h> Resolver<'h> {
             // if there's no entry. The comparison uses the zero `ComparePathsOptions`, so it
             // ignores case on every file system.
             if let Some(paths) = version_paths
-                && (entry.as_ref()).is_none_or(|entry| contains_path(candidate, entry, false))
+                && (entry.as_ref()).is_none_or(|entry| {
+                    contains_path(candidate, entry, CaseSensitivity::Insensitive)
+                })
             {
                 // `GetRelativePathFromDirectory`
                 let module_name = match &entry {
@@ -4432,7 +4709,7 @@ impl<'h> Resolver<'h> {
                 return Some(found);
             }
         }
-        if look.esm {
+        if look.mode == ModuleFormat::Esm {
             None
         } else {
             self.file(&inside(candidate, index), look)
@@ -4511,7 +4788,7 @@ impl<'h> Resolver<'h> {
             };
         }
         let package = self.package(&package_dir);
-        let is_directory = look.as_import && spec.ends_with(b"/");
+        let is_directory = look.rules == Rules::Oxc && spec.ends_with(b"/");
         let has_exports_feature = look.all_features || self.options.has_exports_feature();
         let respects_exports = has_exports_feature && !look.ignores_exports;
         let exports = package
@@ -4534,9 +4811,9 @@ impl<'h> Resolver<'h> {
                 if !is_directory && let Some(found) = self.file(&candidate, look) {
                     return Found::File(found);
                 }
-                let nested = Some(nested);
-                if let Some(found) = self.directory_entry(candidate_directory, nested, true, look) {
-                    self.get_package_id(&found, candidate_directory, nested, look);
+                let own = Some(PackageOf::Directory(nested));
+                if let Some(found) = self.directory_entry(candidate_directory, own, look) {
+                    self.get_package_id(&found, candidate_directory, Some(nested), look);
                     return Found::File(found);
                 }
             }
@@ -4550,10 +4827,10 @@ impl<'h> Resolver<'h> {
         // The `exports` of a package are exhaustive: no file lookup, no directory lookup, no
         // `typesVersions`. `"exports": null` counts as absent.
         if let Some(exports) = exports
-            && (look.as_import || !is_falsy(exports))
+            && (look.rules == Rules::Oxc || !is_falsy(exports))
         {
             return match self.exports(&package_dir, exports, &combine_paths(b".", rest), look) {
-                Found::No if look.as_import => Found::Blocked,
+                Found::No if look.rules == Rules::Oxc => Found::Blocked,
                 found => found,
             };
         }
@@ -4562,16 +4839,20 @@ impl<'h> Resolver<'h> {
                 ending_from_config: look.ending_from_config || has_extension_from_config,
                 ..look
             };
-            let from_file = if (!rest.is_empty() || !look.esm) && !is_directory {
-                self.file(candidate, look)
-            } else {
-                None
-            };
+            let from_file =
+                if (!rest.is_empty() || look.mode == ModuleFormat::CommonJs) && !is_directory {
+                    self.file(candidate, look)
+                } else {
+                    None
+                };
             // The `package.json` of the package also applies to the directories inside the package.
             let directory = strings::without_trailing_slash(candidate);
-            let is_package_dir = directory == package_dir;
+            let package_of = package.map(|it| match directory == package_dir {
+                true => PackageOf::Directory(it),
+                false => PackageOf::Enclosing(it),
+            });
             let found = from_file
-                .or_else(|| self.directory_entry(directory, package, is_package_dir, look))
+                .or_else(|| self.directory_entry(directory, package_of, look))
                 .or_else(|| {
                     // Under Node's rules for `import`, a package with no entry and no `exports`
                     // still resolves to `index.js`.
@@ -4579,7 +4860,7 @@ impl<'h> Resolver<'h> {
                         && package.is_some_and(|p| {
                             matches!(p.json.get(b"exports"), None | Some(Json::Null))
                         });
-                    if look.esm && is_silent {
+                    if look.mode == ModuleFormat::Esm && is_silent {
                         self.file(&inside(directory, b"index.js"), look)
                     } else {
                         None
@@ -4589,7 +4870,7 @@ impl<'h> Resolver<'h> {
             Some(found)
         };
         if !rest.is_empty()
-            && !look.as_require
+            && look.rules == Rules::TypeScript
             && let Some(package) = package
             && let Some(paths) = get_version_paths(&package.json, look.tracer)
             && let Some(found) = self.through_types_versions(paths, &package_dir, rest, &load, look)
@@ -4960,12 +5241,12 @@ impl<'h> Resolver<'h> {
         look: Look,
     ) -> Found {
         let options = self.options;
-        let is_case_sensitive = self.host.is_case_sensitive();
-        if look.as_import
+        let case_sensitivity = self.host.case_sensitivity();
+        if look.rules == Rules::Oxc
             || options.out_dir.is_empty() && options.declaration_dir.is_empty()
             || strings::contains(path, b"/node_modules/")
             || options.has_config_file
-                && !contains_path(package_dir, &options.base_dir, is_case_sensitive)
+                && !contains_path(package_dir, &options.base_dir, case_sensitivity)
         {
             return Found::No;
         }
@@ -4976,7 +5257,7 @@ impl<'h> Resolver<'h> {
         } else {
             let entry = if entry.is_empty() { b"." } else { entry };
             self.ambiguous_roots.lock().push((
-                is_imports == IsImports::Yes,
+                is_imports,
                 self.keep(entry),
                 self.keep(&inside(package_dir, b"package.json")),
             ));
@@ -4997,7 +5278,7 @@ impl<'h> Resolver<'h> {
             output_dirs.push(options.out_dir.as_slice());
         }
         for dir in output_dirs {
-            if dir.is_empty() || !contains_path(dir, path, is_case_sensitive) {
+            if dir.is_empty() || !contains_path(dir, path, case_sensitivity) {
                 continue;
             }
             let input = join(root_dir, path.get(dir.len() + 1..).unwrap_or(b""));
@@ -5031,7 +5312,10 @@ impl<'h> Resolver<'h> {
             .iter()
             .map(|&(is_imports, entry, package_json)| {
                 crate::verify::Problem::new(
-                    if is_imports { 2210 } else { 2209 },
+                    match is_imports {
+                        IsImports::Yes => 2210,
+                        IsImports::No => 2209,
+                    },
                     &[entry, &displayed_path(package_json)],
                     crate::verify::ConfigLocation::Nowhere,
                 )
@@ -5041,22 +5325,24 @@ impl<'h> Resolver<'h> {
 
     /// `conditionMatches` against the conditions `GetConditions` returns, which include `types`.
     fn condition_matches(&self, condition: &[u8], look: Look) -> bool {
-        let by_mode: &[u8] = if look.import { b"import" } else { b"require" };
         condition == b"default"
-            || condition == by_mode
-            || condition == b"node" && (self.options.resolves_like_node || look.all_features)
+            || condition == look.condition.name()
+            || condition == b"node" && (self.options.resolves_like_node() || look.all_features)
             || self
                 .options
                 .custom_conditions
                 .iter()
                 .any(|c| c == condition)
-            || !look.as_import
+            || look.rules != Rules::Oxc
                 && (condition == b"types" || is_applicable_versioned_types_key(condition))
     }
 
     /// `loadModuleFromImports`: `#name`, through the `imports` of the nearest `package.json`.
     fn package_imports(&self, spec: &[u8], from_dir: &[u8], look: Look) -> Found {
-        if spec == b"#" || spec.starts_with(b"#/") && self.options.resolves_like_node16 {
+        if spec == b"#"
+            || spec.starts_with(b"#/")
+                && self.options.module_resolution == ModuleResolutionKind::Node16
+        {
             look.trace(6272, &[Arg::Bytes(spec)]);
             return Found::No;
         }
@@ -5084,12 +5370,12 @@ pub fn resolve_config(
     containing_file: &[u8],
 ) -> Option<Vec<u8>> {
     let options = Options {
-        resolves_like_node: true,
+        module_resolution: ModuleResolutionKind::NodeNext,
         resolve_package_json_exports: true,
         resolve_package_json_imports: true,
         ..Default::default()
     };
-    let resolver = Resolver::with_tables(session, host, &options, true);
+    let resolver = Resolver::with_tables(session, host, &options, MemoKind::Small);
     let outcome = Outcome::default();
     let look = Look {
         typescript: false,
@@ -5098,7 +5384,11 @@ pub fn resolve_config(
         json: true,
         resolves_typescript: false,
         is_config_lookup: true,
-        ..resolver.look(ResolutionMode::Require, true, &outcome)
+        ..resolver.look(
+            ResolutionMode::Require,
+            RequestedName::ModuleSpecifier,
+            &outcome,
+        )
     };
     resolver.resolve_with(module_name, containing_file, look)
 }
@@ -5113,7 +5403,7 @@ pub(crate) fn resolve_package_directory(
     containing_file: &[u8],
 ) -> Option<Vec<u8>> {
     let options = Options::default();
-    let resolver = Resolver::with_tables(session, host, &options, true);
+    let resolver = Resolver::with_tables(session, host, &options, MemoKind::Small);
     let found = resolver.resolve_package_directory(name, parent_directory(containing_file))?;
     Some(found.1)
 }
@@ -5145,21 +5435,21 @@ pub fn equate_string_case_insensitive(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// `CaseSensitivity.ContainsPath`: `child` equals `parent` or is inside it.
-pub fn contains_path(parent: &[u8], child: &[u8], is_case_sensitive: bool) -> bool {
-    if !is_case_sensitive && !(parent.is_ascii() && child.is_ascii()) {
+pub fn contains_path(parent: &[u8], child: &[u8], case_sensitivity: CaseSensitivity) -> bool {
+    if case_sensitivity == CaseSensitivity::Insensitive && !(parent.is_ascii() && child.is_ascii())
+    {
         let (parent, child) = (
             to_file_name_lower_case(parent),
             to_file_name_lower_case(child),
         );
-        return contains_path(&parent, &child, true);
+        return contains_path(&parent, &child, CaseSensitivity::Sensitive);
     }
     let Some(start) = child.get(..parent.len()) else {
         return false;
     };
-    let is_same = if is_case_sensitive {
-        start == parent
-    } else {
-        start.eq_ignore_ascii_case(parent)
+    let is_same = match case_sensitivity {
+        CaseSensitivity::Sensitive => start == parent,
+        CaseSensitivity::Insensitive => start.eq_ignore_ascii_case(parent),
     };
     is_same
         && (child.len() == parent.len() || parent.ends_with(b"/") || child[parent.len()] == b'/')
@@ -5436,7 +5726,7 @@ fn parse_node_module_from_path(path: &[u8]) -> Option<&[u8]> {
 }
 
 /// `@scope/name/sub/path` is (`@scope/name`, `sub/path`).
-pub(crate) fn split_package_name(spec: &[u8]) -> (&[u8], &[u8]) {
+pub fn split_package_name(spec: &[u8]) -> (&[u8], &[u8]) {
     let mut slash = strings::index_of_char_usize(spec, b'/');
     if spec.starts_with(b"@")
         && let Some(first) = slash
@@ -5450,7 +5740,7 @@ pub(crate) fn split_package_name(spec: &[u8]) -> (&[u8], &[u8]) {
 }
 
 /// `MangleScopedPackageName`: `@scope/name` has its types in `@types/scope__name`.
-pub(crate) fn mangle_scoped(name: &[u8]) -> Vec<u8> {
+pub fn mangle_scoped(name: &[u8]) -> Vec<u8> {
     match name.strip_prefix(b"@") {
         Some(rest) if strings::contains_char(rest, b'/') => rest.replacen(b"/", b"__", 1),
         _ => name.to_vec(),
@@ -5461,11 +5751,11 @@ pub(crate) fn mangle_scoped(name: &[u8]) -> Vec<u8> {
 const TYPESCRIPT_VERSION: Version<'static> = Version {
     major: 7,
     minor: 1,
-    patch: 1,
-    prerelease: b"rc",
+    patch: 2,
+    prerelease: b"",
 };
 /// `core.Version`
-pub const VERSION_C: &core::ffi::CStr = c"7.1.1-rc";
+pub const VERSION_C: &core::ffi::CStr = c"7.1.2";
 const VERSION: &[u8] = VERSION_C.to_bytes();
 /// `core.VersionMajorMinor`
 const VERSION_MAJOR_MINOR: &[u8] = b"7.1";

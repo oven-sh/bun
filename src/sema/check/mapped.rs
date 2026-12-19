@@ -71,6 +71,32 @@ type ConditionalCall<'a> = (
     Option<(Sym, &'a [TypeId])>,
 );
 
+/// What `conditional_type_cached` stands for.
+#[derive(Clone, Copy)]
+enum ConditionalRequest<'a> {
+    /// `getConditionalTypeInstantiation`, with its alias.
+    Instantiation(Option<(Sym, &'a [TypeId])>),
+    /// The `getConditionalType` call that `getConditionalTypeInstantiation` makes for each member of the union it
+    /// distributes over.
+    Member,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConditionalBranch {
+    True,
+    False,
+}
+
+/// What `getConditionalType`'s loop does with the branch it takes.
+enum BranchStep {
+    /// Continues with the conditional type that's nested directly in the false branch.
+    Nested((FileId, TypeNodeId, MapperId)),
+    /// Continues with what `getTailRecursionRoot` returns.
+    TailCall((FileId, TypeNodeId, MapperId)),
+    /// Instantiates the branch's declared type.
+    Instantiate(TypeId),
+}
+
 impl<'p, 's> Checker<'p, 's> {
     /// Returns `mapper` with the pair `param` -> `ty` appended.
     fn mapper_with_pair(&self, mapper: MapperId, param: TypeId, ty: TypeId) -> MapperId {
@@ -574,30 +600,31 @@ impl<'p, 's> Checker<'p, 's> {
         }
         if let Some(rest) = text.strip_prefix(crate::atom::SYMBOL_NAME_PREFIX) {
             // `property_name_of_type` produces this format.
-            let mut parts = rest.splitn(2, |&c| c == b'@');
-            let symbol = self.atoms().intern(parts.next().unwrap());
+            let (symbol, place) = match bun_core::strings::split_once_char(rest, b'@') {
+                Some((symbol, place)) => (symbol, Some(place)),
+                None => (rest, None),
+            };
+            let symbol = self.atoms().intern(symbol);
             let number = |b: &[u8]| {
                 std::str::from_utf8(b)
                     .ok()
                     .and_then(|s| s.parse::<u32>().ok())
             };
-            let declaration = match parts
-                .next()
-                .map(|w| w.splitn(2, |&c| c == b'.').collect::<Vec<_>>())
-            {
-                Some(w) if w.len() == 2 => {
-                    let file = FileId(number(w[0])?);
-                    match w[1].strip_prefix(b"m") {
+            let place = place.and_then(|place| bun_core::strings::split_once_char(place, b'.'));
+            let declaration = match place {
+                Some((file, id)) => {
+                    let file = FileId(number(file)?);
+                    match id.strip_prefix(b"m") {
                         Some(member) => {
                             UniqueSymbolDeclaration::Member(file, MemberId(number(member)?))
                         }
                         None => UniqueSymbolDeclaration::Variable(Sym {
                             file,
-                            id: crate::bind::SymbolId(number(w[1])?),
+                            id: crate::bind::SymbolId(number(id)?),
                         }),
                     }
                 }
-                _ => UniqueSymbolDeclaration::SymbolConstructor,
+                None => UniqueSymbolDeclaration::SymbolConstructor,
             };
             return Some(self.intern(TypeData::UniqueSymbol {
                 symbol: declaration,
@@ -983,16 +1010,7 @@ impl<'p, 's> Checker<'p, 's> {
         {
             access_flags |= AccessFlags::INCLUDE_UNDEFINED;
         }
-        // `accessNode != nil && !ast.IsIndexedAccessTypeNode(accessNode)`
-        let is_expression = matches!(
-            access_node,
-            AccessNode::ElementAccess(..)
-                | AccessNode::PropertyName(..)
-                | AccessNode::BindingName(..)
-                | AccessNode::Name(_)
-                | AccessNode::Other
-        );
-        if self.is_generic_index_type(index) || self.defers_access(obj, index, is_expression) {
+        if self.is_generic_index_type(index) || self.defers_access(obj, index, access_node) {
             if self.has_any_flag(obj) || obj == TypeId::UNKNOWN {
                 return Some(obj);
             }
@@ -1142,7 +1160,7 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `shouldDeferIndexedAccessType`, the part for the object type.
-    fn defers_access(&mut self, obj: TypeId, index: TypeId, is_expression: bool) -> bool {
+    fn defers_access(&mut self, obj: TypeId, index: TypeId, access_node: AccessNode) -> bool {
         if let TypeData::Tuple { flags, .. } = self.data(obj) {
             if !flags.iter().any(|f| f.contains(ElemFlags::VARIADIC)) {
                 return false;
@@ -1169,9 +1187,13 @@ impl<'p, 's> Checker<'p, 's> {
             });
         }
         // An expression access uses a type parameter's constraint. Only a type access is deferred.
-        !is_expression
-            && self.has_type_variables(obj)
-            && (self.is_generic_object_type(obj) || self.is_generic_reducible(obj))
+        matches!(
+            access_node,
+            AccessNode::None | AccessNode::IndexedAccessType(..)
+        ) && (self.types().object_flags(obj)).intersects(
+            // `isReducibleIntersection` instantiates the type whatever it mentions.
+            ObjectFlags::COULD_CONTAIN_TYPE_VARIABLES | ObjectFlags::HAS_OTHER_INSTANTIATION,
+        ) && (self.is_generic_object_type(obj) || self.is_generic_reducible(obj))
     }
 
     /// `getTotalFixedElementCount`. Counts the elements before the first and after the last variable-length element.
@@ -1678,25 +1700,28 @@ impl<'p, 's> Checker<'p, 's> {
         mapper: MapperId,
         alias: Option<(Sym, &[TypeId])>,
     ) -> TypeId {
-        self.conditional_type_cached(file, node, mapper, alias, false)
+        let request = ConditionalRequest::Instantiation(alias);
+        self.conditional_type_cached(file, node, mapper, request)
     }
 
-    /// `is_member` marks the `getConditionalType` call that `getConditionalTypeInstantiation` makes for each
-    /// member of the union it distributes over. That call neither reads nor writes `root.instantiations`. FOR
-    /// SPEED: it still shares the entries that it would only recompute, see `Program::conditionals`.
+    /// The call for a member neither reads nor writes `root.instantiations`. FOR SPEED: it still shares the
+    /// entries that it would only recompute, see `Program::conditionals`.
     fn conditional_type_cached(
         &mut self,
         file: FileId,
         node: TypeNodeId,
         mapper: MapperId,
-        alias: Option<(Sym, &[TypeId])>,
-        is_member: bool,
+        request: ConditionalRequest<'_>,
     ) -> TypeId {
+        let alias = match request {
+            ConditionalRequest::Instantiation(alias) => alias,
+            ConditionalRequest::Member => None,
+        };
         let q = Query::Cond(file, node, mapper);
         if alias.is_none()
             && let Some((known, is_repeatable)) =
                 (self.p.conditionals).get(&self.task, &(file, node, mapper))
-            && (is_repeatable || !is_member)
+            && (is_repeatable || matches!(request, ConditionalRequest::Instantiation(_)))
         {
             // The call in progress will overwrite the entry.
             if !is_repeatable && self.is_in_flight(q) {
@@ -1713,11 +1738,13 @@ impl<'p, 's> Checker<'p, 's> {
             return self.excessively_deep();
         }
         let mark = self.non_cacheable_mark();
+        let outer = self.begin_height();
         let ty = self.conditional_type_uncached(file, node, mapper, false, alias);
+        self.end_height(&(file, node, mapper), outer);
         // A call that ends at `tailCount == 1000` reports that every time.
         let is_repeatable = self.non_cacheable_mark() == mark && !self.is_error_type(ty);
-        match (self.leave(q), alias) {
-            (Ok(stored), None) if is_member => {
+        match (self.leave(q), request) {
+            (Ok(stored), ConditionalRequest::Member) => {
                 if is_repeatable {
                     (self.p.conditionals).insert(
                         &self.task,
@@ -1729,7 +1756,7 @@ impl<'p, 's> Checker<'p, 's> {
                 ty
             }
             // If the query was in progress several times, the outermost one stores last.
-            (Ok(stored), None) => {
+            (Ok(stored), ConditionalRequest::Instantiation(None)) => {
                 let entry = (ty, is_repeatable);
                 let is_inner = self.is_in_flight(q);
                 let stored = match is_inner || !is_repeatable {
@@ -1739,11 +1766,11 @@ impl<'p, 's> Checker<'p, 's> {
                 (self.p.conditionals).rewrite(&self.task, (file, node, mapper), entry, stored);
                 ty
             }
-            (Err(open), None) => {
+            (Err(open), ConditionalRequest::Instantiation(None) | ConditionalRequest::Member) => {
                 self.cache_provisionally(q, u64::from(ty.0), open);
                 ty
             }
-            (_, Some(_)) => ty,
+            (_, ConditionalRequest::Instantiation(Some(_))) => ty,
         }
     }
 
@@ -1812,7 +1839,8 @@ impl<'p, 's> Checker<'p, 's> {
                     let has_type_variables = (c.types().mapper_flags(one))
                         .contains(ObjectFlags::COULD_CONTAIN_TYPE_VARIABLES);
                     if !has_type_variables && c.types().map(one, check_declared) == Some(part) {
-                        return c.conditional_type_cached(file, node, one, None, true);
+                        let request = ConditionalRequest::Member;
+                        return c.conditional_type_cached(file, node, one, request);
                     }
                     let for_constraint = MapperId::IDENTITY;
                     c.resolve_conditional(file, node, one, distributed_over, for_constraint, None)
@@ -1895,7 +1923,7 @@ impl<'p, 's> Checker<'p, 's> {
         let TypeNodeKind::Tuple(elems) = hir[node].kind else {
             return None;
         };
-        (!elems.is_empty() && elems.iter().all(|e| !hir[e].optional && !hir[e].rest))
+        (!elems.is_empty() && elems.iter().all(|e| hir[e].form == TupleElemForm::Required))
             .then(|| elems.iter().count())
     }
 
@@ -2025,8 +2053,8 @@ impl<'p, 's> Checker<'p, 's> {
                 if !check_is_generic {
                     // The `infer` positions are found in the `extends` type with everything else
                     // instantiated.
-                    let target = self.instantiate(extends_declared, mapper);
-                    let inferred = self.infer_from_types(&params, check_ty, target, mapper);
+                    let inferred =
+                        self.infer_from_types(&params, check_ty, extends_before_inference, mapper);
                     let mut pairs: SmallVec<[(TypeId, TypeId); 8]> =
                         SmallVec::from_slice(self.types().mapping(mapper));
                     // `combineTypeMappers(context.mapper, mapper)`: an inferred type is
@@ -2048,7 +2076,10 @@ impl<'p, 's> Checker<'p, 's> {
                     }
                 }
             }
-            let extends_ty = self.instantiate(extends_declared, combined);
+            let extends_ty = match combined == mapper {
+                true => extends_before_inference,
+                false => self.instantiate(extends_declared, combined),
+            };
             if extends_ty == TypeId::UNRESOLVED {
                 return TypeId::UNRESOLVED;
             }
@@ -2065,7 +2096,7 @@ impl<'p, 's> Checker<'p, 's> {
                 break deferred;
             }
             let extends_is_top = self.has_any_flag(extends_ty) || extends_ty == TypeId::UNKNOWN;
-            let (branch, branch_mapper, is_false_branch) = if !extends_is_top
+            let (branch, branch_mapper, taken) = if !extends_is_top
                 && (self.has_any_flag(check_ty)
                     || !self.is_assignable_permissive(check_ty, extends_ty))
             {
@@ -2085,7 +2116,7 @@ impl<'p, 's> Checker<'p, 's> {
                     let yes_declared = self.type_from_node(file, yes);
                     extra_types.push(self.instantiate(yes_declared, combined));
                 }
-                (no, mapper, true)
+                (no, mapper, ConditionalBranch::False)
             } else {
                 if !extends_is_top && !self.is_assignable_restrictive(check_ty, extends_ty) {
                     let deferred = self.deferred_conditional_type(
@@ -2096,24 +2127,17 @@ impl<'p, 's> Checker<'p, 's> {
                     self.instantiate_narrowed_check_type(file, node, mapper);
                     break deferred;
                 }
-                (yes, combined, false)
+                (yes, combined, ConditionalBranch::True)
             };
-            match self.tail_recursion_root(
-                file,
-                branch,
-                branch_mapper,
-                check_declared,
-                is_false_branch,
-            ) {
-                Ok((root, is_tail_call)) => {
+            match self.tail_recursion_root(file, branch, branch_mapper, check_declared, taken) {
+                BranchStep::Nested(root) => (file, node, mapper) = root,
+                BranchStep::TailCall(root) => {
                     // `newRootMapper` isn't a merged mapper.
-                    if is_tail_call {
-                        (alias, distributed_over) = (None, MapperId::IDENTITY);
-                        tail_of = Some(call);
-                    }
+                    (alias, distributed_over) = (None, MapperId::IDENTITY);
+                    tail_of = Some(call);
                     // A root other than the branch node itself is reached through a type reference.
                     // The other steps descend into the syntax.
-                    if is_tail_call && (root.0, root.1) != (file, branch) {
+                    if (root.0, root.1) != (file, branch) {
                         // The loop is deterministic, so a root that recurs under the same mapper
                         // recurs until a limit is hit.
                         if !tail_roots.insert(root) {
@@ -2140,7 +2164,9 @@ impl<'p, 's> Checker<'p, 's> {
                     }
                     (file, node, mapper) = root;
                 }
-                Err(declared) => break self.instantiate(declared, branch_mapper),
+                BranchStep::Instantiate(declared) => {
+                    break self.instantiate(declared, branch_mapper);
+                }
             }
         };
         if extra_types.is_empty() {
@@ -2193,18 +2219,16 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// Returns `Ok` with the conditional type that `getConditionalType`'s loop continues with instead of
-    /// instantiating the branch at `branch` under `mapper`, plus a flag that's true if `getTailRecursionRoot`
-    /// returns it. Returns `Err` with the branch's declared type if the branch has to be instantiated.
-    /// `outer_check` is the declared check type of the conditional type that contains the branch.
+    /// The step for the branch at `branch` under `mapper`. `outer_check` is the declared check type of the
+    /// conditional type that contains the branch.
     fn tail_recursion_root(
         &mut self,
         file: FileId,
         branch: TypeNodeId,
         mapper: MapperId,
         outer_check: TypeId,
-        is_false_branch: bool,
-    ) -> Result<((FileId, TypeNodeId, MapperId), bool), TypeId> {
+        taken: ConditionalBranch,
+    ) -> BranchStep {
         let declared = self.type_from_node(file, branch);
         let TypeData::Cond {
             file: root_file,
@@ -2213,10 +2237,10 @@ impl<'p, 's> Checker<'p, 's> {
             ..
         } = *self.data(declared)
         else {
-            return Err(declared);
+            return BranchStep::Instantiate(declared);
         };
         let TypeNodeKind::Cond { check, .. } = self.hir(root_file)[root].kind else {
-            return Err(declared);
+            return BranchStep::Instantiate(declared);
         };
         let mut root_mapper = self.map_mapper(own, mapper);
         if self.is_identity_instantiation(root_mapper, mapper) {
@@ -2227,25 +2251,25 @@ impl<'p, 's> Checker<'p, 's> {
         let is_distributive = self.is_distributive_conditional(root_file, root);
         // A conditional type nested directly in the false branch is treated as part of the outer
         // one, unless it distributes over a different check type.
-        if is_false_branch
+        if taken == ConditionalBranch::False
             && (root_file, root) == (file, branch)
             && (!is_distributive || root_check == outer_check)
         {
-            return Ok(((root_file, root, root_mapper), false));
+            return BranchStep::Nested((root_file, root, root_mapper));
         }
         // `getTailRecursionRoot` takes a root that has outer type parameters, unless `newMapper` is nil, as it is
         // for a declared type. A tail call that gives the root the type arguments of `declared` still defers a
         // type of its own.
         if own == MapperId::IDENTITY || !self.is_instantiating(mapper) {
-            return Err(declared);
+            return BranchStep::Instantiate(declared);
         }
         if is_distributive
             && let Some(value) = (self.types()).map(root_mapper, self.non_distributed(root_check))
             && (self.is_union(value) || value.is_never())
         {
-            return Err(declared);
+            return BranchStep::Instantiate(declared);
         }
-        Ok(((root_file, root, root_mapper), true))
+        BranchStep::TailCall((root_file, root, root_mapper))
     }
 
     /// `computeBaseConstraint` of the conditional type `this`.
@@ -2682,13 +2706,12 @@ impl<'p, 's> Checker<'p, 's> {
                             could_contain_type_variables,
                             nesting,
                         }),
-                        is_array_literal: false,
-                        is_array_pattern: false,
+                        array_clone: ArrayClone::No,
                         has_other_instantiation: false,
                     },
                 );
             }
-            let created = c.intern(created);
+            let created = c.intern_type_of_node(file, node, Origin::Mapped(file, node), mapper);
             // `instantiateAnonymousType`
             match alias {
                 NewAlias::Given(alias, type_arguments) => {
@@ -2750,8 +2773,7 @@ impl<'p, 's> Checker<'p, 's> {
                     could_contain_type_variables: false,
                     nesting: self.nesting_of_mapped_instantiation(),
                 }),
-                is_array_literal: false,
-                is_array_pattern: false,
+                array_clone: ArrayClone::No,
                 has_other_instantiation: false,
             },
         )
@@ -2843,8 +2865,7 @@ impl<'p, 's> Checker<'p, 's> {
                         could_contain_type_variables,
                         nesting,
                     }),
-                    is_array_literal: false,
-                    is_array_pattern: false,
+                    array_clone: ArrayClone::No,
                     has_other_instantiation: false,
                 },
             )
@@ -2866,7 +2887,7 @@ impl<'p, 's> Checker<'p, 's> {
             if !c.p.files.options.strict_null_checks {
                 return ty;
             }
-            match mapped.optional {
+            match mapped.optional() {
                 // `getTemplateTypeFromMappedType` adds the optionality to the declared template type.
                 MappedModifier::Add => c.optional_property(ty),
                 MappedModifier::Remove if is_optional => c.remove_missing_or_undefined_type(ty),
@@ -2904,7 +2925,7 @@ impl<'p, 's> Checker<'p, 's> {
             if self.is_error_type(element) {
                 return TypeId::ERROR;
             }
-            let readonly = match mapped.readonly {
+            let readonly = match mapped.readonly() {
                 MappedModifier::Add => true,
                 MappedModifier::Remove => false,
                 MappedModifier::None => self.is_reference_to_global(t, known::ReadonlyArray, 1),
@@ -2954,7 +2975,7 @@ impl<'p, 's> Checker<'p, 's> {
                 if elem == TypeId::ERROR {
                     return TypeId::ERROR;
                 }
-                let flag = match mapped.optional {
+                let flag = match mapped.optional() {
                     MappedModifier::Add if f.contains(ElemFlags::REQUIRED) => {
                         ElemFlags::OPTIONAL.with_label(f.labeled_declaration())
                     }
@@ -2971,7 +2992,7 @@ impl<'p, 's> Checker<'p, 's> {
                 });
                 new_flags.push(flag);
             }
-            let readonly = match mapped.readonly {
+            let readonly = match mapped.readonly() {
                 MappedModifier::Add => true,
                 MappedModifier::Remove => false,
                 MappedModifier::None => *readonly,
@@ -3099,7 +3120,7 @@ impl<'p, 's> Checker<'p, 's> {
             return None;
         };
         let mapped = self.mapped_decl(file, node);
-        if mapped.optional == MappedModifier::Remove
+        if mapped.optional() == MappedModifier::Remove
             || mapped.name_ty.is_some()
             || mapped.ty.is_none()
         {
@@ -3113,7 +3134,7 @@ impl<'p, 's> Checker<'p, 's> {
         let template = self.type_from_node(file, mapped.ty);
         let template = self.instantiate(template, with_key);
         // `couldAccessOptionalProperty`: the access may hit one of the optional properties.
-        let mut optional = mapped.optional == MappedModifier::Add;
+        let mut optional = mapped.optional() == MappedModifier::Add;
         if !optional && let Some(keys) = self.base_constraint_of(index) {
             let members = self.members(obj)?;
             for prop in &members.shape().props {
@@ -3388,7 +3409,11 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `links.syntheticOrigin` of the symbol that `prop` represents: `modifiersProp` of
     /// `addMemberForKeyTypeWorker`. `build_mapped_shape` created `prop` for the mapped type `of`.
-    pub(super) fn synthetic_origin(&mut self, of: TypeId, prop: &Prop) -> Option<&'p Prop<'p>> {
+    pub(super) fn synthetic_origin(
+        &mut self,
+        of: TypeId,
+        prop: &Prop,
+    ) -> Option<(&'p Prop<'p>, MapperId)> {
         let of = self.containing_type_of_mapped_prop(of, prop);
         let (file, node, mapper) = self.mapped_origin(of)?;
         let param = self.type_param(file, self.mapped_decl(file, node).param);
@@ -3409,8 +3434,28 @@ impl<'p, 's> Checker<'p, 's> {
         };
         let name = self.property_name_of_type(key)?;
         let modifiers_type = self.mapped_modifiers_type(of).unwrap_or(TypeId::UNKNOWN);
-        let (origin, _) = self.get_property_of_type(modifiers_type, name)?;
-        Some(origin)
+        self.get_property_of_type(modifiers_type, name)
+    }
+
+    /// `type_of_mapped_prop` in the instantiation of the base type `of` with `outer` (`resolveObjectTypeMembers`). That's
+    /// not the instantiation of `prop`'s type: `-?` leaves a `T` as it is, but removes `undefined` from its type argument.
+    #[inline(never)]
+    pub(super) fn type_of_inherited_mapped_prop(
+        &mut self,
+        of: TypeId,
+        prop: &Prop,
+        strips: bool,
+        outer: MapperId,
+    ) -> TypeId {
+        let mut inherited = Prop {
+            name: prop.name,
+            flags: prop.flags,
+            source: PropSource::Mapped(of, strips, None),
+            mapper: prop.mapper,
+            name_type: prop.name_type,
+        };
+        self.instantiate_prop(&mut inherited, outer);
+        self.type_of_mapped_prop(of, &inherited, strips)
     }
 
     /// `getTypeOfMappedSymbol`: the type of `prop`, which `build_mapped_shape` created for the
@@ -3482,10 +3527,12 @@ impl<'p, 's> Checker<'p, 's> {
             TypeId::ERROR
         };
         let with_key = self.mapper_of_prop(prop);
+        let outer = self.begin_height();
         let ty = self.instantiate(template, with_key);
+        self.end_height(&(of, prop.name), outer);
         let ty = self.mapped_property_type(
             ty,
-            mapped.optional,
+            mapped.optional(),
             prop.flags.contains(PropFlags::OPTIONAL),
             strips,
         );
@@ -3528,9 +3575,10 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// `resolveMappedTypeMembers`
+    /// `resolveMappedTypeMembers` of `of`, the mapped type at `node` under `mapper`.
     pub(super) fn build_mapped_shape(
         &mut self,
+        of: TypeId,
         file: FileId,
         node: TypeNodeId,
         mapper: MapperId,
@@ -3550,10 +3598,6 @@ impl<'p, 's> Checker<'p, 's> {
             TypeId::ERROR
         };
         let (keys, modifiers) = self.mapped_key_types(file, node, mapper, constraint);
-        let of = self.intern(TypeData::Anon {
-            origin: Origin::Mapped(file, node),
-            mapper,
-        });
         if keys.len() > 4 {
             shape.props.reserve_exact(keys.len());
         }
@@ -3634,12 +3678,12 @@ impl<'p, 's> Checker<'p, 's> {
                         None => {
                             let was_optional =
                                 source_prop.is_some_and(|p| p.flags.contains(PropFlags::OPTIONAL));
-                            let optional = match mapped.optional {
+                            let optional = match mapped.optional() {
                                 MappedModifier::Add => true,
                                 MappedModifier::Remove => false,
                                 MappedModifier::None => was_optional,
                             };
-                            let readonly = match mapped.readonly {
+                            let readonly = match mapped.readonly() {
                                 MappedModifier::Add => true,
                                 MappedModifier::Remove => false,
                                 MappedModifier::None => source_prop
@@ -3718,7 +3762,7 @@ impl<'p, 's> Checker<'p, 's> {
                         };
                         let with_key = with_key(self);
                         let ty = self.instantiate(template_declared, with_key);
-                        let ty = if mapped.optional == MappedModifier::Add {
+                        let ty = if mapped.optional() == MappedModifier::Add {
                             self.optional_property(ty)
                         } else {
                             ty
@@ -3738,7 +3782,7 @@ impl<'p, 's> Checker<'p, 's> {
                                         .is_some_and(|info| info.readonly)
                                 })
                             });
-                        let readonly = match mapped.readonly {
+                        let readonly = match mapped.readonly() {
                             MappedModifier::Add => true,
                             MappedModifier::None => is_source_index_readonly,
                             MappedModifier::Remove => false,
@@ -3780,21 +3824,19 @@ impl<'p, 's> Checker<'p, 's> {
             if !self.check_cross_product_union(types) {
                 return TypeId::ERROR;
             }
-            let parts = self.parts(types[at]).to_vec();
-            let mut results = Vec::with_capacity(parts.len());
-            for part in parts {
+            return self.map_type(types[at], |checker, part| {
                 let mut with = types.to_vec();
                 with[at] = part;
-                results.push(self.template_type(texts, &with));
-            }
-            return self.union(&results);
+                checker.template_type(texts, &with)
+            });
         }
         if types.contains(&TypeId::WILDCARD) {
             return TypeId::WILDCARD;
         }
-        let mut new_texts: Vec<Vec<u8>> = vec![self.atoms().bytes(texts[0]).to_vec()];
+        let mut new_texts: Vec<Vec<u8>> = Vec::new();
+        let mut last_text = self.atoms().bytes(texts[0]).to_vec();
         let mut new_types: Vec<TypeId> = Vec::new();
-        let mut text_length = new_texts[0].len();
+        let mut text_length = last_text.len();
         for (i, &ty) in types.iter().enumerate() {
             let literal: Option<Vec<u8>> = match *self.data(ty.plain()) {
                 TypeData::StringLit { value, .. }
@@ -3829,9 +3871,8 @@ impl<'p, 's> Checker<'p, 's> {
             match literal {
                 Some(text) => {
                     text_length += text.len();
-                    let last = new_texts.last_mut().unwrap();
-                    last.extend_from_slice(&text);
-                    last.extend_from_slice(next);
+                    last_text.extend_from_slice(&text);
+                    last_text.extend_from_slice(next);
                 }
                 None => {
                     if let TypeData::Template {
@@ -3839,22 +3880,20 @@ impl<'p, 's> Checker<'p, 's> {
                         types: inner_types,
                     } = self.data(ty)
                     {
-                        new_texts
-                            .last_mut()
-                            .unwrap()
-                            .extend_from_slice(self.atoms().bytes(inner_texts[0]));
+                        last_text.extend_from_slice(self.atoms().bytes(inner_texts[0]));
                         text_length += self.atoms().bytes(inner_texts[0]).len();
                         for (j, &t) in inner_types.iter().enumerate() {
                             new_types.push(t);
-                            new_texts.push(self.atoms().bytes(inner_texts[j + 1]).to_vec());
-                            text_length += self.atoms().bytes(inner_texts[j + 1]).len();
+                            let text = self.atoms().bytes(inner_texts[j + 1]);
+                            new_texts.push(std::mem::replace(&mut last_text, text.to_vec()));
+                            text_length += text.len();
                         }
-                        new_texts.last_mut().unwrap().extend_from_slice(next);
+                        last_text.extend_from_slice(next);
                     } else if self.is_generic_index_type(ty)
                         || self.is_pattern_literal_placeholder(ty)
                     {
                         new_types.push(ty);
-                        new_texts.push(next.to_vec());
+                        new_texts.push(std::mem::replace(&mut last_text, next.to_vec()));
                     } else {
                         // With anything else in it, like a symbol or an object, the result is just `string`.
                         return TypeId::STRING;
@@ -3868,6 +3907,7 @@ impl<'p, 's> Checker<'p, 's> {
                 return TypeId::ERROR;
             }
         }
+        new_texts.push(last_text);
         for text in &mut new_texts {
             combine_surrogate_pairs(text);
         }

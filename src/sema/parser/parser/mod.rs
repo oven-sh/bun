@@ -22,15 +22,23 @@ mod skipped_blocks;
 mod stmt;
 mod ty;
 
-use crate::lexer::{Lexer, Mark};
+use crate::lexer::{IF_STRICT, Lexer, Mark};
 use crate::token::T;
-use crate::{Options, Parsed, Rejected, Rejection, Scratch};
+use crate::{Language, Options, Parsed, Rejected, Rejection, Scratch};
 use bun_sema::atom::{Atom, Intern, known};
 use bun_sema::hir::*;
+use bun_sema::resolve::ScriptKind;
 use bun_sema::util::SharedSort;
-pub(crate) use declared::{Declared, DeclaredNames};
+pub(crate) use declared::Declared;
 pub(crate) use recover::ListKind;
 pub use recover::keyword_suggestion;
+
+/// What the syntax that is being parsed belongs to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PartOf {
+    Declaration,
+    Type,
+}
 
 /// `ParserContext`, as bits.
 pub(crate) mod ctx {
@@ -179,9 +187,21 @@ pub(crate) struct Checkpoint {
     has_top_level_await: bool,
     names_await_at_top_level: bool,
     has_await_identifier: bool,
+    declaration_scan: stmt::DeclarationScan,
     declared: declared::Mark,
     jsdoc: jsdoc::Lens,
     comments: comments::CommentCheckpoint,
+}
+
+/// The types that the file can have.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TypeSyntax {
+    Untyped,
+    /// `Dialect::flow`, in a JavaScript file.
+    Flow,
+    TypeScript,
+    /// For oxc, in a TypeScript file. See `oxc.rs`.
+    TypeScriptForOxc,
 }
 
 /// `GENERAL`: the parser can recover from errors, read JSDoc comments, read Flow and find the nodes around each comment
@@ -207,8 +227,9 @@ pub(crate) struct Parser<'a, const GENERAL: bool> {
     pub(crate) declared_private_names: Vec<Atom>,
     pub(crate) declared: Declared,
     ahead: ahead::Ahead,
-    /// `notParenthesizedArrow`: the sorted positions where a speculative parse found that no arrow function starts.
-    pub(crate) not_arrows: Vec<u32>,
+    /// `notParenthesizedArrow`: the sorted positions where a speculative parse found that no arrow function starts. The
+    /// second number of an entry is `Parser::what_decides_an_arrow`.
+    pub(crate) not_arrows: Vec<(u32, u32)>,
     /// See `is_at_parameters_of_function_type`. Each entry is a position, the context and the answer, sorted by
     /// position.
     pub(crate) function_type_starts: Vec<(u32, u32, bool)>,
@@ -254,12 +275,7 @@ pub(crate) struct Parser<'a, const GENERAL: bool> {
     speculations: u32,
     /// See `reads_jsdoc()`.
     reads_jsdoc: bool,
-    /// `Dialect::flow`, in a JavaScript file.
-    flow: bool,
-    /// True if a `<` after an expression can start type arguments. False in JavaScript, except for Flow.
-    pub(crate) has_type_arguments_in_expressions: bool,
-    /// `Dialect::oxc`, in a TypeScript file. See `oxc.rs`.
-    is_typescript_for_oxc: bool,
+    type_syntax: TypeSyntax,
     /// True while parsing a class's `implements` clause for oxc, which accepts any word as a name there.
     pub(crate) is_in_implements_for_oxc: bool,
     /// True while parsing an interface's `extends` clause for oxc, which parses expressions there.
@@ -332,7 +348,14 @@ pub(crate) enum FirstParseStage {
     /// This is the first parse.
     Recorded,
     /// This parse follows the first one.
-    Reparsed,
+    Reparsed(ReparsePlace),
+}
+
+/// Where the parser is among `FirstParse::spans`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReparsePlace {
+    BetweenSpans,
+    InSpan,
 }
 
 /// What TypeScript's first parse of a file, outside the await context, found for `reparseTopLevelAwait`.
@@ -347,19 +370,22 @@ pub(crate) struct FirstParse {
     pub(crate) errors: Vec<Diagnostic>,
     /// For each of `errors`, the largest start of the ones up to it.
     pub(crate) largest_starts: Vec<u32>,
-    pub(crate) not_arrows: Vec<u32>,
+    pub(crate) not_arrows: Vec<(u32, u32)>,
     /// The index of the next span, or of the one that's parsed.
     pub(crate) next: usize,
     /// The index of the next statement. While a span is parsed: of the one after the span.
     pub(crate) after: usize,
     /// The index of the first statement whose errors aren't copied yet.
     pub(crate) copied: usize,
-    pub(crate) is_in_span: bool,
 }
 
 impl FirstParse {
     pub(crate) fn is_off(&self) -> bool {
         self.stage == FirstParseStage::Off
+    }
+
+    pub(crate) fn is_in_span(&self) -> bool {
+        self.stage == FirstParseStage::Reparsed(ReparsePlace::InSpan)
     }
 
     /// The errors that were reported after the first one at `start` or behind it, with that one.
@@ -416,7 +442,7 @@ pub(crate) fn run<'a>(
     let mut stacks = std::mem::take(&mut scratch.stacks);
     stacks.clear();
     let mut declared = std::mem::take(&mut scratch.declared);
-    declared.begin(text.len(), declared_names(&options));
+    declared.begin(text.len(), &options);
     let stops = scratch.stops.find_again(text);
     let mut lx = Lexer::new(text, stops, atoms, &mut scratch.names);
     if let Some(part) = options.part {
@@ -426,7 +452,7 @@ pub(crate) fn run<'a>(
     set_up_lexer(&mut lx, &options);
     lx.comments = std::mem::take(&mut file.comments);
     let is_compiled_javascript = options.compiles && lx.is_ecmascript;
-    let is_flow = options.dialect.flow && options.is_javascript && !options.is_json;
+    let is_flow = options.dialect.flow && options.language.is_javascript_code();
     let is_general = options.recovers || jsdoc.reads || is_flow || options.attach_comments;
 
     let Harvest {
@@ -514,31 +540,29 @@ pub(crate) fn run<'a>(
     })
 }
 
-fn declared_names(options: &Options) -> DeclaredNames {
-    DeclaredNames {
-        are_collected: options.dialect.oxc_names,
-        need_table: options.dialect.oxc && options.is_javascript,
-        are_of_javascript: options.is_javascript,
-    }
-}
-
 fn set_up_lexer(lx: &mut Lexer<'_>, options: &Options) {
     set_language(lx, options);
     lx.recovers = options.recovers;
     lx.attach_comments = options.attach_comments;
-    lx.is_typescript_5 = options.dialect.typescript_5;
-    lx.is_babel = options.dialect.babel;
-    lx.is_oxc = options.dialect.oxc;
+    lx.family = options.dialect.family;
     lx.records_html_opens =
-        options.dialect.oxc || lx.is_ecmascript && options.dialect.module_or_script;
+        options.dialect.is_oxc() || lx.is_ecmascript && options.dialect.module_or_script;
     lx.accepts_legacy_octal = options.accepts_legacy_octal;
 }
 
 fn set_language(lx: &mut Lexer<'_>, options: &Options) {
-    lx.is_jsx = options.is_jsx;
-    lx.is_ecmascript = options.dialect.ecmascript && options.is_javascript && !options.is_json;
-    lx.is_script = (lx.is_ecmascript || options.dialect.oxc) && options.dialect.script;
+    lx.is_jsx = options.language.has_jsx();
+    lx.is_ecmascript = options.dialect.ecmascript && options.language.is_javascript_code();
+    lx.is_script = (lx.is_ecmascript || options.dialect.is_oxc()) && options.dialect.script;
     lx.decodes_ill_formed_text = options.compiles || options.reads_as_bun_run;
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum AppendedKind {
+    Sloppy,
+    Strict,
+    /// `require` is a name of the global scope.
+    Script,
 }
 
 /// An expression of a script, at the end of the text of a file that is parsed already.
@@ -546,9 +570,7 @@ fn set_language(lx: &mut Lexer<'_>, options: &Options) {
 pub struct AppendedExpression {
     pub start: u32,
     pub end: u32,
-    pub is_strict: bool,
-    /// `require` is a name of the global scope.
-    pub is_in_global_scope: bool,
+    pub kind: AppendedKind,
 }
 
 /// `AppendedExpressionFilter(file, expressions_before, expression)`
@@ -565,8 +587,7 @@ pub(crate) fn run_appended(
     accepts: &AppendedExpressionFilter<'_>,
 ) -> (FileBuilder, Vec<Option<(ExprId, ExprId)>>) {
     let options = Options {
-        is_jsx: true,
-        is_javascript: true,
+        language: Language::Jsx,
         await_is_a_name: true,
         dialect: bun_sema::resolve::Dialect {
             ecmascript: true,
@@ -590,12 +611,7 @@ pub(crate) fn run_appended(
         let mut stacks = std::mem::take(&mut scratch.stacks);
         stacks.clear();
         let mut declared = std::mem::take(&mut scratch.declared);
-        let names = DeclaredNames {
-            are_collected: false,
-            need_table: false,
-            are_of_javascript: true,
-        };
-        declared.begin(text.len(), names);
+        declared.begin(text.len(), &options);
         let mut lx = Lexer::new(text, stops, atoms, &mut scratch.names);
         lx.start_at(expression.start);
         lx.set_src(text.get(..expression.end as usize).unwrap_or(text));
@@ -603,22 +619,22 @@ pub(crate) fn run_appended(
         let (has_interner, reads_typescript) = (true, false);
         let jsdoc = jsdoc::State::new(&options, has_interner, reads_typescript);
         let mut parser = Parser::<false>::new(lx, file, stacks, declared, options, jsdoc);
-        if expression.is_strict {
+        if expression.kind == AppendedKind::Strict {
             parser.context |= ctx::STRICT;
         }
         let parsed = parser.appended_expression();
         (scratch.stacks, scratch.declared) = (parser.s, parser.declared);
         file = parser.f;
-        if expression.is_in_global_scope {
+        if expression.kind == AppendedKind::Script {
             let mut index = 0;
             file.specifier_uses.retain(|it| {
                 index += 1;
                 index <= before.specifier_uses || it.kind != SpecifierKind::RequireCall
             });
         }
-        let allowed_syntax = match expression.is_in_global_scope {
-            true => RARE_SYNTAX_IN_APPENDED_TEXT | rare::DECLARATION_AS_BODY,
-            false => RARE_SYNTAX_IN_APPENDED_TEXT,
+        let allowed_syntax = match expression.kind {
+            AppendedKind::Script => RARE_SYNTAX_IN_APPENDED_TEXT | rare::DECLARATION_AS_BODY,
+            AppendedKind::Sloppy | AppendedKind::Strict => RARE_SYNTAX_IN_APPENDED_TEXT,
         };
         let accepted = parsed.filter(|&expression| {
             file.rare_syntax & !flags.0 & !allowed_syntax == 0
@@ -739,15 +755,25 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
         options: Options,
         jsdoc: jsdoc::State,
     ) -> Self {
-        let is_script = options.is_javascript && !options.is_json;
-        let is_ecmascript = options.dialect.ecmascript && is_script;
-        let is_flow = options.dialect.flow && is_script;
+        let is_ecmascript = options.dialect.ecmascript && options.language.is_javascript_code();
+        let type_syntax = match options.language {
+            Language::Js | Language::Jsx if options.dialect.flow => TypeSyntax::Flow,
+            Language::Js | Language::Jsx | Language::Json => TypeSyntax::Untyped,
+            Language::Tsx | Language::Ts | Language::Declaration => {
+                match options.dialect.is_oxc() {
+                    true => TypeSyntax::TypeScriptForOxc,
+                    false => TypeSyntax::TypeScript,
+                }
+            }
+        };
         let mut context = ctx::TOP_LEVEL | ctx::OUTSIDE_BODIES;
-        if options.is_declaration_file {
+        if options.language == Language::Declaration {
             context |= ctx::AMBIENT;
         }
         // oxc parses a declaration file like any other file.
-        if !options.await_is_a_name && (!options.is_declaration_file || options.dialect.oxc) {
+        if !options.await_is_a_name
+            && (options.language != Language::Declaration || options.dialect.is_oxc())
+        {
             context |= ctx::AWAIT;
         }
         Parser {
@@ -771,15 +797,13 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
             },
             errors_at: (u32::MAX, 0),
             is_ecmascript,
-            flow: is_flow,
-            has_type_arguments_in_expressions: is_flow || !options.is_javascript,
+            type_syntax,
             flow_statement_start: u32::MAX,
-            cleared_in_types: match options.dialect.oxc {
+            cleared_in_types: match options.dialect.is_oxc() {
                 true => 0,
                 false => ctx::YIELD | ctx::AWAIT,
             },
             suspensions: 0,
-            is_typescript_for_oxc: options.dialect.oxc && !options.is_javascript,
             is_in_implements_for_oxc: false,
             is_in_interface_extends_for_oxc: false,
             has_odd_members: false,
@@ -862,10 +886,16 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
     /// `Dialect::flow`, in a JavaScript file. Only the general parser reads Flow.
     #[inline(always)]
     pub(crate) fn is_flow(&self) -> bool {
-        GENERAL && self.flow
+        GENERAL && self.type_syntax == TypeSyntax::Flow
     }
 
-    /// `Options::reads_jsdoc`, in a file whose comments are read.
+    /// True if a `<` after an expression can start type arguments.
+    #[inline(always)]
+    pub(crate) fn has_type_arguments_in_expressions(&self) -> bool {
+        self.type_syntax != TypeSyntax::Untyped
+    }
+
+    /// `JsDocComments::Read`, in a file whose comments are read.
     #[inline(always)]
     pub(crate) fn reads_jsdoc(&self) -> bool {
         GENERAL && self.reads_jsdoc
@@ -902,21 +932,19 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
     fn source_file(&mut self) {
         self.f.source_len = self.lx.src.len() as u32;
         self.end = (self.f.source_len, self.f.source_len);
-        self.f.kind = if self.options.is_json {
-            FileKind::Json
-        } else if self.options.is_declaration_file {
-            FileKind::Declaration
-        } else if self.options.is_jsx {
-            FileKind::Tsx
-        } else {
-            FileKind::Ts
+        self.f.kind = match self.options.language {
+            Language::Json => FileKind::Json,
+            Language::Declaration => FileKind::Declaration,
+            Language::Js => FileKind::Code(ScriptKind::Js),
+            Language::Jsx => FileKind::Code(ScriptKind::Jsx),
+            Language::Ts => FileKind::Code(ScriptKind::Ts),
+            Language::Tsx => FileKind::Code(ScriptKind::Tsx),
         };
-        self.f.is_js = self.options.is_javascript && !self.options.is_json;
         self.f.is_flow = self.is_flow();
         self.next();
         let base = self.s.ids.len();
         self.lists = 1 << ListKind::SourceElements as u32;
-        if self.options.is_json {
+        if self.options.language == Language::Json {
             let value = self.json_text();
             self.f.has_module_syntax = true;
             self.s.ids.push(value.0);
@@ -926,7 +954,8 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
             self.s.ids.push(part.0);
         }
         let reparsed = self.jsdoc.reparsed.len();
-        let mut is_in_prologue = !self.options.is_json && self.options.part.is_none();
+        let mut is_in_prologue =
+            self.options.language != Language::Json && self.options.part.is_none();
         let mut has_module_declaration = false;
         let mut parsed_ahead = Vec::new().into_iter();
         while parsed_ahead.len() > 0
@@ -979,7 +1008,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
         if self.module_statements.0 > self.module_statements.1 {
             self.f.rare_syntax |= rare::NESTED_MODULE_SYNTAX;
         }
-        if self.options.is_declaration_file && self.reports_like_oxc() {
+        if self.options.language == Language::Declaration && self.reports_like_oxc() {
             let body = self.f.body;
             oxc::statements_in_ambient_context(&mut self.f, self.lx.src, body);
         }
@@ -1000,7 +1029,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
                 .diagnostics
                 .shared_sort_by_key(|it| (it.start, it.code));
         }
-        if self.first_parse.stage == FirstParseStage::Reparsed {
+        if let FirstParseStage::Reparsed(_) = self.first_parse.stage {
             self.drop_errors_of_both_parses();
         }
         let is_parse_error = |it: &Diagnostic| it.kind == DiagnosticKind::Parse;
@@ -1151,6 +1180,10 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
     /// Turns `Lexer::flagged` into diagnostics.
     fn report_scanner_flagged_errors(&mut self) {
         for (code, start, end) in std::mem::take(&mut self.lx.flagged) {
+            if code & IF_STRICT != 0 && !self.is_strict_at(start) {
+                continue;
+            }
+            let code = code & !IF_STRICT;
             let raw = self
                 .lx
                 .src
@@ -1361,6 +1394,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
             has_top_level_await: self.has_top_level_await,
             names_await_at_top_level: self.names_await_at_top_level,
             has_await_identifier: self.has_await_identifier,
+            declaration_scan: self.declaration_scan,
             declared: self.declared.mark(),
             jsdoc,
             comments: self.comment_checkpoint(),
@@ -1376,9 +1410,10 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
         self.class_depth = to.class_depth;
         self.has_top_level_await = to.has_top_level_await;
         self.names_await_at_top_level = to.names_await_at_top_level;
-        if !self.options.dialect.oxc {
+        if !self.options.dialect.is_oxc() {
             self.has_await_identifier = to.has_await_identifier;
         }
+        self.declaration_scan = to.declaration_scan;
         self.declared.rollback(to.declared);
         if self.reads_jsdoc() {
             self.rollback_jsdoc(to);
@@ -1515,7 +1550,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
     fn note_keyword_identifier(&mut self, atom: Atom, pos: u32) {
         self.f.keyword_identifier_positions.push(pos);
         self.names_await_at_top_level |= atom == known::r#await && self.has_context(ctx::TOP_LEVEL);
-        if !self.options.dialect.oxc {
+        if !self.options.dialect.is_oxc() {
             return;
         }
         // oxc treats `await` in a type as a name.
@@ -1533,11 +1568,20 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
         }
     }
 
+    /// Call at an `await` or a `yield` that an expression has as a name. Code that is compiled can't, so no text is read as if
+    /// it stood behind a name that is an operator.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn refuse_name_of_operator(&mut self) {
+        let (name, at) = (self.token().text(), self.range_of_token());
+        self.error(1359, at, &[name]);
+    }
+
     /// `isIdentifier`. Where the grammar requires a name, oxc's parser accepts `await` and `yield` in every context and
     /// reports them (see `note_keyword_identifier`). It tries an `await` or `yield` expression before it gets there.
     #[inline(always)]
     pub(crate) fn is_identifier(&self) -> bool {
-        self.is_identifier_in_context() || self.lx.token > T::With && self.options.dialect.oxc
+        self.is_identifier_in_context() || self.lx.token > T::With && self.options.dialect.is_oxc()
     }
 
     /// `isIdentifier`
@@ -1706,3 +1750,40 @@ macro_rules! take_span {
     }};
 }
 pub(crate) use take_span;
+
+#[cfg(test)]
+mod rollback_tests {
+    use super::*;
+
+    #[test]
+    fn a_rollback_restores_the_last_answer_about_a_declaration() {
+        let text = b"a;";
+        let options = Options::default();
+        let mut scratch = Scratch::default();
+        scratch.names.begin_own(text.len());
+        let mut declared = Declared::default();
+        declared.begin(text.len(), &options);
+        let stops = scratch.stops.find(text);
+        let atoms = &crate::names::NoInterner;
+        let mut lx = Lexer::new(text, stops, atoms, &mut scratch.names);
+        set_up_lexer(&mut lx, &options);
+        let jsdoc = jsdoc::State::new(&options, false, false);
+        let (file, stacks) = (FileBuilder::default(), Stacks::default());
+        let mut parser = Parser::<false>::new(lx, file, stacks, declared, options, jsdoc);
+        parser.next();
+
+        let scan = |from: u32, answer: bool| stmt::DeclarationScan {
+            from,
+            to: from + 1,
+            context: 0,
+            answer,
+        };
+        parser.declaration_scan = scan(1, true);
+        let checkpoint = parser.checkpoint();
+        parser.declaration_scan = scan(5, false);
+        parser.rollback(&checkpoint);
+
+        let restored = parser.declaration_scan;
+        assert_eq!((restored.from, restored.to, restored.answer), (1, 2, true));
+    }
+}

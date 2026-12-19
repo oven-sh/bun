@@ -20,8 +20,8 @@ fn main() {
 }
 
 fn run(args: &[String]) {
-    match args.first().map(String::as_str) {
-        Some("cli") => {
+    match args {
+        [command, rest @ ..] if command == "cli" => {
             // cli [paths..] [@<response file>] [-b] [-p <project>] [--<compiler option> [value]]
             // [--threads=n] [--plain] [--no-color] [--github] [--timing]
             // [--no-follow-imports] [--force]: behaves like `bun check`.
@@ -33,7 +33,7 @@ fn run(args: &[String]) {
                 .unwrap()
                 .to_string_lossy()
                 .into_owned();
-            let arguments: Vec<&[u8]> = args[1..].iter().map(|arg| arg.as_bytes()).collect();
+            let arguments: Vec<&[u8]> = rest.iter().map(|arg| arg.as_bytes()).collect();
             let command_line = bun_sema_driver::parse_command_line(&arguments, cwd.as_bytes());
             for rejected in &command_line.rejected {
                 // A flag that isn't a compiler option is one of this tool's own flags, handled below.
@@ -99,6 +99,7 @@ fn run(args: &[String]) {
             }
             let provided = bun_sema_driver::host::Provided {
                 ends_the_process: true,
+                content_mappers: bun_sema_driver::host::ContentMappers::NotAllowed,
                 ..Default::default()
             };
             let report = bun_sema_driver::check_provided_then(&request, provided, |report| {
@@ -113,7 +114,7 @@ fn run(args: &[String]) {
                     },
                     color: !has("--no-color") && !has("--plain") && !has("--agent"),
                     cwd: &cwd,
-                    is_case_sensitive: report.is_case_sensitive,
+                    case_sensitivity: report.case_sensitivity,
                     github_annotations: has("--github"),
                     width: args
                         .iter()
@@ -151,7 +152,7 @@ fn run(args: &[String]) {
         // this process and writes `<n>.out` and `<n>.err`. `<n>.status` gets its exit code, or the
         // signal that killed it.
         #[cfg(unix)]
-        Some("each") => {
+        [command, ..] if command == "each" => {
             use bun_core::Fd;
             use bun_sema_baselines::write_debug_file;
             let option = |name: &str| args.iter().find_map(|a| a.strip_prefix(name));
@@ -210,8 +211,8 @@ fn run(args: &[String]) {
                 wait_for_one(&mut running);
             }
         }
-        Some("baselines") => {
-            let rest: Vec<&[u8]> = args[1..].iter().map(|arg| arg.as_bytes()).collect();
+        [command, rest @ ..] if command == "baselines" => {
+            let rest: Vec<&[u8]> = rest.iter().map(|arg| arg.as_bytes()).collect();
             if !bun_sema_baselines::run_from_command_line(&rest) {
                 std::process::exit(1);
             }

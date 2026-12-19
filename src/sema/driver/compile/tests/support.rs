@@ -9,8 +9,9 @@ use bun_sema::hir::{self, ExprId};
 use bun_sema::hir_from_data::{DataValue, HostValue};
 use bun_sema::program::{FileRole, HostLoader, HostModuleId};
 use bun_sema::resolve::{
-    CachedConfig, CodeHost, CodeOptions, CodeParseRequest, CodeRequest, ExternalKind, FinishedFile,
-    HostPayload, HostResolution, LoaderRequest, MacroRequest, ParseOptions, ParsedCode, Paths,
+    CachedConfig, CaseSensitivity, CodeHost, CodeOptions, CodeParseRequest, CodeRequest,
+    ExternalKind, FinishedFile, HostPayload, HostResolution, LoaderRequest, MacroRequest,
+    ParseOptions, ParsedCode, Paths,
 };
 use bun_sema_standalone as _;
 use std::num::NonZeroUsize;
@@ -388,6 +389,7 @@ fn try_load<R>(
         fold: &fold,
         atoms,
         libs: Libs::Directory(&code.working_directory),
+        run: None,
         project_origin: match roots {
             Roots::Written(_) => FileOrigin::NoFile,
             Roots::Runtime(_) => FileOrigin::Runtime,
@@ -497,6 +499,34 @@ pub(super) fn walks_of_bun_check(files: &[(&str, &str)]) -> (u64, Vec<u32>) {
     (walks.into_inner(), codes)
 }
 
+/// The files that `Request::after_file` is called for, each with whether that was on a thread of the pool.
+pub(super) fn visits_of_bun_check(
+    files: &[(&str, &str)],
+    visits_unchecked_files: bool,
+) -> Vec<(Vec<u8>, bool)> {
+    let disk = project_disk(files, 1);
+    let config_path = inside(PROJECT, b"tsconfig.json");
+    let project = config::load_for_build(&disk, &Session::new(), &config_path);
+    let project = project.expect("tsconfig.json cannot be read");
+    let visits = Guarded::new(Vec::new());
+    let after_file = |checker: &mut Checker<'_, '_>, file: FileId| {
+        let path = checker.file_path(file).to_vec();
+        visits.lock().push((path, crate::is_pool_thread()));
+    };
+    let request = Request {
+        plan_options: PlanOptions {
+            visits_unchecked_files,
+            ..PlanOptions::default()
+        },
+        after_file: Some(&after_file),
+        ..check_request()
+    };
+    check_project(&disk, project, &request, Report::default(), Instant::now());
+    let mut visits = std::mem::take(&mut *visits.lock());
+    visits.sort();
+    visits
+}
+
 /// How many files `bun check` of the project checks again if its threads take them in the order that `Request::order`
 /// says, and what it reports.
 pub(super) fn rechecks_of_bun_check(
@@ -583,8 +613,8 @@ macro_rules! delegate_host_without_reads_to_disk {
         fn entries(&self, path: &[u8]) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
             self.0.entries(path)
         }
-        fn is_case_sensitive(&self) -> bool {
-            self.0.is_case_sensitive()
+        fn case_sensitivity(&self) -> CaseSensitivity {
+            self.0.case_sensitivity()
         }
         fn script_kind(&self, path: &[u8]) -> Option<ScriptKind> {
             self.0.script_kind(path)

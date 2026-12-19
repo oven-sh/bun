@@ -61,7 +61,7 @@ show("dots", 1..toString() + 1.0.toFixed(1) + .5e1);
 show("bigint", 0x10n + 0b11n + 0o7n + 1_0n);
 
 // names that are keywords elsewhere
-var let_ = (function () { var let = 1, yield = 2, await = 3, async = 4, of = 5, get = 6, set = 7, static = 8, implements = 9, interface = 10, package = 11; return let + yield + await + async + of + get + set + static + implements + interface + package; })();
+var let_ = (function () { var let = 1, private = 2, protected = 3, async = 4, of = 5, get = 6, set = 7, static = 8, implements = 9, interface = 10, package = 11; return let + private + protected + async + of + get + set + static + implements + interface + package; })();
 show("names", let_);
 var abc = 5; show("escaped name", abc + \u{61}bc);
 var o = { get: 1, set: 2, async: 3, await: 4, static: 5, new: 6, class: 7, function: 8, get get() { return 9; }, set set(v) { this.s = v; }, async async() { return 1; }, *gen() { yield 1; }, async *ag() {}, "quoted": 10, 0x10: 11, 1e3: 12, [`t`]: 13, __proto__: { inherited: 14 } };

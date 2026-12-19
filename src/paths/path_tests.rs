@@ -18,6 +18,7 @@ mod ffi_stubs {
     use bun_core::strings;
     use bun_simdutf_sys::simdutf::{SIMDUTFResult, Status};
 
+    const TOO_SHORT: Status = Status(2);
     const SURROGATE: Status = Status(6);
 
     unsafe fn slice_from_raw<'a, T>(units: *const T, len: usize) -> &'a [T] {
@@ -220,7 +221,7 @@ mod ffi_stubs {
                 )
             } else {
                 return SIMDUTFResult {
-                    status: Status::TOO_SHORT,
+                    status: TOO_SHORT,
                     count: i,
                 };
             };
@@ -1761,13 +1762,13 @@ fn check_stack<S: PathStyle, U: Unit>() {
         edit(&mut path).unwrap();
         assert!(is_terminated(&path));
     }
-    GenericPath::<StackBackend<64, U>, S>::relative(U::lit(b"//"), U::lit(b"..")).unwrap();
+    GenericPath::<StackBackend<64, U>, S>::relative(U::SLASH_SLASH, U::DOT_DOT).unwrap();
 
-    let mut full = GenericPath::<StackBackend<3, U>, S>::from(U::lit(b"..")).unwrap();
-    assert!(full.set(U::lit(b"UNC")).is_err());
-    assert!(full.extend_from_slice(U::lit(b".")).is_err());
+    let mut full = GenericPath::<StackBackend<3, U>, S>::from(U::DOT_DOT).unwrap();
+    assert!(full.set(U::UNC).is_err());
+    assert!(full.extend_from_slice(U::DOT).is_err());
     assert!(full.push_trailing_sep().is_err());
-    assert!(S::WIN32 || full.push(U::lit(b"..")).is_err());
+    assert!(S::WIN32 || full.push(U::DOT_DOT).is_err());
     assert_eq!(ALLOCATIONS.get(), allocations);
 }
 

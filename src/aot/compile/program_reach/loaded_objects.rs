@@ -11,6 +11,7 @@ use bun_sema::hir::{
     BinOp, CallId, ExprId, ExprKind, Flags, FnBody, FnId, FnKind, IdList, MemberKey, PatId,
     PatKind, PropKey, PropKind, StmtId, StmtKind, UnOp, VarKind,
 };
+use bun_sema::program::Sym;
 use bun_sema::util::FxHashSet;
 use smallvec::{SmallVec, smallvec};
 
@@ -58,13 +59,20 @@ enum Reader {
 }
 
 #[derive(Copy, Clone)]
+enum ReadOf {
+    Member,
+    Variable,
+    CalledVariable(Sym),
+    /// An object whose members the build knows.
+    KnownObject(Option<Interest>),
+}
+
+#[derive(Copy, Clone)]
 pub(super) struct NameRead {
     name: Atom,
     reader: Option<Reader>,
     is_called: bool,
-    is_variable: bool,
-    /// Of an object whose members the build knows.
-    known: Option<Option<Interest>>,
+    of: ReadOf,
 }
 
 /// What the search asks of a file, found when it is asked for the first time.
@@ -150,12 +158,20 @@ impl FileScan<'_, '_> {
         let mut pending = vec![(module, names.to_vec())];
         while let Some((module, names)) = pending.pop() {
             for read in names {
-                if let Some(known) = read.known {
-                    if let Some(interest) = known {
-                        self.add_interest(at, interest);
+                let interest = match (read.is_called, read.of) {
+                    (false, ReadOf::Member) => Interest::Export(module, read.name),
+                    (true, ReadOf::Member) => Interest::CalledExport(module, read.name),
+                    (_, ReadOf::Variable) => Interest::BoundExport(module, read.name),
+                    (_, ReadOf::CalledVariable(variable)) => {
+                        Interest::CalledBoundExport(module, read.name, variable)
                     }
-                    continue;
-                }
+                    (_, ReadOf::KnownObject(known)) => {
+                        if let Some(interest) = known {
+                            self.add_interest(at, interest);
+                        }
+                        continue;
+                    }
+                };
                 if let Some((shown, reader)) = self.find_namespace_read(module, read)
                     && let Some(names) = self.find_names_read_by(reader)
                 {
@@ -165,12 +181,6 @@ impl FileScan<'_, '_> {
                     }
                     continue;
                 }
-                let interest = match (read.is_called, read.is_variable) {
-                    (false, false) => Interest::Export(module, read.name),
-                    (true, false) => Interest::CalledExport(module, read.name),
-                    (false, true) => Interest::BoundExport(module, read.name),
-                    (true, true) => Interest::CalledBoundExport(module, read.name),
-                };
                 self.add_interest(at, interest);
             }
         }
@@ -203,8 +213,7 @@ impl FileScan<'_, '_> {
             name,
             reader: Some(Reader::Expression(member)),
             is_called: false,
-            is_variable: false,
-            known: None,
+            of: ReadOf::Member,
         };
         let is_namespace = self.find_namespace_read(module, read).is_some();
         if is_namespace {
@@ -531,8 +540,7 @@ impl<'f, 'a, 's> Search<'f, 'a, 's> {
                 name: known::then,
                 reader: None,
                 is_called: true,
-                is_variable: false,
-                known: None,
+                of: ReadOf::Member,
             });
         }
     }
@@ -572,7 +580,7 @@ impl<'f, 'a, 's> Search<'f, 'a, 's> {
                         matches!(hir[property].kind, PropKind::Init | PropKind::Shorthand);
                     match hir.runtime_property_key(property) {
                         PropKey::Name(name) if is_name => {
-                            self.read_name_by_pattern(name, None, false)
+                            self.read_name_by_pattern(name, None, ReadOf::Member)
                         }
                         _ => return None,
                     }
@@ -599,13 +607,12 @@ impl<'f, 'a, 's> Search<'f, 'a, 's> {
         }
     }
 
-    fn read_name_by_pattern(&mut self, name: Atom, reader: Option<PatId>, is_variable: bool) {
+    fn read_name_by_pattern(&mut self, name: Atom, reader: Option<PatId>, of: ReadOf) {
         self.names.push(NameRead {
             name,
             reader: reader.map(Reader::Pattern),
             is_called: false,
-            is_variable,
-            known: None,
+            of,
         });
     }
 
@@ -623,15 +630,20 @@ impl<'f, 'a, 's> Search<'f, 'a, 's> {
         match holds {
             Holds::Object if is_only_read(scan.hir, scan.bound, member) => {
                 let binding = scan.input.graph.member_binding(scan.file, member);
-                let is_variable = matches!(binding, Some(ImportBinding::Variable(_)));
+                let is_called = scan.is_called(member);
                 self.names.push(NameRead {
                     name,
                     reader: Some(Reader::Expression(member)),
-                    is_called: scan.is_called(member),
-                    is_variable,
-                    known: match is_variable {
-                        true => scan.interest_in_known_object(member),
-                        false => None,
+                    is_called,
+                    of: match binding {
+                        Some(ImportBinding::Variable(variable)) => {
+                            match scan.interest_in_known_object(member) {
+                                Some(known) => ReadOf::KnownObject(known),
+                                None if is_called => ReadOf::CalledVariable(variable),
+                                None => ReadOf::Variable,
+                            }
+                        }
+                        _ => ReadOf::Member,
                     },
                 });
                 Some(())
@@ -736,7 +748,7 @@ impl<'f, 'a, 's> Search<'f, 'a, 's> {
         let is_in_sight = match function.kind {
             FnKind::Arrow => true,
             FnKind::Decl | FnKind::Expr => {
-                !bound.function_flags(id).intersects(ways_to_arguments) && function.is_strict
+                !bound.function_flags(id).intersects(ways_to_arguments) && function.is_strict()
             }
             _ => false,
         };
@@ -808,12 +820,15 @@ impl<'f, 'a, 's> Search<'f, 'a, 's> {
             }
             PatKind::Object(properties) if holds == Holds::Object => {
                 let graph = self.scan.input.graph;
-                let is_variable = graph.module_of_pattern(self.scan.file, pattern).is_some();
+                let of = match graph.module_of_pattern(self.scan.file, pattern) {
+                    Some(_) => ReadOf::Variable,
+                    None => ReadOf::Member,
+                };
                 for property in properties.iter() {
                     let value = hir[property].value;
                     match hir.runtime_binding_key(property) {
                         PropKey::Name(name) if !hir[property].is_rest => {
-                            self.read_name_by_pattern(name, Some(value), is_variable);
+                            self.read_name_by_pattern(name, Some(value), of);
                         }
                         _ => return None,
                     }
@@ -1037,7 +1052,7 @@ impl<'f, 'a, 's> Search<'f, 'a, 's> {
             return None;
         }
         // Whom such a function calls may ask for its caller.
-        if !hir[function].is_strict {
+        if !hir[function].is_strict() {
             return None;
         }
         let result = match flags.contains(Flags::ASYNC) {

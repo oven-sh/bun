@@ -22,19 +22,29 @@ bun_core::comptime_string_set! {
 struct ExportName {
     /// `name.Text()`
     text: Vec<u8>,
-    is_identifier: bool,
-    /// The text of a string literal of the file, which the printer copies. `None` for a string literal that the
-    /// transformer makes from a number or a template: the printer escapes its characters that aren't ASCII.
-    written: Option<Vec<u8>>,
+    form: NameForm,
+}
+
+enum NameForm {
+    Identifier,
+    /// The text of a string literal of the file, which the printer copies.
+    Written(Vec<u8>),
+    /// A string literal that the transformer makes from a number or a template: the printer escapes its characters
+    /// that aren't ASCII.
+    Synthesized,
 }
 
 impl ExportName {
+    fn is_identifier(&self) -> bool {
+        matches!(self.form, NameForm::Identifier)
+    }
+
     /// The name as the printer emits it.
     fn printed_name(&self) -> Vec<u8> {
-        match &self.written {
-            _ if self.is_identifier => self.text.clone(),
-            Some(written) => written.clone(),
-            None => super::super::print::quoted(&self.text, b'"', true),
+        match &self.form {
+            NameForm::Identifier => self.text.clone(),
+            NameForm::Written(written) => written.clone(),
+            NameForm::Synthesized => super::super::print::quoted(&self.text, b'"', true),
         }
     }
 
@@ -51,7 +61,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
     pub(super) fn transform_commonjs_exports(&mut self) {
         let file = self.file();
         let (hir, bound) = (self.c.hir(file), self.c.bound(file));
-        if !hir.is_js || !self.c.files().module(file).is_commonjs() {
+        if !hir.is_js() || !self.c.files().module(file).is_commonjs() {
             return;
         }
         let by_kind = self.c.exprs_by_kind(file);
@@ -91,8 +101,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                     ExprKind::Assign { target, .. } => match hir.checked_kind(target) {
                         ExprKind::Dot { name, .. } => ExportName {
                             text: self.name(name).to_vec(),
-                            is_identifier: true,
-                            written: None,
+                            form: NameForm::Identifier,
                         },
                         ExprKind::Index { index, .. } => {
                             self.name_expression_preferring_identifier(index)
@@ -140,11 +149,12 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             Kind::StringLiteral => Some(self.c.get_text_of_node(file, hir.node(e)).to_vec()),
             _ => None,
         };
-        ExportName {
-            text,
-            is_identifier,
-            written: written.filter(|written| !written.is_empty()),
-        }
+        let form = match written.filter(|written| !written.is_empty()) {
+            _ if is_identifier => NameForm::Identifier,
+            Some(written) => NameForm::Written(written),
+            None => NameForm::Synthesized,
+        };
+        ExportName { text, form }
     }
 
     /// `node.Symbol()` of `exports.name = e` or `Object.defineProperty(exports, "name", d)`.
@@ -187,7 +197,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         {
             // `transformBinaryExpressionToExportDeclaration`
             self.check_entity_name_visibility(source, hir[value].pos, Meaning::Value);
-            let specifier = if name.is_identifier && self.name(source) == &name.text[..] {
+            let specifier = if name.is_identifier() && self.name(source) == &name.text[..] {
                 name.text.clone()
             } else {
                 [self.name(source), b" as ", &name.printed_name()[..]].concat()
@@ -205,7 +215,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             return Some(self.transform_commonjs_class_export(class, name, comments));
         }
         let node = hir.node(input);
-        if name.is_identifier && name.text != b"default" {
+        if name.is_identifier() && name.text != b"default" {
             // `GetReferencedValueDeclaration(name)`: the name resolves to this assignment or to nothing.
             let scope = self.c.enclosing_scope_of_expr(file, input);
             let atom = symbol.map(|symbol| files.symbol(symbol).name);
@@ -224,7 +234,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             }
         }
         // `const _default: Type; export default _default;`, `const _exported: Type; export { _exported as "name" };`
-        let is_default = name.is_identifier && name.text == b"default";
+        let is_default = name.is_identifier() && name.text == b"default";
         let new_id = self.unique_name(if is_default {
             b"_default"
         } else {
@@ -261,13 +271,13 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         let own_name = self.c.hir(file)[c].name;
         let exported = vec![Flags::EXPORT, Flags::AMBIENT];
         if own_name.is_none() {
-            let class_name = match name.is_identifier {
+            let class_name = match name.is_identifier() {
                 true => name.text.clone(),
                 false => self.unique_name(b"_class"),
             };
             let mut class = self.transform_class_expression(c, &class_name, exported);
             class.comments = comments;
-            if name.is_identifier {
+            if name.is_identifier() {
                 return vec![class];
             }
             return vec![class, name.export_of(&class_name)];
@@ -275,7 +285,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         let class_name = self.name(own_name).to_vec();
         self.tracker.watched_class_symbol = Some(self.c.class_sym(file, c));
         self.tracker.class_symbol_tracked = false;
-        let names_differ = !name.is_identifier || class_name != name.text;
+        let names_differ = !name.is_identifier() || class_name != name.text;
         // In the namespace the class is one level deeper, and whether it refers to itself is only known once it's
         // emitted.
         let mut class = None;
@@ -306,7 +316,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         let namespace_declaration =
             self.namespace_declaration(vec![Flags::AMBIENT], &namespace, &[class]);
         let alias_base = [b"_", &name.text[..]].concat();
-        let alias = match name.is_identifier && bun_core::lexer::is_identifier(&alias_base) {
+        let alias = match name.is_identifier() && bun_core::lexer::is_identifier(&alias_base) {
             true => self.unique_name(&alias_base),
             false => self.unique_name(b"_exported"),
         };
@@ -447,15 +457,15 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
     pub(super) fn collect_this_property_assignments(&mut self, c: ClassId) -> Vec<Vec<u8>> {
         let file = self.file();
         let (hir, bound, files) = (self.c.hir(file), self.c.bound(file), self.c.files());
-        if !hir.is_js {
+        if !hir.is_js() {
             return Vec::new();
         }
         // `thisPropertyAssignmentKey`: the name, `isStatic`. `getThisPropertyAssignmentKey`: a name that's dynamic, or
         // whose text `TryGetTextOfPropertyName` can't get (`[+1]`), gets a unique key, which no assignment matches.
-        let mut seen: Vec<(Atom, bool)> = Vec::new();
+        let mut seen: Vec<(Atom, ClassSide)> = Vec::new();
         for m in hir[c].members.iter() {
             if let Some(name) = hir[m].key.name() {
-                seen.push((name, hir[m].flags.contains(Flags::STATIC)));
+                seen.push((name, ClassSide::of(hir[m].flags)));
             }
         }
         let class = hir.node(c);
@@ -469,12 +479,11 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             hir[c].extends.is_some() && !matches!(hir[hir[c].extends].kind, ExprKind::Null);
         let mut collected = Vec::new();
         for e in assignments {
-            let container = hir.get_this_container(hir.node(e), false, false);
+            let container = hir.get_this_container(hir.node(e));
             if hir.parent(container) != class {
                 continue;
             }
-            let is_static = hir.is_static(container)
-                || hir.kind(container) == Kind::ClassStaticBlockDeclaration;
+            let side = hir.class_side(container);
             let ExprKind::Assign { target, .. } = hir[e].kind else {
                 continue;
             };
@@ -492,10 +501,10 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             let (Some(name), true) = (name, symbol.is_some()) else {
                 continue;
             };
-            if seen.contains(&(name, is_static)) {
+            if seen.contains(&(name, side)) {
                 continue;
             }
-            seen.push((name, is_static));
+            seen.push((name, side));
             let symbol = files.sym(file, symbol);
             if has_base {
                 self.tracker.report_inference_fallback(self.c, file, class);
@@ -523,7 +532,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             };
             // `ensureModifierFlags`
             let mut flags = hir.jsdoc_modifiers_of(e) - (Flags::PUBLIC | Flags::OVERRIDE);
-            flags.set(Flags::STATIC, is_static);
+            flags.set(Flags::STATIC, side == ClassSide::Static);
             collected.push(
                 [
                     &comments[..],

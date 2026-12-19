@@ -86,13 +86,18 @@ samples, and mappings outside the arenas. An allocation that does not fit in its
 A domain's arenas are _sparse_. Nothing of them is mapped at first. `Arena::map` maps 256 KiB at a time, and a purge
 unmaps what is free, so that a limit on address space (`RLIMIT_AS`) counts only what is in use. The system then may put
 another mapping there: `MAP_FIXED_NOREPLACE` fails, and those slices are not used again. A quarter of
-`vm.max_map_count` is the most stretches that unmapping may leave.
+`vm.max_map_count` is the most stretches that unmapping may make. From there on it only shortens or removes them.
 
 Under a limit the allocator stops before the system would, and leaves the rest to stacks and files. Who plans by what a
 limit leaves (the start of a Worker, the growth of the range of cells) asks `mi_domain_room`.
 
 `mi_heap_new_typed` makes a heap that also never gives an address to a block of another size. Its domain's arenas are
 divided into groups of 4 MiB, and a group belongs to one heap and size for good. `free` still unmaps the memory.
+
+Most sizes hold a few KiB, and a group in use keeps a page table and a system page of records resident. So a size whose
+pages fit starts in a _plot_ of 256 KiB, which is also its own for good. Eight plots of one heap share a group, and the
+allocator never maps the 256 KiB behind each. An overflow that runs off a plot faults there. One that skips that far reaches
+the next plot or, from the last one, the next group, which can be another heap's.
 
 ## Locks
 

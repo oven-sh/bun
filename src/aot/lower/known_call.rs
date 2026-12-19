@@ -12,7 +12,7 @@ use smallvec::SmallVec;
 
 use super::call::{Arguments, Callee};
 use super::captures::Capture;
-use super::expression::Tail;
+use super::expression::{Stepped, Tail, UpdateStep, UpdateValue};
 use super::function::EntryArguments;
 use super::member::PropertyName;
 use super::scope::{BindingForm, BindingRef, Storage};
@@ -26,9 +26,9 @@ use crate::ir::{
 };
 use crate::known_helpers::{
     HeldFunction, Helper, KnownCallee, PrivateFieldAccess, PrivateMemberKind, PrivateStateKind,
-    PrivateStateRole, PrivateStateSite, PublicFieldAnswer, ResolveInput, ResolvedReference, Shape,
-    calls_only_published_helpers, resolve_callee, resolve_private_field_call, resolve_public_field,
-    resolve_reference,
+    PrivateStateRole, PrivateStateSite, PrivateTarget, PublicFieldAnswer, ResolveInput,
+    ResolvedReference, Shape, calls_only_published_helpers, resolve_callee,
+    resolve_private_field_call, resolve_public_field, resolve_reference,
 };
 use crate::load::sources::parsed_source;
 use crate::modules::parent_of_pattern;
@@ -82,12 +82,18 @@ enum ClassHelper {
     MustBeCertain,
 }
 
+/// `Object.defineProperty(Constructor, "prototype", { writable: false })`
+struct LockOfPrototype {
+    callee: ExprId,
+    name: ExprId,
+    descriptor: ExprId,
+}
+
 struct CreateClassPlan {
     defines_both_sides: bool,
     define_properties: ResolvedReference,
     define_property: ExprId,
-    lock_prototype: Option<(ExprId, ExprId)>,
-    lock_prototype_callee: Option<ExprId>,
+    lock_prototype: Option<LockOfPrototype>,
     converts_keys: bool,
     builtins_are_locked: bool,
     prototype_name: PropertyKeyId,
@@ -180,8 +186,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     pub(in crate::lower) fn try_lower_update_of_private_state(
         &mut self,
         stepped: ExprId,
-        is_increment: bool,
-        is_old_kept: bool,
+        step: UpdateStep,
+        yielded: UpdateValue,
     ) -> Option<ValueId> {
         let hir = self.file.hir;
         let (call, MemberKey::Name(name)) = hir.member_key(self.file.skip_type_syntax(stepped))?
@@ -213,9 +219,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let result = self.builder.create_variable(None);
         let done = self.create_block();
         let read = self.emit_state_get(access);
-        let (old, updated) = self.emit_step(read, is_increment, is_old_kept);
+        let Stepped { old, updated } = self.emit_step(read, step, yielded);
         self.emit_state_set(access, updated);
-        let answer = if is_old_kept { old } else { updated };
+        let answer = yielded.pick(old, updated);
         self.builder.write_variable(result, answer);
         self.jump(done);
         self.file.known_helpers_lowered.calls += 1;
@@ -230,9 +236,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         );
         let name = PropertyName::Constant(self.file.name_key(name));
         let read = self.emit_get(wrapper, name);
-        let (old, updated) = self.emit_step(read, is_increment, is_old_kept);
+        let Stepped { old, updated } = self.emit_step(read, step, yielded);
         self.emit_set(wrapper, name, updated);
-        let answer = if is_old_kept { old } else { updated };
+        let answer = yielded.pick(old, updated);
         self.builder.write_variable(result, answer);
         self.jump(done);
 
@@ -240,21 +246,21 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         Some(self.builder.read_variable(result))
     }
 
-    fn emit_step(
+    pub(in crate::lower) fn emit_step(
         &mut self,
         read: ValueId,
-        is_increment: bool,
-        is_old_kept: bool,
-    ) -> (ValueId, ValueId) {
-        let old = match is_old_kept {
-            true => self.builder.to_numeric(read),
-            false => read,
+        step: UpdateStep,
+        yielded: UpdateValue,
+    ) -> Stepped {
+        let old = match yielded {
+            UpdateValue::Old => self.builder.to_numeric(read),
+            UpdateValue::New => read,
         };
-        let updated = match is_increment {
-            true => self.builder.increment(old),
-            false => self.builder.decrement(old),
+        let updated = match step {
+            UpdateStep::Increment => self.builder.increment(old),
+            UpdateStep::Decrement => self.builder.decrement(old),
         };
-        (old, updated)
+        Stepped { old, updated }
     }
 
     fn emit_slow_call(
@@ -698,8 +704,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                     (plan.define_property, BuiltinId::ObjectDefineProperty),
                     slow_path,
                 );
-                if let Some(path) = plan.lock_prototype_callee {
-                    self.guard_builtin_path((path, BuiltinId::ObjectDefineProperty), slow_path);
+                if let Some(lock) = &plan.lock_prototype {
+                    let path = (lock.callee, BuiltinId::ObjectDefineProperty);
+                    self.guard_builtin_path(path, slow_path);
                 }
                 define
             } else {
@@ -739,9 +746,12 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 self.emit_written_descriptor(&plan, define, target, literal);
             }
         }
-        if let Some(lock) = plan.lock_prototype {
+        if let Some(lock) = &plan.lock_prototype {
             let (name, descriptor) = match is_in_this_file {
-                true => (self.lower_expression(lock.0), self.lower_expression(lock.1)),
+                true => (
+                    self.lower_expression(lock.name),
+                    self.lower_expression(lock.descriptor),
+                ),
                 false => self.emit_lock_of_prototype(&plan),
             };
             let holder = self.emit_builtin_itself(BuiltinId::Object);
@@ -951,8 +961,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             let function = self.lower_expression(site.callee);
             let written = self.lower_expression(written);
             let no_object = self.claim_primitive(on_object.not_taken_value);
+            let unread = self.builder.undefined();
             let arguments = match has_value {
-                true => &[no_object, written, value][..],
+                true => &[no_object, written, unread][..],
                 false => &[no_object, written],
             };
             // `key in object` throws.
@@ -1394,10 +1405,15 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         if !helper_call.compares_classes() {
             return None;
         }
-        let (helper, kind) = (helper_call.helper, helper_call.member_kind);
-        let member = match (helper, kind, helper_call.member) {
-            (Helper::ClassPrivateFieldGet, PrivateMemberKind::Method, Some(member)) => Some(member),
-            (Helper::ClassPrivateFieldIn, _, _) => None,
+        let member = match (helper_call.helper, helper_call.target) {
+            (
+                Helper::ClassPrivateFieldGet,
+                PrivateTarget::Member {
+                    kind: PrivateMemberKind::Method,
+                    argument: Some(member),
+                },
+            ) => Some(member),
+            (Helper::ClassPrivateFieldIn, _) => None,
             _ => return None,
         };
         let state = self.file.hir.id_at(site.args, helper_call.state);
@@ -1685,7 +1701,7 @@ impl FileLowering<'_, '_, '_, '_> {
         };
         let define_property = find_callee(hir, find_last_of_sequence(hir, define, 0)?)?;
         let mut builtins_are_locked = find_define_property(define_property)?;
-        let (mut lock_prototype, mut lock_prototype_callee) = (None, None);
+        let mut lock_prototype = None;
         if locks_prototype {
             let statements = find_statements(hir, create_class);
             let lock = match statements[..] {
@@ -1706,15 +1722,17 @@ impl FileLowering<'_, '_, '_, '_> {
                 return None;
             };
             let site = hir[site];
-            lock_prototype = Some((hir.id_at(site.args, 1), hir.id_at(site.args, 2)));
-            lock_prototype_callee = Some(path);
+            lock_prototype = Some(LockOfPrototype {
+                callee: path,
+                name: hir.id_at(site.args, 1),
+                descriptor: hir.id_at(site.args, 2),
+            });
         }
         Some(CreateClassPlan {
             defines_both_sides,
             define_properties,
             define_property,
             lock_prototype,
-            lock_prototype_callee,
             converts_keys,
             builtins_are_locked,
             prototype_name: {

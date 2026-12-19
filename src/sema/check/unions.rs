@@ -1,6 +1,7 @@
 //! Construction of union and intersection types.
 
 use super::*;
+use crate::check::services::SignatureKind;
 use crate::util::{FxHashMap, FxHashSet, PositionSet, fx_hash};
 use bun_sort::{SharedSort, SortByNumber};
 
@@ -139,19 +140,25 @@ struct Ranked<'p> {
     ty: TypeId,
     /// `sort_order_flags`
     flags: u32,
-    /// `sort_name`, once `has_name` is set. Most members are never compared with a member of another run that has the
-    /// same flags.
-    name: Option<&'p [u8]>,
-    name_start: u64,
-    has_name: bool,
+    /// `None` until `look_up_name`. Most members are never compared with a member of another run that has the same
+    /// flags.
+    name: Option<SortName<'p>>,
 }
 
-impl Ranked<'_> {
+#[derive(Copy, Clone, PartialEq, Eq)]
+struct SortName<'p> {
+    /// `start_of_name`
+    start: u64,
+    /// `sort_name`
+    text: Option<&'p [u8]>,
+}
+
+impl SortName<'_> {
     #[inline]
-    fn compare_names(&self, other: &Self) -> std::cmp::Ordering {
-        self.name_start
-            .cmp(&other.name_start)
-            .then_with(|| some_first(self.name, other.name))
+    fn compare(&self, other: &Self) -> std::cmp::Ordering {
+        self.start
+            .cmp(&other.start)
+            .then_with(|| some_first(self.text, other.text))
     }
 }
 
@@ -655,9 +662,22 @@ impl<'p, 's> Checker<'p, 's> {
         self.union_of_type_set(types, members, is_sorted, FirstRequest::NONE)
     }
 
+    /// FOR SPEED: a long list with only the first occurrence of each union. The elements of a union of 50,000 tuples can
+    /// be the same few unions, each with thousands of members.
+    #[inline]
+    fn without_repeated_unions<'a>(&self, types: &'a [TypeId]) -> std::borrow::Cow<'a, [TypeId]> {
+        if types.len() < 64 {
+            return types.into();
+        }
+        cold_path();
+        let mut seen = crate::util::FxHashSet::default();
+        let is_kept = |ty: &TypeId| !self.is_union(*ty) || seen.insert(*ty);
+        types.iter().copied().filter(is_kept).collect()
+    }
+
     /// Adds the members of `types`, deduplicated and sorted by id.
     fn add_in_id_order(&self, members: &mut Flat, types: &[TypeId]) {
-        for &ty in types {
+        for &ty in self.without_repeated_unions(types).iter() {
             self.add_to_union(members, ty);
         }
         sort_by_id(members);
@@ -942,8 +962,7 @@ impl<'p, 's> Checker<'p, 's> {
                 origin,
                 is_enum: false,
                 stored_under: None,
-                is_array_literal: false,
-                is_array_pattern: false,
+                array_clone: ArrayClone::No,
                 has_other_instantiation: false,
             },
         )
@@ -1754,8 +1773,7 @@ impl<'p, 's> Checker<'p, 's> {
                             origin: new_origin,
                             is_enum: false,
                             stored_under: None,
-                            is_array_literal: false,
-                            is_array_pattern: false,
+                            array_clone: ArrayClone::No,
                             has_other_instantiation: false,
                         },
                     )
@@ -2627,9 +2645,9 @@ impl<'p, 's> Checker<'p, 's> {
             .copied()
             .filter(|&t| self.is_primitive_union(t))
             .collect();
-        if unions.len() < 2 {
+        let [first, _, ..] = &unions[..] else {
             return false;
-        }
+        };
         let mut common: Vec<TypeId> = Vec::new();
         let mut checked = crate::util::FxHashSet::default();
         for &union in &unions {
@@ -2651,9 +2669,8 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         let common = self.union(&common);
-        let first = unions[0];
-        set.retain(|t| *t == first || !unions.contains(t));
-        if let Some(at) = set.iter().position(|&t| t == first) {
+        set.retain(|t| t == first || !unions.contains(t));
+        if let Some(at) = set.iter().position(|t| t == first) {
             set[at] = common;
         }
         true
@@ -2754,13 +2771,13 @@ impl<'p, 's> Checker<'p, 's> {
             (sym.file, files.symbol(sym).decls.first().copied()?)
         };
         let pos = self.files().start_of_declaration(file, decl);
-        Some((!files.module(file).is_lib, file, pos))
+        Some((!files.module(file).is_lib(), file, pos))
     }
 
     /// The declaration position of `ty`'s symbol, or of the syntax it's the type of. A synthesized type has none here.
     fn sort_position(&self, ty: TypeId) -> Option<DeclarationPosition> {
         let at = |file: FileId, pos: u32| -> Option<DeclarationPosition> {
-            Some((!self.files().module(file).is_lib, file, pos))
+            Some((!self.files().module(file).is_lib(), file, pos))
         };
         match *self.data(self.non_distributed(ty)) {
             TypeData::Ref { target: sym, .. }
@@ -2845,7 +2862,7 @@ impl<'p, 's> Checker<'p, 's> {
     pub(super) fn position_in_program_order(&self, file: FileId, pos: u32) -> (bool, u32, u32) {
         let files = self.files();
         (
-            !files.module(file).is_lib,
+            !files.module(file).is_lib(),
             files.index_in_program(file),
             pos,
         )
@@ -2983,8 +3000,8 @@ impl<'p, 's> Checker<'p, 's> {
             {
                 continue;
             }
-            for construct in [false, true] {
-                for &signature in self.signatures(function_type, construct).iter() {
+            for kind in [SignatureKind::Call, SignatureKind::Construct] {
+                for &signature in self.signatures(function_type, kind).iter() {
                     for &type_parameter in self.sig_type_params(signature).iter() {
                         let is_clone = matches!(*self.data(type_parameter), TypeData::TypeParam(_, _, mapper) if mapper != MapperId::IDENTITY);
                         if !is_clone {
@@ -3187,7 +3204,7 @@ impl<'p, 's> Checker<'p, 's> {
             _ => 0,
         };
         #[cfg(feature = "baselines")]
-        if self.questions.have_begun && self.differ_only_by_id(a, b) {
+        if self.questions.have_begun() && self.differ_only_by_id(a, b) {
             return self.compare_ids(a, b);
         }
         let by_structure = match (self.data(a), self.data(b)) {
@@ -3388,15 +3405,32 @@ impl<'p, 's> Checker<'p, 's> {
                     source: s,
                     mapped: m,
                     of: c,
+                    ..
                 },
                 TypeData::ReverseMapped {
                     source: t,
                     mapped: n,
                     of: d,
+                    ..
                 },
             ) => types(*s, *t)
                 .then_with(|| types(*m, *n))
                 .then_with(|| types(*c, *d)),
+            // `compareTypeNames`: the alias of `a.B` is named `B`. The path stands in for the symbol ids, which order `a.B`
+            // and `c.B`.
+            (
+                TypeData::UnresolvedName { name: s, args: x },
+                TypeData::UnresolvedName { name: t, args: y },
+            ) => {
+                let name_and_path = |path: Atom| {
+                    let path = atoms.bytes(path);
+                    let split = bun_core::strings::rsplit_once_char(path, b'.');
+                    (split.map_or(path, |it| it.1), path)
+                };
+                (name_and_path(*s).cmp(&name_and_path(*t))).then_with(|| lists(x, y))
+            }
+            (TypeData::UnresolvedName { .. }, _) => std::cmp::Ordering::Less,
+            (_, TypeData::UnresolvedName { .. }) => std::cmp::Ordering::Greater,
             // `ObjectFlagsObjectTypeKindMask`, then `compareTypeMappers`, where a type without a mapper comes last.
             (x, y) => {
                 let kind = |data: &TypeData| match data {
@@ -3491,8 +3525,8 @@ impl<'p, 's> Checker<'p, 's> {
     fn compare_creation_of_accesses(&self, a: TypeId, b: TypeId) -> std::cmp::Ordering {
         let order = self.types().serial(a).cmp(&self.types().serial(b));
         // A file that isn't checked can still have a task, for its declarations, and then the serials depend on timing.
-        let mut sources = (self.files().modules.iter())
-            .filter(|it| matches!(it.facts.kind, FileKind::Ts | FileKind::Tsx));
+        let mut sources =
+            (self.files().modules.iter()).filter(|it| matches!(it.facts.kind, FileKind::Code(_)));
         match order.is_ne() && sources.nth(1).is_none() {
             true => order,
             false => std::cmp::Ordering::Equal,
@@ -3550,18 +3584,25 @@ impl<'p, 's> Checker<'p, 's> {
             ty,
             flags: self.sort_order_flags(ty),
             name: None,
-            name_start: u64::MAX,
-            has_name: false,
+        }
+    }
+
+    fn find_name(&self, ty: TypeId, flags: u32) -> SortName<'p> {
+        let text = self.sort_name(ty, flags);
+        SortName {
+            start: start_of_name(text),
+            text,
         }
     }
 
     #[inline]
-    fn look_up_name(&self, ranked: &mut Ranked<'p>) {
-        if !ranked.has_name {
-            ranked.name = self.sort_name(ranked.ty, ranked.flags);
-            ranked.name_start = start_of_name(ranked.name);
-            ranked.has_name = true;
-        }
+    fn name_of_ranked(&self, ranked: &Ranked<'p>) -> SortName<'p> {
+        (ranked.name).unwrap_or_else(|| self.find_name(ranked.ty, ranked.flags))
+    }
+
+    #[inline]
+    fn look_up_name(&self, ranked: &mut Ranked<'p>) -> SortName<'p> {
+        *(ranked.name).get_or_insert_with(|| self.find_name(ranked.ty, ranked.flags))
     }
 
     /// Sorts by `CompareTypes`. Duplicates end up next to each other.
@@ -3572,13 +3613,13 @@ impl<'p, 's> Checker<'p, 's> {
         for ranked in types.iter_mut() {
             self.look_up_name(ranked);
         }
-        types.sort_short_by_number(|it| (it.flags, it.name_start));
+        let start = |it: &Ranked<'p>| (it.flags, self.name_of_ranked(it).start);
+        types.sort_short_by_number(start);
         let mut buffer = Vec::new();
-        let start = |it: &Ranked<'p>| (it.flags, it.name_start);
         for same_start in types.chunk_by_mut(|a, b| start(a) == start(b)) {
             if same_start.len() > 1 && same_start.iter().any(|it| it.name != same_start[0].name) {
                 let mut compare = |a: &Ranked<'p>, b: &Ranked<'p>| -> std::cmp::Ordering {
-                    some_first(a.name, b.name)
+                    some_first(self.name_of_ranked(a).text, self.name_of_ranked(b).text)
                 };
                 merge_sort_by(same_start, &mut compare, &mut buffer);
             }
@@ -3601,6 +3642,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// Most of the types a union is built from are unions, whose members are sorted. The caller also has to look at
     /// the members if one of them is `any` or `unknown`, which absorb the whole union.
     fn add_in_order(&self, members: &mut Flat, actual: &[TypeId]) -> bool {
+        let actual = &*self.without_repeated_unions(actual);
         let mut runs = 0;
         for &ty in actual {
             // `any` and `unknown` have the lowest flags, so they come first.
@@ -3838,10 +3880,8 @@ impl<'p, 's> Checker<'p, 's> {
         if a.flags != b.flags {
             return a.flags.cmp(&b.flags);
         }
-        self.look_up_name(a);
-        self.look_up_name(b);
-        a.compare_names(b)
-            .then_with(|| self.compare_types(a.ty, b.ty))
+        let (name_of_a, name_of_b) = (self.look_up_name(a), self.look_up_name(b));
+        (name_of_a.compare(&name_of_b)).then_with(|| self.compare_types(a.ty, b.ty))
     }
 
     /// `containsType` for the members of a union. It tests identity, and comparing two types costs more than a linear

@@ -17,9 +17,10 @@ pub use compile::{
     BuildDiagnostic, CheckedProgram, CompileRequest, Demotion, DemotionCause, EntryPointFailure,
     EntryPoints, FileFinder, FileFinderTables, LoadFailure, LoadedProgram, Locator, PartsOfVisit,
     PassCount, Passes, RoleDecision, TextLocator, check_and_lower, check_and_lower_noting_commits,
-    check_whole_files, decide_roles, drop_thread_caches, keep_verified_roles, load_program,
-    log_message, resolve_names_known_in_part, run_on_one_thread_while, run_on_region_thread,
-    run_on_threads_while, says_that_name_is_not_found, wake_idle_region_threads,
+    check_whole_files, decide_roles, drop_on_region_thread, drop_thread_caches,
+    keep_verified_roles, load_program, log_message, resolve_names_known_in_part,
+    run_on_one_thread_while, run_on_region_thread, run_on_threads_while,
+    says_that_name_is_not_found, wake_idle_region_threads,
 };
 pub use incremental::Incremental;
 
@@ -33,8 +34,8 @@ use bun_sema::check::aot::{DiagnosticClass, DiagnosticSubject};
 use bun_sema::check::commit::RefusedInstantiations;
 use bun_sema::check::errors::Checked;
 use bun_sema::check::explain::Explained;
-use bun_sema::check::{Checker, Program, Requested, compute_ecma_line_starts};
-use bun_sema::config::{self, ConfigError};
+use bun_sema::check::{Checker, Precedence, Program, Requested, compute_ecma_line_starts};
+use bun_sema::config::{self, ConfigError, ConfigErrorKind};
 use bun_sema::content_mapper::{Fidelity, OptionDiagnostic, Processes};
 use bun_sema::hir::{self, FileKind};
 use bun_sema::json::{Json, TsConfigSourceFile};
@@ -45,21 +46,23 @@ use bun_sema::program::{
 };
 pub use bun_sema::resolve::ScriptKind;
 use bun_sema::resolve::{
-    AOT_CONDITION, Host, ModuleDetection, Options, ParseOptions, ProjectFile, ProjectFiles,
-    ancestors, contains_path, displayed_path, get_relative_path_from_directory, inside,
-    is_declaration_file_name, is_javascript, is_javascript_file, is_relative, is_same_path, join,
-    output_declaration_file_name, parent_directory, run_with_current_helpers, to_path, to_path_in,
-    typescript_path,
+    AOT_CONDITION, CaseSensitivity, Host, ModuleDetection, Options, ParseOptions, ProjectFile,
+    ProjectFiles, ancestors, contains_path, displayed_path, get_relative_path_from_directory,
+    inside, is_declaration_file_name, is_javascript, is_javascript_file, is_relative, is_same_path,
+    join, output_declaration_file_name, parent_directory, remove_file_extension,
+    run_with_current_helpers, to_path, to_path_in, typescript_path,
 };
 use bun_sema::session::{Arena, Session};
 use bun_sema::util::SharedSort;
 use bun_sema::util::{FxHashMap, FxHashSet, ShardedMap};
 use bun_sema::verify::{content_mapper_option_span, verify_project_references};
+use bun_sort::SortByNumber;
 use bun_threading::Guarded;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
+use std::collections::hash_map::Entry;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -123,7 +126,7 @@ impl ThreadCaches {
 
     /// Frees the buffers of the parser and the binder, which have the capacity of the largest file a thread has loaded.
     /// Call outside a parallel region.
-    pub(crate) fn drop_parser_caches(&self) {
+    pub fn drop_parser_caches(&self) {
         drop(bun_sema_parser::ThreadCaches::take());
         drop(bun_sema::bind::ThreadCaches::take());
         for set in self.idle.lock().iter_mut() {
@@ -132,18 +135,24 @@ impl ThreadCaches {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PoolKind {
+    Io,
+    Region,
+}
+
 /// The allocator retains a thread's free pages for that thread, and only that thread can release them. Each thread of
 /// `pool` does so when it's next idle, like the bundler's `ThreadPool::drop`.
-fn release_free_pages_of(pool: &bun_threading::ThreadPool, is_region_pool: bool) {
+fn release_free_pages_of(pool: &bun_threading::ThreadPool, kind: PoolKind) {
     use bun_threading::work_pool::{Batch, OwnedTask, Task};
     struct Release {
         task: Task,
-        is_region_pool: bool,
+        kind: PoolKind,
     }
     bun_threading::intrusive_work_task!(Release, task);
     impl OwnedTask for Release {
         fn run(self: Box<Self>) {
-            let is_needed = !self.is_region_pool || HAS_FREE_PAGES.replace(false);
+            let is_needed = self.kind == PoolKind::Io || HAS_FREE_PAGES.replace(false);
             drop(self);
             if is_needed {
                 bun_core::Global::mimalloc_cleanup(true);
@@ -153,7 +162,7 @@ fn release_free_pages_of(pool: &bun_threading::ThreadPool, is_region_pool: bool)
     pool.push_idle_task_to_each_thread(|| {
         Batch::from_owned(Box::new(Release {
             task: Task::default(),
-            is_region_pool,
+            kind,
         }))
     });
 }
@@ -753,10 +762,17 @@ pub fn did_read_source(bytes: usize) {
     }
 }
 
+/// Whose threads the checks run on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PoolOwner {
+    Checks,
+    Builds,
+}
+
 pub(crate) struct PoolOfChecks {
     pool: &'static bun_threading::ThreadPool,
     allowed: Guarded<usize>,
-    is_of_builds: bool,
+    owner: PoolOwner,
 }
 
 impl PoolOfChecks {
@@ -764,20 +780,20 @@ impl PoolOfChecks {
         PoolOfChecks {
             pool,
             allowed: Guarded::new(0),
-            is_of_builds: false,
+            owner: PoolOwner::Checks,
         }
     }
 
     pub(crate) fn of_builds(pool: &'static bun_threading::ThreadPool) -> PoolOfChecks {
         PoolOfChecks {
-            is_of_builds: true,
+            owner: PoolOwner::Builds,
             ..PoolOfChecks::new(pool)
         }
     }
 
     /// While a build runs, its own limit stands, and a check only allows more.
     fn may_limit(&self) -> bool {
-        !self.is_of_builds || BUILDS_NOW.load(Ordering::Acquire) == 0
+        self.owner == PoolOwner::Checks || BUILDS_NOW.load(Ordering::Acquire) == 0
     }
 
     /// Of the pool that `region_pool` returns now, which is another one after the first build.
@@ -1364,10 +1380,9 @@ pub struct PlanOptions {
     /// The first visit of every file is discarded like one that ends with an invalid commit, so the file is rechecked.
     /// Trees are parsed late and trimmed too, however small the program or the file.
     pub discards_first_visits: bool,
-    /// `Request::after_file` is only called for the files that are checked, not at the end for the declaration files
-    /// and JSON files that aren't. The project's own declaration files, which aren't in the default library or in
-    /// `node_modules`, count as checked even with `skipLibCheck`, which still means that nothing is reported for them.
-    pub after_file_only_for_checked_files: bool,
+    /// `iterateBaseline`: `Request::after_file` is called at the end for every declaration file and JSON file that isn't
+    /// checked. Otherwise only the project's own declaration files are visited, with the files that are checked.
+    pub visits_unchecked_files: bool,
     /// Only the files of a program that are in `Request::paths` are checked, not what they import. The types of their
     /// imports are computed on demand, as in an editor.
     pub checks_only_requested_paths: bool,
@@ -1423,8 +1438,9 @@ pub struct PlanOptions {
     /// they're `Request::libs`. That way this reads the same declaration of `Element` as the project's own compiler.
     /// The configuration file is also interpreted the way that compiler does. See `resolve::INSTALLED_VERSION`.
     pub prefers_project_typescript_libs: bool,
-    /// `a ** b as T ** c` and `-a as T ** b` are no syntax errors, and `<#a />` is an element named `#a`. `bun lint`
-    /// reads the trees of the programs, and typescript-eslint's parser accepts all three. oxlint accepts the first two.
+    /// `a + b as T * c`, `a ** b as T ** c` and `-a as T ** b` are no syntax errors, and `<#a />` is an element named
+    /// `#a`. `bun lint` reads the trees of the programs, and typescript-eslint's parser accepts all four. oxlint accepts
+    /// the second and the third.
     pub parses_as_before_typescript_7_1: bool,
     /// Selects what a request's programs share, parsed once and kept until the end (`program::Run`). Off (`bun check`):
     /// the declaration files. On (`bun lint`): every file, including sources, because a typed run over a monorepo loads
@@ -1535,7 +1551,7 @@ pub struct CommandLine {
     pub project: Option<Vec<u8>>,
     /// `--build`, which need not be the first argument.
     pub build: bool,
-    /// `--runExternalCode`, if it's among the arguments themselves. In a response file it has no effect, because only
+    /// `--runExternalCode`, if it's among the arguments themselves. In a response file it's an error, because only
     /// the person who runs the command may allow a project to run programs.
     pub runs_external_code: bool,
     /// The other `options`.
@@ -1599,11 +1615,11 @@ impl CommandLineParser<'_> {
         let mut i = 0;
         while let Some(&s) = args.get(i) {
             i += 1;
-            match s.first() {
-                None => {}
-                Some(b'@') => self.parse_response_file(&s[1..]),
-                Some(b'-') => i = self.parse_option_value(args, i, s),
-                Some(_) => self.parsed.paths.push(s.to_vec()),
+            match s {
+                [] => {}
+                [b'@', file_name @ ..] => self.parse_response_file(file_name),
+                [b'-', ..] => i = self.parse_option_value(args, i, s),
+                _ => self.parsed.paths.push(s.to_vec()),
             }
         }
     }
@@ -1675,6 +1691,8 @@ impl CommandLineParser<'_> {
             if self.response_files.is_empty() {
                 self.parsed.runs_external_code =
                     matches!(inline_value.or(next), None | Some(b"true"));
+            } else {
+                self.parsed.errors.push(global(6266, &["runExternalCode"]));
             }
             return i + usize::from(next.is_some());
         }
@@ -1803,7 +1821,7 @@ pub enum Libs<'a> {
 /// `Request::listed_projects`
 pub trait ListedProjects: Sync {
     /// Returns the configuration files for the file at `path`, as absolute paths in the checker's format.
-    fn of(&self, path: &[u8], is_case_sensitive: bool) -> &[Vec<u8>];
+    fn of(&self, path: &[u8], case_sensitivity: CaseSensitivity) -> &[Vec<u8>];
 }
 
 #[derive(Clone, Copy)]
@@ -1947,23 +1965,29 @@ pub struct TaskOutput {
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Incomplete {
     pub path: Vec<u8>,
-    /// `hir::File::ran_out_of_stack`: the stack was too small for the tree. Otherwise it was too small for a checker
-    /// query, which was abandoned.
-    pub is_nested_too_deeply: bool,
-    /// `hir::File::deepest_nesting`, where the tree is whole.
-    pub deepest_nesting: u32,
-    pub nested_too_deeply_at: Option<(u32, u32)>,
+    pub because: IncompleteBecause,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum IncompleteBecause {
+    /// The stack was too small for a checker query, which was abandoned.
+    OutOfStack {
+        /// `hir::File::deepest_nesting`
+        deepest_nesting: u32,
+    },
+    /// `hir::File::ran_out_of_stack`: the stack was too small for the tree.
+    NestedTooDeeply { at: Option<(u32, u32)> },
 }
 
 impl Incomplete {
     /// Returns the message about the file, which is displayed as `path`.
     pub fn message(&self, path: &[u8]) -> Vec<u8> {
-        let (before, after): (&[u8], &[u8]) = match self.is_nested_too_deeply {
-            true => (
+        let (before, after): (&[u8], &[u8]) = match self.because {
+            IncompleteBecause::NestedTooDeeply { .. } => (
                 b"the code in ",
                 b" is nested too deeply: errors in this file may be missing.",
             ),
-            false => (
+            IncompleteBecause::OutOfStack { .. } => (
                 b"ran out of stack in ",
                 b". This is a bug in Bun: errors in this file may be missing.",
             ),
@@ -2022,7 +2046,7 @@ pub struct Report {
     /// The scripts of pages that checked files import, which aren't in those files' program.
     scripts_elsewhere: Vec<Vec<u8>>,
     /// `UseCaseSensitiveFileNames`
-    pub is_case_sensitive: bool,
+    pub case_sensitivity: CaseSensitivity,
     /// `--quiet`, which only a command line can set. No diagnostic is printed.
     pub is_quiet: bool,
     /// `listFiles`: the lines. Under `explainFiles` they're what `ExplainFiles` prints. Otherwise, under `listFiles` or
@@ -2332,7 +2356,7 @@ impl<'a> MappedFile<'a> {
         if !reported.external_source.is_empty() {
             return in_original(start, end, reported);
         }
-        let span = (self.mapped.span_map.as_ref())
+        let span = (self.mapped.transform.span_map())
             .map(|span_map| span_map.virtual_to_original_span(start, end));
         match span {
             Some(span) if span.fidelity != Fidelity::None => {
@@ -2357,7 +2381,7 @@ impl<'a> MappedFile<'a> {
     /// `displayMessageArgs`: if `start..end` is exactly an alias segment, the message shows the original name wherever
     /// an argument is the generated name.
     fn show_original_name(&self, start: u32, end: u32, reported: &mut Diagnostic) {
-        let span_map = self.mapped.span_map.as_ref();
+        let span_map = self.mapped.transform.span_map();
         let Some(alias) = span_map.and_then(|it| it.alias_for_virtual_span(start, end)) else {
             return;
         };
@@ -2514,7 +2538,11 @@ fn check_provided(request: &Request, provided: host::Provided, then: &mut dyn Fn
     disk.scripts_of_page = provided.scripts_of_page;
     disk.keeps_byte_order_marks = provided.keeps_byte_order_marks;
     disk.ends_the_process = provided.ends_the_process;
-    disk.content_mapper_processes = provided.content_mapper_transport.map(Processes::new);
+    disk.registers_content_mappers =
+        !matches!(provided.content_mappers, host::ContentMappers::Unsupported);
+    if let host::ContentMappers::Allowed(transport) = provided.content_mappers {
+        disk.content_mapper_processes = Some(Processes::new(transport));
+    }
     disk.build_files = provided.build_files;
     let mut _fitted = None;
     let _allowed = match (provided.ends_the_process, request.threads) {
@@ -2537,7 +2565,7 @@ fn check_provided(request: &Request, provided: host::Provided, then: &mut dyn Fn
     }
     let script_kinds = request.script_kinds.iter().map(|(path, kind)| {
         let path = disk.with_on_disk_casing(&host::from_argument(&cwd, path));
-        (to_path(&path, disk.is_case_sensitive()).into_owned(), *kind)
+        (to_path(&path, disk.case_sensitivity()).into_owned(), *kind)
     });
     disk.script_kinds = script_kinds.collect();
     disk.script_kinds_by_extension = request.script_kinds_by_extension.to_vec();
@@ -2550,7 +2578,7 @@ fn check_provided(request: &Request, provided: host::Provided, then: &mut dyn Fn
         processes.close();
     }
     let mut then = |mut report: Report| {
-        report.is_case_sensitive = disk.is_case_sensitive();
+        report.case_sensitivity = disk.case_sensitivity();
         report.is_quiet = tristate(request.compiler_options, b"quiet") == Some(true);
         report.not_installed =
             dependencies_not_installed(&disk, &cwd, &project, &report.diagnostics);
@@ -2582,9 +2610,9 @@ fn check_provided(request: &Request, provided: host::Provided, then: &mut dyn Fn
     disk.caches.idle.lock().clear();
     // The process continues, so the free pages are returned to the system.
     if let Some(uses_io_pool) = runs_now.end() {
-        release_free_pages_of(region_pool(), true);
+        release_free_pages_of(region_pool(), PoolKind::Region);
         if uses_io_pool {
-            release_free_pages_of(bun_threading::io_thread_pool::get(), false);
+            release_free_pages_of(bun_threading::io_thread_pool::get(), PoolKind::Io);
         }
     }
     bun_core::Global::mimalloc_cleanup(true);
@@ -2633,7 +2661,7 @@ fn dependencies_not_installed(
             continue;
         }
         // `@scope/name/path` and `name/path`
-        let names = if specifier[0] == b'@' { 2 } else { 1 };
+        let names = if specifier.starts_with(b"@") { 2 } else { 1 };
         let package: Vec<&[u8]> = strings::split(specifier, b"/").take(names).collect();
         let package = package.join(&b'/');
         let from = match &reported.path[..] {
@@ -2755,14 +2783,14 @@ impl Projects {
         file: &[u8],
         follows_references: bool,
     ) -> Option<Vec<u8>> {
-        let is_case_sensitive = disk.is_case_sensitive();
+        let case_sensitivity = disk.case_sensitivity();
         let mut seen: Vec<Vec<u8>> = Vec::new();
         // The configuration files still to visit, next one last. It's a loop because a chain of references can be
         // arbitrarily long.
         let mut pending = vec![config.to_vec()];
         let mut owner = None;
         while let Some(config) = pending.pop() {
-            let is_seen = |it: &Vec<u8>| is_same_path(it, &config, is_case_sensitive);
+            let is_seen = |it: &Vec<u8>| is_same_path(it, &config, case_sensitivity);
             if seen.iter().any(is_seen) || !disk.is_file(&config) {
                 continue;
             }
@@ -2791,11 +2819,11 @@ impl Projects {
                             .unwrap_or_default()
                     }
                 };
-                let paths = files.iter().map(|it| to_path(it, is_case_sensitive));
+                let paths = files.iter().map(|it| to_path(it, case_sensitivity));
                 let paths = paths.map(Cow::into_owned).collect();
                 (self.files).insert(config.clone(), paths);
             }
-            if self.files[&config].contains(&*to_path(file, is_case_sensitive)) {
+            if self.files[&config].contains(&*to_path(file, case_sensitivity)) {
                 pending.clear();
                 owner = Some(config);
             }
@@ -2817,7 +2845,7 @@ impl Projects {
         // The configuration files still to add, next one last.
         let mut pending = vec![config.to_vec()];
         while let Some(config) = pending.pop() {
-            let is_seen = |it: &Vec<u8>| is_same_path(it, &config, disk.is_case_sensitive());
+            let is_seen = |it: &Vec<u8>| is_same_path(it, &config, disk.case_sensitivity());
             if seen.iter().any(is_seen) || !disk.is_file(&config) {
                 continue;
             }
@@ -2931,8 +2959,9 @@ fn nested_configs(disk: &host::Disk, top: &[u8]) -> Vec<Vec<u8>> {
 /// The error for a directory that has no configuration file at or above it, but has the ones in `below` under it.
 fn no_project_here(cwd: &[u8], below: &[Vec<u8>]) -> Diagnostic {
     const MAX_LISTED: usize = 8;
-    let relative =
-        |config: &'_ [u8]| -> Vec<u8> { get_relative_path_from_directory(cwd, config, true) };
+    let relative = |config: &'_ [u8]| -> Vec<u8> {
+        get_relative_path_from_directory(cwd, config, CaseSensitivity::Sensitive)
+    };
     let mut text = [
         b"No tsconfig.json in '",
         &*displayed_path(cwd),
@@ -3009,8 +3038,8 @@ fn check_paths(disk: &host::Disk, request: &Request) -> Report {
     }
 
     // Report missing paths (TS6053) before loading the config file or any source file.
-    let is_case_sensitive = disk.is_case_sensitive();
-    let is_same = |a: &[u8], b: &[u8]| is_same_path(a, b, is_case_sensitive);
+    let case_sensitivity = disk.case_sensitivity();
+    let is_same = |a: &[u8], b: &[u8]| is_same_path(a, b, case_sensitivity);
     let (mut paths, missing): (Vec<_>, Vec<_>) = (request.paths.iter())
         .map(|path| disk.with_on_disk_casing(&host::file_from_argument(disk, &cwd, path)))
         .partition(|path| disk.is_dir(path) || disk.is_file(path));
@@ -3148,7 +3177,7 @@ fn check_paths(disk: &host::Disk, request: &Request) -> Report {
     for path in &paths {
         if !disk.is_dir(path) {
             let listed = (request.listed_projects.filter(|_| explicit.is_none()))
-                .map_or(&[][..], |it| it.of(path, is_case_sensitive));
+                .map_or(&[][..], |it| it.of(path, case_sensitivity));
             let first = (listed.iter())
                 .find_map(|it| projects.find_project_with(disk, request, it, path, false));
             if first.is_some() {
@@ -3176,14 +3205,14 @@ fn check_paths(disk: &host::Disk, request: &Request) -> Report {
         // A directory means the part of the project that's inside it. The project is the one that would be checked from
         // there without an argument, so that `bun check .` equals `bun check`. The projects list their own files. A
         // configuration file in the directory is checked too.
-        let is_in_directory = |file: &Vec<u8>| contains_path(path, file, is_case_sensitive);
+        let is_in_directory = |file: &Vec<u8>| contains_path(path, file, case_sensitivity);
         if let Some(config) = project_in(path) {
             let (mut configs, mut files) = (Vec::new(), Vec::new());
             projects.files_of_graph(disk, request, &config, &mut configs, &mut files);
             files.retain(is_in_directory);
             if !files.is_empty() {
                 files.extend(configs.into_iter().filter(is_in_directory));
-                files.shared_sort_by_cached_key(|it| to_path(it, is_case_sensitive).into_owned());
+                files.shared_sort_by_cached_key(|it| to_path(it, case_sensitivity).into_owned());
                 files.dedup_by(|a, b| is_same(a, b));
                 (files.into_iter()).for_each(|file| add(Some(config.clone()), Extent::Graph, file));
                 continue;
@@ -3197,7 +3226,7 @@ fn check_paths(disk: &host::Disk, request: &Request) -> Report {
         };
         for config in std::iter::once(config_in(path)).chain(below.into_iter().map(Some)) {
             let is_below =
-                |dir: &&[u8]| !is_same(dir, path) && contains_path(path, dir, is_case_sensitive);
+                |dir: &&[u8]| !is_same(dir, path) && contains_path(path, dir, case_sensitivity);
             let top = (config.as_deref().map(parent_directory))
                 .filter(is_below)
                 .unwrap_or(path);
@@ -3230,11 +3259,11 @@ fn check_paths(disk: &host::Disk, request: &Request) -> Report {
     let in_directories: FxHashSet<Vec<u8>> = (by_project.iter())
         .filter(|it| it.1 == Extent::Graph)
         .flat_map(|it| it.2.iter())
-        .map(|file| to_path(file, is_case_sensitive).into_owned())
+        .map(|file| to_path(file, case_sensitivity).into_owned())
         .collect();
     for (_, extent, files) in &mut by_project {
         if *extent == Extent::Project {
-            files.retain(|it| !in_directories.contains(&*to_path(it, is_case_sensitive)));
+            files.retain(|it| !in_directories.contains(&*to_path(it, case_sensitivity)));
         }
     }
     let runs_concurrently = request.plan_options.memory != 0 && disk.threads() > 1;
@@ -3258,7 +3287,7 @@ fn check_paths(disk: &host::Disk, request: &Request) -> Report {
     }
     let is_single_project = by_project.len() == 1;
     let paths_of = |files: &'_ [Vec<u8>]| -> Vec<Vec<u8>> {
-        let paths = files.iter().map(|it| to_path(it, is_case_sensitive));
+        let paths = files.iter().map(|it| to_path(it, case_sensitivity));
         paths.map(Cow::into_owned).collect()
     };
     let paths_by_project: Vec<Vec<Vec<u8>>> = by_project.iter().map(|it| paths_of(&it.2)).collect();
@@ -3576,7 +3605,7 @@ fn check_project_of(
             // `tscCompilation`: "these are unrecoverable errors--exit to report them as diagnostics". For a build it's
             // `upToDateStatusTypeConfigFileNotFound`.
             Err(errors) => {
-                let is_case_sensitive = disk.is_case_sensitive();
+                let case_sensitivity = disk.case_sensitivity();
                 let files = target.named.map(|it| it.1).unwrap_or_default().iter();
                 let mut last = None;
                 let diagnostics: Vec<Diagnostic> = (errors.iter())
@@ -3595,7 +3624,7 @@ fn check_project_of(
                     config_path: config.to_vec(),
                     diagnostics,
                     files: files
-                        .map(|it| to_path(it, is_case_sensitive).into_owned())
+                        .map(|it| to_path(it, case_sensitivity).into_owned())
                         .collect(),
                 });
                 return report;
@@ -3607,7 +3636,7 @@ fn check_project_of(
             project_without_config(disk, request, &cwd, files)
         }
     };
-    let is_case_sensitive = disk.is_case_sensitive();
+    let case_sensitivity = disk.case_sensitivity();
     project.options.build_files.clone_from(&disk.build_files);
     let named = target.named.map(|(extent, named)| {
         let adds_files = !request.plan_options.only_globals
@@ -3619,9 +3648,9 @@ fn check_project_of(
             // without path arguments.
             let files = project.files.iter();
             let mut seen: FxHashSet<Cow<[u8]>> =
-                files.map(|it| to_path(it, is_case_sensitive)).collect();
+                files.map(|it| to_path(it, case_sensitivity)).collect();
             let more: Vec<Vec<u8>> = (named.iter())
-                .filter(|root| seen.insert(to_path(root, is_case_sensitive)))
+                .filter(|root| seen.insert(to_path(root, case_sensitivity)))
                 .cloned()
                 .collect();
             if !more.is_empty() {
@@ -3635,7 +3664,7 @@ fn check_project_of(
                 .retain(|e| e.code != 18003 && e.code != 18002);
         }
         // From here on they're only used for lookups.
-        let named = named.iter().map(|it| to_path(it, is_case_sensitive));
+        let named = named.iter().map(|it| to_path(it, case_sensitivity));
         let mut named: Vec<Vec<u8>> = named.map(Cow::into_owned).collect();
         named.shared_sort_unstable();
         (extent, named)
@@ -3663,7 +3692,7 @@ fn check_project_of(
     } else {
         // All target its files were passed, so the whole project is checked, including files that nothing imports.
         let is_whole = |(extent, named): &(Extent, &[Vec<u8>])| {
-            let is_named = |it: &Vec<u8>| is_among(named, &to_path(it, is_case_sensitive));
+            let is_named = |it: &Vec<u8>| is_among(named, &to_path(it, case_sensitivity));
             *extent == Extent::Graph && project.files.iter().all(is_named)
         };
         let named = named.filter(|it| !is_whole(it)).map(|it| it.1);
@@ -3735,7 +3764,7 @@ impl Graph<'_> {
     /// `createBuildTasks`: a configuration file is loaded once, under the name used by the task that runs first. The
     /// tasks of a `singleThreadedWorkGroup` run last in, first out.
     fn create_build_tasks(&mut self, root: config::Project) {
-        let key = |name: &[u8]| to_path(name, self.host.is_case_sensitive()).into_owned();
+        let key = |name: &[u8]| to_path(name, self.host.case_sensitivity()).into_owned();
         let referenced = |project: &config::Project| -> Vec<Vec<u8>> {
             let references = project.references.iter();
             let name = |it: &config::ProjectReference| {
@@ -3793,14 +3822,14 @@ impl Graph<'_> {
         self.tasks.insert(key(&config), (config, Some(root)));
         while let Some(config) = queued.pop() {
             let path = key(&config);
-            if self.tasks.contains_key(&path) {
+            let Entry::Vacant(task) = self.tasks.entry(path) else {
                 continue;
-            }
+            };
             let resolved = ahead.remove(&config).flatten();
             if let Some(project) = &resolved {
                 queued.extend(referenced(project));
             }
-            self.tasks.insert(path, (config, resolved));
+            task.insert((config, resolved));
         }
     }
 
@@ -3811,7 +3840,7 @@ impl Graph<'_> {
         config_name: &[u8],
         in_circular_context: bool,
     ) -> Result<OpenTask, Option<usize>> {
-        let path = to_path(config_name, self.host.is_case_sensitive()).into_owned();
+        let path = to_path(config_name, self.host.case_sensitivity()).into_owned();
         if let Some(&index) = self.index_of.get(&path) {
             // `analyzing`
             if index.is_none() && !in_circular_context {
@@ -4028,7 +4057,7 @@ impl WithOutputs<'_> {
     /// Returns the file with the project that emitted it. If several did, the last in the build order wrote last.
     fn file(&self, name: &[u8]) -> Option<(usize, Arc<Vec<u8>>)> {
         let mut buffer = path_buffer_pool::get();
-        let path = to_path_in(name, self.disk.is_case_sensitive(), &mut buffer[..]);
+        let path = to_path_in(name, self.disk.case_sensitivity(), &mut buffer[..]);
         self.wait_for(self.expected.files.get(&*path));
         let per_project = self.emitted.files.get_ref(&*path)?.lock();
         let seen = per_project.iter().filter(|it| self.sees(it.0));
@@ -4037,7 +4066,7 @@ impl WithOutputs<'_> {
 
     fn has_directory(&self, name: &[u8]) -> bool {
         let mut buffer = path_buffer_pool::get();
-        let path = to_path_in(name, self.disk.is_case_sensitive(), &mut buffer[..]);
+        let path = to_path_in(name, self.disk.case_sensitivity(), &mut buffer[..]);
         self.wait_for(self.expected.directories.get(&*path));
         let per_project = self.emitted.directories.get_ref(&*path);
         per_project.is_some_and(|per_project| per_project.lock().iter().any(|&it| self.sees(it)))
@@ -4088,8 +4117,8 @@ impl Host for WithOutputs<'_> {
     fn entries(&self, path: &[u8]) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
         self.disk.entries(path)
     }
-    fn is_case_sensitive(&self) -> bool {
-        self.disk.is_case_sensitive()
+    fn case_sensitivity(&self) -> CaseSensitivity {
+        self.disk.case_sensitivity()
     }
     fn script_kind(&self, path: &[u8]) -> Option<ScriptKind> {
         self.disk.script_kind(path)
@@ -4138,6 +4167,9 @@ impl Host for WithOutputs<'_> {
     }
     fn content_mapper_processes(&self) -> Option<&Processes> {
         self.disk.content_mapper_processes()
+    }
+    fn registers_content_mappers(&self) -> bool {
+        self.disk.registers_content_mappers()
     }
     fn parallel(&self, count: usize, work: &(dyn Fn(usize) + Sync)) {
         match self.built_now {
@@ -4235,7 +4267,7 @@ fn check_with_references(
     };
     // True if the process exits after this build, unless a program finds scripts that belong to another tsconfig.
     let ends_the_process = host.ends_the_process(run.is_some()) && room_slot.is_none();
-    let is_case_sensitive = host.is_case_sensitive();
+    let case_sensitivity = host.case_sensitivity();
     let root_config_path = root.config_path.clone();
     let follows_references = !request.build && root.files.is_empty();
     let reports_references =
@@ -4275,11 +4307,11 @@ fn check_with_references(
         return report;
     }
     let resolved = |path: &[u8]| {
-        let path = to_path(path, is_case_sensitive);
+        let path = to_path(path, case_sensitivity);
         Some(&projects[(*index_of.get(&*path)?)?].project)
     };
     let root_index =
-        (index_of.get(&*to_path(&root_config_path, is_case_sensitive))).and_then(|it| *it);
+        (index_of.get(&*to_path(&root_config_path, case_sensitivity))).and_then(|it| *it);
     let about_references: Vec<Vec<ConfigError>> = (projects.iter())
         .map(|p| {
             (verify_project_references(&p.project, request.build, &resolved))
@@ -4295,24 +4327,14 @@ fn check_with_references(
     // A file that belongs to a referenced project is checked there, with that project's options.
     let roots: Vec<Vec<Vec<u8>>> = projects.iter().map(|p| p.project.files.clone()).collect();
     let root_paths: Vec<Vec<Vec<u8>>> = (roots.iter())
-        .map(|roots| roots.iter().map(|it| to_path(it, is_case_sensitive)))
+        .map(|roots| roots.iter().map(|it| to_path(it, case_sensitivity)))
         .map(|paths| paths.map(Cow::into_owned).collect())
         .collect();
-    // The output directory of each project's declaration files, and the source directory it mirrors. `None`: next to
-    // the sources.
     let outputs: Vec<Option<(Vec<u8>, Vec<u8>)>> = projects
         .iter()
         .map(|p| {
-            let options = &p.project.options;
-            let output_dir = [&options.declaration_dir, &options.out_dir]
-                .into_iter()
-                .find(|dir| !dir.is_empty())?;
-            let root_dir = if options.root_dir.is_empty() {
-                parent_directory(&p.project.config_path)
-            } else {
-                options.root_dir.as_slice()
-            };
-            Some((output_dir.clone(), root_dir.to_vec()))
+            let (output_dir, root_dir) = p.project.declaration_output_dir_and_root_dir()?;
+            Some((output_dir.to_vec(), root_dir.to_vec()))
         })
         .collect();
     // In that case there's one program, `root`'s, and it reads what's on disk. Otherwise one program reads what another
@@ -4332,7 +4354,7 @@ fn check_with_references(
             let names = (p.project.references.iter())
                 .map(|it| config::resolve_config_file_name_of_project_reference(&it.path));
             names
-                .filter_map(|name| *index_of.get(&*to_path(&name, is_case_sensitive))?)
+                .filter_map(|name| *index_of.get(&*to_path(&name, case_sensitivity))?)
                 .collect()
         })
         .collect();
@@ -4348,7 +4370,7 @@ fn check_with_references(
         .map(|it| std::iter::once(&it.project.config_path).chain(&it.project.files))
         .map(|mut files| match named {
             Some((Extent::Graph, named)) => {
-                files.any(|file| is_among(named, &to_path(file, is_case_sensitive)))
+                files.any(|file| is_among(named, &to_path(file, case_sensitivity)))
             }
             _ => true,
         })
@@ -4389,36 +4411,37 @@ fn check_with_references(
     let writes_declaration_files = |index: usize| {
         is_read_later[index] && !options_of_projects[index].no_emit && !reads_sources
     };
-    let output_of = |index: usize| {
-        let output = outputs[index].as_ref();
-        output.map(|it| (it.0.as_slice(), it.1.as_slice(), is_case_sensitive))
-    };
     // Not `OutputDts`, for a source outside the common source directory.
     let declaration_file_path = |index: usize, source: &[u8]| {
         let options = &options_of_projects[index];
         let common = outputs[index].as_ref().map(|it| it.1.as_slice());
-        declaration_emit_output_file_path(options, source, common, is_case_sensitive)
+        declaration_emit_output_file_path(options, source, common, case_sensitivity)
     };
     // `GetOutputPathsFor`: `jsFilePath`. `None`: nothing is written for the file, or the output would overwrite the
     // file itself.
     let js_file_path = |index: usize, source: &[u8]| {
         let options = &options_of_projects[index];
-        if options.no_emit || options.emit_declaration_only || is_declaration_file_name(source) {
+        if options.no_emit
+            || options.emit_declaration_only
+            || is_declaration_file_name(source)
+            || options.is_content_mapped(source)
+        {
             return None;
         }
         let common = outputs[index].as_ref().map(|it| it.1.as_slice());
-        let output = own_emit_output_file_path(options, source, common, is_case_sensitive);
-        (!is_same_path(&output, source, is_case_sensitive)).then_some(output)
+        let output = own_emit_output_file_path(options, source, common, case_sensitivity);
+        (!is_same_path(&output, source, case_sensitivity)).then_some(output)
     };
-    let path_of = |name: Vec<u8>| match is_case_sensitive {
-        true => name,
-        false => to_path(&name, false).into_owned(),
+    let path_of = |name: Vec<u8>| match case_sensitivity {
+        CaseSensitivity::Sensitive => name,
+        CaseSensitivity::Insensitive => to_path(&name, CaseSensitivity::Insensitive).into_owned(),
     };
     let mut expected = Expected::default();
     for (index, sources) in roots.iter().enumerate().filter(|_| !reads_sources) {
         for source in sources {
             if writes_declaration_files(index)
-                && output_declaration_file_name(source, None).is_some()
+                && (output_declaration_file_name(source, None).is_some()
+                    || options_of_projects[index].is_content_mapped(source))
             {
                 expected.add(path_of(declaration_file_path(index, source)), index);
             }
@@ -4441,22 +4464,17 @@ fn check_with_references(
     }
     let mut project_files = ProjectFiles::default();
     for index in (0..count).filter(|&index| is_reached[index]) {
-        for (source, path) in roots[index].iter().zip(&root_paths[index]) {
+        for source in &roots[index] {
             let output_dts = match reads_sources {
                 true => None,
-                false => output_declaration_file_name(source, output_of(index)),
+                false => projects[index].project.output_dts(host, source),
             };
-            if let Some(output_dts) = &output_dts {
-                let output_path = to_path(output_dts, is_case_sensitive).into_owned();
-                let sources = project_files.outputs.entry(output_path).or_default();
-                sources.push(path.clone());
-            }
-            let per_project = project_files.sources.entry(path.clone()).or_default();
-            per_project.push(ProjectFile {
+            let file = ProjectFile {
                 project: index as u32,
                 source: source.clone(),
                 output_dts: output_dts.unwrap_or_default(),
-            });
+            };
+            project_files.add(file, case_sensitivity);
         }
     }
     let project_files = Arc::new(project_files);
@@ -4474,6 +4492,11 @@ fn check_with_references(
         .clamp(1, host.threads().max(1))
         .min(count.max(1));
     let built_now = (!reads_sources).then(|| AtomicUsize::new(0));
+    let is_mapper_failure = |it: &Diagnostic| {
+        bun_sema::content_mapper::is_failure(it.code)
+            && it.external_source.is_empty()
+            && host.registers_content_mappers
+    };
     // `built_before`: the number of projects built so far. `is_last`: every other project is already built. Returns
     // `Err` with the projects that have to be built first, besides the ones it references.
     let build = |index: usize,
@@ -4484,7 +4507,10 @@ fn check_with_references(
         if project.files.is_empty() && project.has_references {
             // `upToDateStatusTypeSolution`: there's no program. `buildProject` reports each of
             // `GetConfigFileParsingDiagnostics` as it comes.
-            let errors = project.errors.iter().filter(|e| !e.is_about_options);
+            let errors = project
+                .errors
+                .iter()
+                .filter(|e| e.kind != ConfigErrorKind::Options);
             let mut last = None;
             let diagnostics: Vec<Diagnostic> = errors
                 .map(|error| {
@@ -4546,7 +4572,7 @@ fn check_with_references(
                     || checked_elsewhere
                         .is_some_and(|checked_elsewhere| checked_elsewhere.contains(path)))
         };
-        let is_root = is_same_path(&project.config_path, &root_config_path, is_case_sensitive);
+        let is_root = is_same_path(&project.config_path, &root_config_path, case_sensitivity);
         project.options.is_build = reports_references || !is_root;
         project.options.build_info_file_name = project.get_build_info_file_name();
         project.options.writes_declaration_files = writes_declaration_files(index);
@@ -4599,9 +4625,23 @@ fn check_with_references(
             awaited.dedup();
             return Err(awaited);
         }
+        // Its declarations would have `any` for what comes from a mapped file. So the other projects read what an earlier
+        // build wrote, as in `tsc`. If there was none, the failure is reported.
+        let lacks_mapped_files =
+            !context.is_reported && checked.diagnostics.iter().any(is_mapper_failure);
+        if lacks_mapped_files {
+            let output_dts = |source: &Vec<u8>| inputs[index].0.output_dts(host.disk, source);
+            let mut outputs = roots[index].iter().filter_map(output_dts).peekable();
+            if outputs.peek().is_some() && outputs.all(|it| host.disk.is_file(&it)) {
+                checked.diagnostics.clear();
+            }
+        }
         // `HandleNoEmitOptions`
         let is_before_emit = |it: &Diagnostic| it.code != incremental::COULD_NOT_WRITE_FILE;
-        if !(no_emit_on_error && checked.diagnostics.iter().any(is_before_emit)) && !reads_sources {
+        if !(no_emit_on_error && checked.diagnostics.iter().any(is_before_emit))
+            && !reads_sources
+            && !lacks_mapped_files
+        {
             let mut files = Vec::new();
             for (source, emitted_text) in std::mem::take(&mut checked.declaration_files) {
                 let path = declaration_file_path(index, &source);
@@ -4736,6 +4776,14 @@ fn check_with_references(
     // `BuildTask.report`: project by project, in build order. What two projects report about a file that both include
     // appears twice.
     let mut not_found = not_found.into_iter().peekable();
+    // A project that's only read, with no file in the directory that was passed, isn't reported.
+    let is_reported =
+        |index: usize| reports_references && has_named[index] || Some(index) == root_index;
+    // Projects that extend the same file have the same errors in it.
+    let mut known_mapper_errors: Vec<&ConfigError> = (0..count)
+        .filter(|&index| is_reported(index))
+        .flat_map(|index| &inputs[index].0.content_mapper_errors)
+        .collect();
     for (index, mut checked) in reports.into_iter().enumerate() {
         while let Some((_, d)) = not_found.next_if(|it| it.0 <= index) {
             // This is the build's error. A plain `tsc` only has what the project reports at its reference.
@@ -4746,15 +4794,34 @@ fn check_with_references(
                 });
             }
         }
-        if let Some(mut checked) = checked.get_mut().take()
-            // A project that's only read, with no file in the directory that was passed, isn't reported.
-            && (reports_references && has_named[index] || Some(index) == root_index)
-        {
-            for d in &mut checked.diagnostics {
-                d.project = index as u32;
-            }
+        let Some(mut checked) = checked.get_mut().take() else {
+            continue;
+        };
+        for d in &mut checked.diagnostics {
+            d.project = index as u32;
+        }
+        if is_reported(index) {
             report.report_task(checked);
             report.projects_checked += usize::from(reports_references);
+        } else if host.registers_content_mappers && !is_excluded[index] {
+            // Except for why it lacks its mapped files, which would silently be `any`.
+            let (project, mut last, mut diagnostics) = (&inputs[index].0, None, Vec::new());
+            for error in &project.content_mapper_errors {
+                if !known_mapper_errors.contains(&error) {
+                    known_mapper_errors.push(error);
+                    diagnostics.push(Diagnostic {
+                        project: index as u32,
+                        ..diagnostic_from_config_error(host, &project.config_path, error, &mut last)
+                    });
+                }
+            }
+            diagnostics.extend(checked.diagnostics.into_iter().filter(is_mapper_failure));
+            if !diagnostics.is_empty() {
+                report.report_task(Report {
+                    diagnostics,
+                    ..Default::default()
+                });
+            }
         }
     }
     report.follows_references = follows_references && named.is_none();
@@ -5072,7 +5139,7 @@ fn text_may_declare_a_global(
 fn is_script(host: &dyn Host, path: &[u8], text: &[u8], options: ParseOptions) -> bool {
     let has = |word: &[u8]| strings::contains(text, word);
     let is_module = |hir: &hir::File| {
-        hir.has_module_syntax || hir.is_js && find_commonjs_indicator(hir).is_some()
+        hir.has_module_syntax || hir.is_js() && find_commonjs_indicator(hir).is_some()
     };
     if !has(b"import") && !has(b"export") && !(is_javascript(path) && has(b"require")) {
         return true;
@@ -5293,6 +5360,83 @@ fn for_each_augmented_file(text: &[u8], visit: &mut dyn FnMut(&[u8])) {
     }
 }
 
+/// True if a line of `text` starts with an import of `name`, outside of every comment and template.
+fn starts_line_with_import_of(text: &[u8], name: &[u8]) -> bool {
+    let mut from = 0;
+    while let Some(found) = strings::index_of(&text[from..], name) {
+        let at = from + found;
+        from = at + name.len();
+        let line = strings::last_index_of_char(&text[..at], b'\n').map_or(0, |it| it + 1);
+        let [before @ .., quote @ (b'"' | b'\'')] = &text[line..at] else {
+            continue;
+        };
+        let before = before.trim_ascii_end();
+        let is_import = [&b"import"[..], b"export", b"}"]
+            .iter()
+            .any(|it| strip_word(before, it).is_some())
+            && (before.ends_with(b"from") || before.ends_with(b"import"));
+        if !is_import || text.get(from) != Some(quote) {
+            continue;
+        }
+        let above = &text[..line];
+        let is_outside_comments = strings::count(above, b"/*") == strings::count(above, b"*/");
+        if is_outside_comments && strings::count_char(above, b'`') % 2 == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// For each name in `named`, the first of its files that imports it. A text may hold the name in a comment.
+fn find_first_importers(
+    host: &dyn Host,
+    files: &[Vec<u8>],
+    options: ParseOptions,
+    mut named: Vec<(Vec<u8>, usize)>,
+) -> FxHashSet<usize> {
+    named.shared_sort_unstable();
+    named.dedup();
+    let mut first = FxHashSet::default();
+    let mut left: Vec<&[(Vec<u8>, usize)]> = named.chunk_by(|a, b| a.0 == b.0).collect();
+    while !left.is_empty() {
+        let mut to_parse: Vec<usize> = left.iter().map(|it| it[0].1).collect();
+        to_parse.sort_numbers();
+        to_parse.dedup();
+        let imported: Vec<Guarded<FxHashSet<Vec<u8>>>> =
+            to_parse.iter().map(|_| Guarded::default()).collect();
+        host.parallel(to_parse.len(), &|at| {
+            let path = &files[to_parse[at]][..];
+            let text = host.read(path).unwrap_or_default();
+            let names = left.iter().filter(|it| it[0].1 == to_parse[at]);
+            let names = names.map(|it| &it[0].0[..]);
+            if names
+                .clone()
+                .all(|name| starts_line_with_import_of(&text, name))
+            {
+                *imported[at].lock() = names.map(<[u8]>::to_vec).collect();
+                return;
+            }
+            let session = Session::new();
+            let atoms = Interner::new_in(&session);
+            let hir = host.parse(session.arena(), path, &text, &atoms, options);
+            let uses = hir.specifier_uses.iter();
+            *imported[at].lock() = uses.map(|it| atoms.bytes(it.spec).to_vec()).collect();
+        });
+        left.retain_mut(|of_name| {
+            let rest: &[(Vec<u8>, usize)] = of_name;
+            let (name, file) = &rest[0];
+            let at = to_parse.partition_point(|it| it < file);
+            let is_imported = imported[at].lock().contains(name);
+            if is_imported {
+                first.insert(*file);
+            }
+            *of_name = &rest[1..];
+            !is_imported && !of_name.is_empty()
+        });
+    }
+    first
+}
+
 /// The files of `files` that a program that starts elsewhere can't see unless it names them: modules that declare nothing for
 /// other files and bring in nothing that could. A file of `files` that one imports is judged by itself. A file beyond them may
 /// declare anything, and of the files that name a package the first brings the package in. A file that another adds to by
@@ -5345,15 +5489,53 @@ fn find_files_others_cannot_see(
         }
     });
     // One file per name is enough to bring the package in, so the first counts.
-    let mut packages = std::mem::take(&mut *packages.lock());
-    packages.shared_sort_unstable();
-    packages.dedup_by(|a, b| a.0 == b.0);
-    for (_, at) in packages {
+    let packages = std::mem::take(&mut *packages.lock());
+    for at in find_first_importers(host, files, options, packages) {
         may_be_seen[at].store(true, Ordering::Relaxed);
     }
     let unseen = files.iter().zip(&may_be_seen);
     let unseen = unseen.filter(|(_, it)| !it.load(Ordering::Relaxed));
     unseen.map(|(file, _)| file.clone()).collect()
+}
+
+/// False if the errors about where the program's files are, or about what they're compiled to, may depend on a root file that
+/// isn't read.
+fn can_skip_unnamed_roots(
+    project: &config::Project,
+    request: &Request,
+    case_sensitivity: CaseSensitivity,
+) -> bool {
+    let options = &project.options;
+    if !options.reports_files_outside_its_roots() {
+        return true;
+    }
+    // To read a file that's parsed for another project anyway costs less than to look through them all.
+    if request.build || request.plan_options.shares_every_file {
+        return false;
+    }
+    // TS5011 names the directory that all source files have in common.
+    if options.root_dir.is_empty() && !options.composite {
+        return false;
+    }
+    let root = match &options.root_dir[..] {
+        [] => parent_directory(&options.config_path),
+        root => root,
+    };
+    // TS5055 and TS5056: an output that's an input too, and two with the same name.
+    let output_directories = [&options.out_dir, &options.declaration_dir];
+    let writes_apart = |file: &[u8]| {
+        let mut directories = output_directories.iter().filter(|it| !it.is_empty());
+        (!is_javascript(file) || !options.out_dir.is_empty())
+            && !directories.any(|it| contains_path(it, file, case_sensitivity))
+    };
+    let mut outputs: FxHashSet<Vec<u8>> = FxHashSet::default();
+    let sources = project.files.iter();
+    let mut sources = sources.filter(|file| !is_declaration_file_name(file));
+    sources.all(|file| {
+        let output = to_path(remove_file_extension(file), case_sensitivity);
+        contains_path(root, file, case_sensitivity)
+            && (options.no_emit || writes_apart(file) && outputs.insert(output.into_owned()))
+    })
 }
 
 /// `check_project`. `named`: of all loaded files, only these files (sorted) and the files they refer to are checked.
@@ -5401,14 +5583,14 @@ fn check_named_files(
         project
             .errors
             .iter()
-            .filter(|error| !error.is_about_options)
+            .filter(|error| error.kind != ConfigErrorKind::Options)
             .map(config_diagnostic),
     );
     let mut always_reported = report.diagnostics.len();
     let is_fallback_project = request.plan_options.project_is_fallback
         && request.project.is_some_and(|it| {
             let it = host::from_argument(&host::from_native(request.cwd), it);
-            is_same_path(&it, &config_path, host.is_case_sensitive())
+            is_same_path(&it, &config_path, host.case_sensitivity())
         });
     let rejects_broken = request.plan_options.rejects_broken_configurations && !is_fallback_project;
     let rejected_program = |diagnostics: Vec<Diagnostic>| RejectedProgram {
@@ -5424,7 +5606,7 @@ fn check_named_files(
     let mut about_options: Vec<Diagnostic> = project
         .errors
         .iter()
-        .filter(|error| error.is_about_options)
+        .filter(|error| error.kind == ConfigErrorKind::Options)
         .map(config_diagnostic)
         .collect();
     project.options.lib_dir = match request.libs {
@@ -5506,14 +5688,14 @@ fn check_named_files(
     let included = project.files.len();
     if !request.plan_options.only_globals
         && !request.plan_options.reports_only_requested_paths
-        && !project.options.reports_files_outside_its_roots()
+        && can_skip_unnamed_roots(&project, request, host.case_sensitivity())
         && let Some(named) = named
     {
         let options = project.options.for_parsing();
-        let is_case_sensitive = host.is_case_sensitive();
+        let case_sensitivity = host.case_sensitivity();
         project.options.roots_read_when_named =
             find_files_others_cannot_see(host, &project.files, options, &|file| {
-                is_among(named, &to_path(file, is_case_sensitive))
+                is_among(named, &to_path(file, case_sensitivity))
             });
     }
     let raw_options = std::mem::take(&mut project.raw_compiler_options);
@@ -5538,7 +5720,14 @@ fn check_named_files(
             room_slot.files_found(session.allocated_bytes() + until_it_is_loaded);
         }
     };
-    let files = Files::load(
+    // The error that a file isn't under `rootDir` lists the files that refer to it.
+    let options_for_every_root = (!project.options.roots_read_when_named.is_empty()
+        && project.options.reports_files_outside_its_roots())
+    .then(|| Options {
+        roots_read_when_named: FxHashSet::default(),
+        ..project.options.clone()
+    });
+    let mut files = Files::load(
         session,
         run,
         host,
@@ -5546,6 +5735,11 @@ fn check_named_files(
         &project.files,
         &files_are_found,
     );
+    if let Some(options) = options_for_every_root
+        && files.has_files_outside_its_roots()
+    {
+        files = Files::load(session, run, host, options, &project.files, &|_| ());
+    }
     host.loaded();
     if is_outdated.is_some_and(|is_outdated| is_outdated()) {
         return report;
@@ -5599,7 +5793,7 @@ fn check_named_files(
     let explain_files = |has_made_diagnostics: bool| {
         let cwd = host::from_native(request.cwd);
         let to_relative_file_name = |file_name: &[u8]| {
-            get_relative_path_from_directory(&cwd, file_name, host.is_case_sensitive())
+            get_relative_path_from_directory(&cwd, file_name, host.case_sensitivity())
         };
         program
             .files
@@ -5642,13 +5836,13 @@ fn check_named_files(
                 FileKind::Json => program.files.hir(FileId(i as u32)).has_parse_diagnostics,
                 // `SkipTypeChecking`, and nothing is emitted for a declaration file.
                 FileKind::Declaration => {
-                    !skip_lib_check && !(skip_default_lib_check && module.is_lib)
+                    !skip_lib_check && !(skip_default_lib_check && module.is_lib())
                         || request.after_file.is_some()
-                            && request.plan_options.after_file_only_for_checked_files
-                            && !module.is_lib
+                            && !request.plan_options.visits_unchecked_files
+                            && !module.is_lib()
                             && !module.is_from_external_library
                 }
-                FileKind::Ts | FileKind::Tsx => true,
+                FileKind::Code(_) => true,
             }
         })
         .map(|i| FileId(i as u32))
@@ -5698,7 +5892,7 @@ fn check_named_files(
     {
         let cwd = host::from_native(request.cwd);
         let is_missing = |path: &[u8]| {
-            is_among(named, &to_path(path, host.is_case_sensitive()))
+            is_among(named, &to_path(path, host.case_sensitivity()))
                 && !program.files.by_path.contains(path)
         };
         let paths = request.paths.iter();
@@ -5747,8 +5941,12 @@ fn check_named_files(
     }
     // If many files are checked, their tasks spread the inference over the threads.
     const LEAST_FILES_PER_CHECKED_FILE: usize = 4;
-    let to_infer = (pass.as_ref().map(|it| it.to_infer))
-        .filter(|_| to_check.len() * LEAST_FILES_PER_CHECKED_FILE <= files_of_full_check);
+    // But one statement can lead to all the files that are left out, and every discard evaluates it again.
+    const MANY_FILES_LEFT_OUT: usize = 2000;
+    let to_infer = (pass.as_ref().map(|it| it.to_infer)).filter(|_| {
+        to_check.len() * LEAST_FILES_PER_CHECKED_FILE <= files_of_full_check
+            || to_check.len() + MANY_FILES_LEFT_OUT <= files_of_full_check
+    });
     let report = check_loaded_files(LoadedFiles {
         host,
         request,
@@ -5911,7 +6109,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
     // diagnostics gives its text up (`Files::free_text`).
     let text_of = |file: FileId| {
         let module = &program.files.modules[file.idx()];
-        if module.is_lib || module.is_leaf && program.files.hir(file).text.is_empty() {
+        if module.is_lib() || module.is_leaf() && program.files.hir(file).text.is_empty() {
             host.read(module.file_name()).unwrap_or_default()
         } else {
             std::borrow::Cow::Borrowed(&program.files.hir(file).text[..])
@@ -6099,19 +6297,21 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             let hir = program.files.hir(file);
             incomplete.lock().push(Incomplete {
                 path: program.files.modules[file.idx()].file_name().to_vec(),
-                is_nested_too_deeply: hir.ran_out_of_stack,
-                deepest_nesting: match hir.ran_out_of_stack {
-                    true => 0,
-                    false => hir.deepest_nesting(),
+                because: match hir.ran_out_of_stack {
+                    true => IncompleteBecause::NestedTooDeeply {
+                        at: (hir.text.get(..hir.error_pos as usize))
+                            .filter(|before| !before.is_empty())
+                            .map(|before| {
+                                let lines = strings::count_char(before, b'\n');
+                                let line_start = strings::last_index_of_char(before, b'\n')
+                                    .map_or(0, |at| at + 1);
+                                (lines as u32 + 1, (before.len() - line_start) as u32 + 1)
+                            }),
+                    },
+                    false => IncompleteBecause::OutOfStack {
+                        deepest_nesting: hir.deepest_nesting(),
+                    },
                 },
-                nested_too_deeply_at: (hir.text.get(..hir.error_pos as usize))
-                    .filter(|before| hir.ran_out_of_stack && !before.is_empty())
-                    .map(|before| {
-                        let lines = strings::count_char(before, b'\n');
-                        let line_start =
-                            strings::last_index_of_char(before, b'\n').map_or(0, |at| at + 1);
-                        (lines as u32 + 1, (before.len() - line_start) as u32 + 1)
-                    }),
             });
         }
         unfinished.lock().extend(outcome.checked);
@@ -6161,9 +6361,9 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
     let lost: Guarded<Vec<usize>> = Guarded::new(Vec::new());
     let note_cycles_entered = file_work
         .filter(|work| !(work.is_last_pass)())
-        .and_then(|work| work.note_cycles_entered);
+        .and_then(|work| work.questions.as_ref()?.note_cycles_entered);
     // Which files are final, and the length of the final prefix in program order. The task that checks the next file
-    // enters a cycle where `tsc --singleThreaded` does. See `Checker::set_first_in_order`.
+    // enters a cycle where `tsc --singleThreaded` does. See `Checker::set_precedence`.
     let final_files = Guarded::new((vec![false; to_check.len()], 0usize));
     // The files that gave up at a limit, which only the last round checks. Locked under `final_files` or alone, and no
     // lock is taken under it.
@@ -6257,7 +6457,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         let rank = |file: FileId| program.files.rank_of_file(file);
         // Except for JavaScript that a build doesn't check for errors: to compute the types of a large library twice is expensive.
         let is_unchecked_js = |file: FileId| {
-            program.files.module(file).facts.is_js && !program.files.is_check_js(file)
+            program.files.module(file).facts.kind.is_js() && !program.files.is_check_js(file)
         };
         if (file_work.is_none() || !is_unchecked_js(to_check[index]))
             && let Some(component) = component
@@ -6279,6 +6479,16 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         same_component
             .take_while(|&it| it < index)
             .all(|before| is_checked[before])
+    };
+    let precedence_of = |index: usize, final_files: &(Vec<bool>, usize)| {
+        let (is_checked, next) = final_files;
+        if (*next..index).all(|before| is_checked[before]) {
+            Precedence::FirstInOrder
+        } else if is_first_in_component(index, final_files) {
+            Precedence::FirstInComponent
+        } else {
+            Precedence::Behind
+        }
     };
     let awaits_parse: Vec<Guarded<bool>> = (to_check.iter())
         .map(|&file| Guarded::new(program.files.awaits_parse(file)))
@@ -6311,12 +6521,17 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
     let has_stopped = &AtomicBool::new(false);
     // A task that starts with a rechecked file gets its own round number, starting here, so task numbers stay unique.
     const FIRST_RECHECK_ROUND: usize = 2;
-    // Every thread takes files from one queue until it's empty. `files`: in program order. `is_last_round`: one thread
-    // checks them all in that order, in one task, which is trusted.
+    #[derive(Copy, Clone, PartialEq)]
+    enum Round {
+        Parallel = 0,
+        /// One thread checks all the files in program order, in one task, which is trusted.
+        Last = 1,
+    }
+    // Every thread takes files from one queue until it's empty. `files`: in program order.
     //
     // A file's check time is only known afterwards. So a thread only reserves the rest of its run, and a thread that
     // finds the queue empty takes half of another thread's run (`steal_run`).
-    let run_tasks = |round: usize, files: &[usize], expected: Requested, is_last_round: bool| {
+    let run_tasks = |round: Round, files: &[usize], expected: Requested| {
         #[cfg(test)]
         let tasks_before = tasks_run.load(Ordering::Relaxed);
         // For the lines that say where the threads of a round were. The tests print them too: trees are gone by then, and a
@@ -6351,19 +6566,18 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         let cost: usize = files.iter().map(|&file| size_of(file)).sum();
         // A checker is replaced after this much cost, because its private tables grow with every file.
         let task_cost = match request.plan_options.task_size {
-            _ if is_last_round => usize::MAX,
+            _ if round == Round::Last => usize::MAX,
             TaskSize::ByCost => (cost / MIN_TASKS).max(1),
             TaskSize::ByCostAndThreads => (cost / MIN_TASKS.max(threads * TASKS_PER_THREAD)).max(1),
             TaskSize::OneFile => 1,
             TaskSize::Unlimited => usize::MAX,
         };
-        let workers = if is_last_round {
-            1
-        } else {
-            threads.min(files.len()).max(1)
+        let workers = match round {
+            Round::Last => 1,
+            Round::Parallel => threads.min(files.len()).max(1),
         };
         let to_infer = (to_infer.zip(visited_ahead))
-            .filter(|_| threads > 1 && !is_last_round && expected == Requested::All);
+            .filter(|_| threads > 1 && round == Round::Parallel && expected == Requested::All);
         (program.infers_ahead).store(to_infer.is_some(), Ordering::Relaxed);
         // The heavy files go first, largest first, so that no thread starts one when the others are nearly done. Then
         // the others in program order, because neighbors use the same types. A single thread takes them all in program
@@ -6372,7 +6586,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         // about and commits that make a long task's invalid: with an eighth of the threshold, every second build of 13,000
         // files of packages did a file of 10 MB twice.
         let heavy_cost = match request.plan_options.task_size {
-            TaskSize::ByCostAndThreads if !is_last_round => (cost / MIN_TASKS).max(1),
+            TaskSize::ByCostAndThreads if round == Round::Parallel => (cost / MIN_TASKS).max(1),
             _ => task_cost,
         };
         let is_heavy = |file: &usize| workers != 1 && size_of(*file) >= heavy_cost;
@@ -6385,7 +6599,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         // those that heavy JavaScript files import, and what those import, go first, in program order, and such a heavy file
         // begins when the last of its own has been taken. Every other heavy file begins at once.
         let mut is_ahead = vec![false; to_check.len()];
-        let waits_for_imports = |file: usize| program.files.hir(to_check[file]).is_js;
+        let waits_for_imports = |file: usize| program.files.hir(to_check[file]).is_js();
         let mut to_follow: Vec<usize> = (queue.iter().copied())
             .filter(|&file| waits_for_imports(file))
             .collect();
@@ -6449,11 +6663,11 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                 *cost_left = cost_left.saturating_sub(size_of(queue[*heavy_taken - 1]));
                 return *heavy_taken - 1..*heavy_taken;
             }
-            let share = match is_last_round {
-                true => usize::MAX,
+            let share = match round {
+                Round::Last => usize::MAX,
                 // Every thread gets some of them, so that they are soon done.
-                false if is_ahead_of_heavy => cost_ahead / (workers * runs_per_thread),
-                false => *cost_left / (workers * runs_per_thread),
+                Round::Parallel if is_ahead_of_heavy => cost_ahead / (workers * runs_per_thread),
+                Round::Parallel => *cost_left / (workers * runs_per_thread),
             };
             let end = match is_ahead_of_heavy {
                 true => heavy + ahead_of_heavy,
@@ -6590,7 +6804,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         let keeps_trees = AtomicBool::new(false);
         let keep_the_trees_that_are_left = || {
             if let Some(work) = file_work
-                && !is_last_round
+                && round == Round::Parallel
                 && (work.is_last_pass)()
                 && !keeps_trees.swap(true, Ordering::Relaxed)
             {
@@ -6613,13 +6827,15 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             let bytes_of_first = bytes_of(first);
             let mut checker = new_checker(expected, spare);
             // A task's index is the index of its first file, which is unique within the round.
-            let round = match visits.lock()[first].rechecks {
-                rechecks if rechecks != 0 && !is_last_round => FIRST_RECHECK_ROUND + rechecks,
-                _ => round,
+            let round_number = match visits.lock()[first].rechecks {
+                rechecks if rechecks != 0 && round == Round::Parallel => {
+                    FIRST_RECHECK_ROUND + rechecks
+                }
+                _ => round as usize,
             };
             let reading = bun_sema::program::ReadingTask::begin();
-            checker.begin_task(first_round + round as u32, first as u32);
-            checker.see_commits(is_last_round);
+            checker.begin_task(first_round + round_number as u32, first as u32);
+            checker.see_commits(round == Round::Last);
             if file_work.is_none() && request.after_file.is_none() {
                 checker.keep_bodies_private();
             }
@@ -6633,21 +6849,19 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                     let visit = &mut visits.lock()[index];
                     visit.commits_compared = program.last_commit();
                     visit.files_done = files_done.load(Ordering::Acquire);
+                    visit.imports_awaited = Vec::new();
                 }
                 {
                     let final_files = final_files.lock();
-                    let (is_checked, next) = &*final_files;
-                    checker.set_first_in_order(
-                        (*next..index).all(|before| is_checked[before]),
-                        is_first_in_component(index, &final_files),
-                    );
+                    checker.set_precedence(precedence_of(index, &final_files));
                     checker.set_first_in_round(is_first_in_round(index, &final_files));
                 }
                 if let Some(work) = file_work {
                     checker.set_requested((work.requested)(file));
                 }
                 checker.record_cycles_entered(note_cycles_entered.is_some());
-                let questions = file_work.and_then(|work| Some((work, work.after_file?)));
+                let questions =
+                    file_work.and_then(|work| Some((work, work.questions.as_ref()?.after_file)));
                 let parts_run = AtomicUsize::new(0);
                 let has_part_given_up = AtomicBool::new(false);
                 let part_has_unshared_variances = AtomicBool::new(false);
@@ -6660,10 +6874,8 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                     let was_discarded = AtomicBool::new(false);
                     let order = {
                         let final_files = final_files.lock();
-                        let (is_checked, next) = &*final_files;
                         (
-                            (*next..index).all(|before| is_checked[before]),
-                            is_first_in_component(index, &final_files),
+                            precedence_of(index, &final_files),
                             is_first_in_round(index, &final_files),
                         )
                     };
@@ -6673,17 +6885,17 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                         let reading = bun_sema::program::ReadingTask::begin();
                         // No other task of the round has that number: the index of each is that of a file.
                         let number = (first_part + part + 1) * to_check.len() + first;
-                        checker.begin_task(first_round + round as u32, number as u32);
-                        checker.see_commits(is_last_round);
-                        checker.set_first_in_order(order.0, order.1);
-                        checker.set_first_in_round(order.2);
+                        checker.begin_task(first_round + round_number as u32, number as u32);
+                        checker.see_commits(round == Round::Last);
+                        checker.set_precedence(order.0);
+                        checker.set_first_in_round(order.1);
                         checker.set_requested(work.requested_while_asked(program.files, file));
                         checker.begin_questions(file);
-                        checker.leave_depth_limit_unreported(is_last_round);
+                        checker.leave_depth_limit_unreported(round == Round::Last);
                         checker.allow_refused_instantiations_of_next_file();
                         loop {
                             ask(&mut checker, part);
-                            if !is_last_round
+                            if round == Round::Parallel
                                 || checker.compute_refused_instantiations()
                                     != RefusedInstantiations::Computed
                             {
@@ -6707,7 +6919,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                         drop(reading);
                         bun_sema::session::give_back_free_memory();
                     };
-                    if is_last_round {
+                    if round == Round::Last {
                         (0..count).for_each(ask_part);
                         meanwhile();
                     } else {
@@ -6719,7 +6931,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                     run: &run_parts,
                     in_parallel: &|count, work| host.parallel(count, work),
                 };
-                let passes_over_depth_limit = file_work.is_some() && is_last_round;
+                let passes_over_depth_limit = file_work.is_some() && round == Round::Last;
                 checker.leave_depth_limit_unreported(passes_over_depth_limit);
                 checker.allow_refused_instantiations_of_next_file();
                 checker.wait_for_evaluations(workers > 1 || to_infer.is_some());
@@ -6747,7 +6959,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                     checker.leave_depth_limit_unreported(false);
                 }
                 if request.plan_options.discards_first_visits
-                    && !is_last_round
+                    && round == Round::Parallel
                     && visits.lock()[index].rechecks == 0
                 {
                     checker.discard_until_recheck();
@@ -6758,7 +6970,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                 {
                     after_file(&mut checker, file);
                 }
-                // The flag stays up for `FileWork::after_file`, which asks whether this visit ran out of stack. What
+                // The flag stays up for `Questions::after_file`, which asks whether this visit ran out of stack. What
                 // that raises itself doesn't count.
                 let incomplete = checker.ran_out_of_stack().then_some(file);
                 // The types of a file are computed by what is asked about it. So the last round asks too, in order and in its one
@@ -6826,6 +7038,8 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                         seen.retain(|&it| {
                             !final_files.0[it] && component_of(it) != component_of(index)
                         });
+                        drop(final_files);
+                        seen.shrink_to_fit();
                         seen
                     };
                     {
@@ -6863,7 +7077,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                         keep_the_trees_that_are_left();
                     }
                     if (work.frees_tree)(file)
-                        && !is_last_round
+                        && round == Round::Parallel
                         && !keeps_trees.load(Ordering::Relaxed)
                     {
                         program.files.note_commit(file);
@@ -6873,7 +7087,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                 if request.stops_like_tsc && checked.has_syntax_errors() && expected == wanted {
                     late_syntax_errors.lock().push(file);
                     has_stopped.store(true, Ordering::Relaxed);
-                } else if program.files.modules[file.idx()].is_leaf
+                } else if program.files.modules[file.idx()].is_leaf()
                     && visited_ahead != Some(file)
                     && file_work.is_none_or(|work| (work.frees_tree)(file))
                 {
@@ -7085,10 +7299,12 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                 let at = declarations_taken.fetch_add(1, Ordering::Relaxed);
                 (at < all.len() && !is_too_late()).then_some(at)
             };
-            // Every declaration that leads to a cycle or a limit is inferred up to there, and discarded.
+            // Every declaration that leads to a cycle or a limit is inferred up to there, and discarded. A large program has many
+            // of those, so a thread goes on while it keeps more of its work than it loses.
             const MOST_TIME_LOST: Duration = Duration::from_millis(50);
             let (mut spare, mut time_lost) = (None, Duration::ZERO);
-            while time_lost < MOST_TIME_LOST
+            let started = Instant::now();
+            while time_lost < MOST_TIME_LOST.max(started.elapsed() / 2)
                 && let Some(first) = take()
             {
                 let (mut at, mut began) = (first, Instant::now());
@@ -7124,7 +7340,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             Some(_) if workers > 1 => {
                 run_with_current_helpers(host, 0, &mut worker(false), &work);
             }
-            _ if is_last_round && has_run_out_of_stack.load(Ordering::Relaxed) => {
+            _ if round == Round::Last && has_run_out_of_stack.load(Ordering::Relaxed) => {
                 run_with_stack_of_last_round(host, &work)
             }
             _ if to_infer.is_some() => host.parallel(threads, &|_| work()),
@@ -7135,9 +7351,9 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             let (took, began, bytes, trees_gone_before_longest_task_ended) = *longest_task.lock();
             bun_core::print_errorln!(
                 "AOT round of the checker | {} | {} files, {} of them heavy, {} that those import go first | {} tasks | {} visits thrown away | wall {} ms | {}.{} of {} threads busy | the first thread found nothing to take at {} ms | the longest task {} ms, begun at {} ms with a file of {} KB | at most {} results stored between two idle moments of a task | the trees of {} files gone, {} before the longest task ended",
-                match is_last_round {
-                    true => "one thread, in order",
-                    false => "all threads",
+                match round {
+                    Round::Last => "one thread, in order",
+                    Round::Parallel => "all threads",
                 },
                 files.len(),
                 heavy,
@@ -7222,7 +7438,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             let mut checker = new_checker(Requested::Types, None);
             checker.begin_task(first_round + ROUND, 0);
             checker.see_commits(true);
-            checker.set_first_in_order(true, true);
+            checker.set_precedence(Precedence::FirstInOrder);
             checker.enter_cycles_again(&cycles);
             checker.commit_after_file(true);
             checker.end_task_after_commits();
@@ -7254,7 +7470,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             if file_work.is_none() && request.after_file.is_none() {
                 checker.keep_bodies_private();
             }
-            checker.set_first_in_order(true, true);
+            checker.set_precedence(Precedence::FirstInOrder);
             checker.transform_before_check(&transformed);
             checker.commit_after_file(true);
             checker.end_task_after_commits();
@@ -7276,14 +7492,14 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         // the files in that order. So one trusted task checks them all.
         #[cfg(feature = "baselines")]
         if !program.files.is_checked_in_program_order() {
-            run_tasks(1, &all, expected, true);
+            run_tasks(Round::Last, &all, expected);
             return session.clear_readers_are_tasks();
         }
-        run_tasks(0, &all, expected, false);
+        run_tasks(Round::Parallel, &all, expected);
         let mut again = std::mem::take(&mut *lost.lock());
         if !again.is_empty() && !has_stopped.load(Ordering::Relaxed) {
             again.shared_sort_unstable();
-            run_tasks(1, &again, expected, true);
+            run_tasks(Round::Last, &again, expected);
         }
         session.clear_readers_are_tasks();
     };
@@ -7434,7 +7650,8 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             if !syntactic.is_empty() {
                 report.diagnostics.truncate(always_reported);
                 per_file_lists = syntactic;
-                incomplete.lock().retain(|it| it.is_nested_too_deeply);
+                (incomplete.lock())
+                    .retain(|it| matches!(it.because, IncompleteBecause::NestedTooDeeply { .. }));
                 report.files_not_checked = std::mem::take(&mut report.files_checked);
                 break 'stages;
             }
@@ -7463,9 +7680,10 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             *found_by_pass = Some(incremental::Found {
                 semantic: std::mem::take(&mut per_file_lists),
                 declaration: std::mem::take(&mut emit_diagnostics.lock()),
+                variances: program.take_variances_of_cycles(),
                 sharing: program.take_files_that_share_errors(),
                 reporting_once: program.take_files_reporting_once(),
-                cycles: program.take_cycles_met(),
+                encounters: program.take_encounters(),
                 searching: checked
                     .filter(|&it| program.has_searched_program(it))
                     .collect(),
@@ -7475,30 +7693,33 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         if !stops || reports_declaration_errors(options, without_file, &per_file_lists) {
             per_file_lists.append(&mut emit_diagnostics.lock());
         }
-        // `iterateBaseline`: a caller that writes output for every file also does so for the files that aren't checked.
         if let Some(after_file) = request.after_file
-            && !request.plan_options.after_file_only_for_checked_files
+            && request.plan_options.visits_unchecked_files
         {
             let mut is_checked = vec![false; program.files.modules.len()];
             for file in to_check.iter().chain(&only_emitted) {
                 is_checked[file.idx()] = true;
             }
-            for i in 0..program.files.modules.len() {
-                let (file, module) = (FileId(i as u32), &program.files.modules[i]);
-                // TypeScript's own libraries aren't the caller's files. With `libReplacement` a library can be any
-                // file.
-                let is_excluded = match module.is_lib {
-                    true => !options.lib_replacement,
-                    false => !matches!(module.facts.kind, FileKind::Declaration | FileKind::Json),
-                };
-                if is_excluded || is_checked[i] {
-                    continue;
+            host.parallel(1, &|_| {
+                for i in 0..program.files.modules.len() {
+                    let (file, module) = (FileId(i as u32), &program.files.modules[i]);
+                    // TypeScript's own libraries aren't the caller's files. With `libReplacement` a library can be any
+                    // file.
+                    let is_excluded = match module.is_lib() {
+                        true => !options.lib_replacement,
+                        false => {
+                            !matches!(module.facts.kind, FileKind::Declaration | FileKind::Json)
+                        }
+                    };
+                    if is_excluded || is_checked[i] {
+                        continue;
+                    }
+                    let mut checker = boxed_checker(None);
+                    checker.begin_stack_budget();
+                    after_file(&mut checker, file);
+                    checker.end();
                 }
-                let mut checker = boxed_checker(None);
-                checker.begin_stack_budget();
-                after_file(&mut checker, file);
-                checker.end();
-            }
+            });
         }
     }
     report.deepest_stack = deepest_stack.into_inner();

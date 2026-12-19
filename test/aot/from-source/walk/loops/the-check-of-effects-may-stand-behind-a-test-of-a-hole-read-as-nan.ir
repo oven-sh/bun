@@ -1,0 +1,23 @@
+# f1 = join
+# -- source: the-check-of-effects-may-stand-behind-a-test-of-a-hole-read-as-nan.cjs
+# function join(rows) {
+#   let s = "", n = 0;
+#   for (let i = 0; i < rows.length; i++) {
+#     const row = rows[i], name = row[0], value = row[1];
+#     if (name === "b") n += 2;
+#     s = name + value;
+#   }
+#   return [s, n].join();
+# }
+# for (let turn = 0; turn < 3; turn++) print(join(JSON.parse('[["a", 1], ["b"], [1.5]]')));
+# -- end of source
+# A turn that starts again in the generic version first asks whether it has stored anything.
+# RUN: walk f1 mechanisms=all testing=CheckEffectsAtRunTime
+# CHECK-LABEL: code f1
+# CHECK: GetArrayElement {{*}}readsHoleAsNaN
+# CHECK: CheckIterationRestart
+# RUN(ANSWERS): run-in-shell
+# ANSWERS: NaN,2
+# ANSWERS-NEXT: NaN,2
+# ANSWERS-NEXT: NaN,2
+# ANSWERS-NEXT: exited with 0

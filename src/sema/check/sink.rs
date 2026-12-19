@@ -34,7 +34,9 @@
 //! the end of its task, and `finish_file` doesn't read any HIR.
 
 use super::aot::{DiagnosticClass, DiagnosticSubject};
+use super::commit::CommitPoint;
 use super::explain::NOWHERE;
+use super::related::FileSpan;
 use super::*;
 use crate::content_mapper::ExternalDiagnostic;
 use crate::util::SharedSort;
@@ -81,7 +83,7 @@ pub(super) const MAX_SERIALIZATION_LEVEL: u32 = 2;
 pub fn is_reported_once(code: u32) -> bool {
     matches!(
         code,
-        1058 | 1062 | 1320 | 2321 | 2589 | 2590 | 2716 | 2799 | 2800 | 2859 | 5114 | 5115
+        1058 | 1062 | 1320..=1322 | 2321 | 2589 | 2590 | 2716 | 2799 | 2800 | 2859 | 5114 | 5115
     ) || is_circularity_error(code)
 }
 
@@ -91,6 +93,18 @@ pub fn is_circularity_error(code: u32) -> bool {
         code,
         2303 | 2310 | 2313 | 2456 | 2502 | 2506 | 2577 | 2615 | 4109 | 4110 | 7022 | 7023 | 7024
     )
+}
+
+/// A check has met something that only the first one to get there meets, like an error that `is_reported_once`, whether it's
+/// reported or not. The checks of later files find the result.
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Encounter {
+    pub visited: FileId,
+    /// Where it is.
+    pub file: FileId,
+    /// Of what it is. An edit to another place in `file` doesn't change it.
+    pub hash: u64,
+    start: u32,
 }
 
 /// `ast.Diagnostic`
@@ -660,7 +674,7 @@ impl Checker<'_, '_> {
     /// result that follows from such a type doesn't report its errors.
     /// Returns true if `pos` is in such a type.
     pub(super) fn keep_unreached_jsdoc_until_checked(&mut self, file: FileId, pos: u32) -> bool {
-        if file == NOWHERE.0 || !self.hir(file).is_js || !self.reports_semantic_errors(file) {
+        if file == NOWHERE.0 || !self.hir(file).is_js() || !self.reports_semantic_errors(file) {
             return false;
         }
         let is_in_file = |q: &Query| matches!(q, Query::TypeNode(of, _) if *of == file);
@@ -724,6 +738,7 @@ impl Checker<'_, '_> {
             if self.task.file != Some(diagnostic.file) {
                 self.mark_tainted_from(self.frames.len().saturating_sub(1));
             } else {
+                self.note_encounter_of_error(&diagnostic);
                 self.starts_of_discarded_errors.push(diagnostic.start);
                 if let Some(from) = self.expressions_checked_again() {
                     self.mark_tainted_from(from);
@@ -742,8 +757,7 @@ impl Checker<'_, '_> {
             self.keep_errors_of_visit_for_own_message();
         }
         self.note_reported();
-        self.reported.push(diagnostic);
-        self.reported.last_mut().unwrap()
+        self.reported.push_mut(diagnostic)
     }
 
     /// Printing the message of an expression's error can check that expression again. tsc reports what both visits find,
@@ -780,7 +794,7 @@ impl Checker<'_, '_> {
 
     /// True if only the visited file and the files that import it can get to the queries in `stack[from..]`.
     fn is_left_to_importers(&self, from: usize) -> bool {
-        (self.task.file).is_some_and(|file| self.files().module(file).is_closed)
+        (self.task.file).is_some_and(|file| self.files().module(file).is_closed())
             && self.is_reachable_only_by_importers(from..self.stack.len())
     }
 
@@ -872,7 +886,7 @@ impl Checker<'_, '_> {
         };
         let index = p.0 - hir[bound.param_fn[p.idx()]].params.start;
         let is_spread = |e: ExprId| matches!(self.hir(caller)[e].kind, ExprKind::Spread(_));
-        (hir.is_js || hir[p].flags.contains(Flags::OPTIONAL))
+        (hir.is_js() || hir[p].flags.contains(Flags::OPTIONAL))
             && !hir[p].flags.contains(Flags::REST)
             && index as usize >= arguments.len()
             && !self.hir(caller).ids(arguments).any(is_spread)
@@ -1021,8 +1035,16 @@ impl Checker<'_, '_> {
 
     /// Nothing that's in progress is stored, and no loop that's being analyzed gets into `flowLoopCache`.
     pub(super) fn store_nothing_in_progress(&mut self) {
+        if !self.are_type_errors_read() {
+            return;
+        }
         self.mark_tainted_from(0);
         self.rejected_at = self.work;
+    }
+
+    /// A build requests `Types` for some of its files only.
+    pub(super) fn are_type_errors_read(&self) -> bool {
+        self.expected != Requested::Types || self.files().is_compile_build()
     }
 
     /// Takes the diagnostics reported from index `from` on, for a caller that stores or rewrites
@@ -1125,6 +1147,7 @@ impl Checker<'_, '_> {
         if self.serialization_level >= MAX_SERIALIZATION_LEVEL
             && (self.task.file == Some(diagnostic.file) || is_circularity_error(diagnostic.code))
         {
+            self.note_encounter_of_error(&diagnostic);
             return self.discard_task_unless_first();
         }
         // Only the check of that file or an earlier one reports a cycle, and to do that it has to go around the cycle
@@ -1213,6 +1236,34 @@ impl Checker<'_, '_> {
         }
     }
 
+    /// The start of the text at the span and `kind` tell it from the others in its file.
+    #[cold]
+    pub(super) fn note_encounter(&mut self, (file, start, end): FileSpan, kind: u64) {
+        if file.idx() < self.files().modules.len() && !self.discard_if_ahead() {
+            // A call can contain whole functions.
+            const MOST_BYTES: u32 = 256;
+            let end = end.min(start.saturating_add(MOST_BYTES));
+            let text = self.hir(file).text.get(start as usize..end as usize);
+            self.encounters.push(Encounter {
+                visited: self.task.file.unwrap_or(file),
+                file,
+                hash: crate::util::fx_hash(&(kind, text)),
+                start,
+            });
+        }
+    }
+
+    #[cold]
+    fn note_encounter_of_error(&mut self, error: &Reported) {
+        // The arguments name the declaration, and the span can be in its body.
+        let end = match is_circularity_error(error.code) {
+            true => error.start,
+            false => error.end,
+        };
+        let kind = crate::util::fx_hash(&(error.code, &error.args));
+        self.note_encounter((error.file, error.start, end), kind);
+    }
+
     /// `owner` is the query whose entry the diagnostic belongs to, or `None` if it belongs to the
     /// task.
     fn log_diagnostic(&mut self, owner: Option<Query>, diagnostic: Reported) {
@@ -1222,12 +1273,8 @@ impl Checker<'_, '_> {
         if self.is_type_checked && self.task.file == Some(diagnostic.file) {
             return;
         }
-        if is_circularity_error(diagnostic.code)
-            && diagnostic.file.idx() < self.files().modules.len()
-            && !self.discard_if_ahead()
-        {
-            let cycle = crate::util::fx_hash(&(diagnostic.code, &diagnostic.args));
-            self.cycles_met.push((diagnostic.file, cycle));
+        if is_reported_once(diagnostic.code) {
+            self.note_encounter_of_error(&diagnostic);
         }
         // `GetGlobalDiagnostics` runs after the last `checkSourceFile` and before `Emit` or a baseline writer. Whatever
         // those two are the first to evaluate isn't stored, so the check of a later file that needs it evaluates it
@@ -1343,8 +1390,8 @@ impl Checker<'_, '_> {
     }
 
     /// Takes the diagnostics that a commit publishes. A query's diagnostics go with the query's entry, which the commit
-    /// stores. The task's own diagnostics go once the file has been checked to the end (`is_between_files`). If the
-    /// task is discarded before that, the task that rechecks the file reports them.
+    /// stores. The task's own diagnostics go once the file has been checked to the end (`CommitPoint::BetweenFiles`).
+    /// If the task is discarded before that, the task that rechecks the file reports them.
     ///
     /// Returns `None` if the commit has to wait:
     /// - One of them is a callback that hasn't been called yet. `check_file` calls it at the end of the file.
@@ -1358,7 +1405,7 @@ impl Checker<'_, '_> {
     /// fails or the task is discarded: the recheck hits the cached entry and never reports them.
     pub(super) fn take_diagnostics_for_commit(
         &mut self,
-        is_between_files: bool,
+        point: CommitPoint,
     ) -> Option<[Logged; 2]> {
         let while_writing_immediately = self.task.logged_while_writing_immediately();
         let logged = &mut self.task.diagnostics;
@@ -1371,12 +1418,12 @@ impl Checker<'_, '_> {
         let must_wait = |it: &(Option<Query>, Reported)| {
             it.1.deferred.is_some() || it.0.is_some_and(is_withheld)
         };
-        if !is_between_files && logged.iter().any(must_wait) {
+        if point == CommitPoint::WithinFile && logged.iter().any(must_wait) {
             return None;
         }
         let mut to_publish: Vec<(usize, (Option<Query>, Reported))> = Vec::new();
         for (at, it) in logged.iter_mut().enumerate() {
-            if is_between_files
+            if point == CommitPoint::BetweenFiles
                 || it
                     .0
                     .is_some_and(|q| is_same_in_every_task(q) && !is_withheld(q))
@@ -1384,7 +1431,7 @@ impl Checker<'_, '_> {
                 to_publish.push((at, std::mem::replace(it, (None, Reported::placeholder()))));
             }
         }
-        if is_between_files {
+        if point == CommitPoint::BetweenFiles {
             logged.clear();
         }
         let mut directives = Default::default();

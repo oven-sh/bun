@@ -16,6 +16,7 @@ mod check_order;
 mod check_source_file;
 pub mod commit;
 mod context;
+pub(crate) mod creation_order;
 mod decl;
 mod decorators;
 mod enclosing_declaration;
@@ -94,6 +95,7 @@ mod visit_node;
 
 use crate::atom::{Atom, Atoms, known};
 use crate::bind::{AssignmentKind, AssignmentTarget, Bound, ModuleInstanceState, SymFlags};
+use crate::check::symbols::IterationProtocol;
 use crate::hir::{self, *};
 use crate::local::MaybeLocal;
 use crate::program::{FileId, Files, ModuleCell, ModuleTrees, Sym};
@@ -106,8 +108,10 @@ use crate::types::*;
 use crate::util::{FxHashMap, List, OrderedSet};
 use aot::DiagnosticClass;
 use bun_threading::Guarded;
-use errors_aliases::SpecifierSite;
-pub use errors_declaration_emit::{DeclaredImport, ExportKind, NamedGlobal};
+use errors_aliases::{SpecifierSite, SpecifierUsage};
+pub use errors_declaration_emit::{
+    DeclaredImport, ExportKind, Linkage, NamedGlobal, Untyped, names_declared_by,
+};
 use errors_names_and_exports::{root_declaration, root_pattern};
 use errors_small::SymbolAtLocation;
 use errors_type_nodes::array_element_type_node;
@@ -117,7 +121,7 @@ pub use regexp_scanner::get_spelling_suggestion;
 use regexp_scanner::spelling_suggestion;
 use shape::members_among;
 use sink::{Arg, Deferred, NonexistentProperty, Reported, TypeNotIterable};
-pub use sink::{is_circularity_error, is_reported_once};
+pub use sink::{Encounter, is_circularity_error, is_reported_once};
 use spans::end_of_brackets;
 use spans::is_identifier_part;
 use spans::skip_trivia;
@@ -133,6 +137,7 @@ use task::{Open, OrderDependent, Stored, Task, WORK_TRAP_DISARMED};
 pub use call::ResolvedCall;
 pub use shape::Members;
 pub use spans::{compute_ecma_line_starts, normalize_jsdoc_type_source_text};
+pub use task::Precedence;
 
 const RECENT_SIGS: usize = 256;
 const RECENT_TYPE_PARAMS: usize = 64;
@@ -371,8 +376,8 @@ pub struct Program<'s> {
     /// symbol. Written at a commit and by `share_variances`, read on a cache miss in `variances_worker`. Any thread
     /// can add to this map, so it's on the regular heap. See `release`.
     serial_variances: Guarded<FxHashMap<Sym, &'s [u8]>>,
-    /// The symbols whose variances were measured in a cycle of several symbols.
-    variances_of_cycles: Guarded<crate::util::FxHashSet<Sym>>,
+    /// The symbols whose variances were measured in a cycle of several symbols, each with a hash of its name.
+    variances_of_cycles: Guarded<FxHashMap<Sym, u64>>,
     /// See `Checker::measures_again`.
     variances_of_discarded_visits: Guarded<FxHashMap<Sym, FileId>>,
     /// See `commit`.
@@ -398,8 +403,11 @@ pub struct Program<'s> {
     pub infers_ahead: std::sync::atomic::AtomicBool,
     /// See `Checker::note_reported_once`.
     files_reporting_once: Guarded<crate::util::FxHashSet<FileId>>,
-    /// See `Program::take_cycles_met`.
-    cycles_met: Guarded<Vec<(FileId, u64)>>,
+    /// See `Program::take_encounters`.
+    encounters: Guarded<Vec<Encounter>>,
+    /// By a file: its aliases for which `Checker::module_with_exports_to_resolve` is some module, and that module. Sorted.
+    aliases_with_exports_to_resolve:
+        crate::util::ShardedMap<FileId, Box<[(crate::bind::SymbolId, Sym)]>, &'s Session>,
     /// The unions that the check of a file has awaited and that have a member which can't be awaited: the rank of the first
     /// such file. See `Checker::was_union_awaited`.
     unions_awaited: Guarded<FxHashMap<TypeId, u32>>,
@@ -816,7 +824,7 @@ impl ProgramInputs {
                 hir.type_params.len(),
                 bound.symbols.len(),
             ];
-            (m.is_leaf, counts)
+            (m.is_leaf(), counts)
         });
         ProgramInputs {
             node_counts: counts.collect(),
@@ -827,7 +835,10 @@ impl ProgramInputs {
 
 /// The file of a program in which no other file is type checked. `None` in a build, where several tasks ask about a file.
 pub(crate) fn only_checked_file(files: &Files<'_>) -> Option<FileId> {
-    if files.is_compile_build() {
+    // A file has the same errors with and without path arguments, so the roots that those leave unread count too.
+    let has_other_root =
+        (files.options.roots_read_when_named.iter()).any(|it| !it.ends_with(b".json"));
+    if has_other_root || files.is_compile_build() {
         return None;
     }
     let mut checked = (0..files.modules.len() as u32).map(FileId).filter(|&file| {
@@ -919,7 +930,8 @@ impl<'s> Program<'s> {
             files_that_share_errors: Default::default(),
             infers_ahead: Default::default(),
             files_reporting_once: Default::default(),
-            cycles_met: Default::default(),
+            encounters: Default::default(),
+            aliases_with_exports_to_resolve: crate::util::ShardedMap::new_in(session),
             unions_awaited: Default::default(),
             orders_clones_as_created: Default::default(),
             generators_compared: Default::default(),
@@ -1055,7 +1067,8 @@ impl<'s> Program<'s> {
         *self.files_that_search_program.get_mut() = Default::default();
         *self.files_that_share_errors.get_mut() = Default::default();
         *self.files_reporting_once.get_mut() = Default::default();
-        *self.cycles_met.get_mut() = Vec::new();
+        *self.encounters.get_mut() = Vec::new();
+        self.aliases_with_exports_to_resolve = crate::util::ShardedMap::new_in(session);
         *self.unions_awaited.get_mut() = FxHashMap::default();
         *self.generators_compared.get_mut() = FxHashMap::default();
         *self.nodes_deferred_by_later_files.get_mut() = FxHashMap::default();
@@ -1268,14 +1281,16 @@ impl<'s> Program<'s> {
             spare_rechecked: Vec::new(),
             inference_contexts: InferenceContexts::default(),
             instantiation_depth: 0,
+            deepest_instantiation: 0,
             instantiation_stack: [TypeId::ERROR; 100],
             outermost_comparison: None,
             instantiation_count: 0,
             instantiations_computed: 0,
             skipped_instantiations: Default::default(),
             keeps_bodies_private: false,
+            visited_file_without_exports: None,
             file_with_known_order: None,
-            cycles_met: Vec::new(),
+            encounters: Vec::new(),
             awaits_evaluations: false,
             is_ahead: false,
             evaluations: Vec::new(),
@@ -1392,6 +1407,7 @@ impl<'s> Program<'s> {
             reverse_mapped_inferences_from: Vec::new(),
             mapped_type_nodes_in_progress: Vec::new(),
             defaults_in_progress: Vec::new(),
+            explicit_types_in_progress: Vec::new(),
             identical_base_types_in_progress: Vec::new(),
             names_of_small_numbers: Default::default(),
             names_of_other_numbers: std::cell::RefCell::new(Box::new([(0, Atom::NONE); 256])),
@@ -1490,7 +1506,6 @@ impl<'s> Program<'s> {
             synthetic_default_import_types: Default::default(),
             union_representatives: Default::default(),
             modules_with_resolved_exports: Default::default(),
-            aliases_with_exports_to_resolve: Default::default(),
             aliases_without_module_member: Default::default(),
             types_of_properties_under_keys: Default::default(),
             keys_that_name_no_private_member: Default::default(),
@@ -1710,7 +1725,7 @@ enum Query {
     /// `TypeSystemPropertyNameResolvedTypeArguments`
     TypeArguments(TypeId),
     /// `TypeSystemPropertyNameAliasTarget`, around the types that `getTargetOfAliasDeclaration` requests.
-    /// The link step finds a cycle that consists only of aliases (`AliasSymbolLinks::is_circular`).
+    /// The link step finds a cycle that consists only of aliases (`AliasSymbolLinks::circularity`).
     AliasTarget(Sym),
     /// `TypeSystemPropertyNameWriteType` of the accessors whose setter has the annotation at the
     /// node.
@@ -2115,14 +2130,6 @@ mod marks {
 
     impl Marks {
         #[inline]
-        pub(super) fn new(tainted: bool, drops_reported: bool) -> Self {
-            Self {
-                tainted,
-                drops_reported,
-            }
-        }
-
-        #[inline]
         pub(super) fn both() -> Self {
             Self {
                 tainted: true,
@@ -2386,6 +2393,16 @@ enum CachedInCycle {
     Member(PropId),
 }
 
+/// Whether a `Query::Expr` or a `Query::LiteralProp` has read members from `anonymous_members_in_place`.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum InPlaceMembers {
+    /// Also if there's no next visit, see `note_members_in_place_read_above`.
+    Unread,
+    Read,
+    /// Because of `note_checked_again_with_assigned_type`.
+    ReadAndCheckedAgain,
+}
+
 /// Metadata for an entry of `Checker::stack`.
 #[derive(Copy, Clone)]
 struct QueryFrame {
@@ -2409,12 +2426,9 @@ struct QueryFrame {
     /// It's a `Query::Expr`, and a nested visit of the expression has stored its type since the
     /// frame was pushed. Every later visit is a cache hit, which reports nothing.
     is_stored_by_nested_visit: bool,
-    /// It's a `Query::Expr` or a `Query::LiteralProp`, and has read members from `anonymous_members_in_place`.
     /// `checkExpression` doesn't store anything, and the next visit sees whatever members exist by then, so no
-    /// type is stored here either. Not set if there's no next visit, see `note_members_in_place_read_above`.
-    has_read_members_in_place: bool,
-    /// It `has_read_members_in_place` because of `note_checked_again_with_assigned_type`.
-    is_checked_again_by_next_pass: bool,
+    /// type is stored here either if they were read.
+    in_place_members: InPlaceMembers,
     /// The next visit gets another type for a name that was read under it. See `note_unassigned_type`.
     has_read_unassigned_type: bool,
     /// The next visit doesn't report it again. See `keep_errors_about_unassigned_type`.
@@ -2441,7 +2455,7 @@ impl QueryFrame {
         QueryFrame {
             serial,
             entry_depth: 0,
-            marks: Marks::new(false, false),
+            marks: Marks::default(),
             circular: false,
             reported_from: 0,
             class: 0,
@@ -2449,8 +2463,7 @@ impl QueryFrame {
             has_result: false,
             incomplete_flow: false,
             is_stored_by_nested_visit: false,
-            has_read_members_in_place: false,
-            is_checked_again_by_next_pass: false,
+            in_place_members: InPlaceMembers::Unread,
             has_read_unassigned_type: false,
             keeps_reported: false,
             has_reported: false,
@@ -2681,7 +2694,7 @@ pub struct Checker<'p, 's> {
     /// The sides for which `resolveDeclaredMembers` or `resolveAnonymousTypeMembers` assigned
     /// `earlySymbols` at the request of a computed name that was being bound for `late_binding_by_symbol`.
     /// No outer call assigns the members again, so no type of the container gets the late-bound members.
-    permanently_early_bound: crate::util::FxHashSet<(Sym, bool)>,
+    permanently_early_bound: crate::util::FxHashSet<(Sym, ClassSide)>,
     flow_type_cache: FlowTypeCache,
     /// `NodeCheckFlagsTypeChecked` on the name of a property access, until the end of the check of its
     /// file: `true` if its 2339 has been created, `false` if only the callback that exists may
@@ -2730,7 +2743,7 @@ pub struct Checker<'p, 's> {
     /// type at a limit, each with the serial number of the mapper's activation and a flag that's
     /// true if `limits` changed. While the mapper is active, no path to the limit is taken twice
     /// (`activeTypeMappersCaches`). The next caller hits the limit itself. An entry stored while no mapper was active has
-    /// the number 0 and serves every caller until the end of the file.
+    /// the number 0 and serves every caller until the end of the task.
     instantiations_up_to_a_limit: FxHashMap<(TypeId, MapperId), (u32, TypeId, Option<u64>)>,
     /// The members of the references whose index infos were instantiated up to the limit, where they can't be stored.
     /// `ObjectFlagsMembersResolved` is set at any limit, so the next request reports nothing.
@@ -2816,8 +2829,6 @@ pub struct Checker<'p, 's> {
     /// `moduleSymbolLinks.resolvedExports != nil`, for the modules for which `getExportsOfModuleWorker` asks for types.
     /// See `resolve_exports_of_module`.
     modules_with_resolved_exports: crate::util::FxHashSet<Sym>,
-    /// By a file: its aliases for which `module_with_exports_to_resolve` is some module, and that module. Sorted.
-    aliases_with_exports_to_resolve: FxHashMap<FileId, Box<[(crate::bind::SymbolId, Sym)]>>,
     /// The aliases that `resolve_exports_for_missing_member` has run for.
     aliases_without_module_member: crate::util::FxHashSet<Sym>,
     /// By a holder and a union of keys that each name a property of it: the declared types of those properties, each
@@ -2858,8 +2869,8 @@ pub struct Checker<'p, 's> {
     errors_met_in_later_files: FxHashMap<(FileId, u32), (u32, bool)>,
     /// What the task adds to `Program::unions_awaited` when it commits.
     unions_awaited: FxHashMap<TypeId, u32>,
-    /// What the task adds to `Program::cycles_met` when it commits.
-    cycles_met: Vec<(FileId, u64)>,
+    /// What the task adds to `Program::encounters` when it commits.
+    encounters: Vec<Encounter>,
     /// The clones of type parameters that the walk of the visited file has met: which of the types that
     /// `note_signatures_resolved` has noted has them, by number.
     clones_created: FxHashMap<TypeId, u32>,
@@ -2989,10 +3000,12 @@ pub struct Checker<'p, 's> {
     rechecks_at: usize,
     /// How many instantiations missed every cache.
     instantiations_computed: u64,
-    /// What `skip_instantiation_of_function` has added to `instantiation_count` since `check_file` began.
+    /// What `skip_instantiation_of_function` has added to `instantiation_count`.
     skipped_instantiations: instantiate::SkippedInstantiations,
     /// See `keep_bodies_private`.
     keeps_bodies_private: bool,
+    /// The visited file, if no other task gets to its declarations. See `is_created_after_in_file`.
+    visited_file_without_exports: Option<FileId>,
     /// See `knows_order_of_creation`.
     file_with_known_order: Option<FileId>,
     /// See `wait_for_evaluations`.
@@ -3013,9 +3026,9 @@ pub struct Checker<'p, 's> {
     members_in_place_hits: u64,
     /// `work` at the last of them.
     members_in_place_hit_at: u64,
-    /// How many times `instantiate` returned the error type at a limit since `check_file` began.
+    /// How many times `instantiate` returned the error type at a limit.
     instantiation_limit_hits: u64,
-    /// The sum of the two at the end of each file that `check_file` has finished.
+    /// The sum of `limits` at the end of each file that `check_file` has finished.
     limits_in_earlier_files: u64,
     /// How many comparisons were `TernaryMaybe` because both types were deeply nested (`isDeeplyNestedType`).
     /// That depends on the comparisons in progress and on the order in which the types were created.
@@ -3211,12 +3224,12 @@ pub struct Checker<'p, 's> {
     /// The interfaces for which `has_this_type` is in progress.
     this_types_in_progress: Vec<Sym>,
     /// The `getResolvedMembersOrExportsOfSymbol` calls that are binding computed names, with `earlySymbols` in
-    /// `links[resolutionKind]`. Each entry is the depth of `stack` at that point, the container, and true for
-    /// the exports. See `is_late_binding`. If `earlySymbols` is nil, only the outermost call has an entry.
-    late_binding: Vec<(usize, Sym, bool)>,
-    /// The containers (with true for the exports) for which `getLateBoundSymbol` itself is calling
+    /// `links[resolutionKind]`. Each entry is the depth of `stack` at that point, the container, and its
+    /// side. See `is_late_binding`. If `earlySymbols` is nil, only the outermost call has an entry.
+    late_binding: Vec<(usize, Sym, ClassSide)>,
+    /// The sides of containers for which `getLateBoundSymbol` itself is calling
     /// `getMembersOfSymbol` or `getExportsOfSymbol`.
-    late_binding_by_symbol: Vec<(Sym, bool)>,
+    late_binding_by_symbol: Vec<(Sym, ClassSide)>,
     /// The classes and interfaces whose `declaredMembers` are in place and whose members are being resolved. A request in
     /// the meantime resolves the members again, but it doesn't bind their names again.
     declared_names: Vec<shape::DeclaredNames>,
@@ -3419,6 +3432,8 @@ pub struct Checker<'p, 's> {
     /// The type parameters whose `resolvedDefaultType` is `resolvingDefaultType`, each with the height
     /// of `stack` when that began. The flag is true once it has become `circularConstraintType`.
     defaults_in_progress: Vec<(TypeId, usize, bool)>,
+    /// `resolvingExplicitTypeOfSymbol`, each with the height of `stack` when it was added.
+    explicit_types_in_progress: Vec<(flow::SymbolInDottedName<'p>, usize)>,
     /// The type references for which `getSingleBaseForNonAugmentingSubtype` has set
     /// `ObjectFlagsIdenticalBaseTypeCalculated` and hasn't returned, each with the height of `stack` when that began.
     identical_base_types_in_progress: Vec<(TypeId, usize)>,
@@ -3511,8 +3526,8 @@ pub struct Checker<'p, 's> {
     reverse_mapped_source_stack: Vec<(TypeId, u32)>,
     reverse_mapped_target_stack: Vec<(TypeId, u32)>,
     /// The class expressions that have two entries in `deferred_nodes`, the first for their type
-    /// parameters. The flag is true once `checkDeferredNodes` has reached the first.
-    deferred_type_parameters: Vec<(ExprId, bool)>,
+    /// parameters. Each has the entry that `checkDeferredNodes` reaches next.
+    deferred_type_parameters: Vec<(ExprId, check_source_file::ClassEntry)>,
     /// The identifiers that `getResolvedSymbol` couldn't resolve, held until `report_unresolved_identifiers`.
     unresolved_identifiers: Vec<(FileId, ExprId, Atom)>,
     /// Entries of `Log::node_keys`. See the function of the same name.
@@ -3627,6 +3642,8 @@ pub struct Checker<'p, 's> {
     /// resolutions are made eagerly.
     serialization_level: u32,
     instantiation_depth: u32,
+    /// The greatest `instantiation_depth` of a `begin_height` inside the innermost one.
+    deepest_instantiation: u32,
     /// `instantiationCount`: the instantiations computed since the last statement, type node or expression check began.
     instantiation_count: u32,
     /// After `type_arguments_related_to` returns false, the index of the unrelated pair.
@@ -3780,8 +3797,8 @@ pub struct Checker<'p, 's> {
     /// signature and check nothing.
     resolutions_with_unused_result: u32,
     /// A node that `checkExpressionEx` is checking while no query for it is in `stack`, and the depth of `stack` when
-    /// that began. It's the argument whose generic signature `instantiateTypeWithSingleGenericCallSignature` is
-    /// instantiating, or the `JsxAttributes` of an element.
+    /// that began. It's the argument of `instantiateTypeWithSingleGenericCallSignature`, an object literal whose
+    /// contextual type a member requests, or the `JsxAttributes` of an element.
     expression_without_query: Option<(CurrentNode, usize)>,
 }
 
@@ -3813,12 +3830,19 @@ struct ResolutionStart {
     start: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnwoundRole {
+    /// It's a resolution that's here only so that it's circular when it's entered again.
+    CircularOnly,
+    StartsOver,
+    /// An entry further down in `Checker::unwound` starts over with the same query.
+    StartsOverTwice,
+}
+
 /// See `Checker::unwound`.
 struct UnwoundQuery {
     query: Query,
-    /// False if it's a resolution that's here only so that it's circular when it's entered again.
-    starts_over: bool,
-    is_twice: bool,
+    role: UnwoundRole,
     /// The height of `stack` above the query that waits.
     height: usize,
     is_circular: bool,
@@ -3828,16 +3852,23 @@ struct UnwoundQuery {
     is_resolution_of_typescript: bool,
 }
 
+/// What a `FailedRestartSearch` knows about `stack` above its `height`.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum AboveHeight {
+    #[default]
+    Unsearched,
+    NothingStartsOver,
+    /// Nothing starts over, until most of `stack_limit_of_rings` is in use.
+    InProgressTwice,
+}
+
 /// `starts_over_from_lower` has looked at `stack` up to `height`, while the frame below that had this serial, and found no
 /// two queries that start over. Without it, every query made in the last quarter of the stack would look at the whole `stack`.
 #[derive(Clone, Copy, Default)]
 struct FailedRestartSearch {
     height: usize,
     serial: u64,
-    /// True if nothing above `height` starts over either.
-    is_final: bool,
-    /// True if it may start over when most of `stack_limit_of_rings` is in use.
-    is_twice: bool,
+    above: AboveHeight,
     contexts: RestartContexts,
 }
 
@@ -3898,6 +3929,13 @@ fn still_has<E, T: PartialEq>(
     name: impl Fn(&E) -> T,
 ) -> bool {
     last.is_none_or(|(at, entry)| entries.get(at).is_some_and(|it| name(it) == entry))
+}
+
+/// What `createPromiseReturnType` makes the promise for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PromiseSite {
+    AsyncFunction,
+    ImportCall,
 }
 
 impl<'p, 's> Checker<'p, 's> {
@@ -4300,30 +4338,29 @@ impl<'p, 's> Checker<'p, 's> {
     #[inline]
     fn push_frame(&mut self, class: u32, next_of_class: u32) {
         // A query made under a context that a non-cacheable query has pushed is non-cacheable too.
-        let tainted = !self.inference_contexts.is_empty()
-            && self.is_innermost_tainted()
-            && !self.is_declared_outside_of_inference();
         // Diagnostics reported under a loop in progress are kept (`taint_from`).
-        let drops_reported =
-            tainted && (self.frames.last()).is_some_and(|frame| frame.marks.drops_reported());
-        let incomplete_flow = tainted
-            && self
-                .frames
-                .last()
-                .is_some_and(|frame| frame.incomplete_flow);
+        let (marks, incomplete_flow) = match self.frames.last() {
+            Some(innermost)
+                if !self.inference_contexts.is_empty()
+                    && innermost.marks.tainted()
+                    && !self.is_declared_outside_of_inference() =>
+            {
+                (innermost.marks, innermost.incomplete_flow)
+            }
+            _ => (Marks::default(), false),
+        };
         self.frames.push(QueryFrame {
             class,
             next_of_class,
             serial: self.work,
             entry_depth: self.instantiation_depth,
-            marks: Marks::new(tainted, drops_reported),
+            marks,
             circular: false,
             reported_from: self.reported.len() as u32,
             has_result: false,
             incomplete_flow,
             is_stored_by_nested_visit: false,
-            has_read_members_in_place: false,
-            is_checked_again_by_next_pass: false,
+            in_place_members: InPlaceMembers::Unread,
             has_read_unassigned_type: false,
             keeps_reported: false,
             has_reported: false,
@@ -4500,11 +4537,9 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// True if nothing that the rest of the visit computes is kept. It ends at the next statement, but a class with all its
-    /// members is one, and what the types of other files need has no end in sight. The types are still all there if it's
-    /// lowering that asks, unless it's the stack that they lack.
+    /// members is one, and what the types of other files need has no end in sight.
     fn rejects_every_query(&self) -> bool {
         self.task.was_discarded()
-            && (!self.answers_lowering || self.needs_stack_of_last_round.get())
     }
 
     /// True if every query is rejected until some frame has been popped. Then a comparison is too: it would expand generic
@@ -4651,16 +4686,16 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// Removes `unwound[from..]`. Calls `forget` with each.
     fn truncate_unwound(&mut self, from: usize, mut forget: impl FnMut(&mut Self, Query)) {
-        while self.unwound.len() > from {
-            let unwound = self.unwound.pop().unwrap();
+        while self.unwound.len() > from
+            && let Some(unwound) = self.unwound.pop()
+        {
             if self.unwound_at.get(&unwound.query) == Some(&self.unwound.len()) {
                 self.unwound_at.remove(&unwound.query);
             }
-            if unwound.is_twice {
-                let below = self
-                    .unwound
-                    .iter()
-                    .rposition(|it| it.starts_over && it.query == unwound.query);
+            if unwound.role == UnwoundRole::StartsOverTwice {
+                let below = self.unwound.iter().rposition(|it| {
+                    it.role != UnwoundRole::CircularOnly && it.query == unwound.query
+                });
                 if let Some(below) = below {
                     self.unwound_at.insert(unwound.query, below);
                 }
@@ -4668,7 +4703,7 @@ impl<'p, 's> Checker<'p, 's> {
             if unwound.is_circular {
                 self.circular_when_unwound.insert(unwound.query);
             }
-            if unwound.starts_over {
+            if unwound.role != UnwoundRole::CircularOnly {
                 forget(self, unwound.query);
             }
         }
@@ -4822,10 +4857,13 @@ impl<'p, 's> Checker<'p, 's> {
             .and_then(|at| self.frames.get(at));
         let is_known = frame.is_some_and(|frame| frame.serial == known.serial)
             && self.are_restart_contexts_open(&known.contexts, floor)
-            && (!known.is_final || known.contexts.floor == floor);
+            && (known.above == AboveHeight::Unsearched || known.contexts.floor == floor);
         if is_known
-            && known.is_final
-            && !(known.is_twice && self.is_most_of_stack_of_rings_in_use())
+            && match known.above {
+                AboveHeight::Unsearched => false,
+                AboveHeight::NothingStartsOver => true,
+                AboveHeight::InProgressTwice => !self.is_most_of_stack_of_rings_in_use(),
+            }
         {
             return false;
         }
@@ -4881,8 +4919,10 @@ impl<'p, 's> Checker<'p, 's> {
                     self.failed_restart_search = FailedRestartSearch {
                         height: self.stack.len(),
                         serial: self.frames.last().map_or(0, |frame| frame.serial),
-                        is_final,
-                        is_twice: false,
+                        above: match is_final {
+                            true => AboveHeight::NothingStartsOver,
+                            false => AboveHeight::Unsearched,
+                        },
                         contexts: self.restart_contexts(floor),
                     };
                 }
@@ -4906,8 +4946,7 @@ impl<'p, 's> Checker<'p, 's> {
             self.failed_restart_search = FailedRestartSearch {
                 height: at + 1,
                 serial: self.frames[at].serial,
-                is_final: true,
-                is_twice: true,
+                above: AboveHeight::InProgressTwice,
                 // What was found doesn't depend on the other contexts.
                 contexts: RestartContexts {
                     floor,
@@ -4939,14 +4978,16 @@ impl<'p, 's> Checker<'p, 's> {
             if !starts_over && (self.lacks_stack_of_rings || !self.is_resolution(query)) {
                 continue;
             }
-            let below = match starts_over {
-                true => self.unwound_at.insert(query, self.unwound.len()),
-                false => None,
+            let role = match starts_over {
+                true => match self.unwound_at.insert(query, self.unwound.len()) {
+                    Some(_) => UnwoundRole::StartsOverTwice,
+                    None => UnwoundRole::StartsOver,
+                },
+                false => UnwoundRole::CircularOnly,
             };
             self.unwound.push(UnwoundQuery {
                 query,
-                starts_over,
-                is_twice: below.is_some(),
+                role,
                 height: outermost + 1,
                 is_circular: false,
                 is_visible: at >= resolution_start,
@@ -5468,7 +5509,7 @@ impl<'p, 's> Checker<'p, 's> {
         };
         let component_of = |file: FileId| files.components.of_file.get(file.idx());
         let is_near = |file: FileId| {
-            component_of(file) == component_of(visited) && files.module(file).is_closed
+            component_of(file) == component_of(visited) && files.module(file).is_closed()
         };
         let mut mentioned = Mentioned {
             is_near: &is_near,
@@ -5494,27 +5535,37 @@ impl<'p, 's> Checker<'p, 's> {
                 Query::WriteType(file, _) => mentioned.file(file),
                 _ => {}
             }
-            while let Some(record) = mentioned.to_visit.pop().filter(|_| !mentioned.is_found) {
-                match record {
-                    Mention::Type(ty) => self.data(ty).visit(&mut mentioned),
-                    Mention::Signature(signature) => {
-                        self.types().sig(signature).visit(&mut mentioned)
-                    }
-                    Mention::Mapper(mapper) => {
-                        for &(from, to) in self.types().mapping(mapper) {
-                            mentioned.ty(from);
-                            mentioned.ty(to);
-                        }
-                    }
-                    Mention::Components(list) => {
-                        self.types().components(list).visit(&mut mentioned)
+            self.search_mentioned(&mut mentioned)
+        })
+    }
+
+    /// True if `ty`, or a type it's built from, mentions a node or a symbol of `file`.
+    fn mentions_file(&self, ty: TypeId, file: FileId) -> bool {
+        self.search_mentioned(&mut Mentioned {
+            is_near: &|it| it == file,
+            is_found: false,
+            seen: Default::default(),
+            to_visit: vec![Mention::Type(ty)],
+        })
+    }
+
+    fn search_mentioned(&self, mentioned: &mut Mentioned<'_>) -> bool {
+        while let Some(record) = mentioned.to_visit.pop().filter(|_| !mentioned.is_found) {
+            match record {
+                Mention::Type(ty) => self.data(ty).visit(mentioned),
+                Mention::Signature(signature) => self.types().sig(signature).visit(mentioned),
+                Mention::Mapper(mapper) => {
+                    for &(from, to) in self.types().mapping(mapper) {
+                        mentioned.ty(from);
+                        mentioned.ty(to);
                     }
                 }
+                Mention::Components(list) => self.types().components(list).visit(mentioned),
             }
-            mentioned.to_visit.clear();
-            mentioned.seen.clear();
-            mentioned.is_found
-        })
+        }
+        mentioned.to_visit.clear();
+        mentioned.seen.clear();
+        mentioned.is_found
     }
 
     /// Like `close_ring_from`, for in-progress state that isn't a query and was started when `stack` had
@@ -6406,7 +6457,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// See `QueryFrame::has_read_members_in_place`. `height` is that of the
+    /// See `QueryFrame::in_place_members`. `height` is that of the
     /// `anonymous_members_in_place` entry that was read. A comparison that began since then isn't
     /// stored either, because in tsgo the entry of one that began earlier replaces it.
     fn note_members_in_place_read_above(&mut self, height: usize) {
@@ -6424,8 +6475,12 @@ impl<'p, 's> Checker<'p, 's> {
             {
                 break;
             }
-            self.frames[at].has_read_members_in_place |=
-                matches!(q, Query::Expr(..) | Query::LiteralProp(..));
+            let members = &mut self.frames[at].in_place_members;
+            if *members == InPlaceMembers::Unread
+                && matches!(q, Query::Expr(..) | Query::LiteralProp(..))
+            {
+                *members = InPlaceMembers::Read;
+            }
         }
     }
 
@@ -6946,7 +7001,6 @@ impl<'p, 's> Checker<'p, 's> {
             _ => (5115, cat!(b"'", names.join(&b"', '"[..]), b"'")),
         };
         let args = self.stringify_args(&[Arg::Bytes(&names)]);
-        // The same types are instantiated over and over, so no depth is enough. Everything is stored, as in tsgo.
         self.report_at_current_node(code, args);
         TypeId::ERROR
     }
@@ -7048,35 +7102,16 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `c.error_at(c.currentNode, ..)`: the computation in progress has reached a limit. Like a
     /// tsgo checker, the task reports it once, at the node it's checking at that moment, and stores
-    /// the results of the queries that began at depth 0. What a task sees is a function of the
-    /// program, so which task reaches the limit, and at which node, is too.
+    /// the results of the queries in progress, however little depth they had left.
     #[cold]
     fn error_at_current_node(&mut self, code: u32) {
-        if !self.report_at_current_node(code, sink::Args::default()) {
-            return;
-        }
-        // A query that began under an instantiation had less depth left than the same query has
-        // from depth 0, where a finite type doesn't reach the limit. tsgo stores its result
-        // regardless, and which types that breaks depends on the order in which it checks files.
-        if let Some(from) = self.frames.iter().position(|frame| frame.entry_depth > 0) {
-            self.mark_tainted_from(from);
-            // That doesn't apply to an infinite type (`is_runaway`), that is, a type node that's in
-            // progress several times.
-            for i in from..self.stack.len() {
-                let q = self.stack[i];
-                if matches!(q, Query::TypeNode(..))
-                    && (self.stack[..i].contains(&q) || self.stack[i + 1..].contains(&q))
-                {
-                    self.frames[i].marks.clear_tainted(&mut self.fully_marked);
-                }
-            }
-        }
+        self.report_at_current_node(code, sink::Args::default());
     }
 
-    /// Returns false if there's no node to report at. Nothing in progress is stored then.
-    fn report_at_current_node(&mut self, code: u32, args: sink::Args) -> bool {
+    /// If there's no node to report at, nothing in progress is stored.
+    fn report_at_current_node(&mut self, code: u32, args: sink::Args) {
         self.note_gave_up();
-        self.report_limit_at_current_node(code, args)
+        self.report_limit_at_current_node(code, args);
     }
 
     /// Call in front of `report_limit_at_current_node` at a limit that every evaluation of the type reaches, whatever was
@@ -7095,7 +7130,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// `error_at_current_node(2590)` for a cross product of unions.
     #[cold]
     pub(super) fn refuse_cross_product(&mut self) {
-        // `error_at_current_node` doesn't let these queries store their results.
+        // A later file that finds what these queries store doesn't get to the limit, so they run in program order.
         if self.frames.iter().any(|frame| frame.entry_depth > 0) {
             return self.error_at_current_node(2590);
         }
@@ -7137,7 +7172,7 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `report_at_current_node`, but for what becomes of the task.
-    fn report_limit_at_current_node(&mut self, code: u32, args: sink::Args) -> bool {
+    fn report_limit_at_current_node(&mut self, code: u32, args: sink::Args) {
         let Some(at) = self.span_to_report_limit_at() else {
             // The result is the error type, to which everything is related, and tsgo reports 2589.
             // The count is reset as in tsgo, so the file isn't reported as clean.
@@ -7145,7 +7180,7 @@ impl<'p, 's> Checker<'p, 's> {
                 self.ran_out_of_stack.set(true);
             }
             self.mark_tainted_by_limit();
-            return false;
+            return;
         };
         // Past the limit of 5,000,000, every further instantiation in the statement reports the same error.
         // `sort_and_deduplicate_diagnostics` would keep only one, so don't accumulate millions until then.
@@ -7153,7 +7188,6 @@ impl<'p, 's> Checker<'p, 's> {
         if !self.is_last_diagnostic_of_task(&diagnostic) {
             self.add_diagnostic_of(None, diagnostic);
         }
-        true
     }
 
     /// 2859 in `checkTypeRelatedToEx` without an error node: `errorNode = c.currentNode`.
@@ -7408,7 +7442,9 @@ impl<'p, 's> Checker<'p, 's> {
         if is_argument || self.frames[at].is_quick_type && of != CheckedAgain::GetterInProgress {
             self.note_members_in_place_read_above(at + 1);
             for frame in &mut self.frames[at + 1..] {
-                frame.is_checked_again_by_next_pass = frame.has_read_members_in_place;
+                if frame.in_place_members == InPlaceMembers::Read {
+                    frame.in_place_members = InPlaceMembers::ReadAndCheckedAgain;
+                }
             }
         }
     }
@@ -7787,7 +7823,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// Call after `cache_provisionally` for a `q` that `is_checked_again_by_next_pass`. The next pass of the `resolveCall`
+    /// Call after `cache_provisionally` for a `q` with `ReadAndCheckedAgain`. The next pass of the `resolveCall`
     /// in progress checks the argument again, so it doesn't find the result. A later request for the call gets
     /// `links.resolvedSignature` and checks no argument. Here it's resolved again, and that resolution does find it.
     fn hide_provisional_from_call_in_progress(&mut self, q: Query) {
@@ -8685,23 +8721,36 @@ impl<'p, 's> Checker<'p, 's> {
         })
     }
 
-    /// `createPromiseReturnType`. `error_node` is `fn`, which is an `import()` call
-    /// (`is_import_call`) or an async function.
+    /// `createPromiseReturnType`. `error_node` is `fn`.
     pub(super) fn create_promise_return_type(
         &mut self,
         error_node: (FileId, u32, u32),
-        is_import_call: bool,
+        site: PromiseSite,
         promised_type: TypeId,
     ) -> TypeId {
         let promise_type = self.promise_of(promised_type);
         if promise_type == TypeId::UNKNOWN {
-            self.error_at(error_node, if is_import_call { 2711 } else { 2697 }, &[]);
+            self.error_at(
+                error_node,
+                match site {
+                    PromiseSite::ImportCall => 2711,
+                    PromiseSite::AsyncFunction => 2697,
+                },
+                &[],
+            );
             return TypeId::ERROR;
         }
         // `getGlobalPromiseConstructorSymbol`
         let constructor = self.get_global_symbol(known::Promise, SymFlags::VALUE, Some(2468));
         if constructor.is_none() {
-            self.error_at(error_node, if is_import_call { 2712 } else { 2705 }, &[]);
+            self.error_at(
+                error_node,
+                match site {
+                    PromiseSite::ImportCall => 2712,
+                    PromiseSite::AsyncFunction => 2705,
+                },
+                &[],
+            );
         }
         promise_type
     }
@@ -8712,21 +8761,19 @@ impl<'p, 's> Checker<'p, 's> {
         yielded: TypeId,
         returned: TypeId,
         next: TypeId,
-        is_async: bool,
+        protocol: IterationProtocol,
     ) -> TypeId {
-        let (generator, iterable_iterator) = if is_async {
-            (known::AsyncGenerator, known::AsyncIterableIterator)
-        } else {
-            (known::Generator, known::IterableIterator)
+        let (generator, iterable_iterator) = match protocol {
+            IterationProtocol::Async => (known::AsyncGenerator, known::AsyncIterableIterator),
+            IterationProtocol::Sync => (known::Generator, known::IterableIterator),
         };
         // `resolveIterationType`
-        let (yielded, returned) = if is_async {
-            (
+        let (yielded, returned) = match protocol {
+            IterationProtocol::Async => (
                 self.awaited_or_none(yielded).unwrap_or(TypeId::UNKNOWN),
                 self.awaited_or_none(returned).unwrap_or(TypeId::UNKNOWN),
-            )
-        } else {
-            (yielded, returned)
+            ),
+            IterationProtocol::Sync => (yielded, returned),
         };
         let args = [yielded, returned, next];
         if self.global_type_of_arity(generator, 3).is_some() {

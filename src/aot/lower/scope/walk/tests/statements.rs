@@ -4,8 +4,8 @@ use bun_sema::bind::{CommonJsVariable, Decl, ScopeId};
 use bun_sema::hir::{FnKind, ModuleId, Pat, PatId, PatKind, StmtKind};
 
 use super::{
-    created_at, creator_of, has_symbol_use, has_use, is_commonjs_slot, stored_in_loop, used_slots,
-    walked, with_walk,
+    created_at, creator_of, has_symbol_use, has_use, initialized_at, is_commonjs_slot,
+    stored_in_loop, used_slots, walked, with_walk,
 };
 use crate::lower::scope::testing::{
     file_scope, first_statement, function_named, functions_of_kind, only_function, symbol_named,
@@ -179,7 +179,7 @@ fn the_names_other_than_exports_are_slots_only_where_the_wrapper_is_kept() {
     let plain = "exports.a = __filename; \
         module.exports.b = function () { return [require, module, exports, __dirname]; };";
     with_walk(&[("main.cjs", plain)], |_, _, walk| {
-        assert!(!walk.has_wrapper_parameters);
+        assert!(!walk.wrapper.has_parameters());
         let mut slots = used_slots(walk)
             .into_iter()
             .filter(|&slot| is_commonjs_slot(slot));
@@ -187,7 +187,7 @@ fn the_names_other_than_exports_are_slots_only_where_the_wrapper_is_kept() {
     });
     let kept = format!("{HOLDS_EVERY_NAME} {plain}");
     with_walk(&[("main.cjs", kept.as_str())], |hir, bound, walk| {
-        assert!(walk.has_wrapper_parameters);
+        assert!(walk.wrapper.has_parameters());
         let function = walked(walk, only_function(hir, FnKind::Expr));
         for slot in [REQUIRE, MODULE, EXPORTS] {
             let binding = BindingRef::Slot(file_scope(hir, bound), slot);
@@ -203,7 +203,7 @@ fn unstored_name_gets_no_slot() {
          return [require, module, exports, __dirname, __filename]; }};"
     );
     with_walk(&[("main.cjs", source.as_str())], |hir, bound, walk| {
-        assert!(walk.has_wrapper_parameters);
+        assert!(walk.wrapper.has_parameters());
         let function = walked(walk, only_function(hir, FnKind::Expr));
         let scope = file_scope(hir, bound);
         let uses = |slot: ScopeSlot| has_use(walk, function, BindingRef::Slot(scope, slot));
@@ -218,7 +218,7 @@ fn unstored_name_gets_no_slot() {
 fn exports_is_a_slot_only_where_the_file_may_replace_its_exports() {
     let replaced = "exports.a = 1; module.exports = function () { return exports; };";
     with_walk(&[("main.cjs", replaced)], |hir, bound, walk| {
-        assert!(!walk.has_wrapper_parameters);
+        assert!(!walk.wrapper.has_parameters());
         let exports = BindingRef::Slot(file_scope(hir, bound), EXPORTS);
         let function = walked(walk, only_function(hir, FnKind::Expr));
         assert!(has_use(walk, WalkedFunctionId::MODULE_BODY, exports));
@@ -332,6 +332,23 @@ fn callback_of_an_inner_module_is_a_body() {
             function,
             symbol_named(hir, bound, "exports")
         ));
+    });
+}
+
+#[test]
+fn literal_that_an_inner_module_exports_under_a_name_is_walked() {
+    let source = "var __commonJS = (cb, mod) => () => \
+        (mod || cb((mod = { exports: {} }).exports, mod), mod.exports); \
+        var require_a = __commonJS((exports, module) => { \
+            var count = 41; var held = { f: function () { return count; } }; \
+            module.exports = held; }); \
+        export default require_a().f;";
+    with_walk(&[("main.mjs", source)], |hir, bound, walk| {
+        let callback = walked(walk, functions_of_kind(hir, FnKind::Arrow)[2]);
+        let function = walked(walk, only_function(hir, FnKind::Expr));
+        assert_eq!(creator_of(walk, function), Some(callback));
+        let count = symbol_named(hir, bound, "count");
+        assert!(has_symbol_use(walk, function, count));
     });
 }
 
@@ -510,4 +527,33 @@ fn deep_tree_does_not_recurse() {
         let arrow = walked(walk, only_function(hir, FnKind::Arrow));
         assert!(has_symbol_use(walk, arrow, symbol_named(hir, bound, "x")));
     });
+}
+
+#[test]
+fn functions_exported_by_getters_start_at_the_getter_in_import_cycles() {
+    let check = |body_of_b: &str, starts_early: bool| {
+        let source = format!(
+            "var __commonJS = (cb, mod) => () => \
+                (mod || cb((mod = {{ exports: {{}} }}).exports, mod), mod.exports); \
+            var require_b = __commonJS((exports) => {{ {body_of_b} }}); \
+            var require_a = __commonJS((exports) => {{ \
+                Object.defineProperty(exports, 'f', {{ enumerable: true, get: () => f }}); \
+                require_b(); \
+                var count = 41; \
+                function f() {{ return g(); }} \
+                function g() {{ return count; }} \
+                console.log(f()); }}); \
+            require_a();"
+        );
+        with_walk(&[("main.mjs", &source)], |hir, bound, walk| {
+            let initialized = initialized_at(walk, symbol_named(hir, bound, "count"));
+            for name in ["f", "g"] {
+                let function = walked(walk, function_named(hir, name));
+                let is_early = created_at(walk, function) <= initialized;
+                assert_eq!(is_early, starts_early, "{name}: {body_of_b}");
+            }
+        });
+    };
+    check("exports.x = require_a().f();", true);
+    check("exports.x = 1;", false);
 }

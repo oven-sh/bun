@@ -6,12 +6,14 @@ use bun_sema::check::services::{
     Child, NodeRef, Services, SymbolFlags, SymbolOp, SymbolRef, SymbolTable, TypeFlags,
     TypeFormatFlags,
 };
-use bun_sema::check::spans::{compute_ecma_line_starts, skip_trivia, skip_trivia_back, token_end};
+use bun_sema::check::spans::{
+    LanguageVariant, compute_ecma_line_starts, skip_trivia, skip_trivia_back, token_end,
+};
 use bun_sema::config::find_config_of_package;
 use bun_sema::hir::*;
 use bun_sema::json::Json;
 use bun_sema::program::FileId;
-use bun_sema::resolve::{Dialect, ScriptKind};
+use bun_sema::resolve::{CaseSensitivity, ScriptKind, SummaryOptions};
 use bun_sema::session::Session;
 use bun_sema::types::TypeId;
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
@@ -168,16 +170,12 @@ fn parse_as<'s>(
     path: &[u8],
     text: &[u8],
 ) -> Result<File<'s>, TypedFilesError> {
-    let file = bun_sema_parser::summarize_as(
-        Dialect::default(),
-        session.arena(),
-        path,
-        Some(kind),
-        text,
-        atoms,
-        false,
-        true,
-    );
+    let options = SummaryOptions {
+        script_kind: Some(kind),
+        every_file_is_a_module: true,
+        ..SummaryOptions::default()
+    };
+    let file = bun_sema_parser::summarize_as(options, session.arena(), path, text, atoms);
     match file.has_errors || file.has_parse_diagnostics || file.ran_out_of_stack {
         true => Err(TypedFilesError::NotTypeScript {
             path: path.to_vec(),
@@ -204,7 +202,7 @@ impl<'a, 's> Syntax<'a, 's> {
     }
 
     fn token_end(&self, at: u32) -> u32 {
-        token_end(self.text, at as usize, false) as u32
+        token_end(self.text, at as usize, LanguageVariant::Standard) as u32
     }
 
     fn parentheses(&self, expr: ExprId) -> &'a [(ExprId, u32, u32)] {
@@ -1022,6 +1020,15 @@ impl<'a, 's> Syntax<'a, 's> {
             return true;
         }
         let kind = self.file[operand].kind;
+        if matches!(kind, ExprKind::Call(_) | ExprKind::New(_))
+            && context.required[slot.idx()].gte(Level::Postfix)
+            && (self.text.get(..self.file[operand].pos as usize)).is_some_and(|before| {
+                before.ends_with(b"/* @__PURE__ */ ") || before.ends_with(b"/*@__PURE__*/")
+            })
+            && !self.parentheses(operand).is_empty()
+        {
+            return true;
+        }
         let is_logical = |kind: ExprKind| {
             matches!(
                 kind,
@@ -1668,7 +1675,7 @@ impl<'a, 's> Syntax<'a, 's> {
             };
             let Some(&variable) = variables
                 .get(self.word(object.pos))
-                .filter(|_| self.word(callee.pos) == b"__export")
+                .filter(|_| matches!(self.word(callee.pos), b"__export" | b"__exportSetters"))
             else {
                 continue;
             };
@@ -3185,12 +3192,9 @@ impl<'a> Transfer<'_, 'a, '_> {
                     (Order::Slot, [&b"!"[..], &text].concat())
                 }
                 Place::MemberType
-                    if self
-                        .optional_parameter_properties
-                        .contains_key(&(source, key)) =>
+                    if let Some(&(annotation, is_parenthesized)) =
+                        self.optional_parameter_properties.get(&(source, key)) =>
                 {
-                    let (annotation, is_parenthesized) =
-                        self.optional_parameter_properties[&(source, key)];
                     let (open, close): (&[u8], &[u8]) = if is_parenthesized {
                         (b" (", b") | undefined")
                     } else {
@@ -3794,11 +3798,9 @@ impl<'a> Transfer<'_, 'a, '_> {
                         _ if linked.replaced_statements.contains(&(index, id.0)) => continue,
                         StmtKind::Module(_)
                             if depth == 0
-                                && module.merged_augmentation_text(statement).is_some() =>
+                                && let Some(text) = module.merged_augmentation_text(statement) =>
                         {
-                            module
-                                .merged_augmentation_text(statement)
-                                .unwrap_or_default()
+                            text
                         }
                         StmtKind::Module(_) if depth > 0 => continue,
                         StmtKind::Module(_) if !syntax.is_type_only_statement(id) => {
@@ -4250,9 +4252,9 @@ impl ModuleTypes {
 
 fn is_project_source(checker: &Checker<'_, '_>, file: FileId) -> bool {
     let module = checker.p.files.module(file);
-    (matches!(module.facts.kind, FileKind::Ts | FileKind::Tsx)
-        || module.facts.kind == FileKind::Declaration && !module.is_lib && module.is_module())
-        && !module.facts.is_js
+    (matches!(module.facts.kind, FileKind::Code(_))
+        || module.facts.kind == FileKind::Declaration && !module.is_lib() && module.is_module())
+        && !module.facts.kind.is_js()
         && !module.is_from_external_library
 }
 
@@ -4849,7 +4851,7 @@ pub fn build_typed_files(
                 bun_sema::resolve::get_relative_path_from_directory(
                     &folder_of(source),
                     &typed_path,
-                    true,
+                    CaseSensitivity::Sensitive,
                 )
             });
             if let (Some(source), Some(from_source)) = (

@@ -110,6 +110,8 @@ const kClusterListeningId = Symbol("http.server.clusterListeningId");
 const kClusterPendingBind = Symbol("http.server.clusterPendingBind");
 // Under `bun --hot`, maps a reused native server to the http.Server it dispatches to, or to null once another http.Server stopped it.
 let nativeServerOwners: WeakMap<WeakKey, Server | null> | undefined;
+// How many times `bun --hot` has reloaded the program, -1 without --hot.
+const hotReloadGeneration: () => number = $bindgen("jsc_hooks.bind.ts", "hotReloadGeneration");
 // Set on the 'connect'/'upgrade' handoff; closeAll/closeIdleConnections() skip these, as in Node.
 const kHandedOff = Symbol("http.server.socketHandedOff");
 function closeHandle(handle) {
@@ -969,23 +971,7 @@ Server.prototype.listen = function () {
     }
 
     const listeningId = ++server[kClusterListeningId];
-    server.once("listening", () => {
-      // No channel (NODE_UNIQUE_ID inherited by a plain child, or already disconnected): nothing to notify.
-      if (!process.connected || listeningId !== server[kClusterListeningId]) return;
-      cluster.worker.state = "listening";
-      const address = server.address();
-      const isObjectAddress = address !== null && typeof address === "object";
-      const boundHost = host && isObjectAddress ? address : null;
-      const message = {
-        cmd: "NODE_CLUSTER",
-        act: "listening",
-        port: socketPath ? -1 : (isObjectAddress && address.port) || port,
-        data: null,
-        address: socketPath ?? (boundHost && boundHost.address) ?? null,
-        addressType: socketPath ? -1 : boundHost && boundHost.family === "IPv6" ? 6 : 4,
-      };
-      process.send!(message, undefined, kInternalSendOptions);
-    });
+    tellPrimaryOnceListening(server, listeningId, port, host, socketPath);
 
     if (exclusive) {
       announceListening(server, listenHere(server, tls, port, host, socketPath, true, ipv6Only, fd));
@@ -1011,6 +997,27 @@ Server.prototype.listen = function () {
   return this;
 };
 
+// For a listen() that does not ask the primary for its handle.
+function tellPrimaryOnceListening(server, listeningId, port, host, socketPath) {
+  server.once("listening", () => {
+    // No channel (NODE_UNIQUE_ID inherited by a plain child, or already disconnected): nothing to notify.
+    if (!process.connected || listeningId !== server[kClusterListeningId]) return;
+    cluster.worker.state = "listening";
+    const address = server.address();
+    const isObjectAddress = address !== null && typeof address === "object";
+    const boundHost = host && isObjectAddress ? address : null;
+    const message = {
+      cmd: "NODE_CLUSTER",
+      act: "listening",
+      port: socketPath ? -1 : (isObjectAddress && address.port) || port,
+      data: null,
+      address: socketPath ?? (boundHost && boundHost.address) ?? null,
+      addressType: socketPath ? -1 : boundHost && boundHost.family === "IPv6" ? 6 : 4,
+    };
+    process.send!(message, undefined, kInternalSendOptions);
+  });
+}
+
 // https://github.com/nodejs/node/blob/v26.5.0/lib/net.js#L2127-L2139. libuv reports EADDRINUSE later, from listen().
 // Returns whether it listens on a wildcard address.
 function listenHere(server, tls, port, host, socketPath, reusePort, ipv6Only, fd) {
@@ -1027,12 +1034,40 @@ function listenHere(server, tls, port, host, socketPath, reusePort, ipv6Only, fd
   return true;
 }
 
+// The primary's handles that listen() got under `bun --hot`, which a reload leaves open.
+const handlesUnderHot: { key: string; generation: number; handle }[] = [];
+function findHandleOfEarlierLoad(key: string, generation: number) {
+  for (let i = 0; i < handlesUnderHot.length; i++) {
+    const kept = handlesUnderHot[i];
+    if (kept.generation < generation && kept.key === key && kept.handle[kClusterOwner]) return kept;
+  }
+}
+
+function keepHandleUnderHot(key: string, generation: number, handle) {
+  let open = 0;
+  for (let i = 0; i < handlesUnderHot.length; i++) {
+    const kept = handlesUnderHot[i];
+    if (kept.handle[kClusterOwner]) handlesUnderHot[open++] = kept;
+  }
+  handlesUnderHot.length = open;
+  $arrayPush(handlesUnderHot, { key, generation, handle });
+}
+
 // net.Server's listenInCluster, always `sharedOnly` like its TLS servers: Bun.serve can't take connections the primary accepted.
 function listenInCluster(server, tls, port, host, socketPath, ipv6Only, fd) {
   const listeningId = (server[kClusterPendingBind] = ++server[kClusterListeningId]);
   function query(address, queryPort, addressType) {
     const flags = ipv6Only ? 1 : 0;
     const serverQuery = { address, port: queryPort, addressType, fd, flags, sharedOnly: true, isHttp: true };
+    const generation = hotReloadGeneration();
+    const key = generation < 0 ? "" : `${address}:${queryPort}:${addressType}:${fd}`;
+    const kept = generation > 0 ? findHandleOfEarlierLoad(key, generation) : undefined;
+    if (kept) {
+      server[kClusterPendingBind] = undefined;
+      tellPrimaryOnceListening(server, listeningId, port, host, socketPath);
+      if (listenOn(kept.handle)) kept.generation = generation;
+      return;
+    }
     cluster._getServer(server, serverQuery, (errno, handle, reply) => {
       if (listeningId !== server[kClusterListeningId]) {
         handle?.close();
@@ -1046,19 +1081,32 @@ function listenInCluster(server, tls, port, host, socketPath, ipv6Only, fd) {
         server.emit("error", ex);
         return;
       }
-      server[kClusterHandle] = handle;
-      handle[kClusterOwner] = server;
-      try {
-        server[kRealListen](tls, port, host, socketPath, false, false, handle.sharedFd);
-        handle.adopted = true;
-        announceListening(server, false);
-      } catch (err) {
-        // Once Bun.serve() returned, the listener owns the descriptor and handle.close() must not close it again.
-        handle.adopted = !!server[serverSymbol];
-        server.close();
-        emitListenError(server, err, port, host, socketPath, fd);
-      }
+      if (listenOn(handle) && generation >= 0) keepHandleUnderHot(key, generation, handle);
     });
+  }
+
+  function listenOn(handle) {
+    const previousOwner = handle[kClusterOwner];
+    server[kClusterHandle] = handle;
+    handle[kClusterOwner] = server;
+    try {
+      server[kRealListen](tls, port, host, socketPath, false, false, handle.sharedFd);
+      handle.adopted = true;
+      announceListening(server, false);
+      return true;
+    } catch (err) {
+      // Once Bun.serve() returned, the listener owns the descriptor and handle.close() must not close it again.
+      handle.adopted ||= !!server[serverSymbol];
+      if (previousOwner && !server[serverSymbol]) {
+        // The server of the earlier load goes on listening.
+        server[kClusterHandle] = undefined;
+        handle[kClusterOwner] = previousOwner;
+      } else {
+        server.close();
+      }
+      emitListenError(server, err, port, host, socketPath, fd);
+      return false;
+    }
   }
 
   // The (address, port, addressType, fd) tuple keys the primary's handles, so it matches net.Server's.
@@ -1141,6 +1189,11 @@ Server.prototype[kRealListen] = function (
         connectHead?: Buffer,
         isPipelinedDispatch?: boolean,
       ) {
+        if (tls && !socket[kStopParsingOnCloseListener] && (socket.writableEnded || hasPendingWriteCallback(socket))) {
+          socket.destroy();
+          return;
+        }
+
         // An earlier response is still owed on this connection.
         let pipeline;
         if (isPipelinedDispatch) {
@@ -1444,6 +1497,7 @@ function applyServerCustomOptions(server: Server) {
     attachConnection,
     attachSecureConnection,
     tls?.[kPsk],
+    attachUnparsedConnection,
   );
   // The native side keeps the async context it's called in for every handler. What a socket emits runs in nobody's AsyncLocalStorage store, as in Node.
   const frame = AsyncContextFrame.current();
@@ -2402,6 +2456,12 @@ function hasBodyHeaders(headers) {
 
 // The async context that one request enters ends before the next request of the chunk.
 function parserOnIncoming(server, socket, state, req, keepAlive) {
+  if (socket.destroyed) {
+    const { parser } = socket;
+    if (parser) parser.incoming = null;
+    return 0;
+  }
+
   const frame = AsyncContextFrame.current();
   try {
     return dispatchIncoming(server, socket, state, req, keepAlive);
@@ -2411,6 +2471,12 @@ function parserOnIncoming(server, socket, state, req, keepAlive) {
 }
 
 function dispatchIncoming(server, socket, state, req, keepAlive) {
+  if (socket.encrypted && socket.writableEnded && state.incoming.length === 0) {
+    const { parser } = socket;
+    if (parser) parser.incoming = null;
+    return 0;
+  }
+
   resetSocketTimeout(server, socket);
 
   if (req.upgrade) {
@@ -2606,6 +2672,7 @@ function attachConnection(server: Server, socket) {
   if (socket.encrypted) {
     // The native SNI dispatch asks the object in the handle's `data`, which is this socket.
     socket._SNICallback = server._SNICallback;
+    noWriteCallback ??= socket._writableState.writecb;
     socket.resetAndDestroy = resetAndDestroyNotTCP;
   } else {
     if (server[kListenerGeneration]?.isUnix) socket.resetAndDestroy = resetAndDestroyNotTCP;
@@ -2619,7 +2686,31 @@ function attachSecureConnection(server: Server, socket) {
   // What the peer's FIN ends is uWS's decision while it parses the connection, as on a plain one.
   socket.allowHalfOpen = true;
   socket[kSharesWrites] = true;
+  socket.end = nativeSocketEnd;
   nativeConnectionListener(server, socket);
+}
+
+function attachUnparsedConnection(server: Server, socket) {
+  if (socket[kHandle] === undefined) return;
+  // For the timeouts and closeAllConnections().
+  server[kTrackedConnections].add(socket);
+  leaveUnparsed(socket);
+}
+
+function leaveUnparsed(socket) {
+  if (!socket[kHandedOff]) socket[kHandle]?.stopParsing();
+}
+
+// What a Writable holds as the callback of a write() that has none.
+let noWriteCallback;
+function hasPendingWriteCallback(socket) {
+  const state = socket._writableState;
+  if (state.writecb !== noWriteCallback) return true;
+  const buffered = state.getBuffer();
+  for (let i = 0; i < buffered.length; i++) {
+    if (buffered[i].callback !== noWriteCallback) return true;
+  }
+  return false;
 }
 
 // https://github.com/nodejs/node/blob/v26.5.0/lib/net.js#L826-L829
@@ -2725,6 +2816,13 @@ function nativeSocketOnResume(this: any) {
 }
 function onSocketPause(this: any) {
   this._handle?.pause();
+}
+
+// _final waits for the writes ahead of it. As behind the FIN, no request follows meanwhile.
+function nativeSocketEnd(this: any) {
+  NetSocket.prototype.end.$apply(this, arguments);
+  if (this._writableState.writing && this.parser?.incoming?.complete !== false) leaveUnparsed(this);
+  return this;
 }
 
 // Without net.Socket's tick: what the response writes after socket.end() is dropped, as in Node, where both share the socket's Writable.
@@ -3127,7 +3225,7 @@ const kMaxNativeKeepAliveSecs = 0x7fffffff;
 let renderedAutoHeaders = 0;
 let renderedKeepAliveSecs = 0;
 
-function renderNativeHeaders(res) {
+function renderNativeHeaders(res, fromEnd) {
   // Computed in locals and published to the module out-params only at
   // return: String(value) below can run user toString() code that
   // re-enters this function, and |= on the shared slots would merge the
@@ -3227,7 +3325,11 @@ function renderNativeHeaders(res) {
         // Node's _storeHeader sets _last when useChunkedEncodingByDefault is false: no framing header, the body runs until the connection closes.
         closeDelimited = true;
         res._last = true;
-      } else if (res._removedTE) {
+      } else if (
+        res._removedTE &&
+        // Node's _storeHeader sends the length that end() knows before it looks at _removedTE.
+        (!fromEnd || res._removedContLen || res[kFramingFrozenChunked] || headersMap?.["trailer"] !== undefined)
+      ) {
         closeDelimited = true;
         res._last = true;
       } else if (res._removedContLen || res[kFramingFrozenChunked]) {
@@ -3773,7 +3875,7 @@ ServerResponse.prototype.end = function (chunk, encoding, callback) {
   // A replaced writeHead() can have sent the head itself, with write().
   if (!this._headerSent) {
     {
-      const renderedHeaders = renderNativeHeaders(this);
+      const renderedHeaders = renderNativeHeaders(this, true);
       let contentLength;
       try {
         // It throws before it sends anything.
@@ -4081,7 +4183,7 @@ ServerResponse.prototype._send = function (data, encoding, callback, _byteLength
 // The first write takes the head with it, in one native call that throws before it sends anything.
 function writeToHandle(res, handle, chunk, encoding, strict) {
   if (res._headerSent) return handle.write(chunk, encoding, undefined, strict);
-  const renderedHeaders = renderNativeHeaders(res);
+  const renderedHeaders = renderNativeHeaders(res, false);
   let result;
   try {
     result = handle.writeHeadAndWrite(
@@ -4245,7 +4347,7 @@ ServerResponse.prototype.flushHeaders = function () {
   if (handle.flags & NodeHTTPResponseFlags.closed_or_completed) return;
   let renderedHeaders;
   try {
-    renderedHeaders = renderNativeHeaders(this);
+    renderedHeaders = renderNativeHeaders(this, false);
     handle.writeHead(
       this[kSnapshotStatusCode] ?? this.statusCode,
       this[kSnapshotStatusMessage] ?? this.statusMessage,

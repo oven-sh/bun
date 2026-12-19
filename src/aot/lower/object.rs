@@ -16,7 +16,6 @@ use crate::ir::{LayoutId, PropertyKeyId, ValueId};
 pub(crate) struct ObjectBuilder {
     layout: LayoutId,
     state: ObjectState,
-    is_finished: bool,
     waiting_elements: SmallVec<[WaitingElement; 2]>,
     waiting_names: SmallVec<[WaitingElement; 4]>,
 }
@@ -30,6 +29,7 @@ struct WaitingElement {
 enum ObjectState {
     Pending(InitialFields),
     Open { head: ValueId },
+    Finished { head: ValueId },
 }
 
 #[derive(Default)]
@@ -63,7 +63,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         ObjectBuilder {
             layout,
             state: ObjectState::Pending(InitialFields::default()),
-            is_finished: false,
             waiting_elements: SmallVec::new(),
             waiting_names: SmallVec::new(),
         }
@@ -73,8 +72,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let head = self.builder.new_dictionary();
         ObjectBuilder {
             layout: self.file.untyped_layout(&[]),
-            state: ObjectState::Open { head },
-            is_finished: true,
+            state: ObjectState::Finished { head },
             waiting_elements: SmallVec::new(),
             waiting_names: SmallVec::new(),
         }
@@ -84,8 +82,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let head = self.builder.copy_object(source, &[], &[], false);
         ObjectBuilder {
             layout: self.file.untyped_layout(&[]),
-            state: ObjectState::Open { head },
-            is_finished: true,
+            state: ObjectState::Finished { head },
             waiting_elements: SmallVec::new(),
             waiting_names: SmallVec::new(),
         }

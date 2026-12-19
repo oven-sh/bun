@@ -852,14 +852,6 @@ impl IndexType {
     const fn is_overflow(self) -> bool {
         (self.0 >> 31) != 0
     }
-    #[inline]
-    pub(crate) fn set_index(&mut self, index: u32) {
-        self.0 = (self.0 & 0x8000_0000) | (index & 0x7FFF_FFFF);
-    }
-    #[inline]
-    pub(crate) fn set_is_overflow(&mut self, v: bool) {
-        self.0 = (self.0 & 0x7FFF_FFFF) | ((v as u32) << 31);
-    }
 }
 
 const NOT_FOUND: IndexType = IndexType::new(u32::MAX >> 1, false); // maxInt(u31)
@@ -1022,7 +1014,7 @@ pub(crate) fn bss_lazy_bytes(size: usize, align: usize) -> NonNull<u8> {
         // bodies skip writing zero-valued fields.
         mimalloc::patient::mi_zalloc_aligned(size, align).cast::<u8>()
     };
-    NonNull::new(ptr).expect("OOM")
+    NonNull::new(ptr).unwrap_or_else(|| out_of_memory())
 }
 
 /// Size of the shared demand-zero arena backing every `bss_*!` singleton on
@@ -1230,7 +1222,7 @@ pub type IndexMap = HashMap<HashKeyType, IndexType, IndexMapHasher>;
 
 #[derive(Clone, Copy)]
 pub struct Result {
-    hash: HashKeyType,
+    pub hash: HashKeyType,
     pub index: IndexType,
     pub status: ItemStatus,
 }
@@ -1397,8 +1389,8 @@ pub struct BSSStringList<
 
 struct BSSStringListUnused {
     backing_buf: &'static mut [MaybeUninit<u8>],
-    /// One slot per string: limits the string count, and LSan finds heap strings through it.
-    slice_buf: BSSSlots<&'static [u8], BSS_OVERFLOW_BLOCK_SIZE, OVERFLOW_MAX_BLOCKS>,
+    /// One slot per string: LSan finds heap strings through it.
+    slice_buf: BSSSlots<&'static [u8], BSS_OVERFLOW_BLOCK_SIZE, { usize::MAX }>,
 }
 
 mod sealed {
@@ -1562,17 +1554,14 @@ impl<ValueType, const COUNT: usize, const REMOVE_TRAILING_SLASHES: bool>
         bun_wyhash::hash(key)
     }
 
-    pub fn get_or_put(
-        &mut self,
-        denormalized_key: &[u8],
-    ) -> core::result::Result<Result, AllocError> {
+    pub fn get_or_put(&mut self, denormalized_key: &[u8]) -> Result {
         let _key = Self::key_hash(denormalized_key);
 
         let _guard = self.mutex.lock();
         match self.index.entry(_key) {
             std::collections::hash_map::Entry::Occupied(e) => {
                 let v = *e.get();
-                Ok(Result {
+                Result {
                     hash: _key,
                     index: v,
                     status: match v.index() {
@@ -1580,15 +1569,15 @@ impl<ValueType, const COUNT: usize, const REMOVE_TRAILING_SLASHES: bool>
                         i if i == UNASSIGNED.index() => ItemStatus::Unknown,
                         _ => ItemStatus::Exists,
                     },
-                })
+                }
             }
             std::collections::hash_map::Entry::Vacant(e) => {
                 e.insert(UNASSIGNED);
-                Ok(Result {
+                Result {
                     hash: _key,
                     index: UNASSIGNED,
                     status: ItemStatus::Unknown,
-                })
+                }
             }
         }
     }
@@ -1631,6 +1620,7 @@ impl<ValueType, const COUNT: usize, const REMOVE_TRAILING_SLASHES: bool>
         }
     }
 
+    /// Gives the key a new slot. Slots are never freed, and one that it had keeps its value.
     pub fn put(
         &mut self,
         result: &mut Result,
@@ -1638,35 +1628,28 @@ impl<ValueType, const COUNT: usize, const REMOVE_TRAILING_SLASHES: bool>
     ) -> core::result::Result<&mut ValueType, AllocError> {
         let _guard = self.mutex.lock();
 
-        if result.index.index() == NOT_FOUND.index() || result.index.index() == UNASSIGNED.index() {
-            result
-                .index
-                .set_is_overflow(self.backing_buf_used as usize > Self::MAX_INDEX);
-            if result.index.is_overflow() {
-                result.index.set_index(self.overflow_list.len());
-            } else {
-                result.index.set_index(self.backing_buf_used as u32);
-                self.backing_buf_used += 1;
-            }
-        }
-
-        // Insert into `index` only after the slot is materialized below, so a
+        // Insert into `index` only after the slot is materialized, so a
         // failed (fallible) `append` can't leave a dangling hash -> index entry.
-        let ret = if result.index.is_overflow() {
-            if self.overflow_list.len() == result.index.index() {
-                self.overflow_list.append(value)?
-            } else {
-                let ptr = self.overflow_list.at_index_mut(result.index);
-                *ptr = value;
-                ptr
-            }
+        let (index, ret) = if self.backing_buf_used as usize > Self::MAX_INDEX {
+            let index = IndexType::new(self.overflow_list.len(), true);
+            (index, self.overflow_list.append(value)?)
         } else {
-            let idx = result.index.index() as usize;
-            // Raw write — fresh slots are uninit; no drop glue runs.
-            self.backing_buf[idx].write(value)
+            let index = self.backing_buf_used;
+            self.backing_buf_used += 1;
+            let slot = self.backing_buf[index as usize].write(value);
+            (IndexType::new(index.into(), false), slot)
         };
-        self.index.insert(result.hash, result.index);
+        result.index = index;
+        self.index.insert(result.hash, index);
         Ok(ret)
+    }
+
+    /// Gives the key a slot that `put` has made, for this key or for another.
+    pub fn link(&mut self, result: &mut Result, index: IndexType) -> &mut ValueType {
+        let _guard = self.mutex.lock();
+        result.index = index;
+        self.index.insert(result.hash, index);
+        Self::slot_at(&mut self.overflow_list, &mut self.backing_buf, index).expect("made by put")
     }
 
     /// Returns true if the entry was removed.
@@ -1685,6 +1668,8 @@ pub struct BSSOnceMap<ValueType: 'static, const COUNT: usize>(Mutex<BSSOnceMapIn
 
 struct BSSOnceMapInner<ValueType: 'static> {
     index: HashMap<HashKeyType, OnceSlot<ValueType>, IndexMapHasher>,
+    /// The slot that a key has lost, for the `put` of an equal value.
+    removed: HashMap<HashKeyType, &'static Option<ValueType>, IndexMapHasher>,
     slots: BSSSlots<Option<ValueType>, BSS_OVERFLOW_BLOCK_SIZE, OVERFLOW_MAX_BLOCKS>,
 }
 
@@ -1709,6 +1694,7 @@ impl<ValueType, const COUNT: usize> BSSOnceMap<ValueType, COUNT> {
         let (this, backing_buf) = bss_lazy_slice(COUNT);
         this.write(Self(Mutex::new(BSSOnceMapInner {
             index: HashMap::default(),
+            removed: HashMap::default(),
             slots: BSSSlots::new(backing_buf),
         })))
     }
@@ -1723,29 +1709,60 @@ impl<ValueType, const COUNT: usize> BSSOnceMap<ValueType, COUNT> {
         self.0.lock().index.insert(result.hash, None);
     }
 
+    pub fn get(&self, denormalized_key: &[u8]) -> Option<&'static ValueType> {
+        let hash = BSSMapInner::<ValueType, COUNT, true>::key_hash(denormalized_key);
+        (*self.0.lock().index.get(&hash)?)?.as_ref()
+    }
+
+    /// The value that the key had when it was removed.
+    pub fn removed_value(&self, result: &OnceResult<ValueType>) -> Option<&'static ValueType> {
+        self.0.lock().removed.get(&result.hash)?.as_ref()
+    }
+
     /// Returns the key's value if it has one and `!replace`. A key removed since `get_or_put` stays removed.
+    /// A value that equals [`Self::removed_value`] takes no slot.
     pub fn put(
         &self,
         result: &OnceResult<ValueType>,
         value: ValueType,
         replace: bool,
-    ) -> core::result::Result<&'static ValueType, AllocError> {
-        let BSSOnceMapInner { index, slots } = &mut *self.0.lock();
+    ) -> core::result::Result<&'static ValueType, AllocError>
+    where
+        ValueType: PartialEq,
+    {
+        let BSSOnceMapInner {
+            index,
+            removed,
+            slots,
+        } = &mut *self.0.lock();
         let entry = index.get_mut(&result.hash);
         if !replace && let Some(&mut Some(Some(existing))) = entry {
             return Ok(existing);
         }
-        let slot = &*slots.reserve()?.write(Some(value));
-        if let Some(entry) = entry {
-            *entry = Some(slot);
+        let value = Some(value);
+        let slot = match removed.get(&result.hash) {
+            Some(&slot) if *slot == value => slot,
+            _ => &*slots.reserve()?.write(value),
+        };
+        match entry {
+            Some(entry) => {
+                *entry = Some(slot);
+                removed.remove(&result.hash);
+            }
+            None => _ = removed.insert(result.hash, slot),
         }
-        Ok(slot.as_ref().expect("just written"))
+        Ok(slot.as_ref().expect("holds a value"))
     }
 
     /// Returns true if the entry was removed.
     pub fn remove(&self, denormalized_key: &[u8]) -> bool {
         let hash = BSSMapInner::<ValueType, COUNT, true>::key_hash(denormalized_key);
-        self.0.lock().index.remove(&hash).is_some()
+        let BSSOnceMapInner { index, removed, .. } = &mut *self.0.lock();
+        let lost = index.remove(&hash);
+        if let Some(Some(slot @ Some(_))) = lost {
+            removed.insert(hash, slot);
+        }
+        lost.is_some()
     }
 }
 

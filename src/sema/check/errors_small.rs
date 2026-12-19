@@ -7,6 +7,7 @@ use super::*;
 use crate::bind::{
     Decl, Parent, PatParent, ScopeKind, SymbolId, is_module_exports_inside_parentheses,
 };
+use crate::check::services::SignatureKind;
 
 /// The result of `getSymbolAtLocation`.
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -137,7 +138,7 @@ impl<'p> Checker<'p, '_> {
         &mut self,
         file: FileId,
         e: ExprId,
-        is_and: bool,
+        op: BinOp,
         left: ExprId,
     ) {
         if !self.reports_null_checks(file) {
@@ -151,10 +152,10 @@ impl<'p> Checker<'p, '_> {
             },
             _ => None,
         };
-        if is_and || body.is_some() {
+        if op == BinOp::And || body.is_some() {
             let body = body.unwrap_or(Node::NONE);
             // Each `||` and `??` of a chain in the condition of an `if` comes here with what stands to its left.
-            match !is_and && self.files().is_compile_build() {
+            match op != BinOp::And && self.files().is_compile_build() {
                 true => self.check_known_truthy_types_of_chain(file, left, body),
                 false => self.check_known_truthy_types(file, left, left, body),
             }
@@ -374,7 +375,7 @@ impl<'p> Checker<'p, '_> {
             .thenable_value(ty)
             .and_then(|promised| self.awaited_or_none(promised))
             .is_some();
-        if self.signatures(ty, false).is_empty() && !is_promise {
+        if self.signatures(ty, SignatureKind::Call).is_empty() && !is_promise {
             return;
         }
         let (cond_expr, location_node) = (hir.node(test), hir.node(location));
@@ -478,6 +479,16 @@ impl<'p> Checker<'p, '_> {
                 if hir.kind(child) != Kind::Identifier {
                     return self.is_symbol_used_below(file, child, tested_symbol, target);
                 }
+                // `getSymbolAtLocation` resolves the name, which counts as a use even if it's only assigned.
+                if let NodeData::Expr(e) = hir.data(child)
+                    && let ExprKind::Ident(name) = hir[e].kind
+                    && !hir.is_declaration_name(child)
+                    && !hir.is_in_with(hir.start(child))
+                    && self.bound(file).is_write_only_access(hir, e)
+                {
+                    let scope = self.enclosing_scope_of_expr(file, e);
+                    self.note_use_of_tracked_name(file, scope, name, SymFlags::VALUE);
+                }
                 let child_symbol = self.get_symbol_at_location(file, child);
                 is_same_symbol(&child_symbol, tested_symbol)
                     && target.is_none_or(|(expr, tested_node)| {
@@ -569,7 +580,7 @@ impl<'p> Checker<'p, '_> {
                     Some(SymbolAtLocation::Symbol(files.canonical(symbol)))
                 }
                 ExprKind::This => {
-                    let container = hir.get_this_container(node, false, false);
+                    let container = hir.get_this_container(node);
                     if hir.kind(container).is_function_like()
                         && let Some(function) = hir.function_of(container).some()
                     {

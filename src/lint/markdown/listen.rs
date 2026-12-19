@@ -30,7 +30,7 @@
 use crate::document::{Document, Loc, Node, OutOfRange};
 use bun_format::markdown::ast::Kind;
 use bun_lint::context::Cx;
-use bun_lint::rule::{Message, Rule};
+use bun_lint::rule::{Message, Rule, When};
 use bun_lint::span::{Position, Span};
 
 /// A set of node kinds.
@@ -88,13 +88,19 @@ pub(crate) enum Within {
     ChildOfNodeWithText,
 }
 
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum Phase {
+    Enter,
+    Exit,
+}
+
 /// A selector that a rule listens on.
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct Listener {
     /// The node kinds that the selector's last component matches.
     kinds: Kinds,
     within: Within,
-    is_exit: bool,
+    phase: Phase,
     /// True if the selector isn't just a type name. On the same node, ESLint calls such listeners after the plain type
     /// names.
     is_complex_selector: bool,
@@ -104,16 +110,19 @@ impl Listener {
     /// `selector` is copied from upstream verbatim.
     pub(crate) const fn new(selector: &'static str, kinds: Kinds) -> Listener {
         let bytes = selector.as_bytes();
-        let is_exit = matches!(bytes, [.., b':', b'e', b'x', b'i', b't']);
+        let (phase, suffix) = match bytes {
+            [.., b':', b'e', b'x', b'i', b't'] => (Phase::Exit, 5),
+            _ => (Phase::Enter, 0),
+        };
         let (mut is_complex_selector, mut at) = (false, 0);
-        while at < bytes.len() - if is_exit { 5 } else { 0 } {
+        while at < bytes.len() - suffix {
             is_complex_selector |= !bytes[at].is_ascii_alphabetic();
             at += 1;
         }
         Listener {
             kinds,
             within: Within::Anything,
-            is_exit,
+            phase,
             is_complex_selector,
         }
     }
@@ -241,7 +250,7 @@ fn submit<'a, 'c>(
     document: &'c Document<'c>,
     reports: &mut Vec<Report>,
     node: Node<'c>,
-    (is_exit, is_complex_selector): (bool, bool),
+    (phase, is_complex_selector): (Phase, bool),
 ) {
     let kind = node.kind();
     for it in reports.drain(..) {
@@ -260,11 +269,13 @@ fn submit<'a, 'c>(
         if end.is_none() {
             report = report.end_at(position_of(it.end));
         }
-        report = match (kind, is_exit) {
-            (Kind::Root, true) => report.at_the_end(),
-            (_, true) => report.listened_on(node.span()).on_exit(true),
-            (_, false) if is_complex_selector => report.listened_on(node.span()).by_selector(),
-            (_, false) => report.listened_on(node.span()),
+        report = match (kind, phase) {
+            (Kind::Root, Phase::Exit) => report.at_the_end(),
+            (_, Phase::Exit) => report.listened_on(node.span()).when(When::Leaving),
+            (_, Phase::Enter) if is_complex_selector => {
+                report.listened_on(node.span()).by_selector()
+            }
+            (_, Phase::Enter) => report.listened_on(node.span()),
         };
         if let Some((span, text)) = it.fix {
             report = report.fix(|fixer| fixer.replace(span, text));
@@ -336,19 +347,23 @@ fn walk_for<'c>(document: &'c Document<'c>, listeners: &[Listener], rule: &mut d
     // True if a listener can match a node inside a heading, a paragraph or a table cell.
     let looks_into_text = (listeners.iter()).any(|it| it.kinds.0 & !Kinds::BLOCKS.0 != 0);
     // The kinds of nodes that some listener is called for on entry, and on exit. Most nodes are of other kinds.
-    let [on_entry, on_exit] = [false, true].map(|is_exit| {
-        let listeners = listeners.iter().filter(|it| it.is_exit == is_exit);
+    let [on_entry, on_exit] = [Phase::Enter, Phase::Exit].map(|phase| {
+        let listeners = listeners.iter().filter(|it| it.phase == phase);
         Kinds(listeners.fold(0, |bits, it| bits | it.kinds.0))
     });
     // How many ancestors of the current node are headings, and how many are headings, paragraphs or table cells.
     let (mut headings, mut with_text) = (0u32, 0u32);
-    let mut call = |is_exit: bool, node: Node<'c>, headings: u32, with_text: u32| -> bool {
+    let mut call = |phase: Phase, node: Node<'c>, headings: u32, with_text: u32| -> bool {
         let kind = node.kind();
-        if !(if is_exit { on_exit } else { on_entry }).has(kind) {
+        let listened_for = match phase {
+            Phase::Enter => on_entry,
+            Phase::Exit => on_exit,
+        };
+        if !listened_for.has(kind) {
             return true;
         }
         for (index, listener) in listeners.iter().enumerate() {
-            let is_match = listener.is_exit == is_exit
+            let is_match = listener.phase == phase
                 && listener.kinds.has(kind)
                 && match listener.within {
                     Within::Anything => true,
@@ -368,7 +383,7 @@ fn walk_for<'c>(document: &'c Document<'c>, listeners: &[Listener], rule: &mut d
                     document,
                     &mut context.reports,
                     node,
-                    (is_exit, listener.is_complex_selector),
+                    (phase, listener.is_complex_selector),
                 );
             }
             if let Err(error) = thrown {
@@ -381,7 +396,7 @@ fn walk_for<'c>(document: &'c Document<'c>, listeners: &[Listener], rule: &mut d
     let mut node = document.root();
     loop {
         let kind = node.kind();
-        if !call(false, node, headings, with_text) {
+        if !call(Phase::Enter, node, headings, with_text) {
             return;
         }
         let child = match looks_into_text || !Kinds::WITH_TEXT.has(kind) {
@@ -395,7 +410,7 @@ fn walk_for<'c>(document: &'c Document<'c>, listeners: &[Listener], rule: &mut d
             continue;
         }
         loop {
-            if !call(true, node, headings, with_text) {
+            if !call(Phase::Exit, node, headings, with_text) {
                 return;
             }
             if let Some(next) = node.next() {

@@ -230,14 +230,9 @@ struct ImportUses {
     used_otherwise: FxHashSet<SymbolId>,
     exported: FxHashSet<SymbolId>,
     reads_of_sites: Vec<Option<ObjectReads>>,
-    holders: FxHashMap<SymbolId, HolderUses>,
+    /// `None` for a holder that is used otherwise.
+    holders: FxHashMap<SymbolId, Option<ObjectReads>>,
     mentioned: SymbolSet,
-}
-
-#[derive(Default)]
-struct HolderUses {
-    reads: ObjectReads,
-    is_used_otherwise: bool,
 }
 
 struct MemberNames {
@@ -350,9 +345,10 @@ impl Summary<'_, '_> {
         }
         let mut followed = SymbolSet::for_symbols_of(bound);
         let mut imports_known: Vec<Option<bool>> = vec![None; bound.symbols.len()];
+        let no_reads = || Some(ObjectReads::default());
         while is_first_pass || !holders.is_empty() {
             for &holder in &holders {
-                uses.holders.entry(holder).or_default();
+                uses.holders.entry(holder).or_insert_with(no_reads);
                 followed.set(holder, true);
             }
             let mut found = Vec::new();
@@ -361,13 +357,15 @@ impl Summary<'_, '_> {
                     uses.mentioned.set(symbol, true);
                 }
                 if followed.contains(symbol) {
-                    let holder = uses.holders.entry(symbol).or_default();
+                    let holder = uses.holders.entry(symbol).or_insert_with(no_reads);
                     match self.find_reads_of_mention(mention) {
                         Some(reads) => {
                             found.extend_from_slice(&reads.holders);
-                            holder.reads.add(reads);
+                            if let Some(so_far) = holder {
+                                so_far.add(reads);
+                            }
                         }
-                        None => holder.is_used_otherwise = true,
+                        None => *holder = None,
                     }
                 } else if is_first_pass && self.is_import(symbol, &mut imports_known) {
                     match self.find_member_read_from(mention) {
@@ -492,8 +490,8 @@ impl Summary<'_, '_> {
             followed.push(*holder);
             !uses.exported.contains(holder)
                 && !uses.used_otherwise.contains(holder)
-                && uses.holders.get(holder).is_none_or(|holder| {
-                    !holder.is_used_otherwise && self.add_names_read(&holder.reads, names, followed)
+                && uses.holders.get(holder).is_none_or(|reads| {
+                    (reads.as_ref()).is_some_and(|it| self.add_names_read(it, names, followed))
                 })
         })
     }
@@ -622,7 +620,14 @@ pub(super) fn summarize_requests<'s>(
             barrel: None,
         };
     }
-    let may_be_barrel = code.analyzed.side_effects == DeclaredSideEffects::None
+    let resolver = context.resolver;
+    let lists_files_with_side_effects = matches!(
+        code.analyzed.side_effects,
+        DeclaredSideEffects::Listed { .. }
+    );
+    let has_no_side_effects = code.analyzed.side_effects == DeclaredSideEffects::None
+        || (lists_files_with_side_effects && resolver.is_free_of_side_effects(key.path));
+    let may_be_barrel = has_no_side_effects
         && analysis.module_format == ModuleFormat::Esm
         && key.loader == HostLoader::default()
         && !context.is_entry_point(key);
@@ -656,13 +661,15 @@ pub(super) fn summarize_requests<'s>(
             )
             | SiteResolution::Computed(_) => None,
         };
-        waiting_sites.push(target.map(|target| WaitingSite {
+        let may_wait = !may_be_barrel
+            || !lists_files_with_side_effects
+            || files_of(*resolution).all(|it| resolver.is_free_of_side_effects(it.path));
+        waiting_sites.push(target.filter(|_| may_wait).map(|target| WaitingSite {
             site: index as u32,
             target,
         }));
         let count = files_of(*resolution).count();
         if count > 0 {
-            let resolver = context.resolver;
             let mut files = files_of(*resolution);
             let asked_by_site = match files.any(|it| resolver.is_found_with_side_effects(it.path)) {
                 true => Asked::All,

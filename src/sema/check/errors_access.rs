@@ -752,7 +752,7 @@ impl<'p> Checker<'p, '_> {
         let hir = self.hir(file);
         // `bindThisPropertyAssignment`: `this.name = value` in a member of the literal declares `name` among its
         // members.
-        if hir.is_js
+        if hir.is_js()
             && let Some(&(_, Decl::ThisProperty(first))) = self
                 .declarations_of_member(file, Decl::Property(literal_member))
                 .first()
@@ -840,9 +840,9 @@ impl<'p> Checker<'p, '_> {
             PropSource::Intersected(_, parts)
             | PropSource::Copy(_, parts, _)
             | PropSource::ReverseMapped(_, parts)
-                if !parts.is_empty() =>
+                if let Some(first) = parts.first() =>
             {
-                return self.order_of_property(&parts[0]);
+                return self.order_of_property(first);
             }
             PropSource::Mapped(..) => {
                 return match prop.declared_by_modifiers_property().first() {
@@ -1014,8 +1014,11 @@ impl<'p> Checker<'p, '_> {
         let mut subject = self.member_container_of_type(containing);
         if !is_private && !self.is_boolean(containing) && !is_enum && self.is_union(containing) {
             for &subtype in self.parts(containing) {
-                let apparent = self.apparent_type(subtype);
-                if self.type_of_property(apparent, name).is_none() {
+                if self.get_property_of_type(subtype, name).is_none()
+                    && (self.members_for_index_infos(subtype))
+                        .and_then(|members| self.applicable_index_info_for_name(&members, name))
+                        .is_none()
+                {
                     let args = [Arg::Bytes(&missing), Arg::Type(subtype)];
                     chain = Some(self.new_diagnostic_chain(None, at, 2339, &args));
                     subject = self.member_container_of_type(subtype);
@@ -1236,13 +1239,15 @@ impl<'p> Checker<'p, '_> {
         if hir[class].members.len() > FEW_MEMBERS {
             return Some((class, self.private_member(file, class, name)?));
         }
-        let declared = |is_static: bool| {
+        let declared = |side: ClassSide| {
             hir[class].members.iter().find(|&m| {
-                hir[m].key == PropKey::Private(name)
-                    && hir[m].flags.contains(Flags::STATIC) == is_static
+                hir[m].key == PropKey::Private(name) && ClassSide::of(hir[m].flags) == side
             })
         };
-        Some((class, declared(false).or_else(|| declared(true))?))
+        Some((
+            class,
+            declared(ClassSide::Instance).or_else(|| declared(ClassSide::Static))?,
+        ))
     }
 
     /// The member of `class` that `this.#name` refers to.
@@ -1252,10 +1257,10 @@ impl<'p> Checker<'p, '_> {
             let hir = self.hir(file);
             known.0 = Some((file, class));
             known.1.clear();
-            for is_static in [true, false] {
+            for side in [ClassSide::Static, ClassSide::Instance] {
                 for m in hir[class].members.iter().rev() {
                     if let PropKey::Private(name) = hir[m].key
-                        && hir[m].flags.contains(Flags::STATIC) == is_static
+                        && ClassSide::of(hir[m].flags) == side
                     {
                         known.1.insert(name, m);
                     }

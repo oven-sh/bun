@@ -5,7 +5,7 @@
 //! |---|---|
 //! | `usedPropTypesInstructions(context, components, utils)` | [`used`] |
 //! | `hasSpreadOperator(context, property)` | `property.is_rest()` |
-//! | `name in Object.prototype` | `util_prop_types::is_in_object_prototype(name)` |
+//! | `name in Object.prototype` | `is_in_object_prototype(name)` |
 //!
 //! Nothing happens where upstream throws, which is for an `ObjectPattern` that isn't a parameter
 //! and sits two levels below a property named like a lifecycle method.
@@ -16,10 +16,10 @@ use crate::util_ast::{
 };
 use crate::util_component_util::{Pragmas, get_parent_es5_component, get_parent_es6_component};
 use crate::util_components::{Components, Instructions, Visit};
-use crate::util_components_list::{Component, ComponentId, UsedPropType};
+use crate::util_components_list::{Component, ComponentId, PropRead, UsedPropType};
 use crate::util_is_create_element::is_member_called;
-use crate::util_prop_types::is_in_object_prototype;
 use crate::util_version::get_react_version_from_context;
+use bun_core::lexer_tables::is_in_object_prototype;
 use bun_lint::prelude::*;
 use bun_lint::utils::ancestor_memo::AncestorMemo;
 use bun_lint::utils::{estree_parent, estree_type_name};
@@ -395,10 +395,9 @@ impl<'a> UsedPropTypesInstructions<'a> {
                         .filter(|_| name != COMPUTED_PROP)
                         .map(|at| UsedPropType {
                             name,
-                            is_number: false,
                             all_names,
                             at,
-                            is_property: false,
+                            read_by: PropRead::Member,
                         });
                 }
             }
@@ -444,10 +443,12 @@ impl<'a> UsedPropTypesInstructions<'a> {
             let all_names = concat(parent_names, prop_name);
             let used_prop_type = UsedPropType {
                 name: prop_name,
-                is_number: matches!(key.map(Key::kind), Some(KeyKind::Number(_))),
                 all_names: all_names.clone(),
                 at: property.span(),
-                is_property: true,
+                read_by: match key.map(Key::kind) {
+                    Some(KeyKind::Number(_)) => PropRead::NumericPatternKey,
+                    _ => PropRead::PatternKey,
+                },
             };
             used_prop_types.push(used_prop_type, components);
             match property.value().kind() {

@@ -6,11 +6,11 @@
 use super::{BindTime, FileId, Files, Sym};
 use crate::atom::{Atom, Interner};
 use crate::bind::{
-    Bound, Decl, Flow, FlowId, FlowTarget, FnOwner, MemberOwner, SymFlags, UNREACHABLE,
+    BindExtent, Bound, Decl, Flow, FlowId, FlowTarget, FnOwner, MemberOwner, SymFlags, UNREACHABLE,
 };
 use crate::hir::{
-    self, ExprId, ExprKind, FileKind, Flags, FnBody, FnId, FnKind, MemberKind, ModuleName, StmtId,
-    StmtKind,
+    self, ExprId, ExprKind, FileKind, Flags, FnBody, FnId, FnKind, JsxRuntimePragma, MemberKind,
+    ModuleName, StmtId, StmtKind,
 };
 use crate::resolve::{Host, Options};
 use crate::session::Session;
@@ -121,7 +121,8 @@ pub struct Surface {
     pub uses: Vec<Use>,
     pub imports: Vec<Import>,
     pub exports: Vec<Export>,
-    /// Each `namespace.name()`, which passes the whole module as `this`.
+    /// Each `namespace.name()`, which passes the whole module as `this`. The name is `EVERYTHING` if a type assertion may give
+    /// the callee another signature.
     pub calls: Vec<Import>,
     /// The exports that are known to have no `this` parameter.
     pub ignoring_this: Vec<Name>,
@@ -167,8 +168,13 @@ impl Surface {
         let is_json = hir.kind == FileKind::Json;
         let is_module = hir.has_module_syntax || bound.commonjs_indicator.is_some() || is_json;
         let jsx = &hir.jsx_pragmas;
+        let (is_classic, is_development) = match jsx.runtime {
+            None => (None, None),
+            Some(JsxRuntimePragma::Classic) => (Some(true), None),
+            Some(JsxRuntimePragma::Automatic { is_development }) => (Some(false), is_development),
+        };
         let frame = hash_of(&(
-            (is_module, jsx.classic, jsx.is_development),
+            (is_module, hir.check_directive, is_classic, is_development),
             [jsx.factory, jsx.fragment_factory, jsx.import_source].map(text_of),
         ));
         let imported = hir.specifier_uses.iter();
@@ -197,7 +203,7 @@ impl Surface {
         specifiers.dedup();
 
         let has_parts = (hir.has_module_syntax || hir.kind != FileKind::Declaration)
-            && !(hir.is_js || is_json || hir.text.is_empty())
+            && !(hir.is_js() || is_json || hir.text.is_empty())
             && !(hir.has_errors || hir.has_parse_diagnostics || bound.ran_out_of_stack)
             && !bound.has_signature_that_names_a_local
             && bound.umd_globals.is_empty()
@@ -234,8 +240,8 @@ pub struct Resolution {
     pub format: u64,
     /// Hash of the rest, which only its own errors and the order of the program depend on.
     pub links: u64,
-    /// Sorted by specifier. The flag: it's one of `Module::redirected_imports`.
-    pub imports: Vec<(Name, FileId, bool)>,
+    /// Sorted by specifier. The flag: it's one of `Module::redirected_imports`. The byte: its `ResolutionMode`.
+    pub imports: Vec<(Name, FileId, bool, u8)>,
 }
 
 impl Files<'_> {
@@ -247,14 +253,27 @@ impl Files<'_> {
     }
 
     pub fn resolution(&self, file: FileId) -> Resolution {
+        self.resolution_with_paths(file, &|_| None)
+    }
+
+    /// The hashes are computed from what `replace` returns for a path or a specifier, if anything.
+    pub fn resolution_with_paths(
+        &self,
+        file: FileId,
+        replace: &dyn Fn(&[u8]) -> Option<Vec<u8>>,
+    ) -> Resolution {
         let module = self.module(file);
-        let text = |atom: Atom| text_of(&self.atoms, atom);
-        let path = |file: FileId| self.module(file).file_name();
+        let replaced = |path| replace(path).map_or(Cow::Borrowed(path), Cow::Owned);
+        let text = |atom: Atom| replaced(text_of(&self.atoms, atom));
+        let path = |file: FileId| replaced(self.module(file).file_name());
         let mut format = hash_of(&(
             !self.skips_type_checking(file) && crate::check::only_checked_file(self).is_some(),
-            (module.is_lib, module.is_esm, module.specifies_esm),
+            crate::check::creation_order::is_checked_first(self, file),
+            (module.is_lib(), module.is_esm, module.specifies_esm),
             (module.implied_format as u8, module.default_mode as u8),
-            module.redirect_for_resolution.map(|it| &it.config_path),
+            module
+                .redirect_for_resolution
+                .map(|it| replaced(&it.config_path)),
         ));
         for it in module.untyped_imports.iter() {
             format = hash_of(&(format, text(it.0), it.1 as u8));
@@ -279,6 +298,16 @@ impl Files<'_> {
             untyped_import_alternates, jsx_imports, json_imports, unclaimed_imports,
             redirected_imports, unbuilt_imports => (text(it.0), it.1 as u8, text(it.2));
         }
+        // 2877 asks whether the imported file is emitted, which any other import of it can decide.
+        if self.options.rewrite_relative_import_extensions {
+            let imports = module.ts_extension_imports.iter();
+            for &target in imports.filter_map(|it| module.imports.get(it)) {
+                self.module(target)
+                    .is_from_external_library
+                    .hash(&mut links);
+            }
+        }
+        let text = |atom: Atom| text_of(&self.atoms, atom);
         // `resolve_external_module_name_ignoring_errors`
         let rejected = (module.arbitrary_extension_imports.iter().copied())
             .zip(module.arbitrary_extension_files.iter().copied())
@@ -310,11 +339,15 @@ impl Files<'_> {
                 .into_iter()
                 .map(|it| ((EVERYTHING, &b""[..], u8::MAX), it, false)),
         );
-        imports.shared_sort_unstable_by_key(|it| it.0);
+        // Stable: the references share one key, and another order of them counts as a change.
+        imports.shared_sort_by_key(|it| it.0);
         Resolution {
             format,
             links: links.finish(),
-            imports: imports.iter().map(|it| (it.0.0, it.1, it.2)).collect(),
+            imports: imports
+                .iter()
+                .map(|it| (it.0.0, it.1, it.2, it.0.2))
+                .collect(),
         }
     }
 
@@ -349,14 +382,29 @@ impl Files<'_> {
     }
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum PartKind {
+    Code,
+    /// A piece of an import or export declaration with a module specifier, so it mentions nothing.
+    Import,
+    /// `* as name` in an import, with the specifier.
+    NamespaceImport(Name),
+}
+
 struct Part {
     start: u32,
     end: u32,
     hash: u64,
-    /// It's a piece of an import or export declaration with a module specifier, so it mentions nothing.
-    is_imported: bool,
-    /// The specifier, if it's `* as name` in an import.
-    namespace: Option<Name>,
+    kind: PartKind,
+}
+
+impl Part {
+    fn namespace(&self) -> Option<Name> {
+        match self.kind {
+            PartKind::NamespaceImport(specifier) => Some(specifier),
+            PartKind::Code | PartKind::Import => None,
+        }
+    }
 }
 
 struct Builder<'a, 's> {
@@ -398,7 +446,7 @@ impl<'a, 's> Builder<'a, 's> {
         if !options.emits_declarations {
             self.narrow_namespace_imports(options);
         }
-        if self.bound.is_unbound {
+        if self.bound.extent == BindExtent::Unbound {
             self.add_other_specifiers()?;
             self.surface.exports.clear();
             return Some(self.finish(Detail::Imports));
@@ -429,6 +477,13 @@ impl<'a, 's> Builder<'a, 's> {
                 }
                 let hash = self.parts[part as usize].hash;
                 self.surface.aliases = hash_of(&(self.surface.aliases, hash));
+            }
+        }
+        // An import uses the aliases that lead to it, and the declarations that hide it from them.
+        for it in &self.surface.uses {
+            let [from, to] = [it.from, it.to].map(|it| &self.parts[it as usize]);
+            if from.kind != PartKind::Code {
+                self.surface.aliases = hash_of(&(self.surface.aliases, from.hash, to.hash));
             }
         }
         self.add_control_flow()?;
@@ -479,8 +534,10 @@ impl<'a, 's> Builder<'a, 's> {
             start,
             end,
             hash,
-            is_imported: import.is_some(),
-            namespace: None,
+            kind: match import {
+                Some(_) => PartKind::Import,
+                None => PartKind::Code,
+            },
         });
         if let Some((specifier, name)) = import {
             self.add_import(specifier, name, part);
@@ -502,7 +559,7 @@ impl<'a, 's> Builder<'a, 's> {
                 let clause = (it.type_only, it.phase as u8, attributes(it.attributes));
                 let clause = hash_of(&(text(it.spec), clause));
                 let keyword = self.add_part(start, start, clause, None);
-                self.parts[keyword as usize].is_imported = true;
+                self.parts[keyword as usize].kind = PartKind::Import;
                 let whole = Some((it.spec, EVERYTHING));
                 if it.default.is_some() {
                     let hash = hash_of(&(clause, text(it.default)));
@@ -511,7 +568,8 @@ impl<'a, 's> Builder<'a, 's> {
                 if it.namespace.is_some() {
                     let hash = hash_of(&(clause, STAR, text(it.namespace)));
                     let part = self.add_part(it.namespace_pos, it.namespace_pos, hash, whole);
-                    self.parts[part as usize].namespace = Some(name_of(text(it.spec)));
+                    self.parts[part as usize].kind =
+                        PartKind::NamespaceImport(name_of(text(it.spec)));
                 }
                 for named in it.named.iter().map(|named| &hir[named]) {
                     let import = Some((it.spec, imported_name(text(named.imported))));
@@ -538,8 +596,9 @@ impl<'a, 's> Builder<'a, 's> {
             StmtKind::ExportAssign(_) => return None,
             // `getSignaturesOfSymbol` skips an implementation only right after an overload.
             StmtKind::Fn(f) => {
-                let follows =
-                    matches!(previous, Some(StmtKind::Fn(it)) if hir[it].name == hir[f].name);
+                let follows = matches!(previous, Some(StmtKind::Fn(it))
+                    if hir[it].name == hir[f].name
+                        || (hir[it].flags & hir[f].flags).contains(Flags::DEFAULT));
                 self.add_part(start, end, follows.into(), None);
             }
             _ => _ = self.add_part(start, end, 0, None),
@@ -553,7 +612,7 @@ impl<'a, 's> Builder<'a, 's> {
             let part = self.part_at(it.pos)?;
             if self.is_hidden(it.pos) {
                 self.add_import(it.spec, EVERYTHING, NO_PART);
-            } else if !self.parts[part as usize].is_imported {
+            } else if self.parts[part as usize].kind == PartKind::Code {
                 self.add_import(it.spec, EVERYTHING, part);
             }
         }
@@ -587,7 +646,12 @@ impl<'a, 's> Builder<'a, 's> {
             let is_inferred = |it: &hir::Member| {
                 it.kind == MemberKind::Property && it.ty.is_none() && it.init.is_none()
             };
-            return (!hir[class].members.iter().any(|it| is_inferred(&hir[it]))).then_some(0);
+            // `property_with_invalid_initializer`, for the name of a type.
+            let mut locals = bound.table(bound.scopes[info.scope.idx()].locals).iter();
+            let types = SymFlags::CLASS | SymFlags::ENUM;
+            let is_seen = hir[class].members.iter().any(|it| is_inferred(&hir[it]))
+                || locals.any(|it| bound.symbol(it.1).flags.intersects(types));
+            return (!is_seen).then_some(0);
         }
         // With an exit, the control flow around the function goes through it.
         if bound.exit_of(f).is_some() {
@@ -648,21 +712,23 @@ impl<'a, 's> Builder<'a, 's> {
         self.hidden.shared_sort_unstable();
         self.hidden.dedup_by(|inner, outer| inner.1 <= outer.1);
         // These are errors there, but they can still be reached from outside.
-        let exports = hir.stmts.iter().filter(|it| {
+        let misplaced = hir.stmts.iter().filter(|it| {
             matches!(
                 it.kind,
-                StmtKind::ExportNamed(_)
+                StmtKind::Import(_)
+                    | StmtKind::ImportEquals(_)
+                    | StmtKind::ExportNamed(_)
                     | StmtKind::ExportStar { .. }
                     | StmtKind::ExportDefault(_)
                     | StmtKind::ExportAssign(_)
             )
         });
         let mut positions =
-            (hir.modules.iter().map(|it| it.name_pos)).chain(exports.map(|it| it.start));
+            (hir.modules.iter().map(|it| it.name_pos)).chain(misplaced.map(|it| it.start));
         (!positions.any(|it| self.is_hidden(it))).then_some(())
     }
 
-    /// Returns the parts that export an alias, sorted.
+    /// Returns the parts that export an alias, or that have one which an export can lead through. Sorted.
     fn add_names(&mut self) -> Option<Vec<u32>> {
         let (hir, bound) = (self.hir, self.bound);
         let stars = self.surface.exports.iter().filter(|it| it.name == STAR);
@@ -699,7 +765,16 @@ impl<'a, 's> Builder<'a, 's> {
                 if let Some(other) = self.declared.insert(name, part) {
                     self.add_use(part, other);
                     self.add_use(other, part);
-                    self.parts[part as usize].namespace = None;
+                    for part in [part, other] {
+                        if let Some(specifier) = self.parts[part as usize].namespace() {
+                            self.parts[part as usize].kind = PartKind::Import;
+                            self.surface.imports.push(Import {
+                                specifier,
+                                name: EVERYTHING,
+                                part,
+                            });
+                        }
+                    }
                 }
                 let is_inferred = match decl {
                     Decl::Fn(it) => hir[it].ret.is_none(),
@@ -716,6 +791,9 @@ impl<'a, 's> Builder<'a, 's> {
                 if is_exported {
                     let name = name_of(name);
                     self.surface.exports.push(Export { name, part });
+                    // In a declaration file, other statements decide whether it's exported (`setExportContextFlag`).
+                    let hash = &mut self.parts[part as usize].hash;
+                    *hash = hash.wrapping_add(name.into());
                     let alias = symbol.flags.contains(SymFlags::ALIAS).then_some(part);
                     aliases.extend(alias);
                     self.surface.exported_aliases.extend(alias);
@@ -742,6 +820,10 @@ impl<'a, 's> Builder<'a, 's> {
         if has_stars {
             self.surface.aliases = self.surface.names;
         }
+        let specifiers = hir.export_specs.iter().map(|it| it.start);
+        for position in specifiers.chain(hir.import_equals.iter().map(|it| it.name_pos)) {
+            aliases.push(self.part_at(position)?);
+        }
         aliases.shared_sort_unstable();
         Some(aliases)
     }
@@ -763,9 +845,14 @@ impl<'a, 's> Builder<'a, 's> {
         }
         for &e in bound.expando_declarations.iter() {
             let objects = std::iter::successors(Some(e), |&e| Some(self.property_access(e)?.0));
-            if !self.is_hidden(hir[e].pos)
-                && let Some(declaration) = self.declaration_of(objects.last()?)
-            {
+            let object = objects.last()?;
+            if self.is_hidden(hir[e].pos) {
+                // `lookupName` also finds the exports of a namespace that's merged with the function.
+                let symbol = Some(bound.symbol_of_expr(object)).filter(|it| it.is_some())?;
+                if !self.is_hidden(self.position_of(*bound.symbol(symbol).decls.first()?)) {
+                    return None;
+                }
+            } else if let Some(declaration) = self.declaration_of(object) {
                 self.add_use(declaration, self.part_at(hir[e].pos)?);
             }
         }
@@ -817,7 +904,7 @@ impl<'a, 's> Builder<'a, 's> {
         let (hir, text) = (self.hir, &self.hir.text[..]);
         /// The text is searched once for each.
         const MOST_NAMESPACES: usize = 256;
-        let namespaces = self.parts.iter().filter(|it| it.namespace.is_some());
+        let namespaces = self.parts.iter().filter(|it| it.namespace().is_some());
         if !(1..=MOST_NAMESPACES).contains(&namespaces.count())
             || positions_of(text, b"\\u").any(|at| is_escaped_word_byte(&text[at + 1..]))
         {
@@ -835,7 +922,7 @@ impl<'a, 's> Builder<'a, 's> {
         let jsx_namespaces = self.jsx_namespaces(options);
         for index in 0..self.surface.imports.len() {
             let part = &self.parts[self.surface.imports[index].part as usize];
-            let Some(specifier) = part.namespace else {
+            let Some(specifier) = part.namespace() else {
                 continue;
             };
             let name = text
@@ -853,41 +940,45 @@ impl<'a, 's> Builder<'a, 's> {
             let member_at = |at: usize| {
                 let rest = text[at + name.len()..].strip_prefix(b".")?;
                 let member = plain_word_at_start(rest)?;
-                let mut after = rest[member.len()..].iter();
-                let next = after.find(|it| !matches!(it, b')' | b'!') && !it.is_ascii_whitespace());
-                let may_be_called = !matches!(next, Some(b'.' | b',' | b';' | b':' | b'}' | b']'));
-                Some((imported_name(member), may_be_called))
+                let name = imported_name(member);
+                Some((name, called_name(&text[..at], name, &rest[member.len()..])))
             };
             let members = positions_of(text, name).filter(is_mention).map(member_at);
             let Some(members) = members.collect::<Option<Vec<_>>>() else {
                 continue;
             };
             self.surface.imports[index].name = MEMBERS;
-            for (name, may_be_called) in members {
+            for (name, called) in members {
                 let import = Import {
                     specifier,
                     name,
                     part: NO_PART,
                 };
                 self.surface.imports.push(import);
-                self.surface.calls.extend(may_be_called.then_some(import));
+                (self.surface.calls).extend(called.map(|name| Import { name, ..import }));
             }
         }
     }
 
     fn add_implied_mentions(&mut self, options: &Options) -> Option<()> {
         let hir = self.hir;
-        let has_namespaces = self.parts.iter().any(|it| it.namespace.is_some());
+        let has_namespaces = self.parts.iter().any(|it| it.namespace().is_some());
         for call in hir.calls.iter().take_while(|_| has_namespaces) {
             if let Some((object, name)) = self.property_access(call.callee)
-                && !self.is_hidden(hir[object].pos)
+                && let is_plain = matches!(hir[call.callee].kind, ExprKind::Dot { .. })
+                && let is_hidden = self.is_hidden(hir[object].pos)
+                && !(is_plain && is_hidden)
                 && let Some(declaration) = self.declaration_of(object)
-                && let Some(specifier) = self.parts[declaration as usize].namespace
+                && let Some(specifier) = self.parts[declaration as usize].namespace()
             {
-                let (name, part) = (
-                    name_of(text_of(self.atoms, name)),
-                    self.part_at(hir[object].pos)?,
-                );
+                let name = match is_plain {
+                    true => name_of(text_of(self.atoms, name)),
+                    false => EVERYTHING,
+                };
+                let part = match is_hidden {
+                    true => NO_PART,
+                    false => self.part_at(hir[object].pos)?,
+                };
                 self.surface.calls.push(Import {
                     specifier,
                     name,
@@ -896,6 +987,10 @@ impl<'a, 's> Builder<'a, 's> {
             }
         }
         for factory in self.jsx_namespaces(options) {
+            // In a hidden body, it would hide the namespace from the elements there.
+            if (hir.enums.iter()).any(|it| text_of(self.atoms, it.name) == factory) {
+                return None;
+            }
             if let Some(&declaration) = self.declared.get(factory) {
                 for element in hir.jsx.iter() {
                     self.add_use(self.part_at(element.end.checked_sub(1)?)?, declaration);
@@ -921,7 +1016,7 @@ impl<'a, 's> Builder<'a, 's> {
             for (position, mark) in marks.iter().take_while(|it| it.0 < until) {
                 (position - start, mark).hash(&mut hasher);
             }
-            if !self.parts[part as usize].is_imported {
+            if self.parts[part as usize].kind == PartKind::Code {
                 self.add_mentions(part, text, &mut hasher)?;
             }
             (start, next) = (resumed, next + 1);
@@ -948,7 +1043,7 @@ impl<'a, 's> Builder<'a, 's> {
                 continue;
             };
             let imported = &self.parts[declaration as usize];
-            if let Some(specifier) = imported.namespace
+            if let Some(specifier) = imported.namespace()
                 && let [b'.', rest @ ..] = &text[at..]
                 && let Some(member) = plain_word_at_start(rest)
             {
@@ -989,7 +1084,7 @@ impl<'a, 's> Builder<'a, 's> {
                 }
             }
             if let Some(effect) = last_effect
-                && !self.parts[part as usize].is_imported
+                && self.parts[part as usize].kind == PartKind::Code
             {
                 self.add_use(part, effect);
             }
@@ -1052,6 +1147,22 @@ fn word_at_start(text: &[u8]) -> &[u8] {
 fn plain_word_at_start(text: &[u8]) -> Option<&[u8]> {
     let word = word_at_start(text);
     (!word.is_empty() && !matches!(text.get(word.len()), Some(b'\\' | 0x80..))).then_some(word)
+}
+
+/// The name in `Surface::calls` for the member `name`, given the text around `namespace.name`. `None` if it isn't called.
+fn called_name(before: &[u8], name: Name, after: &[u8]) -> Option<Name> {
+    let closes = |it: &&u8| matches!(it, b')' | b'!') || it.is_ascii_whitespace();
+    let opens = |it: &&u8| **it == b'(' || it.is_ascii_whitespace();
+    let rest = &after[after.iter().take_while(closes).count()..];
+    let before = &before[..before.len() - before.iter().rev().take_while(opens).count()];
+    match rest.first() {
+        Some(b'.' | b',' | b';' | b':' | b'}' | b']') => None,
+        _ if after.starts_with(b"(") => Some(name),
+        Some(b'/') => Some(EVERYTHING),
+        _ if matches!(word_at_start(rest), b"as" | b"satisfies") => Some(EVERYTHING),
+        _ if before.ends_with(b">") && !before.ends_with(b"=>") => Some(EVERYTHING),
+        _ => Some(name),
+    }
 }
 
 fn is_before_property(text: &[u8]) -> bool {

@@ -9,15 +9,16 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use crate::api::h2::connection::{Connection, FeedEnd, Sink, lib_error};
+use crate::api::h2::connection::{Connection, FeedEnd, Role, Sink, lib_error};
+use crate::api::h2::field_checks::Section;
 use crate::api::h2::inbound_fields::InboundFields;
-use crate::api::h2::outbound_fields::{BlockRole, collect_fields, header_value_bytes};
+use crate::api::h2::outbound_fields::{BlockRole, Staging, collect_fields, header_value_bytes};
 use crate::api::h2::stream::{
-    PaddingStrategy, PendingFrame, RequestMethod, ResetBy, Stream, update,
+    OpenedBy, PaddingStrategy, PendingFrame, RequestMethod, ResetBy, Stream, update,
 };
 use crate::api::socket::{TCPSocket, TLSSocket};
 use crate::node::{Encoding, StringOrBuffer};
-use crate::socket::{NativeCallbacks, NewSocket};
+use crate::socket::NewSocket;
 use bstr::BStr;
 use bun_collections::{ByteVecExt, HiveArrayFallback, VecExt, recycle_vec};
 use bun_core::scoped::ScopedFlag as _;
@@ -39,7 +40,7 @@ use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{
     GlobalRef, JSGlobalObject, JSValue, JsCell, JsClass, JsRef, JsResult, Strong, StrongOptional,
 };
-use bun_ptr::RefPtr;
+use bun_ptr::{OptionCellExt as _, RefPtr, VecCellExt as _};
 use bun_uws_sys::UsIoVec;
 
 use crate::generated_bindgen::h2_frame_parser::{
@@ -67,7 +68,7 @@ enum BunSocket {
 
 /// What ties the parser to a socket.
 enum Link<const SSL: bool> {
-    /// The parser is the socket's native callback: the socket detaches it before it is freed.
+    /// The parser is the socket's `h2`: the socket detaches it before it is freed.
     Callback(bun_ptr::BackRef<NewSocket<SSL>>),
     /// That slot was taken, so the parser only writes.
     WriteOnly(RefPtr<NewSocket<SSL>>),
@@ -75,7 +76,7 @@ enum Link<const SSL: bool> {
 
 impl<const SSL: bool> Link<SSL> {
     fn new(socket: &NewSocket<SSL>, h2: RefPtr<H2FrameParser>) -> Self {
-        if socket.attach_native_callback(NativeCallbacks::H2(h2)) {
+        if socket.attach_h2(h2) {
             Self::Callback(bun_ptr::BackRef::new(socket))
         } else {
             Self::WriteOnly(socket.ref_guard())
@@ -93,7 +94,7 @@ impl<const SSL: bool> Link<SSL> {
 impl<const SSL: bool> Drop for Link<SSL> {
     fn drop(&mut self) {
         if let Self::Callback(socket) = self {
-            socket.detach_native_callback();
+            socket.detach_h2();
         }
     }
 }
@@ -548,14 +549,14 @@ impl Drop for Keepalive {
 }
 
 // R-2 (host-fn re-entrancy): every JS-exposed method takes `&self`; per-field
-// interior mutability via `Cell` (Copy) / `JsCell` (non-Copy).
+// interior mutability via `Cell` / `JsCell`.
 #[derive(bun_ptr::RefCounted)]
 #[ref_count(destroy = Self::release)]
 pub(crate) struct H2FrameParser {
     /// A session is closed from script (`detach_from_js`, when its socket closes). The script of a
     /// `Bun.ModuleGraph` that was disposed is told nothing, so the graph's context closes it.
     abort_handle: bun_jsc::AbortHandleOf<Self>,
-    pub(crate) strong_this: JsCell<JsRef>,
+    pub(crate) strong_this: JsRef,
     global_this: GlobalRef, // JSC_BORROW — read-only after construction
     // allocator field dropped — global mimalloc
     handlers: Handlers,
@@ -622,14 +623,14 @@ pub(crate) struct H2FrameParser {
     native_keepalives: Cell<u32>,
 
     /// Held while the deferred flush is registered.
-    auto_flush_ref: JsCell<Option<RefPtr<Self>>>,
+    auto_flush_ref: Cell<Option<RefPtr<Self>>>,
 
     engine: Connection,
     /// Frames written, for the perf_hooks session entry.
     frames_sent: Cell<u64>,
     /// Unconsumed inbound tail (the engine holds no reassembly buffer — design B): bytes after the
     /// last complete frame are kept here and prepended to the next read().
-    inbound_tail: JsCell<Vec<u8>>,
+    inbound_tail: Cell<Vec<u8>>,
     /// Read cursor into `inbound_tail` while a batch has its remainder parked there, otherwise 0.
     inbound_tail_pos: Cell<usize>,
     /// `DeferredTaskQueue::passes` at the last `hold_answers_until_caller_returns`.
@@ -1129,7 +1130,7 @@ impl H2FrameParser {
 
     /// Calls `handlers.<event>(ctx, args...)` now.
     fn deliver(&self, event: GetCached, args: &[JSValue]) {
-        let Some(this_value) = self.strong_this.get().try_get() else {
+        let Some(this_value) = self.strong_this.try_get() else {
             return;
         };
         let Some(ctx_value) = js::context_get_cached(this_value) else {
@@ -1212,7 +1213,7 @@ impl H2FrameParser {
 
     /// `onWrite(context, bytes, transportClosed)`. The flag is true once the native socket closed.
     fn call_on_write(&self, bytes: JSValue) -> JSValue {
-        let Some(this_value) = self.strong_this.get().try_get() else {
+        let Some(this_value) = self.strong_this.try_get() else {
             return JSValue::ZERO;
         };
         let Some(ctx_value) = js::context_get_cached(this_value) else {
@@ -1319,14 +1320,12 @@ impl H2FrameParser {
         result: i32,
     ) -> (usize, usize) {
         let total = pending.len() - offset;
-        let written: usize = if result < 0 {
+        let written = usize::try_from(result).unwrap_or_else(|_| {
             if Self::is_transport_fatal_write_result(result) {
                 self.note_transport_write_fatal();
             }
             0
-        } else {
-            usize::try_from(result).expect("int cast")
-        };
+        });
         if written < total {
             // The rest goes back in front of whatever a re-entrant write buffered meanwhile.
             let reentrant_offset = self.write_buffer_offset.replace(offset + written);
@@ -1352,14 +1351,12 @@ impl H2FrameParser {
             let result: i32 = socket.write_maybe_corked(
                 &self.write_buffer.get().slice()[self.write_buffer_offset.get()..],
             );
-            let written: u32 = if result < 0 {
+            let written = u32::try_from(result).unwrap_or_else(|_| {
                 if Self::is_transport_fatal_write_result(result) {
                     self.note_transport_write_fatal();
                 }
                 0
-            } else {
-                u32::try_from(result).expect("int cast")
-            };
+            });
 
             if (written as usize) < buffer_len {
                 self.write_buffer_offset
@@ -1398,14 +1395,12 @@ impl H2FrameParser {
                 let result: i32 = socket.write_maybe_corked(
                     &self.write_buffer.get().slice()[self.write_buffer_offset.get()..],
                 );
-                let written: u32 = if result < 0 {
+                let written = u32::try_from(result).unwrap_or_else(|_| {
                     if Self::is_transport_fatal_write_result(result) {
                         self.note_transport_write_fatal();
                     }
                     0
-                } else {
-                    u32::try_from(result).expect("int cast")
-                };
+                });
                 if (written as usize) < buffered_len {
                     self.write_buffer_offset
                         .set(self.write_buffer_offset.get() + written as usize);
@@ -1428,14 +1423,12 @@ impl H2FrameParser {
             self.write_buffer.with_mut(|wb| wb.clear());
             {
                 let result: i32 = socket.write_maybe_corked(bytes);
-                let written: u32 = if result < 0 {
+                let written = u32::try_from(result).unwrap_or_else(|_| {
                     if Self::is_transport_fatal_write_result(result) {
                         self.note_transport_write_fatal();
                     }
                     0
-                } else {
-                    u32::try_from(result).expect("int cast")
-                };
+                });
                 if (written as usize) < bytes.len() {
                     let pending = &bytes[written as usize..];
                     // ops not all data was sent, lets buffer again
@@ -1459,14 +1452,12 @@ impl H2FrameParser {
             return true;
         }
         let result: i32 = socket.write_maybe_corked(bytes);
-        let written: u32 = if result < 0 {
+        let written = u32::try_from(result).unwrap_or_else(|_| {
             if Self::is_transport_fatal_write_result(result) {
                 self.note_transport_write_fatal();
             }
             0
-        } else {
-            u32::try_from(result).expect("int cast")
-        };
+        });
         if (written as usize) < bytes.len() {
             let pending = &bytes[written as usize..];
             // ops not all data was sent, lets buffer again
@@ -1729,7 +1720,7 @@ impl H2FrameParser {
     }
 
     fn register_auto_flush(&self) {
-        if self.auto_flush_ref.get().is_some() {
+        if self.auto_flush_ref.is_some() {
             return;
         }
         self.auto_flush_ref.set(Some(self.ref_guard()));
@@ -1744,7 +1735,7 @@ impl H2FrameParser {
     }
 
     fn unregister_auto_flush(&self) {
-        if self.auto_flush_ref.get().is_none() {
+        if self.auto_flush_ref.is_none() {
             return;
         }
         // A write that drains the buffer must not cancel the deferred tick that a pending session
@@ -1798,7 +1789,7 @@ impl H2FrameParser {
     }
 
     /// Runs from the deferred tick (never under a write): closes the native socket so the
-    /// normal socket-close teardown runs (native callback detach, JS 'close', session
+    /// normal socket-close teardown runs (`detach_h2`, JS 'close', session
     /// destroy) - the same path a peer disconnect takes. Closes WITHOUT detaching: a
     /// close_and_detach here severed the JS wrapper before on_close could dispatch, so
     /// the session saw neither 'error' nor 'close' and callers waiting on the failure
@@ -2162,9 +2153,32 @@ impl H2FrameParser {
 
     /// Whether `dispatch*(event, ..)` reaches JS: the wrapper, its context and the handler exist.
     fn can_dispatch(&self, event: GetCached) -> bool {
-        self.strong_this.get().try_get().is_some_and(|this_value| {
+        self.strong_this.try_get().is_some_and(|this_value| {
             js::context_get_cached(this_value).is_some() && event(this_value).is_some()
         })
+    }
+
+    fn dispatch_settings(
+        &self,
+        event: GetCached,
+        settings: &Settings,
+        custom_settings: &JsCell<Vec<(u16, u32)>>,
+    ) {
+        let g = self.global();
+        let js = settings_to_js(settings, &g);
+        if !custom_settings.get().is_empty() {
+            let custom = JSValue::create_empty_object(&g, custom_settings.get().len());
+            for (id, value) in custom_settings.get().iter() {
+                // Left pending: the engine stops before the next frame
+                // (`Sink::should_stop`) and `read()`/`on_native_read` return it.
+                let put = custom.put_index(&g, u32::from(*id), JSValue::js_number(*value as f64));
+                let Some(()) = self.or_stop(put) else {
+                    return;
+                };
+            }
+            js.put(&g, b"customSettings".as_slice(), custom);
+        }
+        self.dispatch(event, js);
     }
 
     /// https://github.com/nodejs/node/blob/v26.3.0/src/node_http2.cc#L1665-L1689
@@ -2175,7 +2189,7 @@ impl H2FrameParser {
 
     /// Calls `streamStart` for a new table entry and keeps the JS stream it returns.
     fn announce_stream(&self, stream: &Stream) {
-        let Some(this_value) = self.strong_this.get().try_get() else {
+        let Some(this_value) = self.strong_this.try_get() else {
             return;
         };
         let Some(ctx_value) = js::context_get_cached(this_value) else {
@@ -2237,7 +2251,7 @@ impl H2FrameParser {
         }
         // A JS transport can push bytes back while receive() is on the stack. The running batch picks them up.
         if self.receiving.get() {
-            self.inbound_tail.with_mut(|t| t.extend_from_slice(bytes));
+            self.inbound_tail.extend_from_slice(bytes);
             return;
         }
         // `inbound_tail` is either an incomplete frame or the bytes an outer batch parked before running callbacks.
@@ -2385,22 +2399,12 @@ impl Sink for H2FrameParser {
     }
 
     fn on_local_settings(&self, settings: &Settings) {
-        let g = self.global();
-        let js = settings_to_js(settings, &g);
         // node exposes the custom settings this side submitted on localSettings.customSettings.
-        if !self.custom_settings.get().is_empty() {
-            let custom = JSValue::create_empty_object(&g, self.custom_settings.get().len());
-            for (id, value) in self.custom_settings.get().iter() {
-                // Left pending: the engine stops before the next frame
-                // (`Sink::should_stop`) and `read()`/`on_native_read` return it.
-                let put = custom.put_index(&g, u32::from(*id), JSValue::js_number(*value as f64));
-                let Some(()) = self.or_stop(put) else {
-                    return;
-                };
-            }
-            js.put(&g, b"customSettings".as_slice(), custom);
-        }
-        self.dispatch(js::on_local_settings_get_cached, js);
+        self.dispatch_settings(
+            js::on_local_settings_get_cached,
+            settings,
+            &self.custom_settings,
+        );
     }
 
     fn on_remote_custom_setting(&self, id: u16, value: u32) {
@@ -2418,23 +2422,13 @@ impl Sink for H2FrameParser {
     }
 
     fn on_remote_settings(&self, settings: &Settings) {
-        let g = self.global();
-        let js = settings_to_js(settings, &g);
         // Custom setting ids the user asked to track (remoteCustomSettings) and that the peer has
         // sent are surfaced on remoteSettings.customSettings (node semantics).
-        if !self.remote_custom_settings.get().is_empty() {
-            let custom = JSValue::create_empty_object(&g, self.remote_custom_settings.get().len());
-            for (id, value) in self.remote_custom_settings.get().iter() {
-                // Left pending: the engine stops before the next frame
-                // (`Sink::should_stop`) and `read()`/`on_native_read` return it.
-                let put = custom.put_index(&g, u32::from(*id), JSValue::js_number(*value as f64));
-                let Some(()) = self.or_stop(put) else {
-                    return;
-                };
-            }
-            js.put(&g, b"customSettings".as_slice(), custom);
-        }
-        self.dispatch(js::on_remote_settings_get_cached, js);
+        self.dispatch_settings(
+            js::on_remote_settings_get_cached,
+            settings,
+            &self.remote_custom_settings,
+        );
     }
 
     fn on_ping(&self, payload: &[u8], is_ack: bool) {
@@ -2574,9 +2568,9 @@ impl Sink for H2FrameParser {
         (self.inbound_fields).with_mut(|it| it.push(name, value, never_index));
     }
 
-    fn on_headers_complete(&self, stream_id: u32, flags: u8, is_request: bool) {
+    fn on_headers_complete(&self, stream_id: u32, flags: u8, section: Section) {
         // Like node, maxSessionRejectedStreams counts rejections in a row.
-        if is_request || !self.engine.is_server.get() {
+        if section.opens_stream() || self.engine.role.get() == Role::Client {
             self.rejected_streams.set(0);
         }
         let g = self.global();
@@ -2720,9 +2714,9 @@ impl H2FrameParser {
         macro_rules! bool_setting {
             ($key:literal, $id:ident, $bit:expr) => {{
                 if let Some(v) = options.get(global_object, $key)?
-                    && v.is_boolean()
+                    && let Some(v) = v.get_boolean()
                 {
-                    staged.push((SettingId::$id, u32::from(v.as_boolean())));
+                    staged.push((SettingId::$id, u32::from(v)));
                     explicit_settings |= $bit;
                 }
             }};
@@ -2814,10 +2808,9 @@ impl H2FrameParser {
             if remote_custom.is_array() {
                 let mut value_iter = remote_custom.array_iterator(global_object)?;
                 while let Some(item) = value_iter.next()? {
-                    if !item.is_number() {
+                    let Some(id) = item.get_number() else {
                         continue;
-                    }
-                    let id = item.as_number();
+                    };
                     if !(0.0..=65535.0).contains(&id) {
                         continue;
                     }
@@ -3186,7 +3179,7 @@ impl H2FrameParser {
         bun_output::scoped_log!(
             H2FrameParser,
             "HTTP_FRAME_DATA {} sendData({}, {}, {})",
-            if self.engine.is_server.get() {
+            if self.engine.role.get() == Role::Server {
                 "server"
             } else {
                 "client"
@@ -3455,7 +3448,6 @@ impl H2FrameParser {
         collect_fields(
             cx.global(),
             headers.to_js(),
-            JSValue::UNDEFINED,
             BlockRole::Request,
             self.strict_single_value_fields.get(),
             None,
@@ -3480,10 +3472,12 @@ impl H2FrameParser {
         collect_fields(
             global_object,
             headers,
-            sensitive_headers,
             BlockRole::Trailers,
             self.strict_single_value_fields.get(),
-            Some(&mut scratch.block),
+            Some(Staging {
+                block: &mut scratch.block,
+                sensitive: sensitive_headers,
+            }),
         )?;
 
         // node submits an empty END_STREAM DATA frame when the trailers have no fields.
@@ -3602,7 +3596,7 @@ impl H2FrameParser {
     /// saturates; callers that open the stream reject anything above `MAX_STREAM_ID`.
     fn get_next_stream_id(&self) -> u32 {
         let stream_id = self.engine.last_stream_id.get();
-        if self.engine.is_server.get() {
+        if self.engine.role.get() == Role::Server {
             if stream_id.is_multiple_of(2) {
                 stream_id.saturating_add(2)
             } else {
@@ -3617,7 +3611,7 @@ impl H2FrameParser {
 
     pub(crate) fn set_next_stream_id(&self, _: &mut JsScope<'_>, next_stream_id: u32) {
         // Store the id `get_next_stream_id` steps from. 0, and 1 on a client, have no predecessor, so the subtraction saturates.
-        let last_stream_id = if self.engine.is_server.get() {
+        let last_stream_id = if self.engine.role.get() == Role::Server {
             if next_stream_id.is_multiple_of(2) {
                 next_stream_id.saturating_sub(2)
             } else {
@@ -3642,7 +3636,7 @@ impl H2FrameParser {
             return -1;
         }
         // RFC 9113 §5.1.2. Like node, a server's pushes aren't held to the client's limit.
-        if !self.engine.is_server.get()
+        if self.engine.role.get() == Role::Client
             && self.engine.streams.open_local()
                 >= self.engine.remote_settings.get().max_concurrent_streams
         {
@@ -3672,17 +3666,21 @@ impl H2FrameParser {
         collect_fields(
             global_object,
             headers,
-            sensitive_headers,
             BlockRole::Request,
             self.strict_single_value_fields.get(),
-            Some(&mut scratch.block),
+            Some(Staging {
+                block: &mut scratch.block,
+                sensitive: sensitive_headers,
+            }),
         )?;
 
         self.cork();
         let Some(promised) = self.engine.streams.get(promised_id).filter(|promised| {
-            self.engine.is_server.get()
+            self.engine.role.get() == Role::Server
                 && promised.state() == State::Idle
-                && self.open_stream(parent_id).is_some_and(|p| !p.is_local)
+                && self
+                    .open_stream(parent_id)
+                    .is_some_and(|p| p.opened_by == OpenedBy::Peer)
         }) else {
             return Err(global_object
                 .err(
@@ -3717,7 +3715,7 @@ impl H2FrameParser {
         self.engine
             .streams
             .get(stream_id)
-            .and_then(|stream| stream.js_context.get().get())
+            .and_then(|stream| stream.js_context.get())
             .unwrap_or(JSValue::UNDEFINED)
     }
 
@@ -3767,7 +3765,7 @@ impl H2FrameParser {
         }
         for stream in streams.snapshot() {
             if !stream.close_delivered.get()
-                && let Some(value) = stream.js_context.get().get()
+                && let Some(value) = stream.js_context.get()
             {
                 call(value, stream.is_closed());
             }
@@ -3783,7 +3781,7 @@ impl H2FrameParser {
     /// The peer's GOAWAY says that it ignores them (RFC 9113 §6.8), so they get no RST_STREAM either.
     pub(crate) fn refuse_pushes_above(&self, _: &mut JsScope<'_>, last_stream_id: u32) {
         for stream in self.engine.streams.snapshot() {
-            if stream.is_local && stream.id > last_stream_id {
+            if stream.opened_by == OpenedBy::Us && stream.id > last_stream_id {
                 self.reset_stream(&stream, ErrorCode::REFUSED_STREAM, false);
             }
         }
@@ -3824,14 +3822,16 @@ impl H2FrameParser {
             collect_fields(
                 global_object,
                 headers,
-                sensitive_headers,
-                if self.engine.is_server.get() {
+                if self.engine.role.get() == Role::Server {
                     BlockRole::Response
                 } else {
                     BlockRole::Request
                 },
                 self.strict_single_value_fields.get(),
-                Some(&mut scratch.block),
+                Some(Staging {
+                    block: &mut scratch.block,
+                    sensitive: sensitive_headers,
+                }),
             )?;
             if !options.is_object() {
                 return Ok(());
@@ -3846,19 +3846,19 @@ impl H2FrameParser {
                 }
             }
             if let Some(trailers_js) = options.get(global_object, "waitForTrailers")? {
-                if trailers_js.is_boolean() {
-                    wait_for_trailers = trailers_js.as_boolean();
+                if let Some(wait) = trailers_js.get_boolean() {
+                    wait_for_trailers = wait;
                 }
             }
             if let Some(end_stream_js) = options.get(global_object, "endStream")? {
-                if !end_stream_js.is_boolean() {
+                let Some(end) = end_stream_js.get_boolean() else {
                     return Err(global_object.throw_invalid_argument_type_value(
                         b"options.endStream",
                         b"boolean",
                         end_stream_js,
                     ));
-                }
-                end_stream = end_stream_js.as_boolean();
+                };
+                end_stream = end;
             }
             Ok(())
         })();
@@ -3886,7 +3886,7 @@ impl H2FrameParser {
         let mut flags: u8 = if end_stream { flags::END_STREAM } else { 0 };
 
         // A server only gets here for a stream that's already open. Like Node, a client's own streams don't count here.
-        if !self.engine.is_server.get()
+        if self.engine.role.get() == Role::Client
             && self.buffered_output() > self.engine.max_session_memory.get()
         {
             self.rejected_streams.set(self.rejected_streams.get() + 1);
@@ -3910,7 +3910,7 @@ impl H2FrameParser {
                 JSValue::js_number(FrameType::Headers as u8 as f64),
                 JSValue::js_number(ErrorCode::FRAME_SIZE_ERROR.0 as f64),
             );
-            if !self.engine.is_server.get() {
+            if self.engine.role.get() == Role::Client {
                 // The peer never saw this request, so it gets no RST_STREAM.
                 self.reset_stream(&stream, ErrorCode::REFUSED_STREAM, false);
             } else if !informational {
@@ -3943,7 +3943,7 @@ impl H2FrameParser {
         let _ = self.engine.streams.apply(&stream, StreamEvent::SendHeaders);
         stream.sent_final_headers.set(!informational);
         stream.final_headers_end_stream.set(end_stream);
-        if !self.engine.is_server.get() {
+        if self.engine.role.get() == Role::Client {
             self.hold_answers_until_caller_returns();
         }
         self.write_header_block(FrameType::Headers, flags, stream_id, b"", &scratch.encoded);
@@ -3992,7 +3992,7 @@ impl H2FrameParser {
     }
 
     fn hold_input(&self, data: &[u8]) {
-        self.inbound_tail.with_mut(|t| t.extend_from_slice(data));
+        self.inbound_tail.extend_from_slice(data);
         if self.holds_input.replace(true) {
             return;
         }
@@ -4149,7 +4149,7 @@ impl H2FrameParser {
             native_keepalives: Cell::new(0),
             handlers: Handlers::new(global_object),
             global_this: GlobalRef::from(global_object),
-            strong_this: JsCell::new(JsRef::empty()),
+            strong_this: JsRef::empty(),
             native_socket: NativeSocket::default(),
             explicit_settings: Cell::new(0),
             custom_settings: JsCell::new(Vec::new()),
@@ -4176,10 +4176,10 @@ impl H2FrameParser {
             draining: Cell::new(Draining::No),
             pending_header_compression_error: Cell::new(false),
             tx_tracker: Cell::new(TxFrameTracker::default()),
-            auto_flush_ref: JsCell::new(None),
+            auto_flush_ref: Cell::new(None),
             engine: Connection::default(),
             frames_sent: Cell::new(0),
-            inbound_tail: JsCell::new(Vec::new()),
+            inbound_tail: Cell::new(Vec::new()),
             inbound_tail_pos: Cell::new(0),
             asked_in_pass: Cell::new(None),
             holds_input: Cell::new(false),
@@ -4302,11 +4302,8 @@ impl H2FrameParser {
             if let Some(strict) =
                 settings_js.get(global_object, "strictFieldWhitespaceValidation")?
             {
-                if strict.is_boolean() {
-                    this_ref
-                        .engine
-                        .strict_field_whitespace
-                        .set(strict.as_boolean());
+                if let Some(strict) = strict.get_boolean() {
+                    this_ref.engine.strict_field_whitespace.set(strict);
                 }
             }
             // node: MathMax(1, x) per key (util.js), applied when both are given (node_http2.cc).
@@ -4351,8 +4348,12 @@ impl H2FrameParser {
                 }
             }
         }
-        let is_server = options.session_type == 0;
-        this_ref.engine.is_server.set(is_server);
+        let role = if options.session_type == 0 {
+            Role::Server
+        } else {
+            Role::Client
+        };
+        this_ref.engine.role.set(role);
         js::context_set_cached(js_value, global_object, options.context.to_js());
 
         this_value.set_js_ref_strong(global_object);
@@ -4363,7 +4364,7 @@ impl H2FrameParser {
             unsafe { bun_jsc::AbortHandle::arm_owner(this, context) };
         }
 
-        if !is_server {
+        if role == Role::Client {
             // consider that we need to queue until the first flush
             this_ref.has_nonnative_backpressure.set(true);
             let _ = this_ref.write(CONNECTION_PREFACE);
@@ -4392,10 +4393,10 @@ impl H2FrameParser {
             let _ = this.flush();
         }
         this.detach(keep_output);
-        if let Some(this_value) = this.strong_this.get().try_get() {
+        if let Some(this_value) = this.strong_this.try_get() {
             // `global_this` is `GlobalRef` (JSC_BORROW) — Deref gives `&JSGlobalObject`.
             js::context_set_cached(this_value, &this.global_this, JSValue::ZERO);
-            this.strong_this.with_mut(JsRef::downgrade);
+            this.strong_this.downgrade();
         }
     }
 
@@ -4428,7 +4429,7 @@ impl H2FrameParser {
     ///
     /// Called from `finalize` only while the VM is shutting down: the event loop is dead, no JS
     /// (and no stranded frame) can run again, so releasing those refs cannot make anything
-    /// observe a freed parser. The socket's `+1` (`attach_native_callback`) is deliberately left
+    /// observe a freed parser. The socket's `+1` (`attach_h2`) is deliberately left
     /// alone — it has a live owner that releases it in `NewSocket::finalize`.
     fn release_refs_stranded_by_exit(&self) {
         // `uncork()` would `_write()` the corked bytes, which re-enters JS on a non-native
@@ -4477,7 +4478,7 @@ impl H2FrameParser {
     /// What the session's own buffers hold, used or not.
     pub(crate) fn memory_cost(&self) -> usize {
         self.write_buffer.get().capacity()
-            + self.inbound_tail.get().capacity()
+            + self.inbound_tail.capacity()
             + self.inbound_fields.get().memory_cost()
             + self.engine.header_block_capacity()
     }

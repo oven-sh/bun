@@ -16,6 +16,7 @@
 #include "ZigGlobalObject.h"
 #include "headers-handwritten.h"
 #include "IsolatedModuleCache.h"
+#include "JSCommonJSModule.h"
 
 // ref: JSModuleLoader.cpp
 // ref: ModuleAnalyzer.cpp
@@ -114,35 +115,42 @@ extern "C" void JSC_JSModuleRecord__addStarExport(JSModuleRecord* moduleRecord, 
 {
     moduleRecord->addStarExportEntry(moduleName, static_cast<JSC::ScriptFetchParameters::Type>(moduleRequestType));
 }
-static inline AbstractModuleRecord::ModulePhase toModulePhase(bool phaseDefer)
+// `export { x }` where `x` is the binding of `import source x from "moduleName"`.
+extern "C" void JSC_JSModuleRecord__addSourceExport(JSModuleRecord* moduleRecord, const Identifier& exportName, const Identifier& moduleName, uint8_t moduleRequestType)
 {
-    return phaseDefer ? AbstractModuleRecord::ModulePhase::Defer : AbstractModuleRecord::ModulePhase::Evaluation;
+    moduleRecord->addExportEntry(JSModuleRecord::ExportEntry::createSource(exportName, moduleName, static_cast<JSC::ScriptFetchParameters::Type>(moduleRequestType)));
 }
 
-extern "C" void JSC_JSModuleRecord__addRequestedModuleNullAttributesPtr(JSModuleRecord* moduleRecord, const Identifier& moduleName, bool phaseDefer)
+// analyze_jsc.rs passes a phase as bun_ast::ImportPhase, a u8 with these numbers.
+static_assert(sizeof(ModulePhase) == sizeof(uint8_t), "ModulePhase drift vs bun_ast::ImportPhase");
+static_assert(static_cast<uint8_t>(ModulePhase::Evaluation) == 0, "ModulePhase drift vs bun_ast::ImportPhase");
+static_assert(static_cast<uint8_t>(ModulePhase::Defer) == 1, "ModulePhase drift vs bun_ast::ImportPhase");
+static_assert(static_cast<uint8_t>(ModulePhase::Source) == 2, "ModulePhase drift vs bun_ast::ImportPhase");
+
+extern "C" void JSC_JSModuleRecord__addRequestedModuleNullAttributesPtr(JSModuleRecord* moduleRecord, const Identifier& moduleName, ModulePhase phase)
 {
     RefPtr<ScriptFetchParameters> attributes = RefPtr<ScriptFetchParameters> {};
-    moduleRecord->appendRequestedModule(moduleName, std::move(attributes), toModulePhase(phaseDefer));
+    moduleRecord->appendRequestedModule(moduleName, std::move(attributes), phase);
 }
-extern "C" void JSC_JSModuleRecord__addRequestedModuleJavaScript(JSModuleRecord* moduleRecord, const Identifier& moduleName, bool phaseDefer)
+extern "C" void JSC_JSModuleRecord__addRequestedModuleJavaScript(JSModuleRecord* moduleRecord, const Identifier& moduleName, ModulePhase phase)
 {
     Ref<ScriptFetchParameters> attributes = ScriptFetchParameters::create(ScriptFetchParameters::Type::JavaScript);
-    moduleRecord->appendRequestedModule(moduleName, std::move(attributes), toModulePhase(phaseDefer));
+    moduleRecord->appendRequestedModule(moduleName, std::move(attributes), phase);
 }
-extern "C" void JSC_JSModuleRecord__addRequestedModuleWebAssembly(JSModuleRecord* moduleRecord, const Identifier& moduleName, bool phaseDefer)
+extern "C" void JSC_JSModuleRecord__addRequestedModuleWebAssembly(JSModuleRecord* moduleRecord, const Identifier& moduleName, ModulePhase phase)
 {
     Ref<ScriptFetchParameters> attributes = ScriptFetchParameters::create(ScriptFetchParameters::Type::WebAssembly);
-    moduleRecord->appendRequestedModule(moduleName, std::move(attributes), toModulePhase(phaseDefer));
+    moduleRecord->appendRequestedModule(moduleName, std::move(attributes), phase);
 }
-extern "C" void JSC_JSModuleRecord__addRequestedModuleJSON(JSModuleRecord* moduleRecord, const Identifier& moduleName, bool phaseDefer)
+extern "C" void JSC_JSModuleRecord__addRequestedModuleJSON(JSModuleRecord* moduleRecord, const Identifier& moduleName, ModulePhase phase)
 {
     Ref<ScriptFetchParameters> attributes = ScriptFetchParameters::create(ScriptFetchParameters::Type::JSON);
-    moduleRecord->appendRequestedModule(moduleName, std::move(attributes), toModulePhase(phaseDefer));
+    moduleRecord->appendRequestedModule(moduleName, std::move(attributes), phase);
 }
-extern "C" void JSC_JSModuleRecord__addRequestedModuleHostDefined(JSModuleRecord* moduleRecord, const Identifier& moduleName, const Identifier& hostDefinedImportType, bool phaseDefer)
+extern "C" void JSC_JSModuleRecord__addRequestedModuleHostDefined(JSModuleRecord* moduleRecord, const Identifier& moduleName, const Identifier& hostDefinedImportType, ModulePhase phase)
 {
     Ref<ScriptFetchParameters> attributes = ScriptFetchParameters::create(hostDefinedImportType.string());
-    moduleRecord->appendRequestedModule(moduleName, std::move(attributes), toModulePhase(phaseDefer));
+    moduleRecord->appendRequestedModule(moduleName, std::move(attributes), phase);
 }
 
 static_assert(static_cast<uint8_t>(JSC::ScriptFetchParameters::Type::JavaScript) == 1, "ScriptFetchParameters::Type tag drift vs to_script_fetch_parameters_type()");
@@ -185,10 +193,22 @@ extern "C" void JSC_JSModuleRecord__addImportEntryNamespaceDefer(JSModuleRecord*
 {
     moduleRecord->addImportEntry(JSModuleRecord::ImportEntry {
         .type = JSModuleRecord::ImportEntryType::Namespace,
-        .phase = AbstractModuleRecord::ModulePhase::Defer,
+        .phase = ModulePhase::Defer,
         .moduleRequestType = static_cast<JSC::ScriptFetchParameters::Type>(moduleRequestType),
         .moduleRequest = moduleName,
         .importName = moduleRecord->vm().propertyNames->starNamespacePrivateName,
+        .localName = localName,
+    });
+}
+// `import source localName from "moduleName"`.
+extern "C" void JSC_JSModuleRecord__addImportEntrySource(JSModuleRecord* moduleRecord, const Identifier& localName, const Identifier& moduleName, uint8_t moduleRequestType)
+{
+    moduleRecord->addImportEntry(JSModuleRecord::ImportEntry {
+        .type = JSModuleRecord::ImportEntryType::Source,
+        .phase = ModulePhase::Source,
+        .moduleRequestType = static_cast<JSC::ScriptFetchParameters::Type>(moduleRequestType),
+        .moduleRequest = moduleName,
+        .importName = moduleRecord->vm().propertyNames->starSourcePrivateName,
         .localName = localName,
     });
 }
@@ -196,6 +216,27 @@ extern "C" void JSC_JSModuleRecord__addImportEntryNamespaceDefer(JSModuleRecord*
 extern "C" JSModuleRecord* Bun__createPrelinkedModuleRecordForPipeline(Zig::GlobalObject*, JSModuleLoader*, const Identifier& key, const SourceCode&);
 
 static EncodedJSValue fallbackParse(JSGlobalObject* globalObject, JSModuleLoader*, const Identifier& moduleKey, const SourceCode& sourceCode, JSPromise* promise, JSModuleRecord* resultValue = nullptr);
+
+// False too if the text has an error. The file may have been written anew since the require().
+static bool exportsAndImportsNothing(JSGlobalObject* globalObject, JSModuleLoader* moduleLoader, const Identifier& moduleKey, const SourceCode& sourceCode)
+{
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    ParserError error;
+    std::unique_ptr<ModuleProgramNode> moduleProgramNode = parseRootNode<ModuleProgramNode>(
+        vm, sourceCode, ImplementationVisibility::Public, JSParserBuiltinMode::NotBuiltin,
+        StrictModeLexicallyScopedFeature, JSParserScriptMode::Module, SourceParseMode::ModuleAnalyzeMode, error);
+    if (error.isValid())
+        return false;
+    ModuleAnalyzer moduleAnalyzer(globalObject, moduleLoader, moduleKey, sourceCode, moduleProgramNode->features());
+    RETURN_IF_EXCEPTION(scope, false);
+    auto result = moduleAnalyzer.analyze(*moduleProgramNode);
+    if (!result)
+        return false;
+    JSModuleRecord* record = result.value();
+    return !record->hasTLA() && record->requestedModules().isEmpty() && record->exportEntries().isEmpty() && record->starExportEntries().isEmpty();
+}
+
 extern "C" EncodedJSValue Bun__analyzeTranspiledModule(JSGlobalObject* globalObject, JSModuleLoader* moduleLoader, const Identifier& moduleKey, const SourceCode& sourceCode, JSPromise* promise)
 {
     VM& vm = globalObject->vm();
@@ -206,7 +247,19 @@ extern "C" EncodedJSValue Bun__analyzeTranspiledModule(JSGlobalObject* globalObj
         return promise;
     };
 
+    bool hasRun = Bun::hasRunAsCommonJS(uncheckedDowncast<Zig::GlobalObject>(globalObject), moduleLoader, moduleKey);
+    RETURN_IF_EXCEPTION(scope, JSValue::encode(promise->rejectWithCaughtException(vm, scope)));
+    if (hasRun) [[unlikely]] {
+        bool hasNothingElse = exportsAndImportsNothing(globalObject, moduleLoader, moduleKey, sourceCode);
+        RETURN_IF_EXCEPTION(scope, JSValue::encode(promise->rejectWithCaughtException(vm, scope)));
+        if (hasNothingElse) {
+            SourceCode empty = makeSource(emptyString(), sourceCode.provider()->sourceOrigin(), SourceTaintedOrigin::Untainted, String { sourceCode.provider()->sourceURL() }, TextPosition(), SourceProviderSourceType::Module, SourceProvenance::Static);
+            RELEASE_AND_RETURN(scope, fallbackParse(globalObject, moduleLoader, moduleKey, empty, promise));
+        }
+    }
+
     auto provider = static_cast<Zig::SourceProvider*>(sourceCode.provider());
+    Zig::willRunModuleText(uncheckedDowncast<Zig::GlobalObject>(globalObject), *provider);
 
     if (provider->m_moduleInfo == nullptr) {
         // A module of the executable's pre-resolved graph carries no module_info of its own: the graph is its record.
@@ -251,8 +304,14 @@ static EncodedJSValue fallbackParse(JSGlobalObject* globalObject, JSModuleLoader
     std::unique_ptr<ModuleProgramNode> moduleProgramNode = parseRootNode<ModuleProgramNode>(
         vm, sourceCode, ImplementationVisibility::Public, JSParserBuiltinMode::NotBuiltin,
         StrictModeLexicallyScopedFeature, JSParserScriptMode::Module, SourceParseMode::ModuleAnalyzeMode, error);
+    // As JSModuleLoader::makeModule() does for a module that is parsed there.
+    auto rejectWithErrorOfModule = [&](JSValue error) {
+        if (auto* instance = dynamicDowncast<ErrorInstance>(error))
+            JSModuleLoader::attachErrorInfo(globalObject, instance, nullptr, moduleKey, ScriptFetchParameters::JavaScript, JSModuleLoader::ModuleFailure::Kind::Evaluation);
+        return rejectWithError(error);
+    };
     if (error.isValid())
-        RELEASE_AND_RETURN(scope, JSValue::encode(rejectWithError(error.toErrorObject(globalObject, sourceCode))));
+        RELEASE_AND_RETURN(scope, JSValue::encode(rejectWithErrorOfModule(error.toErrorObject(globalObject, sourceCode))));
     ASSERT(moduleProgramNode);
 
     ModuleAnalyzer moduleAnalyzer(globalObject, moduleLoader, moduleKey, sourceCode, moduleProgramNode->features());
@@ -261,10 +320,12 @@ static EncodedJSValue fallbackParse(JSGlobalObject* globalObject, JSModuleLoader
     auto result = moduleAnalyzer.analyze(*moduleProgramNode);
     if (!result) {
         auto [errorType, message] = std::move(result.error());
-        RELEASE_AND_RETURN(scope, JSValue::encode(rejectWithError(createError(globalObject, errorType, message))));
+        RELEASE_AND_RETURN(scope, JSValue::encode(rejectWithErrorOfModule(createError(globalObject, errorType, message))));
     }
 
     JSModuleRecord* moduleRecord = result.value();
+    if (!resultValue)
+        vm.heap.reportExtraMemoryAllocated(moduleRecord, moduleRecord->sourceCode().memoryCost());
 
     if (resultValue != nullptr) {
         auto actual = dumpRecordInfo(resultValue);
@@ -289,6 +350,19 @@ static EncodedJSValue fallbackParse(JSGlobalObject* globalObject, JSModuleLoader
     return JSValue::encode(promise);
 }
 
+static const char* modulePhaseName(ModulePhase phase)
+{
+    switch (phase) {
+    case ModulePhase::Evaluation:
+        return "evaluation";
+    case ModulePhase::Defer:
+        return "defer";
+    case ModulePhase::Source:
+        return "source";
+    }
+    RELEASE_ASSERT_NOT_REACHED();
+}
+
 String dumpRecordInfo(JSModuleRecord* moduleRecord)
 {
     WTF::StringPrintStream stream;
@@ -306,9 +380,7 @@ String dumpRecordInfo(JSModuleRecord* moduleRecord)
                 line.print("      module(", request.m_specifier, ")");
             else
                 line.print("      module(", request.m_specifier, "),attributes(", (uint8_t)request.m_attributes->type(), ", ", request.m_attributes->hostDefinedImportType(), ")");
-            if (request.m_phase == AbstractModuleRecord::ModulePhase::Defer)
-                line.print(",phase(defer)");
-            line.print("\n");
+            line.print(",phase(", modulePhaseName(request.m_phase), ")\n");
             sortedDeps.append(line.toString());
         }
         std::sort(sortedDeps.begin(), sortedDeps.end(), [](const String& a, const String& b) {
@@ -324,9 +396,10 @@ String dumpRecordInfo(JSModuleRecord* moduleRecord)
         for (const auto& pair : moduleRecord->importEntries()) {
             WTF::StringPrintStream line;
             auto& importEntry = pair.value;
-            line.print("      import(", importEntry.importName, "), local(", importEntry.localName, "), module(", importEntry.moduleRequest, "), type(", (uint8_t)importEntry.moduleRequestType, ")");
-            if (importEntry.phase == AbstractModuleRecord::ModulePhase::Defer)
-                line.print(", phase(defer)");
+            line.print("      import(", importEntry.importName, "), local(", importEntry.localName, "), module(", importEntry.moduleRequest, "), type(", (uint8_t)importEntry.moduleRequestType, "), phase(", modulePhaseName(importEntry.phase), ")");
+            // Only a Source entry says what it is: a Single entry that ModuleInfo made SingleTypeScript is a Single entry for JSC's analyzer.
+            if (importEntry.type == AbstractModuleRecord::ImportEntryType::Source)
+                line.print(" [Source]");
             line.print("\n");
             sortedImports.append(line.toString());
         }
@@ -353,6 +426,10 @@ String dumpRecordInfo(JSModuleRecord* moduleRecord)
 
         case AbstractModuleRecord::ExportEntry::Type::Namespace:
             line.print("      [Namespace] ", "export(", exportEntry.exportName, "), module(", exportEntry.moduleName, "), type(", (uint8_t)exportEntry.moduleRequestType, ")\n");
+            break;
+
+        case AbstractModuleRecord::ExportEntry::Type::Source:
+            line.print("      [Source] ", "export(", exportEntry.exportName, "), module(", exportEntry.moduleName, "), type(", (uint8_t)exportEntry.moduleRequestType, ")\n");
             break;
         }
         sortedEntries.append(line.toString());

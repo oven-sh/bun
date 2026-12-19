@@ -8,18 +8,20 @@
 //! This is only used **after** the websocket handshaking step is completed.
 
 use core::cell::{Cell, RefCell};
-use core::mem::size_of;
+use core::mem::{MaybeUninit, size_of};
 use core::net::SocketAddr;
 
 use bun_boringssl::c::OwnedSslCtx;
 use bun_collections::LinearFifo;
 use bun_collections::linear_fifo::DynamicBuffer;
 use bun_core::scoped::ScopedFlag as _;
+use bun_core::vec::{BorrowedBuf, BorrowedCursor};
 use bun_core::{String as BunString, strings};
 use bun_io::KeepAlive;
 use bun_jsc as jsc;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_ptr::{JsCell, RefCount, RefPtr};
+use bun_simdutf_sys::simdutf::{self, WithUtf8Len};
 use bun_uws::{self as uws, NewSocketHandler, us_bun_verify_error_t};
 use bun_uws_sys::{SocketCell, UnownedSocket, us_socket_t};
 use bun_websocket::frame::{
@@ -27,6 +29,7 @@ use bun_websocket::frame::{
 };
 
 use super::deflate::{self as websocket_deflate, WebSocketDeflate};
+use super::diagnostics::Direction;
 use super::proxy_tunnel::WebSocketProxyTunnel;
 use super::tls::TlsHandshake;
 use super::{Owner, WebSocket, events};
@@ -55,6 +58,15 @@ fn close_timeout_seconds() -> core::ffi::c_uint {
         .map_or(30, |seconds| u32::try_from(seconds).unwrap_or(u32::MAX))
 }
 
+/// Which end of the connection this WebSocket is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Role {
+    /// Sends masked frames.
+    Client,
+    /// Expects masked frames and sends unmasked ones.
+    Server,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct ConnectedOptions {
     /// Max size of one message in bytes, after reassembly and decompression. 0 = no limit.
@@ -65,8 +77,7 @@ pub(super) struct ConnectedOptions {
     pub ws_mode: bool,
     /// Only with `ws_mode`: don't validate UTF-8 in text messages and close reasons.
     pub skip_utf8_validation: bool,
-    /// Act as the server side: expect masked frames and send unmasked ones.
-    pub is_server: bool,
+    pub role: Role,
 }
 
 impl Default for ConnectedOptions {
@@ -76,7 +87,7 @@ impl Default for ConnectedOptions {
             auto_pong: true,
             ws_mode: false,
             skip_utf8_validation: false,
-            is_server: false,
+            role: Role::Client,
         }
     }
 }
@@ -104,10 +115,19 @@ struct Unmask {
 }
 
 impl Unmask {
-    fn copy(&mut self, output: &mut [u8], input: &[u8]) {
+    fn copy(&mut self, output: BorrowedCursor<'_, u8>, input: &[u8]) {
         bun_highway::fill_with_skip_mask(self.key, output, input, false);
         self.key.rotate_left(input.len() % 4);
     }
+}
+
+/// What the RSV1 bit of a message's first frame still covers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Compressed {
+    No,
+    /// No continuation: the message began inside a listener, and the message of that listener has ended since.
+    Frame,
+    Message,
 }
 
 /// How to close the underlying socket.
@@ -185,10 +205,7 @@ pub(crate) struct Client<const SSL: bool> {
     options: ConnectedOptions,
     pub(crate) deflate: RefCell<Option<Box<WebSocketDeflate>>>,
 
-    /// Track if current message is compressed
-    pub(crate) receiving_compressed: Cell<bool>,
-    /// Track compression state of the entire message (across fragments)
-    pub(crate) message_is_compressed: Cell<bool>,
+    compressed: Cell<Compressed>,
 
     /// `us_ssl_ctx_t` inherited from the upgrade client when it was built
     /// with a custom CA. The socket's `SSL*` references the `SSL_CTX`
@@ -232,8 +249,7 @@ impl<const SSL: bool> Client<SSL> {
         self.initial_data.take();
         self.control_frame_started.set(false);
         self.control_payload_len.set(0);
-        self.receiving_compressed.set(false);
-        self.message_is_compressed.set(false);
+        self.compressed.set(Compressed::No);
         self.deflate.replace(None);
         drop(self.secure.take());
         // A tunnel gives up its ref on `self`: callers that go on hold one of their own.
@@ -371,16 +387,18 @@ impl<const SSL: bool> Client<SSL> {
 
     /// `socket` closes with `code`. In tunnel mode it is the upgrade client's.
     pub(crate) fn report_close_error<const TLS: bool>(&self, socket: Socket<TLS>, code: i32) {
-        let send_error = socket.rejected_send_error();
-        let is_write = send_error != 0;
+        let (direction, error) = match socket.rejected_send_error() {
+            0 => (Direction::Read, code),
+            send_error => (Direction::Write, send_error),
+        };
         // A peer that has sent its Close frame does not have to wait for our close_notify.
         let is_over = self.sent_fin.get() && self.close_received.borrow().is_some();
         // Values above the `CloseCode` range are an errno.
         if code > 2
-            && !(is_write && is_over)
+            && !(direction == Direction::Write && is_over)
             && let Some(ws) = self.owner.get()
         {
-            ws.did_close_with_error(if is_write { send_error } else { code }, is_write);
+            ws.did_close_with_error(error, direction);
         }
     }
 
@@ -506,10 +524,7 @@ impl<const SSL: bool> Client<SSL> {
 
     fn buffer_payload(&self, data: &[u8]) -> Result<(), bun_alloc::AllocError> {
         let mut receive_buffer = self.receive_buffer.borrow_mut();
-        let writable = receive_buffer.writable_with_size(data.len())?;
-        writable[..data.len()].copy_from_slice(data);
-        receive_buffer.update(data.len());
-        Ok(())
+        receive_buffer.append_with(data.len(), |mut to| to.append(data))
     }
 
     pub(crate) fn consume(
@@ -522,7 +537,7 @@ impl<const SSL: bool> Client<SSL> {
         debug_assert!(data.len() <= left_in_fragment);
 
         // Compressed fragments are always buffered: only the complete message can be inflated.
-        if self.receiving_compressed.get() {
+        if self.compressed.get() != Compressed::No {
             return self.consume_compressed(data, left_in_fragment, kind, is_final);
         }
         let frame_complete = data.len() == left_in_fragment;
@@ -531,7 +546,7 @@ impl<const SSL: bool> Client<SSL> {
             // Whole message in one read: dispatch it without copying into `receive_buffer`.
             if self.receive_buffer.borrow().readable_length() == 0 {
                 self.dispatch_data(data, kind);
-                self.message_is_compressed.set(false);
+                self.end_uncompressed_message();
                 return data.len();
             }
             if data.is_empty() {
@@ -590,9 +605,16 @@ impl<const SSL: bool> Client<SSL> {
         self.receive_buffer.replace(buf);
         self.clear_receive_buffers(false);
         if compressed {
-            self.receiving_compressed.set(false);
+            self.compressed.set(Compressed::No);
+        } else {
+            self.end_uncompressed_message();
         }
-        self.message_is_compressed.set(false);
+    }
+
+    fn end_uncompressed_message(&self) {
+        if self.compressed.get() == Compressed::Message {
+            self.compressed.set(Compressed::Frame);
+        }
     }
 
     pub(crate) fn handle_data(self: RefPtr<Self>, data: &[u8]) {
@@ -715,7 +737,7 @@ impl<const SSL: bool> Client<SSL> {
             bytes
         };
 
-        let header = match parse_websocket_header(header_bytes, self.options.is_server) {
+        let header = match parse_websocket_header(header_bytes, self.options.role) {
             Ok(header) => header,
             Err(code @ ErrorCode::UnsupportedControlFrame) => {
                 return self.recv_failed_with_value(code, (header_bytes[0] & 0x0F) as usize);
@@ -753,7 +775,7 @@ impl<const SSL: bool> Client<SSL> {
                 cursor.last_data_type = header.opcode;
             }
             // Control frames must not be fragmented.
-            op if op.is_control() && header.is_fragmented => {
+            op if op.is_control() && !header.is_final => {
                 return self.recv_failed(ErrorCode::ControlFrameIsFragmented);
             }
             _ => {}
@@ -770,13 +792,14 @@ impl<const SSL: bool> Client<SSL> {
 
         // A new message records its own RSV1 bit; a continuation inherits the message's.
         match header.opcode {
-            Opcode::Text | Opcode::Binary => {
-                self.message_is_compressed.set(header.compressed);
-                self.receiving_compressed.set(header.compressed);
+            Opcode::Text | Opcode::Binary => self.compressed.set(if header.compressed {
+                Compressed::Message
+            } else {
+                Compressed::No
+            }),
+            Opcode::Continue if self.compressed.get() == Compressed::Frame => {
+                self.compressed.set(Compressed::No);
             }
-            Opcode::Continue => self
-                .receiving_compressed
-                .set(self.message_is_compressed.get()),
             _ => {}
         }
 
@@ -789,8 +812,7 @@ impl<const SSL: bool> Client<SSL> {
             let _ = self.consume(b"", 0, cursor.last_data_type, true);
 
             cursor.state = ReceiveState::NeedHeader;
-            self.receiving_compressed.set(false);
-            self.message_is_compressed.set(false);
+            self.compressed.set(Compressed::No);
 
             if cursor.data.is_empty() {
                 return Step::NeedMoreData;
@@ -827,18 +849,16 @@ impl<const SSL: bool> Client<SSL> {
         }
 
         // Multibyte length quantities are expressed in network byte order
-        cursor.body_remain = match byte_size {
-            8 => {
-                let length = u64::from_be_bytes(payload_length_frame_bytes);
-                if length > MAX_PAYLOAD_LENGTH {
-                    return self.recv_failed(ErrorCode::UnsupportedPayloadLength);
-                }
-                length as usize
-            }
-            2 => u16::from_be_bytes([payload_length_frame_bytes[0], payload_length_frame_bytes[1]])
-                as usize,
-            _ => unreachable!(),
+        let length = if byte_size == 2 {
+            let [high, low, ..] = payload_length_frame_bytes;
+            u64::from(u16::from_be_bytes([high, low]))
+        } else {
+            u64::from_be_bytes(payload_length_frame_bytes)
         };
+        if length > MAX_PAYLOAD_LENGTH {
+            return self.recv_failed(ErrorCode::UnsupportedPayloadLength);
+        }
+        cursor.body_remain = length as usize;
 
         self.payload_length_frame_len.set(0);
 
@@ -867,7 +887,7 @@ impl<const SSL: bool> Client<SSL> {
             }
             _ => {}
         }
-        if self.options.is_server {
+        if self.options.role == Role::Server {
             cursor.state = self.expect_mask_key(cursor.state);
         }
         Step::Continue
@@ -917,9 +937,9 @@ impl<const SSL: bool> Client<SSL> {
         if !chunk.is_empty() {
             let mut unmask = self.unmask.get();
             let mut receive_buffer = self.receive_buffer.borrow_mut();
-            let writable = bun_core::handle_oom(receive_buffer.writable_with_size(chunk.len()));
-            unmask.copy(writable, chunk);
-            receive_buffer.update(chunk.len());
+            bun_core::handle_oom(
+                receive_buffer.append_with(chunk.len(), |to| unmask.copy(to, chunk)),
+            );
             self.unmask.set(unmask);
         }
 
@@ -930,7 +950,7 @@ impl<const SSL: bool> Client<SSL> {
             if cursor.is_final {
                 self.dispatch_buffered_message(
                     cursor.last_data_type,
-                    self.receiving_compressed.get(),
+                    self.compressed.get() != Compressed::No,
                 );
             }
         }
@@ -969,7 +989,7 @@ impl<const SSL: bool> Client<SSL> {
         }
 
         let mut payload = self.control_payload.get();
-        if self.options.is_server {
+        if self.options.role == Role::Server {
             let key = self.unmask.get().key;
             bun_highway::fill_with_skip_mask_inplace(key, &mut payload[..payload_len], false);
         }
@@ -1120,7 +1140,7 @@ impl<const SSL: bool> Client<SSL> {
                     // It's all ascii, we don't need to copy it an extra time.
                     latin1
                 } else {
-                    utf8_storage = bun_core::handle_oom(strings::allocate_latin1_into_utf8(latin1));
+                    utf8_storage = strings::allocate_latin1_into_utf8(latin1);
                     debug_assert_eq!(utf8_storage.len(), content_byte_len);
                     &utf8_storage
                 }
@@ -1141,9 +1161,9 @@ impl<const SSL: bool> Client<SSL> {
 
         let frame_size = WebsocketHeader::frame_size(compressed.len(), kind.masked);
         let mut send_buffer = self.send_buffer.borrow_mut();
-        let writable = bun_core::handle_oom(send_buffer.writable_with_size(frame_size));
-        Copy::copy_compressed(&mut writable[..frame_size], &compressed, kind);
-        send_buffer.update(frame_size);
+        bun_core::handle_oom(send_buffer.append_with(frame_size, |buf| {
+            Copy::copy_compressed(buf, &compressed, kind)
+        }));
     }
 
     fn queue_data_uncompressed(&self, bytes: Copy<'_>, kind: FrameKind) {
@@ -1151,9 +1171,9 @@ impl<const SSL: bool> Client<SSL> {
         debug_assert!(write_len > 0);
 
         let mut send_buffer = self.send_buffer.borrow_mut();
-        let writable = bun_core::handle_oom(send_buffer.writable_with_size(write_len));
-        bytes.copy(&mut writable[..write_len], content_byte_len, kind);
-        send_buffer.update(write_len);
+        bun_core::handle_oom(
+            send_buffer.append_with(write_len, |buf| bytes.copy(buf, content_byte_len, kind)),
+        );
     }
 
     /// In debug builds, assert that the underlying socket can still be written
@@ -1230,12 +1250,13 @@ impl<const SSL: bool> Client<SSL> {
             opcode,
             fin: true,
             deflate: Deflate::Never,
-            masked: !self.options.is_server,
+            masked: self.options.role == Role::Client,
         };
         let frame_size = WebsocketHeader::frame_size(payload.len(), kind.masked);
-        let mut frame = [0u8; MAX_CONTROL_FRAME_SIZE];
-        Copy::Bytes(payload).copy(&mut frame[..frame_size], payload.len(), kind);
-        self.enqueue_encoded_bytes(&frame[..frame_size]);
+        let mut frame = [const { MaybeUninit::uninit() }; MAX_CONTROL_FRAME_SIZE];
+        let mut frame = BorrowedBuf::from(&mut frame[..frame_size]);
+        Copy::Bytes(payload).copy(frame.unfilled(), payload.len(), kind);
+        self.enqueue_encoded_bytes(frame.filled());
     }
 
     /// Once our Close frame is flushed and we've stopped reading, half-close and wait for the
@@ -1378,7 +1399,7 @@ impl<const SSL: bool> Client<SSL> {
         if !self.can_send() {
             return Encoded::Nothing;
         }
-        let kind = FrameKind::new(frame, !self.options.is_server);
+        let kind = FrameKind::new(frame, self.options.role == Role::Client);
         let may_fit = match payload {
             Copy::Latin1(bytes) | Copy::Bytes(bytes) => bytes.len() < STACK_FRAME_SIZE,
             // max length of a utf16 -> utf8 conversion is 4 times the length of the utf16 string
@@ -1389,9 +1410,9 @@ impl<const SSL: bool> Client<SSL> {
         if may_fit && kind.deflate != Deflate::Always && !has_backpressure {
             let (frame_size, content_len) = payload.frame_and_content_len(kind.masked);
             if frame_size < STACK_FRAME_SIZE {
-                let inline = &mut inline.insert([0; STACK_FRAME_SIZE])[..frame_size];
-                payload.copy(inline, content_len, kind);
-                return Encoded::Inline(inline);
+                let mut inline = BorrowedBuf::from(&mut inline[..frame_size]);
+                payload.copy(inline.unfilled(), content_len, kind);
+                return Encoded::Inline(inline.into_filled());
             }
         }
         self.queue_data(payload, kind);
@@ -1481,10 +1502,9 @@ impl<const SSL: bool> Client<SSL> {
             parsing: Cell::new(false),
             options,
             deflate: RefCell::new(
-                deflate_params.map(|params| WebSocketDeflate::init(params, options.is_server)),
+                deflate_params.map(|params| WebSocketDeflate::init(params, options.role)),
             ),
-            receiving_compressed: Cell::new(false),
-            message_is_compressed: Cell::new(false),
+            compressed: Cell::new(Compressed::No),
             secure: Cell::new(secure),
             verified_hostname: Box::from(verified_hostname),
             transport: JsCell::new(transport),
@@ -1549,7 +1569,7 @@ impl<const SSL: bool> Client<SSL> {
         ws
     }
 
-    /// Create a client (or the server side, with `options.is_server`) that reads and writes
+    /// Create a client (or the server side, by `options.role`) that reads and writes
     /// through a JS stream. The stream keeps the process alive, so this takes no keep-alive ref.
     pub(super) fn init_over_stream(
         owner: &WebSocket,
@@ -1761,26 +1781,24 @@ impl Mask {
         VirtualMachine::get().rare_data().entropy()
     }
 
-    fn fill(mask_buf: &mut [u8; 4], output: &mut [u8], input: &[u8]) {
-        *mask_buf = Self::generate();
-        let skip_mask = u32::from_ne_bytes(*mask_buf) == 0;
+    fn fill(mask: [u8; 4], output: BorrowedCursor<'_, u8>, input: &[u8]) {
+        let skip_mask = u32::from_ne_bytes(mask) == 0;
         if input.is_empty() {
             bun_core::hint::cold();
             return;
         }
-        bun_highway::fill_with_skip_mask(*mask_buf, output, input, skip_mask);
+        bun_highway::fill_with_skip_mask(mask, output, input, skip_mask);
     }
 
     /// In-place variant for when output and input alias the same buffer
-    /// (borrowck forbids `&mut [u8]` + `&[u8]` aliasing in `fill`).
-    fn fill_in_place(mask_buf: &mut [u8; 4], buf: &mut [u8]) {
-        *mask_buf = Self::generate();
-        let skip_mask = u32::from_ne_bytes(*mask_buf) == 0;
+    /// (borrowck forbids aliasing `output` and `input` in `fill`).
+    fn fill_in_place(mask: [u8; 4], buf: &mut [u8]) {
+        let skip_mask = u32::from_ne_bytes(mask) == 0;
         if buf.is_empty() {
             bun_core::hint::cold();
             return;
         }
-        bun_highway::fill_with_skip_mask_inplace(*mask_buf, buf, skip_mask);
+        bun_highway::fill_with_skip_mask_inplace(mask, buf, skip_mask);
     }
 }
 
@@ -1831,7 +1849,6 @@ enum Step {
 struct ParsedHeader {
     opcode: Opcode,
     payload_len: usize,
-    is_fragmented: bool,
     is_final: bool,
     /// The RSV1 bit (RFC 7692 per-message deflate). Validated by the caller:
     /// only the first frame of a data message may set it.
@@ -1839,7 +1856,7 @@ struct ParsedHeader {
     next: ReceiveState,
 }
 
-fn parse_websocket_header(bytes: [u8; 2], is_server: bool) -> Result<ParsedHeader, ErrorCode> {
+fn parse_websocket_header(bytes: [u8; 2], role: Role) -> Result<ParsedHeader, ErrorCode> {
     // 0                   1                   2                   3
     // 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
     // +-+-+-+-+-------+-+-------------+-------------------------------+
@@ -1868,11 +1885,10 @@ fn parse_websocket_header(bytes: [u8; 2], is_server: bool) -> Result<ParsedHeade
     }
 
     // RFC 6455 §5.1: a client must mask every frame, a server must not mask any.
-    if header.mask() != is_server {
-        return Err(if is_server {
-            ErrorCode::ExpectedMask
-        } else {
-            ErrorCode::UnexpectedMaskFromServer
+    if header.mask() != (role == Role::Server) {
+        return Err(match role {
+            Role::Server => ErrorCode::ExpectedMask,
+            Role::Client => ErrorCode::UnexpectedMaskFromServer,
         });
     }
 
@@ -1890,7 +1906,6 @@ fn parse_websocket_header(bytes: [u8; 2], is_server: bool) -> Result<ParsedHeade
     Ok(ParsedHeader {
         opcode,
         payload_len,
-        is_fragmented: opcode == Opcode::Continue || !header.final_(),
         is_final: header.final_(),
         compressed: header.compressed(),
         next,
@@ -1909,7 +1924,7 @@ pub(super) enum Copy<'a> {
     Bytes(&'a [u8]),
 }
 
-pub(super) type InlineFrame = Option<[u8; STACK_FRAME_SIZE]>;
+pub(super) type InlineFrame = [MaybeUninit<u8>; STACK_FRAME_SIZE];
 
 /// What [`Client::encode`] leaves to be written.
 #[derive(Clone, Copy)]
@@ -1962,43 +1977,6 @@ impl FrameKind {
     }
 }
 
-/// Disjoint header / masking-key / payload views of one outbound frame.
-struct FrameParts<'a> {
-    header: &'a mut [u8],
-    mask: Option<&'a mut [u8; 4]>,
-    payload: &'a mut [u8],
-}
-
-/// Split a frame-sized `buf` into its [`FrameParts`], writing the extended length bytes.
-fn split_frame(buf: &mut [u8], content_byte_len: usize, masked: bool) -> FrameParts<'_> {
-    let length_byte_count = WebsocketHeader::length_byte_count(content_byte_len);
-    debug_assert_eq!(
-        WebsocketHeader::frame_size(content_byte_len, masked),
-        buf.len()
-    );
-    match length_byte_count {
-        0 => {}
-        2 => buf[2..4].copy_from_slice(&(content_byte_len as u16).to_be_bytes()),
-        8 => buf[2..10].copy_from_slice(&(content_byte_len as u64).to_be_bytes()),
-        _ => unreachable!(),
-    }
-    let (header, rest) = buf.split_at_mut(2 + length_byte_count);
-    let (mask, payload) = if masked {
-        let (mask, payload) = rest.split_at_mut(4);
-        (
-            Some(mask.try_into().expect("infallible: size matches")),
-            payload,
-        )
-    } else {
-        (None, rest)
-    };
-    FrameParts {
-        header,
-        mask,
-        payload: &mut payload[..content_byte_len],
-    }
-}
-
 impl<'a> From<&'a BunString> for Copy<'a> {
     /// Latin-1 or UTF-16.
     fn from(text: &'a BunString) -> Self {
@@ -2026,18 +2004,18 @@ impl Copy<'_> {
         }
     }
 
-    fn copy(&self, buf: &mut [u8], content_byte_len: usize, kind: FrameKind) {
+    fn copy(&self, buf: BorrowedCursor<'_, u8>, content_byte_len: usize, kind: FrameKind) {
         self.copy_with_rsv1(buf, content_byte_len, kind, false);
     }
 
     /// Frame an already-deflated message.
-    fn copy_compressed(buf: &mut [u8], compressed_data: &[u8], kind: FrameKind) {
+    fn copy_compressed(buf: BorrowedCursor<'_, u8>, compressed_data: &[u8], kind: FrameKind) {
         Copy::Bytes(compressed_data).copy_with_rsv1(buf, compressed_data.len(), kind, true);
     }
 
     fn copy_with_rsv1(
         &self,
-        buf: &mut [u8],
+        mut buf: BorrowedCursor<'_, u8>,
         content_byte_len: usize,
         kind: FrameKind,
         compressed: bool,
@@ -2050,33 +2028,41 @@ impl Copy<'_> {
         header.set_final(kind.fin);
         header.set_compressed(compressed);
 
-        let mut parts = split_frame(buf, content_byte_len, kind.masked);
-        header
-            .write_header(&mut parts.header, content_byte_len)
-            .expect("unreachable");
+        buf.append(&header.to_bytes());
+        match WebsocketHeader::length_byte_count(content_byte_len) {
+            0 => {}
+            2 => buf.append(&(content_byte_len as u16).to_be_bytes()),
+            _ => buf.append(&(content_byte_len as u64).to_be_bytes()),
+        }
+        let mask = kind.masked.then(Mask::generate);
+        if let Some(mask) = mask {
+            buf.append(&mask);
+        }
+        debug_assert_eq!(buf.capacity(), content_byte_len);
 
-        match self {
-            Copy::Utf16(utf16) => {
-                let encoded = strings::copy_utf16_into_utf8_impl::<true>(parts.payload, utf16);
-                debug_assert_eq!(encoded.written, content_byte_len);
-                debug_assert_eq!(encoded.read, utf16.len());
-            }
-            Copy::Latin1(latin1) => {
-                let encoded = strings::copy_latin1_into_utf8(parts.payload, latin1);
-                debug_assert_eq!(encoded.written, content_byte_len);
-                // latin1 can contain non-ascii
-                debug_assert_eq!(encoded.read, latin1.len());
-            }
-            Copy::Bytes(bytes) => {
-                match parts.mask {
-                    Some(mask) => Mask::fill(mask, parts.payload, bytes),
-                    None => parts.payload.copy_from_slice(bytes),
+        buf.with_unfilled_buf(|payload| {
+            match *self {
+                Copy::Utf16(utf16) => {
+                    let input = WithUtf8Len::utf16_worst_case(utf16, content_byte_len)
+                        .unwrap_or_else(|| WithUtf8Len::utf16_with_replacement(utf16));
+                    strings::write_utf16_as_utf8(payload.unfilled(), input);
                 }
-                return;
+                Copy::Latin1(latin1) if latin1.len() != content_byte_len => {
+                    let input = WithUtf8Len::latin1(latin1);
+                    simdutf::convert::latin1::to::utf8(input, payload.unfilled());
+                }
+                // ASCII is UTF-8 already.
+                Copy::Latin1(bytes) | Copy::Bytes(bytes) => {
+                    return match mask {
+                        Some(mask) => Mask::fill(mask, payload.unfilled(), bytes),
+                        None => payload.unfilled().append(bytes),
+                    };
+                }
             }
-        }
-        if let Some(mask) = parts.mask {
-            Mask::fill_in_place(mask, parts.payload);
-        }
+            if let Some(mask) = mask {
+                Mask::fill_in_place(mask, payload.filled_mut());
+            }
+        });
+        debug_assert_eq!(buf.capacity(), 0);
     }
 }

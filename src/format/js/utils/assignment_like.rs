@@ -928,7 +928,7 @@ impl<'a> AssignmentLike<'a> {
 }
 
 /// True if `element` is text without a line break, or a space.
-fn is_text_on_one_line(element: &FormatElement) -> bool {
+pub(crate) fn is_text_on_one_line(element: &FormatElement) -> bool {
     match element {
         FormatElement::Token(_) | FormatElement::Space => true,
         FormatElement::SourceText(text) | FormatElement::OwnedText(text) => {
@@ -1126,10 +1126,10 @@ pub(crate) fn is_short_argument<'a>(
         }
     }
     // Prettier uses a JavaScript string's `length`, oxfmt a Rust string's.
-    let is_oxfmt = f.options().flavor.is_oxfmt();
-    let len = |text: &[u8]| match is_oxfmt {
-        true => text.len(),
-        false => bun_core::strings::wtf8_len_utf16(text) as usize,
+    let flavor = f.options().flavor;
+    let len = |text: &[u8]| match flavor {
+        Flavor::Oxfmt => text.len(),
+        Flavor::Prettier => bun_core::strings::wtf8_len_utf16(text) as usize,
     };
     match node {
         AstNodes::IdentifierReference(_) => len(argument.text()) <= threshold,
@@ -1137,15 +1137,12 @@ pub(crate) fn is_short_argument<'a>(
             matches!(argument.kind(), ExprKind::Regex(regex) if len(regex.pattern()) <= threshold)
         }
         AstNodes::StringLiteral(_) => {
-            let text = FormatLiteralStringToken::new(
-                argument.text(),
-                false,
-                StringLiteralParentKind::Expression,
-            )
-            .clean_text(f);
-            match is_oxfmt {
-                true => text.width() <= threshold,
-                false => len(&text) <= threshold,
+            let text =
+                FormatLiteralStringToken::new(argument.text(), StringLiteralParentKind::Expression)
+                    .clean_text(f);
+            match flavor {
+                Flavor::Oxfmt => text.width() <= threshold,
+                Flavor::Prettier => len(&text) <= threshold,
             }
         }
         AstNodes::TemplateLiteral(_) => matches!(argument.kind(), ExprKind::Template(template) if {

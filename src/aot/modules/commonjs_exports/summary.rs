@@ -10,7 +10,8 @@ use crate::builtins::resolve::{
 use crate::known_helpers::Quiet;
 use crate::load::sources::parsed_source;
 use crate::modules::order::FileText;
-use crate::modules::{InnerModule, ModuleRef, parent_of_pattern};
+use crate::modules::wrapped::is_operand_of_typeof;
+use crate::modules::{InnerModule, KnownMarker, ModuleRef, parent_of_pattern};
 use bun_sema::atom::{Atom, Interner, known};
 use bun_sema::bind::{
     AssignmentTarget, Binding, BindingInitializer, Bound, CodeUnit, CommonJsVariable, FnOwner,
@@ -43,7 +44,8 @@ pub(super) enum StoredName {
     },
     AllOf {
         statement: StmtId,
-        site: u32,
+        /// Not of a module in a wrapper.
+        site: Option<u32>,
     },
 }
 
@@ -67,7 +69,7 @@ impl StoredName {
 #[derive(Debug)]
 pub(super) struct ExportsSummary {
     pub names: Vec<StoredName>,
-    pub marker: Option<bool>,
+    pub marker: Option<KnownMarker>,
     pub object_escapes: bool,
     pub module_object_escapes: bool,
     pub replaced_by: Option<ExprId>,
@@ -81,7 +83,7 @@ impl ExportsSummary {
     fn with_room_for(mentions: usize) -> ExportsSummary {
         ExportsSummary {
             names: Vec::with_capacity(mentions),
-            marker: Some(false),
+            marker: Some(KnownMarker::Absent),
             object_escapes: false,
             module_object_escapes: false,
             replaced_by: None,
@@ -91,7 +93,7 @@ impl ExportsSummary {
         }
     }
 
-    fn of_unknown_text() -> ExportsSummary {
+    pub(super) fn of_unknown_text() -> ExportsSummary {
         ExportsSummary {
             marker: None,
             object_escapes: true,
@@ -174,7 +176,6 @@ pub(super) struct SummaryWalk<'a, 'b, 's> {
     first_return: OnceCell<u32>,
     end_of_head: OnceCell<u32>,
     first_load_in_callback: u32,
-    end_of_head_with_definitions: u32,
 }
 
 pub(super) fn summarize_file(input: &CommonJsInput<'_, '_, '_>, file: FileId) -> ExportsSummary {
@@ -334,7 +335,6 @@ impl<'a, 'b, 's> SummaryWalk<'a, 'b, 's> {
             first_return: OnceCell::new(),
             end_of_head: OnceCell::new(),
             first_load_in_callback: u32::MAX,
-            end_of_head_with_definitions: 0,
         }
     }
 
@@ -350,6 +350,7 @@ impl<'a, 'b, 's> SummaryWalk<'a, 'b, 's> {
             decisions: self.decisions(),
             builtins: self.builtins,
             allows_reads_of_open_globals: false,
+            exports_parameter: None,
             runs_nothing: &is_call_that_runs_nothing,
         }
     }
@@ -727,6 +728,9 @@ impl<'a, 'b, 's> SummaryWalk<'a, 'b, 's> {
         {
             return self.look_at_mention(name, Mention::ExportsName);
         }
+        if is_operand_of_typeof(self.hir, self.bound, name) {
+            return;
+        }
         match self.parent(name) {
             (_, Parent::Expr(member)) if member.is_some() => {
                 self.look_at_mention(member, Mention::ModuleExports);
@@ -910,7 +914,7 @@ impl<'a, 'b, 's> SummaryWalk<'a, 'b, 's> {
         }
         self.summary.names.push(StoredName::AllOf {
             statement,
-            site: site as u32,
+            site: Some(site as u32),
         });
         self.note_origin_of_new_names(star.call, OriginKind::Call);
         true
@@ -1018,12 +1022,36 @@ impl<'a, 'b, 's> SummaryWalk<'a, 'b, 's> {
                         ..
                     }
                 ));
-                if !is_deleted {
+                if !is_deleted && !self.reads_untouched_exports(outermost, parent) {
                     self.summary.names_read_by_own_text.push(name);
                 }
                 !is_deleted
             }
         }
+    }
+
+    /// `exports && exports.__exportStar` in front of everything that the body of a module in a wrapper runs.
+    fn reads_untouched_exports(&self, access: ExprId, parent: Parent) -> bool {
+        let Some(inner) = self.inner else {
+            return false;
+        };
+        let (hir, bound) = (self.hir, self.bound);
+        let Parent::Expr(test) = parent else {
+            return false;
+        };
+        let FnBody::Block(statements) = hir[inner.callback].body else {
+            return false;
+        };
+        let is_tested = test.is_some()
+            && matches!(hir[test].kind, ExprKind::Binary { op: BinOp::And, right, .. } if right == access);
+        let is_in_body = bound.statement_of_expr(access).is_some_and(|statement| {
+            bound.parent_of_stmt(statement) == Parent::FnBody(inner.callback)
+        });
+        let quiet = Quiet {
+            exports_parameter: inner.exports_parameter,
+            ..self.quiet()
+        };
+        is_tested && is_in_body && hir[access].pos < quiet.find_end_of_head_in(statements)
     }
 
     fn note_origin_of_new_names(&mut self, node: ExprId, kind: OriginKind) {
@@ -1085,7 +1113,7 @@ impl<'a, 'b, 's> SummaryWalk<'a, 'b, 's> {
             return false;
         }
         if marker_of_call != marker {
-            let is_true = marker_of_call == Some(true);
+            let is_true = marker_of_call == Some(KnownMarker::Present);
             self.summary.names.insert(
                 count,
                 StoredName::Value {
@@ -1175,9 +1203,10 @@ impl<'a, 'b, 's> SummaryWalk<'a, 'b, 's> {
         if !is_plain {
             return false;
         }
-        let all_of = calls
-            .into_iter()
-            .map(|site| StoredName::AllOf { statement, site });
+        let all_of = calls.into_iter().map(|site| StoredName::AllOf {
+            statement,
+            site: Some(site),
+        });
         self.summary.names.extend(all_of);
         for id in properties() {
             if let PropKey::Name(name) = hir.runtime_property_key(id) {
@@ -1187,9 +1216,10 @@ impl<'a, 'b, 's> SummaryWalk<'a, 'b, 's> {
                     value: hir[id].value,
                 });
             } else if let Some(site) = self.site_of_require(hir[id].value) {
-                self.summary
-                    .names
-                    .push(StoredName::AllOf { statement, site });
+                self.summary.names.push(StoredName::AllOf {
+                    statement,
+                    site: Some(site),
+                });
             }
         }
         true
@@ -1290,9 +1320,10 @@ impl<'a, 'b, 's> SummaryWalk<'a, 'b, 's> {
         }
     }
 
-    fn check_names_visible_mid_evaluation(&mut self) {
+    /// Returns the end of the head with its definitions, where the module may be seen half done.
+    fn check_names_visible_mid_evaluation(&mut self) -> Option<u32> {
         if !self.is_half {
-            return;
+            return None;
         }
         let copy = self
             .replacement
@@ -1329,7 +1360,7 @@ impl<'a, 'b, 's> SummaryWalk<'a, 'b, 's> {
         let is_copied_too_late =
             copy.is_some_and(|statement| self.hir[statement].start > end_of_head);
         self.summary.object_escapes |= is_seen_too_early || is_copied_too_late;
-        self.end_of_head_with_definitions = end_of_head;
+        Some(end_of_head)
     }
 
     fn sort_names(&mut self) {
@@ -1351,13 +1382,13 @@ impl<'a, 'b, 's> SummaryWalk<'a, 'b, 's> {
         }
     }
 
-    fn is_ahead_of_every_load(&self, statement: StmtId) -> bool {
+    fn is_ahead_of_every_load(&self, statement: StmtId, end_of_head: Option<u32>) -> bool {
         let statement = self.hir[statement];
         statement.loc.end <= self.first_load()
-            && (!self.is_half || statement.start <= self.end_of_head_with_definitions)
+            && end_of_head.is_none_or(|end_of_head| statement.start <= end_of_head)
     }
 
-    fn find_marker(&self) -> Option<bool> {
+    fn find_marker(&self, end_of_head: Option<u32>) -> Option<KnownMarker> {
         let summary = &self.summary;
         if summary.object_escapes || summary.module_object_escapes || summary.replaced_by.is_some()
         {
@@ -1383,13 +1414,13 @@ impl<'a, 'b, 's> SummaryWalk<'a, 'b, 's> {
         let Some((statement, is_true)) = stores.next() else {
             let mut entries = summary.names.iter();
             let takes_unknown_names = entries.any(|it| matches!(it, StoredName::AllOf { .. }));
-            return (!takes_unknown_names).then_some(false);
+            return (!takes_unknown_names).then_some(KnownMarker::Absent);
         };
         let is_known = stores.next().is_none()
             && is_true
             && statement.is_some()
-            && self.is_ahead_of_every_load(statement);
-        is_known.then_some(true)
+            && self.is_ahead_of_every_load(statement, end_of_head);
+        is_known.then_some(KnownMarker::Present)
     }
 
     fn finish(mut self) -> ExportsSummary {
@@ -1401,10 +1432,10 @@ impl<'a, 'b, 's> SummaryWalk<'a, 'b, 's> {
             && !self.is_half
             && self.summary.names_read_by_own_text.is_empty();
         self.check_names_that_calls_define();
-        self.check_names_visible_mid_evaluation();
+        let end_of_head = self.check_names_visible_mid_evaluation();
         self.sort_names();
         self.summary.object_escapes |= self.summary.module_object_escapes;
-        self.summary.marker = self.find_marker();
+        self.summary.marker = self.find_marker(end_of_head);
         self.summary
     }
 }

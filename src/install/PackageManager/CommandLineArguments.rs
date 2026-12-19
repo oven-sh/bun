@@ -1606,7 +1606,7 @@ Full documentation is available at <magenta>https://bun.com/docs/pm/cli/prune<r>
         // are parsed twice by `update`, `link` and `unlink`: the first `Args` stays.
         static PARSED_ARGS: OnceLock<clap::Args<clap::Help>> = OnceLock::new();
         static REWRITES: OnceLock<Vec<(&'static [u8], &'static [u8])>> = OnceLock::new();
-        let first_parse;
+        let mut first_parse = false;
         let args: &'static clap::Args<clap::Help> = match clap::parse::<clap::Help>(
             params,
             clap::ParseOptions {
@@ -1622,10 +1622,10 @@ Full documentation is available at <magenta>https://bun.com/docs/pm/cli/prune<r>
                 ..Default::default()
             },
         ) {
-            Ok(a) => {
-                first_parse = PARSED_ARGS.set(a).is_ok();
-                PARSED_ARGS.get().unwrap()
-            }
+            Ok(a) => PARSED_ARGS.get_or_init(|| {
+                first_parse = true;
+                a
+            }),
             Err(err) => {
                 if let (clap::Error::InvalidArgument, Some(flag)) = (err, diag.long()) {
                     let command: &'static str = subcommand.into();
@@ -1637,7 +1637,7 @@ Full documentation is available at <magenta>https://bun.com/docs/pm/cli/prune<r>
                     Global::exit(1);
                 }
                 Self::print_help(subcommand);
-                let _ = diag.report(Output::error_writer(), err);
+                diag.report(Output::error_writer(), err);
                 Global::exit(1);
             }
         };
@@ -1887,16 +1887,16 @@ Full documentation is available at <magenta>https://bun.com/docs/pm/cli/prune<r>
 
         if matches!(subcommand, Subcommand::Add | Subcommand::Install) {
             cli.dependency_group = if args.flag(b"--development") || args.flag(b"--dev") {
-                Options::DependencyGroup::DEV
+                Options::DependencyGroup::Dev
             } else if args.flag(b"--optional") {
-                Options::DependencyGroup::OPTIONAL
+                Options::DependencyGroup::Optional
             } else if args.flag(b"--peer") {
-                Options::DependencyGroup::PEER
+                Options::DependencyGroup::Peer
             } else {
-                Options::DependencyGroup::DEPENDENCIES
+                Options::DependencyGroup::Dependencies
             };
             cli.names_group = args.flag(b"--save-prod")
-                || cli.dependency_group.prop != Options::DependencyGroup::DEPENDENCIES.prop;
+                || cli.dependency_group != Options::DependencyGroup::Dependencies;
             cli.exact = args.flag(b"--exact");
             cli.analyze = args.flag(b"--analyze");
             cli.only_missing = args.flag(b"--only-missing");
@@ -2008,6 +2008,15 @@ Full documentation is available at <magenta>https://bun.com/docs/pm/cli/prune<r>
                 Global::crash();
             }
             cli.registry = registry;
+        }
+
+        // `bun --cwd update`: the name is the value of the flag.
+        if matches!(subcommand, Subcommand::Update | Subcommand::Link)
+            && cli.positionals.is_empty()
+            && !cli.interactive
+        {
+            Self::print_help(subcommand);
+            Global::exit(1);
         }
 
         if subcommand == Subcommand::Patch && cli.positionals.len() < 2 {

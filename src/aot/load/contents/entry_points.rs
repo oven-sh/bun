@@ -9,13 +9,17 @@ use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{Binding, CodeUnit};
 use bun_sema::hir::{ExprId, ExprKind, Flags, StmtKind};
 use bun_sema::import_sites::{ImportSiteKind, ImportSpecifier, ResolvedForm};
-use bun_sema::program::{CodeAnswer, CodeView, EntryPointsFound, FileId, Files, NamingLoad};
-use bun_sema::resolve::{
-    CodeHost, CodeOptions, Host, is_declaration_file_name, join_unrooted, may_load_computed,
-    normalize_slashes, to_path,
+use bun_sema::json::Json;
+use bun_sema::program::{
+    CodeAnswer, CodeView, EntryPointsFound, FileId, Files, Naming, NamingLoad,
 };
+use bun_sema::resolve::{
+    CaseSensitivity, CodeHost, CodeOptions, Host, ancestors, inside, is_declaration_file_name,
+    join_unrooted, may_load_computed, normalize_slashes, parent_directory, to_path,
+};
+use bun_sema::session::Session;
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
-use bun_sema_driver::host::{from_native, to_native};
+use bun_sema_driver::host::{from_argument, from_native, to_native};
 use bun_sema_driver::{FileFinder, FileFinderTables, resolve_names_known_in_part};
 use bun_threading::Guarded;
 
@@ -27,6 +31,7 @@ use crate::builtins::ResolvedBuiltins;
 use crate::builtins::table::{self, BuiltinFlags, BuiltinId, Origin};
 use crate::compile::EntryPointPaths;
 use crate::ir::filter_each;
+use crate::ir::generated::ModuleRequestKind;
 use crate::load::externals::contains;
 use crate::load::host::{LoadHost, ResolveWhoseFoldersBringNothing};
 use crate::load::loaders::{gives_data, loader_named_by_path, script_kind_of};
@@ -42,18 +47,27 @@ use crate::options::{EntryText, Options, PathOptions};
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(crate) enum FoundBecause {
     StartsWorker,
+    StartsProcess,
     MayStartWorker,
     NamedByData,
     PassedForParameter,
     FollowedFurtherThanBundler,
     WrittenInArm,
+    AddonOfPackage,
 }
 
 impl FoundBecause {
     pub(crate) fn is_for_worker(self) -> bool {
         matches!(
             self,
-            FoundBecause::StartsWorker | FoundBecause::MayStartWorker
+            FoundBecause::StartsWorker | FoundBecause::StartsProcess | FoundBecause::MayStartWorker
+        )
+    }
+
+    fn is_sure_start(self) -> bool {
+        matches!(
+            self,
+            FoundBecause::StartsWorker | FoundBecause::StartsProcess
         )
     }
 }
@@ -67,6 +81,8 @@ pub(crate) struct FoundEntryPoint {
     pub starts: Vec<(FileId, u32)>,
     /// Nothing more than a Worker that may start from it names the file.
     pub is_guess: bool,
+    /// A name that is known in part, such as `./${name}`, and nothing more leads to the file.
+    pub only_matches_pattern: bool,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -95,6 +111,7 @@ pub(crate) struct FinderInput<'a, 'h> {
 enum ReadAs {
     EntryPoint,
     PathFromOwnFolder,
+    PathWithoutExtension,
     Url,
     Import,
     Require,
@@ -102,16 +119,22 @@ enum ReadAs {
 
 type NameKnownInPart = (Vec<u8>, Option<Vec<u8>>);
 
+#[derive(Copy, Clone, PartialEq, Eq, Hash)]
+enum NameSource {
+    Written,
+    Guessed,
+    /// Nothing says that a Worker starts from the file.
+    WrittenElsewhere,
+    /// The program makes the name when it runs.
+    Computed,
+}
+
 #[derive(PartialEq, Eq, Hash)]
 struct Question {
     file_name: Vec<u8>,
     read_as: ReadAs,
     names: Vec<NameKnownInPart>,
-    is_guess: bool,
-    /// Nothing says that a Worker starts from the file.
-    is_written_elsewhere: bool,
-    /// The program makes the name when it runs.
-    is_computed: bool,
+    source: NameSource,
 }
 
 impl Question {
@@ -128,7 +151,7 @@ impl Question {
 struct NameAsked {
     file_name: Vec<u8>,
     name: Vec<u8>,
-    is_require: bool,
+    kind: ModuleRequestKind,
     keys_of_answer: Vec<Vec<u8>>,
 }
 
@@ -136,7 +159,7 @@ struct NameAsked {
 pub(crate) struct NameOfLoad {
     pub asked_in: FileId,
     pub name: Vec<u8>,
-    pub is_require: bool,
+    pub kind: ModuleRequestKind,
     pub leads_to: FileId,
 }
 
@@ -219,6 +242,7 @@ struct FoundSoFar {
     entry_points: Vec<(Vec<u8>, FoundEntryPoint)>,
     merely_guessed: FxHashSet<Vec<u8>>,
     named_for_more_than_a_worker_that_may_start: FxHashSet<Vec<u8>>,
+    matched_by_pattern: FxHashSet<Vec<u8>>,
     named_by_more_than_workers: FxHashSet<Vec<u8>>,
     named_as_what_a_worker_may_start: FxHashSet<Vec<u8>>,
     names_written: Vec<EntryPointPaths>,
@@ -391,6 +415,21 @@ fn spell_names(
         .collect()
 }
 
+fn join_to_folders_of_templates(
+    code: &dyn CodeView<'_>,
+    file: FileId,
+    names: &[NameKnownInPart],
+) -> Vec<NameKnownInPart> {
+    let source = parsed_source_in(code, file);
+    let folders = source.map_or(&[][..], |it| &it.contents.folders_of_templates[..]);
+    let joined = folders.iter().flat_map(|&folder| {
+        let folder = code.atoms().bytes(folder);
+        let names = names.iter();
+        names.map(move |(text, end)| ([folder, &text[..]].concat(), end.clone()))
+    });
+    joined.collect()
+}
+
 fn find_loaded_file(code: &dyn CodeView<'_>, importer: FileId, site: u32) -> Option<FileId> {
     match *code.answers(importer)?.0.get(site as usize)? {
         CodeAnswer::File(file) => Some(file),
@@ -429,10 +468,14 @@ fn describe_embedded_file(code: &dyn CodeView<'_>, copy: FileId) -> Option<Named
     })
 }
 
-fn count_as_sure(entry_points: &mut [(Vec<u8>, FoundEntryPoint)], key: &[u8]) {
+fn count_as_sure(
+    entry_points: &mut [(Vec<u8>, FoundEntryPoint)],
+    key: &[u8],
+    because: FoundBecause,
+) {
     for (_, entry_point) in entry_points.iter_mut().filter(|it| it.0 == key) {
-        if entry_point.because == FoundBecause::MayStartWorker {
-            entry_point.because = FoundBecause::StartsWorker;
+        if entry_point.because.is_for_worker() {
+            entry_point.because = entry_point.because.min(because);
         }
     }
 }
@@ -454,13 +497,15 @@ fn collect_named_workers(
         let loses_paths =
             stores_path_of_parameter && files.bound(file).import_meta_may_be_modified();
         let starts = contents.worker_starts.iter();
-        let starts = starts.filter(|start| start.place == PlaceOfName::Constructor);
         let followed = starts.filter(|start| {
+            let PlaceOfName::Constructor { is_on_trust } = start.place else {
+                return false;
+            };
             let mut names = files.analysis(file).alternatives_of(&start.name).iter();
             let has_unknown_name = start.form != WorkerNameForm::OwnFile
                 && names.any(|name| *name == ImportSpecifier::Unknown);
             !has_unknown_name
-                && !(start.is_on_trust && loses_paths)
+                && !(is_on_trust && loses_paths)
                 && Mention::of_start(files, file, start)
                     .is_some_and(|mention| is_followed(mention.named))
         });
@@ -479,21 +524,28 @@ pub(crate) fn find_named_workers(files: &Files<'_>) -> Vec<(FileId, ExprId)> {
 impl Mention {
     fn of_start(code: &dyn CodeView<'_>, file: FileId, start: &WorkerStart) -> Option<Mention> {
         let ask = |read_as: ReadAs| {
-            let names = spell_names(code, file, &start.name);
+            let mut names = spell_names(code, file, &start.name);
+            if start.form == WorkerNameForm::WithoutExtension {
+                names.extend(join_to_folders_of_templates(code, file, &names));
+            }
             (!names.is_empty()).then(|| {
                 Named::ByName(Question {
                     file_name: code.file_name(file).to_vec(),
                     read_as,
                     names,
-                    is_guess: false,
-                    is_written_elsewhere: start.place == PlaceOfName::Elsewhere,
-                    is_computed: false,
+                    source: match start.place {
+                        PlaceOfName::Elsewhere => NameSource::WrittenElsewhere,
+                        PlaceOfName::Constructor { .. }
+                        | PlaceOfName::Preload
+                        | PlaceOfName::ForkedProcess => NameSource::Written,
+                    },
                 })
             })
         };
         let named = match start.form {
             WorkerNameForm::AsWritten => ask(ReadAs::EntryPoint),
             WorkerNameForm::FromOwnFolder => ask(ReadAs::PathFromOwnFolder),
+            WorkerNameForm::WithoutExtension => ask(ReadAs::PathWithoutExtension),
             WorkerNameForm::OwnFile => Some(Named::File {
                 path: code.file_name(file).to_vec(),
                 path_of_copy: None,
@@ -507,15 +559,43 @@ impl Mention {
         Some(Mention {
             named: named?,
             because: match start.place {
-                PlaceOfName::Constructor | PlaceOfName::Preload | PlaceOfName::ForkedProcess => {
+                PlaceOfName::Constructor { .. } | PlaceOfName::Preload => {
                     FoundBecause::StartsWorker
                 }
+                PlaceOfName::ForkedProcess => FoundBecause::StartsProcess,
                 PlaceOfName::Elsewhere => FoundBecause::MayStartWorker,
             },
             started_at: Some((code.file_name(file).to_vec(), start.at.0)),
             named_by: None,
         })
     }
+}
+
+fn list_published_files(host: &LoadHost<'_>, package: &[u8]) -> FxHashSet<Vec<u8>> {
+    let session = Session::new();
+    let text = host.read(&inside(package, b"package.json"));
+    let manifest = text.and_then(|it| host.parse_runtime_package_json(session.arena(), &it));
+    let fields = manifest
+        .as_ref()
+        .and_then(Json::as_object)
+        .unwrap_or_default();
+    let publishes = |name: &[u8]| matches!(name, b"main" | b"module" | b"exports");
+    let mut pending: Vec<&Json> = (fields.iter())
+        .filter(|(name, _)| publishes(name))
+        .map(|(_, value)| value)
+        .collect();
+    let mut files = FxHashSet::default();
+    while let Some(value) = pending.pop() {
+        match value {
+            Json::String(target) => {
+                files.insert(from_argument(package, target));
+            }
+            Json::Array(items) => pending.extend(items),
+            Json::Object(entries) => pending.extend(entries.iter().map(|it| &it.1)),
+            Json::Null | Json::Bool(_) | Json::Number(_) => {}
+        }
+    }
+    files
 }
 
 /// False where `EntryPointFinder::collect_mentions()` finds nothing in `file`.
@@ -531,9 +611,8 @@ fn may_mention(code: &dyn CodeView<'_>, file: FileId) -> bool {
     };
     let contents = &source.contents;
     let names = &contents.names;
-    contents.names_worker_constructor
+    contents.worker_constructor.is_named()
         || contents.starts_worker_out_of_sight
-        || contents.hands_worker_constructor_on
         || source.loader == Loader::File
         || !contents.worker_starts.is_empty()
         || !contents.urls_with_code.is_empty()
@@ -550,8 +629,30 @@ pub(crate) struct EntryPointFinder<'a, 'h> {
     input: FinderInput<'a, 'h>,
     code_from_root: CodeOptions,
     real_root: OnceLock<Vec<u8>>,
-    is_case_sensitive: bool,
+    case_sensitivity: CaseSensitivity,
     found: Guarded<FoundSoFar>,
+    files_published_by_packages: Guarded<FxHashMap<Vec<u8>, FxHashSet<Vec<u8>>>>,
+    addons_of_packages: Guarded<AddonsOfPackages>,
+}
+
+#[derive(Default)]
+struct AddonsOfPackages {
+    files_looked_at: FxHashSet<Vec<u8>>,
+    files_that_name_addons: FxHashSet<Vec<u8>>,
+    /// By the folder of the package.
+    addons: BTreeMap<Vec<u8>, Vec<Vec<u8>>>,
+}
+
+/// `file` writes the name of an addon or its end, as in `load("a.node")` or `name + ".node"`.
+fn names_addon(code: &dyn CodeView<'_>, file: FileId) -> bool {
+    let mut rest = &code.hir(file).text[..];
+    while let Some(at) = strings::index_of(rest, b".node") {
+        rest = &rest[at + b".node".len()..];
+        if matches!(rest.first(), Some(b'"' | b'\'' | b'`')) {
+            return true;
+        }
+    }
+    false
 }
 
 const _: fn() = || {
@@ -567,14 +668,47 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                 ..input.code.clone()
             },
             real_root: OnceLock::new(),
-            is_case_sensitive: input.host.is_case_sensitive(),
+            case_sensitivity: input.host.case_sensitivity(),
             found: Guarded::new(FoundSoFar::default()),
+            files_published_by_packages: Guarded::new(FxHashMap::default()),
+            addons_of_packages: Guarded::new(AddonsOfPackages::default()),
             input,
         }
     }
 
+    fn package_around<'p>(&self, path: &'p [u8]) -> Option<&'p [u8]> {
+        let host = self.input.host;
+        ancestors(parent_directory(path)).find(|it| host.is_file(&inside(it, b"package.json")))
+    }
+
+    fn belongs_to_package(&self, path: &[u8], package: &[u8]) -> bool {
+        let host = self.input.host;
+        let written = (path.to_vec(), package.to_vec());
+        let real = (host.realpath(path), host.realpath(package));
+        [written, real].iter().all(|(path, package)| {
+            let package = self.key_of(without_trailing_slashes(package));
+            let is_below = (self.key_of(path).strip_prefix(&package[..]))
+                .is_some_and(|below| below.starts_with(b"/") && !is_in_node_modules(below));
+            let around = self.package_around(path);
+            is_below && around.is_none_or(|it| self.key_of(without_trailing_slashes(it)) == package)
+        })
+    }
+
+    fn is_published_by_own_package(&self, path: &[u8], written_in: &[u8]) -> bool {
+        let Some(package) = self.package_around(path) else {
+            return false;
+        };
+        if is_in_node_modules(path) || self.package_around(written_in) != Some(package) {
+            return false;
+        }
+        let mut published = self.files_published_by_packages.lock();
+        let files = (published.entry(package.to_vec()))
+            .or_insert_with(|| list_published_files(self.input.host, package));
+        files.contains(path)
+    }
+
     fn key_of(&self, path: &[u8]) -> Vec<u8> {
-        to_path(path, self.is_case_sensitive).into_owned()
+        to_path(path, self.case_sensitivity).into_owned()
     }
 
     fn note_files_that_worker_may_start(&self, found: &FoundSoFar) {
@@ -597,6 +731,54 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
         let host = self.input.host;
         let in_parallel = |count: usize, work: &(dyn Fn(usize) + Sync)| host.parallel(count, work);
         filter_each(code.compiled_files(), &in_parallel, is_wanted)
+    }
+
+    /// The addons of packages that look for one when the program runs, where the build has followed no path to one.
+    fn list_addons_of_packages(&self, code: &dyn CodeView<'_>) -> Vec<Vec<u8>> {
+        let host = self.input.host;
+        let mut looked = self.addons_of_packages.lock();
+        let AddonsOfPackages {
+            files_looked_at,
+            files_that_name_addons,
+            addons,
+        } = &mut *looked;
+        let mut new_files: Vec<FileId> = Vec::new();
+        for &file in code.compiled_files() {
+            let file_name = code.file_name(file);
+            if is_in_node_modules(file_name) && files_looked_at.insert(file_name.to_vec()) {
+                new_files.push(file);
+                if names_addon(code, file) {
+                    files_that_name_addons.insert(file_name.to_vec());
+                }
+            }
+        }
+        for file in new_files {
+            let file_name = code.file_name(file);
+            let names_addon = |file: FileId| files_that_name_addons.contains(code.file_name(file));
+            // `load("a")`, where the package of `load` adds the ".node" and finds the folder of its caller.
+            let loads_what_names_addon = || {
+                let answers = code.answers(file).map_or(&[][..], |it| it.0);
+                (answers.iter()).any(|it| matches!(*it, CodeAnswer::File(it) if names_addon(it)))
+            };
+            let hands_on_own_folder = !code.analysis(file).own_folder_arguments.is_empty();
+            if !hands_on_own_folder && !names_addon(file) && !loads_what_names_addon() {
+                continue;
+            }
+            let Some(package) = host.package_folder_of(file_name) else {
+                continue;
+            };
+            let below = [&package[..], b"/"].concat();
+            let has_addon = |&file: &FileId| {
+                let file_name = code.file_name(file);
+                file_name.ends_with(b".node") && file_name.starts_with(&below)
+            };
+            if addons.contains_key(&package) || code.compiled_files().iter().any(has_addon) {
+                continue;
+            }
+            let of_package = host.addons_of_package(&package);
+            addons.insert(package, of_package);
+        }
+        addons.values().flatten().cloned().collect()
     }
 
     fn collect_mentions(&self, code: &dyn CodeView<'_>, found: &FoundSoFar) -> Vec<Mention> {
@@ -624,6 +806,10 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                     (Some(false), _) => &[Some(false)],
                     (None, false) => &[None],
                 };
+                let (source, naming) = match is_guess {
+                    true => (NameSource::Guessed, Naming::GuessThatMayBeLeftOut),
+                    false => (NameSource::Written, Naming::Sure),
+                };
                 mentions.extend(ways.iter().map(|&requires| Mention {
                     named: Named::ByName(Question {
                         file_name: code.file_name(file).to_vec(),
@@ -632,9 +818,7 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                             Some(false) | None => ReadAs::Import,
                         },
                         names: vec![(code.atoms().bytes(name).to_vec(), None)],
-                        is_guess,
-                        is_written_elsewhere: false,
-                        is_computed: false,
+                        source,
                     }),
                     because: FoundBecause::NamedByData,
                     started_at: None,
@@ -642,8 +826,7 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                         file,
                         written_in: file,
                         requires,
-                        is_guess,
-                        may_be_left_out: is_guess,
+                        naming,
                     }),
                 }));
             }
@@ -695,9 +878,7 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                         file_name: [&folder[..], b"/asker"].concat(),
                         read_as: ReadAs::Require,
                         names: vec![(name.to_vec(), None)],
-                        is_guess: false,
-                        is_written_elsewhere: false,
-                        is_computed: false,
+                        source: NameSource::Written,
                     }),
                     because: FoundBecause::NamedByData,
                     started_at: None,
@@ -706,9 +887,9 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
             }
             if let Some(source) = parsed_source_in(code, file) {
                 let contents = &source.contents;
-                names_worker_constructor |= contents.names_worker_constructor;
-                starts_out_of_sight |=
-                    contents.starts_worker_out_of_sight || contents.hands_worker_constructor_on;
+                names_worker_constructor |= contents.worker_constructor.is_named();
+                starts_out_of_sight |= contents.starts_worker_out_of_sight
+                    || contents.worker_constructor.is_handed_on();
                 if source.loader == Loader::File {
                     embedded.push(file);
                 }
@@ -719,39 +900,39 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                 (held.texts).extend_from_slice(&contents.texts_behind_object_urls);
                 sought.extend(contents.names.sought_from_unknown_folders.iter().copied());
                 let arms = contents.names.written_arms_of_unknown_names.iter();
-                let arms = arms.map(|&(name, requires)| (name, requires, false, false));
-                let guessed = contents.names.guessed_arms.iter();
-                let arms = arms.chain(guessed.map(|&name| (name, true, true, false)));
+                let arms = arms.map(|&it| (it, NameSource::Written, Naming::Sure));
+                let guessed = contents
+                    .names
+                    .guessed_arms
+                    .iter()
+                    .map(|&(name, _)| (name, true));
+                let arms = arms.chain(
+                    guessed.map(|it| (it, NameSource::Guessed, Naming::GuessThatMayBeLeftOut)),
+                );
                 let held = contents.names.names_for_held_require.iter();
-                let arms = arms.chain(held.map(|&name| (name, true, false, true)));
-                let arms = arms.map(|it| (it, false));
+                let arms = arms
+                    .chain(held.map(|&name| ((name, true), NameSource::Written, Naming::Guess)));
                 let followed = contents.names.followed_names.iter();
-                let followed = followed.map(|&(name, requires)| (name, requires, false, true));
-                let arms = arms.chain(followed.map(|it| (it, true)));
-                mentions.extend(arms.map(|(arm, is_computed)| {
-                    let (name, requires, is_guess, yields_to_imports) = arm;
-                    Mention {
-                        named: Named::ByName(Question {
-                            file_name: code.file_name(file).to_vec(),
-                            read_as: match requires {
-                                true => ReadAs::Require,
-                                false => ReadAs::Import,
-                            },
-                            names: vec![(code.atoms().bytes(name).to_vec(), None)],
-                            is_guess,
-                            is_written_elsewhere: false,
-                            is_computed,
-                        }),
-                        because: FoundBecause::WrittenInArm,
-                        started_at: None,
-                        named_by: Some(NamingLoad {
-                            file,
-                            written_in: file,
-                            requires,
-                            is_guess: is_guess || yields_to_imports,
-                            may_be_left_out: is_guess,
-                        }),
-                    }
+                let arms =
+                    arms.chain(followed.map(|&it| (it, NameSource::Computed, Naming::Guess)));
+                mentions.extend(arms.map(|((name, requires), source, naming)| Mention {
+                    named: Named::ByName(Question {
+                        file_name: code.file_name(file).to_vec(),
+                        read_as: match requires {
+                            true => ReadAs::Require,
+                            false => ReadAs::Import,
+                        },
+                        names: vec![(code.atoms().bytes(name).to_vec(), None)],
+                        source,
+                    }),
+                    because: FoundBecause::WrittenInArm,
+                    started_at: None,
+                    named_by: Some(NamingLoad {
+                        file,
+                        written_in: file,
+                        requires,
+                        naming,
+                    }),
                 }));
                 for load in &contents.names.under_parameters {
                     let under_name = loads.entry((load.property, load.place)).or_default();
@@ -784,9 +965,9 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
         let mut seen: FxHashSet<(Atom, u32, Atom, Option<FileId>)> = FxHashSet::default();
         for (caller, passed) in passed {
             let (property, place) = (passed.property, passed.place);
-            if !loads.contains_key(&(property, place)) {
+            let Some(under_name) = loads.get(&(property, place)) else {
                 continue;
-            }
+            };
             let called = (passed.loaded_at).and_then(|site| find_loaded_file(code, caller, site));
             let is_whole = passed.loaded_at.is_some() && property == known::exports;
             if (passed.loaded_at.is_some() && called.is_none())
@@ -805,10 +986,13 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                 let site = source.and_then(|it| it.contents.names.whole_exports_at);
                 next = site.and_then(|site| find_loaded_file(code, file, site));
             }
-            let is_guess = found.is_empty() && !is_whole;
-            if is_guess {
-                found.extend(loads.get(&(property, place)).into_iter().flatten());
-            }
+            let (source, naming) = match found.is_empty() && !is_whole {
+                true => {
+                    found.extend(under_name);
+                    (NameSource::Guessed, Naming::Guess)
+                }
+                false => (NameSource::Written, Naming::Sure),
+            };
             found.shared_sort_unstable();
             found.dedup();
             for (file, requires) in found {
@@ -820,9 +1004,7 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                             false => ReadAs::Import,
                         },
                         names: vec![(code.atoms().bytes(passed.text).to_vec(), None)],
-                        is_guess,
-                        is_written_elsewhere: false,
-                        is_computed: false,
+                        source,
                     }),
                     because: FoundBecause::PassedForParameter,
                     started_at: None,
@@ -830,8 +1012,7 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                         file,
                         written_in: caller,
                         requires,
-                        is_guess,
-                        may_be_left_out: false,
+                        naming,
                     }),
                 });
             }
@@ -855,9 +1036,7 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                         false => ReadAs::Import,
                     },
                     names: vec![(code.atoms().bytes(name).to_vec(), None)],
-                    is_guess: false,
-                    is_written_elsewhere: false,
-                    is_computed: false,
+                    source: NameSource::Written,
                 }),
                 because: FoundBecause::PassedForParameter,
                 started_at: None,
@@ -902,7 +1081,7 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                 named_by: None,
             }));
         }
-        if !self.input.options.load.runs_tests {
+        if !self.input.options.load.runs_tests() {
             let followed = find_files_followed_further_than_bundler(code).into_iter();
             mentions.extend(followed.map(|path| Mention {
                 named: Named::File {
@@ -910,6 +1089,16 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                     path_of_copy: None,
                 },
                 because: FoundBecause::FollowedFurtherThanBundler,
+                started_at: None,
+                named_by: None,
+            }));
+            let addons = self.list_addons_of_packages(code).into_iter();
+            mentions.extend(addons.map(|path| Mention {
+                named: Named::File {
+                    path,
+                    path_of_copy: None,
+                },
+                because: FoundBecause::AddonOfPackage,
                 started_at: None,
                 named_by: None,
             }));
@@ -923,7 +1112,7 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
 
     /// What `bun test` forks is Bun, which reads the file from the disk.
     fn forks_run_program(&self) -> bool {
-        !self.input.options.load.runs_tests
+        !self.input.options.load.runs_tests()
     }
 
     fn is_strict(&self) -> bool {
@@ -1293,12 +1482,47 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
         Some([start, &kept.join(&b"/"[..])].concat())
     }
 
+    fn find_scripts_named(&self, file_name: &[u8], text: &[u8]) -> Vec<NamedFile> {
+        const EXTENSIONS: [&[u8]; 8] = [
+            b".ts", b".tsx", b".mts", b".cts", b".js", b".jsx", b".mjs", b".cjs",
+        ];
+        const ENDS_OF_TEST_FILES: [&[u8]; 4] = [b".test", b"_test", b".spec", b"_spec"];
+        if ENDS_OF_TEST_FILES.iter().any(|end| text.ends_with(end)) {
+            return Vec::new();
+        }
+        let host = self.input.host;
+        let own_folder = host.directory_of(file_name);
+        let root = &self.code_from_root.working_directory[..];
+        let package = self.package_around(file_name).unwrap_or(root);
+        let package = without_trailing_slashes(package);
+        let from_package = !is_relative_path(text) && own_folder[..] != *package;
+        let folders = std::iter::once(&own_folder[..]).chain(from_package.then_some(package));
+        let scripts = folders.filter_map(|folder| {
+            let path = from_argument(folder, text);
+            let extension = (EXTENSIONS.iter())
+                .find(|extension| host.is_file(&[&path[..], extension].concat()))?;
+            let path = [&path[..], extension].concat();
+            let belongs = self.belongs_to_package(&path, package) && self.lies_in_root(&path);
+            belongs.then(|| NamedFile {
+                written_down_as: self.join_as_executable_does(folder, &[text, extension].concat()),
+                path,
+            })
+        });
+        scripts.collect()
+    }
+
     fn answer(&self, finders: &FileFinders<'_>, question: &Question) -> Vec<NamedFile> {
         let from_here = || finders.from_working_directory();
         let found = match (question.read_as, &question.names[..]) {
             (ReadAs::EntryPoint, names) => {
                 let file_name = &question.file_name;
                 return self.find_files_written_as_entry_points(finders, file_name, names);
+            }
+            (ReadAs::PathWithoutExtension, names) => {
+                let texts = names.iter().filter(|name| name.1.is_none());
+                return texts
+                    .flat_map(|(text, _)| self.find_scripts_named(&question.file_name, text))
+                    .collect();
             }
             (ReadAs::Import, [(text, None)]) => from_here().find_import(&question.file_name, text),
             (ReadAs::Require, [(text, None)]) => {
@@ -1344,7 +1568,7 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
         let found = found.filter(|path| {
             let mut names = question.names.iter();
             let is_allowed = |name: &[u8]| may_load_computed(&question.file_name, name, path);
-            !question.is_computed || names.all(|(name, _)| is_allowed(name))
+            question.source != NameSource::Computed || names.all(|(name, _)| is_allowed(name))
         });
         found.into_iter().map(NamedFile::at).collect()
     }
@@ -1357,7 +1581,9 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
     ) -> bool {
         let fits = match loader_named_by_path(&self.input.options.load.loaders, path) {
             Some(loader) => {
-                script_kind_of(loader).is_some() || (gives_data(loader) && !because.is_for_worker())
+                script_kind_of(loader).is_some()
+                    || (gives_data(loader) && !because.is_for_worker())
+                    || (loader == Loader::Napi && because == FoundBecause::AddonOfPackage)
             }
             None => {
                 let name = &path[strings::last_index_of_char(path, b'/').map_or(0, |at| at + 1)..];
@@ -1509,13 +1735,14 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
             } = mention;
             let mut keys_of_answer = Vec::new();
             let mut starts_worker_by_whole_name = false;
+            let mut is_pattern = false;
             let (paths, path_of_copy, question) = match named {
                 Named::ByName(question) if found.asked.contains_key(&question) => continue,
                 Named::ByName(question) => {
-                    let stays_in_root = question.is_written_elsewhere
+                    let stays_in_root = question.source == NameSource::WrittenElsewhere
                         && question.read_as == ReadAs::EntryPoint
                         && !self.input.options.aot.runs_in_place;
-                    let files: Vec<NamedFile> = match stays_in_root {
+                    let mut files: Vec<NamedFile> = match stays_in_root {
                         true => {
                             let left_out = &mut found.names_left_out;
                             let written_at = started_at.as_ref().map_or(0, |it| it.1);
@@ -1534,9 +1761,18 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                         }
                         false => self.answer(&finders, &question),
                     };
+                    if self.input.options.load.runs_tests()
+                        && question.source == NameSource::WrittenElsewhere
+                    {
+                        let written_in = &question.file_name;
+                        files.retain(|it| !self.is_published_by_own_package(&it.path, written_in));
+                    }
                     let is_whole = question.names.iter().all(|name| name.1.is_none());
-                    starts_worker_by_whole_name =
-                        because == FoundBecause::StartsWorker && is_whole && !question.is_guess;
+                    is_pattern = because.is_sure_start()
+                        && question.names.iter().all(|name| name.1.is_some());
+                    starts_worker_by_whole_name = because.is_sure_start()
+                        && is_whole
+                        && question.source != NameSource::Guessed;
                     let whole = starts_worker_by_whole_name;
                     let written = &mut found.names_written;
                     let paths = self.write_down_names(files, because, whole, written);
@@ -1567,6 +1803,7 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                             started_at,
                             starts: Vec::new(),
                             is_guess: false,
+                            only_matches_pattern: false,
                         };
                         loads.push((path.clone(), named_by));
                         found.named_otherwise.insert(self.key_of(&path));
@@ -1589,6 +1826,7 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                             started_at,
                             starts: Vec::new(),
                             is_guess: false,
+                            only_matches_pattern: false,
                         };
                         loads.push((path.clone(), named_by));
                         found.named_otherwise.insert(self.key_of(&path));
@@ -1607,13 +1845,15 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                     let named = &mut found.named_as_what_a_worker_may_start;
                     named.insert(self.key_of(&path));
                 }
-                if because != FoundBecause::MayStartWorker {
+                if is_pattern {
+                    found.matched_by_pattern.insert(self.key_of(&path));
+                } else if because != FoundBecause::MayStartWorker {
                     let named = &mut found.named_for_more_than_a_worker_that_may_start;
                     named.insert(self.key_of(&path));
                 }
                 if known.contains(&self.key_of(&path)) {
-                    if because == FoundBecause::StartsWorker {
-                        count_as_sure(&mut found.entry_points, &self.key_of(&path));
+                    if because.is_sure_start() {
+                        count_as_sure(&mut found.entry_points, &self.key_of(&path), because);
                     }
                     loads.push((path, named_by));
                     continue;
@@ -1630,6 +1870,7 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                     started_at: started_at.clone(),
                     starts: Vec::new(),
                     is_guess: false,
+                    only_matches_pattern: false,
                 };
                 let from_here = finders.from_working_directory();
                 let begun_at = match because {
@@ -1661,7 +1902,11 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                         found.names_asked.push(NameAsked {
                             file_name: asked_in,
                             name: name.to_vec(),
-                            is_require: question.read_as == ReadAs::Require,
+                            kind: if question.read_as == ReadAs::Require {
+                                ModuleRequestKind::Require
+                            } else {
+                                ModuleRequestKind::Import
+                            },
                             keys_of_answer: keys_of_answer.clone(),
                         });
                     }
@@ -1672,7 +1917,7 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
         let guessed_before = found.merely_guessed.len();
         (found.merely_guessed).extend(further.iter().map(|it| it.0.clone()));
         for (path, load) in &loads {
-            if !load.is_some_and(|load| load.may_be_left_out) {
+            if !load.is_some_and(|load| load.may_be_left_out()) {
                 found.merely_guessed.remove(&self.key_of(path));
             }
         }
@@ -1688,8 +1933,12 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
         further.shared_sort_unstable();
         further.dedup_by(|repeated, kept| repeated.0 == kept.0);
         let mut paths = Vec::with_capacity(further.len());
-        let mut may_start = further.iter().map(|it| it.2.because);
-        if may_start.any(|because| because == FoundBecause::MayStartWorker) {
+        if further.iter().any(|(key, _, entry_point)| {
+            matches!(
+                entry_point.because,
+                FoundBecause::StartsProcess | FoundBecause::MayStartWorker
+            ) || found.matched_by_pattern.contains(key)
+        }) {
             self.input.host.hold_failed_loads();
         }
         for (key, path, entry_point) in further {
@@ -1751,8 +2000,9 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
             .collect();
         self.list_starts(files, &found, &keys, &mut entry_points);
         for (key, entry_point) in keys.iter().zip(&mut entry_points) {
-            entry_point.is_guess = entry_point.because == FoundBecause::MayStartWorker
-                && !(found.named_for_more_than_a_worker_that_may_start).contains(key);
+            let is_sure = (found.named_for_more_than_a_worker_that_may_start).contains(key);
+            entry_point.is_guess = entry_point.because == FoundBecause::MayStartWorker && !is_sure;
+            entry_point.only_matches_pattern = !is_sure && found.matched_by_pattern.contains(key);
         }
         let followed_workers = self.list_followed_workers(files, &found);
         if crate::statistics::logs_stages() {
@@ -1778,7 +2028,7 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                 asked_in: *compiled.get(&asked.file_name)?,
                 leads_to: answers.find_map(|key| compiled.get(key).copied())?,
                 name: asked.name,
-                is_require: asked.is_require,
+                kind: asked.kind,
             })
         });
         asked.collect()
@@ -1814,7 +2064,7 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
         let starts_out_of_sight = compiled.any(|&file| {
             parsed_source_in(files, file).is_some_and(|source| {
                 let contents = &source.contents;
-                contents.starts_worker_out_of_sight || contents.hands_worker_constructor_on
+                contents.starts_worker_out_of_sight || contents.worker_constructor.is_handed_on()
             })
         });
         for &file in files.compiled_files() {
@@ -1823,7 +2073,7 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
             };
             let starts = source.contents.worker_starts.iter();
             let is_asked = |start: &&WorkerStart| match start.place {
-                PlaceOfName::Constructor => true,
+                PlaceOfName::Constructor { .. } => true,
                 PlaceOfName::Preload => false,
                 PlaceOfName::ForkedProcess => self.forks_run_program(),
                 PlaceOfName::Elsewhere => starts_out_of_sight,

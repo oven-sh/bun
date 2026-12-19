@@ -14,6 +14,7 @@ use super::FileContents;
 use super::load_names::{find_modules_spelled_as_keys_in_data, find_modules_spelled_in_data};
 use crate::builtins::table::{self, ExportLookup};
 use crate::builtins::{BuiltinId, BuiltinNames, ResolvedBuiltins};
+use crate::load::module_paths::PathStyle;
 use crate::load::runtime_modules::RuntimeModules;
 
 pub(crate) struct ScanInput<'a> {
@@ -24,7 +25,7 @@ pub(crate) struct ScanInput<'a> {
     pub is_file: &'a dyn Fn(&[u8]) -> bool,
     pub is_data: &'a dyn Fn(&[u8]) -> bool,
     pub find_path_at_run_time: &'a dyn Fn(Option<usize>) -> Result<Vec<u8>, Range<usize>>,
-    pub sees_backslashes: Option<bool>,
+    pub path_style: Option<PathStyle>,
     pub write_url: &'a dyn Fn(&[u8], Option<&[u8]>) -> Option<Vec<u8>>,
 }
 
@@ -152,9 +153,12 @@ impl ContentsScan<'_, '_> {
             ExprKind::Template { exprs } if exprs.is_empty() => {
                 self.look_at_text(expression, hir.id_at(hir.template_texts(exprs), 0));
             }
-            ExprKind::Template { .. } | ExprKind::Binary { op: BinOp::Add, .. } => {
+            ExprKind::Template { exprs } => {
+                let begins_with = hir.id_at(hir.template_texts(exprs), 0);
+                self.look_at_folder_of_template(begins_with);
                 self.look_at_folded_text(expression);
             }
+            ExprKind::Binary { op: BinOp::Add, .. } => self.look_at_folded_text(expression),
             ExprKind::New(_) => self.look_at_construction(expression),
             ExprKind::Assign { op, target, .. } => self.look_at_path_stored(op, target),
             ExprKind::Object(properties) => self.look_at_keys(properties),

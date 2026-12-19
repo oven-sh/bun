@@ -1,6 +1,8 @@
 use super::guessed_workers::{describe_excluded_names, find_guessed_files};
 use super::runtime_reach::ReachWhileLoading;
-use super::{Build, CodeOfWorkers, EntryPointPaths, LoadedBuild, LoadedProject, Options};
+use super::{
+    Build, CodeLoadedAtRunTime, CodeOfWorkers, EntryPointPaths, LoadedBuild, LoadedProject, Options,
+};
 use crate::builtins::table::{self, BuiltinId};
 use crate::builtins::{BuiltinNames, ResolvedBuiltins, RuntimeModule};
 use crate::diagnostic_codes::Code;
@@ -12,7 +14,7 @@ use crate::load::contents::entry_points::{NameLeftOut, NameOfLoad};
 use crate::load::contents::worker_entries::source_path_of;
 use crate::load::contents::{
     ContentsInput, EntryPointFinder, FinderInput, FoundEntryPoint, ProgramContents,
-    collect_program_contents, find_named_workers,
+    WorkerConstructorUse, collect_program_contents, find_named_workers,
 };
 use crate::load::fold_inputs::{
     ProgramFacts, create_application_fold_inputs, create_runtime_fold_inputs,
@@ -40,18 +42,20 @@ use bun_sema::atom::{Atom, Interner, known};
 use bun_sema::bind::{Binding, CommonJsVariable};
 use bun_sema::check::aot::FileOrigin;
 use bun_sema::fold::{Constant, FoldInputs, FoldedValue};
-use bun_sema::hir::{ExprId, ExprKind, MemberKey};
+use bun_sema::hir::{ExprId, ExprKind, ImportPhase, MemberKey};
 use bun_sema::import_sites::{
     ImportSiteKind, ImportSpecifier, find_made_requires_that_go_out_of_sight, is_load_found_late,
 };
 use bun_sema::node::NodeData;
+use bun_sema::program::Run;
 use bun_sema::program::{
-    CodeAnswer, CodeView, EntryPointsFound, FileId, Files, may_name_type_at_run_time,
+    CodeAnswer, CodeView, EntryPointsFound, FileId, Files, has_unread_options,
+    may_name_type_at_run_time,
 };
 use bun_sema::resolve::{CodeHost, CodeOptions};
 use bun_sema::session::Session;
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
-use bun_sema_driver::host::Disk;
+use bun_sema_driver::host::{BUNDLED_LIBS, Disk};
 use bun_sema_driver::{
     ChosenThreads, CompileRequest, EntryPoints, LoadFailure, LoadedProgram, fit_threads_to_sources,
     load_program,
@@ -252,8 +256,16 @@ fn warn_of_guesses_left_out(
             found.is_some_and(|path| held.contains(&path[..]))
         };
         let guessed = files.analysis(file).names_from_data_files.iter();
-        let guessed = guessed.filter(|it| it.2 && !is_held(files.atoms().bytes(it.0)));
-        let guessed: Vec<(ExprId, Atom)> = guessed.map(|it| (it.1, it.0)).collect();
+        let guessed = guessed.filter(|it| it.2).map(|it| (it.1, it.0));
+        let source = parsed_source(files, file);
+        let arms = source.map_or(&[][..], |it| &it.contents.names.guessed_arms);
+        // A word that is handed to a function that has `require` may be no name of a file.
+        let names_file = |name: &[u8]| host.find_file_that_require_finds(&folder, name).is_some();
+        let arms = arms.iter().map(|&(name, argument)| (argument, name));
+        let arms = arms.filter(|it| names_file(files.atoms().bytes(it.1)));
+        let guessed = guessed.chain(arms);
+        let guessed = guessed.filter(|it| !is_held(files.atoms().bytes(it.1)));
+        let guessed: Vec<(ExprId, Atom)> = guessed.collect();
         for of_site in guessed.chunk_by(|one, next| one.0 == next.0) {
             let names: Vec<&[u8]> = of_site.iter().map(|it| files.atoms().bytes(it.1)).collect();
             let span = Span::of_node(files.hir(file), file, NodeData::Expr(of_site[0].0));
@@ -288,18 +300,31 @@ fn warn_of_names_unread_at_loads_found_late(
     }
 }
 
-fn warn_of_types_unread_at_requires(diagnostics: &mut Diagnostics, view: ProgramView<'_, '_>) {
+fn warn_of_types_unread_at_loads(diagnostics: &mut Diagnostics, view: ProgramView<'_, '_>) {
     let files = view.files();
     for &file in files.compiled_files() {
         let (analysis, hir) = (files.analysis(file), files.hir(file));
         for site in analysis.import_sites {
-            if matches!(site.specifier, ImportSpecifier::Constant(_))
+            let code = if matches!(site.specifier, ImportSpecifier::Constant(_))
                 && may_name_type_at_run_time(hir, files.bound(file), &analysis.decisions, site)
             {
-                let span = Span::of_node(hir, file, NodeData::Expr(site.specifier_node));
-                let code = Code::RequiredTypeIsNotRead;
-                diagnostics.add(Some(view), Diagnostic::new(code, Some(span), &[]));
-            }
+                Code::RequiredTypeIsNotRead
+            } else if let Some(phase) = site.kind.phase_of_written_module(hir)
+                && match site.specifier {
+                    ImportSpecifier::Unknown => false,
+                    ImportSpecifier::Constant(name) if phase == ImportPhase::Source => {
+                        !files.atoms.bytes(name).ends_with(b".wasm")
+                    }
+                    _ => true,
+                }
+                && has_unread_options(hir, site)
+            {
+                Code::TypeOfPhaseImportIsNotRead
+            } else {
+                continue;
+            };
+            let span = Span::of_node(hir, file, NodeData::Expr(site.specifier_node));
+            diagnostics.add(Some(view), Diagnostic::new(code, Some(span), &[]));
         }
     }
 }
@@ -386,11 +411,14 @@ fn find_resolves_that_miss(view: ProgramView<'_, '_>, host: &LoadHost<'_>) -> Ve
                     given.remove(0);
                     object
                 }
-                Some((object, b"apply")) if is_resolver(object) && given.len() > 1 => {
-                    if let ExprKind::Array(listed) = hir[hir.skip_type_assertions(given[1])].kind {
+                Some((object, b"apply"))
+                    if is_resolver(object)
+                        && let Some(&second) = given.get(1) =>
+                {
+                    if let ExprKind::Array(listed) = hir[hir.skip_type_assertions(second)].kind {
                         given = hir.ids(listed).collect();
                     } else {
-                        given = vec![given[1]];
+                        given = vec![second];
                     }
                     object
                 }
@@ -520,13 +548,12 @@ fn find_missing_node_workers(files: &Files<'_>, contents: &ProgramContents) -> V
 }
 
 fn code_of_workers(contents: &ProgramContents) -> CodeOfWorkers {
-    match (
-        contents.names_worker_constructor,
-        contents.hands_worker_constructor_on || contents.starts_worker_out_of_sight,
-    ) {
-        (false, _) => CodeOfWorkers::NoneNamed,
-        (true, true) => CodeOfWorkers::Unseen,
-        (true, false) => CodeOfWorkers::Compiled,
+    match contents.worker_constructor {
+        WorkerConstructorUse::None => CodeOfWorkers::NoneNamed,
+        WorkerConstructorUse::Named if !contents.starts_worker_out_of_sight => {
+            CodeOfWorkers::Compiled
+        }
+        WorkerConstructorUse::Named | WorkerConstructorUse::HandedOn => CodeOfWorkers::Unseen,
     }
 }
 
@@ -651,6 +678,7 @@ struct SharedLoadInputs<'c, 's> {
     disk: &'c Disk,
     sessions: PerProject<&'s Session>,
     atoms: Interner<'s>,
+    libraries: &'s Run<'s>,
     application_fold: &'c FoldInputs<'s>,
     builtin_names: &'c BuiltinNames,
     manifest: &'static Manifest,
@@ -662,13 +690,12 @@ struct RuntimeLoadInputs<'c, 's> {
     fold: FoldInputs<'s>,
     code: CodeOptions,
     host: RuntimeHost<'c>,
-    can_load_code_at_run_time: bool,
-    loads_code_by_unknown_names_alone: bool,
+    code_loaded_at_run_time: CodeLoadedAtRunTime,
 }
 
 fn create_runtime_modules(archive: &'static Archive, options: &Options<'_>) -> RuntimeModules {
     let runtime_modules = RuntimeModules::new(archive, options.load.omits_builtin_modules)
-        .with_test_aliases(options.load.runs_tests)
+        .with_test_aliases(options.load.runs_tests())
         .with_first_texts(options.aot.takes_first_texts);
     #[cfg(test)]
     let runtime_modules = runtime_modules.with_replaced_sources(&options.load.in_memory_files);
@@ -738,12 +765,17 @@ impl<'a> Build<'a> {
             application_session.arena(),
             &atoms,
             self.platform,
-            options.aot.runs_in_place || options.load.runs_tests,
+            options.aot.runs_in_place || options.load.runs_tests(),
         );
         let shared = SharedLoadInputs {
             disk: &disk,
             sessions,
             atoms,
+            libraries: application_session.arena().alloc(Run::of_libraries(
+                application_session,
+                atoms,
+                BUNDLED_LIBS,
+            )),
             application_fold: &application_fold,
             builtin_names: &builtin_names,
             manifest: archive.manifest(),
@@ -764,8 +796,8 @@ impl<'a> Build<'a> {
     ) -> Result<R, Stage> {
         let options = self.options;
         let code = CodeOptions {
-            mocks_any_file: options.load.runs_tests,
-            follows_paths_to_functions_of_other_files: options.load.runs_tests,
+            mocks_any_file: options.load.runs_tests(),
+            follows_paths_to_functions_of_other_files: options.load.runs_tests(),
             looks_for_type_errors: options.aot.looks_for_type_errors,
             checks_dependency_sources: options.aot.dependency_type_errors
                 != DependencyTypeErrors::NotChecked,
@@ -791,6 +823,7 @@ impl<'a> Build<'a> {
             fold: shared.application_fold,
             atoms: shared.atoms,
             libs: options.typescript_libs,
+            run: Some(shared.libraries),
             project_origin: match options.aot.runs_tests && !options.aot.checks_only {
                 true => FileOrigin::TestedSource,
                 false => FileOrigin::NoFile,
@@ -934,8 +967,13 @@ impl<'a> Build<'a> {
             platform: self.platform,
             in_parallel: &in_parallel,
         });
+        if options.load.runs_tests() {
+            // The search for what imports the tests' files parses files outside the run, such as bundles of many megabytes.
+            self.caches.drop_parser_caches();
+        }
         steps.end("contents of the program");
-        self.files_of_guesses = match options.aot.checks_only || options.load.runs_tests {
+        (self.importers).extend_from_slice(&contents.run.importers);
+        self.files_of_guesses = match options.aot.checks_only || options.load.runs_tests() {
             true => Vec::new(),
             false => {
                 let written_count = options.entry_points.len();
@@ -960,6 +998,7 @@ impl<'a> Build<'a> {
         let start = StartOfRun {
             keeps_code_without_names: false,
             stays_in_compiled_files: true,
+            may_ask_module_loader: false,
         };
         let used_at_start = builtins_used_at_start(options.aot, start);
         let further = FurtherLibraryCode {
@@ -982,7 +1021,7 @@ impl<'a> Build<'a> {
         let session = shared.sessions.runtime;
         // A string can import code from disk, and that code any built-in module.
         let evaluates_text = options.aot.loads_code_from_disk
-            && !options.load.runs_tests
+            && !options.load.runs_tests()
             && may_evaluate_text(files);
         let inputs =
             self.create_runtime_load_inputs(shared, session, &roots, &contents, evaluates_text);
@@ -990,8 +1029,7 @@ impl<'a> Build<'a> {
         let runtime_request = self.create_runtime_request(shared, &inputs, &roots.paths);
         let RuntimeLoadInputs {
             host: ref runtime_host,
-            can_load_code_at_run_time,
-            loads_code_by_unknown_names_alone,
+            code_loaded_at_run_time,
             ..
         } = inputs;
         let mut input =
@@ -1028,7 +1066,7 @@ impl<'a> Build<'a> {
             loaded: application,
             sources: &sources.application,
         };
-        if !options.load.runs_tests {
+        if !options.load.runs_tests() {
             let project_root = &options.load.project_root;
             self.started_workers.names_left_out =
                 describe_excluded_names(view, project_root, &found.names_left_out);
@@ -1044,7 +1082,7 @@ impl<'a> Build<'a> {
             warn_of_files_left_out_by_patterns(&mut self.diagnostics, view, host);
             warn_about_typed_files(&mut self.diagnostics, view, host);
             warn_of_guesses_left_out(&mut self.diagnostics, view, host);
-            warn_of_types_unread_at_requires(&mut self.diagnostics, view);
+            warn_of_types_unread_at_loads(&mut self.diagnostics, view);
             if !options.aot.loads_code_from_disk {
                 warn_of_names_unread_at_loads_found_late(&mut self.diagnostics, view);
                 warn_of_folders_unread_at_resolves(&mut self.diagnostics, view, host);
@@ -1104,12 +1142,16 @@ impl<'a> Build<'a> {
             messages: shared.messages,
             builtin_names: shared.builtin_names,
             contents: &contents,
-            can_load_code_at_run_time,
-            loads_code_by_unknown_names_alone,
+            code_loaded_at_run_time,
             keeps_library_code_without_names: roots.keeps_code_without_names,
             holds_what_unseen_code_finds: roots.holds_what_unseen_code_finds,
+            may_ask_module_loader: roots.may_ask_module_loader,
             holds_it_for_uses_of_files_alone: roots.holds_it_for_uses_of_files_alone,
+            is_held_only_for_loads_by_unknown_names: roots.is_held_only_for_loads_by_unknown_names,
             finish_asset_reads: project.finish_asset_reads,
+            files_read_by_modules: &|| host.files_read_by_modules(),
+            unreached_files: &|| host.unreached_files(),
+            value_sources: &|| host.value_sources(),
             known_library_regions: &|| {
                 let reach = runtime_host.reach.as_ref()?;
                 let files = runtime.files();
@@ -1132,10 +1174,15 @@ impl<'a> Build<'a> {
         let is_told_of_code = options.can_load_code_at_run_time() || roots.imports_uncompiled_code;
         let makes_names = evaluates_text
             || contents.loads_by_unknown_path
-            || (contents.loads_by_unknown_name && !options.load.runs_tests);
-        let loads_code_by_unknown_names_alone =
-            !is_told_of_code && makes_names && options.aot.loads_code_from_disk;
-        let can_load_code_at_run_time = is_told_of_code || loads_code_by_unknown_names_alone;
+            || (contents.loads_by_unknown_name && !options.load.runs_tests());
+        let code_loaded_at_run_time = if is_told_of_code {
+            CodeLoadedAtRunTime::Announced
+        } else if makes_names && options.aot.loads_code_from_disk {
+            CodeLoadedAtRunTime::ByUnknownNamesAlone
+        } else {
+            CodeLoadedAtRunTime::None
+        };
+        let can_load_code_at_run_time = code_loaded_at_run_time != CodeLoadedAtRunTime::None;
         let reads_all_that_files_ask_for =
             can_load_code_at_run_time || roots.holds_what_unseen_code_finds;
         RuntimeLoadInputs {
@@ -1154,6 +1201,7 @@ impl<'a> Build<'a> {
                     can_be_cluster_worker: roots.imports_cluster || can_load_code_at_run_time,
                     can_replace_builtins: contents.can_replace_builtins(),
                     can_replace_builtin_functions: contents.can_replace_builtin_functions(),
+                    can_replace_prototype_functions: contents.can_replace_prototype_functions(),
                     process_reaches_code_on_its_prototypes: can_load_code_at_run_time
                         || contents.process_reaches_code_on_its_prototypes,
                     warnings_load_events: can_load_code_at_run_time
@@ -1183,8 +1231,7 @@ impl<'a> Build<'a> {
                 reach: (!reads_all_that_files_ask_for).then(|| ReachWhileLoading::new(&roots.asks)),
                 reads_types: reads_all_that_files_ask_for || !roots.asks.is_empty(),
             },
-            can_load_code_at_run_time,
-            loads_code_by_unknown_names_alone,
+            code_loaded_at_run_time,
         }
     }
 
@@ -1203,6 +1250,7 @@ impl<'a> Build<'a> {
             fold: &inputs.fold,
             atoms: shared.atoms,
             libs: self.options.typescript_libs,
+            run: Some(shared.libraries),
             project_origin: FileOrigin::Runtime,
             threads: self.threads,
             progress: None,
@@ -1401,6 +1449,61 @@ mod tests {
         run_build(&project, BUNDLED_LIBS, &WithoutServices, |build| {
             build.with_loaded_projects(|build, _| Ok(build.stays_in_compiled_files))
         })
+    }
+
+    #[test]
+    fn test_run_keeps_the_module_loader_where_it_may_ask_for_it() {
+        for (files, keeps) in [
+            (
+                [
+                    (
+                        "a.test.ts",
+                        "import { mark } from './helper.cjs'; console.log(mark);",
+                    ),
+                    ("helper.cjs", "exports.mark = 1;"),
+                ],
+                false,
+            ),
+            (
+                [
+                    (
+                        "a.test.ts",
+                        "import { load } from './helper.cjs'; console.log(load('x'));",
+                    ),
+                    ("helper.cjs", "exports.load = name => require(name);"),
+                ],
+                true,
+            ),
+            (
+                [
+                    (
+                        "a.test.ts",
+                        "import mark from './mark.json'; console.log(mark);",
+                    ),
+                    ("mark.json", "1"),
+                ],
+                true,
+            ),
+            (
+                [
+                    (
+                        "a.test.ts",
+                        "import mark from './mark.txt'; console.log(mark);",
+                    ),
+                    ("mark.txt", "1"),
+                ],
+                true,
+            ),
+        ] {
+            let mut project = TestProject::new(&files, &default_settings());
+            project.runs_tests = true;
+            project.aot.loads_code_from_disk = true;
+            project.aot.only_tests_load_code_from_disk = true;
+            let may_ask = run_build(&project, BUNDLED_LIBS, &WithoutServices, |build| {
+                build.with_loaded_projects(|_, loaded| Ok(loaded.may_ask_module_loader))
+            });
+            assert_eq!(may_ask, keeps, "{files:?}");
+        }
     }
 
     #[test]

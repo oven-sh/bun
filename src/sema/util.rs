@@ -47,6 +47,13 @@ pub fn is_listed<T: Copy + Eq + std::hash::Hash>(
     !listed.insert(entry)
 }
 
+/// The value of `key` in `list`, which is sorted by key.
+#[inline]
+pub fn find_by_key<K: Copy + Ord, V: Copy>(list: &[(K, V)], key: K) -> Option<V> {
+    let index = list.binary_search_by_key(&key, |entry| entry.0).ok()?;
+    Some(list[index].1)
+}
+
 /// Numbers each key that occurs more than once: 0, 1, .. in order of first occurrence.
 pub fn number_repeated<K: Copy + Eq + std::hash::Hash>(keys: &[K]) -> FxHashMap<K, usize> {
     let mut numbers: FxHashMap<K, usize> = FxHashMap::default();
@@ -853,13 +860,16 @@ impl<K: Eq, V, A: Allocator + Clone> WindowedMap<K, V, A> {
         K: Clone,
     {
         let list = self.list(spread);
-        let mut value = Some(value);
+        let mut is_added = false;
         self.slot_table.find_or_add(
             spread,
             |i| list.get(i).0 == *key,
-            || list.push((key.clone(), value.take().unwrap())),
+            || {
+                is_added = true;
+                list.push((key.clone(), value))
+            },
         );
-        value.is_none()
+        is_added
     }
 
     /// The first half of `add_if_absent`, which takes no lock. Puts the pair where `add_pushed_if_absent` finds it, and

@@ -5,9 +5,12 @@ use bun_boringssl_sys as ssl;
 use bun_core::SensitiveCString;
 use bun_jsc::{JSGlobalObject, JSValue, JsResult, StringJsc};
 use bun_uws as uws;
+use bun_uws::TlsRole;
+
+use super::endpoint::{QUIC_VERSION_1, QUIC_VERSION_2};
 
 pub(super) struct TlsConfig {
-    pub is_server: bool,
+    pub role: TlsRole,
     pub alpn: Vec<u8>,
     /// Ends with a NUL.
     pub servername: Vec<u8>,
@@ -108,11 +111,7 @@ fn tls13_policy_for_ciphers(ciphers: &[u8]) -> Option<c_int> {
 }
 
 impl TlsConfig {
-    pub(super) fn from_js(
-        global: &JSGlobalObject,
-        tls: JSValue,
-        is_server: bool,
-    ) -> JsResult<Self> {
+    pub(super) fn from_js(global: &JSGlobalObject, tls: JSValue, role: TlsRole) -> JsResult<Self> {
         let mut given = bun_http::ssl_config::Builder::default();
         if tls.is_object()
             && let Some(v) = tls.get(global, "ca")?
@@ -122,9 +121,9 @@ impl TlsConfig {
                 certificates.iter().map(Vec::as_slice),
             ));
         }
-        let trust = global.bun_vm().tls_config(given, is_server);
+        let trust = global.bun_vm().tls_config(given, role);
         let mut config = TlsConfig {
-            is_server,
+            role,
             alpn: Vec::new(),
             // As in Node: https://github.com/nodejs/node/blob/v26.5.0/src/quic/tlscontext.h#L182
             servername: b"localhost\0".to_vec(),
@@ -200,23 +199,36 @@ impl TlsConfig {
     }
 }
 
-pub(super) fn early_data_info(ssl: &ssl::SSL) -> (bool, bool) {
+/// RFC 8446 §2.3.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum EarlyData {
+    NotAttempted,
+    Rejected,
+    Accepted,
+}
+
+pub(super) fn early_data_info(ssl: &ssl::SSL) -> EarlyData {
     const SSL_EARLY_DATA_UNKNOWN: c_int = 0;
     const SSL_EARLY_DATA_DISABLED: c_int = 1;
     const SSL_EARLY_DATA_NO_SESSION_OFFERED: c_int = 5;
-    let accepted = ssl::SSL_early_data_accepted(ssl) != 0;
-    let reason = ssl::SSL_get_early_data_reason(ssl);
-    let attempted = accepted
-        || !matches!(
-            reason,
-            SSL_EARLY_DATA_UNKNOWN | SSL_EARLY_DATA_DISABLED | SSL_EARLY_DATA_NO_SESSION_OFFERED
-        );
-    (attempted, accepted)
+    if ssl::SSL_early_data_accepted(ssl) != 0 {
+        return EarlyData::Accepted;
+    }
+    match ssl::SSL_get_early_data_reason(ssl) {
+        SSL_EARLY_DATA_UNKNOWN | SSL_EARLY_DATA_DISABLED | SSL_EARLY_DATA_NO_SESSION_OFFERED => {
+            EarlyData::NotAttempted
+        }
+        _ => EarlyData::Rejected,
+    }
 }
 
 /// lsquic borrows the raw pointer; this struct owns it.
 pub(super) struct TlsContext {
     ctx: ssl::OwnedSslCtx,
+    side: Side,
+}
+
+enum Side {
     /// Keep the wire-format ALPN alive at a stable heap address: BoringSSL
     /// stores the `arg` pointer we pass to `SSL_CTX_set_alpn_select_cb` and
     /// the callback dereferences it on every ClientHello.
@@ -224,9 +236,9 @@ pub(super) struct TlsContext {
         clippy::box_collection,
         reason = "BoringSSL keeps the `arg` pointer (this Vec's header address) across ClientHellos, so the Vec must not move; the Box pins it"
     )]
-    _alpn: Option<Box<Vec<u8>>>,
-    /// A client's. Its tickets carry it.
-    session_id_context: Option<[u8; 32]>,
+    Server { _alpn: Option<Box<Vec<u8>>> },
+    /// Its tickets carry it.
+    Client { session_id_context: [u8; 32] },
 }
 
 /// A resumed handshake checks no certificate, so this covers all that decides which server is accepted.
@@ -252,7 +264,7 @@ fn client_session_id_context(
 /// Returns the session of the lsquic conn that owns `ssl`, which must be live.
 unsafe fn session_of<'a>(ssl: *const ssl::SSL) -> Option<&'a super::session::QuicSession> {
     // SAFETY: lsquic keeps the SSL -> conn link for as long as the SSL lives.
-    let conn = unsafe { bun_lsquic_sys::lsquic_ssl_to_conn(ssl.cast()) }?;
+    let conn = unsafe { bun_lsquic_sys::lsquic_ssl_to_conn(ssl) }?;
     let ctx = bun_lsquic_sys::lsquic_conn_get_ctx(conn);
     // SAFETY: the ctx of a conn is null or its session (`NqVtable`).
     unsafe { ctx.cast::<super::session::QuicSession>().as_ref() }
@@ -334,11 +346,17 @@ impl TlsContext {
             ssl_max_version: ssl::TLS1_3_VERSION.into(),
             ..Default::default()
         };
-        let session_id_context =
-            (!config.is_server).then(|| client_session_id_context(&options, config));
-        let built = match &session_id_context {
-            Some(id) => options.create_ssl_context_with_digest(id, &mut err),
-            None => options.create_ssl_context(&mut err),
+        let side = match config.role {
+            TlsRole::Server => Side::Server { _alpn: None },
+            TlsRole::Client => Side::Client {
+                session_id_context: client_session_id_context(&options, config),
+            },
+        };
+        let built = match &side {
+            Side::Server { .. } => options.create_ssl_context(&mut err),
+            Side::Client { session_id_context } => {
+                options.create_ssl_context_with_digest(session_id_context, &mut err)
+            }
         };
         let Some(owned) = built else {
             // SAFETY: the options name no file, so it is no system error, and the other reasons are static.
@@ -349,11 +367,7 @@ impl TlsContext {
             return Err(core::str::from_utf8(reason).unwrap_or_default());
         };
         let ctx = owned.as_ptr();
-        let mut this = TlsContext {
-            ctx: owned,
-            _alpn: None,
-            session_id_context,
-        };
+        let mut this = TlsContext { ctx: owned, side };
         // SAFETY: `ctx` is live and nothing else has it yet. The pointers it's given are NUL-terminated or come with a length.
         unsafe {
             if let Some(policy) = config.ciphers.as_deref().and_then(tls13_policy_for_ciphers) {
@@ -376,7 +390,7 @@ impl TlsContext {
             if config.keylog {
                 ssl::SSL_CTX_set_keylog_callback(ctx, Some(keylog_cb));
             }
-            if config.is_server {
+            if config.role == TlsRole::Server {
                 ssl::SSL_CTX_set_select_certificate_cb(ctx, Some(client_hello_cb));
                 if config.verify_client {
                     // SSL_VERIFY_PEER alone matches Node's TLS 1.3 semantics (see QuicSession::maybe_report_handshake).
@@ -391,7 +405,7 @@ impl TlsContext {
                         Some(alpn_select_cb),
                         (&raw const *alpn).cast_mut().cast(),
                     );
-                    this._alpn = Some(alpn);
+                    this.side = Side::Server { _alpn: Some(alpn) };
                 }
             } else {
                 if !config.alpn.is_empty()
@@ -441,25 +455,99 @@ impl TlsContext {
         self.ctx.as_ptr()
     }
 
-    /// Whether a client with the same options got `ticket`: lsquic's version tag, format version and length, then the session.
-    pub(super) fn can_resume(&self, ticket: &[u8]) -> bool {
-        let Some((head, rest)) = ticket.split_first_chunk::<12>() else {
-            return false;
-        };
-        let len = u32::from_be_bytes([head[8], head[9], head[10], head[11]]);
-        let session = rest
-            .get(..len as usize)
-            .and_then(ssl::OwnedSslSession::from_der);
+    /// Whether a client with the same options got `ticket`.
+    pub(super) fn can_resume(&self, ticket: &SessionTicket<'_>) -> bool {
+        let session = ssl::OwnedSslSession::from_der(ticket.tls_session);
         ssl::ERR_clear_error();
-        session
-            .zip(self.session_id_context)
-            .is_some_and(|(session, id)| session.id_context() == id)
+        match &self.side {
+            Side::Server { .. } => false,
+            Side::Client { session_id_context } => {
+                session.is_some_and(|session| session.id_context() == session_id_context)
+            }
+        }
     }
 }
 
-pub(super) fn negotiated_alpn(ssl: &mut ssl::SSL) -> Option<Vec<u8>> {
-    let alpn = ssl.alpn_selected();
-    (!alpn.is_empty()).then(|| alpn.to_vec())
+/// lsquic's `SESS_RESUME_VERSION`.
+const TICKET_FORMAT_VERSION: u32 = 1;
+/// RFC 9000 §18.2.
+const TRANSPORT_PARAM_ID_INITIAL_MAX_STREAMS_UNI: u64 = 0x09;
+/// The control stream and the two QPACK streams (RFC 9114 §6.2).
+const MIN_HTTP3_UNIDIRECTIONAL_STREAMS: u64 = 3;
+
+/// What `iquic_ssl_sess_to_resume_info` in lsquic_enc_sess_ietf.c writes.
+pub(super) struct SessionTicket<'a> {
+    tls_session: &'a [u8],
+    transport_params: &'a [u8],
+}
+
+impl<'a> SessionTicket<'a> {
+    pub(super) fn parse(mut blob: &'a [u8]) -> Option<Self> {
+        let quic_version = take_u32_be(&mut blob)?;
+        let format_version = take_u32_be(&mut blob)?;
+        let tls_session = take_length_prefixed(&mut blob)?;
+        let transport_params = take_length_prefixed(&mut blob)?;
+        let is_supported = matches!(quic_version, QUIC_VERSION_1 | QUIC_VERSION_2)
+            && format_version == TICKET_FORMAT_VERSION
+            && blob.is_empty();
+        is_supported.then_some(Self {
+            tls_session,
+            transport_params,
+        })
+    }
+
+    pub(super) fn has_enough_streams_for_http3(&self) -> bool {
+        self.initial_max_streams_uni()
+            .is_some_and(|max_streams| max_streams >= MIN_HTTP3_UNIDIRECTIONAL_STREAMS)
+    }
+
+    /// `None` unless the parameters are well-formed and have it exactly once.
+    fn initial_max_streams_uni(&self) -> Option<u64> {
+        let mut unread_params = self.transport_params;
+        let mut max_streams = None;
+        while !unread_params.is_empty() {
+            let param_id = take_varint(&mut unread_params)?;
+            let value_len = usize::try_from(take_varint(&mut unread_params)?).ok()?;
+            let mut value = unread_params.split_off(..value_len)?;
+            if param_id == TRANSPORT_PARAM_ID_INITIAL_MAX_STREAMS_UNI {
+                let is_duplicate = max_streams.is_some();
+                max_streams = Some(take_varint(&mut value)?);
+                if is_duplicate || !value.is_empty() {
+                    return None;
+                }
+            }
+        }
+        max_streams
+    }
+}
+
+fn take_u32_be(bytes: &mut &[u8]) -> Option<u32> {
+    let (number, rest) = bytes.split_first_chunk()?;
+    *bytes = rest;
+    Some(u32::from_be_bytes(*number))
+}
+
+fn take_length_prefixed<'a>(bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let len = take_u32_be(bytes)?;
+    bytes.split_off(..len as usize)
+}
+
+/// RFC 9000 §16: the top two bits of the first byte are the log2 of the encoded length.
+fn take_varint(bytes: &mut &[u8]) -> Option<u64> {
+    const LENGTH_SHIFT: u8 = 6;
+    const VALUE_MASK: u8 = (1 << LENGTH_SHIFT) - 1;
+    let first_byte = *bytes.split_off_first()?;
+    let encoded_len = 1usize << (first_byte >> LENGTH_SHIFT);
+    let mut value = u64::from(first_byte & VALUE_MASK);
+    for &byte in bytes.split_off(..encoded_len - 1)? {
+        value = (value << u8::BITS) | u64::from(byte);
+    }
+    Some(value)
+}
+
+pub(super) fn negotiated_alpn(ssl: &ssl::SSL) -> Option<Vec<u8>> {
+    let alpn = ssl.alpn_selected_to_vec();
+    (!alpn.is_empty()).then_some(alpn)
 }
 
 unsafe extern "C" {
@@ -510,8 +598,9 @@ pub(super) fn ephemeral_key_info(
     Some(("ECDH", name, bits))
 }
 
-pub(super) fn local_certificate_der(ssl: &mut ssl::SSL) -> Option<Vec<u8>> {
-    let cert = bun_uws_sys::ssl::us_ssl_get_certificate(ssl)?;
+pub(super) fn local_certificate_der(ssl: &ssl::SSL) -> Option<Vec<u8>> {
+    // SAFETY: `SSL` is zero-sized, and the certificate is encoded before another call can change `ssl`.
+    let cert = bun_uws_sys::ssl::us_ssl_get_certificate(unsafe { &mut *ssl.as_mut_ptr() })?;
     Some(cert.to_der()?.to_vec())
 }
 

@@ -8,12 +8,19 @@ use super::*;
 use crate::check::call::{CallState, ResolvedCall};
 use crate::check::enclosing_declaration::Enclosing;
 
+#[derive(Default, Copy, Clone, PartialEq, Eq)]
+enum Stage {
+    #[default]
+    NotBegun,
+    InProgress,
+    /// For the check that follows.
+    Answered,
+}
+
 /// What the questions leave in a checker.
 #[derive(Default)]
 pub(in crate::check) struct Questions {
-    /// Stays set for the check that follows.
-    pub(in crate::check) have_begun: bool,
-    pub(in crate::check) are_in_progress: bool,
+    stage: Stage,
     /// `links.deferredNodes`
     pub(in crate::check) deferred_nodes: FxHashMap<FileId, Vec<ExprId>>,
     /// `links.resolvedType` of the symbols that members of object literals declare.
@@ -35,6 +42,16 @@ pub(in crate::check) struct Questions {
 }
 
 impl Questions {
+    #[inline]
+    pub(in crate::check) fn have_begun(&self) -> bool {
+        self.stage != Stage::NotBegun
+    }
+
+    #[inline]
+    pub(in crate::check) fn are_in_progress(&self) -> bool {
+        self.stage == Stage::InProgress
+    }
+
     pub(in crate::check) fn has_instantiated_unresolved(
         &self,
         file: FileId,
@@ -76,7 +93,7 @@ impl Checker<'_, '_> {
     fn ask_and_emit(&mut self, ask: fn(&mut Services<'_, '_, '_>)) {
         let files = self.files();
         // A checker that doesn't commit runs after the check. Under `noEmitOnError`, `Emit` checks before anything is asked.
-        if self.questions.have_begun
+        if self.questions.have_begun()
             || !self.task.commits()
             || files.options.emits_first && !self.emits_first()
         {
@@ -92,12 +109,12 @@ impl Checker<'_, '_> {
             }
             self.ask_about_checked_files(ask);
         }
-        self.questions.are_in_progress = false;
+        self.questions.stage = Stage::Answered;
     }
 
     /// `GetDeclarationDiagnostics`, after which the types and symbols of `isolated` are questions to an unchecked program.
     pub(in crate::check) fn leave_unchecked(&mut self) {
-        if !self.questions.have_begun {
+        if !self.questions.have_begun() {
             self.begin_asking();
             for &file in self.files().order.iter().rev() {
                 self.run_declaration_transformer(file);
@@ -106,7 +123,7 @@ impl Checker<'_, '_> {
     }
 
     fn begin_asking(&mut self) {
-        (self.questions.have_begun, self.questions.are_in_progress) = (true, true);
+        self.questions.stage = Stage::InProgress;
         self.task.own.creation_order = Some(Default::default());
     }
 
@@ -179,7 +196,7 @@ impl Checker<'_, '_> {
 
     /// `getTypeOfExpression`, while the questions are asked, or if one has left the type in `flowTypeCache`.
     pub(super) fn asked_type_of_expression(&mut self, file: FileId, e: ExprId) -> Option<TypeId> {
-        if !self.questions.have_begun {
+        if !self.questions.have_begun() {
             return None;
         }
         let cached = self
@@ -187,7 +204,7 @@ impl Checker<'_, '_> {
             .flow_types_outside_resolutions
             .get(&(file, e))
             .copied();
-        if cached.is_some() || !self.questions.are_in_progress {
+        if cached.is_some() || !self.questions.are_in_progress() {
             return cached;
         }
         if let Some(quick) = self.check_without_memo(|c| c.quick_type_of_expr(file, e)) {
@@ -222,7 +239,7 @@ impl Checker<'_, '_> {
                 self.files()
                     .flags(it)
                     .intersects(SymFlags::VARIABLE | SymFlags::ALIAS)
-            }) && !self.target_kind(file, e).definite;
+            }) && self.target_kind(file, e) != AssignmentKind::Definite;
         }
         let kind = hir.kind(node);
         !(kind.is_function_like()
@@ -240,7 +257,7 @@ impl Checker<'_, '_> {
         check: impl FnOnce(&mut Self) -> TypeId,
     ) -> Option<TypeId> {
         let cached = self.questions.literal_members.get(&(file, p)).copied();
-        if cached.is_some() || !self.questions.are_in_progress {
+        if cached.is_some() || !self.questions.are_in_progress() {
             return cached;
         }
         let hir = self.hir(file);
@@ -767,10 +784,7 @@ impl Services<'_, '_, '_> {
     }
 
     fn enclosing_declaration(&self, at: NodeRef) -> Option<Enclosing> {
-        Some(Enclosing {
-            node: at.node,
-            ..Enclosing::at_scope(at.file, self.scope_at(at)?)
-        })
+        Some(Enclosing::at_node(at.file, self.scope_at(at)?, at.node))
     }
 
     /// `ProvideSignatureHelp` at an argument, if `node` is a call or a `new`.

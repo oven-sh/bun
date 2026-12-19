@@ -10,8 +10,9 @@ use crate::config::{
 };
 use crate::json::{Json, TsConfigSourceFile};
 use crate::resolve::{
-    JsxEmit, ModuleKind, Options, combine_paths, displayed_path, ensure_path_is_non_module_name,
-    get_relative_path_from_directory, get_root_length, parent_directory, path_is_relative, to_path,
+    CaseSensitivity, JsxEmit, ModuleKind, ModuleResolutionKind, Options, combine_paths,
+    displayed_path, ensure_path_is_non_module_name, get_relative_path_from_directory,
+    get_root_length, parent_directory, path_is_relative, to_path,
 };
 use crate::util::{FxHashMap, FxHashSet};
 use bun_core::lexer;
@@ -86,7 +87,7 @@ impl<'a> Scanner<'a> {
                     return Some(Token::Dot);
                 }
                 [b'/', b'/', ..] => self.pos = line_end(text, self.pos + 2),
-                [b'/', b'*', ..] => self.pos += strings::index_of(&rest[2..], b"*/")? + 4,
+                [b'/', b'*', after @ ..] => self.pos += strings::index_of(after, b"*/")? + 4,
                 [b'#', b'!', ..] if self.pos == 0 => self.pos = line_end(text, 2),
                 [b'#', b'!', ..] => return None,
                 [b'#', ..] => {
@@ -364,9 +365,13 @@ impl Problem {
 }
 
 /// `GetRelativePathFromFile` for two absolute, normalized paths.
-pub(crate) fn relative_from_file(from: &[u8], to: &[u8], is_case_sensitive: bool) -> Vec<u8> {
+pub(crate) fn relative_from_file(
+    from: &[u8],
+    to: &[u8],
+    case_sensitivity: CaseSensitivity,
+) -> Vec<u8> {
     let from_directory = parent_directory(from);
-    let relative = get_relative_path_from_directory(from_directory, to, is_case_sensitive);
+    let relative = get_relative_path_from_directory(from_directory, to, case_sensitivity);
     ensure_path_is_non_module_name(relative)
 }
 
@@ -387,8 +392,8 @@ pub fn verify_project_references<'a>(
         root.get_build_info_file_name()
     };
     let mut out = Vec::new();
-    let is_case_sensitive = root.options.use_case_sensitive_file_names;
-    let path_of = |file_name: &[u8]| to_path(file_name, is_case_sensitive).into_owned();
+    let case_sensitivity = root.options.case_sensitivity;
+    let path_of = |file_name: &[u8]| to_path(file_name, case_sensitivity).into_owned();
     // `rangeResolvedReferenceWorker`: a project and the index of its next reference.
     let mut seen_ref = FxHashSet::from_iter([path_of(&root.config_path)]);
     let mut pending = vec![(root, 0)];
@@ -428,25 +433,6 @@ pub fn verify_project_references<'a>(
         pending.push((config, 0));
     }
     out
-}
-
-/// `ModuleResolutionKind`: the values that `GetModuleResolutionKind` returns.
-#[derive(Copy, Clone, PartialEq, Eq)]
-enum ModuleResolutionKind {
-    Node16,
-    NodeNext,
-    Bundler,
-}
-
-impl ModuleResolutionKind {
-    /// `ModuleResolutionKind.String`
-    fn name(self) -> &'static [u8] {
-        match self {
-            ModuleResolutionKind::Node16 => b"Node16",
-            ModuleResolutionKind::NodeNext => b"NodeNext",
-            ModuleResolutionKind::Bundler => b"Bundler",
-        }
-    }
 }
 
 /// `verifyCompilerOptions`. `options` was built from `compiler`, the raw `compilerOptions` of the
@@ -494,8 +480,8 @@ pub fn verify_compiler_options(
         let mut use_instead = Vec::new();
         if !config_path.is_empty() {
             let base_url = text(b"baseUrl");
-            let is_case_sensitive = options.use_case_sensitive_file_names;
-            let mut relative = relative_from_file(config_path, base_url, is_case_sensitive);
+            let case_sensitivity = options.case_sensitivity;
+            let mut relative = relative_from_file(config_path, base_url, case_sensitivity);
             // So `..` becomes `./..`.
             if !(relative.starts_with(b"./") || relative.starts_with(b"../")) {
                 relative.splice(0..0, *b"./");

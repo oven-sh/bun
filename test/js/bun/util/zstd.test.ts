@@ -1071,6 +1071,20 @@ describe("a new version of a file", () => {
     );
   });
 
+  it.each<[string, Record<number, number>]>([
+    ["level 5", params(5)],
+    ["level 6", params(6)],
+    ["the lazy2 strategy", { ...params(6), [zlib.constants.ZSTD_c_strategy]: zlib.constants.ZSTD_lazy2 }],
+    ["the btlazy2 strategy", { ...params(6), [zlib.constants.ZSTD_c_strategy]: zlib.constants.ZSTD_btlazy2 }],
+  ])("finds its place in a large dictionary of similar lines with %s", async (_, params) => {
+    const paths = ["users", "orders", "items", "cart"];
+    const lines = Array.from(noise(12000, 14), (it, i) => `${17e11 + i * 1000},GET,/api/${paths[it & 3]},200,${it}\n`);
+    const dictionary = Buffer.from(lines.join(""));
+    const input = Buffer.from(lines.slice(1200).join(""));
+    expect(sizeOf(input, dictionary, params)).toBeLessThan(500);
+    expect(await streamedSizeOf(input, { dictionary, params }, steps(input, 65536))).toBeLessThan(500);
+  });
+
   let sheet: Buffer, indented: Buffer, gaps: Buffer, manyLines: Record<number, Buffer>;
   beforeAll(() => {
     [sheet, indented, gaps] = [stylesheet(270000), stylesheet(40000, 4), noise(10000, 9)];
@@ -1493,7 +1507,7 @@ describe("a new version of a file", () => {
     ["a short input", () => [filled(forms.sensor, 500, 42).subarray(20), filled(forms.sensor, 100, 43)], 7, 395],
     ["pieces of three bytes", () => edited(lines(3000), 3), 12, 883],
     ["catching up", () => edited(periodic(140000, 25), 5000), 16, 199],
-    ["what has paid off long ago", () => edited(periodic(140000, 8), 100), 5, 2626],
+    ["what has paid off long ago", () => edited(periodic(140000, 8), 100), 5, 2621],
     ["looking ahead", () => edited(periodic(40000, 8), 260), 16, 427],
     ["what could be replaced", () => edited(periodic(40000, 8), 100), 14, 814],
     ["what is found anyway", () => patched([start(40000), start(40000)], 40, 12, 12), 13, 7180],

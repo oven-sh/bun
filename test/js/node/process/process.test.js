@@ -4576,6 +4576,18 @@ describe.concurrent("active resources", () => {
     });
   });
 
+  // 53 and 54 leave 47 and 48 active, on either side of minRadixSortLength.
+  it.each([10, 53, 54, 100])("lists %d handles in creation order, without Array.prototype.sort", async count => {
+    const script = `
+      Array.prototype.sort = () => { throw new Error("sort") };
+      const sockets = Array.from({ length: ${count} }, () => require("dgram").createSocket("udp4"));
+      for (let i = 0; i < sockets.length; i += 10) sockets[i].unref();
+      console.log(process._getActiveHandles().map(handle => sockets.indexOf(handle)).join());
+      for (const socket of sockets) socket.close();`;
+    const expected = [...Array(count).keys()].filter(i => i % 10 !== 0);
+    expect(await run(script)).toEqual({ lines: [expected.join()], exitCode: 0 });
+  });
+
   it("does not list a watcher that its signal closed", async () => {
     const script = `
       const controller = new AbortController();

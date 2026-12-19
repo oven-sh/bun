@@ -60,6 +60,7 @@ var Uint8ArrayPrototypeIncludes = Uint8Array.prototype.includes;
 const setTimeout: typeof globalThis.setTimeout = $newCppFunction("node/NodeTimers.cpp", "functionSetTimeout", 1);
 const clearTimeout: typeof globalThis.clearTimeout = $newCppFunction("node/NodeTimers.cpp", "functionClearTimeout", 1);
 
+const countPolls = $bindgen("ipc_host.bind.ts", "countPolls");
 const isRunningImmediates = $bindgen("ipc_host.bind.ts", "isRunningImmediates");
 
 const MAX_BUFFER = 1024 * 1024;
@@ -1198,8 +1199,8 @@ class ChildProcess extends EventEmitter {
   #closesGot = 0;
   // Pairs of a message and its handle that found no listener. Undefined without a channel.
   #pendingMessages: unknown[] | undefined;
-  // Node may have had the messages of the next read pending when the listener was added.
-  #nextReadIsFlush = false;
+  // Node may have had the messages of this poll pending when the listener was added.
+  #pollOfFlush: number | undefined;
   #isReadingFlush = false;
 
   declare send?: (message, handle?, options?, callback?) => boolean;
@@ -1653,7 +1654,7 @@ class ChildProcess extends EventEmitter {
         this.#pendingMessages = [];
         this.on("newListener", event => {
           if (event !== "message") return;
-          this.#nextReadIsFlush = isRunningImmediates();
+          this.#pollOfFlush = isRunningImmediates() ? countPolls() + 1 : undefined;
           if (this.#pendingMessages?.length) process.nextTick(() => this.#emitPendingMessages());
         });
         if (options[kFromNode]) this.#closesNeeded += 1;
@@ -1709,11 +1710,11 @@ class ChildProcess extends EventEmitter {
     if (isInternalIpcMessage(message)) {
       this.#emitMessage("internalMessage", message, handle);
     } else if (this.listenerCount("message") > 0) {
-      if (this.#nextReadIsFlush) {
-        this.#nextReadIsFlush = false;
+      if (this.#pollOfFlush !== undefined && this.#pollOfFlush === countPolls()) {
         this.#isReadingFlush = true;
         process.nextTick(() => (this.#isReadingFlush = false));
       }
+      this.#pollOfFlush = undefined;
       this.#emitMessage("message", message, handle);
     } else if (this.#pendingMessages && !this.#isReadingFlush && this.listenerCount("newListener") > 0) {
       $arrayPush(this.#pendingMessages, message);

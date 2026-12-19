@@ -497,3 +497,37 @@ describe.each(["", `require("cluster");`])("the child of a cluster worker is no 
     expect(await run([`${dir}/primary.cjs`])).toEqual(["waiting\nexit 0\n", "", 0]);
   });
 });
+
+test.concurrent.each(["parent", "child"])(
+  "messages that arrive turns after an immediate of the %s wait",
+  async receiver => {
+    using dir = tempDir("ipc-pending", {
+      "main.cjs": `
+      const fs = require("fs");
+      const { once } = require("events");
+      const side = process.argv[2] ?? "parent";
+      const peer = side === "child" ? process : require("child_process").fork(__filename, ["child"]);
+      if (side === "${receiver}") {
+        peer.once("internalMessage", () => peer.send("go", () => {
+          ${blockUntil(`fs.existsSync(__dirname + "/sent")`)}
+        }));
+        setImmediate(async () => {
+          setImmediate(() => peer.send("ping"));
+          console.log((await once(peer, "message"))[0]);
+          peer.send("last");
+          console.log((await once(peer, "message"))[0]);
+          peer.on("message", () => {}).send("bye");
+        });
+      } else {
+        peer.on("message", message => {
+          if (message === "ping") return peer.send({ cmd: "NODE_MARKER" });
+          if (message === "last") return peer.send("last");
+          if (message === "bye") return peer.disconnect();
+          peer.send("first");
+          peer.send("second", () => fs.writeFileSync(__dirname + "/sent", ""));
+        });
+      }`,
+    });
+    expect(await run([`${dir}/main.cjs`])).toEqual(["first\nsecond\n", "", 0]);
+  },
+);

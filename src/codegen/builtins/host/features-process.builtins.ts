@@ -69,7 +69,7 @@ export default b.declarations(
 
   extendAll(
     ["Ipc"],
-    ...nativeBindings("Bindgen", "ipc_host.bind.ts", "emitHandleIPCMessage", "isRunningImmediates"),
+    ...nativeBindings("Bindgen", "ipc_host.bind.ts", "countPolls", "emitHandleIPCMessage", "isRunningImmediates"),
     ...nativeBindings("Bindgen", "node_cluster_binding.bind.ts", "sendHelperPrimary"),
     ...nativeBindings(
       "Bindgen",

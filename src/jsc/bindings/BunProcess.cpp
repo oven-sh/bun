@@ -7615,6 +7615,11 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionFlushPendingMessages, (JSGlobalObject * globa
 void Process::schedulePendingMessages(Zig::GlobalObject* global)
 {
     m_nextReadIsFlush = JSC::callRemovable<Bun::Feature::Ipc, JSC::RemovedFeatureStub::ReturnDefault, Bun__isProcessIPCReadOverdue>(global, Bun::hasCompiledModules());
+    if (m_nextReadIsFlush) {
+        wrapped().scriptExecutionContext()->postTaskAfterYield([](ScriptExecutionContext& context) {
+            defaultGlobalObject(context.globalObject())->processObject()->m_nextReadIsFlush = false;
+        });
+    }
     if ((m_pendingMessages.isEmpty() && m_heldChannelMessages.isEmpty()) || wrapped().didRemoveAllNewListeners)
         return;
     queueNextTick(global, JSFunction::create(vm(), global, 0, String(), jsFunctionFlushPendingMessages, ImplementationVisibility::Private), JSValue());

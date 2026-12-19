@@ -135,7 +135,7 @@ class Process : public WebCore::JSEventEmitter {
     WTF::Deque<HeldChannelValue> m_pendingMessages;
     // Held messages are flushed with the pending ones, but one a task. Counts those tasks and the one after them.
     size_t m_tasksLeftInFlush = 0;
-    // Node.js may have had the messages of the next read pending when the listener was added.
+    // Node.js may have had the messages of the next poll pending when the listener was added.
     bool m_nextReadIsFlush = false;
 
     // process.stdout (0) and process.stderr (1) with the `write` each had when built, and the cached own slot.

@@ -40,6 +40,7 @@ export const emitHandleIPCMessage = b.fn({
 export const duplicateSocket = b.fn({ args: { handle: b.any }, returns: b.f64, capability: "js" });
 
 export const isRunningImmediates = b.fn({ returns: b.bool });
+export const countPolls = b.fn({ returns: b.f64 });
 
 /** `process.send()` */
 export const send = b.fn({

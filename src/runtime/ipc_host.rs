@@ -520,6 +520,11 @@ pub(crate) fn global_object_connected_ipc(global: &JSGlobalObject) -> bool {
     global.bun_vm().pending_ipc.get().is_some()
 }
 
+pub(crate) fn count_polls() -> f64 {
+    let vm = bun_jsc::virtual_machine::VirtualMachine::get();
+    vm.uws_loop().iteration_number() as f64
+}
+
 pub(crate) fn is_running_immediates() -> bool {
     let vm = bun_jsc::virtual_machine::VirtualMachine::get();
     vm.event_loop().is_running_immediates.get()

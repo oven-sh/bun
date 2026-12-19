@@ -302,9 +302,14 @@ fn teardown(vm: &VirtualMachine, function: &Strong) {
                     timeout.saturating_add(GRACE_MS),
                 );
             }
+            // The first turn runs even if the time is over before it. The limit ends what the file left behind there, which
+            // would go on in the next file otherwise.
+            let mut has_run_turn = false;
             let waited = vm.event_loop().wait_at_top_level(|| {
+                let is_before_first_turn = !core::mem::replace(&mut has_run_turn, true);
                 promise.status() != js_promise::Status::Pending
                     || (timeout != 0
+                        && !is_before_first_turn
                         && Timespec::now(TimespecMockMode::ForceRealTime).greater(&deadline))
             });
             let has_ended_turn =

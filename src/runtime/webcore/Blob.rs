@@ -1338,7 +1338,7 @@ impl BlobExt for Blob {
 
         let blob =
             self.get_slice_from(global_this, relative_start, relative_end, blob_content_type);
-        if (relative_start > 0 || is_negative(start) || end.is_number())
+        if (relative_start > 0 || end.is_number())
             && let Some(slice) = blob.as_class_ref::<Blob>()
             && slice.needs_to_read_file()
         {

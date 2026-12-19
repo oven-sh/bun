@@ -1180,6 +1180,44 @@ describe("bundler", () => {
     run: { stdout: "123" },
   });
 
+  describe.concurrent("tsconfig/NonRelativePaths", () => {
+    const paths = { "@/*": ["lib/*", "./fallback/*"], "~/*": ["*"] };
+    const chain = (base: object, middle: object, derived: object) => ({
+      "tsconfig.json": { extends: "./config/middle.json", ...options(derived) },
+      "config/middle.json": { extends: "./base.json", ...options(middle) },
+      "config/base.json": options(base),
+    });
+
+    test.each([
+      ["a base", { baseUrl: "../src" }, {}, { paths }],
+      ["a file that extends them", { paths }, {}, { baseUrl: "src" }],
+      ["the nearest of two bases", { baseUrl: "." }, { baseUrl: "../src" }, { paths }],
+    ])("start at the baseUrl of %s", async (_, base, middle, derived) => {
+      const files = {
+        "entry.ts": `import "@/a"; import "~/b";`,
+        "src/lib/a.ts": `console.log("a");`,
+        "src/b.ts": `console.log("b");`,
+        ...chain(base, middle, derived),
+      };
+      expect(await expectOutput(files, ["a", "b"])).toEqual([]);
+    });
+
+    test("are skipped if no file has a baseUrl", async () => {
+      const files = {
+        "entry.ts": `import "@/a";`,
+        "config/lib/a.ts": `console.log("lib");`,
+        "config/fallback/a.ts": `console.log("fallback");`,
+        ...chain({}, { paths }, {}),
+      };
+      using dir = createProject(files);
+      expect(await bun(dir, "build", "./entry.ts", "--minify")).toEqual({
+        stdout: `console.log("fallback");\n`,
+        stderr: expect.stringMatching(/warn: Non-relative path "lib\/\*" is not allowed.*\s+at .*middle\.json:1:/),
+        exitCode: 0,
+      });
+    });
+  });
+
   describe.concurrent("tsconfig/Extends", () => {
     test.each([
       [["./base.json"], { baseUrl: "." }],

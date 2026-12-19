@@ -322,6 +322,31 @@ fn first_of_repeated_option_keys_wins() {
 
 #[test]
 #[cfg_attr(miri, ignore)]
+fn paths_start_at_base_url_of_another_file() {
+    let host = create_host(
+        r#"
+        /configs/url.json {"compilerOptions": {"baseUrl": "../src"}}
+        /configs/paths.json {"compilerOptions": {"paths": {"a": ["bare", "./relative"]}}}
+        /inherits-url.json {"extends": "./configs/url.json", "compilerOptions": {"paths": {"a": ["bare", "./relative"]}}}
+        /inherits-paths.json {"extends": "./configs/paths.json", "compilerOptions": {"baseUrl": "src"}}
+        /no-url.json {"extends": "./configs/paths.json"}
+        "#,
+    );
+    let cases = [
+        ["/inherits-url.json", "/src/bare /src/relative"],
+        ["/inherits-paths.json", "/src/bare /src/relative"],
+        ["/no-url.json", "/configs/relative"],
+    ];
+    for [config, expected] in cases {
+        with_resolver(&host, &with_override(config), |resolver| {
+            let paths = resolver.enclosing_code_config(b"/app").unwrap().paths;
+            assert_eq!(text(&bstr::join(" ", paths[0].1)), expected, "{config}");
+        });
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
 fn bare_substitution_needs_base_url() {
     let cases = [
         ("", "", "relative/*"),

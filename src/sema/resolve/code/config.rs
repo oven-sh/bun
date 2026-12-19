@@ -245,6 +245,7 @@ impl JsxFields {
 struct ParsedConfig {
     extends: Option<Vec<u8>>,
     base_url: Option<Vec<u8>>,
+    states_base_url: bool,
     paths: Option<Paths>,
     paths_directory: Vec<u8>,
     jsx: JsxFields,
@@ -267,7 +268,6 @@ impl ParsedConfig {
             };
         };
         let written_base_url = string_entry(options, b"baseUrl");
-        let has_base_url = written_base_url.is_some();
         let base_url = written_base_url
             .map(|text| replace_config_dir(text, config_dir))
             .filter(|text| !text.is_empty())
@@ -275,9 +275,10 @@ impl ParsedConfig {
         let paths = get_first(options, b"paths").and_then(Json::as_object);
         ParsedConfig {
             extends,
-            paths: paths.map(|entries| parse_paths(entries, config_dir, has_base_url)),
-            paths_directory: base_url.clone().unwrap_or_else(|| config_dir.to_vec()),
+            paths: paths.map(|entries| parse_paths(entries, config_dir)),
+            paths_directory: config_dir.to_vec(),
             base_url,
+            states_base_url: written_base_url.is_some(),
             jsx: JsxFields::parse(options),
             emits_decorator_metadata: bool_entry(options, b"emitDecoratorMetadata"),
             experimental_decorators: bool_entry(options, b"experimentalDecorators"),
@@ -289,6 +290,7 @@ impl ParsedConfig {
     fn inherit(&mut self, parent: ParsedConfig) {
         self.extends = parent.extends;
         self.base_url = self.base_url.take().or(parent.base_url);
+        self.states_base_url |= parent.states_base_url;
         if self.paths.is_none() {
             self.paths = parent.paths;
             self.paths_directory = parent.paths_directory;
@@ -302,6 +304,18 @@ impl ParsedConfig {
             .or(parent.experimental_decorators);
         let use_define = parent.use_define_for_class_fields;
         self.use_define_for_class_fields = self.use_define_for_class_fields.or(use_define);
+    }
+
+    fn apply_base_url_to_paths(&mut self) {
+        if let Some(base_url) = &self.base_url {
+            self.paths_directory.clone_from(base_url);
+        }
+        if let (Some(paths), false) = (&mut self.paths, self.states_base_url) {
+            paths.retain_mut(|(_, substitutions)| {
+                substitutions.retain(|text| is_relative_or_rooted(text));
+                !substitutions.is_empty()
+            });
+        }
     }
 }
 
@@ -495,6 +509,7 @@ impl<'h> Resolver<'h> {
             config_count += 1;
             merged.inherit(parent);
         }
+        merged.apply_base_url_to_paths();
         Some(merged)
     }
 
@@ -580,7 +595,7 @@ fn split_members(text: &[u8]) -> Option<Vec<Vec<u8>>> {
     (!members.is_empty()).then_some(members)
 }
 
-fn parse_paths(entries: &[(Vec<u8>, Json)], config_dir: &[u8], has_base_url: bool) -> Paths {
+fn parse_paths(entries: &[(Vec<u8>, Json)], config_dir: &[u8]) -> Paths {
     let mut paths = Paths::new();
     for (key, value) in entries.iter().filter(|entry| is_valid_pattern(&entry.0)) {
         let Some(items) = value.as_array() else {
@@ -590,7 +605,7 @@ fn parse_paths(entries: &[(Vec<u8>, Json)], config_dir: &[u8], has_base_url: boo
             .iter()
             .filter_map(Json::as_str)
             .map(|text| replace_config_dir(text, config_dir))
-            .filter(|text| is_valid_pattern(text) && (has_base_url || is_relative_or_rooted(text)))
+            .filter(|text| is_valid_pattern(text))
             .collect();
         if substitutions.is_empty() {
             continue;

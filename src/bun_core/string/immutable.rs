@@ -546,6 +546,12 @@ pub fn last_index_of(self_: &[u8], str: &[u8]) -> Option<usize> {
     highway::memrmem(self_, str)
 }
 
+/// [`index_of`] over UTF-16 code units. `Some(0)` for an empty `needle`.
+#[inline]
+pub fn index_of_utf16(haystack: &[u16], needle: &[u16]) -> Option<usize> {
+    highway::memmem16(haystack, needle)
+}
+
 /// [`last_index_of`] over UTF-16 code units.
 #[inline]
 pub fn last_index_of_utf16(haystack: &[u16], needle: &[u16]) -> Option<usize> {

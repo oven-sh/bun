@@ -1430,6 +1430,13 @@ describe("expect()", () => {
     }).toThrow();
 
     expect(() => {
+      throw new Error("a\ufffdb");
+    }).not.toThrow("\ud800");
+    expect(() => {
+      throw new Error("\ud800\udc00");
+    }).toThrow("\ud800");
+
+    expect(() => {
       throw new Error("foo");
     }).toThrow(/oo/);
 
@@ -3068,6 +3075,9 @@ describe("expect()", () => {
     ["emoji: 😃", "😃"],
     ["😄", "😄"],
     ["", ""],
+    // UTF-16 code units, like String.prototype.includes
+    ["a\ud800b", "\ud800"],
+    ["\ud800\udc00", "\ud800"],
     [[1, 2, 3], 1],
     // toContain uses === like Jest (Array.prototype.indexOf), so -0 and +0 match.
     [[-0], 0],
@@ -3112,6 +3122,9 @@ describe("expect()", () => {
     [new String("hello"), "llo"],
     [new String("hello"), ""],
     ["emoji: 😃", "😄"],
+    ["a\ufffdb", "\ud800"],
+    ["a\ud800b", "\ufffd"],
+    ["a\udc00b", "\ud800"],
     [[1, 2, 3], -1],
     // toContain uses === like Jest (Array.prototype.indexOf), so NaN never matches.
     [[NaN], NaN],
@@ -3144,6 +3157,8 @@ describe("expect()", () => {
     ["emoji: 😃", "😃"],
     ["😄", "😄"],
     [new String("😄"), "😄"],
+    ["a\ud800b", "\ud800"],
+    ["a\udc00b", "\udc00"],
     [[1, 2, 3], 1],
     [[{ a: 1 }, { b: 2 }, { c: 3 }], { c: 3 }],
     [[{}], {}],
@@ -3201,6 +3216,10 @@ describe("expect()", () => {
     ["😄", new String("😄")],
     ["1", new String("1")],
     ["emoji: 😃", "😄"],
+    ["a\ufffdb", "\ud800"],
+    // The pair is one code point.
+    ["\ud800\udc00", "\ud800"],
+    ["\ud800\udc00", "\udc00"],
     [[1, 2, 3], -1],
     [[{ a: 1 }, { b: 2 }, { c: 3 }], { c: 1 }],
     [[], {}],

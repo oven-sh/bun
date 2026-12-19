@@ -1,0 +1,75 @@
+---
+title: Add LogBrew to a Bun app
+sidebarTitle: LogBrew with Bun
+mode: center
+---
+
+[LogBrew](https://logbrew.co) is an observability platform for error monitoring, logs, traces, metrics, and product analytics. Its Node.js SDK, `@logbrew/node`, runs in Bun to capture errors, structured logs, and process crashes.
+
+Create a project at [logbrew.co](https://logbrew.co) and copy a server ingest key before you follow this guide.
+
+---
+
+First, install `@logbrew/sdk` and `@logbrew/node`.
+
+```sh terminal icon="terminal"
+bun add @logbrew/sdk @logbrew/node
+```
+
+---
+
+Create a preload file that initializes the client and registers process crash capture. `createLogBrewNodeClient()` reads `LOGBREW_SERVER_API_KEY`, `LOGBREW_SERVICE_NAME`, `LOGBREW_ENVIRONMENT`, and `LOGBREW_RELEASE` from your environment.
+
+```ts logbrew.ts icon="/icons/typescript.svg"
+import {
+  createLogBrewNodeClient,
+  installLogBrewProcessErrorCapture,
+} from "@logbrew/node";
+
+export const logbrew = createLogBrewNodeClient({
+  serverApiKey: process.env.LOGBREW_SERVER_API_KEY,
+});
+
+installLogBrewProcessErrorCapture({ client: logbrew });
+```
+
+---
+
+Start your app with [`--preload`](/runtime) so LogBrew registers before Bun evaluates your app's modules.
+
+```sh terminal icon="terminal"
+LOGBREW_SERVER_API_KEY="<your-ingest-key>" bun --preload ./logbrew.ts index.ts
+```
+
+---
+
+Verify delivery by recording a log and an issue, then flushing the queue:
+
+```ts index.ts icon="/icons/typescript.svg"
+import { logbrew } from "./logbrew";
+
+logbrew.log("log_bun_001", new Date().toISOString(), {
+  message: "server started on bun",
+  level: "info",
+  logger: "app",
+});
+
+try {
+  throw new ReferenceError("foo is not defined");
+} catch (error) {
+  const err = error instanceof Error ? error : new Error(String(error));
+  logbrew.issue("err_bun_001", new Date().toISOString(), {
+    title: `${err.name}: ${err.message}`,
+    message: err.message,
+    level: "error",
+  });
+}
+
+await logbrew.flush();
+```
+
+Open your project in [logbrew.co](https://logbrew.co) or run `logbrew issues` in the CLI to read the event back.
+
+---
+
+For HTTP handlers, Pino logging, and OpenTelemetry OTLP ingestion, see the [LogBrew Node.js documentation](https://github.com/LogBrewCo/sdk/tree/main/js/logbrew-node) and the [OpenTelemetry guide](https://docs.logbrew.co/guides/opentelemetry).

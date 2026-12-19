@@ -4803,6 +4803,28 @@ impl NodeFS {
         })
     }
 
+    /// A device has no size, so its copy is an empty file, as in libuv.
+    #[cfg(unix)]
+    fn copy_device(
+        dest: &ZStr,
+        mode: Mode,
+        copy_mode: constants::Copyfile,
+    ) -> Maybe<ret::CopyFile> {
+        if copy_mode.is_force_clone() {
+            return Err(sys::Error::from_code(E::ENOTSUP, sys::Tag::copyfile));
+        }
+        let exclusive = if copy_mode.shouldnt_overwrite() {
+            sys::O::EXCL
+        } else {
+            0
+        };
+        let dest = sys::open(dest, sys::O::CREAT | sys::O::WRONLY | exclusive, mode)?;
+        let dest = sys::File::from_fd(dest);
+        sys::ftruncate(dest.fd(), 0)?;
+        let _ = sys::fchmod(dest.fd(), mode);
+        Ok(())
+    }
+
     /// https://github.com/libuv/libuv/pull/2233
     /// https://github.com/pnpm/pnpm/issues/2761
     /// https://github.com/libuv/libuv/pull/2578
@@ -4830,6 +4852,12 @@ impl NodeFS {
                     Err(err) => return Err(err.with_path(src)),
                 };
 
+                if is_device(stat_.st_mode as Mode) {
+                    // A device that can't be read has no copy. A serial port must not block, nor a tty become ours.
+                    let flags = sys::O::RDONLY | sys::O::NONBLOCK | sys::O::NOCTTY;
+                    drop(sys::File::from_fd(sys::open(src, flags, 0)?));
+                    return Self::copy_device(dest, stat_.st_mode as Mode, args.mode);
+                }
                 if !sys::S::ISREG(stat_.st_mode as u32) {
                     return Err(sys::Error {
                         errno: SystemErrno::ENOTSUP as _,
@@ -4924,6 +4952,9 @@ impl NodeFS {
                 Ok(result) => result,
                 Err(err) => return Err(err),
             };
+            if is_device(stat_.st_mode as Mode) {
+                return Self::copy_device(dest, stat_.st_mode as Mode, args.mode);
+            }
             if !sys::S::ISREG(stat_.st_mode as u32) {
                 return Err(sys::Error {
                     errno: SystemErrno::EOPNOTSUPP as _,
@@ -5017,6 +5048,9 @@ impl NodeFS {
 
             let stat_ = sys::fstat(src_fd)?;
 
+            if is_device(stat_.st_mode as Mode) {
+                return Self::copy_device(dest, stat_.st_mode as Mode, args.mode);
+            }
             if !sys::S::ISREG(stat_.st_mode as u32) {
                 return Err(sys::Error {
                     errno: SystemErrno::ENOTSUP as _,
@@ -8434,6 +8468,11 @@ fn dt_delete_file(parent: &sys::Dir, name: &ZStr) -> Result<(), E> {
 #[inline]
 fn dt_delete_dir(parent: &sys::Dir, name: &ZStr) -> Result<(), E> {
     sys::rmdirat(parent.fd, name).map_err(|err| err.get_errno())
+}
+
+#[cfg(unix)]
+fn is_device(mode: Mode) -> bool {
+    sys::S::ISCHR(mode) || sys::S::ISBLK(mode)
 }
 
 /// A copy's destination, opened without `O_TRUNC`: cut to what was written however the copy ends.

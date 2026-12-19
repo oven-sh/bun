@@ -151,6 +151,48 @@ console.log(run());
   };
 }
 
+// `{ ...record }` keeps the layouts of `record` where it holds only literals, and the build lists them for each copy, as a type. Each function here copies a pair that no other type names.
+// The threads that looked for the copies once made those types themselves, all in the one table of the build: a build on two threads or more ended with `panic: abort() called`,
+// with `Segmentation fault`, or not at all (#51275). The method laid on a second prototype makes the build unite two sets of layouts when the copies are listed, which is where it aborted.
+function writeCopiesOfRecords() {
+  const files: Record<string, string> = {};
+  const imports: string[] = [];
+  const calls: string[] = [];
+  for (let module = 0; module < 12; module++) {
+    const functions: string[] = [];
+    for (let index = 0; index < 50; index++) {
+      const id = `${module}_${index}`;
+      functions.push(`export function copy${id}(flag) {
+  const record = flag ? { a${id}: 1, b${id}: "x" } : { c${id}: 2, d${id}: true };
+  const copied = { ...record };
+  return Object.keys(copied).length;
+}`);
+      calls.push(`count += m${module}.copy${id}(flag);`);
+    }
+    files[`m${module}.mjs`] = functions.join("\n") + "\n";
+    imports.push(`import * as m${module} from "./m${module}.mjs";`);
+  }
+  files["entry.mjs"] = `${imports.join("\n")}
+const flag = process.argv.length > 2;
+let count = 0;
+${calls.join("\n")}
+// A pair of literals that is a type before the copies are listed.
+function pair(flag) {
+  return flag ? { first1: 1, first2: "x" } : { second1: 2, second2: true };
+}
+class Mixin {
+  constructor() { this.name = "mixin"; }
+  hello() { return "hello " + this.name; }
+}
+class Subject {
+  constructor() { this.name = "subject"; this.size = 1; }
+}
+Subject.prototype.hello = Mixin.prototype.hello;
+console.log(count, Object.keys(pair(flag)).length, new Mixin().hello(), new Subject().hello());
+`;
+  return files;
+}
+
 describe.skipIf(!!unsupported)("compile/aot/builds-on-one-thread-and-on-several-give-the-same-bytes", () => {
   const folder = String(tempDir("aot-same-bytes-by-threads", sources));
   const folderOfNamedTypes = String(tempDir("aot-same-bytes-by-threads-named-types", sourcesOfNamedTypes));
@@ -165,6 +207,7 @@ describe.skipIf(!!unsupported)("compile/aot/builds-on-one-thread-and-on-several-
   );
   const folderOfVariances = String(tempDir("aot-same-bytes-by-threads-variances", writeRingOfVariances()));
   const folderOfComparators = String(tempDir("aot-same-bytes-by-threads-comparators", writeComparators()));
+  const folderOfCopies = String(tempDir("aot-same-bytes-by-threads-copies", writeCopiesOfRecords()));
   afterAll(() => {
     for (const each of [
       folder,
@@ -174,6 +217,7 @@ describe.skipIf(!!unsupported)("compile/aot/builds-on-one-thread-and-on-several-
       folderOfOwnAlias,
       folderOfVariances,
       folderOfComparators,
+      folderOfCopies,
     ])
       rmSync(each, { recursive: true, force: true });
   });
@@ -271,6 +315,26 @@ describe.skipIf(!!unsupported)("compile/aot/builds-on-one-thread-and-on-several-
     await slot(async () => {
       const hashes = await hashBuilds(folderOfComparators, "./entry.js", [1, 8]);
       expect(hashes[1]).toBe(hashes[0]);
+    });
+  }, 600_000);
+
+  test("builds of 600 functions that each copy a record of their own are equal on one thread and on many", async () => {
+    await slot(async () => {
+      const hashes = await hashBuilds(folderOfCopies, "./entry.mjs", [1, 2, 4, 8]);
+      expect(hashes).toEqual(hashes.map(() => hashes[0]));
+      const executable = join(folderOfCopies, isWindows ? "copies.exe" : "copies");
+      built(
+        await spawned(
+          [bunExe(), "build", "--compile", "--aot", "--aot-threads=8", "./entry.mjs", "--outfile", executable],
+          folderOfCopies,
+          bunEnv,
+        ),
+      );
+      const run = await spawned([executable], folderOfCopies, bunEnv);
+      expect({ stdout: run.stdout, exitCode: run.exitCode }).toEqual({
+        stdout: "1200 2 hello mixin hello subject\n",
+        exitCode: 0,
+      });
     });
   }, 600_000);
 

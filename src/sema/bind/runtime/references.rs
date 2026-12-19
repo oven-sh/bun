@@ -126,6 +126,14 @@ pub(super) fn compute_references(input: &mut RuntimeInput<'_, '_>, scopes: &Runt
     };
     let mut named = references.ident_bindings.iter();
     bound.runtime.may_name_own_path = import_meta.is_some() || named.any(names_own_path);
+    let names_exports_or_module = |&(_, binding): &(ExprId, Binding)| {
+        matches!(
+            binding,
+            Binding::CommonJs(CommonJsVariable::Exports | CommonJsVariable::Module)
+        )
+    };
+    let mut named = references.ident_bindings.iter();
+    bound.runtime.names_exports_or_module = named.any(names_exports_or_module);
     bound.runtime.references = references;
     exported_block_bindings.record(&mut bound.runtime.declarations);
     bound.runtime.depends_on_sloppy_mode |= has_sloppy_eval;

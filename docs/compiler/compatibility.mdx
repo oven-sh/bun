@@ -373,6 +373,10 @@ The two files usually export the same things. If they don't, put `"main"` first:
 bun compile ./app.ts --main-fields main --main-fields module
 ```
 
+Some `"module"` files also store to `exports` or `module.exports`, which throws a `ReferenceError` when `bun run` loads that file. In an executable, if the file has an `export` or a top-level `await`, then `exports.name = value` is an export of that module. The name is on the module's namespace from the start, and its value is `undefined` until the store runs, also when it never runs. Importers see a store that runs later. In such a file, `typeof exports` is `"undefined"`, so the build removes a store behind a `typeof exports` or `typeof module` check, and its name isn't an export. `exports` and `module` never refer to a global variable of that name. You can't import a name that is only stored through the object as a whole, as in `Object.assign(exports, values)` or `exports[key] = value`, and `bun compile` warns with `TS100107`. Write the name out as `exports.name = value` or `export` it. For a package, put `"main"` first as above, or call `require()` on it.
+
+`--no-aot` differs in two ways. In a TypeScript file, `typeof exports` is `"object"`, so a store behind that check runs and its name is an export. And `import * as`, `await import()` and `require()` see the names stored through the object as a whole, with no `TS100107`.
+
 ### `"sideEffects": false`
 
 This field tells bundlers that they can drop the package's files when nothing uses their exports. `bun run` ignores the field. `bun compile` follows it, for your own `package.json` too.

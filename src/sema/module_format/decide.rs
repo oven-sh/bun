@@ -28,7 +28,7 @@ pub(crate) fn find_marked_format(text: &[u8]) -> Option<ModuleFormat> {
     })
 }
 
-pub(crate) fn find_format_by_syntax(hir: &File<'_>) -> Option<ModuleFormat> {
+pub fn find_format_by_syntax(hir: &File<'_>) -> Option<ModuleFormat> {
     if let Some(format) = find_marked_format(&hir.text) {
         return Some(format);
     }

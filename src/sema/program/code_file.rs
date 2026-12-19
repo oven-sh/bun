@@ -491,6 +491,7 @@ fn analyze<'s, 'r>(
 #[derive(Default)]
 struct ChangesMade {
     has_settled_evals: bool,
+    has_exported_stored_names: bool,
     copies: CopiesMade,
 }
 
@@ -508,6 +509,7 @@ struct ChangesOfHost<'c, 'a, 's, 'r> {
     made: &'c mut ChangesMade,
     context: &'c CodeLoadContext<'a, 's, 'r>,
     arena: &'s Arena,
+    path: &'c [u8],
     payload: &'c mut Option<HostPayload>,
 }
 
@@ -525,6 +527,21 @@ impl<'s> ChangesOfHost<'_, '_, 's, '_> {
         }
         hir.settled_evals = ArenaFew::from_iter_in(settled.into_iter(), self.arena);
         true
+    }
+
+    fn export_stored_names(
+        &mut self,
+        hir: &mut hir::File<'s>,
+        bound: &Bound<'s>,
+        decisions: &Decisions<'s>,
+    ) -> bool {
+        if std::mem::replace(&mut self.made.has_exported_stored_names, true) {
+            return false;
+        }
+        let CodeLoadContext { host, atoms, .. } = self.context;
+        let (arena, path) = (self.arena, self.path);
+        host.export_stored_names(arena, atoms, path, hir, bound, decisions, self.payload)
+            == TreeChange::Changed
     }
 
     fn declare_constants(&mut self, hir: &mut hir::File<'s>, bound: &Bound<'s>) -> bool {
@@ -564,7 +581,8 @@ impl<'s> TreeChanges<'s> for ChangesOfHost<'_, '_, 's, '_> {
         bound: &Bound<'s>,
         decisions: &Decisions<'s>,
     ) -> bool {
-        if self.settle_evals(hir, bound) {
+        // Either leaves `bound` and `decisions` stale.
+        if self.settle_evals(hir, bound) || self.export_stored_names(hir, bound, decisions) {
             return true;
         }
         let has_declared = self.declare_constants(hir, bound);
@@ -610,6 +628,7 @@ fn analyze_with_host<'s>(
                     made: &mut changes_made,
                     context,
                     arena,
+                    path,
                     payload: &mut tree.payload,
                 };
                 let hir = &mut tree.hir;
@@ -678,6 +697,7 @@ fn analyze_with_host<'s>(
             made: &mut changes_made,
             context,
             arena,
+            path,
             payload: &mut tree.payload,
         };
         if changes.change_folded_tree(&mut tree.hir, &bound, &analysis.decisions) {

@@ -133,6 +133,7 @@ define_tables! {
             writes_import_meta_path: bool,
             may_name_own_require: bool,
             may_name_own_path: bool,
+            names_exports_or_module: bool,
             may_require_get_members: std::sync::OnceLock<bool>,
             lets_made_requires_out_of_sight: std::sync::OnceLock<bool>,
             redeclared_own_require: std::sync::OnceLock<Option<SymbolId>>,

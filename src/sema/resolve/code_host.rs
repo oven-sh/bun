@@ -372,6 +372,20 @@ pub trait CodeHost: Host {
         TreeChange::Unchanged
     }
 
+    /// Makes exports of the names that an ES module stores in the free `exports` and `module.exports`. Asked once for a tree, before `copy_factories`.
+    fn export_stored_names<'s>(
+        &self,
+        _arena: &'s Arena,
+        _atoms: &Interner<'s>,
+        _path: &[u8],
+        _hir: &mut File<'s>,
+        _bound: &Bound<'s>,
+        _decisions: &Decisions<'s>,
+        _payload: &mut Option<HostPayload>,
+    ) -> TreeChange {
+        TreeChange::Unchanged
+    }
+
     /// Writes the copies of factories into a tree. See `hir::CopiedFactory`.
     fn copy_factories<'s>(
         &self,

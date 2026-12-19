@@ -23,6 +23,10 @@ impl<'s> Folder<'_, 's> {
         }
         match kind {
             ExprKind::Unary { op, operand } => {
+                if op == UnOp::Typeof && self.is_undeclared_in_executable(operand) {
+                    self.mark_folded_by_build_alone(operand);
+                    return Folded::constant(Constant::String(known::undefined));
+                }
                 let folded = self.fold_unary(op, operand);
                 if op == UnOp::Typeof && matches!(folded.value, Value::Unknown) {
                     self.conditions.insert(e, true);

@@ -735,6 +735,102 @@ const UNDECIDED_LOADER_VALUES: &[DeadCalls] = &[
     ),
 ];
 
+const NAMES_UNDECLARED_IN_EXECUTABLE: &[DeadCalls] = &[
+    (
+        "a.js",
+        r#"typeof exports === "undefined" ? a() : b(); export {};"#,
+        &["b"],
+        &["a"],
+    ),
+    (
+        "a.js",
+        r#"typeof module === "undefined" ? a() : b(); export const x = 1;"#,
+        &["b"],
+        &["a"],
+    ),
+    (
+        "a.js",
+        r#"typeof exports === "object" ? a() : b(); await 0;"#,
+        &["a"],
+        &["b"],
+    ),
+    (
+        "a.js",
+        r#"typeof exports === "object" && typeof module !== "undefined" ? a() : b(); export {};"#,
+        &["a"],
+        &["b"],
+    ),
+    (
+        "a.js",
+        r#"exports = 1; typeof module === "undefined" ? a() : b(); export {};"#,
+        &["b"],
+        &["a"],
+    ),
+    (
+        "a.ts",
+        r#"typeof (exports as any) === "undefined" ? a() : b(); export {};"#,
+        &["b"],
+        &["a"],
+    ),
+    (
+        "a.ts",
+        r#"export interface A {} typeof exports === "undefined" ? a() : b();"#,
+        &["b"],
+        &["a"],
+    ),
+];
+
+const NAMES_UNDECIDED_IN_EXECUTABLE: &[DeadCalls] = &[
+    (
+        "a.js",
+        r#"import { x } from "./x"; typeof exports === "undefined" ? a() : b(); x;"#,
+        &[],
+        &["a", "b"],
+    ),
+    (
+        "a.js",
+        r#"typeof module === "undefined" ? a() : b(); import.meta;"#,
+        &[],
+        &["a", "b"],
+    ),
+    (
+        "a.js",
+        r#"exports = 1; typeof exports === "undefined" ? a() : b(); export {};"#,
+        &[],
+        &["a", "b"],
+    ),
+    (
+        "a.js",
+        r#"[module] = x; typeof module === "undefined" ? a() : b(); export {};"#,
+        &[],
+        &["a", "b"],
+    ),
+    (
+        "a.js",
+        r#"eval(s); typeof module === "undefined" ? a() : b(); export {};"#,
+        &[],
+        &["a", "b"],
+    ),
+    (
+        "a.js",
+        r#"var exports = x; typeof exports === "undefined" ? a() : b(); export {};"#,
+        &[],
+        &["a", "b"],
+    ),
+    (
+        "a.js",
+        r#"function g(module) { typeof module === "undefined" ? a() : b(); } export {};"#,
+        &[],
+        &["a", "b"],
+    ),
+    (
+        "a.js",
+        r#"typeof exports.a === "undefined" ? a() : b(); export {};"#,
+        &[],
+        &["a", "b"],
+    ),
+];
+
 const STATEMENTS_REMOVED_WITH_LOADER_VALUES: &[DeadCalls] = &[
     ("a.js", "{ /* @__PURE__ */ a(typeof module); }", &["a"], &[]),
     ("a.js", "/* @__PURE__ */ a(this);", &["a"], &[]),
@@ -1193,6 +1289,18 @@ fn is_row_value(s: &Analyzed<'_>, row: &Row, found: FoldedValue) -> bool {
 fn folded(path: &str, text: &str, fold: Fold<'_>, test: impl for<'s> FnOnce(&Analyzed<'s>) + Send) {
     with_workspace(|w| {
         let inputs = w.fold_inputs(&fold);
+        test(&w.analyze(&Source::new(path, text), &inputs));
+    });
+}
+
+fn folded_in_executable(
+    path: &str,
+    text: &str,
+    fold: Fold<'_>,
+    test: impl for<'s> FnOnce(&Analyzed<'s>) + Send,
+) {
+    with_workspace(|w| {
+        let inputs = w.fold_inputs(&fold).for_program_built_as_executable();
         test(&w.analyze(&Source::new(path, text), &inputs));
     });
 }
@@ -1855,6 +1963,38 @@ fn tests_of_loader_values() {
             assert!(s.analysis.decisions.is_truthy_without_effects(name));
             assert_eq!(constant(s, name), FoldedValue::Unknown);
         }
+    });
+}
+
+#[test]
+fn executable_folds_typeof_of_names_an_es_module_lacks() {
+    for &(path, text, dead, alive) in NAMES_UNDECLARED_IN_EXECUTABLE {
+        // A define reaches neither name.
+        for fold in [Fold::NONE, FILE_NAMES] {
+            folded_in_executable(path, text, fold, |s| {
+                assert_dead_calls(s, text, dead, alive);
+            });
+        }
+        analyzed(path, text, |s| {
+            assert_dead_calls(s, text, &[], &["a", "b"]);
+        });
+    }
+    for &(path, text, dead, alive) in NAMES_UNDECIDED_IN_EXECUTABLE {
+        folded_in_executable(path, text, Fold::NONE, |s| {
+            assert_dead_calls(s, text, dead, alive);
+        });
+    }
+    let text = "v(typeof module, typeof exports); export {};";
+    folded_in_executable("a.js", text, Fold::NONE, |s| {
+        let undefined = FoldedValue::Constant(Constant::String(s.workspace.atom("undefined")));
+        let type_tests = find_exprs(&s.hir, |kind| matches!(kind, ExprKind::Unary { .. }));
+        assert_eq!(type_tests.len(), 2);
+        let decisions = &s.analysis.decisions;
+        for type_test in type_tests {
+            assert_eq!(constant(s, type_test), undefined);
+            assert!(!decisions.is_constant_in_bun_run(&s.hir, type_test));
+        }
+        assert_eq!(s.analysis.module_format, ModuleFormat::Esm);
     });
 }
 

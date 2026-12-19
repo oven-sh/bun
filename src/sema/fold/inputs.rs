@@ -104,6 +104,7 @@ pub struct FoldInputs<'s> {
     pub(super) preserves_unused_imports: bool,
     pub(super) minifies_syntax: bool,
     pub(super) runs_in_place: bool,
+    pub(super) builds_executable: bool,
     pub(super) is_read_left_out_where_unused: Option<fn(&[&[u8]]) -> bool>,
     pub(super) max_string_bytes: usize,
     pub(super) max_pattern_bytes: usize,

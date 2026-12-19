@@ -3,12 +3,15 @@ use crate::atom::{Atom, known};
 use crate::bind::{Binding, Bound, CodeUnit, CommonJsVariable, has_mapped_arguments};
 use crate::hir::{ExprId, ExprKind, File};
 use crate::import_sites::is_free_common_js;
-use crate::module_format::{EsmSyntax, collect_this_of_file, file_esm_syntax};
+use crate::module_format::{
+    EsmSyntax, ModuleFormat, collect_this_of_file, file_esm_syntax, find_format_by_syntax,
+};
 
 const VARIABLE_COUNT: usize = 5;
 
 pub(super) struct LoaderNames {
     esm_syntax: EsmSyntax,
+    is_es_module_by_syntax: bool,
     is_stored: [bool; VARIABLE_COUNT],
     is_stored_out_of_sight: bool,
 }
@@ -25,6 +28,7 @@ impl LoaderNames {
             bound.file_uses_arguments() && has_mapped_arguments(hir, CodeUnit::File);
         LoaderNames {
             esm_syntax: file_esm_syntax(hir),
+            is_es_module_by_syntax: find_format_by_syntax(hir) == Some(ModuleFormat::Esm),
             is_stored,
             is_stored_out_of_sight: names_mapped_arguments
                 || !bound.runtime.eval_scopes().is_empty(),
@@ -69,6 +73,26 @@ impl<'s> Folder<'_, 's> {
             && !names.is_stored_out_of_sight
             && !(is_name_of_commonjs_alone && names.esm_syntax != EsmSyntax::None);
         is_unchanged.then_some(variable)
+    }
+
+    /// In an executable, a file that is an ES module by `export` or top-level `await` has no `module` and no `exports`.
+    pub(super) fn is_undeclared_in_executable(&self, operand: ExprId) -> bool {
+        if !self.inputs.builds_executable {
+            return false;
+        }
+        let e = self.hir.skip_type_assertions(operand);
+        let Binding::CommonJs(variable @ (CommonJsVariable::Module | CommonJsVariable::Exports)) =
+            self.bound.binding(e)
+        else {
+            return false;
+        };
+        if !is_free_common_js(self.hir, self.bound, e, variable) || self.is_replaced_by_define(e) {
+            return false;
+        }
+        let names = self.loader_names();
+        names.is_es_module_by_syntax
+            && !names.is_stored[variable as usize]
+            && !names.is_stored_out_of_sight
     }
 
     fn is_this_of_commonjs_file(&self, e: ExprId) -> bool {

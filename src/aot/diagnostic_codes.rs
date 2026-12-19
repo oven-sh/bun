@@ -71,6 +71,7 @@ diagnostic_codes! {
         FeatureImportedTwice = 100104, Error, "`feature` from \"bun:bundle\" may only be imported once";
         UnknownBundleExport = 100105, Error, "\"bun:bundle\" has no export named \"{0}\"";
         ImportStatementInCommonJs = 100106, Error, "Cannot use import statement with CommonJS-only features";
+        ExportsUsedAsObjectInEsModule = 100107, Warning, "This file is an ES module, and here it uses `exports` or `module` as an object. In a compiled program, names stored through that object aren't exports, so files that import this one don't see them{0}";
         CommonJsBecauseModule = 100112, Note, "This file is CommonJS because '{0}' was used";
         CommonJsBecauseExports = 100108, Note, "This file is CommonJS because '{0}' was used";
         CommonJsBecauseWith = 100110, Note, "This file is CommonJS because a \"with\" statement is used";

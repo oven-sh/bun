@@ -1,7 +1,8 @@
 #![cfg(not(miri))]
 
 use super::*;
-use crate::fold::{FoldInputs, FoldOptions};
+use crate::bind::Binding;
+use crate::fold::{Decisions, FoldInputs, FoldOptions};
 use crate::hir::ImportPhase;
 use crate::hir_from_data::{DataModule, DataModuleTree, DataValue, HostValue, module_from_data};
 use crate::resolve::{
@@ -30,6 +31,8 @@ pub(super) enum HostEvent {
     ParsedCode(Vec<u8>),
     RanMacros { pending_calls: usize },
     TransformedTree(Vec<u8>),
+    ExportedStoredNames(Vec<u8>),
+    CopiedFactories { path: Vec<u8>, names_exports: bool },
     FinishedFile(Vec<u8>),
 }
 
@@ -68,6 +71,7 @@ pub(super) struct StatementsHost {
     pub(super) max_macro_values: usize,
     pub(super) macro_round_count: AtomicUsize,
     pub(super) transformed: &'static [&'static str],
+    pub(super) exports_stored_names: &'static [&'static str],
     pub(super) evaluated_texts: &'static [&'static str],
     pub(super) events: Guarded<Vec<HostEvent>>,
     pub(super) case_sensitivity: CaseSensitivity,
@@ -98,6 +102,7 @@ impl Default for StatementsHost {
             max_macro_values: 0,
             macro_round_count: AtomicUsize::new(0),
             transformed: &[],
+            exports_stored_names: &[],
             evaluated_texts: &[],
             events: Guarded::new(Vec::new()),
             case_sensitivity: CaseSensitivity::Sensitive,
@@ -475,6 +480,48 @@ impl CodeHost for StatementsHost {
             true => TreeChange::Changed,
             false => TreeChange::Unchanged,
         }
+    }
+
+    fn export_stored_names<'s>(
+        &self,
+        _arena: &'s Arena,
+        atoms: &Interner<'s>,
+        path: &[u8],
+        hir: &mut hir::File<'s>,
+        bound: &Bound<'s>,
+        _decisions: &Decisions<'s>,
+        _payload: &mut Option<HostPayload>,
+    ) -> TreeChange {
+        self.record(HostEvent::ExportedStoredNames(path.to_vec()));
+        if !self.lists_path(self.exports_stored_names, path) {
+            return TreeChange::Unchanged;
+        }
+        let local = atoms.intern(b"stored");
+        for &(expression, binding) in bound.ident_bindings() {
+            if matches!(binding, Binding::CommonJs(_)) {
+                hir[expression].kind = ExprKind::Ident(local);
+            }
+        }
+        TreeChange::Changed
+    }
+
+    fn copy_factories<'s>(
+        &self,
+        _arena: &'s Arena,
+        _atoms: &Interner<'s>,
+        _hir: &mut hir::File<'s>,
+        bound: &Bound<'s>,
+        _decisions: &Decisions<'s>,
+        payload: &mut Option<HostPayload>,
+    ) -> TreeChange {
+        let parsed: Option<&ParsePayload> = payload.as_deref().and_then(|it| it.downcast_ref());
+        if let Some(parsed) = parsed {
+            self.record(HostEvent::CopiedFactories {
+                path: parsed.path.clone(),
+                names_exports: bound.names_exports_or_module(),
+            });
+        }
+        TreeChange::Unchanged
     }
 
     fn finish_file(

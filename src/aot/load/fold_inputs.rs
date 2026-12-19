@@ -87,6 +87,7 @@ pub(crate) fn create_application_fold_inputs<'s>(
     atoms: &Interner<'s>,
     platform: Platforms,
     runs_in_place: bool,
+    builds_executable: bool,
 ) -> FoldInputs<'s> {
     let held_in_every_run = match runs_in_place {
         true => Vec::new(),
@@ -108,8 +109,12 @@ pub(crate) fn create_application_fold_inputs<'s>(
         ..*provided
     };
     let inputs = FoldInputs::new(options, arena);
-    match runs_in_place {
+    let inputs = match runs_in_place {
         true => inputs.for_program_that_runs_in_place(),
+        false => inputs,
+    };
+    match builds_executable {
+        true => inputs.for_program_built_as_executable(),
         false => inputs,
     }
 }
@@ -326,6 +331,7 @@ mod tests {
                 sessions.application.arena(),
                 atoms,
                 Platforms::LINUX,
+                false,
                 false,
             ),
             runtime: create_runtime_fold_inputs(
@@ -876,6 +882,7 @@ mod tests {
             &atoms,
             Platforms::LINUX,
             true,
+            false,
         );
         let count_import_sites = |source| analyze(source, &fold, arena, &atoms).import_sites.len();
         for test in [
@@ -915,7 +922,8 @@ mod tests {
             }]),
             ..FoldOptions::default()
         };
-        let fold = create_application_fold_inputs(&provided, arena, &atoms, Platforms::LINUX, true);
+        let fold =
+            create_application_fold_inputs(&provided, arena, &atoms, Platforms::LINUX, true, false);
         let count_import_sites = |source| analyze(source, &fold, arena, &atoms).import_sites.len();
         assert_eq!(
             count_import_sites("if (process.isBun) import('./for-bun');"),
@@ -950,6 +958,7 @@ mod tests {
                 &atoms,
                 Platforms::LINUX,
                 runs_in_place,
+                false,
             );
             let count_import_sites =
                 |source| analyze(source, &fold, arena, &atoms).import_sites.len();
@@ -973,6 +982,31 @@ mod tests {
     }
 
     #[test]
+    fn executable_folds_typeof_of_names_an_es_module_lacks() {
+        let session = Session::new();
+        let (arena, atoms) = (session.arena(), Interner::new_in(&session));
+        let provided = FoldOptions::default();
+        let source = "if (typeof exports !== 'undefined') import('./other'); export {};";
+        for (runs_in_place, builds_executable, sites) in
+            [(false, true, 0), (false, false, 1), (true, false, 1)]
+        {
+            let fold = create_application_fold_inputs(
+                &provided,
+                arena,
+                &atoms,
+                Platforms::LINUX,
+                runs_in_place,
+                builds_executable,
+            );
+            assert_eq!(
+                analyze(source, &fold, arena, &atoms).import_sites.len(),
+                sites,
+                "{runs_in_place} {builds_executable}"
+            );
+        }
+    }
+
+    #[test]
     fn hot_reloading_is_off() {
         let session = Session::new();
         let (arena, atoms) = (session.arena(), Interner::new_in(&session));
@@ -985,7 +1019,8 @@ mod tests {
         };
         for (provided, sites_below_data) in [(FoldOptions::default(), 1), (defined_by_user, 0)] {
             let platform = Platforms::LINUX;
-            let fold = create_application_fold_inputs(&provided, arena, &atoms, platform, false);
+            let fold =
+                create_application_fold_inputs(&provided, arena, &atoms, platform, false, false);
             let count_import_sites =
                 |source| analyze(source, &fold, arena, &atoms).import_sites.len();
             for name in HOT_RELOADING_CALLS {

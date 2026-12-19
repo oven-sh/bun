@@ -712,6 +712,12 @@ impl Bound<'_> {
         self.runtime.may_name_own_path
     }
 
+    /// Whether an identifier of this file is the free `exports` or the free `module`.
+    #[inline]
+    pub fn names_exports_or_module(&self) -> bool {
+        self.runtime.names_exports_or_module
+    }
+
     #[inline]
     pub fn may_name_own_require(&self) -> bool {
         self.runtime.may_name_own_require

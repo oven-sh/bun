@@ -256,6 +256,49 @@ fn changed_tree_is_analyzed_once_more() {
     );
 }
 
+const STORING_FILES: &[(&str, &str)] = &[
+    ("/p/plain.js", "exports.a"),
+    ("/p/module.js", "import \"./plain\"\nexports.a"),
+];
+
+fn stored_name_events(host: &StatementsHost) -> Vec<HostEvent> {
+    let mut events = host.events();
+    events.retain(|event| match event {
+        HostEvent::ExportedStoredNames(_) | HostEvent::CopiedFactories { .. } => true,
+        _ => false,
+    });
+    events
+}
+
+#[test]
+fn stored_names_are_exported_once_before_factories_are_copied() {
+    const ALL: &[&str] = &["/p/plain.js", "/p/module.js"];
+    let cases: [(&[&str], &[&str]); 3] = [(&[], &[]), (ALL, &[]), (ALL, ALL)];
+    for (exports_stored_names, transformed) in cases {
+        for &path in ALL {
+            let host = StatementsHost {
+                exports_stored_names,
+                transformed,
+                ..host_of(STORING_FILES)
+            };
+            let names_exports = exports_stored_names.is_empty();
+            with_context(&host, |context| {
+                let bound = &load(context, path).parse.bound;
+                assert_eq!(bound.names_exports_or_module(), names_exports);
+            });
+            let copied = HostEvent::CopiedFactories {
+                path: path.into(),
+                names_exports,
+            };
+            assert_eq!(
+                stored_name_events(&host),
+                [HostEvent::ExportedStoredNames(path.into()), copied],
+                "{path} {exports_stored_names:?} {transformed:?}"
+            );
+        }
+    }
+}
+
 fn run_on_large_stack(test: impl FnOnce() + Send) {
     std::thread::scope(|scope| {
         let thread = std::thread::Builder::new().stack_size(LARGE_STACK_BYTES);

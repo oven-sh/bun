@@ -18,7 +18,7 @@ use bun_sema::bind::Bound;
 use bun_sema::fold::Decisions;
 use bun_sema::hir::{self, CallId, ExprId, ExprKind, File, NodeData, StmtId, StmtKind};
 use bun_sema::hir_from_data::{DataValue, FOLDER_OF_DATABASE, HostValue};
-use bun_sema::module_format::ModuleFormat;
+use bun_sema::module_format::{ModuleFormat, find_format_by_syntax};
 use bun_sema::program::{HostLoader, HostModuleId};
 use bun_sema::resolve::{
     CaseSensitivity, CodeHost, CodeImportForm, CodeImportKind, CodeParseRequest, CodeRead,
@@ -66,6 +66,7 @@ use crate::load::import_functions;
 use crate::load::import_meta_glob;
 use crate::load::import_phases::{self, Imported};
 use crate::load::is_host_path;
+use crate::load::is_in_node_modules;
 use crate::load::known_evaluations::{self, CodeBeside};
 use crate::load::loaders::{
     BY_NAME, HostLoaderKind, gives_data, host_loader_kind, is_taken_by_written_type,
@@ -93,6 +94,7 @@ use crate::load::sources::{
     FileWithQuery, JSON_PARSE_ERROR_FOR_BLANK_TEXT, ParsedSource, PluginModuleName, SourceKind,
     parsed_source_mut,
 };
+use crate::load::stored_exports;
 use crate::load::test_runner_names;
 use crate::load::text_for_json_parse::is_taken_by_json_parse;
 use crate::load::top_level_constants::declare_constants;
@@ -103,6 +105,10 @@ use crate::statistics::{Stage, StepClock};
 const BUNDLE_MODULE: &[u8] = b"bun:bundle";
 const EMPTY_MODULE: &[u8] = b"export {};";
 const JSON_PARSE_ERROR: &[u8] = b"JSON Parse error: Unable to parse JSON string";
+/// Ends `Code::ExportsUsedAsObjectInEsModule` for a file of a package.
+const MAIN_OF_PACKAGE_INSTEAD: &[u8] =
+    b". To load the \"main\" file of this package instead, pass \
+    `--main-fields main --main-fields module`, or call `require()` on the package";
 const PAGE_NOT_NAMED_AS_ONE: &[u8] = b"export default undefined;\n\
     throw new Error(\"bun test --aot imports an HTML page only from a file that is named as one, like page.html\");\n";
 const EXTENSIONS_OF_ENTRY_POINT_SOURCES: [&[u8]; 7] =
@@ -2404,6 +2410,42 @@ impl CodeHost for LoadHost<'_> {
             true => declare_constants(hir, bound),
             false => TreeChange::Unchanged,
         }
+    }
+
+    fn export_stored_names<'s>(
+        &self,
+        arena: &'s Arena,
+        atoms: &Interner<'s>,
+        path: &[u8],
+        hir: &mut File<'s>,
+        bound: &Bound<'s>,
+        decisions: &Decisions<'s>,
+        payload: &mut Option<HostPayload>,
+    ) -> TreeChange {
+        let options = &self.input.options;
+        let source = parsed_source_mut(payload);
+        // In a test run the names stay free, as where the program runs in place. `bun check --aot` is the build of
+        // an executable that writes none: it gets the exports and the warning that `bun compile` gets.
+        if !options.code.builds_executable
+            || options.load.runs_tests()
+            || source.kind != SourceKind::Program
+            || !bound.names_exports_or_module()
+            || find_format_by_syntax(hir) != Some(ModuleFormat::Esm)
+        {
+            return TreeChange::Unchanged;
+        }
+        let stored = stored_exports::export_stored_names(arena, atoms, hir, bound, decisions);
+        if let Some(range) = stored.object_use {
+            let tail: &[u8] = match is_in_node_modules(path) {
+                true => MAIN_OF_PACKAGE_INSTEAD,
+                false => b"",
+            };
+            let code = Code::ExportsUsedAsObjectInEsModule;
+            source
+                .diagnostics
+                .push(FileDiagnostic::new(code, range, &[tail]));
+        }
+        stored.change
     }
 
     fn copy_factories<'s>(

@@ -60,6 +60,7 @@ pub(crate) fn imports_vitest(path: &[u8], text: &[u8]) -> bool {
         &atoms,
         host_platform(),
         runs_in_place,
+        /* builds_executable */ false,
     );
     let bind_options = BindOptions {
         runtime: Some(RuntimeBindOptions::default()),

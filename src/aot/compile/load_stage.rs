@@ -766,6 +766,7 @@ impl<'a> Build<'a> {
             &atoms,
             self.platform,
             options.aot.runs_in_place || options.load.runs_tests(),
+            options.code.builds_executable && !options.load.runs_tests(),
         );
         let shared = SharedLoadInputs {
             disk: &disk,

@@ -70,6 +70,7 @@ impl<'s> FoldInputs<'s> {
             preserves_unused_imports: options.preserves_unused_imports,
             minifies_syntax: options.minifies_syntax,
             runs_in_place: false,
+            builds_executable: false,
             is_read_left_out_where_unused: options.is_read_left_out_where_unused,
             max_string_bytes: options.max_string_bytes,
             max_pattern_bytes: options.max_pattern_bytes,
@@ -93,6 +94,13 @@ impl<'s> FoldInputs<'s> {
         FoldInputs {
             runs_in_place: true,
             names_in_place: self.names_in_place_for_bun_run,
+            ..self
+        }
+    }
+
+    pub fn for_program_built_as_executable(self) -> FoldInputs<'s> {
+        FoldInputs {
+            builds_executable: true,
             ..self
         }
     }

@@ -2032,7 +2032,7 @@ describe("bundler", () => {
     run: { file: "/out/entry.js", stdout: "true object" },
   });
   // `exports.default` is a property of `module.exports`, as in Node, unless the
-  // module also sets `__esModule`. Then it is the `default`, as with `bun run`.
+  // module also sets `__esModule` and the importer is not an ES module by type.
   itBundled("cjs2esm/SplitDynamicImportOfLiftedCommonJSWithOwnDefault", {
     files: {
       "/entry.js": /* js */ `
@@ -2056,7 +2056,7 @@ describe("bundler", () => {
     files: {
       "/entry.mjs": /* js */ `
         const m = await import("./lib.cjs");
-        console.log(m.default, m.x);
+        console.log(JSON.stringify(m.default), m.x);
       `,
       "/lib.cjs": /* js */ `
         exports.__esModule = true;
@@ -2067,7 +2067,85 @@ describe("bundler", () => {
     outdir: "/out",
     outputPaths: ["/out/entry.js"],
     splitting: true,
-    run: { file: "/out/entry.js", stdout: "d 1" },
+    run: { file: "/out/entry.js", stdout: `{"__esModule":true,"default":"d","x":1} 1` },
+  });
+  const liftedEsModuleLib = `exports.__esModule = true; exports.default = "d"; exports.x = 1;`;
+  for (const splitting of [false, true]) {
+    const load = `export const load = () => import("lib");`;
+    itBundled(`cjs2esm/DynamicImportOfLiftedEsModuleFollowsImporter${splitting ? "Splitting" : ""}`, {
+      files: {
+        "/entry.js": /* js */ `
+          import { load as before } from "./before.js";
+          import { load as typeModule } from "./module/importer.js";
+          import { load as after } from "./after.ts";
+          for (const load of [before, typeModule, after]) {
+            const m = await load();
+            console.log(typeof m.default, m.x);
+          }
+        `,
+        "/before.js": load,
+        "/module/importer.js": load,
+        "/module/package.json": `{ "type": "module" }`,
+        "/after.ts": load,
+        "/node_modules/lib/index.js": liftedEsModuleLib,
+      },
+      outdir: "/out",
+      splitting,
+      run: { file: "/out/entry.js", stdout: "string 1\nobject 1\nstring 1" },
+    });
+  }
+  itBundled("cjs2esm/SplitDynamicImportOfLiftedEsModuleStaysLifted", {
+    files: {
+      "/entry.mjs": /* js */ `
+        import lib from "./lib.cjs";
+        export * from "./lib.cjs";
+        const m = await import("./lib.cjs");
+        m.default.x = 2;
+        console.log(lib.x);
+      `,
+      "/lib.cjs": liftedEsModuleLib,
+    },
+    runtimeFiles: { "/test.js": `import { x } from "./out/entry.js"; console.log(x);` },
+    outdir: "/out",
+    outputPaths: ["/out/entry.js"],
+    splitting: true,
+    run: { file: "/test.js", stdout: "2\n2" },
+  });
+  itBundled("cjs2esm/SplitDynamicImportOfLiftedEsModuleFromUntypedImporterOnly", {
+    files: {
+      "/entry.js": `console.log((await import("./lib.cjs")).default);`,
+      "/lib.cjs": liftedEsModuleLib,
+    },
+    outdir: "/out",
+    splitting: true,
+    onAfterBundle(api) {
+      api.expectFile("/out/entry.js").not.toContain("__toESM");
+    },
+    run: { file: "/out/entry.js", stdout: "d" },
+  });
+  itBundled("cjs2esm/SplitDynamicImportOfLiftedEsModuleWithThen", {
+    files: {
+      "/entry.js": `import "./other.mjs"; console.log(await import("./lib.cjs"));`,
+      "/other.mjs": `console.log(await import("./lib.cjs"));`,
+      "/lib.cjs": `${liftedEsModuleLib} exports.then = resolve => resolve("then");`,
+    },
+    outdir: "/out",
+    splitting: true,
+    run: { file: "/out/entry.js", stdout: "then\nthen" },
+  });
+  itBundled("cjs2esm/SplitDynamicImportOfLiftedEsModuleWithSplitRequire", {
+    files: {
+      "/entry.js": `import "./other.mjs"; try { console.log(require("react").default); } catch {}`,
+      "/other.mjs": `console.log(typeof (await import("react")).default);`,
+      "/node_modules/react/index.js": liftedEsModuleLib,
+    },
+    outdir: "/out",
+    target: "bun",
+    splitting: true,
+    onAfterBundle(api) {
+      api.expectFile("/out/entry.js").toContain("import.meta.require(");
+    },
+    run: { file: "/out/entry.js", stdout: "object\nd" },
   });
   // Static imports of a lifted module bind its exports directly, whether or
   // not a split `import()` of the module reads `default`. Only a read of

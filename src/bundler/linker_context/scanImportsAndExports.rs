@@ -371,11 +371,14 @@ pub(crate) fn scan_imports_and_exports(
                             let exports = &ast.named_exports[other_file];
                             let user_entry =
                                 entry_point_kinds[other_file] == EntryPoint::Kind::UserSpecified;
-                            // `__esModule` makes `exports.default` the `default`, as in `bun run`.
+                            // `__esModule` makes `exports.default` the `default`, unless the importer is an ES module by type.
                             let default_is_module_exports = !exports.contains(b"default")
                                 || (other_flags.contains(AstFlags::COMMONJS_LIFTED_TO_ESM)
                                     && !user_entry
-                                    && !exports.contains(b"__esModule"));
+                                    && !LinkerContext::lifted_default_import_needs_wrapper(
+                                        ast.module_type[id],
+                                        exports,
+                                    ));
                             let default_is_read = user_entry
                                 || ast.dynamic_import_aliases[id]
                                     .get(&(import_record_index as u32))
@@ -1154,6 +1157,13 @@ pub(crate) fn scan_imports_and_exports(
                                 record.path.text = specifier_for_require(record.path.text, arena);
                             }
 
+                            // The chunk of a lifted module exports `module.exports` in place of `exports.default`.
+                            let default_was_replaced = is_external_dyn
+                                && meta.flags[other_id].needs_synthetic_default_export
+                                && uses.ast_flags[other_id]
+                                    .contains(AstFlags::COMMONJS_LIFTED_TO_ESM)
+                                && ast.named_exports[other_id].contains(b"default");
+
                             // A split `require()` whose target is CommonJS at link
                             // time (for example a lifted `module.exports = require()`
                             // file the linker wrapped again): the chunk exports only
@@ -1163,8 +1173,8 @@ pub(crate) fn scan_imports_and_exports(
                             if kind == ImportKind::Require
                                 && is_external_dyn
                                 && rec_source_index.is_valid()
-                                && ast.exports_kind[rec_source_index.get() as usize]
-                                    == ExportsKind::Cjs
+                                && (ast.exports_kind[other_id] == ExportsKind::Cjs
+                                    || default_was_replaced)
                             {
                                 ast.import_records[id].as_mut_slice()[import_record_index as usize]
                                     .flags
@@ -1204,13 +1214,21 @@ pub(crate) fn scan_imports_and_exports(
                                     || rec_flags
                                         .contains(ImportRecordFlags::CONTAINS_ES_MODULE_ALIAS))
                             {
+                                // With a `then` export, `import()` does not resolve to the chunk.
+                                let needs_own_default = default_was_replaced
+                                    && LinkerContext::lifted_default_import_needs_wrapper(
+                                        ast.module_type[id],
+                                        &ast.named_exports[other_id],
+                                    )
+                                    && !ast.named_exports[other_id].contains(b"then");
+
                                 // For dynamic imports to cross-chunk CJS modules, we need extra
                                 // unwrapping in js_printer (.then((m)=>__toESM(m.default))).
                                 // For other cases (static imports, truly external), use standard wrapping.
                                 if rec_source_index.is_valid()
                                     && is_external_dyn
-                                    && ast.exports_kind[rec_source_index.get() as usize]
-                                        == ExportsKind::Cjs
+                                    && (ast.exports_kind[other_id] == ExportsKind::Cjs
+                                        || needs_own_default)
                                 {
                                     // Cross-chunk dynamic import to CJS - needs special handling in printer
                                     ast.import_records[id].as_mut_slice()

@@ -256,7 +256,13 @@ const FLAGS_OF_WRITES: i32 =
 
 /// The program has written `path` on the disk. Under the root of the executable the file is the same.
 fn note_written_file(path: &[u8]) {
-    if let Some(graph) = graph_after_disk(path).filter(|graph| graph.may_answer_for(path)) {
+    let Some(graph) = graph_after_disk(path) else {
+        return;
+    };
+    if bun_core::working_directory_in_executable().is_some() {
+        graph.note_folder_written_in(path);
+    }
+    if graph.may_answer_for(path) {
         graph.note_written_file(path);
     }
 }

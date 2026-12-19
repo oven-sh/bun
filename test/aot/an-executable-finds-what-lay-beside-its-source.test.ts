@@ -59,6 +59,22 @@ const page = path.join(__dirname, "public", "index.html");
 })();
 `;
 
+const writer = `const fs = require("node:fs"), path = require("node:path");
+process.chdir(__dirname);
+const folder = path.join(__dirname, "public");
+fs.mkdirSync(path.join(folder, "sub"), { recursive: true });
+fs.mkdirSync(path.join(folder, "new"));
+for (const name of ["index.html", "new.txt", "sub/new.txt", "new/new.txt"]) fs.writeFileSync(path.join(folder, name), "written " + name);
+fs.mkdirSync(path.join(__dirname, "unfinished", "sub"), { recursive: true });
+fs.writeFileSync(path.join(__dirname, "unfinished", "sub", "new.txt"), "written before it was renamed");
+fs.renameSync(path.join(__dirname, "unfinished"), path.join(folder, "renamed"));
+for (const name of ["index.html", "new.txt", "sub/new.txt", "new/new.txt", "renamed/sub/new.txt", "sub/deep.txt", "none.txt"]) {
+  const file = "public/" + name;
+  console.log(name + ":", fs.existsSync(file) ? fs.readFileSync(file, "utf8").trim() : "missing");
+}
+console.log("public/sub still lists deep.txt:", fs.readdirSync("public/sub").includes("deep.txt"));
+`;
+
 // Its entry point lies in bin/, so the commands lie above the folder in which it is built.
 const tool = `const fs = require("node:fs"), path = require("node:path");
 const folder = path.join(__dirname, "..", "commands");
@@ -110,6 +126,7 @@ describe("compile/aot/an executable finds what lay beside its source", () => {
     writeFileSync(join(source, "reader.cjs"), reader);
     writeDatabase(source, "embedded");
     writeDatabase(source, "embedded too", "write-ahead.db");
+    writeFileSync(join(source, "writer.cjs"), writer);
     const files = ["./server.cjs", "--asset", "./public"];
     const builds = [
       [bunExe(), ...compileCommand, ...withoutDebugInformation(), ...files, "--outfile", executable("compiled")],
@@ -118,6 +135,10 @@ describe("compile/aot/an executable finds what lay beside its source", () => {
       [
         ...[bunExe(), ...compileCommand, ...withoutDebugInformation(), "./reader.cjs", "--asset", "./data"],
         ...["--outfile", executable("reader")],
+      ],
+      [
+        ...[bunExe(), ...compileCommand, ...withoutDebugInformation(), "./writer.cjs", "--asset", "./public"],
+        ...["--outfile", executable("writer")],
       ],
     ];
     for (const build of await Promise.all(builds.map(build => spawned(build, source, bunEnv)))) built(build);
@@ -222,6 +243,25 @@ describe("compile/aot/an executable finds what lay beside its source", () => {
       mkdirSync(join(source, "data"), { recursive: true });
       symlinkSync("none.db", join(source, "data", "names.db"));
       expect(await linesOf("reader")).toEqual(["embedded"]);
+    } finally {
+      rmSync(source, { recursive: true, force: true });
+      renameSync(away, source);
+    }
+  });
+
+  test("after process.chdir(__dirname) a relative path finds what the program has written since", async () => {
+    renameSync(source, away);
+    try {
+      expect(await linesOf("writer")).toEqual([
+        "index.html: written index.html",
+        "new.txt: written new.txt",
+        "sub/new.txt: written sub/new.txt",
+        "new/new.txt: written new/new.txt",
+        "renamed/sub/new.txt: written before it was renamed",
+        "sub/deep.txt: deep",
+        "none.txt: missing",
+        "public/sub still lists deep.txt: true",
+      ]);
     } finally {
       rmSync(source, { recursive: true, force: true });
       renameSync(away, source);

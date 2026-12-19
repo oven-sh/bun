@@ -26,7 +26,8 @@ pub use compiled_program::{
     CompiledEntryPointInput, CompiledPackageNameInput, CompiledPathAliasInput, CompiledProgramInput,
 };
 pub use compiled_program::{
-    find_written_code, find_written_file, has_written_files, normalize_source_path,
+    find_file_from_working_directory, find_written_code, find_written_file, has_written_files,
+    normalize_source_path,
 };
 #[cfg(not(windows))]
 pub use compiled_program::{

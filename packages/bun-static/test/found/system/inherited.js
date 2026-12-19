@@ -27,7 +27,7 @@ const CASES = {
     log(fs.readFileSync("a", { encoding: "utf8" }), fs.statSync("b").mode & 0o111);
     log(await outcome(() => fs.statSync("none", {})), await outcome(() => fs.mkdirSync("f/g", 0o700)));
     await outcome(() => fs.rmSync("d", { force: true }));
-    log(fs.readdirSync(".", {}).sort());
+    log(fs.readdirSync(".", {}).sort(), fs.readFileSync(fs.openSync("a"), {}).length);
   },
   messages() {
     inherit({ headers: { added: "1" }, status: 302, method: "POST", redirect: "manual", type: "text/html" });

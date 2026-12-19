@@ -36,6 +36,23 @@ describe.concurrent.skipIf(!hasTier)("found in the system library", () => {
     }
   });
 
+  test("files need no engine when Object.prototype has something that is no option", async () => {
+    using directory = tempDir("bun-static-found", {
+      "main.js": `import fs from "node:fs";
+        Object.prototype.helper = () => {};
+        fs.writeFileSync("a", "text");
+        console.log(fs.existsSync("a"), fs.readFileSync("a", { encoding: "utf8" }));`,
+    });
+    const output = `${directory}/main`;
+    const built = await run(bunExe(), join(import.meta.dir, "../cli.ts"), `${output}.js`, "-o", output);
+    expect(built).toMatchObject({ exitCode: 0 });
+    expect(await run("env", "BUN_STATIC_STATS=1", output)).toEqual({
+      stdout: "true text\n",
+      stderr: expect.not.stringContaining("starting the engine"),
+      exitCode: 0,
+    });
+  });
+
   test.skipIf(isASAN)("input that outgrows the heap", async () => {
     using directory = tempDir("bun-static-found", {});
     const [source, output] = [join(import.meta.dir, "found/system/floods.js"), `${directory}/main`];

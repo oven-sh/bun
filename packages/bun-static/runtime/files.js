@@ -19,11 +19,13 @@ const FILE_KINDS = {
 
 /** Whether something has been assigned to Object.prototype. Bun's native code takes no options from there. */
 const isPolluted = () => false;
+const FILE_OPTIONS = "encoding flag mode signal flush bigint throwIfNoEntry withFileTypes recursive force".split(" ");
+const inheritsOptions = () => isPolluted() && FILE_OPTIONS.some(key => key in Object.prototype);
 /** Only the engine has the files of the executable, and only it tells inherited options from given ones. */
 const isOnDisk = path =>
   typeof path === "string" &&
   !((__open || __mentions.embedded) && path.startsWith("/$" + "bunfs")) &&
-  !(__open && isPolluted());
+  !(__open && inheritsOptions());
 function throwFileError(errno, syscall, path, dest) {
   "use shared";
   "use rare";
@@ -220,7 +222,9 @@ const isRange = (bytes, from, count, position) =>
 /** For each function: whether it takes these arguments, and what it does. */
 const FILE_FUNCTIONS = {
   readFile: [
-    (file, options) => (isOnDisk(file) || file === 0 || isOpenFile(file)) && hasOnlyEncoding(options),
+    (file, options) =>
+      (isOnDisk(file) || ((file === 0 || isOpenFile(file)) && !(__open && inheritsOptions()))) &&
+      hasOnlyEncoding(options),
     (file, options) => {
       const [bytes, encoding] = [withFile(file, 0, "open", readAll), encodingIn(options)];
       if (!bytes)

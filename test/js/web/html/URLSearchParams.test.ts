@@ -5,6 +5,21 @@ import { inspect } from "node:util";
 import { extraMemoryOf } from "../../bun/util/extra-memory";
 
 describe("URLSearchParams", () => {
+  it("inspects its pairs with a copy of the enumerable options", () => {
+    const show = (options: object) => new URLSearchParams("a=bc")[inspect.custom](2, options);
+    const cut = "URLSearchParams { 'a' => 'b'... 1 more character }";
+    const options = { depth: 2, maxStringLength: 1 };
+    expect([show(options), show(Object.freeze({ ...options })), show(Object.create(options))]).toEqual([cut, cut, cut]);
+    expect(options).toEqual({ depth: 2, maxStringLength: 1 });
+    expect(show(Object.defineProperty({}, "maxStringLength", { value: 1 }))).toBe("URLSearchParams { 'a' => 'bc' }");
+    try {
+      Object.assign(Object.prototype, { maxStringLength: 1 });
+      expect(show({ depth: 2 })).toBe(cut);
+    } finally {
+      Reflect.deleteProperty(Object.prototype, "maxStringLength");
+    }
+  });
+
   it("does not crash when calling .toJSON() on a URLSearchParams object with a large number of properties", () => {
     const props = {
       "id": "1296269",

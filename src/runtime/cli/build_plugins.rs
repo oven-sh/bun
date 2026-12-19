@@ -148,8 +148,7 @@ impl BuildPlugins {
         } else {
             bun_paths::dirname_or_root(&ctx.args.bunfig_path)
         };
-        // These describe the bundle. A plugin module is not part of it: its imports must still resolve, and its code
-        // is not rewritten.
+        // These describe the bundle, and a plugin module is not part of it.
         let mut transform_options = ctx.args.clone();
         let external = core::mem::take(&mut transform_options.external);
         let define = transform_options.define.take();
@@ -553,8 +552,7 @@ fn run_on_end(vm: &VirtualMachine, plugin: &Plugin, request: Finish) -> JsResult
     Ok(succeeded)
 }
 
-/// The files of `result.outputs` of `onEnd`: each has the path that the command wrote it to as its `dest_path`, and
-/// `source_map_index` indexes this list. It takes the bytes out of the files that it lists. `None`: the build failed.
+/// `result.outputs` of `onEnd`, at the paths that the command wrote. It takes the bytes. `None`: the build failed.
 fn outputs_of(outcome: &mut BuildOutcome<'_>) -> Option<Vec<OutputFile>> {
     let BuildOutcome::Built { files, written } = outcome else {
         return None;

@@ -901,12 +901,12 @@ impl TranspilerJob {
         let parse_result = transpiler.parse_maybe_return_file_only::<false>(parse_options, None);
 
         if let Some(watcher) = &transpiler.resolver.watcher
-            && input_file.is_some()
+            && let Some(file) = input_file
             && !is_node_override
             && bun_paths::is_absolute(path.text)
             && !strings::contains(path.text, b"node_modules")
         {
-            let _ = watcher.add_file(input_file, path.text, hash);
+            let _ = watcher.add_file(file, path.text, hash);
         }
 
         // The block moves the whole `Option`, so its borrow of `data_url_body` ends with the print.

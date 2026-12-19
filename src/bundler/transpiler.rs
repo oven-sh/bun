@@ -813,8 +813,8 @@ pub struct ParseOptions<'a, 'b> {
     pub dirname_fd: FD,
     pub file_descriptor: Option<FD>,
 
-    /// On exception, we might still want to watch the file.
-    pub opened_file: Option<&'b mut Option<bun_sys::File>>,
+    /// On exception, we might still want to watch the file. `Some(None)`: it was read, and is closed already.
+    pub opened_file: Option<&'b mut Option<Option<bun_sys::File>>>,
 
     pub path: bun_paths::fs::Path<'a>,
     pub loader: options::Loader,
@@ -1219,12 +1219,11 @@ impl<'a> Transpiler<'a> {
                     return None;
                 }
             };
-            // Windows may refuse to put another file in the place of one that is open, and watches by path.
-            if !cfg!(windows)
-                && let Some(opened_file) = this_parse.opened_file
+            if let Some(opened_file) = this_parse.opened_file
                 && let Some(bun_sys::MaybeOwnedFile::Owned(file)) = entry.file
             {
-                *opened_file = Some(file);
+                // Windows may refuse to put another file in the place of one that is open.
+                *opened_file = Some((!bun_watcher::WATCHES_BY_PATH).then_some(file));
             }
             bun_ast::Source {
                 path: bun_paths::fs::Path {

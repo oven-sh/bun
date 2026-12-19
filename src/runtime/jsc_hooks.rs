@@ -2772,13 +2772,13 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
     }
 }
 
-/// Register the just-opened file
+/// Register the file that was just read
 /// with the dev-server watcher (if enabled, absolute, and not in
 /// `node_modules`). Factored out of the two call sites.
 #[inline]
 fn maybe_watch_file(
     jsc_vm: &VirtualMachine,
-    input_file: &mut Option<bun_sys::File>,
+    input_file: &mut Option<Option<bun_sys::File>>,
     is_node_override: bool,
     path: &Fs::Path,
     hash: u32,
@@ -2786,16 +2786,15 @@ fn maybe_watch_file(
     let Some(watcher) = jsc_vm.bun_watcher.get() else {
         return;
     };
-    if input_file.is_none() {
-        return;
-    }
     if is_node_override
         || !bun_paths::is_absolute(path.text)
         || bun_core::strings::contains(path.text, b"node_modules")
     {
         return;
     }
-    let _ = watcher.add_file(input_file.take(), path.text, hash);
+    if let Some(file) = input_file.take() {
+        let _ = watcher.add_file(file, path.text, hash);
+    }
 }
 
 /// Like `maybe_watch_file`, for a file the transpiler didn't open itself.

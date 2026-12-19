@@ -218,6 +218,13 @@ JSC_DEFINE_HOST_FUNCTION(jsHashProtoFuncUpdate, (JSC::JSGlobalObject * globalObj
             return JSValue::encode(hashWrapper);
         }
 
+        if (inputView->is8Bit() && (encoding == WebCore::BufferEncodingType::latin1 || encoding == WebCore::BufferEncodingType::ascii)) {
+            if (!hash->update(byteCast<uint8_t>(inputView->span8()))) {
+                return updateFailed();
+            }
+            return JSValue::encode(hashWrapper);
+        }
+
         JSValue converted = JSValue::decode(WebCore::constructFromEncoding(globalObject, inputView, encoding));
         RETURN_IF_EXCEPTION(scope, {});
 

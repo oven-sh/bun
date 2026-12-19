@@ -2900,12 +2900,14 @@ describe("import.meta.env in a page", () => {
 });
 
 // The build of a save is freed, with all that its linker made for each name in the file.
-test.skipIf(isASAN)("the development server's memory does not grow with every save", async () => {
-  using dir = tempDir("dev-server-memory", {
-    "index.html": `<script type="module" src="./index.js"></script>`,
-    "index.js": `import "./names.js";`,
-    "names.js": "",
-    "serve.js": `
+test.skipIf(isASAN)(
+  "the development server's memory does not grow with every save",
+  async () => {
+    using dir = tempDir("dev-server-memory", {
+      "index.html": `<script type="module" src="./index.js"></script>`,
+      "index.js": `import "./names.js";`,
+      "names.js": "",
+      "serve.js": `
       import index from "./index.html";
       import { writeFileSync } from "node:fs";
       const server = Bun.serve({ port: 0, development: { hmr: true }, routes: { "/": index } });
@@ -2939,18 +2941,20 @@ test.skipIf(isASAN)("the development server's memory does not grow with every sa
       console.log("GROWTH", Math.round((await save(240)) - before));
       process.exit(0);
     `,
-  });
-  await using proc = Bun.spawn({
-    cmd: [bunExe(), "serve.js"],
-    cwd: String(dir),
-    env: bunEnv,
-    stdout: "pipe",
-    stderr: "inherit",
-  });
-  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-  expect(Number(stdout.match(/GROWTH (-?\d+)/)?.[1])).toBeLessThan(30);
-  expect(exitCode).toBe(0);
-}, 60_000);
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "serve.js"],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(Number(stdout.match(/GROWTH (-?\d+)/)?.[1])).toBeLessThan(30);
+    expect(exitCode).toBe(0);
+  },
+  60_000,
+);
 
 // The page asks the server for the place in the file, and for the lines around it.
 test("an error in a hot update is reported with its file and source", async () => {

@@ -137,7 +137,7 @@ provide("node:crypto", {
       return void newTimer(() => void callback(null, randomized($typed("Buffer", size >>> 0))), -1, false);
     if (callback !== undefined) return fallBack(randomBytes, undefined, size, callback);
     if (typeof size === "number" && size > HUGE && size < 2 ** 31)
-      size > MAX_BYTES ? refuseLength(0, "") : __inParts && needRoom(size);
+      size > MAX_BYTES ? refuseLength(0, "") : needRoom(size);
     return randomized(
       $typed(
         "Buffer",

@@ -301,7 +301,7 @@ function throwTooLong() {
   "use rare";
   throw newStackOverflow(true);
 }
-/** In parts, what has more characters or bytes than this throws if the heap has no room for it. */
+/** What has more characters or bytes than this throws if the heap has no room for it. */
 const HUGE = 2 ** 20;
 function needRoom(bytes) {
   "use shared";
@@ -321,8 +321,8 @@ function needRoomToDecode(bytes, from, to, encoding) {
   "use rare";
   if (!$c_bytes_text_fits(bytes, from, to, encodingOf(encoding))) throwTooLong();
 }
-const utf8Of = s => (__inParts && s.length > HUGE && !$c_str_utf8_fits(s) && throwTooLong(), $c_str_utf8(s));
-const utf16Of = s => (__inParts && s.length > HUGE && !$c_str_fits(2 * s.length, 0) && throwTooLong(), $c_str_utf16(s));
+const utf8Of = s => (s.length > HUGE && !$c_str_utf8_fits(s) && throwTooLong(), $c_str_utf8(s));
+const utf16Of = s => (s.length > HUGE && !$c_str_fits(2 * s.length, 0) && throwTooLong(), $c_str_utf16(s));
 const throwReadOnly = () => throwTypeError("Attempted to assign to readonly property.");
 const throwPermanent = () => throwTypeError("Unable to delete property.");
 const throwLocked = () =>
@@ -1370,13 +1370,13 @@ for (const [format, Typed] of FORMATS.map(name => globalThis[`${name}Array`]).en
       const count = Math.trunc(source) || 0;
       if ($fold(isTooLarge, count))
         return __open ? engine("new", Typed, count) : $unsupported("a typed array this long");
-      if (__inParts && count > HUGE && count <= limit) needRoom(count * size);
+      if (count > HUGE && count <= limit) needRoom(count * size);
       return count >= 0 && count <= limit ? $typed(name, count >>> 0) : unusualView(Typed, count);
     }
     const items = $is(source, "typed") || ($is(source, "list") && spreadsByIndex(source)) ? source : arrayFrom(source);
     const count = $is(items, "indexed") ? items.length : 0;
     if (size > 1 && count > limit) refuseLength(0, "");
-    if (__inParts && count > HUGE) needRoom(count * size);
+    if (count > HUGE) needRoom(count * size);
     const out = $typed(name, count);
     __open && $is(items, "list") ? convertItems(out, items) : $call(VIEW_SET, out, items);
     return out;

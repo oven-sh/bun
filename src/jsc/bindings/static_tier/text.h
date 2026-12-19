@@ -740,7 +740,7 @@ INLINE i64 text_quote(u64 at, P s) {
 }
 
 // Undefined if there is a lone surrogate.
-// In parts, the result is empty if it does not fit.
+// The result is empty if it does not fit.
 static P str_escape_uri(P s, B keeps_reserved) {
   constexpr auto set_of = [](std::string_view marks) {
     unsigned __int128 set = 0;
@@ -752,7 +752,7 @@ static P str_escape_uri(P s, B keeps_reserved) {
   auto is_kept = [&](u32 c) { return c < 128 && (c < 64 ? low : high) >> (c & 63) & 1; };
   while (n < length && is_kept(str_code(s, n))) n++;
   if (n == length) return s;
-  if (HAS_PARTS && !has_room(9 * length)) return EMPTY;
+  if (!has_room(9 * length)) return EMPTY;
   char few[1024], *start = 9 * length <= sizeof few ? few : alloc(9 * length), *out = start;
   auto escape = [&](u8 byte) { *out++ = '%', *out++ = upperNibbleToASCIIHexDigit(byte), *out++ = lowerNibbleToASCIIHexDigit(byte); };
   for (n = 0; n < length; n++) {
@@ -766,7 +766,7 @@ static P str_escape_uri(P s, B keeps_reserved) {
     int more = (c > 127) + (c > 0x7ff) + (c > 0xffff);
     for (escape(more ? 0xff80 >> more | c >> 6 * more : c); more--;) escape(0x80 | (c >> 6 * more & 63));
   }
-  P escaped = n < length ? 0 : HAS_PARTS && !str_fits(out - start, 0) ? EMPTY : str_latin1(start, out - start);
+  P escaped = n < length ? 0 : !str_fits(out - start, 0) ? EMPTY : str_latin1(start, out - start);
   if (start != few) dealloc(start);
   return escaped;
 }

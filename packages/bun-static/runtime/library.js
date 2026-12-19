@@ -75,6 +75,7 @@ __native(ArrayBuffer, function (length, options) {
   if (options !== undefined) $unsupported("resizable buffers");
   const size = Math.trunc(length) || 0;
   if ($fold(isTooLarge, size)) $unsupported("a buffer this long");
+  if (size > HUGE && size <= MAX_BYTES) needRoom(size);
   this.$$bytes = $typed("Bytes", size >= 0 && size <= MAX_BYTES ? size >>> 0 : refuseLength(size, "length"));
 });
 const isSharedBuffer = x => false;
@@ -714,7 +715,7 @@ function encodeURIText(input, keepsReserved) {
   const text = `${input}`;
   const out = $c_str_escape_uri(text, keepsReserved);
   if (out === undefined) throw new URIError("String contained an illegal UTF-16 sequence.");
-  if (__inParts && out.length < text.length) throwTooLong();
+  if (out.length < text.length) throwTooLong();
   return out;
 }
 function escapedByte(s, at) {
@@ -767,7 +768,7 @@ implement(String.prototype, {
     const [s, form] = [textOf(this), `${given}`];
     const n = form === "NFC" ? 0 : form === "NFD" ? 1 : form === "NFKC" ? 2 : form === "NFKD" ? 3 : -1;
     const out = n < 0 ? undefined : !$c_str_is_wide(s) && utf8Of(s).length === s.length ? s : $c_str_normalize(s, n);
-    if (__inParts && out === "" && s !== "") throwTooLong();
+    if (out === "" && s !== "") throwTooLong();
     return out ?? ask("this method of a primitive", s, "normalize", form);
   },
 });
@@ -883,7 +884,7 @@ function bufferOfText(text, encoding) {
 }
 function bufferOfItems(items, length) {
   "use inline";
-  if (length > HUGE) length > MAX_BYTES ? refuseLength(0, "") : __inParts && needRoom(length);
+  if (length > HUGE) length > MAX_BYTES ? refuseLength(0, "") : needRoom(length);
   const out = $typed("Buffer", $max(indexOf(length), 0));
   for (let i = 0; i < out.length; i++) out[i] = +items[i];
   return out;

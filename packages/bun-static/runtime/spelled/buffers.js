@@ -85,7 +85,7 @@ implement(Uint8Array.prototype, {
     if (!$is(this, "typed") || !isBytes(this)) return textOnly(onBytes(toBase64, this, options));
     const alphabet = alphabetIn(options);
     const pads = isAlphabet(alphabet) && !options?.omitPadding;
-    if (__inParts && this.length > HUGE) needRoomToDecode(this, 0, this.length, "base64");
+    if (this.length > HUGE) needRoomToDecode(this, 0, this.length, "base64");
     return isAlphabet(alphabet) && hasBytes(this)
       ? $c_bytes_digits(this, 0, this.length, alphabet === "base64url" ? BASE64_URL : BASE64, +pads)
       : textOnly(onBytes(toBase64, this, { alphabet }));

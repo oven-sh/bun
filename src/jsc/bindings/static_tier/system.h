@@ -159,7 +159,7 @@ static P str_normalize(P s, u64 form) {
   auto* normalizer = std::array { unorm2_getNFCInstance, unorm2_getNFDInstance, unorm2_getNFKCInstance, unorm2_getNFKDInstance }[form & 3](&error);
   WTF::Vector<char16_t, 64> out;
   if (U_FAILURE(error) || U_FAILURE(callBufferProducingFunction(unorm2_normalize, normalizer, view_of(s).upconvertedCharacters().get(), LEN(s), out))) return 0;
-  return HAS_PARTS && !str_fits(out.size(), WIDE) ? EMPTY : str_of(out.span());
+  return !str_fits(out.size(), WIDE) ? EMPTY : str_of(out.span());
 }
 static UErrorCode prepare_locales(void) {
 #ifdef BUN_SYSTEM_ICU

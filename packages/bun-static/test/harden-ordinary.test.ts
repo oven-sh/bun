@@ -231,3 +231,18 @@ for (const [mode, flags] of Object.entries(MODES))
       try { console.log(Buffer.from(JSON.parse('{"length":' + (length + zero) + "}")).length); } catch (error) { console.log(String(error)); }`,
     flags,
   );
+
+for (const flags of [[], ["--without", "closed"]])
+  check(
+    "a buffer or an encoding that does not fit throws, " + (flags.length ? "open" : "closed"),
+    `const attempt = f => { try { console.log(f().length); } catch (error) { console.log(error.name); } };
+    const size = 5e8 + zero, kept = [Buffer.alloc(size)];
+    for (const encoding of ["hex", "base64"]) attempt(() => kept[0].toString(encoding));
+    attempt(() => { while (kept.length < 9) kept.push(Buffer.alloc(size)); return kept; });
+    attempt(() => new Float64Array(size / 8));
+    attempt(() => new Uint8Array(new ArrayBuffer(size)));
+    attempt(() => new TextDecoder().decode(kept[0]));
+    console.log(kept.every(bytes => !bytes[zero]));`,
+    flags,
+    "RangeError\n".repeat(6) + "true\n",
+  );

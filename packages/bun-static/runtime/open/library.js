@@ -153,7 +153,7 @@ __native(ArrayBuffer, function (length, options) {
   const size = Math.trunc(length) || 0;
   if (!(size >= 0 && size <= 2 ** 29))
     return $fold(isTooLarge, size) ? engine("new", ArrayBuffer, size) : unusualView(ArrayBuffer, size);
-  if (__inParts && size > HUGE) needRoom(size);
+  if (size > HUGE) needRoom(size);
   const buffer = $create(ArrayBuffer.prototype);
   return ((buffer.$$bytes = $typed("Bytes", size >>> 0)), buffer);
 });

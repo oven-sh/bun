@@ -100,7 +100,7 @@ function textOfBytes(bytes, from, to, encoding) {
       3 * 2 ** 29
   )
     refuseLargeFile();
-  if (__inParts && to - from > HUGE) needRoomToDecode(bytes, from, to, encoding);
+  if (to - from > HUGE) needRoomToDecode(bytes, from, to, encoding);
   if (isUTF8(encoding) || encoding === "UTF-8") return $c_bytes_text(bytes, from, to, 1);
   if (isUTF16(encoding)) return $c_bytes_utf16(bytes, from, to);
   if (encoding === "hex") return $c_bytes_digits(bytes, from, to, "0123456789abcdef", 0);
@@ -150,7 +150,7 @@ function allocator(name) {
       "use factory";
       if ($fold(isTooLarge, size)) $unsupported("a typed array this long");
       if (typeof size === "number" && size > MAX_BYTES && size <= 2 ** 32) return unusualView(Buffer, size);
-      if (__inParts && typeof size === "number" && size > HUGE && size <= MAX_BYTES) needRoom(size);
+      if (typeof size === "number" && size > HUGE && size <= MAX_BYTES) needRoom(size);
       return $typed(
         "Buffer",
         typeof size === "number" && size >= 0 && size < 2 ** 32 ? size >>> 0 : refuse("Buffer", name, size),

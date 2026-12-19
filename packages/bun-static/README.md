@@ -542,7 +542,7 @@ CPU seconds over all threads / peak RSS in MB, median of 7 interleaved runs on 1
   `Date` objects, `error.stack`, extending `Array`, replacing a built-in, and classes and accessor descriptors made at run time. A run-time prototype other than one plain object. `--allow-traps` turns most of these into aborts.
 - A module that calls the host while it initializes, `Math.random()` included, moves all later initialization to run time,
   which mostly makes the program open. In a dependency, a statement that only sets variables is postponed alone (`src/postpone.ts`).
-- **Aborts when reached:** [a full heap](DESIGN.md#a-full-heap), outside parts a string that passes 2^29 characters by an encoding or by a short addition outside a `try`, and `JSON.stringify` of an array with a fixed layout that is longer than 2^29. The engine extending a static class, changing the
+- **Aborts when reached:** [a full heap](DESIGN.md#a-full-heap), outside parts a string that passes 2^29 characters by a short addition outside a `try`, and `JSON.stringify` of an array with a fixed layout that is longer than 2^29. The engine extending a static class, changing the
   prototype of a static object or giving attributes to one element, where the build has not seen it coming. The other `sys_trap` messages of the runtime.
 - **Throws a `TypeError` where Bun does not:** setting the prototype of an array or a function through the computed key `"__proto__"`, and keeping a built-in
   method that a computed key has found to call it in another function, unless it is one of `Object.prototype`. Both only in a closed program.

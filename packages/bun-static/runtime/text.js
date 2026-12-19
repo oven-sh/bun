@@ -22,7 +22,7 @@ function decodeChunk(state, chunk, isLast, isStrict) {
     second < (first === 0xe0 ? 0xa0 : first === 0xf0 ? 0x90 : 0) ||
     second > (first === 0xed ? 0x9f : first === 0xf4 ? 0x8f : 255);
   const end = !isLast && at + size > bytes.length && !(isStrict && isInvalid) ? at | 0 : bytes.length;
-  if (__inParts && end > HUGE) needRoomToDecode(bytes, 0, end, "utf8");
+  if (end > HUGE) needRoomToDecode(bytes, 0, end, "utf8");
   state.held = $c_bytes_text(bytes, end, bytes.length, 0);
   return $c_bytes_text(bytes, 0, end, 1);
 }

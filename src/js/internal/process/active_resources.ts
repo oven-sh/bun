@@ -38,12 +38,21 @@ function hasHandle(owner: { _handle?: unknown }) {
   return owner._handle != null;
 }
 
-// A radix sort of indices into `entries`: metrics libraries list the handles of servers that have thousands.
-function sortByOrder(indices: number[], entries: Handle[]) {
+function insertionSortByOrder(indices: number[], entries: Handle[]) {
+  for (let i = 1; i < indices.length; i++) {
+    const index = indices[i];
+    const order = entries[index].order;
+    let to = i;
+    for (; to > 0 && entries[indices[to - 1]].order > order; to--) indices[to] = indices[to - 1];
+    indices[to] = index;
+  }
+  return indices;
+}
+
+// Metrics libraries list the handles of servers that have thousands.
+function radixSortByOrder(indices: number[], entries: Handle[]) {
   const radix = 64;
   const length = indices.length;
-  if (length < 2) return indices;
-  if (length < radix / 2) return indices.sort((a, b) => entries[a].order - entries[b].order);
   const ends = $newArrayWithSize<number>(radix);
   let sorted = $newArrayWithSize<number>(length);
   for (let scale = 1; nextHandleOrder * scale > 1; scale /= radix) {
@@ -67,7 +76,7 @@ function listActiveHandles<T>(list: T[], describe: (owner: object, handle: Handl
     const handle: Handle = entries[i];
     if (handle.hasRef && handle.isOpen(entries[i - 1])) $arrayPush(active, i);
   }
-  const sorted = sortByOrder(active, entries);
+  const sorted = active.length < 48 ? insertionSortByOrder(active, entries) : radixSortByOrder(active, entries);
   for (let i = 0; i < sorted.length; i++) $arrayPush(list, describe(entries[sorted[i] - 1], entries[sorted[i]]));
   return list;
 }

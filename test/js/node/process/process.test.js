@@ -4576,13 +4576,14 @@ describe.concurrent("active resources", () => {
     });
   });
 
-  it("lists many handles in the order in which they were made", async () => {
+  it.each([10, 100])("lists %d handles in the order they were made, without Array.prototype.sort", async count => {
     const script = `
-      const sockets = Array.from({ length: 100 }, () => require("dgram").createSocket("udp4"));
-      for (let i = 0; i < 100; i += 10) sockets[i].unref();
+      Array.prototype.sort = () => { throw new Error("sort") };
+      const sockets = Array.from({ length: ${count} }, () => require("dgram").createSocket("udp4"));
+      for (let i = 0; i < sockets.length; i += 10) sockets[i].unref();
       console.log(process._getActiveHandles().map(handle => sockets.indexOf(handle)).join());
       for (const socket of sockets) socket.close();`;
-    const expected = [...Array(100).keys()].filter(i => i % 10 !== 0);
+    const expected = [...Array(count).keys()].filter(i => i % 10 !== 0);
     expect(await run(script)).toEqual({ lines: [expected.join()], exitCode: 0 });
   });
 

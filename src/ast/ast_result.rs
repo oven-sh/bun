@@ -260,6 +260,8 @@ pub struct DynamicImportUse {
     /// Some use needs the namespace object whatever the linker binds: a read
     /// that is not an item, or a local that may hold several namespaces.
     pub needs_namespace_object: bool,
+    /// The called exports that read names off `this`. The bundler sets it, and adds those names to `aliases`.
+    pub aliases_needing_this: crate::StoreSlice<crate::StoreStr>,
 }
 
 #[derive(Clone, Copy)]

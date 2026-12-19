@@ -15,6 +15,7 @@ use crate::p::P;
 pub(crate) struct TriviaBuilder {
     close_brace_locs: Vec<(Loc, Loc)>,
     called_function_locs: Vec<(Loc, Loc)>,
+    pub(crate) this_members: Vec<bun_ast::trivia::ThisMember>,
     import_comments: Vec<(Loc, Range)>,
 }
 
@@ -118,15 +119,19 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let TriviaBuilder {
             mut close_brace_locs,
             mut called_function_locs,
+            mut this_members,
             import_comments,
         } = core::mem::take(&mut self.trivia);
         called_function_locs.sort_by_number(|(function, _)| function.start as u32);
         let called_function_locs = self.arena.alloc_slice_copy(&called_function_locs);
+        this_members.sort_by_number(|it| it.function.start as u32);
+        let this_members = self.arena.alloc_slice_copy(&this_members);
         if !options.collects_anything() {
-            return match called_function_locs.is_empty() {
+            return match called_function_locs.is_empty() && this_members.is_empty() {
                 true => &Trivia::EMPTY,
                 false => self.arena.alloc(Trivia {
                     called_function_locs,
+                    this_members,
                     ..Trivia::EMPTY
                 }),
             };
@@ -151,6 +156,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             source_map_comment,
             close_brace_locs: self.arena.alloc_slice_copy(&close_brace_locs),
             called_function_locs,
+            this_members,
             legal_comments: self.arena.alloc_slice_copy(&legal_comments),
             import_comments: self.to_expr_comments(import_comments),
             expr_comments: self.to_expr_comments(self.find_magic_comments()),

@@ -632,7 +632,7 @@ Bun follows these uses of the result:
 
 As soon as one use can't be followed, the module keeps every export. That happens when the namespace is passed, returned, stored, spread or iterated (`fn(ns)`, `{ ...ns }`, `Object.keys(ns)`), read with a computed key or with `?.` (`ns?.a`), handed to a `.then()` callback that isn't an arrow function, imported with `import * as ns` elsewhere, or visible to a direct `eval`.
 
-A call such as `ns.fn()` passes the namespace as `this`. So the module keeps every export when `fn` may use `this`: its body does, it is reassigned, or it is re-exported by name from CommonJS. Bun assumes that `fn` doesn't use `this` when it is external or computed at run time, as in `export const fn = wrap(...)` or `export const { fn } = lib`.
+When you call `ns.fn()` and `fn` uses `this` only to read names (`this.other`, `const { other } = this`), the call passes the namespace as `this`, and the module keeps those exports too. In other cases, `this` can be `undefined` or lack exports: when `fn` uses `this` another way (`this?.other`, `this[key]`, `helper(this)`), or when Bun can't see the function in the export's declaration (`export const fn = wrap(...)`).
 
 CommonJS targets always keep every export. The imported module itself always runs.
 

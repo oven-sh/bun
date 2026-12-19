@@ -115,6 +115,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     // feature params.
 
     fn e_new_target(p: &mut Self, _e: &mut Expr) {
+        p.fn_only_data_visit.other_uses_of_this += 1;
         // The "Cannot use \"new.target\" here" range error is intentionally
         // not emitted: it is not necessary and it was causing breakages.
         if !p.fn_only_data_visit.is_this_nested {
@@ -146,7 +147,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     #[inline]
     pub(super) fn resolve_this(p: &mut Self, e: &mut Expr) {
         p.this_expr_count = p.this_expr_count.wrapping_add(1);
-        p.fn_only_data_visit.reads_this = true;
+        p.fn_only_data_visit.other_uses_of_this += 1;
         if let Some(exp) = p.value_for_this(e.loc) {
             *e = exp;
             return;
@@ -265,9 +266,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             && !e_.must_keep_due_to_with_stmt()
             && used_as != UsedAs::DeleteTarget
         {
-            // "<this.Item />" is parsed as an identifier
-            p.fn_only_data_visit.reads_this |= name == b"this";
-
             if let Some(DefineData { expr: value, flags }) = p.define.for_identifier(name) {
                 if let Some(value) = value
                     && p.substitute_define(e, &[name], value, *flags, used_as)
@@ -859,6 +857,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         // A folded `"a" + "b"` is a rope whose `data` is only "a".
                         s.resolve_rope_if_needed(p.arena);
 
+                        if e_.optional_chain.is_none() {
+                            p.note_this_member(e_.target, s.data, used_as);
+                        }
+
                         // "a['b' + '']" => "a.b"
                         // "enum A { B = 'b' }; a[A.B]" => "a.b"
                         if p.options.features.minify_syntax
@@ -1242,6 +1244,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             return out;
         }
 
+        if e_.optional_chain.is_none() {
+            p.note_this_member(e_.target, e_.name, used_as);
+        }
+
         // `ns?.foo` on an import()/require() namespace local reads `foo`.
         if e_.optional_chain == Some(js_ast::OptionalChain::Start)
             && let Data::EIdentifier(id) = e_.target.data
@@ -1613,7 +1619,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     && p.symbols[ident.ref_.inner_index() as usize].original_name == b"eval"
                 {
                     e_.kind = E::CallKind::DirectEval;
-                    p.fn_only_data_visit.reads_this = true;
 
                     // Pessimistically assume that if this looks like a CommonJS module
                     // (e.g. no "export" keywords), a direct call to "eval" means that

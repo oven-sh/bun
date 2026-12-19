@@ -1219,6 +1219,51 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
+    /// Records `target.name` if it is a `ThisMember`.
+    #[inline]
+    pub(crate) fn note_this_member(
+        &mut self,
+        target: Expr,
+        name: js_ast::StoreStr,
+        used_as: UsedAs,
+    ) {
+        if self.fn_only_data_visit.top_level_function.is_none() || used_as.is_assigned_or_deleted()
+        {
+            return;
+        }
+        match target.data {
+            js_ast::ExprData::EThis(_) => self.fn_only_data_visit.other_uses_of_this -= 1,
+            // "<this.Item />" is parsed as an identifier
+            js_ast::ExprData::EIdentifier(id) if self.load_name_from_ref(id.ref_) == b"this" => {}
+            _ => return,
+        }
+        self.save_this_member(name, used_as.is_callee());
+    }
+
+    /// `const { a, b } = this`
+    pub(crate) fn note_destructured_this(&mut self, properties: &[bun_ast::B::Property]) {
+        for property in properties {
+            let Some(key) = property.key.data.as_e_string() else {
+                return;
+            };
+            let name = key.shallow_clone().slice(self.arena);
+            self.save_this_member(name.into(), false);
+        }
+        self.fn_only_data_visit.other_uses_of_this -= 1;
+    }
+
+    fn save_this_member(&mut self, name: js_ast::StoreStr, is_called: bool) {
+        if let Some(function) = self.fn_only_data_visit.top_level_function
+            && !self.is_control_flow_dead
+        {
+            self.trivia.this_members.push(bun_ast::trivia::ThisMember {
+                function,
+                name,
+                is_called,
+            });
+        }
+    }
+
     /// `ns` in a position that only tests it for null/truthiness (`if (ns)`,
     /// `!ns`, `ns ? a : b`, `ns && …`, `ns == null`, `typeof ns`): no export is
     /// observed, so the use does not make the namespace escape.

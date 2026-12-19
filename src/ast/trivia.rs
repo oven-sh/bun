@@ -63,6 +63,15 @@ impl<'a> ExprComments<'a> {
     }
 }
 
+/// A read of `this.name` in a top-level function that uses `this` for nothing else. Only recorded when bundling.
+#[derive(Clone, Copy)]
+pub struct ThisMember {
+    /// Its `open_parens_loc`.
+    pub function: Loc,
+    pub name: crate::StoreStr,
+    pub is_called: bool,
+}
+
 pub struct Trivia<'a> {
     /// The URL in the last `sourceMappingURL` comment.
     pub source_map_comment: Option<Range>,
@@ -70,6 +79,8 @@ pub struct Trivia<'a> {
     pub close_brace_locs: &'a [(Loc, Loc)],
     /// Where each immediately called function starts, and the `(` or the template of its call, sorted.
     pub called_function_locs: &'a [(Loc, Loc)],
+    /// Sorted by function.
+    pub this_members: &'a [ThisMember],
     /// The extracted ones. As statements, they would keep the parser and the linker from seeing
     /// that a file only re-exports or has no side effects.
     pub legal_comments: &'a [&'a [u8]],
@@ -85,10 +96,18 @@ impl Trivia<'_> {
         source_map_comment: None,
         close_brace_locs: &[],
         called_function_locs: &[],
+        this_members: &[],
         legal_comments: &[],
         import_comments: ExprComments(&[]),
         expr_comments: ExprComments(&[]),
     };
+
+    pub fn this_members_of(&self, function: Loc) -> &[ThisMember] {
+        let all = self.this_members;
+        let (_, rest) = all.split_at(all.partition_point(|it| it.function.start < function.start));
+        rest.split_at(rest.partition_point(|it| it.function == function))
+            .0
+    }
 
     #[inline]
     pub fn close_brace_loc(&self, open_brace_loc: Loc) -> Option<Loc> {

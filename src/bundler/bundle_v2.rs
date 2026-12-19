@@ -2385,11 +2385,8 @@ pub mod bv2_impl {
                 );
             }
 
-            if self.graph.pending_items == 0
-                && !self.graph.cancelled
-                && self.dev_server_handle().is_none()
-            {
-                self.untrack_namespaces_used_as_this();
+            if !self.graph.cancelled && self.dev_server_handle().is_none() {
+                while self.graph.pending_items == 0 && self.track_exports_read_through_this() {}
             }
 
             if self.graph.pending_items == 0 {
@@ -8072,7 +8069,7 @@ pub mod bv2_impl {
         }
     }
 
-    fn get_redirect_id(id: u32) -> Option<u32> {
+    pub(crate) fn get_redirect_id(id: u32) -> Option<u32> {
         if id == u32::MAX {
             return None;
         }

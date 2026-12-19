@@ -1175,7 +1175,10 @@ pub struct FnOnlyDataVisit {
     /// has been shadowed and is now inaccessible.
     pub(crate) is_this_nested: bool,
     pub(crate) is_this_possibly_uninitialized: bool,
-    pub(crate) reads_this: bool,
+    /// See `ThisMember::function`.
+    pub(crate) top_level_function: Option<bun_ast::Loc>,
+    /// The uses of `this` and `new.target` that are not a `ThisMember`.
+    pub(crate) other_uses_of_this: i32,
 }
 
 /// Due to ES6 destructuring patterns, there are many cases where it's

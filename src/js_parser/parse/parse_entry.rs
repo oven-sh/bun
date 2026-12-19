@@ -1681,6 +1681,7 @@ impl<'a, 'log> Parser<'a, 'log> {
                     bun_ast::ast_result::DynamicImportUse {
                         aliases: bun_ast::StoreSlice::new(aliases),
                         called_aliases: bun_ast::StoreSlice::new(called_aliases),
+                        aliases_needing_this: Default::default(),
                         items: bun_ast::StoreSlice::new(items),
                         needs_namespace_object: rec.needs_value
                             || p.dynamic_import_needs_object

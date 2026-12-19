@@ -1,8 +1,9 @@
 // https://github.com/oven-sh/bun/issues/15734
 import { describe, expect, test } from "bun:test";
-import { copyFileSync, mkdirSync, writeFileSync } from "fs";
+import { copyFileSync, mkdirSync, renameSync, writeFileSync } from "fs";
 import { bunEnv, bunExe, isLinux, isWindows, substDrive, tempDir } from "harness";
 import { join, sep } from "path";
+import { unsupported as aotIsUnsupported } from "../aot/harness/compiler";
 
 // `bun build --compile` copies + rewrites the whole bun binary (~1GB under
 // debug+ASAN), which blows the 5s default.
@@ -535,22 +536,68 @@ describe.skipIf(!cc)("loadExtension() of a SQLite extension in the executable", 
     static int say(const char *text) { return write(1, text, strlen(text)) < 0; }
     ${entryPoints.map(name => `int ${name}(void *db, char **error, const void *api) { return say("${name}\\n"); }`).join("\n")}
   `;
+  const sources = {
+    "hello.c": extension("sqlite3_hello_init", "sqlite3_other_init"),
+    "example.c": extension("sqlite3_example5_init"),
+    "fixed.c": extension("sqlite3_fixed_init", "sqlite3_extension_init"),
+    "extensions/.keep": "",
+  };
+  async function buildExtensions(cwd: string) {
+    for (const [source, library] of [
+      ["hello.c", "hello.so"],
+      ["example.c", "libExample5.4.3.so"],
+      ["fixed.c", "fixed.so"],
+    ]) {
+      await using proc = Bun.spawn({
+        cmd: [cc!, "-shared", "-fPIC", "-o", join("extensions", library), source],
+        cwd,
+        env: bunEnv,
+        stdout: "inherit",
+        stderr: "inherit",
+      });
+      expect(await proc.exited).toBe(0);
+    }
+  }
+  // Says which call it is, then the extension says which entry point SQLite called.
+  const load = /* ts */ `
+    function load(database: { loadExtension(path: string, entryPoint?: string): void; close(): void }, label: string[], path: string, entryPoint?: string) {
+      // The extension writes to the same descriptor, so this is written at once.
+      writeSync(1, [...label, entryPoint ?? "", ""].join(" | "));
+      try {
+        database.loadExtension(path, entryPoint);
+      } catch (error) {
+        // The rest of the message is the loader's, and it names the file that it was given.
+        const { message } = error as Error;
+        const named = /sqlite3_\\w+_init|missing\\.so\\.so|extension loading is not allowed/.exec(message);
+        writeSync(1, "threw: " + (named?.[0] ?? message) + "\\n");
+      }
+      database.close();
+    }
+  `;
+  async function run(cmd: string[], cwd: string, tmpdir: string) {
+    await using proc = Bun.spawn({
+      cmd,
+      cwd,
+      env: { ...bunEnv, BUN_TMPDIR: tmpdir, TMPDIR: tmpdir },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, code] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout: stdout.trim().split("\n"), stderr, code };
+  }
 
   test(
     "bun:sqlite and node:sqlite load it with the entry point of its name in the executable",
     async () => {
       using dir = tempDir("bunfs-sqlite-extension", {
-        "hello.c": extension("sqlite3_hello_init", "sqlite3_other_init"),
-        "example.c": extension("sqlite3_example5_init"),
-        "fixed.c": extension("sqlite3_fixed_init", "sqlite3_extension_init"),
-        "extensions/.keep": "",
+        ...sources,
         "not-a-folder": "",
         "index.ts": /* ts */ `
           import { Database } from "bun:sqlite";
           import { readdirSync, writeSync } from "node:fs";
           import { DatabaseSync } from "node:sqlite";
           import hashed from "./extensions/hello.so" with { type: "file" };
-
+          ${load}
           const [mode, tmpdir] = process.argv.slice(2);
           const folder = import.meta.dir + "/extensions/";
           const modules = {
@@ -571,55 +618,21 @@ describe.skipIf(!cc)("loadExtension() of a SQLite extension in the executable", 
           for (const [name, open] of Object.entries(modules)) {
             if (mode === "refused" && name === "bun:sqlite") continue;
             for (const [path, entryPoint] of mode === "all" ? calls : calls.slice(0, 1)) {
-              const database = open();
-              const label = path === hashed ? "hashed name" : path.slice(folder.length);
-              // The extension writes to the same descriptor, so this is written at once.
-              writeSync(1, [name, label, entryPoint ?? "", ""].join(" | "));
-              try {
-                database.loadExtension(path, entryPoint);
-              } catch (error) {
-                // The rest of the message is the loader's, and it names the file that it was given.
-                const { message } = error as Error;
-                const named = /sqlite3_\\w+_init|missing\\.so\\.so|extension loading is not allowed/.exec(message);
-                writeSync(1, "threw: " + (named?.[0] ?? message) + "\\n");
-              }
-              database.close();
+              load(open(), [name, path === hashed ? "hashed name" : path.slice(folder.length)], path, entryPoint);
             }
           }
           if (tmpdir) console.log(readdirSync(tmpdir).length, "in the folder for temporary files");
         `,
       });
       const cwd = String(dir);
-      for (const [source, library] of [
-        ["hello.c", "hello.so"],
-        ["example.c", "libExample5.4.3.so"],
-        ["fixed.c", "fixed.so"],
-      ]) {
-        await using proc = Bun.spawn({
-          cmd: [cc!, "-shared", "-fPIC", "-o", join("extensions", library), source],
-          cwd,
-          env: bunEnv,
-          stdout: "inherit",
-          stderr: "inherit",
-        });
-        expect(await proc.exited).toBe(0);
-      }
+      await buildExtensions(cwd);
       copyFileSync(join(cwd, "extensions", "hello.so"), join(cwd, "extensions", "absent7.so"));
       await compile(cwd, ["--asset", "./extensions"]);
 
-      const runWith = async (mode: string, tmpdir: string, isFolder = true) => {
+      const runWith = (mode: string, tmpdir: string, isFolder = true) => {
         if (isFolder) mkdirSync(tmpdir);
-        await using proc = Bun.spawn({
-          cmd: [join(cwd, "app"), mode, ...(isFolder ? [tmpdir] : [])],
-          cwd: "/tmp",
-          env: { ...bunEnv, BUN_TMPDIR: tmpdir, TMPDIR: tmpdir },
-          stdout: "pipe",
-          stderr: "pipe",
-        });
-        const [stdout, stderr, code] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-        return { stdout: stdout.trim().split("\n"), stderr, code };
+        return run([join(cwd, "app"), mode, ...(isFolder ? [tmpdir] : [])], "/tmp", tmpdir);
       };
-
       const loads = (name: string) => [
         `${name} | hello.so |  | sqlite3_hello_init`,
         `${name} | hello |  | sqlite3_hello_init`,
@@ -651,6 +664,51 @@ describe.skipIf(!cc)("loadExtension() of a SQLite extension in the executable", 
       // Without a folder for temporary files the copy is a file in memory, which has a number for its name.
       expect(await runWith("one", join(cwd, "not-a-folder"), false)).toEqual({
         stdout: ["bun:sqlite | hello.so |  | sqlite3_hello_init", "node:sqlite | hello.so |  | sqlite3_hello_init"],
+        stderr: "",
+        code: 0,
+      });
+    },
+    TIMEOUT * 2,
+  );
+
+  // With --aot a file of the executable is also found at the path that it had when the executable was built.
+  test.skipIf(!!aotIsUnsupported)(
+    "an executable built with --aot loads it by its source path, after a file on the disk",
+    async () => {
+      using dir = tempDir("bunfs-sqlite-extension-aot", {
+        ...sources,
+        "index.ts": /* ts */ `
+          import { Database } from "bun:sqlite";
+          import { writeSync } from "node:fs";
+          ${load}
+          const calls: [string, string?][] = [
+            [__dirname + "/extensions/hello.so"],
+            ["./extensions/hello"],
+            ["extensions/libExample5.4.3.so"],
+            ["./extensions/fixed", "sqlite3_other_init"],
+          ];
+          for (const [path, entryPoint] of calls) {
+            load(new Database(":memory:"), [path.replace(__dirname, "<sources>")], path, entryPoint);
+          }
+        `,
+      });
+      const cwd = String(dir);
+      await buildExtensions(cwd);
+      await compile(cwd, ["--aot", "--asset", "./extensions"]);
+
+      // SQLite opens a path as it is before it adds the suffix, and the disk has this one.
+      renameSync(join(cwd, "extensions"), join(cwd, "moved-away"));
+      mkdirSync(join(cwd, "extensions"));
+      copyFileSync(join(cwd, "moved-away", "hello.so"), join(cwd, "extensions", "fixed"));
+      mkdirSync(join(cwd, "tmp"));
+
+      expect(await run([join(cwd, "app")], cwd, join(cwd, "tmp"))).toEqual({
+        stdout: [
+          "<sources>/extensions/hello.so |  | sqlite3_hello_init",
+          "./extensions/hello |  | sqlite3_hello_init",
+          "extensions/libExample5.4.3.so |  | sqlite3_example5_init",
+          "./extensions/fixed | sqlite3_other_init | sqlite3_other_init",
+        ],
         stderr: "",
         code: 0,
       });

@@ -4917,9 +4917,9 @@ pub(crate) unsafe extern "C" fn Bun__loadEmbeddedSQLiteExtension(
     context: *mut c_void,
     unwritten: &mut bun_core::String,
 ) -> EmbeddedSQLiteExtension {
-    if bun_standalone_graph::Graph::get_ref().is_none() {
+    let Some(graph) = bun_standalone_graph::Graph::get_ref() else {
         return EmbeddedSQLiteExtension::IsNotEmbedded;
-    }
+    };
     // SAFETY: the caller's contract.
     let path = unsafe { bun_core::ffi::cstr(path) }.to_bytes();
     let written = bun_removable_features::call_removable_or!(
@@ -4927,6 +4927,7 @@ pub(crate) unsafe extern "C" fn Bun__loadEmbeddedSQLiteExtension(
         ReturnDefault,
         { Ok(None) },
         write_embedded_sqlite_extension,
+        graph,
         path
     );
     let written = match written {
@@ -4962,7 +4963,10 @@ const SQLITE_DLOPEN_FLAGS: i32 = libc::RTLD_NOW | libc::RTLD_GLOBAL;
 const SQLITE_DLOPEN_FLAGS: i32 = bun_sys::RTLD::LAZY;
 
 /// Where the disk has the file of the executable that `sqlite3_load_extension(path)` is to load.
-fn write_embedded_sqlite_extension(path: &[u8]) -> bun_sys::Result<Option<bun_paths::Path>> {
+fn write_embedded_sqlite_extension(
+    graph: &bun_standalone_graph::Graph,
+    path: &[u8],
+) -> bun_sys::Result<Option<bun_paths::Path>> {
     const SUFFIX: &[u8] = if cfg!(windows) {
         b"dll"
     } else if cfg!(target_os = "macos") {
@@ -4970,6 +4974,16 @@ fn write_embedded_sqlite_extension(path: &[u8]) -> bun_sys::Result<Option<bun_pa
     } else {
         b"so"
     };
+    let is_under_root = bun_standalone_graph::is_bun_standalone_file_path(path);
+    // Outside of its root an executable has files only if it keeps its source paths. It finds a relative one from the
+    // working directory, which is looked up once for the two names.
+    if !is_under_root && graph.compiled_program.is_none() {
+        return Ok(None);
+    }
+    let absolute = (!is_under_root && !bun_paths::is_absolute(path))
+        .then(|| bun_standalone_graph::normalize_source_path(path))
+        .flatten();
+    let path = absolute.as_deref().unwrap_or(path);
     if let Some(written) = resolve_embedded_file(path, SUFFIX)? {
         return Ok(Some(written));
     }
@@ -4981,9 +4995,8 @@ fn write_embedded_sqlite_extension(path: &[u8]) -> bun_sys::Result<Option<bun_pa
     if !is_built {
         return Ok(None);
     }
-    let is_under_root = bun_options_types::standalone_path::is_bun_standalone_file_path(path);
     match resolve_embedded_file(with_suffix.as_bytes(), SUFFIX)? {
-        // It opens the path as it is first, and an executable that keeps its source paths finds its files at paths of the disk.
+        // It opens the path as it is first, and the disk can have a file at a source path.
         Some(_) if !is_under_root && bun_sys::exists(path) => Ok(None),
         written => Ok(written),
     }

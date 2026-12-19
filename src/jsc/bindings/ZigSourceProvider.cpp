@@ -129,6 +129,10 @@ Ref<SourceProvider> SourceProvider::create(
     if (isCodeCoverageEnabled && !isBuiltin) {
         BunString sourceURLBunString = Bun::toString(sourceURLString);
         shouldGenerateCodeCoverage = BunTest__shouldGenerateCodeCoverage(&sourceURLBunString);
+        // An import() of a CommonJS file that has run makes a text that never runs. It isn't always the same text, and then it would
+        // take the place of the one that ran.
+        if (shouldGenerateCodeCoverage && sourceType == JSC::SourceProviderSourceType::Program && Bun::hasFileRunAsCommonJS(globalObject, sourceURLString))
+            shouldGenerateCodeCoverage = false;
     }
 
     const auto getSourceOrigin = [&]() -> SourceOrigin {

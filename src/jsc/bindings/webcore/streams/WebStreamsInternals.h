@@ -117,7 +117,7 @@ JSC::JSObject* extractSizeAlgorithm(const QueuingStrategyDict&); // userJS: no �
 // spec IsNonNegativeNumber(v) — pure type + range test, NO coercion.
 bool isNonNegativeNumber(JSC::JSValue); // userJS: no — WebStreamsMisc.cpp
 // spec TransferArrayBuffer(O). Throws TypeError on a non-transferable buffer.
-// (Runs no JS, but DETACHES `buffer`: callers must re-read any cached view length/vector()
+// (Runs no JS, but DETACHES `buffer`, or copies it if it is pinned: callers must re-read any cached view length/vector()
 // of the SOURCE buffer afterward.)
 RefPtr<JSC::ArrayBuffer> transferArrayBufferImpl(JSC::JSGlobalObject*, JSC::ArrayBuffer&); // userJS: no — WebStreamsMisc.cpp
 bool canTransferArrayBuffer(JSC::ArrayBuffer&); // userJS: no — WebStreamsMisc.cpp
@@ -709,6 +709,7 @@ void ReadableStream__cancelWithReason(JSC::EncodedJSValue possibleReadableStream
 uint8_t ReadableStream__bodyFacts(JSC::EncodedJSValue possibleReadableStream); // userJS: no
 void ReadableStream__setBodyFacts(JSC::EncodedJSValue possibleReadableStream, uint8_t facts); // userJS: no
 bool ReadableStream__isClosedUnread(JSC::EncodedJSValue possibleReadableStream, Zig::GlobalObject*); // userJS: no
+JSC::EncodedJSValue ReadableStream__storedError(JSC::EncodedJSValue possibleReadableStream); // userJS: no
 void ReadableStream__markConsumedAsBody(JSC::EncodedJSValue possibleReadableStream, Zig::GlobalObject*); // userJS: no
 void ReadableStream__closeConsumedAsBody(JSC::EncodedJSValue possibleReadableStream, Zig::GlobalObject*); // userJS: no
 JSC::EncodedJSValue ReadableStream__empty(Zig::GlobalObject*); // userJS: no

@@ -15,8 +15,12 @@ use bun_core::StackCheck;
 use bun_alloc::{ArenaVec as BumpVec, ArenaVecExt as _};
 use bun_ast::{E, Expr, G};
 use bun_ast::{Loc, Log, Source, usize2loc};
-use bun_core::lexer as identifier;
 use bun_core::strings;
+
+/// What an unquoted key is made of; used by `JSON5.stringify` to quote the keys the parser would reject.
+pub mod identifier {
+    pub use bun_core::lexer::{is_identifier_part, is_identifier_start};
+}
 
 /// Whose rules say where a `//` comment ends.
 #[derive(Clone, Copy, PartialEq, Eq)]

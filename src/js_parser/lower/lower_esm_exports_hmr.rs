@@ -2,7 +2,7 @@
 use bun_alloc::{AllocError, AstAlloc};
 use bun_ast::import_record;
 use bun_collections::VecExt;
-use bun_collections::{HashMap, StringArrayHashMap};
+use bun_collections::{ArrayHashMap, HashMap, StringArrayHashMap};
 
 use crate::p::P;
 use crate::parser::{ReactRefresh, Ref};
@@ -12,6 +12,9 @@ use bun_ast::{self as js_ast, B, Binding, E, Expr, G, S, Stmt};
 pub(crate) struct ConvertESMExportsForHmr<'a> {
     pub last_part: &'a mut js_ast::Part,
     pub imports_seen: StringArrayHashMap<ImportRef>,
+    /// The imports with a `type` that names a loader: the loader can make another module of the
+    /// same specifier. Empty, and without a heap block, until the first one.
+    pub typed_imports_seen: ArrayHashMap<js_ast::Loader, StringArrayHashMap<ImportRef>>,
     pub exports: Vec<HmrExport>,
     pub stmts: Vec<Stmt>,
     /// The local that holds the namespace object for the stores of the body, once one needs it.
@@ -353,8 +356,8 @@ impl<'a> ConvertESMExportsForHmr<'a> {
         Ok(())
     }
 
-    /// Deduplicates imports, returning a previously used Ref and import record
-    /// index if present.
+    /// Deduplicates imports of one specifier and loader, returning a previously
+    /// used Ref and import record index if present.
     fn deduplicated_import<'p, const TS: bool>(
         &mut self,
         p: &mut P<'p, '_, TS>,
@@ -365,10 +368,13 @@ impl<'a> ConvertESMExportsForHmr<'a> {
         default_name: Option<js_ast::LocRef>,
         loc: bun_ast::Loc,
     ) -> DeduplicatedImportResult {
-        let path_text = p.import_records.items()[import_record_index as usize]
-            .path
-            .text;
-        let gop = self.imports_seen.get_or_put(path_text);
+        let record = &p.import_records.items()[import_record_index as usize];
+        let path_text = record.path.text;
+        let imports_seen = match record.loader {
+            None => &mut self.imports_seen,
+            Some(loader) => self.typed_imports_seen.get_or_put(loader).value_ptr,
+        };
+        let gop = imports_seen.get_or_put(path_text);
         if gop.found_existing {
             let stmt_index = gop.value_ptr.stmt_index;
             // Disable this one since an older record is getting used.  It isn't

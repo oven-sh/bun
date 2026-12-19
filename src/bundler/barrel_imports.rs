@@ -329,7 +329,34 @@ fn record_target(
     if rec.source_index.is_valid() {
         return Some(rec.source_index.get());
     }
-    map?.get_path(&rec.path)
+    map?.get_keyed(&rec.path, rec.key_loader())
+}
+
+/// The module of a named import's record: its resolved path and key loader. HMR lowering merges a
+/// statement into the first one of its specifier and `with { type }`, and only that one's record
+/// is resolved: a merged record gets the module of a resolved record of the same specifier and loader.
+/// `hmr_records` are the importer's records in the dev server, and empty otherwise.
+fn named_import_module<'a>(
+    ir: &bun_ast::ImportRecord<'a>,
+    hmr_records: &[bun_ast::ImportRecord<'a>],
+    dedup_fallback: &StringArrayHashMap<bun_paths::fs::Path<'a>>,
+) -> (bun_paths::fs::Path<'a>, Option<bun_ast::Loader>) {
+    if !ir.flags.contains(import_record::Flags::IS_UNUSED) {
+        return (ir.path, ir.key_loader());
+    }
+    let resolved = match ir.loader {
+        None => dedup_fallback.get(ir.path.text).map(|path| (*path, None)),
+        // Rare. A resolved record holds the loader that the bundler used for it.
+        Some(_) => hmr_records
+            .iter()
+            .find(|sibling| {
+                sibling.loader == ir.loader
+                    && sibling.original_path == ir.path.text
+                    && !sibling.flags.contains(import_record::Flags::IS_UNUSED)
+            })
+            .map(|sibling| (sibling.path, sibling.key_loader())),
+    };
+    resolved.unwrap_or((ir.path, None))
 }
 
 /// The export names the result of `import()` / `require()` record `idx` can
@@ -420,17 +447,22 @@ pub(crate) fn schedule_barrel_deferred_imports(
     // so we can detect bare imports (those with no specific export bindings).
     let mut named_ir_indices = AutoBitSet::init_empty(file_import_records.len())?;
 
-    // In HMR, ConvertESMExportsForHmr deduplicates import records by path:
-    // two `import { X } from 'mod'` statements become one, and the second
-    // record is marked is_unused=true. resolveImportRecords then skips those
+    // In HMR, ConvertESMExportsForHmr deduplicates import records by path and
+    // `with { type }`: two `import { X } from 'mod'` statements become one, and
+    // the second record is marked is_unused=true. resolveImportRecords then skips those
     // records, so their path.text stays as the raw specifier while the
     // surviving record's path.text becomes the resolved absolute path.
     // named_imports entries created for the dedup'd record still point at
     // its index, so the direct path lookup below fails for those entries.
-    // Build a fallback: raw specifier → surviving record's resolved path,
-    // using non-unused records in this file. See #28886.
+    // Build a fallback: raw specifier → the resolved path of a record whose
+    // module has no key loader, using non-unused records in this file. See #28886.
     let mut dedup_fallback: StringArrayHashMap<bun_paths::fs::Path<'_>> =
         StringArrayHashMap::default();
+    let hmr_records: &[bun_ast::ImportRecord] = if dev_handle.is_some() {
+        file_import_records.as_slice()
+    } else {
+        &[]
+    };
     if dev_handle.is_some() {
         for ir_probe in file_import_records.as_slice() {
             if ir_probe.flags.contains(import_record::Flags::IS_UNUSED)
@@ -442,6 +474,9 @@ pub(crate) fn schedule_barrel_deferred_imports(
                 continue;
             }
             if ir_probe.original_path == ir_probe.path.text {
+                continue;
+            }
+            if ir_probe.key_loader().is_some() {
                 continue;
             }
             dedup_fallback.put(ir_probe.original_path, ir_probe.path);
@@ -466,15 +501,11 @@ pub(crate) fn schedule_barrel_deferred_imports(
         // For dedup'd HMR records (is_unused), fall back to a sibling's
         // resolved path text since the record itself still has the raw
         // specifier in path.text.
-        let resolved_path = if ir.flags.contains(import_record::Flags::IS_UNUSED) {
-            dedup_fallback.get(ir.path.text).copied().unwrap_or(ir.path)
-        } else {
-            ir.path
-        };
+        let (resolved_path, key_loader) = named_import_module(ir, hmr_records, &dedup_fallback);
         let target = if ir.source_index.is_valid() {
             ir.source_index.get()
         } else if let Some(map) = path_to_source_index_map {
-            match map.get_path(&resolved_path) {
+            match map.get_keyed(&resolved_path, key_loader) {
                 Some(t) => t,
                 None => continue,
             }
@@ -555,15 +586,11 @@ pub(crate) fn schedule_barrel_deferred_imports(
         if matches!(ir.kind, ImportKind::Require | ImportKind::Dynamic) {
             continue;
         }
-        let resolved_path = if ir.flags.contains(import_record::Flags::IS_UNUSED) {
-            dedup_fallback.get(ir.path.text).copied().unwrap_or(ir.path)
-        } else {
-            ir.path
-        };
+        let (resolved_path, key_loader) = named_import_module(ir, hmr_records, &dedup_fallback);
         let ir_target = if ir.source_index.is_valid() {
             ir.source_index.get()
         } else if let Some(map) = path_to_source_index_map {
-            match map.get_path(&resolved_path) {
+            match map.get_keyed(&resolved_path, key_loader) {
                 Some(t) => t,
                 None => continue,
             }

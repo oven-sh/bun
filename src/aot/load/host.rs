@@ -1625,6 +1625,10 @@ impl CodeHost for LoadHost<'_> {
                 .is_some_and(|written| is_taken_by_written_type(loader, written))
     }
 
+    fn is_for_other_libc(&self, path: &[u8]) -> bool {
+        self.input.provider.is_for_other_libc(path)
+    }
+
     fn stands_for_text_that_cannot_be_read(&self, payload: &HostPayload) -> bool {
         let source = payload.downcast_ref::<ParsedSource>();
         source.is_some_and(|it| it.parse_failure.is_some())

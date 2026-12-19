@@ -283,6 +283,90 @@ for (const name of [\`../build/numbers-\${platform()}.node\`, \`@numbers/addon-\
     [`app/node_modules/@numbers/library-${platform}/package.json`]: `{ "name": "@numbers/library-${platform}" }`,
   };
 
+  test.skipIf(!!without("C compiler") || !isLinux)(
+    "a package for another C library isn't embedded where the program works out its name",
+    async () => {
+      const nameOfOther = isMusl ? "libc.so.6" : "libc.musl-x86_64.so.1";
+      using dir = tempDir("aot-package-for-other-libc", {
+        ...packagesOfPlatform,
+        "app/main.cjs": `console.log(require("numbers").add(40, 2));\n`,
+        "app/node_modules/@numbers/addon-for-other-libc/package.json": JSON.stringify({
+          name: "@numbers/addon-for-other-libc",
+          exports: { "./numbers.node": "./lib/numbers.node" },
+        }),
+      });
+      const [own, other] = [platform, "for-other-libc"].map(it => `node_modules/@numbers/addon-${it}/lib/numbers.node`);
+      for (const it of [own, other]) mkdirSync(dirname(join(String(dir), "app", it)), { recursive: true });
+      const library = join(String(dir), nameOfOther);
+      await compileC(String(dir), library, `-Wl,-soname,${nameOfOther}`, "library.c");
+      await compileC(String(dir), join(String(dir), "app", own), addonSource);
+      await compileC(String(dir), join(String(dir), "app", other), addonSource, "-Wl,--no-as-needed", library);
+      const { plain, compiled } = await bothWays(String(dir), "./main.cjs", "--metafile=../meta.json");
+      expect(plain).toEqual({ stdout: "42\n", stderr: "", exitCode: 0 });
+      expect(compiled).toEqual(plain);
+      const { inputs } = JSON.parse(readFileSync(join(String(dir), "meta.json"), "utf8"));
+      expect(Object.keys(inputs).filter(it => it.endsWith(".node"))).toEqual([own]);
+    },
+    120_000,
+  );
+
+  test.skipIf(!!without("C compiler") || !isLinux)(
+    "the library of an addon for another C library isn't embedded",
+    async () => {
+      const nameOfOther = isMusl ? "libc.so.6" : "libc.musl-x86_64.so.1";
+      const packages = Object.fromEntries(
+        ["own", "other"].flatMap(it => [
+          [`app/node_modules/@numbers/${it}/package.json`, `{ "name": "@numbers/${it}", "main": "index.js" }`],
+          [
+            `app/node_modules/@numbers/${it}/index.js`,
+            `try { require.resolve("@numbers/library-${it}/binary"); } catch {}
+module.exports = require("./lib/numbers.node");
+`,
+          ],
+          [
+            `app/node_modules/@numbers/library-${it}/package.json`,
+            `{ "name": "@numbers/library-${it}", "exports": { "./binary": "./lib/libnumber.so.1" } }`,
+          ],
+        ]),
+      );
+      using dir = tempDir("aot-library-for-other-libc", {
+        ...packages,
+        "library.c": "int number_of_library(void) { return 2; }\n",
+        "app/main.cjs": `console.log(require("numbers").add(40, 2));\n`,
+        "app/node_modules/numbers/package.json": manifest("numbers"),
+        "app/node_modules/numbers/lib/index.js": `switch (process.env.LIBC_OF_NUMBERS) {
+  case "other":
+    module.exports = require("@numbers/other");
+    break;
+  default:
+    module.exports = require("@numbers/own");
+}
+`,
+      });
+      const packageOf = (name: string) => join(String(dir), "app/node_modules/@numbers", name, "lib");
+      const libc = join(String(dir), nameOfOther);
+      await compileC(String(dir), libc, `-Wl,-soname,${nameOfOther}`, "library.c");
+      for (const it of ["own", "other"]) {
+        mkdirSync(packageOf(it));
+        mkdirSync(packageOf(`library-${it}`));
+        const needed = it === "other" ? ["-Wl,--no-as-needed", libc] : [];
+        const library = join(packageOf(`library-${it}`), "libnumber.so.1");
+        await compileC(String(dir), library, "-Wl,-soname,libnumber.so.1", "library.c", ...needed);
+        const link = ["-Wl,--no-as-needed", library, `-Wl,-rpath,$ORIGIN/../../library-${it}/lib`];
+        await compileC(String(dir), join(packageOf(it), "numbers.node"), addonSource, ...link, ...needed);
+      }
+      const { plain, built, compiled } = await bothWays(String(dir), "./main.cjs", "--metafile=../meta.json");
+      expect(plain).toEqual({ stdout: "42\n", stderr: "", exitCode: 0 });
+      expect(compiled).toEqual(plain);
+      expect(warnings(built)).toEqual([]);
+      const { inputs } = JSON.parse(readFileSync(join(String(dir), "meta.json"), "utf8"));
+      expect(Object.keys(inputs).filter(it => it.endsWith(".so.1"))).toEqual([
+        "node_modules/@numbers/library-own/lib/libnumber.so.1",
+      ]);
+    },
+    120_000,
+  );
+
   test.skipIf(!!without("C compiler")).each([
     ["by a name that it works out", `import numbers from "numbers";`],
     [

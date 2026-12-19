@@ -732,10 +732,18 @@ fn embed_files_for_addons(
     let addons = files.compiled_files().iter().copied();
     for addon in addons.filter(|&file| path_of(file).ends_with(b".node")) {
         let module = path_of(addon);
-        for library in provider.list_libraries_beside_addon(module) {
+        let (beside, needed) = match provider.is_for_other_libc(module) {
+            // It can't be loaded.
+            true => (Vec::new(), Vec::new()),
+            false => (
+                provider.list_libraries_beside_addon(module),
+                provider.find_libraries_of_addon(module),
+            ),
+        };
+        for library in beside {
             provider.embed_file_implicitly(entry, module, &library);
         }
-        for library in provider.find_libraries_of_addon(module) {
+        for library in needed {
             let is_found = library.can_be_embedded
                 && (provider.embed_file_implicitly(entry, module, &library.path)
                     || provider.is_in_asset(&library.path));

@@ -34,7 +34,7 @@ use bun_sema::atom::Interner;
 use bun_sema::fold::FoldOptions;
 use bun_sema::hir_from_data::DataModule;
 use bun_sema::resolve::{AOT_CONDITION, CodeFailure, CodeImportKind, FileSearch, FoundCode, Host};
-use bun_sema::util::FxHashSet;
+use bun_sema::util::{FxHashMap, FxHashSet};
 use bun_sema_driver::host::{from_native, is_below_backslash, is_regular_file, to_native};
 use bun_sort::SharedSort;
 use bun_threading::Guarded;
@@ -251,6 +251,8 @@ pub(crate) struct BundlerServices {
     project_directory: OnceLock<Option<Vec<u8>>>,
     names_wanted: NamesWanted,
     names_of_packages: Guarded<NamesOfPackages>,
+    /// The answers of `is_for_other_libc`, which has to read the whole file.
+    files_for_other_libc: Guarded<FxHashMap<Vec<u8>, bool>>,
 }
 
 pub(super) fn is_at_or_below(path: &[u8], ancestor: &[u8]) -> bool {
@@ -526,6 +528,7 @@ impl BundlerServices {
             project_directory: OnceLock::new(),
             names_wanted,
             names_of_packages: Guarded::new(NamesOfPackages::default()),
+            files_for_other_libc: Guarded::new(FxHashMap::default()),
         }
     }
 
@@ -1131,6 +1134,25 @@ impl SourceProvider for BundlerServices {
             !is_copy && is_loadable
         });
         addons
+    }
+
+    fn is_for_other_libc(&self, path: &[u8]) -> bool {
+        let path = &*bun_paths::to_native(path);
+        if self.names_wanted.runs_in_place
+            || !(path.ends_with(b".node") || is_shared_library_name(path))
+            || !is_installed_package_file(path)
+        {
+            return false;
+        }
+        if let Some(&known) = self.files_for_other_libc.lock().get(path) {
+            return known;
+        }
+        let contents = bun_sys::File::read_from(bun_sys::Fd::cwd(), path);
+        let needed = contents.ok().and_then(|it| read_needed_libraries(&it));
+        let is_for_other_libc = needed.is_some_and(|it| it.is_for_other_libc());
+        let mut known = self.files_for_other_libc.lock();
+        known.insert(path.to_vec(), is_for_other_libc);
+        is_for_other_libc
     }
 
     fn list_libraries_beside_addon(&self, addon: &[u8]) -> Vec<Vec<u8>> {

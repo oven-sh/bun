@@ -334,6 +334,11 @@ pub trait SourceProvider: Sync {
         Vec::new()
     }
 
+    /// Whether `path` is an addon or a shared library of an installed package for the C library that Bun isn't linked with, musl or glibc.
+    fn is_for_other_libc(&self, _path: &[u8]) -> bool {
+        false
+    }
+
     /// The shared libraries in the folder of `addon`, a file of an installed package, that this machine can load.
     fn list_libraries_beside_addon(&self, _addon: &[u8]) -> Vec<Vec<u8>> {
         Vec::new()

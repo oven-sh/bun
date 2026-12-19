@@ -1360,6 +1360,8 @@ class ChildProcess extends EventEmitter {
               );
             pipe._handle = new OutputPipe(pipe);
             pipe._read = readOutputPipe;
+            pipe.read = readAndKeepFlowing;
+            pipe[require("internal/streams/native-readable").kOnListenerThrow] = reportAndKeepFlowing;
             this.#closesNeeded++;
             pipe.once("close", () => {
               pipe._handle = null;
@@ -1955,6 +1957,25 @@ function createStdin(sink: $Node.FileSink) {
 
 function readOutputPipe(this: { _handle: OutputPipe }, size: number) {
   this._handle.readStart(size);
+}
+
+// A 'data' listener that throws unwinds what would have asked for the next chunk. Node's pipe reads on by itself.
+function flowAfterThrow(stream: $Node.Readable) {
+  while (stream.readableFlowing && !stream.destroyed && stream.read() !== null);
+}
+
+function readAndKeepFlowing(this: $Node.Readable, size?: number) {
+  try {
+    return require("internal/streams/readable").prototype.read.$call(this, size);
+  } catch (error) {
+    process.nextTick(flowAfterThrow, this);
+    throw error;
+  }
+}
+
+function reportAndKeepFlowing(this: $Node.Readable, error: unknown) {
+  reportUncaughtException(error);
+  process.nextTick(flowAfterThrow, this);
 }
 
 // Any other program may be an older Bun, or compiled with one, which only reads Bun's format.

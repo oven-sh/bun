@@ -2851,3 +2851,96 @@ it("takes a FileHandle as stdio", async () => {
   expect(await once(spawn(bunExe(), args, options), "close")).toEqual([0, null]);
   expect(fs.readFileSync(`${dir}/output`, "utf8")).toBe("ab");
 });
+
+describe.concurrent("a 'data' listener of child.stdout", () => {
+  async function run(script: string) {
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  }
+  const recordErrors = `
+    const errors = [];
+    process.on("uncaughtException", (error, origin) => errors.push(origin));
+    process.on("unhandledRejection", () => errors.push("unhandledRejection"));
+  `;
+
+  it.each([
+    ["calls read()", "child.stdout.read()", "012"],
+    ["throws", "throw new Error('boom')", "012 uncaughtException uncaughtException uncaughtException"],
+  ])("that %s gets every chunk that it waits for", async (_, statement, expected) => {
+    const result = await run(`
+      ${recordErrors}
+      const child = require("child_process").spawn(process.execPath, ["-e", "process.stdin.pipe(process.stdout)"]);
+      const chunks = [];
+      child.stdin.write("0");
+      child.stdout.on("data", chunk => {
+        if (chunks.push(chunk) < 3) child.stdin.write(String(chunks.length));
+        else child.stdin.end();
+        ${statement};
+      });
+      process.on("unhandledRejection", () => child.kill());
+      child.on("close", () => console.log([chunks.join(""), ...errors].join(" ")));
+    `);
+    expect(result).toEqual({ stdout: expected + "\n", stderr: "", exitCode: 0 });
+  });
+
+  // Output that is in the pipe already is emitted by read(), and output that was waited for by push().
+  // Windows has no /bin/sh or head.
+  describe.skipIf(isWindows).each([
+    ["is there before the first read", `child.stdin.end(); child.stderr.once("data", listen);`],
+    ["comes after the first read", `listen(); setImmediate(() => child.stdin.end());`],
+  ])("that throws at a flood that %s", (_, start) => {
+    const flood = (onData: string) => `
+      const command = "read _; printf a; echo >&2; exec head -c 2000000 /dev/zero";
+      const child = require("child_process").spawn("/bin/sh", ["-c", command]);
+      function listen() {
+        child.stdout.on("data", chunk => {
+          ${onData};
+          throw new Error("boom");
+        });
+      }
+      ${start}
+    `;
+
+    it("gets all of it, with one 'uncaughtException' for each chunk", async () => {
+      const result = await run(`
+        ${recordErrors}
+        let bytes = 0, calls = 0;
+        ${flood("bytes += chunk.length, calls++")}
+        process.on("unhandledRejection", () => child.kill());
+        child.on("close", () => console.log([bytes, calls - errors.length, ...new Set(errors)].join(" ")));
+      `);
+      expect(result).toEqual({ stdout: "2000001 0 uncaughtException\n", stderr: "", exitCode: 0 });
+    });
+
+    it("is not called again if that is fatal", async () => {
+      const result = await run(`
+        const { writeSync } = require("fs");
+        process.on("uncaughtExceptionMonitor", (error, origin) => writeSync(1, origin));
+        ${flood(`writeSync(1, "data ")`)}
+      `);
+      expect(result).toEqual({
+        stdout: "data uncaughtException",
+        stderr: expect.stringContaining("boom"),
+        exitCode: 1,
+      });
+    });
+  });
+});
+
+// Windows has no head.
+it.skipIf(isWindows).each([false, true])(
+  "a read() loop in an 'exit' listener returns the whole output ('readable' listener: %p)",
+  async listens => {
+    const size = isLinux ? 60000 : 4000;
+    const child = spawn("head", ["-c", String(size), "/dev/zero"], { stdio: ["ignore", "pipe"] });
+    let bytes = 0;
+    child.on("exit", () => {
+      if (listens) child.stdout!.on("readable", () => {});
+      for (let chunk; (chunk = child.stdout!.read());) bytes += chunk.length;
+      child.stdout!.destroy();
+    });
+    await once(child, "close");
+    expect(bytes).toBe(size);
+  },
+);

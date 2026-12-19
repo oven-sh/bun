@@ -22,6 +22,7 @@ const kPendingRead = Symbol("pendingRead");
 const kHasResized = Symbol("hasResized");
 const kRemainingChunk = Symbol("remainingChunk");
 const kFirstChunkSize = Symbol("firstChunkSize");
+const kOnListenerThrow = Symbol("onListenerThrow");
 
 const MIN_BUFFER_SIZE = 512;
 let dynamicallyAdjustChunkSize = (_?) => (
@@ -41,6 +42,8 @@ interface NativeReadable extends $Node.Readable {
   [kHasResized]: boolean;
   [kRemainingChunk]: Buffer | undefined;
   [kFirstChunkSize]: number;
+  /** Takes what a listener throws at a chunk that was waited for. Without it that is a rejection, as in Node's fromWeb(). */
+  [kOnListenerThrow]?: (error: unknown) => void;
   debugId: number;
 }
 
@@ -176,14 +179,19 @@ function read(this: NativeReadable, maxToRead: number) {
           `[${this.debugId}] pull, resolved: ${$isTypedArrayView(result) ? `<${result.byteLength} bytes>` : result}, closeState: ${this[kCloseState][0]}`,
         );
         this[kPendingRead] = false;
-        this[kRemainingChunk] = handleResult(this, result, chunk, this[kCloseState][0]);
+        try {
+          handleResult(this, result, chunk, this[kCloseState][0]);
+        } catch (error) {
+          if (!this[kOnListenerThrow]) throw error;
+          this[kOnListenerThrow](error);
+        }
       },
       reason => {
         errorOrDestroy(this, reason);
       },
     );
   } else {
-    this[kRemainingChunk] = handleResult(this, result, chunk, this[kCloseState][0]);
+    handleResult(this, result, chunk, this[kCloseState][0]);
   }
 }
 
@@ -193,16 +201,15 @@ function handleResult(stream: NativeReadable, result: any, chunk: Buffer | undef
     if (result >= stream[kHighWaterMark] && !stream[kHasResized] && !isClosed) {
       adjustHighWaterMark(stream);
     }
-    return handleNumberResult(stream, result, chunk, isClosed);
+    handleNumberResult(stream, result, chunk, isClosed);
   } else if (typeof result === "boolean") {
     $debug(`[${stream.debugId}] handleResult(${result})`, chunk, isClosed);
     process.nextTick(pushEof, stream);
-    return (chunk?.byteLength ?? 0) > 0 ? chunk : undefined;
   } else if ($isTypedArrayView(result)) {
     if (result.byteLength >= stream[kHighWaterMark] && !stream[kHasResized] && !isClosed) {
       adjustHighWaterMark(stream);
     }
-    return handleArrayBufferViewResult(stream, result, chunk, isClosed);
+    handleArrayBufferViewResult(stream, result, isClosed);
   } else {
     $assert(false, "Invalid result from pull");
   }
@@ -226,7 +233,8 @@ function pushAndCheck(stream: NativeReadable, chunk: Buffer | ArrayBufferView) {
 function handleNumberResult(stream: NativeReadable, result: number, chunk: Buffer | undefined, isClosed: boolean) {
   if (result > 0) {
     const slice = chunk!.subarray(0, result);
-    chunk = slice.byteLength < chunk!.byteLength ? chunk!.subarray(result) : undefined;
+    // Before the push: a 'data' listener that calls read() pulls into it.
+    stream[kRemainingChunk] = slice.byteLength < chunk!.byteLength ? chunk!.subarray(result) : undefined;
     if (slice.byteLength > 0) {
       pushAndCheck(stream, slice);
     }
@@ -235,16 +243,9 @@ function handleNumberResult(stream: NativeReadable, result: number, chunk: Buffe
   if (isClosed) {
     process.nextTick(pushEof, stream);
   }
-
-  return chunk;
 }
 
-function handleArrayBufferViewResult(
-  stream: NativeReadable,
-  result: ArrayBufferView,
-  chunk: Buffer | undefined,
-  isClosed: boolean,
-) {
+function handleArrayBufferViewResult(stream: NativeReadable, result: ArrayBufferView, isClosed: boolean) {
   if (result.byteLength > 0) {
     pushAndCheck(stream, result);
   }
@@ -252,8 +253,6 @@ function handleArrayBufferViewResult(
   if (isClosed) {
     process.nextTick(pushEof, stream);
   }
-
-  return chunk;
 }
 
 function adjustHighWaterMark(stream: NativeReadable) {
@@ -303,4 +302,4 @@ function unref(this: NativeReadable) {
   }
 }
 
-export default { constructNativeReadable, tryConstructNativeReadable };
+export default { constructNativeReadable, tryConstructNativeReadable, kOnListenerThrow };

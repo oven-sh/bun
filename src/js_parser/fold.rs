@@ -538,7 +538,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             p.ignore_usage(p.module_ref);
                             let value = match name {
                                 b"filename" => p.source.path.name().filename,
-                                _ => p.source.path.pretty,
+                                _ => {
+                                    bun_ast::Loader::pretty_path_without_type(p.source.path.pretty)
+                                }
                             };
                             return Some(p.new_expr(e_string_init(value), name_loc));
                         }

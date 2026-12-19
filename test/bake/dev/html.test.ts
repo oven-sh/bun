@@ -157,10 +157,184 @@ devTest("html references a json file that is cached as a module", {
     });
     await c.expectMessage("app");
 
-    // The dev server can only treat a file as one kind of module, so it serves the page without the link.
-    const html = await (await dev.fetch("/")).text();
-    expect(html).toInclude("<script");
-    expect(html).not.toInclude('rel="manifest"');
+    const href = async () => (await dev.fetch("/").text()).match(/rel="manifest" href="(.+?)"/)![1];
+    await dev.fetch(await href()).equals(`{ "name": "app" }`);
+
+    await c.expectReload(() => dev.writeNoChanges("index.html"));
+    await c.expectMessage("app");
+    await dev.fetch(await href()).equals(`{ "name": "app" }`);
+
+    await c.expectReload(() => dev.write("manifest.json", `{ "name": "edited" }`));
+    await c.expectMessage("edited");
+    await dev.fetch(await href()).equals(`{ "name": "edited" }`);
+  },
+});
+devTest("an edit to a page is loaded once the build is fixed", {
+  files: {
+    "index.html": emptyHtmlFile({ body: "before" }),
+    "style.css": `.a {\n color\n}`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await dev.write("index.html", emptyHtmlFile({ styles: ["style.css"], body: "<p>after</p>" }), {
+      errors: ["style.css:3:1: error: Unexpected end of input"],
+    });
+    await c.expectReload(() => dev.write("style.css", `.a { color: red; }`));
+    expect(await c.elemText("p")).toBe("after");
+    await c.style(".a").color.expect.toBe("red");
+  },
+});
+devTest("a page that waits for a fix gets the edits to its scripts", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `console.log("one"); import.meta.hot.accept();`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("one");
+    {
+      await using _batch = await dev.batchChanges({ errors: null });
+      await dev.write("index.html", emptyHtmlFile({ scripts: ["index.ts"], body: `<img src="./a.svg">` }));
+      await dev.patch("index.ts", { find: "one", replace: "two" });
+    }
+    await c.expectMessage("two");
+    await dev.patch("index.ts", { find: "two", replace: "three", errors: null });
+    await c.expectMessage("three");
+    await c.expectReload(() => dev.write("a.svg", `<svg/>`));
+    await c.expectMessage("three");
+  },
+});
+devTest("a page that waits for a fix still does after it shows another URL", {
+  files: {
+    "a.html": emptyHtmlFile({ scripts: ["a.ts"], body: "<p>before</p>" }),
+    "a.ts": ``,
+    "b.html": emptyHtmlFile({}),
+    "style.css": `.a {\n color\n}`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/a");
+    await dev.write("a.html", emptyHtmlFile({ styles: ["style.css"], scripts: ["a.ts"], body: "<p>after</p>" }), {
+      errors: ["style.css:3:1: error: Unexpected end of input"],
+    });
+    await c.js`{ history.pushState(null, "", "/b"); history.pushState(null, "", "/a"); }`;
+    await c.expectReload(() => dev.write("style.css", `.a { color: red; }`));
+    expect(await c.elemText("p")).toBe("after");
+  },
+});
+devTest("a page that waits for the fix of a script runs it once", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `import "./a";`,
+    "a.ts": `import.meta.hot.accept();`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await dev.write("a.ts", `(`, { errors: null });
+    await dev.write("index.html", emptyHtmlFile({ scripts: ["index.ts"], body: "edited" }), { errors: null });
+    await c.expectReload(() => dev.write("a.ts", `console.log("fixed"); import.meta.hot.accept();`));
+    await c.expectMessage("fixed");
+  },
+});
+devTest("a page that its script imports as text is bundled again", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"], body: "before" }),
+    "index.ts": `import text from "./index.html" with { type: "text" }; console.log(text);`,
+  },
+  async test(dev) {
+    await dev.fetch("/").expect.toInclude("before");
+    await dev.patch("index.html", { find: "before", replace: "after" });
+    await dev.fetch("/").expect.toInclude("after");
+  },
+});
+devTest("a page that shows the URL of another page keeps its stylesheets", {
+  files: {
+    "a.html": emptyHtmlFile({ styles: ["a.css"], scripts: ["a.ts"] }),
+    "a.css": `.a { color: red; }`,
+    "a.ts": `import.meta.hot.accept();`,
+    "b.html": emptyHtmlFile({}),
+    "empty.ts": `export {};`,
+  },
+  async test(dev) {
+    expect((await dev.fetch("/b")).status).toBe(200);
+    await using c = await dev.client("/a");
+    await c.js`{ history.pushState(null, "", "/b"); }`;
+    await dev.write("a.ts", `import "./empty"; import.meta.hot.accept();`);
+    await c.style(".a").color.expect.toBe("red");
+  },
+});
+devTest("a page keeps its stylesheets at the URL of a page that changed while nobody had it open", {
+  files: {
+    "a.html": emptyHtmlFile({ styles: ["a.css"], scripts: ["a.ts"] }),
+    "a.css": `.a { color: red; }`,
+    "a.ts": `import.meta.hot.accept();`,
+    "b.html": emptyHtmlFile({ scripts: ["b.ts"] }),
+    "b.css": `.b { color: red; }`,
+    "b.ts": `import "./b.css";`,
+  },
+  async test(dev) {
+    expect((await dev.fetch("/b")).status).toBe(200);
+    await using c = await dev.client("/a");
+    await dev.write("b.ts", `export {};`);
+    await c.js`{ history.pushState(null, "", "/b"); }`;
+    await dev.writeNoChanges("a.ts");
+    await c.style(".a").color.expect.toBe("red");
+  },
+});
+for (const script of [`export {};`, `import text from "./a.css" with { type: "text" }; console.log(text);`]) {
+  devTest(`a page is saved with a stylesheet that has never parsed (${script})`, {
+    files: {
+      "index.html": emptyHtmlFile({ styles: ["./a.css"], scripts: ["index.ts"] }),
+      "index.ts": script,
+      "a.css": `.a {\n color\n}`,
+    },
+    async test(dev) {
+      expect((await dev.fetch("/")).status).toBe(500);
+      {
+        await using _batch = await dev.batchChanges({ errors: null });
+        await dev.writeNoChanges("index.html");
+        await dev.writeNoChanges("a.css");
+      }
+      expect((await dev.fetch("/")).status).toBe(500);
+      await dev.write("a.css", `.a { color: red; }`);
+      await dev.fetch("/").expect.toInclude("<link");
+    },
+  });
+}
+devTest("a page links a broken stylesheet that another one @imports", {
+  files: {
+    "index.html": emptyHtmlFile({ styles: ["./root.css"] }),
+    "root.css": `@import "./a.css";`,
+    "a.css": `.a { color: red; }`,
+  },
+  async test(dev) {
+    expect((await dev.fetch("/")).status).toBe(200);
+    {
+      await using _batch = await dev.batchChanges({ errors: null });
+      await dev.write("a.css", `.a {\n color\n}`);
+      await dev.write("index.html", emptyHtmlFile({ styles: ["./root.css", "./a.css"] }));
+    }
+    expect((await dev.fetch("/")).status).toBe(500);
+    await dev.write("a.css", `.a { color: green; }`);
+    const links = [...(await dev.fetch("/").text()).matchAll(/href="(.+?)"/g)];
+    expect(links).toHaveLength(2);
+    for (const [, href] of links) await dev.fetch(href).expect.toInclude("green");
+  },
+});
+devTest("an edit to a page is loaded while another page is broken", {
+  files: {
+    "a.html": emptyHtmlFile({ scripts: ["a.ts"], body: "<p>before</p>" }),
+    "a.ts": `console.log("a");`,
+    "b.html": emptyHtmlFile({ scripts: ["b.ts"] }),
+    "b.ts": `export {};`,
+  },
+  async test(dev) {
+    await using _b = await dev.client("/b");
+    await using c = await dev.client("/a");
+    await c.expectMessage("a");
+    await dev.write("b.ts", `(`, { errors: ["b.ts:1:1: error: Unexpected end of file"] });
+    await c.expectReload(() => dev.patch("a.html", { find: "before", replace: "after", errors: null }));
+    await c.expectMessage("a");
+    expect(await c.elemText("p")).toBe("after");
   },
 });
 devTest("import then create", {

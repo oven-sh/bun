@@ -382,9 +382,9 @@ export class Dev extends EventEmitter {
    * Writes the file back without any changes
    * This is useful for triggering file watchers without modifying content
    */
-  async writeNoChanges(file: string): Promise<void> {
+  async writeNoChanges(file: string, options: { errors?: null | ErrorSpec[] } = {}): Promise<void> {
     const content = this.read(file);
-    await this.write(file, content, { dedent: false });
+    await this.write(file, content, { ...options, dedent: false });
   }
 
   /**

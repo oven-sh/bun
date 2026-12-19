@@ -17,8 +17,7 @@ pub(crate) type EntryIndex = bun_core::GenericIndex<u32, AssetsMarker>;
 
 #[derive(Default)]
 pub(crate) struct Assets {
-    /// Keys are absolute paths. `StringArrayHashMap` stores owned `Box<[u8]>`
-    /// keys.
+    /// By key in `IncrementalGraph::bundled_files`.
     pub(crate) path_map: StringArrayHashMap<EntryIndex>,
     /// Content-addressable store. Multiple paths can point to the same content
     /// hash, tracked by `refs`.
@@ -30,9 +29,9 @@ pub(crate) struct Assets {
 }
 
 impl Assets {
-    pub(crate) fn get_hash(&self, path: &[u8]) -> Option<u64> {
+    pub(crate) fn get_hash(&self, module_key: &[u8]) -> Option<u64> {
         self.path_map
-            .get(path)
+            .get(module_key)
             .map(|idx| self.files.keys()[idx.get_usize()])
     }
 }
@@ -41,11 +40,11 @@ impl DevServer {
     /// When an asset is overwritten, it receives a new URL to get around
     /// browser caching. The old URL is immediately revoked.
     ///
-    /// `abs_path` is not allocated. Ownership of `contents` is transferred to
+    /// `module_key` is not allocated. Ownership of `contents` is transferred to
     /// this function.
     pub(crate) fn replace_asset_path(
         &mut self,
-        abs_path: &[u8],
+        module_key: &[u8],
         contents: AnyBlob,
         mime_type: &MimeType,
         content_hash: u64,
@@ -62,7 +61,7 @@ impl DevServer {
         scoped_log!(
             DevServer,
             "replacePath {} {} - {}/{} ({})",
-            bun_fmt::quote(abs_path),
+            bun_fmt::quote(module_key),
             content_hash,
             ASSET_PREFIX,
             bstr::BStr::new(&hex_buf[..hex_len]),
@@ -74,7 +73,7 @@ impl DevServer {
         // `gop` holds key/value ptrs into `path_map` and cannot stay live
         // across calls that take `&mut Assets`. Capture `index` /
         // `found_existing` and re-derive the value slot at the end instead.
-        let gop = assets.path_map.get_or_put(abs_path);
+        let gop = assets.path_map.get_or_put(module_key);
         let path_index = gop.index;
         let found_existing = gop.found_existing;
         let existing_entry = if found_existing {
@@ -107,7 +106,7 @@ impl DevServer {
             }
         } else {
             // Registers the file in the client graph.
-            let _ = graphs.client.insert_empty(abs_path, FileKind::Unknown);
+            let _ = graphs.client.insert_empty(module_key, FileKind::Unknown);
         }
 
         assets.reindex_if_needed();

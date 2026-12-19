@@ -89,6 +89,12 @@ impl<'a> ImportRecord<'a> {
         self.attributes = attributes;
         self.loader = attributes.loader();
     }
+
+    /// See `Flags::KEYED_BY_LOADER`.
+    pub fn key_loader(&self) -> Option<Loader> {
+        self.loader
+            .filter(|_| self.flags.contains(Flags::KEYED_BY_LOADER))
+    }
 }
 
 bitflags::bitflags! {

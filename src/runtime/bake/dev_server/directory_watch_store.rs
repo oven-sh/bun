@@ -84,7 +84,7 @@ impl DevServer {
     /// retried when the containing directory changes. Takes a `bun_resolver::path_of_specifier`.
     pub(crate) fn track_resolution_failure(
         &mut self,
-        import_source: &[u8],
+        importer_key: &[u8],
         specifier: &[u8],
         kind: ImportKind,
         resolved_in: Graph,
@@ -96,7 +96,7 @@ impl DevServer {
         if specifier.is_empty() {
             return;
         }
-        if !bun_paths::is_absolute(import_source) {
+        if !bun_paths::is_absolute(importer_key) {
             return;
         }
 
@@ -104,7 +104,7 @@ impl DevServer {
             Loader::Tsx | Loader::Ts | Loader::Jsx | Loader::Js => {
                 if bun_resolver::is_package_path(specifier) {
                     return self.track_missing_package(
-                        import_source,
+                        importer_key,
                         specifier,
                         kind,
                         resolved_in,
@@ -128,11 +128,11 @@ impl DevServer {
             _ => debug_assert!(false),
         }
 
-        let joined = Path::resolve(&[dirname_or_root(import_source), specifier]);
+        let joined = Path::resolve(&[dirname_or_root(importer_key), specifier]);
         let dir = bun_paths::without_trailing_sep(dirname_or_root(&joined));
 
         let _g = self.graph_safety_lock.guard();
-        let source_file = self.file_with_failed_import(import_source, renderer);
+        let source_file = self.file_with_failed_import(importer_key, renderer);
         let specifier = if specifier.starts_with(b".") || bun_paths::is_absolute(specifier) {
             Box::from(specifier)
         } else {
@@ -147,15 +147,15 @@ impl DevServer {
     /// Installing the package changes package.json or a lockfile beside it, and the `node_modules` there.
     fn track_missing_package(
         &mut self,
-        import_source: &[u8],
+        importer_key: &[u8],
         specifier: &[u8],
         kind: ImportKind,
         resolved_in: Graph,
         renderer: Graph,
     ) {
         let _g = self.graph_safety_lock.guard();
-        let source_file = self.file_with_failed_import(import_source, renderer);
-        for folder in bun_paths::ancestors(dirname_or_root(import_source)) {
+        let source_file = self.file_with_failed_import(importer_key, renderer);
+        for folder in bun_paths::ancestors(dirname_or_root(importer_key)) {
             let folder = bun_paths::without_trailing_sep(folder);
             let modules = Path::resolve(&[folder, b"node_modules"]);
             let has_modules = sys::exists(&modules);
@@ -181,13 +181,13 @@ impl DevServer {
         }
     }
 
-    fn file_with_failed_import(&mut self, path: &[u8], renderer: Graph) -> AnyFileIndex {
+    fn file_with_failed_import(&mut self, key: &[u8], renderer: Graph) -> AnyFileIndex {
         match renderer {
             Graph::Client => {
-                AnyFileIndex::Client((self.graphs.client).insert_empty(path, FileKind::Unknown))
+                AnyFileIndex::Client((self.graphs.client).insert_empty(key, FileKind::Unknown))
             }
             Graph::Server | Graph::Ssr => {
-                AnyFileIndex::Server((self.graphs.server).insert_empty(path, FileKind::Unknown))
+                AnyFileIndex::Server(self.graphs.insert_stale(key, renderer))
             }
         }
     }
@@ -208,7 +208,7 @@ impl DevServer {
             DevServer,
             "DirectoryWatchStore.insert({}, {}, {})",
             bun_core::fmt::quote(dir_name_to_watch),
-            bun_core::fmt::quote(self.graphs.abs_path(source_file)),
+            bun_core::fmt::quote(self.graphs.key_of(source_file)),
             bun_core::fmt::quote(&specifier),
         );
 
@@ -299,7 +299,7 @@ impl DevServer {
         bun_core::scoped_log!(
             DevServer,
             "DirectoryWatchStore.removeDependenciesForFile({:?})",
-            bstr::BStr::new(self.graphs.abs_path(file)),
+            bstr::BStr::new(self.graphs.key_of(file)),
         );
 
         // Iterate in reverse since `free_directory_watch` uses `swap_remove_at`.

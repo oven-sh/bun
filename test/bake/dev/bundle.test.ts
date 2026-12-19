@@ -1298,8 +1298,6 @@ const separateSSRGraph = { ...minimalFramework.serverComponents!, separateSSRGra
           await dev.write(file, broken, { dedent: false, errors: [file + error] });
           await dev.write("routes/index.ts", files["routes/index.ts"], { errors: null });
           await dev.write(file, files[file], { errors: [] });
-          // The server doesn't ask for a reload while it knows of a failure.
-          await dev.writeNoChanges("routes/index.ts");
           await c.expectMessage("server side reload");
         },
       });
@@ -1351,6 +1349,840 @@ const separateSSRGraph = { ...minimalFramework.serverComponents!, separateSSRGra
       await using c = await dev.client("/", { errors: ["style.css: error: refused"] });
     },
   });
+  for (const [name, child] of [
+    ["syntax error", `.b {\n color\n}`],
+    ["failed import", `@import "./missing.css";`],
+    ["import of a script", `@import "./client.ts";`],
+  ]) {
+    devTest(`every request gets the error of a file that a stylesheet of the route @imports (${name})`, {
+      framework,
+      files: { ...files, "child.css": child },
+      async test(dev) {
+        for (let i = 0; i < 3; i++) expect((await dev.fetch("/")).status).toBe(500);
+        await dev.write("child.css", files["child.css"]);
+        expect((await dev.fetch("/")).status).toBe(200);
+      },
+    });
+  }
+}
+// The stylesheets of a route, for the next request and for a page that is open.
+{
+  const framework = {
+    ...minimalFramework,
+    fileSystemRouterTypes: [
+      {
+        root: "routes",
+        style: "nextjs-pages",
+        layouts: true,
+        serverEntryPoint: "./server.ts",
+        clientEntryPoint: "./client.ts",
+      },
+    ],
+  } satisfies typeof minimalFramework;
+  const files = {
+    "server.ts": `export const render = (req, meta) => meta.pageModule.default(req, meta);`,
+    "client.ts": `
+      import { onServerSideReload } from "bun:bake/client";
+      onServerSideReload(async () => console.log("server side reload"));
+      import.meta.hot.accept();
+    `,
+    "routes/_layout.ts": `export default () => {};`,
+    "routes/index.ts": `
+      import "../shared";
+      import "../Comp";
+      export default (req, meta) => {
+        const links = meta.styles.map(href => \`<link rel="stylesheet" href="\${href}">\`).join("");
+        const script = \`<script type="module" src="\${meta.modules[0]}"></script>\`;
+        return new Response(\`<!DOCTYPE html><head>\${links}\${script}</head>\`, {
+          headers: { "Content-Type": "text/html" },
+        });
+      };
+    `,
+    "routes/other.ts": `import "../styled"; export default () => new Response("other");`,
+    "shared.ts": `export {};`,
+    "styled.ts": `import "./a.css";`,
+    "Comp.ts": `"use client"; export const n = 1;`,
+    "a.css": `.a { color: red; }`,
+    "b.css": `.b { color: red; }`,
+  };
+  const broken = `.a {\n color\n}`;
+  const errors = ["a.css:3:1: error: Unexpected end of input"];
+  const importing = (file: keyof typeof files, specifier: string) =>
+    `${files[file]}\nimport "${file.startsWith("routes/") ? ".." : "."}/${specifier}";`;
+  async function served(dev: Dev) {
+    const response = await dev.fetch("/");
+    expect(response.status).toBe(200);
+    const links = (await response.text()).matchAll(/href="(.+?)"/g);
+    const sheets = await Promise.all(Array.from(links, match => dev.fetch(match[1]).text()));
+    return sheets.map(css => css.match(/[ab]\.css/)![0]);
+  }
+
+  for (const file of ["routes/index.ts", "routes/_layout.ts", "shared.ts", "server.ts", "client.ts"] as const) {
+    devTest(`${file} adds and removes a stylesheet while no page is open`, {
+      framework,
+      files,
+      async test(dev) {
+        expect(await served(dev)).toEqual([]);
+        await dev.write(file, importing(file, "a.css"));
+        expect(await served(dev)).toEqual(["a.css"]);
+        await dev.write(file, files[file]);
+        expect(await served(dev)).toEqual([]);
+      },
+    });
+  }
+  devTest("a route swaps its stylesheets", {
+    framework,
+    files: { ...files, "shared.ts": `import "./a.css"; import "./b.css";` },
+    async test(dev) {
+      await using c = await dev.client("/");
+      const before = await served(dev);
+      expect(before.toSorted()).toEqual(["a.css", "b.css"]);
+      await dev.write("shared.ts", `import "./b.css"; import "./a.css";`);
+      await c.expectMessage("server side reload");
+      expect(await served(dev)).toEqual(before.toReversed());
+    },
+  });
+  for (const [file, graphs, messages] of [
+    ["routes/index.ts", 1, ["server side reload"]],
+    ["client.ts", 1, []],
+    ["Comp.ts", 2, []],
+  ] as const) {
+    devTest(`${file} adds a broken stylesheet, which is then fixed`, {
+      framework,
+      files: { ...files, "a.css": broken },
+      async test(dev) {
+        await using c = await dev.client("/");
+        await dev.write(file, importing(file, "a.css"), { errors: Array(graphs).fill(errors[0]) });
+        await c.expectMessage();
+        await dev.write("a.css", files["a.css"]);
+        await c.style(".a").color.expect.toBe("red");
+        await c.expectMessage(...messages);
+        expect(await served(dev)).toEqual(["a.css"]);
+      },
+    });
+  }
+  devTest("a route adds a stylesheet that imports a script, which is then fixed", {
+    framework,
+    files: { ...files, "a.css": `@import "./shared.ts";` },
+    async test(dev) {
+      await using c = await dev.client("/");
+      await dev.write("routes/index.ts", importing("routes/index.ts", "a.css"), {
+        errors: [`a.css:1:1: error: Cannot import a ".ts" file into a CSS file`],
+      });
+      await dev.write("a.css", files["a.css"]);
+      await c.style(".a").color.expect.toBe("red");
+      await c.expectMessage("server side reload");
+      expect(await served(dev)).toEqual(["a.css"]);
+    },
+  });
+  devTest("a route adds a stylesheet while another route is broken", {
+    framework,
+    files,
+    async test(dev) {
+      await dev.fetch("/other").equals("other");
+      await using c = await dev.client("/");
+      const errors = ["routes/other.ts:1:1: error: Unexpected end of file"];
+      await dev.write("routes/other.ts", `(`, { errors });
+      await dev.write("routes/index.ts", importing("routes/index.ts", "b.css"), { errors });
+      await c.style(".b").color.expect.toBe("red");
+      expect(await served(dev)).toEqual(["b.css"]);
+      await c.expectMessage("server side reload");
+    },
+  });
+  devTest("a route adds a module whose stylesheet another route has bundled", {
+    framework,
+    files,
+    async test(dev) {
+      await dev.fetch("/other").equals("other");
+      await using c = await dev.client("/");
+      await dev.write("routes/index.ts", importing("routes/index.ts", "styled"));
+      await c.style(".a").color.expect.toBe("red");
+      await c.expectMessage("server side reload");
+    },
+  });
+  devTest("the update that ends the wait of a server side reload is applied too", {
+    framework,
+    files,
+    async test(dev) {
+      await using c = await dev.client("/");
+      const errors = ["client.ts:1:1: error: Unexpected end of file"];
+      await dev.write("client.ts", `(`, { errors });
+      await dev.writeNoChanges("routes/index.ts", { errors });
+      await c.expectMessage();
+      await dev.write("client.ts", `console.log("fixed"); ${files["client.ts"]}`);
+      await c.expectMessageInAnyOrder("server side reload", "fixed");
+    },
+  });
+  devTest("a page that waits gets an edit to the client entry point", {
+    framework,
+    files: { ...files, "a.css": broken },
+    async test(dev) {
+      await using c = await dev.client("/");
+      await dev.write("routes/index.ts", importing("routes/index.ts", "a.css"), { errors });
+      await dev.write("client.ts", `console.log("edited"); ${files["client.ts"]}`, { errors });
+      await c.expectMessage("edited");
+    },
+  });
+  devTest("a failed build alone doesn't lead to a server side reload", {
+    framework,
+    files,
+    async test(dev) {
+      await using c = await dev.client("/");
+      await dev.write("Comp.ts", `"use client"; (`, { errors: null });
+      await dev.write("Comp.ts", files["Comp.ts"]);
+      await dev.write("client.ts", `console.log("last"); ${files["client.ts"]}`);
+      await c.expectMessage("last");
+    },
+  });
+  devTest("a page without onServerSideReload loads again once the build is fixed", {
+    framework,
+    files: { ...files, "client.ts": `console.log("loaded");`, "a.css": broken },
+    async test(dev) {
+      await using c = await dev.client("/");
+      await c.expectMessage("loaded");
+      await dev.write("routes/index.ts", importing("routes/index.ts", "a.css"), { errors });
+      await c.expectReload(() => dev.write("a.css", files["a.css"]));
+      await c.expectMessage("loaded");
+      await c.style(".a").color.expect.toBe("red");
+    },
+  });
+  devTest("the server side reload after a fix tells whether each update that waited had client code", {
+    framework: {
+      fileSystemRouterTypes: [{ ...framework.fileSystemRouterTypes[0], clientPages: { serverExports: ["loader"] } }],
+    },
+    files: {
+      ...files,
+      "client.ts": `
+        import { onServerSideReload } from "bun:bake/client";
+        onServerSideReload(async update => console.log(update.clientCodeChanged));
+      `,
+      "routes/index.ts": files["routes/index.ts"].replace(`import "../Comp";`, ""),
+      "a.css": broken,
+    },
+    async test(dev) {
+      await using c = await dev.client("/");
+      await dev.patch("routes/index.ts", { find: "../shared", replace: "../a.css", errors: [...errors, ...errors] });
+      await dev.write("a.css", files["a.css"]);
+      await c.expectMessage(true);
+
+      await dev.write("a.css", broken, { errors });
+      await dev.patch("routes/index.ts", { find: "export", replace: "export const loader = 1; export", errors: null });
+      await dev.patch("routes/index.ts", { find: "loader = 1", replace: "loader = 2", errors: null });
+      await dev.write("a.css", files["a.css"]);
+      await c.expectMessage(false);
+    },
+  });
+  devTest("a page that has left a route doesn't load again after its fix", {
+    framework,
+    files: { ...files, "routes/other.ts": `export default () => new Response("other");`, "a.css": broken },
+    async test(dev) {
+      await dev.fetch("/other").equals("other");
+      await using c = await dev.client("/");
+      await dev.write("routes/index.ts", importing("routes/index.ts", "a.css"), { errors });
+      await c.js`{ history.pushState(null, "", "/other"); }`;
+      await dev.write("a.css", files["a.css"]);
+      await c.js`{ history.pushState(null, "", "/"); }`;
+      await dev.write("client.ts", `console.log("last"); ${files["client.ts"]}`);
+      await c.expectMessage("last");
+    },
+  });
+  devTest("the stylesheets of a route replace the ones of the route that the page has left", {
+    framework,
+    files: { ...files, "shared.ts": importing("shared.ts", "b.css"), "c.css": `.c { color: red; }` },
+    async test(dev) {
+      await dev.fetch("/other").equals("other");
+      await using c = await dev.client("/");
+      await c.js`{ history.pushState(null, "", "/other"); }`;
+      await dev.writeNoChanges("client.ts");
+      await c.style(".a").notFound();
+      await c.style(".b").color.expect.toBe("red");
+      await dev.write("client.ts", importing("client.ts", "c.css"));
+      await c.style(".b").notFound();
+      await c.style(".c").color.expect.toBe("red");
+    },
+  });
+  devTest("a page that comes back to a route gets its stylesheets with the next change to its imports", {
+    framework,
+    files: { ...files, "shared.ts": importing("shared.ts", "b.css"), "empty.ts": `export {};` },
+    async test(dev) {
+      await dev.fetch("/other").equals("other");
+      await using c = await dev.client("/");
+      await c.js`{ history.pushState(null, "", "/other"); }`;
+      await dev.write("styled.ts", files["shared.ts"]);
+      await c.expectMessage("server side reload");
+      await c.style(".b").notFound();
+      await c.js`{ history.pushState(null, "", "/"); }`;
+      await dev.write("routes/index.ts", importing("routes/index.ts", "empty"));
+      await c.expectMessage("server side reload");
+      await c.style(".b").color.expect.toBe("red");
+    },
+  });
+  devTest("a page gets the stylesheets of a route that the server has not rendered", {
+    framework,
+    files: {
+      ...files,
+      "client.ts": `import "./Comp"; ${files["client.ts"]}`,
+      "routes/_layout.ts": importing("routes/_layout.ts", "Comp"),
+    },
+    async test(dev) {
+      await using c = await dev.client("/");
+      await c.js`{ history.pushState(null, "", "/other"); }`;
+      await dev.write("Comp.ts", importing("Comp.ts", "b.css"));
+      await c.style(".b").color.expect.toBe("red");
+    },
+  });
+  devTest("the first request of a route leaves the stylesheets to the page that makes it", {
+    framework,
+    files: {
+      ...files,
+      "shared.ts": importing("shared.ts", "b.css"),
+      "Other.ts": files["Comp.ts"],
+      "routes/other.ts": `${files["routes/other.ts"]} import "../Other";`,
+    },
+    async test(dev) {
+      await using c = await dev.client("/");
+      await c.js`{ history.pushState(null, "", "/other"); }`;
+      await dev.writeNoChanges("client.ts");
+      await dev.fetch("/other").equals("other");
+      await dev.writeNoChanges("client.ts");
+      await c.style(".b").color.expect.toBe("red");
+    },
+  });
+  devTest("a route drops the broken stylesheet that it added", {
+    framework,
+    files: { ...files, "a.css": broken },
+    async test(dev) {
+      await using c = await dev.client("/");
+      await dev.write("routes/index.ts", importing("routes/index.ts", "a.css"), { errors });
+      await c.expectMessage();
+      await dev.write("routes/index.ts", files["routes/index.ts"], { errors });
+      await c.expectMessage("server side reload");
+    },
+  });
+  devTest("a file that the server entry point imports too adds a broken stylesheet", {
+    framework,
+    files: { ...files, "server.ts": importing("server.ts", "shared"), "a.css": broken },
+    async test(dev) {
+      await using c = await dev.client("/");
+      await dev.write("shared.ts", importing("shared.ts", "a.css"), { errors });
+      await c.expectMessage();
+      await dev.write("a.css", files["a.css"]);
+      await c.expectMessage("server side reload");
+    },
+  });
+}
+// An import with another `type` than the file's own is a module of its own.
+{
+  const cases = [
+    { file: "a.css", type: "text", contents: ".a { order: N }", plain: "", typed: ".a { order: N }" },
+    { file: "b.css", type: "file", contents: ".b { order: N }", plain: "", typed: "text/css: .b { order: N }" },
+    { file: "c.ts", type: "text", contents: "export default N", plain: "N", typed: "export default N" },
+    { file: "d.json", type: "text", contents: "[ N ]", plain: "N", typed: "[ N ]" },
+    { file: "e.txt", type: "json", contents: "[ N ]", plain: "[ N ]", typed: "N" },
+    { file: "f.txt", type: "js", contents: "export default N", plain: "export default N", typed: "N" },
+    {
+      file: "g.svg",
+      type: "text",
+      contents: `<svg id="N"/>`,
+      plain: `image/svg+xml: <svg id="N"/>`,
+      typed: `<svg id="N"/>`,
+    },
+  ];
+  const imports = {
+    plain: cases.map(({ file, plain }, i) =>
+      plain ? `import plain${i} from "./${file}";` : `import "./${file}"; const plain${i} = "";`,
+    ),
+    typed: cases.map(({ file, type }, i) => `import typed${i} from "./${file}" with { type: "${type}" };`),
+  };
+  const kinds = { plain: ["plain"], typed: ["typed"], both: ["plain", "typed"] } as const;
+  const files = {
+    ...Object.fromEntries(cases.map(({ file, contents }) => [file, contents.replace("N", "1")])),
+    ...Object.fromEntries(
+      Object.entries(kinds).map(([name, kinds]) => [
+        `${name}.ts`,
+        `${kinds.flatMap(kind => imports[kind]).join("\n")}
+         export const values = () => [${kinds.flatMap(kind => cases.map((_, i) => kind + i))}].map(String);`,
+      ]),
+    ),
+  };
+  async function* edits(dev: Dev) {
+    yield 0;
+    for (const [i, { file, contents }] of cases.entries()) {
+      await dev.write(file, contents.replace("N", "2"));
+      yield i + 1;
+    }
+  }
+  async function check(dev: Dev, name: keyof typeof kinds, edited: number, values: string[], styles: number) {
+    const read = async (it: string) => {
+      if (!it.startsWith("/_bun/")) return it;
+      const response = await dev.fetch(it);
+      return `${response.headers.get("Content-Type")!.split(";")[0]}: ${await response.text()}`;
+    };
+    expect({ values: await Promise.all(values.map(read)), styles }).toEqual({
+      values: kinds[name].flatMap(kind => cases.map((it, i) => it[kind].replace("N", i < edited ? "2" : "1"))),
+      styles: name === "typed" ? 0 : 2,
+    });
+  }
+
+  for (const importers of [["typed", "plain"], ["plain", "typed"], ["both"]] as const) {
+    devTest(`imports with and without a type, on the server (${importers})`, {
+      framework: minimalFramework,
+      files: {
+        ...files,
+        ...Object.fromEntries(
+          importers.map(name => [
+            `routes/${name}.ts`,
+            `import { values } from "../${name}";
+             export default (req, meta) => Response.json([values(), meta.styles.length]);`,
+          ]),
+        ),
+      },
+      async test(dev) {
+        for await (const edited of edits(dev)) {
+          for (const name of importers) {
+            const [values, styles] = await dev.fetch("/" + name).json();
+            await check(dev, name, edited, values, styles);
+          }
+        }
+      },
+    });
+    devTest(`imports with and without a type, in the browser (${importers})`, {
+      files: {
+        ...files,
+        ...Object.fromEntries(
+          importers.flatMap(name => [
+            [`${name}.html`, emptyHtmlFile({ scripts: [`${name}-page.ts`] })],
+            [
+              `${name}-page.ts`,
+              `import { values } from "./${name}"; globalThis.values = values(); import.meta.hot.accept();`,
+            ],
+          ]),
+        ),
+      },
+      async test(dev) {
+        const last = importers.at(-1)!;
+        expect((await dev.fetch("/" + importers[0])).status).toBe(200);
+        await using c = await dev.client("/" + last);
+        for await (const edited of edits(dev)) {
+          const styles = (await dev.fetch("/" + last).text()).split("<link").length - 1;
+          await check(dev, last, edited, await c.js`globalThis.values`, styles);
+          if (styles) await c.style(".a").order.expect.toBe(edited ? "2" : "1");
+        }
+      },
+    });
+  }
+
+  const page = (script: string, files: Record<string, string>) => ({
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `${script}\nimport.meta.hot.accept();`,
+    ...files,
+  });
+  devTest("a module with a type fails and is fixed", {
+    files: page(
+      `import text from "./a.txt"; import json from "./a.txt" with { type: "json" }; console.log(text + json);`,
+      { "a.txt": `[1]` },
+    ),
+    async test(dev) {
+      await using c = await dev.client("/");
+      await c.expectMessage("[1]1");
+      await dev.write("a.txt", `[1`, { errors: ['a.txt:1:2: error: Expected "]" but found end of file'] });
+      await c.expectMessage("[11");
+      await dev.write("a.txt", `[2]`);
+      await c.expectMessage("[2]2");
+    },
+  });
+  // A failed import has the directory watched, so the resolver is the first to miss the file.
+  for (const failedImport of ["", `import("../missing").catch(() => {});`]) {
+    devTest(`a module with a type is deleted and created again (${failedImport})`, {
+      framework: minimalFramework,
+      files: {
+        "routes/index.ts": `
+          import text from "../a.css" with { type: "text" };
+          ${failedImport}
+          export default () => new Response(text);
+        `,
+        "a.css": `.a {}`,
+      },
+      async test(dev) {
+        await dev.fetch("/").equals(".a {}");
+        await dev.delete("a.css");
+        expect((await dev.fetch("/")).status).toBe(500);
+        await dev.write("a.css", `.b {}`);
+        await dev.fetch("/").equals(".b {}");
+      },
+    });
+  }
+  devTest("the import of a module with a type is deleted and created again", {
+    files: page(`import n from "./a.txt" with { type: "js" }; globalThis.read = () => n;`, {
+      "a.txt": `export { default } from "./dep";`,
+      "dep.ts": `export default 1;`,
+    }),
+    async test(dev) {
+      await using c = await dev.client("/");
+      await dev.delete("dep.ts", { errors: [`a.txt:1:25: error: Could not resolve: "./dep"`] });
+      await dev.write("dep.ts", `export default 2;`);
+      expect(await c.js<number>`read()`).toBe(2);
+    },
+  });
+  for (const [name, broken] of [
+    ["syntax error", `(`],
+    ["failed import", `import "./missing";`],
+    ["import of a page", `import "./page.html";`],
+    ["import of a page that plugins decline", `import "./declined.html";`],
+    ["import that onResolve refuses", `import "refused";`],
+    ["file that onLoad refuses", `refused`],
+  ]) {
+    devTest(`the failure of a module with a type isn't one of the module without (${name})`, {
+      framework: minimalFramework,
+      pluginFile: `
+        export default [
+          {
+            name: "refuse",
+            setup(build) {
+              build.onResolve({ filter: /^refused$/ }, () => { throw "refused" });
+              build.onResolve({ filter: /declined/ }, () => {});
+              build.onLoad({ filter: /declined/ }, () => {});
+              build.onLoad({ filter: /a[.]txt$/ }, async args => {
+                globalThis.loads = (globalThis.loads ?? 0) + !args.with.type;
+                if (args.with.type && (await Bun.file(args.path).text()) === "refused") throw "refused";
+              });
+            },
+          },
+        ];
+      `,
+      files: {
+        "routes/plain.ts": `
+          import text from "../a.txt";
+          export default () => Response.json([text, globalThis.loads]);
+        `,
+        "routes/typed.ts": `
+          import n from "../a.txt" with { type: "js" };
+          export default () => Response.json(n);
+        `,
+        "a.txt": broken,
+        "page.html": "",
+        "declined.html": "",
+      },
+      htmlFiles: [],
+      async test(dev) {
+        await dev.fetch("/plain").equals([broken, 1]);
+        expect((await dev.fetch("/typed")).status).toBe(500);
+        await dev.fetch("/plain").equals([broken, 1]);
+        await dev.write("a.txt", `export default 1;`);
+        await dev.fetch("/typed").equals(1);
+      },
+    });
+  }
+  for (const saved of [["index.ts"], ["index.ts", "a.yaml"]]) {
+    devTest(`the error of a wrong type goes away with the type (${saved})`, {
+      files: page(``, { "a.yaml": `n: 1` }),
+      async test(dev) {
+        await using c = await dev.client("/");
+        const errors = ["a.yaml:1:1: error: Unexpected n"];
+        await dev.write(
+          "index.ts",
+          `if (globalThis.never) import("./a.yaml", { with: { type: "json" } }); import.meta.hot.accept();`,
+          { errors },
+        );
+        {
+          await using _batch = await dev.batchChanges();
+          await dev.write("index.ts", `import a from "./a.yaml"; console.log(a.n); import.meta.hot.accept();`);
+          if (saved.includes("a.yaml")) await dev.writeNoChanges("a.yaml");
+        }
+        await c.expectMessage(1);
+        await dev.write("a.yaml", `n: 2`);
+        await c.expectMessage(2);
+      },
+    });
+  }
+  for (const file of ["a.json", "a.ts"]) {
+    devTest(`the error of an import goes away once it has a type (${file})`, {
+      files: page(``, { [file]: `not code` }),
+      async test(dev) {
+        await using c = await dev.client("/");
+        await dev.write("index.ts", `if (globalThis.never) import("./${file}"); import.meta.hot.accept();`, {
+          errors: null,
+        });
+        await dev.write(
+          "index.ts",
+          `import a from "./${file}" with { type: "text" }; console.log(a); import.meta.hot.accept();`,
+        );
+        await c.expectMessage("not code");
+        await dev.write(file, `still not code`);
+        await c.expectMessage("still not code");
+      },
+    });
+  }
+  for (const file of ["routes/index.ts", "server.ts", "client.ts"]) {
+    devTest(`an entry point that is also imported as text is bundled again (${file})`, {
+      framework: {
+        fileSystemRouterTypes: [
+          { root: "routes", style: "nextjs-pages", serverEntryPoint: "./server.ts", clientEntryPoint: "./client.ts" },
+        ],
+      },
+      pluginFile: countLoads(file.replace(/.*\//, "").replace(".", "[.]") + "$"),
+      files: {
+        "server.ts": `export const render = (req, meta) => meta.pageModule.default(req, meta);`,
+        "client.ts": `export {};`,
+        "text.ts": `export { default } from "./${file}" with { type: "text" };`,
+        "routes/index.ts": `
+          import "../text";
+          export default () => Response.json(Object.values(globalThis.loads).reduce((a, b) => a + b));
+        `,
+      },
+      async test(dev) {
+        await dev.fetch("/").equals(2);
+        await dev.writeNoChanges(file);
+        await dev.fetch("/").equals(4);
+      },
+    });
+  }
+  devTest("the text of a file isn't sent again when the file that it imports is created", {
+    files: page(`import "./docs"; if (globalThis.never) import("./a.ts"); console.log("index");`, {
+      "docs.ts": `import text from "./a.ts" with { type: "text" }; console.log(text); import.meta.hot.accept();`,
+      "a.ts": `export {};`,
+    }),
+    async test(dev) {
+      await using c = await dev.client("/");
+      await c.expectMessage("export {};", "index");
+      await dev.write("a.ts", `import "./missing";`, { errors: null });
+      await c.expectMessage(`import "./missing";`);
+      await dev.write("missing.ts", ``);
+    },
+  });
+  const twoServerGraphs = {
+    ...minimalFramework,
+    serverComponents: { ...minimalFramework.serverComponents!, separateSSRGraph: true },
+  };
+  for (const [attributes, other] of [
+    [` with { type: "text" }`, ``],
+    [``, `import "./rsc.js" with { type: "text" };`],
+  ]) {
+    devTest(`a module that one of the server graphs imports is bundled again (#a${attributes})`, {
+      framework: twoServerGraphs,
+      files: {
+        "package.json": JSON.stringify({ imports: { "#a": { "react-server": "./rsc.js", default: "./ssr.js" } } }),
+        "routes/index.ts": `
+          import a from "../shared.js";
+          import "../other.js" with { bunBakeGraph: "ssr" };
+          export default () => new Response(a);
+        `,
+        "other.js": `import "./shared.js";`,
+        "shared.js": `${other} export { default } from "#a"${attributes};`,
+        "rsc.js": `export default "one";`,
+        "ssr.js": `export default "ssr";`,
+      },
+      async test(dev) {
+        await dev.fetch("/").expect.toInclude("one");
+        await dev.patch("rsc.js", { find: "one", replace: "two" });
+        await dev.fetch("/").expect.toInclude("two");
+      },
+    });
+  }
+  {
+    const framework = {
+      ...twoServerGraphs,
+      fileSystemRouterTypes: [{ ...minimalFramework.fileSystemRouterTypes![0], clientEntryPoint: "./client.ts" }],
+    };
+    const route = (imports: string) => `
+      ${imports}
+      export default (req, meta) =>
+        new Response(\`<!DOCTYPE html><script type="module" src="\${meta.modules[0]}"></script>\`, {
+          headers: { "Content-Type": "text/html" },
+        });
+    `;
+    const inServer = `import "../importer.js";`;
+    const files = {
+      "client.ts": `import { onServerSideReload } from "bun:bake/client"; onServerSideReload(async () => {});`,
+      "routes/index.ts": route(`${inServer} import "../other.js" with { bunBakeGraph: "ssr" };`),
+      "other.js": `import "./importer.js";`,
+      "importer.js": `import "./a.txt" with { type: "json" }; export const n = 1;`,
+      "a.txt": `1`,
+    };
+    const notJson = "a.txt:1:1: error: Unexpected not";
+    devTest("the error of an import goes away with its type in both server graphs", {
+      framework,
+      files,
+      async test(dev) {
+        await using _c = await dev.client("/");
+        await dev.write("a.txt", `not code`, { errors: [notJson] });
+        await dev.write("importer.js", `export const n = 1;`, { errors: [] });
+      },
+    });
+    devTest("the error of an import goes away with its type in a client component", {
+      framework,
+      files: { ...files, "routes/index.ts": route(inServer), "importer.js": `"use client"; ${files["importer.js"]}` },
+      async test(dev) {
+        await using _c = await dev.client("/");
+        await dev.write("a.txt", `not code`, { errors: [notJson, notJson] });
+        await dev.write("importer.js", `"use client"; export const n = 1;`, { errors: [] });
+      },
+    });
+    devTest("the error of an import goes away with its importer in both server graphs", {
+      framework,
+      files,
+      async test(dev) {
+        await using _c = await dev.client("/");
+        await dev.write("a.txt", `not code`, { errors: [notJson] });
+        await dev.delete("importer.js", { errors: null });
+        await dev.write("other.js", `export {};`, { errors: null });
+        await dev.write("routes/index.ts", route(``), { errors: [] });
+      },
+    });
+    devTest("server: an edit to a file drops the imports of a type that no import has any more", {
+      framework,
+      files: { ...files, "routes/index.ts": route(``), "b.txt": files["importer.js"], "a.txt": `not code` },
+      async test(dev) {
+        await using _c = await dev.client("/");
+        await dev.write("routes/index.ts", route(`import "../b.txt" with { type: "js" };`), { errors: [notJson] });
+        await dev.write("routes/index.ts", route(`import "../b.txt";`), { errors: [notJson] });
+        await dev.write("b.txt", `text`, { errors: [] });
+      },
+    });
+  }
+  devTest("an edit to a file drops the imports of a type that no import has any more", {
+    files: page(``, { "a.txt": `import "./b.txt" with { type: "json" };`, "b.txt": `not code` }),
+    async test(dev) {
+      await using _c = await dev.client("/");
+      const errors = ["b.txt:1:1: error: Unexpected not"];
+      const load = (attributes: string) =>
+        `if (globalThis.never) import("./a.txt"${attributes}); import.meta.hot.accept();`;
+      await dev.write("index.ts", load(`, { with: { type: "js" } }`), { errors });
+      await dev.write("index.ts", load(``), { errors });
+      await dev.write("a.txt", `text`, { errors: [] });
+    },
+  });
+  devTest("an edit to a file doesn't bundle it with a type that no import has any more", {
+    framework: minimalFramework,
+    pluginFile: countLoads("a[.]txt$"),
+    files: {
+      "routes/index.ts": `
+        import a from "../a.txt" with { type: "json" };
+        export default () => Response.json([a, globalThis.loads]);
+      `,
+      "a.txt": `1`,
+    },
+    async test(dev) {
+      await dev.fetch("/").equals([1, { "a.txt": 1 }]);
+      await dev.patch("routes/index.ts", { find: ` with { type: "json" }`, replace: "" });
+      await dev.write("a.txt", `2`);
+      await dev.fetch("/").equals(["2", { "a.txt": 3 }]);
+      await dev.patch("routes/index.ts", { find: `.txt"`, replace: `.txt" with { type: "json" }` });
+      await dev.fetch("/").equals([2, { "a.txt": 4 }]);
+    },
+  });
+  devTest("a file that only a type makes a stylesheet", {
+    files: page(`import "./a.txt" with { type: "css" }; import text from "./a.txt"; console.log(text.length);`, {
+      "a.txt": `@import "./b.css";`,
+      "b.css": `.b { color: red; }`,
+    }),
+    async test(dev) {
+      await using c = await dev.client("/");
+      await c.expectMessage(18);
+      await c.style(".b").color.expect.toBe("red");
+      await dev.write("b.css", `.b { color: green; }`);
+      await c.style(".b").color.expect.toBe("green");
+      await dev.write("a.txt", `@import "./index.ts";`, {
+        errors: [`a.txt:1:1: error: Cannot import a ".ts" file into a CSS file`],
+      });
+      await c.expectMessage(21);
+      await dev.write("a.txt", `.b { color: red; }`);
+      await c.expectMessage(18);
+      await c.style(".b").color.expect.toBe("red");
+    },
+  });
+  devTest("import(), export from and import.meta.glob() with a type", {
+    files: page(
+      `
+        import "./a.css";
+        import { text } from "./reexport";
+        const lazy = await import("./a.css", { with: { type: "text" } });
+        const glob = import.meta.glob("./*.css", { query: "?raw", import: "default", eager: true });
+        console.log([text, lazy.default, glob["./a.css"]].join());
+      `,
+      { "reexport.ts": `export { default as text } from "./a.css" with { type: "text" };`, "a.css": `.a {}` },
+    ),
+    async test(dev) {
+      await using c = await dev.client("/");
+      await c.expectMessage(".a {},.a {},.a {}");
+      await dev.write("a.css", `.b {}`);
+      await c.expectMessage(".b {},.b {},.b {}");
+    },
+  });
+  devTest("a barrel that only a type makes a script", {
+    files: page(`import { a } from "lib/barrel.txt" with { type: "js" }; console.log(a);`, {
+      "node_modules/lib/package.json": JSON.stringify({ name: "lib", sideEffects: false }),
+      "node_modules/lib/barrel.txt": `export { a } from "./a.js";`,
+      "node_modules/lib/a.js": `export const a = 1;`,
+    }),
+    async test(dev) {
+      await using c = await dev.client("/");
+      await c.expectMessage(1);
+    },
+  });
+  devTest("the source map names a module with a type by its file", {
+    files: page(`import "./a.txt" with { type: "js" };`, { "a.txt": `globalThis.a = 1;` }),
+    async test(dev) {
+      const script = await dev.fetch((await dev.fetch("/").text()).match(/src="(.+?)"/)![1]).text();
+      const { sources } = await dev.fetch(script.match(/sourceMappingURL=(\S+)/)![1]).json();
+      expect(sources.map((it: string) => path.posix.basename(it))).toContain("a.txt");
+    },
+  });
+  for (const filter of ["/^$/", "/[.]txt$/"]) {
+    devTest(`modules with a type in the SSR graph (onResolve declines ${filter})`, {
+      framework: { ...minimalFramework, serverComponents: separateSSRGraph },
+      pluginFile: `export default [{ name: "a", setup: build => build.onResolve({ filter: ${filter} }, () => {}) }];`,
+      files: {
+        "a.txt": `[1]`,
+        "Comp.txt": `"use client"; export const n = 1;`,
+        "ssr.ts": `
+          import json from "./a.txt" with { type: "json" };
+          import { n } from "./Comp.txt" with { type: "ts" };
+          export const values = () => [json, n];
+        `,
+        "routes/index.ts": `
+          import "../Comp.txt" with { type: "ts" };
+          import { values } from "../ssr" with { bunBakeGraph: "ssr" };
+          export default () => Response.json(values());
+        `,
+      },
+      async test(dev) {
+        await dev.fetch("/").equals([[1], 1]);
+        await dev.write("a.txt", `[2]`);
+        await dev.write("Comp.txt", `"use client"; export const n = 2;`);
+        await dev.fetch("/").equals([[2], 2]);
+      },
+    });
+  }
+  for (const serverComponents of [minimalFramework.serverComponents!, separateSSRGraph]) {
+    devTest(`a client component that only a type makes a script (${serverComponents.separateSSRGraph})`, {
+      framework: {
+        serverComponents,
+        fileSystemRouterTypes: [{ ...minimalFramework.fileSystemRouterTypes![0], clientEntryPoint: "./client.ts" }],
+      },
+      files: {
+        "client.ts": `export {};`,
+        "Comp.txt": `"use client"; export const n = "one";`,
+        "routes/index.ts": `
+          import text from "../Comp.txt";
+          import "../Comp.txt" with { type: "ts" };
+          import { ssrManifest } from "bun:bake/server";
+          export default (req, meta) => Response.json([text, Object.keys(ssrManifest), meta.modules[0]]);
+        `,
+      },
+      async test(dev) {
+        for (const n of ["one", "two"]) {
+          const contents = `"use client"; export const n = "${n}";`;
+          if (n === "two") await dev.write("Comp.txt", contents);
+          const [text, components, script] = await dev.fetch("/").json();
+          expect([text, components]).toEqual([contents, ["Comp.txt with { type: 'ts' }"]]);
+          const code = await dev.fetch(script).text();
+          expect(code).toInclude(`"Comp.txt with { type: 'ts' }": [`);
+          expect(code).toInclude(` n: "${n}"`);
+        }
+      },
+    });
+  }
 }
 // Every copy of a "use client" file is compiled with the file's own tsconfig.json.
 {
@@ -1708,6 +2540,39 @@ devTest("source phase import is accepted by its specifier on the server", {
     await dev.fetch("/").equals("7");
     await dev.write("op.wasm", mulWasm, { dedent: false });
     await dev.fetch("/").equals("7,12");
+  },
+});
+devTest("source phase import is accepted without the URL that a type gives", {
+  framework: minimalFramework,
+  files: {
+    "routes/index.ts": `
+      import source op from "../op.wasm";
+      import url from "../op.wasm" with { type: "file" };
+      const results = [typeof op, typeof url];
+      import.meta.hot.accept("../op.wasm", next => results.push(typeof next.default));
+      export default () => new Response(results.join());
+    `,
+    "op.wasm": Buffer.from(addWasm),
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("object,string");
+    await dev.write("op.wasm", mulWasm, { dedent: false });
+    await dev.fetch("/").equals("object,string,object");
+  },
+});
+devTest("source phase import of the URL of a file with a type on the server", {
+  framework: minimalFramework,
+  files: {
+    "routes/index.ts": `
+      import url from "../op.wasm" with { type: "file" };
+      export default async () => Response.json(new WebAssembly.Instance(await import.source(url)).exports.run(3, 4));
+    `,
+    "op.wasm": Buffer.from(addWasm),
+  },
+  async test(dev) {
+    await dev.fetch("/").equals(7);
+    await dev.write("op.wasm", mulWasm, { dedent: false });
+    await dev.fetch("/").equals(12);
   },
 });
 devTest("source phase import with a type attribute is hot reloaded", {

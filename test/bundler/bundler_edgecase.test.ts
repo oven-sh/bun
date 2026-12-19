@@ -4526,10 +4526,12 @@ describe("bundler", () => {
     },
     run: { stdout: "1" },
   });
-  for (const [name, { files, imports, splitting }] of Object.entries<{
+  for (const [name, { imports, ...options }] of Object.entries<{
     files: Record<string, string>;
     imports?: string[];
     splitting?: boolean;
+    treeShaking?: boolean;
+    target?: "bun";
   }>({
     LazyFile: {
       files: { "/entry.js": `import "env"; import "db"; import("./lazy.js");`, "/lazy.js": `import "db";` },
@@ -4566,6 +4568,20 @@ describe("bundler", () => {
       },
       imports: ["env", "db"],
     },
+    RequireResolve: {
+      files: {
+        "/entry.js": `import "./paths.js"; import "./setup.cjs"; import "db";`,
+        "/paths.js": `globalThis.find = () => require.resolve("./worker.js");`,
+        "/worker.js": `import "db";`,
+        "/setup.cjs": `require("./env.js");`,
+        "/env.js": `import "env";`,
+      },
+      target: "bun",
+    },
+    RequireAboveImport: {
+      files: { "/entry.js": `require("./model.js"); import "env";`, "/model.js": `import "db";` },
+      treeShaking: false,
+    },
     Builtin: {
       files: {
         "/entry.js": `import "env"; import "db"; import("./lazy.js");`,
@@ -4575,10 +4591,9 @@ describe("bundler", () => {
     },
   })) {
     itBundled(`edgecase/ExternalImportOrderWith${name}`, {
-      files,
       external: ["env", "db"],
       target: "node",
-      splitting,
+      ...options,
       outdir: "/out",
       runtimeFiles: {
         "/node_modules/env/index.js": `console.log("env"); export {};`,
@@ -4591,6 +4606,18 @@ describe("bundler", () => {
       run: { file: "/out/entry.js", stdout: "env\ndb" },
     });
   }
+  itBundled("edgecase/ExternalImportOrderWithBytecode", {
+    files: { "/entry.js": `import "env"; import "db"; import("./lazy.js");`, "/lazy.js": `import "db";` },
+    external: ["env", "db"],
+    compile: true,
+    bytecode: true,
+    format: "esm",
+    runtimeFiles: {
+      "/node_modules/env/index.js": `console.log("env"); export {};`,
+      "/node_modules/db/index.js": `console.log("db"); export {};`,
+    },
+    run: { stdout: "env\ndb", setCwd: true },
+  });
   itBundled("edgecase/NonAsciiPathDerivedWrapperName", {
     files: {
       "/entry.ts": /* js */ `

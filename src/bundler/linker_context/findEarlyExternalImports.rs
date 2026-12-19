@@ -84,6 +84,7 @@ pub(crate) fn find_early_external_imports(
     let mut order: Vec<usize> = Vec::new();
     let mut visited = AutoBitSet::init_empty(c.graph.files.len())?;
     let mut stack: Vec<Frame> = Vec::new();
+    let mut calls: Vec<Frame> = Vec::new();
     while let Some(frame) = stack.pop().or_else(|| roots.pop_front().map(Frame::File)) {
         match frame {
             Frame::External(position) => order.push(position),
@@ -106,14 +107,17 @@ pub(crate) fn find_early_external_imports(
                                 || c.graph.files_live.is_set(id)
                                     && c.graph.parts_live[id].is_set(part_index))
                         {
-                            // A `require()` counts where it is written: even in a function, it can run at load.
-                            stack.push(match record.kind {
-                                ImportKind::Dynamic => Frame::Lazy(other.get()),
-                                _ => Frame::File(other.get()),
-                            });
+                            match record.kind {
+                                ImportKind::Stmt => stack.push(Frame::File(other.get())),
+                                // Even in a function, it can run at load.
+                                ImportKind::Require => calls.push(Frame::File(other.get())),
+                                ImportKind::Dynamic => calls.push(Frame::Lazy(other.get())),
+                                _ => {}
+                            }
                         }
                     }
                 }
+                stack.append(&mut calls);
                 stack[mark..].reverse();
             }
         }

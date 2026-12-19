@@ -196,3 +196,17 @@ describe.concurrent.skipIf(!hasTier)("a write to the standard output that fails"
     });
   }, 900_000);
 });
+
+for (const [mode, flags] of Object.entries(MODES))
+  test.concurrent.skipIf(!hasTier)(
+    "no file takes the place of a standard stream that is closed, " + mode,
+    async () => {
+      const source = `import { openSync, readFileSync, writeSync } from "node:fs";
+      const files = [0, 1, 2].map(() => openSync("data", "a"));
+      console.log("output"), console.error("errors");
+      writeSync(files[0], readFileSync(0).length + ";");`;
+      const script = 'exec </dev/null; "$0" <&- >&- 2>&-; "$0" >&-; "$0" 2>&-; cat data';
+      expect(await inShell(source, script, ...flags)).toEqual({ out: "output\n0;0;0;", errors: "errors\n", code: 0 });
+    },
+    900_000,
+  );

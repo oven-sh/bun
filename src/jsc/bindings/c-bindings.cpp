@@ -857,7 +857,7 @@ extern "C" struct mach_header __dso_handle;
 #endif
 
 #if OS(LINUX) || OS(DARWIN) || OS(FREEBSD)
-static NEVER_INLINE void openDevNullIfStdioIsClosed(int fd)
+extern "C" NEVER_INLINE void openDevNullIfStdioIsClosed(int fd)
 {
     // Don't use isatty() here. It also fails with EBADF on an open O_PATH descriptor.
     if (fcntl(fd, F_GETFD) != -1 || errno != EBADF)

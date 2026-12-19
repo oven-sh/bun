@@ -148,6 +148,7 @@ static void *engineStack, *programStack;
 static int argumentCount;
 static char** arguments;
 static const u8* notes;
+extern "C" void openDevNullIfStdioIsClosed(int fd);
 // Each literal would bring in another 64 KB of the executable.
 [[gnu::used]] static struct {
     char beBun[16] = "BUN_BE_BUN", self[16] = "/proc/self/exe", statistics[24] = "BUN_STATIC_STATS", command[16] = "--static-tier", fork[12] = "--bun-fork=";
@@ -291,6 +292,9 @@ static const char* runImage(const char* path, u64 offset, int argc, char** argv)
     close(fd);
     if (failure)
         return failure;
+    // The next file would get that number too, and with it what the program prints.
+    for (; fd <= STDERR_FILENO; fd++)
+        openDevNullIfStdioIsClosed(fd);
     program = header;
     choose_layout();
     // Nor would a small heap fill one.

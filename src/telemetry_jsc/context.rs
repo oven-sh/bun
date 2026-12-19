@@ -7,7 +7,7 @@ use bun_jsc::{JSGlobalObject, JSValue, JsResult, MarkedArgumentBuffer, WrapperGu
 use bun_telemetry::{Carried, SpanContext, SpanData, SpanStub};
 
 use crate::baggage::Baggage;
-use crate::engine::{self, PlainArray};
+use crate::engine::{self, Pair, PlainArray};
 use crate::generated_bindgen::telemetry::{SpanContextInit, js_TelemetryContext as js};
 use crate::span::Span;
 use crate::state::VmState;
@@ -31,16 +31,6 @@ pub(crate) struct Context {
     suppresses_tracing: bool,
     /// Script knows this context as `foreign`.
     is_stand_in: bool,
-    /// See [`active_binding`].
-    bound: Bound,
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum Bound {
-    #[default]
-    ForScope,
-    /// By `enter()`.
-    UntilEnded,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -130,7 +120,6 @@ impl Context {
     fn derive(&self) -> Context {
         Context {
             is_stand_in: false,
-            bound: Bound::ForScope,
             ..self.clone()
         }
     }
@@ -178,7 +167,6 @@ impl Context {
             suppresses_tracing: get_foreign_value(global, value, keys.suppress_tracing.get())?
                 == JSValue::TRUE,
             is_stand_in: true,
-            bound: Bound::ForScope,
         };
         let fields = Fields {
             span: Some(span).filter(|span| !span.is_undefined()),
@@ -191,19 +179,20 @@ impl Context {
 
     /// `context.active()`
     pub(crate) fn active(global: &JSGlobalObject) -> JsResult<JSValue> {
-        let Some(binding) = active_binding(global) else {
+        let Some(in_place) = active_in_place(global) else {
             return match VmState::get(global) {
                 Some(state) => state.root_context(global),
                 None => Ok(Context::create_root(global)),
             };
         };
+        let binding = Entering::unwrap(in_place);
         match binding.as_class_ref::<Context>() {
             Some(context) if context.is_stand_in => {
                 Ok(js::foreign_get_cached(binding).expect("what it stands in for"))
             }
             Some(_) => Ok(binding),
             None => {
-                if let Some(context) = engine::context_kept_for(global, binding) {
+                if let Some(context) = engine::context_kept_for(global, in_place) {
                     return Ok(context);
                 }
                 Span::hand_to_script(binding);
@@ -213,7 +202,7 @@ impl Context {
                     ..Fields::default()
                 };
                 let context = Context::default().create(global, fields);
-                engine::keep_context_for(global, binding, context);
+                engine::keep_context_for(global, in_place, context);
                 Ok(context)
             }
         }
@@ -225,10 +214,9 @@ impl Context {
         global: &JSGlobalObject,
         span: JSValue,
         under: Option<JSValue>,
-        how: Bound,
     ) -> Option<JSValue> {
         (under.is_some() || Span::of(&span).data().stub.ctx.is_valid())
-            .then(|| Context::bind_span(global, span, under, how))
+            .then(|| Context::bind_span(global, span, under))
     }
 
     /// The binding that makes `span` active and keeps the other values of `under`.
@@ -237,7 +225,6 @@ impl Context {
         global: &JSGlobalObject,
         span: JSValue,
         under: Option<JSValue>,
-        how: Bound,
     ) -> JSValue {
         let (context, fields, replaced) = match under.as_ref().and_then(js::from_js) {
             Some(context) => {
@@ -249,13 +236,11 @@ impl Context {
         // A child has the baggage of its parent.
         let replaced = replaced
             .filter(|old| Span::of(old).data().baggage() != Span::of(&span).data().baggage());
-        let mut context = context.keeping_baggage_of(replaced);
-        context.bound = how;
+        let context = context.keeping_baggage_of(replaced);
         if fields.foreign.is_none()
             && fields.entries.is_none()
             && !context.suppresses_tracing
             && matches!(context.baggage, BaggageRule::Carried)
-            && (how == Bound::UntilEnded || !Span::has_entered(span))
         {
             return span;
         }
@@ -386,11 +371,106 @@ pub(crate) fn native_span_for(
 /// active one then: in the caller of the async function that entered it.
 #[inline]
 pub(crate) fn active_binding(global: &JSGlobalObject) -> Option<JSValue> {
-    let mut binding = engine::binding_in_place(global);
-    while let Some(displaced) = Binding::of(&binding).displaced_if_left() {
-        binding = Some(displaced).filter(|b| !b.is_null());
+    active_in_place(global).map(Entering::unwrap)
+}
+
+/// [`active_binding`], or its [`Entering`]: what to put back later.
+#[inline]
+pub(crate) fn active_in_place(global: &JSGlobalObject) -> Option<JSValue> {
+    Entering::past(engine::binding_in_place(global), Entering::has_ended)
+}
+
+/// What a frame holds for a span that entered itself: its binding, and what that displaced (`null` for nothing). The
+/// span knows it until it exits or ends. Frames that were captured meanwhile hold it for longer.
+#[derive(Clone, Copy)]
+pub(crate) struct Entering(Pair);
+
+impl Entering {
+    #[inline]
+    pub(crate) fn create(
+        global: &JSGlobalObject,
+        binding: JSValue,
+        displaced: Option<JSValue>,
+    ) -> JSValue {
+        Entering::shorten(global, displaced);
+        Pair::create(global, binding, displaced.unwrap_or(JSValue::NULL))
     }
-    binding
+
+    #[inline]
+    pub(crate) fn of(in_place: JSValue) -> Option<Entering> {
+        Pair::of(in_place).map(Entering)
+    }
+
+    #[inline]
+    pub(crate) fn unwrap(in_place: JSValue) -> JSValue {
+        Pair::of(in_place).map_or(in_place, |pair| pair.first)
+    }
+
+    /// The span has just let go of it. Returns what to put back.
+    #[inline]
+    pub(crate) fn leave(self, global: &JSGlobalObject) -> Option<JSValue> {
+        let displaced = self.skip(global, Entering::has_ended);
+        Entering::shorten(global, displaced);
+        displaced
+    }
+
+    /// What `span`, which has ended, displaced in the frame that runs.
+    pub(crate) fn find(global: &JSGlobalObject, span: JSValue) -> Option<Entering> {
+        let first = engine::binding_in_place(global).and_then(Entering::of);
+        core::iter::successors(first, |it| Entering::of(it.0.second)).find(|it| it.span() == span)
+    }
+
+    #[inline]
+    fn span(self) -> JSValue {
+        Binding::of(&Some(self.0.first))
+            .span
+            .expect("a span entered")
+    }
+
+    #[inline]
+    fn displaced(self) -> Option<JSValue> {
+        Some(self.0.second).filter(|displaced| !displaced.is_null())
+    }
+
+    #[inline]
+    fn has_ended(self) -> bool {
+        Span::of(&self.span()).get_ended()
+    }
+
+    #[inline]
+    fn is_left(self) -> bool {
+        Span::entering(self.span()) != Some(self.0.cell())
+    }
+
+    #[inline]
+    fn past(mut in_place: Option<JSValue>, is_over: fn(Entering) -> bool) -> Option<JSValue> {
+        while let Some(entering) = in_place.and_then(Entering::of).filter(|&it| is_over(it)) {
+            in_place = entering.displaced();
+        }
+        in_place
+    }
+
+    #[inline]
+    fn skip(self, global: &JSGlobalObject, is_over: fn(Entering) -> bool) -> Option<JSValue> {
+        let displaced = Entering::past(self.displaced(), is_over);
+        (self.0).set_second(global, displaced.unwrap_or(JSValue::NULL));
+        displaced
+    }
+
+    /// A loop that calls async functions which enter a span enters each over the one before, for good. A span that has
+    /// exited and not ended is still the parent in what it started, and may never end: so many are kept.
+    #[inline]
+    fn shorten(global: &JSGlobalObject, mut in_place: Option<JSValue>) {
+        const KEPT: usize = 8;
+        let mut kept = 0;
+        while let Some(left) = in_place.and_then(Entering::of).filter(|it| it.is_left()) {
+            kept += 1;
+            in_place = match kept < KEPT {
+                true => left.skip(global, Entering::has_ended),
+                false => left.skip(global, Entering::is_left),
+            };
+        }
+    }
 }
 
 /// A view of a binding.
@@ -413,14 +493,6 @@ impl<'a> Binding<'a> {
     #[inline]
     pub(crate) fn span(&self) -> Option<JSValue> {
         self.span
-    }
-
-    #[inline]
-    fn displaced_if_left(&self) -> Option<JSValue> {
-        let displaced = Span::displaced_if_ended(self.span?)?;
-        (self.context.as_ref())
-            .is_none_or(|c| c.bound == Bound::UntilEnded)
-            .then_some(displaced)
     }
 
     #[inline]

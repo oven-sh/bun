@@ -21,6 +21,13 @@ type AttributeCallback = unsafe extern "C" fn(*mut c_void, &StringView<'_>, JSVa
 unsafe extern "C" {
     safe fn Bun__Telemetry__activeBinding(global: &JSGlobalObject) -> JSValue;
     safe fn Bun__Telemetry__setActiveBinding(global: &JSGlobalObject, binding: JSValue);
+    safe fn Bun__Telemetry__createPair(
+        global: &JSGlobalObject,
+        first: JSValue,
+        second: JSValue,
+    ) -> JSValue;
+    safe fn Bun__Telemetry__readPair(value: JSValue, second: &mut JSValue) -> JSValue;
+    fn Bun__Telemetry__setSecondOfPair(global: &JSGlobalObject, pair: JSValue, second: JSValue);
     safe fn Bun__Telemetry__contextKeptFor(global: &JSGlobalObject, span: JSValue) -> JSValue;
     safe fn Bun__Telemetry__keepContextFor(
         global: &JSGlobalObject,
@@ -96,6 +103,45 @@ pub(crate) fn binding_in_place(global: &JSGlobalObject) -> Option<JSValue> {
 
 pub(crate) fn set_active_binding(global: &JSGlobalObject, binding: Option<JSValue>) {
     Bun__Telemetry__setActiveBinding(global, binding.unwrap_or_default());
+}
+
+/// Two values in a cell that script never gets hold of.
+#[derive(Clone, Copy)]
+pub(crate) struct Pair {
+    cell: JSValue,
+    pub(crate) first: JSValue,
+    pub(crate) second: JSValue,
+}
+
+impl Pair {
+    #[inline]
+    pub(crate) fn create(global: &JSGlobalObject, first: JSValue, second: JSValue) -> JSValue {
+        Bun__Telemetry__createPair(global, first, second)
+    }
+
+    #[inline]
+    pub(crate) fn of(cell: JSValue) -> Option<Pair> {
+        let mut second = JSValue::UNDEFINED;
+        let first = Bun__Telemetry__readPair(cell, &mut second);
+        (!first.is_empty()).then_some(Pair {
+            cell,
+            first,
+            second,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn cell(self) -> JSValue {
+        self.cell
+    }
+
+    #[inline]
+    pub(crate) fn set_second(self, global: &JSGlobalObject, second: JSValue) {
+        if second != self.second {
+            // SAFETY: `of` has checked its class.
+            unsafe { Bun__Telemetry__setSecondOfPair(global, self.cell, second) }
+        }
+    }
 }
 
 /// What [`keep_context_for`] has left in the frame that binds `span`.

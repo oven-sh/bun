@@ -11,7 +11,7 @@ use bun_jsc::{
 use bun_telemetry::{Carried, Instrument, ScopeId, SpanData, SpanStub, processor, propagation};
 
 use crate::baggage::Baggage;
-use crate::context::{self, Binding, Bound, Context, native_span_for};
+use crate::context::{self, Binding, Context, native_span_for};
 use crate::engine::{self, Entered, FunctionKind};
 use crate::generated_bindgen::telemetry::{TelemetryStats, js_ContextToken};
 use crate::generated_bindgen::telemetry_internals::{
@@ -35,10 +35,7 @@ fn call_traced(
     this: JSValue,
     args: &[JSValue],
 ) -> JsResult<JSValue> {
-    let entered = Entered::new(
-        global,
-        Context::bind_new_span(global, span, under, Bound::ForScope),
-    );
+    let entered = Entered::new(global, Context::bind_new_span(global, span, under));
     let result = function
         .call_for_running_script(global, this, args)
         .and_then(|result| engine::adopt_thenable(global, result));
@@ -236,14 +233,8 @@ pub(crate) fn with<'a>(
     let binding = if !given.is::<Span>() && Context::is_api_context(global, given)? {
         Some(Context::from_api(global, given)?)
     } else {
-        native_span_for(global, given)?.map(|span| {
-            Context::bind_span(
-                global,
-                span,
-                context::active_binding(global),
-                Bound::ForScope,
-            )
-        })
+        native_span_for(global, given)?
+            .map(|span| Context::bind_span(global, span, context::active_binding(global)))
     };
     call_with_binding(global, binding, callback.to_js(), this_arg.to_js(), args)
 }
@@ -378,7 +369,7 @@ impl ContextManager {
         let global = cx.global();
         let context = Context::from_api(global, context.to_js())?;
         let token = ContextToken.into_js_wrapper(global).to_js();
-        let displaced = context::active_binding(global).unwrap_or(JSValue::NULL);
+        let displaced = context::active_in_place(global).unwrap_or(JSValue::NULL);
         js_ContextToken::displaced_set_cached(token, global, displaced);
         engine::set_active_binding(global, Some(context));
         Ok(token)

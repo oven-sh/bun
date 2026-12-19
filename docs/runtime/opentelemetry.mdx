@@ -103,7 +103,7 @@ export const loadUser = Bun.otel.wrap(async function loadUser(id: string) {
 });
 ```
 
-Without a function, `Bun.otel.span()` returns a span that is active until you dispose of it. Use this form in synchronous code. Before the first `await` of an `async` function it also changes the active span of the caller, like `AsyncLocalStorage.prototype.enterWith()`.
+Without a function, `Bun.otel.span()` returns a span that is active until you dispose of it. Use this form in synchronous code. Before the first `await` of an `async` function it also changes the active span of the caller until the span ends, like `AsyncLocalStorage.prototype.enterWith()`.
 
 ```ts
 {

@@ -52,8 +52,9 @@ using Bindgen::Generated::JSTelemetryContext;
 
 // ─── The active span ─────────────────────────────────────────────────────────────────
 //
-// It is a frame of the async context (src/js/node/async_hooks.ts) whose `storage` is the "binding": a Span, or a
-// TelemetryContext. A chain has at most one, like it has one for each AsyncLocalStorage.
+// It is a frame of the async context (src/js/node/async_hooks.ts) whose `storage` is the "binding": a Span, a
+// TelemetryContext, or the tuple that `Entering` in src/telemetry_jsc/context.rs wraps one of them in. A chain has at
+// most one, like it has one for each AsyncLocalStorage.
 
 class Frames {
     WTF_FORBID_HEAP_ALLOCATION;
@@ -125,7 +126,7 @@ private:
     {
         for (JSValue frame = head; frame.isCell(); frame = read(asObject(frame), FramePrev)) {
             JSValue storage = read(asObject(frame), FrameStorage);
-            if (storage.inherits<JSSpan>() || storage.inherits<JSTelemetryContext>())
+            if (storage.inherits<JSSpan>() || storage.inherits<InternalFieldTuple>() || storage.inherits<JSTelemetryContext>())
                 return asObject(frame);
         }
         return nullptr;
@@ -185,6 +186,26 @@ extern "C" void Bun__Telemetry__setActiveBinding(JSGlobalObject* lexicalGlobalOb
 {
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
     setCurrentFrame(globalObject, Frames(globalObject).withBinding(currentFrame(globalObject), JSValue::decode(binding)));
+}
+
+extern "C" EncodedJSValue Bun__Telemetry__createPair(JSGlobalObject* globalObject, EncodedJSValue first, EncodedJSValue second)
+{
+    return JSValue::encode(InternalFieldTuple::create(getVM(globalObject), globalObject->internalFieldTupleStructure(), JSValue::decode(first), JSValue::decode(second)));
+}
+
+// Empty if `value` is no pair.
+extern "C" EncodedJSValue Bun__Telemetry__readPair(EncodedJSValue value, EncodedJSValue* second)
+{
+    auto* pair = dynamicDowncast<InternalFieldTuple>(JSValue::decode(value));
+    if (!pair)
+        return {};
+    *second = JSValue::encode(pair->getInternalField(1));
+    return JSValue::encode(pair->getInternalField(0));
+}
+
+extern "C" void Bun__Telemetry__setSecondOfPair(JSGlobalObject* globalObject, EncodedJSValue pair, EncodedJSValue second)
+{
+    uncheckedDowncast<InternalFieldTuple>(JSValue::decode(pair))->putInternalField(getVM(globalObject), 1, JSValue::decode(second));
 }
 
 extern "C" EncodedJSValue Bun__Telemetry__contextKeptFor(JSGlobalObject* lexicalGlobalObject, EncodedJSValue span)

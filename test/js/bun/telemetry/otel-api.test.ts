@@ -136,6 +136,146 @@ describe("Bun.otel", () => {
     return collect();
   });
 
+  const context = Bun.otel.contextManager;
+  const ways: Record<string, (span: any) => unknown> = {
+    "[Symbol.dispose]()": span => span[Symbol.dispose](),
+    "end()": span => span.end(),
+    "exit(), end()": span => span.exit().end(),
+    "end(), exit()": span => (span.end(), span.exit()),
+  };
+
+  describe.each(["no value", "a value"])("in a context with %s", withValue => {
+    const key = Symbol("key");
+    const request = <T>(fn: () => T) =>
+      Bun.otel.span("request", () =>
+        withValue === "a value" ? Bun.otel.with(context.active().setValue(key, 1), fn) : fn(),
+      );
+
+    test.each(Object.keys(ways))(
+      "the caller of an async function is rid of the span it entered after %s",
+      async way => {
+        async function step() {
+          const outer = Bun.otel.span("outer");
+          const inner = tracer.startSpan("inner").enter();
+          await new Promise(setImmediate);
+          ways[way](inner);
+          ways[way](outer);
+        }
+        const active = await request(async () => {
+          await step();
+          tracer.startSpan("after").end();
+          return Bun.otel.activeSpan()?.name;
+        });
+        expect(active).toBe("request");
+        const got = Object.fromEntries((await collect()).map(s => [s.name, s]));
+        expect(got.after.parentSpanId).toBe(got.request.spanId);
+      },
+    );
+
+    test.each(Object.keys(ways))("the context of a span that entered itself still has it after %s", async way => {
+      const active = request(() => {
+        const span = Bun.otel.span("entered");
+        const captured = context.active();
+        expect(context.active()).toBe(captured);
+        ways[way](span);
+        return [Bun.otel.activeSpan()?.name, context.with(captured, () => Bun.otel.activeSpan()?.name)];
+      });
+      expect(active).toEqual(["request", "entered"]);
+      await collect();
+    });
+  });
+
+  test("a span that has exited stays active in what it started until it ends", async () => {
+    const seen = await Bun.otel.span("request", () => {
+      const [outer, inner] = [tracer.startSpan("outer").enter(), tracer.startSpan("inner").enter()];
+      const started = (async () => {
+        await 0;
+        const names = [];
+        {
+          using _ = Bun.otel.span("child");
+        }
+        names.push(Bun.otel.activeSpan()?.name);
+        inner.end();
+        names.push(Bun.otel.activeSpan()?.name);
+        outer.end();
+        names.push(Bun.otel.activeSpan()?.name);
+        return names;
+      })();
+      inner.exit();
+      outer.exit();
+      return started;
+    });
+    expect(seen).toEqual(["inner", "outer", "request"]);
+    await collect();
+  });
+
+  test("entering a span somewhere else does not take it from the function it is active for", async () => {
+    const elsewhere = Bun.otel.span("other", () => AsyncLocalStorage.snapshot());
+    const seen = tracer.startActiveSpan("mine", span => {
+      elsewhere(() => span.enter().exit());
+      const exited = Bun.otel.activeSpan()?.name;
+      elsewhere(() => span.enter().end());
+      return [exited, Bun.otel.activeSpan()?.name];
+    });
+    expect(seen).toEqual(["mine", "mine"]);
+    await collect();
+  });
+
+  test("disposing of a span that has ended puts back what it displaced", async () => {
+    const seen = Bun.otel.span("request", () => {
+      let forgotten;
+      {
+        using span = Bun.otel.span("ends early");
+        forgotten = Bun.otel.span("forgotten");
+        span.end();
+      }
+      const name = Bun.otel.activeSpan()?.name;
+      forgotten.end();
+      return name;
+    });
+    expect(seen).toBe("request");
+    await collect();
+  });
+
+  test.concurrent.each([
+    "span[Symbol.dispose]()",
+    "span.end()",
+    "span.exit()",
+    "span.exit(), setImmediate(() => setImmediate(() => span.end()))",
+  ])("spans that enter one over the other for good do not keep each other alive: %s", async leave => {
+    const { stdout, exitCode } = await run(`
+      const { heapStats } = require("bun:jsc");
+      const context = Bun.otel.contextManager;
+      Bun.otel.start({ exporters: [{ export() {} }], instrumentations: [] });
+      const N = 200;
+      const isFew = () => (Bun.gc(true), heapStats().objectTypeCounts.Span < N / 4);
+      const step = async ticks => {
+        const span = Bun.otel.span("step");
+        for (; ticks >= 0; ticks--) await new Promise(setImmediate);
+        ${leave};
+      };
+      const overlapping = await Bun.otel.with(undefined, async () => {
+        const running = new Set();
+        for (let i = 0; i < N; i++) {
+          const one = step((i * 7) % 5).then(() => running.delete(one));
+          if (running.add(one).size >= 4) await Promise.race(running);
+        }
+        return isFew();
+      });
+      const bound = await new Promise(resolve => {
+        const again = left => {
+          if (!left) return resolve(isFew());
+          const span = Bun.otel.span("job");
+          setImmediate(context.bind(context.active(), again), left - 1);
+          ${leave};
+        };
+        Bun.otel.with(undefined, again, undefined, N);
+      });
+      console.log(overlapping, bound);
+    `);
+    expect({ stdout, exitCode }).toEqual({ stdout: "true true\n", exitCode: 0 });
+  });
+
   test("while tracing is off a span is a no-op that passes on the ids of its parent, and nothing is set up", async () => {
     const { stdout, exitCode } = await run(`
       const { heapStats } = require("bun:jsc");
@@ -1227,9 +1367,7 @@ describe("context propagation", () => {
         expect(als.getStore()).toBe("v3");
         expect(Bun.otel.activeSpan()).toBe(span);
       });
-      // `als.run` puts its own store back but, like enterWith, leaves the span
-      // the callback's `using` activated in this frame (it suspended inside it).
-      expect(Bun.otel.activeSpan()?.name).toBe("in-als");
+      expect(Bun.otel.activeSpan()).toBeUndefined();
       await collect();
     }));
 

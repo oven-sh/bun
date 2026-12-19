@@ -7,7 +7,7 @@ use bun_jsc::{
 use bun_ptr::JsCell;
 use bun_telemetry::{Record, SpanData, StatusCode};
 
-use crate::context::{self, Binding, Bound, Context};
+use crate::context::{self, Binding, Context, Entering};
 use crate::engine;
 use crate::generated_bindgen::telemetry::{LinkInit, StatusInit, StatusInput, js_Span as js};
 use crate::native;
@@ -16,8 +16,8 @@ use crate::state::VmState;
 use crate::trace_state::TraceState;
 use crate::values::{self, EntryAttributes};
 
-/// The fields of the object: `name`, unless the record has it, the binding that `enter()` `displaced` (`null` for
-/// none), and the `context` that `spanContext()` returns.
+/// The fields of the object: `name`, unless the record has it, its [`Entering`] until it exits or ends, and the
+/// `context` that `spanContext()` returns.
 pub struct Span(JsCell<SpanData>);
 
 impl Span {
@@ -170,6 +170,11 @@ impl Span {
         if self.get_ended() {
             return;
         }
+        if Span::entering(this_value).is_some()
+            && let Some(entering) = Span::take_entering(global, this_value)
+        {
+            entering.leave(global);
+        }
         if !self.is_recording() {
             return self.0.with_mut(SpanData::discard);
         }
@@ -191,32 +196,35 @@ impl Span {
         bun_core::EncodedSlice::utf8(&name).to_js(global)
     }
 
-    /// As `AsyncLocalStorage.prototype.enterWith()`, keeping the other values of `under`. No span
-    /// that is active has displaced `span`.
+    /// As `AsyncLocalStorage.prototype.enterWith()`, keeping the other values of `under`.
     #[optimize(speed)]
     pub(crate) fn enter_under(global: &JSGlobalObject, span: JSValue, under: Option<JSValue>) {
-        if js::displaced_get_cached(span).is_some() {
-            return;
+        let displaced = context::active_in_place(global);
+        let under = under.or_else(|| displaced.map(Entering::unwrap));
+        if let Some(binding) = Context::bind_new_span(global, span, under) {
+            let entering = Entering::create(global, binding, displaced);
+            js::entering_set_cached(span, global, entering);
+            engine::set_active_binding(global, Some(entering));
         }
-        let displaced = context::active_binding(global);
-        js::displaced_set_cached(span, global, displaced.unwrap_or(JSValue::NULL));
-        let binding = Context::bind_new_span(global, span, under.or(displaced), Bound::UntilEnded);
-        engine::set_active_binding(global, binding);
     }
 
     #[inline]
-    pub(crate) fn has_entered(span: JSValue) -> bool {
-        js::displaced_get_cached(span).is_some()
+    pub(crate) fn entering(span: JSValue) -> Option<JSValue> {
+        js::entering_get_cached(span)
     }
 
     #[inline]
-    pub(crate) fn displaced_if_ended(span: JSValue) -> Option<JSValue> {
-        js::displaced_get_cached(span).filter(|_| Span::of(&span).get_ended())
+    fn take_entering(global: &JSGlobalObject, span: JSValue) -> Option<Entering> {
+        Entering::of(js::entering_take_cached(span, global)?)
     }
 
-    fn leave(global: &JSGlobalObject, span: JSValue) {
-        if let Some(displaced) = js::displaced_take_cached(span, global) {
-            engine::set_active_binding(global, Some(displaced).filter(|b| !b.is_null()));
+    fn leave(&self, global: &JSGlobalObject, span: JSValue) {
+        let entering = match self.get_ended() {
+            true => Entering::find(global, span),
+            false => Span::take_entering(global, span),
+        };
+        if let Some(entering) = entering {
+            engine::set_active_binding(global, entering.leave(global));
         }
     }
 }
@@ -423,29 +431,23 @@ impl Span {
 
     pub(crate) fn enter<'a>(&self, this_value: This<'a>, heap: &JsHeap<'a>) -> This<'a> {
         let (global, span) = (global_of(heap), this_value.to_js());
-        let mut above = Binding::of(&context::active_binding(global)).span();
-        if above == Some(span) {
+        if self.get_ended()
+            || Span::entering(span).is_some()
+            || Binding::of(&context::active_binding(global)).span() == Some(span)
+        {
             return this_value;
-        }
-        // One that displaced this span, which has left since, must not lead back to it.
-        while let Some(current) = above {
-            above = Binding::of(&js::displaced_get_cached(current).filter(|b| !b.is_null())).span();
-            if above == Some(span) && js::displaced_get_cached(span).is_none() {
-                js::displaced_set_cached(current, global, JSValue::NULL);
-                break;
-            }
         }
         Span::enter_under(global, span, None);
         this_value
     }
 
     pub(crate) fn exit<'a>(&self, this_value: This<'a>, heap: &JsHeap<'a>) -> This<'a> {
-        Span::leave(global_of(heap), this_value.to_js());
+        self.leave(global_of(heap), this_value.to_js());
         this_value
     }
 
     pub(crate) fn dispose<'a>(&self, this_value: This<'a>, heap: &JsHeap<'a>) {
-        Span::leave(global_of(heap), this_value.to_js());
+        self.leave(global_of(heap), this_value.to_js());
         self.end(this_value, heap, None);
     }
 

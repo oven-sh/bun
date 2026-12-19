@@ -57,7 +57,7 @@ export const StatusInput = b.union({ code: b.f64, name: b.string.utf8, status: S
 export const Span = b.class({
   rustPath: "crate::span::Span",
   types: [table.viewType("bun.otel.Span"), table.exactType("$Bindgen.Span")],
-  internalFields: ["name", "displaced", "context"],
+  internalFields: ["name", "entering", "context"],
   proto: {
     setAttribute: { args: { key: b.any, value: b.any }, ...chainable, ...heap },
     setAttributes: { args: { attributes: b.object.otherAsNull }, ...chainable, ...js },

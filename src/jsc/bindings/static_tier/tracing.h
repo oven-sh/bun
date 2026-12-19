@@ -178,8 +178,12 @@ INLINE R* append_some(R* out, Words words, auto wanted) {
     for (u32 set = 0; set < 16; set++) for (u32 n = 0, at = 0; n < 4; n++) if (set >> n & 1) orders[set][at++] = 0x03020100 + 0x04040404 * n;
     return orders;
   }();
+#if CPU(X86_64)
+  u64 set = _mm_movemask_ps((__m128)wanted);
+#else
   typedef B Bits __attribute__((ext_vector_type(4)));
   u32 set = __builtin_bit_cast(u8, __builtin_convertvector(wanted, Bits)) & 15;
+#endif
   return CHUNK(out) = look_up((Chunk)words, CHUNK(&orders[set])), out + std::popcount(set);
 }
 
@@ -294,35 +298,61 @@ struct Marker {
     }
   }
 
-  // In a collection that moves, the edges are places instead of references.
+  // The edges are the words that may be references to what is collected. In a collection that moves, they are the places of those that are.
+  // Whoever adds them does not sort them out, so that the place of one does not wait for the load of the one before.
+  static_assert(HEAP_END < 1ul << 32);
+  ALWAYS_INLINE R* append_inside(R* out, R* end) {
+    u32 low = this->low, size = this->size;
+    memset(end, 0, 4 * sizeof(Words));
+    for (Words* at = (Words*)edges; (R*)at < end; at += 4) {
+      Words a = at[0], b = at[1], c = at[2], d = at[3];
+      out = append_some(append_some(append_some(append_some(out, a, a - low < size), b, b - low < size), c, c - low < size), d, d - low < size);
+    }
+    return out;
+  }
+  // Leaves those that are newly marked and may lead on. Neighbors tend to share a word of marks, so it works in four places at once.
+  template<u32 granule> ALWAYS_INLINE void mark_edges(R* end) {
+    static constexpr auto leads_on = [] {
+      std::array<i8, 256> masks {};
+      for (u32 bin = 0; bin < ALL_BINS; bin++) masks[bin] = -(bin - BINS < BINS || bin == VIEW_SIZE / 4);
+      return masks;
+    }();
+    auto mark = [bits = live_bits](u64 p) __attribute__((always_inline)) -> R {
+      u64 n = p / granule, was = bits[n / 64], now = bits[n / 64] = was | 1ul << n % 64;
+      return p & leads_on[PAGE_OF(p)->bin] & -(was < now);
+    };
+    u64 step = (end - edges) / 4;
+    for (R *at = edges, *stop = at + step; at < stop; at++) {
+      R a = at[0], b = at[step], c = at[2 * step], d = at[3 * step];
+      at[0] = mark(a), at[step] = mark(b), at[2 * step] = mark(c), at[3 * step] = mark(d);
+    }
+#pragma nounroll
+    for (R* at = edges + 4 * step; at < end; at++) *at = mark(*at);
+  }
   [[gnu::noinline]] R* flush(R* end) {
     if (reason & MOVING) for (R& edge : std::span(edges, end)) edge = list_place(edge, false);
+    else end = append_inside(edges, end);
     if (STRESSING) {
       for (R p : std::span(edges, end))
         STRESSING && p >= first_own() && (cell_at(p) != p || !HEADER(R_P(p))) ? report_misuse("a live object holds a free one", R_P(p), stress.holder) : mark_loosely(p);
       return edges;
     }
-    R* out = top;
-    u64 *bits = live_bits, *lone = reason & FOR_OWNERS ? lone_bits : 0, shift = 3 + HAS_PARTS;
+    if (LIKELY(!(reason & FOR_OWNERS))) HAS_PARTS ? mark_edges<16>(end) : mark_edges<8>(end);
+    else
 #pragma nounroll
-    for (R* at = edges; at < end; at++) {
-      u64 p = *at, n = p >> shift, was = bits[n / 64], now = bits[n / 64] = was | 1ul << n % 64;
-      if (UNLIKELY(lone)) lone[n / 64] = (lone[n / 64] & ~(1ul << n % 64)) | (was ^ now);
-      *at = p & -((was != now) & (has_objects(*PAGE_OF(p)) | (PAGE_OF(p)->bin == VIEW_SIZE / 4)));
-    }
-    // Apart, since a load may wait until the addresses of all earlier stores are known.
-    memset(end, 0, 32);
-    for (R* at = edges; at < end; at += 8) {
-      Words a = *(Words*)at, b = *(Words*)(at + 4);
-      out = append_some(append_some(out, a, a != 0), b, b != 0);
-    }
-    return top = out, edges;
+      for (u64 *bits = live_bits, *lone = lone_bits, shift = 3 + HAS_PARTS; R& edge : std::span(edges, end)) {
+        u64 p = edge, n = p >> shift, was = bits[n / 64], now = bits[n / 64] = was | 1ul << n % 64;
+        lone[n / 64] = (lone[n / 64] & ~(1ul << n % 64)) | (was ^ now);
+        edge = p & -((was != now) & (has_objects(*PAGE_OF(p)) | (PAGE_OF(p)->bin == VIEW_SIZE / 4)));
+      }
+    return top = append_inside(top, end), edges;
   }
+  static R edge_of(V v) { return v & -!(v >> 32); }
   template<B moves> [[gnu::noinline]] R* add_storage(P p, R* out) {
     const Outline& o = OUTLINE_OF(p);
-    auto add = [&, low = (u64)low, size = (u64)size, full = edges + MAX_EDGES](V v) __attribute__((always_inline)) {
+    auto add = [&, full = edges + MAX_EDGES](V v) __attribute__((always_inline)) {
       if (moves) return mark(v);
-      if (*out = v; UNLIKELY((out += v - low < size) >= full)) out = flush(out);
+      if (*out++ = edge_of(v); UNLIKELY(out >= full)) out = flush(out);
     };
     if (o.element_size) set(storage_of(p)), work += 4ul * LEN(p) * o.element_steps;
     for (auto step : std::span((Outline::Step*)R_P(o.steps) + o.fields, o.element_steps))
@@ -336,11 +366,14 @@ struct Marker {
   }
   // Of four values, the low halves, and which of them are references to what is collected.
   static Words low_halves(R at) { return __builtin_shufflevector(((Words*)R_P(at))[0], ((Words*)R_P(at))[1], 0, 2, 4, 6); }
-  static auto are_inside(R at, u32 low, u32 size) { return (low_halves(at) - low < size) & (__builtin_shufflevector(((Words*)R_P(at))[0], ((Words*)R_P(at))[1], 1, 3, 5, 7) == 0); }
+  static auto are_narrow(R at) { return __builtin_shufflevector(((Words*)R_P(at))[0], ((Words*)R_P(at))[1], 1, 3, 5, 7) == 0; }
+  static auto are_inside(R at, u32 low, u32 size) { return (low_halves(at) - low < size) & are_narrow(at); }
+  typedef i32 Counts __attribute__((vector_size(16)));
+  static auto first_words(i32 count) { return Counts { 0, 1, 2, 3 } < count; }
   // It reads up to four values too many.
-  template<B moves> ALWAYS_INLINE static R* add_four(R* out, Values v, u32 low, u32 size) {
-    typedef i32 Counts __attribute__((vector_size(16)));
-    return append_some(out, moves ? v.at + Words { 0, 8, 16, 24 } : low_halves(v.at), are_inside(v.at, low, size) & (Counts { 0, 1, 2, 3 } < v.count));
+  template<B moves, B sorts_out = true> ALWAYS_INLINE static R* add_four(R* out, Values v, u32 low, u32 size) {
+    if (!sorts_out) return *(Words*)out = low_halves(v.at) & (Words)(are_narrow(v.at) & first_words(v.count)), out + 4;
+    return append_some(out, moves ? v.at + Words { 0, 8, 16, 24 } : low_halves(v.at), are_inside(v.at, low, size) & first_words(v.count));
   }
   static B has_any_of_sixteen(R at, u32 low, u32 size) { return hits_of(are_inside(at, low, size) | are_inside(at + 32, low, size) | are_inside(at + 64, low, size) | are_inside(at + 96, low, size)); }
   // Whether the values in its page can be skipped. Constants from the build are stored without the barrier, and short storage may rely on its object's card.
@@ -378,11 +411,11 @@ struct Marker {
   template<B moves, B is_large> [[gnu::always_inline]] void drain_as(void) {
     const u64 low = this->low, size = this->size, first_inferred = program.realm ? SYMBOL_TAG : OBJECT_TAG;
     R *out = edges, *full = edges + MAX_EDGES, *batch = edges + 4 * MAX_EDGES;
-    auto add = [&](V v) __attribute__((always_inline)) { moves ? mark(v) : (void)(*out = v, out += v - low < size); };
-    auto add_at = [&](P at) __attribute__((always_inline)) { R v = UNTYPED(R, at); *out = moves ? P_R(at) : v, out += v - low < size; };
+    auto add = [&](V v) __attribute__((always_inline)) { moves ? mark(v) : (void)(*out++ = edge_of(v)); };
+    auto add_at = [&](P at) __attribute__((always_inline)) { R v = UNTYPED(R, at); *out = moves ? P_R(at) : v, out += !moves || v - low < size; };
     auto add_all = [&](P at, i32 count) __attribute__((always_inline)) {
       work += 4l * count;
-      do if (out = add_four<moves>(out, { P_R(at), count }, low, size); UNLIKELY(out >= full)) out = flush(out);
+      do if (out = add_four<moves, moves>(out, { P_R(at), count }, low, size); UNLIKELY(out >= full)) out = flush(out);
       while (at += 32, (count -= 4) > 0);
     };
     // For elements in storage, and for slots and captures, whose number is elsewhere. The rest of the round hides those misses. An object has two at most.
@@ -401,14 +434,14 @@ struct Marker {
       else if (room) add_all(R_P(slots), ((Shape*)R_P(shape))->count);
     };
     // In a long chain, a round has one object, and vectors would only make it wait.
-    auto end_round = [&] __attribute__((always_inline)) {
-      if (STRESSING || moves || out > edges + 2) return flush(out);
+    auto end_round = [&](u64 length) __attribute__((always_inline)) {
+      if (STRESSING || moves || out > edges + (length > 2 ? 8 : 64)) return flush(out);
       for (R* at = edges; at < out; at++) [[clang::always_inline]] mark_loosely(*at);
       return edges;
     };
-    for (; top != mark_stack || long_lists.size(); out = end_round()) {
+    for (u64 length; top != mark_stack || long_lists.size(); out = end_round(length)) {
       if (UNLIKELY(long_lists.size()) && (top < mark_stack + ROUND || long_lists.size() > 4 * ROUND)) add_long_lists<moves>();
-      u64 length = std::min<u64>(top - mark_stack, ROUND);
+      length = std::min<u64>(top - mark_stack, ROUND);
       top -= length, work += 32 * length;
       auto fetch = [&](u64 n) { for (u32 offset : { 0, 56, 120 }) if (is_large || offset < 64) __builtin_prefetch(R_P(batch[n]) + offset); };
       for (u64 n = 0; n < std::min(length, AHEAD); n++) batch[n] = top[n], fetch(n);
@@ -423,7 +456,7 @@ struct Marker {
         if (tag >= first_inferred) {
           const Outline& o = OUTLINE_OF(p);
 #pragma nounroll
-          for (auto step : std::span((Outline::Step*)R_P(o.steps), o.fields)) add(follow(p, step));
+          for (auto step : std::span((Outline::Step*)R_P(o.steps), o.fields)) if (add(follow(p, step)); UNLIKELY(out >= full)) out = flush(out);
           if (UNLIKELY(out >= full)) out = flush(out);
           if (!o.has_storage) continue;
           if (o.tables[0] | o.tables[1]  || (o.element_steps && (o.element_size != 4 || LEN(p) > MAX_EDGES))) { out = add_storage<moves>(p, out); continue; }

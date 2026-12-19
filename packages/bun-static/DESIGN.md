@@ -81,8 +81,8 @@ Linearize    inlining, one operation per line                    linearize.ts
 Assemble     machine code                                        `bun --static-tier --assemble`
 ```
 
-The output is an ordinary Bun executable with the image appended, so it is as large as Bun. If anything can reach the engine,
-that executable comes from `bun compile` of the bridge and the units. That starts once there is a plan, and is repeated if the bridge turns out differently.
+The output is an ordinary Bun executable with the image appended. If anything can reach the engine,
+that executable comes from `bun compile` of the bridge and the units, which starts once there is a plan, and is repeated if the bridge turns out differently. If nothing can, it comes from `bun compile` of an empty program, which leaves out the compilers and the command line. A Bun that was not linked for trimming is copied whole.
 
 At run time:
 
@@ -634,6 +634,8 @@ A few survivors on each page would keep all of the pages. So in parts, a full co
 - It compresses [cold strings](#cold-strings).
 - **A large program's heap starts in small pages**, since the last huge page would be half empty. Those of the first 32 MB are joined with `MADV_COLLAPSE` once they fill one (`join_small_pages`). Before Linux 6.1, that is left to the kernel's background thread. While large cells that stay are filling the heap, it gets huge pages at once (`reach_huge_page`). Any that a rest or trimming has split is joined too, once it is full again. Joining gets 4% of the time at most.
 
+A busy program with nobody at its terminal remembers the last _crest_ of its heap (`pace_waves`), and fills the free pages that are still resident up to there before it collects. The crest sinks as the program allocates, quickly while collections take under 2% of the time, and is forgotten at a rest, or when so much dies that its pages are given back.
+
 A busy program also _trims_ its heap (`pacing.h`, `--without trimming`):
 
 - **A move makes room first,** or its lists and new pages would be the peak. It gives back as many free pages, after a young collection if there are too few. A program that mostly waits also gives back what the move has freed.
@@ -676,7 +678,7 @@ In parts, long strings can leave the heap for memory from `malloc` (`shelf.h`). 
 
 ### Turns
 
-A closed or open program has a small heap, so it is paced differently (`static_tier/pacing.h`). The heap grows in steps of an eighth, and memory that has been touched anyway is used before the next collection. While little is alive, each collection is a full one, and no card of the heap is read.
+A closed or open program has a small heap, so it is paced differently (`static_tier/pacing.h`). The heap grows in steps of an eighth, and memory that has been touched anyway is used before the next collection. While little is alive, each collection is a full one, and no card of the heap is read. Once half of the heap has died for the second time, it may grow a quarter past its last crest, or each wave would be marked right before it dies.
 
 Much of what one turn of an outer loop builds is dead when the next begins. `src/turns.ts` finds the loops that may allocate much in a turn. Each compares the bytes allocated at its head, and the program collects there if another such turn would not fit. A loop where a full collection frees little asks for one less and less often. When a loop first starts, the cells that were dropped last are set aside, since the frames around it may still point at them. `--without turns` leaves this out.
 

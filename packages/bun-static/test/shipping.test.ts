@@ -414,6 +414,26 @@ test.skipIf(!hasTier)("AOT is not asked about a large program with nothing to fi
   expect([new Set(stdout.trim().split("\n")), exitCode]).toEqual([new Set(["false"]), 0]);
 });
 
+// Only a Bun that was linked for trimming can fail this.
+test.skipIf(!hasTier)("a program with no engine leaves out as much of Bun as AOT does", async () => {
+  using directory = tempDir("bun-static-shipping", {
+    "main.js": "console.log(process.argv.length);",
+    "other/tsconfig.json": `{ "extends": "missing" }`,
+  });
+  const [cwd, cli] = [`${directory}`, join(import.meta.dir, "../cli.ts")];
+  expect(await run(cwd, bunExe(), cli, "main.js", "-o", "static", "--strict")).toMatchObject({ exitCode: 0 });
+  expect(await run(cwd, bunExe(), "compile", "main.js", "--outfile", "aot")).toMatchObject({ exitCode: 0 });
+  for (const variable of ["A=1", "BUN_BE_BUN=1"]) {
+    const start = (name: string) => run(cwd, "env", variable, name, "-p", "1 + 6");
+    expect(await start("./static")).toEqual(await start("./aot"));
+  }
+  expect(Bun.file(join(cwd, "static")).size).toBeLessThan(1.2 * Bun.file(join(cwd, "aot")).size);
+
+  expect(await run(cwd, bunExe(), cli, "main.js", "-o", "other/static", "--strict")).toMatchObject({ exitCode: 0 });
+  const hashOf = async (name: string) => Bun.hash(await Bun.file(join(cwd, name)).bytes());
+  expect(await hashOf("other/static")).toBe(await hashOf("static"));
+});
+
 describe.concurrent.skipIf(!hasTier)("without the sources", () => {
   test.each(Object.entries(PROGRAMS))("%s", async (_, [files, ...flags]) => {
     using directory = tempDir("bun-static-shipping", { app: files });

@@ -57,7 +57,7 @@ Changes to this package need no rebuild. Changes to C++ do.
 - For a debug build, use `--profile=debug-local --build-dir=build/debug`.
 - For ARM64 from x64, use `--arch=aarch64 --build-dir=build/tier-arm`, with `LINUX_GLIBC_SYSROOT` set to a sysroot that has the aarch64 headers and
   libraries of glibc, libstdc++ 13 **and ICU**. The repository's own sysroot lacks ICU.
-- For the memory of a large program, link Bun with an order file, as a release is (`scripts/orderfile/hints.ts`). Without one, more of Bun's code is resident.
+- For the memory of a large program, link Bun with an order file, as a release is (`scripts/orderfile/hints.ts`). Without one, more of Bun's code is resident. The release's order ends with `scripts/orderfile/static-tier.hints`. After large changes to the runtime, write that again with `static-tier.ts` next to it, from the benchmarks, closed and in parts.
 - **Evict a new executable from the page cache before measuring its memory** (`sync`, then `dd if=<file> iflag=nocache count=0`). It can otherwise look twice as large.
 - **Before measuring memory, link ICU statically.** In `scripts/build/bun.ts`, replace `"-licudata", "-licui18n", "-licuuc"` with
   `"-l:libicui18n.a", "-l:libicuuc.a", "-l:libicudata.a"`, and do not commit that. With the shared one, Bun starts with 60 MB more.

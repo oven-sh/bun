@@ -429,7 +429,6 @@ function findInFile(fd: number, text: string) {
 }
 /** Appends the image to an executable of this Bun, and fills in `embedded` of BunStaticTier.cpp. What it returns does the rest of that. */
 function embed(file: string, image: ImageBytes, hasPayload: boolean, hasOptions: boolean, mapsByPage = false) {
-  if (!hasPayload) copyFileSync(TARGET, file);
   chmodSync(file, 0o777 & ~process.umask());
   const name = "bun static tier image:\0\0";
   const fd = openSync(file, "r");
@@ -466,6 +465,29 @@ function embed(file: string, image: ImageBytes, hasPayload: boolean, hasOptions:
   write(0);
   for (const bytes of [padding, ...image]) appendFileSync(file, bytes);
   return fieldOf(image, "reads") ? () => write(1 + +mapsByPage) : undefined;
+}
+
+const KEEPS_RUNTIME = { BUN_STATIC_KEEPS_RUNTIME: "1" };
+/** Whether `bun compile` leaves out the compilers and the command line, which are over half of Bun. That takes a section of the release's link. */
+async function isTrimmable() {
+  const read = async (at: number, size: number) => {
+    const part = Bun.file(TARGET).slice(at, at + size);
+    return Buffer.from(await part.arrayBuffer());
+  };
+  const header = await read(0, 64);
+  const names = await read(header.readUIntLE(40, 6) + 64 * header.readUInt16LE(62), 64);
+  return (await read(names.readUIntLE(24, 6), names.readUInt32LE(32))).includes(".bun_trim\0");
+}
+/** Makes "file" an executable for a program that has no engine, and returns whether that has a payload. */
+async function copyRuntime(file: string) {
+  if (!(await isTrimmable())) return (copyFileSync(TARGET, file), false);
+  // The executable has these names in it. No configuration of the program's is meant for this.
+  const cwd = `${file}.empty`;
+  await Promise.all([Bun.write(join(cwd, "main.js"), ""), Bun.write(join(cwd, "tsconfig.json"), "{}")]);
+  const flags = ["--no-script", "--no-compile-autoload-dotenv", "--no-compile-autoload-bunfig"];
+  await runBun(["compile", ...flags, "main.js", "--outfile", "main"], undefined, cwd, TARGET, KEEPS_RUNTIME);
+  renameSync(join(cwd, "main"), file);
+  return true;
 }
 
 /** The path of each of the other entries, by its name in the executable. */
@@ -616,7 +638,7 @@ async function buildEngine(
       undefined,
       given.noFunctionSource ? dirname(home) : undefined,
       TARGET,
-      { BUN_STATIC_KEEPS_RUNTIME: "1" },
+      KEEPS_RUNTIME,
     );
   progress("starts on the engine");
   // The files above have their names already, but two assets of workers may need their hashes.
@@ -685,7 +707,10 @@ export async function makeExecutable(entry: string, given: CompileOptions, makeI
     if (imageOnly) {
       result.image[0].write(`#!/bin/sh\nexec '${TARGET.replaceAll("'", "'\\''")}' --static-tier "$0" "$@"\n`);
       writeFileSync(file, Buffer.concat(result.image), { mode: 0o777 });
-    } else finish = embed(file, result.image, !!result.engine, execArgv.length > 0, given.mapByPage);
+    } else {
+      const hasPayload = !!result.engine || (await copyRuntime(file));
+      finish = embed(file, result.image, hasPayload, execArgv.length > 0, given.mapByPage);
+    }
     if ("toPrebuild" in result && result.toPrebuild) {
       progress("wrote the executable");
       await prebuild(

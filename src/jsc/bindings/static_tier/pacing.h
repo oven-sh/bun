@@ -17,14 +17,21 @@ static B is_full_due(u32 reason) {
 // Returns the bytes to allocate until the next collection. Before this one, so many were marked, and so many were young.
 static i64 pace(Marker& m, Usage usage, i64 before, i64 young, i64 room) {
   static i64 base, limit, given;
+  // The most that has been alive since half of the heap last died, and the limit then. How often it has died, and for how many bytes "peak_bytes" stays.
+  static i64 top_live, top_limit, waves, held;
   i64 live = marked_bytes, step = least_heap() + i64_min(live / 8, 16 * full_work), &rate = survivors[!!(m.reason & BETWEEN_TURNS)];
-  peak_bytes = i64_max(peak_bytes, before + i64_min(young, given)) - young / 64;
+  // Pages that are about to be given back are not worth filling again.
+  if (has_many_dirty_pages()) held = 0;
+  peak_bytes = i64_max(peak_bytes, before + i64_min(young, given)) - ((held -= young) < 0) * young / 64;
   peak_live -= young / 256;
   if (m.is_young()) rate = 256 * (live - before) / i64_max(young, step);
   else {
     // A mark takes longer once the heap is larger than the caches.
     headroom = i64_min(least_heap() + m.work / 4 + i64_max(m.work - (4 << 20), 0) / 2 + live / 8, room / 2);
     base = live, limit = live + headroom, peak_live = i64_max(peak_live, live), rate -= rate / 16;
+    // If the heap swells and dies again and again, a limit just below its crest would have all of it marked each time, right before it dies.
+    if (2 * live < top_live && (top_live = 0, waves++) && top_limit > peak_bytes && top_limit < live + most_dirty_bytes()) peak_bytes = top_limit, held = 64 * top_limit;
+    if (live > top_live) top_live = live, top_limit = i64_min(limit, live + live / 4 + least_heap());
     // If the new survive and take the place of the old, as in a cache, only full collections free anything.
     if (2 * usage.newcomers > young && 4 * std::abs(live - before) < usage.newcomers) std::ranges::fill(survivors, 256), step = headroom, peak_bytes -= largest_allocation;
   }
@@ -52,15 +59,18 @@ INLINE B is_move_due(void) { return last_live > live_after_move + live_after_mov
 static B is_full_paid;
 // Goes up as the heap outgrows its peak, and down with the garbage.
 static i64 spurt;
+// Whether the last few have taken over 2% of the time.
+static B is_collecting_much;
 // Takes when this collection began. While they take under 0.5% of the time, as in a program that mostly waits, they come twice as often.
 // While they take over a sixth, a small heap gets a few more megabytes.
 static void note_time(MonotonicTime start, u32 reason) {
   static MonotonicTime end, full_paid_at;
-  static Seconds credit;
+  static Seconds credit, excess;
   Seconds gap = end ? start - end : 0_s, took = (end = MonotonicTime::now()) - start;
   if (reason & MOVING) move_paid_at = end + took * 50;
   if (gap > 250_ms) spurt = 0;
   if (reason & FULLY) full_paid_at = end + took * 32;
+  excess += took - gap / 50 - excess / 16, is_collecting_much = excess > 0_s;
   timed_collections++, is_full_paid = program.trims && !is_starting_up() && end > full_paid_at;
   credit = std::clamp(credit + gap / 200 - took, 0_s, 100_ms), has_leisure = !!credit;
   haste = took * 5 > gap ? i64_min(haste + haste / 4 + (128 << 10), std::clamp<i64>((16 << 20) - headroom, 0, 8 << 20)) : took * 12 > gap ? haste - haste / 16 : haste / 2;
@@ -108,6 +118,24 @@ static i64 pace_spurt(u32 reason, i64 live, i64 garbage) {
   move_paid_at = std::max(move_paid_at, MonotonicTime::now() + 2_s);
   return i64_min(spurt, most);
 }
+// The heap of a busy program swells and dies with each piece of work. The pages of the last crest are still resident, so it need not climb there in small steps again.
+// Returns the least allowance.
+static i64 pace_waves(Marker& m, Usage usage, i64 young, i64 spare) {
+  static i64 crest, work;
+  work = m.is_young() ? work + m.work : 0;
+  // Many free pages are given back right after this.
+  if (has_leisure || m.reason & TIGHTLY || has_many_dirty_pages()) return crest = 0;
+  crest = i64_max(crest - young / (is_collecting_much ? 256 : 8), 0);
+  // One of strings and buffers takes no time to climb.
+  if (!m.is_young()) crest = i64_max(crest, i64_min((last_live + 3 * usage.used) / 4, 4 * m.work) + spare / 2);
+  i64 free = i64_min(crest - usage.used, dirty_pages * PAGE);
+  // With little that is old, a full collection costs hardly more, and leaves no old garbage on top of the next crest.
+  // Bulky cells do not wait for the allowance, so what has really been allocated must pay for it.
+  if (free > spare && free > 2 * last_live && young > last_live) full_at = -1;
+  // Old garbage may wait longer, but not for good, since young collections read it along with its neighbors.
+  else if (full_at >= 0 && work < 4 * crest) full_at = i64_max(full_at, last_live + (crest - last_live) * 3 / 8 - (marked_bytes - old_bytes()));
+  return free;
+}
 // As "pace". Only new pages count, so the holes among the survivors come for free.
 static i64 pace_parts(Marker& m, Usage usage, i64 before, i64 young, i64 room) {
   static i64 newcomers, streak, young_work, patience, last_old, least_room;
@@ -139,7 +167,7 @@ static i64 pace_parts(Marker& m, Usage usage, i64 before, i64 young, i64 room) {
   i64 most = last_live + i64_max((headroom + haste) * 3 / 4, patience) - (marked_bytes - old_bytes());
   full_at = room < least_room ? -1 : i64_min(last_old + spare * (old_cells_die && is_full_paid ? 1 : 3) / 8 + patience, most);
   if (is_prebuilding) return INSPECTS(THE_BUILD) ? 0 : 256 << 10;
-  i64 least = typed_at ? i64_min(pace_spurt(m.reason, usage.live, young - (usage.live - before)), room / 2) : 0;
+  i64 least = i64_min(typed_at ? pace_spurt(m.reason, usage.live, young - (usage.live - before)) : pace_waves(m, usage, young, spare), room / 2);
   return i64_max(i64_max(last_live + spare / 2 - usage.used, least), ((least_heap() >> has_leisure) + spare) / 6 + i64_min(young_work / 4, spare / 6));
 }
 // Somebody is waiting while a large program launches, and most of what survives then is there to stay. So a survivor is marked once at first, and then twice.

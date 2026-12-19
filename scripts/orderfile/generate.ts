@@ -546,7 +546,7 @@ function buildWindowsTracer(scratch: string): Tracer {
 const CLONE_SUFFIXES = /(\.llvm\.\d+|\.cold(\.\d+)?|\.isra\.\d+|\.part\.\d+|\.constprop\.\d+|\.\d+)+$/;
 
 /** A name without the suffixes the optimizer gives a function's clones (`.llvm.123`, `.cold`, `.isra.0`, …), which differ from build to build. */
-const withoutCloneSuffix = (name: string) => name.replace(CLONE_SUFFIXES, "");
+export const withoutCloneSuffix = (name: string) => name.replace(CLONE_SUFFIXES, "");
 
 /** Mach-O puts an underscore before every C-level name: `malloc` is `_malloc` there, `_ZN3JSC…` is `__ZN3JSC…`. */
 export type ObjectFormat = "elf" | "macho";
@@ -567,6 +567,9 @@ export function readHintList(path: string, fallback: ObjectFormat = hostObjectFo
   const format = /^#\s*format:\s*(elf|macho)\s*$/m.exec(readFileSync(path, "utf8"))?.[1] as ObjectFormat | undefined;
   return { names: readNameList(path), format: format ?? fallback };
 }
+
+/** See static-tier.ts. */
+export const STATIC_TIER_HINTS = join(here, "static-tier.hints");
 
 /** The list's names as `format` spells them. A Mach-O name with no underscore has no ELF spelling and stays as it is. */
 export function hintNames(list: HintList, format: ObjectFormat): string[] {
@@ -1228,6 +1231,14 @@ export async function generateOrderFile(options: GenerateOptions): Promise<{ cou
         `traced only ${tracedAddresses.size} functions, expected at least ${minFunctions} — ` +
           `the tracer or the symbol table is broken, and a near-empty order file silently costs the win`,
       );
+    }
+
+    // Last, so that nothing moves for any other program.
+    if (process.platform === "linux") {
+      const { names } = resolveHints(readNameList(STATIC_TIER_HINTS), [...symbols.values()].flat());
+      const added = names.filter(name => !seen.has(name));
+      order.push(...added);
+      log(`  ${"static tier".padEnd(21)} +${added.length} functions`);
     }
 
     const header = [

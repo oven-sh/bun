@@ -31,7 +31,8 @@ function hashOfFunction(text: string) {
 }
 export function* helpersIn(source: string, start: number) {
   const text = source.slice(start, start + 2 ** 22);
-  for (const found of text.matchAll(/\b__(?:export|exportCjs|toCommonJS|toESM|(commonJS|esm)) ?= ?/g)) {
+  const names = /\b__(?:export|exportSetters|exportCjs|toCommonJS|toESM|(commonJS|commonJSRetry|esm)) ?= ?/g;
+  for (const found of text.matchAll(names)) {
     const at = found.index + found[0].length;
     const hash = hashOfFunction(text.slice(at, at + 2000));
     const role = found[1] ? WRAPS : HELPERS.findIndex(hashes => hashes.includes(hash)) + 1;

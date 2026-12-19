@@ -64,6 +64,57 @@ test.concurrent.skipIf(!hasTier)("an import from CommonJS in a program that is b
   expect(await Bun.file(why).text()).toMatch(/^get\tof_import\S+\t\d+\t\d+\tslot/m);
 });
 
+async function bundleWithHelpers(directory: ReturnType<typeof scratch>, options: Partial<Bun.BuildConfig>) {
+  const files = {
+    "module.mjs": "export let value = { a: 1 }; export const change = v => (value = v);",
+    "other.mjs": "export const value = { a: 2 };",
+    "whole.cjs": "module.exports = { value: { a: 3 } };",
+    "members.cjs": "exports.value = { a: 4 };",
+    "optional.cjs": "module.exports = { value: { a: 5 } };",
+    "main.mjs": `import * as module from "./module.mjs"; import * as members from "./members.cjs"; import whole from "./whole.cjs";
+      function of_namespace(o) { return o.a; }
+      function show(from) { console.log(from.value.a); }
+      console.log(of_namespace(require("./other.mjs").value));
+      try { show(require("./optional.cjs")); } catch {}
+      for (const from of [module, members, whole]) {
+        show(from);
+        try { from.value = { b: 0, a: "stored" }; } catch (error) { console.log(error.name); }
+        show(from), module.change({ c: 0, b: 0, a: [] }), show(from);
+        try { Object.defineProperty(from, "value", { value: { d: 0, a: null } }); } catch (error) { console.log(error.name); }
+        show(from);
+      }`,
+  };
+  for (const [name, text] of Object.entries(files)) await Bun.write(directory.file(name), text);
+  return (await Bun.build({ target: "bun", ...options, entrypoints: [directory.file("main.mjs")] })).outputs[0].text();
+}
+
+// If the bundler has changed one, compare it with `call_helper` of solver/builtins.h before adding its hash.
+test.skipIf(!hasTier)("the solver knows the helpers of this bundler", async () => {
+  using directory = scratch();
+  const { helpersIn } = await import("../src/parts/solver");
+  for (const syntax of [false, true])
+    for (const setters of [false, true]) {
+      const text = await bundleWithHelpers(directory, {
+        minify: { syntax },
+        deprecatedNamespaceObjectSetters: setters,
+      });
+      // Three wrappers have the role 4.
+      expect(Array.from(helpersIn(text, 0), line => +line.split("\t")[2]).sort()).toEqual([1, 2, 3, 4, 4, 4, 5]);
+    }
+});
+
+test.concurrent.skipIf(!hasTier).each([false, true])("namespaces of a bundle, with setters: %s", async setters => {
+  using directory = scratch();
+  const [source, exe, why] = ["bundle.mjs", "exe", "why"].map(directory.file);
+  await Bun.write(source, await bundleWithHelpers(directory, { deprecatedNamespaceObjectSetters: setters }));
+  const { out } = await run([process.execPath, source]);
+  for (const BUN_STATIC_DOUBT of ["1", ""]) {
+    expect(await build(source, exe, { BUN_STATIC_DOUBT, BUN_STATIC_EXPLAIN: why })).toMatchObject({ code: 0 });
+    expect(await run([exe])).toMatchObject({ out, errors: "", code: 0 });
+  }
+  expect(await Bun.file(why).text()).toMatch(/^get\tof_namespace\S+\t\d+\t\d+\tslot/m);
+});
+
 test.concurrent.skipIf(!hasTier)("what is proven beside something unknown", async () => {
   const cases = {
     map: ["new Map([[1, { a: 1 }]]).get(1)", "slot"],

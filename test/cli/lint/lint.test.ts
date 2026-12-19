@@ -12052,6 +12052,48 @@ export const b7 = row !== null && row.deep !== null && row.deep.c === "x";
         expect(result.files["a.ts"]).toBe(code(1));
       });
 
+      // `node?.root === node` is true without a `node`.
+      test.each([
+        [
+          "an oxlint config, --fix",
+          {
+            ".oxlintrc.json": JSON.stringify({
+              plugins: ["typescript"],
+              rules: { "typescript/prefer-optional-chain": "error" },
+            }),
+          },
+          ["--type-aware", "--fix"],
+        ],
+        [
+          "only a bunfig.toml, --fix --fix-suggestions",
+          { "bunfig.toml": `${bunfig}"@typescript-eslint/no-unnecessary-type-assertion" = "off"\n` },
+          ["--fix", "--fix-suggestions"],
+        ],
+      ])(
+        "with %s, a comparison with the tested variable stays if that could be undefined",
+        async (_, config, flags) => {
+          const declarations = `type N = { root: N | undefined };\ntype M = { root: M | null };\ndeclare const node: N | undefined, sure: N, m: M | null, flag: boolean;\ndeclare const pair: { a: N; b: N } | { a: undefined; b: undefined };\nconst { a, b } = pair;\n`;
+          const chains = [
+            ["node && node.root === node"],
+            ["node && node.root == node!"],
+            ["node && node === node.root"],
+            ["!(node !== undefined && node.root === node)"],
+            ["node && node.root === (flag ? node : sure)"],
+            ["m !== null && m.root == m"],
+            ["a && a.root === b"],
+            ["m !== null && m.root === m", "m?.root === m"],
+            ["node && node.root === sure", "node?.root === sure"],
+            ["!(node !== undefined && node.root !== undefined)", "!(node?.root !== undefined)"],
+          ];
+          const code = (isFixed: boolean) =>
+            `${declarations}${chains.map(it => `if (${(isFixed && it[1]) || it[0]}) flag;\n`).join("")}export {};\n`;
+          const all = { "tsconfig.json": files["tsconfig.json"], ...config, "a.ts": code(false) };
+          const result = await lint(all, flags, { reads: ["a.ts"] });
+          expect(result.files["a.ts"]).toBe(code(true));
+          expect(result.exitCode).toBe(1);
+        },
+      );
+
       test("with an oxlint config, a rewrite that changes the result or runs more code takes --fix-dangerously", async () => {
         const declarations = `type Row = { size: number; total: number; path: string | null };\ndeclare const row: Row | null;\ndeclare function check(path: string): boolean;\n`;
         const chains = [

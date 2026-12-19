@@ -1729,15 +1729,96 @@ fn fix_chain<'a>(fixer: Fixer<'a>, node: Span, report_range: Span, mut new_code:
     fixer.replace(node, code)
 }
 
+/// What `operand` compares the chain with: the `c` in `a.b === c`.
+fn compared_with(operand: ValidOperand<'_>) -> Option<Expr<'_>> {
+    let ExprKind::Binary { left, right, .. } = operand.node.kind() else {
+        return None;
+    };
+    Some(match operand.compared_side? {
+        Side::Left => right,
+        Side::Right => left,
+    })
+}
+
+/// The `a` in `a`, `a.b` and `a!.b().c`.
+fn root_of(mut e: Expr<'_>) -> Expr<'_> {
+    loop {
+        e = match e.kind() {
+            ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. } => obj,
+            ExprKind::Call(call) => call.callee(),
+            ExprKind::NonNull(operand) | ExprKind::As { expr: operand, .. } => operand,
+            _ => return e,
+        };
+    }
+}
+
+/// True if the variable gets its type along with others, so that a test of one of them can narrow it: `b` in
+/// `const { a, b } = c`, or a parameter without a type of its own.
+fn is_declared_with_others(variable: Expr) -> bool {
+    let is_on_its_own = |it: Declaration| match it.node() {
+        Some(Node::VarDecl(it)) => it.pat().as_ident().is_some(),
+        Some(Node::Param(it)) => it.pat().as_ident().is_some() && it.ty().is_some(),
+        _ => false,
+    };
+    !variable.symbol().is_some_and(|it| it.declarations().any(is_on_its_own))
+}
+
+/// True if what the last operand of `chain` compares with can be `undefined` where the optional chain short-circuits,
+/// or also `null` for `==` and `!=`. In `a && a.b === a` the second `a` can't be, because the first one was tested. In
+/// `a?.b === a` it can, and `undefined === undefined` is true.
+fn compares_with_tested_variable(chain: &[ValidOperand]) -> bool {
+    let (Some(first), Some(last)) = (chain.first(), chain.last()) else {
+        return false;
+    };
+    let Some(other) = compared_with(*last) else {
+        return false;
+    };
+    // `a !== undefined && a.b !== undefined`
+    if ast_utils::is_specific_id(other, "undefined") {
+        return false;
+    }
+    let is_strict = last.node.as_binary().is_some_and(|it| matches!(it.0, BinOp::EqEqEq | BinOp::NotEqEq));
+    let nullish = match is_strict {
+        true => MAYBE_UNDEFINED_FLAGS,
+        false => MAYBE_UNDEFINED_FLAGS | TypeFlags::NULL,
+    };
+    let can_be = |ty: Type, flags: TypeFlags| union_constituents(ty).iter().any(|it| is_type_flag_set(it, flags));
+    let mut variable = other;
+    while let ExprKind::NonNull(operand)
+    | ExprKind::As { expr: operand, .. }
+    | ExprKind::Satisfies { expr: operand, .. } = variable.kind()
+    {
+        variable = operand;
+    }
+    let root = root_of(first.compared_name.expr());
+    let is_root = match (root.symbol(), variable.symbol()) {
+        (Some(a), Some(b)) => a == b,
+        (None, None) => match root.tag() {
+            ExprTag::This => variable.tag() == ExprTag::This,
+            ExprTag::Ident => variable.as_ident() == root.as_ident(),
+            _ => false,
+        },
+        _ => false,
+    };
+    if is_root {
+        // Its type before the chain has tested it.
+        return can_be(root.ty(), nullish);
+    }
+    // `a && a.b === (c ? a : d)`
+    let is_in_other = |it: Reference| it.expr().is_some_and(|it| other.outer_span().contains(it.span()));
+    if root.symbol().is_some_and(|it| it.references().any(is_in_other)) {
+        return can_be(root.ty(), MAYBE_UNDEFINED_FLAGS | TypeFlags::NULL);
+    }
+    variable.tag() == ExprTag::Ident
+        && variable.ts_symbol().is_some_and(|it| can_be(it.get_type(), nullish))
+        && is_declared_with_others(variable)
+}
+
 /// True if evaluating what `operand` compares the chain with can do something. The optional chain is also compared where
 /// it short-circuits: `a?.b === f(a)` calls `f` with a missing `a`, and `a !== null && a.b === f(a)` doesn't.
 fn compares_with_effect(operand: ValidOperand) -> bool {
-    let (ExprKind::Binary { left, right, .. }, Some(side)) = (operand.node.kind(), operand.compared_side) else {
+    let Some(other) = compared_with(operand) else {
         return false;
-    };
-    let other = match side {
-        Side::Left => right,
-        Side::Right => left,
     };
     // eslint-utils doesn't count a tagged template, which is a call.
     let is_tagged = |it: Node| matches!(it, Node::Expr(it) if it.tag() == ExprTag::TaggedTemplate).then_some(());
@@ -2033,7 +2114,11 @@ impl PreferOptionalChain {
         };
         // `a === null || a.b === null` isn't `a?.b === null`. Only tsgolint has chains that end like this.
         let keeps_answer = can_valid_operand_end_chain(operator, last_operand.comparison_type);
-        let is_safe = || keeps_answer && !(end == ChainEnd::LastChainOperand && compares_with_effect(*last_operand));
+        let is_safe = || {
+            keeps_answer
+                && !(end == ChainEnd::LastChainOperand
+                    && (compares_with_effect(*last_operand) || compares_with_tested_variable(chain)))
+        };
         match fix_or_suggest {
             FixOrSuggest::None => report,
             FixOrSuggest::Fix => report.fix_where_safe(|| is_safe() && keeps_result(node, operator, chain), fix),

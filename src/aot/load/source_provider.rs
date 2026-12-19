@@ -143,6 +143,12 @@ pub struct RefusedText<'a> {
     pub length: usize,
 }
 
+pub struct LibraryOfAddon {
+    pub path: Vec<u8>,
+    /// Whether the addon finds it in the executable. Only with musl is that ever false.
+    pub can_be_embedded: bool,
+}
+
 pub trait SourceProvider: Sync {
     fn work_beside_engine(&self, _paths: &PathsOfProgram<'_>) {}
 
@@ -330,6 +336,11 @@ pub trait SourceProvider: Sync {
 
     /// The shared libraries in the folder of `addon`, a file of an installed package, that this machine can load.
     fn list_libraries_beside_addon(&self, _addon: &[u8]) -> Vec<Vec<u8>> {
+        Vec::new()
+    }
+
+    /// The shared libraries that `addon` needs, and those that they need in turn, where its loader finds them by a path of the addon. Not those of the operating system.
+    fn find_libraries_of_addon(&self, _addon: &[u8]) -> Vec<LibraryOfAddon> {
         Vec::new()
     }
 

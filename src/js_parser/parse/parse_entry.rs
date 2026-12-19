@@ -1787,7 +1787,7 @@ impl<'a, 'log> Parser<'a, 'log> {
                             .get(b"arguments".as_slice())
                             .is_some();
                         if needs_decl_count > 0
-                            || p.has_top_level_function_merged_with_var
+                            || !p.functions_merged_with_var.is_empty()
                             // These need the wrapper
                             || p.has_top_level_return
                             || uses_arguments
@@ -1941,7 +1941,7 @@ impl<'a, 'log> Parser<'a, 'log> {
             && p.commonjs_named_exports.count() == 0
             && !p.has_top_level_return
             && !p.has_with_scope
-            && !p.has_top_level_function_merged_with_var
+            && p.functions_merged_with_var.is_empty()
             && p.symbols.as_slice()[p.module_ref.inner_index() as usize].use_count_estimate == 1
             && p.symbols.as_slice()[p.exports_ref.inner_index() as usize].use_count_estimate == 0
         {

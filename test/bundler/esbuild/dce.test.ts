@@ -2154,6 +2154,19 @@ describe("bundler", () => {
     treeShaking: true,
     bundling: false,
   });
+  itBundled("dce/NestedVarWithNameOfTopLevelFunction", {
+    files: {
+      "/entry.js": /* js */ `
+        function unused() {} { var unused = 1 }
+        function read() {} { console.log(typeof read); var read = 2 }
+        label: function labeled() {} { var labeled = 3 }
+        function braceless() {} if (Date) var braceless = 4;
+        console.log(read, labeled, braceless);
+      `,
+    },
+    outfile: "/out.mjs",
+    run: { stdout: "function\n2 3 4" },
+  });
   itMinified("dce/VarInConstantIfWithoutBraces", {
     files: {
       "/entry.js": `if (ON) var unused = "REMOVE"; console.log(require("./lib.js").get())`,
@@ -2162,6 +2175,27 @@ describe("bundler", () => {
     define: { ON: "true" },
     dce: true,
     run: { stdout: "12" },
+  });
+  itMinified("dce/VarInTakenBranchWithoutBraces", {
+    files: {
+      "/entry.js": /* js */ `
+        if (true) var a = "REMOVE"; else console.log(1);
+        if (false) console.log(2); else var b = "REMOVE";
+        if (false) console.log(3); else if (true) var c = "REMOVE";
+        if (true) if (true) var d = "REMOVE";
+        if (typeof window !== "undefined" || true) var e = "REMOVE";
+        if ([]) var f = "REMOVE";
+        console.log(require("./lib.js").get());
+      `,
+      "/lib.js": /* js */ `
+        if (false) var a = 1; else var b = [2];
+        if (true) if (Date) var c = 3;
+        if ([b.push(4)]) var d = b.length;
+        export function get() { return [a, b, c, d].join() }
+      `,
+    },
+    dce: true,
+    run: { stdout: ",2,4,3,2" },
   });
   itBundled("dce/NoBundleKeepsWhatAnUnusedClassRuns", {
     files: {

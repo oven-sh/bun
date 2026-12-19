@@ -1754,21 +1754,29 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         let effects = SideEffects::to_boolean(p, &data.test.data);
 
-        // As the body of the "if" it would become an assignment, which tree shaking keeps
-        if matches!(data.yes.data, StmtData::SLocal(_))
-            && data.no.is_none()
-            && effects.and_then(|known| known.without_side_effects()) == Some(true)
+        // "if (true) var a = 1; else b()" => "var a = 1", which tree shaking can remove.
+        // Visited as the body of the "if", it would become "a = 1; var a", and an assignment is always kept.
+        let can_unwrap = effects.is_some()
+            && p.options.bundle
+            && p.is_in_module_scope()
             && p.should_remove_dead_statements()
-        {
-            return p.visit_and_append_stmt(stmts, &mut data.yes);
-        }
+            && p.can_skip_evaluating(&data.test);
+        let mut visit_live_branch = |p: &mut Self, mut branch: Stmt| match branch.data {
+            // Moves the branch in front of the "if" and leaves an empty one in its place.
+            // A nested "if" can hold such a "var" too: "else if (true) var a = 1".
+            StmtData::SLocal(_) | StmtData::SIf(_) if can_unwrap => {
+                p.visit_and_append_stmt(stmts, &mut branch);
+                p.s(S::Empty {}, branch.loc)
+            }
+            _ => p.visit_single_stmt(branch, StmtsKind::None),
+        };
 
         if effects.is_some_and(|k| !k.value) {
             let was_dead = p.enter_dead_branch();
             data.yes = p.visit_single_stmt(data.yes, StmtsKind::None);
             (p.is_control_flow_dead, p.is_in_dead_clause) = was_dead;
         } else {
-            data.yes = p.visit_single_stmt(data.yes, StmtsKind::None);
+            data.yes = visit_live_branch(p, data.yes);
         }
 
         // The "else" clause is optional
@@ -1778,7 +1786,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 data.no = Some(p.visit_single_stmt(no, StmtsKind::None));
                 (p.is_control_flow_dead, p.is_in_dead_clause) = was_dead;
             } else {
-                data.no = Some(p.visit_single_stmt(no, StmtsKind::None));
+                data.no = Some(visit_live_branch(p, no));
             }
 
             // Trim an "else" clause whose body was emptied by dead-code

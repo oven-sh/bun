@@ -177,6 +177,13 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
     output: "2 function 2function 2 function function 2 function object 2 3 3 2function",
     runs: ["run"],
   },
+  '"in" in a default argument in the initializer of a loop': {
+    code: `
+      function moved(o) { var f = function (a = "x" in o) { return a; }; while (o.y) o.y--; return f(); }
+      function written(o) { for (var f = function (a = "x" in o) { return a; }; ; ) return f(); }
+      for (function (a = "x" in {}) {}.key in { x: 1 }) console.log(moved({ x: 1 }), written({}));`,
+    output: "true false",
+  },
   "a const enum of an earlier case": {
     file: "entry.ts",
     code: `

@@ -3202,58 +3202,31 @@ fn write_file_with_empty_source_to_destination(
             );
 
             if let bun_sys::Result::Err(ref mut err) = result {
-                let errno = err.get_errno();
-                'err: {
-                    let mut current = errno;
-                    loop {
-                        match current {
-                            // truncate might return EPERM when the parent directory doesn't exist
-                            // #6336
-                            bun_sys::E::EPERM => {
-                                err.errno = bun_sys::E::ENOENT as _;
-                                current = bun_sys::E::ENOENT;
-                                continue;
+                // truncate might return EPERM when the parent directory doesn't exist
+                // #6336
+                if matches!(err.get_errno(), bun_sys::E::EPERM | bun_sys::E::ENOENT) {
+                    if options.mkdirp_if_not_exists != Some(false)
+                        && let Some(dirpath) = bun_paths::dirname(path.slice())
+                        && let Err(e) = mkdirp(dirpath)
+                    {
+                        *err = e;
+                    } else {
+                        let mut buf = bun_paths::Path::new();
+                        let mode: bun_sys::Mode =
+                            options.mode.unwrap_or(node::fs::DEFAULT_PERMISSION);
+                        match bun_sys::File::open(
+                            path.slice_z(&mut buf),
+                            bun_sys::O::CREAT | bun_sys::O::TRUNC,
+                            mode,
+                        ) {
+                            Err(e) => *err = e,
+                            Ok(_) => {
+                                node::fs::note_opened_for_write(path.slice(), true);
+                                return Ok(JSPromise::resolved_promise_value(
+                                    cx.global(),
+                                    JSValue::js_number(0.0),
+                                ));
                             }
-                            bun_sys::E::ENOENT => {
-                                if options.mkdirp_if_not_exists == Some(false) {
-                                    break 'err;
-                                }
-                                let Some(dirpath) = bun_paths::dirname(path.slice()) else {
-                                    break 'err;
-                                };
-                                let mkdir_result =
-                                    node_fs.mkdir_recursive(&node::fs::args::Mkdir {
-                                        path: PathLike::borrowed(dirpath),
-                                        recursive: true,
-                                        always_return_none: true,
-                                        ..Default::default()
-                                    });
-                                if let bun_sys::Result::Err(e) = mkdir_result {
-                                    *err = e;
-                                    break 'err;
-                                }
-
-                                let mut buf = bun_paths::Path::new();
-                                let mode: bun_sys::Mode =
-                                    options.mode.unwrap_or(node::fs::DEFAULT_PERMISSION);
-                                match bun_sys::File::open(
-                                    path.slice_z(&mut buf),
-                                    bun_sys::O::CREAT | bun_sys::O::TRUNC,
-                                    mode,
-                                ) {
-                                    bun_sys::Result::Err(e) => {
-                                        *err = e;
-                                        break 'err;
-                                    }
-                                    bun_sys::Result::Ok(_) => {
-                                        return Ok(JSPromise::resolved_promise_value(
-                                            cx.global(),
-                                            JSValue::js_number(0.0),
-                                        ));
-                                    }
-                                }
-                            }
-                            _ => break 'err,
                         }
                     }
                 }

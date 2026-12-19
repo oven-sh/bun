@@ -1396,6 +1396,29 @@ devTest("import cycle: a cycle of ES modules that require() loads", {
     await c.expectMessage("hoisted | b sees a");
   },
 });
+devTest("import cycle: a default export of a namespace import", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import self from './of-index';
+      import cjs from './of-cjs';
+      import json from './of-json';
+      import twice from './imported-twice';
+      export const value = 'esm';
+      console.log([self, cjs, json, twice].map(it => it?.value).join());
+    `,
+    "of-index.ts": `import * as ns from './index'; export default ns;`,
+    "of-cjs.ts": `import * as ns from './c.cjs'; export default ns;`,
+    "of-json.ts": `import * as ns from './data.json'; export default ns;`,
+    "imported-twice.ts": `export { value } from './c.cjs'; import * as ns from './c.cjs'; export default ns;`,
+    "c.cjs": `module.exports = { value: 'cjs' };`,
+    "data.json": `{ "value": "json" }`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("esm,cjs,json,cjs");
+  },
+});
 // The CommonJS module runs after the cycle is linked. `a.ts` is bound to it
 // when it completes, which is before the body of `b.ts` calls `readC`.
 devTest("import cycle: a CommonJS module that two modules of the cycle import", {

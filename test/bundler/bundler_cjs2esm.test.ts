@@ -246,6 +246,164 @@ describe("bundler", () => {
     outdir: "/out",
     run: { file: "/user.mjs", stdout: "bar bar" },
   });
+  const requiresESModule = {
+    "/shim.cjs": `module.exports = require("./esm.mjs");`,
+    "/esm.mjs": `export const a = 1; export default 2;`,
+  };
+  for (const [name, code] of Object.entries({
+    Default: `import value from "./shim.cjs";`,
+    DefaultAlias: `import { default as value } from "./shim.cjs";`,
+    StarMember: `import * as ns from "./shim.cjs"; const value = ns.default;`,
+    StarValue: `import * as ns from "./shim.cjs"; const value = Reflect.get(ns, "default");`,
+    ExportDefaultFrom: `import value from "./export-default.mjs";`,
+    ExportStarAs: `import { ns } from "./export-star-as.mjs"; const value = ns.default;`,
+    DynamicMember: `const { default: value } = await import("./shim.cjs");`,
+    DynamicValue: `const value = Reflect.get(await import("./shim.cjs"), "default");`,
+    Chain: `import value from "./chain.cjs";`,
+  })) {
+    itBundled(`cjs2esm/ModuleExportsEqualsRequireOfESM${name}`, {
+      files: {
+        "/entry.mjs": `${code} console.log(JSON.stringify(value));`,
+        "/export-default.mjs": `export { default } from "./shim.cjs";`,
+        "/export-star-as.mjs": `export * as ns from "./shim.cjs";`,
+        "/chain.cjs": `module.exports = require("./shim.cjs");`,
+        ...requiresESModule,
+      },
+      run: { stdout: `{"a":1,"default":2}` },
+    });
+  }
+  for (const target of ["bun", "browser"] as const) {
+    itBundled(`cjs2esm/ModuleExportsEqualsRequireOfESMSplitting-${target}`, {
+      files: {
+        "/entry.mjs": /* js */ `
+          import value from "./shim.cjs";
+          import required from "./requires.cjs";
+          console.log(JSON.stringify(value), value === required.value);
+        `,
+        "/requires.cjs": `module.exports = { value: require("./shim.cjs") };`,
+        ...requiresESModule,
+      },
+      target,
+      splitting: true,
+      outdir: "/out",
+      outputPaths: ["/out/entry.js"],
+      run: { stdout: `{"a":1,"default":2} true` },
+    });
+  }
+  for (const entry of ["entry.mjs", "entry.js"]) {
+    itBundled(`cjs2esm/ModuleExportsEqualsRequireOfESMWithoutDefault-${entry}`, {
+      files: {
+        [`/${entry}`]: `import value from "./shim.cjs"; console.log(JSON.stringify(value));`,
+        ...requiresESModule,
+        "/esm.mjs": `export const a = 1;`,
+      },
+      run: { stdout: `{"a":1}` },
+    });
+    itBundled(`cjs2esm/ModuleExportsEqualsRequireOfESMWithModuleExportsExport-${entry}`, {
+      files: {
+        [`/${entry}`]: `import value from "./shim.cjs"; console.log(value);`,
+        ...requiresESModule,
+        "/esm.mjs": `const a = 1; export { a as "module.exports" }; export default 2;`,
+      },
+      run: { stdout: "1" },
+    });
+  }
+  // late.mjs is only found after shim.cjs is parsed.
+  itBundled("cjs2esm/ModuleExportsEqualsRequireOfESMLateImporter", {
+    files: {
+      "/entry.mjs": `import { load } from "./shim.cjs"; await load();`,
+      ...requiresESModule,
+      "/esm.mjs": `export const load = () => import("./late.mjs"); export default 2;`,
+      "/late.mjs": `import value from "./shim.cjs"; console.log(Object.keys(value).join());`,
+    },
+    run: { stdout: "default,load" },
+  });
+  itBundled("cjs2esm/ModuleExportsEqualsRequireOfESMReExportedByEntryPoint", {
+    files: {
+      "/entry.mjs": `export * from "./shim.cjs"; export { default } from "./shim.cjs";`,
+      ...requiresESModule,
+    },
+    runtimeFiles: {
+      "/user.mjs": `import value, { a } from "./out.js"; console.log(JSON.stringify(value), a);`,
+    },
+    run: { file: "/user.mjs", stdout: `{"a":1,"default":2} 1` },
+  });
+  itBundled("cjs2esm/ModuleExportsEqualsRequireOfESMStillTreeShakes", {
+    files: {
+      "/entry.mjs": /* js */ `
+        import { a } from "./shim.cjs";
+        import * as ns from "./shim.cjs";
+        import untyped from "./untyped.js";
+        const { a: dynamic } = await import("./shim.cjs");
+        console.log(a, ns.a, dynamic, untyped);
+      `,
+      "/untyped.js": `export { default } from "./shim.cjs";`,
+      ...requiresESModule,
+      "/esm.mjs": `export const a = 1, unused = "REMOVE"; export default 2;`,
+    },
+    dce: true,
+    cjs2esm: true,
+    run: { stdout: "1 1 1 2" },
+  });
+  itBundled("cjs2esm/ModuleExportsEqualsRequireOfStandInForCommonJS", {
+    files: {
+      "/entry.mjs": /* js */ `
+        import EventEmitter from "./polyfill.cjs";
+        import json from "./json.cjs";
+        import React from "./unwrapped.cjs";
+        import lifted from "./lifted.cjs";
+        import dual from "./dual.cjs";
+        import mapped from "mapped";
+        console.log(typeof EventEmitter, json[0], React, lifted.a, dual, mapped);
+      `,
+      "/polyfill.cjs": `module.exports = require("events");`,
+      "/json.cjs": `module.exports = require("./data.json");`,
+      "/data.json": `["json"]`,
+      "/unwrapped.cjs": `module.exports = require("react");`,
+      "/tsconfig.json": `{ "compilerOptions": { "paths": { "react": ["./compat.mjs"], "lifted": ["./node_modules/scheduler/index.js"] } } }`,
+      "/compat.mjs": `export default "compat";`,
+      "/lifted.cjs": `module.exports = require("lifted");`,
+      "/node_modules/scheduler/index.js": `exports.a = "lifted";`,
+      "/dual.cjs": `module.exports = require("dual");`,
+      "/node_modules/dual/package.json": `{ "exports": { "module": "./esm.mjs", "require": "./cjs.js" } }`,
+      "/node_modules/dual/esm.mjs": `export default "dual";`,
+      "/node_modules/mapped/package.json": `{ "browser": { "./cjs.js": "./esm.mjs" } }`,
+      "/node_modules/mapped/index.js": `module.exports = require("./cjs.js");`,
+      "/node_modules/mapped/cjs.js": `module.exports = "mapped";`,
+      "/node_modules/mapped/esm.mjs": `export default "mapped";`,
+    },
+    target: "browser",
+    cjs2esm: true,
+    run: { stdout: "function json compat lifted dual mapped" },
+  });
+  itBundled("cjs2esm/ModuleExportsEqualsRequireOfESMPackage", {
+    files: {
+      "/entry.mjs": `import value from "./shim.cjs"; console.log(JSON.stringify(value));`,
+      "/shim.cjs": `module.exports = require("lib");`,
+      "/node_modules/lib/index.js": requiresESModule["/esm.mjs"],
+    },
+    target: "node",
+    run: { stdout: `{"a":1,"default":2}` },
+  });
+  itBundled("cjs2esm/ModuleExportsEqualsRequireOfESMWithUnwrappedRequire", {
+    files: {
+      "/entry.mjs": `import React from "./unwrapped.cjs"; console.log(React, require("react").default);`,
+      "/unwrapped.cjs": `module.exports = require("react");`,
+      "/tsconfig.json": `{ "compilerOptions": { "paths": { "react": ["./shim.cjs"] } } }`,
+      ...requiresESModule,
+    },
+    target: "node",
+    run: { stdout: "2 2" },
+  });
+  itBundled("cjs2esm/ModuleExportsEqualsRequireOfModuleField", {
+    files: {
+      "/entry.mjs": `import value from "lib"; console.log(value, require("lib").a);`,
+      "/node_modules/lib/package.json": `{ "main": "main.js", "module": "module.js" }`,
+      "/node_modules/lib/main.js": `module.exports = require("./module.js");`,
+      "/node_modules/lib/module.js": `export const a = 1; export default 2;`,
+    },
+    run: { stdout: "2 1" },
+  });
   itBundled("cjs2esm/ModuleExportsBasedOnNodeEnvProduction", {
     files: {
       "/entry.js": /* js */ `

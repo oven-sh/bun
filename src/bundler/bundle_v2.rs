@@ -1921,6 +1921,8 @@ pub mod bv2_impl {
         pub(crate) all_css_source_indices: &'a [Option<Index>],
         pub(crate) all_urls_for_css: &'a [&'a [u8]],
         pub(crate) redirects: &'a [u32],
+        /// See `BundleV2::imports_that_stop_at_redirects`.
+        pub(crate) stops_at_redirect: &'a [(usize, usize)],
         pub(crate) dynamic_import_entry_points: &'a mut ArrayHashMap<IndexInt, ()>,
         pub(crate) split_require: bool,
         pub(crate) all_exports_kinds: &'a [ExportsKind],
@@ -2036,7 +2038,6 @@ pub mod bv2_impl {
                 let is_css = self.all_loaders[source_index.get() as usize].is_css();
 
                 let import_record_list_id = source_index;
-                let mut has_redirect = false;
                 // when there are no import records, v index will be invalid
                 if (import_record_list_id.get() as usize) < self.all_import_records.len() {
                     let import_records_len = self.all_import_records
@@ -2051,6 +2052,9 @@ pub mod bv2_impl {
                             let mut redirect_count: usize = 0;
                             while let Some(redirect_id) =
                                 get_redirect_id(self.redirects[other_source.get() as usize])
+                                && (self.stops_at_redirect)
+                                    .binary_search(&(source_index.get() as usize, ir_idx))
+                                    .is_err()
                             {
                                 let (other_src_idx, other_path) = {
                                     let other_import_records = self.all_import_records
@@ -2127,67 +2131,142 @@ pub mod bv2_impl {
                             });
                         }
                     }
-
-                    // Redirects replace the source file with another file
-                    if let Some(redirect_id) =
-                        get_redirect_id(self.redirects[source_index.get() as usize])
-                    {
-                        let redirect_source_index = self.all_import_records
-                            [source_index.get() as usize]
-                            .as_slice()[redirect_id as usize]
-                            .source_index
-                            .get();
-                        self.stack.push(ReachFrame::Enter {
-                            source_index: Index::source(redirect_source_index),
-                            was_dynamic_import,
-                        });
-                        has_redirect = true;
-                    }
                 }
 
-                if !has_redirect {
-                    self.stack.push(ReachFrame::Leave {
-                        source_index,
-                        was_dynamic_import,
-                    });
-                }
+                self.stack.push(ReachFrame::Leave {
+                    source_index,
+                    was_dynamic_import,
+                });
 
                 self.stack[mark..].reverse();
             }
         }
     }
 
+    /// The `require()` calls that lead on from `file` through files that are only `module.exports = require("./lib")`.
+    fn redirect_chain<'r, 'a>(
+        redirects: &'r [u32],
+        import_records: &'r [import_record::List<'a>],
+        file: Index,
+    ) -> impl Iterator<Item = &'r ImportRecord<'a>> {
+        let redirect_of = move |file: Index| {
+            let record = get_redirect_id(*redirects.get(file.get() as usize)?)?;
+            import_records[file.get() as usize].get(record as usize)
+        };
+        core::iter::successors(redirect_of(file), move |it| redirect_of(it.source_index))
+            .take(ReachableFileVisitor::MAX_REDIRECTS)
+    }
+
     impl<'a> BundleV2<'a> {
+        /// Whether `record` imports a redirect whose `default` is not that of the file it leads to:
+        /// `require()` of an ES module returns the namespace.
+        fn redirect_has_own_default(&self, importer: usize, record: &ImportRecord) -> bool {
+            let (ast, sources) = (&self.graph.ast, self.graph.input_files.items_source());
+            let exports_kinds = ast.items_exports_kind();
+            let mut file = record.source_index.get() as usize;
+            if exports_kinds.get(file) != Some(&ExportsKind::Cjs) {
+                return false;
+            }
+
+            // The "browser" and "module" settings of a package can put an ES module in place of CommonJS.
+            let mut may_replace_commonjs = false;
+            let redirects = ast.items_redirect_import_record_index();
+            for next in redirect_chain(redirects, ast.items_import_records(), record.source_index) {
+                // An unwrapped `require()` is an import already.
+                if next.kind != ImportKind::Require || !next.source_index.is_valid() {
+                    return false;
+                }
+                let folder = sources[file].path.name().dir;
+                file = next.source_index.get() as usize;
+                may_replace_commonjs |= ast.items_target()[importer] == Target::Browser
+                    && bun_paths::Path::resolve(&[folder, next.original_path]).as_bytes()
+                        != sources[file].path.text;
+            }
+            if exports_kinds[file] != ExportsKind::Esm
+                || ast.items_flags()[file]
+                    .contains(crate::bundled_ast::Flags::COMMONJS_LIFTED_TO_ESM)
+            {
+                return false;
+            }
+
+            // For any other import, `__toESM` finds the `default` of the ES module.
+            let is_node_import = match ast.items_module_type()[importer] {
+                options::ModuleType::Esm => true,
+                options::ModuleType::Cjs => record.kind == ImportKind::Dynamic,
+                options::ModuleType::Unknown => false,
+            };
+            let exports = &ast.items_named_exports()[file];
+            !exports.contains(b"default")
+                || (!may_replace_commonjs
+                    && (is_node_import || exports.contains(b"module.exports")))
+        }
+
+        /// The imports (file, import record) that can read such a `default`, sorted. All others lead past the redirect.
+        fn imports_that_stop_at_redirects(&self) -> Vec<(usize, usize)> {
+            let mut stops = Vec::new();
+            // An app build can `require()` neither a chunk nor a client reference.
+            if self.framework.is_some() {
+                return stops;
+            }
+            let ast = &self.graph.ast;
+            let is_default = |alias: &bun_ast::StoreStr| alias.slice() == b"default";
+            for (importer, records) in ast.items_import_records().iter().enumerate() {
+                let has_own_default = |it| self.redirect_has_own_default(importer, it);
+                if !records.iter().any(has_own_default) {
+                    continue;
+                }
+                let mut imports_default = vec![false; records.len()];
+                for (name, import) in ast.items_named_imports()[importer].iter() {
+                    let symbol = &ast.items_symbols()[importer][name.inner_index() as usize];
+                    imports_default[import.import_record_index as usize] |= if import.alias_is_star
+                    {
+                        import.is_exported || symbol.use_count_estimate > 0
+                    } else {
+                        import.alias.as_ref().is_some_and(is_default)
+                    };
+                }
+                for part in ast.items_parts()[importer].iter() {
+                    if part.tag == bun_ast::PartTag::ImportToConvertFromRequire {
+                        for &i in part.import_record_indices.iter() {
+                            imports_default[i as usize] = false;
+                        }
+                    }
+                }
+                for (i, record) in records.iter().enumerate() {
+                    let can_read_default = match record.kind {
+                        ImportKind::Stmt => imports_default[i],
+                        ImportKind::Dynamic => ast.items_dynamic_import_aliases()[importer]
+                            .get(&(i as u32))
+                            .is_none_or(|it| it.aliases.iter().any(is_default)),
+                        _ => false,
+                    };
+                    if can_read_default && has_own_default(record) {
+                        stops.push((importer, i));
+                    }
+                }
+            }
+            stops
+        }
+
         /// Chooses what each `require.resolve()` of a bundled file prints: the path that it resolved
         /// to, or its specifier.
         ///
         /// An entry point keeps its specifier where that finds its output. So does a package that the
         /// bundle also imports: its path is only good on this machine.
-        ///
-        /// This must not depend on which file was parsed first. Once a file that only redirects
-        /// (`module.exports = require("./lib")`) is parsed, imports of it get the index of its target.
         fn choose_require_resolve_specifiers(&mut self) -> Result<(), Error> {
             let sources = self.graph.input_files.items_source();
             let redirects = self.graph.ast.items_redirect_import_record_index();
             let import_records = self.graph.ast.items_import_records();
-            let redirect_of = |index: usize| {
-                let record = get_redirect_id(redirects[index])?;
-                import_records[index].as_slice().get(record as usize)
-            };
-            let target_of = |record: &ImportRecord| {
-                let mut index = record.source_index.get() as usize;
-                if index >= sources.len() {
-                    return None;
-                }
-                for _ in 0..ReachableFileVisitor::MAX_REDIRECTS {
-                    match redirect_of(index) {
-                        Some(next) if (next.source_index.get() as usize) < sources.len() => {
-                            index = next.source_index.get() as usize;
-                        }
-                        _ => break,
-                    }
-                }
-                Some(index)
+            let target_of = |record: &ImportRecord<'a>| {
+                core::iter::once(record)
+                    .chain(redirect_chain(
+                        redirects,
+                        import_records,
+                        record.source_index,
+                    ))
+                    .map(|it| it.source_index.get() as usize)
+                    .take_while(|&index| index < sources.len())
+                    .last()
             };
 
             let mut imported = DynamicBitSet::init_empty(sources.len())?;
@@ -2255,6 +2334,7 @@ pub mod bv2_impl {
             let _trace = crate::perf::trace("Bundler.findReachableFiles");
 
             self.choose_require_resolve_specifiers()?;
+            let stops_at_redirect = self.imports_that_stop_at_redirects();
 
             // Create a quick index for server-component boundaries.
             // We need to mark the generated files as reachable, or else many files will appear missing.
@@ -2285,6 +2365,7 @@ pub mod bv2_impl {
                 reachable: Vec::with_capacity(self.graph.entry_points.len() + 1),
                 visited: DynamicBitSet::init_empty(self.graph.input_files.len())?,
                 redirects: ast.redirect_import_record_index,
+                stops_at_redirect: &stops_at_redirect,
                 all_import_records: ast.import_records,
                 all_loaders: self.graph.input_files.items_loader(),
                 all_css_source_indices: self.graph.input_files.items_css_source_index(),
@@ -2589,12 +2670,10 @@ pub mod bv2_impl {
             let sources = self.graph.input_files.items_source();
 
             debug_assert_eq!(ast_import_records.len(), targets.len());
-            for (ast_import_record_list, target) in
-                ast_import_records.iter_mut().zip(targets.iter())
-            {
-                let import_records = ast_import_record_list.as_mut_slice();
+            for (importer, target) in targets.iter().enumerate() {
                 let path_to_source_index_map = &self.graph.build_graphs[*target];
-                for import_record in import_records.iter_mut() {
+                for i in 0..ast_import_records[importer].len() {
+                    let import_record = &ast_import_records[importer][i];
                     let source_index = import_record.source_index.get();
                     if source_index >= max_valid_source_index.get()
                         || import_record.phase == bun_ast::ImportPhase::Source
@@ -2615,6 +2694,16 @@ pub mod bv2_impl {
                         else {
                             continue;
                         };
+                        // "main" can be a redirect, even to "module".
+                        let secondary_source_index = redirect_chain(
+                            ast.redirect_import_record_index,
+                            ast_import_records,
+                            Index::init(secondary_source_index),
+                        )
+                        .filter(|it| it.source_index.is_valid())
+                        .last()
+                        .map_or(secondary_source_index, |it| it.source_index.get());
+                        let import_record = &mut ast_import_records[importer][i];
                         import_record.source_index = Index::init(secondary_source_index);
                         // Keep path in sync for determinism, diagnostics, and dev tooling.
                         import_record.path = sources[secondary_source_index as usize].path;
@@ -6911,16 +7000,11 @@ pub mod bv2_impl {
         }
     }
 
-    /// Argument struct for `patch_import_record_source_indices` — pulled out so the
-    /// borrow of `import_records` (a column of `graph.ast`) doesn't overlap the
-    /// `&mut self` the body needs for `path_to_source_index_map`.
+    /// Argument struct for `patch_import_record_source_indices`.
     #[derive(Clone, Copy)]
     pub struct PatchImportRecordsCtx<'a> {
-        pub(crate) source_path: Fs::Path<'a>,
-        pub(crate) source_key_loader: Option<Loader>,
         pub(crate) loader: Loader,
         pub(crate) target: options::Target,
-        pub(crate) redirect_import_record_index: u32,
         /// See `only_selected_record`. `Some` also saves the source indices regardless
         /// of dev_server/loader: the barrel BFS follows them.
         pub(crate) only_records: Option<&'a [u32]>,
@@ -6930,13 +7014,10 @@ pub mod bv2_impl {
         /// Patch source_index on import records from pathToSourceIndexMap. Called after
         /// processResolveQueue has registered new modules.
         pub(crate) fn patch_import_record_source_indices(
-            &mut self,
+            &self,
             import_records: &mut import_record::List,
             ctx: &PatchImportRecordsCtx,
         ) {
-            // Borrowck rejects holding a `&self.graph` alias
-            // across the `&mut self.graph.build_graphs[...]` borrow
-            // below, so address the disjoint `self.graph.*` fields directly instead.
             let input_file_loaders = self.graph.input_files.items_loader();
             debug_assert!(ctx.only_records.is_none_or(<[u32]>::is_sorted));
             let save_import_record_source_index = ctx.only_records.is_some()
@@ -6944,10 +7025,8 @@ pub mod bv2_impl {
                 || ctx.loader == Loader::Html
                 || ctx.loader.is_css();
 
-            // Inlined `self.path_to_source_index_map(ctx.target)` (== `&mut self.graph.build_graphs[target]`)
-            // so borrowck sees it as disjoint from `self.graph.input_files` above.
-            let path_to_source_index_map = &mut self.graph.build_graphs[ctx.target];
-            let mut patch = |i: usize, record: &mut ImportRecord| {
+            let path_to_source_index_map = &self.graph.build_graphs[ctx.target];
+            let patch = |record: &mut ImportRecord| {
                 let key_loader = record.loader.filter(|_| {
                     record
                         .flags
@@ -6965,37 +7044,14 @@ pub mod bv2_impl {
                     {
                         record.source_index.0 = source_index;
                     }
-
-                    if let Some(compare) = get_redirect_id(ctx.redirect_import_record_index) {
-                        // `report_conflicting_attributes` has to find every import of such a file.
-                        let depends_on_attributes = |own: IndexInt| {
-                            self.graph.input_files.items_flags()[own as usize]
-                                .contains(crate::Graph::InputFileFlags::DEPENDS_ON_ATTRIBUTES)
-                        };
-                        if compare == i as u32
-                            && !path_to_source_index_map
-                                .get_keyed(&ctx.source_path, ctx.source_key_loader)
-                                .is_some_and(depends_on_attributes)
-                        {
-                            path_to_source_index_map.put_keyed(
-                                &ctx.source_path,
-                                ctx.source_key_loader,
-                                source_index,
-                            );
-                        }
-                    }
                 }
             };
             let import_records = import_records.as_mut_slice();
             match ctx.only_records {
-                None => {
-                    for (i, record) in import_records.iter_mut().enumerate() {
-                        patch(i, record);
-                    }
-                }
+                None => import_records.iter_mut().for_each(patch),
                 Some(only) => {
                     for &i in only {
-                        patch(i as usize, &mut import_records[i as usize]);
+                        patch(&mut import_records[i as usize]);
                     }
                 }
             }
@@ -7084,14 +7140,8 @@ pub mod bv2_impl {
                 self.patch_import_record_source_indices(
                     &mut import_records,
                     &PatchImportRecordsCtx {
-                        source_path: source.path,
-                        source_key_loader: self.graph.input_files.items_key_loader()[idx],
                         loader,
                         target,
-                        redirect_import_record_index: match answered {
-                            Some(_) => self.graph.ast.items_redirect_import_record_index()[idx],
-                            None => u32::MAX,
-                        },
                         only_records: Some(records),
                     },
                 );
@@ -7509,13 +7559,8 @@ pub mod bv2_impl {
                     this.patch_import_record_source_indices(
                         &mut import_records,
                         &PatchImportRecordsCtx {
-                            source_path: this.graph.input_files.items_source()[result_source_index]
-                                .path,
-                            source_key_loader: this.graph.input_files.items_key_loader()
-                                [result_source_index],
                             loader: result.loader,
                             target: result.ast.target,
-                            redirect_import_record_index: result.ast.redirect_import_record_index,
                             only_records: None,
                         },
                     );

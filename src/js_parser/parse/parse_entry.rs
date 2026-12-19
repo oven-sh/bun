@@ -1811,7 +1811,12 @@ impl<'a, 'log> Parser<'a, 'log> {
 
         p.commonjs_module_exports_assigned_deoptimized |= may_replace_exports && !force_esm;
 
-        if parts.len() < 4 && parts.len() > 0 && p.options.features.unwrap_commonjs_to_esm {
+        let mut redirect_import_record_index: Option<u32> = None;
+        if parts.len() < 4
+            && parts.len() > 0
+            && p.options.features.unwrap_commonjs_to_esm
+            && !p.options.is_entry_point
+        {
             // Specially handle modules shaped like this:
             //
             //   CommonJS:
@@ -1834,13 +1839,9 @@ impl<'a, 'log> Parser<'a, 'log> {
             //
             // When tree-shaking is enabled, each statement becomes its own part, so we need
             // to look across all parts to find the single meaningful statement.
-            struct StmtAndPart {
-                stmt: Stmt,
-                part_idx: usize,
-            }
-            let stmt_and_part: Option<StmtAndPart> = 'brk: {
-                let mut found: Option<StmtAndPart> = None;
-                for (part_idx, part) in parts.iter().enumerate() {
+            let only_stmt: Option<Stmt> = 'brk: {
+                let mut found: Option<Stmt> = None;
+                for part in parts.iter() {
                     // `Part.stmts` is a `StoreSlice<Stmt>` (arena-owned). It is
                     // only ever populated from bump-allocated slices in this fn.
                     for s in part.stmts.iter() {
@@ -1853,16 +1854,14 @@ impl<'a, 'log> Parser<'a, 'log> {
                                 if found.is_some() {
                                     break 'brk None;
                                 }
-                                found = Some(StmtAndPart { stmt: *s, part_idx });
+                                found = Some(*s);
                             }
                         }
                     }
                 }
                 found
             };
-            if let Some(found) = stmt_and_part {
-                let stmt = found.stmt;
-                let part = &mut parts[found.part_idx];
+            if let Some(stmt) = only_stmt {
                 if p.symbols.as_slice()[p.module_ref.inner_index() as usize].use_count_estimate == 1
                 {
                     if let js_ast::StmtData::SExpr(s_expr) = &stmt.data {
@@ -1877,7 +1876,7 @@ impl<'a, 'log> Parser<'a, 'log> {
                                         && matches!(&d.target.data, js_ast::ExprData::EIdentifier(id)
                                             if id.ref_.eql(p.module_ref)))
                             {
-                                let redirect_import_record_index: Option<u32> = 'inner_brk: {
+                                redirect_import_record_index = 'inner_brk: {
                                     // general case:
                                     //
                                     //      module.exports = require("foo");
@@ -1911,18 +1910,6 @@ impl<'a, 'log> Parser<'a, 'log> {
 
                                     None
                                 };
-                                if let Some(id) = redirect_import_record_index
-                                    && !p.options.is_entry_point
-                                {
-                                    part.symbol_uses = Default::default();
-                                    return Ok(crate::Result::Ast(Box::new(js_ast::Ast {
-                                        import_records: p.import_records.move_to_baby_list(p.arena),
-                                        redirect_import_record_index: Some(id),
-                                        named_imports: core::mem::take(&mut p.named_imports),
-                                        named_exports: core::mem::take(&mut p.named_exports),
-                                        ..js_ast::Ast::empty_in(p.arena)
-                                    })));
-                                }
                             }
                         }
                     }
@@ -2765,7 +2752,8 @@ impl<'a, 'log> Parser<'a, 'log> {
                 || !p.did_apply_test_feature
         );
 
-        let ast = p.to_ast(&mut parts, exports_kind, wrap_mode, hashbang, directives)?;
+        let mut ast = p.to_ast(&mut parts, exports_kind, wrap_mode, hashbang, directives)?;
+        ast.redirect_import_record_index = redirect_import_record_index;
 
         if reject_import_statements {
             // An empty range marks a parser-generated record, like the JSX runtime import.

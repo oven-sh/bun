@@ -2374,6 +2374,15 @@ pub mod parse_worker {
             }
         };
 
+        // A boundary becomes an entry point, but imports lead past a redirect, so it is never linked.
+        if use_directive != UseDirective::None && ast.redirect_import_record_index != u32::MAX {
+            ast = JSAst {
+                import_records: ast.import_records,
+                redirect_import_record_index: ast.redirect_import_record_index,
+                ..JSAst::empty_in(bump)
+            };
+        }
+
         ast.target = target;
         ast.module_type = task.module_type;
         if ast.parts.len() <= 1

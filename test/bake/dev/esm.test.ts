@@ -720,7 +720,7 @@ devTest("export star through a CommonJS module", {
     await c.expectMessage("PASS");
   },
 });
-devTest("non-enumerable properties of a CommonJS module can be read but are not listed", {
+devTest("non-enumerable getters of a CommonJS module can be read but are not listed", {
   framework: minimalFramework,
   files: {
     "routes/index.ts": `
@@ -739,9 +739,13 @@ devTest("non-enumerable properties of a CommonJS module can be read but are not 
     "function.cjs": `module.exports = function () {}; module.exports.own = 1;`,
   },
   async test(dev) {
-    await dev.fetch("/").equals("default,value|default,own|default,own,value|1|");
+    await dev
+      .fetch("/")
+      .equals("default,value|default,length,name,own,prototype|default,length,name,own,prototype,value|1|");
     await dev.write("object.cjs", `module.exports = Object.defineProperty({ lazy: 3 }, 'added', { get: () => 4 });`);
-    await dev.fetch("/").equals("default,lazy|default,own|default,lazy,own|3|4");
+    await dev
+      .fetch("/")
+      .equals("default,lazy|default,length,name,own,prototype|default,lazy,length,name,own,prototype|3|4");
   },
 });
 devTest("later CommonJS star re-export wins for a duplicate name", {

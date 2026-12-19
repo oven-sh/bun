@@ -977,6 +977,7 @@ describe("bundler", () => {
   // ============================================================================
 
   const hiddenPropertiesDep = /* js */ `
+    Object.defineProperty(exports, Symbol.toStringTag, { value: "Module" });
     exports.first = 1;
     Object.defineProperty(exports, "removed", { get() { throw new Error("removed"); } });
     Object.defineProperty(exports, "lazy", { get: () => 2 });
@@ -991,18 +992,16 @@ describe("bundler", () => {
     cjs: { format: "cjs" },
     iife_minified: { format: "iife", minifySyntax: true, minifyIdentifiers: true, minifyWhitespace: true },
   } as const)) {
-    itBundled(`cjs/NonEnumerablePropertiesAreNotListed_${name}`, {
+    itBundled(`cjs/NonEnumerableGettersAreNotListed_${name}`, {
       files: {
         "/entry.js": /* js */ `
           import * as object from "./object.cjs";
           import * as fn from "./function.cjs";
-          import * as array from "./array.cjs";
           import * as marked from "./marked.cjs";
           import * as barrel from "./barrel.js";
           const keys = ns => Object.keys({ ...ns }).join();
           console.log(keys(object), object.lazy);
-          console.log(keys(fn), fn.length, fn.method());
-          console.log(keys(array), array.length);
+          console.log(keys(fn), fn.zero, fn.method());
           console.log(keys(marked), marked.default);
           console.log(keys(barrel), barrel.lazy, barrel.method());
           import("./dynamic.cjs").then(ns => console.log(keys(ns), ns.lazy));
@@ -1010,12 +1009,11 @@ describe("bundler", () => {
         "/object.cjs": hiddenPropertiesDep,
         "/dynamic.cjs": hiddenPropertiesDep,
         "/function.cjs": /* js */ `
-          module.exports = class { static method() { return 5; } };
+          module.exports = class { static method() { return 5; } static get zero() { return 0; } };
           module.exports.own = 1;
         `,
-        "/array.cjs": `module.exports = ["a"];`,
         "/marked.cjs": /* js */ `
-          module.exports = Object.defineProperties(() => {}, { __esModule: { value: true }, default: { value: 6 } });
+          module.exports = Object.defineProperties({}, { __esModule: { value: true }, default: { get: () => 6 } });
         `,
         "/barrel.js": /* js */ `
           export * from "./object.cjs";
@@ -1028,10 +1026,9 @@ describe("bundler", () => {
         file: "/out/entry.js",
         stdout: `
           default,first,value,last 2
-          default,own 0 5
-          0,default 1
-          default 6
-          first,value,last,own 2 5
+          default,length,name,prototype,method,own 0 5
+          __esModule,default 6
+          first,value,last,length,name,prototype,method,own 2 5
           default,first,value,last 2
         `,
       },
@@ -1052,6 +1049,57 @@ describe("bundler", () => {
     target: "node",
     format: "cjs",
     run: { file: "/test.js", stdout: `{"first":1,"value":3,"last":4} 2 3` },
+  });
+
+  for (const [name, entry] of Object.entries({
+    ExportStar: `export * from "./barrel.js";`,
+    Require: `exports = module.exports = require("./barrel.js");`,
+  })) {
+    itBundled(`cjs/NonEnumerableValuesAreNamedExportsOfBundle${name}`, {
+      files: {
+        "/entry.js": entry,
+        "/barrel.js": `export * from "./object.cjs"; export * from "./class.cjs"; export * from "ext";`,
+        "/object.cjs": `Object.defineProperty(exports, "name", { value: 1 });`,
+        "/class.cjs": `module.exports = class { static create() { return 2; } static length() { return 4; } };`,
+      },
+      runtimeFiles: {
+        "/node_modules/ext/index.js": `module.exports = Object.create(null, { version: { value: 3 } });`,
+        "/test.js": `import { name, create, version, length } from "./out.js"; console.log(name, create(), version, length());`,
+      },
+      external: ["ext"],
+      target: "node",
+      format: "cjs",
+      run: { file: "/test.js", stdout: "1 2 3 4" },
+    });
+  }
+
+  itBundled("cjs/__toESM_engine_without_lookupGetter", {
+    files: {
+      "/entry.mjs": `import { value, lazy } from "./dep.cjs"; console.log(value, lazy);`,
+      "/dep.cjs": hiddenPropertiesDep,
+    },
+    banner: "delete Object.prototype.__lookupGetter__;",
+    run: { stdout: "3 2" },
+  });
+
+  itBundled("cjs/__toESM_proxy_with_inherited_getter", {
+    files: {
+      "/entry.mjs": `import * as ns from "./dep.cjs"; console.log(Object.keys(ns).join(), ns.size);`,
+      "/dep.cjs": `module.exports = new Proxy(new Map(), { ownKeys: () => ["size"], get: () => 7 });`,
+    },
+    run: { stdout: "default,size 7" },
+  });
+
+  itBundled("cjs/__toESM_proxy_with_unstable_key_order", {
+    files: {
+      "/entry.mjs": `import * as ns from "./dep.cjs"; console.log(Object.keys(ns).sort().join());`,
+      "/dep.cjs": /* js */ `
+        const target = Object.defineProperty({ get a() {}, get b() {}, c: 1 }, "hidden", { get() {} });
+        const keys = Reflect.ownKeys(target);
+        module.exports = new Proxy(target, { ownKeys: () => keys.reverse() });
+      `,
+    },
+    run: { stdout: "a,b,c,default" },
   });
 
   itBundled("cjs/__toESM_proxy_without_descriptors", {

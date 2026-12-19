@@ -122,17 +122,17 @@ var __toESM = (mod, isNodeMode, target) => {
 var __commonJS = (cb, mod) => () => (mod || cb((mod = { exports: {} }).exports, mod), mod.exports);
 var __forEachExport = (mod, callback) => {
   if (mod && typeof mod === "object" || typeof mod === "function") {
-    var names = __getOwnPropNames(mod), keys = names, i = 0;
+    var names = __getOwnPropNames(mod), hidden, i = 0;
     try {
-      if (Object.isExtensible(mod) || mod[Symbol.toStringTag] !== "Module")
-        keys = Object.keys(mod);
+      var keys = Object.isExtensible(mod) || mod[Symbol.toStringTag] !== "Module" ? Object.keys(mod) : names;
+      for (var key of names)
+        if (key === keys[i])
+          i++;
+        else if (Object.prototype.__lookupGetter__.call(mod, key) || Object.prototype.__lookupSetter__.call(mod, key))
+          (hidden ??= __create(null))[key] = __getOwnPropDesc(mod, key)?.enumerable === false;
     } catch {}
-    for (var key of names) {
-      var enumerable = key === keys[i];
-      if (enumerable)
-        i++;
-      callback(key, enumerable || key === "default" || __getProtoOf(mod) === Object.prototype && !("get" in Object(__getOwnPropDesc(mod, key))));
-    }
+    for (var key of names)
+      callback(key, !hidden?.[key] || key === "default");
   }
 };
 

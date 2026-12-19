@@ -56,9 +56,9 @@ describe("bundler", () => {
           "../entry.tsx",
         ],
         mappings: [
-          ["react.development.js:524:'getContextName'", "1:5996:at"],
+          ["react.development.js:524:'getContextName'", "1:6092:at"],
           ["react.development.js:2495:'actScopeDepth'", "23:4082:or++"],
-          ["react.development.js:696:''Component'", '1:8057:\'Component "%s"'],
+          ["react.development.js:696:''Component'", '1:8153:\'Component "%s"'],
           ["entry.tsx:6:'\"Content-Type\"'", '100:18807:"Content-Type"'],
           ["entry.tsx:11:'<html>'", "100:19057:void"],
           ["entry.tsx:23:'await'", "100:19148:await"],
@@ -66,7 +66,7 @@ describe("bundler", () => {
       },
     },
     expectExactFilesize: {
-      "out/entry.js": 222429,
+      "out/entry.js": 222525,
     },
     run: {
       stdout: "<!DOCTYPE html><html><body><h1>Hello World</h1><p>This is an example.</p></body></html>",

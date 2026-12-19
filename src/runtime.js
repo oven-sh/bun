@@ -401,30 +401,26 @@ export var __exportCjs = /* @__PURE__ */ (target, getters, setters) => {
     });
 };
 
-// Calls back with each own property name of a module's exports, and whether a namespace object lists it.
+// Calls back with each own property name of a module's exports, and whether its namespace lists it.
+// A non-enumerable accessor is hidden. A non-enumerable value is not: https://github.com/oven-sh/bun/issues/4432
 export var __forEachExport = (mod, callback) => {
   // A CommonJS module may legitimately set "module.exports" to null,
   // undefined, or a primitive; only objects and functions have named exports.
   if ((mod && typeof mod === "object") || typeof mod === "function") {
     var names = __getOwnPropNames(mod),
-      keys = names,
+      hidden,
       i = 0;
     try {
-      // A descriptor initializes a lazy property ("process.stdout"). On a module namespace object, so does this.
-      if (Object.isExtensible(mod) || mod[Symbol.toStringTag] !== "Module") keys = Object.keys(mod);
+      // "Object.keys" of a module namespace object initializes its lazy exports.
+      var keys = Object.isExtensible(mod) || mod[Symbol.toStringTag] !== "Module" ? Object.keys(mod) : names;
+      // A descriptor for every name would initialize "process.stdout" and "console._stdout".
+      for (var key of names)
+        if (key === keys[i]) i++;
+        else if (Object.prototype.__lookupGetter__.call(mod, key) || Object.prototype.__lookupSetter__.call(mod, key))
+          (hidden ??= __create(null))[key] = __getOwnPropDesc(mod, key)?.enumerable === false;
     } catch {
-      // A Proxy that cannot describe its properties
+      // A Proxy that cannot describe its properties, or an engine without "__lookupGetter__"
     }
-    for (var key of names) {
-      var enumerable = key === keys[i];
-      if (enumerable) i++;
-      callback(
-        key,
-        enumerable ||
-          key === "default" ||
-          // Node.js lists `Object.defineProperty(exports, key, { value })`: https://github.com/oven-sh/bun/issues/4432
-          (__getProtoOf(mod) === Object.prototype && !("get" in Object(__getOwnPropDesc(mod, key)))),
-      );
-    }
+    for (var key of names) callback(key, !hidden?.[key] || key === "default");
   }
 };

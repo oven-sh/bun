@@ -707,7 +707,7 @@ fn validate_rule(
 
 /// True if the plugin that ESLint calls `id` is built in, fully or partly, and the built-in rules replace it.
 fn is_built_in_plugin(registry: &Registry, id: &[u8]) -> bool {
-    registry.replaces_plugin(id) && crate::rule::Plugin::replaces_package(id, None)
+    registry.replaces_plugin(id) && crate::rule::Plugin::is_native_under_eslint(id)
 }
 
 /// True if ESLint `major` has no definition for the rule named `id`. `has_plugin` tells whether the elements have a plugin
@@ -2260,6 +2260,7 @@ impl Config {
                 named: 0,
                 has_unknown_resolver: false,
                 plugins_handing_back: Vec::new(),
+                other_packages: Vec::new(),
             },
             load,
             options,

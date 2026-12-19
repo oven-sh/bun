@@ -44,7 +44,7 @@ mod syntax;
 use bun_sort::SortByNumber;
 pub use config::{
     Config, ConfigError, FileConfig, LegacyFailure, LegacyFile, LegacyKind, LegacyOptions,
-    LoadLegacy, LoadLocatedPlugin, LoadPlugin, NamedPlugin, ShadowedBuiltinPlugin,
+    LoadLegacy, LoadLocatedPlugin, LoadPlugin, NamedPlugin, OtherPackage, ShadowedBuiltinPlugin,
     is_oxlint_plugin, oxlint_category,
 };
 pub use fixer::{

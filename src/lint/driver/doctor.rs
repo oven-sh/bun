@@ -16,7 +16,7 @@ use bstr::BStr;
 use bun_lint::context::Severity;
 use bun_lint::js_plugin::{self, Host, Route};
 use bun_lint::json::{object, text};
-use bun_lint::linter::{FileConfig, ResolvedConfig, RuleId, parse_rule_id};
+use bun_lint::linter::{FileConfig, OtherPackage, Registry, ResolvedConfig, RuleId, parse_rule_id};
 use bun_lint::options::Json;
 use bun_sema::util::FxHashSet;
 use bun_threading::Guarded;
@@ -330,6 +330,76 @@ fn package_of_prefix(location: &Json, loaded: &[Vec<u8>]) -> Option<Vec<u8>> {
     named.next().cloned()
 }
 
+/// Notes that say why rules with a built-in plugin's prefix run in JavaScript: the config has another package under
+/// that prefix. `rules` are the JavaScript rules that are on, and `plugins` comes from [`Host::plugins`].
+fn other_package_notes(
+    rules: &[Arc<js_plugin::Rule>],
+    plugins: &[(Arc<js_plugin::Plugin>, Json)],
+    all_loaded: &[&Arc<Loaded>],
+    registry: &Registry,
+) -> Vec<Vec<u8>> {
+    let mut found: Vec<(&OtherPackage, usize)> = Vec::new();
+    // Only a rule that's also built in would run natively with the usual package.
+    for rule in (rules.iter()).filter(|it| registry.find_preferring(&it.id, false).is_some()) {
+        let owns_rule =
+            |plugin: &js_plugin::Plugin| plugin.rules.iter().any(|it| Arc::ptr_eq(it, rule));
+        let Some((plugin, _)) = plugins.iter().find(|it| owns_rule(&it.0)) else {
+            continue;
+        };
+        let mut configs = all_loaded.iter().map(|it| &it.config);
+        let Some(other) = configs.find_map(|it| it.other_package(plugin)) else {
+            continue;
+        };
+        let is_same = |it: &&mut (&OtherPackage, usize)| {
+            it.0.instead_of == other.instead_of
+                && it.0.package() == other.package()
+                && it.0.version() == other.version()
+        };
+        match found.iter_mut().find(is_same) {
+            Some(known) => known.1 += 1,
+            None => found.push((other, 1)),
+        }
+    }
+    let note = |(other, count): (&OtherPackage, usize)| {
+        let prefix = other.instead_of.prefix().as_bytes();
+        let run: &[u8] = match count {
+            1 => b"\" rule runs",
+            _ => b"\" rules run",
+        };
+        let mut note = [
+            count.to_string().as_bytes(),
+            b" \"",
+            prefix,
+            run,
+            b" in JavaScript because the plugin registered as \"",
+            prefix,
+            b"\" is ",
+            other.package(),
+        ]
+        .concat();
+        if let Some(version) = other.version() {
+            note.extend_from_slice(&[b" ", version].concat());
+        }
+        if let (Some(usual), Some(follows)) =
+            (other.instead_of.package(), other.instead_of.follows())
+        {
+            note.extend_from_slice(
+                &[
+                    b"\n  bun lint's built-in \"",
+                    prefix,
+                    b"\" rules match ",
+                    usual.as_bytes(),
+                    b" ",
+                    follows.as_bytes(),
+                ]
+                .concat(),
+            );
+        }
+        note
+    };
+    found.into_iter().map(note).collect()
+}
+
 fn kind_of(flavor: Flavor) -> (&'static [u8], &'static str) {
     match flavor {
         Flavor::Eslint => (b"eslint", "ESLint flat config"),
@@ -456,6 +526,12 @@ pub(crate) fn lint(
     });
     let mut notes = std::mem::take(&mut *loader.warnings.lock());
     notes.append(&mut *loader.advice.lock());
+    notes.extend(other_package_notes(
+        &rules.javascript,
+        &plugins,
+        &all_loaded,
+        loader.linter.registry(),
+    ));
 
     let ignored = loader.ignored_eslint_config().map(|it| &it.0[..]);
 

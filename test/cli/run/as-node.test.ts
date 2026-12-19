@@ -80,6 +80,47 @@ describe("fake node cli", () => {
       expect(() => fakeNodeRun(temp, [flag, "index.js"])).toThrow(`bad option: ${flag}`);
     },
   );
+  describe("the feature flags of earlier versions of Node.js", () => {
+    const negated = ["--no-experimental-transform-types", "--no_harmony_top_level_await"];
+    test("are ignored in their --no- forms", () => {
+      using temp = tempDir("fake-node", { "index.js": "console.log(...process.execArgv);" });
+      expect(fakeNodeRun(temp, [...negated, "index.js"])).toEqual({ stdout: negated.join(" "), stderr: "" });
+    });
+
+    test.concurrent.each([
+      ["bun", "bun", [], "true"],
+      ["the shim", "bun", ["--bun", "node"], "true"],
+      ["node", "node", [], "ERR_WORKER_INVALID_EXEC_ARGV"],
+    ])("given to a Worker of %s", async (_, argv0, args, result) => {
+      const ignored = [...negated, "--experimental-wasm-jspi", "--experimental-transform-types"];
+      const refused = ["--permission", "--experimental-permission", "--experimental-policy=a.json", "--no-nope"];
+      using temp = tempDir("fake-node", {
+        "worker.cjs": `require("worker_threads").parentPort.postMessage(globalThis.preloaded);`,
+        "preload.cjs": "globalThis.preloaded = true;",
+        "index.mjs": `import { once } from "events";
+          import { Worker } from "worker_threads";
+          const run = async options => once(new Worker("./worker.cjs", options), "message");
+          for (const last of ["--require=./preload.cjs", ...${JSON.stringify(refused)}]) {
+            const execArgv = [...${JSON.stringify(ignored)}, last];
+            const runs = [{ execArgv }, { env: { NODE_OPTIONS: execArgv.join(" ") } }].map(run);
+            console.log((await Promise.allSettled(runs)).map(it => it.value ?? it.reason.code).join());
+          }`,
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), ...args, "index.mjs"],
+        argv0: args.length ? undefined : argv0,
+        cwd: String(temp),
+        env: bunEnv,
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, stderr, exitCode }).toEqual({
+        stdout: [result, ...refused.map(() => "ERR_WORKER_INVALID_EXEC_ARGV")].map(it => `${it},${it}\n`).join(""),
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+  });
   test("doesnt resolve bins", () => {
     using temp = tempDir("fake-node", {
       "vite.js": "console.log('pass')",

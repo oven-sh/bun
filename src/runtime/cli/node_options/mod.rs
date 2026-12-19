@@ -547,6 +547,13 @@ fn parse_args(args: &[&[u8]], source: Source, mut runs_node_runner: bool) -> Par
 
         let found = find(&name)
             .filter(|option| knows_process_options || option.flags & table::PROCESS == 0);
+        if found.is_none()
+            && !knows_process_options
+            && is_removed_feature_flag(arg)
+            && is_bun_or_node_shim()
+        {
+            continue;
+        }
         if is_environment && !found.is_some_and(NodeOption::is_allowed_in_environment) {
             may_be_eval_code |= matches!(
                 written_name,
@@ -1054,7 +1061,16 @@ fn is_v8_flag(arg: &[u8]) -> bool {
 /// Earlier versions of Node have these, and the scripts that `--bun` runs are often written for one.
 #[cold]
 fn is_removed_feature_flag(arg: &[u8]) -> bool {
-    let arg = normalize(arg);
+    let mut arg = normalize(arg);
+    if matches!(
+        &*arg,
+        b"--experimental-default-type=commonjs" | b"--experimental-default-type=module"
+    ) {
+        return true;
+    }
+    if arg.starts_with(b"--no-") {
+        arg.drain(2..5);
+    }
     // Node ignores the value of its booleans. V8 refuses one.
     matches!(
         without_value(&arg),
@@ -1064,9 +1080,7 @@ fn is_removed_feature_flag(arg: &[u8]) -> bool {
             | b"--trace-atomics-wait"
     ) || matches!(
         &*arg,
-        b"--experimental-default-type=commonjs"
-            | b"--experimental-default-type=module"
-            | b"--experimental-wasm-bigint"
+        b"--experimental-wasm-bigint"
             | b"--experimental-wasm-imported-strings"
             | b"--experimental-wasm-jspi"
             | b"--experimental-wasm-simd"

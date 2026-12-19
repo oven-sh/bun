@@ -894,6 +894,10 @@ impl<'a> ReadLoop<'a> {
         if reader.is_done() {
             return ControlFlow::Break(ReadResult::Pending);
         }
+        // A hangup reads on whatever the consumer returned. `pause()` from the consumer stops that too.
+        if reader.has_flag(ReaderFlags::IS_PAUSED) {
+            return ControlFlow::Break(ReadResult::Pending);
+        }
         if would_block {
             if self.file_type == FileType::File {
                 bun_core::debug_warn!("Received EAGAIN while reading from a file. This is a bug.");

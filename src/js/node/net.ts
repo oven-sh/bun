@@ -1972,7 +1972,16 @@ function Socket(options?): void {
     // https://github.com/nodejs/node/blob/v26.3.0/lib/net.js#L494-L498
     const pauseOnConnect = opts.pauseOnCreate;
     if (stats?.isSocket()) Socket.prototype.connect.$call(this, { fd, pauseOnConnect });
-    else if (stats?.isFIFO()) Socket.prototype.connect.$call(this, { fd, pauseOnConnect, [kFdPipe]: kFdPipeReads });
+    else if (stats?.isFIFO()) {
+      try {
+        Socket.prototype.connect.$call(this, { fd, pauseOnConnect, [kFdPipe]: kFdPipeReads });
+      } catch (err) {
+        // A write end. Node destroys the socket, which closes the descriptor: https://github.com/nodejs/node/blob/v26.3.0/lib/net.js#L773-L778
+        if ((err as NodeJS.ErrnoException)?.errno !== uv().UV_ENOTCONN) throw err;
+        Socket.prototype.connect.$call(this, { fd, [kFdPipe]: kFdPipeWriteOnly });
+        this.destroy(new ErrnoException(uv().UV_ENOTCONN, "read"));
+      }
+    }
   }
 }
 $toClass(Socket, "Socket", Duplex);

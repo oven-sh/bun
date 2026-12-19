@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 52aa82f254bd9da9e32e1131acda7aa1680e6dfc6d0691d16ad200767009305d.
+// Written against that file with the SHA-256 32634614b153502b3074818532281f22e5a1e6acf55be5d0cc68cff21972fdbf.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -2382,7 +2382,16 @@ function Socket(this: $Node.Socket, options?: $Node.SocketOptions): void {
     // https://github.com/nodejs/node/blob/v26.3.0/lib/net.js#L494-L498
     const pauseOnConnect = opts.pauseOnCreate;
     if (stats?.isSocket()) Socket.prototype.connect.$call(this, { fd, pauseOnConnect });
-    else if (stats?.isFIFO()) Socket.prototype.connect.$call(this, { fd, pauseOnConnect, [kFdPipe]: kFdPipeReads });
+    else if (stats?.isFIFO()) {
+      try {
+        Socket.prototype.connect.$call(this, { fd, pauseOnConnect, [kFdPipe]: kFdPipeReads });
+      } catch (err) {
+        // A write end. Node destroys the socket, which closes the descriptor: https://github.com/nodejs/node/blob/v26.3.0/lib/net.js#L773-L778
+        if ((err as NodeJS.ErrnoException)?.errno !== uv().UV_ENOTCONN) throw err;
+        Socket.prototype.connect.$call(this, { fd, [kFdPipe]: kFdPipeWriteOnly });
+        this.destroy(new ErrnoException(uv().UV_ENOTCONN, "read"));
+      }
+    }
   }
 }
 $toClass(Socket, "Socket", Duplex);

@@ -59,7 +59,7 @@ struct ReadSide {
     reader: BufferedReader,
     /// Opened `O_RDONLY`.
     is_read_only: bool,
-    /// The errno the socket closes with: that of a read, or `ENOTCONN` for a pipe opened `O_WRONLY`, as from libuv's `uv_read_start`.
+    /// The errno of a read, which the socket closes with.
     error: Cell<i32>,
     /// What `poll` watches: epoll takes a descriptor once, and the reader has `fd`.
     write_poll_fd: Cell<Option<sys::File>>,
@@ -67,24 +67,29 @@ struct ReadSide {
 
 #[cfg(not(windows))]
 impl ReadSide {
+    /// `ENOTCONN` for a write end, as from libuv's `uv_read_start`.
     fn new(fd: Fd) -> Result<Box<Self>, sys::SystemErrno> {
         let status = sys::get_fcntl_flags(fd).map_err(sys::SystemErrno::from)? as i32;
         let access = status & libc::O_ACCMODE;
+        if access == libc::O_WRONLY {
+            return Err(sys::SystemErrno::ENOTCONN);
+        }
+        let is_read_only = access == libc::O_RDONLY;
+        let mut is_non_blocking = status & libc::O_NONBLOCK != 0;
+        // A blocking write that the pipe has no room for would wait for the reader, which is this thread. A read end keeps its mode: the reader asks `poll(2)` before each read of a blocking one.
+        if !is_read_only && !is_non_blocking {
+            sys::set_nonblocking(fd).map_err(sys::SystemErrno::from)?;
+            is_non_blocking = true;
+        }
         let reader = BufferedReader::init();
-        // A blocking pipe stays blocking for the writes. The reader asks `poll(2)` before each read of one.
-        if status & libc::O_NONBLOCK != 0 {
+        if is_non_blocking {
             reader.update_flags(|f| f.insert(ReaderFlags::NONBLOCKING));
         }
         reader.update_ref(false);
-        let error = if access == libc::O_WRONLY {
-            sys::SystemErrno::ENOTCONN as i32
-        } else {
-            0
-        };
         Ok(Box::new(Self {
             reader,
-            is_read_only: access == libc::O_RDONLY,
-            error: Cell::new(error),
+            is_read_only,
+            error: Cell::new(0),
             write_poll_fd: Cell::new(None),
         }))
     }
@@ -99,9 +104,6 @@ impl ReadSide {
         pipe: *mut FdPipe,
         paused: bool,
     ) -> Result<(), sys::SystemErrno> {
-        if self.error.get() != 0 {
-            return Ok(());
-        }
         // SAFETY: fn contract.
         unsafe {
             self.reader
@@ -185,16 +187,7 @@ impl FdPipe {
             pipe.handle.set(this);
             SocketWithOwner::new(&pipe.socket, SocketTCP::from_transport(&pipe.handle)).attach();
         }
-        #[cfg(not(windows))]
-        if pipe.read_error() != 0 {
-            pipe.enqueue();
-        }
         Ok(socket.on_open())
-    }
-
-    #[cfg(not(windows))]
-    fn read_error(&self) -> i32 {
-        self.reads.as_deref().map_or(0, |reads| reads.error.get())
     }
 
     #[cfg(not(windows))]

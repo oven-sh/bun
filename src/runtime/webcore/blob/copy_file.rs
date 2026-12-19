@@ -337,7 +337,7 @@ impl CopyFile {
         };
 
         #[cfg(target_os = "macos")]
-        if self.copies_all_to_empty_path(dest) {
+        if !is_read_to_its_end(src, stat.st_mode as Mode) && self.copies_all_to_empty_path(dest) {
             // It copies from where the source stands. A path has just been opened.
             let start = match self.source.data.as_file().pathlike.is_fd() {
                 true => bun_sys::lseek(src, 0, libc::SEEK_CUR).unwrap_or(0) as SizeType,
@@ -353,13 +353,18 @@ impl CopyFile {
                 Err(err) if err.get_errno() == bun_sys::E::EBADF => {
                     read_write_loop(src, dest, 0, &mut self.copied)?
                 }
+                // /dev/null. A device that has bytes, such as /dev/zero, may have no end.
+                Err(err)
+                    if err.get_errno() == bun_sys::E::ENOTSUP
+                        && bun_sys::S::ISCHR(stat.st_mode as Mode)
+                        && matches!(bun_sys::read(src, &mut [0]), Ok(0)) => {}
                 Err(err) => return Err(err.into()),
             }
             self.set_new_mode(dest)?;
             return Ok(Step::Done);
         }
         #[cfg(target_os = "freebsd")]
-        if self.copies_all_to_empty_path(dest) {
+        if !is_read_to_its_end(src, stat.st_mode as Mode) && self.copies_all_to_empty_path(dest) {
             read_write_loop(src, dest, 0, &mut self.copied)?;
             self.set_new_mode(dest)?;
             return Ok(Step::Done);
@@ -627,6 +632,13 @@ impl Transfer {
             bun_sys::cut_to_written(self.destination.fd(), self.copied);
         }
     }
+}
+
+/// fcopyfile() can't copy these. Other devices may have no end.
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+fn is_read_to_its_end(src: Fd, mode: Mode) -> bool {
+    use bun_sys::S::{ISCHR, ISFIFO, ISSOCK};
+    ISFIFO(mode) || ISSOCK(mode) || (ISCHR(mode) && bun_sys::isatty(src))
 }
 
 fn size_of_file(stat: &Stat) -> SizeType {

@@ -150,12 +150,8 @@ fn pin(global: &JSGlobalObject, input: &StringOrBuffer) -> JsResult<Option<Pinne
     let StringOrBuffer::Buffer(buffer) = input else {
         return Ok(None);
     };
-    if let Some(mut pinned) = PinnedArrayBuffer::pin(global, buffer.value)
-        && pinned.copy_for_call_if_freeable_while_pinned()
-    {
-        return Ok(Some(pinned));
-    }
-    Err(global.throw_out_of_memory())
+    let pinned = PinnedArrayBuffer::pin_or_copy_without_gc_accounting(global, buffer.value);
+    pinned.map(Some).ok_or_else(|| global.throw_out_of_memory())
 }
 
 /// `bun:internal-for-testing`'s `setMaxMarkdownBlockBytesForTesting(limit)`:

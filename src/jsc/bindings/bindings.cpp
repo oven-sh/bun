@@ -65,6 +65,7 @@
 #include "JavaScriptCore/JSOrderedHashTableHelper.h"
 
 #include "JavaScriptCore/JSCallbackObject.h"
+#include "JavaScriptCore/JSCellButterfly.h"
 #include "JavaScriptCore/JSClassRef.h"
 #include "JavaScriptCore/JSPromise.h"
 #include "JavaScriptCore/JSMap.h"
@@ -3717,14 +3718,19 @@ bool JSC__JSValue__asArrayBuffer(
     }
     out->_value = JSValue::encode(value);
     out->ptr = static_cast<char*>(data);
-    out->pinned = false;
     return true;
+}
+
+// See `ArrayBuffer::can_be_freed_while_pinned` in array_buffer.rs.
+static ALWAYS_INLINE bool canBeFreedWhilePinned(JSC::ArrayBuffer& buf)
+{
+    return !buf.isShared() && (buf.isResizableOrGrowableShared() || buf.isWasmMemory());
 }
 
 // Pin/unpin the storage behind a JSArrayBuffer or JSArrayBufferView so it
 // cannot move or be freed while a native borrower holds a slice into it.
 // SharedArrayBuffer is never detachable and never moves, so it is left
-// unpinned rather than rejected. Returns false if `value` has no storage.
+// unpinned rather than rejected. Returns false if `v` is not a buffer or allocation fails.
 //
 // A pin does not make detaching fail, it makes it copy. `pin()` clears
 // `ArrayBuffer::isDetachable()`, and `ArrayBuffer::transferTo()` answers an
@@ -3740,23 +3746,34 @@ bool JSC__JSValue__asArrayBuffer(
 // only reclaimed by full collections, turn every threadpool fs/zlib/crypto op
 // over a fresh Buffer into full-GC pressure. JSArrayBufferView counts the pins
 // until something asks for the ArrayBuffer, which is then made with them.
-static bool pinStorage(JSC::JSValue value)
+CPP_DECL bool JSC__JSValue__pinArrayBuffer(JSC::EncodedJSValue v, JSC::JSGlobalObject* globalObject, uint8_t** outPtr, size_t* outByteLength, bool* outCanBeFreedWhilePinned)
 {
-    if (auto* view = dynamicDowncast<JSC::JSArrayBufferView>(value))
-        return view->pinStorage();
-    auto* jb = dynamicDowncast<JSC::JSArrayBuffer>(value);
-    auto* buf = jb ? jb->impl() : nullptr;
-    if (!buf || buf->isDetached())
+    ASSERT_NO_PENDING_EXCEPTION(globalObject);
+    auto value = JSC::JSValue::decode(v);
+    if (!value) [[unlikely]]
         return false;
-    if (!buf->isShared())
-        buf->pin();
+    JSC::ArrayBuffer* buf = nullptr;
+    auto* view = dynamicDowncast<JSC::JSArrayBufferView>(value);
+    if (view && view->mode() == JSC::OversizeTypedArray)
+        view->pinStorage();
+    else {
+        if (view)
+            buf = view->possiblySharedBuffer();
+        else if (auto* jb = dynamicDowncast<JSC::JSArrayBuffer>(value))
+            buf = jb->impl();
+        if (!buf)
+            return false;
+        // A detached buffer is pinned too, so that every pin has an unpin.
+        if (!buf->isShared())
+            buf->pin();
+    }
+    // Read after `possiblySharedBuffer()`, which moves the bytes of a FastTypedArray.
+    *outPtr = static_cast<uint8_t*>(view ? view->vector() : buf->data());
+    *outByteLength = view ? view->byteLength() : buf->byteLength();
+    *outCanBeFreedWhilePinned = buf && canBeFreedWhilePinned(*buf);
     return true;
 }
-CPP_DECL bool JSC__JSValue__pinArrayBuffer(JSC::EncodedJSValue v)
-{
-    return pinStorage(JSC::JSValue::decode(v));
-}
-// Only call this for a value that `pinStorage` returned true for.
+// Only call this for a value that `JSC__JSValue__pinArrayBuffer` returned true for.
 CPP_DECL void JSC__JSValue__unpinArrayBuffer(JSC::EncodedJSValue v)
 {
     // Reached from finalizers during GC sweep, where classInfo() (and so any
@@ -3790,11 +3807,10 @@ CPP_DECL bool JSC__JSValue__isNonSharedWasmMemory(JSC::EncodedJSValue v)
     return buf && buf->isWasmMemory() && !buf->isShared();
 }
 
-// See `ArrayBuffer::can_be_freed_while_pinned` in array_buffer.rs.
 CPP_DECL bool JSC__JSValue__canBeFreedWhilePinned(JSC::EncodedJSValue v)
 {
     auto* buf = existingArrayBuffer(JSC::JSValue::decode(v));
-    return buf && !buf->isShared() && (buf->isResizableOrGrowableShared() || buf->isWasmMemory());
+    return buf && canBeFreedWhilePinned(*buf);
 }
 
 // Returns the WebAssembly.Memory that `v` is a view of and sets `out_offset` to where `v` starts in it.
@@ -3855,46 +3871,6 @@ CPP_DECL void JSC__JSValue__arrayBufferExtent(JSC::EncodedJSValue v, uint8_t** o
 #endif
     *out_ptr = nullptr;
     *out_len = 0;
-}
-
-// Borrow `v`'s byte storage for off-thread reading. Splits out only the
-// `FastTypedArray` case from `pinArrayBuffer`, because that's the one mode
-// where `possiblySharedBuffer()` actually COPIES data
-// (`ArrayBuffer::tryCreate(span())`) — and it's ≤ fastSizeLimit elements, so
-// the caller dupes instead. So it does for a `WebAssembly.Memory` and for a
-// resizable buffer. Anything else goes through `pinStorage`.
-//
-//   0  Detached/null — nothing to read.
-//   1  Caller must dupe `out_ptr[0..out_len]`; no unpin.
-//   2  Pinned; caller MUST `unpinArrayBuffer(v)` when done.
-//
-// `out_ptr`/`out_len` describe the VIEW's byte range (offset+length).
-CPP_DECL int32_t JSC__JSValue__borrowBytesForOffThread(JSC::EncodedJSValue v, const uint8_t** out_ptr, size_t* out_len)
-{
-    auto value = JSC::JSValue::decode(v);
-    if (auto* view = dynamicDowncast<JSC::JSArrayBufferView>(value)) {
-        if (view->isDetached()) return 0;
-        if (view->mode() == JSC::FastTypedArray || JSC__JSValue__canBeFreedWhilePinned(v)) {
-            *out_ptr = static_cast<const uint8_t*>(view->vector());
-            *out_len = view->byteLength();
-            return 1;
-        }
-        if (!pinStorage(view)) return 0;
-        *out_ptr = static_cast<const uint8_t*>(view->vector());
-        *out_len = view->byteLength();
-        return 2;
-    }
-    if (auto* jb = dynamicDowncast<JSC::JSArrayBuffer>(value)) {
-        auto* buf = jb->impl();
-        if (!buf || buf->isDetached()) return 0;
-        *out_ptr = static_cast<const uint8_t*>(buf->data());
-        *out_len = buf->byteLength();
-        if (JSC__JSValue__canBeFreedWhilePinned(v)) return 1;
-        if (!buf->isShared())
-            buf->pin();
-        return 2;
-    }
-    return 0;
 }
 
 CPP_DECL JSC::EncodedJSValue JSC__JSValue__createEmptyArray(JSC::JSGlobalObject* arg0, size_t length)
@@ -6883,20 +6859,20 @@ extern "C" [[ZIG_EXPORT(nothrow)]] JSC::EncodedJSValue Bun__REPL__getProperty(
 //
 // When `pinBuffers` is true, each view's backing ArrayBuffer is materialized
 // and pinned before its data pointer is read, so the span stays valid after
-// control returns to JS (an in-flight async I/O). The caller must balance
-// every pinned element with `JSC__JSValue__unpinArrayBuffer`. SharedArrayBuffer
+// control returns to JS (an in-flight async I/O). On failure nothing stays pinned. SharedArrayBuffer
 // is never detachable and never moves, so it is left unpinned.
 // `isWasmMemory` marks a pinned element over a non-shared WebAssembly.Memory,
-// whose block `grow()` can free despite the pin.
+// whose block `grow()` can free despite the pin. `remainingCount` includes this element.
 //
 // Returns 0 on success, 1 if the value is not a JSArray or an element is not
-// an ArrayBufferView, 2 on allocation failure, -1 if an exception is pending.
+// an ArrayBufferView, 2 on allocation failure (`append` returns false for one), -1 if an exception is pending.
 extern "C" int32_t Bun__JSArray__collectBufferSpans(
     JSC::JSGlobalObject* globalObject,
     JSC::EncodedJSValue encodedValue,
     bool pinBuffers,
+    JSC::EncodedJSValue* outCellToRoot,
     void* ctx,
-    void (*append)(void* ctx, JSC::EncodedJSValue element, void* data, size_t byteLength, bool isWasmMemory))
+    bool (*append)(void* ctx, JSC::EncodedJSValue element, void* data, size_t byteLength, bool isWasmMemory, size_t remainingCount))
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -6919,6 +6895,11 @@ extern "C" int32_t Bun__JSArray__collectBufferSpans(
     if (values.hasOverflowed()) [[unlikely]]
         return 2;
 
+    unsigned pinnedCount = 0;
+    auto unpinOnFailure = WTF::makeScopeExit([&] {
+        for (unsigned i = 0; i < pinnedCount; i++)
+            uncheckedDowncast<JSC::JSArrayBufferView>(values.at(i))->unpinStorage();
+    });
     for (unsigned i = 0; i < unsigned(values.size()); i++) {
         auto* view = dynamicDowncast<JSC::JSArrayBufferView>(values.at(i));
         if (!view)
@@ -6935,10 +6916,33 @@ extern "C" int32_t Bun__JSArray__collectBufferSpans(
                 buf->pin();
                 isWasmMemory = buf->isWasmMemory();
             }
+            pinnedCount++;
         }
-        append(ctx, JSC::JSValue::encode(view), view->vector(), view->byteLength(), isWasmMemory);
+        if (!append(ctx, JSC::JSValue::encode(view), view->vector(), view->byteLength(), isWasmMemory, values.size() - i)) [[unlikely]]
+            return 2;
     }
+    // `outCellToRoot` receives the only view, or one cell that refers to every view, for the caller to root and unpin.
+    if (pinBuffers && values.size() == 1)
+        *outCellToRoot = JSC::JSValue::encode(values.at(0));
+    else if (pinBuffers && !values.isEmpty()) {
+        auto* butterfly = JSC::JSCellButterfly::tryCreateFromArgList(vm, values);
+        if (!butterfly) [[unlikely]]
+            return 2;
+        *outCellToRoot = JSC::JSValue::encode(butterfly);
+    }
+    unpinOnFailure.release();
     return 0;
+}
+
+// Only call this for an `outCellToRoot` of `Bun__JSArray__collectBufferSpans`.
+extern "C" void Bun__unpinBufferSpans(JSC::EncodedJSValue v)
+{
+    JSC::JSCell* cell = JSC::JSValue::decode(v).asCell();
+    if (cell->type() != JSC::JSCellButterflyType)
+        return static_cast<JSC::JSArrayBufferView*>(cell)->unpinStorage();
+    auto* butterfly = static_cast<JSC::JSCellButterfly*>(cell);
+    for (unsigned i = 0; i < butterfly->length(); i++)
+        static_cast<JSC::JSArrayBufferView*>(butterfly->get(i).asCell())->unpinStorage();
 }
 
 extern "C" const JSC::EncodedJSValue* Bun__JSArray__getContiguousVector(
@@ -7071,5 +7075,4 @@ extern "C" void JSC__ArrayBuffer__asBunArrayBuffer(JSC::ArrayBuffer* self, Bun__
     out->cell_type = JSC::JSType::ArrayBufferType;
     out->shared = self->isShared();
     out->resizable = self->isResizableOrGrowableShared();
-    out->pinned = false;
 }

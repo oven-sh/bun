@@ -712,12 +712,12 @@ bool JSNodeHTTPServerSocket::leaveHttp(bool restOfReadTaken)
     }
     uint64_t responseBytesWritten = 0;
     if (auto* res = currentResponse()) {
-        Bun__NodeHTTPResponse_takeBackConnection(res->wrapped(), JSValue::encode(res));
+        Bun__NodeHTTPResponse_takeBackConnection(res->wrapped());
         responseBytesWritten = Bun__NodeHTTPResponse_bytesWritten(res->wrapped());
     }
     // The responses queued behind the one that leaves never get the connection.
     for (auto& entry : m_pipelinedResponses) {
-        Bun__NodeHTTPResponse_takeBackConnection(entry.response->wrapped(), JSValue::encode(entry.response.get()));
+        Bun__NodeHTTPResponse_takeBackConnection(entry.response->wrapped());
     }
     us_socket_t* leaving = std::exchange(socket, nullptr);
     void* handle = std::exchange(m_socketHandle, nullptr);

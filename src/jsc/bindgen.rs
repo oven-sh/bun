@@ -1338,7 +1338,7 @@ impl PinnedBytes {
         // SAFETY: forwarded.
         let pinned = match unsafe { StringOrJsBytes::from_extern(argument, heap) } {
             StringOrJsBytes::Bytes(bytes) => {
-                match PinnedArrayBuffer::root_read_only(global, bytes.value.0) {
+                match PinnedArrayBuffer::pin_or_copy(global, bytes.value.0) {
                     Some(buffer) => Pinned::Buffer(buffer),
                     None => return Err(global.throw_out_of_memory().into()),
                 }

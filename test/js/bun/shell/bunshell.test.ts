@@ -3651,11 +3651,11 @@ describe("interpolated values in reserved-word position", () => {
     .runAsTest("interpolated reserved words in argument position pass through");
 });
 
-test("redirect target buffer stays attached while a builtin command is running", async () => {
-  // A builtin with `> ${buf}` caches the buffer's raw pointer and length for
-  // the whole (asynchronous) lifetime of the command. The backing store must
-  // stay alive and attached until the command finishes so the output lands in
-  // memory the caller can still see.
+test.each([
+  ["a view of an ArrayBuffer", () => new Uint8Array(new ArrayBuffer(1 << 16))],
+  ["more than 1,000 elements", () => new Uint8Array(1 << 16)],
+])("redirect target buffer stays attached while a builtin command is running (%s)", async (_, createBuffer) => {
+  // The buffer stays attached until the command finishes, so the caller sees the output.
   //
   // `ls` is used (rather than `cat`) because `cat` is in the
   // DISABLED_ON_POSIX list and delegates to the system binary on Linux/macOS,
@@ -3664,7 +3664,7 @@ test("redirect target buffer stays attached while a builtin command is running",
   // the command is guaranteed to still be in flight when the detach is
   // attempted below.
   using dir = tempDir("shell-redirect-pin", { "pin.txt": "x" });
-  const buffer = new Uint8Array(new ArrayBuffer(1 << 16));
+  const buffer = createBuffer();
   const promise = $`ls ${String(dir)} > ${buffer}`.env(bunEnv).nothrow();
   // Calling .then() starts the interpreter synchronously, so the redirect slot
   // now holds the buffer while the directory-listing task is still pending.

@@ -848,24 +848,6 @@ impl JSValue {
             None
         }
     }
-    /// `as_array_buffer`, but pins the backing `JSC::ArrayBuffer` first so it
-    /// cannot be detached. The pin does not prevent collection.
-    ///
-    /// While pinned, a JS `transfer()`, `structuredClone(v, { transfer: [ab] })`
-    /// or `postMessage(v, [ab])` hands the destination a copy and leaves the
-    /// source attached rather than throwing. See `JSC__JSValue__pinArrayBuffer`
-    /// in bindings.cpp for why. Release the pin with `ArrayBuffer::unpin`.
-    pub fn as_pinned_arraybuffer(self, global: &JSGlobalObject) -> Option<ArrayBuffer> {
-        if !JSC__JSValue__pinArrayBuffer(self) {
-            return None;
-        }
-        let mut buffer = self.as_array_buffer(global);
-        match &mut buffer {
-            Some(buffer) => buffer.pinned = true,
-            None => self.unpin_array_buffer(),
-        }
-        buffer
-    }
     /// Generic downcast. Dispatches via [`JsClass::from_js`].
     #[inline]
     pub fn as_class_ref<T: JsClass>(&self) -> Option<WrapperGuard<'_, T>> {
@@ -2022,8 +2004,6 @@ unsafe extern "C" {
         global: &JSGlobalObject,
         out: &mut ArrayBuffer,
     ) -> bool;
-    /// False if there is nothing to pin.
-    safe fn JSC__JSValue__pinArrayBuffer(this: JSValue) -> bool;
     safe fn Bun__preferAsyncStackFromPromise(
         global: &JSGlobalObject,
         err: JSValue,

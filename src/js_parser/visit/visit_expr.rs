@@ -398,8 +398,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         };
 
                         if !matches!(macro_result.data, Data::ETemplate(..)) {
-                            *e = macro_result;
-                            p.visit_expr(e);
+                            *e = p.visit_macro_result(macro_result);
                             return;
                         }
                     }
@@ -449,7 +448,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         let start_error_count = self.log().msgs.len();
-        let Ok(mut result) = self.call_macro(macro_ref_data, call, callee, call.loc) else {
+        let Ok(result) = self.call_macro(macro_ref_data, call, callee, call.loc) else {
             if self.log().msgs.len() == start_error_count {
                 (self.log()).add_error(
                     Some(self.source),
@@ -462,8 +461,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if matches!(result.data, Data::ECall(..)) {
             return None;
         }
-        self.visit_expr(&mut result);
-        Some(result)
+        Some(self.visit_macro_result(result))
     }
 
     /// A macro that may not run logs an error and evaluates to `undefined`.
@@ -509,6 +507,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         };
         log.add_error(Some(self.source), loc, message);
         Ok(self.new_expr(E::Undefined {}, loc))
+    }
+
+    fn visit_macro_result(&mut self, mut result: Expr) -> Expr {
+        self.macro_result_loc = result.loc;
+        self.visit_expr(&mut result);
+        self.macro_result_loc = bun_ast::Loc::EMPTY;
+        result
     }
 
     /// No parentheses are added to a name there: libraries end the list at the first ")" of `fn.toString()`.
@@ -705,8 +710,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let expr = *e;
         let mut e_ = expr.data.e_index().expect("infallible: variant checked");
 
+        let features = &p.options.features;
+        let prefers_dot =
+            (features.minify_syntax || features.would_minify_syntax) && !features.is_library;
+
         // "a['b']" => "a.b"
-        if p.options.features.minify_syntax && !p.options.features.is_library {
+        if prefers_dot {
             if let Some(mut s) = e_.index.data.e_string() {
                 if !s.is_utf16() && s.is_identifier(p.arena) {
                     let dot = p.new_expr(
@@ -857,10 +866,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                         // "a['b' + '']" => "a.b"
                         // "enum A { B = 'b' }; a[A.B]" => "a.b"
-                        if p.options.features.minify_syntax
-                            && !p.options.features.is_library
-                            && s.is_identifier(p.arena)
-                        {
+                        if prefers_dot && s.is_identifier(p.arena) {
                             // Unlike esbuild, the linker binds such a use to the export, and a call would lose its "this"
                             let is_import_property_use = e_.optional_chain.is_none()
                                 && !used_as.is_callee()
@@ -982,7 +988,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // [x][0] -> x
         // ['a', 'b', 'c'][1] -> 'b'
         let array = target.data.as_e_array()?;
-        let item = *array.items.get(index)?;
+        let mut item = *array.items.get(index)?;
+        item.loc = item.loc.to_nullable().unwrap_or(loc);
         if array.items.len() > 1
             && ((array.items.iter()).any(|item| matches!(item.data, Data::ESpread(_)))
                 || !(array.items.iter().enumerate())
@@ -1278,7 +1285,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         && object.was_originally_macro
                     {
                         if let Some(obj) = e_.target.get(&e_.name) {
-                            *e = obj;
+                            e.data = obj.data;
                             return out;
                         }
                     }
@@ -1446,7 +1453,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
 
             if let Some(value) = &mut property.value {
-                let written = *value;
+                let written = value.without_counters();
                 p.propagate_name_of_key(property.key, value);
                 p.visit_expr_as(value, used_as.of_item());
                 if property.kind == G::PropertyKind::Normal {
@@ -1904,7 +1911,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         *e = p.transpose_require(first, &state);
                         return;
                     }
-                    Data::EIf(..) => {
+                    _ if matches!(first.without_counters().data, Data::EIf(..)) => {
                         // require(FOO  ? '123' : '456') => FOO ? require('123') : require('456')
                         // This makes static analysis later easier
                         if let Some(transposed) = p.maybe_transpose_if_require(first, &state) {
@@ -1961,7 +1968,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         *e = p.transpose_require_resolve_known_string(first, expr.loc);
                         return;
                     }
-                    Data::EIf(..) => {
+                    _ if matches!(first.without_counters().data, Data::EIf(..)) => {
                         // require.resolve(FOO  ? '123' : '456')
                         //  =>
                         // FOO ? require.resolve('123') : require.resolve('456')

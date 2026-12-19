@@ -359,7 +359,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
             self.visit_binding(decl.binding, None);
 
-            if let Some(mut val) = decl.value {
+            if let Some(counted) = decl.value {
+                let mut val = counted.without_counters();
                 let prev_require_to_convert_count = self.imports_to_convert_from_require.len();
                 let prev_macro_call_count = self.macro_call_count;
                 let orig_dead = self.is_control_flow_dead;
@@ -633,6 +634,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         },
                     },
                 );
+                if self.coverage_counters.is_some() {
+                    decl.value = decl.value.map(|it| counted.with_counted_value(it));
+                }
             } else if can_replace_exports {
                 if let BData::BIdentifier(id) = decl.binding.data {
                     let id_ref = id.r#ref;
@@ -704,7 +708,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     /// A default that is not a literal is ignored, because a macro could no longer be given the variable.
     fn value_or_default(value: Expr, default: Option<Expr>) -> Expr {
-        match (value.data, default) {
+        match (value.data, default.map(Expr::without_counters)) {
             (ExprData::EUndefined(_), Some(default))
                 if default.unwrap_inlined().is_primitive_literal()
                     && default.can_be_const_value() =>
@@ -1114,7 +1118,20 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn visit_counted_stmt(&mut self, stmts: &mut [Stmt], kind: StmtsKind) {
+        if let [_, body] = stmts {
+            *body = self.visit_single_stmt(*body, kind);
+        }
+    }
+
     pub(crate) fn visit_single_stmt(&mut self, stmt: Stmt, kind: StmtsKind) -> Stmt {
+        if let Some(counted) = stmt.as_counted() {
+            self.visit_counted_stmt(counted.stmts.slice_mut(), kind);
+            return stmt;
+        }
+
         if matches!(stmt.data, StmtData::SBlock(_)) {
             return self.visit_single_stmt_block(stmt, kind);
         }
@@ -1316,7 +1333,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 if let Some(mut value) = property.initializer {
                     let class_body = self.current_scope.visit_span[0];
                     self.field_init_class_bodies.push(class_body);
-                    let written = value;
+                    let written = value.without_counters();
                     self.propagate_name_of_key(property.key, &value);
                     match &mut lowering {
                         Some(lowering) => lowering.visit_initializer(self, property, &mut value),

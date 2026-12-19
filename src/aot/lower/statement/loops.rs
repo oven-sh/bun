@@ -58,7 +58,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             let ExprKind::Binary { op, left, .. } = hir[tested].kind else {
                 return None;
             };
-            if self.file.is_statically_resolved(tested) {
+            if self.file.is_statically_resolved(tested) || hir.holds_counter(tested) {
                 return None;
             }
             match op {

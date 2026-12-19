@@ -338,7 +338,7 @@ impl FileLowering<'_, '_, '_, '_> {
     ) -> Option<Constant> {
         let hir = self.hir;
         let decisions = self.decisions();
-        let folded = decisions.constant(hir, written);
+        let folded = decisions.constant_of_evaluated(hir, written);
         if folded != FoldedValue::Unknown
             && !decisions.is_constant_under_minify_syntax(hir, written)
         {

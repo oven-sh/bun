@@ -214,6 +214,8 @@ pub struct Decisions<'s> {
     folded_under_minify_syntax: NodeBits<'s>,
     goes_on_to_the_right: &'s [ExprId],
     stands_alone_in_bun_run: NodeBits<'s>,
+    hold_counters: NodeBits<'s>,
+    run_for_counters: NodeBits<'s>,
 }
 
 impl<'s> Decisions<'s> {
@@ -265,6 +267,17 @@ impl<'s> Decisions<'s> {
 
     #[inline(never)]
     pub fn constant(&self, hir: &File<'_>, expr: ExprId) -> FoldedValue {
+        match self.constant_of_evaluated(hir, expr) {
+            FoldedValue::Constant(constant) if self.run_for_counters.has(expr.idx()) => {
+                FoldedValue::ConstantOutsideDeadZone(constant)
+            }
+            value => value,
+        }
+    }
+
+    /// For a caller that does not put the answer in the place of `expr`.
+    #[inline]
+    pub fn constant_of_evaluated(&self, hir: &File<'_>, expr: ExprId) -> FoldedValue {
         let Some(node) = hir.exprs.get(expr.idx()) else {
             return FoldedValue::Unknown;
         };
@@ -379,7 +392,7 @@ impl<'s> Decisions<'s> {
 
     #[inline]
     pub fn is_data_literal(&self, expr: ExprId) -> bool {
-        self.data_literals.has(expr.idx())
+        self.data_literals.has(expr.idx()) && !self.run_for_counters.has(expr.idx())
     }
 
     #[inline]
@@ -460,6 +473,20 @@ impl<'s> Decisions<'s> {
             && self.specifiers == other.specifiers
     }
 
+    /// What holds a counter runs for it, as what reads a name runs for the check of its dead zone.
+    pub(crate) fn keep_counters(&mut self) {
+        self.run_for_counters = self.hold_counters;
+    }
+
+    /// See `constant_of_evaluated`.
+    #[inline]
+    pub fn for_evaluated(&self) -> Decisions<'s> {
+        Decisions {
+            run_for_counters: NodeBits::default(),
+            ..*self
+        }
+    }
+
     pub fn as_folded_by_bun_run(&self) -> Decisions<'s> {
         Decisions {
             dead_exprs: self.dead_exprs_in_bun_run,
@@ -493,7 +520,7 @@ impl<'s> Decisions<'s> {
 
     #[inline]
     pub fn reads_member(&self, expr: ExprId) -> bool {
-        self.member_reads.has(expr.idx())
+        self.member_reads.has(expr.idx()) && !self.run_for_counters.has(expr.idx())
     }
 }
 

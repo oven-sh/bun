@@ -1405,6 +1405,7 @@ pub trait OnSourceMapChunk {
         source: &bun_ast::Source,
         output: &mut MutableString,
         module_info: Option<&analyze_transpiled_module::ModuleInfo>,
+        coverage: Option<&bun_ast::coverage::PlacedInText>,
     ) -> crate::Result<()>;
 
     /// Only asked for with `Options::full_source_map`.
@@ -1420,6 +1421,7 @@ impl OnSourceMapChunk for core::cell::Cell<Option<SourceMap::Chunk>> {
         _: &bun_ast::Source,
         _: &mut MutableString,
         _: Option<&analyze_transpiled_module::ModuleInfo>,
+        _: Option<&bun_ast::coverage::PlacedInText>,
     ) -> crate::Result<()> {
         self.set(Some(chunk));
         Ok(())
@@ -1484,8 +1486,7 @@ pub struct Options<'a> {
     pub normalize: bool,
     /// Never print `</script`, so that the code can be put in an HTML file.
     pub inline_script: bool,
-    /// Marks the braces of object literals in the source map, see `mark_object_brace`.
-    pub code_coverage: bool,
+    pub coverage: Option<&'a mut bun_ast::coverage::PlacedInText>,
 
     pub inline_require_and_import_errors: bool,
     /// A bundler renamer named every symbol. Those renamers reserve `NaN`,
@@ -1575,7 +1576,7 @@ impl<'a> Default for Options<'a> {
             print_dce_annotations: true,
             normalize: false,
             inline_script: false,
-            code_coverage: false,
+            coverage: None,
             inline_require_and_import_errors: true,
             has_run_symbol_renamer: false,
             require_or_import_meta_source: None,
@@ -1731,6 +1732,7 @@ enum ClauseItemAs {
 pub(crate) mod __gated_printer {
     use super::*;
     use bun_ast::ImportRecordTag;
+    use bun_ast::coverage::{Event, Place};
     use js_ast::binding::{Binding, Data as BindingData};
     use js_ast::expr::{Data as ExprData, Expr};
     use js_ast::op::{Level, Op as OpInfo};
@@ -1873,6 +1875,12 @@ pub(crate) mod __gated_printer {
         fn binary_check_and_prepare(&mut self, v: &mut BinaryExpressionVisitor<'a>) -> bool {
             let e = v.e;
 
+            if e.op == Op::Code::BinComma && e.left.as_count().is_some() {
+                let (data, loc) = (ExprData::EBinary(e), bun_ast::Loc::EMPTY);
+                self.print_counted(Expr { data, loc }, v.level, v.flags);
+                return false;
+            }
+
             let entry: &'static OpInfo = Op::TABLE.get_ptr_const(e.op);
             let e_level = entry.level;
             v.entry = entry;
@@ -1907,12 +1915,12 @@ pub(crate) mod __gated_printer {
             match e.op {
                 // "??" can't directly contain "||" or "&&" without being wrapped in parentheses
                 Op::Code::BinNullishCoalescing => {
-                    if let ExprData::EBinary(left) = &e.left.data {
+                    if let ExprData::EBinary(left) = &e.left.without_counters().data {
                         if matches!(left.op, Op::Code::BinLogicalAnd | Op::Code::BinLogicalOr) {
                             v.left_level = Level::Prefix;
                         }
                     }
-                    if let ExprData::EBinary(right) = &e.right.data {
+                    if let ExprData::EBinary(right) = &e.right.without_counters().data {
                         if matches!(right.op, Op::Code::BinLogicalAnd | Op::Code::BinLogicalOr) {
                             v.right_level = Level::Prefix;
                         }
@@ -2271,6 +2279,7 @@ pub(crate) mod __gated_printer {
         }
 
         pub(crate) fn print_body(&mut self, stmt: Stmt) {
+            let stmt = self.print_counters_of_body(stmt);
             match &stmt.data {
                 StmtData::SBlock(block) => {
                     self.print_space();
@@ -2305,7 +2314,9 @@ pub(crate) mod __gated_printer {
         ) {
             self.add_source_mapping(loc);
             self.print(b"{");
-            if !stmts.is_empty() {
+            if stmts.iter().all(|it| it.as_count().is_some()) {
+                self.print_counters_in(stmts, Event::Reached);
+            } else {
                 self.print_newline();
                 self.indent();
                 self.print_block_body(stmts);
@@ -2347,8 +2358,9 @@ pub(crate) mod __gated_printer {
 
             // A `using` or `await using` declaration admits only identifier
             // bindings, never a binding pattern.
-            let allow_destructuring =
-                bun_core::FeatureFlags::SAME_TARGET_BECOMES_DESTRUCTURING && !kind.is_using();
+            let allow_destructuring = bun_core::FeatureFlags::SAME_TARGET_BECOMES_DESTRUCTURING
+                && !kind.is_using()
+                && self.options.coverage.is_none();
 
             let mut needs_comma = false;
             'decls: while !decls.is_empty() {
@@ -2572,12 +2584,60 @@ pub(crate) mod __gated_printer {
                 .add_source_mapping(location, self.writer.slice());
         }
 
-        #[inline]
-        pub(crate) fn mark_object_brace(&mut self) {
-            if !self.generate_source_map || !self.options.code_coverage {
-                return;
+        #[cold]
+        #[inline(never)]
+        fn print_counter(&mut self, counter: u32, event: Event, distance: u32) {
+            if let Some(coverage) = &mut self.options.coverage {
+                let offset = self.writer.written() as u32 + distance;
+                coverage.places.push(Place::new(offset, event, counter));
             }
-            self.source_map_builder.mark_object_brace();
+        }
+
+        #[cold]
+        #[inline(never)]
+        fn print_counters_in(&mut self, stmts: &[Stmt], event: Event) {
+            for counter in stmts.iter().map_while(Stmt::as_count) {
+                self.print_counter(counter, event, 0);
+            }
+        }
+
+        /// What is left to print.
+        #[inline(always)]
+        fn print_counters_of_body(&mut self, body: Stmt) -> Stmt {
+            if self.options.coverage.is_none() {
+                return body;
+            }
+            self.print_counters_in(body.counters(), Event::Reached);
+            body.without_counters().unwrap_or_else(Stmt::empty)
+        }
+
+        /// Up to `Level::LogicalAnd`, an AssignmentExpression or the right operand of `&&`, `||` or `??` starts here.
+        #[cold]
+        #[inline(never)]
+        fn print_counted(&mut self, mut e: Expr, level: Level, flags: ExprFlagSet) {
+            let value = e.without_counters();
+            let is_inside = level.gt(Level::LogicalAnd);
+            let wrap = is_inside
+                && match value.data {
+                    ExprData::EBinary(it) => level.lt(Op::TABLE.get_ptr_const(it.op).level),
+                    ExprData::EIf(_) => false,
+                    _ => true,
+                };
+            if wrap {
+                self.print(b"(0,");
+            }
+            while let Some(counted) = e.as_counted() {
+                if let Some(counter) = counted.left.as_count() {
+                    self.print_counter(counter, Event::Reached, (is_inside && !wrap).into());
+                }
+                e = counted.right;
+            }
+            if wrap {
+                self.print_expr(value, Level::Comma, ExprFlag::none());
+                self.print(b")");
+            } else {
+                self.print_expr(value, level, flags);
+            }
         }
 
         #[inline]
@@ -3895,6 +3955,10 @@ pub(crate) mod __gated_printer {
                     }
                 }
                 ExprData::ESpecial(special) => match special {
+                    E::Special::Count(counter) => {
+                        self.print_counter(*counter, Event::Reached, 1);
+                        self.print(b"(0)");
+                    }
                     E::Special::ModuleExports => {
                         self.print_space_before_identifier();
                         self.add_source_mapping(expr.loc);
@@ -4222,7 +4286,7 @@ pub(crate) mod __gated_printer {
                             && let Some(inlined) =
                                 self.try_to_get_imported_enum_value(e.target, &e.name)
                         {
-                            self.print_inlined_enum(inlined, &e.name, level);
+                            self.print_inlined_enum(inlined, &e.name, level, expr.loc);
                             return;
                         }
                         if e.is_import_property_use
@@ -4286,7 +4350,7 @@ pub(crate) mod __gated_printer {
                                 if let Some(value) =
                                     self.try_to_get_imported_enum_value(e.target, str.slice8())
                                 {
-                                    self.print_inlined_enum(value, str.slice8(), level);
+                                    self.print_inlined_enum(value, str.slice8(), level, expr.loc);
                                     return;
                                 }
                             }
@@ -4550,7 +4614,6 @@ pub(crate) mod __gated_printer {
                         self.print(b"$Bun_lazy(");
                     }
                     self.add_source_mapping(expr.loc);
-                    self.mark_object_brace();
                     self.print(b"{");
                     if !props.is_empty() {
                         if !e.is_single_line || self.dialect == Dialect::Json {
@@ -4588,7 +4651,6 @@ pub(crate) mod __gated_printer {
                     }
                     if e.close_brace_loc.start > expr.loc.start {
                         self.add_source_mapping(e.close_brace_loc);
-                        self.mark_object_brace();
                     }
                     self.print(b"}");
                     if is_lazy {
@@ -6415,11 +6477,12 @@ pub(crate) mod __gated_printer {
                     self.print_space_before_identifier();
                     self.add_source_mapping(stmt.loc);
                     self.print(b"do");
-                    match s.body.data {
+                    let body = self.print_counters_of_body(s.body);
+                    match body.data {
                         StmtData::SBlock(block) => {
                             self.print_space();
                             self.print_block(
-                                s.body.loc,
+                                body.loc,
                                 slice_of(block.stmts),
                                 Some(block.close_brace_loc),
                             );
@@ -6428,7 +6491,7 @@ pub(crate) mod __gated_printer {
                         _ => {
                             self.print_newline();
                             self.indent();
-                            self.print_stmt(s.body);
+                            self.print_stmt(body);
                             self.print_semicolon_if_needed();
                             self.unindent();
                             self.print_indent();
@@ -6604,7 +6667,11 @@ pub(crate) mod __gated_printer {
                         }
 
                         self.print(b":");
-                        let c_body = slice_of(c.body);
+                        let mut c_body = slice_of(c.body);
+                        if self.options.coverage.is_some() {
+                            self.print_counters_in(c_body, Event::Reached);
+                            c_body = &c_body[c_body.iter().map_while(Stmt::as_count).count()..];
+                        }
                         if c_body.len() == 1 {
                             if let StmtData::SBlock(block) = &c_body[0].data {
                                 self.print_space();
@@ -6873,6 +6940,10 @@ pub(crate) mod __gated_printer {
                     self.print_semicolon_after_statement();
                 }
                 StmtData::SExpr(s) => {
+                    if let Some(counter) = s.value.as_count() {
+                        self.print_counter(counter, Event::Reached, 0);
+                        return;
+                    }
                     if !self.options.minify_whitespace && self.options.indent.count > 0 {
                         self.print_indent();
                     }
@@ -7035,41 +7106,44 @@ pub(crate) mod __gated_printer {
 
             self.print_space_before_identifier();
             self.add_source_mapping(loc);
+            let mut no = s.no;
+            if self.options.coverage.is_some()
+                && let Some(counters) = no.take_if(|it| it.without_counters().is_none())
+            {
+                self.print_counters_in(counters.counters(), Event::Skipped);
+            }
             self.print(b"if");
             self.print_space();
             self.print(b"(");
             self.print_expr(s.test, Level::Lowest, ExprFlag::none());
             self.print(b")");
 
-            match &s.yes.data {
+            let yes = self.print_counters_of_body(s.yes);
+            match &yes.data {
                 StmtData::SBlock(block) => {
                     self.print_space();
-                    self.print_block(
-                        s.yes.loc,
-                        slice_of(block.stmts),
-                        Some(block.close_brace_loc),
-                    );
-                    if s.no.is_some() {
+                    self.print_block(yes.loc, slice_of(block.stmts), Some(block.close_brace_loc));
+                    if no.is_some() {
                         self.print_space();
                     } else {
                         self.print_newline();
                     }
                 }
                 _ => {
-                    if Self::wrap_to_avoid_ambiguous_else(&s.yes.data) {
+                    if Self::wrap_to_avoid_ambiguous_else(yes) {
                         self.print_space();
                         self.print(b"{");
                         self.print_newline();
 
                         self.indent();
-                        self.print_stmt(s.yes);
+                        self.print_stmt(yes);
                         self.unindent();
                         self.needs_semicolon = false;
 
                         self.print_indent();
                         self.print(b"}");
 
-                        if s.no.is_some() {
+                        if no.is_some() {
                             self.print_space();
                         } else {
                             self.print_newline();
@@ -7077,21 +7151,22 @@ pub(crate) mod __gated_printer {
                     } else {
                         self.print_newline();
                         self.indent();
-                        self.print_stmt(s.yes);
+                        self.print_stmt(yes);
                         self.unindent();
 
-                        if s.no.is_some() {
+                        if no.is_some() {
                             self.print_indent();
                         }
                     }
                 }
             }
 
-            if let Some(no_block) = &s.no {
+            if let Some(no_block) = no {
                 self.print_semicolon_if_needed();
                 self.print_space_before_identifier();
                 self.add_source_mapping(s.else_loc.to_nullable().unwrap_or(no_block.loc));
                 self.print(b"else");
+                let no_block = &self.print_counters_of_body(no_block);
 
                 match &no_block.data {
                     StmtData::SBlock(block) => {
@@ -7114,23 +7189,19 @@ pub(crate) mod __gated_printer {
             }
         }
 
-        pub(crate) fn wrap_to_avoid_ambiguous_else(s_: &StmtData) -> bool {
-            let mut s = s_;
+        pub(crate) fn wrap_to_avoid_ambiguous_else(mut s: Stmt) -> bool {
             loop {
-                match s {
-                    StmtData::SIf(index) => {
-                        if let Some(no) = &index.no {
-                            s = &no.data;
-                        } else {
-                            return true;
-                        }
-                    }
-                    StmtData::SFor(current) => s = &current.body.data,
-                    StmtData::SForIn(current) => s = &current.body.data,
-                    StmtData::SForOf(current) => s = &current.body.data,
-                    StmtData::SWhile(current) => s = &current.body.data,
-                    StmtData::SWith(current) => s = &current.body.data,
-                    StmtData::SLabel(current) => s = &current.stmt.data,
+                s = match s.without_counters().unwrap_or(s).data {
+                    StmtData::SIf(index) => match index.no.and_then(Stmt::without_counters) {
+                        Some(no) => no,
+                        None => return true,
+                    },
+                    StmtData::SFor(current) => current.body,
+                    StmtData::SForIn(current) => current.body,
+                    StmtData::SForOf(current) => current.body,
+                    StmtData::SWhile(current) => current.body,
+                    StmtData::SWith(current) => current.body,
+                    StmtData::SLabel(current) => current.stmt,
                     _ => return false,
                 }
             }
@@ -7296,7 +7367,9 @@ pub(crate) mod __gated_printer {
             inlined: js_ast::InlinedEnumValueDecoded,
             comment: &[u8],
             level: Level,
+            loc: bun_ast::Loc,
         ) {
+            self.add_source_mapping(loc);
             match inlined {
                 js_ast::InlinedEnumValueDecoded::Number(num) => self.print_number(num, level),
                 // TODO: extract printString
@@ -8408,6 +8481,10 @@ pub fn print_ast<'a>(
         module_info.finalize();
     }
 
+    if let Some(coverage) = &mut printer.options.coverage {
+        coverage.move_to_tokens(printer.writer.slice());
+    }
+
     if generate_source_map {
         if let Some(handler) = &printer.options.source_map_handler {
             // WriterTrait exposes the written buffer via `slice()`.
@@ -8419,6 +8496,7 @@ pub fn print_ast<'a>(
                 source,
                 &mut printer.writer.ctx.buffer,
                 printer.module_info.as_deref(),
+                printer.options.coverage.as_deref(),
             )?;
         }
     }

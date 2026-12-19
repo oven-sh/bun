@@ -228,7 +228,7 @@ impl<'a> CallReader<'a, '_> {
 
     fn find_constant(&self, expression: ExprId) -> Option<Constant> {
         let expression = self.hir.skip_type_assertions(expression);
-        match self.analysis.decisions.constant(self.hir, expression) {
+        match (self.analysis.decisions).constant_of_evaluated(self.hir, expression) {
             FoldedValue::Constant(constant) => Some(constant),
             FoldedValue::ConstantOutsideDeadZone(_) | FoldedValue::Unknown => None,
         }
@@ -366,8 +366,8 @@ impl<'a> CallReader<'a, '_> {
             return None;
         }
         let name = self.find_plain_name(key)?;
-        let decisions = &self.analysis.decisions;
-        let written = WrittenDescriptor::read(self.hir, decisions, descriptor)?;
+        let decisions = self.analysis.decisions.for_evaluated();
+        let written = WrittenDescriptor::read(self.hir, &decisions, descriptor)?;
         match written.part {
             DescribedPart::Accessor {
                 getter: Some(getter),

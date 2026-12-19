@@ -440,8 +440,8 @@ describe("bytecode cache portability", () => {
     expectOutputs(outputs);
   });
 
-  // Last moved on every platform at once by the bundler, which passes a bare function to `__commonJS` and `__esm`: the
-  // `js` and the bytecode of the bundles that wrap a module.
+  // Last moved on every platform at once by a new instruction of JavaScriptCore (op_count_coverage): every opcode behind
+  // it in the list has another number. Every hash of bytecode, and no size.
   function expectOutputs(outputs: Record<string, unknown>) {
     expect(
       outputs,
@@ -450,7 +450,7 @@ describe("bytecode cache portability", () => {
       {
         "builtin corpus": {
           "bytes": 4744,
-          "sha256": "82b07ffc7a5874206a37411c67045b605056db16aca42692885b688f7c6c06c1",
+          "sha256": "95be536c3fb4ce0cc598cc10ae1d2e1e4ef49c21493dc4798ae55ad551eeb83d",
         },
         "builtin corpus strings": {
           "bytes": 1044,
@@ -460,149 +460,149 @@ describe("bytecode cache portability", () => {
           "js": "6127a6bdc29cf2ae7ff6e8aa21221d3b85a1d8ac603f8e95c6d6d11fc05ac786",
           "jsc": {
             "bytes": 1725360,
-            "sha256": "dc4333e6374410a7837f23f07c41e99e84075e4a75a72d63f90a8ce9e1b81eec",
+            "sha256": "5ef0495dee8d02388b284300fbb8eaffe2b2b09e5efc3463eec29a7e9b61b78a",
           },
         },
         "bun build --bytecode --minify features.js": {
           "js": "54215b4dab8fa07ac92e10166af03ed082cd3f74c1e53325973b30455af1b8da",
           "jsc": {
             "bytes": 41304,
-            "sha256": "7794d32a98058afc72990cc6d2ef7b415d09d244eaaa9b49e3fb0e056af94d0b",
+            "sha256": "ae9c8e74a09358b55ad96c0a9ed19302d85f69ed0f1b6641410208b6cb24d990",
           },
         },
         "bun build --bytecode --minify records.js": {
           "js": "6a54da95a1cfb9cad179d3e19c9ed5f41844e5f08d6332f949d8e79640d5fa07",
           "jsc": {
             "bytes": 78096,
-            "sha256": "f29ff53aeee31d741ceece98823d2213391bb92e4768d5a3baa22f171bb91cdf",
+            "sha256": "a56a1d8f5907330577e1cb419f74022d0c8f6f7e5dfd892f84132fba715d14db",
           },
         },
         "bun build --bytecode acorn/dist/acorn.mjs": {
           "js": "b2f4f79f111709ad69273585341b56aea68c254c3f125b96273ba225446e363e",
           "jsc": {
             "bytes": 236216,
-            "sha256": "15f4d344ba002649c283de90f13da9ae29af963795e46002fe59db1f54c35c7f",
+            "sha256": "33e6f6862a076524283e2cbb869201908803f640108f24379688cc650c273758",
           },
         },
         "bun build --bytecode all.js": {
           "js": "3fd14cb8a974dc1337986df74012a93f2fdaf6dedc9735591aaa51f243ab9b88",
           "jsc": {
             "bytes": 1869656,
-            "sha256": "d7a93d7a99a45c1c3d8f582b77d0fc7305b2c9ba6ca9764795e4bb2fbceccef0",
+            "sha256": "c41f7789b4377805e4cd750eefb50add8f72f15ad0dee087e610b010b62e834f",
           },
         },
         "bun build --bytecode big.js": {
           "js": "df5367354d3dbd2b81114585fb2a21d058910c869ece4404ef015c0efaf5c689",
           "jsc": {
             "bytes": 146384,
-            "sha256": "6bcbf10dcd1c7dcad85fe29b4875c6338df2b9f23a4582c27979f7ac7238280c",
+            "sha256": "acb4d9bf39eb16390f61a9063547b9622e2ae861afbe708519960e36c20c4551",
           },
         },
         "bun build --bytecode features.js": {
           "js": "858d66db317f680c47ed1772acb6bbfb2d6db1e5a11d66b73f285f810e393fa9",
           "jsc": {
             "bytes": 43192,
-            "sha256": "9224e624dd257b0d318345cd518156d38ca94e0f7310ffbb8e7fd461087e5089",
+            "sha256": "4b806b81647188bf67e27547204f63f19828fa7e9610e6b20f8b8f1cc04512bf",
           },
         },
         "bun build --bytecode happy-dom/lib/index.js": {
           "js": "719c591e7a84c3b3edcd86d1c96f5c946ea5fb68621b7b2a1a82055577b7e620",
           "jsc": {
             "bytes": 2207280,
-            "sha256": "90d8f2ffe13b42e5e7943d32dccd6e555e93703e78fa9da4ebfbff5877f0cbfd",
+            "sha256": "2058993a636aa92abf1e859349dc0efc555f4aae9a358dd56cdd35933c3a0aa5",
           },
         },
         "bun build --bytecode immutable/dist/immutable.es.js": {
           "js": "c569e7268d977222d0ed9c379749dc1fd86a058c738def01b0c8d2517aced510",
           "jsc": {
             "bytes": 238600,
-            "sha256": "3a81af7ff84169c4c154bf51f53b253556859e2ae3035f459a9d8b3a47bc9a1d",
+            "sha256": "9d428e0c80ca8befd758872322a9776b0cbc33089c4d1c61f38bdb7381e0f4ee",
           },
         },
         "bun build --bytecode libraries.js": {
           "js": "0253a5c6257de3564f8385864fe2f3bcd664bd186fb9d545b493c3ead2294295",
           "jsc": {
             "bytes": 20932488,
-            "sha256": "3db63ea89c1c41cef036b919a55b5acb0406a9ca013903d793d7d924d8dd4717",
+            "sha256": "a48bb20c517ca6320322a7b4fc7ec31a601b1b475187f95bab5163fb6f309164",
           },
         },
         "bun build --bytecode lodash/lodash.js": {
           "js": "e5c9b71bffb639e273ad82b0e8c4804c6dc5d9f79ebf63fa3be9ecbf4d2a734f",
           "jsc": {
             "bytes": 303280,
-            "sha256": "9085ddf270dfae41be6b547ff74a84d3dd3c119d0973275995a27b16acb34679",
+            "sha256": "080f8d014f7ed13b70bb25b9a7ff3b0da3b0391aa74287b5db3db0c99473b381",
           },
         },
         "bun build --bytecode react-dom/cjs/react-dom.development.js": {
           "js": "17b4df4e96cb4ebb2f393bedd0561c79b2cb50b4c855a7d26dd5d6346c894718",
           "jsc": {
             "bytes": 827080,
-            "sha256": "07412f0ec1b87b58148252751e8a93e3c719d9a112ad3b3dce171346d9a28748",
+            "sha256": "9d1b62ef87bd0cbd7a9333c39d5d3ed1a8ac7cd5333f3158031adaa053c8c5c6",
           },
         },
         "bun build --bytecode records.js": {
           "js": "6eeca8b5faabbd73967a595e32d09d6d8608de839da65beb8fa5c77113c92472",
           "jsc": {
             "bytes": 80872,
-            "sha256": "bb18e9642a2a72bcb161f35f78ee43666f84a2c00741ba1fead208cf349be321",
+            "sha256": "2981ce970c8abbb708b8e2c0198a593573999127c61a4888ea26aef27b27dade",
           },
         },
         "bun build --bytecode shapes.js": {
           "js": "4b12fb6c1b4bfeb6c21975b113b7332a893ac03555869accc5e42055cbb0c7f4",
           "jsc": {
             "bytes": 214024,
-            "sha256": "a114ea5363d3a08489cb5a64f11ccacdf60580b4b1a28f6cd35735f884f505a8",
+            "sha256": "f7b36319f15e60714e292a61797e4c59c6092930edf71cdd41b2f9002a645b39",
           },
         },
         "bun build --bytecode svelte/compiler/index.js": {
           "js": "13a72d109260dd6a6a473644f13bd7fe148dffdc92af6d394cb99b3946f61b1c",
           "jsc": {
             "bytes": 1817992,
-            "sha256": "27a549caa5c04e2c66aafa4c610890fff85383cb188137850952c281d1fef230",
+            "sha256": "b909cd81aa728873894c312b02ae580977be65cb64db7690c261c70747213c13",
           },
         },
         "bun build --bytecode undici/index.js": {
           "js": "88f7d141b479025e4d4293690d2fc35ecba980ddd82140851c3bfffef5a6f159",
           "jsc": {
             "bytes": 846552,
-            "sha256": "6d122044f6c2f3b7afd21fc4bdb3b5b15e9e831bec4e9344f8415adab014d77a",
+            "sha256": "a4318aaf8e490178a3d2a03113170f3af522c9f55fa3d02300b8d8124dc0ab7b",
           },
         },
         "vm.Script big.js": {
           "bytes": 169496,
-          "sha256": "d441acdaf7f4fcad1af6656677b1acad8db5d723ed09f3ac6dc3fded369a8401",
+          "sha256": "1116b8129c038259fb443330e562d946555962e4aecc7d7c4a5482ae0ad23e3e",
         },
         "vm.Script features.js": {
           "bytes": 44048,
-          "sha256": "271e11a9ed31e96370a7ad71ef3f1b74ee0ac05dca6ad14d853618b0e91f3a4c",
+          "sha256": "23b94d1b63b34d59669583f4ab8e40cde6e6337489b2959c7c84d3432662646e",
         },
         "vm.Script lodash.js": {
           "bytes": 342600,
-          "sha256": "35d5008c9d442e0c409fecc146d14f652622943c22d8e44a023d8731506c0be1",
+          "sha256": "3b5dbe71d3389c6b3c76fe9a2e7255b1f12df18efe144861abcaa88d0b1fccc7",
         },
         "vm.Script records.js": {
           "bytes": 83648,
-          "sha256": "6a672e594e2eccc902d7572b9f2245004d1c4fb67b9615231af4d20a96e81819",
+          "sha256": "77f7df0bb91be0f698fb54f4468840c7de2fa4e9df9d6c718c337a71a0842397",
         },
         "vm.Script shapes.js": {
           "bytes": 257336,
-          "sha256": "f69648237e0f1cb458eec2d316fbcbdb6edb2b866ebed7d9d8f85203afedf76e",
+          "sha256": "96a6f6adc1b49254fe34a20e8d001b44f444376df9f022ffe948301f72d71b64",
         },
         "vm.Script source-forms.js": {
           "bytes": 4712,
-          "sha256": "a7cf73e0280dd091c9e26ad8f026e5028cf430810a77d8df18fa93c0cb93d0fd",
+          "sha256": "2be40d3cdcca639f56a9952f69412beecca97b52886d04092a830a803cd51347",
         },
         "vm.Script typescript.js": {
           "bytes": 11315712,
-          "sha256": "4bcf99062d1da5948faf8ead75aac21cc21edb0f4524292dba8a88f7178a8dfc",
+          "sha256": "f3cdb13bcaaa9321fdb43e8c78598b7b23f3c295136c803ffe589c4a687a55da",
         },
         "vm.SourceTextModule acorn.mjs": {
           "bytes": 255184,
-          "sha256": "b5d47c09354bc1ee7eac69b473524780dba4c4050173069d4e0c57f7bd855c16",
+          "sha256": "dc3860103889f3cfe2e8818417becfe0601068011d8249838f966572f1175874",
         },
         "vm.SourceTextModule module.js": {
           "bytes": 8360,
-          "sha256": "ebeaf270437cc3dfde658b5593eafd99a484a2abb75cc02ab112448789b388fb",
+          "sha256": "b3e99949ffd4337a94c516f66883fedc8405f0e1fc518675a1c2c224a58d01e4",
         },
       }
     `);

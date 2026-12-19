@@ -235,8 +235,10 @@ pub mod Runtime {
         /// This comment must never be used manually.
         pub dont_bundle_twice: bool,
 
-        /// Only hashed: `js_printer::Options::code_coverage` changes the source map that is cached.
-        pub code_coverage: bool,
+        /// See `count_coverage`.
+        pub code_coverage: Option<bun_ast::coverage::AddCounters>,
+        /// If it were not for `code_coverage`.
+        pub would_minify_syntax: bool,
 
         /// This is a list of packages which even when require() is used, we will
         /// instead convert to ESM import statements.
@@ -323,7 +325,8 @@ pub mod Runtime {
                 trim_unused_imports: false,
                 auto_polyfill_require: false,
                 dont_bundle_twice: false,
-                code_coverage: false,
+                code_coverage: None,
+                would_minify_syntax: false,
                 unwrap_commonjs_packages: &[],
                 commonjs_at_runtime: false,
                 lists_loads: false,
@@ -365,25 +368,31 @@ pub mod Runtime {
             Some(Box::new(set))
         }
 
+        /// The tree gets the counters of `bun test --coverage`, and keeps its shape.
+        pub fn count_coverage(&mut self, add_counters: bun_ast::coverage::AddCounters) {
+            self.code_coverage = Some(add_counters);
+            self.would_minify_syntax = core::mem::take(&mut self.minify_syntax);
+            self.dead_code_elimination = false;
+        }
+
         // The hashed field list is maintained by hand — keep it in sync with
         // the feature fields that affect transpiled output.
         //
         // Takes `Wyhash` (NOT `Wyhash11`).
         pub(crate) fn hash_for_runtime_transpiler(&self, hasher: &mut Wyhash) {
-            let bools: [bool; 19] = [
+            let bools: [bool; 18] = [
                 self.top_level_await,
                 self.auto_import_jsx,
                 self.allow_runtime,
                 self.inlining,
                 self.commonjs_named_exports,
-                self.minify_syntax,
+                self.minify_syntax || self.would_minify_syntax,
                 self.minify_identifiers,
                 self.minify_keep_names,
                 self.dead_code_elimination,
                 self.set_breakpoint_on_first_line,
                 self.trim_unused_imports,
                 self.dont_bundle_twice,
-                self.code_coverage,
                 self.commonjs_at_runtime,
                 self.emit_decorator_metadata,
                 self.standard_decorators,
@@ -400,6 +409,11 @@ pub mod Runtime {
             // `P::runs_imports_in_turn` depends on both, even when `P::uses_test_api` is false. Other files hash nothing extra.
             if self.test_role == TestRunRole::EntryPoint {
                 hasher.update(&[b'e', u8::from(self.vitest_globals)]);
+            }
+
+            // Another build may number the counters in another way.
+            if self.code_coverage.is_some() {
+                hasher.update(bun_core::Global::package_json_version_with_revision.as_bytes());
             }
 
             if self.lists_loads {

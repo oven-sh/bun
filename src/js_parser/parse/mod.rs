@@ -10,6 +10,7 @@ pub(crate) mod parse_stmt;
 pub mod parse_suffix;
 pub(crate) mod parse_typescript;
 pub(crate) mod reassignments;
+pub mod spans;
 
 use bun_collections::VecExt;
 
@@ -74,7 +75,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             return Err(crate::Error::StackOverflow);
         }
 
-        if self.lexer.has_pure_comment_before || self.lexer.has_no_side_effects_comment_before {
+        if self.lexer.has_pure_comment_before
+            || self.lexer.has_no_side_effects_comment_before
+            || self.spans.is_some()
+        {
             return self.parse_annotated_expr(level, errors, flags, expr);
         }
         *expr = self.parse_prefix(level, errors.as_deref_mut(), flags)?;
@@ -102,7 +106,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let had_pure_comment_before =
             self.lexer.has_pure_comment_before && !self.options.ignore_dce_annotations;
         let had_no_side_effects_comment_before = self.lexer.has_no_side_effects_comment_before;
+        let start = self.lexer.loc();
         *expr = self.parse_prefix(level, errors.as_deref_mut(), flags)?;
+        let rest = self.lexer.loc();
         // `errors` is reborrowed via as_deref_mut for each call site.
 
         if had_no_side_effects_comment_before {
@@ -128,6 +134,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         self.parse_suffix(expr, level, errors, flags)?;
+        self.save_span_of_operand(expr.loc, start, rest);
         Ok(())
     }
 
@@ -146,13 +153,17 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     }
 
     #[cold]
-    pub(crate) fn parse_stmt_after_no_side_effects_comment(
+    pub(crate) fn parse_annotated_stmt(
         &mut self,
         opts: &mut ParseStatementOptions<'a>,
     ) -> Result<Stmt, Error> {
-        self.lexer.has_no_side_effects_comment_before = false;
-        let stmt = self.parse_stmt(opts)?;
-        self.attach_no_side_effects_comment_to_stmt(stmt);
+        let had_comment = core::mem::take(&mut self.lexer.has_no_side_effects_comment_before);
+        let start = self.lexer.loc();
+        let stmt = self.parse_stmt_by_token(opts)?;
+        if had_comment {
+            self.attach_no_side_effects_comment_to_stmt(stmt);
+        }
+        self.save_span_of_item(stmt.loc, start);
         Ok(stmt)
     }
 
@@ -390,16 +401,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             {
                 let property = properties.push_mut(property);
                 if let Some(starts) = &mut p.starts_for_parse_only {
-                    let named_at = match property.class_static_block_ref() {
-                        Some(block) => Some(block.loc),
-                        None => property.key.map(|key| key.loc),
-                    };
-                    if let Some(named_at) = named_at {
-                        starts
-                            .class_elements
-                            .insert(named_at.start, first_decorator_loc.start);
-                    }
+                    (starts.class_elements)
+                        .insert(property.loc_in_class().start, first_decorator_loc.start);
                 }
+                p.save_span_of_item(property.loc_in_class(), first_decorator_loc);
                 if property.flags.contains(Flags::Property::IsMethod)
                     && property
                         .flags
@@ -1645,6 +1650,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let is_prologue = core::mem::take(&mut opts.allow_directive_prologue);
         // `keep_directives` keeps the string that starts any list of statements, as it is written.
         let mut is_directive_prologue = is_prologue || p.options.keep_directives;
+        let first = p.lexer.loc();
 
         loop {
             for comment in p.lexer.comments_to_preserve_before.iter() {
@@ -1717,6 +1723,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
         }
 
+        p.save_span_of_list(first);
         Ok(stmts)
     }
 

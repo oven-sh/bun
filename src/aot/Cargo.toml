@@ -32,6 +32,7 @@ bun_resolve_builtins.workspace = true
 bun_opaque.workspace = true
 bun_options_types.workspace = true
 bun_removable_features.workspace = true
+bun_code_coverage.workspace = true
 bun_collections.workspace = true
 bun_core.workspace = true
 bun_ast.workspace = true

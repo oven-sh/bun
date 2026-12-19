@@ -153,7 +153,7 @@ impl FileLowering<'_, '_, '_, '_> {
         arguments: IdList<ExprId>,
     ) -> Option<(Binding, Atom)> {
         let (hir, bound) = (self.hir, self.bound);
-        let text = expression::find_constant(self, hir.ids(arguments).next()?)?;
+        let text = expression::find_constant_of_evaluated(self, hir.ids(arguments).next()?)?;
         let Constant::String(name) = text else {
             return None;
         };

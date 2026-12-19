@@ -213,7 +213,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         match chain {
             Chain::Start => {
                 let exit = exit.expect("an optional link has the exit of its chain");
-                self.branch_if_expression_nullish(object, base, exit)
+                self.branch_if_nullish(base, exit)
             }
             Chain::No | Chain::Continue => base,
         }

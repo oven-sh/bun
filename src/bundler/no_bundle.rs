@@ -38,6 +38,7 @@ impl bun_js_printer::OnSourceMapChunk for FileInfo {
         _: &Source,
         _: &mut MutableString,
         _: Option<&crate::analyze_transpiled_module::ModuleInfo>,
+        _: Option<&bun_ast::coverage::PlacedInText>,
     ) -> bun_js_printer::Result<()> {
         self.source_map_chunk
             .set(Some(chunk).filter(|chunk| !chunk.should_ignore));

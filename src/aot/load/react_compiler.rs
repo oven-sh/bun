@@ -25,6 +25,7 @@ pub(crate) use self::module_items::POSITION;
 use self::names_bound_again::find_name_bound_elsewhere;
 use self::writer::{TreeWriter, UnsupportedNode};
 use crate::diagnostics::LoadMessages;
+use crate::load::counted_places::{CountedFile, CountedNode};
 use crate::load::is_in_node_modules;
 use crate::load::source_provider::{ComponentFile, ModuleName, SourceProvider};
 use crate::load::sources::{ParsedSource, SourceKind};
@@ -102,8 +103,8 @@ impl<'a> ReactCompiler<'a> {
                 path: provider_path,
             },
         };
-        let compiled_tree = self.compile_components(arena, atoms, request, module, source.loader);
-        let Some(compiled_tree) = compiled_tree else {
+        let compiled_tree = self.compile_components(arena, atoms, request, module, source);
+        let Some((compiled_tree, counters)) = compiled_tree else {
             return TreeChange::Unchanged;
         };
         if self.binds_names_again
@@ -115,6 +116,9 @@ impl<'a> ReactCompiler<'a> {
             self.report_name_bound_elsewhere(atoms.bytes(name), line, request.path);
         }
         *request.hir = compiled_tree;
+        if let Some(counted) = &mut source.counted {
+            counted.move_counters(&counters, request.hir);
+        }
         source.has_compiled_components = true;
         TreeChange::Changed
     }
@@ -129,8 +133,8 @@ impl<'a> ReactCompiler<'a> {
         atoms: &Interner<'s>,
         request: &EarlyTransformRequest<'_, 's>,
         module: ModuleName<'_>,
-        loader: Loader,
-    ) -> Option<hir::File<'s>> {
+        source: &ParsedSource,
+    ) -> Option<(hir::File<'s>, Vec<(CountedNode, u32)>)> {
         let tree: &hir::File<'s> = request.hir;
         if tree.fns.is_empty() {
             return None;
@@ -151,17 +155,20 @@ impl<'a> ReactCompiler<'a> {
             module,
             resolve_dir: None,
             contents: &tree.text,
-            loader,
+            loader: source.loader,
             mode: self.mode,
             settings: request.settings,
             is_entry_point: request.import_meta_main != Some(false),
+            coverage: (source.counted.as_ref()).and_then(CountedFile::add_counters),
         };
         let is_parsed = self.provider.compile_components(&file, &mut output);
         match output.failure {
             Some(Failure::Compiler(text)) => self.report_compiler_error(&text, request.path),
             Some(Failure::Writer(name)) => self.report_unsupported_node(name, request.path),
             None if is_parsed => {
-                return Some(output.writer?.into_file(arena, request.module_format));
+                let mut writer = output.writer?;
+                let counters = std::mem::take(&mut writer.counters);
+                return Some((writer.into_file(arena, request.module_format), counters));
             }
             None => {}
         }

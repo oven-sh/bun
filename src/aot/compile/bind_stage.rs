@@ -1887,7 +1887,6 @@ impl Build<'_> {
                     graph: &graph,
                     known_helpers: &known_helpers,
                     removable: self.options.removable,
-                    counts_executions: self.options.aot.counts_executions,
                     any_file_is_named_at_run_time: files_are_named_out_of_sight
                         || self.options.aot.admits_inspector
                         || (!self.stays_in_compiled_files && self.options.load.runs_tests()),

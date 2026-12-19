@@ -42,7 +42,7 @@ impl Expr {
 
 impl Expr {
     pub fn is_anonymous_named(&self) -> bool {
-        match self.data {
+        match self.without_counters().data {
             Data::EArrow(_) => true,
             Data::EFunction(func) => func.func.name.is_none(),
             Data::EClass(class) => class.class_name.is_none(),

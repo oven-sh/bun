@@ -949,8 +949,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             match p.try_skip_type_script_type_parameters_then_open_paren_with_backtracking()? {
                 SkipTypeParameterResult::DidNotSkipAnything => {}
                 result => {
+                    let start = p.lexer.loc();
                     p.lexer.expect(T::TOpenParen)?;
-                    return p.parse_paren_expr(
+                    let expr = p.parse_paren_expr(
                         loc,
                         level,
                         ParenExprOpts {
@@ -958,7 +959,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 == SkipTypeParameterResult::DefinitelyTypeParameters,
                             ..Default::default()
                         },
-                    );
+                    )?;
+                    if expr.loc != loc {
+                        p.save_span_of_operand(expr.loc, start, p.lexer.loc());
+                    }
+                    return Ok(expr);
                 }
             }
 
@@ -966,7 +971,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             p.lexer.next()?;
             p.skip_type_script_type(Level::Lowest)?;
             p.lexer.expect_greater_than::<false>()?;
-            return p.parse_prefix(level, errors, flags);
+            let start = p.lexer.loc();
+            let expr = p.parse_prefix(level, errors, flags)?;
+            p.save_span_of_operand(expr.loc, start, p.lexer.loc());
+            return Ok(expr);
         }
 
         p.lexer.unexpected()?;

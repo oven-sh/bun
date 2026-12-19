@@ -321,16 +321,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         if !is_lowered(self.file, callee.file) || self.may_be_never_made(&callee) {
             return None;
         }
-        let helper = callee.helper(helpers)?;
-        // A coverage report counts the functions and the lines of a helper. The exports of a star are linked by the build.
-        let inputs = self.file.inputs;
-        if inputs.options.counts_executions
-            && inputs.sources.is_in_coverage_report(callee.file)
-            && !matches!(helper, Helper::ExportStar)
-        {
-            return None;
-        }
-        match helper {
+        match callee.helper(helpers)? {
             Helper::ExportStar => self.lower_export_star(call, site, &callee),
             Helper::CreateClass => {
                 self.lower_create_class(call, site, &callee, ClassHelper::MayBeGuarded)

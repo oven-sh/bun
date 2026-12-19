@@ -374,6 +374,8 @@ struct ModuleText {
     marker: Marker,
     is_marker_ignored_by_imports: bool,
     runs_in_place: bool,
+    /// It keeps its object, so all that is written about it is evaluated.
+    is_counted: bool,
     names_hidden_from_loops: Vec<Atom>,
     needs_wrapped_body: bool,
     uses_module_object: bool,
@@ -545,7 +547,7 @@ impl<'a, 's> Text<'a, 's> {
 
     fn constant(&self, expression: ExprId) -> Option<Constant> {
         let expression = self.hir.skip_type_assertions(expression);
-        match self.decisions.constant(self.hir, expression) {
+        match self.decisions.constant_of_evaluated(self.hir, expression) {
             FoldedValue::Constant(constant) => Some(constant),
             FoldedValue::ConstantOutsideDeadZone(_) | FoldedValue::Unknown => None,
         }
@@ -1802,7 +1804,8 @@ impl Scan<'_, '_, '_> {
         }
         let name = text.plain_constant_name(hir.id_at(call.args, 1))?;
         let descriptor = hir.id_at(call.args, 2);
-        let written = WrittenDescriptor::read(hir, text.decisions, descriptor)?;
+        let decisions = text.decisions.for_evaluated();
+        let written = WrittenDescriptor::read(hir, &decisions, descriptor)?;
         let is_enumerable = written.is_enumerable == Some(true);
         let is_method = |value: ExprId| matches!(hir[value].kind, ExprKind::Fn(function) if hir[function].kind == FnKind::Method);
         match written.part {
@@ -3060,6 +3063,7 @@ fn begin_scan<'t, 'a, 's>(
             marker: Marker::Unknown,
             is_marker_ignored_by_imports: false,
             runs_in_place: false,
+            is_counted: text.hir.is_counted(),
             names_hidden_from_loops: Vec::new(),
             needs_wrapped_body: false,
             uses_module_object: summary.module_object_escapes,
@@ -3967,7 +3971,8 @@ impl CommonJsExports {
         }
         let mut looked_at = stored_markers;
         for (number, text) in modules.iter().enumerate() {
-            if !exports.bind_names_of_module(input.modules, tables, number, text) {
+            let is_bound = exports.bind_names_of_module(input.modules, tables, number, text);
+            if !is_bound || text.is_counted {
                 looked_at.push(text.module());
             }
             if text.inner.is_some() {
@@ -4220,12 +4225,12 @@ impl CommonJsExports {
         true
     }
 
-    fn has_getter_for_unknown_name(&self, text: &ModuleText) -> bool {
+    fn has_getter_with_effects(&self, text: &ModuleText) -> bool {
         let mut getters = text.aliases.iter().filter(|alias| alias.is_enumerable);
-        getters.any(|alias| self.reads_unknown_name(alias.target))
+        getters.any(|alias| text.is_counted || self.is_read_with_effects(alias.target))
     }
 
-    fn reads_unknown_name(&self, mut target: AliasTarget) -> bool {
+    fn is_read_with_effects(&self, mut target: AliasTarget) -> bool {
         for _ in 0..=self.modules.len() {
             let AliasTarget::Member { module, name, .. } = target else {
                 return false;
@@ -4239,6 +4244,9 @@ impl CommonJsExports {
             let Some(alias) = text.alias_of(name) else {
                 return false;
             };
+            if text.is_counted {
+                return true;
+            }
             target = alias.target;
         }
         true

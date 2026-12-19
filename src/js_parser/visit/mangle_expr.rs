@@ -170,7 +170,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             Some(value) => (value.can_be_inlined_from_property_access()
                 // "{ [name]: class {} }[name]" gives a name that survives minifying
                 && !value.is_anonymous_named())
-            .then_some(value),
+            .then(|| Expr {
+                loc: value.loc.to_nullable().unwrap_or(loc),
+                ..value
+            }),
             None => (has_null_prototype && self.should_mangle() && self.may_uncover_constants())
                 .then(|| Expr::init(E::Undefined {}, loc)),
         }

@@ -1,4 +1,5 @@
 use super::module_items::{ModuleItems, finish_file};
+use crate::load::counted_places::CountedNode;
 use bun_ast::{ImportRecord, Loc, Ref, Stmt, StmtData, StmtTag, flags};
 use bun_core::StackCheck;
 use bun_react_compiler::{AddedImport, CompiledFunction, ObservedSymbol, SymbolOrigin};
@@ -31,6 +32,7 @@ pub(super) struct TreeWriter<'a, 's> {
     pub(super) items: ModuleItems,
     pub(super) function: FunctionContext,
     pub(super) stack: StackCheck,
+    pub(super) counters: Vec<(CountedNode, u32)>,
     written_type_arguments: FxHashMap<(u32, u32), ListAt<TypeNodeId>>,
     source_ranges: SourceRanges,
     item_names: FxHashMap<u32, Atom>,
@@ -305,6 +307,7 @@ impl<'a, 's> TreeWriter<'a, 's> {
             items: ModuleItems::default(),
             function: FunctionContext::default(),
             stack: StackCheck::init(),
+            counters: Vec::new(),
         }
     }
 

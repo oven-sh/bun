@@ -2732,7 +2732,7 @@ describe.concurrent("import/no-duplicates and modules that share a declaration f
   });
 });
 
-// ESLint's own fix leaves out the `type`, and then the program doesn't start.
+// Before version 10.15, ESLint's own fix left out the `type`, and then the program didn't start.
 test.concurrent("--fix with no-useless-rename keeps the type of an import or export", async () => {
   const renamed = {
     "import.ts": [

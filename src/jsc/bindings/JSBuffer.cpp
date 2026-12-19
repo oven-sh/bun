@@ -3562,17 +3562,28 @@ static ALWAYS_INLINE int64_t bufferVarWidthInteger(uint64_t bits, size_t byteLen
 template<bool isSigned, bool isLittleEndian>
 static ALWAYS_INLINE JSValue bufferVarWidthLoad(const uint8_t* address, size_t byteLength)
 {
+    ASSERT(byteLength >= 1 && byteLength <= 6);
     uint64_t bits = 0;
-    for (size_t i = 0; i < byteLength; ++i)
-        bits = (bits << 8) | address[isLittleEndian ? byteLength - 1 - i : i];
-    return jsNumber(bufferVarWidthInteger<isSigned>(bits, byteLength));
+#pragma clang loop unroll(full)
+    for (size_t i = 0; i < 6; ++i) {
+        uint64_t byte = address[i];
+        bits = isLittleEndian ? bits | byte << 8 * i : bits << 8 | byte;
+        if (i + 1 == byteLength)
+            break;
+    }
+    return jsNumber(isSigned ? bufferVarWidthInteger<true>(bits, byteLength) : static_cast<int64_t>(bits));
 }
 
 template<bool isLittleEndian>
 static ALWAYS_INLINE void bufferVarWidthStore(uint8_t* address, size_t byteLength, uint64_t bits)
 {
-    for (size_t i = 0; i < byteLength; ++i, bits >>= 8)
+    ASSERT(byteLength >= 1 && byteLength <= 6);
+#pragma clang loop unroll(full)
+    for (size_t i = 0; i < 6; ++i, bits >>= 8) {
         address[isLittleEndian ? i : byteLength - 1 - i] = static_cast<uint8_t>(bits);
+        if (i + 1 == byteLength)
+            break;
+    }
 }
 
 template<bool isSigned, bool isLittleEndian>

@@ -4997,7 +4997,9 @@ fn sqlite_extension_entry_points(path: &[u8]) -> [bun_core::ZBox; 3] {
 
     let separators: &[u8] = if cfg!(windows) { b"/\\" } else { b"/" };
     let name = strings::last_index_of_any(path, separators).map_or(path, |at| &path[at + 1..]);
-    let has_lib = name.get(..3).is_some_and(|it| it.eq_ignore_ascii_case(b"lib"));
+    let has_lib = name
+        .get(..3)
+        .is_some_and(|it| it.eq_ignore_ascii_case(b"lib"));
     let name = if has_lib { &name[3..] } else { name };
     let stem = strings::index_of_char_usize(name, b'.').map_or(name, |at| &name[..at]);
     let entry_point_of = |keeps_digits: bool| {

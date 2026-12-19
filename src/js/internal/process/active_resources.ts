@@ -42,6 +42,7 @@ function hasHandle(owner: { _handle?: unknown }) {
 function sortByOrder(indices: number[], entries: Handle[]) {
   const radix = 64;
   const length = indices.length;
+  if (length < 2) return indices;
   if (length < radix / 2) return indices.sort((a, b) => entries[a].order - entries[b].order);
   const ends = $newArrayWithSize<number>(radix);
   let sorted = $newArrayWithSize<number>(length);

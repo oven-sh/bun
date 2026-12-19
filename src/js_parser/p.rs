@@ -683,6 +683,8 @@ pub struct P<'a, 'log> {
     pub(crate) build_time_values: bun_ast::ast_result::ConstValuesMap,
     pub(crate) is_in_macro_args: bool,
     pub(crate) is_in_specifier: bool,
+    /// Whether a constant was inlined into the specifier that was visited last.
+    pub(crate) specifier_has_constant: bool,
 
     // These are backed by stack fallback allocators in _parse, and are uninitialized until then.
     pub(crate) binary_expression_stack: ListManaged<'a, BinaryExpressionVisitor>,
@@ -1413,10 +1415,19 @@ impl<'a> P<'a, '_> {
         })
     }
 
-    /// Whether `path`, the argument of the call at `call`, was written as a constant. An inlined value has the position of the
-    /// constant's declaration. Without minifying, such a path is for run time, so it's no error here if nothing has that name.
-    fn is_inlined_path(&self, path: &Expr, call: bun_ast::Loc) -> bool {
-        self.options.features.inlining && (0..call.start).contains(&path.loc.start)
+    /// Whether a constant is all or a part of what was written for `path`, the argument of the call at `call`. Without
+    /// minifying, such a path is for run time, so it's no error here if nothing has that name.
+    fn is_inlined_path(&self, path: &[u8], loc: bun_ast::Loc, call: bun_ast::Loc) -> bool {
+        // An inlined value has the position of the constant's declaration, and a template its own.
+        self.options.features.inlining
+            && ((0..call.start).contains(&loc.start)
+                || (self.specifier_has_constant && !self.is_written_at(path, loc)))
+    }
+
+    /// Whether the string literal at `loc` is `text`.
+    fn is_written_at(&self, text: &[u8], loc: bun_ast::Loc) -> bool {
+        let literal = self.source.text_for_range(self.source.range_of_string(loc));
+        matches!(literal, [_, written @ .., _] if written == text)
     }
 
     pub(crate) fn transpose_import(&mut self, arg: Expr, state: &TransposeState) -> Expr {
@@ -1429,9 +1440,21 @@ impl<'a> P<'a, '_> {
                 return self.new_expr(E::Null {}, arg.loc);
             }
 
-            let is_for_run_time = self.is_inlined_path(&arg, state.loc);
-            let import_record_index =
-                self.add_import_record(ImportKind::Dynamic, arg.loc, str_.slice(self.arena));
+            let path = str_.slice(self.arena);
+            let is_for_run_time = self.is_inlined_path(path, arg.loc, state.loc);
+            // Bundled, it could become a file of its own, for which there may be no place.
+            if is_for_run_time && path.starts_with(b"data:") {
+                return self.new_expr(
+                    E::Import {
+                        expr: arg,
+                        options: state.import_options,
+                        import_record_index: E::Import::no_record(state.import_phase),
+                        namespace_ref: Ref::NONE,
+                    },
+                    state.loc,
+                );
+            }
+            let import_record_index = self.add_import_record(ImportKind::Dynamic, arg.loc, path);
 
             self.import_records.items_mut()[import_record_index as usize].phase =
                 state.import_phase;
@@ -1636,17 +1659,13 @@ impl<'a> P<'a, '_> {
             return self.new_expr(E::Null {}, arg.loc);
         }
 
+        let path = (arg.data.e_string())
+            .expect("infallible: variant checked")
+            .string(self.arena);
         let handles_import_errors = self.fn_or_arrow_data_visit.try_body_count != 0
             || self.may_require_own_path()
-            || self.is_inlined_path(&arg, loc);
-        let import_record_index = self.add_import_record(
-            ImportKind::RequireResolve,
-            arg.loc,
-            arg.data
-                .e_string()
-                .expect("infallible: variant checked")
-                .string(self.arena),
-        );
+            || self.is_inlined_path(path, arg.loc, loc);
+        let import_record_index = self.add_import_record(ImportKind::RequireResolve, arg.loc, path);
         self.import_records.items_mut()[import_record_index as usize]
             .flags
             .set(
@@ -1771,7 +1790,8 @@ impl<'a> P<'a, '_> {
                     );
                 }
 
-                let is_for_run_time = was_aliased_require || self.is_inlined_path(&arg, state.loc);
+                let is_for_run_time =
+                    was_aliased_require || self.is_inlined_path(pathname, arg.loc, state.loc);
                 let import_record_index = self.add_import_record_by_range_and_path(
                     ImportKind::Require,
                     self.source.range_of_string(arg.loc),
@@ -2238,6 +2258,7 @@ impl<'a> P<'a, '_> {
                 && !self.could_be_shadowed_by_direct_eval(ref_)
             {
                 self.ignore_usage(ref_);
+                self.specifier_has_constant |= self.is_in_specifier;
                 return replacement;
             }
             if used_as.is_assigned()
@@ -8799,6 +8820,7 @@ impl<'a, 'log> P<'a, 'log> {
             build_time_values: Default::default(),
             is_in_macro_args: false,
             is_in_specifier: false,
+            specifier_has_constant: false,
             binary_expression_stack: BumpVec::new_in(arena),
             ref_to_ts_namespace_member: Default::default(),
             ts_namespace: RecentlyVisitedTSNamespace {

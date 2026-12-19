@@ -1543,6 +1543,7 @@ impl<'a> P<'a, '_> {
     fn visit_specifier(&mut self, specifier: &mut Expr) {
         let restructure = core::mem::take(&mut self.options.features.minify_restructure);
         let was_in_specifier = core::mem::replace(&mut self.is_in_specifier, true);
+        let outer_has_constant = core::mem::take(&mut self.specifier_has_constant);
         let used_specifier_defines = core::mem::replace(
             &mut self.uses_specifier_defines,
             self.define.has_specifier_defines,
@@ -1550,6 +1551,7 @@ impl<'a> P<'a, '_> {
         self.visit_branch(specifier, self.uses_specifier_defines);
         self.uses_specifier_defines = used_specifier_defines;
         self.is_in_specifier = was_in_specifier;
+        self.specifier_has_constant |= was_in_specifier && outer_has_constant;
         self.options.features.minify_restructure = restructure;
     }
 

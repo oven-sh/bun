@@ -3238,10 +3238,15 @@ describe("bundler", () => {
       "/commonjs.cjs": /* js */ `
         const PACKAGE = "optional-package";
         const FILE = "./there.cjs";
+        const NAME = "optional";
         exports.loads = [
           there => import(there ? FILE : PACKAGE),
           () => require(PACKAGE),
           () => require.resolve(PACKAGE),
+          () => import(\`\${NAME}-package\`),
+          () => import("is-" + NAME),
+          () => require(\`\${NAME}-package\`),
+          () => require.resolve(\`\${NAME}-package\`),
         ];
       `,
       "/there.cjs": `module.exports = "there";`,
@@ -3251,17 +3256,36 @@ describe("bundler", () => {
     },
     target: "bun",
     run: {
-      stdout: "ERR_MODULE_NOT_FOUND\nERR_MODULE_NOT_FOUND\nMODULE_NOT_FOUND\nMODULE_NOT_FOUND\nthere",
+      stdout: [
+        "ERR_MODULE_NOT_FOUND\nERR_MODULE_NOT_FOUND\nMODULE_NOT_FOUND\nMODULE_NOT_FOUND",
+        "ERR_MODULE_NOT_FOUND\nERR_MODULE_NOT_FOUND\nMODULE_NOT_FOUND\nMODULE_NOT_FOUND\nthere",
+      ].join("\n"),
     },
   });
-  itBundled("minify/WrittenPathOfMissingPackageIsAnError", {
+  itMinified("minify/ConstantDataURLIsLeftToRunTime", {
     files: {
-      "/entry.mjs": `export const load = () => import("missing-package");`,
+      "/entry.mjs": /* js */ `
+        const css = "data:text/css;base64,cHt0b3A6MDt9";
+        const supported = await import(css, { with: { type: "css" } }).then(() => true, () => false);
+        console.log(typeof supported);
+      `,
     },
     target: "bun",
-    minifySyntax: true,
-    bundleErrors: { "/entry.mjs": [`Could not resolve: "missing-package". Maybe you need to "bun install"?`] },
+    onAfterBundle: api => api.expectFile("/out.js").toContain("data:text/css"),
+    run: { stdout: "boolean" },
   });
+  for (const [name, path] of [
+    ["", `"missing-package"`],
+    ["BesideConstant", `a ? PACKAGE : "missing-package"`],
+  ])
+    itBundled(`minify/WrittenPathOfMissingPackage${name}IsAnError`, {
+      files: {
+        "/entry.mjs": `const PACKAGE = "optional-package"; export const load = a => import(${path});`,
+      },
+      target: "bun",
+      minifySyntax: true,
+      bundleErrors: { "/entry.mjs": [`Could not resolve: "missing-package". Maybe you need to "bun install"?`] },
+    });
 
   itMinified("minify/HiddenImportPathIsNotBundled", {
     files: {

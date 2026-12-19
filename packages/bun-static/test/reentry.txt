@@ -12,6 +12,10 @@ argument dyn_apply: a callee copies its arguments before it runs any code. safet
 argument apply_many: the same.
 element digest_with: only with --verify-prebuilt or --record, for the text of a pattern.
 argument digest_of: the same.
+pointer digest_with: the same.
+argument look_into: it only gets there through digest_with, and never while that verifies.
+element look_into: the same.
+slot look_into: the same.
 pointer re_search: strings and the code of a pattern never change.
 element re_search: the same.
 argument re_search: the same.

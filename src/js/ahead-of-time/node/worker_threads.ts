@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/worker_threads.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 bc7ece9584df53738113ec10139eb141063336a3f7dd0fdc3b92772ab4c8767b.
+// Written against that file with the SHA-256 c1b4b9c26d68f02c67ec7c291324cc82a288fb4502d9498e960042925432e42f.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 declare const self: EventTarget & {
@@ -192,8 +192,12 @@ function setupWorkerStdio(stdio) {
   void process.stdin;
   // node routes console.log through process.stdout/stderr; Bun's global console
   // writes the fd directly, so rebind it to the port-backed streams.
-  const { Console } = require("node:console");
+  const { Console, profile, profileEnd, timeStamp } = require("node:console");
   const namespace: any = new Console(stdoutStream, stderrStream);
+  namespace.profile = profile;
+  namespace.profileEnd = profileEnd;
+  // The console of a test run has none.
+  if (timeStamp) namespace.timeStamp = timeStamp;
   namespace.Console = Console;
   if ($bindgen("node_options_binding.bind.ts", "startedAsNode")()) {
     // https://console.spec.whatwg.org/#console-namespace: its prototype is an empty object.

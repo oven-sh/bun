@@ -1917,8 +1917,14 @@ impl<'a, 'log> Parser<'a, 'log> {
 
                                     None
                                 };
+                                // The importer would not throw for a path that isn't found.
+                                let can_be_missing = |id: u32| {
+                                    (p.import_records.items()[id as usize].flags)
+                                        .contains(bun_ast::ImportRecordFlags::WAS_ALIASED_REQUIRE)
+                                };
                                 if let Some(id) = redirect_import_record_index
                                     && !p.options.is_entry_point
+                                    && !can_be_missing(id)
                                 {
                                     part.symbol_uses = Default::default();
                                     return Ok(crate::Result::Ast(Box::new(js_ast::Ast {
@@ -2213,9 +2219,7 @@ impl<'a, 'log> Parser<'a, 'log> {
                     || uses_exports_ref
                     || uses_module_ref
                     || p.has_top_level_return
-                    || p.has_with_scope
-                    || uses_dirname
-                    || uses_filename))
+                    || p.has_with_scope))
         {
             p.restore_log(log_at_start);
             let mut options = core::mem::replace(

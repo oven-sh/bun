@@ -2064,6 +2064,13 @@ describe("a fallback for require in a .js file", () => {
     },
     run: { stdout: "caught\ndep caught", exitCode: 1, error: "Cannot find module './missing'" },
   });
+  itBundled("cjs/RequireWithFallbackOfMissingFileAlone", {
+    files: {
+      "/src/entry.js": `try { console.log(require("./lib.js")); } catch { console.log("caught"); }`,
+      "/src/lib.js": `${declaration} module.exports = require("./missing");`,
+    },
+    run: { stdout: "caught" },
+  });
   itBundled("cjs/RequireWithFallbackInModule", {
     files: { "/src/entry.js": `${declaration} console.log(require("./missing")); export {};` },
     run: { stdout: "own ./missing" },

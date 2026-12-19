@@ -8,7 +8,7 @@ commits, and `licenses/` has the license of each (MIT, and Apache 2.0 for `@esli
 |                           | version | rules | cases |
 | ------------------------- | ------- | ----- | ----- |
 | eslint                    | 10.12.0 | 218   | 22797 |
-| typescript-eslint         | 8.71.1  | 136   | 29823 |
+| typescript-eslint         | 8.71.1  | 136   | 29865 |
 | eslint-plugin-react-hooks | 7.0.0   | 2     | 1325  |
 | eslint-plugin-import      | 2.32.0  | 41    | 2451  |
 | eslint-plugin-n           | 18.4.1  | 4     | 1530  |
@@ -19,6 +19,11 @@ commits, and `licenses/` has the license of each (MIT, and Apache 2.0 for `@esli
 | oxc (oxlint)              | 1.70.0  | 1     | 83    |
 
 The rules of `react-hooks` follow eslint-plugin-react-hooks 7.1.1, which reports the same for all of these cases of 7.0.0.
+
+`prefer-optional-chain` follows typescript-eslint 8.76.0, which no longer ends a chain with a test that is different once the
+optional chain short-circuits (typescript-eslint#12927). Its cases, here and in `more/`, are recorded with the checkout of
+8.71.1 and `src/rules/prefer-optional-chain-utils` and `tests/rules/prefer-optional-chain` of the tag `v8.76.0`. A checkout of
+`v8.76.0` records the same: 1159 cases, 42 more than 8.71.1 has.
 
 The commits of eslint and typescript-eslint are `main`, a few commits after the release: the tests come from there. What is
 recorded is what the release reports: `lib` of eslint 10.12.0 and the rules of typescript-eslint 8.71.1 as they are published. The cases of a plugin's rule are those of the plugin, of eslint-plugin-import-x for `import`, and
@@ -132,6 +137,7 @@ bun extract-oxlint.ts --oxc <oxc at the tag of the executable> --oxlint <oxlint>
 bun sync.ts --oxlint <directory>     # `oxlint/` of bundle.zst
 node extract-languages.ts ..         # the rules of a plugin that has its own language: usage is at the top of the file
 bun sync.ts --plugin json <fixtures> # `json/` of bundle.zst, and the same for `markdown`
+bun sync.ts --file typescript-eslint/<rule>.json <file> # one file of bundle.zst, for a rule that follows another version
 ```
 
 What is in `more/` is recorded by `extra-cases.ts`, which takes cases as JSON (a fixture is one way to write them), and

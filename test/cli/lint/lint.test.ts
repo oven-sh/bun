@@ -11799,6 +11799,102 @@ export default { meta: { name: "q" }, rules: { marks, marked } };\n`,
       );
     });
 
+    // What typescript-eslint 8.76.0 reports. `row?.path !== null` is true for a null `row`, where the `&&` chain is
+    // false, so the chain can't end there: the operand after it would read `row.path` of null. The same goes for
+    // `=== null` at the end of an `||` chain. The part of a chain before such a test is still reported.
+    describe("prefer-optional-chain only reports a chain that the optional chain can end like", () => {
+      const text = `type Row = { path: string | null; deep: { c: string | null } | null };
+type Photo = { purgedAt: Date | null; variant: { id: number | null } | undefined };
+declare const row: Row | null;
+declare const other: Row | null;
+declare const photo: Photo | undefined;
+declare const flag: boolean;
+declare function check(path: string): boolean;
+export const a1 = row !== null && row.path !== null && check(row.path);
+export const a2 = row !== null && row.path !== null && flag;
+export const a3 = row !== null && row.path !== null;
+export const a4 = row !== null && row.deep !== null && row.deep.c !== null && flag;
+export const a5 = row !== null && row.path !== null && row.path;
+export const a6 = row === null || row.path === null || check(row.path);
+export const a7 = photo === undefined || photo.purgedAt === null;
+export const a8 = !photo || photo.purgedAt === null;
+export const a9 = row && typeof row.path === "undefined";
+export const b1 = row && row.path;
+export const b2 = row !== null && row.path !== null && row.path.length;
+export const b3 = row != null && row.path != null && check(row.path);
+export const b4 = row !== null && row.path !== null && other !== null && other.path;
+export const b5 = row && row.deep && row.deep.c !== null && flag;
+export const b6 = photo === undefined || photo.variant === undefined || photo.variant.id === null;
+export const b7 = row !== null && row.deep !== null && row.deep.c === "x";
+`;
+      type Message = {
+        line: number;
+        column: number;
+        endColumn: number;
+        fix?: { text: string };
+        suggestions?: { fix: { text: string } }[];
+      };
+      const reports = (raw: string) =>
+        (JSON.parse(raw) as { messages: Message[] }[])
+          .flatMap(file => file.messages)
+          .map(it => [
+            it.line,
+            it.column,
+            it.endColumn,
+            it.fix ? { fix: it.fix.text } : { suggest: it.suggestions?.map(suggestion => suggestion.fix.text) },
+          ]);
+      const eslintConfig = files["eslint.config.js"].replace(
+        /rules: \{.*\}/,
+        `rules: { "@typescript-eslint/prefer-optional-chain": "error" }`,
+      );
+      const bunfig = `[lint]\ntypeAware = true\n\n[lint.rules]\n"@typescript-eslint/prefer-optional-chain" = "error"\n`;
+
+      test.each([
+        ["an ESLint config", { "eslint.config.js": eslintConfig }],
+        ["only a bunfig.toml", { "bunfig.toml": bunfig }],
+      ])("with %s", async (_, config) => {
+        const { raw, exitCode } = await lint({ "tsconfig.json": files["tsconfig.json"], ...config, "a.ts": text }, [
+          "-f",
+          "json",
+        ]);
+        expect(reports(raw)).toEqual([
+          [17, 19, 34, { suggest: ["row?.path"] }],
+          [18, 19, 71, { suggest: ["row?.path?.length"] }],
+          [19, 19, 50, { fix: "row?.path != null" }],
+          [20, 56, 84, { suggest: ["other?.path"] }],
+          [21, 19, 34, { suggest: ["row?.deep"] }],
+          [22, 19, 69, { fix: "photo?.variant === undefined" }],
+          [23, 19, 74, { suggest: ['row?.deep?.c === "x"'] }],
+        ]);
+        expect(exitCode).toBe(1);
+      });
+
+      // `row?.size === area(row)` calls `area` with a null `row`, and the `&&` chain doesn't.
+      test("without a config, --fix-suggestions leaves a comparison with a call or a member as it is", async () => {
+        const declarations = `type Row = { size: number };\ndeclare const row: Row | null, other: Row;\ndeclare function area(row: Row): number;\n`;
+        const chains = [
+          "row !== null && row.size === 1",
+          "row !== null && row.size === area(row)",
+          "row && row.size === other.size",
+        ];
+        const code = (expressions: string[]) =>
+          declarations + expressions.map((it, index) => `export const v${index} = ${it};\n`).join("");
+        const run = (config: Record<string, string>, flag: string) =>
+          lint({ "tsconfig.json": files["tsconfig.json"], ...config, "a.ts": code(chains) }, [flag], {
+            reads: ["a.ts"],
+          });
+        const [suggestions, dangerously, eslint] = await Promise.all([
+          run({ "bunfig.toml": bunfig }, "--fix-suggestions"),
+          run({ "bunfig.toml": bunfig }, "--fix-dangerously"),
+          run({ "eslint.config.js": eslintConfig }, "--fix-suggestions"),
+        ]);
+        const all = code(["row?.size === 1", "row?.size === area(row)", "row?.size === other.size"]);
+        expect(suggestions.files["a.ts"]).toBe(code(["row?.size === 1", chains[1], chains[2]]));
+        expect(dangerously.files["a.ts"]).toBe(all);
+        expect(eslint.files["a.ts"]).toBe(all);
+      });
+    });
+
     // TypeScript 7 treats `/** @type {T} */ (e)` in JavaScript as `(e as T)`.
     describe("a JSDoc cast", () => {
       const project = {

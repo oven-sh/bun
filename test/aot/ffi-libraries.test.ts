@@ -1,19 +1,19 @@
-// dlopen, linkSymbols and CFunction of bun:ffi hand what they load no napi_env and no napi_value. For such a library --trim keeps what addons link against and
-// regular expressions, and no locale: not what evaluated text could name, which it keeps for a native addon.
+// dlopen, linkSymbols and CFunction of bun:ffi hand what they load no napi_env and no napi_value. For such a library --trim keeps what addons link against,
+// regular expressions, Date and every locale: not what evaluated text could name, which it keeps for a native addon.
 // A library can find the engine by itself all the same: Bun exports the symbols of V8 to native addons, and v8::Isolate::GetCurrent() asks for no handle.
-// ./ffi-libraries/finds-the-engine.c does that. What it calls there is refused with an error that the program catches, and a locale that was removed ends the process.
-// `allow: ["native-addons"]` takes the library for a native addon, and the build keeps for it what it keeps for one.
+// ./ffi-libraries/finds-the-engine.c does that. What it calls there is refused with an error that the program catches.
+// `allow: ["native-addons"]` says that the library may do so, and the build keeps for it what it kept before: what evaluated text could name.
 // ./ffi-libraries/runs-on-the-loop.c uses the libuv symbols that Bun exports to addons. They stay in every program that uses bun:ffi.
 import { expect } from "bun:test";
-import { bunEnv, bunExe, isLinux, tempDir } from "harness";
+import { bunEnv, bunExe, isMacOS, isWindows, tempDir } from "harness";
 import { join, resolve } from "path";
-import { canTrim, tempDirForAotBuilds } from "../bundler/compile-trim-features";
+import { tempDirForAotBuilds } from "../bundler/compile-trim-features";
+import { cCompiler, without } from "./harness/capabilities";
 import { built, slot, spawned } from "./harness/commands";
 import { afterAll } from "./harness/default-timeout";
 import { run } from "./harness/run";
 import { beforeAll, describe, test } from "./supported";
 
-const systemCC = process.env.CC || Bun.which("cc") || Bun.which("gcc") || Bun.which("clang");
 const sources = join(import.meta.dir, "ffi-libraries");
 
 const asksTheLibrary = `// @ts-nocheck
@@ -40,11 +40,12 @@ ask("encodeURIComponent", undefined, "a b");
 ask("String.prototype.normalize", "abc");
 ask("RegExp", undefined, "a+");
 ask("String.prototype.match", "abc", "b");
+ask("Date");
 console.log("ran: " + globalThis.ran);
 `;
+// A library may also set the locale of the process from its environment, and the engine then formats in a locale that the program never names.
 const asksForAnotherLocale = `${asksTheLibrary}
 console.log("a".localeCompare("b", "en"));
-ask("String.prototype.localeCompare", "a", "b", "en");
 ask("String.prototype.localeCompare", "a", "b", "de");
 `;
 const runsOnTheLoop = `// @ts-nocheck
@@ -63,7 +64,7 @@ const waiting = setInterval(() => {
 `;
 
 describe("what the build keeps for a library that bun:ffi loads", () => {
-  test("is regular expressions, no locale, and nothing that only evaluated text could name", async () => {
+  test("is regular expressions, Date and every locale, and nothing that only evaluated text could name", async () => {
     using dir = tempDir("aot-ffi-libraries-report", { "main.ts": callsTheEngine });
     const command = [bunExe(), "check", "--aot", "--no-pretty", "--trim", "--explain=trim", "main.ts"];
     const { stderr } = await run(command, String(dir), { ...bunEnv, NO_COLOR: "1" });
@@ -81,19 +82,19 @@ describe("what the build keeps for a library that bun:ffi loads", () => {
       parser: said("removed JSON.parse"),
     }).toEqual({
       blockers: ["blocked by shared-library: the program loads a shared library with bun:ffi (bun:ffi.dlopen)"],
-      locales: ["locales: none"],
-      keptForTheLibrary: ["kept regular expressions: code loaded at run time could use it (shared-library)"],
+      locales: ["locales: all, because code loaded at run time could use any"],
+      keptForTheLibrary: [
+        "kept regular expressions: code loaded at run time could use it (shared-library)",
+        "kept Date, except Date.now and Date.UTC: code loaded at run time could use it (shared-library)",
+      ],
       interpreter: ["removed eval, new Function and the JavaScript interpreter (interpreter): unused"],
       parser: ["removed JSON.parse: unused"],
     });
   });
 });
 
-if (!systemCC)
-  console.error("SKIPPED: test/aot/ffi-libraries.test.ts: there is no C compiler: not in $CC, no cc, gcc or clang");
-
-// The library declares the symbols of V8 as Linux spells them.
-describe.concurrent.skipIf(!canTrim || !systemCC || !isLinux)(
+// The library declares the symbols of V8 as the Itanium C++ ABI spells them, which Windows does not follow.
+describe.concurrent.skipIf(isWindows || !!without("--trim support") || !!without("C compiler"))(
   "a library that bun:ffi loads, in a trimmed executable",
   () => {
     let dir: ReturnType<typeof tempDirForAotBuilds> | undefined;
@@ -122,9 +123,10 @@ console.log(result.success ? "built" : "failed");`;
       for (const library of ["finds-the-engine", "runs-on-the-loop"]) {
         const compile = await spawned(
           [
-            systemCC!,
+            cCompiler!,
             "-shared",
             "-fPIC",
+            ...(isMacOS ? ["-undefined", "dynamic_lookup"] : []),
             "-I" + resolve(import.meta.dir, "../../src/jsc/bindings/libuv"),
             join(sources, `${library}.c`),
             "-o",
@@ -148,13 +150,14 @@ console.log(result.success ? "built" : "failed");`;
       "String.prototype.normalize: returned",
       "RegExp: returned",
       "String.prototype.match: returned",
+      "Date: returned",
       "ran: 1",
       "",
     ].join("\n");
     // An executable with a compiled program evaluates no text, whatever it keeps.
     const textIsRefused = ["eval: threw EvalError", "Function: threw EvalError"];
 
-    test("what the library calls is refused with an error, and a regular expression answers", async () => {
+    test("what the library calls is refused with an error, and a regular expression and Date answer", async () => {
       await build("calls-the-engine.ts", "trimmed", true);
       expect(await ranBy([bunExe(), "calls-the-engine.ts"])).toEqual({
         stdout: everyCallReturned,
@@ -170,6 +173,7 @@ console.log(result.success ? "built" : "failed");`;
           "String.prototype.normalize: threw Error ERR_FEATURE_REMOVED",
           "RegExp: threw Error ERR_FEATURE_REMOVED",
           "String.prototype.match: returned",
+          "Date: returned",
           "ran: undefined",
           "",
         ].join("\n"),
@@ -179,7 +183,7 @@ console.log(result.success ? "built" : "failed");`;
       });
     });
 
-    test("where native addons are allowed, the library is taken for one and its calls answer", async () => {
+    test("where native addons are allowed, what evaluated text could name answers", async () => {
       await build("calls-the-engine.ts", "allowed", { allow: ["native-addons"] });
       expect(await ranBy([join(folder(), "allowed")])).toEqual({
         stdout: [...textIsRefused, ...everyCallReturned.split("\n").slice(2, -2), "ran: undefined", ""].join("\n"),
@@ -189,19 +193,10 @@ console.log(result.success ? "built" : "failed");`;
       });
     });
 
-    test("a locale that the program does not name ends the process, and is kept where native addons are allowed", async () => {
-      await build("asks-for-another-locale.ts", "one-locale", true);
-      await build("asks-for-another-locale.ts", "every-locale", { allow: ["native-addons"] });
-      const inEnglish = ["-1", "String.prototype.localeCompare: returned"];
-      expect(await ranBy([join(folder(), "one-locale")])).toEqual({
-        stdout: [...inEnglish, ""].join("\n"),
-        stderr:
-          "error: the locale data this program needs was removed by --trim. Add the locale to compile.trim.locales to keep it.\n",
-        exitCode: 70,
-        signal: null,
-      });
+    test("a locale that the program does not name is kept", async () => {
+      await build("asks-for-another-locale.ts", "every-locale", true);
       expect(await ranBy([join(folder(), "every-locale")])).toEqual({
-        stdout: [...inEnglish, "String.prototype.localeCompare: returned", ""].join("\n"),
+        stdout: "-1\nString.prototype.localeCompare: returned\n",
         stderr: "",
         exitCode: 0,
         signal: null,

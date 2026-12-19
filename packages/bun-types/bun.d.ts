@@ -4162,8 +4162,8 @@ declare module "bun" {
      * native addon, or a module loaded at run time.
      *
      * `"native-addons"` also covers a shared library that `bun:ffi` loads and that calls JavaScript
-     * through the V8 symbols that Bun exports: the build then keeps for it what it keeps for a
-     * native addon.
+     * through the V8 symbols that Bun exports: the build then keeps the language features that
+     * code from `eval()` could use.
      */
     allow?: Bun.Build.TrimFeature[];
     /**

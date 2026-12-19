@@ -255,6 +255,39 @@ group("parts of Bun that run code the compiler does not see", () => {
     expect(whyOpen.filter(why => why.endsWith(")"))).toEqual([why]);
   });
 
+  // The smaller set is for a loader that the program takes from the module by name. Where a call is made on the object of the module, every loader counts as called.
+  const onTheObjectOfTheModule: [string, string][] = [
+    ["a namespace import", `import * as ffi from "bun:ffi";\nconsole.log(ffi.dlopen("made-up", {}));`],
+    ["a default import", `import ffi from "bun:ffi";\nconsole.log(ffi.dlopen("made-up", {}));`],
+    ["what require answers", `const ffi = require("bun:ffi");\nconsole.log(ffi.dlopen("made-up", {}));`],
+    [
+      "what import() answers",
+      `const ffi = await import("bun:ffi");\nconsole.log(ffi.dlopen("made-up", {}));\nexport {};`,
+    ],
+  ];
+  const namedLoaders = (use: Use) =>
+    completeness(use)
+      .whyOpen.filter(why => why.endsWith(")"))
+      .sort();
+  test.failing.each(onTheObjectOfTheModule)(
+    "dlopen of bun:ffi, called on %s, names dlopen alone (not yet: CFunction, cc and linkSymbols count as called too)",
+    async (_, text) => {
+      expect(namedLoaders(await of(text))).toEqual([sharedLibrary("bun:ffi.dlopen")]);
+    },
+  );
+  test.each(onTheObjectOfTheModule)("dlopen of bun:ffi, called on %s: what the report says today", async (_, text) => {
+    expect(namedLoaders(await of(text))).toEqual([
+      machineCode("bun:ffi.cc"),
+      sharedLibrary("bun:ffi.CFunction"),
+      sharedLibrary("bun:ffi.dlopen"),
+      sharedLibrary("bun:ffi.linkSymbols"),
+    ]);
+  });
+  test("dlopen of bun:ffi, taken out of what require answers, names dlopen alone", async () => {
+    const text = `const { dlopen } = require("bun:ffi");\nconsole.log(dlopen("made-up", {}));`;
+    expect(namedLoaders(await of(text))).toEqual([sharedLibrary("bun:ffi.dlopen")]);
+  });
+
   test.each([
     ["ptr", `import { ptr } from "bun:ffi";\nconsole.log(ptr(new Uint8Array(1)));`],
     ["JSCallback", `import { JSCallback } from "bun:ffi";\nnew JSCallback(() => 1, { returns: "i32" }).close();`],

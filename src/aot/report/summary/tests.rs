@@ -436,6 +436,34 @@ fn place_is_listed_under_its_first_reason() {
 }
 
 #[test]
+fn place_that_a_library_and_an_addon_share_is_listed_under_the_addon() {
+    let offsets = [LINE_2_COLUMN_14, LINE_2_COLUMN_14, 0];
+    let records =
+        offsets.map(|offset| unseen_code_at(ABSENT_WORD, location(testing::PROGRAM, offset)));
+    let mut fixture = ReportFixture::new(ResultRecords {
+        unseen_code: &records,
+        ..ResultRecords::default()
+    });
+    fixture.options.trim.removes_unused = true;
+    fixture.used_features.causes = vec![
+        unseen(UnseenCodeCause::LoadsCodeWithoutJSAccess, Some(0)),
+        unseen(UnseenCodeCause::RunsMachineCode, Some(1)),
+        unseen(UnseenCodeCause::LoadsCodeWithoutJSAccess, Some(2)),
+    ];
+    let lines = [
+        TRIM_HEADING,
+        "                   the program loads a native addon or a shared library\n",
+        "                     src/a.ts:2:14\n",
+        "                   the program loads a shared library with bun:ffi\n",
+        "                     src/a.ts:1:1\n",
+    ];
+    assert_eq!(trim_causes(&fixture), lines.concat());
+
+    fixture.used_features.causes.pop();
+    assert_eq!(trim_causes(&fixture), lines[..3].concat());
+}
+
+#[test]
 fn internal_builtin_gives_no_place() {
     let is_internal =
         |&word: &u32| builtin_of(word).is_some_and(|id| table::text_of(id).starts_with('%'));

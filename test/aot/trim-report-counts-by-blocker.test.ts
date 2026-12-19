@@ -109,10 +109,10 @@ describe.concurrent("one reason to keep more", () => {
   ]);
 });
 
-// What dlopen, linkSymbols and CFunction of bun:ffi load is handed no napi_env and no napi_value. Of the language it keeps regular expressions alone, which end
-// the process where native code comes to them removed, and no locale. The other features are what the code of the loader in bun:ffi calls.
+// What dlopen, linkSymbols and CFunction of bun:ffi load is handed no napi_env and no napi_value. Of the language it keeps regular expressions and Date alone,
+// which end the process where native code comes to them removed. The other features are what the code of the loader in bun:ffi calls.
 // cc takes napi_env and napi_value, and keeps what a native addon keeps.
-// Each program names Date: only a Bun that can be trimmed knows that bun:ffi needs it.
+// Each program names Date: it is kept for the library anyway, and the rows then tell the one feature more apart from the import.
 describe.concurrent("a library that bun:ffi loads keeps less than a native addon", () => {
   const loaded = (call: string) =>
     `import { CFunction, cc, dlopen, linkSymbols, suffix } from "bun:ffi";\nconsole.log(new Date(0).getTime(), ${call});`;

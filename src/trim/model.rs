@@ -48,11 +48,9 @@ impl UnseenCodeCause {
         UnseenCodeCause::OptionAdmitsCode,
     ];
 
+    // A library that sets the locale of the process from its environment changes the default locale of the engine, so a library that bun:ffi loads counts too.
     pub fn lets_unseen_code_run(self) -> bool {
-        !matches!(
-            self,
-            UnseenCodeCause::LoadsModuleByName | UnseenCodeCause::LoadsCodeWithoutJSAccess
-        )
+        !matches!(self, UnseenCodeCause::LoadsModuleByName)
     }
 
     pub fn admits_library_text(self) -> bool {

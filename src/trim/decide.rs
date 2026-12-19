@@ -42,8 +42,9 @@ const TEST_RUNNER_RETAINED_BY_NAME: Feature = Feature::Test;
 const LOADS_FILES_FROM_DISK: Feature = Feature::DataFileLoaders;
 
 // A library that bun:ffi loads is handed nothing of JavaScript. One that finds the engine through the symbols that the executable exports to addons gets an
-// error where it calls a removed feature. Where this one is removed, `String.prototype.match` of a text ends the process instead, so it stays.
-const ENDS_PROCESS_WHERE_NATIVE_CODE_ENTERS: Feature = Feature::RegExp;
+// error where it calls a removed feature. Where one of these is removed the process ends instead, so they stay: `match`, `matchAll` and `search` of
+// `String.prototype` make a regular expression of a text in `RegExpCache::lookupOrCreate`, and `Date()` makes its text without a `Date`.
+const ENDS_PROCESS_WHERE_NATIVE_CODE_ENTERS: [Feature; 2] = [Feature::RegExp, Feature::Date];
 
 // What is made with the first is guarded by the second as well, where the trim table has no edge that says so.
 pub const NEEDED_ALONG_WITH: [(Feature, Feature); 13] = [
@@ -327,10 +328,11 @@ fn features_reachable_by(cause: UnseenCodeCause) -> FeatureSet {
             features.insert(Feature::NativeAddons);
             features
         }
-        UnseenCodeCause::LoadsCodeWithoutJSAccess => FeatureSet::from_features(&[
-            Feature::NativeAddons,
-            ENDS_PROCESS_WHERE_NATIVE_CODE_ENTERS,
-        ]),
+        UnseenCodeCause::LoadsCodeWithoutJSAccess => {
+            let mut features = FeatureSet::from_features(&ENDS_PROCESS_WHERE_NATIVE_CODE_ENTERS);
+            features.insert(Feature::NativeAddons);
+            features
+        }
         UnseenCodeCause::OptionAdmitsCode => program_features,
     }
 }
@@ -633,7 +635,7 @@ mod tests {
     fn library_without_js_access_retains_addons_and_what_would_end_the_process() {
         let nothing = decide_request(&using(&[]), &removing_unused()).unused;
         let mut expected = nothing;
-        let retained = [Feature::NativeAddons, Feature::RegExp];
+        let retained = [Feature::NativeAddons, Feature::RegExp, Feature::Date];
         expected.subtract(&FeatureSet::from_features(&retained));
 
         let library = UsedFeatures::with_cause(UnseenCodeCause::LoadsCodeWithoutJSAccess);

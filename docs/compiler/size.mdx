@@ -59,7 +59,9 @@ A `blocked by` line means that your program or a dependency can run code that th
 
 With `external-import` and `build-option`, `--trim` keeps almost every API. With the others, it still removes unused Bun and Node.js APIs.
 
-`shared-library` keeps the least. Bun passes no JavaScript value to a library that `bun:ffi` loads, so `--trim` only keeps regular expressions and the symbols that Bun exports for native addons. See [what happens](#using-a-removed-feature) if the library calls JavaScript on its own.
+`shared-library` keeps the least. Bun passes no JavaScript value to a library that `bun:ffi` loads, so `--trim` only keeps regular expressions, `Date`, every locale, and the symbols that Bun exports for native addons. See [what happens](#using-a-removed-feature) if the library calls JavaScript on its own.
+
+Import the function by name, as in `import { dlopen } from "bun:ffi"`. With `import * as ffi`, a default import or `const ffi = require("bun:ffi")`, the compiler counts `cc()` as called too, and the report says `native-code`.
 
 A computed name on a built-in object, like `globalThis[name]` or `Bun[name]`, keeps almost every API too. The report lists that line of your code as `eval` or `dynamic-import`. Write the name out, as in `Bun.color`, and `--trim` removes the rest.
 
@@ -86,7 +88,7 @@ As in Node.js, the flag doesn't cover `node:vm` and `module._compile`. Use `=str
 
 This happens when the only code that uses the feature is in a string passed to `eval` or `new Function`. The compiler doesn't read that string, so it can only count on the APIs that the rest of your program uses. `Intl`, `Temporal`, `WebAssembly` and the test runner also stay only if your code names them.
 
-A shared library that `bun:ffi` loads can also reach JavaScript without a value from your code, through the V8 symbols that Bun exports for native addons. Such a library gets the same errors: `eval` throws an `EvalError`, a removed feature throws `ERR_FEATURE_REMOVED`, and a removed locale exits the process. To keep what the library could use, add `"native-addons"` to `allow`. `--trim` then treats the library like a native addon.
+A shared library that `bun:ffi` loads can also reach JavaScript without a value from your code, through the V8 symbols that Bun exports for native addons. Such a library gets the same errors: `eval` throws an `EvalError`, and a removed feature throws `ERR_FEATURE_REMOVED`. To keep the features that the library could use, add `"native-addons"` to `allow`. `--trim` then keeps what it keeps for code from `eval`.
 
 `bun test` runs your source files and can't find these errors, so test the executable itself.
 

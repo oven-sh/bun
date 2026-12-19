@@ -614,7 +614,7 @@ fn features_opened_by(cause: UnseenCodeCause) -> FeatureSet {
     match cause {
         LoadsModuleByName => FeatureSet::from_features(&[Feature::DataFileLoaders]),
         LoadsCodeWithoutJSAccess => {
-            FeatureSet::from_features(&[Feature::NativeAddons, Feature::RegExp])
+            FeatureSet::from_features(&[Feature::NativeAddons, Feature::RegExp, Feature::Date])
         }
         LoadsCodeByName => {
             let mut features = features_opened_by(EvaluatesText);

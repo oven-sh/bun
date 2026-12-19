@@ -123,6 +123,16 @@ const CASES = {
     );
     log((await outcome(() => fetch(`${url}/first`), "path")).slice(url.length));
   },
+  async optionOnRequest() {
+    const [url, proxy] = await Promise.all(
+      [200, 203].map(status => answering(() => `HTTP/1.1 ${status} OK\r\n${EMPTY}`)),
+    );
+    log((await fetch(Object.assign(new Request(url), { proxy: { url: proxy, respectNoProxy: false } }))).status);
+  },
+  async arrayForTLS() {
+    const url = await answering(() => `HTTP/1.1 200 OK\r\n${EMPTY}`);
+    log(await outcome(async () => (await fetch(url, { tls: [{}] })).status, "name"));
+  },
   async engineBetweenRequests() {
     const port = await portOf(
       http.createServer(async (request, response) => (await text(request), startEngine(), response.end("a"))),

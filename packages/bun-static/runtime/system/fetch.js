@@ -77,6 +77,11 @@ function compressionFrom(given = false) {
     return { encoding, level: level ?? usual };
 }
 
+/** Bun also looks for these among the properties of a request. */
+const OPTION =
+  /^(url|method|headers|body|redirect|signal|(de)?compress|maxRedirects|session|tls|protocol|timeout|keepalive|verbose|unix|proxy)$/;
+const hasOwnOption = input => $isObject(input) && Object.getOwnPropertyNames(input).some(key => OPTION.test(key));
+
 const sharedPool = { idle: [], lifetime: 300e3, size: 64 };
 function planOf(input, init, bound) {
   if (!isDictionary(init) || isWatched()) return;
@@ -93,6 +98,7 @@ function planOf(input, init, bound) {
   } = init ?? {};
   const session = (bound ?? named) == null ? { pool: sharedPool } : settingsIn?.(bound ?? named);
   if (!session || verbose || protocol !== undefined || !(Number.isInteger(maxRedirects) && maxRedirects >= 0)) return;
+  if (Array.isArray(ownTLS) || hasOwnOption(input)) return;
   let { unix, proxy } = init ?? {};
   if (!unix && !proxy) [unix, proxy] = [session.unix, proxy === false ? proxy : session.proxy];
   if (typeof unix === "string" && /^[^/\0]/.test(unix)) unix = process.cwd() + "/" + unix;

@@ -911,7 +911,9 @@ describe("undici dispatchers", () => {
     });
   const socks5 = (socket: net.Socket) =>
     socket.once("data", async methods => {
-      const answer = async (...bytes: number[]) => (socket.write(Buffer.from(bytes)), (await once(socket, "data"))[0]);
+      // A reset is for the client to report: here it would fail whichever test runs.
+      const answer = (...bytes: number[]) =>
+        new Promise<Buffer>(resolve => socket.once("data", resolve).write(Buffer.from(bytes)));
       const hasLogin = methods.includes(2, 2);
       let ask = await answer(5, hasLogin ? 2 : 0);
       if (hasLogin) {
@@ -953,6 +955,7 @@ describe("undici dispatchers", () => {
   const named = (error: any) => error.cause?.code ?? error.code ?? error.name;
   const codeOf = (response: Promise<any>) =>
     response.then(res => (res.text ? res : res.body).text()).then(() => "resolved", named);
+  const disposable = (dispatcher: any, how = "destroy") => ({ [Symbol.asyncDispose]: () => dispatcher[how]() });
   async function run(script: string, env: Record<string, string> = {}) {
     const noProxy = Object.fromEntries(Object.entries(bunEnv).filter(([name]) => !/_proxy$/i.test(name)));
     await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: { ...noProxy, ...env }, stderr: "inherit" });
@@ -1048,21 +1051,21 @@ describe("undici dispatchers", () => {
       ["MockPool", "mock", () => mockAgent().get(plain.origin)],
     ])("%s sends (%s), for handlers of all versions", async (name, via, make) => {
       const dispatcher = make();
+      await using _ = disposable(dispatcher, "close");
       expect(dispatcher).toBeInstanceOf(undici.Dispatcher);
       expect(dispatcher.constructor).toBe(undici[name]);
       expect(dispatcher.constructor.name).toBe(name);
       const expected = via === "mock" ? { by: "mock" } : { by: "undici", via };
       expect([await json(dispatcher), await dispatchLegacy(dispatcher)]).toMatchObject([expected, expected]);
-      await dispatcher.close();
     });
 
     it.each(["redirect", "responseError", "retry", "dump", "dns", "cache", "decompress", "deduplicate"])(
       "interceptors.%s",
       async name => {
         const dispatcher = new undici.Agent().compose(undici.interceptors[name]());
+        await using _ = disposable(dispatcher);
         expect(await get(dispatcher)).toMatchObject({ statusCode: 200 });
         if (name !== "dump") expect(await dispatchLegacy(dispatcher)).toMatchObject({ url: "/" });
-        await dispatcher.destroy();
       },
     );
 
@@ -1120,14 +1123,14 @@ describe("undici dispatchers", () => {
       ["maxHeaderSize", "UND_ERR_HEADERS_OVERFLOW", () => ({ maxHeaderSize: 1e4 }), () => ({ path: "/large-head" })],
     ])("Agent with %s in its options: %s", async (_, code, options, opts) => {
       const agent = new undici.Agent(options());
+      await using __ = disposable(agent, "close");
       expect(await codeOf(get(agent, opts?.()))).toBe(code);
-      await agent.close();
     });
 
     it("ProxyAgent keeps its limits for http: origins", async () => {
       const agent = new undici.ProxyAgent({ uri: proxy.origin, maxResponseSize: 1 });
+      await using _ = disposable(agent, "close");
       expect(await codeOf(get(agent))).toBe("UND_ERR_RES_EXCEEDED_MAX_SIZE");
-      await agent.close();
     });
 
     it.each([
@@ -1137,10 +1140,10 @@ describe("undici dispatchers", () => {
     ])("ProxyAgent takes the credentials %s", async (written, sent) => {
       tunnels = [];
       const agent = new undici.ProxyAgent({ uri: `http://${written}@127.0.0.1:${proxy.port}`, requestTls: { ca } });
+      await using _ = disposable(agent, "close");
       await json(agent, { origin: secure.origin });
       await (await fetch(secure.origin, { dispatcher: agent, keepalive: false })).text();
       expect(tunnels).toEqual(["Basic " + btoa(sent), "Basic " + btoa(sent)]);
-      await agent.close();
     });
 
     it.each(["ProxyAgent", "Socks5ProxyAgent"])("%s decodes the credentials for SOCKS likewise", async name => {
@@ -1152,45 +1155,137 @@ describe("undici dispatchers", () => {
 
     describe("an abort before the request starts", () => {
       const origin = "http://a.test";
-      /** No lookup answers. */
-      function stuck(options?: object) {
-        const { promise: asked, resolve } = Promise.withResolvers();
-        const lookup = jest.fn(resolve);
-        return { agent: new undici.Agent({ connect: { lookup }, ...options }), asked, lookup };
+      /** No lookup answers, but for those in `first`. */
+      function stuck(make = (connect: object) => new undici.Agent({ connect }), ...first: Function[]) {
+        const { promise, resolve } = Promise.withResolvers();
+        const lookup = jest.fn<any>(resolve);
+        for (const answer of first) lookup.mockImplementationOnce(answer);
+        const agent = make({ lookup });
+        /** Until the lookup, or until `request` has failed without one. */
+        const asked = (request: Promise<unknown>) => Promise.race([promise, request]);
+        return { agent, asked, lookup, ...disposable(agent) };
       }
-      const mine = new Error("mine");
+      const found = (_: string, __: object, done: any) => setImmediate(done, null, [{ address: "127.0.0.1", family: 4 }]); // prettier-ignore
+      const mine = Object.assign(new Error(), { name: "mine" });
 
       it.each([
-        [mine, "Error"],
+        [mine, "mine"],
         [undefined, 20],
         ["", "UND_ERR_ABORTED"],
         [0, "UND_ERR_ABORTED"],
       ])("rejects at once: %p", async (reason, expected) => {
-        const [{ agent, asked }, controller] = [stuck(), new AbortController()];
+        await using it = stuck();
+        const controller = new AbortController();
+        const { signal } = controller;
         const send = () => [
-          get(agent, { origin, signal: controller.signal }),
-          request(origin, { dispatcher: agent, signal: controller.signal }),
-          undici.stream(origin, { dispatcher: agent, signal: controller.signal }, () => new PassThrough()),
+          get(it.agent, { origin, signal }),
+          request(origin, { dispatcher: it.agent, signal }),
+          undici.stream(origin, { dispatcher: it.agent, signal }, () => new PassThrough()),
+          request(plain.origin + "/hang", { signal }),
+          new Promise((_, reject) => undici.request(plain.origin + "/hang", { signal }, reject)),
         ];
-        const pending = send().map(codeOf);
-        await asked;
+        const pending = Promise.all(send().map(codeOf));
+        await it.asked(pending);
         controller.abort(reason);
-        expect(await Promise.all([...pending, ...send().map(codeOf)])).toEqual(Array(6).fill(expected));
-        await agent.destroy();
+        expect([...(await pending), ...(await Promise.all(send().map(codeOf)))]).toEqual(Array(10).fill(expected));
       });
 
-      it.each([undefined, 1])("frees the origin, connections: %p", async connections => {
-        const [{ agent, asked }, controller] = [stuck({ maxOrigins: 1, connections }), new AbortController()];
-        const pending = codeOf(get(agent, { origin, signal: controller.signal }));
-        await asked;
+      // It waits a tick for the end of a stream.
+      const post = () => ({ origin, method: "POST", body: Readable.from(["a"]) });
+      describe.each([undefined, 1])("connections: %p", connections => {
+        const make = (connect: object) => new undici.Agent({ connect, connections, maxOrigins: 1 });
+
+        it.each([
+          ["a GET", () => ({ origin }), false],
+          ["a stream", post, false],
+          ["a stream, in the same tick", post, true],
+        ])("frees the origin of %s", async (_, opts, isEarly) => {
+          await using it = stuck(make);
+          const [controller, heard] = [new AbortController(), jest.fn()];
+          it.agent.on("connectionError", heard).on("disconnect", heard);
+          const pending = codeOf(get(it.agent, { ...opts(), signal: controller.signal }));
+          if (!isEarly) await it.asked(pending);
+          controller.abort();
+          expect([await pending, await codeOf(get(it.agent))]).toEqual([20, "resolved"]);
+          expect([it.lookup, heard].map(fn => fn.mock.calls.length)).toEqual([isEarly ? 0 : 1, 0]);
+        });
+
+        /** As for a tunnel, undici cannot cancel the attempt. */
+        function slowly() {
+          const connect = jest.fn();
+          const agent = make(connect);
+          async function answer() {
+            const socket = net.connect(plain.port, "127.0.0.1");
+            await once(socket, "connect");
+            connect.mock.calls[0][1](null, socket);
+          }
+          return { agent, answer, connect, ...disposable(agent) };
+        }
+
+        it("keeps a tunnel for the next request", async () => {
+          await using it = slowly();
+          const controller = new AbortController();
+          const pending = [{ origin }, post()].map(opts => codeOf(get(it.agent, { ...opts, signal: controller.signal }))); // prettier-ignore
+          controller.abort();
+          expect(await Promise.all(pending)).toEqual([20, 20]);
+          const next = codeOf(get(it.agent, { origin }));
+          expect(it.connect).toHaveBeenCalledTimes(1);
+          await it.answer();
+          expect(await next).toBe("resolved");
+        });
+
+        it("frees the origin of a tunnel for another server name", async () => {
+          await using it = slowly();
+          for (const servername of ["a.test", "b.test"]) {
+            const controller = new AbortController();
+            const pending = codeOf(get(it.agent, { origin: "https://a.test", servername, signal: controller.signal }));
+            controller.abort();
+            expect(await pending).toBe(20);
+          }
+          await it.answer();
+          expect(it.agent.stats).toEqual({});
+        });
+      });
+
+      it.each([0, 1])("frees the origin of a Socks5ProxyAgent, unless a request waits: %p", async waiting => {
+        await using silent = await listen(net.createServer(), "socks5");
+        const [agent, controller] = [new undici.Socks5ProxyAgent(silent.origin), new AbortController()];
+        await using _ = disposable(agent);
+        const pools = agent[Object.getOwnPropertySymbols(agent).find(symbol => symbol.description === "pools")!];
+        const pending = codeOf(get(agent, { ...post(), signal: controller.signal }));
+        expect(pools.size).toBe(1);
         controller.abort();
-        await Promise.all([pending, once(agent, "connectionError")]);
-        expect(await codeOf(get(agent))).toBe("resolved");
-        await agent.destroy();
+        if (waiting) void codeOf(get(agent, post()));
+        expect([await pending, pools.size]).toEqual([20, waiting]);
+      });
+
+      it("does not close what a `factory` has made", async () => {
+        const [pool, controller] = [new undici.Pool(plain.origin), new AbortController()];
+        const agent = new undici.Agent({ factory: () => pool });
+        await using _ = disposable(agent);
+        const pending = codeOf(get(agent, { signal: controller.signal }));
+        controller.abort();
+        expect([await pending, await codeOf(get(agent))]).toEqual([20, "resolved"]);
+      });
+
+      it("keeps the origin of a response that outlives `clientTtl`", async () => {
+        await using server = await listen(http.createServer((_, res) => res.write("a")));
+        const [controller, opts] = [new AbortController(), { origin: `${origin}:${server.port}` }];
+        let running;
+        {
+          await using it = stuck(connect => new undici.Agent({ connect, clientTtl: 1000 }), found);
+          running = codeOf(Promise.resolve((await get(it.agent, opts)).body));
+          jest.setSystemTime(Date.now() + 2000);
+          const pending = codeOf(get(it.agent, { ...opts, signal: controller.signal }));
+          await it.asked(pending);
+          controller.abort();
+          expect([await pending, Object.keys(it.agent.stats)]).toEqual([20, [opts.origin]]);
+        }
+        expect(await running).toBe("UND_ERR_DESTROYED");
       });
 
       const legacy = ["onConnect", "onHeaders", "onData", "onComplete", "onError"];
-      it.each<[string, () => Function]>([
+      describe.each<[string, () => Function]>([
         ["decompress()", undici.interceptors.decompress],
         ["cache()", undici.interceptors.cache],
         [
@@ -1198,59 +1293,287 @@ describe("undici dispatchers", () => {
           () => (dispatch: Function) => (opts: object, handler: any) =>
             dispatch(opts, Object.fromEntries(legacy.map(name => [name, handler[name].bind(handler)]))),
         ],
-      ])("is not retried over %s", async (_, interceptor) => {
-        const [{ agent, asked, lookup }, controller] = [stuck(), new AbortController()];
-        const retries = new undici.RetryAgent(agent.compose(interceptor()), { minTimeout: 1 });
-        const pending = get(retries, { origin, signal: controller.signal }).catch((error: unknown) => error);
-        await asked;
+      ])("is not retried over %s", (_, interceptor) => {
+        it("by a RetryAgent", async () => {
+          await using it = stuck();
+          const controller = new AbortController();
+          const retries = new undici.RetryAgent(it.agent.compose(interceptor()), { minTimeout: 1 });
+          const pending = get(retries, { origin, signal: controller.signal }).catch((error: unknown) => error);
+          await it.asked(pending);
+          controller.abort(mine);
+          expect([await pending, it.lookup.mock.calls.length]).toEqual([mine, 1]);
+        });
+
+        it("by a retry() below another", async () => {
+          const again = (_: string, __: object, done: any) =>
+            setImmediate(done, Object.assign(new Error(), { code: "EAI_AGAIN" }));
+          await using it = stuck(undefined, again);
+          const below = it.agent.compose(interceptor(), undici.interceptors.retry({ minTimeout: 1 }));
+          const retries = new undici.RetryAgent(below, { minTimeout: 1, errorCodes: ["EAI_AGAIN"] });
+          const controller = new AbortController();
+          const pending = get(retries, { origin, signal: controller.signal }).catch((error: unknown) => error);
+          await it.asked(pending);
+          controller.abort(mine);
+          expect([await pending, it.lookup.mock.calls.length]).toEqual([mine, 2]);
+        });
+      });
+
+      it("is not retried over deduplicate(), for any request of the signal", async () => {
+        await using it = stuck();
+        const controller = new AbortController();
+        const retries = new undici.RetryAgent(it.agent.compose(undici.interceptors.deduplicate()), { minTimeout: 1 });
+        const send = () => get(retries, { origin, signal: controller.signal }).catch((error: unknown) => error);
+        const pending = Promise.all([send(), send()]);
+        await it.asked(pending);
         controller.abort(mine);
-        expect([await pending, lookup.mock.calls.length]).toEqual([mine, 1]);
-        await agent.destroy();
+        expect([await pending, it.lookup.mock.calls.length]).toEqual([[mine, mine], 1]);
+      });
+
+      const reset = Object.assign(new Error(), { code: "ECONNRESET" });
+      it.each([
+        [mine, "mine"],
+        ["", "UND_ERR_ABORTED"],
+      ])("ends the retries of a dispatcher that does not hear of it: %p", async (reason, expected) => {
+        const dispatch = jest.fn((_: object, handler: any) => setImmediate(() => handler.onResponseError(null, reset)));
+        const [retries, controller] = [new undici.RetryAgent({ dispatch }, { minTimeout: 1 }), new AbortController()];
+        const pending = codeOf(get(retries, { origin, signal: controller.signal }));
+        controller.abort(reason);
+        expect([await pending, dispatch.mock.calls.length]).toEqual([expected, 1]);
+      });
+
+      it.each([true, false])("clears the timer of a retry that is still being decided: %p", isPending => {
+        let below: any, above: any, decide: any;
+        using timer = setTimeout(() => {}, 1e6);
+        const retry = (_: unknown, __: unknown, done: Function) => (isPending ? (decide = done) : done(null), timer);
+        const dispatch = (_: object, handler: object) => (below = handler);
+        const [controller, heard] = [new AbortController(), jest.fn()];
+        const handler = {
+          onRequestStart: (controller: unknown) => (above = controller),
+          onResponseStart: (_: unknown, status: number) => heard(status),
+          onResponseError: (_: unknown, error: unknown) => heard(error),
+        };
+        const retries = new undici.RetryAgent({ dispatch }, { retry, throwOnError: false });
+        const replace = (dispatch: Function) => (opts: object, _: object) => dispatch(opts, handler);
+        void get(retries.compose(replace), { origin, signal: controller.signal });
+        const attempt = { abort() {}, pause() {}, resume() {} };
+        below.onRequestStart(attempt);
+        below.onResponseStart(attempt, 503, {});
+        controller.abort(mine);
+        below.onResponseError(attempt, reset);
+        expect((timer as any)._destroyed).toBe(isPending);
+        decide?.(reset);
+        above.abort(mine);
+        expect(heard.mock.calls).toEqual([[mine]]);
+      });
+
+      describe.each<[string, () => Function]>([
+        ["cache()", undici.interceptors.cache],
+        ["dump()", undici.interceptors.dump],
+      ])("with Bun's client below %s", (name, interceptor) => {
+        /** The first response has to be revalidated. */
+        async function again(answer: http.RequestListener, below: any, ...signals: (AbortSignal | undefined)[]) {
+          const heard = jest.fn(answer).mockImplementationOnce((_, res) => {
+            res.writeHead(200, { "cache-control": "max-age=60, no-cache", etag: '"a"' }).end();
+          });
+          await using server = await listen(http.createServer(heard));
+          const dispatcher = new undici.Agent().compose([below, interceptor()].flat());
+          await using _ = disposable(dispatcher);
+          expect(await codeOf(request(server.origin, { dispatcher }))).toBe("resolved");
+          const codes = await Promise.all(
+            signals.map(signal => codeOf(request(server.origin, { dispatcher, signal }))),
+          );
+          await dispatcher.close();
+          expect(heard.mock.calls[1][0].headers["if-none-match"]).toBe(name === "cache()" ? '"a"' : undefined);
+          return [...codes, heard.mock.calls.length];
+        }
+
+        it.each([
+          [mine, "mine"],
+          ["", "UND_ERR_ABORTED"],
+        ])("does not send the retry: %p", async (reason, expected) => {
+          const controller = new AbortController();
+          const retry = jest
+            .fn((error: unknown, _: unknown, done: Function) => done(error))
+            .mockImplementationOnce((_, __, done) => (controller.abort(reason), done(null)));
+          const below = undici.interceptors.retry({ retry });
+          expect(await again((_, res) => res.writeHead(503).end(), below, controller.signal)).toEqual([expected, 2]);
+        });
+
+        it("does not follow the redirect, and tells the handler", async () => {
+          const [controller, seen] = [new AbortController(), jest.fn()];
+          const answer = (_: unknown, res: any) => (controller.abort(mine), res.writeHead(302, { location: "/a" }).end()); // prettier-ignore
+          const watch = (dispatch: Function) => (opts: any, handler: any) =>
+            dispatch(
+              opts,
+              Object.assign(new undici.DecoratorHandler(handler), {
+                onRequestStart: (...args: any[]) => (seen(opts.path), handler.onRequestStart(...args)),
+                onResponseError: (...args: any[]) => (seen(args[0].aborted), handler.onResponseError(...args)),
+              }),
+            );
+          const below = [watch, undici.interceptors.redirect({ maxRedirections: 1 })];
+          expect(await again(answer, below, controller.signal)).toEqual(["mine", 2]);
+          expect(seen.mock.calls.flat()).toEqual(["/", "/", "/a", true]);
+        });
+
+        it("leaves what deduplicate() shares to the other request", async () => {
+          const controller = new AbortController();
+          const answer = (_: unknown, res: any) => (controller.abort(mine), res.writeHead(304, { etag: '"a"' }).end());
+          const below = undici.interceptors.deduplicate();
+          expect(await again(answer, below, controller.signal, undefined)).toEqual(["mine", "resolved", 2]);
+        });
+      });
+
+      /** Sends a request of its own in place of the one that it gets. */
+      function adding(signal?: AbortSignal) {
+        const { promise: status, resolve, reject } = Promise.withResolvers();
+        const added = {
+          onRequestStart() {},
+          onResponseStart: (_: unknown, status: number) => resolve(status),
+          onResponseError: (_: unknown, error: unknown) => reject(error),
+        };
+        const add = (dispatch: Function) => (opts: object, _: object) =>
+          setImmediate(dispatch, { ...opts, signal }, added);
+        return { add, status };
+      }
+
+      describe.each([
+        ["no", undefined],
+        ["another", AbortSignal.abort()],
+      ])("does not keep what an interceptor adds with %s signal", (_, signal) => {
+        it("from being retried", async () => {
+          const [mock, controller, { add, status }] = [mockAgent(), new AbortController(), adding(signal)];
+          await using _ = disposable(mock.get(origin));
+          mock.get(origin).intercept({ path: "/" }).replyWithError(reset).times(2);
+          mock.get(origin).intercept({ path: "/" }).reply(200);
+          const dispatcher = mock.compose(undici.interceptors.retry({ minTimeout: 1 }), add);
+          void get(dispatcher, { origin, signal: controller.signal });
+          controller.abort(mine);
+          expect(await status).toBe(200);
+        });
+
+        it("from Bun's client", async () => {
+          const [controller, { add, status }] = [new AbortController(), adding(signal)];
+          const dispatcher = new undici.Agent().compose(add);
+          await using _ = disposable(dispatcher);
+          void request(plain.origin, { dispatcher, signal: controller.signal });
+          controller.abort(mine);
+          expect(await status).toBe(200);
+        });
+      });
+
+      it.each([
+        ["the refresh of cache()", 2, '"a"'],
+        ["what cache() fetches after a 304 for another ETag", 3, undefined],
+      ])("does not keep %s from being retried", async (_, failing, validator) => {
+        const [controller, { promise: retried, resolve, reject }] = [new AbortController(), Promise.withResolvers()];
+        let count = 0;
+        await using server = await listen(
+          http.createServer((req, res) => {
+            if (++count === 2) controller.abort();
+            if (count === failing) return void req.socket.destroy();
+            if (count > failing) resolve(req.headers["if-none-match"]);
+            const [status, etag] = count === 2 ? [304, '"b"'] : [200, '"a"'];
+            const date = new Date().toUTCString();
+            res.writeHead(status, { "cache-control": "max-age=60, stale-while-revalidate=600", date, etag }).end();
+          }),
+        );
+        const { cache, retry } = undici.interceptors;
+        const onResponseError = (_: unknown, error: unknown) => reject(error);
+        const watch = (dispatch: Function) => (opts: object, handler: object) =>
+          dispatch(opts, Object.assign(new undici.DecoratorHandler(handler), { onResponseError }));
+        const agent = new undici.Agent().compose(retry({ minTimeout: 1 }), watch, cache());
+        await using __ = disposable(agent);
+        expect(await codeOf(get(agent, { origin: server.origin }))).toBe("resolved");
+        jest.setSystemTime(Date.now() + 120e3);
+        await codeOf(get(agent, { origin: server.origin, signal: controller.signal }));
+        expect(await retried).toBe(validator);
       });
 
       it("has an error, also from pipeline()", async () => {
-        const [{ agent, asked }, heard] = [stuck(), jest.fn()];
-        const { signal } = new AbortController();
-        const pipeline = agent.pipeline({ origin, path: "/", method: "GET", signal }, () => {});
-        await asked;
+        await using it = stuck();
+        const [{ signal }, heard] = [new AbortController(), jest.fn()];
+        const pipeline = it.agent.pipeline({ origin, path: "/", method: "GET", signal }, () => {});
+        await it.asked(once(pipeline, "close"));
         diagnosticsChannel.subscribe("undici:request:error", heard);
-        pipeline.on("error", () => {}).destroy();
-        diagnosticsChannel.unsubscribe("undici:request:error", heard);
+        try {
+          pipeline.on("error", () => {}).destroy();
+        } finally {
+          diagnosticsChannel.unsubscribe("undici:request:error", heard);
+        }
         expect(heard.mock.calls.map(([{ error }]) => error?.code)).toEqual(["UND_ERR_ABORTED"]);
-        await agent.destroy();
       });
 
-      it("leaves the next connection to the ModuleGraph of the Client", async () => {
-        const { promise: asked, resolve } = Promise.withResolvers();
-        const lookup = jest.fn((_, __, done) => setImmediate(done, null, [{ address: "127.0.0.1", family: 4 }]));
-        lookup.mockImplementationOnce(resolve as any);
-        const client = new undici.Client(`https://localhost:${secure.port}`, { connect: { ca, lookup } });
+      /** Its ModuleGraph aborts, and is gone. */
+      function tenant(dispatcher: object, opts?: object) {
         const graph = new Bun.ModuleGraph();
         const controller = graph.run(() => new AbortController());
-        graph.run(() => void get(client, { servername: "a.test", signal: controller.signal }).catch(() => {}));
-        const response = codeOf(get(client));
-        await asked;
-        graph.run(() => controller.abort());
-        graph.dispose();
+        graph.run(() => void get(dispatcher, { ...opts, signal: controller.signal }).catch(() => {}));
+        return { [Symbol.dispose]: () => (graph.run(() => controller.abort()), graph.dispose()) };
+      }
+
+      it("leaves the next connection to the ModuleGraph of the Client", async () => {
+        const url = `https://localhost:${secure.port}`;
+        await using it = stuck(connect => new undici.Client(url, { connect: { ca, ...connect } }));
+        let response;
+        {
+          using _ = tenant(it.agent, { servername: "a.test" });
+          response = codeOf(get(it.agent));
+          await it.asked(response);
+          it.lookup.mockImplementation(found);
+        }
         expect(await response).toBe("resolved");
-        await client.destroy();
+      });
+
+      it("leaves close() to the ModuleGraph of the Pool", async () => {
+        const http1 = http.createServer();
+        await using server = await listen(http1);
+        const pool = new undici.Pool(server.origin, { connections: 1 });
+        await using _ = disposable(pool);
+        const response = codeOf(get(pool));
+        const [, res] = await Promise.race([once(http1, "request"), response]);
+        let closed;
+        {
+          using _ = tenant(pool);
+          closed = pool.close();
+        }
+        res.end();
+        expect(await Promise.all([response, closed])).toEqual(["resolved", null]);
       });
     });
 
-    it("a cache in `interceptors` goes by the origin of its Pool", async () => {
-      await using other = await listen(
-        http.createServer((req, res) => {
-          if (req.url === "/") res.writeHead(302, { location: plain.origin + "/asset" }).end();
-          else res.writeHead(200, { "cache-control": "max-age=60" }).end("{}");
-        }),
-      );
-      const cache = undici.interceptors.cache({ store: new undici.cacheStores.MemoryCacheStore() });
-      const pool = new undici.Pool(other.origin, { maxRedirections: 1, interceptors: { Pool: [cache] } });
-      const agent = new undici.Agent().compose(cache);
-      expect(await json(pool, { origin: other.origin })).toEqual({});
-      expect(await json(agent, { path: "/asset" })).toMatchObject({ url: "/asset" });
-      await Promise.all([pool.destroy(), agent.destroy()]);
+    it.each([false, 0, ""])("request() takes %p for no signal", async (signal: any) => {
+      const agent = new undici.Agent();
+      await using _ = disposable(agent);
+      const dispatchers = [undefined, agent, agent.compose(undici.interceptors.retry())];
+      const send = (dispatcher: any) => codeOf(request(plain.origin, { dispatcher, signal }));
+      expect(await Promise.all(dispatchers.map(send))).toEqual(Array(3).fill("resolved"));
     });
+
+    it("retry() takes an interceptor that wraps its handler in a Proxy", async () => {
+      let count = 0;
+      await using server = await listen(http.createServer((_, res) => (count++ ? res.end() : res.destroy())));
+      const agent = new undici.Agent().compose(
+        (dispatch: Function) => (opts: object, handler: object) => dispatch(opts, new Proxy(handler, {})),
+        undici.interceptors.retry({ minTimeout: 1 }),
+      );
+      await using _ = disposable(agent);
+      expect(await codeOf(get(agent, { origin: server.origin }))).toBe("resolved");
+    });
+
+    it.each(["Agent", "BalancedPool", "Pool", "Client"])(
+      "`interceptors` of %s get the origin that compose() passes, and have no cache",
+      async name => {
+        const origin = name === "Agent" ? undefined : name === "BalancedPool" ? null : plain.origin;
+        const note = jest.fn((dispatch: Function, _origin: unknown) => dispatch);
+        const store = { get: jest.fn(), createWriteStream() {}, delete() {} };
+        const options = { interceptors: { [name]: [note, null, undici.interceptors.cache({ store })] } };
+        const dispatcher = name === "Agent" ? new undici.Agent(options) : new undici[name](plain.origin, options);
+        await using _ = disposable(dispatcher.compose(note));
+        expect(await codeOf(get(dispatcher))).toBe("resolved");
+        expect(note.mock.calls.map(call => call[1])).toStrictEqual([origin, origin]);
+        expect(store.get).not.toHaveBeenCalled();
+      },
+    );
 
     // What a copy of undici in a bundle passes.
     class ForeignFormData extends Map<string, unknown> {
@@ -1281,6 +1604,7 @@ describe("undici dispatchers", () => {
       };
       const interceptors = { Client: [note("c")], Pool: [note("p")], Agent: [note("a1"), note("a2")] };
       const agent = new undici.Agent({ maxRedirections: 1, interceptors });
+      await using _ = disposable(agent);
       expect(await get(agent, { path: "/to?url=/", maxRedirections: 0 })).toMatchObject({ statusCode: 302 });
       expect(order).toEqual(["a1", "a2", "p", "c"]);
       expect(await json(agent, { path: "/to?url=/%E2%82%AC", dispatcher: agent })).toMatchObject({ url: "/%E2%82%AC" });
@@ -1288,7 +1612,6 @@ describe("undici dispatchers", () => {
       const error = await get(agent, { path: "/404", throwOnError: true }).catch((error: unknown) => error);
       expect(error).toBeInstanceOf(undici.errors.ResponseStatusCodeError);
       expect(error).toMatchObject({ statusCode: 404, body: { url: "/404" } });
-      await agent.destroy();
     });
 
     it.each([
@@ -1431,21 +1754,21 @@ describe("undici dispatchers", () => {
     it("Client keeps its timers under fake timers", async () => {
       jest.useFakeTimers();
       const client = new undici.Client(plain.origin, { headersTimeout: 1 });
+      await using _ = disposable(client);
       expect(await codeOf(get(client, { path: "/hang" }))).toBe("UND_ERR_HEADERS_TIMEOUT");
       expect(jest.getTimerCount()).toBe(0);
-      await client.destroy();
     });
 
     it("Client does not take what came in on an idle connection for a response", async () => {
       const response = (body: string) => `HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\n${body}`;
       await using server = await listen(net.createServer(s => s.on("data", () => s.write(response("real")))));
       const client = new undici.Client(server.origin);
+      await using _ = disposable(client);
       await (await get(client)).body.text();
       // What follows a timer runs its immediates before the next poll.
       await Bun.sleep(1);
       for (const socket of server.sockets) socket.write(response("fake"));
       expect(await (await get(client)).body.text()).toBe("real");
-      await client.destroy();
     });
 
     it("MockAgent holds for each redirect, and fake timers drive its delays", async () => {
@@ -1636,9 +1959,9 @@ describe("undici dispatchers", () => {
       await using server = http.createServer(echo).listen(socketPath);
       await once(server, "listening");
       const dispatcher = new undici.Agent({ connect: { socketPath } });
+      await using _ = disposable(dispatcher, "close");
       const response = await fetch("http://a.test/to?url=http://b.test/", { dispatcher });
       expect(await response.json()).toMatchObject({ headers: { host: "b.test" } });
-      await dispatcher.close();
     });
 
     it("an object in place of a URL does not go around an EnvHttpProxyAgent", async () => {

@@ -4,7 +4,7 @@ Late: a file or a module loads when it is used, not with the first `new Agent()`
 Own: what script has put on Object.prototype is no option, as for Bun's fetch().
 5 to 7: packages that were written for these versions get this module too.
 
-pipeline() aborts without a reason.
+pipeline() aborts without a reason. The hook knows its signal, for abortedSignal().
 --- a/lib/api/abort-signal.js
 +++ b/lib/api/abort-signal.js
 @@ -69,3 +69,4 @@
@@ -13,6 +13,13 @@ pipeline() aborts without a reason.
 +  return (remove) => {
 +    const cancel = (reason) => remove(reason || new RequestAbortedError())
      if (handler.reason) {
+@@ -101,3 +102,5 @@
+ 
+-  dispatcher.dispatch({ ...opts, [kQueuedAbort]: queuedAbortHook(handler) }, handler)
++  const hook = queuedAbortHook(handler)
++  hook[kQueuedAbort] = opts.signal
++  dispatcher.dispatch({ ...opts, [kQueuedAbort]: hook }, handler)
+ }
 
 request() has formData() with any dispatcher.
 --- a/lib/api/readable.js
@@ -92,7 +99,7 @@ Late. Own. 5 to 7: HTTP/2 is opt-in. An IP address is no server name, which an h
 +  ResponseStatusCodeError,
    ResponseError,
 
-Late. The controller is for the callbacks of 5 to 7.
+Late. The controller is for the callbacks of 5 to 7. Bun's client starts a request at once, and dump() replaces abort().
 --- a/lib/core/request.js
 +++ b/lib/core/request.js
 @@ -24,3 +24,2 @@
@@ -106,6 +113,10 @@ Late. The controller is for the callbacks of 5 to 7.
 +  get channels () { return require('./diagnostics.js').channels }
 +
    constructor (origin, {
+@@ -471,2 +474,3 @@
+   onQueuedAbort (reason) {
++    if (this[kController]) return RequestController.prototype.abort.$call(this[kController], reason)
+     this[kController] = createAbortedController(reason)
 
 Late. 5 to 7: the Blob of another library is a Blob.
 --- a/lib/core/util.js
@@ -136,7 +147,7 @@ Late. 5 to 7: the Blob of another library is a Blob.
 +    if (Object.getPrototypeOf(stream).constructor.name === 'IncomingMessage') {
        // See: https://github.com/nodejs/node/pull/38505/files
 
-Late.
+Late. Unused: see client.js. What a `factory` makes can be shared, or hold requests back.
 --- a/lib/dispatcher/agent.js
 +++ b/lib/dispatcher/agent.js
 @@ -5,5 +5,3 @@
@@ -153,6 +164,10 @@ Late.
 +    ? new (require('./client'))(origin, opts)
 +    : new (require('./pool'))(origin, opts)
  }
+@@ -151,2 +149,3 @@
+ 
++      if (this[kFactory] === defaultFactory) dispatcher.on('unused', closeClientIfUnused)
+       this[kClients].set(key, dispatcher)
 
 The check of an idle socket has to come after a poll.
 --- a/lib/dispatcher/client-h1.js
@@ -169,7 +184,8 @@ The check of an idle socket has to come after a poll.
 +  }) })
  }
 
-Late. Own. 5 to 7: `throwOnError` is no error. An Agent lets go of an origin when it hears that the connection failed or closed.
+Late. Own. 5 to 7: `throwOnError` is no error.
+Unused: an agent lets go of an origin when a connection fails or closes. After an abort there can be none.
 --- a/lib/dispatcher/client.js
 +++ b/lib/dispatcher/client.js
 @@ -4,3 +4,3 @@
@@ -187,13 +203,19 @@ Late. Own. 5 to 7: `throwOnError` is no error. An Agent lets go of an origin whe
 -    const request = new Request(this[kUrl].origin, opts, handler)
 +    const request = new Request(this[kUrl].origin, { __proto__: null, ...opts, throwOnError: null }, handler)
  
-@@ -531,3 +531,5 @@
-   if (cancel !== null && client[kSize] === 0) {
--    cancel(new InformationalError('no request waits for this connection'))
-+    const err = new InformationalError('no request waits for this connection')
-+    cancel(err)
-+    client.emit('connectionError', client[kUrl], [client], err)
+@@ -518,3 +518,3 @@
+ 
+-  if (client[kCancelConnect] !== null && client[kSize] === 0) {
++  if (client[kSize] === 0) {
+     // The drain is emitted in a microtask: check once a Pool had the chance to
+@@ -533,2 +533,3 @@
    }
++  if (!client[kConnecting]) client.emit('unused')
+ }
+@@ -667,2 +668,3 @@
+         client[kResume]()
++        cancelUnusedConnect(client)
+         return
 
 Late. 5 to 7: their handlers, and `dispatcher` in the options is no error.
 --- a/lib/dispatcher/dispatcher-base.js
@@ -259,6 +281,23 @@ Own. Reads the environment as fetch() does: ALL_PROXY, empty values, the rules o
 -    if (!this.#shouldProxy(hostname, port)) {
 +    if (this.#opts.noProxy == null ? require('../bun').isNoProxy(hostname, port) : !this.#shouldProxy(hostname, port)) {
        return this[kNoProxyAgent]
+
+Closes in the Bun.ModuleGraph of the pool, not in the one that aborts. Unused: see client.js.
+--- a/lib/dispatcher/pool-base.js
++++ b/lib/dispatcher/pool-base.js
+@@ -197,3 +197,3 @@
+     if (this[kClosedResolve] && this[kQueued] === 0) {
+-      closeClients(this).then(this[kClosedResolve])
++      item.runInAsyncScope(() => closeClients(this).then(this[kClosedResolve]))
+     }
+@@ -344,2 +344,7 @@
+       .on('drain', this[kOnDrain].bind(this, client))
++      .on('unused', () => {
++        const { kConnecting } = require('../core/symbols')
++        if (this[kSize] || this[kClients].some(other => other[kConnecting])) return
++        if (![...this[kRetiring].keys()].some(other => other[kSize])) this.emit('unused')
++      })
+       .on('connect', this[kOnConnect])
 
 Late. Takes the credentials that fetch() takes. Keeps its limits for http: origins and passes allowH2 on. Tells its Agent which proxy it is. 5 to 7: that Agent follows redirects.
 --- a/lib/dispatcher/proxy-agent.js
@@ -332,7 +371,7 @@ Late. Takes the credentials that fetch() takes. Keeps its limits for http: origi
 +      [require('../bun').kProxy]: { opts, protocol, url: origin, headers: this[kProxyHeaders], respectNoProxy: false },
        factory,
 
-Own. Decodes credentials as ProxyAgent does.
+Own. Decodes credentials as ProxyAgent does. Unused: see client.js.
 --- a/lib/dispatcher/socks5-proxy-agent.js
 +++ b/lib/dispatcher/socks5-proxy-agent.js
 @@ -43,2 +43,3 @@
@@ -344,6 +383,10 @@ Own. Decodes credentials as ProxyAgent does.
 -    this[kRequestTls] = requestTls
 +    this[kRequestTls] = { __proto__: null, ...requestTls }
      this[kRequestTlsTimeout] = requestTlsTimeout
+@@ -311,2 +312,3 @@
+ 
++        pool.on('unused', closePoolIfUnused)
+         pool.on('disconnect', closePoolIfUnused)
 
 5 to 7: `maxRedirections` may come back to a URL. A Location in UTF-8 is read as UTF-8.
 --- a/lib/handler/redirect-handler.js
@@ -359,14 +402,25 @@ Own. Decodes credentials as ProxyAgent does.
 +    for (const historyUrl of this.mayComeBack ? [] : this.history) {
        if (historyUrl.toString() === redirectUrlString) {
 
-Not every handler passes on the controller of a request that was aborted before it started.
+An abort ends the retries also if the failed controller does not show it: decompress(), cache() and dump() can hide it. The hook of a retry knows the signal too.
 --- a/lib/handler/retry-handler.js
 +++ b/lib/handler/retry-handler.js
-@@ -611,3 +611,3 @@
-     // the consumer aborted it to decide retry-vs-propagate.
--    if (controller?.aborted || isDisturbed(this.opts.body) || (this.headersSent && (!this.resume || !this.retryOpts.resume))) {
-+    if (controller?.aborted || this.opts.signal?.aborted || isDisturbed(this.opts.body) || (this.headersSent && (!this.resume || !this.retryOpts.resume))) {
-       this.handler.onResponseError?.(this.controllerProxy, err)
+@@ -592,2 +592,3 @@
+       }
++      this.opts[kQueuedAbort][kQueuedAbort] = onQueued?.[kQueuedAbort]
+     }
+@@ -614,2 +615,11 @@
+       return
++    }
++
++    const signal = require('../bun').abortedSignal(this.opts)
++    if (signal) {
++      if (this.retryPending) clearTimeout(this.retryTimer)
++      this.aborted = true
++      this.retryPending = false
++      this.handler.onResponseError?.(this.controllerProxy, signal.reason || new RequestAbortedError())
++      return
+     }
 
 Tells its Agent, which has the mocks among its clients. 5 to 7: `maxRedirections`.
 --- a/lib/mock/mock-agent.js

@@ -3,7 +3,7 @@ const upstream = require("internal/undici/upstream");
 const AsyncContextFrame = require("internal/async_context_frame");
 const errors = upstream.core_errors();
 const { kBody, kClients, kClose, kClosed, kDestroy, kDestroyed } = upstream.core_symbols();
-const { kDispatch, kOriginless, kResume, kUrl } = upstream.core_symbols();
+const { kDispatch, kInterceptorKind, kOriginless, kQueuedAbort, kResume, kUrl } = upstream.core_symbols();
 const { kHttpProxyAgent, kHttpsProxyAgent, kNoProxyAgent } = upstream.core_symbols();
 const { kMockAgent } = upstream.mock_mock_symbols();
 
@@ -155,7 +155,11 @@ function adopt(Base: new (...args: any[]) => any, at: number) {
       const interceptors: any[] = [];
       for (let i = level < 0 ? levels.length : level; i < levels.length; i++) {
         const some = own(options.interceptors)[levels[i]];
-        for (let j = 0; $isArray(some) && j < some.length; j++) $arrayPush(interceptors, some[j]);
+        for (let j = 0; $isArray(some) && j < some.length; j++) {
+          const interceptor = some[j];
+          // The versions that have cache() ignore this option. Here it would be below `maxRedirections`, which compose() refuses.
+          if (interceptor && interceptor[kInterceptorKind] !== "cache") $arrayPush(interceptors, interceptor);
+        }
       }
       if (level >= 0) options.interceptors = undefined;
       if (!at) tidy(options);
@@ -368,6 +372,12 @@ function timeoutError(phase: Phase) {
 /** MockAgent puts its mocks among the clients of its Agent, which must not send past them. */
 const isMock = (client: any) => client?.[kMockAgent]?.isMockActive;
 
+/** Of the caller. An interceptor that drops the hook, as cache() does to refresh, or changes `signal` sends for itself. */
+function abortedSignal(opts: any) {
+  const signal = opts[kQueuedAbort]?.[kQueuedAbort];
+  if (signal?.aborted && signal === opts.signal) return signal;
+}
+
 let NativeRequest: any;
 
 class NativeClient {
@@ -506,11 +516,11 @@ class NativeClient {
       route = own({ ...route, headersTimeout: headersTimeout ?? route.headersTimeout });
       route.bodyTimeout = bodyTimeout ?? route.bodyTimeout;
     }
-    this.#carry(request, route);
+    this.#carry(request, route, opts);
     return true;
   }
 
-  async #carry(request: any, route: any) {
+  async #carry(request: any, route: any, opts: any) {
     const controller = new AbortController();
     let pending: Promise<Response> | undefined, resume: (() => void) | undefined;
     const abort = (error?: unknown) => {
@@ -521,6 +531,9 @@ class NativeClient {
     };
     try {
       request.onRequestStart(abort, null);
+      // A revalidation of cache() keeps the controller to itself.
+      const signal = abortedSignal(opts);
+      if (signal) request.onQueuedAbort(signal.reason);
       if (request.aborted) return;
       const headers: [string, string][] = [];
       for (let i = 0; i < request.headers.length; i += 2) {
@@ -603,6 +616,7 @@ function defaultAgent() {
 }
 
 export default {
+  abortedSignal,
   addLegacyCallbacks,
   adopt,
   basicAuthorization,

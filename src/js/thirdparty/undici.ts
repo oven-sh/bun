@@ -249,7 +249,7 @@ async function send(url: string | URL, options?: RequestOptions) {
 
   const init = {
     __proto__: null,
-    signal,
+    signal: signal || undefined,
     mode: "cors",
     method,
     headers: inputHeaders || kEmptyObject,
@@ -260,6 +260,7 @@ async function send(url: string | URL, options?: RequestOptions) {
     dispatcher,
   };
   const resp: Response = await (route ? fetchWithoutDispatcher(url, init, route) : fetch(url, init)).catch(error => {
+    error ||= new (require("internal/undici/upstream").core_errors().RequestAbortedError)();
     throw (Error.isError(error) && error.message === "fetch failed" && error.cause) || error;
   });
 

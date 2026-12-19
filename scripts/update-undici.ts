@@ -41,6 +41,8 @@ const rewrites: [files: RegExp, from: RegExp, to: string][] = [
     "{ deref: () => socket }$1; socket.once('close', clearConnectTimeout)",
   ],
   [/^core\/request$/, /(?<= |\()channels\./g, "this.channels?."],
+  // An interceptor can wrap this handler in a Proxy, as before 8.13.
+  [/^handler\/retry-handler$/, /#(?=queuedCancel|tracksQueuedRetry)/g, ""],
   // After abort("") or abort(0), request() would resolve without a response.
   [/^api\//, /\?\?(?= new RequestAbortedError)/g, "||"],
   // As in Node.js, fake timers drive these delays. src/codegen/replacements.ts takes the bare names out of their reach.

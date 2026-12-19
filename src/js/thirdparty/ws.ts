@@ -316,6 +316,7 @@ interface Agent extends Omit<HttpAgent, "addRequest" | "createSocket" | "options
 
 interface AgentConnectOptions extends HttpAgentOptions {
   headers?: HttpHeaders;
+  lookup?: (hostname: string, options: any, callback: (...args: any[]) => void) => void;
   proxy?: string | URL;
 }
 
@@ -2920,9 +2921,11 @@ function initAsClient(
 
   let proxy: ProxyOption | null | undefined = opts.proxy;
   let agentOptions: AgentConnectOptions | undefined;
+  let agentLookup: AgentConnectOptions["lookup"];
   if ($isObject(agent)) {
     const agentOpts = extractAgentOptions(agent);
     agentOptions = agentOpts.options;
+    agentLookup = agentOptions && getIgnoringObjectPrototype(agentOptions, "lookup");
 
     if (!proxy) {
       proxy = agentOpts.proxy;
@@ -2943,6 +2946,7 @@ function initAsClient(
     !proxy &&
     (opts.createConnection ||
       opts.lookup ||
+      agentLookup ||
       protocolVersion !== 13 ||
       opts.family ||
       opts.localAddress ||

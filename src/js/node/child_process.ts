@@ -59,6 +59,8 @@ var Uint8ArrayPrototypeIncludes = Uint8Array.prototype.includes;
 // Not the globals, which user code can replace: https://github.com/nodejs/node/blob/v26.12.1/lib/child_process.js#L76
 const setTimeout: typeof globalThis.setTimeout = $newCppFunction("node/NodeTimers.cpp", "functionSetTimeout", 1);
 const clearTimeout: typeof globalThis.clearTimeout = $newCppFunction("node/NodeTimers.cpp", "functionClearTimeout", 1);
+const setImmediate = $newCppFunction("node/NodeTimers.cpp", "functionSetImmediate", 1);
+const setNativeImmediate = $newCppFunction("node/NodeTimers.cpp", "functionSetNativeImmediate", 1);
 
 const MAX_BUFFER = 1024 * 1024;
 
@@ -1186,6 +1188,18 @@ function exposeEnvPairs(options) {
 //------------------------------------------------------------------------------
 type StdioStream = $Node.Readable | $Node.Writable | $Node.Socket;
 
+let isPollingFailedSpawn = false;
+
+function noop() {}
+
+function brokenPipeError() {
+  return new ErrnoException(process.binding("uv").UV_EPIPE, "write");
+}
+
+function writeToBrokenPipe(_chunk: unknown, _encoding: string, callback: (error: Error) => void) {
+  callback(brokenPipeError());
+}
+
 class ChildProcess extends EventEmitter {
   #handle: $Bindgen.Subprocess | null | undefined;
   #processWrap: any;
@@ -1670,11 +1684,19 @@ class ChildProcess extends EventEmitter {
           this.#stdioOptions[0] = "undefined";
           this.#stdioOptions[1] = "undefined";
           this.#stdioOptions[2] = "undefined";
+        } else {
+          this.#openPipesOfFailedSpawn();
         }
         if (publishes) spawnErrorChannel.publish({ process: this, error: ex });
         process.nextTick(() => {
+          this.exitCode = (ex as SystemError).errno ?? -1;
+          this.#stdin?.destroy();
           this.emit("error", ex);
-          this.emit("close", (ex as SystemError).errno ?? -1);
+          process.nextTick(() => {
+            if (this.#stdout?.readable) this.#stdout.resume();
+            if (this.#stderr?.readable) this.#stderr.resume();
+          });
+          this.#maybeClose();
         });
       } else {
         if (exCode !== undefined && exCode !== "ERR_ACCESS_DENIED") {
@@ -1686,6 +1708,61 @@ class ChildProcess extends EventEmitter {
         throw ex;
       }
     }
+  }
+
+  // Node keeps the pipes, whose other ends are closed: the next poll reads EOF, and they close after the immediates.
+  // https://github.com/nodejs/node/blob/v26.12.1/lib/internal/child_process.js#L448-L546
+  #openPipesOfFailedSpawn() {
+    const reads: (() => void)[] = [];
+    let closes: (() => void)[] | undefined = [];
+
+    for (let i = 0; i < 3; i++) {
+      if (this.#stdioOptions[i] !== "pipe") continue;
+      const destroy = (error: Error | null, callback: (error: Error | null) => void) => {
+        const close = () => {
+          if (i > 0) this.#maybeClose();
+          (i === 0 ? this.#stdin : i === 1 ? this.#stdout : this.#stderr)!.emit("close", !!error);
+        };
+        callback(error);
+        if (closes) $arrayPush(closes, close);
+        else process.nextTick(close);
+      };
+      if (i === 0) {
+        const Writable = require("internal/streams/writable");
+        this.#stdin = new Writable({ emitClose: false, destroy, write: writeToBrokenPipe, final: noop });
+        continue;
+      }
+      const Readable = require("internal/streams/readable");
+      const stream = new Readable({ emitClose: false, destroy, read: noop });
+      if (i === 1) this.#stdout = stream;
+      else this.#stderr = stream;
+      this.#closesNeeded++;
+      $arrayPush(reads, () => {
+        if (stream.destroyed) return;
+        stream.push(null);
+        stream.read(0);
+      });
+    }
+    if (reads.length === 0 && !this.#stdin) return;
+
+    const { hooks } = asyncWrap;
+    const resource = hooks?.initHandle({}, "PIPEWRAP");
+    // A native immediate runs ahead of the immediates, or behind them all if one of them set it.
+    const schedule = (callback: () => void) => setNativeImmediate(hooks?.bindCallback(resource!, callback) ?? callback);
+    const poll = () => {
+      setNativeImmediate(() => (isPollingFailedSpawn = true));
+      for (let i = 0; i < reads.length; i++) schedule(reads[i]);
+      setNativeImmediate(() => (isPollingFailedSpawn = false));
+    };
+    const closeLastFirst = () => {
+      for (let i = closes!.length - 1; i >= 0; i--) schedule(closes![i]);
+      closes = undefined;
+      if (hooks) setNativeImmediate(() => hooks.destroyResource(resource));
+    };
+    // A listener that tries again at EOF must let the event loop turn.
+    if (isPollingFailedSpawn) setImmediate(poll);
+    else poll();
+    setImmediate(() => setNativeImmediate(closeLastFirst));
   }
 
   #emitIpcMessage(message, _, handle) {

@@ -2944,3 +2944,53 @@ it.skipIf(isWindows).each([false, true])(
     expect(bytes).toBe(size);
   },
 );
+
+async function outputOfScript(script: string) {
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "pipe" });
+  return await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+}
+
+describe("a process that did not start", () => {
+  it.concurrent("ends its output before the immediates and closes after them", async () => {
+    const script = `
+      const events = [];
+      process.on("exit", () => console.log(events.join()));
+      setImmediate(() => events.push("earlier immediate"));
+      const child = require("child_process").spawn("no-such-program-anywhere");
+      child.on("error", error => events.push(error.code + " " + (child.exitCode === error.errno)));
+      child.on("close", (code, signal) => events.push("close " + (code === child.exitCode) + " " + signal));
+      for (const name of ["stdin", "stdout", "stderr"]) {
+        for (const event of ["end", "close"]) child[name].on(event, () => events.push(name + " " + event));
+      }
+      child.stdin.write("input", error => events.push(error.code));
+      setImmediate(() => {
+        events.push("later immediate");
+        setImmediate(() => events.push("next turn"));
+      });`;
+    expect(await outputOfScript(script)).toEqual([
+      "ENOENT true,EPIPE,stdout end,stderr end,earlier immediate,later immediate," +
+        "stderr close,close true null,stdout close,stdin close,next turn\n",
+      "",
+      0,
+    ]);
+  });
+
+  it.each(["stdout", "stderr"] as const)("has a %s that can be read after the error", async name => {
+    const child = spawn("no-such-program-anywhere");
+    await once(child, "error");
+    expect(child[name].readable).toBe(true);
+    expect(await Array.fromAsync(createInterface({ input: child[name] }))).toEqual([]);
+    expect(await once(child, "close")).toEqual([child.exitCode, null]);
+  });
+
+  it.concurrent("lets timers run when it is tried again at the end of its output", async () => {
+    const script = `
+      let hasFired = false;
+      setTimeout(() => (hasFired = true), 1);
+      (function attempt() {
+        if (hasFired) return console.log("fired");
+        require("child_process").spawn("no-such-program-anywhere").on("error", () => {}).stdout.on("end", attempt);
+      })();`;
+    expect(await outputOfScript(script)).toEqual(["fired\n", "", 0]);
+  });
+});

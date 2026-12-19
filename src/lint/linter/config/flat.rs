@@ -66,7 +66,7 @@ pub(super) struct Reader<'r> {
     pub(super) has_unknown_resolver: bool,
     /// The names of the plugins with an enabled rule that's built in and can hand a file back to the package.
     pub(super) plugins_handing_back: Vec<Box<[u8]>>,
-    /// [`Config::other_packages`]
+    /// [`Config::other_package`]
     pub(super) other_packages: Vec<OtherPackage>,
 }
 

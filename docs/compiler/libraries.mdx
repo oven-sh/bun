@@ -61,6 +61,8 @@ bun compile ./dist/server/entry.mjs --asset dist/client
 bun compile ./build/index.js --asset build/client --asset build/prerendered
 ```
 
+A server of your own that calls `next()` needs the same: pass your server file in place of `./server.js`. If the pages aren't entry points, the server starts, answers every page with status 500 and logs `Cannot load ...`. `--aot-allow-code-from-disk` doesn't help, because the pages import files of `next` that are compiled in.
+
 For Angular, the pages are the `.mjs` files beside `server.mjs`. If you use `next/image`, add `--asset node_modules/@img`, the folder that holds `sharp`.
 
 ## Publish a package with its types

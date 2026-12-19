@@ -200,7 +200,7 @@ Loading a module that the build didn't include throws `MODULE_NOT_FOUND`, or `ER
 bun compile ./app.ts './extra/*.ts' ./node_modules/pg/lib/index.js
 ```
 
-Bun interprets the code that it loads from disk. That code can't import your compiled files, and it gets its own copy of every package it imports. Bun looks for external packages from the working directory.
+Bun interprets the code that it loads from disk. That code can't import your compiled files, and it gets its own copy of every package it imports. If it has to import them, pass it as another entry point instead. Bun looks for external packages from the working directory.
 
 `require.resolve()` and `import.meta.resolve()` return a path, but they don't add the file to the executable.
 

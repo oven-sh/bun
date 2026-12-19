@@ -172,6 +172,9 @@ const jsFixtures = [
   "for-of-map-or-set-without-storage-across-suspensions.js",
   "destructuring-map-or-set-without-storage.js",
   "spread-map-or-set-without-storage.js",
+  // Map and Set lookups with a string key that is not the stored string
+  "map-get-equal-distinct-string-keys.js",
+  "map-get-equal-distinct-string-keys-dfg.js",
   // Allocation sinking / OSR / LICM
   "varargs-inlined-simple-exit.js",
   "loop-unrolling.js",

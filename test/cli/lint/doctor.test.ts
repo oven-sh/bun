@@ -316,6 +316,269 @@ Not checked:    other tools' configs, CI files, Git hooks
     timeout,
   );
 
+  describe("another package under a built-in plugin's prefix", () => {
+    /** The report's `rules` and `notes`. */
+    async function report(files: Record<string, string>, args: string[] = []) {
+      const { stdout, exitCode } = await doctor({ "a.js": "", ...files }, ["-f", "json", ...args]);
+      const { rules, notes } = JSON.parse(stdout);
+      return { native: rules.native, javascript: rules.javascript, notes, exitCode };
+    }
+    const config = (imports: string, ...objects: string[]) => ({
+      "eslint.config.js": `${imports}\nexport default [${objects.join(", ")}];\n`,
+    });
+    const importX = plugin(
+      "eslint-plugin-import-x",
+      ["first", "no-duplicates", "no-mutable-exports", "no-rename-default"],
+      { version: "4.18.1" },
+    );
+    const fromImportX = `import importX from "eslint-plugin-import-x";`;
+    const threeRules = `{ "import/first": "error", "import/no-duplicates": "error", "import/no-mutable-exports": "warn" }`;
+    const note = (count: string, prefix: string, is: string, usual: string) =>
+      `${count} in JavaScript because the plugin registered as "${prefix}" is ${is}\n` +
+      `  bun lint's built-in "${prefix}" rules match ${usual}`;
+    const importXNote = (count: string) =>
+      note(count, "import", "eslint-plugin-import-x 4.18.1", "eslint-plugin-import 2.32.0");
+
+    test(
+      "a note names the package and the version that the built-in rules match",
+      async () => {
+        const files = {
+          ...importX,
+          "package.json": dependencies("eslint-plugin-import-x"),
+          // `import/no-rename-default` isn't built in, so it isn't counted.
+          ...config(
+            fromImportX,
+            `{ plugins: { import: importX }, rules: { ...${threeRules}, "import/no-rename-default": "error" } }`,
+          ),
+        };
+        const [text, json] = await Promise.all([doctor(files), report(files)]);
+        expect(json.native).toEqual([]);
+        expect(json.javascript).toEqual({
+          "eslint-plugin-import-x": [
+            "import/first",
+            "import/no-duplicates",
+            "import/no-mutable-exports",
+            "import/no-rename-default",
+          ],
+        });
+        expect(json.notes).toEqual([importXNote(`3 "import" rules run`)]);
+        expect(text.stdout).toEndWith(`
+    0 rules run natively
+    4 rules run in JavaScript
+        eslint-plugin-import-x    4
+
+Still needed:   eslint-plugin-import-x (its rules run in JavaScript)
+
+note: ${json.notes[0]}
+`);
+        expect(text.exitCode).toBe(0);
+      },
+      timeout,
+    );
+
+    test(
+      "every built-in plugin that replaces one package has the note",
+      async () => {
+        const others = {
+          ...plugin("eslint-plugin-node", ["no-process-exit"], { version: "11.1.0" }),
+          ...plugin("@eslint-react/eslint-plugin", ["jsx-key"], { version: "2.0.0" }),
+          ...plugin("eslint-plugin-hooks-fork", ["rules-of-hooks", "exhaustive-deps"]),
+          ...plugin("eslint-plugin-pretty", ["prettier"], { version: "1.0.0" }),
+          // It doesn't say what it is, so the package that its module is in decides.
+          "node_modules/eslint-plugin-import-lite/package.json": JSON.stringify({
+            name: "eslint-plugin-import-lite",
+            version: "0.5.0",
+            main: "index.js",
+          }),
+          "node_modules/eslint-plugin-import-lite/index.js": `module.exports = { rules: { first: { create: () => ({}) } } };`,
+        };
+        const { javascript, notes, exitCode } = await report({
+          ...others,
+          ...config(
+            `import node from "eslint-plugin-node";
+            import react from "@eslint-react/eslint-plugin";
+            import hooks from "eslint-plugin-hooks-fork";
+            import pretty from "eslint-plugin-pretty";
+            import lite from "eslint-plugin-import-lite";`,
+            `{
+              plugins: { n: node, react, "react-hooks": hooks, prettier: pretty, import: lite },
+              rules: {
+                "n/no-process-exit": "error",
+                "react/jsx-key": "error",
+                "react-hooks/rules-of-hooks": "error",
+                "react-hooks/exhaustive-deps": "warn",
+                "prettier/prettier": "error",
+                "import/first": "error",
+              },
+            }`,
+          ),
+        });
+        expect(Object.values(javascript).flat().sort()).toEqual([
+          "import/first",
+          "n/no-process-exit",
+          "prettier/prettier",
+          "react-hooks/exhaustive-deps",
+          "react-hooks/rules-of-hooks",
+          "react/jsx-key",
+        ]);
+        expect(notes).toEqual([
+          note(`1 "import" rule runs`, "import", "eslint-plugin-import-lite", "eslint-plugin-import 2.32.0"),
+          note(`1 "n" rule runs`, "n", "eslint-plugin-node 11.1.0", "eslint-plugin-n 18.4.1"),
+          note(`1 "prettier" rule runs`, "prettier", "eslint-plugin-pretty 1.0.0", "eslint-plugin-prettier 5.5.6"),
+          note(
+            `2 "react-hooks" rules run`,
+            "react-hooks",
+            "eslint-plugin-hooks-fork 99.0.0",
+            "eslint-plugin-react-hooks 7.1.1",
+          ),
+          note(`1 "react" rule runs`, "react", "@eslint-react/eslint-plugin 2.0.0", "eslint-plugin-react 7.37.5"),
+        ]);
+        expect(exitCode).toBe(0);
+      },
+      timeout,
+    );
+
+    test(
+      "the note counts the rules that are on for the files to lint",
+      async () => {
+        const genuine = plugin("eslint-plugin-import", ["first", "no-duplicates", "no-mutable-exports"], {
+          version: "2.32.0",
+        });
+        const scoped = {
+          ...importX,
+          ...genuine,
+          ...config(
+            `${fromImportX}\nimport genuine from "eslint-plugin-import";`,
+            `{ files: ["**/*.js"], plugins: { import: importX }, rules: { "import/first": "error" } }`,
+            `{ files: ["**/*.ts"], plugins: { import: genuine }, rules: ${threeRules} }`,
+          ),
+          "a.js": "",
+          "b.ts": "",
+        };
+        const nested = {
+          ...importX,
+          ...config(fromImportX, `{ plugins: { import: importX }, rules: { "import/first": "error" } }`),
+          "packages/a/eslint.config.js": `${fromImportX}
+            export default [{ plugins: { import: importX }, rules: { "import/no-duplicates": "error" } }];`,
+          "packages/a/b.js": "",
+        };
+        const [both, onlyTs, inline, twoConfigs] = await Promise.all([
+          report(scoped),
+          report(scoped, ["b.ts"]),
+          report(
+            config(
+              `const own = { meta: { name: "my-own-import" }, rules: { first: { create: () => ({}) } } };`,
+              `{ plugins: { import: own }, rules: { "import/first": "error" } }`,
+            ),
+          ),
+          report(nested),
+        ]);
+        expect(both).toEqual({
+          native: ["import/first", "import/no-duplicates", "import/no-mutable-exports"],
+          javascript: { "eslint-plugin-import-x": ["import/first"] },
+          notes: [importXNote(`1 "import" rule runs`)],
+          exitCode: 0,
+        });
+        expect(onlyTs).toEqual({ native: both.native, javascript: {}, notes: [], exitCode: 0 });
+        expect(inline).toEqual({
+          native: [],
+          javascript: { "eslint.config.js": ["import/first"] },
+          notes: [note(`1 "import" rule runs`, "import", "my-own-import", "eslint-plugin-import 2.32.0")],
+          exitCode: 0,
+        });
+        // One line for the two config files.
+        expect(twoConfigs).toEqual({
+          native: [],
+          javascript: { "eslint-plugin-import-x": ["import/first", "import/no-duplicates"] },
+          notes: [importXNote(`2 "import" rules run`)],
+          exitCode: 0,
+        });
+      },
+      timeout,
+    );
+
+    test(
+      "there is no note if the rules are in JavaScript for another reason, or aren't",
+      async () => {
+        const importRules = ["first", "no-duplicates", "no-mutable-exports"];
+        const genuine = plugin("eslint-plugin-import", importRules, { version: "2.32.0" });
+        const fromGenuine = `import genuine from "eslint-plugin-import";`;
+        const on = (plugins: string, rules = threeRules) => `{ plugins: ${plugins}, rules: ${rules} }`;
+        const [usual, renamedMeta, unnamed, turnedOff, otherRules, noRules, renamed, json, eslintrc] =
+          await Promise.all([
+            report({ ...genuine, ...config(fromGenuine, on(`{ import: genuine }`)) }),
+            report({
+              ...importX,
+              ...config(
+                fromImportX,
+                on(`{ import: { ...importX, meta: { ...importX.meta, name: "eslint-plugin-import" } } }`),
+              ),
+            }),
+            report(config(`const own = { rules: { first: { create: () => ({}) } } };`, on(`{ import: own }`))),
+            report({ ...importX, ...config(fromImportX, on(`{ import: importX }`)) }, ["--no-native-plugin-rules"]),
+            report({
+              ...importX,
+              ...config(fromImportX, on(`{ import: importX }`, `{ "import/no-rename-default": "error" }`)),
+            }),
+            report({ ...importX, ...config(fromImportX, on(`{ import: importX }`, `{ "no-var": "error" }`)) }),
+            report({
+              ...importX,
+              ...config(fromImportX, on(`{ "import-x": importX }`, `{ "import-x/first": "error" }`)),
+            }),
+            report({
+              ...plugin("eslint-plugin-json", ["no-duplicate-keys"]),
+              ...config(
+                `import json from "eslint-plugin-json";`,
+                on(`{ json }`, `{ "json/no-duplicate-keys": "error" }`),
+              ),
+            }),
+            // ESLint 8 finds a plugin by the name of its directory.
+            report({
+              ...plugin("eslint-plugin-import", importRules, { version: "4.18.1" }),
+              "node_modules/eslint-plugin-import/index.js": importX["node_modules/eslint-plugin-import-x/index.js"],
+              ".eslintrc.json": JSON.stringify({ root: true, plugins: ["import"], rules: { "import/first": "error" } }),
+            }),
+          ]);
+        const all = ["import/first", "import/no-duplicates", "import/no-mutable-exports"];
+        expect(usual).toEqual({ native: all, javascript: {}, notes: [], exitCode: 0 });
+        expect(renamedMeta).toEqual(usual);
+        expect(unnamed).toEqual(usual);
+        expect(turnedOff).toEqual({
+          native: [],
+          javascript: { "eslint-plugin-import-x": all },
+          notes: [],
+          exitCode: 0,
+        });
+        expect(otherRules).toEqual({
+          native: [],
+          javascript: { "eslint-plugin-import-x": ["import/no-rename-default"] },
+          notes: [],
+          exitCode: 0,
+        });
+        expect(noRules).toEqual({ native: ["no-var"], javascript: {}, notes: [], exitCode: 0 });
+        expect(renamed).toEqual({
+          native: [],
+          javascript: { "eslint-plugin-import-x": ["import-x/first"] },
+          notes: [],
+          exitCode: 0,
+        });
+        expect(json).toEqual({
+          native: [],
+          javascript: { "eslint-plugin-json": ["json/no-duplicate-keys"] },
+          notes: [],
+          exitCode: 0,
+        });
+        expect(eslintrc).toEqual({
+          native: [],
+          javascript: { "eslint-plugin-import": ["import/first"] },
+          notes: [],
+          exitCode: 0,
+        });
+      },
+      timeout,
+    );
+  });
+
   test("files that need the config's custom parser go to the installed ESLint", async () => {
     const files = {
       "package.json": dependencies("eslint"),

@@ -6335,6 +6335,7 @@ pub mod bv2_impl {
                             self.transpiler_for_target(target),
                             heap,
                             source_dir,
+                            loader,
                             import_record,
                         ),
                     };

@@ -1869,14 +1869,37 @@ describe("bundler", () => {
       expect(code).toBe(`dep(${JSON.stringify(suffix)},1);`);
     });
 
-    test("a suffix does not pick a loader", async () => {
-      const setup = (build: Bun.PluginBuilder, root: string) => {
+    test("a suffix from onResolve does not pick a loader", async () => {
+      const { code } = await build({ "entry.js": `import "to"`, "dep.js": `dep()` }, (build, root) => {
         build.onResolve({ filter: /^to$/ }, () => ({ path: join(root, "dep.js"), suffix: "?raw" }));
-        build.onLoad({ filter: /\.lang$/ }, () => ({ contents: `compiled()`, loader: "js" }));
-      };
-      expect((await build({ "entry.js": `import "to"`, "dep.js": `dep()` }, setup)).code).toBe(`dep();`);
-      expect((await build({ "entry.js": `import "./a.lang?raw"`, "a.lang": `` }, setup)).logs).toEqual([
-        `entry.js:1:8 error Could not resolve: "./a.lang?raw"`,
+      });
+      expect(code).toBe(`dep();`);
+    });
+
+    test("a ?raw import is the import with { type: 'text' }", async () => {
+      const entry = `
+        import a from "./a.lang?raw";
+        import b from "./a.lang" with { type: "text" };
+        import c from "./b.lang?raw";
+        done([a, b, c, import.meta.glob("./a.lang", { query: "?raw", import: "default", eager: true })])`;
+      const resolved: unknown[] = [];
+      const loaded: unknown[] = [];
+      const files = { "entry.js": entry, "a.lang": `text of a`, "b.lang": `text of b` };
+      const { code, logs } = await build(files, build => {
+        build.onResolve({ filter: /\.lang/ }, args => void resolved.push([args.path, args.with]));
+        build.onLoad({ filter: /a\.lang$/ }, args => {
+          loaded.push([path.basename(args.path), args.suffix, args.with]);
+          return { contents: `compiled a`, loader: "text" };
+        });
+      });
+      expect(logs).toEqual([]);
+      expect(resolved).toContainEqual(["./a.lang?raw", {}]);
+      expect(loaded).toEqual([["a.lang", "", { type: "text" }]]);
+      expect(await new Promise(done => new Function("done", code!)(done))).toEqual([
+        "compiled a",
+        "compiled a",
+        "text of b",
+        { "./a.lang": "compiled a" },
       ]);
     });
 
@@ -2284,6 +2307,31 @@ describe("bundler", () => {
         const expected = await build(files, () => {}, config);
         expect(expected.success).toBe(true);
         expect(await build(files, resolveEverything, config)).toEqual(expected);
+      });
+
+      test("a ?raw path is the file, and the answer has no loader", async () => {
+        const files = { "entry.js": `import a from "./a.json?raw"; done(a)`, "a.json": `{"a":1}` };
+        const answers: Record<string, unknown> = {};
+        const run = async (setup: (build: Bun.PluginBuilder, root: string) => void) => {
+          const { code, logs } = await build(files, setup);
+          return { logs, value: code && (await new Promise(done => new Function("done", code)(done))) };
+        };
+        const resolves = (build: Bun.PluginBuilder, root: string) =>
+          build.onLoad({ filter: /entry\.js$/ }, async () => {
+            for (const specifier of ["./a.json?raw", "./a.json?v=1&raw", "./a.json?v=1", "./a.json?url"]) {
+              const { path: file, suffix } = await build.resolve(specifier, { kind, resolveDir: root });
+              answers[specifier] = [path.basename(file), suffix];
+            }
+          });
+        expect(await run(resolves)).toEqual({ logs: [], value: `{"a":1}` });
+        expect(answers).toEqual({
+          "./a.json?raw": ["a.json", ""],
+          "./a.json?v=1&raw": ["a.json", ""],
+          "./a.json?v=1": ["a.json", "?v=1"],
+          "./a.json?url": ["", ""],
+        });
+        // Only the import has the suffix. An onResolve callback that returns the answer names the file.
+        expect(await run(resolveEverything)).toEqual({ logs: [], value: { a: 1 } });
       });
 
       test("a disabled file has no exports, whichever name is imported", async () => {

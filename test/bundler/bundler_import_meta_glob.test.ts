@@ -166,6 +166,20 @@ describe("bundler", () => {
     run: { file: "/out/entry.js", stdout: `select 1\n{"./assets/icon.svg":"<svg/>","./assets/query.sql":"select 1"}` },
   });
 
+  itBundled("import-meta-glob/QueryRawWithAnotherParameter", {
+    entryPoints: ["/entry.ts"],
+    files: {
+      ...assets,
+      "/entry.ts": `
+        console.log(JSON.stringify(import.meta.glob("./assets/*", { query: "?raw&v=1", import: "default", eager: true })));`,
+    },
+    outdir: "/out",
+    onAfterBundle(api) {
+      expect(readdirSync(api.outdir)).toEqual(["entry.js"]);
+    },
+    run: { file: "/out/entry.js", stdout: `{"./assets/icon.svg":"<svg/>","./assets/query.sql":"select 1"}` },
+  });
+
   itBundled("import-meta-glob/QueryUrl", {
     entryPoints: ["/entry.ts"],
     files: {

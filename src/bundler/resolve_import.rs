@@ -1,6 +1,6 @@
 //! What the bundler adds to the resolver, which it shares with the runtime.
 
-use bun_ast::{ImportKind, ImportRecord, Loader, SideEffects};
+use bun_ast::{ImportAttribute, ImportAttributes, ImportKind, ImportRecord, Loader, SideEffects};
 use bun_core::strings;
 use bun_paths::{Path, fs};
 use bun_resolver::fs::PathResolverExt as _;
@@ -24,6 +24,7 @@ pub(crate) fn resolve_import<'a>(
     transpiler: &mut Transpiler<'_>,
     arena: &'a bun_alloc::Arena,
     source_dir: &[u8],
+    importer: Loader,
     record: &mut ImportRecord<'a>,
 ) -> Result<ResolveResult<'a>, Error> {
     let resolver = &mut transpiler.resolver;
@@ -32,7 +33,7 @@ pub(crate) fn resolve_import<'a>(
         match resolver.resolve_with_framework(source_dir, record.path.text, record.kind) {
             // The resolver does this itself for CSS, whose printer puts the suffix back on the URL.
             Err(Error::ModuleNotFound) if !record.kind.is_from_css() => {
-                resolve_without_suffix(transpiler, arena, source_dir, record)
+                resolve_without_suffix(transpiler, arena, source_dir, importer, record)
                     .ok_or(Error::ModuleNotFound)?
             }
             result => result?,
@@ -142,9 +143,41 @@ pub(crate) fn split_suffix(specifier: &[u8]) -> Option<(&[u8], &[u8])> {
     specifier.split_at_checked(start + strings::index_of_any(specifier.get(start..)?, b"?#")?)
 }
 
-/// Vite's suffixes mean something in `bun run`, so a bundle that ignored them would be wrong.
-pub(crate) fn can_ignore_suffix(options: &BundleOptions, path: &fs::Path, suffix: &[u8]) -> bool {
-    ImportSuffix::find(suffix, path.loader(&options.loaders)).is_none()
+/// What the bundle makes of a suffix that is not a part of the file's name.
+pub(crate) enum SuffixInBundle {
+    /// It only names one more copy of the module.
+    Opaque,
+    /// It is not a part of the module's name: the module is that of `with { type }` for this loader.
+    Loader(Loader),
+    /// Vite's suffixes mean something in `bun run`, so a bundle that ignored one would be wrong.
+    Refused,
+}
+
+impl SuffixInBundle {
+    /// `importer` is `None` for `build.resolve()`, which has no import to put a `type` attribute on.
+    pub(crate) fn of(
+        options: &BundleOptions,
+        path: &fs::Path,
+        suffix: &[u8],
+        importer: Option<(Loader, &ImportRecord)>,
+    ) -> Self {
+        let Some(meaning) = ImportSuffix::find(suffix, path.loader(&options.loaders)) else {
+            return Self::Opaque;
+        };
+        // The dev server has one module for each file, whatever loader an import asks for.
+        // A page runs its `<script src>`, so a suffix there cannot ask for the text.
+        if !matches!(meaning, ImportSuffix::Raw)
+            || options.has_dev_server
+            || importer.is_some_and(|(loader, _)| loader == Loader::Html)
+        {
+            return Self::Refused;
+        }
+        // As in `bun run`, a `type` attribute that names a loader wins.
+        match importer.is_some_and(|(_, record)| record.attributes.loader().is_some()) {
+            true => Self::Opaque,
+            false => Self::Loader(meaning.loader()),
+        }
+    }
 }
 
 /// Tries again with the URL query and/or hash removed, and with the path of a "file://" URL.
@@ -152,7 +185,8 @@ fn resolve_without_suffix<'a>(
     transpiler: &mut Transpiler<'_>,
     arena: &'a bun_alloc::Arena,
     source_dir: &[u8],
-    record: &ImportRecord<'a>,
+    importer: Loader,
+    record: &mut ImportRecord<'a>,
 ) -> Option<ResolveResult<'a>> {
     let (import_path, suffix) = match split_file_url(record.path.text) {
         Some((path, query)) => (&*arena.alloc_slice_copy(&path), query),
@@ -167,22 +201,37 @@ fn resolve_without_suffix<'a>(
     }
     let path = &mut result.path_pair.primary;
     let options = &transpiler.options;
-    if result.flags.is_external()
-        || !path.is_file()
-        || record.kind == ImportKind::RequireResolve
-        || !can_ignore_suffix(options, path, suffix)
-    {
+    if result.flags.is_external() || !path.is_file() || record.kind == ImportKind::RequireResolve {
         return None;
     }
-
-    // The modules of the dev server, pages and style sheets are known by their path alone.
-    if options.has_dev_server {
-        if strings::contains_char(suffix, b'#') {
-            return None;
+    match SuffixInBundle::of(options, path, suffix, Some((importer, record))) {
+        SuffixInBundle::Refused => return None,
+        SuffixInBundle::Loader(loader) => {
+            let loc = record.range.loc;
+            let written = record.attributes.entries;
+            let type_attribute = ImportAttribute {
+                key: b"type",
+                value: loader.type_attribute().as_bytes(),
+                key_loc: loc,
+                value_loc: loc,
+            };
+            let entries = arena.alloc_slice_fill_copy(written.len() + 1, type_attribute);
+            entries[..written.len()].copy_from_slice(written);
+            record.set_attributes(ImportAttributes { entries });
         }
-    } else if !(path.loader(&options.loaders)).is_some_and(|it| it == Loader::Html || it.is_css()) {
-        path.set_ignored_suffix(suffix);
-        result.path_pair.secondary = None;
+        // The modules of the dev server, pages and style sheets are known by their path alone.
+        SuffixInBundle::Opaque if options.has_dev_server => {
+            if strings::contains_char(suffix, b'#') {
+                return None;
+            }
+        }
+        SuffixInBundle::Opaque => {
+            if !(path.loader(&options.loaders)).is_some_and(|it| it == Loader::Html || it.is_css())
+            {
+                path.set_ignored_suffix(suffix);
+                result.path_pair.secondary = None;
+            }
+        }
     }
     Some(result)
 }

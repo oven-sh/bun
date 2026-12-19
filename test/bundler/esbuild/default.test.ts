@@ -2460,7 +2460,39 @@ describe.concurrent("bundler", () => {
       run: { stdout: "a#b\n1 2 2 3 string 5 6" },
     });
   }
-  const notIgnored = ["./a.js?raw", "./a.js?url", "./a.js?worker", "./b.wasm?init", "./b.wasm?inline", "fs?a"];
+  itBundled("default/RawSuffixIsTheTextModule", {
+    files: {
+      "/entry.js": /* js */ `
+        import svg from './icon.svg?raw'
+        import withParameter from './icon.svg?raw&v=2'
+        import afterParameter from './icon.svg?v=2&raw'
+        import attribute from './icon.svg' with { type: 'text' }
+        import code from './code.js?raw'
+        import css from './style.css?inline'
+        import page from './page.html?raw'
+        import asFile from './icon.svg?raw' with { type: 'file' }
+        import { again } from './again.js'
+        console.log(JSON.stringify([
+          svg, withParameter, afterParameter, attribute, again, require('./icon.svg?raw'),
+          (await import('./icon.svg?raw')).default, code, css, page,
+        ]), asFile.endsWith('.svg?raw'))
+      `,
+      "/again.js": `export { default as again } from './icon.svg?raw'`,
+      "/icon.svg": `<svg id="once"/>`,
+      "/code.js": `throw 1`,
+      "/style.css": `a{}`,
+      "/page.html": `<p>`,
+    },
+    outdir: "/out",
+    onAfterBundle(api) {
+      // Every spelling of the text is one module.
+      expect(api.readFile("/out/entry.js").split(`id="once"`).length - 1).toBe(1);
+    },
+    run: {
+      stdout: JSON.stringify([...Array(7).fill(`<svg id="once"/>`), "throw 1", "a{}", "<p>"]) + " true",
+    },
+  });
+  const notIgnored = ["./a.js?url", "./a.js?worker", "./a.js?raw&worker", "./b.wasm?init", "./b.wasm?inline", "fs?a"];
   itBundled("default/SuffixesThatAreNotIgnored", {
     files: {
       "/entry.js": notIgnored.map(path => `import "${path}"`).join("\n"),

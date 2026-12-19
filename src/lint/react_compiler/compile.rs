@@ -44,7 +44,7 @@ fn config_of(flavor: Flavor, has_no_foreign_config: bool) -> EnvironmentConfig {
         validate_ref_access_during_render: true,
         joined_ref_values_keep_their_place: is_oxlint,
         effects_keep_their_place: is_oxlint,
-        // oxlint's since 1.91. The plugin reports what a captured handler does as done during render.
+        // oxlint's from 1.91 to 1.96. The plugin reports what a captured handler does as done during render.
         capturing_a_function_is_not_calling_it: is_oxlint || has_no_foreign_config,
         jsx_can_be_reordered: false,
         arguments_of_no_alias_methods_escape: false,

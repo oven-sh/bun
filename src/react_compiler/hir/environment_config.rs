@@ -86,7 +86,7 @@ pub struct EnvironmentConfig {
     pub effects_keep_their_place: bool,
     /// A function that is mutated calls, of the functions that it has captured, only those that it calls itself: a
     /// `map` callback that makes `() => save(item)` for `onClick` does not call `save`. To upstream it calls them all,
-    /// and what `save` does is done during render.
+    /// and what `save` does is done during render (facebook/react#37761).
     pub capturing_a_function_is_not_calling_it: bool,
     /// JSX that is a default, or in one, can be evaluated earlier if its operands can: the parser has made a call of
     /// it. Upstream does not compile such a function.

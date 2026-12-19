@@ -522,9 +522,7 @@ impl AliasingState {
                         transitive: entry.transitive,
                         direction: Direction::Forwards,
                         kind,
-                        // What has captured the value is mutated with it, and is not called.
-                        may_call: entry.may_call
-                            && !(tracks_calls && edge.kind == EdgeKind::Capture),
+                        may_call: entry.may_call,
                     },
                     arrival,
                 );

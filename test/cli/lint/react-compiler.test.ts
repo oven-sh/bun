@@ -426,36 +426,52 @@ describe.concurrent(
   () => {
     const files = later["captured functions"];
     const theirs = expected.later.reports["captured functions"];
+    const placesOf = (found: unknown[]) =>
+      (found as Found[])
+        .map(it => ({ ...it.labels[0].span, code: it.code }))
+        .sort((a, b) => a.line - b.line)
+        .map(it => `${it.line}:${it.column} ${it.code}`);
 
     test("with an oxlint config", async () => {
       const { diagnostics, files: linted, exit } = await report({ ".oxlintrc.json": rc(), ...files });
       expect(diagnostics).toEqual(theirs.diagnostics);
-      // Nothing that a handler does is reported, in `picker.tsx`, `handlers-in-a-map.jsx` and `without-a-map.jsx`.
-      expect(
-        Object.fromEntries(Object.entries(diagnostics).map(([name, found]) => [name, locationsOf(found)])),
-      ).toEqual({
+      // Nothing is reported in `picker.tsx`, `handlers-in-a-map.jsx` and `without-a-map.jsx`.
+      expect(Object.fromEntries(Object.entries(diagnostics).map(([name, found]) => [name, placesOf(found)]))).toEqual({
         "called-during-render.jsx": [
-          ["react(purity)", 16, 28],
-          ["react(purity)", 30, 35],
-          ["react(purity)", 36, 23],
-          ["react(purity)", 4, 34],
-          ["react(purity)", 42, 23],
-          ["react(purity)", 48, 23],
-          ["react(purity)", 56, 35],
-          ["react(purity)", 9, 12],
+          "4:34 react(purity)",
+          "9:12 react(purity)",
+          "16:28 react(purity)",
+          "30:35 react(purity)",
+          "36:23 react(purity)",
+          "42:23 react(purity)",
+          "48:23 react(purity)",
+          "56:35 react(purity)",
         ],
-        "later-declaration.jsx": [["react(purity)", 35, 29]],
+        // `OrNothing` and `InARef`.
+        "kinds-of-handlers.jsx": ["74:40 react(purity)", "86:53 react(purity)"],
+        "later-declaration.jsx": ["9:12 react(purity)", "28:45 react(purity)", "35:29 react(purity)"],
+        // `OptionalCall`. The ten others are calls during render that oxlint doesn't find either.
+        "not-called-by-name.jsx": ["113:35 react(purity)"],
         "order-of-walks.jsx": [
-          ["react(purity)", 11, 35],
-          ["react(purity)", 18, 35],
-          ["react(purity)", 25, 35],
-          ["react(purity)", 4, 35],
+          "4:35 react(purity)",
+          "11:35 react(purity)",
+          "18:35 react(purity)",
+          "25:35 react(purity)",
         ],
-        "other-rules.jsx": [
-          ["react(globals)", 19, 5],
-          ["react(immutability)", 45, 5],
+        "other-rules.jsx": ["19:5 react(globals)", "45:5 react(immutability)"],
+        "render-prop.jsx": ["2:44 react(purity)", "7:44 react(purity)"],
+        // Each of the eight components.
+        "two-ways-in-one-walk.jsx": [
+          "4:35 react(purity)",
+          "17:35 react(purity)",
+          "31:35 react(purity)",
+          "44:35 react(purity)",
+          "58:35 react(purity)",
+          "72:35 react(purity)",
+          "84:35 react(purity)",
+          "91:35 react(purity)",
         ],
-        "use-memo.jsx": [["react(purity)", 7, 30]],
+        "use-memo.jsx": ["7:30 react(purity)"],
       });
       expect(linted).toBe(theirs.files);
       expect(exit).toBe(1);
@@ -475,9 +491,9 @@ describe.concurrent(
           .map(it => `${name}:${it.line}:${it.column} ${it.ruleId}`),
       );
       const reported = Object.entries(theirs.diagnostics).flatMap(([name, found]) =>
-        locationsOf(found).map(([code, line, column]) => `${name}:${line}:${column} ${code}`),
+        placesOf(found).map(it => `${name}:${it.replace(/react\((.+)\)$/, "react-hooks/$1")}`),
       );
-      expect(found.sort()).toEqual(reported.map(it => it.replace(/react\((.+)\)$/, "react-hooks/$1")).sort());
+      expect(found.sort()).toEqual(reported.sort());
       expect(exitCode).toBe(1);
     });
   },
@@ -564,6 +580,7 @@ describe.concurrent(
       const { files, exitCode } = await messages(later["captured functions"]);
       expect(briefly(files)).toEqual(expected.eslint.later["captured functions"]);
       expect(briefly(files)["handlers-in-a-map.jsx"]).toHaveLength(4);
+      expect(briefly(files)["not-called-by-name.jsx"]).toHaveLength(11);
       expect(exitCode).toBe(1);
     });
 

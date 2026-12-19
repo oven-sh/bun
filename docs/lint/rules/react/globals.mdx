@@ -86,7 +86,7 @@ function Page({ id }) {
 }
 ```
 
-A handler doesn't run during render, even when the code that creates it does, like the callback of `map` here:
+A handler that's created in a callback that runs during render, like the callback of `map`, doesn't run during render itself:
 
 {/* good */}
 ```jsx
@@ -107,6 +107,8 @@ function Pages({ ids }) {
 ```
 
 With an ESLint config, the assignment in `remember` is reported, like it is in `eslint-plugin-react-hooks`.
+
+With an oxlint config or `bunfig.toml` alone, the rule follows a function into such a callback only if the callback calls it by name. `ids.map(id => remember(id))` is reported. `ids.map(id => remember.call(null, id))` and a call of `remember` in a callback inside the callback aren't.
 
 Changing a property of an outside object is a job for `react-hooks/immutability`, not this rule:
 

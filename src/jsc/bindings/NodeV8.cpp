@@ -233,19 +233,19 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionGetHeapSizes, (JSGlobalObject * globalObject,
     size_t old = limit ? vm.heap.bytesCountedTowardSizeLimit() : used;
     size_t peakRSS = 0;
     getPeakRSS(&peakRSS);
-    JSObject* sizes = constructEmptyObject(vm, globalObject->nullPrototypeObjectStructure());
-    auto put = [&](ASCIILiteral name, size_t value) {
-        sizes->putDirect(vm, Identifier::fromString(vm, name), jsNumber(value));
+    size_t capacity = vm.heap.capacity();
+    // In the order of HeapSize in node/v8.ts.
+    const JSValue sizes[] = {
+        jsNumber(limit),
+        jsNumber(old),
+        jsNumber(limit ? old : std::max(old, capacity)),
+        jsNumber(limit ? vm.heap.bytesAllocatedSinceLastCollection() : 0),
+        jsNumber(capacity),
+        jsNumber(vm.heap.extraMemorySize()),
+        jsNumber(clientData->globalObjectCount()),
+        jsNumber(peakRSS),
     };
-    put("limit"_s, limit);
-    put("old"_s, old);
-    put("oldCapacity"_s, limit ? old : std::max(old, vm.heap.capacity()));
-    put("young"_s, limit ? vm.heap.bytesAllocatedSinceLastCollection() : 0);
-    put("capacity"_s, vm.heap.capacity());
-    put("external"_s, vm.heap.extraMemorySize());
-    put("contexts"_s, clientData->globalObjectCount());
-    put("peakRSS"_s, peakRSS);
-    return JSValue::encode(sizes);
+    return JSValue::encode(constructArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), sizes, std::size(sizes)));
 }
 
 __attribute__((minsize)) JSC::JSValue createNodeV8Binding(JSC::JSGlobalObject* globalObject)

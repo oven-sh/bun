@@ -19,6 +19,17 @@ test("v8.getHeapStatistics follows the heap and its contexts", async () => {
   expect(await proc.exited).toBe(0);
 });
 
+test("v8.getHeapStatistics has the peak memory of the whole process in a worker", async () => {
+  const script = `
+    globalThis.kept = Buffer.alloc(64 * 1024 * 1024, 1);
+    const peak = require("v8").getHeapStatistics().total_physical_size;
+    const source = 'require("worker_threads").parentPort.postMessage(require("v8").getHeapStatistics())';
+    new (require("worker_threads").Worker)(source, { eval: true }).on("message", stats =>
+      console.log(peak > kept.length / 2, stats.total_physical_size > peak * 0.9),
+    );`;
+  expect(await bunRun(["-e", script])).toSpawn("true true");
+});
+
 describe("v8.isStringOneByteRepresentation", () => {
   test("rejects non-string arguments", () => {
     for (const value of [undefined, null, false, 5n, 5, Symbol(), () => {}, {}]) {

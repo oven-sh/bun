@@ -208,6 +208,8 @@ void us_internal_socket_group_link_socket(struct us_socket_group_t *group, struc
     group->head_sockets = s;
     us_internal_group_touched(group);
     us_internal_enable_sweep_timer(group->loop);
+    /* A socket that was connecting or parked brings a timeout that the last sweep left out. */
+    us_internal_loop_arm_sweep(group->loop, s->timeout);
 }
 
 void us_internal_socket_group_unlink_socket(struct us_socket_group_t *group, struct us_socket_t *s) {
@@ -360,7 +362,6 @@ static void us_internal_init_listen_socket(struct us_listen_socket_t *ls,
     ls->ssl_ctx = ssl_ctx;
     if (ssl_ctx) us_internal_ssl_ctx_up_ref(ssl_ctx);
     ls->server_names = NULL;
-    ls->last_batch_ns = 0;
     ls->socket_ext_size = socket_ext_size;
     ls->deferred_accept = 0;
     ls->accept_paused = (options & LIBUS_SOCKET_OPEN_PAUSED) && !ssl_ctx;
@@ -725,6 +726,12 @@ static struct addrinfo *take_next_address(struct us_connecting_socket_t *c) {
     return ai;
 }
 
+static unsigned char address_number(const struct addrinfo *head, const struct addrinfo *ai) {
+    int number = 1;
+    for (; head != ai; head = head->ai_next) number++;
+    return number <= UINT8_MAX ? (unsigned char) number : 0;
+}
+
 /* Open the next address that can be opened; arm the delay if any remain after it.
  * 0 if none could be opened (the list is then exhausted). Never dispatches. */
 static int start_next_attempt(struct us_connecting_socket_t *c) {
@@ -733,6 +740,7 @@ static int start_next_attempt(struct us_connecting_socket_t *c) {
     c->due_iteration = 0;
     while ((ai = take_next_address(c)) != NULL) {
         if (start_one(c, ai)) {
+            c->connecting_head->address_number = address_number(c->addrinfo_head, ai);
             if (c->next_address || c->next_of_other_family) {
                 c->next_attempt_ns = (long long) us_internal_monotonic_ns() + (long long) c->attempt_delay_ms * 1000000LL;
                 us_internal_loop_arm_connect_deadline(c->group->loop, c->next_attempt_ns);
@@ -883,12 +891,14 @@ void us_internal_socket_after_open(struct us_socket_t *s, int error) {
             if (c->ssl_ctx) {
                 us_internal_ssl_attach(s, c->ssl_ctx, 1, NULL, NULL);
             }
-            if (c->attempt_delay_ms) {
-                /* Zeroed: getpeername fills only the family's prefix, and Rust copies all of it. */
-                struct bsd_addr_t won = {};
-                if (bsd_remote_addr(us_poll_fd(&s->p), &won) == 0) {
-                    Bun__addrinfo_setLastAddress(c->addrinfo_req, &won.mem);
-                }
+            if (s->address_number) {
+                /* Not from getpeername, which can block for milliseconds on Windows this soon after a connect. */
+                struct addrinfo *ai = c->addrinfo_head;
+                for (int number = 1; number < s->address_number; number++) ai = ai->ai_next;
+                /* Zeroed: only the family's prefix is filled, and Rust copies all of it. */
+                struct sockaddr_storage won = {};
+                init_addr_with_port(ai, c->port, &won);
+                Bun__addrinfo_setLastAddress(c->addrinfo_req, &won);
             }
             Bun__addrinfo_freeRequest(c->addrinfo_req, 0);
             us_connecting_socket_free(c);

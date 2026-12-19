@@ -17,7 +17,7 @@ use crate::{bitmap, bits, map, os, report, scavenger, stats};
 pub(crate) const ADDRESS_LIMIT: usize = SLICE << 32;
 pub(crate) const GROUP: usize = 64 * SLICE;
 /// In slices: what a sparse arena maps and unmaps, so that the system has fewer mappings to keep.
-const GRANULE: usize = 4;
+pub(crate) const GRANULE: usize = 4;
 /// JavaScriptCore counts on this size when `arena_reserve` is refused: `askForAddressSpaceToStart`.
 const FALLBACK_SIZE: usize = 128 << 20;
 /// Leaves room to set `LAST_RESORT` aside.
@@ -496,30 +496,31 @@ impl Arena {
         &self.groups[group].bound
     }
 
-    /// Takes a multiple of `count` slices into the group or, for more than 64, the first slices of it and of the next ones.
+    /// Takes one of the cells of `count` slices that divide a plot or a group. A cell of more than 64 goes on in the next groups.
     #[inline]
     pub(crate) fn take_cell(
         &self,
-        group: usize,
+        (first, length): (usize, usize),
         count: usize,
         must_be_mapped: bool,
     ) -> Option<usize> {
-        let (first, words) = (group * 64, &self.groups[group]);
+        let words = &self.groups[first / 64];
+        let find =
+            |want| bits::first((words.available(want) >> (first % 64)) & bits::below(length));
         if count == 1 {
             loop {
-                let dirty = bits::first(words.available(Want::Dirty));
                 let other = if must_be_mapped {
                     Want::Mapped
                 } else {
                     Want::Any
                 };
-                let bit = dirty.or_else(|| bits::first(words.available(other)))?;
+                let bit = find(Want::Dirty).or_else(|| find(other))?;
                 if self.try_take(first + bit, 1) {
                     return Some(first + bit);
                 }
             }
         }
-        let mut cells = (0..(64 / count).max(1)).map(|it| first + it * count);
+        let mut cells = (0..(length / count).max(1)).map(|it| first + it * count);
         let is_mapped = |slice| parts(slice, count).all(|part| self.uncommitted(part) == 0);
         cells.find(|&slice| {
             (self.free_from(slice, count) == count)
@@ -725,9 +726,7 @@ impl Arena {
         let end = (index + count).next_multiple_of(GRANULE).min(self.slices);
         let mut at = index / GRANULE * GRANULE;
         let purpose = match page_slices {
-            1 if index % 64 < GRANULE && self.binding_of(index / 64).is_first_of_owner() => {
-                os::MapFor::FirstOfSize
-            }
+            1 if self.binding_of(index / 64).has_plots() => os::MapFor::FirstOfSize,
             1 => os::MapFor::SmallBlocks,
             _ => os::MapFor::LargeBlocks,
         };

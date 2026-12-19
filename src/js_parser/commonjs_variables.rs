@@ -1,7 +1,9 @@
 //! What `exports` and `module` refer to in a file.
 
-use bun_ast::symbol::Kind;
-use bun_ast::{Expr, ExprData, OpCode, Range, Ref};
+use bun_ast::G::Decl;
+use bun_ast::b::B as BData;
+use bun_ast::symbol::{Kind, follow_symbols};
+use bun_ast::{Expr, ExprData, OpCode, Range, Ref, Stmt, StmtData};
 use bun_core::strings;
 
 use crate::p::P;
@@ -21,19 +23,116 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             && kind == Kind::Hoisted
             && (strings::contains(self.source.contents(), b"exports")
                 || strings::contains(self.source.contents(), b"module"));
+    }
 
-        // After "var exports = {}" or "var module = {}", "exports" is not "module.exports"
+    /// After "var exports = {}", "exports" is not "module.exports". Runs after `scan_for_hidden_module`, before `stmts` are visited.
+    pub(crate) fn scan_for_rebound_exports(&mut self, stmts: &[Stmt]) {
         if self.is_redeclared(b"exports", self.exports_ref)
-            || self.is_redeclared(b"module", self.module_ref)
+            && (self.is_module_initialized || !self.var_exports_keeps_value(stmts))
         {
             self.deoptimize_common_js_named_exports();
         }
+    }
+
+    /// Whether the only declaration of the name is "var exports" or "var exports = module.exports".
+    #[cold]
+    fn var_exports_keeps_value(&self, stmts: &[Stmt]) -> bool {
+        let is_module = |expr: Expr| {
+            matches!(expr.data, ExprData::EIdentifier(id)
+            if (self.module_scope().members.get(self.load_name_from_ref(id.ref_))).is_some_and(|it| it.ref_ == self.module_ref))
+        };
+        let keeps_value = |decl: &Decl| {
+            matches!(decl.binding.data, BData::BIdentifier(id) if id.r#ref == self.exports_ref)
+                && decl.value.is_none_or(|it| matches!(it.data, ExprData::EDot(e) if e.name.slice() == b"exports" && is_module(e.target)))
+        };
+        (self.symbols.iter().filter(|it| it.original_name == b"exports")).count() == 1
+            && (stmts.iter()).any(|it| matches!(it.data, StmtData::SLocal(local) if local.decls.iter().any(keeps_value)))
     }
 
     /// Whether the file has a top-level "var" for this parameter of its CommonJS wrapper.
     pub(crate) fn is_redeclared(&self, name: &[u8], ref_: Ref) -> bool {
         let member = self.module_scope().members.get(name);
         member.is_some_and(|member| member.ref_.eql(ref_) && !member.loc.is_empty())
+    }
+
+    /// "var module" keeps the value of the CommonJS wrapper's parameter, and "var module = {}" hides it.
+    /// `stmts` are those of the file, before the visit pass.
+    pub(crate) fn scan_for_hidden_module(&mut self, stmts: &[Stmt]) {
+        if !self.is_redeclared(b"module", self.module_ref) {
+            return;
+        }
+        let is_module = |ref_| follow_symbols(&self.symbols, ref_).eql(self.module_ref);
+        // Each declaration has its own symbol, linked to that of the last one.
+        let linked = (self.symbols.iter())
+            .filter(|symbol| symbol.has_link() && is_module(symbol.link.get()))
+            .count();
+        let count = |stmt: &Stmt, is_harmless: &dyn Fn(Expr) -> bool| match stmt.data {
+            StmtData::SLocal(local) => (local.decls.iter())
+                .filter(
+                    |it| matches!(it.binding.data, BData::BIdentifier(id) if is_module(id.r#ref)),
+                )
+                .filter(|it| it.value.is_none_or(is_harmless))
+                .count(),
+            _ => 0,
+        };
+        let without_value = stmts.iter().map(|it| count(it, &|_| false)).sum::<usize>();
+        self.is_module_initialized = without_value < linked + 1;
+        let harmless = (stmts.iter())
+            .map(|stmt| match stmt.data {
+                // "if (typeof module === 'undefined') var module = {}"
+                StmtData::SIf(s) if self.result_of_module_check(s.test) == Some(false) => {
+                    match s.yes.data {
+                        StmtData::SBlock(block) => {
+                            block.stmts.iter().map(|it| count(it, &|_| true)).sum()
+                        }
+                        _ => count(&s.yes, &|_| true),
+                    }
+                }
+                _ => count(stmt, &|value| self.evaluates_to_module(value)),
+            })
+            .sum::<usize>();
+        self.is_module_hidden = harmless < linked + 1;
+    }
+
+    fn is_named_module(&self, expr: Expr) -> bool {
+        matches!(expr.data, ExprData::EIdentifier(id) if self.load_name_from_ref(id.ref_) == b"module")
+    }
+
+    /// "module || {}" or "typeof module === 'object' ? module : {}"
+    fn evaluates_to_module(&self, expr: Expr) -> bool {
+        match expr.data {
+            ExprData::EBinary(e)
+                if matches!(e.op, OpCode::BinLogicalOr | OpCode::BinNullishCoalescing) =>
+            {
+                self.is_named_module(e.left)
+            }
+            ExprData::EIf(e) => (self.result_of_module_check(e.test))
+                .is_some_and(|is_true| self.is_named_module(if is_true { e.yes } else { e.no })),
+            _ => self.is_named_module(expr),
+        }
+    }
+
+    /// Of "module", "!module" or "typeof module === 'undefined'", in the CommonJS wrapper.
+    fn result_of_module_check(&self, test: Expr) -> Option<bool> {
+        let is_object = |type_of, name: Expr| {
+            bun_ast::simplify::operand_of(type_of, OpCode::UnTypeof)
+                .filter(|&it| self.is_named_module(it))?;
+            Some(name.data.e_string()?.eql_comptime(b"object"))
+        };
+        match test.data {
+            ExprData::EUnary(e) if e.op == OpCode::UnNot => {
+                self.is_named_module(e.value).then_some(false)
+            }
+            ExprData::EBinary(e) => {
+                let is_equal = is_object(e.left, e.right).or_else(|| is_object(e.right, e.left))?;
+                match e.op {
+                    OpCode::BinLooseEq | OpCode::BinStrictEq => Some(is_equal),
+                    OpCode::BinLooseNe | OpCode::BinStrictNe => Some(!is_equal),
+                    _ => None,
+                }
+            }
+            _ => self.is_named_module(test).then_some(true),
+        }
     }
 
     /// Removing a dead clause must not turn a CommonJS file into an ES module.

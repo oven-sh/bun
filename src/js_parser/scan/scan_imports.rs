@@ -3,7 +3,7 @@ use crate::lower::lower_esm_exports_hmr::ConvertESMExportsForHmr;
 use crate::p::P;
 use crate::parser::{ImportItemForNamespaceMap, Ref};
 use bun_ast::{self as js_ast, Expr, G, LocRef, S, Stmt, Symbol, import_record};
-use bun_collections::VecExt;
+use bun_collections::{HashMap, VecExt};
 use bun_core::strings;
 
 // `stmts` is a sub-slice of the input `stmts` argument (in-place compacted),
@@ -18,6 +18,14 @@ pub(crate) struct ImportScanner<'a> {
 #[inline(always)]
 fn raw_str(s: &'static [u8]) -> js_ast::StoreStr {
     js_ast::StoreStr::new(s)
+}
+
+/// "a" and "b" in "import a = b.c". `None` for "import a = require()".
+fn name_and_root_of_alias(decl: &G::Decl) -> Option<(Ref, Ref)> {
+    let js_ast::b::B::BIdentifier(name) = decl.binding.data else {
+        return None;
+    };
+    Some((name.r#ref, decl.value?.root_of_dot_chain()?))
 }
 
 impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
@@ -37,15 +45,25 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
         }
 
         // They can come in any order, and removing one can leave another unused.
-        let mut removed_import_equals = true;
-        while core::mem::take(&mut removed_import_equals) {
-            for local in locals.iter_mut().rev() {
-                local.decls.retain(|decl| {
-                    let is_unused = self.check_for_unused_ts_import_equals(decl);
-                    removed_import_equals |= is_unused;
-                    !is_unused
-                });
+        let (mut used, mut released) = (HashMap::<Ref, Ref>::default(), Vec::new());
+        let decls = locals.iter().flat_map(|local| local.decls.iter());
+        for (name, root) in decls.filter_map(name_and_root_of_alias) {
+            if self.is_unused_alias(name) {
+                released.push(root);
+            } else {
+                used.insert(name, root);
             }
+        }
+        while let Some(root) = released.pop() {
+            self.ignore_usage(root);
+            if self.is_unused_alias(root) {
+                released.extend(used.remove(&root));
+            }
+        }
+        for local in &mut locals {
+            local.decls.retain(|decl| {
+                name_and_root_of_alias(decl).is_none_or(|(name, _)| !self.is_unused_alias(name))
+            });
         }
 
         for part in parts {
@@ -66,21 +84,8 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
         }
     }
 
-    fn check_for_unused_ts_import_equals(&mut self, decl: &G::Decl) -> bool {
-        let (js_ast::b::B::BIdentifier(name), Some(value)) = (decl.binding.data, decl.value) else {
-            return false;
-        };
-
-        // Is this an identifier reference and not a require() call?
-        let Some(value_ref) = value.root_of_dot_chain() else {
-            return false;
-        };
-
-        let is_unused = self.symbols[name.r#ref.inner_index() as usize].use_count_estimate == 0;
-        if is_unused {
-            self.ignore_usage(value_ref);
-        }
-        is_unused
+    fn is_unused_alias(&self, name: Ref) -> bool {
+        self.symbols[name.inner_index() as usize].use_count_estimate == 0
     }
 
     /// A name that only `emitDecoratorMetadata` reads may be a type, and importing one does not link:
@@ -89,6 +94,14 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
     fn read_possible_types_from_namespace(&mut self, import: &mut S::Import) {
         let (namespace_ref, import_record_index) =
             (import.namespace_ref, import.import_record_index);
+        // Its names are read from `globalThis.Bun`, which has no `default`.
+        if self.import_records.items()[import_record_index as usize]
+            .path
+            .text
+            == b"bun"
+        {
+            return;
+        }
         let mut star_name_loc = None;
         let mut move_to_namespace = |name: LocRef, alias| {
             let index = name.ref_.inner_index() as usize;
@@ -154,6 +167,8 @@ impl<'a> ImportScanner<'a> {
                     let minifies_names = !is_typescript_enabled
                         && p.options.bundle
                         && p.should_mangle()
+                        // The uses of "$RefreshReg$" and "$RefreshSig$" are not counted
+                        && !p.options.features.react_fast_refresh
                         && !p.module_scope().contains_direct_eval;
 
                     let import_record_index = st.import_record_index;

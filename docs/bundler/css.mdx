@@ -882,6 +882,14 @@ Use `:global` to keep a name as written, and `:local` to switch back:
 }
 ```
 
+View transition names are an exception. A bare `:global` in a selector leaves them scoped, except for `root`, so that they still match `view-transition-name`. To keep one as written, use `:global(...)`:
+
+```css title="styles.module.css" icon="file-code"
+:global(::view-transition-old(hero)) {
+  opacity: 0;
+}
+```
+
 Importing a CSS module at runtime (`bun run`, `bun test`) gives you the same object. Server-rendered markup and component tests see the same class names the bundler emits, as long as both run from the same working directory.
 
 ### Composition

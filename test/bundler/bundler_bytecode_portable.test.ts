@@ -347,7 +347,7 @@ async function bundle(
   const label = `\`bun build --bytecode ${[...args, entry].join(" ")}\``;
   await using proc = Bun.spawn({
     // Relative entry + fixed cwd: the unminified output names each module by its path relative to cwd.
-    cmd: [bunExe(), "build", "--bytecode", "--target=bun", ...args, "--outdir", outdir, entry],
+    cmd: [bunExe(), "build", "--bytecode", "--development", "--target=bun", ...args, "--outdir", outdir, entry],
     cwd: corpusDir,
     env,
     stdout: "pipe",
@@ -457,10 +457,10 @@ describe("bytecode cache portability", () => {
           "sha256": "2a5d62fb4ca9d107e3a5bb2abe6a73f3c859a6f1a91c6c3d77653cb8c2053361",
         },
         "bun build --bytecode --minify all.js": {
-          "js": "6ca7cc8219ea9be530f205aefd0e350f0ce474be375a80772fb34835886bf3e6",
+          "js": "6127a6bdc29cf2ae7ff6e8aa21221d3b85a1d8ac603f8e95c6d6d11fc05ac786",
           "jsc": {
-            "bytes": 1725400,
-            "sha256": "d0556b959a4d81b91f9e7caff4215ab82c4970e6f09d22c0bdf4430c8286bda3",
+            "bytes": 1725360,
+            "sha256": "dc4333e6374410a7837f23f07c41e99e84075e4a75a72d63f90a8ce9e1b81eec",
           },
         },
         "bun build --bytecode --minify features.js": {
@@ -485,10 +485,10 @@ describe("bytecode cache portability", () => {
           },
         },
         "bun build --bytecode all.js": {
-          "js": "44875199bd551ecb529d43b708b2cb60c18a950516b9a19373c62990b6ae9924",
+          "js": "3fd14cb8a974dc1337986df74012a93f2fdaf6dedc9735591aaa51f243ab9b88",
           "jsc": {
-            "bytes": 1869720,
-            "sha256": "8055cf33b912c9e85ef6512635200cc57cb867ebd4d8e1fa2710c2e3a19afa07",
+            "bytes": 1869656,
+            "sha256": "d7a93d7a99a45c1c3d8f582b77d0fc7305b2c9ba6ca9764795e4bb2fbceccef0",
           },
         },
         "bun build --bytecode big.js": {
@@ -520,10 +520,10 @@ describe("bytecode cache portability", () => {
           },
         },
         "bun build --bytecode libraries.js": {
-          "js": "56a08c865987667c5bc0f867489339f2f6c824d7a4d5b464eb249dac7feedfa0",
+          "js": "0253a5c6257de3564f8385864fe2f3bcd664bd186fb9d545b493c3ead2294295",
           "jsc": {
-            "bytes": 20932120,
-            "sha256": "8f2ef5bcf88fbd2aedc42455740980fa6943143675fa34e11139ce0151c2dd49",
+            "bytes": 20932488,
+            "sha256": "3db63ea89c1c41cef036b919a55b5acb0406a9ca013903d793d7d924d8dd4717",
           },
         },
         "bun build --bytecode lodash/lodash.js": {
@@ -626,7 +626,7 @@ describe("bytecode cache portability", () => {
         script.runInNewContext({ console: { log() {} } }); // the corpus itself, parsed and run in this VM first
         mkdirSync(outdir, { recursive: true });
         writeFileSync(outdir + "/vm.cached", script.createCachedData()); // produced after running it
-        const result = await Bun.build({ entrypoints: [entry], outdir, target: "bun", format: "cjs", bytecode: true });
+        const result = await Bun.build({ entrypoints: [entry], outdir, target: "bun", format: "cjs", bytecode: true, development: true });
         if (!result.success) throw new AggregateError(result.logs);
         const mask = b => { b = new Uint8Array(b); b.fill(0, 0, 4); return b; }; // as fingerprint() does
         const sha = b => new Bun.CryptoHasher("sha256").update(b).digest("hex");

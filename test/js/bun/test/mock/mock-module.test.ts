@@ -1067,6 +1067,44 @@ describe.concurrent("the original of a mocked module", () => {
     );
   });
 
+  describe("of a builtin, which its own factory gets from require()", () => {
+    const specifiers = ["node:os", "bun:sqlite", "bun:ffi", "ws", "undici", "node-fetch"];
+    const files = (factory: (specifier: string, index: number) => string) =>
+      Object.fromEntries(
+        specifiers.map((specifier, index) => [
+          `${index}.test.ts`,
+          `
+            import { expect, jest, test, vi } from "bun:test";
+            import * as mocked from "${specifier}";
+            const seen = vi.hoisted(() => ({}));
+            ${factory(specifier, index)}
+            test("${specifier}", () => {
+              expect(mocked.extra).toBe("mocked");
+              expect(seen.original.extra).toBeUndefined();
+              expect(seen.original).toBe(jest.requireActual("${specifier}"));
+              for (const name of Object.keys(seen.original)) expect(mocked[name]).toBe(seen.original[name]);
+            });
+          `,
+        ]),
+      );
+    const returned = `{ ...seen.original, extra: "mocked" }`;
+
+    test.each([
+      ["jest.mock()", s => `jest.mock("${s}", () => { seen.original = require("${s}"); return ${returned}; });`],
+      ["vi.mock()", s => `vi.mock("${s}", () => { seen.original = require("${s}"); return ${returned}; });`],
+      [
+        "a file that the factory loads",
+        (s, index) => `vi.mock("${s}", () => { seen.original = require("./load${index}.cjs"); return ${returned}; });`,
+      ],
+    ] as [string, (specifier: string, index: number) => string][])("%s", async (_, factory) => {
+      const loaded = specifiers.map((specifier, index) => [
+        `load${index}.cjs`,
+        `module.exports = require("${specifier}");`,
+      ]);
+      await expectFixturesToPass({ ...files(factory), ...Object.fromEntries(loaded) }, specifiers.length);
+    });
+  });
+
   test.each(["mock.module", "vi.mock", "jest.mock"])(
     "require() returns the mock of %s() with an async factory that awaits nothing itself",
     async mockModule => {
@@ -4083,6 +4121,74 @@ describe.concurrent("a module that a factory loads while it runs", () => {
     }
     await expectFixturesToPass(files, 1);
   });
+});
+
+// The module registry was searched once for each level of importers. Both mocks evict as many modules, so only the levels differ.
+test("a mock reaches importers through many levels as fast as through one", async () => {
+  const count = isDebug || isASAN ? 100 : 800;
+  // On a busy machine a mock is interrupted in some rounds. So it goes on until one was not, and a search for each level fails them all.
+  const rounds = 20;
+  const files: Record<string, string> = {
+    "deep.mjs": `export const value = "real";`,
+    "wide.mjs": `export const value = "real";`,
+    "wide-all.mjs": Array.from({ length: count }, (_, i) => `export { value as v${i} } from "./wide${i}.mjs";`).join(
+      "\n",
+    ),
+  };
+  for (let i = 0; i < count; i++) {
+    // Every other level is a require().
+    const next = i + 1 === count ? "./deep.mjs" : `./deep${i + 1}.${i % 2 ? "mjs" : "cjs"}`;
+    if (i % 2) files[`deep${i}.cjs`] = `exports.value = require("${next}").value;`;
+    else files[`deep${i}.mjs`] = `export { value } from "${next}";`;
+    files[`wide${i}.mjs`] = `export { value } from "./wide.mjs";`;
+  }
+  for (let round = 0; round < rounds; round++) {
+    const name = String(round).padStart(2, "0");
+    files[`${name}-a.test.mjs`] = `
+      import { expect, test } from "bun:test";
+
+      const times = (globalThis.times ??= { deep: [], wide: [], ratio: () => Math.min(...times.deep) / Math.min(...times.wide) });
+      // About 2.5, and over 30 in a release build that searches for each level.
+      times.areClose = times.deep.length >= 3 && times.ratio() < 8;
+      let values = ["real", "real", "real"];
+      // Loading isn't measured, so it isn't done in a test, which has a time limit.
+      if (!times.areClose) {
+        const { value } = await import("./deep0.mjs");
+        const { v0, v${count - 1} } = await import("./wide-all.mjs");
+        values = [value, v0, v${count - 1}];
+      }
+      test("loads the real modules", () => {
+        expect(values).toEqual(["real", "real", "real"]);
+      });
+    `;
+    files[`${name}-b.test.mjs`] = `
+      import { expect, mock, test } from "bun:test";
+
+      const { times } = globalThis;
+      let values = ["mocked", "mocked", "mocked"];
+      if (!times.areClose) {
+        for (const name of ["deep", "wide"]) {
+          const start = performance.now();
+          mock.module(\`./\${name}.mjs\`, () => ({ value: "mocked" }));
+          times[name].push(performance.now() - start);
+        }
+        const { value } = await import("./deep0.mjs");
+        const { v0, v${count - 1} } = await import("./wide-all.mjs");
+        values = [value, v0, v${count - 1}];
+      }
+      test("mocks them", () => {
+        expect(values).toEqual(["mocked", "mocked", "mocked"]);
+      });
+    `;
+  }
+  files["z.test.mjs"] = `
+    import { expect, test } from "bun:test";
+
+    test("times", () => {
+      expect(globalThis.times.ratio()).toBeLessThan(8);
+    });
+  `;
+  await expectFixturesToPass(files, 2 * rounds + 1);
 });
 
 describe.concurrent("a test file's module mocks are undone when it ends", () => {

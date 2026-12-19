@@ -1,0 +1,2 @@
+[bun_runtime]
+"failure_as_success:src/runtime/server/RequestContext.rs" = 1

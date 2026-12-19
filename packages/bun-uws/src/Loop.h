@@ -55,7 +55,9 @@ private:
     static void postCb(us_loop_t *loop) {
         LoopData *loopData = (LoopData *) us_loop_ext(loop);
 
-        for (auto [key, handler] : loopData->tickHandlers) {
+        /* A handler may remove itself. */
+        for (auto it = loopData->tickHandlers.begin(); it != loopData->tickHandlers.end();) {
+            auto [key, handler] = *it++;
             handler(key);
         }
     }

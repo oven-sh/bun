@@ -1078,6 +1078,10 @@ declare module "bun" {
      * request in flight close as soon as their response completes. That means
      * it may take some time before all network activity stops.
      *
+     * An HTTP/2 connection also serves the requests that its client sent
+     * before it learned of the stop. It closes one round trip later, or after
+     * 1 second if the client does not answer.
+     *
      * The returned promise resolves once every connection is closed.
      *
      * @param closeActiveConnections Immediately terminate in-flight requests, close websockets with code `1001`, and stop accepting new connections.

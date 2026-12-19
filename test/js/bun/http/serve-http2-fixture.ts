@@ -292,10 +292,13 @@ async function handler(req: Request, server: Bun.Server<undefined>): Promise<Res
     case "/stop": {
       // ?exit: exit once stop() resolves, which means every connection has closed.
       const exit = url.searchParams.has("exit");
-      setTimeout(() => {
+      const stop = () => {
         server.stop().then(() => exit && process.exit(0));
         stopCalled.resolve();
-      }, 0);
+      };
+      // ?now: inside the handler, so the server reads a request behind this one in the same write after the stop.
+      if (url.searchParams.has("now")) stop();
+      else setTimeout(stop, 0);
       return new Response("stopping");
     }
     // Starts its body at once and ends it after /stop: a client that has the response has a stream open across the stop.

@@ -4078,12 +4078,14 @@ pub(crate) fn jsdom_file_construct(
 // `calculate_estimated_byte_size` / `estimated_size`: canonical impls live
 // later in this file (near `dupe`/`into_js`). Duplicates removed here.
 
-impl<'a> BlobOrBuildArtifact<'a> {
-    pub(crate) fn blob(self) -> &'a Blob {
-        match self {
+impl BlobOrBuildArtifact<'_> {
+    /// Holds the lock of `wrapper`, the argument itself (`.withValue`): a write on another thread replaces the store of a file.
+    pub(crate) fn with_blob<R>(self, wrapper: JsLocal<'_>, f: impl FnOnce(&Blob) -> R) -> R {
+        let _locker = jsc::js_threads::Locker::cell(wrapper.to_js());
+        f(match self {
             Self::Blob(blob) => blob,
             Self::BuildArtifact(artifact) => &artifact.blob,
-        }
+        })
     }
 }
 

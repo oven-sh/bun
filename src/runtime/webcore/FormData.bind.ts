@@ -11,7 +11,7 @@ const parse = { returns: b.any, capability: "heap", throws: true } as const;
 export const from = b.overloads(
   {
     ...parse,
-    args: { input: BlobOrBuildArtifact, boundary },
+    args: { input: BlobOrBuildArtifact.withValue, boundary },
     rustPath: "crate::webcore::form_data::from_blob",
   },
   {

@@ -10,8 +10,6 @@ struct IDLBlobRef : IDLRef<WebCore::BlobImpl, WebCore::BlobImplRefDerefTraits> {
 }
 
 template<> struct WebCore::Converter<Bun::Bindgen::IDLBlobRef> : Bun::DefaultTryConverter<Bun::Bindgen::IDLBlobRef> {
-    static constexpr bool conversionHasSideEffects = false;
-
     template<Bun::IDLConversionContext Ctx>
     static std::optional<typename Bun::Bindgen::IDLBlobRef::ImplementationType> tryConvert(
         JSC::JSGlobalObject& globalObject,

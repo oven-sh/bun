@@ -258,6 +258,14 @@ const cases = {
     });
   },
 
+  async "FormData.from() parses a Blob that other threads parse"() {
+    const blob = new Blob(['--b\r\nContent-Disposition: form-data; name="a"\r\n\r\n1\r\n--b--\r\n']);
+    await repeatedly(() => {
+      same([...FormData.from(blob, "b")], [["a", "1"]]);
+      assert.throws(() => FormData.from(blob, "other"), { code: "ERR_FORMDATA_PARSE_ERROR" });
+    });
+  },
+
   async "FormData reads its files while it changes"() {
     writeFileSync("file", "file");
     const form = new FormData();

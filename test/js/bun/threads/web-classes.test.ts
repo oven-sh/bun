@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isLinux, isWindows, tempDir } from "harness";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { names } from "./web-classes-fixture.js";
 
@@ -40,6 +41,49 @@ describe("bun --useJSThreads", () => {
     const cmd = [bunExe(), "--useJSThreads", "-e", `${code}; console.log("done")`];
     expect(await run(cmd, { BUN_JSC_validateCellLocks: "1" })).toEqual(passed);
   });
+
+  // The reader has to lose its core to the writer between two loads, and only ASAN notices.
+  test.skipIf(!isASAN || !isLinux || !Bun.which("taskset")).each([
+    ["FormData.from()", 4000, `for (let i = 0; i < 100; i++) FormData.from(file);`],
+    ["a TLS option", 500, `assert.throws(() => Bun.listen(options), /is not a valid BunFile/);`],
+  ])(
+    "%s reads a Bun.file() whose store a write replaces",
+    async (_, milliseconds, read) => {
+      const code = `
+        fs.writeFileSync("file", "text");
+        const file = Bun.file(Buffer.from(Buffer.alloc(200, "./") + "file"));
+        const tls = { ca: [...Array(50).fill(file), new Blob(["text"])] };
+        const options = { hostname: "127.0.0.1", port: 0, tls, socket: { data() {} } };
+        const locked = new ReadableStream();
+        locked.getReader();
+        assert.equal(file.size, 4);
+        fs.appendFileSync("file", "s");
+        await assert.rejects(file.write(locked));
+        assert.equal(file.size, 5, "a refused write replaces the store");
+
+        const state = { hasRead: false, isOver: false };
+        const reader = new Thread(() => {
+          do {
+            ${read}
+            Atomics.store(state, "hasRead", true);
+            Atomics.notify(state, "hasRead");
+          } while (!Atomics.load(state, "isOver"));
+        });
+        Atomics.wait(state, "hasRead", false);
+        for (const end = performance.now() + ${milliseconds}; performance.now() < end;) {
+          Atomics.wait(state, "isOver", false, 0.02);
+          file.size;
+          await file.write(locked).catch(() => {});
+        }
+        Atomics.store(state, "isOver", true);
+        reader.join();
+        console.log("done");`;
+      const [, core] = /Cpus_allowed_list:\s*(\d+)/.exec(readFileSync("/proc/self/status", "utf8"))!;
+      const cmd = ["taskset", "-c", core, bunExe(), "--useJSThreads", "-e", code];
+      expect(await run(cmd, { BUN_JSC_jsThreadCarriers: "8" })).toEqual(passed);
+    },
+    30_000,
+  );
 });
 
 describe("bun compile", () => {

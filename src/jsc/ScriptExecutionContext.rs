@@ -335,7 +335,7 @@ pub(crate) struct AbortFollowers {
     tail: Cell<*mut AbortHandle>,
     /// How many are not passive.
     active: Cell<u32>,
-    /// With those that were told and have not let go of the signal.
+    /// How many hold the signal, whether passive, active or already told.
     pub(crate) count: Cell<usize>,
 }
 

@@ -61,7 +61,7 @@ struct Links {
     /// The `sources` that have a timeout. They need no JS object to abort this signal.
     timed_sources: RefCell<Vec<AbortSignalRef>>,
     dependents: RefCell<Ordered<Weak<AbortSignal>, 1>>,
-    when_unfollowed: RefCell<Vec<crate::Task>>,
+    when_unfollowed: RefCell<Vec<Task>>,
 }
 
 impl Links {
@@ -232,7 +232,7 @@ impl AbortSignal {
     }
 
     /// `task` runs behind what the last follower queues.
-    pub fn when_unfollowed(&self, task: crate::Task) {
+    pub fn when_unfollowed(&self, task: Task) {
         self.links().when_unfollowed.borrow_mut().push(task);
         self.did_lose_observer();
     }

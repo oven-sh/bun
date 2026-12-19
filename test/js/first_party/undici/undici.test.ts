@@ -10,7 +10,7 @@ import http2 from "node:http2";
 import https from "node:https";
 import net from "node:net";
 import { join } from "node:path";
-import { PassThrough, Readable } from "node:stream";
+import { Duplex, PassThrough, Readable } from "node:stream";
 import { text } from "node:stream/consumers";
 import tls from "node:tls";
 import vm from "node:vm";
@@ -1707,6 +1707,32 @@ describe("undici dispatchers", () => {
       expect(await run(script)).toEqual({ lines: ["UND_ERR_CONNECT_TIMEOUT", "true"], exitCode: 0 });
     });
 
+    it.concurrent.each(["Client", "Socks5ProxyAgent"])("the first %s of a process is collected", async name => {
+      const script = `
+        const tls = { ca: ${JSON.stringify(ca)} };
+        const make = {
+          Client: it => new it("${secure.origin}", { connect: tls }),
+          Socks5ProxyAgent: it => new it("${socks.origin}", { requestTls: tls }),
+        };
+        async function use(dispatcher) {
+          await (await dispatcher.request({ origin: "${secure.origin}", path: "/", method: "GET" })).body.dump();
+          await dispatcher.destroy();
+          return new WeakRef(dispatcher);
+        }
+        const used = await use(make.${name}(require("undici").${name}));
+        // A connect timeout lets go at the next tick of the timers, after 499 ms at most.
+        for (let i = 0; i < 20 && used.deref(); i++) (await Bun.sleep(100), Bun.gc(true));
+        console.log(used.deref() ? "kept" : "collected");`;
+      expect(await run(script, { NODE_NO_WARNINGS: "1" })).toEqual({ lines: ["collected"], exitCode: 0 });
+    });
+
+    it("calls a tls.connect() that was replaced after the first connection", async () => {
+      await json(new undici.Client(secure.origin, { connect: { ca }, pipelining: 0 }));
+      using connect = jest.spyOn(tls, "connect");
+      await json(new undici.Client(secure.origin, { connect: { ca }, pipelining: 0 }));
+      expect(connect).toHaveBeenCalledTimes(1);
+    });
+
     it("does not pass maxRedirections and throwOnError on to the dispatcher of another copy", async () => {
       const stream = (path: string, options: object, body = new PassThrough()) =>
         undici.stream(plain.origin + path, { dispatcher: strict(), ...options }, () => body).then(() => text(body));
@@ -2039,6 +2065,25 @@ describe("undici dispatchers", () => {
       void drop(held, res);
       do Bun.gc(true);
       while (!(await Promise.race([closed, new Promise(resolve => setImmediate(resolve))])));
+    });
+
+    it("the timeouts end a fetch() over a socket that only the caller leads to", async () => {
+      const codes: string[] = [];
+      async function send(option: string, answer: string) {
+        const connect = (_: object, connected: (error: null, socket: Duplex) => void) => {
+          const socket = new Duplex({ read() {}, write: (_, __, done) => (socket.push(answer), done()) });
+          setImmediate(connected, null, socket);
+        };
+        const dispatcher = new undici.Client("http://a.invalid", { [option]: 1, connect });
+        // The timers hold the parser by WeakRef. The pending promise is a root, unlike in Node.js, and leads to this.
+        await using _ = disposable(dispatcher);
+        codes.push(await codeOf(fetch("http://a.invalid", { dispatcher })));
+      }
+      const head = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\na";
+      const sent = Promise.all([1, 2, 3, 4].flatMap(() => [send("headersTimeout", ""), send("bodyTimeout", head)]));
+      // They tick every 499 ms.
+      for (let i = 0; i < 30 && !(await Promise.race([sent, Bun.sleep(100)])); i++) Bun.gc(true);
+      expect(codes.sort()).toEqual(["BODY", "HEADERS"].flatMap(it => Array(4).fill(`UND_ERR_${it}_TIMEOUT`)));
     });
 
     it("the default Agent waits for what it had at close(), in the ModuleGraph that asked", async () => {

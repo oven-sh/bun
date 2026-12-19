@@ -33,7 +33,7 @@ const rewrites: [files: RegExp, from: RegExp, to: string][] = [
     "$& handler = require('../bun').wrapHandler(handler)",
   ],
   [/^(?!core)/, /^  onRequestStart \(/m, "  static { require('../bun').addLegacyCallbacks(this) }\n$&"],
-  [/^/, /(?<= tls = )require\('node:tls'\)/, "{ connect: o => require('../bun').connectTls($&, o) }"],
+  [/^/, /(?<= tls = )require\('node:tls'\)/, "require('../bun').tls"],
   // Here a socket has no handle to keep it alive until its lookup answers, so the connect timeout does.
   [
     /^core\/connect$/,
@@ -88,6 +88,9 @@ return ${cache}=module.exports}`;
       global_defs: { "@esbuildDetection": "1" },
       // This and `let` are as the build prints them: src/codegen/builtins-manifest.ts stores each difference.
       lhs_constants: false,
+      // A closure that is moved into another function keeps the variables of that call alive. Both can move one.
+      inline: false,
+      reduce_funcs: false,
     },
     mangle: { reserved: ["$"] },
     format: { ascii_only: true, comments: false },

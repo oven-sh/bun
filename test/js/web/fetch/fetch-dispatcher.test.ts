@@ -748,6 +748,24 @@ describe("collection", () => {
     await collectUntil(() => left() < before + 4);
   });
 
+  test.each<[string, (signal: AbortSignal) => [input: any, init?: object]]>([
+    ["init", signal => [origin, { signal }]],
+    ["any()", signal => [origin, { signal: AbortSignal.any([signal]) }]],
+    ["a Request", signal => [new Request(origin, { signal })]],
+  ])("a timeout in %s does not keep the store of a request that is over", async (_, argumentsOf) => {
+    const store = new AsyncLocalStorage<any>();
+    const send = async (end: Script) => {
+      const dispatcher = forgetful(hop => setImmediate(() => (hop.open(), setImmediate(end, hop, 0))));
+      const [input, init] = argumentsOf(AbortSignal.timeout(1e6));
+      const response = (store.getStore().response = await fetch(input, { ...init, dispatcher }));
+      return { text: await response.text().catch(error => error.message), kept: new WeakRef(store.getStore()) };
+    };
+    const ends = [(hop: Hop) => hop.end(), (hop: Hop) => hop.fail(1)].flatMap(end => Array(4).fill(end));
+    const results = await Promise.all(ends.map(end => store.run({}, send, end)));
+    expect(results.map(it => it.text)).toEqual(["part", "terminated"].flatMap(it => Array(4).fill(it)));
+    await collectUntil(() => results.filter(it => it.kept.deref()).length < 4);
+  });
+
   test("a Response whose text() nothing can settle any more can still be touched", async () => {
     const left = () => heapStats().objectTypeCounts.FetchDispatch ?? 0;
     const before = (Bun.gc(true), left());

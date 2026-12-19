@@ -50,12 +50,12 @@ function shadowInherited(options: any) {
   return options;
 }
 
-function connectTls(tls: any, options: any) {
+function connectTls(options: any) {
   const { socket: outer, servername } = shadowInherited(options);
   // Socks5ProxyAgent passes the address of an origin as its server name.
   if (outer && require("internal/net/isIP").isIP(servername))
     options = { ...options, host: servername, servername: null };
-  const socket = tls.connect(options);
+  const socket: any = require("node:tls").connect(options);
   // ref() and unref() of TLS in TLS do not reach the outer socket, so the inner one decides alone.
   if ($isCallable(outer?.[kBunTls])) {
     outer.unref();
@@ -620,7 +620,6 @@ export default {
   addLegacyCallbacks,
   adopt,
   basicAuthorization,
-  connectTls,
   decodeLocation,
   defaultAgent,
   envProxyFor,
@@ -633,6 +632,7 @@ export default {
   redirect,
   shadowInherited,
   timeoutError,
+  tls: { connect: connectTls },
   webidl: { is: { FormData: () => true } },
   withLegacyOptions,
   wrapDispatch,

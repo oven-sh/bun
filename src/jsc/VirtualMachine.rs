@@ -3166,11 +3166,12 @@ impl VirtualMachine {
         unsafe { self.transpiler.env_mut() }
             .map
             .remove(b"NODE_UNIQUE_ID");
-        CLUSTER_WORKER_IS_SET_UP.store(true, core::sync::atomic::Ordering::Relaxed);
+        CLUSTER_WORKER_IS_SET_UP.store(true, core::sync::atomic::Ordering::SeqCst);
     }
 
-    /// The entry point starts to evaluate, or never will. Returns whether the worker was set up ahead of it.
-    fn release_cluster_worker(&self) -> bool {
+    /// The entry point starts to evaluate or never will, or the program asks for `node:cluster`.
+    /// Returns whether the worker was set up ahead of the entry point.
+    pub fn release_cluster_worker(&self) -> bool {
         if self.cluster_worker.get() != ClusterWorker::AwaitsEntryPoint {
             return false;
         }
@@ -3207,8 +3208,6 @@ impl VirtualMachine {
             )
         {
             bun_core::hint::cold();
-            // The override runs in place of the entry point.
-            self.release_cluster_worker();
             self.set_pending_internal_promise(None);
             let global_ref = self.global();
             let run_main_path = match (self.main_entry_point.get(), self.main()) {
@@ -3303,7 +3302,7 @@ impl VirtualMachine {
         entry_path: Option<&[u8]>,
     ) -> crate::CrateResult<&JSInternalPromise> {
         let loaded = self.load_entry_point_and_wait(entry_path);
-        // An entry point that did not load never starts to evaluate.
+        // An entry point that did not load never starts to evaluate, and what an overridden `Module.runMain` loads is not the root.
         self.release_cluster_worker();
         loaded
     }
@@ -3582,7 +3581,7 @@ static CLUSTER_WORKER_IS_SET_UP: core::sync::atomic::AtomicBool =
 
 /// `Bun.serve()` shares its port in a cluster worker, which no longer has the variable that says it is one.
 pub fn is_set_up_cluster_worker() -> bool {
-    CLUSTER_WORKER_IS_SET_UP.load(core::sync::atomic::Ordering::Relaxed)
+    CLUSTER_WORKER_IS_SET_UP.load(core::sync::atomic::Ordering::SeqCst)
 }
 
 /// Caller intent for runtime module resolution.
@@ -3893,6 +3892,14 @@ impl VirtualMachine {
 
     /// Applies env-derived runtime settings and adopts `NODE_CHANNEL_FD` for IPC.
     pub fn load_extra_env(&self) {
+        // Workers and macros have no process.send().
+        let can_have_channel = self.is_main_thread() && !self.runs_macros();
+        if !can_have_channel && is_set_up_cluster_worker() {
+            // SAFETY: this VM has not started, and no reference into its loader is alive here.
+            unsafe { self.transpiler.env_mut() }
+                .map
+                .remove(b"NODE_UNIQUE_ID");
+        }
         let map = &self.env_loader().map;
 
         if map.get(b"BUN_SHOW_BUN_STACKFRAMES").is_some() {
@@ -3906,8 +3913,7 @@ impl VirtualMachine {
         }
 
         // `Loader::load_process` skips these, so read them from the process environment.
-        // Workers and macros have no process.send().
-        if self.is_main_thread() && !self.runs_macros() {
+        if can_have_channel {
             if let Some(fd_s) = bun_core::env_var::NODE_CHANNEL_FD.get() {
                 let mode = match bun_core::env_var::NODE_CHANNEL_SERIALIZATION_MODE.get() {
                     Some(b"advanced") => IpcMode::Advanced,
@@ -3922,7 +3928,8 @@ impl VirtualMachine {
                             fd: bun_sys::Fd::from_crt(fd),
                             mode,
                         }));
-                        if map.get(b"NODE_UNIQUE_ID").is_some() {
+                        // Not the loader's map: a `.env` file does not make a forked child a worker.
+                        if bun_core::env_var::NODE_UNIQUE_ID.get().is_some() {
                             self.cluster_worker.set(ClusterWorker::Detected);
                         }
                     }
@@ -3932,11 +3939,6 @@ impl VirtualMachine {
                     ),
                 }
             }
-        } else if is_set_up_cluster_worker() {
-            // SAFETY: this VM has not started, so nothing else reads its loader's map.
-            unsafe { self.transpiler.env_mut() }
-                .map
-                .remove(b"NODE_UNIQUE_ID");
         }
 
         // Node.js checks if this is set to "1" and no other value

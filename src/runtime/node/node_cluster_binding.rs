@@ -332,6 +332,10 @@ pub(crate) fn channel_ignore_one_disconnect_event_listener() {
         .set(true);
 }
 
+pub(crate) fn release_channel_events() {
+    VirtualMachine::get().release_cluster_worker();
+}
+
 // HOST_EXPORT(Bun__shouldIgnoreOneDisconnectEventListener, c)
 pub(crate) fn should_ignore_one_disconnect_event_listener(global: &JSGlobalObject) -> bool {
     let vm = global.bun_vm();

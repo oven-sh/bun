@@ -122,6 +122,7 @@ extern "C" [[ZIG_EXPORT(nothrow)]] bool Bun__setUpClusterWorker(Zig::GlobalObjec
         JSC::JSValue loadChild = isPrimary.get(globalObject, JSC::Identifier::fromString(vm, "loadChild"_s));
         if (!scope.exception()) [[likely]] {
             JSC::MarkedArgumentBuffer args;
+            args.append(JSC::jsBoolean(true));
             JSC::call(globalObject, loadChild, args, "loadChild is not a function"_s);
         }
     }

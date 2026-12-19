@@ -839,15 +839,16 @@ describe.concurrent("a worker is set up before its program runs", () => {
     });
   });
 
-  test("a worker that waits for a timer exits when it loses its primary", async () => {
+  // The primary closes the channel without the request of worker.disconnect(), as a primary that dies does.
+  test("a worker that waits for a timer exits when its primary closes the channel", async () => {
     const job = {
-      "job.js": `
+      "job.js": `${exitBehindDisconnect}
       const timer = setTimeout(() => console.log("the timer ran"), 60_000);
       process.on("exit", code => console.log("worker: exit " + code));
       process.send("ready");`,
     };
-    expect(await runWorker(`worker.once("message", () => process.exit(0));`, job)).toEqual({
-      stdout: ["online, ready", "worker: exit 0"],
+    expect(await runWorker(`worker.once("message", () => worker.process.disconnect());`, job)).toEqual({
+      stdout: ["worker: exit 0", "online, ready, disconnect, exit 0"],
       stderr: "",
       exitCode: 0,
     });
@@ -948,15 +949,74 @@ describe.concurrent("a worker is set up before its program runs", () => {
     });
   });
 
-  test("a worker in a preload that waits for a timer exits when it loses its primary", async () => {
+  test("a preload that waits for a message on cluster.worker gets it", async () => {
+    const job = {
+      "job.js": `${exitBehindDisconnect} process.send("ready");`,
+      "preload.mjs": `import cluster from "node:cluster";
+      import { once } from "node:events";
+      console.log((await once(cluster.worker, "message"))[0]);`,
+    };
+    const act = `worker.send("for the preload"); worker.once("message", () => worker.disconnect());`;
+    expect(await runWorker(act, job, { execArgv: ["--import", "./preload.mjs"] })).toEqual({
+      stdout: ["for the preload", "online, ready, disconnect, exit 0"],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test.each([
+    ["imports it", `() => import(require("node:url").pathToFileURL(process.argv[1]).href)`],
+    ["wraps the one of Bun", `function () { return runMain.apply(this, arguments); }`],
+  ])("an entry point gets what was sent before it when a Module.runMain of a preload %s", async (_, override) => {
+    const job = {
+      "job.mjs": `import { exitBehindDisconnect } from "./imported.mjs";
+      exitBehindDisconnect();
+      process.on("message", message => console.log(message));`,
+      ...imported,
+      "preload.js": `const Module = require("node:module");
+      const { runMain } = Module;
+      Module.runMain = ${override};`,
+    };
+    const act = `worker.send("a"); worker.send("b"); worker.disconnect();`;
+    expect(await runWorker(act, job, { execArgv: ["-r", "./preload.js"] })).toEqual({
+      stdout: ["a", "b", "online, disconnect, exit 0"],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("a forked child is no worker for a NODE_UNIQUE_ID of its own .env file", async () => {
+    using dir = tempDir("cluster-id-of-env-file", {
+      "parent.js": `
+      const child = require("node:child_process").fork("./child.js", { cwd: __dirname + "/sub" });
+      child.on("message", message => {
+        console.log(message);
+        child.disconnect();
+      });`,
+      "sub/.env": `NODE_UNIQUE_ID=7\n`,
+      "sub/child.js": `process.send(process.env.NODE_UNIQUE_ID + ", " + process.listenerCount("disconnect"));`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "parent.js"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "7, 0\n", stderr: "", exitCode: 0 });
+  });
+
+  test("a worker in a preload that waits for a timer exits when its primary closes the channel", async () => {
     const job = {
       "job.js": `console.log("the entry point ran");`,
-      "preload.mjs": `process.on("exit", code => console.log("worker: exit " + code));
+      "preload.mjs": `${exitBehindDisconnect}
+      process.on("exit", code => console.log("worker: exit " + code));
       await new Promise(resolve => setTimeout(resolve, 60_000));`,
     };
-    const act = `worker.once("online", () => process.exit(0));`;
+    const act = `worker.once("online", () => worker.process.disconnect());`;
     expect(await runWorker(act, job, { execArgv: ["--import", "./preload.mjs"] })).toEqual({
-      stdout: ["online", "worker: exit 0"],
+      stdout: ["worker: exit 0", "online, disconnect, exit 0"],
       stderr: "",
       exitCode: 0,
     });

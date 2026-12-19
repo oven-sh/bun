@@ -575,7 +575,14 @@ pub(crate) fn post_process_js_chunk<'r, 'a>(
                         && !strings::is_all_ascii(&printed.code))
             }
             _ => false,
-        });
+        }) || (!c.options.target.is_bun()
+            && [
+                entry_point_tail.code(),
+                cross_chunk_prefix.code(),
+                cross_chunk_suffix.code(),
+            ]
+            .iter()
+            .any(|code| !strings::is_all_ascii(code)));
         let is_cjs = output_format == options::OutputFormat::Cjs;
         let parts: [(bool, &[u8]); 7] = [
             (is_utf8 && !is_cjs, bun_core::lexer::UTF8_BUN_PRAGMA),

@@ -305,6 +305,19 @@ describe("a tagged template that is not ASCII", () => {
   });
 
   test.concurrent.each([
+    ["exports", `export const café = 1; console.log(café);`],
+    ["imports from another chunk", `import { café } from "./shared.mjs"; console.log(café); import("./shared.mjs");`],
+  ])("is UTF-8 like the names that a file with a hashbang %s in a build for another target", async (_, code) => {
+    using dir = tempDir("utf8-pragma", {
+      "bun.mjs": `#!/usr/bin/env bun\n${code}`,
+      "shared.mjs": `export let café = Number("1");`,
+    });
+    const outdir = join(String(dir), "out");
+    await Bun.build({ entrypoints: [join(String(dir), "bun.mjs")], target: "node", splitting: true, outdir });
+    expect(await run(join(outdir, "bun.js"))).toEqual({ stdout: "1\n", stderr: "", exitCode: 0 });
+  });
+
+  test.concurrent.each([
     [
       "module._compile",
       `const load = require.extensions[".js"];

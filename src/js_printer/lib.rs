@@ -1666,6 +1666,15 @@ pub enum PrintResult {
     Err(crate::Error),
 }
 
+impl PrintResult {
+    pub fn code(&self) -> &[u8] {
+        match self {
+            PrintResult::Result(printed) => &printed.code,
+            PrintResult::Err(_) => b"",
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct PrintResultSuccess {
     pub code: Box<[u8]>,

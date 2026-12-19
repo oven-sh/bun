@@ -52,13 +52,14 @@ use crate::json::Json;
 use crate::resolve::{
     CaseSensitivity, DiagAndArgs, FileStamp, Host, INFERRED_TYPES_CONTAINING_FILE, JsxEmit,
     ModuleDetection, ModuleKind, Options, PackageId, ParseOptions, ProjectResolvers,
-    ResolvedModule, Resolver, ScriptKind, ScriptTarget, Tracer, ancestors, contains_path,
-    displayed_path, file_extension_is_one_of, file_path, format_by_extension, get_base_file_name,
-    get_declaration_emit_extension_for_path, get_lib_file_name, get_relative_path_from_directory,
-    has_trailing_directory_separator, has_ts_implementation_extension, inside, is_javascript,
-    is_javascript_file, is_refused_network_path, is_relative, is_same_path, join, known_extension,
-    parent_directory, path_is_relative, remove_file_extension, run_with_current_helpers,
-    supported_extensions, to_file_name_lower_case, to_path, to_path_in, typescript_path,
+    ResolvedModule, Resolver, ScriptKind, ScriptTarget, Tracer, WorkUntil, ancestors,
+    contains_path, displayed_path, file_extension_is_one_of, file_path, format_by_extension,
+    get_base_file_name, get_declaration_emit_extension_for_path, get_lib_file_name,
+    get_relative_path_from_directory, has_trailing_directory_separator,
+    has_ts_implementation_extension, inside, is_javascript, is_javascript_file,
+    is_refused_network_path, is_relative, is_same_path, join, known_extension, parent_directory,
+    path_is_relative, remove_file_extension, run_with_current_helpers, supported_extensions,
+    to_file_name_lower_case, to_path, to_path_in, typescript_path,
 };
 use crate::session::{
     Arena, ArenaBox, ArenaHashMap, ArenaHashSet, ArenaVec, Session, map_in, set_in, transfer_arena,
@@ -1959,6 +1960,12 @@ impl<'s, 'r> Prefetch<'s, 'r> {
         state.unread_count + state.ready.len() > loaders * Self::FILES_READ_IN_A_RUN
     }
 
+    /// How many threads have a whole run of files to take.
+    fn loaders_needed(&self) -> usize {
+        let state = self.state.lock();
+        (state.unread_count + state.ready.len()) / Self::FILES_READ_IN_A_RUN
+    }
+
     /// Makes every `FileLoader::load` that would wait return instead.
     fn pause(&self) {
         self.state.lock().is_paused = true;
@@ -2146,18 +2153,18 @@ impl<'s, 'r, 'u: 's> FileLoader<'_, 's, 'r, 'u> {
         !names.is_empty()
     }
 
-    /// With `once`, returns true after reading or processing one batch, or after one wait.
-    fn load(&self, steps: LoadSteps, once: bool) -> bool {
+    /// Returns false once everything is loaded. A step is reading or processing one batch, or one wait.
+    fn load(&self, steps: LoadSteps, until: WorkUntil) -> bool {
         let threads = self.host.threads();
         if threads < 2 {
-            return self.load_files(steps, once);
+            return self.load_files(steps, until);
         }
         let in_parallel: crate::util::InParallel<'_> =
             &|count, work| self.prefetch.in_parallel(count, work, threads);
-        crate::util::lend_helpers(in_parallel, || self.load_files(steps, once))
+        crate::util::lend_helpers(in_parallel, || self.load_files(steps, until))
     }
 
-    fn load_files(&self, steps: LoadSteps, once: bool) -> bool {
+    fn load_files(&self, steps: LoadSteps, until: WorkUntil) -> bool {
         const RUN: usize = Prefetch::FILES_READ_IN_A_RUN;
         /// Contents that have been read occupy memory until they are processed.
         const AHEAD: usize = 256;
@@ -2187,7 +2194,7 @@ impl<'s, 'r, 'u: 's> FileLoader<'_, 's, 'r, 'u> {
         let mut state = shared.lock();
         let mut is_first = true;
         loop {
-            if once && !std::mem::replace(&mut is_first, false) {
+            if until == WorkUntil::NextStep && !std::mem::replace(&mut is_first, false) {
                 return true;
             }
             if processes && let Some(step) = state.shared_steps.first().cloned() {
@@ -2477,7 +2484,7 @@ impl<'s, 'r, 'u: 's> FileLoader<'_, 's, 'r, 'u> {
                         false => 0,
                     };
                     // This thread goes on with one of them, unless it returns now.
-                    let taken_here = usize::from(!once);
+                    let taken_here = usize::from(until != WorkUntil::NextStep);
                     let for_others = (runs_to_read + made_ready).saturating_sub(taken_here);
                     notify_for_work(has_work, for_others, host.threads());
                 }
@@ -2485,7 +2492,7 @@ impl<'s, 'r, 'u: 's> FileLoader<'_, 's, 'r, 'u> {
                 has_work.notify_all();
                 has_to_read.notify_all();
                 return false;
-            } else if state.is_paused {
+            } else if state.is_paused || until == WorkUntil::NothingToDo {
                 return true;
             } else if processes {
                 has_work.wait_guarded(&mut state);
@@ -8480,7 +8487,7 @@ impl<'s> Files<'s> {
             prefetch,
             is_code_file: None,
         };
-        let load = |steps: LoadSteps, once: bool| loader.load(steps, once);
+        let load = |steps: LoadSteps, until: WorkUntil| loader.load(steps, until);
         if prefetch.is_done() {
             return meanwhile(&mut || ());
         }
@@ -8489,12 +8496,16 @@ impl<'s> Files<'s> {
         let mut pools_lock = io.map(|_| WAITS_ACROSS_POOLS.lock());
         let mut meanwhile = || meanwhile(&mut || drop(pools_lock.take()));
         let mut on_all_threads = |steps: LoadSteps| {
+            let needed = || prefetch.loaders_needed();
+            if host.work_with_spare_threads(&needed, &|until| load(steps, until)) {
+                return meanwhile();
+            }
             let work = || {
-                load(steps, false);
+                load(steps, WorkUntil::Done);
             };
             match host.helpers_now() {
                 Some(_) => {
-                    let mut step = || load(steps, true);
+                    let mut step = || load(steps, WorkUntil::NextStep);
                     run_with_current_helpers(host, 0, &mut step, &work);
                     meanwhile();
                 }
@@ -8505,7 +8516,7 @@ impl<'s> Files<'s> {
             Some(io) => io.each_while(
                 (),
                 |(), (), _| {
-                    load(LoadSteps::Read, false);
+                    load(LoadSteps::Read, WorkUntil::Done);
                 },
                 &vec![(); io.max_threads()],
                 || on_all_threads(LoadSteps::Process),

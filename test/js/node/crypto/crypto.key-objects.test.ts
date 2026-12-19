@@ -2167,3 +2167,29 @@ test("worker.terminate() during createPrivateKey from an EC JWK doesn't crash", 
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: "survived\n", stderr: "", exitCode: 0 });
 });
+
+test.each([
+  ["prime256v1", 32],
+  ["secp384r1", 48],
+  ["secp521r1", 66],
+] as const)("every export of a %s key has the same public point", (namedCurve, size) => {
+  const parities = new Set<number>();
+  while (parities.size < 2) {
+    const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve });
+    const point = publicKey.export({ format: "der", type: "spki" }).subarray(-(1 + 2 * size));
+    const [x, y] = [point.subarray(1, 1 + size), point.subarray(1 + size)];
+    const parity = y[size - 1] & 1;
+    parities.add(parity);
+
+    for (let i = 0; i < 2; i++) {
+      const compressed = publicKey.export({ format: "raw-public", type: "compressed" });
+      const uncompressed = publicKey.export({ format: "raw-public" });
+      expect([compressed, uncompressed]).toEqual([Buffer.from([2 + parity, ...x]), point]);
+      compressed.fill(0);
+      uncompressed.fill(0);
+      for (const key of [publicKey, privateKey]) {
+        expect(key.export({ format: "jwk" })).toMatchObject({ x: x.toString("base64url"), y: y.toString("base64url") });
+      }
+    }
+  }
+});

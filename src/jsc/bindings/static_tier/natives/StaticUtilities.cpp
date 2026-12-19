@@ -213,7 +213,7 @@ static String zoneForICU(StringView zone)
 static void makeProleptic(const UCalendar* calendar)
 {
     UErrorCode ignored = U_ZERO_ERROR;
-    ucal_setGregorianChange(const_cast<UCalendar*>(calendar), -8.64e15, &ignored);
+    ucal_setGregorianChange(const_cast<UCalendar*>(calendar), JSC::prolepticGregorianChangeDate, &ignored);
 }
 // The offset at a time that is universal or local, and the zone's name then.
 static Value icuZoneAt(StringView zone, double time, bool isLocal, bool wantsName)

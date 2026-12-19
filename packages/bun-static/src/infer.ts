@@ -788,7 +788,7 @@ export class Inference {
   // Properties
 
   /** Fails `arm`, if there is one, where the answer is not known. */
-  #lookup(part: Type, key: Key, arm?: Arm, ownOnly = false): Step[] {
+  #lookup(part: Type, key: Key, arm?: Arm, ownOnly = false, reads = this.instr?.op === "get"): Step[] {
     const steps: Step[] = [];
     let object = part.cls.length ? part.only : this.protoOf(part);
     let c = part.cls[0] ?? this.classOf(object);
@@ -807,7 +807,7 @@ export class Inference {
       c.code.fn.parent!.name === "bind" &&
       !ownOnly &&
       !this.snapshot.open &&
-      this.instr?.op === "get" &&
+      reads &&
       !c.fields.has(key)
     )
       return [
@@ -1994,7 +1994,7 @@ export class Inference {
       case "field":
         return filter(t, ~T.NULLISH, c => {
           if (c.dynamic || (this.snapshot.open && (c.kind === "symbol" || c.kind === "bigint"))) return true;
-          const steps = this.#lookup(instanceOf(c, t.only), key);
+          const steps = this.#lookup(instanceOf(c, t.only), key, undefined, false, true);
           return (
             c.indexed ||
             c.host ||

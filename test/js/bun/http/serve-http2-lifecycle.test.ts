@@ -516,16 +516,18 @@ describe.concurrent("Bun.serve http2 lifecycle", () => {
         ],
         env: bunEnv,
         stdout: "pipe",
-        stderr: "inherit",
+        stderr: "pipe",
       });
+      const stderr = proc.stderr.text();
       const reader = proc.stdout.getReader();
-      let line = "";
-      while (!line.includes("\n")) {
+      const decoder = new TextDecoder();
+      let stdout = "";
+      while (!stdout.includes("\n")) {
         const { value, done } = await reader.read();
         if (done) break;
-        line += new TextDecoder().decode(value);
+        stdout += decoder.decode(value, { stream: true });
       }
-      const port = Number(line);
+      const port = Number(stdout);
       const clients = await Promise.all([0, 1, 2].map(() => RawH2.connect(port, false, { ackPings: false })));
       await Promise.all(clients.map(raw => raw.waitFor(f => f.type === T.SETTINGS && (f.flags & F.ACK) !== 0)));
       const [busy, idle, stopper] = clients;
@@ -543,7 +545,16 @@ describe.concurrent("Bun.serve http2 lifecycle", () => {
           stopper: [notice, { lastStreamId: 1, code: 0 }],
         });
       }
-      expect(await proc.exited).toBe(0);
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        stdout += decoder.decode(value, { stream: true });
+      }
+      expect({ stdout, stderr: await stderr, exitCode: await proc.exited }).toEqual({
+        stdout: port + "\n",
+        stderr: "",
+        exitCode: 0,
+      });
     });
   });
 

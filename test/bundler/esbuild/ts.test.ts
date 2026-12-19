@@ -8,6 +8,34 @@ import { itBundled } from "../expectBundled";
 // For debug, all files are written to $TEMP/bun-bundle-tests/
 
 describe("bundler", () => {
+  itBundled("ts/UnusedImportNamesAreFree", {
+    files: {
+      "/entry.ts": /* ts */ `
+        import "./imports";
+        function item() {}
+        function initial() {}
+        function star() {}
+        function common() {}
+        function external() {}
+        console.log([item, initial, star, common, external].map(f => f.name).join());
+      `,
+      "/imports.ts": /* ts */ `
+        import initial, { item, used } from "./esm.js";
+        import cjs, * as star from "./cjs.cjs";
+        import { common, alsoUsed } from "./cjs.cjs";
+        import { external, existsSync } from "node:fs";
+        console.log(used, typeof cjs, alsoUsed, typeof existsSync);
+      `,
+      "/esm.js": /* js */ `
+        const a = 1, b = 2;
+        export { a as default, b as item };
+        export const used = "used";
+      `,
+      "/cjs.cjs": `exports.common = 1; exports.alsoUsed = 2;`,
+    },
+    target: "bun",
+    run: { stdout: "used object 2 function\nitem,initial,star,common,external" },
+  });
   itBundled("ts/DeclareConst", {
     files: {
       "/entry.ts": /* ts */ `

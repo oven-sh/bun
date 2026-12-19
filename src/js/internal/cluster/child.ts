@@ -105,7 +105,7 @@ cluster._setupWorker = function () {
 
   cluster.worker = worker;
 
-  // This listener is not the program's first, which is what the events of the channel wait for.
+  // This listener is not the program's: it does not reference the channel, and what the channel keeps for the program's first listener still waits.
   ($bindgen("node_cluster_binding.bind.ts", "channelIgnoreOneDisconnectEventListener") as () => void)();
   process.once("disconnect", () => {
     (process as { channel: unknown }).channel = null;

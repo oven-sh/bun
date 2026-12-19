@@ -36,7 +36,7 @@ These add a test to a path that such programs take, and are not meant to change 
 
 ## Build
 
-The pinned WebKit is the preview build of oven-sh/WebKit#1199, so `bun bd` and `bun run build:release` have the tier on Linux with glibc. **A hardened build, or one whose WebKit lacks `AOTStaticCode.h`, has no static tier, and every test that needs it is skipped.**
+The pinned WebKit is the preview build of oven-sh/WebKit#1199, so `bun bd` and `bun run build:release` have the tier on Linux with glibc. Its runtime adds about 3.4 MB to a release build on x64, and 3.3 MB on ARM64. **A hardened build, or one whose WebKit lacks `AOTStaticCode.h`, has no static tier, and every test that needs it is skipped.**
 
 To change WebKit too, use a `-local` profile:
 

@@ -80,7 +80,7 @@ bun cli.ts app.ts -o app --record app.profile
 bun cli.ts app.ts -o app --profile app.profile
 ```
 
-- `--profile app.profile --save-profile app.saved` also writes a small profile, which `--profile` takes too. That one outlasts edits of the program and new versions of the compiler, so it can be checked in. What it gets wrong only costs speed, and a damaged file is refused.
+- `--profile app.profile --save-profile app.saved` also writes a small profile, which `--profile` takes too. That one outlasts edits of the program and new versions of the compiler, so it can be checked in. A damaged file is refused. Without `--sealed`, what it gets wrong only costs speed. With that, it also decides which declarations the build evaluates, so a new profile can change the results of a program that breaks the rule for those. So can an edit, since it knows the declarations that differed by their names. Test the build that is shipped.
 - `bun cli.ts --rehearse app -- <command>` makes a large program start sooner, most of all from the disk. It runs the command, watches each start of `app` in it, and appends the pages that those have touched. A thread then fetches them ahead, and ends with the start. The command should start it as users do, at a terminal too. It is the last step of each build, ahead of any signing, and its result varies with timing. Any run then copies up to 4 MB that the rehearsed ones have written. If it is killed outright, the executable starts slowly until it is rehearsed again. Without what `--map-by-page` needs, the list is coarser.
 - The resident size of a large program counts the cached pages around those that it uses. With a profile, `--map-by-page` maps only the latter. That frees no memory, costs a few milliseconds, and keeps an idle userfaultfd open, which security tools may report. It does nothing under seccomp or before Linux 6.7.
 - `--no-bundle` takes a finished bundle as it is, which is much faster. It must be one file from `bun build --target=bun --format=esm`, without `--minify-whitespace`, a direct `eval` or a default export.
@@ -317,6 +317,8 @@ those keys, or `@function` for the arrays, closures and empty objects made in it
 ## Results
 
 Against `bun compile` of the same build, on x64 without LTO, signatures or `--assume-env`. **Open programs are slower than AOT, and save memory only if the engine does not start.**
+
+**The figures for packages are for loops that call one library,** on a small input and without I/O, and most of those programs are closed. They need not carry over to whole applications, which are mostly open or in parts, and may take more CPU time than with AOT.
 
 From an earlier version that counted references to one that traces, with all else that changed between them. These are geometric means of the least CPU time of three runs.
 

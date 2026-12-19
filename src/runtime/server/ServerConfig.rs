@@ -80,10 +80,11 @@ pub(crate) struct ServerConfig {
     /// If HMR is not enabled, then this field is ignored.
     pub(crate) enable_chrome_devtools_automatic_workspace_folders: bool,
 
-    /// Raw shadow of the wrapper's `onError`/`onRequest`/`onNodeHTTPRequest`
+    /// Raw shadow of the wrapper's `onError`/`onBodyError`/`onRequest`/`onNodeHTTPRequest`
     /// WriteBarrier slots. The wrapper JSCell is the GC root; these are
     /// `JSValue::ZERO` when unset and copied for hot-path dispatch reads.
     pub(crate) on_error: JSValue,
+    pub(crate) on_body_error: JSValue,
     pub(crate) on_request: JSValue,
     pub(crate) on_node_http_request: JSValue,
     /// Created with `onNodeHTTPRequest`; unlike the handler above, `reload()` never clears this.
@@ -124,6 +125,7 @@ impl Default for ServerConfig {
             allowed_hosts: None,
             enable_chrome_devtools_automatic_workspace_folders: true,
             on_error: JSValue::ZERO,
+            on_body_error: JSValue::ZERO,
             on_request: JSValue::ZERO,
             on_node_http_request: JSValue::ZERO,
             is_node_http_server: false,
@@ -1210,6 +1212,15 @@ impl ServerConfig {
             // site (`serve_with!` / `apply_reload`) so the wrapped fn is
             // rooted by the wrapper's WriteBarrier slot the moment it exists.
             args.on_error = on_error;
+        }
+
+        if let Some(on_body_error) = arg.get_truthy(global, "onBodyError")? {
+            if !on_body_error.is_callable() {
+                return Err(global.throw_invalid_arguments(format_args!(
+                    "Expected onBodyError to be a function"
+                )));
+            }
+            args.on_body_error = on_body_error;
         }
 
         if let Some(on_request_) = arg.get_truthy(global, "onNodeHTTPRequest")? {

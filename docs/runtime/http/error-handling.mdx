@@ -58,4 +58,32 @@ Bun.serve({
 });
 ```
 
+### Errors after the response starts
+
+A streamed response body can fail after Bun sent the status line and headers. Examples are a `ReadableStream` that errors, an async iterable that throws, and a proxied `fetch()` body whose upstream closes early. The response can no longer change, so Bun does not call `error`. Bun closes the connection without completing the body, and the client sees a cut response.
+
+By default, Bun prints the error to stderr in both modes. To log it yourself, implement `onBodyError`. Bun then prints nothing.
+
+```ts
+Bun.serve({
+  fetch(req) {
+    return new Response(
+      new ReadableStream({
+        async pull(controller) {
+          controller.enqueue("<h1>head</h1>");
+          throw new Error("render failed");
+        },
+      }),
+    );
+  },
+  onBodyError(error) {
+    console.error("response body failed:", error.message);
+  },
+});
+```
+
+- The return value is ignored. `onBodyError` cannot send a response.
+- If `onBodyError` throws, or returns a promise that rejects, Bun prints that error. When it fails before it returns, Bun also prints the body error.
+- Bun does not call `onBodyError` when the client aborts the request, or when the body fails with `undefined` or `null`.
+
 <Info>[Learn more about debugging in Bun](/runtime/debugger)</Info>

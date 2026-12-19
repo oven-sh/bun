@@ -156,3 +156,22 @@ Bun.serve({
   development: { allowedHosts: "mybox.local" },
   fetch: () => new Response(),
 });
+
+Bun.serve({
+  fetch: () => new Response(),
+  onBodyError(error) {
+    expectType(this).is<Bun.Server<undefined>>();
+    expectType(error).is<Bun.ErrorLike>();
+  },
+});
+
+Bun.serve({
+  fetch: () => new Response(),
+  async onBodyError() {},
+});
+
+Bun.serve({
+  fetch: () => new Response(),
+  // @ts-expect-error onBodyError cannot answer the request
+  onBodyError: () => new Response(),
+});

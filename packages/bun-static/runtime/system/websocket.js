@@ -19,6 +19,7 @@ function planOf(target, given = {}) {
   const options = typeof given === "string" || Array.isArray(given) ? { protocols: given } : given;
   if (!/^(ws:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?|wss:\/\/[^/@]+)\/[^#]*$/.test(url?.href) || !isPlain(options))
     return;
+  if ($prelude.isPolluted()) return;
   const { headers = {}, protocols: wanted = [], tls, ...others } = options;
   if (!isPlain(headers) || !(tls === undefined || isPlain(tls)) || Object.values(others).some(x => x !== undefined))
     return;

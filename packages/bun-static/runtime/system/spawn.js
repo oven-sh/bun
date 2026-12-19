@@ -33,8 +33,10 @@ const mayBeFrozen = cgroup =>
   /frozen 1/.test($sys.kernelText(`${cgroup}/cgroup.events`)) ||
   /^1/.test($sys.kernelText(`${cgroup}/cgroup.freeze`)) ||
   /^FR/.test($sys.kernelText(`${cgroup}/freezer.state`));
+const optionsOf = (first, second) => $optionsIn((Array.isArray(first) ? second : first) ?? {});
 function planOf(first, second, isSync) {
-  const [command, options] = Array.isArray(first) ? [first, second ?? {}] : [first?.cmd, first];
+  const options = optionsOf(first, second);
+  const command = Array.isArray(first) ? first : options.cmd;
   if (!Array.isArray(command) || !command.length || options.ipc || options.terminal || options.onDisconnect) return;
   if (command.length > 1e6) return;
   const { argv0, cwd, env, signal, onExit, cgroup, stdio = [options.stdin, options.stdout, options.stderr] } = options;
@@ -367,7 +369,7 @@ function spawnToFile(first, options) {
 function spawn(first, second) {
   const plan = planOf(first, second, false);
   if (plan) return new Subprocess(plan);
-  const options = (Array.isArray(first) ? second : first) ?? {};
+  const options = optionsOf(first, second);
   return spawnOnTerminal(first, options) ?? spawnToFile(first, options) ?? $leaveToEngine("Bun.spawn", first, second);
 }
 function spawnSync(first, second) {

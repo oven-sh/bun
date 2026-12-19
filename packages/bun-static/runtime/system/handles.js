@@ -175,8 +175,9 @@ $provide(
   isSecure => new (isSecure ? require("./tls").SecureHandle : Handle)(),
 );
 const STARTED = { catch: nothing };
-$provide("node_net_binding.bind.ts:doConnect", (handle, options) => {
+$provide("node_net_binding.bind.ts:doConnect", (handle, given) => {
   if (handle.channel) return;
+  const options = $optionsIn(given);
   [handle.data, handle.handlers] = [options.data, options.socket];
   const isNew = options.fd === undefined;
   const fd = isNew
@@ -224,7 +225,8 @@ class Listener {
     [this.#watch, this.fd] = [undefined, -1];
   }
 }
-function listen(options) {
+function listen(given) {
+  const options = $optionsIn(given);
   const { unix, port, hostname } = options;
   // As socket_flags of Handlers.rs.
   const flags = (options.exclusive ? 1 : options.reusePort ? 20 : 0) | (options.ipv6Only ? 8 : 0);

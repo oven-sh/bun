@@ -35,7 +35,7 @@ const optionsOf = x =>
   x == null || typeof x === "string" || typeof x === "function"
     ? NO_OPTIONS
     : typeof x === "object" && !(x instanceof String)
-      ? x
+      ? $optionsIn(x)
       : unusual();
 const ENCODINGS = /^(utf-?(8|16le)|ucs-?2|latin1|binary|ascii|base64(url)?|hex|buffer)$/i;
 function encodingOf(options, otherwise) {
@@ -104,7 +104,7 @@ function write(file, data, options, usualFlag) {
 }
 function remove(path, options = NO_OPTIONS) {
   if (typeof options !== "object" || !options || Object.values(options).includes(undefined)) unusual();
-  const { recursive, force, maxRetries = 0, retryDelay = 100 } = options;
+  const { recursive, force, maxRetries = 0, retryDelay = 100 } = $optionsIn(options);
   const use = booleanOf(recursive) || maxRetries ? WAITING : NAME;
   return newCall(use, first, pathOf(path), undefined, recursive, booleanOf(force), fdOf(maxRetries), fdOf(retryDelay));
 }
@@ -138,8 +138,9 @@ const OPERATIONS = {
   lstat: (path, options = undefined) => stat(pathOf(path), options),
   lutimes: (path, a, m) => utimes(pathOf(path), a, m),
   mkdir(path, options) {
-    const { recursive, mode } =
-      typeof options === "number" || typeof options === "string" ? { mode: options } : optionsOf(options);
+    const { recursive, mode } = optionsOf(
+      typeof options === "number" || typeof options === "string" ? { mode: options } : options,
+    );
     return newCall(NAME, first, pathOf(path), undefined, booleanOf(recursive), modeOf(mode ?? 0o777));
   },
   mkdtemp: findName,
@@ -320,7 +321,7 @@ function status(path, options, follows) {
   const slowly = follows ? statSync : lstatSync;
   let throwIfNoEntry, bigint;
   if (typeof path === "string" && typeof options === "object" && options && !(options instanceof String))
-    ({ throwIfNoEntry, bigint } = options);
+    ({ throwIfNoEntry, bigint } = $optionsIn(options));
   else if (options != null) return slowly(path, options);
   const found = isFlag(bigint) && isFlag(throwIfNoEntry) ? statusOf(path, follows, bigint) : undefined;
   if (typeof found !== "number") return found ?? slowly(path, options && { throwIfNoEntry, bigint });

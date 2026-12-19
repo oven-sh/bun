@@ -18,7 +18,7 @@ const CHANNELS =
 let hasOptions;
 function isWatched({ env } = process) {
   // Bun reads neither a replaced process.env nor Object.prototype.
-  if (env !== $firstEnv || Object.keys(Object.prototype).length) return true;
+  if (env !== $firstEnv || $prelude.isPolluted()) return true;
   if ((hasOptions ??= $hasEngineOptions()) || VARIABLES.some(name => env[name])) return true;
   const channels = $prelude.engineLeads() && $prelude.knownModule(["diagnostics", "channel"].join("_"));
   return channels && CHANNELS.split(" ").some(name => channels.hasSubscribers(`undici:${name}`));
@@ -28,7 +28,8 @@ function isWatched({ env } = process) {
 
 const flagOf = x => (typeof x === "boolean" ? x : typeof x === "number" ? Math.abs(x) >= 1 : undefined);
 const isWeb = url => url?.protocol === "http:" || url?.protocol === "https:";
-function tlsFrom(given = {}) {
+function tlsFrom(options = {}) {
+  const given = $optionsIn(options);
   const {
     rejectUnauthorized = process.env.NODE_TLS_REJECT_UNAUTHORIZED !== "0",
     checkServerIdentity,
@@ -47,13 +48,14 @@ function tlsFrom(given = {}) {
 }
 const variable = name =>
   [process.env[name] || process.env[name.toUpperCase()]].find(x => x && x !== '""' && x !== "''");
+const NO_PROXIES = { __proto__: null };
 function proxiesFrom(given) {
-  if (given === false) return {};
+  if (given === false) return NO_PROXIES;
   const isOwn = given != null && given !== "";
   const { url, headers, respectNoProxy = true } = $isObject(given) && !(given instanceof URL) ? given : { url: given };
   const all = !isOwn && !/^socks\w*:\/\//i.test(variable("all_proxy")) ? variable("all_proxy") : undefined;
   const texts = isOwn ? [`${url}`, `${url}`] : [variable("http_proxy") ?? all, variable("https_proxy") ?? all];
-  if (!isOwn && !texts[0] && !texts[1]) return {};
+  if (!isOwn && !texts[0] && !texts[1]) return NO_PROXIES;
   if (texts.some(text => text?.includes("\\"))) return;
   const [plain, secure] = texts.map(text => (text === undefined ? text : URL.parse(text)));
   const fields = require("./headers").fieldsFrom(headers ?? undefined);
@@ -161,7 +163,7 @@ $provideLazily(
       #settings;
       #fetch;
       constructor(options = undefined) {
-        const { tls, proxy, unix, keepAlive } = options ?? {};
+        const { tls, proxy, unix, keepAlive } = $optionsIn(options ?? {});
         const isUsual =
           isDictionary(options) &&
           (tls == null || Object.getPrototypeOf(tls) === Object.prototype) &&

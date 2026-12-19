@@ -104,7 +104,8 @@ class Connection {
     this.#timer = undefined;
   }
   /** Behind a proxy, "servername" has to name the server. It may be an address. */
-  startTLS(tls) {
+  startTLS(given) {
+    const tls = { __proto__: null, ...given };
     const name = withoutBrackets(tls.serverName || tls.servername || this.host);
     const context = !name.includes("\0") && (tls.context ?? contextFor(tls));
     [this.#stage, this.#tls, this.#name] = ["tls", tls, name];

@@ -42,8 +42,16 @@ function onClientError({ code }, socket) {
     socket.write(`HTTP/1.1 ${status} ${require("internal/http").STATUS_CODES[status]}\r\nConnection: close\r\n\r\n`);
   socket.destroy();
 }
+/** node:http collects them in an ordinary object. */
+function headersOf(incoming) {
+  if (!$prelude.isPolluted()) return incoming.headers;
+  const [headers, raw] = [{ __proto__: null }, incoming.rawHeaders];
+  for (let n = 0; n < raw.length; n += 2) headers[raw[n].toLowerCase()] ??= raw[n + 1];
+  return headers;
+}
 /** The status, the fields and the bytes of the answer with a regular file. */
-async function partOfFile(response, file, { method, headers }) {
+async function partOfFile(response, file, incoming) {
+  const [{ method }, headers] = [incoming, headersOf(incoming)];
   const path = require("./bunfile").pathOfWhole(file);
   const [stats, { status }] = [path && !response.bodyUsed && (await file.stat()), response];
   if (!stats || !stats.isFile() || !stats.size) return;
@@ -131,7 +139,8 @@ class Server {
       http.on(name, (incoming, outgoing) => this.#answer(incoming, outgoing));
   }
   async #answer(incoming, outgoing) {
-    const { headers, method, rawHeaders, socket } = incoming;
+    const { method, rawHeaders, socket } = incoming;
+    const headers = headersOf(incoming);
     // Bun handles one request of a connection at a time. Counting the others as output stops the reading.
     if (socket._httpMessage !== outgoing) {
       outgoing._onPendingData(MAX_BODY);
@@ -259,7 +268,7 @@ tag(Server.prototype, "HTTPServer");
 $provide("Bun.serve", function serve(...args) {
   const [options] = args;
   const port = isPlain(options) && options.hostname === "127.0.0.1" && !process.env.NODE_UNIQUE_ID && options.port;
-  if (Number.isInteger(port) && port === (port & 65535)) {
+  if (Number.isInteger(port) && port === (port & 65535) && !$prelude.isPolluted()) {
     const http = new (require("node/_http_server").Server)({
       keepAliveTimeout: 0,
       headersTimeout: 0,

@@ -590,6 +590,7 @@ function sharedArguments(list) {
   if (__mentions.parseArgs) tellEngine("set", process, "argv", list);
   return list;
 }
+const isPolluted = () => $c_dyn_inherits_keys(Array.prototype);
 const ENVIRONMENT_HANDLER = {
   __proto__: null,
   set(variables, name, value, receiver = environment) {

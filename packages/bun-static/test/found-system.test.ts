@@ -21,6 +21,8 @@ describe.concurrent.skipIf(!hasTier)("found in the system library", () => {
     ["library.js", ["--without", "inference", "--check"]],
     ["prelude.js", ["--without", "inference"]],
     ["prelude.js", []],
+    ["inherited.js", ["--without", "inference"]],
+    ["inherited.js", []],
   ])("%s %j", async (file, flags) => {
     using directory = tempDir("bun-static-found", {});
     const [source, output] = [join(import.meta.dir, "found/system", file), `${directory}/main`];

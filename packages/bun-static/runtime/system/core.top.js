@@ -64,6 +64,17 @@ function $standsFor(C, key) {
 function $inEngine(key) {
   return $prelude.engine("original", key);
 }
+/** What Bun's native code sees of options, which is nothing of Object.prototype. */
+function $optionsIn(options) {
+  return $prelude.isPolluted() && $isObject(options)
+    ? new Proxy(options, { __proto__: null, get: $optionOf })
+    : options;
+}
+function $optionOf(options, key) {
+  if (!(key in Object.prototype)) return options[key];
+  for (let o = options; o && o !== Object.prototype; o = Object.getPrototypeOf(o))
+    if (Object.hasOwn(o, key)) return options[key];
+}
 
 // Intrinsics
 

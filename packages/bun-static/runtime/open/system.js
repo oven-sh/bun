@@ -495,6 +495,7 @@ const SYSTEM = {
   beginSetup: () => beginSetup(),
   endSetup: () => $c_end_setup(),
   engineLeads: () => engineLeads,
+  isPolluted: () => isPolluted(),
   /** It may only have answered questions. */
   engineHasStarted: () => $c_host_microtasks() >= 0,
   /** Gives a member of the engine's version of a built-in this value, if the engine ever starts. */

@@ -46,6 +46,8 @@ export const patches: Area["patches"] = {
     mirrors("net", "connect"),
   ],
   "node:tls": [
+    // Bun's process.env has this as its own even when it is not set.
+    ["process.env.NODE_TLS_REJECT_UNAUTHORIZED", "$$optionsIn(process.env).NODE_TLS_REJECT_UNAUTHORIZED"],
     [/^function (Server|SNICallback|defaultSessionIdContext)\([^]*?^\}/gm, ""],
     [/^\$toClass\(Server,[^]*?(?=^function createServer)/m, "let Server;"],
     ["new Server(", `new ($inEngine("node:tls.Server"))(`],

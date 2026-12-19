@@ -9,7 +9,7 @@ const FLAGS = ["allowPartialTrustChain", "lowMemoryMode"];
 const VERSIONS = { __proto__: null, "TLSv1": 0x301, "TLSv1.1": 0x302, "TLSv1.2": 0x303, "TLSv1.3": 0x304 };
 const MAX_RECENT = 8;
 
-const defaults = { ca: undefined, ciphers: undefined };
+const defaults = { __proto__: null, ca: undefined, ciphers: undefined };
 /** Native code cannot see the bytes of a DataView, or of an object of the engine. */
 function ownBytes(x) {
   if (x instanceof Uint8Array) return $prelude.isHost(x) ? Buffer.concat([x]) : x;
@@ -57,7 +57,7 @@ const releaser = id => () => $sys.tlsFreeContext(id);
 const recent = [];
 /** For Bun's "tls" options. The same ones give the same object. Undefined if the engine has to say what is wrong with them. */
 function contextFor(options, isPrivate) {
-  const settings = settingsOf(options);
+  const settings = settingsOf($optionsIn(options));
   if (!settings) return;
   const known = !isPrivate && recent.find(other => isSame(other.settings, settings));
   if (known) return known;

@@ -104,7 +104,7 @@ $provide("Bun.sleepSync", function sleepSync(ms) {
     : $leaveToEngine("Bun.sleepSync", ...arguments);
 });
 $provide("Bun.which", function which(name, options) {
-  const { PATH = $sys.startupVariable("PATH") ?? "", cwd } = options ?? {};
+  const { PATH = $sys.startupVariable("PATH") ?? "", cwd } = $optionsIn(options ?? {});
   if (![name, PATH, cwd === undefined ? "" : cwd].every($isCString) || name.length > 1024)
     return $leaveToEngine("Bun.which", ...arguments);
   return findProgram(PATH, cwd, name) ?? null;

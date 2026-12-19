@@ -17,9 +17,13 @@ const FILE_KINDS = {
   isSymbolicLink: 10,
 };
 
-/** Only the engine has the files of the executable. */
+/** Whether something has been assigned to Object.prototype. Bun's native code takes no options from there. */
+const isPolluted = () => false;
+/** Only the engine has the files of the executable, and only it tells inherited options from given ones. */
 const isOnDisk = path =>
-  typeof path === "string" && !((__open || __mentions.embedded) && path.startsWith("/$" + "bunfs"));
+  typeof path === "string" &&
+  !((__open || __mentions.embedded) && path.startsWith("/$" + "bunfs")) &&
+  !(__open && isPolluted());
 function throwFileError(errno, syscall, path, dest) {
   "use shared";
   "use rare";

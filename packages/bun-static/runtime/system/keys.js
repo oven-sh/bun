@@ -122,7 +122,7 @@ $provideLazily("node:crypto.createSign", () => {
 
 function scryptArguments(password, salt, length, options = {}) {
   if (!$isObject(options) || Object.getPrototypeOf(options) !== Object.prototype) return;
-  const { N = 16384, r = 8, p = 1, maxmem = 32 << 20, ...others } = options;
+  const { N = 16384, r = 8, p = 1, maxmem = 32 << 20, ...others } = $optionsIn(options);
   const [inputs, numbers] = [[password, salt].map(bytesOf), [length, N, r, p, maxmem]];
   if (
     Object.keys(others).length ||

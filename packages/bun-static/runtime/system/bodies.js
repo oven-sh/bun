@@ -52,7 +52,7 @@ class Blob {
   #bytes;
   #type;
   constructor(parts = undefined, options) {
-    const { type = "", endings } = options ?? {};
+    const { type = "", endings } = $optionsIn(options ?? {});
     if (
       !isDictionary(options) ||
       typeof type !== "string" ||
@@ -256,7 +256,7 @@ class State {
 const isStatus = n => Number.isInteger(n) && (n === 101 || (n >= 200 && n <= 599));
 function responseState(body, init) {
   if (!body || !isDictionary(init)) return;
-  const { headers, status = 200, statusText = "" } = init ?? {};
+  const { headers, status = 200, statusText = "" } = $optionsIn(init ?? {});
   const fields =
     isStatus(status) && typeof statusText === "string" && !/[^\t -~\x80-\xff]/.test(statusText) && fieldsFrom(headers);
   if (fields) return new State({ status, statusText, url: "", redirected: false }, body, headersFor(fields, body));
@@ -335,7 +335,7 @@ function requestParts(input, given) {
     signal = base?.signal,
     body: content,
     headers = base?.headers,
-  } = init ?? {};
+  } = $optionsIn(init ?? {});
   const method = verb || base?.method || "GET";
   if (!url || typeof method !== "string" || !METHOD.test(method) || !isOneOf(redirect, "follow manual error")) return;
   if (signal != null && !(signal instanceof AbortSignal)) return;
@@ -359,7 +359,7 @@ const requestClass = () =>
     constructor(input = undefined, init) {
       if (input instanceof State) return ((this.#state = input), $prelude.crossesAs(this, makeRealRequest));
       const { base, url, method, redirect, signal, body, fields } = requestParts(input, init) ?? {};
-      const { cache = base?.cache ?? "default", mode = base?.mode ?? "cors" } = init ?? {};
+      const { cache = base?.cache ?? "default", mode = base?.mode ?? "cors" } = $optionsIn(init ?? {});
       const isUsual =
         isOneOf(cache, "default no-store reload no-cache force-cache only-if-cached") &&
         isOneOf(mode, "cors no-cors same-origin navigate");

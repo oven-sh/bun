@@ -10,7 +10,7 @@ use bun_core::{Global, Output, strings};
 use bun_install::dependency;
 use bun_install::{Lockfile, PackageID, PackageNameHash};
 use bun_paths::{Path, dirname_or_root, from_portable, portable, strip_prefix};
-use bun_sys::{Fd, File};
+use bun_sys::File;
 
 use super::add_catalog;
 use super::install_with_manager::install_with_manager;
@@ -260,7 +260,7 @@ pub(crate) fn store_entry(
 pub(crate) fn write_target(manager: &mut PackageManager, target: &WorkspaceTarget) -> bool {
     let entry = fetch_entry(manager, target);
     let path = Path::from(&target.package_json_path);
-    match File::write_file(Fd::cwd(), &path, &entry.source.contents) {
+    match File::replace_text(&path, &entry.source.contents) {
         Ok(()) => true,
         Err(err) => {
             if target.name.is_empty() {

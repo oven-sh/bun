@@ -4099,6 +4099,25 @@ describe.concurrent("files", () => {
     ]);
   });
 
+  test.each([{}, { files: ["*", ".*"] }])("temporary files of a killed command are not included: %j", async extra => {
+    using dir = tempDir("bun-pack-temporary-files", {
+      "package.json": JSON.stringify({ name: "pack-temporary-files", version: "1.0.0", ...extra }),
+      "index.js": "",
+      ".bun-write-0123456789abcdef0.tmp": "{}",
+      ".lock-0123456789abcdef.tmp": "{}",
+      ".lockb-0123456789abcdef.tmp": "",
+      ".notes.tmp": "",
+    });
+
+    const { exitCode } = await runPack(dir);
+    expect(tarballEntries(join(dir, "pack-temporary-files-1.0.0.tgz"))).toEqual([
+      "package/package.json",
+      "package/.notes.tmp",
+      "package/index.js",
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
   // npm reads the `!` of `!(a).txt` as a negation and the parentheses as plain characters.
   // Every list is what `npm pack` 11.16.0 packs for the same `files`.
   test.each([

@@ -1077,6 +1077,8 @@ pub use mmap::Mmap;
 mod native_test_shims;
 pub mod private_copy;
 pub use file::{File, MaybeOwnedFile, ReadToEndResult};
+mod overwrite;
+pub use overwrite::{OverwriteError, overwrite};
 pub mod dir;
 pub use dir::*;
 

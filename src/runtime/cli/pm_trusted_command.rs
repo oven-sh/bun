@@ -490,8 +490,8 @@ impl TrustCommand {
         // Opened before any script runs: a script whose trust cannot be recorded must not run.
         let root_package_json_path = pm.root_package_json_path;
         let (cwd, flags) = (bun_sys::Fd::cwd(), bun_sys::O::RDWR | bun_sys::O::CLOEXEC);
-        let root_file = match bun_sys::File::openat(cwd, root_package_json_path, flags, 0) {
-            Ok(file) => file,
+        match bun_sys::File::openat(cwd, root_package_json_path, flags, 0) {
+            Ok(_) => {}
             Err(err) => {
                 Output::err(
                     &err,
@@ -503,7 +503,7 @@ impl TrustCommand {
                 );
                 Global::crash();
             }
-        };
+        }
 
         let scripts_node = Progress::NodeId::Scripts;
         let show_progress = log_level.show_progress();
@@ -566,7 +566,8 @@ impl TrustCommand {
         // A migration's package.json edits must hit disk before the re-read below.
         package_json_write_back::write_migrated(pm);
 
-        let package_json_contents = root_file.read_to_end().map_err(crate::Error::from)?;
+        let package_json_contents =
+            bun_sys::File::read_from(cwd, root_package_json_path).map_err(crate::Error::from)?;
 
         let package_json_source = bun_ast::Source::init_path_string(
             root_package_json_path.as_bytes(),
@@ -653,11 +654,8 @@ impl TrustCommand {
 
         let new_package_json_contents = package_json_writer.ctx.written_without_trailing_zero();
 
-        root_file
-            .pwrite_all(new_package_json_contents, 0)
+        bun_sys::File::replace_text(root_package_json_path, new_package_json_contents)
             .map_err(crate::Error::from)?;
-        let _ = bun_sys::ftruncate(root_file.handle, new_package_json_contents.len() as i64);
-        drop(root_file);
 
         if total_scripts_ran > 0 {
             bun_core::pretty!(

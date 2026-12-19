@@ -774,15 +774,12 @@ impl InitCommand {
             template.write_to_package_json(&mut fields, object, &bump)?;
         }
 
+        // Windows can't replace a file that is open.
+        let mut had_package_json = package_json_file.take().is_some();
         'write_package_json: {
-            let created;
-            let file: &bun_sys::File = match &package_json_file {
-                Some(file) => file,
-                None => {
-                    created = bun_sys::File::create(Fd::cwd(), b"package.json", true)?;
-                    &created
-                }
-            };
+            if !had_package_json {
+                drop(bun_sys::File::create(Fd::cwd(), b"package.json", false)?);
+            }
             let mut buffer_writer = js_printer::BufferWriter::init();
             buffer_writer.append_newline = true;
             let mut package_json_writer = js_printer::BufferPrinter::init(buffer_writer);
@@ -805,26 +802,17 @@ impl InitCommand {
                     "<r><red>error<r><d>:<r> could not write package.json: {}",
                     err.name(),
                 );
-                package_json_file = None;
+                had_package_json = false;
                 break 'write_package_json;
             }
             let written = package_json_writer.ctx.get_written();
-            if let Err(err) = file.write_all(written) {
-                bun_core::pretty_errorln!(
-                    "<r><red>error<r><d>:<r> could not write package.json: {}",
-                    bstr::BStr::new(err.name()),
-                );
-                package_json_file = None;
-                break 'write_package_json;
-            }
-            if let Err(err) =
-                bun_sys::ftruncate(file.fd(), i64::try_from(written.len()).expect("int cast"))
+            if let Err(err) = bun_sys::File::replace_text(bun_core::zstr!("package.json"), written)
             {
                 bun_core::pretty_errorln!(
                     "<r><red>error<r><d>:<r> could not write package.json: {}",
                     bstr::BStr::new(err.name()),
                 );
-                package_json_file = None;
+                had_package_json = false;
                 break 'write_package_json;
             }
         }
@@ -840,7 +828,7 @@ impl InitCommand {
                     Template::create_agent_rule();
                 }
 
-                if package_json_file.is_some() && loaded_package_json.is_none() {
+                if had_package_json && loaded_package_json.is_none() {
                     bun_core::prettyln!(" + <r><d>package.json<r>");
                     Output::flush();
                 }

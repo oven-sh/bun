@@ -92,6 +92,12 @@
   "src/runtime/api/bundle_thread.rs": {
     "thread spawn": 1
   },
+  "src/runtime/cli/build_plugins.rs": {
+    "thread spawn": 1,
+    "unsafe impl Send": [
+      "Finish"
+    ]
+  },
   "src/runtime/cli/check_command.rs": {
     "thread spawn": 1
   },

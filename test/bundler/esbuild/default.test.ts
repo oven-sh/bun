@@ -4221,6 +4221,54 @@ describe.concurrent("bundler", () => {
       run: { stdout: "object function object function" },
     });
   }
+  for (const minifyIdentifiers of [false, true]) {
+    itBundled(`default/FunctionInCaseKeepsItsName${minifyIdentifiers ? "Minified" : ""}`, {
+      files: {
+        "/entry.js": /* js */ `
+          import { pick as other } from "./other.js";
+          const names = [
+            function (pick) { switch (1) { default: function pick() {} return pick.name; } },
+            function () { let pick = 1; switch (pick) { default: function pick() {} return pick.name; } },
+            function () {
+              switch (1) { default: function pick() {} }
+              switch (1) { default: function pick() {} return pick.name; }
+            },
+            function () { switch (1) { default: function pick() {} } { function pick() {} return pick.name; } },
+            function () { switch (1) { default: function pick() {} } return (() => { function pick() {} return pick.name; })(); },
+          ].map(f => f());
+          const values = [
+            function (pick) { switch (1) { default: function pick() {} } return [pick, other()]; },
+            function () { let pick = 1; switch (1) { default: function pick() {} } return [pick, other()]; },
+            function () { var pick = 1; switch (1) { default: function pick() {} } return [pick, other()]; },
+            function () { { const pick = 1; switch (1) { default: function pick() {} } } return [1, other()]; },
+            function () {
+              switch (1) { default: function pick() {} }
+              switch (1) { default: function pick() {} }
+              return [1, other()];
+            },
+            function () {
+              switch (1) { default: function pick() {} }
+              try { other(pick); } catch { return [1, other()]; }
+              return [0];
+              let pick = 1;
+            },
+          ].map(f => f(1).join());
+          console.log(${minifyIdentifiers ? "" : "names.join(), "}values.join(" "));
+        `,
+        "/other.js": `export function pick() { return "other"; }`,
+      },
+      minifySyntax: minifyIdentifiers,
+      minifyIdentifiers,
+      onAfterBundle(api) {
+        // Node.js also runs this output as CommonJS, where the engine hoists a function in a `case`.
+        api.writeFile("/sloppy.cjs", `(0, eval)(${JSON.stringify(api.readFile("/out.js"))})`);
+      },
+      run: ["/out.js", "/sloppy.cjs"].map(file => ({
+        file,
+        stdout: `${minifyIdentifiers ? "" : "pick,pick,pick,pick,pick "}${Array(6).fill("1,other").join(" ")}`,
+      })),
+    });
+  }
   itBundled("default/MinifyArguments", {
     files: {
       "/entry.js": /* js */ `

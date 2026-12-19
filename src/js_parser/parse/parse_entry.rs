@@ -1973,7 +1973,7 @@ impl<'a, 'log> Parser<'a, 'log> {
         // the assignment and the file needs no wrapper (`convert_stmts_for_chunk` undoes it).
         if p.options.features.unwrap_commonjs_to_esm
             && p.unwrap_all_requires
-            && !p.is_module_hidden
+            && !p.is_module_initialized
             && !p.options.is_entry_point
             && !p.has_es_module_syntax
             && p.commonjs_named_exports.count() == 0

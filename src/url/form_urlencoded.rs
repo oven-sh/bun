@@ -16,6 +16,9 @@ pub fn parse(
 ) -> Result<(), AllocError> {
     let max_utf8_length = String::max_length() / size_of::<u16>();
     let may_be_too_long = input.len * 3 > max_utf8_length;
+    if !may_be_too_long && let CodeUnits::U8(latin1) = input.code_units() {
+        return parse_latin1(latin1, each);
+    }
     let decode = |part: EncodedSlice<'_>| {
         if may_be_too_long
             && (!part.is_ascii() || part.contains_ascii(b'%'))
@@ -31,14 +34,73 @@ pub fn parse(
     })
 }
 
-static DECODES_TO_ITSELF: ByteSet = ByteSet::new(&[0..=b'$', b'&'..=b'*', b','..=0xff]);
+/// Reads what needs no decoding only once.
+fn parse_latin1(
+    mut rest: &[u8],
+    mut each: impl FnMut(WTFString, WTFString) -> Result<(), AllocError>,
+) -> Result<(), AllocError> {
+    loop {
+        while let [b'&', after @ ..] = rest {
+            rest = after;
+        }
+        if rest.is_empty() {
+            return Ok(());
+        }
+        let name = take_part(&mut rest, *b"%+&=", &PLAIN_IN_NAME, |it| {
+            IN_NAME.short_prefix_len(it)
+        })?;
+        let value = match rest {
+            [b'=', after @ ..] => {
+                rest = after;
+                take_part(&mut rest, *b"%+&", &PLAIN_IN_VALUE, |it| {
+                    (EncodedSlice::latin1(it).split_once_ascii(b'&'))
+                        .map_or(it.len(), |it| it.0.len)
+                })?
+            }
+            _ => WTFString::empty(),
+        };
+        each(name, value)?;
+    }
+}
+
+static IN_NAME: ByteSet = ByteSet::new(&[0..=b'%', b'\''..=b'<', b'>'..=0xff]);
+static PLAIN_IN_NAME: ByteSet = ByteSet::new(&[0..=b'$', b'\''..=b'*', b','..=b'<', b'>'..=0xff]);
+static PLAIN_IN_VALUE: ByteSet = ByteSet::new(&[0..=b'$', b'\''..=b'*', b','..=0xff]);
+
+/// So much of a part is read a word at a time, which spares a short one the call of the SIMD kernel.
+const WORD_SCAN_LENGTH: usize = 3 * size_of::<u64>();
+
+/// `plain` is everything but `stops`.
+#[inline(always)]
+fn take_part<const N: usize>(
+    rest: &mut &[u8],
+    stops: [u8; N],
+    plain: &ByteSet,
+    find_end: impl Fn(&[u8]) -> usize,
+) -> Result<WTFString, AllocError> {
+    let (text, mut length) = (*rest, 0);
+    length = loop {
+        let Some(&word) = text[length..]
+            .first_chunk()
+            .filter(|_| length < WORD_SCAN_LENGTH)
+        else {
+            break length + plain.prefix_len(&text[length..]);
+        };
+        if let Some(index) = strings::index_of_any_in_word(word, stops) {
+            break length + index;
+        }
+        length += word.len();
+    };
+    *rest = &text[length..];
+    if !matches!(rest, [b'%' | b'+', ..]) {
+        return WTFString::try_from_latin1(&text[..length]);
+    }
+    let part;
+    (part, *rest) = text.split_at(length + find_end(rest));
+    decode(EncodedSlice::latin1(part))
+}
 
 fn decode(part: EncodedSlice<'_>) -> Result<WTFString, AllocError> {
-    if let CodeUnits::U8(latin1) = part.code_units()
-        && DECODES_TO_ITSELF.contains_all(latin1)
-    {
-        return WTFString::try_from_latin1(latin1);
-    }
     if !part.contains_ascii(b'%') {
         return WTFString::try_copy_replacing(part, b'+', b' ');
     }

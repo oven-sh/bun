@@ -554,6 +554,23 @@ it.each([
   expect([Bun.deepEquals(first, second), Bun.deepEquals(second, first)]).toEqual([expected, expected]);
 });
 
+it.each([
+  ["", ""],
+  ["+", " "],
+  ["%26", "&"],
+  ["%", "%"],
+  ["%C3%A9", "é"],
+  ["\0", "\0"],
+  ["\xa6", "\xa6"],
+])("a name or a value of any length can end in %j", (written, meant) => {
+  const letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  for (let length = 1; length <= letters.length; length++) {
+    const [part, text] = [written, meant].map(end => letters.slice(0, length) + end);
+    const query = Buffer.from(`${part}&&${part}=${part}=&=${part}`, "latin1").toString("latin1");
+    expect([...new URLSearchParams(query)].flat()).toEqual([text, "", text, text + "=", "", text]);
+  }
+});
+
 it("decodes at any distance between escapes", () => {
   const [actual, expected]: unknown[][] = [[], []];
   for (let length = 0; length < 70; length++) {

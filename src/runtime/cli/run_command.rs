@@ -1114,6 +1114,10 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         let defines_ok = vm.transpiler.with_mut(|b| {
             Self::transpiler_configuration(ctx)(b);
             b.options.env.behavior = api::DotEnvBehavior::LoadAllWithoutInlining;
+            // Before the defines, which decide from it whether an unused `Symbol.for()` is dropped.
+            if cli::node_options::is_node() {
+                b.options.minify_syntax = false;
+            }
             b.configure_defines().is_ok()
         });
         if !defines_ok {
@@ -1121,7 +1125,6 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         }
         if cli::node_options::is_node() {
             vm.transpiler.with_mut(|b| {
-                b.options.minify_syntax = false;
                 if !cli::node_options::process().flag("--strip-types") {
                     (bun_core::node_module_flags::NO_STRIP_TYPES)
                         .store(true, ::core::sync::atomic::Ordering::Relaxed);

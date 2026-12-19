@@ -24,6 +24,16 @@ describe("fake node cli", () => {
     using temp = tempDir("fake-node", { "index.js": "" });
     expect(() => fakeNodeRun(temp, [...args, "index.js"])).toThrow(`bad option: ${args[0]}`);
   });
+  test("an unused call of Symbol.for() runs", () => {
+    using temp = tempDir("fake-node", {
+      "index.cjs": `const original = Symbol.for, keys = [];
+        Symbol.for = key => keys.push(key);
+        Symbol.for("a");
+        Symbol.for = original;
+        console.log(keys.join());`,
+    });
+    expect(fakeNodeRun(temp, "index.cjs").stdout).toBe("a");
+  });
   test("ignores the feature flags of earlier versions of Node.js", () => {
     const flags = [
       "--experimental-async-context-frame",

@@ -1016,6 +1016,46 @@ describe.concurrent("the original of a mocked module", () => {
     );
   });
 
+  // No other mock exists when the factory runs.
+  test.each([
+    ["importOriginal()", `vi.mock("node:fs", async importOriginal => mocked(await importOriginal()));`],
+    [
+      "importOriginal() twice",
+      `vi.mock("node:fs", async original => mocked({ ...(await original()), ...(await original()) }));`,
+    ],
+    ["vi.importActual()", `vi.mock("node:fs", async () => mocked(await vi.importActual("node:fs")));`],
+    ["import()", `vi.mock("node:fs", async () => mocked(await import("node:fs")));`],
+    ["require()", `vi.mock("node:fs", async () => (await 0, mocked(require("node:fs"))));`],
+    ["jest.requireActual()", `jest.mock("node:fs", () => mocked(jest.requireActual("node:fs")));`],
+  ])("of a builtin that an earlier test file has loaded, by %s in the first mock", async (_, mock) => {
+    await expectFixturesToPass(
+      {
+        "a.test.ts": `
+          import { expect, test } from "bun:test";
+          import { existsSync } from "node:fs";
+
+          test("loads it", () => expect(existsSync("/does/not/exist")).toBe(false));
+        `,
+        "b.test.ts": `
+          import { expect, jest, test, vi } from "bun:test";
+          import * as fs from "node:fs";
+
+          const mocked = vi.hoisted(() => original => ({ ...original, existsSync: () => "mocked" }));
+          ${mock}
+
+          test("is mocked", async () => {
+            expect(fs.existsSync("/does/not/exist")).toBe("mocked");
+            expect(fs.readFileSync(import.meta.path, "utf8")).toContain("is mocked");
+            expect((await import("node:fs")).existsSync("/does/not/exist")).toBe("mocked");
+            expect(require("node:fs").existsSync("/does/not/exist")).toBe("mocked");
+          });
+        `,
+      },
+      2,
+      ["./a.test.ts", "./b.test.ts"],
+    );
+  });
+
   test("require() returns the original until an async factory settles", async () => {
     await expectFixturesToPass(
       {

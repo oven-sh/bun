@@ -9899,6 +9899,9 @@ JSC::JSValue runVirtualModule(Zig::GlobalObject* globalObject, BunString* specif
     }
 
     if (!globalObject->onLoadPlugins.hasVirtualModules()) {
+        // The factory of the first mock can ask for the original of a loaded builtin before that mock is registered.
+        if (auto builtin = isBunTest ? Zig::builtinModuleOfOriginalKey(specifierString) : std::nullopt)
+            *specifier = Bun::toStringView(*builtin);
         return fallback();
     }
     auto& virtualModules = *globalObject->onLoadPlugins.virtualModules;

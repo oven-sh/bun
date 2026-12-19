@@ -9,12 +9,7 @@ use bun_collections::VecExt;
 
 pub struct SideEffects;
 
-impl<'a, const TS: bool> HelperContext<'a> for P<'a, '_, TS> {
-    #[inline]
-    fn arena(&self) -> &'a Bump {
-        self.arena
-    }
-
+impl<const TS: bool> HelperContext for P<'_, '_, TS> {
     #[inline]
     fn stack_check(&self) -> bun_core::StackCheck {
         self.stack_check
@@ -25,22 +20,9 @@ impl<'a, const TS: bool> HelperContext<'a> for P<'a, '_, TS> {
         self.symbols[ref_.inner_index() as usize].kind == symbol::Kind::Unbound
     }
 
-    fn ends_script(&self, call: &bun_ast::E::Call) -> bool {
-        self.is_last_call(call)
-    }
-
-    fn awaits_inlining(&self, expr: Expr) -> bool {
-        self.options.bundle && self.starts_with_single_use_local(expr)
-    }
-
     #[inline]
     fn can_be_removed_if_unused(&mut self, expr: &Expr) -> bool {
         self.can_skip_evaluating(expr)
-    }
-
-    #[inline]
-    fn should_mangle(&self) -> bool {
-        P::should_mangle(self)
     }
 }
 
@@ -140,18 +122,6 @@ impl SideEffects {
             local.decls[0].binding = Binding::alloc(bump, pattern, init.loc);
         }
         should_keep
-    }
-
-    pub(crate) fn should_keep_stmts_in_dead_control_flow(
-        stmts: bun_ast::StmtNodeList,
-        bump: &Bump,
-    ) -> bool {
-        for child in stmts.slice() {
-            if Self::should_keep_stmt_in_dead_control_flow(*child, bump) {
-                return true;
-            }
-        }
-        false
     }
 
     /// Whether one of the statements must be kept. If so, only those that must be are left in the list.

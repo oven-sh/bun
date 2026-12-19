@@ -1353,8 +1353,6 @@ impl<'a> Transpiler<'a> {
                     self.options.vitest_globals || self.options.test_file_imports_vitest;
                 opts.features.own_test_globals = self.options.own_test_globals;
                 opts.features.minify_syntax = self.options.minify_syntax;
-                opts.features.minify_restructure =
-                    self.options.minify_restructure && self.options.dead_code_elimination;
                 opts.features.minify_identifiers = self.options.minify_identifiers;
                 opts.features.minify_keep_names = self.options.keep_names;
                 opts.features.dead_code_elimination = self.options.dead_code_elimination;
@@ -2053,7 +2051,6 @@ impl<'a> Transpiler<'a> {
             },
             minify_whitespace: self.options.minify_whitespace,
             minify_syntax: self.options.minify_syntax,
-            minify_restructure: self.options.minify_restructure,
             minify_identifiers: self.options.minify_identifiers,
             keep_names: self.options.keep_names,
             import_meta_ref: ast.import_meta_ref,
@@ -2101,7 +2098,6 @@ impl<'a> Transpiler<'a> {
             },
             minify_whitespace: self.options.minify_whitespace,
             minify_syntax: self.options.minify_syntax,
-            minify_restructure: self.options.minify_restructure,
             minify_identifiers: self.options.minify_identifiers,
             keep_names: self.options.keep_names,
             code_coverage: self.options.code_coverage,

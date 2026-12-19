@@ -637,8 +637,21 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         && p.options.features.minify_syntax
                         && !used_as.is_assigned_or_deleted()
                         && !used_as.is_callee()
+                        && let [property] = obj.properties.as_slice()
+                        && !property.flags.contains(js_ast::flags::Property::IsComputed)
+                        // "new ({ a() {} }.a)" must throw
+                        && !property.flags.contains(js_ast::flags::Property::IsMethod)
+                        && !property.flags.contains(js_ast::flags::Property::WasShorthand)
+                        && let Some(key) = property.key.and_then(|key| key.data.e_string())
+                        && !key.eql_comptime(b"__proto__")
+                        && key.eql_bytes(name)
+                        && let Some(value) = property.value
+                        && value.can_be_inlined_from_property_access()
+                        // "{ a: class {} }.a" gives a name that survives minifying
+                        && !value.is_anonymous_named()
                     {
-                        return p.fold_property_of_object_literal(loc, &obj, name);
+                        // "{ a: 1 }.a" => "1"
+                        return Some(value);
                     }
                 }
                 js_ast::ExprData::EImportMeta(_) => {

@@ -78,7 +78,6 @@ pub(crate) struct Config {
     pub(crate) minify_whitespace: bool,
     pub(crate) minify_identifiers: bool,
     pub(crate) minify_syntax: bool,
-    pub(crate) minify_restructure: bool,
     pub(crate) no_macros: bool,
     pub(crate) repl_mode: bool,
 }
@@ -104,7 +103,6 @@ impl Default for Config {
             minify_whitespace: false,
             minify_identifiers: false,
             minify_syntax: false,
-            minify_restructure: false,
             no_macros: false,
             repl_mode: false,
         }
@@ -382,10 +380,6 @@ impl Config {
                     }
                     if let Some(syntax) = minify.identifiers {
                         self.minify_identifiers = syntax;
-                    }
-                    if let Some(restructure) = minify.restructure {
-                        self.minify_restructure = restructure;
-                        self.minify_syntax |= restructure;
                     }
                 }
             }
@@ -939,7 +933,6 @@ impl JSTranspiler {
         transpiler.options.dead_code_elimination =
             config.dead_code_elimination && !config.repl_mode;
         transpiler.options.minify_whitespace = config.minify_whitespace;
-        transpiler.options.minify_restructure = config.minify_restructure;
 
         // Keep defaults for these
         if config.minify_syntax {

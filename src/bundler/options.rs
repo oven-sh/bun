@@ -1267,8 +1267,6 @@ pub struct BundleOptions<'a> {
     pub inline_entrypoint_import_meta_main: bool,
     pub minify_whitespace: bool,
     pub minify_syntax: bool,
-    /// See `Features::minify_restructure` of the parser.
-    pub minify_restructure: bool,
     /// See `Features::is_library` of the parser.
     pub is_library: bool,
     pub minify_identifiers: bool,
@@ -1510,7 +1508,6 @@ impl<'a> BundleOptions<'a> {
             inline_entrypoint_import_meta_main: self.inline_entrypoint_import_meta_main,
             minify_whitespace: self.minify_whitespace,
             minify_syntax: self.minify_syntax,
-            minify_restructure: self.minify_restructure,
             is_library: self.is_library,
             minify_identifiers: self.minify_identifiers,
             keep_names: self.keep_names,
@@ -1820,7 +1817,6 @@ impl<'a> BundleOptions<'a> {
             inline_entrypoint_import_meta_main: false,
             minify_whitespace: false,
             minify_syntax: false,
-            minify_restructure: false,
             is_library: false,
             minify_identifiers: false,
             keep_names: false,

@@ -204,17 +204,15 @@ itBundled("env/a value that is not ASCII is counted in code units", {
 });
 
 for (const target of ["browser", "bun"] as const) {
-  for (const minifyRestructure of [false, true]) {
-    itBundled(
-      `env/a value that is not UTF-8 is what process.env has, ${target}${minifyRestructure ? " minified" : ""}`,
-      {
-        backend: "cli",
-        dotenv: "PUBLIC_*",
-        bundling: false,
-        target,
-        minifyRestructure,
-        files: {
-          "/a.js": /* js */ `
+  for (const minifySyntax of [false, true]) {
+    itBundled(`env/a value that is not UTF-8 is what process.env has, ${target}${minifySyntax ? " minified" : ""}`, {
+      backend: "cli",
+      dotenv: "PUBLIC_*",
+      bundling: false,
+      target,
+      minifySyntax,
+      files: {
+        "/a.js": /* js */ `
           console.log(escape([
             process.env.PUBLIC_LATIN1,
             process.env.PUBLIC_LATIN1 + " CLI",
@@ -226,12 +224,11 @@ for (const target of ["browser", "bun"] as const) {
             { "\\ufffd": 1, __proto__: null }[process.env.PUBLIC_START],
           ].join()));
         `,
-          // The last two are the start and the rest of "€"
-          "/.env": Buffer.from("PUBLIC_LATIN1=Caf\xe9\nPUBLIC_START=\xe2\x82\nPUBLIC_REST=\xac", "latin1"),
-        },
-        run: { stdout: escape("Caf\ufffd,Caf\ufffd CLI,\ufffd\ufffd,2,65533,true,true,1") },
+        // The last two are the start and the rest of "€"
+        "/.env": Buffer.from("PUBLIC_LATIN1=Caf\xe9\nPUBLIC_START=\xe2\x82\nPUBLIC_REST=\xac", "latin1"),
       },
-    );
+      run: { stdout: escape("Caf\ufffd,Caf\ufffd CLI,\ufffd\ufffd,2,65533,true,true,1") },
+    });
   }
 }
 

@@ -478,9 +478,6 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) export_star_import_records: List<'a, u32>,
     /// Also holds the calls of `exports.name` under `exports_ref`, until `to_ast`.
     pub(crate) import_symbol_property_uses: SymbolPropertyUseMap,
-    pub(crate) symbol_call_uses: Vec<js_ast::SymbolCallUse>,
-    /// Sorted by location.
-    pub(crate) original_branches: Vec<crate::visit::substitute::OriginalBranch>,
     pub(crate) reassignments: crate::parse::reassignments::Reassignments<'a>,
 
     // These are for handling ES6 imports and exports
@@ -4854,8 +4851,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             js_ast::ExprData::EBinary(ex) if TYPESCRIPT => {
                 self.latest_parenthesized_right_loc = ex.right.loc
             }
-            js_ast::ExprData::EFunction(ex) => ex.func.flags |= Flags::Function::IsParenthesized,
-            js_ast::ExprData::EArrow(ex) => ex.flags |= Flags::Arrow::IsParenthesized,
             _ => {}
         }
     }
@@ -4919,7 +4914,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let first_scope = self.current_scope.next_child;
         self.import_records_for_current_part.clear();
         self.import_symbol_property_uses.clear_retaining_capacity();
-        self.symbol_call_uses.clear();
 
         self.had_commonjs_named_exports_this_visit = false;
         self.part_has_inferred_pure_call = false;
@@ -4984,10 +4978,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             parts.push(js_ast::Part {
                 stmts: final_stmts,
                 symbol_uses,
-                symbol_call_uses: match self.symbol_call_uses.as_slice() {
-                    [] => bun_ast::StoreSlice::EMPTY,
-                    calls => bun_ast::StoreSlice::new_mut(arena.alloc_slice_copy(calls)),
-                },
                 import_symbol_property_uses: {
                     let m = core::mem::take(&mut self.import_symbol_property_uses);
                     if m.is_empty() {
@@ -5619,17 +5609,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
-    /// `bun run` makes every call that is not written with `@__PURE__`. So does a function that is not mangled: libraries read `fn.toString()`.
+    /// `bun run` makes every call that is not written with `@__PURE__`. So does a function: libraries read `fn.toString()`.
     #[inline]
     pub(crate) fn infers_pure_calls(&self) -> bool {
-        // The linker runs a chunk whose parts are all removable in any order
-        if self.options.code_splitting && self.fn_or_arrow_data_visit.is_outside_fn_or_arrow {
-            return false;
-        }
-        self.should_mangle()
-            || ((self.options.bundle || self.options.features.remove_unused_parts)
-                && self.fn_or_arrow_data_visit.is_outside_fn_or_arrow
-                && !self.options.features.hot_module_reloading)
+        (self.options.bundle || self.options.features.remove_unused_parts)
+            && self.fn_or_arrow_data_visit.is_outside_fn_or_arrow
+            && !self.options.features.hot_module_reloading
+            // The linker runs a chunk whose parts are all removable in any order
+            && !self.options.code_splitting
     }
 
     /// In "try { RegExp.escape('') } catch {}" the error is the point. `bun run` has to agree with `--aot`.
@@ -5638,7 +5625,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.fn_or_arrow_data_visit.try_body_count != 0
             && (self.options.bundle
                 || self.options.transform_only
-                || self.should_mangle()
                 || self.options.features.remove_unused_parts)
     }
 
@@ -5710,7 +5696,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     }
 
     fn iife_can_be_removed_if_unused(&mut self, args: &[G::Arg], body: &G::FnBody) -> bool {
-        self.classes_may_throw = !self.fn_or_arrow_data_visit.is_outside_fn_or_arrow;
         let args_can_be_removed = args.iter().enumerate().all(|(i, arg)| {
             if !matches!(arg.binding.data, js_ast::b::B::BIdentifier(_)) {
                 return false;
@@ -5728,7 +5713,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             self.uninitialized_args.clear();
             can_be_removed
         });
-        let result = args_can_be_removed
+        args_can_be_removed
             && body.stmts.iter().all(|stmt| match stmt.data {
                 js_ast::StmtData::SReturn(ret) => ret
                     .value
@@ -5736,9 +5721,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 // See `may_be_feature_test`
                 js_ast::StmtData::STry(_) => false,
                 _ => self.stmts_can_be_removed_if_unused(core::slice::from_ref(stmt)),
-            });
-        self.classes_may_throw = false;
-        result
+            })
     }
 
     // This one is never called in places that haven't already checked if DCE is enabled.
@@ -6063,15 +6046,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 // and since "typeof x === 'object'" is considered to be side-effect free,
                 // we must also consider "typeof x == 'object'" to be side-effect free.
                 js_ast::op::Code::BinLooseEq | js_ast::op::Code::BinLooseNe => {
-                    // The same goes for "a === null || a === undefined", which is minified to "a == null".
-                    let is_null_check =
-                        self.should_mangle() && matches!(ex.right.data, js_ast::ExprData::ENull(_));
-                    return (is_null_check
-                        || js_ast::simplify::can_change_strict_to_loose(
-                            &ex.left.data,
-                            &ex.right.data,
-                        ))
-                        && self.expr_can_be_removed_if_unused_without_dce_check(&ex.left)
+                    return js_ast::simplify::can_change_strict_to_loose(
+                        &ex.left.data,
+                        &ex.right.data,
+                    ) && self.expr_can_be_removed_if_unused_without_dce_check(&ex.left)
                         && self.expr_can_be_removed_if_unused_without_dce_check(&ex.right);
                 }
                 // Special-case "<" and ">" with string, number, or bigint arguments
@@ -6248,18 +6226,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         )
     }
 
-    /// esbuild's `minifySyntax`. The React Compiler reads a function after its visit, and needs its control flow as written.
-    #[inline]
-    pub(crate) fn should_mangle(&self) -> bool {
-        self.options.features.minify_restructure && !self.react_compiler_may_replace_body
-    }
-
     /// `bun run` has `minify_syntax` too, but it joins no statements and loses fewer names.
     #[inline]
     pub(crate) fn minifies_for_size(&self) -> bool {
         let features = &self.options.features;
-        features.minify_restructure
-            || (features.minify_syntax && self.options.bundle && !features.is_library)
+        features.minify_syntax && self.options.bundle && !features.is_library
     }
 
     pub(crate) fn should_remove_dead_statements(&self) -> bool {
@@ -8249,10 +8220,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             .map(bun_alloc::ast_box);
 
         let ts_enums = self.compute_ts_enums_map(arena);
-        let const_values = self.exported_const_values();
-        if self.inlines_after_linking() {
-            self.unmark_mutated_functions();
-        }
 
         let scope_uses = self.take_scope_uses();
 
@@ -8344,7 +8311,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             hashbang: hashbang.into(),
             trivia: self.take_trivia(),
             export_default_alias_of_import: self.export_default_alias_of_import,
-            const_values,
             ts_enums,
             import_meta_ref: self.import_meta_ref,
             depends_on_more_than_source: self.depends_on_more_than_source(),
@@ -8713,8 +8679,6 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             import_records_for_current_part: BumpVec::new_in(arena),
             export_star_import_records: BumpVec::new_in(arena),
             import_symbol_property_uses: Default::default(),
-            symbol_call_uses: Vec::new(),
-            original_branches: Vec::new(),
             reassignments: Default::default(),
             esm_import_keyword: bun_ast::Range::NONE,
             esm_export_keyword: bun_ast::Range::NONE,

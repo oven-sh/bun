@@ -1929,21 +1929,11 @@ describe("bundler", () => {
       run: ["/out/eager.js", "/out/lazy.js"].map(file => ({ file, stdout: "before" })),
     };
     itBundled(`splitting/EvaluationOrderOfInferredPureCall${name}`, options);
-    itBundled(`splitting/EvaluationOrderOfInferredPureCall${name}Restructured`, {
+    itBundled(`splitting/EvaluationOrderOfInferredPureCall${name}Minified`, {
       ...options,
-      minifyRestructure: true,
+      minifySyntax: true,
     });
   }
-
-  itBundled("splitting/LastCallIsKeptRestructured", {
-    files: { "/entry.js": `function identity(x) { return x } identity("result")` },
-    splitting: true,
-    outdir: "/out",
-    minifyRestructure: true,
-    onAfterBundle(api) {
-      expect(new Function("code", "return eval(code)")(api.readFile("/out/entry.js"))).toBe("result");
-    },
-  });
 
   itBundled("splitting/EvaluationOrderOfImporterOfDisabledModule", {
     files: {

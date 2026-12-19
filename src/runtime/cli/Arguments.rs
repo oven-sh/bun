@@ -913,9 +913,6 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
         parse_param!("--minify-whitespace              Minify whitespace"),
         parse_param!("--minify-identifiers             Minify identifiers"),
         parse_param!(
-            "--minify-restructure             Also rewrite branches, loops and calls. Changes what fn.toString() returns. Not part of --minify"
-        ),
-        parse_param!(
             "--keep-names                     Preserve original function and class names when minifying"
         ),
         parse_param!(
@@ -2765,9 +2762,7 @@ fn parse_build_command_options(
     }
 
     let minify_flag = args.flag(b"--minify") || production;
-    let restructure = args.flag(b"--minify-restructure");
-    ctx.bundler_options.minify_restructure = restructure;
-    ctx.bundler_options.minify_syntax = minify_flag || restructure || args.flag(b"--minify-syntax");
+    ctx.bundler_options.minify_syntax = minify_flag || args.flag(b"--minify-syntax");
     ctx.bundler_options.minify_whitespace = minify_flag || args.flag(b"--minify-whitespace");
     ctx.bundler_options.minify_identifiers = minify_flag || args.flag(b"--minify-identifiers");
     ctx.bundler_options.keep_names = args.flag(b"--keep-names");

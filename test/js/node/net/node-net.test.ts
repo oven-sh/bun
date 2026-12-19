@@ -1,6 +1,6 @@
 import { Socket as _BunSocket, TCPSocketListener } from "bun";
-import { createSocketPair } from "bun:internal-for-testing";
 import { dlopen } from "bun:ffi";
+import { createSocketPair } from "bun:internal-for-testing";
 import { heapStats } from "bun:jsc";
 import { describe, expect, it, jest } from "bun:test";
 import {

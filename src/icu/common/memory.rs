@@ -2,6 +2,7 @@
 
 use crate::common::utypes::{U_ILLEGAL_ARGUMENT_ERROR, U_MEMORY_ALLOCATION_ERROR, UErrorCode};
 use bun_collections::hashbrown::{HashMap, HashSet};
+use bun_core::Zeroable;
 use std::collections::BinaryHeap;
 use std::ffi::CString;
 use std::hash::{BuildHasher, Hash};
@@ -395,13 +396,24 @@ pub(crate) fn try_cstring(bytes: &[u8]) -> Result<CString, UErrorCode> {
     CString::from_vec_with_nul(exact).or(Err(U_ILLEGAL_ARGUMENT_ERROR))
 }
 
+/// `*value = None` for what is rarely `Some`.
+#[inline(always)]
+pub(crate) fn drop_out_of_line<T>(value: &mut Option<Box<T>>) {
+    #[cold]
+    #[inline(never)]
+    fn consume<T>(_: Box<T>) {}
+    if let Some(value) = value.take() {
+        consume(value);
+    }
+}
+
 /// `Box::new(value)`
 pub(crate) fn try_box<T>(value: T) -> Result<Box<T>, UErrorCode> {
     Ok(Box::write(try_box_uninit()?, value))
 }
 
 /// `vec![0; count]`
-pub(crate) fn try_zeroed(count: usize) -> Result<Vec<u16>, UErrorCode> {
+pub(crate) fn try_zeroed<T: Zeroable>(count: usize) -> Result<Vec<T>, UErrorCode> {
     check_oom()?;
     bun_core::vec::try_zeroed(count).map_err(set_oom)
 }

@@ -305,8 +305,10 @@ impl<'a> Tables<'a> {
         if !(CONTRACTION..MIN_LONG).contains(&ce) {
             return ce;
         }
-        let pair;
-        (pair, *rest) = expansion_or_contraction(self.table, ce, rest.clone());
+        // Perf: with a reference to `rest` itself it would not stay in registers.
+        let mut after = rest.clone();
+        let pair = expansion_or_contraction(self.table, ce, &mut after);
+        *rest = after;
         pair
     }
 
@@ -375,19 +377,12 @@ impl<'a> Tables<'a> {
     }
 }
 
-/// Returns the mini CEs, and `rest` without the character that a contraction consumes.
+/// Returns the mini CEs. A contraction consumes a character of `rest`.
 #[cfg_attr(mordant, allow(generic_body_not_generic))] // A few lines, for two types.
-fn expansion_or_contraction<'t, U: CodeUnit>(
-    table: U16s<'_>,
-    ce: u32,
-    mut rest: Iter<'t, U>,
-) -> (u32, Iter<'t, U>) {
+fn expansion_or_contraction<U: CodeUnit>(table: U16s<'_>, ce: u32, rest: &mut Iter<'_, U>) -> u32 {
     let mut entry = NUM_FAST_CHARS + (ce & INDEX_MASK) as usize;
     if ce >= EXPANSION {
-        return (
-            (unit_at(table, entry + 1) << 16) | unit_at(table, entry),
-            rest,
-        );
+        return (unit_at(table, entry + 1) << 16) | unit_at(table, entry);
     }
     let mut after_next = rest.clone();
     match U::next_fast_char(&mut after_next) {
@@ -398,7 +393,7 @@ fn expansion_or_contraction<'t, U: CodeUnit>(
                 i += length;
                 let x = (unit_at(table, i) & CONTR_CHAR_MASK) as usize;
                 if x == next {
-                    (entry, rest) = (i, after_next.clone());
+                    (entry, *rest) = (i, after_next.clone());
                 }
                 // An unterminated list ends at the 0 that is read past the table.
                 if x >= next || length == 0 {
@@ -406,15 +401,14 @@ fn expansion_or_contraction<'t, U: CodeUnit>(
                 }
             }
         }
-        Some(FastChar::Other(BAIL_OUT)) => return (BAIL_OUT, rest),
+        Some(FastChar::Other(BAIL_OUT)) => return BAIL_OUT,
         _ => {}
     }
-    let pair = match unit_at(table, entry) >> CONTR_LENGTH_SHIFT {
+    match unit_at(table, entry) >> CONTR_LENGTH_SHIFT {
         1 => BAIL_OUT,
         2 => unit_at(table, entry + 1),
         _ => (unit_at(table, entry + 2) << 16) | unit_at(table, entry + 1),
-    };
-    (pair, rest)
+    }
 }
 
 /// `next` yields `EOS` or up to two weights, the first in the lower half. Characters that `has_primary` have no context.

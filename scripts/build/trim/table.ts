@@ -15,7 +15,7 @@ export type { IcuItemRun, IcuPackage, ModuleText, TrimTable } from "./types.ts";
 export { recordBytes };
 
 export const trimTableMagic = "BUNTRIM\0";
-export const trimTableVersion = 6;
+export const trimTableVersion = 7;
 export const trimTableHeaderBytes = 120;
 
 export interface TableParts {

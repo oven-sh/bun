@@ -35,7 +35,7 @@ const allowed: Record<string, Record<string, string>> = {
 
 // Nothing in here is in the executable.
 const leftOut =
-  /^src\/(?:sort|bun_core_macros|format\/conformance|lint\/conformance|sema\/(?:baselines|standalone)|aot\/standalone)\/|\/source_tests\//;
+  /^src\/(?:sort|bun_core_macros|icu_pack|format\/conformance|lint\/conformance|sema\/(?:baselines|standalone)|aot\/standalone)\/|\/source_tests\//;
 
 /** Whether `file` belongs to the build script, the tests or the benchmarks of one of the crates in the folders `crates`. */
 const isBesideCrate = (file: string, crates: string[]) =>

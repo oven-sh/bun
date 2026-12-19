@@ -9,7 +9,7 @@ use crate::common::{utf8, utf16};
 use crate::i18n::collationcompare::compare_up_to_quaternary;
 use crate::i18n::collationdata::CollationData;
 use crate::i18n::collationdatareader::CollationTailoring;
-use crate::i18n::collationfastlatin::{self, CodeUnit};
+use crate::i18n::collationfastlatin::{self, CodeUnit, compare_first};
 use crate::i18n::collationiterator::{CollationIterator, Text};
 use crate::i18n::collationsettings::{CollationSettings, strength};
 use crate::i18n::unicode::ucol::*;
@@ -101,24 +101,23 @@ impl RuleBasedCollator {
         self.change_settings(|settings, data| settings.set_reordering(data, codes))
     }
 
-    /// `c` is a code point or a UTF-16 code unit.
-    fn is_unsafe(&self, c: u32) -> bool {
-        self.data()
-            .is_unsafe_backward(c, self.settings.is_numeric())
-    }
-
-    /// The start of the digits before `limit`, or 0 if the first may end a contraction. `previous` steps back from an index.
-    fn start_of_number(&self, limit: usize, previous: impl Fn(&mut usize) -> u32) -> usize {
+    /// Takes the `index` that `Unit::back_up` takes.
+    /// Perf: out of line, as it can write to the trie, after which the caller has to read its fields again.
+    #[inline(never)]
+    fn back_up_over_number<U: Unit>(&self, left: &[U], right: &[U], index: usize) -> usize {
+        let data = self.data();
+        let limit = U::back_up(left, right, index, |c| data.is_unsafe_backward_or_digit(c));
+        let may_be_digit = |s: &[U]| s.get(limit).is_some_and(|&it| it.into() >= U::DIGIT_MIN);
+        if !may_be_digit(left) && !may_be_digit(right) {
+            return limit;
+        }
+        // The start of the digits before `limit`, or 0 if the first may end a contraction.
         let (mut start, mut index) = (limit, limit);
         while index > 0
-            && let c = previous(&mut index)
-            && self.data().is_digit(c)
+            && let c = U::previous(left, &mut index)
+            && data.is_digit(c)
         {
-            start = if self.data().is_unsafe_backward(c, false) {
-                0
-            } else {
-                index
-            };
+            start = if data.is_unsafe_backward(c) { 0 } else { index };
         }
         start
     }
@@ -135,9 +134,22 @@ impl RuleBasedCollator {
         if left.get(equal_prefix_length) == right.get(equal_prefix_length) {
             return Ok(UCOL_EQUAL);
         }
-        let start = U::back_up(self, left, right, equal_prefix_length);
         let (data, settings) = (self.data(), &*self.settings);
-        if let Some(order) = collationfastlatin::compare_first(settings, left, right, start) {
+        // Perf: the index 0 gets code of its own.
+        let (start, order) = if equal_prefix_length == 0 {
+            (0, compare_first(settings, left, right, 0))
+        } else {
+            let index = || U::back_up_to_lead_byte(left, right, equal_prefix_length);
+            let start = if !settings.is_numeric() {
+                U::back_up(left, right, index(), |c| data.is_unsafe_backward(c))
+            } else if let index @ 1.. = index() {
+                self.back_up_over_number(left, right, index)
+            } else {
+                0
+            };
+            (start, compare_first(settings, left, right, start))
+        };
+        if let Some(order) = order {
             return Ok(order as UCollationResult);
         }
         let is_latin = |s: &[U]| s.get(start).is_none_or(|&unit| unit.into() <= U::LATIN_MAX);
@@ -211,38 +223,57 @@ fn equal_prefix_length<U: PartialEq>(left: &[U], right: &[U]) -> usize {
 pub(crate) trait Unit: CodeUnit {
     /// The highest first code unit for which fast Latin comparison is tried.
     const LATIN_MAX: u32;
+    /// The lowest first code unit of a digit that is not ASCII.
+    const DIGIT_MIN: u32;
 
     fn text(s: &[Self], start: usize) -> impl Text;
 
-    /// Moves `index` back to the start of a contraction, a reordering sequence or a number.
-    fn back_up(collator: &RuleBasedCollator, left: &[Self], right: &[Self], index: usize) -> usize;
+    /// Returns the code point before `index`, and steps back.
+    fn previous(s: &[Self], index: &mut usize) -> u32;
+
+    /// `index` is not 0. The result is not 0 for UTF-16.
+    fn back_up_to_lead_byte(left: &[Self], right: &[Self], index: usize) -> usize;
+
+    /// Moves `index`, which has to come from `back_up_to_lead_byte`, back to where `is_unsafe` does not hold.
+    fn back_up(
+        left: &[Self],
+        right: &[Self],
+        index: usize,
+        is_unsafe: impl Fn(u32) -> bool,
+    ) -> usize;
 }
 
 impl Unit for u16 {
     const LATIN_MAX: u32 = collationfastlatin::LATIN_MAX;
+    const DIGIT_MIN: u32 = 0x660;
 
     fn text(s: &[u16], start: usize) -> impl Text {
         FcdUtf16Text::new(s, start)
     }
 
+    fn previous(s: &[u16], index: &mut usize) -> u32 {
+        utf16::prev(s, index)
+    }
+
+    #[inline(always)]
+    fn back_up_to_lead_byte(_: &[u16], _: &[u16], index: usize) -> usize {
+        index
+    }
+
     #[inline(always)]
     fn back_up(
-        collator: &RuleBasedCollator,
         left: &[u16],
         right: &[u16],
         mut index: usize,
+        is_unsafe: impl Fn(u32) -> bool,
     ) -> usize {
         let is_unsafe_at =
-            |s: &[u16], index: usize| s.get(index).is_some_and(|&c| collator.is_unsafe(c.into()));
-        if index > 0 && (is_unsafe_at(left, index) || is_unsafe_at(right, index)) {
+            |s: &[u16], index: usize| s.get(index).is_some_and(|&c| is_unsafe(c.into()));
+        if is_unsafe_at(left, index) || is_unsafe_at(right, index) {
             index -= 1;
             while index > 0 && is_unsafe_at(left, index) {
                 index -= 1;
             }
-        }
-        let may_be_digit = |s: &[u16]| s.get(index).is_some_and(|&c| c >= 0x660);
-        if collator.settings.is_numeric() && (may_be_digit(left) || may_be_digit(right)) {
-            index = collator.start_of_number(index, |index| utf16::prev(left, index));
         }
         index
     }
@@ -250,30 +281,41 @@ impl Unit for u16 {
 
 impl Unit for u8 {
     const LATIN_MAX: u32 = collationfastlatin::LATIN_MAX_UTF8_LEAD;
+    /// U+0660 is D9 A0.
+    const DIGIT_MIN: u32 = 0xd9;
 
     fn text(s: &[u8], start: usize) -> impl Text {
         FcdUtf8Text::new(s, start)
     }
 
+    fn previous(s: &[u8], index: &mut usize) -> u32 {
+        utf8::prev_or_fffd(s, index)
+    }
+
     #[inline(always)]
-    fn back_up(collator: &RuleBasedCollator, left: &[u8], right: &[u8], mut index: usize) -> usize {
+    fn back_up_to_lead_byte(left: &[u8], right: &[u8], mut index: usize) -> usize {
         let is_trail_at = |s: &[u8], index: usize| s.get(index).is_some_and(|&b| utf8::is_trail(b));
-        if index > 0 && (is_trail_at(left, index) || is_trail_at(right, index)) {
+        if is_trail_at(left, index) || is_trail_at(right, index) {
             index -= 1;
             while index > 0 && is_trail_at(left, index) {
                 index -= 1;
             }
         }
+        index
+    }
+
+    #[inline(always)]
+    fn back_up(
+        left: &[u8],
+        right: &[u8],
+        mut index: usize,
+        is_unsafe: impl Fn(u32) -> bool,
+    ) -> usize {
         let is_unsafe_at = |s: &[u8], mut index: usize| {
-            index != s.len() && collator.is_unsafe(utf8::next_or_fffd(s, &mut index))
+            index != s.len() && is_unsafe(utf8::next_or_fffd(s, &mut index))
         };
         if index > 0 && (is_unsafe_at(left, index) || is_unsafe_at(right, index)) {
-            while collator.is_unsafe(utf8::prev_or_fffd(left, &mut index)) && index > 0 {}
-        }
-        // U+0660 is D9 A0.
-        let may_be_digit = |s: &[u8]| s.get(index).is_some_and(|&b| b >= 0xd9);
-        if collator.settings.is_numeric() && (may_be_digit(left) || may_be_digit(right)) {
-            index = collator.start_of_number(index, |index| utf8::prev_or_fffd(left, index));
+            while is_unsafe(utf8::prev_or_fffd(left, &mut index)) && index > 0 {}
         }
         index
     }

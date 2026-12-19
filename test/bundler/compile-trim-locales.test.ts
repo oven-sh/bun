@@ -35,6 +35,8 @@ const hosts = [
   "zh_Hant_TW.UTF-8",
   "abcdefghijkl",
   "",
+  // To src/icu these are paths in its data.
+  ...(isMacOS ? [] : ["units", "curr/fr", "coll/fr", "/fr"]),
 ];
 
 const programs = {
@@ -44,7 +46,8 @@ console.log(when.toLocaleDateString("de", { timeZone: "UTC" }));
 console.log(when.toLocaleString("de", { timeZone: "UTC", dateStyle: "full", timeStyle: "long" }));
 console.log(new Intl.DateTimeFormat("de", { timeZone: "Europe/Berlin", weekday: "long", month: "long", timeZoneName: "long" }).format(when));
 console.log(new Intl.NumberFormat("de").format(1234.5), new Intl.PluralRules("de").select(1), ["z", "ä"].sort(new Intl.Collator("de").compare).join());
-console.log(new Intl.RelativeTimeFormat("de").format(-1, "day"), new Intl.ListFormat("de").format(["a", "b"]));`,
+console.log(new Intl.RelativeTimeFormat("de").format(-1, "day"), new Intl.ListFormat("de").format(["a", "b"]));
+console.log(new Intl.Locale("xx").getNumberingSystems());`,
   // The locale comes with the command line: of a locale that the build can read, --aot makes the pattern itself, and the program asks for no data.
   "removed.ts": `console.log(new Date(0).toLocaleDateString(process.argv[2], { timeZone: "UTC" }));`,
 };

@@ -3,14 +3,14 @@
 use crate::common::arrayvec::ArrayVec;
 use crate::common::charstr::{CharStrings, SmallChars, Span};
 use crate::common::cstring::{find_byte, split_once};
+use crate::common::linked;
 use crate::common::loclikely::ulocimp_add_likely_subtags;
 use crate::common::maps::Map;
 use crate::common::memory::{
-    self, Appendable, fail_on_oom, oom_checked, try_box, try_concat, try_map_insert, try_to_vec,
+    self, Appendable, fail_on_oom, oom_checked, try_box, try_map_insert, try_to_vec,
 };
 use crate::common::putil::uprv_get_default_locale_id;
 use crate::common::slice_ext::{SliceExt, SoftUnwrap};
-use crate::common::udata::U_ICUDATA_NAME;
 use crate::common::uloc::{
     EN, Language, Region, Script, US, check_not_default, ulocimp_canonicalize,
     ulocimp_get_keyword_value, ulocimp_get_name, ulocimp_get_name_to, ulocimp_set_keyword_value,
@@ -20,7 +20,6 @@ use crate::common::uloc_tag::{ultag_is_language_subtag, ultag_is_script_subtag};
 use crate::common::umutex::{AtomicRef, OnceBox, StaticMap};
 use crate::common::uresimp::ures_open_direct;
 use crate::common::utypes::*;
-use crate::sys::package;
 use bun_core::strings;
 use std::ffi::{CStr, CString};
 use std::sync::Arc;
@@ -542,10 +541,7 @@ fn host_locale() -> Result<&'static Locale, UErrorCode> {
 fn is_bundle_removed(locale: &Locale) -> bool {
     let mut name = up_to(locale.get_name(), b'@');
     while !name.is_empty() {
-        let Ok(item) = try_concat(&[U_ICUDATA_NAME, b"/", name, b".res"]) else {
-            return false;
-        };
-        if let Some(is_removed) = package::is_removed(&item) {
+        if let Some(is_removed) = linked::is_removed(name) {
             return is_removed;
         }
         name = strings::rsplit_once_char(name, b'_').map_or(&[][..], |(parent, _)| parent);

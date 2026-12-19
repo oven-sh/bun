@@ -301,6 +301,12 @@ JSC::LineColumn lineAndColumn(const JSC::StackFrame& frame)
     return frame.computeLineAndColumn();
 }
 
+String evalOrigin(const JSC::StackFrame& frame)
+{
+    auto* provider = frame.codeBlock() ? frame.codeBlock()->source().provider() : nullptr;
+    return provider && !provider->evalOrigin().isNull() && provider->sourceURLDirective().isEmpty() ? provider->evalOrigin() : String();
+}
+
 JSCStackFrame::JSCStackFrame(JSC::VM& vm, const JSC::StackFrame& frame)
     : m_vm(vm)
     , m_stackFrame(&frame)
@@ -1052,8 +1058,8 @@ NEVER_INLINE FrameNames frameNames(JSC::VM& vm, const JSC::StackFrame& frame)
     if (String url = (flags & FunctionNameFlags::Builtin) ? sourceURL(vm, frame) : String(); url.startsWith("internal:"_s))
         names.sourceURL = makeString("node:internal/"_s, StringView(url).substring(9));
 
-    if (auto* provider = codeBlock ? codeBlock->source().provider() : nullptr; provider && !provider->evalOrigin().isNull() && provider->sourceURLDirective().isEmpty()) {
-        names.evalOrigin = provider->evalOrigin();
+    names.evalOrigin = evalOrigin(frame);
+    if (!names.evalOrigin.isNull()) {
         names.sourceURL = makeStringWithFallback(names.evalOrigin, names.evalOrigin, ", <anonymous>"_s);
         if (name.isEmpty() || name == "anonymous"_s)
             name = "eval"_s;

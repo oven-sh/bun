@@ -309,6 +309,7 @@ const nativeFiles = [
   "CallSite.cpp",
   "CryptoKeys.cpp",
   "EventTarget.bind.ts",
+  "FormatStackTraceForJS.cpp",
   "GCPerformanceEntries.cpp",
   "InternalForTesting.cpp",
   "InternalModuleRegistry.cpp",

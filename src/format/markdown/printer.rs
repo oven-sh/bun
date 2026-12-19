@@ -691,14 +691,26 @@ impl<'a> Printer<'a, '_> {
             || is_liquid_without_blank_line)
     }
 
+    /// True if the children of `parent` are printed with nothing before them on their lines: the top of the file, and a
+    /// `:::` directive there.
+    fn has_lines_without_prefix(&self, mut parent: NodeId) -> bool {
+        loop {
+            match self.node(parent) {
+                Some(node) if node.kind == Kind::Directive => parent = node.parent,
+                Some(node) => return node.kind == Kind::Root,
+                None => return false,
+            }
+        }
+    }
+
     /// True if what oxfmt's printer does after a line that is no columns wide applies to the paragraph `node`: a
-    /// paragraph at the top of a file of Markdown whose last line has only characters without a width, like U+200B. The
-    /// printer takes such a line for one that hasn't started, and prints no line break after it. Where the lines are
-    /// wrapped, only a paragraph that is nothing else is known to end with such a line.
+    /// paragraph of a file of Markdown with nothing before it on its lines, whose last line has only characters without
+    /// a width, like U+200B. The printer takes such a line for one that hasn't started, and prints no line break after
+    /// it. Where the lines are wrapped, only a paragraph that is nothing else is known to end with such a line.
     fn ends_with_zero_width_line(&self, node: &Node) -> bool {
         if node.kind != Kind::Paragraph
             || !self.options.flavor.is_oxfmt()
-            || self.kind(node.parent) != Some(Kind::Root)
+            || !self.has_lines_without_prefix(node.parent)
             || self.parser != Parser::Markdown
             || self.is_in_template
             || self.options.is_in_markdown

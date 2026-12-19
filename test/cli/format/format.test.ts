@@ -1765,6 +1765,13 @@ describe.concurrent("bun fmt", () => {
         "const b = (\n  x,\n) => gql // c\n`\n  query { a(b: ${x}) }\n`;\nconst c = (\n  x,\n) => md // c\n`\n  # a ${x}\n`;\nconst d = (x) =>\n  html // c\n  `<div>${x}</div>`;\nconst g = (x) => graphql<{\n  a: 1;\n}>`\n  query {\n    a\n  }\n`;\nfoo(\n  css // c\n  `\n    color: red;\n  `,\n);\nbar(\n  1,\n  css // c\n  `\n    color: red;\n  `,\n);\nbar(\n  css // c\n  `\n    color: red;\n  `,\n  1,\n);\n",
       ],
       [
+        "a tag that takes several lines, which says nothing about its type arguments",
+        "m.ts",
+        "const f = (x) => styled.div.attrs((props) => {\n  return props;\n})<{ p: number }>`color: red;`;\nfoo(styled.div.attrs((props) => {\n  return props;\n})<P>`color: red;`);\nconst f = (x) => styled.div.attrs({\n  // c\n  a: 1,\n})<P>`color: red;`;\nconst f = (x) => css.with(`\n  a\n`)<P>`color: red;`;\n",
+        "const f = (x) => styled.div.attrs((props) => {\n  return props;\n})<{ p: number }>`\n  color: red;\n`;\nfoo(styled.div.attrs((props) => {\n  return props;\n})<P>`\n  color: red;\n`);\nconst f = (x) => styled.div.attrs({\n  // c\n  a: 1,\n})<P>`\n  color: red;\n`;\nconst f = (x) => css.with(`\n  a\n`)<P>`\n  color: red;\n`;\n",
+        "const f = (x) => styled.div.attrs((props) => {\n  return props;\n})<{ p: number }>`\n  color: red;\n`;\nfoo(styled.div.attrs((props) => {\n  return props;\n})<P>`\n  color: red;\n`);\nconst f = (x) => styled.div.attrs({\n  // c\n  a: 1,\n})<P>`\n  color: red;\n`;\nconst f = (x) =>\n  css.with(`\n  a\n`)<P>`color: red;`;\n",
+      ],
+      [
         "a `${}` that breaks in a media query",
         "d.tsx",
         "const Text = styled.div`\n  @media (min-width: ${FIRST_BREAKPOINT}px) and (max-width: ${\n    SECOND_BREAKPOINT - 1\n  }px) {\n    max-width: 380px;\n  }\n`;\n",
@@ -1820,6 +1827,13 @@ describe.concurrent("bun fmt", () => {
         "\u200b\n## Heading\n\ntext\n\u200b\n- item\n\n\u200b\n| a   | b   |\n| --- | --- |\n| 1   | 2   |\n\n\u200b\n$$\nx\n$$\n\n\u200b\n[^1]: note\n\n\u200b",
         "\u200b\n\n## Heading\n\ntext\n\u200b\n\n- item\n\n\u200b\n\n| a   | b   |\n| --- | --- |\n| 1   | 2   |\n\n\u200b\n\n$$\nx\n$$\n\n\u200b\n\n[^1]: note\n\n\u200b\n",
       ],
+      [
+        "the same in a `:::` directive, whose lines have nothing before them",
+        "n.md",
+        ":::note\n\n\u200b\n\n## Heading\n\n:::\n\n:::a\n\n:::b\n\ntext\n\u200b\n\n> quote\n\n:::\n\n:::\n",
+        ":::note\n\n\u200b\n## Heading\n\n:::\n\n:::a\n\n:::b\n\ntext\n\u200b\n> quote\n\n:::\n\n:::\n",
+        ":::note\n\n\u200b\n\n## Heading\n\n:::\n\n:::a\n\n:::b\n\ntext\n\u200b\n\n> quote\n\n:::\n\n:::\n",
+      ],
     ])("%s", async (_, name, text, byOxfmt, byPrettier) => {
       // What oxfmt has printed stays as it is.
       const printed = `printed.${name}`;
@@ -1854,6 +1868,11 @@ describe.concurrent("bun fmt", () => {
         "foo(styled(Base)<{ aaaaaaaaaaaaaaa: number; bbbbbbbbbbbbbbbbbb: string; ccccccccccccccc: boolean }>`color: red;`);\n",
         "foo(styled(Base)<{\n  aaaaaaaaaaaaaaa: number;\n  bbbbbbbbbbbbbbbbbb: string;\n  ccccccccccccccc: boolean;\n}>`\n  color: red;\n`);\n",
         "foo(\n  styled(Base)<{\n    aaaaaaaaaaaaaaa: number;\n    bbbbbbbbbbbbbbbbbb: string;\n    ccccccccccccccc: boolean;\n  }>`\n    color: red;\n  `,\n);\n",
+      ],
+      [
+        "const i = (x) => styled.div.attrs((props) => {\n  return props;\n})<{ aaaaaaaaaaaaaaa: number; bbbbbbbbbbbbbbbbbb: string; ccccccccccccccc: boolean }>`color: red;`;\n",
+        "const i = (x) => styled.div.attrs((props) => {\n  return props;\n})<{\n  aaaaaaaaaaaaaaa: number;\n  bbbbbbbbbbbbbbbbbb: string;\n  ccccccccccccccc: boolean;\n}>`\n  color: red;\n`;\n",
+        "const i = (x) =>\n  styled.div.attrs((props) => {\n    return props;\n  })<{\n    aaaaaaaaaaaaaaa: number;\n    bbbbbbbbbbbbbbbbbb: string;\n    ccccccccccccccc: boolean;\n  }>`\n    color: red;\n  `;\n",
       ],
     ])("type arguments of a tag that are wider than a line: %j", async (text, first, then) => {
       expect(first).not.toBe(then);
@@ -1924,6 +1943,18 @@ describe.concurrent("bun fmt", () => {
       ["\u200b\n\n1.\n", "\u200b\n\n1.\n", "\u200b\n1.\n", "\u200b 1.\n"],
       ["\u200b\n\n*\n* b\n", "\u200b\n\n-\n- b\n", "\u200b\n-\n- b\n", "\u200b\n-\n\n- b\n"],
       ["\u200b\n\n<!-- c -->\n", "\u200b\n\n<!-- c -->\n", "\u200b\n<!-- c -->\n", "\u200b\n<!-- c -->\n"],
+      [
+        ":::note\n\n\u200b\n\n:::\n",
+        ":::note\n\n\u200b\n\n:::\n",
+        ":::note\n\n\u200b\n:::\n",
+        ":::note\n\n\u200b\n:::\n",
+      ],
+      [
+        ":::note\n\n\u200b\n\nfoo\n\n:::\n",
+        ":::note\n\n\u200b\n\nfoo\n\n:::\n",
+        ":::note\n\n\u200b\nfoo\n\n:::\n",
+        ":::note\n\n\u200b\nfoo\n\n:::\n",
+      ],
     ])(
       "a line of nothing but U+200B that oxfmt joins with the next block: %j",
       async (before, after, byOxfmt, afterOxfmt) => {

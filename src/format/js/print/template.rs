@@ -125,9 +125,10 @@ pub(crate) fn line_break_after_tag_forbids_hug<'a>(e: Expr<'a>, f: &mut Formatte
         return false;
     };
     let type_arguments = type_arguments(call.type_args(), Node::Expr(e));
+    // A tag that takes several lines says nothing: the type arguments are behind its last line.
     f.speculate_will_break(&WithSpan(type_arguments, span))
-        || (f.speculate_flat_width(&format_args!(tag, type_arguments, "`")))
-            .is_none_or(|width| width > f.options().line_width.value())
+        || f.speculate_flat_width_of_last_line(&format_args!(tag, type_arguments, "`"))
+            > f.options().line_width.value()
 }
 
 /// `` tag`a${b}c` ``. Prettier's `printTaggedTemplateExpression`.

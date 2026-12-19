@@ -95,14 +95,17 @@ impl<'a> Formatter<'a> {
         will_break
     }
 
-    /// Formats `content` only to see how many columns it takes on one line. `None` if it can't be on one line. The
-    /// comments in it aren't marked as printed.
-    pub(crate) fn speculate_flat_width(&mut self, content: &impl Format<'a>) -> Option<u32> {
+    /// Formats `content` only to see how many columns its last line takes if nothing in it breaks that doesn't have
+    /// to. The comments in it aren't marked as printed.
+    pub(crate) fn speculate_flat_width_of_last_line(&mut self, content: &impl Format<'a>) -> u32 {
         let snapshot = self.comments().snapshot();
         let text = self.print_to_text(&format_with(|f| f.write_without_soft_lines(content)));
         self.comments_mut().restore(snapshot);
-        (!bun_core::strings::contains_char(&text, b'\n'))
-            .then(|| crate::ir::width::string_width_as(&text, self.options().flavor))
+        let line = match bun_core::strings::last_index_of_char(&text, b'\n') {
+            Some(at) => &text[at + 1..],
+            None => &text[..],
+        };
+        crate::ir::width::string_width_as(line, self.options().flavor)
     }
 }
 

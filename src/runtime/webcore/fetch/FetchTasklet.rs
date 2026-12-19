@@ -328,40 +328,37 @@ impl HTTPRequestBody {
         None
     }
 
-    /// The body, and the type that [`ExtractedType::of`] gives for `value`.
+    /// As [`BodyValue::extract`].
     pub(crate) fn extract(
         cx: &bun_jsc::JsThread<'_>,
         value: JSValue,
-    ) -> JsResult<(HTTPRequestBody, ExtractedType)> {
+        extracted: &mut ExtractedType,
+    ) -> JsResult<HTTPRequestBody> {
         if let Some(string) = value.as_string()
             && let Some(bytes) = string.rope_to_utf8(cx.global())
         {
-            let body = AnyBlob::InternalBlob(InternalBlob::from_string_bytes(bytes));
-            return Ok((HTTPRequestBody::AnyBlob(body), ExtractedType::Text));
+            *extracted = ExtractedType::Text;
+            return Ok(HTTPRequestBody::AnyBlob(AnyBlob::InternalBlob(
+                InternalBlob::from_string_bytes(bytes),
+            )));
         }
         if let Some(form_data) = value.as_class_ref::<crate::webcore::DOMFormData>() {
             return match Blob::from_dom_form_data(cx.global(), &form_data) {
-                Ok(blob) => Ok((
-                    HTTPRequestBody::AnyBlob(AnyBlob::Blob(blob)),
-                    ExtractedType::None,
-                )),
+                Ok(blob) => Ok(HTTPRequestBody::AnyBlob(AnyBlob::Blob(blob))),
                 Err(err) => Err(cx
                     .global()
                     .throw_value(super::system_type_error(&err, cx.global()))),
             };
         }
         // It threw if `value` is a stream that is disturbed or locked.
-        let extracted = ExtractedType::of(value);
-        let mut body_value = BodyValue::from_js(cx.global(), value)?;
+        let mut body_value = BodyValue::extract(cx.global(), value, extracted)?;
         body_value.to_blob_if_in_memory();
         if let BodyValue::Locked(stream) = &mut body_value {
-            let stream = core::mem::take(&mut stream.readable);
-            return Ok((HTTPRequestBody::ReadableStream(stream), extracted));
+            return Ok(HTTPRequestBody::ReadableStream(core::mem::take(
+                &mut stream.readable,
+            )));
         }
-        Ok((
-            HTTPRequestBody::AnyBlob(body_value.use_as_any_blob()),
-            extracted,
-        ))
+        Ok(HTTPRequestBody::AnyBlob(body_value.use_as_any_blob()))
     }
 
     pub(crate) fn is_s3(&self) -> bool {

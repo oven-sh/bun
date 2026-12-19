@@ -5,7 +5,7 @@ use bun_jsc::bindgen::{JsLocal, JsScope, JsStructure, JsWrapper};
 use bun_jsc::{AbortSignal, GlobalRef, HasJsRef as _};
 use bun_ptr::RefPtr;
 
-use crate::server::RangeRequest;
+use crate::server::{HTTPStatusText, RangeRequest};
 use crate::webcore::jsc::{
     BuiltinName, HTTPHeaderName, JSGlobalObject, JSValue, JsError, JsRef, JsResult, StringJsc as _,
 };
@@ -228,9 +228,17 @@ impl Response {
         self.url.get()
     }
 
+    /// The header list as it is. It does not say what `Content-Type` the Response has: see [`Self::headers_for_send`].
     #[inline]
     pub(crate) fn get_init_headers(&self) -> Option<&FetchHeaders> {
         self.init.get().headers.as_deref()
+    }
+
+    /// For a sender: the header list, and the `Content-Type` that it is still to take.
+    #[inline]
+    pub(crate) fn headers_for_send(&self) -> (Option<&FetchHeaders>, ExtractedType) {
+        let init = self.init.get();
+        (init.headers.as_deref(), init.owed_content_type)
     }
 
     /// For constructors only: does not copy the content type of the body into new headers.
@@ -258,11 +266,24 @@ impl Response {
         });
     }
 
-    /// For a sender that writes its own `Content-Type` for the body: the header list does not take the one it was still to take.
+    /// The header list, made empty if there is none. For a sender that puts its own `Content-Type`:
+    /// [`Self::get_or_create_headers`] puts the one of the body.
+    pub(crate) fn headers_or_empty(&self) -> &FetchHeaders {
+        if self.get_init_headers().is_none() {
+            self.set_init_headers(Some(HeadersRef::create_empty()));
+        }
+        self.init.get().headers.as_ref().unwrap()
+    }
+
+    /// The `Content-Type` that the header list was still to take. It no longer is.
     #[inline]
-    pub(crate) fn drop_owed_content_type(&self) {
-        self.init
-            .with_mut(|init| init.owed_content_type = ExtractedType::None);
+    pub(crate) fn take_owed_content_type(&self) -> ExtractedType {
+        let owed = self.init.get().owed_content_type;
+        if owed != ExtractedType::None {
+            self.init
+                .with_mut(|init| init.owed_content_type = ExtractedType::None);
+        }
+        owed
     }
 
     #[inline]
@@ -471,10 +492,7 @@ impl Response {
         &self,
         global_this: &JSGlobalObject,
     ) -> JsResult<&HeadersRef> {
-        let mut owed = self.init.get().owed_content_type;
-        if owed != ExtractedType::None {
-            self.drop_owed_content_type();
-        }
+        let mut owed = self.take_owed_content_type();
         if let Some(headers) = self.get_init_headers() {
             ExtractedType::settle(&mut owed, headers, global_this)?;
         } else {
@@ -932,14 +950,17 @@ impl Response {
         mut init: Init,
         init_value: JSValue,
     ) -> JsResult<RefPtr<Response>> {
-        let extracted = ExtractedType::of(body);
+        let mut extracted = ExtractedType::None;
         let body: Body = 'brk: {
             if body.is_undefined_or_null() {
                 break 'brk Body::new(BodyValue::Null);
             }
-            // `Body::extract` is a free fn re-exported as `body::extract`.
-            super::body::extract(global_this, body)?
+            Body::new(BodyValue::extract(global_this, body, &mut extracted)?)
         };
+        // Nothing sends the body of a null body status, so it has no type.
+        if HTTPStatusText::is_null_body(init.status_code) {
+            extracted = ExtractedType::None;
+        }
 
         // A type that the header list of `init` is still to take comes before the type of this body.
         if init.owed_content_type == ExtractedType::None {

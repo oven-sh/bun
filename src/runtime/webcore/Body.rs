@@ -908,8 +908,18 @@ impl Value {
         Ok(readable.value())
     }
 
-    /// The body of Fetch's ["extract a body"](https://fetch.spec.whatwg.org/#concept-bodyinit-extract). [`ExtractedType::of`] is its type.
+    /// [`Self::extract`] for an owner without a header list.
     pub fn from_js(global_this: &JSGlobalObject, value: JSValue) -> JsResult<Value> {
+        Self::extract(global_this, value, &mut ExtractedType::None)
+    }
+
+    /// Fetch's ["extract a body"](https://fetch.spec.whatwg.org/#concept-bodyinit-extract). `extracted` takes the
+    /// type of a body that does not hold it.
+    pub(crate) fn extract(
+        global_this: &JSGlobalObject,
+        value: JSValue,
+        extracted: &mut ExtractedType,
+    ) -> JsResult<Value> {
         value.ensure_still_alive();
 
         if value.is_empty_or_undefined_or_null() {
@@ -919,6 +929,7 @@ impl Value {
         let js_type = value.js_type();
 
         if js_type.is_string_like() {
+            *extracted = ExtractedType::Text;
             // WTF-backed unless it is empty.
             return Ok(match value.to_bun_string(global_this)?.into_wtf() {
                 Some(str) => Value::WTFStringImpl(str),
@@ -990,7 +1001,15 @@ impl Value {
             ));
         }
 
-        Ok(Value::Blob(Blob::get::<true, false>(global_this, value)?))
+        let blob = Blob::get::<true, false>(global_this, value)?;
+        // WebIDL makes a string of a value that is no BodyInit. An array of Blob parts and a BuildArtifact are Bun's own.
+        if !js_type.is_array()
+            && !js_type.is_typed_array_or_array_buffer()
+            && value.as_class_ref::<crate::api::BuildArtifact>().is_none()
+        {
+            *extracted = ExtractedType::Text;
+        }
+        Ok(Value::Blob(blob))
     }
 
     pub(crate) fn from_readable_stream_without_lock_check(
@@ -1300,21 +1319,20 @@ impl ExtractedType {
     /// <https://fetch.spec.whatwg.org/#concept-bodyinit-extract> spells it so. `Blob.type` and `Bun.serve` have `MimeType::TEXT`.
     pub(crate) const TEXT: &'static [u8] = b"text/plain;charset=UTF-8";
 
-    /// What "extract a body" gives for `value` beside the body that [`Value::from_js`] makes of it.
-    #[inline]
-    pub(crate) fn of(value: JSValue) -> Self {
-        if value.js_type().is_string_like() {
-            Self::Text
-        } else {
-            Self::None
-        }
-    }
-
     #[inline]
     pub(crate) fn header_value(self) -> Option<&'static [u8]> {
         match self {
             Self::None => None,
             Self::Text => Some(Self::TEXT),
+        }
+    }
+
+    /// As `Bun.serve` sends it while the header list has not taken it: `MimeType::TEXT`, which it has always sent for a string.
+    #[inline]
+    pub(crate) fn served_value(self) -> Option<&'static [u8]> {
+        match self {
+            Self::None => None,
+            Self::Text => Some(b"text/plain;charset=utf-8"),
         }
     }
 
@@ -1342,15 +1360,6 @@ impl ExtractedType {
 pub(crate) struct HeadersCopy {
     pub(crate) list: Option<webcore::response::HeadersRef>,
     pub(crate) owed_content_type: ExtractedType,
-}
-
-impl From<Option<webcore::response::HeadersRef>> for HeadersCopy {
-    fn from(list: Option<webcore::response::HeadersRef>) -> Self {
-        Self {
-            list,
-            owed_content_type: ExtractedType::None,
-        }
-    }
 }
 
 // ────────────────────────────────────────────────────────────────────────────

@@ -417,6 +417,14 @@ Bun automatically sets the `Content-Type` header for request bodies when not exp
 
 - For `Blob` objects, uses the blob's `type`
 - For `FormData`, sets appropriate multipart boundary
+- For `URLSearchParams`, uses `application/x-www-form-urlencoded;charset=UTF-8`
+- For strings, uses `text/plain;charset=UTF-8`
+
+A `Uint8Array`, `ArrayBuffer` or `ReadableStream` body has no default `Content-Type`. To send a string without one, pass its bytes:
+
+```ts
+await fetch(url, { method: "POST", body: new TextEncoder().encode(text) });
+```
 
 ## Debugging
 

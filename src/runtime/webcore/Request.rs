@@ -977,15 +977,16 @@ impl Request {
             input: input.map(request_init::Input::Object),
         };
 
+        // Of `init.body`. The type of a copied body is with the header list that it comes from.
+        let mut extracted = ExtractedType::None;
         let body = sources.object_member(|object| {
             let copy = match Pristine::of(&object) {
                 Pristine::Request(request) => copy_body(&*request, cx)?,
                 Pristine::Response(response) => copy_body(&*response, cx)?,
                 Pristine::No => None,
             };
-            if let Some(copy) = copy {
-                // Its type is with the header list that it comes from.
-                return Ok(Some((copy, ExtractedType::None)));
+            if copy.is_some() {
+                return Ok(copy);
             }
             let Some(value) = object.fast_get(global, bun_jsc::BuiltinName::Body)? else {
                 return Ok(None);
@@ -997,8 +998,7 @@ impl Request {
             {
                 return Err(global.throw_type_error(format_args!("keepalive")));
             }
-            let extracted = ExtractedType::of(value);
-            Ok(Some((BodyValue::from_js(global, value)?, extracted)))
+            BodyValue::extract(global, value, &mut extracted).map(Some)
         })?;
 
         if url.is_empty() {
@@ -1036,7 +1036,10 @@ impl Request {
             Pristine::Request(request) => Ok(Some(request.clone_headers())),
             Pristine::Response(response) => Ok(Some(response.clone_headers())),
             Pristine::No => match object.fast_get(global, bun_jsc::BuiltinName::Headers)? {
-                Some(value) => Ok(Some(HeadersInit::copy_from_js(global, value)?.into())),
+                Some(value) => Ok(Some(HeadersCopy {
+                    list: HeadersInit::copy_from_js(global, value)?,
+                    owed_content_type: ExtractedType::None,
+                })),
                 None => Ok(None),
             },
         })?;
@@ -1086,7 +1089,8 @@ impl Request {
             return Err(global.throw_value(err));
         }
 
-        let (body, extracted) = body.unwrap_or((BodyValue::Null, ExtractedType::None));
+        let body = body.unwrap_or(BodyValue::Null);
+        let method = method.unwrap_or_else(|| Method::GET.into());
         let mut headers = headers.unwrap_or_default();
         // A type that the copied list is still to take comes before the type of this body.
         if headers.owed_content_type == ExtractedType::None {
@@ -1095,15 +1099,14 @@ impl Request {
                 body.put_content_type_default(list, global)?;
             }
         }
+        // `fetch()` sends an empty body with a method that has none as no body, so it has no type.
+        if matches!(body, BodyValue::Empty)
+            && method.known().is_some_and(|verb| !verb.has_request_body())
+        {
+            headers.owed_content_type = ExtractedType::None;
+        }
 
-        let req = Self::from_members(
-            href,
-            method.unwrap_or_else(|| Method::GET.into()),
-            headers,
-            signal.flatten(),
-            body,
-            flags,
-        );
+        let req = Self::from_members(href, method, headers, signal.flatten(), body, flags);
         req.calculate_estimated_byte_size();
         Ok(req)
     }

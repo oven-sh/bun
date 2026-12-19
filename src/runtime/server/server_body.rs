@@ -1664,9 +1664,17 @@ impl<const SSL: bool> NewServer<SSL> {
                 }
 
                 if let Some(body__) = init.fast_get(global, jsc::BuiltinName::Body)? {
-                    headers.owed_content_type = ExtractedType::of(body__);
                     match Blob::get::<true, false>(global, body__) {
-                        Ok(new_blob) => body = BodyValue::Blob(new_blob),
+                        Ok(new_blob) => {
+                            // As `Request::construct_into`: an empty body with a method that has none is no body.
+                            if body__.js_type().is_string_like()
+                                && (new_blob.size.get() > 0
+                                    || method.known().is_none_or(|verb| verb.has_request_body()))
+                            {
+                                headers.owed_content_type = ExtractedType::Text;
+                            }
+                            body = BodyValue::Blob(new_blob);
+                        }
                         Err(err) => {
                             return Ok(JSPromise::rejected_promise_with_caught_exception(
                                 global, err,

@@ -2620,8 +2620,248 @@ describe("a string body has the Content-Type text/plain;charset=UTF-8", () => {
     });
   });
 
-  test("fetch() sends none for an empty body with GET", async () => {
-    using server = Bun.serve({ port: 0, fetch: req => Response.json(req.headers.get("content-type")) });
-    expect(await (await fetch(server.url, { body: "" })).json()).toBeNull();
+  test("fetch() sends one Content-Type line", async () => {
+    const heads: string[] = [];
+    const { promise: listening, resolve: listen } = Promise.withResolvers<void>();
+    const raw = net.createServer(socket => {
+      let data = "";
+      socket.on("data", chunk => {
+        data += chunk.toString("latin1");
+        const end = data.indexOf("\r\n\r\n");
+        if (end < 0) return;
+        const head = data.slice(0, end);
+        if (data.length < end + 4 + Number(/content-length: *(\d+)/i.exec(head)?.[1] ?? 0)) return;
+        heads.push(head);
+        socket.end("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+      });
+    });
+    raw.listen(0, "127.0.0.1", listen);
+    await listening;
+    try {
+      const url = `http://127.0.0.1:${(raw.address() as net.AddressInfo).port}/`;
+      const lines = async (input: string | Request, init?: RequestInit) => {
+        heads.length = 0;
+        await (await fetch(input, init)).arrayBuffer();
+        return heads[0].split("\r\n").filter(line => /^content-type:/i.test(line));
+      };
+      const read = new Request(url, { method: "POST", body: "Hello" });
+      type(read);
+      expect({
+        "fetch(url, { body })": await lines(url, { method: "POST", body: "Hello" }),
+        "with headers": await lines(url, { method: "POST", body: "Hello", headers: { "x-a": "1" } }),
+        "with a type of its own": await lines(url, { method: "POST", body: "{}", headers: { "Content-Type": "a/b" } }),
+        "fetch(request)": await lines(new Request(url, { method: "POST", body: "Hello" })),
+        "fetch(request) after the headers are read": await lines(read),
+        "fetch(request, { body })": await lines(new Request(url, { method: "POST", body: "Hello" }), { body: "y" }),
+      }).toEqual({
+        "fetch(url, { body })": ["Content-Type: " + text],
+        "with headers": ["Content-Type: " + text],
+        "with a type of its own": ["Content-Type: a/b"],
+        "fetch(request)": ["Content-Type: " + text],
+        "fetch(request) after the headers are read": ["Content-Type: " + text],
+        "fetch(request, { body })": ["Content-Type: " + text],
+      });
+    } finally {
+      raw.close();
+    }
+  });
+
+  // Bun takes a body with these methods if it is empty, and sends none. Node throws.
+  test.each(["GET", "HEAD"])("an empty string with %s has no type", async method => {
+    using server = Bun.serve({
+      port: 0,
+      fetch: req => new Response(null, { headers: { "x-type": String(req.headers.get("content-type")) } }),
+    });
+    const sent = async (input: string | Request, init?: RequestInit) =>
+      (await fetch(input, init)).headers.get("x-type");
+    const read = new Request(server.url.href, { method, body: "" });
+    const headers = type(read);
+    expect({
+      "new Request(url, { body })": headers,
+      "its blob()": (await new Request(server.url.href, { method, body: "" }).blob()).type,
+      "fetch(url, { body })": await sent(server.url.href, { method, body: "" }),
+      "fetch(request)": await sent(new Request(server.url.href, { method, body: "" })),
+      "fetch(request) after the headers are read": await sent(read),
+      "server.fetch(url, { body })": (await server.fetch(server.url.href, { method, body: "" })).headers.get("x-type"),
+    }).toEqual({
+      "new Request(url, { body })": null,
+      "its blob()": "",
+      "fetch(url, { body })": "null",
+      "fetch(request)": "null",
+      "fetch(request) after the headers are read": "null",
+      "server.fetch(url, { body })": "null",
+    });
+  });
+
+  // Bun takes a body with a null body status and sends none. Node throws.
+  test.each([204, 205, 304])("a string with status %d has no type", status => {
+    const touched = new Response("Hello", { status });
+    touched.headers.set("x-a", "1");
+    expect({
+      "empty": type(new Response("", { status })),
+      "not empty": type(new Response("Hello", { status })),
+      "with headers": type(new Response("Hello", { status, headers: { "x-a": "1" } })),
+      "after headers.set()": [...touched.headers],
+    }).toEqual({
+      "empty": null,
+      "not empty": null,
+      "with headers": null,
+      "after headers.set()": [["x-a", "1"]],
+    });
+  });
+
+  // https://webidl.spec.whatwg.org/#es-union: a value that is no BodyInit converts to a string.
+  describe.each([
+    ["Request", request],
+    ["Response", response],
+  ] as const)("a %s body that converts to a string", (_, make) => {
+    const values: Record<string, () => unknown> = {
+      "number": () => 42,
+      "zero": () => 0,
+      "boolean": () => true,
+      "object": () => ({ a: 1 }),
+      "object with toString()": () => ({ toString: () => "Hello" }),
+      "URL": () => new URL("http://example.com/"),
+      "Date": () => new Date(0),
+      "function": () => () => {},
+    };
+    test("has the type", async () => {
+      const headers: Record<string, unknown> = {};
+      const afterText: Record<string, unknown> = {};
+      for (const [name, value] of Object.entries(values)) {
+        headers[name] = type(make(value() as Bun.BodyInit));
+        const owner = make(value() as Bun.BodyInit);
+        expect(await owner.text()).toBe(String(value()));
+        afterText[name] = type(owner);
+      }
+      const all = Object.fromEntries(Object.keys(values).map(name => [name, text]));
+      expect({ headers, afterText }).toEqual({ headers: all, afterText: all });
+    });
+
+    // Bun reads an array as the parts of a Blob, which has its own type or none. Node makes a string of it.
+    test("an array is a Blob", async () => {
+      expect({
+        "strings": [type(make(["a", "b"] as any)), await make(["a", "b"] as any).text()],
+        "one string": type(make(["a"] as any)),
+        "empty": type(make([] as any)),
+        "a Blob with a type": type(make([blob()] as any)),
+      }).toEqual({
+        "strings": [null, "ab"],
+        "one string": null,
+        "empty": null,
+        "a Blob with a type": "a/b",
+      });
+    });
+  });
+
+  test("fetch() sends the type of a body that converts to a string", async () => {
+    using server = Bun.serve({
+      port: 0,
+      fetch: async req => Response.json([req.headers.get("content-type"), await req.text()]),
+    });
+    const sent = async (body: unknown) =>
+      (await fetch(server.url, { method: "POST", body: body as Bun.BodyInit })).json();
+    expect({
+      "number": await sent(42),
+      "boolean": await sent(true),
+      "object": await sent({ a: 1 }),
+      "URL": await sent(new URL("http://example.com/")),
+      "array": await sent(["a", "b"]),
+    }).toEqual({
+      "number": [text, "42"],
+      "boolean": [text, "true"],
+      "object": [text, "[object Object]"],
+      "URL": [text, "http://example.com/"],
+      "array": [null, "ab"],
+    });
+  });
+
+  // The list that is copied has a Content-Type, so the type of the new body is not appended:
+  // https://fetch.spec.whatwg.org/#dom-request step 38. Node does the same.
+  describe("a body that replaces a string body keeps the copied text/plain", () => {
+    const form = () => {
+      const data = new FormData();
+      data.append("a", "1");
+      return data;
+    };
+    const bodies: Record<string, () => Bun.BodyInit> = {
+      "FormData": form,
+      "URLSearchParams": () => new URLSearchParams("a=1"),
+      "Blob": blob,
+    };
+
+    test("in the header list", () => {
+      const seen: Record<string, unknown> = {};
+      for (const [name, body] of Object.entries(bodies)) {
+        seen[name] = {
+          "new Request(request, { body })": type(new Request(request(), { body: body() })),
+          "new Response(body, response)": type(new Response(body(), response())),
+          // The ways to give the new body its own type.
+          "with headers: {}": type(new Request(request(), { body: body(), headers: {} })),
+          "after headers.delete()": (() => {
+            const source = request();
+            source.headers.delete("content-type");
+            return type(new Request(source, { body: body() }));
+          })(),
+        };
+      }
+      const own = {
+        "FormData": expect.stringMatching(/^multipart\/form-data; boundary=./),
+        "URLSearchParams": "application/x-www-form-urlencoded;charset=UTF-8",
+        "Blob": "a/b",
+      };
+      expect(seen).toEqual(
+        Object.fromEntries(
+          Object.keys(bodies).map(name => [
+            name,
+            {
+              "new Request(request, { body })": text,
+              "new Response(body, response)": text,
+              "with headers: {}": own[name as keyof typeof own],
+              "after headers.delete()": own[name as keyof typeof own],
+            },
+          ]),
+        ),
+      );
+    });
+
+    test("in what fetch() sends", async () => {
+      using server = Bun.serve({ port: 0, fetch: req => new Response(req.headers.get("content-type")) });
+      const post = () => new Request(server.url.href, { method: "POST", body: "Hello" });
+      const sent = async (input: Request, init: RequestInit) => (await fetch(input, init)).text();
+      expect({
+        "fetch(request, { body: FormData })": await sent(post(), { body: form() }),
+        "fetch(request, { body: URLSearchParams })": await sent(post(), { body: new URLSearchParams("a=1") }),
+        "fetch(request, { body: Blob })": await sent(post(), { body: blob() }),
+        "fetch(request, { body: FormData, headers: {} })": await sent(post(), { body: form(), headers: {} }),
+      }).toEqual({
+        "fetch(request, { body: FormData })": text,
+        "fetch(request, { body: URLSearchParams })": text,
+        "fetch(request, { body: Blob })": text,
+        "fetch(request, { body: FormData, headers: {} })": expect.stringMatching(/^multipart\/form-data; boundary=./),
+      });
+    });
+  });
+
+  // What Bun does today where Fetch and Node v26 do something else. A change to one of these is a decision.
+  test("what still differs from Fetch and Node", async () => {
+    const blobRequest = () => request(blob());
+    const deleted = response();
+    deleted.headers.delete("content-type");
+    expect({
+      // Node: "a/b", the Content-Type of the copied list.
+      "new Request(blobRequest, { body: 's' })": type(new Request(blobRequest(), { body: "s" })),
+      // Node: null, because init.headers replaces the list.
+      "new Request(blobRequest, { headers: {} })": type(new Request(blobRequest(), { headers: {} })),
+      // Node: "", because blob() reads the type from the header list.
+      "blob().type after headers.delete()": (await deleted.blob()).type,
+      // Node: "text/plain;charset=UTF-8" and "a,b".
+      "an array body": [type(response(["a", "b"] as any)), await response(["a", "b"] as any).text()],
+    }).toEqual({
+      "new Request(blobRequest, { body: 's' })": text,
+      "new Request(blobRequest, { headers: {} })": "a/b",
+      "blob().type after headers.delete()": "text/plain;charset=utf-8",
+      "an array body": [null, "ab"],
+    });
   });
 });

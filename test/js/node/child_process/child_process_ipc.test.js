@@ -321,3 +321,22 @@ test.concurrent("a listener gets messages after process.channel.unrefCounted()",
   child.send(7);
   expect(await once(child, "exit")).toEqual([7, null]);
 });
+
+test("send() to a child that did not start reports to its callback", async () => {
+  const child = fork("child.js", { execPath: "no-such-program-anywhere" });
+  const [[spawnError], sendError] = await Promise.all([
+    once(child, "error"),
+    new Promise(resolve => child.send("hello", resolve)),
+  ]);
+  expect(spawnError.code).toBe("ENOENT");
+  expect(sendError).toBeInstanceOf(Error);
+});
+
+test("the channel of a child that did not start disconnects", async () => {
+  const child = fork("child.js", { execPath: "no-such-program-anywhere" });
+  const events = [];
+  for (const event of ["error", "disconnect"]) child.on(event, () => events.push(event));
+  child.channel.ref();
+  await new Promise(resolve => child.on("close", resolve));
+  expect({ events, channel: child.channel }).toEqual({ events: ["error", "disconnect"], channel: null });
+});

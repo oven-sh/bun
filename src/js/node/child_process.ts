@@ -1677,10 +1677,18 @@ class ChildProcess extends EventEmitter {
           this.#stdioOptions[0] = "undefined";
           this.#stdioOptions[1] = "undefined";
           this.#stdioOptions[2] = "undefined";
+        } else if (has_ipc) {
+          this.send = this.#send;
+          this.disconnect = () => {};
+          this.channel = new Control(this.#setChannelRef.bind(this));
         }
         if (publishes) spawnErrorChannel.publish({ process: this, error: ex });
         process.nextTick(() => {
           this.emit("error", ex);
+          if (this.channel) {
+            this.channel = null;
+            this.emit("disconnect");
+          }
           this.#closeAfterFailedSpawn((ex as SystemError).errno ?? -1);
         });
       } else {
@@ -1739,15 +1747,6 @@ class ChildProcess extends EventEmitter {
       }
     }
 
-    if (!this.#handle) {
-      if (callback) {
-        process.nextTick(callback, new TypeError("Process was closed while trying to send message"));
-      } else {
-        this.emit("error", new TypeError("Process was closed while trying to send message"));
-      }
-      return false;
-    }
-
     if (!this.connected) {
       const ex = $ERR_IPC_CHANNEL_CLOSED();
       if (callback) {
@@ -1761,7 +1760,7 @@ class ChildProcess extends EventEmitter {
     if (handle && handle instanceof require("node:net").Socket) require("internal/socket_list").willSend(this, handle);
 
     // We still need this send function because
-    return this.#handle.send(message, handle, options, err => {
+    return this.#handle!.send(message, handle, options, err => {
       // node does process.nextTick() to emit or call the callback
       // we don't need to because the native IPC layer calls the send callback on nextTick
       if (callback) {

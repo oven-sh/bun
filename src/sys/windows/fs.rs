@@ -664,9 +664,8 @@ pub fn stat_with_exact_times(path: &ZStr) -> Option<Stat> {
     let file = file.as_raw_handle();
     let device: w::FILE_FS_DEVICE_INFORMATION = nt::query_volume_info(file).ok()?;
     let volume: w::FILE_FS_ATTRIBUTE_INFORMATION = nt::query_volume_info(file).ok()?;
-    let name = &volume.FileSystemName[..];
+    let name = file_system_name(&volume);
     let is_exact = device.Characteristics & w::FILE_REMOTE_DEVICE == 0
-        && volume.FileSystemNameLength as usize == size_of_val(name)
         && (name == bun_core::w!("NTFS") || name == bun_core::w!("ReFS"));
     if !is_exact {
         return None;
@@ -794,6 +793,28 @@ pub fn statfs(path: &ZStr) -> Maybe<StatFS> {
         })
     });
     map_path_error(result, Tag::statfs, path)
+}
+
+/// The name of the file system that `directory` is on, such as `exFAT`, if it has no reparse points
+/// and so neither symlinks nor junctions. `None` if it has them or cannot say.
+pub fn file_system_without_links(directory: &ZStr) -> Option<String> {
+    let nt_path = resolve_nt_path(directory).ok()?;
+    let options = w::FILE_DIRECTORY_FILE
+        | w::FILE_SYNCHRONOUS_IO_NONALERT
+        | w::FILE_OPEN_FOR_FREE_SPACE_QUERY;
+    let directory = open_existing(nt_path.root_and_name(), w::SYNCHRONIZE, options).ok()?;
+    let info: w::FILE_FS_ATTRIBUTE_INFORMATION =
+        nt::query_volume_info(directory.as_raw_handle()).ok()?;
+    if info.FileSystemAttributes & w::FILE_SUPPORTS_REPARSE_POINTS != 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(file_system_name(&info)))
+}
+
+fn file_system_name(info: &w::FILE_FS_ATTRIBUTE_INFORMATION) -> &[u16] {
+    let name = &info.FileSystemName;
+    let len = (info.FileSystemNameLength as usize / size_of::<u16>()).min(name.len());
+    &name[..len]
 }
 
 // ── directories / links ─────────────────────────────────────────────────────

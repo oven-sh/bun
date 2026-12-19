@@ -200,7 +200,8 @@ if (process.env.ENGINE_AT) {
     "/json": async request => Response.json([request instanceof Request, (await request.formData()).get("a")]),
     "/stream": () => new Response(ReadableStream.from(["a", "b"]).pipeThrough(new TextEncoderStream())),
     "/echo": request => new Response(request.body.pipeThrough(new TransformStream()), { headers: { b: "2" } }),
-    "/relay": () => fetch(raw(CHUNKED, "1\r\na\r\n", "0\r\n\r\n")),
+    // Without a type, Bun adds one only if the whole body has arrived by then.
+    "/relay": () => fetch(raw(head(200, "Transfer-Encoding: chunked", "Content-Type: c/d"), "1\r\na\r\n", "0\r\n\r\n")),
     "/fixed": new Response(new Blob(["blob"], { type: "a/b" })),
   };
   using server = Bun.serve({ port: 0, routes });

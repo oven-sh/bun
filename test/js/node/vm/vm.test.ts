@@ -1120,54 +1120,6 @@ test("the frames of a SourceTextModule are where its text has them, also under t
   expect((module.namespace as any).stack.split("\n")[1]).toBe(`    at ${import.meta.path}:2:22`);
 });
 
-describe("createCachedData() of a Script that was given cachedData", () => {
-  const source = "(function () { return () => 1; })";
-  const dataOf = (source: string) => new Script(source).createCachedData();
-
-  test.concurrent("does not compile the source again", async () => {
-    await using proc = Bun.spawn({
-      cmd: [
-        bunExe(),
-        "-e",
-        `const { Script } = require("node:vm");
-        const source = ${JSON.stringify(source)};
-        const expected = new Script(source).createCachedData();
-        const script = new Script(source, { cachedData: new Uint8Array(expected) });
-        Bun.gc(true);
-        console.error("start");
-        script.createCachedData().fill(0);
-        const actual = script.createCachedData();
-        console.error("end");
-        console.log(actual.equals(expected));`,
-      ],
-      env: { ...bunEnv, BUN_JSC_reportParseTimes: "1" },
-      stderr: "pipe",
-    });
-    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    const [before, during] = stderr.split(/^(?:start|end)\r?\n/m);
-    expect(before).toContain("Parsed");
-    expect({ during, stdout, exitCode }).toEqual({ during: "", stdout: "true\n", exitCode: 0 });
-  });
-
-  test("does not return rejected data", () => {
-    const script = new Script(source, { cachedData: dataOf("1") });
-    expect([script.cachedDataRejected, script.createCachedData()]).toEqual([true, dataOf(source)]);
-  });
-
-  test.each<[string, (view: Uint8Array<ArrayBuffer>) => unknown]>([
-    ["reused for another source", view => view.set(dataOf(source.replace("1", "2")))],
-    ["shrunk", view => view.buffer.resize(16)],
-    ["detached", view => view.buffer.transfer()],
-  ])("ignores a buffer that was %s", (_, change) => {
-    const expected = dataOf(source);
-    const cachedData = new Uint8Array(new ArrayBuffer(expected.length, { maxByteLength: expected.length }));
-    cachedData.set(expected);
-    const script = new Script(source, { cachedData });
-    change(cachedData);
-    expect([script.cachedDataRejected, script.createCachedData()]).toEqual([false, expected]);
-  });
-});
-
 test("SourceTextModule accepts the cachedData it produced", () => {
   const source = `{ function inBlock() { return 1; } }\nexport default await Promise.resolve(inBlock);`; // module-only syntax, and a block function (strict semantics)
   const cachedData = (new SourceTextModule(source, { identifier: "m" }) as any).createCachedData();

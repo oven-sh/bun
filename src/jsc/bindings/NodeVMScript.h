@@ -17,7 +17,7 @@ public:
 
     using BaseVMOptions::BaseVMOptions;
 
-    bool fromJS(JSC::JSGlobalObject* globalObject, JSC::VM& vm, JSC::ThrowScope& scope, JSC::JSValue optionsArg, JSValue* importer, JSValue* cachedDataValue);
+    bool fromJS(JSC::JSGlobalObject* globalObject, JSC::VM& vm, JSC::ThrowScope& scope, JSC::JSValue optionsArg, JSValue* importer);
 };
 
 class NodeVMScriptConstructor final : public JSC::InternalFunction {
@@ -66,10 +66,6 @@ public:
     void cacheBytecode();
     JSC::JSUint8Array* getBytecodeBuffer();
 
-    void setAcceptedCachedData(JSC::JSArrayBufferView*, std::span<const uint8_t> acceptedBytes);
-    // Empty if there is none, or if the program has changed its buffer since.
-    std::span<const uint8_t> acceptedCachedData() const;
-
     // The source compiled the way globalObject compiles programs (see ProgramExecutable::initializeGlobalProperties):
     // m_unlinkedCodeBlock if it qualifies, otherwise a fresh compile that replaces it. Null with `error` set if
     // that compile fails.
@@ -90,9 +86,6 @@ private:
     JSC::SourceCode m_source;
     RefPtr<JSC::CachedBytecode> m_cachedBytecode;
     JSC::WriteBarrier<JSC::JSUint8Array> m_cachedBytecodeBuffer;
-    // The program's buffer, not a copy: many Scripts can be made from one.
-    JSC::WriteBarrier<JSC::JSArrayBufferView> m_acceptedCachedData;
-    uint64_t m_acceptedCachedDataHash = 0;
     // The compile every run links. Only recompiled (and replaced) when a global object with a different
     // CodeGenerationMode, i.e. a debugger attached, runs the Script.
     JSC::WriteBarrier<JSC::UnlinkedProgramCodeBlock> m_unlinkedCodeBlock;

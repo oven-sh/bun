@@ -2277,7 +2277,7 @@ bool BaseVMOptions::validateProduceCachedData(JSC::JSGlobalObject* globalObject,
     return false;
 }
 
-bool BaseVMOptions::validateCachedData(JSC::JSGlobalObject* globalObject, JSC::VM& vm, JSC::ThrowScope& scope, JSObject* options, WTF::Vector<uint8_t>& outCachedData, JSValue* outValue)
+bool BaseVMOptions::validateCachedData(JSC::JSGlobalObject* globalObject, JSC::VM& vm, JSC::ThrowScope& scope, JSObject* options, WTF::Vector<uint8_t>& outCachedData)
 {
     JSValue cachedDataOpt = options->getIfPropertyExists(globalObject, optionNames(vm).cachedData(vm));
     RETURN_IF_EXCEPTION(scope, {});
@@ -2285,8 +2285,6 @@ bool BaseVMOptions::validateCachedData(JSC::JSGlobalObject* globalObject, JSC::V
     if (cachedDataOpt && !cachedDataOpt.isUndefined()) {
         // Verify it's a Buffer, TypedArray or DataView and extract the data if it is.
         if (extractCachedData(cachedDataOpt, outCachedData)) {
-            if (outValue)
-                *outValue = cachedDataOpt;
             return true;
         }
 

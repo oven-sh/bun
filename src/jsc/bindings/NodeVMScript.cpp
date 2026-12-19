@@ -7,8 +7,6 @@
 #include <wtf/SetForScope.h>
 
 #include "ErrorCode.h"
-#include "JSBuffer.h"
-#include "xxhash3.h"
 
 #include "JavaScriptCore/CodeCache.h"
 #include "JavaScriptCore/Completion.h"
@@ -31,7 +29,7 @@ static std::optional<Seconds> timeoutOf(const RunningScriptOptions& options)
     return options.timeout ? std::optional { Seconds::fromMilliseconds(*options.timeout) } : std::nullopt;
 }
 
-bool ScriptOptions::fromJS(JSC::JSGlobalObject* globalObject, JSC::VM& vm, JSC::ThrowScope& scope, JSC::JSValue optionsArg, JSValue* importer, JSValue* cachedDataValue)
+bool ScriptOptions::fromJS(JSC::JSGlobalObject* globalObject, JSC::VM& vm, JSC::ThrowScope& scope, JSC::JSValue optionsArg, JSValue* importer)
 {
     if (importer) {
         *importer = jsUndefined();
@@ -73,7 +71,7 @@ bool ScriptOptions::fromJS(JSC::JSGlobalObject* globalObject, JSC::VM& vm, JSC::
             any = true;
         RETURN_IF_EXCEPTION(scope, false);
 
-        if (validateCachedData(globalObject, vm, scope, options, this->cachedData, cachedDataValue)) {
+        if (validateCachedData(globalObject, vm, scope, options, this->cachedData)) {
             this->cachedDataProvided = true;
             any = true;
         }
@@ -118,14 +116,13 @@ constructScript(JSGlobalObject* globalObject, CallFrame* callFrame, JSValue newT
     JSValue optionsArg = args.at(1);
     ScriptOptions options(""_s);
     JSValue importer;
-    JSValue cachedDataValue;
 
     if (optionsArg.isString()) {
         options.filename = optionsArg.toWTFString(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
         // `new Script(src, "name")` is a provided filename, "" included.
         options.filenameProvided = true;
-    } else if (!options.fromJS(globalObject, vm, scope, optionsArg, &importer, &cachedDataValue)) {
+    } else if (!options.fromJS(globalObject, vm, scope, optionsArg, &importer)) {
         RETURN_IF_EXCEPTION(scope, JSValue::encode(jsUndefined()));
     }
     options.lineOffset = clampOffsetForSource(options.lineOffset, sourceString.length());
@@ -192,8 +189,6 @@ constructScript(JSGlobalObject* globalObject, CallFrame* callFrame, JSValue newT
             accepted = !!JSC::decodeCodeBlock<UnlinkedProgramCodeBlock>(vm, key, cachedBytecode.releaseNonNull());
         }
         script->cachedDataRejected(accepted ? TriState::False : TriState::True);
-        if (auto* view = dynamicDowncast<JSArrayBufferView>(cachedDataValue); view && accepted)
-            script->setAcceptedCachedData(view, cachedData.span());
         cachedData = {};
     } else if (script->options().produceCachedData)
         script->cacheBytecode();
@@ -316,22 +311,6 @@ JSC::JSUint8Array* NodeVMScript::getBytecodeBuffer()
     return m_cachedBytecodeBuffer.get();
 }
 
-void NodeVMScript::setAcceptedCachedData(JSArrayBufferView* view, std::span<const uint8_t> acceptedBytes)
-{
-    m_acceptedCachedData.set(vm(), this, view);
-    m_acceptedCachedDataHash = highway_xxhash3_64(acceptedBytes.data(), acceptedBytes.size(), 0);
-}
-
-std::span<const uint8_t> NodeVMScript::acceptedCachedData() const
-{
-    if (!m_acceptedCachedData)
-        return {};
-    auto bytes = m_acceptedCachedData->span();
-    if (highway_xxhash3_64(bytes.data(), bytes.size(), 0) != m_acceptedCachedDataHash)
-        return {};
-    return bytes;
-}
-
 DEFINE_VISIT_CHILDREN(NodeVMScript);
 
 template<typename Visitor>
@@ -341,7 +320,6 @@ void NodeVMScript::visitChildrenImpl(JSCell* cell, Visitor& visitor)
     ASSERT_GC_OBJECT_INHERITS(thisObject, info());
     Base::visitChildren(thisObject, visitor);
     visitor.append(thisObject->m_cachedBytecodeBuffer);
-    visitor.append(thisObject->m_acceptedCachedData);
     visitor.append(thisObject->m_unlinkedCodeBlock);
     NodeVMScriptFetcher::visitSource(visitor, thisObject->m_source);
 }
@@ -560,10 +538,6 @@ JSC_DEFINE_HOST_FUNCTION(scriptCreateCachedData, (JSGlobalObject * globalObject,
     if (!script) [[unlikely]] {
         return throwThisIsNotAScript(globalObject, scope, thisValue);
     }
-
-    // cachedData has every function of the source (getBytecode), so running the Script adds nothing to it.
-    if (auto accepted = script->acceptedCachedData(); !accepted.empty())
-        RELEASE_AND_RETURN(scope, JSValue::encode(WebCore::createBuffer(globalObject, accepted)));
 
     const JSC::SourceCode& source = script->source();
     RELEASE_AND_RETURN(scope, createCachedData(globalObject, source));

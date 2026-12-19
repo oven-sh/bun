@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+import { chains } from "./compute/chains";
 import wasm from "./compute/wasm";
 
 const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
@@ -14,6 +15,8 @@ async function run(...cmd: string[]) {
 const MODES = {
   default: ["--check"],
   unchecked: [],
+  closed: ["--strict"],
+  unchained: ["--strict", "--without", "chains"],
   open: ["--check", "--without", "closed,layouts"],
   parts: ["--check", "--without", "inference"],
 };
@@ -32,13 +35,18 @@ describe.concurrent.skipIf(!hasTier).each([
   ["keys", ["default", "unchecked", "open", "parts"]],
   ["forwards", ["default", "unchecked", "open", "parts"]],
   ["lists", ["default", "unchecked", "open", "parts"]],
+  ["numbers", ["default", "closed", "open", "parts"]],
+  ["rooms", ["default", "closed", "open"]],
+  ["members", ["default", "closed", "open"]],
+  ["chains", ["default", "closed", "unchained", "open"]],
   ["disturbed", ["parts"]],
   ["names", ["unchecked"]],
   ["inherited", ["default"]],
   ["watches", ["unchecked"]],
 ] as const)("%s", (name, modes) => {
   test.each([...modes])("%s", async mode => {
-    const source = name === "wasm" ? wasm : await Bun.file(join(import.meta.dir, "compute", `${name}.js`)).text();
+    const generated = name === "wasm" ? wasm : name === "chains" && chains(1);
+    const source = generated || (await Bun.file(join(import.meta.dir, "compute", `${name}.js`)).text());
     using directory = tempDir("bun-static-compute", { "main.mjs": source });
     const [entry, exe] = [`${directory}/main.mjs`, `${directory}/main`];
     expect(await run(bunExe(), join(import.meta.dir, "../cli.ts"), entry, "-o", exe, ...MODES[mode])).toMatchObject({
@@ -65,6 +73,34 @@ test.concurrent.skipIf(!hasTier || isASAN)("frees what the engine has serialized
   const exe = `${directory}/main`;
   await run(bunExe(), join(import.meta.dir, "../cli.ts"), `${exe}.mjs`, "-o", exe);
   expect(parseInt((await run(exe)).stdout)).toBeLessThan(50e6);
+});
+
+const COLUMNS = JSON.stringify(Array.from({ length: 60 }, (_, n) => `column${n}`));
+test.concurrent.skipIf(!hasTier || isASAN).each([
+  [
+    "lists that stay empty have no room",
+    `const nodes = Array.from({ length: 5e5 * process.argv.length }, () => ({ list: null }));
+    const before = process.memoryUsage.rss();
+    for (const node of nodes) node.list = [];
+    nodes[0].list.push(before / 3);
+    console.log(process.memoryUsage.rss() - before, nodes.some(node => node.list[0] < 0));`,
+    32e6,
+  ],
+  [
+    "reading keys in order makes no index",
+    `const first = {};
+    for (const key of ${COLUMNS}) first[key] = process.argv.length;
+    const rows = Array.from({ length: 5e4 }, () => ({ ...first }));
+    let [before, sum] = [process.memoryUsage.rss(), 0];
+    for (const row of rows) for (const key in row) sum += row[key];
+    console.log(process.memoryUsage.rss() - before, sum, rows.length);`,
+    16e6,
+  ],
+])("%s", async (_, source, most) => {
+  using directory = tempDir("bun-static-compute", { "main.mjs": source });
+  const exe = `${directory}/main`;
+  await run(bunExe(), join(import.meta.dir, "../cli.ts"), `${exe}.mjs`, "-o", exe);
+  expect(parseInt((await run(exe)).stdout)).toBeLessThan(most);
 });
 
 const DISALLOW = "--disallow-code-generation-from-strings";

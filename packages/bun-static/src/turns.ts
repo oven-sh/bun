@@ -2,6 +2,7 @@
 // so the collector is told. Nothing but speed and memory depends on this. See "Turns" in DESIGN.md.
 
 import type { Instance } from "./infer";
+import { hasDirective } from "./lower";
 import { created, type Plan, targets } from "./plan";
 import type { Block, Instr } from "./ssa";
 
@@ -22,7 +23,7 @@ export class Turns {
       plan.recursions.has(i) || i.dynamic === "runs"
         ? HEAVY - +(i.op !== "call")
         : targets(i).reduce(
-            (most, f) => Math.max(most, this.#weights.get(f) ?? 0),
+            (most, f) => (hasDirective(f.fn, "use rare") ? most : Math.max(most, this.#weights.get(f) ?? 0)),
             +(created(i).some(c => plan.onHeap(c)) || (/^(concat|native|binary)$/.test(i.op) && plan.isTraced(i.type))),
           );
     for (const f of plan.instances) {

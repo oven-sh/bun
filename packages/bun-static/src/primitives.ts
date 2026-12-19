@@ -148,7 +148,7 @@ export function native(name: string, ...operands: Operand[]): Node {
 const shared = (body: (x: Node) => Code) => (x: Node) => once(x, body);
 const same = (x: Node) => x;
 export const isInteger = (n: Node) => ge(n, MIN + 8n);
-export const isNumber = (x: Node, rep: Rep = "V") => (rep === "N" ? ge(x, MIN + 5n) : ne(shr(x, 32), 0));
+export const isNumber = (x: Node, rep: Rep = "V") => (rep === "N" ? ge(x, MIN + 5n) : not(below(x, 2 ** 32)));
 export const isReference = (x: Node, rep: Rep = "V") =>
   rep === "P" ? not(below(low(x), 16)) : below(sub(sar(x, 4), 1), 2 ** 28 - 1);
 /** From -2^53 up to 2^53 - 1, which a double holds exactly. */
@@ -247,12 +247,16 @@ export function remainder(a: Node, b: Node, isNatural = false) {
   );
 }
 
+/** As `mix` in text.h. */
+export const hashOfBits = (x: Node) => shr(mul(bitXor(x, shr(x, 32)), 0x9e3779b97f4a7c15n), 35);
+
 export const min = (a: Node, b: Node) => node("Select", "i", [lt(a, b), a, b]);
 export const max = (a: Node, b: Node) => node("Select", "i", [gt(a, b), a, b]);
 
 // Objects
 
 export const HEADER = (p: Node) => place("i32", p, 0, "header");
+export const tagOf = (p: Node) => node("Load16Z", "w", [p], accessOf(HEADER(p)));
 export const LENGTH = (p: Node) => place("u32", p, 4, "length");
 export const DATA = (p: Node) => place("R", p, 8, "data");
 export const EXTRA = (p: Node) => place("u32", p, 12, "extra");
@@ -346,6 +350,23 @@ const bytesAt = (view: Node, at: Node, { x: size }: Node, { x: big }: Node) =>
     place(big ? "u8" : `u${8n * size}`, add(load(DATA(view)), at), big ? Number(size) - 1 - n : 0),
   );
 
+/** The image starts with the strings of one Latin-1 character. */
+export const CHARACTER_SIZE = 20;
+const narrowCharacter = (code: Node) => add(mul(code, CHARACTER_SIZE), RUNTIME.IMAGE);
+/** `s[n]`, where that is within bounds. */
+export const characterAt = (s: Node, n: Node) =>
+  once(load(DATA(s)), data =>
+    choose(
+      likely(ne(data, 0)),
+      choose(
+        unlikely(isWide(s)),
+        IN_LINE.str_unit(load(place("u16", add(data, shl(n, 1)), 0, "text"))),
+        narrowCharacter(load(place("u8", add(data, n), 0, "text"))),
+      ),
+      IN_LINE.str_unit(native("str_rope_code", s, n)),
+    ),
+  );
+
 /** The natives of natives.ts that need no call. */
 export const IN_LINE: Record<string, (...args: Node[]) => Node> = {
   f64_min: extreme("f64_min", lt),
@@ -371,7 +392,7 @@ export const IN_LINE: Record<string, (...args: Node[]) => Node> = {
     ),
   str_unit: x =>
     once(bitAnd(x, 0xffff), code =>
-      choose(likely(below(code, 256)), add(mul(code, 20), RUNTIME.IMAGE), native("str_wide_unit", code)),
+      choose(likely(below(code, 256)), narrowCharacter(code), native("str_wide_unit", code)),
     ),
   str_hash: s => once(shr(load(EXTRA(s)), 3), hash => choose(ne(hash, 0), hash, native("str_rehash", s))),
   text_add: (at, s) => choose(eq(s, EMPTY), at, native("text_copy", at, s)),

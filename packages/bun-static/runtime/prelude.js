@@ -598,7 +598,7 @@ const areDynamic = (out, list) => isDynamicArray(out) && $isDynamic(list);
 function append(out, source) {
   if ($isSparse(source)) SPARSE.limit(source);
   if ($is(source, "indexed") && !$isSparse(out)) $reserve(out, out.length + source.length);
-  if (!__open && $is(source, "array") && source.length > 16 && $c_array_append(out, source, 0, source.length))
+  if (!__open && $is(source, "array") && source.length > 8 && $c_array_append(out, source, 0, source.length))
     return out;
   for (const item of source) $push(out, item);
   return out;
@@ -656,9 +656,15 @@ class Taker {
   }
 }
 const take = source => new Taker(iterate(source));
+function takesTail(out, list, from) {
+  "use rare";
+  $reserve(out, list.length - from);
+  return $c_array_append(out, list, from, list.length);
+}
 function tail(list, from) {
   if ($isSparse(list)) SPARSE.limit(list);
   const out = [];
+  if (!__open && $is(list, "array") && list.length - from > 12 && takesTail(out, list, from)) return out;
   if (__open && $is(list, "indexed") && areDynamic(out, list)) $c_dyn_append(out, list, from, list.length, 0);
   else for (let i = from; i < list.length; i++) $push(out, $at(list, i));
   return out;
@@ -755,7 +761,7 @@ function copyRange(out, list, from, to) {
   if ($isSparse(list) || $isSparse(out)) return SPARSE.copy(out, list, from, to);
   if (__open && $is(list, "indexed") && areDynamic(out, list)) return ($c_dyn_append(out, list, from, to, 1), out);
   if (to > from) $reserve(out, out.length + to - from);
-  if (to - from > 16 && $c_array_append(out, list, from, to)) return out;
+  if (to - from > 8 && $c_array_append(out, list, from, to)) return out;
   for (let i = from; i < to; i++) $present(list, i) ? $push(out, $at(list, i)) : appendHole(out);
   return out;
 }

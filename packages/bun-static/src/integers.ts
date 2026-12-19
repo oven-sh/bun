@@ -161,6 +161,9 @@ export class Integers {
     for (const v of numbers) if (v.op === "get" && !exact.has(v)) this.truncated.add(v);
     for (const v of this.small)
       if (v.op !== "binary") for (const a of ingredients(v)) if (guessed.has(a) && !numbers.has(a)) this.small.add(a);
+    for (const v of instrs)
+      if (/^(pi|tonumber)$/.test(v.op) && guessed.has(v) && !numbers.has(v) && this.small.has(v.args[0]))
+        this.small.add(v);
     if (this.any) this.#liveness(instance);
   }
   /** No greater magnitude is possible. */

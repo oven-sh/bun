@@ -1,6 +1,7 @@
 // SSA with types and ownership to the low-level IR.
 import { types } from "node:util";
 import { Builders } from "./builders";
+import { Chains } from "./chains";
 import { ownerOfCode, UNSEEN, type Frame, type FrameOwner } from "./frames";
 import { hashOf, Image, STRING_TAG } from "./image";
 import {
@@ -86,10 +87,13 @@ import { ACTIONS, NEW, placeAt, places, TAIL_CALL } from "./places";
 import { created, flagsOf, isVisible, measuredOperands, written, type Plan, type Rep } from "./plan";
 import {
   byteAt,
+  CHARACTER_SIZE,
+  characterAt,
   charactersOf,
   convert,
   DATA,
   EXTRA,
+  hashOfBits,
   hasText,
   HEADER,
   increase,
@@ -124,6 +128,7 @@ import {
   store,
   STRUCTS,
   tableGet,
+  tagOf,
   toInt32,
   toNumber,
   unbox,
@@ -205,11 +210,18 @@ export const argument = (n: number, rep: Rep) => shaped(rep, (kind, word) => par
 const pointerTo = (c: Class, code: Node): Value => ({ code, rep: "P", type: T.instanceOf(c) });
 const addressOf = (p: Place) => add(p.base, p.offset);
 const inBounds = (array: Value, index = INDEX) => below(index, lengthOf(array.code));
+const hasRoom = (array: Value, index: Node) => below(index, shr(load(EXTRA(array.code)), 2));
 export const isRare = (f: Instance) => hasDirective(f.fn, "use rare");
 const fails = (b: Block) =>
   b.instrs.some(i => i.arms.length === 1 && i.arms[0].target && isRare(i.arms[0].target)) ||
   !["jmp", "br", "ret"].includes(b.instrs[b.length - 1]?.op);
 const isSmall = (x: Node) => (x.op === "SExt32" ? YES : eq(signed(low(x)), x));
+/** Of a counter. One that can only pass one of the bounds takes one comparison. */
+function staysSafe(type: Type, x: Node, step: Type) {
+  if (type.lo >= -T.SAFE) return le(x, T.SAFE);
+  if (type.hi <= T.SAFE) return ge(x, -T.SAFE);
+  return Math.max(-step.lo, step.hi) <= 2 ? or(likely(isSmall(x)), isSafe(x)) : isSafe(x);
+}
 const IS_SMALL_KEY = below(add(INDEX, 2 ** 30), 2 ** 31);
 const INDEX_AS_KEY = add(shl(INDEX, 1), 1);
 const IS_STRAY = not(below(INDEX, 2 ** 32 - 1));
@@ -228,6 +240,7 @@ export class Emitter {
   #globals = new Map<string, number>();
   #messages = new Map<string, number>();
   #messagesLength = 0;
+  #stored?: Set<Class>;
   #tagSets = new Map<string, number>();
   #keys = new Map<Key, number>();
   /** Typed arrays of different types may share storage. */
@@ -241,6 +254,7 @@ export class Emitter {
   #jumpedTo = new Set<Block>();
   #patterns: Patterns;
   #chained = new Set<Block>();
+  #chains!: Chains;
 
   #turns?: Turns;
   #builders?: Builders;
@@ -336,18 +350,18 @@ export class Emitter {
     return tags;
   }
   protected tagAt(p: Node) {
-    return bitAnd(low(load(HEADER(p))), 0xffff);
+    return tagOf(p);
   }
   #tag(v: Value, absent = 0) {
     if (v.rep[0] === "O")
       return choose(eq(as(v, "P"), 8), constant("w", this.plan.tags.get(v.type.cls[0])!), low(as(v, "P")));
     return once(as(v, "V"), x => {
       const isSpecial = v.type.bits & ~(T.STRING | T.NUMBER | absent) ? below(x, 16) : NO;
-      return choose(
-        v.type.bits & T.NUMBER ? isNumber(x) : NO,
-        constant("w", NUMBER_TAG),
-        choose(isSpecial, low(x), this.tagAt(x)),
-      );
+      const [isNumeric, number] = [v.type.bits & T.NUMBER ? isNumber(x) : NO, constant("w", NUMBER_TAG)];
+      if (!absent || !T.hasRef(v.type)) return choose(isNumeric, number, choose(isSpecial, low(x), this.tagAt(x)));
+      // A receiver is seldom anything else.
+      const hasTag = isSpecial === NO ? not(isNumeric) : isReference(x, isNumeric === NO ? "P" : "V");
+      return choose(likely(hasTag), this.tagAt(x), isSpecial === NO ? number : choose(isNumeric, number, low(x)));
     });
   }
   /** A test that tells two disjoint parts of the value's type apart. */
@@ -390,6 +404,7 @@ export class Emitter {
     const i = this.instr;
     const groups = new Map<Node, number[]>();
     const keyed: [Node, Node][] = [];
+    const expected = new Set<number>();
     for (const arm of arms) {
       const tags = this.#tagsOf(arm.type);
       if (!tags.length) continue;
@@ -433,6 +448,7 @@ export class Emitter {
         continue;
       }
       code = keyed.splice(0).reduceRight((rest, [test, then]) => when(test, then, rest), code);
+      if (this.#isExpected(arm)) expected.add(tags[0]);
       groups.get(code)?.push(...tags) ?? groups.set(code, tags);
     }
     const covered = [...groups.values()].flat().length;
@@ -442,7 +458,25 @@ export class Emitter {
     const last = partial
       ? this.trap(`this receiver of a built-in${this.checking ? ` (${i.op} in ${this.instance.fn.name})` : ""}`)
       : cases.pop()![0];
-    return cases.length ? select(this.#tag(v, checked ? T.NULLISH : 0), cases, last) : last;
+    if (!cases.length) return last;
+    const tag = this.#tag(v, checked ? T.NULLISH : 0);
+    const favorites = expected.size <= 3 ? expected : expected.intersection(new Set([STRING_TAG]));
+    const first = cases.filter(([, tags]) => tags.length <= 3 && tags.some(n => favorites.has(n)));
+    const rest = cases.filter(found => !first.includes(found));
+    // The length of a string takes so little code that it can be there twice.
+    if (rest.length > 2 && arms.some(arm => arm.how === "length" && arm.type.bits & T.STRING && arm.key === undefined))
+      for (const [code, tags] of groups)
+        if (tags.length > 3 && tags.includes(STRING_TAG)) first.unshift([code, [STRING_TAG]]);
+    return once(tag, n =>
+      first.reduceRight((no, [yes, tags]) => when(or(...tags.map(t => eq(n, t))), yes, no), select(n, rest, last)),
+    );
+  }
+  /** Where many classes meet, most of them only arrive as far as inference can tell, and lack the member. */
+  #isExpected({ type, how, steps, field }: Arm) {
+    const [c] = type.cls;
+    if (c ? !this.plan.allocated.has(c) : !(type.bits & T.STRING)) return false;
+    const found = field ?? (steps?.[0] as { field?: Field })?.field;
+    return found ? c?.has(found.key) || found.constructed : how === "element" || how === "length" || how === "call";
   }
   protected checkChange(arm: Arm, object: Value): Code {
     const [refuses, exists] = this.#refusesChange(arm, object) ?? [];
@@ -632,6 +666,44 @@ export class Emitter {
         copies.push(this.share(this.value(input)));
     }
     return [copies, [...dying].map(v => this.drop(v)), assignments, goto(this.#label(to))];
+  }
+  #canSkip = (i: Instr) => {
+    const [integers, turns] = [this.#integers, this.#turns];
+    if (this.#builders?.shares.has(i) || turns?.starts.has(i.block)) return false;
+    if (i.block.succs.some(next => next.id > i.block.id && turns?.loops.has(next))) return false;
+    if (!integers?.has(i)) return true;
+    // Any other guess has a check.
+    return integers.follows(i) && !integers.numbers.has(i) && !integers.numbers.has(i.args[0]);
+  };
+  /** See chains.ts. It goes on with what follows for any other value. */
+  #lookUpChain(head: Block): Code {
+    const chain = !this.plan.options.without.includes("chains") && this.#chains.at(head);
+    if (!chain) return;
+    const v = unguessed(this.value(chain.subject));
+    if (!(chain.isText ? /^[PV]$/ : /^(i64|N|f64|V)$/).test(v.rep)) return;
+    const slotOf = (code: number) => (chain.isText ? (code * CHARACTER_SIZE) >> 4 : code);
+    const table = new Uint8Array(slotOf(128));
+    const { instr } = this;
+    const [[usual], ...others] = chain.exits.map(({ from, to, codes, names }, n): [Code, number[]] => {
+      for (const code of codes) table[slotOf(code)] = n;
+      const named = names.map(([i, holds]) => {
+        this.instr = i;
+        if (i.op !== "pi") return this.made(holds ? YES : NO, "B");
+        return this.#integers?.has(i) ? this.#guess(i) : this.operation(i);
+      });
+      this.instr = instr;
+      return [[named, this.#edge(from, to)], [n]];
+    });
+    const go = (n: Node) => {
+      if (!others.length) return usual;
+      const at = this.#tagSets.getOrInsertComputed(`chain ${table}`, () => this.image.bytes(table));
+      return once(byteAt(at, n), exit => when(eq(exit, 0), usual, select(exit, others.slice(1), others[0][0])));
+    };
+    if (chain.isText) return once(sub(v.code, RUNTIME.IMAGE), n => when(below(n, 128 * CHARACTER_SIZE), go(shr(n, 4))));
+    if (v.rep === "i64" || v.rep === "N") return when(below(v.code, 128), go(v.code));
+    return once(v.rep === "V" ? unbox(v.code) : v.code, x =>
+      once(bitAnd(low(toInteger(x)), 127), n => when(eq(bits(toDouble(n)), bits(x)), go(unsigned(n)))),
+    );
   }
   /** A `switch` is a chain of comparisons with constants. After the first, this goes straight to the next that can hold. */
   #skipTests(head: Block): Code {
@@ -925,6 +997,14 @@ export class Emitter {
     const members = [...opaque.values()];
     return this.image.keySet(type ? [...opaque.keys()] : [], n => this.image.address(members[n]));
   }
+  /** An integer goes to the runtime as a key, and not by way of a double. */
+  #reflect(action: string, object: Value, key: Value, ...rest: Operand[]) {
+    const general = native(`reflect_${action}`, object.code, as(key, "V"), ...rest);
+    const { code, rep } = unguessed(key);
+    if (rep !== "i64" && rep !== "N") return general;
+    const direct = native(`reflect_${action}_at`, object.code, add(shl(code, 1), 1), ...rest);
+    return choose(likely(below(code, 2 ** 30)), direct, general);
+  }
   #unlessRefused(flags: Node) {
     return once(flags, refused =>
       when(unlikely(refused), [
@@ -955,7 +1035,7 @@ export class Emitter {
   }
   #storeField(object: Value, f: Field, v: Value, fresh = false): Code {
     if (f.external)
-      return native("table_set", addressOf(this.#table(object, f.cls)), ...this.#keyAndHint(f), as(v, "V"));
+      return native("table_put", addressOf(this.#table(object, f.cls)), ...this.#keyAndHint(f), as(v, "V"));
     if (this.plan.fieldRep(f) === "none") return;
     const at = this.fieldPlace(object, f);
     // A collection sets the cards of what the stack points at, as it does at an object that is being constructed.
@@ -1032,12 +1112,41 @@ export class Emitter {
       native("array_grow", array.code, count, this.#elementSize(c)),
     );
   }
+  /** Otherwise only variables hold the instances, so their size hardly matters. */
+  #mayPileUp(cls: Class) {
+    this.#stored ??= new Set(
+      this.plan.tags
+        .keys()
+        .flatMap(c => [c.elements, c.computed, ...c.fields.values()])
+        .flatMap(s => s.type.cls),
+    );
+    return this.#stored.has(cls) || this.plan.arena.has(cls);
+  }
   #push(array: Value, c: Class, v: Value) {
     return once(lengthOf(array.code), end => [
-      this.#reserve(array, c, add(end, 1)),
+      when(unlikely(not(hasRoom(array, end))), native("array_grow", array.code, add(end, 1), this.#elementSize(c))),
       this.#putElement(array, c, end, v),
       store(LENGTH(array.code), add(end, 1)),
     ]);
+  }
+  /** Empty unless the classes all store their elements in one way, and have nothing else to mind. */
+  #plainElementRep(classes: Class[]) {
+    const isOdd = (c: Class) => !c.indexed || c.attributed || c.sparse || (c.kind === "array" && c.dynamic);
+    const reps = new Set(classes.map(c => (isOdd(c) ? "" : this.plan.elementRep(c))));
+    return reps.size === 1 ? [...reps][0] : "";
+  }
+  /** Whether it has copied a range of elements. The prelude has a loop for when it has not, as when there is a hole. */
+  #appendAtOnce(out: Value, list: Value, operands: Node[]) {
+    const { plan } = this;
+    const classes = [...out.type.cls, ...list.type.cls];
+    const rep = this.#plainElementRep(classes);
+    if (!rep || out.type.bits | list.type.bits || classes.some(c => c.kind !== "array")) return NO;
+    const type = list.type.cls.map(c => c.elements.type).reduce((a, b) => T.join(a, b));
+    const items = T.filter(type, ~T.HOLE, true);
+    if (out.type.cls.some(c => T.join(c.elements.type, items) !== c.elements.type)) return NO;
+    if (type.bits & T.HOLE && !/^(R|N32|N|V)$/.test(rep)) return NO;
+    for (const c of list.type.cls) this.share(this.#loadElement(list, c));
+    return native("array_append", ...operands, plan.sizeOf(rep), type.bits & T.HOLE ? as(HOLE, rep) : 0);
   }
   /** Copies the operands of the current instruction from the image, if they are many primitive constants. */
   protected constantElements(data: Node, rep: Rep) {
@@ -1078,17 +1187,18 @@ export class Emitter {
     ]);
   }
   /** Yields a value from storage, or runs `otherwise` if it is a hole. */
-  #unlessHole(v: Value, otherwise: Code, owned = false): Code {
+  #unlessHole(v: Value, otherwise: Code, owned = false, isLikely = true): Code {
     if (!(v.type.bits & T.HOLE)) return this.result(v, owned);
     const found = { ...v, code: local("found", v.rep) };
     const present = T.filter(v.type, ~T.HOLE, true);
     if (isNever(present)) return otherwise;
-    return [
-      set(found.code, v.code),
-      when(this.#isPresent(found), this.result(this.narrow(found, present), owned), otherwise),
-    ];
+    const exists = isLikely ? likely(this.#isPresent(found)) : this.#isPresent(found);
+    return [set(found.code, v.code), when(exists, this.result(this.narrow(found, present), owned), otherwise)];
   }
-  /** Gives `body` an instance whose fields are zeroed or absent, but for those that it will fill. */
+  /**
+   * Gives `body` an instance whose fields are zeroed or absent, but for those that it will fill.
+   * If an array has `extra` bytes for its elements, `body` sets its length, data and capacity.
+   */
   protected allocate(c: Class, body: (o: Value) => Code, extra = 0, filled: Key[] = []): Code {
     const { plan } = this;
     const layout = plan.layout(c);
@@ -1105,7 +1215,7 @@ export class Emitter {
           ? [newInArena(p, size), c.indexed && !(c.tuple && c.tuple.length <= 4) && native("arena_own", p)]
           : when(this.#mayBeUnique(c) ? this.#isAnyUnique([c]) : NO, reuseCell(p, size), newCell(p, size))),
       !plan.values.has(c) && store(HEADER(p), plan.tags.get(c)!),
-      c.indexed && [LENGTH, DATA, EXTRA].map(word => store(word(p), 0)),
+      c.indexed && !extra && [LENGTH, DATA, EXTRA].map(word => store(word(p), 0)),
       c.attributed && store(this.#attributes(o, c), 0),
       c.sparse && store(this.#farLength(o, c), 0),
       layout.table > 0 && store(this.#table(o, c), 0),
@@ -1243,11 +1353,7 @@ export class Emitter {
         else if (Math.max(a.type.hi, b.type.hi) < 2 ** 32 && b.type.lo >= 0) code = unsigned(umod(low(x), low(y)));
       } else if (op === "*" && type.bits & T.NEGZERO) guards.push(or(ne(code, 0), ge(bitOr(x, y), 0)));
       else if (!named && (type.hi > T.SAFE || type.lo < -T.SAFE))
-        code = choose(
-          likely(Math.max(-b.type.lo, b.type.hi) <= 2 ? or(likely(isSmall(code)), isSafe(code)) : isSafe(code)),
-          code,
-          native("round_counter", code),
-        );
+        code = choose(likely(staysSafe(type, code, b.type)), code, native("round_counter", code));
       return this.made(code, "i64");
     });
   }
@@ -1257,6 +1363,15 @@ export class Emitter {
     const guards = [a, b].filter(v => v.rep === "N").map(v => isInteger(v.code));
     const code = fast(a.code, b.code, guards);
     return when(likely(and(...guards)), code, slow);
+  }
+  /** Undefined and NaN lie below all integers, so only the operand that is to be the lesser needs a test. */
+  #orderOfIntegers(op: string, a: Value, b: Value) {
+    if (![a, b].every(v => v.rep === "i64" || (v.rep === "N" && T.within(v.type, T.INT | T.UNDEF | T.NAN)))) return;
+    const [less, more] = op[0] === "l" ? [a, b] : [b, a];
+    const holds = OPERATORS[op](a.code, b.code);
+    if (less.rep === "i64") return holds;
+    if (less.type.lo < 0 || more.type.bits !== T.INT || more.type.lo < 0) return and(holds, isInteger(less.code));
+    return below(less.code, op[1] === "t" ? more.code : add(more.code, 1));
   }
   protected equals(a: Value, b: Value): Node {
     if ([a, b].every(v => unguessed(v).rep === "i64")) return eq(as(a, "i64"), as(b, "i64"));
@@ -1316,7 +1431,7 @@ export class Emitter {
     const holder = this.#holder(object, step);
     if (!step.optional && isNever(step.field.type)) return this.#unreachable();
     const found = this.#loadField(holder, step.field);
-    return this.#unlessHole(found, !!step.optional && this.#steps(arm, object, rest));
+    return this.#unlessHole(found, !!step.optional && this.#steps(arm, object, rest), false, step.field.constructed);
   }
 
   protected operation(i: Instr): Code {
@@ -1327,7 +1442,10 @@ export class Emitter {
     const absent = () => this.result(this.literal(undefined));
     const elements = (body: (array: Value, cls: Class) => Code) =>
       this.#dispatch(a, i.arms, (arm, array) => body(array, arm.type.cls[0]));
-    const index = (v = b) => set(INDEX, this.index(v));
+    // A guess that misses has no more use for the index. A negative one is out of bounds either way, as long as the
+    // constant limit of lengths is no higher than it is.
+    const isShort = this.#integers?.hits.has(i) && T.MAX_BYTES <= 2 ** 31;
+    const index = (v = b, n = this.index(v)) => set(INDEX, isShort && n.op === "SExt32" ? unsigned(low(n)) : n);
     const checkBounds = (array: Value, n = INDEX) => when(unlikely(not(inBounds(array, n))), native("out_of_bounds"));
     const checkedIndex = (array: Value) => [index(), checkBounds(array)];
     if (i.error && !i.arms.some(arm => arm.error === i.error)) return this.trap(i.error);
@@ -1365,9 +1483,13 @@ export class Emitter {
       case "br": {
         const edges = i.block.succs.filter(s => i.block.taken.has(s)).map(s => this.#edge(i.block, s));
         if (edges.length < 2) return edges[0];
+        const shortcut = this.#lookUpChain(i.block);
         edges[1] = this.#skipTests(i.block) ?? edges[1];
         const [yes, no] = i.block.succs.map(fails);
-        return when(yes === no ? this.truthy(a) : (yes ? unlikely : likely)(this.truthy(a)), edges[0], edges[1]);
+        return [
+          shortcut,
+          when(yes === no ? this.truthy(a) : (yes ? unlikely : likely)(this.truthy(a)), edges[0], edges[1]),
+        ];
       }
       case "nonnull":
         return this.typeError(this.isKind(a, "%nullish"), this.complaint(i), a, T.filter(a.type, T.NULLISH, false));
@@ -1446,6 +1568,8 @@ export class Emitter {
         // In the form of a bounds check, which the back end can then leave out.
         if (i.op === "lt" && [a, b].every(v => v.rep === "i64" && v.type.lo >= 0))
           return this.made(below(as(a, "i64"), as(b, "i64")), "B");
+        const ordered = this.#orderOfIntegers(i.op, unguessed(a), unguessed(b));
+        if (ordered) return this.made(ordered, "B");
         const numeric = this.#ifIntegers(unguessed(a), unguessed(b), compare(this.double(a), this.double(b)), compare);
         if (!(a.type.bits & T.STRING && b.type.bits & T.STRING)) return numeric;
         return when(
@@ -1479,7 +1603,14 @@ export class Emitter {
       case "mayBeFrozen":
         return this.made(YES, "B");
       case "hash":
-        return this.made(primitive(T.within(a.type, T.STRING) ? "str_hash" : "hash_value", as(a, "V")), "i64");
+        if (T.within(a.type, T.STRING) || this.hasParts)
+          return this.made(primitive(T.within(a.type, T.STRING) ? "str_hash" : "hash_value", as(a, "V")), "i64");
+        return once(as(a, "V"), x => {
+          // Both zeros are one key, and so is every NaN.
+          const isOdd = and(this.isKind(a, "number"), unlikely(not(isNonzero(unbox(x)))));
+          const other = choose(isOdd, int(0), hashOfBits(x));
+          return this.made(choose(this.isKind(a, "string"), primitive("str_hash", x), other), "i64");
+        });
       case "native": {
         const { params, result } = NATIVES[i.x];
         const operands = args.map((v, n) =>
@@ -1491,26 +1622,12 @@ export class Emitter {
           ...args.map((v, n) => (params[n] in OPERAND_KINDS ? this.isKind(v, OPERAND_KINDS[params[n]]) : YES)),
         ].map(fits => fits !== YES && when(unlikely(not(fits)), this.trap("this operand of a built-in")));
         if (i.x === "host_bytes" || i.x === "weak_watch") for (const v of args) this.share(v);
-        if (i.x === "array_append" || i.x === "array_find_integer") {
-          const reps = new Set(
-            args
-              .flatMap(v => v.type.cls)
-              .map(c =>
-                !c.indexed ||
-                c.attributed ||
-                c.sparse ||
-                (c.kind === "array" && c.dynamic) ||
-                c.elements.type.bits & T.HOLE ||
-                (i.x === "array_append" ? plan.isTracked(c.elements.type) : plan.isTraced(c.elements.type))
-                  ? ""
-                  : plan.elementRep(c),
-              ),
-          );
-          const [rep] = reps;
-          const fits = rep && reps.size === 1 && !doubtful.length;
-          if (i.x === "array_append" && !(fits && [...a.type.cls, ...b.type.cls].every(c => c.kind === "array")))
-            return this.made(NO, "B");
-          if (i.x !== "array_append" && !(fits && /^(i32|u8)$/.test(rep))) return this.made(int(-2), "i64");
+        if (i.x === "array_append") return this.made(doubtful.length ? NO : this.#appendAtOnce(a, b, operands), "B");
+        if (i.x === "array_find_integer") {
+          const rep = this.#plainElementRep(args.flatMap(v => v.type.cls));
+          const isIrregular = ({ elements: { type } }: Class) => type.bits & T.HOLE || plan.isTraced(type);
+          if (doubtful.length || !/^(i32|u8)$/.test(rep) || a.type.cls.some(isIrregular))
+            return this.made(int(-2), "i64");
           operands.push(int(plan.sizeOf(rep)));
         }
         if (i.x === "str_split") {
@@ -1562,7 +1679,7 @@ export class Emitter {
               : absent();
           if (arm.how === "length") return this.#length(o, cls);
           if (arm.how === "computed")
-            return found(native("reflect_get", o.code, as(b, "V"), i.op === "ownValue" ? 1 : arm.inherits ? 0 : 2));
+            return found(this.#reflect("get", o, b, i.op === "ownValue" ? 1 : arm.inherits ? 0 : 2));
           if (this.#integers?.hits.has(i)) {
             const found = this.#loadElement(o, cls);
             if (this.#integers.guessed.has(i))
@@ -1574,7 +1691,7 @@ export class Emitter {
           }
           const inside = cls
             ? this.#unlessHole(this.#loadElement(o, cls), absent())
-            : this.made(primitive("str_unit", primitive("str_code", o.code, INDEX)), "P");
+            : this.made(characterAt(o.code, INDEX), "P");
           return [
             index(),
             arm.safe ? inside : when(likely(inBounds(o)), inside, this.#unlessHole(this.#spilled(o, cls), absent())),
@@ -1585,8 +1702,7 @@ export class Emitter {
           const cls = arm.type.cls[0];
           if (arm.target) return this.#call(arm.target, [this.literal(arm.accessor), o, c], this.#discard);
           if (arm.field) return !(i.x === "declare" && cls.has(keyOf(i.args[1])!)) && this.#storeField(o, arm.field, c);
-          if (arm.how === "computed")
-            return this.#unlessRefused(native("reflect_set", o.code, as(b, "V"), as(c, "V"), +!!i.x));
+          if (arm.how === "computed") return this.#unlessRefused(this.#reflect("set", o, b, as(c, "V"), +!!i.x));
           const isSparse = () => ne(load(this.#farLength(o, cls)), 0);
           if (arm.how === "length") {
             const resize = [this.#truncate(o, cls), this.#padWithHoles(o, cls)];
@@ -1621,12 +1737,18 @@ export class Emitter {
               ),
               when(
                 IS_SMALL_KEY,
-                native("table_set", addressOf(this.#table(o, cls)), INDEX_AS_KEY, 0, as(c, "V")),
+                native("table_put", addressOf(this.#table(o, cls)), INDEX_AS_KEY, 0, as(c, "V")),
                 native("stray_set", addressOf(this.#table(o, cls)), as(b, "V"), as(c, "V")),
               ),
               outside,
             );
           if (this.#integers?.hits.has(i)) outside = this.#leave("before");
+          else if (!typed && !arm.safe && !cls.isArguments && !constantOf(b.type)) {
+            // Storing at the end is a common way to append. A constant index hardly does that twice to one array.
+            const isNext = and(eq(INDEX, lengthOf(o.code)), hasRoom(o, INDEX), cls.sparse ? not(isSparse()) : YES);
+            const append = [this.#putElement(o, cls, INDEX, c), store(LENGTH(o.code), add(INDEX, 1))];
+            outside = when(likely(isNext), append, outside);
+          }
           return [index(), when(arm.safe ? YES : likely(inBounds(o)), this.#storeElement(o, cls, c), outside)];
         });
       case "present":
@@ -1634,8 +1756,7 @@ export class Emitter {
         return this.#dispatch(a, i.arms, (arm, o) => {
           const cls = arm.type.cls[0];
           if (arm.how === "length") return this.made(YES, "B");
-          if (arm.how === "computed")
-            return this.made(native("reflect_has", o.code, as(b, "V"), +(i.x === "own")), "B");
+          if (arm.how === "computed") return this.made(this.#reflect("has", o, b, +(i.x === "own")), "B");
           if (arm.how === "element")
             return [
               index(),
@@ -1770,7 +1891,9 @@ export class Emitter {
                 ? args.length
                   ? 32
                   : 48
-                : 0;
+                : args.length || this.#mayPileUp(cls)
+                  ? 0
+                  : 48;
         const capacity = Math.max(args.length, Math.floor(spare / this.#elementSize(cls)));
         const bytes = capacity * this.#elementSize(cls);
         const inline = bytes <= 256;
@@ -1895,6 +2018,11 @@ export class Emitter {
       return when(narrows ? likely(isSmall(x)) : YES, this.#setGuessed(i, x), narrows && this.#leave("before"));
     }
     const result = OPERATORS[i.x](x, y);
+    const step = constantOf(i.args[1].type)?.value * (i.x === "+" ? 1 : i.x === "-" ? -1 : NaN);
+    if (integers.small.has(i) && x.op === "SExt32" && Math.abs(step) < 2 ** 30) {
+      const fits = step > 0 ? le(low(x), T.INT32.hi - step) : ge(low(x), T.INT32.lo - step);
+      return when(likely(fits), this.#setGuessed(i, add(low(x), step)), this.#leave("before"));
+    }
     const guards: Node[] = [];
     if (i.x === "%") guards.push(gt(y, 0), or(ge(x, 0), ne(result, 0)));
     if (i.x === "*") {
@@ -2064,6 +2192,7 @@ export class Emitter {
     for (this.#integers of integers.any ? [integers, undefined] : [undefined]) {
       this.#jumpedTo = new Set([f.blocks[0]]);
       this.#chained.clear();
+      this.#chains = new Chains(f, this.#canSkip);
       const blocks: Code[] = [];
       for (const b of this.#jumpedTo) blocks[b.id] = this.block(b, integers);
       body.push(blocks);
@@ -2157,6 +2286,14 @@ export class Emitter {
       .filter((f, n) => f.offset && typeof f.key === "string" && !(rows[3 * n + 2] & (1 << 16)))
       .map(f => f.key as string);
     const isPlain = !isError && !listed.some(key => /^[-\d]/.test(key));
+    const guarded =
+      !proto &&
+      !c.delegate &&
+      (!c.proto || c.proto === snapshot.realm.Object.prototype) &&
+      fields.every((_, n) => !(rows[3 * n + 2] >> 16)) &&
+      flags.every(f => f === PROTO_SETTER || !(f & ~1))
+        ? image.key("__proto__")
+        : 0;
 
     return [
       members,
@@ -2170,14 +2307,8 @@ export class Emitter {
       this.#inheritedMembers(builtin ? c.proto : null),
       c.delegate?.offset ?? 0,
       isPlain ? image.array([listed.length, ...listed.map(key => image.key(key))]) : 0,
-      !attributes &&
-      !proto &&
-      !c.delegate &&
-      (!c.proto || c.proto === snapshot.realm.Object.prototype) &&
-      fields.every((_, n) => !(rows[3 * n + 2] >> 16)) &&
-      flags.every(f => f === PROTO_SETTER || !(f & ~1))
-        ? image.key("__proto__")
-        : 0,
+      attributes ? 0 : guarded,
+      guarded,
     ];
   }
 
@@ -2220,7 +2351,7 @@ export class Emitter {
             ? native("spoil", p)
             : recycle(p, c.kind === "array" ? undefined : plan.layout(c).size),
         ],
-        children === NOTHING && !c.indexed,
+        children === NOTHING,
       );
     }
     const cases = [...this.unique].map((c): [Node, number[]] => [call(`free${c.id}`, [p, depth]), [plan.tags.get(c)!]]);

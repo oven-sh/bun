@@ -17,6 +17,7 @@ INLINE i64 short_index(P s) {
   return (u32)(x * 10000 + (x >> 32));
 }
 PURE i64 spelled_integer(P s) {
+  if (i64 n = short_index(s); n >= 0) return n;
   u64 sign = LEN(s) && str_code(s, 0) == '-';
   if (LEN(s) - sign - 1 >= 10 || (LEN(s) > 1 && str_code(s, sign) == '0')) return INT64_MIN;
   i64 value = 0;
@@ -97,14 +98,18 @@ OUTLINE u64 long_name_index(V name) {
   return index >= 1000000000 && index < 0xffffffff ? index : NO_INDEX;
 }
 
-static u64 name_index(V name) {
+OUTLINE u64 any_name_index(V name) {
   if (is_string(name) && LEN(V_P(name))) {
-    u16 first = str_code(V_P(name), 0);
-    if (first > '9') return NO_INDEX;
-    if (LEN(V_P(name)) == 1 && first >= '0') return first - '0';
+    if (str_code(V_P(name), 0) > '9') return NO_INDEX;
     if (i64 n = short_index(V_P(name)); n >= 0) return n;
   }
   return long_name_index(name);
+}
+static u64 name_index(V name) {
+  P s = V_P(name);
+  if (!is_string(name) || !LEN(s) || is_rope(s) || IS_WIDE(s)) return any_name_index(name);
+  u8 first = *DATA(s);
+  return first > '9' ? NO_INDEX : LEN(s) == 1 && first >= '0' ? first - '0' : any_name_index(name);
 }
 
 // The image has hashes, so they can have no seed, and anyone can choose keys that collide. So a search only looks at so many
@@ -160,13 +165,32 @@ OUTLINE Entry* table_search(Table* t, Key key) {
     if (!e || same_key(key, e->key)) return e;
   }
 }
+// Where a key with this hash was last found. The records of a list have it in the same place.
+static u8 key_places[256];
+// For a key that is not on the heap. It ends in one of the three, so its caller needs no frame.
+INLINE auto table_glance(Table* t, Key key, auto found, auto missing, auto unsure) {
+  u32 hash = key_hash(key);
+  if (!t || !(t->seen >> (hash >> 19) & 1)) return missing();
+  u32 n = key & 1 ? key >> 1 : key_places[hash >> 17];
+  if (n < t->length && t->entries[n].key == key) return found(t->entries + n);
+  if (t->index) {
+#pragma nounroll
+    for (u32 at = hash, mask = index_mask(t); at != hash + std::min<u32>(4, most_neighbors()); at++) {
+      Entry* e = (Entry*)R_P(((u32*)R_P(t->index))[at & mask]);
+      if (!e) return missing();
+      if (e->key == key) return found(e);
+    }
+    return unsure();
+  }
+  if (t->length > 3 * SMALL_TABLE) return unsure();
+#pragma nounroll
+  for (n = 0; n < t->length; n++)
+    if (t->entries[n].key == key) return key_places[hash >> 17] = n, found(t->entries + n);
+  return missing();
+}
 INLINE Entry* table_find(Table* t, Key key) {
-  if (!t || !(t->seen & key_bit(key))) return 0;
-  if (key & 1 && key >> 1 < t->length && t->entries[key >> 1].key == key) return t->entries + (key >> 1);
-  if (key_on_heap(key) || t->length > (t->index ? SMALL_TABLE : 3 * SMALL_TABLE)) return table_search(t, key);
-  for (Entry* e = t->entries; e < t->entries + t->length; e++)
-    if (e->key == key) return e;
-  return 0;
+  if (key_on_heap(key)) return t && t->seen & key_bit(key) ? table_search(t, key) : 0;
+  return table_glance(t, key, [](Entry* e) { return e; }, [] { return (Entry*)0; }, [=] { return table_search(t, key); });
 }
 OUTLINE V table_get_slow(Table* t, Key key, u32 hint) {
   Entry* e = table_find(t, key);
@@ -214,31 +238,43 @@ INLINE Table* table_new(u64 capacity) {
   Table* t = (Table*)alloc(sizeof(Table) + capacity * sizeof(Entry));
   return *t = Table { 0, capacity }, t;
 }
-OUTLINE void table_set_any(TableRef* ref, Key key, u32 hint, V value) {
+INLINE void entry_set(Entry* e, V value) { e->value = value, note_card((P)e + 4); }
+INLINE void table_append(Table* t, Key key, u32 hint, V value) {
+  t->seen |= key_bit(key);
+  Entry* e = t->entries + (state.table_hints[hint] = t->length++);
+  *e = Entry { key, value }, note_card(e), note_card((P)e + 4);
+}
+// These return 0, as a store that nothing has refused.
+OUTLINE u32 table_set_any(TableRef* ref, Key key, u32 hint, V value) {
   Table* t = TABLE(ref);
   if (!t) t = table_new(5), note_store(ref), ref->table = P_R((P)t);
   else {
-    u32 n = state.table_hints[hint];
-    Entry* found = n < t->length && t->entries[n].key == key ? &t->entries[n] : table_find(t, key);
-    if (found) {
-      STORED((P)found + 4) = value;
-      return;
-    }
+    if (Entry* found = table_find(t, key)) return state.table_hints[hint] = found - t->entries, entry_set(found, value), 0;
     if (t->length == t->capacity) note_store(ref), ref->table = P_R((P)(t = table_grow(t)));
   }
-  note_stores(t->entries + t->length, sizeof(Entry));
-  t->entries[state.table_hints[hint] = t->length++] = Entry { key, value };
-  t->seen |= key_bit(key);
+  table_append(t, key, hint, value);
   if (t->index) index_insert(t, &t->entries[t->length - 1]);
+  return 0;
 }
-INLINE void table_set(TableRef* ref, Key key, u32 hint, V value) {
+INLINE u32 table_set(TableRef* ref, Key key, u32 hint, V value) {
   Table* t = TABLE(ref);
-  u64 bit = key_bit(key);
-  if (u32 bin = bin_of(sizeof(Table) + 5 * sizeof(Entry)); !t && has_cell(bin)) note_store(ref), ref->table = P_R((P)&(*(t = (Table*)take_from_run(bin)) = Table { 0, 5 }));
-  if (!t || t->seen & bit || t->length == t->capacity || t->index) return table_set_any(ref, key, hint, value);
-  t->seen |= bit;
-  note_stores(t->entries + t->length, sizeof(Entry));
-  t->entries[state.table_hints[hint] = t->length++] = Entry { key, value };
+  if (u32 bin = bin_of(sizeof(Table) + 5 * sizeof(Entry)); !t) {
+    if (UNLIKELY(!has_cell(bin))) return table_set_any(ref, key, hint, value);
+    u64 bit = key_bit(key);
+    *(t = (Table*)take_from_run(bin)) = Table { 1, 5, 0, bit };
+    t->entries[state.table_hints[hint] = 0] = Entry { key, value };
+    return note_card(t->entries), note_card((P)t->entries + 4), note_card(ref), ref->table = P_R((P)t), 0;
+  }
+  if (t->seen & key_bit(key)) {
+    if (u32 n = state.table_hints[hint]; n < t->length && t->entries[n].key == key) return entry_set(t->entries + n, value), 0;
+  } else if (t->length != t->capacity && !t->index) return table_append(t, key, hint, value), 0;
+  return table_set_any(ref, key, hint, value);
+}
+// For generated code, whose keys are not on the heap.
+static void table_put(TableRef* ref, Key key, u32 hint, V value) {
+  Table* t = TABLE(ref);
+  if (u32 n = state.table_hints[hint]; t && n < t->length && t->entries[n].key == key) return entry_set(t->entries + n, value);
+  key < HEAP ? table_set(ref, key, hint, value) : table_set_any(ref, key, hint, value);
 }
 static void table_delete(TableRef* ref, Key key) {
   Entry* e = table_find(TABLE(ref), key);
@@ -259,7 +295,7 @@ OUTLINE __attribute__((pure)) V stray_at(Table* t, Key key) {
 }
 OUTLINE void stray_set(TableRef* ref, V name, V value) {
   Key key = key_of(name);
-  value == HOLE ? table_delete(ref, key) : table_set(ref, key, 0, value);
+  value == HOLE ? table_delete(ref, key) : (void)table_set(ref, key, 0, value);
 }
 // A typed array has no property whose name spells a number.
 static B spells_number(P s) {
@@ -323,9 +359,15 @@ PURE i64 array_find_integer(P list, i64 item, u64 size) {
   P found = size == 1 ? (u64)item > 255 ? 0 : (P)memchr(DATA(list), item, LEN(list)) : (P)wmemchr((wchar_t*)DATA(list), item, LEN(list));
   return found ? (found - DATA(list)) >> size / 2 : -1;
 }
-// For elements that own nothing.
-static B array_append(P out, P list, u64 from, u64 to, u64 size) {
+// For elements that have no single owner. It leaves a range with a `hole` alone, unless that is 0.
+static B array_append(P out, P list, u64 from, u64 to, u64 size, u64 hole) {
   if (from > to || to > LEN(list) || LEN(out) + to - from > EXTRA(out) >> 2) return false;
+  auto has_hole = [&]<typename T>(T* elements) {
+    T found = 0;
+    for (u64 n = from; n < to; n++) found |= elements[n] == (T)hole;
+    return !!found;
+  };
+  if (hole && (size == 4 ? has_hole((u32*)DATA(list)) : has_hole((u64*)DATA(list)))) return false;
   note_stores(memcpy(DATA(out) + LEN(out) * size, DATA(list) + from * size, (to - from) * size), (to - from) * size);
   return LEN(out) += to - from, true;
 }
@@ -349,7 +391,9 @@ typedef struct Description {
   R listed;
   // Unless it is 0, a store under any key but this one meets no attributes and no prototype of the program.
   Key guarded;
-  u32 padding[4];
+  // The same for an object that has been given no attributes.
+  Key guarded_at_first;
+  u32 padding[3];
 } Description;
 #define DESCRIPTIONS ((const Description*)R_P(program.descriptions))
 // What a plain object is given under a computed "__proto__" is in its side table, under a key that is no string and is never listed.
@@ -379,7 +423,7 @@ static void member_set(P o, const Member* m, V value) {
   o += m->offset;
   switch (m->rep) {
   case REP_B: *o = value == 3; break;
-  case REP_R: UNTYPED(R, o) = value, note_store(o); break;
+  case REP_R: UNTYPED(R, o) = value, note_card(o); break;
   case REP_i32:
   case REP_N32: UNTYPED(N32, o) = N_N32(V_N(value)); break;
   case REP_f64: UNTYPED(f64, o) = V_f64(value); break;
@@ -413,55 +457,85 @@ INLINE i64 next_listed(const auto* entries, u32 count, V name) {
   for (u32 n : { last + 1, last, 0u }) if (n < count && entries[n].key == name) return last = n;
   return -1;
 }
-// The own property under a name, if it is quick to find. One of the image is its own key, unless it spells an integer.
-INLINE V quick_get(P o, V name) {
-  const Description* d = &DESCRIPTIONS[TAG(o)];
-  if (!V_is_ref(name) || !d->index) return HOLE;
-  if (const Member* m = name < HEAP ? (Member*)R_P(image_lookup(d->index, name)) : 0) return m->flags & ACCESSOR ? HOLE : m->rep == REP_R ? UNTYPED(R, o + m->offset) : m->rep == REP_V ? UNTYPED(V, o + m->offset) : m->rep == REP_i32 ? i64_V(UNTYPED(i32, o + m->offset)) : HOLE;
-  Table* t = d->table ? TABLE((TableRef*)(o + d->table)) : 0;
-  if (!t) return HOLE;
-  if (t->length > SMALL_TABLE || name >= HEAP) {
-    i64 n = next_listed(t->entries, t->length, name);
-    return n < 0 ? HOLE : t->entries[n].value;
-  }
-  for (u32 n = 0; t->seen & key_bit(name) && n < t->length; n++)
-    if (t->entries[n].key == name) return t->entries[n].value;
-  return HOLE;
-}
 // As `key_of` for what is sure to be a name. Otherwise 0.
 INLINE Key name_key(V name) { return is_string(name) && (u8)(*CHARS(V_P(name)) - '-') > '9' - '-' ? P_R(interned(V_P(name))) : 0; }
-OUTLINE V reflect_get_any(P o, V name, u32 mode) {
-  Key key = name_key(name) ?: key_of(name);
-  V value = lookup(o, key, mode == OWN, false, mode == WITHOUT_BUILTINS);
-  return value == HOLE ? 0 : value;
-}
-INLINE u32 implicit_flags(P o, Key key) { return UNLIKELY(DESCRIPTION(o)->implicit) ? image_lookup(DESCRIPTION(o)->implicit, key) : 0; }
-OUTLINE B reflect_has_any(P o, V name, B own) {
-  Key key = key_of(name);
-  B found = lookup(o, key, own, true) != HOLE || implicit_flags(o, key);
-  return found;
-}
+// Of a string or symbol of the image: whether it is its own key, which it is not if it spells an integer.
+INLINE B is_own_key(P name) { return TAG(name) != STRING_TAG || (u8)(*DATA(name) - '-') > '9' - '-'; }
+INLINE B is_in_image(V name) { return name - 16 < HEAP - 16; }
 INLINE Key index_key(V name) { return V_is_number(name) && (u64)V_i64(name) < MAX_LENGTH && V_i64(name) == V_f64(name) ? 2 * V_i64(name) + 1 : 0; }
-OUTLINE V reflect_get_index(P o, V name, u32 mode) {
-  const Description* d = &DESCRIPTIONS[TAG(o)];
-  Key key = index_key(name);
-  if (!key || !d->guarded) return reflect_get_any(o, name, mode);
-  if (R m = d->listed ? 0 : image_lookup(d->index, key)) return member_get(o, (Member*)R_P(m)) == HOLE ? 0 : member_get(o, (Member*)R_P(m));
-  Table* t = d->table ? TABLE((TableRef*)(o + d->table)) : 0;
-  Entry* e = table_find(t, key);
-  return e ? (state.table_hints[0] = e - t->entries, e->value) : 0;
-}
-static V reflect_get(P o, V name, u32 mode) {
-  if (V_is_number(name)) return reflect_get_index(o, name, mode);
-  V value = quick_get(o, name);
-  return value != HOLE ? value : reflect_get_any(o, name, mode);
-}
-static B reflect_has(P o, V name, B own) { return quick_get(o, name) != HOLE || reflect_has_any(o, name, own); }
+INLINE u32 implicit_flags(P o, Key key) { return UNLIKELY(DESCRIPTION(o)->implicit) ? image_lookup(DESCRIPTION(o)->implicit, key) : 0; }
+// Reads a property, or tells whether there is one. Each of these only calls at its end, so the usual cases save no registers.
+template<typename Result, B presence = std::is_same_v<Result, B>> struct Reflect {
+  OUTLINE Result anywhere(P o, Key key, u32 mode) {
+    V value = lookup(o, key, mode == OWN, presence, mode == WITHOUT_BUILTINS);
+    return presence ? value != HOLE || implicit_flags(o, key) : value == HOLE ? 0 : value;
+  }
+  INLINE Result found(P o, Key key, u32 mode, V value) { return UNLIKELY(value == HOLE) ? anywhere(o, key, mode) : presence ? 1 : value; }
+  // A store under the same key often follows.
+  INLINE Result found(P o, Key key, u32 mode, Table* t, Entry* e) { return state.table_hints[0] = e - t->entries, found(o, key, mode, e->value); }
+  OUTLINE Result not_own(P o, Key key, u32 mode) {
+    const Description* d = &DESCRIPTIONS[TAG(o)];
+    if ((mode != OWN && (d->proto || d->delegate || key == d->guarded)) || (presence && d->implicit)) return anywhere(o, key, mode);
+    if (mode != ANYWHERE || key_on_heap(key)) return 0;
+    return presence ? !!image_lookup(d->builtins, key) : image_lookup(d->inherited, key);
+  }
+  OUTLINE Result searched(P o, Key key, u32 mode, Table* t) {
+    Entry* e = table_search(t, key);
+    return e ? found(o, key, mode, t, e) : not_own(o, key, mode);
+  }
+  OUTLINE Result in_member(P o, Key key, u32 mode, const Member* m) { return found(o, key, mode, member_get(o, m)); }
+  OUTLINE Result in_table(P o, Key key, u32 mode, Table* t) {
+    if (i64 n = !(key & 1) && t->length > SMALL_TABLE ? next_listed(t->entries, t->length, key) : -1; n >= 0) return found(o, key, mode, t, t->entries + n);
+    return table_glance(t, key, [=](Entry* e) { return found(o, key, mode, t, e); }, [=] { return not_own(o, key, mode); }, [=] { return searched(o, key, mode, t); });
+  }
+  // The key is not on the heap. If it `is_name`, it may yet turn out to spell an integer.
+  INLINE Result by_key(P o, Key key, u32 mode, B is_name) {
+    const Description* d = &DESCRIPTIONS[TAG(o)];
+    if (UNLIKELY(!d->index)) return anywhere(o, key, mode);
+    if (const Member* m = (Member*)R_P(image_lookup(d->index, key))) {
+      P at = o + m->offset;
+      if (UNLIKELY(m->flags & ACCESSOR)) return anywhere(o, key, mode);
+      if (LIKELY(m->rep == REP_R)) return found(o, key, mode, UNTYPED(R, at));
+      return m->rep == REP_V ? found(o, key, mode, UNTYPED(V, at)) : m->rep == REP_i32 ? found(o, key, mode, i64_V(UNTYPED(i32, at))) : in_member(o, key, mode, m);
+    }
+    if (is_name && UNLIKELY(!is_own_key(R_P(key)))) return by_any(o, key, mode);
+    Table* t = d->table ? TABLE((TableRef*)(o + d->table)) : 0;
+    return t ? in_table(o, key, mode, t) : not_own(o, key, mode);
+  }
+  OUTLINE Result by_any(P o, V name, u32 mode) {
+    Key key = key_of(name);
+    if (!key_on_heap(key)) return by_key(o, key, mode, false);
+    Table* t = table_of(o);
+    Entry* e = table_find(t, key);
+    return e ? found(o, key, mode, t, e) : not_own(o, key, mode);
+  }
+  OUTLINE Result by_integer(P o, Key key, u32 mode) {
+    const Description* d = &DESCRIPTIONS[TAG(o)];
+    if (!d->guarded || !d->listed) return by_key(o, key | 1, mode, false);
+    // The class has no member with such a key.
+    Table* t = d->table ? TABLE((TableRef*)(o + d->table)) : 0;
+    return table_glance(t, key | 1, [=](Entry* e) { return found(o, key, mode, t, e); }, [=] { return presence ? not_own(o, key, mode) : Result(); }, [=] { return searched(o, key, mode, t); });
+  }
+  INLINE Result by_name(P o, V name, u32 mode) {
+    if (LIKELY(is_in_image(name))) return by_key(o, name, mode, true);
+    if (Key key = index_key(name)) return by_integer(o, key, mode);
+    const Description* d = &DESCRIPTIONS[TAG(o)];
+    Table* t = V_is_ref(name) && d->table ? TABLE((TableRef*)(o + d->table)) : 0;
+    i64 n = t ? next_listed(t->entries, t->length, name) : -1;
+    return n < 0 ? by_any(o, name, mode) : found(o, name, mode, t->entries[n].value);
+  }
+};
+static V reflect_get(P o, V name, u32 mode) { return Reflect<V>::by_name(o, name, mode); }
+// Those that end in "_at" take the key of an integer.
+static V reflect_get_at(P o, Key key, u32 mode) { return Reflect<V>::by_integer(o, key, mode); }
+static B reflect_has_at(P o, Key key, B own) { return Reflect<B>::by_integer(o, key, own ? OWN : ANYWHERE); }
+static B reflect_has(P o, V name, B own) { return Reflect<B>::by_name(o, name, own ? OWN : ANYWHERE); }
 
 // Attributes that differ between the objects of a class are in a second table, where WHOLE stands for every key.
 
 #define WHOLE 2
 INLINE TableRef* attributes_ref(P o) { return (TableRef*)(o + DESCRIPTION(o)->attributes); }
+INLINE B has_attributes(P o) { return DESCRIPTION(o)->attributes && attributes_ref(o)->table; }
 static u32 listed_flags(Table* t, Key key) {
   Entry *e = table_find(t, key), *whole = table_find(t, WHOLE);
   return (e ? e->value : 0) | (whole ? whole->value | CLOSED : 0);
@@ -504,10 +578,9 @@ INLINE u32 flags_for_store(P o, Key key, const Member* m, B defines) {
   }
 }
 // These three return the flags that forbid the change, or 0.
-INLINE u32 store_key(P o, Key key, V value, B defines) {
+OUTLINE u32 store_key(P o, Key key, V value, B defines) {
   const Member* own = find_member(o, key);
-  Key guarded = DESCRIPTION(o)->guarded;
-  u32 flags = LIKELY(guarded && key != guarded) ? 0 : flags_for_store(o, key, own, defines) & (READ_ONLY | ACCESSOR | PROTO_SETTER);
+  u32 flags = flags_for_store(o, key, own, defines) & (READ_ONLY | ACCESSOR | PROTO_SETTER);
   if (UNLIKELY(flags)) {
     B is_prototype = value == 1 || (V_is_ref(value) && TAG(V_P(value)) != STRING_TAG);
     if (flags & PROTO_SETTER && !own && DESCRIPTION(o)->table && value != P_V(o)) {
@@ -521,32 +594,36 @@ INLINE u32 store_key(P o, Key key, V value, B defines) {
   else dead_code();
   return 0;
 }
-OUTLINE u32 reflect_set_any(P o, V name, V value, B defines) {
-  Key key = key_of(name);
-  u32 refused = store_key(o, key, value, defines);
-  return refused;
-}
-static u32 reflect_set(P o, V name, V value, B defines) {
+INLINE Key guarded_key(P o) {
   const Description* d = &DESCRIPTIONS[TAG(o)];
-  Key key = !d->guarded || !d->table ? 0 : index_key(name) ?: name_key(name);
-  if (!key || key == d->guarded) return reflect_set_any(o, name, value, defines);
-  if (R own = key < HEAP ? image_lookup(d->index, key) : 0) member_set(o, (Member*)R_P(own), value);
-  else table_set((TableRef*)(o + d->table), key, 0, value);
-  return 0;
+  return d->guarded ?: d->guarded_at_first && !UNTYPED(R, o + d->attributes) ? d->guarded_at_first : 0;
 }
-static u32 copy_property(P to, Key key, V value, B defines) {
-  if (UNLIKELY(DESCRIPTION(to)->attributes) && flags_of(to, key, 0) & (lookup(to, key, true, true) == HOLE ? CLOSED : READ_ONLY)) return READ_ONLY;
-  u32 refused = store_key(to, key, value, defines);
-  return refused;
+INLINE u32 store_plainly(P o, Key key, V value, B defines) {
+  const Description* d = &DESCRIPTIONS[TAG(o)];
+  if (Key guarded = guarded_key(o); !guarded || key == guarded) return store_key(o, key, value, defines);
+  if (R own = key_on_heap(key) ? 0 : image_lookup(d->index, key)) return member_set(o, (Member*)R_P(own), value), 0;
+  if (!d->table) dead_code();
+  return table_set((TableRef*)(o + d->table), key, 0, value);
+}
+OUTLINE u32 reflect_set_at(P o, Key key, V value, B defines) { return store_plainly(o, key | 1, value, defines); }
+OUTLINE u32 reflect_set_any(P o, V name, V value, B defines) { return store_plainly(o, key_of(name), value, defines); }
+static u32 reflect_set(P o, V name, V value, B defines) {
+  if (is_in_image(name) && is_own_key(V_P(name))) return store_plainly(o, name, value, defines);
+  if (Key key = index_key(name)) return reflect_set_at(o, key, value, defines);
+  return reflect_set_any(o, name, value, defines);
+}
+INLINE u32 copy_property(P to, Key key, V value, B defines) {
+  if (UNLIKELY(has_attributes(to)) && flags_of(to, key, 0) & (lookup(to, key, true, true) == HOLE ? CLOSED : READ_ONLY)) return READ_ONLY;
+  return store_plainly(to, key, value, defines);
 }
 // Fills the side table of a plain object that has none, with no searches.
 INLINE B copy_at_once(P to, P from) {
   const Description *d = DESCRIPTION(to), *source = DESCRIPTION(from);
-  if (!d->guarded || !d->table || table_of(to) || !source->guarded || !source->listed || to == from) return false;
+  if (!guarded_key(to) || !d->table || table_of(to) || !guarded_key(from) || !source->listed || to == from) return false;
   Table* given = table_of(from);
   u64 count = given ? given->length : 0;
   EACH_MEMBER(m, from) if (count++, m->flags) return false;
-  if (count < 4 || lookup(from, d->guarded, true, true) != HOLE) return false;
+  if (count < 4 || lookup(from, guarded_key(to), true, true) != HOLE) return false;
   Table* t = table_new(count + 2);
   note_store(table_ref(to)), table_ref(to)->table = P_R((P)t);
   auto add = [&, has_members = ((Member*)R_P(d->members))->key](Key key, V value) __attribute__((always_inline)) {
@@ -595,7 +672,7 @@ INLINE B plain_keys(P out, P o) {
   array_reserve(out, LEN(out) + n + (t ? t->length : 0) + 4, 4);
   P keys = DATA(out) + 4ul * LEN(out);
   copy_chunks(keys, R_P(d->listed) + 4, 4 * n);
-  EACH_ENTRY(e, t) note_store(keys + 4 * n), UNTYPED(Key, keys + 4 * n++) = e->key;
+  EACH_ENTRY(e, t) note_card(keys + 4 * n), UNTYPED(Key, keys + 4 * n++) = e->key;
   LEN(out) += n;
   return true;
 }
@@ -642,8 +719,16 @@ OUTLINE void reflect_first_key(P out, P o) {
   if ((key || !t) && UNTYPED(u32, R_P(d->listed))) key = UNTYPED(Key, R_P(d->listed) + 4);
   if (key) array_reserve(out, LEN(out) + 1, 4), note_store(DATA(out) + 4ul * LEN(out)), UNTYPED(Key, DATA(out) + 4ul * LEN(out)++) = key;
 }
-static void reflect_keys(P out, P o, u32 mode) {
+OUTLINE void list_keys(P out, P o, u32 mode) {
   if (mode & ONLY_FIRST) return reflect_first_key(out, o);
   if (mode > INHERITED || (mode && prototype_of(o)) || !plain_keys(out, o)) reflect_any_keys(out, o, mode);
   if (Table* t = table_of(o); UNLIKELY(t && t->length > 4 * LEN(out) + 64 && mode <= INHERITED && (u64)t >= HEAP)) note_store(table_ref(o)), table_ref(o)->table = P_R((P)table_grow(t));
+}
+static void reflect_keys(P out, P o, u32 mode) {
+  const Description* d = &DESCRIPTIONS[TAG(o)];
+  if (mode > INHERITED || !d->guarded || !d->listed || (d->table && UNTYPED(R, o + d->table))) return list_keys(out, o, mode);
+  // The object has the keys of its class and no others.
+  u64 count = UNTYPED(u32, R_P(d->listed)), length = LEN(out);
+  if (length + count + 4 > EXTRA(out) >> 2) return list_keys(out, o, mode);
+  copy_chunks(DATA(out) + 4 * length, R_P(d->listed) + 4, 4 * count), LEN(out) = length + count;
 }

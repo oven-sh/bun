@@ -19,7 +19,7 @@ import * as T from "./types";
 import { constantOf, isNever, type Type } from "./types";
 
 export interface Options {
-  /** Optimizations to leave out: values, stack, borrow, drops, regions, integers, patterns. */
+  /** Optimizations to leave out: values, stack, borrow, drops, regions, integers, chains, patterns. */
   without: string[];
 }
 

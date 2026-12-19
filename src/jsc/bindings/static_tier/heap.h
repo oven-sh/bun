@@ -21,6 +21,11 @@ INLINE void note_store(const void* at) {
   Card& card = ((Card*)CARDS)[(u32)(u64)at / CARD];
   card = Card((u8)card | std::rotl<u8>(1, (u64)at / 16));
 }
+// As generated code does it, which is quicker and less exact.
+INLINE void note_card(const void* at) {
+  enum class Card : u8 {};
+  ((Card*)CARDS)[(u32)(u64)at / CARD] = Card(255);
+}
 INLINE void note_stores(const void* at, u64 bytes) {
   if (!bytes) return;
   bytes <= CARD ? (note_store(at), note_store((P)at + bytes - 1)) : (void)memset((P)CARDS + (u64)at / CARD, 255, ((u64)at + bytes - 1) / CARD - (u64)at / CARD + 1);

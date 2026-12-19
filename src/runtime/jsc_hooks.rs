@@ -4984,7 +4984,7 @@ unsafe fn load_embedded_sqlite_extension(
 /// `reason`: what the loader of the system says of the copy on the disk.
 #[cold]
 fn describe_unloaded_sqlite_extension(path: &[u8], reason: &[u8]) -> bun_core::String {
-    use bun_core::fmt::s;
+    use bstr::BStr;
 
     #[cfg(unix)]
     let is_noexec = is_tmpdir_mounted_noexec();
@@ -4993,14 +4993,14 @@ fn describe_unloaded_sqlite_extension(path: &[u8], reason: &[u8]) -> bun_core::S
     let advice = match is_noexec {
         true => format!(
             ". Bun writes the libraries of an executable to {} before it loads them, and this folder is mounted noexec. Set BUN_TMPDIR or TMPDIR to another one",
-            s(Fs::RealFS::tmpdir_path())
+            BStr::new(Fs::RealFS::tmpdir_path())
         ),
         false => String::new(),
     };
     let text = format!(
         "unable to open shared library [{}]: {}{advice}",
-        s(path),
-        s(reason)
+        BStr::new(path),
+        BStr::new(reason)
     );
     bun_core::String::clone_utf8(text.as_bytes())
 }
@@ -5048,12 +5048,19 @@ fn write_embedded_sqlite_extension(
 
 /// Whether the loader of the system has a file to open at `path` as it is, which SQLite tries before it adds the suffix.
 /// The disk can have one at a source path. A name without a separator is looked for in the folders of the loader, and
-/// only Windows and macOS have the working directory among them.
+/// only Windows and macOS have the working directory among them. `LoadLibraryW` adds `.dll` to a name without a `.`, so
+/// it opens no such file.
 fn sqlite_loads_from_disk(path: &[u8]) -> bool {
+    use bun_core::strings;
+
     let separators: &[u8] = if cfg!(windows) { b"/\\" } else { b"/" };
-    let is_looked_for_here = cfg!(any(windows, target_os = "macos"))
-        || bun_core::strings::index_of_any(path, separators).is_some();
-    is_looked_for_here
+    let name_start = strings::last_index_of_any(path, separators).map(|at| at + 1);
+    let is_opened_as_it_is = if cfg!(windows) {
+        strings::contains_char(&path[name_start.unwrap_or(0)..], b'.')
+    } else {
+        cfg!(target_os = "macos") || name_start.is_some()
+    };
+    is_opened_as_it_is
         && bun_sys::stat(&bun_paths::Path::from(path))
             .is_ok_and(|found| bun_sys::is_regular_file(found.st_mode as bun_sys::Mode))
 }

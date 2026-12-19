@@ -59,5 +59,12 @@ const CASES = {
     };
     log(await new Response(init.body).text(), await new Request("http://a.test/", init).text());
   },
+  zeroInRemovedPart() {
+    try {
+      log(typeof fs.realpathSync("a\0/.."));
+    } catch (error) {
+      log(error.code);
+    }
+  },
 };
 process.argv[2] ? CASES[process.argv[2]]() : console.log(Object.keys(CASES).join());

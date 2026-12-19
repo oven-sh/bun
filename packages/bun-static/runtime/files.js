@@ -301,6 +301,8 @@ const SYNCHRONOUS_FILE_FUNCTIONS = {
   realpath: [
     (path, options) => isOnDisk(path) && options === undefined,
     given => {
+      // A ".." would take it out before the check that every call makes.
+      if (textOnly(given).includes("\0")) throwFileError(EFAULT, "lstat", textOnly(given));
       const path = `/${absoluteParts(textOnly(given)).join("/")}`;
       return $c_sys_real_path(path) ?? throwFileError($c_sys_status(-1, path, 1), "lstat", textOnly(given));
     },

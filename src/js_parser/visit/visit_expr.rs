@@ -1586,6 +1586,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         let target_was_identifier_before_visit = matches!(e_.target.data, Data::EIdentifier(..));
+        // "var module = module || {}" is for a file that also runs where `module.require` does not exist.
+        // It can check for that, so a path that is not found is left to run time.
+        let was_aliased_require =
+            p.options.bundle && p.is_module_initialized && !target_was_identifier_before_visit;
         let call = &mut *e_;
         let mut target_out = p.visit_callee(&mut call.target, &mut call.kind, UsedAs::CallTarget);
         end_substituted_optional_chain(&mut call.optional_chain, &call.target, &mut target_out);
@@ -1901,6 +1905,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         Data::EString(..) if used_as.is_initializer() => Consumer::Declaration,
                         _ => Consumer::Other,
                     },
+                    was_aliased_require,
                     loc: expr.loc,
                     ..Default::default()
                 };

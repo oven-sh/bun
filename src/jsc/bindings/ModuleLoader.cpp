@@ -548,17 +548,16 @@ static JSValue handleVirtualModuleResult(
             if (scope.exception()) [[unlikely]] {
                 return rejectOrResolve({});
             }
-            if (!exports && wasModuleMock && !fetch.typeAttribute) {
+            if (!exports && wasModuleMock) {
                 JSC::JSModuleLoader* loader = Bun::moduleLoaderOf(globalObject, scope, commonJSModule->moduleGraph());
                 RETURN_IF_EXCEPTION(scope, {});
-                bool isPatched = Bun::isESModulePatchedByMockModule(globalObject, loader, specifier->toWTFString(BunString::ZeroCopy), object);
+                bool returnsPatchedModule = Bun::requireReturnsPatchedESModule(globalObject, loader, specifier->toWTFString(BunString::ZeroCopy), object);
                 RETURN_IF_EXCEPTION(scope, {});
                 // Like import(), require() then returns the namespace object of the loaded module, not the factory's object.
-                if (isPatched)
+                if (returnsPatchedModule)
                     return jsNumber(-1);
-            }
-            if (!exports && wasModuleMock)
                 exports = exportsObject;
+            }
             if (exports) {
                 commonJSModule->setExportsObject(exports);
                 commonJSModule->hasEvaluated = true;

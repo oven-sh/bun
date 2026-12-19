@@ -465,8 +465,8 @@ JSC::JSPromise* runModuleMock(Zig::GlobalObject*, JSC::JSObject* moduleMock, con
 bool isModuleMockInUse(Zig::GlobalObject*, JSC::JSObject* moduleMock);
 // The exports, or a JSCommonJSModule that has them as `module.exports`. Null until the factory settles.
 JSC::JSObject* resultOfModuleMock(JSC::JSObject* moduleMock);
-// mock.module() has patched in place the ES module that require() of `key` gets from `loader`, which keeps the exports the factory left out.
-bool isESModulePatchedByMockModule(Zig::GlobalObject*, JSC::JSModuleLoader*, const String& key, JSC::JSObject* moduleMock);
+// mock.module() has patched in place the ES module whose namespace object require() of `key` returns without a mock. It keeps the exports the factory left out.
+bool requireReturnsPatchedESModule(Zig::GlobalObject*, JSC::JSModuleLoader*, const String& key, JSC::JSObject* moduleMock);
 // Whether `defaultValue`, from the factory's object, is the `default` of the module itself, which the factory has loaded.
 bool hasDefaultOfOriginal(Zig::GlobalObject*, JSC::JSObject* moduleMock, JSC::JSValue defaultValue);
 // The factory is an async function that is running, or that nothing has called. require() can't wait for it, and calling it

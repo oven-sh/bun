@@ -10124,7 +10124,7 @@ JSC::JSObject* resultOfModuleMock(JSC::JSObject* moduleMock)
     return mock && mock->state == Zig::JSModuleMock::State::Settled ? mock->result.get() : nullptr;
 }
 
-bool isESModulePatchedByMockModule(Zig::GlobalObject* globalObject, JSC::JSModuleLoader* loader, const String& key, JSC::JSObject* moduleMock)
+bool requireReturnsPatchedESModule(Zig::GlobalObject* globalObject, JSC::JSModuleLoader* loader, const String& key, JSC::JSObject* moduleMock)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -10132,11 +10132,11 @@ bool isESModulePatchedByMockModule(Zig::GlobalObject* globalObject, JSC::JSModul
     // jest.mock() and vi.mock() patch a module only to reach its importers: as in Jest, require() gets what the factory returned.
     if (!mock || mock->function != Zig::ModuleMockFunction::MockModule)
         return false;
-    // require() of most builtins takes another path, which returns what the factory returned, so the others do too.
-    if (Zig::isBuiltinModuleKey(key))
-        return false;
     // Until its own patch lands, a mock has the namespace object that the mock before it patched.
     if (!mock->patchedNamespace || mock->hasPendingPatch)
+        return false;
+    // Without a mock, require() of a builtin doesn't return its namespace object.
+    if (Zig::isBuiltinModuleKey(key))
         return false;
     auto* record = mock->patchedNamespace->moduleRecord();
     // require() would run the body of any other record ahead of its turn and over the patch, or throw again what it threw.

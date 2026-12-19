@@ -200,9 +200,10 @@ pub static DOTENV_NODE_OPTIONS: OnceLock<Box<[u8]>> = OnceLock::new();
 
 /// Compares like [`HashTable`] keys, which are ASCII case-insensitive on Windows.
 fn is_ipc_channel_key(key: &[u8]) -> bool {
-    const KEYS: [&[u8]; 3] = [
+    const KEYS: [&[u8]; 4] = [
         b"NODE_CHANNEL_FD",
         b"NODE_CHANNEL_SERIALIZATION_MODE",
+        b"BUN_CHANNEL_NOT_CLUSTER",
         b"BUN_CHANNEL_V8",
     ];
     KEYS.iter().any(|&k| {

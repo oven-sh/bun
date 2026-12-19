@@ -343,7 +343,8 @@ pub(crate) fn channel_ignore_one_disconnect_event_listener() {
 // HOST_EXPORT(Bun__isClusterWorkerYetToBeSetUp, c)
 pub(crate) fn is_cluster_worker_yet_to_be_set_up(global: &JSGlobalObject) -> bool {
     !should_ignore_one_disconnect_event_listener(global)
-        && bun_core::getenv_z(bun_core::zstr!("NODE_UNIQUE_ID")).is_some()
+        && bun_core::env_var::NODE_UNIQUE_ID.get_not_empty().is_some()
+        && bun_core::env_var::BUN_CHANNEL_NOT_CLUSTER.get().is_none()
 }
 
 // HOST_EXPORT(Bun__shouldIgnoreOneDisconnectEventListener, c)

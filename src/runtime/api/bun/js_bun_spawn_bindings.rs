@@ -934,6 +934,13 @@ fn spawn_maybe_sync(
                 }
                 IPC::Mode::Advanced | IPC::Mode::Json => {}
             }
+            // The variable itself stays: with it, `Bun.serve` shares its port behind a wrapper.
+            if let Some(id) = bun_core::env_var::NODE_UNIQUE_ID.get()
+                && (env_array.iter().flatten())
+                    .any(|it| it.to_cstr().to_bytes().strip_prefix(b"NODE_UNIQUE_ID=") == Some(id))
+            {
+                env_array.push(Some(CStrRef::from(c"BUN_CHANNEL_NOT_CLUSTER=1")));
+            }
         }
     }
 

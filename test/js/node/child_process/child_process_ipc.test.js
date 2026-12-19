@@ -459,3 +459,41 @@ test.concurrent.each(["", `require("cluster");`])("a cluster worker starts with 
   });
   expect(await run([`${dir}/primary.cjs`])).toEqual(["1\n2\n", "", 0]);
 });
+
+describe.each(["", `require("cluster");`])("the child of a cluster worker is no worker: %s", first => {
+  const withFork = `const child = require("child_process").fork(file).on("message", ipc).on("exit", onExit);`;
+  const withSpawn = args =>
+    `const child = Bun.spawn([process.execPath, ${args}], { cwd: __dirname, stdout: "inherit", ipc }); child.exited.then(onExit);`;
+
+  test.concurrent.each([
+    ["fork()", withFork],
+    ["Bun.spawn()", withSpawn("file")],
+    // On Windows, a package script does not get the channel.
+    ...(isWindows ? [] : [["a package script", withSpawn(`"run", "--silent", "start"`)]]),
+  ])("%s", async (_, start) => {
+    using dir = tempDir("ipc-cluster-child", {
+      "package.json": JSON.stringify({ scripts: { start: `"${bunExe()}" child.cjs` } }),
+      "primary.cjs": `
+        const cluster = require("cluster");
+        cluster.setupPrimary({ exec: __dirname + "/worker.cjs" });
+        cluster.fork();`,
+      "worker.cjs": `
+        ${first}
+        const file = __dirname + "/child.cjs";
+        const ipc = messages => messages.forEach(message => child.send(message));
+        const onExit = code => (console.log("exit " + code), process.exit());
+        process.on("disconnect", () => process.exit());
+        ${start}`,
+      "child.cjs": `
+        process.on("disconnect", () => {});
+        process.once("internalMessage", () => {
+          process.once("message", message => {
+            console.log([message, ...Object.keys(process.env).filter(name => name.startsWith("BUN_CHANNEL"))].join());
+          });
+          process.channel.unrefCounted();
+        });
+        process.send(["waiting", { cmd: "NODE_MARKER" }]);`,
+    });
+    expect(await run([`${dir}/primary.cjs`])).toEqual(["waiting\nexit 0\n", "", 0]);
+  });
+});

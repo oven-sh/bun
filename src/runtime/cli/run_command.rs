@@ -416,6 +416,9 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             if let Some(v8) = bun_core::env_var::BUN_CHANNEL_V8.get() {
                 env.map.put(b"BUN_CHANNEL_V8", v8);
             }
+            if let Some(value) = bun_core::env_var::BUN_CHANNEL_NOT_CLUSTER.get() {
+                env.map.put(b"BUN_CHANNEL_NOT_CLUSTER", value);
+            }
         }
 
         // TODO: remember to free this when we add --filter or --concurrent

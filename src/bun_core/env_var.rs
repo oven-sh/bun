@@ -265,8 +265,9 @@ fn is_unsafe_variable_name(name: &[u8]) -> bool {
         SWC_BINARY_PATH SYSTEM_WGETRC TAR_OPTIONS TCLLIBPATH TCL_LIBRARY TEMP TERMCAP TERMPATH \
         TEXINPUTS TK_LIBRARY TMP TMPDIR TURBO_BINARY_PATH TZDIR VALKEY_URL VIRTUAL_ENV VISUAL \
         WGETRC ZDOTDIR ZIPOPT";
-    // `fork()` and `node:cluster` tell a child about its parent with four of these. `main` has checked who the parent is.
-    const KEPT: [&[u8]; 10] = [
+    // `fork()` and `node:cluster` tell a child about its parent with five of these. `main` has checked who the parent is.
+    const KEPT: [&[u8]; 11] = [
+        b"BUN_CHANNEL_NOT_CLUSTER",
         b"BUN_CHANNEL_V8",
         b"BUN_DEBUG_QUIET_LOGS",
         b"BUN_ENV",
@@ -499,6 +500,8 @@ new!(pub LOCALDOMAIN: string, "LOCALDOMAIN", {});
 // `MIMALLOC_VERBOSE`, documented here: https://microsoft.github.io/mimalloc/environment.html
 new!(pub MI_VERBOSE: boolean, "MI_VERBOSE", { default: false });
 new!(pub NO_COLOR: boolean, "NO_COLOR", { default: false });
+// Set by `Bun.spawn`: NODE_UNIQUE_ID is the parent's own, and the channel does not lead to a cluster primary.
+new!(pub BUN_CHANNEL_NOT_CLUSTER: string, "BUN_CHANNEL_NOT_CLUSTER", {});
 // Set by `node:child_process`: NODE_CHANNEL_SERIALIZATION_MODE=advanced means what it means to Node.js. "2": both ends are Bun.
 new!(pub BUN_CHANNEL_V8: string, "BUN_CHANNEL_V8", {});
 new!(pub NODE_CHANNEL_FD: string, "NODE_CHANNEL_FD", {});
@@ -506,6 +509,7 @@ new!(pub NODE_CHANNEL_SERIALIZATION_MODE: string, "NODE_CHANNEL_SERIALIZATION_MO
 // A string, not a boolean: node suppresses warnings only when the value is
 // exactly "1" (lib/internal/process/pre_execution.js).
 new!(pub NODE_NO_WARNINGS: string, "NODE_NO_WARNINGS", {});
+new!(pub NODE_UNIQUE_ID: string, "NODE_UNIQUE_ID", {});
 new!(pub NODE_V8_COVERAGE: string, "NODE_V8_COVERAGE", {});
 new!(pub NODE_COMPILE_CACHE: string, "NODE_COMPILE_CACHE", {});
 new!(pub NODE_COMPILE_CACHE_PORTABLE: string, "NODE_COMPILE_CACHE_PORTABLE", {});

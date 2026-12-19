@@ -68,7 +68,7 @@ static bool call(JSGlobalObject* globalObject, JSValue timerObject, JSValue call
         // Made for every call, which zeroes what an earlier timer left in it. Those words would keep its arguments alive.
         MarkedArgumentBuffer args;
         if (auto* butterfly = dynamicDowncast<JSCellButterfly>(argumentsValue)) {
-            //  If it's a JSCellButterfly, there is more than 1 argument.
+            //  If it's a JSCellButterfly, it holds the arguments.
             unsigned length = butterfly->length();
             args.ensureCapacity(length);
             for (unsigned i = 0; i < length; ++i) {

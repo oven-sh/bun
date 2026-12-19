@@ -22,6 +22,18 @@ for (const fn of [setTimeout, setInterval]) {
   });
 }
 
+it.each([
+  ["setTimeout", (callback, args) => setTimeout(callback, 1, ...args)],
+  ["setInterval", (callback, args) => setInterval(callback, 1, ...args)],
+  ["setImmediate", (callback, args) => setImmediate(callback, ...args)],
+])("%s passes undefined arguments on", async (_, schedule) => {
+  for (const args of [[], [undefined], [undefined, undefined]]) {
+    const { promise, resolve } = Promise.withResolvers<unknown[]>();
+    using timer = schedule((...received) => resolve(received), args);
+    expect(await promise).toStrictEqual(args);
+  }
+});
+
 it("node.js util.promisify(setTimeout) works", async () => {
   const setTimeout = promisify(globalThis.setTimeout);
   await setTimeout(1);

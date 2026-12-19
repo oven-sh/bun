@@ -1362,13 +1362,15 @@ impl<'a> Resolver<'a> {
             _ => options::ExtOrder::DefaultDefault,
         };
 
-        if FeatureFlags::TRACING {
+        // `elapsed` is only printed at this level.
+        let is_timed = FeatureFlags::TRACING && this.log.level.get().at_least(bun_ast::Level::Info);
+        if is_timed {
             this.timer.reset();
         }
 
         // The tracing-elapsed accumulation fires on EVERY return path.
         let mut traced = scopeguard::guard(this, |this| {
-            if FeatureFlags::TRACING {
+            if is_timed {
                 this.elapsed += this.timer.read();
             }
         });

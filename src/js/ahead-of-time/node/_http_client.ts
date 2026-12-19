@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_client.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 bca4e8811f75a068786bd62d74ab3e29120390b05a2e0cb9267f25d6135f409e.
+// Written against that file with the SHA-256 3dd27c4e1759471ce624e0f9b6bf66b8e5c5b268651700d5f223ea7eef8e8ba9.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_client"
@@ -1052,6 +1052,8 @@ function parserOnIncomingClient(this: $Node.HTTPParser, res: $Node.IncomingMessa
 // client
 function responseKeepAlive(req: $Node.ClientRequest) {
   const socket = req.socket!;
+  // Its listeners still have to report the error and close the request.
+  if (socket.errored) return;
 
   $debug("AGENT socket keep-alive");
   if (req.timeoutCb) {

@@ -1431,6 +1431,33 @@ int posix_fadvise(int fd, off_t offset, off_t len, int advice) {
     });
   });
 
+  describe.each([
+    ["Blob", () => new Blob([])],
+    ["Response", () => new Response("")],
+    ["array", () => []],
+  ])("an empty %s", (_, empty) => {
+    it("creates a file that is named without a directory", async () => {
+      using dir = tempDir("write-empty-bare-name", {});
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "-p", `await Bun.write("empty.txt", (${empty})())`],
+        env: bunEnv,
+        cwd: String(dir),
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, stderr, exitCode }).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
+      expect(fs.readFileSync(join(String(dir), "empty.txt"), "utf8")).toBe("");
+    });
+
+    it("creates a file but no directory with { createPath: false }", async () => {
+      using dir = tempDir("write-empty-no-create-path", {});
+      const write = name => Bun.write(join(String(dir), name), empty(), { createPath: false });
+      expect(await write("empty.txt")).toBe(0);
+      await expect(write("missing/empty.txt")).rejects.toMatchObject({ code: "ENOENT" });
+      expect(fs.readdirSync(String(dir))).toEqual(["empty.txt"]);
+    });
+  });
+
   test("timed output should work", async () => {
     const producer_file = path.join(import.meta.dir, "timed-stderr-output.js");
 

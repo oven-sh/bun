@@ -1880,17 +1880,21 @@ describe("bundler", () => {
       const entry = `
         import a from "./a.lang?raw";
         import b from "./a.lang" with { type: "text" };
-        import c from "./b.lang?raw";
-        done([a, b, c, import.meta.glob("./a.lang", { query: "?raw", import: "default", eager: true })])`;
+        import c from "./a.lang?raw" with { type: "text" };
+        import d from "./b.lang?raw";
+        import e from "./c.lang?raw";
+        done([a, b, c, d, e, import.meta.glob("./a.lang", { query: "?raw", import: "default", eager: true })])`;
       const resolved: unknown[] = [];
       const loaded: unknown[] = [];
-      const files = { "entry.js": entry, "a.lang": `text of a`, "b.lang": `text of b` };
+      const files = { "entry.js": entry, "a.lang": `text of a`, "b.lang": `text of b`, "c.lang": `text of c` };
       const { code, logs } = await build(files, build => {
         build.onResolve({ filter: /\.lang/ }, args => void resolved.push([args.path, args.with]));
         build.onLoad({ filter: /a\.lang$/ }, args => {
           loaded.push([path.basename(args.path), args.suffix, args.with]);
           return { contents: `compiled a`, loader: "text" };
         });
+        // As for the import with the attribute, the loader that a callback returns wins.
+        build.onLoad({ filter: /c\.lang$/ }, () => ({ contents: `export default ["compiled c"]`, loader: "js" }));
       });
       expect(logs).toEqual([]);
       expect(resolved).toContainEqual(["./a.lang?raw", {}]);
@@ -1898,7 +1902,9 @@ describe("bundler", () => {
       expect(await new Promise(done => new Function("done", code!)(done))).toEqual([
         "compiled a",
         "compiled a",
+        "compiled a",
         "text of b",
+        ["compiled c"],
         { "./a.lang": "compiled a" },
       ]);
     });
@@ -2309,29 +2315,30 @@ describe("bundler", () => {
         expect(await build(files, resolveEverything, config)).toEqual(expected);
       });
 
-      test("a ?raw path is the file, and the answer has no loader", async () => {
+      test("does not resolve a ?raw path, because the answer has no loader", async () => {
         const files = { "entry.js": `import a from "./a.json?raw"; done(a)`, "a.json": `{"a":1}` };
         const answers: Record<string, unknown> = {};
-        const run = async (setup: (build: Bun.PluginBuilder, root: string) => void) => {
-          const { code, logs } = await build(files, setup);
-          return { logs, value: code && (await new Promise(done => new Function("done", code)(done))) };
-        };
         const resolves = (build: Bun.PluginBuilder, root: string) =>
           build.onLoad({ filter: /entry\.js$/ }, async () => {
             for (const specifier of ["./a.json?raw", "./a.json?v=1&raw", "./a.json?v=1", "./a.json?url"]) {
-              const { path: file, suffix } = await build.resolve(specifier, { kind, resolveDir: root });
-              answers[specifier] = [path.basename(file), suffix];
+              const { path: file, suffix, errors } = await build.resolve(specifier, { kind, resolveDir: root });
+              answers[specifier] = [path.basename(file), suffix, errors.map(error => error.text)];
             }
           });
-        expect(await run(resolves)).toEqual({ logs: [], value: `{"a":1}` });
+        const { code, logs } = await build(files, resolves);
+        expect(logs).toEqual([]);
+        expect(await new Promise(done => new Function("done", code!)(done))).toBe(`{"a":1}`);
         expect(answers).toEqual({
-          "./a.json?raw": ["a.json", ""],
-          "./a.json?v=1&raw": ["a.json", ""],
-          "./a.json?v=1": ["a.json", "?v=1"],
-          "./a.json?url": ["", ""],
+          "./a.json?raw": ["", "", [`Could not resolve: "./a.json?raw"`]],
+          "./a.json?v=1&raw": ["", "", [`Could not resolve: "./a.json?v=1&raw"`]],
+          "./a.json?v=1": ["a.json", "?v=1", []],
+          "./a.json?url": ["", "", [`Could not resolve: "./a.json?url"`]],
         });
-        // Only the import has the suffix. An onResolve callback that returns the answer names the file.
-        expect(await run(resolveEverything)).toEqual({ logs: [], value: { a: 1 } });
+        // A callback that returned the path of the file would get the data and not the text.
+        expect(await build(files, resolveEverything)).toMatchObject({
+          success: false,
+          logs: [expect.stringContaining(`Could not resolve: "./a.json?raw"`)],
+        });
       });
 
       test("a disabled file has no exports, whichever name is imported", async () => {

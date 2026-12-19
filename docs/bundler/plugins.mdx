@@ -420,6 +420,8 @@ Only a `type` that names another loader makes a second module of a file. Its oth
 
 In the development server and with `--aot`, `onLoad` runs once for the file. If its imports have different attributes, `onLoad` can get those of any of them.
 
+An import of `./icon.svg?raw` is the import of `./icon.svg` with `{ type: "text" }`. An `onResolve` callback gets the path as written and no `type`. An `onLoad` callback gets the path of the file, an empty `suffix`, and `"text"` as `args.with.type`. If it returns another loader, that loader wins. `build.resolve()` reports an error for such a path, because its result has no loader.
+
 ### resolve
 
 `build.resolve(path, options)` resolves a path as the build would: with the `onResolve` callbacks first, then with Bun's resolver and the build's options. Call it while an `onResolve` or `onLoad` callback is running.
@@ -431,8 +433,6 @@ build.onResolve({ filter: /^react$/ }, async ({ kind, importer, resolveDir }) =>
   return { path: result.path, sideEffects: result.sideEffects };
 });
 ```
-
-The result has no loader. For `./icon.svg?raw` it is the path of the file, so an `onResolve` callback that returns it gets the file and not its text.
 
 The options are the arguments of an `onResolve` callback, and `kind` is required. If an `onResolve` callback returns no `namespace`, its path is a file, whichever `namespace` you pass. If your own filter matches `path`, pass `pluginData` so that the callback can tell the nested call apart.
 

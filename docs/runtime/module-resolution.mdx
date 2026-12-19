@@ -388,7 +388,9 @@ import ResizeWorker from "./resize.ts?worker";
 const worker = new ResizeWorker({ name: "resize" });
 ```
 
-These work in `bun run` and `bun test`. In `bun build`, `?raw` is the same module as `with { type: "text" }`, and the other suffixes are errors. `bun build` ignores any other `?query` or `#hash` to find the file, and bundles one copy of the module for each. The development server has one module for each file, so it reports an error for every suffix of the table and for a `#hash`.
+These work in `bun run` and `bun test`. In `bun build`, `?raw` is the same module as `with { type: "text" }`, unless the import has a `type` that names another loader. The other suffixes of the table are errors there. `bun build` ignores any other `?query` or `#hash` to find the file, and bundles one copy of the module for each.
+
+The development server reports an error for every suffix of the table. It has one module for each file, so it also reports an error for a `#hash`. [Ahead-of-time compilation](/compiler/compatibility#not-supported) reports an error for `?raw` too.
 
 ---
 

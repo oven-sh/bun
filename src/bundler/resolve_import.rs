@@ -154,28 +154,49 @@ pub(crate) enum SuffixInBundle {
 }
 
 impl SuffixInBundle {
-    /// `importer` is `None` for `build.resolve()`, which has no import to put a `type` attribute on.
+    /// `importer` is the loader of the importing file and its import. `build.resolve()` has none.
     pub(crate) fn of(
         options: &BundleOptions,
         path: &fs::Path,
         suffix: &[u8],
         importer: Option<(Loader, &ImportRecord)>,
     ) -> Self {
-        let Some(meaning) = ImportSuffix::find(suffix, path.loader(&options.loaders)) else {
+        let by_extension = path.loader(&options.loaders);
+        let Some(meaning) = ImportSuffix::find(suffix, by_extension) else {
             return Self::Opaque;
         };
-        // The dev server has one module for each file, whatever loader an import asks for.
-        // A page runs its `<script src>`, so a suffix there cannot ask for the text.
-        if !matches!(meaning, ImportSuffix::Raw)
-            || options.has_dev_server
-            || importer.is_some_and(|(loader, _)| loader == Loader::Html)
+        let loader = match meaning {
+            // `?inline` on a style sheet is `Raw` too. Vite gives the processed style sheet for it.
+            ImportSuffix::Raw if strings::split(&suffix[1..], b"&").any(|it| it == b"raw") => {
+                Loader::Text
+            }
+            ImportSuffix::Raw
+            | ImportSuffix::Url
+            | ImportSuffix::Inline
+            | ImportSuffix::Init
+            | ImportSuffix::Worker(_) => return Self::Refused,
+        };
+        if options.has_dev_server
+            // The import of a copied file stays in the output, where only Bun reads its `type`.
+            || by_extension == Some(Loader::Copy)
         {
             return Self::Refused;
         }
-        // As in `bun run`, a `type` attribute that names a loader wins.
-        match importer.is_some_and(|(_, record)| record.attributes.loader().is_some()) {
-            true => Self::Opaque,
-            false => Self::Loader(meaning.loader()),
+        let Some((importer, record)) = importer else {
+            return Self::Loader(loader);
+        };
+        // A page runs its `<script src>`.
+        if importer == Loader::Html {
+            return Self::Refused;
+        }
+        let Some(written) = record.attributes.find(b"type") else {
+            return Self::Loader(loader);
+        };
+        match Loader::from_type_attribute(written.value) {
+            Some(it) if it == loader => Self::Loader(loader),
+            // As in `bun run`, a `type` attribute that names another loader wins.
+            Some(_) => Self::Opaque,
+            None => Self::Refused,
         }
     }
 }
@@ -206,7 +227,8 @@ fn resolve_without_suffix<'a>(
     }
     match SuffixInBundle::of(options, path, suffix, Some((importer, record))) {
         SuffixInBundle::Refused => return None,
-        SuffixInBundle::Loader(loader) => {
+        // What `onLoad` callbacks and the check of conflicting attributes read is the attribute.
+        SuffixInBundle::Loader(loader) if record.attributes.find(b"type").is_none() => {
             let loc = record.range.loc;
             let written = record.attributes.entries;
             let type_attribute = ImportAttribute {
@@ -219,6 +241,7 @@ fn resolve_without_suffix<'a>(
             entries[..written.len()].copy_from_slice(written);
             record.set_attributes(ImportAttributes { entries });
         }
+        SuffixInBundle::Loader(_) => {}
         // The modules of the dev server, pages and style sheets are known by their path alone.
         SuffixInBundle::Opaque if options.has_dev_server => {
             if strings::contains_char(suffix, b'#') {

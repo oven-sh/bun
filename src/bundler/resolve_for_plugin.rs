@@ -65,14 +65,13 @@ impl BundleV2<'_> {
                 None => split_suffix(specifier)?,
             };
             let mut answer = resolve(path).filter(|answer| *answer.namespace == *b"file")?;
+            answer.suffix = suffix.into();
             let path = bun_paths::fs::Path::init(&answer.path);
             match SuffixInBundle::of(&transpiler.options, &path, suffix, None) {
-                SuffixInBundle::Opaque => answer.suffix = suffix.into(),
-                // The answer has no loader. The module that the build makes has no suffix.
-                SuffixInBundle::Loader(_) => {}
-                SuffixInBundle::Refused => return None,
+                SuffixInBundle::Opaque => Some(answer),
+                // The answer has no loader: an `onResolve` callback that returned it would get the file by its extension.
+                SuffixInBundle::Loader(_) | SuffixInBundle::Refused => None,
             }
-            Some(answer)
         })
     }
 }

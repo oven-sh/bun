@@ -170,8 +170,15 @@ Bun.serve({
   async onBodyError() {},
 });
 
+// The return value is ignored, so a callback that returns one is accepted.
+declare const bodyErrors: Bun.ErrorLike[];
 Bun.serve({
   fetch: () => new Response(),
-  // @ts-expect-error onBodyError cannot answer the request
-  onBodyError: () => new Response(),
+  onBodyError: error => bodyErrors.push(error),
+});
+
+Bun.serve({
+  fetch: () => new Response(),
+  // @ts-expect-error onBodyError is a function
+  onBodyError: "log",
 });

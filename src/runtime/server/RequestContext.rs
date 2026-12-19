@@ -2638,24 +2638,29 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
     #[cold]
     #[inline(never)]
     fn fail_committed_body(&self, err: JSValue, response: CommittedResponse) {
+        let reported = !err.is_empty_or_undefined_or_null();
         // HTTP/1 only: the sink already fully ended the response, so `resp`
         // can no longer be dereferenced (see `end_already_responded_stream`).
+        // Detach it before the report runs script, which can reach it through
+        // the request (`server.requestIP()`, `server.timeout()`).
         // H2/H3 keep the end_stream() path: their `resp` is still alive here
         // and its still-armed onAborted must be disarmed.
-        let ended = !MUX && response == CommittedResponse::EndedBySink;
-        if !err.is_empty_or_undefined_or_null() {
+        if !MUX && response == CommittedResponse::EndedBySink {
+            self.end_already_responded_stream();
+            if reported {
+                self.report_committed_body_error(err, false);
+            }
+            return;
+        }
+        if reported {
             if self.report_committed_body_error(err, response == CommittedResponse::Open) {
                 return;
             }
             // The report ran script (`onBodyError`, or a getter of `err` under
             // the printer), which can abort this request or stop the server.
-            if !ended && self.is_aborted_or_ended() {
+            if self.is_aborted_or_ended() {
                 return;
             }
-        }
-        if ended {
-            self.end_already_responded_stream();
-            return;
         }
         self.close_incomplete_stream();
     }
@@ -3914,12 +3919,13 @@ enum CommittedResponse {
     EndedBySink,
 }
 
-/// Calls the server's `onBodyError` with `err`. `false`: the hook failed (it
-/// threw, or returned a rejected promise), that failure is printed, and the
-/// caller still has to report `err`. A hook that returns a pending promise has
-/// taken `err`; if the promise rejects, the reaction prints the reason and
-/// then `unreported` (`err`, or `undefined` when the caller prints `err`
-/// regardless).
+/// Calls the server's `onBodyError` with `err`. `false`: nothing took `err`
+/// and the caller still has to report it. That is a hook that failed (it
+/// threw, or returned a rejected promise: the failure is reported like one of
+/// `error()`), or a hook that belongs to script that no longer runs. A hook
+/// that returns a pending promise has taken `err`; if the promise rejects, the
+/// reaction reports the reason and then prints `unreported` (`err`, or
+/// `undefined` when the caller prints `err` regardless).
 ///
 /// No microtask checkpoint on the way out: a proxied `fetch()` body arrives
 /// here under `FetchTasklet`'s progress lock, and the task that holds it
@@ -3949,17 +3955,18 @@ fn offer_body_error(
             if thrown.is_termination_exception() {
                 return true;
             }
-            vm.run_error_handler(thrown, None);
+            report_unhandled_error(vm, global, thrown);
             return false;
         }
     };
     let Some(promise) = result.as_any_promise() else {
-        return true;
+        // `call` does not run a hook of a disposed `Bun.ModuleGraph` or of a retired test realm.
+        return !(result.is_undefined() && hook.call_may_have_been_dropped(global));
     };
     match promise.unwrap(global.vm(), jsc::PromiseUnwrapMode::MarkHandled) {
         jsc::PromiseResult::Fulfilled(_) => true,
         jsc::PromiseResult::Rejected(reason) => {
-            vm.run_error_handler(reason, None);
+            report_unhandled_error(vm, global, reason);
             false
         }
         jsc::PromiseResult::Pending => {
@@ -3975,16 +3982,17 @@ fn offer_body_error(
 
 pub(crate) fn on_body_error_hook_fulfilled(_: &mut JsScope<'_>, _: JsLocal<'_>, _: JsLocal<'_>) {}
 
-/// An `onBodyError` that fails after it returned is reported like one that throws: its error is
-/// printed, then the body error it had taken. Left alone, the rejection would be an
-/// `unhandledRejection`, which by default ends the process.
+/// An `onBodyError` that fails after it returned is reported like one that throws: its error as
+/// one no `error()` handled, then the body error it had taken. Left alone, the rejection would be
+/// an `unhandledRejection`, which by default ends the process.
 pub(crate) fn on_body_error_hook_rejected(
     cx: &mut JsScope<'_>,
     reason: JsLocal<'_>,
     unreported: JsLocal<'_>,
 ) {
-    let vm = cx.global().bun_vm();
-    vm.run_error_handler(reason.to_js(), None);
+    let global = cx.global();
+    let vm = global.bun_vm();
+    report_unhandled_error(vm, global, reason.to_js());
     let unreported = unreported.to_js();
     if !unreported.is_empty_or_undefined_or_null() {
         vm.run_error_handler(unreported, None);

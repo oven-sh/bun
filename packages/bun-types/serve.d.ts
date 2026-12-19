@@ -947,7 +947,8 @@ declare module "bun" {
        * Without this handler, Bun prints the error to stderr. With it, Bun
        * prints nothing and the handler owns the report. The return value is
        * ignored. If the handler throws, or returns a promise that rejects, Bun
-       * prints that error and then the body error.
+       * reports that error like an error that no `error` handler handled, and
+       * then prints the body error. The server keeps running.
        *
        * Not called when the client aborts the request, when the body fails
        * with `undefined` or `null`, or for a `Bun.file()` body.
@@ -960,7 +961,7 @@ declare module "bun" {
        * }
        * ```
        */
-      onBodyError?: ((this: Server<WebSocketData>, error: ErrorLike) => void | Promise<void>) | undefined;
+      onBodyError?: ((this: Server<WebSocketData>, error: ErrorLike) => void) | undefined;
 
       /**
        * Uniquely identify a server instance with an ID

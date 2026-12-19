@@ -17,7 +17,7 @@
 // the same contract for the non-ReadableStream path, which also dropped the
 // producer's error without reporting it.
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, tls } from "harness";
+import { bunEnv, bunExe, isASAN, tempDir, tls } from "harness";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { join } from "node:path";
 
@@ -560,11 +560,13 @@ describe("onBodyError", () => {
   });
 
   // A callback that fails must not lose the body error, and must not take the
-  // server down: its own error is printed and then the body error, and neither
-  // is an unhandledRejection. It fails synchronously, with a promise that is
-  // already rejected, or with one that rejects after the callback returned.
+  // server down. Its own error is reported like one that error() throws: it
+  // is printed, it is not an unhandledRejection, and the exit code is 1 once
+  // the process ends. The body error is printed after it. The callback fails
+  // synchronously, with a promise that is already rejected, or with one that
+  // rejects after the callback returned.
   test.concurrent.each(["throw", "reject", "reject-later"])(
-    "a callback that fails (%s) is printed with the body error and the server keeps serving",
+    "a callback that fails (%s) is reported with the body error and the server keeps serving",
     async failure => {
       const { stdout, stderr, exitCode } = await runFixture("mid-stream-reject", `on-body-error=${failure}`);
       expect({ result: JSON.parse(stdout), reports: stderr.match(/^error: .*$/gm), exitCode }).toEqual({
@@ -578,10 +580,41 @@ describe("onBodyError", () => {
           bodyErrors: [{ error: "boom", thisIsServer: true }],
         },
         reports: ["error: hook failed", "error: boom"],
-        exitCode: 0,
+        exitCode: 1,
       });
     },
   );
+
+  // So an assertion inside the callback counts in a test run, as one inside
+  // error() does.
+  test.concurrent("a failed expect() in the callback fails the test that is running", async () => {
+    using dir = tempDir("on-body-error-in-test", {
+      "hook.test.ts": `
+        import { expect, test } from "bun:test";
+        test("a body fails", async () => {
+          using server = Bun.serve({
+            port: 0,
+            fetch: () => new Response(new ReadableStream({ pull() { throw new Error("boom"); } })),
+            onBodyError(error) {
+              expect(error.message).toBe("not boom");
+            },
+          });
+          await fetch(server.url).then(res => res.text(), () => {});
+        });
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "test", "hook.test.ts"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(stderr).toContain('Expected: "not boom"');
+    expect(stderr).toContain("1 fail");
+    expect(exitCode).toBe(1);
+  });
 
   // Under a dev server the error page has already printed the body error when
   // the callback rejects.
@@ -597,7 +630,7 @@ describe("onBodyError", () => {
       unhandled: 0,
       bodyErrors: [{ error: "boom", thisIsServer: true }],
       reports: ["error: boom", "error: hook failed"],
-      exitCode: 0,
+      exitCode: 1,
     });
   });
 
@@ -658,13 +691,13 @@ describe("onBodyError", () => {
   test("reload() installs or replaces the callback, and keeps it when the new options have none", async () => {
     const calls: string[] = [];
     using server = Bun.serve({ port: 0, fetch: failingBody });
-    server.reload({ fetch: failingBody, onBodyError: error => void calls.push(`first: ${error.message}`) });
+    server.reload({ fetch: failingBody, onBodyError: error => calls.push(`first: ${error.message}`) });
     // The server object is the only root of the callback.
     Bun.gc(true);
     await failedRequest(server);
     server.reload({ fetch: failingBody });
     await failedRequest(server);
-    server.reload({ fetch: failingBody, onBodyError: error => void calls.push(`second: ${error.message}`) });
+    server.reload({ fetch: failingBody, onBodyError: error => calls.push(`second: ${error.message}`) });
     await failedRequest(server);
     expect(calls).toEqual(["first: boom", "first: boom", "second: boom"]);
   });
@@ -696,7 +729,7 @@ describe("onBodyError", () => {
           }),
         );
       },
-      onBodyError: error => void received.push(error.message),
+      onBodyError: error => received.push(error.message),
     });
     const request = (path: string) =>
       fetch(`https://localhost:${server.port}${path}`, {

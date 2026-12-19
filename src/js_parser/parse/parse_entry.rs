@@ -234,6 +234,7 @@ impl Options<'_, '_> {
                 dead_code_elimination: f.dead_code_elimination,
                 set_breakpoint_on_first_line: f.set_breakpoint_on_first_line,
                 trim_unused_imports: f.trim_unused_imports,
+                verbatim_module_syntax: f.verbatim_module_syntax,
                 auto_polyfill_require: f.auto_polyfill_require,
                 dont_bundle_twice: f.dont_bundle_twice,
                 code_coverage: f.code_coverage,
@@ -310,6 +311,7 @@ impl Options<'_, '_> {
 
     pub fn apply_ts_config(&mut self, config: bun_options_types::tsconfig::TSConfig) {
         self.use_define_for_class_fields = config.use_define_for_class_fields != Some(false);
+        self.features.verbatim_module_syntax = config.verbatim_module_syntax == Some(true);
         self.features.emit_decorator_metadata = config.emit_decorator_metadata == Some(true);
         // "emitDecoratorMetadata" is only for experimental decorators, so it implies them.
         self.features.standard_decorators = !self.ts

@@ -320,7 +320,8 @@ impl<'a> ImportScanner<'a> {
                             || (!keep_unused_imports
                                 && is_typescript_enabled
                                 && found_imports
-                                && is_unused_in_typescript)
+                                && is_unused_in_typescript
+                                && !p.options.features.verbatim_module_syntax)
                             || (!is_typescript_enabled
                                 && p.options.features.trim_unused_imports
                                 && found_imports

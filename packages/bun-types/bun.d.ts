@@ -3080,6 +3080,8 @@ declare module "bun" {
       emitDecoratorMetadata?: boolean;
       useDefineForClassFields?: boolean;
       importsNotUsedAsValues?: "remove" | "preserve" | "error";
+      /** `Bun.build` keeps an unused import for its side effects. `Bun.Transpiler` ignores this. */
+      verbatimModuleSyntax?: boolean;
       /** moduleSuffixes is not supported yet */
       moduleSuffixes?: any;
     };

@@ -225,6 +225,9 @@ pub mod Runtime {
 
         pub trim_unused_imports: bool,
 
+        /// `import { unused } from "a"` becomes `import "a"`, in place of nothing.
+        pub verbatim_module_syntax: bool,
+
         /// Allow runtime usage of require(), converting `require` into `__require`
         pub auto_polyfill_require: bool,
 
@@ -321,6 +324,7 @@ pub mod Runtime {
                 dead_code_elimination: true,
                 set_breakpoint_on_first_line: false,
                 trim_unused_imports: false,
+                verbatim_module_syntax: false,
                 auto_polyfill_require: false,
                 dont_bundle_twice: false,
                 code_coverage: false,

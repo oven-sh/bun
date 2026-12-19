@@ -53,6 +53,8 @@ Same as the `js` loader, but JSX syntax is supported. By default, Bun down-conve
 
 Strips out all TypeScript syntax, then behaves identically to the `js` loader. The loader does not check types. Use [`bun check`](/runtime/check) to type check your project.
 
+An import whose names are unused, or only used as types, is removed. With [`verbatimModuleSyntax`](https://www.typescriptlang.org/tsconfig/#verbatimModuleSyntax) in `tsconfig.json`, the bundler keeps it for its side effects, unless every name is marked `type` or the importing file is in `node_modules`. `bun run` and ahead-of-time compiled executables remove it either way.
+
 ---
 
 ### `tsx`

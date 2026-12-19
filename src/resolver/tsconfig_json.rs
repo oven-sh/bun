@@ -191,6 +191,7 @@ pub struct TSConfigJSON {
     pub(crate) jsx_files: Vec<(Box<[u8]>, JsxFieldSet)>,
 
     pub(crate) preserve_imports_not_used_as_values: Option<bool>,
+    pub(crate) verbatim_module_syntax: Option<bool>,
 
     pub emit_decorator_metadata: Option<bool>,
     pub experimental_decorators: Option<bool>,
@@ -217,6 +218,7 @@ impl Default for TSConfigJSON {
             jsx_flags: JsxFieldSet::empty(),
             jsx_files: Vec::new(),
             preserve_imports_not_used_as_values: Some(false),
+            verbatim_module_syntax: None,
             emit_decorator_metadata: None,
             experimental_decorators: None,
             use_define_for_class_fields: None,
@@ -237,6 +239,7 @@ impl PartialEq for TSConfigJSON {
             jsx_flags,
             jsx_files,
             preserve_imports_not_used_as_values,
+            verbatim_module_syntax,
             emit_decorator_metadata,
             experimental_decorators,
             use_define_for_class_fields,
@@ -252,6 +255,7 @@ impl PartialEq for TSConfigJSON {
             && *jsx_flags == other.jsx_flags
             && *jsx_files == other.jsx_files
             && *preserve_imports_not_used_as_values == other.preserve_imports_not_used_as_values
+            && *verbatim_module_syntax == other.verbatim_module_syntax
             && *emit_decorator_metadata == other.emit_decorator_metadata
             && *experimental_decorators == other.experimental_decorators
             && *use_define_for_class_fields == other.use_define_for_class_fields
@@ -370,7 +374,14 @@ impl TSConfigJSON {
             emit_decorator_metadata: Some(self.emit_decorator_metadata == Some(true)),
             experimental_decorators: self.experimental_decorators,
             use_define_for_class_fields: self.use_define_for_class_fields,
+            verbatim_module_syntax: None,
         }
+    }
+
+    /// An installed package is not written for the project's option, and a declaration file imports only types.
+    pub fn verbatim_module_syntax_for(&self, path: &crate::fs::Path<'_>) -> Option<bool> {
+        (self.verbatim_module_syntax)
+            .filter(|_| !path.is_node_module() && !bun_paths::stem(path.text).ends_with(b".d"))
     }
 
     pub fn merge_jsx(&self, current: options::jsx::Pragma) -> options::jsx::Pragma {
@@ -552,6 +563,7 @@ impl TSConfigJSON {
             let mut jsx_v: Option<&bun_ast::E::JsonValue> = None;
             let mut jsx_import_source_v: Option<&bun_ast::E::JsonValue> = None;
             let mut imports_not_used_v: Option<(&bun_ast::E::JsonValue, bun_ast::Loc)> = None;
+            let mut verbatim_module_syntax_v: Option<&bun_ast::E::JsonValue> = None;
             let mut module_suffixes_v: Option<(&bun_ast::E::JsonValue, bun_ast::Loc)> = None;
             let mut paths_v: Option<&bun_ast::E::JsonValue> = None;
 
@@ -582,6 +594,9 @@ impl TSConfigJSON {
                         }
                         b"importsNotUsedAsValues" if imports_not_used_v.is_none() => {
                             imports_not_used_v = Some((value, loc))
+                        }
+                        b"verbatimModuleSyntax" if verbatim_module_syntax_v.is_none() => {
+                            verbatim_module_syntax_v = Some(value)
                         }
                         b"moduleSuffixes" if module_suffixes_v.is_none() => {
                             module_suffixes_v = Some((value, loc))
@@ -697,6 +712,11 @@ impl TSConfigJSON {
                         }
                     }
                 }
+            }
+
+            // Parse "verbatimModuleSyntax"
+            if let Some(&bun_ast::E::JsonValue::Boolean(val)) = verbatim_module_syntax_v {
+                result.verbatim_module_syntax = Some(val);
             }
 
             if let Some((prefixes, loc)) = module_suffixes_v {
@@ -965,7 +985,7 @@ mod tests {
 
     #[test]
     fn each_field_tells_two_configs_apart() {
-        let changes: [fn(&mut TSConfigJSON); 13] = [
+        let changes: [fn(&mut TSConfigJSON); _] = [
             |it| it.abs_path = Box::from(*b"a"),
             |it| it.base_url = Box::from(*b"a"),
             |it| it.base_url_for_paths = Box::from(*b"a"),
@@ -975,6 +995,7 @@ mod tests {
             |it| it.jsx_flags = JsxField::Factory.into(),
             |it| it.jsx_files.push(Default::default()),
             |it| it.preserve_imports_not_used_as_values = None,
+            |it| it.verbatim_module_syntax = Some(true),
             |it| it.emit_decorator_metadata = Some(true),
             |it| it.experimental_decorators = Some(true),
             |it| it.use_define_for_class_fields = Some(true),

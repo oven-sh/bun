@@ -1920,6 +1920,7 @@ impl<'a> Resolver<'a> {
                         .or(settings.use_define_for_class_fields);
                     result.ts_config = settings;
                 }
+                result.ts_config.verbatim_module_syntax = tsconfig.verbatim_module_syntax_for(path);
             }
         }
 
@@ -5792,6 +5793,9 @@ impl<'a> Resolver<'a> {
 
                 if let Some(value) = parent_config.preserve_imports_not_used_as_values {
                     mc.preserve_imports_not_used_as_values = Some(value);
+                }
+                if let Some(value) = parent_config.verbatim_module_syntax {
+                    mc.verbatim_module_syntax = Some(value);
                 }
                 mc.abs_path = core::mem::take(&mut parent_config.abs_path);
 

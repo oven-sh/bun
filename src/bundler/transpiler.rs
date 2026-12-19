@@ -608,6 +608,8 @@ impl<'a> Transpiler<'a> {
         if let Some(Some(tsconfig)) = self.resolver.tsconfig_override() {
             merge_tsconfig_jsx_into(&tsconfig, &mut result.jsx);
             result.ts_config = tsconfig.settings();
+            result.ts_config.verbatim_module_syntax =
+                tsconfig.verbatim_module_syntax_for(&result.path_pair.primary);
         }
         result.jsx.development = self.options.forced_jsx_development();
     }

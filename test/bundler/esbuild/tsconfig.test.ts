@@ -1682,6 +1682,65 @@ describe("bundler", () => {
     run: { stdout: "foo\n1" },
   });
 
+  describe.concurrent("tsconfig/VerbatimModuleSyntax", () => {
+    const verbatim = options({ verbatimModuleSyntax: true });
+    async function expectBundleToPrint(files: Files, stdout: string, ...flags: string[]) {
+      using dir = createProject(files);
+      const build = await bun(dir, "build", "./entry.ts", "--outfile=out.mjs", ...flags);
+      expect(build).toMatchObject({ stderr: "", exitCode: 0 });
+      expect(await bun(dir, "./out.mjs")).toEqual({ stdout, stderr: "", exitCode: 0 });
+    }
+
+    test.each([
+      [verbatim, [], "a\nb\nc\n"],
+      [verbatim, ["--minify"], "a\nb\nc\n"],
+      [{ extends: "./base.json" }, [], "a\nb\nc\n"],
+      [{}, ["--tsconfig-override=base.json"], "a\nb\nc\n"],
+      [{ extends: "./base.json", ...options({ verbatimModuleSyntax: false }) }, [], ""],
+    ])("unused imports with %j %j", async (config, flags, expected) => {
+      const files = {
+        "entry.ts": `import a from "./a"; import * as b from "./b"; import { Type } from "./c";`,
+        "a.ts": `console.log("a"); export default 1;`,
+        "b.cjs": `console.log("b"); module.exports = 1;`,
+        "c.ts": `console.log("c"); export interface Type {}`,
+        "tsconfig.json": config,
+        "base.json": verbatim,
+      };
+      await expectBundleToPrint(files, expected, ...flags);
+    });
+
+    const importsType = `import { Type } from "missing"; export const value: Type = 1;`;
+    // prettier-ignore
+    test.each([
+      ["an installed package", "pkg", { "node_modules/pkg/index.ts": importsType }],
+      ["a declaration file", "./types.d.ts", { "types.d.ts": importsType }],
+      ["another project", "./other", { "other/index.ts": importsType, "other/tsconfig.json": {} }],
+      ["a package without side effects", "pkg", { "node_modules/pkg/index.js": `console.log("pkg");`, "node_modules/pkg/package.json": { name: "pkg", sideEffects: false } }],
+    ])("keeps nothing in %s", async (_, path, others) => {
+      const entry = `import { value } from "${path}"; console.log("entry");`;
+      await expectBundleToPrint({ "entry.ts": entry, "tsconfig.json": verbatim, ...others }, "entry\n");
+    });
+
+    test("applies to a module from memory through an override", async () => {
+      const build = await Bun.build({
+        entrypoints: ["/entry.ts"],
+        files: { "/entry.ts": `import unused from "./a.ts";`, "/a.ts": `console.log("a"); export default 1;` },
+        tsconfigRaw: JSON.stringify(verbatim),
+        minify: true,
+      });
+      expect(await build.outputs[0].text()).toBe(`console.log("a");\n`);
+    });
+  });
+  itBundled("tsconfig/VerbatimModuleSyntaxNoBundle", {
+    files: { "/entry.ts": unusedImports, "/tsconfig.json": JSON.stringify(options({ verbatimModuleSyntax: true })) },
+    bundling: false,
+    minifyWhitespace: true,
+    onAfterBundle: api =>
+      expect(api.readFile("/out.js").trim()).toBe(
+        `import"b";import"c";import"f";import"g";import"h";import"i";import"j";`,
+      ),
+  });
+
   itBundled("tsconfig/IgnoredTargetSilent", {
     files: {
       "/entry.ts": `console.log(await 123n)`,

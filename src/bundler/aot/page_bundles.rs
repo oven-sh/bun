@@ -167,6 +167,7 @@ fn run<'h>(
         Target::Bun,
         ModuleType::Esm,
         Default::default(),
+        None,
     )?;
     let entry_point = Index::init(entry_point);
     bundle.graph.entry_points.push(entry_point);

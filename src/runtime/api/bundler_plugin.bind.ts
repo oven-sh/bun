@@ -45,6 +45,8 @@ export const importAttributes = b.fn({ feature, args: request, returns: b.record
 export const isRedundantType = b.fn({ feature, args: { ...request, value: b.string.utf8 }, returns: b.bool });
 export const noteAttributesAreRead = b.fn({ feature, args: request });
 export const suffix = b.fn({ feature, args: request, returns: b.string.utf8 });
+/** `0` for a module without a key loader. Two loaders can have one `type`, so it is not that text. */
+export const keyLoader = b.fn({ feature, args: request, returns: b.u32 });
 export const pluginDataIndex = b.fn({ feature, args: request, returns: b.u32.optional });
 export const placePluginData = b.fn({ feature, args: { ...request, end: b.u32 }, returns: b.u32 });
 export const buildId = b.fn({ feature, args: request, returns: b.u32.optional });

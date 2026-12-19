@@ -329,6 +329,7 @@ impl BundleV2<'_> {
             target,
             ModuleType::Esm,
             Default::default(),
+            None,
         )
     }
 

@@ -822,11 +822,17 @@ export function runOnLoadPlugins(
     const suffix = this.bindings.suffix(this, internalID);
     const moduleKey = `${namespace}:${path}${suffix}`;
     const attributesOfImport = this.bindings.importAttributes(this, internalID);
-    const attributes = attributesOfImport ?? this.lastAttributes?.$get(moduleKey) ?? {};
-    if (Object.keys(attributes).length > 0) {
-      (this.lastAttributes ??= new Map()).$set(moduleKey, attributes);
-    } else {
-      this.lastAttributes?.$delete(moduleKey);
+    let attributes = attributesOfImport ?? {};
+    if (this.lastAttributes || Object.keys(attributes).length > 0) {
+      // A file is one module for each loader that a `type` names. The number is first: a path can end in digits.
+      const keyLoader = $bindgen("bundler_plugin.bind.ts", "keyLoader")(this, internalID);
+      const attributesKey = `${keyLoader}:${moduleKey}`;
+      attributes = attributesOfImport ?? this.lastAttributes?.$get(attributesKey) ?? {};
+      if (Object.keys(attributes).length > 0) {
+        (this.lastAttributes ??= new Map()).$set(attributesKey, attributes);
+      } else {
+        this.lastAttributes?.$delete(attributesKey);
+      }
     }
 
     const dataOfImport = attributesOfImport && this.pluginData ? this.loadPluginData(internalID, true) : undefined;

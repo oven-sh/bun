@@ -1296,6 +1296,8 @@ pub mod bv2_impl {
             pub struct Load<'a> {
                 pub bv2: *mut BundleV2<'static>,
                 path_loader: Option<Loader>,
+                /// The key loader of the module that is loaded (see `ModuleMap`).
+                key_loader: Option<Loader>,
                 pub value: LoadValue,
                 /// As `Resolve::messages`.
                 pub messages: Vec<bun_ast::Msg>,
@@ -1314,11 +1316,16 @@ pub mod bv2_impl {
                 pub defer_task: bun_event_loop::AnyTaskWithExtraContext::AnyTaskWithExtraContext,
             }
             impl<'a> Load<'a> {
-                pub(crate) fn init(bv2: &mut BundleV2<'_>, owner: LoadOwner<'a>) -> Self {
+                pub(crate) fn init(
+                    bv2: &mut BundleV2<'_>,
+                    owner: LoadOwner<'a>,
+                    key_loader: Option<Loader>,
+                ) -> Self {
                     let path_loader = owner.path().loader(&bv2.transpiler.options.loaders);
                     Self {
                     bv2: std::ptr::from_mut::<BundleV2<'_>>(bv2).cast::<BundleV2<'static>>(),
                     path_loader,
+                    key_loader,
                     value: LoadValue::Pending,
                     messages: Vec::new(),
                     returned_data: None,
@@ -1332,6 +1339,9 @@ pub mod bv2_impl {
                 }
                 pub fn is_redundant_type(&self, value: &[u8]) -> bool {
                     crate::bundle_v2::is_redundant_type(value, self.path_loader)
+                }
+                pub fn key_loader(&self) -> Option<Loader> {
+                    self.key_loader
                 }
                 /// Hops to the JS thread to call the `onLoad` plugin chain —
                 /// unless the pass is already cancelled: see `Resolve::dispatch`.
@@ -2736,7 +2746,7 @@ pub mod bv2_impl {
                 .forced_jsx_development();
 
             // Handle onLoad plugins as entry points
-            if let Some(task) = self.enqueue_on_load_plugin_if_needed(task) {
+            if let Some(task) = self.enqueue_on_load_plugin_if_needed(task, None) {
                 if loader.should_copy_for_bundling() {
                     let additional_files: &mut bun_alloc::AstVec<crate::AdditionalFile> =
                         &mut self.graph.input_files.items_additional_files_mut()
@@ -2845,7 +2855,7 @@ pub mod bv2_impl {
                 .forced_jsx_development();
 
             // Handle onLoad plugins as entry points
-            if let Some(task) = self.enqueue_on_load_plugin_if_needed(task) {
+            if let Some(task) = self.enqueue_on_load_plugin_if_needed(task, None) {
                 if loader.should_copy_for_bundling() {
                     let additional_files: &mut bun_alloc::AstVec<crate::AdditionalFile> =
                         &mut self.graph.input_files.items_additional_files_mut()
@@ -3797,6 +3807,7 @@ pub mod bv2_impl {
             known_target: options::Target,
             module_type: options::ModuleType,
             tsconfig_options: parse_task::TsconfigOptions,
+            key_loader: Option<Loader>,
         ) -> Result<IndexInt, AllocError> {
             let source_index = Index::init(u32::try_from(self.graph.ast.len()).expect("int cast"));
             let _ = self.graph.ast.append(JSAst::empty_in(self.graph.heap)); // OOM/capacity: fire-and-forget
@@ -3816,6 +3827,9 @@ pub mod bv2_impl {
                 source: core::mem::take(source),
                 loader,
                 side_effects: loader.side_effects(),
+                // Outside the dev server a key on the row of a copy changes the paths in the output
+                // (`disambiguate_pretty_paths`).
+                key_loader: key_loader.filter(|_| self.dev_server.is_some()),
                 ..Default::default()
             })?;
             let mut jsx = tsconfig_options.jsx;
@@ -3841,7 +3855,7 @@ pub mod bv2_impl {
             self.increment_scan_counter();
 
             // Handle onLoad plugins
-            if let Some(task) = self.enqueue_on_load_plugin_if_needed(task) {
+            if let Some(task) = self.enqueue_on_load_plugin_if_needed(task, key_loader) {
                 if loader.should_copy_for_bundling() {
                     let additional_files: &mut bun_alloc::AstVec<crate::AdditionalFile> =
                         &mut self.graph.input_files.items_additional_files_mut()
@@ -5711,6 +5725,7 @@ pub mod bv2_impl {
         pub(crate) fn enqueue_on_load_plugin_if_needed(
             &mut self,
             mut parse: Box<ParseTask<'a>>,
+            key_loader: Option<Loader>,
         ) -> Option<Box<ParseTask<'a>>> {
             if let Some(plugins) = self.plugins()
                 && plugins.has_load_matches(&parse.path)
@@ -5724,7 +5739,7 @@ pub mod bv2_impl {
                 );
                 let owner = jsc_api::JSBundler::LoadOwner::Bundle(parse);
                 self.graph.plugin_requests += 1;
-                Box::new(jsc_api::JSBundler::Load::init(self, owner)).dispatch(self);
+                Box::new(jsc_api::JSBundler::Load::init(self, owner, key_loader)).dispatch(self);
                 return None;
             }
 
@@ -6880,7 +6895,9 @@ pub mod bv2_impl {
                             .push(bun_ast::Index(new_source_index));
                     }
 
-                    let Some(new_task) = self.enqueue_on_load_plugin_if_needed(new_task) else {
+                    let Some(new_task) =
+                        self.enqueue_on_load_plugin_if_needed(new_task, key_loader)
+                    else {
                         continue;
                     };
 
@@ -7608,6 +7625,8 @@ pub mod bv2_impl {
                         let tsconfig_options =
                             result.client_copy_options.take().unwrap_or_default();
                         let tsconfig_options = *tsconfig_options;
+                        let source_key_loader =
+                            this.graph.input_files.items_key_loader()[result_source_index];
 
                         let (reference_source_index, ssr_index) = if separate_ssr_graph {
                             // Enqueue two files, one in server graph, one in ssr graph.
@@ -7646,6 +7665,7 @@ pub mod bv2_impl {
                                     Target::ServerComponentsSsr,
                                     source_module_type,
                                     tsconfig_options,
+                                    source_key_loader,
                                 )
                                 .expect("oom");
 
@@ -7665,14 +7685,13 @@ pub mod bv2_impl {
                                     Target::Browser,
                                     source_module_type,
                                     tsconfig_options,
+                                    source_key_loader,
                                 )
                                 .expect("oom");
 
                             (server_index, Index::INVALID.get())
                         };
 
-                        let source_key_loader =
-                            this.graph.input_files.items_key_loader()[result_source_index];
                         let source_path =
                             this.graph.input_files.items_source()[result_source_index].path;
                         this.graph

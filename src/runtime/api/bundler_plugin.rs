@@ -181,6 +181,15 @@ pub(crate) fn suffix(plugin: JsLocal<'_>, id: u64) -> Vec<u8> {
     .unwrap_or_default()
 }
 
+pub(crate) fn key_loader(plugin: JsLocal<'_>, id: u64) -> u32 {
+    with_request(plugin, id, |request| match request {
+        Request::Resolve(_) => None,
+        Request::Load(load) => load.key_loader(),
+    })
+    .flatten()
+    .map_or(0, |loader| 1 + loader as u32)
+}
+
 pub(crate) fn plugin_data_index(plugin: JsLocal<'_>, id: u64) -> Option<u32> {
     let PluginData(index) = with_request(plugin, id, |request| match request {
         Request::Resolve(it) => it.plugin_data(&bv2_ref(it.bv2).plugin_data),

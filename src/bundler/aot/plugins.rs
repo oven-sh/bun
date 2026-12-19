@@ -475,7 +475,7 @@ impl PluginRequests {
             namespace: request.module.namespace.into(),
             with: request.attributes.to_vec(),
         };
-        self.with_bundle(|bundle| Box::new(Load::init(bundle, owner)).dispatch(bundle));
+        self.with_bundle(|bundle| Box::new(Load::init(bundle, owner, None)).dispatch(bundle));
         PendingLoad {
             path: request.module.path.into(),
             namespace: request.module.namespace.into(),

@@ -4673,14 +4673,9 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
     bool keepsModulesFromBeforeMocks = (evict.keepsModulesFromBeforeMocks || evict.onlyImportersFromEarlierTestFiles || evict.resetsEvictedImporters) && !evict.all && !vm.hasCompiledCode();
     // When the mocks of a test file end, the next one has its number already.
     unsigned runningTestFile = evict.keepsModulesFromBeforeMocks ? plugins.testFile - 1 : plugins.testFile;
-    // After vi.doUnmock() in the test file, the next one gets the mock of the preload again.
-    auto isReplacedByMockOfPreload = [&](const String& key) {
-        auto* mock = evict.keepsModulesFromBeforeMocks && plugins.modulesWithoutMockOfPreload.contains(key) ? registeredModuleMock(globalObject, key) : nullptr;
-        return mock && mock->isFromPreload && !mock->originalExports && !mock->originalCommonJSExports;
-    };
     auto isKept = [&](const String& key) {
         unsigned testFile = plugins.testFileOfModule.get(key);
-        return !testFile || (keepsModulesFromBeforeMocks && !isReplacedByMockOfPreload(key) && (testFile < runningTestFile || plugins.modulesFromBeforeMocks.contains(key)) && !plugins.mockingModules.contains(key) && !gotWhatRanUnderMock.contains(key));
+        return !testFile || (keepsModulesFromBeforeMocks && (testFile < runningTestFile || plugins.modulesFromBeforeMocks.contains(key)) && !plugins.mockingModules.contains(key) && !gotWhatRanUnderMock.contains(key));
     };
     auto importCallersOf = [&](const String& key) -> HashSet<String> {
         auto callers = evict.all ? plugins.importCallersUnderMocks.end() : plugins.importCallersUnderMocks.find(key);
@@ -4695,6 +4690,15 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
     };
     if (evict.keepsModulesFromBeforeMocks)
         gotWhatRanUnderMock = std::exchange(plugins.callersThatMayKeepMocks, {});
+    // After vi.doUnmock() in the test file, the next one gets the mock of the preload again, and so does what may have read the original.
+    if (evict.keepsModulesFromBeforeMocks && !plugins.modulesWithoutMockOfPreload.isEmpty()) {
+        Vector<String> unmocked = copyToVector(std::exchange(plugins.modulesWithoutMockOfPreload, {}));
+        while (!unmocked.isEmpty()) {
+            String key = unmocked.takeLast();
+            if (gotWhatRanUnderMock.add(key).isNewEntry)
+                unmocked.appendVector(importersOf(key));
+        }
+    }
 
     // A patched-in-place module that imports an evicted one goes after all, and is walked again for the rest of its importers.
     HashSet<String> evicted;
@@ -8670,10 +8674,11 @@ __attribute__((minsize)) static JSC::EncodedJSValue unmock(JSC::JSGlobalObject* 
         if (mock->wasRestoredByTestMock)
             return JSValue::encode(returned);
 #endif
-        if (mock->isFromPreload && !JSMock__isInPreload(globalObject)) {
-            globalObject->onLoadPlugins.displacedPreloadModuleMocks.append(JSC::Strong<JSC::JSObject> { vm, mock });
+        auto& displacedMocks = globalObject->onLoadPlugins.displacedPreloadModuleMocks;
+        if (mock->isFromPreload && !JSMock__isInPreload(globalObject))
+            displacedMocks.append(JSC::Strong<JSC::JSObject> { vm, mock });
+        if (displacedMocks.containsIf([&](auto& displaced) { return uncheckedDowncast<JSModuleMock>(displaced.get())->specifier->tryGetValue().data == specifier.key; }))
             globalObject->onLoadPlugins.modulesWithoutMockOfPreload.add(specifier.key);
-        }
 #if ENABLE(AOT)
         // The next test file gets this mock again, so nothing that is linked to the original goes back to it.
         if (auto file = mock->isFromPreload && vm.hasCompiledCode() && !JSMock__isInPreload(globalObject) ? Bun::findMockedModule(specifier.key) : std::nullopt)

@@ -5487,20 +5487,19 @@ describe.concurrent("a test file's module mocks are undone when it ends", () => 
       },
     );
 
-    test.each([
-      ["and then another module is mocked", `mock.module("./other", () => ({ other: 2 }));`, false],
-      [
-        "after it got the preload's mock, and then another module is mocked",
-        `mock.module("./other", () => ({ other: 2 }));`,
-        true,
-      ],
-      [
-        "and then mocked and unmocked again",
-        `mock.module("./dep.mjs", () => ({ dep: "mock" })); mock.module("./dep.cjs", () => ({ dep: "mock" })); unmock();`,
-        false,
-      ],
-    ])("but not if it got what a preload mocks after vi.doUnmock() %s", async (_, after, loadsBefore) => {
-      const expectPreload = `
+    describe.each([
+      ["a preload mocks", ""],
+      ["a preload has loaded and mocks", `await import("./dep.mjs"); require("./dep.cjs");`],
+    ])("but not if it got what %s", (_, preload) => {
+      const other = `mock.module("./other", () => ({ other: 2 }));`;
+      const mocks = `mock.module("./dep.mjs", () => ({ dep: "mock" })); mock.module("./dep.cjs", () => ({ dep: "mock" }));`;
+      test.each([
+        ["and then another module is mocked", "", other],
+        ["after it got the preload's mock, and then another module is mocked", "await load();", other],
+        ["of the file's own mock, and then another module is mocked", mocks, other],
+        ["and then mocked and unmocked again", "", `${mocks} unmock();`],
+      ])("after vi.doUnmock() %s", async (_, before, after) => {
+        const expectPreload = `
         import { expect, test } from "bun:test";
         import { dep } from "./dep.mjs";
         import { get } from "./importer.mjs";
@@ -5509,35 +5508,37 @@ describe.concurrent("a test file's module mocks are undone when it ends", () => 
           expect([dep, require("./dep.cjs").dep, get(), getRequired()]).toEqual(Array(4).fill("preload"));
         });
       `;
-      await expectFixturesToPass(
-        {
-          "preload.ts": `
+        await expectFixturesToPass(
+          {
+            "preload.ts": `
             import { mock } from "bun:test";
+            ${preload}
             mock.module("./dep.mjs", () => ({ dep: "preload" }));
             mock.module("./dep.cjs", () => ({ dep: "preload" }));
           `,
-          "dep.mjs": `export const dep = "real";`,
-          "dep.cjs": `exports.dep = "real";`,
-          "other.ts": "export const other = 1;",
-          "importer.mjs": `import { dep } from "./dep.mjs"; export const get = () => dep;`,
-          "importer.cjs": `const { dep } = require("./dep.cjs"); exports.get = () => dep;`,
-          "1.test.ts": `
+            "dep.mjs": `export const dep = "real";`,
+            "dep.cjs": `exports.dep = "real";`,
+            "other.ts": "export const other = 1;",
+            "importer.mjs": `import { dep } from "./dep.mjs"; export const get = () => dep;`,
+            "importer.cjs": `const { dep } = require("./dep.cjs"); exports.get = () => dep;`,
+            "1.test.ts": `
             import { expect, mock, test, vi } from "bun:test";
             const unmock = () => { vi.doUnmock("./dep.mjs"); vi.doUnmock("./dep.cjs"); };
             const load = async () => [(await import("./importer.mjs")).get(), require("./importer.cjs").get()];
             test("has the originals", async () => {
-              ${loadsBefore ? "expect(await load()).toEqual(['preload', 'preload']);" : ""}
+              ${before}
               unmock();
               expect(await load()).toEqual(["real", "real"]);
               ${after}
             });
           `,
-          "2.test.ts": expectPreload,
-          "3.test.ts": expectPreload,
-        },
-        3,
-        ["--preload", "./preload.ts"],
-      );
+            "2.test.ts": expectPreload,
+            "3.test.ts": expectPreload,
+          },
+          3,
+          ["--preload", "./preload.ts"],
+        );
+      });
     });
 
     test("after a function of it has loaded what a preload mocks, while the test file mocks one of its imports", async () => {

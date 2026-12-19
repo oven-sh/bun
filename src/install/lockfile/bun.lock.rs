@@ -2155,6 +2155,11 @@ pub(crate) fn parse_into_binary_lockfile(
     // A missing "packages" object is parsed like an empty one.
     let pkgs_expr = root.get(b"packages");
     let pkg_rows: &[JSON::E::PropertyJSON] = pkgs_expr.as_ref().map_or(&[], object_rows);
+    // Bun 1.4.3 and older could write a row without a name for the global package.json.
+    let pkg_rows = match pkg_rows {
+        [first, rest @ ..] if first.key.slice().is_empty() => rest,
+        rows => rows,
+    };
 
     let workspace_infos = object_rows(&workspaces_obj).iter().map(|row| &row.value);
     let pkg_infos = (pkg_rows.iter())
@@ -3569,6 +3574,10 @@ fn parse_append_dependencies(
 
             for row in object_rows(&deps) {
                 let name_str = row.key.slice();
+                if name_str.is_empty() {
+                    // See `pkg_rows` in `parse_into_binary_lockfile`.
+                    continue;
+                }
 
                 let name_hash = StringBuilder::string_hash(name_str);
                 let name = sbuf!(lockfile).append_external_with_hash(name_str, name_hash);

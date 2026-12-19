@@ -1917,6 +1917,7 @@ impl Diff {
 /// The fields of `PackageManager` that parsing a package.json uses.
 pub struct PackageParseContext<'a> {
     link_workspace_packages: bool,
+    is_global: bool,
     known_npm_aliases: &'a mut NpmAliasMap,
     workspace_root_name_hash: &'a mut PackageNameHash,
     workspace_root_version: &'a mut Box<[u8]>,
@@ -1950,6 +1951,7 @@ impl PackageManager {
     ) -> (&mut Lockfile, RootParseContext<'_>, PackageParseContext<'_>) {
         let ctx = PackageParseContext {
             link_workspace_packages: self.options.link_workspace_packages,
+            is_global: self.options.global,
             known_npm_aliases: &mut self.known_npm_aliases,
             workspace_root_name_hash: &mut self.workspace_root_name_hash,
             workspace_root_version: &mut self.workspace_root_version,
@@ -2048,7 +2050,8 @@ impl Package<u64> {
         let nameless_alias = dependency::nameless_npm_alias(version);
         if external_alias.value.is_empty() || nameless_alias.is_some() {
             // Packages that others publish do have these, and that is not this project's error.
-            if !kind.is_project() {
+            // Bun 1.4.3 and older could write `"": "."` to the global package.json.
+            if !kind.is_project() || (ctx.is_global && external_alias.value.is_empty()) {
                 log.add_warning_fmt_no_excerpt(
                     source,
                     key_loc,

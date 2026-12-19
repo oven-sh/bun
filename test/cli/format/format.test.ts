@@ -1807,11 +1807,11 @@ describe.concurrent("bun fmt", () => {
         "---\nkey: {\n    a: 1,\n    # first\n\n    # second\n  }\n---\n\na {\n  b: c;\n}\n",
       ],
       [
-        "but not in the front matter of Handlebars, which oxfmt has Prettier format",
+        "but not in Handlebars, which oxfmt has Prettier format: its front matter and its style sheets",
         "l.hbs",
-        "---\nkey: {\n  a: 1,\n  # first\n\n  # second\n}\n---\n\n<div></div>\n",
-        "---\nkey: {\n    a: 1,\n    # first\n\n    # second\n  }\n---\n\n<div></div>",
-        "---\nkey: {\n    a: 1,\n    # first\n\n    # second\n  }\n---\n\n<div></div>",
+        "---\nkey: {\n  a: 1,\n  # first\n\n  # second\n}\n---\n\n<style>@media (width>=600px) { a { b: c } }</style>\n<div></div>\n",
+        "---\nkey: {\n    a: 1,\n    # first\n\n    # second\n  }\n---\n\n<style>\n  @media (width>=600px) {\n    a {\n      b: c;\n    }\n  }\n</style>\n<div></div>",
+        "---\nkey: {\n    a: 1,\n    # first\n\n    # second\n  }\n---\n\n<style>\n  @media (width>=600px) {\n    a {\n      b: c;\n    }\n  }\n</style>\n<div></div>",
       ],
       [
         "a line of nothing but U+200B before a block that ends a paragraph, and at the end",
@@ -1830,9 +1830,10 @@ describe.concurrent("bun fmt", () => {
       expect((await format({ [name]: text }, [], { reads: [name] })).files).toEqual({ [name]: byPrettier });
     });
 
-    // oxfmt keeps a template behind a `=>` unless the text has a line break between the tag and the backtick. Type
-    // arguments that are written on one line and don't fit break, so the template moves the second time. Each row is
-    // the text and what oxfmt 0.72.0 prints for it the first time and from then on.
+    // oxfmt keeps a template behind a `=>` or a `(` unless the text has a line break between the tag and the backtick.
+    // Type arguments that are wider than a line break wherever they are, so oxfmt moves the template the second time
+    // it formats the text. That is printed the first time. Each row is the text, and what oxfmt 0.72.0 prints for it
+    // the first time and from then on.
     test.each([
       [
         "const f = (x) => styled(x)<{ aaaaaaaaaaaaaaa: number; bbbbbbbbbbbbbbbbbb: string; ccccccccccccccc: boolean }>`color: red;`;\n",
@@ -1849,11 +1850,30 @@ describe.concurrent("bun fmt", () => {
         "const m = (x) => css<\n  Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,\n  Bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb,\n  Cccccccccccccccccc\n>`\n  color: red;\n`;\n",
         "const m = (x) =>\n  css<\n    Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,\n    Bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb,\n    Cccccccccccccccccc\n  >`\n    color: red;\n  `;\n",
       ],
-    ])("type arguments of a tag that break for the width: %j", async (text, first, then) => {
-      const once = await format({ ...oxfmt(), "a.ts": text }, [], { reads: ["a.ts"] });
-      expect(once.files).toEqual({ "a.ts": first });
-      const twice = await format({ ...oxfmt(), "a.ts": first, "b.ts": then }, [], { reads: ["a.ts", "b.ts"] });
-      expect(twice.files).toEqual({ "a.ts": then, "b.ts": then });
+      [
+        "foo(styled(Base)<{ aaaaaaaaaaaaaaa: number; bbbbbbbbbbbbbbbbbb: string; ccccccccccccccc: boolean }>`color: red;`);\n",
+        "foo(styled(Base)<{\n  aaaaaaaaaaaaaaa: number;\n  bbbbbbbbbbbbbbbbbb: string;\n  ccccccccccccccc: boolean;\n}>`\n  color: red;\n`);\n",
+        "foo(\n  styled(Base)<{\n    aaaaaaaaaaaaaaa: number;\n    bbbbbbbbbbbbbbbbbb: string;\n    ccccccccccccccc: boolean;\n  }>`\n    color: red;\n  `,\n);\n",
+      ],
+    ])("type arguments of a tag that are wider than a line: %j", async (text, first, then) => {
+      expect(first).not.toBe(then);
+      const files = { ...oxfmt(), "a.ts": text, "b.ts": first, "c.ts": then };
+      const result = await format(files, [], { reads: ["a.ts", "b.ts", "c.ts"] });
+      expect(result.files).toEqual({ "a.ts": then, "b.ts": then, "c.ts": then });
+    });
+
+    // Type arguments that fit on a line, but not behind what is before them, aren't known to break before they are
+    // printed. As in oxfmt 0.72.0, the template moves the second time.
+    test("type arguments of a tag that only fit on a line of their own take two runs", async () => {
+      const text =
+        "const Button = (props) => styled(Base)<{ primary: boolean; size: number; label: string }>`color: red;`;\n";
+      const first =
+        "const Button = (props) => styled(Base)<{\n  primary: boolean;\n  size: number;\n  label: string;\n}>`\n  color: red;\n`;\n";
+      const then =
+        "const Button = (props) =>\n  styled(Base)<{\n    primary: boolean;\n    size: number;\n    label: string;\n  }>`\n    color: red;\n  `;\n";
+      expect((await format({ ...oxfmt(), "a.ts": text }, [], { reads: ["a.ts"] })).files).toEqual({ "a.ts": first });
+      const again = await format({ ...oxfmt(), "a.ts": first, "b.ts": then }, [], { reads: ["a.ts", "b.ts"] });
+      expect(again.files).toEqual({ "a.ts": then, "b.ts": then });
     });
 
     test("a tag says nothing about the template if embeddedLanguageFormatting is off", async () => {
@@ -1878,34 +1898,42 @@ describe.concurrent("bun fmt", () => {
 
     // oxfmt's printer takes a line of nothing but U+200B for one that hasn't started and prints no line break after it.
     // Where that joins the line with the next block, the text is another document, and the lines stay as they are. Each
-    // row is the text, what is printed for it and what oxfmt 0.72.0 prints.
+    // row is the text, what is printed for it, what oxfmt 0.72.0 prints, and what is printed for that: another document.
     test.each([
-      ["a\n\u200b\nb\n", "a\n\u200b\nb\n", "a\n\u200bb\n"],
-      ["\u200b\n\nfoo\n", "\u200b\n\nfoo\n", "\u200b\nfoo\n"],
-      ["\u200b\n\n---\n", "\u200b\n\n---\n", "\u200b\n---\n"],
-      ["\u200b\n\n2. a\n", "\u200b\n\n2. a\n", "\u200b\n2. a\n"],
-      ["\u200b\n\n    code\n", "\u200b\n\n    code\n", "\u200b\n    code\n"],
-      ["\u200b\n\n[a]: x\n", "\u200b\n\n[a]: x\n", "\u200b\n[a]: x\n"],
-      ["\u200b\n\n<span>a</span>\n", "\u200b\n\n<span>a</span>\n", "\u200b\n<span>a</span>\n"],
+      ["a\n\u200b\nb\n", "a\n\u200b\nb\n", "a\n\u200bb\n", "a\n\u200bb\n"],
+      ["\u200b\n\nfoo\n", "\u200b\n\nfoo\n", "\u200b\nfoo\n", "\u200b\nfoo\n"],
+      ["\u200b\n\n---\n", "\u200b\n\n---\n", "\u200b\n---\n", "\u200b\n---\n"],
+      ["\u200b\n\n2. a\n", "\u200b\n\n2. a\n", "\u200b\n2. a\n", "\u200b 2. a\n"],
+      ["\u200b\n\n    code\n", "\u200b\n\n    code\n", "\u200b\n    code\n", "\u200b\ncode\n"],
+      ["\u200b\n\n[a]: x\n", "\u200b\n\n[a]: x\n", "\u200b\n[a]: x\n", "\u200b\n[a]: x\n"],
+      [
+        "\u200b\n\n<span>a</span>\n",
+        "\u200b\n\n<span>a</span>\n",
+        "\u200b\n<span>a</span>\n",
+        "\u200b\n<span>a</span>\n",
+      ],
       [
         "Some paragraph.\n\u200b\nNext line of the same paragraph.\n\n\u200b\n\n## Heading\n",
         "Some paragraph.\n\u200b\nNext line of the same paragraph.\n\n\u200b\n## Heading\n",
         "Some paragraph.\n\u200bNext line of the same paragraph.\n\n\u200b\n## Heading\n",
+        "Some paragraph.\n\u200bNext line of the same paragraph.\n\n\u200b\n## Heading\n",
       ],
-      ["\u200b\n\nTitle\n===\n", "\u200b\n\nTitle\n===\n", "\u200b\nTitle\n===\n"],
-      ["\u200b\n\nTitle\n---\n", "\u200b\n\nTitle\n---\n", "\u200b\nTitle\n---\n"],
-      ["\u200b\n\n-\n", "\u200b\n\n-\n", "\u200b\n-\n"],
-      ["\u200b\n\n1.\n", "\u200b\n\n1.\n", "\u200b\n1.\n"],
-      ["\u200b\n\n*\n* b\n", "\u200b\n\n-\n- b\n", "\u200b\n-\n- b\n"],
-      ["\u200b\n\n<!-- c -->\n", "\u200b\n\n<!-- c -->\n", "\u200b\n<!-- c -->\n"],
-    ])("a line of nothing but U+200B that oxfmt joins with the next block: %j", async (before, after, byOxfmt) => {
-      const files = { ...oxfmt(), "a.md": before, "b.md": after, "c.md": byOxfmt };
-      const result = await format(files, [], { reads: ["a.md", "b.md", "c.md"] });
-      expect(result.files).toMatchObject({ "a.md": after, "b.md": after });
-      // What oxfmt prints is read as something else, so it isn't printed as the text is.
-      expect(result.files["c.md"]).not.toBe(after);
-      expect(result.exitCode).toBe(0);
-    });
+      ["\u200b\n\nTitle\n===\n", "\u200b\n\nTitle\n===\n", "\u200b\nTitle\n===\n", "\u200b\nTitle\n===\n"],
+      ["\u200b\n\nTitle\n---\n", "\u200b\n\nTitle\n---\n", "\u200b\nTitle\n---\n", "\u200b\nTitle\n---\n"],
+      ["\u200b\n\n-\n", "\u200b\n\n-\n", "\u200b\n-\n", "\u200b\n-\n"],
+      ["\u200b\n\n1.\n", "\u200b\n\n1.\n", "\u200b\n1.\n", "\u200b 1.\n"],
+      ["\u200b\n\n*\n* b\n", "\u200b\n\n-\n- b\n", "\u200b\n-\n- b\n", "\u200b\n-\n\n- b\n"],
+      ["\u200b\n\n<!-- c -->\n", "\u200b\n\n<!-- c -->\n", "\u200b\n<!-- c -->\n", "\u200b\n<!-- c -->\n"],
+    ])(
+      "a line of nothing but U+200B that oxfmt joins with the next block: %j",
+      async (before, after, byOxfmt, afterOxfmt) => {
+        expect(after).not.toBe(byOxfmt);
+        const files = { ...oxfmt(), "a.md": before, "b.md": after, "c.md": byOxfmt };
+        const result = await format(files, [], { reads: ["a.md", "b.md", "c.md"] });
+        expect(result.files).toEqual({ "a.md": after, "b.md": after, "c.md": afterOxfmt });
+        expect(result.exitCode).toBe(0);
+      },
+    );
   });
 
   // Prettier 3.9.9 drops the parentheses around `a` and adds none. The line break in the comment then ends the `return` or

@@ -88,9 +88,9 @@ pub(crate) fn write_embedded_template_expression<'a>(
 /// break there for a comment and for type arguments that break. After any other line break, like the one in
 /// ``css⏎`a` ``, it keeps the template the next time, so only those count here.
 ///
-/// Type arguments break here if they have to: an object type that is broken in the source, or more than fits on a
-/// line. Those that fit on a line, but not behind what is before them, break in oxfmt after they were written on one
-/// line, and the template moves the next time. That is the same here: where they end is known when they are printed.
+/// Type arguments that are wider than a line break wherever they are, so oxfmt moves the template the second time it
+/// formats them, and what is printed here is that, the first time. Those that fit on a line, but not behind what is
+/// before them, are not known to break before they are printed: they take two runs here too.
 pub(crate) fn line_break_after_tag_forbids_hug<'a>(e: Expr<'a>, f: &mut Formatter<'a>) -> bool {
     if !f.options().flavor.is_oxfmt()
         || !matches!(
@@ -109,16 +109,16 @@ pub(crate) fn line_break_after_tag_forbids_hug<'a>(e: Expr<'a>, f: &mut Formatte
         return false;
     };
     let tag = call.callee();
-    if !(f.source_text()).contains_newline(Span::new(tag.span().end, quasi.span().start))
-        || !match embed::root_name_of_tag(tag) {
-            Some(b"css" | b"styled" | b"gql" | b"graphql" | b"html") => true,
-            Some(b"md" | b"markdown") => template.quasi_count() == 1,
-            _ => false,
-        }
-    {
+    if !match embed::root_name_of_tag(tag) {
+        Some(b"css" | b"styled" | b"gql" | b"graphql" | b"html") => true,
+        Some(b"md" | b"markdown") => template.quasi_count() == 1,
+        _ => false,
+    } {
         return false;
     }
-    if !(f.comments().of_node(quasi.as_ast_nodes()).leading).is_empty() {
+    if !(f.comments().of_node(quasi.as_ast_nodes()).leading).is_empty()
+        && (f.source_text()).contains_newline(tag.span().between(quasi.span()))
+    {
         return true;
     }
     let Some(span) = call.type_args().angle_brackets_span() else {

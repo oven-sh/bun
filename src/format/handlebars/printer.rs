@@ -9,7 +9,7 @@ use super::tokenizer::is_void_tag;
 use crate::FormatOptions;
 use crate::css::doc::{self, Doc, Elements, IndentCommand, Line};
 use crate::front_matter::Language;
-use crate::options::{EmbeddedLanguageFormatting, Flavor, QuoteStyle};
+use crate::options::{EmbeddedLanguageFormatting, QuoteStyle};
 use crate::stack::Stack;
 use crate::text;
 use bun_core::strings;
@@ -345,16 +345,9 @@ impl<'a> Printer<'a> {
                 strings::trim_js_whitespace_start(&raw[front_matter.value.0..front_matter.value.1]);
             let value = match crate::front_matter::trim_end_to_last_line(value) {
                 b"" if kind.is_some() => Doc::EMPTY,
-                // oxfmt has its Prettier format Handlebars, front matter and all.
-                value if kind == Some(Language::Yaml) => {
-                    let options = FormatOptions {
-                        flavor: Flavor::Prettier,
-                        ..self.options.clone()
-                    };
-                    crate::yaml::document(value, &options)
-                        .and_then(doc::text_to_doc)
-                        .ok()?
-                }
+                value if kind == Some(Language::Yaml) => crate::yaml::document(value, self.options)
+                    .and_then(doc::text_to_doc)
+                    .ok()?,
                 _ => return None,
             };
             Some((language, value))

@@ -162,7 +162,9 @@ class Body {
   clone() {
     if (!this.isUsable) throw alreadyUsed("Body is disturbed or locked");
     const copy = new Body(this.content, this.type);
+    const file = this.source?.file;
     if (this.stream) [this.stream, copy.stream] = require("./readable").tee(this.source);
+    if (file) this.source.file = copy.source.file = file;
     return copy;
   }
 }
@@ -420,7 +422,21 @@ function receivedRequest(facts, lines, stream) {
   const usual = { redirect: "follow", cache: "default", mode: "cors" };
   return new (requestClass())(new State({ ...usual, ...facts }, new Body(undefined, undefined, stream), headers));
 }
+/** Bun copies the file itself if a body is its unread stream. Streaming would empty a file that is written to itself. */
+function writeWith(data, write) {
+  const body = (stateOfResponse(data) ?? stateOfRequest?.(data))?.body;
+  const file = body?.source?.file && body.isUsable && !body.isShared && !body.stream.locked && body.source.file();
+  // Invalid arguments throw here, and leave the body unused.
+  const result = write(file || data);
+  if (file)
+    body.stream
+      .getReader()
+      .cancel()
+      .catch(() => {});
+  return result;
+}
 module.exports = {
+  writeWith,
   Blob,
   Response,
   textOfBlob,

@@ -2,7 +2,7 @@
 
 const { OPERATIONS, binding, start, parsed, fileOf } = require("./files");
 const { readInEngine } = require("./interfaces");
-const { Blob, textOfBlob } = require("./bodies");
+const { Blob, textOfBlob, writeWith } = require("./bodies");
 const [CHUNK, WITHOUT_WAITING] = [2 ** 18, 0o4400];
 
 function readError(error, file) {
@@ -102,6 +102,9 @@ class BunFile {
     const end = this.#isMeasured && this.#from === undefined ? this.#status()[1] : this.#limit;
     return new BunFile(this.#file, (this.#from ?? 0) + from, Math.max(Math.min(to, end) - from, 0));
   }
+  write(data, options) {
+    return writeWith(data, source => super.write(source, options));
+  }
   stream(...args) {
     const [file, from, limit] = [this.#file, this.#from, this.#limit];
     if (args.length || (from !== undefined && this.#status()[0] >> 12 !== 8)) return super.stream(...args);
@@ -125,7 +128,11 @@ class BunFile {
     }
     const { Source, streamOf } = require("./readable");
     const state = new Source(pull, async () => void (await (await source)?.close()), 0).start();
-    if (typeof file !== "number") return streamOf(state);
+    if (typeof file !== "number") {
+      // A pipe or a device cannot be read a second time.
+      state.file = () => ([0, 4, 8].includes(this.#status()[0] >> 12) ? new BunFile(file, from, limit) : undefined);
+      return streamOf(state);
+    }
     // Bun streams a descriptor from the start of its file, but reads a body, and the whole of stdin, from where it is.
     state.onLock = isOfBody => (rewinds = !isOfBody && (file !== 0 || from !== undefined));
     return (this.#stream = streamOf(state));
@@ -146,6 +153,7 @@ $provide("Bun.file", function file(...args) {
 $provide("Bun.write", function write(...args) {
   const [path, data] = [args[2] === undefined && localFile(args[0]), args[1]];
   const bytes = typeof path === "string" && (typeof data === "string" ? Buffer.from(data) : $readableBytes(data));
+  if (!bytes && data) return writeWith(data, source => $inEngine("Bun.write")(args[0], source, args[2]));
   if (!bytes || /^\/(dev|proc)\//.test(path)) return $inEngine("Bun.write")(...args);
   const own = typeof data === "string" ? bytes : Buffer.from(bytes);
   const attempt = () => binding.writeFile(path, own).then(() => own.length);

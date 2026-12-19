@@ -17,7 +17,6 @@ import {
   isLinux,
   isMusl,
   isPosix,
-  isRoot,
   isWindows,
   libcPathForDlopen,
   MAX_PATH_BYTES,
@@ -3656,8 +3655,7 @@ describe.each([false, true])("error() without a Response (development: %p)", dev
   });
 });
 
-// Root can bind a port below 1024.
-if (isLinux && !isRoot)
+if (process.platform === "linux")
   it("should use correct error when using a root range port(#7187)", () => {
     expect(() => {
       using server = Bun.serve({

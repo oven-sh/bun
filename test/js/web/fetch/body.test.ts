@@ -1431,8 +1431,7 @@ test("blob() of a stream body frees its copy of the Content-Type with the Respon
   // A leak adds 40 x 2 MB per block.
   expect(Number(m![2])).toBeLessThan(40);
   expect(exitCode).toBe(0);
-  // A debug build with ASAN takes more than 5 seconds for the 130 headers of 2 MB.
-}, 30_000);
+});
 
 // https://github.com/oven-sh/bun/issues/6860
 describe("constructing a body from an unusable ReadableStream", () => {

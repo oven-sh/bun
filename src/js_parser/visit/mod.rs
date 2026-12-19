@@ -1132,7 +1132,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let body = scopes.next().unwrap();
         let key = (core::ptr::from_ref(&**body).addr(), name);
         let same_name = match self.declaration_that_stops_hoisting(name, body, scopes.next()) {
-            Some(declaration) => declaration,
+            Some(declaration) => {
+                // It has to stay for that, also after a jump
+                self.names_that_stop_block_fn.insert(declaration, ());
+                declaration
+            }
             None => *self.functions_in_cases.entry(key).or_insert(ref_),
         };
         let same_name = js_ast::symbol::follow_symbols(self.symbols.as_slice(), same_name);

@@ -4246,6 +4246,12 @@ describe.concurrent("bundler", () => {
               switch (1) { default: function pick() {} }
               return [1, other()];
             },
+            function () {
+              switch (1) { default: function pick() {} }
+              try { other(pick); } catch { return [1, other()]; }
+              return [0];
+              let pick = 1;
+            },
           ].map(f => f(1).join());
           console.log(${minifyIdentifiers ? "" : "names.join(), "}values.join(" "));
         `,
@@ -4259,7 +4265,7 @@ describe.concurrent("bundler", () => {
       },
       run: ["/out.js", "/sloppy.cjs"].map(file => ({
         file,
-        stdout: `${minifyIdentifiers ? "" : "pick,pick,pick,pick,pick "}${Array(5).fill("1,other").join(" ")}`,
+        stdout: `${minifyIdentifiers ? "" : "pick,pick,pick,pick,pick "}${Array(6).fill("1,other").join(" ")}`,
       })),
     });
   }

@@ -829,6 +829,90 @@ describe.concurrent("output files", () => {
     });
   });
 
+  const resolveWorker = `try { f(require.resolve("../dist/worker.js")); } catch {}`;
+
+  test.each(["--format=cjs", "--splitting"])("a second build replaces what require.resolve() names: %s", async flag => {
+    using dir = tempDir("output-files", {
+      "src/a.ts": resolveWorker,
+      "src/worker.ts": `import "./shared"; import("./lazy");`,
+      "src/lazy.ts": `import "./shared";`,
+      "src/shared.ts": `f();`,
+    });
+    const args = `src/a.ts src/worker.ts src/lazy.ts --outdir=dist ${flag}`;
+    expect(await build(String(dir), args)).toMatchObject({ stderr: "", exitCode: 0 });
+    fs.appendFileSync(join(String(dir), "src/worker.ts"), "edited();");
+    expect(await build(String(dir), args)).toMatchObject({ stderr: "", exitCode: 0 });
+    expect(fs.readFileSync(join(String(dir), "dist/worker.js"), "utf8")).toContain("edited()");
+  });
+
+  test.each([
+    [`f(require.resolve("./imports.js"))`, "src/worker.ts", false],
+    [`f(require.resolve("./lazy.js"))`, "src/worker.ts --splitting", false],
+    [`import "../dist/worker.js"`, "src/worker.ts", true],
+    [`import("./imports.js")`, "src/worker.ts --splitting", true],
+    [``, "dist/worker.js", true],
+  ])("require.resolve() of an output beside %p, built with %s", async (code, args, isInput) => {
+    using dir = tempDir("output-files", {
+      "src/a.ts": `${resolveWorker} ${code}`,
+      "src/worker.ts": `f();`,
+      "src/imports.js": `import "../dist/worker.js";`,
+      "src/lazy.js": `import("../dist/worker.js");`,
+      "dist/worker.js": `old();`,
+    });
+    expect(await build(String(dir), `src/a.ts ${args} --entry-naming=[name].[ext] --outdir=dist`)).toMatchObject(
+      isInput
+        ? { stderr: `error: Refusing to overwrite input file "dist/worker.js" ${hint}`, exitCode: 1 }
+        : { stderr: "", exitCode: 0 },
+    );
+  });
+
+  test.each(["./index.css", "./styled.js"])("require.resolve(%p) leaves a stylesheet intact", async specifier => {
+    using dir = tempDir("output-files", {
+      "index.ts": `f(require.resolve("${specifier}"));`,
+      "styled.js": `import "./index.css";`,
+      "index.css": `a{top:0}`,
+    });
+    // esbuild builds it without the stylesheet.
+    expect([
+      { stderr: "", exitCode: 0, changed: [] },
+      { stderr: `error: Refusing to overwrite input file "index.css" ${hint}`, exitCode: 1, changed: [] },
+    ]).toContainEqual(await build(String(dir), "index.ts --outdir=."));
+    expect(fs.readFileSync(join(String(dir), "index.css"), "utf8")).toBe(`a{top:0}`);
+  });
+
+  // esbuild builds this once, since it does not watch what require.resolve() names.
+  test("--watch does not write a file that it watches for require.resolve()", async () => {
+    using dir = tempDir("output-files", {
+      "src/a.ts": `import "./both.js"; f(require.resolve("./both.js"));`,
+      "src/both.js": resolveWorker,
+      "src/worker.ts": `f();`,
+      "dist/a.js": `old();`,
+      "dist/worker.js": `old();`,
+    });
+    const read = (file: string) => fs.readFileSync(join(String(dir), file), "utf8");
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", "--watch", "src/a.ts", "src/worker.ts", "--outdir=dist"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const stdout = forEachLine(proc.stdout);
+    let line = stdout.next();
+    const first = await Promise.race([line, forEachLine(proc.stderr).next()]);
+    expect(first.value).toStartWith(`error: Refusing to overwrite input file "dist/worker.js"`);
+    expect(read("dist/worker.js")).toBe(`old();`);
+
+    fs.writeFileSync(join(String(dir), "src/both.js"), `edited();`);
+    // One write can start two builds, so the output is not read again once it is right.
+    let output = "";
+    while (!output.includes("edited()") && !(await line).done) {
+      output = read("dist/a.js");
+      line = stdout.next();
+    }
+    expect(output).toContain("edited()");
+  });
+
   test("a second build can replace the stylesheet that a plugin made up", async () => {
     using dir = tempDir("output-files", { "a.ts": `import "virtual";` });
     const setup = (build: Bun.PluginBuilder) => {

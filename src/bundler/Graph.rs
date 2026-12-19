@@ -190,6 +190,8 @@ bitflags::bitflags! {
         const IS_UNREAD_CSS_STUB = 1 << 3;
         /// A source phase import names this WebAssembly file.
         const IS_IMPORTED_AS_SOURCE = 1 << 4;
+        /// Every way to it from an entry point goes through a `require.resolve()`. Not set with `--watch`.
+        const IS_BEHIND_REQUIRE_RESOLVE = 1 << 5;
     }
 }
 

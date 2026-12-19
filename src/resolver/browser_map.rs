@@ -2,6 +2,7 @@
 
 use bun_core::strings;
 use bun_paths::Path;
+use bun_resolve_builtins::{Alias, Cfg};
 
 use crate::dir_info::DirInfoRef;
 use crate::is_package_path;
@@ -115,5 +116,43 @@ impl Resolver<'_> {
             b"" => Remapped::Disabled,
             path => Remapped::To { scope, path },
         })
+    }
+
+    /// Unlike in esbuild, the key "crypto" is for that module and not for a "pkg/crypto" that exists.
+    pub(crate) fn check_browser_map_for_subpath(
+        &mut self,
+        dir: DirInfoRef,
+        abs_path: &[u8],
+        kind: bun_ast::ImportKind,
+    ) -> Option<Remapped> {
+        let remapped = self.check_browser_map(dir, abs_path, BrowserPathKind::AbsolutePath)?;
+        let scope = dir.get_enclosing_browser_scope()?;
+        let browser_map = &scope.package_json?.browser_map;
+        let path: &[u8] = &Path::relative(scope.abs_path, abs_path).into_portable();
+        let extensions = self.opts.ext_order_slice(self.extension_order);
+        // The key applies as usual unless it could be the name of a module. "./crypto" is a path.
+        if browser_map.get(path).is_none()
+            // "crypto.js" is a file.
+            || extensions.iter().any(|ext| path.ends_with(ext))
+            // "lib/a" is a path, and "fs/promises" a module.
+            || (strings::contains_char(path, b'/') && !Alias::has(path, bun_ast::Target::Node, Cfg::default()))
+            // Nothing else could load, as with `"addon.node": false` for a file that is not shipped.
+            || !self.load_as_file_or_directory(abs_path, kind, &mut Default::default()).is_success()
+        {
+            return Some(remapped);
+        }
+
+        // The file can have a key of its own, like "./crypto.js".
+        let of_file = (self.load_as_file(abs_path, self.extension_order))
+            .and_then(|file| self.check_browser_map(dir, file.path, BrowserPathKind::AbsolutePath));
+        match of_file {
+            Some(Remapped::To { .. }) => of_file,
+            // What replaces the module stands in for a disabled file.
+            Some(Remapped::Disabled) => Some(remapped),
+            // Ignore the key and load the file, unless there is a "./crypto" key too.
+            None => browser_map
+                .get(&[b"./", path].concat()[..])
+                .map(|_| remapped),
+        }
     }
 }

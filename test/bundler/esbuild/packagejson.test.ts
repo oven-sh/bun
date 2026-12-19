@@ -802,9 +802,23 @@ describe("bundler", () => {
       run: { stdout },
     });
   }
+  itBundled("packagejson/BrowserBaseUrlIgnoresModuleKeyOfNestedFolder", {
+    files: {
+      "/entry.ts": `import "lib/crypto"`,
+      "/package.json": `{ "browser": { "fs": false } }`,
+      "/tsconfig.json": `{ "compilerOptions": { "baseUrl": "." } }`,
+      "/lib/package.json": `{ "browser": { "crypto": false } }`,
+      "/lib/crypto.ts": `console.log("crypto")`,
+    },
+    run: { stdout: "crypto" },
+  });
   // The importer and what is loaded are relative to node_modules.
   for (const [name, importer, specifier, json, loaded] of [
     ["SubpathKeyWithoutDot", "../entry", "pkg/lib/a", { browser: { "lib/a": "./shim" } }, "pkg/shim"],
+    ["SubpathMissingAddon", "../entry", "pkg/lib/b.node", { browser: { "lib/b.node": false } }, ""],
+    ["SubpathMissingAddonAtRoot", "../entry", "pkg/b.node", { browser: { "b.node": false } }, ""],
+    ["SubpathMissingAtRoot", "../entry", "pkg/b", { browser: { b: "./shim" } }, "pkg/shim"],
+    ["SubpathFolderWithoutIndex", "../entry", "pkg/lib", { browser: { lib: "./shim" } }, "pkg/shim"],
     ["SubpathThatDoesNotExist", "../entry", "pkg/lib/b", { browser: { "./lib/b.js": "./shim" } }, "pkg/shim"],
     ["SubpathToPackage", "../entry", "pkg/lib/a", { browser: { "./lib/a": "dep" } }, "dep/index"],
     ["SubpathToMissingPackage", "../entry", "pkg/lib/a", { browser: { "./lib/a": "missing" } }, "pkg/lib/a"],
@@ -834,6 +848,36 @@ describe("bundler", () => {
         "/node_modules/pkg/shim.js": `console.log("pkg/shim")`,
         "/node_modules/dep/index.js": `console.log("dep/index")`,
       },
+      run: { stdout: loaded },
+    });
+  }
+  // esbuild and webpack apply the module key "crypto" to "pkg/crypto". Bun deliberately does not.
+  for (const [name, specifier, browser, loaded] of [
+    ["Disabled", "pkg/crypto", { crypto: false }, "crypto"],
+    ["Remapped", "pkg/crypto", { crypto: "./web.js" }, "crypto"],
+    ["Scoped", "@scope/pkg/crypto", { crypto: false }, "crypto"],
+    ["Folder", "pkg/fs", { fs: false }, "fs/index"],
+    ["WithDot", "pkg/socket.io", { "socket.io": false }, "socket.io"],
+    ["WithSlash", "pkg/fs/promises", { "fs/promises": false }, "fs/promises"],
+    ["BesideFileKey", "pkg/crypto", { crypto: false, "./crypto.js": "./web.js" }, "web"],
+    ["ScopedBesideFileKey", "@scope/pkg/crypto", { crypto: false, "./crypto.js": "./web.js" }, "web"],
+    ["ScopedBesideFileKeyWithoutDot", "@scope/pkg/crypto", { crypto: false, "crypto.js": "./web.js" }, "web"],
+    ["BesideKeyOfAnotherFile", "pkg/crypto", { crypto: false, "./crypto.mjs": "./web.js" }, "crypto"],
+    ["BesideEqualPathKey", "pkg/crypto", { crypto: "./web.js", "./crypto": "./web.js" }, "web"],
+    ["BesideIndexKey", "pkg/fs", { fs: false, "./fs/index.js": "./web.js" }, "web"],
+    ["BesideDisabledIndex", "pkg/fs", { fs: false, "./fs": "./fs/index.js", "./fs/index.js": false }, ""],
+    ["UnlessItsFileIsDisabled", "pkg/crypto", { crypto: "./web.js", "./crypto.js": false }, "web"],
+  ] as const) {
+    const dir = `/node_modules/${specifier.startsWith("@") ? "@scope/" : ""}pkg`;
+    itBundled(`packagejson/BrowserModuleKeyIsNotForSubpath${name}`, {
+      files: Object.fromEntries([
+        ["/entry.js", `require("${specifier}")`],
+        [`${dir}/package.json`, JSON.stringify({ browser })],
+        ...["crypto", "fs/index", "fs/promises", "socket.io", "web"].map(it => [
+          `${dir}/${it}.js`,
+          `console.log("${it}")`,
+        ]),
+      ]),
       run: { stdout: loaded },
     });
   }

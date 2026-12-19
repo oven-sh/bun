@@ -462,6 +462,13 @@ If you set `target` to `"node"`, the bundle ends with a line that lists its expo
 
 To build an IIFE bundle, set `format` to `"iife"`. Bun wraps the bundle in an immediately invoked function expression and does not support exposing its exports under a global name.
 
+#### `import.meta` in CommonJS and IIFE bundles
+
+`import.meta` is a syntax error outside an ES module. In `"cjs"` and `"iife"` bundles for Node.js or the browser, Bun replaces it with an empty object and prints a warning. To give a property a value, use [`define`](#define).
+
+- With `"cjs"`, a direct read of `import.meta.url`, `.dir`, `.dirname`, `.path` or `.file` becomes its value for the source file on the build machine.
+- The script of an HTML page keeps the `import.meta` object, because the page loads it as a module.
+
 ### `jsx`
 
 Configures how JSX is compiled. An option that you set here [takes precedence](/runtime/jsx#configuration) over the same option in your project's `tsconfig.json`. In esbuild, `tsconfig.json` takes precedence.

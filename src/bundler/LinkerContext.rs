@@ -728,6 +728,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         }
 
         let mut chunks = compute_chunks(self, log)?;
+        self.warn_about_replaced_import_metas(&chunks, log)?;
 
         if log.has_errors() {
             return Err(LinkError::BuildFailed);
@@ -746,6 +747,72 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         self.graph.symbols.follow_all();
 
         Ok(chunks)
+    }
+
+    pub(crate) fn replaces_import_meta(&self, chunk: &Chunk) -> bool {
+        match self.options.output_format {
+            Format::Esm | Format::InternalBakeDev => false,
+            Format::Cjs if self.options.is_library => true,
+            Format::Cjs | Format::Iife => {
+                let entry_point = chunk.entry_point.source_index() as usize;
+                !self.graph.ast.items_target()[entry_point].is_bun()
+                    // Only the hashbang of the first entry point changes its target.
+                    && crate::target_from_hashbang(self.get_source(entry_point as u32).contents()).is_none()
+                    // A page has `<script type="module">`, whatever the format.
+                    && self.parse_graph().input_files.items_loader()[entry_point] != Loader::Html
+            }
+        }
+    }
+
+    fn warn_about_replaced_import_metas(
+        &self,
+        chunks: &[Chunk],
+        log: &Log,
+    ) -> Result<(), AllocError> {
+        let format = match self.options.output_format {
+            Format::Cjs => "cjs",
+            Format::Iife => "iife",
+            Format::Esm | Format::InternalBakeDev => return Ok(()),
+        };
+        if !bun_ast::Kind::Warn.should_print(log.level.get()) {
+            return Ok(());
+        }
+        let import_metas = self.graph.ast.items_import_meta();
+        let mut did_warn = AutoBitSet::init_empty(import_metas.len())?;
+        let files = (chunks.iter().filter(|it| self.replaces_import_meta(it)))
+            .flat_map(|it| it.files_with_parts_in_chunk.keys());
+        for &file in files {
+            let import_meta = import_metas[file as usize];
+            if import_meta.uses.is_empty() || did_warn.is_set(file as usize) {
+                continue;
+            }
+            did_warn.set(file as usize);
+            let is_live = (self
+                .graph
+                .top_level_symbol_to_parts(file, import_meta.ref_)
+                .iter())
+            .any(|&part| self.graph.parts_live[file as usize].is_set(part as usize));
+            for it in (import_meta.uses.iter()).filter(|it| is_live || it.is_inlined) {
+                let (dot, value) = match it.property {
+                    None => ("", "an empty object"),
+                    Some(_) if !it.is_inlined => (".", "undefined"),
+                    Some(_) if self.options.is_library => (".", "its value on this machine"),
+                    // Like `__dirname`, which is inlined without a warning.
+                    Some(_) => continue,
+                };
+                let note = b"Use the \"esm\" output format to keep \"import.meta\"";
+                log.add_range_warning_fmt_with_notes(
+                    Some(self.get_source(file)),
+                    Range { loc: it.loc, len: 0 },
+                    Box::new([bun_ast::range_data(None, Range::NONE, note)]),
+                    format_args!(
+                        "The \"{format}\" output format replaces \"import.meta{dot}{}\" with {value}",
+                        bstr::BStr::new(it.property.unwrap_or_default().slice())
+                    ),
+                );
+            }
+        }
+        Ok(())
     }
 
     #[cold]
@@ -1867,6 +1934,7 @@ impl<'a> LinkerContext<'_, 'a> {
         to_esm_ref: Ref,
         to_commonjs_ref: Ref,
         runtime_require_ref: Option<Ref>,
+        import_meta_is_empty: bool,
         source_index: Index,
         source: &Source,
         module_info: Option<&mut crate::analyze_transpiled_module::ModuleInfo>,
@@ -1931,9 +1999,12 @@ impl<'a> LinkerContext<'_, 'a> {
                 self.parse_graph().input_files.items_loader()[source_index.get() as usize],
             ),
             module_type: self.options.output_format,
-            import_meta_ref: ast.import_meta_ref,
-            import_meta_is_empty: self.options.is_library
-                && self.options.output_format == Format::Cjs,
+            import_meta_ref: if import_meta_is_empty {
+                ast.import_meta.ref_
+            } else {
+                Ref::NONE
+            },
+            import_meta_is_empty,
             print_dce_annotations: self.options.emit_dce_annotations,
             has_run_symbol_renamer: true,
             inline_script: ast.target == Target::Browser,

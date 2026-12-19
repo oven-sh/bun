@@ -3007,6 +3007,131 @@ describe("bundler", () => {
       api.expectFile("/out.js").not.toMatch(/[^\.:]module/); // `.module` and `node:module` are ok.
     },
   });
+  for (const format of ["cjs", "iife"] as const) {
+    const replaces = (text: string) => `The "${format}" output format replaces ${text}`;
+    for (const target of ["node", "browser"] as const) {
+      for (const minify of [false, true]) {
+        itBundled(`edgecase/ImportMetaOutsideESM-${format}-${target}${minify ? "-minify" : ""}`, {
+          files: {
+            "/entry.js": /* js */ `
+              import { count, early } from "esm";
+              const import_meta = "mine";
+              console.log(typeof import.meta.env, JSON.stringify(import.meta), import.meta.defined, import_meta);
+              console.log(early, count(), require("commonjs"), require("lazy").value);
+            `,
+            "/node_modules/esm/index.js": /* js */ `
+              export { early } from "./cycle.js";
+              export function count() {
+                return (import.meta.count = (import.meta.count ?? 0) + 1);
+              }
+            `,
+            "/node_modules/esm/cycle.js": `import { count } from "./index.js"; export const early = count();`,
+            "/node_modules/commonjs/index.js": `module.exports = import.meta?.env?.MODE ?? "none";`,
+            "/node_modules/lazy/index.js": `export const { value = "default" } = import.meta;`,
+          },
+          format,
+          target,
+          backend: "cli",
+          outfile: "/out.cjs",
+          define: { "import.meta.defined": "3" },
+          minifySyntax: minify,
+          minifyIdentifiers: minify,
+          minifyWhitespace: minify,
+          bundleWarnings: {
+            "/entry.js": [replaces(`"import.meta.env" with undefined`), replaces(`"import.meta" with an empty object`)],
+            "/node_modules/esm/index.js": Array(2).fill(replaces(`"import.meta.count" with undefined`)),
+            "/node_modules/commonjs/index.js": [replaces(`"import.meta" with an empty object`)],
+            "/node_modules/lazy/index.js": [replaces(`"import.meta" with an empty object`)],
+          },
+          run: { runtime: "node", stdout: "undefined {} 3 mine\n1 2 none default" },
+        });
+      }
+      itBundled(`edgecase/ImportMetaPathsOutsideESM-${format}-${target}`, {
+        files: {
+          "/entry.js": `console.log(String(import.meta.url?.slice(-8)), String(import.meta.path?.slice(-8)));`,
+        },
+        format,
+        target,
+        backend: "cli",
+        outfile: "/out.cjs",
+        bundleWarnings:
+          format === "cjs"
+            ? undefined
+            : {
+                "/entry.js": ["url", "path"].map(name => replaces(`"import.meta.${name}" with undefined`)),
+              },
+        run: { runtime: "node", stdout: format === "cjs" ? "entry.js entry.js" : "undefined undefined" },
+      });
+    }
+    test.concurrent(`edgecase/ImportMetaOutsideESM-${format} in a file that a page and scripts share`, async () => {
+      using dir = tempDir("import-meta-shared", {
+        "page.html": `<script type="module" src="./shared.js"></script>`,
+        "a.js": `import "./shared.js"; import "./unused.js";`,
+        "unused.js": `globalThis.ran = true; export const unused = () => import.meta.unused;`,
+        "b.js": `import "./shared.js";`,
+        "shared.js": `console.log(import.meta.env);`,
+      });
+      const { outputs, logs } = await Bun.build({
+        entrypoints: ["page.html", "a.js", "b.js"].map(name => join(String(dir), name)),
+        format,
+        target: "browser",
+      });
+      const scripts = outputs.filter(it => it.path.endsWith(".js"));
+      const printed = await Promise.all(
+        scripts.map(async it => [
+          it.path.match(/\b([ab])\.js$/)?.[1] ?? "page",
+          (await it.text()).match(/log\((.*)\)/)?.[1],
+        ]),
+      );
+      expect(Object.fromEntries(printed)).toEqual({
+        page: "import.meta.env",
+        a: "(import_meta ??= {}).env",
+        b: "(import_meta ??= {}).env",
+      });
+      expect(logs.map(it => it.message)).toEqual([replaces(`"import.meta.env" with undefined`)]);
+    });
+    for (const [entryPoint, target] of [
+      ["/page.html", "browser"],
+      ["/server.js", "bun"],
+    ] as const) {
+      itBundled(`edgecase/ImportMetaStaysInPage-${format}-${target}`, {
+        files: {
+          "/server.js": `import page from "./page.html"; console.log(page);`,
+          "/page.html": `<script type="module" src="./script.js"></script>`,
+          "/script.js": `console.log(import.meta.resolve("./a.js"));`,
+        },
+        entryPoints: [entryPoint],
+        format,
+        target,
+        backend: "cli",
+        outdir: "/out",
+        onAfterBundle(api) {
+          const [, script] = api.readFile("/out/page.html").match(/src="(.+?)"/)!;
+          api.expectFile(`/out/${script}`).toContain(`import.meta.resolve("./a.js")`);
+        },
+      });
+    }
+  }
+  for (const [target, hashbang] of [
+    ["bun", ""],
+    ["browser", "#!/usr/bin/env bun\n"],
+  ] as const) {
+    itBundled(`edgecase/ImportMetaStaysInIIFEForBun-${target}`, {
+      files: {
+        "/entry.js": `${hashbang}import { file } from "./other.js"; console.log(import.meta.file, file);`,
+        "/other.js": `export { file } from "./third.js";`,
+        "/third.js": `export const file = import.meta.file;`,
+        "/second.js": `${hashbang}console.log(import.meta.file);`,
+      },
+      entryPoints: ["/entry.js", "/second.js"],
+      format: "iife",
+      target,
+      run: [
+        { file: "/out/entry.js", stdout: "entry.js entry.js" },
+        { file: "/out/second.js", stdout: "second.js" },
+      ],
+    });
+  }
   itBundled("edgecase/build-cjs-module#20308", {
     files: {
       "/entry.ts": /* js */ `

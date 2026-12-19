@@ -50,7 +50,7 @@ describe("bundler", () => {
     },
     define: { MODE: '"production"' },
     format: "iife",
-    onAfterBundle: api => api.expectFile("/out.js").not.toMatch(/import\.meta|DROP/),
+    onAfterBundle: api => api.expectFile("/out.js").not.toMatch(/import\.meta|\.glob\(|DROP/),
     run: { stdout: "started" },
   });
 

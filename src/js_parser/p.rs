@@ -251,8 +251,7 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) filename_ref: Ref,
     pub(crate) dirname_ref: Ref,
     pub(crate) import_meta_ref: Ref,
-    /// Each `import.meta` of a CommonJS library to warn about, and the property that is read from it.
-    pub(crate) import_metas: Vec<(bun_ast::Loc, Option<&'a [u8]>)>,
+    pub(crate) import_metas: Vec<js_ast::ast_result::ImportMetaUse>,
     pub(crate) hmr_api_ref: Ref,
 
     /// Used to track the `feature` function from `import { feature } from "bun:bundle"`.
@@ -8347,6 +8346,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             const_values,
             ts_enums,
             import_meta_ref: self.import_meta_ref,
+            import_metas: bun_ast::StoreSlice::new(arena.alloc_slice_copy(&self.import_metas)),
             depends_on_more_than_source: self.depends_on_more_than_source(),
             has_deferred_requires: self.has_deferred_requires,
 

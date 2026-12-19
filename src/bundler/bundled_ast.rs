@@ -54,7 +54,7 @@ pub struct BundledAst<'arena> {
     pub(crate) exports_ref: Ref,
     pub(crate) module_ref: Ref,
     pub(crate) wrapper_ref: Ref,
-    pub(crate) import_meta_ref: Ref,
+    pub(crate) import_meta: ImportMeta,
     pub(crate) top_level_await_keyword: bun_ast::Range,
     pub tla_check: TlaCheck,
 
@@ -103,7 +103,7 @@ bun_collections::multi_array_columns! {
         exports_ref: Ref,
         module_ref: Ref,
         wrapper_ref: Ref,
-        import_meta_ref: Ref,
+        import_meta: ImportMeta,
         top_level_await_keyword: bun_ast::Range,
         tla_check: TlaCheck,
         named_imports: NamedImports,
@@ -119,6 +119,20 @@ bun_collections::multi_array_columns! {
         ts_enums: bun_ast::ast_result::TsEnumsMap,
         flags: Flags,
     }
+}
+
+/// For the chunks that replace `import.meta`.
+#[derive(Clone, Copy)]
+pub struct ImportMeta {
+    pub(crate) ref_: Ref,
+    pub(crate) uses: StoreSlice<bun_ast::ast_result::ImportMetaUse>,
+}
+
+impl ImportMeta {
+    pub(crate) const NONE: Self = Self {
+        ref_: Ref::NONE,
+        uses: StoreSlice::EMPTY,
+    };
 }
 
 bitflags::bitflags! {
@@ -163,7 +177,7 @@ impl<'arena> BundledAst<'arena> {
             exports_ref: Ref::NONE,
             module_ref: Ref::NONE,
             wrapper_ref: Ref::NONE,
-            import_meta_ref: Ref::NONE,
+            import_meta: ImportMeta::NONE,
             top_level_await_keyword: bun_ast::Range::NONE,
             tla_check: TlaCheck::default(),
             named_imports: NamedImports::default(),
@@ -229,7 +243,10 @@ impl<'arena> BundledAst<'arena> {
             exports_ref: ast.exports_ref,
             module_ref: ast.module_ref,
             wrapper_ref: ast.wrapper_ref,
-            import_meta_ref: ast.import_meta_ref,
+            import_meta: ImportMeta {
+                ref_: ast.import_meta_ref,
+                uses: ast.import_metas,
+            },
             top_level_await_keyword: ast.top_level_await_keyword,
             tla_check: TlaCheck::default(),
             // These are used when bundling. They are filled in during the parser pass

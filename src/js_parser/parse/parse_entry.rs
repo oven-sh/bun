@@ -163,6 +163,8 @@ pub struct Options<'a, 'log> {
     /// Used for inlining the state of import.meta.main during visiting
     pub import_meta_main_value: Option<bool>,
     pub lower_import_meta_main_for_node_js: bool,
+    /// The file can end up in a chunk that is not an ES module, which prints `import.meta` as `(import_meta ??= {})`.
+    pub may_replace_import_meta: bool,
 
     /// When using react fast refresh or server components, the framework is
     /// able to customize what import sources are used.
@@ -269,6 +271,7 @@ impl Options<'_, '_> {
             resolve_dir: None,
             import_meta_main_value: self.import_meta_main_value,
             lower_import_meta_main_for_node_js: self.lower_import_meta_main_for_node_js,
+            may_replace_import_meta: self.may_replace_import_meta,
             framework: self.framework,
             repl_mode: self.repl_mode,
             lower_toml_datetimes: self.lower_toml_datetimes,
@@ -352,6 +355,7 @@ impl Options<'_, '_> {
             resolve_dir: None,
             import_meta_main_value: None,
             lower_import_meta_main_for_node_js: false,
+            may_replace_import_meta: false,
             framework: None,
             repl_mode: false,
             lower_toml_datetimes: loader == options::Loader::Toml,
@@ -1389,7 +1393,6 @@ impl<'a, 'log> Parser<'a, 'log> {
         let _postvisit_tracer = bun_core::perf::trace("JSParser::postvisit");
 
         if p.import_meta_ref.is_valid() {
-            p.warn_about_import_metas();
             let (ref_, loc) = (p.import_meta_ref, bun_ast::Loc::EMPTY);
             let decls = G::DeclList::init_one(G::Decl {
                 binding: p.b(B::Identifier { r#ref: ref_ }, loc),

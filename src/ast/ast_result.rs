@@ -106,6 +106,8 @@ pub struct Ast<'a> {
     /// We use this with `commonjs_at_runtime` to re-export CommonJS
     pub has_commonjs_export_names: bool,
     pub import_meta_ref: Ref,
+    /// What the linker warns about if it replaces `import.meta`.
+    pub import_metas: StoreSlice<ImportMetaUse>,
     /// Output depends on more than the source text (macros, `import.meta.glob`), so don't cache it.
     pub depends_on_more_than_source: bool,
     /// See `Symbol::is_deferred_require`.
@@ -156,6 +158,7 @@ impl<'a> Ast<'a> {
             ts_enums: Default::default(),
             has_commonjs_export_names: false,
             import_meta_ref: Ref::NONE,
+            import_metas: StoreSlice::EMPTY,
             depends_on_more_than_source: false,
             has_deferred_requires: false,
         }
@@ -292,4 +295,12 @@ impl<'a> Ast<'a> {
     // `Drop` deallocates through the allocator each instance was constructed
     // with, so arena-vs-heap conditional-free is encoded in the type — no
     // explicit body needed.
+}
+
+#[derive(Clone, Copy)]
+pub struct ImportMetaUse {
+    pub loc: crate::Loc,
+    pub property: Option<StoreStr>,
+    /// The property became a path of the source file.
+    pub is_inlined: bool,
 }

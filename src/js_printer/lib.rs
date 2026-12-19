@@ -1447,7 +1447,7 @@ pub struct Options<'a> {
     pub module_preload_ref: Ref,
     pub require_ref: Option<Ref>,
     pub import_meta_ref: Ref,
-    /// It's a syntax error in CommonJS.
+    /// It's a syntax error outside an ES module.
     pub import_meta_is_empty: bool,
     pub hmr_ref: Ref,
     pub indent: Indentation,

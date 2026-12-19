@@ -1301,6 +1301,7 @@ impl<'a> Transpiler<'a> {
                     resolve_dir: None,
                     import_meta_main_value: None,
                     lower_import_meta_main_for_node_js: false,
+                    may_replace_import_meta: false,
                     framework: None,
                     repl_mode: self.options.repl_mode,
                     lower_toml_datetimes: false,

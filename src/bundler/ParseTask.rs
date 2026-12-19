@@ -2315,6 +2315,13 @@ pub mod parse_worker {
             opts.lower_import_meta_main_for_node_js = true;
         }
 
+        // `LinkerContext::replaces_import_meta` decides for each chunk.
+        opts.may_replace_import_meta = match output_format {
+            options::Format::Cjs => topts.is_library || !topts.target.is_bun(),
+            options::Format::Iife => !topts.target.is_bun(),
+            options::Format::Esm | options::Format::InternalBakeDev => false,
+        };
+
         opts.tree_shaking = if task.source_index.is_runtime() {
             true
         } else {

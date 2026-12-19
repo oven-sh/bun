@@ -14,9 +14,6 @@ pub struct SendFile {
     pub content_size: usize,
 }
 
-/// A receiver that takes everything at once would keep the HTTP thread here, and every other request waiting, until the end of the file.
-const MAX_COPIED_IN_ONE_TURN: usize = 1024 * 1024;
-
 impl SendFile {
     /// Over TLS it goes out in chunks, read as the connection takes them. An HTTP/2 or HTTP/3 session needs the body in memory.
     pub fn is_eligible(url: &URL, forced_protocol: Option<Protocol>) -> bool {
@@ -57,11 +54,7 @@ impl SendFile {
             .get_or_insert_with(|| vec![0; 256 * 1024].into_boxed_slice());
         // Start small and double. A writable event can mean very little room.
         let mut chunk: usize = 16 * 1024;
-        let mut copied = 0;
         loop {
-            if copied >= MAX_COPIED_IN_ONE_TURN && self.remain > 0 {
-                return Status::NextTurn;
-            }
             let want = chunk.min(self.remain);
             if want == 0 {
                 return Status::Done;
@@ -78,7 +71,6 @@ impl SendFile {
             };
             self.offset += wrote;
             self.remain -= wrote;
-            copied += wrote;
             if wrote < read {
                 return Status::Again;
             }
@@ -166,6 +158,4 @@ pub(crate) enum Status {
     Done,
     Err(crate::Error),
     Again,
-    /// The connection has room left, so it doesn't poll for writable.
-    NextTurn,
 }

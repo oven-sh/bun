@@ -1246,43 +1246,6 @@ describe.concurrent("Bun.file", () => {
       expect(fixtureMaxRSS - baselineMaxRSS).toBeLessThan(length / 2);
     });
 
-    it.skipIf(isWindows)("lets other requests through while it is sent", async () => {
-      const length = 1024 * 1024 * 1024;
-      const path = join(tmpdirSync(), "body");
-      const fd = openSync(path, "w");
-      ftruncateSync(fd, length);
-      closeSync(fd);
-      const script = `
-        const server = Bun.serve({
-          port: 0,
-          tls: ${JSON.stringify({ cert: tls.cert, key: tls.key })},
-          maxRequestBodySize: ${2 * length},
-          async fetch({ body }) {
-            let received = 0;
-            for await (const chunk of body) {
-              if (received === 0) console.log("started");
-              received += chunk.byteLength;
-            }
-            return new Response(String(received));
-          },
-        });
-        console.log(server.url.href);
-      `;
-      await using receiver = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "inherit" });
-      const lines = receiver.stdout.pipeThrough(new TextDecoderStream()).getReader();
-      const url = (await lines.read()).value!.trim();
-      using other = serve({ port: 0, fetch: () => new Response("other") });
-      let isSent = false;
-      const sent = fetch(url, { method: "PUT", body: Bun.file(path), tls: { ca: tls.cert } }).then(async response => {
-        isSent = true;
-        return response.text();
-      });
-      expect((await lines.read()).value).toBe("started\n");
-      expect(await (await fetch(other.url)).text()).toBe("other");
-      expect(isSent).toBe(false);
-      expect(await sent).toBe(String(length));
-    });
-
     it.skipIf(isWindows)("rejects if the file gets shorter meanwhile", async () => {
       const path = join(tmpdirSync(), "body");
       await Bun.write(path, new Uint8Array(size));

@@ -887,6 +887,7 @@ describe.concurrent("started as node", () => {
     [["--build-snapshot", "-"], ""],
     [["--build-snapshot", "-i"], ""],
     [["--build-snapshot", "--no-build-snapshot"], ""],
+    [["--build-snapshot-config", "a.json", "--no-build-snapshot"], ""],
     [[], "--snapshot-blob=a.blob"],
   ])("node %j with NODE_OPTIONS=%j runs the program", async (args, NODE_OPTIONS) => {
     const source = "process.exit(3)\n";
@@ -2434,7 +2435,15 @@ throw error;`,
       [["--user-agent", "a", "--revision"], 0],
       [["--user-agent=a", "--revision"], 0],
     ])("tells --revision from the value of another flag in %j", async (args, exitCode) => {
-      expect(await node({ "a.js": "process.exit(3)" }, [...args, "a.js"])).toMatchObject({ stderr: "", exitCode });
+      const stdout = exitCode ? "" : expect.stringContaining(Bun.revision.slice(0, 9));
+      expect(await node({ "a.js": "process.exit(3)" }, [...args, "a.js"])).toEqual({ stdout, stderr: "", exitCode });
+    });
+
+    test.each([
+      [["--version", "--revision"], process.version],
+      [["--user-agent", "--env-file=a", "--title=b", "-p", "process.title"], "b"],
+    ])("%j prints %s", async (args, line) => {
+      expect(await node({}, args)).toEqual({ stdout: line + "\n", stderr: "", exitCode: 0 });
     });
 
     test.each(["install.js", "install/index.js", "install"])("prefers the file %s to a command", async name => {

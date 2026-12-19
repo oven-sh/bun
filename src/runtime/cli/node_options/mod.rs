@@ -1026,12 +1026,13 @@ pub(crate) fn reject_unsupported_modes() {
     for (name, builds_executable) in [
         ("--build-sea", true),
         ("--experimental-sea-config", true),
-        // Before the flag that it implies.
-        ("--build-snapshot-config", false),
         ("--build-snapshot", false),
         ("--prof-process", false),
     ] {
         if is_on_command_line(name) {
+            let config = "--build-snapshot-config";
+            let is_implied = name == "--build-snapshot" && is_on_command_line(config);
+            let name = if is_implied { config } else { name };
             Output::err_generic("Bun does not support {}", (name,));
             if builds_executable {
                 bun_core::note!("use \"bun build --compile\" to build a single-file executable");
@@ -1120,7 +1121,7 @@ pub(crate) fn load_as_node() -> NodeCommandLine {
     }
     let mut bun_args = parsed.bun_args.iter();
     while let Some(arg) = bun_args.next() {
-        if **arg == *b"--revision" {
+        if **arg == *b"--revision" && !is_on_command_line("--version") {
             super::print_revision_and_exit();
         }
         if bun_param_takes_next_arg(arg) == Some(true) {
@@ -1129,10 +1130,12 @@ pub(crate) fn load_as_node() -> NodeCommandLine {
     }
 
     let mut flags = preset.to_vec();
+    let settings = to_args_excluding(&parsed.settings, RUN_MODE_FLAGS)
+        .into_iter()
+        .filter(|arg| !arg.starts_with(b"--env-file="));
     flags.extend(
         (parsed.bun_args.into_iter())
-            .chain(to_args_excluding(&parsed.settings, RUN_MODE_FLAGS))
-            .filter(|arg| !arg.starts_with(b"--env-file="))
+            .chain(settings)
             .map(|arg| super::cli_dupe(&arg)),
     );
     NodeCommandLine {

@@ -280,17 +280,9 @@ JSC::EncodedJSValue builtinLoader(JSC::JSGlobalObject* globalObject, JSC::CallFr
         if (hasRun)
             return JSC::JSValue::encode(jsUndefined());
     }
-    scope.release();
-    runBuiltinLoader(global, mod, specifier, specifierWtfString, loaderType);
-    return JSC::JSValue::encode(jsUndefined());
-}
-
-void runBuiltinLoader(Zig::GlobalObject* global, JSCommonJSModule* mod, JSValue specifier, const WTF::String& specifierWtfString, BunLoaderType loaderType, const CodeString* contents)
-{
-    JSC::VM& vm = global->vm();
-    auto scope = DECLARE_THROW_SCOPE(vm);
     BunString specifierBunString = Bun::toString(specifierWtfString);
     BunString empty = BunStringEmpty;
+    JSC::VM& vm = globalObject->vm();
     ErrorableResolvedSource res;
 
     JSValue result = fetchCommonJSModuleNonBuiltin<true>(
@@ -305,9 +297,8 @@ void runBuiltinLoader(Zig::GlobalObject* global, JSCommonJSModule* mod, JSValue 
         mod,
         specifierWtfString,
         loaderType,
-        scope,
-        contents);
-    RETURN_IF_EXCEPTION(scope, );
+        scope);
+    RETURN_IF_EXCEPTION(scope, {});
     if (result == jsNumber(-1)) {
         // ESM
         JSC::JSFunction* requireESM = global->requireESMFromHijackedExtension();
@@ -316,9 +307,13 @@ void runBuiltinLoader(Zig::GlobalObject* global, JSCommonJSModule* mod, JSValue 
         JSC::CallData callData = JSC::getCallData(requireESM);
         NakedPtr<JSC::Exception> returnedException = nullptr;
         JSC::profiledCall(global, JSC::ProfilingReason::API, requireESM, callData, mod, args, returnedException);
-        if (returnedException) [[unlikely]]
-            throwException(global, scope, returnedException->value());
+        if (returnedException) [[unlikely]] {
+            throwException(globalObject, scope, returnedException->value());
+            return {};
+        }
     }
+
+    return JSC::JSValue::encode(jsUndefined());
 }
 
 } // namespace Bun

@@ -146,9 +146,6 @@ JSValue fetchCommonJSModuleNonBuiltin(
     JSC::ThrowScope& scope,
     const CodeString* pluginContents = nullptr);
 
-// What the default handlers of require.extensions do. `contents` stands in for the text of the file.
-void runBuiltinLoader(Zig::GlobalObject*, JSCommonJSModule*, JSC::JSValue specifier, const WTF::String& specifierWtfString, BunLoaderType, const CodeString* contents = nullptr);
-
 JSValue resolveAndFetchBuiltinModule(
     Zig::GlobalObject* globalObject,
     const BunString* specifier);

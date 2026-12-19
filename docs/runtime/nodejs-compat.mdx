@@ -590,7 +590,6 @@ With [`--bun`](/runtime#bun), or through a link named `node`, Bun follows Node.j
 - Workers are stopped and joined at exit.
 - The global `postMessage` is `undefined` on the main thread.
 - A file without module syntax is CommonJS. `require()` refuses an ES module graph with top-level `await`.
-- A `require.extensions` handler that replaces `module._compile()` gets the file as it is written. Under `bun`, it gets the transpiled text. Neither calls it for a valid ES module.
 - `fetch()` sends Node's default headers and follows the dispatchers of `undici`. It reads `HTTP_PROXY` and `HTTPS_PROXY` as it does in `bun`.
 - A `Request` or `Response` with a string body has a default `Content-Type` in its `headers`.
 - `--inspect` listens on port `9229`, and `SIGUSR1` starts the inspector.

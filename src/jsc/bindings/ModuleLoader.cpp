@@ -1066,7 +1066,7 @@ JSValue fetchCommonJSModuleNonBuiltin(
     JSC::JSModuleLoader* loader = Bun::moduleLoaderOf(globalObject, scope, target->moduleGraph());
     RETURN_IF_EXCEPTION(scope, {});
     CodeString codeFromHooks;
-    if (isExtension && !pluginContents && globalObject->moduleHooks()) [[unlikely]] {
+    if (isExtension && globalObject->moduleHooks()) [[unlikely]] {
         JSValue loaded = loadRequireWithHooks(globalObject, specifierValue, true);
         RETURN_IF_EXCEPTION(scope, {});
         if (loaded) {
@@ -1087,13 +1087,6 @@ JSValue fetchCommonJSModuleNonBuiltin(
         JSC::callRemovable<Bun::Feature::RuntimeTranspiler, JSC::RemovedFeatureStub::Abort, Bun__transpileVirtualModule>(globalObject, specifier, referrer, &pluginContents->string, pluginContents->loader, pluginContents->moduleType, res);
     } else {
         Bun__transpileFile(bunVM, globalObject, specifier, referrer, typeAttribute, res, false, !isExtension, forceLoaderType);
-        // Not for an ES module: an import of it, which no hook sees, would make a second instance.
-        if (isExtension && Bun__pretendsToBeNode && forceLoaderType != BunLoaderTypeJSON && (!res->success || res->result.value.isCommonJSModule)) {
-            bool didCall = target->callOverriddenCompileWithTextOfFile(globalObject, specifierWtfString, specifierValue, forceLoaderType);
-            RETURN_IF_EXCEPTION(scope, {});
-            if (didCall)
-                return target;
-        }
     }
     if (res->success && res->result.value.isCommonJSModule) {
         if constexpr (isExtension) {

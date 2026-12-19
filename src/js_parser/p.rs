@@ -267,7 +267,7 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
 
     pub(crate) hoisted_ref_for_sloppy_mode_block_fn: RefRefMap,
     /// Variables, classes and enums that keep a block-level function of their name from being hoisted,
-    /// such as the `let f` in `{ function f() {} } return; let f`. Only filled when there is no renamer.
+    /// such as the `let f` in `{ function f() {} } return; let f`.
     pub(crate) names_that_stop_block_fn: RefMap,
 
     /// `export =` or `import x = require()`. TypeScript compiles such a file to CommonJS in strict mode.
@@ -2982,7 +2982,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     _ => {
                         // If this were inlined or removed, the engine would hoist the function
                         existing.use_count_estimate += u32::from(keeps_names);
-                        if keeps_names && !existing.kind.is_function() {
+                        if !existing.kind.is_function() {
                             self.names_that_stop_block_fn.insert(ref_, ());
                         }
                         return false;
@@ -2997,32 +2997,26 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             Some((js_ast::scope::Kind::FunctionArgs, Some(member))) => {
                 self.symbols[member.inner_index() as usize].kind != Kind::Hoisted
             }
+            // Node.js wraps a CommonJS file in a function with these parameters.
+            // Without a renamer the function stays as it is, and the engine takes care of this.
+            None if !keeps_names
+                && matches!(
+                    name,
+                    b"exports" | b"require" | b"module" | b"__filename" | b"__dirname"
+                ) =>
+            {
+                self.options.module_type != options::ModuleType::Cjs
+                    && !matches!(self.source.path.name().ext, b".cjs" | b".cts")
+            }
             _ => true,
         }
-    }
-
-    /// Whether `stmt` declares a name that `can_hoist_block_level_fn` relies on, even if it never runs.
-    pub(crate) fn stmt_stops_block_level_fn(&self, stmt: Stmt) -> bool {
-        let mut found = false;
-        let mut check = |name: LocRef| {
-            found |= self.names_that_stop_block_fn.contains_key(&name.ref_);
-        };
-        match stmt.data {
-            js_ast::StmtData::SLocal(local) if local.kind != S::Kind::KVar => {
-                for decl in local.decls.iter() {
-                    decl.binding.for_each_identifier(&mut check);
-                }
-            }
-            js_ast::StmtData::SClass(class) => class.class.class_name.into_iter().for_each(check),
-            _ => {}
-        }
-        found
     }
 
     /// A top-level enum or namespace is printed as a `var`, which the engine would assign this function to.
     pub(crate) fn would_block_level_fn_replace_enum(&self, name: Ref) -> bool {
         use js_ast::symbol::Kind;
         TYPESCRIPT
+            && !self.will_use_renamer()
             && self.fn_or_arrow_data_visit.is_outside_fn_or_arrow
             && self
                 .hoisted_ref_for_sloppy_mode_block_fn

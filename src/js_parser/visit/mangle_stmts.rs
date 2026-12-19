@@ -19,8 +19,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
-    /// Whether a statement that follows a "throw" or another jump in its list has to stay.
-    fn should_keep_unreachable_stmt(&self, stmt: Stmt) -> bool {
+    /// What has to stay of a statement that follows a "throw" or another jump in its list.
+    fn mangle_stmt_after_jump(&mut self, stmt: Stmt) -> Option<Stmt> {
         // An "export {id}" anywhere in the file can name a declaration of the module scope
         let is_exportable = self.is_in_module_scope()
             && match stmt.data {
@@ -28,9 +28,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 StmtData::SLocal(local) => local.kind != S::Kind::KVar,
                 _ => false,
             };
-        is_exportable
-            || self.stmt_stops_block_level_fn(stmt)
-            || SideEffects::should_keep_stmt_in_dead_control_flow(stmt, self.arena)
+        if is_exportable {
+            return Some(stmt);
+        }
+        self.mangle_unreachable_stmt(stmt)
     }
 
     #[inline(never)]
@@ -51,10 +52,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         let mut result = ListManaged::with_capacity_in(stmts.len(), self.arena);
         let mut is_control_flow_dead = false;
-        for &stmt in stmts.iter() {
-            if is_control_flow_dead && !self.should_keep_unreachable_stmt(stmt) {
+        for &(mut stmt) in stmts.iter() {
+            if is_control_flow_dead {
                 // Strip unnecessary statements if the control flow is dead here
-                continue;
+                match self.mangle_stmt_after_jump(stmt) {
+                    Some(kept) => stmt = kept,
+                    None => continue,
+                }
             }
 
             let mut steps = 0;

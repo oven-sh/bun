@@ -15,11 +15,11 @@ import { describeWorld } from "./world";
 
 /** Hashes of the bundler's helpers that builtins.h stands in for, by role, as they are spelled without and with --minify-syntax. */
 const HELPERS = [
-  [2791538910, 4171126478],
+  [2791538910, 4171126478, 2034359550, 134426379],
   [1959554819, 630211720],
   [1801506771, 3871027662],
   [],
-  [996422471],
+  [996422471, 2866157390],
   [712463696],
 ];
 /** This role only asks for copies. */

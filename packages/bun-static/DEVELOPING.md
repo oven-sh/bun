@@ -208,6 +208,11 @@ The fuzzers in `test/fuzzers/proofs` build with and without it. Each kind of mis
 
 `test/checkers.test.ts` plants a mistake for each checker and fuzzer, which that has to find. Give a new one its own.
 
+### Claims
+
+`BUN_STATIC_CLAIMS=1` during a build makes inferred code test what it otherwise trusts (`src/claims.ts`): the kind, range and class of each result, parameter, narrowing and named store, and each index whose check was removed.
+The program ends with "a wrong claim". It works with any test or fuzzer, so use it after a change to inference. Not tested: results that are taken for constants, value classes, and what is stored under a computed key until it is read.
+
 ### Dangling references
 
 `BUN_STATIC_DANGLING=1` during a build with `--check` tests the code that ownership really emits (`static_tier/dangling.h`). A dropped cell gets a

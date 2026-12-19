@@ -1008,7 +1008,7 @@ Without a proof, code compares the header that the profile has seen, or those of
 ## 11. Invariants
 
 Generated code trusts the analyses, so a mistake in one is memory corruption. There is no formal proof. The code of parts has a verifier for its
-loads and stores (`src/parts/audit.ts`) and one for its owners (`drops.ts`), and the runtime has one for reentry (`test/reentry.ts`). Inferred code, which includes the prelude, only has testing under `--check`.
+loads and stores (`src/parts/audit.ts`) and one for its owners (`drops.ts`), and the runtime has one for reentry (`test/reentry.ts`). Inferred code, which includes the prelude, only has testing under `--check` and `BUN_STATIC_CLAIMS`.
 
 1. **A type covers every value that can arrive.** That includes values that C++ stores or returns, and a key with two spellings, such as `undefined` and `"undefined"`.
 2. **Whatever depends on a fact subscribes to it** with `#read`. Otherwise the result depends on the order of evaluation.

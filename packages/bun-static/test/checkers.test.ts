@@ -234,3 +234,50 @@ console.log(JSON.stringify(kept));`;
     expect(await fuzz(kind, mistakes, cases, seed)).toBe(`0 findings in ${cases} cases\n`);
   });
 });
+
+describe.concurrent.skipIf(!hasTier)("a wrong claim of inference", () => {
+  // None of the mistakes changes what this prints.
+  const source = `const list = [1, 2], o = { low: 0 };
+list.push(process.argv.length);
+const text = "" + list[2];
+o.low = text.length & 7;
+let count = 0;
+for (let n = 0; n <= list.length; n++) if (list[n] !== 12345) count++;
+console.log(count > 0 && o.low < 8 ? "right" : "wrong");`;
+  test.each<[string, Mistake | undefined, RegExp]>([
+    ["is not reported if there is none", undefined, /^right\n$/],
+    [
+      "about a result",
+      [
+        "../infer.ts",
+        /: T\.LENGTH;(?=\n +else if \(arm.how === "computed")/,
+        ": i.instance.fn.prelude ? T.LENGTH : T.int(2, 99);",
+      ],
+      /result of get length/,
+    ],
+    [
+      "about a field",
+      ["../infer.ts", /this\.#assign\(arm\.field, value\)/, 'this.#assign(arm.field, key === "low" ? NEVER : value)'],
+      /value of set low/,
+    ],
+    [
+      "about an index",
+      [
+        "../infer.ts",
+        /v\.x\.test !== \(v\.x\.holds \? "lt" : "ge"\)/,
+        '$& && (v.x.test !== "le" || this.current.fn.prelude)',
+      ],
+      /index of get/,
+    ],
+  ])("%s", async (_, mistake, expected) => {
+    using directory = tempDir("static-claims", { "main.js": source });
+    const cli = plant(`${directory}`, ...(mistake ? [mistake] : []));
+    const [entry, outfile] = ["main.js", "main"].map(name => join(`${directory}`, name));
+    for (const flags of [[], ["--without", "closed"]]) {
+      expect(await run({ BUN_STATIC_CLAIMS: "1" }, bunExe(), cli, entry, "-o", outfile, ...flags)).toMatchObject({
+        exitCode: 0,
+      });
+      expect((await run({}, outfile)).text).toMatch(expected);
+    }
+  });
+});

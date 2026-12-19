@@ -2,6 +2,7 @@
 import { types } from "node:util";
 import { Builders } from "./builders";
 import { Chains } from "./chains";
+import { Claims } from "./claims";
 import { ownerOfCode, UNSEEN, type Frame, type FrameOwner } from "./frames";
 import { hashOf, Image, STRING_TAG } from "./image";
 import {
@@ -80,7 +81,7 @@ import {
 } from "./lir";
 import { hasDirective } from "./lower";
 import { NATIVES, OPERAND_KINDS } from "./natives";
-import { isConstructor } from "./open/lower";
+import { CALLEE, isConstructor } from "./open/lower";
 import { parameterOf, type Ownership } from "./ownership";
 import { Patterns } from "./patterns";
 import { ACTIONS, NEW, placeAt, places, TAIL_CALL } from "./places";
@@ -155,6 +156,7 @@ export interface Value {
   integer?: Node;
 }
 
+const TESTS_CLAIMS = !!process.env.BUN_STATIC_CLAIMS;
 const NUMBER_TAG = 5;
 /** For the frames between two checks, and for the runtime. */
 const STACK_RESERVE = 8 << 20;
@@ -429,6 +431,7 @@ export class Emitter {
                   body(arm, narrowed),
                 )
               : seq(this.checkChange(arm, narrowed), body(arm, narrowed));
+      if (TESTS_CLAIMS) code = seq(this.#claimsOf(arm, narrowed), code);
       if (arm.key !== undefined) {
         const key = this.value(i.args[1]);
         const isName = () =>
@@ -634,7 +637,38 @@ export class Emitter {
     return [call(`clear${c.id}`, [p, NO]), this.checking && plainStore(HEADER(p), 0)];
   }
   /** Sets the current instruction's result. */
+  #claims?: Claims;
+  #claim(what: string, holds: (claims: Claims) => Node): Code {
+    if (!TESTS_CLAIMS) return;
+    const [{ op, args, x }, { prelude, name }] = [this.instr, this.instance.fn];
+    const detail = /^(native|param|argument)$/.test(op) ? `${x}` : /^[gs]et$/.test(op) && keyOf(args[1]);
+    const where = `${op}${detail ? ` ${String(detail)}` : ""} in ${prelude ? "the built-in " : ""}${name || "<anonymous>"}`;
+    const claims = (this.#claims ??= new Claims(this.plan, this.image));
+    return when(unlikely(not(holds(claims))), this.trap(`a wrong claim about the ${what} of ${where}`));
+  }
+  #claimsOf({ safe, field, how }: Arm, object: Value): Code {
+    const { op, args, x } = this.instr;
+    const stored = op === "set" && x !== "declare" && how === "named" && field && this.value(args[2]);
+    return [
+      safe && this.#claim("index", () => below(this.index(this.value(args[1])), lengthOf(object.code))),
+      stored && this.#claim("value", claims => claims.holds(field.type, stored.code, stored.rep)),
+    ];
+  }
   protected result(v: Value, owned = false): Code {
+    const i = this.instr;
+    if (!TESTS_CLAIMS || STRUCTS.has(v.rep)) return this.#result(v, owned);
+    // The code of a constant is left out. A narrowing has none, but its value may have been dropped.
+    const isThere = i.op === "pi" ? !this.ownership.tracked(base(i)) || i.liveAfter.has(base(i)) : this.hasVariable(i);
+    // The handle of a function of the engine is a closure with another tag.
+    const isCallee = i.op === "argument" ? i.x === CALLEE : i.op === "param" && !i.x && i.type.cls[0]?.dynamic;
+    if (!isThere || isCallee) return this.#result(v, owned);
+    const hasThrown = i.dynamic === "runs" ? ne(load(this.throwing), 0) : NO;
+    return once(v.code, code => [
+      this.#claim("result", claims => or(hasThrown, claims.holds(i.type, code, v.rep))),
+      this.#result({ ...v, code }, owned),
+    ]);
+  }
+  #result(v: Value, owned: boolean): Code {
     const i = this.instr;
     if (!this.hasVariable(i)) return;
     const isCopy = !owned && this.ownership.isOwned(i) && this.plan.isTracked(v.type);
@@ -1483,6 +1517,8 @@ export class Emitter {
       case "br": {
         const edges = i.block.succs.filter(s => i.block.taken.has(s)).map(s => this.#edge(i.block, s));
         if (edges.length < 2) return edges[0];
+        // The shortcuts name narrowings ahead of their tests.
+        if (TESTS_CLAIMS) return when(this.truthy(a), edges[0], edges[1]);
         const shortcut = this.#lookUpChain(i.block);
         edges[1] = this.#skipTests(i.block) ?? edges[1];
         const [yes, no] = i.block.succs.map(fails);

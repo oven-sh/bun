@@ -2114,7 +2114,6 @@ test("after an empty list item and a blank line in a block quote, indentation is
 
 // https://github.com/oven-sh/bun/issues/51335
 describe("the spaces at the end of a line before a soft line break", () => {
-  // md-spec.test.ts compares with the white space collapsed, so example 649 passes there with the space kept.
   test.each([
     ["foo \nbar\n", "<p>foo\nbar</p>\n"],
     // CommonMark 0.31.2, example 649.

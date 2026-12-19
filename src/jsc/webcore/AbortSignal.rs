@@ -82,12 +82,15 @@ impl DefaultReason {
 struct Links {
     last_id: Cell<u64>,
     timeout: RefCell<Option<ArmedTimeout>>,
+    timeout_was_discarded: Cell<bool>,
     listeners_to_remove: RefCell<Ordered<ListenerToRemove, 1>>,
     algorithms: RefCell<Ordered<Algorithm, 0>>,
     is_dependent: Cell<bool>,
     /// Each with the id of this signal among its `dependents`.
     sources: RefCell<Vec<(Weak<AbortSignal>, u64)>>,
     live_sources: Cell<usize>,
+    /// The `sources` that have a timeout. They need no JS object to abort this signal.
+    timed_sources: RefCell<Vec<AbortSignalRef>>,
     dependents: RefCell<Ordered<Weak<AbortSignal>, 1>>,
     /// The JS object has the property that tells their number.
     are_dependents_exposed: Cell<bool>,
@@ -295,7 +298,10 @@ impl AbortSignal {
     }
 
     fn has_listener(&self) -> bool {
-        self.has_js_listener.get() || !self.followers.is_empty()
+        let has_algorithm = |links: &Links| !links.algorithms.borrow().is_empty();
+        self.has_js_listener.get()
+            || self.followers.has_active()
+            || (!self.followers.is_empty() && self.links.get().is_some_and(|it| has_algorithm(it)))
     }
 
     /// Something that script cannot reach from it can abort it, and that would be noticed.
@@ -314,8 +320,7 @@ impl AbortSignal {
             && (is_pending
                 || self.has_listener()
                 || !links.listeners_to_remove.borrow().is_empty()
-                || !links.algorithms.borrow().is_empty()
-                || !links.dependents.borrow().is_empty())
+                || !links.algorithms.borrow().is_empty())
     }
 
     pub(crate) fn did_gain_observer(&self) {
@@ -335,6 +340,15 @@ impl AbortSignal {
         if self.kept_object.is_some() && !self.must_keep_object() {
             self.kept_object.clear();
         }
+    }
+
+    /// Its JS object, if the stores of a timeout would go with it.
+    pub fn object_with_stores(&self, global: &JSGlobalObject) -> Option<JSValue> {
+        let heap = JsHeap::from_global(global);
+        let object = self.object(heap)?;
+        let has_stores = js::async_context(object, heap).is_some()
+            || js::sources_with_context(object, heap).is_some();
+        has_stores.then(|| object.to_js())
     }
 
     // ── the reason ──
@@ -400,14 +414,22 @@ impl AbortSignal {
     }
 
     pub(crate) fn cancel_timeout(&self) {
-        if let Some(links) = self.links.get() {
-            links.timeout.take();
+        let had_timeout = self
+            .links
+            .get()
+            .is_some_and(|it| it.timeout.take().is_some());
+        if had_timeout && !self.aborted() {
+            self.links().timeout_was_discarded.set(true);
+            self.leave_dependents();
         }
         self.did_lose_observer();
     }
 
     fn add_source(&self, global: &JSGlobalObject, source: &AbortSignal) {
         let of_source = source.links();
+        if of_source.timeout_was_discarded.get() {
+            return;
+        }
         if of_source.is_dependent.get() {
             let sources = of_source.sources.borrow();
             let live: Vec<_> = sources.iter().filter_map(|it| it.0.upgrade()).collect();
@@ -425,13 +447,34 @@ impl AbortSignal {
         let links = self.links();
         (links.sources.borrow_mut()).push((Weak::clone(&source.this), id));
         links.live_sources.update(|it| it + 1);
-        source.did_gain_observer();
+        if of_source.timeout.borrow().is_some() {
+            links.timed_sources.borrow_mut().push(source.ref_());
+        }
         if !of_source.are_dependents_exposed.get()
             && let Some(object) = source.this_value.try_get()
         {
             of_source.are_dependents_exposed.set(true);
             js::expose_dependents(object, global);
         }
+    }
+
+    /// Not with a root: the stores of a timeout can lead back to `this`.
+    fn keep_stores_of_sources<'a>(&self, this: Object<'a>, heap: &JsHeap<'a>) -> Result<'a, ()> {
+        let sources = &self.links().timed_sources;
+        let with_stores = |source: &AbortSignalRef| {
+            (source.object(heap)).filter(|&it| js::async_context(it, heap).is_some())
+        };
+        let count = sources.borrow().iter().filter_map(with_stores).count();
+        if count == 0 {
+            return Ok(());
+        }
+        let slots = heap.try_create_slots(count as u32);
+        let slots = slots.ok_or(bun_alloc::AllocError)?;
+        js::set_sources_with_context(this, heap, slots);
+        for (index, source) in (0..).zip(sources.borrow().iter().filter_map(with_stores)) {
+            slots.set(heap, index, source.as_value().as_value());
+        }
+        Ok(())
     }
 
     fn leave_sources(&self) {
@@ -442,12 +485,23 @@ impl AbortSignal {
         for (source, id) in links.sources.take() {
             if let Some(source) = source.upgrade() {
                 source.links().dependents.borrow_mut().remove(id);
-                source.did_lose_observer();
             }
         }
+        links.timed_sources.take();
     }
 
     // ── what it aborts ──
+
+    /// Nothing can abort it anymore.
+    fn leave_dependents(&self) {
+        let dependents = self.links.get().map(|it| it.dependents.take());
+        for dependent in dependents.into_iter().flat_map(Ordered::into_values) {
+            if let Some(dependent) = dependent.upgrade() {
+                dependent.links().live_sources.update(|it| it - 1);
+                dependent.did_lose_observer();
+            }
+        }
+    }
 
     pub(super) fn remove_listener_when_aborted<'a>(
         &self,
@@ -595,6 +649,7 @@ impl Aborting {
     ) -> Self {
         if let Some(object) = signal.object(heap) {
             objects.push(object);
+            js::clear_sources_with_context(object);
         }
         signal.is_aborting.set(true);
         signal.is_aborted.store(true, Ordering::Relaxed);
@@ -718,13 +773,7 @@ fn run_algorithm<'a>(
 impl Drop for AbortSignal {
     fn drop(&mut self) {
         self.leave_sources();
-        let dependents = self.links.get().map(|it| it.dependents.take());
-        for dependent in dependents.into_iter().flat_map(Ordered::into_values) {
-            if let Some(dependent) = dependent.upgrade() {
-                dependent.links().live_sources.update(|it| it - 1);
-                dependent.did_lose_observer();
-            }
-        }
+        self.leave_dependents();
     }
 }
 
@@ -736,6 +785,7 @@ impl AbortSignalRef {
                 + it.algorithms.borrow().bytes_on_heap()
                 + it.dependents.borrow().bytes_on_heap()
                 + size_of_val(it.sources.borrow().as_slice())
+                + size_of_val(it.timed_sources.borrow().as_slice())
         });
         size_of::<AbortSignal>() + links
     }
@@ -837,6 +887,7 @@ impl AbortSignalRef {
             for source in sources() {
                 signal.add_source(cx.global(), &source);
             }
+            signal.keep_stores_of_sources(object, &cx.heap)?;
             Ok(object)
         })
     }

@@ -82,7 +82,12 @@ pub(crate) struct CacheEntry {
 }
 
 impl DevServer {
-    pub(crate) fn is_file_cached(&mut self, path: &[u8], side: bake::Graph) -> Option<CacheEntry> {
+    pub(crate) fn is_file_cached(
+        &mut self,
+        path: &[u8],
+        key_loader: Option<Loader>,
+        side: bake::Graph,
+    ) -> Option<CacheEntry> {
         // Barrel files with deferred records must always be re-parsed.
         if self.barrel_files_with_deferrals.contains_key(path) {
             return None;
@@ -91,8 +96,10 @@ impl DevServer {
         let _g = self.graph_safety_lock.guard();
 
         let file = match side {
-            bake::Graph::Client => self.graphs.client.bundled_files.get(path),
-            bake::Graph::Server | bake::Graph::Ssr => self.graphs.server.bundled_files.get(path),
+            bake::Graph::Client => self.graphs.client.bundled_files.get(path, key_loader),
+            bake::Graph::Server | bake::Graph::Ssr => {
+                self.graphs.server.bundled_files.get(path, key_loader)
+            }
         }?;
         // The server and SSR graphs share one record per file.
         let bundled_for_side = match side {

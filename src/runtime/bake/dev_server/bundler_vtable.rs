@@ -9,8 +9,8 @@ use super::*;
 bun_bundler::link_impl_DevServerHandle! {
     Bake for DevServer => |this| {
         barrel_needed_exports() => &raw mut (*this).barrel_needed_exports,
-        log_for_resolution_failures(abs_path, graph) => {
-            (*this).get_log_for_resolution_failures(abs_path, graph)
+        log_for_resolution_failures(abs_path, key_loader, graph) => {
+            (*this).get_log_for_resolution_failures(abs_path, key_loader, graph)
         },
         finalize_bundle(bv2, result, had_sent_hmr_event) => {
             // `bv2` borrows the `Transpiler`s stored inline in `DevServer`
@@ -19,8 +19,15 @@ bun_bundler::link_impl_DevServerHandle! {
             super::finalize::finalize_bundle(&mut *this, &mut *bv2.cast(), result, had_sent_hmr_event)
                 .map_err(|e| bun_bundler::Error::from(crate::Error::from(e)))
         },
-        handle_parse_task_failure(err, graph, abs_path, log, bv2) => {
-            (*this).handle_parse_task_failure(&err.into(), graph, abs_path, &*log, &mut *bv2);
+        handle_parse_task_failure(err, graph, abs_path, key_loader, log, bv2) => {
+            (*this).handle_parse_task_failure(
+                &err.into(),
+                graph,
+                abs_path,
+                key_loader,
+                &*log,
+                &mut *bv2,
+            );
             Ok(())
         },
         put_or_overwrite_asset(path, contents, content_hash) => {
@@ -32,8 +39,8 @@ bun_bundler::link_impl_DevServerHandle! {
             (*this).track_resolution_failure(import_source, specifier, kind, resolved_in, renderer, loader);
             Ok(())
         },
-        is_file_cached(abs_path, side) => {
-            (*this).is_file_cached(abs_path, side).map(|e| {
+        is_file_cached(abs_path, key_loader, side) => {
+            (*this).is_file_cached(abs_path, key_loader, side).map(|e| {
                 use bun_bundler::bake_types::CacheKind;
                 bun_bundler::bake_types::CacheEntry {
                     kind: match e.kind {

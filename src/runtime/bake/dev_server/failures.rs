@@ -315,6 +315,7 @@ impl DevServer {
         err: &crate::Error,
         graph: bake::Graph,
         abs_path: &[u8],
+        key_loader: Option<Loader>,
         log: &Log,
         bv2: &mut BundleV2,
     ) {
@@ -342,20 +343,22 @@ impl DevServer {
                         .graphs
                         .client
                         .bundled_files
-                        .get(abs_path)
+                        .get(abs_path, key_loader)
                         .filter(|file| file.html_route_bundle_index.is_some())
                     {
                         // `failed` is cleared by the next successful bundle.
                         watch_for_route_file = !file.failed();
                         self.graphs.insert_failure::<{ Side::Client }>(
-                            incremental_graph::InsertFailureKey::AbsPath(abs_path, graph),
+                            incremental_graph::InsertFailureKey::AbsPath(
+                                abs_path, key_loader, graph,
+                            ),
                             log,
                         );
                     }
                 }
             }
         } else {
-            let key = incremental_graph::InsertFailureKey::AbsPath(abs_path, graph);
+            let key = incremental_graph::InsertFailureKey::AbsPath(abs_path, key_loader, graph);
             match graph {
                 bake::Graph::Server | bake::Graph::Ssr => {
                     self.graphs.insert_failure::<{ Side::Server }>(key, log)
@@ -383,6 +386,7 @@ impl DevServer {
     pub(crate) fn get_log_for_resolution_failures(
         &mut self,
         abs_path: &[u8],
+        key_loader: Option<Loader>,
         graph: bake::Graph,
     ) -> &Log {
         debug_assert!(self.current_bundle.is_some());
@@ -392,12 +396,12 @@ impl DevServer {
         let owner: serialized_failure::OwnerPacked = if graph == bake::Graph::Client {
             let idx = self
                 .graphs
-                .insert_stale::<{ Side::Client }>(abs_path, graph);
+                .insert_stale::<{ Side::Client }>(abs_path, key_loader, graph);
             serialized_failure::OwnerPacked::new(bake::Side::Client, idx.get())
         } else {
             let idx = self
                 .graphs
-                .insert_stale::<{ Side::Server }>(abs_path, graph);
+                .insert_stale::<{ Side::Server }>(abs_path, key_loader, graph);
             serialized_failure::OwnerPacked::new(bake::Side::Server, idx.get())
         };
         let current_bundle = self

@@ -1891,18 +1891,26 @@ pub mod bv2_impl {
             boxed
         }
 
+        /// The key loader of a source (see `ModuleMap`). `u32::MAX`, the importer of an entry point, has none.
+        fn key_loader_of(&self, source_index: IndexInt) -> Option<Loader> {
+            let key_loaders = self.graph.input_files.items_key_loader();
+            key_loaders.get(source_index as usize).copied().flatten()
+        }
+
         /// By calling this function, it implies that the returned log *will* be
         /// written to. For DevServer, this allocates a per-file log for the sources
         /// it is called on. Function must be called on the bundle thread.
         pub fn log_for_resolution_failures(
             &mut self,
             abs_path: &[u8],
+            key_loader: Option<Loader>,
             bake_graph: bake::Graph,
         ) -> &bun_ast::Log {
             Self::log_for_resolution_failures_impl(
                 &mut self.dev_server,
                 &mut self.transpiler,
                 abs_path,
+                key_loader,
                 bake_graph,
             )
         }
@@ -1912,12 +1920,15 @@ pub mod bv2_impl {
             dev_server: &'s mut Option<dispatch::DevServerHandle>,
             transpiler: &'s mut &mut Transpiler<'_>,
             abs_path: &[u8],
+            key_loader: Option<Loader>,
             bake_graph: bake::Graph,
         ) -> &'s bun_ast::Log {
             if let Some(dev) = dev_server {
                 // CYCLEBREAK GENUINE: DevServer → vtable.
                 // SAFETY: owner is a live *mut DevServer per handle invariant.
-                return unsafe { &*dev.log_for_resolution_failures(abs_path, bake_graph) };
+                return unsafe {
+                    &*dev.log_for_resolution_failures(abs_path, key_loader, bake_graph)
+                };
             }
             transpiler.log()
         }
@@ -3402,6 +3413,7 @@ pub mod bv2_impl {
                                     bake::Graph::Server
                                 },
                                 abs_path,
+                                None,
                                 log,
                                 std::ptr::from_mut(self),
                             )
@@ -4764,6 +4776,7 @@ pub mod bv2_impl {
                             crate::Error::Plugin,
                             parse_task.known_target.bake_graph(),
                             source.path.key_for_incremental_graph(),
+                            this.key_loader_of(source_index.get()),
                             &raw const errors,
                             this,
                         )
@@ -4841,6 +4854,7 @@ pub mod bv2_impl {
             if msg.kind == bun_ast::Kind::Err {
                 self.log_for_resolution_failures(
                     record.source_file,
+                    self.key_loader_of(record.importer_source_index),
                     record.original_target.bake_graph(),
                 )
                 .add_and_count(msg);
@@ -4956,6 +4970,7 @@ pub mod bv2_impl {
                         if is_entry_point {
                             let log = this.log_for_resolution_failures(
                                 resolve.import_record.source_file,
+                                None,
                                 target.bake_graph(),
                             );
                             log.add_error_fmt(
@@ -5354,6 +5369,7 @@ pub mod bv2_impl {
                                         crate::Error::InvalidCssImport,
                                         bake::Graph::Client,
                                         sources[index].path.text,
+                                        self.graph.input_files.items_key_loader()[index],
                                         &raw const log,
                                         self,
                                     )
@@ -5582,6 +5598,7 @@ pub mod bv2_impl {
                         crate::Error::InvalidCssImport,
                         bake::Graph::Client,
                         sources[entry_point.get() as usize].path.text,
+                        self.graph.input_files.items_key_loader()[entry_point.get() as usize],
                         &raw const log,
                         self,
                     )
@@ -6111,7 +6128,11 @@ pub mod bv2_impl {
                     && crate::scanned_imports::needs_its_phase(import_record)
                 {
                     crate::scanned_imports::report_explicit_phase_import(
-                        self.log_for_resolution_failures(source.path.text, ctx.target.bake_graph()),
+                        self.log_for_resolution_failures(
+                            source.path.text,
+                            self.key_loader_of(source.index.get()),
+                            ctx.target.bake_graph(),
+                        ),
                         source,
                         import_record,
                         options::Format::InternalBakeDev,
@@ -6232,7 +6253,7 @@ pub mod bv2_impl {
                     == bun_ast::ImportRecordTag::BakeResolveToSsrGraph
                 {
                     let Some(framework) = self.framework.as_ref() else {
-                        self.log_for_resolution_failures(source.path.text, ctx.target.bake_graph()).add_error_fmt(
+                        self.log_for_resolution_failures(source.path.text, self.key_loader_of(source.index.get()), ctx.target.bake_graph()).add_error_fmt(
                             Some(source),
                             import_record.range.loc,
                             format_args!("The 'bunBakeGraph' import attribute cannot be used outside of a Bun Bake bundle"),
@@ -6245,7 +6266,7 @@ pub mod bv2_impl {
                         .as_ref()
                         .is_some_and(|sc| sc.separate_ssr_graph);
                     if !is_supported {
-                        self.log_for_resolution_failures(source.path.text, ctx.target.bake_graph()).add_error_fmt(
+                        self.log_for_resolution_failures(source.path.text, self.key_loader_of(source.index.get()), ctx.target.bake_graph()).add_error_fmt(
                             Some(source),
                             import_record.range.loc,
                             format_args!("Framework does not have a separate SSR graph to put this import into"),
@@ -6386,6 +6407,7 @@ pub mod bv2_impl {
                             let log = unsafe {
                                 bun_ptr::detach_lifetime_ref(self.log_for_resolution_failures(
                                     source.path.text,
+                                    self.key_loader_of(source.index.get()),
                                     ctx.target.bake_graph(),
                                 ))
                             };
@@ -6650,6 +6672,7 @@ pub mod bv2_impl {
                             // route definition.
                             let log = self.log_for_resolution_failures(
                                 source.path.text,
+                                self.key_loader_of(source.index.get()),
                                 ctx.target.bake_graph(),
                             );
                             log.add_range_error_fmt(
@@ -6666,12 +6689,16 @@ pub mod bv2_impl {
                         }
 
                         import_record.source_index = Index::INVALID;
+                        let record_key_loader = typed_key.and_then(|(_, key_loader)| key_loader);
 
                         if path.namespace == crate::resolve_import::DISABLED_NAMESPACE
                             && let Ok(path) = self.path_with_pretty_initialized(path, target)
                             && loader != Loader::Html
-                            && (dev_server
-                                .is_file_cached(path.key_for_incremental_graph(), bake_graph))
+                            && (dev_server.is_file_cached(
+                                path.key_for_incremental_graph(),
+                                record_key_loader,
+                                bake_graph,
+                            ))
                             .is_some()
                         {
                             import_record.path = path;
@@ -6680,7 +6707,8 @@ pub mod bv2_impl {
 
                         // An onResolve callback can name a module that the watcher never reports: the cache cannot tell when it is stale.
                         if !matches!(ctx.plugin_answer, PluginAnswer::Path(_))
-                            && let Some(entry) = dev_server.is_file_cached(path.text, bake_graph)
+                            && let Some(entry) =
+                                dev_server.is_file_cached(path.text, record_key_loader, bake_graph)
                         {
                             let rel = bun_paths::Path::relative(
                                 Fs::FileSystem::get().top_level_dir(),
@@ -7304,10 +7332,12 @@ pub mod bv2_impl {
                 for (importer, range) in waited {
                     let importer_path = self.graph.input_files.items_source()[importer].path.text;
                     let importer_graph = self.graph.ast.items_target()[importer].bake_graph();
+                    let importer_key_loader = self.graph.input_files.items_key_loader()[importer];
                     let log = Self::log_for_resolution_failures_impl(
                         &mut self.dev_server,
                         &mut self.transpiler,
                         importer_path,
+                        importer_key_loader,
                         importer_graph,
                     );
                     log.add_range_error_fmt(
@@ -7775,6 +7805,7 @@ pub mod bv2_impl {
                                     err.err,
                                     err.target.bake_graph(),
                                     abs_path,
+                                    this.key_loader_of(err.source_index.get()),
                                     &raw const err.log,
                                     std::ptr::from_mut(this),
                                 )

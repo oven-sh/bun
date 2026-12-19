@@ -72,7 +72,17 @@ describe.concurrent.skipIf(!hasTier)("compilation in parts", () => {
     expect(hashes[1]).toBe(hashes[0]);
   });
 
-  const guessed = ["loops", "inlined", "limits", "scalars", "effects", "structs", "lookups", "forged"].flatMap(
+  const guessed = [
+    "loops",
+    "inlined",
+    "limits",
+    "scalars",
+    "effects",
+    "structs",
+    "lookups",
+    "forged",
+    "members",
+  ].flatMap(
     name =>
       [
         [name, []],
@@ -95,6 +105,12 @@ describe.concurrent.skipIf(!hasTier)("compilation in parts", () => {
       expect(await build(directory, ...flags, ...more)).toMatchObject({ exitCode: 0 });
       expect(await run(`${directory}/main`, "all")).toEqual(expected);
     }
+  });
+
+  test("functions that cost nothing are not inlined without end", async () => {
+    const level = (n: number) => `function f${n}(x) { ${`x = f${n - 1}(x); `.repeat(14)}return x; }`;
+    const levels = [1, 2, 3, 4, 5, 6].map(level).join("\n");
+    await agrees({ "main.js": `function f0(x) { return x; }\n${levels}\nconsole.log(f6(process.argv.length));` });
   });
 
   test("copies", async () => agrees({ "main.js": await Bun.file(join(import.meta.dir, "parts/copies.js")).text() }));

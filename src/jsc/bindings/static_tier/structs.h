@@ -12,10 +12,14 @@ static struct Struct { R root, proto, constructor, fields, filled; u32 room, nam
 static u32 struct_count = FIRST_STRUCT;
 // Pairs of a key and the struct whose prototypes must not change it.
 static Vector relied_keys, struct_shapes;
-// By the address of a class, which cannot get another prototype. It only lasts for so many instances, as they may come to need more room.
-alignas(64) static struct Mold { R target, root, proto; u16 room, left; } molds[512];
+// By the address of a constructor, plus 1 if that can get another prototype. It only lasts for so many instances, as they may come to need more room,
+// and until the next collection.
+alignas(64) static struct Mold { R target, root, proto; u16 room; u8 bin, left; } molds[512];
 constexpr u32 MOLD_USES = 32;
 INLINE Mold& mold_of(V target) { return molds[(u32)target * 0x9e3779b1 >> 23]; }
+static void forget_molds(void) {
+  for (Mold& mold : molds) if (mold.target) mold = {};
+}
 // Only for a recording: a prototype has changed since the first instance.
 static std::bitset<MAX_STRUCTS> late_structs;
 // No store to an instance has ever run code, if the program is sealed.
@@ -123,7 +127,7 @@ INLINE R filled_shape(const Shape* s, R fields) {
 static UNSANITIZED void revoke(std::bitset<MAX_STRUCTS> revoked) {
   static u32 walks;
   if (++walks == 8) revoked.set(), struct_count = MAX_STRUCTS;
-  std::ranges::fill(molds, Mold {});
+  forget_molds();
   HashMap<u64, R> plain;
   for (u64 n = 0; n < struct_shapes.length; n++)
     if (Shape* s = (Shape*)R_P(struct_shapes.items[n]); revoked[s->declared]) plain.add(layout_of(P_R((P)s), structs[s->declared].proto), undeclared(s));

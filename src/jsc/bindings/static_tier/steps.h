@@ -62,6 +62,13 @@ MAKER(cursor_next) {
 constexpr auto part_set_cursor_next = part_cursor_next, part_owned_set_cursor_next = part_owned_cursor_next;
 SHORTCUT(own_iterator) { NEED(is_tagged(self, OBJECT_TAG, OBJECT_TAG)); return self; }
 MAKER(array_entries) { NEED(is_usual(self)); return new_object<home>(shapes.index, 3, with(self, (V)parts.entries_text, f64_V(-1)), parts.index_prototype); }
+SHORTCUT(array_values) { NEED(is_usual(self)); return new_object(shapes.index, 3, with(self, (V)parts.values_text, f64_V(-1)), parts.index_prototype); }
+SHORTCUT(index_next) {
+  NEED(has_shape(self, shapes.index) && BODY(self)->proto == parts.index_prototype && is_plain_list(FIELD(self, 0)) && *DATA(FIELD(self, 1)) == 'v');
+  u64 list = FIELD(self, 0), at = V_i64(FIELD(self, 2)) + 1;
+  UNTYPED(V, &FIELD(self, 2)) = i64_V(at < LEN(list) ? at : INT32_MAX);
+  return step_result(at < LEN(list) ? element_or_undefined(list, at) : 0, at >= LEN(list));
+}
 SHORTCUT(same_object) { NEED(is_tagged(a, OBJECT_TAG, BYTES_TAG)); return a; }
 
 // Iteration. A plain array stands for its own iterator.

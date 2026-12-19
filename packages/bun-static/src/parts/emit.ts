@@ -62,6 +62,7 @@ import type { IrInstr } from "./ir";
 import { flagsOf, IS_ASYNC, IS_ROOT } from "./ir";
 import type { Scan } from "./loops";
 import { CAPTURES, HOLE, idOf, Link } from "./lower";
+import { SEVERAL, type Member } from "./members";
 import { CARDS, CONTENTS, LAYOUTS, optimize, RECHECK } from "./optimize";
 import { FIRST_FUNCTION, FOR_CALLER, INITIALIZER, RESUME, type Callee } from "./outline";
 import { boxesOf, FINDS_DANGLING, NO_PLAN, ownedStub, type Depth, type Plan, type Site } from "./owned";
@@ -137,6 +138,8 @@ export interface Surroundings {
   profile?: Profile;
   /** If it is short. */
   otherFunction(id: number): Flow | undefined;
+  /** Only without a profile. */
+  memberOf(key: string): Member | undefined;
   sourceOf(id: number): { callee?: Callee; ignoresSelf: boolean; makesCalls: boolean; classNode: boolean } | undefined;
   planOf(id: number, depth: Depth): Plan;
   /** The id of a copy that makes its result in the region, or the same one. */
@@ -181,7 +184,16 @@ interface Body {
   /** By the register of the method. Unless its read `isLeft` to the call, that has a hole for a standard receiver. */
   methods: Map<Reg, { code: string; key: Value; isLeft: boolean; receiver?: Known }>;
   /** The operands are the callee, "this" and the arguments. The rest are labels and a variable. */
-  call?: { outer: Body; operands: Value[]; handler?: number; done: number; result: number; rep: Rep; taker: Taker };
+  call?: {
+    outer: Body;
+    operands: Value[];
+    handler?: number;
+    done: number;
+    result: number;
+    rep: Rep;
+    taker: Taker;
+    isInLoop: boolean;
+  };
 }
 /** What gets the result of an inlined function. */
 interface Taker {
@@ -251,6 +263,17 @@ const INTEGER_ARRAYS = table(
   "23 Load8Z 0 ZExt32, 26 Load16Z 1 ZExt32, 27 Load 2 SExt32, 28 Load 2 ZExt32, 31 Load8Z 0 ZExt32",
 );
 const BUFFER = 31;
+/** The shortcut that a method of this name is taken for, if no profile knows better. */
+const USUAL_CALLEES = table(
+  "charCodeAt code_at, codePointAt code_at, push array_push, pop array_pop, isArray is_array",
+);
+const BUILTIN_KEYS = new Set(
+  [Object, Function, Array, String, Number, RegExp, Date, Map, Set, Promise].flatMap(C =>
+    [C, C.prototype].flatMap(Object.getOwnPropertyNames),
+  ),
+).difference(new Set(["name", "flags", "source"]));
+/** A key that so many places read is taken to be in many shapes. Its column is also smaller than their sites. */
+const MANY_READS = 50;
 /** A use of a key tests for so many declared structs. */
 const MAX_HEADERS = 4;
 export const NEVER_THROWS =
@@ -476,6 +499,9 @@ export class PartEmitter {
   get #isWarm() {
     return this.#isHot || this.#count >= WARM;
   }
+  get #isInLoop() {
+    return !!this.#block.inShortLoop || !!this.#body.call?.isInLoop;
+  }
   get #handler() {
     return this.#block.handler ? this.#label(this.#block.handler) : this.#body.call?.handler;
   }
@@ -507,7 +533,7 @@ export class PartEmitter {
       !records &&
       (counts
         ? counts[b.id] >= Math.min(HOT, Math.max(2 * WARM, 3 * counts[0]))
-        : (isHot || !!b.inShortLoop) && !this.#fails(b))
+        : (isHot || !!b.inShortLoop || (!!this.#body.call && !this.around.profile)) && !this.#fails(b))
     );
   }
   #fails(b: Block) {
@@ -1398,7 +1424,12 @@ export class PartEmitter {
     const ofReference = () =>
       this.#either(
         "w",
-        need => (need(this.#hasTag(line, TAGS["%object"])), this.#word(1)),
+        need => {
+          // Up to that tag, only a string of no length is false.
+          need(this.#op("Below", this.#tag(line), this.#word(TAG.bytes + 1)));
+          const isNoString = this.#op("Sub", this.#tag(line), this.#word(STRING_TAG));
+          return this.#op("NotEqual", this.#op("BitOr", this.#load(line, 4, "w"), isNoString), this.#word(0));
+        },
         () => this.#test("truthy", line),
       );
     const ofOther = () => this.#choose("w", this.#isNumber(v), isNonzero, ofReference);
@@ -1467,7 +1498,11 @@ export class PartEmitter {
       () => same("D"),
       () =>
         this.#or(same("V"), () =>
-          this.#and(this.#not(this.#below(x, 16)), () => unless(this.#hasTag(x, TAGS["%object"]))),
+          this.#and(this.#not(this.#below(x, 16)), () =>
+            this.#and(this.#not(this.#hasTag(x, [TAG.object, TAG.bytes + 1])), () =>
+              unless(this.#below(this.#op("BitOr", x, this.#as(b, "V")), RUNTIME.HEAP)),
+            ),
+          ),
         ),
     );
   }
@@ -1583,12 +1618,13 @@ export class PartEmitter {
     this.#line(`Store8 ${this.#word(255)} ${card} ${RUNTIME.CARDS} ${CARDS}`);
   }
   /** Reads of one key in one shape share a site. Nothing in it tells a value from an accessor. */
+  /** Its name tells the audit whether it is for a read, a getter or a store. */
   #site(key: string, facts?: Facts, isOfAccessor = false) {
     this.#link(linkOf(key));
     const id = facts?.shape
       ? `${facts.shape}:${facts.callee ?? 0}`
       : `${this.flow.code.id}.${(facts && receiverOf(this.#instr)) ?? (this.#instr as IrInstr).index}`;
-    return this.#address(`c${+isOfAccessor}${id} ${key}`);
+    return this.#address(`c${isOfAccessor ? 1 : this.#instr.op === "set" ? 2 : 0}${id} ${key}`);
   }
   #hasWord(base: Line, offset: number, address: Line) {
     return this.#op("Equal", this.#load(base, offset, "w", LAYOUTS), this.#op("Trunc", address));
@@ -1628,6 +1664,8 @@ export class PartEmitter {
     this.#added.push({ i, facts, args, verb });
     let n = instrs.indexOf(i) + 1;
     while (/^(mov|array|object|closure)$/.test(instrs[n].op) && instrs[n].dst !== i.args[0]) n++;
+    // That is left to the store behind it.
+    if (instrs[n].op === "nonnull" && !instrs[n].x && instrs[n].args[0] === i.args[0]) n++;
     const next = instrs[n];
     const goesOn =
       !handler &&
@@ -1635,8 +1673,9 @@ export class PartEmitter {
       next.op === "set" &&
       next.args[0] === i.args[0] &&
       next.fact?.slot === undefined &&
-      next.fact?.isReached !== false &&
-      !next.guards?.isUnreached;
+      instrs
+        .slice(instrs.indexOf(i), n + 1)
+        .every(({ fact, guards }) => fact?.isReached !== false && !guards?.isUnreached);
     const key = goesOn && this.flow.constants[next.args[1]] && nameIn(this.#contents(next.args[1]));
     const then = key && this.around.profile!.factsOf(next, key);
     if (
@@ -1871,6 +1910,32 @@ export class PartEmitter {
     need(this.#op("Equal", this.#load(o, body), this.#load(site, 0)));
     const slots = this.#op("BitAnd", this.#load(o, body + 8, "w"), this.#load(site, 8, "w"));
     return this.#load(this.#op("ZExt32", this.#op("Add", slots, this.#load(site, 12, "w"))), 0);
+  }
+  /**
+   * As in `tail = tail.next = node`. What outlasts a rare call is saved in a word of the frame that nothing else overwrites.
+   * So the first miss of the site would keep that node, and all that follow it, for as long as the loop runs.
+   */
+  #mayLink(store: RegInstr, position: number, value: Value) {
+    const keepsIt = (i: RegInstr) => (i.op === "mov" || i.op === "set") && i.args.at(-1) === store.args[2];
+    return (
+      this.#isInLoop && !!(value.type & OBJECT) && this.#block.instrs.slice(position + 1, position + 8).some(keepsIt)
+    );
+  }
+  /** As `store_by` of parts.h. */
+  #setBySite(object: Value, site: Line, value: Value, need: Need) {
+    const o = this.#as(object, "V");
+    this.#needReference(object, need);
+    need(this.#op("Equal", this.#load(o, 4), this.#load(site, 0)));
+    const [shape, offset] = [this.#load(site, 8, "w"), this.#load(site, 12, "w")];
+    const room = this.#op("Shl", this.#load(o, 16, "w"), this.#word(2));
+    need(this.#op("Below", this.#op("Add", offset, this.#word(4)), room));
+    this.#replace(this.#op("Add", this.#field(o, 12), this.#op("ZExt32", offset)), 0, value);
+    // In one piece, as the next store loads it.
+    const reshape = () => {
+      const proto = this.#op("Shl", this.#field(site, 4), this.#word(32));
+      this.#store(this.#op("BitOr", proto, this.#op("ZExt32", shape)), o, 4, LAYOUTS);
+    };
+    this.#choose("v", shape, reshape, () => {});
   }
   #getByAccessor(object: Value, index: Value, facts: Facts): Line {
     if (!this.#isWarm || facts.kinds & (OF_LIST | OF_STRING | OF_OTHER) || this.#varies(facts))
@@ -2246,6 +2311,15 @@ export class PartEmitter {
     };
     return this.#either("i", quickly, slowly);
   }
+  #member(key?: string): Member {
+    return (key && this.around.isHot && !BUILTIN_KEYS.has(key) && this.around.memberOf(key)) || [0, ""];
+  }
+  /** What a profile would say of a place that only finds the function of that link. */
+  #expecting(link: string) {
+    const callee = +link.slice(1);
+    if (callee >= FIRST_FUNCTION && this.around.sourceOf(callee)?.callee)
+      return { callee, kinds: link[0] === "f" ? 0 : FINDS_CLOSURE } as Facts;
+  }
   #get(i: RegInstr, object: Value, index: Value, triesPacked = true): Line {
     const [key, o] = [nameIn(index), this.#as(object, "V")];
     if (key === undefined) return this.#getComputed(i, object, index);
@@ -2276,6 +2350,13 @@ export class PartEmitter {
           ? this.#stub("get_field", o, index, this.#int(facts.position))
           : this.#stub("get", o, index);
     if (!this.#isHot && !(facts && this.#isWarm)) return slowly();
+    const receiver = this.#body.call ? this.#body.call.operands[1].line : this.#parameters[1];
+    const isOfObject = key === "length" && (facts ? facts.kinds === OF_OTHER : o === receiver);
+    const ofObject = (need: Need) => (
+      this.#needReference(object, need, [TAG.object, TAG.object]),
+      this.#getAt(object, this.#site(key), 4)
+    );
+    if (isOfObject && triesPacked) return this.#either("i", ofObject, ordinarily, false);
     if (key === "length")
       return this.#either(
         "i",
@@ -2305,8 +2386,16 @@ export class PartEmitter {
         : isMethodOf(Array)
           ? OF_LIST
           : OF_OBJECT;
-    if (kinds === OF_STRING)
-      return this.#getBuiltin(o, ["String.prototype", key], need => this.#needReference(object, need, TAGS.string));
+    if (kinds === OF_STRING) {
+      const ofString = () =>
+        this.#getBuiltin(o, ["String.prototype", key], need => this.#needReference(object, need, TAGS.string));
+      if (facts || !isMethodOf(Array) || !(object.type & OBJECT)) return ofString();
+      const ofList = (need: Need) => (
+        this.#needReference(object, need, TAGS["%indexed"]),
+        this.#getAt(object, this.#site(key), 16)
+      );
+      return this.#either("i", ofList, ofString, false);
+    }
     const varies = !!facts && this.#varies(facts);
     const position = facts?.position;
     // Objects of many shapes often have a key in the same place.
@@ -2320,9 +2409,22 @@ export class PartEmitter {
     };
     if (varies || (kinds !== OF_OBJECT && kinds !== OF_LIST))
       return position === undefined ? slowly() : this.#either("i", byPosition, slowly);
-    const [site, body] = [this.#site(key, facts), kinds === OF_LIST ? 16 : 4];
-    const byShape = (need: (condition: Line) => void) => this.#bySite(object, site, body, need);
-    return this.#either("i", byShape, () => this.#stub("get_at", o, site));
+    const [site, [reads, value]] = [this.#site(key, facts), this.#member(key)];
+    if (reads >= MANY_READS && value === SEVERAL && i.node.type !== "CallExpression") {
+      const column = this.#address(`K${key}`);
+      const byColumn = (need: Need) => {
+        const position = this.#positionIn(column, object, need);
+        need(this.#op("Below", position, this.#word(RUNTIME.COLUMN_ABSENT)));
+        const offset = this.#op("Shl", this.#op("ZExt32", position), this.#word(3));
+        return this.#load(this.#op("Add", this.#field(o, 12), offset), 0);
+      };
+      const missed = () => this.#stub("get_column_at", o, site, column);
+      return this.#either("i", byColumn, () => this.#getAt(object, site, 4, missed));
+    }
+    return this.#getAt(object, site, kinds === OF_LIST ? 16 : 4);
+  }
+  #getAt(object: Value, site: Line, body: number, slowly = () => this.#stub("get_at", object, site)) {
+    return this.#either("i", need => this.#bySite(object, site, body, need), slowly);
   }
   /** Whether a call of the result follows, with nothing before it that could tell when the method is read. */
   #isInvoked(read: RegInstr, position: number) {
@@ -2391,12 +2493,8 @@ export class PartEmitter {
     const standard = () => {
       if (this.#isWarm && SHORTCUTS.get(code) === "code_at")
         return this.#either("i", need => this.#as(this.#intrinsic(code, self, args[0], need)!, "V"), shortly);
-      if (this.#isHot && code === "Array.prototype.push" && this.#fuses)
-        return this.#either(
-          "i",
-          need => (this.#needPlainList(self, need), this.#pushInLine(this.#as(self, "V"), args[0], need)),
-          shortly,
-        );
+      const onList = this.#onList(code, self, args);
+      if (onList) return this.#either("i", onList, shortly);
       const affix = this.#isWarm && /sWith$/.test(code) && args.length === 1 && args[0].constant;
       if (typeof affix === "string" && /^[\0-~]{1,8}$/.test(affix) && this.#fuses)
         return this.#either("i", need => this.#hasAffix(self, affix, key.constant === "endsWith", need), shortly);
@@ -2639,6 +2737,12 @@ export class PartEmitter {
       "V",
     );
   }
+  /** The common case of `push`. */
+  #onList(code: string, self: Value, args: Value[]): ((need: Need) => Line) | undefined {
+    const isShort = code === "Array.prototype.push" && args.length === 1;
+    if (!isShort || !this.#isHot || DOUBTS || this.around.without.includes("idioms")) return;
+    return need => (this.#needPlainList(self, need), this.#pushInLine(this.#as(self, "V"), args[0], need));
+  }
   #pushInLine(at: Line, v: Value, need: Need) {
     const length = this.#load(at, 4, "w");
     need(this.#op("Below", length, this.#op("ZShr", this.#load(at, 12, "w"), this.#word(2))));
@@ -2672,7 +2776,7 @@ export class PartEmitter {
   #costOf(flow: Flow, depth = 0): Cost | undefined {
     if (costs.has(flow) || depth > 8) return costs.get(flow);
     costs.set(flow, undefined);
-    const cost = costOf(flow, this.around.profile!.countsOf(flow.code.id, flow.blocks.length), ({ x }) => {
+    const cost = costOf(flow, this.around.profile?.countsOf(flow.code.id, flow.blocks.length), ({ x }) => {
       const callee = x.known && !x.spread && this.around.otherFunction(x.known.id);
       const inner = callee && !callee.resume && this.#costOf(callee, depth + 1);
       return inner && inner.size <= MEDIUM && inner.runs <= TINY ? inner : undefined;
@@ -2680,8 +2784,9 @@ export class PartEmitter {
     return (costs.set(flow, cost), cost);
   }
   #inlinable(id: number, count = this.#count, limit = count >= VERY_HOT ? MEDIUM : SMALL, leastShare = MAIN_CALLER) {
-    if (count < WARM || this.#inlined >= MAX_INLINED || DOUBTS) return;
-    const share = count / (this.around.profile!.countsOf(id, 1, "peaks")?.[0] || Infinity);
+    const { profile } = this.around;
+    if ((profile ? count < WARM : !this.#isHot) || this.#inlined >= MAX_INLINED || DOUBTS) return;
+    const share = profile ? count / (profile.countsOf(id, 1, "peaks")?.[0] || Infinity) : +this.#isInLoop;
     const flow = this.around.otherFunction(id);
     if (!flow || flow.resume || flow.lowering.runsOnce(flow.lowering.fn)) return;
     for (let body: Body | undefined = this.#body, depth = 0; body; body = body.call?.outer)
@@ -2709,7 +2814,7 @@ export class PartEmitter {
       !instrs.some(i => /^(rest|many|count|target)$/.test(i.op) || makesTrace(i) || callsTracer(i)) &&
       instrs.some(i => i.op === "ret")
     )
-      return ((this.#inlined += size), flow);
+      return ((this.#inlined += Math.max(size, 1)), flow);
   }
   /** That of the result of the current instruction. */
   get #taker(): Taker {
@@ -2732,6 +2837,7 @@ export class PartEmitter {
       result: this.#nextVariable++,
       rep: this.#repOf(type),
       taker,
+      isInLoop: this.#isInLoop,
     };
     [this.#outerFrames, this.#builtinFrame] = [this.#frames, []];
     const [site, depth] = [this.#owned!, this.#depthOf(idOf(flow.lowering.fn))];
@@ -2872,7 +2978,8 @@ export class PartEmitter {
       return this.#made(quickly ? this.#either("i", quickly, shortly) : shortly());
     }
     const name = i.node.callee?.property?.name;
-    const id = facts?.callee ?? (/^(charCodeAt|codePointAt)$/.test(name) ? STUBS.get("code_at")!.id : 0);
+    const guess = facts ?? this.#expecting(this.#member(name)[1]);
+    const id = guess?.callee ?? STUBS.get(USUAL_CALLEES.get(name)?.[0]!)?.id ?? 0;
     const builtin = BUILTINS.get(id)?.find(code => code.endsWith(`.${name}`)) ?? BUILTINS.get(id)?.[0];
     if (!builtin && id < FIRST_FUNCTION) {
       if (!this.#isHot) return this.#made(slowly());
@@ -2883,13 +2990,15 @@ export class PartEmitter {
 
     const guessed = (need: Need) => {
       if (!builtin) {
-        const [callee, flow] = [this.#needCallee(f, facts!, need), this.#inlinable(id)];
+        const [callee, flow] = [this.#needCallee(f, guess!, need), this.#inlinable(id)];
         this.claims?.guesses.push([this.lines.length, this.#as(f, "V"), id]);
         return flow ? this.#as(this.#inline(flow, [callee, self, ...args]), "V") : this.#enter(id, callee, self, args);
       }
       need(this.#op("Equal", this.#as(f, "V"), this.#address(`p${builtin}`)));
       const quickly = this.#shortcut(SHORTCUTS.get(builtin)!, args);
       if (quickly) return this.#either("i", quickly, () => directly(SHORTCUTS.get(builtin)));
+      const onList = this.#onList(builtin, self, args);
+      if (onList) return this.#either("i", onList, () => directly(SHORTCUTS.get(builtin)));
       const result = this.#isHot && args.length === 1 && this.#intrinsic(builtin, self, args[0], need);
 
       return result ? this.#as(result, "V") : directly(SHORTCUTS.get(builtin));
@@ -3349,15 +3458,8 @@ export class PartEmitter {
         if (!this.#isHot) return void this.#stub(verb, a, b, c);
         const [o, site] = [this.#as(a, "V"), this.#site(key)];
         const slowly = () => this.#stub(`${verb}_at`, o, site, c);
-        // A constructor mostly adds keys.
-        if (i.x || this.#count < VERY_HOT || /^[A-Z]/.test(this.flow.lowering.fn.name)) return void slowly();
-        const quickly = (need: (condition: Line) => void) => {
-          this.#needReference(a, need, [TAG.object, TAG.object]);
-          need(this.#op("Equal", this.#load(o, 4), this.#load(site, 0)));
-          need(this.#not(this.#load(site, 8, "w")));
-          this.#replace(this.#op("Add", this.#field(o, 12), this.#field(site, 12)), 0, c);
-        };
-        return void this.#either("v", quickly, slowly);
+        if ((this.around.profile && this.#count < VERY_HOT) || this.#mayLink(i, position, c)) return void slowly();
+        return void this.#either("v", need => this.#setBySite(a, site, c, need), slowly);
       }
       case "cast": {
         if (a.unmade?.struct && isWithin(typeOfStruct(a.unmade.struct), i.x)) return a;

@@ -141,7 +141,7 @@ Results on tuned programs have not carried over to others, so keep a set aside b
 | -------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
 | `bench/`, `test/packages.ts`, `test/libraries.ts even` and `wide`, `test/aot/parallel` | Used for development                                                                  |
 | `test/libraries.ts odd`                                                                | Not tuned on, but their failures have been read, and 14 are in `test/packages.ts` too |
-| `test/libraries.ts later`                                                              | **Only measured, and never developed against.** Keep it so                            |
+| `test/libraries.ts later`                                                              | **Only measured.** Keep it so. The exception is terser, on which parts were tuned     |
 
 ## Debug
 

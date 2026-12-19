@@ -114,6 +114,33 @@ describe.concurrent.skipIf(!hasTier)("a planted mistake", () => {
     expect(await outcome(plant(`${directory}`, mistake), env, "--profile", profile, ...flags)).toMatch(finding);
   });
 
+  const FILLS = /this.#replace\((this.#op\("Add", this.#field\(o, 12\), this.#op\("ZExt32", offset\)\)), 0, value\);/;
+  test.each<[string, RegExp, string]>([
+    ["nothing wrong", FILLS, "$&"],
+    ["no room", /need\(this.#op\("Below", .*, room\)\);/, ""],
+    ["no new shape", /this.#choose\("v", shape, reshape.*/, "reshape();"],
+    ["no value", FILLS, ""],
+    ["a value on one way only", FILLS, 'this.#choose("v", offset, () => { $& }, () => {});'],
+    ["a read of the new slot", FILLS, "this.#load($1, 0); $&"],
+    ["a collection before the new shape", FILLS, '$& this.#stub("array0");'],
+    ["an old answer", /(need.*)\n( +const \[shape, offset\].*)/, '$2 this.#stub("set_at", o, site, value); $1'],
+    ["the site of a getter", /#setBySite\(a, site/, "#setBySite(a, this.#site(key, undefined, true)"],
+  ])("is audited in a store by a site, with %s", async (_, right, wrong) => {
+    using directory = tempDir("bun-static-checkers", { "main.mjs": "globalThis.put = (o, v) => { o.key = v; };" });
+    const [exe, cli] = [join(String(directory), "main"), plant(String(directory), ["emit.ts", right, wrong])];
+    const built = await run(
+      { BUN_STATIC_AUDIT: "1" },
+      bunExe(),
+      cli,
+      exe + ".mjs",
+      "-o",
+      exe,
+      "--without",
+      "inference",
+    );
+    expect(built.text).toMatch(wrong === "$&" ? /compiled in parts/ : /has no proof of a (cache|slot in place)/);
+  });
+
   // The first ones fail the check of the emitted code, and the others end in the prelude, which releases the region.
   test.each<[string, Mistake, string, RegExp?]>([
     [

@@ -91,7 +91,7 @@ template<B is_method, B is_long = false> static V apply_to(SIX) {
 }
 constexpr auto part_function_apply = apply_to<true>, part_reflect_apply = apply_to<false>;
 // Its captures are the target, "this" and the arguments. Most share their slots with all others of that length. See "b" in link.ts.
-SHORTCUT(bind) {
+OUTLINE V bind_any(SIX) {
   NEED(is_tagged(self, FUNCTION_TAG, FUNCTION_TAG) && state.call <= 5 && BODY(self)->proto - IMAGE < CODE - IMAGE);
   Shape* s = SHAPE(BODY(self));
   i64 length_at = shape_find(s, parts.length_key), name_at = shape_find(s, parts.name_key);
@@ -104,6 +104,22 @@ SHORTCUT(bind) {
   V bound = new_closure(info, count + (shares ? 2 : 5), with_all(count + 2, (V)given, count + 2)), slots = (V)&CAPTURE(bound, count + 2);
   if (!shares) with(f64_V(left), name, 0ul)(V_P(slots));
   return set_body(V_P(bound) + 4, INFO(bound)->kind()->shape, BODY(self)->proto, shares ? BODY(bound)->slots + 24 * (u32)left : slots, shares ? 0 : 3 << 1), bound;
+}
+// The same for a function that has a short `length` and its `name` in the usual places.
+template<typename... Values> INLINE V bind_usual(V self, Values... given) {
+  constexpr u32 count = sizeof...(given) - 1;
+  V info = parts.bound_infos + sizeof(PartInfo) * (2 * count + !!INFO(self)->kind()->constructs), left = i64_max(V_i64(FIELD(self, 0)) - count, 0), name = FIELD(self, 1);
+  V bound = name ? new_closure(info, count + 5, with(self, given..., i64_V(left), name, 0ul)) : new_closure(info, count + 2, with(self, given...));
+  return set_body(V_P(bound) + 4, BODY(bound)->shape, BODY(self)->proto, name ? (V)&CAPTURE(bound, count + 2) : BODY(bound)->slots + 24 * left, name ? 3 << 1 : 0), bound;
+}
+SHORTCUT(bind) {
+  if (LIKELY(state.call - 1 < 3 && is_tagged(self, FUNCTION_TAG, FUNCTION_TAG) && BODY(self)->proto - IMAGE < CODE - IMAGE && SHAPE(BODY(self))->count >= 2)) {
+    const Property* p = PROPERTIES(SHAPE(BODY(self)));
+    V length = V_i64(FIELD(self, 0)), name = FIELD(self, 1);
+    if (LIKELY(p[0].key == parts.length_key && p[1].key == parts.name_key && length < SHARED_LENGTHS && i64_V(length) == FIELD(self, 0) && (p[1].flags & LAZY ? !name && !is_bound(V_P(self)) : is_text(name))))
+      return state.call == 1 ? bind_usual(self, a) : state.call == 2 ? bind_usual(self, a, b) : bind_usual(self, a, b, c);
+  }
+  TAIL bind_any(f, self, a, b, c, d);
 }
 COUNTED(bound, SIX) {
   V args[] = { a, b, c, d }, callee = CAPTURE(f, 0), target = state.call >> 32, list = new_list((u32)state.call + 4);
@@ -478,16 +494,33 @@ INLINE B has_key(V o, Key key) {
 INLINE B has_only_listed_names(V o) { return is_in_order(o, UNLISTED); }
 SHORTCUT(own_symbols) { NEED(has_only_listed_names(a)); return new_list(0); }
 SHORTCUT(own_keys) { NEED(has_only_listed_names(a)); TAIL part_keys(f, self, a, b, c, d); }
-template<B is_method> static V has_own(SIX) {
+// Whether a loop over the keys of a record has come to that one.
+INLINE B is_next_key(V o, V name) { return V_is_ref(name) && is_record(o) && !is_packed(V_P(o)) && next_listed(PROPERTIES(SHAPE(BODY(o))), SHAPE(BODY(o))->count, name) >= 0; }
+template<B is_method> OUTLINE V search_own(SIX) {
   V o = with_same_keys(is_method ? self : a), name = is_method ? a : b;
   NEED(is_record(o) && is_text(name) && (LEN(name) != 9 || !str_equals(V_P(name), R_P(parts.last_index_key))));
   B is_found = has_key(o, key_of(name));
   NEED(is_found || LEN(name) != 5 || memcmp(DATA(name), "stack", 5));
   return boolean(is_found);
 }
+template<B is_method> static V has_own(SIX) {
+  if (is_next_key(is_method ? self : a, is_method ? a : b)) return 3;
+  TAIL search_own<is_method>(f, self, a, b, c, d);
+}
 constexpr auto part_has_own = has_own<false>, part_has_own_property = has_own<true>;
 SHORTCUT(has_private) { NEED(is_record(a) && b < HEAP); return boolean(has_key(a, b)); }
-SHORTCUT(is_still_listed) { V o = with_same_keys(a); NEED(is_record(o) && (b < HEAP || is_text(b)) && has_key(o, b < HEAP ? b : key_of(b))); return 3; }
+OUTLINE V search_listed(SIX) { V o = with_same_keys(a); NEED(is_record(o) ? (b < HEAP || is_text(b)) && has_key(o, b < HEAP ? b : key_of(b)) : is_plain_list(a) && element_named(a, b) != HOLE); return 3; }
+SHORTCUT(is_still_listed) {
+  if (LIKELY(is_next_key(a, b))) return 3;
+  TAIL search_listed(f, self, a, b, c, d);
+}
+// An object that has only listed names has no internal slots.
+SHORTCUT(tagged_text) {
+  B is_plain = is_record(self) && !is_packed(V_P(self)) && !(SHAPE(BODY(self))->flags & UNIQUE) && is_in_order(self, 0) && !(SHAPE(BODY(self))->uses & UNLISTED);
+  V text = is_plain ? parts.object_text : is_plain_list(self) ? parts.array_text : is_text(self) ? parts.string_text : V_is_number(self) ? parts.number_text : 0;
+  NEED(text && !recall(body_of(start_of(self)), parts.tag_symbol));
+  return text;
+}
 SHORTCUT(get_prototype) { NEED(is_object(a) && !(dyn_state(a) & (EXOTIC | BUILTIN)) && body_of(V_P(a))->proto != parts.steps_prototype); return body_of(V_P(a))->proto ?: 1; }
 SHORTCUT(freeze) { NEED(is_record(a) ? !is_packed(V_P(a)) : is_plain_list(a)); return dyn_close(V_P(a), READ_ONLY | PERMANENT), a; }
 SHORTCUT(assign) {
@@ -586,7 +619,7 @@ INLINE void copy_values(V to, const CopyPlan* plan, P values) {
     else if (at != LEFT_OUT) FIELD(to, at) = UNTYPED(V, values + 8 * n);
 }
 // The keys of "shape", for a literal or an instance.
-ONLY_COUNTED(define_all, V to, V shape, V count, V values, V spare) {
+COUNTED(define_all, V to, V shape, V count, V values, V spare) {
   Body* b = BODY(to);
   if (R filled = b->shape == REALM->empty_shape ? shape : SHORT_TAG(to) == OBJECT_TAG ? filled_shape(SHAPE(b), shape) : 0) begin_copy(b, filled, 0, count, spare), store_all(R_P(b->slots), V_P(values), count);
   else if (CopyPlan* plan = SHORT_TAG(to) == OBJECT_TAG ? plan_of(b->shape, shape, FIELDS) : 0; LIKELY(plan && plan->result && (b->proto == object_prototype || plan->after <= b->room >> 1)))
@@ -597,6 +630,15 @@ ONLY_COUNTED(define_all, V to, V shape, V count, V values, V spare) {
     flags ? dyn_member(V_P(to), key, ELEMENT(value, 0), 1, 0) : set_key(to, key, value, true, 0);
   }
   return wipe(count, values), 0;
+}
+// Mostly these are the first fields of an instance.
+static V part_define_all(V to, V shape, V count, V values, V spare) {
+  if (Body* b = BODY(to); LIKELY(SHORT_TAG(to) == OBJECT_TAG && !is_packed(V_P(to)) && is_of_struct(SHAPE(b)) && count - 1 < CARD / 8 && count <= b->room >> 1))
+    if (const Struct& s = structs[SHAPE(b)->declared]; LIKELY(b->shape == s.root && s.fields == shape && s.filled && may_have_shape(b, (Shape*)R_P(s.filled)))) {
+      P slots = R_P(b->slots);
+      return set_shape(b, s.filled), with_all(count, values, count)(slots), note_store(slots), note_store(slots + 8 * count - 1), 0;
+    }
+  TAIL through<define_all_counted>(to, shape, count, values, spare);
 }
 // From an object with a shape of its own, or process.env, to an empty one. False if that could run code.
 OUTLINE B spread_dictionary(V to, V from, Shape* except, u32 spare) {

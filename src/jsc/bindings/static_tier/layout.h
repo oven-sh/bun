@@ -114,7 +114,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   Y(X, throw) Y(X, catch) Y(X, catch_unless_stopped) Y(X, nonnull) Y(X, uninitialized) Y(X, overflow) Y(X, removed) Y(X, check_stack) Y(X, module) Y(X, module_wrapper) Y(X, pattern) Y(X, get_field) Y(X, get_accessor) Y(X, get_accessor_at) Y(X, last_index) Y(X, set_last_index) \
   Y(X, shared_pattern) Y(X, noting_set_computed) Y(X, native_with) Y(X, get_builtin) \
   Y(X, cast) Y(X, doubt_struct) Y(X, doubt_origins) Y(X, doubt_same) Y(X, final) Y(X, packed) Y(X, packed_instance) Y(X, owned_packed) Y(X, owned_packed_instance) Y(X, get_rare) Y(X, put_rare) Y(X, get_declared) Y(X, set_declared) Y(X, offer_declared) Y(X, observed_init) Y(X, observed_this) Y(X, in_own_method) \
-  Y(X, get_slot) Y(X, get_absent) Y(X, get_column) Y(X, set_slot) Y(X, extend) Y(X, define_all) Y(X, clone) Y(X, noting_length) Y(X, noting_set) Y(X, noting_offer) Y(X, noting_define) \
+  Y(X, get_slot) Y(X, get_absent) Y(X, get_column) Y(X, get_column_at) Y(X, set_slot) Y(X, extend) Y(X, define_all) Y(X, clone) Y(X, noting_length) Y(X, noting_set) Y(X, noting_offer) Y(X, noting_define) \
   Y(X, between_steps) Y(X, count_block) Y(X, count_call) Y(X, initialized) Y(X, noting_reveal) Y(X, noting_value) Y(X, noting_callee) Y(X, noting_made) Y(X, noting_instance_made) Y(X, pack) Y(X, noting_has) Y(X, noting_fields) Y(X, instanceof_builtin) Y(X, has_column) Y(X, walk_item) Y(X, sealed_reduce2) Y(X, flatten) Y(X, escaped) Y(X, list) Y(X, lend_keys) \
   Y(X, native) Y(X, context) Y(X, set_context) Y(X, copy_of_bytes) Y(X, join_bytes) Y(X, discard_bytes) Y(X, encode_piece) Y(X, file_status) Y(X, file_link) Y(X, file_real_path) Y(X, follower) Y(X, arrival) Y(X, stepped) \
   Y(X, frame) Y(X, box) Y(X, drop_boxes) Y(X, drop_frame) Y(X, offer_frame) Y(X, sink) Y(X, deliver) Y(X, deliver_error) Y(X, own_generator) Y(X, iterate_own) \
@@ -145,6 +145,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   Y(X, path_join, "PATH.join") Y(X, path_resolve, "PATH.resolve") Y(X, path_normalize, "PATH.normalize") Y(X, path_relative, "PATH.relative") Y(X, path_parse, "PATH.parse") \
   Y(X, path_basename, "PATH.basename") Y(X, path_dirname, "PATH.dirname") Y(X, path_is_absolute, "PATH.isAbsolute") Y(X, from_entries, "Object.fromEntries") \
   Y(X, own_iterator, "Iterator.prototype[Symbol.iterator]") Y(X, array_entries, "Array#entries") Y(X, array_splice, "Array#splice") Y(X, array_flat, "Array#flat") \
+  Y(X, array_values, "Array#values") Y(X, index_next, "IndexSteps#next") Y(X, tagged_text, "Object#toString") \
   Y(X, names_of, "namesOf") Y(X, normalize, "String#normalize") Y(X, from_code, "String.fromCharCode") Y(X, has_private, "hasPrivateField") \
   Y(X, substr, "String#substr") Y(X, text_at, "String#at") Y(X, pad_start, "String#padStart") Y(X, pad_end, "String#padEnd") Y(X, repeat, "String#repeat") \
   Y(X, parse_integer, "parseInt") Y(X, number_text, "Number#toString") Y(X, to_fixed, "Number#toFixed") \
@@ -190,6 +191,8 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(generator_prototype, "pGenerator.prototype") X(promise_prototype, "pPromise.prototype") X(promise_constructor, "pPromise") X(array_constructor, "pArray") \
   X(set_add, "pSet#add") X(set_iterator, "pSet#values") X(map_iterator, "pMap#entries") X(own_iterator, "pIterator.prototype[Symbol.iterator]") \
   X(cursor_next, "pEntrySteps#next") X(set_cursor_next, "pSetSteps#next") X(set_cursor_prototype, "pSetSteps.prototype") X(steps_prototype, "pSteps.prototype") X(close_key, "sreturn") \
+  X(values_text, "svalues") X(tag_symbol, "pSymbol.toStringTag") \
+  X(object_text, "s[object Object]") X(array_text, "s[object Array]") X(string_text, "s[object String]") X(number_text, "s[object Number]") \
   X(generator_next, "pGenerator#next") X(regexp_match, "pRegExp.prototype[Symbol.match]") \
   X(regexp_replace, "pRegExp.prototype[Symbol.replace]") X(resolve_promise, "presolvePromise") X(bad_receiver, "pbadReceiver") X(flattened, "pflattened") X(jobs, "pjobs") X(ticks, "pticks") \
   X(refusals, "pREFUSALS") X(rejections, "prejections") X(immediates, "pimmediates") X(tasks, "ptasks") \

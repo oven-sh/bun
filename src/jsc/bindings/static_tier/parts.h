@@ -37,18 +37,27 @@ INLINE B is_tagged(V v, u32 first, u32 last) { return check_alive(v), V_is_ref(v
 INLINE B is_text(V v) { return is_tagged(v, STRING_TAG, STRING_TAG); }
 INLINE B on_heap(V v) { return v - HEAP < HEAP_END - HEAP && (check_alive(v), true); }
 
-[[clang::preserve_most]] OUTLINE void make_room(u32 bin) { next_run(bin, 0); }
+[[clang::preserve_most]] OUTLINE void make_room(u32 bin) {
+#if defined(__aarch64__)
+  // Seven saved registers would leave a word of its frame that nothing ever overwrites.
+  asm volatile("" : : : "x19");
+#endif
+  next_run(bin, 0);
+}
 // It saves these even if they are not in use. A small loop never overwrites them, so a stale address would be a root for as long as that runs.
 INLINE void clear_spare_registers(void) {
 #if defined(__aarch64__)
   asm volatile("mov x13, 0; mov x14, 0; mov x15, 0" : : : "x13", "x14", "x15");
 #endif
 }
-INLINE P part_alloc(u64 size) {
-  if (size > MAX_SMALL) die("unsupported: an object of more than 8 KB");
-  u32 bin = bin_of(size) + BINS;
+INLINE P alloc_by_bin(u32 bin) {
+  bin += BINS;
   if (UNLIKELY(!has_cell(bin))) clear_spare_registers(), make_room(bin);
   return take_from_run(bin);
+}
+INLINE P part_alloc(u64 size) {
+  if (size > MAX_SMALL) die("unsupported: an object of more than 8 KB");
+  return alloc_by_bin(bin_of(size));
 }
 static B has_finished;
 // Of the first zone of zones.h.
@@ -465,6 +474,7 @@ OUTLINE V get_rarely(V v, V key, V site, V, V, V) {
     }
   } else if (V_is_ref(v) && is_packed(V_P(v))) TAIL get_packed(v, key, site, 0, 0, 0);
   else if (is_tagged(v, OBJECT_TAG, OBJECT_TAG) && is_atom(key)) TAIL get_first(v, key, site, 0, 0, 0);
+  else if (V found = v >= 2 && !V_is_ref(v) && !is_hidden(key) ? recall(body_of(start_of(v)), key) : HOLE; found != HOLE) return found;
   TAIL through<get_counted>(v, key, site, 0, 0, 0);
 }
 #define IF_REMEMBERED(v, key, found) \
@@ -509,18 +519,36 @@ template<auto then> OUTLINE V fill_column(V v, V key, V column, V, V, V) {
   TAIL then(v, key, 0, 0, 0, 0);
 }
 static V part_get_column(V v, V key, V column, V, V, V) {
+  // The column has nothing to learn from a string, an array or a dictionary.
+  IF_REMEMBERED(v, key, found) if ((V)body != v + 4 || SHAPE(body)->flags & UNIQUE || entry_for(v, column) == (i32)(LEN(v) ^ COLUMN_ABSENT)) return found;
   if (wants_entry(v, column)) TAIL fill_column<part_get>(v, key, column, 0, 0, 0);
   TAIL part_get(v, key, 0, 0, 0, 0);
 }
 COUNTED(instance, V target, V) { return P_V(dyn_instance(V_P(target))); }
+// Where a function has it, behind `length` and `name`. Null unless it is there, and has been made.
+constexpr u32 PROTOTYPE_AT = 2;
+INLINE const Property* prototype_property(V f) {
+  const Shape* s = SHAPE((Body*)(f + 4));
+  const Property* p = PROPERTIES(s) + PROTOTYPE_AT;
+  return LIKELY(s->count > PROTOTYPE_AT && p->key == REALM->prototype_key && !(p->flags & (+ACCESSOR | LAZY))) ? p : 0;
+}
+// Or a hole.
+INLINE V own_prototype(V f) { return prototype_property(f) ? +SLOT((Body*)(f + 4), PROTOTYPE_AT) : HOLE; }
+INLINE B fits(const Mold& mold, V target) { return mold.left && (mold.target == target || (mold.target == target + 1 && own_prototype(target) == mold.proto)); }
+template<Home home = IN_HEAP> INLINE V cast_in(Mold& mold) {
+  // A collection empties the mold.
+  auto [root, proto, room] = std::tuple { mold.root, mold.proto, mold.room };
+  return mold.left--, object_at(home == IN_HEAP ? alloc_by_bin(mold.bin) : alloc_in<home>(20 + 8 * room), root, room, with(), proto);
+}
 // Even the first one has room for the fields of its class.
 template<Home home> INLINE V instance_with(V target, V proto, u32 fields) {
   Shape* above = shape_of(V_P(proto));
   if (UNLIKELY(!(above->flags & UNIQUE) || !above->declared)) above = make_unique(own_body(V_P(proto))), above->declared = declare_struct(target, V_P(proto));
   const Struct* s = above->declared == NO_STRUCT ? 0 : structs + above->declared;
-  Mold made { target, s ? s->root : REALM->empty_shape, proto, i64_max(above->expected, s ? s->room : fields ?: 2), MOLD_USES }, &mold = mold_of(target);
-  above->credit = std::min(255u, above->credit + (mold.target == target ? MOLD_USES : 1));
-  if (s && s->constructor == target && above->credit > 4) mold = made;
+  Mold made { target, s ? s->root : REALM->empty_shape, proto, i64_max(above->expected, s ? s->room : fields ?: 2), 0, MOLD_USES }, &mold = mold_of(target);
+  above->credit = std::min(255u, above->credit + 1 + (mold.proto == proto ? MOLD_USES - mold.left : 0));
+  if (const Property* p = above->credit > 4 && 20 + 8 * made.room <= MAX_SMALL && SHORT_TAG(target) == FUNCTION_TAG && !is_framed(target) && !is_framed(proto) ? prototype_property(target) : 0)
+    made.target += !!(~p->flags & (READ_ONLY | PERMANENT)), made.bin = bin_of(20 + 8 * made.room), mold = made;
   return new_object<home>(made.root, made.room, with(), proto);
 }
 template<Home home> OUTLINE V instance_without_mold(V target, V fields) {
@@ -530,8 +558,8 @@ template<Home home> OUTLINE V instance_without_mold(V target, V fields) {
 }
 template<Home home> static V new_instance(V target, V fields) {
   Mold& mold = mold_of(target);
-  if (UNLIKELY(mold.target != target || !mold.left)) TAIL instance_without_mold<home>(target, fields);
-  return mold.left--, new_object<home>(mold.root, mold.room, with(), mold.proto);
+  if (UNLIKELY(!fits(mold, target))) TAIL instance_without_mold<home>(target, fields);
+  return cast_in<home>(mold);
 }
 constexpr auto part_instance = new_instance<IN_HEAP>;
 static V part_get_accessor(V v, V key, SPARE) {
@@ -547,16 +575,32 @@ static V part_get_accessor_at(V v, V site, SPARE) {
   if (Memo* m = is_tagged(v, OBJECT_TAG, HOST_FUNCTION_TAG) ? find_memo(READS, (Body*)(v + 4), key) : 0; m && m->key != key) fill((Site*)site, m);
   TAIL part_get_accessor(v, key, 0, 0, 0, 0);
 }
+OUTLINE V answer_site(V result, V site, V memo, V, V, V) { return refill_site((Site*)site, (Memo*)memo), result; }
 static V part_get_at(V v, V site, SPARE) {
-  if (wants_answer((Site*)site)) TAIL get_rarely(v, ((Site*)site)->answer.key, site, 0, 0, 0);
-  TAIL part_get(v, ((Site*)site)->answer.key, 0, 0, 0, 0);
+  Key key = ((Site*)site)->answer.key;
+  if (LIKELY(V_is_ref(v))) if (Body* b = quick_body(v); true) if (Memo* m = first_memo(READS, LAYOUT(b), key); LIKELY(LAYOUT(m) == LAYOUT(b))) {
+    if (LIKELY(m->key == key)) {
+      if (wants_answer((Site*)site)) TAIL answer_site(value_by(m, b), site, (V)m, 0, 0, 0);
+      return value_by(m, b);
+    }
+    if (V getter = m->key == key + UNUSUAL ? +ELEMENT(value_by(m, b), 0) : 0; getter && (u64)currentStackPointer() >= STACK_BOTTOM + STACK_GUARD) {
+      state.call = 0;
+      TAIL DIRECT(getter)(getter, v, 0, 0, 0, 0);
+    }
+  }
+  TAIL get_rarely(v, key, wants_answer((Site*)site) ? site : 0, 0, 0, 0);
+}
+// The site is for what the column cannot have.
+static V part_get_column_at(V v, V site, V column, V, V, V) {
+  if (wants_entry(v, column)) TAIL fill_column<part_get>(v, ((Site*)site)->answer.key, column, 0, 0, 0);
+  TAIL part_get_at(v, site, 0, 0, 0, 0);
 }
 
 // Reads a member of a built-in, and leaves it in the cell for the next time.
 static V part_get_builtin(V v, V address, SPARE) {
   BuiltinCell* cell = (BuiltinCell*)address;
   // Without a profile, a method that strings have too is taken for theirs.
-  if (is_tagged(v, ARRAY_TAG, BYTES_TAG)) TAIL part_get(v, cell->key, 0, 0, 0, 0);
+  if (UNTYPED(V, cell) != HOLE || is_tagged(v, ARRAY_TAG, BYTES_TAG) || (is_tagged(v, OBJECT_TAG, OBJECT_TAG) && !(SHAPE((Body*)(v + 4))->flags & BUILTIN))) TAIL part_get(v, cell->key, 0, 0, 0, 0);
   if (V holder = UNTYPED(V, R_P(cell->holder)); UNTYPED(V, cell) == HOLE && !is_hidden(cell->key) && dyn_state(holder) & BUILTIN)
     if (Memo* m = find_memo(READS, body_of(V_P(holder)), cell->key); m && m->key == cell->key && is_own(m))
       STORED(cell) = value_by(m, body_of(V_P(holder))), cell->next = std::exchange(builtin_cells, address);
@@ -670,6 +714,7 @@ COUNTED(length, V v) {
 }
 static V part_length(V v) {
   if (is_tagged(v, ARRAY_TAG, BYTES_TAG) ? !(SHAPE((Body*)(v + 16))->flags & IRREGULAR) : is_text(v)) return f64_V(LEN(v));
+  if (is_tagged(v, OBJECT_TAG, OBJECT_TAG) || is_tagged(v, FUNCTION_TAG, FUNCTION_TAG)) IF_REMEMBERED(v, parts.length_key, found) return found;
   TAIL counted<length_counted>(v);
 }
 static V part_noting_length(V v) {
@@ -740,14 +785,21 @@ template<B has_site, B quiet> OUTLINE V store_packed(V v, V where, V value) {
   if (const Field* f = field_of(V_P(v), has_site ? ((Site*)where)->answer.key : where); LIKELY(f && write_field(V_P(v), *f, value))) return 0;
   TAIL counted<store_counted<false, has_site, quiet>>(v, where, value);
 }
+// The memo is for this object, which lacks the room.
+OUTLINE V store_growing(V v, V memo, V value) {
+  Answer answer = store_answer((Memo*)memo);
+  return store_as(&answer, (Body*)(v + 4), value), keep(v), 0;
+}
 template<B defines, B has_site, B quiet = false> static V store_named(V v, V where, V value) {
   if (LIKELY(is_tagged(v, OBJECT_TAG, HOST_FUNCTION_TAG))) {
     Body* b = (Body*)(v + 4);
     Site* site = (Site*)where;
     if (has_site && LIKELY(applies(&site->answer, b) && store_by(&site->answer, b, value))) return 0;
     Key key = has_site ? site->answer.key : where;
-    if (Memo* m = first_memo(STORES, LAYOUT(b), key); LIKELY(is_for(m, LAYOUT(b), key + UNUSUAL * defines) && !(has_site && !site->next)))
-      if (Answer answer = store_answer(m); LIKELY(store_by(&answer, b, value))) return 0;
+    if (Memo* m = first_memo(STORES, LAYOUT(b), key); LIKELY(is_for(m, LAYOUT(b), key + UNUSUAL * defines))) {
+      if (Answer answer = store_answer(m); LIKELY(store_by(&answer, b, value))) return has_site && wants_answer(site) ? answer_site(0, where, (V)m, 0, 0, 0) : 0;
+      TAIL store_growing(v, (V)m, value);
+    }
     if (!defines && is_packed(V_P(v))) TAIL store_packed<has_site, quiet>(v, where, value);
   }
   TAIL counted<store_counted<defines, has_site, quiet>>(v, where, value);
@@ -759,6 +811,11 @@ template<auto otherwise> OUTLINE V set_packed_element(V v, V name, V value) {
   if (const Field* f = field_of(V_P(v), name); f && write_field(V_P(v), *f, value)) return 0;
   TAIL counted<otherwise>(v, name, value);
 }
+// As in a for...in.
+template<auto otherwise> OUTLINE V set_spelled_element(V v, V name, V value) {
+  u64 n = short_index(V_P(name));
+  TAIL counted<otherwise>(v, n < MAX_LENGTH && !list_flags(V_P(v)) ? i64_V(n) : name, value);
+}
 template<auto otherwise> static V set_element(V v, V name, V value) {
   if (u64 n = V_i64(name); LIKELY(is_tagged(v, ARRAY_TAG, BYTES_TAG) && i64_V(n) == name)) {
     if (SHORT_TAG(v) == ARRAY_TAG && !list_flags(V_P(v))) {
@@ -766,10 +823,12 @@ template<auto otherwise> static V set_element(V v, V name, V value) {
       if (n == LEN(v) && n < EXTRA(v) >> 2) return ELEMENT(v, n) = value, LEN(v) = n + 1, 0;
     } else if (SHORT_TAG(v) >= I8_TAG && n < LEN(v) && V_is_number(value)) TAIL set_typed(v, n, value);
   } else if (Body* b = (Body*)(v + 4); name - IMAGE < CODE - IMAGE && is_tagged(v, OBJECT_TAG, OBJECT_TAG)) {
-    if (Memo* m = first_memo(STORES, LAYOUT(b), name); is_for(m, LAYOUT(b), name))
+    if (Memo* m = first_memo(STORES, LAYOUT(b), name); is_for(m, LAYOUT(b), name)) {
       if (Answer answer = store_answer(m); store_by(&answer, b, value)) return 0;
+      TAIL store_growing(v, (V)m, value);
+    }
     if (is_packed(V_P(v))) TAIL set_packed_element<otherwise>(v, name, value);
-  }
+  } else if (is_tagged(v, ARRAY_TAG, ARRAY_TAG) && is_text(name)) TAIL set_spelled_element<otherwise>(v, name, value);
   TAIL counted<otherwise>(v, name, value);
 }
 constexpr auto part_set_computed = set_element<set_computed_counted>;
@@ -819,6 +878,7 @@ COUNTED(has, V v, V name, SPARE) {
   return dyn_has(v, name, false);
 }
 static V part_has(V v, V name, SPARE) {
+  if (V_is_number(name) && is_tagged(v, ARRAY_TAG, ARRAY_TAG)) if (u64 n = V_i64(name); n < LEN(v) && i64_V(n) == name && ELEMENT(v, n) != HOLE) return true;
   if (name - IMAGE < CODE - IMAGE && (is_tagged(v, OBJECT_TAG, OBJECT_TAG) || (is_tagged(v, ARRAY_TAG, ARRAY_TAG) && name != parts.length_key)))
     if (Memo* m = find_memo(READS, body_of(V_P(v)), name)) return m->where != REALM->undefined;
   TAIL through<has_counted>(v, name, 0, 0, 0, 0);
@@ -836,6 +896,11 @@ COUNTED(instanceof, V v, V f) { return dyn_instanceof(v, f); }
 // Or a hole. Only the last of a chain can be exotic.
 INLINE V has_above(V v, V wanted) {
   if (!is_tagged(v, OBJECT_TAG, BYTES_TAG)) return false;
+  // The next prototype of an ordinary object need not wait for its header.
+  while (LIKELY(LEN(v) >= IMAGE && !is_bodiless(V_P(v)) && ((Body*)(v + 4))->proto)) {
+    if ((v = ((Body*)(v + 4))->proto) == wanted) return true;
+    if (v == object_prototype) return false;
+  }
   for (Body* b = body_of(V_P(v));; b = body_of(R_P(b->proto))) {
     if (b->proto == wanted || b->proto == object_prototype) return b->proto == wanted;
     if (!b->proto) return SHAPE(b)->flags & EXOTIC ? HOLE : false;
@@ -915,15 +980,22 @@ template<u32 n> static V call_with(SIX) {
   if (n <= 4) state.call = n;
   TAIL DIRECT(f)(f, self, FIRST(n));
 }
+INLINE V has_thrown(SIX) { return 0; }
+OUTLINE V construct_by_mold(V f, V target, V a, V b, V c, V d) {
+  Mold& mold = mold_of(target);
+  if (UNLIKELY(!fits(mold, target))) TAIL counted<construct_plainly>(f, target, a, b, c, d);
+  V self = cast_in(mold), result = (keep(target), DIRECT(f)(f, self, a, b, c, d));
+  if (UNLIKELY(*throwing)) TAIL counted<has_thrown>(0ul, 0ul, 0ul, 0ul, 0ul, 0ul);
+  return UNLIKELY(result) && is_object(result) ? result : self;
+}
 // "self" is new.target.
 template<u32 n> static V new_with(SIX) {
   if (UNLIKELY(!is_callable(f) || !INFO(f)->kind()->constructs)) TAIL counted<refuse_callee<NOT_A_CONSTRUCTOR>>(f, self, a, b, c, d);
   state.call = (n <= 4 ? n : state.call) | self << 32;
-  if (INFO(f)->kind()->constructs == TAKES_THIS) TAIL counted<construct_plainly>(f, self, FIRST(n));
+  if (INFO(f)->kind()->constructs == TAKES_THIS) TAIL construct_by_mold(f, self, FIRST(n));
   TAIL DIRECT(f)(f, 0, FIRST(n));
 }
 // "f" is the key of a method.
-INLINE V has_thrown(SIX) { return 0; }
 template<u32 n> OUTLINE V invoke_slowly(SIX) {
   f = get_named(self, f, 0);
   if (UNLIKELY(*throwing)) TAIL counted<has_thrown>(f, self, FIRST(0));
@@ -1015,7 +1087,13 @@ INLINE V part_seq(V a, V b) {
   return (SHORT_TAG(a) == STRING_TAG ? LEN(a) == LEN(b) : SHORT_TAG(a) >= BIGINT_TAG) && dyn_same_text(V_P(a), V_P(b));
 }
 INLINE B is_simple(V v) { return !is_tagged(v, OBJECT_TAG, ZERO_TAG); }
-ONLY_COUNTED(leq, V a, V b) { return a < 2 || b < 2 || (is_simple(a) && is_simple(b)) ? loose_equals(a, b) : helper(LOOSE_EQUALS, a, b) == 3; }
+COUNTED(leq, V a, V b) { return is_simple(a) && is_simple(b) ? loose_equals(a, b) : helper(LOOSE_EQUALS, a, b) == 3; }
+// Two values of one type are not converted.
+static V part_leq(V a, V b) {
+  if (a < 2 || b < 2) return (a | b) < 2;
+  if (V_is_ref(a) && V_is_ref(b) ? SHORT_TAG(a) == SHORT_TAG(b) : V_is_number(a) ? V_is_number(b) : (a | b) < 4) return part_seq(a, b);
+  TAIL counted<leq_counted>(a, b);
+}
 INLINE i32 to_int32(f64 x) { return LIKELY(fabs(x) < 0x1p62) ? f64_i64(x) : x != x ? 0 : wrap_int32(x); }
 template<u32 op> INLINE V on_numbers(f64 x, f64 y) {
   switch (op) {

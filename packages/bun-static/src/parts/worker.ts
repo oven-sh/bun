@@ -49,7 +49,7 @@ import { scan, stepsOf } from "./scan";
 import { unseal } from "./sealed";
 import { settleVariables } from "./settled";
 import { structOf } from "./shapes";
-import { flowOf, labelOf, newShelf, shelvedCounts, useShelves, type Label } from "./shelf";
+import { flowOf, labelOf, memberOf, newShelf, shelvedCounts, useShelves, type Label } from "./shelf";
 import { resolveStores, storesOf } from "./stores";
 import { readerOf, type Table } from "./table";
 
@@ -271,7 +271,7 @@ function lower(from: number, to: number) {
   forgetSites();
   const { program, main, part } = load(from, to);
   const start = program.run.length ? (part.functions.add(main), idOf(main)) : undefined;
-  const shelf = newShelf();
+  const shelf = newShelf(setup.isSmall && !profile && !part.isSystem);
   const sightings: Sighting[] = [];
   // The early ones do not wait for the facts, and only the last wait for the plans.
   const [early, late, last]: Batch[][] = [[], [], []];
@@ -413,6 +413,7 @@ function emit(key: number, order: string, isDraft: boolean) {
           numberOf,
           profile: isDraft ? WITHOUT_HEAT : profile,
           otherFunction,
+          memberOf,
           sourceOf: id => consult(id)?.fn,
           planOf,
           variantOf,

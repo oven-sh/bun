@@ -759,7 +759,7 @@ static void mark_variables(Marker& m) {
   if (static B is_sorted; !std::exchange(is_sorted, true)) std::ranges::sort(skipped);
   for (P at = KEPT(start, bss); auto [from, to] : skipped) if (at && from >= at) m.guess_all((P)((u64)std::exchange(at, to) & -4), from);
   m.guess_all(KEPT(start, data), KEPT(stop, data));
-  if (HAS_PARTS) m.guess_all((P)structs, (P)std::end(structs)), m.guess_all((P)molds, (P)std::end(molds));
+  if (HAS_PARTS) m.guess_all((P)structs, (P)std::end(structs)), forget_molds();
 }
 // Only the stack and other regions point into a region, so its chunks are storage. Filling an object there has no barrier.
 static void mark_regions(Marker& m) {

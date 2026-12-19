@@ -187,6 +187,8 @@ class Audit extends Terms {
   #claims: Claims;
   /** The arrays that have got an element behind their last one. */
   #pushed = new Set<Term>();
+  /** By line, the stores to the slot that a site names. */
+  #filled = new Map<number, { object: Term; site: Term }>();
   #halves = new Set<Term>();
   #proven: Map<Term, Claims["known"]>;
   /** For each line, how many before it may change any object. */
@@ -358,6 +360,38 @@ class Audit extends Terms {
     const matches = (a: Term, b: Term, [o]: Term[]) => !a.isWord && fieldOf(b, site, 0) && fieldOf(a, o, body);
     return this.#holds("Equal", [object], matches) && (body === 4 || this.#is(object, INDEXED));
   }
+  #isCurrent(term: Term, base: Term, offset: number) {
+    const load = fieldOf(term, base, offset);
+    return !!load && this.#isFresh(load);
+  }
+  /** Whether the object matches that site of a store, and has room for the slot that it names. */
+  #fitsSite(object: Term, site: Term) {
+    const matches = (a: Term, b: Term, [o]: Term[]) => !a.isWord && this.#isCurrent(b, site, 0) && fieldOf(a, o, 4);
+    const hasRoom = (a: Term, b: Term, [o]: Term[]) => {
+      const isEnd = a.op === "Add" && this.#isCurrent(a.args[0], site, 12) && isConstant(a.args[1], 4);
+      return isEnd && b.op === "Shl" && isConstant(b.args[1], 2) && fieldOf(b.args[0], o, 16);
+    };
+    const isOfStore = site.op === "Link" && site.x.startsWith("c2");
+    return isOfStore && this.#holds("Equal", [object], matches) && this.#holds("Below", [object], hasRoom);
+  }
+  /** Whether that is the layout to which such a site leads, and its slot has been filled since the last call. */
+  #isNextLayout(object: Term, { op, args: [upper, lower] }: Term) {
+    if (op !== "BitOr" || upper.op !== "Shl" || !isConstant(upper.args[1], 32)) return false;
+    const [site] = bare(lower).args;
+    const across = (from: number, to: number, [o]: Term[]) => {
+      for (let n = to - 1; n >= from; n--) {
+        if (this.#filled.get(n)?.object === o) return this.#filled.get(n)!.site === site;
+        if (this.lines[n].startsWith("Invoke") && STUBS[+this.at(n).x] !== "holds") return false;
+      }
+    };
+    const isShape = (test: Term, outcome: boolean) => +!(outcome && test === bare(lower));
+    return (
+      this.#isCurrent(upper.args[0], site, 4) &&
+      this.#isCurrent(lower, site, 8) &&
+      this.proves(this.#line, [], 1, { after: isShape }) &&
+      this.proves(this.#line, [object], 1, { after: () => 1, across })
+    );
+  }
   /** Of the address that a cache gives: (slots & mask) + offset. */
   #siteOf(address: Term) {
     const [masked, offset] = bare(address).op === "Add" ? bare(address).args : [];
@@ -437,6 +471,7 @@ class Audit extends Terms {
     // No value is equal to the constant for a function that has captures.
     if (size === 8 && offset % 8 === 0 && (this.#records.has(object) || (fixed?.x[0] === "f" && !writes)))
       return offset < 8 && "a variable";
+    if (writes && offset === 4 && size === 8 && this.#isNextLayout(object, access.args[1])) return false;
     const lack = this.#inCell(object, offset, size, writes);
     // This comes last, since it may search all the way back.
     return lack && !this.#isField(object, offset, size) && lack;
@@ -513,10 +548,8 @@ class Audit extends Terms {
         if (!rest.length) return !this.#hasSlot(object, offset, writes) && "a slot";
         if (index) return (writes || !this.#isFromColumn(bare(index as Term), object)) && "a column";
         const [site] = bare(rest[0]).args;
-        return (
-          !(fieldOf(rest[0], site, 12) && this.#matchesSite(object, 4, site) && this.#hasTested(site, 8, false)) &&
-          "a cache"
-        );
+        if (!writes || offset || !this.#isCurrent(rest[0], site, 12) || !this.#fitsSite(object, site)) return "a cache";
+        return (this.#filled.set(this.#line, { object, site }), false);
       }
     }
     return "a known form";

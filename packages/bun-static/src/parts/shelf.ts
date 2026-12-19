@@ -8,6 +8,7 @@ import { quotedNode, quoteOf } from "../wording";
 import { Flow, type Block } from "./flow";
 import { functionOf, IS_CLASS, IS_SLOPPY, IS_SYSTEM, RUNS_ONCE } from "./ir";
 import { calleeOf, idOf, Link } from "./lower";
+import { addMember, noteMembers, type Member, type Members } from "./members";
 import { positionOfId, type Callee } from "./outline";
 import type { Counts } from "./profile";
 import type { Description } from "./worker";
@@ -37,8 +38,11 @@ function isPlainCall(x: any) {
     if (key !== "spread" && key !== "known" && x[key] !== undefined && x[key] !== false) return false;
   return true;
 }
-export function newShelf() {
-  const [strings, numbers, starts] = [[""], new Map<unknown, number>(), new Map<number, number>()];
+/** The number of the string that has the `Members` of a part. */
+const MEMBERS = 1;
+export function newShelf(hasMembers = false) {
+  const members: Members = new Map();
+  const [strings, numbers, starts] = [["", ""], new Map<unknown, number>(), new Map<number, number>()];
   const addText = (s: string) => strings.push(s) - 1;
   const addJSON = (value: unknown) => addText(JSON.stringify(value));
   const text = (s?: string) => (s ? (numbers.get(s) ?? numbers.getOrInsert(s, addText(s))) : 0);
@@ -51,6 +55,7 @@ export function newShelf() {
   function add(flow: Flow, { name, description }: Pick<Label, "name" | "description">, counts?: Counts) {
     const { lowering, blocks, types, uses, sets, constants, crossesBlocks, slots, resume, ...rest } = flow;
     const { fn } = lowering;
+    if (hasMembers) noteMembers(members, flow);
     let at = starts.getOrInsert(idOf(fn), end);
     let size = 8 + 3 * types.length;
     for (const b of blocks) size += 4 + b.preds.length + (2 + SKETCH) * b.instrs.length;
@@ -112,6 +117,7 @@ export function newShelf() {
   }
   function finish() {
     let at = end;
+    strings[MEMBERS] = JSON.stringify([...members]);
     const ids = Uint32Array.from(starts.keys()).sort();
     const words = reserve(at + 2 * ids.length + strings.length + 1);
     words.set([ids.length, at, at + 2 * ids.length]);
@@ -185,6 +191,16 @@ let [shelves, firstIds]: [Shelf[], Uint32Array] = [[], new Uint32Array(0)];
 export function useShelves(all: Uint32Array[]) {
   shelves = all.flatMap(words => (words[0] ? new Shelf(words) : []));
   firstIds = Uint32Array.from(shelves, ({ ids }) => ids[0]);
+  allMembers = undefined;
+}
+let allMembers: Members | undefined;
+export function memberOf(key: string) {
+  if (!allMembers) {
+    allMembers = new Map();
+    for (const shelf of shelves)
+      for (const [key, member] of JSON.parse(shelf.text(MEMBERS)!)) addMember(allMembers, key, ...(member as Member));
+  }
+  return allMembers.get(key);
 }
 function locate(id: number) {
   const shelf = shelves[lastUpTo(firstIds, id)];

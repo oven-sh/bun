@@ -25,6 +25,9 @@ optional chain short-circuits (typescript-eslint#12927). Its cases, here and in 
 8.71.1 and `src/rules/prefer-optional-chain-utils` and `tests/rules/prefer-optional-chain` of the tag `v8.76.0`. A checkout of
 `v8.76.0` records the same: 1159 cases, 42 more than 8.71.1 has.
 
+24 cases of it in `more/reviews` fail (`--every-typed=1`, of which `expected-more.txt` has the two that its sample has): upstream's
+fix of `a && (foo && foo.bar && b)` is `foo?.bar && b`, which loses the `a`, and the one here keeps it.
+
 The commits of eslint and typescript-eslint are `main`, a few commits after the release: the tests come from there. What is
 recorded is what the release reports: `lib` of eslint 10.12.0 and the rules of typescript-eslint 8.71.1 as they are published. The cases of a plugin's rule are those of the plugin, of eslint-plugin-import-x for `import`, and
 of oxlint's port of the rule: see `extract-plugins.ts`.

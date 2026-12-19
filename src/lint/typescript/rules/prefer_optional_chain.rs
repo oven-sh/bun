@@ -1,4 +1,3 @@
-use bun_core::strings;
 use bun_lint::prelude::*;
 use bun_lint::types::tsutils::{intersection_constituents, union_constituents};
 use bun_lint::types::utils::{
@@ -996,6 +995,10 @@ impl PreferOptionalChain {
             (true, true) => (left, right, None),
             (false, false) => return Operand::Invalid,
         };
+        // For tsgolint a call is such a side too: `a && a.b === f(a)` doesn't call `f` without an `a`.
+        if operand.file().language().is_oxlint() && comparison_value.tag() == ExprTag::Call {
+            return Operand::Invalid;
+        }
         Operand::Last(LastChainOperand {
             compared_name,
             comparison_type,
@@ -1637,11 +1640,17 @@ fn get_new_code<'a>(file: &'a File<'a>, chain: &[ValidOperand<'a>]) -> Option<Ve
                 tested_code.push(b' ');
             }
             tested_code.extend_from_slice(&new_code);
+            // Its parentheses aren't part of it: `a && a.b === (c || d)`
+            let mut other_code = other.text().to_vec();
+            if get_operator_precedence_for_node(other) <= OperatorPrecedence::Equality {
+                other_code.insert(0, b'(');
+                other_code.push(b')');
+            }
             let (left, right) = match compared_side {
-                Side::Left => (&tested_code[..], other.text()),
-                Side::Right => (other.text(), &tested_code[..]),
+                Side::Left => (&tested_code, &other_code),
+                Side::Right => (&other_code, &tested_code),
             };
-            Some([left, b" ", bin_op_text(op).as_bytes(), b" ", right].concat())
+            Some([&left[..], b" ", bin_op_text(op).as_bytes(), b" ", &right[..]].concat())
         }
         _ if last_operand.comparison_type == NullishComparisonType::NotBoolean => {
             new_code.insert(0, b'!');
@@ -1651,13 +1660,8 @@ fn get_new_code<'a>(file: &'a File<'a>, chain: &[ValidOperand<'a>]) -> Option<Ve
     }
 }
 
-/// Converts `offset` to an index into ESLint's text.
-fn index_of(file: &File, offset: u32) -> u32 {
-    let start = if file.has_bom() { 3 } else { 0 };
-    strings::wtf8_len_utf16(file.slice(Span::new(start, offset)))
-}
-
-/// Replaces `report_range`, which is inside `node`, with `new_code`.
+/// Replaces `report_range`, which is inside `node`, with `new_code`. If the range opens parentheses that are closed after
+/// it, those closing parentheses go too.
 fn fix_chain<'a>(fixer: Fixer<'a>, node: Span, report_range: Span, new_code: Vec<u8>) -> Fix {
     let file = fixer.file();
     let mut unclosed_parens = 0i32;
@@ -1672,31 +1676,25 @@ fn fix_chain<'a>(fixer: Fixer<'a>, node: Span, report_range: Span, new_code: Vec
         return fixer.replace(report_range, new_code);
     }
 
+    // Upstream uses indices into the whole text as indices into the node's text, and drops what the node has before the
+    // range. Where that makes a difference it loses code, so this doesn't.
+    let mut code = [file.slice(Span::new(node.start, report_range.start)), &new_code[..]].concat();
     let mut open_parens_outside_range = 0usize;
-    let mut unmatched_close_parens: SmallVec<[u32; 4]> = SmallVec::new();
+    let mut kept_from = report_range.end;
     for token in file.tokens_in(Span::new(report_range.end, node.end)) {
         if token.is_punctuator("(") {
             open_parens_outside_range += 1;
         } else if token.is_punctuator(")") {
-            match open_parens_outside_range.checked_sub(1) {
-                Some(rest) => open_parens_outside_range = rest,
-                None => unmatched_close_parens.push(token.start()),
+            if let Some(rest) = open_parens_outside_range.checked_sub(1) {
+                open_parens_outside_range = rest;
+            } else if unclosed_parens > 0 {
+                unclosed_parens -= 1;
+                code.extend_from_slice(file.slice(Span::new(kept_from, token.start())));
+                kept_from = token.end();
             }
         }
     }
-
-    // Like upstream, this uses indices into the whole text as indices into the node's text, and drops the part of the
-    // node before the range.
-    let mut left_code = file.slice(node).to_vec();
-    for &paren in unmatched_close_parens.iter().rev() {
-        let index = index_of(file, paren);
-        let from = strings::wtf8_offset_of_utf16_index(&left_code, index);
-        let to = strings::wtf8_offset_of_utf16_index(&left_code, index + 1);
-        left_code.drain(from..to);
-    }
-    let rest = strings::wtf8_offset_of_utf16_index(&left_code, index_of(file, report_range.end));
-    let mut code = new_code;
-    code.extend_from_slice(left_code.get(rest..).unwrap_or_default());
+    code.extend_from_slice(file.slice(Span::new(kept_from, node.end)));
     fixer.replace(node, code)
 }
 

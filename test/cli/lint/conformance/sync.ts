@@ -15,7 +15,7 @@
 // added to the bundle once the rule here passes all of it. Only `--plugin` replaces them. See `RECORDED`.
 import { $ } from "bun";
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { collect, extract, readBundle, writeBundle } from "../../format/bundle.ts";
 
 const here = import.meta.dir;
@@ -125,7 +125,7 @@ if (first === "--extract" && rest.length === 2) {
   const files = kept(() => true);
   if (!files.has(path)) throw new Error(`${path} is not in the bundle`);
   const found = new Map<string, Uint8Array>([[path, readFileSync(file)]]);
-  clean(found, [dirname(file), ...SOURCES.flatMap(it => process.env[it[1]] ?? [])]);
+  clean(found, [dirname(resolve(file)), ...SOURCES.flatMap(it => process.env[it[1]] ?? [])]);
   files.set(path, found.get(path)!);
   writeBundle(bundle, files);
   console.log(`${path}: ${summary(found)}. In all: ${summary(files)}`);

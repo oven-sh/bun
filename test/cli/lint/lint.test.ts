@@ -11893,6 +11893,41 @@ export const b7 = row !== null && row.deep !== null && row.deep.c === "x";
         expect(dangerously.files["a.ts"]).toBe(all);
         expect(eslint.files["a.ts"]).toBe(all);
       });
+
+      // The chain ends inside parentheses that are closed after it, or a comparison has a parenthesized side.
+      test.each([
+        ["an ESLint config", { "eslint.config.js": eslintConfig }, "row?.size === area(row)"],
+        [
+          "an oxlint config",
+          {
+            ".oxlintrc.json": JSON.stringify({
+              plugins: ["typescript"],
+              rules: { "typescript/prefer-optional-chain": "error" },
+            }),
+          },
+          // oxlint doesn't report it.
+          "row !== null && row.size === area(row)",
+        ],
+      ])("with %s, a fix keeps parentheses and what is next to the chain", async (_, config, call) => {
+        const declarations = `type Row = { size: number };\ndeclare const row: Row | null;\ndeclare const flag: boolean, n: number;\ndeclare function area(row: Row): number;\n`;
+        const chains = [
+          ["row !== null && (row.size === 1 && flag)", "row?.size === 1 && flag"],
+          ["flag && (row !== null && row.size === 1 && n)", "flag && row?.size === 1 && n"],
+          ["(flag && (row !== null && (row.size === 1 && n))) && area", "(flag && row?.size === 1 && n) && area"],
+          ["row !== null && row.size === (flag ? 1 : 2)", "row?.size === (flag ? 1 : 2)"],
+          ["row !== null && (n || 1) === row.size", "(n || 1) === row?.size"],
+          ["row !== null && row.size === (n + 1)", "row?.size === n + 1"],
+          ["row !== null && row.size === area(row)", call],
+        ];
+        const code = (column: number) =>
+          declarations + chains.map((it, index) => `export const v${index} = ${it[column]};\n`).join("");
+        const result = await lint(
+          { "tsconfig.json": files["tsconfig.json"], ...config, "a.ts": code(0) },
+          ["--type-aware", "--fix", "--fix-suggestions"],
+          { reads: ["a.ts"] },
+        );
+        expect(result.files["a.ts"]).toBe(code(1));
+      });
     });
 
     // TypeScript 7 treats `/** @type {T} */ (e)` in JavaScript as `(e as T)`.

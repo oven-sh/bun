@@ -7,8 +7,8 @@ if (isDockerEnabled()) {
   const docker = dockerExe()!;
   const cwd = resolve(import.meta.dir, "..", "..", "..", "..", "..", "dockerhub", "debian-slim");
   const tag = `bun-docker-build-debian-slim-${randomUUID()}`;
-  // The Bun of CI's images (ci-image-pins.test.ts). The newest release is published minutes before its signature.
-  const buildArg = "BUN_VERSION=1.4.4";
+  // CI's Bun (ci-image-pins.test.ts), as release.yml passes it. The newest release is published before its signature.
+  const buildArg = "BUN_VERSION=bun-v1.4.4";
 
   try {
     const build = Bun.spawn({

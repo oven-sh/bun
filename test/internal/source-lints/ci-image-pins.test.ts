@@ -34,9 +34,10 @@ test("the dockerhub image tests build the Bun the CI images install", () => {
   const tests = join(root, "test/js/bun/test/parallel");
   const versions = readdirSync(tests)
     .filter(name => name.startsWith("test-docker-build-"))
-    .map(name => {
+    .flatMap(name => {
       const source = readFileSync(join(tests, name), "utf8");
-      return `${name}: ${[...source.matchAll(/BUN_VERSION=(\d+\.\d+\.\d+)/g)].map(match => match[1])}`;
+      const named = [...source.matchAll(/BUN_VERSION=(?:bun-v)?([\w.-]+)/g)].map(match => match[1]);
+      return (named.length ? named : ["no version"]).map(version => `${name}: ${version}`);
     });
   expect(versions.length).toBeGreaterThan(0);
   expect(versions.filter(version => !version.endsWith(`: ${pins.bun.version}`))).toEqual([]);

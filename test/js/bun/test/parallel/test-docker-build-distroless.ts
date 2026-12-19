@@ -5,8 +5,8 @@ import { resolve } from "path";
 if (isDockerEnabled()) {
   const docker = dockerExe()!;
   const cwd = resolve(import.meta.dir, "..", "..", "..", "..", "..", "dockerhub", "distroless");
-  // The Bun of CI's images (ci-image-pins.test.ts). The newest release is published minutes before its signature.
-  const buildArg = "BUN_VERSION=1.4.4";
+  // CI's Bun (ci-image-pins.test.ts), as release.yml passes it. The newest release is published before its signature.
+  const buildArg = "BUN_VERSION=bun-v1.4.4";
   const proc = Bun.spawn({
     cmd: [docker, "build", "--progress=plain", "--no-cache", "--rm", "--build-arg", buildArg, "."],
     stdio: ["ignore", "inherit", "inherit"],

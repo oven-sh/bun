@@ -291,16 +291,18 @@ describe("AbortController GC", () => {
 });
 
 describe("fetch(request) rejects with the reason of the signal each time", () => {
-  function withController(makeSignal: (signal: AbortSignal) => AbortSignal) {
+  function withController(makeSignal: (signal: AbortSignal) => AbortSignal, makeReason?: () => Error) {
     return (url: string) => {
       const controller = new AbortController();
       const request = new Request(url, { signal: makeSignal(controller.signal) });
-      controller.abort();
+      controller.abort(makeReason?.());
       return request;
     };
   }
   const abortError = { isDOMException: true, name: "AbortError", code: 20 };
   const timeoutError = { isDOMException: true, name: "TimeoutError", code: 23 };
+  const makeOwnError = () => new RangeError("the program's own");
+  const ownError = { isDOMException: false, name: "RangeError", code: undefined };
   const requests: Record<string, [makeRequest: (url: string) => Request, error: object]> = {
     "controller.abort()": [withController(signal => signal), abortError],
     "controller.abort(), for a clone of the request": [
@@ -320,6 +322,31 @@ describe("fetch(request) rejects with the reason of the signal each time", () =>
     "AbortSignal.any() of AbortSignal.timeout()": [
       url => new Request(url, { signal: AbortSignal.any([AbortSignal.timeout(1)]) }),
       timeoutError,
+    ],
+    "controller.abort(error)": [withController(signal => signal, makeOwnError), ownError],
+    "AbortSignal.abort(error)": [url => new Request(url, { signal: AbortSignal.abort(makeOwnError()) }), ownError],
+    "AbortSignal.abort(error), for a clone of the request": [
+      url => new Request(url, { signal: AbortSignal.abort(makeOwnError()) }).clone() as Request,
+      ownError,
+    ],
+    "AbortSignal.abort(error), for a request made from the request": [
+      url => new Request(new Request(url, { signal: AbortSignal.abort(makeOwnError()) })),
+      ownError,
+    ],
+    "AbortSignal.any() of a signal that aborts later with an error": [
+      withController(signal => AbortSignal.any([signal]), makeOwnError),
+      ownError,
+    ],
+    "AbortSignal.any() of the signal of another request": [
+      url => {
+        const other = new Request(url, { signal: AbortSignal.abort(makeOwnError()) });
+        return new Request(url, { signal: AbortSignal.any([other.signal]) });
+      },
+      ownError,
+    ],
+    "AbortSignal.any() of AbortSignal.abort(error)": [
+      url => new Request(url, { signal: AbortSignal.any([AbortSignal.abort(makeOwnError())]) }),
+      ownError,
     ],
   };
 

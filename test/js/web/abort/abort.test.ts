@@ -299,12 +299,12 @@ describe.concurrent("AbortSignal.timeout() still fires after its observers go aw
     expect(summarize(signal)).toEqual({ aborted: true, reason: "TimeoutError" });
   });
 
-  // A Request keeps its signal as a native ref and wraps it again on demand, so
-  // the signal's JS wrapper can be collected while the timeout is still
-  // observable through request.signal. The timer has to survive the wrapper as
-  // well; only the signal itself going away (or aborting) may stop it.
+  // A dependent signal keeps its source as a native ref, so the JS wrapper of
+  // the timeout can be collected while the timeout is still observable through
+  // request.signal. The timer has to survive the wrapper as well; only the
+  // signal itself going away (or aborting) may stop it.
   // Subprocess so heapStats() only sees this scenario's signals.
-  test("after its wrapper was collected while a Request still held the signal", async () => {
+  test("after its wrapper was collected while a Request still held a signal that depends on it", async () => {
     const src = `
       const { heapStats } = require("bun:jsc");
       const wrappers = () => heapStats().objectTypeCounts.AbortSignal ?? 0;
@@ -319,7 +319,8 @@ describe.concurrent("AbortSignal.timeout() still fires after its observers go aw
       const started = performance.now();
       const requests = [];
       for (let i = 0; i < N; i++) {
-        requests.push(new Request("http://localhost/", { signal: AbortSignal.timeout(deadline) }));
+        const signal = AbortSignal.any([AbortSignal.timeout(deadline)]);
+        requests.push(new Request("http://localhost/", { signal }));
       }
       const fence = AbortSignal.timeout(deadline + 100);
       const withWrappers = wrappers();
@@ -329,7 +330,6 @@ describe.concurrent("AbortSignal.timeout() still fires after its observers go aw
       const collected = withWrappers - wrappers();
       const collectedBeforeDeadline = performance.now() - started < deadline;
       await new Promise(resolve => fence.addEventListener("abort", resolve, { once: true }));
-      // request.signal wraps the native signal again.
       const timedOut = requests.filter(r => r.signal.aborted && r.signal.reason.name === "TimeoutError").length;
       console.log(JSON.stringify({ N, collected, collectedBeforeDeadline, timedOut }));
     `;

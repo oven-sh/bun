@@ -110,13 +110,17 @@ describe("what a replacer returns is written into the answer once", () => {
         let last = "";
         return match => (last += match + "+");
       },
-      () => (match, offset) => {
-        if (!(offset % 9)) Bun.gc(true);
-        return rope("<" + offset, match + ">");
+      () => {
+        // A collection while results are held: two in the first 16 results and one after.
+        let calls = 0;
+        return (match, offset) => {
+          if ([2, 9, 20].includes(++calls)) Bun.gc(true);
+          return rope("<" + offset, match + ">");
+        };
       },
     ];
     const texts = ["abc", "-", "a-b", "--", "a-b-c-d-e", "\u3042-\u3044-", repeat("-x", 17), repeat("y-", 40)];
-    texts.push(repeat("q", 300) + "-" + repeat("r", 300), repeat("ab-", 1500));
+    texts.push(repeat("q", 300) + "-" + repeat("r", 300), repeat("ab", 2100) + repeat("ab-", 30));
     for (const make of makers) {
       for (const text of texts) expect(loop(text, make())).toBe(reference(text, make()));
     }

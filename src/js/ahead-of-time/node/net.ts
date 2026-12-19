@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 3265f06b4110310d19a616318ff7cdca9e7dfa9af4edd3f0de9648196eb3f9b4.
+// Written against that file with the SHA-256 a7af987cb42275c5aac506c2e52ec0905cc2196e79eb4ee7b58c65be1851aa64.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -3151,7 +3151,7 @@ Socket.prototype._write = function _write(
 const MIN_AVERAGE_WRITEV_CHUNK_SIZE = 1024;
 
 // Returns undefined if `data`, by then an array of buffers, is better written as it is.
-function joinChunks(data, writesNow: boolean): { chunk: Chunk; encoding: any } | undefined {
+function joinChunks(data): { chunk: Chunk; encoding: any } | undefined {
   // An HTTP message ends with an empty write, whose callback is its 'finish'. A lone string needs no copy, and nobody can change it while part of it waits.
   let only;
   let count = 0;
@@ -3166,7 +3166,7 @@ function joinChunks(data, writesNow: boolean): { chunk: Chunk; encoding: any } |
     data[i] = buffer;
     total += buffer.length;
   }
-  if (writesNow && total >= data.length * MIN_AVERAGE_WRITEV_CHUNK_SIZE) return undefined;
+  if (total > 0 && total >= data.length * MIN_AVERAGE_WRITEV_CHUNK_SIZE) return undefined;
   return { chunk: Buffer.concat(data), encoding: "buffer" };
 }
 
@@ -3180,7 +3180,11 @@ Socket.prototype._writeGeneric = function _writeGeneric(
 ) {
   $debug("Socket.prototype._writeGeneric");
   let chunk: Chunk = data;
-  const joined = writev ? joinChunks(data, !this.connecting && !!this._handle) : undefined;
+  let joined = writev ? joinChunks(data) : undefined;
+  // A write that waits for its handle is kept as one chunk.
+  if (writev && joined === undefined && (this.connecting || !this._handle)) {
+    joined = { chunk: Buffer.concat(data), encoding: "buffer" };
+  }
   if (joined !== undefined) ({ chunk, encoding } = joined);
   // If we are still connecting, then buffer this for later.
   // The Writable logic will buffer up any more writes while

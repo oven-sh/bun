@@ -2728,7 +2728,7 @@ Socket.prototype._write = function _write(chunk, encoding, callback) {
 const MIN_AVERAGE_WRITEV_CHUNK_SIZE = 1024;
 
 // Returns undefined if `data`, by then an array of buffers, is better written as it is.
-function joinChunks(data, writesNow: boolean) {
+function joinChunks(data) {
   // An HTTP message ends with an empty write, whose callback is its 'finish'. A lone string needs no copy, and nobody can change it while part of it waits.
   let only;
   let count = 0;
@@ -2743,14 +2743,18 @@ function joinChunks(data, writesNow: boolean) {
     data[i] = buffer;
     total += buffer.length;
   }
-  if (writesNow && total >= data.length * MIN_AVERAGE_WRITEV_CHUNK_SIZE) return undefined;
+  if (total > 0 && total >= data.length * MIN_AVERAGE_WRITEV_CHUNK_SIZE) return undefined;
   return { chunk: Buffer.concat(data), encoding: "buffer" };
 }
 
 // Node writes through this, and @mswjs/interceptors replaces it to read what a connection that it takes over is sent.
 Socket.prototype._writeGeneric = function _writeGeneric(writev, chunk, encoding, callback) {
   $debug("Socket.prototype._writeGeneric");
-  const joined = writev ? joinChunks(chunk, !this.connecting && !!this._handle) : undefined;
+  let joined = writev ? joinChunks(chunk) : undefined;
+  // A write that waits for its handle is kept as one chunk.
+  if (writev && joined === undefined && (this.connecting || !this._handle)) {
+    joined = { chunk: Buffer.concat(chunk), encoding: "buffer" };
+  }
   if (joined !== undefined) ({ chunk, encoding } = joined);
   // If we are still connecting, then buffer this for later.
   // The Writable logic will buffer up any more writes while

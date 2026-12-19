@@ -1084,6 +1084,9 @@ pub(crate) fn load_as_node() -> NodeCommandLine {
         bad.for_each(|arg| print_error(&[b"bad option: ", &**arg].concat()));
         Global::exit(9);
     }
+    if parsed.bun_args.iter().any(|arg| **arg == *b"--revision") {
+        super::print_revision_and_exit();
+    }
 
     let mut flags = preset.to_vec();
     flags.extend(
